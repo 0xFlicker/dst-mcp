@@ -1,0 +1,7 @@
+* text=auto
+*.mjs text eol=lf
+*.lua text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.ini text eol=lf

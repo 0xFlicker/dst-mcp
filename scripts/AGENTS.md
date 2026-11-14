@@ -1,0 +1,16 @@
+# Installation and server lifecycle
+
+Read the root `AGENTS.md` and `docs/HANDOFF.md` first.
+
+- `DST_GAME_DIR` names the Steam game installation directory. Support macOS and Windows layouts explicitly; fail clearly on invalid paths. Nondefault Steam libraries use this override.
+- Runtime defaults belong inside ignored repository `.local/`; do not recreate the original Codex workspace path on another machine.
+- Setup must never overwrite an existing token, cluster configuration, or saved game. Templates contain no credentials.
+- The Klei token is `cluster_token.txt` at the cluster root, not under `Master`. Check presence without printing its contents. Do not pass it on the process command line or expose it in logs.
+- Modify only `mods/dst_mcp` and the owned marked block in `modsettings.lua`. Preserve all other mods, settings, and game files. Reject unsafe destination types rather than following arbitrary directory links.
+- macOS development uses source file links inside a normal mod directory. Windows uses copies to avoid requiring symlink privileges. Rerun the Windows installer after edits.
+- Do not add blanket mod-warning suppression or weaken OS security to avoid an operator step. On the original Mac, the operator had to run installation in Terminal because Codex writes to the app bundle returned EPERM.
+- Start only the isolated surface shard, bound to loopback. Use the native executable's required working directory. No caves or server mod are needed for this milestone.
+- Graceful stop must invoke `c_shutdown(true)` so both player and world are saved. Verify exit/save outcomes; do not describe a force-killed process as a clean save.
+- Never claim Windows live support is validated solely because platform-path and installer fixture tests pass on macOS.
+
+Use disposable fixture directories for script tests. Do not run installer tests against the operator's real Steam installation.

@@ -1,0 +1,161 @@
+{
+  "validated_at": "2026-11-14T21:57:59.252Z",
+  "transport": "MCP Streamable HTTP using official SDK client",
+  "steam_build": "26474873",
+  "game_build": "762172",
+  "server": "127.0.0.1:10999",
+  "mcp": "http://127.0.0.1:8766/mcp",
+  "mod_sha256": "66d47065b24cd4e3b3092f0fe6f48c6c6b5561e5c33429ac6b5136f4e5445e1a",
+  "results": [
+    {
+      "at": "2026-11-14T21:55:09.360Z",
+      "id": "14a7043c-1824-4212-bbb9-82bdf9158f69",
+      "verb": "join",
+      "status": "succeeded",
+      "created_at": 1794693295601,
+      "finished_at": 1794693309360,
+      "result": {
+        "lifecycle": "character_select"
+      }
+    },
+    {
+      "at": "2026-11-14T21:55:19.172Z",
+      "id": "ce7c01da-4ebd-4c68-9508-9c8468f48d56",
+      "verb": "select_character",
+      "status": "succeeded",
+      "created_at": 1794693317144,
+      "finished_at": 1794693319172,
+      "result": {
+        "character": "wilson"
+      }
+    },
+    {
+      "at": "2026-11-14T21:55:36.627Z",
+      "id": "86cb428b-2e2b-472c-b8b3-d72531b106c3",
+      "verb": "harvest",
+      "status": "succeeded",
+      "created_at": 1794693330761,
+      "finished_at": 1794693336626,
+      "result": {
+        "gained": 1,
+        "count": 1,
+        "product": "carrot"
+      }
+    },
+    {
+      "at": "2026-11-14T21:56:14.497Z",
+      "id": "012121fc-f11c-40d2-a04b-3eca031af7fe",
+      "verb": "harvest",
+      "status": "succeeded",
+      "created_at": 1794693369617,
+      "finished_at": 1794693374497,
+      "result": {
+        "gained": 1,
+        "count": 1,
+        "product": "twigs"
+      }
+    },
+    {
+      "at": "2026-11-14T21:56:30.504Z",
+      "id": "ccc51146-841a-4e8d-a4c7-7cf0a5e7fa3f",
+      "verb": "harvest",
+      "status": "succeeded",
+      "created_at": 1794693387097,
+      "finished_at": 1794693390504,
+      "result": {
+        "gained": 1,
+        "count": 1,
+        "product": "cutgrass"
+      }
+    },
+    {
+      "at": "2026-11-14T21:57:04.865Z",
+      "id": "6d844ea8-271d-42e8-9faa-6e3050472a14",
+      "verb": "move_to",
+      "status": "succeeded",
+      "created_at": 1794693423823,
+      "finished_at": 1794693424865,
+      "result": {
+        "z": 145.97956848145,
+        "x": -12.133776664734
+      }
+    },
+    {
+      "at": "2026-11-14T21:57:22.747Z",
+      "id": "6a7c24e9-6d4a-4385-a29b-422c707f74cc",
+      "verb": "stop",
+      "status": "succeeded",
+      "created_at": 1794693442410,
+      "finished_at": 1794693442746,
+      "result": {
+        "stopped": true
+      }
+    }
+  ],
+  "final_inventory": {
+    "items": [
+      {
+        "count": 1,
+        "prefab": "carrot",
+        "slot": 1
+      },
+      {
+        "count": 1,
+        "prefab": "twigs",
+        "slot": 2
+      },
+      {
+        "count": 1,
+        "prefab": "cutgrass",
+        "slot": 3
+      }
+    ],
+    "counts": {
+      "cutgrass": 1,
+      "twigs": 1,
+      "carrot": 1
+    },
+    "full": false
+  },
+  "player": {
+    "busy": false,
+    "sanity": {
+      "percent": 0.975,
+      "current": 195
+    },
+    "x": -12.133712768555,
+    "health": {
+      "percent": 1,
+      "current": 150
+    },
+    "z": 145.97956848145,
+    "controls_enabled": true,
+    "hunger": {
+      "percent": 0.83333333333333,
+      "current": 125
+    },
+    "prefab": "wilson"
+  },
+  "world": {
+    "phase": "dusk",
+    "day": 2,
+    "season": "autumn"
+  },
+  "collection_methods": {
+    "carrot": "PICK carrot_planted",
+    "twigs": "PICKUP naturally present twigs",
+    "cutgrass": "PICK grass"
+  },
+  "resource_spawning_or_grants_used": false,
+  "save_shutdown": {
+    "confirmed": true,
+    "snapshot": "0000000005",
+    "server_exit_code": 0
+  },
+  "limitations": [
+    "One Steam client/account",
+    "Wilson only",
+    "Twigs pickup validated; sapling harvesting source path supported but not exercised",
+    "No unattended survival automation"
+  ]
+}

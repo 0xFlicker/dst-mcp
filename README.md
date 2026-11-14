@@ -1,0 +1,131 @@
+# DST MCP
+
+Control a real Don't Starve Together **Steam client** through MCP. Join a local dedicated server, select Wilson, observe nearby resources, walk, and collect twigs, carrots, and grass through normal game actions.
+
+On November 14, 2026, the complete flow passed on macOS: Wilson collected one wild carrot, one naturally present loose twig, and one cut grass. Movement and stop commands also completed. See [validation.json](validation.json). **Windows setup has fixture coverage; a real Windows game session remains to be tested.**
+
+For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
+
+## Windows quick start
+
+Install Steam and DST, Node.js 22 or newer, and Git. Sign into Steam and launch DST once to complete any Klei setup. Clone this private repository using your authenticated GitHub account, then open PowerShell in the clone.
+
+```powershell
+npm ci
+```
+
+The default game location is `C:\Program Files (x86)\Steam\steamapps\common\Don't Starve Together`. For a different Steam library, set the installation directory in each terminal that uses the scripts:
+
+```powershell
+$env:DST_GAME_DIR = "D:\SteamLibrary\steamapps\common\Don't Starve Together"
+```
+
+Initialize the isolated cluster and put a Klei server token in the generated file:
+
+```powershell
+npm run setup:game-server
+notepad .\.local\dst-dev\AgentDev\cluster_token.txt
+```
+
+Paste the token as one line without quotes. It stays on this computer and is ignored by Git. Generate/retrieve it through [Klei Game Servers](https://accounts.klei.com/account/game/servers?game=DontStarveTogether); do not paste it into a chat, commit, or issue. The Mac's token and saves are not included in this repository.
+
+Quit DST, install the client mod, then reopen DST through Steam:
+
+```powershell
+npm run install:mod
+```
+
+The Windows installer copies files and preserves other mods/settings. Rerun it after editing the Lua source, then restart DST. It does not require symbolic links or Windows Developer Mode. If installation fails in a protected directory, have the operator run the same narrow installer with the required filesystem permission.
+
+Start the bridge and game server in two terminals:
+
+```powershell
+# Terminal A
+npm start
+```
+
+```powershell
+# Terminal B (also set DST_GAME_DIR here if needed)
+npm run start:game-server
+```
+
+Wait for the server-ready message. Open DST to its authenticated main menu, accepting the standard local-mod warning if shown. Keep **Lag Compensation OFF** for the first PC comparison; this is the operator's preferred setting.
+
+## Connect an MCP client
+
+Use Streamable HTTP at:
+
+```text
+http://127.0.0.1:8766/mcp
+```
+
+Both endpoints are loopback-only. `/mcp` is for the agent; `/exchange` is the separate JSON endpoint polled by the Lua mod. No public deployment, tunnel, or Workshop publication is required.
+
+The bundled CLI is a real MCP SDK client:
+
+```sh
+npm run call -- list
+npm run call -- dst_observe
+npm run call -- dst_join
+```
+
+Commands return an action ID. Call `dst_action_status` with `id` and optional `wait_ms` up to 30000 before the next command. When observation reports `character_select`, call `dst_select_character` (defaults to Wilson). A saved survivor resumes directly and cannot be replaced by this tool.
+
+Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success requires an observed inventory increase. The game keeps running while the agent thinks; this version does not automatically eat, make light, fight, or avoid danger.
+
+| Tool | Purpose |
+| --- | --- |
+| `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, active command |
+| `dst_join` | Join `127.0.0.1:10999` from the authenticated main menu |
+| `dst_select_character` | Choose Wilson in the native character lobby |
+| `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |
+| `dst_harvest` | Approach and collect one observed resource within 35 world units |
+| `dst_stop` | Cancel the active action and stop controls |
+| `dst_action_status` | Read or wait for the command's result |
+
+One action runs at a time. After collection, wait until `observation.player.busy` is false. Use short movement waypoints; blocked movement times out and there is no global route planner.
+
+## macOS setup and iteration
+
+The same npm commands apply. The default game directory is the standard Steam `steamapps/common/Don't Starve Together` folder under the user's Library. `DST_GAME_DIR` selects another installation. The tested client and dedicated server are Intel `x86_64` binaries and required Rosetta on Apple Silicon.
+
+On macOS, the installer creates normal mod directories with source-file links back to this checkout. Edit source and restart DST; copying is unnecessary. Keep the checkout in place or rerun installation after moving it. macOS App Management blocked installation from Codex in the original session; the operator successfully ran it in Terminal. Do not disable security protections to work around this.
+
+The installer owns only `mods/dst_mcp` and one marked `ForceEnableMod("dst_mcp")` entry in `modsettings.lua`. It leaves other mods and ordinary warnings intact. Steam updates may require reinstalling the enablement entry.
+
+## Local data and shutdown
+
+```text
+.local/
+  bridge/trace.jsonl
+  dst-dev/AgentDev/
+    cluster.ini
+    cluster_token.txt
+    Master/
+      server.ini
+      launcher.log
+      server_log.txt
+      save/
+```
+
+`.local/` is ignored. Cluster setup copies nonsecret templates without overwriting existing configurations, tokens, or saves. `DST_STORAGE_ROOT` optionally changes the directory containing `dst-dev/AgentDev`; use the same value for setup and launch. Bridge traces remain under the checkout's `.local/bridge`.
+
+Ctrl-C in the game-server terminal invokes `c_shutdown(true)` to save both player and world. Preserve the successful state before leaving an unattended survivor. Rejoining resumes Wilson; a fresh-character acceptance run requires a separate new development cluster, never deletion of an existing save without approval.
+
+The old Mac save remains on that machine outside this repository. The PC starts its own isolated world. The handoff records the historical location if an explicit save transfer is later requested.
+
+## Test
+
+```sh
+npm test
+```
+
+Tests cover command state, stale sessions, setup safety, Windows/macOS installation layouts, and restricted Lua startup/JSON serialization. The Lua integration test reads `scripts/json.lua` directly from the installed game's `scripts.zip` in memory; no game source is distributed. Without DST installed, that test explicitly skips. Set `DST_GAME_DIR` to ensure it runs locally. Python is not required.
+
+CI exercises script fixtures on Windows and macOS. Those checks do not launch Steam or validate movement smoothness.
+
+## Scope and movement issue
+
+Supported: one local Steam account/client, Wilson, a surface world, ordinary movement and resource collection. Other characters, independent multi-client play, caves, crafting, combat, and unattended survival are outside the current implementation.
+
+The operator observed walking interrupted by small position jumps on the Mac. The same happened in manual play; enabling lag compensation removed the visible symptom. The preference remains **OFF**. Client/server prediction, frame timing, Rosetta, and other active mods have not been isolated as the cause. The PC should first compare manual and MCP movement with lag compensation off. See [docs/HANDOFF.md](docs/HANDOFF.md).

@@ -1,0 +1,28 @@
+{
+  "name": "dst-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local MCP control of a real Don't Starve Together Steam client",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "test": "node --test",
+    "install:mod": "node scripts/install-mod.mjs",
+    "setup:game-server": "node scripts/server-setup.mjs",
+    "start:game-server": "node scripts/server-start.mjs",
+    "call": "node scripts/call.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "express": "5.3.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "fengari": "0.1.5",
+    "fflate": "0.8.3"
+  }
+}
