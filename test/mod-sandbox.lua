@@ -105,3 +105,7 @@ assert(request.results[1].error:find("no longer present"))
 -- JavaScript validates every emitted byte string with the real JSON.parse,
 -- catching the game's nonstandard json.encode even if its own decoder accepts it.
 TEST_PAYLOADS = payloads
+TEST_CONTEXT = {
+    G = G, exchange = exchange,
+    advance = function(seconds) clock = clock + seconds end,
+}

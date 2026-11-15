@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { SurvivalTasks } from './tasks.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 
@@ -14,13 +15,17 @@ export class GameBridge {
     this.observation = {};
     this.actions = new Map();
     this.active = null;
+    this.pendingStop = null;
+    this.tasks = new SurvivalTasks(this);
   }
 
   expire() {
     const job = this.active;
     if (job && this.clock() > job.deadline) {
       this.finish(job, 'failed', undefined, 'Action timed out; observe the game before retrying.');
+      if (job.verb !== 'join') this.pendingStop = this.session;
     }
+    this.tasks.expire();
   }
 
   snapshot() {
@@ -33,6 +38,7 @@ export class GameBridge {
       lifecycle: this.lifecycle,
       observation: this.observation,
       active_action: this.active?.id ?? null,
+      active_task: this.tasks.active ? this.tasks.public(this.tasks.active) : null,
     };
   }
 
@@ -49,7 +55,7 @@ export class GameBridge {
     return {
       id: job.id, verb: job.verb, status: job.status,
       created_at: job.created_at, finished_at: job.finished_at,
-      result: job.result, error: job.error,
+      result: job.result, error: job.error, args: { ...job.args, ...(job.args?.password ? { password: '[redacted]' } : {}) },
     };
   }
 
@@ -60,14 +66,25 @@ export class GameBridge {
     return this.publicAction(job);
   }
 
-  command(verb, args) {
+  cancelNative(reason) {
+    if (this.active) this.finish(this.active, 'cancelled', undefined, reason);
+    this.pendingStop = this.session;
+  }
+
+  command(verb, args, { taskId } = {}) {
     const state = this.snapshot();
-    if (!state.connected) throw new Error('DST client bridge is disconnected. Open DST with the local mod enabled.');
+    if (!state.connected && (verb !== 'stop' || !this.session)) throw new Error('DST client bridge is disconnected. Open DST with the local mod enabled.');
     if (verb === 'join' && state.lifecycle !== 'frontend') throw new Error('Join requires the authenticated main menu.');
     if (verb === 'select_character' && state.lifecycle !== 'character_select') throw new Error('Character selection is not open.');
-    if (['move_to', 'harvest'].includes(verb) && state.lifecycle !== 'in_game') throw new Error('The player must be alive and in the game.');
+    if (['move_to', 'harvest', 'work', 'craft', 'equip', 'eat', 'attack'].includes(verb) && state.lifecycle !== 'in_game') throw new Error('The player must be alive and in the game.');
+    if (this.tasks.active && verb !== 'stop' && this.tasks.active.id !== taskId) throw new Error('A survival task is active. Use dst_stop before taking manual control.');
+    if (this.pendingStop && verb !== 'stop') throw new Error('Waiting for the game to acknowledge a stop.');
     if (this.active && verb !== 'stop') throw new Error(`Action ${this.active.id} is still ${this.active.status}. Wait or stop it first.`);
-    if (verb === 'stop' && this.active) this.finish(this.active, 'cancelled', undefined, 'Cancelled by stop request.');
+    if (verb === 'stop') {
+      this.tasks.cancel();
+      this.pendingStop = null;
+      if (this.active) this.finish(this.active, 'cancelled', undefined, 'Cancelled by stop request.');
+    }
     const job = {
       id: randomUUID(), verb, args, status: 'queued',
       created_at: this.clock(), deadline: this.clock() + 45000,
@@ -88,6 +105,8 @@ export class GameBridge {
       if (this.session) this.retired.add(this.session);
       const job = this.active;
       if (job && job.verb !== 'join') this.finish(job, 'failed', undefined, 'Game session changed; observe before issuing another action.');
+      if (this.tasks.active) this.tasks.finish(this.tasks.active, 'failed', 'Game session changed; task cannot resume in another world.');
+      this.pendingStop = null;
       this.session = data.session;
       this.sequence = -1;
       this.trace({ event: 'session', session: data.session });
@@ -108,6 +127,20 @@ export class GameBridge {
     }
     if (this.active?.verb === 'join' && this.active.status === 'connecting' && ['character_select', 'in_game'].includes(this.lifecycle)) {
       this.finish(this.active, 'succeeded', { lifecycle: this.lifecycle });
+    }
+    if (this.pendingStop === this.session && !this.active) {
+      // Cancellation must reach native controls, including after a disconnected
+      // client reconnects. A bridge-only terminal result cannot stop walking.
+      const stop = { id: randomUUID(), verb: 'stop', args: {}, status: 'queued',
+        created_at: this.clock(), deadline: this.clock() + 45000, session: this.session };
+      this.pendingStop = null;
+      this.actions.set(stop.id, stop);
+      this.active = stop;
+    }
+    try { this.tasks.update(); }
+    catch (error) {
+      if (this.tasks.active) this.tasks.finish(this.tasks.active, 'failed', `Survival planner failed: ${error.message}`);
+      this.cancelNative('Survival planner failed; native stop requested.');
     }
     const job = this.active;
     let command = null;

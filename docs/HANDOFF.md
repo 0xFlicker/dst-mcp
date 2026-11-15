@@ -6,7 +6,78 @@ Build a local MCP interface that lets a connected agent play the Steam edition o
 
 The Windows gameplay flow also passed on November 14, 2026 (America/Denver), through the native Steam client and dedicated server. Wilson collected loose twigs, grass, and a wild carrot; explicit movement and stop completed. The operator reported smooth movement with Lag Compensation OFF. See `validation.windows.json`. A controlled same-route manual/MCP movement comparison remains outstanding; the Mac movement cause remains unproven.
 
-Read root `AGENTS.md` before changing anything. There is no active request to redesign movement, change gameplay, enable lag compensation, publish a Workshop item, or expose MCP publicly.
+Read root `AGENTS.md` before changing anything. The survival expansion below is authorized. There is no active request to redesign movement, enable lag compensation, publish a Workshop item, or expose MCP publicly.
+
+## Survival expansion (November 14, 2026): saved survivor is a ghost
+
+The operator authorized basic survival, eating, collection, crafting, and combat
+helpers toward a science machine/backpack. Read `docs/SURVIVAL.md` for the local
+controller and tool interface. Sixteen MCP tools expose native actions and bounded
+local gathering/crafting/survival goals; guarded waypoint travel was added after
+this live run and still needs live verification.
+
+**Current game state:** Wilson died on night 3 during the root agent's manual
+navigation sequence, after leaving the delegated survival task. The agent failed
+to prepare light before that route. The server was saved with `c_shutdown(true)`
+and exited 0; the same survivor is now a ghost. Do not describe Wilson as alive,
+reset him, replace him, restore a save, or silently create a fresh world. The
+operator explicitly chose to leave this world stopped. Do not restart it or
+attempt recovery unless the operator requests further gameplay. This cluster uses
+survival mode; do not let an all-ghost world run unattended and auto-regenerate.
+
+Verified in the corrected native Windows run:
+
+- Resumed existing Wilson; normal grass PICK, loose-twig PICKUP, berrybush PICK
+  all produced inventory gains.
+- Native eating consumed food and increased hunger; delegated food management
+  ate berries automatically at low hunger.
+- A delegated `survive` task gathered reserves, crafted/automatically equipped a
+  torch, stayed lit through the complete night from day 2 to day 3, and completed
+  at actual dawn. Health remained 100 across that night.
+- Science/backpack work gathered grass/twig reserves but exhausted local
+  exploration while looking for gold. Longer routing needed high-level help.
+- During later manual routing, a shortcut timed out and a waypoint beyond the
+  64-unit limit was rejected. Retried known waypoints completed, but the final
+  route arrived near night without a torch or active survival task. Observations
+  then showed unlit night, health 0, and ghost lifecycle. Exact damage attribution
+  is unproven; evidence is consistent with nighttime darkness damage.
+
+Final checks: native Windows tests **63 passed, 0 failed, 2 platform/symlink skips**.
+Both installed-JSON Lua tests ran and passed. WSL `npm test` with explicit
+`DST_GAME_DIR` passed all eight test files; `git diff --check` passed.
+
+The installed mod matches source SHA
+`6e55538b9198fd48709b854a93cda9964bf7eebf346a5b25080062adb16a9d9e`.
+`validation.survival.windows.json` preserves separate initial/corrected run
+histories, the successful delegated night, and the later death. It is partial
+validation: axe/pickaxe, resource work, science machine/backpack, and combat have
+not passed live acceptance. Never treat mocked Lua/planner tests as those results.
+
+The initial helper run lost PICK/PICKUP observations and explored without gathering;
+physical mouse context was suspected but not proven. Native scene/equipped-item
+queries with zero click modifiers corrected the observed symptom in the next run.
+It also lost 50 health during daylight with no reported threat; cause unproven.
+Current code reports visible aggressive species/replicated attackers, screens
+candidate approaches near threats, and stops delegated play on sudden damage.
+
+`src/survival.mjs` plans from client observations and native recipe ingredients;
+`src/tasks.mjs` runs plans only on fresh exchanges. Stop cancels tasks and releases
+native controls. Disconnected stops are retained for the same session. A task
+cannot resume after telemetry loss or session replacement. Guards end when a task
+ends: use guarded travel for routes, not an unattended sequence of raw moves.
+
+The computer-use tool cannot initialize in this WSL workspace (`sandboxCwd is not
+a local file URI`), so client restarts currently need operator assistance. Windows
+Lua changes require reinstall/restart. JavaScript planner changes require a bridge
+restart after stopping active work. Keep saves/tokens/raw traces under ignored
+`.local/`. The original validation files remain historical evidence for the
+original movement/collection implementation.
+
+For the operator's move to a native Windows checkout, stop the prior MCP bridge
+before binding port 8766, run `npm ci`, and reinstall the mod from that checkout
+with DST closed. A Git clone does not transfer `.local/` or resume this saved
+world. Starting its game server would create a separate world; the existing
+cluster must remain stopped unless the operator requests further gameplay.
 
 ## Operator preferences and movement evidence
 

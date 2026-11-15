@@ -1,0 +1,949 @@
+{
+  "updated_at": "2026-11-15T01:11:31.086353+00:00",
+  "status": "partial_live_validation_ended_with_survivor_death",
+  "operator_decision": "Leave this world stopped. No recovery or further gameplay requested.",
+  "local_validation_date": "2026-11-14",
+  "timezone": "America/Denver",
+  "platform": "Windows x64; native Steam client, dedicated server, and Node.js; WSL checkout",
+  "transport": "Official MCP SDK over Streamable HTTP",
+  "steam_build": "26474873",
+  "game_build": "762172",
+  "survivor": "Resumed existing Wilson; not reset or replaced",
+  "current_mod_sha256": "6e55538b9198fd48709b854a93cda9964bf7eebf346a5b25080062adb16a9d9e",
+  "mcp_tools": 16,
+  "live_verified_features": [
+    "Join and resume the existing Wilson through the real MCP SDK client",
+    "Native eating: carrot in the initial round and automatic berries in the corrected round; consumption and hunger increase observed",
+    "Corrected native harvesting: grass tufts, naturally loose twigs, and ordinary berry bushes with inventory gains",
+    "Native torch crafting and automatic torch equipment",
+    "Delegated survive task through the complete day-2 night, reaching day 3 without health loss; survivor later died during manual navigation on night 3",
+    "Bounded movement and explicit stop; automatic food handling during delegated science work"
+  ],
+  "not_live_verified": [
+    "sapling picking",
+    "explicit dst_equip command",
+    "axe/pickaxe crafting and equipment",
+    "mining/chopping/digging",
+    "science-machine placement and backpack crafting/equipment",
+    "shovel/log suit",
+    "spider combat",
+    "guarded waypoint travel added after the death"
+  ],
+  "rounds": [
+    {
+      "id": "initial_helpers",
+      "status": "stopped_after_partial_validation",
+      "mod_sha256": "b64d4b999ed5f22ed88ed3e5c7e50a5c17c63b600bb1465219e10bd14e582498",
+      "verified": [
+        {
+          "at": "2026-11-15T00:28:54.949Z",
+          "verb": "join",
+          "status": "succeeded",
+          "result": {
+            "lifecycle": "in_game"
+          }
+        },
+        {
+          "at": "2026-11-15T00:29:28.361Z",
+          "verb": "eat",
+          "status": "succeeded",
+          "result": {
+            "health_before": 150,
+            "hunger_before": 104,
+            "hunger_after": 116,
+            "consumed": 1,
+            "health_after": 150,
+            "product": "carrot"
+          }
+        },
+        {
+          "at": "2026-11-15T00:31:09.668Z",
+          "verb": "stop",
+          "status": "succeeded",
+          "result": {
+            "stopped": true
+          }
+        }
+      ],
+      "autonomous_movement_count": 38,
+      "findings": [
+        "Initial delegated science/backpack run observed no PICK/PICKUP targets and explored without gathering. Harvest targets disappeared before task start. Physical mouse context was a possible cause, not proven; subsequent code uses native scene/equipped action queries and zero typed click modifiers.",
+        "Health fell from 150 to 100 during daylight while no threat was reported. Damage source was not established. Subsequent code adds aggressive-species and replicated-attacker reporting and stops delegated play on sudden damage."
+      ],
+      "final_player": {
+        "prefab": "wilson",
+        "health": 100,
+        "hunger": 90
+      },
+      "final_world": {
+        "day": 2,
+        "time_to_day": 0,
+        "phase": "day",
+        "time_to_night": 253.31237030029,
+        "season": "autumn",
+        "time": 0.34726589520772
+      },
+      "save_shutdown": {
+        "command": "c_shutdown(true)",
+        "server_exit_code": 0,
+        "confirmed": true
+      }
+    },
+    {
+      "id": "corrected_helpers",
+      "status": "ended_with_survivor_death",
+      "started_at": "2026-11-15T00:50:24.562Z",
+      "source_sha256": {
+        "mod/modmain.lua": "6e55538b9198fd48709b854a93cda9964bf7eebf346a5b25080062adb16a9d9e",
+        "src/bridge.mjs": "e6d0ab9b707550eab3620d5388e0782742ff43ca382c2bdbedcb8d345f5a8698",
+        "src/tasks.mjs": "71e4a45b09699e7703e25f5c45e81fbb11e2ffd2c548c7c8dbf8df234f7c344f",
+        "src/tools.mjs": "e6dab0407f27265067c90fbed9ad137a1fee8b4acc21ea4290fa34556cdcf508",
+        "src/survival.mjs": "9d176ed8f26248b7bbd3042b47687189ad8dddd38adbc56bac6778bd4101d2a7"
+      },
+      "installed_mod_matches_source": true,
+      "initial_state": {
+        "at": "2026-11-15T00:50:47.771Z",
+        "player": {
+          "prefab": "wilson",
+          "health": 100,
+          "hunger": 90,
+          "sanity": 189,
+          "in_light": true
+        },
+        "world": {
+          "day": 2,
+          "phase": "day",
+          "season": "autumn",
+          "time_to_night": 198.3465423584,
+          "time_to_day": 0
+        },
+        "inventory": {
+          "cutgrass": 1,
+          "twigs": 1,
+          "carrot": 0
+        },
+        "equipped": {}
+      },
+      "latest_state": {
+        "at": "2026-11-15T01:05:59.081Z",
+        "lifecycle": "ghost",
+        "player": {
+          "prefab": "wilson",
+          "alive": false
+        },
+        "world": {
+          "day": 4,
+          "phase": "day",
+          "season": "autumn",
+          "time_to_night": 390.00100708008,
+          "time_to_day": 0
+        },
+        "inventory": {
+          "cutgrass": 0,
+          "twigs": 0,
+          "carrot": 0
+        },
+        "equipped": {}
+      },
+      "verified_action_counts": {
+        "join": 1,
+        "move_to": 37,
+        "harvest": 22,
+        "craft": 1,
+        "eat": 4,
+        "stop": 1
+      },
+      "verified": [
+        {
+          "at": "2026-11-15T00:50:47.768Z",
+          "verb": "join",
+          "result": {
+            "lifecycle": "in_game"
+          }
+        },
+        {
+          "at": "2026-11-15T00:52:47.664Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 2,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:52:50.048Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 3,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:52:54.306Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 4,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:52:58.868Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 2,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:53:02.297Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 3,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:53:08.211Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 4,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:53:11.425Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "berrybush",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 1,
+            "product": "berries"
+          }
+        },
+        {
+          "at": "2026-11-15T00:53:15.683Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "berrybush",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 2,
+            "product": "berries"
+          }
+        },
+        {
+          "at": "2026-11-15T00:53:18.279Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "berrybush",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 3,
+            "product": "berries"
+          }
+        },
+        {
+          "at": "2026-11-15T00:53:51.386Z",
+          "verb": "craft",
+          "recipe": "torch",
+          "result": {
+            "recipe": "torch",
+            "gained": 1,
+            "count": 1,
+            "product": "torch"
+          }
+        },
+        {
+          "at": "2026-11-15T00:55:44.734Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 3,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:55:47.952Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 4,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:55:50.341Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 5,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:55:54.077Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 6,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:07.886Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 7,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:09.756Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "grass",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 8,
+            "product": "cutgrass"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:11.625Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 3,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:15.878Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 4,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:20.136Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 5,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:22.006Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 6,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:24.395Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 7,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:26.055Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "twigs",
+            "action": "PICKUP"
+          },
+          "result": {
+            "gained": 1,
+            "count": 8,
+            "product": "twigs"
+          }
+        },
+        {
+          "at": "2026-11-15T00:56:42.564Z",
+          "verb": "eat",
+          "result": {
+            "health_before": 100,
+            "hunger_before": 35,
+            "hunger_after": 45,
+            "consumed": 1,
+            "health_after": 100,
+            "product": "berries"
+          }
+        },
+        {
+          "at": "2026-11-15T00:57:37.492Z",
+          "verb": "stop",
+          "result": {
+            "stopped": true
+          }
+        },
+        {
+          "at": "2026-11-15T00:59:50.790Z",
+          "verb": "eat",
+          "result": {
+            "health_before": 100,
+            "hunger_before": 15,
+            "hunger_after": 25,
+            "consumed": 1,
+            "health_after": 100,
+            "product": "berries"
+          }
+        },
+        {
+          "at": "2026-11-15T01:01:23.922Z",
+          "verb": "eat",
+          "result": {
+            "health_before": 100,
+            "hunger_before": 10,
+            "hunger_after": 20,
+            "consumed": 1,
+            "health_after": 100,
+            "product": "berries"
+          }
+        },
+        {
+          "at": "2026-11-15T01:01:28.697Z",
+          "verb": "harvest",
+          "source": {
+            "prefab": "berrybush",
+            "action": "PICK"
+          },
+          "result": {
+            "gained": 1,
+            "count": 1,
+            "product": "berries"
+          }
+        },
+        {
+          "at": "2026-11-15T01:01:29.736Z",
+          "verb": "eat",
+          "result": {
+            "health_before": 100,
+            "hunger_before": 19,
+            "hunger_after": 28,
+            "consumed": 1,
+            "health_after": 100,
+            "product": "berries"
+          }
+        }
+      ],
+      "tasks": [
+        {
+          "id": "d27b3554-fb80-4f2e-9613-07c1377982da",
+          "goal": {
+            "type": "survive"
+          },
+          "status": "succeeded",
+          "started_at": "2026-11-15T00:52:45.816Z",
+          "finished_at": "2026-11-15T00:55:04.981Z",
+          "reason": "Alive at daylight on day 3.",
+          "steps": 10,
+          "verified_action_counts": {
+            "harvest": 9,
+            "craft": 1
+          },
+          "initial_state": {
+            "at": "2026-11-15T00:52:45.794Z",
+            "player": {
+              "prefab": "wilson",
+              "health": 100,
+              "hunger": 72,
+              "sanity": 181,
+              "in_light": true
+            },
+            "world": {
+              "day": 2,
+              "phase": "dusk",
+              "season": "autumn",
+              "time_to_night": 79.10279083252,
+              "time_to_day": 139.10279083252
+            },
+            "inventory": {
+              "cutgrass": 1,
+              "twigs": 1,
+              "carrot": 0
+            },
+            "equipped": {}
+          },
+          "terminal_state": {
+            "at": "2026-11-15T00:55:04.986Z",
+            "player": {
+              "prefab": "wilson",
+              "health": 100,
+              "hunger": 50,
+              "sanity": 169,
+              "in_light": true
+            },
+            "world": {
+              "day": 3,
+              "phase": "day",
+              "season": "autumn",
+              "time_to_night": 419.93754577637,
+              "time_to_day": 0
+            },
+            "inventory": {
+              "carrot": 0,
+              "twigs": 2,
+              "cutgrass": 2,
+              "torch": 1,
+              "berries": 3
+            },
+            "equipped": {
+              "hands": {
+                "prefab": "torch",
+                "percent": 0.51
+              }
+            }
+          },
+          "night_evidence": {
+            "day": 2,
+            "first_night_observation": {
+              "at": "2026-11-15T00:54:04.987Z",
+              "player": {
+                "prefab": "wilson",
+                "health": 100,
+                "hunger": 60,
+                "sanity": 174,
+                "in_light": true
+              },
+              "world": {
+                "day": 2,
+                "phase": "night",
+                "season": "autumn",
+                "time_to_night": 0,
+                "time_to_day": 59.936988830566
+              },
+              "inventory": {
+                "carrot": 0,
+                "twigs": 2,
+                "cutgrass": 2,
+                "torch": 1,
+                "berries": 3
+              },
+              "equipped": {
+                "hands": {
+                  "prefab": "torch",
+                  "percent": 0.91
+                }
+              }
+            },
+            "last_night_observation": {
+              "at": "2026-11-15T00:55:04.670Z",
+              "player": {
+                "prefab": "wilson",
+                "health": 100,
+                "hunger": 50,
+                "sanity": 169,
+                "in_light": true
+              },
+              "world": {
+                "day": 2,
+                "phase": "night",
+                "season": "autumn",
+                "time_to_night": 0,
+                "time_to_day": 0.17089200019836
+              },
+              "inventory": {
+                "carrot": 0,
+                "twigs": 2,
+                "cutgrass": 2,
+                "torch": 1,
+                "berries": 3
+              },
+              "equipped": {
+                "hands": {
+                  "prefab": "torch",
+                  "percent": 0.51
+                }
+              }
+            },
+            "observed_night_samples": 225,
+            "lit_samples": 225,
+            "minimum_health": 100,
+            "maximum_health": 100,
+            "maximum_observation_gap_ms": 313,
+            "dawn_observed": true
+          }
+        },
+        {
+          "id": "a3dacd9f-9018-4a53-9dab-9baab1f91155",
+          "goal": {
+            "type": "science_and_backpack"
+          },
+          "status": "failed",
+          "started_at": "2026-11-15T00:55:41.943Z",
+          "finished_at": "2026-11-15T00:57:27.934Z",
+          "reason": "No collectable goldnugget is currently observed. No new locally visible, passable route is available.",
+          "steps": 43,
+          "verified_action_counts": {
+            "harvest": 12,
+            "move_to": 30,
+            "eat": 1
+          },
+          "initial_state": {
+            "at": "2026-11-15T00:55:41.724Z",
+            "player": {
+              "prefab": "wilson",
+              "health": 100,
+              "hunger": 45,
+              "sanity": 169,
+              "in_light": true
+            },
+            "world": {
+              "day": 3,
+              "phase": "day",
+              "season": "autumn",
+              "time_to_night": 383.66313171387,
+              "time_to_day": 0
+            },
+            "inventory": {
+              "carrot": 0,
+              "twigs": 2,
+              "cutgrass": 2,
+              "beard_sack_1": 1,
+              "torch": 1,
+              "berries": 3
+            },
+            "equipped": {
+              "hands": {
+                "prefab": "torch",
+                "percent": 0.27
+              },
+              "beard": {
+                "prefab": "beard_sack_1"
+              }
+            }
+          },
+          "terminal_state": {
+            "at": "2026-11-15T00:57:27.937Z",
+            "player": {
+              "prefab": "wilson",
+              "health": 100,
+              "hunger": 38,
+              "sanity": 169,
+              "in_light": true
+            },
+            "world": {
+              "day": 3,
+              "phase": "day",
+              "season": "autumn",
+              "time_to_night": 277.51410675049,
+              "time_to_day": 0
+            },
+            "inventory": {
+              "carrot": 0,
+              "twigs": 8,
+              "cutgrass": 8,
+              "beard_sack_1": 1,
+              "berries": 2
+            },
+            "equipped": {
+              "beard": {
+                "prefab": "beard_sack_1"
+              }
+            }
+          }
+        }
+      ],
+      "findings": [
+        "Corrected collection path verified grass tuft PICK, naturally loose twigs PICKUP, and berrybush PICK; all completions include inventory gain.",
+        "The survive task gathered nine resources, crafted a torch through the native builder, and reached day 3 after the complete day-2 night with health unchanged at 100. Torch equipment was automatic native craft behavior; an explicit dst_equip call is not yet verified.",
+        "The first corrected science/backpack task stopped after 30 verified exploration moves because no collectable gold or new visible route remained. It gathered materials and automatically ate berries, but did not build the science machine or backpack.",
+        "After the successful night-2 survival task and the failed science search, manual navigation continued without a running survival guard. Wilson died during night 3 without an equipped torch. The server saved the ghost state; no revival, survivor reset, or replacement was performed."
+      ],
+      "save_shutdown": {
+        "status": "saved_and_stopped",
+        "confirmed": true,
+        "command": "c_shutdown(true)",
+        "server_exit_code": 0,
+        "evidence": "Root agent confirmed the graceful supervisor shutdown and native dedicated-server exit code 0 after the death.",
+        "saved_survivor_state": "ghost"
+      },
+      "final_state": {
+        "at": "2026-11-15T01:05:59.081Z",
+        "lifecycle": "ghost",
+        "player": {
+          "prefab": "wilson",
+          "alive": false
+        },
+        "world": {
+          "day": 4,
+          "phase": "day",
+          "season": "autumn",
+          "time_to_night": 390.00100708008,
+          "time_to_day": 0
+        },
+        "inventory": {
+          "cutgrass": 0,
+          "twigs": 0,
+          "carrot": 0
+        },
+        "equipped": {}
+      },
+      "manual_navigation_failure": {
+        "survival_task_active": false,
+        "last_verified_move_at": "2026-11-15T01:01:58.591Z",
+        "night_onset": {
+          "at": "2026-11-15T01:02:05.548Z",
+          "lifecycle": "in_game",
+          "player": {
+            "prefab": "wilson",
+            "alive": true,
+            "health": 100,
+            "hunger": 23,
+            "sanity": 154,
+            "in_light": true
+          },
+          "world": {
+            "day": 3,
+            "phase": "night",
+            "season": "autumn",
+            "time_to_night": 0,
+            "time_to_day": 59.90576171875
+          },
+          "inventory": {
+            "cutgrass": 8,
+            "beard_sack_1": 1,
+            "twigs": 8,
+            "carrot": 0
+          },
+          "equipped": {
+            "beard": {
+              "prefab": "beard_sack_1"
+            }
+          }
+        },
+        "last_living_observation": {
+          "at": "2026-11-15T01:02:22.567Z",
+          "lifecycle": "in_game",
+          "player": {
+            "prefab": "wilson",
+            "alive": true,
+            "health": 100,
+            "hunger": 20,
+            "sanity": 145,
+            "in_light": false
+          },
+          "world": {
+            "day": 3,
+            "phase": "night",
+            "season": "autumn",
+            "time_to_night": 0,
+            "time_to_day": 42.83935546875
+          },
+          "inventory": {
+            "cutgrass": 8,
+            "beard_sack_1": 1,
+            "twigs": 8,
+            "carrot": 0
+          },
+          "equipped": {
+            "beard": {
+              "prefab": "beard_sack_1"
+            }
+          }
+        },
+        "death_observation": {
+          "at": "2026-11-15T01:02:22.877Z",
+          "lifecycle": "in_game",
+          "player": {
+            "prefab": "wilson",
+            "alive": false,
+            "health": 0,
+            "hunger": 20,
+            "sanity": 125,
+            "in_light": false
+          },
+          "world": {
+            "day": 3,
+            "phase": "night",
+            "season": "autumn",
+            "time_to_night": 0,
+            "time_to_day": 42.572692871094
+          },
+          "inventory": {
+            "cutgrass": 0,
+            "twigs": 0,
+            "carrot": 0
+          },
+          "equipped": {}
+        },
+        "first_ghost_observation": {
+          "at": "2026-11-15T01:02:24.745Z",
+          "lifecycle": "ghost",
+          "player": {
+            "prefab": "wilson",
+            "alive": false
+          },
+          "world": {
+            "day": 3,
+            "phase": "night",
+            "season": "autumn",
+            "time_to_night": 0,
+            "time_to_day": 40.7060546875
+          },
+          "inventory": {
+            "cutgrass": 0,
+            "twigs": 0,
+            "carrot": 0
+          },
+          "equipped": {}
+        },
+        "nearby_threat_at_night_onset": [
+          {
+            "prefab": "tallbird",
+            "distance": 23.679645747175,
+            "targeting_player": false,
+            "hazard": "aggressive_species"
+          }
+        ],
+        "torch_recipe_at_night_onset": {
+          "can_build": true,
+          "ingredients": [
+            {
+              "prefab": "cutgrass",
+              "amount": 2
+            },
+            {
+              "prefab": "twigs",
+              "amount": 2
+            }
+          ]
+        },
+        "interpretation": "The manual route sequence ended shortly before night while no delegated survival task was active. No torch was present or equipped despite enough grass and twigs. Health dropped from 100 to 0 during an unlit nighttime observation, followed by the ghost lifecycle. This is consistent with an unlit nighttime death; the exact damage source was not established from server logs. A tallbird was 23.68 units away and was not reported as targeting the player.",
+        "responsibility": "The root agent used a manual route helper without a light guard and should have prepared and equipped light before navigation. The successful delegated night-2 survival milestone does not establish safety after a task ends.",
+        "ghost_replica_note": "Ghost replicas reported default-looking health/hunger values after the death. They are omitted from ghost state summaries and are not evidence of revival or a living survivor."
+      },
+      "source_hash_scope": "Snapshot captured during the corrected round; JavaScript threat-screening changes were loaded during that round. The mod hash was constant throughout; post-run travel code hashes are separate."
+    }
+  ],
+  "rules": {
+    "teleport": false,
+    "spawn_or_inventory_grants": false,
+    "survivor_reset": false,
+    "game_settings_changed": false,
+    "revive": false
+  },
+  "limits": "Installed-game JSON and mocked Lua tests establish local state-machine behavior, not live networking or pathfinding. Gameplay is attributed to each round's source hashes. The delegated survival task passed one complete night, but manual navigation after it ended was followed by death during an unlit night; general unattended survival is not validated. Science-machine, backpack, tool-work, and combat outcomes remain unverified. Ghost replica vitals are not treated as evidence of revival.",
+  "tests": {
+    "native_windows": {
+      "passed": 63,
+      "failed": 0,
+      "skipped": 2,
+      "skip_reasons": [
+        "macOS installer symlinks require Windows privileges",
+        "destination-symlink fixture skips Windows privileges"
+      ]
+    },
+    "installed_json_lua": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0
+    },
+    "wsl_npm_test": "passed all eight test files with explicit installed DST_GAME_DIR",
+    "git_diff_check": "passed"
+  },
+  "final_survivor": {
+    "prefab": "wilson",
+    "lifecycle": "ghost",
+    "alive": false,
+    "revived": false,
+    "reset_or_replaced": false
+  },
+  "post_run_changes": {
+    "guarded_travel": "Food/light/threat checks remain active across up to16 supplied waypoints; prepares light before departure; verifies arrivals and handles urgent lighting before completion. Unit/integration tested, not live tested.",
+    "threat_screening": "Candidate targets and direct route segments avoid observed threats within10 units; this is not a proof of native pathfinder route safety.",
+    "source_sha256": {
+      "src/survival.mjs": "296864afcaf2a01f0d9ed45dc7a1bd06796f39fa3ef55dcc8ca7febe0c395e5f",
+      "src/tasks.mjs": "6f55362c827e8e3ae26a881a4870467653a592ef3162f43e9ce36e6b4cdc796d",
+      "src/tools.mjs": "06fa91677b572c5192216514b5295c100e91540ac29a2ae1a7e80a34875a7f0c"
+    }
+  }
+}

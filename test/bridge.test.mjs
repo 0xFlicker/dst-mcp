@@ -54,5 +54,18 @@ test('disconnects reject actions and expired work is never resent', () => {
   time += 46000;
   assert.equal(b.action(job.id).status, 'failed');
   assert.throws(() => b.command('harvest', { target_id: '12' }), /disconnected/);
-  assert.equal(b.exchange(packet('a', 2)).command, null);
+  const stop = b.exchange(packet('a', 2)).command;
+  assert.equal(stop.verb, 'stop', 'A timed out action must release real native controls on reconnect');
+  assert.notEqual(stop.id, job.id);
+});
+
+test('stop cancels a disconnected direct action locally and is delivered on reconnect', () => {
+  let time = 1000;
+  const b = new GameBridge({ clock: () => time });
+  b.exchange(packet('a', 1));
+  const move = b.command('move_to', { x: 1, z: 2 });
+  time += 6000;
+  const stop = b.command('stop', {});
+  assert.equal(b.action(move.id).status, 'cancelled');
+  assert.equal(b.exchange(packet('a', 2)).command.id, stop.id);
 });
