@@ -131,3 +131,304 @@ test('guarded travel interrupts for light and resumes the same waypoint before a
   exchange(frame(16, 'night', true), [{ id: next.id, status: 'succeeded' }]);
   assert.equal(b.tasks.status(task.id).status, 'succeeded');
 });
+
+test('spatial memory records fresh walking frames between actions, survives tasks, and clears for a new session', () => {
+  const { b, exchange } = harness();
+  const resource = { target_id: 'gold', prefab: 'rock2', action: 'MINE', products: ['goldnugget'], x: -20, z: 0 };
+  exchange(observed({ targets: [resource] }));
+  const task = b.tasks.start({ type: 'travel', waypoints: [{ x: 12, z: 0 }] });
+  // This test concerns memory rather than the travel plan; collect valid fresh
+  // walking positions even while a native action is running or the task ends.
+  for (let x = 4; x <= 40; x += 4) exchange(observed({ player: { x, z: 0 }, targets: [] }));
+  assert.equal(b.tasks.navigation.nodes.length, 11);
+  assert.equal(b.tasks.navigation.edges.length, 10);
+  assert.equal(b.tasks.navigation.resources[0].target_id, 'gold');
+  b.command('stop', {});
+  assert.equal(b.tasks.navigation.resources.length, 1, 'Stopping task execution does not erase witnessed terrain.');
+  exchange(observed(), [], 'new-session');
+  assert.equal(b.tasks.navigation.resources.length, 0);
+  assert.equal(b.tasks.navigation.nodes.length, 1);
+  assert.notEqual(b.tasks.status(task.id).status, 'running');
+});
+
+test('tasks without an explicit deadline keep running beyond 300 actions and elapsed time while safety remains active', () => {
+  const { b, exchange, advance } = harness();
+  const task = b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1000 });
+  assert.equal(task.deadline, null);
+  let child = exchange().command;
+  for (let count = 1; count <= 305; count += 1) {
+    advance(4000);
+    child = exchange(observed({ inventory: { counts: { cutgrass: count, torch: 1 },
+      items: [{ item_id: '10', prefab: 'torch', count: 1, location: 'inventory', percent: 1 }], equipped: {} } }),
+    [{ id: child.id, status: 'succeeded' }]).command;
+    assert.equal(child.verb, 'harvest');
+  }
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(b.tasks.status(task.id).steps, 305);
+  advance(6000);
+  assert.equal(b.tasks.status(task.id).status, 'failed');
+  assert.match(b.tasks.status(task.id).reason, /telemetry disconnected/);
+});
+
+test('a failed native den approach is blacklisted for that scout task', () => {
+  const { b, exchange } = harness();
+  const frame = observed({ targets: [], structures: [{ target_id: 'den', prefab: 'spiderden', x: 20, z: 0 }],
+    exploration_points: [{ x: 0, z: 12 }] });
+  exchange(frame);
+  b.tasks.start({ type: 'scout', prefab: 'spider' });
+  const approach = exchange(frame).command;
+  assert.deepEqual(approach.args, { x: 8, z: 0 });
+  const next = exchange(frame, [{ id: approach.id, status: 'failed', error: 'Blocked' }]).command;
+  assert.deepEqual(b.tasks.active.memory.failed_scout_dens, ['den']);
+  assert.deepEqual(next.args, { x: 0, z: 12 });
+});
+
+test('native busy does not blacklist a den or erase a remembered return edge', () => {
+  const { b, exchange } = harness();
+  const frame = observed({ targets: [], structures: [{ target_id: 'den', prefab: 'spiderden', x: 20, z: 0 }],
+    exploration_points: [{ x: 0, z: 12 }] });
+  exchange(frame);
+  b.tasks.start({ type: 'scout', prefab: 'spider' });
+  const approach = exchange(frame).command;
+  const retry = exchange(frame, [{ id: approach.id, status: 'failed',
+    error: 'Player is busy; wait for the current animation' }]).command;
+  assert.equal(b.tasks.active.memory.failed_scout_dens, undefined);
+  assert.deepEqual(retry.args, approach.args);
+
+  b.tasks.cancel();
+  exchange(frame, [{ id: retry.id, status: 'succeeded' }]);
+  const origin = observed({ targets: [], player: { ...frame.player, x: 4 } });
+  exchange(origin);
+  const navigation = b.tasks.navigation;
+  assert.equal(navigation.edges.length, 1);
+  navigation.resources = [{ target_id: 'old', prefab: 'carrot', products: ['carrot'], action: 'PICK',
+    x: -8, z: 0, anchor: navigation.nodes.find(node => node.x === 0).id }];
+  b.tasks.start({ type: 'gather', product: 'carrot', count: 1 });
+  const move = exchange(origin).command;
+  assert.deepEqual(move.args, { x: 0, z: 0 });
+  assert.ok(b.tasks.active.plan.navigation);
+  const repeated = exchange(origin, [{ id: move.id, status: 'failed',
+    error: 'Player is busy; wait for the current animation' }]).command;
+  assert.equal(b.tasks.navigation.edges.length, 1);
+  assert.equal(b.tasks.navigation.resources.length, 1);
+  assert.deepEqual(repeated.args, move.args);
+});
+
+test('explicit retreat keeps moving after observed attacks but unknown damage still stops it', () => {
+  const { b, exchange } = harness();
+  const frame = observed({ threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }],
+    exploration_points: [{ x: -12, z: 0 }], targets: [] });
+  exchange(frame);
+  const task = b.tasks.start({ type: 'retreat' });
+  const move = exchange(frame).command;
+  assert.deepEqual(move.args, { x: -12, z: 0 });
+  assert.equal(exchange({ ...frame, player: { ...frame.player, x: -4 },
+    threats: [{ prefab: 'tallbird', x: -1, z: 0, distance: 3 }] }).command.id, move.id);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  exchange({ ...frame, player: { ...frame.player, health: { current: 130 } } });
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  exchange({ ...frame, threats: [], player: { ...frame.player, health: { current: 100 } } });
+  assert.equal(b.tasks.status(task.id).status, 'failed');
+  assert.match(b.tasks.status(task.id).reason, /Health fell/);
+});
+
+test('ordinary work switches to emergency retreat, survives observed damage, then resumes after clearance', () => {
+  const { b, exchange } = harness();
+  const task = start(b), gather = exchange().command;
+  const near = observed({ threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }],
+    exploration_points: [{ x: -12, z: 0 }] });
+  assert.equal(exchange(near).command, null);
+  assert.equal(b.action(gather.id).status, 'cancelled');
+  assert.equal(b.tasks.status(task.id).emergency_retreat, true);
+  const stop = exchange(near).command;
+  const escape = exchange(near, [{ id: stop.id, status: 'succeeded' }]).command;
+  assert.deepEqual(escape.args, { x: -12, z: 0 });
+  const hurt = { ...near, player: { ...near.player, x: -4, health: { current: 60 } },
+    threats: [{ prefab: 'tallbird', x: -1, z: 0, distance: 3 }], exploration_points: [{ x: -16, z: 0 }] };
+  assert.equal(exchange(hurt).command.id, escape.id, 'Another observed attack must not freeze escape.');
+  const distant = observed({ player: { ...near.player, x: -12, health: { current: 60 } },
+    threats: [{ prefab: 'spider_warrior', x: 9, z: 0, distance: 21 }], exploration_points: [{ x: -24, z: 0 }] });
+  const further = exchange(distant, [{ id: escape.id, status: 'succeeded' }]).command;
+  assert.equal(further.verb, 'move_to');
+  assert.equal(b.tasks.status(task.id).emergency_retreat, true);
+  const farther = { ...distant, player: { ...distant.player, x: -24 },
+    threats: [{ prefab: 'spider_warrior', x: 3, z: 0, distance: 27 }], exploration_points: [{ x: -36, z: 0 }] };
+  const finalLeg = exchange(farther, [{ id: further.id, status: 'succeeded' }]).command;
+  assert.equal(finalLeg.verb, 'move_to');
+  assert.equal(b.tasks.status(task.id).emergency_retreat, true);
+  const clear = { ...farther, player: { ...farther.player, x: -36 },
+    threats: [{ prefab: 'spider_warrior', x: -1, z: 0, distance: 35 }] };
+  const resumed = exchange(clear, [{ id: finalLeg.id, status: 'succeeded' }]).command;
+  assert.equal(resumed.verb, 'harvest');
+  assert.equal(b.tasks.status(task.id).emergency_retreat, false);
+});
+
+test('low-health emergency escape runs before the original activity floor, and explicit stop never resumes it', () => {
+  const { b, exchange } = harness();
+  const task = start(b);
+  exchange();
+  const hurt = observed({ player: { x: 0, z: 0, health: { current: 20 }, hunger: { current: 100 } },
+    threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }], exploration_points: [{ x: -12, z: 0 }] });
+  exchange(hurt);
+  const release = exchange(hurt).command;
+  const escape = exchange(hurt, [{ id: release.id, status: 'succeeded' }]).command;
+  assert.equal(escape.verb, 'move_to');
+  const stop = b.command('stop', {});
+  assert.equal(b.tasks.status(task.id).status, 'cancelled');
+  exchange(hurt, [{ id: stop.id, status: 'succeeded' }]);
+  assert.equal(b.tasks.active, null);
+  assert.equal(b.active, null);
+});
+
+test('emergency escape preserves immediate lighting and fails explicitly without a visible exit', () => {
+  const { b, exchange } = harness();
+  const task = start(b);
+  exchange();
+  const dark = observed({ world: { day: 1, phase: 'night', time_to_night: 0 },
+    threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }], exploration_points: [{ x: -12, z: 0 }] });
+  exchange(dark);
+  const stop = exchange(dark).command;
+  assert.equal(exchange(dark, [{ id: stop.id, status: 'succeeded' }]).command.verb, 'equip');
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  const isolated = harness();
+  const blocked = start(isolated.b);
+  isolated.exchange(observed({ threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }], exploration_points: [] }));
+  assert.equal(isolated.b.tasks.status(blocked.id).status, 'failed');
+  assert.match(isolated.b.tasks.status(blocked.id).reason, /no currently observed clear escape/);
+});
+
+test('delegated butterfly attacks are interrupted for night light before the recovery task continues', () => {
+  const { b, exchange } = harness();
+  const axe = { item_id: 'axe', prefab: 'axe', count: 1, location: 'equipped', equipped: 'hands' };
+  const torch = { item_id: 'torch', prefab: 'torch', count: 1, location: 'inventory', percent: 1 };
+  const frame = observed({ player: { x: 0, z: 0, health: { current: 7 }, hunger: { current: 100 } },
+    inventory: { counts: { axe: 1, torch: 1 }, items: [axe, torch], equipped: { hands: axe } },
+    targets: [{ target_id: 'butterfly', prefab: 'butterfly', action: 'ATTACK', attackable: true, x: 3, z: 0, distance: 3 }] });
+  exchange(frame);
+  const task = b.tasks.start({ type: 'recover', target_health: 100 });
+  const attack = exchange(frame).command;
+  assert.equal(attack.verb, 'attack');
+  assert.equal(exchange(frame).command.id, attack.id, 'Living low-health recovery remains active during a neutral hunt.');
+  const dark = { ...frame, world: { day: 1, phase: 'night', time_to_night: 0 } };
+  exchange(dark);
+  assert.equal(b.action(attack.id).status, 'cancelled');
+  const stop = exchange(dark).command;
+  const equip = exchange(dark, [{ id: stop.id, status: 'succeeded' }]).command;
+  assert.deepEqual(equip.args, { item_id: 'torch' });
+  assert.equal(b.tasks.status(task.id).status, 'running');
+});
+
+test('retreat stops and replans when a fresh threat moves ahead of its remaining route', () => {
+  const { b, exchange } = harness();
+  const initial = observed({ threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }],
+    exploration_points: [{ x: -12, z: 0 }], targets: [] });
+  exchange(initial);
+  const task = b.tasks.start({ type: 'retreat' });
+  const move = exchange(initial).command;
+  const changed = { ...initial, player: { ...initial.player, x: -4 },
+    threats: [{ prefab: 'tallbird', x: -6, z: 0, distance: 2 }],
+    exploration_points: [{ x: 8, z: 0 }] };
+  assert.equal(exchange(changed).command, null);
+  assert.equal(b.action(move.id).status, 'cancelled');
+  assert.equal(b.tasks.status(task.id).status, 'running', 'A changed escape route replans instead of ending the retreat.');
+  const stop = exchange(changed).command;
+  assert.equal(stop.verb, 'stop');
+  const replacement = exchange(changed, [{ id: stop.id, status: 'succeeded' }]).command;
+  assert.deepEqual(replacement.args, { x: 8, z: 0 });
+  assert.deepEqual(b.tasks.active.memory.failed_moves, [], 'Safety replanning must not blacklist traversable ground.');
+});
+
+test('retreat light interruption still precedes movement when fresh danger is ahead', () => {
+  const { b, exchange } = harness();
+  const initial = observed({ threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }],
+    exploration_points: [{ x: -12, z: 0 }], targets: [] });
+  exchange(initial);
+  const task = b.tasks.start({ type: 'retreat' });
+  exchange(initial);
+  const changed = { ...initial, world: { day: 1, phase: 'night', time_to_night: 0 },
+    player: { ...initial.player, x: -4 }, threats: [{ prefab: 'tallbird', x: -6, z: 0, distance: 2 }],
+    exploration_points: [{ x: 8, z: 0 }] };
+  exchange(changed);
+  const stop = exchange(changed).command;
+  const light = exchange(changed, [{ id: stop.id, status: 'succeeded' }]).command;
+  assert.equal(light.verb, 'equip');
+  assert.equal(b.tasks.status(task.id).status, 'running');
+});
+
+test('actual frontier arrival records a bounded inspected lookout before another plan', () => {
+  const { b, exchange } = harness();
+  const a = { x: 535.21624755859, z: 87.341827392578 };
+  const target = { x: 538.11737060547, z: 84.440582275391 };
+  const frontier = { x: target.x, z: target.z + 12, anchor: 2 };
+  const frame = observed({ player: { x: a.x, z: a.z, health: { current: 150 }, hunger: { current: 100 } }, targets: [] });
+  exchange(frame);
+  b.tasks.navigation = { ...b.tasks.navigation, nodes: [{ ...a, id: 1 }, { ...target, id: 2 }],
+    last: 1, next_id: 3, edges: [{ a: 1, b: 2, key: '1:2' }], frontiers: [frontier] };
+  b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1 });
+  const move = exchange(frame).command;
+  assert.deepEqual(move.args, target);
+  const job = b.tasks.active;
+  exchange({ ...frame, player: { ...frame.player, x: 537.45550537109, z: 85.102508544922 } },
+    [{ id: move.id, status: 'succeeded' }]);
+  assert.deepEqual(job.memory.inspected_frontiers, [{ x: frontier.x, z: frontier.z }]);
+  assert.equal(job.memory.return_target, null);
+});
+
+test('damage during a safe retreat remainder does not require a new exploration exit', () => {
+  const { b, exchange } = harness();
+  const initial = observed({ player: { x: 0, z: 0, health: { current: 100 }, hunger: { current: 100 } },
+    threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }], exploration_points: [{ x: -12, z: 0 }] });
+  exchange(initial);
+  const task = b.tasks.start({ type: 'retreat' });
+  const move = exchange(initial).command;
+  const hurt = { ...initial, player: { ...initial.player, x: -8, health: { current: 80 } },
+    threats: [{ prefab: 'tallbird', x: -5, z: 0, distance: 3 }], exploration_points: [] };
+  assert.equal(exchange(hurt).command.id, move.id);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(b.action(move.id).status, 'running');
+  const blocked = { ...hurt, player: { ...hurt.player, health: { current: 60 } },
+    threats: [{ prefab: 'tallbird', x: -10, z: 0, distance: 2 }] };
+  exchange(blocked);
+  assert.equal(b.tasks.status(task.id).status, 'failed', 'An unsafe remainder with no other exit must still fail explicitly.');
+  assert.equal(b.action(move.id).status, 'cancelled');
+});
+
+test('gap retreat preserves its exception, tolerates pursuers behind, and replans for a new blocked gap', () => {
+  const { b, exchange } = harness();
+  const initial = observed({ threats: [[-2, 0], [2, 0], [0, -2], [0, 2]].map(([x, z], i) =>
+    ({ target_id: String(i), prefab: 'spider', x, z, distance: 2 })),
+  exploration_points: [{ x: -Math.sqrt(72), z: -Math.sqrt(72) }], targets: [] });
+  exchange(initial);
+  const task = b.tasks.start({ type: 'retreat' });
+  const move = exchange(initial).command;
+  assert.equal(b.tasks.status(task.id).plan.retreat_route.kind, 'gap');
+  assert.equal(exchange(initial).command.id, move.id, 'The initial nonmonotonic gap must remain active.');
+  const hurt = { ...initial, player: { ...initial.player, x: -7, z: -7, health: { current: 130 } },
+    threats: initial.threats.map(threat => ({ ...threat, x: -6, z: -6, distance: Math.sqrt(2) })), exploration_points: [] };
+  assert.equal(exchange(hurt).command.id, move.id, 'Damage with following pursuers and a valid short remainder must not freeze escape.');
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  const blocked = { ...hurt, threats: [...hurt.threats,
+    { target_id: 'new', prefab: 'spider_warrior', x: -8, z: -8, distance: Math.sqrt(2) }] };
+  exchange(blocked);
+  assert.equal(b.action(move.id).status, 'cancelled');
+  assert.equal(b.tasks.status(task.id).status, 'running', 'A newly blocked gap replans while guards stay active.');
+});
+
+test('a transient native busy rejection waits and retries the same usable retreat exit', () => {
+  const { b, exchange } = harness();
+  const initial = observed({ threats: [{ target_id: 'spider', prefab: 'spider', x: 2, z: 0, distance: 2 }],
+    exploration_points: [{ x: -12, z: 0 }], targets: [] });
+  exchange(initial);
+  const task = b.tasks.start({ type: 'retreat' });
+  const move = exchange(initial).command;
+  const busy = { ...initial, player: { ...initial.player, busy: true } };
+  assert.equal(exchange(busy, [{ id: move.id, status: 'failed',
+    error: '[string "../mods/dst_mcp/modmain.lua"]:335: Player is busy; wait for the current animation' }]).command, null);
+  assert.deepEqual(b.tasks.active.memory.failed_moves, []);
+  assert.deepEqual(b.tasks.active.memory.failures, {});
+  const retry = exchange(initial).command;
+  assert.deepEqual(retry.args, move.args);
+  assert.notEqual(retry.id, move.id);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(b.tasks.status(task.id).recent_actions[0].status, 'failed', 'History retains the actual error.');
+});

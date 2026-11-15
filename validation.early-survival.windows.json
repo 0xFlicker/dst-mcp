@@ -1,0 +1,1115 @@
+{
+  "platform": "native Windows x64",
+  "game_build": "762172",
+  "base_commit": "bd13273d4209b5489b9dddafbed135a4b588ee89",
+  "world": "Fresh isolated iteration-01, normal survival mode; historical ghost world untouched",
+  "status": "All requested early-survival milestones verified through live native Windows gameplay; survivor saved alive with equipment restored",
+  "milestones": [
+    {
+      "goal": {
+        "type": "science_and_backpack"
+      },
+      "status": "succeeded",
+      "reason": "A science machine has been observed and the backpack is equipped.",
+      "world": {
+        "day": 1,
+        "time_to_day": 99.034622192383,
+        "phase": "dusk",
+        "time_to_night": 39.034622192383,
+        "season": "autumn",
+        "time": 0.79367787043254
+      },
+      "health": {
+        "percent": 1,
+        "current": 150
+      },
+      "hunger": {
+        "percent": 0.79333333333333,
+        "current": 119
+      },
+      "inventory": {
+        "carrot": 0,
+        "twigs": 5,
+        "axe": 1,
+        "cutgrass": 4,
+        "pickaxe": 1,
+        "backpack": 1
+      },
+      "equipment": {
+        "hands": {
+          "prefab": "axe",
+          "percent": 0.8
+        },
+        "body": {
+          "prefab": "backpack"
+        }
+      },
+      "structures": [
+        {
+          "prefab": "researchlab",
+          "x": 341,
+          "z": -54.5
+        }
+      ]
+    },
+    {
+      "goal": {
+        "type": "craft",
+        "recipe": "axe",
+        "count": 1
+      },
+      "status": "succeeded",
+      "reason": "Inventory contains 1 axe.",
+      "world": {
+        "day": 1,
+        "time_to_day": 98.234634399414,
+        "phase": "dusk",
+        "time_to_night": 38.234634399414,
+        "season": "autumn",
+        "time": 0.79534451166789
+      },
+      "health": {
+        "percent": 1,
+        "current": 150
+      },
+      "hunger": {
+        "percent": 0.79333333333333,
+        "current": 119
+      },
+      "inventory": {
+        "carrot": 0,
+        "twigs": 5,
+        "axe": 1,
+        "cutgrass": 4,
+        "pickaxe": 1,
+        "backpack": 1
+      },
+      "equipment": {
+        "hands": {
+          "prefab": "axe",
+          "percent": 0.8
+        },
+        "body": {
+          "prefab": "backpack"
+        }
+      },
+      "structures": [
+        {
+          "prefab": "researchlab",
+          "x": 341,
+          "z": -54.5
+        }
+      ]
+    },
+    {
+      "goal": {
+        "type": "craft",
+        "recipe": "pickaxe",
+        "count": 1
+      },
+      "status": "succeeded",
+      "reason": "Inventory contains 1 pickaxe.",
+      "world": {
+        "day": 1,
+        "time_to_day": 97.167984008789,
+        "phase": "dusk",
+        "time_to_night": 37.167984008789,
+        "season": "autumn",
+        "time": 0.79756669998169
+      },
+      "health": {
+        "percent": 1,
+        "current": 150
+      },
+      "hunger": {
+        "percent": 0.79333333333333,
+        "current": 119
+      },
+      "inventory": {
+        "carrot": 0,
+        "twigs": 5,
+        "axe": 1,
+        "cutgrass": 4,
+        "pickaxe": 1,
+        "backpack": 1
+      },
+      "equipment": {
+        "hands": {
+          "prefab": "axe",
+          "percent": 0.8
+        },
+        "body": {
+          "prefab": "backpack"
+        }
+      },
+      "structures": [
+        {
+          "prefab": "researchlab",
+          "x": 341,
+          "z": -54.5
+        }
+      ]
+    },
+    {
+      "goal": {
+        "type": "craft",
+        "recipe": "shovel",
+        "count": 1
+      },
+      "status": "succeeded",
+      "reason": "Inventory contains 1 shovel.",
+      "world": {
+        "day": 2,
+        "time_to_day": 0,
+        "phase": "day",
+        "time_to_night": 417.13484191895,
+        "season": "autumn",
+        "time": 0.0059690793355306
+      },
+      "health": {
+        "percent": 1,
+        "current": 150
+      },
+      "hunger": {
+        "percent": 0.68666666666667,
+        "current": 103
+      },
+      "inventory": {
+        "carrot": 0,
+        "backpack": 1,
+        "twigs": 2,
+        "axe": 1,
+        "cutgrass": 2,
+        "torch": 1,
+        "pickaxe": 1,
+        "shovel": 1
+      },
+      "equipment": {
+        "hands": {
+          "prefab": "torch",
+          "percent": 0.5
+        },
+        "body": {
+          "prefab": "backpack"
+        }
+      },
+      "structures": [
+        {
+          "prefab": "researchlab",
+          "x": 341,
+          "z": -54.5
+        }
+      ]
+    },
+    {
+      "goal": {
+        "type": "craft",
+        "recipe": "armorwood",
+        "count": 1
+      },
+      "status": "succeeded",
+      "reason": "Inventory contains 1 armorwood.",
+      "world": {
+        "day": 2,
+        "time_to_day": 0,
+        "phase": "day",
+        "time_to_night": 349.78712463379,
+        "season": "autumn",
+        "time": 0.14627682367961
+      },
+      "health": {
+        "percent": 1,
+        "current": 150
+      },
+      "hunger": {
+        "percent": 0.62,
+        "current": 93
+      },
+      "inventory": {
+        "twigs": 2,
+        "axe": 1,
+        "pickaxe": 1,
+        "armorwood": 1,
+        "torch": 1,
+        "cutgrass": 2,
+        "backpack": 1,
+        "carrot": 0,
+        "shovel": 1
+      },
+      "equipment": {
+        "hands": {
+          "prefab": "axe",
+          "percent": 0.45
+        },
+        "body": {
+          "prefab": "backpack"
+        }
+      },
+      "structures": [
+        {
+          "prefab": "researchlab",
+          "x": 341,
+          "z": -54.5
+        }
+      ]
+    }
+  ],
+  "night": [
+    {
+      "at": "2026-11-15T05:59:27.472Z",
+      "world": {
+        "day": 1,
+        "time_to_day": 18.202178955078,
+        "phase": "night",
+        "time_to_night": 0,
+        "season": "autumn",
+        "time": 0.96207879384359
+      },
+      "health": {
+        "percent": 1,
+        "current": 150
+      },
+      "equipped": {
+        "hands": {
+          "equipped": "hands",
+          "can_eat": false,
+          "count": 1,
+          "slot": "hands",
+          "item_id": "104573",
+          "percent": 0.64,
+          "prefab": "torch",
+          "location": "equipped"
+        },
+        "body": {
+          "equipped": "body",
+          "count": 1,
+          "slot": "body",
+          "item_id": "104232",
+          "can_eat": false,
+          "prefab": "backpack",
+          "location": "equipped"
+        }
+      }
+    },
+    {
+      "at": "2026-11-15T06:00:07.631Z",
+      "world": {
+        "day": 2,
+        "time_to_day": 0,
+        "phase": "day",
+        "time_to_night": 397.93074035645,
+        "season": "autumn",
+        "time": 0.045977624257406
+      },
+      "health": {
+        "percent": 1,
+        "current": 150
+      },
+      "equipped": {
+        "hands": {
+          "equipped": "hands",
+          "can_eat": false,
+          "count": 1,
+          "slot": "hands",
+          "item_id": "103890",
+          "percent": 0.67,
+          "prefab": "axe",
+          "location": "equipped"
+        },
+        "body": {
+          "equipped": "body",
+          "count": 1,
+          "slot": "body",
+          "item_id": "104232",
+          "can_eat": false,
+          "prefab": "backpack",
+          "location": "equipped"
+        }
+      }
+    }
+  ],
+  "server_shutdown": {
+    "saved": true,
+    "exit_code": 0
+  },
+  "limits": [
+    "Normal native gameplay with Lag Compensation OFF; no grants, teleports, hidden authoritative queries, or setting changes.",
+    "Gold mining/collection and crafting are live verified; gold-specific remembered return and distant science-machine return remain unit-tested only.",
+    "Remembered food return and guarded night travel ran live. Frontier/den-return fixes were loaded during successful scouting; specific route branches still need distinct trace evidence.",
+    "One armored axe spider kill is verified. Earlier battles and escapes caused substantial damage; this is not evidence of general combat safety or guaranteed unattended survival.",
+    "The new ground-backpack craft-result verifier is harness-tested; final live acceptance exercised pickup-first recovery of the existing crafted backpack."
+  ],
+  "native_crafting": [
+    {
+      "at": "2026-11-15T05:57:00.443Z",
+      "recipe": "pickaxe",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T05:57:22.874Z",
+      "recipe": "axe",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T05:58:04.181Z",
+      "recipe": "researchlab",
+      "built": true,
+      "x": 341.22229003906,
+      "z": -54.461826324463
+    },
+    {
+      "at": "2026-11-15T05:58:05.530Z",
+      "recipe": "backpack",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T05:58:32.411Z",
+      "recipe": "torch",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T05:59:47.859Z",
+      "recipe": "shovel",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T06:00:42.051Z",
+      "recipe": "rope",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T06:00:50.877Z",
+      "recipe": "rope",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T06:00:55.342Z",
+      "recipe": "armorwood",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T06:18:43.206Z",
+      "recipe": "torch",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T07:44:47.862Z",
+      "recipe": "axe",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T07:45:07.897Z",
+      "recipe": "rope",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T07:45:14.752Z",
+      "recipe": "rope",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T07:45:16.104Z",
+      "recipe": "armorwood",
+      "gained": 1
+    },
+    {
+      "at": "2026-11-15T07:46:30.010Z",
+      "recipe": "torch",
+      "gained": 1
+    }
+  ],
+  "native_work": [
+    {
+      "at": "2026-11-15T05:57:09.995Z",
+      "action": "MINE",
+      "depleted": true,
+      "drops": [
+        "rocks",
+        "flint",
+        "goldnugget",
+        "rocks",
+        "rocks",
+        "flint"
+      ]
+    },
+    {
+      "at": "2026-11-15T05:57:32.939Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log",
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T05:57:48.406Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log",
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T05:58:24.939Z",
+      "action": "MINE",
+      "depleted": true,
+      "drops": [
+        "flint",
+        "rocks",
+        "rocks",
+        "nitre",
+        "rocks",
+        "flint"
+      ]
+    },
+    {
+      "at": "2026-11-15T05:59:58.042Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log",
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T06:00:01.263Z",
+      "action": "DIG",
+      "depleted": true,
+      "drops": [
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T06:00:12.474Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log",
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T06:00:15.587Z",
+      "action": "DIG",
+      "depleted": true,
+      "drops": [
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T06:00:30.323Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log",
+        "log",
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T07:44:22.009Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log",
+        "log",
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T07:44:25.746Z",
+      "action": "DIG",
+      "depleted": true,
+      "drops": [
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T07:44:28.129Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": []
+    },
+    {
+      "at": "2026-11-15T07:44:30.000Z",
+      "action": "DIG",
+      "depleted": true,
+      "drops": [
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T07:44:52.329Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T07:44:55.336Z",
+      "action": "DIG",
+      "depleted": true,
+      "drops": [
+        "log"
+      ]
+    },
+    {
+      "at": "2026-11-15T07:45:05.719Z",
+      "action": "CHOP",
+      "depleted": true,
+      "drops": [
+        "log",
+        "log"
+      ]
+    }
+  ],
+  "food": [
+    {
+      "at": "2026-11-15T06:33:23.640Z",
+      "health_before": 110,
+      "hunger_before": 35,
+      "hunger_after": 40,
+      "consumed": 1,
+      "health_after": 110,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T06:33:54.787Z",
+      "health_before": 110,
+      "hunger_before": 35,
+      "hunger_after": 40,
+      "consumed": 1,
+      "health_after": 110,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T06:34:30.275Z",
+      "health_before": 110,
+      "hunger_before": 35,
+      "hunger_after": 44,
+      "consumed": 1,
+      "health_after": 110,
+      "product": "berries"
+    },
+    {
+      "at": "2026-11-15T06:35:42.015Z",
+      "health_before": 110,
+      "hunger_before": 33,
+      "hunger_after": 38,
+      "consumed": 1,
+      "health_after": 110,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T06:36:00.388Z",
+      "health_before": 110,
+      "hunger_before": 35,
+      "hunger_after": 44,
+      "consumed": 1,
+      "health_after": 110,
+      "product": "berries"
+    },
+    {
+      "at": "2026-11-15T06:37:06.302Z",
+      "health_before": 110,
+      "hunger_before": 34,
+      "hunger_after": 44,
+      "consumed": 1,
+      "health_after": 110,
+      "product": "berries"
+    },
+    {
+      "at": "2026-11-15T06:50:03.802Z",
+      "health_before": 60,
+      "hunger_before": 30,
+      "hunger_after": 35,
+      "consumed": 1,
+      "health_after": 60,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T06:50:11.067Z",
+      "health_before": 60,
+      "hunger_before": 34,
+      "hunger_after": 46,
+      "consumed": 1,
+      "health_after": 61,
+      "product": "carrot"
+    },
+    {
+      "at": "2026-11-15T06:51:24.921Z",
+      "health_before": 61,
+      "hunger_before": 35,
+      "hunger_after": 47,
+      "consumed": 1,
+      "health_after": 62,
+      "product": "carrot"
+    },
+    {
+      "at": "2026-11-15T07:04:56.497Z",
+      "health_before": 62,
+      "hunger_before": 35,
+      "hunger_after": 40,
+      "consumed": 1,
+      "health_after": 62,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T07:05:29.913Z",
+      "health_before": 62,
+      "hunger_before": 35,
+      "hunger_after": 39,
+      "consumed": 1,
+      "health_after": 62,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T07:06:00.848Z",
+      "health_before": 62,
+      "hunger_before": 35,
+      "hunger_after": 44,
+      "consumed": 1,
+      "health_after": 62,
+      "product": "berries"
+    },
+    {
+      "at": "2026-11-15T07:07:03.222Z",
+      "health_before": 62,
+      "hunger_before": 34,
+      "hunger_after": 39,
+      "consumed": 1,
+      "health_after": 62,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T07:07:43.498Z",
+      "health_before": 62,
+      "hunger_before": 33,
+      "hunger_after": 38,
+      "consumed": 1,
+      "health_after": 62,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T07:08:27.211Z",
+      "health_before": 62,
+      "hunger_before": 31,
+      "hunger_after": 36,
+      "consumed": 1,
+      "health_after": 62,
+      "product": "seeds"
+    },
+    {
+      "at": "2026-11-15T07:08:41.126Z",
+      "health_before": 62,
+      "hunger_before": 34,
+      "hunger_after": 46,
+      "consumed": 1,
+      "health_after": 63,
+      "product": "carrot"
+    },
+    {
+      "at": "2026-11-15T07:09:05.319Z",
+      "health_before": 63,
+      "hunger_before": 43,
+      "hunger_after": 68,
+      "consumed": 1,
+      "health_after": 103,
+      "product": "butter"
+    },
+    {
+      "at": "2026-11-15T07:09:22.654Z",
+      "health_before": 103,
+      "hunger_before": 65,
+      "hunger_after": 75,
+      "consumed": 1,
+      "health_after": 111,
+      "product": "butterflywings"
+    },
+    {
+      "at": "2026-11-15T07:09:37.384Z",
+      "health_before": 111,
+      "hunger_before": 73,
+      "hunger_after": 82,
+      "consumed": 1,
+      "health_after": 119,
+      "product": "butterflywings"
+    },
+    {
+      "at": "2026-11-15T07:09:51.699Z",
+      "health_before": 119,
+      "hunger_before": 80,
+      "hunger_after": 89,
+      "consumed": 1,
+      "health_after": 127,
+      "product": "butterflywings"
+    },
+    {
+      "at": "2026-11-15T07:36:25.320Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 7,
+      "health_after": 15,
+      "hunger_before": 36,
+      "hunger_after": 45
+    },
+    {
+      "at": "2026-11-15T07:36:37.053Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 15,
+      "health_after": 23,
+      "hunger_before": 43,
+      "hunger_after": 53
+    },
+    {
+      "at": "2026-11-15T07:36:49.615Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 23,
+      "health_after": 31,
+      "hunger_before": 51,
+      "hunger_after": 60
+    },
+    {
+      "at": "2026-11-15T07:37:06.957Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 31,
+      "health_after": 39,
+      "hunger_before": 58,
+      "hunger_after": 67
+    },
+    {
+      "at": "2026-11-15T07:37:17.340Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 39,
+      "health_after": 47,
+      "hunger_before": 66,
+      "hunger_after": 75
+    },
+    {
+      "at": "2026-11-15T07:38:30.930Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 55,
+      "health_after": 63,
+      "hunger_before": 74,
+      "hunger_after": 83
+    },
+    {
+      "at": "2026-11-15T07:38:48.785Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 63,
+      "health_after": 71,
+      "hunger_before": 80,
+      "hunger_after": 90
+    },
+    {
+      "at": "2026-11-15T07:39:09.335Z",
+      "product": "butterflywings",
+      "consumed": 1,
+      "health_before": 71,
+      "health_after": 79,
+      "hunger_before": 87,
+      "hunger_after": 96
+    }
+  ],
+  "verified_pickups": {
+    "cutgrass": 16,
+    "twigs": 15,
+    "flint": 5,
+    "goldnugget": 1,
+    "log": 12,
+    "rocks": 4,
+    "seeds": 3,
+    "berries": 3
+  },
+  "verification": {
+    "passed": 107,
+    "failed": 0,
+    "skipped": 2,
+    "installed_game_lua_harnesses": "both passed",
+    "scope": "Final native Windows full suite including shadow-hostility and ground-backpack regressions"
+  },
+  "latest_saved_checkpoint": {
+    "day": 8,
+    "phase": "day",
+    "health": 119,
+    "hunger": 80,
+    "sanity": 84,
+    "alive": true,
+    "shutdown_saved": true,
+    "server_exit_code": 0,
+    "client_closed": true,
+    "bridge_stopped": true
+  },
+  "combat": {
+    "spider_kill_confirmed": true,
+    "initial_unarmored_attempt": {
+      "health_before": 150,
+      "health_after": 110,
+      "outcome": "Native health safety interruption; no kill confirmed"
+    },
+    "later_tallbird_damage": {
+      "health_before": 110,
+      "health_after": 60,
+      "outcome": "Hit after scout proximity failure; saved alive. Automatic emergency retreat added afterward."
+    },
+    "armored_axe_battle": {
+      "at": "2026-11-15T07:12:57.366Z",
+      "health_before": 127,
+      "health_after_kill": 119,
+      "killed": "spider",
+      "weapon": "axe",
+      "armor": "armorwood",
+      "post_battle_retreat": "Initially blocked by surrounding spiders; saved alive at95. Gap escape then reached83; premature20-unit completion let a warrior pursue during resumed gathering, break armor, and reduce health to7. Wider35-unit retreat and natural healing followed."
+    }
+  },
+  "recovery_attempt": {
+    "armor_equipped": true,
+    "night_retreat_completed": true,
+    "daylight_reached": true,
+    "health_before": 60,
+    "health_after": 62,
+    "healing_source": "two ordinary carrots",
+    "butterfly_attack": "Historical failed chase: timed out with no kill confirmed. Close-approach repair later passed the separate recovery record."
+  },
+  "guarded_night_return": {
+    "at": "2026-11-15T07:08:26.185Z",
+    "goal": {
+      "type": "recover",
+      "target_health": 120
+    },
+    "reason": "Return along observed ground to look for last-seen food.",
+    "world": {
+      "day": 5,
+      "time_to_day": 43.376892089844,
+      "phase": "night",
+      "time_to_night": 0,
+      "season": "autumn",
+      "time": 0.90963147481283
+    },
+    "health": 62,
+    "hunger": 34,
+    "equipment": {
+      "hands": "torch",
+      "fuel": 0.88,
+      "body": "armorwood"
+    },
+    "recent_moves": [
+      {
+        "destination": {
+          "x": 413.27438354492,
+          "z": 23.690288543701
+        },
+        "arrival": {
+          "z": 23.682500839233,
+          "x": 413.25698852539
+        }
+      },
+      {
+        "destination": {
+          "x": 417.64880371094,
+          "z": 25.659605026245
+        },
+        "arrival": {
+          "z": 25.469455718994,
+          "x": 417.22644042969
+        }
+      },
+      {
+        "destination": {
+          "x": 421.99984741211,
+          "z": 27.659358978271
+        },
+        "arrival": {
+          "z": 27.534809112549,
+          "x": 421.72882080078
+        }
+      },
+      {
+        "destination": {
+          "x": 426.12026977539,
+          "z": 30.304595947266
+        },
+        "arrival": {
+          "z": 30.175148010254,
+          "x": 425.91735839844
+        }
+      }
+    ]
+  },
+  "latest_mod_sha256": "f16d5260690f7dceaceecf43f09e5c6326227899a07fa8481d5f7044a75d805b",
+  "native_kills": [
+    {
+      "at": "2026-11-15T07:09:03.970Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:09:21.304Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:09:35.726Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:09:50.451Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:12:57.306Z",
+      "prefab": "spider",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:36:23.761Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:36:35.496Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:36:48.264Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:37:05.089Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:37:15.992Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:37:30.723Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:38:29.579Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:38:47.228Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:39:07.985Z",
+      "prefab": "butterfly",
+      "killed": true
+    },
+    {
+      "at": "2026-11-15T07:39:31.772Z",
+      "prefab": "butterfly",
+      "killed": true
+    }
+  ],
+  "recovery": {
+    "status": "succeeded",
+    "target_health": 120,
+    "observed_health": 127,
+    "verified_kills": 4,
+    "healing_foods": {
+      "butter": 1,
+      "butterflywings": 3
+    },
+    "native_outcomes": "Observed death, inventory pickup, consumption, and health gain"
+  },
+  "pickup_scope": "verified_pickups summarizes the initial crafting run; later healing pickups are reported separately.",
+  "low_health_recovery": {
+    "started_health": 7,
+    "observed_health": 119,
+    "day": 7,
+    "verified_butterfly_kills": 10,
+    "successful_meal_results": 8,
+    "successful_meal_health_gain": 64,
+    "additional_observed_health_gain": 48,
+    "additional_meal_note": "Two eating commands were cancelled by threat interruption after observed health gains; their terminal results are not successful-action evidence.",
+    "task_status": "failed",
+    "task_reason": "Health target exceeded, but false shadow threat forced retreat until no observed exit remained.",
+    "saved_health": 119,
+    "server_exit_code": 0,
+    "followup": {
+      "at": "2026-11-15T07:44:08.805Z",
+      "goal": {
+        "type": "recover",
+        "target_health": 100
+      },
+      "status": "succeeded",
+      "observed_health": 119
+    }
+  },
+  "final_equipment": {
+    "at": "2026-11-15T07:52:40.420Z",
+    "inventory": {
+      "twigs": 2,
+      "axe": 1,
+      "pickaxe": 1,
+      "armorwood": 1,
+      "torch": 3,
+      "cutgrass": 3,
+      "backpack": 1,
+      "carrot": 0,
+      "shovel": 1
+    },
+    "equipped": {
+      "hands": "torch",
+      "body": "backpack"
+    },
+    "tools_and_armor": [
+      {
+        "prefab": "shovel",
+        "durability": 0.8,
+        "location": "inventory"
+      },
+      {
+        "prefab": "axe",
+        "durability": 0.85,
+        "location": "inventory"
+      },
+      {
+        "prefab": "pickaxe",
+        "durability": 0.64,
+        "location": "inventory"
+      },
+      {
+        "prefab": "armorwood",
+        "durability": 1,
+        "location": "inventory"
+      }
+    ],
+    "observed_threats": 0
+  },
+  "backpack_restoration": {
+    "at": "2026-11-15T07:52:39.552Z",
+    "status": "succeeded",
+    "product": "backpack",
+    "inventory_gain": 1,
+    "equipped": true,
+    "method": "Freshly reacquired existing ground backpack, native PICKUP, inventory/equipment observation",
+    "prior_failure": "Native crafting with occupied body slot created a ground backpack; old verifier waited for inventory gain and timed out.",
+    "new_crafted_ground_verifier": "Harness verified; final live run reacquired the existing backpack and did not craft another."
+  },
+  "shadow_threat_fix": {
+    "policy": "Use native client HostileToPlayerTest for crawlinghorror and terrorbeak; retain actual targeting-player override and other hazards.",
+    "verification": "Installed-game harness regression passed; code loaded during successful live equipment restoration."
+  }
+}

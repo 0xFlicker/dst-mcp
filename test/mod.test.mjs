@@ -87,7 +87,7 @@ test('survival commands require replicated outcomes and preserve cancellation an
   if (!packets) return;
   assert.ok(packets.every(packet => Array.isArray(packet.results)));
   assert.ok(packets.every(packet => !packet.observation.observation_failed));
-  for (const id of ['equip-proof', 'eat-proof', 'craft-proof', 'work-proof', 'structure-proof', 'kill-proof', 'cancel-proof', 'inspect-independent-harvest']) {
+  for (const id of ['equip-proof', 'eat-proof', 'craft-proof', 'work-proof', 'structure-proof', 'kill-proof', 'axe-spider-native', 'juicy-harvest', 'recover-backpack', 'butterfly-kill', 'wings-pickup', 'wings-healing', 'cancel-proof', 'inspect-independent-harvest']) {
     assert.ok(packets.some(packet => packet.results.some(result => result.id === id && result.status === 'succeeded')),
       `${id} must have a terminal success backed by simulated replica updates`);
   }

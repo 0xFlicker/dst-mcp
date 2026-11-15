@@ -23,6 +23,25 @@ test('join completes only after the game actually reaches the next lifecycle', (
   b.exchange(packet('b', 2, 'character_select'));
   assert.equal(b.action(job.id).status, 'succeeded');
 });
+test('resuming a saved player keeps join pending until controls are ready', () => {
+  const b = new GameBridge();
+  b.exchange(packet('frontend', 1, 'frontend'));
+  const job = b.command('join', { host: '127.0.0.1', port: 10999 });
+  b.exchange(packet('frontend', 2, 'frontend', [{ id: job.id, status: 'succeeded', result: { connection_started: true } }]));
+  b.exchange(packet('world', 1, 'in_game'));
+  assert.equal(b.action(job.id).status, 'connecting', 'Missing readiness must not complete join.');
+  const frame = ready => ({ lifecycle: 'in_game', player: { prefab: 'wilson', controls_enabled: ready } });
+  b.exchange({ ...packet('world', 2), observation: frame(false) });
+  assert.equal(b.snapshot().lifecycle, 'in_game', 'Controls do not change the world lifecycle.');
+  assert.equal(b.action(job.id).status, 'connecting');
+  assert.throws(() => b.command('equip', { item_id: 'axe' }), /still connecting/);
+  b.exchange({ ...packet('world', 3), observation: { ...frame(true), observation_failed: true } });
+  assert.equal(b.action(job.id).status, 'connecting', 'Failed observations cannot establish readiness.');
+  b.exchange({ ...packet('world', 4), observation: frame(true) });
+  assert.equal(b.action(job.id).status, 'succeeded');
+  assert.deepEqual(b.action(job.id).result, { lifecycle: 'in_game' });
+});
+
 test('old-world commands cannot be delivered into a new world', () => {
   const b = new GameBridge();
   b.exchange(packet('a', 1));

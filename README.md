@@ -4,7 +4,7 @@ Control a real Don't Starve Together **Steam client** through MCP. Join a local 
 
 On November 14, 2026, the gameplay flow passed on both macOS and Windows: Wilson collected one wild carrot, one naturally present loose twig, and one cut grass. Movement and stop commands also completed. See [Mac evidence](validation.json) and [Windows evidence](validation.windows.json). The Windows operator reported smooth MCP walking with Lag Compensation OFF; a controlled comparison with manual walking remains outstanding.
 
-Live delegated gathering, eating, torch crafting, and one complete night-to-dawn survival passed. Wilson later died during manual navigation after the survival task ended; the agent failed to prepare light for that route. The server is saved and stopped with Wilson as a ghost. Guarded waypoint travel was added afterward. Tool crafting, mining/chopping, and science-machine/backpack live acceptance remain pending. See [survival evidence](validation.survival.windows.json).
+The early-survival goal passed in a separate authorized Windows world: axe, pickaxe, shovel, log suit, gold/stone mining, logging, a science machine, an equipped backpack, night survival, and an armored axe kill of an ordinary spider. Retreat failures led to further fixes and normal butterfly healing from 7 to 119 health. Wilson is now saved alive on day 8 with 119 health, 80 hunger, 84 sanity, backpack equipped, and restored armor/tools. The server saved and exited cleanly; DST and the bridge are stopped. The historical ghost world remains preserved. See [early survival evidence](validation.early-survival.windows.json) and the [handoff](docs/HANDOFF.md); mocked tests remain separate from live evidence.
 
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
 
@@ -12,7 +12,7 @@ For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HA
 
 Install Steam and DST, Node.js 22 or newer, and Git. Sign into Steam and launch DST once to complete any Klei setup. Clone this private repository using your authenticated GitHub account, then open PowerShell in the clone.
 
-When switching from the WSL-hosted checkout to a native Windows checkout, stop the previous MCP bridge before running `npm start`; only one bridge can use port 8766. Run `npm ci` and reinstall the mod from the chosen checkout with DST closed. Git does not transfer `.local/` tokens, saves, or traces. The existing test world remains saved and stopped by operator request; starting a server from a fresh clone would create a separate world, not resume that survivor.
+When switching checkouts, identify the previous MCP bridge before stopping it; only one bridge can use port 8766. Run `npm ci` and reinstall the mod from the chosen checkout with DST closed. Git does not transfer `.local/` tokens, saves, or traces. Preserve the historical stopped ghost world. The currently authorized experiment uses separate `.local/iteration-01` storage; starting a server from a fresh clone does not resume either saved survivor.
 
 ```powershell
 npm ci
@@ -87,23 +87,23 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_work` | Repeatedly chop, mine, or dig a visible resource; verify depletion/drops |
 | `dst_craft` | Craft tools, light, science machine, backpack, rope, spear, shovel, log suit, or campfire |
 | `dst_equip` / `dst_eat` | Use observed inventory items and verify the resulting change |
-| `dst_attack` | Explicit bounded combat against one ordinary spider |
+| `dst_attack` | Bounded native attack against one observed ordinary spider or butterfly |
 | `dst_recipes` | Read ingredients and crafting availability from the running game |
 | `dst_plan` | Preview a survival goal and its next action or blocker |
-| `dst_task_start` | Delegate gathering, crafting, science machine/backpack, survival to dawn, or guarded waypoint travel |
+| `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, spider scouting, retreat, or health recovery |
 | `dst_task_status` | Inspect goal progress and recent action evidence |
 | `dst_stop` | Cancel the active action and stop controls |
 | `dst_action_status` | Read or wait for the command's result |
 
-One native action runs at a time. A delegated task owns that slot and waits for animations automatically. Use `dst_stop` to take over. Manual callers should wait until `observation.player.busy` is false. Exploration uses short routes on revealed ground; there is no global route planner.
+One native action runs at a time. A delegated task owns that slot and waits for animations automatically. Use `dst_stop` to take over. Joining/selection must finish with enabled player controls; manual callers also wait for `observation.player.busy` to be false. Exploration and bounded memory use observed ground and witnessed return routes. Tasks keep food/light/threat checks active only while running; raw movement has no survival management.
 
 Example goal:
 
 ```sh
-npm run call -- dst_task_start '{"goal":{"type":"science_and_backpack"},"timeout_seconds":900}'
+npm run call -- dst_task_start '{"goal":{"type":"science_and_backpack"}}'
 ```
 
-See [survival tools and controller design](docs/SURVIVAL.md) for goal formats, food/light behavior, limitations, the live acceptance sequence, and the roadmap for local navigation, perception, and learned skills.
+An optional `timeout_seconds` sets an explicit deadline. Retreat now seeks clearance through the 35-unit observation range. Health recovery can hunt harmless butterflies at positive health; hostile spider combat remains a separate explicit decision. See [survival tools and controller design](docs/SURVIVAL.md) for formats, evidence, limitations, and next improvements.
 
 ## macOS setup and iteration
 
@@ -146,6 +146,6 @@ CI exercises script fixtures on Windows and macOS. Those checks do not launch St
 
 ## Scope and movement issue
 
-Scope: one local Steam account/client, Wilson, a surface world, ordinary movement, collection, bounded survival tasks, basic crafting, and explicit ordinary-spider combat. Other characters, independent multi-client play, caves, general combat tactics, and guaranteed unattended survival remain outside the implementation. The original Mac/Windows artifacts validate the earlier movement and collection milestone; new survival behavior requires its own live evidence.
+Scope: one local Steam account/client, Wilson, a surface world, ordinary movement, collection, bounded survival tasks, basic crafting, butterfly hunting/healing, and explicit ordinary-spider combat. Other characters, independent multi-client play, caves, general combat tactics, and guaranteed unattended survival remain outside the implementation. The original Mac/Windows artifacts validate the earlier movement and collection milestone; survival behavior has separate live evidence.
 
 The operator observed walking interrupted by small position jumps on the Mac. The same happened in manual play; enabling lag compensation removed the visible symptom. The preference remains **OFF**. Windows MCP walking was reported smooth with that setting off, using the same Lua implementation. Client/server prediction, frame timing, Rosetta, and other active mods have not been isolated as the Mac cause. A controlled same-route manual/MCP comparison remains outstanding. See [docs/HANDOFF.md](docs/HANDOFF.md).

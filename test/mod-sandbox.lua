@@ -78,11 +78,12 @@ local inventory = {
     GetActiveItem = function() return nil end,
     IsFull = function() return false end,
 }
+local controls_enabled = false
 G.ThePlayer = {
     prefab = "wilson",
     components = {playercontroller = {
         IsBusy = function() return false end,
-        IsEnabled = function() return true end,
+        IsEnabled = function() return controls_enabled end,
     }},
     replica = {inventory = inventory},
     IsValid = function() return true end,
@@ -91,6 +92,11 @@ G.ThePlayer = {
     GetDisplayName = function() return "Wilson's \"survivor\"\n第二" end,
 }
 G.TheSim.FindEntities = function() return {} end
+request = exchange(nil)
+assert(#request.results == 0, "Character selection completed before spawn controls became ready")
+assert(request.lifecycle == "in_game", "Disabled controls must not disguise the world lifecycle")
+assert(request.observation.player.controls_enabled == false)
+controls_enabled = true
 request = exchange(nil)
 assert(request.results[1].id == "choose" and request.results[1].status == "succeeded")
 assert(not request.observation.observation_failed)

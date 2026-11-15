@@ -10,6 +10,9 @@ const goal = z.discriminatedUnion('type', [
   z.object({ type: z.literal('gather'), product: z.enum(products), count: z.number().int().min(1).max(80) }),
   z.object({ type: z.literal('craft'), recipe: z.enum(recipes), count: z.number().int().min(1).max(10).default(1) }),
   z.object({ type: z.literal('science_and_backpack') }),
+  z.object({ type: z.literal('scout'), prefab: z.literal('spider') }),
+  z.object({ type: z.literal('retreat') }),
+  z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
   z.object({ type: z.literal('survive'), until_day: z.number().int().min(1).max(10000).optional() }),
   z.object({ type: z.literal('travel'), waypoints: z.array(z.object({ x: coordinate, z: coordinate })).min(1).max(16) }),
 ]);
@@ -66,7 +69,7 @@ export function createMcp(bridge) {
   register('dst_eat', 'Eat one observed edible inventory item through its native action. The local survival planner chooses safe foods; manual calls select the item explicitly.', {
     item_id: entity,
   }, args => bridge.command('eat', args));
-  register('dst_attack', 'Explicitly attack one nearby observed spider through normal combat. Stops for low health or timeout; target disappearance alone is not proof of a kill.', {
+  register('dst_attack', 'Explicitly attack one nearby observed ordinary spider or butterfly through normal combat. Stops for unsafe health, darkness, or timeout; target disappearance alone is not proof of a kill.', {
     target_id: entity,
   }, args => bridge.command('attack', args));
   register('dst_recipes', 'Read supported recipe ingredients, knowledge, nearby technology requirements, and build availability from this game client.', {}, () => {
@@ -76,10 +79,10 @@ export function createMcp(bridge) {
   register('dst_plan', 'Preview the local survival planner without playing. Reports the next action, missing ingredients, or a blocker using current client-visible state.', { goal }, ({ goal }) => {
     const state = bridge.snapshot();
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Planning requires a connected, living player.');
-    return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal)) };
+    return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal, bridge.tasks.navigation)) };
   });
-  register('dst_task_start', 'Delegate bounded local play: gather inventory totals, craft with prerequisites, build a science machine and backpack, survive until dawn, or travel through up to 16 short observed waypoints. Keeps food/light/threat checks active during routes; raw dst_move_to does not. Handles safe food, torch reserves, tools, gathering and revealed-ground exploration. Does not initiate combat. Stops on lost telemetry, blocker, stop, or deadline; guards end when the task ends. Inspect dst_task_status for evidence or blockers.', {
-    goal, timeout_seconds: z.number().int().min(30).max(1800).default(900),
+  register('dst_task_start', 'Delegate bounded local play: gather inventory totals, craft with prerequisites, build a science machine and backpack, survive until dawn, scout for an ordinary spider, retreat from visible threats, recover health using food and daylight butterfly hunting, or travel through up to 16 short observed waypoints. Keeps food/light/threat checks active, escapes close threats before resuming, and never initiates hostile combat. Raw dst_move_to has no survival management. The deadline is optional. Stops on lost telemetry, blocker, stop, or an explicitly supplied deadline; guards end when the task ends. Inspect dst_task_status for evidence or blockers.', {
+    goal, timeout_seconds: z.number().int().min(30).optional(),
   }, ({ goal, timeout_seconds }) => bridge.tasks.start(goal, timeout_seconds));
   register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds. Failed tasks include their actionable reason.', {
     id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),

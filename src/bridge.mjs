@@ -125,7 +125,12 @@ export class GameBridge {
         this.finish(job, result.status, result.result, result.error);
       }
     }
-    if (this.active?.verb === 'join' && this.active.status === 'connecting' && ['character_select', 'in_game'].includes(this.lifecycle)) {
+    // A resumed player entity can replicate before the loading UI releases
+    // controls. Keep join pending until ordinary gameplay actions are usable.
+    const joinReady = this.lifecycle === 'character_select'
+      || (this.lifecycle === 'in_game' && !this.observation.observation_failed
+        && this.observation.player?.controls_enabled === true);
+    if (this.active?.verb === 'join' && this.active.status === 'connecting' && joinReady) {
       this.finish(this.active, 'succeeded', { lifecycle: this.lifecycle });
     }
     if (this.pendingStop === this.session && !this.active) {

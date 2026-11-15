@@ -19,11 +19,12 @@ local last_ack = nil
 local products = {
     sapling = "twigs", grass = "cutgrass", carrot_planted = "carrot",
     twigs = "twigs", cutgrass = "cutgrass", carrot = "carrot",
-    berrybush = "berries", berrybush2 = "berries",
+    berrybush = "berries", berrybush2 = "berries", berrybush_juicy = "berries_juicy",
     berries = "berries", berries_juicy = "berries_juicy", seeds = "seeds",
     flint = "flint", rocks = "rocks", goldnugget = "goldnugget", log = "log",
     pinecone = "pinecone", acorn = "acorn", silk = "silk", spidergland = "spidergland",
     monstermeat = "monstermeat", nitre = "nitre",
+    backpack = "backpack", butterflywings = "butterflywings", butter = "butter",
 }
 local tree_products = {
     evergreen = {"log"}, evergreen_sparse = {"log"}, deciduoustree = {"log"},
@@ -34,7 +35,9 @@ local rock_products = {
     rock_flintless = {"rocks"}, rock_flintless_med = {"rocks"}, rock_flintless_low = {"rocks"},
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire"}
-local structure_names = {researchlab = true, campfire = true, firepit = true}
+-- Dens are visible landmarks for an explicitly chosen hunt, never automatic
+-- attack targets. They share the same client visibility/range filter as labs.
+local structure_names = {researchlab = true, campfire = true, firepit = true, spiderden = true}
 -- These visible creatures can proactively attack Wilson without the generic
 -- hostile tag (notably tallbirds). This is species knowledge, not server AI.
 local hazard_species = {
@@ -124,6 +127,18 @@ local function action_for(target, wanted)
     -- every visible resource LOOKAT and falsely removes it from observations.
     -- These native picker methods still apply component rules/action filters;
     -- the server independently validates the explicit, unmodified click.
+    if wanted == "ATTACK" then
+        -- The native mouse picker constructs ATTACK from the combat replica;
+        -- it is not an EQUIPPED component action supplied by an axe or spear.
+        -- Keep native target validation and action filters without inheriting
+        -- the physical force-inspect modifier from GetLeftClickActions.
+        local combat = player.replica.combat
+        if not target.replica or not target.replica.combat or not combat or not combat:CanTarget(target) then return nil end
+        for _, action in ipairs(picker:SortActionList({G.ACTIONS.ATTACK}, target, nil)) do
+            if action.action == G.ACTIONS.ATTACK then return action end
+        end
+        return nil
+    end
     local tool = wanted and player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS) or nil
     local actions = wanted and (tool and picker:GetEquippedItemActions(target, tool) or {}) or picker:GetSceneActions(target)
     for _, action in ipairs(actions) do
@@ -232,6 +247,8 @@ local function observe()
     local controller = player.components.playercontroller
     state.player.busy = controller and controller:IsBusy() or false
     state.player.controls_enabled = controller and controller:IsEnabled() or false
+    state.player.moving = player:HasTag("moving")
+    state.player.attacking = player:HasTag("attack")
     local picker = player.components.playeractionpicker
     local function pressed(control)
         return control ~= nil and controller ~= nil and controller.IsControlPressed ~= nil and controller:IsControlPressed(control) or false
@@ -269,9 +286,21 @@ local function observe()
                 end
             end
             if structure_names[entity.prefab] then state.structures[#state.structures + 1] = record end
+            if entity.prefab == "butterfly" and not entity:HasTag("isdead") then
+                record.action, record.attackable = "ATTACK", action_for(entity, "ATTACK") ~= nil
+                state.targets[#state.targets + 1] = record
+            end
             local combat = entity.replica and entity.replica.combat
             local targeting_player = combat and combat.GetTarget and combat:GetTarget() == player or false
-            if (entity:HasTag("hostile") or hazard_species[entity.prefab] or targeting_player) and not entity:HasTag("isdead") then
+            local hostile = entity:HasTag("hostile")
+            if hostile and (entity.prefab == "crawlinghorror" or entity.prefab == "terrorbeak") then
+                -- These sanity shadows always carry the hostile tag, including
+                -- harmless hallucinations. Their native client predicate uses
+                -- replicated sanity/target state and is also used by the native
+                -- controller. Do not infer danger from our attack whitelist.
+                hostile = entity:HostileToPlayerTest(player)
+            end
+            if (hostile or hazard_species[entity.prefab] or targeting_player) and not entity:HasTag("isdead") then
                 record.targeting_player = targeting_player
                 record.hazard = targeting_player and "attacking_player" or hazard_species[entity.prefab] and "aggressive_species" or "hostile_tag"
                 record.attackable = entity.prefab == "spider" and action_for(entity, "ATTACK") ~= nil
@@ -315,9 +344,12 @@ local function perform(action, target, x, z, right)
     controller:ClearActionHold()
     if not controller.ismastersim then
         local platform, px, pz = controller:GetPlatformRelativePosition(x, z)
-        -- A typed command has no keyboard modifiers. Copying physical Alt/Ctrl
+        -- A typed command must not inherit physical keyboard modifiers, which
         -- would change server action picking while this agent controls play.
-        local controlmods = 0
+        -- Native EncodeControlMods assigns bit 2 to FORCE_ATTACK. Neutral
+        -- butterflies need the ordinary explicit force-attack mouse action;
+        -- never inherit physical inspect/trade/stack modifiers.
+        local controlmods = action.action == G.ACTIONS.ATTACK and target and target.prefab == "butterfly" and 2 or 0
         local control = right and G.CONTROL_SECONDARY or G.CONTROL_PRIMARY
         local function send(noforce)
             controller.remote_controls[control] = nil
@@ -402,7 +434,8 @@ end
 local function repeat_safety(job)
     local player = G.ThePlayer
     local health = player.replica.health
-    if health and (health:GetCurrent() <= (job.verb == "attack" and 60 or 35)
+    local minimum_health = job.verb == "attack" and (job.prefab == "butterfly" and 0 or 60) or 35
+    if health and (health:GetCurrent() <= minimum_health
         or job.health_before and health:GetCurrent() < job.health_before - 30) then
         return "Safety interruption: health is low or falling; reassess before continuing"
     end
@@ -416,13 +449,64 @@ local function repeat_safety(job)
     if last_ack and now() - last_ack > 5 then return "Local bridge stopped acknowledging; controls released" end
 end
 
+local function hunt_butterfly(job, target, attack)
+    local player, controller = require_player()
+    local x, _, z = target.Transform:GetWorldPosition()
+    local px, _, pz = player.Transform:GetWorldPosition()
+    local t = now()
+    local dx, dz = 0, 0
+    if job.sample_time and t > job.sample_time then
+        dx, dz = (x - job.sample_x) / (t - job.sample_time), (z - job.sample_z) / (t - job.sample_time)
+        -- Lead only motion actually observed in the last client sample.
+        local speed = math.sqrt(dx * dx + dz * dz)
+        if speed > 6 then dx, dz = dx * 6 / speed, dz * 6 / speed end
+    end
+    job.sample_x, job.sample_z, job.sample_time = x, z, t
+    -- ATTACK is not a native busy state. Never replace an unfinished swing
+    -- with walking simply because the butterfly moved during its windup.
+    if controller:IsBusy() or player:HasTag("attack") or t < (job.hunt_retry or 0) then return end
+    if (x - px)^2 + (z - pz)^2 <= 0.6^2 then
+        perform(attack, target, x, z)
+        job.hunt_retry, job.walk_x, job.walk_z = t + 0.8, nil, nil
+        return
+    end
+    -- A maximum-range axe swing misses prey fleeing during the native attack
+    -- windup. Close the gap with ordinary walking before asking for ATTACK.
+    -- The short lead uses replicated motion, never authoritative creature AI.
+    local wx, wz = x + dx * 0.6, z + dz * 0.6
+    local map = G.TheWorld and G.TheWorld.Map
+    local function walkable(tx, tz)
+        local distance = math.sqrt((tx - px)^2 + (tz - pz)^2)
+        if distance > 35 or not map or not player.CanSeePointOnMiniMap then return false end
+        local steps = math.max(1, math.ceil(distance))
+        for step = 1, steps do
+            local sx, sz = px + (tx - px) * step / steps, pz + (tz - pz) * step / steps
+            if not player:CanSeePointOnMiniMap(sx, 0, sz) or not map:IsPassableAtPoint(sx, 0, sz) then return false end
+        end
+        return true
+    end
+    if not walkable(wx, wz) then
+        wx, wz = x, z
+        if not walkable(wx, wz) then error("Butterfly approach has no observed passable ground route") end
+    end
+    if t >= (job.walk_retry or 0) and (not job.walk_x
+        or (wx - job.walk_x)^2 + (wz - job.walk_z)^2 >= 1
+        or not player:HasTag("moving")) then
+        perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(wx, 0, wz)), nil, wx, wz)
+        job.walk_x, job.walk_z, job.walk_retry = wx, wz, t + 0.5
+    end
+end
+
 local function update_action()
     if not active then return end
     local job = active
     if job.verb == "select_character" then
         if lifecycle() == "in_game" then
             if G.ThePlayer.prefab == job.character then
-                finish(job.id, "succeeded", {character = G.ThePlayer.prefab})
+                local controller = G.ThePlayer.components.playercontroller
+                if controller and controller:IsEnabled() then
+                    finish(job.id, "succeeded", {character = G.ThePlayer.prefab})
+                end
             else
                 finish(job.id, "failed", nil, "Spawned as unexpected character: " .. tostring(G.ThePlayer.prefab))
             end
@@ -436,8 +520,31 @@ local function update_action()
         end
     elseif job.verb == "harvest" then
         local count = inventory().counts[job.product] or 0
-        if count > job.before then
+        if count > job.before and (not job.ground_drop or job.pickup_id) then
             finish(job.id, "succeeded", {product = job.product, gained = count - job.before, count = count})
+        elseif job.ground_drop and not job.pickup_id then
+            -- Juicy bushes drop their fruit. A completed PICK or new ground
+            -- fruit is only intermediate evidence; collect one new visible
+            -- drop through the ordinary scene picker before claiming harvest.
+            local unsafe = repeat_safety(job)
+            if unsafe then stop_player(); error(unsafe) end
+            local controller = G.ThePlayer.components.playercontroller
+            local bush = G.Ents[job.target_id]
+            local picked = not bush or not bush:IsValid() or not action_for(bush)
+            if picked and not controller:IsBusy() and not G.ThePlayer:HasTag("moving") then
+                for id in pairs(visible_loot(job.x, job.z, {job.product})) do
+                    if not job.loot_before[id] then
+                        local fruit = G.Ents[tonumber(id)]
+                        local action = action_for(fruit)
+                        if action and action.action == G.ACTIONS.PICKUP then
+                            local x, _, z = fruit.Transform:GetWorldPosition()
+                            perform(action, fruit, x, z)
+                            job.pickup_id = id
+                            break
+                        end
+                    end
+                end
+            end
         end
     elseif job.verb == "equip" then
         for slot, item in pairs(inventory().equipped) do
@@ -476,7 +583,25 @@ local function update_action()
             end
         else
             local count = inventory().counts[job.product] or 0
-            if count > job.before then finish(job.id, "succeeded", {recipe = job.recipe.name, product = job.product, gained = count - job.before, count = count}) end
+            if count > job.before then
+                finish(job.id, "succeeded", {recipe = job.recipe.name, product = job.product, gained = count - job.before, count = count})
+            elseif job.ground_before then
+                -- A backpack cannot enter ordinary inventory. With body armor
+                -- equipped, native crafting leaves its output on the ground.
+                -- Verify a new nearby entity, then leave pickup/equip to a
+                -- separate action with its own inventory evidence.
+                for id in pairs(visible_loot(job.x, job.z, {job.product})) do
+                    if not job.ground_before[id] then
+                        local entity = G.Ents[tonumber(id)]
+                        local x, _, z = entity.Transform:GetWorldPosition()
+                        if (x - job.x)^2 + (z - job.z)^2 <= 6^2 then
+                            finish(job.id, "succeeded", {recipe = job.recipe.name, product = job.product,
+                                crafted_ground = true, collected = false, target_id = id, x = x, z = z})
+                            break
+                        end
+                    end
+                end
+            end
         end
     elseif job.verb == "work" or job.verb == "attack" then
         local target = G.Ents[job.target_id]
@@ -488,7 +613,7 @@ local function update_action()
             if complete then
                 stop_player()
                 finish(job.id, "succeeded", {target_id = tostring(job.target_id), prefab = job.prefab, killed = true})
-            elseif not valid then error("Spider disappeared before death was observed; kill unconfirmed") end
+            elseif not valid then error("Target disappeared before death was observed; kill unconfirmed") end
         else
             local depleted = not valid or not target:HasTag(job.kind .. "_workable")
             if depleted then
@@ -508,7 +633,11 @@ local function update_action()
             if unsafe then stop_player(); error(unsafe) end
             if valid and not visible(target) then stop_player(); error("Target left the observed area") end
             local controller = G.ThePlayer.components.playercontroller
-            if valid and now() >= job.next_attempt and not controller:IsBusy() and not G.ThePlayer:HasTag("moving") then
+            if valid and job.prefab == "butterfly" and job.verb == "attack" then
+                local action = action_for(target, "ATTACK")
+                if not action then error("Native ATTACK action unavailable; check equipped tool and target") end
+                hunt_butterfly(job, target, action)
+            elseif valid and now() >= job.next_attempt and not controller:IsBusy() and not G.ThePlayer:HasTag("moving") then
                 local action, right = action_for(target, job.kind)
                 if not action then
                     -- A depleted resource may take another replicated frame to
@@ -575,8 +704,14 @@ local function execute(command)
         if not action then error("Target cannot currently be harvested or picked up") end
         local product = products[target.prefab]
         local before = inventory().counts[product] or 0
+        local job = {id = command.id, verb = command.verb, product = product, before = before, deadline = now() + 30}
+        if target.prefab == "berrybush_juicy" then
+            job.ground_drop, job.target_id, job.x, job.z = true, target.GUID, x, z
+            job.loot_before = visible_loot(x, z, {product})
+            job.health_before = G.ThePlayer.replica.health and G.ThePlayer.replica.health:GetCurrent()
+        end
         perform(action, target, x, z)
-        active = {id = command.id, verb = command.verb, product = product, before = before, deadline = now() + 30}
+        active = job
     elseif command.verb == "equip" or command.verb == "eat" then
         local player = require_player()
         local item, record = owned_item(args.item_id)
@@ -618,6 +753,17 @@ local function execute(command)
             if not builder:IsBuildBuffered(recipe.name) then builder:BufferBuild(recipe.name) end
         else
             if args.x ~= nil or args.z ~= nil then error("Inventory recipes do not take a build position") end
+            if recipe.product == "backpack" and inventory().equipped[G.EQUIPSLOTS.BODY] then
+                local px, _, pz = player.Transform:GetWorldPosition()
+                job.x, job.z = px, pz
+                job.ground_before = {}
+                for _, entity in ipairs(G.TheSim:FindEntities(job.x, 0, job.z, 35)) do
+                    if visible(entity) and entity.prefab == job.product then job.ground_before[tostring(entity.GUID)] = true end
+                end
+                for _, item in ipairs(inventory().items) do
+                    if item.prefab == job.product then job.ground_before[item.item_id] = true end
+                end
+            end
             builder:MakeRecipeFromMenu(recipe)
         end
         active = job
@@ -629,9 +775,11 @@ local function execute(command)
         local kind, _, yields = work_kind(target)
         local health = player.replica.health
         if command.verb == "attack" then
-            if target.prefab ~= "spider" then error("Combat currently supports only an observed ordinary spider") end
-            if target:HasTag("isdead") then error("Spider is already dead") end
-            if not health or health:GetCurrent() < 80 then error("Combat requires at least 80 health") end
+            if target.prefab ~= "spider" and target.prefab ~= "butterfly" then error("Attack supports only an observed ordinary spider or butterfly") end
+            if target:HasTag("isdead") then error("Target is already dead") end
+            if target.prefab == "butterfly" then
+                if not health or health:GetCurrent() <= 0 then error("Butterfly hunting requires positive health") end
+            elseif not health or health:GetCurrent() < 80 then error("Spider combat requires at least 80 health") end
             local hands = inventory().equipped.hands
             if not hands or (hands.prefab ~= "axe" and hands.prefab ~= "pickaxe" and hands.prefab ~= "spear") then
                 error("Equip an axe, pickaxe, or spear before combat")
@@ -647,7 +795,11 @@ local function execute(command)
         if unsafe then error(unsafe) end
         local action, right = action_for(target, kind)
         if not action then error("Native " .. kind .. " action unavailable; equip the required tool") end
-        perform(action, target, x, z, right)
+        if command.verb == "attack" and target.prefab == "butterfly" then
+            hunt_butterfly(job, target, action)
+        else
+            perform(action, target, x, z, right)
+        end
         active = job
     else
         error("Unsupported command: " .. tostring(command.verb))

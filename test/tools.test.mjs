@@ -36,6 +36,12 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
     assert.equal(failed.isError, true);
     assert.equal(failed.structuredContent.action.error, 'Ingredients missing');
     assert.equal((await client.callTool({ name: 'dst_craft', arguments: { recipe: 'researchlab', x: 2 } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'recover', target_health: 151 } } })).isError, true);
+    const recovery = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'recover' } } });
+    assert.equal(recovery.structuredContent.goal.target_health, 100);
+    assert.equal(recovery.structuredContent.deadline, null);
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    assert.equal(bridge.tasks.status(recovery.structuredContent.id).status, 'cancelled');
   } finally {
     await client.close();
     await server.close();
