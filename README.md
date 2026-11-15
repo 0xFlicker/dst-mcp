@@ -2,7 +2,7 @@
 
 Control a real Don't Starve Together **Steam client** through MCP. Join a local dedicated server, select Wilson, observe nearby resources, walk, and collect twigs, carrots, and grass through normal game actions.
 
-On November 14, 2026, the complete flow passed on macOS: Wilson collected one wild carrot, one naturally present loose twig, and one cut grass. Movement and stop commands also completed. See [validation.json](validation.json). **Windows setup has fixture coverage; a real Windows game session remains to be tested.**
+On November 14, 2026, the gameplay flow passed on both macOS and Windows: Wilson collected one wild carrot, one naturally present loose twig, and one cut grass. Movement and stop commands also completed. See [Mac evidence](validation.json) and [Windows evidence](validation.windows.json). The Windows operator reported smooth MCP walking with Lag Compensation OFF; a controlled comparison with manual walking remains outstanding.
 
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
 
@@ -128,4 +128,4 @@ CI exercises script fixtures on Windows and macOS. Those checks do not launch St
 
 Supported: one local Steam account/client, Wilson, a surface world, ordinary movement and resource collection. Other characters, independent multi-client play, caves, crafting, combat, and unattended survival are outside the current implementation.
 
-The operator observed walking interrupted by small position jumps on the Mac. The same happened in manual play; enabling lag compensation removed the visible symptom. The preference remains **OFF**. Client/server prediction, frame timing, Rosetta, and other active mods have not been isolated as the cause. The PC should first compare manual and MCP movement with lag compensation off. See [docs/HANDOFF.md](docs/HANDOFF.md).
+The operator observed walking interrupted by small position jumps on the Mac. The same happened in manual play; enabling lag compensation removed the visible symptom. The preference remains **OFF**. Windows MCP walking was reported smooth with that setting off, using the same Lua implementation. Client/server prediction, frame timing, Rosetta, and other active mods have not been isolated as the Mac cause. A controlled same-route manual/MCP comparison remains outstanding. See [docs/HANDOFF.md](docs/HANDOFF.md).

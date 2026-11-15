@@ -4,7 +4,7 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
-The operator now wants to revisit the project on a Windows PC. This repository packages the working Lua/MCP implementation, Windows-aware setup scripts, tests, and these notes. **Windows fixture/CI results are not a real Windows game run.** That run is the next task.
+The Windows gameplay flow also passed on November 14, 2026 (America/Denver), through the native Steam client and dedicated server. Wilson collected loose twigs, grass, and a wild carrot; explicit movement and stop completed. The operator reported smooth movement with Lag Compensation OFF. See `validation.windows.json`. A controlled same-route manual/MCP movement comparison remains outstanding; the Mac movement cause remains unproven.
 
 Read root `AGENTS.md` before changing anything. There is no active request to redesign movement, change gameplay, enable lag compensation, publish a Workshop item, or expose MCP publicly.
 
@@ -17,6 +17,18 @@ Read root `AGENTS.md` before changing anything. There is no active request to re
 - The installed Steam client and dedicated server were both Mach-O `x86_64` on an ARM64 Mac. Rosetta was absent initially and the native server failed with error `-86`; installing Rosetta resolved launch. This proves the tested build uses translation, not that Rosetta causes the movement problem or that no native build has ever existed.
 
 For the PC comparison, keep lag compensation off. Use the same short clear route for a manual ground click and one MCP move, with identical window focus and no simultaneous manual input. Compare rendering, walking animation, and position corrections. If both move smoothly, the Mac-specific issue remains separate. If only MCP movement jumps, inspect integration with native prediction/control state. If both jump, examine baseline client/server performance and active mods first.
+
+## Verified Windows evidence
+
+- Date: November 14, 2026, America/Denver; native Windows x64 client/server and Node.js, with this checkout hosted in WSL.
+- Steam build `26474873`; game/server build `762172`; unchanged Lua SHA matches the Mac validation.
+- Native Windows test suite: 20 passed, 0 failed, 2 platform/symlink skips. The installed-game Lua integration test ran and passed.
+- Real MCP SDK discovery exposed all seven tools. Fresh observations reached the authenticated main menu, then `dst_join` completed at native `LobbyScreen`.
+- Fresh Wilson selection succeeded. Naturally present loose twigs: `PICKUP`, inventory 0 → 1. Grass tuft: `PICK`, cut grass 0 → 1. Wild `carrot_planted`: `PICK`, carrot 0 → 1.
+- One roughly 23-unit exploration walk and one roughly 4-unit walk completed; `dst_stop` succeeded. The operator reported “Smooth; Lag Compensation OFF.” No independent video or controlled manual comparison was captured.
+- An initial five-minute test safeguard saved/stopped after the twig pickup. A grass command against the disconnect popup failed. After the operator dismissed the popup, the saved Wilson and twig resumed normally; remaining actions succeeded. Local supervision was adjusted to count inactivity rather than total server uptime.
+- Final `c_shutdown(true)` completed; both player and world snapshot `0000000006` exist, and the server exited 0. Final health was 150, with one of each required resource. The server is stopped.
+- Token, raw traces, test supervision helpers, and saves remain under ignored `.local/`. The token was entered locally in Notepad, never through chat. No cheats, resource spawns, inventory grants, survivor replacement, or movement changes were used.
 
 ## Verified Mac evidence
 
@@ -77,7 +89,7 @@ Movement/collection uses action-picker results, `BufferedAction`, normal player-
 
 The original client also had ActionQueue RB2, Instantly Insights, Craft Pot, Geometric Placement, Combined Status, and Minimap HUD enabled. Their involvement in the movement symptom is unproven. Do not delete/disable the operator's mods without approval; propose a controlled comparison if needed.
 
-## PC acceptance sequence
+## PC acceptance sequence (functional flow completed; manual comparison pending)
 
 1. Follow Windows setup in `README.md`. Set `DST_GAME_DIR` for a nondefault Steam library. Obtain a Klei token locally and initialize the isolated cluster.
 2. Run `npm test` with DST installed so the Lua test runs rather than skips. Fix real failures; do not mask them.

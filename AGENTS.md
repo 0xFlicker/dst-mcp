@@ -6,7 +6,7 @@
 2. Read `README.md` for setup and commands.
 3. Read `mod/AGENTS.md` before touching Lua. Consult `scripts/AGENTS.md` for installation or game-server lifecycle work and `src/AGENTS.md` for the MCP bridge.
 
-This is a private repository for controlling a real Don't Starve Together **Steam client** through MCP. The first milestone already worked on macOS: join a dedicated server, choose Wilson, collect a wild carrot, natural loose twigs, and grass. Windows launch/installation code has fixture coverage; **Windows gameplay has not yet been tested**.
+This is a private repository for controlling a real Don't Starve Together **Steam client** through MCP. The first milestone worked on macOS and Windows: join a dedicated server, choose Wilson, collect a wild carrot, natural loose twigs, and grass, then move and stop. Windows live evidence is in `validation.windows.json`; the operator reported smooth MCP walking with Lag Compensation OFF. A controlled same-route manual/MCP comparison remains outstanding.
 
 ## Operator intent and boundaries
 
