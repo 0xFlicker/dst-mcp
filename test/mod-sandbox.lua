@@ -6,7 +6,7 @@ local jsonenv = {_G = _G, require = require, module = function() end}
 assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
 assert(jsonenv.encode_compliant({}) == "[]", "DST empty tables must encode as arrays")
 
-local clock, tick, watchdog, postinit, callback, body = 0, nil, nil, nil, nil, nil
+local clock, tick, watchdog, frame_tick, postinit, callback, body = 0, nil, nil, nil, nil, nil, nil
 local real_clock = 0
 local disconnect_args = nil
 local current_screen = {name = "MultiplayerMainScreen"}
@@ -26,7 +26,7 @@ local G = {
     TheGlobalInstance = {
         DoStaticPeriodicTask = function(_, period, fn)
             assert(period > 0, "Polling must be bounded")
-            if period == 0.1 then watchdog = fn else tick = fn end
+            if period == 0.001 then frame_tick = fn elseif period == 0.1 then watchdog = fn else tick = fn end
             return {}
         end,
     },
@@ -48,6 +48,17 @@ assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
 assert(postinit, "Mod did not register a startup hook")
 postinit()
 assert(tick, "Mod did not start a static scheduler")
+assert(frame_tick, "Frame timing probe was not registered")
+frame_tick()
+real_clock = real_clock + 0.06
+frame_tick()
+local test_x = 0
+G.ThePlayer = {Transform = {GetWorldPosition = function() return test_x, 0, 0 end}, HasTag = function(_, tag) return tag == "moving" end}
+frame_tick()
+frame_tick()
+test_x = 0.6
+frame_tick()
+G.ThePlayer = nil
 
 local function exchange(command)
     clock = clock + 0.25
@@ -61,6 +72,10 @@ end
 
 local request = exchange({id = "stop1", verb = "stop", args = {}})
 assert(request.lifecycle == "frontend" and #request.results == 0)
+assert(request.observation.adapter.frame_timing.samples == 4)
+assert(request.observation.adapter.frame_timing.over_33_ms == 1 and request.observation.adapter.frame_timing.over_50_ms == 1)
+local position = request.observation.adapter.position_timing
+assert(position.samples == 2 and position.stationary == 1 and position.over_025 == 1 and position.over_050 == 1)
 assert(body:find('"results":%[%]'), "Empty results must be an array")
 request = exchange(nil)
 assert(request.results[1].status == "succeeded")

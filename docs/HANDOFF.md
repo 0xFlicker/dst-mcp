@@ -4,6 +4,33 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Mac movement timing comparison (November 15, 2026)
+
+After a computer restart the operator reported smooth DST play until MCP was
+engaged. A client static-scheduler probe now records cumulative callback gaps
+and moving-player position steps in `dst_observe` under `adapter.frame_timing`
+and `adapter.position_timing`. These are scheduler and replicated-position
+measurements, not display presentation timestamps or proof of server corrections.
+The static scheduler ran at about 30 Hz here, so the 33 ms bucket is not a
+rendered-frame-drop counter. Maxima are cumulative for the client session;
+other counters can be differenced between snapshots.
+
+In the saved day-2 Mac world with prediction off, matched approximately
+24-unit walks produced these moving position-step counts: MCP 120 samples,
+1 stationary and 28 above 0.25 units; manual with bridge connected 120,
+2 stationary and 22 above 0.25; manual with bridge disconnected 121,
+1 stationary and 23 above 0.25. None had a step above 0.5. The connected
+10-second windows recorded zero scheduler gaps over 50 ms for MCP and one for
+manual; the disconnected comparison window included idle and reconnect time
+and recorded zero. The disconnect stops the bridge, but the installed mod still
+builds observations and attempts requests; this is not a mod-disabled control.
+Observation and encode maxima during the connected motion windows were about
+2.1 and 2.2 ms; response latency includes asynchronous scheduling and is not
+blocking time. These short trials do not explain or disprove the reported
+visual stutter. A mod-disabled control and actual rendered frame-time or video
+evidence, with matched focus and route, are still needed. The living survivor
+was at full health when the server was saved and shut down before night.
+
 ## Mac productive-survival iteration (November 15, 2026)
 
 ### Continuous play and purposeful combat layer

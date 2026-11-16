@@ -28,6 +28,12 @@ local performance = nil
 local watchdog_ms = 0
 local watchdog_ticks = 0
 local observation_count = 0
+-- Scheduler callback intervals are a proxy for client frame gaps, not GPU
+-- presentation timestamps. Cumulative counters let a caller compare windows.
+local frame_timing = {samples = 0, total_ms = 0, max_ms = 0, over_33_ms = 0, over_50_ms = 0, over_100_ms = 0}
+local last_frame_time = nil
+local position_timing = {samples = 0, stationary = 0, over_025 = 0, over_050 = 0, distance = 0, max_step = 0}
+local previous_position = nil
 
 local products = {
     sapling = "twigs", grass = "cutgrass", carrot_planted = "carrot",
@@ -416,6 +422,8 @@ local function observe()
         available_characters = {"wilson"},
     }
     state.adapter.performance = performance
+    state.adapter.frame_timing = frame_timing
+    state.adapter.position_timing = position_timing
     if active and active.verb == "attack" then
         state.active_command.combat = {target_id = tostring(active.target_id), prefab = active.prefab,
             phase = active.phase or "approach", attempts = active.attempts or 0,
@@ -1482,6 +1490,36 @@ end
 AddGamePostInit(function()
     if task or G.TheNet:IsDedicated() then return end
     print("[DST MCP] Starting client bridge " .. session)
+    G.TheGlobalInstance:DoStaticPeriodicTask(0.001, function()
+        local current = G.walltime()
+        if last_frame_time then
+            local ms = (current - last_frame_time) * 1000
+            frame_timing.samples = frame_timing.samples + 1
+            frame_timing.total_ms = frame_timing.total_ms + ms
+            frame_timing.max_ms = math.max(frame_timing.max_ms, ms)
+            if ms > 33.333 then frame_timing.over_33_ms = frame_timing.over_33_ms + 1 end
+            if ms > 50 then frame_timing.over_50_ms = frame_timing.over_50_ms + 1 end
+            if ms > 100 then frame_timing.over_100_ms = frame_timing.over_100_ms + 1 end
+        end
+        last_frame_time = current
+        local player = G.ThePlayer
+        if player and player.Transform and player:HasTag("moving") then
+            local x, _, z = player.Transform:GetWorldPosition()
+            if previous_position and previous_position.player == player then
+                local dx, dz = x - previous_position.x, z - previous_position.z
+                local step = math.sqrt(dx * dx + dz * dz)
+                position_timing.samples = position_timing.samples + 1
+                position_timing.distance = position_timing.distance + step
+                position_timing.max_step = math.max(position_timing.max_step, step)
+                if step < 0.01 then position_timing.stationary = position_timing.stationary + 1 end
+                if step > 0.25 then position_timing.over_025 = position_timing.over_025 + 1 end
+                if step > 0.5 then position_timing.over_050 = position_timing.over_050 + 1 end
+            end
+            previous_position = {player = player, x = x, z = z}
+        else
+            previous_position = nil
+        end
+    end, 0.001)
     -- Held work advances in the native game stategraph. A local watchdog
     -- releases it promptly even while an HTTP response is outstanding.
     work_watchdog = G.TheGlobalInstance:DoStaticPeriodicTask(0.1, function()
