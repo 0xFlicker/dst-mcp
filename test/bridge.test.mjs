@@ -88,3 +88,18 @@ test('stop cancels a disconnected direct action locally and is delivered on reco
   assert.equal(b.action(move.id).status, 'cancelled');
   assert.equal(b.exchange(packet('a', 2)).command.id, stop.id);
 });
+
+test('native combat has time for a large-prey trial without extending ordinary actions', () => {
+  let time = 1000;
+  const b = new GameBridge({ clock: () => time });
+  b.exchange(packet('a', 1));
+  const attack = b.command('attack', { target_id: '12' });
+  for (let seq = 2; seq <= 21; seq++) {
+    time += 4000;
+    b.exchange(packet('a', seq));
+  }
+  assert.equal(b.action(attack.id).status, 'running');
+  time += 16000;
+  assert.equal(b.action(attack.id).status, 'failed');
+  assert.match(b.action(attack.id).error, /timed out/);
+});

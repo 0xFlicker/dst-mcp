@@ -18,6 +18,7 @@ local function entity(id, prefab, x, z)
     item.entity = {IsVisible = function() return item.visible end}
     item.Transform = {GetWorldPosition = function() return item.x, 0, item.z end}
     item.GetPosition = function() return {x = item.x, y = 0, z = item.z} end
+    item.GetPhysicsRadius = function() return 0.5 end
     item.count = 1
     item.replica.stackable = {StackSize = function() return item.count end}
     G.Ents[id] = item
@@ -25,13 +26,14 @@ local function entity(id, prefab, x, z)
 end
 
 G.ACTIONS = {}
-for index, name in ipairs({"PICK", "PICKUP", "CHOP", "MINE", "DIG", "ATTACK", "EQUIP", "EAT", "WALKTO", "BUILD", "LOOKAT"}) do
+for index, name in ipairs({"PICK", "PICKUP", "CHOP", "MINE", "DIG", "HAMMER", "ATTACK", "EQUIP", "EAT", "WALKTO", "BUILD", "LOOKAT", "TOSS", "LIGHT", "UNEQUIP"}) do
     G.ACTIONS[name] = {id = name, code = index}
 end
 G.ACTIONS.ATTACK.canforce = true
 G.EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"}
 G.CONTROL_PRIMARY = 1
-G.RPC = {LeftClick = 1}
+G.CONTROL_SECONDARY = 2
+G.RPC = {LeftClick = 1, RightClick = 2}
 G.Vector3 = function(x, y, z) return {x = x, y = y, z = z} end
 G.BufferedAction = function(doer, target, action, item, point)
     return {doer = doer, target = target, action = action, invobject = item, pos = point}
@@ -45,12 +47,15 @@ player.GetPosition = function() return G.Vector3(0, 0, 0) end
 player.LightWatcher = {IsInLight = function() return true end, GetLightValue = function() return 1 end}
 player.replica.hunger = {GetCurrent = function() return hunger end, GetPercent = function() return hunger / 150 end}
 player.replica.health = {GetCurrent = function() return health end, GetPercent = function() return health / 150 end}
-player.replica.combat = {CanTarget = function() return can_target end}
+player.replica.combat = {CanTarget = function() return can_target end,
+    GetAttackRangeWithWeapon = function() return 3 end, MinAttackPeriod = function() return 0.4 end,
+    InCooldown = function() return false end}
 controller.IsBusy = function() return busy end
 controller.ismastersim = true
 controller.ClearActionHold = function() end
 controller.DoAction = function(_, action) dispatched[#dispatched + 1] = action end
 controller.OnLeftUp = function() end
+controller.OnRightClick = function() end
 controller.RemoteStopAllControls = function() end
 controller.RemoteStopWalking = function() end
 controller.remote_controls = {}
@@ -61,6 +66,9 @@ inv.GetOverflowContainer = function() return {GetItems = function() return overf
 inv.UseItemFromInvTile = function(_, item) used[#used + 1] = item end
 player.components.playeractionpicker = {
     GetInventoryActions = function(_, item)
+        for _, equipped in pairs(equips) do
+            if equipped == item then return {{action = G.ACTIONS.UNEQUIP}} end
+        end
         local edible = item.prefab == "carrot" or item.prefab == "butterflywings" or item.prefab == "butter"
         return {{action = edible and G.ACTIONS.EAT or G.ACTIONS.EQUIP}}
     end,
@@ -168,8 +176,8 @@ packet = exchange(nil)
 assert(packet.observation.inventory.counts.cutgrass == 7)
 assert(packet.observation.inventory.counts.torch == 2)
 
--- Work runs through the native action picker, waits through busy animation,
--- and completes only when the client's workable tag changes.
+-- Work dispatches once and lets the native held-action stategraph chain
+-- strokes. The bridge heartbeat must not inject repeated work clicks.
 local axe = entity(2005, "axe")
 axe.replica.equippable = {EquipSlot = function() return "hands" end}
 items[1], equips.hands = torch, axe
@@ -184,7 +192,7 @@ assert(#dispatched == 1, "Work repeated during its busy animation")
 busy = false
 C.advance(2)
 pending("work-proof")
-assert(#dispatched == 2, "Work did not continue after the first stroke")
+assert(#dispatched == 1, "Work injected another click instead of retaining native held work")
 tree.tags.CHOP_workable, tree.tags.stump, tree.tags.DIG_workable = nil, true, true
 tree.action, tree.right_action = nil, "DIG"
 packet = exchange(nil)
@@ -207,7 +215,7 @@ packet = exchange(nil)
 assert(result(packet, "structure-proof").status == "succeeded")
 
 -- Unsupported attacks fail before any native action is dispatched.
-local pig = entity(2010, "pigman", 2, 2)
+local pig = entity(2010, "deerclops", 2, 2)
 pig.action = "ATTACK"
 nearby = {pig}
 local before = #dispatched
@@ -273,18 +281,20 @@ packet = exchange(nil)
 assert(result(packet, "axe-spider-native").status == "succeeded")
 force_inspect = false
 
--- A falling-health interruption prevents another repeat stroke even when the
--- current target remains valid and the native action would still be available.
+-- Positive low/falling health and nearby ordinary spiders no longer cancel
+-- native work. The continuously supervised planner chooses whether to fight.
 local hazardous_tree = entity(2014, "evergreen", 3, 0)
 hazardous_tree.action, hazardous_tree.tags.CHOP_workable = "CHOP", true
 nearby = {hazardous_tree}
 exchange({id = "health-interruption", verb = "work", args = {target_id = "2014"}})
 before = #dispatched
-health = 100
+health = 20
 C.advance(1)
 packet = exchange(nil)
-assert(result(packet, "health-interruption").status == "failed")
-assert(#dispatched == before, "Work repeated after significant health loss")
+assert(not result(packet, "health-interruption"))
+assert(#dispatched == before, "Work injected repeated clicks")
+exchange({id = "stop-health-work", verb = "stop", args = {}})
+exchange(nil)
 health = 150
 
 -- An acknowledged but unfulfilled craft must time out, and stop must cancel
@@ -414,15 +424,15 @@ packet = exchange(nil)
 assert(result(packet, "juicy-cancel").status == "cancelled")
 assert(#dispatched == before, "Cancelled harvest resumed to pick up fruit")
 
--- Health loss stops the intermediate waiting phase before another action.
+-- Death stops the intermediate waiting phase before another action.
 juicy_bush.action = "PICK"
 nearby = {juicy_bush}
 exchange({id = "juicy-unsafe", verb = "harvest", args = {target_id = "2040"}})
 before = #dispatched
-health = 100
+health = 0
 packet = exchange(nil)
 assert(result(packet, "juicy-unsafe").status == "failed")
-assert(#dispatched == before, "Juicy harvest continued after serious damage")
+assert(#dispatched == before, "Juicy harvest continued after death")
 health = 150
 
 -- Equipping body armor may leave a backpack on the ground. Recover it through
@@ -503,7 +513,7 @@ assert(result(packet, "wings-healing").result.health_before == 7)
 assert(result(packet, "wings-healing").result.health_after == 15)
 
 -- Harmless butterfly recovery remains available at low positive health, but
--- never after death and never lowers the separate spider combat precondition.
+-- never after death. Ordinary combat also accepts a living low-health player.
 -- A rare butter drop remains native edible loot.
 local live_butterfly = entity(2063, "butterfly", 3, 0)
 live_butterfly.replica.combat = {}
@@ -516,14 +526,14 @@ assert(result(packet, "butterfly-low-health").status == "failed" and #dispatched
 health = 60
 guarded_spider.tags.isdead = nil
 nearby = {guarded_spider}
-exchange({id = "spider-still-needs-health", verb = "attack", args = {target_id = "2015"}})
+exchange({id = "spider-positive-health", verb = "attack", args = {target_id = "2015"}})
 packet = exchange(nil)
-assert(result(packet, "spider-still-needs-health").status == "failed" and #dispatched == before)
-health = 80
-exchange({id = "spider-retains-low-health-stop", verb = "attack", args = {target_id = "2015"}})
-before, health = #dispatched, 60
+assert(not result(packet, "spider-positive-health") and #dispatched == before + 1)
+before, health = #dispatched, 1
 packet = exchange(nil)
-assert(result(packet, "spider-retains-low-health-stop").status == "failed" and #dispatched == before)
+assert(not result(packet, "spider-positive-health") and #dispatched == before)
+exchange({id = "stop-low-health-combat", verb = "stop", args = {}})
+exchange(nil)
 local butter = entity(2064, "butter", 3, 0)
 butter.action = "PICKUP"
 nearby = {butter}
@@ -694,5 +704,682 @@ packet = exchange(nil)
 assert(result(packet, "crafted-backpack-pickup").status == "succeeded")
 assert(result(packet, "crafted-backpack-pickup").result.gained == 1)
 assert(packet.observation.inventory.equipped.body.item_id == "2093")
+
+-- Sustained work sends one native held control in either prediction branch.
+-- A watchdog releases it without requiring another successful HTTP exchange.
+do
+    local stops = 0
+    controller.ismastersim = false
+    controller.RemoteStopAllControls = function()
+        stops = stops + 1
+        controller.remote_controls = {}
+    end
+    controller.DoAction = function(_, action)
+        dispatched[#dispatched + 1] = action
+        if action.non_preview_cb then action.non_preview_cb()
+        elseif action.preview_cb then action.preview_cb() end
+    end
+    controller.CanLocomote = function() return true end
+    local held_tree = entity(2100, "evergreen", 3, 0)
+    held_tree.action, held_tree.tags.CHOP_workable = "CHOP", true
+    nearby, equips.hands, health = {held_tree}, axe, 150
+    before = #dispatched
+    exchange({id = "native-held-work", verb = "work", args = {target_id = "2100"}})
+    assert(rpcs[#rpcs][6] == false, "Work RPC released the button instead of chaining native strokes")
+    assert(controller.remote_controls[G.CONTROL_PRIMARY] == 0)
+    for _ = 1, 12 do pending("native-held-work") end
+    assert(#dispatched == before + 1, "Heartbeat injected extra work actions")
+    local before_stops = stops
+    C.advance(6)
+    C.watchdog()
+    assert(stops > before_stops and controller.remote_controls[G.CONTROL_PRIMARY] == nil,
+        "Unacknowledged work retained native controls outside the HTTP loop")
+    packet = exchange(nil)
+    assert(result(packet, "native-held-work").status == "failed")
+
+    controller.locomotor = {Clear = function() end, Stop = function() end}
+    exchange({id = "predicted-held-work", verb = "work", args = {target_id = "2100"}})
+    assert(rpcs[#rpcs][6] == false and controller.remote_controls[G.CONTROL_PRIMARY] == 0,
+        "Prediction preview callback did not preserve held control")
+    exchange({id = "stop-held-work", verb = "stop", args = {}})
+    packet = exchange(nil)
+    assert(result(packet, "predicted-held-work").status == "cancelled")
+    assert(controller.remote_controls[G.CONTROL_PRIMARY] == nil)
+    before = #dispatched
+    C.watchdog()
+    assert(#dispatched == before, "Stopped work resumed in the watchdog")
+    controller.locomotor = nil
+end
+
+-- A light's rendered radius is read from its replicated child, not fuel or
+-- hidden server state. Carried/airborne torches never certify a workplace.
+do
+    local player_x, player_z = 0, 0
+    player.Transform.GetWorldPosition = function() return player_x, 0, player_z end
+    player.GetDistanceSqToInst = function(_, target) return (target.x - player_x)^2 + (target.z - player_z)^2 end
+    player.IsInLight = function() return true end
+    local night_survey_visible = false
+    G.CanEntitySeePoint = function() return G.TheWorld.state.phase ~= "night" or night_survey_visible end
+    player.player_classified = {}
+    G.TheWorld.state = {cycles = 1, phase = "day", season = "autumn", time = 0.5}
+    local active_skills = {}
+    player.components.skilltreeupdater = {
+        GetActivatedSkills = function() return active_skills end,
+        IsActivated = function(_, skill) return active_skills[skill] == true end,
+    }
+    player.components.playeractionpicker.GetPointSpecialActions = function(_, point, item, right)
+        assert(item == torch and right)
+        return {{action = G.ACTIONS.TOSS, invobject = item, pos = point}}
+    end
+    local enabled, rendered_radius = true, 8
+    local source = entity(2110, "campfire", 0, 0)
+    local fx = entity(2111, "firefx_light", 0, 0)
+    fx.Light = {IsEnabled = function() return enabled end, GetCalculatedRadius = function() return rendered_radius end}
+    fx.entity.GetParent = function() return source end
+    nearby = {source, fx}
+    packet = exchange(nil)
+    assert(packet.observation.lights[1].target_id == "2110")
+    assert(packet.observation.lights[1].radius == 5.5 and packet.observation.lights[1].min_radius == 0)
+    source.visible = false
+    packet = exchange(nil)
+    assert(#packet.observation.lights == 0, "Hidden light owner leaked into observations")
+    source.visible = true
+
+    local night_tree = entity(2112, "evergreen", 3, 0)
+    night_tree.action, night_tree.tags.CHOP_workable = "CHOP", true
+    nearby, equips.hands = {source, fx, night_tree}, axe
+    G.TheWorld.state.phase = "night"
+    exchange({id = "lit-night-work", verb = "work", args = {target_id = "2112"}})
+    pending("lit-night-work")
+    -- Losing the conservative light fringe interrupts before actual darkness;
+    -- the local watchdog equips a carried spare without planner latency.
+    torch.replica.inventoryitem = {classified = {percentused = {value = function() return 80 end}}}
+    items[1] = torch
+    rendered_radius = 2
+    C.watchdog()
+    C.watchdog()
+    assert(used[#used] == torch, "Night work light loss did not equip emergency light locally")
+    equips.hands, items[1] = torch, nil
+    C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet, "lit-night-work").status == "failed" and not packet.observation.player.restoring_light)
+    rendered_radius = 8
+    G.TheWorld.state.phase = "day"
+
+    -- Ground-light success needs the same thrown torch, landed and lit.
+    source, nearby = torch, {torch, fx}
+    torch.tags.INLIMBO = true
+    before = #dispatched
+    exchange({id = "toss-no-skill", verb = "toss_torch", args = {x = 1, z = 0}})
+    packet = exchange(nil)
+    assert(result(packet, "toss-no-skill").status == "failed" and #dispatched == before)
+    active_skills.wilson_torch_7 = true
+    exchange({id = "toss-lit-proof", verb = "toss_torch", args = {x = 1, z = 0}})
+    assert(dispatched[#dispatched].action == G.ACTIONS.TOSS)
+    pending("toss-lit-proof")
+    torch.tags.INLIMBO, torch.tags.activeprojectile, torch.tags.FX = nil, true, true
+    torch.action, equips.hands, torch.x = "PICKUP", nil, 1
+    packet = pending("toss-lit-proof")
+    assert(#packet.observation.lights == 0, "Airborne torch certified stationary work light")
+    torch.tags.activeprojectile, torch.tags.FX = nil, nil
+    packet = exchange(nil)
+    assert(result(packet, "toss-lit-proof").status == "succeeded")
+    assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
+    assert(packet.observation.player.skills[1] == "wilson_torch_7")
+    assert(packet.observation.adapter.version == "0.4.2" and packet.observation.player.movement_prediction == false)
+
+    -- Ignition rejects flammable neighbours, hidden survey and nighttime,
+    -- and returns out of the fire's damage zone before declaring success.
+    local isolated = entity(2120, "evergreen", 5, 0)
+    isolated.action, isolated.right_action = "CHOP", "LIGHT"
+    isolated.tags.CHOP_workable, isolated.tags.canlight = true, true
+    local neighbour = entity(2121, "grass", 9, 0)
+    neighbour.tags.canlight = true
+    equips.hands, torch.tags.INLIMBO = torch, true
+    nearby = {isolated, neighbour}
+    exchange({id = "ignite-dense", verb = "ignite", args = {target_id = "2120"}})
+    packet = exchange(nil)
+    assert(result(packet, "ignite-dense").status == "failed")
+    nearby, revealed = {isolated}, false
+    exchange({id = "ignite-unrevealed", verb = "ignite", args = {target_id = "2120"}})
+    packet = exchange(nil)
+    assert(result(packet, "ignite-unrevealed").status == "failed")
+    revealed, G.TheWorld.state.phase = true, "night"
+    exchange({id = "ignite-dark-survey", verb = "ignite", args = {target_id = "2120"}})
+    packet = exchange(nil)
+    assert(result(packet, "ignite-dark-survey").status == "failed")
+    -- A fully currently illuminated night survey is valid without cached or
+    -- hidden clearance. The equipped torch must still have usable fuel.
+    night_survey_visible = true
+    packet = exchange(nil)
+    assert(packet.observation.targets[1].ignitable, "Fully visible night survey was rejected solely because it is night")
+    night_survey_visible = false
+    G.TheWorld.state.phase = "dusk"
+    exchange({id = "isolated-light-proof", verb = "ignite", args = {target_id = "2120"}})
+    assert(dispatched[#dispatched].action == G.ACTIONS.LIGHT)
+    pending("isolated-light-proof")
+    source, nearby, player_x = isolated, {isolated, fx}, 4
+    isolated.tags.fire = true
+    C.watchdog()
+    assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO and dispatched[#dispatched].pos.x == 0,
+        "Ignition did not return along its witnessed approach before completion")
+    pending("isolated-light-proof")
+    player_x = 0
+    packet = exchange(nil)
+    assert(result(packet, "isolated-light-proof").status == "succeeded")
+    assert(result(packet, "isolated-light-proof").result.retreated)
+    assert(packet.observation.lights[1].min_radius == 3.5, "Burning tree omitted damaging inner clearance")
+end
+
+-- Stowing is a native UNEQUIP action, verified by retention in inventory.
+-- Losing the equipment replica alone could be a drop and is insufficient.
+do
+    nearby = {}
+    G.TheWorld.state.phase = "day"
+    local reserve = entity(2200, "torch")
+    reserve.replica.inventoryitem = {classified = {percentused = {value = function() return 100 end}}}
+    equips.hands = reserve
+    local before_used = #used
+    exchange({id = "stow-proof", verb = "unequip", args = {item_id = "2200"}})
+    assert(#used == before_used + 1 and used[#used] == reserve)
+    pending("stow-proof")
+    exchange({id = "stow-proof", verb = "unequip", args = {item_id = "2200"}})
+    assert(#used == before_used + 1, "Duplicate UNEQUIP command dispatched twice")
+    equips.hands = nil
+    pending("stow-proof")
+    items[10] = reserve
+    packet = exchange(nil)
+    assert(result(packet, "stow-proof").status == "succeeded" and result(packet, "stow-proof").result.retained)
+
+    -- No caller can silently turn inventory stowing into dropping an item.
+    items[10], equips.hands = nil, reserve
+    inv.IsFull = function() return true end
+    before_used = #used
+    exchange({id = "stow-full", verb = "unequip", args = {item_id = "2200"}})
+    packet = exchange(nil)
+    assert(result(packet, "stow-full").status == "failed" and #used == before_used)
+    inv.IsFull = function() return false end
+    equips.hands, items[10] = nil, reserve
+
+    -- Vanilla may autoequip a freshly crafted torch. Day/dusk reserve craft
+    -- must stow it and wait for replica evidence before reporting success.
+    exchange({id = "daylight-torch-craft", verb = "craft", args = {recipe = "torch"}})
+    pending("daylight-torch-craft")
+    local crafted = entity(2201, "torch")
+    equips.hands = crafted
+    local inventory_busy = true
+    inv.classified = {IsBusy = function() return inventory_busy end}
+    before_used = #used
+    pending("daylight-torch-craft")
+    assert(#used == before_used, "Post-craft stow dispatched while native inventory remained busy")
+    inventory_busy = false
+    packet = pending("daylight-torch-craft")
+    assert(used[#used] == crafted, "Daylight crafting left its autoequipped torch burning")
+    before_used = #used
+    pending("daylight-torch-craft")
+    assert(#used == before_used, "Stow retry ignored its bounded interval")
+    C.advance(1)
+    pending("daylight-torch-craft")
+    assert(#used == before_used + 1 and used[#used] == crafted,
+        "Ignored post-craft UNEQUIP was never retried against the same still-held torch")
+    equips.hands, items[11] = nil, crafted
+    packet = exchange(nil)
+    assert(result(packet, "daylight-torch-craft").status == "succeeded")
+    assert(result(packet, "daylight-torch-craft").result.stowed)
+    inv.classified = nil
+
+    G.TheWorld.state.phase = "dusk"
+    exchange({id = "dusk-torch-craft", verb = "craft", args = {recipe = "torch"}})
+    local dusk_torch = entity(2202, "torch")
+    equips.hands = dusk_torch
+    pending("dusk-torch-craft")
+    assert(used[#used] == dusk_torch)
+    equips.hands, items[12] = nil, dusk_torch
+    packet = exchange(nil)
+    assert(result(packet, "dusk-torch-craft").status == "succeeded" and result(packet, "dusk-torch-craft").result.stowed)
+
+    local craft_calls = #built
+    exchange({id = "stow-retry-limit", verb = "craft", args = {recipe = "torch"}})
+    local stuck_torch = entity(2204, "torch")
+    equips.hands = stuck_torch
+    before_used = #used
+    pending("stow-retry-limit")
+    C.advance(1)
+    pending("stow-retry-limit")
+    C.advance(1)
+    pending("stow-retry-limit")
+    C.advance(1)
+    packet = exchange(nil)
+    assert(result(packet, "stow-retry-limit").status == "failed", "Ignored native stow retried indefinitely")
+    assert(#used == before_used + 3 and #built == craft_calls + 1,
+        "Stow retries either exceeded the bound or crafted another torch")
+    equips.hands, items[13] = nil, stuck_torch
+
+    -- With a useful tool already equipped, vanilla sends the new torch into
+    -- inventory. Do not unequip or swap that tool merely to prepare a reserve.
+    local retained_pickaxe = entity(2205, "pickaxe")
+    equips.hands = retained_pickaxe
+    before_used = #used
+    exchange({id = "torch-behind-pickaxe", verb = "craft", args = {recipe = "torch"}})
+    pending("torch-behind-pickaxe")
+    items[14] = entity(2206, "torch")
+    packet = exchange(nil)
+    assert(result(packet, "torch-behind-pickaxe").status == "succeeded")
+    assert(#used == before_used and equips.hands == retained_pickaxe,
+        "Inventory torch crafting unequipped or swapped the existing pickaxe")
+    assert(result(packet, "torch-behind-pickaxe").result.stowed == false)
+
+    -- An ignored dusk stow must not deadlock when actual night arrives:
+    -- retaining the now-needed light is legitimate craft completion.
+    equips.hands = nil
+    exchange({id = "torch-stow-crosses-night", verb = "craft", args = {recipe = "torch"}})
+    local boundary_torch = entity(2207, "torch")
+    equips.hands = boundary_torch
+    pending("torch-stow-crosses-night")
+    before_used = #used
+    G.TheWorld.state.phase = "night"
+    packet = exchange(nil)
+    assert(result(packet, "torch-stow-crosses-night").status == "succeeded"
+        and result(packet, "torch-stow-crosses-night").result.stowed == false)
+    assert(#used == before_used and equips.hands == boundary_torch)
+    equips.hands, items[15], G.TheWorld.state.phase = nil, boundary_torch, "dusk"
+
+    exchange({id = "torch-stow-identity", verb = "craft", args = {recipe = "torch"}})
+    local original_stow = entity(2208, "torch")
+    equips.hands = original_stow
+    pending("torch-stow-identity")
+    before_used = #used
+    equips.hands = entity(2209, "torch")
+    items[16] = original_stow
+    C.advance(1)
+    packet = exchange(nil)
+    assert(result(packet, "torch-stow-identity").status == "failed" and #used == before_used,
+        "Stow retry operated on a different newly equipped torch")
+
+    -- Imminent night alone neither blocks dusk work nor equips a torch.
+    G.TheWorld.net = {components = {clock = {GetTimeUntilPhase = function() return 2 end}}}
+    local dusk_tree = entity(2203, "evergreen", 3, 0)
+    dusk_tree.action, dusk_tree.tags.CHOP_workable = "CHOP", true
+    nearby, equips.hands = {dusk_tree}, axe
+    exchange({id = "late-dusk-work", verb = "work", args = {target_id = "2203"}})
+    pending("late-dusk-work")
+    before_used, health = #used, 0
+    C.watchdog()
+    C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet, "late-dusk-work").status == "failed")
+    assert(#used == before_used, "Dusk interruption unnecessarily equipped a torch")
+    health = 150
+end
+
+-- New combat runs on the local watchdog, counts observed swings rather than
+-- invented hits, and dodges after two/six attempts or an intervening attacker.
+do
+    local px, pz = 0, 0
+    player.Transform.GetWorldPosition = function() return px, 0, pz end
+    player.GetDistanceSqToInst = function(_, e) return (e.x-px)^2 + (e.z-pz)^2 end
+    player.IsInLight = function() return true end
+    G.TheWorld.state.phase, equips.hands, health = "day", axe, 12
+    passable, revealed = true, true
+    local function enemy(id, prefab)
+        local mob = entity(id, prefab, 2, 0)
+        mob.action, mob.replica.combat = "ATTACK", {}
+        return mob
+    end
+    local function finish_swing()
+        player_tags.attack = true
+        C.advance(0.1); C.watchdog()
+        player_tags.attack = false
+        C.advance(0.5); C.watchdog()
+    end
+    local bird = enemy(2300, "tallbird")
+    nearby = {bird}
+    exchange({id="kite-tallbird", verb="attack", args={target_id="2300"}})
+    finish_swing()
+    finish_swing()
+    assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO, "Tallbird did not dodge after two swings")
+    packet = pending("kite-tallbird")
+    local combat = packet.observation.active_command.combat
+    assert(combat.attempts == 2 and combat.observed_swings == 2 and combat.dodges == 1 and combat.phase == "dodge")
+    local dodge = dispatched[#dispatched].pos
+    assert(dodge.x < px, "Dodge moved toward the enemy")
+    px, pz = dodge.x, dodge.z
+    C.watchdog()
+    packet = pending("kite-tallbird")
+    assert(packet.observation.active_command.combat.phase == "recover" or packet.observation.active_command.combat.phase == "approach")
+    exchange({id="stop-bird",verb="stop",args={}})
+    before = #dispatched
+    C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet,"kite-tallbird").status == "cancelled" and #dispatched == before)
+
+    px, pz = 0, 0
+    local beef = enemy(2301, "beefalo")
+    nearby = {beef}
+    exchange({id="kite-beefalo",verb="attack",args={target_id="2301"}})
+    assert(rpcs[#rpcs][7] == 2, "Neutral beefalo did not use the native force-attack modifier")
+    for _=1,6 do finish_swing() end
+    packet = pending("kite-beefalo")
+    combat = packet.observation.active_command.combat
+    assert(combat.attempts == 6 and combat.observed_swings == 6 and combat.dodges == 1)
+    assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO)
+    beef.tags.isdead = true
+    packet = exchange(nil)
+    assert(result(packet,"kite-beefalo").result.killed and result(packet,"kite-beefalo").result.prefab == "beefalo")
+
+    local first, second = enemy(2302,"spider"), enemy(2303,"spider")
+    second.x = -4
+    nearby = {first,second}
+    exchange({id="kite-spider-group",verb="attack",args={target_id="2302"}})
+    finish_swing()
+    packet = pending("kite-spider-group")
+    assert(packet.observation.active_command.combat.attempts == 1 and packet.observation.active_command.combat.dodges == 1)
+    local route = dispatched[#dispatched].pos
+    local function segment_gap(mob, endpoint)
+        local length2 = endpoint.x^2 + endpoint.z^2
+        local along = math.max(0,math.min(1,(mob.x*endpoint.x + mob.z*endpoint.z)/length2))
+        return math.sqrt((along*endpoint.x-mob.x)^2+(along*endpoint.z-mob.z)^2)
+    end
+    assert(segment_gap(first,route) >= 1.99 and segment_gap(second,route) >= 2.99,
+        "Group dodge crossed an attacker while moving away from only its primary target")
+    assert(math.sqrt((route.x-second.x)^2+(route.z-second.z)^2) >= 3,
+        "Dodge ended beside the spider behind the player")
+    exchange({id="stop-spiders",verb="stop",args={}}); exchange(nil)
+
+    -- Encirclement has no route that improves every creature's clearance.
+    -- Choose an observed gap with a better endpoint instead of cancelling.
+    local west, north, south = enemy(2360,"hound"),enemy(2361,"spider_warrior"),enemy(2362,"firehound")
+    west.x,north.x,north.z,south.x,south.z = -2,0,2,0,-2
+    nearby = {first,west,north,south}
+    exchange({id="combat-gap",verb="attack",args={target_id="2302"}})
+    finish_swing()
+    packet = pending("combat-gap")
+    assert(packet.observation.active_command.combat.phase == "dodge")
+    route = dispatched[#dispatched].pos
+    for _,mob in ipairs(nearby) do
+        assert(math.sqrt((route.x-mob.x)^2+(route.z-mob.z)^2) > 2.1,
+            "Encirclement escape did not improve final group clearance")
+    end
+    exchange({id="stop-gap",verb="stop",args={}}); exchange(nil)
+
+    for i,prefab in ipairs({"spider_warrior","hound","firehound","icehound","frog","pigman"}) do
+        local mob = enemy(2370+i,prefab)
+        nearby = {mob}
+        local id = "ordinary-"..prefab
+        exchange({id=id,verb="attack",args={target_id=tostring(mob.GUID)}})
+        if prefab == "frog" or prefab == "pigman" then
+            assert(rpcs[#rpcs][7] == 2, "Explicit neutral target requires native force-attack")
+        end
+        finish_swing()
+        packet = pending(id)
+        assert(packet.observation.active_command.combat.attempts == 1 and packet.observation.active_command.combat.dodges == 1)
+        assert(packet.observation.mobs[1].attackable, "Supported defensive mob is not observable as attackable")
+        mob.tags.isdead = true
+        packet = exchange(nil)
+        assert(result(packet,id).result.killed and result(packet,id).result.prefab == prefab)
+    end
+
+    nearby = {bird}
+    bird.tags.attack = true
+    exchange({id="dodge-visible-windup",verb="attack",args={target_id="2300"}})
+    packet = pending("dodge-visible-windup")
+    assert(packet.observation.active_command.combat.attempts == 0 and packet.observation.active_command.combat.dodges == 1)
+    exchange({id="stop-windup",verb="stop",args={}}); exchange(nil)
+    bird.tags.attack = nil
+    exchange({id="combat-ghost",verb="attack",args={target_id="2300"}})
+    player_tags.playerghost = true
+    C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet,"combat-ghost").status == "failed" and packet.lifecycle == "ghost")
+    player_tags.playerghost = nil
+    exchange({id="combat-telemetry",verb="attack",args={target_id="2300"}})
+    C.advance(6); C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet,"combat-telemetry").status == "failed" and result(packet,"combat-telemetry").error:find("acknowledging"))
+
+    -- A native click without a replicated swing is never silently counted as
+    -- damage or repeated forever. A vanished target is already covered above.
+    exchange({id="combat-unaccepted",verb="attack",args={target_id="2300"}})
+    C.advance(2.1); C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet,"combat-unaccepted").status == "failed" and result(packet,"combat-unaccepted").result.observed_swings == 0)
+
+    -- Night approach/dodge remains inside observed stationary light.
+    G.TheWorld.state.phase = "night"
+    local camp = entity(2304,"campfire",0,0)
+    local light = entity(2305,"firefx_light",0,0)
+    local enabled = true
+    light.Light = {IsEnabled=function() return enabled end,GetCalculatedRadius=function() return 16 end}
+    light.entity.GetParent = function() return camp end
+    nearby = {camp,light,bird}
+    exchange({id="night-combat-light",verb="attack",args={target_id="2300"}})
+    pending("night-combat-light")
+    enabled = false
+    C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet,"night-combat-light").status == "failed" and result(packet,"night-combat-light").error:find("light"))
+    exchange({id="stop-light-restore",verb="stop",args={}}); exchange(nil)
+    G.TheWorld.state.phase, health = "day", 150
+end
+
+-- Hammer repeats the native alternate control. Destruction and collection
+-- remain separate evidence, with pigskin available to subsequent recipes.
+do
+    local hammer = entity(2310,"hammer")
+    equips.hands = hammer
+    local head = entity(2311,"pighead",2,0)
+    head.action,head.tags.HAMMER_workable = "HAMMER",true
+    nearby = {head}
+    packet = exchange(nil)
+    assert(packet.observation.targets[1].required_tool == "hammer")
+    exchange({id="hammer-pighead",verb="work",args={target_id="2311"}})
+    assert(rpcs[#rpcs][1] == G.RPC.RightClick and rpcs[#rpcs][7] == false)
+    assert(controller.remote_controls[G.CONTROL_SECONDARY] == 0)
+    head.valid = false
+    local skin = entity(2312,"pigskin",2,0)
+    skin.action = "PICKUP"
+    nearby = {skin}
+    packet = exchange(nil)
+    assert(result(packet,"hammer-pighead").result.action == "HAMMER" and result(packet,"hammer-pighead").result.collected == false)
+    exchange({id="collect-pigskin",verb="harvest",args={target_id="2312"}})
+    pending("collect-pigskin")
+    items[25],skin.tags.INLIMBO = skin,true
+    packet = exchange(nil)
+    assert(result(packet,"collect-pigskin").result.gained == 1)
+    local meat = entity(2313,"meat",2,0)
+    meat.action = "PICKUP"
+    nearby = {meat}
+    exchange({id="collect-meat",verb="harvest",args={target_id="2313"}})
+    pending("collect-meat")
+    items[26],meat.tags.INLIMBO = meat,true
+    packet = exchange(nil)
+    assert(result(packet,"collect-meat").result.gained == 1)
+end
+
+-- Each new inventory recipe uses the real builder contract, waits for output,
+-- and still respects native ingredient/prototype availability.
+do
+    nearby = {}
+    for i,name in ipairs({"hammer","boards","cutstone","transistor","hambat","footballhat"}) do
+        G.AllRecipes[name] = {name=name,product=name,numtogive=1,ingredients={},level={SCIENCE=2}}
+        local id = "craft-next-"..name
+        exchange({id=id,verb="craft",args={recipe=name}})
+        assert(built[#built] == name)
+        pending(id)
+        items[30+i] = entity(2330+i,name)
+        packet = exchange(nil)
+        assert(result(packet,id).status == "succeeded")
+        assert(packet.observation.recipes[name].supported and packet.observation.recipes[name].amount == 1)
+    end
+    G.AllRecipes.researchlab2 = {name="researchlab2",product="researchlab2",placer="researchlab2_placer",ingredients={},level={SCIENCE=1}}
+    exchange({id="alchemy-engine",verb="craft",args={recipe="researchlab2",x=4,z=0}})
+    assert(built[#built] == "buffer:researchlab2")
+    pending("alchemy-engine")
+    buffered.researchlab2 = true
+    pending("alchemy-engine")
+    assert(placed[#placed].recipe == "researchlab2")
+    nearby = {entity(2350,"researchlab2",4,0)}
+    packet = exchange(nil)
+    assert(result(packet,"alchemy-engine").status == "succeeded")
+end
+
+-- Recorded Mac tallbird failure: the third dodge moved ~0.775 units, a
+-- hit stopped locomotion, and busy=false/moving=false then persisted until
+-- timeout. Resume the same validated WALKTO after the hit animation clears.
+do
+    local px,pz = -109.97666168213,563.96606445312
+    player.Transform.GetWorldPosition = function() return px,0,pz end
+    player.GetDistanceSqToInst = function(_, e) return (e.x-px)^2+(e.z-pz)^2 end
+    G.TheWorld.state.phase, equips.hands, health = "day",axe,120
+    local bird = entity(2450,"tallbird",-109.99084472656,562.9365234375)
+    bird.replica.combat,bird.action = {},"ATTACK"
+    nearby = {bird}
+    player_tags.moving,player_tags.attack = false,false
+    exchange({id="resume-hit-dodge",verb="attack",args={target_id="2450"}})
+    for _=1,2 do
+        player_tags.attack = true
+        C.advance(0.1); C.watchdog()
+        player_tags.attack = false
+        C.advance(0.5); C.watchdog()
+    end
+    local destination = dispatched[#dispatched].pos
+    assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO)
+    before = #dispatched
+    px,pz = -109.96598052979,564.74072265625
+    busy,health,player_tags.moving = true,110,false
+    C.advance(0.315); C.watchdog()
+    assert(#dispatched == before, "Dodge resumed during the native hit animation")
+    busy = false
+    C.advance(0.212); C.watchdog()
+    assert(#dispatched == before+1 and dispatched[#dispatched].action == G.ACTIONS.WALKTO,
+        "Interrupted dodge waited for a buffered action erased by the hit state")
+    assert(dispatched[#dispatched].pos.x == destination.x and dispatched[#dispatched].pos.z == destination.z,
+        "Dodge resume changed the validated destination without replanning")
+    before,player_tags.moving = #dispatched,true
+    C.advance(0.6); C.watchdog()
+    assert(#dispatched == before, "Dodge was resent while normal movement continued")
+    px,pz = destination.x,destination.z
+    C.watchdog()
+    packet = pending("resume-hit-dodge")
+    assert(packet.observation.active_command.combat.dodge_resumes == 1)
+    assert(packet.observation.active_command.combat.phase ~= "dodge", "Actual arrival did not end the resumed dodge")
+    exchange({id="stop-resumed-dodge",verb="stop",args={}})
+    packet = exchange(nil)
+    assert(result(packet,"resume-hit-dodge").status == "cancelled" and result(packet,"resume-hit-dodge").result.dodge_resumes == 1)
+
+    -- A truly blocked route remains bounded: at most two resume attempts,
+    -- original three-second dodge deadline, and no false arrival or kill.
+    px,pz = -109.97666168213,563.96606445312
+    player_tags.moving,bird.tags.attack = false,true
+    exchange({id="bounded-dodge-resume",verb="attack",args={target_id="2450"}})
+    before = #dispatched
+    C.advance(0.6); C.watchdog()
+    C.advance(0.6); C.watchdog()
+    C.advance(0.6); C.watchdog()
+    assert(#dispatched == before+2, "Dodge resume attempts were not bounded")
+    C.advance(1.3); C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet,"bounded-dodge-resume").status == "failed"
+        and result(packet,"bounded-dodge-resume").result.dodge_resumes == 2
+        and not result(packet,"bounded-dodge-resume").result.killed)
+
+    exchange({id="cancel-interrupted-dodge",verb="attack",args={target_id="2450"}})
+    busy = true
+    C.advance(0.6); C.watchdog()
+    exchange({id="manual-stop-dodge",verb="stop",args={}})
+    before,busy = #dispatched,false
+    C.advance(0.6); C.watchdog()
+    packet = exchange(nil)
+    assert(result(packet,"cancel-interrupted-dodge").status == "cancelled" and #dispatched == before)
+    bird.tags.attack,health = nil,150
+end
+
+-- Moving intent alone cannot hide a collision stall. Keep the original
+-- arrival radius and only watch resource approach, never native work swings.
+do
+    local px, pz = 0, 0
+    player.Transform.GetWorldPosition = function() return px, 0, pz end
+    player.GetDistanceSqToInst = function(_, target) return (target.x-px)^2+(target.z-pz)^2 end
+    G.TheWorld.state.phase, nearby, equips.hands = "day", {}, axe
+    local released = 0
+    controller.RemoteStopAllControls = function() released = released + 1; controller.remote_controls = {} end
+    player_tags.moving = true
+    exchange({id="blocked-boulder-move",verb="move_to",args={x=10,z=0}})
+    px = 8.834
+    pending("blocked-boulder-move")
+    local before_release = released
+    for i=1,12 do
+        px = 8.834 + (i % 2 == 0 and 0.02 or -0.02)
+        pending("blocked-boulder-move")
+    end
+    C.advance(1.1)
+    packet = exchange(nil)
+    assert(result(packet,"blocked-boulder-move").status == "failed"
+        and result(packet,"blocked-boulder-move").error:find("Movement stalled"))
+    assert(released > before_release, "Obstructed movement retained native controls")
+    assert(math.abs(10-px) > 1, "Regression fixture accidentally entered the arrival radius")
+
+    -- A legitimate detour can move away from the destination. Displacement,
+    -- rather than monotonically decreasing target distance, demonstrates progress.
+    px,pz = 0,0
+    exchange({id="detour-progress",verb="move_to",args={x=10,z=0}})
+    for i=1,20 do
+        px,pz = -i*0.3,i*0.3
+        pending("detour-progress")
+    end
+    px,pz = 9.1,0
+    packet = exchange(nil)
+    assert(result(packet,"detour-progress").status == "succeeded")
+
+    px,pz = 0,0
+    local blocked_grass = entity(2400,"grass",4,0)
+    blocked_grass.action = "PICK"
+    nearby = {blocked_grass}
+    exchange({id="blocked-harvest-approach",verb="harvest",args={target_id="2400"}})
+    pending("blocked-harvest-approach")
+    C.advance(4.1)
+    packet = exchange(nil)
+    assert(result(packet,"blocked-harvest-approach").status == "failed"
+        and result(packet,"blocked-harvest-approach").error:find("Movement stalled"))
+
+    local blocked_tree = entity(2401,"evergreen",4,0)
+    blocked_tree.action,blocked_tree.tags.CHOP_workable = "CHOP",true
+    nearby = {blocked_tree}
+    exchange({id="blocked-work-approach",verb="work",args={target_id="2401"}})
+    pending("blocked-work-approach")
+    C.advance(4.1)
+    packet = exchange(nil)
+    assert(result(packet,"blocked-work-approach").status == "failed"
+        and result(packet,"blocked-work-approach").error:find("Movement stalled"))
+
+    exchange({id="stationary-work-not-stalled",verb="work",args={target_id="2401"}})
+    player_tags.working = true
+    for _=1,20 do pending("stationary-work-not-stalled") end
+    exchange({id="stop-stationary-work",verb="stop",args={}})
+    packet = exchange(nil)
+    assert(result(packet,"stationary-work-not-stalled").status == "cancelled")
+    player_tags.working = nil
+    exchange({id="busy-harvest-not-stalled",verb="harvest",args={target_id="2400"}})
+    busy = true
+    for _=1,20 do pending("busy-harvest-not-stalled") end
+    busy = false
+    exchange({id="stop-busy-harvest",verb="stop",args={}})
+    packet = exchange(nil)
+    assert(result(packet,"busy-harvest-not-stalled").status == "cancelled")
+    player_tags.moving = false
+end
+
+-- Native disconnect can retain a player behind its modal. It must terminate
+-- work and suppress gameplay observations until the simulation resets.
+do
+    nearby, equips.hands = {guarded_spider},axe
+    exchange({id="disconnect-combat",verb="attack",args={target_id="2015"}})
+    assert(G.OnNetworkDisconnect("E_CONNECTION_LOST",true,false) == "native-disconnect")
+    assert(C.disconnect_args()[1] == "E_CONNECTION_LOST" and C.disconnect_args()[2] == true and C.disconnect_args()[3] == false)
+    C.watchdog()
+    packet = exchange(nil)
+    assert(packet.lifecycle == "disconnected" and packet.observation.player == nil)
+    assert(result(packet,"disconnect-combat").status == "failed")
+end
 
 TEST_GAMEPLAY_PASSED = true

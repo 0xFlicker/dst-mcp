@@ -5,6 +5,38 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { GameBridge } from '../src/bridge.mjs';
 import { createMcp } from '../src/tools.mjs';
 
+test('MCP can arm startup once, inspect progress, and disarm it without exposing credentials', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'play-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    bridge.exchange({ session: 'frontend', seq: 1, lifecycle: 'frontend', observation: {}, results: [] });
+    const invalid = await client.callTool({ name: 'dst_play_start', arguments: { host: 'example.com' } });
+    assert.equal(invalid.isError, true);
+    const started = await client.callTool({ name: 'dst_play_start', arguments: { until_day: 8, password: 'test-secret' } });
+    assert.equal(started.isError, undefined);
+    const playId = started.structuredContent.id;
+    assert.equal(JSON.stringify(started).includes('test-secret'), false);
+    const command = bridge.exchange({ session: 'frontend', seq: 2, lifecycle: 'frontend', observation: {}, results: [] }).command;
+    assert.equal(command.verb, 'join');
+    const state = await client.callTool({ name: 'dst_play_status', arguments: { id: playId } });
+    assert.equal(state.structuredContent.play.startup_action, command.id);
+    assert.equal(JSON.stringify(state).includes('test-secret'), false);
+    const manualTask = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'survive' } } });
+    assert.equal(manualTask.isError, true);
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    const stopped = await client.callTool({ name: 'dst_play_status', arguments: { id: playId } });
+    assert.equal(stopped.structuredContent.play.status, 'cancelled');
+    assert.equal(stopped.isError, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
 test('official MCP client discovers helper schemas and receives typed lifecycle and terminal errors', async () => {
   const bridge = new GameBridge();
   const server = createMcp(bridge);
@@ -14,8 +46,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 16);
-    for (const name of ['dst_work', 'dst_craft', 'dst_eat', 'dst_equip', 'dst_attack', 'dst_plan', 'dst_task_start', 'dst_task_status']) {
+    assert.equal(tools.length, 22);
+    for (const name of ['dst_work', 'dst_craft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
     const bad = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'anything' } });
@@ -42,6 +74,96 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
     assert.equal(recovery.structuredContent.deadline, null);
     await client.callTool({ name: 'dst_stop', arguments: {} });
     assert.equal(bridge.tasks.status(recovery.structuredContent.id).status, 'cancelled');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('map inspection returns witnessed session knowledge and clears with a new world', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'map-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    bridge.exchange({ session: 'first', seq: 1, lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 0, z: 0 }, terrain: { x: 0, z: 0, tile: 4, road: true },
+      structures: [{ target_id: '123', prefab: 'pighouse', x: 5, z: 0 }],
+    } });
+    const map = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(map.session, 'first');
+    assert.equal(map.nodes[0].road, true);
+    assert.equal(map.structures[0].prefab, 'pighouse');
+    assert.equal(map.edges.length, 0, 'A visible landmark does not prove a traversed route.');
+    bridge.exchange({ session: 'second', seq: 1, lifecycle: 'frontend', results: [], observation: {} });
+    const reset = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(reset.session, 'second');
+    assert.equal(reset.nodes.length, 0);
+    assert.equal(reset.structures.length, 0);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('native light tools reject invalid requests and preserve action completion evidence', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'light-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (lifecycle, results = []) => bridge.exchange({ session: 'light-test', seq: ++seq, lifecycle, observation: {}, results });
+  try {
+    frame('frontend');
+    assert.equal((await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1, z: 2 } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_ignite', arguments: { target_id: '17' } })).isError, true);
+    frame('in_game');
+    assert.equal((await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1 } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_ignite', arguments: { target_id: 'arbitrary_code' } })).isError, true);
+    const tossed = await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1, z: 2 } });
+    assert.equal(tossed.structuredContent.status, 'queued');
+    const id = tossed.structuredContent.id;
+    assert.deepEqual(frame('in_game').command, { id, verb: 'toss_torch', args: { x: 1, z: 2 } });
+    frame('in_game', [{ id, status: 'failed', error: 'Torch Toss skill is not active.' }]);
+    const failed = await client.callTool({ name: 'dst_action_status', arguments: { id } });
+    assert.equal(failed.isError, true);
+    assert.match(failed.structuredContent.action.error, /skill/);
+    const ignition = await client.callTool({ name: 'dst_ignite', arguments: { target_id: '17' } });
+    assert.equal(ignition.structuredContent.status, 'queued');
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    assert.equal(bridge.action(ignition.structuredContent.id).status, 'cancelled');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('unequip requires a living player and preserves native inventory confirmation', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'equipment-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (lifecycle, results = []) => bridge.exchange({ session: 'equipment-test', seq: ++seq, lifecycle, observation: {}, results });
+  try {
+    frame('frontend');
+    assert.equal((await client.callTool({ name: 'dst_unequip', arguments: { item_id: '17' } })).isError, true);
+    frame('in_game');
+    assert.equal((await client.callTool({ name: 'dst_unequip', arguments: { item_id: 'hands' } })).isError, true);
+    const issued = await client.callTool({ name: 'dst_unequip', arguments: { item_id: '17' } });
+    const id = issued.structuredContent.id;
+    assert.equal(issued.structuredContent.status, 'queued');
+    assert.deepEqual(frame('in_game').command, { id, verb: 'unequip', args: { item_id: '17' } });
+    frame('in_game', [{ id, status: 'succeeded', result: { unequipped: true, item_id: '17' } }]);
+    const completed = await client.callTool({ name: 'dst_action_status', arguments: { id } });
+    assert.equal(completed.structuredContent.action.status, 'succeeded');
+    assert.equal(completed.structuredContent.action.result.unequipped, true);
   } finally {
     await client.close();
     await server.close();

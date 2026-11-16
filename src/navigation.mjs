@@ -4,6 +4,10 @@ const list = value => Array.isArray(value) ? value : [];
 const valid = point => Number.isFinite(point?.x) && Number.isFinite(point?.z);
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = ({ x, z }) => ({ x, z });
+const terrain = value => ({
+  ...(Number.isInteger(value?.tile) ? { tile: value.tile } : {}),
+  ...(typeof value?.road === 'boolean' ? { road: value.road } : {}),
+});
 const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG']);
 const edgeKey = (a, b) => [a, b].sort((x, y) => x - y).join(':');
 
@@ -20,7 +24,7 @@ export function observeNavigation(memory, observation) {
   if (!anchor || distance(anchor, player) >= 4) {
     anchor = next.nodes.find(node => distance(node, player) <= 1);
     if (!anchor) {
-      anchor = { id: next.next_id++, ...point(player) };
+      anchor = { id: next.next_id++, ...point(player), ...terrain(observation.terrain) };
       next.nodes.push(anchor);
     }
     // A large discontinuity is not proof that the intervening terrain was walked.
@@ -31,6 +35,12 @@ export function observeNavigation(memory, observation) {
       }
     }
     next.last = anchor.id;
+  }
+  // Update only the actually sampled location. A nearby anchor can be on the
+  // other side of a road or terrain boundary; do not label it by proximity.
+  if (valid(observation.terrain) && distance(anchor, observation.terrain) < 0.1) {
+    anchor = { ...anchor, ...terrain(observation.terrain) };
+    next.nodes = next.nodes.map(node => node.id === anchor.id ? anchor : node);
   }
   next.nodes = next.nodes.slice(-1024);
   const ids = new Set(next.nodes.map(node => node.id));
@@ -72,7 +82,7 @@ export function observeNavigation(memory, observation) {
       && !currentFrontiers.some(current => distance(current, candidate) < 3)));
   for (const candidate of currentFrontiers) {
     if (!next.nodes.some(node => distance(node, candidate) < 6)) {
-      next.frontiers.push({ ...point(candidate), anchor: anchor.id });
+      next.frontiers.push({ ...point(candidate), ...terrain(candidate), anchor: anchor.id });
     }
   }
   next.frontiers = next.frontiers.slice(-512);

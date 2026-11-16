@@ -2,14 +2,16 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { planSurvival, createSurvivalMemory } from './survival.mjs';
 
-const recipes = ['torch', 'axe', 'pickaxe', 'researchlab', 'backpack', 'shovel', 'rope', 'armorwood', 'spear', 'campfire'];
-const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'goldnugget', 'carrot', 'berries', 'seeds'];
+const recipes = ['torch', 'axe', 'pickaxe', 'researchlab', 'backpack', 'shovel', 'rope', 'armorwood', 'spear', 'campfire',
+  'researchlab2', 'hammer', 'boards', 'cutstone', 'transistor', 'hambat', 'footballhat'];
+const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'goldnugget', 'carrot', 'berries', 'seeds', 'pigskin', 'meat', 'butterflywings'];
 const coordinate = z.number().finite().min(-10000).max(10000);
 const entity = z.string().regex(/^\d+$/);
 const goal = z.discriminatedUnion('type', [
   z.object({ type: z.literal('gather'), product: z.enum(products), count: z.number().int().min(1).max(80) }),
   z.object({ type: z.literal('craft'), recipe: z.enum(recipes), count: z.number().int().min(1).max(10).default(1) }),
   z.object({ type: z.literal('science_and_backpack') }),
+  z.object({ type: z.literal('hunt'), product: z.literal('meat'), count: z.number().int().min(1).max(8).default(2) }),
   z.object({ type: z.literal('scout'), prefab: z.literal('spider') }),
   z.object({ type: z.literal('retreat') }),
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
@@ -33,14 +35,20 @@ async function waitFor(read, waitMs) {
 }
 
 export function createMcp(bridge) {
-  const server = new McpServer({ name: 'dst-mcp', version: '0.2.0' });
+  const server = new McpServer({ name: 'dst-mcp', version: '0.3.0' });
   const register = (name, description, inputSchema, handler) => server.registerTool(name, { description, inputSchema }, async args => {
     try {
       const value = await handler(args);
-      return output(value, [value.action?.status, value.task?.status].some(status => ['failed', 'cancelled'].includes(status)));
+      return output(value, [value.action?.status, value.task?.status, value.play?.status].some(status => ['failed', 'cancelled'].includes(status)));
     } catch (error) { return output({ error: error.message }, true); }
   });
-  register('dst_observe', 'Read fresh client-visible player, inventory/equipment, recipes, resources, threats, world clock, and current action/task. Check connected and age_ms.', {}, () => bridge.snapshot());
+  register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms; movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
+  register('dst_map', 'Read bounded session-local map memory: witnessed walked routes, revealed road/terrain samples, last-seen resource and landmark locations, and observed unexplored directions. Sightings are hints, never current target authority; reacquire through dst_observe before acting. Contains no hidden world topology.', {}, () => {
+    const state = bridge.snapshot();
+    const { nodes, edges, resources, structures, frontiers } = bridge.tasks.navigation;
+    return { connected: state.connected, age_ms: state.age_ms, session: state.session,
+      nodes, edges, resources, structures, frontiers };
+  });
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),
@@ -54,7 +62,7 @@ export function createMcp(bridge) {
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,
   }, args => bridge.command('harvest', args));
-  register('dst_work', 'Repeatedly chop, mine, or dig one observed target using an equipped suitable tool. Drops remain on the ground for harvest. Work is bounded and interrupts for danger.', {
+  register('dst_work', 'Sustain normal native chopping, mining, digging, or hammering on one observed target with a suitable equipped tool. Drops remain for harvest; ordinary mob encounters are handled by delegated planning.', {
     target_id: entity,
   }, args => bridge.command('work', args));
   register('dst_craft', 'Craft one supported recipe through native builder APIs. researchlab is the science machine. Optional x,z place structures; omitted coordinates use a nearby validated spot. Requires observed output.', {
@@ -66,13 +74,22 @@ export function createMcp(bridge) {
   register('dst_equip', 'Equip one observed inventory item through its native equipment action. Completes only when the equipment replica changes.', {
     item_id: entity,
   }, args => bridge.command('equip', args));
+  register('dst_unequip', 'Return one currently equipped item to inventory through its native action. Requires observed removal from equipment and retention in inventory.', {
+    item_id: entity,
+  }, args => bridge.command('unequip', args));
   register('dst_eat', 'Eat one observed edible inventory item through its native action. The local survival planner chooses safe foods; manual calls select the item explicitly.', {
     item_id: entity,
   }, args => bridge.command('eat', args));
-  register('dst_attack', 'Explicitly attack one nearby observed ordinary spider or butterfly through normal combat. Stops for unsafe health, darkness, or timeout; target disappearance alone is not proof of a kill.', {
+  register('dst_attack', 'Fight one currently observed butterfly, spider/warrior, hound variant, frog, pig, tallbird, or beefalo through native walking/attacks and local kiting. Natural death is a recorded trial outcome. Stop, ghost, lost telemetry, darkness and action deadlines remain active; disappearance alone is not a kill.', {
     target_id: entity,
   }, args => bridge.command('attack', args));
-  register('dst_recipes', 'Read supported recipe ingredients, knowledge, nearby technology requirements, and build availability from this game client.', {}, () => {
+  register('dst_toss_torch', 'Toss the equipped torch onto nearby revealed ground through Wilson\'s native skill. Requires the active Torch Toss skill and observed stationary light for success. Use dst_harvest to recover the landed torch.', {
+    x: coordinate, z: coordinate,
+  }, args => bridge.command('toss_torch', args));
+  register('dst_ignite', 'Light one currently observed isolated tree using an equipped torch. Refuses nearby flammables, structures, creatures, and unsafe approaches. Completion requires an observed burning tree.', {
+    target_id: entity,
+  }, args => bridge.command('ignite', args));
+  register('dst_recipes', 'Read the observed crafting catalog: ingredients, output counts, knowledge, technology requirements, and build availability. supported marks recipes executable by dst_craft; other entries describe future progression only.', {}, () => {
     const state = bridge.snapshot();
     return { connected: state.connected, age_ms: state.age_ms, recipes: state.observation.recipes ?? {} };
   });
@@ -81,13 +98,21 @@ export function createMcp(bridge) {
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Planning requires a connected, living player.');
     return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal, bridge.tasks.navigation)) };
   });
-  register('dst_task_start', 'Delegate bounded local play: gather inventory totals, craft with prerequisites, build a science machine and backpack, survive until dawn, scout for an ordinary spider, retreat from visible threats, recover health using food and daylight butterfly hunting, or travel through up to 16 short observed waypoints. Keeps food/light/threat checks active, escapes close threats before resuming, and never initiates hostile combat. Raw dst_move_to has no survival management. The deadline is optional. Stops on lost telemetry, blocker, stop, or an explicitly supplied deadline; guards end when the task ends. Inspect dst_task_status for evidence or blockers.', {
+  register('dst_task_start', 'Delegate one objective: gather totals, craft with prerequisites, science/backpack, survive, hunt big meat, scout, retreat, recover health, or travel observed waypoints. Handles food/light and ordinary blocking spiders with detours or purposeful combat; opportunistic butterflies provide food/healing. Explicit meat hunts support tallbirds and beefalo. Natural death remains possible. The deadline is optional; guards end with this task. Use dst_play_start for continuous milestone progression and management between tasks.', {
     goal, timeout_seconds: z.number().int().min(30).optional(),
   }, ({ goal, timeout_seconds }) => bridge.tasks.start(goal, timeout_seconds));
   register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds. Failed tasks include their actionable reason.', {
     id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
   }, async ({ id, wait_ms }) => ({ task: await waitFor(() => bridge.tasks.status(id), wait_ms), state: bridge.snapshot() }));
-  register('dst_stop', 'Cancel the active survival task/action and release native player controls. No task resumes automatically after stop.', {}, () => bridge.command('stop', {}));
+  register('dst_play_start', 'Arm continuous Wilson autumn progression before joining or in a living game. Joins the ready local server, selects Wilson only in a fresh lobby, then advances science/backpack, tools, armor, alchemy, pigskin, helmet, big meat and hambat while managing food/light. Ordinary mobs prompt detours or purposeful combat. Death records a failed trial; stop disarms all automatic play. Without until_day, survival continues after milestones; with it, completes only after all milestones and that daylight. Start the local server and authenticated client first.', {
+    host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
+    port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),
+    until_day: z.number().int().min(1).max(10000).optional(),
+  }, args => bridge.play.start(args));
+  register('dst_play_status', 'Read startup timing, current child task, milestone outcomes and recent task failures for an automatic play session. Optionally wait up to 30 seconds. A survival day alone is not crafting completion.', {
+    id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
+  }, async ({ id, wait_ms }) => ({ play: await waitFor(() => bridge.play.status(id), wait_ms), state: bridge.snapshot() }));
+  register('dst_stop', 'Disarm automatic play, cancel its task/action, and release native player controls. No startup, task or play session resumes automatically after stop.', {}, () => bridge.command('stop', {}));
   register('dst_action_status', 'Read a native action result; optionally wait up to 30 seconds. Dispatch and animation are not completion.', {
     id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
   }, async ({ id, wait_ms }) => ({ action: await waitFor(() => bridge.action(id), wait_ms), state: bridge.snapshot() }));

@@ -5,6 +5,19 @@ import { createNavigation, observeNavigation, rememberedRoute, blockNavigationEd
 const frame = (x, z = 0, targets = []) => ({ lifecycle: 'in_game', player: { x, z }, targets });
 const gold = { target_id: 'gold-rock', prefab: 'rock2', action: 'MINE', products: ['goldnugget'], x: -20, z: 0 };
 
+test('terrain memory preserves revealed samples without projecting road labels onto nearby positions', () => {
+  const initial = observeNavigation(createNavigation(), { ...frame(0), terrain: { x: 0, z: 0, tile: 4, road: true },
+    exploration_points: [{ x: 0, z: 12, tile: 6, road: false }] });
+  const next = observeNavigation(initial, { ...frame(2), terrain: { x: 2, z: 0, tile: 6, road: false },
+    exploration_points: [{ x: 0, z: 12, tile: 6, road: false }] });
+  assert.equal(next.nodes[0].road, true, 'Nearby nonroad ground cannot relabel the prior sample.');
+  assert.equal(initial.nodes[0].tile, 4, 'Observation must not mutate prior snapshots.');
+  assert.equal(next.frontiers[0].road, false);
+  assert.equal(next.frontiers[0].tile, 6);
+  const corrected = observeNavigation(next, { ...frame(0), terrain: { x: 0, z: 0, tile: 7, road: false } });
+  assert.equal(corrected.nodes[0].tile, 7, 'The same visible location can change after ordinary turf work.');
+});
+
 test('a remembered resource routes over witnessed corners, never an inferred shortcut', () => {
   let memory = observeNavigation(createNavigation(), frame(0, 0, [gold]));
   const anchor = memory.resources[0].anchor;

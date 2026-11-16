@@ -6,7 +6,9 @@ local jsonenv = {_G = _G, require = require, module = function() end}
 assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
 assert(jsonenv.encode_compliant({}) == "[]", "DST empty tables must encode as arrays")
 
-local clock, tick, postinit, callback, body = 0, nil, nil, nil, nil
+local clock, tick, watchdog, postinit, callback, body = 0, nil, nil, nil, nil, nil
+local real_clock = 0
+local disconnect_args = nil
 local current_screen = {name = "MultiplayerMainScreen"}
 local payloads = {}
 local G = {
@@ -14,12 +16,17 @@ local G = {
     pairs = pairs, ipairs = ipairs, print = function() end,
     math = math, table = table, tostring = tostring, type = type, json = jsonenv,
     GetStaticTime = function() return clock end,
+    -- Simulation and frame-cached real time cannot measure Lua work inside
+    -- one tick. Native walltime (also used by DST's profiler) can.
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() real_clock = real_clock + 0.001; return real_clock end,
+    OnNetworkDisconnect = function(...) disconnect_args = {...}; return "native-disconnect" end,
     TheFrontEnd = {GetActiveScreen = function() return current_screen end},
     TheNet = {IsDedicated = function() return false end},
     TheGlobalInstance = {
         DoStaticPeriodicTask = function(_, period, fn)
             assert(period > 0, "Polling must be bounded")
-            tick = fn
+            if period == 0.1 then watchdog = fn else tick = fn end
             return {}
         end,
     },
@@ -57,6 +64,35 @@ assert(request.lifecycle == "frontend" and #request.results == 0)
 assert(body:find('"results":%[%]'), "Empty results must be an array")
 request = exchange(nil)
 assert(request.results[1].status == "succeeded")
+local perf = request.observation.adapter.performance
+assert(perf and perf.seq == 1, "Performance diagnostics must identify the completed earlier exchange")
+assert(perf.observe_ms > 0 and perf.encode_ms > 0 and perf.query_submit_ms > 0 and perf.response_ms > perf.query_submit_ms,
+    "Performance diagnostics must use real-time deltas and distinguish native call return from callback latency")
+assert(perf.callback_ms > 0 and perf.watchdog_ms >= 0)
+
+-- Hold an HTTP response for two seconds while the independent watchdog runs.
+-- This proves Lua progress during inflight HTTP without pretending the normal
+-- observation heartbeat can run past its one-request-at-a-time gate.
+clock = clock + 0.25
+tick()
+local delayed_request = jsonenv.decode(body)
+local delayed_callback = callback
+local sent_count = #payloads
+for _ = 1, 20 do
+    clock, real_clock = clock + 0.1, real_clock + 0.1
+    watchdog()
+    tick()
+end
+assert(#payloads == sent_count, "Delayed HTTP response bypassed the inflight request gate")
+delayed_callback(jsonenv.encode_compliant({ack_seq = delayed_request.seq}), true, 200)
+request = exchange(nil)
+local delayed_perf = request.observation.adapter.performance
+assert(delayed_perf.seq == delayed_request.seq and delayed_perf.response_ms >= 2000)
+assert(delayed_perf.query_submit_ms < 10, "Asynchronous response delay was misreported as blocking submit time")
+assert(delayed_perf.watchdog_ticks_at_response - delayed_perf.watchdog_ticks_at_submit == 20,
+    "Independent Lua watchdog did not advance during the delayed response")
+assert(request.observation.adapter.counters.observations == delayed_request.observation.adapter.counters.observations + 1)
+assert(request.observation.adapter.counters.watchdog_ticks == delayed_request.observation.adapter.counters.watchdog_ticks + 20)
 
 exchange({id = "unsupported", verb = "unknown", args = {}})
 request = exchange(nil)
@@ -84,6 +120,9 @@ G.ThePlayer = {
     components = {playercontroller = {
         IsBusy = function() return false end,
         IsEnabled = function() return controls_enabled end,
+        ismastersim = true,
+        ClearActionHold = function() end,
+        RemoteStopAllControls = function() end,
     }},
     replica = {inventory = inventory},
     IsValid = function() return true end,
@@ -114,4 +153,6 @@ TEST_PAYLOADS = payloads
 TEST_CONTEXT = {
     G = G, exchange = exchange,
     advance = function(seconds) clock = clock + seconds end,
+    watchdog = function() assert(watchdog); watchdog() end,
+    disconnect_args = function() return disconnect_args end,
 }

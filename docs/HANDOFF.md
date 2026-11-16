@@ -4,6 +4,201 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Mac productive-survival iteration (November 15, 2026)
+
+### Continuous play and purposeful combat layer
+
+The operator explicitly authorizes automatic startup, continuous food/light
+management, milestone progression, and purposeful combat with ordinary mobs.
+Spiders and similar encounters should be detoured or fought through, then work
+resumed. Positive low health and damage alone must not abort the trial. Natural
+ghost outcomes are accepted evidence and must be preserved. Butterfly hunting
+is opportunistic; tallbird/beefalo hunts serve the big-meat goal. A repeatable
+natural practice area is within scope; spawning an arena, granting gear, or
+rolling back saves is not inferred authorization. Mac stutter investigation is
+deprioritized; keep Lag Compensation OFF.
+
+`dst_play_start` and `dst_play_status` now own join/selection and the sequence:
+science/backpack, shovel, log suit, spear, alchemy, hammer, pigskin, helmet, big
+meat, hambat. A saved living Wilson resumes without character replacement.
+Blocked milestones record their failure and run survival maintenance until a
+retry; unrelated food changes do not erase that history. Stop, ghosts, unexpected
+sessions, disconnects, and stale gameplay telemetry disarm play. Optional
+`until_day` finishes only after both the equipment sequence and that daylight;
+without it, survival continues. Session-local map memory still clears on resets.
+
+The native adapter executes all seventeen catalog recipes and ordinary
+HAMMER work. Local kiting supports spiders/warriors, hound variants, frogs, pigs,
+tallbirds, and beefalo. Neutral unrelated mobs remain alone. Normal swings are
+used; animation cancelling is not implemented. Combat diagnostics count attempts,
+observed swings, and dodges, not confirmed hits. Kill completion still requires
+replicated death and loot requires its own inventory increase.
+
+The final full suite passed 205 tests with no failures or skips, including both
+installed-game Lua harnesses. A first live startup
+exposed normal loading gaps exceeding the five-second gameplay heartbeat limit.
+A narrow exemption now applies only to the exact active owned join/selection,
+still bounded by action and startup deadlines; the runtime limit remains five
+seconds. Corrected startup dispatched the first action 215 ms after controls
+became ready. The separate fresh world `.local/mac-iteration-02` is saved at
+day 2, with 150 health, food in reserve, and its first night survived.
+
+Resumed tests of `.local/mac-iteration-01` maintained 150 health from day 5
+through day 6. They verified seed eating, dawn torch stowing, a new science
+machine, and opportunistic flint pickups during food search. The backpack,
+shovel and log suit were already owned. A brief MapScreen interruption blocked
+one milestone; automatic play retained its failure and continued survival
+maintenance. Session-local map loss caused unnecessary science rebuilding,
+and food search spent too long in rocky terrain. These are not fresh-world
+day-1-to-6 acceptance runs.
+
+The operator's boulder stall was reproduced in adapter 0.4.0: a move timed out
+after 30.579 seconds, then a different route succeeded 2.621 seconds later.
+Wilson reported moving while remaining 1.166 units from the destination.
+Adapter 0.4.1 detects four seconds without 0.25 units of displacement during
+movement/approach and returns failure for replanning. It is harness-verified
+and was loaded live; a new exact stall-guard trigger has not been observed.
+
+The final natural tallbird trial on world day 7 failed and the survivor is now
+a **saved ghost** in `.local/mac-iteration-01`. The existing log suit and axe
+were equipped manually, the bird was reacquired in the previously observed
+area, and a delegated meat hunt began. The native controller reported six
+swings and three dodges, then failed an interrupted dodge at 100 health.
+The planner blacklisted the still-engaged bird, blocked its food route, and
+ended the task; the bird killed the idle survivor. No meat was collected.
+The supervisor saved the ghost and the server exited 0 before world reset;
+the client and bridge were closed. Preserve this outcome, do not roll it back
+or restart this cluster casually into the pending automatic world reset.
+
+The post-trial corrections are regression-tested, not live-retested. Adapter
+0.4.2 resumes a dodge whose WALKTO was erased by a hit, after the busy state
+clears and within the original deadline. The planner retains failure history,
+permits one retry against the same currently observed pressing opponent, then
+uses an observed escape and resumes the original goal after clearance from all
+current threats. Recovery also handles a target disappearing/reappearing and
+another attacker replacing it. Night recovery still needs verified combat light
+or remaining torch fuel plus an observed escape; unavailable prerequisites fail
+explicitly rather than claiming safety.
+
+See `validation.continuous-play.mac.json` for sanitized run evidence. The
+partial-torch-to-campfire fallback and ready local work selection have regression
+coverage, but the final campfire fallback was not reached before death. No
+day-8 Mac acceptance, advanced crafting completion, or successful large-prey
+combat is claimed. Next priorities are combat interruption recovery, persistent
+witnessed map knowledge, resource-aware exploration, and automatic armor/backpack
+management. Keep progress in layers and use the separate living day-2 world or
+a new isolated world for further trials.
+
+### Operator observations to carry into the next layers
+
+The operator saw Wilson pass a natural boon/random item set containing a miner's
+hat. Treat this as an operator-reported sighting; current telemetry contains no
+`minerhat` pickup record or verified location. The adapter's supported ground
+item filter excludes it, so this is a perception/action capability gap as well
+as a future valuation decision. Eventually recognize and remember useful found
+equipment even before its crafting milestone. Lantern/miner's-hat/torch policy
+needs equipment-slot tradeoffs, remaining fuel, replenishment, and light for
+travel versus work/combat. The operator raised this for the backlog; those
+lighting tiers have not yet been designed or implemented.
+
+The operator also observed more than a day of back-and-forth travel in rocky
+terrain after the biome was fully revealed, consuming the remaining food.
+Current exploration stores walked routes and sampled tile/road values, but
+its so-called frontiers are unwalked points on already revealed ground, not
+fog boundaries. Novelty scoring does not use biome identity, road connectivity,
+food likelihood, or a completed-search region. Session resets erase this
+memory. Next exploration work should distinguish revealed/visited/searched
+space, preserve witnessed knowledge for the same world, retain useful item
+sightings, and choose a committed destination using current needs and the cost
+of reaching or leaving it. World-generation relationships should be uncertain
+navigation hints, never authoritative hidden topology. These are discussion
+notes, not claims of implemented behavior.
+
+### Previous layer: saved day-5 survivor
+
+The operator authorizes layered implementation of opportunistic gathering, food
+reserves, sustained native work, and productive nights, followed by real Mac
+testing with Lag Compensation OFF. Further observation work should improve the
+bridge/local engine's understanding of mobs, resources, crafting dependencies,
+skills, and the revealed map. Autonomous iteration, routine client/server/mod
+lifecycle work, and full computer use are explicitly authorized. Normal gameplay,
+save preservation, and credential boundaries remain in force.
+
+The checkout began clean. Work is on `codex/productive-survival-mac`.
+`npm ci` and the baseline Mac suite passed: 109 tests, zero skips, including both
+installed-game Lua harnesses. The operator ran the narrow installer after macOS
+blocked Codex with EPERM; installed mod links now resolve to this checkout.
+A separate `.local/mac-iteration-01` storage root contains the experiment
+configuration and a local-only token copied from the prior Mac workspace. No
+historical save was copied, replaced, or deleted. This is a separate experiment,
+not the living Windows day-8 survivor described below.
+
+The first productive-survival layer is implemented and tested. The final saved
+Mac checkpoint is day 5 daytime: 150 health, 34 hunger, and 166 sanity. The science
+machine, backpack, shovel, and log suit are crafted. An axe and pickaxe were
+replaced normally after wear; the current pickaxe is almost spent. Inventory
+includes two torches, twelve logs, three rope, six gold, twenty-four rocks, twelve
+grass, eight seeds, and one carrot; twigs need replenishing. The server saved and
+exited 0; the game client and bridge were then closed. This is not day-8 Mac
+acceptance yet.
+
+The Mac run has verified ordinary food/material pickups, food kept in reserve
+before the eating threshold, eating with observed hunger increases, sustained
+mining/chopping with depletion and separately verified drop pickups, actual
+night chopping under Wilson's tossed torch, and dawn unequipping. Night 3 also
+verified a complete toss, three rope crafts, pickup of the exact thrown torch
+(inventory count returned to two), and stow at dawn. The pickup occurred around
+the dawn transition; recovery while night remains and a spare is equipped still
+needs live verification. The pickaxe
+stayed equipped while a new reserve torch entered inventory at 100% fuel during
+dusk. Health stayed at 150 through night 2. The first native stow attempt exposed
+an inventory-busy timing issue; bounded native retries are harness-tested, while
+the tool-equipped craft path passed live. Backpack completion used the existing
+machine after rejoining; the new three-second machine-startup observation window
+has regression coverage, not a fresh live startup demonstration.
+
+A later adversarial multi-step test exposed a second possible torch loop: food
+replenishment could supersede work after light placement, then worksite setup
+could supersede the food trip after torch recovery. Food outings now precede
+optional stationary-light setup while urgent darkness handling remains first.
+The full suite passes 157 tests with zero skips, including a sequence through
+food collection, mining, loot and torch recovery. The corrected build continued
+live through gold and stone gathering and night travel with carried light, with
+no new toss loop observed. The exact conflicting-food fixture remains regression
+evidence, not a separately staged live reproduction.
+
+The final timber trip stopped before a remembered route crossed within ten
+units of an observed spider. No damage occurred. At dawn the spider was no longer
+visible; a retreat task stowed the torch and completed without moving. The stopped
+task had left the night torch equipped until that follow-up, so its fuel fell in
+daylight. Torch management belongs to active tasks, not an always-on override of
+manual control. The supervisor subsequently saved the idle world. Improve route
+alternatives and supervision around terminal tasks before claiming unattended
+day-8 acceptance. Isolated-tree ignition, nighttime recovery with a held spare,
+and the science-machine startup grace still have specific live coverage gaps.
+At this checkpoint alchemy/hammer/hambat/helmet were observed knowledge only;
+their later execution and combat expansion are described above.
+
+Operator corrections: torches belong in inventory during both day and dusk;
+craft the pickaxe first when materials and daylight allow. Torch Toss is for a
+ready workspace that needs free hands, not for placing lights along a journey.
+Resolve materials/tools/prototype access first, and recover a nearby owned
+torch when leaving completed work. Earlier premature tosses and abandoned
+torches are failures, not productive-night evidence.
+
+The operator again observed poor movement performance. A controlled Mac test
+delayed four localhost HTTP responses by two seconds: `QueryServer` returned in
+0.010–0.021 ms while 21–23 independent Lua watchdog ticks ran before each reply.
+This establishes asynchronous waiting in the tested path. Across 371 gameplay
+samples, observation building peaked at 3.204 ms, JSON encoding at 2.518 ms, and
+HTTP submission at 0.061 ms. Native Backspace overlay snapshots showed roughly
+57 FPS both moving and stationary, 0–1 ms game-server ping, and no displayed
+packet loss. These are not frame-gap measurements and do not resolve the
+rubberbanding cause. The mod observes every loaded world even with no task.
+`adapter.performance` uses native `walltime`; `GetTimeRealSeconds` proved
+unsuitable for these intra-frame measurements. Raw diagnostics remain ignored;
+sanitized evidence is in `validation.productive-survival.mac.json`.
+
 The Windows gameplay flow also passed on November 14, 2026 (America/Denver), through the native Steam client and dedicated server. Wilson collected loose twigs, grass, and a wild carrot; explicit movement and stop completed. The operator reported smooth movement with Lag Compensation OFF. See `validation.windows.json`. A controlled same-route manual/MCP movement comparison remains outstanding; the Mac movement cause remains unproven.
 
 Read root `AGENTS.md` before changing anything. The survival expansion below is authorized. There is no active request to redesign movement, enable lag compensation, publish a Workshop item, or expose MCP publicly.

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isTransientBusyFailure } from './survival.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isTransientBusyFailure, manageableMobs } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
@@ -23,27 +23,31 @@ export class SurvivalTasks {
       deadline: job.deadline, steps: job.steps, child_action: job.child,
       plan: job.plan, recent_actions: job.history,
       emergency_retreat: Boolean(job.emergency_retreat),
+      failure_kind: job.failure_kind ?? null,
     };
   }
 
-  finish(job, status, reason) {
+  finish(job, status, reason, kind) {
     job.status = status;
     job.reason = reason;
     job.finished_at = this.bridge.clock();
+    if (status === 'failed') job.failure_kind = kind ?? 'fatal';
     if (this.active === job) this.active = null;
     this.bridge.trace({ event: 'task_result', task: this.public(job) });
   }
 
-  start(goal, timeoutSeconds) {
+  start(goal, timeoutSeconds, { playId } = {}) {
+    if (this.bridge.play?.active && playId !== this.bridge.play.active.id) {
+      throw new Error('An autonomous play session owns delegated tasks; stop it before starting a manual task.');
+    }
     const state = this.bridge.snapshot();
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('A survival task requires a connected, living player.');
     if (this.active || this.bridge.active) throw new Error('Another action or task is active. Wait or use dst_stop first.');
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
     const job = {
-      id: randomUUID(), goal, status: 'running', session: state.session,
+      id: randomUUID(), goal, status: 'running', session: state.session, playId,
       created_at: this.bridge.clock(), deadline: timeoutSeconds == null ? null : this.bridge.clock() + timeoutSeconds * 1000,
       steps: 0, child: null, history: [], memory: createSurvivalMemory(state.observation, goal, this.navigation),
-      lastHealth: state.observation.player?.health?.current,
       reason: 'Waiting for the next fresh game observation.',
     };
     this.jobs.set(job.id, job);
@@ -71,7 +75,8 @@ export class SurvivalTasks {
     if ((job.deadline !== null && b.clock() > job.deadline) || b.clock() - b.lastSeen >= 5000) {
       this.finish(job, 'failed', job.deadline !== null && b.clock() > job.deadline
         ? 'Task reached its time budget; stopped. Observe before continuing.'
-        : 'Game telemetry disconnected; task stopped and will not resume automatically.');
+        : 'Game telemetry disconnected; task stopped and will not resume automatically.',
+      job.deadline !== null && b.clock() > job.deadline ? 'deadline' : 'telemetry');
       b.cancelNative('Survival task stopped.');
     }
   }
@@ -88,7 +93,7 @@ export class SurvivalTasks {
     this.navigation = observeNavigation(this.navigation, b.observation);
     const job = this.active;
     if (!job) return;
-    job.memory = { ...job.memory, navigation: this.navigation };
+    job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock() };
     const returnTarget = job.memory.return_target;
     const returnAnchor = returnTarget && this.navigation.nodes.find(node => node.id === returnTarget.anchor);
     if (returnTarget?.kind === 'frontier' && returnAnchor
@@ -101,15 +106,23 @@ export class SurvivalTasks {
       job.memory.return_target = null;
     }
     if (job.session !== b.session || b.lifecycle !== 'in_game' || b.observation.observation_failed) {
-      this.finish(job, 'failed', 'Game session, lifecycle, or observation changed; task stopped.');
+      this.finish(job, 'failed', 'Game session, lifecycle, or observation changed; task stopped.',
+        b.observation.observation_failed ? 'observation' : b.lifecycle === 'ghost' ? 'death' : 'session');
       b.cancelNative('Survival task lost its player.');
       return;
     }
     const health = b.observation.player?.health?.current;
     const child = job.child && b.actions.get(job.child);
-    const suddenDamage = Number.isFinite(health) && Number.isFinite(job.lastHealth) && health < job.lastHealth - 9;
-    const nearbyThreat = observedThreatWithin(b.observation, 20);
-    const closeThreat = observedThreatWithin(b.observation, 8.001);
+    if (Number.isFinite(health) && health <= 0) {
+      this.finish(job, 'failed', 'The survivor died; preserve this outcome for inspection.', 'death');
+      b.cancelNative('Survivor death ended the task.');
+      return;
+    }
+    const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !manageableMobs.has(threat.prefab)
+      && !(job.goal.type === 'hunt' && ['tallbird', 'beefalo'].includes(threat.prefab))
+      && !(job.plan?.combat_target != null && String(threat.target_id) === String(job.plan.combat_target))) };
+    const nearbyThreat = observedThreatWithin(avoidance, 20);
+    const closeThreat = observedThreatWithin(avoidance, 8.001);
     const continuingEscape = (job.goal.type === 'retreat' || job.emergency_retreat)
       && child?.verb === 'move_to' && !terminal.has(child.status)
       && safeRetreatRoute(b.observation, child.args, false, job.plan?.retreat_route);
@@ -117,22 +130,15 @@ export class SurvivalTasks {
     // local exploration grid exposes no additional >=5-unit departure.
     const escapeAvailable = health > 0 && nearbyThreat
       && (continuingEscape || retreatExits(b.observation, job.memory).length > 0);
-    if (suddenDamage && !escapeAvailable) {
-      this.finish(job, 'failed', `Health fell from ${job.lastHealth} to ${health}; take control and inspect the danger before continuing.`);
-      b.cancelNative('Unexpected damage interrupted autonomous play.');
-      return;
-    }
-    if (Number.isFinite(health)) job.lastHealth = health;
-    if ((closeThreat || suddenDamage) && job.goal.type !== 'retreat' && !job.emergency_retreat) {
+    if (closeThreat && job.goal.type !== 'retreat' && !job.emergency_retreat) {
       if (!escapeAvailable) {
-        this.finish(job, 'failed', 'A close threat has no currently observed clear escape route; take control.');
+        this.finish(job, 'failed', 'A dangerous creature has no currently observed clear escape route.', 'blocked');
         b.cancelNative('No observed emergency escape route.');
         return;
       }
       job.emergency_retreat = true;
       job.memory.return_target = null;
-      job.reason = suddenDamage ? 'Damage with an observed threat; escape before resuming the task.'
-        : 'A threat is close; escape before resuming the task.';
+      job.reason = 'A dangerous creature is close; go around it before resuming the task.';
       if (child && !terminal.has(child.status)) {
         b.cancelNative(job.reason);
         return;
@@ -140,13 +146,16 @@ export class SurvivalTasks {
     }
     const retreating = job.goal.type === 'retreat' || Boolean(job.emergency_retreat);
     if (child && !terminal.has(child.status)) {
-      if (['harvest', 'work', 'move_to', 'attack'].includes(child.verb)) {
-        const interrupt = survivalInterrupt(b.observation, { retreat: retreating, recovery: job.goal.type === 'recover',
-          ...(retreating && child.verb === 'move_to'
-            ? { destination: child.args, retreatRoute: job.plan?.retreat_route } : {}) });
+      if (['harvest', 'work', 'move_to', 'attack'].includes(child.verb) || job.plan?.workspace) {
+        const interrupt = survivalInterrupt(b.observation, { retreat: retreating,
+          hunt: job.goal.type === 'hunt', combatTarget: job.plan?.combat_target,
+          emergencyEscape: job.plan?.emergency_escape,
+          workspace: job.plan?.workspace,
+          destination: child.verb === 'move_to' ? child.args : b.observation.targets?.find(target => String(target.target_id) === String(child.args?.target_id)),
+          ...(retreating ? { retreatRoute: job.plan?.retreat_route } : {}) });
         if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety)) {
           job.reason = interrupt.reason;
-          if (interrupt.terminal) this.finish(job, 'failed', interrupt.reason);
+          if (interrupt.terminal) this.finish(job, 'failed', interrupt.reason, health <= 0 ? 'death' : 'blocked');
           b.cancelNative(interrupt.reason);
         }
       }
@@ -154,7 +163,8 @@ export class SurvivalTasks {
     }
     if (child) {
       // A deliberate safety interruption is not a failed resource/path attempt.
-      if (child.status !== 'cancelled') job.memory = recordSurvivalResult(job.memory, child, b.observation);
+      if (child.status !== 'cancelled') job.memory = recordSurvivalResult(job.memory,
+        { ...child, opportunistic_hunt: job.plan?.opportunistic_hunt }, b.observation);
       if (child.status === 'failed' && !isTransientBusyFailure(child)) {
         this.navigation = blockNavigationEdge(this.navigation, job.plan?.navigation);
         if (child.args?.target_id) this.navigation = forgetNavigationTarget(this.navigation, child.args.target_id);
@@ -171,13 +181,15 @@ export class SurvivalTasks {
     let plan = planSurvival(b.observation, job.emergency_retreat ? { type: 'retreat' } : job.goal, job.memory);
     if (job.emergency_retreat && plan.status === 'succeeded') {
       job.emergency_retreat = false;
+      delete job.memory.combat_recovery;
       plan = planSurvival(b.observation, job.goal, job.memory);
     }
     job.memory.return_target = plan.return_target ?? null;
     job.plan = plan;
+    if (plan.emergency_escape) job.emergency_retreat = true;
     job.reason = plan.reason;
     if (plan.status === 'succeeded') this.finish(job, 'succeeded', plan.reason);
-    else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason);
+    else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason, 'blocked');
     else if (plan.command) {
       const action = b.command(plan.command.verb, plan.command.args, { taskId: job.id });
       job.child = action.id;

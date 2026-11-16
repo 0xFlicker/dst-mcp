@@ -5,9 +5,15 @@ These instructions supplement the repository's root `AGENTS.md`.
 ## Scope and authority
 
 - Keep this a client-only mod controlling a real authenticated Steam client. The local dedicated server remains authoritative; the initial milestone needs no server mod.
-- Current commands cover localhost joining, Wilson selection, walking, harvesting, and stopping. Do not broaden gameplay behavior without the operator's explicit approval.
+- The operator authorizes iterative expansion of native actions, observations,
+  and local survival behavior toward the stated gameplay goals. Add narrow
+  typed verbs and verify their real outcomes; routine implementation within
+  that scope does not require another approval.
 - Use normal gameplay actions. Do not teleport, set player positions, spawn resources, grant inventory, or bypass character ownership to satisfy an acceptance test.
-- Do not change the operator's game settings during development or verification. The operator prefers **Lag Compensation OFF**. Do not silently enable prediction as a movement fix or on the first MCP action.
+- Keep **Lag Compensation OFF** for the authorized Mac tests; checking and
+  setting it OFF through the normal UI is authorized. Do not enable prediction
+  as a movement fix or change unrelated client mods/settings without a reason
+  within the operator's requested scope.
 
 ## Lua environment and transport
 
@@ -34,4 +40,4 @@ These instructions supplement the repository's root `AGENTS.md`.
 - For movement investigation, compare one manual click with one MCP move over the same open route, with identical focus/settings and no simultaneous input. Distinguish rendering stalls and server corrections from command retries before changing the adapter.
 - Run `npm test` from the repository root. The restricted Lua test reads the installed game's JSON module in memory via a Node ZIP library and uses the shared `DST_GAME_DIR` path resolver. It does not distribute Klei's source or require Python.
 - The Lua harness catches startup/serialization regressions; it does not replace a live Steam client/server test. Restart the client after mod edits so frontend hooks reload. Follow the root setup instructions and installer for the current OS.
-- Inspect installed game scripts without committing or copying licensed game source into the repository. Keep Steam/Klei credentials and cluster tokens out of source, tests, and logs. Ask the operator when Steam login, authorization, installation, or mod enablement needs their interaction.
+- Inspect installed game scripts without committing or copying licensed game source into the repository. Keep Steam/Klei credentials and cluster tokens out of source, tests, and logs. Use full computer control for ordinary installation, mod enablement, and menu steps; ask the operator only when authentication, agreements, OS permissions, or another unavoidable interaction requires them.

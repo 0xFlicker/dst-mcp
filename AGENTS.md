@@ -10,11 +10,42 @@ This is a private repository for controlling a real Don't Starve Together **Stea
 
 ## Operator intent and boundaries
 
+- Autonomous iterative development and full computer use are authorized for the
+  AI-plays-DST project: inspect and edit the implementation, run checks, install
+  the owned mod, operate Steam/DST and ordinary setup dialogs, restart the local
+  bridge/client/server, create separate experiment worlds, and test normal
+  gameplay toward the operator's stated goals. Carry each working layer through
+  live verification without asking again for routine implementation or lifecycle
+  steps. Use the available computer-use tools for native UI interaction.
 - Preserve normal gameplay. Use native client actions and server validation. Do not teleport, grant inventory, spawn resources, kill/reset a survivor, or reveal authoritative hidden world state to make an acceptance test pass.
 - The operator prefers **lag compensation OFF** for manual play. Do not change that setting automatically or present enabling it as the permanent fix. Manual Mac play also exhibited walking interspersed with position jumps; enabling prediction removed the visible symptom. Root cause is unproven.
-- Do not change expected product behavior without an explicit answer from the operator. Ordinary fixes that preserve the expected output are within the authorized task.
+- Keep torches in inventory during day and dusk; equipping them burns fuel.
+  Prefer crafting a ready pickaxe first, or keeping an owned tool equipped while
+  making reserve torches. Urgent night light takes priority. Toss a torch only
+  for ready work that needs free hands, and recover a nearby thrown torch before
+  leaving the finished workspace. Do not toss lights along a travel route.
+- Implement behavior changes that advance the operator's explicitly requested
+  gameplay strategy. Ask only for materially new product decisions outside that
+  scope or actions that require user interaction/approval; ordinary fixes and
+  implementation choices do not require another confirmation.
+- Automatic startup, continuous survival management, and milestone progression
+  are authorized. Arm the opening objective before joining; preserve explicit
+  stop/manual takeover and disarm after unexpected disconnects or world changes.
+- Ordinary overworld mobs are gameplay encounters, not blanket reasons to abort.
+  Detour or clear a blocking/attacking mob and resume the useful objective. Hunt
+  for needed resources, including big meat from tallbirds or beefalo; nearby
+  butterflies are useful opportunities. Do not attack unrelated mobs for its
+  own sake. Natural death/ghost outcomes during combat learning are accepted and
+  must be recorded honestly, without resetting saves to erase failed trials.
+- Repeatable combat trials may use observed natural mobs, ordinary equipment and
+  terrain. A spawned arena, granted loadout, or save rollback is not implied by
+  the request to consider combat practice. Mac stutter investigation is now
+  deprioritized; keep Lag Compensation OFF and focus on gameplay progress.
 - Ping the operator when Steam login/Steam Guard, Klei agreements, OS installation permissions, or similar user interaction is required. Complete independent work while waiting.
 - One Steam account/client is the supported scope. This is not a headless-player or server-spawned-companion implementation.
+- Preserve existing personal and historical experiment saves. New isolated
+  experiment worlds are authorized; deleting, replacing, or rolling back an
+  existing survivor to manufacture a successful test is not.
 - Private repository access is authorized. Keep the repository private and keep credentials, raw account logs, personal saves, and licensed game source out of commits and remote artifacts.
 
 ## Engineering rules

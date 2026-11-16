@@ -6,7 +6,7 @@ resource selection, tool changes, and food/light checks. The client mod executes
 bounded native actions and reports replicated outcomes. The ordinary DST server
 remains authoritative.
 
-The current authorized native Windows experiment uses the separate
+The historical native Windows experiment uses the separate
 `.local/iteration-01` storage root. Its living Wilson has completed the crafting
 milestones, first night, butterfly healing, and an armored axe kill of an ordinary
 spider. After retreat repairs and recovery from 7 to 119 health, the final save
@@ -16,6 +16,112 @@ DST and the bridge are stopped. The historical ghost world remains preserved
 separately. See `docs/HANDOFF.md` for failures and evidence distinctions.
 
 ## Using the tools
+
+`dst_play_start` owns an entire autumn run. Arm it from the authenticated main
+menu with the isolated server ready, or resume an existing living Wilson. It
+joins, selects Wilson only at fresh character selection, and starts the opening
+goal on fresh enabled controls without waiting for another agent call.
+`dst_play_status` reports startup timing, milestone attempts, task outcomes, and
+the current objective. The sequence is science/backpack, shovel, log suit,
+spear, alchemy engine, hammer, two pigskin, football helmet, two big meat, hambat.
+Outputs must be observed before a milestone counts. Food and light management
+continue between tasks. A blocked milestone records its reason, runs survival
+maintenance, and can retry after relevant evidence changes or the next dawn.
+
+Optional `until_day` ends play only after every milestone and that daylight are
+reached. Without it, survival continues after the equipment sequence. `dst_stop`
+disarms the session before cancelling its child task and native action. Ghosts,
+unexpected session changes, disconnected gameplay, observation failures, or five
+seconds without telemetry also disarm it. Reconnection never resumes an old
+session. Only the session's own initial join may cross a client-session reset.
+Standalone tasks retain their bounded scope; use play for management between
+goals. Neither stop nor play termination pauses the game or saves the server.
+
+The Mac productive-survival layer separates carrying supplies from consuming
+them. Ordinary gathering/crafting goals collect nearby shopping-list items on
+short detours, while preserving an immediately usable light reserve. The list
+includes observed recipe dependencies and needed tools; it stops accumulating
+items after the bounded desired totals. Once immediate light is secured,
+optional reserves only take priority for pickups within eight units; distant
+grass/twig returns yield to exploration needed by the current goal.
+When exploration would otherwise be next, nearby required chopping/mining can
+run first if the tool is owned or immediately craftable from carried supplies.
+Optional work does not search for its own setup materials. At night it needs
+existing covering light or an owned tool and an immediately usable worksite-light
+method; tool/light setup, work, loot and owned-torch recovery retain their order.
+Proactive safe-food collection targets
+75 hunger of carried food, using visible freshness and ordinary food values.
+Eating remains driven by hunger, with soon-to-spoil safe food used first.
+Explicit travel, retreat, scouting, and recovery retain their own objectives.
+
+Torches stay in inventory throughout day and dusk. Native torch crafting stows
+an automatically equipped result before reporting success, and delegated work
+stows any held torch at dawn before continuing or completing its goal. Dusk can
+prepare two usable torches without burning their fuel. Torch equipment and
+stationary-light setup begin only when the observed phase is actually night.
+
+At night, tool work and crafting require a currently observed stationary
+light covering the workspace and a usable emergency torch. Wilson's Torch Toss
+is used only when its active skill is observed and another torch remains
+available. The controller establishes a work light only after the tool,
+ingredients, and prototyper prerequisites for the next work or craft action
+are ready. Searching for missing materials does not place a torch before travel.
+Isolated-tree ignition requires the entire clearance neighborhood to
+be currently visible; an ordinary torch alone generally cannot establish that
+at night. No remembered survey substitutes for current visibility. The burning
+tree's damaging inner radius and approaches crossing it are excluded from usable light.
+A campfire provides another ordinary worksite option. If no safe stationary
+worksite is affordable, the controller keeps carried light rather than claiming
+productive work. Light coverage is rechecked during actions, not inferred from
+an old sighting or the action's acceptance.
+
+After productive work and its nearby loot are complete, the task recovers its
+placed torch before leaving the workspace or completing its goal. Recovery
+requires a successful native toss reporting a lit source and the same currently
+visible pickup target ID within eight units. It also runs before a harvest whose
+native approach would leave the workspace, and before moving beyond the local
+pickup bound even if the light reaches farther. At night the spare torch is
+equipped first; during day or dusk a nearby owned torch can be recovered directly.
+The controller does not chase distant torches or claim unrelated ground torches.
+Full inventory or a failed pickup stops with an explicit reason.
+
+Successful science-machine construction can precede its replicated crafting
+availability by an observation. For a recipe requiring science level one, the
+task waits up to three seconds from verified construction while that exact
+machine remains currently visible within three units. A fresh ready recipe
+resumes crafting immediately; an unavailable recipe at the deadline fails
+explicitly. Existing machines and higher technology requirements do not receive
+this startup grace period.
+
+`dst_work` holds the normal native chop, mine, dig, or hammer control for one
+target. Depletion, ghost state, light loss, timeouts, stop, and lost bridge
+telemetry release the control. Mere mob proximity and positive-health damage
+no longer cancel ordinary work. A local watchdog runs independently of the HTTP observation loop;
+MCP polling does not schedule individual swings. This is normal sustained work,
+not animation cancelling.
+
+Native walking and moving harvest/work approaches fail after four seconds
+without 0.25 units of displacement, releasing controls so the planner can replan.
+Busy harvest/work/attack animations suspend this check. Arrival still requires
+the original one-unit distance; a collision close to the goal is not success.
+
+`dst_observe` now reports active skills, effective food values/freshness,
+stationary light extents, visible mob motion/attack tags, recipe technology
+requirements, and revealed terrain/road samples. `dst_map` exposes bounded
+session-local walked-route and sighting memory. It does not expose hidden
+biomes/topology or authorize work against old target IDs. The expanded recipe
+catalog marks executable entries with `supported`; alchemy, hammer, refined
+ingredients, football helmet, and hambat now execute through native builder APIs.
+Pig heads/houses supply pigskin through ordinary hammering and verified pickups.
+
+See the handoff for live verification of these additions; the earlier Windows
+results below do not establish acceptance of the Mac layer. The November 15 Mac
+run is saved alive on day 5 at 150 health after food/material reserves, sustained
+work, science/backpack/shovel/log-suit crafting, and nighttime rope crafting with
+exact thrown-torch recovery at dawn. Day-8 survival and advanced crafting/combat
+are not yet Mac acceptance results. A standalone failed or stopped task ends its
+food/light management. Automatic play continues only through classified ordinary
+blockers; fatal failures still require inspection or saving the server.
 
 Start with `dst_observe`, then preview a goal with `dst_plan`:
 
@@ -48,6 +154,9 @@ Other goals:
 {"goal":{"type":"gather","product":"cutgrass","count":12}}
 {"goal":{"type":"craft","recipe":"shovel"}}
 {"goal":{"type":"craft","recipe":"armorwood"}}
+{"goal":{"type":"craft","recipe":"researchlab2"}}
+{"goal":{"type":"gather","product":"pigskin","count":2}}
+{"goal":{"type":"hunt","product":"meat","count":2}}
 {"goal":{"type":"survive"},"timeout_seconds":900}
 {"goal":{"type":"travel","waypoints":[{"x":12,"z":0},{"x":20,"z":8}]},"timeout_seconds":300}
 {"goal":{"type":"scout","prefab":"spider"}}
@@ -67,10 +176,10 @@ light before departure, can interrupt a walk to eat/equip light, and advances on
 after arrival. A blocked waypoint fails the route rather than being skipped.
 Coordinates above are examples, not a route for the saved world.
 
-`scout` explores for a currently visible, attackable ordinary spider. It does not
-initiate combat. Immediate food/light needs and danger checks still take priority;
-after success, use a separate explicit `dst_attack` decision with an equipped
-weapon and suitable health. Spider dens are visible landmarks, not attack targets.
+`scout` explores for a currently visible, attackable ordinary spider. The scout
+objective does not initiate a resource hunt, although ordinary encounter defense
+remains active. After success, direct combat can use `dst_attack` with an equipped
+weapon. Spider dens are visible landmarks, not attack targets.
 The scout stops 12 units from a current den and waits for spider emergence;
 the den's spawn hazard still blocks ordinary routes that pass too close.
 
@@ -80,18 +189,13 @@ ordinary gathering, proximity or low positive health alone does not stop an
 available escape route. It still requires a living player, lighting, fresh
 telemetry, and an observed path away from threats. It cannot
 guarantee escape from a faster pursuer or a blocked route; inspect its outcome.
-Guarded retreat has passed a live native Windows test. Ordinary routes also allow
-leaving the 8–10-unit screening margin only when clearance increases along the
-entire proposed segment and reaches at least 12 units at the destination. Their
-close-danger checks interrupt ordinary work. The new task runner can respond to
-a close threat, or damage with an observed nearby threat, by cancelling the
-current action and temporarily running retreat. It resumes the original goal
-after reaching clearance. If encirclement blocks all outward routes, a guarded
-gap can briefly approach members of the already identified surrounding group
-while preserving a clear corridor and improved endpoint; new threats remain
-screened. Gap escape passed live, but resuming at the earlier 20-unit threshold
-allowed a warrior to catch Wilson. The wider 35-unit retreat has since passed;
-loss of visibility still does not prove that a creature abandoned pursuit.
+Guarded retreat has passed a live native Windows test. Ordinary objectives now
+prefer detours or purposeful combat against supported attackers and route
+blockers, then resume their original work. Unrelated neutral mobs remain alone.
+Positive low health does not force an abort. Explicit retreat remains available,
+and unsupported hazards retain route screening. The historical wider retreat
+fix passed live; loss of visibility still does not prove a pursuer abandoned
+the chase.
 
 `recover` targets observed health, defaulting to 100 with a maximum of 150. It
 first consumes suitable native edible inventory; it can then collect healing
@@ -109,12 +213,34 @@ commands succeeded; two were cancelled after observed health gains. The
 For direct control use `dst_harvest`, `dst_work`, `dst_craft`, `dst_equip`,
 `dst_eat`, `dst_attack`, and `dst_move_to`. Each returns an action ID;
 `dst_action_status` reports the result. Work leaves drops to be collected by
-harvest. Native attacks support only a visible ordinary spider or butterfly.
-Hostile spider combat remains a separate explicit decision; the recovery goal
-can initiate ordinary butterfly hunting. Spider attacks require at least 80
-health, butterfly attacks require positive health, and both require a supported
-equipped weapon. Success requires the replicated dead state; a vanished target
-or nearby loot alone is insufficient kill evidence.
+harvest. Native attacks support butterflies, ordinary/warrior spiders, hounds
+(including fire/ice variants), frogs, pigs, tallbirds, and beefalo. All require
+a living player, fresh observation, and a supported equipped weapon. The planner
+uses common-mob combat for useful encounters and isolated tallbird/beefalo hunts
+for needed meat. Nearby butterflies are bounded opportunities for useful wings.
+Success requires replicated death; disappearance or nearby loot is insufficient.
+
+The native combat loop observes attack/movement tags at 100 ms intervals. It
+uses conservative single-swing cycles for groups/common defensive species,
+up to two swings for tallbirds and six for beefalo before dodging; observed enemy
+attacks can shorten that cycle. Dodge segments and endpoints account for other
+visible attackers, passable terrain, and light coverage. There is no animation
+cancelling. Adapter 0.4.2 resumes a dodge interrupted by a normal hit only after
+the hit/busy state clears, at most twice within its original deadline. It
+rechecks the route and does not resend while moving or swinging.
+`combat.attempts`, `observed_swings`, `dodges`, and `dodge_resumes` are diagnostics;
+observed swings are not verified landed hits. Natural death ends the play trial
+and must be preserved rather than hidden by resetting or restoring the save.
+
+The first Mac tallbird trial on adapter 0.4.1 ended in a saved ghost on world
+day 7. An interrupted dodge timed out, and the planner then blacklisted the
+engaged target and stopped on a blocked food route. The native correction has
+regression coverage; it is not proof of successful live tallbird kiting.
+The planner now retains failed actions, permits one retry against that currently
+observed pressing opponent, then chooses an observed escape. It resumes the
+original goal only after current threats clear. A briefly missing target or a
+replacement attacker cannot falsely complete the escape. At night this still
+requires verified combat light or a positive-fuel torch and an observed route.
 
 Butterfly hunting uses native walking to close the gap before a swing. A short
 lead comes from observed target motion and is restricted to revealed passable
@@ -193,7 +319,7 @@ replacement, missing telemetry, an explicit deadline, or an unrecoverable
 blocker. Native stop delivery is retained for a reconnect in the same session.
 Stopping a task does **not** pause DST or stop the dedicated server. Save and
 shut down the isolated server when leaving a survivor unattended.
-Task completion and failure also end food/light management. Check the actual
+Standalone task completion and failure also end food/light management. Check the actual
 lifecycle before another command; ghost replica health is not evidence of a
 living survivor. Do not reset or replace a dead survivor to manufacture a passing
 acceptance result.
@@ -207,9 +333,11 @@ acceptance result.
    detours, interrupted travel, and returning to science-machine access. Improve
    route choice from observed outcomes while preserving fresh target acquisition
    and native arrival evidence.
-3. Improve combat as a separate controller: equipped weapon/armor checks, target
-   attack-state observation, spacing, retreat, and loot collection. Evaluate death,
-   damage taken, and kill evidence independently. Keep risky hunts explicit.
+3. Exercise combat against naturally encountered mobs in repeatable trials:
+   record species/group, ordinary gear, visible terrain/light, health change,
+   attempts/swings/dodges, replicated death, and separately verified loot. Use a
+   natural clearing as a practice area; no spawned arena, granted loadout, save
+   rollback, or hidden world information is part of this implementation.
 4. Add optional image perception for things client replicas do not convey well.
    Associate visual detections with observed entities; treat uncertain detections
    as uncertain. Do not replace reliable recipe or inventory APIs with vision.
