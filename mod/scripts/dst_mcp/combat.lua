@@ -14,8 +14,8 @@ DST_MCP_Combat = function(api)
         beefalo = {hits = 6, dodge = 4, punish = 3.5, strike = 0.5, period = 4,
             swing_budget = 0.65, bait_range = 4.2, safe_range = 3.8},
         spider = {hits = 1, dodge = 3, punish = 0.8, strike = 25/30, period = 3, swing_budget = 0.65},
-        spider_warrior = {hits = 1, dodge = 4.5, punish = 0.7, strike = 25/30, lunge_strike = 19/30,
-            period = 4, swing_budget = 0.65},
+        spider_warrior = {hits = 6, dodge = 4.5, punish = 0.7, strike = 25/30, lunge_strike = 19/30,
+            period = 4, swing_budget = 0.65, safe_range = 3.8},
     }
     local default_profile = {hits = 1, dodge = 3.5, punish = 0.8}
     local function distance(x, z, xx, zz) return math.sqrt((x - xx)^2 + (z - zz)^2) end
@@ -164,6 +164,65 @@ DST_MCP_Combat = function(api)
         end
         return false
     end
+    local function circle_bait(e, mobs, target)
+        local player,t=G.ThePlayer,api.now()
+        local px,_,pz=player.Transform:GetWorldPosition()
+        if e.bait_x and (e.distance<3 and e.bait_turn~=0
+            or not api.ground(px,pz,e.bait_x,e.bait_z,api.lights())
+            or not api.clearance(mobs,px,pz,e.bait_x,e.bait_z)) then
+            event("bait_route_invalidated",{reason="Observed route clearance changed"})
+            e.bait_x,e.bait_z,e.bait_turn=nil,nil,nil
+            api.stop()
+        end
+        if e.bait_x then
+            if distance(px,pz,e.bait_x,e.bait_z)>0.4 then
+                if distance(px,pz,e.bait_progress_x,e.bait_progress_z)>0.25 then
+                    e.bait_progress_x,e.bait_progress_z,e.bait_progress_at=px,pz,t
+                end
+                if t-e.bait_progress_at<=1.2 then
+                    if not player:HasTag("moving") then move(e,e.bait_x,e.bait_z,true) end
+                    return
+                end
+                event("bait_route_blocked",{x=e.bait_x,z=e.bait_z})
+            end
+            e.bait_x,e.bait_z=nil,nil
+        end
+        local wanted=profiles.tallbird.bait_range
+        if e.distance>=wanted-0.15 and (targeting(target.entity,player) or e.distance<=wanted+0.3) then
+            if player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
+            return
+        end
+        local dx,dz=(px-target.x)/math.max(0.1,e.distance),(pz-target.z)/math.max(0.1,e.distance)
+        local best,lights=nil,api.lights()
+        local step=wanted-e.distance
+        step=step>=0 and math.max(1.2,step) or math.max(-6,step)
+        local turns=(e.distance<3 or step<0) and {0} or {0,1,-1,2,-2}
+        for _,turn in ipairs(turns) do
+            local angle=turn*math.pi/8
+            local x=px+(dx*math.cos(angle)-dz*math.sin(angle))*step
+            local z=pz+(dx*math.sin(angle)+dz*math.cos(angle))*step
+            local travel=distance(px,pz,x,z)
+            if travel>=(step<0 and 0.1 or 1.2) and travel<=6 and api.ground(px,pz,x,z,lights) then
+                local safe=api.clearance(mobs,px,pz,x,z)
+                if safe then
+                    local nest_gap=e.anchor_x and distance(x,z,e.anchor_x,e.anchor_z) or travel
+                    local candidate={x=x,z=z,turn=turn,score=-nest_gap*3-travel*0.2}
+                    if not best or candidate.score>best.score then best=candidate end
+                end
+            end
+        end
+        if not best then
+            e.last_error="No observed passable lit bait route"
+            event("bait_route_blocked",{distance=e.distance})
+            return
+        end
+        e.bait_x,e.bait_z,e.bait_turn=best.x,best.z,best.turn
+        e.bait_progress_x,e.bait_progress_z,e.bait_progress_at=px,pz,t
+        event("bait_route",{x=best.x,z=best.z,arc=best.turn~=0,rotation_degrees=math.abs(best.turn)*22.5,distance=e.distance,
+            nest_before=e.anchor_x and distance(px,pz,e.anchor_x,e.anchor_z) or nil,
+            nest_after=e.anchor_x and distance(best.x,best.z,e.anchor_x,e.anchor_z) or nil})
+        move(e,best.x,best.z,true)
+    end
     local function dodge(e, mobs, target, escape)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
@@ -173,10 +232,12 @@ DST_MCP_Combat = function(api)
         if length < 0.01 then dx,dz,length = 1,0,1 end
         dx,dz = dx/length,dz/length
         local profile = profiles[e.prefab] or default_profile
-        local best, anchored_best, fallback, lights = nil, nil, nil, api.lights()
+        local best, anchored_best, alternate, fallback, lights = nil, nil, nil, nil, api.lights()
         -- A tallbird already baited at 3.4 units needs only enough retreat to
         -- clear its strike. A fixed 3.2-unit displacement wastes its punish window.
-        local retreat = not escape and (e.prefab=="tallbird" or e.prefab=="beefalo")
+        e.bait_x,e.bait_z=nil,nil
+        local close_warrior=e.prefab=="spider_warrior" and target.animation~="warrior_atk"
+        local retreat = not escape and (e.prefab=="tallbird" or e.prefab=="beefalo" or close_warrior)
             and math.max(0.6,4-length) or profile.dodge
         for _, radius in ipairs({escape and 8 or retreat, escape and 12 or retreat + 2}) do
             for i = 0, 15 do
@@ -220,13 +281,16 @@ DST_MCP_Combat = function(api)
                     if strike_gap then safe=safe and strike_gap>=profiles.tallbird.safe_range end
                     local anchor_cost=safe and not escape and e.prefab=="tallbird" and e.anchor_x
                         and math.max(0,distance(x,z,e.anchor_x,e.anchor_z)-distance(px,pz,e.anchor_x,e.anchor_z))*4 or 0
-                    local candidate = {x=x,z=z,lunge_gap=lunge_gap,strike_gap=strike_gap,
+                    local rotation=math.acos(math.max(-1,math.min(1,math.cos(angle))))
+                    local preferred=escape or e.prefab~="tallbird" or rotation<=(length<3 and 0.001 or math.pi/4+0.001)
+                    local candidate = {x=x,z=z,lunge_gap=lunge_gap,strike_gap=strike_gap,rotation=rotation*180/math.pi,
                         score=math.min(8,gap)*4+math.min(escape and 20 or 4,ending)-radius*0.4
                             +(lunge_gap and math.min(8,lunge_gap)*8 or 0)
                             +(strike_gap and math.min(8,strike_gap)*8 or 0)-anchor_cost}
                     if safe and (not lunge_gap or lunge_gap>=3.8 and lateral) then
-                        if not best or candidate.score>best.score then best=candidate end
-                        if not escape and e.prefab=="tallbird" and e.anchor_x
+                        if preferred and (not best or candidate.score>best.score) then best=candidate end
+                        if not preferred and (not alternate or candidate.score>alternate.score) then alternate=candidate end
+                        if preferred and not escape and e.prefab=="tallbird" and e.anchor_x
                             and distance(x,z,e.anchor_x,e.anchor_z)<=distance(px,pz,e.anchor_x,e.anchor_z)+0.01
                             and (not anchored_best or candidate.score>anchored_best.score) then anchored_best=candidate end
                     end
@@ -235,6 +299,10 @@ DST_MCP_Combat = function(api)
             end
         end
         best=anchored_best or best
+        if not best and alternate then
+            best=alternate
+            event("route_angle_fallback",{reason="No safe outward route",rotation_degrees=best.rotation})
+        end
         if not best and fallback then event("route_fallback",{reason="No candidate clears every observed threat",predicted_strike_gap=fallback.strike_gap}) end
         best = best or fallback
         if not best then
@@ -245,6 +313,7 @@ DST_MCP_Combat = function(api)
         e.dodge_x,e.dodge_z,e.dodge_at = best.x,best.z,t
         e.progress_x,e.progress_z,e.progress_at = px,pz,t
         e.dodges,e.move_retry,e.route_commit_serial = e.dodges+1,0,e.commit_serial
+        event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance})
         if best.lunge_gap then event("lunge_route",{x=best.x,z=best.z,predicted_gap=best.lunge_gap}) end
         if best.strike_gap then event("strike_route",{x=best.x,z=best.z,predicted_gap=best.strike_gap}) end
         phase(e,escape and "disengage" or "evade","observed attack commitment")
@@ -371,7 +440,7 @@ DST_MCP_Combat = function(api)
         local target=e.opponents[e.target_id]
         if not target or target.dead or not target.entity or not target.entity:IsValid() or not api.visible(target.entity) then
             if nearest then
-                target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0
+                target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0; e.opening_wait=nil
                 phase(e,"approach","next encounter participant")
             else e.disengaging=true end
         end
@@ -385,6 +454,10 @@ DST_MCP_Combat = function(api)
             phase(e,"approach","nearest approaching spider")
         end
         e.animation,e.frame,e.distance=target.animation,target.frame,distance(px,pz,target.x,target.z)
+        if e.opening_wait and target.commit_at~=e.opening_wait.commit_at then
+            e.opening_wait=nil
+            event("opening_wait_end",{reason="Observed counterattack commitment"})
+        end
         local health=player.replica.health:GetCurrent()
         if health < e.health then event("damage",{health_before=e.health,health=health,phase=e.phase,distance=e.distance}); e.hit_recovery=true end
         e.health=health
@@ -431,7 +504,18 @@ DST_MCP_Combat = function(api)
             if not e.swing_seen and t-e.swing_at<1.2 then return end
             if not e.swing_seen then event("attack_unconfirmed",{target_id=tostring(e.target_id)}); e.last_error="Native swing was not observed; retrying encounter" end
             e.swing_at=nil
-            if e.opening and e.swing_seen then
+            local opening_finished=e.swing_opening and e.swing_seen
+            e.swing_opening=nil
+            if opening_finished then
+                e.opening=false
+                if not e.disengaging and target.commit_at==e.swing_commit_at then
+                    e.opening_wait={commit_at=target.commit_at,started_at=t}
+                    e.saw_commit=false
+                    event("opening_wait",{reason="Wait for the opening counterattack"})
+                end
+                dodge(e,mobs,target,e.disengaging==true)
+                return -- Large prey gets one opening hit, then a full dodge.
+            elseif e.opening and e.swing_seen then
                 e.opening=false; phase(e,"bait","opening swing finished")
             elseif not e.swing_seen then
                 e.next_attack=t+0.2
@@ -461,6 +545,17 @@ DST_MCP_Combat = function(api)
             end
             if e.disengaging then dodge(e,mobs,target,true); return end
             if incoming then return end
+            if e.opening_wait then
+                if not targeting(target.entity,player) and t-e.opening_wait.started_at>=2 then
+                    e.opening_wait=nil; e.opening=true
+                    phase(e,"approach","No observed counterattack; reacquire opener")
+                    event("opening_wait_end",{reason="Target did not remain engaged"})
+                    return
+                else
+                    if player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
+                    return
+                end
+            end
             if e.saw_commit then
                 e.saw_commit=false; e.cycle_swings=0
                 local profile=profiles[e.prefab] or default_profile
@@ -487,13 +582,17 @@ DST_MCP_Combat = function(api)
         -- expired cooldowns are not a reason to retreat forever without attacking.
         local spider_lock=e.prefab=="spider" and not target.attacking
         local profile=profiles[e.prefab] or default_profile
-        local taunt_opening=e.prefab=="tallbird" and target.animation=="taunt"
+        local taunt_opening=e.opening and e.prefab=="tallbird" and target.animation=="taunt"
             and target.taunt_at~=e.taunt_used and e.distance<=5
-        local budget=(profile.swing_budget or 0)+(e.prefab=="tallbird" and math.max(0,e.distance-4)/6 or 0)
+        local repeat_swing=e.prefab=="tallbird" and e.cycle_swings>0
+            and e.distance<=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)+0.15
+        local budget=(repeat_swing and 0.4 or profile.swing_budget or 0)
+            +(e.prefab=="tallbird" and math.max(0,e.distance-4)/6 or 0)
         local can_swing=e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
             and t+budget<(e.punish_until or 0)
         if not can_swing then
             phase(e,"bait","wait in range for a committed attack")
+            if e.prefab=="tallbird" then circle_bait(e,mobs,target); return end
             -- A bounded retreat makes room for the next windup, then stops so
             -- the pursuing bird can commit. Do not meet it at collision range.
             if profile.bait_range then
@@ -515,7 +614,8 @@ DST_MCP_Combat = function(api)
         local mob=target.entity
         local large=e.prefab=="tallbird" or e.prefab=="beefalo"
         local range=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+mob:GetPhysicsRadius(0)-(large and 0 or 0.5))
-        local buffered_approach=e.prefab=="tallbird" and (e.phase=="punish" or taunt_opening) and e.distance<=5
+        local arrival_attack=e.distance<=range+0.15
+        local buffered_approach=arrival_attack or e.prefab=="tallbird" and (e.phase=="punish" or taunt_opening) and e.distance<=5
         if e.distance>range and buffered_approach then
             local ratio=(e.distance-range)/e.distance
             if not api.ground(px,pz,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,api.lights()) then
@@ -540,15 +640,18 @@ DST_MCP_Combat = function(api)
         end
         if t<(e.next_attack or 0) or player.replica.combat:InCooldown() then return end
         if dispatch(e,api.attack,mob) then
+            e.bait_x,e.bait_z=nil,nil
+            e.swing_opening=large and (e.opening or taunt_opening)
+            e.swing_commit_at=target.commit_at
             if taunt_opening then
                 e.taunt_used=target.taunt_at
-                e.opening=true
                 phase(e,"opening","visible tallbird hostility windup")
             end
             e.attempts=e.attempts+1; e.swing_at,e.swing_seen=t,false
             e.next_attack=t+math.max(0.4,player.replica.combat:MinAttackPeriod())
             event("attack_requested",{target_id=tostring(mob.GUID),distance=e.distance,phase=e.phase,
-                window_remaining=e.punish_until and e.punish_until-t or nil,buffered_approach=buffered_approach,taunt_opening=taunt_opening})
+                window_remaining=e.punish_until and e.punish_until-t or nil,swing_allowance=budget,
+                repeat_swing=repeat_swing,buffered_approach=buffered_approach,taunt_opening=taunt_opening})
         end
     end
     return self

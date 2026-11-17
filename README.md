@@ -142,8 +142,11 @@ log suit. See [combat trial criteria](docs/COMBAT_TRIALS.md). Client-side combat
 and independent server scoring are separate; the actor never receives hidden
 server state. Adapters 0.5.1 and 0.5.4 each passed five zero-hit single-spider
 trials. Tallbird, beefalo, and group combat are still undergoing Mac calibration.
-Adapter 0.5.5 passed three zero-hit three-spider trials. Mixed spider/warrior,
-tallbird and single-beefalo repeatability remain incomplete. See the
+Adapter 0.5.5 passed three zero-hit three-spider trials. Adapter 0.5.9 passed
+three mixed spider/warrior fights, five tallbirds plus an engaged opener, and
+five single beefalo fights within the recorded damage limits. Two-hit tallbird
+cycles are repeatable; stable nest circling and long warrior leaps still need
+work. See the
 [combat evidence](validation.combat.mac.json) for build-specific results and
 recorded failures.
 

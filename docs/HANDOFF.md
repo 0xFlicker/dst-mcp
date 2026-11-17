@@ -6,6 +6,78 @@ Build a local MCP interface that lets a connected agent play the Steam edition o
 
 ## Combat trial layer in progress (November 15–16, 2026)
 
+### Resumed iteration
+
+**Final state: adapter 0.5.9, trials stopped cleanly.** On one frozen build,
+five neutral tallbirds passed with hits 0/0/1/0/1, plus an already-engaged
+tallbird with zero hits. The mixed two-spider/one-warrior series passed three
+consecutive fights with hits 0/1/1. Single beefalo passed five consecutive
+fights with hits 0/1/0/0/0. All required client-observed deaths were independently
+attributed to Wilson by the server, with no healing or broken armor. Tallbirds
+used repeated two-hit cycles; analyzed warrior windows used four hits and
+beefalo windows five, below their six-hit caps when timing required.
+
+All 256 tests pass with zero skips, including both installed-game Lua harnesses.
+Trial saves and failures are retained; the final server exited 0, terminal saves
+were archived, and all 17 prepared-baseline file hashes were verified after
+restoration. DST and the bridge are closed. Historical worlds were untouched.
+The previous layer is committed as e5d8f59; this session's fixes and evidence
+remain local and uncommitted. No changes were pushed.
+
+Remaining limits: bounded turns and mainly radial escapes support these kills,
+but a stable orbit around the nest is not proven and outward drift remains.
+Long warrior leap avoidance was not established by the analyzed melee traces.
+These controlled trials do not establish resumed survival or new crafting
+milestones. Do not repeat routine single-spider trials absent a major refactor.
+
+The previous uncommitted combat layer was committed as **e5d8f59** at the
+operator's request before resuming. Adapter 0.5.6 added the attack-arrival fix,
+one-hit large-mob opener followed by a dodge, persistent tallbird bait arcs,
+and warrior combo windows. Its full suite passed 256 tests, zero skips.
+A fresh-client beefalo trial killed the mob in 35.50 seconds with zero hits,
+150 health and intact log suit. The first attack dispatched at 2.617 units;
+the opener and subsequent five-hit recovery cycles were observed.
+
+The 0.5.6 tallbird trial died after 36.80 seconds and ten hits, with no kill.
+The operator explicitly reported smooth gameplay: this failure must not be
+attributed to Cmd-Tab stutter. Actual circling kept the fight near the nest,
+but excessive sideways movement let the bird commit from roughly 1.3–1.6
+units. All sixteen observed swings were single-hit cycles; the timing cutoff
+never permitted the requested second swing. Separate client position samples
+showed Wilson stopping near weapon range, then the bird walking into his
+stationary swing; do not misdiagnose this as native ATTACK overshooting.
+Both trials retained failure/success evidence, exited the server cleanly,
+and restored the immutable trial baseline with hash verification.
+
+The operator requested mainly outward retreat with **50% or less rotation**.
+The next correction limits bait/dodge angles, retreats directly when close,
+and explicitly calibrates a second tallbird swing. After the failed trial the
+operator clicked away from the next client launch and stopped DST; no warrior
+trial had started. Relaunch after the next native revision is frozen, keep the
+client focused, and retain Lag Compensation OFF.
+
+Adapter 0.5.7 limited ordinary retreat angles to 45 degrees, prioritizing
+direct outward movement when close, and enabled a shorter in-range follow-up
+allowance. Its fresh-client tallbird trial killed the bird in 57.83 seconds
+with **actual repeated two-hit cycles**, but four hits (110 final health) still
+failed acceptance. The trace showed damage after taunt openers whose initial
+retreat ended before the next enemy commitment; renewed bait movement then
+let pursuit close the gap. The next narrow correction retains opener retreat
+until that actual response, preserving the now-tested two-hit behavior.
+
+Adapter 0.5.8 retained that retreat correctly but still killed the bird with
+five received hits. The operator identified the remaining semantic bug:
+ground scratching shares the hostility animation, so treating every scratch
+as a fresh opening interrupted ordinary combat and caused unsafe re-entry.
+Adapter **0.5.9** permits that cue only during the initial opener, preserving
+the regular two-hit cycle afterward. Its first fresh-client trial passed:
+**zero-hit tallbird kill in 35.17 seconds**, full health and intact log suit,
+with at least fourteen observed double-swing cycles. All 256 tests pass,
+including both installed-game Lua harnesses. Subsequent acceptance is recorded
+in the final-state summary above.
+Normal dodges are mainly radial; outward nest drift remains a measured
+limitation, so do not claim sustained circling is fully solved.
+
 The operator now explicitly authorizes controlled trial worlds with server-side
 equipment/mob setup and native checkpoint reset, plus agent-directed progression
 rollback after preserving failure evidence. These permissions supersede the

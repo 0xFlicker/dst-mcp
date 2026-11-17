@@ -52,12 +52,26 @@ nearest approaching ordinary spider while it can be stunlocked, then evade
 when another participant threatens a hit. Do not wait for the entire group to
 attack before beginning useful offense.
 
-Next tallbird calibration should retry two axe swings per recovery window in a
-freshly restarted, continuously focused client. The operator suspects stutter
-may explain earlier failures; test that hypothesis without discarding prior
-outcomes. Actual circling remains unimplemented in observed behavior: the
-operator saw none, and the fight again reached the nest's pursuit limit.
-Verify the bait-and-dodge path and nest distance alongside attack timing.
+For a newly initiated tallbird or single-beefalo engagement, make one opening
+hit and dodge the response before starting the regular hit-and-dodge cycle.
+The opening is distinct from later two-hit tallbird and longer beefalo recovery
+windows. Warrior recovery can permit repeated swings, up to six when the
+observed window allows; a fresh enemy commitment takes priority over that cap.
+
+The requested two-swing retry now has repeated live evidence on a freshly
+restarted, focused client. Smooth gameplay during a failed earlier iteration
+also showed that stutter alone did not explain the combat bugs. Continue to
+record nest distance alongside attack timing; damage acceptance and a stable
+path around the nest are separate observations.
+
+The resumed trials confirmed a smooth-client geometry failure in 0.5.6, followed
+by actual two-hit kills in 0.5.7/0.5.8 that still took excessive damage. Ground
+scratching was incorrectly treated as a new hostility opener. In 0.5.9 that
+cue applies only while the encounter is opening; regular recovery windows keep
+their two-swing limit and timing. Close retreats are radial and normal turns
+are limited to 45 degrees. A safer off-axis fallback is explicitly traced if
+ordinary outward routes are blocked. Outward nest drift remains a limitation;
+do not infer sustained circling from the presence of a nest preference.
 
 ## Control and evidence
 
@@ -83,19 +97,19 @@ retaining failure evidence and archiving the affected owned saves first.
 
 ## Status
 
-Implementation and live calibration are in progress. Adapters 0.5.1 and 0.5.4
-each completed five consecutive single-spider trials with zero hits and intact
-armor. Adapter 0.5.5 passed three consecutive three-spider trials with zero hits.
-Tallbird, single-beefalo and mixed spider/warrior acceptance remain incomplete;
-all wins, failures and interruptions are retained in
-[sanitized evidence](../validation.combat.mac.json). Adapter 0.5.5 adds aggressive
-spider stunlock, tallbird taunt openings and a nest-aware dodge preference;
-the latter did not produce actual circling in the observed trial.
-A mixed group also produced one zero-hit win, but repeated acceptance
-remains pending. The tallbird was killed with two received hits; a beefalo
-approach stalled before attacking. All 256 tests pass, including both
-installed-game Lua harnesses. Testing was stopped at the operator's request;
-the client, server and bridge are closed and the trial baseline is verified.
+Adapters 0.5.1 and 0.5.4 each passed five consecutive single-spider trials with
+zero hits. Adapter 0.5.5 passed three consecutive three-spider trials with zero
+hits. Adapter **0.5.9** passed three mixed spider/warrior encounters (0, 1, 1
+hits) and five neutral tallbirds (0, 0, 1, 0, 1 hits), plus an already-engaged
+tallbird with zero hits. Repeated two-hit tallbird cycles and four-hit warrior
+combos were observed. Long warrior leap avoidance remains unverified by these
+traces. Single beefalo also passed five consecutive encounters (0, 1, 0, 0, 0
+hits) on the same 0.5.9 build, with the one-hit opener and five-hit recovery
+combos observed. The client, server and bridge are stopped; terminal saves are
+archived and the prepared baseline is hash-verified.
+All wins, failures and interruptions remain in
+[sanitized evidence](../validation.combat.mac.json). All 256 tests pass,
+including both installed-game Lua harnesses.
 Unit tests and controlled combat results do not establish day-8 survival or
 successful advanced crafting progression.
 

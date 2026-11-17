@@ -834,7 +834,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.5.5" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.5.9" and packet.observation.player.movement_prediction == false)
 
     -- Ignition rejects flammable neighbours, hidden survey and nighttime,
     -- and returns out of the fire's damage zone before declaring success.
@@ -1047,8 +1047,8 @@ do
     swing()
     packet=pending("phase-tallbird")
     local e=packet.observation.local_control.encounter
-    assert(e.attempts==1 and e.observed_swings==1 and e.phase=="bait" and e.dodges==0,
-        "Tallbird opener must wait for pursuit/commitment after one swing")
+    assert(e.attempts==1 and e.observed_swings==1 and e.phase=="evade" and e.dodges==1,
+        "Tallbird opener must dodge after one observed swing")
     bird.animation,bird.frame,bird.tags.attack="atk_pre",3,true
     C.frame()
     local destination=dispatched[#dispatched].pos
@@ -1073,8 +1073,9 @@ do
     bird.x,bird.tags.moving=3.9,true
     C.advance(0.4); C.frame()
     destination=dispatched[#dispatched].pos
-    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO and destination.x<=px-1.19,
-        "Pursuit bait stopped after a tiny outward waypoint")
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO
+        and math.sqrt((destination.x-px)^2+(destination.z-pz)^2)>=1.19,
+        "Pursuit bait stopped after a tiny waypoint")
     stop("pursuit-bait"); bird.tags.moving=false
 
     -- Already-spaced tallbird bait only retreats to four units, preserving
@@ -1091,7 +1092,7 @@ do
 
     -- Tallbird windows start with the observed commitment, never with a late
     -- dodge arrival. The strike can finish while its cosmetic atk still plays.
-    bird.tags.isdead,bird.tags.attack,bird.animation=false,true,"atk_pre"
+    bird.tags.isdead,bird.tags.attack,bird.animation,bird.frame=false,true,"atk_pre",0
     px,pz=0,0
     exchange({id="tallbird-fixed-window",verb="attack",args={target_id="2300"}})
     px=-2; bird.animation,bird.frame="atk",8
@@ -1099,10 +1100,15 @@ do
     packet=pending("tallbird-fixed-window")
     assert(packet.observation.local_control.encounter.phase=="punish",
         "Full attack animation unnecessarily consumed the post-strike punish window")
-    px=-1.4; C.advance(0.2); C.frame(); swing()
+    px=-1.4; bird.animation="taunt"; C.advance(0.05); C.frame(); swing()
     packet=pending("tallbird-fixed-window")
-    assert(packet.observation.local_control.encounter.attempts==1 and packet.observation.local_control.encounter.phase=="bait",
-        "Late second swing exceeded the enemy-onset timing budget")
+    assert(packet.observation.local_control.encounter.attempts==2,
+        "In-range two-hit calibration was still blocked by the first-approach allowance")
+    swing(); packet=pending("tallbird-fixed-window")
+    assert(packet.observation.local_control.encounter.attempts==2
+        and packet.observation.local_control.encounter.phase=="bait"
+        and packet.observation.local_control.encounter.dodges==1,
+        "Mid-fight ground scratching reset the combo or forced another opener dodge")
     stop("fixed-window")
 
     px,pz=0,0; bird.animation,bird.frame="atk_pre",0
@@ -1138,9 +1144,41 @@ do
     assert(packet.observation.local_control.encounter.attempts==1,"One taunt allowed repeated opening swings")
     bird.animation="idle"; C.frame(); bird.animation="taunt"; C.advance(0.1); C.frame()
     packet=pending("tallbird-taunt-buffer")
-    assert(packet.observation.local_control.encounter.attempts==2,"A later hostility windup lost its opening")
+    assert(packet.observation.local_control.encounter.attempts==1,
+        "A repeated taunt replaced waiting for the opener's actual counterattack")
     stop("taunt-buffer")
 
+    bird.x,bird.animation,bird.frame=4.2,"taunt",0; px,pz=0,0
+    bird.replica.combat.GetTarget=function() return player end
+    exchange({id="tallbird-opening-wait",verb="attack",args={target_id="2300"}})
+    swing(); destination=dispatched[#dispatched].pos
+    px,pz=destination.x,destination.z; bird.animation="idle"; C.advance(0.3); C.frame()
+    before=#dispatched; C.advance(0.8); C.frame()
+    packet=pending("tallbird-opening-wait")
+    assert(packet.observation.local_control.encounter.phase=="evade"
+        and packet.observation.local_control.encounter.attempts==1 and #dispatched==before,
+        "Arriving at the opener's retreat endpoint resumed circling before a counterattack")
+    bird.animation,bird.tags.attack,bird.frame="atk_pre",true,0; C.frame()
+    C.advance(0.6); bird.animation,bird.tags.attack="idle",false; C.frame()
+    packet=pending("tallbird-opening-wait")
+    local counter_seen=false
+    for _,entry in ipairs(packet.observation.local_control.encounter.trace) do
+        if entry.event=="opening_wait_end" and entry.reason=="Observed counterattack commitment" then counter_seen=true end
+    end
+    assert(counter_seen,"A fresh visible counterattack did not release the opening wait")
+    stop("opening-wait")
+
+    bird.x,bird.animation,bird.frame=2,"idle",0; px,pz=0,0
+    bird.replica.combat.GetTarget=function() return nil end
+    exchange({id="opening-no-counterattack",verb="attack",args={target_id="2300"}})
+    swing(); destination=dispatched[#dispatched].pos; px,pz=destination.x,destination.z
+    C.advance(2.1); C.frame(); C.advance(0.4); C.frame()
+    packet=pending("opening-no-counterattack")
+    assert(packet.observation.local_control.encounter.phase~="evade",
+        "A nonengaged target left Wilson waiting forever after an unreturned opener")
+    stop("no-counterattack"); bird.replica.combat.GetTarget=nil
+
+    bird.x,bird.animation,bird.frame=4.2,"taunt",0; px,pz=0,0
     passable=false; before=#dispatched
     exchange({id="tallbird-taunt-blocked",verb="attack",args={target_id="2300"}})
     packet=pending("tallbird-taunt-blocked")
@@ -1163,9 +1201,9 @@ do
     packet=pending("tallbird-visible-nest")
     assert(packet.observation.local_control.encounter.anchor_source=="visible_nest"
         and packet.observation.local_control.encounter.anchor_x==0)
-    assert(math.sqrt(destination.x^2+destination.z^2)<=9.01
+    assert(destination.x-px>=math.abs(destination.z-pz)-0.001
         and math.sqrt((destination.x-bird.x)^2+(destination.z-bird.z)^2)>=3.8,
-        "Nest bias either drifted outward unnecessarily or ended inside strike range")
+        "Nest bias overrode the outward dodge cone or ended inside strike range")
     stop("visible-nest")
 
     -- A perpendicular endpoint can clear the bird eventually while still
@@ -1178,8 +1216,49 @@ do
     local impact_x,impact_z=px+(destination.x-px)*reachable/route_length,pz+(destination.z-pz)*reachable/route_length
     assert(math.sqrt((impact_x-bird.x)^2+(impact_z-bird.z)^2)>=3.8,
         "Nest-biased route clears its endpoint but not the committed strike")
-    assert(destination.x>px,"Committed strike safety did not override the inward anchor preference")
+    assert(destination.x>px and math.abs(destination.z-pz)<0.001,
+        "Close committed strike did not prioritize a direct outward dodge")
     stop("anchor-impact"); bird.x,bird.animation,bird.tags.attack=2,"idle",false
+
+    -- With room to maneuver, bait can turn at most45 degrees away from the
+    -- outward vector. A valid chosen route persists while the bird pursues.
+    bird.x,bird.animation,bird.tags.attack,bird.frame=5,"atk_pre",true,0
+    bird.replica.combat.GetTarget=function() return player end
+    px,pz=9,0; nearby={bird,nest}
+    exchange({id="tallbird-circle-bait",verb="attack",args={target_id="2300"}})
+    C.advance(2.1); bird.animation,bird.tags.attack="idle",false; C.frame()
+    destination=dispatched[#dispatched].pos
+    assert(destination and math.abs(destination.z)>0.1
+        and destination.x-px>=math.abs(destination.z-pz)-0.001,
+        "Tallbird bait rotated more than45 degrees or lost its controlled arc")
+    before=#dispatched; player_tags.moving=true; bird.x=5.1; C.advance(0.1); C.frame()
+    assert(#dispatched==before,"Pursuit replaced a still-safe committed bait arc every frame")
+    bird.x=7; C.advance(0.4); C.frame()
+    destination=dispatched[#dispatched].pos
+    assert(destination.x>px and math.abs(destination.z-pz)<0.001,
+        "Pursuing bird entered close range but Wilson retained a lateral bait arc")
+    player_tags.moving=false; passable=false; C.advance(0.1); C.frame()
+    packet=pending("tallbird-circle-bait")
+    assert(packet.observation.local_control.encounter.last_error=="No observed passable lit bait route",
+        "Blocked persistent bait arc was still followed")
+    passable=true; stop("circle-bait")
+
+    -- A bird returning toward its nest must be followed, not pushed farther
+    -- away when the ring would require a route longer than the bounded step.
+    bird.x,bird.animation,bird.tags.attack,bird.frame=4,"atk_pre",true,0
+    px,pz=0,0; nearby={bird,nest}
+    exchange({id="tallbird-return-approach",verb="attack",args={target_id="2300"}})
+    C.advance(2.1); bird.x,bird.animation,bird.tags.attack=12,"idle",false
+    bird.replica.combat.GetTarget=function() return nil end
+    destination=dispatched[#dispatched].pos; px,pz=destination.x,destination.z; C.frame()
+    destination=dispatched[#dispatched].pos
+    assert(destination.x>px,"Bait fallback walked away from a returning distant bird")
+    px,pz=destination.x,destination.z; bird.x=px+4.6; C.advance(0.4); C.frame()
+    destination=dispatched[#dispatched].pos
+    assert(destination.x>px and destination.x<px+1.2,
+        "A returning bird just outside bait range fell into an inward approach deadzone")
+    stop("return-approach"); bird.replica.combat.GetTarget=nil
+    bird.x,bird.animation,bird.tags.attack=2,"idle",false
 
     px,pz=0,0
     local beef=enemy(2301,"beefalo")
@@ -1193,7 +1272,8 @@ do
     px,pz=0,0; C.frame()
     for _=1,6 do swing() end
     packet=pending("phase-beefalo"); e=packet.observation.local_control.encounter
-    assert(e.attempts<=7 and e.attempts>=6 and e.dodges==1 and e.phase=="bait")
+    assert(e.attempts<=7 and e.attempts>=6 and e.dodges==2 and e.phase=="bait",
+        "Beefalo opener dodge and recovery combo did not complete")
     stop("beefalo")
 
     px,pz=0,0; beef.animation,beef.tags.attack="idle_loop",false
@@ -1208,6 +1288,39 @@ do
         "Late beefalo approach still permits the unsafe sixth punish swing")
     stop("beefalo-late-window")
 
+    -- Native movement can stop just outside attack range. The arrival band
+    -- must issue ATTACK so the native controller finishes its final approach.
+    local old_range=player.replica.combat.GetAttackRangeWithWeapon
+    player.replica.combat.GetAttackRangeWithWeapon=function() return 2 end
+    px,pz=0,0; beef.x,beef.animation,beef.tags.attack=2.60565,"idle",false
+    nearby={beef}
+    exchange({id="beefalo-arrival-band",verb="attack",args={target_id="2301"}})
+    packet=pending("beefalo-arrival-band")
+    assert(dispatched[#dispatched].action==G.ACTIONS.ATTACK
+        and packet.observation.local_control.encounter.attempts==1,
+        "Beefalo stopped forever inside the native movement arrival tolerance")
+    player_tags.attack=true; C.advance(0.1); C.frame()
+    beef.animation,beef.tags.attack="atk_pre",true; C.frame()
+    player_tags.attack=false; C.advance(0.4); C.frame()
+    packet=pending("beefalo-arrival-band")
+    assert(packet.observation.local_control.encounter.attempts==1
+        and packet.observation.local_control.encounter.phase=="evade",
+        "Enemy commitment erased the one-hit opener's pending dodge")
+    stop("beefalo-arrival-band")
+    player.replica.combat.GetAttackRangeWithWeapon=old_range
+    beef.x,beef.animation,beef.tags.attack=2,"idle",false
+
+    nearby={beef}; px,pz=0,0
+    exchange({id="opening-deadline-escape",verb="attack",args={target_id="2301"}})
+    player_tags.attack=true; C.advance(0.1); C.frame()
+    C.advance(181); C.frame()
+    player_tags.attack=false; C.frame()
+    packet=pending("opening-deadline-escape")
+    assert(packet.observation.local_control.encounter.disengaging
+        and packet.observation.local_control.encounter.phase=="disengage",
+        "Finished opener overwrote a required escape with a normal combat dodge")
+    stop("opening-deadline-escape")
+
     local herd_member=enemy(2319,"beefalo")
     herd_member.replica.combat.GetTarget=function() return player end
     nearby={beef}; px,pz=0,0
@@ -1219,6 +1332,26 @@ do
     stop("herd")
 
     local spider,warrior=enemy(2302,"spider"),enemy(2303,"spider_warrior")
+
+    -- Close warrior melee gets a bounded dodge, then several ordinary swings
+    -- within the observed window instead of a hardcoded one-hit cycle.
+    warrior.x,warrior.animation,warrior.tags.attack,warrior.frame=3.4,"atk",true,0
+    nearby={warrior}; px,pz=0,0
+    exchange({id="warrior-melee-combo",verb="attack",args={target_id="2303"}})
+    destination=dispatched[#dispatched].pos
+    assert(math.sqrt((destination.x-warrior.x)^2+(destination.z-warrior.z)^2)<=4.1,
+        "Close warrior melee still adds an oversized fixed retreat")
+    px,pz=destination.x,destination.z
+    C.advance(0.9); warrior.animation,warrior.tags.attack="idle",false; C.frame()
+    px,pz=warrior.x-2,warrior.z; C.frame()
+    for _=1,4 do swing() end
+    packet=pending("warrior-melee-combo")
+    local combo_attempts=packet.observation.local_control.encounter.attempts
+    assert(combo_attempts>=4 and combo_attempts<=6,"Warrior recovery was limited to a single attack")
+    C.advance(1); C.frame(); packet=pending("warrior-melee-combo")
+    assert(packet.observation.local_control.encounter.attempts==combo_attempts,
+        "Warrior combo exceeded its observed recovery deadline")
+    stop("warrior-melee-combo"); warrior.x,warrior.animation,warrior.tags.attack=2,"idle",false
 
     -- The nearest ordinary spider is a useful immediate stunlock target.
     -- A distant stationary strike must not turn into endless group retreat.
