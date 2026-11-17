@@ -36,11 +36,19 @@ test('prearmed startup owns join and Wilson selection, then dispatches without a
   const frontend = { lifecycle: 'frontend' };
   const { bridge: b, exchange } = harness(frontend);
   const play = b.play.start({ until_day: 8 });
-  const join = exchange(frontend).command;
+  const joining = exchange(frontend);
+  const join = joining.command;
+  assert.equal(joining.control.intent, 'release');
+  assert.equal(joining.control.owner_id, null);
+  assert.equal(join.owner_id, null);
   assert.equal(join.verb, 'join');
   exchange(frontend, [{ id: join.id, status: 'succeeded', result: { connection_started: true } }]);
   exchange({ lifecycle: 'loading' }, [], 'joined');
-  const selection = exchange({ lifecycle: 'character_select' }, [], 'joined').command;
+  const selecting = exchange({ lifecycle: 'character_select' }, [], 'joined');
+  const selection = selecting.command;
+  assert.equal(selecting.control.intent, 'release');
+  assert.equal(selecting.control.owner_id, null);
+  assert.equal(selection.owner_id, null);
   assert.equal(selection.verb, 'select_character');
   const ready = observed();
   exchange({ ...ready, player: { ...ready.player, controls_enabled: false } }, [], 'joined');
@@ -49,6 +57,8 @@ test('prearmed startup owns join and Wilson selection, then dispatches without a
   assert.ok(b.play.status(play.id).child_task);
   const first = exchange(ready, [], 'joined').command;
   assert.equal(first.verb, 'harvest');
+  assert.equal(first.owner_id, play.id);
+  assert.equal(b.control().intent, 'run');
   assert.equal(b.play.status(play.id).startup_idle_ms, 250);
 });
 
@@ -76,7 +86,8 @@ test('owned startup tolerates native loading gaps but retains action and runtime
   exchange(observed(), [{ id: selection.id, status: 'succeeded' }], 'joined');
   exchange(observed(), [], 'joined');
   advance(6000);
-  assert.equal(b.play.status(play.id).outcome, 'disconnected');
+  assert.equal(b.play.status(play.id).status, 'running');
+  assert.equal(b.snapshot().autonomy.state, 'detached');
 
   const stalled = harness(frontend);
   const pending = stalled.bridge.play.start();
@@ -116,17 +127,41 @@ test('manual commands and task starts cannot race automatic play ownership', () 
   assert.equal(exchange(observed(), [{ id: stop.id, status: 'succeeded' }]).command, null);
 });
 
-test('telemetry loss disarms continuous play and reconnect only releases old controls', () => {
+test('telemetry loss pauses continuous planning while same-owner local defense reconciles', () => {
   const { bridge: b, exchange, advance } = harness();
   const play = b.play.start();
   exchange();
+  const work = exchange().command;
+  advance(95000);
+  assert.equal(b.play.status(play.id).status, 'running');
+  assert.equal(b.snapshot().autonomy.state, 'detached');
+  const frame = observed({ local_control: { owner_id: play.id,
+    encounter: { active: true, phase: 'counter', prefab: 'spider' }, suspended_command_id: work.id } });
+  const response = exchange(frame);
+  assert.equal(response.command.id, work.id);
+  assert.equal(response.control.owner_id, play.id);
+  assert.equal(response.control.intent, 'run');
+  assert.equal(b.play.status(play.id).status, 'running');
+  assert.equal(b.pendingStop, null);
+});
+
+test('physical takeover during a transport gap cancels play without overriding human input', () => {
+  const { bridge: b, exchange, advance } = harness();
+  const play = b.play.start();
   exchange();
-  advance(6000);
-  assert.equal(b.play.status(play.id).outcome, 'disconnected');
-  const stop = exchange().command;
-  assert.equal(stop.verb, 'stop');
-  assert.equal(exchange(observed(), [{ id: stop.id, status: 'succeeded' }]).command, null);
-  assert.equal(b.play.active, null);
+  const work = exchange().command;
+  const task = b.tasks.active;
+  advance(95000);
+  const response = exchange(observed({ local_control: { owner_id: null, revoked_owner_id: play.id, encounter: null } }));
+  assert.equal(b.play.status(play.id).status, 'cancelled');
+  assert.equal(b.tasks.status(task.id).status, 'cancelled');
+  assert.equal(b.action(work.id).status, 'cancelled');
+  assert.equal(response.command, null);
+  assert.equal(response.control.intent, 'release');
+  assert.equal(b.pendingStop, null);
+  assert.ok([...b.actions.values()].every(action => action.verb !== 'stop'));
+  const restarted = b.play.start();
+  assert.notEqual(restarted.id, play.id);
 });
 
 test('unexpected session replacement cannot adopt an armed or running play session', () => {
@@ -224,4 +259,26 @@ test('day eight alone does not complete missing equipment milestones', () => {
   exchange();
   assert.equal(b.play.status(play.id).status, 'running');
   assert.equal(b.play.status(play.id).milestones[0].status, 'running');
+});
+
+test('native failed revocation preserves death and controller fault outcomes instead of reporting manual cancellation', () => {
+  for (const death of [true, false]) {
+    const { bridge: b, exchange } = harness();
+    const play = b.play.start();
+    exchange();
+    const child = exchange().command;
+    const task = b.tasks.active;
+    const reason = death ? 'Player left the active world' : 'Local combat controller fault: missing replica';
+    const frame = observed({ lifecycle: death ? 'ghost' : 'in_game', local_control: { owner_id: null,
+      revoked_owner_id: play.id, revoked_status: 'failed', revoked_reason: reason, encounter: null } });
+    const response = exchange(frame, [{ id: child.id, status: 'failed', error: reason,
+      result: { outcome: 'fault', trace: [{ event: death ? 'death' : 'controller_fault' }] } }]);
+    assert.equal(b.play.status(play.id).status, 'failed');
+    assert.equal(b.play.status(play.id).outcome, death ? 'ghost' : 'native_fault');
+    assert.equal(b.tasks.status(task.id).failure_kind, death ? 'death' : 'fatal');
+    assert.equal(b.action(child.id).status, 'failed');
+    assert.equal(b.action(child.id).result.trace.length, 1);
+    assert.equal(response.command, null);
+    assert.equal(response.control.intent, 'release');
+  }
 });

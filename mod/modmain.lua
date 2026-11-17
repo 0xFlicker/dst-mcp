@@ -17,7 +17,15 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.4.2"
+local adapter_version = "0.5.5"
+local combat = nil
+local combat_update = nil
+local combat_loop = nil
+local combat_attached = false
+local resume_after_combat = nil
+modimport("scripts/dst_mcp/combat.lua")
+local new_combat = DST_MCP_Combat
+DST_MCP_Combat = nil
 local disconnected = false
 local on_network_disconnect = G.OnNetworkDisconnect
 G.OnNetworkDisconnect = function(...)
@@ -67,7 +75,7 @@ local hammer_products = {pighead = {"pigskin", "twigs"}, pighouse = {"pigskin", 
 -- Dens are visible landmarks for an explicitly chosen hunt, never automatic
 -- attack targets. They share the same client visibility/range filter as labs.
 local structure_names = {researchlab = true, researchlab2 = true, campfire = true, firepit = true, spiderden = true,
-    pighouse = true, pighead = true, pigking = true, resurrectionstone = true}
+    pighouse = true, pighead = true, pigking = true, resurrectionstone = true, tallbirdnest = true}
 -- Public species definitions are available to the client; never read a
 -- creature/item's authoritative edible, health, fuel, or AI components.
 local function food_values(prefab)
@@ -418,6 +426,7 @@ local function observe()
         structures = {}, threats = {}, mobs = {}, lights = {}, exploration_points = {},
         adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
+        local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
         available_characters = {"wilson"},
     }
@@ -425,10 +434,12 @@ local function observe()
     state.adapter.frame_timing = frame_timing
     state.adapter.position_timing = position_timing
     if active and active.verb == "attack" then
-        state.active_command.combat = {target_id = tostring(active.target_id), prefab = active.prefab,
-            phase = active.phase or "approach", attempts = active.attempts or 0,
-            observed_swings = active.observed_swings or 0, dodges = active.dodges or 0,
-            dodge_resumes = active.dodge_resumes or 0}
+        local encounter = combat and combat.encounter
+        state.active_command.combat = encounter and {target_id = tostring(encounter.target_id), prefab = encounter.prefab,
+            phase = encounter.phase, attempts = encounter.attempts, observed_swings = encounter.observed_swings,
+            dodges = encounter.dodges, dodge_resumes = encounter.dodge_resumes} or {
+            target_id = tostring(active.target_id), prefab = active.prefab, phase = active.phase or "approach",
+            attempts = active.attempts or 0, observed_swings = active.observed_swings or 0}
     end
     state.adapter.counters = {watchdog_ticks = watchdog_ticks, observations = observation_count}
     if state.lifecycle == "character_select" then
@@ -439,7 +450,7 @@ local function observe()
     local x, _, z = player.Transform:GetWorldPosition()
     state.player = {prefab = player.prefab, name = player:GetDisplayName(), x = x, z = z}
     local controller = player.components.playercontroller
-    state.player.busy = emergency_light ~= nil or controller and controller:IsBusy() or false
+    state.player.busy = emergency_light ~= nil or resume_after_combat ~= nil or controller and controller:IsBusy() or false
     state.player.restoring_light = emergency_light ~= nil
     state.player.controls_enabled = controller and controller:IsEnabled() or false
     state.player.moving = player:HasTag("moving")
@@ -807,133 +818,217 @@ local function combat_clearance(mobs, px, pz, x, z)
     return safe, minimum, ending, initial
 end
 
--- Local 100 ms supervision reacts to replicated attack tags, never a mob's
--- server stategraph/health/AI. Attempts are not reported as landed hits.
-local function kite_combat(job, target)
-    local player, controller = require_player()
-    local t = now()
-    local px, _, pz = player.Transform:GetWorldPosition()
-    local x, _, z = target.Transform:GetWorldPosition()
-    local hands = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
-    if not hands or not weapons[hands.prefab] then error("Combat weapon broke or was unequipped") end
-    local others, attackers, incoming = {}, {target}, target:HasTag("attack")
-    for _, mob in ipairs(G.TheSim:FindEntities(px, 0, pz, 12)) do
-        local combat = mob.replica and mob.replica.combat
-        local targeting = combat and combat.GetTarget and combat:GetTarget() == player
-        local hostile = mob:HasTag("hostile")
-        if hostile and (mob.prefab == "crawlinghorror" or mob.prefab == "terrorbeak") then
-            hostile = mob:HostileToPlayerTest(player)
-        end
-        if mob ~= target and visible(mob, 12) and not mob:HasTag("isdead")
-            and (defensive_species[mob.prefab] or hazard_species[mob.prefab] or hostile or targeting) then
-            attackers[#attackers + 1] = mob
-            if visible(mob, 7) then
-                others[#others + 1] = mob
-                incoming = incoming or mob:HasTag("attack")
-            end
-        end
+local function sync_combat_loop()
+    if not combat_loop or not combat then return end
+    local needed = combat.owner_id ~= nil or combat.encounter ~= nil
+    if needed and not combat_attached then
+        combat_loop:AddOnUpdateFn(combat_update)
+        combat_attached = true
+    elseif not needed and combat_attached then
+        combat_loop:RemoveOnUpdateFn(combat_update)
+        combat_attached = false
     end
-    if player:HasTag("attack") then
-        if job.phase == "swing" and not job.swing_seen then
-            job.swing_seen = true
-            job.observed_swings = (job.observed_swings or 0) + 1
-        end
-        return -- Finish the ordinary swing; animation cancellation is not implemented.
+end
+
+local function combat_result(e, outcome)
+    local confirmed_kills = {}
+    for _,opponent in pairs(e.opponents) do
+        if opponent.dead then confirmed_kills[#confirmed_kills + 1] = {target_id = tostring(opponent.id), prefab = opponent.prefab} end
     end
-    if controller:IsBusy() or player:HasTag("busy") then return end
-    if job.phase == "swing" then
-        if not job.swing_seen then
-            if t - job.swing_started > 2 then error("Native attack never became observable; hit unconfirmed") end
+    return {confirmed_kills = confirmed_kills,target_id = tostring(e.job and e.job.target_id or e.target_id), prefab = e.job and e.job.prefab or e.prefab,
+        outcome = outcome, killed = outcome == "killed", attempts = e.attempts, observed_swings = e.observed_swings,
+        dodges = e.dodges, dodge_resumes = e.dodge_resumes, phase = e.phase,
+        health_before = e.health_before, health_after = e.health, trace = combat.trace}
+end
+
+local function resume_suspended(e)
+    if not active then return end
+    active.deadline = active.deadline + now() - e.suspended_at
+    active.movement_progress = nil
+    local player = G.ThePlayer
+    if active.verb == "move_to" then
+        perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(active.x, 0, active.z)), nil, active.x, active.z)
+    elseif active.verb == "work" or active.verb == "harvest" then
+        local target = G.Ents[active.target_id]
+        if not target or not target:IsValid() or not visible(target) then error("Suspended resource changed; replan after defense") end
+        if active.verb == "work" then
+            local hands = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+            if not hands or hands.GUID ~= active.tool_id then error("Suspended work tool changed; replan after defense") end
+        end
+        local action, right = action_for(target, active.kind)
+        if not action then error("Suspended resource action is no longer available; replan after defense") end
+        local x, _, z = target.Transform:GetWorldPosition()
+        perform(action, target, x, z, active.kind == "HAMMER" or right, active.verb == "work")
+    end
+end
+
+combat = new_combat({
+    now = now, lifecycle = lifecycle, visible = visible, stop = stop_player, sync = sync_combat_loop,
+    active_id = function() return active and active.id end,
+    nearby = function()
+        local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
+        return G.TheSim:FindEntities(x, 0, z, 35)
+    end,
+    paused = function()
+        local current = screen()
+        local controller = G.ThePlayer.components.playercontroller
+        return current and current.name ~= "HUD" or not controller:IsEnabled()
+    end,
+    extend = function(seconds)
+        -- Encounter resumption accounts for its whole suspended interval. Do
+        -- not count a map pause twice against the interrupted job's deadline.
+        if combat.encounter then return end
+        if resume_after_combat then
+            resume_after_combat.deadline = resume_after_combat.deadline + seconds
             return
         end
-        if t < job.next_attempt then return end
-        job.phase = "approach"
-    end
-    -- Share this tick's rendered-light snapshot across candidate routes.
-    local world = world_state()
-    local lights = world and world.phase == "night" and stationary_lights() or {}
-    local limit = job.prefab == "tallbird" and 2 or job.prefab == "beefalo" and 6
-        or (job.prefab ~= "spider" or #others > 0) and 1 or nil
-    if job.phase == "dodge" then
-        if (px - job.dodge_x)^2 + (pz - job.dodge_z)^2 > 0.8^2 then
-            if not combat_ground(px, pz, job.dodge_x, job.dodge_z, lights) then error("Dodge route lost its observed ground or light") end
-            local _, clearance = combat_clearance(attackers, px, pz, job.dodge_x, job.dodge_z)
-            if clearance < job.dodge_clearance - 0.5 then
-                job.phase, job.force_dodge = "approach", true
+        if active then
+            active.deadline = active.deadline + seconds
+            if active.verb == "move_to" or active.verb == "work" or active.verb == "harvest" then
+                resume_after_combat = {encounter = {suspended_at = now()}, deadline = now() + 4, next_try = now()}
+            end
+        end
+    end,
+    lights = function() local world = world_state(); return world and world.phase == "night" and stationary_lights() or {} end,
+    supported = function(prefab) return combat_species[prefab] and prefab ~= "butterfly" end,
+    ground = function(px,pz,x,z,lights,escaping)
+        if escaping then
+            local item = inventory().equipped.hands
+            if item and item.prefab == "torch" and (item.percent or 0) > 0 then
+                -- A lit carried torch moves with the survivor. Terrain checks
+                -- still use the observed map; stationary-light coverage does not.
+                local map,player = G.TheWorld and G.TheWorld.Map,G.ThePlayer
+                if not map or not player.CanSeePointOnMiniMap then return false end
+                local steps=math.max(1,math.ceil(math.sqrt((x-px)^2+(z-pz)^2)))
+                for i=1,steps do
+                    local tx,tz=px+(x-px)*i/steps,pz+(z-pz)*i/steps
+                    if not player:CanSeePointOnMiniMap(tx,0,tz) or not map:IsPassableAtPoint(tx,0,tz) then return false end
+                end
+                return true
+            end
+        end
+        return combat_ground(px,pz,x,z,lights)
+    end,
+    safety = function()
+        local player = G.ThePlayer
+        if player.IsInLight and not player:IsInLight() then return "darkness" end
+        local health=player.replica.health
+        if health.IsTakingFireDamage and health:IsTakingFireDamage() then return "fire damage" end
+    end,
+    light = function()
+        local world=world_state()
+        if not world or world.phase~="night" then return end
+        local data=inventory()
+        if data.equipped.hands and data.equipped.hands.prefab=="torch" and (data.equipped.hands.percent or 0)>0 then return end
+        local best
+        for _,item in ipairs(data.items) do
+            if item.prefab=="torch" and (item.percent or 0)>0 and (not best or item.percent>best.percent) then best=item end
+        end
+        if not best then error("Dark encounter has no usable owned torch; retain control and seek lit terrain") end
+        native_item_action(G.Ents[tonumber(best.item_id)],"EQUIP")
+    end,
+    clearance = combat_clearance,
+    move = function(x,z)
+        perform(G.BufferedAction(G.ThePlayer,nil,G.ACTIONS.WALKTO,nil,G.Vector3(x,0,z)),nil,x,z)
+    end,
+    attack = function(target)
+        local action = action_for(target,"ATTACK")
+        if not action then error("Native ATTACK temporarily unavailable") end
+        local x,_,z = target.Transform:GetWorldPosition()
+        perform(action,target,x,z)
+    end,
+    weapon = function()
+        local item = G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        return item and weapons[item.prefab]
+    end,
+    equip_weapon = function()
+        for _,item in ipairs(inventory().items) do
+            if weapons[item.prefab] then native_item_action(G.Ents[tonumber(item.item_id)],"EQUIP"); return end
+        end
+        error("No owned combat weapon remains; disengaging")
+    end,
+    cancel = function(reason,status,e)
+        resume_after_combat = nil
+        if active then finish(active.id,status,e and combat_result(e,status == "cancelled" and "cancelled" or "fault") or nil,reason) end
+    end,
+    complete = function(e,outcome,released)
+        if e.disengaging then prepare_emergency_light() end
+        if e.job then
+            finish(e.job.id,"succeeded",combat_result(e,outcome))
+        elseif active then
+            if released then finish(active.id,"cancelled",nil,"Owner released after local defense")
             else
-                if t > job.dodge_deadline then error("Native dodge did not reach its observed destination") end
-                -- SGwilson's hit state stops locomotion and clears the
-                -- buffered WALKTO. Once the ordinary hit/busy state ends,
-                -- resume a stopped dodge instead of waiting for an erased
-                -- action. Never interrupt a swing, resend while moving, or
-                -- extend the original deadline indefinitely.
-                if not player:HasTag("moving") and t >= job.dodge_retry_at and job.dodge_retries < 2 then
-                    perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(job.dodge_x, 0, job.dodge_z)), nil, job.dodge_x, job.dodge_z)
-                    job.dodge_retries = job.dodge_retries + 1
-                    job.dodge_resumes = (job.dodge_resumes or 0) + 1
-                    job.dodge_retry_at = t + 0.5
-                end
-                return
-            end
-        else
-            job.phase, job.wait_until = "recover", t + 0.25
-        end
-    end
-    if job.phase == "recover" then
-        if incoming or t < job.wait_until then return end
-        job.cycle_attempts, job.phase = 0, "approach"
-    end
-    if incoming or job.force_dodge or limit and (job.cycle_attempts or 0) >= limit then
-        local dx, dz = px - x, pz - z
-        local length = math.sqrt(dx * dx + dz * dz)
-        if length < 0.1 then dx, dz, length = 1, 0, 1 end
-        dx, dz = dx / length, dz / length
-        local best, escape
-        for _, distance in ipairs({job.prefab == "beefalo" and 4 or 3, 6}) do
-            for i = 0, 15 do
-                local angle = i * math.pi / 8
-                local wx = px + (dx * math.cos(angle) - dz * math.sin(angle)) * distance
-                local wz = pz + (dx * math.sin(angle) + dz * math.cos(angle)) * distance
-                if (wx - x)^2 + (wz - z)^2 > (px - x)^2 + (pz - z)^2 and combat_ground(px, pz, wx, wz, lights) then
-                    local safe, gap, ending, initial = combat_clearance(attackers, px, pz, wx, wz)
-                    if ending > initial + 0.1 then
-                        local candidate = {x = wx, z = wz, gap = gap, score = gap * 4 + math.min(4, ending) - distance * 0.2}
-                        if safe and (not best or candidate.score > best.score) then best = candidate end
-                        if not escape or candidate.score > escape.score then escape = candidate end
-                    end
-                end
+                resume_after_combat = {encounter = e, deadline = now() + 4, next_try = now()}
             end
         end
-        -- If already surrounded, choose the witnessed gap with greatest
-        -- clearance rather than refusing every route because origin is close.
-        best = best or escape
-        if best then
-            perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(best.x, 0, best.z)), nil, best.x, best.z)
-            job.phase, job.dodge_x, job.dodge_z, job.dodge_deadline = "dodge", best.x, best.z, t + 3
-            job.dodge_clearance, job.force_dodge = best.gap, nil
-            job.dodge_retries, job.dodge_retry_at = 0, t + 0.5
-            job.dodges = (job.dodges or 0) + 1
-            return
+    end,
+})
+combat_update = function()
+    local ok, reason = pcall(function()
+        combat:update()
+        local pending = resume_after_combat
+        if not pending or combat.encounter or combat.paused then return end
+        if not active then resume_after_combat = nil; return end
+        local player, t = G.ThePlayer, now()
+        if t >= pending.deadline then error("Suspended work could not restore its original tool") end
+        if player.components.playercontroller:IsBusy() or player:HasTag("busy") or t < pending.next_try then return end
+        pending.next_try = t + 0.4
+        if active.verb == "work" then
+            local hands = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+            if not hands or hands.GUID ~= active.tool_id then
+                local tool = owned_item(tostring(active.tool_id))
+                native_item_action(tool,"EQUIP")
+                return -- The equipped replica, not this request, permits work.
+            end
         end
-        error("No revealed passable dodge route within current light")
+        resume_suspended(pending.encounter)
+        resume_after_combat = nil
+    end)
+    if not ok and resume_after_combat then
+        resume_after_combat = nil
+        stop_player()
+        if active then finish(active.id,"cancelled",{reason="resume_invalidated",replan=true},tostring(reason)) end
+    elseif not ok then
+        report_error("Local combat controller fault: " .. tostring(reason))
+        combat:cancel("Local combat controller fault: " .. tostring(reason),"failed")
     end
-    local combat = player.replica.combat
-    local range = math.max(0.6, combat:GetAttackRangeWithWeapon() + target:GetPhysicsRadius(0) - 0.5)
-    if (x - px)^2 + (z - pz)^2 > range * range then
-        if not combat_ground(px, pz, x, z, lights) then error("Combat approach has no revealed passable lit route") end
-        if t >= (job.walk_retry or 0) then
-            perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(x, 0, z)), nil, x, z)
-            job.walk_retry = t + 0.5
+end
+
+-- Physical input is intercepted before the native frontend/controller receives
+-- it, so an inventory click cannot be undone by the next autonomous update.
+local function install_manual_takeover()
+    local input = G.TheInput
+    if not input then return end
+    local on_control, on_mouse, on_key = input.OnControl, input.OnMouseButton, input.OnRawKey
+    local function inspecting_map()
+        local current=screen()
+        return current and current.name=="MapScreen"
+    end
+    local controls = {"CONTROL_MOVE_UP","CONTROL_MOVE_DOWN","CONTROL_MOVE_LEFT","CONTROL_MOVE_RIGHT",
+        "CONTROL_ATTACK","CONTROL_ACTION","CONTROL_PRIMARY","CONTROL_SECONDARY","CONTROL_CONTROLLER_ATTACK",
+        "CONTROL_CONTROLLER_ACTION","CONTROL_CONTROLLER_ALTACTION","CONTROL_CONTROLLER_USE_ITEM_ON_SELF",
+        "CONTROL_CONTROLLER_USE_ITEM_ON_SCENE","CONTROL_CONTROLLER_DROP","CONTROL_DROP"}
+    input.OnControl = function(this,control,down,...)
+        if down and not inspecting_map() and (combat.owner_id or combat.encounter) then
+            for _,name in ipairs(controls) do
+                if G[name] and control == G[name] then combat:cancel("Manual gameplay input took control"); break end
+            end
         end
-        return
+        return on_control(this,control,down,...)
     end
-    if t < (job.next_attempt or 0) or combat:InCooldown() then return end
-    local action = action_for(target, "ATTACK")
-    if not action then error("Native ATTACK action unavailable for the observed target") end
-    perform(action, target, x, z)
-    job.phase, job.swing_started, job.swing_seen = "swing", t, false
-    job.attempts, job.cycle_attempts = (job.attempts or 0) + 1, (job.cycle_attempts or 0) + 1
-    job.next_attempt = t + math.max(0.4, combat:MinAttackPeriod())
+    input.OnMouseButton = function(this,button,down,...)
+        if down and not inspecting_map() and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
+            and (combat.owner_id or combat.encounter) then combat:cancel("Manual mouse input took control") end
+        return on_mouse(this,button,down,...)
+    end
+    input.OnRawKey = function(this,key,down,...)
+        if down and not inspecting_map() and (combat.owner_id or combat.encounter) then
+            for _,name in ipairs({"KEY_1","KEY_2","KEY_3","KEY_4","KEY_5","KEY_6","KEY_7","KEY_8","KEY_9","KEY_0"}) do
+                if G[name] and key == G[name] then combat:cancel("Manual inventory input took control"); break end
+            end
+        end
+        return on_key(this,key,down,...)
+    end
 end
 
 local function check_movement_progress(job, approaching)
@@ -957,6 +1052,7 @@ local function check_movement_progress(job, approaching)
 end
 
 local function update_action()
+    if combat.encounter or combat.paused or resume_after_combat then return end
     if not active then return end
     local job = active
     if job.verb == "select_character" then
@@ -1186,8 +1282,6 @@ local function update_action()
                 -- CHOP/MINE/DIG/HAMMER chain in DST's native stategraph while the
                 -- selected mouse control remains held. Do not inject more
                 -- clicks or use the HTTP heartbeat as a swing timer.
-            elseif valid then
-                kite_combat(job, target)
             end
         end
     end
@@ -1203,13 +1297,20 @@ local function execute(command)
     seen[command.id] = true
     local args = command.args or {}
     if command.verb == "stop" then
-        if active then finish(active.id, "cancelled", nil, "Stopped by agent") end
-        stop_player()
+        if command.owner_id and command.owner_id ~= json.null and command.owner_id == combat.revoked_owner_id then
+            finish(command.id, "cancelled", {stopped = false}, "Automatic stop belongs to a revoked owner")
+            return
+        end
+        combat:cancel("Stopped by agent", "cancelled", false)
         emergency_light = nil
         finish(command.id, "succeeded", {stopped = true})
         return
     end
-    if active or pending_join then error("Another command is active") end
+    if combat.encounter or active or pending_join then error("Another command is active") end
+    if command.verb ~= "join" and command.verb ~= "select_character" and not combat:allows(command.owner_id) then
+        finish(command.id, "cancelled", nil, "Gameplay command requires the current unrevoked local owner")
+        return
+    end
     if emergency_light then error("Emergency light restoration is still in progress") end
     if command.verb == "join" then
         if lifecycle() ~= "frontend" then error("Join requires the authenticated frontend") end
@@ -1244,7 +1345,7 @@ local function execute(command)
         if not action then error("Target cannot currently be harvested or picked up") end
         local product = products[target.prefab]
         local before = inventory().counts[product] or 0
-        local job = {id = command.id, verb = command.verb, product = product, before = before, deadline = now() + 30}
+        local job = {id = command.id, verb = command.verb, target_id = target.GUID, product = product, before = before, deadline = now() + 30}
         if target.prefab == "berrybush_juicy" then
             job.ground_drop, job.target_id, job.x, job.z = true, target.GUID, x, z
             job.loot_before = visible_loot(x, z, {product})
@@ -1373,7 +1474,7 @@ local function execute(command)
         local job = {id = command.id, verb = command.verb, target_id = target.GUID, prefab = target.prefab,
             kind = kind, products = yields, x = x, z = z, loot_before = visible_loot(x, z, yields),
             health_before = health and health:GetCurrent(), next_attempt = now(),
-            deadline = now() + (command.verb == "attack" and 90 or 40)}
+            deadline = now() + (command.verb == "attack" and 180 or 40)}
         if command.verb == "work" then
             local tool = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
             job.tool_id = tool and tool.GUID
@@ -1393,7 +1494,8 @@ local function execute(command)
         if command.verb == "attack" and target.prefab == "butterfly" then
             hunt_butterfly(job, target, action)
         elseif command.verb == "attack" then
-            kite_combat(job, target)
+            combat:begin(job, target)
+            combat_update()
         else
             -- HAMMER's native repeat checks SECONDARY, including when a mod's
             -- picker exposes the action in its primary list.
@@ -1444,6 +1546,7 @@ local function exchange()
         if not ok or type(response) ~= "table" then report_error("Bridge returned invalid JSON"); return end
         if response.ack_seq ~= sent_seq then report_error("Bridge response did not acknowledge this observation"); return end
         last_ack = now()
+        combat:control(response.control)
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
             local joining = pending_join
@@ -1461,8 +1564,10 @@ local function exchange()
             local executed, message = pcall(execute, response.command)
             if not executed then
                 report_error(message)
-                stop_player()
-                if active and active.id ~= response.command.id then finish(active.id, "failed", nil, tostring(message)) end
+                if not combat.encounter then
+                    stop_player()
+                    if active and active.id ~= response.command.id then finish(active.id, "failed", nil, tostring(message)) end
+                end
                 finish(response.command.id or "invalid", "failed", nil, tostring(message))
             end
         end
@@ -1479,7 +1584,7 @@ local function exchange()
         if generation == request_generation then performance = sample end
         if not processed then
             report_error("Bridge response handling failed: " .. tostring(message))
-            if active then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
+            if active and not combat.encounter then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
         end
     end, "POST", payload)
     -- A long response with a short submit time means QueryServer returned
@@ -1490,6 +1595,10 @@ end
 AddGamePostInit(function()
     if task or G.TheNet:IsDedicated() then return end
     print("[DST MCP] Starting client bridge " .. session)
+    if not G.TheGlobalInstance.components.updatelooper then G.TheGlobalInstance:AddComponent("updatelooper") end
+    combat_loop = G.TheGlobalInstance.components.updatelooper
+    install_manual_takeover()
+    sync_combat_loop()
     G.TheGlobalInstance:DoStaticPeriodicTask(0.001, function()
         local current = G.walltime()
         if last_frame_time then
@@ -1544,7 +1653,7 @@ AddGamePostInit(function()
         local ok, message = pcall(exchange)
         if not ok then
             report_error(message)
-            if active then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
+            if active and not combat.encounter then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
         end
     end, 0.25)
 end)

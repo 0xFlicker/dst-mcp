@@ -62,7 +62,7 @@ function milestoneMet(goal, observation, navigation) {
 }
 
 // A play session owns startup and a sequence of ordinary survival tasks. It
-// never revives a native command across reconnects or continues after takeover.
+// reconciles same-session local defense after transport gaps, never after takeover.
 export class PlaySessions {
   constructor(bridge) {
     this.bridge = bridge;
@@ -85,6 +85,7 @@ export class PlaySessions {
     const state = b.snapshot();
     if (!state.connected) throw new Error('Open the authenticated DST client before arming play.');
     if (!['frontend', 'character_select', 'in_game'].includes(state.lifecycle)) throw new Error('Arm play from the authenticated menu, character selection, or a living world.');
+    if (b.foreignOwner() || b.localSuspended()) throw new Error('The client still owns an encounter; wait for clearance or use dst_stop.');
     if (this.active || b.tasks.active || b.active || b.pendingStop) throw new Error('Another play session, task, action, or stop is active. Use dst_stop before taking over.');
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     const job = { id: randomUUID(), status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
@@ -138,7 +139,7 @@ export class PlaySessions {
       && ['join', 'select_character'].includes(startup?.verb)
       && !terminal.has(startup.status) && b.clock() <= startup.deadline;
     if (job.phase === 'starting' && b.clock() > job.startupDeadline) this.fail('Startup did not reach usable gameplay within 90 seconds.', 'startup_failed');
-    else if (b.clock() - b.lastSeen >= 5000 && !loading) this.fail('Client telemetry lost; play disarmed and will not resume on reconnect.', 'disconnected');
+    else if (b.clock() - b.lastSeen >= 5000 && !loading && !b.detached()) this.fail('Client telemetry lost; play disarmed and will not resume on reconnect.', 'disconnected');
   }
 
   sessionChanged(nextSession, lifecycle) {

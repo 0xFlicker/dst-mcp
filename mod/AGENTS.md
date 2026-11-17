@@ -9,7 +9,10 @@ These instructions supplement the repository's root `AGENTS.md`.
   and local survival behavior toward the stated gameplay goals. Add narrow
   typed verbs and verify their real outcomes; routine implementation within
   that scope does not require another approval.
-- Use normal gameplay actions. Do not teleport, set player positions, spawn resources, grant inventory, or bypass character ownership to satisfy an acceptance test.
+- The client actor uses normal gameplay actions and client-visible state. The
+  operator permits scripted equipment/mob setup and checkpoint resets in the
+  separate combat trial harness. Do not expose server setup/evaluator state to
+  the actor or bypass character ownership. Combat decisions remain client-side.
 - Keep **Lag Compensation OFF** for the authorized Mac tests; checking and
   setting it OFF through the normal UI is authorized. Do not enable prediction
   as a movement fix or change unrelated client mods/settings without a reason

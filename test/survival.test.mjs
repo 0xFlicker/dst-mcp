@@ -1058,7 +1058,7 @@ test('seven-health recovery preserves useful activity and can clear a threatenin
   state.world = { day: 1, phase: 'day', time_to_night: 300 };
   state.threats = [{ target_id: 'spider', prefab: 'spider', x: 4, z: 0, distance: 4, attackable: true }];
   assert.deepEqual(planSurvival(state, goal).command, { verb: 'attack', args: { target_id: 'spider' } });
-  assert.equal(survivalInterrupt(state, { recovery: true }).kind, 'combat');
+  assert.equal(survivalInterrupt(state, { recovery: true }), null, 'Native defense handles ordinary targeting mobs without a Node cancel.');
   state.threats = [];
   state.targets = [{ target_id: 'spider', prefab: 'spider', action: 'ATTACK', attackable: true, x: 4, z: 0, distance: 4 }];
   state.exploration_points = [{ x: 12, z: 0 }];
@@ -1959,34 +1959,36 @@ test('ordinary spider group engagement does not recursively switch between block
   assert.equal(survivalInterrupt(state, { combatTarget: plan.combat_target }), null);
 });
 
-test('a previously absent failed opponent gets only a bounded retry when freshly observed attacking', () => {
+test('failed attack evidence never blacklists opponents or authorizes unrelated hunts', () => {
   const state = observation();
   addItem(state, 'axe', { location: 'equipped', equipped: 'hands' });
-  const action = { verb: 'attack', args: { target_id: 'spider' }, status: 'failed', error: 'Target left observed area' };
+  const action = { verb: 'attack', args: { target_id: 'spider' }, status: 'failed', error: 'Safely disengaged.' };
   let memory = recordSurvivalResult(createSurvivalMemory(state, gather), action, state);
-  assert.deepEqual(memory.failed_targets, ['spider']);
+  assert.deepEqual(memory.failed_targets, []);
   const unrelated = { target_id: 'different', prefab: 'tallbird', attackable: true, x: 20, z: 0, distance: 20 };
   state.targets = [unrelated];
   state.exploration_points = [{ x: -12, z: 0 }];
-  assert.notEqual(planSurvival(state, gather, memory).command?.verb, 'attack', 'An old failure never authorizes attacking a different animal.');
+  assert.notEqual(planSurvival(state, gather, memory).command?.verb, 'attack');
   state.threats = [{ target_id: 'spider', prefab: 'spider', attackable: true, targeting_player: true, x: 2, z: 0, distance: 2 }];
-  const retry = planSurvival(state, gather, memory);
-  assert.deepEqual(retry.command, { verb: 'attack', args: { target_id: 'spider' } });
-  memory = recordSurvivalResult(memory, action, state);
-  assert.equal(planSurvival(state, gather, memory).command.verb, 'move_to', 'The second failure escapes rather than issuing a third attack.');
+  for (let i = 0; i < 3; i++) {
+    memory = recordSurvivalResult(memory, action, state);
+    assert.deepEqual(memory.failed_targets, []);
+    assert.deepEqual(planSurvival(state, gather, memory).command, { verb: 'attack', args: { target_id: 'spider' } });
+  }
+  memory = recordSurvivalResult(memory, { verb: 'work', args: { target_id: 'rock' }, status: 'failed', error: 'Unreachable.' }, state);
+  assert.deepEqual(memory.failed_targets, ['rock'], 'Failed resource targets retain ordinary avoidance behavior.');
 });
 
-test('combat escape cannot declare clearance when another observed threat replaced the original target', () => {
+test('retreat cannot declare clearance while a current threat remains nearby', () => {
   const state = observation();
   state.threats = [{ target_id: 'new-bird', prefab: 'tallbird', attackable: true, targeting_player: true, x: 2, z: 0, distance: 2 }];
   state.exploration_points = [{ x: -12, z: 0 }];
-  const memory = { ...createSurvivalMemory(state), combat_recovery: { target_id: 'old-bird', error: 'Dodge failed' } };
-  const plan = planSurvival(state, { type: 'retreat' }, memory);
+  const plan = planSurvival(state, { type: 'retreat' });
   assert.deepEqual(plan.command, { verb: 'move_to', args: { x: -12, z: 0 } });
-  assert.equal(plan.emergency_escape, true);
+  assert.equal(plan.status, 'running');
 });
 
-test('an engaged prey retry takes priority over idle emergency shelter and a second failure escapes with partial light', () => {
+test('active prey defense uses observed workspace light and keeps no Node retry escape state', () => {
   const state = emergencyCampfireState();
   const axe = addItem(state, 'axe', { location: 'equipped', equipped: 'hands' });
   state.inventory.equipped.hands = axe;
@@ -1996,21 +1998,15 @@ test('an engaged prey retry takes priority over idle emergency shelter and a sec
   state.exploration_points = [{ x: -12, z: 0 }];
   state.lights = [{ target_id: 'fire', prefab: 'campfire', x: 0, z: 0, radius: 5 }];
   const goal = { type: 'hunt', product: 'meat', count: 2 };
-  const failed = { verb: 'attack', args: { target_id: 'bird' }, status: 'failed', error: 'Dodge failed' };
-  let memory = recordSurvivalResult(createSurvivalMemory(state, goal), failed, state);
-  const retry = planSurvival(state, goal, memory);
-  assert.deepEqual(retry.command, { verb: 'attack', args: { target_id: 'bird' } });
-  assert.deepEqual(retry.workspace, { x: 2, z: 0 });
-  memory = recordSurvivalResult(memory, failed, state);
-  const equip = planSurvival(state, goal, memory);
-  const partial = state.inventory.items.find(item => item.prefab === 'torch' && item.percent === 0.2);
-  assert.deepEqual(equip.command, { verb: 'equip', args: { item_id: partial.item_id } });
-  state.inventory.equipped.hands = partial;
-  partial.percent = 0.08;
-  const escape = planSurvival(state, { type: 'retreat' }, memory);
-  assert.deepEqual(escape.command, { verb: 'move_to', args: { x: -12, z: 0 } });
-  assert.equal(survivalInterrupt(state, { retreat: true, emergencyEscape: true, destination: escape.command.args }), null,
-    'Positive partial fuel can finish the observed escape without an equip interruption loop.');
+  const failed = { verb: 'attack', args: { target_id: 'bird' }, status: 'failed', error: 'Safe disengagement complete.' };
+  let memory = createSurvivalMemory(state, goal);
+  for (let i = 0; i < 3; i++) {
+    memory = recordSurvivalResult(memory, failed, state);
+    const plan = planSurvival(state, goal, memory);
+    assert.deepEqual(plan.command, { verb: 'attack', args: { target_id: 'bird' } });
+    assert.deepEqual(plan.workspace, { x: 2, z: 0 });
+    assert.equal(memory.combat_recovery, undefined);
+  }
 });
 
 test('neutral pigs remain unrelated to gathering and current combat takes priority over daylight torch cleanup', () => {

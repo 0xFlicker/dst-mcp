@@ -1,0 +1,555 @@
+-- Client-visible encounter controller. No mob components, stategraphs, or health
+-- are read here. Native actions still go through the ordinary server validation.
+local G = GLOBAL
+local math, table, pairs, ipairs = G.math, G.table, G.pairs, G.ipairs
+local pcall, tostring = G.pcall, G.tostring
+
+DST_MCP_Combat = function(api)
+    local self = {owner_id = nil, bridge_id = nil, revoked_owner_id = nil, orphaned = false,
+        encounter = nil, trace = {}, trace_seq = 0, paused = false}
+    local animations = {"atk_pre", "atk", "warrior_atk", "taunt", "hit", "death", "idle", "idle_loop", "walk_loop", "run_loop"}
+    local profiles = {
+        tallbird = {hits = 2, dodge = 3.2, punish = 1.2, strike = 0.4, period = 2,
+            swing_budget = 1.0, bait_range = 4.2, safe_range = 3.8},
+        beefalo = {hits = 6, dodge = 4, punish = 3.5, strike = 0.5, period = 4,
+            swing_budget = 0.65, bait_range = 4.2, safe_range = 3.8},
+        spider = {hits = 1, dodge = 3, punish = 0.8, strike = 25/30, period = 3, swing_budget = 0.65},
+        spider_warrior = {hits = 1, dodge = 4.5, punish = 0.7, strike = 25/30, lunge_strike = 19/30,
+            period = 4, swing_budget = 0.65},
+    }
+    local default_profile = {hits = 1, dodge = 3.5, punish = 0.8}
+    local function distance(x, z, xx, zz) return math.sqrt((x - xx)^2 + (z - zz)^2) end
+    local function cue(entity)
+        local name, anim = nil, entity.AnimState
+        if anim then
+            for _, candidate in ipairs(animations) do
+                if anim:IsCurrentAnimation(candidate) then name = candidate; break end
+            end
+        end
+        return name, anim and anim:GetCurrentAnimationFrame() or nil
+    end
+    local function event(kind, values)
+        self.trace_seq = self.trace_seq + 1
+        local row = values or {}
+        row.seq, row.at, row.event = self.trace_seq, api.now(), kind
+        self.trace[#self.trace + 1] = row
+        if #self.trace > 96 then table.remove(self.trace, 1) end
+    end
+    local function phase(e, name, reason)
+        if e.phase ~= name then
+            event("phase", {from = e.phase, phase = name, reason = reason, target_id = tostring(e.target_id)})
+            e.phase, e.phase_at = name, api.now()
+        end
+    end
+    local function remember(e, mob)
+        local id = mob.GUID
+        local record = e.opponents[id]
+        if not record then record = {id = id, prefab = mob.prefab}; e.opponents[id] = record end
+        record.entity = mob
+        record.x, _, record.z = mob.Transform:GetWorldPosition()
+        record.last_seen = api.now()
+        if mob:HasTag("isdead") and not record.dead then
+            record.dead = true
+            event("death_observed", {target_id = tostring(id), prefab = mob.prefab})
+        end
+        return record
+    end
+    local function targeting(mob, player)
+        local replica = mob.replica and mob.replica.combat
+        return replica and replica.GetTarget and replica:GetTarget() == player
+    end
+    local function threat(mob, player)
+        if mob == player or not api.visible(mob) or mob:HasTag("isdead") then return false end
+        if targeting(mob, player) then return true end
+        -- Proximity alone does not start an unsolicited fight. An observed
+        -- committed hostile strike close to Wilson is enough to defend.
+        return mob:HasTag("hostile") and mob:HasTag("attack") and player:GetDistanceSqToInst(mob) < 7^2
+    end
+    local function begin(target, job)
+        local player = G.ThePlayer
+        local x, _, z = player.Transform:GetWorldPosition()
+        local e = {id = (job and job.id or "defense") .. ":" .. tostring(self.trace_seq + 1),
+            job = job, target_id = target.GUID, prefab = target.prefab, phase = "approach", phase_at = api.now(),
+            opponents = {}, attempts = 0, observed_swings = 0, dodges = 0, dodge_resumes = 0,
+            health_before = player.replica.health:GetCurrent(), health = player.replica.health:GetCurrent(),
+            started_at = api.now(), deadline = job and job.deadline or api.now() + 120,
+            origin_x = x, origin_z = z, cycle_swings = 0, opening = true}
+        self.encounter = e
+        e.disengaging = not api.supported(target.prefab)
+        local first=remember(e, target)
+        if target.prefab=="tallbird" then
+            e.anchor_x,e.anchor_z,e.anchor_source=first.x,first.z,"observed_encounter_start"
+        end
+        e.suspended_at = api.now()
+        api.stop()
+        event("encounter_start", {id = e.id, target_id = tostring(target.GUID), prefab = target.prefab, defensive = job == nil})
+        api.sync()
+        return e
+    end
+    function self:begin(job, target) return begin(target, job) end
+    function self:allows(owner)
+        return owner ~= nil and owner == self.owner_id and owner ~= self.revoked_owner_id and not self.orphaned
+    end
+    function self:cancel(reason, status, revoke)
+        local e = self.encounter
+        if revoke ~= false then
+            self.revoked_owner_id = self.owner_id or self.revoked_owner_id
+            self.revoked_status, self.revoked_reason = status or "cancelled", reason
+        end
+        self.owner_id, self.encounter, self.orphaned, self.paused = nil, nil, false, false
+        self.release_requested = nil
+        api.stop()
+        api.cancel(reason, status or "cancelled", e)
+        event("revoked", {reason = reason})
+        api.sync()
+    end
+    function self:control(control)
+        if not control or not control.bridge_id then return end
+        local owner = control.owner_id ~= G.json.null and control.owner_id or nil
+        if self.bridge_id and self.bridge_id ~= control.bridge_id then
+            if self.encounter then
+                self.orphaned, self.release_requested = true, true
+                event("bridge_changed", {orphaned = true})
+            elseif self.owner_id then self:cancel("Bridge restarted; old objective released") end
+        end
+        self.bridge_id = control.bridge_id
+        if self.orphaned then return end
+        if control.intent == "run" and owner and owner ~= self.revoked_owner_id then
+            if self.owner_id and self.owner_id ~= owner and self.encounter then return end
+            self.owner_id, self.release_requested = owner, nil
+        elseif control.intent == "disengage" then
+            self.release_requested = true
+            if self.encounter then self.encounter.disengaging = true else self:cancel("Owner requested disengagement") end
+        elseif control.intent == "release" then
+            if self.encounter then self.release_requested = true else self.owner_id = nil end
+        end
+        api.sync()
+    end
+    function self:snapshot()
+        local e, encounter = self.encounter, nil
+        if e then
+            local opponents = {}
+            for _, record in pairs(e.opponents) do
+                opponents[#opponents + 1] = {target_id = tostring(record.id), prefab = record.prefab, dead = record.dead == true,
+                    x = record.x, z = record.z, last_seen = record.last_seen, animation = record.animation, frame = record.frame}
+            end
+            encounter = {active = true, id = e.id, target_id = tostring(e.target_id), prefab = e.prefab,
+                phase = e.phase, attempts = e.attempts, observed_swings = e.observed_swings,
+                dodges = e.dodges, dodge_resumes = e.dodge_resumes, opponents = opponents,
+                distance = e.distance, animation = e.animation, frame = e.frame, started_at = e.started_at,
+                health_before = e.health_before, health = e.health, disengaging = e.disengaging == true,
+                last_error = e.last_error, anchor_x=e.anchor_x, anchor_z=e.anchor_z, anchor_source=e.anchor_source, trace = self.trace}
+        end
+        return {owner_id = self.owner_id, revoked_owner_id = self.revoked_owner_id, revoked_status = self.revoked_status,
+            revoked_reason = self.revoked_reason, orphaned = self.orphaned,
+            paused = self.paused, encounter = encounter,
+            suspended_command_id = e and not e.job and api.active_id() or nil, trace = not e and self.trace or nil}
+    end
+    local function dispatch(e, fn, ...)
+        local ok, reason = pcall(fn, ...)
+        if not ok then
+            e.last_error, e.retry_at = tostring(reason), api.now() + 0.25
+            event("action_retry", {reason = e.last_error, phase = e.phase})
+        end
+        return ok
+    end
+    local function move(e, x, z, force)
+        local t, player = api.now(), G.ThePlayer
+        if t < (e.move_retry or 0) then return false end
+        if not force and player:HasTag("moving") and e.move_x and distance(x,z,e.move_x,e.move_z) < 1 then return false end
+        if dispatch(e, api.move, x, z) then
+            e.move_x, e.move_z, e.move_retry, e.bait_stopped = x, z, t + 0.35, false
+            event("walk_requested",{x=x,z=z,phase=e.phase,distance=e.distance})
+            return true
+        end
+        return false
+    end
+    local function dodge(e, mobs, target, escape)
+        local player, t = G.ThePlayer, api.now()
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local tx, tz = target.x, target.z
+        local dx, dz = px - tx, pz - tz
+        local length = math.sqrt(dx*dx+dz*dz)
+        if length < 0.01 then dx,dz,length = 1,0,1 end
+        dx,dz = dx/length,dz/length
+        local profile = profiles[e.prefab] or default_profile
+        local best, anchored_best, fallback, lights = nil, nil, nil, api.lights()
+        -- A tallbird already baited at 3.4 units needs only enough retreat to
+        -- clear its strike. A fixed 3.2-unit displacement wastes its punish window.
+        local retreat = not escape and (e.prefab=="tallbird" or e.prefab=="beefalo")
+            and math.max(0.6,4-length) or profile.dodge
+        for _, radius in ipairs({escape and 8 or retreat, escape and 12 or retreat + 2}) do
+            for i = 0, 15 do
+                local angle = (i + (e.route_rotation or 0)) * math.pi / 8
+                local x,z = px + (dx*math.cos(angle)-dz*math.sin(angle))*radius,
+                    pz + (dx*math.sin(angle)+dz*math.cos(angle))*radius
+                if api.ground(px,pz,x,z,lights,escape) then
+                    local safe,gap,ending = api.clearance(mobs,px,pz,x,z)
+                    local lunge_gap,strike_gap,lateral=nil,nil,true
+                    for _,opponent in pairs(e.opponents) do
+                        if opponent.prefab=="tallbird" and opponent.attacking and opponent.commit_at and not opponent.dead then
+                            -- A safe endpoint reached after the strike is too
+                            -- late. Use the observed commitment clock and the
+                            -- same 150ms input allowance as the leap projection.
+                            local remaining=opponent.commit_at+profiles.tallbird.strike-t
+                            local travel=math.min(radius,6*math.max(0,remaining-0.15))
+                            local future_x,future_z=px+(x-px)*travel/radius,pz+(z-pz)*travel/radius
+                            local separation=distance(future_x,future_z,opponent.x,opponent.z)
+                            strike_gap=strike_gap and math.min(strike_gap,separation) or separation
+                        end
+                        if opponent.animation=="warrior_atk" and opponent.lunge_dx and not opponent.dead
+                            and (opponent.frame or 0)<19 then
+                            -- Visible facing is fixed for the leap. Project its
+                            -- impact position, not just its current centre. The
+                            -- 150ms allowance is a conservative Mac trial prior.
+                            local frame=opponent.frame or 0
+                            local remaining=(19-frame)/30
+                            local enemy_travel=20*math.max(0,(19-math.max(frame,8))/30)
+                            local impact_x=opponent.x+opponent.lunge_dx*enemy_travel
+                            local impact_z=opponent.z+opponent.lunge_dz*enemy_travel
+                            local travel=math.min(radius,6*math.max(0,remaining-0.15))
+                            local future_x,future_z=px+(x-px)*travel/radius,pz+(z-pz)*travel/radius
+                            local separation=distance(future_x,future_z,impact_x,impact_z)
+                            -- Cross the jump direction rather than meeting its
+                            -- moving body head-on, even if its final point is far.
+                            lateral=lateral and math.abs((x-px)/radius*opponent.lunge_dz-(z-pz)/radius*opponent.lunge_dx)>=0.5
+                            lunge_gap=lunge_gap and math.min(lunge_gap,separation) or separation
+                        end
+                    end
+                    if e.prefab=="tallbird" and not escape then safe=safe and ending>=profile.safe_range end
+                    if strike_gap then safe=safe and strike_gap>=profiles.tallbird.safe_range end
+                    local anchor_cost=safe and not escape and e.prefab=="tallbird" and e.anchor_x
+                        and math.max(0,distance(x,z,e.anchor_x,e.anchor_z)-distance(px,pz,e.anchor_x,e.anchor_z))*4 or 0
+                    local candidate = {x=x,z=z,lunge_gap=lunge_gap,strike_gap=strike_gap,
+                        score=math.min(8,gap)*4+math.min(escape and 20 or 4,ending)-radius*0.4
+                            +(lunge_gap and math.min(8,lunge_gap)*8 or 0)
+                            +(strike_gap and math.min(8,strike_gap)*8 or 0)-anchor_cost}
+                    if safe and (not lunge_gap or lunge_gap>=3.8 and lateral) then
+                        if not best or candidate.score>best.score then best=candidate end
+                        if not escape and e.prefab=="tallbird" and e.anchor_x
+                            and distance(x,z,e.anchor_x,e.anchor_z)<=distance(px,pz,e.anchor_x,e.anchor_z)+0.01
+                            and (not anchored_best or candidate.score>anchored_best.score) then anchored_best=candidate end
+                    end
+                    if not fallback or candidate.score > fallback.score then fallback=candidate end
+                end
+            end
+        end
+        best=anchored_best or best
+        if not best and fallback then event("route_fallback",{reason="No candidate clears every observed threat",predicted_strike_gap=fallback.strike_gap}) end
+        best = best or fallback
+        if not best then
+            e.last_error, e.retry_at = "No observed passable lit escape route; retain encounter and retry", t + 0.3
+            event("route_blocked", {phase=e.phase})
+            return
+        end
+        e.dodge_x,e.dodge_z,e.dodge_at = best.x,best.z,t
+        e.progress_x,e.progress_z,e.progress_at = px,pz,t
+        e.dodges,e.move_retry,e.route_commit_serial = e.dodges+1,0,e.commit_serial
+        if best.lunge_gap then event("lunge_route",{x=best.x,z=best.z,predicted_gap=best.lunge_gap}) end
+        if best.strike_gap then event("strike_route",{x=best.x,z=best.z,predicted_gap=best.strike_gap}) end
+        phase(e,escape and "disengage" or "evade","observed attack commitment")
+        move(e,best.x,best.z,true)
+    end
+    local function complete(e)
+        local killed = e.opponents[e.job and e.job.target_id or e.target_id]
+        local outcome = killed and killed.dead and not e.disengaging and "killed" or "disengaged"
+        event("encounter_clear", {outcome=outcome})
+        self.encounter = nil
+        api.stop()
+        local released = self.orphaned or self.release_requested
+        api.complete(e, outcome, released)
+        if released then self.owner_id, self.orphaned, self.release_requested = nil,false,nil end
+        api.sync()
+    end
+    function self:update()
+        if not self.owner_id and not self.encounter then return end
+        if api.lifecycle() ~= "in_game" then self:cancel("Player left the active world", "failed"); return end
+        local player, t = G.ThePlayer, api.now()
+        if self.player and self.player ~= player or self.world and self.world ~= G.TheWorld then
+            self:cancel("Player or world changed", "failed"); return
+        end
+        self.player,self.world = player,G.TheWorld
+        local ui = api.paused()
+        if ui then
+            if not self.paused then self.paused_at=t; self.paused=true; api.stop(); event("ui_paused") end
+            return
+        elseif self.paused then
+            local elapsed=t-self.paused_at
+            self.paused=false
+            if self.encounter then self.encounter.deadline=self.encounter.deadline+elapsed end
+            api.extend(elapsed)
+            event("ui_resumed")
+        end
+        if player.replica.health:GetCurrent() <= 0 then self:cancel("Player has no health", "failed"); return end
+        local e = self.encounter
+        if not e then
+            if t < (self.scan_at or 0) then return end
+            self.scan_at = t + 0.1
+            for _,mob in ipairs(api.nearby()) do
+                if threat(mob,player) then e=begin(mob,nil); break end
+            end
+            if not e then return end
+        end
+        local px,_,pz = player.Transform:GetWorldPosition()
+        local mobs, unresolved, visible_alive, incoming, beefalo_count = {},0,0,false,0
+        -- Keep every participant until observed dead or safely beyond its last
+        -- observed position. Vanishing from the replica set never proves death.
+        for _,mob in ipairs(api.nearby()) do
+            if e.prefab=="tallbird" and mob.prefab=="tallbirdnest" and api.visible(mob) then
+                local x,_,z=mob.Transform:GetWorldPosition()
+                local primary=e.opponents[e.target_id]
+                local gap=distance(x,z,primary.x,primary.z)
+                if e.anchor_source~="visible_nest" or gap<(e.anchor_nest_gap or math.huge) then
+                    e.anchor_x,e.anchor_z,e.anchor_source,e.anchor_nest_gap=x,z,"visible_nest",gap
+                end
+            end
+            if threat(mob,player) then
+                remember(e,mob)
+                if not api.supported(mob.prefab) then e.disengaging=true end
+            end
+        end
+        local nearest, nearest_distance, nearest_spider, spider_distance
+        for id,record in pairs(e.opponents) do
+            local mob=G.Ents[id]
+            if mob and mob:IsValid() and api.visible(mob) then
+                remember(e,mob)
+                local name,frame=cue(mob)
+                if name ~= record.animation then
+                    event("animation",{target_id=tostring(id),animation=name,frame=frame,distance=distance(px,pz,record.x,record.z)})
+                end
+                if name=="taunt" and record.animation~="taunt" then record.taunt_at=t-(frame or 0)/30 end
+                local attack_animation=name=="atk_pre" or name=="atk" or name=="warrior_atk" or mob:HasTag("attack")
+                local profile=profiles[record.prefab] or default_profile
+                if attack_animation and (not record.attack_animation or name=="atk_pre" and record.animation~="atk_pre") then
+                    local single_animation=(record.prefab=="spider" or record.prefab=="spider_warrior")
+                        and (name=="atk" or name=="warrior_atk")
+                    record.commit_at=t-((name=="atk_pre" or single_animation) and (frame or 0)/30 or 0)
+                    record.strike_cleared_at=nil
+                    record.strike_duration=name=="warrior_atk" and profile.lunge_strike or profile.strike
+                    if name=="warrior_atk" then
+                        local angle=mob.Transform:GetRotation()*math.pi/180
+                        record.lunge_dx,record.lunge_dz=math.cos(angle),-math.sin(angle)
+                    else record.lunge_dx,record.lunge_dz=nil,nil end
+                    e.commit_serial=(e.commit_serial or 0)+1
+                    event("attack_commit",{target_id=tostring(id),animation=name,frame=frame,started_at=record.commit_at,
+                        distance=distance(px,pz,record.x,record.z)})
+                    if id==e.target_id and profile.period then e.opening=false end
+                end
+                if record.strike_duration and record.commit_at and not record.strike_cleared_at
+                    and (not attack_animation or t>=record.commit_at+record.strike_duration+0.15) then
+                    record.strike_cleared_at=t
+                    event("strike_clear",{target_id=tostring(id),frame=frame,elapsed=t-record.commit_at})
+                end
+                record.animation,record.frame,record.attack_animation=name,frame,attack_animation
+                if not record.dead then
+                    visible_alive=visible_alive+1; mobs[#mobs+1]=mob
+                    local range=distance(px,pz,record.x,record.z)
+                    local attacking=attack_animation and (not profile.strike or not record.strike_cleared_at)
+                    record.attacking=attacking
+                    if attacking and range < (record.prefab=="spider" and 4 or 9) then incoming=true; e.saw_commit=true end
+                    if record.prefab=="spider" and not attacking and (not nearest_spider or range<spider_distance) then
+                        nearest_spider,spider_distance=record,range
+                    end
+                    if not nearest or range < nearest_distance then nearest,nearest_distance=record,range end
+                end
+            end
+            if not record.dead and distance(px,pz,record.x,record.z) < 35 then
+                unresolved=unresolved+1
+                if record.prefab=="beefalo" then beefalo_count=beefalo_count+1 end
+            end
+        end
+        if beefalo_count>1 then
+            if not e.herd_seen then event("herd_disengage",{beefalo=beefalo_count}) end
+            e.herd_seen,e.disengaging=true,true
+        end
+        if unresolved==0 then
+            if not e.clear_since then e.clear_since=t; phase(e,"clearance","all opponents dead or beyond last sighting") end
+            if t-e.clear_since>=2 then complete(e) end
+            return
+        end
+        e.clear_since=nil
+        local target=e.opponents[e.target_id]
+        if not target or target.dead or not target.entity or not target.entity:IsValid() or not api.visible(target.entity) then
+            if nearest then
+                target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0
+                phase(e,"approach","next encounter participant")
+            else e.disengaging=true end
+        end
+        if not target then return end
+        if visible_alive>1 and (e.prefab=="spider" or e.prefab=="spider_warrior") and nearest_spider
+            and not player:HasTag("attack") and not player.components.playercontroller:IsBusy() and not e.swing_at
+            and (e.prefab~="spider" or target.attacking or distance(px,pz,target.x,target.z)>spider_distance+0.75) then
+            target=nearest_spider
+            e.target_id,e.prefab,e.cycle_swings=target.id,target.prefab,0
+            e.opening=true
+            phase(e,"approach","nearest approaching spider")
+        end
+        e.animation,e.frame,e.distance=target.animation,target.frame,distance(px,pz,target.x,target.z)
+        local health=player.replica.health:GetCurrent()
+        if health < e.health then event("damage",{health_before=e.health,health=health,phase=e.phase,distance=e.distance}); e.hit_recovery=true end
+        e.health=health
+        if t>=e.deadline then e.disengaging=true end
+        local safety=api.safety()
+        if safety then
+            if not e.safety then event("safety_disengage",{reason=safety}) end
+            e.safety,e.disengaging=safety,true
+        end
+        if player:HasTag("attack") then
+            if e.swing_at and not e.swing_seen then
+                e.swing_seen=true; e.observed_swings=e.observed_swings+1; e.cycle_swings=e.cycle_swings+1
+                event("swing_observed",{target_id=tostring(e.target_id),cycle_swings=e.cycle_swings})
+            end
+            return -- Do not animation-cancel ordinary swings.
+        end
+        local controller=player.components.playercontroller
+        if controller:IsBusy() or player:HasTag("busy") then return end
+        if e.hit_recovery then
+            -- Damage interrupted an old action. Once the native hit/busy state
+            -- ends, consume that fact before computing the next safe window.
+            e.hit_recovery=nil
+            event("hit_recovered",{phase=e.phase})
+        end
+        if e.safety and t>=(e.light_retry or 0) then
+            dispatch(e,api.light)
+            e.light_retry=t+0.5
+        end
+        if e.disengaging then
+            if e.phase~="disengage" or not e.dodge_x or distance(px,pz,e.dodge_x,e.dodge_z)<0.8 then
+                dodge(e,mobs,target,true)
+            end
+        end
+        if t < (e.retry_at or 0) then return end
+        if e.swing_at then
+            if not e.swing_seen and incoming then
+                -- An issued click is not an attack animation. Do not wait for
+                -- its acknowledgement while a visible enemy strike commits.
+                event("unobserved_attack_preempted",{target_id=tostring(e.target_id)})
+                e.swing_at=nil
+                if not e.disengaging then dodge(e,mobs,target,false) end
+                return
+            end
+            if not e.swing_seen and t-e.swing_at<1.2 then return end
+            if not e.swing_seen then event("attack_unconfirmed",{target_id=tostring(e.target_id)}); e.last_error="Native swing was not observed; retrying encounter" end
+            e.swing_at=nil
+            if e.opening and e.swing_seen then
+                e.opening=false; phase(e,"bait","opening swing finished")
+            elseif not e.swing_seen then
+                e.next_attack=t+0.2
+            end
+        end
+        if e.phase=="evade" and not incoming and e.prefab=="spider" and not target.attacking
+            and e.distance<=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5 then
+            phase(e,"punish","nearby spider can be stunlocked")
+        end
+        if e.phase=="evade" and incoming and e.route_commit_serial~=e.commit_serial then
+            dodge(e,mobs,target,false)
+            return -- A new attacker invalidates a completed or older escape.
+        end
+        if e.phase=="evade" or e.phase=="disengage" then
+            local profile=profiles[e.prefab] or default_profile
+            local strike_passed=not e.disengaging and not incoming and profile.safe_range
+                and target.strike_cleared_at and e.distance>=profile.safe_range
+            if distance(px,pz,e.dodge_x,e.dodge_z)>0.8 and not strike_passed then
+                if distance(px,pz,e.progress_x,e.progress_z)>0.25 then e.progress_x,e.progress_z,e.progress_at=px,pz,t end
+                if t-e.progress_at>1.2 then
+                    e.route_rotation=(e.route_rotation or 0)+1
+                    event("route_replan",{reason="no displacement"}); dodge(e,mobs,target,e.disengaging)
+                elseif not player:HasTag("moving") and t>=(e.move_retry or 0) then
+                    if move(e,e.dodge_x,e.dodge_z,true) then e.dodge_resumes=e.dodge_resumes+1 end
+                end
+                return
+            end
+            if e.disengaging then dodge(e,mobs,target,true); return end
+            if incoming then return end
+            if e.saw_commit then
+                e.saw_commit=false; e.cycle_swings=0
+                local profile=profiles[e.prefab] or default_profile
+                e.punish_until=profile.period and target.commit_at and target.commit_at+profile.period-0.15 or t+profile.punish
+                if visible_alive>1 then
+                    for _,opponent in pairs(e.opponents) do
+                        local other_profile=profiles[opponent.prefab]
+                        if not opponent.dead and opponent.commit_at and other_profile and other_profile.period then
+                            e.punish_until=math.min(e.punish_until,opponent.commit_at+other_profile.period-0.15)
+                        end
+                    end
+                end
+                phase(e,"punish","observed strike window ended")
+                event("punish_window",{until_at=e.punish_until,remaining=e.punish_until-t,distance=e.distance})
+            else phase(e,"bait","wait for pursuit and commitment") end
+        end
+        if incoming then dodge(e,mobs,target,false); return end
+        if not api.weapon() then
+            if not dispatch(e,api.equip_weapon) then e.disengaging=true end
+            return
+        end
+        -- A normal spider's own cooldown cannot forbid a hit that stunlocks it.
+        -- Other close, actual strike commitments still preempt above; hypothetical
+        -- expired cooldowns are not a reason to retreat forever without attacking.
+        local spider_lock=e.prefab=="spider" and not target.attacking
+        local profile=profiles[e.prefab] or default_profile
+        local taunt_opening=e.prefab=="tallbird" and target.animation=="taunt"
+            and target.taunt_at~=e.taunt_used and e.distance<=5
+        local budget=(profile.swing_budget or 0)+(e.prefab=="tallbird" and math.max(0,e.distance-4)/6 or 0)
+        local can_swing=e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
+            and t+budget<(e.punish_until or 0)
+        if not can_swing then
+            phase(e,"bait","wait in range for a committed attack")
+            -- A bounded retreat makes room for the next windup, then stops so
+            -- the pursuing bird can commit. Do not meet it at collision range.
+            if profile.bait_range then
+                local wanted=profile.bait_range
+                if e.distance<wanted-0.15 or not targeting(target.entity,player) and e.distance>wanted+0.3 then
+                    local step=e.distance-wanted
+                    if step<0 then step=-math.max(1.2,-step) end
+                    local ratio=step/math.max(0.1,e.distance)
+                    move(e,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,false)
+                elseif player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
+                return
+            end
+            if e.distance>2.6 then
+                local ratio=(e.distance-2.3)/e.distance
+                move(e,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,false)
+            elseif player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
+            return
+        end
+        local mob=target.entity
+        local large=e.prefab=="tallbird" or e.prefab=="beefalo"
+        local range=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+mob:GetPhysicsRadius(0)-(large and 0 or 0.5))
+        local buffered_approach=e.prefab=="tallbird" and (e.phase=="punish" or taunt_opening) and e.distance<=5
+        if e.distance>range and buffered_approach then
+            local ratio=(e.distance-range)/e.distance
+            if not api.ground(px,pz,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,api.lights()) then
+                e.last_error="Buffered attack approach blocked; repositioning"
+                dodge(e,mobs,target,false)
+                return
+            end
+        end
+        if e.distance>range and not buffered_approach then
+            local wanted=range
+            if e.opening and e.prefab=="tallbird" and target.animation~="taunt" then wanted=4.2 end
+            if e.distance<=wanted+0.15 then
+                if player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
+                return
+            end
+            local ratio=(e.distance-wanted)/e.distance
+            local x,z=large and px+(target.x-px)*ratio or target.x,
+                large and pz+(target.z-pz)*ratio or target.z
+            if api.ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
+            else e.last_error="Approach route blocked; repositioning"; dodge(e,mobs,target,false) end
+            return
+        end
+        if t<(e.next_attack or 0) or player.replica.combat:InCooldown() then return end
+        if dispatch(e,api.attack,mob) then
+            if taunt_opening then
+                e.taunt_used=target.taunt_at
+                e.opening=true
+                phase(e,"opening","visible tallbird hostility windup")
+            end
+            e.attempts=e.attempts+1; e.swing_at,e.swing_seen=t,false
+            e.next_attack=t+math.max(0.4,player.replica.combat:MinAttackPeriod())
+            event("attack_requested",{target_id=tostring(mob.GUID),distance=e.distance,phase=e.phase,
+                window_remaining=e.punish_until and e.punish_until-t or nil,buffered_approach=buffered_approach,taunt_opening=taunt_opening})
+        end
+    end
+    return self
+end

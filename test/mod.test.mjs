@@ -42,6 +42,7 @@ function runHarness(t, additionalHarness) {
     for (const [name, source] of [
       ['DST_JSON_SOURCE', jsonSource],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
+      ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));
       lua.lua_setglobal(state, to_luastring(name));

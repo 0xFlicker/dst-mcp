@@ -11,6 +11,7 @@
     "install:mod": "node scripts/install-mod.mjs",
     "setup:game-server": "node scripts/server-setup.mjs",
     "start:game-server": "node scripts/server-start.mjs",
+    "combat:trial": "node scripts/combat-trial.mjs",
     "call": "node scripts/call.mjs"
   },
   "engines": {

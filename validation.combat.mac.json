@@ -1,0 +1,2199 @@
+{
+  "schema_version": 1,
+  "evidence_kind": "sanitized_live_combat_trial_results",
+  "status": "in_progress_not_final_acceptance",
+  "platform": "macOS",
+  "transport": "Official MCP SDK client with local Streamable HTTP bridge",
+  "survivor": "wilson",
+  "baseline_equipment": [
+    "axe",
+    "armorwood"
+  ],
+  "normal_damage_and_equipment_wear": true,
+  "spawned_trial_creatures_and_granted_baseline_equipment": true,
+  "lag_compensation": "off",
+  "attempt_timeout_seconds": 180,
+  "scope": {
+    "included_rounds": [
+      "74439d56-3725-4068-bbfb-e77de1799c1f",
+      "6d3108db-df33-4f5b-aa94-edb68b0ade43",
+      "eb053497-57e1-40b4-8877-a88ced208c4d",
+      "d57da67a-bc88-4fdc-ae77-cbf84020497f",
+      "a2f9592b-3639-4139-b71f-d3eca8bb6bc1",
+      "b21f6890-5579-4841-8186-7702f81b0f05",
+      "c80b9a10-338f-4bf7-b499-27b66816d1f1",
+      "cf2ffa09-e6fe-41da-a9d0-4f251165fac7",
+      "11c15037-0af5-4aba-a919-39db19449f12",
+      "1597a42d-1592-4c12-97db-6e30096bd79f",
+      "e1e3bc61-26b9-411d-82cb-28a4696f2e2e",
+      "2f4565af-863d-48e4-8bec-3243d0588d6b",
+      "73759851-916d-45dc-9e83-fc6081583c13",
+      "828d3224-44c6-4911-a517-b2ccceeec955",
+      "d47ec163-fb9f-491b-800f-f753a065990a",
+      "7ef3307f-5e8d-476f-a9ac-1c1b633f8826",
+      "178e6130-bd6d-4246-baf1-a6b12a00446d",
+      "3634b510-cb4d-489d-ac40-76b5969fa3d3",
+      "aec7034f-9cba-460b-8851-2419c6a50e1d",
+      "88c20d67-da9c-413d-b46d-a115fcfe92a4",
+      "e36bbeee-516b-45ad-a745-78af69d112da",
+      "e8d506f6-473e-4d22-9c19-8c894ef1472c",
+      "9d304e31-58e4-40bd-862a-4551f3d0754d",
+      "f8a53059-ea34-4e7a-84a9-bed7f9f1ef4a",
+      "4258333d-9237-4896-90b0-0e3e8a97a820",
+      "3e075758-8f8b-4d4b-a54b-7335018a3eca"
+    ],
+    "scope_ends_at": "2026-11-16T12:58:14.138Z",
+    "notes": "Mac combat evidence through adapter 0.5.5 and the operator-requested pack-up. Single-spider and three-ordinary-spider criteria were met on their recorded builds. Tallbirds and beefalo remain above damage limits or stalled; the mixed spider/warrior group has one zero-hit win and needs further repeated wins. Interrupted runs and focus-related stutter confounds remain explicit."
+  },
+  "summary": {
+    "single_spider": {
+      "status": "five_consecutive_zero_hit_wins_with_live_kill_attribution_on_0.5.4",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "consecutive_wins": 5,
+      "received_hits": 0,
+      "healing": 0,
+      "repeatable_low_damage_criterion_met": true,
+      "final_build_acceptance": false,
+      "original_0_5_1_series_preserved": true,
+      "new_wilson_kill_attribution_live_verification": "verified_on_0.5.4_single_spider_series"
+    },
+    "tallbird": {
+      "status": "pending_repeatable_low_damage_wins",
+      "attempts": 6,
+      "combat_wins": 3,
+      "low_damage_wins": 1,
+      "deaths": 1,
+      "timeouts": 1,
+      "damage_criterion_failures": 2,
+      "required_consecutive_low_damage_wins": 5,
+      "current_consecutive_low_damage_wins": 0,
+      "initial_clean_bait_evade_cycles_confirmed": 3,
+      "accepted": false,
+      "interrupted_attempts": 1
+    },
+    "tallbird_engaged": {
+      "status": "pending"
+    },
+    "three_spiders": {
+      "status": "three_consecutive_zero_hit_wins_on_0.5.5",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "attempts": 4,
+      "completed_scored_attempts": 3,
+      "interrupted_attempts": 1,
+      "consecutive_low_damage_wins": 3,
+      "required_consecutive_low_damage_wins": 3,
+      "received_hits_in_passing_series": 0,
+      "healing_in_passing_series": 0,
+      "server_fixture_kills_in_passing_series": 9,
+      "client_confirmed_kills_in_passing_series": 9,
+      "repeatable_low_damage_criterion_met": true,
+      "accepted": true
+    },
+    "two_spiders_and_warrior": {
+      "status": "pending_repeatable_low_damage_wins",
+      "attempts": 3,
+      "completed_combat_wins": 1,
+      "low_damage_wins": 1,
+      "deaths": 1,
+      "interrupted_attempts": 1,
+      "latest_adapter_version": "0.5.5",
+      "latest_build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "completed_consecutive_low_damage_wins_on_latest_build": 1,
+      "required_consecutive_low_damage_wins": 3,
+      "accepted": false,
+      "focus_stutter_confound_reported": true
+    },
+    "single_beefalo": {
+      "status": "pending_repeatable_low_damage_wins",
+      "attempts": 3,
+      "combat_wins": 1,
+      "low_damage_wins": 0,
+      "damage_criterion_failures": 1,
+      "required_consecutive_low_damage_wins": 5,
+      "current_consecutive_low_damage_wins": 0,
+      "accepted": false,
+      "interrupted_attempts": 2,
+      "approach_deadlock_attempts": 1
+    },
+    "beefalo_groups": {
+      "status": "outside_initial_scope"
+    },
+    "wilson_fixture_kill_attribution": {
+      "status": "live_verified",
+      "round_ids": [
+        "cf2ffa09-e6fe-41da-a9d0-4f251165fac7",
+        "11c15037-0af5-4aba-a919-39db19449f12",
+        "1597a42d-1592-4c12-97db-6e30096bd79f",
+        "2f4565af-863d-48e4-8bec-3243d0588d6b",
+        "73759851-916d-45dc-9e83-fc6081583c13",
+        "828d3224-44c6-4911-a517-b2ccceeec955",
+        "d47ec163-fb9f-491b-800f-f753a065990a",
+        "7ef3307f-5e8d-476f-a9ac-1c1b633f8826",
+        "88c20d67-da9c-413d-b46d-a115fcfe92a4",
+        "e36bbeee-516b-45ad-a745-78af69d112da",
+        "e8d506f6-473e-4d22-9c19-8c894ef1472c",
+        "9d304e31-58e4-40bd-862a-4551f3d0754d",
+        "4258333d-9237-4896-90b0-0e3e8a97a820"
+      ],
+      "adapter_versions": [
+        "0.5.3",
+        "0.5.4",
+        "0.5.5"
+      ]
+    }
+  },
+  "builds": {
+    "275b1084be42ccb8d41677e5daf616f6dc432818d1ddd66f82cc771dbdc1fae4": {
+      "adapter_version": "0.5.1",
+      "source_sha256": {
+        "mod/modmain.lua": "6014385d1c3ed39cb57c3f1643e8689e65f4221785d40bd08db77032bdd3d0bd",
+        "mod/scripts/dst_mcp/combat.lua": "8d6ec4eb85486399f916f3d3ec37bbc3c785feea55b8c7f7c2260e9a8b738ddd",
+        "src/bridge.mjs": "c89435d4187fb2dabc12e42c35db528355eec7a952fc6b9dc1ee1c7398f6627e",
+        "src/navigation.mjs": "0fc6ab69bf3adb612056c48bb82c8e5f13f36c05686ddcf53038339e8886f81b",
+        "src/play.mjs": "2002112dd9d682bb2469261ac4bfd043217b8f9a762721cfe66f1651834b84f5",
+        "src/runtime-build.mjs": "db659310ca8739fe0511f9697196a76e669efecf11d0e90800626a8bf4005e7b",
+        "src/server.mjs": "2b1aab969b12a128abb515b8948a930afd3d13c3378e5031f7f16e28724957bc",
+        "src/survival.mjs": "7392dc5ca9f0cb76ad9d6d66bbf4ef54247287bd4bd3b6fa14e42d351a41eb80",
+        "src/tasks.mjs": "50cf821c359c586c66f5b95c23c79a0497bed6b1d750be090ba5ec157aa175f3",
+        "src/tools.mjs": "a5f76e88975ed759d921e0d0ea3d223d9fbf863c9284e2ecaedb9470e659aeaa",
+        "scripts/combat-trial.mjs": "1c41584198f1b705938f3492e480bcb275cf97a411a5d66c4ac56f945e332b53",
+        "scripts/server-controller.mjs": "987cd6b67d701714ea099d883cb561af24d83321240125a2c2cf55a402e119a5",
+        "scripts/server-operations.mjs": "f4bc9ac25786f71cf5c153174b99bd75d483a9fb813a466b978b283188deadd8"
+      },
+      "bridge_runtime": {
+        "sha256": "0869034ecae0e053c1c22c9ef360563935e3a7146ae164ecbf51d594fdf35f66",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "b25b9e8c3b610b745ca4617eb1a6405121f82b4a9d0ee63db6cf207ab5f6c5c3": {
+      "adapter_version": "0.5.1",
+      "source_sha256": {
+        "mod/modmain.lua": "6014385d1c3ed39cb57c3f1643e8689e65f4221785d40bd08db77032bdd3d0bd",
+        "mod/scripts/dst_mcp/combat.lua": "8d6ec4eb85486399f916f3d3ec37bbc3c785feea55b8c7f7c2260e9a8b738ddd",
+        "src/bridge.mjs": "c89435d4187fb2dabc12e42c35db528355eec7a952fc6b9dc1ee1c7398f6627e",
+        "src/navigation.mjs": "0fc6ab69bf3adb612056c48bb82c8e5f13f36c05686ddcf53038339e8886f81b",
+        "src/play.mjs": "2002112dd9d682bb2469261ac4bfd043217b8f9a762721cfe66f1651834b84f5",
+        "src/runtime-build.mjs": "db659310ca8739fe0511f9697196a76e669efecf11d0e90800626a8bf4005e7b",
+        "src/server.mjs": "2b1aab969b12a128abb515b8948a930afd3d13c3378e5031f7f16e28724957bc",
+        "src/survival.mjs": "7392dc5ca9f0cb76ad9d6d66bbf4ef54247287bd4bd3b6fa14e42d351a41eb80",
+        "src/tasks.mjs": "50cf821c359c586c66f5b95c23c79a0497bed6b1d750be090ba5ec157aa175f3",
+        "src/tools.mjs": "a5f76e88975ed759d921e0d0ea3d223d9fbf863c9284e2ecaedb9470e659aeaa",
+        "scripts/combat-trial.mjs": "e1763afa80bd73712958d4ab460a614053894bf9222f35c6e17ef8a6f172be55",
+        "scripts/server-controller.mjs": "d17dbe484dfbab200427d8b86cbbfb90a8178a905a15c18dfd81684b6dda1ea7",
+        "scripts/server-operations.mjs": "02224f34b15f31c00bd6d0fa0a83054d09d5ea2591919eb81e76d334b3bf5fef"
+      },
+      "bridge_runtime": {
+        "sha256": "0869034ecae0e053c1c22c9ef360563935e3a7146ae164ecbf51d594fdf35f66",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "b9584b816f46096d46b91a6cd8579e7b22617fa67185f402e46b68df980bc0cd": {
+      "adapter_version": "0.5.2",
+      "source_sha256": {
+        "mod/modmain.lua": "3f8aaadf2379efa876a6c399ab3864a8c094c380ef77beba55348ac38c0c9f97",
+        "mod/scripts/dst_mcp/combat.lua": "3e187e68a13c9023ee2fe439b4e8df5c5d8da73fef0679feb93e015c38bca41d",
+        "src/bridge.mjs": "c89435d4187fb2dabc12e42c35db528355eec7a952fc6b9dc1ee1c7398f6627e",
+        "src/navigation.mjs": "0fc6ab69bf3adb612056c48bb82c8e5f13f36c05686ddcf53038339e8886f81b",
+        "src/play.mjs": "2002112dd9d682bb2469261ac4bfd043217b8f9a762721cfe66f1651834b84f5",
+        "src/runtime-build.mjs": "db659310ca8739fe0511f9697196a76e669efecf11d0e90800626a8bf4005e7b",
+        "src/server.mjs": "2b1aab969b12a128abb515b8948a930afd3d13c3378e5031f7f16e28724957bc",
+        "src/survival.mjs": "7392dc5ca9f0cb76ad9d6d66bbf4ef54247287bd4bd3b6fa14e42d351a41eb80",
+        "src/tasks.mjs": "50cf821c359c586c66f5b95c23c79a0497bed6b1d750be090ba5ec157aa175f3",
+        "src/tools.mjs": "a5f76e88975ed759d921e0d0ea3d223d9fbf863c9284e2ecaedb9470e659aeaa",
+        "scripts/combat-trial.mjs": "e1763afa80bd73712958d4ab460a614053894bf9222f35c6e17ef8a6f172be55",
+        "scripts/server-controller.mjs": "d17dbe484dfbab200427d8b86cbbfb90a8178a905a15c18dfd81684b6dda1ea7",
+        "scripts/server-operations.mjs": "02224f34b15f31c00bd6d0fa0a83054d09d5ea2591919eb81e76d334b3bf5fef"
+      },
+      "bridge_runtime": {
+        "sha256": "0869034ecae0e053c1c22c9ef360563935e3a7146ae164ecbf51d594fdf35f66",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f": {
+      "adapter_version": "0.5.3",
+      "source_sha256": {
+        "mod/modmain.lua": "af88b1ee96d50f782c3058d7d7176ba874e6707e0d6e6782da20a78e35240ff6",
+        "mod/scripts/dst_mcp/combat.lua": "9fc7e331a38d48556b3aa5215992b30cfe869e0193f95c7c799bbf9ca1f1ec65",
+        "src/bridge.mjs": "c89435d4187fb2dabc12e42c35db528355eec7a952fc6b9dc1ee1c7398f6627e",
+        "src/navigation.mjs": "0fc6ab69bf3adb612056c48bb82c8e5f13f36c05686ddcf53038339e8886f81b",
+        "src/play.mjs": "2002112dd9d682bb2469261ac4bfd043217b8f9a762721cfe66f1651834b84f5",
+        "src/runtime-build.mjs": "db659310ca8739fe0511f9697196a76e669efecf11d0e90800626a8bf4005e7b",
+        "src/server.mjs": "2b1aab969b12a128abb515b8948a930afd3d13c3378e5031f7f16e28724957bc",
+        "src/survival.mjs": "7392dc5ca9f0cb76ad9d6d66bbf4ef54247287bd4bd3b6fa14e42d351a41eb80",
+        "src/tasks.mjs": "50cf821c359c586c66f5b95c23c79a0497bed6b1d750be090ba5ec157aa175f3",
+        "src/tools.mjs": "a5f76e88975ed759d921e0d0ea3d223d9fbf863c9284e2ecaedb9470e659aeaa",
+        "scripts/combat-trial.mjs": "e1763afa80bd73712958d4ab460a614053894bf9222f35c6e17ef8a6f172be55",
+        "scripts/server-controller.mjs": "d17dbe484dfbab200427d8b86cbbfb90a8178a905a15c18dfd81684b6dda1ea7",
+        "scripts/server-operations.mjs": "02224f34b15f31c00bd6d0fa0a83054d09d5ea2591919eb81e76d334b3bf5fef"
+      },
+      "bridge_runtime": {
+        "sha256": "0869034ecae0e053c1c22c9ef360563935e3a7146ae164ecbf51d594fdf35f66",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4": {
+      "adapter_version": "0.5.4",
+      "source_sha256": {
+        "mod/modmain.lua": "1bd11dc7839f5e76894bf0a45c5d1c69da1b0a7327c6c4e9606436c2568aaab4",
+        "mod/scripts/dst_mcp/combat.lua": "391aaf1ef8d6d7f2d14f1038ed58c4c58d35fe851fbbdb60781c42b0e2e59f5f",
+        "src/bridge.mjs": "c89435d4187fb2dabc12e42c35db528355eec7a952fc6b9dc1ee1c7398f6627e",
+        "src/navigation.mjs": "0fc6ab69bf3adb612056c48bb82c8e5f13f36c05686ddcf53038339e8886f81b",
+        "src/play.mjs": "2002112dd9d682bb2469261ac4bfd043217b8f9a762721cfe66f1651834b84f5",
+        "src/runtime-build.mjs": "db659310ca8739fe0511f9697196a76e669efecf11d0e90800626a8bf4005e7b",
+        "src/server.mjs": "2b1aab969b12a128abb515b8948a930afd3d13c3378e5031f7f16e28724957bc",
+        "src/survival.mjs": "7392dc5ca9f0cb76ad9d6d66bbf4ef54247287bd4bd3b6fa14e42d351a41eb80",
+        "src/tasks.mjs": "50cf821c359c586c66f5b95c23c79a0497bed6b1d750be090ba5ec157aa175f3",
+        "src/tools.mjs": "a5f76e88975ed759d921e0d0ea3d223d9fbf863c9284e2ecaedb9470e659aeaa",
+        "scripts/combat-trial.mjs": "e1763afa80bd73712958d4ab460a614053894bf9222f35c6e17ef8a6f172be55",
+        "scripts/server-controller.mjs": "d17dbe484dfbab200427d8b86cbbfb90a8178a905a15c18dfd81684b6dda1ea7",
+        "scripts/server-operations.mjs": "02224f34b15f31c00bd6d0fa0a83054d09d5ea2591919eb81e76d334b3bf5fef"
+      },
+      "bridge_runtime": {
+        "sha256": "0869034ecae0e053c1c22c9ef360563935e3a7146ae164ecbf51d594fdf35f66",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90": {
+      "adapter_version": "0.5.5",
+      "source_sha256": {
+        "mod/modmain.lua": "bd60ffb39fa9f60b2bb3e6db9b15234a9793bc65247b83b6003cb9bffe7f77f0",
+        "mod/scripts/dst_mcp/combat.lua": "3f5fd4865887d19446490f93830a2fd04dc0084ff46c52a990aeb5a285c36b18",
+        "src/bridge.mjs": "c89435d4187fb2dabc12e42c35db528355eec7a952fc6b9dc1ee1c7398f6627e",
+        "src/navigation.mjs": "0fc6ab69bf3adb612056c48bb82c8e5f13f36c05686ddcf53038339e8886f81b",
+        "src/play.mjs": "2002112dd9d682bb2469261ac4bfd043217b8f9a762721cfe66f1651834b84f5",
+        "src/runtime-build.mjs": "db659310ca8739fe0511f9697196a76e669efecf11d0e90800626a8bf4005e7b",
+        "src/server.mjs": "2b1aab969b12a128abb515b8948a930afd3d13c3378e5031f7f16e28724957bc",
+        "src/survival.mjs": "7392dc5ca9f0cb76ad9d6d66bbf4ef54247287bd4bd3b6fa14e42d351a41eb80",
+        "src/tasks.mjs": "50cf821c359c586c66f5b95c23c79a0497bed6b1d750be090ba5ec157aa175f3",
+        "src/tools.mjs": "a5f76e88975ed759d921e0d0ea3d223d9fbf863c9284e2ecaedb9470e659aeaa",
+        "scripts/combat-trial.mjs": "72c472c05571028939a70b1b8f7ad4d16648f7e2fa7d905d7079309b7433a5a3",
+        "scripts/server-controller.mjs": "8f715649b310c827da83aa4cdb71d06aff2318541467ae71df16d3d6a85d99b5",
+        "scripts/server-operations.mjs": "02224f34b15f31c00bd6d0fa0a83054d09d5ea2591919eb81e76d334b3bf5fef"
+      },
+      "bridge_runtime": {
+        "sha256": "0869034ecae0e053c1c22c9ef360563935e3a7146ae164ecbf51d594fdf35f66",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    }
+  },
+  "attempts": [
+    {
+      "round_id": "74439d56-3725-4068-bbfb-e77de1799c1f",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:01:39.671Z",
+      "finished_at": "2026-11-16T05:01:45.857Z",
+      "adapter_version": "0.5.1",
+      "build_sha256": "275b1084be42ccb8d41677e5daf616f6dc432818d1ddd66f82cc771dbdc1fae4",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "scorer": "original_client_species_and_independent_fixture_counts",
+      "elapsed_seconds": 6.1666669882834,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": null,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "6d3108db-df33-4f5b-aa94-edb68b0ade43",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:01:54.487Z",
+      "finished_at": "2026-11-16T05:02:01.263Z",
+      "adapter_version": "0.5.1",
+      "build_sha256": "275b1084be42ccb8d41677e5daf616f6dc432818d1ddd66f82cc771dbdc1fae4",
+      "geometry": {
+        "distance_units": 16,
+        "bearing_degrees": 90
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "scorer": "original_client_species_and_independent_fixture_counts",
+      "elapsed_seconds": 6.7666670195758,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": null,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "eb053497-57e1-40b4-8877-a88ced208c4d",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:02:10.410Z",
+      "finished_at": "2026-11-16T05:02:19.416Z",
+      "adapter_version": "0.5.1",
+      "build_sha256": "275b1084be42ccb8d41677e5daf616f6dc432818d1ddd66f82cc771dbdc1fae4",
+      "geometry": {
+        "distance_units": 20,
+        "bearing_degrees": 180
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "scorer": "original_client_species_and_independent_fixture_counts",
+      "elapsed_seconds": 9.0000004693866,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": null,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "d57da67a-bc88-4fdc-ae77-cbf84020497f",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:02:28.058Z",
+      "finished_at": "2026-11-16T05:02:34.601Z",
+      "adapter_version": "0.5.1",
+      "build_sha256": "275b1084be42ccb8d41677e5daf616f6dc432818d1ddd66f82cc771dbdc1fae4",
+      "geometry": {
+        "distance_units": 14,
+        "bearing_degrees": 270
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "scorer": "original_client_species_and_independent_fixture_counts",
+      "elapsed_seconds": 6.5333336740732,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": null,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "a2f9592b-3639-4139-b71f-d3eca8bb6bc1",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:02:43.250Z",
+      "finished_at": "2026-11-16T05:02:50.513Z",
+      "adapter_version": "0.5.1",
+      "build_sha256": "275b1084be42ccb8d41677e5daf616f6dc432818d1ddd66f82cc771dbdc1fae4",
+      "geometry": {
+        "distance_units": 18,
+        "bearing_degrees": 45
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "scorer": "original_client_species_and_independent_fixture_counts",
+      "elapsed_seconds": 7.2666670456529,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": null,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "b21f6890-5579-4841-8186-7702f81b0f05",
+      "scenario": "tallbird",
+      "started_at": "2026-11-16T05:07:26.424Z",
+      "finished_at": "2026-11-16T05:08:02.530Z",
+      "adapter_version": "0.5.1",
+      "build_sha256": "b25b9e8c3b610b745ca4617eb1a6405121f82b4a9d0ee63db6cf207ab5f6c5c3",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "death",
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 36.100001882762,
+      "received_hits": 10,
+      "hit_budget": 1,
+      "server_resolved_damage": 180,
+      "server_healing": 0,
+      "server_fixture_kills": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 0,
+        "axe_durability": null,
+        "log_suit_durability": null,
+        "equipped_prefabs": {}
+      },
+      "controller_actions": [
+        {
+          "status": "failed",
+          "error": "Player lifecycle or observation changed; native control disarmed.",
+          "killed": null,
+          "attack_requests": null,
+          "observed_swings": null,
+          "dodges": null,
+          "dodge_resumes": null,
+          "terminal_phase": null
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "c80b9a10-338f-4bf7-b499-27b66816d1f1",
+      "scenario": "tallbird",
+      "started_at": "2026-11-16T05:14:17.078Z",
+      "finished_at": "2026-11-16T05:17:17.173Z",
+      "adapter_version": "0.5.2",
+      "build_sha256": "b9584b816f46096d46b91a6cd8579e7b22617fa67185f402e46b68df980bc0cd",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "timeout",
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 180.10000939295,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.88,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "running",
+          "error": null,
+          "killed": null,
+          "attack_requests": null,
+          "observed_swings": null,
+          "dodges": null,
+          "dodge_resumes": null,
+          "terminal_phase": null
+        }
+      ],
+      "native_encounter_at_timeout": {
+        "active": true,
+        "phase": "bait",
+        "attack_requests": 12,
+        "observed_swings": 12,
+        "dodges": 67,
+        "dodge_resumes": 0
+      },
+      "calibration": {
+        "initial_clean_bait_evade_cycles_confirmed": 3,
+        "first_three_cycles": [
+          {
+            "commit_seconds_after_encounter_start": 2.6333334706724,
+            "strike_clear_seconds_after_encounter_start": 3.2000001668931004,
+            "observed_attack_animation": "atk_pre"
+          },
+          {
+            "commit_seconds_after_encounter_start": 4.6666669100523,
+            "strike_clear_seconds_after_encounter_start": 5.233333606273,
+            "observed_attack_animation": "atk_pre"
+          },
+          {
+            "commit_seconds_after_encounter_start": 6.8000003546477,
+            "strike_clear_seconds_after_encounter_start": 7.366667050868299,
+            "observed_attack_animation": "atk_pre"
+          }
+        ],
+        "independent_received_hits_entire_attempt": 0,
+        "accepted_win": false
+      },
+      "cleanup": {
+        "client_and_server_closed": true,
+        "native_server_exit_clean": true,
+        "baseline_restored_and_hash_verified": true
+      },
+      "failure": null
+    },
+    {
+      "round_id": "cf2ffa09-e6fe-41da-a9d0-4f251165fac7",
+      "scenario": "tallbird",
+      "started_at": "2026-11-16T05:19:00.876Z",
+      "finished_at": "2026-11-16T05:20:40.044Z",
+      "adapter_version": "0.5.3",
+      "build_sha256": "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 99.166671838611,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.7,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 30,
+          "observed_swings": 30,
+          "dodges": 38,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "criterion_failure": null,
+      "failure": null
+    },
+    {
+      "round_id": "11c15037-0af5-4aba-a919-39db19449f12",
+      "scenario": "tallbird",
+      "started_at": "2026-11-16T05:20:48.682Z",
+      "finished_at": "2026-11-16T05:22:18.530Z",
+      "adapter_version": "0.5.3",
+      "build_sha256": "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f",
+      "geometry": {
+        "distance_units": 16,
+        "bearing_degrees": 90
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "failed",
+      "combat_kill_success": true,
+      "low_damage_criterion_met": false,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 89.833338018507,
+      "received_hits": 2,
+      "hit_budget": 1,
+      "server_resolved_damage": 20,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 130,
+        "axe_durability": 0.7,
+        "log_suit_durability": 0.75,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 30,
+          "observed_swings": 30,
+          "dodges": 38,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "criterion_failure": "Received hits exceeded the solo limit of one.",
+      "failure": null
+    },
+    {
+      "round_id": "1597a42d-1592-4c12-97db-6e30096bd79f",
+      "scenario": "beefalo",
+      "started_at": "2026-11-16T05:23:45.831Z",
+      "finished_at": "2026-11-16T05:24:41.790Z",
+      "adapter_version": "0.5.3",
+      "build_sha256": "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "failed",
+      "combat_kill_success": true,
+      "low_damage_criterion_met": false,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 55.933336250484,
+      "received_hits": 6,
+      "hit_budget": 1,
+      "server_resolved_damage": 40.8,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 110,
+        "axe_durability": 0.61,
+        "log_suit_durability": 0.48,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 39,
+          "observed_swings": 39,
+          "dodges": 13,
+          "dodge_resumes": 6,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "criterion_failure": "Received six hits, exceeding the solo limit of one.",
+      "failure": null
+    },
+    {
+      "round_id": "e1e3bc61-26b9-411d-82cb-28a4696f2e2e",
+      "scenario": "spider_warrior",
+      "started_at": "2026-11-16T05:27:11.333Z",
+      "finished_at": "2026-11-16T05:28:02.318Z",
+      "adapter_version": "0.5.3",
+      "build_sha256": "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "death",
+      "combat_kill_success": false,
+      "low_damage_criterion_met": false,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 50.966669324785,
+      "received_hits": 24,
+      "hit_budget": 2,
+      "server_resolved_damage": 160,
+      "server_healing": 0,
+      "server_fixture_kills": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0,
+      "required_kills": 3,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 0,
+        "axe_durability": null,
+        "log_suit_durability": null,
+        "equipped_prefabs": {}
+      },
+      "controller_actions": [
+        {
+          "status": "failed",
+          "error": "Player lifecycle or observation changed; native control disarmed.",
+          "killed": null,
+          "attack_requests": null,
+          "observed_swings": null,
+          "dodges": null,
+          "dodge_resumes": null,
+          "terminal_phase": null
+        }
+      ],
+      "criterion_failure": "Survivor died after 24 received hits; no fixture creature was killed.",
+      "failure": null
+    },
+    {
+      "round_id": "2f4565af-863d-48e4-8bec-3243d0588d6b",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:40:45.837Z",
+      "finished_at": "2026-11-16T05:40:52.403Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "original_recorded_outcome": "low_damage_win",
+      "interruption": null,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": true,
+      "elapsed_seconds": 6.566667009145,
+      "wall_duration_seconds": 6.566,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "evidence_note": null,
+      "failure": null
+    },
+    {
+      "round_id": "73759851-916d-45dc-9e83-fc6081583c13",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:41:01.062Z",
+      "finished_at": "2026-11-16T05:41:09.034Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 16,
+        "bearing_degrees": 90
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "original_recorded_outcome": "low_damage_win",
+      "interruption": null,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": true,
+      "elapsed_seconds": 7.9666670821607,
+      "wall_duration_seconds": 7.972,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 5,
+          "observed_swings": 5,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "evidence_note": null,
+      "failure": null
+    },
+    {
+      "round_id": "828d3224-44c6-4911-a517-b2ccceeec955",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:41:17.680Z",
+      "finished_at": "2026-11-16T05:41:26.023Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 20,
+        "bearing_degrees": 180
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "original_recorded_outcome": "low_damage_win",
+      "interruption": null,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": true,
+      "elapsed_seconds": 8.3333337679505,
+      "wall_duration_seconds": 8.343,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "evidence_note": null,
+      "failure": null
+    },
+    {
+      "round_id": "d47ec163-fb9f-491b-800f-f753a065990a",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:41:35.149Z",
+      "finished_at": "2026-11-16T05:41:41.681Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 14,
+        "bearing_degrees": 270
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "original_recorded_outcome": "low_damage_win",
+      "interruption": null,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": true,
+      "elapsed_seconds": 6.5000003390014,
+      "wall_duration_seconds": 6.532,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "evidence_note": null,
+      "failure": null
+    },
+    {
+      "round_id": "7ef3307f-5e8d-476f-a9ac-1c1b633f8826",
+      "scenario": "spider",
+      "started_at": "2026-11-16T05:41:50.321Z",
+      "finished_at": "2026-11-16T05:41:59.115Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 18,
+        "bearing_degrees": 45
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "original_recorded_outcome": "low_damage_win",
+      "interruption": null,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": true,
+      "elapsed_seconds": 8.8000004589558,
+      "wall_duration_seconds": 8.794,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.96,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 4,
+          "observed_swings": 4,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "evidence_note": null,
+      "failure": null
+    },
+    {
+      "round_id": "178e6130-bd6d-4246-baf1-a6b12a00446d",
+      "scenario": "tallbird",
+      "started_at": "2026-11-16T05:42:07.743Z",
+      "finished_at": "2026-11-16T05:43:54.961Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "interrupted",
+      "original_recorded_outcome": "failed",
+      "interruption": {
+        "kind": "control_cancelled",
+        "source": "native_revocation",
+        "reason": "Manual mouse input took control",
+        "operator_confirmed_accidental_input": true
+      },
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": true,
+      "elapsed_seconds": 107.1000055857,
+      "wall_duration_seconds": 107.218,
+      "received_hits": 2,
+      "hit_budget": 1,
+      "server_resolved_damage": 20,
+      "server_healing": 0,
+      "server_fixture_kills": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 130,
+        "axe_durability": 0.75,
+        "log_suit_durability": 0.75,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "cancelled",
+          "error": "Manual mouse input took control",
+          "killed": false,
+          "attack_requests": 27,
+          "observed_swings": 27,
+          "dodges": 38,
+          "dodge_resumes": 1,
+          "terminal_phase": "punish"
+        }
+      ],
+      "evidence_note": "Native cancellation and the operator report establish accidental manual takeover. This incomplete attempt is excluded from combat win/loss acceptance.",
+      "failure": "Manual mouse input took control"
+    },
+    {
+      "round_id": "3634b510-cb4d-489d-ac40-76b5969fa3d3",
+      "scenario": "beefalo",
+      "started_at": "2026-11-16T05:44:12.396Z",
+      "finished_at": "2026-11-16T05:44:14.463Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "interrupted",
+      "original_recorded_outcome": "failed",
+      "interruption": {
+        "kind": "control_cancelled",
+        "source": "native_revocation",
+        "reason": "Manual mouse input took control",
+        "operator_confirmed_accidental_input": true
+      },
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": true,
+      "elapsed_seconds": 2.0000001043081,
+      "wall_duration_seconds": 2.067,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 1,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "cancelled",
+          "error": "Manual mouse input took control",
+          "killed": false,
+          "attack_requests": 0,
+          "observed_swings": 0,
+          "dodges": 0,
+          "dodge_resumes": 0,
+          "terminal_phase": "approach"
+        }
+      ],
+      "evidence_note": "Native cancellation and the operator report establish accidental manual takeover. This incomplete attempt is excluded from combat win/loss acceptance.",
+      "failure": "Manual mouse input took control"
+    },
+    {
+      "round_id": "aec7034f-9cba-460b-8851-2419c6a50e1d",
+      "scenario": "spiders",
+      "started_at": "2026-11-16T05:44:27.350Z",
+      "finished_at": "2026-11-16T05:46:13.018Z",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "interrupted",
+      "original_recorded_outcome": "failed",
+      "interruption": {
+        "kind": "operator_stop",
+        "source": "process_signal",
+        "reason": "Operator-directed SIGINT stopped the matrix and owned server."
+      },
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "evaluation_available": false,
+      "elapsed_seconds": null,
+      "wall_duration_seconds": 105.668,
+      "received_hits": null,
+      "hit_budget": 2,
+      "server_resolved_damage": null,
+      "server_healing": null,
+      "server_fixture_kills": null,
+      "server_wilson_attributed_kills": null,
+      "client_confirmed_kills": 0,
+      "required_kills": 3,
+      "final": {
+        "lifecycle": "disconnected",
+        "health": null,
+        "axe_durability": null,
+        "log_suit_durability": null,
+        "equipped_prefabs": {}
+      },
+      "controller_actions": [
+        {
+          "status": "failed",
+          "error": "Player lifecycle or observation changed; native control disarmed.",
+          "killed": null,
+          "attack_requests": null,
+          "observed_swings": null,
+          "dodges": null,
+          "dodge_resumes": null,
+          "terminal_phase": null
+        }
+      ],
+      "evidence_note": "The original runner substituted default zero metrics after evaluation became unavailable. Those defaults are not measurements; sanitized evaluator fields are null. Original private evidence remains unchanged.",
+      "failure": "Usable client telemetry was lost during the scored trial.; The owned server is not accepting operations."
+    },
+    {
+      "round_id": "88c20d67-da9c-413d-b46d-a115fcfe92a4",
+      "scenario": "spiders",
+      "started_at": "2026-11-16T12:44:46.118Z",
+      "finished_at": "2026-11-16T12:45:07.432Z",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 21.300001110882,
+      "received_hits": 0,
+      "hit_budget": 2,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 3,
+      "server_wilson_attributed_kills": 3,
+      "client_confirmed_kills": 3,
+      "required_kills": 3,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.88,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 13,
+          "observed_swings": 12,
+          "dodges": 13,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "e36bbeee-516b-45ad-a745-78af69d112da",
+      "scenario": "spiders",
+      "started_at": "2026-11-16T12:45:16.081Z",
+      "finished_at": "2026-11-16T12:45:29.130Z",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "geometry": {
+        "distance_units": 16,
+        "bearing_degrees": 90
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 13.033334013075,
+      "received_hits": 0,
+      "hit_budget": 2,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 3,
+      "server_wilson_attributed_kills": 3,
+      "client_confirmed_kills": 3,
+      "required_kills": 3,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.88,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 12,
+          "observed_swings": 12,
+          "dodges": 2,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "e8d506f6-473e-4d22-9c19-8c894ef1472c",
+      "scenario": "spiders",
+      "started_at": "2026-11-16T12:45:37.763Z",
+      "finished_at": "2026-11-16T12:45:53.093Z",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "geometry": {
+        "distance_units": 20,
+        "bearing_degrees": 180
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 15.333334133029,
+      "received_hits": 0,
+      "hit_budget": 2,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 3,
+      "server_wilson_attributed_kills": 3,
+      "client_confirmed_kills": 3,
+      "required_kills": 3,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.88,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 12,
+          "observed_swings": 12,
+          "dodges": 1,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "failure": null
+    },
+    {
+      "round_id": "9d304e31-58e4-40bd-862a-4551f3d0754d",
+      "scenario": "tallbird",
+      "started_at": "2026-11-16T12:47:28.233Z",
+      "finished_at": "2026-11-16T12:49:11.771Z",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "failed",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": false,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 103.53333873302,
+      "received_hits": 2,
+      "hit_budget": 1,
+      "server_resolved_damage": 20,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 130,
+        "axe_durability": 0.7,
+        "log_suit_durability": 0.75,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 36,
+          "observed_swings": 32,
+          "dodges": 31,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "native_encounter_at_interrupt": null,
+      "confounds": [],
+      "criterion_failure": "Tallbird killed, but two received hits exceeded the solo limit of one.",
+      "evidence_note": null,
+      "failure": null
+    },
+    {
+      "round_id": "f8a53059-ea34-4e7a-84a9-bed7f9f1ef4a",
+      "scenario": "beefalo",
+      "started_at": "2026-11-16T12:51:26.995Z",
+      "finished_at": "2026-11-16T12:53:22.528Z",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "interrupted",
+      "interruption": {
+        "kind": "control_cancelled",
+        "source": "action_status",
+        "reason": "Cancelled by stop request.",
+        "stop_batch": true,
+        "restore_allowed": false
+      },
+      "evaluation_available": true,
+      "combat_kill_success": false,
+      "low_damage_criterion_met": false,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 115.53333935887,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 1,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "cancelled",
+          "error": "Cancelled by stop request.",
+          "killed": null,
+          "attack_requests": null,
+          "observed_swings": null,
+          "dodges": null,
+          "dodge_resumes": null,
+          "terminal_phase": null
+        }
+      ],
+      "native_encounter_at_interrupt": {
+        "active": true,
+        "phase": "approach",
+        "attack_requests": 0,
+        "observed_swings": 0,
+        "dodges": 0,
+        "distance": 2.6056518554688
+      },
+      "confounds": [],
+      "criterion_failure": null,
+      "evidence_note": "Controller remained in approach at approximately 2.61 units with zero attack requests or observed swings. Root issued a diagnostic stop after 115.53 seconds; no combat win is claimed.",
+      "failure": "Cancelled by stop request."
+    },
+    {
+      "round_id": "4258333d-9237-4896-90b0-0e3e8a97a820",
+      "scenario": "spider_warrior",
+      "started_at": "2026-11-16T12:55:00.824Z",
+      "finished_at": "2026-11-16T12:56:29.860Z",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 89.033337976784,
+      "received_hits": 0,
+      "hit_budget": 2,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 3,
+      "server_wilson_attributed_kills": 3,
+      "client_confirmed_kills": 3,
+      "required_kills": 3,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "axe_durability": 0.77,
+        "log_suit_durability": 1,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "succeeded",
+          "error": null,
+          "killed": true,
+          "attack_requests": 24,
+          "observed_swings": 24,
+          "dodges": 23,
+          "dodge_resumes": 0,
+          "terminal_phase": "clearance"
+        }
+      ],
+      "native_encounter_at_interrupt": null,
+      "confounds": [
+        {
+          "kind": "operator_reported_focus_stutter",
+          "description": "The operator reported that Cmd-Tab triggered stutter during the mixed-spider batch. Timing results may be affected by application focus changes.",
+          "root_cause_verified": false
+        }
+      ],
+      "criterion_failure": null,
+      "evidence_note": null,
+      "failure": null
+    },
+    {
+      "round_id": "3e075758-8f8b-4d4b-a54b-7335018a3eca",
+      "scenario": "spider_warrior",
+      "started_at": "2026-11-16T12:56:38.499Z",
+      "finished_at": "2026-11-16T12:58:14.138Z",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "geometry": {
+        "distance_units": 16,
+        "bearing_degrees": 90
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "interrupted",
+      "interruption": {
+        "kind": "control_cancelled",
+        "source": "action_status",
+        "reason": "Cancelled by stop request.",
+        "stop_batch": true,
+        "restore_allowed": false
+      },
+      "evaluation_available": true,
+      "combat_kill_success": false,
+      "low_damage_criterion_met": false,
+      "scorer": "client_species_and_wilson_attributed_fixture_deaths",
+      "elapsed_seconds": 95.633338321,
+      "received_hits": 1,
+      "hit_budget": 2,
+      "server_resolved_damage": 4,
+      "server_healing": 0,
+      "server_fixture_kills": 2,
+      "server_wilson_attributed_kills": 2,
+      "client_confirmed_kills": 0,
+      "required_kills": 3,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 146,
+        "axe_durability": 0.78,
+        "log_suit_durability": 0.95,
+        "equipped_prefabs": {
+          "hands": "axe",
+          "body": "armorwood"
+        }
+      },
+      "controller_actions": [
+        {
+          "status": "cancelled",
+          "error": "Cancelled by stop request.",
+          "killed": null,
+          "attack_requests": null,
+          "observed_swings": null,
+          "dodges": null,
+          "dodge_resumes": null,
+          "terminal_phase": null
+        }
+      ],
+      "native_encounter_at_interrupt": {
+        "active": true,
+        "phase": "evade",
+        "attack_requests": 22,
+        "observed_swings": 22,
+        "dodges": 24,
+        "distance": 5.6384026761808
+      },
+      "confounds": [
+        {
+          "kind": "operator_reported_focus_stutter",
+          "description": "The operator reported that Cmd-Tab triggered stutter during the mixed-spider batch. Timing results may be affected by application focus changes.",
+          "root_cause_verified": false
+        }
+      ],
+      "criterion_failure": null,
+      "evidence_note": "Operator requested pack-up for work. Root issued MCP stop during the second mixed-group fight. Two server-attributed fixture kills are partial progress; the cancelled action supplied no completed client kill confirmation.",
+      "failure": "Cancelled by stop request."
+    }
+  ],
+  "verification_limits": [
+    "The five spider wins used the original scorer, requiring client-observed deaths and independent fixture death counts. That evaluator did not record Wilson-specific kill attribution; null means not recorded, not zero.",
+    "Wilson-specific native death-afflicter attribution was live-verified in 0.5.3 tallbird and beefalo kills, all five 0.5.4 single-spider kills, and all nine fixture kills in the passing 0.5.5 ordinary-spider group series. Original 0.5.1 spider records remain unchanged.",
+    "Client and server entity GUIDs occupy different namespaces. Direct cross-process GUID equality is invalid; an attempted diagnostic comparison was discarded and does not supersede these original outcomes.",
+    "A changed native controller or running bridge requires a fresh consecutive acceptance series. Evidence spans separate 0.5.1–0.5.5 builds; wins from different builds are not combined into a passing series.",
+    "Final equipment durability is null for the ghost outcome because no equipment was observed then; null alone does not prove whether equipment broke or was dropped.",
+    "Server resolved damage is the accumulated native attacked-event value and may exceed actual health loss on a fatal hit.",
+    "Controlled arena results do not establish general overworld combat, herd combat, day-8 survival, advanced crafting progression, Windows behavior, or resolution of Mac stutter.",
+    "Ordinary progression rollback has fixture coverage but is not live-verified by these combat results.",
+    "Adapter 0.5.2 demonstrated at least three clean tallbird bait-and-evade cycles, but the 180-second attempt timed out with the encounter active and no kill. Clean evasion alone is not an accepted combat win.",
+    "Adapter 0.5.3 killed two neutral tallbirds: the first without damage, the second with two received hits. The second exceeds the one-hit criterion, ends the consecutive passing streak, and leaves repeatable tallbird acceptance pending.",
+    "The 0.5.3 single-beefalo kill took six received hits and failed the solo damage criterion. The mixed spider group killed Wilson with zero fixture kills; group combat remains unaccepted.",
+    "The original 0.5.4 matrix runner continued/reset after manual cancellation. Native takeover worked, but the orchestration boundary was incorrect. Subsequent harness code latches typed interruptions and blocks live reset/continuation; this fix has regression coverage but is not itself validated by the interrupted historical runs.",
+    "The operator-stopped 0.5.4 three-spider attempt lost its evaluator before scoring. Original fallback zero values are not evidence of zero hits or kills; sanitized server metrics are null.",
+    "The passing 0.5.5 group series covers three ordinary spiders only. It does not establish acceptance for groups containing a spider warrior or for tallbirds or beefalo.",
+    "Adapter 0.5.5 killed another tallbird but still took two hits. Its single-beefalo attempt stalled in approach with no attacks and was stopped diagnostically; neither satisfies repeatable solo acceptance.",
+    "The 0.5.5 mixed spider/warrior group has one complete zero-hit win. The next attempt was explicitly stopped for pack-up, and operator-reported Cmd-Tab stutter is a timing confound. Three consecutive passing group wins are not established."
+  ],
+  "series": [
+    {
+      "scenario": "tallbird",
+      "adapter_version": "0.5.3",
+      "build_sha256": "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f",
+      "round_ids": [
+        "cf2ffa09-e6fe-41da-a9d0-4f251165fac7",
+        "11c15037-0af5-4aba-a919-39db19449f12"
+      ],
+      "stopped_after_round": "11c15037-0af5-4aba-a919-39db19449f12",
+      "stop_reason": "Second fight killed the tallbird but exceeded the one-hit acceptance budget.",
+      "consecutive_low_damage_wins_at_end": 0,
+      "server_exit_code": 0,
+      "baseline_restored_and_hash_verified": true
+    },
+    {
+      "scenario": "beefalo",
+      "adapter_version": "0.5.3",
+      "build_sha256": "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f",
+      "round_ids": [
+        "1597a42d-1592-4c12-97db-6e30096bd79f"
+      ],
+      "stopped_after_round": "1597a42d-1592-4c12-97db-6e30096bd79f",
+      "stop_reason": "Beefalo killed, but received hits exceeded the one-hit acceptance budget.",
+      "consecutive_low_damage_wins_at_end": 0,
+      "server_exit_code": 0,
+      "baseline_restored_and_hash_verified": true
+    },
+    {
+      "scenario": "spider_warrior",
+      "adapter_version": "0.5.3",
+      "build_sha256": "a08e930d34917fe8483d81b4df6a7c43db99972933568737d50b1fdfa4a2f77f",
+      "round_ids": [
+        "e1e3bc61-26b9-411d-82cb-28a4696f2e2e"
+      ],
+      "stopped_after_round": "e1e3bc61-26b9-411d-82cb-28a4696f2e2e",
+      "stop_reason": "Survivor died without killing any of the three fixture creatures.",
+      "consecutive_low_damage_wins_at_end": 0,
+      "server_exit_code": 0,
+      "baseline_restored_and_hash_verified": true
+    },
+    {
+      "scenario": "spider",
+      "adapter_version": "0.5.4",
+      "build_sha256": "52c16db6f1f0dd0a87cf4ca24c5ac693e2cc03b3ce3d190ef278821b1a7267d4",
+      "round_ids": [
+        "2f4565af-863d-48e4-8bec-3243d0588d6b",
+        "73759851-916d-45dc-9e83-fc6081583c13",
+        "828d3224-44c6-4911-a517-b2ccceeec955",
+        "d47ec163-fb9f-491b-800f-f753a065990a",
+        "7ef3307f-5e8d-476f-a9ac-1c1b633f8826"
+      ],
+      "consecutive_low_damage_wins_at_end": 5,
+      "repeatable_low_damage_criterion_met": true
+    },
+    {
+      "scenario": "calibration_matrix",
+      "adapter_version": "0.5.4",
+      "round_ids": [
+        "2f4565af-863d-48e4-8bec-3243d0588d6b",
+        "73759851-916d-45dc-9e83-fc6081583c13",
+        "828d3224-44c6-4911-a517-b2ccceeec955",
+        "d47ec163-fb9f-491b-800f-f753a065990a",
+        "7ef3307f-5e8d-476f-a9ac-1c1b633f8826",
+        "178e6130-bd6d-4246-baf1-a6b12a00446d",
+        "3634b510-cb4d-489d-ac40-76b5969fa3d3",
+        "aec7034f-9cba-460b-8851-2419c6a50e1d"
+      ],
+      "stopped_after_round": "aec7034f-9cba-460b-8851-2419c6a50e1d",
+      "stop_reason": "Operator stopped the matrix after accidental manual takeovers; original runner improperly continued between scenarios.",
+      "server_exit_code": 0,
+      "baseline_restored_and_hash_verified": true,
+      "client_closed": true
+    },
+    {
+      "scenario": "spiders",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "round_ids": [
+        "88c20d67-da9c-413d-b46d-a115fcfe92a4",
+        "e36bbeee-516b-45ad-a745-78af69d112da",
+        "e8d506f6-473e-4d22-9c19-8c894ef1472c"
+      ],
+      "consecutive_low_damage_wins_at_end": 3,
+      "required_consecutive_low_damage_wins": 3,
+      "repeatable_low_damage_criterion_met": true,
+      "received_hits": 0,
+      "server_fixture_kills": 9,
+      "server_wilson_attributed_kills": 9,
+      "client_confirmed_kills": 9,
+      "cli_exit_code": 0,
+      "server_exit_code": 0,
+      "baseline_restored_and_hash_verified": true,
+      "baseline_verified_file_count": 17
+    },
+    {
+      "scenario": "tallbird",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "round_ids": [
+        "9d304e31-58e4-40bd-862a-4551f3d0754d"
+      ],
+      "consecutive_low_damage_wins_at_end": 0,
+      "stop_reason": "Two received hits exceeded the solo criterion."
+    },
+    {
+      "scenario": "beefalo",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "round_ids": [
+        "f8a53059-ea34-4e7a-84a9-bed7f9f1ef4a"
+      ],
+      "consecutive_low_damage_wins_at_end": 0,
+      "stop_reason": "Diagnostic stop after an approach deadlock with zero attacks.",
+      "live_reset_after_interruption": false
+    },
+    {
+      "scenario": "spider_warrior",
+      "adapter_version": "0.5.5",
+      "build_sha256": "21bdaf5850e2ed0be3b3dc78885abf625a0f4ab8be2cf099dfdba177fb3fbd90",
+      "round_ids": [
+        "4258333d-9237-4896-90b0-0e3e8a97a820",
+        "3e075758-8f8b-4d4b-a54b-7335018a3eca"
+      ],
+      "completed_consecutive_low_damage_wins": 1,
+      "required_consecutive_low_damage_wins": 3,
+      "repeatable_low_damage_criterion_met": false,
+      "stopped_after_round": "3e075758-8f8b-4d4b-a54b-7335018a3eca",
+      "stop_reason": "Operator requested pack-up for work during the second attempt.",
+      "live_reset_after_interruption": false,
+      "confounds": [
+        {
+          "kind": "operator_reported_focus_stutter",
+          "description": "The operator reported that Cmd-Tab triggered stutter during the mixed-spider batch. Timing results may be affected by application focus changes.",
+          "root_cause_verified": false
+        }
+      ],
+      "cli_exit_code": 2,
+      "cli_exit_reason": "pack_up_interruption",
+      "server_exit_code": 0,
+      "terminal_saves_archived": true,
+      "baseline_restored_and_hash_verified": true,
+      "baseline_verified_file_count": 17,
+      "client_closed": true
+    }
+  ],
+  "setup_incidents": [
+    {
+      "id": "authentication-dns-before-readiness-2026-11-16",
+      "kind": "setup_failure",
+      "requested_scenario": "spiders",
+      "requested_attempts": 3,
+      "intended_adapter_version": "0.5.5",
+      "combat_round_created": false,
+      "creature_fixture_spawned": false,
+      "primary_failure": {
+        "category": "authentication_dns",
+        "host": "login.kleientertainment.com",
+        "native_curl_error": 6,
+        "ready_timeout_seconds": 90,
+        "process_context": "restricted startup process",
+        "native_exit_code": 0
+      },
+      "secondary_failure": {
+        "category": "baseline_hash_guard",
+        "cause": "The child exited before readiness; the original readiness-gated finalizer skipped restoring its changed dedicated-server profile."
+      },
+      "recovery": {
+        "recovered_at": "2026-11-16T12:43:26.421Z",
+        "failed_startup_evidence_preserved": true,
+        "terminal_saves_archived": true,
+        "exclusive_storage_ownership_verified": true,
+        "native_server_stopped_before_recovery": true,
+        "baseline_restored_and_hash_verified": true,
+        "verified_file_count": 17,
+        "changed_paths_before": [
+          "save/profile"
+        ],
+        "changed_paths_after": [],
+        "world_and_player_snapshot_hashes_unchanged": true
+      },
+      "implementation_fix": {
+        "behavior": "Confirmed child exit triggers owned trial archive/restoration independent of readiness; a process spawn error remains non-restoring.",
+        "server_controller_sha256": "8f715649b310c827da83aa4cdb71d06aff2318541467ae71df16d3d6a85d99b5",
+        "focused_tests_passed": 34,
+        "regressions": [
+          "Authentication failure before readiness preserves terminal profile and restores the prepared baseline.",
+          "Process spawn error releases storage ownership without restoring or modifying trial saves."
+        ]
+      },
+      "next_launch_requirement": "Use the authorized network-enabled process; host DNS resolution was separately verified."
+    }
+  ],
+  "latest_test_run": {
+    "tests_passed": 256,
+    "tests_failed": 0,
+    "tests_skipped": 0,
+    "reported_by": "root_agent",
+    "scope": "Full repository suite before the 0.5.5 ordinary-spider group batch."
+  },
+  "session_status": "stopped_at_operator_request",
+  "final_shutdown": {
+    "requested_by": "operator",
+    "reason": "pack_up_for_work",
+    "final_trial_cli_exit_code": 2,
+    "native_server_exit_code": 0,
+    "terminal_saves_archived": true,
+    "baseline_restored_and_hash_verified": true,
+    "baseline_verified_file_count": 17,
+    "dst_client_running": false,
+    "bridge_running": false,
+    "bridge_listener_present": false,
+    "verification": "Root confirmed native exit and restoration logs, client closed through computer use, and no remaining bridge listener."
+  }
+}

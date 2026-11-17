@@ -1,0 +1,212 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildIdentity, CombatTrial, detectTrialInterruption, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyRuntimeBuild } from '../scripts/combat-trial.mjs';
+import { computeRuntimeBuild } from '../src/runtime-build.mjs';
+import { projectRoot } from '../scripts/paths.mjs';
+
+function observed() {
+  return { lifecycle: 'in_game', player: { prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+    inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } } }, local_control: { encounter: { active: false } } };
+}
+
+test('trial requires observed ordinary loadout, prediction off and real durability', () => {
+  const observation = observed(), baseline = verifyLoadout(observation);
+  assert.equal(baseline.health, 150);
+  observation.inventory.equipped.body.percent = undefined;
+  assert.throws(() => verifyLoadout(observation, baseline), /durability/);
+  observation.inventory.equipped.body.percent = 0.7;
+  assert.throws(() => verifyLoadout(observation, baseline), /baseline/);
+  observation.player.movement_prediction = true;
+  assert.throws(() => verifyLoadout(observation), /OFF/);
+});
+
+test('actor selects only visible, attackable scenario targets, never evaluator fixtures', () => {
+  assert.equal(selectObservedTarget({ evaluator: { targets: [{ target_id: 'oracle', prefab: 'spider', distance: 1 }] } }, 'spider'), null);
+  const targets = [
+    { target_id: 'dead', prefab: 'spider', attackable: true, distance: 1, dead: true },
+    { target_id: 'far', prefab: 'spider', attackable: true, distance: 40 },
+    { target_id: 'seen', prefab: 'spider', attackable: true, distance: 5 },
+    { target_id: 'other', prefab: 'beefalo', attackable: true, distance: 2 },
+  ];
+  assert.equal(selectObservedTarget({ mobs: targets }, 'spider').target_id, 'seen');
+});
+
+test('group scoring requires every client-observed kill as well as independent deaths', () => {
+  const final = observed();
+  const inputs = { scenario: 'spiders', final, timedOut: false, server: { kills: 3, player_kills: 3, hits: 2, healing: 0, player_dead: false },
+    actionResults: [{ status: 'succeeded', result: { killed: true, confirmed_kills: ['1', '2', '3'].map(target_id => ({ target_id, prefab: 'spider' })) } }] };
+  assert.equal(scoreAttempt(inputs).outcome, 'low_damage_win');
+  inputs.actionResults[0].result.confirmed_kills.pop();
+  assert.equal(scoreAttempt(inputs).outcome, 'failed');
+  inputs.server.player_dead = true;
+  assert.equal(scoreAttempt(inputs).outcome, 'death');
+});
+
+test('solo win rejects excess damage, unresolved encounter, time limit and missing native kill', () => {
+  const inputs = { scenario: 'tallbird', final: observed(), timedOut: false, server: { kills: 1, player_kills: 1, hits: 1, healing: 0, player_dead: false }, actionResults: [{ status: 'succeeded', result: { killed: true, confirmed_kills: [{ target_id: 'bird', prefab: 'tallbird' }] } }] };
+  assert.equal(scoreAttempt(inputs).outcome, 'low_damage_win');
+  for (const [key, value] of [['hits', 2], ['kills', 0], ['healing', 1]]) assert.equal(scoreAttempt({ ...inputs, server: { ...inputs.server, [key]: value } }).outcome, 'failed');
+  assert.equal(scoreAttempt({ ...inputs, timedOut: true }).outcome, 'timeout');
+  assert.equal(scoreAttempt({ ...inputs, server: { ...inputs.server, player_kills: 0 } }).outcome, 'failed');
+  inputs.final.local_control.encounter.active = true;
+  assert.equal(scoreAttempt(inputs).outcome, 'failed');
+});
+
+test('MCP terminal failures remain inspectable and traceable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-combat-'));
+  try {
+    const action = { id: 'failed', status: 'failed', result: { trace: [{ kind: 'death' }] } };
+    const trial = new CombatTrial({ manifest: { storage_root: root }, server: new EventEmitter(), client: { callTool: async () => ({ isError: true, structuredContent: { action } }) } });
+    assert.deepEqual(await trial.call('dst_action_status', { id: 'failed' }), { action });
+    const trace = JSON.parse((await readFile(join(root, 'client.jsonl'), 'utf8')).trim());
+    assert.deepEqual(trace.value.action.result.trace, [{ kind: 'death' }]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('trial evidence fingerprints actual controller and bridge source', async () => {
+  const build = await buildIdentity();
+  assert.match(build.sha256, /^[a-f0-9]{64}$/);
+  assert.match(build.files['mod/scripts/dst_mcp/combat.lua'], /^[a-f0-9]{64}$/);
+  assert.ok(Object.hasOwn(build.files, 'src/bridge.mjs'));
+});
+
+test('fixture preparation failure is retained before any reset', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-combat-failure-'));
+  try {
+    const server = new EventEmitter();
+    server.request = async ({ op }) => { throw new Error(`${op}: fixture rejected`); };
+    const observation = observed();
+    observation.adapter = { version: (await readFile(join(projectRoot, 'mod/modmain.lua'), 'utf8')).match(/local adapter_version = "([^"]+)"/)[1] };
+    const manifest = { run_id: 'run', storage_root: root, baseline: { player: verifyLoadout(observation) } };
+    const trial = new CombatTrial({ manifest, server, client: {}, onProgress() {} });
+    const runtime_build = await computeRuntimeBuild();
+    trial.observe = async () => ({ connected: true, lifecycle: 'in_game', runtime_build, observation });
+    const result = await trial.attempt('spider', 0);
+    assert.equal(result.outcome, 'unscored');
+    assert.equal(result.fixture_ready, false);
+    assert.equal(result.evaluation_available, false);
+    assert.equal(result.evaluator, null);
+    assert.equal(result.hits, null);
+    assert.match(result.failure, /fixture rejected/);
+    assert.equal(JSON.parse(await readFile(join(root, 'attempts', result.round_id, 'result.json'), 'utf8')).round_id, result.round_id);
+    assert.equal(JSON.parse((await readFile(join(root, 'results.jsonl'), 'utf8')).trim()).outcome, 'unscored');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('typed cancellation or matching native revocation interrupts; combat failure and death do not', () => {
+  const state = { connected: true, session: 'same', lifecycle: 'in_game', observation: observed() };
+  assert.equal(detectTrialInterruption({ state, action: { status: 'cancelled', error: 'Unrecognized localized reason' } }).kind, 'control_cancelled');
+  state.observation.local_control = { revoked_status: 'cancelled', revoked_owner_id: 'owner', revoked_reason: 'Custom reason' };
+  assert.equal(detectTrialInterruption({ state, ownerIds: ['owner'] }).source, 'native_revocation');
+  assert.equal(detectTrialInterruption({ state, ownerIds: ['different'] }), null);
+  state.observation.local_control.revoked_status = 'failed';
+  assert.equal(detectTrialInterruption({ state, ownerIds: ['owner'], action: { status: 'failed', error: 'Attack failed' } }), null);
+  assert.equal(detectTrialInterruption({ state: { ...state, lifecycle: 'ghost' }, expectedSession: 'same' }), null);
+  assert.equal(detectTrialInterruption({ state: { ...state, connected: false } }).kind, 'client_disconnected');
+  assert.equal(detectTrialInterruption({ state, expectedSession: 'other' }).kind, 'world_changed');
+  assert.equal(detectTrialInterruption({ state: { ...state, active_action: 'other-command' }, ownerIds: ['owner'] }).kind, 'control_replaced');
+  assert.equal(detectTrialInterruption({ state: { ...state, active_play: { id: 'other-play' } }, ownerIds: ['owner'] }).kind, 'control_replaced');
+});
+
+test('continue-after-failure never resets or resumes after takeover, but permits ordinary failed combat', async () => {
+  for (const interrupted of [true, false]) {
+    let attempts = 0, restores = 0;
+    const fake = {
+      async attempt() { attempts += 1; return { outcome: attempts === 1 ? interrupted ? 'interrupted' : 'failed' : 'low_damage_win', build: { sha256: 'build' }, interruption: interrupted ? { kind: 'control_cancelled', stop_batch: true } : null }; },
+      async restore() { restores += 1; },
+    };
+    const result = await runTrialSeries(fake, { scenario: 'spider', attempts: 2, continueAfterFailure: true });
+    assert.equal(attempts, interrupted ? 1 : 2);
+    assert.equal(restores, interrupted ? 0 : 2);
+    assert.equal(Boolean(result.interruption), interrupted);
+  }
+});
+
+test('unavailable evaluator preserves unknown metrics instead of fabricated zeroes', () => {
+  const result = scoreAttempt({ scenario: 'spider', server: null, final: observed(), actionResults: [], timedOut: false });
+  assert.equal(result.outcome, 'unscored');
+  for (const field of ['hits', 'healing', 'server_kills', 'server_player_kills', 'elapsed']) assert.equal(result[field], null, field);
+});
+
+async function mockTrial(root, server) {
+  const observation = observed();
+  observation.adapter = { version: (await readFile(join(projectRoot, 'mod/modmain.lua'), 'utf8')).match(/local adapter_version = "([^"]+)"/)[1] };
+  observation.mobs = [{ target_id: '123', prefab: 'spider', attackable: true, distance: 12 }];
+  const state = { session: 'same', connected: true, lifecycle: 'in_game', runtime_build: await computeRuntimeBuild(), observation };
+  const trial = new CombatTrial({ manifest: { run_id: 'run', storage_root: root, baseline: { player: verifyLoadout(observation) } }, server, client: {}, onProgress() {} });
+  trial.observe = async () => state;
+  return { trial, state };
+}
+
+test('manual takeover is retained and latched before any live reset or later gameplay command', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-takeover-'));
+  try {
+    const server = new EventEmitter(), operations = [];
+    server.request = async ({ op }) => { operations.push(op); return op === 'trial_score' ? { hits: 0, kills: 0, player_kills: 0, healing: 0, player_dead: false, elapsed: 0.1 } : {}; };
+    const { trial, state } = await mockTrial(root, server);
+    const cancelled = { id: 'attack', owner_id: 'attack', status: 'cancelled', error: 'Manual mouse input took control', result: { outcome: 'cancelled' } };
+    const calls = [];
+    trial.call = async name => {
+      calls.push(name);
+      if (name === 'dst_attack') { state.observation.local_control = { revoked_status: 'cancelled', revoked_owner_id: 'attack', revoked_reason: cancelled.error }; return { id: 'attack', owner_id: 'attack' }; }
+      if (name === 'dst_action_status') return { action: cancelled };
+      throw new Error('Unexpected gameplay command');
+    };
+    const result = await trial.attempt('spider', 0);
+    assert.equal(result.outcome, 'interrupted');
+    assert.equal(result.interruption.kind, 'control_cancelled');
+    assert.equal(result.interruption.source, 'native_revocation');
+    assert.equal(result.interruption.restore_allowed, false);
+    assert.equal(result.actions[0].error, cancelled.error);
+    assert.deepEqual(calls, ['dst_attack', 'dst_action_status']);
+    await assert.rejects(trial.restore(), /new explicit run/);
+    await assert.rejects(trial.attempt('spider', 1), /new explicit run/);
+    assert.equal(operations.includes('rollback'), false);
+    assert.equal(JSON.parse(await readFile(join(root, 'attempts', result.round_id, 'result.json'), 'utf8')).interruption.kind, 'control_cancelled');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('server shutdown records an interrupted unknown evaluation and skips trial_end and gameplay stop', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-shutdown-'));
+  try {
+    const server = new EventEmitter(), operations = [];
+    server.request = async ({ op }) => { operations.push(op); assert.equal(op, 'trial_spawn'); server.stopping = true; return {}; };
+    const { trial } = await mockTrial(root, server);
+    const result = await trial.attempt('spider', 0);
+    assert.equal(result.outcome, 'interrupted');
+    assert.equal(result.interruption.kind, 'server_shutdown');
+    assert.equal(result.evaluation_available, false);
+    assert.equal(result.evaluator, null);
+    assert.equal(result.hits, null);
+    assert.equal(result.server_kills, null);
+    assert.deepEqual(operations, ['trial_spawn']);
+    await assert.rejects(trial.restore(), /new explicit run/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('a new owner appearing after combat prevents live cleanup and rollback', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-late-owner-'));
+  try {
+    const server = new EventEmitter();
+    server.request = async () => { throw new Error('No server reset is permitted after takeover.'); };
+    const { trial, state } = await mockTrial(root, server);
+    trial.roundSession = 'same'; trial.roundOwnerIds = ['completed-trial-action'];
+    state.active_action = 'new-user-action'; state.observation.local_control = { owner_id: 'new-user-action' };
+    trial.action = async () => { throw new Error('No gameplay stop is permitted after takeover.'); };
+    await assert.rejects(trial.restore(), /new explicit run/);
+    assert.equal(trial.interruption.kind, 'control_replaced');
+    assert.equal(trial.interruption.owner_id, 'new-user-action');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('scoring refuses an old running bridge or native adapter revision', async () => {
+  const runtime_build = await computeRuntimeBuild(), version = (await readFile(join(projectRoot, 'mod/modmain.lua'), 'utf8')).match(/local adapter_version = "([^"]+)"/)[1];
+  const state = { runtime_build, observation: { adapter: { version } } };
+  await verifyRuntimeBuild(state);
+  await assert.rejects(verifyRuntimeBuild({ ...state, runtime_build: { ...runtime_build, sha256: 'stale' } }), /restart it/);
+  await assert.rejects(verifyRuntimeBuild({ ...state, observation: { adapter: { version: 'old' } } }), /restart the client/);
+});

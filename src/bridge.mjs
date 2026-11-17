@@ -3,11 +3,14 @@ import { SurvivalTasks } from './tasks.mjs';
 import { PlaySessions } from './play.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
+const gameplay = new Set(['move_to', 'harvest', 'work', 'craft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite']);
 
 export class GameBridge {
-  constructor({ clock = Date.now, trace = () => {} } = {}) {
+  constructor({ clock = Date.now, trace = () => {}, runtimeBuild = null } = {}) {
     this.clock = clock;
     this.trace = trace;
+    this.runtimeBuild = runtimeBuild;
+    this.id = randomUUID();
     this.session = null;
     this.retired = new Set();
     this.sequence = -1;
@@ -17,15 +20,65 @@ export class GameBridge {
     this.actions = new Map();
     this.active = null;
     this.pendingStop = null;
+    this.disengage = null;
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
   }
 
+  ownerId() {
+    if (this.pendingStop || this.active?.verb === 'stop') return null;
+    return (this.play.active?.phase === 'playing' ? this.play.active.id : null) ?? this.tasks.active?.playId ?? this.tasks.active?.id ?? this.active?.owner_id ?? null;
+  }
+
+  localEncounter() {
+    const encounter = this.observation.local_control?.encounter;
+    return encounter?.active === true ? encounter : null;
+  }
+
+  localSuspended() {
+    return Boolean(this.localEncounter() || this.observation.local_control?.paused === true);
+  }
+
+  foreignOwner() {
+    const local = this.observation.local_control;
+    return Boolean(local?.owner_id && (local.orphaned || local.owner_id !== this.ownerId()));
+  }
+
+  detached() {
+    return this.lifecycle === 'in_game' && this.ownerId() !== null && this.clock() - this.lastSeen >= 5000;
+  }
+
+  requestDisengage(reason) {
+    const owner = this.ownerId();
+    if (owner && !this.disengage) this.disengage = { owner_id: owner, reason };
+  }
+
+  control() {
+    const owner = this.ownerId();
+    return { bridge_id: this.id, owner_id: owner,
+      intent: this.disengage?.owner_id === owner && owner ? 'disengage' : owner ? 'run' : 'release' };
+  }
+
   expire() {
+    // During a transport gap the client may have entered defense since the last
+    // packet. Do not queue a stop based on an obsolete view of that encounter.
+    if (this.detached()) return;
+    if (this.disengage && !this.localSuspended()) {
+      const { owner_id: owner, reason } = this.disengage;
+      this.disengage = null;
+      if (this.active?.owner_id === owner) this.finish(this.active, 'failed', undefined, reason);
+      if ((this.tasks.active?.playId ?? this.tasks.active?.id) === owner) this.tasks.finish(this.tasks.active, 'failed', reason, 'deadline');
+      if (this.play.active?.id === owner) this.play.finish(this.play.active, 'failed', reason, 'deadline');
+      this.queueStop(owner);
+    }
     const job = this.active;
     if (job && this.clock() > job.deadline) {
-      this.finish(job, 'failed', undefined, 'Action timed out; observe the game before retrying.');
-      if (job.verb !== 'join') this.pendingStop = this.session;
+      if (this.localSuspended() && job.owner_id === this.observation.local_control?.owner_id) {
+        this.requestDisengage('Action reached its time budget; finish the encounter by disengaging.');
+      } else {
+        this.finish(job, 'failed', undefined, 'Action timed out; observe the game before retrying.');
+        if (job.verb !== 'join') this.queueStop(job.owner_id);
+      }
     }
     this.tasks.expire();
     this.play.expire();
@@ -36,10 +89,12 @@ export class GameBridge {
     const age = this.session ? this.clock() - this.lastSeen : null;
     return {
       connected: age !== null && age < 5000,
-      session: this.session,
-      age_ms: age,
-      lifecycle: this.lifecycle,
+      runtime_build: this.runtimeBuild,
+      session: this.session, age_ms: age, lifecycle: this.lifecycle,
       observation: this.observation,
+      local_control: this.observation.local_control ?? null,
+      autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
+        : this.observation.local_control?.paused ? 'paused' : this.localEncounter() ? 'defending' : this.ownerId() ? 'active' : 'idle' },
       active_action: this.active?.id ?? null,
       active_task: this.tasks.active ? this.tasks.public(this.tasks.active) : null,
       active_play: this.play.active ? this.play.public(this.play.active) : null,
@@ -57,7 +112,7 @@ export class GameBridge {
 
   publicAction(job) {
     return {
-      id: job.id, verb: job.verb, status: job.status,
+      id: job.id, verb: job.verb, status: job.status, owner_id: job.owner_id ?? null,
       created_at: job.created_at, finished_at: job.finished_at,
       result: job.result, error: job.error, args: { ...job.args, ...(job.args?.password ? { password: '[redacted]' } : {}) },
     };
@@ -70,9 +125,19 @@ export class GameBridge {
     return this.publicAction(job);
   }
 
+  queueStop(owner = this.ownerId()) {
+    this.pendingStop = { session: this.session, owner_id: owner ?? this.observation.local_control?.owner_id ?? null };
+  }
+
   cancelNative(reason) {
+    if (this.localEncounter() && this.ownerId() && this.lifecycle === 'in_game'
+      && !this.observation.observation_failed && this.observation.player?.health?.current !== 0) {
+      this.requestDisengage(reason);
+      return;
+    }
+    const owner = this.ownerId();
     if (this.active) this.finish(this.active, 'cancelled', undefined, reason);
-    this.pendingStop = this.session;
+    this.queueStop(owner);
   }
 
   command(verb, args, { taskId, playId } = {}) {
@@ -80,7 +145,9 @@ export class GameBridge {
     if (!state.connected && (verb !== 'stop' || !this.session)) throw new Error('DST client bridge is disconnected. Open DST with the local mod enabled.');
     if (verb === 'join' && state.lifecycle !== 'frontend') throw new Error('Join requires the authenticated main menu.');
     if (verb === 'select_character' && state.lifecycle !== 'character_select') throw new Error('Character selection is not open.');
-    if (['move_to', 'harvest', 'work', 'craft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite'].includes(verb) && state.lifecycle !== 'in_game') throw new Error('The player must be alive and in the game.');
+    if (gameplay.has(verb) && state.lifecycle !== 'in_game') throw new Error('The player must be alive and in the game.');
+    if (verb !== 'stop' && this.foreignOwner()) throw new Error('The client still owns an earlier encounter. Observe its safe completion or use dst_stop; it cannot be adopted.');
+    if (verb !== 'stop' && this.localSuspended()) throw new Error('Local defense or a blocking screen owns the client; wait for it to resume.');
     if (this.play.active && verb !== 'stop' && this.play.active.id !== playId
       && !(taskId === this.tasks.active?.id && this.tasks.active?.playId === this.play.active.id)) {
       throw new Error('Automatic play is active. Use dst_stop before taking manual control.');
@@ -92,24 +159,70 @@ export class GameBridge {
       this.play.cancel();
       this.tasks.cancel();
       this.pendingStop = null;
+      this.disengage = null;
       if (this.active) this.finish(this.active, 'cancelled', undefined, 'Cancelled by stop request.');
     }
+    const id = randomUUID();
     const job = {
-      id: randomUUID(), verb, args, status: 'queued',
-      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 95000 : 45000),
+      id, verb, args, status: 'queued',
+      owner_id: gameplay.has(verb) ? playId ?? this.tasks.active?.playId ?? taskId ?? id : null,
+      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : 45000),
       session: this.session,
     };
     this.actions.set(job.id, job);
     this.active = job;
-    // Keep bounded recent command history, but never evict the active command.
     while (this.actions.size > 200) this.actions.delete(this.actions.keys().next().value);
-    this.trace({ event: 'command', id: job.id, verb, args: { ...args, ...(args.password ? { password: '[redacted]' } : {}) } });
+    this.trace({ event: 'command', id: job.id, verb, owner_id: job.owner_id,
+      args: { ...args, ...(args.password ? { password: '[redacted]' } : {}) } });
     return this.publicAction(job);
   }
 
+  reconcileLocal(previousSeen, previousControl, results) {
+    const local = this.observation.local_control;
+    const owner = this.ownerId();
+    const revoked = local?.revoked_owner_id;
+    if (revoked && [owner, this.active?.owner_id, this.pendingStop?.owner_id].includes(revoked)) {
+      const failed = local.revoked_status === 'failed';
+      const status = failed ? 'failed' : 'cancelled';
+      const reason = local.revoked_reason ?? 'Native manual takeover revoked automatic control.';
+      const death = this.lifecycle === 'ghost' || this.observation.player?.health?.current === 0;
+      const kind = death ? 'death' : this.lifecycle !== 'in_game' ? 'session' : 'fatal';
+      if (this.active?.owner_id === revoked) {
+        const result = results.find(result => result.id === this.active.id);
+        this.finish(this.active, status, result?.result, reason);
+      }
+      if (this.tasks.active) this.tasks.finish(this.tasks.active, status, reason, failed ? kind : undefined);
+      if (this.play.active) this.play.finish(this.play.active, status, reason,
+        failed ? death ? 'ghost' : this.lifecycle !== 'in_game' ? 'disconnected' : 'native_fault' : undefined);
+      this.pendingStop = null;
+      this.disengage = null;
+      return;
+    }
+    // Work deadlines measure work time, not time spent in locally owned defense
+    // or a map screen. Pause across detached gaps too: native defense may have
+    // already ended and resumed the work before this returning packet. Native
+    // work deadlines still enforce the actual action budget.
+    const job = this.active;
+    if (job && job.owner_id && local?.owner_id === job.owner_id
+      && (local.paused || previousControl?.paused
+        || job.verb !== 'attack' && (this.localEncounter() || previousControl?.encounter?.active
+          || this.clock() - previousSeen >= 5000))) {
+      job.deadline += Math.max(0, this.clock() - previousSeen);
+    }
+    const task = this.tasks.active;
+    if (task?.deadline !== null && task?.deadline !== undefined
+      && (task.playId ?? task.id) === local?.owner_id
+      && (local.paused || previousControl?.paused
+        || task.child && [local.suspended_command_id, previousControl?.suspended_command_id].includes(task.child))) {
+      task.deadline += Math.max(0, this.clock() - previousSeen);
+    }
+  }
+
   exchange(data) {
-    this.expire();
+    // Reject stale sessions/sequences before touching ownership, deadlines or
+    // cancellation. Fresh local encounter state must precede expiry decisions.
     if (this.retired.has(data.session)) throw new Error('Stale client session');
+    let previousSeen = this.lastSeen, previousControl = this.observation.local_control;
     if (this.session !== data.session) {
       this.play.sessionChanged(data.session, data.lifecycle);
       if (this.session) this.retired.add(this.session);
@@ -117,54 +230,62 @@ export class GameBridge {
       if (job && job.verb !== 'join') this.finish(job, 'failed', undefined, 'Game session changed; observe before issuing another action.');
       if (this.tasks.active) this.tasks.finish(this.tasks.active, 'failed', 'Game session changed; task cannot resume in another world.');
       this.pendingStop = null;
+      this.disengage = null;
       this.session = data.session;
       this.sequence = -1;
+      previousSeen = this.clock();
+      previousControl = null;
       this.trace({ event: 'session', session: data.session });
     }
-    if (data.seq <= this.sequence) return { ack_seq: data.seq, command: null };
+    if (data.seq <= this.sequence) return { ack_seq: data.seq, command: null, control: this.control() };
     this.sequence = data.seq;
     this.lastSeen = this.clock();
     this.lifecycle = data.lifecycle;
     this.observation = data.observation;
+    this.reconcileLocal(previousSeen, previousControl, data.results);
     for (const result of data.results) {
       const job = this.actions.get(result.id);
       if (!job || terminal.has(job.status)) continue;
       if (job.verb === 'join' && result.status === 'succeeded' && result.result?.connection_started) {
         job.status = 'connecting';
-      } else {
-        this.finish(job, result.status, result.result, result.error);
-      }
+      } else this.finish(job, result.status, result.result, result.error);
     }
-    // A resumed player entity can replicate before the loading UI releases
-    // controls. Keep join pending until ordinary gameplay actions are usable.
+    if (this.active && gameplay.has(this.active.verb)
+      && (this.lifecycle !== 'in_game' || this.observation.observation_failed || this.observation.player?.health?.current === 0)) {
+      this.finish(this.active, 'failed', undefined, 'Player lifecycle or observation changed; native control disarmed.');
+    }
     const joinReady = this.lifecycle === 'character_select'
       || (this.lifecycle === 'in_game' && !this.observation.observation_failed
         && this.observation.player?.controls_enabled === true);
     if (this.active?.verb === 'join' && this.active.status === 'connecting' && joinReady) {
       this.finish(this.active, 'succeeded', { lifecycle: this.lifecycle });
     }
-    if (this.pendingStop === this.session && !this.active) {
-      // Cancellation must reach native controls, including after a disconnected
-      // client reconnects. A bridge-only terminal result cannot stop walking.
-      const stop = { id: randomUUID(), verb: 'stop', args: {}, status: 'queued',
+    this.expire();
+    if (this.pendingStop?.session === this.session && !this.active) {
+      const stop = { id: randomUUID(), verb: 'stop', args: {}, status: 'queued', owner_id: this.pendingStop.owner_id,
         created_at: this.clock(), deadline: this.clock() + 45000, session: this.session };
       this.pendingStop = null;
       this.actions.set(stop.id, stop);
       this.active = stop;
     }
-    try { this.tasks.update(); this.play.update(); }
-    catch (error) {
+    try {
+      if (!this.foreignOwner() && !this.localSuspended()) { this.tasks.update(); this.play.update(); }
+      else if (this.lifecycle !== 'in_game' || this.observation.observation_failed || this.observation.player?.health?.current === 0) {
+        this.tasks.update(); this.play.update();
+      }
+    } catch (error) {
       if (this.tasks.active) this.tasks.finish(this.tasks.active, 'failed', `Survival planner failed: ${error.message}`);
       if (this.play.active) this.play.fail(`Automatic play failed: ${error.message}`, 'planner_error');
       this.cancelNative('Survival planner failed; native stop requested.');
     }
     const job = this.active;
     let command = null;
-    if (job && ['queued', 'running'].includes(job.status) && job.session === this.session) {
+    if (job && ['queued', 'running'].includes(job.status) && job.session === this.session
+      && (job.verb === 'stop' || !this.foreignOwner())) {
       job.status = 'running';
-      command = { id: job.id, verb: job.verb, args: job.args };
+      command = { id: job.id, verb: job.verb, args: job.args, owner_id: job.owner_id };
     }
     this.trace({ event: 'observation', session: this.session, seq: data.seq, lifecycle: this.lifecycle, observation: this.observation });
-    return { ack_seq: data.seq, command };
+    return { ack_seq: data.seq, command, control: this.control() };
   }
 }

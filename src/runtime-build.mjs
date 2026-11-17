@@ -1,0 +1,17 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+
+export const runtimeFiles = Object.freeze([
+  'src/bridge.mjs', 'src/navigation.mjs', 'src/play.mjs', 'src/runtime-build.mjs',
+  'src/server.mjs', 'src/survival.mjs', 'src/tasks.mjs', 'src/tools.mjs',
+]);
+
+// A startup snapshot, not a live disk fingerprint: edits require a restart.
+export async function computeRuntimeBuild(root = new URL('../', import.meta.url)) {
+  const sources = await Promise.all(runtimeFiles.map(file => readFile(new URL(file, root))));
+  const hash = createHash('sha256');
+  for (const [index, source] of sources.entries()) {
+    hash.update(runtimeFiles[index]).update('\0').update(source).update('\0');
+  }
+  return Object.freeze({ sha256: hash.digest('hex'), files: runtimeFiles });
+}

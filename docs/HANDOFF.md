@@ -4,6 +4,172 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Combat trial layer in progress (November 15–16, 2026)
+
+The operator now explicitly authorizes controlled trial worlds with server-side
+equipment/mob setup and native checkpoint reset, plus agent-directed progression
+rollback after preserving failure evidence. These permissions supersede the
+earlier natural-encounter-only restrictions below. Trial actor decisions still
+use client-visible state and normal native actions; setup/evaluator data must
+not become a combat oracle. Ordinary worlds retain normal save-on-shutdown.
+
+The revised initial matrix is single spiders, spider/warrior groups, tallbirds
+including the natural hostility opener, and **single beefalo only**. Beefalo
+herd combat is deferred. Feeding one beefalo grass or a twig and leading it
+away is a separate future isolation capability. Use axe plus log suit, normal
+damage/wear, and Lag Compensation OFF. Target five consecutive solo wins with
+at most one received hit, and three consecutive spider-group wins with at most
+two received hits, across varied starting geometry. Preserve failures and do
+not equate controller/unit tests or controlled trials with survival acceptance.
+
+Client-owned combat must retain control through ordinary native action failures,
+including during gathering/travel defense. Active opponents must not be added
+to generic failed-resource target exclusions. Temporary MCP loss must not abandon
+an encounter; explicit stop, manual takeover and actual game/world changes still
+disarm it. Implementation and live calibration are underway.
+
+The first controlled live series on adapter **0.5.1** passed five consecutive
+single-spider trials with zero received hits, 150 final health, intact log suit,
+and four axe uses each. Distances were 12, 16, 20, 14 and 18 units with varied
+bearings; elapsed times were approximately 6.2–9.0 seconds. Both the client and
+independent server evaluator recorded the deaths. This is single-spider proof;
+tallbirds, beefalo and spider groups still need live calibration/acceptance.
+Raw evidence is in ignored `.local/combat-trials/mac-combat-01/`.
+
+The first controlled tallbird trial on that build ended in death after 36.1
+seconds and ten received hits, with zero creature kills. The client retained
+encounter ownership throughout. The trace showed overly close approach/bait
+distances and a second swing overlapping the bird's next windup; native timing
+calibration is continuing. The failed attempt was recorded before the baseline
+was restored. Do not describe this as tallbird acceptance.
+
+Adapter **0.5.2** fixed the attack-window timing but over-retreated: its tallbird
+attempt timed out at 180.1 seconds with zero hits received and only twelve axe
+uses. Adapter **0.5.3** bounded the retreat and killed two tallbirds in 99.2 and
+89.8 seconds. The first was a zero-hit win; the second received two hits and
+failed the one-hit acceptance limit. Both deaths were observed by the client
+and attributed to Wilson by the independent evaluator. Tiny bait waypoints let
+the pursuing bird close too far before commitment in the failed repeat.
+
+The same build killed a single beefalo in 55.9 seconds but received six hits
+(110 final health, 48% log-suit durability). Its sixth swing repeatedly overlapped
+the next attack. The first two-spider/one-warrior trial ended in death after
+51.0 seconds and 24 received hits, with no creature kills. An obsolete dodge
+endpoint left Wilson stationary during later attackers' commitments; radial
+retreat also failed to handle the warrior's leap. These failures are retained
+in [combat evidence](../validation.combat.mac.json). Further native corrections
+and repeatable acceptance remain underway; none of these scenarios is accepted
+yet. Each trial restored the separate prepared baseline after evidence capture.
+
+Adapter **0.5.4** preserves spacing while baiting,
+anchors beefalo attack windows to observed commitment, refreshes evasion on a
+different attacker's commitment, uses the warrior's visible leap direction,
+and consumes damage recovery before choosing a new attack window. The full
+preflight suite passed **248 tests with zero failures or skips**, including
+both installed-game Lua harnesses. Repeatable live acceptance remains separate.
+
+Its five single-spider trials again passed with zero hits and intact armor.
+The later tallbird and beefalo attempts were cancelled by manual mouse input;
+the operator confirmed the clicks may have been theirs. The tallbird received
+two hits before cancellation, while the beefalo had not yet fought. A following
+three-spider attempt was stopped with the batch. Its server evaluator was
+unavailable, so default zero values in the original raw interruption result
+must not be treated as a score. The native trace showed one swing and 97 dodges,
+exposing an attack-window stalemate. All attempts and terminal saves are retained.
+The harness now stops the entire batch on manual takeover,
+even with continue-after-failure, and records missing evaluation as unknown.
+
+The operator now requests skipping routine single-spider repeats except after
+major combat refactors. Restart the client between scenario batches: early
+matches looked smooth, with stutter beginning during tallbird combat after
+tabbing away. This does not establish the cause of the Mac performance issue.
+Adapter **0.5.5** implements a one-swing buffered opening during visible tallbird
+hostility warmup, including re-engagement. Buffered approach retains terrain
+and light checks; ordinary punish allows 1.0 seconds for the observed native
+swing/movement delay. Safe dodge candidates favor the witnessed nest or initial
+engagement area and require at least 3.8 units of endpoint clearance. Spider
+groups select the nearest approaching ordinary spider, sustain stunlock, and
+evade another participant's actual nearby strike instead of letting stale
+cooldown estimates suppress every attack.
+
+Committed tallbird dodges also project separation at the visible strike time,
+using normal 6-unit/second travel and a 0.15-second input allowance, before
+applying the nest preference. Endpoint clearance alone allowed a sideways
+route that reached safety too late. If no candidate meets the projection, the
+existing fallback is explicitly traced with its predicted strike separation.
+
+The source is frozen after **256 passing tests, zero failures and zero skips**,
+including both installed-game Lua harnesses. After the operator unlocked the
+Mac, **0.5.5 passed three consecutive three-spider trials** at varied bearings
+and distances: 21.30, 13.03 and 15.33 seconds, all with zero hits, three
+client-observed/server-attributed kills, 150 health and intact log suit. The
+nearest-spider stunlock and secondary-strike preemption appeared in the trace.
+The batch exited 0 and its archived terminal saves and restored baseline were
+hash-verified.
+Routine single-spider repeats are no longer required. Raw logs are large;
+stream client.jsonl rather than loading it into one JavaScript string.
+
+The remaining 0.5.5 probes found concrete next changes. A tallbird died after
+103.53 seconds, but two received hits failed the one-hit limit. Five taunt
+openings landed; the initial farther opening was preempted when the bird
+committed before Wilson swung. Bait movement still retreats radially, pulling
+the fight about 50 units from the nest despite the new dodge preference.
+A single-beefalo probe never attacked: native movement stopped at 2.60565 units,
+outside the 2.5-unit attack range but inside the 0.15-unit arrival tolerance.
+The controller repeatedly stopped instead of issuing ATTACK. The agent stopped
+that diagnostic after 115.53 seconds; full health/equipment and zero hits/kills
+were scored and retained.
+
+The first mixed two-spider/one-warrior fight killed all three with zero hits in
+89.03 seconds. A second was interrupted for the operator's requested pack-up:
+two server-attributed kills, one received hit, 146 health, 95% armor. The
+operator reported stutter begins immediately after Cmd-Tab away from DST and
+persists until client restart, including during this mixed series. Treat this
+as a useful reproducible operator observation, not proven root cause. Retain
+the scores but rerun fresh/focused for repeated mixed-group acceptance.
+
+Operator follow-up for the next session: retry **two axe swings per tallbird
+recovery window** in a freshly restarted client kept continuously focused.
+The operator suspects the earlier failures may depend on stutter; this is an
+untested hypothesis, not grounds to discard recorded failures or conclude that
+two swings are always safe. Compare actual swing/dodge timing and received hits
+under those conditions before settling on a one-swing policy.
+
+The operator also explicitly observed **no circling at all** in the last
+tallbird trial. The anchor-biased dodge did not deliver the intended movement;
+the fight again became unreliable at maximum pursuit distance from the nest.
+Fix and verify the actual bait-and-dodge path around the witnessed nest, record
+nest distance, and distinguish pursuit-limit resets from attack-timing failures.
+
+**Session stopped at the operator's request; no 0.5.6 edits were started.**
+The owned server exited 0, terminal saves were archived, and the immutable
+baseline was restored and hash-verified. DST and the local MCP bridge were
+closed. Historical worlds remain untouched. Next implementation should add
+persistent safe tallbird bait arcs, dispatch native ATTACK inside the arrival
+tolerance, and replace the warrior's one-hit cap with repeated attacks (up to
+six when the observed recovery window permits). Shorten close-melee retreat
+while retaining the projected diagonal route for an observed leap. Preserve
+actual-commit preemption, source/build binding, and fresh-client verification.
+The combat implementation, tests, docs and evidence remain uncommitted on
+codex/productive-survival-mac. The earlier movement-probe baseline was committed
+as 08f704c at the operator's request. No combat changes were pushed.
+
+The first resumed server launch lacked network access and failed Klei login DNS
+before readiness. It changed only save/profile; world and player snapshots were
+unchanged. Finalization now archives/restores owned trial storage on confirmed
+child exit even if readiness never occurred. Evidence was preserved and all 17
+baseline hashes restored. Network-enabled launch then authenticated normally.
+Run real server/MCP lifecycle commands with the needed host network access.
+
+Live setup first exposed DST's strict-global check in the server console; the
+harness now uses explicit state storage and retains failure evidence. It also
+showed that this Mac engine writes player/world saves after `c_shutdown(false)`.
+The runner therefore captures a hash-verified immutable prepared baseline,
+archives terminal saves after confirmed server exit, and restores only the
+manifested trial save subtrees. Five native between-round resets and the final
+post-exit baseline restoration were verified in the spider series. Normal
+progression shutdown retains ordinary saves.
+
 ## Mac movement timing comparison (November 15, 2026)
 
 After a computer restart the operator reported smooth DST play until MCP was

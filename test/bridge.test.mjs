@@ -65,16 +65,19 @@ test('joining an already active world cannot report a false success', () => {
   b.exchange(packet('a', 3, 'in_game'));
   assert.notEqual(b.action(job.id).status, 'succeeded');
 });
-test('disconnects reject actions and expired work is never resent', () => {
+test('transport loss retains ownership; a fresh idle frame expires unfinished work', () => {
   let time = 1000;
   const b = new GameBridge({ clock: () => time });
   b.exchange(packet('a', 1));
   const job = b.command('move_to', { x: 1, z: 2 });
   time += 46000;
-  assert.equal(b.action(job.id).status, 'failed');
+  assert.equal(b.action(job.id).status, 'queued');
+  assert.equal(b.snapshot().autonomy.state, 'detached');
+  assert.equal(b.pendingStop, null);
   assert.throws(() => b.command('harvest', { target_id: '12' }), /disconnected/);
   const stop = b.exchange(packet('a', 2)).command;
-  assert.equal(stop.verb, 'stop', 'A timed out action must release real native controls on reconnect');
+  assert.equal(b.action(job.id).status, 'failed');
+  assert.equal(stop.verb, 'stop', 'Fresh evidence of no local defense permits timeout cleanup.');
   assert.notEqual(stop.id, job.id);
 });
 
@@ -89,17 +92,125 @@ test('stop cancels a disconnected direct action locally and is delivered on reco
   assert.equal(b.exchange(packet('a', 2)).command.id, stop.id);
 });
 
-test('native combat has time for a large-prey trial without extending ordinary actions', () => {
+test('attack deadline requests local disengagement and ends only after observed clearance', () => {
   let time = 1000;
   const b = new GameBridge({ clock: () => time });
   b.exchange(packet('a', 1));
   const attack = b.command('attack', { target_id: '12' });
-  for (let seq = 2; seq <= 21; seq++) {
+  const local = { owner_id: attack.owner_id, encounter: { active: true, phase: 'counter', target_id: '12' } };
+  for (let seq = 2; seq <= 48; seq++) {
     time += 4000;
-    b.exchange(packet('a', seq));
+    const reply = b.exchange({ ...packet('a', seq), observation: { local_control: local } });
+    assert.equal(reply.command.id, attack.id);
   }
   assert.equal(b.action(attack.id).status, 'running');
-  time += 16000;
+  assert.equal(b.control().intent, 'disengage');
+  assert.equal(b.pendingStop, null);
+  const cleared = b.exchange({ ...packet('a', 49), observation: { local_control: { owner_id: attack.owner_id, encounter: null } } });
   assert.equal(b.action(attack.id).status, 'failed');
-  assert.match(b.action(attack.id).error, /timed out/);
+  assert.equal(cleared.command.verb, 'stop');
+});
+
+test('same-owner combat reconciles 5s and 95s outages before deadline processing', () => {
+  for (const gap of [5000, 95000, 190000]) {
+    let time = 1000;
+    const b = new GameBridge({ clock: () => time });
+    b.exchange(packet('a', 1));
+    const attack = b.command('attack', { target_id: 'bird' });
+    const local_control = { owner_id: attack.owner_id, encounter: { active: true, phase: 'bait', target_id: 'bird' } };
+    b.exchange({ ...packet('a', 2), observation: { local_control } });
+    time += gap;
+    assert.equal(b.action(attack.id).status, 'running');
+    assert.equal(b.snapshot().autonomy.state, 'detached');
+    const response = b.exchange({ ...packet('a', 3, 'in_game', [{ id: attack.id, status: 'succeeded', result: { killed: true, outcome: 'killed' } }]),
+      observation: { local_control: { owner_id: attack.owner_id, encounter: null } } });
+    assert.equal(b.action(attack.id).status, 'succeeded', 'A fresh completed result wins over the old deadline.');
+    assert.equal(response.command, null);
+    assert.equal(response.control.intent, 'release');
+    assert.equal(b.pendingStop, null);
+    assert.throws(() => b.command('harvest', { target_id: 'grass' }), /earlier encounter/);
+    b.exchange({ ...packet('a', 4), observation: { local_control: { owner_id: null, encounter: null } } });
+    const next = b.command('harvest', { target_id: 'grass' });
+    assert.notEqual(next.owner_id, attack.owner_id);
+  }
+});
+
+test('cold bridges observe orphaned encounters without adopting their owner or commands', () => {
+  const b = new GameBridge();
+  const local_control = { owner_id: 'old-owner', orphaned: true, encounter: { active: true, phase: 'dodge' } };
+  const reply = b.exchange({ ...packet('world', 1), observation: { local_control } });
+  assert.equal(reply.command, null);
+  assert.equal(reply.control.intent, 'release');
+  assert.equal(b.snapshot().autonomy.state, 'orphaned');
+  assert.throws(() => b.command('attack', { target_id: 'bird' }), /cannot be adopted/);
+  assert.throws(() => b.tasks.start({ type: 'survive' }), /client owns/);
+  assert.throws(() => b.play.start(), /client still owns/);
+  const stop = b.command('stop', {});
+  assert.equal(b.exchange({ ...packet('world', 2), observation: { local_control } }).command.id, stop.id);
+  b.exchange({ ...packet('world', 3, 'in_game', [{ id: stop.id, status: 'succeeded' }]),
+    observation: { local_control: { owner_id: null, encounter: null } } });
+  const next = b.command('attack', { target_id: 'bird' });
+  assert.notEqual(next.owner_id, 'old-owner');
+});
+
+test('stale packets cannot revoke a newer owner or trigger obsolete deadlines', () => {
+  const b = new GameBridge();
+  b.exchange(packet('a', 1));
+  const action = b.command('attack', { target_id: 'bird' });
+  b.exchange({ ...packet('a', 3), observation: { local_control: { owner_id: action.owner_id, encounter: { active: true, phase: 'bait' } } } });
+  b.exchange({ ...packet('a', 2), observation: { local_control: { revoked_owner_id: action.owner_id } } });
+  assert.equal(b.action(action.id).status, 'running');
+  assert.equal(b.localEncounter().phase, 'bait');
+});
+
+test('fresh native lifecycle loss disarms direct actions', () => {
+  const b = new GameBridge();
+  b.exchange(packet('a', 1));
+  const action = b.command('attack', { target_id: 'bird' });
+  b.exchange(packet('a', 2, 'disconnected'));
+  assert.equal(b.action(action.id).status, 'failed');
+  assert.equal(b.control().intent, 'release');
+});
+
+test('manual revocation removes a queued automatic stop but preserves an explicit stop', () => {
+  for (const delivered of [false, true]) {
+    let time = 1000;
+    const b = new GameBridge({ clock: () => time });
+    b.exchange(packet('a', 1));
+    const move = b.command('move_to', { x: 1, z: 2 });
+    b.exchange(packet('a', 2));
+    time += 44000;
+    b.exchange(packet('a', 3));
+    time += 2000;
+    assert.equal(b.action(move.id).status, 'failed');
+    assert.equal(b.pendingStop.owner_id, move.owner_id);
+    let stop;
+    if (delivered) {
+      stop = b.exchange(packet('a', 4)).command;
+      assert.equal(stop.verb, 'stop');
+      assert.equal(stop.owner_id, move.owner_id);
+    }
+    const response = b.exchange({ ...packet('a', 5), observation: { local_control: { owner_id: null, revoked_owner_id: move.owner_id } } });
+    assert.equal(response.command, null);
+    assert.equal(b.pendingStop, null);
+    if (stop) assert.equal(b.action(stop.id).status, 'cancelled');
+    const explicit = b.command('stop', {});
+    assert.equal(explicit.owner_id, null);
+    const next = b.exchange({ ...packet('a', 6), observation: { local_control: { owner_id: null, revoked_owner_id: move.owner_id } } });
+    assert.equal(next.command.id, explicit.id);
+  }
+});
+
+test('map suspension extends an explicit encounter deadline without requesting disengagement', () => {
+  let time = 1000;
+  const b = new GameBridge({ clock: () => time });
+  b.exchange(packet('a', 1));
+  const action = b.command('attack', { target_id: 'bird' });
+  const original = b.active.deadline;
+  time += 190000;
+  const local_control = { owner_id: action.owner_id, paused: true, encounter: { active: true, phase: 'counter' } };
+  const response = b.exchange({ ...packet('a', 2), observation: { local_control } });
+  assert.equal(b.active.deadline, original + 190000);
+  assert.equal(response.control.intent, 'run');
+  assert.equal(b.action(action.id).status, 'running');
 });

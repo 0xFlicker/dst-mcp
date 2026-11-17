@@ -124,8 +124,10 @@ work as soon as controls are ready. It progresses through science/backpack,
 shovel, log suit, spear, alchemy engine, hammer, pigskin, helmet, big meat, and
 hambat. `until_day` finishes only after both the equipment milestones and that
 day's daylight are reached; omit it to continue survival afterward. A saved
-living Wilson resumes normally. Ghosts, disconnections, stale telemetry, and
-manual stop disarm play; reconnecting does not silently restart it.
+living Wilson resumes normally. Ghosts, actual game/world changes, and manual
+takeover disarm play. A temporary HTTP gap preserves an owned local encounter;
+the same bridge reconciles fresh client state before resuming its objective.
+A restarted bridge cannot adopt an unknown encounter.
 
 Example goal:
 
@@ -133,7 +135,17 @@ Example goal:
 npm run call -- dst_task_start '{"goal":{"type":"science_and_backpack"}}'
 ```
 
-An optional task `timeout_seconds` sets an explicit deadline. Ordinary mobs do not cancel work merely by being nearby: the planner goes around them or fights an attacker/blocker, then resumes. Butterfly hunting is opportunistic; the big-meat goal hunts an observed isolated tallbird or beefalo. Death is a recorded outcome, not a reason to reset a save. See [survival tools and controller design](docs/SURVIVAL.md) for formats, evidence, limitations, and next improvements.
+An optional task `timeout_seconds` sets an explicit deadline. Ordinary mobs do not cancel work merely by being nearby: the planner goes around them or fights an attacker/blocker, then resumes. Butterfly hunting is opportunistic; the big-meat goal hunts an observed isolated tallbird or beefalo. Preserve death and failed-attempt evidence before any authorized checkpoint reset or progression rollback. See [survival tools and controller design](docs/SURVIVAL.md) for formats, evidence, limitations, and next improvements.
+
+The current combat iteration uses separate controlled trial worlds with axe and
+log suit. See [combat trial criteria](docs/COMBAT_TRIALS.md). Client-side combat
+and independent server scoring are separate; the actor never receives hidden
+server state. Adapters 0.5.1 and 0.5.4 each passed five zero-hit single-spider
+trials. Tallbird, beefalo, and group combat are still undergoing Mac calibration.
+Adapter 0.5.5 passed three zero-hit three-spider trials. Mixed spider/warrior,
+tallbird and single-beefalo repeatability remain incomplete. See the
+[combat evidence](validation.combat.mac.json) for build-specific results and
+recorded failures.
 
 ## macOS setup and iteration
 

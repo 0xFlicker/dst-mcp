@@ -127,7 +127,7 @@ test('native light tools reject invalid requests and preserve action completion 
     const tossed = await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1, z: 2 } });
     assert.equal(tossed.structuredContent.status, 'queued');
     const id = tossed.structuredContent.id;
-    assert.deepEqual(frame('in_game').command, { id, verb: 'toss_torch', args: { x: 1, z: 2 } });
+    assert.deepEqual(frame('in_game').command, { id, verb: 'toss_torch', args: { x: 1, z: 2 }, owner_id: id });
     frame('in_game', [{ id, status: 'failed', error: 'Torch Toss skill is not active.' }]);
     const failed = await client.callTool({ name: 'dst_action_status', arguments: { id } });
     assert.equal(failed.isError, true);
@@ -159,11 +159,29 @@ test('unequip requires a living player and preserves native inventory confirmati
     const issued = await client.callTool({ name: 'dst_unequip', arguments: { item_id: '17' } });
     const id = issued.structuredContent.id;
     assert.equal(issued.structuredContent.status, 'queued');
-    assert.deepEqual(frame('in_game').command, { id, verb: 'unequip', args: { item_id: '17' } });
+    assert.deepEqual(frame('in_game').command, { id, verb: 'unequip', args: { item_id: '17' }, owner_id: id });
     frame('in_game', [{ id, status: 'succeeded', result: { unequipped: true, item_id: '17' } }]);
     const completed = await client.callTool({ name: 'dst_action_status', arguments: { id } });
     assert.equal(completed.structuredContent.action.status, 'succeeded');
     assert.equal(completed.structuredContent.action.result.unequipped, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('dst_observe reports the bridge startup source identity before a game connects', async () => {
+  const runtimeBuild = { sha256: 'a'.repeat(64), files: ['src/bridge.mjs'] };
+  const bridge = new GameBridge({ runtimeBuild });
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'runtime-build-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    const result = await client.callTool({ name: 'dst_observe', arguments: {} });
+    assert.equal(result.structuredContent.connected, false);
+    assert.deepEqual(result.structuredContent.runtime_build, runtimeBuild);
   } finally {
     await client.close();
     await server.close();

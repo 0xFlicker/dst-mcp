@@ -42,7 +42,7 @@ export function createMcp(bridge) {
       return output(value, [value.action?.status, value.task?.status, value.play?.status].some(status => ['failed', 'cancelled'].includes(status)));
     } catch (error) { return output({ error: error.message }, true); }
   });
-  register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms; movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
+  register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
   register('dst_map', 'Read bounded session-local map memory: witnessed walked routes, revealed road/terrain samples, last-seen resource and landmark locations, and observed unexplored directions. Sightings are hints, never current target authority; reacquire through dst_observe before acting. Contains no hidden world topology.', {}, () => {
     const state = bridge.snapshot();
     const { nodes, edges, resources, structures, frontiers } = bridge.tasks.navigation;
@@ -62,7 +62,7 @@ export function createMcp(bridge) {
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,
   }, args => bridge.command('harvest', args));
-  register('dst_work', 'Sustain normal native chopping, mining, digging, or hammering on one observed target with a suitable equipped tool. Drops remain for harvest; ordinary mob encounters are handled by delegated planning.', {
+  register('dst_work', 'Sustain normal native chopping, mining, digging, or hammering on one observed target with a suitable equipped tool. Drops remain for harvest; local defense suspends work for a targeting mob and resumes it after clearance.', {
     target_id: entity,
   }, args => bridge.command('work', args));
   register('dst_craft', 'Craft one supported recipe through native builder APIs. researchlab is the science machine. Optional x,z place structures; omitted coordinates use a nearby validated spot. Requires observed output.', {
@@ -80,7 +80,7 @@ export function createMcp(bridge) {
   register('dst_eat', 'Eat one observed edible inventory item through its native action. The local survival planner chooses safe foods; manual calls select the item explicitly.', {
     item_id: entity,
   }, args => bridge.command('eat', args));
-  register('dst_attack', 'Fight one currently observed butterfly, spider/warrior, hound variant, frog, pig, tallbird, or beefalo through native walking/attacks and local kiting. Natural death is a recorded trial outcome. Stop, ghost, lost telemetry, darkness and action deadlines remain active; disappearance alone is not a kill.', {
+  register('dst_attack', 'Fight one currently observed butterfly, spider/warrior, hound variant, frog, pig, tallbird, or beefalo through native walking/attacks and local kiting. Natural death is a recorded trial outcome. The client owns approach, attack timing, recovery and safe disengagement, including during bridge transport loss. Explicit stop and physical manual input revoke control; an action deadline requests disengagement. Disappearance alone is not a kill.', {
     target_id: entity,
   }, args => bridge.command('attack', args));
   register('dst_toss_torch', 'Toss the equipped torch onto nearby revealed ground through Wilson\'s native skill. Requires the active Torch Toss skill and observed stationary light for success. Use dst_harvest to recover the landed torch.', {
@@ -98,7 +98,7 @@ export function createMcp(bridge) {
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Planning requires a connected, living player.');
     return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal, bridge.tasks.navigation)) };
   });
-  register('dst_task_start', 'Delegate one objective: gather totals, craft with prerequisites, science/backpack, survive, hunt big meat, scout, retreat, recover health, or travel observed waypoints. Handles food/light and ordinary blocking spiders with detours or purposeful combat; opportunistic butterflies provide food/healing. Explicit meat hunts support tallbirds and beefalo. Natural death remains possible. The deadline is optional; guards end with this task. Use dst_play_start for continuous milestone progression and management between tasks.', {
+  register('dst_task_start', 'Delegate one objective: gather totals, craft with prerequisites, science/backpack, survive, hunt big meat, scout, retreat, recover health, or travel observed waypoints. Handles food/light and ordinary blocking spiders with detours or purposeful combat; opportunistic butterflies provide food/healing. Explicit meat hunts support tallbirds and beefalo. Natural death remains possible. The deadline is optional. Native defense suspends and resumes useful work; task deadlines pause during that interruption. Transport loss pauses Node planning while native combat continues. Use dst_play_start for continuous milestone progression and management between tasks.', {
     goal, timeout_seconds: z.number().int().min(30).optional(),
   }, ({ goal, timeout_seconds }) => bridge.tasks.start(goal, timeout_seconds));
   register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds. Failed tasks include their actionable reason.', {

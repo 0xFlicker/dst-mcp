@@ -13,10 +13,14 @@ local dispatched, used, built, placed, buffered = {}, {}, {}, {}, {}
 
 local function entity(id, prefab, x, z)
     local item = {GUID = id, prefab = prefab, replica = {}, tags = {}, valid = true, visible = true, x = x or 0, z = z or 0}
+    item.animation, item.frame = "idle_loop", 0
+    item.AnimState = {IsCurrentAnimation = function(_,name) return name == item.animation end,
+        GetCurrentAnimationFrame = function() return item.frame end}
     item.IsValid = function(self) return self.valid end
     item.HasTag = function(self, tag) return self.tags[tag] == true end
     item.entity = {IsVisible = function() return item.visible end}
-    item.Transform = {GetWorldPosition = function() return item.x, 0, item.z end}
+    item.Transform = {GetWorldPosition = function() return item.x, 0, item.z end,
+        GetRotation = function() return item.rotation or 0 end}
     item.GetPosition = function() return {x = item.x, y = 0, z = item.z} end
     item.GetPhysicsRadius = function() return 0.5 end
     item.count = 1
@@ -243,7 +247,9 @@ pending("unconfirmed-kill")
 spider.valid = false
 nearby = {}
 packet = exchange(nil)
-assert(result(packet, "unconfirmed-kill").status == "failed")
+assert(not result(packet, "unconfirmed-kill"), "A missing opponent must retain local encounter ownership")
+assert(packet.observation.local_control.encounter.active)
+exchange({id="stop-missing-opponent",verb="stop",args={}}); exchange(nil)
 spider = entity(2013, "spider", 3, 0)
 spider.replica.combat = {}
 spider.action, spider.tags.hostile = "ATTACK", true
@@ -251,6 +257,7 @@ nearby = {spider}
 exchange({id = "kill-proof", verb = "attack", args = {target_id = "2013"}})
 pending("kill-proof")
 spider.tags.isdead = true
+C.frame(); C.advance(2.1)
 packet = exchange(nil)
 assert(result(packet, "kill-proof").status == "succeeded")
 
@@ -277,6 +284,7 @@ exchange({id = "axe-spider-native", verb = "attack", args = {target_id = "2015"}
 pending("axe-spider-native")
 assert(#dispatched == before + 1 and dispatched[#dispatched].action == G.ACTIONS.ATTACK)
 guarded_spider.tags.isdead = true
+C.frame(); C.advance(2.1)
 packet = exchange(nil)
 assert(result(packet, "axe-spider-native").status == "succeeded")
 force_inspect = false
@@ -826,7 +834,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.4.2" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.5.5" and packet.observation.player.movement_prediction == false)
 
     -- Ignition rejects flammable neighbours, hidden survey and nighttime,
     -- and returns out of the fire's damage zone before declaring success.
@@ -1012,154 +1020,438 @@ do
     health = 150
 end
 
--- New combat runs on the local watchdog, counts observed swings rather than
--- invented hits, and dodges after two/six attempts or an intervening attacker.
+-- Native encounters observe actual attack commitment, retain ownership across
+-- missing clicks/transport gaps, and clear every participant before completion.
 do
-    local px, pz = 0, 0
-    player.Transform.GetWorldPosition = function() return px, 0, pz end
-    player.GetDistanceSqToInst = function(_, e) return (e.x-px)^2 + (e.z-pz)^2 end
+    local px,pz = 0,0
+    player.Transform.GetWorldPosition = function() return px,0,pz end
+    player.GetDistanceSqToInst = function(_,e) return (e.x-px)^2+(e.z-pz)^2 end
     player.IsInLight = function() return true end
-    G.TheWorld.state.phase, equips.hands, health = "day", axe, 12
-    passable, revealed = true, true
-    local function enemy(id, prefab)
-        local mob = entity(id, prefab, 2, 0)
-        mob.action, mob.replica.combat = "ATTACK", {}
+    G.TheWorld.state.phase,equips.hands,health = "day",axe,150
+    passable,revealed = true,true
+    local function enemy(id,prefab)
+        local mob=entity(id,prefab,2,0)
+        mob.action,mob.replica.combat="ATTACK",{}
         return mob
     end
-    local function finish_swing()
-        player_tags.attack = true
-        C.advance(0.1); C.watchdog()
-        player_tags.attack = false
-        C.advance(0.5); C.watchdog()
+    local function swing()
+        player_tags.attack=true; C.advance(0.1); C.frame()
+        player_tags.attack=false; C.advance(0.4); C.frame()
     end
-    local bird = enemy(2300, "tallbird")
-    nearby = {bird}
-    exchange({id="kite-tallbird", verb="attack", args={target_id="2300"}})
-    finish_swing()
-    finish_swing()
-    assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO, "Tallbird did not dodge after two swings")
-    packet = pending("kite-tallbird")
-    local combat = packet.observation.active_command.combat
-    assert(combat.attempts == 2 and combat.observed_swings == 2 and combat.dodges == 1 and combat.phase == "dodge")
-    local dodge = dispatched[#dispatched].pos
-    assert(dodge.x < px, "Dodge moved toward the enemy")
-    px, pz = dodge.x, dodge.z
-    C.watchdog()
-    packet = pending("kite-tallbird")
-    assert(packet.observation.active_command.combat.phase == "recover" or packet.observation.active_command.combat.phase == "approach")
-    exchange({id="stop-bird",verb="stop",args={}})
-    before = #dispatched
-    C.watchdog()
-    packet = exchange(nil)
-    assert(result(packet,"kite-tallbird").status == "cancelled" and #dispatched == before)
-
-    px, pz = 0, 0
-    local beef = enemy(2301, "beefalo")
-    nearby = {beef}
-    exchange({id="kite-beefalo",verb="attack",args={target_id="2301"}})
-    assert(rpcs[#rpcs][7] == 2, "Neutral beefalo did not use the native force-attack modifier")
-    for _=1,6 do finish_swing() end
-    packet = pending("kite-beefalo")
-    combat = packet.observation.active_command.combat
-    assert(combat.attempts == 6 and combat.observed_swings == 6 and combat.dodges == 1)
-    assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO)
-    beef.tags.isdead = true
-    packet = exchange(nil)
-    assert(result(packet,"kite-beefalo").result.killed and result(packet,"kite-beefalo").result.prefab == "beefalo")
-
-    local first, second = enemy(2302,"spider"), enemy(2303,"spider")
-    second.x = -4
-    nearby = {first,second}
-    exchange({id="kite-spider-group",verb="attack",args={target_id="2302"}})
-    finish_swing()
-    packet = pending("kite-spider-group")
-    assert(packet.observation.active_command.combat.attempts == 1 and packet.observation.active_command.combat.dodges == 1)
-    local route = dispatched[#dispatched].pos
-    local function segment_gap(mob, endpoint)
-        local length2 = endpoint.x^2 + endpoint.z^2
-        local along = math.max(0,math.min(1,(mob.x*endpoint.x + mob.z*endpoint.z)/length2))
-        return math.sqrt((along*endpoint.x-mob.x)^2+(along*endpoint.z-mob.z)^2)
+    local function stop(id)
+        exchange({id="stop-"..id,verb="stop",args={}}); return exchange(nil)
     end
-    assert(segment_gap(first,route) >= 1.99 and segment_gap(second,route) >= 2.99,
-        "Group dodge crossed an attacker while moving away from only its primary target")
-    assert(math.sqrt((route.x-second.x)^2+(route.z-second.z)^2) >= 3,
-        "Dodge ended beside the spider behind the player")
-    exchange({id="stop-spiders",verb="stop",args={}}); exchange(nil)
+    local bird=enemy(2300,"tallbird")
+    nearby={bird}
+    exchange({id="phase-tallbird",verb="attack",args={target_id="2300"}})
+    swing()
+    packet=pending("phase-tallbird")
+    local e=packet.observation.local_control.encounter
+    assert(e.attempts==1 and e.observed_swings==1 and e.phase=="bait" and e.dodges==0,
+        "Tallbird opener must wait for pursuit/commitment after one swing")
+    bird.animation,bird.frame,bird.tags.attack="atk_pre",3,true
+    C.frame()
+    local destination=dispatched[#dispatched].pos
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO and destination.x<px)
+    px,pz=destination.x,destination.z
+    C.frame()
+    bird.animation,bird.tags.attack="idle_loop",false
+    C.frame()
+    px,pz=0,0; C.frame(); swing(); swing()
+    packet=pending("phase-tallbird"); e=packet.observation.local_control.encounter
+    assert(e.attempts==3 and e.observed_swings==3 and e.phase=="bait",
+        "Tallbird punish must allow up to two swings, then bait the next real attack")
+    bird.tags.isdead=true; C.frame(); C.advance(1.5)
+    assert(not result(exchange(nil),"phase-tallbird"),"Clearance must last two seconds")
+    C.advance(0.3); packet=exchange(nil)
+    assert(result(packet,"phase-tallbird").result.outcome=="killed")
 
-    -- Encirclement has no route that improves every creature's clearance.
-    -- Choose an observed gap with a better endpoint instead of cancelling.
-    local west, north, south = enemy(2360,"hound"),enemy(2361,"spider_warrior"),enemy(2362,"firehound")
-    west.x,north.x,north.z,south.x,south.z = -2,0,2,0,-2
-    nearby = {first,west,north,south}
-    exchange({id="combat-gap",verb="attack",args={target_id="2302"}})
-    finish_swing()
-    packet = pending("combat-gap")
-    assert(packet.observation.active_command.combat.phase == "dodge")
-    route = dispatched[#dispatched].pos
-    for _,mob in ipairs(nearby) do
-        assert(math.sqrt((route.x-mob.x)^2+(route.z-mob.z)^2) > 2.1,
-            "Encirclement escape did not improve final group clearance")
+    bird.tags.isdead,bird.tags.attack,bird.animation,bird.x=false,false,"idle",2
+    px,pz=0,0
+    exchange({id="tallbird-pursuit-bait",verb="attack",args={target_id="2300"}})
+    swing()
+    bird.x,bird.tags.moving=3.9,true
+    C.advance(0.4); C.frame()
+    destination=dispatched[#dispatched].pos
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO and destination.x<=px-1.19,
+        "Pursuit bait stopped after a tiny outward waypoint")
+    stop("pursuit-bait"); bird.tags.moving=false
+
+    -- Already-spaced tallbird bait only retreats to four units, preserving
+    -- return time. It does not add another fixed 3.2 units to the safe spacing.
+    bird.tags.isdead,bird.tags.attack,bird.animation,bird.x=false,true,"atk_pre",3.4
+    px,pz=0,0
+    exchange({id="tallbird-bounded-retreat",verb="attack",args={target_id="2300"}})
+    destination=dispatched[#dispatched].pos
+    local retreat_range=math.sqrt((destination.x-bird.x)^2+(destination.z-bird.z)^2)
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO
+        and retreat_range>=3.8 and retreat_range<=4.1,
+        "Spaced bait wasted the punish window on an oversized retreat")
+    stop("bounded-retreat"); bird.x=2
+
+    -- Tallbird windows start with the observed commitment, never with a late
+    -- dodge arrival. The strike can finish while its cosmetic atk still plays.
+    bird.tags.isdead,bird.tags.attack,bird.animation=false,true,"atk_pre"
+    px,pz=0,0
+    exchange({id="tallbird-fixed-window",verb="attack",args={target_id="2300"}})
+    px=-2; bird.animation,bird.frame="atk",8
+    C.advance(0.6); C.frame()
+    packet=pending("tallbird-fixed-window")
+    assert(packet.observation.local_control.encounter.phase=="punish",
+        "Full attack animation unnecessarily consumed the post-strike punish window")
+    px=-1.4; C.advance(0.2); C.frame(); swing()
+    packet=pending("tallbird-fixed-window")
+    assert(packet.observation.local_control.encounter.attempts==1 and packet.observation.local_control.encounter.phase=="bait",
+        "Late second swing exceeded the enemy-onset timing budget")
+    stop("fixed-window")
+
+    px,pz=0,0; bird.animation,bird.frame="atk_pre",0
+    exchange({id="tallbird-late-arrival",verb="attack",args={target_id="2300"}})
+    destination=dispatched[#dispatched].pos
+    C.advance(1.3); bird.animation,bird.frame="atk",25
+    px,pz=destination.x,destination.z; C.frame()
+    packet=pending("tallbird-late-arrival")
+    assert(packet.observation.local_control.encounter.attempts==0 and packet.observation.local_control.encounter.phase=="bait",
+        "Delayed dodge arrival manufactured a fresh punish window")
+    stop("late-arrival")
+
+    bird.tags.attack,bird.animation,bird.x=false,"idle",12; px,pz=0,0
+    exchange({id="tallbird-spaced-opener",verb="attack",args={target_id="2300"}})
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO and dispatched[#dispatched].pos.x<8,
+        "Tallbird approach still walked into its centre")
+    px=7.8; C.advance(0.4); C.frame()
+    packet=pending("tallbird-spaced-opener")
+    assert(packet.observation.local_control.encounter.attempts==0)
+    bird.x,bird.animation=10,"taunt"; C.advance(0.4); C.frame()
+    assert(dispatched[#dispatched].action==G.ACTIONS.ATTACK,"Visible warmup opening was not usable")
+    stop("spaced-opener"); bird.x,bird.animation,bird.frame=2,"idle",0
+
+    -- A visible hostility windup can be approached with the native ATTACK in
+    -- one dispatch. Each new taunt grants one opener, including re-engagement.
+    bird.x,bird.animation=4.2,"taunt"; px,pz=0,0
+    nearby={bird}
+    exchange({id="tallbird-taunt-buffer",verb="attack",args={target_id="2300"}})
+    assert(dispatched[#dispatched].action==G.ACTIONS.ATTACK,
+        "Visible hostility windup waited for a separate WALKTO acknowledgement")
+    swing(); C.advance(0.5); C.frame()
+    packet=pending("tallbird-taunt-buffer")
+    assert(packet.observation.local_control.encounter.attempts==1,"One taunt allowed repeated opening swings")
+    bird.animation="idle"; C.frame(); bird.animation="taunt"; C.advance(0.1); C.frame()
+    packet=pending("tallbird-taunt-buffer")
+    assert(packet.observation.local_control.encounter.attempts==2,"A later hostility windup lost its opening")
+    stop("taunt-buffer")
+
+    passable=false; before=#dispatched
+    exchange({id="tallbird-taunt-blocked",verb="attack",args={target_id="2300"}})
+    packet=pending("tallbird-taunt-blocked")
+    assert(packet.observation.local_control.encounter.attempts==0 and #dispatched==before,
+        "Buffered attack crossed an unverified approach route")
+    stop("taunt-blocked"); passable=true
+
+    -- Remember only a visible nest position, and prefer safe movement that
+    -- holds the arena radius when the bird has followed Wilson away from it.
+    local nest=entity(2390,"tallbirdnest",0,0)
+    nest.visible=false; bird.x,bird.animation,bird.tags.attack=5,"atk_pre",true
+    px,pz=9,0; nearby={bird,nest}
+    exchange({id="tallbird-nest-anchor",verb="attack",args={target_id="2300"}})
+    packet=pending("tallbird-nest-anchor")
+    assert(packet.observation.local_control.encounter.anchor_source=="observed_encounter_start",
+        "An invisible nest supplied an encounter anchor")
+    stop("hidden-nest"); nest.visible=true
+    exchange({id="tallbird-visible-nest",verb="attack",args={target_id="2300"}})
+    destination=dispatched[#dispatched].pos
+    packet=pending("tallbird-visible-nest")
+    assert(packet.observation.local_control.encounter.anchor_source=="visible_nest"
+        and packet.observation.local_control.encounter.anchor_x==0)
+    assert(math.sqrt(destination.x^2+destination.z^2)<=9.01
+        and math.sqrt((destination.x-bird.x)^2+(destination.z-bird.z)^2)>=3.8,
+        "Nest bias either drifted outward unnecessarily or ended inside strike range")
+    stop("visible-nest")
+
+    -- A perpendicular endpoint can clear the bird eventually while still
+    -- being inside its hit radius at frame12. Impact safety outranks the nest.
+    bird.x,bird.frame=6.5,0; px,pz=9,0
+    exchange({id="tallbird-anchor-impact",verb="attack",args={target_id="2300"}})
+    destination=dispatched[#dispatched].pos
+    local route_length=math.sqrt((destination.x-px)^2+(destination.z-pz)^2)
+    local reachable=math.min(route_length,6*(0.4-0.15))
+    local impact_x,impact_z=px+(destination.x-px)*reachable/route_length,pz+(destination.z-pz)*reachable/route_length
+    assert(math.sqrt((impact_x-bird.x)^2+(impact_z-bird.z)^2)>=3.8,
+        "Nest-biased route clears its endpoint but not the committed strike")
+    assert(destination.x>px,"Committed strike safety did not override the inward anchor preference")
+    stop("anchor-impact"); bird.x,bird.animation,bird.tags.attack=2,"idle",false
+
+    px,pz=0,0
+    local beef=enemy(2301,"beefalo")
+    nearby={beef}
+    exchange({id="phase-beefalo",verb="attack",args={target_id="2301"}})
+    assert(rpcs[#rpcs][7]==2,"Beefalo engagement must use native force attack")
+    swing()
+    beef.animation,beef.tags.attack="atk_pre",true; C.frame()
+    destination=dispatched[#dispatched].pos; px,pz=destination.x,destination.z
+    beef.animation,beef.tags.attack="idle_loop",false; C.frame()
+    px,pz=0,0; C.frame()
+    for _=1,6 do swing() end
+    packet=pending("phase-beefalo"); e=packet.observation.local_control.encounter
+    assert(e.attempts<=7 and e.attempts>=6 and e.dodges==1 and e.phase=="bait")
+    stop("beefalo")
+
+    px,pz=0,0; beef.animation,beef.tags.attack="idle_loop",false
+    exchange({id="beefalo-late-window",verb="attack",args={target_id="2301"}})
+    swing(); beef.animation,beef.tags.attack="atk_pre",true; C.frame()
+    destination=dispatched[#dispatched].pos
+    C.advance(0.8); px,pz=destination.x,destination.z; beef.animation,beef.tags.attack="idle_loop",false; C.frame()
+    px,pz=0,0; C.advance(0.45); C.frame()
+    for _=1,6 do swing() end
+    packet=pending("beefalo-late-window")
+    assert(packet.observation.local_control.encounter.attempts<=5,
+        "Late beefalo approach still permits the unsafe sixth punish swing")
+    stop("beefalo-late-window")
+
+    local herd_member=enemy(2319,"beefalo")
+    herd_member.replica.combat.GetTarget=function() return player end
+    nearby={beef}; px,pz=0,0
+    exchange({id="unexpected-herd",verb="attack",args={target_id="2301"}})
+    nearby={beef,herd_member}; C.frame()
+    packet=pending("unexpected-herd")
+    assert(packet.observation.local_control.encounter.disengaging,
+        "A second engaged beefalo must escape instead of entering herd combat")
+    stop("herd")
+
+    local spider,warrior=enemy(2302,"spider"),enemy(2303,"spider_warrior")
+
+    -- The nearest ordinary spider is a useful immediate stunlock target.
+    -- A distant stationary strike must not turn into endless group retreat.
+    local far,close,other=enemy(2391,"spider"),enemy(2392,"spider"),enemy(2393,"spider")
+    far.x,far.animation,far.tags.attack=7,"atk",true
+    close.x,other.x=2,6
+    close.replica.combat.GetTarget=function() return player end
+    other.replica.combat.GetTarget=function() return player end
+    nearby={far,close,other}; px,pz=0,0
+    exchange({id="nearest-spider-stunlock",verb="attack",args={target_id="2391"}})
+    packet=pending("nearest-spider-stunlock")
+    assert(packet.observation.local_control.encounter.target_id=="2392"
+        and dispatched[#dispatched].action==G.ACTIONS.ATTACK,
+        "Group opener ignored the nearest approaching normal spider")
+    swing(); swing()
+    packet=pending("nearest-spider-stunlock")
+    assert(packet.observation.local_control.encounter.attempts>=3,
+        "Normal-spider stunlock was limited by a hypothetical cooldown window")
+    other.x,other.animation,other.tags.attack,other.frame=2.7,"atk",true,10
+    C.frame()
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+        "Stunlock failed to yield to another close spider's actual strike")
+    stop("nearest-spider-stunlock")
+
+    warrior.x,warrior.z=-3,2
+    warrior.replica.combat.GetTarget=function() return player end
+    nearby={spider,warrior}; px,pz=0,0
+    exchange({id="mixed-spiders",verb="attack",args={target_id="2302"}})
+    swing()
+    warrior.animation,warrior.tags.attack="warrior_atk",true
+    C.frame()
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO,"Warrior lunge was not evaded")
+    spider.tags.isdead=true; C.frame(); C.advance(2.1)
+    packet=pending("mixed-spiders")
+    assert(#packet.observation.local_control.encounter.opponents==2,
+        "Primary death must retain the other live participant")
+    warrior.tags.isdead=true; C.frame(); C.advance(2.1)
+    packet=exchange(nil)
+    assert(result(packet,"mixed-spiders").result.killed and #result(packet,"mixed-spiders").result.confirmed_kills==2)
+
+    -- Joining a single-animation spider attack midway through its visible
+    -- frames must not manufacture a new full strike/cooldown interval.
+    local midway=enemy(2383,"spider_warrior")
+    midway.animation,midway.frame,midway.rotation,midway.tags.attack="warrior_atk",12,180,true
+    nearby={midway}; px,pz=0,0
+    exchange({id="mid-lunge-clock",verb="attack",args={target_id="2383"}})
+    packet=pending("mid-lunge-clock")
+    local commit
+    for _,entry in ipairs(packet.observation.local_control.encounter.trace) do
+        if entry.event=="attack_commit" and entry.target_id=="2383" then commit=entry end
     end
-    exchange({id="stop-gap",verb="stop",args={}}); exchange(nil)
+    assert(commit and math.abs(commit.at-commit.started_at-0.4)<0.001,
+        "Mid-lunge observation reset the enemy attack clock")
+    stop("mid-lunge-clock")
 
-    for i,prefab in ipairs({"spider_warrior","hound","firehound","icehound","frog","pigman"}) do
-        local mob = enemy(2370+i,prefab)
-        nearby = {mob}
-        local id = "ordinary-"..prefab
-        exchange({id=id,verb="attack",args={target_id=tostring(mob.GUID)}})
-        if prefab == "frog" or prefab == "pigman" then
-            assert(rpcs[#rpcs][7] == 2, "Explicit neutral target requires native force-attack")
-        end
-        finish_swing()
-        packet = pending(id)
-        assert(packet.observation.active_command.combat.attempts == 1 and packet.observation.active_command.combat.dodges == 1)
-        assert(packet.observation.mobs[1].attackable, "Supported defensive mob is not observable as attackable")
-        mob.tags.isdead = true
-        packet = exchange(nil)
-        assert(result(packet,id).result.killed and result(packet,id).result.prefab == prefab)
-    end
+    -- A fresh warrior commitment invalidates an already reached old dodge.
+    -- Its fixed-facing leap is crossed diagonally, away from a blocking spider.
+    local primary,leaper,blocker=enemy(2380,"spider"),enemy(2381,"spider_warrior"),enemy(2382,"spider")
+    primary.animation,primary.tags.attack="atk",true
+    leaper.replica.combat.GetTarget=function() return player end
+    blocker.replica.combat.GetTarget=function() return player end
+    px,pz=0,0; leaper.x,leaper.z=8,0; blocker.x,blocker.z=0,4
+    nearby={primary,leaper,blocker}
+    exchange({id="new-lunge-route",verb="attack",args={target_id="2380"}})
+    destination=dispatched[#dispatched].pos; px,pz=destination.x,destination.z
+    leaper.x,leaper.z,leaper.rotation,leaper.animation,leaper.frame,leaper.tags.attack=px+6,pz,180,"warrior_atk",0,true
+    blocker.x,blocker.z=px,pz+2
+    before=#dispatched; C.advance(0.1); C.frame()
+    destination=dispatched[#dispatched].pos
+    assert(#dispatched==before+1 and dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+        "New lunge parked Wilson at the previous dodge destination")
+    assert(destination.z<pz-0.5,"Warrior route did not cross the lunge away from the blocking spider")
 
-    nearby = {bird}
-    bird.tags.attack = true
-    exchange({id="dodge-visible-windup",verb="attack",args={target_id="2300"}})
-    packet = pending("dodge-visible-windup")
-    assert(packet.observation.active_command.combat.attempts == 0 and packet.observation.active_command.combat.dodges == 1)
-    exchange({id="stop-windup",verb="stop",args={}}); exchange(nil)
-    bird.tags.attack = nil
+    -- Damage during evade is consumed once native hit recovery finishes. It
+    -- must not overwrite the next independently established safe punish phase.
+    health,busy=146,true; C.frame()
+    busy=false; C.advance(0.2); C.frame()
+    primary.animation,primary.tags.attack,leaper.animation,leaper.tags.attack="idle_loop",false,"idle_loop",false
+    px,pz=destination.x,destination.z; C.frame()
+    packet=pending("new-lunge-route")
+    assert(packet.observation.local_control.encounter.phase~="bait",
+        "Stale damage flag cancelled a fresh group punish window")
+    local chosen=G.Ents[tonumber(packet.observation.local_control.encounter.target_id)]
+    px,pz=chosen.x-2,chosen.z; C.advance(0.2); C.frame()
+    assert(dispatched[#dispatched].action==G.ACTIONS.ATTACK,
+        "Recovered group encounter did not resume purposeful offense")
+    stop("new-lunge-route"); health=150
+
+    bird.tags.isdead,bird.tags.attack,bird.animation=false,false,"idle_loop"
+    nearby={bird}; px,pz=0,0
+    exchange({id="transport-combat",verb="attack",args={target_id="2300"}})
+    C.advance(6); C.frame()
+    packet=pending("transport-combat")
+    assert(packet.observation.local_control.encounter.active,
+        "MCP acknowledgement loss must not abandon a live encounter")
+    assert(packet.observation.local_control.encounter.observed_swings==0,
+        "Unaccepted native attacks must not invent landed hits or swings")
+    C.advance(0.3); C.frame(); packet=pending("transport-combat")
+    assert(packet.observation.local_control.encounter.attempts>=2,
+        "An unobserved opening swing must retry instead of waiting for a neutral mob to attack")
+    stop("transport")
+
+    exchange({id="preempt-unaccepted",verb="attack",args={target_id="2300"}})
+    before=#dispatched
+    bird.animation,bird.tags.attack="atk_pre",true
+    C.frame()
+    assert(#dispatched==before+1 and dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+        "Unobserved click acknowledgement delay suppressed an incoming-strike dodge")
+    stop("preempt-unaccepted")
+    bird.animation,bird.tags.attack="idle_loop",false
+
+    -- A failed native action is a retained retry, not a terminal idle state.
+    exchange({id="retry-native-attack",verb="attack",args={target_id="2300"}})
+    C.advance(1.3); filter_attack=true; C.frame(); C.advance(1.3); C.frame()
+    packet=pending("retry-native-attack")
+    assert(packet.observation.local_control.encounter.active)
+    filter_attack=false; stop("retry")
+
+    -- Local defense suspends held work and resumes the same valid target/tool.
+    local tree=entity(2304,"evergreen",2,0)
+    tree.action,tree.tags.CHOP_workable="CHOP",true
+    nearby={tree}
+    exchange({id="defended-work",verb="work",args={target_id="2304"}})
+    local defender=enemy(2305,"spider")
+    defender.replica.combat.GetTarget=function() return player end
+    nearby={tree,defender}; C.advance(0.2); C.frame()
+    packet=pending("defended-work")
+    assert(packet.observation.local_control.suspended_command_id=="defended-work")
+    defender.tags.isdead=true; C.frame(); C.advance(2.1); C.frame()
+    assert(dispatched[#dispatched].action==G.ACTIONS.CHOP,"Valid held work was not resumed after defense")
+    stop("defense")
+
+    -- The original work tool is restored through an observed inventory equip,
+    -- even when defense borrowed a different owned weapon.
+    local shovel=entity(2306,"shovel")
+    local stump=entity(2307,"evergreen_stump",2,0)
+    stump.action,stump.tags.DIG_workable,stump.tags.stump="DIG",true,true
+    items[90],equips.hands=axe,shovel
+    nearby={stump}
+    exchange({id="defended-dig",verb="work",args={target_id="2307"}})
+    defender.tags.isdead=false; nearby={stump,defender}
+    C.advance(0.2); C.frame()
+    assert(used[#used]==axe,"Defense did not request an owned weapon")
+    items[90],items[91],equips.hands=nil,shovel,axe
+    defender.tags.isdead=true; C.frame(); C.advance(2.1); C.frame()
+    assert(used[#used]==shovel,"Original surviving work tool was not requested after defense")
+    before=#dispatched
+    C.advance(0.2); C.frame()
+    assert(#dispatched==before,"DIG resumed before equipment was replicated")
+    items[91],items[90],equips.hands=nil,axe,shovel
+    C.advance(0.3); C.frame()
+    assert(dispatched[#dispatched].action==G.ACTIONS.DIG,"Restored shovel did not resume original work")
+    stop("defended-dig"); equips.hands,items[90],items[91]=axe,nil,shovel
+
+    -- Sudden darkness retains encounter ownership, respects a finishing native
+    -- swing, then equips carried light before attempting a safe escape.
+    local escape_torch=entity(2308,"torch")
+    escape_torch.replica.inventoryitem={classified={percentused={value=function() return 80 end}}}
+    items[92]=escape_torch; nearby={bird}
+    exchange({id="dark-combat",verb="attack",args={target_id="2300"}})
+    G.TheWorld.state.phase="night"; player.IsInLight=function() return false end
+    player_tags.attack=true; before_used=#used; C.frame()
+    assert(#used==before_used,"Emergency light cancelled an ordinary attack animation")
+    player_tags.attack=false; C.advance(0.5); C.frame()
+    assert(#used>before_used and used[#used].prefab=="torch","Dark encounter did not request usable owned light")
+    equips.hands,items[92]=used[#used],nil
+    for slot,item in pairs(items) do if item==equips.hands then items[slot]=nil end end
+    C.advance(0.6); C.frame()
+    packet=pending("dark-combat")
+    assert(packet.observation.local_control.encounter.disengaging and dispatched[#dispatched].action==G.ACTIONS.WALKTO)
+    stop("dark-combat")
+    G.TheWorld.state.phase,equips.hands="day",axe
+    player.IsInLight=function() return true end
+
+    -- Ordinary work/travel must resume their stopped native actions when map
+    -- inspection ends, with the map interval excluded from action deadlines.
+    nearby={tree}; equips.hands=axe
+    exchange({id="mapped-work",verb="work",args={target_id="2304"}})
+    C.screen("MapScreen"); C.frame(); C.advance(60); exchange(nil)
+    before=#dispatched
+    C.screen("HUD"); C.frame()
+    assert(#dispatched==before+1 and dispatched[#dispatched].action==G.ACTIONS.CHOP,
+        "Closing map left held work stopped")
+    pending("mapped-work"); stop("mapped-work")
+    nearby={}
+    exchange({id="mapped-travel",verb="move_to",args={x=6,z=0}})
+    C.screen("MapScreen"); C.frame(); C.advance(60); exchange(nil)
+    before=#dispatched
+    C.screen("HUD"); C.frame()
+    assert(#dispatched==before+1 and dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+        "Closing map left travel stopped")
+    pending("mapped-travel"); stop("mapped-travel")
+
+    -- UI-only map inspection pauses without revoking. Physical movement wins
+    -- before native dispatch and stale run headers cannot rearm that owner.
+    nearby={bird}
+    exchange({id="manual-owner",verb="attack",args={target_id="2300"}})
+    C.screen("MapScreen"); C.frame(); C.advance(200)
+    G.MOUSEBUTTON_LEFT=1
+    G.TheInput:OnMouseButton(1,true,10,10)
+    G.TheInput:OnControl(G.CONTROL_PRIMARY,true)
+    packet=pending("manual-owner")
+    assert(packet.observation.local_control.paused and packet.observation.local_control.owner_id=="owner:manual-owner")
+    C.screen("HUD"); C.frame()
+    G.CONTROL_MOVE_UP=77
+    G.TheInput:OnControl(77,true)
+    before=#dispatched
+    C.advance(1); C.frame(); packet=exchange(nil)
+    assert(result(packet,"manual-owner").status=="cancelled")
+    assert(packet.observation.local_control.revoked_owner_id=="owner:manual-owner")
+    C.control({bridge_id="test-bridge",owner_id="owner:manual-owner",intent="run"})
+    exchange(nil); C.frame()
+    assert(#dispatched==before,"Stale run header overrode manual takeover")
+    exchange({id="stale-automatic-stop",owner_id="owner:manual-owner",verb="stop",args={}})
+    packet=exchange(nil)
+    assert(result(packet,"stale-automatic-stop").status=="cancelled" and not result(packet,"stale-automatic-stop").result.stopped)
+
+    -- An epoch change does not adopt/resume the old objective. The local
+    -- encounter finishes, then quiesces despite the new bridge's owner.
+    exchange({id="orphan-combat",verb="attack",args={target_id="2300"}})
+    C.control({bridge_id="restarted-bridge",intent="release"})
+    exchange(nil)
+    packet=pending("orphan-combat")
+    assert(packet.observation.local_control.orphaned)
+    bird.tags.isdead=true; C.frame(); C.advance(2.1)
+    packet=exchange(nil)
+    assert(result(packet,"orphan-combat").result.killed)
+    assert(not packet.observation.local_control.owner_id and not packet.observation.local_control.encounter)
+    bird.tags.isdead=false
     exchange({id="combat-ghost",verb="attack",args={target_id="2300"}})
-    player_tags.playerghost = true
-    C.watchdog()
-    packet = exchange(nil)
-    assert(result(packet,"combat-ghost").status == "failed" and packet.lifecycle == "ghost")
-    player_tags.playerghost = nil
-    exchange({id="combat-telemetry",verb="attack",args={target_id="2300"}})
-    C.advance(6); C.watchdog()
-    packet = exchange(nil)
-    assert(result(packet,"combat-telemetry").status == "failed" and result(packet,"combat-telemetry").error:find("acknowledging"))
-
-    -- A native click without a replicated swing is never silently counted as
-    -- damage or repeated forever. A vanished target is already covered above.
-    exchange({id="combat-unaccepted",verb="attack",args={target_id="2300"}})
-    C.advance(2.1); C.watchdog()
-    packet = exchange(nil)
-    assert(result(packet,"combat-unaccepted").status == "failed" and result(packet,"combat-unaccepted").result.observed_swings == 0)
-
-    -- Night approach/dodge remains inside observed stationary light.
-    G.TheWorld.state.phase = "night"
-    local camp = entity(2304,"campfire",0,0)
-    local light = entity(2305,"firefx_light",0,0)
-    local enabled = true
-    light.Light = {IsEnabled=function() return enabled end,GetCalculatedRadius=function() return 16 end}
-    light.entity.GetParent = function() return camp end
-    nearby = {camp,light,bird}
-    exchange({id="night-combat-light",verb="attack",args={target_id="2300"}})
-    pending("night-combat-light")
-    enabled = false
-    C.watchdog()
-    packet = exchange(nil)
-    assert(result(packet,"night-combat-light").status == "failed" and result(packet,"night-combat-light").error:find("light"))
-    exchange({id="stop-light-restore",verb="stop",args={}}); exchange(nil)
-    G.TheWorld.state.phase, health = "day", 150
+    player_tags.playerghost=true; C.frame(); packet=exchange(nil)
+    assert(result(packet,"combat-ghost").status=="failed")
+    player_tags.playerghost=false
 end
 
 -- Hammer repeats the native alternate control. Destruction and collection
@@ -1223,75 +1515,35 @@ do
     assert(result(packet,"alchemy-engine").status == "succeeded")
 end
 
--- Recorded Mac tallbird failure: the third dodge moved ~0.775 units, a
--- hit stopped locomotion, and busy=false/moving=false then persisted until
--- timeout. Resume the same validated WALKTO after the hit animation clears.
+-- A hit erases native WALKTO. Resume after busy clears; a blocked route
+-- replans locally and keeps encounter ownership instead of becoming idle.
 do
-    local px,pz = -109.97666168213,563.96606445312
-    player.Transform.GetWorldPosition = function() return px,0,pz end
-    player.GetDistanceSqToInst = function(_, e) return (e.x-px)^2+(e.z-pz)^2 end
-    G.TheWorld.state.phase, equips.hands, health = "day",axe,120
-    local bird = entity(2450,"tallbird",-109.99084472656,562.9365234375)
-    bird.replica.combat,bird.action = {},"ATTACK"
-    nearby = {bird}
-    player_tags.moving,player_tags.attack = false,false
+    local px,pz=0,0
+    player.Transform.GetWorldPosition=function() return px,0,pz end
+    player.GetDistanceSqToInst=function(_,e) return (e.x-px)^2+(e.z-pz)^2 end
+    G.TheWorld.state.phase,equips.hands,health="day",axe,120
+    local bird=entity(2450,"tallbird",2,0)
+    bird.replica.combat,bird.action,bird.animation,bird.tags.attack={},"ATTACK","atk_pre",true
+    nearby={bird}; player_tags.moving,player_tags.attack=false,false
     exchange({id="resume-hit-dodge",verb="attack",args={target_id="2450"}})
-    for _=1,2 do
-        player_tags.attack = true
-        C.advance(0.1); C.watchdog()
-        player_tags.attack = false
-        C.advance(0.5); C.watchdog()
-    end
-    local destination = dispatched[#dispatched].pos
-    assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO)
-    before = #dispatched
-    px,pz = -109.96598052979,564.74072265625
-    busy,health,player_tags.moving = true,110,false
-    C.advance(0.315); C.watchdog()
-    assert(#dispatched == before, "Dodge resumed during the native hit animation")
-    busy = false
-    C.advance(0.212); C.watchdog()
-    assert(#dispatched == before+1 and dispatched[#dispatched].action == G.ACTIONS.WALKTO,
-        "Interrupted dodge waited for a buffered action erased by the hit state")
-    assert(dispatched[#dispatched].pos.x == destination.x and dispatched[#dispatched].pos.z == destination.z,
-        "Dodge resume changed the validated destination without replanning")
-    before,player_tags.moving = #dispatched,true
-    C.advance(0.6); C.watchdog()
-    assert(#dispatched == before, "Dodge was resent while normal movement continued")
-    px,pz = destination.x,destination.z
-    C.watchdog()
-    packet = pending("resume-hit-dodge")
-    assert(packet.observation.active_command.combat.dodge_resumes == 1)
-    assert(packet.observation.active_command.combat.phase ~= "dodge", "Actual arrival did not end the resumed dodge")
+    local destination=dispatched[#dispatched].pos
+    before=#dispatched; px=-0.7; busy,health=true,110
+    C.advance(0.4); C.frame()
+    assert(#dispatched==before,"Dodge resumed during native hit animation")
+    busy=false; C.advance(0.2); C.frame()
+    assert(#dispatched==before+1 and dispatched[#dispatched].pos.x==destination.x,
+        "Hit-cleared WALKTO was not resumed")
+    before=#dispatched; player_tags.moving=true
+    C.advance(0.2); C.frame()
+    assert(#dispatched==before,"Moving dodge was resent")
+    C.advance(1.3); C.frame()
+    packet=pending("resume-hit-dodge")
+    assert(packet.observation.local_control.encounter.active and packet.observation.local_control.encounter.dodges>=2,
+        "Blocked dodge must replan without releasing active enemy")
     exchange({id="stop-resumed-dodge",verb="stop",args={}})
-    packet = exchange(nil)
-    assert(result(packet,"resume-hit-dodge").status == "cancelled" and result(packet,"resume-hit-dodge").result.dodge_resumes == 1)
-
-    -- A truly blocked route remains bounded: at most two resume attempts,
-    -- original three-second dodge deadline, and no false arrival or kill.
-    px,pz = -109.97666168213,563.96606445312
-    player_tags.moving,bird.tags.attack = false,true
-    exchange({id="bounded-dodge-resume",verb="attack",args={target_id="2450"}})
-    before = #dispatched
-    C.advance(0.6); C.watchdog()
-    C.advance(0.6); C.watchdog()
-    C.advance(0.6); C.watchdog()
-    assert(#dispatched == before+2, "Dodge resume attempts were not bounded")
-    C.advance(1.3); C.watchdog()
-    packet = exchange(nil)
-    assert(result(packet,"bounded-dodge-resume").status == "failed"
-        and result(packet,"bounded-dodge-resume").result.dodge_resumes == 2
-        and not result(packet,"bounded-dodge-resume").result.killed)
-
-    exchange({id="cancel-interrupted-dodge",verb="attack",args={target_id="2450"}})
-    busy = true
-    C.advance(0.6); C.watchdog()
-    exchange({id="manual-stop-dodge",verb="stop",args={}})
-    before,busy = #dispatched,false
-    C.advance(0.6); C.watchdog()
-    packet = exchange(nil)
-    assert(result(packet,"cancel-interrupted-dodge").status == "cancelled" and #dispatched == before)
-    bird.tags.attack,health = nil,150
+    packet=exchange(nil)
+    assert(result(packet,"resume-hit-dodge").status=="cancelled")
+    player_tags.moving,health=false,150
 end
 
 -- Moving intent alone cannot hide a collision stall. Keep the original

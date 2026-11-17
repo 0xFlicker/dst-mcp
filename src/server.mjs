@@ -5,13 +5,15 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { GameBridge } from './bridge.mjs';
 import { createMcp } from './tools.mjs';
+import { computeRuntimeBuild } from './runtime-build.mjs';
 
 const port = 8766;
+const runtimeBuild = await computeRuntimeBuild();
 const runtime = fileURLToPath(new URL('../.local/bridge/', import.meta.url));
 await mkdir(runtime, { recursive: true, mode: 0o700 });
 let logQueue = Promise.resolve();
 let traceFailed = false;
-const bridge = new GameBridge({ trace(entry) {
+const bridge = new GameBridge({ runtimeBuild, trace(entry) {
   logQueue = logQueue.then(() => appendFile(`${runtime}/trace.jsonl`, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }));
   logQueue.catch(error => {
     if (!traceFailed) {

@@ -72,81 +72,64 @@ test('new science machine readiness has a fixed three-second deadline', () => {
   assert.match(b.tasks.status(task.id).reason, /did not enable backpack within 3 seconds/);
 });
 
-test('an ordinary spider interrupts gathering, fights through damage, and resumes the same resource goal', () => {
-  const { b, exchange } = harness();
+test('native spider defense suspends gathering and both work budgets, then resumes the same command', () => {
+  const { b, exchange, advance } = harness();
   const frame = observed();
-  const axe = { item_id: 'axe', prefab: 'axe', count: 1, percent: 0.8, location: 'equipped', equipped: 'hands' };
-  frame.inventory.items.push(axe);
-  frame.inventory.equipped.hands = axe;
-  frame.inventory.counts.axe = 1;
   exchange(frame);
   const task = start(b);
   const harvest = exchange(frame).command;
+  const actionDeadline = b.active.deadline;
+  const taskDeadline = b.tasks.active.deadline;
   frame.threats = [{ target_id: 'spider', prefab: 'spider', attackable: true, targeting_player: true, x: 4, z: 0, distance: 4 }];
-  assert.equal(exchange(frame).command, null);
-  assert.equal(b.action(harvest.id).status, 'cancelled');
-  assert.equal(b.tasks.status(task.id).emergency_retreat, false);
-  const stop = exchange(frame).command;
-  const attack = exchange(frame, [{ id: stop.id, status: 'succeeded' }]).command;
-  assert.deepEqual({ verb: attack.verb, args: attack.args }, { verb: 'attack', args: { target_id: 'spider' } });
+  frame.local_control = { owner_id: task.id, encounter: { active: true, phase: 'counter', prefab: 'spider' }, suspended_command_id: harvest.id };
+  advance(95000);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  const defending = exchange(frame);
+  assert.equal(defending.command.id, harvest.id, 'Deduplicated delivery cannot replace suspended native work.');
+  assert.equal(defending.control.intent, 'run');
+  assert.equal(b.active.deadline, actionDeadline + 95000);
+  assert.equal(b.tasks.active.deadline, taskDeadline + 95000);
+  assert.equal(b.action(harvest.id).status, 'running');
+  assert.equal(b.tasks.status(task.id).steps, 0);
+  assert.deepEqual(b.tasks.active.memory.failed_targets, []);
   frame.player.health.current = 17;
-  frame.player.hunger.current = 10;
-  frame.inventory.items.push({ item_id: 'carrot', prefab: 'carrot', count: 1, can_eat: true, location: 'inventory' });
-  assert.equal(exchange(frame).command.id, attack.id, 'Native combat continues even after damage at positive low health.');
+  assert.equal(exchange(frame).command.id, harvest.id);
   frame.threats = [];
-  const eat = exchange(frame, [{ id: attack.id, status: 'succeeded', result: { killed: true, prefab: 'spider' } }]).command;
-  assert.deepEqual({ verb: eat.verb, args: eat.args }, { verb: 'eat', args: { item_id: 'carrot' } });
-  frame.player.hunger.current = 100;
-  frame.inventory.items = frame.inventory.items.filter(item => item.item_id !== 'carrot');
-  const resumed = exchange(frame, [{ id: eat.id, status: 'succeeded' }]).command;
-  assert.equal(resumed.verb, 'harvest');
-  assert.equal(resumed.args.target_id, harvest.args.target_id);
+  frame.local_control = { owner_id: task.id, encounter: null };
+  assert.equal(exchange(frame).command.id, harvest.id);
   frame.inventory.counts.cutgrass = 1;
-  exchange(frame, [{ id: resumed.id, status: 'succeeded', result: { gained: 1 } }]);
+  exchange(frame, [{ id: harvest.id, status: 'succeeded', result: { gained: 1 } }]);
   assert.equal(b.tasks.status(task.id).status, 'succeeded');
+  assert.equal(b.tasks.status(task.id).recent_actions.length, 1);
+  assert.ok([...b.actions.values()].every(action => action.verb !== 'stop'));
 });
 
-test('a failed tallbird dodge gets one current-target retry, then observed escape and original-goal resumption', () => {
-  const { b, exchange } = harness();
-  const axe = { item_id: 'axe', prefab: 'axe', count: 1, percent: 0.94, location: 'equipped', equipped: 'hands' };
+test('tallbird recovery stays inside its native encounter without blacklisting or duplicate attacks', () => {
+  const { b, exchange, advance } = harness();
+  const axe = { item_id: 'axe', prefab: 'axe', count: 1, location: 'equipped', equipped: 'hands' };
   const bird = { target_id: 'bird', prefab: 'tallbird', attackable: true, targeting_player: true, x: 0, z: -1.8, distance: 1.8 };
-  const frame = observed({ world: { day: 7, phase: 'dusk', time_to_night: 18 },
-    player: { x: 0, z: 0, busy: false, health: { current: 100 }, hunger: { current: 15 } },
-    targets: [bird], threats: [bird], exploration_points: [{ x: 0, z: 12 }] });
+  const frame = observed({ targets: [bird], threats: [bird] });
   frame.inventory.items.push(axe);
   frame.inventory.equipped.hands = axe;
   exchange(frame);
   const task = b.tasks.start({ type: 'hunt', product: 'meat', count: 2 });
-  const first = exchange(frame).command;
-  assert.equal(first.verb, 'attack');
-  const failure = id => ({ id, status: 'failed', error: 'Native dodge did not reach its observed destination',
-    result: { target_id: 'bird', prefab: 'tallbird', phase: 'dodge', observed_swings: 6, dodges: 3, attempts: 6 } });
-  const retry = exchange(frame, [failure(first.id)]).command;
-  assert.equal(retry.verb, 'attack');
-  assert.equal(retry.args.target_id, 'bird');
-  assert.notEqual(retry.id, first.id);
-  assert.equal(b.tasks.status(task.id).recent_actions[0].status, 'failed');
-  assert.match(b.tasks.status(task.id).reason, /Retry.*once.*Native dodge/);
-  const escape = exchange(frame, [failure(retry.id)]).command;
-  assert.deepEqual({ verb: escape.verb, args: escape.args }, { verb: 'move_to', args: { x: 0, z: 12 } });
-  assert.equal(b.tasks.status(task.id).status, 'running');
-  assert.equal(b.tasks.status(task.id).emergency_retreat, true);
-  frame.player.z = 12;
-  bird.distance = 13.8;
-  frame.exploration_points = [{ x: 0, z: 24 }];
-  const next = exchange(frame, [{ id: escape.id, status: 'succeeded' }]).command;
-  assert.equal(next.verb, 'move_to');
-  frame.player.z = 24;
-  frame.targets = [];
+  const attack = exchange(frame).command;
+  assert.equal(attack.verb, 'attack');
+  for (const phase of ['bait', 'recover', 'dodge', 'counter', 'recover']) {
+    advance(1000);
+    frame.local_control = { owner_id: task.id, encounter: { active: true, target_id: 'bird', phase } };
+    frame.active_command = { id: attack.id, combat: { phase, observed_swings: 6, dodges: 3 } };
+    assert.equal(exchange(frame).command.id, attack.id);
+    assert.equal(b.tasks.status(task.id).steps, 0);
+    assert.deepEqual(b.tasks.active.memory.failed_targets, []);
+  }
+  frame.local_control = { owner_id: task.id, encounter: null };
   frame.threats = [];
-  frame.exploration_points = [{ x: 0, z: 36 }];
-  const resumed = exchange(frame, [{ id: next.id, status: 'succeeded' }]).command;
-  assert.equal(resumed.verb, 'move_to');
-  assert.match(b.tasks.status(task.id).reason, /Hunger is low/);
-  assert.equal(b.tasks.status(task.id).status, 'running', 'Escape does not invent meat or complete the hunt.');
-  assert.equal(b.tasks.status(task.id).emergency_retreat, false);
-  assert.equal(b.tasks.active.memory.combat_recovery, undefined);
-  assert.equal(b.tasks.status(task.id).recent_actions.filter(action => action.verb === 'attack').length, 2);
+  frame.targets = [];
+  frame.inventory.counts.meat = 2;
+  exchange(frame, [{ id: attack.id, status: 'succeeded', result: { killed: true, outcome: 'killed' } }]);
+  assert.equal(b.tasks.status(task.id).status, 'succeeded');
+  assert.equal(b.tasks.status(task.id).recent_actions.length, 1);
 });
 
 for (const prefab of ['spider_warrior', 'hound', 'firehound', 'icehound', 'frog', 'pigman']) {
@@ -213,14 +196,66 @@ test('manual takeover cancels task and releases controls without resuming it', (
   assert.equal(exchange(observed(), [{ id: stop.id, status: 'succeeded' }]).command, null);
 });
 
-test('disconnected task fails and sends a stop on reconnect rather than resuming work', () => {
+test('a same-session transport gap preserves a task and reconciles its original child', () => {
   const { b, exchange, advance } = harness();
   const task = start(b), child = exchange().command;
   advance(6000);
-  assert.equal(b.tasks.status(task.id).status, 'failed');
-  assert.equal(b.action(child.id).status, 'cancelled');
-  assert.equal(exchange().command.verb, 'stop');
-  assert.equal(b.tasks.active, null);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(b.action(child.id).status, 'running');
+  assert.equal(exchange(observed({ local_control: { owner_id: task.id, encounter: null } })).command.id, child.id);
+  assert.equal(b.pendingStop, null);
+});
+
+test('task deadline during explicit combat requests disengagement before terminal failure', () => {
+  const { b, exchange, advance } = harness();
+  const frame = observed({ threats: [{ target_id: 'spider', prefab: 'spider', attackable: true, targeting_player: true, x: 2, z: 0, distance: 2 }] });
+  const axe = { item_id: 'axe', prefab: 'axe', count: 1, location: 'equipped', equipped: 'hands' };
+  frame.inventory.items.push(axe);
+  frame.inventory.equipped.hands = axe;
+  exchange(frame);
+  const task = b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1 }, 30);
+  const attack = exchange(frame).command;
+  assert.equal(attack.verb, 'attack');
+  frame.local_control = { owner_id: task.id, encounter: { active: true, phase: 'counter', target_id: 'spider' } };
+  advance(31000);
+  const response = exchange(frame);
+  assert.equal(response.control.intent, 'disengage');
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(b.action(attack.id).status, 'running');
+  frame.local_control.encounter = null;
+  frame.threats = [];
+  const cleared = exchange(frame, [{ id: attack.id, status: 'failed', result: { outcome: 'disengaged' }, error: 'Safe disengagement complete.' }]);
+  assert.equal(b.tasks.status(task.id).failure_kind, 'deadline');
+  assert.equal(cleared.command.verb, 'stop');
+});
+
+test('a native controller fault terminates the task visibly without blacklisting its opponent', () => {
+  const { b, exchange } = harness();
+  const frame = observed({ threats: [{ target_id: 'spider', prefab: 'spider', attackable: true, targeting_player: true, x: 2, z: 0, distance: 2 }] });
+  const axe = { item_id: 'axe', prefab: 'axe', count: 1, location: 'equipped', equipped: 'hands' };
+  frame.inventory.items.push(axe);
+  frame.inventory.equipped.hands = axe;
+  exchange(frame);
+  const task = start(b);
+  const attack = exchange(frame).command;
+  exchange(frame, [{ id: attack.id, status: 'failed', result: { outcome: 'fault' }, error: 'Replica unavailable.' }]);
+  assert.equal(b.tasks.status(task.id).failure_kind, 'fatal');
+  assert.match(b.tasks.status(task.id).reason, /Replica unavailable/);
+  assert.deepEqual(b.tasks.jobs.get(task.id).memory.failed_targets, []);
+});
+
+test('map inspection pauses task and action clocks without revoking ownership', () => {
+  const { b, exchange, advance } = harness();
+  const task = start(b), child = exchange().command;
+  advance(95000);
+  const frame = observed({ local_control: { owner_id: task.id, paused: true, encounter: null } });
+  const response = exchange(frame);
+  assert.equal(response.command.id, child.id);
+  assert.equal(b.snapshot().autonomy.state, 'paused');
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(response.control.intent, 'run');
+  frame.local_control.paused = false;
+  assert.equal(exchange(frame).command.id, child.id);
 });
 
 test('session replacement never delivers old task actions or stops to the new world', () => {
@@ -266,7 +301,7 @@ test('damage and positive low health do not arbitrarily terminate a task', () =>
   assert.equal(exchange(hurt).command.id, child.id);
   exchange({ ...hurt, player: { ...hurt.player, health: { current: 0 } } });
   assert.equal(b.tasks.status(task.id).failure_kind, 'death');
-  assert.equal(b.action(child.id).status, 'cancelled');
+  assert.equal(b.action(child.id).status, 'failed');
 });
 
 test('guarded travel interrupts for light and resumes the same waypoint before advancing', () => {
@@ -332,8 +367,8 @@ test('tasks without an explicit deadline keep running beyond 300 actions and ela
   assert.equal(b.tasks.status(task.id).status, 'running');
   assert.equal(b.tasks.status(task.id).steps, 305);
   advance(6000);
-  assert.equal(b.tasks.status(task.id).status, 'failed');
-  assert.match(b.tasks.status(task.id).reason, /telemetry disconnected/);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(b.snapshot().autonomy.state, 'detached');
 });
 
 test('a failed native den approach is blacklisted for that scout task', () => {
@@ -677,4 +712,36 @@ test('dawn interrupts torch-held work to stow the actual torch before resuming',
   const resumed = exchange(stowed, [{ id: stow.id, status: 'succeeded' }]).command;
   assert.equal(resumed.verb, 'harvest');
   assert.equal(b.tasks.status(task.id).status, 'running');
+});
+
+test('a combat-invalidated suspended resource replans without resource or navigation blacklisting', () => {
+  const { b, exchange } = harness();
+  const task = start(b);
+  const child = exchange().command;
+  const frame = observed({ local_control: { owner_id: task.id, encounter: null } });
+  const response = exchange(frame, [{ id: child.id, status: 'cancelled', result: { reason: 'resume_invalidated', replan: true },
+    error: 'Suspended work tool changed; replan after defense.' }]);
+  assert.equal(response.command.verb, 'harvest');
+  assert.equal(response.command.args.target_id, child.args.target_id);
+  assert.notEqual(response.command.id, child.id);
+  assert.deepEqual(b.tasks.active.memory.failed_targets, []);
+  assert.equal(b.tasks.status(task.id).recent_actions[0].result.reason, 'resume_invalidated');
+});
+
+test('defense completed during an outage can reconcile already resumed work without a stale timeout', () => {
+  const { b, exchange, advance } = harness();
+  const task = b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1 });
+  const work = exchange().command;
+  const deadline = b.active.deadline;
+  advance(95000);
+  const frame = observed({ local_control: { owner_id: task.id, encounter: null }, active_command: { id: work.id, verb: 'harvest' } });
+  const response = exchange(frame);
+  assert.equal(response.command.id, work.id);
+  assert.equal(response.control.intent, 'run');
+  assert.equal(b.active.deadline, deadline + 95000);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.equal(b.pendingStop, null);
+  frame.inventory.counts.cutgrass = 1;
+  exchange(frame, [{ id: work.id, status: 'succeeded', result: { gained: 1 } }]);
+  assert.equal(b.tasks.status(task.id).status, 'succeeded');
 });

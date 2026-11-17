@@ -11,6 +11,8 @@ local real_clock = 0
 local disconnect_args = nil
 local current_screen = {name = "MultiplayerMainScreen"}
 local payloads = {}
+local update_fn = nil
+local bridge_control = {bridge_id = "test-bridge", owner_id = nil, intent = "release"}
 local G = {
     pcall = pcall, error = error, tonumber = tonumber,
     pairs = pairs, ipairs = ipairs, print = function() end,
@@ -23,7 +25,16 @@ local G = {
     OnNetworkDisconnect = function(...) disconnect_args = {...}; return "native-disconnect" end,
     TheFrontEnd = {GetActiveScreen = function() return current_screen end},
     TheNet = {IsDedicated = function() return false end},
+    TheInput = {OnControl = function() end, OnMouseButton = function() end, OnRawKey = function() end},
     TheGlobalInstance = {
+        components = {},
+        AddComponent = function(self,name)
+            assert(name == "updatelooper")
+            self.components[name] = {
+                AddOnUpdateFn = function(_,fn) update_fn = fn end,
+                RemoveOnUpdateFn = function(_,fn) assert(fn == update_fn); update_fn = nil end,
+            }
+        end,
         DoStaticPeriodicTask = function(_, period, fn)
             assert(period > 0, "Polling must be bounded")
             if period == 0.001 then frame_tick = fn elseif period == 0.1 then watchdog = fn else tick = fn end
@@ -44,6 +55,10 @@ local G = {
 -- startup crash was an unqualified pcall; error and tonumber were also absent
 -- from DST's CreateEnvironment. All such calls must resolve through GLOBAL.
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
+env.modimport = function(path)
+    assert(path == "scripts/dst_mcp/combat.lua")
+    assert(load(DST_COMBAT_SOURCE, "@mod/"..path, "t", env))()
+end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
 assert(postinit, "Mod did not register a startup hook")
 postinit()
@@ -63,10 +78,24 @@ G.ThePlayer = nil
 local function exchange(command)
     clock = clock + 0.25
     body = nil
+    if update_fn then update_fn() end
     tick()
     assert(body, "Startup or observation error prevented the bridge heartbeat")
     local request = jsonenv.decode(body)
-    callback(jsonenv.encode_compliant({ack_seq = request.seq, command = command}), true, 200)
+    if command and command.verb ~= "stop" and command.verb ~= "join" and command.verb ~= "select_character" then
+        command.owner_id = command.owner_id or "owner:" .. command.id
+        bridge_control = {bridge_id = bridge_control.bridge_id, owner_id = command.owner_id, intent = "run"}
+    elseif command and command.verb == "stop" then
+        bridge_control = {bridge_id = bridge_control.bridge_id, owner_id = nil, intent = "release"}
+    end
+    if not command then
+        for _,entry in ipairs(request.results) do
+            if bridge_control.owner_id == "owner:" .. entry.id then
+                bridge_control = {bridge_id = bridge_control.bridge_id, intent = "release"}
+            end
+        end
+    end
+    callback(jsonenv.encode_compliant({ack_seq = request.seq, command = command, control = bridge_control}), true, 200)
     return request
 end
 
@@ -151,6 +180,7 @@ assert(#request.results == 0, "Character selection completed before spawn contro
 assert(request.lifecycle == "in_game", "Disabled controls must not disguise the world lifecycle")
 assert(request.observation.player.controls_enabled == false)
 controls_enabled = true
+current_screen = {name = "HUD"}
 request = exchange(nil)
 assert(request.results[1].id == "choose" and request.results[1].status == "succeeded")
 assert(not request.observation.observation_failed)
@@ -168,6 +198,9 @@ TEST_PAYLOADS = payloads
 TEST_CONTEXT = {
     G = G, exchange = exchange,
     advance = function(seconds) clock = clock + seconds end,
-    watchdog = function() assert(watchdog); watchdog() end,
+    watchdog = function() assert(watchdog); watchdog(); if update_fn then update_fn() end end,
+    frame = function() if update_fn then update_fn() end end,
+    screen = function(name) current_screen = {name = name} end,
+    control = function(control) bridge_control = control end,
     disconnect_args = function() return disconnect_args end,
 }

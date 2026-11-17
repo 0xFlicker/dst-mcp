@@ -42,7 +42,8 @@ export class SurvivalTasks {
     }
     const state = this.bridge.snapshot();
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('A survival task requires a connected, living player.');
-    if (this.active || this.bridge.active) throw new Error('Another action or task is active. Wait or use dst_stop first.');
+    if (this.bridge.foreignOwner() || this.bridge.localSuspended()) throw new Error('The client owns an encounter or paused action; wait for clearance or use dst_stop.');
+    if (this.active || this.bridge.active || this.bridge.pendingStop) throw new Error('Another action or task is active. Wait or use dst_stop first.');
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
     const job = {
       id: randomUUID(), goal, status: 'running', session: state.session, playId,
@@ -72,13 +73,17 @@ export class SurvivalTasks {
     const job = this.active;
     if (!job) return;
     const b = this.bridge;
-    if ((job.deadline !== null && b.clock() > job.deadline) || b.clock() - b.lastSeen >= 5000) {
-      this.finish(job, 'failed', job.deadline !== null && b.clock() > job.deadline
-        ? 'Task reached its time budget; stopped. Observe before continuing.'
-        : 'Game telemetry disconnected; task stopped and will not resume automatically.',
-      job.deadline !== null && b.clock() > job.deadline ? 'deadline' : 'telemetry');
+    if (b.detached()) return;
+    if (job.deadline !== null && b.clock() > job.deadline) {
+      if (b.localSuspended()) {
+        job.reason = 'Task time budget reached; local defense is disengaging before the task ends.';
+        b.requestDisengage(job.reason);
+        return;
+      }
+      this.finish(job, 'failed', 'Task reached its time budget; stopped. Observe before continuing.', 'deadline');
       b.cancelNative('Survival task stopped.');
     }
+
   }
 
   update() {
@@ -165,7 +170,12 @@ export class SurvivalTasks {
       // A deliberate safety interruption is not a failed resource/path attempt.
       if (child.status !== 'cancelled') job.memory = recordSurvivalResult(job.memory,
         { ...child, opportunistic_hunt: job.plan?.opportunistic_hunt }, b.observation);
-      if (child.status === 'failed' && !isTransientBusyFailure(child)) {
+      if (child.status === 'failed' && child.result?.outcome === 'fault') {
+        this.finish(job, 'failed', `Native encounter controller fault: ${child.error ?? 'inspect the client trace'}`, 'fatal');
+        b.cancelNative('Native encounter controller fault.');
+        return;
+      }
+      if (child.status === 'failed' && child.verb !== 'attack' && !isTransientBusyFailure(child)) {
         this.navigation = blockNavigationEdge(this.navigation, job.plan?.navigation);
         if (child.args?.target_id) this.navigation = forgetNavigationTarget(this.navigation, child.args.target_id);
         if (job.plan?.scout_den) job.memory.failed_scout_dens =
@@ -181,7 +191,6 @@ export class SurvivalTasks {
     let plan = planSurvival(b.observation, job.emergency_retreat ? { type: 'retreat' } : job.goal, job.memory);
     if (job.emergency_retreat && plan.status === 'succeeded') {
       job.emergency_retreat = false;
-      delete job.memory.combat_recovery;
       plan = planSurvival(b.observation, job.goal, job.memory);
     }
     job.memory.return_target = plan.return_target ?? null;

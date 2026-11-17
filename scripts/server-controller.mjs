@@ -1,0 +1,278 @@
+import { spawn } from 'node:child_process';
+import { createWriteStream, constants } from 'node:fs';
+import { access, cp, lstat, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { localRoot, resolveGamePaths } from './paths.mjs';
+import { ConsoleMessages, operationLua, validateOperation } from './server-operations.mjs';
+
+export async function verifyTrialManifest(storageRoot) {
+  const root = resolve(storageRoot), info = await lstat(root);
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Trial storage must be a real directory.');
+  const file = join(root, 'trial-manifest.json'), entry = await lstat(file);
+  if (!entry.isFile() || entry.isSymbolicLink()) throw new Error('Trial manifest must be a regular file.');
+  const manifest = JSON.parse(await readFile(file, 'utf8'));
+  if (manifest.kind !== 'dst-combat-trial' || manifest.version !== 1 || manifest.storage_root !== root
+    || !/^[A-Za-z0-9_-]{1,100}$/.test(manifest.run_id ?? '')) throw new Error('Trial manifest does not match this storage directory.');
+  return manifest;
+}
+
+async function ownedDirectories(root, segments, create = false) {
+  let path = root;
+  for (const name of segments) {
+    path = join(path, name);
+    if (create) await mkdir(path, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+    const info = await lstat(path);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`Owned save path must contain real directories: ${path}`);
+  }
+  return path;
+}
+
+export async function claimServerStorage(storageRoot) {
+  const path = join(storageRoot, 'server-owner.json'), identity = randomUUID();
+  let file;
+  try { file = await open(path, 'wx', 0o600); }
+  catch (error) { if (error.code === 'EEXIST') throw new Error(`This storage already has a server owner: ${path}. Do not remove the lock until that process and its native child are confirmed stopped.`); throw error; }
+  try { await file.writeFile(JSON.stringify({ id: identity, pid: process.pid, started_at: new Date().toISOString() }) + '\n'); await file.sync(); }
+  finally { await file.close(); }
+  const assertOwned = async () => {
+    const info = await lstat(path);
+    if (!info.isFile() || info.isSymbolicLink() || JSON.parse(await readFile(path, 'utf8')).id !== identity) throw new Error('Server storage ownership changed; refusing lifecycle writes.');
+  };
+  return { assertOwned, async release() { await assertOwned(); await unlink(path); } };
+}
+
+async function rejectLinks(path) {
+  const info = await lstat(path);
+  if (info.isSymbolicLink()) throw new Error(`Save archive refuses symbolic links: ${path}`);
+  if (info.isDirectory()) for (const name of await readdir(path)) await rejectLinks(join(path, name));
+}
+
+export async function archiveSaveState(clusterPath, archiveRoot, request) {
+  const root = resolve(archiveRoot);
+  if (root === resolve(clusterPath) || root.startsWith(resolve(clusterPath) + sep)) throw new Error('Rollback archives must be outside the live cluster.');
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  let count = 0;
+  for (const name of ['save', 'saveindex']) {
+    const source = join(clusterPath, 'Master', name);
+    const info = await lstat(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (!info) continue;
+    await rejectLinks(source);
+    await cp(source, join(root, name), { recursive: true, errorOnExist: true, force: false });
+    count += 1;
+  }
+  if (!count) throw new Error('No owned master save state was found to archive; rollback refused.');
+  await writeFile(join(root, 'rollback.json'), JSON.stringify({ at: new Date().toISOString(), ...request, copied: count }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  return root;
+}
+
+async function saveHashes(root) {
+  const hashes = {};
+  const walk = async (path, name) => {
+    const info = await lstat(path);
+    if (info.isSymbolicLink()) throw new Error('Trial save handling refuses symbolic links.');
+    if (info.isDirectory()) {
+      for (const child of (await readdir(path)).sort()) await walk(join(path, child), `${name}/${child}`);
+    } else if (info.isFile()) hashes[name] = createHash('sha256').update(await readFile(path)).digest('hex');
+    else throw new Error('Trial save handling requires regular files and directories.');
+  };
+  for (const name of ['save', 'saveindex']) {
+    const path = join(root, name);
+    const found = await lstat(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (found) await walk(path, name);
+  }
+  if (!Object.keys(hashes).length) throw new Error('No trial save files were found.');
+  return hashes;
+}
+
+function sameHashes(actual, expected) {
+  return JSON.stringify(actual) === JSON.stringify(expected);
+}
+
+export async function captureTrialBaseline(manifest) {
+  await verifyTrialManifest(manifest.storage_root);
+  if (!manifest.baseline?.world_id || !Number.isInteger(manifest.baseline.snapshot_id)) throw new Error('A completed native checkpoint is required before capturing its immutable baseline.');
+  const source = await ownedDirectories(manifest.storage_root, ['dst-dev', 'AgentDev', 'Master']);
+  const target = join(manifest.storage_root, 'prepared-baseline');
+  const before = await saveHashes(source);
+  await mkdir(target, { mode: 0o700 });
+  await archiveSaveState(join(manifest.storage_root, 'dst-dev', 'AgentDev'), target, { kind: 'prepared-trial-baseline', world_id: manifest.baseline.world_id, snapshot_id: manifest.baseline.snapshot_id });
+  const copied = await saveHashes(target);
+  if (!sameHashes(before, copied) || !sameHashes(before, await saveHashes(source))) throw new Error('Trial baseline changed while being captured; no baseline was accepted.');
+  await writeFile(join(target, 'hashes.json'), JSON.stringify(copied, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  return { files: copied, snapshot_id: manifest.baseline.snapshot_id };
+}
+
+export async function restoreTrialBaselineAfterExit(storageRoot) {
+  const manifest = await verifyTrialManifest(storageRoot);
+  if (!manifest.baseline) return { baseline_restored: false, reason: 'No prepared checkpoint exists yet.' };
+  if (!manifest.baseline.saved_state?.files) throw new Error('Prepared trial baseline has no verified immutable save copy.');
+  const baseline = await ownedDirectories(storageRoot, ['prepared-baseline']);
+  const master = await ownedDirectories(storageRoot, ['dst-dev', 'AgentDev', 'Master']);
+  const baselineHashes = await saveHashes(baseline);
+  if (!sameHashes(baselineHashes, manifest.baseline.saved_state.files)) throw new Error('Immutable trial baseline hash mismatch; terminal saves were left untouched.');
+  const terminalHashes = await saveHashes(master);
+  const terminalArchive = await ownedDirectories(storageRoot, ['terminal-saves', randomUUID()], true);
+  // The native process has exited. Moving its owned save subtrees preserves
+  // every terminal save before any prepared state is copied back.
+  for (const name of ['save', 'saveindex']) {
+    const source = join(master, name);
+    const found = await lstat(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (found) await rename(source, join(terminalArchive, name));
+  }
+  if (!sameHashes(await saveHashes(terminalArchive), terminalHashes)) throw new Error('Terminal trial archive verification failed; baseline restoration stopped.');
+  for (const name of ['save', 'saveindex']) {
+    const source = join(baseline, name);
+    const found = await lstat(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (found) await cp(source, join(master, name), { recursive: true, force: false, errorOnExist: true });
+  }
+  if (!sameHashes(await saveHashes(master), baselineHashes)) throw new Error('Restored trial save hashes differ from the prepared checkpoint.');
+  manifest.baseline.snapshot_id = manifest.baseline.saved_state.snapshot_id;
+  await writeFile(join(storageRoot, 'trial-manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
+  await writeFile(join(terminalArchive, 'restoration.json'), JSON.stringify({ at: new Date().toISOString(), terminal: terminalHashes, restored: baselineHashes, snapshot_id: manifest.baseline.snapshot_id }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  return { baseline_restored: true, terminal_archive: terminalArchive };
+}
+
+export class ServerController extends EventEmitter {
+  constructor({ child, output, storageRoot, clusterPath, trialManifest, lease, onLog = () => {} }) {
+    super(); Object.assign(this, { child, output, storageRoot, clusterPath, trialManifest, lease, onLog });
+    this.operations = new Map(); this.pending = new Map(); this.queue = Promise.resolve();
+    this.exited = false; this.stopping = false; this.readinessTail = ''; this.networkStarted = false; this.worldLoaded = false;
+    this.ready = new Promise((resolveReady, rejectReady) => { this.resolveReady = resolveReady; this.rejectReady = rejectReady; });
+    this.ready.catch(() => {}); // Readiness may be awaited after the child emits its first event.
+    this.exit = new Promise(resolveExit => { this.resolveExit = resolveExit; });
+    this.parser = new ConsoleMessages(packet => this.accept(packet), event => this.emit('trial', event));
+    this.readyTimer = setTimeout(() => this.rejectReady(new Error('Server did not report readiness within 90 seconds. Inspect the private launcher log.')), 90_000);
+    this.readyTimer.unref();
+    const capture = chunk => {
+      output.write(chunk);
+      this.readinessTail = (this.readinessTail + chunk.toString('utf8')).slice(-8192);
+      this.networkStarted ||= /Online Server Started on port: 10999/.test(this.readinessTail);
+      this.worldLoaded ||= /Telling Client our new session identifier:/.test(this.readinessTail);
+      if (!this.announced && this.networkStarted && this.worldLoaded) {
+        this.announced = true; clearTimeout(this.readyTimer);
+        this.onLog(`DST server ready; pid=${child.pid}; address=127.0.0.1:10999; log=${join(clusterPath, 'Master/launcher.log')}`);
+        this.resolveReady(this); this.emit('ready');
+      }
+      try { this.parser.push(chunk); } catch (error) { this.abortPending(error); this.emit('control_error', error); }
+    };
+    child.stdout.on('data', capture); child.stderr.on('data', capture);
+    child.once('spawn', () => onLog(`Starting DST server; pid=${child.pid}; log=${join(clusterPath, 'Master/launcher.log')}`));
+    child.once('error', async error => {
+      this.rejectReady(error); this.abortPending(error);
+      if (!child.pid) {
+        this.exited = true; clearTimeout(this.readyTimer); output.end();
+        try { await this.lease?.release(); } catch (releaseError) { error = new Error(`${error.message}; ${releaseError.message}`); }
+        this.resolveExit({ code: null, signal: null, saved: false, error: error.message });
+      }
+    });
+    child.once('exit', async (code, signal) => {
+      this.exited = true; clearTimeout(this.readyTimer); clearTimeout(this.forceStopTimer); output.end();
+      const result = { code, signal, saved: this.stopping && code === 0 ? true : null };
+      this.rejectReady(new Error(`Server exited before readiness: ${code ?? signal}`));
+      this.abortPending(new Error(`Server exited: ${code ?? signal}`));
+      onLog(`DST server exited; code=${code ?? 'none'}; signal=${signal ?? 'none'}`);
+      // Even a pre-readiness authentication failure can write save/profile.
+      // Actual child exit plus the exclusive lease, rather than readiness,
+      // authorizes archival/restoration of this owned trial's terminal files.
+      if (this.trialManifest) {
+        try {
+          if (!this.lease) throw new Error('Trial has no exclusive storage owner; baseline restoration refused.');
+          await this.lease.assertOwned();
+          Object.assign(result, await restoreTrialBaselineAfterExit(this.storageRoot));
+          onLog(result.baseline_restored ? 'Terminal trial saves archived; immutable prepared checkpoint restored and hash-verified.' : 'Trial stopped before baseline preparation; native saves retained.');
+        } catch (error) { result.error = error.message; onLog(`Trial baseline restoration failed: ${error.message}`); }
+      }
+      try { await this.lease?.release(); } catch (error) { result.error = `${result.error ?? 'Storage lock release failed'}; ${error.message}`; }
+      this.resolveExit(result); this.emit('exit', result);
+    });
+  }
+
+  accept(packet) {
+    const entry = this.pending.get(packet.id);
+    if (!entry) return;
+    if (typeof packet.ok !== 'boolean') entry.reject(new Error('Server control response lacks success status.'));
+    else if (packet.ok) entry.resolve(packet.result);
+    else entry.reject(new Error(`Server ${entry.op} failed: ${packet.error ?? 'unknown native error'}`));
+    clearTimeout(entry.timer); this.pending.delete(packet.id);
+  }
+
+  abortPending(error) {
+    for (const item of this.pending.values()) { clearTimeout(item.timer); item.reject(error); }
+    this.pending.clear();
+  }
+
+  request(input, { timeoutMs = 30_000 } = {}) {
+    const request = validateOperation({ ...input, id: input?.id ?? randomUUID() }, { trial: Boolean(this.trialManifest) });
+    if (request.run_id && request.run_id !== this.trialManifest?.run_id) return Promise.reject(new Error('Trial operation run_id differs from the verified manifest.'));
+    const fingerprint = JSON.stringify(request), previous = this.operations.get(request.id);
+    if (previous) return previous.fingerprint === fingerprint ? previous.promise : Promise.reject(new Error('Operation id was reused with different arguments.'));
+    delete request.prefabs;
+    const promise = this.queue.then(async () => {
+      if (this.exited || this.stopping && request.op !== 'shutdown') throw new Error('The owned server is not accepting operations.');
+      if (request.op === 'rollback' && !this.trialManifest) await archiveSaveState(this.clusterPath, join(this.storageRoot, 'rollback-evidence', request.id), request);
+      if (request.op === 'shutdown') { this.stopping = true; this.armShutdownTimeout(); }
+      const source = operationLua(request, { trial: Boolean(this.trialManifest) });
+      const result = await new Promise((resolveResult, rejectResult) => {
+        const timer = setTimeout(() => { this.pending.delete(request.id); rejectResult(new Error(`Server ${request.op} acknowledgment timed out; outcome is unknown. Do not retry with a new id.`)); }, timeoutMs);
+        this.pending.set(request.id, { op: request.op, resolve: resolveResult, reject: rejectResult, timer });
+        this.child.stdin.write(source + '\n', error => {
+          if (!error) return;
+          clearTimeout(timer); this.pending.delete(request.id); rejectResult(error);
+        });
+      });
+      this.emit('operation', { request, result }); return result;
+    });
+    this.queue = promise.catch(() => {});
+    this.operations.set(request.id, { fingerprint, promise });
+    while (this.operations.size > 512) this.operations.delete(this.operations.keys().next().value);
+    return promise;
+  }
+
+  async shutdown() {
+    if (this.exited) return this.exit;
+    if (!this.stopping) {
+      this.onLog(this.trialManifest ? 'Stopping trial server; terminal saves will be archived before restoring its prepared baseline.' : 'Saving and stopping DST server.');
+      this.stopping = true;
+      this.child.stdin.write(`c_shutdown(${this.trialManifest ? 'false' : 'true'})\n`);
+      this.armShutdownTimeout();
+    }
+    return this.exit;
+  }
+
+  armShutdownTimeout() {
+    if (this.forceStopTimer) return;
+    this.forceStopTimer = setTimeout(() => { this.onLog('Graceful shutdown timed out; sending SIGTERM. A clean save is not confirmed.'); this.child.kill('SIGTERM'); }, 15_000);
+    this.forceStopTimer.unref();
+  }
+}
+
+export async function startGameServer({ storageRoot = process.env.DST_STORAGE_ROOT ?? localRoot, trial = false, onLog = console.log } = {}) {
+  storageRoot = resolve(storageRoot);
+  const trialManifest = trial ? await verifyTrialManifest(storageRoot) : null;
+  await ownedDirectories(storageRoot, ['dst-dev', 'AgentDev', 'Master']);
+  const lease = await claimServerStorage(storageRoot);
+  try {
+  if (trialManifest?.baseline) {
+    await ownedDirectories(storageRoot, ['prepared-baseline']);
+    const expected = trialManifest.baseline.saved_state?.files;
+    if (!expected || !sameHashes(await saveHashes(join(storageRoot, 'prepared-baseline')), expected)
+      || !sameHashes(await saveHashes(join(storageRoot, 'dst-dev', 'AgentDev', 'Master')), expected)) throw new Error('Trial storage does not match its verified prepared baseline; startup refused.');
+  }
+  if (!trial) {
+    const found = await stat(join(storageRoot, 'trial-manifest.json')).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (found) throw new Error('Use the combat trial runner for manifested trial storage.');
+  }
+  const clusterPath = join(storageRoot, 'dst-dev', 'AgentDev');
+  const { serverExecutable, serverCwd } = resolveGamePaths();
+  await access(serverExecutable, constants.X_OK).catch(error => { throw new Error(`Cannot execute installed DST server: ${serverExecutable}`, { cause: error }); });
+  const token = await stat(join(clusterPath, 'cluster_token.txt')).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  if (!token?.isFile() || token.size === 0) throw new Error(`A nonempty Klei token is required at ${join(clusterPath, 'cluster_token.txt')}.`);
+  for (const file of ['cluster.ini', 'Master/server.ini']) await access(join(clusterPath, file));
+  await mkdir(join(clusterPath, 'Master'), { recursive: true });
+  const output = createWriteStream(join(clusterPath, 'Master/launcher.log'), { flags: 'a', mode: 0o600 });
+  const child = spawn(serverExecutable, ['-persistent_storage_root', storageRoot, '-conf_dir', 'dst-dev', '-cluster', 'AgentDev', '-shard', 'Master', '-bind_ip', '127.0.0.1', '-port', '10999', '-console', '-monitor_parent_process', String(process.pid)], { cwd: serverCwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  return new ServerController({ child, output, storageRoot, clusterPath, trialManifest, lease, onLog });
+  } catch (error) { await lease.release(); throw error; }
+}

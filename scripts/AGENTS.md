@@ -15,7 +15,17 @@ Read the root `AGENTS.md` and `docs/HANDOFF.md` first.
   request operator help only when a permission or authentication step actually
   requires them. The original Mac required operator-run Terminal installation.
 - Start only the isolated surface shard, bound to loopback. Use the native executable's required working directory. No caves or server mod are needed for this milestone.
-- Graceful stop must invoke `c_shutdown(true)` so both player and world are saved. Verify exit/save outcomes; do not describe a force-killed process as a clean save.
+- Ordinary graceful stop invokes `c_shutdown(true)` so player and world are
+  saved. The Mac engine also wrote saves after `c_shutdown(false)` in a live
+  test; do not treat that flag as proof of no writes. Manifested combat trials
+  preserve an immutable prepared save, archive terminal saves after process
+  exit, and restore only their owned trial save subtrees. Verify outcomes;
+  never describe a force-killed process as a clean save.
+- The operator authorizes fixed typed trial setup/reset operations and
+  agent-directed progression rollback. Scope commands to the launcher-owned
+  world, archive affected progression saves and retain failure evidence before
+  rollback, and verify the actual restored survivor. No arbitrary Lua MCP tool
+  or public server-control endpoint is authorized.
 - Never claim Windows live support is validated solely because platform-path and installer fixture tests pass on macOS.
 
 Use disposable fixture directories for script tests. Do not run installer tests against the operator's real Steam installation.

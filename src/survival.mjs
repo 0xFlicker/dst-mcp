@@ -108,16 +108,6 @@ export function immediateThreat(observation) {
     && (target.targeting_player === true || distance(target, observation.player) <= 6));
 }
 
-function combatRecoveryTarget(observation, memory) {
-  const id = memory.combat_recovery?.target_id;
-  return id == null ? null : [...list(observation.threats), ...list(observation.targets)].find(target =>
-    String(target.target_id) === id && target.attackable === true && validPoint(target)) ?? null;
-}
-
-function pressing(observation, target) {
-  return target && validPoint(observation.player) && (target.targeting_player === true || distance(target, observation.player) <= 6);
-}
-
 function danger(observation, { retreat = false, hunt = false, combatTarget } = {}) {
   const health = observation.player?.health;
   if (observation.lifecycle === 'ghost' || (Number.isFinite(health?.current) && health.current <= 0)) return 'The player must be alive.';
@@ -209,9 +199,6 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   // immediately choose the same still-targeting opponent again.
   if (!retreat && !combatTarget && hungry(observation, 15) && foodItem(observation)) {
     return { reason: 'Pause work to eat before hunger becomes critical.', kind: 'food' };
-  }
-  if (!retreat && !combatTarget && immediateThreat(observation)) {
-    return { reason: 'A common hostile creature is targeting or immediately blocking the player; clear it and resume the goal.', kind: 'combat' };
   }
   if (!retreat && !combatTarget && validPoint(destination) && threatOnApproach(observation, destination)) {
     return { reason: 'An observed creature obstructs the current approach; replan a detour or clear the blocking creature.', kind: 'route' };
@@ -312,14 +299,9 @@ export function recordSurvivalResult(memory, action, observation) {
   if (action.status === 'failed' && !transientBusy) {
     if (action.verb === 'move_to' && validPoint(action.args)) next.failed_moves.push({ x: action.args.x, z: action.args.z });
     next.failures[failureKey(action)] = (next.failures[failureKey(action)] ?? 0) + 1;
-    const opponent = action.verb === 'attack' && [...list(observation.threats), ...list(observation.targets)].find(target =>
-      String(target.target_id) === String(action.args?.target_id) && target.attackable === true && validPoint(target)
-      && (manageableMobs.has(target.prefab) || ['tallbird', 'beefalo'].includes(target.prefab)) && pressing(observation, target));
-    if (opponent) next.combat_recovery = { target_id: String(opponent.target_id), error: action.error ?? 'Native attack failed.' };
-    if (action.args?.target_id && (!opponent || next.failures[failureKey(action)] >= 2)) next.failed_targets.push(String(action.args.target_id));
+    if (action.verb !== 'attack' && action.args?.target_id) next.failed_targets.push(String(action.args.target_id));
   } else if (action.status === 'succeeded') {
     delete next.failures[failureKey(action)];
-    if (action.verb === 'attack' && String(action.args?.target_id) === next.combat_recovery?.target_id) delete next.combat_recovery;
     if (action.verb === 'move_to' && validPoint(observation.player)) {
       const actual = { x: observation.player.x, z: observation.player.z };
       if (!next.visited.some(point => distance(point, actual) < 5)) {
@@ -402,9 +384,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (observation.player.controls_enabled === false) return blocked('Player controls are unavailable; close blocking menus.');
   if (observation.inventory?.active_item) return blocked('Put away the active cursor item before autonomous play.');
   const passiveFood = goal?.type === 'recover' ? recoveryFood(observation) : null;
-  const recoveredOpponent = combatRecoveryTarget(observation, memory);
-  const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt',
-    combatTarget: pressing(observation, recoveredOpponent) ? recoveredOpponent.target_id : undefined });
+  const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt' });
   if (dangerReason) return blocked(dangerReason);
   if (observation.player.busy) return waiting('Waiting for the native action animation to finish.');
   if (!goal || !['gather', 'craft', 'science_and_backpack', 'survive', 'travel', 'scout', 'retreat', 'recover', 'hunt'].includes(goal.type)) return blocked('Unknown survival goal.');
@@ -417,7 +397,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const structures = knownStructures(observation, memory);
   const holdingTorch = heldTorch(observation);
   const atNight = isNight(observation);
-  const opponent = pressing(observation, recoveredOpponent) ? recoveredOpponent : immediateThreat(observation)
+  const opponent = immediateThreat(observation)
     ?? (goal.type === 'hunt' ? list(observation.threats).find(target => ['tallbird', 'beefalo'].includes(target.prefab)
       && target.targeting_player === true && target.attackable === true && validPoint(target)) : null);
   const ingredients = name => list(recipes[recipeName(name)]?.ingredients)
@@ -445,7 +425,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const failureCount = (verb, args) => memory.failures?.[failureKey({ verb, args })] ?? 0;
 
   function command(verb, args, reason, extra = {}) {
-    if (failureCount(verb, args) >= 2) return blocked(`Repeated ${verb} failure; inspect the game before retrying.`, extra);
+    if (verb !== 'attack' && failureCount(verb, args) >= 2) return blocked(`Repeated ${verb} failure; inspect the game before retrying.`, extra);
     // Vanilla equips a newly crafted hand item into empty hands. Keep an
     // actually owned tool equipped before a nonurgent torch craft so the torch
     // lands directly in inventory instead of spending fuel during a stow step.
@@ -478,9 +458,6 @@ function planSurvivalStep(observation, goal, memory = {}) {
       return blocked('The blocking creature has no current native attack target; choose another observed route.');
     }
     const targetId = String(target.target_id);
-    if (failedTargets.has(targetId) && !(pressing(observation, target) && failureCount('attack', { target_id: targetId }) === 1)) {
-      return blocked(`The attack on ${target.prefab} failed; inspect the native result before another attempt.`);
-    }
     const weapon = ['hambat', 'spear', 'axe', 'pickaxe', 'hammer'].map(availableItem).find(Boolean);
     if (!weapon) {
       if (recipes.axe?.can_build && ingredients('axe').every(item => count(observation, item.prefab) >= item.amount)) {
@@ -953,14 +930,6 @@ function planSurvivalStep(observation, goal, memory = {}) {
       'Stow the torch in inventory during day and dusk to preserve its fuel.'), safety: 'stow_light' };
   }
 
-  if (goal.type === 'retreat' && memory.combat_recovery) {
-    const threat = list(observation.threats).find(target => !validPoint(target) || distance(target, observation.player) < 35);
-    if (!threat) return { status: 'succeeded', reason: 'No currently observed threat remains within the escape range.' };
-    if (!validPoint(threat)) return blocked('A current threat has no observed position for the combat escape.');
-    return combatEscape(threat);
-  }
-  if (opponent && failureCount('attack', { target_id: String(opponent.target_id) }) >= 2) return combatEscape(opponent);
-
   const canCraftTorch = recipes.torch?.can_build && recipes.torch.supported !== false && ingredients('torch').length
     && ingredients('torch').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount);
   if (atNight && !hasTorch(observation) && !canCraftTorch) {
@@ -1066,9 +1035,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (passiveFood) return { ...command('eat', { item_id: String(passiveFood.item_id) }, `Eat ${passiveFood.prefab} during health recovery; verify the resulting vitals.`), safety: 'food' };
   }
 
-  if (opponent) return engage(opponent, memory.combat_recovery?.target_id === String(opponent.target_id)
-    ? `Retry the same currently engaged ${opponent.prefab} once after native failure: ${memory.combat_recovery.error}`
-    : `Clear the observed ${opponent.prefab} targeting or immediately blocking the player, then resume the current goal.`);
+  if (opponent) return engage(opponent, `Clear the observed ${opponent.prefab} targeting or immediately blocking the player, then resume the current goal.`);
 
   if (hungry(observation, 35)) {
     const food = foodItem(observation);

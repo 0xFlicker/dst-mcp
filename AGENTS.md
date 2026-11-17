@@ -17,7 +17,11 @@ This is a private repository for controlling a real Don't Starve Together **Stea
   gameplay toward the operator's stated goals. Carry each working layer through
   live verification without asking again for routine implementation or lifecycle
   steps. Use the available computer-use tools for native UI interaction.
-- Preserve normal gameplay. Use native client actions and server validation. Do not teleport, grant inventory, spawn resources, kill/reset a survivor, or reveal authoritative hidden world state to make an acceptance test pass.
+- Ordinary progression uses native client actions and server validation. The
+  operator explicitly authorizes separate controlled combat worlds with scripted
+  equipment/mob setup and native checkpoint resets. Keep trial setup and evaluator
+  data separate from the client combat policy; do not feed hidden server state to
+  the actor or label controlled trials as ordinary survival acceptance.
 - The operator prefers **lag compensation OFF** for manual play. Do not change that setting automatically or present enabling it as the permanent fix. Manual Mac play also exhibited walking interspersed with position jumps; enabling prediction removed the visible symptom. Root cause is unproven.
 - Keep torches in inventory during day and dusk; equipping them burns fuel.
   Prefer crafting a ready pickaxe first, or keeping an owned tool equipped while
@@ -30,22 +34,28 @@ This is a private repository for controlling a real Don't Starve Together **Stea
   implementation choices do not require another confirmation.
 - Automatic startup, continuous survival management, and milestone progression
   are authorized. Arm the opening objective before joining; preserve explicit
-  stop/manual takeover and disarm after unexpected disconnects or world changes.
+  stop/manual takeover and disarm after game disconnects or world changes.
+  Temporary MCP transport loss must not abandon an active client-owned encounter;
+  reconcile its ownership before resuming higher-level work.
 - Ordinary overworld mobs are gameplay encounters, not blanket reasons to abort.
   Detour or clear a blocking/attacking mob and resume the useful objective. Hunt
   for needed resources, including big meat from tallbirds or beefalo; nearby
   butterflies are useful opportunities. Do not attack unrelated mobs for its
   own sake. Natural death/ghost outcomes during combat learning are accepted and
-  must be recorded honestly, without resetting saves to erase failed trials.
-- Repeatable combat trials may use observed natural mobs, ordinary equipment and
-  terrain. A spawned arena, granted loadout, or save rollback is not implied by
-  the request to consider combat practice. Mac stutter investigation is now
-  deprioritized; keep Lag Compensation OFF and focus on gameplay progress.
+  must be recorded honestly before any authorized retry or rollback.
+- Combat iteration uses axe and log suit, normal damage and durability, and
+  repeatable low-damage wins against spiders, tallbirds and single beefalo.
+  Spider/warrior groups are included; beefalo groups are deferred. Later herd
+  isolation may feed one beefalo grass or a twig and lead it away. Mac stutter
+  investigation is deprioritized; keep Lag Compensation OFF.
+- Agent-directed native rollback for progression is authorized after retaining
+  failure evidence and archiving the affected owned saves. Verify the selected
+  checkpoint and restored survivor; distinguish retries from uninterrupted runs.
 - Ping the operator when Steam login/Steam Guard, Klei agreements, OS installation permissions, or similar user interaction is required. Complete independent work while waiting.
 - One Steam account/client is the supported scope. This is not a headless-player or server-spawned-companion implementation.
-- Preserve existing personal and historical experiment saves. New isolated
-  experiment worlds are authorized; deleting, replacing, or rolling back an
-  existing survivor to manufacture a successful test is not.
+- Preserve unrelated personal and historical experiment saves. Bind trial/reset
+  and progression rollback operations to an explicitly owned world. Never erase
+  evidence of failed attempts or manufacture an uninterrupted success claim.
 - Private repository access is authorized. Keep the repository private and keep credentials, raw account logs, personal saves, and licensed game source out of commits and remote artifacts.
 
 ## Engineering rules

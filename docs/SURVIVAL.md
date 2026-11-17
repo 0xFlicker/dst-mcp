@@ -220,27 +220,32 @@ uses common-mob combat for useful encounters and isolated tallbird/beefalo hunts
 for needed meat. Nearby butterflies are bounded opportunities for useful wings.
 Success requires replicated death; disappearance or nearby loot is insufficient.
 
-The native combat loop observes attack/movement tags at 100 ms intervals. It
-uses conservative single-swing cycles for groups/common defensive species,
-up to two swings for tallbirds and six for beefalo before dodging; observed enemy
-attacks can shorten that cycle. Dodge segments and endpoints account for other
-visible attackers, passable terrain, and light coverage. There is no animation
-cancelling. Adapter 0.4.2 resumes a dodge interrupted by a normal hit only after
-the hit/busy state clears, at most twice within its original deadline. It
-rechecks the route and does not resend while moving or swinging.
-`combat.attempts`, `observed_swings`, `dodges`, and `dodge_resumes` are diagnostics;
-observed swings are not verified landed hits. Natural death ends the play trial
-and must be preserved rather than hidden by resetting or restoring the save.
+Adapter 0.5.1 moves encounter control to the native update loop. It observes
+visible animation transitions, frames, targeting, and attack/movement tags.
+The phases cover approach, bait, enemy commitment, evade, and punish windows.
+Tallbirds allow up to two ordinary swings and beefalo up to six in a window;
+incoming attacks shorten it. A lone spider can be stunlocked. Dodge segments
+and endpoints account for visible attackers, passable terrain, and light.
+There is no animation cancelling. Rejected attacks and interrupted dodges stay
+inside the encounter for local recovery instead of returning idle to the planner.
+
+`local_control` reports ownership, manual revocation, suspension, and active
+encounter state. Its bounded sequenced trace includes phase changes, visible
+animation cues, attack requests, observed swings, and player damage. Counters
+are diagnostics; observed swings are not verified landed hits. Temporary HTTP
+loss retains local combat. Explicit stop, physical gameplay input, or an actual
+world change revoke control. A new bridge observes an unknown encounter until
+it clears or an explicit stop is issued; it cannot adopt the old objective.
 
 The first Mac tallbird trial on adapter 0.4.1 ended in a saved ghost on world
 day 7. An interrupted dodge timed out, and the planner then blacklisted the
 engaged target and stopped on a blocked food route. The native correction has
 regression coverage; it is not proof of successful live tallbird kiting.
-The planner now retains failed actions, permits one retry against that currently
-observed pressing opponent, then chooses an observed escape. It resumes the
-original goal only after current threats clear. A briefly missing target or a
-replacement attacker cannot falsely complete the escape. At night this still
-requires verified combat light or a positive-fuel torch and an observed route.
+That Node retry/blacklist path has been removed. The local controller owns
+encounter recovery and may suspend gathering/travel for defense, then resume
+the useful action after clearance. A briefly missing target is not a confirmed
+kill. The new behavior still needs live calibration; see the separate
+[combat trial criteria](COMBAT_TRIALS.md).
 
 Butterfly hunting uses native walking to close the gap before a swing. A short
 lead comes from observed target motion and is restricted to revealed passable
@@ -333,11 +338,11 @@ acceptance result.
    detours, interrupted travel, and returning to science-machine access. Improve
    route choice from observed outcomes while preserving fresh target acquisition
    and native arrival evidence.
-3. Exercise combat against naturally encountered mobs in repeatable trials:
-   record species/group, ordinary gear, visible terrain/light, health change,
-   attempts/swings/dodges, replicated death, and separately verified loot. Use a
-   natural clearing as a practice area; no spawned arena, granted loadout, save
-   rollback, or hidden world information is part of this implementation.
+3. Calibrate combat in authorized isolated trial worlds with axe/log suit,
+   controlled creatures, and checkpoint resets. Preserve every failed attempt;
+   record independent received hits/deaths separately from client decisions.
+   Then test the proven controller in ordinary survival progression. Beefalo
+   groups remain deferred. See [combat trials](COMBAT_TRIALS.md).
 4. Add optional image perception for things client replicas do not convey well.
    Associate visual detections with observed entities; treat uncertain detections
    as uncertain. Do not replace reliable recipe or inventory APIs with vision.
