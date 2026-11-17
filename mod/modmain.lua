@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.5.9"
+local adapter_version = "0.5.11"
 local combat = nil
 local combat_update = nil
 local combat_loop = nil
@@ -572,9 +572,22 @@ end
 
 -- Match the native left-click path, including both prediction modes. The
 -- dedicated server still recomputes and validates the requested action.
+local combat_attack_held = false
+local function release_combat_attack()
+    if not combat_attack_held then return end
+    combat_attack_held=false
+    local controller=G.ThePlayer and G.ThePlayer.components.playercontroller
+    if not controller then return end
+    controller.remote_controls[G.CONTROL_PRIMARY]=nil
+    if not controller.ismastersim then
+        G.SendRPCToServer(G.RPC.AttackButton,nil,false,nil,true,true)
+    end
+end
+
 local function perform(action, target, x, z, right, held)
     local _, controller = require_player()
     if controller:IsBusy() then error("Player is busy; wait for the current animation") end
+    release_combat_attack()
     controller:ClearActionHold()
     if not controller.ismastersim then
         local platform, px, pz = controller:GetPlatformRelativePosition(x, z)
@@ -619,6 +632,7 @@ local function stop_player()
     local player = G.ThePlayer
     local controller = player and player.components.playercontroller
     if not controller then return end
+    release_combat_attack()
     controller:ClearActionHold()
     controller:RemoteStopAllControls()
     if controller.locomotor then
@@ -936,6 +950,29 @@ combat = new_combat({
         if not action then error("Native ATTACK temporarily unavailable") end
         local x,_,z = target.Transform:GetWorldPosition()
         perform(action,target,x,z)
+    end,
+    attack_held = function(target,approach)
+        local action=action_for(target,"ATTACK")
+        if not action then error("Native held ATTACK temporarily unavailable") end
+        local player,controller=require_player()
+        if controller.ismastersim or approach then
+            local x,_,z=target.Transform:GetWorldPosition()
+            perform(action,target,x,z,nil,true)
+        else
+            controller:ClearActionHold()
+            -- The native explicit-target chain path queues on the server until
+            -- its ordinary attack state/cooldown permits the next swing.
+            G.SendRPCToServer(G.RPC.AttackButton,target,false,nil,true,false)
+        end
+        combat_attack_held=true
+        controller.remote_controls[G.CONTROL_PRIMARY]=0
+    end,
+    release_attack = release_combat_attack,
+    axe_state = function()
+        local item=G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        local classified=item and item.prefab=="axe" and item.replica.inventoryitem and item.replica.inventoryitem.classified
+        local percent=classified and classified.percentused and classified.percentused:value()
+        return percent and percent~=255 and {id=item.GUID,percent=percent} or nil
     end,
     weapon = function()
         local item = G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)

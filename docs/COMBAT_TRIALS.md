@@ -3,14 +3,21 @@
 The November 15 iteration uses a separate Mac experiment world, Wilson, an axe,
 and a log suit with Lag Compensation OFF. Controlled setup may grant that
 loadout and spawn the specified creatures. The fight itself uses ordinary
-client actions, damage, movement, and equipment wear. Animation cancelling and
-beefalo herd combat are outside this layer.
+client actions, damage, movement, and equipment wear. The next spider layer
+includes native attack chaining and post-impact movement cancellation where
+useful. Beefalo herd combat remains outside this layer.
 
 For spider warriors, staying close can elicit the shorter melee lunge instead
 of the leap; an angled dodge can also leave the committed jump path. Both need
 precise spacing and timing. The operator considers an occasional warrior hit
 nominal: preserve useful attack openings and encounter ownership instead of
 abandoning the fight or endlessly retreating to avoid every hit.
+The operator reported that the 0.5.9 warrior hits were unexpected lunges and
+acceptable. Preserve aggression rather than tightening defense from those
+outcomes alone. The new targets are immediate next-spider handoff and sustained
+warrior pressure, with at least six registered hits when the window permits.
+Holding attack, canceling recovery, and confirming a registered weapon use
+are separate observations; record the behavior actually exercised.
 
 ## Acceptance
 
@@ -96,6 +103,19 @@ still saves. Progression rollback is a separate typed operation and requires
 retaining failure evidence and archiving the affected owned saves first.
 
 ## Status
+
+Adapter **0.5.11** passed three ordinary-spider group fights with zero hits and
+three mixed spider/warrior fights with one hit each. Complete traces confirm
+first-strike initiative: the first spider died before any enemy attack committed
+in all three ordinary trials, and a pending first attack survived a primary
+windup. Eligible handoffs took 0.17–0.20 seconds. Final mixed traces verified
+warrior windows of eight and six registered axe uses. One other mixed trace
+used the conservative ambiguous-receipt fallback; observed swings there are not
+individual registered-hit claims. A pending follow-up was canceled before a
+safe dodge with no late weapon use; an animation-speed improvement is unmeasured.
+The operator approved the aggressive behavior despite the nominal hits.
+All 256 tests pass with zero skips. Runtime is stopped and the prepared trial
+baseline is restored and hash-verified.
 
 Adapters 0.5.1 and 0.5.4 each passed five consecutive single-spider trials with
 zero hits. Adapter 0.5.5 passed three consecutive three-spider trials with zero

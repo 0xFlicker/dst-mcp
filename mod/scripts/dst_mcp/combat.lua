@@ -41,6 +41,29 @@ DST_MCP_Combat = function(api)
             e.phase, e.phase_at = name, api.now()
         end
     end
+    local function register_axe_use(e)
+        local before,after=e.swing_axe,api.axe_state()
+        if e.swing_seen and not e.swing_registered and not e.receipt_uncertain
+            and before and after and before.id==after.id and before.percent-after.percent==1 then
+            e.swing_registered=true
+            e.registered_axe_uses=(e.registered_axe_uses or 0)+1
+            event("axe_use_registered",{target_id=tostring(e.swing_target_id),weapon_id=tostring(after.id),
+                before=before.percent,after=after.percent,uses=e.registered_axe_uses})
+        end
+    end
+    local function uncertain_axe_receipt(e)
+        if e.receipt_uncertain then return end
+        e.receipt_uncertain=true
+        event("axe_receipt_uncertain",{target_id=e.swing_target_id and tostring(e.swing_target_id),
+            reason="Unsettled axe-use receipt; retain ordinary pressure without impact cancellation"})
+    end
+    local function clear_spider_swing(e,reason)
+        api.stop() -- Normal WALKTO exits the attack state and discards queued chains.
+        event("attack_cancel_requested",{target_id=e.swing_target_id and tostring(e.swing_target_id),reason=reason})
+        e.swing_at,e.swing_seen,e.swing_target_id,e.swing_opening=nil,nil,nil,nil
+        e.swing_queued,e.queue_after_registered,e.swing_axe,e.swing_registered=nil,nil,nil,nil
+        e.next_attack=0
+    end
     local function remember(e, mob)
         local id = mob.GUID
         local record = e.opponents[id]
@@ -139,6 +162,8 @@ DST_MCP_Combat = function(api)
                 distance = e.distance, animation = e.animation, frame = e.frame, started_at = e.started_at,
                 health_before = e.health_before, health = e.health, disengaging = e.disengaging == true,
                 last_error = e.last_error, anchor_x=e.anchor_x, anchor_z=e.anchor_z, anchor_source=e.anchor_source, trace = self.trace}
+            encounter.registered_axe_uses=e.registered_axe_uses or 0
+            encounter.axe_receipts_trusted=e.receipt_uncertain~=true
         end
         return {owner_id = self.owner_id, revoked_owner_id = self.revoked_owner_id, revoked_status = self.revoked_status,
             revoked_reason = self.revoked_reason, orphaned = self.orphaned,
@@ -432,7 +457,10 @@ DST_MCP_Combat = function(api)
             e.herd_seen,e.disengaging=true,true
         end
         if unresolved==0 then
-            if not e.clear_since then e.clear_since=t; phase(e,"clearance","all opponents dead or beyond last sighting") end
+            if not e.clear_since then
+                if e.prefab=="spider" or e.prefab=="spider_warrior" then clear_spider_swing(e,"No observed encounter target remains") end
+                e.clear_since=t; phase(e,"clearance","all opponents dead or beyond last sighting")
+            end
             if t-e.clear_since>=2 then complete(e) end
             return
         end
@@ -440,6 +468,12 @@ DST_MCP_Combat = function(api)
         local target=e.opponents[e.target_id]
         if not target or target.dead or not target.entity or not target.entity:IsValid() or not api.visible(target.entity) then
             if nearest then
+                if target and target.dead and e.swing_target_id==target.id
+                    and (target.prefab=="spider" or target.prefab=="spider_warrior") then
+                    register_axe_use(e)
+                    if e.swing_seen and not e.swing_registered then uncertain_axe_receipt(e) end
+                    clear_spider_swing(e,"Observed target death; hand off")
+                end
                 target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0; e.opening_wait=nil
                 phase(e,"approach","next encounter participant")
             else e.disengaging=true end
@@ -454,6 +488,21 @@ DST_MCP_Combat = function(api)
             phase(e,"approach","nearest approaching spider")
         end
         e.animation,e.frame,e.distance=target.animation,target.frame,distance(px,pz,target.x,target.z)
+        local pressure=(e.prefab=="spider" or e.prefab=="spider_warrior") and api.axe_state()~=nil
+        local own_range=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5
+        local pending_primary=e.swing_at and e.swing_target_id==target.id and not e.swing_queued and t-e.swing_at<0.6
+        if pressure and target.prefab=="spider" and target.commit_at
+            and e.phase~="evade" and e.phase~="disengage"
+            and target.commit_at+(target.strike_duration or 0)-t>0.4+math.max(0,e.distance-own_range)/6
+            and (pending_primary or e.swing_at and e.swing_seen
+                or not player.replica.combat:InCooldown() and t>=(e.next_attack or 0))
+            and e.distance<=4 then
+            incoming=false -- Stunlock this ordinary spider; other strikes still win.
+            for id,opponent in pairs(e.opponents) do
+                if id~=target.id and opponent.attacking and not opponent.dead
+                    and distance(px,pz,opponent.x,opponent.z)<(opponent.prefab=="spider" and 4 or 9) then incoming=true end
+            end
+        end
         if e.opening_wait and target.commit_at~=e.opening_wait.commit_at then
             e.opening_wait=nil
             event("opening_wait_end",{reason="Observed counterattack commitment"})
@@ -468,9 +517,44 @@ DST_MCP_Combat = function(api)
             e.safety,e.disengaging=safety,true
         end
         if player:HasTag("attack") then
+            if pressure and e.swing_queued then
+                local name,frame=cue(player)
+                local restarted=name=="atk_pre" and e.swing_last_animation~="atk_pre"
+                    or frame and e.swing_last_frame and frame<e.swing_last_frame
+                e.swing_last_animation,e.swing_last_frame=name,frame
+                if not restarted then
+                    if incoming or e.disengaging then
+                        clear_spider_swing(e,"Discard pending followup; prior axe use registered")
+                        dodge(e,mobs,target,e.disengaging==true)
+                    end
+                    return
+                end
+                e.swing_queued,e.queue_after_registered=nil,nil
+            end
             if e.swing_at and not e.swing_seen then
-                e.swing_seen=true; e.observed_swings=e.observed_swings+1; e.cycle_swings=e.cycle_swings+1
-                event("swing_observed",{target_id=tostring(e.target_id),cycle_swings=e.cycle_swings})
+                e.swing_seen=true; e.observed_swings=e.observed_swings+1
+                if not e.swing_target_id or e.swing_target_id==e.target_id then e.cycle_swings=e.cycle_swings+1 end
+                event("swing_observed",{target_id=tostring(e.swing_target_id or e.target_id),cycle_swings=e.cycle_swings})
+            end
+            if pressure then
+                register_axe_use(e)
+                if incoming or e.disengaging then
+                    api.release_attack()
+                    if e.swing_registered then
+                        clear_spider_swing(e,"Registered axe use before required dodge")
+                        dodge(e,mobs,target,e.disengaging==true)
+                    end
+                elseif e.swing_registered then
+                    local axe=api.axe_state()
+                    if dispatch(e,api.attack_held,target.entity) then
+                        e.attempts=e.attempts+1
+                        e.swing_at,e.swing_seen,e.swing_target_id=t,false,target.id
+                        e.swing_axe,e.swing_registered=axe,false
+                        e.swing_queued,e.queue_after_registered=true,true
+                        e.swing_last_animation,e.swing_last_frame=cue(player)
+                        event("attack_requested",{target_id=tostring(target.id),queued=true,phase=e.phase,distance=e.distance})
+                    end
+                end
             end
             return -- Do not animation-cancel ordinary swings.
         end
@@ -493,6 +577,7 @@ DST_MCP_Combat = function(api)
         end
         if t < (e.retry_at or 0) then return end
         if e.swing_at then
+            if pressure then register_axe_use(e) end
             if not e.swing_seen and incoming then
                 -- An issued click is not an attack animation. Do not wait for
                 -- its acknowledgement while a visible enemy strike commits.
@@ -503,6 +588,7 @@ DST_MCP_Combat = function(api)
             end
             if not e.swing_seen and t-e.swing_at<1.2 then return end
             if not e.swing_seen then event("attack_unconfirmed",{target_id=tostring(e.target_id)}); e.last_error="Native swing was not observed; retrying encounter" end
+            if pressure and e.swing_axe and not e.swing_registered then uncertain_axe_receipt(e) end
             e.swing_at=nil
             local opening_finished=e.swing_opening and e.swing_seen
             e.swing_opening=nil
@@ -515,7 +601,7 @@ DST_MCP_Combat = function(api)
                 end
                 dodge(e,mobs,target,e.disengaging==true)
                 return -- Large prey gets one opening hit, then a full dodge.
-            elseif e.opening and e.swing_seen then
+            elseif e.opening and e.swing_seen and e.swing_target_id==e.target_id then
                 e.opening=false; phase(e,"bait","opening swing finished")
             elseif not e.swing_seen then
                 e.next_attack=t+0.2
@@ -545,6 +631,7 @@ DST_MCP_Combat = function(api)
             end
             if e.disengaging then dodge(e,mobs,target,true); return end
             if incoming then return end
+            if pressure and target.attacking then return end
             if e.opening_wait then
                 if not targeting(target.entity,player) and t-e.opening_wait.started_at>=2 then
                     e.opening_wait=nil; e.opening=true
@@ -588,7 +675,7 @@ DST_MCP_Combat = function(api)
             and e.distance<=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)+0.15
         local budget=(repeat_swing and 0.4 or profile.swing_budget or 0)
             +(e.prefab=="tallbird" and math.max(0,e.distance-4)/6 or 0)
-        local can_swing=e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
+        local can_swing=pressure or e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
             and t+budget<(e.punish_until or 0)
         if not can_swing then
             phase(e,"bait","wait in range for a committed attack")
@@ -615,7 +702,8 @@ DST_MCP_Combat = function(api)
         local large=e.prefab=="tallbird" or e.prefab=="beefalo"
         local range=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+mob:GetPhysicsRadius(0)-(large and 0 or 0.5))
         local arrival_attack=e.distance<=range+0.15
-        local buffered_approach=arrival_attack or e.prefab=="tallbird" and (e.phase=="punish" or taunt_opening) and e.distance<=5
+        local buffered_approach=arrival_attack or pressure and target.prefab=="spider" and e.distance<=4
+            or e.prefab=="tallbird" and (e.phase=="punish" or taunt_opening) and e.distance<=5
         if e.distance>range and buffered_approach then
             local ratio=(e.distance-range)/e.distance
             if not api.ground(px,pz,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,api.lights()) then
@@ -639,7 +727,7 @@ DST_MCP_Combat = function(api)
             return
         end
         if t<(e.next_attack or 0) or player.replica.combat:InCooldown() then return end
-        if dispatch(e,api.attack,mob) then
+        if dispatch(e,pressure and api.attack_held or api.attack,mob,pressure and e.distance>range+0.15) then
             e.bait_x,e.bait_z=nil,nil
             e.swing_opening=large and (e.opening or taunt_opening)
             e.swing_commit_at=target.commit_at
@@ -648,6 +736,8 @@ DST_MCP_Combat = function(api)
                 phase(e,"opening","visible tallbird hostility windup")
             end
             e.attempts=e.attempts+1; e.swing_at,e.swing_seen=t,false
+            e.swing_target_id=target.id
+            e.swing_axe,e.swing_registered=pressure and api.axe_state() or nil,false
             e.next_attack=t+math.max(0.4,player.replica.combat:MinAttackPeriod())
             event("attack_requested",{target_id=tostring(mob.GUID),distance=e.distance,phase=e.phase,
                 window_remaining=e.punish_until and e.punish_until-t or nil,swing_allowance=budget,

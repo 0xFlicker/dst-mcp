@@ -37,7 +37,7 @@ G.ACTIONS.ATTACK.canforce = true
 G.EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"}
 G.CONTROL_PRIMARY = 1
 G.CONTROL_SECONDARY = 2
-G.RPC = {LeftClick = 1, RightClick = 2}
+G.RPC = {LeftClick = 1, RightClick = 2, AttackButton = 3}
 G.Vector3 = function(x, y, z) return {x = x, y = y, z = z} end
 G.BufferedAction = function(doer, target, action, item, point)
     return {doer = doer, target = target, action = action, invobject = item, pos = point}
@@ -834,7 +834,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.5.9" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.5.11" and packet.observation.player.movement_prediction == false)
 
     -- Ignition rejects flammable neighbours, hidden survey and nighttime,
     -- and returns out of the fire's damage zone before declaring success.
@@ -1375,6 +1375,132 @@ do
     assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO,
         "Stunlock failed to yield to another close spider's actual strike")
     stop("nearest-spider-stunlock")
+
+    -- Axe-use receipts bind to the dispatched target. Queue the next native
+    -- swing only after that receipt; a dead spider cannot consume the new
+    -- opponent's opening state or migrate its tail to the next target.
+    local axe_percent,own_animation,own_frame=100,"idle",0
+    axe.replica.inventoryitem={classified={percentused={value=function() return axe_percent end}}}
+    player.AnimState={IsCurrentAnimation=function(_,name) return name==own_animation end,
+        GetCurrentAnimationFrame=function() return own_frame end}
+    local first_spider,next_spider,pressure_warrior=enemy(2491,"spider"),enemy(2492,"spider"),enemy(2493,"spider_warrior")
+    next_spider.x,pressure_warrior.x=3,5
+    next_spider.replica.combat.GetTarget=function() return player end
+    pressure_warrior.replica.combat.GetTarget=function() return player end
+    nearby={first_spider,next_spider,pressure_warrior}; px,pz=0,0
+    exchange({id="registered-spider-chain",verb="attack",args={target_id="2491"}})
+    player_tags.attack=true; own_animation,own_frame="atk_pre",0; C.advance(0.1); C.frame()
+    axe_percent,own_animation,own_frame=99,"atk",2; C.advance(0.2); C.frame()
+    packet=pending("registered-spider-chain")
+    assert(packet.observation.local_control.encounter.registered_axe_uses==1
+        and packet.observation.local_control.encounter.attempts==2
+        and rpcs[#rpcs][1]==G.RPC.AttackButton and rpcs[#rpcs][2]==first_spider
+        and rpcs[#rpcs][3]==false and rpcs[#rpcs][4]==nil and rpcs[#rpcs][5]==true and rpcs[#rpcs][6]==false,
+        "Registered axe use did not queue exactly one native followup")
+    C.frame(); packet=pending("registered-spider-chain")
+    assert(packet.observation.local_control.encounter.registered_axe_uses==1
+        and packet.observation.local_control.encounter.observed_swings==1,
+        "Queued swing reused the previous animation or axe receipt")
+    own_animation,own_frame="atk_pre",0; C.advance(0.1); C.frame()
+    axe_percent,own_animation,own_frame=98,"atk",2; C.advance(0.2); C.frame()
+    first_spider.tags.isdead=true; C.frame()
+    packet=pending("registered-spider-chain")
+    assert(packet.observation.local_control.encounter.target_id=="2492"
+        and packet.observation.local_control.encounter.registered_axe_uses==2,
+        "Dead-spider handoff migrated a pending swing/receipt to another opponent")
+    player_tags.attack=false; C.frame()
+    assert(rpcs[#rpcs][1]==G.RPC.AttackButton and rpcs[#rpcs][2]==next_spider,
+        "Dead-spider handoff waited for the next enemy attack before engaging")
+    own_animation,own_frame="atk_pre",0; player_tags.attack=true; C.advance(0.1); C.frame()
+    pressure_warrior.animation,pressure_warrior.tags.attack="atk",true
+    before=#dispatched; C.frame()
+    assert(#dispatched==before,"Incoming strike cancelled the axe swing before impact registered")
+    axe_percent,own_animation,own_frame=97,"atk",2; C.advance(0.2); C.frame()
+    packet=pending("registered-spider-chain")
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO
+        and packet.observation.local_control.encounter.registered_axe_uses==3,
+        "Registered axe impact did not allow useful recovery cancellation for a dodge")
+    player_tags.attack=false; stop("registered-spider-chain")
+    assert(controller.remote_controls[G.CONTROL_PRIMARY]==nil,"Stop left the native attack control held")
+
+    -- The warrior has no fixed four-second forecast or four/six-hit veto.
+    -- Sustain native pressure until a real attack commits.
+    pressure_warrior.animation,pressure_warrior.tags.attack="idle",false
+    pressure_warrior.x,axe_percent=2,100; nearby={pressure_warrior}
+    exchange({id="warrior-sustained-pressure",verb="attack",args={target_id="2493"}})
+    for hit=1,7 do
+        own_animation,own_frame="atk_pre",0; player_tags.attack=true; C.advance(0.1); C.frame()
+        axe_percent,own_animation,own_frame=100-hit,"atk",2; C.advance(0.3); C.frame()
+    end
+    packet=pending("warrior-sustained-pressure")
+    assert(packet.observation.local_control.encounter.registered_axe_uses==7
+        and rpcs[#rpcs][1]==G.RPC.AttackButton and rpcs[#rpcs][2]==pressure_warrior,
+        "Warrior pressure stopped at a speculative cooldown or combo cap")
+    player_tags.attack=false; stop("warrior-sustained-pressure")
+
+    axe_percent,pressure_warrior.animation,pressure_warrior.tags.attack=100,"idle",false
+    exchange({id="delayed-axe-receipt",verb="attack",args={target_id="2493"}})
+    player_tags.attack=true; own_animation,own_frame="atk_pre",0; C.advance(0.1); C.frame()
+    player_tags.attack=false; C.advance(0.5); C.frame()
+    player_tags.attack=true; own_animation,own_frame="atk_pre",0; C.advance(0.1); C.frame()
+    axe_percent,own_animation,own_frame=99,"atk",2; C.advance(0.2); C.frame()
+    packet=pending("delayed-axe-receipt")
+    assert(packet.observation.local_control.encounter.registered_axe_uses==0
+        and not packet.observation.local_control.encounter.axe_receipts_trusted,
+        "A delayed old axe update was credited to the next swing")
+    pressure_warrior.tags.isdead=true; C.frame()
+    assert(controller.remote_controls[G.CONTROL_PRIMARY]==nil,
+        "Last observed death left a queued attack held during encounter clearance")
+    player_tags.attack=false; stop("delayed-axe-receipt"); pressure_warrior.tags.isdead=false
+
+    local striking=enemy(2494,"spider")
+    nearby={striking}; striking.animation,striking.tags.attack,striking.frame="atk",true,0
+    exchange({id="early-spider-pressure",verb="attack",args={target_id="2494"}})
+    assert(rpcs[#rpcs][1]==G.RPC.AttackButton and rpcs[#rpcs][2]==striking,
+        "A fresh ordinary-spider windup prevented a credible stunlock attack")
+    stop("early-spider-pressure")
+    local old_cooldown=player.replica.combat.InCooldown
+    player.replica.combat.InCooldown=function() return true end
+    exchange({id="cooldown-spider-pressure",verb="attack",args={target_id="2494"}})
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+        "Stunlock ignored a real strike while Wilson could not attack")
+    stop("cooldown-spider-pressure"); player.replica.combat.InCooldown=old_cooldown
+    striking.frame=20
+    exchange({id="late-spider-strike",verb="attack",args={target_id="2494"}})
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+        "Aggressive stunlock ignored a nearly completed ordinary-spider strike")
+    stop("late-spider-strike")
+
+    -- Initiate a native buffered strike before reaching melee range. A fresh
+    -- primary windup before our animation acknowledgement must not erase that
+    -- already dispatched, credible first strike merely due to next_attack.
+    striking.x,striking.animation,striking.tags.attack,striking.frame=3.6,"idle",false,0
+    exchange({id="pending-spider-initiative",verb="attack",args={target_id="2494"}})
+    assert(dispatched[#dispatched].action==G.ACTIONS.ATTACK
+        and dispatched[#dispatched].target==striking
+        and rpcs[#rpcs][1]==G.RPC.LeftClick and rpcs[#rpcs][2]==G.ACTIONS.ATTACK.code,
+        "Approaching an ordinary spider still walked to its windup instead of attacking first")
+    striking.animation,striking.tags.attack="atk",true
+    before=#dispatched; C.advance(0.033); C.frame()
+    assert(#dispatched==before and dispatched[#dispatched].action==G.ACTIONS.ATTACK,
+        "Primary windup erased a fresh target-bound attack before its animation acknowledgement")
+    striking.frame=20; C.advance(20/30); C.frame()
+    assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+        "Pending first strike ignored a late primary attack that could land first")
+    stop("pending-spider-initiative")
+
+    striking.x,striking.frame=2,20
+    exchange({id="spider-evade-before-strike",verb="attack",args={target_id="2494"}})
+    destination=dispatched[#dispatched].pos; px,pz=destination.x,destination.z; C.frame()
+    packet=pending("spider-evade-before-strike")
+    assert(packet.observation.local_control.encounter.phase=="evade"
+        and packet.observation.local_control.encounter.attempts==0,
+        "Reaching the dodge endpoint re-entered a spider whose strike was still pending")
+    C.advance(0.4); C.frame(); packet=pending("spider-evade-before-strike")
+    assert(packet.observation.local_control.encounter.phase~="evade",
+        "An actually cleared spider strike prevented renewed pressure")
+    stop("spider-evade-before-strike"); px,pz=0,0
+    axe.replica.inventoryitem,player.AnimState=nil,nil
 
     warrior.x,warrior.z=-3,2
     warrior.replica.combat.GetTarget=function() return player end

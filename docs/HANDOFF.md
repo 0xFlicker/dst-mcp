@@ -8,6 +8,63 @@ Build a local MCP interface that lets a connected agent play the Steam edition o
 
 ### Resumed iteration
 
+**Current state: adapter 0.5.11, all runtime stopped.** The previous passing
+layer was committed as e378d33 before the spider changes. This session's code,
+tests and evidence remain local and uncommitted; no changes were pushed.
+On one frozen build, ordinary spider groups passed three zero-hit trials and
+mixed spider/warrior groups passed three trials with one hit each. All kills
+were independently confirmed by the client and server. Warrior windows of
+eight and six registered axe uses were measured in the final mixed traces.
+The operator explicitly approved the pressure despite the nominal hits; do
+not make the controller more cautious solely from those outcomes.
+
+All 256 tests pass, including both installed-game Lua harnesses, with zero
+skips. The final CLI and dedicated server exited 0. Terminal saves were archived,
+all 17 prepared-baseline hashes were verified after restoration, DST was
+confirmed closed, and the bridge exited 0 with port 8766 no longer listening.
+Historical worlds remain untouched. Tallbird/beefalo policy retains the verified
+0.5.9 path; new live testing was scoped to spiders. Evidence includes all 56
+attempts and the earlier setup incident, including unsuccessful iterations.
+
+Adapter 0.5.11 restores ordinary-spider initiative after the operator spotted
+a regression in 0.5.10. The initial approach now sends a native buffered attack
+from up to four units, retains a credible pending first strike through the
+primary spider's early windup, and prevents ongoing dodges from re-entering
+before the old strike clears. Three ordinary-group trials were zero-hit wins
+in 11.17/11.23/14.80 seconds. In every trace the first spider died before any
+enemy attack committed; one preserved its next pending strike through a primary
+windup, then dodged a different attacker after an owned impact receipt. Target
+handoffs took 0.17–0.20 seconds. Final mixed-group wins took 19.50/21.90/23.47
+seconds. In the third mixed trace an unsettled receipt disabled receipt-based
+queueing/cancellation; pressure continued with seven/eight observed swings,
+which must not be reported as individually registered hits. A matched
+animation-speed gain is unverified; useful cancellation of a pending follow-up
+before a safe dodge, without a late queued hit, was observed.
+
+The passing 0.5.9 layer is committed as **e378d33**. The operator confirmed the
+tallbird behavior looked perfect and reported that mixed-group hits were
+unexpected warrior lunges and acceptable. The next spider-only layer addresses
+slow target handoffs and four-hit pauses: stale pending swing cleanup can
+clear the new opponent's opening state, and a conservative forecast cuts off
+warrior attacks despite a six-hit cap. Preserve the verified tallbird/beefalo
+path. Use native sustained attacks and useful movement after registered impact,
+then measure actual registered uses and handoff latency in fresh focused trials.
+
+Adapter 0.5.10 adds target-bound swing cleanup, explicit native queued attack
+requests for axe-equipped spiders, and sustained warrior pressure until an
+observed incoming strike. Owned axe durability receipts authorize useful
+post-impact movement; ambiguous updates are traced and disable receipt-based
+cancellation for that encounter while ordinary pressure continues. The first
+mixed probe passed in 21.80 seconds with zero received hits, full health and
+intact armor. It recorded warrior windows of **eight and six registered axe
+uses**, and spider death to next attack took **0.200 seconds** (the 0.5.9 trace
+had a 3.9-second stale-state delay). A pending follow-up was released before a
+safe dodge, with no late durability consumption before proper re-engagement.
+This verifies useful queue cancellation, not a measured animation-speed gain.
+All 256 tests pass, including both installed-game Lua harnesses. Later repeat
+trials exposed the initiative issue corrected in 0.5.11, as recorded above;
+tallbird and beefalo policies retain the verified path.
+
 **Final state: adapter 0.5.9, trials stopped cleanly.** On one frozen build,
 five neutral tallbirds passed with hits 0/0/1/0/1, plus an already-engaged
 tallbird with zero hits. The mixed two-spider/one-warrior series passed three

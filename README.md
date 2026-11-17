@@ -150,6 +150,12 @@ work. See the
 [combat evidence](validation.combat.mac.json) for build-specific results and
 recorded failures.
 
+Adapter 0.5.11 restores spider first-strike initiative and quick target handoffs,
+with native queued pressure and registered-impact movement cancellation.
+Three ordinary groups were zero-hit wins; three mixed groups took one hit each.
+Final traces verified eight- and six-hit warrior windows. Tallbird and beefalo
+timing retains its previously verified path.
+
 ## macOS setup and iteration
 
 The same npm commands apply. The default game directory is the standard Steam `steamapps/common/Don't Starve Together` folder under the user's Library. `DST_GAME_DIR` selects another installation. The tested client and dedicated server are Intel `x86_64` binaries and required Rosetta on Apple Silicon.
