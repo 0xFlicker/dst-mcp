@@ -1,40 +1,182 @@
-// Session-local player memory. Edges come only from consecutive observed player
+// World-bound player memory. Edges come only from consecutive observed player
 // positions; a remembered resource is a place to look again, never an action ID.
 const list = value => Array.isArray(value) ? value : [];
 const valid = point => Number.isFinite(point?.x) && Number.isFinite(point?.z);
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = ({ x, z }) => ({ x, z });
+const samePosition = (a, b) => distance(a, b) < 0.001;
 const terrain = value => ({
   ...(Number.isInteger(value?.tile) ? { tile: value.tile } : {}),
   ...(typeof value?.road === 'boolean' ? { road: value.road } : {}),
+  ...(typeof value?.terrain_type === 'string' ? { terrain_type: value.terrain_type } : {}),
+  ...(typeof value?.terrain_class === 'string' ? { terrain_class: value.terrain_class } : {}),
+  ...(typeof value?.passable === 'boolean' ? { passable: value.passable } : {}),
 });
-const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG']);
+const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG', 'HAMMER', 'ATTACK', 'OBSERVE']);
+const guardSiteRadius = 30;
+const mobileClearance = { frog: 35, hostile_pig: 14 };
+const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40 }; // about 30s and 12s on a standard day
+const stationPrefabs = new Set(['researchlab', 'researchlab2']);
+const pigskinPrefabs = new Set(['pighouse', 'pighead']);
+const durableStructure = prefab => stationPrefabs.has(prefab) || pigskinPrefabs.has(prefab);
+const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
+const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 2 : pigskinPrefabs.has(target.prefab) ? 1 : 0;
+const landmarkKey = s => `${s.prefab}:${s.x}:${s.z}`;
+const historyLimit = 192;
+const landmarkEvent = (s, clock, present) => ({ prefab: s.prefab, ...point(s), clock, present });
+const landmarkHint = s => ({ prefab: s.prefab, ...point(s), target_id: `hint:structure:${landmarkKey(s)}`, anchor: null });
+const boundedStructures = values => [...values].sort((a,b) => landmarkPriority(a) - landmarkPriority(b)).slice(-32);
+
+function landmarkHistory(memory) {
+  if (memory.landmark_history?.length || !Number.isFinite(memory.last_day)) return memory.landmark_history ?? [];
+  return memory.structures.filter(s => durableStructure(s.prefab)).map(s => landmarkEvent(s, memory.last_day, true));
+}
+
+function rewindLandmarks(history, clock) {
+  const past = history.filter(e => e.clock <= clock);
+  const active = new Map();
+  for (const e of past) {
+    if (e.present) active.set(landmarkKey(e), landmarkHint(e));
+    else active.delete(landmarkKey(e));
+  }
+  return { landmark_history: past, structures: boundedStructures(active.values()) };
+}
+
+/** Merge earlier sightings as coordinates. The current branch's more recent
+ * inspections win and observer-node IDs are never shared across branches. */
+export function seedLandmarkHints(memory, sightings, clock, prefabs) {
+  if (!Array.isArray(prefabs) || !prefabs.length || prefabs.some(p => !durableStructure(p)))
+    throw new Error('Choose observed station or pigskin landmark prefabs.');
+  const history = [...landmarkHistory(memory)];
+  const structures = new Map(memory.structures.map(s => [landmarkKey(s), s]));
+  const original = new Set(structures.keys());
+  for (const s of sightings) {
+    if (!prefabs.includes(s.prefab)) continue;
+    if (!finite(s.x) || !finite(s.z)) throw new Error('Witnessed landmark coordinates must be finite.');
+    const key = landmarkKey(s);
+    if (!history.some(e => e.clock === clock && landmarkKey(e) === key))
+      history.push(landmarkEvent(s, clock, true));
+    const newer = history.filter(e => landmarkKey(e) === key && e.clock >= clock).sort((a,b) => b.clock-a.clock)[0];
+    if (newer?.present && !structures.has(key)) structures.set(key, landmarkHint(s));
+  }
+  const retained = boundedStructures(structures.values());
+  return { memory: { ...memory, structures: retained,
+    landmark_history: history.sort((a,b) => a.clock-b.clock).slice(-historyLimit) },
+    added: retained.filter(s => !original.has(landmarkKey(s))).length };
+}
+
+// The native survey checks each leg at 1u intervals. Keep the four extents
+// and the surveyed entry point; isolated terrain samples never create edges.
+export function readGridSurvey(corridors) {
+  const legs = list(corridors);
+  if (!legs.length || legs.length > 5) return null;
+  const grid = coordinate => Number.isFinite(coordinate) && coordinate % 4 === 0;
+  const entry = legs.find(leg => !grid(leg?.x) || !grid(leg?.z));
+  const x = entry?.to_x ?? legs[0]?.x, z = entry?.to_z ?? legs[0]?.z;
+  if (!grid(x) || !grid(z)) return null;
+  const survey = { x, z, min_x: x, max_x: x, min_z: z, max_z: z,
+    entry_x: entry?.x ?? x, entry_z: entry?.z ?? z };
+  if (!Number.isFinite(survey.entry_x) || !Number.isFinite(survey.entry_z)
+    || Math.abs(survey.entry_x - x) > 2.001 || Math.abs(survey.entry_z - z) > 2.001) return null;
+  for (const leg of legs) {
+    if (leg === entry) continue;
+    if (leg?.x !== x || leg.z !== z || !grid(leg.to_x) || !grid(leg.to_z)
+      || (leg.to_x !== x && leg.to_z !== z)
+      || Math.abs(leg.to_x - x) + Math.abs(leg.to_z - z) > 24) return null;
+    survey.min_x = Math.min(survey.min_x, leg.to_x);
+    survey.max_x = Math.max(survey.max_x, leg.to_x);
+    survey.min_z = Math.min(survey.min_z, leg.to_z);
+    survey.max_z = Math.max(survey.max_z, leg.to_z);
+  }
+  return survey;
+}
 const edgeKey = (a, b) => [a, b].sort((x, y) => x - y).join(':');
 
 export function createNavigation() {
-  return { nodes: [], edges: [], resources: [], structures: [], frontiers: [], last: null, next_id: 1, blocked: [] };
+  return { nodes: [], edges: [], resources: [], structures: [], frontiers: [], coverage: [], searched: [], destinations: [], stalls: [], recent_hazards: [], last: null, next_id: 1, blocked: [], last_day: null };
+}
+
+// An ordinary resident can carry the hostile tag while idling beside its
+// house. The client reports both its current target and transformed form.
+export function isIdleResidentPig(mob) {
+  return mob?.prefab === 'pigman' && mob.hazard === 'hostile_tag' && mob.targeting_player === false
+    && mob.werepig !== true && mob.attacking !== true;
 }
 
 export function observeNavigation(memory, observation) {
   if (observation?.lifecycle !== 'in_game' || observation.observation_failed || !valid(observation.player)) return memory;
-  const next = { ...memory, nodes: [...memory.nodes], edges: [...memory.edges] };
+  let clock = Number.isFinite(observation.world?.day) ? observation.world.day + (Number(observation.world.time) || 0) : null;
+  if (clock !== null && clock < memory.last_day && clock >= memory.last_day - 0.001) clock = memory.last_day;
+  if (clock !== null && memory.last_day !== null && clock < memory.last_day - 0.001) {
+    // The first client frame can follow the native checkpoint by several
+    // seconds. With only the restored day known, retain prior-day landmarks
+    // whose presence did not change before this frame. Discard future events.
+    const history = landmarkHistory(memory);
+    const uncertain = new Set(history.filter(e => e.clock > observation.world.day && e.clock <= clock).map(landmarkKey));
+    const certain = history.filter(e => !uncertain.has(landmarkKey(e)));
+    memory = { ...memory, ...rewindLandmarks(certain, clock), resources: [], searched: [], destinations: [],
+      blocked: [], stalls: [], recent_hazards: [], last: null, last_sample: undefined };
+  }
+  const next = { ...memory, nodes: [...memory.nodes], edges: [...memory.edges], last_day: clock ?? memory.last_day };
+  // At the edge of sight, disappearance alone cannot reopen a just-obstructed
+  // approach. Track only observed mobile hazards in this session. Current
+  // identity/form, close fresh inspection and short lifetimes clear stale facts.
+  const threats = list(observation.threats);
+  const seenIds = new Set([...threats, ...list(observation.mobs)].map(mob => String(mob.target_id)));
+  const sightings = [];
+  for (const mob of threats) {
+    if (!valid(mob) || mob.target_id == null || isIdleResidentPig(mob)) continue;
+    const kind = mob.prefab === 'frog' && mob.targeting_player === false ? 'frog'
+      : mob.werepig === true || mob.prefab === 'pigman' && (mob.hazard === 'hostile_tag' || mob.targeting_player === true || mob.attacking === true)
+        ? 'hostile_pig' : null;
+    if (kind) sightings.push({ ...point(mob), target_id: String(mob.target_id), kind, seen: clock });
+  }
+  next.recent_hazards = clock === null ? [] : [
+    ...list(memory.recent_hazards).filter(mob => !seenIds.has(mob.target_id) && clock - mob.seen < sightLifetime[mob.kind]
+      && (!Array.isArray(observation.threats) || distance(mob, observation.player) > 12)),
+    ...sightings,
+  ].slice(-16);
+  next.stalls = list(memory.stalls).filter(stall => next.last_day === null || next.last_day - stall.day < 1);
+  const samples = new Map(memory.coverage.map(sample => [coverageKey(sample), sample]));
+  for (const sample of [...list(observation.map_samples), observation.terrain].filter(valid)) {
+    const key = coverageKey(sample);
+    const previousSample = samples.get(key);
+    samples.delete(key);
+    samples.set(key, { ...(previousSample && distance(previousSample, sample) < 0.1 ? previousSample : {}), ...point(sample), ...terrain(sample) });
+  }
+  next.coverage = [...samples.values()].slice(-2048);
   const player = observation.player;
-  const previous = next.nodes.find(node => node.id === next.last);
-  let anchor = previous;
-  if (!anchor || distance(anchor, player) >= 4) {
-    anchor = next.nodes.find(node => distance(node, player) <= 1);
-    if (!anchor) {
-      anchor = { id: next.next_id++, ...point(player), ...terrain(observation.terrain) };
-      next.nodes.push(anchor);
+  let anchor = next.nodes.find(node => node.id === next.last);
+  // Save straight runs sparsely, retaining an intermediate sampled corner
+  // whenever the next observation changes bearing. A close point on the
+  // opposite bank is never reused as a walked node.
+  function addWalked(sample, from) {
+    let node = next.nodes.find(candidate => samePosition(candidate, sample));
+    if (!node) {
+      node = { id: next.next_id++, ...point(sample), ...terrain(sample) };
+      next.nodes.push(node);
     }
-    // A large discontinuity is not proof that the intervening terrain was walked.
-    if (previous && previous.id !== anchor.id && distance(previous, player) <= 8) {
-      const key = edgeKey(previous.id, anchor.id);
+    if (from && from.id !== node.id && distance(from, sample) <= 8) {
+      const key = edgeKey(from.id, node.id);
       if (!next.edges.some(edge => edge.key === key) && !next.blocked.includes(key)) {
-        next.edges.push({ key, a: previous.id, b: anchor.id });
+        next.edges.push({ key, a: from.id, b: node.id });
       }
     }
-    next.last = anchor.id;
+    next.last = node.id;
+    return node;
+  }
+  const prior = anchor && memory.last_sample;
+  const discontinuity = anchor && distance(prior || anchor, player) > 8;
+  if (prior && !samePosition(anchor, prior) && !samePosition(prior, player)) {
+    const dx = player.x - anchor.x, dz = player.z - anchor.z, length = dx * dx + dz * dz;
+    const t = length && Math.max(0, Math.min(1, ((prior.x - anchor.x) * dx + (prior.z - anchor.z) * dz) / length));
+    const turn = Math.hypot(prior.x - anchor.x - t * dx, prior.z - anchor.z - t * dz) > 0.01;
+    if (discontinuity || turn || distance(anchor, player) > 8) anchor = addWalked(prior, anchor);
+  }
+  next.last_sample = { ...terrain(observation.terrain), ...point(player) };
+  if (!anchor || discontinuity || distance(anchor, player) >= 4
+    || !samePosition(anchor, player) && next.nodes.some(node => samePosition(node, player))) {
+    anchor = addWalked(next.last_sample, discontinuity ? null : anchor);
   }
   // Update only the actually sampled location. A nearby anchor can be on the
   // other side of a road or terrain boundary; do not label it by proximity.
@@ -42,51 +184,136 @@ export function observeNavigation(memory, observation) {
     anchor = { ...anchor, ...terrain(observation.terrain) };
     next.nodes = next.nodes.map(node => node.id === anchor.id ? anchor : node);
   }
+  const survey = readGridSurvey(observation.map_corridors);
+  // Cached surveys keep their original entry. Attach only when that entry
+  // was actually reached on this walked leg.
+  if (survey && distance(anchor, player) <= 4.001
+    && samePosition(player, { x: survey.entry_x, z: survey.entry_z })) {
+    anchor = { ...anchor, grid: survey };
+    next.nodes = next.nodes.map(node => node.id === anchor.id ? anchor : node);
+  }
   next.nodes = next.nodes.slice(-1024);
   const ids = new Set(next.nodes.map(node => node.id));
   next.edges = next.edges.filter(edge => ids.has(edge.a) && ids.has(edge.b));
   next.blocked = next.blocked.filter(key => key.split(':').every(id => ids.has(Number(id))));
 
-  const current = list(observation.targets).filter(target => valid(target) && resourceActions.has(target.action));
+  const rememberedResources = memory.resources.map(target => target.prefab === 'pigguard'
+    ? { ...target, action: 'OBSERVE', guard_site: point(valid(target.guard_site) ? target.guard_site : target) } : target);
+  const current = [...list(observation.targets), ...list(observation.threats).filter(target => ['tallbird', 'beefalo', 'pigguard'].includes(target.prefab)),
+    ...list(observation.mobs).filter(target => target.prefab === 'pigguard' && target.dead !== true)]
+    .filter(target => valid(target) && target.target_id != null
+      && (resourceActions.has(target.action) || ['tallbird', 'beefalo', 'pigguard'].includes(target.prefab)))
+    .filter((target, index, all) => all.findIndex(other => String(other.target_id) === String(target.target_id)) === index);
   const currentIds = new Set(current.map(target => String(target.target_id)));
   // Suppress a hint when a fresh look from its observer position does not find
   // it, even if the target was 35 units away. This is not proof of depletion;
   // it prevents endlessly returning to the same unsuccessful lookout.
-  next.resources = memory.resources.filter(target => ids.has(target.anchor)
-    && !currentIds.has(target.target_id) && distance(player, target) > 8
-    && distance(next.nodes.find(node => node.id === target.anchor), player) > 2);
+  next.resources = rememberedResources.filter(target => (ids.has(target.anchor) || target.prefab === 'pigguard')
+    && !currentIds.has(target.target_id)
+    && !current.some(other => other.prefab === target.prefab && distance(other, target) < 2)
+    && (target.prefab === 'pigguard' || (distance(player, target) > 8
+      && distance(next.nodes.find(node => node.id === target.anchor), player) > 2)))
+    .map(target => !ids.has(target.anchor) && target.anchor !== null ? { ...target, anchor: null } : target);
   for (const target of current) {
+    const guard = target.prefab === 'pigguard' && rememberedResources.find(previous => previous.prefab === 'pigguard'
+      && (previous.target_id === String(target.target_id) || distance(previous, target) < 2 || distance(previous.guard_site, target) <= guardSiteRadius));
+    const usableLookout = target.approach?.reachable === false && rememberedResources.find(previous =>
+      previous.approach_reachable === true && ids.has(previous.anchor)
+      && (previous.target_id === String(target.target_id) || (previous.prefab === target.prefab && distance(previous, target) < 2)));
     next.resources.push({ ...point(target), target_id: String(target.target_id), prefab: target.prefab,
-      products: [...new Set([target.product, ...list(target.products)].filter(Boolean))],
-      action: target.action, required_tool: target.required_tool, anchor: anchor.id });
+      products: [...new Set([target.product, ...list(target.products), ...(['tallbird', 'beefalo'].includes(target.prefab) ? ['meat'] : [])].filter(Boolean))],
+      action: target.prefab === 'pigguard' ? 'OBSERVE' : target.action ?? 'ATTACK', required_tool: target.required_tool, anchor: usableLookout?.anchor ?? anchor.id,
+      ...(target.prefab === 'pigguard' ? { guard_site: point(guard?.guard_site ?? target) } : {}),
+      ...(usableLookout ? { approach_reachable: true } : typeof target.approach?.reachable === 'boolean'
+        ? { approach_reachable: target.approach.reachable } : {}) });
   }
-  next.resources = next.resources.slice(-512);
+  next.resources = [...next.resources.filter(value => value.prefab !== 'pigguard'),
+    ...next.resources.filter(value => value.prefab === 'pigguard')].slice(-512);
   const structures = list(observation.structures).filter(valid);
   const structureIds = new Set(structures.map(target => String(target.target_id)));
-  next.structures = memory.structures.filter(target => ids.has(target.anchor)
-    && !structureIds.has(target.target_id) && distance(player, target) > 8
-    && (target.prefab !== 'spiderden' || distance(next.nodes.find(node => node.id === target.anchor), player) > 2));
+  const inspectRadius = target => pigskinPrefabs.has(target.prefab) && observation.world?.phase === 'night'
+    ? (player.in_light ? 2 : 0) : 8;
+  next.structures = memory.structures.filter(target => (ids.has(target.anchor) || durableStructure(target.prefab))
+    && !structureIds.has(target.target_id) && !structures.some(current => sameLandmark(current, target))
+    && (distance(player, target) > inspectRadius(target) || durableStructure(target.prefab) && !Array.isArray(observation.structures))
+    && (!['spiderden', 'tallbirdnest'].includes(target.prefab) || distance(next.nodes.find(node => node.id === target.anchor), player) > 2))
+    .map(target => !ids.has(target.anchor) && target.anchor !== null ? { ...target, anchor: null } : target);
   for (const target of structures) {
-    next.structures.push({ ...point(target), target_id: String(target.target_id), prefab: target.prefab, anchor: anchor.id });
+    // A house can enter sight on unrevealed ground. Keep its location even
+    // without a workable approach. A previous verified lookout is preferable.
+    const source = pigskinPrefabs.has(target.prefab) && next.resources.find(r => sameLandmark(r, target)
+      && r.action === 'HAMMER' && r.approach_reachable === true);
+    // Burnt/depleted sources still appear as structures. A close fresh look
+    // with neither a HAMMER record nor a matching target retires this hint.
+    if (pigskinPrefabs.has(target.prefab) && distance(player, target) <= 8 && Array.isArray(observation.targets)
+      && target.action !== 'HAMMER' && !current.some(r => r.action === 'HAMMER' && sameLandmark(r, target))) continue;
+    next.structures.push({ ...point(target), target_id: String(target.target_id), prefab: target.prefab, anchor: source?.anchor ?? anchor.id });
   }
-  next.structures = next.structures.slice(-32);
-  // A frontier is a previously observed passable direction, attached to the
-  // place from which it was seen. Return to that place before considering a
-  // fresh local exploration action; never dispatch the stale hint directly.
-  const currentFrontiers = list(observation.exploration_points).filter(candidate => valid(candidate)
-    && distance(candidate, player) <= 35 && distance(candidate, player) >= 5);
+  // The same static building can get a new entity ID across sessions. Spend
+  // one slot per location; stations and pigskin sources survive ordinary churn.
+  const unique = new Map(next.structures.map(s => [landmarkKey(s), s]));
+  next.structures = boundedStructures(unique.values());
+  if (clock !== null) {
+    const before = new Map(memory.structures.filter(s => durableStructure(s.prefab)).map(s => [landmarkKey(s), s]));
+    const after = new Map(next.structures.filter(s => durableStructure(s.prefab)).map(s => [landmarkKey(s), s]));
+    const changes = [];
+    for (const [key, s] of before) if (!after.has(key)) changes.push(landmarkEvent(s, clock, false));
+    for (const [key, s] of after) if (!before.has(key)) changes.push(landmarkEvent(s, clock, true));
+    const history = landmarkHistory(memory);
+    next.landmark_history = changes.length ? [...history, ...changes].slice(-historyLimit) : history;
+  }
+  // Only an observed fog boundary is a frontier. Revealed, unwalked ground
+  // belongs to coverage/local routes and cannot invent an endless discovery goal.
+  const currentFrontiers = list(observation.fog_frontiers).filter(candidate => valid(candidate)
+    && distance(candidate, player) <= 48 && distance(candidate, player) >= 3);
+  const surveyed = list(observation.map_samples).some(valid);
   next.frontiers = memory.frontiers.filter(candidate => ids.has(candidate.anchor)
-    && !currentFrontiers.some(current => distance(current, candidate) < 3)
+    // Fresh local surveys replace old local intents; unsupported hints are
+    // forgotten, without claiming their unsampled positions became revealed.
+    && !(surveyed && distance(candidate, player) <= 48)
+    && !currentFrontier(candidate, currentFrontiers, player)
     && !next.nodes.some(node => distance(node, candidate) < 6)
+    && !(Number.isFinite(candidate.unknown_x) && Number.isFinite(candidate.unknown_z)
+      && next.coverage.some(sample => distance(sample, { x: candidate.unknown_x, z: candidate.unknown_z }) < 1))
     && !(distance(next.nodes.find(node => node.id === candidate.anchor), player) <= 2
       && !currentFrontiers.some(current => distance(current, candidate) < 3)));
   for (const candidate of currentFrontiers) {
-    if (!next.nodes.some(node => distance(node, candidate) < 6)) {
-      next.frontiers.push({ ...point(candidate), ...terrain(candidate), anchor: anchor.id });
+    if (!next.nodes.some(node => distance(node, candidate) < 3)) {
+      const extras = {};
+      for (const name of ['heading_x', 'heading_z', 'unknown_x', 'unknown_z', 'approach_x', 'approach_z']) {
+        if (Number.isFinite(candidate[name])) extras[name] = candidate[name];
+      }
+      next.frontiers.push({ ...point(candidate), ...terrain(candidate), ...extras, anchor: anchor.id });
     }
   }
   next.frontiers = next.frontiers.slice(-512);
+  next.destinations = memory.destinations.map(destination => {
+    const fresh = destination.kind === 'frontier' && currentFrontier(destination, currentFrontiers, player);
+    return fresh ? { ...destination, ...point(fresh), anchor: anchor.id } : destination;
+  });
+  for (const destination of memory.destinations.filter(entry => entry.kind === 'terrain' && distance(entry, player) <= 3)) {
+    const sector = searchSector(destination);
+    const prior = next.searched.find(entry => entry.need === destination.need && entry.sector === sector);
+    if (!prior) next.searched = [...next.searched,
+      { need: destination.need, sector, ...point(destination), visits: 1 }].slice(-512);
+    next.destinations = next.destinations.filter(entry => entry !== destination);
+  }
   return next;
+}
+
+/** Rebase a local discovery intent onto fresh forward fog. Boundaries move as
+ * visibility advances; this does not claim the old unknown point was sampled. */
+export function currentFrontier(hint, frontiers, player) {
+  const exact = frontiers.find(candidate => valid(candidate) && distance(candidate, hint) < 3);
+  if (exact) return exact;
+  if (!valid(hint) || !valid(player)) return null;
+  const length = distance(hint, player);
+  if (length < 3 || length > 48) return null;
+  const alignment = candidate => ((hint.x - player.x) * (candidate.x - player.x)
+    + (hint.z - player.z) * (candidate.z - player.z)) / (length * distance(candidate, player));
+  return frontiers.filter(candidate => valid(candidate) && distance(candidate, player) >= 3
+    && alignment(candidate) >= Math.cos(Math.PI / 8) - 0.0001)
+    .sort((a, b) => alignment(b) - alignment(a))[0] ?? null;
 }
 
 export function forgetNavigationTarget(memory, targetId) {
@@ -99,31 +326,257 @@ export function blockNavigationEdge(memory, route) {
     blocked: [...new Set([...memory.blocked, route.edge])] };
 }
 
-/** Return one short witnessed segment. Caller screens current threats and runs
- * food/light guards on every fresh frame. No geometric long-distance shortcut. */
-export function rememberedRoute(memory, player, anchorId) {
+/** A remembered guard area is a witnessed location, never a current attack target. */
+export function guardSiteAt(memory, location) {
+  if (!valid(location)) return null;
+  for (const guard of list(memory?.resources)) {
+    if (guard.prefab !== 'pigguard') continue;
+    const site = valid(guard.guard_site) ? guard.guard_site : guard;
+    if (valid(site) && distance(site, location) <= guardSiteRadius) return site;
+  }
+  return null;
+}
+
+function entersArea(origin, destination, site, radius) {
+  const dx = destination.x - origin.x, dz = destination.z - origin.z;
+  const lengthSquared = dx * dx + dz * dz;
+  if (distance(origin, site) <= radius && dx * (origin.x - site.x) + dz * (origin.z - site.z) >= 0) return false;
+  const t = lengthSquared ? Math.max(0, Math.min(1, ((site.x - origin.x) * dx + (site.z - origin.z) * dz) / lengthSquared)) : 0;
+  return Math.hypot(site.x - origin.x - t * dx, site.z - origin.z - t * dz) <= radius;
+}
+
+export function guardSiteOnApproach(memory, origin, destination) {
+  if (!valid(origin) || !valid(destination)) return null;
+  for (const target of list(memory?.resources)) {
+    if (target.prefab !== 'pigguard') continue;
+    const site = valid(target.guard_site) ? target.guard_site : target;
+    if (valid(site) && entersArea(origin, destination, site, guardSiteRadius))
+      return { ...point(site), prefab: 'pigguard', guard_site: point(site) };
+  }
+  return null;
+}
+
+export function mobileHazardOnApproach(memory, origin, destination) {
+  return list(memory?.recent_hazards).some(mob => entersArea(origin, destination, mob, mobileClearance[mob.kind]));
+}
+
+/** Return a witnessed segment or nearby graph entrypoint; never a long shortcut. */
+export function walkedLookoutRoute(memory, player, anchorId, unsafe = () => false, failedMoves = []) {
   if (!valid(player)) return null;
   const nodes = new Map(memory.nodes.map(node => [node.id, node]));
   const destination = nodes.get(anchorId);
   if (!destination || distance(destination, player) <= 2) return null;
-  const start = [...nodes.values()].filter(node => distance(node, player) <= 4)
-    .sort((a, b) => distance(a, player) - distance(b, player))[0];
-  if (!start) return null;
-  const parents = new Map([[start.id, null]]), queue = [start.id];
-  for (let index = 0; index < queue.length && !parents.has(anchorId); index += 1) {
-    const id = queue[index];
-    for (const edge of memory.edges) {
-      const neighbor = edge.a === id ? edge.b : edge.b === id ? edge.a : null;
-      if (neighbor === null || parents.has(neighbor)) continue;
-      parents.set(neighbor, id);
+  const neighbors = new Map(memory.nodes.map(node => [node.id, []]));
+  const guards = { resources: memory.resources.filter(target => target.prefab === 'pigguard') };
+  const obstructed = (from, to) => guardSiteOnApproach(guards, from, to)
+    || mobileHazardOnApproach(memory, from, to) || unsafe(from, to);
+  for (const edge of memory.edges) {
+    // Destination-rooted search follows permitted predecessors. Inside a guard
+    // area an outward edge is valid while its inward reverse is not.
+    if (!obstructed(nodes.get(edge.a), nodes.get(edge.b))) neighbors.get(edge.b)?.push(edge.a);
+    if (!obstructed(nodes.get(edge.b), nodes.get(edge.a))) neighbors.get(edge.a)?.push(edge.b);
+  }
+  const parents = new Map([[anchorId, null]]), queue = [anchorId];
+  for (let index = 0; index < queue.length; index += 1) {
+    for (const neighbor of neighbors.get(queue[index])) {
+      if (parents.has(neighbor)) continue;
+      parents.set(neighbor, queue[index]);
       queue.push(neighbor);
     }
   }
-  if (!parents.has(anchorId)) return null;
-  const path = [anchorId];
-  while (parents.get(path[0]) !== null) path.unshift(parents.get(path[0]));
-  // Return to the nearest recorded point before following its outgoing edge.
-  if (distance(start, player) > 1) return { ...point(start), anchor: anchorId };
-  const target = nodes.get(path[1]);
-  return target ? { ...point(target), anchor: anchorId, edge: edgeKey(start.id, target.id) } : null;
+  // move_to already succeeds anywhere within 1u. On a retraced trail there
+  // can be many samples inside that circle. Taking the nearest one's parent
+  // can repeatedly succeed without moving, or lead back along a later pass.
+  // The destination-rooted BFS visits the fewest remaining edges first.
+  const nearby = [...nodes.values()].filter(node => distance(node, player) <= 4)
+    .sort((a, b) => distance(a, player) - distance(b, player));
+  if (!nearby.length) return null;
+  const mayEnter = node => !obstructed(player, node) && !failedMoves.some(p => distance(p, node) <= 1.1)
+    && !memory.blocked.includes(edgeKey(nearby[0].id, node.id));
+  const reached = new Set(nearby.filter(node => parents.has(node.id) && distance(node, player) <= 1 && mayEnter(node)).map(node => node.id));
+  for (const id of queue) {
+    if (!reached.has(id)) continue;
+    const target = nodes.get(parents.get(id));
+    if (target && distance(target, player) > 1 && mayEnter(target))
+      return { ...point(target), anchor: anchorId, edge: edgeKey(id, target.id) };
+  }
+  if (reached.size) return null;
+  // After a reload the closest sample can belong to an isolated component.
+  // Re-enter the nearest destination-connected lookout before using its edges.
+  const entry = nearby.find(node => parents.has(node.id) && mayEnter(node));
+  return entry ? { ...point(entry), anchor: anchorId } : null;
+}
+
+const coverageKey = value => `${Math.round(value.x / 4)}:${Math.round(value.z / 4)}`;
+export const searchSector = value => `${Math.floor(value.x / 16)}:${Math.floor(value.z / 16)}`;
+export function worldNavigationKey(world) {
+  return typeof world?.id === 'string' && world.id.length > 0 && ['surface', 'caves'].includes(world.shard)
+    ? JSON.stringify([world.id, world.shard]) : null;
+}
+
+/** Planner intent is shared between tasks, but never itself authorizes a move. */
+export function commitNavigationPlan(memory, plan) {
+  const search = plan?.exploration;
+  if (!search?.destination) return memory;
+  return { ...memory, destinations: [...memory.destinations.filter(entry => entry.need !== search.need),
+    { need: search.need, ...search.destination }].slice(-12) };
+}
+
+/** A completed exploratory leg witnesses a search; dispatch and interruptions do not. */
+export function recordNavigationResult(memory, action, observation, plan, collectedNeed) {
+  // A native no-displacement receipt identifies one unsuccessful approach.
+  // Record the actual stopping point and bearing, even when an action spans
+  // several grid edges. Cancellations, busy animations and combat are not stalls.
+  if (action.verb === 'move_to' && action.status === 'failed' && ['route', 'scout'].includes(plan?.navigation?.kind)
+    && typeof action.error === 'string' && action.error.includes('Movement stalled for 4 seconds')
+    && valid(observation?.player) && valid(action.args) && Number.isFinite(memory.last_day)) {
+    const origin = observation.player, remaining = distance(origin, action.args);
+    if (remaining > 1) {
+      const stall = { ...point(origin), dx: (action.args.x - origin.x) / remaining,
+        dz: (action.args.z - origin.z) / remaining, day: memory.last_day };
+      const others = list(memory.stalls).filter(old => distance(old, origin) > 1 || old.dx * stall.dx + old.dz * stall.dz < 0.9);
+      memory = { ...memory, stalls: [...others, stall].slice(-32) };
+    }
+  }
+  const receipt = action.result;
+  if (['harvest', 'work'].includes(action.verb) && action.status === 'succeeded' && typeof collectedNeed === 'string'
+    && typeof receipt?.product === 'string' && Number.isFinite(receipt.gained) && receipt.gained > 0
+    && Number.isFinite(receipt.count) && receipt.count >= receipt.gained
+    && observation.inventory?.counts?.[receipt.product] >= receipt.count) {
+    memory = { ...memory, destinations: memory.destinations.filter(entry => entry.need !== collectedNeed) };
+  }
+  const search = plan?.exploration;
+  if (!search || action.verb !== 'move_to' || action.status === 'cancelled') return memory;
+  const held = memory.destinations.find(entry => entry.need === search.need);
+  const reached = valid(observation?.player) && held && distance(observation.player, held) <= 3;
+  const failed = action.status === 'failed';
+  const next = { ...memory, destinations: memory.destinations.filter(entry => entry.need !== search.need || (!reached && !failed)) };
+  if (search.destination?.kind === 'station_scout') {
+    if (!reached || action.status !== 'succeeded') return next;
+    const sector = searchSector(held);
+    const prior = memory.searched.find(entry => entry.need === search.need && entry.sector === sector);
+    next.searched = [...memory.searched.filter(entry => entry !== prior), {
+      need: search.need, sector, ...point(held), visits: Math.min(8, (prior?.visits ?? 0) + 1),
+    }].slice(-512);
+    return next;
+  }
+  if (search.returning || action.status !== 'succeeded' || !valid(search.origin)
+    || !valid(observation?.player) || distance(search.origin, observation.player) < 3) return next;
+  const sector = searchSector(search.origin);
+  const old = memory.searched.find(entry => entry.need === search.need && entry.sector === sector);
+  next.searched = [...memory.searched.filter(entry => entry !== old),
+    { need: search.need, sector, ...point(search.origin), visits: Math.min(8, (old?.visits ?? 0) + 1) }].slice(-512);
+  return next;
+}
+
+const hintId = value => `hint:${value.action ?? 'structure'}:${value.prefab}:${value.x}:${value.z}`;
+const limits = { nodes: 1024, edges: 4096, resources: 512, structures: 32, frontiers: 512,
+  coverage: 2048, searched: 512, destinations: 12, blocked: 4096 };
+const finite = value => Number.isFinite(value) && Math.abs(value) <= 1e7;
+const textValue = value => typeof value === 'string' && value.length > 0 && value.length <= 200;
+const cleanGrid = ({ x, z, min_x, max_x, min_z, max_z, entry_x, entry_z }) =>
+  ({ x, z, min_x, max_x, min_z, max_z, entry_x, entry_z });
+const cleanSpatial = value => ({ ...point(value), ...terrain(value) });
+
+/** Persist facts, never a native entity ID or an in-flight route. */
+export function snapshotNavigation(memory) {
+  const snapshot = {
+    nodes: memory.nodes.map(value => ({ ...cleanSpatial(value), id: value.id, ...(value.grid ? { grid: cleanGrid(value.grid) } : {}) })),
+    edges: memory.edges.map(value => ({ key: value.key, a: value.a, b: value.b })),
+    resources: memory.resources.map(value => ({ ...cleanSpatial(value), target_id: hintId(value.prefab === 'pigguard' ? { ...value, action: 'OBSERVE' } : value), prefab: value.prefab,
+      products: [...value.products], action: value.prefab === 'pigguard' ? 'OBSERVE' : value.action, anchor: value.anchor,
+      ...(value.required_tool ? { required_tool: value.required_tool } : {}),
+      ...(typeof value.approach_reachable === 'boolean' ? { approach_reachable: value.approach_reachable } : {}),
+      ...(value.prefab === 'pigguard' ? { guard_site: point(valid(value.guard_site) ? value.guard_site : value) } : {}) })),
+    structures: memory.structures.map(value => ({ ...cleanSpatial(value), target_id: hintId(value), prefab: value.prefab, anchor: value.anchor })),
+    landmark_history: landmarkHistory(memory).map(e => landmarkEvent(e, e.clock, e.present)),
+    frontiers: memory.frontiers.map(value => ({ ...cleanSpatial(value), anchor: value.anchor,
+      ...Object.fromEntries(['heading_x', 'heading_z', 'unknown_x', 'unknown_z', 'approach_x', 'approach_z']
+        .filter(name => Number.isFinite(value[name])).map(name => [name, value[name]])) })),
+    coverage: memory.coverage.map(cleanSpatial),
+    stalls: list(memory.stalls).map(({ x, z, dx, dz, day }) => ({ x, z, dx, dz, day })),
+    searched: memory.searched.map(value => ({ need: value.need, sector: value.sector, ...point(value), visits: value.visits })),
+    destinations: [], last: null, next_id: memory.next_id, blocked: [], last_day: memory.last_day,
+  };
+  validateNavigation(snapshot);
+  return snapshot;
+}
+
+function validateNavigation(value) {
+  const fail = detail => { throw new Error(`Invalid navigation snapshot: ${detail}.`); };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('expected an object');
+  for (const [name, limit] of Object.entries(limits)) {
+    if (!Array.isArray(value[name]) || value[name].length > limit) fail(`${name} must be an array of at most ${limit} entries`);
+  }
+  if (value.stalls !== undefined) {
+    if (!Array.isArray(value.stalls) || value.stalls.length > 32) fail('at most 32 traversal stalls are supported');
+    for (const stall of value.stalls) {
+      if (![stall?.x, stall?.z, stall?.dx, stall?.dz, stall?.day].every(finite)
+        || Math.abs(Math.hypot(stall.dx, stall.dz) - 1) > 0.001 || stall.day < 0) fail('invalid traversal stall');
+    }
+  }
+  if (value.landmark_history !== undefined) {
+    if (!Array.isArray(value.landmark_history) || value.landmark_history.length > historyLimit) fail('invalid landmark history length');
+    let prior = 0;
+    for (const e of value.landmark_history) {
+      if (!durableStructure(e?.prefab) || !finite(e.x) || !finite(e.z) || !finite(e.clock)
+        || e.clock < prior || e.clock > value.last_day || typeof e.present !== 'boolean') fail('invalid historical landmark sighting');
+      prior = e.clock;
+    }
+  }
+  if (!Number.isSafeInteger(value.next_id) || value.next_id < 1) fail('next_id must be a positive integer');
+  if (value.last !== null || value.destinations.length || value.blocked.length) fail('persisted transient routing state is forbidden');
+  if (value.last_day !== null && (!finite(value.last_day) || value.last_day < 0)) fail('last_day must be a valid world clock');
+  const spatial = entry => {
+    if (!entry || !finite(entry.x) || !finite(entry.z)) fail('spatial coordinates must be finite');
+    if (entry.tile !== undefined && !Number.isInteger(entry.tile)) fail('tile must be an integer');
+    for (const name of ['road', 'passable']) if (entry[name] !== undefined && typeof entry[name] !== 'boolean') fail(`${name} must be boolean`);
+    for (const name of ['terrain_type', 'terrain_class']) if (entry[name] !== undefined && !textValue(entry[name])) fail(`${name} must be text`);
+  };
+  const ids = new Set();
+  for (const entry of value.nodes) {
+    spatial(entry);
+    if (!Number.isSafeInteger(entry.id) || entry.id < 1 || entry.id >= value.next_id || ids.has(entry.id)) fail('node IDs must be unique positive integers below next_id');
+    if (entry.grid !== undefined) {
+      const g = entry.grid;
+      if (!g || ![g.x,g.z,g.min_x,g.max_x,g.min_z,g.max_z].every(v => finite(v) && v % 4 === 0)
+        || ![g.entry_x,g.entry_z].every(finite) || Math.abs(g.entry_x - g.x) > 2.001 || Math.abs(g.entry_z - g.z) > 2.001
+        || !(g.min_x <= g.x && g.x <= g.max_x && g.min_z <= g.z && g.z <= g.max_z)
+        || Math.max(g.x - g.min_x, g.max_x - g.x, g.z - g.min_z, g.max_z - g.z) > 24
+        || distance(entry, { x: g.entry_x, z: g.entry_z }) > 4.001) fail('invalid surveyed grid corridors');
+    }
+    ids.add(entry.id);
+  }
+  for (const entry of value.edges) {
+    if (!ids.has(entry.a) || !ids.has(entry.b) || entry.a === entry.b || entry.key !== edgeKey(entry.a, entry.b)) fail('edge must reference witnessed nodes');
+  }
+  for (const name of ['resources', 'structures', 'frontiers']) for (const entry of value[name]) {
+    spatial(entry);
+    const durable = name === 'structures' && durableStructure(entry.prefab)
+      || name === 'resources' && entry.prefab === 'pigguard' && entry.action === 'OBSERVE' && valid(entry.guard_site);
+    if (!ids.has(entry.anchor) && !(durable && entry.anchor === null)) fail(`${name} must reference an observer node`);
+    if (name !== 'frontiers' && (!textValue(entry.prefab) || !textValue(entry.target_id) || entry.target_id !== hintId(entry))) fail(`${name} requires a synthetic spatial hint ID`);
+    if (name === 'resources' && (!resourceActions.has(entry.action) || !Array.isArray(entry.products)
+      || entry.products.length > 16 || !entry.products.every(textValue)
+      || (entry.required_tool !== undefined && !textValue(entry.required_tool))
+      || (entry.approach_reachable !== undefined && typeof entry.approach_reachable !== 'boolean'))) fail('resource action or products are invalid');
+    if (name === 'resources' && entry.guard_site !== undefined) {
+      if (entry.prefab !== 'pigguard' || entry.action !== 'OBSERVE') fail('guard_site requires a non-action pigguard sighting');
+      spatial(entry.guard_site);
+    }
+    if (name === 'frontiers') for (const field of ['heading_x', 'heading_z', 'unknown_x', 'unknown_z', 'approach_x', 'approach_z']) {
+      if (entry[field] !== undefined && !finite(entry[field])) fail('frontier coordinates must be finite');
+    }
+  }
+  value.coverage.forEach(spatial);
+  for (const entry of value.searched) {
+    spatial(entry);
+    if (!textValue(entry.need) || entry.sector !== searchSector(entry) || !Number.isInteger(entry.visits) || entry.visits < 1 || entry.visits > 8) fail('searched sectors are invalid');
+  }
+}
+
+export function restoreNavigation(snapshot) {
+  validateNavigation(snapshot);
+  // Reconstruct only the public schema; unknown fields cannot become authority.
+  return snapshotNavigation(snapshot);
 }

@@ -58,11 +58,24 @@ local function trial()
   assert(state and state.run_id == q.run_id, "Trial identity is not armed in this world")
   return state
 end
-local function summary()
+local function summary(restoration)
   local p = #AllPlayers == 1 and AllPlayers[1] or nil
-  return {world_id = worldid(), day = TheWorld.state.cycles + 1, phase = TheWorld.state.phase,
+  local value = {world_id = worldid(), day = TheWorld.state.cycles + 1, phase = TheWorld.state.phase,
     season = TheWorld.state.season, players = #AllPlayers, prefab = p and p.prefab or nil,
     ghost = p and p:HasTag("playerghost") or false}
+  if restoration then
+    local saves = TheNet:ListSnapshots(worldid(), TheNet:IsOnlineMode(), 1)
+    value.current_snapshot_id = saves and saves[1] and saves[1].snapshot_id or nil
+    value.health = p and p.components.health and p.components.health.currenthealth or nil
+    local inventory = p and p.components.inventory
+    if inventory then
+      local hand = inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+      value.hands = hand and hand.prefab or nil
+      value.main_slots_used = 0
+      for _ in pairs(inventory.itemslots) do value.main_slots_used = value.main_slots_used + 1 end
+    end
+  end
+  return value
 end
 local function snapshots(done)
   local source = TheNet:ListSnapshots(worldid(), TheNet:IsOnlineMode(), 10)
@@ -88,19 +101,31 @@ end
 `;
 
 const programs = {
-  status: 'finish(true, summary())',
+  status: 'finish(true, summary(true))',
   snapshots: 'snapshots(function(value) finish(true, value) end)',
   checkpoint: 'assert(TheWorld and TheWorld.ismastersim, "World is unavailable"); ShardGameIndex:SaveCurrent(function() snapshots(function(value) finish(true, value) end) end)',
+  // The live master resolves relative counts and advances one extra slot in
+  // the first 30s after a save. Call that handler in the same simulation tick
+  // as enumeration. A separate c_reset() always requests count zero.
   rollback: `
 assert(worldid() == q.world_id, "Rollback world identity changed")
+assert(TheWorld and TheWorld.ismastershard, "Rollback requires the owning master shard")
 local source = TheNet:ListSnapshots(worldid(), TheNet:IsOnlineMode(), 10)
-local found = false
-for _, record in ipairs(source or {}) do if record.snapshot_id == q.snapshot_id then found = true end end
-assert(found, "Selected checkpoint no longer exists")
+local index
+for i, record in ipairs(source or {}) do
+    if record.snapshot_id == q.snapshot_id then index = i; break end
+end
+assert(index, "Selected checkpoint no longer exists")
+local count = 0
+if index > 1 then
+    local autosaver = TheWorld.net and TheWorld.net.components.autosaver
+    local recent = not autosaver or GetTime() - autosaver:GetLastSaveTime() < 30
+    count = recent and index - 1 or index
+end
+assert(type(WorldRollbackFromSim) == "function", "Native world rollback handler is unavailable")
 TheWorld:PushEvent("ms_setautosaveenabled", false)
-TheNet:TruncateSnapshots(q.world_id, q.snapshot_id)
-finish(true, {state = "restarting", world_id = q.world_id, snapshot_id = q.snapshot_id})
-TheWorld:DoTaskInTime(0.1, function() c_reset() end)
+finish(true, {state = "restarting", world_id = q.world_id, snapshot_id = q.snapshot_id, rollback_count = count})
+WorldRollbackFromSim(count)
 `,
   trial_prepare: `
 assert(not rawget(_G, "_DST_MCP_TRIAL"), "Trial has already been prepared")

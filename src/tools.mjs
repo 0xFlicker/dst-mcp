@@ -3,8 +3,8 @@ import { z } from 'zod';
 import { planSurvival, createSurvivalMemory } from './survival.mjs';
 
 const recipes = ['torch', 'axe', 'pickaxe', 'researchlab', 'backpack', 'shovel', 'rope', 'armorwood', 'spear', 'campfire',
-  'researchlab2', 'hammer', 'boards', 'cutstone', 'transistor', 'hambat', 'footballhat'];
-const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'goldnugget', 'carrot', 'berries', 'seeds', 'pigskin', 'meat', 'butterflywings'];
+  'researchlab2', 'hammer', 'boards', 'cutstone', 'transistor', 'hambat', 'footballhat', 'transmute_goldnugget'];
+const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'nitre', 'goldnugget', 'carrot', 'berries', 'seeds', 'pigskin', 'meat', 'butterflywings'];
 const coordinate = z.number().finite().min(-10000).max(10000);
 const entity = z.string().regex(/^\d+$/);
 const goal = z.discriminatedUnion('type', [
@@ -43,11 +43,12 @@ export function createMcp(bridge) {
     } catch (error) { return output({ error: error.message }, true); }
   });
   register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
-  register('dst_map', 'Read bounded session-local map memory: witnessed walked routes, revealed road/terrain samples, last-seen resource and landmark locations, and observed unexplored directions. Sightings are hints, never current target authority; reacquire through dst_observe before acting. Contains no hidden world topology.', {}, () => {
+  register('dst_map', 'Read bounded world-bound map memory: witnessed walked routes, revealed road/terrain coverage, last-seen resources and landmarks, observed unexplored directions, completed searches, and held destinations with selection reasons. Knowledge survives reconnects to the same save and shard. Sightings are hints; reacquire through dst_observe before acting. Contains no hidden world topology.', {}, () => {
     const state = bridge.snapshot();
-    const { nodes, edges, resources, structures, frontiers } = bridge.tasks.navigation;
-    return { connected: state.connected, age_ms: state.age_ms, session: state.session,
-      nodes, edges, resources, structures, frontiers };
+    const { nodes, edges, resources, structures, frontiers, coverage, searched, destinations } = bridge.tasks.navigation;
+    return { connected: state.connected, age_ms: state.age_ms, session: state.session, lifecycle: state.lifecycle,
+      world_key: bridge.tasks.navigationKey, nodes, edges, resources, structures, frontiers,
+      coverage, searched, destinations };
   });
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
@@ -62,13 +63,17 @@ export function createMcp(bridge) {
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,
   }, args => bridge.command('harvest', args));
-  register('dst_work', 'Sustain normal native chopping, mining, digging, or hammering on one observed target with a suitable equipped tool. Drops remain for harvest; local defense suspends work for a targeting mob and resumes it after clearance.', {
-    target_id: entity,
+  register('dst_work', 'Sustain native chopping, mining, digging, or hammering on one observed target with the equipped tool. Set pack_station only for a currently observed packable field science machine. Collect its drops separately.', {
+    target_id: entity, pack_station: z.literal(true).optional(),
   }, args => bridge.command('work', args));
-  register('dst_craft', 'Craft one supported recipe through native builder APIs. researchlab is the science machine. Optional x,z place structures; omitted coordinates use a nearby validated spot. Requires observed output.', {
-    recipe: z.enum(recipes), x: coordinate.optional(), z: coordinate.optional(),
+  register('dst_precraft', 'Pre-craft a science machine or alchemy engine and keep it buffered for later placement. Completes on confirmation from the native builder.', {
+    recipe: z.enum(['researchlab', 'researchlab2']),
+  }, args => bridge.command('precraft', args));
+  register('dst_craft', 'Craft one supported recipe or place a buffered structure. Optional x,z select the placement. Set temporary only when placing a field science machine that Wilson may later dismantle. Requires observed output.', {
+    recipe: z.enum(recipes), x: coordinate.optional(), z: coordinate.optional(), temporary: z.literal(true).optional(),
   }, args => {
     if ((args.x === undefined) !== (args.z === undefined)) throw new Error('Structure placement needs both x and z, or neither.');
+    if (args.temporary && args.recipe !== 'researchlab') throw new Error('Only a field science machine can be marked temporary.');
     return bridge.command('craft', args);
   });
   register('dst_equip', 'Equip one observed inventory item through its native equipment action. Completes only when the equipment replica changes.', {

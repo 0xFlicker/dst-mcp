@@ -6,7 +6,7 @@ On November 14, 2026, the gameplay flow passed on both macOS and Windows: Wilson
 
 The early-survival goal passed in a separate authorized Windows world: axe, pickaxe, shovel, log suit, gold/stone mining, logging, a science machine, an equipped backpack, night survival, and an armored axe kill of an ordinary spider. Retreat failures led to further fixes and normal butterfly healing from 7 to 119 health. Wilson is now saved alive on day 8 with 119 health, 80 hunger, 84 sanity, backpack equipped, and restored armor/tools. The server saved and exited cleanly; DST and the bridge are stopped. The historical ghost world remains preserved. See [early survival evidence](validation.early-survival.windows.json) and the [handoff](docs/HANDOFF.md); mocked tests remain separate from live evidence.
 
-The November 15 Mac iteration adds automatic startup, continuous survival between milestones, opportunistic gathering, and purposeful combat. Startup reached its first action in 215 ms after controls became ready. Resumed survival reached day 6 at full health; a later natural tallbird trial on world day 7 ended in a preserved ghost after a dodge failure. A separate fresh Mac world remains saved alive on day 2. Day-8 Mac survival and advanced equipment progression remain unverified. See [continuous-play evidence](validation.continuous-play.mac.json).
+The November 15 Mac iteration adds automatic startup, continuous survival between milestones, opportunistic gathering, and purposeful combat. Startup reached its first action in 215 ms after controls became ready. Resumed survival reached day 6 at full health; a later natural tallbird trial on world day 7 ended in a preserved ghost after a dodge failure. The later mapping run reached day nine with the same saved Wilson across client restarts, as recorded below. See [continuous-play evidence](validation.continuous-play.mac.json).
 
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
 
@@ -82,13 +82,14 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | Tool | Purpose |
 | --- | --- |
 | `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, active command |
-| `dst_map` | Session-local witnessed routes, revealed terrain/roads, remembered resources and landmarks |
+| `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
 | `dst_join` | Join `127.0.0.1:10999` from the authenticated main menu |
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |
 | `dst_harvest` | Collect one observed natural resource or loose item within 35 units |
 | `dst_work` | Hold native chop, mine, dig, or hammer control on a visible target; verify depletion/drops |
 | `dst_craft` | Craft observed supported recipes, including alchemy engine, hammer, football helmet and hambat |
+| `dst_precraft` | Pay for a science machine or alchemy engine and hold it in the builder for later placement |
 | `dst_equip` / `dst_unequip` / `dst_eat` | Equip, stow, or eat observed items and verify the resulting change |
 | `dst_attack` | Fight a visible supported mob using native attacks and local kiting |
 | `dst_toss_torch` | Use Wilson's active Torch Toss skill to establish observed stationary light |
@@ -107,10 +108,55 @@ The Mac iteration adds nearby shopping-list pickups, proactive food reserves,
 native held work, and productive nights under observed stationary light.
 Observations include active skills, rendered light coverage, food freshness and
 estimated hunger value, visible mob state, and revealed road/terrain samples.
-The map tool retains only witnessed session knowledge; old sightings must be
-reacquired before acting. Recipe dependencies drive advanced crafting and normal
+The map tool retains witnessed knowledge for the same save and shard across
+client and bridge restarts. Old sightings must be reacquired before acting.
+Recipe dependencies drive advanced crafting and normal
 hammering supplies pigskin. See the handoff for the separate unit-test and live
 acceptance state.
+
+Adapter 0.6.0 distinguishes actual fog boundaries from revealed ground. Search
+choices consider current resource needs, public terrain labels, roads, and
+bounded prior searches; they retain a destination through temporary detours.
+Terrain labels are hints rather than hidden world-generation topology. Map
+memory is bounded and stored locally in ignored `.local/bridge/navigation.json`;
+it carries no authority to act on an old entity ID.
+
+Adapter 0.6.1 adds land-only approach checks for observed resources, including
+coastal gaps and walkable shoreline fringe. A sighting across water remains a
+map hint; it does not authorize a direct harvest attempt.
+
+Adapter 0.6.3 exposes Wilson's active nitre-to-gold skill recipe through ordinary
+crafting: three nitre produce one gold nugget with no science machine. Direct
+gold pickups/mining retain priority. This path produced a verified gold nugget,
+followed by a science machine, backpack, shovel and log suit in the Mac run.
+On 0.6.4, the same Mac Wilson reached day 8 at 150 health with Lag Compensation
+off. He gathered near the pig guards without returning to their guarded site
+and avoided a passive frog. His return route to the science machine was blocked.
+The spear, alchemy engine, helmet and hambat remain pending.
+[Mapping evidence](validation.mapping.mac.json)
+
+Adapter 0.6.5 compares a safe route to a known station with the cost of building
+a field science machine. It searches paths Wilson has walked and corridors the
+client has checked on revealed land, then scouts toward the station if needed.
+Automatic play can pack an explicitly temporary machine before a long trip.
+Use `dst_precraft` to buffer a station and `dst_craft` to place it.
+Pass `temporary: true` when placing a field science machine and
+`pack_station: true` to `dst_work` on its current observed ID to dismantle it.
+On the Mac, the saved day-eight Wilson chose to scout back to his old machine.
+He completed his first 12-unit leg and survived to day nine with 147 health,
+37 hunger and 89 sanity. The machine remained out of reach when the server
+saved and stopped. The spear, alchemy engine, helmet and hambat are still open.
+
+Adapter 0.6.6 recognizes the transformed werepig on the client, briefly
+remembers mobile hazards during station scouting and can interrupt travel to
+collect nearby loose meat. On 0.6.5 Wilson passed reachable meat within 0.85
+units without picking it up. A separate fresh opening reached day five at 150 health across two gameplay
+legs. Wilson built a science machine, backpack, shovel and log suit on day two,
+returned for a spear and placed an alchemy engine on day three, and crafted a
+hammer on day four. He reacquired the recorded pig house and demolished it on
+day six. The house dropped two pigskin. Its resident killed Wilson before he
+could collect them. The original challenge ended without a helmet or hambat.
+The terminal save is archived for a native rollback retry. [Handoff](docs/HANDOFF.md)
 
 With the isolated server ready and the authenticated client at its main menu,
 arm play before spawning:

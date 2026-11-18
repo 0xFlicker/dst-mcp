@@ -17,6 +17,7 @@ DST_MCP_Combat = function(api)
         spider_warrior = {hits = 6, dodge = 4.5, punish = 0.7, strike = 25/30, lunge_strike = 19/30,
             period = 4, swing_budget = 0.65, safe_range = 3.8},
     }
+    local avoidance_species = {frog = true, pigguard = true}
     local default_profile = {hits = 1, dodge = 3.5, punish = 0.8}
     local function distance(x, z, xx, zz) return math.sqrt((x - xx)^2 + (z - zz)^2) end
     local function cue(entity)
@@ -96,9 +97,11 @@ DST_MCP_Combat = function(api)
             opponents = {}, attempts = 0, observed_swings = 0, dodges = 0, dodge_resumes = 0,
             health_before = player.replica.health:GetCurrent(), health = player.replica.health:GetCurrent(),
             started_at = api.now(), deadline = job and job.deadline or api.now() + 120,
-            origin_x = x, origin_z = z, cycle_swings = 0, opening = true}
+            origin_x = x, origin_z = z, cycle_swings = 0, opening = true, avoidance_prefabs = {}}
         self.encounter = e
-        e.disengaging = not api.supported(target.prefab)
+        e.avoidance = avoidance_species[target.prefab] == true
+        if e.avoidance then e.avoidance_prefabs[target.prefab] = true end
+        e.disengaging = e.avoidance or not api.supported(target.prefab)
         local first=remember(e, target)
         if target.prefab=="tallbird" then
             e.anchor_x,e.anchor_z,e.anchor_source=first.x,first.z,"observed_encounter_start"
@@ -151,7 +154,9 @@ DST_MCP_Combat = function(api)
     function self:snapshot()
         local e, encounter = self.encounter, nil
         if e then
-            local opponents = {}
+            local opponents, avoided = {}, {}
+            for prefab in pairs(e.avoidance_prefabs) do avoided[#avoided + 1] = prefab end
+            table.sort(avoided)
             for _, record in pairs(e.opponents) do
                 opponents[#opponents + 1] = {target_id = tostring(record.id), prefab = record.prefab, dead = record.dead == true,
                     x = record.x, z = record.z, last_seen = record.last_seen, animation = record.animation, frame = record.frame}
@@ -161,7 +166,8 @@ DST_MCP_Combat = function(api)
                 dodges = e.dodges, dodge_resumes = e.dodge_resumes, opponents = opponents,
                 distance = e.distance, animation = e.animation, frame = e.frame, started_at = e.started_at,
                 health_before = e.health_before, health = e.health, disengaging = e.disengaging == true,
-                last_error = e.last_error, anchor_x=e.anchor_x, anchor_z=e.anchor_z, anchor_source=e.anchor_source, trace = self.trace}
+                last_error = e.last_error, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
+                anchor_x=e.anchor_x, anchor_z=e.anchor_z, anchor_source=e.anchor_source, trace = self.trace}
             encounter.registered_axe_uses=e.registered_axe_uses or 0
             encounter.axe_receipts_trusted=e.receipt_uncertain~=true
         end
@@ -355,6 +361,86 @@ DST_MCP_Combat = function(api)
         if released then self.owner_id, self.orphaned, self.release_requested = nil,false,nil end
         api.sync()
     end
+    local function escape_avoidance(e, mobs)
+        local player, t = G.ThePlayer, api.now()
+        local px, _, pz = player.Transform:GetWorldPosition()
+        if not e.escape_dx then
+            local x, z, count = 0, 0, 0
+            for _, record in pairs(e.opponents) do
+                if avoidance_species[record.prefab] and not record.dead then x, z, count = x + record.x, z + record.z, count + 1 end
+            end
+            local dx, dz = px - x / math.max(1, count), pz - z / math.max(1, count)
+            local length = math.sqrt(dx * dx + dz * dz)
+            if length < 0.01 then dx, dz, length = 1, 0, 1 end
+            e.escape_dx, e.escape_dz = dx / length, dz / length
+            e.dodge_x, e.dodge_z, e.move_retry = nil, nil, 0
+            api.stop()
+            event("avoidance_escape", {reason = "Run outward until observed deaggro and clearance"})
+        end
+        e.disengaging = true
+        local clear, nearest = true, nil
+        for _, record in pairs(e.opponents) do
+            if not record.dead then
+                local range = distance(px, pz, record.x, record.z)
+                nearest = nearest and math.min(nearest, range) or range
+                local cleared = record.visible and record.targeting == false and not record.attacking and range >= 12
+                    or not record.visible and range >= 35
+                if not cleared then clear = false end
+            end
+        end
+        e.distance = nearest
+        if clear then
+            if not e.clear_since then e.clear_since = t; phase(e, "clearance", "observed deaggro or distant last sighting") end
+            if t - e.clear_since >= 2 then complete(e); return end
+        else
+            e.clear_since = nil
+            phase(e, "disengage", "avoidance_escape")
+        end
+        local health = player.replica.health:GetCurrent()
+        if health < e.health then event("damage", {health_before=e.health, health=health, phase=e.phase}) end
+        e.health = health
+        if t >= (e.light_retry or 0) then dispatch(e, api.light); e.light_retry = t + 0.5 end
+        if player.components.playercontroller:IsBusy() or player:HasTag("busy") then return end
+        if e.dodge_x then
+            local ahead = (e.dodge_x - px) * e.escape_dx + (e.dodge_z - pz) * e.escape_dz
+            if distance(px, pz, e.dodge_x, e.dodge_z) < 0.8 or ahead < -0.1
+                or not api.clearance(mobs, px, pz, e.dodge_x, e.dodge_z) then e.dodge_x, e.dodge_z = nil, nil
+            elseif distance(px, pz, e.progress_x, e.progress_z) > 0.25 then
+                e.progress_x, e.progress_z, e.progress_at = px, pz, t
+            elseif t - e.progress_at > 1.2 then
+                e.dodge_x, e.dodge_z = nil, nil
+                event("route_replan", {reason = "Avoidance escape stopped making progress"})
+            end
+        end
+        if not e.dodge_x then
+            if t < (e.escape_route_retry or 0) then return end
+            local best, lights = nil, api.lights()
+            for _, radius in ipairs({8, 12}) do
+                for _, turn in ipairs({0, 1, -1, 2, -2, 3, -3, 4, -4}) do
+                    local angle = turn * math.pi / 8
+                    local dx = e.escape_dx * math.cos(angle) - e.escape_dz * math.sin(angle)
+                    local dz = e.escape_dx * math.sin(angle) + e.escape_dz * math.cos(angle)
+                    local x, z = px + dx * radius, pz + dz * radius
+                    if api.ground(px, pz, x, z, lights, true) then
+                        local safe, gap, ending = api.clearance(mobs, px, pz, x, z)
+                        local score = math.cos(angle) * radius * 2 + math.min(20, ending) + math.min(8, gap)
+                        if safe and (not best or score > best.score) then best = {x=x, z=z, score=score} end
+                    end
+                end
+            end
+            if not best then
+                e.last_error = "No revealed safe outward escape route; retain avoidance and retry"
+                e.escape_route_retry = t + 0.3
+                return
+            end
+            e.dodge_x, e.dodge_z, e.progress_x, e.progress_z, e.progress_at = best.x, best.z, px, pz, t
+            e.dodges, e.move_retry = e.dodges + 1, 0
+            event("avoidance_route", {x=best.x, z=best.z})
+        end
+        if not player:HasTag("moving") then
+            if move(e, e.dodge_x, e.dodge_z, true) then e.dodge_resumes = e.dodge_resumes + 1 end
+        elseif e.move_x ~= e.dodge_x or e.move_z ~= e.dodge_z then move(e, e.dodge_x, e.dodge_z, true) end
+    end
     function self:update()
         if not self.owner_id and not self.encounter then return end
         if api.lifecycle() ~= "in_game" then self:cancel("Player left the active world", "failed"); return end
@@ -399,14 +485,19 @@ DST_MCP_Combat = function(api)
             end
             if threat(mob,player) then
                 remember(e,mob)
+                if avoidance_species[mob.prefab] then
+                    e.avoidance, e.disengaging, e.avoidance_prefabs[mob.prefab] = true, true, true
+                end
                 if not api.supported(mob.prefab) then e.disengaging=true end
             end
         end
         local nearest, nearest_distance, nearest_spider, spider_distance
         for id,record in pairs(e.opponents) do
             local mob=G.Ents[id]
+            record.visible = false
             if mob and mob:IsValid() and api.visible(mob) then
                 remember(e,mob)
+                record.visible, record.targeting = true, targeting(mob, player)
                 local name,frame=cue(mob)
                 if name ~= record.animation then
                     event("animation",{target_id=tostring(id),animation=name,frame=frame,distance=distance(px,pz,record.x,record.z)})
@@ -452,6 +543,7 @@ DST_MCP_Combat = function(api)
                 if record.prefab=="beefalo" then beefalo_count=beefalo_count+1 end
             end
         end
+        if e.avoidance then escape_avoidance(e, mobs); return end
         if beefalo_count>1 then
             if not e.herd_seen then event("herd_disengage",{beefalo=beefalo_count}) end
             e.herd_seen,e.disengaging=true,true
@@ -660,9 +752,30 @@ DST_MCP_Combat = function(api)
             else phase(e,"bait","wait for pursuit and commitment") end
         end
         if incoming then dodge(e,mobs,target,false); return end
-        if not api.weapon() then
-            if not dispatch(e,api.equip_weapon) then e.disengaging=true end
+        local weapon, equipped = api.weapon(e.job == nil)
+        if not weapon then
+            e.last_error, e.disengaging = "No usable owned combat weapon remains", true
             return
+        end
+        if not equipped then
+            if e.weapon_target ~= weapon.GUID then
+                e.weapon_target, e.weapon_attempts, e.weapon_retry = weapon.GUID, 0, t
+            end
+            if t >= e.weapon_retry then
+                e.weapon_retry = t + 0.5
+                if e.weapon_attempts >= 4 then
+                    e.last_error, e.disengaging = "Native weapon equip was not confirmed; disengaging", true
+                else
+                    e.weapon_attempts = e.weapon_attempts + 1
+                    if dispatch(e, api.equip_weapon, weapon) then
+                        event("weapon_equip_requested", {prefab=weapon.prefab, item_id=tostring(weapon.GUID)})
+                    end
+                end
+            end
+            return
+        elseif e.weapon_target then
+            e.weapon_target = nil
+            event("weapon_ready", {prefab=weapon.prefab, item_id=tostring(weapon.GUID)})
         end
         -- A normal spider's own cooldown cannot forbid a hit that stunlocks it.
         -- Other close, actual strike commitments still preempt above; hypothetical

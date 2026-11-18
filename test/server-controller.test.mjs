@@ -261,22 +261,45 @@ test('native operation state works under DST strict undeclared global checks', (
   `);
 });
 
-test('native rollback refuses missing snapshot and selects exact identity before reset', () => {
+test('native rollback resolves the selected identity to the correct native count and reports the loaded checkpoint', () => {
   const operation = operationLua({ id: 'rollback', op: 'rollback', world_id: 'world', snapshot_id: 8 });
+  const status = operationLua({ id: 'inspect', op: 'status' });
   runLua(`
-    json = {decode=function() return {id="rollback",op="rollback",world_id="world",snapshot_id=8} end, encode_compliant=function(v) LAST=v; return "{}" end}
+    local request = {id="rollback",op="rollback",world_id="world",snapshot_id=8}
+    json = {decode=function() return request end, encode_compliant=function(v) LAST=v; return "{}" end}
     print=function() end
-    TheWorld={PushEvent=function() end, DoTaskInTime=function(_,delay,cb) RESET=cb end}
+    local recent = true
+    GetTime = function() return 100 end
+    TheWorld={ismastershard=true,state={cycles=5,phase="day",season="autumn"},PushEvent=function() end,
+      net={components={autosaver={GetLastSaveTime=function() return recent and 99 or 70 end}}}}
+    local saves = {{snapshot_id=15},{snapshot_id=12},{snapshot_id=8}}
     TheNet={GetSessionIdentifier=function() return "world" end, IsOnlineMode=function() return true end,
-      ListSnapshots=function() return {{snapshot_id=8,world_file="save/world"}} end,
-      TruncateSnapshots=function(_,world,id) assert(world=="world" and id==8); TRUNCATED=true end}
-    c_reset=function() assert(TRUNCATED); DID_RESET=true end
+      ListSnapshots=function() return saves end}
+    local calls = 0
+    WorldRollbackFromSim=function(count)
+      calls = calls + 1
+      local chosen = count == 0 and 1 or (recent and count + 1 or count)
+      assert(saves[chosen].snapshot_id == 8)
+    end
     ${operation}
-    assert(LAST.ok and LAST.result.state=="restarting" and not DID_RESET)
-    RESET(); assert(DID_RESET)
-    _DST_MCP_OPS=nil; TheNet.ListSnapshots=function() return {} end
+    assert(LAST.ok and LAST.result.rollback_count==2 and calls==1)
+    _DST_MCP_OPS=nil; recent=false
     ${operation}
-    assert(not LAST.ok and string.find(LAST.error,"no longer exists"))
+    assert(LAST.ok and LAST.result.rollback_count==3 and calls==2)
+    _DST_MCP_OPS=nil; saves={{snapshot_id=8}}
+    ${operation}
+    assert(LAST.ok and LAST.result.rollback_count==0 and calls==3)
+    _DST_MCP_OPS=nil; saves={}
+    ${operation}
+    assert(not LAST.ok and string.find(LAST.error,"no longer exists") and calls==3)
+    saves={{snapshot_id=8}}
+    EQUIPSLOTS={HANDS="hands"}
+    AllPlayers={{prefab="wilson",HasTag=function() return false end,components={health={currenthealth=150},
+      inventory={itemslots={[1]={},[4]={}},GetEquippedItem=function(_,slot) assert(slot=="hands"); return {prefab="hammer"} end}}}}
+    request={id="inspect",op="status"}
+    ${status}
+    assert(LAST.ok and LAST.result.current_snapshot_id==8 and LAST.result.health==150 and not LAST.result.ghost)
+    assert(LAST.result.hands=="hammer" and LAST.result.main_slots_used==2)
   `);
 });
 
@@ -334,37 +357,106 @@ test('independent evaluator credits fixture deaths only to the trial survivor', 
   `);
 });
 
-test('progression verification requires new session, same survivor, selected clock', () => {
-  const before = { session: 'old', observation: { player: { prefab: 'wilson' } } };
-  const restored = { connected: true, session: 'new', lifecycle: 'in_game', observation: { player: { prefab: 'wilson' }, world: { day: 3, phase: 'day' } } };
-  assert.equal(verifyProgressionRestoration(before, restored, { day: 3, phase: 'day' }).session, 'new');
-  assert.throws(() => verifyProgressionRestoration(before, { ...restored, session: 'old' }, { day: 3, phase: 'day' }), /new connected/);
-  assert.throws(() => verifyProgressionRestoration(before, { ...restored, lifecycle: 'character_select' }, { day: 3, phase: 'day' }), /fresh character/);
-  assert.throws(() => verifyProgressionRestoration(before, restored, { day: 2, phase: 'day' }), /clock differs/);
+const rollbackCheckpoint = { snapshot_id: 4, day: 3, phase: 'day' };
+function loadedClient(session = 'new') {
+  return { connected: true, session, lifecycle: 'in_game', observation: {
+    player: { prefab: 'wilson', controls_enabled: true, health: { current: 150 } },
+    world: { id: 'world', day: 3, phase: 'day' },
+    inventory: { main_free_slots: 14, items: [{ prefab: 'hammer', location: 'inventory', count: 1 }], equipped: [], counts: { hammer: 1 } },
+  } };
+}
+const nativeSurvivor = { world_id: 'world', current_snapshot_id: 4, day: 3, phase: 'day',
+  players: 1, prefab: 'wilson', ghost: false, health: 150, main_slots_used: 1 };
+
+test('progression verification requires a living matching survivor, chosen snapshot and fully loaded inventory', () => {
+  const restored = loadedClient();
+  const verify = (state = restored, native = nativeSurvivor, checkpoint = rollbackCheckpoint) =>
+    verifyProgressionRestoration(loadedClient('old'), state, checkpoint, native);
+  assert.equal(verify().inventory.counts.hammer, 1);
+  assert.throws(() => verify(loadedClient('old')), /new connected/);
+  assert.throws(() => verify({ ...restored, lifecycle: 'character_select' }), /fresh character/);
+  assert.throws(() => verify(restored, nativeSurvivor, { ...rollbackCheckpoint, day: 2 }), /clock differs/);
+  assert.throws(() => verify(restored, { ...nativeSurvivor, current_snapshot_id: 5 }), /snapshot 5 differs from selected snapshot 4/);
+  assert.throws(() => verify(restored, { ...nativeSurvivor, prefab: 'woodie' }), /survivor/);
+  assert.throws(() => verify(restored, { ...nativeSurvivor, world_id: 'other' }), /world identities/);
+  assert.equal(verify(restored, { ...nativeSurvivor, players: 0 }), null);
+  assert.equal(verify(restored, { ...nativeSurvivor, hands: 'axe' }), null);
+  assert.equal(verify(restored, { ...nativeSurvivor, main_slots_used: 2 }), null);
+  delete restored.observation.inventory.main_free_slots;
+  assert.equal(verify(restored), null);
+});
+
+test('a joining HP-zero frame followed by a fully observed ghost cannot verify living restoration', () => {
+  const restored = loadedClient(), before = loadedClient('old');
+  restored.observation.player.health.current = 0;
+  restored.observation.player.controls_enabled = false;
+  assert.equal(verifyProgressionRestoration(before, restored, rollbackCheckpoint, nativeSurvivor), null);
+  restored.observation.player.controls_enabled = true;
+  restored.observation.player.health.current = 50;
+  restored.lifecycle = 'ghost';
+  assert.throws(() => verifyProgressionRestoration(before, restored, rollbackCheckpoint, { ...nativeSurvivor, ghost: true }), /restored a ghost/);
 });
 
 test('progression rollback retains before/after evidence and returns only verified restoration', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dst-rollback-'));
   try {
-    const order = [], checkpoint = { snapshot_id: 4, day: 3, phase: 'day' };
+    const order = [], checkpoint = rollbackCheckpoint;
     const server = { storageRoot: root, async request(request) {
       order.push(request.op);
       if (request.op === 'snapshots') return { world_id: 'world', snapshots: [checkpoint] };
       if (request.op === 'rollback') { assert.ok(await readFile(join(root, 'rollback-evidence', 'rollback', 'before.json'))); return { state: 'restarting' }; }
-      if (request.op === 'status') return { world_id: 'world', day: 3, phase: 'day' };
+      if (request.op === 'status') return nativeSurvivor;
       throw new Error('Unexpected request');
     } };
     let reads = 0;
     const client = { async callTool({ name }) {
       assert.equal(name, 'dst_observe'); reads += 1;
-      return { structuredContent: { connected: true, session: reads === 1 ? 'old' : 'new', lifecycle: 'in_game', observation: { player: { prefab: 'wilson' }, world: { day: reads === 1 ? 8 : 3, phase: 'day' } } } };
+      const observed = loadedClient(reads === 1 ? 'old' : 'new');
+      if (reads === 1) observed.observation.world.day = 8;
+      if (reads === 2) {
+        observed.observation.player.health.current = 0;
+        observed.observation.player.controls_enabled = false;
+      }
+      if (reads === 3) observed.observation.inventory.items = [];
+      return { structuredContent: observed };
     } };
     const request = { id: 'rollback', op: 'rollback', world_id: 'world', snapshot_id: 4 };
     const pending = progressionOperation(server, request, { client });
     assert.equal(progressionOperation(server, request, { client }), pending);
     const value = await pending;
     assert.equal(value.result.state, 'restored');
-    assert.deepEqual(order, ['snapshots', 'rollback', 'status']);
-    assert.equal(JSON.parse(await readFile(join(root, 'rollback-evidence', 'rollback', 'restored.json'), 'utf8')).verified.session, 'new');
+    assert.deepEqual(order, ['snapshots', 'rollback', 'status', 'status']);
+    assert.equal(reads, 4);
+    const verified = JSON.parse(await readFile(join(root, 'rollback-evidence', 'rollback', 'restored.json'), 'utf8')).verified;
+    assert.equal(verified.session, 'new');
+    assert.equal(verified.native.current_snapshot_id, 4);
+    assert.equal(verified.inventory.counts.hammer, 1);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('progression reconnect records a confirmed ghost even while the join action is pending', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-ghost-rollback-'));
+  try {
+    const server = { storageRoot: root, async request({ op }) {
+      if (op === 'snapshots') return { world_id: 'world', snapshots: [rollbackCheckpoint] };
+      if (op === 'rollback') return { state: 'restarting' };
+      if (op === 'status') return { ...nativeSurvivor, ghost: true };
+      throw new Error(`Unexpected operation ${op}`);
+    } };
+    const ghost = loadedClient();
+    ghost.lifecycle = 'ghost';
+    ghost.observation.player.health.current = 50;
+    const observations = [loadedClient('old'), { connected: true, lifecycle: 'frontend' }, ghost];
+    const client = { async callTool({ name }) {
+      if (name === 'dst_join') return { structuredContent: { id: 'join' } };
+      assert.equal(name, 'dst_observe');
+      return { structuredContent: observations.shift() };
+    } };
+    const request = { id: 'retry', op: 'rollback', world_id: 'world', snapshot_id: 4 };
+    await assert.rejects(progressionOperation(server, request, { client }), /restored a ghost/);
+    const archive = join(root, 'rollback-evidence', 'retry');
+    const failed = JSON.parse(await readFile(join(archive, 'failure.json'), 'utf8'));
+    assert.match(failed.error, /living survivor/);
+    await assert.rejects(readFile(join(archive, 'restored.json')), { code: 'ENOENT' });
   } finally { await rm(root, { recursive: true, force: true }); }
 });

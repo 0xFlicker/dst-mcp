@@ -3,6 +3,59 @@ import assert from 'node:assert/strict';
 import { GameBridge } from '../src/bridge.mjs';
 
 const packet = (session, seq, lifecycle = 'in_game', results = []) => ({ session, seq, lifecycle, observation: {}, results });
+
+const mappedPacket = (session, seq, x, world = 'save', local_control) => ({
+  ...packet(session, seq), observation: {
+    lifecycle: 'in_game', player: { x, z: 0 }, world: { id: world, shard: 'surface', day: 1 },
+    terrain: { x, z: 0, tile: 4 }, map_samples: [{ x, z: 0, tile: 4, passable: true }],
+    ...(local_control ? { local_control } : {}),
+  },
+});
+
+test('every fresh packet captures witnessed map memory during native combat and orphaned ownership', () => {
+  const b = new GameBridge();
+  let captures = 0, planning = 0;
+  const capture = b.tasks.captureObservation.bind(b.tasks);
+  b.tasks.captureObservation = () => { captures++; capture(); };
+  b.tasks.update = () => { planning++; };
+  b.exchange(mappedPacket('first', 1, 0));
+  const attack = b.command('attack', { target_id: '12' });
+  b.exchange(mappedPacket('first', 2, 4, 'save', {
+    owner_id: attack.owner_id, encounter: { active: true, phase: 'counter' },
+  }));
+  assert.equal(b.tasks.navigation.nodes.length, 2);
+  assert.equal(planning, 1, 'Map capture must not resume the suspended planner.');
+  b.exchange(mappedPacket('first', 2, 100));
+  b.exchange(mappedPacket('first', 1, 100));
+  assert.equal(captures, 2, 'Duplicate and stale sequences cannot capture observations.');
+  b.exchange(mappedPacket('second', 1, 8, 'save', {
+    owner_id: 'old-owner', orphaned: true, encounter: { active: true, phase: 'dodge' },
+  }));
+  assert.equal(captures, 3);
+  assert.equal(b.tasks.navigation.nodes.length, 3);
+  assert.equal(b.tasks.navigation.edges.length, 1, 'A reconnect does not invent a walked edge.');
+  assert.equal(planning, 1, 'Orphaned native combat stays in charge.');
+  assert.equal(b.control().intent, 'release');
+  assert.throws(() => b.exchange(mappedPacket('first', 3, 100)), /Stale/);
+  assert.equal(captures, 3, 'Retired transports cannot mutate map memory.');
+});
+
+test('same-save reconnect retains spatial memory while a different save has an isolated map', () => {
+  const b = new GameBridge();
+  b.exchange(mappedPacket('first', 1, 0));
+  b.exchange(mappedPacket('first', 2, 4));
+  const action = b.command('move_to', { x: 6, z: 0 });
+  b.exchange(mappedPacket('second', 1, 8));
+  assert.equal(b.action(action.id).status, 'failed', 'Spatial persistence does not restore action authority.');
+  assert.equal(b.tasks.navigation.nodes.length, 3);
+  b.exchange(mappedPacket('second', 2, 80, 'other-save'));
+  assert.equal(b.tasks.navigation.nodes.length, 1);
+  assert.equal(b.tasks.navigation.nodes[0].x, 80);
+  b.exchange(mappedPacket('third', 1, 12));
+  assert.equal(b.tasks.navigation.nodes.length, 4);
+  assert.equal(b.tasks.navigation.edges.length, 1);
+});
+
 test('a command is not successful until the mod confirms its outcome', () => {
   const b = new GameBridge();
   b.exchange(packet('a', 1));

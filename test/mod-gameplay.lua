@@ -54,6 +54,12 @@ player.replica.health = {GetCurrent = function() return health end, GetPercent =
 player.replica.combat = {CanTarget = function() return can_target end,
     GetAttackRangeWithWeapon = function() return 3 end, MinAttackPeriod = function() return 0.4 end,
     InCooldown = function() return false end}
+G.TheWorld = {Map = {
+    IsPassableAtPoint = function() return true end,
+    IsOceanAtPoint = function() return false end,
+}}
+player.CanSeePointOnMiniMap = function() return true end
+player.player_classified = {}
 controller.IsBusy = function() return busy end
 controller.ismastersim = true
 controller.ClearActionHold = function() end
@@ -117,6 +123,10 @@ local builder = {
     MakeRecipeFromMenu = function(_, recipe) built[#built + 1] = recipe.name end,
     MakeRecipeAtPoint = function(_, recipe, point) placed[#placed + 1] = {recipe = recipe.name, point = point} end,
 }
+builder.classified = {bufferedbuilds = {
+    researchlab = {value = function() return buffered.researchlab == true end},
+    researchlab2 = {value = function() return buffered.researchlab2 == true end},
+}}
 player.replica.builder = builder
 
 local function result(packet, id)
@@ -127,7 +137,8 @@ end
 
 local function pending(id)
     local packet = exchange(nil)
-    assert(not result(packet, id), id .. " completed without independent replica evidence")
+    local completed = result(packet, id)
+    assert(not completed, id .. " completed without independent replica evidence: " .. tostring(completed and completed.error))
     assert(not packet.observation.observation_failed, packet.observation.last_error)
     return packet
 end
@@ -215,8 +226,77 @@ pending("structure-proof")
 assert(#placed == 1)
 pending("structure-proof")
 nearby[#nearby + 1] = entity(2008, "researchlab", 4, 0)
+pending("structure-proof") -- Seeing a building alone does not prove our buffer was spent.
+buffered.researchlab = false
 packet = exchange(nil)
 assert(result(packet, "structure-proof").status == "succeeded")
+
+-- A field station can be carried as a paid recipe before choosing a site.
+-- Only the actual, intentionally temporary placement can then be packed.
+do
+    local can_place, has_ingredients = builder.CanBuildAtPoint, builder.HasIngredients
+    local is_buffered = builder.IsBuildBuffered
+    controller.ismastersim = false
+    builder.CanBuildAtPoint = function() return false end
+    local count_before, placed_before = #built, #placed
+    local buffer_command = {id="precraft-science",verb="precraft",args={recipe="researchlab"}}
+    exchange(buffer_command)
+    pending(buffer_command.id)
+    builder.IsBuildBuffered = function(_, name) return name == "researchlab" or is_buffered(builder,name) end
+    packet = pending(buffer_command.id)
+    assert(not packet.observation.recipes.researchlab.buffered, "Local build preview was counted as a paid recipe")
+    exchange(buffer_command)
+    assert(#built == count_before + 1 and #placed == placed_before)
+    buffered.researchlab = true
+    packet = exchange(nil)
+    assert(result(packet, buffer_command.id).result.buffered and not result(packet, buffer_command.id).result.built)
+    builder.IsBuildBuffered, controller.ismastersim = is_buffered, true
+    builder.HasIngredients = function() return false end
+    exchange({id="existing-buffer",verb="precraft",args={recipe="researchlab"}})
+    assert(result(exchange(nil),"existing-buffer").result.buffered and #built == count_before + 1)
+    exchange({id="precraft-inventory",verb="precraft",args={recipe="torch"}})
+    assert(result(exchange(nil),"precraft-inventory").status == "failed")
+    exchange({id="blocked-placement",verb="craft",args={recipe="researchlab",temporary=true}})
+    assert(result(exchange(nil),"blocked-placement").status == "failed" and buffered.researchlab)
+    builder.CanBuildAtPoint = can_place
+    exchange({id="field-placement",verb="craft",args={recipe="researchlab",x=3,z=0,temporary=true}})
+    pending("field-placement"); pending("field-placement")
+    assert(#placed == placed_before + 1 and #built == count_before + 1, "Placing a buffer spent materials twice")
+    local field = entity(2500,"researchlab",3,0)
+    local hammer = entity(2501,"hammer")
+    local old_gold = entity(2502,"goldnugget",3,1)
+    field.tags.HAMMER_workable, field.right_action = true,"HAMMER"
+    previous_lab.tags.HAMMER_workable, previous_lab.right_action = true,"HAMMER"
+    nearby, buffered.researchlab = {previous_lab,field,old_gold},false
+    packet = exchange(nil)
+    assert(result(packet,"field-placement").result.temporary)
+    assert(packet.observation.structures[2].packable and packet.observation.structures[2].approach.reachable)
+    assert(not packet.observation.structures[1].packable)
+    for _,target in ipairs(packet.observation.targets) do assert(target.prefab ~= "researchlab") end
+    builder.HasIngredients = has_ingredients
+    local saved_hands = equips.hands
+    local before = #dispatched
+    equips.hands = hammer
+    exchange({id="generic-lab-work",verb="work",args={target_id="2500"}})
+    assert(result(exchange(nil),"generic-lab-work").status == "failed")
+    exchange({id="pack-foreign",verb="work",args={target_id="2007",pack_station=true}})
+    assert(result(exchange(nil),"pack-foreign").status == "failed" and #dispatched == before)
+    exchange({id="pack-field",verb="work",args={target_id="2500",pack_station=true}})
+    assert(dispatched[#dispatched].target == field and dispatched[#dispatched].action == G.ACTIONS.HAMMER)
+    field.tags.HAMMER_workable = false
+    local log,rocks = entity(2503,"log",3,1),entity(2504,"rocks",3,1)
+    nearby = {field,log,rocks,old_gold}
+    pending("pack-field")
+    field.valid,nearby = false,{log,rocks,old_gold}
+    equips.hands = nil -- A last-use hammer may break before all drops replicate.
+    pending("pack-field")
+    nearby[#nearby+1] = entity(2505,"goldnugget",3,1)
+    packet = exchange(nil)
+    local packed = result(packet,"pack-field").result
+    assert(packed.packed_station and packed.product == "researchlab" and packed.target_id == "2500")
+    assert(#packed.drops == 3 and packed.depleted and packed.collected == false and packed.x == 3)
+    equips.hands = saved_hands
+end
 
 -- Unsupported attacks fail before any native action is dispatched.
 local pig = entity(2010, "deerclops", 2, 2)
@@ -362,6 +442,27 @@ for _, threat in ipairs(packet.observation.threats) do threats[threat.target_id]
 assert(threats["2021"], "Tallbird was not exposed as a nearby threat")
 assert(threats["2022"], "Enemy currently targeting the survivor was not exposed as a threat")
 assert(not threats["2023"], "Neutral non-attacking creature was treated as hostile")
+
+do
+    local guard = entity(2024, "pigguard", 8, 0)
+    guard.replica.combat = {GetTarget = function() return nil end}
+    nearby = {peaceful_pig, guard}
+    peaceful_pig.tags.werepig, guard.tags.werepig = true, true
+    packet = exchange(nil)
+    assert(#packet.observation.threats == 2 and #packet.observation.mobs == 2)
+    for _, group in ipairs({packet.observation.threats, packet.observation.mobs}) do
+        for _, pig in ipairs(group) do
+            assert(pig.werepig and not pig.targeting_player)
+            assert((pig.prefab == "pigman" and pig.target_id == "2023")
+                or (pig.prefab == "pigguard" and pig.target_id == "2024"))
+        end
+    end
+    assert(packet.observation.targets[1].werepig, "Attackable target lost its transformed form")
+    peaceful_pig.tags.werepig, guard.tags.werepig = false, false
+    packet = exchange(nil)
+    assert(#packet.observation.threats == 0 and not packet.observation.targets[1].werepig)
+    for _, pig in ipairs(packet.observation.mobs) do assert(not pig.werepig) end
+end
 
 -- A visible den is a hunt landmark, not an automatic combat target or hidden
 -- map query. Distant and occluded dens must not appear in observations.
@@ -565,7 +666,7 @@ hunting_target.replica.combat, hunting_target.action = {}, "ATTACK"
 local player_tags = {}
 player.HasTag = function(_, tag) return player_tags[tag] == true end
 local passable, revealed = true, true
-G.TheWorld = {Map = {IsPassableAtPoint = function() return passable end}}
+G.TheWorld.Map = {IsPassableAtPoint = function() return passable end, IsOceanAtPoint = function() return false end}
 player.CanSeePointOnMiniMap = function() return revealed end
 nearby, controller.ismastersim, health = {hunting_target}, false, 7
 before = #dispatched
@@ -834,7 +935,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.5.11" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.6.7" and packet.observation.player.movement_prediction == false)
 
     -- Ignition rejects flammable neighbours, hidden survey and nighttime,
     -- and returns out of the fire's damage zone before declaring success.
@@ -1331,6 +1432,123 @@ do
         "A second engaged beefalo must escape instead of entering herd combat")
     stop("herd")
 
+    -- Frogs are escaped immediately, including an explicit attack request.
+    -- Hold an outward direction through pursuit and observed deaggro clearance;
+    -- an absent nearby replica alone is not evidence that the frog gave up.
+    local frog = enemy(2500, "frog")
+    local frog_chasing = true
+    frog.replica.combat.GetTarget = function() return frog_chasing and player or nil end
+    nearby, px, pz = {frog}, 0, 0
+    player_tags.attack, player_tags.moving = false, false
+    local frog_dispatches = #dispatched
+    exchange({id="frog-evasion", verb="attack", args={target_id="2500"}})
+    packet = pending("frog-evasion")
+    assert(packet.observation.local_control.encounter.reason == "avoidance_escape"
+        and packet.observation.local_control.encounter.phase == "disengage")
+    for _ = 1, 3 do
+        local destination = dispatched[#dispatched].pos
+        assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO and destination.x < px,
+            "Frog pursuit reversed the outward escape direction")
+        px, pz, player_tags.moving = destination.x, destination.z, true
+        frog.x, frog.z = px + 2, pz
+        C.advance(0.6); C.frame()
+        pending("frog-evasion")
+    end
+    frog_chasing = false
+    C.advance(2.1); C.frame()
+    pending("frog-evasion") -- Deaggro without physical clearance is insufficient.
+    frog.x = px + 13
+    C.frame(); C.advance(1.1); C.frame()
+    pending("frog-evasion")
+    C.advance(1.1); C.frame()
+    packet = exchange(nil)
+    local evaded = result(packet, "frog-evasion")
+    assert(evaded.status == "succeeded" and evaded.result.outcome == "disengaged"
+        and evaded.result.reason == "avoidance_escape" and not evaded.result.killed
+        and #evaded.result.confirmed_kills == 0 and evaded.result.avoidance_prefabs[1] == "frog")
+    for i = frog_dispatches + 1, #dispatched do
+        assert(dispatched[i].action ~= G.ACTIONS.ATTACK, "Frog avoidance dispatched an attack")
+    end
+    C.advance(0.3); C.frame()
+    assert(not exchange(nil).observation.local_control.encounter, "Cleared frog was immediately reacquired")
+
+    local lost_frog = enemy(2501, "frog")
+    lost_frog.replica.combat.GetTarget = function() return player end
+    nearby, px, pz, player_tags.moving = {lost_frog}, 0, 0, false
+    exchange({id="unseen-frog-clearance", verb="attack", args={target_id="2501"}})
+    lost_frog.visible, nearby, px = false, {}, -12
+    C.advance(2.1); C.frame()
+    pending("unseen-frog-clearance")
+    px = -34
+    C.frame(); C.advance(1.1); C.frame()
+    pending("unseen-frog-clearance")
+    C.advance(1.1); C.frame()
+    packet = exchange(nil)
+    assert(result(packet, "unseen-frog-clearance").result.reason == "avoidance_escape")
+
+    -- Native defense must return an interrupted resource to Node for replanning,
+    -- rather than immediately walking back to its old target through frogs.
+    local frog_tree = entity(2502, "evergreen", -4, 0)
+    frog_tree.action, frog_tree.tags.CHOP_workable = "CHOP", true
+    nearby, px, pz, player_tags.moving = {frog_tree}, 0, 0, false
+    exchange({id="frog-interrupted-work", verb="work", args={target_id="2502"}})
+    frog.x, frog.z, frog_chasing, nearby = 2, 0, true, {frog_tree, frog}
+    C.advance(0.2); C.frame()
+    local escape_dispatches = #dispatched
+    px, frog_chasing = -12, false
+    C.frame(); C.advance(2.1); C.frame()
+    packet = exchange(nil)
+    local interrupted = result(packet, "frog-interrupted-work")
+    assert(interrupted.status == "cancelled" and interrupted.result.reason == "avoidance_escape"
+        and not interrupted.result.killed)
+    for i = escape_dispatches + 1, #dispatched do
+        assert(dispatched[i].action ~= G.ACTIONS.CHOP, "Frog clearance immediately resumed the old resource route")
+    end
+
+    -- Aggressive set-piece pig guards share avoidance, while ordinary pigmen
+    -- retain their existing combat policy. A frog joining guard pursuit cannot
+    -- change an escape into attack handoffs or reverse the committed direction.
+    local pigguard = enemy(2503, "pigguard")
+    local guard_chasing = true
+    pigguard.replica.combat.GetTarget = function() return guard_chasing and player or nil end
+    nearby, px, pz, player_tags.moving = {frog_tree}, 0, 0, false
+    exchange({id="guard-interrupted-work", verb="work", args={target_id="2502"}})
+    local guard_dispatches = #dispatched
+    nearby = {frog_tree, pigguard}
+    C.advance(0.2); C.frame()
+    packet = pending("guard-interrupted-work")
+    assert(packet.observation.local_control.encounter.prefab == "pigguard"
+        and packet.observation.local_control.encounter.reason == "avoidance_escape")
+    for _ = 1, 2 do
+        local destination = dispatched[#dispatched].pos
+        assert(destination.x < px, "Guard pursuit reversed outward escape")
+        px, pz, player_tags.moving = destination.x, destination.z, true
+        pigguard.x, pigguard.z = px + 2, pz
+        C.advance(0.6); C.frame()
+        pending("guard-interrupted-work")
+    end
+    frog.x, frog.z, frog_chasing, nearby = px + 3, pz, true, {frog_tree, pigguard, frog}
+    C.advance(0.2); C.frame()
+    packet = pending("guard-interrupted-work")
+    assert(packet.observation.local_control.encounter.target_id == "2503"
+        and #packet.observation.local_control.encounter.avoidance_prefabs == 2)
+    guard_chasing, frog_chasing, pigguard.x, frog.x = false, false, px + 14, px + 13
+    C.frame(); C.advance(2.1); C.frame()
+    packet = exchange(nil)
+    local avoided_guard = result(packet, "guard-interrupted-work")
+    assert(avoided_guard.status == "cancelled" and avoided_guard.result.reason == "avoidance_escape"
+        and not avoided_guard.result.killed and avoided_guard.result.avoidance_prefabs[1] == "frog"
+        and avoided_guard.result.avoidance_prefabs[2] == "pigguard")
+    for i = guard_dispatches + 1, #dispatched do
+        assert(dispatched[i].action == G.ACTIONS.WALKTO, "Avoidance encounter attacked or resumed the guarded resource")
+    end
+    local ordinary_pig = enemy(2504, "pigman")
+    nearby, px, pz, player_tags.moving = {ordinary_pig}, 0, 0, false
+    exchange({id="ordinary-pig-policy", verb="attack", args={target_id="2504"}})
+    assert(dispatched[#dispatched].action == G.ACTIONS.ATTACK, "Guard avoidance changed ordinary pigman combat")
+    stop("ordinary-pig-policy")
+    px, pz, player_tags.moving = 0, 0, false
+
     local spider,warrior=enemy(2302,"spider"),enemy(2303,"spider_warrior")
 
     -- Close warrior melee gets a bounded dodge, then several ordinary swings
@@ -1632,6 +1850,46 @@ do
     assert(dispatched[#dispatched].action==G.ACTIONS.DIG,"Restored shovel did not resume original work")
     stop("defended-dig"); equips.hands,items[90],items[91]=axe,nil,shovel
 
+    -- Live pig-house reproduction: work completes, a resident targets Wilson,
+    -- and a bridge equip races native defense. Only the native owner may equip.
+    do
+        local hammer, spear = entity(2570,"hammer"), entity(2571,"spear")
+        local house, skin = entity(2572,"pighouse",2,0), entity(2573,"pigskin",2,0)
+        local resident = enemy(2574,"pigman")
+        local empty_bat = entity(2575,"hambat")
+        empty_bat.replica.inventoryitem = {classified={percentused={value=function() return 0 end}}}
+        resident.replica.combat.GetTarget = function() return player end
+        house.action, house.tags.HAMMER_workable, skin.action = "HAMMER", true, "PICKUP"
+        equips.hands, items[90], items[91], overflow[90] = hammer, axe, empty_bat, spear
+        nearby = {house}
+        exchange({id="resident-house", owner_id="pigskin-run", verb="work", args={target_id="2572"}})
+        house.valid, nearby = false, {skin}
+        packet = exchange(nil)
+        assert(result(packet,"resident-house").result.depleted and result(packet,"resident-house").result.collected == false)
+        nearby = {resident,skin}
+        before, before_used = #dispatched, #used
+        C.advance(0.2); C.frame()
+        assert(#used == before_used + 1 and used[#used] == spear,
+            "Native defense kept a work hammer, or preferred a broken weapon or an axe over the owned spear")
+        C.advance(0.2); C.frame()
+        assert(#used == before_used + 1 and #dispatched == before, "Attacked with the hammer or spammed an unconfirmed equip")
+        exchange({id="resident-bridge-equip", owner_id="pigskin-run", verb="equip", args={item_id="2571"}})
+        packet = exchange(nil)
+        assert(result(packet,"resident-bridge-equip").status == "failed"
+            and result(packet,"resident-bridge-equip").error:find("Another command is active",1,true))
+        assert(#used == before_used + 2 and used[#used] == spear and #dispatched == before, "Lost native equip was never retried")
+        overflow[90], items[91], equips.hands = nil, hammer, spear
+        C.advance(0.1); C.frame()
+        packet = exchange(nil)
+        assert(dispatched[#dispatched].action == G.ACTIONS.ATTACK and dispatched[#dispatched].target == resident
+            and packet.observation.inventory.equipped.hands.prefab == "spear"
+            and packet.observation.local_control.encounter.attempts == 1)
+        resident.tags.isdead = true; C.frame(); C.advance(2.1); C.frame()
+        packet = exchange(nil)
+        assert(not packet.observation.local_control.encounter and packet.observation.inventory.equipped.hands.prefab == "spear")
+        stop("resident-handoff"); equips.hands, items[90], items[91], nearby = axe, nil, nil, {}
+    end
+
     -- Sudden darkness retains encounter ownership, respects a finishing native
     -- swing, then equips carried light before attempting a safe escape.
     local escape_torch=entity(2308,"torch")
@@ -1769,9 +2027,58 @@ do
     buffered.researchlab2 = true
     pending("alchemy-engine")
     assert(placed[#placed].recipe == "researchlab2")
-    nearby = {entity(2350,"researchlab2",4,0)}
+    nearby, buffered.researchlab2 = {entity(2350,"researchlab2",4,0)},false
     packet = exchange(nil)
     assert(result(packet,"alchemy-engine").status == "succeeded")
+end
+
+-- Wilson's one supported transmutation is ordinary skill-gated native
+-- crafting. Ingredient consumption alone cannot prove the gold was received.
+do
+    local saved_can_learn, saved_ingredients = builder.CanLearn, builder.HasIngredients
+    local saved_skills = player.components.skilltreeupdater
+    local skill_active = false
+    player.components.skilltreeupdater = {
+        IsActivated = function(_, skill) return skill == "wilson_alchemy_7" and skill_active end,
+    }
+    local nitre, gold = entity(2360, "nitre"), entity(2361, "goldnugget")
+    nitre.count, gold.count, items[37], items[38] = 2, 1, nitre, gold
+    G.AllRecipes.transmute_goldnugget = {name = "transmute_goldnugget", product = "goldnugget",
+        builder_skill = "wilson_alchemy_7", ingredients = {{type = "nitre", amount = 3}}, level = {}}
+    builder.CanLearn = function(self, name)
+        local recipe = G.AllRecipes[name]
+        return recipe.builder_skill and player.components.skilltreeupdater:IsActivated(recipe.builder_skill)
+            or not recipe.builder_skill and saved_can_learn(self, name)
+    end
+    builder.HasIngredients = function(self, recipe)
+        return recipe.name == "transmute_goldnugget" and nitre.count >= 3
+            or recipe.name ~= "transmute_goldnugget" and saved_ingredients(self, recipe)
+    end
+    packet = exchange(nil)
+    assert(packet.observation.recipes.transmute_goldnugget == nil, "Inactive skill recipe became a prototype dependency")
+    local builds_before = #built
+    exchange({id = "inactive-gold-skill", verb = "craft", args = {recipe = "transmute_goldnugget"}})
+    packet = exchange(nil)
+    assert(result(packet, "inactive-gold-skill").status == "failed" and #built == builds_before)
+    skill_active = true
+    packet = exchange(nil)
+    local recipe = packet.observation.recipes.transmute_goldnugget
+    assert(recipe.supported and recipe.product == "goldnugget" and recipe.amount == 1
+        and not recipe.can_build and not recipe.needs_prototyper and recipe.technology.SCIENCE == nil)
+    assert(recipe.ingredients[1].prefab == "nitre" and recipe.ingredients[1].amount == 3)
+    nitre.count = 3
+    exchange({id = "skill-gold-proof", verb = "craft", args = {recipe = "transmute_goldnugget"}})
+    assert(built[#built] == "transmute_goldnugget")
+    pending("skill-gold-proof")
+    nitre.count, items[37] = 0, nil
+    pending("skill-gold-proof")
+    gold.count = 2
+    packet = exchange(nil)
+    local receipt = result(packet, "skill-gold-proof")
+    assert(receipt.status == "succeeded" and receipt.result.product == "goldnugget" and receipt.result.gained == 1)
+    builder.CanLearn, builder.HasIngredients = saved_can_learn, saved_ingredients
+    player.components.skilltreeupdater = saved_skills
+    G.AllRecipes.transmute_goldnugget = nil
 end
 
 -- A hit erases native WALKTO. Resume after busy clears; a blocked route
@@ -1878,6 +2185,250 @@ do
     packet = exchange(nil)
     assert(result(packet,"busy-harvest-not-stalled").status == "cancelled")
     player_tags.moving = false
+end
+
+-- Only revealed public ground may inform exploration. Fog edges retain a
+-- witnessed local approach prefix; known coastlines never masquerade as fog.
+do
+    local saved_map, saved_has_tag = G.TheWorld.Map, G.TheWorld.HasTag
+    local saved_position, saved_revealed = player.Transform.GetWorldPosition, player.CanSeePointOnMiniMap
+    local saved_roads, saved_names, saved_tiles = G.RoadManager, G.GROUND_NAMES, G.INVERTED_WORLD_TILES
+    local px, pz, revealed_radius, coast_radius = 0, 0, 42.1, 100
+    local cave, map_reads, road_reads = false, 0, 0
+    local function radius(x, z) return math.sqrt((x - px)^2 + (z - pz)^2) end
+    local function assert_revealed(x, z)
+        assert(radius(x, z) <= revealed_radius, "Unrevealed map data was read")
+    end
+    nearby, passable, revealed = {}, true, true
+    player.player_classified = {}
+    player.Transform.GetWorldPosition = function() return px, 0, pz end
+    player.CanSeePointOnMiniMap = function(_, x, _, z) return radius(x, z) <= revealed_radius end
+    G.TheWorld.HasTag = function(_, tag) return tag == "cave" and cave end
+    G.TheWorld.Map = {
+        GetTileAtPoint = function(_, x, _, z)
+            assert_revealed(x, z)
+            map_reads = map_reads + 1
+            return 42
+        end,
+        IsPassableAtPoint = function(_, x, _, z)
+            assert_revealed(x, z)
+            return radius(x, z) <= coast_radius
+        end,
+        IsOceanAtPoint = function(_, x, _, z)
+            assert_revealed(x, z)
+            return false
+        end,
+    }
+    G.INVERTED_WORLD_TILES, G.GROUND_NAMES = {[42] = "ROCKY"}, {[42] = "Wrong fallback"}
+    G.RoadManager = {IsOnRoad = function(_, x, _, z)
+        assert_revealed(x, z)
+        road_reads = road_reads + 1
+        return math.abs(z) < 0.01
+    end}
+    C.world_id("test-world-save-a")
+    packet = exchange(nil)
+    local first = packet.observation
+    assert(first.world.id == "test-world-save-a" and first.world.shard == "surface")
+    assert(first.terrain.terrain_type == "ROCKY" and first.terrain.terrain_class == "rocky" and first.terrain.road)
+    assert(#first.exploration_points == 8 and #first.fog_frontiers == 16)
+    assert(#first.map_samples <= 200, "Map survey emitted an unbounded sample set")
+    assert(#first.map_corridors == 4)
+    for _, leg in ipairs(first.map_corridors) do
+        assert(leg.x == 0 and leg.z == 0 and (leg.to_x == 0 or leg.to_z == 0))
+        assert(math.abs(leg.to_x) + math.abs(leg.to_z) == 24)
+    end
+    for _, point in ipairs(first.map_samples) do
+        assert_revealed(point.x, point.z)
+        assert(point.passable and point.tile == 42 and point.terrain_type == "ROCKY" and point.terrain_class == "rocky")
+    end
+    for _, frontier in ipairs(first.fog_frontiers) do
+        assert(math.abs(radius(frontier.x, frontier.z) - 42) < 0.001)
+        assert(math.abs(radius(frontier.approach_x, frontier.approach_z) - 28) < 0.001)
+        assert(radius(frontier.unknown_x, frontier.unknown_z) > revealed_radius)
+        assert(math.abs(frontier.heading_x^2 + frontier.heading_z^2 - 1) < 0.001)
+    end
+
+    -- Only the immediate terrain and eight short movement points are read on
+    -- a cached observation. A movement of four units refreshes the survey.
+    local before_map, before_road, adapter_session = map_reads, road_reads, packet.session
+    packet = exchange(nil)
+    assert(map_reads - before_map == 9 and road_reads - before_road == 9,
+        "Stationary map sampling bypassed the one-second cache")
+    assert(packet.observation.world.id == first.world.id and packet.session == adapter_session)
+    before_map, px = map_reads, 4.5
+    packet = exchange(nil)
+    assert(map_reads - before_map > 100, "Four-unit movement retained a stale map survey")
+    local connector = packet.observation.map_corridors[1]
+    assert(#packet.observation.map_corridors == 5 and connector.x == 4.5 and connector.to_x == 4)
+    px = 4
+    packet = exchange(nil)
+    assert(#packet.observation.map_corridors == 4, "Cached survey reported a stale actor-to-grid connector")
+    before_map = map_reads
+    C.advance(1.1)
+    packet = exchange(nil)
+    assert(map_reads - before_map > 100, "Map survey did not refresh after one second")
+
+    -- A fully revealed rocky neighbourhood has known movement points but no
+    -- local fog boundary. This does not claim the entire biome is exhausted.
+    revealed_radius = 100
+    C.advance(1.1)
+    packet = exchange(nil)
+    assert(#packet.observation.fog_frontiers == 0 and #packet.observation.map_samples == 193)
+    assert(#packet.observation.exploration_points == 8)
+
+    -- Known water/blocked ground stops a ray before distant fog. Blocked
+    -- samples remain explicit so the planner cannot mistake them for routes.
+    revealed_radius, coast_radius = 16.1, 8.1
+    C.advance(1.1)
+    packet = exchange(nil)
+    assert(#packet.observation.fog_frontiers == 0 and #packet.observation.exploration_points == 0)
+    local blocked = 0
+    for _, point in ipairs(packet.observation.map_samples) do if not point.passable then blocked = blocked + 1 end end
+    assert(blocked == 16, "Known coast was omitted from sampled ground")
+
+    -- Native save identity is independent of the adapter transport session;
+    -- public fallback labels and the visible cave tag remain observable.
+    G.INVERTED_WORLD_TILES, G.GROUND_NAMES = {}, {[42] = "SAVANNA"}
+    cave, coast_radius = true, 100
+    C.world_id("test-world-save-b")
+    packet = exchange(nil)
+    assert(packet.observation.world.id == "test-world-save-b" and packet.session == adapter_session)
+    assert(packet.observation.world.shard == "caves")
+    assert(packet.observation.terrain.terrain_type == "SAVANNA" and packet.observation.terrain.terrain_class == "savanna")
+    assert(#packet.observation.fog_frontiers == 16)
+    for _, frontier in ipairs(packet.observation.fog_frontiers) do
+        assert(frontier.approach_x == frontier.x and frontier.approach_z == frontier.z,
+            "Short frontier invented a distant approach prefix")
+    end
+
+    -- An ocean tile can hold the engine's walkable visual shoreline. Preserve
+    -- a landward escape from that footpoint, while refusing a boat/open-water
+    -- gap to a resource that is visible on the opposite bank.
+    px, pz, revealed_radius = 0, 0, 100
+    local close_gap = false
+    G.INVERTED_WORLD_TILES = {[42] = "GRASS", [202] = "OCEAN_COASTAL_SHORE"}
+    G.TheWorld.Map = {
+        GetTileAtPoint = function(_, x, _, z)
+            assert_revealed(x, z)
+            return x >= 0 and x < 4 and 202 or 42
+        end,
+        IsPassableAtPoint = function(_, x, _, z, allow_water, exclude_boats)
+            assert_revealed(x, z)
+            assert(allow_water == false and exclude_boats == true, "Land routes accepted water or boat walkability")
+            return close_gap or x <= 1 or x >= 4, x >= 0 and x <= 1
+        end,
+        IsOceanAtPoint = function(_, x, _, z, allow_boats)
+            assert_revealed(x, z)
+            assert(allow_boats == true)
+            return not close_gap and x > 1 and x < 4
+        end,
+    }
+    local across_grass = entity(2420, "grass", 6, 0)
+    local landward_grass = entity(2421, "grass", -6, 0)
+    local across_tree = entity(2422, "evergreen", 6, 2)
+    across_grass.action, landward_grass.action = "PICK", "PICK"
+    across_tree.action, across_tree.tags.CHOP_workable = "CHOP", true
+    local across_lab = entity(2506, "researchlab", 8, 0)
+    nearby = {across_grass, landward_grass, across_tree, across_lab}
+    packet = exchange(nil)
+    local routes = {}
+    for _, target in ipairs(packet.observation.targets) do routes[target.target_id] = target.approach end
+    assert(packet.observation.terrain.passable and packet.observation.terrain.overhang
+        and packet.observation.terrain.terrain_class == "shore")
+    assert(routes["2420"].reachable == false and routes["2420"].reason == "water" and routes["2420"].x <= 1)
+    assert(routes["2422"].reachable == false and routes["2422"].reason == "water")
+    assert(routes["2421"].reachable and routes["2421"].reason == "clear")
+    assert(not packet.observation.structures[1].approach.reachable)
+    for _, leg in ipairs(packet.observation.map_corridors) do
+        assert(leg.to_x <= 1, "Reported a grid edge across the water gap")
+    end
+    local escaped_landward, sampled_water = false, false
+    for _, point in ipairs(packet.observation.exploration_points) do
+        if point.x < -10 then escaped_landward = true end
+        assert(point.x <= 1, "Short movement candidate crossed the water gap")
+    end
+    for _, point in ipairs(packet.observation.map_samples) do
+        if not point.passable and point.terrain_class == "water" then sampled_water = true end
+    end
+    assert(escaped_landward and sampled_water, "Shoreline origin lost safe escape or known water evidence")
+
+    local dispatches_before = #dispatched
+    exchange({id = "water-gap-harvest", verb = "harvest", args = {target_id = "2420"}})
+    packet = exchange(nil)
+    assert(result(packet, "water-gap-harvest").status == "failed"
+        and result(packet, "water-gap-harvest").error:find("direct land approach is water"))
+    exchange({id = "water-gap-work", verb = "work", args = {target_id = "2422"}})
+    packet = exchange(nil)
+    assert(result(packet, "water-gap-work").status == "failed" and #dispatched == dispatches_before)
+
+    -- A visible resource can lie beyond minimap knowledge. Stop the corridor
+    -- at the first unknown sample, without reading any of its map fields.
+    revealed_radius = 4.1
+    local unseen_grass = entity(2423, "grass", 0, -8)
+    unseen_grass.action = "PICK"
+    nearby = {unseen_grass}
+    packet = exchange(nil)
+    assert(packet.observation.targets[1].approach.reachable == false
+        and packet.observation.targets[1].approach.reason == "unrevealed")
+    exchange({id = "unrevealed-gap-harvest", verb = "harvest", args = {target_id = "2423"}})
+    packet = exchange(nil)
+    assert(result(packet, "unrevealed-gap-harvest").status == "failed" and #dispatched == dispatches_before)
+
+    -- This metadata is fresh rather than a blacklist. The same sighting can
+    -- become directly reachable after the actor moves or the route changes.
+    revealed_radius, close_gap, nearby = 100, true, {across_grass}
+    packet = exchange(nil)
+    assert(packet.observation.targets[1].approach.reachable)
+    exchange({id = "restored-land-harvest", verb = "harvest", args = {target_id = "2420"}})
+    assert(#dispatched == dispatches_before + 1 and dispatched[#dispatched].target == across_grass)
+    exchange({id = "stop-restored-land-harvest", verb = "stop", args = {}})
+    exchange(nil)
+
+    -- Meat-animal lookouts need the same verified approach as gathered
+    -- resources, including their shared threat record. Losing sight never
+    -- turns a prior snapshot into authority to attack a stale native GUID.
+    local prey_bird = entity(2424, "tallbird", -12, 0)
+    local prey_beefalo = entity(2425, "beefalo", -16, 0)
+    for _, prey in ipairs({prey_bird, prey_beefalo}) do
+        prey.action, prey.replica.combat, prey.tags.hostile = "ATTACK", {}, true
+    end
+    nearby = {prey_bird, prey_beefalo}
+    packet = exchange(nil)
+    local prey_snapshot = packet.observation.targets
+    for _, target in ipairs(prey_snapshot) do
+        assert(target.action == "ATTACK" and target.approach.reachable and target.approach.reason == "clear")
+    end
+    for _, threat in ipairs(packet.observation.threats) do assert(threat.approach.reachable) end
+    close_gap, prey_bird.x, nearby = false, 6, {prey_bird}
+    packet = exchange(nil)
+    assert(packet.observation.targets[1].approach.reachable == false
+        and packet.observation.targets[1].approach.reason == "water")
+    assert(prey_snapshot[1].approach.reachable and prey_snapshot[2].approach.reachable,
+        "New prey observation mutated an earlier lookout snapshot")
+    nearby = {}
+    packet = exchange(nil)
+    assert(#packet.observation.targets == 0)
+    local fresh_bird = entity(2426, "tallbird", -12, 0)
+    local fresh_beefalo = entity(2427, "beefalo", -16, 0)
+    for _, prey in ipairs({fresh_bird, fresh_beefalo}) do
+        prey.action, prey.replica.combat = "ATTACK", {}
+    end
+    nearby = {fresh_bird, fresh_beefalo}
+    packet = exchange(nil)
+    assert(#packet.observation.targets == 2)
+    for _, target in ipairs(packet.observation.targets) do
+        assert((target.target_id == "2426" or target.target_id == "2427") and target.approach.reachable)
+    end
+    revealed_radius = 4.1
+    packet = exchange(nil)
+    for _, target in ipairs(packet.observation.targets) do
+        assert(target.approach.reachable == false and target.approach.reason == "unrevealed")
+    end
+    revealed_radius = 100
+    C.world_id("test-world-save-a")
+    G.TheWorld.Map, G.TheWorld.HasTag = saved_map, saved_has_tag
+    player.Transform.GetWorldPosition, player.CanSeePointOnMiniMap = saved_position, saved_revealed
+    G.RoadManager, G.GROUND_NAMES, G.INVERTED_WORLD_TILES = saved_roads, saved_names, saved_tiles
 end
 
 -- Native disconnect can retain a player behind its modal. It must terminate

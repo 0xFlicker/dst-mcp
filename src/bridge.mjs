@@ -3,13 +3,14 @@ import { SurvivalTasks } from './tasks.mjs';
 import { PlaySessions } from './play.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
-const gameplay = new Set(['move_to', 'harvest', 'work', 'craft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite']);
+const gameplay = new Set(['move_to', 'harvest', 'work', 'craft', 'precraft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite']);
 
 export class GameBridge {
-  constructor({ clock = Date.now, trace = () => {}, runtimeBuild = null } = {}) {
+  constructor({ clock = Date.now, trace = () => {}, runtimeBuild = null, navigationStore = new Map() } = {}) {
     this.clock = clock;
     this.trace = trace;
     this.runtimeBuild = runtimeBuild;
+    this.navigationStore = navigationStore;
     this.id = randomUUID();
     this.session = null;
     this.retired = new Set();
@@ -268,6 +269,7 @@ export class GameBridge {
       this.actions.set(stop.id, stop);
       this.active = stop;
     }
+    this.tasks.captureObservation();
     try {
       if (!this.foreignOwner() && !this.localSuspended()) { this.tasks.update(); this.play.update(); }
       else if (this.lifecycle !== 'in_game' || this.observation.observation_failed || this.observation.player?.health?.current === 0) {

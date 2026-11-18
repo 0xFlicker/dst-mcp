@@ -32,6 +32,24 @@ function harness(initial = observed()) {
   return { bridge, exchange, advance: ms => { time += ms; } };
 }
 
+function waitingMaintenance() {
+  const o = observed({ targets: [], world: { day: 1, phase: 'night', time_to_day: 50 } });
+  const torch = { item_id: '10', prefab: 'torch', count: 1, location: 'equipped', equipped: 'hands', percent: 1 };
+  o.inventory = { counts: { torch: 2, carrot: 6, cutgrass: 12, twigs: 12, log: 12, axe: 1, pickaxe: 1 },
+    full: false, free_slots: 8, equipped: { hands: torch }, items: [torch,
+      { item_id: '12', prefab: 'torch', count: 1, location: 'inventory', percent: 1 },
+      { item_id: '11', prefab: 'carrot', count: 6, location: 'inventory', can_eat: true, hunger_value: 12.5 },
+      { item_id: '13', prefab: 'axe', count: 1, location: 'inventory', percent: 1 },
+      { item_id: '14', prefab: 'pickaxe', count: 1, location: 'inventory', percent: 1 }] };
+  const h = harness(o), play = h.bridge.play.start();
+  h.exchange(o);
+  h.bridge.tasks.finish(h.bridge.tasks.active, 'failed', 'No reachable gold is observed.', 'blocked');
+  h.exchange(o);
+  h.exchange(o);
+  assert.equal(h.bridge.tasks.active.plan.status, 'waiting');
+  return { ...h, observation: o, play, maintenance: h.bridge.tasks.active };
+}
+
 test('prearmed startup owns join and Wilson selection, then dispatches without a second MCP call', () => {
   const frontend = { lifecycle: 'frontend' };
   const { bridge: b, exchange } = harness(frontend);
@@ -215,6 +233,111 @@ test('blocked milestone falls back to survival without erasing its failure or re
   exchange(o);
   assert.equal(b.play.status(play.id).child_task, maintenance);
   assert.equal(b.play.status(play.id).milestones[0].attempts, 1);
+});
+
+test('idle night maintenance resumes a blocked milestone when a resource gains a clear approach', () => {
+  const h = waitingMaintenance(), { bridge: b, observation: o, play, maintenance } = h;
+  maintenance.memory.placed_torches = [{ target_id: 'placed-light', x: -3, z: 0 }];
+  const source = { target_id: 'gold', prefab: 'goldnugget', action: 'PICKUP', product: 'goldnugget',
+    x: 4, z: 0, distance: 4, approach: { reachable: false, reason: 'water' } };
+  o.targets = [source];
+  h.exchange(o);
+  assert.equal(b.tasks.active.id, maintenance.id, 'An unusable sighting cannot resume the milestone.');
+  o.targets = [{ ...source, approach: { reachable: true, reason: 'clear' } }];
+  h.exchange(o);
+  const next = b.tasks.active;
+  assert.equal(next.goal.type, 'science_and_backpack');
+  assert.notEqual(next.id, maintenance.id);
+  assert.equal(b.play.status(play.id).milestones[0].attempts, 2);
+  assert.equal(maintenance.status, 'cancelled');
+  assert.match(maintenance.reason, /new observed opportunity/);
+  assert.deepEqual(next.memory.placed_torches, maintenance.memory.placed_torches);
+  assert.equal(b.pendingStop, null);
+  assert.equal(b.play.status(play.id).status, 'running');
+  const response = h.exchange(o);
+  assert.equal(response.command.verb, 'harvest');
+  assert.equal(response.command.args.target_id, 'gold');
+  assert.equal(response.control.owner_id, play.id);
+  assert.equal(o.world.phase, 'night', 'Progression resumes before daylight.');
+});
+
+test('a new mineable night resource resumes worksite lighting and then actual mining', () => {
+  const { bridge: b, exchange, observation: o, play, maintenance } = waitingMaintenance();
+  o.inventory.counts.rocks = 12;
+  o.player.skills = ['wilson_torch_7'];
+  o.targets = [{ target_id: 'gold-rock', prefab: 'rock2', action: 'MINE', products: ['rocks', 'goldnugget'],
+    required_tool: 'pickaxe', x: 1, z: 0, distance: 1, approach: { reachable: true } }];
+  exchange(o);
+  assert.notEqual(b.tasks.active.id, maintenance.id);
+  assert.equal(b.tasks.active.goal.type, 'science_and_backpack');
+  const toss = exchange(o).command;
+  assert.equal(toss.verb, 'toss_torch');
+  assert.deepEqual(b.tasks.active.plan.preparing_workspace, { x: 1, z: 0 });
+  o.inventory.counts.torch = 1;
+  o.inventory.items = o.inventory.items.filter(item => item.item_id !== '10');
+  o.inventory.equipped = {};
+  o.lights = [{ target_id: '10', prefab: 'torch', x: 0, z: 0, radius: 8 }];
+  const equip = exchange(o, [{ id: toss.id, status: 'succeeded', result: { lit: true, target_id: '10', x: 0, z: 0 } }]).command;
+  assert.equal(equip.verb, 'equip');
+  assert.equal(equip.args.item_id, '14');
+  const pickaxe = o.inventory.items.find(item => item.item_id === '14');
+  Object.assign(pickaxe, { location: 'equipped', equipped: 'hands' });
+  o.inventory.equipped = { hands: pickaxe };
+  const work = exchange(o, [{ id: equip.id, status: 'succeeded' }]).command;
+  assert.deepEqual({ verb: work.verb, args: work.args }, { verb: 'work', args: { target_id: 'gold-rock' } });
+  assert.equal(b.play.status(play.id).milestones[0].attempts, 2);
+  assert.equal([...b.actions.values()].filter(action => action.verb === 'toss_torch').length, 1);
+  assert.equal([...b.actions.values()].filter(action => action.verb === 'craft' && action.args.recipe === 'torch').length, 0);
+  assert.deepEqual(b.tasks.active.memory.placed_torches, [{ target_id: '10', x: 0, z: 0 }]);
+});
+
+test('maintenance ignores hunger and unrelated food changes without handoff churn', () => {
+  const { bridge: b, exchange, observation: o, play, maintenance } = waitingMaintenance();
+  for (let index = 0; index < 4; index += 1) {
+    o.player.hunger.current -= 1;
+    o.inventory.counts.carrot += 1;
+    exchange(o);
+    assert.equal(b.tasks.active.id, maintenance.id);
+    assert.equal(b.play.status(play.id).milestones[0].attempts, 1);
+  }
+});
+
+test('new milestone opportunities do not cancel maintenance actions or local encounters', () => {
+  for (const active of ['action', 'encounter']) {
+    const { bridge: b, exchange, observation: o, play, maintenance } = waitingMaintenance();
+    o.targets = [{ target_id: 'gold', prefab: 'goldnugget', action: 'PICKUP', product: 'goldnugget',
+      x: 4, z: 0, distance: 4, approach: { reachable: true } }];
+    let action;
+    if (active === 'action') {
+      action = b.command('move_to', { x: 0, z: 4 }, { taskId: maintenance.id });
+      maintenance.child = action.id;
+      maintenance.plan = { status: 'running', command: { verb: 'move_to', args: { x: 0, z: 4 } }, reason: 'Finish native travel.' };
+    } else {
+      o.local_control = { owner_id: play.id, encounter: { active: true, phase: 'counter', prefab: 'spider' } };
+    }
+    exchange(o);
+    assert.equal(b.tasks.active.id, maintenance.id);
+    assert.equal(b.play.status(play.id).milestones[0].attempts, 1);
+    assert.equal(b.pendingStop, null);
+    if (action) assert.equal(b.action(action.id).status, 'running');
+  }
+});
+
+test('a new night resource does not bypass urgent food or portable-light preparation', () => {
+  for (const guard of ['food', 'light']) {
+    const { bridge: b, exchange, observation: o, maintenance } = waitingMaintenance();
+    o.targets = [{ target_id: 'gold', prefab: 'goldnugget', action: 'PICKUP', product: 'goldnugget',
+      x: 4, z: 0, distance: 4, approach: { reachable: true } }];
+    if (guard === 'food') o.player.hunger.current = 20;
+    else o.inventory.equipped.hands.percent = 0.05;
+    b.observation = o;
+    b.play.update();
+    assert.equal(b.tasks.active.id, maintenance.id, 'Urgent preparation retains maintenance ownership.');
+    const response = exchange(o);
+    assert.equal(response.command.verb, guard === 'food' ? 'eat' : 'equip');
+    assert.equal(response.command.args.item_id, guard === 'food' ? '11' : '12');
+    assert.equal(b.tasks.active.id, maintenance.id);
+  }
 });
 
 test('unknown child failure and observation errors fail visibly rather than retrying forever', () => {

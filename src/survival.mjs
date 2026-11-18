@@ -1,25 +1,31 @@
-import { rememberedRoute } from './navigation.mjs';
+import { landmarkSearchNeed, rememberedRoute, stationRoute } from './station-route.mjs';
+import { choosePrototyper, packForDeparture, prototypers } from './station-policy.mjs';
+import { searchSector, currentFrontier, guardSiteOnApproach, guardSiteAt, isIdleResidentPig, mobileHazardOnApproach } from './navigation.mjs';
 
 // Goal planning runs beside the MCP server. Every action still goes through the
 // client mod and the game's native validation; this module only uses observations.
 const aliases = { science_machine: 'researchlab', alchemy_engine: 'researchlab2', log_suit: 'armorwood' };
 const safeFoods = new Set(['carrot', 'carrot_cooked', 'berries', 'berries_cooked',
   'berries_juicy', 'berries_juicy_cooked', 'seeds', 'seeds_cooked', 'butterflywings', 'butter']);
+export const resourceNeed = prefab => prefab === 'food_hunger' || safeFoods.has(prefab) ? 'food' : prefab;
 const recoveryFoods = ['butter', 'butterflywings', 'carrot_cooked', 'carrot'];
 const workActions = new Set(['CHOP', 'MINE', 'DIG', 'HAMMER']);
 const pickupActions = new Set(['PICK', 'PICKUP']);
 const toolForAction = { CHOP: 'axe', MINE: 'pickaxe', DIG: 'shovel', HAMMER: 'hammer' };
-const prototypers = { researchlab: 1, researchlab2: 2 };
-export const manageableMobs = new Set(['spider', 'spider_warrior', 'hound', 'firehound', 'icehound', 'frog', 'pigman']);
+const pigskinLandmarks = new Set(['pighouse', 'pighead']);
+export const avoidedMobs = new Set(['frog', 'pigguard']);
+export const manageableMobs = new Set(['spider', 'spider_warrior', 'hound', 'firehound', 'icehound', 'pigman']);
 const maxVisited = 512;
 const foodReserveHunger = 75;
 const opportunisticRadius = 8;
 const starterReserves = { cutgrass: 12, twigs: 12, flint: 4, log: 12, rocks: 12 };
 
 const list = value => Array.isArray(value) ? value : [];
+const actionableThreats = observation => list(observation.threats).filter(t => !isIdleResidentPig(t));
 const recipeName = name => aliases[name] ?? name;
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const validPoint = point => Number.isFinite(point?.x) && Number.isFinite(point?.z);
+const reachableTarget = target => target.approach?.reachable !== false;
 const count = (observation, prefab) => Math.max(0, Number(observation.inventory?.counts?.[prefab]) || 0);
 const items = observation => list(observation.inventory?.items);
 const equipped = observation => Object.values(observation.inventory?.equipped ?? {}).filter(Boolean);
@@ -73,20 +79,25 @@ const waiting = reason => ({ status: 'waiting', reason });
 // This is a clearance check of the proposed straight approach, not a global
 // navigation proof: the native pathfinder may take a different route. Recheck
 // live threats and damage while actions run.
-function threatOnApproach(observation, destination, ignoredTarget) {
-  const origin = observation.player;
+function threatOnApproach(observation, destination, ignoredTarget, origin = observation.player) {
   if (!validPoint(origin) || !validPoint(destination)) return null;
   const dx = destination.x - origin.x, dz = destination.z - origin.z;
   const lengthSquared = dx * dx + dz * dz;
-  const fightingGroup = ignoredTarget != null && list(observation.threats).some(threat =>
-    manageableMobs.has(threat.prefab) && String(threat.target_id) === String(ignoredTarget));
-  return list(observation.threats).find(threat => {
+  const threats = list(observation.threats);
+  const fightingGroup = ignoredTarget != null && threats.some(threat =>
+    !isIdleResidentPig(threat) && manageableMobs.has(threat.prefab) && String(threat.target_id) === String(ignoredTarget));
+  return threats.find(threat => {
+    if (isIdleResidentPig(threat)) return false;
     if (ignoredTarget != null && String(threat.target_id) === String(ignoredTarget)) return false;
     // Native combat handles the observed common-mob group and incoming attacks.
     // Do not recursively retarget because each opponent blocks another one.
     if (fightingGroup && manageableMobs.has(threat.prefab)) return false;
     if (!validPoint(threat)) return false;
+    // Avoid re-entering a frog group after clearance, even while its next
+    // waypoint remains outside the ordinary ten-unit obstruction corridor.
     const originClearance = distance(origin, threat);
+    if (avoidedMobs.has(threat.prefab) && originClearance <= 35
+      && dx * (origin.x - threat.x) + dz * (origin.z - threat.z) < 0) return true;
     // A creature entering the screening margin must not trap every direction:
     // this dot product makes distance nondecreasing along the entire segment.
     // Require a clear endpoint; the independent <=8-unit danger stop remains.
@@ -98,12 +109,31 @@ function threatOnApproach(observation, destination, ignoredTarget) {
   }) ?? null;
 }
 
+// The first two raw meats make a hambat. Once stocked, still pick up a drop
+// at Wilson's feet, without diverting a long leg for additional meat.
+function nearbyGearLoot(observation, navigation, failedTargets) {
+  const player = observation.player;
+  if (!validPoint(player) || hungry(observation, 35)) return null;
+  const meatRadius = count(observation, 'meat') < 2 ? 12 : 5;
+  const skinsNeeded = Number(!count(observation, 'footballhat')) + Number(!count(observation, 'hambat'));
+  const portable = heldTorch(observation);
+  return list(observation.targets).filter(t => t.target_id != null && validPoint(t) && t.action === 'PICKUP'
+    && t.prefab === t.product && t.approach?.reachable === true && !failedTargets.has(String(t.target_id))
+    && ((t.product === 'meat' && distance(player, t) <= meatRadius)
+      || (t.product === 'pigskin' && count(observation, 'pigskin') < skinsNeeded && distance(player, t) <= opportunisticRadius))
+    && canCarry(observation, t.product)
+    && (!isNight(observation) || (portable && torchRemaining(portable) > 0.2) || (hasTorch(observation) && workspaceLit(observation, t)))
+    && !threatOnApproach(observation, t) && !guardSiteOnApproach(navigation, player, t) && !mobileHazardOnApproach(navigation, player, t))
+    .sort((a, b) => Number(b.product === 'meat') - Number(a.product === 'meat') || distance(a, player) - distance(b, player))[0];
+}
+
 function threatReason(threat) {
+  if (threat.guard_site) return `The route enters a witnessed pigguard area near (${threat.x.toFixed(1)}, ${threat.z.toFixed(1)}); choose a route around it.`;
   return `The direct approach passes within 10 units of observed ${threat.prefab ?? 'hostile creature'} at (${threat.x.toFixed(1)}, ${threat.z.toFixed(1)}); choose another route or clear the threat.`;
 }
 
 export function immediateThreat(observation) {
-  return list(observation.threats).find(target => manageableMobs.has(target.prefab) && target.attackable === true
+  return actionableThreats(observation).find(target => manageableMobs.has(target.prefab) && target.attackable === true
     && target.target_id != null && validPoint(target) && validPoint(observation.player)
     && (target.targeting_player === true || distance(target, observation.player) <= 6));
 }
@@ -112,7 +142,7 @@ function danger(observation, { retreat = false, hunt = false, combatTarget } = {
   const health = observation.player?.health;
   if (observation.lifecycle === 'ghost' || (Number.isFinite(health?.current) && health.current <= 0)) return 'The player must be alive.';
   if (retreat) return null;
-  const threat = list(observation.threats).find(entity => !manageableMobs.has(entity.prefab)
+  const threat = actionableThreats(observation).find(entity => !manageableMobs.has(entity.prefab)
     && (combatTarget == null || String(entity.target_id) !== String(combatTarget))
     && !(hunt && ['tallbird', 'beefalo'].includes(entity.prefab))
     && Number.isFinite(entity.distance) && entity.distance <= 8);
@@ -125,7 +155,7 @@ export function safeRetreatRoute(observation, destination, requireClearEndpoint,
   const dx = destination.x - origin.x, dz = destination.z - origin.z;
   const lengthSquared = dx * dx + dz * dz;
   const gap = route?.kind === 'gap';
-  return list(observation.threats).every(threat => {
+  return actionableThreats(observation).every(threat => {
     if (!validPoint(threat)) return false;
     const endpointClearance = distance(destination, threat);
     if (requireClearEndpoint && endpointClearance < (gap ? 10 : 12)) return false;
@@ -149,7 +179,7 @@ export function safeRetreatRoute(observation, destination, requireClearEndpoint,
 }
 
 export function observedThreatWithin(observation, radius) {
-  return validPoint(observation.player) && list(observation.threats).some(threat =>
+  return validPoint(observation.player) && actionableThreats(observation).some(threat =>
     validPoint(threat) && distance(threat, observation.player) < radius);
 }
 
@@ -158,10 +188,11 @@ export function retreatExits(observation, memory = {}) {
   if (!validPoint(origin)) return [];
   const candidates = list(observation.exploration_points).filter(destination => validPoint(destination)
     && distance(origin, destination) >= 5 && distance(origin, destination) <= 35
-    && !list(memory.failed_moves).some(failed => distance(destination, failed) < 5));
+    && !list(memory.failed_moves).some(failed => distance(destination, failed) < 5)
+    && !guardSiteOnApproach(memory.navigation, origin, destination));
   const outward = candidates.filter(destination => safeRetreatRoute(observation, destination, true));
   if (outward.length) return outward;
-  const threats = list(observation.threats);
+  const threats = actionableThreats(observation);
   const surrounding = threats.filter(threat => validPoint(threat) && distance(origin, threat) <= 8);
   if (!surrounding.length || surrounding.some(threat => threat.target_id == null)) return [];
   // The mod exposes 12-unit local ground samples. When surrounded, none can
@@ -176,9 +207,13 @@ export function retreatExits(observation, memory = {}) {
 
 /** Called during a child action so a long mining or walking command cannot hide
  * an urgent change. The runner stops that action and replans from a fresh frame. */
-export function survivalInterrupt(observation, { retreat = false, hunt = false, combatTarget, destination, retreatRoute, workspace, emergencyEscape = false } = {}) {
+export function survivalInterrupt(observation, { retreat = false, hunt = false, combatTarget, destination, retreatRoute, workspace,
+  navigation, emergencyEscape = false, opportunisticLoot = false, failedTargets = [] } = {}) {
   const dangerReason = danger(observation, { retreat, hunt, combatTarget });
   if (dangerReason) return { reason: dangerReason, terminal: true, kind: 'danger' };
+  if (destination && guardSiteOnApproach(navigation, observation.player, destination)) {
+    return { reason: 'A witnessed pigguard area obstructs this route; choose a route around it.', kind: 'route' };
+  }
   const torch = heldTorch(observation);
   if (torch && ['day', 'dusk'].includes(observation.world?.phase)) {
     return { reason: 'Stow the torch during day and dusk to preserve its fuel.', kind: 'stow_light' };
@@ -202,6 +237,10 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   }
   if (!retreat && !combatTarget && validPoint(destination) && threatOnApproach(observation, destination)) {
     return { reason: 'An observed creature obstructs the current approach; replan a detour or clear the blocking creature.', kind: 'route' };
+  }
+  if (opportunisticLoot && !retreat && !combatTarget && !emergencyEscape && !immediateThreat(observation)) {
+    const loot = nearbyGearLoot(observation, navigation, new Set(failedTargets));
+    if (loot) return { reason: `Stop walking to collect the nearby loose ${loot.product}.`, kind: 'loot' };
   }
   return null;
 }
@@ -259,6 +298,34 @@ export function recordSurvivalResult(memory, action, observation) {
     && action.result?.lit === true && action.result.target_id != null && validPoint(action.result)) {
     const torch = { target_id: String(action.result.target_id), x: action.result.x, z: action.result.z };
     next.placed_torches = [...next.placed_torches.filter(existing => existing.target_id !== torch.target_id), torch].slice(-4);
+  }
+  if (action.status === 'succeeded' && action.verb === 'work' && action.args?.pack_station
+    && action.result?.packed_station && action.result.product === 'researchlab' && validPoint(action.result)) {
+    const position = observation.player;
+    const lookout = validPoint(position) && distance(position, action.result) <= 8 ? position : action.result;
+    next.station_salvage = { x: action.result.x, z: action.result.z, lookout: { x: lookout.x, z: lookout.z },
+      anchor: memory.navigation?.nodes.find(node => node.id === memory.navigation.last && distance(node, lookout) <= 6)?.id,
+      drops: list(action.result.drops).map(drop => ({ target_id: String(drop.target_id), prefab: drop.prefab })) };
+    next.structures = next.structures.filter(station => String(station.target_id) !== String(action.result.target_id));
+  }
+  const salvage = memory.station_salvage;
+  if (salvage && action.status === 'succeeded' && action.verb === 'harvest' && action.result?.gained > 0
+    && validPoint(observation.player) && distance(observation.player, salvage) <= 12) {
+    let gained = action.result.gained;
+    // Nearby drops can merge. Account only for an observed inventory increase
+    // of the expected product, preferring the native ID if it still exists.
+    const remaining = [...salvage.drops].sort((a, b) =>
+      Number(b.target_id === String(action.args?.target_id)) - Number(a.target_id === String(action.args?.target_id)))
+      .filter(drop => {
+        if (drop.prefab !== action.result.product || gained <= 0) return true;
+        gained -= 1;
+        return false;
+      });
+    next.station_salvage = { ...salvage, drops: remaining };
+  }
+  if (salvage && (observation.recipes?.researchlab?.buffered
+    || (action.status === 'succeeded' && action.verb === 'craft' && action.result?.built === true && action.result.product === 'researchlab'))) {
+    next.station_salvage = null;
   }
   if (action.verb === 'attack' && action.opportunistic_hunt && !transientBusy) next.butterfly_hunts = (memory.butterfly_hunts ?? 0) + 1;
   if (action.status === 'succeeded' && action.verb === 'craft' && action.result?.built === true
@@ -319,7 +386,9 @@ export function recordSurvivalResult(memory, action, observation) {
 function knownStructures(observation, memory) {
   // Locations remembered from previous observations are ordinary player memory,
   // not server topology. Current observations always take precedence.
-  return [...structuresIn(observation), ...list(memory.navigation?.structures ?? memory.structures)];
+  const fresh = list(observation.structures).filter(validPoint);
+  return [...fresh, ...list(memory.navigation?.structures ?? memory.structures).filter(station =>
+    !fresh.some(seen => station.prefab === seen.prefab && distance(station, seen) < 1))];
 }
 
 /** Pure one-step planner. Re-run only after the current native action completes.
@@ -345,7 +414,7 @@ function recoverPlacedTorch(observation, goal, memory, plan) {
       String(target.target_id) === String(plan.command.args.target_id)) : null;
   if (!daylight && plan.status !== 'succeeded' && !validPoint(destination)) return plan;
   const owned = new Set(list(memory.placed_torches).map(torch => torch.target_id));
-  const target = list(observation.targets).filter(target => target.prefab === 'torch' && target.action === 'PICKUP'
+  const target = list(observation.targets).filter(target => target.prefab === 'torch' && target.action === 'PICKUP' && reachableTarget(target)
     && owned.has(String(target.target_id)) && validPoint(target) && validPoint(observation.player)
     && distance(target, observation.player) <= opportunisticRadius
     && !items(observation).some(item => String(item.item_id) === String(target.target_id)))
@@ -362,7 +431,7 @@ function recoverPlacedTorch(observation, goal, memory, plan) {
   if (list(memory.failed_targets).includes(targetId)) {
     return blocked('The placed torch could not be recovered; inspect its pickup and inventory space before continuing.', extra);
   }
-  const threat = threatOnApproach(observation, target);
+  const threat = threatOnApproach(observation, target) ?? guardSiteOnApproach(memory.navigation, observation.player, target);
   if (threat) return blocked(`Cannot safely recover the placed torch. ${threatReason(threat)}`, extra);
   if (!canCarry(observation, 'torch')) return blocked('Inventory is full; make room to recover the nearby placed torch.', extra);
   if (isNight(observation)) {
@@ -384,21 +453,28 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (observation.player.controls_enabled === false) return blocked('Player controls are unavailable; close blocking menus.');
   if (observation.inventory?.active_item) return blocked('Put away the active cursor item before autonomous play.');
   const passiveFood = goal?.type === 'recover' ? recoveryFood(observation) : null;
+  const avoided = actionableThreats(observation).find(threat => avoidedMobs.has(threat.prefab) && validPoint(threat)
+    && (threat.targeting_player === true || (validPoint(observation.player) && distance(threat, observation.player) <= 8)));
+  if (goal?.type !== 'retreat' && avoided) {
+    return { ...planSurvivalStep(observation, { type: 'retreat' }, memory), emergency_escape: true };
+  }
   const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt' });
   if (dangerReason) return blocked(dangerReason);
   if (observation.player.busy) return waiting('Waiting for the native action animation to finish.');
   if (!goal || !['gather', 'craft', 'science_and_backpack', 'survive', 'travel', 'scout', 'retreat', 'recover', 'hunt'].includes(goal.type)) return blocked('Unknown survival goal.');
 
+  const routeThreat = (destination, ignoredTarget, origin = observation.player) => threatOnApproach(observation, destination, ignoredTarget, origin)
+    ?? guardSiteOnApproach(memory.navigation, origin, destination);
   const recipes = observation.recipes ?? {};
   const failedTargets = new Set(list(memory.failed_targets).map(String));
-  const observedTargets = list(observation.targets).filter(target => !failedTargets.has(String(target.target_id)))
+  const observedTargets = list(observation.targets).filter(target => reachableTarget(target) && !failedTargets.has(String(target.target_id)))
     .sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
-  const targets = observedTargets.filter(target => !threatOnApproach(observation, target));
+  const targets = observedTargets.filter(target => !routeThreat(target));
   const structures = knownStructures(observation, memory);
   const holdingTorch = heldTorch(observation);
   const atNight = isNight(observation);
   const opponent = immediateThreat(observation)
-    ?? (goal.type === 'hunt' ? list(observation.threats).find(target => ['tallbird', 'beefalo'].includes(target.prefab)
+    ?? (goal.type === 'hunt' ? actionableThreats(observation).find(target => ['tallbird', 'beefalo'].includes(target.prefab)
       && target.targeting_player === true && target.attackable === true && validPoint(target)) : null);
   const ingredients = name => list(recipes[recipeName(name)]?.ingredients)
     .filter(ingredient => typeof ingredient.prefab === 'string' && Number.isFinite(ingredient.amount) && ingredient.amount > 0);
@@ -408,7 +484,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     .reduce((total, item) => total + (item.count ?? 1), 0);
   const reserveTorchCopies = Math.max(0, 2 - usableTorches);
   const preparingMachineAndPack = goal.type === 'science_and_backpack'
-    && !structures.some(structure => structure.prefab === 'researchlab') && count(observation, 'backpack') === 0;
+    && !structures.some(structure => prototypers[structure.prefab])
+    && !recipes.researchlab?.buffered && !recipes.researchlab2?.buffered && count(observation, 'backpack') === 0;
   const reserveCampfire = ['gather', 'craft', 'science_and_backpack', 'survive'].includes(goal.type)
     && !list(observation.player.skills).includes('wilson_torch_7') && !workspaceLit(observation);
   const reserveTotals = new Map();
@@ -421,6 +498,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const reserveAmount = prefab => reserve.reduce((total, ingredient) => total + (ingredient.prefab === prefab ? ingredient.amount : 0), 0);
   const availableItem = prefab => items(observation).filter(item => item.prefab === prefab && item.item_id && item.percent !== 0)
     .sort((a, b) => (b.percent ?? 1) - (a.percent ?? 1))[0];
+  // A needed first tool unlocks the source that replenishes the stockpile.
+  // Preserve the first usable torch; the spare and backpack can be funded later.
+  const firstLightStock = prefab => usableTorches ? 0 : (ingredients('torch').find(i => i.prefab === prefab)?.amount ?? 0);
+  function firstWorkToolReady(tool) {
+    const cost = ingredients(tool);
+    return !availableItem(tool) && recipes[tool]?.can_build && recipes[tool].supported !== false && canCarry(observation, tool)
+      && cost.length > 0 && cost.every(({ prefab, amount }) => count(observation, prefab) >= amount + firstLightStock(prefab));
+  }
   const isEquipped = prefab => equipped(observation).some(item => item.prefab === prefab);
   const failureCount = (verb, args) => memory.failures?.[failureKey({ verb, args })] ?? 0;
 
@@ -436,21 +521,30 @@ function planSurvivalStep(observation, goal, memory = {}) {
       if (tool) return command('equip', { item_id: String(tool.item_id) },
         `Equip the owned ${tool.prefab} before crafting a torch into inventory.`, extra);
     }
-    const destination = verb === 'move_to' ? args : ['harvest', 'work', 'attack'].includes(verb)
-      ? [...observedTargets, ...list(observation.threats)].find(target => String(target.target_id) === args.target_id) : null;
-    const threat = threatOnApproach(observation, destination ?? args, extra.combat_target);
+    const destination = verb === 'move_to' ? args : args.pack_station
+      ? list(observation.structures).find(target => String(target.target_id) === args.target_id)
+      : ['harvest', 'work', 'attack'].includes(verb)
+      ? [...observedTargets, ...actionableThreats(observation)].find(target => String(target.target_id) === args.target_id) : null;
+    const threat = routeThreat(destination ?? args, extra.combat_target);
     if (threat) return obstructionPlan(destination ?? args, extra);
     if (isNight(observation) && destination && (!holdingTorch || torchRemaining(holdingTorch) <= 0.2)
       && (verb === 'move_to' || !workspaceLit(observation, destination))) {
       const torch = items(observation).find(item => item.prefab === 'torch' && torchRemaining(item) > 0.2 && item.item_id);
       if (torch) return issue('equip', { item_id: String(torch.item_id) }, 'Carry light before leaving the stationary workspace.',
-        { safety: 'light', ...(verb === 'move_to' ? { before_move: { x: args.x, z: args.z } } : {}) });
+        { ...extra, safety: 'light', ...(verb === 'move_to' ? { before_move: { x: args.x, z: args.z } } : {}) });
       return blocked('A usable carried torch is required before leaving the stationary workspace.');
     }
     return issue(verb, args, reason, { ...extra,
       ...(verb === 'harvest' && atNight && !holdingTorch && workspaceLit(observation, destination)
         ? { workspace: { x: destination.x, z: destination.z } } : {}),
     });
+  }
+
+  function looseGearPickup() {
+    const loot = nearbyGearLoot(observation, memory.navigation, failedTargets);
+    if (!loot) return null;
+    return command('harvest', { target_id: String(loot.target_id) }, `Collect nearby loose ${loot.product} before continuing.`,
+      { opportunistic: true, ...(atNight && !holdingTorch ? { workspace: { x: loot.x, z: loot.z } } : {}) });
   }
 
   function engage(target, reason, shelteredDefense = false) {
@@ -466,7 +560,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       return blocked(`A usable weapon is needed to clear ${target.prefab}; gather tool ingredients along another route.`);
     }
     const light = shelteredDefense && workspaceLit(observation, target) ? null : prepareWorkspace(target, targetId);
-    if (light) return { ...light, combat_target: targetId };
+    if (light) return { ...light, combat_target: targetId, preparing_workspace: { x: target.x, z: target.z } };
     const extra = { combat_target: targetId, ...(atNight ? { workspace: { x: target.x, z: target.z } } : {}) };
     const helmet = availableItem('footballhat');
     if (helmet && !isEquipped('footballhat')) return command('equip', { item_id: String(helmet.item_id) }, 'Equip the football helmet before combat.', extra);
@@ -492,17 +586,20 @@ function planSurvivalStep(observation, goal, memory = {}) {
   }
 
   function obstructionPlan(destination, extra = {}) {
-    const threat = threatOnApproach(observation, destination, extra.combat_target);
+    const threat = routeThreat(destination, extra.combat_target);
     if (!threat) return blocked('The blocked approach changed; observe a fresh route before continuing.', extra);
     const detours = list(observation.exploration_points).filter(point => validPoint(point)
       && distance(point, observation.player) >= 5 && distance(point, observation.player) <= 35
       && distance(point, destination) < distance(observation.player, destination) + 4
       && !list(memory.visited).some(previous => distance(previous, point) < 5)
       && !list(memory.failed_moves).some(previous => distance(previous, point) < 5)
-      && !threatOnApproach(observation, point));
+      && !routeThreat(point));
     detours.sort((a, b) => distance(a, destination) - distance(b, destination));
     if (detours.length) return command('move_to', { x: detours[0].x, z: detours[0].z },
       `Go around observed ${threat.prefab} to continue the resource goal.`, { ...extra, detour: true });
+    if (avoidedMobs.has(threat.prefab)) {
+      return explore('Avoid the observed frogs or pigguards and find another approach to the useful objective.', extra.deficits ?? []);
+    }
     if (manageableMobs.has(threat.prefab) && threat.attackable === true) {
       return engage(threat, `Clear the observed ${threat.prefab} blocking the required resource route, then resume the goal.`);
     }
@@ -510,19 +607,34 @@ function planSurvivalStep(observation, goal, memory = {}) {
   }
 
   function huntMeat() {
-    const creatures = [...observedTargets, ...list(observation.threats)].filter((target, index, all) =>
-      target.target_id != null && target.attackable === true && validPoint(target)
+    const creatures = [...list(observation.targets), ...actionableThreats(observation), ...list(observation.mobs)].filter((target, index, all) =>
+      target.target_id != null && target.dead !== true && validPoint(target)
       && ['tallbird', 'beefalo'].includes(target.prefab)
       && all.findIndex(other => String(other.target_id) === String(target.target_id)) === index);
-    const isolated = creatures.filter(target => !creatures.some(other => other !== target && distance(other, target) < 15)
-      && !list(observation.threats).some(other => String(other.target_id) !== String(target.target_id)
+    const isolated = creatures.filter(target => target.attackable === true && reachableTarget(target)
+      && !creatures.some(other => other !== target && distance(other, target) < 15)
+      && !actionableThreats(observation).some(other => String(other.target_id) !== String(target.target_id)
         && validPoint(other) && distance(other, target) < 12)
       && !failedTargets.has(String(target.target_id))
-      && !threatOnApproach(observation, target, target.target_id));
+      && !routeThreat(target, target.target_id));
     isolated.sort((a, b) => distance(a, observation.player) - distance(b, observation.player));
     if (isolated.length) return engage(isolated[0], `Hunt the isolated observed ${isolated[0].prefab} for meat; verify the natural drops afterward.`);
+    const remembered = returnToResource(target => target.action === 'ATTACK' && target.products.includes('meat'),
+      'meat animal', [{ prefab: 'meat', amount: 1 }]);
+    if (remembered) return remembered;
+    for (const nest of prioritizeReturn(list(memory.navigation?.structures).filter(target => target.prefab === 'tallbirdnest'), 'resource')) {
+      const route = returnTo(nest.anchor, 'Return along witnessed ground to reacquire the tallbird near its observed nest.',
+        [{ prefab: 'meat', amount: 1 }], { kind: 'resource', target_id: nest.target_id });
+      if (route) return route;
+    }
     return explore(creatures.length ? 'Observed meat animals are grouped or obstructed; look for an isolated animal.'
       : 'Look for an observed isolated tallbird or beefalo for meat.', [{ prefab: 'meat', amount: 1 }]);
+  }
+
+  function prepareWorkSpare() {
+    const plan = build('torch', count(observation, 'torch') + 1, [], true);
+    return plan && { ...plan, safety: 'light', work_spare_day: observation.world.day,
+      reason: `Keep a spare before tossing the working torch. ${plan.reason}` };
   }
 
   function prepareWorkspace(target = observation.player, combatTarget) {
@@ -546,17 +658,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const torch = items(observation).find(item => item.prefab === 'torch' && torchRemaining(item) > 0.2 && item.item_id);
       return { ...command('equip', { item_id: String(torch.item_id) }, 'Carry light while preparing the night worksite.'), safety: 'light' };
     }
-    if (distance(observation.player, target) > 2) {
-      const length = distance(observation.player, target);
+    const canPlaceTorch = canToss && usableTorches >= 2;
+    const length = distance(observation.player, target);
+    // A single lit torch permits travel, but tossing it cannot light a job
+    // without stranding Wilson. Settle that constraint before walking back to
+    // the resource. The spare's ingredients may be outside the worksite.
+    if (length > 2 && (canPlaceTorch || canBuildFire || stationaryLightAt(observation, target))) {
       const destination = { x: target.x + (observation.player.x - target.x) / length,
         z: target.z + (observation.player.z - target.z) / length };
       return { ...command('move_to', destination, 'Bring the torch to the observed worksite before establishing stationary light.', { combat_target: combatTarget }), safety: 'light' };
     }
-    if (canToss) {
-      if (usableTorches < 2) {
-        const plan = build('torch', count(observation, 'torch') + 1, [], true);
-        return plan && { ...plan, safety: 'light', reason: `Keep a spare before tossing the working torch. ${plan.reason}` };
-      }
+    if (canPlaceTorch) {
       return { ...command('toss_torch', { x: observation.player.x, z: observation.player.z },
         'Place Wilson\'s lit torch at the worksite, keeping a spare for escape.', { combat_target: combatTarget }), safety: 'light' };
     }
@@ -566,25 +678,37 @@ function planSurvivalStep(observation, goal, memory = {}) {
       return { ...command('craft', { recipe: 'campfire', x: campfire.placement.x, z: campfire.placement.z },
         'Build a nearby campfire for productive night work while retaining the emergency torch.', { combat_target: combatTarget }), safety: 'light' };
     }
+    if (canToss) return prepareWorkSpare();
     return waiting('Keep the torch equipped; no verified stationary light or affordable safe worksite is available.');
   }
 
   function pickupBackpack(desired = 1) {
     if (count(observation, 'backpack') >= desired) return null;
-    const backpack = list(observation.targets).find(target => target.action === 'PICKUP'
+    const backpack = list(observation.targets).find(target => reachableTarget(target) && target.action === 'PICKUP'
       && target.prefab === 'backpack' && target.target_id && validPoint(target));
     if (!backpack) return null;
     if (failedTargets.has(String(backpack.target_id))) {
       return blocked('The observed backpack could not be picked up; inspect inventory space before crafting another.');
     }
-    const threat = threatOnApproach(observation, backpack);
+    const threat = routeThreat(backpack);
     if (threat) return obstructionPlan(backpack);
     return command('harvest', { target_id: String(backpack.target_id) },
       'Pick up the currently observed backpack before spending materials on another.');
   }
 
+  const returnRoutes = new Map();
+  function routeToLookout(anchor) {
+    if (!memory.navigation) return null;
+    if (!returnRoutes.has(anchor)) {
+      returnRoutes.set(anchor, rememberedRoute(memory.navigation, observation.player, anchor, observation, {
+        failedMoves: memory.failed_moves, unsafe: (from, to) => Boolean(routeThreat(to, undefined, from)),
+      }));
+    }
+    return returnRoutes.get(anchor);
+  }
+
   function returnTo(anchor, reason, deficits = [], returnTarget) {
-    const route = memory.navigation && rememberedRoute(memory.navigation, observation.player, anchor);
+    const route = routeToLookout(anchor);
     if (!route || list(memory.failed_moves).some(point => distance(point, route) < 1)) return null;
     // Searching for torch materials may itself require a daylight return.
     if (!hasTorch(observation) && ingredients('torch').length
@@ -604,14 +728,28 @@ function planSurvivalStep(observation, goal, memory = {}) {
   }
 
   function returnToResource(matches, label, deficits, chain = [], safety = false) {
-    const remembered = prioritizeReturn(list(memory.navigation?.resources).filter(target => matches(target)
+    const remembered = prioritizeReturn(list(memory.navigation?.resources).filter(target => target.approach_reachable === true && matches(target)
       && !failedTargets.has(target.target_id) && !observedTargets.some(current => String(current.target_id) === target.target_id)), 'resource');
     let unsafeRoute = null;
     for (const target of remembered) {
-      if (!rememberedRoute(memory.navigation, observation.player, target.anchor)) continue;
+      if (!routeToLookout(target.anchor)) {
+        // A blocked resource may still be reachable after clearing the creature
+        // on its first leg. Keep looking for an open source before committing.
+        if (!unsafeRoute && actionableThreats(observation).length) {
+          const leg = rememberedRoute(memory.navigation, observation.player, target.anchor, observation,
+            { failedMoves: memory.failed_moves });
+          const mob = leg && routeThreat(leg);
+          if (mob && !avoidedMobs.has(mob.prefab) && !mob.werepig
+            && (mob.targeting_player || manageableMobs.has(mob.prefab) && mob.prefab !== 'pigman')) {
+            unsafeRoute = obstructionPlan(leg, { navigation: leg, deficits });
+          }
+        }
+        continue;
+      }
       if (workActions.has(target.action)) {
         const tool = target.required_tool ?? toolForAction[target.action];
-        if (chain.includes(`recipe:${tool}`) || isNight(observation)) continue;
+        if (chain.includes(`recipe:${tool}`)) continue;
+        if (atNight && !(availableItem(tool) && usableTorches >= 2 && list(observation.player.skills).includes('wilson_torch_7'))) continue;
         if (!availableItem(tool)) return build(tool, 1, [...chain, `resource:${label}`], safety);
       }
       const route = returnTo(target.anchor, `Return along observed ground to look for last-seen ${label}.`, deficits,
@@ -622,40 +760,161 @@ function planSurvivalStep(observation, goal, memory = {}) {
     return unsafeRoute;
   }
 
-  function explore(reason, deficits) {
-    const visited = [...list(memory.visited), ...list(memory.navigation?.nodes)];
-    const frontiers = prioritizeReturn(list(memory.navigation?.frontiers).filter(point =>
-      !list(memory.failed_moves).some(failed => distance(point, failed) < 5)
-      && !list(memory.inspected_frontiers).some(inspected => distance(point, inspected) < 3)), 'frontier');
-    const frontierPlan = frontier => returnTo(memory.return_target?.kind === 'frontier'
-      && distance(frontier, memory.return_target) < 3 ? memory.return_target.anchor : frontier.anchor,
-      `${reason} Return along observed ground to an unexplored direction.`, deficits,
-      { kind: 'frontier', x: frontier.x, z: frontier.z });
-    if (memory.return_target?.kind === 'frontier') {
-      const held = frontiers.find(frontier => distance(frontier, memory.return_target) < 3);
-      const route = held && frontierPlan(held);
-      if (route && route.status !== 'blocked') return route;
-    }
-    const localRoutes = list(observation.exploration_points).filter(point => validPoint(point)
-      && validPoint(observation.player) && distance(point, observation.player) <= 35
-      && distance(point, observation.player) >= 5
-      && !list(memory.failed_moves).some(failed => distance(point, failed) < 5)
-      && !visited.some(previous => distance(point, previous) < 6));
-    const candidates = localRoutes.filter(point => !threatOnApproach(observation, point));
-    candidates.sort((a, b) => {
-      const novelty = point => visited.length ? Math.min(...visited.map(previous => distance(point, previous))) : distance(point, observation.player);
-      return novelty(b) - novelty(a);
-    });
-    if (!candidates.length) {
-      for (const frontier of frontiers) {
-        const route = frontierPlan(frontier);
-        if (route && route.status !== 'blocked') return route;
+  function scoutPigskinLandmark(deficits, chain, safety) {
+    const navigation = memory.navigation;
+    const fresh = list(observation.targets).filter(t => pigskinLandmarks.has(t.prefab) && validPoint(t));
+    const same = (a, b) => a.prefab === b.prefab && distance(a, b) < 1;
+    const sites = [...structures, ...fresh, ...list(navigation?.resources).filter(t => t.action === 'HAMMER')]
+      .filter(s => pigskinLandmarks.has(s.prefab) && validPoint(s))
+      .filter((s, i, all) => all.findIndex(other => same(other, s)) === i)
+      .sort((a, b) => distance(a, observation.player) - distance(b, observation.player));
+    let best;
+    for (const site of sites) {
+      const gap = distance(observation.player, site);
+      if (best && gap >= best.route.distance) break;
+      if (gap <= 3 || guardSiteAt(navigation, site)) continue;
+      const target = fresh.find(t => same(t, site));
+      if (target && (target.action !== 'HAMMER' || failedTargets.has(String(target.target_id))
+        || !(target.approach?.reachable === true || target.approach?.reason === 'unrevealed'))) continue;
+      if (!target && list(observation.structures).some(s => same(s, site))) continue;
+      const need = landmarkSearchNeed(site);
+      const inspections = list(navigation?.searched).filter(s => s.need === need && distance(s, site) <= 35);
+      if (inspections.length >= 3) continue;
+      if (atNight && !(usableTorches >= 2 && list(observation.player.skills).includes('wilson_torch_7'))) continue;
+      // On an unrevealed approach the native adapter reports the last point
+      // it actually checked from Wilson. Use a short prefix as one more safe
+      // survey ray. The house itself never becomes a navigation waypoint.
+      let view = observation;
+      const prefix = target?.approach;
+      if (prefix?.reason === 'unrevealed' && validPoint(prefix)) {
+        const checked = distance(observation.player, prefix);
+        if (checked >= 3 && checked + distance(prefix, site) <= gap + 0.1) {
+          const scale = Math.min(12, checked) / checked;
+          const ray = { x: observation.player.x + scale * (prefix.x - observation.player.x),
+            z: observation.player.z + scale * (prefix.z - observation.player.z), passable: true };
+          view = { ...observation, exploration_points: [...list(observation.exploration_points), ray] };
+        }
       }
-      const threat = localRoutes.length && threatOnApproach(observation, localRoutes[0]);
-      if (threat) return obstructionPlan(localRoutes[0], { deficits });
-      return blocked(`${reason} ${threat ? threatReason(threat) : 'No new locally visible, passable route is available.'}`, { deficits });
+      const route = stationRoute(navigation, view, site, { failedMoves: memory.failed_moves, unsafe: (from, to) =>
+        distance(to, site) <= 2.5 || Boolean(routeThreat(to, undefined, from)) });
+      if (route && (!best || route.distance < best.route.distance)) best = { route, site };
     }
-    return command('move_to', { x: candidates[0].x, z: candidates[0].z }, `${reason} Explore a visible route.`, { deficits });
+    if (!best) return null;
+    if (!availableItem('hammer')) return build('hammer', count(observation, 'hammer') + 1, chain, safety);
+    const { route, site } = best;
+    return command('move_to', { x: route.x, z: route.z }, `Reach a safe lookout to check the observed ${site.prefab} for pigskin.`,
+      { deficits, navigation: route, ...(route.exploration ? { exploration: route.exploration } : {}),
+        return_target: { kind: 'structure', target_id: String(site.target_id), anchor: site.anchor } });
+  }
+
+  function explore(reason, deficits = []) {
+    const navigation = memory.navigation;
+    const wanted = deficits.find(deficit => deficit.amount > 0)?.prefab ?? 'exploration';
+    const need = resourceNeed(wanted);
+    const visited = [...list(memory.visited), ...list(navigation?.nodes)];
+    const searched = list(navigation?.searched).filter(entry => entry.need === need);
+    const failed = candidate => list(memory.failed_moves).some(previous => distance(candidate, previous) < 5);
+    const freshFrontiers = list(observation.fog_frontiers).filter(validPoint);
+    const frontiers = list(navigation?.frontiers).filter(candidate => !failed(candidate)
+      && (!list(memory.inspected_frontiers).some(inspected => distance(candidate, inspected) < 3)
+        || freshFrontiers.some(current => distance(current, candidate) < 3)));
+    const origin = { x: observation.player.x, z: observation.player.z };
+    const localSearches = searched.filter(entry => distance(entry, origin) <= 40).reduce((sum, entry) => sum + entry.visits, 0);
+    const localRoutes = list(observation.exploration_points).filter(candidate => validPoint(candidate)
+      && distance(candidate, origin) <= 35 && distance(candidate, origin) >= 5 && !failed(candidate)
+      && !visited.some(previous => distance(candidate, previous) < 6));
+    const candidates = [];
+    const metadata = (destination, returning = false) => ({ exploration: { need, origin, destination, returning } });
+    const clearSearchReturn = (anchor, ...args) => {
+      const waypoint = routeToLookout(anchor);
+      return waypoint && !routeThreat(waypoint) ? returnTo(anchor, ...args) : null;
+    };
+    const frontierPlan = candidate => {
+      const fresh = currentFrontier(candidate, freshFrontiers, observation.player);
+      // A local survey supersedes an unsupported old direction. Discarding an
+      // intent does not claim its old unknown point is now revealed.
+      if (!fresh && distance(candidate, origin) <= 48) return null;
+      const destination = { kind: 'frontier', x: fresh?.x ?? candidate.x, z: fresh?.z ?? candidate.z,
+        anchor: fresh ? navigation?.last ?? candidate.anchor : candidate.anchor };
+      const endpoint = fresh && (Number.isFinite(fresh.approach_x) && Number.isFinite(fresh.approach_z)
+        ? { x: fresh.approach_x, z: fresh.approach_z } : fresh);
+      if (endpoint && distance(endpoint, origin) >= 3 && distance(endpoint, origin) <= 35 && !failed(endpoint)) {
+        if (routeThreat(endpoint)) return null;
+        return command('move_to', { x: endpoint.x, z: endpoint.z }, `${reason} Approach the observed edge of revealed terrain.`,
+          { deficits, ...metadata(destination) });
+      }
+      const route = clearSearchReturn(candidate.anchor, `${reason} Return along observed ground to an unexplored direction.`, deficits,
+        { kind: 'frontier', x: candidate.x, z: candidate.z });
+      return route && { ...route, ...metadata(destination, true) };
+    };
+    // Keep the selected lookout/endpoint through food, light and task changes.
+    // Every leg still needs fresh native visibility or a witnessed graph edge.
+    const held = list(navigation?.destinations).find(entry => entry.need === need)
+      ?? (!list(navigation?.destinations).length && memory.return_target?.kind === 'frontier' ? memory.return_target : null);
+    if (held && distance(held, origin) > 3) {
+      if (held.kind === 'frontier') {
+        const candidate = frontiers.find(candidate => distance(candidate, held) < 3);
+        const plan = candidate && frontierPlan({ ...candidate, anchor: held.anchor });
+        if (plan && plan.status !== 'blocked') return plan;
+      } else {
+        const fresh = localRoutes.find(candidate => distance(candidate, held) < 2);
+        if (fresh && !routeThreat(fresh)) return command('move_to', { x: fresh.x, z: fresh.z },
+          `${reason} Continue the selected visible search route.`, { deficits, ...metadata(held) });
+        const route = clearSearchReturn(held.anchor, `${reason} Return to the selected search route.`, deficits);
+        if (route && route.status !== 'blocked') return { ...route, ...metadata(held, true) };
+      }
+    }
+    const terrainInterest = candidate => {
+      const terrain = candidate.terrain_class;
+      const preferences = {
+        cutgrass: { grassland: 20, savanna: 24 },
+        food: { rocky: -42, grassland: 20, forest: 8, savanna: 5, marsh: -8 },
+        goldnugget: { rocky: 32, forest: -6, savanna: -8 },
+        pigskin: { forest: 14, grassland: 10 },
+        meat: { savanna: 20, rocky: 14 },
+      };
+      return (preferences[need]?.[terrain] ?? 0) + (candidate.road === true ? 6 : 0);
+    };
+    const rank = (candidate, discovery, cost) => {
+      const searchedCount = searched.filter(entry => entry.sector === searchSector(candidate)).reduce((sum, entry) => sum + entry.visits, 0);
+      const novelty = visited.length ? Math.min(...visited.map(previous => distance(candidate, previous))) : 12;
+      return terrainInterest(candidate) + (discovery ? 32 : Math.min(16, novelty)) - searchedCount * 18 - cost / 8;
+    };
+    for (const candidate of frontiers) {
+      const plan = frontierPlan(candidate);
+      if (plan && plan.status !== 'blocked') candidates.push({ plan, score: rank(candidate, true, distance(candidate, origin)) });
+    }
+    // A revealed region gets a bounded local search, even across new tasks.
+    // No fog nearby is only local evidence; it never declares a biome complete.
+    if (localSearches < 3) for (const candidate of localRoutes) {
+      if (routeThreat(candidate)) continue;
+      const destination = { kind: 'local', x: candidate.x, z: candidate.z, anchor: navigation?.last };
+      candidates.push({ score: rank(candidate, false, distance(candidate, origin)),
+        plan: command('move_to', { x: candidate.x, z: candidate.z }, `${reason} Explore the visible local ground.`,
+          { deficits, ...metadata(destination) }) });
+    }
+    // A fully revealed region may have no nearby fog cue. A previously walked
+    // terrain transition is still a useful lookout for this need, once only.
+    const seenSectors = new Set(searched.map(entry => entry.sector));
+    const lookouts = list(navigation?.nodes).filter(candidate => terrainInterest(candidate) > 0
+      && distance(candidate, origin) > 8 && !failed(candidate) && !seenSectors.has(searchSector(candidate)))
+      .sort((a, b) => terrainInterest(b) - distance(b, origin) / 8 - terrainInterest(a) + distance(a, origin) / 8);
+    const considered = new Set();
+    for (const candidate of lookouts) {
+      const sector = searchSector(candidate);
+      if (considered.has(sector)) continue;
+      considered.add(sector);
+      if (considered.size > 8) break;
+      const destination = { kind: 'terrain', x: candidate.x, z: candidate.z, anchor: candidate.id };
+      const plan = clearSearchReturn(candidate.id, `${reason} Return along witnessed ground to a terrain lookout suited to ${need}.`, deficits);
+      if (plan && plan.status !== 'blocked') candidates.push({ score: terrainInterest(candidate) - distance(candidate, origin) / 8,
+        plan: { ...plan, ...metadata(destination, true) } });
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    if (candidates.length) return candidates[0].plan;
+    const threat = localRoutes.length && routeThreat(localRoutes[0]);
+    if (threat && !avoidedMobs.has(threat.prefab)) return obstructionPlan(localRoutes[0], { deficits });
+    return blocked(`${reason} The bounded local search has no remaining fresh route or reachable observed fog boundary.`, { deficits });
   }
 
   function obtain(prefab, desired, chain = [], safety = false) {
@@ -676,17 +935,30 @@ function planSurvivalStep(observation, goal, memory = {}) {
       return command('harvest', { target_id: String(source.target_id) }, `Collect ${prefab} (${missing} still needed).`,
         { deficits, ...(atNight && !holdingTorch ? { workspace: { x: source.x, z: source.z } } : {}) });
     }
-    const recipe = Object.entries(recipes).find(([name, value]) => !value.structure && (value.product ?? name) === prefab)?.[0];
-    if (recipe && !chain.includes(`recipe:${recipe}`)) return build(recipe, desired, chain, safety);
-    const work = targets.find(target => workActions.has(target.action)
+    // A twiggy tree in the dark cannot fund the very torch needed to chop it.
+    // Torch ingredients can still come from ordinary pickups or lit work.
+    const workForTorch = atNight && chain.includes('recipe:torch');
+    const usableWork = target => workActions.has(target.action)
+      && (!pigskinLandmarks.has(target.prefab) || target.approach?.reachable === true)
+      && (!workForTorch || (hasTorch(observation) && workspaceLit(observation, target)));
+    const work = targets.find(target => usableWork(target)
       && (target.product === prefab || list(target.products).includes(prefab)));
     if (work) return workResource(work, prefab, desired, chain, safety);
-    const unsafeSource = observedTargets.find(target => (pickupActions.has(target.action) || workActions.has(target.action))
-      && (target.product === prefab || list(target.products).includes(prefab)) && threatOnApproach(observation, target));
+    const recipe = Object.entries(recipes).find(([name, value]) => !value.structure && value.supported !== false
+      && (value.product ?? name) === prefab)?.[0];
+    if (recipe && !chain.includes(`recipe:${recipe}`)) return build(recipe, desired, chain, safety);
+    const unsafeSource = observedTargets.find(target => (pickupActions.has(target.action) || usableWork(target))
+      && !(prefab === 'pigskin' && pigskinLandmarks.has(target.prefab))
+      && (target.product === prefab || list(target.products).includes(prefab)) && routeThreat(target));
     if (unsafeSource) return obstructionPlan(unsafeSource, { deficits });
     if (prefab === 'meat') return huntMeat();
-    const route = returnToResource(target => target.products.includes(prefab), prefab, deficits, chain, safety);
+    const route = returnToResource(target => target.products.includes(prefab)
+      && (prefab !== 'pigskin' || !pigskinLandmarks.has(target.prefab)), prefab, deficits, chain, safety);
     if (route) return route;
+    if (prefab === 'pigskin') {
+      const landmark = scoutPigskinLandmark(deficits, chain, safety);
+      if (landmark) return landmark;
+    }
     return explore(`No collectable ${prefab} is currently observed.`, deficits);
   }
 
@@ -703,13 +975,39 @@ function planSurvivalStep(observation, goal, memory = {}) {
       return build(tool, count(observation, tool) + 1, chain, safety);
     }
     const light = prepareWorkspace(work);
-    if (light) return light;
+    if (light) return { ...light, preparing_workspace: { x: work.x, z: work.z } };
     const extra = { deficits, ...(atNight ? { workspace: { x: work.x, z: work.z } } : {}) };
+    // A resident can emerge only after its house is demolished. An empty
+    // threat list while approaching the structure does not rule that out.
+    const exposed = work.prefab === 'pighouse' || (work.prefab === 'pighead' && list(observation.threats).some(t =>
+      (t.prefab === 'pigman' || t.prefab === 'pigguard') && validPoint(t) && distance(t, work) <= 12));
+    if (tool === 'hammer' && exposed && !isEquipped('footballhat') && !isEquipped('armorwood')) {
+      const helmet = availableItem('footballhat');
+      if (helmet) return command('equip', { item_id: String(helmet.item_id) }, 'Equip the helmet before exposed hammer work.', extra);
+      const suit = availableItem('armorwood');
+      if (suit) {
+        const pack = observation.inventory?.equipped?.body;
+        if (pack?.prefab === 'backpack') {
+          if (item.location === 'backpack') return command('equip', { item_id: String(item.item_id) },
+            'Take the hammer out of the backpack before changing body armor.', extra);
+          if (atNight && !items(observation).some(i => i.location !== 'backpack' && i.prefab === 'torch' && torchRemaining(i) > 0.2)) {
+            return waiting('Keep the backpack on until a portable night light can be retained during the armor swap.');
+          }
+          if (suit.location === 'backpack' && observation.inventory.main_free_slots === 0) {
+            return blocked('The log suit is inside the backpack and all ordinary slots are full; a free slot is needed to recover both items.');
+          }
+          extra.park_backpack = { target_id: String(pack.item_id), x: observation.player.x, z: observation.player.z,
+            anchor: memory.navigation?.last ?? null, site: { x: work.x, z: work.z },
+            has_food: edibleItems(observation).some(i => i.location === 'backpack') };
+        }
+        return command('equip', { item_id: String(suit.item_id) }, 'Put on the log suit before hammering the exposed structure.', extra);
+      }
+    }
     if (String(observation.inventory?.equipped?.hands?.item_id) !== String(item.item_id)) return command('equip', { item_id: String(item.item_id) }, `Equip ${tool} to ${work.action.toLowerCase()} ${work.prefab}.`, extra);
     return command('work', { target_id: String(work.target_id) }, `${work.action} ${work.prefab}; collect its drops afterward.`, extra);
   }
 
-  function build(requested, desired = 1, chain = [], safety = false) {
+  function build(requested, desired = 1, chain = [], safety = false, localStation = false) {
     const name = recipeName(requested);
     if (name === 'backpack') {
       const pickup = pickupBackpack(desired);
@@ -719,14 +1017,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (!recipe) return blocked(`Recipe ${name} is not available in the current client observation.`);
     if (recipe.supported === false) return blocked(`Recipe ${name} is known, but native crafting for it is not implemented yet.`);
     const product = recipe.product ?? name;
-    if (recipe.structure && structures.some(structure => structure.prefab === product)) return null;
+    if (recipe.structure && !localStation && structures.some(structure => structure.prefab === product)) return null;
     if (!recipe.structure && count(observation, product) >= desired) return null;
     if (chain.includes(`recipe:${name}`) || chain.length > 12) return blocked(`Recipe dependency cycle while preparing ${name}.`);
     if (!ingredients(name).length) return blocked(`Recipe ${name} has no readable ingredient requirements.`);
     const nextChain = [...chain, `recipe:${name}`];
+    const firstWorkTool = chain.at(-1)?.startsWith('resource:') && Object.values(toolForAction).includes(name) && !availableItem(name);
+    const firstLightOnly = firstWorkTool && (safety || firstWorkToolReady(name));
+    const stockForCraft = prefab => firstLightOnly ? firstLightStock(prefab) : !safety && name !== 'torch' ? reserveAmount(prefab) : 0;
     const deficits = (recipe.buffered ? [] : ingredients(name)).map(ingredient => ({
       prefab: ingredient.prefab,
-      amount: Math.max(0, ingredient.amount + (!safety && name !== 'torch' ? reserveAmount(ingredient.prefab) : 0) - count(observation, ingredient.prefab)),
+      amount: Math.max(0, ingredient.amount + stockForCraft(ingredient.prefab) - count(observation, ingredient.prefab)),
     })).filter(ingredient => ingredient.amount > 0);
     for (const ingredient of deficits) {
       const plan = obtain(ingredient.prefab, count(observation, ingredient.prefab) + ingredient.amount, nextChain, safety);
@@ -735,24 +1036,37 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (!recipe.can_build) {
       if (recipe.needs_prototyper) {
         const requiredScience = Math.max(1, Number(recipe.technology?.SCIENCE) || 1);
-        const machinePrefab = requiredScience >= 2 ? 'researchlab2' : 'researchlab';
-        const machine = prioritizeReturn(structures.filter(structure => prototypers[structure.prefab] >= requiredScience), 'structure')[0];
-        if (!machine && name !== machinePrefab) return build(machinePrefab, 1, nextChain, safety);
-        if (machine && distance(machine, observation.player) > 3) {
-          if (atNight && !holdingTorch) return blocked('Equip light before returning to the prototyping machine.');
-          const length = distance(machine, observation.player);
-          // Previously observed long routes need new local waypoints; do not
-          // assume unseen terrain remains passable just because a base is known.
-          if (length > 35) {
-            const remembered = memory.navigation?.structures.find(structure => structure.prefab === machine.prefab
-              && distance(structure, machine) < 1);
-            const route = remembered && returnTo(remembered.anchor, `Return along observed ground to ${machine.prefab} to prototype ${name}.`, [],
-              { kind: 'structure', target_id: String(remembered.target_id) });
-            return route ?? blocked('The known prototyping machine has no connected observed return route; explore back toward it.');
-          }
-          const x = machine.x + (observation.player.x - machine.x) / length * 2;
-          const z = machine.z + (observation.player.z - machine.z) / length * 2;
-          return command('move_to', { x, z }, `Approach the known ${machine.prefab} to prototype ${name}.`);
+        // The fallback can clear a blocking ordinary spider or hound. The
+        // hazard filter preserves an attacking, pursuing or transformed pig
+        // even when a native hostile tag on its own would be insufficient.
+        const threats = actionableThreats(observation);
+        const hardStationThreats = threats.filter(t => !manageableMobs.has(t.prefab) || t.prefab === 'pigman' || t.werepig === true);
+        const hardObservation = { ...observation, threats: hardStationThreats };
+        const choice = choosePrototyper({ requiredScience, stations: structures, observation, memory,
+          targets, available: prefab => Math.max(0, count(observation, prefab) - reserveAmount(prefab)
+            - (ingredients(name).find(ingredient => ingredient.prefab === prefab)?.amount ?? 0)),
+          canCarry: prefab => canCarry(observation, prefab), tool: availableItem, unsafe: (from, to) => Boolean(routeThreat(to, undefined, from)),
+          hardObstruction: hardStationThreats.length < threats.length ? (from, to) => Boolean(guardSiteOnApproach(memory.navigation, from, to)
+            || threatOnApproach(hardObservation, to, undefined, from)) : null });
+        if (choice.kind === 'blocked') {
+          return blocked('The known alchemy engine has no safe observed route or fresh scouting leg. Reacquire a route to it before prototyping.');
+        }
+        const decision = { choice: choice.kind === 'build' ? 'build_local' : choice.route?.kind === 'scout' ? 'scout' : 'return',
+          station: choice.station ? { x: choice.station.x, z: choice.station.z } : null,
+          route_cost: choice.route_cost ?? null, local_cost: choice.local_cost ?? null };
+        if (choice.kind === 'build' && choice.recipe !== name) {
+          const local = build(choice.recipe, 1, nextChain, safety, true);
+          if (local) return { ...local, station_decision: { ...decision, recipe: choice.recipe } };
+        }
+        if (choice.kind === 'return') {
+          const { route, station } = choice;
+          const reason = route.kind === 'scout'
+            ? `Scout a safe connection toward the known ${station.prefab} to prototype ${name}.`
+            : `Follow the safe route to the known ${station.prefab} to prototype ${name}.`;
+          return command('move_to', { x: route.x, z: route.z }, reason, {
+            navigation: route, ...(route.exploration ? { exploration: route.exploration } : {}),
+            station_decision: decision, return_target: { kind: 'structure', target_id: String(station.target_id), anchor: station.anchor },
+          });
         }
         const startup = memory.prototyper_startup;
         const newlyBuilt = startup && structuresIn(observation).find(structure =>
@@ -775,9 +1089,11 @@ function planSurvivalStep(observation, goal, memory = {}) {
     // light before them would spend a torch and immediately abandon it.
     if (atNight && !safety && name !== 'torch') {
       const light = prepareWorkspace();
-      if (light) return light;
+      if (light) return { ...light, preparing_workspace: { x: observation.player.x, z: observation.player.z } };
     }
     const args = { recipe: name };
+    if (memory.autumn_progression && name === 'researchlab' && !structures.some(station =>
+      ['firepit', 'researchlab2'].includes(station.prefab) && distance(station, observation.player) <= 12)) args.temporary = true;
     if (recipe.structure && validPoint(recipe.placement)) Object.assign(args, { x: recipe.placement.x, z: recipe.placement.z });
     return command('craft', args, `Craft ${name} using the native builder.`, { preparing: name, deficits,
       ...(atNight && !safety && name !== 'torch' ? { workspace: { x: observation.player.x, z: observation.player.z } } : {}) });
@@ -794,14 +1110,30 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const remembered = returnToResource(target => pickupActions.has(target.action)
       && target.products.some(product => safeFoods.has(product)), 'food',
     [{ prefab: 'food_hunger', amount: Math.max(0, foodReserveHunger - carriedFoodHunger(observation)) }]);
-    if (remembered) return { ...remembered, safety: remembered.safety ?? 'food' };
+    const rememberedBlocker = remembered?.navigation && routeThreat(remembered.navigation);
+    const unsupported = threat => threat && !manageableMobs.has(threat.prefab) && threat.targeting_player !== true;
+    if (remembered && !(remembered.status === 'blocked' && unsupported(rememberedBlocker))) {
+      return { ...remembered, safety: remembered.safety ?? 'food' };
+    }
     const unsafe = observedTargets.find(target => pickupActions.has(target.action) && safeFoods.has(target.product)
-      && threatOnApproach(observation, target));
-    if (unsafe) return obstructionPlan(unsafe);
+      && routeThreat(target));
+    if (unsafe) {
+      const obstruction = obstructionPlan(unsafe);
+      if (obstruction.status !== 'blocked' || !unsupported(routeThreat(unsafe))) return obstruction;
+    }
     return { ...explore(reason, [{ prefab: 'food_hunger', amount: foodReserveHunger - carriedFoodHunger(observation) }]), safety: 'food' };
   }
 
-  function shoppingList() {
+  function beforeDeparture(plan) {
+    if (!memory.autumn_progression || memory.station_salvage || goal.type === 'retreat' || plan.emergency_escape
+      || (plan.safety && (plan.safety !== 'food' || hungry(observation, 35) || !foodItem(observation)))) return plan;
+    const pack = packForDeparture({ plan, observation, targets, navigation: memory.navigation, pendingRecipes: memory.pending_prototypes,
+      available: prefab => count(observation, prefab) - reserveAmount(prefab),
+      canCarry: prefab => canCarry(observation, prefab), tool: availableItem, unsafe: routeThreat });
+    return pack ? command(pack.verb, pack.args, pack.reason) : plan;
+  }
+
+  function shoppingList(selectedPlan) {
     const wanted = new Map(reserve.map(({ prefab, amount }) => [prefab, amount]));
     const recipesByProduct = new Map(Object.entries(recipes).filter(([, recipe]) => !recipe.structure && recipe.supported !== false)
       .map(([name, recipe]) => [recipe.product ?? name, name]));
@@ -811,13 +1143,16 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const newlyMissing = Math.max(0, before + amount - count(observation, prefab))
         - Math.max(0, before - count(observation, prefab));
       const name = recipesByProduct.get(prefab);
+      // A current usable source takes priority over alternate crafting inputs.
+      if (targets.some(target => (pickupActions.has(target.action) || workActions.has(target.action))
+        && [target.product, ...list(target.products)].includes(prefab))) return;
       if (!newlyMissing || !name || chain.includes(name) || chain.length >= 12) return;
       const batches = Math.ceil(newlyMissing / Math.max(1, recipes[name].amount ?? 1));
       for (const ingredient of ingredients(name)) requireProduct(ingredient.prefab, ingredient.amount * batches, [...chain, name]);
     }
-    function requireRecipe(name, desired = 1) {
+    function requireRecipe(name, desired = 1, localStation = false) {
       const recipe = recipes[name];
-      if (!recipe || recipe.buffered || (recipe.structure && structures.some(value => value.prefab === (recipe.product ?? name)))) return;
+      if (!recipe || recipe.buffered || (recipe.structure && !localStation && structures.some(value => value.prefab === (recipe.product ?? name)))) return;
       if (recipe.needs_prototyper) {
         const science = Math.max(1, Number(recipe.technology?.SCIENCE) || 1);
         const prototype = science >= 2 ? 'researchlab2' : 'researchlab';
@@ -831,6 +1166,11 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (goal.type === 'science_and_backpack') {
       requireRecipe('researchlab');
       if (!preparingMachineAndPack) requireRecipe('backpack');
+    }
+    const chosen = selectedPlan?.station_decision;
+    if (chosen?.choice === 'build_local' && structures.some(station => station.prefab === chosen.recipe
+      || (chosen.recipe === 'researchlab' && station.prefab === 'researchlab2'))) {
+      requireRecipe(chosen.recipe, 1, true);
     }
     if (goal.type === 'survive') {
       for (const [prefab, amount] of Object.entries(starterReserves)) wanted.set(prefab, Math.max(wanted.get(prefab) ?? 0, amount));
@@ -896,16 +1236,18 @@ function planSurvivalStep(observation, goal, memory = {}) {
   function opportunisticWork(wanted, normalPlan) {
     if ((normalPlan.command?.verb !== 'move_to' && !normalPlan.before_move) || normalPlan.combat_target || normalPlan.detour) return normalPlan;
     const source = targets.find(target => ['CHOP', 'MINE'].includes(target.action) && validPoint(target)
-      && distance(target, observation.player) <= opportunisticRadius
       && [target.product, ...list(target.products)].some(prefab => count(observation, prefab) < (wanted.get(prefab) ?? 0)
         && canCarry(observation, prefab))
       && (() => {
         const tool = target.required_tool ?? toolForAction[target.action];
+        // A directly reachable twiggy tree can replace the twig spent on its
+        // axe. Finish that useful work instead of scouting for loose tool
+        // ingredients. Other incidental work stays within the normal radius.
+        if (distance(target, observation.player) > opportunisticRadius
+          && !(target.approach?.reachable === true && ingredients(tool).some(({ prefab }) =>
+            (target.product === prefab || list(target.products).includes(prefab)) && count(observation, prefab) < reserveAmount(prefab)))) return false;
         const owned = availableItem(tool);
-        const readyTool = recipes[tool]?.can_build && recipes[tool].supported !== false && canCarry(observation, tool)
-          && ingredients(tool).length && ingredients(tool).every(ingredient =>
-            count(observation, ingredient.prefab) >= ingredient.amount + reserveAmount(ingredient.prefab));
-        if (!owned && !readyTool) return false;
+        if (!owned && !firstWorkToolReady(tool)) return false;
         if (!atNight) return true;
         if (workspaceLit(observation, target) && hasTorch(observation)) return true;
         // Optional work must never search for setup ingredients or place a
@@ -972,7 +1314,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (holdingTorch && fire?.can_build && fire.supported !== false && validPoint(fire.placement)
       && distance(fire.placement, observation.player) <= 3 && ingredients('campfire').length
       && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount)) {
-      const obstruction = threatOnApproach(observation, fire.placement, opponent?.target_id);
+      const obstruction = routeThreat(fire.placement, opponent?.target_id);
       if (obstruction) return blocked(`The emergency campfire placement has an obstructed approach. ${threatReason(obstruction)}`);
       return { ...command('craft', { recipe: 'campfire', x: fire.placement.x, z: fire.placement.z },
         'Build one immediately affordable campfire under the remaining torch light, then shelter until dawn.',
@@ -999,9 +1341,10 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (goal.type === 'retreat') {
     const origin = observation.player;
     if (!validPoint(origin)) return blocked('Retreat requires a current player position.');
-    const threats = list(observation.threats);
+    const threats = actionableThreats(observation);
     if (threats.some(threat => !validPoint(threat))) return blocked('Retreat requires positions for all observed threats.');
-    if (threats.every(threat => distance(origin, threat) >= 35)) {
+    if (threats.every(threat => distance(origin, threat) >= 35
+      && !(avoidedMobs.has(threat.prefab) && threat.targeting_player === true))) {
       return { status: 'succeeded', reason: 'No observed threat is within the 35-unit observation range; retreat is complete.' };
     }
     const exits = retreatExits(observation, memory);
@@ -1037,7 +1380,10 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   if (opponent) return engage(opponent, `Clear the observed ${opponent.prefab} targeting or immediately blocking the player, then resume the current goal.`);
 
-  if (hungry(observation, 35)) {
+  const parked = memory.parked_backpack;
+  const hungryForPackedFood = parked?.has_food && hungry(observation, 35) && !foodItem(observation)
+    && targets.some(t => t.prefab === 'backpack' && String(t.target_id) === parked.target_id && t.approach?.reachable === true);
+  if (hungry(observation, 35) && !hungryForPackedFood) {
     const food = foodItem(observation);
     if (food) return { ...command('eat', { item_id: String(food.item_id) }, `Eat ${food.prefab} to maintain hunger.`), safety: 'food' };
     return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
@@ -1045,6 +1391,84 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (observation.player.health?.current < 130) {
     const healing = edibleItems(observation).find(item => ['butterflywings', 'butter'].includes(item.prefab));
     if (healing) return { ...command('eat', { item_id: String(healing.item_id) }, 'Use carried butterfly food for healing before continuing.'), safety: 'food' };
+  }
+
+  if (parked && validPoint(parked) && validPoint(parked.site)) {
+    const resolved = reason => ({ ...planSurvivalStep(observation, goal, { ...memory, parked_backpack: null }),
+      backpack_resolved: reason });
+    if (String(observation.inventory?.equipped?.body?.item_id) === parked.target_id) return resolved('equipped');
+    const desired = goal.type === 'gather' && goal.product === 'pigskin' ? goal.count
+      : goal.type === 'craft' ? ingredients(goal.recipe).find(i => i.prefab === 'pigskin')?.amount : 0;
+    if (!hungryForPackedFood && count(observation, 'pigskin') < desired) {
+      // Finish the protected job and pick up its output while still armored.
+      const source = targets.find(t => pigskinLandmarks.has(t.prefab) && t.action === 'HAMMER' && t.approach?.reachable === true
+        && validPoint(t) && distance(t, parked.site) < 1);
+      if (source && availableItem('hammer')) return workResource(source, 'pigskin', desired);
+      const skin = targets.find(t => t.product === 'pigskin' && t.action === 'PICKUP' && t.approach?.reachable === true
+        && validPoint(t) && distance(t, parked.site) <= 10);
+      // Native backpack pickup puts the suit into ordinary inventory BEFORE
+      // attaching the bag. Keep its last slot available for that handoff.
+      const canStack = items(observation).some(i => i.prefab === 'pigskin' && i.count < i.max_stack);
+      if (skin && canCarry(observation, 'pigskin') && (canStack || observation.inventory.free_slots !== 1)) {
+        return command('harvest', { target_id: String(skin.target_id) }, 'Collect the pigskin while still protected by the log suit.');
+      }
+    }
+    const ground = list(observation.targets).find(t => t.prefab === 'backpack' && String(t.target_id) === parked.target_id);
+    if (ground?.action === 'PICKUP' && ground.approach?.reachable === true && !failedTargets.has(parked.target_id)
+      && !routeThreat(ground) && !mobileHazardOnApproach(memory.navigation, observation.player, ground)) {
+      if (observation.inventory?.full && !(observation.inventory.free_slots > 0)) {
+        return blocked('A free ordinary inventory slot is needed to stow the log suit when picking up the parked backpack.');
+      }
+      return command('harvest', { target_id: parked.target_id }, 'Pick up and re-equip the same backpack left for protected hammer work.');
+    }
+    if (!ground && Array.isArray(observation.targets) && distance(observation.player, parked) <= 4
+      && observation.player.in_light !== false && observation.world?.phase !== 'night') {
+      return resolved('missing_on_close_inspection');
+    }
+    const route = stationRoute(memory.navigation, observation, { ...parked, prefab: 'backpack' },
+      { failedMoves: memory.failed_moves, unsafe: (from, to) => Boolean(routeThreat(to, undefined, from)) });
+    if (route) return command('move_to', { x: route.x, z: route.z }, 'Return along observed land to recover the backpack left before hammering.',
+      { navigation: route, ...(route.exploration ? { exploration: route.exploration } : {}) });
+    return blocked('The parked backpack has no verified safe pickup or return route from here.');
+  }
+
+  // Keep collecting the spare's inputs even after the original rock or tree
+  // leaves sight. Daybreak, a newly lit worksite or actual spare ends the outing.
+  if (atNight && Number.isInteger(memory.work_spare_day) && memory.work_spare_day === observation.world.day && usableTorches === 1
+    && list(observation.player.skills).includes('wilson_torch_7') && !workspaceLit(observation)) return prepareWorkSpare();
+
+  const salvage = memory.station_salvage;
+  if (memory.autumn_progression && salvage && (!atNight || workspaceLit(observation, salvage))) {
+    const remaining = new Set(salvage.drops.map(drop => drop.prefab));
+    const originalIds = new Set(salvage.drops.map(drop => drop.target_id));
+    const incomplete = reason => ({ status: 'incomplete', x: salvage.x, z: salvage.z, remaining: [...remaining], reason });
+    const retire = reason => ({ ...planSurvivalStep(observation, goal, { ...memory, station_salvage: null }),
+      station_salvage_outcome: incomplete(reason) });
+    if (guardSiteAt(memory.navigation, salvage) || actionableThreats(observation).some(threat =>
+      avoidedMobs.has(threat.prefab) && validPoint(threat) && distance(threat, salvage) <= 10)) {
+      return retire('A frog or pig guard covers the last-seen salvage. Abandon this pickup route.');
+    }
+    const drop = targets.filter(t => t.action === 'PICKUP' && t.approach?.reachable === true
+      && remaining.has(t.product) && validPoint(t) && distance(t, salvage) <= 8 && canCarry(observation, t.product))
+      .sort((a, b) => Number(originalIds.has(String(b.target_id))) - Number(originalIds.has(String(a.target_id))))[0];
+    if (drop) return command('harvest', { target_id: String(drop.target_id) }, 'Recover the observed science machine salvage at its worksite.');
+
+    if (remaining.size && distance(observation.player, salvage.lookout) > 3) {
+      const route = stationRoute(memory.navigation, observation, { prefab: 'researchlab_salvage',
+        ...salvage.lookout, anchor: salvage.anchor }, { failedMoves: memory.failed_moves, unsafe: (from, to) => Boolean(routeThreat(to, undefined, from)) });
+      if (route) return looseGearPickup() ?? command('move_to', { x: route.x, z: route.z },
+        'Return along safe observed ground to inspect the temporary science machine salvage.',
+        { navigation: route, ...(route.exploration ? { exploration: route.exploration } : {}) });
+      return retire('No safe route or fresh scouting leg reaches the last-seen salvage.');
+    }
+    if (!recipes.researchlab2?.buffered && !recipes.researchlab?.buffered && recipes.researchlab?.can_build
+      && ingredients('researchlab').length && failureCount('precraft', { recipe: 'researchlab' }) < 2
+      && ingredients('researchlab').every(item => count(observation, item.prefab) >= item.amount + reserveAmount(item.prefab))) {
+      const plan = command('precraft', { recipe: 'researchlab' }, 'Pre-craft the replacement science machine for the next field stop.');
+      return remaining.size ? { ...plan, station_salvage_outcome: incomplete('Inspected the worksite; use carried materials to replace missing salvage.') } : plan;
+    }
+    return retire(remaining.size ? 'Inspected the worksite; remaining salvage is absent or inaccessible.'
+      : 'The recovered materials and current reserves cannot fund a usable field kit.');
   }
 
   let goalPlan;
@@ -1073,9 +1497,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     goalPlan = () => build(name, desired);
   } else if (goal.type === 'science_and_backpack') {
-    const machine = structures.some(structure => structure.prefab === 'researchlab');
+    const machine = structures.some(structure => prototypers[structure.prefab]) || recipes.researchlab?.buffered || recipes.researchlab2?.buffered;
     const backpack = availableItem('backpack');
-    if (machine && backpack && isEquipped('backpack')) return { status: 'succeeded', reason: 'A science machine has been observed and the backpack is equipped.' };
+    if (machine && backpack && isEquipped('backpack')) return { status: 'succeeded', reason: 'Science is available from a placed or buffered station and the backpack is equipped.' };
     const pickup = pickupBackpack();
     if (pickup) return pickup;
     goalPlan = () => {
@@ -1103,7 +1527,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     };
   } else if (goal.type === 'scout') {
     if (goal.prefab !== 'spider') return blocked('Scout currently supports ordinary spiders only.');
-    const target = [...list(observation.threats), ...observedTargets].find(entity => entity.prefab === 'spider'
+    const target = [...actionableThreats(observation), ...observedTargets].find(entity => entity.prefab === 'spider'
       && entity.attackable === true && entity.target_id && validPoint(entity)
       && distance(entity, observation.player) >= 8 && distance(entity, observation.player) <= 35);
     if (target) return { status: 'succeeded', reason: 'An attackable ordinary spider is currently observed; decide whether to begin combat.',
@@ -1122,7 +1546,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         const destination = { x: den.x + (observation.player.x - den.x) / length * 12,
           z: den.z + (observation.player.z - den.z) / length * 12 };
         if (list(memory.failed_moves).some(failed => distance(destination, failed) < 5)
-          || threatOnApproach(observation, destination)) continue;
+          || routeThreat(destination)) continue;
         return command('move_to', destination, 'Approach the visible spider den to a twelve-unit stand-off without attacking it.', extra);
       }
       const rememberedDens = prioritizeReturn(list(memory.navigation?.structures).filter(den => den.prefab === 'spiderden'
@@ -1197,7 +1621,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         'Craft the ready pickaxe before the first torch, preserving the ingredients for immediate light.');
     }
   }
-  let reservePlan;
+  let reservePlan, duskSpare;
   if (!atNight) {
     if (!recipes.torch && !hasTorch(observation)) return blocked('The client has not supplied the torch recipe needed for survival planning.');
     for (const ingredient of reserve) {
@@ -1215,11 +1639,25 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     if (observation.world?.phase === 'dusk' && usableTorches < 2
       && ingredients('torch').length && ingredients('torch').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount)) {
-      return { ...build('torch', count(observation, 'torch') + 1, [], true),
+      const light = { ...build('torch', count(observation, 'torch') + 1, [], true),
         reason: 'Craft the night torch reserve and keep it stowed until actual night.', safety: 'light' };
+      if (!usableTorches) return light;
+      duskSpare = light;
     }
   }
   const normalPlan = goalPlan() ?? blocked('The goal has no executable next step; inspect the observation.');
+  if (duskSpare) {
+    const work = opportunisticWork(shoppingList(normalPlan), normalPlan);
+    const tool = work.command?.args.recipe;
+    const competesForTool = work.command?.verb === 'craft' && Object.values(toolForAction).includes(tool) && firstWorkToolReady(tool)
+      && ingredients(tool).some(({ prefab, amount }) =>
+        count(observation, prefab) < amount + (ingredients('torch').find(i => i.prefab === prefab)?.amount ?? 0));
+    return competesForTool ? work : duskSpare;
+  }
+  if (goal.type !== 'recover' && normalPlan.safety !== 'light') {
+    const pickup = looseGearPickup();
+    if (pickup) return pickup;
+  }
   const reserveTarget = reservePlan?.command?.verb === 'harvest'
     ? targets.find(target => String(target.target_id) === reservePlan.command.args.target_id) : null;
   const nearbyReserve = reserveTarget && reserveTarget.distance <= opportunisticRadius;
@@ -1237,13 +1675,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const hunger = observation.player.hunger?.current;
     const needsOutingFood = Number.isFinite(hunger) && hunger + foodHunger <= 90;
     const food = collectFood(`Replenish the food reserve (${foodHunger.toFixed(1)} of ${foodReserveHunger} hunger carried).`, needsOutingFood);
-    if (food) return foodOuting(food);
+    if (food) return beforeDeparture(foodOuting(food));
   }
   if (normalPlan.safety === 'light' && !normalPlan.before_move) return normalPlan;
   if (goal.type === 'scout') return preferredPlan;
   const butterfly = !['hunt', 'recover'].includes(goal.type) && opportunisticButterfly(foodHunger);
   if (butterfly) return butterfly;
-  const wanted = shoppingList();
+  const wanted = shoppingList(normalPlan);
   const pickup = opportunisticPickup(wanted, preferredPlan);
-  return pickup === preferredPlan ? opportunisticWork(wanted, preferredPlan) : pickup;
+  return beforeDeparture(pickup === preferredPlan ? opportunisticWork(wanted, preferredPlan) : pickup);
 }

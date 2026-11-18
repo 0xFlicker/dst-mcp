@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isTransientBusyFailure, manageableMobs } from './survival.mjs';
-import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge } from './navigation.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isTransientBusyFailure, manageableMobs, avoidedMobs, resourceNeed } from './survival.mjs';
+import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 
@@ -13,6 +13,7 @@ export class SurvivalTasks {
     this.active = null;
     this.navigation = createNavigation();
     this.navigationSession = null;
+    this.navigationKey = null;
     this.observedAt = null;
   }
 
@@ -86,16 +87,30 @@ export class SurvivalTasks {
 
   }
 
-  update() {
+  captureObservation() {
     const b = this.bridge;
-    if (this.navigationSession !== b.session) {
-      this.navigation = createNavigation();
+    const key = worldNavigationKey(b.observation?.world);
+    // Frontend/loading packets cannot replace a known world's cached map.
+    if (!key && b.lifecycle !== 'in_game') {
+      this.navigation = { ...this.navigation, last: null };
+      return;
+    }
+    if (key !== this.navigationKey || this.navigationSession !== b.session) {
+      if (this.navigationKey) b.navigationStore.set(this.navigationKey, snapshotNavigation(this.navigation));
+      const stored = key && b.navigationStore.get(key);
+      this.navigation = stored ? restoreNavigation(stored) : createNavigation();
+      this.navigationKey = key;
       this.navigationSession = b.session;
     } else if (this.observedAt !== null && b.clock() - this.observedAt >= 5000) {
       this.navigation = { ...this.navigation, last: null };
     }
     this.observedAt = b.clock();
     this.navigation = observeNavigation(this.navigation, b.observation);
+    if (key) b.navigationStore.set(key, snapshotNavigation(this.navigation));
+  }
+
+  update() {
+    const b = this.bridge;
     const job = this.active;
     if (!job) return;
     job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock() };
@@ -128,14 +143,15 @@ export class SurvivalTasks {
       && !(job.plan?.combat_target != null && String(threat.target_id) === String(job.plan.combat_target))) };
     const nearbyThreat = observedThreatWithin(avoidance, 20);
     const closeThreat = observedThreatWithin(avoidance, 8.001);
+    const pursuingAvoided = (b.observation.threats ?? []).some(threat => avoidedMobs.has(threat.prefab) && threat.targeting_player === true);
     const continuingEscape = (job.goal.type === 'retreat' || job.emergency_retreat)
       && child?.verb === 'move_to' && !terminal.has(child.status)
       && safeRetreatRoute(b.observation, child.args, false, job.plan?.retreat_route);
     // A currently valid short remainder is still an escape even when the new
     // local exploration grid exposes no additional >=5-unit departure.
-    const escapeAvailable = health > 0 && nearbyThreat
+    const escapeAvailable = health > 0 && (nearbyThreat || pursuingAvoided)
       && (continuingEscape || retreatExits(b.observation, job.memory).length > 0);
-    if (closeThreat && job.goal.type !== 'retreat' && !job.emergency_retreat) {
+    if ((closeThreat || pursuingAvoided) && job.goal.type !== 'retreat' && !job.emergency_retreat) {
       if (!escapeAvailable) {
         this.finish(job, 'failed', 'A dangerous creature has no currently observed clear escape route.', 'blocked');
         b.cancelNative('No observed emergency escape route.');
@@ -143,7 +159,8 @@ export class SurvivalTasks {
       }
       job.emergency_retreat = true;
       job.memory.return_target = null;
-      job.reason = 'A dangerous creature is close; go around it before resuming the task.';
+      job.reason = pursuingAvoided ? 'Run away from the pursuing frog or pigguard until clear, then resume the useful objective.'
+        : 'A dangerous creature is close; go around it before resuming the task.';
       if (child && !terminal.has(child.status)) {
         b.cancelNative(job.reason);
         return;
@@ -152,11 +169,16 @@ export class SurvivalTasks {
     const retreating = job.goal.type === 'retreat' || Boolean(job.emergency_retreat);
     if (child && !terminal.has(child.status)) {
       if (['harvest', 'work', 'move_to', 'attack'].includes(child.verb) || job.plan?.workspace) {
+        const candidates = child.args?.pack_station ? b.observation.structures : b.observation.targets;
         const interrupt = survivalInterrupt(b.observation, { retreat: retreating,
           hunt: job.goal.type === 'hunt', combatTarget: job.plan?.combat_target,
           emergencyEscape: job.plan?.emergency_escape,
-          workspace: job.plan?.workspace,
-          destination: child.verb === 'move_to' ? child.args : b.observation.targets?.find(target => String(target.target_id) === String(child.args?.target_id)),
+          opportunisticLoot: child.verb === 'move_to' && !retreating && !job.memory.station_salvage
+            && (!job.plan?.safety || job.plan.safety === 'food')
+            && !job.plan?.combat_target && job.goal.type !== 'recover',
+          failedTargets: job.memory.failed_targets,
+          workspace: job.plan?.workspace, navigation: this.navigation,
+          destination: child.verb === 'move_to' ? child.args : candidates?.find(target => String(target.target_id) === String(child.args?.target_id)),
           ...(retreating ? { retreatRoute: job.plan?.retreat_route } : {}) });
         if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety)) {
           job.reason = interrupt.reason;
@@ -181,6 +203,8 @@ export class SurvivalTasks {
         if (job.plan?.scout_den) job.memory.failed_scout_dens =
           [...new Set([...(job.memory.failed_scout_dens ?? []), job.plan.scout_den])].slice(-32);
       }
+      if (!isTransientBusyFailure(child)) this.navigation = recordNavigationResult(this.navigation, child, b.observation, job.plan, resourceNeed(child.result?.product));
+      if (this.navigationKey) b.navigationStore.set(this.navigationKey, snapshotNavigation(this.navigation));
       job.memory.navigation = this.navigation;
       job.history.push(b.publicAction(child));
       if (job.history.length > 20) job.history.shift();
@@ -193,7 +217,21 @@ export class SurvivalTasks {
       job.emergency_retreat = false;
       plan = planSurvival(b.observation, job.goal, job.memory);
     }
-    job.memory.return_target = plan.return_target ?? null;
+    job.memory.work_spare_day = plan.work_spare_day;
+    if (plan.backpack_resolved) job.memory.parked_backpack = null;
+    if (plan.station_salvage_outcome) {
+      job.memory.station_salvage = null;
+      b.trace({ event: 'station_salvage_outcome', task_id: job.id, play_id: job.playId,
+        outcome: plan.station_salvage_outcome });
+    }
+    job.memory.return_target = plan.return_target ?? job.memory.return_target ?? null;
+    this.navigation = commitNavigationPlan(this.navigation, plan);
+    job.memory.navigation = this.navigation;
+    if (plan.station_decision && plan.station_decision.choice !== job.lastStationChoice) {
+      job.lastStationChoice = plan.station_decision.choice;
+      b.trace({ event: 'station_decision', task_id: job.id, play_id: job.playId,
+        goal: job.goal, decision: plan.station_decision, reason: plan.reason });
+    }
     job.plan = plan;
     if (plan.emergency_escape) job.emergency_retreat = true;
     job.reason = plan.reason;
@@ -201,6 +239,7 @@ export class SurvivalTasks {
     else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason, 'blocked');
     else if (plan.command) {
       const action = b.command(plan.command.verb, plan.command.args, { taskId: job.id });
+      if (plan.park_backpack) job.memory.parked_backpack = plan.park_backpack;
       job.child = action.id;
     }
   }

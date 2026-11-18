@@ -23,6 +23,30 @@ function harness() {
 }
 const start = b => b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1 }, 60);
 
+test('an active night mining task finishes making its spare after its original worksite leaves view', () => {
+  const { b, exchange } = harness();
+  const state = observed();
+  state.world.phase = 'night';
+  state.player.skills = ['wilson_torch_7'];
+  const torch = state.inventory.items[0];
+  torch.location = 'equipped';
+  state.inventory.equipped.hands = torch;
+  state.inventory.items.push({ item_id: '11', prefab: 'pickaxe', location: 'inventory', percent: 1 });
+  Object.assign(state.inventory.counts, { pickaxe: 1, twigs: 6, cutgrass: 1 });
+  state.recipes.torch = { product: 'torch', can_build: false, ingredients: [{ prefab: 'cutgrass', amount: 2 }, { prefab: 'twigs', amount: 2 }] };
+  state.targets = [{ target_id: 'rock', prefab: 'rock1', action: 'MINE', products: ['rocks'], x: 12, z: 0, distance: 12 },
+    { target_id: 'grass', prefab: 'grass', action: 'PICK', product: 'cutgrass', x: -10, z: 0, distance: 10 }];
+  exchange(state);
+  b.tasks.start({ type: 'gather', product: 'rocks', count: 1 });
+  const pickup = exchange(state).command;
+  assert.deepEqual([pickup.verb, pickup.args], ['harvest', { target_id: 'grass' }]);
+  state.targets = [];
+  state.inventory.counts.cutgrass = 2;
+  state.recipes.torch.can_build = true;
+  const craft = exchange(state, [{ id: pickup.id, status: 'succeeded', result: { product: 'cutgrass', gained: 1 } }]).command;
+  assert.deepEqual([craft.verb, craft.args], ['craft', { recipe: 'torch' }]);
+});
+
 function startNewScienceMachine() {
   const runtime = harness();
   const state = observed({ targets: [], structures: [], recipes: {
@@ -132,7 +156,7 @@ test('tallbird recovery stays inside its native encounter without blacklisting o
   assert.equal(b.tasks.status(task.id).recent_actions.length, 1);
 });
 
-for (const prefab of ['spider_warrior', 'hound', 'firehound', 'icehound', 'frog', 'pigman']) {
+for (const prefab of ['spider_warrior', 'hound', 'firehound', 'icehound', 'pigman']) {
   test(`a targeting ${prefab} is handled by native combat without abandoning the resource task`, () => {
     const { b, exchange } = harness();
     const frame = observed();
@@ -291,6 +315,33 @@ test('task budget expiry cancels the active child and queues native stop', () =>
   assert.equal(exchange().command.verb, 'stop');
 });
 
+test('Wilson picks up loose raw meat appearing mid-walk and then resumes the same waypoint', () => {
+  const { b, exchange } = harness();
+  const frame = observed({ targets: [] });
+  exchange(frame);
+  const waypoint = { x: 12, z: 0 };
+  const task = b.tasks.start({ type: 'travel', waypoints: [waypoint] }, 60);
+  const walk = exchange(frame).command;
+  assert.equal(walk.verb, 'move_to');
+  frame.player.x = 4;
+  frame.targets = [{ target_id: '106045', prefab: 'meat', product: 'meat', action: 'PICKUP',
+    x: 4.85, z: 0, distance: 0.85, approach: { reachable: true } }];
+  assert.equal(exchange(frame).command, null);
+  assert.equal(b.action(walk.id).status, 'cancelled');
+  const stop = exchange(frame).command;
+  assert.equal(stop.verb, 'stop');
+  const pickup = exchange(frame, [{ id: stop.id, status: 'succeeded' }]).command;
+  assert.equal(pickup.verb, 'harvest');
+  assert.equal(pickup.args.target_id, '106045');
+  frame.targets = [];
+  frame.inventory.counts.meat = 1;
+  const resume = exchange(frame, [{ id: pickup.id, status: 'succeeded',
+    result: { gained: 1, product: 'meat' } }]).command;
+  assert.equal(resume.verb, 'move_to');
+  assert.deepEqual(resume.args, waypoint);
+  assert.deepEqual(b.tasks.jobs.get(task.id).memory.failed_targets, []);
+});
+
 test('damage and positive low health do not arbitrarily terminate a task', () => {
   const { b, exchange } = harness();
   const task = start(b), child = exchange().command;
@@ -402,7 +453,7 @@ test('native busy does not blacklist a den or erase a remembered return edge', (
   exchange(origin);
   const navigation = b.tasks.navigation;
   assert.equal(navigation.edges.length, 1);
-  navigation.resources = [{ target_id: 'old', prefab: 'carrot', products: ['carrot'], action: 'PICK',
+  navigation.resources = [{ approach_reachable: true, target_id: 'old', prefab: 'carrot', products: ['carrot'], action: 'PICK',
     x: -8, z: 0, anchor: navigation.nodes.find(node => node.x === 0).id }];
   b.tasks.start({ type: 'gather', product: 'carrot', count: 1 });
   const move = exchange(origin).command;
@@ -560,7 +611,7 @@ test('actual frontier arrival records a bounded inspected lookout before another
   const { b, exchange } = harness();
   const a = { x: 535.21624755859, z: 87.341827392578 };
   const target = { x: 538.11737060547, z: 84.440582275391 };
-  const frontier = { x: target.x, z: target.z + 12, anchor: 2 };
+  const frontier = { x: target.x, z: target.z - 46, anchor: 2 };
   const frame = observed({ player: { x: a.x, z: a.z, health: { current: 150 }, hunger: { current: 100 } }, targets: [] });
   exchange(frame);
   b.tasks.navigation = { ...b.tasks.navigation, nodes: [{ ...a, id: 1 }, { ...target, id: 2 }],
@@ -744,4 +795,63 @@ test('defense completed during an outage can reconcile already resumed work with
   frame.inventory.counts.cutgrass = 1;
   exchange(frame, [{ id: work.id, status: 'succeeded', result: { gained: 1 } }]);
   assert.equal(b.tasks.status(task.id).status, 'succeeded');
+});
+
+test('identified world maps and need searches survive adapter reloads and ghosts without reviving task ownership', () => {
+  const { b, exchange } = harness();
+  const worldA = { id: 'owned-world-a', shard: 'surface', day: 3, time: 0.4, phase: 'day', time_to_night: 300 };
+  const worldB = { ...worldA, id: 'owned-world-b' };
+  const target = { target_id: 'native-pig-head', prefab: 'pighead', action: 'HAMMER', required_tool: 'hammer',
+    products: ['pigskin'], x: -20, z: 0 };
+  const at = (world, x, targets = []) => observed({ world, player: { ...observed().player, x }, targets });
+  exchange(at(worldA, 0, [target]), [], 'first-client');
+  exchange(at(worldA, 4), [], 'first-client');
+  b.tasks.navigation.searched = [{ need: 'food', sector: '0:0', x: 0, z: 0, visits: 3 }];
+  exchange(at(worldA, 4), [], 'first-client');
+  const job = b.tasks.start({ type: 'gather', product: 'goldnugget', count: 1 });
+  exchange(at(worldA, 100), [], 'reloaded-client');
+  assert.equal(b.tasks.navigation.nodes.length, 3);
+  assert.equal(b.tasks.navigation.edges.length, 1, 'A new transport cannot connect its spawn to the old last sample.');
+  assert.equal(b.tasks.navigation.searched[0].visits, 3);
+  assert.match(b.tasks.navigation.resources[0].target_id, /^hint:/);
+  assert.equal(b.tasks.active, null);
+  assert.notEqual(b.tasks.status(job.id).status, 'running');
+  const ghost = { ...at(worldA, 100), lifecycle: 'ghost' };
+  exchange(ghost, [], 'reloaded-client');
+  assert.equal(b.tasks.navigation.resources.length, 1, 'Ghost lifecycle retains the world map for an authorized retry.');
+  exchange(at(worldB, 0), [], 'other-world-client');
+  assert.equal(b.tasks.navigation.nodes.length, 1);
+  assert.deepEqual(b.tasks.navigation.searched, []);
+  exchange(at(worldA, 100), [], 'returned-client');
+  assert.equal(b.tasks.navigation.nodes.length, 3);
+  assert.equal(b.tasks.navigation.searched[0].visits, 3);
+  assert.equal(b.tasks.navigationKey, '["owned-world-a","surface"]');
+  assert.equal(b.active, null);
+});
+
+test('pursuing frogs trigger retreat until genuine clearance then resume useful gathering without blacklists', () => {
+  const { b, exchange } = harness();
+  const task = start(b), harvest = exchange().command;
+  const frog = { target_id: 'frog', prefab: 'frog', attackable: true, targeting_player: true, x: 12, z: 0, distance: 12 };
+  const pursued = observed({ threats: [frog], exploration_points: [{ x: -12, z: 0 }] });
+  assert.equal(exchange(pursued).command, null);
+  assert.equal(b.action(harvest.id).status, 'cancelled');
+  assert.equal(b.tasks.status(task.id).emergency_retreat, true);
+  const stop = exchange(pursued).command;
+  const retreat = exchange(pursued, [{ id: stop.id, status: 'succeeded' }]).command;
+  assert.deepEqual(retreat.args, { x: -12, z: 0 });
+  const stillPursued = observed({ player: { ...pursued.player, x: -12 },
+    threats: [{ ...frog, x: 23, distance: 35 }], exploration_points: [{ x: -24, z: 0 }] });
+  const farther = exchange(stillPursued, [{ id: retreat.id, status: 'succeeded' }]).command;
+  assert.equal(farther.verb, 'move_to', 'Distance alone cannot declare clearance while the frog still targets Wilson.');
+  assert.equal(b.tasks.status(task.id).emergency_retreat, true);
+  const clear = observed({ player: { ...pursued.player, x: -24 },
+    threats: [{ ...frog, x: 11, distance: 35, targeting_player: false }],
+    targets: [{ target_id: '20', prefab: 'grass', product: 'cutgrass', action: 'PICK', x: -26, z: 0, distance: 2 }] });
+  const resumed = exchange(clear, [{ id: farther.id, status: 'succeeded' }]).command;
+  assert.deepEqual({ verb: resumed.verb, args: resumed.args }, { verb: 'harvest', args: { target_id: '20' } });
+  assert.equal(b.tasks.status(task.id).emergency_retreat, false);
+  assert.equal(b.tasks.status(task.id).status, 'running');
+  assert.deepEqual(b.tasks.active.memory.failed_targets, []);
+  assert.deepEqual(b.tasks.navigation.blocked, []);
 });

@@ -46,12 +46,14 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 22);
-    for (const name of ['dst_work', 'dst_craft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
+    assert.equal(tools.length, 23);
+    for (const name of ['dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
     const bad = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'anything' } });
     assert.equal(bad.isError, true);
+    assert.equal((await client.callTool({ name: 'dst_precraft', arguments: { recipe: 'spear' } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_craft', arguments: { recipe: 'hammer', temporary: true } })).isError, true);
     const emptyRoute = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'travel', waypoints: [] } } });
     assert.equal(emptyRoute.isError, true);
     const longRoute = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'travel', waypoints: Array.from({ length: 17 }, () => ({ x: 0, z: 0 })) } } });
@@ -80,7 +82,38 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   }
 });
 
-test('map inspection returns witnessed session knowledge and clears with a new world', async () => {
+test('MCP keeps buffering a station separate from placement and deliberate salvage', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'field-science-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (lifecycle, results = []) => bridge.exchange({ session: 'field', seq: ++seq, lifecycle, observation: {}, results });
+  try {
+    frame('frontend');
+    const bufferArgs = { recipe: 'researchlab' };
+    assert.equal((await client.callTool({ name: 'dst_precraft', arguments: bufferArgs })).isError, true);
+    frame('in_game');
+    for (const [verb, args, result] of [
+      ['precraft', bufferArgs, { recipe: 'researchlab', buffered: true }],
+      ['craft', { ...bufferArgs, temporary: true }, { product: 'researchlab', built: true, target_id: '57' }],
+      ['work', { target_id: '57', pack_station: true }, { packed_station: true }],
+    ]) {
+      const call = await client.callTool({ name: 'dst_' + verb, arguments: args });
+      const { id } = call.structuredContent;
+      assert.deepEqual(frame('in_game').command, { id, verb, args, owner_id: id });
+      frame('in_game', [{ id, status: 'succeeded', result }]);
+      assert.deepEqual(bridge.action(id).result, result);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('map inspection exposes world-bound coverage, search intent and isolated save knowledge', async () => {
   const bridge = new GameBridge();
   const server = createMcp(bridge);
   const client = new Client({ name: 'map-test', version: '1.0.0' });
@@ -90,17 +123,45 @@ test('map inspection returns witnessed session knowledge and clears with a new w
   try {
     bridge.exchange({ session: 'first', seq: 1, lifecycle: 'in_game', results: [], observation: {
       lifecycle: 'in_game', player: { x: 0, z: 0 }, terrain: { x: 0, z: 0, tile: 4, road: true },
+      world: { id: 'save', shard: 'surface', day: 1 },
+      map_samples: [{ x: 0, z: 0, tile: 4, road: true, passable: true }],
       structures: [{ target_id: '123', prefab: 'pighouse', x: 5, z: 0 }],
     } });
     const map = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
     assert.equal(map.session, 'first');
+    assert.equal(map.world_key, JSON.stringify(['save', 'surface']));
     assert.equal(map.nodes[0].road, true);
     assert.equal(map.structures[0].prefab, 'pighouse');
     assert.equal(map.edges.length, 0, 'A visible landmark does not prove a traversed route.');
-    bridge.exchange({ session: 'second', seq: 1, lifecycle: 'frontend', results: [], observation: {} });
+    assert.equal(map.coverage[0].passable, true);
+    assert.deepEqual(map.searched, []);
+    assert.deepEqual(map.destinations, []);
+    bridge.tasks.navigation.searched = [{ need: 'goldnugget', sector: '0:0', x: 0, z: 0, visits: 1 }];
+    bridge.tasks.navigation.destinations = [{ need: 'goldnugget', x: 40, z: 0, kind: 'frontier', reason: 'Continue toward the observed fog edge.' }];
+    const audit = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(audit.searched[0].need, 'goldnugget');
+    assert.match(audit.destinations[0].reason, /fog edge/);
+    bridge.exchange({ session: 'second', seq: 1, lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 8, z: 0 }, world: { id: 'save', shard: 'surface', day: 1 },
+      terrain: { x: 8, z: 0, tile: 4, road: true },
+    } });
+    const reconnected = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(reconnected.world_key, map.world_key);
+    assert.equal(reconnected.nodes.length, 2);
+    assert.equal(reconnected.edges.length, 0);
+    bridge.exchange({ session: 'second', seq: 2, lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 80, z: 0 }, world: { id: 'another-save', shard: 'surface', day: 1 },
+    } });
+    const other = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(other.world_key, JSON.stringify(['another-save', 'surface']));
+    assert.equal(other.nodes.length, 1);
+    assert.deepEqual(other.structures, []);
+    bridge.exchange({ session: 'third', seq: 1, lifecycle: 'frontend', results: [], observation: {} });
     const reset = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
-    assert.equal(reset.session, 'second');
-    assert.equal(reset.nodes.length, 0);
+    assert.equal(reset.session, 'third');
+    assert.equal(reset.lifecycle, 'frontend');
+    assert.equal(reset.world_key, other.world_key, 'Frontend packets retain the last known save map.');
+    assert.equal(reset.nodes.length, 1);
     assert.equal(reset.structures.length, 0);
   } finally {
     await client.close();

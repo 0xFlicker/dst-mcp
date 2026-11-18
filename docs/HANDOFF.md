@@ -4,13 +4,60 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Mapping and survival handoff (November 17, 2026)
+
+### Saved Mac run
+
+The original mapping world `.local/mac-map-run-01` is saved at **day 9 daylight, 147 health, 37 hunger and 89 sanity**. Wilson ended near `(475.91, -45.38)` with a backpack equipped, a log suit, shovel, axes, pickaxes, five torches, 12 logs and six rocks. A torch was still equipped on the final dawn frame. The server confirmed the save and exited with code 0. These were same-survivor continuations across disclosed save/restarts, without rollback or grants. [Mapping evidence](../validation.mapping.mac.json)
+
+- **0.6.3** verified Wilson's three-nitre conversion to gold, science machine placement near `(387.70, 189.22)`, backpack, shovel and log suit.
+- **0.6.4** reached day eight at 150 health, 38 hunger and 112 sanity. All 3,749 in-game observations reported 150 health. Wilson stayed at least 33.6 units from the remembered pig guard site and increased his distance from a passive frog from 6.6 to 34.8 units. The known route back to the science machine crossed the guarded area. Active frog and guard escape remain outstanding. This build passed all 306 offline checks.
+- **0.6.5** resumed the same Wilson on a fresh Mac client with Lag Compensation OFF. The station decision was **scout toward the old science machine**. Wilson had the spear ingredients but lacked gold or an available local source for a replacement machine. His first 12-unit scouting leg succeeded. He came within 157.5 units of the old machine before the day-nine cutoff. He never reached prototyping range or built another machine. The spear, alchemy engine, hammer, pigskin, helmet, big meat and hambat remain pending in this save. This build passed all 331 offline checks.
+
+### Missed opportunities in the 0.6.5 probe
+
+The native trace contains 45 movement cancellations for an obstructing creature. The operator saw a werepig. The client reported a hostile `pigman` with no target on Wilson during repeated approaches, without a form field to identify it. Several species were in the area, so those 45 cancellations cannot all be attributed to that pig. Wilson kept gathering and feeding himself, but the pending spear task repeatedly sent him scouting.
+
+During a nighttime `move_to` at `03:31:06.676 UTC` on November 18, the native picker reported reachable loose meat **0.852 units** from Wilson. The full trace showed two loose-meat target IDs, zero harvest requests for them and zero meat carried. The close pass fell between the five-second operator samples. A visible pickup action alone gave Wilson no inventory gain. The station runner stopped at day-nine dawn as designed. Raw observations and receipts for attempt `fb067ea7-f8cf-46ee-90f7-8497d5c25997` are in the ignored run storage.
+
+### Station routing and early science
+
+For a missing prototype, the planner compares access to a suitable station with the cost of preparing a field science machine. A nearby accessible station gets first use. Longer routes use walked segments and corridors the client checked on revealed land. A disconnected route can lead Wilson to scout toward the station. Water, guarded areas, food, light and active encounters constrain travel. Trace events named `station_decision` record the choice and estimated costs.
+
+A field machine can be marked temporary during automatic play or explicitly at placement. Before leaving, Wilson can prototype ready items, hammer that machine, collect the observed drops and pre-craft a replacement when he has enough materials. Only the native client that verified a temporary placement may dismantle it. A buffered station can travel with Wilson until placement. The day-eight offline replay chose scouting on the recorded inventory and a local field machine after adding one hypothetical gold. The fresh-world run below subsequently verified a temporary science machine placement and actual returns for prototyping. Dismantling it, collecting the salvage and placing a buffered replacement still need live receipts.
+
+### Fresh challenge on 0.6.6 through day six
+
+**The original fresh-world challenge ended in death on day six.** Wilson placed an alchemy engine, returned to a pig house using its day-four sighting, and hammered it. Two pigskin dropped. He died with zero pigskin acquired, before crafting the helmet or hambat. All four gameplay legs used the same surface world and Wilson with Lag Compensation OFF, no rollback and no grants. This world is separate from the day-nine mapping probe. [Per-leg identities, receipts and checkpoints](../validation.mapping.mac.json)
+
+1. **Day 1 opening.** Wilson gathered flint, grass, twigs and food and made his first torch. With five twigs, one flint and twiggy trees in view, the planner still sought loose twigs to make an axe. It repeatedly walked to a point 0.02 units away for the last 30 seconds of sampled play. The deliberate save at dusk preserved 150 health, 99 hunger and 192 sanity. The bridge correction lets Wilson use available twigs for an axe, chop a twiggy tree and advance past a reached return waypoint. A later disconnected-client preflight stopped before joining or arming play and saved the idle server cleanly.
+2. **Day 1 resume through day 5.** The revised bridge passed 345 offline checks before the gameplay run. Wilson crafted an axe on resume. Native receipts confirmed a temporary science machine at `(51, 131)`, backpack, shovel and log suit on day 2. On day 3 he returned to the machine to prototype a spear and placed an alchemy engine at `(55, 132)`. On day 4 he crafted a hammer. All health-bearing native observations in this leg reported 150. The owned server saved and exited with code 0 after each gameplay leg.
+3. **Pigskin route.** At day-four dusk Wilson observed an ordinary pig house at `(117.94, 18.36)`. Its native action was HAMMER. All 34 sightings reported an unrevealed direct approach, with the house at least 26.56 units away. A nearby pigman had the hostile tag but never targeted Wilson in those sightings and had no werepig marker. No pigguard or hammer strike on the house was recorded. The map retained the house while the planner continued searching fog for pigskin. Later that dusk it recorded a tallbird nest at `(225.74, -245.17)` with a non-targeting tallbird nearby. No big meat was acquired.
+
+4. **Day 5 return to the house.** Wilson resumed at 150 health, 45 hunger and 171 sanity, with his hammer, log suit and two stowed torches. From an estimated 865-unit route he interrupted travel for food and torch supplies, then reacquired the house at day-five dusk. At 18.31 units its fresh HAMMER target reported a clear approach. A resident pig had the hostile tag, no werepig marker, and neither targeted nor attacked Wilson. The planner left the house and resumed exploring. The leg saved on day six at 150 health, 41 hunger and 151 sanity.
+5. **Day 6 house and death.** After the idle-resident correction Wilson returned from that checkpoint with 150 health. At 05:02:29.897 UTC on November 18 the native HAMMER receipt confirmed the house was depleted. It listed two pigskin, two cut stone and two boards on the ground. Wilson still wore his backpack when the client observed a pigman targeting him one unit away. Health fell through 110, 70 and 30 to zero within seven seconds of the first observed hit. Automatic play recorded the ghost and stopped. The server saved and exited with code 0. Wilson acquired zero pigskin.
+
+The terminal save was archived under the challenge's ignored `rollback-evidence/terminal-8d2a6590` directory before rollback. Snapshot 15 is the day-six daylight checkpoint loaded at 150 health before the fatal leg. Record any run from that checkpoint as a separate rollback retry, with its own health, harvest and crafting receipts.
+
+The prepared 0.6.7 retry equips an available helmet or log suit before hammering a pig house. Equipping the suit can put the backpack on the ground. Wilson records the bag's identity and location, keeps the suit on for the encounter, and recovers the bag through a native pickup. The native combat controller can switch from a hammer to a carried spear and verifies the equipped hand slot before swinging. The retry runner `.local/run-station-challenge.mjs fresh restore-day-six` requires the recorded ghost, selects native snapshot 15, archives the affected save, and verifies living Wilson at 150 health with the hammer and Lag Compensation OFF before arming play. The first preflight reloaded the day-six ghost save (snapshot 17) and the runner refused to arm. The launcher now selects the requested entry from the native snapshot list, accounts for DST's recently saved rollback behavior, and confirms the loaded snapshot ID, living client/server state, and loadout before arming. The corrected launcher passed 360 checks with zero skips.
+
+**Day-six rollback retry (0.6.7).** The corrected launcher restored snapshot 15. The native server and client confirmed Wilson alive and the runner checked 150 health, the hammer and Lag Compensation OFF. Wilson switched from a pickaxe to the spear during a tallbird encounter, killed the bird without losing health, and picked up two raw meat in separate confirmed harvests. The rollback cleared both research station hints while retaining the walked terrain. The planner passed a rediscovered pig house to search for science supplies, placed another science machine and began gathering materials for another alchemy engine. The retry was saved in daylight at 150 health, 41 hunger, 151 sanity and two meat, before any house work. For the continuation the bridge recovered just the two research station coordinates from the same-world, same-shard public map captured at 04:57:52 UTC, before snapshot 15. Reopening the map confirmed the original science machine and alchemy engine plus the newly placed science machine. The navigation store now retains bounded, timestamped sightings and close-inspection removals for permanent landmarks across rewinds. Native action IDs and defeated mobs do not travel with the imported sightings.
+
+**Armored retry outcome.** On the same saved retry Wilson resumed with both meat, recognized the alchemy milestone, routed to the pig house and started hammering while wearing a full log suit. A resident reported as `pigman` attacked before the house was destroyed. Native defense switched from hammer to a verified spear and observed ten swings. The spear went from 81% to 74% durability. There were twelve observed pig attacks, twelve dodge requests and twelve hits. Each of the first ten cost 8 health, taking Wilson from 150 to 70 and breaking his suit. The next two took him to 30 and then zero. The runner recorded a ghost at day-six dusk and the native server saved/exited 0. The retry acquired zero pigskin, did not recover the parked backpack, and crafted neither football helmet nor hambat. Its terminal archive is `rollback-evidence/terminal-ab2caf05`. The stored ghost's later classified health reading of 50 does not describe a living Wilson.
+
+The first visible attack cue in all twelve strikes was animation frame 4. The pig used the generic combat profile. Wilson requested movement on the same simulation tick from 1.13–2.86 units away. For the eleven nonfatal hits the first health loss followed the cue by 0.37–0.43 seconds (median 0.40). At ten of those health updates he remained within 1.90 units of the pig. These observations cannot establish the exact server hit-check instant or the pig's form. Before spending another survival checkpoint on this encounter, reproduce the observed resident in an isolated trial and test keeping separation before its next attack. Preserve the passing spider, tallbird and single-beefalo timing. The final build passed all 362 checks, including both installed-game Lua harnesses, with zero skips. Both terminal saves are archived. The dedicated server, client and bridge were stopped.
+
+The prepared day-five bridge passed 353 checks, including both installed-game Lua harnesses. On 133 recorded night frames it pursued the missing spare-torch materials before approaching an unlit worksite. The subsequent live return confirmed that Wilson could reacquire a house first seen across unrevealed ground.
+
+This native version recognizes transformed pigmen via the replicated `werepig` tag. The bridge briefly remembers mobile hazards at the edge of sight and can interrupt travel for reachable loose meat. The first bridge build passed 339 offline checks. Loose-meat pickup and transformed-pig avoidance still need corresponding field receipts.
+
 ## Combat trial layer in progress (November 15–16, 2026)
 
 ### Resumed iteration
 
-**Current state: adapter 0.5.11, all runtime stopped.** The previous passing
-layer was committed as e378d33 before the spider changes. This session's code,
-tests and evidence remain local and uncommitted; no changes were pushed.
+**Previous accepted state: adapter 0.5.11, all runtime stopped.** The previous passing
+layer was committed as e378d33 before the spider changes. The spider layer is
+now committed as c63dbcc; no changes were pushed.
 On one frozen build, ordinary spider groups passed three zero-hit trials and
 mixed spider/warrior groups passed three trials with one hit each. All kills
 were independently confirmed by the client and server. Warrior windows of
@@ -425,16 +472,17 @@ lighting tiers have not yet been designed or implemented.
 
 The operator also observed more than a day of back-and-forth travel in rocky
 terrain after the biome was fully revealed, consuming the remaining food.
-Current exploration stores walked routes and sampled tile/road values, but
-its so-called frontiers are unwalked points on already revealed ground, not
-fog boundaries. Novelty scoring does not use biome identity, road connectivity,
-food likelihood, or a completed-search region. Session resets erase this
-memory. Next exploration work should distinguish revealed/visited/searched
+Before the 0.6.0 layer, exploration stored walked routes and sampled tile/road
+values, but its so-called frontiers were unwalked points on already revealed
+ground. Novelty scoring did not use terrain, food likelihood, or completed
+local searches, and session resets erased this memory. The requested layer
+should distinguish revealed/visited/searched
 space, preserve witnessed knowledge for the same world, retain useful item
 sightings, and choose a committed destination using current needs and the cost
 of reaching or leaving it. World-generation relationships should be uncertain
-navigation hints, never authoritative hidden topology. These are discussion
-notes, not claims of implemented behavior.
+navigation hints, never authoritative hidden topology. The 0.6.0 implementation
+and its live acceptance state are recorded at the top of this handoff. Useful
+found equipment remains a separate backlog item.
 
 ### Previous layer: saved day-5 survivor
 

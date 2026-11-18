@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createSurvivalMemory, planSurvival } from './survival.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const list = value => Array.isArray(value) ? value : [];
@@ -35,6 +36,9 @@ export function milestoneEvidence(goal, observation) {
       const dependency = Object.keys(recipes).find(key => (recipes[key].product ?? key) === ingredient.prefab);
       if (dependency) addRecipe(dependency);
     }
+    if (recipe?.needs_prototyper) {
+      addRecipe(Number(recipe.technology?.SCIENCE) >= 2 ? 'researchlab2' : 'researchlab');
+    }
   }
   if (goal.type === 'science_and_backpack') { addRecipe('researchlab'); addRecipe('backpack'); }
   else if (goal.recipe) addRecipe(goal.recipe);
@@ -44,8 +48,10 @@ export function milestoneEvidence(goal, observation) {
     items: [...products].sort().map(name => [name, count(observation, name)]),
     full: observation.inventory?.full === true,
     recipes: [...visited].sort().map(name => [name, recipes[name]?.can_build, recipes[name]?.known, recipes[name]?.needs_prototyper]),
-    targets: list(observation.targets).filter(target => products.has(target.product)
-      || list(target.products).some(product => products.has(product)))
+    stations: list(observation.structures).filter(station => ['researchlab', 'researchlab2'].includes(station.prefab))
+      .map(station => [station.target_id, station.approach?.reachable]).sort(),
+    targets: list(observation.targets).filter(target => target.approach?.reachable !== false
+      && (products.has(target.product) || list(target.products).some(product => products.has(product))))
       .map(target => String(target.target_id)).sort(),
     threats: list(observation.threats).filter(target => target.distance <= 10).map(target => String(target.target_id)).sort(),
   });
@@ -54,11 +60,41 @@ export function milestoneEvidence(goal, observation) {
 function milestoneMet(goal, observation, navigation) {
   const structures = [...list(observation.structures), ...list(navigation.structures)];
   if (goal.type === 'science_and_backpack') return observation.inventory?.equipped?.body?.prefab === 'backpack'
-    && structures.some(structure => structure.prefab === 'researchlab' || structure.prefab === 'researchlab2');
+    && (observation.recipes?.researchlab?.buffered || observation.recipes?.researchlab2?.buffered
+      || structures.some(structure => structure.prefab === 'researchlab' || structure.prefab === 'researchlab2'));
   if (goal.type === 'gather' || goal.type === 'hunt') return count(observation, goal.product) >= goal.count;
   const recipe = observation.recipes?.[goal.recipe];
   const product = recipe?.product ?? goal.recipe;
   return recipe?.structure ? structures.some(structure => structure.prefab === product) : count(observation, product) >= goal.count;
+}
+
+function executableMilestonePlan(plan, observation) {
+  if (plan.status === 'succeeded') return true;
+  if (!plan.command) return false;
+  if (!plan.safety) return true;
+  if (plan.safety !== 'light' || !plan.preparing_workspace
+    || !list(observation.inventory?.items).some(item => item.prefab === 'torch' && (item.percent ?? 1) > 0.2)) return false;
+  const { verb, args } = plan.command;
+  if (verb === 'move_to') return Math.hypot(args.x - plan.preparing_workspace.x, args.z - plan.preparing_workspace.z) <= 1.5;
+  return ['equip', 'toss_torch', 'ignite'].includes(verb)
+    || (verb === 'craft' && ['torch', 'campfire'].includes(args.recipe) && observation.recipes?.[args.recipe]?.can_build === true);
+}
+
+function playMemory(job, memory) {
+  return {
+    autumn_progression: true,
+    pending_prototypes: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal.recipe),
+    placed_torches: list(memory?.placed_torches),
+    station_salvage: memory?.station_salvage ?? null,
+    parked_backpack: memory?.parked_backpack ?? null,
+  };
+}
+
+function rememberChild(job, child) {
+  job.sharedMemory = playMemory(job, child.memory);
+  job.history.push({ id: child.id, goal: child.goal, status: child.status, reason: child.reason,
+    failure_kind: child.failure_kind, finished_at: child.finished_at });
+  job.history = job.history.slice(-20);
 }
 
 // A play session owns startup and a sequence of ordinary survival tasks. It
@@ -91,7 +127,7 @@ export class PlaySessions {
     const job = { id: randomUUID(), status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
       created_at: b.clock(), startupDeadline: b.clock() + 90000, until_day: until_day ?? null,
       host, port, password, originSession: b.session, boundSession: state.lifecycle === 'frontend' ? null : b.session,
-      crossedJoin: false, startupAction: null, child: null, maintenance: false, history: [], placedTorches: [],
+      crossedJoin: false, startupAction: null, child: null, maintenance: false, history: [], sharedMemory: null,
       milestones: autumnMilestones.map(milestone => ({ ...milestone, goal: { ...milestone.goal }, status: 'pending', attempts: 0 })) };
     this.jobs.set(job.id, job);
     this.active = job;
@@ -159,7 +195,7 @@ export class PlaySessions {
   startChild(job, goal, maintenance = false) {
     const child = this.bridge.tasks.start(goal, undefined, { playId: job.id });
     const internal = this.bridge.tasks.jobs.get(child.id);
-    internal.memory.placed_torches = job.placedTorches;
+    Object.assign(internal.memory, playMemory(job, job.sharedMemory));
     job.child = child.id;
     job.maintenance = maintenance;
     job.reason = maintenance ? 'Maintain food and light while the next milestone is blocked or complete.'
@@ -205,15 +241,32 @@ export class PlaySessions {
     }
     if (o.player?.controls_enabled !== true || o.player?.busy) return;
     const child = job.child && b.tasks.jobs.get(job.child);
+    if (child && !terminal.has(child.status) && job.maintenance && child.plan?.status === 'waiting'
+      && !b.localSuspended() && !b.foreignOwner()) {
+      const milestone = job.milestones.find(value => value.status === 'blocked');
+      if (milestone && milestone.evidence !== milestoneEvidence(milestone.goal, o)) {
+        const memory = { ...createSurvivalMemory(o, milestone.goal, b.tasks.navigation),
+          ...playMemory(job, child.memory), observed_at: b.clock() };
+        const plan = planSurvival(o, milestone.goal, memory);
+        // A fresh opportunity can resume progression without waiting for dawn.
+        // Urgent guards stay in maintenance; ready work may prepare its own
+        // stationary light when a healthy carried torch already covers setup.
+        if (executableMilestonePlan(plan, o)) {
+          b.tasks.finish(child, 'cancelled', `Resume ${milestone.id} after a new observed opportunity.`);
+          rememberChild(job, child);
+          milestone.status = 'running';
+          milestone.attempts += 1;
+          this.startChild(job, milestone.goal);
+          return;
+        }
+      }
+    }
     if (child && !terminal.has(child.status)) {
       job.reason = child.reason;
       return;
     }
     if (child) {
-      job.placedTorches = list(child.memory.placed_torches);
-      job.history.push({ id: child.id, goal: child.goal, status: child.status, reason: child.reason,
-        failure_kind: child.failure_kind, finished_at: child.finished_at });
-      job.history = job.history.slice(-20);
+      rememberChild(job, child);
       const milestone = job.milestones.find(value => value.status === 'running');
       if (child.status === 'succeeded' && milestone && !job.maintenance) {
         if (!milestoneMet(milestone.goal, o, b.tasks.navigation)) {

@@ -13,6 +13,7 @@ local current_screen = {name = "MultiplayerMainScreen"}
 local payloads = {}
 local update_fn = nil
 local bridge_control = {bridge_id = "test-bridge", owner_id = nil, intent = "release"}
+local native_world_id = "test-world-save-a"
 local G = {
     pcall = pcall, error = error, tonumber = tonumber,
     pairs = pairs, ipairs = ipairs, print = function() end,
@@ -24,7 +25,7 @@ local G = {
     walltime = function() real_clock = real_clock + 0.001; return real_clock end,
     OnNetworkDisconnect = function(...) disconnect_args = {...}; return "native-disconnect" end,
     TheFrontEnd = {GetActiveScreen = function() return current_screen end},
-    TheNet = {IsDedicated = function() return false end},
+    TheNet = {IsDedicated = function() return false end, GetSessionIdentifier = function() return native_world_id end},
     TheInput = {OnControl = function() end, OnMouseButton = function() end, OnRawKey = function() end},
     TheGlobalInstance = {
         components = {},
@@ -203,4 +204,5 @@ TEST_CONTEXT = {
     screen = function(name) current_screen = {name = name} end,
     control = function(control) bridge_control = control end,
     disconnect_args = function() return disconnect_args end,
+    world_id = function(id) native_world_id = id end,
 }
