@@ -23,7 +23,7 @@ function harness() {
 }
 const start = b => b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1 }, 60);
 
-test('an active night mining task finishes making its spare after its original worksite leaves view', () => {
+test('an active night mining task collects replacement ingredients without crafting a second torch', () => {
   const { b, exchange } = harness();
   const state = observed();
   state.world.phase = 'night';
@@ -43,8 +43,10 @@ test('an active night mining task finishes making its spare after its original w
   state.targets = [];
   state.inventory.counts.cutgrass = 2;
   state.recipes.torch.can_build = true;
-  const craft = exchange(state, [{ id: pickup.id, status: 'succeeded', result: { product: 'cutgrass', gained: 1 } }]).command;
-  assert.deepEqual([craft.verb, craft.args], ['craft', { recipe: 'torch' }]);
+  const next = exchange(state, [{ id: pickup.id, status: 'succeeded', result: { product: 'cutgrass', gained: 1 } }]).command;
+  assert.notEqual(next?.args?.recipe, 'torch');
+  assert.equal(state.inventory.counts.torch, 1);
+  assert.equal(state.inventory.counts.cutgrass, 2);
 });
 
 function startNewScienceMachine() {

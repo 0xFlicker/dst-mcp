@@ -23,11 +23,15 @@ This is a private repository for controlling a real Don't Starve Together **Stea
   data separate from the client combat policy; do not feed hidden server state to
   the actor or label controlled trials as ordinary survival acceptance.
 - The operator prefers **lag compensation OFF** for manual play. Do not change that setting automatically or present enabling it as the permanent fix. Manual Mac play also exhibited walking interspersed with position jumps; enabling prediction removed the visible symptom. Root cause is unproven.
-- Keep torches in inventory during day and dusk; equipping them burns fuel.
-  Prefer crafting a ready pickaxe first, or keeping an owned tool equipped while
-  making reserve torches. Urgent night light takes priority. Toss a torch only
-  for ready work that needs free hands, and recover a nearby thrown torch before
-  leaving the finished workspace. Do not toss lights along a travel route.
+- Carry one torch and keep two cut grass and two twigs for its replacement.
+  Keep the torch stowed during day and dusk to conserve fuel. Prefer crafting
+  a ready pickaxe first so that making the torch leaves it in inventory. Use
+  existing partial torches before crafting another. Urgent night light takes
+  priority. Toss a torch only for ready work that needs free hands and recover
+  it before leaving the worksite.
+- Pick up reachable loose twigs, cut grass, pigskin and big meat along the
+  route whenever there is room to carry or stack them. Keep collecting these
+  supplies after the current recipe is covered.
 - Implement behavior changes that advance the operator's explicitly requested
   gameplay strategy. Ask only for materially new product decisions outside that
   scope or actions that require user interaction/approval; ordinary fixes and

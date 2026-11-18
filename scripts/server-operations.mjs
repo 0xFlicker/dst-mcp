@@ -9,6 +9,7 @@ export const scenarios = Object.freeze({
   tallbird: ['tallbird'],
   tallbird_engaged: ['tallbird'],
   beefalo: ['beefalo'],
+  frankenpig_house: ['pigman'],
 });
 
 const idPattern = /^[A-Za-z0-9_-]{1,100}$/;
@@ -161,6 +162,7 @@ local angle = q.bearing * math.pi / 180
 local cx, cz = px + math.cos(angle) * q.distance, pz + math.sin(angle) * q.distance
 for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, q.scenario == "beefalo" and 70 or 35)) do
   local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity:HasTag("monster") or entity:HasTag("hostile")
+  if q.scenario == "frankenpig_house" and (entity.prefab == "pighouse" or entity.prefab == "pigman") then interfering = true end
   assert(entity == p or not interfering or entity:HasTag("isdead"), "Existing nearby creature would contaminate this isolated fixture")
 end
 local positions = {}
@@ -192,6 +194,12 @@ end
 p:ListenForEvent("attacked", round.onhit)
 p:ListenForEvent("death", round.ondeath)
 p:ListenForEvent("healthdelta", round.onhealth)
+local function trackloot(source, counts)
+  source:ListenForEvent("loot_prefab_spawned", function(_, data)
+    local loot = data.loot
+    counts[loot.prefab] = (counts[loot.prefab] or 0) + (loot.components.stackable and loot.components.stackable:StackSize() or 1)
+  end)
+end
 for i, position in ipairs(positions) do
   local nest
   if position.prefab == "tallbird" then
@@ -203,6 +211,34 @@ for i, position in ipairs(positions) do
   local mob = SpawnPrefab(position.prefab)
   assert(mob, "Could not create trial creature")
   mob.Transform:SetPosition(position.x, 0, position.z)
+  if q.scenario == "frankenpig_house" then
+    local house = SpawnPrefab("pighouse")
+    assert(house and house.components.spawner and mob.MakeFrankenPig, "Native event house or resident unavailable")
+    house.Transform:SetPosition(position.x, 0, position.z)
+    mob:MakeFrankenPig()
+    house.components.spawner:TakeOwnership(mob)
+    house.components.spawner:GoHome(mob)
+    assert(mob.franken and house.franken and house.components.spawner:IsOccupied(), "Expected an occupied Frankenswine house")
+    local hammer, spear = SpawnPrefab("hammer"), SpawnPrefab("spear")
+    assert(hammer and spear, "Ordinary house trial tools unavailable")
+    p.components.inventory:GiveItem(spear)
+    p.components.inventory:GiveItem(hammer)
+    p.components.inventory:Equip(hammer)
+    local evidence = {event_active = IsSpecialEventActive(SPECIAL_EVENTS.HALLOWED_NIGHTS), form = "frankenpig", hammer_hits = 0, house_loot = {}, resident_loot = {}}
+    round.house = evidence
+    trackloot(house, evidence.house_loot)
+    trackloot(mob, evidence.resident_loot)
+    house:ListenForEvent("worked", function(_, data)
+      if data.worker == p then
+        evidence.hammer_hits = evidence.hammer_hits + 1
+        if data.workleft <= 0 then evidence.hammered_occupied = house.components.spawner:IsOccupied() end
+      end
+    end)
+    house:ListenForEvent("onremove", function()
+      evidence.released = evidence.hammered_occupied == true and mob:IsValid() and not mob:IsInLimbo()
+      event("house_removed", {released = evidence.released, hammer_hits = evidence.hammer_hits})
+    end)
+  end
   if nest then
     nest.components.childspawner:TakeOwnership(mob)
     nest.components.childspawner:SetMaxChildren(1)
@@ -225,7 +261,7 @@ local state = trial()
 local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
 finish(true, {round_id = round.id, scenario = round.scenario, hits = round.hits, damage = round.damage, healing = round.healing,
- kills = round.kills, player_kills = round.player_kills, targets = round.entities, player_dead = round.player_dead, elapsed = GetTime() - round.started})
+ kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, player_dead = round.player_dead, elapsed = GetTime() - round.started})
 `,
   trial_end: `
 local state = trial()

@@ -31,6 +31,8 @@ test('seed a stopped map with selected pre-checkpoint public landmark sightings 
   store.set(key('save'),saved);
   const when = '2026-11-18T04:57:52.519Z';
   const map = { name:'dst_map', at:when, value:{ world_key:key('save'), lifecycle:'in_game', session:'original', connected:true,
+    nodes:[{id:12,x:56,z:132,grid:{x:56,z:132,min_x:40,max_x:60,min_z:132,max_z:140,entry_x:56,entry_z:132}},
+      {id:13,x:500,z:500,grid:{x:500,z:500,min_x:492,max_x:500,min_z:500,max_z:508,entry_x:500,entry_z:500}}],
     structures:[{prefab:'researchlab2',x:55,z:132,target_id:'live-engine',anchor:12},
       {prefab:'pighouse',x:8,z:0,target_id:'live-house',action:'HAMMER'}], resources:[{prefab:'meat'}] } };
   const actor = { name:'dst_play_status', at:'2026-11-18T04:57:52.790Z', value:{ state:{ connected:true,session:'original',
@@ -47,6 +49,7 @@ test('seed a stopped map with selected pre-checkpoint public landmark sightings 
   const restored=again.get(key('save'));
   assert.deepEqual(restored.structures,[{prefab:'researchlab2',x:55,z:132,target_id:'hint:structure:researchlab2:55:132',anchor:null}]);
   assert.deepEqual(restored.resources,snapshotNavigation(saved).resources);
+  assert.deepEqual(restored.station_surveys,[{x:56,z:132,min_x:40,max_x:60,min_z:132,max_z:140}]);
   assert.deepEqual(restored.landmark_history,[{prefab:'researchlab2',x:55,z:132,clock:6.07,present:true}]);
   await again.close();
 });

@@ -17,11 +17,20 @@ DST_MCP_Combat = function(api)
         spider_warrior = {hits = 6, dodge = 4.5, punish = 0.7, strike = 25/30, lunge_strike = 19/30,
             period = 4, swing_budget = 0.65, safe_range = 3.8},
     }
+    local frankenpig_profile = {hits = 2, dodge = 3.5, punish = 1.3, strike = 12/30, period = 2, swing_budget = 0.4}
     local avoidance_species = {frog = true, pigguard = true}
     local default_profile = {hits = 1, dodge = 3.5, punish = 0.8}
+    local function profile_for(record)
+        return record.frankenpig and frankenpig_profile or profiles[record.prefab] or default_profile
+    end
     local function distance(x, z, xx, zz) return math.sqrt((x - xx)^2 + (z - zz)^2) end
-    local function cue(entity)
+    local function cue(entity, frankenpig)
         local name, anim = nil, entity.AnimState
+        if frankenpig and anim then
+            for _, candidate in ipairs({"were_atk_pre", "were_atk", "halloween_atk_pst"}) do
+                if anim:IsCurrentAnimation(candidate) then return candidate, anim:GetCurrentAnimationFrame() end
+            end
+        end
         if anim then
             for _, candidate in ipairs(animations) do
                 if anim:IsCurrentAnimation(candidate) then name = candidate; break end
@@ -70,11 +79,12 @@ DST_MCP_Combat = function(api)
         local record = e.opponents[id]
         if not record then record = {id = id, prefab = mob.prefab}; e.opponents[id] = record end
         record.entity = mob
+        record.frankenpig = record.frankenpig or (mob.prefab == "pigman" and mob:HasTag("monster")) or nil
         record.x, _, record.z = mob.Transform:GetWorldPosition()
         record.last_seen = api.now()
         if mob:HasTag("isdead") and not record.dead then
             record.dead = true
-            event("death_observed", {target_id = tostring(id), prefab = mob.prefab})
+            event("death_observed", {target_id = tostring(id), prefab = mob.prefab, frankenpig = record.frankenpig})
         end
         return record
     end
@@ -103,6 +113,7 @@ DST_MCP_Combat = function(api)
         if e.avoidance then e.avoidance_prefabs[target.prefab] = true end
         e.disengaging = e.avoidance or not api.supported(target.prefab)
         local first=remember(e, target)
+        e.frankenpig = first.frankenpig
         if target.prefab=="tallbird" then
             e.anchor_x,e.anchor_z,e.anchor_source=first.x,first.z,"observed_encounter_start"
         end
@@ -159,10 +170,10 @@ DST_MCP_Combat = function(api)
             table.sort(avoided)
             for _, record in pairs(e.opponents) do
                 opponents[#opponents + 1] = {target_id = tostring(record.id), prefab = record.prefab, dead = record.dead == true,
-                    x = record.x, z = record.z, last_seen = record.last_seen, animation = record.animation, frame = record.frame}
+                    x = record.x, z = record.z, frankenpig = record.frankenpig, last_seen = record.last_seen, animation = record.animation, frame = record.frame}
             end
             encounter = {active = true, id = e.id, target_id = tostring(e.target_id), prefab = e.prefab,
-                phase = e.phase, attempts = e.attempts, observed_swings = e.observed_swings,
+                phase = e.phase, frankenpig = e.frankenpig, attempts = e.attempts, observed_swings = e.observed_swings,
                 dodges = e.dodges, dodge_resumes = e.dodge_resumes, opponents = opponents,
                 distance = e.distance, animation = e.animation, frame = e.frame, started_at = e.started_at,
                 health_before = e.health_before, health = e.health, disengaging = e.disengaging == true,
@@ -254,6 +265,48 @@ DST_MCP_Combat = function(api)
             nest_after=e.anchor_x and distance(best.x,best.z,e.anchor_x,e.anchor_z) or nil})
         move(e,best.x,best.z,true)
     end
+    local function close_pig_shoulder(e,target,px,pz)
+        -- In the Mac house trial, every hit followed a stationary bait
+        -- around 2.3 units. Use the end of the combo to enter a close
+        -- shoulder arc while the pig is still recovering.
+        local radius = math.max(0.1,e.distance)
+        local dx,dz = (px-target.x)/radius,(pz-target.z)/radius
+        local side = e.pig_side or 1
+        for _,sign in ipairs({side,-side}) do
+            local x = target.x + 0.6*dx - sign*1.0*dz
+            local z = target.z + 0.6*dz + sign*1.0*dx
+            if api.ground(px,pz,x,z,api.lights()) then
+                if move(e,x,z,false) then
+                    e.pig_side = sign
+                    event("pig_shoulder_bait",{side=sign,distance=e.distance,x=x,z=z})
+                end
+                return
+            end
+        end
+    end
+    -- Continue around the same shoulder as the pre-windup movement. The pig moves
+    -- forward during the swing and checks only the front half of its reach.
+    -- Its rotation at the first visible windup stays fixed for this strike.
+    local function rear_route(e, mobs, target, px, pz, lights)
+        local hx, hz = target.lunge_dx, target.lunge_dz
+        local side_x, side_z = -hz, hx
+        local offset = (px-target.x)*side_x + (pz-target.z)*side_z
+        -- Reversing the bait on a transient lateral offset caused all four
+        -- mid-fight hits in the previous Mac series: it cut through the pig.
+        local side = e.pig_side or (offset<0 and -1 or 1)
+        local others = {}
+        for _, mob in ipairs(mobs) do
+            if mob.GUID ~= target.id then others[#others+1] = mob end
+        end
+        for _, sign in ipairs({side, -side}) do
+            local x = target.x - hx*0.7 + sign*side_x*1.5
+            local z = target.z - hz*0.7 + sign*side_z*1.5
+            if api.ground(px,pz,x,z,lights) and api.clearance(others,px,pz,x,z) then
+                e.pig_side = sign
+                return {x=x,z=z,rear=true}
+            end
+        end
+    end
     local function dodge(e, mobs, target, escape)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
@@ -262,15 +315,18 @@ DST_MCP_Combat = function(api)
         local length = math.sqrt(dx*dx+dz*dz)
         if length < 0.01 then dx,dz,length = 1,0,1 end
         dx,dz = dx/length,dz/length
-        local profile = profiles[e.prefab] or default_profile
+        local profile = profile_for(target)
         local best, anchored_best, alternate, fallback, lights = nil, nil, nil, nil, api.lights()
         -- A tallbird already baited at 3.4 units needs only enough retreat to
         -- clear its strike. A fixed 3.2-unit displacement wastes its punish window.
         e.bait_x,e.bait_z=nil,nil
+        if not escape and target.frankenpig and target.attacking and target.lunge_dx then
+            best = rear_route(e, mobs, target, px, pz, lights)
+        end
         local close_warrior=e.prefab=="spider_warrior" and target.animation~="warrior_atk"
         local retreat = not escape and (e.prefab=="tallbird" or e.prefab=="beefalo" or close_warrior)
             and math.max(0.6,4-length) or profile.dodge
-        for _, radius in ipairs({escape and 8 or retreat, escape and 12 or retreat + 2}) do
+        for _, radius in ipairs(best and {} or {escape and 8 or retreat, escape and 12 or retreat + 2}) do
             for i = 0, 15 do
                 local angle = (i + (e.route_rotation or 0)) * math.pi / 8
                 local x,z = px + (dx*math.cos(angle)-dz*math.sin(angle))*radius,
@@ -344,7 +400,9 @@ DST_MCP_Combat = function(api)
         e.dodge_x,e.dodge_z,e.dodge_at = best.x,best.z,t
         e.progress_x,e.progress_z,e.progress_at = px,pz,t
         e.dodges,e.move_retry,e.route_commit_serial = e.dodges+1,0,e.commit_serial
-        event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance})
+        event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance,rear=best.rear})
+        if best.rear then event("pig_shoulder_route",{x=best.x,z=best.z,side=e.pig_side,
+            heading_x=target.lunge_dx,heading_z=target.lunge_dz,frame=target.frame}) end
         if best.lunge_gap then event("lunge_route",{x=best.x,z=best.z,predicted_gap=best.lunge_gap}) end
         if best.strike_gap then event("strike_route",{x=best.x,z=best.z,predicted_gap=best.strike_gap}) end
         phase(e,escape and "disengage" or "evade","observed attack commitment")
@@ -498,20 +556,29 @@ DST_MCP_Combat = function(api)
             if mob and mob:IsValid() and api.visible(mob) then
                 remember(e,mob)
                 record.visible, record.targeting = true, targeting(mob, player)
-                local name,frame=cue(mob)
+                local name,frame=cue(mob,record.frankenpig)
                 if name ~= record.animation then
                     event("animation",{target_id=tostring(id),animation=name,frame=frame,distance=distance(px,pz,record.x,record.z)})
                 end
                 if name=="taunt" and record.animation~="taunt" then record.taunt_at=t-(frame or 0)/30 end
                 local attack_animation=name=="atk_pre" or name=="atk" or name=="warrior_atk" or mob:HasTag("attack")
-                local profile=profiles[record.prefab] or default_profile
+                if record.frankenpig then
+                    attack_animation = name=="were_atk_pre" or name=="were_atk"
+                        or (name~="halloween_atk_pst" and mob:HasTag("attack"))
+                end
+                local profile=profile_for(record)
                 if attack_animation and (not record.attack_animation or name=="atk_pre" and record.animation~="atk_pre") then
                     local single_animation=(record.prefab=="spider" or record.prefab=="spider_warrior")
                         and (name=="atk" or name=="warrior_atk")
-                    record.commit_at=t-((name=="atk_pre" or single_animation) and (frame or 0)/30 or 0)
+                    local elapsed=(name=="atk_pre" or single_animation) and (frame or 0)/30 or 0
+                    if record.frankenpig then
+                        if name=="were_atk_pre" then elapsed=math.max(0,(frame or 4)-4)/30
+                        elseif name=="were_atk" then elapsed=(11+(frame or 0))/30 end
+                    end
+                    record.commit_at=t-elapsed
                     record.strike_cleared_at=nil
                     record.strike_duration=name=="warrior_atk" and profile.lunge_strike or profile.strike
-                    if name=="warrior_atk" then
+                    if name=="warrior_atk" or record.frankenpig then
                         local angle=mob.Transform:GetRotation()*math.pi/180
                         record.lunge_dx,record.lunge_dz=math.cos(angle),-math.sin(angle)
                     else record.lunge_dx,record.lunge_dz=nil,nil end
@@ -523,7 +590,9 @@ DST_MCP_Combat = function(api)
                 if record.strike_duration and record.commit_at and not record.strike_cleared_at
                     and (not attack_animation or t>=record.commit_at+record.strike_duration+0.15) then
                     record.strike_cleared_at=t
-                    event("strike_clear",{target_id=tostring(id),frame=frame,elapsed=t-record.commit_at})
+                    local forward=record.frankenpig and record.lunge_dx
+                        and ((px-record.x)*record.lunge_dx+(pz-record.z)*record.lunge_dz) or nil
+                    event("strike_clear",{target_id=tostring(id),frame=frame,elapsed=t-record.commit_at,forward=forward})
                 end
                 record.animation,record.frame,record.attack_animation=name,frame,attack_animation
                 if not record.dead then
@@ -579,6 +648,7 @@ DST_MCP_Combat = function(api)
             e.opening=true
             phase(e,"approach","nearest approaching spider")
         end
+        e.frankenpig=target.frankenpig
         e.animation,e.frame,e.distance=target.animation,target.frame,distance(px,pz,target.x,target.z)
         local pressure=(e.prefab=="spider" or e.prefab=="spider_warrior") and api.axe_state()~=nil
         local own_range=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5
@@ -607,6 +677,20 @@ DST_MCP_Combat = function(api)
         if safety then
             if not e.safety then event("safety_disengage",{reason=safety}) end
             e.safety,e.disengaging=safety,true
+        end
+        if target.frankenpig and incoming and e.route_commit_serial~=e.commit_serial and not e.disengaging then
+            -- A new windup can interrupt hammering or our second swing. Send
+            -- the ordinary WALKTO immediately, including during recovery.
+            e.swing_at,e.swing_seen=nil,nil
+            dodge(e,mobs,target,false)
+            return
+        end
+        if target.frankenpig and e.opening and target.targeting and not target.commit_at
+            and e.distance<=5 and not e.disengaging then
+            -- A house resident that is already pursuing can lunge before
+            -- Wilson has even put away the hammer. Enter the shoulder arc now.
+            close_pig_shoulder(e,target,px,pz)
+            return
         end
         if player:HasTag("attack") then
             if pressure and e.swing_queued then
@@ -708,9 +792,9 @@ DST_MCP_Combat = function(api)
             return -- A new attacker invalidates a completed or older escape.
         end
         if e.phase=="evade" or e.phase=="disengage" then
-            local profile=profiles[e.prefab] or default_profile
-            local strike_passed=not e.disengaging and not incoming and profile.safe_range
-                and target.strike_cleared_at and e.distance>=profile.safe_range
+            local profile=profile_for(target)
+            local strike_passed=not e.disengaging and not incoming and target.strike_cleared_at
+                and (target.frankenpig or profile.safe_range and e.distance>=profile.safe_range)
             if distance(px,pz,e.dodge_x,e.dodge_z)>0.8 and not strike_passed then
                 if distance(px,pz,e.progress_x,e.progress_z)>0.25 then e.progress_x,e.progress_z,e.progress_at=px,pz,t end
                 if t-e.progress_at>1.2 then
@@ -737,7 +821,7 @@ DST_MCP_Combat = function(api)
             end
             if e.saw_commit then
                 e.saw_commit=false; e.cycle_swings=0
-                local profile=profiles[e.prefab] or default_profile
+                local profile=profile_for(target)
                 e.punish_until=profile.period and target.commit_at and target.commit_at+profile.period-0.15 or t+profile.punish
                 if visible_alive>1 then
                     for _,opponent in pairs(e.opponents) do
@@ -781,7 +865,7 @@ DST_MCP_Combat = function(api)
         -- Other close, actual strike commitments still preempt above; hypothetical
         -- expired cooldowns are not a reason to retreat forever without attacking.
         local spider_lock=e.prefab=="spider" and not target.attacking
-        local profile=profiles[e.prefab] or default_profile
+        local profile=profile_for(target)
         local taunt_opening=e.opening and e.prefab=="tallbird" and target.animation=="taunt"
             and target.taunt_at~=e.taunt_used and e.distance<=5
         local repeat_swing=e.prefab=="tallbird" and e.cycle_swings>0
@@ -793,6 +877,10 @@ DST_MCP_Combat = function(api)
         if not can_swing then
             phase(e,"bait","wait in range for a committed attack")
             if e.prefab=="tallbird" then circle_bait(e,mobs,target); return end
+            if target.frankenpig then
+                close_pig_shoulder(e,target,px,pz)
+                return
+            end
             -- A bounded retreat makes room for the next windup, then stops so
             -- the pursuing bird can commit. Do not meet it at collision range.
             if profile.bait_range then
@@ -816,7 +904,7 @@ DST_MCP_Combat = function(api)
         local range=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+mob:GetPhysicsRadius(0)-(large and 0 or 0.5))
         local arrival_attack=e.distance<=range+0.15
         local buffered_approach=arrival_attack or pressure and target.prefab=="spider" and e.distance<=4
-            or e.prefab=="tallbird" and (e.phase=="punish" or taunt_opening) and e.distance<=5
+            or (e.prefab=="tallbird" or target.frankenpig) and (e.phase=="punish" or taunt_opening) and e.distance<=5
         if e.distance>range and buffered_approach then
             local ratio=(e.distance-range)/e.distance
             if not api.ground(px,pz,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,api.lights()) then

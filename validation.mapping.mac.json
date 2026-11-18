@@ -1009,6 +1009,160 @@
         "failed": 0,
         "skipped": 0
       }
+    },
+    "frankenpig_retry": {
+      "outcome": "football helmet and hambat crafted on day seven and retained on day eight",
+      "native_checkpoint": 17,
+      "start": {
+        "day": 6,
+        "health": 150,
+        "meat": 2,
+        "hammer": 1,
+        "armorwood": 1
+      },
+      "item_grants": false,
+      "continuity": "Day-six native rollback followed by the same living survivor across deliberate saves and one planner failure. Earlier ghost results retained.",
+      "lag_compensation_off": true,
+      "gameplay_legs": [
+        {
+          "attempt_id": "61340151-c7da-43a6-b7cd-59a0e90a0309",
+          "started_at": "2026-11-18T12:11:23.756Z",
+          "finished_at": "2026-11-18T12:12:02.690Z",
+          "adapter": "0.6.11",
+          "runtime_sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+          "end_day": 6,
+          "end_phase": "day",
+          "health": 150,
+          "hunger": 41,
+          "sanity": 151,
+          "inventory": {
+            "meat": 2,
+            "pigskin": 0,
+            "rope": 0,
+            "twigs": 0,
+            "cutgrass": 0,
+            "torch": 3,
+            "footballhat": 0,
+            "hambat": 0
+          },
+          "stop": "verified rollback, saved to restore prior map sightings",
+          "server_exit": 0,
+          "saved": true
+        },
+        {
+          "attempt_id": "a066693a-6d8f-47c5-91ab-a2436a20f885",
+          "started_at": "2026-11-18T12:14:23.163Z",
+          "finished_at": "2026-11-18T12:18:18.875Z",
+          "adapter": "0.6.11",
+          "runtime_sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+          "end_day": 6,
+          "end_phase": "night",
+          "health": 150,
+          "hunger": 38,
+          "sanity": 122,
+          "inventory": {
+            "meat": 2,
+            "pigskin": 2,
+            "rope": 0,
+            "twigs": 0,
+            "cutgrass": 4,
+            "torch": 3,
+            "footballhat": 0,
+            "hambat": 0
+          },
+          "stop": "planner recursion, saved living",
+          "server_exit": 0,
+          "saved": true
+        },
+        {
+          "attempt_id": "37842364-1ee5-4cdf-84cf-c1a5f3de32f3",
+          "started_at": "2026-11-18T12:24:04.144Z",
+          "finished_at": "2026-11-18T12:30:51.945Z",
+          "adapter": "0.6.11",
+          "runtime_sha256": "4bd432df66a9141c9e61b3b8e57d2bfba6dcc6e73bd734be37793d275bdeee01",
+          "end_day": 7,
+          "end_phase": "dusk",
+          "health": 150,
+          "hunger": 36,
+          "sanity": 111,
+          "inventory": {
+            "meat": 2,
+            "pigskin": 2,
+            "rope": 1,
+            "twigs": 0,
+            "cutgrass": 0,
+            "torch": 4,
+            "footballhat": 0,
+            "hambat": 0
+          },
+          "stop": "deliberate save to correct routing and supply gathering",
+          "server_exit": 0,
+          "saved": true
+        },
+        {
+          "attempt_id": "aa663deb-50fc-436a-b80e-91811694d092",
+          "started_at": "2026-11-18T12:42:20.021Z",
+          "finished_at": "2026-11-18T12:44:43.470Z",
+          "adapter": "0.6.12",
+          "runtime_sha256": "145fa09e33c28e6357af498169eecc5eb7c2b8c5df1b574f785b8037beec5a38",
+          "end_day": 8,
+          "end_phase": "day",
+          "health": 150,
+          "hunger": 45,
+          "sanity": 132,
+          "inventory": {
+            "meat": 0,
+            "pigskin": 0,
+            "rope": 0,
+            "twigs": 0,
+            "cutgrass": 1,
+            "torch": 3,
+            "footballhat": 1,
+            "hambat": 1
+          },
+          "stop": "day-eight daylight goal reached",
+          "server_exit": 0,
+          "saved": true
+        }
+      ],
+      "day_six_encounter": {
+        "mob": "pigman",
+        "frankenpig": true,
+        "lifecycle_outcome": "killed",
+        "spear_swings_observed": 20,
+        "incoming_commits": 10,
+        "health_lost": 0,
+        "pigskin_collected_from_house": 2,
+        "backpack_recovered": true
+      },
+      "map_and_supply_repair": {
+        "prior_witness_day": 5,
+        "imported_verified_station_surveys": 30,
+        "saved_position_complete_route_units": 81.66,
+        "passed_reachable_twig_min_distance": 0.237,
+        "passed_reachable_pigskin_min_distance": 1.975
+      },
+      "final_leg_receipts_utc": {
+        "cutgrass": "2026-11-18T12:43:32.388Z",
+        "footballhat": "2026-11-18T12:43:38.834Z",
+        "twigs": [
+          "2026-11-18T12:43:56.936Z",
+          "2026-11-18T12:43:58.620Z"
+        ],
+        "toss_torch": "2026-11-18T12:44:27.339Z",
+        "hambat": "2026-11-18T12:44:28.691Z",
+        "recover_torch": "2026-11-18T12:44:29.783Z"
+      },
+      "final_leg_torch_stock": {
+        "carried_at_start": 4,
+        "new_crafts": 0,
+        "carried_at_save": 3
+      },
+      "final_checks": {
+        "passed": 371,
+        "failed": 0,
+        "skipped": 0
+      }
     }
   }
 }

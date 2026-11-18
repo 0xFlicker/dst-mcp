@@ -935,7 +935,19 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.6.7" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.6.12" and packet.observation.player.movement_prediction == false)
+    G.TheWorld.state.phase = "night"
+    exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
+    pending("recover-only-lit-torch")
+    items[1], nearby, torch.tags.INLIMBO = torch, {}, true
+    local recovery_uses = #used
+    pending("recover-only-lit-torch")
+    assert(used[#used] == torch and #used == recovery_uses + 1, "Pickup must relight the actual recovered torch immediately")
+    pending("recover-only-lit-torch")
+    assert(#used == recovery_uses + 1, "Duplicate torch equip while waiting for the hand replica")
+    equips.hands, items[1] = torch, nil
+    assert(result(exchange(nil), "recover-only-lit-torch").status == "succeeded")
+    G.TheWorld.state.phase = "day"
 
     -- Ignition rejects flammable neighbours, hidden survey and nighttime,
     -- and returns out of the fire's damage zone before declaring success.
@@ -1850,6 +1862,68 @@ do
     assert(dispatched[#dispatched].action==G.ACTIONS.DIG,"Restored shovel did not resume original work")
     stop("defended-dig"); equips.hands,items[90],items[91]=axe,nil,shovel
 
+    -- The event resident uses the pigman replica and its seasonal monster tag.
+    -- Its animation starts on frame four and the lunge cannot turn with Wilson.
+    do
+        local pig = enemy(2591, "pigman")
+        px,pz = 0,0
+        pig.tags.monster, pig.tags.hostile, pig.tags.attack = true,true,true
+        pig.animation,pig.frame,pig.rotation = "were_atk_pre",4,180
+        nearby, equips.hands = {pig}, axe
+        exchange({id="frankenpig-shoulder",verb="attack",args={target_id="2591"}})
+        C.frame()
+        packet=pending("frankenpig-shoulder")
+        local enc = packet.observation.local_control.encounter
+        assert(enc.frankenpig and packet.observation.mobs[1].frankenpig and not packet.observation.mobs[1].werepig)
+        local step = dispatched[#dispatched]
+        assert(step.action==G.ACTIONS.WALKTO and step.pos.x>pig.x and math.abs(step.pos.z-pig.z)>1,
+            "Windup must cross the pig's flank toward its rear")
+        assert(enc.dodges==1 and enc.phase=="evade")
+        px,pz=step.pos.x,step.pos.z
+        pig.x,pig.animation,pig.frame,pig.rotation=1,"were_atk",1,0
+        C.advance(0.13); C.frame(); packet=pending("frankenpig-shoulder")
+        assert(packet.observation.local_control.encounter.dodges==1,"The lunge animation restarted the same dodge")
+        pig.tags.attack,pig.animation,pig.frame=false,"halloween_atk_pst",0
+        C.advance(0.18); C.frame()
+        packet=pending("frankenpig-shoulder")
+        assert(packet.observation.local_control.encounter.phase=="punish" and dispatched[#dispatched].action==G.ACTIONS.ATTACK,
+            "After passing the lunge, attack again inside the actual cooldown")
+        local rear
+        for _,entry in ipairs(packet.observation.local_control.encounter.trace) do
+            if entry.event=="strike_clear" and entry.target_id=="2591" then rear=entry.forward end
+        end
+        assert(rear and rear<0, "The rear check must use the windup direction")
+        player_tags.attack=true; C.frame()
+        C.advance(0.85); player_tags.attack=false; C.frame()
+        local bait = dispatched[#dispatched]
+        assert(bait.action==G.ACTIONS.WALKTO and math.abs(bait.pos.z-pig.z)>0.2
+            and (bait.pos.x-pig.x)^2+(bait.pos.z-pig.z)^2<1.5^2,
+            "Use the tail of the punish window to move around a close shoulder before the next lunge")
+        stop("frankenpig-shoulder")
+        px,pz=0,0
+    end
+
+    do
+        local pig = enemy(2592,"pigman")
+        pig.x,pig.z,pig.rotation,pig.tags.monster = 0,0,0,true
+        pig.replica.combat.GetTarget = function() return player end
+        px,pz,nearby = 2.8,0,{pig}
+        exchange({id="frankenpig-pursuit",verb="attack",args={target_id="2592"}})
+        C.frame()
+        local approach=dispatched[#dispatched]
+        assert(approach.action==G.ACTIONS.WALKTO and approach.pos.z>0,
+            "Begin circling a pursuing house resident before its first attack")
+        -- Replication can still put the player on the opposite side at
+        -- commitment. Reversing the active movement cuts across the collider.
+        px,pz,pig.animation,pig.frame,pig.tags.attack = 1.3,-0.45,"were_atk_pre",4,true
+        C.advance(0.15); C.frame()
+        local route=dispatched[#dispatched]
+        assert(route.action==G.ACTIONS.WALKTO and route.pos.x<0 and route.pos.z>0,
+            "Transient offset reversed the prior shoulder approach at the lunge")
+        stop("frankenpig-pursuit")
+        px,pz=0,0
+    end
+
     -- Live pig-house reproduction: work completes, a resident targets Wilson,
     -- and a bridge equip races native defense. Only the native owner may equip.
     do
@@ -1888,6 +1962,50 @@ do
         packet = exchange(nil)
         assert(not packet.observation.local_control.encounter and packet.observation.inventory.equipped.hands.prefab == "spear")
         stop("resident-handoff"); equips.hands, items[90], items[91], nearby = axe, nil, nil, {}
+    end
+
+    -- A hammer hit can finish the house as its resident interrupts the
+    -- pending work receipt. A pig's own skin is insufficient demolition proof.
+    do
+        local hammer, spear = entity(2610,"hammer"), entity(2611,"spear")
+        for index, kind in ipairs({"house_debris","pig_loot","old_debris"}) do
+            local id = "suspended-house-"..kind
+            local house = entity(2620+index,"pighouse",2,0)
+            local resident = enemy(2630+index,"pigman")
+            local skin, boards = entity(2640+index,"pigskin",2,0), entity(2650+index,"boards",2,0)
+            house.action, house.tags.HAMMER_workable = "HAMMER",true
+            resident.tags.monster, resident.tags.hostile = true,true
+            resident.replica.combat.GetTarget = function() return player end
+            equips.hands,items[93],items[94] = hammer,spear,nil
+            nearby = kind=="old_debris" and {house,boards} or {house}
+            exchange({id=id,verb="work",args={target_id=tostring(house.GUID)}})
+            nearby = {resident,house}
+            C.frame()
+            house.valid = false
+            nearby = kind=="pig_loot" and {resident,skin} or {resident,skin,boards}
+            equips.hands,items[93],items[94] = spear,nil,hammer
+            resident.tags.monster, resident.tags.isdead = false,true
+            C.frame(); C.advance(2.1); C.frame()
+            packet=exchange(nil)
+            local ended=result(packet,id)
+            if kind=="house_debris" then
+                assert(ended and ended.status=="succeeded" and ended.result.depleted and not ended.result.collected)
+                assert(ended.result.action=="HAMMER" and #ended.result.drops==2)
+            else
+                assert(ended and ended.status=="cancelled" and ended.result.reason=="resume_invalidated",
+                    "Enemy loot or old debris cannot prove the suspended house was demolished")
+            end
+            assert(equips.hands==spear,"A disappeared house should not re-equip the hammer")
+            local confirmed=false
+            for _, row in ipairs(packet.observation.local_control.trace) do
+                if row.event=="death_observed" and row.target_id==tostring(resident.GUID) then
+                    confirmed=row.frankenpig
+                end
+            end
+            assert(confirmed,"Death receipt lost the observed seasonal form when corpse tags changed")
+            stop(id)
+        end
+        equips.hands,items[93],items[94],nearby=axe,nil,nil,{}
     end
 
     -- Sudden darkness retains encounter ownership, respects a finishing native

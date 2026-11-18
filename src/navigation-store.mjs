@@ -47,8 +47,8 @@ export class NavigationStore {
     return value ? structuredClone(value.navigation) : undefined;
   }
 
-  // Import only the selected public sightings. A following observation in the
-  // same session gives an upper bound for the map's in-game observation time.
+  // A following observation in the same session dates the selected public
+  // landmarks and the surveyed approaches carried with them.
   seedCheckpointLandmarks(key, checkpointClock, mapRow, observationRow, prefabs) {
     const map = mapRow?.value, state = observationRow?.name === 'dst_play_status'
       ? observationRow.value?.state : observationRow?.value;
@@ -64,7 +64,7 @@ export class NavigationStore {
     if (!Number.isSafeInteger(world.day) || world.day < 1 || !Number.isFinite(world.time) || world.time < 0 || world.time >= 1
       || !Number.isFinite(checkpointClock) || clock > checkpointClock || !Number.isFinite(memory.last_day) || checkpointClock > memory.last_day)
       throw new Error('Landmark observation exceeds the verified checkpoint or the restored survivor clock.');
-    const { memory: seeded, added } = seedLandmarkHints(memory, map.structures, clock, prefabs);
+    const { memory: seeded, added } = seedLandmarkHints(memory, map.structures, clock, prefabs, map.nodes, map.station_surveys);
     this.set(key, seeded);
     return added;
   }

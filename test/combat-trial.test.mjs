@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildIdentity, CombatTrial, detectTrialInterruption, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyRuntimeBuild } from '../scripts/combat-trial.mjs';
+import { buildIdentity, CombatTrial, detectTrialInterruption, houseTrialCommand, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyRuntimeBuild } from '../scripts/combat-trial.mjs';
 import { computeRuntimeBuild } from '../src/runtime-build.mjs';
 import { projectRoot } from '../scripts/paths.mjs';
 
@@ -44,6 +44,41 @@ test('group scoring requires every client-observed kill as well as independent d
   assert.equal(scoreAttempt(inputs).outcome, 'failed');
   inputs.server.player_dead = true;
   assert.equal(scoreAttempt(inputs).outcome, 'death');
+});
+
+test('house trial hammers the observed house before engaging only the visibly transformed resident', () => {
+  const observation = observed();
+  const house = { prefab: 'pighouse', action: 'HAMMER', approach: { reachable: true }, target_id: 'house' };
+  const normal = { prefab: 'pigman', attackable: true, distance: 1, target_id: 'ordinary' };
+  observation.targets = [house];
+  observation.mobs = [normal, { ...normal, distance: 3, target_id: 'event', frankenpig: true }];
+  observation.inventory.equipped.hands.prefab = 'hammer';
+  observation.inventory.items = [{ prefab: 'spear', item_id: 'weapon' }];
+  assert.deepEqual(houseTrialCommand(observation, false), { name: 'dst_work', args: { target_id: 'house' } });
+  assert.deepEqual(houseTrialCommand(observation, true), { name: 'dst_equip', args: { item_id: 'weapon' } });
+  observation.inventory.equipped.hands.prefab = 'spear';
+  assert.deepEqual(houseTrialCommand(observation, true), { name: 'dst_attack', args: { target_id: 'event' } });
+  observation.mobs.pop();
+  assert.equal(houseTrialCommand(observation, true), null);
+});
+
+test('house trial scores demolition, release, real loot, client death receipt and independent kill credit', () => {
+  const house = { form: 'frankenpig', released: true, hammer_hits: 4, house_loot: {pigskin: 2}, resident_loot: {monstermeat: 2, pigskin: 1} };
+  const input = { scenario: 'frankenpig_house', final: observed(), timedOut: false,
+    actionResults: [{ status: 'succeeded', result: {action: 'HAMMER', depleted: true} }],
+    observedDeaths: [{target_id: 'observed', prefab: 'pigman', frankenpig: true}],
+    server: { house, kills: 1, player_kills: 1, hits: 1, healing: 0, player_dead: false } };
+  assert.equal(scoreAttempt(input).outcome, 'low_damage_win');
+  for (const override of [{released: false}, {hammer_hits: 0}, {resident_loot: {meat: 2, pigskin: 1}}, {house_loot: {pigskin: 0}}])
+    assert.equal(scoreAttempt({...input, server: {...input.server, house: {...house, ...override}}}).outcome, 'failed');
+  assert.equal(scoreAttempt({...input, observedDeaths: []}).outcome, 'failed');
+  assert.equal(scoreAttempt({...input, actionResults: []}).outcome, 'failed');
+  const ordinary = {target_id: 'ordinary', prefab: 'pigman'};
+  const withAttack = (kill) => ({...input, observedDeaths: [], actionResults: [...input.actionResults,
+    {status: 'succeeded', result: {killed: true, confirmed_kills: [kill]}}]});
+  assert.equal(scoreAttempt({...input, observedDeaths: [ordinary]}).client_confirmed_kills, 0);
+  assert.equal(scoreAttempt(withAttack(ordinary)).outcome, 'failed');
+  assert.equal(scoreAttempt(withAttack(input.observedDeaths[0])).outcome, 'low_damage_win');
 });
 
 test('solo win rejects excess damage, unresolved encounter, time limit and missing native kill', () => {
@@ -141,6 +176,52 @@ async function mockTrial(root, server) {
   trial.observe = async () => state;
   return { trial, state };
 }
+
+test('released house resident can take defensive ownership between observe and equip', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-house-handoff-'));
+  try {
+    const server = new EventEmitter();
+    server.request = async ({op}) => op === 'trial_score' ? { house: {form: 'frankenpig', hammer_hits: 4, released: true,
+      house_loot: {pigskin: 2}, resident_loot: {monstermeat: 2, pigskin: 1}},
+      kills: 1, player_kills: 1, hits: 0, healing: 0, player_dead: false } : {};
+    const {trial, state} = await mockTrial(root, server);
+    const o = state.observation;
+    let observed = 0, ownerFrames = 0, equips = 0, defenseFrames = 0;
+    trial.observe = async () => {
+      if (++observed > 1) {
+        o.inventory.equipped.hands.prefab = 'hammer';
+        o.inventory.items = [{prefab: 'spear', item_id: 'weapon'}];
+        o.targets = [{prefab:'pighouse',action:'HAMMER',approach:{reachable:true},target_id:'house'}];
+        o.mobs = [{prefab:'pigman',frankenpig:true,attackable:true,distance:2,target_id:'resident'}];
+      }
+      if (ownerFrames > 0) {
+        ownerFrames--;
+        o.local_control = {owner_id: 'work'};
+      } else if (equips) {
+        o.local_control = defenseFrames++ === 0 ? {owner_id:'work',encounter:{active:true,phase:'evade'}} :
+          {trace:[{seq:1,event:'death_observed',prefab:'pigman',frankenpig:true,target_id:'resident'}]};
+      } else o.local_control = {};
+      return state;
+    };
+    trial.client.callTool = async ({name}) => {
+      if (name === 'dst_work') return {structuredContent:{id:'work'}};
+      if (name === 'dst_action_status') {
+        ownerFrames = 2;
+        return {structuredContent:{action:{id:'work',status:'succeeded',result:{action:'HAMMER',depleted:true}}}};
+      }
+      if (name === 'dst_equip') {
+        assert.equal(ownerFrames, 0);
+        equips++;
+        return {isError:true, structuredContent:{error:'The client still owns an earlier encounter. Observe its safe completion or use dst_stop; it cannot be adopted.'}};
+      }
+      throw Error('Unneeded trial command ' + name);
+    };
+    const result = await trial.attempt('frankenpig_house', 0, {timeoutMs: 5000});
+    assert.equal(equips, 1);
+    assert.equal(result.outcome, 'low_damage_win');
+    assert.equal(result.client_confirmed_kills, 1);
+  } finally { await rm(root, {recursive:true,force:true}); }
+});
 
 test('manual takeover is retained and latched before any live reset or later gameplay command', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dst-takeover-'));

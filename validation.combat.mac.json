@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "evidence_kind": "sanitized_live_combat_trial_results",
-  "status": "spider_pressure_and_initiative_criteria_met_with_receipt_fallback",
+  "status": "frankenpig_house_five_consecutive_low_damage_wins",
   "platform": "macOS",
   "transport": "Official MCP SDK client with local Streamable HTTP bridge",
   "survivor": "wilson",
@@ -70,10 +70,22 @@
       "98ae775f-2f2a-443f-8d42-662b8a015714",
       "9eb4f505-d379-4b3b-a5c9-6c3cc238239c",
       "a42e3d31-d032-4753-bd3d-83e63fbfb2ca",
-      "ac15adba-cfd7-4c3b-9fbc-394495f932e8"
+      "ac15adba-cfd7-4c3b-9fbc-394495f932e8",
+      "94d6adc6-c1df-48ce-871a-f766d563f160",
+      "be506930-bd93-4584-a885-9aea55107dd0",
+      "1757bad7-e8f1-46ae-b01b-e570d348e4c2",
+      "8fc9f54e-3224-484e-99ec-aab40e45b99d",
+      "5858f3c0-68da-438e-81f0-39172cc78bb9",
+      "c071d4d1-b981-4517-98a5-218b73c31621",
+      "a01d0e30-02f5-4769-a6af-18856a0653b3",
+      "09d4ddf0-a16f-4df2-9c3f-54d1bf001487",
+      "7f3099d8-b4f1-48fa-9199-9d54d07cf2a5",
+      "c4f2feb3-ee65-4af1-8a96-e221638c377c",
+      "9d5aba1b-91f6-469a-a4a7-7c45351acb42",
+      "00d7a936-20a2-4546-a50e-aba8cbe3d796"
     ],
-    "scope_ends_at": "2026-11-17T03:44:47.180Z",
-    "notes": "Mac combat evidence through 0.5.11: ordinary-spider group passed three zero-hit trials with direct first-strike initiative proof, and mixed spider/warrior group passed three trials with one nominal hit each. Eight and six registered warrior uses were verified in complete covered windows; the third mixed encounter used a receipt-uncertain safe native-pressure fallback, so its 7/8 swings are not registered-hit claims. The operator endorsed aggressive pressure despite nominal damage. Earlier 0.5.9 large-prey acceptance is preserved separately because those behavior branches were unchanged; actual circling and matched animation-cadence improvement remain unverified."
+    "scope_ends_at": "2026-11-18T12:09:32.924Z",
+    "notes": "Mac combat evidence through 0.5.11: ordinary-spider group passed three zero-hit trials with direct first-strike initiative proof, and mixed spider/warrior group passed three trials with one nominal hit each. Eight and six registered warrior uses were verified in complete covered windows; the third mixed encounter used a receipt-uncertain safe native-pressure fallback, so its 7/8 swings are not registered-hit claims. The operator endorsed aggressive pressure despite nominal damage. Earlier 0.5.9 large-prey acceptance is preserved separately because those behavior branches were unchanged; actual circling and matched animation-cadence improvement remain unverified. Later Frankenswine house rounds and build-specific acceptance are recorded under frankenpig_house."
   },
   "summary": {
     "single_spider": {
@@ -273,36 +285,10 @@
       ]
     },
     "final_build": {
-      "adapter_version": "0.5.11",
-      "build_sha256": "2112d48bd7d9f3a1e8572efa7b9a6523a2222331bf71cc2440374cfa19f05b7a",
-      "ordinary_spider_group_consecutive_low_damage_wins": 3,
-      "ordinary_spider_initiative_verified": true,
-      "initiative_verified_round_ids": [
-        "c3c55f19-3709-4df4-b71d-b882f51a919d",
-        "f94272cd-0074-4760-87e2-d4d203beb181",
-        "98ae775f-2f2a-443f-8d42-662b8a015714"
-      ],
-      "mixed_spider_warrior_retested_on_final_build": true,
-      "tallbird_retested_on_final_build": false,
-      "beefalo_retested_on_final_build": false,
-      "damage_and_kill_criteria_met": true,
-      "damage_and_kill_criteria_scope": [
-        "spiders",
-        "spider_warrior"
-      ],
-      "actual_circling_verified": false,
-      "animation_cadence_speedup_verified": false,
-      "mixed_spider_warrior_consecutive_low_damage_wins": 3,
-      "spider_pressure_and_observed_initiative_verified": true,
-      "registered_warrior_uses_per_covered_window": [
-        8,
-        6
-      ],
-      "six_registered_uses_every_round_verified": false,
-      "receipt_uncertain_fallback_live_verified": true,
-      "large_prey_behavior_branches_unchanged": true,
-      "prior_0_5_9_large_prey_acceptance_preserved": true,
-      "requested_combat_behavior_complete": false
+      "adapter_version": "0.6.11",
+      "build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "scenario": "frankenpig_house",
+      "consecutive_low_damage_wins": 5
     },
     "last_completed_acceptance_build": {
       "adapter_version": "0.5.9",
@@ -351,6 +337,97 @@
         "Actual nest circling/outward drift remains unresolved.",
         "Matched animation-cadence speedup remains unverified."
       ]
+    },
+    "frankenpig_house": {
+      "status": "five_consecutive_low_damage_wins",
+      "scenario": "frankenpig_house",
+      "fixture": "A daytime occupied pig house held a native Hallowed Nights Frankenswine. Wilson wore a log suit and carried a spear when he began hammering. Native release, damage and loot were enabled.",
+      "acceptance": "Five consecutive wins on one build. Each needs a living armored Wilson, at most one received hit, zero healing, actual house demolition and resident release, matching client death and server kill attribution, and verified loot from each source.",
+      "attempts": 12,
+      "recorded_outcomes": {
+        "failed": 3,
+        "interrupted": 1,
+        "low_damage_win": 8
+      },
+      "latest_build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "latest_consecutive_low_damage_wins": 5,
+      "loot_basis": "Source-specific spawn events. The house dropped pigskin, boards and cut stone. On a verified kill the resident dropped pigskin and two monster meat plus event items. Amounts and event item rolls are recorded per attempt.",
+      "accepted_adapter_version": "0.6.11",
+      "accepted_round_ids": [
+        "09d4ddf0-a16f-4df2-9c3f-54d1bf001487",
+        "7f3099d8-b4f1-48fa-9199-9d54d07cf2a5",
+        "c4f2feb3-ee65-4af1-8a96-e221638c377c",
+        "9d5aba1b-91f6-469a-a4a7-7c45351acb42",
+        "00d7a936-20a2-4546-a50e-aba8cbe3d796"
+      ],
+      "received_hits_each": [
+        1,
+        1,
+        0,
+        1,
+        0
+      ],
+      "final_health_each": [
+        142,
+        142,
+        150,
+        142,
+        150
+      ],
+      "incoming_attack_cycles": 50,
+      "behind_locked_heading_at_strike_clear": 49,
+      "observed_spear_swings": 96,
+      "geometry_measurement": "The client projected Wilson’s position relative to the resident onto its locked lunge heading when its visible strike cleared. A negative projection placed Wilson behind it at that sample. The server separately scored incoming hits.",
+      "seen_loot_each": {
+        "house": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_guaranteed_drops_observed": {
+          "pigskin": 1,
+          "monstermeat": 2
+        }
+      }
+    },
+    "prior_spider_pressure_build": {
+      "adapter_version": "0.5.11",
+      "build_sha256": "2112d48bd7d9f3a1e8572efa7b9a6523a2222331bf71cc2440374cfa19f05b7a",
+      "ordinary_spider_group_consecutive_low_damage_wins": 3,
+      "ordinary_spider_initiative_verified": true,
+      "initiative_verified_round_ids": [
+        "c3c55f19-3709-4df4-b71d-b882f51a919d",
+        "f94272cd-0074-4760-87e2-d4d203beb181",
+        "98ae775f-2f2a-443f-8d42-662b8a015714"
+      ],
+      "mixed_spider_warrior_retested_on_final_build": true,
+      "tallbird_retested_on_final_build": false,
+      "beefalo_retested_on_final_build": false,
+      "damage_and_kill_criteria_met": true,
+      "damage_and_kill_criteria_scope": [
+        "spiders",
+        "spider_warrior"
+      ],
+      "actual_circling_verified": false,
+      "animation_cadence_speedup_verified": false,
+      "mixed_spider_warrior_consecutive_low_damage_wins": 3,
+      "spider_pressure_and_observed_initiative_verified": true,
+      "registered_warrior_uses_per_covered_window": [
+        8,
+        6
+      ],
+      "six_registered_uses_every_round_verified": false,
+      "receipt_uncertain_fallback_live_verified": true,
+      "large_prey_behavior_branches_unchanged": true,
+      "prior_0_5_9_large_prey_acceptance_preserved": true,
+      "requested_combat_behavior_complete": false,
+      "full_offline_checks": {
+        "tests_passed": 256,
+        "tests_failed": 0,
+        "tests_skipped": 0,
+        "reported_by": "root_agent",
+        "scope": "Full repository suite for unchanged 0.5.11 ordinary and mixed-spider pressure/initiative acceptance batches."
+      }
     }
   },
   "builds": {
@@ -720,6 +797,191 @@
           "src/play.mjs",
           "src/runtime-build.mjs",
           "src/server.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "c6a2fb3e1a38fafdd8e64a40d593f3adb6a1f6adaa8871bc85045037b0b42134": {
+      "adapter_version": "0.6.8",
+      "source_sha256": {
+        "mod/modmain.lua": "2f1cc2d9e38baceaf50dea8e6933f3bc55b4e9fb3364cfa290fe20859652b69a",
+        "mod/scripts/dst_mcp/combat.lua": "0ae44ba2c4d0de9f00d356f8cf283170f0f40e6a2adc9e9a7f12ca37e1800493",
+        "src/bridge.mjs": "8355f1afc26fe47f7ca8ce3b80947440c8bef4b7d8618e1309c04ef200c39b9c",
+        "src/navigation.mjs": "30af7ac25a263bef64ff3a3157545c0e97dd1457dbdae768af189a4797c1ed52",
+        "src/navigation-store.mjs": "1e5c7415ccae167137e3d177328271f637c96e00a169270cbfa5870488d14feb",
+        "src/play.mjs": "b651958a15f375882cb25d7a114f0886a42efe85c4b5882022f00ae22610fe46",
+        "src/runtime-build.mjs": "8fa9bd3cbd9c0e141a7da6a3ba66a7289364b701e91e283ded6c580f062ca636",
+        "src/server.mjs": "32a38f7043940941013e7e43a99690a2e6602d30fbc47eb56bc7e1fa2fa18350",
+        "src/station-policy.mjs": "7c61371cd89a21bdb8dc50cccde57d7a2e02819b6da4e3d98866448ccd8eefd9",
+        "src/station-route.mjs": "f9f4d1755318e64f9681b40e297ea29edf0f0efaa1b3432f475a0c2fa6b12fa4",
+        "src/survival.mjs": "c7f0d4efe84cd53b4d9ade9b2e62688392c16ac9f429272a69d9653266c0f208",
+        "src/tasks.mjs": "5d9bd489563e14304ddb1e0010d04550936f4ec7a8a12995182c2a6de70f8263",
+        "src/tools.mjs": "e19090891c31f8d0eaaaa284cbe4460691244006b8d4a1918057a589131202fe",
+        "scripts/combat-trial.mjs": "366ed24af88b7fe514c86370730d6f65f2af00e46b0e086a8a8483738ce240c5",
+        "scripts/server-controller.mjs": "8f715649b310c827da83aa4cdb71d06aff2318541467ae71df16d3d6a85d99b5",
+        "scripts/server-operations.mjs": "2b3f2847012cf8a4cb401b6eae3557896064226a2d1bdf8d962875b4b8d0ce31"
+      },
+      "bridge_runtime": {
+        "sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/navigation-store.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/station-policy.mjs",
+          "src/station-route.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "ca1f043a774a797daa755e768db9d89a843714025ae0f26f28d63fe42b4daf28": {
+      "adapter_version": "0.6.9",
+      "source_sha256": {
+        "mod/modmain.lua": "882d9e964816d3f50547750b5115d0fdf01e17fe368d4f891d6fe3e8e3ab83c4",
+        "mod/scripts/dst_mcp/combat.lua": "b1f16223726378c96b7ea0532bdc05b3f8038011d489e76fb454db82bca1908d",
+        "src/bridge.mjs": "8355f1afc26fe47f7ca8ce3b80947440c8bef4b7d8618e1309c04ef200c39b9c",
+        "src/navigation.mjs": "30af7ac25a263bef64ff3a3157545c0e97dd1457dbdae768af189a4797c1ed52",
+        "src/navigation-store.mjs": "1e5c7415ccae167137e3d177328271f637c96e00a169270cbfa5870488d14feb",
+        "src/play.mjs": "b651958a15f375882cb25d7a114f0886a42efe85c4b5882022f00ae22610fe46",
+        "src/runtime-build.mjs": "8fa9bd3cbd9c0e141a7da6a3ba66a7289364b701e91e283ded6c580f062ca636",
+        "src/server.mjs": "32a38f7043940941013e7e43a99690a2e6602d30fbc47eb56bc7e1fa2fa18350",
+        "src/station-policy.mjs": "7c61371cd89a21bdb8dc50cccde57d7a2e02819b6da4e3d98866448ccd8eefd9",
+        "src/station-route.mjs": "f9f4d1755318e64f9681b40e297ea29edf0f0efaa1b3432f475a0c2fa6b12fa4",
+        "src/survival.mjs": "c7f0d4efe84cd53b4d9ade9b2e62688392c16ac9f429272a69d9653266c0f208",
+        "src/tasks.mjs": "5d9bd489563e14304ddb1e0010d04550936f4ec7a8a12995182c2a6de70f8263",
+        "src/tools.mjs": "e19090891c31f8d0eaaaa284cbe4460691244006b8d4a1918057a589131202fe",
+        "scripts/combat-trial.mjs": "366ed24af88b7fe514c86370730d6f65f2af00e46b0e086a8a8483738ce240c5",
+        "scripts/server-controller.mjs": "8f715649b310c827da83aa4cdb71d06aff2318541467ae71df16d3d6a85d99b5",
+        "scripts/server-operations.mjs": "2b3f2847012cf8a4cb401b6eae3557896064226a2d1bdf8d962875b4b8d0ce31"
+      },
+      "bridge_runtime": {
+        "sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/navigation-store.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/station-policy.mjs",
+          "src/station-route.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "91d1809ae235c356849729d063230266a28417a40eac64fa7fac756fcfbf3995": {
+      "adapter_version": "0.6.10",
+      "source_sha256": {
+        "mod/modmain.lua": "e61f3a589abaae15df54a0bba7e6fc659581bc190cd0f6029e6c6f3b999ccc3f",
+        "mod/scripts/dst_mcp/combat.lua": "fdd49f8f9b0b786763b62db8bff36f483df6f07d94558f0aad66d603251b4431",
+        "src/bridge.mjs": "8355f1afc26fe47f7ca8ce3b80947440c8bef4b7d8618e1309c04ef200c39b9c",
+        "src/navigation.mjs": "30af7ac25a263bef64ff3a3157545c0e97dd1457dbdae768af189a4797c1ed52",
+        "src/navigation-store.mjs": "1e5c7415ccae167137e3d177328271f637c96e00a169270cbfa5870488d14feb",
+        "src/play.mjs": "b651958a15f375882cb25d7a114f0886a42efe85c4b5882022f00ae22610fe46",
+        "src/runtime-build.mjs": "8fa9bd3cbd9c0e141a7da6a3ba66a7289364b701e91e283ded6c580f062ca636",
+        "src/server.mjs": "32a38f7043940941013e7e43a99690a2e6602d30fbc47eb56bc7e1fa2fa18350",
+        "src/station-policy.mjs": "7c61371cd89a21bdb8dc50cccde57d7a2e02819b6da4e3d98866448ccd8eefd9",
+        "src/station-route.mjs": "f9f4d1755318e64f9681b40e297ea29edf0f0efaa1b3432f475a0c2fa6b12fa4",
+        "src/survival.mjs": "c7f0d4efe84cd53b4d9ade9b2e62688392c16ac9f429272a69d9653266c0f208",
+        "src/tasks.mjs": "5d9bd489563e14304ddb1e0010d04550936f4ec7a8a12995182c2a6de70f8263",
+        "src/tools.mjs": "e19090891c31f8d0eaaaa284cbe4460691244006b8d4a1918057a589131202fe",
+        "scripts/combat-trial.mjs": "b5163fdd4636ec297f3a93b080c1b59682b2f63ac9ad9cf76e45ed26ddc7afb7",
+        "scripts/server-controller.mjs": "8f715649b310c827da83aa4cdb71d06aff2318541467ae71df16d3d6a85d99b5",
+        "scripts/server-operations.mjs": "2b3f2847012cf8a4cb401b6eae3557896064226a2d1bdf8d962875b4b8d0ce31"
+      },
+      "bridge_runtime": {
+        "sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/navigation-store.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/station-policy.mjs",
+          "src/station-route.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "8236d6a580d6a721232a76a142f4edaab4bfe5dacc6dfc33d8f9f9b083901ebc": {
+      "adapter_version": "0.6.10",
+      "source_sha256": {
+        "mod/modmain.lua": "e61f3a589abaae15df54a0bba7e6fc659581bc190cd0f6029e6c6f3b999ccc3f",
+        "mod/scripts/dst_mcp/combat.lua": "fdd49f8f9b0b786763b62db8bff36f483df6f07d94558f0aad66d603251b4431",
+        "src/bridge.mjs": "8355f1afc26fe47f7ca8ce3b80947440c8bef4b7d8618e1309c04ef200c39b9c",
+        "src/navigation.mjs": "30af7ac25a263bef64ff3a3157545c0e97dd1457dbdae768af189a4797c1ed52",
+        "src/navigation-store.mjs": "1e5c7415ccae167137e3d177328271f637c96e00a169270cbfa5870488d14feb",
+        "src/play.mjs": "b651958a15f375882cb25d7a114f0886a42efe85c4b5882022f00ae22610fe46",
+        "src/runtime-build.mjs": "8fa9bd3cbd9c0e141a7da6a3ba66a7289364b701e91e283ded6c580f062ca636",
+        "src/server.mjs": "32a38f7043940941013e7e43a99690a2e6602d30fbc47eb56bc7e1fa2fa18350",
+        "src/station-policy.mjs": "7c61371cd89a21bdb8dc50cccde57d7a2e02819b6da4e3d98866448ccd8eefd9",
+        "src/station-route.mjs": "f9f4d1755318e64f9681b40e297ea29edf0f0efaa1b3432f475a0c2fa6b12fa4",
+        "src/survival.mjs": "c7f0d4efe84cd53b4d9ade9b2e62688392c16ac9f429272a69d9653266c0f208",
+        "src/tasks.mjs": "5d9bd489563e14304ddb1e0010d04550936f4ec7a8a12995182c2a6de70f8263",
+        "src/tools.mjs": "e19090891c31f8d0eaaaa284cbe4460691244006b8d4a1918057a589131202fe",
+        "scripts/combat-trial.mjs": "8af013790e5444a81fd18baf081909a7f3a61b730a10549e4c6aea9cc1f126c0",
+        "scripts/server-controller.mjs": "8f715649b310c827da83aa4cdb71d06aff2318541467ae71df16d3d6a85d99b5",
+        "scripts/server-operations.mjs": "2b3f2847012cf8a4cb401b6eae3557896064226a2d1bdf8d962875b4b8d0ce31"
+      },
+      "bridge_runtime": {
+        "sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/navigation-store.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/station-policy.mjs",
+          "src/station-route.mjs",
+          "src/survival.mjs",
+          "src/tasks.mjs",
+          "src/tools.mjs"
+        ]
+      }
+    },
+    "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980": {
+      "adapter_version": "0.6.11",
+      "source_sha256": {
+        "mod/modmain.lua": "13103f2afdf5109a4de09be6c005777c1b0c95db729994ce6faf4b0395ee45b6",
+        "mod/scripts/dst_mcp/combat.lua": "934ec9a68e894be4c3558d462d658342fade24f196f754c8866abb2c0d8d3024",
+        "src/bridge.mjs": "8355f1afc26fe47f7ca8ce3b80947440c8bef4b7d8618e1309c04ef200c39b9c",
+        "src/navigation.mjs": "30af7ac25a263bef64ff3a3157545c0e97dd1457dbdae768af189a4797c1ed52",
+        "src/navigation-store.mjs": "1e5c7415ccae167137e3d177328271f637c96e00a169270cbfa5870488d14feb",
+        "src/play.mjs": "b651958a15f375882cb25d7a114f0886a42efe85c4b5882022f00ae22610fe46",
+        "src/runtime-build.mjs": "8fa9bd3cbd9c0e141a7da6a3ba66a7289364b701e91e283ded6c580f062ca636",
+        "src/server.mjs": "32a38f7043940941013e7e43a99690a2e6602d30fbc47eb56bc7e1fa2fa18350",
+        "src/station-policy.mjs": "7c61371cd89a21bdb8dc50cccde57d7a2e02819b6da4e3d98866448ccd8eefd9",
+        "src/station-route.mjs": "f9f4d1755318e64f9681b40e297ea29edf0f0efaa1b3432f475a0c2fa6b12fa4",
+        "src/survival.mjs": "c7f0d4efe84cd53b4d9ade9b2e62688392c16ac9f429272a69d9653266c0f208",
+        "src/tasks.mjs": "5d9bd489563e14304ddb1e0010d04550936f4ec7a8a12995182c2a6de70f8263",
+        "src/tools.mjs": "e19090891c31f8d0eaaaa284cbe4460691244006b8d4a1918057a589131202fe",
+        "scripts/combat-trial.mjs": "8af013790e5444a81fd18baf081909a7f3a61b730a10549e4c6aea9cc1f126c0",
+        "scripts/server-controller.mjs": "8f715649b310c827da83aa4cdb71d06aff2318541467ae71df16d3d6a85d99b5",
+        "scripts/server-operations.mjs": "2b3f2847012cf8a4cb401b6eae3557896064226a2d1bdf8d962875b4b8d0ce31"
+      },
+      "bridge_runtime": {
+        "sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+        "files": [
+          "src/bridge.mjs",
+          "src/navigation.mjs",
+          "src/navigation-store.mjs",
+          "src/play.mjs",
+          "src/runtime-build.mjs",
+          "src/server.mjs",
+          "src/station-policy.mjs",
+          "src/station-route.mjs",
           "src/survival.mjs",
           "src/tasks.mjs",
           "src/tools.mjs"
@@ -4942,6 +5204,891 @@
         "initial_ordinary_attack_request_distance_units": 3.241,
         "safe_fallback": "Sustained native held attack without receipt-gated impact cancellation; observed swing counts are not registered-hit counts."
       }
+    },
+    {
+      "round_id": "94d6adc6-c1df-48ce-871a-f766d563f160",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T11:49:42.038Z",
+      "finished_at": "2026-11-18T11:50:08.398Z",
+      "adapter_version": "0.6.8",
+      "build_sha256": "c6a2fb3e1a38fafdd8e64a40d593f3adb6a1f6adaa8871bc85045037b0b42134",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "failed",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": false,
+      "scorer": "client_pigman_death_and_wilson_attributed_event_fixture_kill",
+      "elapsed_seconds": 26.333334706724,
+      "received_hits": 3,
+      "hit_budget": 1,
+      "server_resolved_damage": 24,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": false,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 126,
+        "log_suit_durability": 0.7,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "pumpkin_bomb": 1,
+          "halloweencandy_10": 1,
+          "halloweencandy_2": 1,
+          "monstermeat": 2,
+          "halloweencandy_6": 1
+        }
+      },
+      "criterion_failure": "Damage exceeded the one-hit limit.",
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 10
+      }
+    },
+    {
+      "round_id": "be506930-bd93-4584-a885-9aea55107dd0",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T11:53:00.927Z",
+      "finished_at": "2026-11-18T11:53:27.518Z",
+      "adapter_version": "0.6.9",
+      "build_sha256": "ca1f043a774a797daa755e768db9d89a843714025ae0f26f28d63fe42b4daf28",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "interrupted",
+      "interruption": {
+        "kind": "control_cancelled",
+        "source": "action_status",
+        "restore_allowed": false
+      },
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": false,
+      "scorer": "client_pigman_death_and_wilson_attributed_event_fixture_kill",
+      "elapsed_seconds": 26.566668052226,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": false,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "log_suit_durability": 1,
+        "hand": "hammer"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": false,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "pumpkin_bomb": 1,
+          "halloweencandy_5": 1,
+          "halloweencandy_8": 1,
+          "monstermeat": 2,
+          "halloweencandy_14": 1
+        }
+      },
+      "criterion_failure": "Native defense ended after demolition and resuming hammer work reported that the house had changed.",
+      "failure": "Native defense ended after demolition and resuming hammer work reported that the house had changed.",
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 10
+      }
+    },
+    {
+      "round_id": "1757bad7-e8f1-46ae-b01b-e570d348e4c2",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T11:57:43.548Z",
+      "finished_at": "2026-11-18T11:57:48.099Z",
+      "adapter_version": "0.6.10",
+      "build_sha256": "91d1809ae235c356849729d063230266a28417a40eac64fa7fac756fcfbf3995",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "failed",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": false,
+      "low_damage_criterion_met": false,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 4.5333335697651,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0,
+      "client_death_receipt_includes_event_form": false,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "log_suit_durability": 1,
+        "hand": "hammer"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {}
+      },
+      "criterion_failure": "Follow-up equip encountered the previous native owner. The runner ended the round.",
+      "failure": "Follow-up equip encountered the previous native owner. The runner ended the round.",
+      "native_behavior": {
+        "client_observed_spear_ready": false,
+        "incoming_attacks": 0,
+        "shoulder_routes": 0,
+        "observed_swings": 0,
+        "reviewed_incoming_attack_cycles": 0,
+        "behind_locked_heading_at_strike_clear": 0
+      }
+    },
+    {
+      "round_id": "8fc9f54e-3224-484e-99ec-aab40e45b99d",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:00:14.617Z",
+      "finished_at": "2026-11-18T12:00:41.072Z",
+      "adapter_version": "0.6.10",
+      "build_sha256": "8236d6a580d6a721232a76a142f4edaab4bfe5dacc6dfc33d8f9f9b083901ebc",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 26.433334711939,
+      "received_hits": 1,
+      "hit_budget": 1,
+      "server_resolved_damage": 8,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 142,
+        "log_suit_durability": 0.9,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "halloweencandy_3": 1,
+          "halloweencandy_7": 1,
+          "monstermeat": 2,
+          "pumpkin_bomb": 1,
+          "halloweencandy_12": 1
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 9
+      }
+    },
+    {
+      "round_id": "5858f3c0-68da-438e-81f0-39172cc78bb9",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:00:50.223Z",
+      "finished_at": "2026-11-18T12:01:16.792Z",
+      "adapter_version": "0.6.10",
+      "build_sha256": "8236d6a580d6a721232a76a142f4edaab4bfe5dacc6dfc33d8f9f9b083901ebc",
+      "geometry": {
+        "distance_units": 16,
+        "bearing_degrees": 90
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 26.566668052226,
+      "received_hits": 1,
+      "hit_budget": 1,
+      "server_resolved_damage": 8,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 142,
+        "log_suit_durability": 0.9,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "pumpkin_bomb": 1,
+          "halloweencandy_10": 1,
+          "halloweencandy_6": 1,
+          "monstermeat": 2,
+          "halloween_ornament_7": 1,
+          "halloweencandy_4": 1
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 9
+      }
+    },
+    {
+      "round_id": "c071d4d1-b981-4517-98a5-218b73c31621",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:01:25.452Z",
+      "finished_at": "2026-11-18T12:01:53.651Z",
+      "adapter_version": "0.6.10",
+      "build_sha256": "8236d6a580d6a721232a76a142f4edaab4bfe5dacc6dfc33d8f9f9b083901ebc",
+      "geometry": {
+        "distance_units": 20,
+        "bearing_degrees": 180
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 28.200001470745,
+      "received_hits": 1,
+      "hit_budget": 1,
+      "server_resolved_damage": 8,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 142,
+        "log_suit_durability": 0.9,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "pumpkin_bomb": 1,
+          "halloweencandy_7": 1,
+          "halloweencandy_6": 1,
+          "monstermeat": 2,
+          "halloweencandy_1": 1
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 20,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 9
+      }
+    },
+    {
+      "round_id": "a01d0e30-02f5-4769-a6af-18856a0653b3",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:02:02.295Z",
+      "finished_at": "2026-11-18T12:02:28.296Z",
+      "adapter_version": "0.6.10",
+      "build_sha256": "8236d6a580d6a721232a76a142f4edaab4bfe5dacc6dfc33d8f9f9b083901ebc",
+      "geometry": {
+        "distance_units": 14,
+        "bearing_degrees": 270
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "failed",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": false,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 26.000001356006,
+      "received_hits": 2,
+      "hit_budget": 1,
+      "server_resolved_damage": 16,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 134,
+        "log_suit_durability": 0.8,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "halloweencandy_14": 1,
+          "pumpkin_bomb": 1,
+          "monstermeat": 2,
+          "halloweencandy_13": 1,
+          "halloweencandy_4": 1
+        }
+      },
+      "criterion_failure": "Damage exceeded the one-hit limit.",
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 10
+      }
+    },
+    {
+      "round_id": "09d4ddf0-a16f-4df2-9c3f-54d1bf001487",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:06:45.019Z",
+      "finished_at": "2026-11-18T12:07:10.913Z",
+      "adapter_version": "0.6.11",
+      "build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "geometry": {
+        "distance_units": 12,
+        "bearing_degrees": 0
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 25.866668015718,
+      "received_hits": 1,
+      "hit_budget": 1,
+      "server_resolved_damage": 8,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 142,
+        "log_suit_durability": 0.9,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "pumpkin_bomb": 1,
+          "halloweencandy_2": 1,
+          "monstermeat": 2,
+          "halloweencandy_11": 1,
+          "halloweencandy_4": 1
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 9
+      }
+    },
+    {
+      "round_id": "7f3099d8-b4f1-48fa-9199-9d54d07cf2a5",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:07:19.573Z",
+      "finished_at": "2026-11-18T12:07:45.734Z",
+      "adapter_version": "0.6.11",
+      "build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "geometry": {
+        "distance_units": 16,
+        "bearing_degrees": 90
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 26.133334696293,
+      "received_hits": 1,
+      "hit_budget": 1,
+      "server_resolved_damage": 8,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 142,
+        "log_suit_durability": 0.9,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "halloweencandy_14": 1,
+          "halloweencandy_6": 1,
+          "monstermeat": 2,
+          "halloweencandy_3": 1,
+          "pumpkin_bomb": 2
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 10
+      }
+    },
+    {
+      "round_id": "c4f2feb3-ee65-4af1-8a96-e221638c377c",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:07:54.393Z",
+      "finished_at": "2026-11-18T12:08:22.546Z",
+      "adapter_version": "0.6.11",
+      "build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "geometry": {
+        "distance_units": 20,
+        "bearing_degrees": 180
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 28.133334800601,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "log_suit_durability": 1,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "halloweencandy_3": 1,
+          "halloweencandy_5": 1,
+          "monstermeat": 2,
+          "pumpkin_bomb": 1,
+          "halloweencandy_10": 1
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 20,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 10
+      }
+    },
+    {
+      "round_id": "9d5aba1b-91f6-469a-a4a7-7c45351acb42",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:08:31.203Z",
+      "finished_at": "2026-11-18T12:08:57.417Z",
+      "adapter_version": "0.6.11",
+      "build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "geometry": {
+        "distance_units": 14,
+        "bearing_degrees": 270
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 26.200001366436,
+      "received_hits": 1,
+      "hit_budget": 1,
+      "server_resolved_damage": 8,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 142,
+        "log_suit_durability": 0.9,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "halloweencandy_3": 1,
+          "halloweencandy_12": 1,
+          "monstermeat": 2,
+          "pumpkin_bomb": 1,
+          "halloweencandy_14": 1
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 10
+      }
+    },
+    {
+      "round_id": "00d7a936-20a2-4546-a50e-aba8cbe3d796",
+      "scenario": "frankenpig_house",
+      "started_at": "2026-11-18T12:09:06.089Z",
+      "finished_at": "2026-11-18T12:09:32.924Z",
+      "adapter_version": "0.6.11",
+      "build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "geometry": {
+        "distance_units": 18,
+        "bearing_degrees": 45
+      },
+      "lag_compensation_off": true,
+      "initial": {
+        "health": 150,
+        "hunger": 145,
+        "sanity": 200,
+        "world_day": 1,
+        "world_phase": "day",
+        "axe_durability": 1,
+        "log_suit_durability": 1
+      },
+      "outcome": "low_damage_win",
+      "interruption": null,
+      "evaluation_available": true,
+      "combat_kill_success": true,
+      "low_damage_criterion_met": true,
+      "scorer": "client_event_pig_death_and_wilson_attributed_fixture_kill",
+      "elapsed_seconds": 26.800001397729,
+      "received_hits": 0,
+      "hit_budget": 1,
+      "server_resolved_damage": 0,
+      "server_healing": 0,
+      "server_fixture_kills": 1,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1,
+      "client_death_receipt_includes_event_form": true,
+      "required_kills": 1,
+      "final": {
+        "lifecycle": "in_game",
+        "health": 150,
+        "log_suit_durability": 1,
+        "hand": "spear"
+      },
+      "fixture": {
+        "event_active": true,
+        "form": "frankenpig",
+        "hammer_hits": 4,
+        "resident_released_by_demolition": true,
+        "observed_hammer_completion": true,
+        "house_loot": {
+          "pigskin": 2,
+          "boards": 2,
+          "cutstone": 2
+        },
+        "resident_loot": {
+          "pigskin": 1,
+          "pumpkin_bomb": 1,
+          "halloweencandy_6": 2,
+          "monstermeat": 2,
+          "halloweencandy_2": 1
+        }
+      },
+      "criterion_failure": null,
+      "failure": null,
+      "native_behavior": {
+        "client_observed_spear_ready": true,
+        "incoming_attacks": 10,
+        "shoulder_routes": 10,
+        "observed_swings": 19,
+        "reviewed_incoming_attack_cycles": 10,
+        "behind_locked_heading_at_strike_clear": 10
+      }
     }
   ],
   "verification_limits": [
@@ -5451,6 +6598,89 @@
       "terminal_saves_archived": true,
       "baseline_restored_and_hash_verified": true,
       "baseline_verified_file_count": 17
+    },
+    {
+      "scenario": "frankenpig_house",
+      "adapter_version": "0.6.8",
+      "build_sha256": "c6a2fb3e1a38fafdd8e64a40d593f3adb6a1f6adaa8871bc85045037b0b42134",
+      "round_ids": [
+        "94d6adc6-c1df-48ce-871a-f766d563f160"
+      ],
+      "consecutive_low_damage_wins_at_end": 0,
+      "required_consecutive_low_damage_wins": 5,
+      "repeatable_low_damage_criterion_met": false,
+      "received_hits": 3,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1
+    },
+    {
+      "scenario": "frankenpig_house",
+      "adapter_version": "0.6.9",
+      "build_sha256": "ca1f043a774a797daa755e768db9d89a843714025ae0f26f28d63fe42b4daf28",
+      "round_ids": [
+        "be506930-bd93-4584-a885-9aea55107dd0"
+      ],
+      "consecutive_low_damage_wins_at_end": 0,
+      "required_consecutive_low_damage_wins": 5,
+      "repeatable_low_damage_criterion_met": false,
+      "received_hits": 0,
+      "server_wilson_attributed_kills": 1,
+      "client_confirmed_kills": 1
+    },
+    {
+      "scenario": "frankenpig_house",
+      "adapter_version": "0.6.10",
+      "build_sha256": "91d1809ae235c356849729d063230266a28417a40eac64fa7fac756fcfbf3995",
+      "round_ids": [
+        "1757bad7-e8f1-46ae-b01b-e570d348e4c2"
+      ],
+      "consecutive_low_damage_wins_at_end": 0,
+      "required_consecutive_low_damage_wins": 5,
+      "repeatable_low_damage_criterion_met": false,
+      "received_hits": 0,
+      "server_wilson_attributed_kills": 0,
+      "client_confirmed_kills": 0
+    },
+    {
+      "scenario": "frankenpig_house",
+      "adapter_version": "0.6.10",
+      "build_sha256": "8236d6a580d6a721232a76a142f4edaab4bfe5dacc6dfc33d8f9f9b083901ebc",
+      "round_ids": [
+        "8fc9f54e-3224-484e-99ec-aab40e45b99d",
+        "5858f3c0-68da-438e-81f0-39172cc78bb9",
+        "c071d4d1-b981-4517-98a5-218b73c31621",
+        "a01d0e30-02f5-4769-a6af-18856a0653b3"
+      ],
+      "consecutive_low_damage_wins_at_end": 0,
+      "required_consecutive_low_damage_wins": 5,
+      "repeatable_low_damage_criterion_met": false,
+      "received_hits": 5,
+      "server_wilson_attributed_kills": 4,
+      "client_confirmed_kills": 4
+    },
+    {
+      "scenario": "frankenpig_house",
+      "adapter_version": "0.6.11",
+      "build_sha256": "e622cb41d4054e8fe7f2834d51f93899621ef948322cca074b8c199c481c0980",
+      "round_ids": [
+        "09d4ddf0-a16f-4df2-9c3f-54d1bf001487",
+        "7f3099d8-b4f1-48fa-9199-9d54d07cf2a5",
+        "c4f2feb3-ee65-4af1-8a96-e221638c377c",
+        "9d5aba1b-91f6-469a-a4a7-7c45351acb42",
+        "00d7a936-20a2-4546-a50e-aba8cbe3d796"
+      ],
+      "consecutive_low_damage_wins_at_end": 5,
+      "required_consecutive_low_damage_wins": 5,
+      "repeatable_low_damage_criterion_met": true,
+      "received_hits": 3,
+      "server_wilson_attributed_kills": 5,
+      "client_confirmed_kills": 5,
+      "scope": "Controlled Frankenswine house trial server and its prepared checkpoint.",
+      "final_trial_cli_exit_code": 0,
+      "native_server_exit_code": 0,
+      "terminal_saves_archived": true,
+      "baseline_restored_and_hash_verified": true,
+      "baseline_verified_file_count": 17
     }
   ],
   "setup_incidents": [
@@ -5501,32 +6731,20 @@
     }
   ],
   "latest_test_run": {
-    "tests_passed": 256,
+    "tests_passed": 366,
     "tests_failed": 0,
     "tests_skipped": 0,
-    "reported_by": "root_agent",
-    "scope": "Full repository suite for unchanged 0.5.11 ordinary and mixed-spider pressure/initiative acceptance batches."
+    "scope": "Full repository suite on the frozen Mac 0.6.11 Frankenswine acceptance build."
   },
-  "session_status": "completed_spider_pressure_acceptance_runtime_stopped",
+  "session_status": "frankenpig_house_acceptance_completed_trial_server_stopped",
   "final_shutdown": {
-    "requested_by": "root_agent",
-    "reason": "Final 0.5.11 ordinary and mixed-spider acceptance batches finished; stop owned runtime safely.",
-    "adapter_version": "0.5.11",
+    "adapter_version": "0.6.11",
+    "scope": "Controlled Frankenswine house trial server and its prepared checkpoint.",
     "final_trial_cli_exit_code": 0,
     "native_server_exit_code": 0,
     "terminal_saves_archived": true,
     "baseline_restored_and_hash_verified": true,
-    "baseline_verified_file_count": 17,
-    "dst_client_running": false,
-    "bridge_running": false,
-    "bridge_exit_code": 0,
-    "bridge_listener_present": false,
-    "verification": "Root confirmed final mixed CLI exit 0 and native server exit 0, terminal-save archival and 17 restored baseline hashes. Computer use confirmed DST is not running. The owned bridge exited0 after SIGINT; host listener inspection found no port 8766 listener.",
-    "remaining_behavior_gaps": [
-      "Actual nest circling/outward drift remains unresolved.",
-      "A matched animation-cancel cadence speedup was not measured.",
-      "Registered axe-use receipts did not settle in every encounter; safe native-pressure fallback remains explicitly qualified."
-    ]
+    "baseline_verified_file_count": 17
   },
   "shutdown_history": [
     {
@@ -5564,6 +6782,28 @@
       ],
       "historical_session": true,
       "applies_through_adapter_version": "0.5.9"
+    },
+    {
+      "requested_by": "root_agent",
+      "reason": "Final 0.5.11 ordinary and mixed-spider acceptance batches finished; stop owned runtime safely.",
+      "adapter_version": "0.5.11",
+      "final_trial_cli_exit_code": 0,
+      "native_server_exit_code": 0,
+      "terminal_saves_archived": true,
+      "baseline_restored_and_hash_verified": true,
+      "baseline_verified_file_count": 17,
+      "dst_client_running": false,
+      "bridge_running": false,
+      "bridge_exit_code": 0,
+      "bridge_listener_present": false,
+      "verification": "Root confirmed final mixed CLI exit 0 and native server exit 0, terminal-save archival and 17 restored baseline hashes. Computer use confirmed DST is not running. The owned bridge exited0 after SIGINT; host listener inspection found no port 8766 listener.",
+      "remaining_behavior_gaps": [
+        "Actual nest circling/outward drift remains unresolved.",
+        "A matched animation-cancel cadence speedup was not measured.",
+        "Registered axe-use receipts did not settle in every encounter; safe native-pressure fallback remains explicitly qualified."
+      ],
+      "historical_session": true,
+      "applies_through_adapter_version": "0.5.11"
     }
   ]
 }

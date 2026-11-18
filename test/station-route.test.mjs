@@ -96,6 +96,37 @@ test('scouting keeps its committed direction and retires explored sectors on obs
   assert.equal(stationRoute(memory, o, lab, { failedMoves: [north], unsafe: (_from, to) => to.x > 0 }), null);
 });
 
+test('a nearby certified vantage gets the station in view even after scouting the outer edge of its sector', () => {
+  const lab = station(40,0), need = 'station:researchlab:40:0';
+  const m = { ...createNavigation(), destinations:[{need,kind:'station_scout',x:0,z:12}],
+    searched:[{need,sector:'0:0',x:1,z:0,visits:1}] };
+  const o = frame(0,0,{exploration_points:[{x:12,z:0},{x:0,z:12}]});
+  assert.deepEqual(stationRoute(m,o,lab).exploration.destination,{kind:'station_scout',x:12,z:0});
+  m.searched[0].x=11;
+  assert.deepEqual(stationRoute(m,o,lab).exploration.destination,{kind:'station_scout',x:0,z:12});
+});
+
+test('station survey geometry survives trail eviction and reload without joining a gap across water', () => {
+  const lab = {...station(0,12),target_id:'lab'}, o = frame(12,0);
+  let m = observeNavigation(createNavigation(), frame(0,0,{structures:[lab],map_corridors:[ray(0,0,0,12)]}));
+  m = observeNavigation(m,frame(0,12,{structures:[lab],map_corridors:[ray(0,12,12,12)]}));
+  m = observeNavigation(m,frame(12,12,{structures:[lab],map_corridors:[ray(12,12,12,0)]}));
+  // Fill the remaining rolling trail with nodes far from the station.
+  while (m.nodes.length < 1024) m.nodes.push({id:m.next_id++,x:200+m.nodes.length*4,z:0});
+  m.last=m.nodes.at(-1).id;
+  for (let i=0;i<4;i++) m=observeNavigation(m,frame(4400+10*i,0));
+  m=restoreNavigation(snapshotNavigation(m));
+  assert.equal(m.nodes.some(n=>n.x<100),false);
+  assert.ok(m.station_surveys.some(g=>g.x===0 && g.z===12));
+  const route=stationRoute(m,o,lab);
+  assert.equal(route.kind,'route');
+  assert.deepEqual([route.x,route.z],[12,12]);
+  assert.equal(route.distance,24);
+  // Only the certified grid arms have become durable; there is no hop
+  // from a player displaced from their entry onto a nearby old path.
+  assert.equal(stationRoute(m,frame(10,0),lab),null);
+});
+
 test('fresh true intersections rejoin old witnessed routes without proximity shortcuts', () => {
   const m = { ...createNavigation(), last: null, nodes: [{ id: 1, x: 7, z: -3 }, { id: 2, x: 7, z: 5 }, { id: 3, x: 15, z: 5 }],
     edges: [{ a: 1, b: 2, key: '1:2' }, { a: 2, b: 3, key: '2:3' }] };

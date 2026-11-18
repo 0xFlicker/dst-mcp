@@ -14,6 +14,11 @@ import { computeRuntimeBuild, runtimeFiles } from '../src/runtime-build.mjs';
 
 const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms));
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
+const isFrankenPig = target => target?.prefab === 'pigman' && target.frankenpig === true;
+const nativeControlBusy = new Set([
+  'The client still owns an earlier encounter. Observe its safe completion or use dst_stop; it cannot be adopted.',
+  'Local defense or a blocking screen owns the client; wait for it to resume.',
+]);
 const variants = [{ distance: 12, bearing: 0 }, { distance: 16, bearing: 90 }, { distance: 20, bearing: 180 }, { distance: 14, bearing: 270 }, { distance: 18, bearing: 45 }];
 export async function buildIdentity() {
   const files = ['mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', ...runtimeFiles, 'scripts/combat-trial.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
@@ -52,6 +57,7 @@ export function selectObservedTarget(observation, scenario) {
   if (!wanted) throw new Error('Unknown combat scenario.');
   const candidates = [...(observation.mobs ?? []), ...(observation.targets ?? []), ...(observation.threats ?? [])]
     .filter(target => wanted.includes(target.prefab) && target.attackable === true && target.dead !== true
+      && (scenario !== 'frankenpig_house' || isFrankenPig(target))
       && target.target_id != null && Number.isFinite(target.distance) && target.distance <= 35);
   candidates.sort((a, b) => a.distance - b.distance);
   return candidates[0] ?? null;
@@ -76,17 +82,44 @@ export function verifyLoadout(observation, baseline) {
     phase: observation.world?.phase, x: player.x, z: player.z };
 }
 
-export function scoreAttempt({ scenario, server, final, actionResults, timedOut }) {
+function combatTrace(observation) {
+  const control = observation?.local_control;
+  return control?.encounter?.trace ?? control?.trace ?? [];
+}
+
+export function houseTrialCommand(observation, demolished) {
+  if (!demolished) {
+    if (observation.inventory?.equipped?.hands?.prefab !== 'hammer') return null;
+    const house = (observation.targets ?? []).find(t => t.prefab === 'pighouse' && t.action === 'HAMMER'
+      && t.approach?.reachable === true && t.target_id != null);
+    return house ? { name: 'dst_work', args: { target_id: String(house.target_id) } } : null;
+  }
+  const target = selectObservedTarget(observation, 'frankenpig_house');
+  if (!target) return null;
+  if (observation.inventory?.equipped?.hands?.prefab !== 'spear') {
+    const spear = (observation.inventory?.items ?? []).find(item => item.prefab === 'spear' && item.item_id != null);
+    return spear ? { name: 'dst_equip', args: { item_id: String(spear.item_id) } } : null;
+  }
+  return { name: 'dst_attack', args: { target_id: String(target.target_id) } };
+}
+
+export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [] }) {
   const wanted = scenarios[scenario].length, maxHits = wanted > 1 ? 2 : 1;
   const health = final?.player?.health?.current ?? null;
   const killed = actionResults.filter(action => action.status === 'succeeded' && action.result?.killed === true);
   // Client and server GUIDs belong to different namespaces. Independently
   // require the right client-observed species and Wilson's fixture kills.
-  const confirmed = new Map(killed.flatMap(action => action.result.confirmed_kills ?? []).filter(target => target.target_id != null).map(target => [String(target.target_id), target.prefab]));
+  const receipts = [...killed.flatMap(action => action.result.confirmed_kills ?? []), ...observedDeaths];
+  const confirmed = new Map(receipts.filter(target => target.target_id != null && (scenario !== 'frankenpig_house' || isFrankenPig(target)))
+    .map(target => [String(target.target_id), target.prefab]));
   const needed = scenarios[scenario].reduce((counts, prefab) => ({ ...counts, [prefab]: (counts[prefab] ?? 0) + 1 }), {});
   const clientKills = Object.entries(needed).reduce((count, [prefab, amount]) => count + Math.min(amount, [...confirmed.values()].filter(value => value === prefab).length), 0);
   const nativeCleared = !final?.local_control?.encounter?.active;
-  const won = Boolean(server) && !timedOut && !server.player_dead && health > 0 && server.kills >= wanted
+  const house = server?.house;
+  const houseComplete = scenario !== 'frankenpig_house' || (house?.form === 'frankenpig' && house.released === true
+    && house.hammer_hits > 0 && house.house_loot?.pigskin >= 2 && house.resident_loot?.pigskin >= 1
+    && house.resident_loot?.monstermeat >= 2 && actionResults.some(a => a.status === 'succeeded' && a.result?.action === 'HAMMER' && a.result.depleted));
+  const won = Boolean(server) && houseComplete && !timedOut && !server.player_dead && health > 0 && server.kills >= wanted
     && server.player_kills >= wanted && clientKills >= wanted && nativeCleared && final?.inventory?.equipped?.body?.prefab === 'armorwood'
     && Number.isFinite(server.hits) && server.hits <= maxHits && server.healing === 0;
   return { outcome: won ? 'low_damage_win' : timedOut ? 'timeout' : server?.player_dead || health === 0 ? 'death' : server ? 'failed' : 'unscored',
@@ -148,7 +181,11 @@ export class CombatTrial {
     catch (error) { const failure = new Error(`${name} transport failed: ${error.message}`, { cause: error }); failure.code = 'mcp_transport_error'; throw failure; }
     const value = response.structuredContent;
     await appendFile(this.tracePath, JSON.stringify({ at: new Date().toISOString(), seq: ++this.callSequence, name, args, value, isError: response.isError }) + '\n', { mode: 0o600 });
-    if (value?.error || response.isError && !(name === 'dst_action_status' && terminal.has(value?.action?.status))) throw new Error(`${name}: ${value?.error ?? JSON.stringify(value)}`);
+    if (value?.error || response.isError && !(name === 'dst_action_status' && terminal.has(value?.action?.status))) {
+      const error = new Error(`${name}: ${value?.error ?? JSON.stringify(value)}`);
+      if (nativeControlBusy.has(value?.error)) error.code = 'native_control_busy';
+      throw error;
+    }
     if (!value) throw new Error(`${name} returned no structured content.`);
     return value;
   }
@@ -262,6 +299,9 @@ export class CombatTrial {
     await mkdir(roundDir, { recursive: true, mode: 0o700 });
     const build = await buildIdentity();
     const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false;
+    const originalSeq = Math.max(0, ...combatTrace(before.observation).map(row => row.seq));
+    const houseDeaths = new Map();
+    let houseFinishedAt;
     this.roundSession = before.session; this.roundOwnerIds = ownerIds;
     this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant });
     await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
@@ -278,22 +318,54 @@ export class CombatTrial {
         if (this.interruption) break;
         if (state.lifecycle === 'ghost' || state.observation.player?.health?.current <= 0) break;
         if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Usable client telemetry was lost during the scored trial.');
+        if (scenario === 'frankenpig_house') {
+          for (const row of combatTrace(state.observation)) {
+            if (row.seq > originalSeq && row.event === 'death_observed' && isFrankenPig(row) && row.target_id != null)
+              houseDeaths.set(String(row.target_id), row);
+          }
+        }
         if (action) {
           const result = await this.call('dst_action_status', { id: action.id });
           if (terminal.has(result.action?.status)) {
             actions.push(result.action); action = null;
+            if (result.action.result?.action === 'HAMMER' && result.action.result.depleted) houseFinishedAt = Date.now();
             this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds, action: result.action }));
             if (result.action.status !== 'succeeded') { failure = result.action.error ?? result.action.status; break; }
+            // The observation preceding this terminal receipt may still describe
+            // its owner. Read a new one before issuing any house follow-up.
+            if (scenario === 'frankenpig_house') { await sleep(100); continue; }
           }
         }
         const encounter = state.observation.local_control?.encounter;
         const phase = encounter?.phase ?? state.observation.active_command?.combat?.phase ?? 'idle';
         if (phase !== lastPhase) { this.onProgress({ stage: 'combat', round_id: roundId, phase, health: state.observation.player.health.current }); lastPhase = phase; }
         if (!action && !encounter?.active) {
-          const target = selectObservedTarget(state.observation, scenario);
-          if (target) { this.requireUninterrupted(); action = await this.call('dst_attack', { target_id: String(target.target_id) }); ownerIds.push(action.owner_id ?? action.id); }
-          else if (actions.length) break;
-          else if (Date.now() - started > 5000) throw new Error('Spawned fixture did not become a visible attackable client target.');
+          if (scenario === 'frankenpig_house') {
+            if (houseFinishedAt && (houseDeaths.size || actions.some(a => a.result?.killed && a.result.confirmed_kills?.some(isFrankenPig)))) break;
+            const control = state.observation.local_control;
+            if (state.active_action || state.autonomy?.owner_id || control?.owner_id || control?.paused
+              || (houseFinishedAt && Date.now() - houseFinishedAt < 500)) { await sleep(100); continue; }
+            const next = houseTrialCommand(state.observation, Boolean(houseFinishedAt));
+            if (next) {
+              this.requireUninterrupted();
+              try {
+                action = await this.call(next.name, next.args);
+                ownerIds.push(action.owner_id ?? action.id);
+              } catch (error) {
+                // The bridge can receive a newer defense observation between
+                // observe and dispatch. It rejected the command before queuing.
+                // Poll ownership again; a new controller still interrupts.
+                if (!houseFinishedAt || error.code !== 'native_control_busy') throw error;
+              }
+            } else if (Date.now() - (houseFinishedAt ?? started) > 10_000) {
+              throw new Error(houseFinishedAt ? 'Released event resident was not available to the client.' : 'No reachable house and equipped hammer became visible.');
+            }
+          } else {
+            const target = selectObservedTarget(state.observation, scenario);
+            if (target) { this.requireUninterrupted(); action = await this.call('dst_attack', { target_id: String(target.target_id) }); ownerIds.push(action.owner_id ?? action.id); }
+            else if (actions.length) break;
+            else if (Date.now() - started > 5000) throw new Error('Spawned fixture did not become a visible attackable client target.');
+          }
         }
         await sleep(100);
       }
@@ -338,11 +410,12 @@ export class CombatTrial {
       }
     }
     failure ??= this.interruption?.reason ?? null;
-    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut });
+    const observedDeaths = [...houseDeaths.values()];
+    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths });
     if (failure && score.outcome === 'low_damage_win') score.outcome = 'failed';
     const result = { round_id: roundId, scenario, variant, started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
       ...score, outcome: this.interruption ? 'interrupted' : score.outcome, interruption: this.interruption,
-      failure, fixture_ready: fixtureReady, build, adapter: before.observation.adapter?.version, lag_compensation_off: before.observation.player.movement_prediction === false, actions, evaluator: evaluated,
+      failure, fixture_ready: fixtureReady, build, adapter: before.observation.adapter?.version, lag_compensation_off: before.observation.player.movement_prediction === false, actions, observed_deaths: observedDeaths, evaluator: evaluated,
       evaluation_available: evaluated !== null, evaluation_error: evaluationError,
       final: { lifecycle: state.lifecycle, world: state.observation.world, health: state.observation.player?.health?.current,
         counts: state.observation.inventory?.counts, equipped: state.observation.inventory?.equipped, local_control: state.observation.local_control } };

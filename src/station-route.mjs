@@ -79,7 +79,7 @@ function terrainGraph(memory, observation) {
   function addGrid(survey) {
     if (!survey) return;
     const entry = { x: survey.entry_x, z: survey.entry_z };
-    connect(entry, survey);
+    if (valid(entry)) connect(entry, survey);
     for (let x = survey.min_x; x < survey.max_x; x += 4)
       connect({ x, z: survey.z }, { x: x + 4, z: survey.z });
     for (let z = survey.min_z; z < survey.max_z; z += 4)
@@ -89,6 +89,7 @@ function terrainGraph(memory, observation) {
   }
   const actor = observation.player, start = vertex(actor);
   const walked = new Map(list(memory?.nodes).map(node => [node.id, node]));
+  for (const survey of list(memory?.station_surveys)) addGrid(survey);
   for (const node of walked.values()) {
     vertex(node, true);
     addGrid(node.grid);
@@ -174,13 +175,14 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
   const lookout = walked.get(landmark?.anchor ?? station.anchor);
   const need = lookoutOnly ? null : landmarkSearchNeed(station);
   const held = need && list(memory?.destinations).find(d => d.need === need);
-  const visits = need && new Map(list(memory?.searched).filter(s => s.need === need).map(s => [s.sector, s.visits]));
+  const visits = need && new Map(list(memory?.searched).filter(s => s.need === need).map(s => [s.sector, s]));
   // A moving obstruction can change the cheapest flank on every observation.
   // Follow a previously selected safe detour waypoint until it is reached.
   const detour = held?.kind === 'station_detour' && distance(actor, held) > 3 ? nodes.get(key(held)) : null;
   const costs = new Map([[start, 0]]), cameFrom = new Map();
   const queue = [{ node: start, cost: 0, score: distance(start, station) }];
-  let best = null, bestScore = Infinity, heldGoal = null, reached = null;
+  let best = null, bestScore = Infinity, heldGoal = null, reached = null, sighting = null, sightingCost = Infinity;
+  const canReacquire = need && !live && distance(start, station) > 35;
   while (queue.length) {
     const { node, cost } = queue.pop();
     if (cost !== costs.get(node)) continue;
@@ -194,11 +196,19 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
       if (!detour) break;
     }
     if (held?.kind === 'station_scout' && same(node, held) && distance(start, node) > 3) heldGoal = node;
-    if (visits && node.lookout && distance(start, node) >= 5 && !visits.has(searchSector(node))) {
+    if (visits && node.lookout && distance(start, node) >= 5) {
+      const previous = visits.get(searchSector(node));
+      // Prefer a nearby verified vantage inside the station's observation
+      // radius. A former visit at the far edge of its 16u sector need not
+      // have brought the station into view.
+      if (canReacquire && remaining <= 32 && cost <= 24 && cost < sightingCost
+        && (!previous || distance(previous, station) > 35)) {
+        sighting = node; sightingCost = cost;
+      }
       // Scouting can temporarily increase distance to the station. Use the
       // price of reaching each lookout as well as its distance from the goal.
       const score = cost + 2 * remaining;
-      if (score < bestScore) { bestScore = score; best = node; }
+      if (!previous && score < bestScore) { bestScore = score; best = node; }
     }
     for (const [neighbor, edge] of node.links) {
       if (unsafeSegment(node, neighbor)
@@ -211,7 +221,7 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
     }
   }
   const followingDetour = detour && heldGoal === detour;
-  const destination = followingDetour ? detour : reached ?? heldGoal ?? best;
+  const destination = followingDetour ? detour : reached ?? sighting ?? heldGoal ?? best;
   if (!destination) return null;
   const path = [];
   for (let p = destination; p !== start; p = cameFrom.get(p).node) path.push(p);

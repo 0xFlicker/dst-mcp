@@ -45,10 +45,10 @@ export function createMcp(bridge) {
   register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
   register('dst_map', 'Read bounded world-bound map memory: witnessed walked routes, revealed road/terrain coverage, last-seen resources and landmarks, observed unexplored directions, completed searches, and held destinations with selection reasons. Knowledge survives reconnects to the same save and shard. Sightings are hints; reacquire through dst_observe before acting. Contains no hidden world topology.', {}, () => {
     const state = bridge.snapshot();
-    const { nodes, edges, resources, structures, frontiers, coverage, searched, destinations } = bridge.tasks.navigation;
+    const { nodes, edges, resources, structures, station_surveys, frontiers, coverage, searched, destinations } = bridge.tasks.navigation;
     return { connected: state.connected, age_ms: state.age_ms, session: state.session, lifecycle: state.lifecycle,
       world_key: bridge.tasks.navigationKey, nodes, edges, resources, structures, frontiers,
-      coverage, searched, destinations };
+      station_surveys: station_surveys ?? [], coverage, searched, destinations };
   });
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),

@@ -357,6 +357,61 @@ test('independent evaluator credits fixture deaths only to the trial survivor', 
   `);
 });
 
+test('event fixture arms an occupied house and credits only Wilson hammering and the resident dropping loot', () => {
+  const source = operationLua({ id: 'fixture', op: 'trial_spawn', run_id: 'run', round_id: 'round', scenario: 'frankenpig_house', distance: 12, bearing: 0 }, { trial: true });
+  runLua(`
+    local req={id="fixture",op="trial_spawn",run_id="run",round_id="round",scenario="frankenpig_house",distance=12,bearing=0,prefabs={"pigman"}}
+    json={decode=function() return req end,encode_compliant=function(v) LAST=v;return "{}" end}
+    print=function() end
+    _DST_MCP_TRIAL={run_id="run"}
+    TheWorld={ismastersim=true,state={phase="day"},Map={IsPassableAtPoint=function() return true end},Pathfinder={IsClear=function() return true end}}
+    TheSim={FindEntities=function() return {} end}
+    GetTime=function() return 1 end
+    SPECIAL_EVENTS={HALLOWED_NIGHTS="hallowed_nights"}
+    IsSpecialEventActive=function(event) return event=="hallowed_nights" end
+    local objects={}
+    local function make(prefab)
+      local obj={prefab=prefab,GUID=prefab,components={},listeners={},Transform={SetPosition=function() end,GetWorldPosition=function() return 0,0,0 end}}
+      function obj:HasTag() return false end
+      function obj:ListenForEvent(name,fn) self.listeners[name]=fn end
+      objects[prefab]=obj
+      return obj
+    end
+    local p=make("wilson")
+    p.components.health={IsDead=function() return false end}
+    local items={}
+    p.components.inventory={GiveItem=function(_,item) items[item.prefab]=item end,Equip=function(_,item) p.hand=item end}
+    AllPlayers={p}
+    SpawnPrefab=function(prefab)
+      local o=make(prefab)
+      if prefab=="pighouse" then
+        o.components.spawner={TakeOwnership=function(self,mob) self.child=mob;o.franken=mob.franken end,
+          GoHome=function(self,mob) assert(self.child==mob);mob.inside=true end,
+          IsOccupied=function(self) return self.child.inside end}
+      elseif prefab=="pigman" then
+        function o:MakeFrankenPig() self.franken=true end
+        function o:IsValid() return true end
+        function o:IsInLimbo() return self.inside end
+      end
+      return o
+    end
+    ${source}
+    assert(LAST.ok and p.hand.prefab=="hammer" and items.spear)
+    local house,mob=objects.pighouse,objects.pigman
+    assert(house.components.spawner.child==mob and house.components.spawner:IsOccupied())
+    local round=_DST_MCP_TRIAL.round
+    house.listeners.worked(house,{worker={},workleft=0})
+    assert(round.house.hammer_hits==0 and not round.house.hammered_occupied)
+    for n=3,0,-1 do house.listeners.worked(house,{worker=p,workleft=n}) end
+    mob.inside=false
+    house.listeners.onremove(house)
+    assert(round.house.released and round.house.hammer_hits==4)
+    mob.listeners.loot_prefab_spawned(mob,{loot={prefab="monstermeat",components={stackable={StackSize=function() return 2 end}}}})
+    house.listeners.loot_prefab_spawned(house,{loot={prefab="pigskin",components={}}})
+    assert(round.house.resident_loot.monstermeat==2 and round.house.house_loot.pigskin==1)
+  `);
+});
+
 const rollbackCheckpoint = { snapshot_id: 4, day: 3, phase: 'day' };
 function loadedClient(session = 'new') {
   return { connected: true, session, lifecycle: 'in_game', observation: {

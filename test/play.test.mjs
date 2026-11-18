@@ -329,7 +329,7 @@ test('a new night resource does not bypass urgent food or portable-light prepara
     o.targets = [{ target_id: 'gold', prefab: 'goldnugget', action: 'PICKUP', product: 'goldnugget',
       x: 4, z: 0, distance: 4, approach: { reachable: true } }];
     if (guard === 'food') o.player.hunger.current = 20;
-    else o.inventory.equipped.hands.percent = 0.05;
+    else o.inventory.equipped.hands.percent = 0;
     b.observation = o;
     b.play.update();
     assert.equal(b.tasks.active.id, maintenance.id, 'Urgent preparation retains maintenance ownership.');

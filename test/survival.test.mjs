@@ -301,30 +301,39 @@ test('night work without stationary light never replaces an equipped torch with 
   assert.equal(planSurvival(state, gather).command.verb, 'unequip', 'Dusk stows a held torch instead of consuming its fuel.');
 });
 
-test('a low torch is replaced and missing light ingredients in darkness block clearly', () => {
+test('one working torch lasts until empty before the reserved replacement is crafted', () => {
   const state = observation();
   state.world.phase = 'night';
-  state.world.time_to_night = 0;
-  addItem(state, 'torch', { percent: 0.1, equipped: 'hands', location: 'equipped' });
-  assert.deepEqual(planSurvival(state, gather).command, { verb: 'craft', args: { recipe: 'torch' } });
-  const spare = addItem(state, 'torch', { percent: 1 });
-  assert.deepEqual(planSurvival(state, gather).command, { verb: 'equip', args: { item_id: spare.item_id } });
+  const goal = { type: 'travel', waypoints: [{ x: 8, z: 0 }] };
+  const first = addItem(state, 'torch', { percent: 0.1, equipped: 'hands', location: 'equipped' });
+  for (const fuel of [0.2, 0.1, 0.01]) {
+    first.percent = fuel;
+    assert.equal(planSurvival(state, goal).command?.verb, 'move_to');
+    assert.equal(survivalInterrupt(state, { destination: goal.waypoints[0] }), null);
+  }
   state.inventory.equipped = {};
+  state.inventory.items = [];
+  state.inventory.counts.torch = 0;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'torch' } });
+  const fresh = addItem(state, 'torch', { percent: 1 });
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: fresh.item_id } });
   state.inventory.items = [];
   state.inventory.counts = {};
   state.player.in_light = false;
-  assert.match(planSurvival(state, gather).reason, /no positive-fuel torch/);
+  assert.match(planSurvival(state, goal).reason, /no positive-fuel torch/);
 });
 
-test('two nearly exhausted torches cannot cause an endless equip swap', () => {
+test('existing partial torches are used without crafting or bouncing between equipped copies', () => {
   const state = observation();
   state.world.phase = 'night';
-  state.world.time_to_night = 0;
-  addItem(state, 'torch', { percent: 0.1, equipped: 'hands', location: 'equipped' });
-  addItem(state, 'torch', { percent: 0.15 });
-  assert.deepEqual(planSurvival(state, gather).command, { verb: 'craft', args: { recipe: 'torch' } });
-  const fresh = addItem(state, 'torch', { percent: 0.8 });
-  assert.deepEqual(planSurvival(state, gather).command, { verb: 'equip', args: { item_id: fresh.item_id } });
+  const first = addItem(state, 'torch', { percent: 0.1, equipped: 'hands', location: 'equipped' });
+  const partial = addItem(state, 'torch', { percent: 0.15 });
+  addItem(state, 'torch', { percent: 0.8 });
+  const goal = { type: 'travel', waypoints: [{ x: 8, z: 0 }] };
+  assert.equal(planSurvival(state, goal).command?.verb, 'move_to');
+  first.percent = 0;
+  state.inventory.equipped = {};
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: partial.item_id } });
 });
 
 function emergencyCampfireState() {
@@ -414,10 +423,8 @@ test('emergency shelter can collect visible torch inputs within light and regain
   state.lights[0].radius = 4;
   state.inventory.counts.twigs = 2;
   state.targets = [];
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'torch' } });
-  const fresh = addItem(state, 'torch', { percent: 1 });
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: fresh.item_id } },
-    'Departure equips the fresh torch rather than walking on the held ten-percent torch.');
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: held.item_id } },
+    'Once replacement materials are ready, use the existing partial torch to depart.');
 });
 
 test('a campfire whose light never appears fails after a bounded wait rather than crafting every frame', () => {
@@ -457,7 +464,7 @@ test('survive reserves both first and replacement torch ingredients before dusk'
   state.world.time_to_night = 0;
   assert.equal(planSurvival(state, goal).command.verb, 'harvest', 'Hand-free gathering may continue with the torch equipped.');
   torch.percent = 0.19;
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'torch' } });
+  assert.equal(planSurvival(state, goal).command.verb, 'harvest', 'Nineteen percent is still usable fuel.');
 });
 
 test('one unheld torch still reserves replacement materials; two usable torches do not', () => {
@@ -1396,14 +1403,14 @@ test('stationary light must cover the target, and shrinking light interrupts wor
   assert.notEqual(planSurvival(state, gather).command?.verb, 'work', 'A lit player does not prove a stationary worksite.');
 });
 
-test('Wilson torch toss requires the active skill and keeps a usable spare', () => {
+test('Wilson can toss one funded torch for ready work when the skill is active', () => {
   const state = nightWorkspace();
   state.lights = [];
   state.player.skills = ['wilson_torch_7'];
   const torch = state.inventory.items.find(item => item.prefab === 'torch');
   state.inventory.equipped.hands = torch;
   torch.location = 'equipped';
-  assert.deepEqual(planSurvival(state, gather).command, { verb: 'craft', args: { recipe: 'torch' } });
+  assert.deepEqual(planSurvival(state, gather).command, { verb: 'toss_torch', args: { x: 0, z: 0 } });
   addItem(state, 'torch', { percent: 0.7 });
   assert.deepEqual(planSurvival(state, gather).command, { verb: 'toss_torch', args: { x: 0, z: 0 } });
   state.player.skills = [];
@@ -1432,17 +1439,15 @@ test('one night torch commits to the spare ingredients even as the rock leaves s
     state.player.x = x;
     if (x === -44) state.targets = [];
     const plan = planSurvival(state, goal, memory);
-    assert.equal(plan.work_spare_day, 1);
+    assert.equal(plan.work_light_materials_day, 1);
     assert.equal(plan.return_target?.target_id, 'old-grass', `x=${x}: ${plan.reason}`);
     assert.ok(plan.command.args.x < x, `Continue toward witnessed grass from x=${x}.`);
-    memory = { ...memory, work_spare_day: plan.work_spare_day, return_target: plan.return_target };
+    memory = { ...memory, work_light_materials_day: plan.work_light_materials_day, return_target: plan.return_target };
   }
   state.player.x = -117;
   state.targets = [{ ...grass, target_id: 'current-grass', distance: 3 }];
   assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: 'current-grass' } });
   state.inventory.counts.cutgrass = 2;
-  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'craft', args: { recipe: 'torch' } });
-  addItem(state, 'torch');
   state.targets = [];
   assert.equal(planSurvival(state, goal, memory).return_target?.target_id, rock.target_id);
   state.player.x = 0;
@@ -1453,8 +1458,10 @@ test('one night torch commits to the spare ingredients even as the rock leaves s
   assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'toss_torch', args: { x: 5, z: 0 } });
   state.lights = [{ target_id: torch.item_id, prefab: 'torch', x: 5, z: 0, radius: 4 }];
   state.inventory.items = state.inventory.items.filter(i => i !== torch);
-  state.inventory.counts.torch = 1;
+  state.inventory.counts.torch = 0;
   state.inventory.equipped.hands = state.inventory.items.find(i => i.prefab === 'pickaxe');
+  memory = recordSurvivalResult(memory, { verb: 'toss_torch', args: { x: 5, z: 0 }, status: 'succeeded',
+    result: { target_id: torch.item_id, x: 5, z: 0, lit: true } }, state);
   assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'work', args: { target_id: 'current-rock' } });
 });
 
@@ -1470,10 +1477,10 @@ test('a dark twiggy tree cannot recursively supply its own work light and dawn r
   state.exploration_points = [{ x: 12, z: 0 }];
   const goal = { type: 'gather', product: 'rocks', count: 1 };
   const plan = planSurvival(state, goal);
-  assert.equal(plan.work_spare_day, 1);
+  assert.equal(plan.work_light_materials_day, 1);
   assert.match(plan.reason, /No collectable twigs/);
   state.world = { day: 2, phase: 'day', time_to_night: 300 };
-  assert.equal(planSurvival(state, goal, { work_spare_day: 1 }).safety, 'stow_light');
+  assert.equal(planSurvival(state, goal, { work_light_materials_day: 1 }).safety, 'stow_light');
 });
 
 test('isolated-tree ignition is chosen at actual night and never burns the resource being worked', () => {
@@ -1601,15 +1608,16 @@ test('day and dusk tool work keeps torch reserves stowed until actual night begi
   assert.equal(planSurvival(state, gather).command.verb, 'equip');
 });
 
-test('dusk prepares two usable torches without asking to equip either', () => {
+test('dusk prepares one stowed torch and leaves its replacement as ingredients', () => {
   const state = observation();
   state.world = { day: 1, phase: 'dusk', time_to_night: 10 };
   const goal = { type: 'survive' };
   assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'torch' } });
-  addItem(state, 'torch', { percent: 1 });
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'torch' } });
-  addItem(state, 'torch', { percent: 1 });
-  assert.equal(planSurvival(state, goal).status, 'waiting');
+  const torch = addItem(state, 'torch');
+  for (const fuel of [1, 0.19, 0.01]) {
+    torch.percent = fuel;
+    assert.equal(planSurvival(state, goal).status, 'waiting');
+  }
 });
 
 test('optional remembered grass does not replace goal exploration when immediate light is secured', () => {
@@ -1951,6 +1959,26 @@ test('goal completion equips a spare before recovering its nearby placed torch a
   assert.equal(planSurvival(state, goal, next).status, 'succeeded');
 });
 
+test('recover the sole worksite torch before travel and use reserved materials only if the light is lost', () => {
+  const { state, memory } = completedTorchWorkspace();
+  const goal = { type: 'travel', waypoints: [{ x: 16, z: 0 }] };
+  state.inventory.items = state.inventory.items.filter(item => item.prefab !== 'torch');
+  state.inventory.counts.torch = 0;
+  let plan = planSurvival(state, goal, memory);
+  assert.deepEqual(plan.command, { verb: 'harvest', args: { target_id: 'owned-torch' } });
+  assert.equal(plan.safety, 'light');
+  assert.deepEqual(plan.workspace, { x: 1, z: 0 });
+  const held = addItem(state, 'torch', { item_id: 'owned-torch', percent: 0.09, location: 'equipped', equipped: 'hands' });
+  state.targets = [];
+  state.lights = [];
+  const recovered = recordSurvivalResult(memory, { ...plan.command, status: 'succeeded', result: { product: 'torch', gained: 1 } }, state);
+  assert.deepEqual(recovered.placed_torches, []);
+  assert.equal(planSurvival(state, goal, recovered).command?.verb, 'move_to');
+  held.percent = 0;
+  plan = planSurvival(state, goal, recovered);
+  assert.deepEqual(plan.command, { verb: 'craft', args: { recipe: 'torch' } });
+});
+
 test('recover a placed torch before harvesting a resource beyond the finished workspace', () => {
   const { state, memory } = completedTorchWorkspace();
   const spare = state.inventory.items.find(item => item.prefab === 'torch');
@@ -2259,6 +2287,35 @@ test('a fresh loose-meat observation diverts travel, scouting, crafting and earl
   assert.equal(planSurvival(state, gather).command.args.target_id, 'new-stack', 'Keep collecting easy meat even past the recipe reserve.');
   state.targets = [looseDrop('meat', 14)];
   assert.notEqual(planSurvival(state, gather).command?.args.target_id, 'meat');
+});
+
+test('ordinary travel keeps nearby supplies after every reserve and considers room in backpack stacks', () => {
+  const state = observation(), destination = { x: 18, z: 0 };
+  addItem(state, 'torch');
+  Object.assign(state.inventory.counts, { footballhat: 1, hambat: 1, meat: 8, pigskin: 8, twigs: 25, cutgrass: 25 });
+  const goal = { type: 'travel', waypoints: [destination] };
+  const walking = { destination, opportunisticLoot: true };
+  for (const product of ['twigs', 'cutgrass', 'meat', 'pigskin']) {
+    state.targets = [looseDrop(product, 6)];
+    assert.equal(survivalInterrupt(state, walking)?.kind, 'loot');
+    assert.equal(planSurvival(state, goal).command.args.target_id, product);
+  }
+  const plant = { ...looseDrop('cutgrass', 7, 'tuft'), action: 'PICK', prefab: 'grass' };
+  state.targets = [plant, looseDrop('twigs', 8)];
+  assert.equal(planSurvival(state, goal).command.args.target_id, 'twigs', 'Loose items take precedence over plants.');
+  state.targets = [plant];
+  assert.equal(planSurvival(state, goal).command.args.target_id, 'tuft');
+  plant.x = 0; plant.z = 7;
+  assert.equal(survivalInterrupt(state, walking), null, 'A patch off the route cannot repeatedly redirect the walk.');
+  plant.z = 3; plant.distance = 3;
+  state.inventory.full = true; state.inventory.free_slots = 0; state.inventory.main_free_slots = 0;
+  assert.equal(survivalInterrupt(state, walking), null);
+  addItem(state, 'cutgrass', { location: 'backpack', count: 25, max_stack: 40 });
+  assert.equal(survivalInterrupt(state, walking)?.kind, 'loot');
+  plant.approach.reachable = false;
+  assert.equal(survivalInterrupt(state, walking), null);
+  state.targets = [{...looseDrop('pigskin', 3), action: 'HAMMER'}, { ...looseDrop('meat', 3), action: 'ATTACK' }];
+  assert.equal(survivalInterrupt(state, walking), null);
 });
 
 test('the observed night pass at 0.85u interrupts ordinary walking and replans against a fresh pickup ID', () => {
@@ -3500,4 +3557,38 @@ test('a close inspection retires stolen or unreachable loot and a guarded site i
   const guarded = planSurvival(state, goal, memory);
   assert.equal(guarded.command, undefined);
   assert.match(guarded.station_salvage_outcome.reason, /pig guard/);
+});
+
+test('spare torch ingredients behind a spider yield to a clear night search', () => {
+  const state = nightTorchTravel();
+  state.inventory.items.find(item => !item.equipped && item.prefab === 'torch').percent = 0.18;
+  state.inventory.counts.twigs = 0;
+  addItem(state, 'spear');
+  state.threats = [{ target_id: 'spider', prefab: 'spider', x: 8, z: 0, distance: 8,
+    targeting_player: false, attackable: true }];
+  state.targets = [{ target_id: 'twig', prefab: 'sapling', product: 'twigs', action: 'PICK', x: 18, z: 0, distance: 18 }];
+  state.exploration_points = [{ x: -15, z: 0 }];
+  const goal = { type: 'craft', recipe: 'torch', count: 3 };
+  const plan = planSurvival(state, goal);
+  assert.deepEqual(plan.command, { verb: 'move_to', args: { x: -15, z: 0 } });
+  assert.equal(plan.exploration.need, 'twigs');
+  state.exploration_points = [];
+  const sheltered = planSurvival(state, goal);
+  assert.equal(sheltered.status, 'waiting');
+  assert.match(sheltered.reason, /safe route to twigs/);
+
+  // The live failure started with a remembered route, before the planner
+  // finished checking the other recorded sources.
+  state.targets = [];
+  Object.assign(state.threats[0], { x: 11, distance: 11 });
+  const map = { ...createNavigation(), last: 1, next_id: 6,
+    nodes: [{ id: 1, x: 0, z: 0 }, { id: 2, x: 7, z: 0 }, { id: 3, x: 14, z: 0 },
+      { id: 4, x: -8, z: 0 }, { id: 5, x: -16, z: 0 }],
+    edges: [{key:'1:2',a:1,b:2}, {key:'2:3',a:2,b:3}, {key:'1:4',a:1,b:4}, {key:'4:5',a:4,b:5}],
+    resources: [ { target_id:'near', products:['twigs'], action:'PICK', x:14, z:0, anchor:3, approach_reachable:true },
+      { target_id:'far', products:['twigs'], action:'PICK', x:-16, z:0, anchor:5, approach_reachable:true } ] };
+  const alternative = planSurvival(state, goal, createSurvivalMemory(state, goal, map));
+  assert.equal(alternative.command?.verb, 'move_to');
+  assert.ok(alternative.command.args.x < 0);
+  assert.equal(alternative.return_target.target_id, 'far');
 });

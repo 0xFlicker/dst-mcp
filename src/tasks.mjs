@@ -217,7 +217,7 @@ export class SurvivalTasks {
       job.emergency_retreat = false;
       plan = planSurvival(b.observation, job.goal, job.memory);
     }
-    job.memory.work_spare_day = plan.work_spare_day;
+    job.memory.work_light_materials_day = plan.work_light_materials_day;
     if (plan.backpack_resolved) job.memory.parked_backpack = null;
     if (plan.station_salvage_outcome) {
       job.memory.station_salvage = null;

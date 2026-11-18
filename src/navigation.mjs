@@ -21,6 +21,28 @@ const pigskinPrefabs = new Set(['pighouse', 'pighead']);
 const durableStructure = prefab => stationPrefabs.has(prefab) || pigskinPrefabs.has(prefab);
 const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
 const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 2 : pigskinPrefabs.has(target.prefab) ? 1 : 0;
+const stationSurveyRadius = 64;
+const stationSurveyLimit = 512;
+const gridExtents = ({ x, z, min_x, max_x, min_z, max_z }) => ({ x, z, min_x, max_x, min_z, max_z });
+const validExtents = g => g && [g.x,g.z,g.min_x,g.max_x,g.min_z,g.max_z].every(v => finite(v) && v % 4 === 0)
+  && g.min_x <= g.x && g.x <= g.max_x && g.min_z <= g.z && g.z <= g.max_z
+  && Math.max(g.x-g.min_x, g.max_x-g.x, g.z-g.min_z, g.max_z-g.z) <= 24;
+
+// Preserve the actual checked segments around stations after the rolling
+// trail forgets their observer nodes. Only rays sharing a center can merge.
+function retainStationSurveys(previous, stations, additions) {
+  const nearest = g => Math.min(...stations.map(s => distance(g,s)));
+  const grids = new Map(previous.filter(g => nearest(g) <= stationSurveyRadius).map(g => [coverageKey(g),g]));
+  for (const grid of additions) {
+    if (!validExtents(grid)) throw new Error('Invalid station survey extents.');
+    if (nearest(grid) > stationSurveyRadius) continue;
+    const k = coverageKey(grid), old = grids.get(k);
+    grids.set(k, old ? {x:grid.x,z:grid.z,min_x:Math.min(old.min_x,grid.min_x),max_x:Math.max(old.max_x,grid.max_x),
+      min_z:Math.min(old.min_z,grid.min_z),max_z:Math.max(old.max_z,grid.max_z)} : gridExtents(grid));
+  }
+  const retained = [...grids.values()];
+  return retained.length <= stationSurveyLimit ? retained : retained.sort((a,b) => nearest(a)-nearest(b)).slice(0,stationSurveyLimit);
+}
 const landmarkKey = s => `${s.prefab}:${s.x}:${s.z}`;
 const historyLimit = 192;
 const landmarkEvent = (s, clock, present) => ({ prefab: s.prefab, ...point(s), clock, present });
@@ -44,7 +66,7 @@ function rewindLandmarks(history, clock) {
 
 /** Merge earlier sightings as coordinates. The current branch's more recent
  * inspections win and observer-node IDs are never shared across branches. */
-export function seedLandmarkHints(memory, sightings, clock, prefabs) {
+export function seedLandmarkHints(memory, sightings, clock, prefabs, observedNodes = [], stationSurveys = []) {
   if (!Array.isArray(prefabs) || !prefabs.length || prefabs.some(p => !durableStructure(p)))
     throw new Error('Choose observed station or pigskin landmark prefabs.');
   const history = [...landmarkHistory(memory)];
@@ -60,7 +82,12 @@ export function seedLandmarkHints(memory, sightings, clock, prefabs) {
     if (newer?.present && !structures.has(key)) structures.set(key, landmarkHint(s));
   }
   const retained = boundedStructures(structures.values());
+  const stations = retained.filter(s => stationPrefabs.has(s.prefab));
+  const selected = sightings.filter(s => prefabs.includes(s.prefab) && stations.some(target => sameLandmark(target,s)));
+  const witnessed = [...stationSurveys, ...observedNodes.flatMap(n => n.grid ? [n.grid] : [])];
+  const grids = witnessed.filter(g => selected.some(s => distance(s,g) <= stationSurveyRadius));
   return { memory: { ...memory, structures: retained,
+    station_surveys: retainStationSurveys(list(memory.station_surveys), stations, grids),
     landmark_history: history.sort((a,b) => a.clock-b.clock).slice(-historyLimit) },
     added: retained.filter(s => !original.has(landmarkKey(s))).length };
 }
@@ -192,6 +219,7 @@ export function observeNavigation(memory, observation) {
     anchor = { ...anchor, grid: survey };
     next.nodes = next.nodes.map(node => node.id === anchor.id ? anchor : node);
   }
+  const evicted = next.nodes.length > 1024 ? next.nodes[0] : null;
   next.nodes = next.nodes.slice(-1024);
   const ids = new Set(next.nodes.map(node => node.id));
   next.edges = next.edges.filter(edge => ids.has(edge.a) && ids.has(edge.b));
@@ -253,6 +281,8 @@ export function observeNavigation(memory, observation) {
   // one slot per location; stations and pigskin sources survive ordinary churn.
   const unique = new Map(next.structures.map(s => [landmarkKey(s), s]));
   next.structures = boundedStructures(unique.values());
+  if (evicted?.grid) next.station_surveys = retainStationSurveys(list(memory.station_surveys),
+    next.structures.filter(s => stationPrefabs.has(s.prefab)), [evicted.grid]);
   if (clock !== null) {
     const before = new Map(memory.structures.filter(s => durableStructure(s.prefab)).map(s => [landmarkKey(s), s]));
     const after = new Map(next.structures.filter(s => durableStructure(s.prefab)).map(s => [landmarkKey(s), s]));
@@ -489,6 +519,7 @@ export function snapshotNavigation(memory) {
       ...(typeof value.approach_reachable === 'boolean' ? { approach_reachable: value.approach_reachable } : {}),
       ...(value.prefab === 'pigguard' ? { guard_site: point(valid(value.guard_site) ? value.guard_site : value) } : {}) })),
     structures: memory.structures.map(value => ({ ...cleanSpatial(value), target_id: hintId(value), prefab: value.prefab, anchor: value.anchor })),
+    station_surveys: list(memory.station_surveys).map(gridExtents),
     landmark_history: landmarkHistory(memory).map(e => landmarkEvent(e, e.clock, e.present)),
     frontiers: memory.frontiers.map(value => ({ ...cleanSpatial(value), anchor: value.anchor,
       ...Object.fromEntries(['heading_x', 'heading_z', 'unknown_x', 'unknown_z', 'approach_x', 'approach_z']
@@ -515,6 +546,9 @@ function validateNavigation(value) {
         || Math.abs(Math.hypot(stall.dx, stall.dz) - 1) > 0.001 || stall.day < 0) fail('invalid traversal stall');
     }
   }
+  if (value.station_surveys !== undefined && (!Array.isArray(value.station_surveys)
+    || value.station_surveys.length > stationSurveyLimit || !value.station_surveys.every(validExtents)))
+    fail('invalid station survey geometry');
   if (value.landmark_history !== undefined) {
     if (!Array.isArray(value.landmark_history) || value.landmark_history.length > historyLimit) fail('invalid landmark history length');
     let prior = 0;
@@ -539,10 +573,8 @@ function validateNavigation(value) {
     if (!Number.isSafeInteger(entry.id) || entry.id < 1 || entry.id >= value.next_id || ids.has(entry.id)) fail('node IDs must be unique positive integers below next_id');
     if (entry.grid !== undefined) {
       const g = entry.grid;
-      if (!g || ![g.x,g.z,g.min_x,g.max_x,g.min_z,g.max_z].every(v => finite(v) && v % 4 === 0)
+      if (!validExtents(g)
         || ![g.entry_x,g.entry_z].every(finite) || Math.abs(g.entry_x - g.x) > 2.001 || Math.abs(g.entry_z - g.z) > 2.001
-        || !(g.min_x <= g.x && g.x <= g.max_x && g.min_z <= g.z && g.z <= g.max_z)
-        || Math.max(g.x - g.min_x, g.max_x - g.x, g.z - g.min_z, g.max_z - g.z) > 24
         || distance(entry, { x: g.entry_x, z: g.entry_z }) > 4.001) fail('invalid surveyed grid corridors');
     }
     ids.add(entry.id);

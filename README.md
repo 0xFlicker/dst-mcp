@@ -202,6 +202,13 @@ Three ordinary groups were zero-hit wins; three mixed groups took one hit each.
 Final traces verified eight- and six-hit warrior windows. Tallbird and beefalo
 timing retains its previously verified path.
 
+Run the Hallowed Nights pig-house encounter with
+`npm run combat:trial -- run --storage <prepared-trial-directory> --scenario frankenpig_house --attempts 5`.
+Wilson hammers an occupied house on the Mac client with Lag Compensation OFF,
+then fights its Frankenswine with a spear and log suit. A passing series
+requires five consecutive wins on the same build, each with at most one hit,
+zero healing and verified drops from both the house and its resident.
+
 ## macOS setup and iteration
 
 The same npm commands apply. The default game directory is the standard Steam `steamapps/common/Don't Starve Together` folder under the user's Library. `DST_GAME_DIR` selects another installation. The tested client and dedicated server are Intel `x86_64` binaries and required Rosetta on Apple Silicon.

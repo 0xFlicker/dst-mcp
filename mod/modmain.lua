@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.6.7"
+local adapter_version = "0.6.12"
 local field_station = nil
 local combat = nil
 local combat_update = nil
@@ -691,6 +691,8 @@ local function observe()
             -- transformation. The native werepig tag changes with the form.
             local werepig = (entity.prefab == "pigman" or entity.prefab == "pigguard") and entity:HasTag("werepig")
             if werepig then record.werepig = true end
+            -- The native pigman replica uses this tag for its Halloween display name.
+            if entity.prefab == "pigman" and entity:HasTag("monster") then record.frankenpig = true end
             local combat = entity.replica and entity.replica.combat
             local targeting_player = combat and combat.GetTarget and combat:GetTarget() == player or false
             record.targeting_player, record.attacking = targeting_player, entity:HasTag("attack")
@@ -711,7 +713,7 @@ local function observe()
             end
             if entity ~= player and (combat or entity:HasTag("animal") or entity:HasTag("monster")) then
                 state.mobs[#state.mobs + 1] = {target_id = tostring(entity.GUID), prefab = entity.prefab,
-                    x = tx, z = tz, distance = record.distance, targeting_player = targeting_player, werepig = record.werepig,
+                    x = tx, z = tz, distance = record.distance, targeting_player = targeting_player, werepig = record.werepig, frankenpig = record.frankenpig,
                     dead = entity:HasTag("isdead"), attacking = entity:HasTag("attack"), busy = entity:HasTag("busy"), moving = entity:HasTag("moving"),
                     attackable = combat_species[entity.prefab] == true and action_for(entity, "ATTACK") ~= nil,
                     hostile = hostile or aggressive or targeting_player}
@@ -912,6 +914,37 @@ local function visible_loot(x, z, yields)
     return found
 end
 
+-- Completion needs a depleted original target and fresh expected output at
+-- the worksite. In a pig-house fight the resident itself can drop pigskin;
+-- boards or cut stone distinguish the demolished house after the encounter.
+local function finish_depleted_work(job, after_defense)
+    local target = G.Ents[job.target_id]
+    local valid = target and target:IsValid()
+    if valid and target:HasTag(job.kind .. "_workable") then return false end
+    local drops, products_seen = {}, {}
+    for id, prefab in pairs(visible_loot(job.x, job.z, job.products)) do
+        if not job.loot_before[id] then
+            drops[#drops + 1] = {target_id = id, prefab = prefab}
+            products_seen[prefab] = true
+        end
+    end
+    if job.pack_station then
+        if valid or not (products_seen.goldnugget and products_seen.log and products_seen.rocks) then return false end
+    elseif after_defense and job.prefab == "pighouse" then
+        if not (products_seen.boards or products_seen.cutstone) then return false end
+    elseif #drops == 0 and not (job.kind == "CHOP" and valid and target:HasTag("stump")) then
+        return false
+    end
+    local result = {target_id = tostring(job.target_id), action = job.kind, depleted = true, drops = drops, collected = false}
+    if job.pack_station then
+        field_station = nil
+        result.packed_station, result.product, result.x, result.z = true, job.prefab, job.x, job.z
+    end
+    stop_player()
+    finish(job.id, "succeeded", result)
+    return true
+end
+
 local function repeat_safety(job)
     local player = G.ThePlayer
     local controller = player.components.playercontroller
@@ -1041,10 +1074,10 @@ local function combat_result(e, outcome)
     for prefab in pairs(e.avoidance_prefabs) do avoided[#avoided + 1] = prefab end
     table.sort(avoided)
     for _,opponent in pairs(e.opponents) do
-        if opponent.dead then confirmed_kills[#confirmed_kills + 1] = {target_id = tostring(opponent.id), prefab = opponent.prefab} end
+        if opponent.dead then confirmed_kills[#confirmed_kills + 1] = {target_id = tostring(opponent.id), prefab = opponent.prefab, frankenpig = opponent.frankenpig} end
     end
     return {confirmed_kills = confirmed_kills,target_id = tostring(e.job and e.job.target_id or e.target_id), prefab = e.job and e.job.prefab or e.prefab,
-        outcome = outcome, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
+        outcome = outcome, frankenpig = e.frankenpig, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
         killed = outcome == "killed", attempts = e.attempts, observed_swings = e.observed_swings,
         dodges = e.dodges, dodge_resumes = e.dodge_resumes, phase = e.phase,
         health_before = e.health_before, health_after = e.health, trace = combat.trace}
@@ -1225,6 +1258,14 @@ combat_update = function()
         if player.components.playercontroller:IsBusy() or player:HasTag("busy") or t < pending.next_try then return end
         pending.next_try = t + 0.4
         if active.verb == "work" then
+            if finish_depleted_work(active, true) then
+                resume_after_combat = nil
+                return
+            end
+            local target = G.Ents[active.target_id]
+            if not target or not target:IsValid() or not visible(target) then
+                error("Suspended resource changed; replan after defense")
+            end
             local hands = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
             if not hands or hands.GUID ~= active.tool_id then
                 local tool = owned_item(tostring(active.tool_id))
@@ -1328,8 +1369,21 @@ local function update_action()
             check_movement_progress(job, true)
         end
     elseif job.verb == "harvest" then
-        local count = inventory().counts[job.product] or 0
+        local data = inventory()
+        local count = data.counts[job.product] or 0
         if count > job.before and (not job.ground_drop or job.pickup_id) then
+            local world = job.recover_light and world_state()
+            local hands = data.equipped[G.EQUIPSLOTS.HANDS]
+            if world and world.phase == "night" and not (hands and hands.prefab == "torch" and (hands.percent or 0) > 0) then
+                -- Picking up the only work light also extinguishes it. Verify
+                -- the native hand equip before releasing this command.
+                if not job.equipping and not G.ThePlayer.components.playercontroller:IsBusy() then
+                    local torch = owned_item(tostring(job.target_id))
+                    native_item_action(torch, "EQUIP")
+                    job.equipping = true
+                end
+                return
+            end
             finish(job.id, "succeeded", {product = job.product, gained = count - job.before, count = count})
         elseif job.ground_drop and not job.pickup_id then
             -- Juicy bushes drop their fruit. A completed PICK or new ground
@@ -1513,29 +1567,7 @@ local function update_action()
                     dodge_resumes = job.dodge_resumes or 0})
             elseif not valid then error("Target disappeared before death was observed; kill unconfirmed") end
         else
-            local depleted = not valid or not target:HasTag(job.kind .. "_workable")
-            if depleted then
-                local drops = {}
-                for id, prefab in pairs(visible_loot(job.x, job.z, job.products)) do
-                    if not job.loot_before[id] then drops[#drops + 1] = {target_id = id, prefab = prefab} end
-                end
-                if job.pack_station then
-                    local salvage = {}
-                    for _, drop in ipairs(drops) do salvage[drop.prefab] = true end
-                    complete = not valid and salvage.goldnugget and salvage.log and salvage.rocks
-                else
-                    complete = (job.kind == "CHOP" and valid and target:HasTag("stump")) or #drops > 0
-                end
-                if complete then
-                    stop_player()
-                    local result = {target_id = tostring(job.target_id), action = job.kind, depleted = true, drops = drops, collected = false}
-                    if job.pack_station then
-                        field_station = nil
-                        result.packed_station, result.product, result.x, result.z = true, job.prefab, job.x, job.z
-                    end
-                    finish(job.id, "succeeded", result)
-                end
-            end
+            complete = finish_depleted_work(job)
         end
         if not complete then
             local unsafe = repeat_safety(job)
@@ -1617,6 +1649,11 @@ local function execute(command)
         local product = products[target.prefab]
         local before = inventory().counts[product] or 0
         local job = {id = command.id, verb = command.verb, target_id = target.GUID, product = product, before = before, deadline = now() + 30}
+        if product == "torch" then
+            for _, light in ipairs(stationary_lights()) do
+                if light.target_id == tostring(target.GUID) then job.recover_light = true; break end
+            end
+        end
         if target.prefab == "berrybush_juicy" then
             job.ground_drop, job.target_id, job.x, job.z = true, target.GUID, x, z
             job.loot_before = visible_loot(x, z, {product})

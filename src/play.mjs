@@ -73,7 +73,7 @@ function executableMilestonePlan(plan, observation) {
   if (!plan.command) return false;
   if (!plan.safety) return true;
   if (plan.safety !== 'light' || !plan.preparing_workspace
-    || !list(observation.inventory?.items).some(item => item.prefab === 'torch' && (item.percent ?? 1) > 0.2)) return false;
+    || !list(observation.inventory?.items).some(item => item.prefab === 'torch' && (item.percent ?? 1) > 0)) return false;
   const { verb, args } = plan.command;
   if (verb === 'move_to') return Math.hypot(args.x - plan.preparing_workspace.x, args.z - plan.preparing_workspace.z) <= 1.5;
   return ['equip', 'toss_torch', 'ignite'].includes(verb)
