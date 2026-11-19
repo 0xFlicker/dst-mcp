@@ -1,7 +1,7 @@
 import { belowStandingLimit, collectionOrders, mushroomProducts, orderedSource, rememberedSource } from './orders.mjs';
-import { alchemyBatch } from './recipe-batch.mjs';
+import { recipeBatch } from './recipe-batch.mjs';
 import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } from './station-route.mjs';
-import { choosePrototyper, packForDeparture, prototypers } from './station-policy.mjs';
+import { choosePrototyper, fitsPrototypeTrip, fundedStationTrip, packForDeparture, planStationTrip, prototypers } from './station-policy.mjs';
 import { surveyBaseSites } from './base-site.mjs';
 import { searchSector, currentFrontier, guardSiteOnApproach, guardSiteAt, isIdleResidentPig, mobileHazardOnApproach } from './navigation.mjs';
 
@@ -524,6 +524,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
     .sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
   const targets = observedTargets.filter(target => !routeThreat(target));
   const structures = knownStructures(observation, memory);
+  // Multiple goals for the same recipe specify successive inventory totals.
+  const craftTotals = new Map();
+  for (const pending of list(memory.pending_crafts)) {
+    const name = recipeName(pending.recipe);
+    craftTotals.set(name, Math.max(craftTotals.get(name) ?? 0, pending.count ?? 1));
+  }
   const holdingTorch = heldTorch(observation);
   const atNight = isNight(observation);
   const opponent = immediateThreat(observation)
@@ -679,7 +685,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     return blocked(threatReason(threat), extra);
   }
 
-  function huntMeat() {
+  function huntMeat(searchTrip = false) {
     const creatures = [...list(observation.targets), ...actionableThreats(observation), ...list(observation.mobs)].filter((target, index, all) =>
       target.target_id != null && target.dead !== true && validPoint(target)
       && ['tallbird', 'beefalo'].includes(target.prefab)
@@ -700,7 +706,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
         [{ prefab: 'meat', amount: 1 }], { kind: 'resource', target_id: nest.target_id });
       if (route) return route;
     }
-    return explore(creatures.length ? 'Observed meat animals are grouped or obstructed; look for an isolated animal.'
+    const trip = searchTrip && fundedTripDuringSearch();
+    return trip || explore(creatures.length ? 'Observed meat animals are grouped or obstructed; look for an isolated animal.'
       : 'Look for an observed isolated tallbird or beefalo for meat.', [{ prefab: 'meat', amount: 1 }]);
   }
 
@@ -901,7 +908,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         return_target: { kind: 'structure', target_id: String(site.target_id), anchor: site.anchor } });
   }
 
-  function explore(reason, deficits = [], chain = []) {
+  function explore(reason, deficits = [], chain = [], assessBaseSite) {
     const navigation = memory.navigation;
     const wanted = deficits.find(deficit => deficit.amount > 0)?.prefab ?? 'exploration';
     const need = resourceNeed(wanted);
@@ -957,6 +964,26 @@ function planSurvivalStep(observation, goal, memory = {}) {
         const route = clearSearchReturn(held.anchor, `${reason} Return to the selected search route.`, deficits);
         if (route && route.status !== 'blocked') return { ...route, ...metadata(held, true) };
       }
+    }
+    if (assessBaseSite && assessBaseSite(origin).clearance <= 0) {
+      const here = assessBaseSite(origin).clearance;
+      const steps = list(observation.exploration_points).filter(p => validPoint(p) && p.passable === true
+        && distance(p, origin) >= 4 && distance(p, origin) <= 12.01 && !routeThreat(p)
+        && !crossesCollider(list(observation.obstacles), origin, p) && !failed(p))
+        .map(p => ({ p, clearance: assessBaseSite(p).clearance })).sort((a, b) => b.clearance - a.clearance);
+      // Overlapping exclusion circles can trap a greedy walker between two
+      // scorches. Price the actual fog destination, even if the first safe
+      // leg gets closer to one scorch. The held route above survives replans.
+      const bestStep = Math.max(here + 1, steps[0]?.clearance ?? -Infinity);
+      const exits = frontiers.map(p => ({ p, clearance: assessBaseSite(p).clearance }))
+        .filter(exit => exit.clearance > bestStep)
+        .map(exit => ({ ...exit, score: exit.clearance - distance(origin, exit.p) / 8 }))
+        .sort((a, b) => b.score - a.score);
+      for (const { p } of exits) {
+        const plan = frontierPlan(p);
+        if (plan && plan.status !== 'blocked') return plan;
+      }
+      if (steps[0]?.clearance > here + 1) return command('move_to', { x: steps[0].p.x, z: steps[0].p.z }, reason);
     }
     const terrainInterest = candidate => {
       const terrain = candidate.terrain_class;
@@ -1056,7 +1083,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
       && !landmarkProducts[target.prefab]?.includes(prefab)
       && (target.product === prefab || list(target.products).includes(prefab)) && routeThreat(target));
     if (unsafeSource && canClearForIngredients(routeThreat(unsafeSource), chain)) return obstructionPlan(unsafeSource, { deficits });
-    if (prefab === 'meat') return huntMeat();
+    const searchingGoal = !chain.length && !safety && goal.product === prefab && ['gather', 'hunt'].includes(goal.type);
+    if (prefab === 'meat') return huntMeat(searchingGoal);
     const route = returnToResource(target => target.products.includes(prefab)
       && !landmarkProducts[target.prefab]?.includes(prefab), prefab, deficits, chain, safety);
     if (route) return route;
@@ -1069,7 +1097,46 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const landmark = scoutWorkLandmark(prefab, deficits, chain, safety);
       if (landmark) return landmark;
     }
-    return explore(`No collectable ${prefab} is currently observed.`, deficits, chain);
+    return (searchingGoal && fundedTripDuringSearch()) || explore(`No collectable ${prefab} is currently observed.`, deficits, chain);
+  }
+
+  function fundedTripDuringSearch() {
+    if (craftTotals.size < 2) return null;
+    const stations = structures.filter(s => prototypers[s.prefab]);
+    if (!stations.length) return null;
+    const held = prefab => count(observation, prefab);
+    const trip = fundedStationTrip({ recipes, pending: craftTotals, held,
+      available: p => p === goal.product ? 0 : held(p) - reserveAmount(p),
+      level: Math.max(...stations.map(s => prototypers[s.prefab])), continuing: memory.crafting_trip });
+    if (!trip || trip.batch.crafts.includes(goal.product)) return null;
+    const remaining = trip.goals.filter(g => held(recipes[g.recipe].product ?? g.recipe) < g.count);
+    const level = Math.max(...remaining.map(g => recipes[g.recipe].technology.SCIENCE));
+    if (!fitsPrototypeTrip(remaining, trip.batch, recipes, observation.inventory)) return null;
+    const extra = { crafting_trip: { goals: trip.goals, missing: [] } };
+    const present = list(observation.structures).some(s => prototypers[s.prefab] >= level
+      && distance(s, observation.player) <= 4 && s.approach?.reachable !== false)
+      && remaining.every(g => !recipes[g.recipe].needs_prototyper);
+    if (present) {
+      const next = trip.batch.crafts[0] ?? remaining[0].recipe;
+      if (!recipes[next].can_build) return null;
+      const result = build(next, held(recipes[next].product ?? next) + 1);
+      return result?.status === 'running' ? { ...result, ...extra } : null;
+    }
+    const prior = memory.return_target?.kind === 'funded_station' ? memory.return_target.target_id : null;
+    const candidates = stations.filter(s => prototypers[s.prefab] >= level)
+      .sort((a, b) => Number(String(b.target_id) === prior) - Number(String(a.target_id) === prior)
+        || distance(a, observation.player) - distance(b, observation.player));
+    for (const station of candidates) {
+      const route = stationRoute(memory.navigation, observation, station, { failedMoves: memory.failed_moves,
+        unsafe: (from, to) => Boolean(routeThreat(to, undefined, from)) });
+      if (route?.kind !== 'route') continue;
+      return command('move_to', { x: route.x, z: route.z },
+        `Return to the observed ${station.prefab} to prototype ${remaining.map(g => g.recipe).join(' and ')} before resuming the ${goal.product} search.`, {
+          ...extra, navigation: route, return_target: { kind: 'funded_station', target_id: String(station.target_id), anchor: station.anchor },
+          station_decision: { choice: 'return', station: { x: station.x, z: station.z }, route_cost: route.distance, local_cost: null },
+        });
+    }
+    return null;
   }
 
   function workResource(work, prefab, desired, chain = [], safety = false) {
@@ -1186,16 +1253,27 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const firstLightOnly = firstWorkTool && (safety || firstWorkToolReady(name));
     const stockForCraft = prefab => (firstLightOnly ? firstLightStock(prefab) : !safety && name !== 'torch' ? reserveAmount(prefab) : 0)
       + (committedStock?.get(prefab) ?? 0);
-    if (name === 'researchlab2' && !recipe.buffered) {
-      const available = prefab => count(observation, prefab) - stockForCraft(prefab);
-      const batch = alchemyBatch(recipes, available);
+    const available = prefab => count(observation, prefab) - stockForCraft(prefab);
+    const workTool = Object.values(toolForAction).find(tool => tool === name || upgradedTool[tool] === name);
+    const trip = !chain.length && goal.type === 'craft' && name === recipeName(goal.recipe) && !recipe.structure
+      && !recipe.known && recipe.technology?.SCIENCE > 0 && craftTotals.size
+      ? planStationTrip({ name, desired, recipes, pending: craftTotals, available, held: prefab => count(observation, prefab),
+        urgent: (workTool && !availableWorkTool(workTool) && (name === workTool || !firstWorkToolReady(workTool)))
+          || ['armorwood', 'footballhat', 'spear', 'hambat', 'backpack'].includes(name),
+        nearbySource: prefab => targets.some(t => (pickupActions.has(t.action) || workActions.has(t.action))
+          && [t.product, ...list(t.products)].includes(prefab)) }) : null;
+    const roots = trip?.goals.map(g => ({ recipe: g.recipe,
+      count: g.count - count(observation, recipes[g.recipe].product ?? g.recipe) })) ?? [{ recipe: name }];
+    const batch = trip?.batch ?? (name === 'researchlab2' && !recipe.buffered ? recipeBatch(recipes, roots, available) : null);
+    const tripInfo = trip ? { crafting_trip: { goals: trip.goals, missing: batch.missing } } : {};
+    if (batch) {
       if (batch.unavailable || batch.missing.length) {
         // Prefer nearby loose components or an authorized, hammerable house
         // when the salvage actually reduces this engine's material shortfall.
         const useful = new Set();
         for (const component of batch.components) {
           if (!targets.some(t => t.product === component || list(t.products).includes(component)) || !canCarry(observation, component)) continue;
-          const withOne = alchemyBatch(recipes, prefab => Math.max(0, available(prefab)) + Number(prefab === component));
+          const withOne = recipeBatch(recipes, roots, prefab => Math.max(0, available(prefab)) + Number(prefab === component));
           if (batch.unavailable === component || batch.missing.some(({ prefab, amount }) =>
             (withOne.missing.find(i => i.prefab === prefab)?.amount ?? 0) < amount)) useful.add(component);
         }
@@ -1207,20 +1285,20 @@ function planSurvivalStep(observation, goal, memory = {}) {
           const prefab = useful.has(salvage.product) ? salvage.product : salvage.products.find(value => useful.has(value));
           return obtain(prefab, count(observation, prefab) + 1, nextChain, safety);
         }
-        if (batch.unavailable) return blocked(`The alchemy engine still needs ${batch.unavailable}, but its refinement recipe is unavailable.`);
+        if (batch.unavailable) return blocked(`The ${name === 'researchlab2' ? 'alchemy engine' : name} still needs ${batch.unavailable}, but its refinement recipe is unavailable.`);
         const nearby = targets.find(t => batch.missing.some(i => i.prefab === t.product || list(t.products).includes(i.prefab)));
         const need = batch.missing.find(i => nearby && (i.prefab === nearby.product || list(nearby.products).includes(i.prefab))) ?? batch.missing[0];
         const plan = obtain(need.prefab, count(observation, need.prefab) + need.amount, nextChain, safety);
-        return { ...plan, preparing: name, deficits: batch.missing };
+        return { ...plan, preparing: name, deficits: batch.missing, ...tripInfo };
       }
       if (batch.crafts.length) {
         const prototype = [name, ...batch.crafts].find(key => recipes[key].needs_prototyper && !recipes[key].can_build);
         if (prototype) {
           const access = approachPrototyper(prototype, recipes[prototype], nextChain, safety, batch.committed, []);
-          if (access) return access;
+          if (access) return { ...access, ...tripInfo };
         }
         const next = batch.crafts[0];
-        return build(next, count(observation, next) + 1, nextChain, safety);
+        return { ...build(next, count(observation, next) + 1, nextChain, safety), ...tripInfo };
       }
     }
     const deficits = (recipe.buffered ? [] : ingredients(name)).map(ingredient => ({
@@ -1233,9 +1311,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     if (!recipe.can_build) {
       if (recipe.needs_prototyper) {
-        const committed = new Map(ingredients(name).map(i => [i.prefab, i.amount]));
+        const committed = batch?.committed ?? new Map(ingredients(name).map(i => [i.prefab, i.amount]));
         const access = approachPrototyper(name, recipe, nextChain, safety, committed, deficits);
-        if (access) return access;
+        if (access) return { ...access, ...tripInfo };
       }
       return blocked(`The native builder cannot currently craft ${name}; check its technology and recipe requirements.`, { deficits });
     }
@@ -1245,8 +1323,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const placement = recipe.placement;
       const here = validPoint(placement) ? assess(placement) : { reason: 'no verified placement', clearance: Infinity };
       if (here.reason) {
-        if (!recipe.buffered) return command('precraft', { recipe: name },
-          `Buffer the alchemy engine at science before leaving this site (${here.reason}).`, { preparing: name });
+        if (!recipe.buffered) {
+          const light = prepareWorkspace();
+          const position = { x: observation.player.x, z: observation.player.z };
+          if (light) return { ...light, preparing_workspace: position };
+          return command('precraft', { recipe: name },
+            `Buffer the alchemy engine at science before leaving this site (${here.reason}).`,
+            { preparing: name, ...(atNight ? { workspace: position } : {}) });
+        }
         const reason = `Carry the buffered alchemy engine to a better site (${here.reason}).`;
         const surveyed = new Set();
         const sites = [];
@@ -1265,18 +1349,27 @@ function planSurvivalStep(observation, goal, memory = {}) {
           const plan = returnTo(node.id, reason);
           if (plan) return plan;
         }
-        // Without an eligible walked site, take a freshly surveyed step
-        // away from the strongest exclusion before ordinary exploration.
-        if (here.clearance <= 0) {
-          const options = list(observation.exploration_points).filter(p => validPoint(p) && p.passable === true
-            && distance(p, observation.player) >= 4 && distance(p, observation.player) <= 12.01
-            && !routeThreat(p) && !crossesCollider(list(observation.obstacles), observation.player, p)
-            && !list(memory.failed_moves).some(f => distance(f, p) < 3))
-            .map(p => ({ p, clearance: assess(p).clearance })).sort((a, b) => b.clearance - a.clearance);
-          if (options[0]?.clearance > assess(observation.player).clearance + 1)
-            return command('move_to', { x: options[0].p.x, z: options[0].p.z }, reason);
+        const search = explore(reason, [{ prefab: 'base_site', amount: 1 }], nextChain, assess);
+        if (search.status !== 'blocked') return search;
+        // A roadless dead end can require retracing a leg to a surveyed
+        // branch. Only checked corridor ends supply additional destinations.
+        const endpoints = new Map();
+        const grids = [...list(memory.navigation?.station_surveys), ...list(memory.navigation?.nodes).map(n => n.grid)];
+        for (const grid of grids) {
+          if (!grid) continue;
+          for (const p of [{ x: grid.min_x, z: grid.z }, { x: grid.max_x, z: grid.z },
+            { x: grid.x, z: grid.min_z }, { x: grid.x, z: grid.max_z }]) {
+            if (distance(p, observation.player) > 2) endpoints.set(`${p.x}:${p.z}`, p);
+          }
         }
-        return explore(reason, [{ prefab: 'base_site', amount: 1 }], nextChain);
+        for (const p of [...endpoints.values()].sort((a, b) => distance(a, observation.player) - distance(b, observation.player))) {
+          if (assess(p).reason) continue;
+          const route = stationRoute(memory.navigation, observation, { ...p, prefab: name }, {
+            failedMoves: memory.failed_moves, unsafe: (from, to) => Boolean(routeThreat(to, undefined, from)), scoutLookout: () => false,
+          });
+          if (route?.kind === 'route') return command('move_to', { x: route.x, z: route.z }, reason, { navigation: route });
+        }
+        return search;
       }
       craftReason = `Place the alchemy engine on surveyed ${here.terrain}.`;
       if (here.nearby.length) craftReason += ` Nearby access includes ${here.nearby.join(', ')}.`;
@@ -1292,7 +1385,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (memory.autumn_progression && name === 'researchlab' && !structures.some(station =>
       ['firepit', 'researchlab2'].includes(station.prefab) && distance(station, observation.player) <= 12)) args.temporary = true;
     if (recipe.structure && validPoint(recipe.placement)) Object.assign(args, { x: recipe.placement.x, z: recipe.placement.z });
-    return command('craft', args, craftReason, { preparing: name, deficits,
+    return command('craft', args, craftReason, { preparing: name, deficits, ...tripInfo,
       ...(atNight && !safety && name !== 'torch' ? { workspace: { x: observation.player.x, z: observation.player.z } } : {}) });
   }
 
@@ -1330,9 +1423,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
   }
 
   function beforeDeparture(plan) {
-    if (!memory.autumn_progression || memory.station_salvage || goal.type === 'retreat' || plan.emergency_escape
+    if (!memory.autumn_progression || memory.station_salvage || plan.crafting_trip || goal.type === 'retreat' || plan.emergency_escape
       || (plan.safety && (plan.safety !== 'food' || hungry(observation, 35) || !foodItem(observation)))) return plan;
-    const pack = packForDeparture({ plan, observation, targets, navigation: memory.navigation, pendingRecipes: memory.pending_prototypes,
+    const pack = packForDeparture({ plan, observation, targets, navigation: memory.navigation, pendingRecipes: craftTotals.keys(),
       available: prefab => count(observation, prefab) - reserveAmount(prefab),
       canCarry: prefab => canCarry(observation, prefab), tool: availableItem, unsafe: routeThreat });
     return pack ? command(pack.verb, pack.args, pack.reason) : plan;
@@ -1376,6 +1469,19 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (chosen?.choice === 'build_local' && structures.some(station => station.prefab === chosen.recipe
       || (chosen.recipe === 'researchlab' && station.prefab === 'researchlab2'))) {
       requireRecipe(chosen.recipe, 1, true);
+    }
+    // These totals only influence incidental pickups/work on a trip already
+    // being made. A future prototype never starts a remote resource search.
+    const pending = [];
+    for (const [name, total] of craftTotals) {
+      const r = recipes[name];
+      if (!r || r.supported === false || r.buffered || (r.structure && structures.some(s => s.prefab === (r.product ?? name)))) continue;
+      const outstanding = total - count(observation, r.product ?? name);
+      if (outstanding > 0) pending.push({ recipe: name, count: outstanding });
+    }
+    const future = recipeBatch(recipes, pending, prefab => count(observation, prefab) - reserveAmount(prefab));
+    for (const [prefab, needed] of future.raw) {
+      wanted.set(prefab, Math.max(wanted.get(prefab) ?? 0, needed + reserveAmount(prefab)));
     }
     for (const pending of list(memory.pending_gathers)) {
       wanted.set(pending.product, Math.max(wanted.get(pending.product) ?? 0, pending.count));
@@ -1690,6 +1796,18 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const product = recipe?.product ?? name;
     if ((recipe?.structure && structures.some(structure => structure.prefab === product))
       || (!recipe?.structure && count(observation, product) >= desired)) {
+      // A planned trip stays at the station through inventory confirmation
+      // of its funded prototypes, even if a gather milestone separates them.
+      // Lost supplies or an interrupted visit go back through the normal plan.
+      for (const pending of list(memory.crafting_trip)) {
+        const r = recipes[pending.recipe];
+        if (!r?.can_build || r.structure || count(observation, r.product ?? pending.recipe) >= pending.count
+          || !structuresIn(observation).some(s => prototypers[s.prefab] >= r.technology?.SCIENCE
+            && distance(s, observation.player) <= 4)
+          || !ingredients(pending.recipe).every(i => count(observation, i.prefab) >= i.amount + reserveAmount(i.prefab))) continue;
+        const follow = build(pending.recipe, pending.count);
+        if (follow?.command) return { ...follow, crafting_trip: { goals: memory.crafting_trip, missing: [] } };
+      }
       return { status: 'succeeded', reason: recipe?.structure ? `${product} has been observed built.` : `Inventory contains ${count(observation, product)} ${product}.` };
     }
     if (name === 'backpack') {
@@ -1874,6 +1992,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   // The first immediately craftable light was handled above independently.
   const preferredPlan = reservePlan && (nearbyReserve || !normalPlan.command) ? reservePlan : normalPlan;
   if (['travel', 'recover'].includes(goal.type)) return preferredPlan;
+  if (readyCraft && normalPlan.crafting_trip) return normalPlan;
   // Choose a food outing before setting up optional work lighting. Otherwise a
   // toss can alternate with food-driven departure and immediate torch recovery.
   // Immediate darkness/low-fuel protection has already run above, and food's

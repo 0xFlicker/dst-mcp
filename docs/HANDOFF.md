@@ -4,9 +4,49 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Generalized crafting trips, November 19, 2026
+
+Wilson prototyped the opulent pickaxe and luxury axe on the **same alchemy
+visit at dawn on day five**. In the last observation outside the engine's
+four-unit radius, he had seven gold, 23 twigs, 18 grass and one torch.
+Twelve consecutive client observations covered entry through both inventory
+gains. He saved at 131 health with three gold, 15 twigs, 18 grass and one
+torch. All 420 checks passed, including
+the native Lua suite, with zero skips. [Mac trial evidence](../validation.crafting-trips.mac.json)
+
+The day-eight trial uses the default autumn shopping list on a new random Mac
+world, with Lag Compensation OFF. Wilson made the science machine and backpack
+on day one. On day two he buffered an alchemy engine at the field station.
+While searching for an eligible placement he mined enough gold for both tools.
+Near the end of day two, local moves away from scorched ground repeatedly
+reversed a longer exploration route. The server saved and exited cleanly with
+Wilson at 109 health, carrying four gold and one twig. Both tools were still
+unlearned. The owned trial is under `.local/mac-crafting-trips-01`.
+
+After the routing fix the verified survivor resumed as dawn broke. The
+planner kept a reachable frontier as its destination across short steps.
+Wilson left the overlapping exclusions and placed the buffered engine near
+(46.5, −79.5) on day three, 58 seconds after the first restored observation.
+
+By day-three dusk Wilson had the materials and pack space for both tools,
+but he continued searching for pigskin. The day-four correction allows a
+funded multi-recipe visit along a known station route when gathering or
+hunting would otherwise send Wilson into unexplored ground. Visible
+sources, remembered productive targets, combat, food and light still take
+priority. The bridge regression verifies a return to the same pigskin task
+after both crafts. The real return crossed dusk, night and dawn.
+
+The same world was saved and resumed for both code changes. One later
+connection attempt started from an offline client. On another, the
+supervisor saw the world clock had advanced while the server was empty.
+The subsequent resume matched the final native inventory, health, position
+and equipment. The run used ordinary collection, zero grants and zero
+rollbacks. The client, bridge and owned server are stopped. Pigskin, the
+helmet, ham bat and living logs were still outstanding at the gold-tool stop.
+
 ## Viewer map and early base sites, November 19, 2026
 
-Adapter 0.8.0 and the bridge changes are in the working tree. All 403 tests
+Adapter 0.8.0 and the bridge changes were committed in `d1054d7`. All 403 tests
 passed, including both Lua integration tests, with zero skips.
 
 **Mac viewer trial.** A fresh, isolated day-one world under
@@ -38,16 +78,16 @@ moon boulders, scorched dirt around multiple boulders, Mosaic-like turf and
 cave entrances. Roads, wormholes and access to several resource areas
 help rank alternative sites. These are estimates from visible evidence.
 The exact meteor fields are hidden. Unit and Lua tests cover this policy.
-An ordinary run still needs to verify buffering at an unsuitable science
-site, relocating, and placing the engine. Automatic teardown still covers
+The subsequent ordinary crafting run above verified buffering at an
+unsuitable science site, relocating, and placing the engine. Automatic teardown covers
 only a temporary science machine that Wilson owns.
 
-**Crafting trips.** The existing batch calculation covers one alchemy
-engine. For the next layer, combine pending prototypes that share a
-station, expand their observed recipes together, credit stock and salvage
-once, and protect torch reserves. Both golden tools together need four
-gold and eight spendable twigs. Keep urgent light, armor and prerequisite
-tools available sooner. This cross-goal batching is a design proposal.
+The next crafting layer extends the alchemy engine's ingredient accounting
+to pending prototypes that share a station. Both golden tools together need
+four gold and eight spendable twigs. The trip also protects replacement
+torch materials. Light, armor and a missing work tool can justify an earlier
+craft. The bridge regression covers finding a second pair of nuggets in
+the field, returning to the engine and gaining both tools on that visit.
 
 ## Mac two-beefalo arena, November 18, 2026
 

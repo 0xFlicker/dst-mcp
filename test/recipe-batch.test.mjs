@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { alchemyBatch } from '../src/recipe-batch.mjs';
+import { recipeBatch } from '../src/recipe-batch.mjs';
 import { planSurvival } from '../src/survival.mjs';
 
 const recipe = (product, materials, fields = {}) => ({
@@ -20,7 +20,7 @@ function observedRecipes() {
 }
 
 function batch(counts, recipes = observedRecipes()) {
-  return alchemyBatch(recipes, prefab => counts[prefab] ?? 0);
+  return recipeBatch(recipes, [{ recipe: 'researchlab2' }], prefab => counts[prefab] ?? 0);
 }
 
 function state(counts) {
@@ -55,6 +55,59 @@ test('multiple output refinements carry surplus between branches and unused opti
   recipes.transistor.supported = false;
   assert.equal(batch({}, recipes).unavailable, 'transistor');
   assert.equal(batch({ transistor: 2 }, recipes).unavailable, undefined);
+});
+
+test('two distinct shopping goals share spendable stock and credit one salvaged refinement only once', () => {
+  const recipes = {
+    goldenaxe: recipe('goldenaxe', { twigs: 4, goldnugget: 2 }),
+    goldenpickaxe: recipe('goldenpickaxe', { twigs: 4, goldnugget: 2 }),
+    transmute_goldnugget: recipe('goldnugget', { nitre: 4 }),
+    ...observedRecipes(),
+  };
+  const tools = [{ recipe: 'goldenpickaxe' }, { recipe: 'goldenaxe' }];
+  const stock = { twigs: 9, goldnugget: 3, nitre: 20 };
+  const available = name => (stock[name] ?? 0) - (name === 'twigs' ? 2 : 0);
+  const cost = recipeBatch(recipes, tools, available);
+  assert.deepEqual(deficits(cost), { twigs: 1, goldnugget: 1 });
+  assert.deepEqual(Object.fromEntries(cost.raw), { twigs: 8, goldnugget: 4 });
+  assert.deepEqual(Object.fromEntries(cost.committed), { twigs: 7, goldnugget: 3 });
+  assert.deepEqual(cost.crafts, []);
+  const salvage = recipeBatch(recipes, [{ recipe: 'researchlab2', count: 2 }], name => ({ boards: 1, transistor: 1 })[name]);
+  assert.deepEqual(deficits(salvage), { log: 28, rocks: 21, goldnugget: 6 });
+});
+
+test('multi-output roots and intermediates share extra yield without charging it to carried inventory', () => {
+  const recipes = {
+    rope: recipe('rope', { cutgrass: 3 }, { amount: 2 }),
+    armorwood: recipe('armorwood', { rope: 1 }),
+    spear: recipe('spear', { rope: 1 }, { amount: 2 }),
+  };
+  const cost = recipeBatch(recipes, [{ recipe: 'spear', count: 3 }, { recipe: 'armorwood' }, { recipe: 'spear' }],
+    name => ({ rope: 1, cutgrass: 3 })[name]);
+  assert.deepEqual(cost.missing, []);
+  assert.deepEqual(Object.fromEntries(cost.committed), { rope: 1, cutgrass: 3 });
+  assert.deepEqual(cost.crafts, ['rope']);
+});
+
+test('unavailable or cyclic recipe paths report the responsible recipe and terminate', () => {
+  const recipes = observedRecipes();
+  recipes.cutstone.ingredients = [{ prefab: 'transistor', amount: 1 }];
+  const empty = () => 0;
+  assert.equal(recipeBatch(recipes, [{ recipe: 'transistor' }], empty).unavailable, 'transistor');
+  delete recipes.cutstone;
+  assert.equal(recipeBatch(recipes, [{ recipe: 'transistor' }], empty).unavailable, 'cutstone');
+  assert.equal(recipeBatch(recipes, [{ recipe: 'absent' }], empty).unavailable, 'absent');
+  recipes.boards.ingredients = [{ prefab: 'log' }];
+  assert.equal(recipeBatch(recipes, [{ recipe: 'boards' }], empty).unavailable, 'boards');
+});
+
+test('an additional finished unit keeps its previously credited stock when another root consumes the same product', () => {
+  const recipes = { rope: recipe('rope', { cutgrass: 3 }), spear: recipe('spear', { rope: 1 }) };
+  // One carried rope already counts toward an order of two. The extra rope
+  // and the spear therefore require two further ropes.
+  const cost = recipeBatch(recipes, [{ recipe: 'rope', count: 1 }, { recipe: 'spear' }], name => name === 'rope' ? 1 : 0);
+  assert.deepEqual(deficits(cost), { cutgrass: 6 });
+  assert.equal(cost.committed.get('rope'), 1);
 });
 
 test('the planner gathers the last raw input before refining or returning for the engine', () => {

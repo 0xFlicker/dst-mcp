@@ -1,8 +1,88 @@
 import { stationRoute } from './station-route.mjs';
+import { recipeBatch } from './recipe-batch.mjs';
 
 export const prototypers = { researchlab: 1, researchlab2: 2 };
 const observationRadius = 35;
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+
+// Fund the primary prototype first. Related prototypes can share the search
+// for its raw materials. Take on other ingredients only while a safe source
+// is visible. Treat recipes competing for a scarce ingredient together.
+export function planStationTrip({ name, desired, recipes, pending, held, available, urgent, nearbySource }) {
+  const primary = { recipe: name, count: Math.max(desired, pending.get(name) ?? 0) };
+  const level = recipes[name].technology.SCIENCE;
+  const billFor = goals => recipeBatch(recipes, goals.map(g => ({
+    recipe: g.recipe, count: g.count - held(recipes[g.recipe].product ?? g.recipe),
+  })), available);
+  const first = billFor([primary]);
+  if (first.unavailable) return null;
+  const families = new Map();
+  for (const [other, total] of pending) {
+    const r = recipes[other];
+    if (other === name || !r || r.known || r.buffered || r.structure || r.supported === false
+      || !(r.technology?.SCIENCE > 0 && r.technology.SCIENCE <= level)
+      || held(r.product ?? other) >= total) continue;
+    const materials = recipeBatch(recipes, [{ recipe: other }], () => 0);
+    if (materials.unavailable) continue;
+    const key = JSON.stringify([...materials.raw.keys()].sort());
+    if (!families.has(key)) families.set(key, []);
+    families.get(key).push({ recipe: other, count: total });
+  }
+  const goals = [primary];
+  let batch = first;
+  for (const family of families.values()) {
+    const combined = billFor([...goals, ...family]);
+    const detour = combined.missing.some(({ prefab, amount }) => {
+      const alreadyNeeded = batch.missing.find(m => m.prefab === prefab)?.amount ?? 0;
+      return amount > alreadyNeeded && (urgent || (!first.raw.has(prefab) && !nearbySource(prefab)));
+    });
+    if (!detour) { goals.push(...family); batch = combined; }
+  }
+  return goals.length > 1 || primary.count > desired ? { goals, batch } : null;
+}
+
+// During an open-ended search, only travel for multiple prototypes that can
+// already be paid for. Once the first output is observed, finish that visit.
+export function fundedStationTrip({ recipes, pending, held, available, level, continuing }) {
+  const outstanding = goals => goals.filter(g => held(recipes[g.recipe]?.product ?? g.recipe) < g.count);
+  if (continuing?.length) {
+    const goals = outstanding(continuing);
+    if (goals.length) {
+      const batch = recipeBatch(recipes, goals.map(g => ({ recipe: g.recipe,
+        count: g.count - held(recipes[g.recipe]?.product ?? g.recipe) })), available);
+      if (!batch.unavailable && !batch.missing.length) return { goals: continuing, batch };
+    }
+  }
+  for (const [name, desired] of pending) {
+    const r = recipes[name];
+    if (!r || r.structure || r.known || r.buffered || r.supported === false
+      || !(r.technology?.SCIENCE > 0 && r.technology.SCIENCE <= level) || held(r.product ?? name) >= desired) continue;
+    const trip = planStationTrip({ name, desired, recipes, pending, held, available, urgent: true });
+    if (trip?.goals.length > 1 && !trip.batch.missing.length) return trip;
+  }
+  return null;
+}
+
+export function fitsPrototypeTrip(remaining, batch, recipes, inventory) {
+  const free = inventory.free_slots ?? (inventory.full ? 0 : Infinity);
+  const needed = g => g.count - (inventory.counts[recipes[g.recipe].product ?? g.recipe] ?? 0);
+  if (free >= remaining.reduce((n, g) => n + needed(g), 0)) return true;
+  // With a tight pack, only credit slots we know the builder will empty.
+  // Refinements may temporarily occupy slots before the final products.
+  if (batch.crafts.length) return false;
+  const spent = new Map();
+  let outputs = 0;
+  for (const g of remaining) {
+    const recipe = recipes[g.recipe];
+    for (let n = 0; n < needed(g); n += recipe.amount || 1) {
+      for (const { prefab, amount } of recipe.ingredients) spent.set(prefab, (spent.get(prefab) ?? 0) + amount);
+      const emptied = (inventory.items ?? []).filter(i => ['inventory', 'backpack'].includes(i.location)
+        && spent.has(i.prefab) && spent.get(i.prefab) >= inventory.counts[i.prefab]).length;
+      if (++outputs > free + emptied) return false;
+    }
+  }
+  return true;
+}
 
 // The first observation radius is the price we give up in scarce materials
 // for a fresh machine. For a nearby ingredient add its actual round trip.
@@ -95,7 +175,8 @@ export function packForDeparture({ plan, observation, targets, available, canCar
   if (recipes.researchlab?.buffered || recipes.researchlab2?.buffered) return null;
   for (const name of pendingRecipes ?? []) {
     const recipe = recipes[name];
-    if (!recipe || recipe.known || recipe.buffered || !ready(name) || recipe.supported === false) continue;
+    if (!recipe || recipe.known || recipe.buffered || !ready(name) || recipe.supported === false
+      || recipe.technology?.SCIENCE > prototypers.researchlab) continue;
     if (name === 'researchlab2') return { verb: 'precraft', args: { recipe: name },
       reason: 'Pre-craft the ready alchemy engine before leaving science range.' };
     if (!recipe.structure && !(observation.inventory.counts[recipe.product ?? name] > 0) && canCarry(recipe.product ?? name)) {

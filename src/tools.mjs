@@ -128,7 +128,7 @@ export function createMcp(bridge) {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),
     shopping_list: z.array(z.discriminatedUnion('type', shoppingGoals)).max(40)
-      .describe('Ordered milestone goals replacing the default cave preparation list. Empty means survival only.').optional(),
+      .describe('Ordered goals replacing the default cave preparation list. Wilson can gather materials for several prototypes and make them on the same station visit. Empty means survival only.').optional(),
     ...collection,
     until_day: z.number().int().min(1).max(10000).optional(),
   }, args => bridge.play.start(args));

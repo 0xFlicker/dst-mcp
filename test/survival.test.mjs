@@ -3344,6 +3344,144 @@ function stationDecisionFixture() {
   return { state, goal, memory: { ...createSurvivalMemory(state, goal, navigation), autumn_progression: true } };
 }
 
+function prototypeTripFixture() {
+  const state = observation();
+  addItem(state, 'torch', { percent: 1 });
+  addItem(state, 'pickaxe', { percent: 0.85 });
+  addItem(state, 'axe', { percent: 0.85 });
+  const atEngine = { known: false, can_build: true, needs_prototyper: false, technology: { SCIENCE: 2 } };
+  for (const name of ['goldenpickaxe', 'goldenaxe']) state.recipes[name] = recipe(name, { goldnugget: 2, twigs: 4 }, atEngine);
+  state.recipes.footballhat = recipe('footballhat', { pigskin: 1, rope: 1 }, atEngine);
+  state.structures = [{ prefab: 'researchlab2', target_id: 'lab', x: 2, z: 0 }];
+  Object.assign(state.inventory.counts, { pigskin: 1, rope: 1, goldnugget: 2, twigs: 10 });
+  const craft = (recipe, count = 1) => ({ type: 'craft', recipe, count });
+  return { state, craft };
+}
+
+test('ready armor can be made before the next gold outing and does not split a half-funded pair', () => {
+  const { state, craft } = prototypeTripFixture();
+  const armor = craft('footballhat'), pick = craft('goldenpickaxe'), axe = craft('goldenaxe');
+  const memory = { pending_crafts: [armor, pick, axe] };
+  state.targets = [{ target_id: 'vein', prefab: 'rock2', products: ['goldnugget'], action: 'MINE', distance: 8, x: 8, z: 0 }];
+  const onlyArmor = planSurvival(state, armor, memory);
+  assert.deepEqual(onlyArmor.command, { verb: 'craft', args: { recipe: 'footballhat' } });
+  assert.equal(onlyArmor.crafting_trip, undefined);
+  state.inventory.counts.goldnugget = 4;
+  assert.deepEqual(planSurvival(state, armor, memory).crafting_trip.goals.map(g => g.recipe), ['footballhat', 'goldenpickaxe', 'goldenaxe']);
+});
+
+test('shared raw inputs keep a distant ore search open after a single upgrade is affordable', () => {
+  const { state, craft } = prototypeTripFixture();
+  const pick = craft('goldenpickaxe'), axe = craft('goldenaxe', 2);
+  const memory = { pending_crafts: [pick, axe], standing_orders: { goldnugget: 0 } };
+  state.structures = [];
+  state.exploration_points = [{ x: 10, z: 0, passable: true, terrain_class: 'rocky' }];
+  for (const goal of [pick, axe]) Object.assign(state.recipes[goal.recipe], { can_build: false, needs_prototyper: true });
+  const plan = planSurvival(state, pick, memory);
+  assert.equal(plan.command.verb, 'move_to');
+  assert.equal(plan.exploration.need, 'goldnugget');
+  assert.deepEqual(plan.crafting_trip.missing, [{ prefab: 'goldnugget', amount: 4 }, { prefab: 'twigs', amount: 4 }]);
+  assert.deepEqual(plan.crafting_trip.goals.map(g => g.count), [1, 2]);
+});
+
+test('current station trip excludes known field crafts and distant unrelated resource requirements', () => {
+  const { state, craft } = prototypeTripFixture();
+  const pick = craft('goldenpickaxe'), axe = craft('goldenaxe'), armor = craft('footballhat');
+  state.recipes.goldenaxe.known = true;
+  state.inventory.counts.pigskin = 0;
+  const plan = planSurvival(state, pick, { pending_crafts: [pick, axe, armor] });
+  assert.deepEqual(plan.command, { verb: 'craft', args: { recipe: 'goldenpickaxe' } });
+  assert.equal(plan.crafting_trip, undefined);
+});
+
+test('a first functional mining tool can unlock the unfinished pair when gold is visible', () => {
+  const { state, craft } = prototypeTripFixture(), pick = craft('goldenpickaxe'), axe = craft('goldenaxe');
+  delete state.inventory.counts.pickaxe;
+  state.inventory.items = state.inventory.items.filter(i => i.prefab !== 'pickaxe');
+  state.targets = [{ target_id: 'vein', prefab: 'rock2', products: ['goldnugget'], action: 'MINE', distance: 4, x: 4, z: 0 }];
+  const plan = planSurvival(state, pick, { pending_crafts: [pick, axe] });
+  assert.equal(plan.command.args.recipe, 'goldenpickaxe');
+  state.inventory.counts.flint = 2;
+  const tool = planSurvival(state, pick, { pending_crafts: [pick, axe] });
+  assert.equal(tool.command.args.recipe, 'pickaxe', 'A field-craftable pickaxe can mine the rest of the bill.');
+});
+
+test('a funded trip refines all rope before making the helmet and spear at the same station', () => {
+  const { state, craft } = prototypeTripFixture(), helmet = craft('footballhat'), spear = craft('spear');
+  state.recipes.spear = recipe('spear', { twigs: 2, rope: 1, flint: 1 }, { known: false, can_build: false, technology: { SCIENCE: 1 } });
+  state.recipes.footballhat.can_build = false;
+  Object.assign(state.inventory.counts, { cutgrass: 8, rope: 0, flint: 1 });
+  const memory = { pending_crafts: [helmet, spear] };
+  for (let i = 0; i < 2; i++) {
+    const refine = planSurvival(state, helmet, memory);
+    assert.equal(refine.command.args.recipe, 'rope');
+    assert.deepEqual(refine.crafting_trip.goals.map(g => g.recipe), ['footballhat', 'spear']);
+    state.inventory.counts.cutgrass -= 3;
+    state.inventory.counts.rope++;
+    state.recipes.spear.can_build = state.recipes.footballhat.can_build = true;
+  }
+  const initial = planSurvival(state, helmet, memory);
+  assert.equal(initial.command.args.recipe, 'footballhat');
+  state.inventory.counts.rope--;
+  state.inventory.counts.footballhat = 1;
+  memory.crafting_trip = initial.crafting_trip.goals;
+  assert.equal(planSurvival(state, helmet, memory).command.args.recipe, 'spear');
+  state.inventory.counts.spear = 1;
+  assert.equal(planSurvival(state, helmet, memory).status, 'succeeded');
+});
+
+test('an unrelated gathering goal mines ore on its route for future craft orders', () => {
+  const { state, craft } = prototypeTripFixture();
+  state.exploration_points = [{ x: 10, z: 0, passable: true }];
+  state.targets = [{ target_id: 'vein', prefab: 'rock2', products: ['goldnugget'], action: 'MINE', distance: 4, x: 4, z: 0 }];
+  const gather = { type: 'gather', product: 'livinglog', count: 3 };
+  const mem = { standing_orders: { goldnugget: 0 } };
+  assert.equal(planSurvival(state, gather, mem).command.verb, 'move_to');
+  const pending_crafts = [craft('goldenpickaxe'), craft('goldenaxe')];
+  assert.equal(planSurvival(state, gather, { ...mem, pending_crafts }).opportunistic_work, 'vein');
+  state.targets = [];
+  assert.equal(planSurvival(state, gather, { ...mem, pending_crafts }).exploration.need, 'livinglog');
+});
+
+test('funded search trips respect active supplies, actionable sightings, witnessed stations and actual pack space', () => {
+  const { state, craft } = prototypeTripFixture();
+  const goal = { type: 'gather', product: 'pigskin', count: 2 };
+  const pending = [craft('goldenpickaxe'), craft('goldenaxe')];
+  const memory = { pending_crafts: pending, crafting_trip: pending };
+  state.exploration_points = [{ x: 8, z: 0, passable: true }];
+  state.inventory.counts.goldnugget = 4;
+  state.targets = [{ prefab: 'pigskin', product: 'pigskin', target_id: 'skin', action: 'PICKUP', distance: 5 }];
+  assert.deepEqual(planSurvival(state, goal, memory).command.args, { target_id: 'skin' });
+  state.targets = [];
+  assert.equal(planSurvival(state, { type: 'gather', product: 'goldnugget', count: 5 }, memory).exploration.need, 'goldnugget');
+  state.inventory.counts.twigs = 9;
+  assert.equal(planSurvival(state, goal, memory).exploration.need, 'pigskin', 'Replacement torch materials stay reserved.');
+  state.inventory.counts.twigs = 10;
+  state.inventory.free_slots = 1;
+  assert.equal(planSurvival(state, goal, memory).exploration.need, 'pigskin');
+  state.inventory.items.push({ prefab: 'goldnugget', count: 4, location: 'backpack', item_id: 'gold' });
+  assert.equal(planSurvival(state, goal, memory).command.args.recipe, 'goldenpickaxe', 'The second craft frees the gold stack slot.');
+  state.structures = [];
+  state.recipes.researchlab2 = recipe('researchlab2', { boards: 4 }, { can_build: true, structure: true });
+  assert.equal(planSurvival(state, goal, memory).exploration.need, 'pigskin', 'A hypothetical local station cannot start this visit.');
+});
+
+test('a last-seen productive gather source takes precedence over a funded trip', () => {
+  const { state, craft } = prototypeTripFixture();
+  state.inventory.counts.goldnugget = 4;
+  let navigation = createNavigation();
+  const goal = { type: 'gather', product: 'pigskin', count: 2 };
+  for (let x = -40; x <= 0; x += 4) {
+    const source = { target_id: 'skin', prefab: 'pigskin', product: 'pigskin', x: -40, z: 0, distance: 40 + x,
+      action: 'PICKUP', approach: { reachable: true } };
+    navigation = observeNavigation(navigation, { ...state, player: { ...state.player, x }, targets: x < -4 ? [source] : [] });
+  }
+  const plan = planSurvival(state, goal, { navigation, pending_crafts: [craft('goldenpickaxe'), craft('goldenaxe')] });
+  assert.equal(plan.return_target?.kind, 'resource');
+  assert.equal(plan.return_target?.target_id, 'skin');
+  assert.equal(plan.crafting_trip, undefined);
+});
+
 test('a distant science machine competes with a locally affordable field replacement and its ready buffer', () => {
   const { state, goal, memory } = stationDecisionFixture();
   const route = planSurvival(state, goal, memory);
@@ -3387,7 +3525,8 @@ test('packing a temporary lab verifies the departure, finishes affordable protot
   state.targets = [{ prefab: 'sapling', product: 'twigs', action: 'PICK', target_id: '40',
     x: 23, z: 0, distance: 23, approach: { reachable: true } }];
   const goal = { type: 'gather', product: 'twigs', count: 8 };
-  const memory = { ...createSurvivalMemory(state, goal), autumn_progression: true, pending_prototypes: ['spear', 'researchlab2'] };
+  const memory = { ...createSurvivalMemory(state, goal), autumn_progression: true,
+    pending_crafts: ['spear', 'researchlab2'].map(recipe => ({ type: 'craft', recipe, count: 1 })) };
   state.recipes.spear.can_build = true;
   state.recipes.spear.needs_prototyper = false;
   state.recipes.researchlab2 = recipe('researchlab2', { boards: 4, cutstone: 2, transistor: 2 }, { structure: true, known: false, can_build: false });

@@ -88,7 +88,7 @@ function playMemory(job, memory) {
   return {
     autumn_progression: true, ...job.orders,
     pending_gathers: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'gather').map(m => m.goal),
-    pending_prototypes: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal.recipe),
+    pending_crafts: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal),
     placed_torches: list(memory?.placed_torches),
     station_salvage: memory?.station_salvage ?? null,
     parked_backpack: memory?.parked_backpack ?? null,

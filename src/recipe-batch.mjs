@@ -1,42 +1,75 @@
-// These are the refinements made for the alchemy engine. Gold stays a raw
-// requirement; Wilson may mine it or use his own observed transmutation recipe.
-const engineComponents = new Set(['boards', 'cutstone', 'transistor']);
+import { recipes as supportedRecipes } from './orders.mjs';
 
-export function alchemyBatch(recipes, available) {
-  const stock = new Map();
+// Each root count is the additional output requested. The caller supplies
+// spendable inventory, after protecting supplies for light and other needs.
+export function recipeBatch(recipes, goals, available) {
   const committed = new Map();
+  const surplus = new Map();
   const missing = new Map();
-  const crafts = new Set();
+  const raw = new Map();
   const components = new Set();
+  const crafts = new Set();
   let unavailable;
-  function consume(prefab, quantity, chain) {
-    const carried = stock.get(prefab) ?? Math.max(0, available(prefab));
-    const used = Math.min(quantity, carried);
-    stock.set(prefab, carried - used);
-    committed.set(prefab, (committed.get(prefab) ?? 0) + used);
-    const remainder = quantity - used;
-    if (!remainder) return;
-    if (!engineComponents.has(prefab)) {
-      missing.set(prefab, (missing.get(prefab) ?? 0) + remainder);
+
+  // The caller already credited existing finished items when computing each
+  // additional count. A second root can itself use that product as an input.
+  for (const { recipe, count = 1 } of goals) {
+    const product = recipes[recipe]?.product ?? recipe;
+    const carried = available(product) ?? 0;
+    if (count > 0 && carried > 0) committed.set(product, carried);
+  }
+
+  function useSurplus(prefab, quantity) {
+    const extra = surplus.get(prefab) ?? 0;
+    const used = Math.min(extra, quantity);
+    if (used) surplus.set(prefab, extra - used);
+    return quantity - used;
+  }
+
+  function consume(prefab, quantity, parents) {
+    // A directly named refinement is part of the recipe tree. Alternate
+    // sources such as transmute_goldnugget remain choices for the gatherer.
+    const refinement = (recipes[prefab] || supportedRecipes.includes(prefab))
+      && (recipes[prefab]?.product ?? prefab) === prefab;
+    if (!refinement) raw.set(prefab, (raw.get(prefab) ?? 0) + quantity);
+    const allocated = committed.get(prefab) ?? 0;
+    const carried = Math.max(0, (available(prefab) ?? 0) - allocated);
+    const used = Math.min(carried, quantity);
+    if (used) committed.set(prefab, allocated + used);
+    const needed = useSurplus(prefab, quantity - used);
+    if (!needed) return;
+
+    if (!refinement) {
+      missing.set(prefab, (missing.get(prefab) ?? 0) + needed);
       return;
     }
     components.add(prefab);
-    const recipe = recipes[prefab];
-    if (chain.includes(prefab) || !recipe?.ingredients?.length || recipe.supported === false) {
-      unavailable ??= prefab;
-      return;
-    }
-    const batches = Math.ceil(remainder / (recipe.amount ?? 1));
-    for (const ingredient of recipe.ingredients) {
-      consume(ingredient.prefab, ingredient.amount * batches, [...chain, prefab]);
-    }
-    // Retain the unused part of a multi-output refinement for other parents.
-    stock.set(prefab, batches * (recipe.amount ?? 1) - remainder);
-    crafts.add(prefab);
+    if (expand(prefab, needed, parents)) crafts.add(prefab);
   }
-  for (const ingredient of recipes.researchlab2.ingredients) consume(ingredient.prefab, ingredient.amount, []);
-  return {
-    missing: [...missing].map(([prefab, amount]) => ({ prefab, amount })),
-    components, committed, crafts: [...crafts], unavailable,
-  };
+
+  function expand(name, quantity, parents) {
+    const recipe = recipes[name];
+    const output = recipe?.amount ?? 1;
+    if (!recipe?.ingredients?.length || recipe.supported === false || parents.includes(name)
+      || !Number.isInteger(output) || output <= 0
+      || recipe.ingredients.some(i => typeof i?.prefab !== 'string' || !Number.isInteger(i.amount) || i.amount <= 0)) {
+      unavailable ??= name;
+      return false;
+    }
+    const batches = Math.ceil(quantity / output);
+    const chain = [...parents, name];
+    for (const ingredient of recipe.ingredients) consume(ingredient.prefab, ingredient.amount * batches, chain);
+    const extra = batches * output - quantity;
+    const product = recipe.product ?? name;
+    if (extra) surplus.set(product, (surplus.get(product) ?? 0) + extra);
+    return true;
+  }
+
+  for (const { recipe, count = 1 } of goals) {
+    if (count <= 0) continue;
+    const needed = useSurplus(recipes[recipe]?.product ?? recipe, count);
+    if (needed > 0) expand(recipe, needed, []);
+  }
+  return { missing: [...missing].map(([prefab, amount]) => ({ prefab, amount })),
+    raw, components, committed, crafts: [...crafts], unavailable };
 }

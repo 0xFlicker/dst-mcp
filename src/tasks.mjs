@@ -239,6 +239,10 @@ export class SurvivalTasks {
     else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason, 'blocked');
     else if (plan.command) {
       const action = b.command(plan.command.verb, plan.command.args, { taskId: job.id });
+      if (plan.crafting_trip && (['gather', 'hunt'].includes(job.goal.type)
+        || (action.verb === 'craft' && job.goal.recipe === action.args.recipe))) {
+        job.memory.crafting_trip = plan.crafting_trip.goals;
+      }
       if (plan.park_backpack) job.memory.parked_backpack = plan.park_backpack;
       job.child = action.id;
     }

@@ -105,6 +105,16 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_stop` | Disarm automatic play, cancel its task/action, and stop controls |
 | `dst_action_status` | Read or wait for the command's result |
 
+Continuous play uses the ordered `shopping_list` to plan station visits. When
+two unlearned elective recipes need the same station, Wilson can gather their
+combined ingredients before returning. For the first golden pickaxe and
+golden axe, that means four nuggets and eight spendable twigs. The ordinary
+torch reserve adds two twigs and two grass. Existing items and intermediate
+ingredients count toward the bill. Standing pickup orders still apply along
+the way. An urgent first tool or armor can justify an earlier visit. If an
+earlier gather or hunt has run out of observed sources, Wilson can use a
+witnessed route to make a fully funded pair, then resume that search.
+
 One native action runs at a time. A delegated task owns that slot and waits for animations automatically. Use `dst_stop` to take over. Joining/selection must finish with enabled player controls; manual callers also wait for `observation.player.busy` to be false. Exploration and bounded memory use observed ground and witnessed return routes. A play session continues survival management between its tasks; standalone task completion ends management. Raw movement has no survival management.
 
 The Mac iteration adds nearby shopping-list pickups, proactive food reserves,
