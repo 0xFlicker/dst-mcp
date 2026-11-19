@@ -10,6 +10,7 @@ import { localRoot, projectRoot } from './paths.mjs';
 import { setupServer } from './server-setup.mjs';
 import { captureTrialBaseline, startGameServer, verifyTrialManifest } from './server-controller.mjs';
 import { scenarios } from './server-operations.mjs';
+import { isBeefaloPair, ObservedBeefaloPair, scoreHerdSplit } from './beefalo-pair.mjs';
 import { computeRuntimeBuild, runtimeFiles } from '../src/runtime-build.mjs';
 
 const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms));
@@ -21,7 +22,7 @@ const nativeControlBusy = new Set([
 ]);
 const variants = [{ distance: 12, bearing: 0 }, { distance: 16, bearing: 90 }, { distance: 20, bearing: 180 }, { distance: 14, bearing: 270 }, { distance: 18, bearing: 45 }];
 export async function buildIdentity() {
-  const files = ['mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', ...runtimeFiles, 'scripts/combat-trial.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
+  const files = ['mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', ...runtimeFiles, 'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
   const hashes = Object.fromEntries(await Promise.all(files.map(async file => [file, createHash('sha256').update(await readFile(join(projectRoot, file))).digest('hex')])));
   return { sha256: createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), files: hashes };
 }
@@ -103,7 +104,7 @@ export function houseTrialCommand(observation, demolished) {
   return { name: 'dst_attack', args: { target_id: String(target.target_id) } };
 }
 
-export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [] }) {
+export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair }) {
   const wanted = scenarios[scenario].length, maxHits = wanted > 1 ? 2 : 1;
   const health = final?.player?.health?.current ?? null;
   const killed = actionResults.filter(action => action.status === 'succeeded' && action.result?.killed === true);
@@ -119,12 +120,13 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const houseComplete = scenario !== 'frankenpig_house' || (house?.form === 'frankenpig' && house.released === true
     && house.hammer_hits > 0 && house.house_loot?.pigskin >= 2 && house.resident_loot?.pigskin >= 1
     && house.resident_loot?.monstermeat >= 2 && actionResults.some(a => a.status === 'succeeded' && a.result?.action === 'HAMMER' && a.result.depleted));
-  const won = Boolean(server) && houseComplete && !timedOut && !server.player_dead && health > 0 && server.kills >= wanted
+  const herd = isBeefaloPair(scenario) ? scoreHerdSplit(scenario, pair, server) : null;
+  const won = Boolean(server) && (!herd || herd.complete) && houseComplete && !timedOut && !server.player_dead && health > 0 && server.kills >= wanted
     && server.player_kills >= wanted && clientKills >= wanted && nativeCleared && final?.inventory?.equipped?.body?.prefab === 'armorwood'
     && Number.isFinite(server.hits) && server.hits <= maxHits && server.healing === 0;
   return { outcome: won ? 'low_damage_win' : timedOut ? 'timeout' : server?.player_dead || health === 0 ? 'death' : server ? 'failed' : 'unscored',
     hits: server?.hits ?? null, healing: server?.healing ?? null, hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null, client_confirmed_kills: clientKills,
-    required_kills: wanted, health, armor: final?.inventory?.equipped?.body?.percent ?? null,
+    ...(herd && { herd }), required_kills: wanted, health, armor: final?.inventory?.equipped?.body?.percent ?? null,
     axe: final?.inventory?.equipped?.hands?.percent ?? null, elapsed: server?.elapsed ?? null };
 }
 
@@ -289,7 +291,7 @@ export class CombatTrial {
     await writeFile(join(this.manifest.storage_root, 'trial-manifest.json'), JSON.stringify(this.manifest, null, 2) + '\n', { mode: 0o600 });
     this.onProgress({ stage: 'baseline_restored', snapshot_id: latest.snapshot_id });
   }
-  async attempt(scenario, index, { timeoutMs = 180_000 } = {}) {
+  async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : 180_000 } = {}) {
     this.requireUninterrupted();
     if (!Object.hasOwn(scenarios, scenario)) throw new Error('Unknown combat scenario.');
     const before = await this.observe(); verifyLoadout(before.observation, this.manifest.baseline.player);
@@ -300,6 +302,7 @@ export class CombatTrial {
     const build = await buildIdentity();
     const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false;
     const originalSeq = Math.max(0, ...combatTrace(before.observation).map(row => row.seq));
+    const pair = isBeefaloPair(scenario) ? new ObservedBeefaloPair(originalSeq) : null;
     const houseDeaths = new Map();
     let houseFinishedAt;
     this.roundSession = before.session; this.roundOwnerIds = ownerIds;
@@ -318,6 +321,10 @@ export class CombatTrial {
         if (this.interruption) break;
         if (state.lifecycle === 'ghost' || state.observation.player?.health?.current <= 0) break;
         if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Usable client telemetry was lost during the scored trial.');
+        if (pair) {
+          if (state.observation.player?.movement_prediction !== false) throw Error('Lag Compensation changed during the pair trial.');
+          pair.observe(state.observation, combatTrace(state.observation));
+        }
         if (scenario === 'frankenpig_house') {
           for (const row of combatTrace(state.observation)) {
             if (row.seq > originalSeq && row.event === 'death_observed' && isFrankenPig(row) && row.target_id != null)
@@ -330,17 +337,41 @@ export class CombatTrial {
             actions.push(result.action); action = null;
             if (result.action.result?.action === 'HAMMER' && result.action.result.depleted) houseFinishedAt = Date.now();
             this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds, action: result.action }));
-            if (result.action.status !== 'succeeded') { failure = result.action.error ?? result.action.status; break; }
+            const pairKill = pair?.receive(result.action);
+            if (pair && result.action.result?.outcome === 'disengaged' && !pairKill) {
+              failure = 'Native encounter disengaged without a confirmed beefalo kill.';
+              break;
+            }
+            // The lone pursuer can be the second animal. Killing it legitimately
+            // ends the first ATTACK as disengaged from its still-living recipient.
+            if (result.action.status !== 'succeeded' && !(pairKill && result.action.result?.outcome === 'disengaged' && result.action.status === 'failed')) {
+              failure = result.action.error ?? result.action.status; break;
+            }
             // The observation preceding this terminal receipt may still describe
             // its owner. Read a new one before issuing any house follow-up.
-            if (scenario === 'frankenpig_house') { await sleep(100); continue; }
+            if (pair || scenario === 'frankenpig_house') { await sleep(100); continue; }
           }
         }
         const encounter = state.observation.local_control?.encounter;
         const phase = encounter?.phase ?? state.observation.active_command?.combat?.phase ?? 'idle';
         if (phase !== lastPhase) { this.onProgress({ stage: 'combat', round_id: roundId, phase, health: state.observation.player.health.current }); lastPhase = phase; }
         if (!action && !encounter?.active) {
-          if (scenario === 'frankenpig_house') {
+          if (pair) {
+            if (pair.dead.size === 2) break;
+            if (state.active_action || state.autonomy?.owner_id || state.observation.local_control?.owner_id) {
+              await sleep(100); continue;
+            }
+            const next = pair.next(state.observation);
+            if (next) {
+              this.requireUninterrupted();
+              try {
+                action = await this.call(next.name, next.args);
+                ownerIds.push(action.owner_id ?? action.id);
+              } catch (error) {
+                if (error.code !== 'native_control_busy') throw error;
+              }
+            } else if (!pair.ids.length && Date.now() - started > 10_000) throw Error('Both initial beefalo must become visible to Wilson.');
+          } else if (scenario === 'frankenpig_house') {
             if (houseFinishedAt && (houseDeaths.size || actions.some(a => a.result?.killed && a.result.confirmed_kills?.some(isFrankenPig)))) break;
             const control = state.observation.local_control;
             if (state.active_action || state.autonomy?.owner_id || control?.owner_id || control?.paused
@@ -410,8 +441,9 @@ export class CombatTrial {
       }
     }
     failure ??= this.interruption?.reason ?? null;
-    const observedDeaths = [...houseDeaths.values()];
-    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths });
+    const pairEvidence = pair?.evidence();
+    const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...houseDeaths.values()];
+    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence });
     if (failure && score.outcome === 'low_damage_win') score.outcome = 'failed';
     const result = { round_id: roundId, scenario, variant, started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
       ...score, outcome: this.interruption ? 'interrupted' : score.outcome, interruption: this.interruption,

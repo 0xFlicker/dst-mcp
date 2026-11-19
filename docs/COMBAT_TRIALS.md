@@ -5,7 +5,7 @@ and a log suit with Lag Compensation OFF. Controlled setup may grant that
 loadout and spawn the specified creatures. The fight itself uses ordinary
 client actions, damage, movement, and equipment wear. The next spider layer
 includes native attack chaining and post-impact movement cancellation where
-useful. Beefalo herd combat remains outside this layer.
+useful. The two-beefalo trials below exercise the later herd-splitting layer.
 
 For spider warriors, staying close can elicit the shorter melee lunge instead
 of the leap; an angled dodge can also leave the committed jump path. Both need
@@ -28,6 +28,8 @@ are separate observations; record the behavior actually exercised.
 | Two spiders and one warrior | Three consecutive wins, at most two received hits per fight |
 | Tallbird with its nest and egg | Five consecutive wins, at most one received hit per fight |
 | One beefalo | Five consecutive wins, at most one received hit per fight |
+| Two beefalo, daylight | Both initially pursue, Wilson splits them and kills both, at most two hits received |
+| Two beefalo, dusk into night | Same requirements, with shared pursuit at dusk and the first return strike at night |
 
 Vary approach bearings and distance. For tallbird and beefalo, first establish
 three clean bait-and-evade cycles, then run the kill series. Tallbird coverage
@@ -39,9 +41,28 @@ by itself a scored victory.
 Keep every attempt, including deaths, timeouts, manual interventions, setup
 failures, and interrupted runs. A changed controller starts a new acceptance
 series. Count consecutive results on the same build instead of selecting wins
-from different tuning iterations. Each fight has a 180-second budget beginning
-with controlled approach; a failed budget must not leave Wilson idle beside an
-active attacker.
+from different tuning iterations. The time budget from the controlled approach
+is 180 seconds for a single encounter and 300 seconds for a two-beefalo round,
+which includes finding the second animal.
+
+### Two-beefalo setup and scoring
+
+Use `npm run combat:trial -- run --storage <owned-trial-directory> --scenario beefalo_pair --attempts 3`.
+Use `beefalo_pair_dusk` to repeat across nightfall. The fixture places two
+ordinary beefalo in the same herd. In the dusk variant it sets the clock once,
+nine seconds before night, and supplies a campfire, a torch and materials for
+one replacement. Wilson uses his axe and log suit. The clock and both animals
+then run under normal game rules.
+
+The client tracks which animal is still targeting Wilson. When the other
+visibly drops pursuit, Wilson can turn back and bait the remaining beefalo.
+Its missed attack renews its six-second chase timer and lets its herdmate
+move farther away. Wilson can land the next axe hit once the animals are
+outside the 30-unit social aggro radius. An observed recovery opens an
+immediate counter. Otherwise he baits one attack and counters. After the first kill,
+the arena runner can follow Wilson’s own path back to the remaining animal.
+The server independently records pursuit, hit phases, damage and kill credit.
+An extra hit on the herd while both are still pursuing fails the round.
 
 Single-spider behavior has passed repeated zero-hit series. Skip routine live
 repeats while tuning other scenarios; repeat it after a major combat refactor.

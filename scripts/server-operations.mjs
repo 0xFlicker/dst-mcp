@@ -9,6 +9,8 @@ export const scenarios = Object.freeze({
   tallbird: ['tallbird'],
   tallbird_engaged: ['tallbird'],
   beefalo: ['beefalo'],
+  beefalo_pair: ['beefalo', 'beefalo'],
+  beefalo_pair_dusk: ['beefalo', 'beefalo'],
   frankenpig_house: ['pigman'],
 });
 
@@ -33,7 +35,7 @@ export function validateOperation(input, { trial = false } = {}) {
   if (q.op.startsWith('trial_') && !idPattern.test(q.run_id ?? '')) throw new Error('Trial run_id is required.');
   if (['trial_spawn', 'trial_score', 'trial_end'].includes(q.op) && !idPattern.test(q.round_id ?? '')) throw new Error('Trial round_id is required.');
   if (q.op === 'trial_spawn') {
-    if (!Object.hasOwn(scenarios, q.scenario)) throw new Error('Unknown combat scenario; beefalo groups are not supported.');
+    if (!Object.hasOwn(scenarios, q.scenario)) throw new Error('Unknown combat scenario.');
     if (!Number.isFinite(q.distance) || q.distance < 10 || q.distance > 24) throw new Error('Fixture distance must be within 10–24 units.');
     if (!Number.isFinite(q.bearing) || q.bearing < 0 || q.bearing >= 360) throw new Error('Fixture bearing must be within 0–359 degrees.');
     q.prefabs = scenarios[q.scenario];
@@ -157,21 +159,42 @@ finish(true, summary())
 local state, p = trial(), player()
 assert(not state.round, "Restore baseline before spawning another round")
 assert(TheWorld.state.phase == "day", "Combat fixture requires daylight")
+local pair = q.scenario == "beefalo_pair" or q.scenario == "beefalo_pair_dusk"
+local dusk = q.scenario == "beefalo_pair_dusk"
 local px, py, pz = p.Transform:GetWorldPosition()
 local angle = q.bearing * math.pi / 180
 local cx, cz = px + math.cos(angle) * q.distance, pz + math.sin(angle) * q.distance
-for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, q.scenario == "beefalo" and 70 or 35)) do
+for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, (pair or q.scenario == "beefalo") and 70 or 35)) do
   local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity:HasTag("monster") or entity:HasTag("hostile")
   if q.scenario == "frankenpig_house" and (entity.prefab == "pighouse" or entity.prefab == "pigman") then interfering = true end
   assert(entity == p or not interfering or entity:HasTag("isdead"), "Existing nearby creature would contaminate this isolated fixture")
 end
 local positions = {}
 for i, prefab in ipairs(q.prefabs) do
-  local offset = (#q.prefabs > 1) and (i - 2) * 2.5 or 0
-  local x, z = cx - math.sin(angle) * offset, cz + math.cos(angle) * offset
+  local offset = not pair and #q.prefabs > 1 and (i - 2) * 2.5 or 0
+  local back = pair and (i - 1) * 12 or 0
+  local x, z = cx + math.cos(angle) * back - math.sin(angle) * offset, cz + math.sin(angle) * back + math.cos(angle) * offset
   assert(TheWorld.Map:IsPassableAtPoint(x, 0, z), "Fixture position is not passable land")
   assert(TheWorld.Pathfinder:IsClear(px, 0, pz, x, 0, z, {ignorewalls = false, ignorecreep = true, allowocean = false}), "Fixture approach is obstructed")
   positions[i] = {x = x, z = z, prefab = prefab}
+end
+if dusk then
+  local clock = assert(TheWorld.net and TheWorld.net.components.clock, "Native master clock unavailable")
+  local firex, firez = px - math.sin(angle) * 4, pz + math.cos(angle) * 4
+  assert(TheWorld.Map:IsPassableAtPoint(firex, 0, firez), "Campfire requires passable land")
+  local fire = assert(SpawnPrefab("campfire"), "Could not create natural campfire")
+  fire.Transform:SetPosition(firex, 0, firez)
+  fire.components.fueled:SetPercent(1)
+  assert(fire.components.burnable:IsBurning(), "Fixture campfire did not light")
+  for _, prefab in ipairs({"torch", "twigs", "cutgrass"}) do
+    local item = assert(SpawnPrefab(prefab), "Could not create night supplies")
+    if prefab ~= "torch" then item.components.stackable:SetStackSize(2) end
+    p.components.inventory:GiveItem(item)
+  end
+  TheWorld:PushEvent("ms_setphase", "dusk")
+  local remaining = clock:GetTimeUntilPhase("night")
+  assert(remaining >= 9, "World does not have the required dusk phase")
+  clock:LongUpdate(remaining - 9)
 end
 local round = {id = q.round_id, scenario = q.scenario, hits = 0, damage = 0, healing = 0, kills = 0, player_kills = 0, entities = {}, started = GetTime(), player_dead = false}
 state.round = round
@@ -200,6 +223,7 @@ local function trackloot(source, counts)
     counts[loot.prefab] = (counts[loot.prefab] or 0) + (loot.components.stackable and loot.components.stackable:StackSize() or 1)
   end)
 end
+local pair_mobs = {}
 for i, position in ipairs(positions) do
   local nest
   if position.prefab == "tallbird" then
@@ -211,6 +235,7 @@ for i, position in ipairs(positions) do
   local mob = SpawnPrefab(position.prefab)
   assert(mob, "Could not create trial creature")
   mob.Transform:SetPosition(position.x, 0, position.z)
+  if pair then pair_mobs[i] = mob end
   if q.scenario == "frankenpig_house" then
     local house = SpawnPrefab("pighouse")
     assert(house and house.components.spawner and mob.MakeFrankenPig, "Native event house or resident unavailable")
@@ -253,6 +278,69 @@ for i, position in ipairs(positions) do
   end)
   if q.scenario == "tallbird_engaged" then mob.components.combat:SetTarget(p) end
 end
+if pair then
+  local a, b = pair_mobs[1], pair_mobs[2]
+  a.components.herdmember:CreateHerd()
+  local herd = a.components.herdmember:GetHerd()
+  assert(herd and b.components.herdmember:GetHerd() == herd, "Beefalo did not join the same native herd")
+  local proof = {same_herd = true, both_chased = false, split_seen = false, dusk_seen = false, night_seen = false,
+    hits_after_split = 0, group_hits = 0, group_hits_after_split = 0}
+  round.herd = proof
+  local function chase()
+    if round.ended or not a:IsValid() or not b:IsValid() or a.components.health:IsDead() or b.components.health:IsDead() then return 0 end
+    local first, second = a.components.combat.target == p, b.components.combat.target == p
+    if first and second then return 2 end
+    if first or second then return 1, first and a or b end
+    return 0
+  end
+  local function sample()
+    local count, pursuer = chase()
+    local phase = TheWorld.state.phase
+    if count > 0 then
+      if phase == "dusk" then proof.dusk_seen = true elseif phase == "night" then proof.night_seen = true end
+    end
+    if count == 2 and not proof.both_chased then
+      proof.both_chased, proof.first_both_phase = true, phase
+      event("herd_chase", {phase = phase})
+    elseif count == 1 and proof.both_chased and not proof.split_seen then
+      proof.split_seen, proof.first_split_elapsed = true, GetTime() - round.started
+      event("herd_split", {pursuer = tostring(pursuer.GUID), phase = phase})
+    end
+    return count, pursuer
+  end
+  local pending
+  round.onattackother = function(_, data)
+    if data.target ~= a and data.target ~= b then return end
+    local count, pursuer = sample()
+    local other = data.target == a and b or a
+    pending = {at = GetTime(), target = data.target, paired = count == 2, split = proof.split_seen,
+      solo = count == 1 and pursuer == data.target, phase = TheWorld.state.phase,
+      partner_distance = count == 1 and math.sqrt(data.target:GetDistanceSqToInst(other)) or nil}
+  end
+  p:ListenForEvent("onattackother", round.onattackother)
+  for _, mob in ipairs(pair_mobs) do
+    mob:ListenForEvent("newcombattarget", sample)
+    mob:ListenForEvent("droppedtarget", sample)
+    mob:ListenForEvent("attacked", function(target, data)
+      if round.ended or data.attacker ~= p or not pending or pending.target ~= target
+        or GetTime() - pending.at > FRAMES or (data.damageresolved or 0) <= 0 then return end
+      if pending.paired then
+        proof.group_hits = proof.group_hits + 1
+        if pending.split then proof.group_hits_after_split = proof.group_hits_after_split + 1 end
+      elseif pending.split and pending.solo then
+        proof.hits_after_split = proof.hits_after_split + 1
+        if not proof.first_split_hit_phase then
+          proof.first_split_hit_phase, proof.first_split_hit_target = pending.phase, tostring(target.GUID)
+          proof.first_split_hit_elapsed = GetTime() - round.started
+          proof.first_split_hit_partner_distance = pending.partner_distance
+          event("herd_split_hit", {target_id = proof.first_split_hit_target, phase = pending.phase})
+        end
+      end
+      pending = nil
+    end)
+  end
+  round.herd_monitor = p:DoPeriodicTask(0.25, sample)
+end
 event("fixture_ready", {scenario = q.scenario, targets = round.entities})
 finish(true, {round_id = round.id, targets = round.entities, x = cx, z = cz})
 `,
@@ -261,14 +349,16 @@ local state = trial()
 local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
 finish(true, {round_id = round.id, scenario = round.scenario, hits = round.hits, damage = round.damage, healing = round.healing,
- kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, player_dead = round.player_dead, elapsed = GetTime() - round.started})
+ kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, player_dead = round.player_dead, elapsed = GetTime() - round.started})
 `,
   trial_end: `
 local state = trial()
 local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
 round.ended = true
+if round.herd_monitor then round.herd_monitor:Cancel() end
 if #AllPlayers == 1 then
+  if round.onattackother then AllPlayers[1]:RemoveEventCallback("onattackother", round.onattackother) end
   AllPlayers[1]:RemoveEventCallback("attacked", round.onhit)
   AllPlayers[1]:RemoveEventCallback("death", round.ondeath)
   AllPlayers[1]:RemoveEventCallback("healthdelta", round.onhealth)

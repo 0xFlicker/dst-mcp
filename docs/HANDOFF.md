@@ -4,6 +4,34 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Mac two-beefalo arena, November 18, 2026
+
+The autumn shopping and batch-crafting layer is committed at `3c6f26c`.
+The herd trials use the separate prepared combat world, Wilson with an axe
+and log suit, and Lag Compensation OFF. The ordinary day-nine survivor
+remains saved. [Arena procedure](COMBAT_TRIALS.md) · [Mac attempt receipts](../validation.herd.mac.json)
+
+The first daylight pair died with Wilson at full health. The first night pull
+exposed a mistaken retreat while a tossed torch was landing. After fixing
+that, Wilson killed both but took four hits backing into the edge of the
+torchlight. Choosing a lit path before the windup produced a zero-hit dusk
+win. At a different approach bearing the second animal broke pursuit about
+a second before the first. Wilson kept retreating and both went home.
+The native chase timer makes that first opportunity to turn important.
+
+On `0.7.4` Wilson turned back at a 7.03-unit gap and baited a swing, but
+the animals rejoined before he landed a safe counterhit. The `0.7.5` client
+paces the front animal as its attack comes ready while the two are still
+chasing. If the rear animal disappears, Wilson checks its last visible
+position. A stationary former pursuer requires sustained movement evidence
+and extra separation before Wilson can strike. The independent evaluation
+still requires both kills and zero hits against a pursuing pair.
+
+All 397 checks passed on `0.7.5`, including the native Lua integration.
+The Mac locked before its live trial started. Resume at the 16-unit,
+90-degree dusk approach that previously lost both animals. The prepared
+arena checkpoint has been restored and hash-verified.
+
 ## Mac autumn shopping-list run, November 18, 2026
 
 The previous passing survival layer is committed at `d9bf36c`. [Day-eight plan and MCP orders](DAY8-SURVIVAL-PLAN.md) · [Fresh-world evidence](../validation.cave-prep.mac.json)

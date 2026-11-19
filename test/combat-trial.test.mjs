@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildIdentity, CombatTrial, detectTrialInterruption, houseTrialCommand, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyRuntimeBuild } from '../scripts/combat-trial.mjs';
 import { computeRuntimeBuild } from '../src/runtime-build.mjs';
+import { ObservedBeefaloPair } from '../scripts/beefalo-pair.mjs';
 import { projectRoot } from '../scripts/paths.mjs';
 
 function observed() {
@@ -176,6 +177,162 @@ async function mockTrial(root, server) {
   trial.observe = async () => state;
   return { trial, state };
 }
+
+function herdTrace(phase = 'day') {
+  return [
+    {seq:1, at:1, event:'herd_disengage', target_id:'A', second_id:'B', world_phase:phase === 'night' ? 'dusk' : phase},
+    {seq:1.2, at:2, event:'herd_bait', target_id:'B', separated_id:'A', world_phase:phase, distance:6, herd_distance:9},
+    {seq:2, at:9, event:'herd_split', target_id:'B', separated_id:'A', evidence:'observed_deaggro_and_separation', world_phase:phase},
+    {seq:3, at:10, event:'attack_commit', target_id:'B'},
+    {seq:4, at:11, event:'herd_return', target_id:'B', trigger:'bait', world_phase:phase},
+    {seq:5, at:11.5, event:'swing_observed', target_id:'B'}
+  ];
+}
+function scoredHerd(phase = 'day') {
+  return {kills:2, player_kills:2, hits:1, healing:0, player_dead:false,
+    herd:{same_herd:true, both_chased:true, split_seen:true, hits_after_split:8, group_hits:0, group_hits_after_split:0,
+      first_both_phase: phase === 'night' ? 'dusk' : phase, first_split_hit_phase:phase,
+      first_split_hit_target:'server-id', dusk_seen:phase === 'night', night_seen:phase === 'night'}};
+}
+const beef = (target_id, distance) => ({target_id, prefab:'beefalo', x:distance, z:0, attackable:true, distance});
+
+test('pair requires one bait or timely recovery, a witnessed swing and authoritative lone-pursuer damage in the requested phase', () => {
+  const pair = {client_ids:['A','B'], client_deaths:['A','B'], events:herdTrace('night')};
+  const server = scoredHerd('night');
+  const inputs = {scenario:'beefalo_pair_dusk', final:observed(), actionResults:[], timedOut:false, server, pair,
+    observedDeaths:pair.client_deaths.map(target_id => ({target_id, prefab:'beefalo'}))};
+  assert.equal(scoreAttempt(inputs).outcome, 'low_damage_win');
+  const bait = pair.events[1];
+  const earlyChase = [pair.events[0],bait,{seq:1.5,at:3,event:'attack_commit',target_id:'B'}];
+  const turned = scoreAttempt({...inputs, pair:{...pair, events:[...earlyChase,...pair.events.slice(2)]}});
+  assert.equal(turned.outcome, 'low_damage_win');
+  assert.deepEqual(turned.herd.bait, bait);
+  assert.equal(turned.herd.bait_to_split_s, 7);
+  assert.equal(turned.herd.attacks_before_turn, 1);
+  const lost = scoreAttempt({...inputs, pair:{...pair, events:earlyChase}});
+  assert.equal(lost.outcome, 'failed');
+  assert.deepEqual(lost.herd.bait, bait);
+  assert.equal(lost.herd.bait_to_split_s, null);
+  const rejoined = scoreAttempt({...inputs, pair:{...pair, events:[...earlyChase,{...pair.events[0],seq:2,at:8}]}});
+  assert.equal(rejoined.outcome, 'failed');
+  assert.deepEqual(rejoined.herd.first_bait, bait);
+  assert.equal(rejoined.herd.bait, null);
+  for (const herd of [{first_both_phase:'night'}, {night_seen:false}, {first_split_hit_phase:'dusk'}, {same_herd:false},
+    {both_chased:false}, {group_hits:1}, {hits_after_split:0}, {split_seen:false}])
+    assert.equal(scoreAttempt({...inputs, server:{...server, herd:{...server.herd, ...herd}}}).outcome, 'failed');
+  for (const events of [pair.events.slice(0,-1), pair.events.map(r => r.event === 'herd_return' ? {...r, target_id:'A'} : r),
+    pair.events.map(r => r.event === 'herd_split' ? {...r,evidence:'other_opponents_dead'} : r),
+    pair.events.filter(r => r.event !== 'herd_bait'),
+    [...pair.events.slice(0,4), {...pair.events[3],seq:3.5}, ...pair.events.slice(4)]])
+    assert.equal(scoreAttempt({...inputs, pair:{...pair, events}}).outcome, 'failed');
+  assert.equal(scoreAttempt({...inputs, server:{...server, player_kills:1}}).outcome, 'failed');
+  assert.equal(scoreAttempt({...inputs, pair:{...pair, client_deaths:['A','unrelated']}}).outcome, 'failed');
+});
+
+test('an observed stationary partner requires an independently damaging lone-target hit beyond the social alert radius', () => {
+  const server = scoredHerd();
+  const pair = {client_ids:['A','B'], client_deaths:['A','B'], events:herdTrace().map(row => row.event === 'herd_split'
+    ? {...row,evidence:'observed_stationary_nonpursuit_and_separation'} : row)};
+  const input = {scenario:'beefalo_pair', final:observed(), actionResults:[], observedDeaths:pair.client_deaths.map(
+    target_id => ({target_id,prefab:'beefalo'})), pair, timedOut:false};
+  const score = override => scoreAttempt({...input, server:{...server, herd:{...server.herd, first_split_hit_partner_distance:31, ...override}}}).outcome;
+  assert.equal(score({}), 'low_damage_win');
+  for (const override of [{first_split_hit_partner_distance:30}, {first_split_hit_partner_distance:null},
+    {first_split_hit_target:null}, {hits_after_split:0}, {group_hits:1}]) assert.equal(score(override), 'failed');
+});
+
+test('second beefalo is reacquired by its client identity along witnessed ground with light for the return', () => {
+  const pair = new ObservedBeefaloPair(10);
+  const o = observed();
+  Object.assign(o.player, {x:0,z:0});
+  o.mobs = [beef('A',4)];
+  pair.observe(o, []);
+  assert.equal(pair.next(o), null);
+  o.mobs.push(beef('B',8));
+  pair.observe(o, [{seq:9, event:'death_observed', prefab:'beefalo', target_id:'A'}]);
+  assert.deepEqual(pair.next(o).args, {target_id:'A'});
+  o.mobs = [];
+  for (const x of [9,18]) { o.player.x=x; pair.observe(o, []); }
+  assert.ok(pair.receive({result:{confirmed_kills:[{target_id:'B',prefab:'beefalo'}]}}));
+  o.mobs = [beef('unrelated',1)];
+  o.world = {phase:'night'}; o.inventory.items=[{prefab:'torch',item_id:'t',percent:1}];
+  assert.deepEqual(pair.next(o), {name:'dst_equip',args:{item_id:'t'}});
+  o.inventory.equipped.hands = {prefab:'torch'};
+  assert.deepEqual(pair.next(o), {name:'dst_move_to',args:{x:9,z:0}});
+  o.mobs.push(beef('A',4)); o.lights=[{x:6,z:0,radius:20}];
+  o.inventory.items = [{prefab:'axe',item_id:'axe'}];
+  assert.deepEqual(pair.next(o), {name:'dst_equip',args:{item_id:'axe'}});
+  o.inventory.equipped.hands = {prefab:'axe'};
+  assert.deepEqual(pair.next(o), {name:'dst_attack',args:{target_id:'A'}});
+});
+
+test('night return recovers the work torch, crosses the dark gap carrying it, and re-equips the axe under the campfire', () => {
+  const pair = new ObservedBeefaloPair(0), o = observed();
+  Object.assign(o.player, {x:0,z:0,skills:['wilson_torch_7']}); o.world = {phase:'night'};
+  o.mobs = [beef('A',2),beef('B',11)]; pair.observe(o,[]);
+  pair.receive({result:{confirmed_kills:[{target_id:'A',prefab:'beefalo'}]}});
+  o.lights = [{prefab:'torch',x:1,z:0,radius:3},{prefab:'campfire',x:11,z:0,radius:4}];
+  o.targets = [{target_id:'ground',prefab:'torch',action:'PICKUP',x:1,z:0,distance:1,approach:{reachable:true}}];
+  o.recipes = {torch:{can_build:true}};
+  assert.deepEqual(pair.next(o), {name:'dst_harvest',args:{target_id:'ground'}});
+  o.targets = []; o.lights.shift();
+  o.inventory.items = [{item_id:'recovered',prefab:'torch',percent:0.45}];
+  assert.deepEqual(pair.next(o), {name:'dst_equip',args:{item_id:'recovered'}});
+  o.inventory.equipped.hands = {prefab:'torch'}; o.inventory.items = [{item_id:'axe',prefab:'axe'}];
+  assert.deepEqual(pair.next(o), {name:'dst_move_to',args:{x:8,z:0}});
+  o.player.x=8; o.mobs[1].distance=3;
+  assert.deepEqual(pair.next(o), {name:'dst_equip',args:{item_id:'axe'}});
+  o.inventory.equipped.hands = {prefab:'axe'};
+  assert.deepEqual(pair.next(o), {name:'dst_attack',args:{target_id:'B'}});
+  o.lights = []; o.inventory.items = [];
+  assert.deepEqual(pair.next(o), {name:'dst_craft',args:{recipe:'torch'}});
+  o.inventory.equipped.hands = {prefab:'torch'}; o.recipes.torch.can_build = false;
+  assert.throws(() => pair.next(o), /outside usable combat light/);
+});
+
+test('a targeted action may kill the other pursuer and disengage, then a second action finishes both original beefalo', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-beefalo-pair-'));
+  try {
+    const server = new EventEmitter();
+    server.request = async ({op}) => op === 'trial_score' ? scoredHerd() : {};
+    const {trial, state} = await mockTrial(root, server);
+    const o = state.observation;
+    o.mobs = [beef('A',4),beef('B',9)];
+    const dispatched = [];
+    trial.client.callTool = async ({name, arguments: args}) => {
+      if (name === 'dst_attack') {
+        dispatched.push(args.target_id);
+        return {structuredContent:{id:'attack-' + dispatched.length}};
+      }
+      assert.equal(name, 'dst_action_status');
+      const first = args.id === 'attack-1';
+      o.local_control.trace = herdTrace();
+      return {structuredContent:{action:{id:args.id,status:first ? 'failed' : 'succeeded',
+        result:{killed:!first, outcome:first ? 'disengaged' : 'killed',
+          confirmed_kills:[{target_id:first ? 'B' : 'A',prefab:'beefalo'}]}}}};
+    };
+    const result = await trial.attempt('beefalo_pair', 0, {timeoutMs:5000});
+    assert.deepEqual(dispatched, ['A','A']);
+    assert.equal(result.outcome, 'low_damage_win');
+    assert.equal(result.client_confirmed_kills, 2);
+    assert.equal(result.herd.turn.target_id, 'B');
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+test('a disengagement with no kill records the real failure immediately', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-pair-disengaged-'));
+  try {
+    const server = new EventEmitter();
+    server.request = async ({op}) => op === 'trial_score' ? {...scoredHerd(),kills:0,player_kills:0} : {};
+    const {trial, state} = await mockTrial(root, server);
+    state.observation.mobs = [beef('A',4),beef('B',9)];
+    trial.client.callTool = async ({name}) => name === 'dst_attack' ? {structuredContent:{id:'first'}} :
+      {structuredContent:{action:{id:'first',status:'succeeded',result:{outcome:'disengaged',confirmed_kills:[]}}}};
+    const result = await trial.attempt('beefalo_pair', 0, {timeoutMs:2000});
+    assert.equal(result.outcome, 'failed');
+    assert.match(result.failure, /disengaged without a confirmed beefalo kill/);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
 
 test('released house resident can take defensive ownership between observe and equip', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dst-house-handoff-'));

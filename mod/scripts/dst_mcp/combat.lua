@@ -176,7 +176,8 @@ DST_MCP_Combat = function(api)
                 phase = e.phase, frankenpig = e.frankenpig, attempts = e.attempts, observed_swings = e.observed_swings,
                 dodges = e.dodges, dodge_resumes = e.dodge_resumes, opponents = opponents,
                 distance = e.distance, animation = e.animation, frame = e.frame, started_at = e.started_at,
-                health_before = e.health_before, health = e.health, disengaging = e.disengaging == true,
+                health_before = e.health_before, health = e.health,
+                disengaging = e.disengaging == true or e.herd_retreat == true or e.beefalo_light_escape == true, herd = e.herd_stats,
                 last_error = e.last_error, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
                 anchor_x=e.anchor_x, anchor_z=e.anchor_z, anchor_source=e.anchor_source, trace = self.trace}
             encounter.registered_axe_uses=e.registered_axe_uses or 0
@@ -265,6 +266,55 @@ DST_MCP_Combat = function(api)
             nest_after=e.anchor_x and distance(best.x,best.z,e.anchor_x,e.anchor_z) or nil})
         move(e,best.x,best.z,true)
     end
+    local function light_margin(lights,x,z)
+        local margin=0
+        for _,source in ipairs(lights) do
+            local range=distance(x,z,source.x,source.z)
+            if range>=source.min_radius then margin=math.max(margin,source.radius-range) end
+        end
+        return margin
+    end
+    local function lit_beefalo_bait(e,mobs,target,px,pz,lights)
+        local t=api.now()
+        if e.bait_x and e.bait_mob_x and distance(px,pz,e.bait_x,e.bait_z)>0.6
+            and distance(target.x,target.z,e.bait_mob_x,e.bait_mob_z)<1
+            and api.ground(px,pz,e.bait_x,e.bait_z,lights) and api.clearance(mobs,px,pz,e.bait_x,e.bait_z) then
+            if distance(px,pz,e.bait_progress_x,e.bait_progress_z)>0.25 then
+                e.bait_progress_x,e.bait_progress_z,e.bait_progress_at=px,pz,t
+            end
+            if t-e.bait_progress_at<1 then
+                if not G.ThePlayer:HasTag("moving") then move(e,e.bait_x,e.bait_z,true) end
+                return
+            end
+        end
+        e.bait_x,e.bait_z=nil,nil
+        local range=math.max(0.01,e.distance)
+        local dx,dz=(px-target.x)/range,(pz-target.z)/range
+        local wanted=profiles.beefalo.bait_range+0.2
+        local best
+        -- Search on Wilson's side of the animal. Even a tangent increases
+        -- their separation, and can turn the fight back into the torchlight.
+        for _,turn in ipairs({0,1,-1,2,-2,3,-3,4,-4}) do
+            local a=turn*math.pi/8
+            local c,s=math.cos(a),math.sin(a)
+            local travel=math.max(1.2,-range*c+math.sqrt(math.max(0,wanted*wanted-range*range*s*s)))
+            for _,step in ipairs({travel,travel*0.65}) do
+                local x,z=px+(dx*c-dz*s)*step,pz+(dz*c+dx*s)*step
+                local gap=distance(x,z,target.x,target.z)
+                if gap>range+0.2 and api.ground(px,pz,x,z,lights) and api.clearance(mobs,px,pz,x,z) then
+                    local margin=light_margin(lights,x,z)
+                    local score=math.min(wanted,gap)*6+math.min(3,margin)*1.5-step
+                    if not best or score>best.score then best={x=x,z=z,score=score,turn=turn,gap=gap,margin=margin} end
+                end
+            end
+        end
+        if best and move(e,best.x,best.z,false) then
+            e.bait_x,e.bait_z,e.bait_mob_x,e.bait_mob_z=best.x,best.z,target.x,target.z
+            e.bait_progress_x,e.bait_progress_z,e.bait_progress_at=px,pz,t
+            event("lit_bait_route",{x=best.x,z=best.z,rotation_degrees=math.abs(best.turn)*22.5,
+                ending_gap=best.gap,light_margin=best.margin})
+        end
+    end
     local function close_pig_shoulder(e,target,px,pz)
         -- In the Mac house trial, every hit followed a stationary bait
         -- around 2.3 units. Use the end of the combo to enter a close
@@ -326,6 +376,8 @@ DST_MCP_Combat = function(api)
         local close_warrior=e.prefab=="spider_warrior" and target.animation~="warrior_atk"
         local retreat = not escape and (e.prefab=="tallbird" or e.prefab=="beefalo" or close_warrior)
             and math.max(0.6,4-length) or profile.dodge
+        local lit_beef=not escape and target.prefab=="beefalo" and #lights>0
+        if lit_beef then retreat=math.max(1.5,4.65-length) end
         for _, radius in ipairs(best and {} or {escape and 8 or retreat, escape and 12 or retreat + 2}) do
             for i = 0, 15 do
                 local angle = (i + (e.route_rotation or 0)) * math.pi / 8
@@ -334,6 +386,13 @@ DST_MCP_Combat = function(api)
                 if api.ground(px,pz,x,z,lights,escape) then
                     local safe,gap,ending = api.clearance(mobs,px,pz,x,z)
                     local lunge_gap,strike_gap,lateral=nil,nil,true
+                    local beef_impact
+                    if lit_beef and target.attacking and target.commit_at then
+                        local remaining=target.commit_at+profile.strike-t
+                        local travel=math.min(math.max(0,radius-0.35),6*math.max(0,remaining-0.15))
+                        beef_impact=distance(px+(x-px)*travel/radius,pz+(z-pz)*travel/radius,target.x,target.z)
+                        safe=safe and beef_impact>=4.2
+                    end
                     for _,opponent in pairs(e.opponents) do
                         if opponent.prefab=="tallbird" and opponent.attacking and opponent.commit_at and not opponent.dead then
                             -- A safe endpoint reached after the strike is too
@@ -370,10 +429,19 @@ DST_MCP_Combat = function(api)
                         and math.max(0,distance(x,z,e.anchor_x,e.anchor_z)-distance(px,pz,e.anchor_x,e.anchor_z))*4 or 0
                     local rotation=math.acos(math.max(-1,math.min(1,math.cos(angle))))
                     local preferred=escape or e.prefab~="tallbird" or rotation<=(length<3 and 0.001 or math.pi/4+0.001)
-                    local candidate = {x=x,z=z,lunge_gap=lunge_gap,strike_gap=strike_gap,rotation=rotation*180/math.pi,
+                    local light_cost=0
+                    if lit_beef then
+                        -- Leave room for native movement to settle before the
+                        -- light fringe. Clear the current strike first.
+                        local margin=light_margin(lights,x,z)
+                        light_cost=math.max(0,2-margin)*2
+                        safe=safe and ending>=math.min(profile.safe_range,length+radius)
+                    end
+                    local candidate = {x=x,z=z,lunge_gap=lunge_gap,strike_gap=strike_gap,beef_impact=beef_impact,rotation=rotation*180/math.pi,
                         score=math.min(8,gap)*4+math.min(escape and 20 or 4,ending)-radius*0.4
                             +(lunge_gap and math.min(8,lunge_gap)*8 or 0)
-                            +(strike_gap and math.min(8,strike_gap)*8 or 0)-anchor_cost}
+                            +(strike_gap and math.min(8,strike_gap)*8 or 0)
+                            +(beef_impact and math.min(4.5,beef_impact)*32 or 0)-anchor_cost-light_cost}
                     if safe and (not lunge_gap or lunge_gap>=3.8 and lateral) then
                         if preferred and (not best or candidate.score>best.score) then best=candidate end
                         if not preferred and (not alternate or candidate.score>alternate.score) then alternate=candidate end
@@ -405,8 +473,222 @@ DST_MCP_Combat = function(api)
             heading_x=target.lunge_dx,heading_z=target.lunge_dz,frame=target.frame}) end
         if best.lunge_gap then event("lunge_route",{x=best.x,z=best.z,predicted_gap=best.lunge_gap}) end
         if best.strike_gap then event("strike_route",{x=best.x,z=best.z,predicted_gap=best.strike_gap}) end
+        if best.beef_impact then event("strike_route",{x=best.x,z=best.z,predicted_gap=best.beef_impact}) end
         phase(e,escape and "disengage" or "evade","observed attack commitment")
         move(e,best.x,best.z,true)
+    end
+    -- A secondary disappears from the visible replica list in darkness or behind
+    -- cover. Only its observed loss of target and actual separation give a split.
+    local function sharing_radius()
+        local state=G.TheWorld and G.TheWorld.state
+        return state and state.season=="spring" and 30*G.TUNING.SPRING_COMBAT_MOD or 30
+    end
+    local function isolated_pursuer(e,t)
+        local sole, separated, sharing_gap = nil,nil,math.huge
+        local physical,needs_sighting=false,false
+        for _, record in pairs(e.opponents) do
+            if not record.dead and record.visible and (record.targeting and not record.herd_stationary or record.attacking) then
+                if sole or record.prefab ~= "beefalo" then return nil end
+                sole = record
+            end
+        end
+        if not sole then return nil end
+        for _, record in pairs(e.opponents) do
+            if record ~= sole and not record.dead then
+                if record.prefab ~= "beefalo" or record.attacking then return nil end
+                if record.targeting==false and (record.visible or record.herd_clear_sighting) then
+                    record.herd_clear_sighting=true
+                elseif record.herd_stationary then
+                    -- A positively targeted replica still in view forbids a
+                    -- counter. Recheck it from the edge of the observed area.
+                    physical=true
+                    needs_sighting=needs_sighting or record.visible or t-record.still_since<7
+                else return nil end
+                -- A strike shares aggro with nearby beefalo within 30 units of
+                -- the animal hit. Clear that radius before the next punish.
+                local gap=distance(sole.x,sole.z,record.x,record.z)
+                if gap<sharing_gap then sharing_gap,separated=gap,record.id end
+            end
+        end
+        if physical and (not sole.followed_at or t-sole.followed_at>2) then return nil end
+        return sole, separated, sharing_gap, physical, needs_sighting
+    end
+    local function resume_beefalo(e, sole, t)
+        -- An actual strike can clear while equipping/tossing or during the
+        -- last escape leg. Use only the part of the observed window still open.
+        local profile=profiles.beefalo
+        local window=sole.strike_cleared_at and sole.commit_at and sole.commit_at+profile.period-0.15
+        local recovery=window and t+profile.swing_budget < window
+        e.swing_at,e.swing_seen,e.opening_wait,e.swing_opening=nil,nil,nil,nil
+        e.bait_x,e.bait_z,e.bait_check_at=nil,nil,nil
+        e.dodge_x,e.dodge_z,e.move_retry,e.retry_at=nil,nil,0,0
+        e.saw_commit,e.cycle_swings=sole.attacking==true,0
+        e.punish_until=recovery and window or nil
+        if e.herd_return_trigger then e.herd_return_trigger=recovery and "observed_recovery" or "bait" end
+        api.stop()
+        phase(e,e.opening and "approach" or recovery and "punish" or "bait","isolated beefalo ready for engagement")
+    end
+    -- Only Wilson's counter-hit shares aggro. A missed beefalo attack
+    -- renews pursuit while its former partner keeps walking away.
+    local function observe_beefalo_motion(r,px,pz,t)
+        if not r.still_x or distance(r.x,r.z,r.still_x,r.still_z)>0.45 or r.attack_animation then
+            if r.still_x and r.targeting and distance(px,pz,r.still_x,r.still_z)-distance(px,pz,r.x,r.z)>0.25 then
+                r.followed_at=t
+            end
+            r.still_x,r.still_z,r.still_since=r.x,r.z,t
+            r.still_gap=distance(px,pz,r.x,r.z)
+            r.herd_stationary=nil
+        elseif r.targeting and t-r.still_since>=1.6
+            and distance(px,pz,r.x,r.z)>=math.max(16,r.still_gap+6) then
+            r.herd_stationary=true
+        end
+    end
+    local function pace_herd(e,px,pz,t)
+        local lead,rear,lead_gap,rear_gap=nil,nil,math.huge,math.huge
+        for _,r in pairs(e.opponents) do
+            if r.prefab=="beefalo" and not r.dead and not r.herd_separated then
+                local gap=distance(px,pz,r.x,r.z)
+                if r.visible and (r.targeting or r.attacking) and gap<lead_gap then
+                    if lead then rear,rear_gap=lead,lead_gap end
+                    lead,lead_gap=r,gap
+                elseif gap<rear_gap then rear,rear_gap=r,gap end
+            end
+        end
+        if not lead or not rear or lead.attacking then return false end
+        local lost=not rear.visible
+        local clock=lead.commit_at or e.herd_stats.joined.at
+        local witness=lost and rear_gap>28 and t-rear.last_seen>0.6
+        if not witness and (t-clock<2.2 or rear_gap<4.8 or rear_gap-lead_gap<1.4) then return false end
+        if not e.herd_pacing then
+            api.stop(); e.dodge_x,e.dodge_z,e.move_retry=nil,nil,0
+            e.herd_pacing=true
+            phase(e,"herd_pace","keep the nearer beefalo in bait range while the rear follows")
+            event("herd_pace",{target_id=tostring(lead.id),rear_id=tostring(rear.id),
+                distance=lead_gap,rear_distance=rear_gap,searching=witness})
+        end
+        if t<(e.move_retry or 0) then return true end
+        local x,z
+        if witness and rear_gap>31 then
+            -- Walk back toward our last sighting instead of pulling the lead
+            -- beyond the sensor forever. Its next actual attack still preempts.
+            local step=math.min(4,rear_gap-28)
+            x,z=px+(rear.x-px)*step/rear_gap,pz+(rear.z-pz)*step/rear_gap
+        else
+            local remaining=math.max(0,clock+profiles.beefalo.period-t-0.35)
+            local wanted=2.9+math.min(1.2,remaining)*2.2
+            if lead_gap>wanted+0.25 or lead_gap<wanted-0.5 then
+                local ratio=(lead_gap-wanted)/math.max(0.01,lead_gap)
+                x,z=px+(lead.x-px)*ratio,pz+(lead.z-pz)*ratio
+            end
+        end
+        if x and api.ground(px,pz,x,z,api.lights(),true) then move(e,x,z,false)
+        elseif G.ThePlayer:HasTag("moving") then api.stop(); e.move_retry=t+0.15 end
+        return true
+    end
+    local function pull_single_beefalo(e,sole,px,pz,t)
+        local partner=e.opponents[e.herd_partner]
+        local period=profiles.beefalo.period
+        local fresh=sole.commit_at and sole.commit_at>=e.herd_clear_since
+        local gap=distance(px,pz,sole.x,sole.z)
+        local search=e.herd_needs_sighting and partner and distance(px,pz,partner.x,partner.z)>30
+        local pull=fresh and (sole.attacking or not search and t<sole.commit_at+period-1 and gap<5.2)
+        local intent=pull and "pull" or search and "look" or gap>3.1 and "bait" or "hold"
+        if e.herd_pull_intent~=intent then
+            e.herd_pull_intent,e.move_retry=intent,0
+            if intent=="hold" then api.stop() end
+        end
+        if intent=="hold" or t<(e.move_retry or 0) then return end
+        local x,z
+        if pull then
+            local dx,dz=px-sole.x,pz-sole.z
+            if not sole.attacking and partner then dx,dz=sole.x-partner.x,sole.z-partner.z end
+            local length=math.max(0.01,math.sqrt(dx*dx+dz*dz))
+            x,z=px+dx/length*4.5,pz+dz/length*4.5
+        elseif intent=="look" then
+            local length=distance(px,pz,partner.x,partner.z)
+            local toward=math.min(3,length-28)/length
+            x,z=px+(partner.x-px)*toward,pz+(partner.z-pz)*toward
+        else
+            local toward=(gap-2.8)/gap
+            x,z=px+(sole.x-px)*toward,pz+(sole.z-pz)*toward
+        end
+        if api.ground(px,pz,x,z,api.lights(),true) then move(e,x,z,false) end
+    end
+    local function herd_phase(e, px, pz, t, count)
+        if count > 1 and not e.herd_retreat then
+            local joined = {target_id=tostring(e.target_id), beefalo=count, world_phase=api.world_phase(), at=t}
+            local original=e.opponents[e.target_id]
+            for _, record in pairs(e.opponents) do
+                if record.prefab=="beefalo" and record.id~=e.target_id and not record.dead and not record.herd_separated then
+                    joined.second_id=tostring(record.id)
+                    joined.both_targeting=original.visible and original.targeting==true
+                        and record.visible and record.targeting==true or false
+                    break
+                end
+            end
+            e.herd_stats=e.herd_stats or {}
+            e.herd_stats.joined=joined
+            e.herd_retreat,e.herd_return_trigger=true,nil
+            event("herd_disengage",joined)
+        end
+        if not e.herd_retreat or e.disengaging or self.orphaned or self.release_requested or t>=e.deadline then return end
+        local sole, separated, sharing_gap, physical, needs_sighting=isolated_pursuer(e,t)
+        e.herd_needs_sighting=needs_sighting
+        if not sole then
+            if e.herd_sole then
+                api.stop()
+                e.herd_pull_intent,e.dodge_x,e.dodge_z,e.move_retry=nil,nil,nil,0
+                e.herd_sole,e.herd_clear_since=nil,nil
+                phase(e,"herd_search","check the previous pursuer before another escape leg")
+            end
+            local original=e.opponents[e.job and e.job.target_id or e.target_id]
+            local all_passive=original and original.visible and not original.dead
+            local nearest_partner=math.huge
+            for _,r in pairs(e.opponents) do
+                if not r.dead and (not r.visible or r.targeting~=false or r.attacking) then all_passive=false end
+                if not r.dead and r~=original and original then
+                    nearest_partner=math.min(nearest_partner,distance(r.x,r.z,original.x,original.z))
+                end
+            end
+            if all_passive then
+                if not e.herd_quiet_since then api.stop(); e.herd_quiet_since=t end
+                -- With both targets visibly lost, recover the original hunt
+                -- locally. A neutral re-opener honestly begins a new pull.
+                if t-e.herd_quiet_since>=1 and (nearest_partner>sharing_radius() or e.job and not e.herd_restarted) then
+                    e.herd_retreat,e.herd_quiet_since,e.herd_restarted=nil,nil,true
+                    e.target_id,e.prefab,e.opening=original.id,original.prefab,true
+                    for _,r in pairs(e.opponents) do if r~=original then r.herd_separated=true end end
+                    resume_beefalo(e,original,t)
+                    event("herd_reacquire",{target_id=tostring(original.id),already_isolated=nearest_partner>sharing_radius()})
+                elseif t-e.herd_quiet_since>3 then e.herd_quiet_done=true end
+            else e.herd_quiet_since=nil end
+            return
+        end
+        e.herd_quiet_since=nil
+        if e.herd_sole~=sole.id then
+            e.herd_sole,e.herd_partner,e.herd_clear_since=sole.id,separated,t
+            e.target_id,e.prefab=sole.id,sole.prefab
+            e.dodge_x,e.dodge_z,e.move_retry,e.herd_pull_intent=nil,nil,0,nil
+            api.stop()
+            e.herd_stats.bait={target_id=tostring(sole.id),separated_id=separated and tostring(separated),
+                distance=distance(px,pz,sole.x,sole.z),herd_distance=separated and sharing_gap,
+                evidence=physical and "observed_stationary_nonpursuit" or "observed_deaggro",world_phase=api.world_phase()}
+            event("herd_bait",e.herd_stats.bait)
+            phase(e,"herd_bait","one pursuer; bait now while the partner departs")
+        end
+        if needs_sighting or sharing_gap<=sharing_radius()+(physical and 3 or 0) then return end
+        for _,record in pairs(e.opponents) do
+            if record~=sole and record.prefab=="beefalo" then record.herd_separated=true end
+        end
+        -- Preserve the observed strike clock. An already recovering chaser may
+        -- be punished now; a ready chaser gets one bait, never a blind opener.
+        e.herd_retreat,e.herd_clear_since,e.herd_sole=nil,nil,nil
+        e.target_id,e.prefab=sole.id,sole.prefab
+        e.opening,e.herd_return_trigger=false,"bait"
+        e.herd_stats.split={target_id=tostring(sole.id),separated_id=separated and tostring(separated),
+            evidence=physical and "observed_stationary_nonpursuit_and_separation" or separated and "observed_deaggro_and_separation" or "other_opponents_dead",world_phase=api.world_phase(),at=t}
+        event("herd_split",e.herd_stats.split)
+        resume_beefalo(e,sole,t)
     end
     local function complete(e)
         local killed = e.opponents[e.job and e.job.target_id or e.target_id]
@@ -583,6 +865,7 @@ DST_MCP_Combat = function(api)
                         record.lunge_dx,record.lunge_dz=math.cos(angle),-math.sin(angle)
                     else record.lunge_dx,record.lunge_dz=nil,nil end
                     e.commit_serial=(e.commit_serial or 0)+1
+                    if e.herd_return_trigger and id==e.target_id then e.herd_return_trigger="bait" end
                     event("attack_commit",{target_id=tostring(id),animation=name,frame=frame,started_at=record.commit_at,
                         distance=distance(px,pz,record.x,record.z)})
                     if id==e.target_id and profile.period then e.opening=false end
@@ -595,7 +878,13 @@ DST_MCP_Combat = function(api)
                     event("strike_clear",{target_id=tostring(id),frame=frame,elapsed=t-record.commit_at,forward=forward})
                 end
                 record.animation,record.frame,record.attack_animation=name,frame,attack_animation
-                if not record.dead then
+                if record.prefab=="beefalo" then
+                    observe_beefalo_motion(record,px,pz,t)
+                    if (record.targeting and not record.herd_stationary) or attack_animation then
+                        record.herd_clear_sighting,record.herd_separated=nil,nil
+                    end
+                end
+                if not record.dead and not record.herd_separated then
                     visible_alive=visible_alive+1; mobs[#mobs+1]=mob
                     local range=distance(px,pz,record.x,record.z)
                     local attacking=attack_animation and (not profile.strike or not record.strike_cleared_at)
@@ -607,15 +896,15 @@ DST_MCP_Combat = function(api)
                     if not nearest or range < nearest_distance then nearest,nearest_distance=record,range end
                 end
             end
-            if not record.dead and distance(px,pz,record.x,record.z) < 35 then
+            if not record.dead and not record.herd_separated and distance(px,pz,record.x,record.z) < 35 then
                 unresolved=unresolved+1
                 if record.prefab=="beefalo" then beefalo_count=beefalo_count+1 end
             end
         end
         if e.avoidance then escape_avoidance(e, mobs); return end
-        if beefalo_count>1 then
-            if not e.herd_seen then event("herd_disengage",{beefalo=beefalo_count}) end
-            e.herd_seen,e.disengaging=true,true
+        if e.prefab=="beefalo" and (beefalo_count>1 or e.herd_retreat) then
+            herd_phase(e,px,pz,t,beefalo_count)
+            if e.herd_quiet_done then complete(e); return end
         end
         if unresolved==0 then
             if not e.clear_since then
@@ -637,7 +926,9 @@ DST_MCP_Combat = function(api)
                 end
                 target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0; e.opening_wait=nil
                 phase(e,"approach","next encounter participant")
-            else e.disengaging=true end
+            elseif not e.herd_retreat and not (e.prefab=="beefalo" and api.world_phase()=="night") then
+                e.disengaging=true
+            end
         end
         if not target then return end
         if visible_alive>1 and (e.prefab=="spider" or e.prefab=="spider_warrior") and nearest_spider
@@ -651,7 +942,7 @@ DST_MCP_Combat = function(api)
         e.frankenpig=target.frankenpig
         e.animation,e.frame,e.distance=target.animation,target.frame,distance(px,pz,target.x,target.z)
         local pressure=(e.prefab=="spider" or e.prefab=="spider_warrior") and api.axe_state()~=nil
-        local own_range=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5
+        local own_range=player.replica.combat:GetAttackRangeWithWeapon()+(target.visible and target.entity:GetPhysicsRadius(0) or 0)-0.5
         local pending_primary=e.swing_at and e.swing_target_id==target.id and not e.swing_queued and t-e.swing_at<0.6
         if pressure and target.prefab=="spider" and target.commit_at
             and e.phase~="evade" and e.phase~="disengage"
@@ -673,12 +964,47 @@ DST_MCP_Combat = function(api)
         if health < e.health then event("damage",{health_before=e.health,health=health,phase=e.phase,distance=e.distance}); e.hit_recovery=true end
         e.health=health
         if t>=e.deadline then e.disengaging=true end
+        local escaping=e.disengaging or e.herd_retreat
         local safety=api.safety()
+        if e.prefab=="beefalo" and api.world_phase()=="night" and (not safety or safety=="darkness") then
+            local ready,reason,light=api.herd_light_ready(escaping==true,target.visible and target.entity or nil)
+            if not ready then
+                if reason=="recenter" and light then
+                    if not e.beefalo_recenter then
+                        event("work_light_recenter",{target_id=tostring(target.id),light_id=light.target_id})
+                    end
+                    e.beefalo_recenter,e.beefalo_light_escape=true,true
+                    move(e,light.x,light.z,false)
+                    return
+                end
+                if reason~="no_work_light" then return end
+                e.beefalo_light_escape,escaping=true,true
+                e.last_error="Seeking usable combat light"
+                if not api.herd_light_ready(true,target.entity) then return end
+            elseif not escaping and e.beefalo_light_escape then
+                e.beefalo_light_escape,e.beefalo_recenter,e.last_error=nil,nil,nil
+                resume_beefalo(e,target,t)
+            end
+            if safety=="darkness" then safety=nil end
+        elseif e.beefalo_light_escape and not escaping and not safety then
+            e.beefalo_light_escape,e.beefalo_recenter,e.last_error=nil,nil,nil
+            resume_beefalo(e,target,t)
+        end
         if safety then
             if not e.safety then event("safety_disengage",{reason=safety}) end
-            e.safety,e.disengaging=safety,true
+            e.safety,e.disengaging,escaping=safety,true,true
         end
-        if target.frankenpig and incoming and e.route_commit_serial~=e.commit_serial and not e.disengaging then
+        if e.herd_retreat and not e.disengaging then
+            if e.herd_quiet_since then return end
+            if e.herd_sole and target.visible and not safety then
+                pull_single_beefalo(e,target,px,pz,t)
+                return
+            end
+            if not safety and pace_herd(e,px,pz,t) then return end
+            if e.herd_pacing then e.herd_pacing,e.dodge_x,e.dodge_z,e.move_retry=nil,nil,nil,0 end
+        end
+        if e.prefab=="beefalo" and not target.visible and not escaping then return end
+        if target.frankenpig and incoming and e.route_commit_serial~=e.commit_serial and not escaping then
             -- A new windup can interrupt hammering or our second swing. Send
             -- the ordinary WALKTO immediately, including during recovery.
             e.swing_at,e.swing_seen=nil,nil
@@ -686,7 +1012,7 @@ DST_MCP_Combat = function(api)
             return
         end
         if target.frankenpig and e.opening and target.targeting and not target.commit_at
-            and e.distance<=5 and not e.disengaging then
+            and e.distance<=5 and not escaping then
             -- A house resident that is already pursuing can lunge before
             -- Wilson has even put away the hammer. Enter the shoulder arc now.
             close_pig_shoulder(e,target,px,pz)
@@ -699,9 +1025,9 @@ DST_MCP_Combat = function(api)
                     or frame and e.swing_last_frame and frame<e.swing_last_frame
                 e.swing_last_animation,e.swing_last_frame=name,frame
                 if not restarted then
-                    if incoming or e.disengaging then
+                    if incoming or escaping then
                         clear_spider_swing(e,"Discard pending followup; prior axe use registered")
-                        dodge(e,mobs,target,e.disengaging==true)
+                        dodge(e,mobs,target,escaping==true)
                     end
                     return
                 end
@@ -714,11 +1040,11 @@ DST_MCP_Combat = function(api)
             end
             if pressure then
                 register_axe_use(e)
-                if incoming or e.disengaging then
+                if incoming or escaping then
                     api.release_attack()
                     if e.swing_registered then
                         clear_spider_swing(e,"Registered axe use before required dodge")
-                        dodge(e,mobs,target,e.disengaging==true)
+                        dodge(e,mobs,target,escaping==true)
                     end
                 elseif e.swing_registered then
                     local axe=api.axe_state()
@@ -746,9 +1072,11 @@ DST_MCP_Combat = function(api)
             dispatch(e,api.light)
             e.light_retry=t+0.5
         end
-        if e.disengaging then
+        if escaping then
             if e.phase~="disengage" or not e.dodge_x or distance(px,pz,e.dodge_x,e.dodge_z)<0.8 then
+                if t<(e.retry_at or 0) then return end
                 dodge(e,mobs,target,true)
+                if not e.dodge_x then return end
             end
         end
         if t < (e.retry_at or 0) then return end
@@ -759,7 +1087,7 @@ DST_MCP_Combat = function(api)
                 -- its acknowledgement while a visible enemy strike commits.
                 event("unobserved_attack_preempted",{target_id=tostring(e.target_id)})
                 e.swing_at=nil
-                if not e.disengaging then dodge(e,mobs,target,false) end
+                if not escaping then dodge(e,mobs,target,false) end
                 return
             end
             if not e.swing_seen and t-e.swing_at<1.2 then return end
@@ -770,12 +1098,12 @@ DST_MCP_Combat = function(api)
             e.swing_opening=nil
             if opening_finished then
                 e.opening=false
-                if not e.disengaging and target.commit_at==e.swing_commit_at then
+                if not escaping and target.commit_at==e.swing_commit_at then
                     e.opening_wait={commit_at=target.commit_at,started_at=t}
                     e.saw_commit=false
                     event("opening_wait",{reason="Wait for the opening counterattack"})
                 end
-                dodge(e,mobs,target,e.disengaging==true)
+                dodge(e,mobs,target,escaping==true)
                 return -- Large prey gets one opening hit, then a full dodge.
             elseif e.opening and e.swing_seen and e.swing_target_id==e.target_id then
                 e.opening=false; phase(e,"bait","opening swing finished")
@@ -793,19 +1121,19 @@ DST_MCP_Combat = function(api)
         end
         if e.phase=="evade" or e.phase=="disengage" then
             local profile=profile_for(target)
-            local strike_passed=not e.disengaging and not incoming and target.strike_cleared_at
+            local strike_passed=not escaping and not incoming and target.strike_cleared_at
                 and (target.frankenpig or profile.safe_range and e.distance>=profile.safe_range)
             if distance(px,pz,e.dodge_x,e.dodge_z)>0.8 and not strike_passed then
                 if distance(px,pz,e.progress_x,e.progress_z)>0.25 then e.progress_x,e.progress_z,e.progress_at=px,pz,t end
                 if t-e.progress_at>1.2 then
                     e.route_rotation=(e.route_rotation or 0)+1
-                    event("route_replan",{reason="no displacement"}); dodge(e,mobs,target,e.disengaging)
+                    event("route_replan",{reason="no displacement"}); dodge(e,mobs,target,escaping)
                 elseif not player:HasTag("moving") and t>=(e.move_retry or 0) then
                     if move(e,e.dodge_x,e.dodge_z,true) then e.dodge_resumes=e.dodge_resumes+1 end
                 end
                 return
             end
-            if e.disengaging then dodge(e,mobs,target,true); return end
+            if escaping then dodge(e,mobs,target,true); return end
             if incoming then return end
             if pressure and target.attacking then return end
             if e.opening_wait then
@@ -826,7 +1154,7 @@ DST_MCP_Combat = function(api)
                 if visible_alive>1 then
                     for _,opponent in pairs(e.opponents) do
                         local other_profile=profiles[opponent.prefab]
-                        if not opponent.dead and opponent.commit_at and other_profile and other_profile.period then
+                        if not opponent.dead and not opponent.herd_separated and opponent.commit_at and other_profile and other_profile.period then
                             e.punish_until=math.min(e.punish_until,opponent.commit_at+other_profile.period-0.15)
                         end
                     end
@@ -885,11 +1213,20 @@ DST_MCP_Combat = function(api)
             -- the pursuing bird can commit. Do not meet it at collision range.
             if profile.bait_range then
                 local wanted=profile.bait_range
-                if e.distance<wanted-0.15 or not targeting(target.entity,player) and e.distance>wanted+0.3 then
+                if e.prefab=="beefalo" and e.distance<wanted-0.15 and api.world_phase()=="night" then
+                    if t<(e.bait_check_at or 0) or t<(e.move_retry or 0) then return end
+                    e.bait_check_at=t+0.25
+                    local lights=api.lights()
+                    if #lights>0 then lit_beefalo_bait(e,mobs,target,px,pz,lights); return end
+                end
+                if e.distance<wanted-0.15 or (e.herd_return_trigger or not targeting(target.entity,player))
+                    and e.distance>wanted+0.3 then
                     local step=e.distance-wanted
                     if step<0 then step=-math.max(1.2,-step) end
                     local ratio=step/math.max(0.1,e.distance)
-                    move(e,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,false)
+                    local x,z=px+(target.x-px)*ratio,pz+(target.z-pz)*ratio
+                    if e.prefab~="beefalo" or api.ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
+                    elseif player:HasTag("moving") then api.stop() end
                 elseif player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
                 return
             end
@@ -928,7 +1265,23 @@ DST_MCP_Combat = function(api)
             return
         end
         if t<(e.next_attack or 0) or player.replica.combat:InCooldown() then return end
+        if e.herd_stats and e.herd_stats.split and not e.opening then
+            for _,other in pairs(e.opponents) do
+                if other.herd_separated and not other.dead and distance(other.x,other.z,target.x,target.z)<=sharing_radius() then
+                    -- The idle partner may wander back between split and
+                    -- first impact. Re-open the non-damaging pull immediately.
+                    e.herd_retreat,e.herd_sole,e.herd_return_trigger=true,nil,nil
+                    return
+                end
+            end
+        end
         if dispatch(e,pressure and api.attack_held or api.attack,mob,pressure and e.distance>range+0.15) then
+            if e.herd_return_trigger then
+                e.herd_stats.returned={target_id=tostring(mob.GUID),trigger=e.herd_return_trigger,
+                    elapsed=t-e.herd_stats.split.at,world_phase=api.world_phase(),at=t}
+                event("herd_return",e.herd_stats.returned)
+                e.herd_return_trigger=nil
+            end
             e.bait_x,e.bait_z=nil,nil
             e.swing_opening=large and (e.opening or taunt_opening)
             e.swing_commit_at=target.commit_at

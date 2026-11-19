@@ -74,7 +74,7 @@ export function stationaryLightAt(observation, point = observation.player) {
     && distance(point, light) <= light.radius && distance(point, light) >= (light.min_radius ?? 0)) ?? null;
 }
 
-function workspaceLit(observation, target = observation.player) {
+export function workspaceLit(observation, target = observation.player) {
   const origin = observation.player;
   if (!validPoint(origin) || !validPoint(target)) return false;
   const dx = target.x - origin.x, dz = target.z - origin.z;

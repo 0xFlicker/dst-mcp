@@ -15,8 +15,9 @@ test('typed console operations reject arbitrary source and unauthorized fixtures
   assert.throws(() => validateOperation({ id: 'a', op: 'status', source: 'x' }), /Unexpected/);
   assert.throws(() => validateOperation({ id: 'a', op: 'trial_prepare', run_id: 'run' }), /manifest/);
   assert.throws(() => operationLua({ id: 'a', op: 'rollback', world_id: 'world', snapshot_id: 0 }), /positive/);
-  assert.throws(() => operationLua({ id: 'a', op: 'trial_spawn', run_id: 'run', round_id: 'round', scenario: 'beefalo_group', distance: 12, bearing: 0 }, { trial: true }), /groups/);
+  assert.throws(() => operationLua({ id: 'a', op: 'trial_spawn', run_id: 'run', round_id: 'round', scenario: 'beefalo_group', distance: 12, bearing: 0 }, { trial: true }), /Unknown combat scenario/);
   assert.equal(scenarios.beefalo.length, 1);
+  for (const name of ['beefalo_pair', 'beefalo_pair_dusk']) assert.deepEqual(scenarios[name], ['beefalo', 'beefalo']);
   assert.match(operationLua({ id: 'a', op: 'shutdown' }), /c_shutdown\(true\)/);
   assert.match(operationLua({ id: 'a', op: 'shutdown' }, { trial: true }), /c_shutdown\(false\)/);
 });
@@ -354,6 +355,77 @@ test('independent evaluator credits fixture deaths only to the trial survivor', 
     mobs[2].ondeath(mobs[2],{afflicter=player})
     mobs[3].ondeath(mobs[3],{})
     assert(_DST_MCP_TRIAL.round.kills==3 and _DST_MCP_TRIAL.round.player_kills==1)
+  `);
+});
+
+test('dusk herd fixture observes natural shared pursuit, a split before either death, and the phase of a confirmed counter-hit', () => {
+  const q = { id:'fixture', op:'trial_spawn', run_id:'run', round_id:'round', scenario:'beefalo_pair_dusk', distance:12, bearing:0 };
+  const source = operationLua(q, {trial:true});
+  runLua(`
+    local req={id="fixture",op="trial_spawn",run_id="run",round_id="round",scenario="beefalo_pair_dusk",distance=12,bearing=0,prefabs={"beefalo","beefalo"}}
+    json={decode=function() return req end,encode_compliant=function(v) LAST=v;return "{}" end}
+    print=function() end
+    _DST_MCP_TRIAL={run_id="run"}
+    local t, remaining = 10, 210
+    GetTime=function() return t end
+    FRAMES=1/30
+    local p={prefab="wilson",listeners={},HasTag=function() return false end,components={health={IsDead=function() return false end}},
+      ListenForEvent=function(self,name,fn) self.listeners[name]=fn end,Transform={GetWorldPosition=function() return 0,0,0 end}}
+    function p:DoPeriodicTask(_,fn) self.poll=fn;return {Cancel=function() end} end
+    local supplies={}
+    p.components.inventory={GiveItem=function(_,item) supplies[item.prefab]=item.stack or 1 end}
+    AllPlayers={p}
+    TheWorld={ismastersim=true,state={phase="day"},Map={IsPassableAtPoint=function() return true end},Pathfinder={IsClear=function() return true end}}
+    TheWorld.PushEvent=function(self,name,phase) assert(name=="ms_setphase");self.state.phase=phase end
+    TheWorld.net={components={clock={GetTimeUntilPhase=function() return remaining end,
+      LongUpdate=function(_,dt) remaining=remaining-dt end}}}
+    TheSim={FindEntities=function() return {} end}
+    local mobs, herd, camp, nextId = {}, {}, nil, 800
+    SpawnPrefab=function(prefab)
+      nextId=nextId+1
+      local o={prefab=prefab,GUID=nextId,components={},listeners={},IsValid=function() return true end}
+      o.Transform={SetPosition=function(_,x,_,z) o.x,o.z=x,z end}
+      if prefab=="campfire" then
+        camp=o
+        o.components.fueled={SetPercent=function(_,n) o.fuel=n end}
+        o.components.burnable={IsBurning=function() return o.fuel==1 end}
+      elseif prefab=="beefalo" then
+        mobs[#mobs+1]=o
+        o.components.health={IsDead=function() return o.dead end}
+        o.components.combat={}
+        o.components.herdmember={CreateHerd=function() for _,m in ipairs(mobs) do m.herd=herd end end,
+          GetHerd=function() return o.herd end}
+        function o:GetDistanceSqToInst(other) return (self.x-other.x)^2+(self.z-other.z)^2 end
+        function o:ListenForEvent(name,fn) self.listeners[name]=fn end
+      else
+        o.components.stackable={SetStackSize=function(_,n) o.stack=n end}
+      end
+      return o
+    end
+    ${source}
+    assert(LAST.ok and #mobs==2 and remaining==9 and TheWorld.state.phase=="dusk")
+    assert(camp.fuel==1 and supplies.torch==1 and supplies.twigs==2 and supplies.cutgrass==2)
+    local a,b=mobs[1],mobs[2]
+    assert(a.herd==herd and b.herd==herd and a.x==12 and b.x==24 and not a.components.combat.target and not b.components.combat.target)
+    local proof=_DST_MCP_TRIAL.round.herd
+    p.listeners.onattackother(p,{target=a})
+    for _,m in ipairs(mobs) do m.components.combat.target=p; m.listeners.newcombattarget() end
+    a.listeners.attacked(a,{attacker=p,damageresolved=27})
+    assert(proof.same_herd and proof.both_chased and proof.first_both_phase=="dusk" and proof.group_hits==0)
+    p.listeners.onattackother(p,{target=a});a.listeners.attacked(a,{attacker=p,damageresolved=27})
+    assert(proof.group_hits==1 and proof.group_hits_after_split==0 and not proof.split_seen)
+    t=12; b.components.combat.target=nil;b.listeners.droppedtarget()
+    assert(proof.split_seen and proof.first_split_elapsed==2 and not proof.first_split_hit_phase)
+    t=13;TheWorld.state.phase="night";p.poll()
+    p.listeners.onattackother(p,{target=a});a.listeners.attacked(a,{attacker=p,damageresolved=0})
+    assert(proof.hits_after_split==0 and not proof.first_split_hit_phase)
+    b.x=49;t=14
+    p.listeners.onattackother(p,{target=a});a.listeners.attacked(a,{attacker=p,damageresolved=27})
+    assert(proof.first_split_hit_phase=="night" and proof.first_split_hit_target==tostring(a.GUID)
+      and proof.first_split_hit_elapsed==4 and proof.first_split_hit_partner_distance==37 and proof.dusk_seen and proof.night_seen)
+    a.dead=true;b.components.combat.target=p;b.listeners.newcombattarget()
+    p.listeners.onattackother(p,{target=b});b.listeners.attacked(b,{attacker=p,damageresolved=27})
+    assert(proof.hits_after_split==1 and proof.group_hits_after_split==0)
   `);
 });
 

@@ -49,9 +49,12 @@ This is a private repository for controlling a real Don't Starve Together **Stea
   must be recorded honestly before any authorized retry or rollback.
 - Combat iteration uses axe and log suit, normal damage and durability, and
   repeatable low-damage wins against spiders, tallbirds and single beefalo.
-  Spider/warrior groups are included; beefalo groups are deferred. Later herd
-  isolation may feed one beefalo grass or a twig and lead it away. Mac stutter
-  investigation is deprioritized; keep Lag Compensation OFF.
+  Spider/warrior groups and pairs of beefalo are included. If a second beefalo
+  joins, lead both away. When one visibly drops pursuit, turn back to bait
+  the remaining beefalo so it keeps chasing. Once its herdmate is outside
+  social aggro range, counter in the current recovery or after one bait.
+  At night, carry light during the pull and fight under stationary light.
+  Keep Lag Compensation OFF.
 - Agent-directed native rollback for progression is authorized after retaining
   failure evidence and archiving the affected owned saves. Verify the selected
   checkpoint and restored survivor; distinguish retries from uninterrupted runs.

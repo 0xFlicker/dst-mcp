@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.7.0"
+local adapter_version = "0.7.5"
 local field_station = nil
 local combat = nil
 local combat_update = nil
@@ -923,6 +923,46 @@ local function native_item_action(item, wanted)
     inv:UseItemFromInvTile(item)
 end
 
+local function toss_held_torch(player, x, z)
+    local skills = player.components.skilltreeupdater
+    if not skills or not skills:IsActivated("wilson_torch_7") then error("Wilson's Torch Toss skill is not active") end
+    local torch = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+    if not torch or torch.prefab ~= "torch" then error("Equip a torch before tossing it") end
+    if type(x) ~= "number" or type(z) ~= "number" or x ~= x or z ~= z then error("Invalid torch landing point") end
+    local px, _, pz = player.Transform:GetWorldPosition()
+    if (x - px)^2 + (z - pz)^2 > 6^2 then error("Torch landing point must be within 6 world units") end
+    local map = G.TheWorld and G.TheWorld.Map
+    if not map or not player.CanSeePointOnMiniMap or not player:CanSeePointOnMiniMap(x, 0, z)
+        or not map:IsPassableAtPoint(x, 0, z) then error("Torch landing point must be revealed passable ground") end
+    local picker = player.components.playeractionpicker
+    local action
+    for _, candidate in ipairs(picker:GetPointSpecialActions(G.Vector3(x, 0, z), torch, true)) do
+        if candidate.action == G.ACTIONS.TOSS then action = candidate; break end
+    end
+    if not action then error("Native Torch Toss action unavailable") end
+    perform(action, nil, x, z, true)
+    return torch
+end
+
+local function held_combat_torch()
+    local item = G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+    if not item or item.prefab ~= "torch" then return nil end
+    local replica = item.replica.inventoryitem
+    local fuel = replica and replica.classified and replica.classified.percentused
+    local percent = fuel and fuel:value()
+    if percent and percent > 0 and percent ~= 255 then return item end
+end
+
+local function equip_combat_torch()
+    local best
+    for _, item in ipairs(inventory().items) do
+        if item.prefab == "torch" and (item.percent or 0) > 0 and (not best or item.percent > best.percent) then best = item end
+    end
+    if not best then return false end
+    native_item_action(G.Ents[tonumber(best.item_id)], "EQUIP")
+    return true
+end
+
 local function prepare_emergency_light()
     local world = world_state()
     if lifecycle() == "in_game" and world and world.phase == "night" then
@@ -1087,7 +1127,12 @@ local function hunt_butterfly(job, target, attack)
     end
 end
 
-local function combat_ground(px, pz, x, z, lights)
+local function combat_world_phase()
+    local state = G.TheWorld and G.TheWorld.state
+    return state and state.phase
+end
+
+local function combat_ground(px, pz, x, z, lights, carried_light)
     local player, map = G.ThePlayer, G.TheWorld and G.TheWorld.Map
     if not map or not player.CanSeePointOnMiniMap then return false end
     local steps = math.max(1, math.ceil(math.sqrt((x - px)^2 + (z - pz)^2)))
@@ -1095,8 +1140,7 @@ local function combat_ground(px, pz, x, z, lights)
         local sx, sz = px + (x - px) * i / steps, pz + (z - pz) * i / steps
         if not player:CanSeePointOnMiniMap(sx, 0, sz) or not map:IsPassableAtPoint(sx, 0, sz) then return false end
     end
-    local world = world_state()
-    if not world or world.phase ~= "night" then return true end
+    if carried_light or combat_world_phase() ~= "night" then return true end
     for _, light in ipairs(lights) do
         if light_covers_segment(light, px, pz, x, z) then return true end
     end
@@ -1141,7 +1185,7 @@ local function combat_result(e, outcome)
         if opponent.dead then confirmed_kills[#confirmed_kills + 1] = {target_id = tostring(opponent.id), prefab = opponent.prefab, frankenpig = opponent.frankenpig} end
     end
     return {confirmed_kills = confirmed_kills,target_id = tostring(e.job and e.job.target_id or e.target_id), prefab = e.job and e.job.prefab or e.prefab,
-        outcome = outcome, frankenpig = e.frankenpig, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
+        outcome = outcome, herd = e.herd_stats, frankenpig = e.frankenpig, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
         killed = outcome == "killed", attempts = e.attempts, observed_swings = e.observed_swings,
         dodges = e.dodges, dodge_resumes = e.dodge_resumes, phase = e.phase,
         health_before = e.health_before, health_after = e.health, trace = combat.trace}
@@ -1197,43 +1241,71 @@ combat = new_combat({
             end
         end
     end,
-    lights = function() local world = world_state(); return world and world.phase == "night" and stationary_lights() or {} end,
+    lights = function()
+        if combat_world_phase() ~= "night" then return {} end
+        local e = combat.encounter
+        if e and e.herd_lights and now() < e.herd_light_scan then return e.herd_lights end
+        return stationary_lights()
+    end,
     supported = function(prefab) return combat_species[prefab] and prefab ~= "butterfly" end,
     ground = function(px,pz,x,z,lights,escaping)
-        if escaping then
-            local item = inventory().equipped.hands
-            if item and item.prefab == "torch" and (item.percent or 0) > 0 then
-                -- A lit carried torch moves with the survivor. Terrain checks
-                -- still use the observed map; stationary-light coverage does not.
-                local map,player = G.TheWorld and G.TheWorld.Map,G.ThePlayer
-                if not map or not player.CanSeePointOnMiniMap then return false end
-                local steps=math.max(1,math.ceil(math.sqrt((x-px)^2+(z-pz)^2)))
-                for i=1,steps do
-                    local tx,tz=px+(x-px)*i/steps,pz+(z-pz)*i/steps
-                    if not player:CanSeePointOnMiniMap(tx,0,tz) or not map:IsPassableAtPoint(tx,0,tz) then return false end
-                end
-                return true
-            end
-        end
-        return combat_ground(px,pz,x,z,lights)
+        return combat_ground(px,pz,x,z,lights,escaping and held_combat_torch())
     end,
     safety = function()
         local player = G.ThePlayer
-        if player.IsInLight and not player:IsInLight() then return "darkness" end
-        local health=player.replica.health
+        local health = player.replica.health
         if health.IsTakingFireDamage and health:IsTakingFireDamage() then return "fire damage" end
+        if player.IsInLight and not player:IsInLight() then return "darkness" end
     end,
     light = function()
-        local world=world_state()
-        if not world or world.phase~="night" then return end
-        local data=inventory()
-        if data.equipped.hands and data.equipped.hands.prefab=="torch" and (data.equipped.hands.percent or 0)>0 then return end
-        local best
-        for _,item in ipairs(data.items) do
-            if item.prefab=="torch" and (item.percent or 0)>0 and (not best or item.percent>best.percent) then best=item end
+        if combat_world_phase() ~= "night" then return end
+        if held_combat_torch() then return end
+        if not equip_combat_torch() then error("Dark encounter has no usable owned torch; retain control and seek lit terrain") end
+    end,
+    world_phase = combat_world_phase,
+    herd_light_ready = function(escaping, target)
+        if combat_world_phase() ~= "night" then return true end
+        local player, e, t = G.ThePlayer, combat.encounter, now()
+        local holding = held_combat_torch()
+        if escaping and holding then return true end
+        local px, _, pz = player.Transform:GetWorldPosition()
+        if t >= (e.herd_light_scan or 0) then
+            e.herd_lights, e.herd_light_scan = stationary_lights(), t + 0.2
         end
-        if not best then error("Dark encounter has no usable owned torch; retain control and seek lit terrain") end
-        native_item_action(G.Ents[tonumber(best.item_id)],"EQUIP")
+        local lit, nearest, gap = false, nil, math.huge
+        for _, light in ipairs(e.herd_lights) do
+            if light_covers_segment(light, px, pz, px, pz) then lit = true; break end
+            if holding and not escaping and light.min_radius == 0 then
+                local edge = math.sqrt((px-light.x)^2 + (pz-light.z)^2) - light.radius
+                if edge < gap and edge <= 4 and combat_ground(px,pz,light.x,light.z,{},true) then
+                    nearest, gap = light, edge
+                end
+            end
+        end
+        if not escaping and lit then e.herd_toss_at = nil; return true end
+        if nearest then return false, "recenter", nearest end
+        -- A successful TOSS request can leave the item in HANDS for several
+        -- replicas, then leave both hands and the ground apparently empty in
+        -- flight. Wait for rendered light before making any equipment decision.
+        if e.herd_toss_at and t - e.herd_toss_at < 10 then return false, "light_pending" end
+        if t < (e.herd_light_retry or 0) or player.components.playercontroller:IsBusy() then return false, "light_pending" end
+        e.herd_light_retry = t + 0.5
+        if not holding then
+            local ok, equipped = pcall(equip_combat_torch)
+            if not ok then e.last_error = tostring(equipped); return false, "light_pending" end
+            if equipped then return false, "light_pending" end
+            return lit, "no_work_light"
+        end
+        -- Place a light only once the herd has split and Wilson has a named
+        -- opponent to fight here. The next tick verifies actual rendered light.
+        local skills = player.components.skilltreeupdater
+        if not target or not skills or not skills:IsActivated("wilson_torch_7") then
+            return false, "no_work_light"
+        end
+        local ok, reason = pcall(toss_held_torch, player, px, pz)
+        if not ok then e.last_error = tostring(reason); return false, "no_work_light" end
+        e.herd_toss_at = t
+        return false, "light_pending"
     end,
     clearance = combat_clearance,
     move = function(x,z)
@@ -1766,23 +1838,7 @@ local function execute(command)
         end
     elseif command.verb == "toss_torch" then
         local player = require_player()
-        local skills = player.components.skilltreeupdater
-        if not skills or not skills:IsActivated("wilson_torch_7") then error("Wilson's Torch Toss skill is not active") end
-        local torch = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
-        if not torch or torch.prefab ~= "torch" then error("Equip a torch before tossing it") end
-        if type(args.x) ~= "number" or type(args.z) ~= "number" or args.x ~= args.x or args.z ~= args.z then error("Invalid torch landing point") end
-        local px, _, pz = player.Transform:GetWorldPosition()
-        if (args.x - px)^2 + (args.z - pz)^2 > 6^2 then error("Torch landing point must be within 6 world units") end
-        local map = G.TheWorld and G.TheWorld.Map
-        if not map or not player.CanSeePointOnMiniMap or not player:CanSeePointOnMiniMap(args.x, 0, args.z)
-            or not map:IsPassableAtPoint(args.x, 0, args.z) then error("Torch landing point must be revealed passable ground") end
-        local picker = player.components.playeractionpicker
-        local action
-        for _, candidate in ipairs(picker:GetPointSpecialActions(G.Vector3(args.x, 0, args.z), torch, true)) do
-            if candidate.action == G.ACTIONS.TOSS then action = candidate; break end
-        end
-        if not action then error("Native Torch Toss action unavailable") end
-        perform(action, nil, args.x, args.z, true)
+        local torch = toss_held_torch(player, args.x, args.z)
         active = {id = command.id, verb = command.verb, target_id = torch.GUID, deadline = now() + 10}
     elseif command.verb == "ignite" then
         local player = require_player()
