@@ -28,9 +28,45 @@ and extra separation before Wilson can strike. The independent evaluation
 still requires both kills and zero hits against a pursuing pair.
 
 All 397 checks passed on `0.7.5`, including the native Lua integration.
-The Mac locked before its live trial started. Resume at the 16-unit,
-90-degree dusk approach that previously lost both animals. The prepared
-arena checkpoint has been restored and hash-verified.
+On November 19 the 16-unit, 90-degree dusk retry passed on a fresh Mac client
+with Lag Compensation OFF. At night Wilson turned toward the lone pursuer
+when it was 5.67 units away and the two animals were still about one unit
+apart. The server measured 34.72 units between them when Wilson landed his
+first isolated hit. He killed both in 109 seconds and finished at 137 health.
+Both hits he took came while drawing the first animal away.
+
+From a 20-unit, 180-degree start the same client killed both animals but
+took nine hits. Version `0.7.6` moved the planned torch site farther from the
+herd. In its retry Wilson backed onto a narrow coastal overhang with water
+ahead and the pursuer blocking the inland route. He died before either kill.
+Version `0.7.7` checks for room to dodge around a destination and can take a
+short inland route around the pursuer’s shoulder. Torch equipment retries
+also allow an immediate dodge inside verified light. On the same coastal
+approach Wilson killed both, took one hit, and landed his first isolated
+hit at night with 45.19 units between the animals.
+
+The following 90-degree round ended after the first kill at full health.
+Wilson had picked up his tossed torch, but the inventory was still busy
+when the client tried to equip it. In `0.7.8` the same pickup command waits
+for that transfer and verifies the fueled torch in Wilson’s hand before
+allowing him to travel. Wilson subsequently killed both with one hit
+received, but the round failed the one-bait requirement. The pursuer’s
+first swing ended during the torch toss. Wilson had his axe back in reach
+with about 2.7 seconds left to attack and waited for a second windup.
+
+**Verified on `0.7.9`.** Once Wilson has stationary light and his axe,
+he uses the remaining time after a strike he saw during the toss. Both
+the 90-degree and 180-degree dusk trials passed consecutively. Both animals
+were pursuing at dusk. Wilson turned toward the lone pursuer at night
+when it was 6.01 and 3.65 units away, respectively. He landed the first
+isolated hit with 40.73 and 42.95 units between the animals. Each round
+ended with two kills credited to Wilson, one hit received, 144 health and
+zero healing. The same build then passed two daylight trials, at 0 and
+90 degrees. In both he used an already open recovery window and finished
+at 150 health. The server credited all eight kills across the four rounds
+and recorded zero hits against a pursuing pair. The baseline was restored
+and hash-verified after both batches. The Mac client, trial server and
+bridge are stopped. [All 16 attempts, including the shoreline death](../validation.herd.mac.json)
 
 ## Mac autumn shopping-list run, November 18, 2026
 

@@ -266,6 +266,15 @@ DST_MCP_Combat = function(api)
             nest_after=e.anchor_x and distance(best.x,best.z,e.anchor_x,e.anchor_z) or nil})
         move(e,best.x,best.z,true)
     end
+    local function sharing_radius()
+        local state=G.TheWorld and G.TheWorld.state
+        return state and state.season=="spring" and 30*G.TUNING.SPRING_COMBAT_MOD or 30
+    end
+    local function herd_edge_cost(e,x,z)
+        local partner=e.herd_stats and e.herd_stats.split and e.opponents[e.herd_partner]
+        if not partner or partner.dead or e.herd_retreat then return 0 end
+        return math.max(0,sharing_radius()+8-distance(x,z,partner.x,partner.z))*2
+    end
     local function light_margin(lights,x,z)
         local margin=0
         for _,source in ipairs(lights) do
@@ -303,7 +312,7 @@ DST_MCP_Combat = function(api)
                 local gap=distance(x,z,target.x,target.z)
                 if gap>range+0.2 and api.ground(px,pz,x,z,lights) and api.clearance(mobs,px,pz,x,z) then
                     local margin=light_margin(lights,x,z)
-                    local score=math.min(wanted,gap)*6+math.min(3,margin)*1.5-step
+                    local score=math.min(wanted,gap)*6+math.min(3,margin)*1.5-step-herd_edge_cost(e,x,z)
                     if not best or score>best.score then best={x=x,z=z,score=score,turn=turn,gap=gap,margin=margin} end
                 end
             end
@@ -356,6 +365,34 @@ DST_MCP_Combat = function(api)
                 return {x=x,z=z,rear=true}
             end
         end
+    end
+    local function inland_shoulder(mobs,target,px,pz,lights)
+        local others={}
+        for _,mob in ipairs(mobs) do if mob.GUID~=target.id then others[#others+1]=mob end end
+        local initial=distance(px,pz,target.x,target.z)
+        local best
+        -- At a narrow shore the animal can occupy the only inland exit.
+        -- Permit a glancing path around its shoulder, never through its centre.
+        for i=0,15 do
+            local angle=i*math.pi/8
+            local dx,dz=math.cos(angle),math.sin(angle)
+            for _,step in ipairs({3.8,2.3,1.3}) do
+                local x,z=px+dx*step,pz+dz*step
+                if api.ground(px,pz,x,z,lights,true) and api.clearance(others,px,pz,x,z) then
+                    local along=math.max(0,math.min(step,(target.x-px)*dx+(target.z-pz)*dz))
+                    local gap=distance(px+dx*along,pz+dz*along,target.x,target.z)
+                    local ending=distance(x,z,target.x,target.z)
+                    if gap>=math.min(1,initial)*0.55 and ending>=math.min(2.5,initial+0.25) then
+                        local room=api.room(x,z)
+                        local score=room*3+math.min(4,ending)+math.min(1.5,gap)*2
+                        if not best or score>best.score then
+                            best={x=x,z=z,score=score,room=room,shoulder=true}
+                        end
+                    end
+                end
+            end
+        end
+        return best
     end
     local function dodge(e, mobs, target, escape)
         local player, t = G.ThePlayer, api.now()
@@ -437,11 +474,13 @@ DST_MCP_Combat = function(api)
                         light_cost=math.max(0,2-margin)*2
                         safe=safe and ending>=math.min(profile.safe_range,length+radius)
                     end
-                    local candidate = {x=x,z=z,lunge_gap=lunge_gap,strike_gap=strike_gap,beef_impact=beef_impact,rotation=rotation*180/math.pi,
+                    local herd_room=escape and e.herd_retreat and api.room(x,z) or nil
+                    local candidate = {x=x,z=z,room=herd_room,lunge_gap=lunge_gap,strike_gap=strike_gap,beef_impact=beef_impact,rotation=rotation*180/math.pi,
                         score=math.min(8,gap)*4+math.min(escape and 20 or 4,ending)-radius*0.4
                             +(lunge_gap and math.min(8,lunge_gap)*8 or 0)
                             +(strike_gap and math.min(8,strike_gap)*8 or 0)
-                            +(beef_impact and math.min(4.5,beef_impact)*32 or 0)-anchor_cost-light_cost}
+                            +(beef_impact and math.min(4.5,beef_impact)*32 or 0)+(herd_room and math.min(7,herd_room)*3 or 0)
+                            -anchor_cost-light_cost-herd_edge_cost(e,x,z)}
                     if safe and (not lunge_gap or lunge_gap>=3.8 and lateral) then
                         if preferred and (not best or candidate.score>best.score) then best=candidate end
                         if not preferred and (not alternate or candidate.score>alternate.score) then alternate=candidate end
@@ -460,6 +499,10 @@ DST_MCP_Combat = function(api)
         end
         if not best and fallback then event("route_fallback",{reason="No candidate clears every observed threat",predicted_strike_gap=fallback.strike_gap}) end
         best = best or fallback
+        if escape and e.herd_retreat and (not best or (best.room or 0)<4) then
+            local inland=inland_shoulder(mobs,target,px,pz,lights)
+            if inland and (not best or inland.room>best.room) then best=inland end
+        end
         if not best then
             e.last_error, e.retry_at = "No observed passable lit escape route; retain encounter and retry", t + 0.3
             event("route_blocked", {phase=e.phase})
@@ -468,7 +511,7 @@ DST_MCP_Combat = function(api)
         e.dodge_x,e.dodge_z,e.dodge_at = best.x,best.z,t
         e.progress_x,e.progress_z,e.progress_at = px,pz,t
         e.dodges,e.move_retry,e.route_commit_serial = e.dodges+1,0,e.commit_serial
-        event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance,rear=best.rear})
+        event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance,rear=best.rear,shoulder=best.shoulder})
         if best.rear then event("pig_shoulder_route",{x=best.x,z=best.z,side=e.pig_side,
             heading_x=target.lunge_dx,heading_z=target.lunge_dz,frame=target.frame}) end
         if best.lunge_gap then event("lunge_route",{x=best.x,z=best.z,predicted_gap=best.lunge_gap}) end
@@ -479,10 +522,6 @@ DST_MCP_Combat = function(api)
     end
     -- A secondary disappears from the visible replica list in darkness or behind
     -- cover. Only its observed loss of target and actual separation give a split.
-    local function sharing_radius()
-        local state=G.TheWorld and G.TheWorld.state
-        return state and state.season=="spring" and 30*G.TUNING.SPRING_COMBAT_MOD or 30
-    end
     local function isolated_pursuer(e,t)
         local sole, separated, sharing_gap = nil,nil,math.huge
         local physical,needs_sighting=false,false
@@ -585,34 +624,74 @@ DST_MCP_Combat = function(api)
         elseif G.ThePlayer:HasTag("moving") then api.stop(); e.move_retry=t+0.15 end
         return true
     end
-    local function pull_single_beefalo(e,sole,px,pz,t)
+    local function pull_single_beefalo(e,sole,mobs,px,pz,t)
         local partner=e.opponents[e.herd_partner]
-        local period=profiles.beefalo.period
-        local fresh=sole.commit_at and sole.commit_at>=e.herd_clear_since
+        if e.shore_x then
+            if t<e.shore_until and distance(px,pz,e.shore_x,e.shore_z)>0.7
+                and api.ground(px,pz,e.shore_x,e.shore_z,api.lights(),true) then
+                if not G.ThePlayer:HasTag("moving") then move(e,e.shore_x,e.shore_z,true) end
+                return
+            end
+            e.shore_x,e.shore_z=nil,nil
+        end
         local gap=distance(px,pz,sole.x,sole.z)
+        local remaining=sole.commit_at and sole.commit_at+profiles.beefalo.period-t or 0
         local search=e.herd_needs_sighting and partner and distance(px,pz,partner.x,partner.z)>30
-        local pull=fresh and (sole.attacking or not search and t<sole.commit_at+period-1 and gap<5.2)
-        local intent=pull and "pull" or search and "look" or gap>3.1 and "bait" or "hold"
+        local intent="hold"
+        if sole.attacking then intent="dodge"
+        elseif search then intent="look"
+        elseif remaining>1.1 and gap<5.5 then intent="pull"
+        elseif gap<3.35 then intent="space"
+        elseif gap>4.05 then intent="bait" end
         if e.herd_pull_intent~=intent then
             e.herd_pull_intent,e.move_retry=intent,0
             if intent=="hold" then api.stop() end
         end
         if intent=="hold" or t<(e.move_retry or 0) then return end
-        local x,z
-        if pull then
-            local dx,dz=px-sole.x,pz-sole.z
-            if not sole.attacking and partner then dx,dz=sole.x-partner.x,sole.z-partner.z end
-            local length=math.max(0.01,math.sqrt(dx*dx+dz*dz))
-            x,z=px+dx/length*4.5,pz+dz/length*4.5
-        elseif intent=="look" then
-            local length=distance(px,pz,partner.x,partner.z)
-            local toward=math.min(3,length-28)/length
-            x,z=px+(partner.x-px)*toward,pz+(partner.z-pz)*toward
-        else
-            local toward=(gap-2.8)/gap
-            x,z=px+(sole.x-px)*toward,pz+(sole.z-pz)*toward
+        local dx,dz,step=px-sole.x,pz-sole.z,4.5
+        if intent=="look" then
+            dx,dz=partner.x-px,partner.z-pz
+            step=math.min(3,distance(px,pz,partner.x,partner.z)-28)
+        elseif intent=="bait" then
+            dx,dz=sole.x-px,sole.z-pz
+            step=math.max(0.7,gap-3.7)
+        elseif intent=="pull" and partner then dx,dz=sole.x-partner.x,sole.z-partner.z
+        elseif intent=="space" then step=math.max(1.5,4.55-gap) end
+        local length=math.max(0.01,math.sqrt(dx*dx+dz*dz))
+        dx,dz=dx/length,dz/length
+        local lights=api.lights()
+        local best
+        for _,turn in ipairs({0,1,-1,2,-2,3,-3,4,-4}) do
+            local angle=turn*math.pi/8
+            local vx,vz=dx*math.cos(angle)-dz*math.sin(angle),dz*math.cos(angle)+dx*math.sin(angle)
+            for _,travel in ipairs({step,step*0.65}) do
+                local x,z=px+vx*travel,pz+vz*travel
+                local ending=distance(x,z,sole.x,sole.z)
+                if api.ground(px,pz,x,z,lights,true)
+                    and api.clearance(mobs,px,pz,x,z) and (intent~="bait" or ending>=3) then
+                    local room=api.room(x,z)
+                    local score=travel*(vx*dx+vz*dz)+math.min(7,room)*3
+                    if intent=="dodge" or intent=="space" then
+                        local before_hit=math.min(travel,6*math.max(0,(sole.commit_at or t)+profiles.beefalo.strike-t-0.15))
+                        score=score+8*distance(px+vx*before_hit,pz+vz*before_hit,sole.x,sole.z)+math.min(4.6,ending)*3
+                    end
+                    if not best or score>best.score then best={x=x,z=z,score=score,full=travel==step,room=room} end
+                    if turn==0 and travel==step then break end
+                end
+            end
+            if turn==0 and best and best.full and best.room>=7 then break end
         end
-        if api.ground(px,pz,x,z,api.lights(),true) then move(e,x,z,false) end
+        if not best or best.room<4 then
+            local inland=inland_shoulder(mobs,sole,px,pz,lights)
+            if inland and (not best or inland.room>best.room) then best=inland end
+        end
+        if best then
+            if best.shoulder then
+                e.shore_x,e.shore_z,e.shore_until=best.x,best.z,t+0.85
+                event("herd_shore_exit",{x=best.x,z=best.z,room=best.room})
+            end
+            if move(e,best.x,best.z,false) and intent=="bait" then e.move_retry=t+0.15 end
+        else e.move_retry=t+0.15 end
     end
     local function herd_phase(e, px, pz, t, count)
         if count > 1 and not e.herd_retreat then
@@ -676,7 +755,14 @@ DST_MCP_Combat = function(api)
             event("herd_bait",e.herd_stats.bait)
             phase(e,"herd_bait","one pursuer; bait now while the partner departs")
         end
-        if needs_sighting or sharing_gap<=sharing_radius()+(physical and 3 or 0) then return end
+        local alert=sharing_radius()
+        local partner=e.opponents[separated]
+        local player_gap=partner and distance(px,pz,partner.x,partner.z) or math.huge
+        -- Leave space for the entire night fighting area before dropping the
+        -- only mobile torch: a ~9u light radius plus a 4u bait/dodge lane.
+        local worksite=api.world_phase()~="day" and partner
+        if needs_sighting or sharing_gap<=alert+(physical and 3 or 2)
+            or worksite and (player_gap<=alert+13 or sharing_gap<=alert+8) then return end
         for _,record in pairs(e.opponents) do
             if record~=sole and record.prefab=="beefalo" then record.herd_separated=true end
         end
@@ -686,6 +772,7 @@ DST_MCP_Combat = function(api)
         e.target_id,e.prefab=sole.id,sole.prefab
         e.opening,e.herd_return_trigger=false,"bait"
         e.herd_stats.split={target_id=tostring(sole.id),separated_id=separated and tostring(separated),
+            herd_distance=partner and sharing_gap,player_to_partner=partner and player_gap,
             evidence=physical and "observed_stationary_nonpursuit_and_separation" or separated and "observed_deaggro_and_separation" or "other_opponents_dead",world_phase=api.world_phase(),at=t}
         event("herd_split",e.herd_stats.split)
         resume_beefalo(e,sole,t)
@@ -997,7 +1084,7 @@ DST_MCP_Combat = function(api)
         if e.herd_retreat and not e.disengaging then
             if e.herd_quiet_since then return end
             if e.herd_sole and target.visible and not safety then
-                pull_single_beefalo(e,target,px,pz,t)
+                pull_single_beefalo(e,target,mobs,px,pz,t)
                 return
             end
             if not safety and pace_herd(e,px,pz,t) then return end
@@ -1200,6 +1287,19 @@ DST_MCP_Combat = function(api)
             and e.distance<=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)+0.15
         local budget=(repeat_swing and 0.4 or profile.swing_budget or 0)
             +(e.prefab=="tallbird" and math.max(0,e.distance-4)/6 or 0)
+        -- A split beefalo can finish its first strike while Wilson is tossing
+        -- his torch or equipping the axe. Recover this observed window even
+        -- when the native busy state prevented entry into the dodge phase.
+        if e.herd_return_trigger and e.phase=="bait" and target.strike_cleared_at
+            and target.commit_at>=e.herd_stats.split.at then
+            local window=target.commit_at+profile.period-0.15
+            local approach=math.max(0,e.distance-own_range)/6
+            if t+approach+budget<window then
+                e.saw_commit,e.punish_until=false,window
+                phase(e,"punish","first post-split strike already cleared")
+                event("punish_window",{until_at=window,remaining=window-t,distance=e.distance})
+            end
+        end
         local can_swing=pressure or e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
             and t+budget<(e.punish_until or 0)
         if not can_swing then
@@ -1267,7 +1367,7 @@ DST_MCP_Combat = function(api)
         if t<(e.next_attack or 0) or player.replica.combat:InCooldown() then return end
         if e.herd_stats and e.herd_stats.split and not e.opening then
             for _,other in pairs(e.opponents) do
-                if other.herd_separated and not other.dead and distance(other.x,other.z,target.x,target.z)<=sharing_radius() then
+                if other.herd_separated and not other.dead and distance(other.x,other.z,target.x,target.z)<=sharing_radius()+2 then
                     -- The idle partner may wander back between split and
                     -- first impact. Re-open the non-damaging pull immediately.
                     e.herd_retreat,e.herd_sole,e.herd_return_trigger=true,nil,nil

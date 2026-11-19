@@ -1018,18 +1018,32 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.7.5" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.7.9" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
+    local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
     pending("recover-only-lit-torch")
+    assert(#dispatched == pickup_start + 1 and dispatched[#dispatched].action == G.ACTIONS.PICKUP
+        and dispatched[#dispatched].target == torch, "Recovery must pick up the same torch that landed")
     items[1], nearby, torch.tags.INLIMBO = torch, {}, true
     local recovery_uses = #used
+    local transfer_busy = true
+    inv.classified = {IsBusy = function() return transfer_busy end}
+    assert(not controller:IsBusy())
+    pending("recover-only-lit-torch")
+    C.advance(0.6)
+    pending("recover-only-lit-torch")
+    assert(#used == recovery_uses and #dispatched == pickup_start + 1,
+        "A busy replicated inventory must keep recovery pending without equipping or picking twice")
+    transfer_busy = false
     pending("recover-only-lit-torch")
     assert(used[#used] == torch and #used == recovery_uses + 1, "Pickup must relight the actual recovered torch immediately")
     pending("recover-only-lit-torch")
     assert(#used == recovery_uses + 1, "Duplicate torch equip while waiting for the hand replica")
     equips.hands, items[1] = torch, nil
-    assert(result(exchange(nil), "recover-only-lit-torch").status == "succeeded")
+    local recovered = result(exchange(nil), "recover-only-lit-torch")
+    assert(recovered.status == "succeeded" and recovered.result.gained == 1 and #dispatched == pickup_start + 1)
+    inv.classified = nil
     G.TheWorld.state.phase = "day"
 
     -- Ignition rejects flammable neighbours, hidden survey and nighttime,
@@ -1576,7 +1590,7 @@ do
     e=pending("herd-short-leash").observation.local_control.encounter
     local first_turn=dispatched[#dispatched]
     assert(e.herd.bait.target_id=="2301" and e.herd.bait.herd_distance<4 and not e.herd.split
-        and first_turn.action==G.ACTIONS.WALKTO and first_turn.pos.x>2 and e.attempts==0,
+        and first_turn.action==G.ACTIONS.WALKTO and first_turn.pos.x>=1.9 and e.attempts==0,
         "The first observed passive herdmate must trigger a physical non-damaging turn immediately")
     px=first_turn.pos.x; C.advance(0.45); beef.animation,beef.tags.attack="atk_pre",true; C.frame()
     assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO and dispatched[#dispatched].pos.x<px,
@@ -1584,12 +1598,38 @@ do
     beef.animation,beef.tags.attack="idle",false; C.advance(0.65); C.frame()
     assert(pending("herd-short-leash").observation.local_control.encounter.attempts==0,
         "A missed bait inside the share circle must refresh the chase without returning a hit")
-    px,beef.x=-20,-22 -- Wilson is 29u from the partner, the struck beefalo is 31u away.
+    px,beef.x=-20.8,-24 -- Wilson is 29.8u from the partner, the struck beefalo is 33u away.
     C.frame(); e=pending("herd-short-leash").observation.local_control.encounter
     assert(e.herd.returned and e.herd.returned.trigger=="observed_recovery" and e.herd.returned.elapsed<0.1,
         "The struck animal's social circle, not Wilson's, gates the first safe counter")
     stop("herd-short-leash")
     px,beef.x,herd_member.x=0,2,-32
+
+    -- Actual shoreline geometry: Wilson on an overhang with the beefalo
+    -- 1.02u southwest, sea in the outward fan and firm land to the west.
+    do
+        local map=G.TheWorld.Map
+        local old_passable=map.IsPassableAtPoint
+        px,pz,beef.x,beef.z,herd_member.x,herd_member.z=0,0,-0.79,-0.65,-24,-20
+        secondary_chases=true; nearby={beef,herd_member}
+        exchange({id="herd-shore-shoulder",verb="attack",args={target_id="2301"}})
+        map.IsPassableAtPoint=function(_,x,_,z)
+            return x*x+z*z<0.05 or x < -2.5 or x<0 and math.abs(z)<0.15-x*0.3
+        end
+        secondary_chases=false; C.advance(0.6); C.frame()
+        local retreat=dispatched[#dispatched]
+        e=pending("herd-shore-shoulder").observation.local_control.encounter
+        local shoulder
+        for _,r in ipairs(e.trace) do if r.event=="herd_shore_exit" then shoulder=r end end
+        assert(shoulder and e.attempts==0 and retreat.action==G.ACTIONS.WALKTO and retreat.pos.x < -2,
+            "With water ahead Wilson must take the passable inland shoulder without attacking the pair")
+        local vx,vz=retreat.pos.x,retreat.pos.z
+        local along=math.max(0,math.min(1,(beef.x*vx+beef.z*vz)/(vx*vx+vz*vz)))
+        assert((beef.x-along*vx)^2+(beef.z-along*vz)^2>0.54^2,
+            "The last-resort shoulder must still clear the beefalo's centre")
+        map.IsPassableAtPoint=old_passable; stop("herd-shore-shoulder")
+        px,pz,beef.x,beef.z,herd_member.x,herd_member.z=0,0,2,0,-32,0
+    end
 
     -- Keep the lead in reach while both are still pursuing, before its
     -- six-second chase budget expires. A second rear attacker forbids hits.
@@ -1617,9 +1657,14 @@ do
         "A moving lead and visibly stranded targeted rear should change movement, not permit damage")
     px,beef.x,herd_member.visible=-27,-24,false; C.advance(1.0); C.frame()
     e=pending("herd-stranded-rear").observation.local_control.encounter
-    assert(not e.herd.split and e.attempts==0 and dispatched[#dispatched].pos.x>px,
-        "An unconfirmed hidden rear should turn Wilson toward its last observed area")
-    px,beef.x=-29,-26; C.advance(5.0); C.frame()
+    local first_look=dispatched[#dispatched].pos
+    assert(not e.herd.split and e.attempts==0 and first_look and first_look.x>=px-0.01
+        and (first_look.x>px+0.1 or math.abs(first_look.z-pz)>1),
+        "Checking the unseen partner should start with a clear step around the lead animal")
+    px,pz=first_look.x,first_look.z; C.advance(0.5); C.frame()
+    assert(dispatched[#dispatched].pos.x>px+0.25,
+        "The second unobstructed leg should approach the rear animal's last sighting")
+    px,pz,beef.x=-29,0,-26; C.advance(5.0); C.frame()
     e=pending("herd-stranded-rear").observation.local_control.encounter
     assert(e.herd.split and e.herd.split.evidence=="observed_stationary_nonpursuit_and_separation"
         and e.attempts==0,"A missed first sighting must neither run the herd offscreen nor invent a hit")
@@ -1650,8 +1695,21 @@ do
         secondary_chases=false
         C.frame(); C.advance(2.1); C.frame()
         e=pending("herd-nightfall").observation.local_control.encounter
+        assert(e.herd.bait and not e.herd.split and equips.hands.prefab=="torch",
+            "Crossing the alert radius alone must not place the night worksite against its edge")
+        -- The passive animal is still observable while returning home. The
+        -- lead closes to collision range before committing: create space now.
+        px,beef.x,herd_member.x=-14,-15.05,-44
+        C.advance(0.5); C.frame()
+        assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO and dispatched[#dispatched].pos.x>px+2,
+            "The non-damaging pull must leave collision range before the next windup")
+        px,beef.x=0,2
+        C.advance(0.5); C.frame()
+        e=pending("herd-nightfall").observation.local_control.encounter
         assert(e.herd.split and e.disengaging and e.attempts==0,
             "An isolated chaser without a work light must retain a mobile light")
+        assert(e.herd.split.player_to_partner>=43 and e.herd.split.herd_distance>38,
+            "The chosen torch site must leave room for both the fighting circle and the native swing")
         player.components.skilltreeupdater.IsActivated=function(_,key) return key=="wilson_torch_7" end
         player.components.playeractionpicker.GetPointSpecialActions=function(_,pos,item,right)
             assert(right and item==equips.hands)
@@ -1700,7 +1758,55 @@ do
         e=pending("herd-nightfall").observation.local_control.encounter
         assert(e.herd.returned and e.herd.returned.world_phase=="night" and e.herd.returned.trigger=="bait",
             "Nightfall latched a permanent escape across an observed single bait")
+        -- The partner rejoins at the worksite. Equip may take several frames
+        -- to replicate, while the close windup needs its dodge this frame.
+        local spare=entity(2322,"torch")
+        spare.replica.inventoryitem={classified={percentused={value=function() return 75 end}}}
+        local stranger=entity(2323,"torch",0.2,0)
+        stranger.action,landed.action="PICKUP","PICKUP"
+        nearby={beef,herd_member,stranger,landed}
+        local earlier_items,earlier_overflow=items,overflow
+        items,overflow={[91]=spare},{}
+        herd_member.x,secondary_chases=12,true
+        px,pz,beef.x,beef.z=0,0,8.7,0
+        beef.animation,beef.tags.attack="idle",false
+        C.advance(0.65); C.frame()
+        C.advance(2.5); C.frame()
+        assert(used[#used]==spare and equips.hands==axe,"Expected an unconfirmed portable light equip")
+        local lighting_actions=#dispatched
+        beef.x=2.2
+        beef.animation,beef.tags.attack="atk_pre",true
+        C.advance(0.1); C.frame()
+        assert(#dispatched>lighting_actions and dispatched[#dispatched].action==G.ACTIONS.WALKTO,
+            "A pending torch equip suppressed the immediate dodge under rendered light")
+        -- With no inventory torch left, close pursuit must not be interrupted
+        -- by a pickup. Once both animals give room, recover only Wilson's toss.
+        items[91]=nil
+        C.advance(0.55); C.frame()
+        for i=lighting_actions+1,#dispatched do
+            assert(dispatched[i].action~=G.ACTIONS.PICKUP,"Reached down for a torch during a close commitment")
+        end
+        beef.animation,beef.tags.attack="idle",false
+        beef.x,herd_member.x,landed.x=9,12,2.5
+        lighting_actions=#dispatched
+        C.advance(0.65); C.frame()
+        for i=lighting_actions+1,#dispatched do
+            assert(dispatched[i].action~=G.ACTIONS.PICKUP,"Picked a stranger's torch or reached beyond two units")
+        end
+        landed.x=1.5
+        lighting_actions=#dispatched
+        C.advance(0.65); C.frame()
+        local recovered=false
+        for i=lighting_actions+1,#dispatched do
+            if dispatched[i].action==G.ACTIONS.PICKUP then
+                assert(dispatched[i].target==landed,"Recovered a torch other than Wilson's own toss")
+                recovered=true
+            end
+        end
+        assert(recovered,"Failed to recover Wilson's reachable torch with both beefalo out of melee range")
+        items,overflow=earlier_items,earlier_overflow
         stop("herd-nightfall")
+        secondary_chases=false
         -- Losing the edge of the light during the subsequent standalone
         -- engagement must re-center the lit fight and preserve its opener.
         nearby={herd_member,fire}; herd_member.x=5
@@ -1714,6 +1820,32 @@ do
         equips.hands,items[90]=axe,nil; C.frame()
         assert(dispatched[#dispatched].action==G.ACTIONS.ATTACK,"The neutral second beefalo lost its opener after re-centering")
         stop("herd-second-night")
+
+        -- The first post-split strike can commit and clear during TOSS, before
+        -- either the light or axe is ready. Use the rest of that same window.
+        G.TheWorld.state.phase,secondary_chases="dusk",true
+        px,pz,beef.x,beef.z,herd_member.x=0,0,2,0,-32
+        nearby={beef,herd_member}
+        exchange({id="herd-bait-during-toss",verb="attack",args={target_id="2301"}})
+        G.TheWorld.state.phase,secondary_chases="night",false
+        equips.hands,items[90]=trail_torch,axe
+        C.frame()
+        px,beef.x=14,16
+        C.advance(0.6); C.frame()
+        assert(dispatched[#dispatched].action==G.ACTIONS.TOSS,"The isolated fight must start by placing its work light")
+        C.advance(0.35); beef.animation,beef.tags.attack="atk_pre",true; C.frame()
+        equips.hands=nil; player.IsInLight=function() return false end
+        C.advance(0.67); beef.animation,beef.tags.attack="idle",false; C.frame()
+        fire.x=px; nearby={beef,herd_member,fire}
+        player.IsInLight=function() return true end
+        C.advance(0.3); C.frame()
+        assert(used[#used]==axe,"The axe must be requested after the real light appears")
+        equips.hands,items[90]=axe,nil; C.advance(0.1); C.frame()
+        e=pending("herd-bait-during-toss").observation.local_control.encounter
+        assert(e.phase=="punish" and dispatched[#dispatched].action==G.ACTIONS.ATTACK
+            and e.herd.returned and e.herd.returned.trigger=="bait" and e.herd.returned.elapsed<2,
+            "Waiting for light and axe discarded a usable first-bait recovery window")
+        stop("herd-bait-during-toss")
         player.components.skilltreeupdater.IsActivated=skill
         player.components.playeractionpicker.GetPointSpecialActions=point_actions
         items[91],G.TheWorld.state.phase=nil,"day"

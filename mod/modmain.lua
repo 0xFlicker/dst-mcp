@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.7.5"
+local adapter_version = "0.7.9"
 local field_station = nil
 local combat = nil
 local combat_update = nil
@@ -907,13 +907,16 @@ local function owned_item(id)
     error("Item is no longer in this survivor's inventory")
 end
 
+local function inventory_busy(player)
+    local classified = player.replica.inventory.classified
+    return player:HasTag("busy") or classified and classified.IsBusy and classified:IsBusy()
+end
+
 local function native_item_action(item, wanted)
     local player, controller = require_player()
     if controller:IsBusy() then error("Player is busy; wait for the current animation") end
     local inv = player.replica.inventory
-    if player:HasTag("busy") or inv.classified and inv.classified.IsBusy and inv.classified:IsBusy() then
-        error("Inventory action is busy; wait for native crafting or item transfer to finish")
-    end
+    if inventory_busy(player) then error("Inventory action is busy; wait for native crafting or item transfer to finish") end
     if inv:GetActiveItem() then error("Put away the active cursor item before using inventory items") end
     local picker = player.components.playeractionpicker
     local actions = picker and picker:GetInventoryActions(item) or {}
@@ -963,6 +966,20 @@ local function equip_combat_torch()
     return true
 end
 
+local function recover_combat_torch(encounter, px, pz)
+    local torch = encounter.herd_torch and G.Ents[encounter.herd_torch]
+    if not torch or not visible(torch, 2) or torch:HasTag("activeprojectile") then return false end
+    for _, mob in pairs(encounter.opponents) do
+        if mob.visible and not mob.dead and (mob.targeting or mob.attacking)
+            and (mob.x-px)^2 + (mob.z-pz)^2 <= 6^2 then return false end
+    end
+    local action = action_for(torch)
+    if not action or action.action ~= G.ACTIONS.PICKUP then return false end
+    local x, _, z = torch.Transform:GetWorldPosition()
+    perform(action, torch, x, z)
+    return true
+end
+
 local function prepare_emergency_light()
     local world = world_state()
     if lifecycle() == "in_game" and world and world.phase == "night" then
@@ -983,7 +1000,7 @@ local function restore_emergency_light()
         report_error("Emergency torch could not be equipped after work stopped; immediate attention required")
         return
     end
-    if emergency_light.item_id or G.ThePlayer.components.playercontroller:IsBusy() then return end
+    if emergency_light.item_id or G.ThePlayer.components.playercontroller:IsBusy() or inventory_busy(G.ThePlayer) then return end
     local best
     for _, item in ipairs(data.items) do
         if item.prefab == "torch" and (item.percent or 0) > 0 and (not best or item.percent > best.percent) then best = item end
@@ -1132,7 +1149,7 @@ local function combat_world_phase()
     return state and state.phase
 end
 
-local function combat_ground(px, pz, x, z, lights, carried_light)
+local function combat_terrain(px, pz, x, z)
     local player, map = G.ThePlayer, G.TheWorld and G.TheWorld.Map
     if not map or not player.CanSeePointOnMiniMap then return false end
     local steps = math.max(1, math.ceil(math.sqrt((x - px)^2 + (z - pz)^2)))
@@ -1140,11 +1157,36 @@ local function combat_ground(px, pz, x, z, lights, carried_light)
         local sx, sz = px + (x - px) * i / steps, pz + (z - pz) * i / steps
         if not player:CanSeePointOnMiniMap(sx, 0, sz) or not map:IsPassableAtPoint(sx, 0, sz) then return false end
     end
+    return true
+end
+
+local function combat_ground(px, pz, x, z, lights, carried_light)
+    if not combat_terrain(px, pz, x, z) then return false end
     if carried_light or combat_world_phase() ~= "night" then return true end
     for _, light in ipairs(lights) do
         if light_covers_segment(light, px, pz, x, z) then return true end
     end
     return false
+end
+
+local function combat_room(x, z)
+    -- This score ranks destinations. The actual leg still uses the exact
+    -- coordinates, live light and creature clearances before moving.
+    local e = combat.encounter
+    x, z = math.floor(x + 0.5), math.floor(z + 0.5)
+    local key = tostring(x) .. "," .. tostring(z)
+    e.terrain_room = e.terrain_room or {}
+    local known = e.terrain_room[key]
+    if known and now() < known.expires then return known.count end
+    local count = 0
+    if combat_terrain(x, z, x, z) then
+        for direction = 0, 7 do
+            local angle = direction * math.pi / 4
+            if combat_terrain(x, z, x + 3*math.cos(angle), z + 3*math.sin(angle)) then count = count + 1 end
+        end
+    end
+    e.terrain_room[key] = {count = count, expires = now() + 2}
+    return count
 end
 
 local function combat_clearance(mobs, px, pz, x, z)
@@ -1263,6 +1305,7 @@ combat = new_combat({
         if not equip_combat_torch() then error("Dark encounter has no usable owned torch; retain control and seek lit terrain") end
     end,
     world_phase = combat_world_phase,
+    room = combat_room,
     herd_light_ready = function(escaping, target)
         if combat_world_phase() ~= "night" then return true end
         local player, e, t = G.ThePlayer, combat.encounter, now()
@@ -1287,13 +1330,17 @@ combat = new_combat({
         -- A successful TOSS request can leave the item in HANDS for several
         -- replicas, then leave both hands and the ground apparently empty in
         -- flight. Wait for rendered light before making any equipment decision.
-        if e.herd_toss_at and t - e.herd_toss_at < 10 then return false, "light_pending" end
-        if t < (e.herd_light_retry or 0) or player.components.playercontroller:IsBusy() then return false, "light_pending" end
+        local lit_escape = escaping and lit
+        -- Inventory retries can wait half a second. A dodge under an already
+        -- rendered light must still run on the frame the beefalo commits.
+        if e.herd_toss_at and t - e.herd_toss_at < 10 then return lit_escape, "light_pending" end
+        if t < (e.herd_light_retry or 0) or player.components.playercontroller:IsBusy() then return lit_escape, "light_pending" end
         e.herd_light_retry = t + 0.5
         if not holding then
             local ok, equipped = pcall(equip_combat_torch)
-            if not ok then e.last_error = tostring(equipped); return false, "light_pending" end
-            if equipped then return false, "light_pending" end
+            if not ok then e.last_error = tostring(equipped); return lit_escape, "light_pending" end
+            if equipped then return lit_escape, "light_pending" end
+            if lit_escape and recover_combat_torch(e, px, pz) then return false, "light_pending" end
             return lit, "no_work_light"
         end
         -- Place a light only once the herd has split and Wilson has a named
@@ -1304,7 +1351,7 @@ combat = new_combat({
         end
         local ok, reason = pcall(toss_held_torch, player, px, pz)
         if not ok then e.last_error = tostring(reason); return false, "no_work_light" end
-        e.herd_toss_at = t
+        e.herd_torch, e.herd_toss_at = holding.GUID, t
         return false, "light_pending"
     end,
     clearance = combat_clearance,
@@ -1531,7 +1578,7 @@ local function update_action()
             if world and world.phase == "night" and not (hands and hands.prefab == "torch" and (hands.percent or 0) > 0) then
                 -- Picking up the only work light also extinguishes it. Verify
                 -- the native hand equip before releasing this command.
-                if not job.equipping and not G.ThePlayer.components.playercontroller:IsBusy() then
+                if not job.equipping and not G.ThePlayer.components.playercontroller:IsBusy() and not inventory_busy(G.ThePlayer) then
                     local torch = owned_item(tostring(job.target_id))
                     native_item_action(torch, "EQUIP")
                     job.equipping = true

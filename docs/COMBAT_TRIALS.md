@@ -125,6 +125,16 @@ retaining failure evidence and archiving the affected owned saves first.
 
 ## Status
 
+Adapter **0.7.9** passed consecutive 90-degree and 180-degree dusk
+two-beefalo trials on Mac with Lag Compensation OFF. Both animals initially
+targeted Wilson. After one dropped pursuit he turned back at night, baited
+the other, and swung 2.10 and 1.77 seconds after safe separation. The server
+credited him with both kills in each round. He took one hit per round.
+The same build passed daylight trials at 0 and 90 degrees without taking
+damage. Wilson swung 0.27 and 0.07 seconds after separation respectively,
+using the open recovery window both times. He landed zero strikes on a
+pursuing pair across all four rounds. [Mac herd trial results](../validation.herd.mac.json)
+
 Adapter **0.5.11** passed three ordinary-spider group fights with zero hits and
 three mixed spider/warrior fights with one hit each. Complete traces confirm
 first-strike initiative: the first spider died before any enemy attack committed
