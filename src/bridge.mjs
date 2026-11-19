@@ -22,6 +22,7 @@ export class GameBridge {
     this.active = null;
     this.pendingStop = null;
     this.disengage = null;
+    this.viewerMapEnabled = false;
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
   }
@@ -60,6 +61,17 @@ export class GameBridge {
       intent: this.disengage?.owner_id === owner && owner ? 'disengage' : owner ? 'run' : 'release' };
   }
 
+  viewerMapAllowed() {
+    const task = this.tasks.active;
+    const plan = task?.plan;
+    if (!this.viewerMapEnabled || this.active?.verb !== 'move_to' || task?.child !== this.active.id
+      || !plan || this.lifecycle !== 'in_game' || this.pendingStop || this.disengage
+      || this.localSuspended() || this.foreignOwner() || task.emergency_retreat
+      || ['hunt', 'scout', 'recover', 'retreat'].includes(task.goal.type)
+      || plan.safety || plan.detour || plan.combat_target || plan.emergency_escape) return false;
+    return Boolean(task.goal.type === 'travel' || plan.exploration || plan.navigation);
+  }
+
   expire() {
     // During a transport gap the client may have entered defense since the last
     // packet. Do not queue a stop based on an obsolete view of that encounter.
@@ -93,6 +105,7 @@ export class GameBridge {
       runtime_build: this.runtimeBuild,
       session: this.session, age_ms: age, lifecycle: this.lifecycle,
       observation: this.observation,
+      viewer_map_enabled: this.viewerMapEnabled,
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
         : this.observation.local_control?.paused ? 'paused' : this.localEncounter() ? 'defending' : this.ownerId() ? 'active' : 'idle' },
@@ -238,7 +251,7 @@ export class GameBridge {
       previousControl = null;
       this.trace({ event: 'session', session: data.session });
     }
-    if (data.seq <= this.sequence) return { ack_seq: data.seq, command: null, control: this.control() };
+    if (data.seq <= this.sequence) return { ack_seq: data.seq, command: null, control: this.control(), viewer_map_enabled: false };
     this.sequence = data.seq;
     this.lastSeen = this.clock();
     this.lifecycle = data.lifecycle;
@@ -288,6 +301,6 @@ export class GameBridge {
       command = { id: job.id, verb: job.verb, args: job.args, owner_id: job.owner_id };
     }
     this.trace({ event: 'observation', session: this.session, seq: data.seq, lifecycle: this.lifecycle, observation: this.observation });
-    return { ack_seq: data.seq, command, control: this.control() };
+    return { ack_seq: data.seq, command, control: this.control(), viewer_map_enabled: this.viewerMapAllowed() };
   }
 }

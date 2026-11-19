@@ -59,6 +59,12 @@ export function createMcp(bridge) {
       world_key: bridge.tasks.navigationKey, nodes, edges, resources, structures, frontiers,
       station_surveys: station_surveys ?? [], coverage, searched, destinations };
   });
+  register('dst_viewer_map', 'Enable or disable occasional audience map views during peaceful managed travel. Defaults off when the bridge starts. Can be changed during play without stopping the current action. dst_observe reports the setting and client display state.', {
+    enabled: z.boolean(),
+  }, ({ enabled }) => {
+    bridge.viewerMapEnabled = enabled;
+    return { enabled };
+  });
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),

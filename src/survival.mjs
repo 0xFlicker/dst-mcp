@@ -2,6 +2,7 @@ import { belowStandingLimit, collectionOrders, mushroomProducts, orderedSource, 
 import { alchemyBatch } from './recipe-batch.mjs';
 import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } from './station-route.mjs';
 import { choosePrototyper, packForDeparture, prototypers } from './station-policy.mjs';
+import { surveyBaseSites } from './base-site.mjs';
 import { searchSector, currentFrontier, guardSiteOnApproach, guardSiteAt, isIdleResidentPig, mobileHazardOnApproach } from './navigation.mjs';
 
 // Goal planning runs beside the MCP server. Every action still goes through the
@@ -1238,6 +1239,48 @@ function planSurvivalStep(observation, goal, memory = {}) {
       }
       return blocked(`The native builder cannot currently craft ${name}; check its technology and recipe requirements.`, { deficits });
     }
+    let craftReason = `Craft ${name} using the native builder.`;
+    if (name === 'researchlab2') {
+      const assess = surveyBaseSites(observation, memory.navigation);
+      const placement = recipe.placement;
+      const here = validPoint(placement) ? assess(placement) : { reason: 'no verified placement', clearance: Infinity };
+      if (here.reason) {
+        if (!recipe.buffered) return command('precraft', { recipe: name },
+          `Buffer the alchemy engine at science before leaving this site (${here.reason}).`, { preparing: name });
+        const reason = `Carry the buffered alchemy engine to a better site (${here.reason}).`;
+        const surveyed = new Set();
+        const sites = [];
+        // Price distinct, walked sites. Recheck the native placement after
+        // arrival so a remembered site never becomes a remote build command.
+        for (const node of [...list(memory.navigation?.nodes)].reverse()) {
+          if (distance(node, observation.player) <= 6 || !node.terrain_class) continue;
+          const sector = searchSector(node);
+          if (surveyed.has(sector)) continue;
+          const scored = assess(node);
+          if (scored.reason) continue;
+          surveyed.add(sector);
+          sites.push({ node, value: scored.access * 12 - distance(node, observation.player) });
+        }
+        for (const { node } of sites.sort((a, b) => b.value - a.value)) {
+          const plan = returnTo(node.id, reason);
+          if (plan) return plan;
+        }
+        // Without an eligible walked site, take a freshly surveyed step
+        // away from the strongest exclusion before ordinary exploration.
+        if (here.clearance <= 0) {
+          const options = list(observation.exploration_points).filter(p => validPoint(p) && p.passable === true
+            && distance(p, observation.player) >= 4 && distance(p, observation.player) <= 12.01
+            && !routeThreat(p) && !crossesCollider(list(observation.obstacles), observation.player, p)
+            && !list(memory.failed_moves).some(f => distance(f, p) < 3))
+            .map(p => ({ p, clearance: assess(p).clearance })).sort((a, b) => b.clearance - a.clearance);
+          if (options[0]?.clearance > assess(observation.player).clearance + 1)
+            return command('move_to', { x: options[0].p.x, z: options[0].p.z }, reason);
+        }
+        return explore(reason, [{ prefab: 'base_site', amount: 1 }], nextChain);
+      }
+      craftReason = `Place the alchemy engine on surveyed ${here.terrain}.`;
+      if (here.nearby.length) craftReason += ` Nearby access includes ${here.nearby.join(', ')}.`;
+    }
     // Only establish stationary light when the next action really is a craft.
     // Missing ingredients and prototyper returns are travel, so preparing a
     // light before them would spend a torch and immediately abandon it.
@@ -1249,7 +1292,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (memory.autumn_progression && name === 'researchlab' && !structures.some(station =>
       ['firepit', 'researchlab2'].includes(station.prefab) && distance(station, observation.player) <= 12)) args.temporary = true;
     if (recipe.structure && validPoint(recipe.placement)) Object.assign(args, { x: recipe.placement.x, z: recipe.placement.z });
-    return command('craft', args, `Craft ${name} using the native builder.`, { preparing: name, deficits,
+    return command('craft', args, craftReason, { preparing: name, deficits,
       ...(atNight && !safety && name !== 'torch' ? { workspace: { x: observation.player.x, z: observation.player.z } } : {}) });
   }
 

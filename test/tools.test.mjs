@@ -46,7 +46,14 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 23);
+    assert.equal(tools.length, 24);
+    assert.ok(tools.some(tool => tool.name === 'dst_viewer_map'));
+    assert.equal((await client.callTool({ name: 'dst_viewer_map', arguments: { enabled: 'yes' } })).isError, true);
+    for (const enabled of [true, false]) {
+      const result = await client.callTool({ name: 'dst_viewer_map', arguments: { enabled } });
+      assert.deepEqual(result.structuredContent, { enabled });
+      assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.viewer_map_enabled, enabled);
+    }
     for (const name of ['dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }

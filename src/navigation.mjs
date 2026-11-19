@@ -1,4 +1,5 @@
 import { mushroomPickPhase } from './orders.mjs';
+import { baseLandmarks } from './base-site.mjs';
 
 // World-bound player memory. Edges come only from consecutive observed player
 // positions; a remembered resource is a place to look again, never an action ID.
@@ -23,10 +24,12 @@ const landmarkWork = {
   pighouse: ['HAMMER'], pighead: ['HAMMER'],
   livingtree: ['CHOP', 'DIG'], livingtree_halloween: ['CHOP', 'DIG'],
 };
-const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab);
+const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab) || baseLandmarks.has(prefab);
 const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
-const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 3
-  : target.prefab === 'livingtree' || target.prefab === 'livingtree_halloween' ? 2 : landmarkWork[target.prefab] ? 1 : 0;
+const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 4
+  : ['multiplayer_portal', 'multiplayer_portal_moonrock'].includes(target.prefab) ? 3
+  : target.prefab === 'livingtree' || target.prefab === 'livingtree_halloween' ? 2
+  : landmarkWork[target.prefab] || baseLandmarks.has(target.prefab) ? 1 : 0;
 const stationSurveyRadius = 64;
 const stationSurveyLimit = 512;
 const gridExtents = ({ x, z, min_x, max_x, min_z, max_z }) => ({ x, z, min_x, max_x, min_z, max_z });

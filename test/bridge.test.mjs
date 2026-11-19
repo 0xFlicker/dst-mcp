@@ -12,6 +12,33 @@ const mappedPacket = (session, seq, x, world = 'save', local_control) => ({
   },
 });
 
+test('viewer map permits only the active peaceful travel leg and can be switched off mid-walk', () => {
+  const b = new GameBridge();
+  let sequence = 0;
+  const frame = (local_control, results = []) => b.exchange({ ...packet('client', ++sequence, 'in_game', results),
+    observation: { lifecycle: 'in_game', player: { x: 0, z: 0, controls_enabled: true, health: { current: 150 }, hunger: { current: 100 } },
+      world: { day: 2, phase: 'day' }, targets: [], local_control,
+      inventory: { counts: { torch: 1 }, items: [{ item_id: '10', prefab: 'torch', percent: 1, location: 'inventory' }], equipped: {} } } });
+  assert.equal(frame().viewer_map_enabled, false);
+  const task = b.tasks.start({ type: 'travel', waypoints: [{ x: 48, z: 0 }] });
+  const walk = frame();
+  assert.equal(walk.command.verb, 'move_to');
+  assert.equal(walk.viewer_map_enabled, false);
+  b.viewerMapEnabled = true;
+  assert.equal(frame().viewer_map_enabled, true);
+  assert.equal(frame({ owner_id: task.id, encounter: { active: true } }).viewer_map_enabled, false);
+  b.viewerMapEnabled = false;
+  const disabled = frame();
+  assert.equal(disabled.viewer_map_enabled, false);
+  assert.equal(disabled.command.id, walk.command.id);
+  b.viewerMapEnabled = true;
+  const stop = b.command('stop', {});
+  assert.equal(frame().viewer_map_enabled, false);
+  frame(null, [{ id: stop.id, status: 'succeeded' }]);
+  b.command('move_to', { x: 16, z: 0 });
+  assert.equal(frame().viewer_map_enabled, false, 'Raw movement has no managed safety context');
+});
+
 test('every fresh packet captures witnessed map memory during native combat and orphaned ownership', () => {
   const b = new GameBridge();
   let captures = 0, planning = 0;

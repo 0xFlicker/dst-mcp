@@ -30,6 +30,7 @@ function state(counts) {
     inventory: { counts: { twigs: 2, cutgrass: 2, torch: 1, ...counts },
       items: [{ item_id: 'torch', prefab: 'torch', count: 1, percent: 0.9, location: 'inventory' }], equipped: {}, full: false },
     structures: [{ prefab: 'researchlab', target_id: 'lab', x: 10, z: 0, approach: { reachable: true, x: 8, z: 0 } }],
+    map_samples: [[1, 0], [13, 0], [-11, 0], [1, 12]].map(([x, z]) => ({ x, z, terrain_class: 'forest', passable: true })),
     recipes: observedRecipes(), targets: [], threats: [], exploration_points: [{ x: 5, z: 0 }],
   };
 }

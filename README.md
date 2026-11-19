@@ -85,6 +85,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | --- | --- |
 | `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, active command |
 | `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
+| `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults off. |
 | `dst_join` | Join `127.0.0.1:10999` from the authenticated main menu |
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |

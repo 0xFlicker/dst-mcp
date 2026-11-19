@@ -17,7 +17,8 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.7.9"
+local adapter_version = "0.8.0"
+local viewer = {permitted = false, count = 0}
 local field_station = nil
 local combat = nil
 local combat_update = nil
@@ -31,6 +32,8 @@ local disconnected = false
 local on_network_disconnect = G.OnNetworkDisconnect
 G.OnNetworkDisconnect = function(...)
     disconnected = true
+    viewer.permitted = false
+    viewer.close("disconnected")
     return on_network_disconnect(...)
 end
 local performance = nil
@@ -81,6 +84,8 @@ local hammer_products = {pighead = {"pigskin", "twigs"}, pighouse = {"pigskin", 
 local structure_names = {researchlab = true, researchlab2 = true, campfire = true, firepit = true, spiderden = true,
     pighouse = true, pighead = true, pigking = true, resurrectionstone = true, tallbirdnest = true,
     livingtree = true, livingtree_halloween = true}
+local site_landmarks = {multiplayer_portal = true, multiplayer_portal_moonrock = true, wormhole = true,
+    cave_entrance = true, cave_entrance_open = true, rock_moon = true, rock_moon_shell = true}
 -- Public species definitions are available to the client; never read a
 -- creature/item's authoritative edible, health, fuel, or AI components.
 local function food_values(prefab)
@@ -121,7 +126,10 @@ local function finish(id, status, result, message)
             dodges = active.dodges or 0, dodge_resumes = active.dodge_resumes or 0, phase = active.phase or "approach"}
     end
     results[#results + 1] = {id = id, status = status, result = result, error = message}
-    if active and active.id == id then active = nil end
+    if active and active.id == id then
+        viewer.close("action_finished")
+        active = nil
+    end
 end
 
 local function screen()
@@ -137,6 +145,82 @@ local function lifecycle()
     if current and current.name == "LobbyScreen" and current.cb then return "character_select" end
     if G.TheWorld then return "loading" end
     return "frontend"
+end
+
+-- The Tab screen takes focus and may autopause. Reuse its native map texture
+-- in a passive HUD child; the controller and manual Tab retain their usual UI.
+function viewer.close(reason)
+    viewer.run = nil
+    if not viewer.widget then return end
+    local widget, source = viewer.widget, viewer.source
+    viewer.widget, viewer.source = nil, nil
+    viewer.last_reason = reason
+    viewer.last_duration = now() - viewer.opened
+    viewer.cooldown = now() + 90
+    local ok, message = pcall(function()
+        if widget.inst:IsValid() then widget:Kill() end
+    end)
+    if not ok then report_error("Viewer map widget cleanup: " .. tostring(message)) end
+    -- The normal map may have opened since our last tick, including underneath
+    -- another screen. Its renderer now belongs to the game until Tab closes.
+    ok, message = pcall(function()
+        if source and source:IsValid() and source.MiniMap:IsVisible()
+            and not G.TheFrontEnd:GetOpenScreenOfType("MapScreen") then
+            source.MiniMap:ToggleVisibility()
+        end
+    end)
+    if not ok then report_error("Viewer map texture cleanup: " .. tostring(message)) end
+end
+
+function viewer.tick()
+    local t, player, current = now(), G.ThePlayer, screen()
+    if not active or active.verb ~= "move_to" or not last_ack or t-last_ack > 1
+        or lifecycle() ~= "in_game" or not combat:allows(active.owner_id)
+        or combat.encounter or combat.paused or emergency_light or resume_after_combat
+        or not viewer.safe or not current or current ~= player.HUD
+        or not player.components.playercontroller:IsEnabled() or player.components.playercontroller:IsBusy()
+        or not player:HasTag("moving") then
+        viewer.close("travel_interrupted")
+        return
+    end
+    local phase = G.TheWorld.state and G.TheWorld.state.phase
+    if phase ~= "day" and phase ~= "dusk" then viewer.close("light"); return end
+    if viewer.cooldown and t < viewer.cooldown then return end
+    local x, _, z = player.Transform:GetWorldPosition()
+    local remaining = math.sqrt((active.x-x)^2 + (active.z-z)^2)
+    local run = viewer.run
+    if not run then
+        viewer.run = {at=t, last_progress=t, start=remaining, closest=remaining}
+        return
+    end
+    if remaining <= run.closest-0.25 then run.closest, run.last_progress = remaining, t end
+    if t-run.last_progress >= 0.75 then viewer.close("stalled"); return end
+    if viewer.widget then
+        viewer.travelled = math.max(0, viewer.start_distance-remaining)
+        if t-viewer.opened >= 4 then viewer.close("completed") end
+        return
+    end
+    local elapsed, progress = t-run.at, run.start-remaining
+    -- Leave enough travel in this same command for the complete four-second
+    -- view. Short corrections or apparent movement into a blocker never open it.
+    if elapsed < 0.5 or progress < 2.5 or remaining < 1+4*math.max(5, progress/elapsed) then return end
+    local source = G.TheWorld.minimap
+    local controller = player.components.playercontroller
+    if not source or not source.MiniMap or source.MiniMap:IsVisible() or not controller:IsMapControlsEnabled() then return end
+    local widget = G.require("widgets/mapwidget")(player)
+    viewer.widget, viewer.opened, viewer.start_distance, viewer.travelled = widget, t, remaining, 0
+    player.HUD:AddChild(widget)
+    widget:StopUpdating() -- MapWidget's update is for mouse dragging.
+    widget:SetClickable(false)
+    widget.bg:SetClickable(false)
+    widget.img:SetClickable(false)
+    widget.centerreticle:SetClickable(false)
+    widget.centerreticle:Hide()
+    viewer.source = source
+    source.MiniMap:ToggleVisibility()
+    widget:UpdateTexture()
+    widget:MoveToFront()
+    viewer.count = viewer.count + 1
 end
 
 local function inventory()
@@ -638,7 +722,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
@@ -699,6 +783,7 @@ local function observe()
     state.world = world_state()
     state.recipes = recipes()
     state.lights = stationary_lights()
+    local scorch_marks = {}
     for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, 35)) do
         if visible(entity) then
             local tx, _, tz = entity.Transform:GetWorldPosition()
@@ -723,7 +808,8 @@ local function observe()
                 record.ignitable = kind == "CHOP" and isolated_tree(entity)
                 state.targets[#state.targets + 1] = record
             end
-            if structure_names[entity.prefab] then
+            if entity.prefab == "burntground" then scorch_marks[#scorch_marks + 1] = record end
+            if structure_names[entity.prefab] or site_landmarks[entity.prefab] then
                 if entity.prefab == "researchlab" or entity.prefab == "researchlab2" then
                     record.approach = station_approach(player, tx, tz)
                     if packable_station(entity) then record.packable = true end
@@ -774,6 +860,18 @@ local function observe()
     -- distinguishes already known ground from actual fog boundaries.
     local map = G.TheWorld and G.TheWorld.Map
     if map and player.CanSeePointOnMiniMap and player.player_classified then
+        -- Natural meteor clearings have scorched dirt and boulders. Ordinary
+        -- burnt ground alone (including a player fire) is ambiguous.
+        for _, mark in ipairs(scorch_marks) do
+            if player:CanSeePointOnMiniMap(mark.x, 0, mark.z) and terrain_at(map, mark.x, mark.z).terrain_type == "DIRT" then
+                local rocks = 0
+                for _, target in ipairs(state.targets) do
+                    if (target.prefab == "rock1" or target.prefab == "rock2")
+                        and (target.x-mark.x)^2 + (target.z-mark.z)^2 <= 24^2 then rocks = rocks + 1 end
+                end
+                if rocks >= 2 then state.structures[#state.structures + 1] = mark end
+            end
+        end
         if player:CanSeePointOnMiniMap(x, 0, z) then
             local passable, overhang = land_passability(map, x, z)
             state.terrain = terrain_at(map, x, z, passable, overhang)
@@ -878,6 +976,7 @@ local function perform(action, target, x, z, right, held)
 end
 
 local function stop_player()
+    viewer.close("stopped")
     local player = G.ThePlayer
     local controller = player and player.components.playercontroller
     if not controller then return end
@@ -1484,6 +1583,7 @@ local function install_manual_takeover()
         "CONTROL_CONTROLLER_ACTION","CONTROL_CONTROLLER_ALTACTION","CONTROL_CONTROLLER_USE_ITEM_ON_SELF",
         "CONTROL_CONTROLLER_USE_ITEM_ON_SCENE","CONTROL_CONTROLLER_DROP","CONTROL_DROP"}
     input.OnControl = function(this,control,down,...)
+        if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
         if down and not inspecting_map() and (combat.owner_id or combat.encounter) then
             for _,name in ipairs(controls) do
                 if G[name] and control == G[name] then combat:cancel("Manual gameplay input took control"); break end
@@ -1835,7 +1935,7 @@ local function execute(command)
         if (args.x - px)^2 + (args.z - pz)^2 > 64^2 then error("Destination is more than 64 world units away; use shorter waypoints") end
         local action = G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(args.x, 0, args.z))
         perform(action, nil, args.x, args.z)
-        active = {id = command.id, verb = command.verb, x = args.x, z = args.z, deadline = now() + 30}
+        active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z, deadline = now() + 30}
     elseif command.verb == "harvest" then
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]
@@ -2046,6 +2146,11 @@ local function exchange()
         report_error(observation)
         observation = {lifecycle = lifecycle(), last_error = last_error, observation_failed = true}
     end
+    viewer.safe = observed and observation.lifecycle == "in_game" and observation.player ~= nil
+        and #observation.threats == 0 and observation.player.in_light == true
+    if not viewer.safe then viewer.close("unsafe") end
+    observation.viewer_map = {visible = viewer.widget ~= nil, count = viewer.count, last_close_reason = viewer.last_reason,
+        last_duration = viewer.last_duration, travel_distance = viewer.travelled}
     started = G.walltime()
     local payload = json.encode_compliant({session = session, seq = seq, lifecycle = lifecycle(), observation = observation, results = results})
     sample.encode_ms = (G.walltime() - started) * 1000
@@ -2061,6 +2166,8 @@ local function exchange()
         if not ok or type(response) ~= "table" then report_error("Bridge returned invalid JSON"); return end
         if response.ack_seq ~= sent_seq then report_error("Bridge response did not acknowledge this observation"); return end
         last_ack = now()
+        viewer.permitted = response.viewer_map_enabled == true
+        if not viewer.permitted then viewer.close("permission_ended") end
         combat:control(response.control)
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
@@ -2149,6 +2256,14 @@ AddGamePostInit(function()
     work_watchdog = G.TheGlobalInstance:DoStaticPeriodicTask(0.1, function()
         watchdog_ticks = watchdog_ticks + 1
         local started = G.walltime()
+        if viewer.permitted then
+            local checked, message = pcall(viewer.tick)
+            if not checked then
+                viewer.close("render_error")
+                viewer.cooldown = now() + 90
+                report_error("Viewer map update: " .. tostring(message))
+            end
+        end
         if emergency_light then
             local restored, message = pcall(restore_emergency_light)
             if not restored then emergency_light = nil; report_error("Emergency light failed: " .. tostring(message)) end

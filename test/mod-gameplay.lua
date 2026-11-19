@@ -1018,7 +1018,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.7.9" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.8.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -2455,6 +2455,101 @@ do
         "Closing map left travel stopped")
     pending("mapped-travel"); stop("mapped-travel")
 
+    -- Viewer maps use a passive HUD child. The fake native renderer deliberately
+    -- changes no locomotion or focus; either gameplay call would be observable.
+    do
+        local old_hud, old_require = player.HUD, G.require
+        local open_screen, mw, render_count = false, nil, 0
+        local function hud()
+            C.screen("HUD")
+            player.HUD = G.TheFrontEnd:GetActiveScreen()
+            player.HUD.AddChild = function(_, child) return child end
+        end
+        hud()
+        G.TheFrontEnd.GetOpenScreenOfType = function(_, name)
+            return name == "MapScreen" and G.TheFrontEnd:GetActiveScreen().name == name
+        end
+        G.TheWorld.minimap = {IsValid = function() return true end, MiniMap = {
+            IsVisible = function() return open_screen end,
+            ToggleVisibility = function() open_screen = not open_screen end,
+        }}
+        controller.IsMapControlsEnabled = function() return true end
+        G.require = function(name)
+            assert(name == "widgets/mapwidget")
+            return function()
+                local function part()
+                    return {SetClickable = function(self, flag) self.clickable = flag end,
+                        Hide = function(self) self.hidden = true end}
+                end
+                mw = part()
+                mw.bg, mw.img, mw.centerreticle = part(), part(), part()
+                mw.inst = {IsValid = function() return true end}
+                mw.StopUpdating = function(self) self.stopped = true end
+                mw.Kill = function(self) self.dead = true end
+                mw.UpdateTexture = function() assert(open_screen); render_count = render_count+1 end
+                mw.MoveToFront = function() end
+                return mw
+            end
+        end
+        local function travel(id, length)
+            px, pz, nearby, player_tags.moving = 0, 0, {}, true
+            exchange({id=id, verb="move_to", args={x=length, z=0}})
+        end
+        local function advance(ticks)
+            for _ = 1,ticks do
+                px = px + 1.5
+                exchange(nil)
+                C.watchdog()
+            end
+        end
+        travel("viewer-disabled",60); advance(6)
+        assert(render_count==0); stop("viewer-disabled")
+        C.viewer_map(true)
+        travel("viewer-short-leg",9); advance(4)
+        assert(render_count==0); stop("viewer-short-leg")
+        travel("viewer-readable",60)
+        local before_show = #dispatched
+        advance(6)
+        local sample = pending("viewer-readable").observation
+        assert(sample.viewer_map.visible and sample.viewer_map.count==1 and sample.screen=="HUD")
+        assert(mw.stopped and mw.clickable==false and mw.bg.clickable==false and mw.img.clickable==false
+            and mw.centerreticle.clickable==false and mw.centerreticle.hidden)
+        assert(sample.player.controls_enabled and not sample.local_control.paused)
+        advance(17)
+        sample = pending("viewer-readable").observation.viewer_map
+        assert(not sample.visible and sample.last_close_reason=="completed" and sample.last_duration>=4
+            and sample.travel_distance>10 and mw.dead and not open_screen and #dispatched==before_show)
+        stop("viewer-readable")
+        travel("viewer-cooldown",60); advance(8)
+        assert(render_count==1); stop("viewer-cooldown")
+        C.advance(91)
+        travel("viewer-night",60); advance(6); assert(render_count==2 and open_screen)
+        G.TheWorld.state.phase="night"; C.watchdog()
+        assert(mw.dead and not open_screen and not pending("viewer-night").observation.viewer_map.visible)
+        G.TheWorld.state.phase="day"; stop("viewer-night")
+        C.advance(91)
+        travel("viewer-stall",60); advance(6); assert(render_count==3 and open_screen)
+        for _=1,4 do exchange(nil); C.watchdog() end
+        assert(not open_screen and pending("viewer-stall").observation.viewer_map.last_close_reason=="stalled")
+        stop("viewer-stall"); C.advance(91)
+        travel("viewer-user-map",60); advance(6); assert(render_count==4 and open_screen)
+        C.screen("MapScreen"); C.watchdog()
+        assert(mw.dead and open_screen and G.TheFrontEnd:GetActiveScreen().name=="MapScreen")
+        hud(); open_screen=false; stop("viewer-user-map")
+        C.advance(91)
+        travel("viewer-threat",60); advance(6); assert(render_count==5 and open_screen)
+        nearby={bird}
+        assert(not pending("viewer-threat").observation.viewer_map.visible and mw.dead and not open_screen)
+        nearby={}; stop("viewer-threat"); C.advance(91)
+        travel("viewer-toggle-off",60); advance(6); assert(render_count==6 and open_screen)
+        C.viewer_map(false)
+        pending("viewer-toggle-off")
+        assert(mw.dead and not open_screen and not pending("viewer-toggle-off").observation.local_control.paused)
+        stop("viewer-toggle-off")
+        player_tags.moving, px, pz = false, 0, 0
+        G.TheWorld.minimap, player.HUD, G.require = nil, old_hud, old_require
+    end
+
     -- UI-only map inspection pauses without revoking. Physical movement wins
     -- before native dispatch and stale run headers cannot rearm that owner.
     nearby={bird}
@@ -2992,6 +3087,24 @@ do
     end
     revealed_radius = 100
     C.world_id("test-world-save-a")
+    do
+        local scorch = entity(7430, "burntground", 1, 0)
+        local vein, boulder = entity(7431, "rock2", 4, 0), entity(7432, "rock1", 6, 0)
+        vein.tags.MINE_workable, boulder.tags.MINE_workable = true, true
+        px, pz = 0, 0
+        G.TheWorld.Map.GetTileAtPoint = function(_, x, _, z) assert_revealed(x,z); return 42 end
+        G.INVERTED_WORLD_TILES = {[42] = "DIRT"}
+        nearby = {scorch, vein}
+        assert(#exchange(nil).observation.structures == 0, "One boulder beside scorched dirt is ambiguous")
+        nearby = {scorch, vein, boulder, entity(7433, "wormhole", 10, 0), entity(7434, "multiplayer_portal", 12, 0),
+            entity(7435, "cave_entrance_open", 15, 0), entity(7436, "rock_moon", 14, 1)}
+        local landmarks = {}
+        for _, sighting in ipairs(exchange(nil).observation.structures) do landmarks[sighting.prefab] = true end
+        assert(landmarks.burntground and landmarks.wormhole and landmarks.multiplayer_portal and landmarks.cave_entrance_open and landmarks.rock_moon)
+        G.INVERTED_WORLD_TILES = {[42] = "GRASS"}
+        for _, sighting in ipairs(exchange(nil).observation.structures) do assert(sighting.prefab ~= "burntground") end
+        nearby = {}
+    end
     G.TheWorld.Map, G.TheWorld.HasTag = saved_map, saved_has_tag
     player.Transform.GetWorldPosition, player.CanSeePointOnMiniMap = saved_position, saved_revealed
     G.RoadManager, G.GROUND_NAMES, G.INVERTED_WORLD_TILES = saved_roads, saved_names, saved_tiles

@@ -4,6 +4,51 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Viewer map and early base sites, November 19, 2026
+
+Adapter 0.8.0 and the bridge changes are in the working tree. All 403 tests
+passed, including both Lua integration tests, with zero skips.
+
+**Mac viewer trial.** A fresh, isolated day-one world under
+`.local/viewer-map-01` ran with Lag Compensation OFF. Wilson covered
+23.96 world units during a four-second map view, then reached his waypoint.
+On a second walk, disabling the feature closed the map at 3.4 seconds and
+the same native move succeeded. A third walk after cooldown showed the
+rendered full-screen map with Wilson centered, the spawn portal, terrain
+and tree icons. He covered 24.03 units during that four-second view. On
+day one the revealed patch occupies a small part of the screen at native
+zoom. Private trial receipts are in `acceptance.json` and `toggle.json`
+under the trial directory. The first setup attempt encountered a brief
+handover between crafting and travel. The retry waited for native ownership
+to clear. The trial server saved and exited 0. The bridge and client are
+stopped. The day-nine progression save was not opened.
+
+The audience view uses DST's built-in map widget on Wilson's gameplay HUD.
+It defaults off. Call `dst_viewer_map` with `{"enabled":true}` to enable
+it, or `false` for the value to disable it mid-play. It opens only on a
+long enough, progressing, peaceful day or dusk travel leg. After closing,
+it waits at least 90 seconds before another view. Threats, nightfall,
+stalls, manual input and interruptions take priority. The planner still
+reads its normal structured observations.
+
+**Base selection.** Field science can unlock early equipment. If the
+first alchemy site is unsuitable, Wilson can buffer the engine at science
+and carry it to surveyed ground. The planner uses observed spawn portals,
+moon boulders, scorched dirt around multiple boulders, Mosaic-like turf and
+cave entrances. Roads, wormholes and access to several resource areas
+help rank alternative sites. These are estimates from visible evidence.
+The exact meteor fields are hidden. Unit and Lua tests cover this policy.
+An ordinary run still needs to verify buffering at an unsuitable science
+site, relocating, and placing the engine. Automatic teardown still covers
+only a temporary science machine that Wilson owns.
+
+**Crafting trips.** The existing batch calculation covers one alchemy
+engine. For the next layer, combine pending prototypes that share a
+station, expand their observed recipes together, credit stock and salvage
+once, and protect torch reserves. Both golden tools together need four
+gold and eight spendable twigs. Keep urgent light, armor and prerequisite
+tools available sooner. This cross-goal batching is a design proposal.
+
 ## Mac two-beefalo arena, November 18, 2026
 
 The autumn shopping and batch-crafting layer is committed at `3c6f26c`.
