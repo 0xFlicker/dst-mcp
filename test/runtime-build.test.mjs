@@ -19,9 +19,9 @@ test('runtime identity hashes the fixed source set in deterministic path order',
   const { directory, root } = await fixture(t);
   await writeFile(join(directory, '.env'), 'unrelated fixture data');
   const build = await computeRuntimeBuild(root);
-  assert.equal(build.sha256, 'd5d577f1f0875ab4f3c26e14f8c5bc57dc825c7830eef5a7fd7bde0f671a648d');
+  assert.equal(build.sha256, '12d0e3069752aeded8fb94a565c23a937859fccaf3541ff90eef5fe87d3ee78c');
   assert.deepEqual(build.files, [
-    'src/bridge.mjs', 'src/navigation.mjs', 'src/navigation-store.mjs', 'src/play.mjs', 'src/runtime-build.mjs',
+    'src/bridge.mjs', 'src/navigation.mjs', 'src/navigation-store.mjs', 'src/orders.mjs', 'src/play.mjs', 'src/recipe-batch.mjs', 'src/runtime-build.mjs',
     'src/server.mjs', 'src/station-policy.mjs', 'src/station-route.mjs', 'src/survival.mjs', 'src/tasks.mjs', 'src/tools.mjs',
   ]);
   assert.ok(Object.isFrozen(build));

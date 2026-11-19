@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 export const runtimeFiles = Object.freeze([
-  'src/bridge.mjs', 'src/navigation.mjs', 'src/navigation-store.mjs', 'src/play.mjs', 'src/runtime-build.mjs',
+  'src/bridge.mjs', 'src/navigation.mjs', 'src/navigation-store.mjs', 'src/orders.mjs', 'src/play.mjs', 'src/recipe-batch.mjs', 'src/runtime-build.mjs',
   'src/server.mjs', 'src/station-policy.mjs', 'src/station-route.mjs', 'src/survival.mjs', 'src/tasks.mjs', 'src/tools.mjs',
 ]);
 

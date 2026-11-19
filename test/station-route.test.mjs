@@ -218,6 +218,21 @@ test('a native interior stall survives child replacement and reload, permits a d
   assert.equal(stationRoute(expired, o, lab).x, 22);
 });
 
+test('visible pond and boulder colliders exclude old straight corridors until the path clears', () => {
+  let memory = createNavigation();
+  for (const [x,z,cs] of [[8,0,[ray(8,0,24,0),ray(8,0,8,8)]],
+    [8,8,[ray(8,8,24,8)]], [24,8,[ray(24,8,24,0)]]]) {
+    memory = observeNavigation(memory, frame(x,z,{map_corridors:cs}));
+  }
+  const lab = { ...station(24,0), approach:{reachable:true,x:22,z:0} };
+  const view = obstacles => frame(8,0,{structures:[lab],obstacles});
+  const pond = {x:10.1,z:0,clearance:2.4}, rock = {x:15,z:0.8,clearance:1.5};
+  const detour = stationRoute(memory, view([pond, rock]), lab);
+  assert.deepEqual([detour.x, detour.z], [8,8]);
+  const direct = stationRoute(memory, view([]), lab);
+  assert.deepEqual([direct.x, direct.z], [22,0]);
+});
+
 test('a turn inside one walked sampling interval does not create an owner-to-entry or actor-to-anchor chord', () => {
   // Wilson walked up then right around a narrow inlet. The diagonal (0,0)
   // to (2,2) would cut water. The new survey starts at (2,2) and proves a

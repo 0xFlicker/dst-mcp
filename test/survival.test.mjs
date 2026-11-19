@@ -101,6 +101,20 @@ test('science and backpack goal reserves backpack ingredients before leaving to 
   assert.equal(plan.safety, undefined, 'Gathering backpack extras must remain interruptible when night approaches.');
 });
 
+test('gold tools perform the same native work without crafting replacement flint tools', () => {
+  for (const [gold, tool, action, prefab, product] of [
+    ['goldenaxe', 'axe', 'CHOP', 'evergreen', 'log'], ['goldenpickaxe', 'pickaxe', 'MINE', 'rock2', 'goldnugget'],
+  ]) {
+    const state = observation();
+    const item = addItem(state, gold, { percent: 0.8 });
+    state.targets = [{ target_id: 'work-site', prefab, products: [product], action, required_tool: tool, distance: 2, x: 2, z: 0 }];
+    const goal = { type: 'gather', product, count: 1 };
+    assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: item.item_id } });
+    state.inventory.equipped.hands = item;
+    assert.equal(planSurvival(state, goal).command.verb, 'work');
+  }
+});
+
 test('a rock cannot bootstrap a pickaxe without loose flint', () => {
   const state = observation();
   state.inventory.counts.twigs = 6;
@@ -2049,6 +2063,7 @@ test('full inventory and failed torch recovery block clearly without repeating p
   assert.equal(full.status, 'blocked');
   assert.match(full.reason, /Inventory is full/);
   state.inventory.full = false;
+  state.inventory.free_slots = 1;
   const pickup = planSurvival(state, goal, memory);
   const failed = recordSurvivalResult(memory, { ...pickup.command, status: 'failed', error: 'Pickup failed' }, state);
   const retry = planSurvival(state, goal, failed);
@@ -2292,7 +2307,7 @@ test('a fresh loose-meat observation diverts travel, scouting, crafting and earl
 test('ordinary travel keeps nearby supplies after every reserve and considers room in backpack stacks', () => {
   const state = observation(), destination = { x: 18, z: 0 };
   addItem(state, 'torch');
-  Object.assign(state.inventory.counts, { footballhat: 1, hambat: 1, meat: 8, pigskin: 8, twigs: 25, cutgrass: 25 });
+  Object.assign(state.inventory.counts, { footballhat: 1, hambat: 1, meat: 8, pigskin: 8, twigs: 23, cutgrass: 25 });
   const goal = { type: 'travel', waypoints: [destination] };
   const walking = { destination, opportunisticLoot: true };
   for (const product of ['twigs', 'cutgrass', 'meat', 'pigskin']) {
@@ -2310,6 +2325,7 @@ test('ordinary travel keeps nearby supplies after every reserve and considers ro
   plant.z = 3; plant.distance = 3;
   state.inventory.full = true; state.inventory.free_slots = 0; state.inventory.main_free_slots = 0;
   assert.equal(survivalInterrupt(state, walking), null);
+  state.inventory.counts.cutgrass = 0;
   addItem(state, 'cutgrass', { location: 'backpack', count: 25, max_stack: 40 });
   assert.equal(survivalInterrupt(state, walking)?.kind, 'loot');
   plant.approach.reachable = false;
@@ -2418,17 +2434,17 @@ function pigskinLookout() {
 
 test('the first pig house reveals a safe scouting direction and only a fresh usable HAMMER target permits work', () => {
   const { state, house, goal } = pigskinLookout();
-  const initial = planSurvival(state, goal);
+  const initial = planSurvival(state, goal, { sources: { pighouse: true } });
   assert.deepEqual(initial.command, { verb: 'move_to', args: { x: 12, z: 0 } },
     'The native probe verified 26u before fog; only the first short land segment becomes a scouting waypoint.');
   assert.equal(initial.return_target?.target_id, house.target_id);
   assert.equal(initial.exploration?.need, 'station:pighouse:28:0');
   state.player.x = 12;
   state.targets = [{ ...house, target_id: 'current-workable', distance: 16, approach: { reachable: true, reason: 'clear' } }];
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'work', args: { target_id: 'current-workable' } });
+  assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'work', args: { target_id: 'current-workable' } });
   state.targets = [looseDrop('pigskin', 14, 'actual-drop')];
   state.structures = [];
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'actual-drop' } });
+  assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'harvest', args: { target_id: 'actual-drop' } });
 });
 
 test('an idle resident permits the hammer swap and work, while an actual pursuit, strike, transformation or guard interrupts it', () => {
@@ -2442,24 +2458,24 @@ test('an idle resident permits the hammer swap and work, while an actual pursuit
   const resident = { target_id: 'resident', prefab: 'pigman', x: 19.89, z: 0, distance: 19.89,
     attackable: true, targeting_player: false, attacking: false, hazard: 'hostile_tag' };
   state.threats = [resident];
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: hammer.item_id } });
+  assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'equip', args: { item_id: hammer.item_id } });
   state.inventory.equipped.hands = hammer;
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'work', args: { target_id: house.target_id } });
+  assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'work', args: { target_id: house.target_id } });
   assert.equal(survivalInterrupt(state, { destination: house }), null);
   // Closing to hammer range must not cause an unprovoked attack on the pig.
   state.player.x = 17;
-  assert.equal(planSurvival(state, goal).command.verb, 'work');
+  assert.equal(planSurvival(state, goal, { sources: { pighouse: true } }).command.verb, 'work');
   state.inventory.equipped.hands = axe;
   for (const pig of [{ ...resident, targeting_player: true }, { ...resident, attacking: true }]) {
     state.threats = [pig];
     assert.equal(survivalInterrupt(state, { destination: house })?.kind, 'route');
-    assert.deepEqual(planSurvival(state, goal).command, { verb: 'attack', args: { target_id: 'resident' } });
+    assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'attack', args: { target_id: 'resident' } });
   }
   state.player.x = 0;
   for (const pig of [{ ...resident, werepig: true }, { ...resident, prefab: 'pigguard' }]) {
     state.threats = [pig];
     assert.equal(survivalInterrupt(state, { destination: house })?.kind, 'route');
-    assert.notEqual(planSurvival(state, goal).command?.verb, 'work');
+    assert.notEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command?.verb, 'work');
   }
 });
 
@@ -2470,10 +2486,10 @@ test('a previously unseen house occupant cannot surprise unarmored Wilson; retai
   const pack = addItem(state, 'backpack', { location: 'equipped', equipped: 'body' });
   const suit = addItem(state, 'armorwood', { percent: 1 });
   const spear = addItem(state, 'spear');
-  const protect = planSurvival(state, goal);
+  const protect = planSurvival(state, goal, { sources: { pighouse: true } });
   assert.deepEqual(protect.command, { verb: 'equip', args: { item_id: suit.item_id } });
   assert.equal(protect.park_backpack.target_id, pack.item_id);
-  const memory = { parked_backpack: protect.park_backpack };
+  const memory = { sources: { pighouse: true }, parked_backpack: protect.park_backpack };
   state.inventory.equipped.body = suit;
   suit.location = 'equipped';
   suit.equipped = 'body';
@@ -2512,22 +2528,22 @@ test('helmet protects without a body swap; overflow hammer and suit are staged b
   hammer.location = 'backpack';
   delete hammer.equipped;
   delete state.inventory.equipped.hands;
-  const head = planSurvival(state, goal);
+  const head = planSurvival(state, goal, { sources: { pighouse: true } });
   assert.deepEqual(head.command, { verb: 'equip', args: { item_id: helmet.item_id } });
   assert.equal(head.park_backpack, undefined);
   state.inventory.equipped.head = helmet;
-  assert.equal(planSurvival(state, goal).command.args.item_id, hammer.item_id, 'Keep the backpack equipped with a proven helmet.');
+  assert.equal(planSurvival(state, goal, { sources: { pighouse: true } }).command.args.item_id, hammer.item_id, 'Keep the backpack equipped with a proven helmet.');
   delete state.inventory.equipped.head;
   state.inventory.items = state.inventory.items.filter(i => i !== helmet);
   state.inventory.counts.footballhat = 0;
   state.inventory.main_free_slots = 2;
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: hammer.item_id } });
+  assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'equip', args: { item_id: hammer.item_id } });
   hammer.location = 'equipped';
   state.inventory.equipped.hands = hammer;
   state.inventory.main_free_slots = 0;
-  assert.equal(planSurvival(state, goal).status, 'blocked', 'Dropping the pack here would leave no ordinary slot to recover the suit.');
+  assert.equal(planSurvival(state, goal, { sources: { pighouse: true } }).status, 'blocked', 'Dropping the pack here would leave no ordinary slot to recover the suit.');
   state.inventory.main_free_slots = 1;
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: suit.item_id } });
+  assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'equip', args: { item_id: suit.item_id } });
 });
 
 test('recover the parked bag before using the last ordinary slot for newly released pigskin', () => {
@@ -2556,7 +2572,7 @@ test('a prior pig house sighting survives loss of its native ID and guides the p
   }
   navigation = restoreNavigation(snapshotNavigation(navigation));
   navigation.resources = []; // The loose-resource cache no longer contains a HAMMER record.
-  const plan = planSurvival(state, goal, createSurvivalMemory(state, goal, navigation));
+  const plan = planSurvival(state, goal, createSurvivalMemory(state, goal, navigation, { sources: { pighouse: true } }));
   assert.equal(plan.command.verb, 'move_to');
   assert.ok(plan.command.args.x > state.player.x && plan.command.args.x <= 0);
   assert.match(plan.reason, /pighouse/);
@@ -2566,7 +2582,7 @@ test('a prior pig house sighting survives loss of its native ID and guides the p
 test('water, guarded pig houses and exhausted inspections do not reactivate an unchanged hammer approach', () => {
   const { state, house, goal } = pigskinLookout();
   state.exploration_points = [{ x: -12, z: 0 }];
-  const planWith = nav => planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
+  const planWith = nav => planSurvival(state, goal, createSurvivalMemory(state, goal, nav, { sources: { pighouse: true } }));
   const assertNotPursued = plan => {
     assert.notEqual(plan.command?.verb, 'work');
     assert.notEqual(plan.return_target?.target_id, house.target_id);
@@ -2584,6 +2600,30 @@ test('water, guarded pig houses and exhausted inspections do not reactivate an u
   house.approach = { reachable: true, reason: 'clear' };
   assert.equal(planWith({ ...navigation, searched: inspected }).command.verb, 'work',
     'A new positive native approach supersedes the completed inspection budget.');
+});
+
+test('a visible rare worksite behind a pond is approached from a different witnessed angle', () => {
+  for (const reason of ['water', 'blocked', 'collider']) {
+    const state = observation();
+    addItem(state, 'torch');
+    addItem(state, 'axe', { location: 'equipped', equipped: 'hands' });
+    const tree = { target_id: 'blocked-tree', prefab: 'livingtree', action: 'CHOP', required_tool: 'axe',
+      products: ['livinglog'], x: 24, z: 0, distance: 24, approach: { reachable: false, reason } };
+    state.targets = [tree];
+    state.structures = [tree];
+    // Even a cheaper straight lookout on our bank cannot reveal another angle.
+    state.exploration_points = [{ x: 12, z: 0 }, { x: 0, z: 12 }];
+    state.obstacles = [{ target_id: 'pond', x: 16, z: 0, clearance: 2.5 }];
+    const goal = { type: 'gather', product: 'livinglog', count: 3 };
+    const flank = planSurvival(state, goal);
+    assert.deepEqual(flank.command, { verb: 'move_to', args: { x: 0, z: 12 } });
+    assert.equal(flank.return_target.target_id, tree.target_id);
+    state.player.z = 12;
+    state.targets = [{ ...tree, target_id: 'tree-after-approach', approach: { reachable: true } }];
+    const work = planSurvival(state, goal);
+    assert.equal(work.command.verb, 'work');
+    assert.equal(work.command.args.target_id, 'tree-after-approach');
+  }
 });
 
 test('almost-spent work tools are replaced when affordable and the fresh owned tool is equipped', () => {
@@ -2617,10 +2657,11 @@ test('alchemy dependencies refine normally, approach science, then enable level-
     { structure: true, technology: { SCIENCE: 1 }, needs_prototyper: true, can_build: false, placement: { x: 1, z: 0 } });
   state.structures = [{ target_id: 'lab', prefab: 'researchlab', x: 10, z: 0, approach: { reachable: true, x: 8, z: 0 } }];
   const goal = { type: 'craft', recipe: 'alchemy_engine' };
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'boards' } });
-  Object.assign(state.inventory.counts, { boards: 4, cutstone: 2, transistor: 2 });
   assert.deepEqual(planSurvival(state, goal).command, { verb: 'move_to', args: { x: 8, z: 0 } });
   state.player.x = 8;
+  state.recipes.researchlab2.needs_prototyper = false;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'boards' } });
+  Object.assign(state.inventory.counts, { boards: 4, cutstone: 2, transistor: 2 });
   state.recipes.researchlab2.can_build = true;
   assert.equal(planSurvival(state, goal).command.args.recipe, 'researchlab2');
   state.structures.push({ target_id: 'engine', prefab: 'researchlab2', x: 9, z: 0 });
@@ -3591,4 +3632,275 @@ test('spare torch ingredients behind a spider yield to a clear night search', ()
   assert.equal(alternative.command?.verb, 'move_to');
   assert.ok(alternative.command.args.x < 0);
   assert.equal(alternative.return_target.target_id, 'far');
+});
+
+test('stock ceilings gate planning and active travel interrupts, while active demand can exceed a ceiling', () => {
+  const state = observation(), destination = { x: 16, z: 0 };
+  addItem(state, 'torch');
+  const travel = { type: 'travel', waypoints: [destination] };
+  const walking = { destination, opportunisticLoot: true };
+  for (const [product, limit] of Object.entries({ twigs: 24, cutgrass: 33, flint: 20, log: 20, rocks: 20 })) {
+    state.targets = [{ ...looseDrop(product, 3), count: 2 }];
+    state.inventory.counts[product] = limit - 1;
+    assert.equal(survivalInterrupt(state, walking), null, 'A two-item pickup would exceed the stock ceiling.');
+    assert.equal(planSurvival(state, travel).command.verb, 'move_to');
+    state.inventory.counts[product]--;
+    assert.equal(planSurvival(state, travel).command.args.target_id, product);
+    assert.equal(survivalInterrupt(state, walking)?.kind, 'loot');
+    state.inventory.counts[product] = limit;
+  }
+  state.targets = [looseDrop('flint', 3)];
+  const policy = { standing_orders: { flint: 0 } };
+  assert.equal(survivalInterrupt(state, { ...walking, orders: policy }), null);
+  assert.equal(planSurvival(state, { type: 'gather', product: 'flint', count: 21 }, policy).command.args.target_id, 'flint');
+  for (const product of ['meat', 'goldnugget', 'pigskin']) {
+    state.inventory.counts[product] = 90;
+    state.targets = [looseDrop(product, 3)];
+    assert.equal(planSurvival(state, travel).command.args.target_id, product);
+  }
+  state.targets = [looseDrop('rocks', 30)];
+  state.inventory.counts.rocks = 0;
+  assert.equal(planSurvival(state, travel).command.verb, 'move_to');
+  assert.equal(planSurvival(state, { type: 'survive' }).status, 'waiting', 'An incidental stock order cannot create a trip.');
+});
+
+test('pighead and house permissions independently gate work, remembered return, and protected backpack continuation', () => {
+  const { state, house, goal } = pigskinLookout();
+  Object.assign(house, { x: 5, distance: 5, approach: { reachable: true } });
+  const head = { ...house, target_id: 'head', prefab: 'pighead', x: 7, distance: 7 };
+  state.targets = [house, head];
+  assert.equal(planSurvival(state, goal).command.args.target_id, 'head');
+  const houseOnly = { sources: { pighouse: true, pighead: false } };
+  assert.equal(planSurvival(state, goal, houseOnly).command.args.target_id, house.target_id);
+  const neither = { sources: { pighouse: false, pighead: false } };
+  assert.notEqual(planSurvival(state, goal, neither).command?.verb, 'work');
+  state.targets = []; state.structures = [];
+  const memory = { navigation: { ...createNavigation(), structures: [house, head] }, ...neither };
+  assert.equal(planSurvival(state, goal, memory).return_target, undefined);
+  state.targets = [house, looseDrop('backpack', 1, 'my-pack')];
+  addItem(state, 'armorwood', { location: 'equipped', equipped: 'body' });
+  const parked_backpack = { product: 'boards', desired: 2, target_id: 'my-pack', x: 1, z: 0, site: { x: 5, z: 0 } };
+  assert.equal(planSurvival(state, goal, { ...houseOnly, parked_backpack }).command.args.target_id, house.target_id);
+  assert.equal(planSurvival(state, goal, { ...neither, parked_backpack }).command.args.target_id, 'my-pack');
+  state.targets = [looseDrop('boards', 5), looseDrop('backpack', 1, 'my-pack')];
+  assert.equal(planSurvival(state, goal, { ...houseOnly, parked_backpack }).command.args.target_id, 'boards');
+});
+
+test('green and blue mushroom orders choose native renewable picks or explicit shovel work even while open', () => {
+  for (const [prefab, product] of [['green_mushroom', 'green_cap'], ['blue_mushroom', 'blue_cap']]) {
+    const state = observation();
+    addItem(state, 'torch');
+    addItem(state, 'shovel', { location: 'equipped', equipped: 'hands' });
+    const cap = { ...looseDrop(product, 2, 'patch'), prefab, action: 'PICK', work_actions: ['DIG'] };
+    const goal = { type: 'gather', product, count: 2 };
+    state.targets = [cap];
+    assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'patch' } });
+    const dig = { sources: { [prefab]: 'dig' }, standing_orders: { [product]: 2 } };
+    const digCommand = { verb: 'work', args: { target_id: 'patch', action: 'DIG' } };
+    assert.deepEqual(planSurvival(state, goal, dig).command, digCommand);
+    const travel = { type: 'travel', waypoints: [{ x: 18, z: 0 }] };
+    assert.deepEqual(planSurvival(state, travel, dig).command, digCommand);
+    state.inventory.counts[product] = 1;
+    assert.equal(planSurvival(state, travel, dig).command.verb, 'move_to', 'A two-cap dig would exceed its stock order.');
+    state.targets = [{ ...cap, action: 'DIG', products: [product], required_tool: 'shovel' }];
+    assert.equal(planSurvival(state, goal).command, undefined, 'Renewable collection must leave a closed patch intact.');
+    assert.deepEqual(planSurvival(state, goal, dig).command, digCommand);
+    assert.equal(planSurvival(state, goal, { sources: { [prefab]: 'off' } }).command, undefined);
+    state.targets = [looseDrop(product, 3)];
+    assert.equal(planSurvival(state, goal, { sources: { [prefab]: 'off' } }).command.verb, 'harvest');
+  }
+});
+
+test('living logs remain on the shopping list through chopping, digging the stump and collecting observed drops', () => {
+  const state = observation();
+  addItem(state, 'torch');
+  const axe = addItem(state, 'goldenaxe', { location: 'equipped', equipped: 'hands' });
+  const shovel = addItem(state, 'shovel');
+  const living = { target_id: 'tree', prefab: 'livingtree', action: 'CHOP', x: 2, z: 0, distance: 2,
+    approach: { reachable: true }, products: ['livinglog'], required_tool: 'axe' };
+  const goal = { type: 'gather', product: 'livinglog', count: 3 };
+  state.targets = [living];
+  assert.equal(planSurvival(state, goal).command.verb, 'work');
+  const looking = { pending_gathers: [goal] };
+  assert.equal(survivalInterrupt(state, { destination: { x: 18, z: 0 }, opportunisticLoot: true, orders: looking })?.kind, 'loot');
+  state.exploration_points = [{ x: 18, z: 0, passable: true }];
+  assert.deepEqual(planSurvival(state, gather, looking).command, { verb: 'work', args: { target_id: 'tree' } });
+  state.targets = [{ ...living, action: 'DIG', required_tool: 'shovel' }, { ...looseDrop('livinglog', 2), count: 2 }];
+  assert.equal(planSurvival(state, goal).command.args.target_id, 'livinglog');
+  state.inventory.counts.livinglog = 2;
+  state.targets.pop();
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: shovel.item_id } });
+  delete axe.equipped;
+  state.inventory.equipped.hands = shovel;
+  assert.equal(planSurvival(state, goal).command.verb, 'work');
+  state.targets = [looseDrop('livinglog', 2)];
+  assert.equal(planSurvival(state, goal).command.args.target_id, 'livinglog');
+  state.inventory.counts.livinglog++;
+  assert.equal(planSurvival(state, goal).status, 'succeeded');
+});
+
+test('a ready craft beats an optional drop, and stock detours reserve room for the next essential item', () => {
+  const state = observation();
+  addItem(state, 'torch');
+  state.inventory.counts.flint = 4;
+  state.targets = [looseDrop('pigskin', 2)];
+  assert.deepEqual(planSurvival(state, { type: 'craft', recipe: 'pickaxe', count: 1 }).command,
+    { verb: 'craft', args: { recipe: 'pickaxe' } });
+  const travel = { type: 'travel', waypoints: [{ x: 20, z: 0 }] };
+  const walking = { destination: travel.waypoints[0], opportunisticLoot: true };
+  state.inventory.main_free_slots = 1;
+  state.inventory.free_slots = 5;
+  assert.equal(planSurvival(state, travel).command.verb, 'move_to');
+  assert.equal(survivalInterrupt(state, walking), null);
+  assert.equal(planSurvival(state, { type: 'gather', product: 'pigskin', count: 1 }).command.verb, 'harvest');
+  state.inventory.free_slots = state.inventory.main_free_slots = 0;
+  state.inventory.full = true;
+  state.targets[0].count = 3;
+  addItem(state, 'pigskin', { count: 39, max_stack: 40 });
+  assert.equal(planSurvival(state, travel).command.verb, 'move_to', 'One slot in an existing stack cannot take three items.');
+  assert.equal(survivalInterrupt(state, walking), null);
+  addItem(state, 'pigskin', { count: 38, max_stack: 40, location: 'backpack' });
+  assert.equal(planSurvival(state, travel).command.verb, 'harvest');
+  assert.equal(survivalInterrupt(state, walking)?.kind, 'loot');
+});
+
+test('preventive food returns respect the full trip cost and preserve the hunt when only distant food is remembered', () => {
+  const state = observation(), goal = { type: 'hunt', product: 'meat', count: 2 };
+  addItem(state, 'torch');
+  addItem(state, 'spear', { location: 'equipped', equipped: 'hands' });
+  addItem(state, 'seeds', { count: 10, hunger_value: 4.6875, can_eat: true });
+  state.player.hunger.current = 36;
+  const food = { ...looseDrop('carrot', -2, 'old-carrot'), products: ['carrot'], anchor: 1, approach_reachable: true };
+  const nav = createNavigation();
+  for (let x = 0; x <= 400; x += 4) {
+    const id = x / 4 + 1;
+    nav.nodes.push({ id, x, z: 0 });
+    if (id > 1) nav.edges.push({ a: id - 1, b: id, key: `${id - 1}:${id}` });
+  }
+  nav.resources = [food];
+  state.player.x = 400;
+  state.exploration_points = [{ x: 412, z: 0, passable: true }];
+  const plan = () => planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
+  const continuing = plan();
+  assert.deepEqual(continuing.command, { verb: 'move_to', args: { x: 412, z: 0 } });
+  assert.match(continuing.reason, /isolated tallbird or beefalo/);
+  assert.equal(continuing.safety, undefined);
+  state.targets = [looseDrop('carrot', 404, 'fresh-carrot')];
+  Object.assign(state.targets[0], { distance: 4 });
+  assert.deepEqual(plan().command.args, { target_id: 'fresh-carrot' });
+  assert.equal(plan().safety, 'food');
+  state.targets = [];
+  state.player.x = 24;
+  state.exploration_points = [{ x: 24, z: 12, passable: true }];
+  const closeReturn = plan();
+  assert.equal(closeReturn.return_target.target_id, 'old-carrot');
+  assert.equal(closeReturn.safety, 'food');
+  assert.equal(closeReturn.navigation.distance, 24);
+  // The last leg from the lookout to the food also counts against the budget.
+  food.x = -12;
+  assert.equal(plan().return_target?.target_id, undefined);
+  state.player.x = 400;
+  state.inventory.items = state.inventory.items.filter(i => i.prefab !== 'seeds');
+  state.inventory.counts.seeds = 0;
+  state.player.hunger.current = 20;
+  state.exploration_points = [{ x: 412, z: 0, passable: true }];
+  assert.equal(plan().return_target.target_id, 'old-carrot');
+  assert.equal(plan().safety, 'food');
+});
+
+test('map lookouts use the current mushroom phase and source order, then require a fresh native action', () => {
+  for (const [prefab, product, opening] of [['green_mushroom', 'green_cap', 'dusk'], ['blue_mushroom', 'blue_cap', 'night']]) {
+    const state = observation(), goal = { type: 'gather', product, count: 2 };
+    const torch = addItem(state, 'torch', { percent: 1 });
+    const shovel = addItem(state, 'shovel');
+    const patch = { ...looseDrop(product, -10, 'old-patch'), prefab, product, action: 'DIG', products: [product], required_tool: 'shovel' };
+    let nav = observeNavigation(createNavigation(), { ...state, targets: [patch] });
+    for (let x = 4; x <= 20; x += 4) {
+      state.player.x = x;
+      nav = observeNavigation(nav, state);
+    }
+    nav = restoreNavigation(snapshotNavigation(nav));
+    const plan = mode => planSurvival(state, goal, createSurvivalMemory(state, goal, nav, { sources: { [prefab]: mode } }));
+    assert.notEqual(plan('pick').return_target?.kind, 'resource', 'Closed-phase hints must wait.');
+    state.world.phase = opening;
+    if (opening === 'night') state.inventory.equipped.hands = torch;
+    assert.equal(plan('pick').command.verb, 'move_to');
+    assert.equal(plan('pick').return_target.kind, 'resource');
+    assert.equal(plan('off').return_target, undefined);
+    state.targets = [{ ...patch, target_id: 'live-patch' }];
+    assert.equal(plan('pick').return_target, undefined, 'Current inspection of a closed or picked patch supersedes a seasonal hint.');
+    const prior = nav;
+    nav = observeNavigation(nav, state);
+    state.targets = [];
+    state.player.x = 24;
+    nav = restoreNavigation(snapshotNavigation(observeNavigation(nav, state)));
+    assert.ok(nav.resources.some(r => r.closed_on_day === state.world.day));
+    assert.equal(plan('pick').return_target, undefined, 'Do not loop back to a patch already checked in this opening.');
+    state.world.day++;
+    assert.equal(plan('pick').return_target.kind, 'resource');
+    nav = prior;
+    state.targets = [{ ...patch, target_id: 'live-patch', action: 'PICK' }];
+    assert.deepEqual(plan('pick').command, { verb: 'harvest', args: { target_id: 'live-patch' } });
+    // A remembered open patch can be inspected for digging even after its
+    // original native ID and transient work_actions are gone.
+    Object.assign(nav.resources[0], { action: 'PICK', required_tool: undefined });
+    state.world.phase = 'day';
+    state.inventory.equipped.hands = shovel;
+    state.targets = [];
+    assert.equal(plan('dig').return_target.kind, 'resource');
+    state.targets = [{ ...patch, action: 'PICK', work_actions: ['DIG'], target_id: 'current-dig' }];
+    assert.deepEqual(plan('dig').command, { verb: 'work', args: { target_id: 'current-dig', action: 'DIG' } });
+  }
+});
+
+test('day-eight reserve shortfall cannot fail idle maintenance or replace a blocked golden-axe objective', () => {
+  const state = observation(), goal = { type: 'craft', recipe: 'goldenaxe', count: 1 };
+  state.world.day = 8;
+  state.player.hunger.current = 38;
+  addItem(state, 'seeds', { count: 8, can_eat: true, hunger_value: 4.6875 });
+  addItem(state, 'berries', { count: 1, can_eat: true, hunger_value: 9.375 });
+  addItem(state, 'torch');
+  state.inventory.counts.twigs = 9;
+  state.recipes.goldenaxe = recipe('goldenaxe', { goldnugget: 2, twigs: 4 }, { can_build: false });
+  state.recipes.transmute_goldnugget = recipe('goldnugget', { nitre: 3 }, { can_build: false });
+  assert.equal(carriedFoodHunger(state), 46.875);
+  const noRoute = planSurvival(state, goal);
+  assert.equal(noRoute.status, 'blocked');
+  assert.match(noRoute.reason, /goldnugget/);
+  assert.equal(noRoute.safety, undefined);
+  const maintenance = { type: 'survive', until_day: 9 };
+  assert.equal(planSurvival(state, maintenance).status, 'waiting');
+  state.inventory.items = state.inventory.items.filter(i => i.prefab === 'torch');
+  state.player.hunger.current = 20;
+  const urgent = planSurvival(state, maintenance);
+  assert.equal(urgent.safety, 'food');
+  assert.equal(urgent.status, 'blocked', 'With no edible reserve and no observed way to obtain food, the failure is real.');
+});
+
+test('golden tools use remembered gold before remote conversion inputs and search rocky terrain when neither is known', () => {
+  const state = observation(), goal = { type: 'craft', recipe: 'goldenaxe', count: 1 };
+  state.player.hunger.current = 38;
+  addItem(state, 'seeds', { count: 10, can_eat: true, hunger_value: 4.6875 });
+  addItem(state, 'torch');
+  addItem(state, 'goldenpickaxe', { location: 'equipped', equipped: 'hands' });
+  state.inventory.counts.twigs = 9;
+  state.recipes.goldenaxe = recipe('goldenaxe', { goldnugget: 2, twigs: 4 }, { can_build: false });
+  state.recipes.transmute_goldnugget = recipe('goldnugget', { nitre: 3 }, { can_build: false });
+  const rock = { target_id: 'last-rock', x: -8, z: 0, prefab: 'rock2', action: 'MINE', required_tool: 'pickaxe',
+    products: ['goldnugget'], approach: { reachable: true } };
+  let nav = observeNavigation(createNavigation(), { ...state, targets: [rock] });
+  for (let x = 4; x <= 36; x += 4) {
+    state.player.x = x;
+    nav = observeNavigation(nav, state);
+  }
+  const run = () => planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
+  assert.equal(run().return_target.target_id, 'last-rock');
+  nav.resources[0].products = ['nitre'];
+  assert.equal(run().return_target.target_id, 'last-rock', 'A verified nitre boulder still supports an active conversion.');
+  nav.resources = [];
+  state.fog_frontiers = [{ x: 48, z: 0, terrain_class: 'grassland' }, { x: 36, z: 12, terrain_class: 'rocky' }];
+  nav = observeNavigation(nav, state);
+  const field = run();
+  assert.equal(field.exploration.need, 'goldnugget');
+  assert.deepEqual(field.command.args, { x: 36, z: 12 });
 });

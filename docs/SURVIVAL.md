@@ -23,7 +23,10 @@ joins, selects Wilson only at fresh character selection, and starts the opening
 goal on fresh enabled controls without waiting for another agent call.
 `dst_play_status` reports startup timing, milestone attempts, task outcomes, and
 the current objective. The sequence is science/backpack, shovel, log suit,
-spear, alchemy engine, hammer, two pigskin, football helmet, two big meat, hambat.
+spear, hammer, alchemy engine, two pigskin, football helmet, two big meat, ham bat,
+golden pickaxe, golden axe and three living logs. The [autumn run plan](DAY8-SURVIVAL-PLAN.md)
+lists the pickup ceilings, source permissions and MCP arguments for replacing the
+shopping list or ordering other resources.
 Outputs must be observed before a milestone counts. Food and light management
 continue between tasks. A blocked milestone records its reason, runs survival
 maintenance, and can retry after relevant evidence changes or the next dawn.

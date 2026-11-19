@@ -1,17 +1,26 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { planSurvival, createSurvivalMemory } from './survival.mjs';
+import { defaultSources, defaultStandingOrders, products, recipes } from './orders.mjs';
 
-const recipes = ['torch', 'axe', 'pickaxe', 'researchlab', 'backpack', 'shovel', 'rope', 'armorwood', 'spear', 'campfire',
-  'researchlab2', 'hammer', 'boards', 'cutstone', 'transistor', 'hambat', 'footballhat', 'transmute_goldnugget'];
-const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'nitre', 'goldnugget', 'carrot', 'berries', 'seeds', 'pigskin', 'meat', 'butterflywings'];
+const limit = z.union([z.number().int().nonnegative(), z.literal('unlimited')]);
+const mushroom = z.enum(['pick', 'dig', 'off']);
+const collection = {
+  standing_orders: z.strictObject(Object.fromEntries(products.map(product => [product, limit.optional()])))
+    .describe(`Nearby stock ceilings. Zero disables incidental collection. Unlimited keeps collecting while room permits. Defaults: ${JSON.stringify(defaultStandingOrders)}.`).optional(),
+  sources: z.strictObject({ pighead: z.boolean().optional(), pighouse: z.boolean().optional(),
+    green_mushroom: mushroom.optional(), blue_mushroom: mushroom.optional() })
+    .describe(`Resource permissions. Defaults: ${JSON.stringify(defaultSources)}. Pick requires an open cap; dig requests shovel work even if open.`).optional(),
+};
 const coordinate = z.number().finite().min(-10000).max(10000);
 const entity = z.string().regex(/^\d+$/);
-const goal = z.discriminatedUnion('type', [
+const shoppingGoals = [
   z.object({ type: z.literal('gather'), product: z.enum(products), count: z.number().int().min(1).max(80) }),
   z.object({ type: z.literal('craft'), recipe: z.enum(recipes), count: z.number().int().min(1).max(10).default(1) }),
   z.object({ type: z.literal('science_and_backpack') }),
   z.object({ type: z.literal('hunt'), product: z.literal('meat'), count: z.number().int().min(1).max(8).default(2) }),
+];
+const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('scout'), prefab: z.literal('spider') }),
   z.object({ type: z.literal('retreat') }),
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
@@ -64,7 +73,7 @@ export function createMcp(bridge) {
     target_id: entity,
   }, args => bridge.command('harvest', args));
   register('dst_work', 'Sustain native chopping, mining, digging, or hammering on one observed target with the equipped tool. Set pack_station only for a currently observed packable field science machine. Collect its drops separately.', {
-    target_id: entity, pack_station: z.literal(true).optional(),
+    target_id: entity, action: z.enum(['DIG', 'CHOP', 'MINE', 'HAMMER']).describe('Explicit DIG required for uprooting a mushroom.').optional(), pack_station: z.literal(true).optional(),
   }, args => bridge.command('work', args));
   register('dst_precraft', 'Pre-craft a science machine or alchemy engine and keep it buffered for later placement. Completes on confirmation from the native builder.', {
     recipe: z.enum(['researchlab', 'researchlab2']),
@@ -98,20 +107,23 @@ export function createMcp(bridge) {
     const state = bridge.snapshot();
     return { connected: state.connected, age_ms: state.age_ms, recipes: state.observation.recipes ?? {} };
   });
-  register('dst_plan', 'Preview the local survival planner without playing. Reports the next action, missing ingredients, or a blocker using current client-visible state.', { goal }, ({ goal }) => {
+  register('dst_plan', 'Preview the local survival planner without playing. Reports the next action, missing ingredients, or a blocker using current client-visible state.', { goal, ...collection }, ({ goal, ...orders }) => {
     const state = bridge.snapshot();
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Planning requires a connected, living player.');
-    return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal, bridge.tasks.navigation)) };
+    return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal, bridge.tasks.navigation, orders)) };
   });
   register('dst_task_start', 'Delegate one objective: gather totals, craft with prerequisites, science/backpack, survive, hunt big meat, scout, retreat, recover health, or travel observed waypoints. Handles food/light and ordinary blocking spiders with detours or purposeful combat; opportunistic butterflies provide food/healing. Explicit meat hunts support tallbirds and beefalo. Natural death remains possible. The deadline is optional. Native defense suspends and resumes useful work; task deadlines pause during that interruption. Transport loss pauses Node planning while native combat continues. Use dst_play_start for continuous milestone progression and management between tasks.', {
-    goal, timeout_seconds: z.number().int().min(30).optional(),
-  }, ({ goal, timeout_seconds }) => bridge.tasks.start(goal, timeout_seconds));
+    goal, ...collection, timeout_seconds: z.number().int().min(30).optional(),
+  }, ({ goal, timeout_seconds, ...orders }) => bridge.tasks.start(goal, timeout_seconds, orders));
   register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds. Failed tasks include their actionable reason.', {
     id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
   }, async ({ id, wait_ms }) => ({ task: await waitFor(() => bridge.tasks.status(id), wait_ms), state: bridge.snapshot() }));
-  register('dst_play_start', 'Arm continuous Wilson autumn progression before joining or in a living game. Joins the ready local server, selects Wilson only in a fresh lobby, then advances science/backpack, tools, armor, alchemy, pigskin, helmet, big meat and hambat while managing food/light. Ordinary mobs prompt detours or purposeful combat. Death records a failed trial; stop disarms all automatic play. Without until_day, survival continues after milestones; with it, completes only after all milestones and that daylight. Start the local server and authenticated client first.', {
+  register('dst_play_start', 'Arm continuous Wilson autumn progression before joining or in a living game. Joins the ready local server, selects Wilson only in a fresh lobby, then completes the shopping list while managing food and light. Default milestones cover science/backpack, tools, armor, alchemy, pigskin, helmet, big meat, hambat, gold tools and three living logs. Ordinary mobs prompt detours or purposeful combat. Death records a failed trial; stop disarms all automatic play. Without until_day, survival continues after milestones; with it, completes only after all milestones and that daylight. Start the local server and authenticated client first.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),
+    shopping_list: z.array(z.discriminatedUnion('type', shoppingGoals)).max(40)
+      .describe('Ordered milestone goals replacing the default cave preparation list. Empty means survival only.').optional(),
+    ...collection,
     until_day: z.number().int().min(1).max(10000).optional(),
   }, args => bridge.play.start(args));
   register('dst_play_status', 'Read startup timing, current child task, milestone outcomes and recent task failures for an automatic play session. Optionally wait up to 30 seconds. A survival day alone is not crafting completion.', {

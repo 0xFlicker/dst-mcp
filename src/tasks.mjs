@@ -19,7 +19,7 @@ export class SurvivalTasks {
 
   public(job) {
     return {
-      id: job.id, goal: job.goal, status: job.status, reason: job.reason,
+      id: job.id, goal: job.goal, standing_orders: job.memory.standing_orders, sources: job.memory.sources, status: job.status, reason: job.reason,
       created_at: job.created_at, finished_at: job.finished_at,
       deadline: job.deadline, steps: job.steps, child_action: job.child,
       plan: job.plan, recent_actions: job.history,
@@ -37,7 +37,7 @@ export class SurvivalTasks {
     this.bridge.trace({ event: 'task_result', task: this.public(job) });
   }
 
-  start(goal, timeoutSeconds, { playId } = {}) {
+  start(goal, timeoutSeconds, { playId, ...orders } = {}) {
     if (this.bridge.play?.active && playId !== this.bridge.play.active.id) {
       throw new Error('An autonomous play session owns delegated tasks; stop it before starting a manual task.');
     }
@@ -49,7 +49,7 @@ export class SurvivalTasks {
     const job = {
       id: randomUUID(), goal, status: 'running', session: state.session, playId,
       created_at: this.bridge.clock(), deadline: timeoutSeconds == null ? null : this.bridge.clock() + timeoutSeconds * 1000,
-      steps: 0, child: null, history: [], memory: createSurvivalMemory(state.observation, goal, this.navigation),
+      steps: 0, child: null, history: [], memory: createSurvivalMemory(state.observation, goal, this.navigation, orders),
       reason: 'Waiting for the next fresh game observation.',
     };
     this.jobs.set(job.id, job);
@@ -176,7 +176,7 @@ export class SurvivalTasks {
           opportunisticLoot: child.verb === 'move_to' && !retreating && !job.memory.station_salvage
             && (!job.plan?.safety || job.plan.safety === 'food')
             && !job.plan?.combat_target && job.goal.type !== 'recover',
-          failedTargets: job.memory.failed_targets,
+          failedTargets: job.memory.failed_targets, orders: job.memory,
           workspace: job.plan?.workspace, navigation: this.navigation,
           destination: child.verb === 'move_to' ? child.args : candidates?.find(target => String(target.target_id) === String(child.args?.target_id)),
           ...(retreating ? { retreatRoute: job.plan?.retreat_route } : {}) });

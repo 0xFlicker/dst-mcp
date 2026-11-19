@@ -1,3 +1,5 @@
+import { mushroomPickPhase } from './orders.mjs';
+
 // World-bound player memory. Edges come only from consecutive observed player
 // positions; a remembered resource is a place to look again, never an action ID.
 const list = value => Array.isArray(value) ? value : [];
@@ -17,10 +19,14 @@ const guardSiteRadius = 30;
 const mobileClearance = { frog: 35, hostile_pig: 14 };
 const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40 }; // about 30s and 12s on a standard day
 const stationPrefabs = new Set(['researchlab', 'researchlab2']);
-const pigskinPrefabs = new Set(['pighouse', 'pighead']);
-const durableStructure = prefab => stationPrefabs.has(prefab) || pigskinPrefabs.has(prefab);
+const landmarkWork = {
+  pighouse: ['HAMMER'], pighead: ['HAMMER'],
+  livingtree: ['CHOP', 'DIG'], livingtree_halloween: ['CHOP', 'DIG'],
+};
+const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab);
 const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
-const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 2 : pigskinPrefabs.has(target.prefab) ? 1 : 0;
+const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 3
+  : target.prefab === 'livingtree' || target.prefab === 'livingtree_halloween' ? 2 : landmarkWork[target.prefab] ? 1 : 0;
 const stationSurveyRadius = 64;
 const stationSurveyLimit = 512;
 const gridExtents = ({ x, z, min_x, max_x, min_z, max_z }) => ({ x, z, min_x, max_x, min_z, max_z });
@@ -68,7 +74,7 @@ function rewindLandmarks(history, clock) {
  * inspections win and observer-node IDs are never shared across branches. */
 export function seedLandmarkHints(memory, sightings, clock, prefabs, observedNodes = [], stationSurveys = []) {
   if (!Array.isArray(prefabs) || !prefabs.length || prefabs.some(p => !durableStructure(p)))
-    throw new Error('Choose observed station or pigskin landmark prefabs.');
+    throw new Error('Choose observed stations or supported resource landmark prefabs.');
   const history = [...landmarkHistory(memory)];
   const structures = new Map(memory.structures.map(s => [landmarkKey(s), s]));
   const original = new Set(structures.keys());
@@ -252,6 +258,8 @@ export function observeNavigation(memory, observation) {
       products: [...new Set([target.product, ...list(target.products), ...(['tallbird', 'beefalo'].includes(target.prefab) ? ['meat'] : [])].filter(Boolean))],
       action: target.prefab === 'pigguard' ? 'OBSERVE' : target.action ?? 'ATTACK', required_tool: target.required_tool, anchor: usableLookout?.anchor ?? anchor.id,
       ...(target.prefab === 'pigguard' ? { guard_site: point(guard?.guard_site ?? target) } : {}),
+      ...(target.action === 'DIG' && mushroomPickPhase[target.prefab] && mushroomPickPhase[target.prefab] === observation.world?.phase
+        && Number.isInteger(observation.world.day) ? { closed_on_day: observation.world.day } : {}),
       ...(usableLookout ? { approach_reachable: true } : typeof target.approach?.reachable === 'boolean'
         ? { approach_reachable: target.approach.reachable } : {}) });
   }
@@ -259,7 +267,7 @@ export function observeNavigation(memory, observation) {
     ...next.resources.filter(value => value.prefab === 'pigguard')].slice(-512);
   const structures = list(observation.structures).filter(valid);
   const structureIds = new Set(structures.map(target => String(target.target_id)));
-  const inspectRadius = target => pigskinPrefabs.has(target.prefab) && observation.world?.phase === 'night'
+  const inspectRadius = target => landmarkWork[target.prefab] && observation.world?.phase === 'night'
     ? (player.in_light ? 2 : 0) : 8;
   next.structures = memory.structures.filter(target => (ids.has(target.anchor) || durableStructure(target.prefab))
     && !structureIds.has(target.target_id) && !structures.some(current => sameLandmark(current, target))
@@ -269,16 +277,17 @@ export function observeNavigation(memory, observation) {
   for (const target of structures) {
     // A house can enter sight on unrevealed ground. Keep its location even
     // without a workable approach. A previous verified lookout is preferable.
-    const source = pigskinPrefabs.has(target.prefab) && next.resources.find(r => sameLandmark(r, target)
-      && r.action === 'HAMMER' && r.approach_reachable === true);
-    // Burnt/depleted sources still appear as structures. A close fresh look
-    // with neither a HAMMER record nor a matching target retires this hint.
-    if (pigskinPrefabs.has(target.prefab) && distance(player, target) <= 8 && Array.isArray(observation.targets)
-      && target.action !== 'HAMMER' && !current.some(r => r.action === 'HAMMER' && sameLandmark(r, target))) continue;
+    const work = landmarkWork[target.prefab];
+    const source = work && next.resources.find(r => sameLandmark(r, target)
+      && work.includes(r.action) && r.approach_reachable === true);
+    // A source may remain visible after burning. Retire its location only
+    // after inspecting it closely and finding no actionable tree, stump or structure.
+    if (work && distance(player, target) <= inspectRadius(target) && Array.isArray(observation.targets)
+      && !work.includes(target.action) && !current.some(r => work.includes(r.action) && sameLandmark(r, target))) continue;
     next.structures.push({ ...point(target), target_id: String(target.target_id), prefab: target.prefab, anchor: source?.anchor ?? anchor.id });
   }
   // The same static building can get a new entity ID across sessions. Spend
-  // one slot per location; stations and pigskin sources survive ordinary churn.
+  // one slot per location so stations and valuable sources survive ordinary churn.
   const unique = new Map(next.structures.map(s => [landmarkKey(s), s]));
   next.structures = boundedStructures(unique.values());
   if (evicted?.grid) next.station_surveys = retainStationSurveys(list(memory.station_surveys),
@@ -423,18 +432,27 @@ export function walkedLookoutRoute(memory, player, anchorId, unsafe = () => fals
   if (!nearby.length) return null;
   const mayEnter = node => !obstructed(player, node) && !failedMoves.some(p => distance(p, node) <= 1.1)
     && !memory.blocked.includes(edgeKey(nearby[0].id, node.id));
+  function leg(target) {
+    let length = distance(player, target);
+    for (let node = target; parents.get(node.id) != null;) {
+      const parent = nodes.get(parents.get(node.id));
+      length += distance(node, parent);
+      node = parent;
+    }
+    return { ...point(target), anchor: anchorId, distance: length };
+  }
   const reached = new Set(nearby.filter(node => parents.has(node.id) && distance(node, player) <= 1 && mayEnter(node)).map(node => node.id));
   for (const id of queue) {
     if (!reached.has(id)) continue;
     const target = nodes.get(parents.get(id));
     if (target && distance(target, player) > 1 && mayEnter(target))
-      return { ...point(target), anchor: anchorId, edge: edgeKey(id, target.id) };
+      return { ...leg(target), edge: edgeKey(id, target.id) };
   }
   if (reached.size) return null;
   // After a reload the closest sample can belong to an isolated component.
   // Re-enter the nearest destination-connected lookout before using its edges.
   const entry = nearby.find(node => parents.has(node.id) && mayEnter(node));
-  return entry ? { ...point(entry), anchor: anchorId } : null;
+  return entry ? leg(entry) : null;
 }
 
 const coverageKey = value => `${Math.round(value.x / 4)}:${Math.round(value.z / 4)}`;
@@ -458,7 +476,7 @@ export function recordNavigationResult(memory, action, observation, plan, collec
   // Record the actual stopping point and bearing, even when an action spans
   // several grid edges. Cancellations, busy animations and combat are not stalls.
   if (action.verb === 'move_to' && action.status === 'failed' && ['route', 'scout'].includes(plan?.navigation?.kind)
-    && typeof action.error === 'string' && action.error.includes('Movement stalled for 4 seconds')
+    && typeof action.error === 'string' && action.error.includes('Movement stalled')
     && valid(observation?.player) && valid(action.args) && Number.isFinite(memory.last_day)) {
     const origin = observation.player, remaining = distance(origin, action.args);
     if (remaining > 1) {
@@ -516,6 +534,7 @@ export function snapshotNavigation(memory) {
     resources: memory.resources.map(value => ({ ...cleanSpatial(value), target_id: hintId(value.prefab === 'pigguard' ? { ...value, action: 'OBSERVE' } : value), prefab: value.prefab,
       products: [...value.products], action: value.prefab === 'pigguard' ? 'OBSERVE' : value.action, anchor: value.anchor,
       ...(value.required_tool ? { required_tool: value.required_tool } : {}),
+      ...(value.closed_on_day != null ? { closed_on_day: value.closed_on_day } : {}),
       ...(typeof value.approach_reachable === 'boolean' ? { approach_reachable: value.approach_reachable } : {}),
       ...(value.prefab === 'pigguard' ? { guard_site: point(valid(value.guard_site) ? value.guard_site : value) } : {}) })),
     structures: memory.structures.map(value => ({ ...cleanSpatial(value), target_id: hintId(value), prefab: value.prefab, anchor: value.anchor })),
@@ -590,6 +609,8 @@ function validateNavigation(value) {
     if (name !== 'frontiers' && (!textValue(entry.prefab) || !textValue(entry.target_id) || entry.target_id !== hintId(entry))) fail(`${name} requires a synthetic spatial hint ID`);
     if (name === 'resources' && (!resourceActions.has(entry.action) || !Array.isArray(entry.products)
       || entry.products.length > 16 || !entry.products.every(textValue)
+      || (entry.closed_on_day !== undefined && (!mushroomPickPhase[entry.prefab] || entry.action !== 'DIG'
+        || !Number.isSafeInteger(entry.closed_on_day) || entry.closed_on_day < 0))
       || (entry.required_tool !== undefined && !textValue(entry.required_tool))
       || (entry.approach_reachable !== undefined && typeof entry.approach_reachable !== 'boolean'))) fail('resource action or products are invalid');
     if (name === 'resources' && entry.guard_site !== undefined) {

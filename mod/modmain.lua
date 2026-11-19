@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.6.12"
+local adapter_version = "0.7.0"
 local field_station = nil
 local combat = nil
 local combat_update = nil
@@ -54,30 +54,33 @@ local products = {
     monstermeat = "monstermeat", nitre = "nitre",
     backpack = "backpack", butterflywings = "butterflywings", butter = "butter",
     torch = "torch", meat = "meat", pigskin = "pigskin", boards = "boards", cutstone = "cutstone",
+    transistor = "transistor", livinglog = "livinglog", green_cap = "green_cap", blue_cap = "blue_cap",
 }
+local mushroom_caps = {green_mushroom = "green_cap", blue_mushroom = "blue_cap"}
+for prefab, cap in pairs(mushroom_caps) do products[prefab] = cap end
 local tree_products = {
     evergreen = {"log"}, evergreen_sparse = {"log"}, deciduoustree = {"log"},
     twiggytree = {"log", "twigs"}, evergreen_stump = {"log"},
+    livingtree = {"livinglog"}, livingtree_halloween = {"livinglog"},
 }
 local rock_products = {
     rock1 = {"rocks", "flint", "nitre"}, rock2 = {"rocks", "flint", "goldnugget"},
     rock_flintless = {"rocks"}, rock_flintless_med = {"rocks"}, rock_flintless_low = {"rocks"},
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire",
-    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget"}
-local supported_recipes = {torch = true, axe = true, pickaxe = true, researchlab = true, backpack = true,
-    shovel = true, rope = true, armorwood = true, spear = true, campfire = true,
-    researchlab2 = true, hammer = true, boards = true, cutstone = true, transistor = true, hambat = true, footballhat = true,
-    transmute_goldnugget = true}
+    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "goldenaxe", "goldenpickaxe"}
+local supported_recipes = {}
+for _, name in ipairs(recipe_names) do supported_recipes[name] = true end
 local combat_species = {butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true,
     hound = true, firehound = true, icehound = true, frog = true, pigman = true}
 local defensive_species = {spider = true, spider_warrior = true, hound = true, firehound = true, icehound = true}
-local weapons = {hammer = 1, pickaxe = 2, axe = 3, spear = 4, hambat = 5}
+local weapons = {hammer = 1, pickaxe = 2, goldenpickaxe = 2, axe = 3, goldenaxe = 3, spear = 4, hambat = 5}
 local hammer_products = {pighead = {"pigskin", "twigs"}, pighouse = {"pigskin", "boards", "cutstone"}}
 -- Dens are visible landmarks for an explicitly chosen hunt, never automatic
 -- attack targets. They share the same client visibility/range filter as labs.
 local structure_names = {researchlab = true, researchlab2 = true, campfire = true, firepit = true, spiderden = true,
-    pighouse = true, pighead = true, pigking = true, resurrectionstone = true, tallbirdnest = true}
+    pighouse = true, pighead = true, pigking = true, resurrectionstone = true, tallbirdnest = true,
+    livingtree = true, livingtree_halloween = true}
 -- Public species definitions are available to the client; never read a
 -- creature/item's authoritative edible, health, fuel, or AI components.
 local function food_values(prefab)
@@ -240,6 +243,32 @@ local function visible(target, radius)
         and G.ThePlayer:GetDistanceSqToInst(target) <= (radius or 35)^2 and G.CanEntitySeeTarget(G.ThePlayer, target)
 end
 
+-- Only replicated, stationary colliders that still block characters are obstacles.
+-- Stumps and opened gates can retain their prefab and lose their collision mask.
+local function obstacle_clearance(player, entity)
+    local physics = entity.Physics
+    if not physics or not entity:HasTag("blocker") or physics:GetMass() ~= 0
+        or G.bit.band(physics:GetCollisionMask(), G.COLLISION.CHARACTERS) == 0 then return nil end
+    local radius = physics:GetRadius()
+    if radius > 0 then return radius + player:GetPhysicsRadius(0.5) end
+end
+
+local function obstructs_leg(x, z, tx, tz, ox, oz, clearance)
+    local dx, dz, ax, az = tx - x, tz - z, ox - x, oz - z
+    local length_sq, dot = dx*dx + dz*dz, ax*dx + az*dz
+    if dot <= 0 or length_sq == 0 then return false end -- moving out of contact
+    local along = math.min(1, dot / length_sq)
+    return (ax - along*dx)^2 + (az - along*dz)^2 < clearance^2
+end
+
+local function obstacle_on_approach(x, z, tx, tz, target_id, obstacles)
+    for _, obstacle in ipairs(obstacles) do
+        if obstacle.target_id ~= target_id and obstructs_leg(x, z, tx, tz, obstacle.x, obstacle.z, obstacle.clearance) then
+            return obstacle
+        end
+    end
+end
+
 local function packable_station(target)
     return field_station ~= nil and field_station.entity == target
         and field_station.player == G.ThePlayer and field_station.world == G.TheWorld
@@ -309,7 +338,7 @@ local function lit_segment(x, z, tx, tz)
 end
 
 local function isolated_tree(target)
-    if not tree_products[target.prefab] or not target:HasTag("canlight")
+    if not tree_products[target.prefab] or tree_products[target.prefab][1] == "livinglog" or not target:HasTag("canlight")
         or target:HasTag("stump") or target:HasTag("burnt") or target:HasTag("fire")
         or not visible(target, 12) then return false end
     local player = G.ThePlayer
@@ -354,12 +383,14 @@ end
 local function work_kind(target)
     if target:HasTag("burnt") or target:HasTag("fire") then return nil end
     if tree_products[target.prefab] then
-        if target:HasTag("stump") and target:HasTag("DIG_workable") then return "DIG", "shovel", {"log"} end
+        if target:HasTag("stump") and target:HasTag("DIG_workable") then return "DIG", "shovel", {tree_products[target.prefab][1]} end
         if target:HasTag("CHOP_workable") then return "CHOP", "axe", tree_products[target.prefab] end
     elseif rock_products[target.prefab] and target:HasTag("MINE_workable") then
         return "MINE", "pickaxe", rock_products[target.prefab]
     elseif hammer_products[target.prefab] and target:HasTag("HAMMER_workable") then
         return "HAMMER", "hammer", hammer_products[target.prefab]
+    elseif mushroom_caps[target.prefab] and target:HasTag("DIG_workable") then
+        return "DIG", "shovel", {mushroom_caps[target.prefab]}
     end
 end
 
@@ -449,9 +480,19 @@ local function station_approach(player, x, z)
     return first
 end
 
-local function require_resource_approach(player, x, z, station)
+local function require_resource_approach(player, x, z, target, station)
     local approach = station and station_approach(player, x, z) or resource_approach(player, x, z)
     if not approach.reachable then error("Resource direct land approach is " .. approach.reason .. "; choose a reachable target or landward route") end
+    local px, _, pz = player.Transform:GetWorldPosition()
+    for _, entity in ipairs(G.TheSim:FindEntities(px, 0, pz, 35, {"blocker"})) do
+        if entity ~= target and visible(entity) then
+            local clearance = obstacle_clearance(player, entity)
+            local ox, _, oz = entity.Transform:GetWorldPosition()
+            if clearance and obstructs_leg(px, pz, approach.x, approach.z, ox, oz, clearance) then
+                error("Resource direct land approach is blocked by " .. entity.prefab .. "; choose a different lookout")
+            end
+        end
+    end
 end
 
 local function survey_corridors(player, map, x, z)
@@ -596,7 +637,7 @@ local function observe()
         lifecycle = lifecycle(),
         inventory = inventory(),
         targets = {},
-        structures = {}, threats = {}, mobs = {}, lights = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
+        structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
         adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
@@ -662,19 +703,25 @@ local function observe()
         if visible(entity) then
             local tx, _, tz = entity.Transform:GetWorldPosition()
             local record = {target_id = tostring(entity.GUID), prefab = entity.prefab, x = tx, z = tz, distance = math.sqrt((tx - x)^2 + (tz - z)^2)}
-            if products[entity.prefab] then
-                local action = action_for(entity)
-                if action then
-                    record.product, record.action = products[entity.prefab], action.action.id
-                    state.targets[#state.targets + 1] = record
+            local clearance = obstacle_clearance(player, entity)
+            if clearance then
+                state.obstacles[#state.obstacles + 1] = {target_id = record.target_id, prefab = entity.prefab,
+                    x = tx, z = tz, clearance = clearance}
+            end
+            local kind, tool, yields = work_kind(entity)
+            local picked = products[entity.prefab] and action_for(entity)
+            if mushroom_caps[entity.prefab] and kind == "DIG" then record.work_actions = {"DIG"} end
+            if picked then
+                record.product, record.action = products[entity.prefab], picked.action.id
+                if record.action == "PICKUP" then
+                    local stack = entity.replica and entity.replica.stackable
+                    record.count = stack and stack:StackSize() or 1
                 end
-            else
-                local kind, tool, yields = work_kind(entity)
-                if kind then
-                    record.action, record.required_tool, record.products = kind, tool, yields
-                    record.ignitable = isolated_tree(entity)
-                    state.targets[#state.targets + 1] = record
-                end
+                state.targets[#state.targets + 1] = record
+            elseif kind then
+                record.action, record.required_tool, record.products = kind, tool, yields
+                record.ignitable = kind == "CHOP" and isolated_tree(entity)
+                state.targets[#state.targets + 1] = record
             end
             if structure_names[entity.prefab] then
                 if entity.prefab == "researchlab" or entity.prefab == "researchlab2" then
@@ -738,6 +785,10 @@ local function observe()
                 if not player:CanSeePointOnMiniMap(px, 0, pz) or not land_passability(map, px, pz) then passable = false; break end
             end
             if passable then
+                local tx, tz = x + 12 * math.cos(angle), z + 12 * math.sin(angle)
+                passable = not obstacle_on_approach(x, z, tx, tz, nil, state.obstacles)
+            end
+            if passable then
                 local px, pz = x + 12 * math.cos(angle), z + 12 * math.sin(angle)
                 local _, overhang = land_passability(map, px, pz)
                 state.exploration_points[#state.exploration_points + 1] = terrain_at(map, px, pz, true, overhang)
@@ -749,6 +800,10 @@ local function observe()
                 if not target.approach and (target.product or target.products
                     or target.prefab == "tallbird" or target.prefab == "beefalo") then
                     target.approach = resource_approach(player, target.x, target.z)
+                    if target.approach.reachable and (target.product or target.products) then
+                        local blocker = obstacle_on_approach(x, z, target.x, target.z, target.target_id, state.obstacles)
+                        if blocker then target.approach = {reachable = false, reason = "collider", blocked_by = blocker.target_id} end
+                    end
                 end
             end
         end
@@ -936,6 +991,15 @@ local function finish_depleted_work(job, after_defense)
         return false
     end
     local result = {target_id = tostring(job.target_id), action = job.kind, depleted = true, drops = drops, collected = false}
+    if mushroom_caps[job.prefab] or job.products[1] == "livinglog" then
+        if #drops == 0 then return false end
+        if job.kind == "DIG" then
+            if valid then return false end
+            result.source_removed = true
+        elseif valid and target:HasTag("stump") and target:HasTag("DIG_workable") then
+            result.stump = true
+        end
+    end
     if job.pack_station then
         field_station = nil
         result.packed_station, result.product, result.x, result.z = true, job.prefab, job.x, job.z
@@ -1101,7 +1165,7 @@ local function resume_suspended(e)
         local action, right = action_for(target, active.kind)
         if not action then error("Suspended resource action is no longer available; replan after defense") end
         local x, _, z = target.Transform:GetWorldPosition()
-        require_resource_approach(player, x, z, active.pack_station)
+        require_resource_approach(player, x, z, target, active.pack_station)
         perform(action, target, x, z, active.kind == "HAMMER" or right, active.verb == "work")
     end
 end
@@ -1340,6 +1404,18 @@ local function check_movement_progress(job, approaching)
         job.movement_progress = {x = x, z = z, at = t}
     elseif t - progress.at >= 4 then
         error("Movement stalled for 4 seconds without 0.25 units of displacement; replan the approach")
+    elseif job.verb == "move_to" and t - progress.at >= 1.25 and not progress.checked_contact then
+        progress.checked_contact = true
+        for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, 6, {"blocker"})) do
+            if visible(entity, 6) then
+                local clearance = obstacle_clearance(player, entity)
+                local ox, _, oz = entity.Transform:GetWorldPosition()
+                if clearance and (ox-x)^2 + (oz-z)^2 <= (clearance+0.5)^2
+                    and obstructs_leg(x, z, job.x, job.z, ox, oz, clearance) then
+                    error("Movement stalled against visible " .. tostring(entity.prefab) .. "; replan the approach")
+                end
+            end
+        end
     end
 end
 
@@ -1371,7 +1447,13 @@ local function update_action()
     elseif job.verb == "harvest" then
         local data = inventory()
         local count = data.counts[job.product] or 0
-        if count > job.before and (not job.ground_drop or job.pickup_id) then
+        local gained = count > job.before and (not job.ground_drop or job.pickup_id)
+        if gained and job.mushroom then
+            local patch = G.Ents[job.target_id]
+            if not patch or not patch:IsValid() then error("Mushroom patch disappeared before a renewable pick was verified") end
+            gained = not action_for(patch)
+        end
+        if gained then
             local world = job.recover_light and world_state()
             local hands = data.equipped[G.EQUIPSLOTS.HANDS]
             if world and world.phase == "night" and not (hands and hands.prefab == "torch" and (hands.percent or 0) > 0) then
@@ -1384,7 +1466,7 @@ local function update_action()
                 end
                 return
             end
-            finish(job.id, "succeeded", {product = job.product, gained = count - job.before, count = count})
+            finish(job.id, "succeeded", {product = job.product, gained = count - job.before, count = count, source_retained = job.mushroom})
         elseif job.ground_drop and not job.pickup_id then
             -- Juicy bushes drop their fruit. A completed PICK or new ground
             -- fruit is only intermediate evidence; collect one new visible
@@ -1401,7 +1483,7 @@ local function update_action()
                         local action = action_for(fruit)
                         if action and action.action == G.ACTIONS.PICKUP then
                             local x, _, z = fruit.Transform:GetWorldPosition()
-                            require_resource_approach(G.ThePlayer, x, z)
+                            require_resource_approach(G.ThePlayer, x, z, fruit)
                             perform(action, fruit, x, z)
                             job.pickup_id = id
                             break
@@ -1643,12 +1725,13 @@ local function execute(command)
         if not visible(target) then
             error("Harvest target is outside the observed area")
         end
-        require_resource_approach(player, x, z)
+        require_resource_approach(player, x, z, target)
         local action = action_for(target)
         if not action then error("Target cannot currently be harvested or picked up") end
         local product = products[target.prefab]
         local before = inventory().counts[product] or 0
         local job = {id = command.id, verb = command.verb, target_id = target.GUID, product = product, before = before, deadline = now() + 30}
+        if mushroom_caps[target.prefab] then job.mushroom = true end
         if product == "torch" then
             for _, light in ipairs(stationary_lights()) do
                 if light.target_id == tostring(target.GUID) then job.recover_light = true; break end
@@ -1794,9 +1877,12 @@ local function execute(command)
                 error("Equip an axe, pickaxe, spear, hammer, or hambat before combat")
             end
             kind, yields = "ATTACK", {}
-        elseif not kind then error("Target is not a supported workable tree, stump, boulder, pig head, or pig house") end
+        elseif mushroom_caps[target.prefab] and args.action ~= "DIG" then
+            error("Digging destroys the mushroom patch; request DIG explicitly")
+        elseif not kind then error("Target has no supported work action")
+        elseif args.action and args.action ~= kind then error("Observed work action changed; inspect the target again") end
         local x, _, z = target.Transform:GetWorldPosition()
-        if command.verb == "work" then require_resource_approach(player, x, z, args.pack_station) end
+        if command.verb == "work" then require_resource_approach(player, x, z, target, args.pack_station) end
         local job = {id = command.id, verb = command.verb, target_id = target.GUID, prefab = target.prefab,
             kind = kind, products = yields, pack_station = args.pack_station, x = x, z = z, loot_before = visible_loot(x, z, yields),
             health_before = health and health:GetCurrent(), next_attempt = now(),

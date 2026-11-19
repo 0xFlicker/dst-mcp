@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createSurvivalMemory, planSurvival } from './survival.mjs';
+import { collectionOrders } from './orders.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const list = value => Array.isArray(value) ? value : [];
@@ -11,12 +12,15 @@ export const autumnMilestones = [
   { id: 'shovel', goal: craft('shovel') },
   { id: 'log_suit', goal: craft('armorwood') },
   { id: 'spear', goal: craft('spear') },
-  { id: 'alchemy_engine', goal: craft('researchlab2') },
   { id: 'hammer', goal: craft('hammer') },
+  { id: 'alchemy_engine', goal: craft('researchlab2') },
   { id: 'pigskin', goal: { type: 'gather', product: 'pigskin', count: 2 } },
   { id: 'helmet', goal: craft('footballhat') },
   { id: 'big_meat', goal: { type: 'hunt', product: 'meat', count: 2 } },
   { id: 'hambat', goal: craft('hambat') },
+  { id: 'gold_pickaxe', goal: craft('goldenpickaxe') },
+  { id: 'gold_axe', goal: craft('goldenaxe') },
+  { id: 'living_logs', goal: { type: 'gather', product: 'livinglog', count: 3 } },
 ];
 
 // Ignore unrelated food/animation changes when deciding whether a blocked
@@ -82,7 +86,8 @@ function executableMilestonePlan(plan, observation) {
 
 function playMemory(job, memory) {
   return {
-    autumn_progression: true,
+    autumn_progression: true, ...job.orders,
+    pending_gathers: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'gather').map(m => m.goal),
     pending_prototypes: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal.recipe),
     placed_torches: list(memory?.placed_torches),
     station_salvage: memory?.station_salvage ?? null,
@@ -107,7 +112,7 @@ export class PlaySessions {
   }
 
   public(job) {
-    return { id: job.id, status: job.status, phase: job.phase, reason: job.reason,
+    return { id: job.id, ...job.orders, status: job.status, phase: job.phase, reason: job.reason,
       created_at: job.created_at, finished_at: job.finished_at, until_day: job.until_day,
       child_task: job.child, startup_action: job.startupAction, session: job.boundSession,
       milestones: job.milestones.map(({ id, goal, status, attempts, reason }) => ({ id, goal, status, attempts, reason })),
@@ -116,7 +121,7 @@ export class PlaySessions {
       outcome: job.outcome };
   }
 
-  start({ host = '127.0.0.1', port = 10999, password, until_day } = {}) {
+  start({ host = '127.0.0.1', port = 10999, password, until_day, shopping_list, ...orders } = {}) {
     const b = this.bridge;
     const state = b.snapshot();
     if (!state.connected) throw new Error('Open the authenticated DST client before arming play.');
@@ -124,11 +129,12 @@ export class PlaySessions {
     if (b.foreignOwner() || b.localSuspended()) throw new Error('The client still owns an encounter; wait for clearance or use dst_stop.');
     if (this.active || b.tasks.active || b.active || b.pendingStop) throw new Error('Another play session, task, action, or stop is active. Use dst_stop before taking over.');
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
-    const job = { id: randomUUID(), status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
+    const requested = shopping_list?.map((goal, index) => ({ id: `${index + 1}_${goal.recipe ?? goal.product ?? goal.type}`, goal })) ?? autumnMilestones;
+    const job = { id: randomUUID(), orders: collectionOrders(orders), status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
       created_at: b.clock(), startupDeadline: b.clock() + 90000, until_day: until_day ?? null,
       host, port, password, originSession: b.session, boundSession: state.lifecycle === 'frontend' ? null : b.session,
       crossedJoin: false, startupAction: null, child: null, maintenance: false, history: [], sharedMemory: null,
-      milestones: autumnMilestones.map(milestone => ({ ...milestone, goal: { ...milestone.goal }, status: 'pending', attempts: 0 })) };
+      milestones: requested.map(milestone => ({ ...milestone, goal: { ...milestone.goal }, status: 'pending', attempts: 0 })) };
     this.jobs.set(job.id, job);
     this.active = job;
     while (this.jobs.size > 20) this.jobs.delete(this.jobs.keys().next().value);
@@ -193,7 +199,7 @@ export class PlaySessions {
   }
 
   startChild(job, goal, maintenance = false) {
-    const child = this.bridge.tasks.start(goal, undefined, { playId: job.id });
+    const child = this.bridge.tasks.start(goal, undefined, { playId: job.id, ...job.orders });
     const internal = this.bridge.tasks.jobs.get(child.id);
     Object.assign(internal.memory, playMemory(job, job.sharedMemory));
     job.child = child.id;

@@ -10,6 +10,8 @@ The November 15 Mac iteration adds automatic startup, continuous survival betwee
 
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
 
+The [fresh autumn run plan](docs/DAY8-SURVIVAL-PLAN.md) shows the MCP shopping and standing orders for the helmet, ham bat, golden tools and three living logs.
+
 ## Windows quick start
 
 Install Steam and DST, Node.js 22 or newer, and Git. Sign into Steam and launch DST once to complete any Klei setup. Clone this private repository using your authenticated GitHub account, then open PowerShell in the clone.

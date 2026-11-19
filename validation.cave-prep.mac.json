@@ -1,0 +1,424 @@
+{
+  "platform": "macOS",
+  "date_utc": "2026-11-18",
+  "game": "Don’t Starve Together",
+  "survivor": "Wilson",
+  "run": {
+    "setup": "Fresh random default survival surface world, armed at the main menu. Native Steam client actions on a local dedicated server.",
+    "world_id": "5EB1D927BF4BD595",
+    "lag_compensation": "off",
+    "rollbacks": 0,
+    "item_or_mob_grants": 0,
+    "native_adapter": "0.7.0",
+    "orders": {
+      "until_day": 8,
+      "standing": {
+        "twigs": 24,
+        "cutgrass": 33,
+        "flint": 20,
+        "log": 20,
+        "rocks": 20,
+        "goldnugget": "unlimited",
+        "pigskin": "unlimited",
+        "meat": "unlimited",
+        "livinglog": 3
+      },
+      "pighead": true,
+      "pighouse": true,
+      "green_mushroom": "pick",
+      "blue_mushroom": "pick"
+    },
+    "start": {
+      "at": "2026-11-18T22:44:26.623Z",
+      "day": 1,
+      "phase": "day",
+      "health": 150,
+      "hunger": 150,
+      "sanity": 200,
+      "prediction": false,
+      "counts": {}
+    },
+    "legs": [
+      {
+        "mode": "fresh",
+        "world_verified_at": "2026-11-18T22:44:12.217Z",
+        "bridge_sha256": "a3965c3fd86e8d7aaceda2aaaf1a46312595ed50fc040bd9e2ee969a9e7dedfe",
+        "day": 1,
+        "adapter": "0.7.0",
+        "save": {
+          "at": "2026-11-18T23:19:04.805Z",
+          "outcome": "operator_pause",
+          "day": 5,
+          "health": 150,
+          "hunger": 35,
+          "sanity": 149,
+          "server_exit": {
+            "code": 0,
+            "signal": null,
+            "saved": true
+          }
+        }
+      },
+      {
+        "mode": "resume",
+        "world_verified_at": "2026-11-18T23:21:07.711Z",
+        "bridge_sha256": "7f6b348a3d5f8a3ed58b195cb407c1464bfb9f1c172a0cb659adac047430c0be",
+        "day": 5,
+        "adapter": "0.7.0",
+        "survivor_verified": {
+          "at": "2026-11-18T23:21:20.472Z",
+          "day": 5,
+          "health": 150,
+          "hunger": 35,
+          "sanity": 149,
+          "position": [
+            300,
+            -56.047
+          ],
+          "prediction": false,
+          "inventory_and_equipment_matched": true
+        },
+        "remaining_shopping_list": [
+          "meat",
+          "hambat",
+          "goldenpickaxe",
+          "goldenaxe",
+          "livinglog"
+        ],
+        "reason": "Apply the food-route correction after repeated returns for distant forage.",
+        "stop_reason": "Carried food had 46.9 of 75 reserve hunger. The maintenance search exhausted its fresh routes.",
+        "save": {
+          "at": "2026-11-18T23:43:17.360Z",
+          "outcome": "maintenance_blocked",
+          "day": 8,
+          "health": 150,
+          "hunger": 37,
+          "sanity": 118,
+          "server_exit": {
+            "code": 0,
+            "signal": null,
+            "saved": true
+          }
+        }
+      },
+      {
+        "mode": "resume",
+        "world_verified_at": "2026-11-18T23:47:20.079Z",
+        "bridge_sha256": "41a3a2612a31c5bc1cf4b3e278ac04ec0d84757fc82f142f66b5c317f530ced5",
+        "day": 8,
+        "adapter": "0.7.0",
+        "survivor_verified": {
+          "at": "2026-11-18T23:47:32.834Z",
+          "day": 8,
+          "health": 150,
+          "hunger": 37,
+          "sanity": 118,
+          "position": [
+            160.241,
+            -120.625
+          ],
+          "prediction": false,
+          "inventory_and_equipment_matched": true
+        },
+        "remaining_shopping_list": [
+          "goldenaxe",
+          "livinglog"
+        ],
+        "reason": "Continue the same living day-eight save after a food-maintenance search exhausted its candidate routes.",
+        "save": {
+          "at": "2026-11-18T23:54:28.820Z",
+          "outcome": "day_8_elapsed",
+          "day": 9,
+          "health": 150,
+          "hunger": 40,
+          "sanity": 97,
+          "server_exit": {
+            "code": 0,
+            "signal": null,
+            "saved": true
+          }
+        }
+      }
+    ]
+  },
+  "native_actions": {
+    "alchemy_batch": {
+      "day": 2,
+      "phase": "dusk",
+      "first_refinement_at": "2026-11-18T22:57:20.142Z",
+      "boards_crafted": 4,
+      "cutstone_crafted": 4,
+      "transistors_crafted": 2,
+      "engine_placed_at": "2026-11-18T22:57:34.602Z",
+      "elapsed_seconds": 14.46
+    },
+    "house": {
+      "at": "2026-11-18T22:58:03.934Z",
+      "day": 2,
+      "action": "HAMMER",
+      "depleted": true,
+      "ground_drops": {
+        "boards": 2,
+        "cutstone": 2,
+        "pigskin": 2
+      },
+      "pigskin_inventory_after_pickups": 2,
+      "timing": "The engine was already placed when this house was hammered."
+    },
+    "living_logs": {
+      "day": 3,
+      "source": "livingtree_halloween",
+      "chopped_at": "2026-11-18T23:05:21.878Z",
+      "chop_drops": 2,
+      "stump_dug_at": "2026-11-18T23:05:25.329Z",
+      "dig_drops": 1,
+      "first_inventory_of_three_at": "2026-11-18T23:05:26.479Z"
+    },
+    "beefalo": [
+      {
+        "at": "2026-11-18T23:25:55.206Z",
+        "outcome": "disengaged",
+        "observed_swings": 4,
+        "reported_dodges": 69,
+        "health_before": 150,
+        "health_after": 137
+      },
+      {
+        "at": "2026-11-18T23:26:35.984Z",
+        "outcome": "killed",
+        "confirmed_kills": 1,
+        "observed_swings": 29,
+        "reported_dodges": 6,
+        "health_before": 137,
+        "health_after": 130,
+        "meat_before": 1,
+        "meat_after_four_verified_pickups": 5
+      }
+    ]
+  },
+  "combat_items_together": {
+    "at": "2026-11-18T23:32:05.657Z",
+    "day": 6,
+    "phase": "dusk",
+    "time": 0.72268478075663
+  },
+  "comparison": {
+    "source": "validation.mapping.mac.json",
+    "previous_fresh_attempt": "Death on day 6 before the pigskin entered inventory.",
+    "previous_successful_attempt": "A separate day-six rollback retry made the helmet at day-seven dusk and the ham bat that night.",
+    "current_pair": "Day-six dusk on this new world. Different world generation and a day-five save and resume are part of this comparison."
+  },
+  "checks": {
+    "fresh_leg_full_suite": {
+      "passed": 386,
+      "failed": 0,
+      "skipped": 0
+    },
+    "resumed_leg_full_suite": {
+      "passed": 388,
+      "failed": 0,
+      "skipped": 0
+    },
+    "mushrooms": "Native Lua and planner tests cover renewable picking and destructive digging. This run had no mushroom shopping or standing order.",
+    "day_eight_continuation_full_suite": {
+      "passed": 390,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "evidence_method": "First native receipts establish a completed craft, placed structure or inventory gain. Day and phase come from the preceding client observation. First goal samples establish the carried quantities, including equipment. All timestamps use UTC.",
+  "first_native_receipts": {
+    "torch": {
+      "at": "2026-11-18T22:45:02.527Z",
+      "day": 1,
+      "phase": "day",
+      "verb": "craft",
+      "count": 1
+    },
+    "pickaxe": {
+      "at": "2026-11-18T22:45:55.874Z",
+      "day": 1,
+      "phase": "day",
+      "verb": "craft",
+      "count": 1
+    },
+    "axe": {
+      "at": "2026-11-18T22:47:56.671Z",
+      "day": 1,
+      "phase": "day",
+      "verb": "craft",
+      "count": 1
+    },
+    "researchlab": {
+      "at": "2026-11-18T22:48:32.672Z",
+      "day": 1,
+      "phase": "dusk",
+      "verb": "craft",
+      "built": true,
+      "position": {
+        "x": 409,
+        "z": -157.5
+      }
+    },
+    "backpack": {
+      "at": "2026-11-18T22:48:33.986Z",
+      "day": 1,
+      "phase": "dusk",
+      "verb": "craft",
+      "count": 1
+    },
+    "shovel": {
+      "at": "2026-11-18T22:49:10.269Z",
+      "day": 1,
+      "phase": "dusk",
+      "verb": "craft",
+      "count": 1
+    },
+    "armorwood": {
+      "at": "2026-11-18T22:51:08.695Z",
+      "day": 1,
+      "phase": "dusk",
+      "verb": "craft",
+      "count": 1
+    },
+    "spear": {
+      "at": "2026-11-18T22:52:19.621Z",
+      "day": 2,
+      "phase": "day",
+      "verb": "craft",
+      "count": 1
+    },
+    "hammer": {
+      "at": "2026-11-18T22:53:08.195Z",
+      "day": 2,
+      "phase": "day",
+      "verb": "craft",
+      "count": 1
+    },
+    "researchlab2": {
+      "at": "2026-11-18T22:57:34.602Z",
+      "day": 2,
+      "phase": "dusk",
+      "verb": "craft",
+      "built": true,
+      "position": {
+        "x": 409,
+        "z": -160
+      }
+    },
+    "pigskin": {
+      "at": "2026-11-18T22:58:04.501Z",
+      "day": 2,
+      "phase": "dusk",
+      "verb": "harvest",
+      "count": 1,
+      "first_goal_sample": {
+        "at": "2026-11-18T22:58:07.034Z",
+        "day": 2,
+        "phase": "dusk",
+        "count": 2
+      }
+    },
+    "footballhat": {
+      "at": "2026-11-18T22:59:06.085Z",
+      "day": 2,
+      "phase": "dusk",
+      "verb": "craft",
+      "count": 1
+    },
+    "livinglog": {
+      "at": "2026-11-18T23:05:22.681Z",
+      "day": 3,
+      "phase": "dusk",
+      "verb": "harvest",
+      "count": 1,
+      "first_goal_sample": {
+        "at": "2026-11-18T23:05:28.898Z",
+        "day": 3,
+        "phase": "dusk",
+        "count": 3
+      }
+    },
+    "meat": {
+      "at": "2026-11-18T23:14:09.856Z",
+      "day": 4,
+      "phase": "dusk",
+      "verb": "harvest",
+      "count": 1,
+      "first_goal_sample": {
+        "at": "2026-11-18T23:26:39.542Z",
+        "day": 6,
+        "phase": "day",
+        "count": 5
+      }
+    },
+    "hambat": {
+      "at": "2026-11-18T23:32:02.369Z",
+      "day": 6,
+      "phase": "dusk",
+      "verb": "craft",
+      "count": 1
+    },
+    "goldenpickaxe": {
+      "at": "2026-11-18T23:40:31.501Z",
+      "day": 7,
+      "phase": "dusk",
+      "verb": "craft",
+      "count": 1
+    }
+  },
+  "first_full_kit": null,
+  "terminal_save": {
+    "at": "2026-11-18T23:54:28.820Z",
+    "outcome": "day_8_elapsed",
+    "lifecycle": "in_game",
+    "day": 9,
+    "phase": "day",
+    "time": 0.0060772895812988,
+    "health": 150,
+    "hunger": 40,
+    "sanity": 97,
+    "equipped": {
+      "beard": "beard_sack_2",
+      "head": "footballhat",
+      "body": "backpack"
+    },
+    "prediction": false,
+    "held": {
+      "footballhat": 1,
+      "hambat": 1,
+      "livinglog": 3,
+      "goldenpickaxe": 1,
+      "goldenaxe": 0,
+      "hammer": 1,
+      "backpack": 1,
+      "meat": 5,
+      "pigskin": 0,
+      "torch": 1
+    },
+    "server_exit": {
+      "code": 0,
+      "signal": null,
+      "saved": true
+    }
+  },
+  "status": "day_8_elapsed",
+  "day_eight_first_sample": {
+    "at": "2026-11-18T23:42:19.329Z",
+    "phase": "day",
+    "time": 0.00066385269165037,
+    "health": 150,
+    "hunger": 36,
+    "sanity": 118,
+    "held": {
+      "footballhat": 1,
+      "hambat": 1,
+      "livinglog": 3,
+      "goldenpickaxe": 1,
+      "goldenaxe": 0
+    }
+  },
+  "missing_at_last_save": [
+    "goldenaxe"
+  ]
+}

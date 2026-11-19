@@ -24,7 +24,7 @@ test('a remembered resource routes over witnessed corners, never an inferred sho
   let memory = observeNavigation(createNavigation(), frame(0, 0, [gold]));
   const anchor = memory.resources[0].anchor;
   for (const [x, z] of [[4, 0], [8, 0], [8, 4], [8, 8]]) memory = observeNavigation(memory, frame(x, z));
-  assert.deepEqual(rememberedRoute(memory, { x: 8, z: 8 }, anchor), { x: 8, z: 4, anchor, edge: '4:5' });
+  assert.deepEqual(rememberedRoute(memory, { x: 8, z: 8 }, anchor), { x: 8, z: 4, anchor, edge: '4:5', distance: 16 });
   assert.equal(memory.resources[0].target_id, 'gold-rock', 'Old target IDs are hints only.');
   assert.equal(memory.resources.length, 1);
   const blocked = blockNavigationEdge(memory, rememberedRoute(memory, { x: 8, z: 8 }, anchor));
@@ -67,7 +67,7 @@ test('unvisited directions retain their observer anchor, expire when walked or n
   const anchor = memory.frontiers[0].anchor;
   for (let x = 4; x <= 20; x += 4) memory = observeNavigation(memory, frame(x));
   assert.deepEqual(memory.frontiers, [{ x: 0, z: 12, anchor }]);
-  assert.deepEqual(rememberedRoute(memory, { x: 20, z: 0 }, anchor), { x: 16, z: 0, anchor, edge: '5:6' });
+  assert.deepEqual(rememberedRoute(memory, { x: 20, z: 0 }, anchor), { x: 16, z: 0, anchor, edge: '5:6', distance: 20 });
   memory = observeNavigation(memory, frame(0));
   assert.equal(memory.frontiers.length, 0, 'Revisiting its observer with no matching local hint invalidates the frontier.');
   memory = observeNavigation(memory, { ...frame(0), fog_frontiers: [{ x: 0, z: 12 }] });
@@ -185,9 +185,9 @@ test('a reload off the old sample re-enters a connected graph without inventing 
   memory = observeNavigation(memory, frame(6));
   assert.equal(memory.nodes.length, 3);
   assert.equal(memory.edges.length, 1);
-  assert.deepEqual(rememberedRoute(memory, { x: 6, z: 0 }, 1), { x: 4, z: 0, anchor: 1 });
+  assert.deepEqual(rememberedRoute(memory, { x: 6, z: 0 }, 1), { x: 4, z: 0, anchor: 1, distance: 6 });
   assert.deepEqual(memory.edges, [{ key: '1:2', a: 1, b: 2 }], 'A local graph entrypoint is a move suggestion, never a new witnessed edge.');
-  assert.deepEqual(rememberedRoute(memory, { x: 4, z: 0 }, 1), { x: 0, z: 0, anchor: 1, edge: '1:2' });
+  assert.deepEqual(rememberedRoute(memory, { x: 4, z: 0 }, 1), { x: 0, z: 0, anchor: 1, edge: '1:2', distance: 4 });
 });
 
 test('overlapping live graph components use the nearest destination-connected entrypoint', () => {
@@ -197,7 +197,9 @@ test('overlapping live graph components use the nearest destination-connected en
     { id: 108, x: 329.59121704102, z: 279.21984863281 },
   ], edges: [{ key: '69:70', a: 69, b: 70 }], next_id: 109 };
   const player = { x: 329.16424560547, z: 278.94598388672 };
-  assert.deepEqual(rememberedRoute(memory, player, 69), { x: 331.59088134766, z: 280.18688964844, anchor: 69 },
+  const entry = memory.nodes[1], end = memory.nodes[0];
+  const distance = Math.hypot(entry.x - player.x, entry.z - player.z) + Math.hypot(entry.x - end.x, entry.z - end.z);
+  assert.deepEqual(rememberedRoute(memory, player, 69), { x: entry.x, z: entry.z, anchor: 69, distance },
     'Node108 is 0.507u away but disconnected; connected node70 is 2.726u away.');
   assert.equal(memory.edges.length, 1);
   assert.equal(rememberedRoute(memory, { x: 350, z: 275 }, 69), null, 'No arbitrary long entrypoint is invented.');
@@ -219,7 +221,9 @@ test('a retraced frontier route advances past reached samples and keeps advancin
   let player = { x: -65.286, z: 193.301 };
   for (const id of [3, 2, 1]) {
     const target = nodes[id-1];
-    assert.deepEqual(rememberedRoute(memory, player, 1), { x: target.x, z: target.z, anchor: 1, edge: `${id}:${id+1}` });
+    const { distance, ...leg } = rememberedRoute(memory, player, 1);
+    assert.ok(distance >= Math.hypot(player.x - target.x, player.z - target.z));
+    assert.deepEqual(leg, { x: target.x, z: target.z, anchor: 1, edge: `${id}:${id+1}` });
     const length = Math.hypot(player.x-target.x, player.z-target.z);
     assert.ok(length > 1, 'A move inside the native arrival radius cannot advance the route.');
     player = { x: target.x + 0.9*(player.x-target.x)/length, z: target.z + 0.9*(player.z-target.z)/length };
@@ -351,6 +355,23 @@ test('a close pig head without a fresh HAMMER action retires its pigskin landmar
   assert.equal(m.structures.length, 0);
   m = observeNavigation(m, { ...frame(7,0,[{ ...head, action:'HAMMER' }]), structures:[head] });
   assert.equal(m.structures.length, 1, 'Current client work evidence can reacquire the source.');
+});
+
+test('living tree and its stump share a durable location and use fresh action IDs after reload', () => {
+  for (const prefab of ['livingtree', 'livingtree_halloween']) {
+    const tree = { prefab, x: 16, z: 0, target_id: 'standing', action: 'CHOP', products: ['livinglog'] };
+    let memory = observeNavigation(createNavigation(), { ...frame(0, 0, [tree]), structures: [tree] });
+    memory = restoreNavigation(snapshotNavigation(memory));
+    assert.match(memory.structures[0].target_id, /^hint:structure:/);
+    const stump = { ...tree, target_id: 'new-stump-id', action: 'DIG', required_tool: 'shovel' };
+    memory = observeNavigation(memory, { ...frame(14, 0, [stump]), structures: [stump] });
+    assert.equal(memory.structures.length, 1);
+    assert.equal(memory.resources.find(r => r.prefab === prefab).target_id, 'new-stump-id');
+    memory = observeNavigation(memory, { ...frame(14), world: { phase: 'night' }, structures: [] });
+    assert.ok(memory.structures.some(r => r.prefab === prefab));
+    memory = observeNavigation(memory, { ...frame(14), structures: [] });
+    assert.ok(!memory.structures.some(r => r.prefab === prefab));
+  }
 });
 
 test('evicting a guard lookout retains its surveyed exclusion area', () => {

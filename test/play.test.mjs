@@ -41,7 +41,9 @@ function waitingMaintenance() {
       { item_id: '11', prefab: 'carrot', count: 6, location: 'inventory', can_eat: true, hunger_value: 12.5 },
       { item_id: '13', prefab: 'axe', count: 1, location: 'inventory', percent: 1 },
       { item_id: '14', prefab: 'pickaxe', count: 1, location: 'inventory', percent: 1 }] };
-  const h = harness(o), play = h.bridge.play.start();
+  // Keep the maintenance task from independently taking the test's gold pickup.
+  // These cases isolate the blocked shopping milestone's opportunity handoff.
+  const h = harness(o), play = h.bridge.play.start({ standing_orders: { goldnugget: 0 } });
   h.exchange(o);
   h.bridge.tasks.finish(h.bridge.tasks.active, 'failed', 'No reachable gold is observed.', 'blocked');
   h.exchange(o);

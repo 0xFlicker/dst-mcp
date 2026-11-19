@@ -248,3 +248,53 @@ test('dst_observe reports the bridge startup source identity before a game conne
     await server.close();
   }
 });
+
+test('MCP discovers typed stock and source orders, applies custom shopping milestones and passes them to native task planning', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'orders-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a); await client.connect(b);
+  let seq = 0;
+  const state = { player: { prefab: 'wilson', x: 0, z: 0, controls_enabled: true, health: { current: 150 }, hunger: { current: 100 } },
+    world: { day: 1, phase: 'day' }, inventory: { items: [], counts: { cutgrass: 4, twigs: 4 } },
+    recipes: { torch: { ingredients: [{ prefab: 'cutgrass', amount: 2 }, { prefab: 'twigs', amount: 2 }] } } };
+  const frame = () => bridge.exchange({ session: 'orders', seq: ++seq, lifecycle: 'in_game', observation: state, results: [] });
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  try {
+    frame();
+    const discovery = await client.listTools();
+    for (const name of ['dst_plan', 'dst_task_start', 'dst_play_start']) {
+      const props = discovery.tools.find(t => t.name === name).inputSchema.properties;
+      assert.ok(props.sources && props.standing_orders);
+    }
+    assert.ok(discovery.tools.find(t => t.name === 'dst_play_start').inputSchema.properties.shopping_list);
+    for (const args of [{ sources: { pighouse: 'yes' } }, { standing_orders: { typo_flint: 10 } },
+      { standing_orders: { rocks: -1 } }, { shopping_list: [{ type: 'travel' }] }]) {
+      assert.equal((await call('dst_play_start', args)).isError, true);
+    }
+    const shopping_list = [{ type: 'gather', product: 'livinglog', count: 3 },
+      { type: 'craft', recipe: 'goldenaxe', count: 1 }, { type: 'craft', recipe: 'goldenpickaxe', count: 1 }];
+    const args = { shopping_list, sources: { pighead: false, pighouse: true, green_mushroom: 'dig' }, standing_orders: { twigs: 5, meat: 'unlimited', goldnugget: 0 } };
+    const started = await call('dst_play_start', args);
+    assert.equal(started.isError, undefined);
+    const play = started.structuredContent;
+    assert.deepEqual(play.milestones.map(m => m.goal), shopping_list);
+    assert.equal(play.standing_orders.cutgrass, 33);
+    assert.equal(play.sources.blue_mushroom, 'pick');
+    frame();
+    const child = (await call('dst_task_status', { id: bridge.tasks.active.id })).structuredContent.task;
+    assert.deepEqual(child.goal, shopping_list[0]);
+    assert.deepEqual(child.sources, play.sources);
+    assert.deepEqual(child.standing_orders, play.standing_orders);
+    const stopped = await call('dst_stop', {});
+    const stop = stopped.structuredContent;
+    bridge.exchange({ session: 'orders', seq: ++seq, lifecycle: 'in_game', observation: state,
+      results: [{ id: stop.id, status: 'succeeded', result: {} }] });
+    const defaults = (await call('dst_play_start', {})).structuredContent;
+    assert.equal(defaults.sources.pighouse, false);
+    assert.ok(['goldenaxe', 'goldenpickaxe'].every(recipe => defaults.milestones.some(m => m.goal.recipe === recipe)));
+    assert.ok(defaults.milestones.some(m => m.goal.product === 'livinglog' && m.goal.count === 3));
+  } finally {
+    await client.close(); await server.close();
+  }
+});

@@ -4,6 +4,22 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Mac autumn shopping-list run, November 18, 2026
+
+The previous passing survival layer is committed at `d9bf36c`. [Day-eight plan and MCP orders](DAY8-SURVIVAL-PLAN.md) · [Fresh-world evidence](../validation.cave-prep.mac.json)
+
+The fresh random world uses its own storage at `.local/mac-cave-prep-01`. Wilson built science, a backpack, shovel and log suit on day one. He made the hammer before alchemy, gathered the raw engine kit, and completed all 11 crafts at the original science machine in 14.46 seconds on day-two dusk. He then obtained two pigskins from an authorized house and returned for the football helmet before night. During the meat hunt on day-three dusk he chopped `livingtree_halloween`, dug the stump and picked up all three living logs. The first regular meat came from beside a dead otter.
+
+On day five the planner was returning several hundred units for small preventive food pickups while already carrying food. The server saved cleanly. The same Wilson resumed with matched inventory, equipment and position on a bridge that limits preventive returns to 32 units and remembers mushroom picking phases. An isolated beefalo kill supplied four more meat. During the first approach another beefalo joined, and the native controller disengaged. On re-engagement with the original it recorded 29 swings, six dodges, one hit taken and a confirmed kill. Wilson returned to the original alchemy engine and held the helmet and ham bat together on day-six dusk. The previous world first held both on day-seven night after rollback. This fresh world used ordinary play and native save/rejoins, without rollback or item grants.
+
+The golden pickaxe was prototyped on day-seven dusk. Station routing had retained the engine and its approaches. A replay traced a costly detour to two remembered frogs. Their sightings expired and refreshed as Wilson moved, repeatedly reversing his choice of flank. The two golden-tool goals also triggered separate returns to alchemy. Batching those prototypes would require four nuggets and eight twigs across the pair. A future dedicated combat trial can check lighting during a prolonged herd retreat. [Run evidence](../validation.cave-prep.mac.json)
+
+Early on day eight Wilson had 150 health and 46.9 hunger points of carried food. A failed search for an optional food reserve masked a blocked gold search and ended play. The server saved Wilson again. After replaying the failure, the planner preserved the underlying craft or safe maintenance objective, retained opportunistic eating, and compared remembered gold sources with nitre conversion. The second same-survivor rejoin verified gear, vitals and position. Wilson subsequently explored new ground and collected two more meat, but never obtained the remaining two gold nuggets for the luxury axe by day-nine dawn.
+
+**Current save.** New world `5EB1D927BF4BD595`, surface, day 9 daylight, 150 health, 40 hunger, 97 sanity. Helmet and backpack equipped. Inventory includes a ham bat, golden pickaxe, three living logs, five regular meat and one stowed torch. Golden axe outstanding. All three server legs saved and exited 0. The Mac client and bridge were closed. Native adapter `0.7.0`, final bridge `41a3a261`, 390 tests passed with zero skips. Renewable and destructive mushroom orders were exercised in the Lua/planner tests. This world did not issue a mushroom collection order. Keep `.local/mac-hambat-day8-01` as the separate earlier survivor.
+
+For the next speed attempt, acquire the four nuggets for both gold tools before leaving a productive source for alchemy. Record the current side of a frog detour through temporary loss of sight. The day-eight replay also found that an individual local search could end even while the broader map retained walked routes into rocky terrain. The fresh-world trial measured a faster combat kit and an incomplete five-item inventory objective. [Run timeline and final inventory](../validation.cave-prep.mac.json)
+
 ## Mapping and survival handoff (November 17, 2026)
 
 ### Saved Mac run

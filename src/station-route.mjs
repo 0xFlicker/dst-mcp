@@ -10,6 +10,17 @@ const same = (a, b) => valid(a) && valid(b) && distance(a, b) < 0.001;
 const key = p => `${Math.round(p.x * 1e6)}:${Math.round(p.z * 1e6)}`;
 const cross = (ax, az, bx, bz) => ax * bz - az * bx;
 
+// Clearance includes Wilson's radius. Permit a step away from existing contact.
+export function crossesCollider(obstacles, from, to) {
+  const dx = to.x - from.x, dz = to.z - from.z, lengthSq = dx*dx + dz*dz;
+  if (!lengthSq) return false;
+  return obstacles.some(({ x, z, clearance }) => {
+    const ax = x - from.x, az = z - from.z;
+    const along = Math.min(1, (ax*dx + az*dz) / lengthSq);
+    return along > 0 && (ax - along*dx)**2 + (az - along*dz)**2 < clearance**2;
+  });
+}
+
 // Avoid repeating a stalled bearing from the same physical obstruction after
 // child replacement or reload. The opposite direction and a lateral escape
 // remain available. The hint expires after one world day.
@@ -155,11 +166,12 @@ export function landmarkSearchNeed(landmark) {
   return `station:${landmark.prefab}:${Math.round(landmark.x)}:${Math.round(landmark.z)}`;
 }
 
-function terrainRoute(memory, observation, station, { failedMoves = [], unsafe = () => false }, lookoutOnly) {
+function terrainRoute(memory, observation, station, { failedMoves = [], unsafe = () => false, scoutLookout = () => true }, lookoutOnly) {
   const actor = observation?.player;
   if (!valid(actor) || !valid(station)) return null;
   const guards = { resources: list(memory?.resources).filter(target => target.prefab === 'pigguard') };
-  const unsafeSegment = (from, to) => unsafe(from, to) || guardSiteOnApproach(guards, from, to)
+  const obstacles = list(observation.obstacles);
+  const unsafeSegment = (from, to) => crossesCollider(obstacles, from, to) || unsafe(from, to) || guardSiteOnApproach(guards, from, to)
     || mobileHazardOnApproach(memory, from, to) || repeatsStall(list(memory?.stalls), from, to);
   const firstUnsafe = p => list(failedMoves).some(failed => distance(failed, p) <= 1.1)
     || unsafeSegment(actor, p);
@@ -195,8 +207,8 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
       reached ??= node;
       if (!detour) break;
     }
-    if (held?.kind === 'station_scout' && same(node, held) && distance(start, node) > 3) heldGoal = node;
-    if (visits && node.lookout && distance(start, node) >= 5) {
+    if (held?.kind === 'station_scout' && same(node, held) && distance(start, node) > 3 && scoutLookout(node)) heldGoal = node;
+    if (visits && node.lookout && distance(start, node) >= 5 && scoutLookout(node)) {
       const previous = visits.get(searchSector(node));
       // Prefer a nearby verified vantage inside the station's observation
       // radius. A former visit at the far edge of its 16u sector need not

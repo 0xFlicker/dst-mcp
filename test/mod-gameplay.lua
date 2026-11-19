@@ -213,6 +213,89 @@ tree.action, tree.right_action = nil, "DIG"
 packet = exchange(nil)
 assert(result(packet, "work-proof").status == "succeeded")
 
+-- The same patch can offer a renewable pick and destructive shovel work.
+-- The native scene picker withdraws PICK when it closes or is exhausted.
+do
+    local shovel = entity(4000, "shovel")
+    equips.hands = shovel
+    for i, color in ipairs({"green", "blue"}) do
+        local patch = entity(4000 + i, color .. "_mushroom", 2, 0)
+        local cap = entity(4010 + i, color .. "_cap", 2, 0)
+        patch.tags.DIG_workable, patch.action, patch.right_action = true, "PICK", "DIG"
+        cap.action, nearby = "PICKUP", {patch}
+        local id = tostring(patch.GUID)
+        local description = exchange(nil).observation.targets[1]
+        assert(description.action == "PICK" and description.product == cap.prefab and description.work_actions[1] == "DIG")
+        local before = #dispatched
+        exchange({id = "implicit-dig-" .. id, verb = "work", args = {target_id = id}})
+        assert(result(exchange(nil), "implicit-dig-" .. id).status == "failed" and #dispatched == before)
+        exchange({id = "pick-" .. id, verb = "harvest", args = {target_id = id}})
+        assert(dispatched[#dispatched].action == G.ACTIONS.PICK)
+        patch.action = nil
+        pending("pick-" .. id)
+        items[7] = cap
+        local picked = result(exchange(nil), "pick-" .. id).result
+        assert(picked.source_retained and picked.gained == 1 and picked.count == 1)
+        items[7] = nil
+        description = exchange(nil).observation.targets[1]
+        assert(description.action == "DIG" and description.required_tool == "shovel" and description.products[1] == cap.prefab)
+        if i == 2 then patch.action = "PICK" end -- the open blue patch must still accept explicit DIG
+        exchange({id = "dig-" .. id, verb = "work", args = {target_id = id, action = "DIG"}})
+        assert(dispatched[#dispatched].action == G.ACTIONS.DIG)
+        cap.count = i
+        nearby = {patch, cap}
+        patch.tags.DIG_workable = nil
+        pending("dig-" .. id)
+        patch.valid = false
+        local dig = result(exchange(nil), "dig-" .. id).result
+        assert(dig.source_removed and dig.drops[1].prefab == cap.prefab and dig.collected == false)
+        assert(exchange(nil).observation.targets[1].count == i)
+    end
+    equips.hands = axe
+end
+
+do
+    local gold = entity(4020, "goldenaxe")
+    equips.hands = gold
+    for _, name in ipairs({"goldenaxe", "goldenpickaxe"}) do
+        G.AllRecipes[name] = {name = name, product = name, ingredients = {{type = "goldnugget", amount = 4}}, level = {}}
+        assert(exchange(nil).observation.recipes[name].supported)
+        G.AllRecipes[name] = nil
+    end
+    local living = entity(4021, "livingtree_halloween", 2, 0)
+    living.action, living.tags.CHOP_workable = "CHOP", true
+    nearby = {living}
+    local observed = exchange(nil).observation
+    assert(observed.targets[1].products[1] == "livinglog" and observed.structures[1].prefab == living.prefab)
+    exchange({id = "living-chop", verb = "work", args = {target_id = "4021", action = "CHOP"}})
+    living.action, living.tags.CHOP_workable, living.tags.stump, living.tags.DIG_workable = nil, nil, true, true
+    pending("living-chop")
+    local logs = entity(4022, "livinglog", 2, 0)
+    logs.action, logs.count, nearby = "PICKUP", 2, {living, logs}
+    local chopped = result(exchange(nil), "living-chop").result
+    assert(chopped.stump and chopped.collected == false and chopped.drops[1].prefab == "livinglog")
+    exchange({id = "living-pickup", verb = "harvest", args = {target_id = "4022"}})
+    items[7], logs.visible = logs, false
+    assert(result(exchange(nil), "living-pickup").result.count == 2)
+    -- Reacquire the stump from its current client ID, including after a rejoin.
+    living.valid = false
+    local stump = entity(4023, "livingtree", 2, 0)
+    stump.tags.stump, stump.tags.DIG_workable, stump.right_action = true, true, "DIG"
+    nearby, equips.hands = {stump}, entity(4024, "shovel")
+    local stump_record = exchange(nil).observation.targets[1]
+    assert(stump_record.action == "DIG" and stump_record.products[1] == "livinglog")
+    exchange({id = "living-dig", verb = "work", args = {target_id = stump_record.target_id, action = "DIG"}})
+    stump.valid = false
+    pending("living-dig")
+    local final = entity(4025, "livinglog", 2, 0)
+    final.action, nearby = "PICKUP", {final}
+    assert(result(exchange(nil), "living-dig").result.source_removed)
+    exchange({id = "living-final", verb = "harvest", args = {target_id = "4025"}})
+    logs.count = 3
+    assert(result(exchange(nil), "living-final").result.count == 3)
+    items[7], equips.hands = nil, axe
+end
+
 -- Placement waits for the native buffered recipe and a NEW structure, so an
 -- existing lab beside the intended site cannot manufacture false success.
 local previous_lab = entity(2007, "researchlab", 5, 0)
@@ -935,7 +1018,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.6.12" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.7.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
     pending("recover-only-lit-torch")
@@ -2254,6 +2337,46 @@ do
         and result(packet,"blocked-boulder-move").error:find("Movement stalled"))
     assert(released > before_release, "Obstructed movement retained native controls")
     assert(math.abs(10-px) > 1, "Regression fixture accidentally entered the arrival radius")
+
+    -- Early recovery needs an observed, active collider actually touching this leg.
+    px,pz = 0,0
+    local pond = entity(9101, "pond", 2, 0)
+    pond.tags.blocker = true
+    pond.Physics = {GetMass = function() return 0 end, GetRadius = function() return 1.9 end,
+        GetCollisionMask = function() return 1024 end}
+    G.bit = {band = function(mask, flag) return mask == flag and flag or 0 end}
+    G.COLLISION = {CHARACTERS = 1024}
+    player.GetPhysicsRadius = function() return 0.5 end
+    nearby = {pond}
+    exchange({id="visible-pond-contact",verb="move_to",args={x=10,z=0}})
+    pending("visible-pond-contact")
+    C.advance(1.3)
+    packet = exchange(nil)
+    assert(result(packet,"visible-pond-contact").error:find("Movement stalled against visible pond"))
+    assert(packet.observation.obstacles[1].clearance == 2.4)
+    local wood = entity(9102, "livingtree", 8, 0)
+    wood.Physics = {GetMass = function() return 0 end, GetRadius = function() return 1 end,
+        GetCollisionMask = function() return 1024 end}
+    wood.action, wood.tags.CHOP_workable, wood.tags.blocker = "CHOP", true, true
+    local skin = entity(9103, "pigskin", 6, 0)
+    skin.action, nearby = "PICKUP", {pond, wood, skin}
+    packet = exchange(nil)
+    for _, record in ipairs(packet.observation.targets) do
+        assert(record.approach.reason == "collider" and record.approach.blocked_by == "9101")
+    end
+    exchange({id="pond-blocks-chop", verb="work", args={target_id="9102"}})
+    assert(result(exchange(nil),"pond-blocks-chop").error:find("blocked by pond"))
+    exchange({id="pond-blocks-pickup", verb="harvest", args={target_id="9103"}})
+    assert(result(exchange(nil),"pond-blocks-pickup").error:find("blocked by pond"))
+    -- From the pond's far side, neither backing out of contact nor the work
+    -- target's own collider is an obstruction.
+    px = 3
+    packet = exchange(nil)
+    for _, record in ipairs(packet.observation.targets) do assert(record.approach.reachable) end
+    px, nearby = 0, {pond}
+    pond.Physics.GetCollisionMask = function() return 0 end
+    assert(not exchange(nil).observation.obstacles[1], "A removed collider must release the route")
+    nearby = {}
 
     -- A legitimate detour can move away from the destination. Displacement,
     -- rather than monotonically decreasing target distance, demonstrates progress.
