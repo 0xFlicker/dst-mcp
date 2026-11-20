@@ -237,10 +237,11 @@ export function observeNavigation(memory, observation) {
 
   const rememberedResources = memory.resources.map(target => target.prefab === 'pigguard'
     ? { ...target, action: 'OBSERVE', guard_site: point(valid(target.guard_site) ? target.guard_site : target) } : target);
+  const charcoalSites = rememberedResources.filter(r => r.charcoal_lookout != null && ids.has(r.charcoal_lookout));
   const current = [...list(observation.targets), ...list(observation.threats).filter(target => ['tallbird', 'beefalo', 'pigguard'].includes(target.prefab)),
     ...list(observation.mobs).filter(target => target.prefab === 'pigguard' && target.dead !== true)]
     .filter(target => valid(target) && target.target_id != null
-      && (resourceActions.has(target.action) || ['tallbird', 'beefalo', 'pigguard'].includes(target.prefab)))
+      && (resourceActions.has(target.action) || target.burning === true || ['tallbird', 'beefalo', 'pigguard'].includes(target.prefab)))
     .filter((target, index, all) => all.findIndex(other => String(other.target_id) === String(target.target_id)) === index);
   const currentIds = new Set(current.map(target => String(target.target_id)));
   // Suppress a hint when a fresh look from its observer position does not find
@@ -258,9 +259,17 @@ export function observeNavigation(memory, observation) {
     const usableLookout = target.approach?.reachable === false && rememberedResources.find(previous =>
       previous.approach_reachable === true && ids.has(previous.anchor)
       && (previous.target_id === String(target.target_id) || (previous.prefab === target.prefab && distance(previous, target) < 2)));
+    // Returning to the viewing position gives the client a chance to survey
+    // fire clearance again. Never ignite from a remembered tree or entity ID.
+    let charcoalLookout;
+    if (target.burning === true || target.ignitable === true) charcoalLookout = anchor.id;
+    else if (target.action === 'CHOP' && !target.burnt && (distance(player, target) > 12 || distance(player, target) < 4 || observation.world?.phase === 'night')) {
+      charcoalLookout = charcoalSites.find(r => r.prefab === target.prefab && distance(r, target) < 1)?.charcoal_lookout;
+    }
     next.resources.push({ ...point(target), target_id: String(target.target_id), prefab: target.prefab,
       products: [...new Set([target.product, ...list(target.products), ...(['tallbird', 'beefalo'].includes(target.prefab) ? ['meat'] : [])].filter(Boolean))],
-      action: target.prefab === 'pigguard' ? 'OBSERVE' : target.action ?? 'ATTACK', required_tool: target.required_tool, anchor: usableLookout?.anchor ?? anchor.id,
+      action: target.prefab === 'pigguard' || target.burning === true ? 'OBSERVE' : target.action ?? 'ATTACK', required_tool: target.required_tool, anchor: usableLookout?.anchor ?? anchor.id,
+      ...(charcoalLookout != null ? { charcoal_lookout: charcoalLookout } : {}),
       ...(target.prefab === 'pigguard' ? { guard_site: point(guard?.guard_site ?? target) } : {}),
       ...(target.action === 'DIG' && mushroomPickPhase[target.prefab] && mushroomPickPhase[target.prefab] === observation.world?.phase
         && Number.isInteger(observation.world.day) ? { closed_on_day: observation.world.day } : {}),
@@ -557,6 +566,7 @@ export function snapshotNavigation(memory) {
     resources: memory.resources.map(value => ({ ...cleanSpatial(value), target_id: hintId(value.prefab === 'pigguard' ? { ...value, action: 'OBSERVE' } : value), prefab: value.prefab,
       products: [...value.products], action: value.prefab === 'pigguard' ? 'OBSERVE' : value.action, anchor: value.anchor,
       ...(value.required_tool ? { required_tool: value.required_tool } : {}),
+      ...(value.charcoal_lookout != null && memory.nodes.some(node => node.id === value.charcoal_lookout) ? { charcoal_lookout: value.charcoal_lookout } : {}),
       ...(value.closed_on_day != null ? { closed_on_day: value.closed_on_day } : {}),
       ...(typeof value.approach_reachable === 'boolean' ? { approach_reachable: value.approach_reachable } : {}),
       ...(value.prefab === 'pigguard' ? { guard_site: point(valid(value.guard_site) ? value.guard_site : value) } : {}) })),
@@ -649,6 +659,7 @@ function validateNavigation(value) {
       || entry.products.length > 16 || !entry.products.every(textValue)
       || (entry.closed_on_day !== undefined && (!mushroomPickPhase[entry.prefab] || entry.action !== 'DIG'
         || !Number.isSafeInteger(entry.closed_on_day) || entry.closed_on_day < 0))
+      || (entry.charcoal_lookout !== undefined && (!ids.has(entry.charcoal_lookout) || !['OBSERVE', 'CHOP'].includes(entry.action)))
       || (entry.required_tool !== undefined && !textValue(entry.required_tool))
       || (entry.approach_reachable !== undefined && typeof entry.approach_reachable !== 'boolean'))) fail('resource action or products are invalid');
     if (name === 'resources' && entry.guard_site !== undefined) {

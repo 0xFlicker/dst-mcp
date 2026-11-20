@@ -21,6 +21,8 @@ const shoppingGoals = [
   z.object({ type: z.literal('hunt'), product: z.literal('meat'), count: z.number().int().min(1).max(8).default(2) }),
 ];
 const goal = z.discriminatedUnion('type', [...shoppingGoals,
+  z.object({ type: z.literal('forage_near_stairs'), product: z.enum(products), count: z.number().int().min(1).max(80),
+    radius: z.number().min(12).max(96).default(48) }),
   z.object({ type: z.literal('scout'), prefab: z.enum(['spider', 'cave_entrance']) }),
   z.object({ type: z.literal('retreat') }),
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
@@ -107,6 +109,12 @@ export function createMcp(bridge) {
   register('dst_equip', 'Equip one observed inventory item through its native equipment action. Completes only when the equipment replica changes.', {
     item_id: entity,
   }, args => bridge.command('equip', args));
+  register('dst_drop_light', 'Set down one observed torch or lantern at Wilson’s feet. A torch is left stowed at base. A fueled lantern supplies stationary light for work or combat. Read the ground target ID and recover it with dst_harvest.', {
+    item_id: entity,
+  }, args => bridge.command('drop_light', args));
+  register('dst_cook_meatballs', 'Cook one raw monster meat and three suitable fillers in an observed crock pot. The native action loads individual ingredients, starts cooking and confirms harvested meatballs in inventory. Use dst_eat to eat the meal.', {
+    target_id: entity,
+  }, args => bridge.command('cook_meatballs', args));
   register('dst_unequip', 'Return one currently equipped item to inventory through its native action. Requires observed removal from equipment and retention in inventory.', {
     item_id: entity,
   }, args => bridge.command('unequip', args));
@@ -131,7 +139,7 @@ export function createMcp(bridge) {
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Planning requires a connected, living player.');
     return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal, bridge.tasks.navigation, orders)) };
   });
-  register('dst_task_start', 'Delegate one objective: gather totals, craft with prerequisites, science/backpack, survive, hunt big meat, scout, retreat, recover health, or travel observed waypoints. Handles food/light and ordinary blocking spiders with detours or purposeful combat; opportunistic butterflies provide food/healing. Explicit meat hunts support tallbirds and beefalo. Natural death remains possible. The deadline is optional. Native defense suspends and resumes useful work; task deadlines pause during that interruption. Transport loss pauses Node planning while native combat continues. Use dst_play_start for continuous milestone progression and management between tasks.', {
+  register('dst_task_start', 'Delegate a survival objective. Gather inventory totals, craft with prerequisites, hunt big meat, scout, recover health, retreat, or travel observed waypoints. Forage_near_stairs starts beside the marked cave stairs, gathers a requested pickup within a bounded radius, and returns to the same stairs. The deadline is optional. Native defense suspends and resumes useful work. Use dst_play_start for continuous milestone progression and management between tasks.', {
     goal, ...collection, timeout_seconds: z.number().int().min(30).optional(),
   }, ({ goal, timeout_seconds, ...orders }) => bridge.tasks.start(goal, timeout_seconds, orders));
   register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds. Failed tasks include their actionable reason.', {

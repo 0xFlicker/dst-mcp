@@ -44,6 +44,7 @@ function runHarness(t, additionalHarness) {
       ['DST_JSON_SOURCE', jsonSource],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
+      ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));
       lua.lua_setglobal(state, to_luastring(name));
@@ -71,6 +72,10 @@ function runHarness(t, additionalHarness) {
     lua.lua_close(state);
   }
 }
+
+test('the native cookpot verifies four deposited ingredients, one Cook request, and the harvested meatballs', t => {
+  runHarness(t, 'test/mod-cooking.lua');
+});
 
 test('mod starts in a restricted Lua environment and emits valid external JSON', t => {
   const packets = runHarness(t);

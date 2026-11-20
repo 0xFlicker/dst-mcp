@@ -27,7 +27,7 @@ export const autumnMilestones = [
 // milestone has a new opportunity. A new location or relevant target counts;
 // ordinary hunger decay does not.
 export function milestoneEvidence(goal, observation) {
-  const products = new Set(['torch', 'cutgrass', 'twigs', 'axe', 'pickaxe', 'hammer', 'spear', 'armorwood', 'footballhat']);
+  const products = new Set(['torch', 'lantern', 'cutgrass', 'twigs', 'axe', 'pickaxe', 'hammer', 'spear', 'armorwood', 'footballhat']);
   const recipes = observation.recipes ?? {};
   const visited = new Set();
   function addRecipe(name) {
@@ -77,10 +77,10 @@ function executableMilestonePlan(plan, observation) {
   if (!plan.command) return false;
   if (!plan.safety) return true;
   if (plan.safety !== 'light' || !plan.preparing_workspace
-    || !list(observation.inventory?.items).some(item => item.prefab === 'torch' && (item.percent ?? 1) > 0)) return false;
+    || !list(observation.inventory?.items).some(item => ['torch', 'lantern'].includes(item.prefab) && (item.percent ?? 1) > 0)) return false;
   const { verb, args } = plan.command;
   if (verb === 'move_to') return Math.hypot(args.x - plan.preparing_workspace.x, args.z - plan.preparing_workspace.z) <= 1.5;
-  return ['equip', 'toss_torch', 'ignite'].includes(verb)
+  return ['equip', 'drop_light', 'toss_torch', 'ignite'].includes(verb)
     || (verb === 'craft' && ['torch', 'campfire'].includes(args.recipe) && observation.recipes?.[args.recipe]?.can_build === true);
 }
 
@@ -89,7 +89,7 @@ function playMemory(job, memory) {
     autumn_progression: true, ...job.orders,
     pending_gathers: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'gather').map(m => m.goal),
     pending_crafts: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal),
-    placed_torches: list(memory?.placed_torches),
+    placed_lights: list(memory?.placed_lights),
     station_salvage: memory?.station_salvage ?? null,
     parked_backpack: memory?.parked_backpack ?? null,
   };

@@ -36,6 +36,152 @@ function addItem(state, prefab, extra = {}) {
 
 const gather = { type: 'gather', product: 'flint', count: 2 };
 
+test('a charged lantern replaces the torch reserve and supplies a recoverable light for night spider combat', () => {
+  const state = observation();
+  state.inventory.counts = {};
+  const lantern = addItem(state, 'lantern', { percent: 0.85 });
+  const axe = addItem(state, 'axe');
+  const travel = { type: 'travel', waypoints: [{ x: 8, z: 0 }] };
+  state.world.phase = 'dusk';
+  assert.equal(planSurvival(state, travel).command.verb, 'move_to');
+  state.inventory.equipped.hands = lantern;
+  assert.equal(planSurvival(state, travel).command.verb, 'unequip');
+  state.world.phase = 'night';
+  const goal = { type: 'gather', product: 'monstermeat', count: 1 };
+  state.threats = [{ target_id: 'spider', prefab: 'spider', attackable: true, x: 2, z: 0 }];
+  let memory = createSurvivalMemory(state, goal);
+  const place = planSurvival(state, goal, memory);
+  assert.deepEqual(place.command, { verb: 'drop_light', args: { item_id: lantern.item_id } });
+  delete state.inventory.equipped.hands;
+  state.inventory.items.shift();
+  state.inventory.counts.lantern = 0;
+  const ground = { target_id: lantern.item_id, prefab: 'lantern', x: 0, z: 0 };
+  state.targets = [{ ...ground, product: 'lantern', action: 'PICKUP' }];
+  state.lights = [{ ...ground, radius: 6 }];
+  memory = recordSurvivalResult(memory, { ...place.command, status: 'succeeded', result: { ...ground, lit: true, dropped: true } }, state);
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'equip', args: { item_id: axe.item_id } });
+  state.inventory.equipped.hands = axe;
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'attack', args: { target_id: 'spider' } });
+  state.threats = [];
+  state.targets.push({ target_id: 'drop', x: 1, z: 0, prefab: 'monstermeat', product: 'monstermeat', action: 'PICKUP' });
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: 'drop' } });
+  state.inventory.counts.monstermeat = 1;
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: lantern.item_id } });
+});
+
+test('bounded bulb forage equips a light even at lit plants and returns to its own witnessed stairs', () => {
+  const state = observation();
+  state.world = { id: 'world', shard: 'caves', phase: 'day' };
+  const stairs = { prefab: 'cave_exit', target_id: '31', x: 0, z: 0, map_visible: true, travel_available: true };
+  state.structures = [stairs];
+  const goal = { type: 'forage_near_stairs', product: 'lightbulb', count: 2, radius: 24 };
+  const navigation = { ...createNavigation(), cave_links: [{ caves: { ...stairs, world_key: '["world","caves"]' } }] };
+  const memory = createSurvivalMemory(state, goal, navigation);
+  const light = addItem(state, 'torch', { percent: 0.8 });
+  state.lights = [{ x: 2, z: 0, radius: 5 }];
+  const plant = { target_id: '32', prefab: 'flower_cave_double', product: 'lightbulb', action: 'PICK', x: 3, z: 0, approach: { reachable: true } };
+  state.targets = [{ ...plant, target_id: 'far', x: 26 }, plant];
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'equip', args: { item_id: light.item_id } });
+  state.inventory.equipped.hands = light;
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: plant.target_id } });
+  assert.equal(planSurvival(state, goal, createSurvivalMemory(state, goal)).status, 'blocked');
+  state.inventory.counts.lightbulb = 2;
+  state.player.x = 12;
+  state.exploration_points = [{ x: 0, z: 0 }];
+  state.structures = [{ ...stairs, x: 12, target_id: 'other-stairs' }];
+  const back = planSurvival(state, goal, memory);
+  assert.deepEqual(back.command, { verb: 'move_to', args: { x: 0, z: 0 } });
+  assert.equal(back.returning_to_stairs, true);
+  light.percent = 0.17;
+  state.inventory.counts = { torch: 1, lightbulb: 1 };
+  assert.deepEqual(planSurvival(state, goal, memory).command, back.command, 'The final partial torch should cover retreat to the known stair.');
+  light.percent = 0.8;
+  state.inventory.counts.lightbulb = 2;
+  state.player.x = 0;
+  state.structures = [stairs];
+  assert.equal(planSurvival(state, goal, memory).status, 'succeeded');
+  state.inventory.counts.lightbulb = 1;
+  state.targets = [{ ...plant, x: 26 }];
+  state.exploration_points = [{ x: 28, z: 0 }];
+  assert.equal(planSurvival(state, goal, memory).status, 'blocked', 'Exhaustion at the marked exit must report an actual inventory shortfall.');
+});
+
+test('charcoal gathering retrieves the base torch, lights only a surveyed isolated tree, then waits, chops and picks up', () => {
+  const state = observation();
+  addItem(state, 'lantern', { percent: 1 });
+  const axe = addItem(state, 'axe');
+  const tree = { target_id: 'tree', prefab: 'evergreen', x: 6, z: 0, action: 'CHOP', products: ['log'], ignitable: true };
+  const goal = { type: 'gather', product: 'charcoal', count: 1 };
+  state.targets = [tree, { target_id: 'torch', prefab: 'torch', product: 'torch', action: 'PICKUP', x: 2, z: 0 }];
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'torch' } });
+  state.targets = [tree];
+  const torch = addItem(state, 'torch', { percent: 0.6 });
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: torch.item_id } });
+  state.inventory.equipped.hands = torch;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'ignite', args: { target_id: tree.target_id } });
+  tree.ignitable = false;
+  assert.equal(planSurvival(state, goal).command.verb, 'unequip');
+  state.inventory.equipped.hands = axe;
+  state.targets = [{ ...tree, action: undefined, products: undefined, burning: true }];
+  assert.equal(planSurvival(state, goal).status, 'waiting');
+  state.targets = [{ ...tree, burnt: true, products: ['charcoal'], required_tool: 'axe' }];
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'work', args: { target_id: tree.target_id } });
+  state.targets = [{ target_id: 'charcoal', prefab: 'charcoal', product: 'charcoal', action: 'PICKUP' }];
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'charcoal' } });
+  state.inventory.counts.charcoal = 1;
+  assert.equal(planSurvival(state, goal).status, 'succeeded');
+});
+
+test('the charcoal outing collects its deposited torch before departing and approaches a solitary unsurveyed tree without igniting it', () => {
+  const state = observation();
+  addItem(state, 'lantern', { percent: 0.85 });
+  const tree = { target_id: '50', prefab: 'evergreen', action: 'CHOP', products: ['log'], x: 20, z: 0, ignitable: false };
+  const goal = { type: 'gather', product: 'charcoal', count: 1 };
+  state.targets = [tree, { target_id: '51', prefab: 'torch', product: 'torch', action: 'PICKUP', x: 1, z: 0 }];
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: '51' } });
+  state.targets = [tree];
+  addItem(state, 'torch', { percent: 0.7 });
+  state.exploration_points = [{ x: 0, z: 12 }, { x: 12, z: 0 }];
+  const look = planSurvival(state, goal);
+  assert.deepEqual(look.command, { verb: 'move_to', args: { x: 12, z: 0 } });
+  assert.match(look.reason, /Inspect a solitary tree/);
+});
+
+test('independently surveyed charcoal trees can burn concurrently up to the outstanding piece count', () => {
+  const state = observation();
+  const torch = addItem(state, 'torch', { percent: 0.9 });
+  const tree = { target_id: '2', prefab: 'evergreen', action: 'CHOP', products: ['log'], x: 8, z: 0, ignitable: true };
+  state.targets = [{ target_id: '1', prefab: 'evergreen', x: -8, z: 0, burning: true }, tree];
+  const goal = { type: 'gather', product: 'charcoal', count: 2 };
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: torch.item_id } });
+  state.inventory.equipped.hands = torch;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'ignite', args: { target_id: tree.target_id } });
+  state.inventory.counts.charcoal = 1;
+  assert.equal(planSurvival(state, goal).command.verb, 'unequip');
+  delete state.inventory.equipped.hands;
+  assert.equal(planSurvival(state, goal).status, 'waiting');
+});
+
+test('charcoal lookout memory survives leaving a surveyed tree and is revalidated from close range', () => {
+  const state = observation();
+  state.targets = [{ target_id: 'tree', prefab: 'evergreen', action: 'CHOP', products: ['log'],
+    x: 8, z: 0, ignitable: true, approach: { reachable: true } }];
+  let nav = observeNavigation(createNavigation(), state);
+  const anchor = nav.last;
+  assert.equal(nav.resources[0].charcoal_lookout, anchor);
+  state.player.x = -12;
+  state.targets[0].ignitable = false;
+  nav = observeNavigation(nav, state);
+  assert.equal(restoreNavigation(snapshotNavigation(nav)).resources[0].charcoal_lookout, anchor);
+  state.player.x = 0;
+  nav = observeNavigation(nav, state);
+  assert.equal(nav.resources[0].charcoal_lookout, undefined, 'A close daylight survey that no longer qualifies retires the hint.');
+  state.targets = [{ target_id: 'tree', prefab: 'evergreen', x: 8, z: 0, burning: true }];
+  nav = observeNavigation(nav, state);
+  assert.equal(nav.resources[0].action, 'OBSERVE');
+  assert.equal(restoreNavigation(snapshotNavigation(nav)).resources[0].charcoal_lookout, nav.last);
+});
+
 test('gather repeats from inventory evidence, skipping failed targets', () => {
   const state = observation();
   state.targets = [
@@ -1884,7 +2030,7 @@ test('a food outing recovers an existing worksite torch once and then reaches fo
   memory = recordSurvivalResult(memory, { ...plan.command, status: 'succeeded', result: { gained: 1 } }, state);
   plan = planSurvival(state, goal, memory);
   assert.deepEqual(plan.command, { verb: 'harvest', args: { target_id: 'berry' } });
-  assert.deepEqual(memory.placed_torches, []);
+  assert.deepEqual(memory.placed_lights, []);
 });
 
 test('immediate darkness still equips a carried torch before a proactive food outing', () => {
@@ -1966,7 +2112,7 @@ test('a task recovers its placed torch after work and loot before traveling to a
   state.lights = [{ target_id: placed.item_id, prefab: 'torch', x: 0, z: 0, radius: 4 }];
   memory = recordSurvivalResult(memory, { ...toss.command, status: 'succeeded',
     result: { target_id: placed.item_id, x: 0, z: 0, lit: true } }, state);
-  assert.deepEqual(memory.placed_torches, [{ target_id: placed.item_id, x: 0, z: 0 }]);
+  assert.deepEqual(memory.placed_lights, [{ target_id: placed.item_id, x: 0, z: 0 }]);
   const equip = planSurvival(state, goal, memory);
   assert.deepEqual(equip.command, { verb: 'equip', args: { item_id: axe.item_id } });
   state.inventory.equipped.hands = axe;
@@ -1986,14 +2132,14 @@ test('a task recovers its placed torch after work and loot before traveling to a
   memory = recordSurvivalResult(memory, { ...light.command, status: 'succeeded' }, state);
   const recovery = planSurvival(state, goal, memory);
   assert.deepEqual(recovery.command, { verb: 'harvest', args: { target_id: placed.item_id } });
-  assert.equal(recovery.recovering_torch, placed.item_id);
+  assert.equal(recovery.recovering_light, placed.item_id);
   assert.equal(survivalInterrupt(state, { workspace: recovery.workspace }), null, 'The spare remains lit while the placed source disappears.');
   state.inventory.items.push({ ...placed, location: 'inventory', equipped: undefined });
   state.inventory.counts.torch = 2;
   state.targets = [];
   state.lights = [];
   memory = recordSurvivalResult(memory, { ...recovery.command, status: 'succeeded', result: { gained: 1 } }, state);
-  assert.deepEqual(memory.placed_torches, []);
+  assert.deepEqual(memory.placed_lights, []);
   assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'move_to', args: { x: 12, z: 0 } });
 });
 
@@ -2033,7 +2179,7 @@ test('recover the sole worksite torch before travel and use reserved materials o
   state.targets = [];
   state.lights = [];
   const recovered = recordSurvivalResult(memory, { ...plan.command, status: 'succeeded', result: { product: 'torch', gained: 1 } }, state);
-  assert.deepEqual(recovered.placed_torches, []);
+  assert.deepEqual(recovered.placed_lights, []);
   assert.equal(planSurvival(state, goal, recovered).command?.verb, 'move_to');
   held.percent = 0;
   plan = planSurvival(state, goal, recovered);
@@ -2123,9 +2269,9 @@ test('a dispatched or failed toss alone cannot create a recoverable torch claim'
   const { state, goal } = completedTorchWorkspace('day');
   const initial = createSurvivalMemory(state, goal);
   const failed = recordSurvivalResult(initial, { verb: 'toss_torch', args: { x: 1, z: 0 }, status: 'failed' }, state);
-  assert.deepEqual(failed.placed_torches, []);
+  assert.deepEqual(failed.placed_lights, []);
   const unverified = recordSurvivalResult(initial, { verb: 'toss_torch', args: { x: 1, z: 0 }, status: 'succeeded', result: { target_id: 'owned-torch' } }, state);
-  assert.deepEqual(unverified.placed_torches, []);
+  assert.deepEqual(unverified.placed_lights, []);
   assert.equal(planSurvival(state, goal, unverified).status, 'succeeded');
 });
 

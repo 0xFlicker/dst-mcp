@@ -4,6 +4,36 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Lantern, night spiders and crock pot, November 20, 2026
+
+The saved progression world is `.local/mac-lantern-kitchen-01`. Master and
+Caves both saved snapshot 15 and exited cleanly. The surface save contains a
+living day-eight Wilson with 112 health and 86.05 hunger. Lag Compensation was OFF.
+
+Wilson resurfaced on day two with two light bulbs from near the marked cave
+stairs. By day three he had an alchemy engine, a lantern and an unlit torch
+parked at base. On day four a frog killed him after a movement command finished
+and local control released. The ghost save was archived. Both shards rolled
+back to snapshot 7, restoring day-four Wilson at 131 health.
+
+On the retry Wilson set down his lantern, killed a spider with four observed
+axe swings at night, and picked the lantern back up. His health held at 132.
+He retrieved the base torch to ignite four isolated trees and collected six
+charcoal by day six. He built a crock pot and filled it with one raw monster
+meat and three juicy berries through the game HUD. Eating the meatballs on day
+eight raised hunger from 25 to 88 and health from 109 to 112. The installer had
+returned macOS `EPERM` during that run.
+
+The named `dst_cook_meatballs` action subsequently cooked and harvested a
+meal on two independent copies of the day-eight dawn save. Both copies used
+the original ingredients from snapshot 13. In the first trial an immediate
+`dst_eat` request arrived while the client still held control. Retrying the
+eat request consumed the harvested meal. In the second trial the driver waited
+364 ms for control to return to idle, then ate the meal on its first request.
+For a live cooking check, confirm one meal entered inventory, wait for idle
+control, then verify `dst_eat` reduced the count and increased hunger.
+[Mac progression and cooking trial receipts](../validation.lantern-kitchen.mac.json)
+
 ## First cave round trip, November 19, 2026
 
 Wilson mined a natural sinkhole with a pickaxe on day-one dusk. He collected

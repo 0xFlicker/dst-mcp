@@ -175,7 +175,7 @@ export class SurvivalTasks {
           emergencyEscape: job.plan?.emergency_escape,
           opportunisticLoot: child.verb === 'move_to' && !retreating && !job.memory.station_salvage
             && (!job.plan?.safety || job.plan.safety === 'food')
-            && !job.plan?.combat_target && job.goal.type !== 'recover',
+            && !job.plan?.combat_target && !['recover','forage_near_stairs'].includes(job.goal.type),
           failedTargets: job.memory.failed_targets, orders: job.memory,
           workspace: job.plan?.workspace, navigation: this.navigation,
           destination: child.verb === 'move_to' ? child.args : candidates?.find(target => String(target.target_id) === String(child.args?.target_id)),
@@ -218,6 +218,7 @@ export class SurvivalTasks {
       plan = planSurvival(b.observation, job.goal, job.memory);
     }
     job.memory.work_light_materials_day = plan.work_light_materials_day;
+    if (plan.returning_to_stairs) job.memory.returning_to_stairs = true;
     if (plan.backpack_resolved) job.memory.parked_backpack = null;
     if (plan.station_salvage_outcome) {
       job.memory.station_salvage = null;

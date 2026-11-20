@@ -1,4 +1,5 @@
 import { belowStandingLimit, collectionOrders, mushroomProducts, orderedSource, rememberedSource } from './orders.mjs';
+import { forageNearStairs, witnessedStairs } from './cave-forage.mjs';
 import { recipeBatch } from './recipe-batch.mjs';
 import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } from './station-route.mjs';
 import { choosePrototyper, fitsPrototypeTrip, fundedStationTrip, packForDeparture, planStationTrip, prototypers } from './station-policy.mjs';
@@ -10,7 +11,7 @@ import { searchSector, currentFrontier, guardSiteOnApproach, guardSiteAt, isIdle
 // client mod and the game's native validation; this module only uses observations.
 const aliases = { science_machine: 'researchlab', alchemy_engine: 'researchlab2', log_suit: 'armorwood' };
 const safeFoods = new Set(['carrot', 'carrot_cooked', 'berries', 'berries_cooked',
-  'berries_juicy', 'berries_juicy_cooked', 'seeds', 'seeds_cooked', 'butterflywings', 'butter']);
+  'berries_juicy', 'berries_juicy_cooked', 'seeds', 'seeds_cooked', 'butterflywings', 'butter', 'meatballs']);
 export const resourceNeed = prefab => prefab === 'food_hunger' || safeFoods.has(prefab) ? 'food' : prefab;
 const recoveryFoods = ['butter', 'butterflywings', 'carrot_cooked', 'carrot'];
 const workActions = new Set(['CHOP', 'MINE', 'DIG', 'HAMMER']);
@@ -36,12 +37,15 @@ const reachableTarget = target => target.approach?.reachable !== false;
 const count = (observation, prefab) => Math.max(0, Number(observation.inventory?.counts?.[prefab]) || 0);
 const items = observation => list(observation.inventory?.items);
 const equipped = observation => Object.values(observation.inventory?.equipped ?? {}).filter(Boolean);
-const torchRemaining = item => Number.isFinite(item?.percent) ? item.percent : 1;
-const fueledTorches = observation => items(observation).filter(item => item.prefab === 'torch' && item.item_id && torchRemaining(item) > 0);
-const hasTorch = observation => fueledTorches(observation).length > 0;
-const remainingTorch = observation => fueledTorches(observation).sort((a, b) => torchRemaining(a) - torchRemaining(b))[0];
-const healthyTorch = observation => fueledTorches(observation).some(item => torchRemaining(item) > 0.2);
-const heldTorch = observation => equipped(observation).find(item => item.prefab === 'torch' && torchRemaining(item) > 0);
+const lightFuel = item => Number.isFinite(item?.percent) ? item.percent : 1;
+const portablePrefab = prefab => prefab === 'torch' || prefab === 'lantern';
+const portableLights = observation => items(observation).filter(item => portablePrefab(item.prefab) && item.item_id && lightFuel(item) > 0);
+const hasPortableLight = observation => portableLights(observation).length > 0;
+const travelLight = observation => portableLights(observation).sort((a, b) =>
+  Number(b.prefab === 'lantern' && lightFuel(b) > 0.2) - Number(a.prefab === 'lantern' && lightFuel(a) > 0.2)
+  || lightFuel(a) - lightFuel(b))[0];
+const healthyLight = observation => portableLights(observation).some(item => lightFuel(item) > 0.2);
+const heldLight = observation => equipped(observation).find(item => portablePrefab(item.prefab) && lightFuel(item) > 0);
 // The surface clock advances underground too. It cannot certify a lit cave route.
 const needsLight = observation => observation.world?.shard === 'caves' || observation.world?.phase === 'night';
 const surfaceDaylight = observation => observation.world?.shard !== 'caves' && ['day', 'dusk'].includes(observation.world?.phase);
@@ -134,7 +138,7 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
   const player = observation.player;
   if (!validPoint(player) || hungry(observation, 35)) return null;
   const pending = list(orders.pending_gathers);
-  const portable = heldTorch(observation);
+  const portable = heldLight(observation);
   const needMeat = count(observation, 'meat') < 2;
   const priority = target => {
     if (needMeat && target.product === 'meat') return 0;
@@ -263,9 +267,9 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   if (destination && guardSiteOnApproach(navigation, observation.player, destination)) {
     return { reason: 'A witnessed pigguard area obstructs this route; choose a route around it.', kind: 'route' };
   }
-  const torch = heldTorch(observation);
+  const torch = heldLight(observation);
   if (torch && surfaceDaylight(observation)) {
-    return { reason: 'Stow the torch during day and dusk to preserve its fuel.', kind: 'stow_light' };
+    return { reason: `Stow the ${torch.prefab} during day and dusk to preserve its fuel.`, kind: 'stow_light' };
   }
   const stationary = !retreat && workspace && workspaceLit(observation, workspace);
   if (needsLight(observation) && (!torch && !stationary
@@ -315,6 +319,7 @@ export function createSurvivalMemory(observation, goal, navigation, orders) {
     visited: validPoint(observation.player) ? [{ x: observation.player.x, z: observation.player.z }] : [],
     failed_targets: [], failed_moves: [], failures: {},
     structures: structuresIn(observation), exploration_steps: 0,
+    ...(goal?.type === 'forage_near_stairs' ? { forage_stairs: witnessedStairs(observation, navigation) } : {}),
     ...(goal?.type === 'travel' ? { travel: createTravelMemory(observation, goal) } : {}),
   };
 }
@@ -340,14 +345,14 @@ export function recordSurvivalResult(memory, action, observation) {
     visited: [...list(memory.visited)], failed_targets: [...list(memory.failed_targets)],
     failed_moves: [...list(memory.failed_moves)], failures: { ...memory.failures },
     structures: [...list(memory.structures)], exploration_steps: memory.exploration_steps ?? 0,
-    placed_torches: list(memory.placed_torches).filter(torch =>
+    placed_lights: list(memory.placed_lights).filter(torch =>
       !items(observation).some(item => String(item.item_id) === torch.target_id)),
     ...(memory.travel ? { travel: { ...memory.travel, waypoints: memory.travel.waypoints.map(point => ({ ...point })) } } : {}),
   };
-  if (action.status === 'succeeded' && action.verb === 'toss_torch'
+  if (action.status === 'succeeded' && (action.verb === 'toss_torch' || action.verb === 'drop_light' && action.result?.prefab === 'lantern')
     && action.result?.lit === true && action.result.target_id != null && validPoint(action.result)) {
     const torch = { target_id: String(action.result.target_id), x: action.result.x, z: action.result.z };
-    next.placed_torches = [...next.placed_torches.filter(existing => existing.target_id !== torch.target_id), torch].slice(-4);
+    next.placed_lights = [...next.placed_lights.filter(existing => existing.target_id !== torch.target_id), torch].slice(-4);
   }
   if (action.status === 'succeeded' && action.verb === 'work' && action.args?.pack_station
     && action.result?.packed_station && action.result.product === 'researchlab' && validPoint(action.result)) {
@@ -383,7 +388,7 @@ export function recordSurvivalResult(memory, action, observation) {
     next.prototyper_startup = { target_id: String(action.result.target_id), finished_at: action.finished_at };
   }
   if (action.status === 'succeeded' && action.verb === 'craft' && action.result?.built === true
-    && action.result.product === 'campfire' && action.result.target_id != null && needsLight(observation) && !healthyTorch(observation)) {
+    && action.result.product === 'campfire' && action.result.target_id != null && needsLight(observation) && !healthyLight(observation)) {
     next.emergency_campfire = { target_id: String(action.result.target_id), day: observation.world?.day,
       finished_at: action.finished_at };
   }
@@ -444,7 +449,7 @@ function knownStructures(observation, memory) {
 /** Pure one-step planner. Re-run only after the current native action completes.
  * Counts in gather/craft goals are desired inventory totals, not dispatch counts. */
 export function planSurvival(observation, goal, memory = {}) {
-  const plan = recoverPlacedTorch(observation, goal, memory, planSurvivalStep(observation, goal, memory));
+  const plan = recoverPlacedLight(observation, goal, memory, planSurvivalStep(observation, goal, memory));
   if (goal?.type !== 'travel') return plan;
   const route = memory.travel ?? createTravelMemory(observation ?? {}, goal);
   let cursor = route.cursor;
@@ -455,7 +460,7 @@ export function planSurvival(observation, goal, memory = {}) {
     remaining: route.waypoints.length - cursor, waypoint_count: route.waypoints.length };
 }
 
-function recoverPlacedTorch(observation, goal, memory, plan) {
+function recoverPlacedLight(observation, goal, memory, plan) {
   if (!observation?.player || observation.player.busy || (plan.status === 'blocked' && !plan.needs_portable_light) || goal?.type === 'retreat'
     || plan.combat_target != null || plan.safety === 'stow_light' || (plan.safety === 'food' && hungry(observation, 35))) return plan;
   const daylight = surfaceDaylight(observation);
@@ -463,8 +468,8 @@ function recoverPlacedTorch(observation, goal, memory, plan) {
     : plan.command?.verb === 'harvest' ? list(observation.targets).find(target =>
       String(target.target_id) === String(plan.command.args.target_id)) : null;
   if (!daylight && plan.status !== 'succeeded' && !plan.needs_portable_light && !validPoint(destination)) return plan;
-  const owned = new Set(list(memory.placed_torches).map(torch => torch.target_id));
-  const target = list(observation.targets).filter(target => target.prefab === 'torch' && target.action === 'PICKUP' && reachableTarget(target)
+  const owned = new Set(list(memory.placed_lights).map(torch => torch.target_id));
+  const target = list(observation.targets).filter(target => portablePrefab(target.prefab) && target.action === 'PICKUP' && reachableTarget(target)
     && owned.has(String(target.target_id)) && validPoint(target) && validPoint(observation.player)
     && distance(target, observation.player) <= opportunisticRadius
     && !items(observation).some(item => String(item.item_id) === String(target.target_id)))
@@ -477,21 +482,21 @@ function recoverPlacedTorch(observation, goal, memory, plan) {
     });
   if (!target) return plan;
   const targetId = String(target.target_id);
-  const extra = { recovering_torch: targetId };
+  const extra = { recovering_light: targetId };
   if (list(memory.failed_targets).includes(targetId)) {
-    return blocked('The placed torch could not be recovered; inspect its pickup and inventory space before continuing.', extra);
+    return blocked('The placed light could not be recovered; inspect its pickup and inventory space before continuing.', extra);
   }
   const threat = threatOnApproach(observation, target) ?? guardSiteOnApproach(memory.navigation, observation.player, target);
   if (threat) return blocked(`Cannot safely recover the placed torch. ${threatReason(threat)}`, extra);
-  if (!canCarry(observation, 'torch')) return blocked('Inventory is full; make room to recover the nearby placed torch.', extra);
+  if (!canCarry(observation, target.prefab)) return blocked('Inventory is full; make room to recover the nearby placed light.', extra);
   if (needsLight(observation)) {
-    const held = heldTorch(observation);
+    const held = heldLight(observation);
     if (!held) {
-      const spare = remainingTorch(observation);
+      const spare = travelLight(observation);
       if (!spare) {
         if (!workspaceLit(observation, target)) return plan;
         return issue('harvest', { target_id: targetId },
-          'Recover the worksite torch and equip it before leaving its light.',
+          `Recover the worksite ${target.prefab} and equip it before leaving its light.`,
           { ...extra, safety: 'light', workspace: { x: target.x, z: target.z } });
       }
       return issue('equip', { item_id: String(spare.item_id) },
@@ -499,7 +504,7 @@ function recoverPlacedTorch(observation, goal, memory, plan) {
     }
   }
   return issue('harvest', { target_id: targetId },
-    'Recover the nearby torch placed by this task before leaving the finished workspace.', extra);
+    `Recover the nearby ${target.prefab} placed by this task before leaving the finished workspace.`, extra);
 }
 
 function planSurvivalStep(observation, goal, memory = {}) {
@@ -516,7 +521,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt' });
   if (dangerReason) return blocked(dangerReason);
   if (observation.player.busy) return waiting('Waiting for the native action animation to finish.');
-  if (!goal || !['gather', 'craft', 'science_and_backpack', 'survive', 'travel', 'scout', 'retreat', 'recover', 'hunt'].includes(goal.type)) return blocked('Unknown survival goal.');
+  if (!goal || !['gather', 'craft', 'science_and_backpack', 'survive', 'travel', 'scout', 'retreat', 'recover', 'hunt', 'forage_near_stairs'].includes(goal.type)) return blocked('Unknown survival goal.');
 
   const routeThreat = (destination, ignoredTarget, origin = observation.player) => threatOnApproach(observation, destination, ignoredTarget, origin)
     ?? guardSiteOnApproach(memory.navigation, origin, destination);
@@ -526,6 +531,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     .filter(target => target && reachableTarget(target) && !failedTargets.has(String(target.target_id)))
     .sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
   const targets = observedTargets.filter(target => !routeThreat(target));
+  const isolatedCharcoalTree = () => targets.find(t => t.ignitable === true && t.action === 'CHOP' && !t.burnt);
+  const burningCharcoalSites = () => {
+    const visible = list(observation.targets).filter(t => t.burning === true);
+    const remote = list(memory.navigation?.resources).filter(t => t.charcoal_lookout != null && t.action === 'OBSERVE'
+      && !list(observation.targets).some(seen => validPoint(seen) && distance(t, seen) < 0.5));
+    return [...visible, ...remote];
+  };
   const structures = knownStructures(observation, memory);
   // Multiple goals for the same recipe specify successive inventory totals.
   const craftTotals = new Map();
@@ -533,26 +545,27 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const name = recipeName(pending.recipe);
     craftTotals.set(name, Math.max(craftTotals.get(name) ?? 0, pending.count ?? 1));
   }
-  const holdingTorch = heldTorch(observation);
+  const holdingLight = heldLight(observation);
   const atNight = needsLight(observation);
   const opponent = immediateThreat(observation)
     ?? (goal.type === 'hunt' ? actionableThreats(observation).find(target => ['tallbird', 'beefalo'].includes(target.prefab)
       && target.targeting_player === true && target.attackable === true && validPoint(target)) : null);
   const ingredients = name => list(recipes[recipeName(name)]?.ingredients)
     .filter(ingredient => typeof ingredient.prefab === 'string' && Number.isFinite(ingredient.amount) && ingredient.amount > 0);
-  const usableTorches = fueledTorches(observation).reduce((total, item) => total + (item.count ?? 1), 0);
+  const lightCount = portableLights(observation).reduce((total, item) => total + (item.count ?? 1), 0);
   const canCraftTorch = recipes.torch?.can_build && recipes.torch.supported !== false && ingredients('torch').length > 0
     && ingredients('torch').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount);
-  const placedLight = list(observation.lights).some(light => list(memory.placed_torches).some(owned =>
+  const placedLight = list(observation.lights).some(light => list(memory.placed_lights).some(owned =>
     String(light.target_id) === String(owned.target_id)) && workspaceLit(observation) && validPoint(light)
     && distance(observation.player, light) <= Math.min(light.radius, opportunisticRadius));
-  const reserveTorchCopies = Math.max(healthyTorch(observation) || placedLight ? 0 : 1,
-    2 - usableTorches - Number(placedLight));
-  const canLightWorksite = usableTorches >= 2 || (usableTorches > 0 && canCraftTorch);
+  const lantern = portableLights(observation).find(item => item.prefab === 'lantern');
+  const reserveTorchCopies = lantern && lightFuel(lantern) > 0.2 ? 0 : Math.max(healthyLight(observation) || placedLight ? 0 : 1,
+    2 - lightCount - Number(placedLight));
+  const canLightWorksite = Boolean(lantern) || lightCount >= 2 || (lightCount > 0 && canCraftTorch);
   const preparingMachineAndPack = goal.type === 'science_and_backpack'
     && !structures.some(structure => prototypers[structure.prefab])
     && !recipes.researchlab?.buffered && !recipes.researchlab2?.buffered && count(observation, 'backpack') === 0;
-  const reserveCampfire = ['gather', 'craft', 'science_and_backpack', 'survive'].includes(goal.type)
+  const reserveCampfire = !lantern && ['gather', 'craft', 'science_and_backpack', 'survive'].includes(goal.type)
     && !list(observation.player.skills).includes('wilson_torch_7') && !workspaceLit(observation);
   const reserveTotals = new Map();
   for (const ingredient of [
@@ -575,7 +588,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   }
   // A needed first tool unlocks the source that replenishes the stockpile.
   // Preserve the first usable torch; the spare and backpack can be funded later.
-  const firstLightStock = prefab => usableTorches ? 0 : (ingredients('torch').find(i => i.prefab === prefab)?.amount ?? 0);
+  const firstLightStock = prefab => lightCount ? 0 : (ingredients('torch').find(i => i.prefab === prefab)?.amount ?? 0);
   function firstWorkToolReady(tool) {
     const cost = ingredients(tool);
     return !availableWorkTool(tool) && recipes[tool]?.can_build && recipes[tool].supported !== false && canCarry(observation, tool)
@@ -602,15 +615,15 @@ function planSurvivalStep(observation, goal, memory = {}) {
       ? [...observedTargets, ...actionableThreats(observation)].find(target => String(target.target_id) === args.target_id) : null;
     const threat = routeThreat(destination ?? args, extra.combat_target);
     if (threat) return obstructionPlan(destination ?? args, extra);
-    if (needsLight(observation) && destination && !holdingTorch
+    if (needsLight(observation) && destination && !holdingLight
       && (verb === 'move_to' || !workspaceLit(observation, destination))) {
-      const torch = remainingTorch(observation);
+      const torch = travelLight(observation);
       if (torch) return issue('equip', { item_id: String(torch.item_id) }, 'Carry light before leaving the stationary workspace.',
         { ...extra, safety: 'light', ...(verb === 'move_to' ? { before_move: { x: args.x, z: args.z } } : {}) });
       return blocked('Recover portable light before leaving the stationary workspace.', { needs_portable_light: true });
     }
     return issue(verb, args, reason, { ...extra,
-      ...(verb === 'harvest' && atNight && !holdingTorch && workspaceLit(observation, destination)
+      ...(verb === 'harvest' && atNight && !holdingLight && workspaceLit(observation, destination)
         ? { workspace: { x: destination.x, z: destination.z } } : {}),
     });
   }
@@ -620,7 +633,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (!loot) return null;
     if (workActions.has(loot.action)) return workResource(loot, loot.product, count(observation, loot.product) + 1);
     return command('harvest', { target_id: String(loot.target_id) }, `Collect nearby ${loot.product} before continuing.`,
-      { opportunistic: true, ...(atNight && !holdingTorch ? { workspace: { x: loot.x, z: loot.z } } : {}) });
+      { opportunistic: true, ...(atNight && !holdingLight ? { workspace: { x: loot.x, z: loot.z } } : {}) });
   }
 
   function engage(target, reason, shelteredDefense = false) {
@@ -650,9 +663,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const extra = { emergency_escape: true, combat_target: String(target.target_id), safety: 'retreat' };
     const route = retreatExits(observation, memory).sort((a, b) => distance(b, target) - distance(a, target))[0];
     if (!route) return blocked('The current encounter has no observed outward escape route remaining.', extra);
-    if (atNight && !holdingTorch) {
-      const torch = items(observation).filter(item => item.prefab === 'torch' && item.item_id && torchRemaining(item) > 0)
-        .sort((a, b) => torchRemaining(b) - torchRemaining(a))[0];
+    if (atNight && !holdingLight) {
+      const torch = portableLights(observation)
+        .sort((a, b) => lightFuel(b) - lightFuel(a))[0];
       if (!torch) return blocked('Combat requires an escape, but no positive-fuel carried light is available for the night route.', extra);
       return command('equip', { item_id: String(torch.item_id) }, 'Use remaining torch fuel for the observed emergency escape.', extra);
     }
@@ -664,7 +677,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   // Gathering a torch ingredient cannot depend on an unlit fight that needs
   // that same torch. Keep the handheld light available for a different route.
   function canClearForIngredients(threat, chain) {
-    return !atNight || !chain.includes('recipe:torch') || (hasTorch(observation) && workspaceLit(observation, threat));
+    return !atNight || !chain.includes('recipe:torch') || (hasPortableLight(observation) && workspaceLit(observation, threat));
   }
 
   function obstructionPlan(destination, extra = {}) {
@@ -725,7 +738,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   function prepareWorkspace(target = observation.player, combatTarget) {
     if (!atNight) return null;
     if (!validPoint(target)) return waiting('A current worksite position is required before working near night.');
-    if (workspaceLit(observation, target) && (hasTorch(observation) || placedLight)) return null;
+    if (workspaceLit(observation, target) && (hasPortableLight(observation) || placedLight)) return null;
     const canToss = list(observation.player.skills).includes('wilson_torch_7');
     const tree = targets.find(candidate => candidate.ignitable === true && validPoint(candidate)
       && (!target.target_id || candidate.target_id !== target.target_id)
@@ -735,24 +748,29 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const canBuildFire = campfire?.can_build && validPoint(campfire.placement)
       && distance(campfire.placement, observation.player) <= 3
       && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount);
-    if (!hasTorch(observation)) {
+    if (!hasPortableLight(observation)) {
       if (placedLight) return blocked('Recover the working torch before moving to a different worksite.', { needs_portable_light: true });
       const plan = build('torch', count(observation, 'torch') + 1, [], true);
       return plan && { ...plan, safety: 'light', reason: `Prepare emergency light for the worksite. ${plan.reason}` };
     }
-    if (!holdingTorch) {
-      const torch = remainingTorch(observation);
+    if (!holdingLight) {
+      const torch = travelLight(observation);
       return { ...command('equip', { item_id: String(torch.item_id) }, 'Carry light while preparing the night worksite.'), safety: 'light' };
     }
-    const canPlaceTorch = canToss && canLightWorksite;
+    const canPlaceLantern = holdingLight.prefab === 'lantern';
+    const canPlaceTorch = holdingLight.prefab === 'torch' && canToss && canLightWorksite;
     const length = distance(observation.player, target);
     // A single lit torch permits travel, but tossing it cannot light a job
     // without stranding Wilson. Settle that constraint before walking back to
     // the resource. The spare's ingredients may be outside the worksite.
-    if (length > 2 && (canPlaceTorch || canBuildFire || stationaryLightAt(observation, target))) {
+    if (length > (combatTarget && canPlaceLantern ? 5 : 2) && (canPlaceLantern || canPlaceTorch || canBuildFire || stationaryLightAt(observation, target))) {
       const destination = { x: target.x + (observation.player.x - target.x) / length,
         z: target.z + (observation.player.z - target.z) / length };
       return { ...command('move_to', destination, 'Bring the torch to the observed worksite before establishing stationary light.', { combat_target: combatTarget }), safety: 'light' };
+    }
+    if (canPlaceLantern) {
+      return { ...command('drop_light', { item_id: String(holdingLight.item_id) },
+        'Set down the fueled lantern and verify its light before using the weapon or tool.', { combat_target: combatTarget }), safety: 'light' };
     }
     if (canPlaceTorch) {
       return { ...command('toss_torch', { x: observation.player.x, z: observation.player.z },
@@ -797,7 +815,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const route = routeToLookout(anchor);
     if (!route || list(memory.failed_moves).some(point => distance(point, route) < 1)) return null;
     // Searching for torch materials may itself require a daylight return.
-    if (!hasTorch(observation) && !placedLight && ingredients('torch').length
+    if (!hasPortableLight(observation) && !placedLight && ingredients('torch').length
       && ingredients('torch').every(item => count(observation, item.prefab) >= item.amount)) {
       return { ...command('craft', { recipe: 'torch' }, 'Prepare a torch before returning along a remembered route.'), safety: 'light' };
     }
@@ -845,7 +863,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       if (workActions.has(target.action)) {
         const tool = target.required_tool ?? toolForAction[target.action];
         if (chain.includes(`recipe:${tool}`)) continue;
-        if (atNight && !(availableWorkTool(tool) && canLightWorksite && list(observation.player.skills).includes('wilson_torch_7'))) continue;
+        if (atNight && !(availableWorkTool(tool) && canLightWorksite && (lantern || list(observation.player.skills).includes('wilson_torch_7')))) continue;
         if (!availableWorkTool(tool)) return build(tool, 1, [...chain, `resource:${label}`], safety);
       }
       const route = returnTo(target.anchor, `Return along observed ground to look for last-seen ${label}.`, deficits,
@@ -878,7 +896,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const need = landmarkSearchNeed(site);
       const inspections = list(navigation?.searched).filter(s => s.need === need && distance(s, site) <= 35);
       if (inspections.length >= 3) continue;
-      if (atNight && !(canLightWorksite && list(observation.player.skills).includes('wilson_torch_7'))) continue;
+      if (atNight && !(canLightWorksite && (lantern || list(observation.player.skills).includes('wilson_torch_7')))) continue;
       // On an unrevealed approach the native adapter reports the last point
       // it actually checked from Wilson. Use a short prefix as one more safe
       // survey ray. The house itself never becomes a navigation waypoint.
@@ -1041,7 +1059,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (candidates.length) return candidates[0].plan;
     const threat = localRoutes.length && routeThreat(localRoutes[0]);
     if (threat && !avoidedMobs.has(threat.prefab) && canClearForIngredients(threat, chain)) return obstructionPlan(localRoutes[0], { deficits });
-    if (atNight && chain.includes('recipe:torch') && holdingTorch && hasTorch(observation)) {
+    if (atNight && chain.includes('recipe:torch') && holdingLight && hasPortableLight(observation)) {
       return { ...waiting(`Keep the torch equipped until a safe route to ${wanted} opens or daylight returns.`), deficits };
     }
     return blocked(`${reason} The bounded local search has no remaining fresh route or reachable observed fog boundary.`, { deficits });
@@ -1057,13 +1075,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const source = targets.find(target => pickupActions.has(target.action) && canCarry(observation, prefab, target.count ?? 1)
       && (target.product === prefab || list(target.products).includes(prefab)));
     if (source) {
-      if (atNight && !holdingTorch && !workspaceLit(observation, source)) {
-        const torch = remainingTorch(observation);
+      if (atNight && !holdingLight && !workspaceLit(observation, source)) {
+        const torch = travelLight(observation);
         if (torch) return { ...command('equip', { item_id: String(torch.item_id) }, 'Carry the emergency torch before leaving the lit workspace.'), safety: 'light' };
         return blocked(`It is dark; cannot safely gather ${prefab} outside stationary light.`, { deficits, needs_portable_light: true });
       }
       return command('harvest', { target_id: String(source.target_id) }, `Collect ${prefab} (${missing} still needed).`,
-        { deficits, ...(atNight && !holdingTorch ? { workspace: { x: source.x, z: source.z } } : {}) });
+        { deficits, ...(atNight && !holdingLight ? { workspace: { x: source.x, z: source.z } } : {}) });
     }
     const blockedDrops = list(observation.targets).filter(t => t.action === 'PICKUP' && t.product === prefab
       && t.approach?.reason === 'collider' && !failedTargets.has(String(t.target_id)));
@@ -1081,6 +1099,46 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const work = targets.find(target => usableWork(target)
       && (target.product === prefab || list(target.products).includes(prefab)));
     if (work) return workResource(work, prefab, desired, chain, safety);
+    if (prefab === 'charcoal') {
+      const burning = burningCharcoalSites();
+      const tree = burning.length < missing && isolatedCharcoalTree();
+      const torch = availableItem('torch');
+      if (!torch && burning.length < missing) {
+        const stash = targets.find(t => t.prefab === 'torch' && t.action === 'PICKUP');
+        if (stash) return command('harvest', { target_id: String(stash.target_id) }, 'Retrieve the deposited torch for the charcoal outing.');
+        const route = returnToResource(t => t.prefab === 'torch' && t.action === 'PICKUP', 'deposited torch', deficits);
+        if (route) return route;
+      }
+      if (tree) {
+        if (torch) return isEquipped('torch')
+          ? command('ignite', { target_id: String(tree.target_id) }, 'Ignite the currently surveyed isolated tree for charcoal.')
+          : command('equip', { item_id: String(torch.item_id) }, 'Take out the torch for this isolated charcoal tree.');
+        return blocked('Bring a fueled torch from base to ignite this isolated tree for charcoal.', { deficits });
+      }
+      if (burning.some(t => t.burning)) return waiting('Wait for the burning tree to become a charcoal-producing trunk.');
+      const lookouts = list(memory.navigation?.resources).filter(t => t.charcoal_lookout != null
+        && (t.action === 'OBSERVE' || torch && surfaceDaylight(observation)))
+        .sort((a, b) => Number(b.action === 'OBSERVE') - Number(a.action === 'OBSERVE') || distance(a, observation.player) - distance(b, observation.player));
+      for (const site of lookouts) {
+        const route = returnTo(site.charcoal_lookout, 'Return to a witnessed charcoal site and inspect the tree again.', deficits);
+        if (route) return route;
+      }
+      if (torch && surfaceDaylight(observation)) {
+        // A tree beyond ignition range cannot yet have the native clearance survey.
+        // Only move to inspect it. The next fresh observation must authorize lighting.
+        const growth = list(observation.targets).filter(t => t.action === 'CHOP' || t.action === 'PICK');
+        const neighbors = [...growth, ...list(observation.structures), ...list(observation.mobs)];
+        for (const candidate of targets.filter(t => t.action === 'CHOP' && list(t.products).includes('log') && validPoint(t)
+          && (distance(t, observation.player) > 12 || distance(t, observation.player) < 4))) {
+          if (neighbors.some(other => other.target_id !== candidate.target_id && validPoint(other) && distance(other, candidate) <= 12)) continue;
+          const vantage = list(observation.exploration_points).find(p => validPoint(p) && p.passable !== false
+            && distance(p, observation.player) <= 12.01 && distance(p, candidate) >= 4 && distance(p, candidate) <= 12
+            && !list(memory.visited).some(v => distance(p, v) < 3) && !list(memory.failed_moves).some(v => distance(p, v) < 3)
+            && !routeThreat(p));
+          if (vantage) return command('move_to', { x: vantage.x, z: vantage.z }, 'Inspect a solitary tree from a visible approach before deciding whether to light it.', { deficits });
+        }
+      }
+    }
     const recipe = Object.entries(recipes).find(([name, value]) => !value.structure && value.supported !== false
       && (value.product ?? name) === prefab)?.[0];
     const useRecipe = recipe && !chain.includes(`recipe:${recipe}`);
@@ -1096,6 +1154,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (unsafeSource && canClearForIngredients(routeThreat(unsafeSource), chain)) return obstructionPlan(unsafeSource, { deficits });
     const searchingGoal = !chain.length && !safety && goal.product === prefab && ['gather', 'hunt'].includes(goal.type);
     if (prefab === 'meat') return huntMeat(searchingGoal);
+    if (prefab === 'monstermeat') {
+      const spider = [...actionableThreats(observation), ...observedTargets].filter(t =>
+        ['spider', 'spider_warrior'].includes(t.prefab) && t.attackable === true && validPoint(t) && reachableTarget(t)
+        && !routeThreat(t, t.target_id)).sort((a, b) => distance(a, observation.player) - distance(b, observation.player))[0];
+      if (spider) return engage(spider, 'Fight the observed spider for the requested monster meat, then collect its actual drops.');
+    }
     const route = returnToResource(target => target.products.includes(prefab)
       && !landmarkProducts[target.prefab]?.includes(prefab), prefab, deficits, chain, safety);
     if (route) return route;
@@ -1178,7 +1242,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         if (pack?.prefab === 'backpack') {
           if (item.location === 'backpack') return command('equip', { item_id: String(item.item_id) },
             'Take the hammer out of the backpack before changing body armor.', extra);
-          if (atNight && !items(observation).some(i => i.location !== 'backpack' && i.prefab === 'torch' && torchRemaining(i) > 0)) {
+          if (atNight && !items(observation).some(i => i.location !== 'backpack' && portablePrefab(i.prefab) && lightFuel(i) > 0)) {
             return waiting('Keep the backpack on until a portable night light can be retained during the armor swap.');
           }
           if (suit.location === 'backpack' && observation.inventory.main_free_slots === 0) {
@@ -1514,12 +1578,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
   function opportunisticPickup(wanted, normalPlan) {
     const source = targets.find(target => pickupActions.has(target.action) && target.distance <= opportunisticRadius
       && count(observation, target.product) < (wanted.get(target.product) ?? 0) && canCarry(observation, target.product, target.count ?? 1, true)
-      && (!atNight || holdingTorch || workspaceLit(observation, target)));
+      && (!atNight || holdingLight || workspaceLit(observation, target)));
     if (!source || normalPlan?.command?.args?.target_id === String(source.target_id)) return normalPlan;
     return command('harvest', { target_id: String(source.target_id) },
       `Collect nearby ${source.product} for the current shopping list before continuing the journey.`, {
         deficits: [{ prefab: source.product, amount: wanted.get(source.product) - count(observation, source.product) }],
-        opportunistic: true, ...(atNight && !holdingTorch ? { workspace: { x: source.x, z: source.z } } : {}),
+        opportunistic: true, ...(atNight && !holdingLight ? { workspace: { x: source.x, z: source.z } } : {}),
       });
   }
 
@@ -1573,14 +1637,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
         const owned = availableWorkTool(tool);
         if (!owned && !firstWorkToolReady(tool)) return false;
         if (!atNight) return true;
-        if (workspaceLit(observation, target) && (hasTorch(observation) || placedLight)) return true;
+        if (workspaceLit(observation, target) && (hasPortableLight(observation) || placedLight)) return true;
         // Optional work must never search for setup ingredients or place a
         // light solely to craft a tool before moving to a different worksite.
         if (!owned) return false;
-        const toss = list(observation.player.skills).includes('wilson_torch_7') && canLightWorksite;
+        const toss = Boolean(lantern) || list(observation.player.skills).includes('wilson_torch_7') && canLightWorksite;
         const fire = recipes.campfire?.can_build && validPoint(recipes.campfire.placement)
           && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount);
-        return hasTorch(observation) && (toss || fire);
+        return hasPortableLight(observation) && (toss || fire);
       })());
     if (!source) return normalPlan;
     const prefab = [source.product, ...list(source.products)].find(product => wantedDrop(source, product));
@@ -1590,18 +1654,29 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   // Torch fuel burns whenever equipped, including daytime and dusk. Stow it
   // before goal completion or another journey, not only when a tool is needed.
-  if (holdingTorch && surfaceDaylight(observation)) {
-    return { ...command('unequip', { item_id: String(holdingTorch.item_id) },
-      'Stow the torch in inventory during day and dusk to preserve its fuel.'), safety: 'stow_light' };
+  const charcoalNeeded = goal.type === 'gather' && goal.product === 'charcoal' ? goal.count
+    : goal.type === 'craft' && goal.recipe === 'cookpot' && !recipes.cookpot?.buffered && !structures.some(s => s.prefab === 'cookpot')
+      ? ingredients('cookpot').find(i => i.prefab === 'charcoal')?.amount : 0;
+  if (holdingLight?.prefab === 'torch' && surfaceDaylight(observation) && charcoalNeeded > count(observation, 'charcoal')
+    && !opponent && !hungry(observation, 35) && burningCharcoalSites().length < charcoalNeeded - count(observation, 'charcoal')
+    && !targets.some(t => t.product === 'charcoal' || list(t.products).includes('charcoal'))) {
+    const isolated = isolatedCharcoalTree();
+    if (isolated) return command('ignite', { target_id: String(isolated.target_id) },
+      'Ignite the currently surveyed isolated tree for charcoal before stowing the torch.');
+  }
+  if (holdingLight && surfaceDaylight(observation)) {
+    return { ...command('unequip', { item_id: String(holdingLight.item_id) },
+      `Stow the ${holdingLight.prefab} in inventory during day and dusk to preserve its fuel.`), safety: 'stow_light' };
   }
 
-  if (atNight && !healthyTorch(observation) && !canCraftTorch && !placedLight) {
+  const canReturnToStairs = goal.type === 'forage_near_stairs' && memory.forage_stairs && hasPortableLight(observation) && !opponent;
+  if (atNight && !healthyLight(observation) && !canCraftTorch && !placedLight && !canReturnToStairs) {
     const workspace = { x: observation.player.x, z: observation.player.z };
     if (workspaceLit(observation)) {
       if (opponent) return workspaceLit(observation, opponent)
         ? engage(opponent, 'Defend against the currently engaged opponent inside verified emergency light.', true)
         : combatEscape(opponent);
-      if (holdingTorch) return command('unequip', { item_id: String(holdingTorch.item_id) },
+      if (holdingLight) return command('unequip', { item_id: String(holdingLight.item_id) },
         'Stow the partial torch once emergency stationary light is verified, preserving its remaining fuel.', { workspace });
       if (hungry(observation, 35) && foodItem(observation)) return command('eat',
         { item_id: String(foodItem(observation).item_id) }, 'Eat carried food while sheltering inside the verified light.',
@@ -1618,9 +1693,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     // A partial torch buys setup time, but never licenses exploration. Keep a
     // held positive-fuel torch rather than bouncing between low-fuel copies.
-    if (!holdingTorch) {
-      const partial = items(observation).filter(item => item.prefab === 'torch' && item.item_id && torchRemaining(item) > 0)
-        .sort((a, b) => torchRemaining(b) - torchRemaining(a))[0];
+    if (!holdingLight) {
+      const partial = portableLights(observation)
+        .sort((a, b) => lightFuel(b) - lightFuel(a))[0];
       if (partial) return { ...command('equip', { item_id: String(partial.item_id) },
         'Use the remaining torch fuel to establish emergency stationary light.'), safety: 'light' };
     }
@@ -1632,7 +1707,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       return blocked('The built emergency campfire no longer provides verified covering light; no safe portable reserve remains.');
     }
     const fire = recipes.campfire;
-    if (holdingTorch && fire?.can_build && fire.supported !== false && validPoint(fire.placement)
+    if (holdingLight && fire?.can_build && fire.supported !== false && validPoint(fire.placement)
       && distance(fire.placement, observation.player) <= 3 && ingredients('campfire').length
       && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount)) {
       const obstruction = routeThreat(fire.placement, opponent?.target_id);
@@ -1642,17 +1717,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
         { combat_target: opponent?.target_id }), safety: 'light' };
     }
     if (opponent) return combatEscape(opponent);
-    if (holdingTorch) return waiting('Keep the remaining torch lit; no affordable visible campfire placement or fresh torch is ready.');
+    if (holdingLight) return waiting('Keep the remaining torch lit; no affordable visible campfire placement or fresh torch is ready.');
     return blocked('It is dark with no positive-fuel torch, covering stationary light, or craftable fresh torch.');
   }
 
   // Light has a shorter failure window than hunger. Finish these actions before
   // any harvesting, work, or travel, including at the end of a successful goal.
-  if (needsLight(observation) && (!workspaceLit(observation) || (!hasTorch(observation) && !placedLight)
+  if (needsLight(observation) && (!workspaceLit(observation) || (!hasPortableLight(observation) && !placedLight)
     || goal.type === 'retreat')) {
-    const torch = remainingTorch(observation);
-    if (!holdingTorch) {
-      if (torch) return { ...command('equip', { item_id: String(torch.item_id) }, 'Equip a torch before continuing in darkness.'), safety: 'light' };
+    const torch = travelLight(observation);
+    if (!holdingLight) {
+      if (torch) return { ...command('equip', { item_id: String(torch.item_id) }, `Equip a ${torch.prefab} before continuing in darkness.`), safety: 'light' };
       const plan = build('torch', count(observation, 'torch') + 1, [], true);
       if (plan) return { ...plan, safety: 'light' };
     }
@@ -1706,11 +1781,22 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (hungry(observation, 35) && !hungryForPackedFood) {
     const food = foodItem(observation);
     if (food) return { ...command('eat', { item_id: String(food.item_id) }, `Eat ${food.prefab} to maintain hunger.`), safety: 'food' };
-    return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
+    if (goal.type !== 'forage_near_stairs') return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
   }
   if (observation.player.health?.current < 130) {
     const healing = edibleItems(observation).find(item => ['butterflywings', 'butter'].includes(item.prefab));
     if (healing) return { ...command('eat', { item_id: String(healing.item_id) }, 'Use carried butterfly food for healing before continuing.'), safety: 'food' };
+  }
+
+  if (goal.type === 'forage_near_stairs') {
+    if (!holdingLight) {
+      const light = travelLight(observation);
+      if (!light) return blocked('Carry a fueled light before foraging beyond the cave stairs.');
+      return command('equip', { item_id: String(light.item_id) }, 'Keep a light equipped while harvesting the bulb plants.', { safety: 'light' });
+    }
+    const returnReason = hungry(observation, 35) ? 'Food is needed before exploring farther.'
+      : !healthyLight(observation) ? 'Portable light is running low.' : null;
+    return forageNearStairs(observation, goal, memory, targets, (from, to) => Boolean(routeThreat(to, undefined, from)), command, returnReason);
   }
 
   if (parked && validPoint(parked) && validPoint(parked.site)) {
@@ -1752,7 +1838,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   // Keep collecting the spare's inputs even after the original rock or tree
   // leaves sight. Daybreak, a newly lit worksite or actual spare ends the outing.
-  if (atNight && Number.isInteger(memory.work_light_materials_day) && memory.work_light_materials_day === observation.world.day && usableTorches === 1 && !canCraftTorch
+  if (atNight && Number.isInteger(memory.work_light_materials_day) && memory.work_light_materials_day === observation.world.day && lightCount === 1 && !canCraftTorch
     && list(observation.player.skills).includes('wilson_torch_7') && !workspaceLit(observation)) return prepareWorkMaterials();
 
   const salvage = memory.station_salvage;
@@ -1922,7 +2008,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     if (distance(observation.player, waypoint) > 64) return blocked(`Waypoint ${index + 1} is more than 64 units from the player; supply a shorter explored route.`);
     goalPlan = () => {
-      if (!hasTorch(observation) && !placedLight) {
+      if (!hasPortableLight(observation) && !placedLight) {
         const light = build('torch', count(observation, 'torch') + 1, [], true);
         if (light) return { ...light, reason: `Prepare a usable torch before travel. ${light.reason}`, safety: 'light' };
       }
@@ -1946,7 +2032,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       // call obtain here: a stock order alone cannot start a resource search.
       for (const target of targets) {
         if (target.distance > opportunisticRadius || !Number.isFinite(target.distance)) continue;
-        if (atNight && !(workspaceLit(observation, target) || holdingTorch && pickupActions.has(target.action))) continue;
+        if (atNight && !(workspaceLit(observation, target) || holdingLight && pickupActions.has(target.action))) continue;
         if (!pickupActions.has(target.action) && !(['DIG', 'CHOP', 'MINE'].includes(target.action)
           && availableWorkTool(target.required_tool ?? toolForAction[target.action]))) continue;
         const quantity = target.action === 'DIG' && mushroomProducts[target.prefab] ? 2 : target.count ?? 1;
@@ -1965,7 +2051,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   // For early science, use already held materials for the pickaxe first. This
   // is never a flint-search detour and leaves the first torch's ingredients
   // intact. Dusk/night preparation retains priority over this preference.
-  if (preparingMachineAndPack && observation.world?.phase === 'day' && usableTorches === 0
+  if (preparingMachineAndPack && observation.world?.phase === 'day' && lightCount === 0
     && count(observation, 'pickaxe') === 0 && recipes.pickaxe?.can_build
     && ingredients('pickaxe').length && ingredients('torch').length) {
     const needed = new Map();
@@ -1979,11 +2065,11 @@ function planSurvivalStep(observation, goal, memory = {}) {
   }
   let reservePlan;
   if (!atNight) {
-    if (!recipes.torch && !hasTorch(observation)) return blocked('The client has not supplied the torch recipe needed for survival planning.');
+    if (!recipes.torch && !hasPortableLight(observation)) return blocked('The client has not supplied the torch recipe needed for survival planning.');
     for (const ingredient of reserve) {
       const plan = obtain(ingredient.prefab, ingredient.amount, [], true);
       const torchIngredient = ingredients('torch').find(item => item.prefab === ingredient.prefab);
-      const lightPreparation = !healthyTorch(observation) && !placedLight && torchIngredient
+      const lightPreparation = !healthyLight(observation) && !placedLight && torchIngredient
         && count(observation, ingredient.prefab) < torchIngredient.amount;
       if (plan) {
         const preparation = { ...plan, reason: `Reserve ${preparingMachineAndPack ? 'light and backpack' : 'torch'} materials. ${plan.reason}`,
@@ -1994,7 +2080,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         reservePlan ??= preparation;
       }
     }
-    if (observation.world?.phase === 'dusk' && !usableTorches && !placedLight
+    if (observation.world?.phase === 'dusk' && !lightCount && !placedLight
       && ingredients('torch').length && ingredients('torch').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount)) {
       return { ...build('torch', count(observation, 'torch') + 1, [], true),
         reason: 'Prepare one night torch and keep it stowed until actual night.', safety: 'light' };

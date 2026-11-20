@@ -239,7 +239,7 @@ test('blocked milestone falls back to survival without erasing its failure or re
 
 test('idle night maintenance resumes a blocked milestone when a resource gains a clear approach', () => {
   const h = waitingMaintenance(), { bridge: b, observation: o, play, maintenance } = h;
-  maintenance.memory.placed_torches = [{ target_id: 'placed-light', x: -3, z: 0 }];
+  maintenance.memory.placed_lights = [{ target_id: 'placed-light', x: -3, z: 0 }];
   const source = { target_id: 'gold', prefab: 'goldnugget', action: 'PICKUP', product: 'goldnugget',
     x: 4, z: 0, distance: 4, approach: { reachable: false, reason: 'water' } };
   o.targets = [source];
@@ -253,7 +253,7 @@ test('idle night maintenance resumes a blocked milestone when a resource gains a
   assert.equal(b.play.status(play.id).milestones[0].attempts, 2);
   assert.equal(maintenance.status, 'cancelled');
   assert.match(maintenance.reason, /new observed opportunity/);
-  assert.deepEqual(next.memory.placed_torches, maintenance.memory.placed_torches);
+  assert.deepEqual(next.memory.placed_lights, maintenance.memory.placed_lights);
   assert.equal(b.pendingStop, null);
   assert.equal(b.play.status(play.id).status, 'running');
   const response = h.exchange(o);
@@ -290,7 +290,7 @@ test('a new mineable night resource resumes worksite lighting and then actual mi
   assert.equal(b.play.status(play.id).milestones[0].attempts, 2);
   assert.equal([...b.actions.values()].filter(action => action.verb === 'toss_torch').length, 1);
   assert.equal([...b.actions.values()].filter(action => action.verb === 'craft' && action.args.recipe === 'torch').length, 0);
-  assert.deepEqual(b.tasks.active.memory.placed_torches, [{ target_id: '10', x: 0, z: 0 }]);
+  assert.deepEqual(b.tasks.active.memory.placed_lights, [{ target_id: '10', x: 0, z: 0 }]);
 });
 
 test('maintenance ignores hunger and unrelated food changes without handoff churn', () => {

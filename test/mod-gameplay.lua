@@ -255,6 +255,35 @@ do
 end
 
 do
+    for index, species in ipairs({"flower_cave", "flower_cave_double", "flower_cave_triple"}) do
+        local plant = entity(6300 + index, species, 2, 0)
+        plant.action, nearby = "PICK", {plant}
+        local target = exchange(nil).observation.targets[1]
+        assert(target.product == "lightbulb" and target.action == "PICK" and target.count == index)
+        local id = "pick-bulbs-" .. index
+        exchange({id = id, verb = "harvest", args = {target_id = tostring(plant.GUID)}})
+        plant.action = nil
+        pending(id)
+        local bulbs = entity(6310 + index, "lightbulb")
+        bulbs.count, items[8] = index, bulbs
+        local picked = result(exchange(nil), id).result
+        assert(picked.gained == index and picked.source_retained and plant.valid)
+        items[8] = nil
+    end
+    local burnt = entity(6330, "evergreen_burnt", 3, 0)
+    burnt.action, burnt.tags.burnt, burnt.tags.CHOP_workable, nearby, equips.hands = "CHOP", true, true, {burnt}, axe
+    local target = exchange(nil).observation.targets[1]
+    assert(target.action == "CHOP" and target.products[1] == "charcoal" and not target.ignitable)
+    exchange({id = "burnt-chop", verb = "work", args = {target_id = "6330", action = "CHOP"}})
+    burnt.valid = false
+    pending("burnt-chop")
+    local coal = entity(6331, "charcoal", 3, 0)
+    coal.action, nearby = "PICKUP", {coal}
+    local cut = result(exchange(nil), "burnt-chop").result
+    assert(cut.drops[1].prefab == "charcoal" and cut.collected == false)
+end
+
+do
     local gold = entity(4020, "goldenaxe")
     equips.hands = gold
     for _, name in ipairs({"goldenaxe", "goldenpickaxe"}) do
@@ -1018,7 +1047,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.9.1" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.10.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -1045,6 +1074,44 @@ do
     assert(recovered.status == "succeeded" and recovered.result.gained == 1 and #dispatched == pickup_start + 1)
     inv.classified = nil
     G.TheWorld.state.phase = "day"
+
+    do
+        local lantern = entity(2114, "lantern", 0, 0)
+        lantern.replica.inventoryitem = {classified = {percentused = {value = function() return 90 end}}}
+        local dropped = {}
+        inv.DropItemFromInvTile = function(_, item, single)
+            assert(single == false)
+            dropped[#dropped + 1] = item
+        end
+        nearby, source, equips.hands = {lantern, fx}, lantern, lantern
+        lantern.tags.INLIMBO = true
+        exchange({id = "place-lantern", verb = "drop_light", args = {item_id = "2114"}})
+        assert(#dropped == 1 and dropped[1] == lantern)
+        pending("place-lantern")
+        enabled, equips.hands, lantern.tags.INLIMBO, lantern.action = false, nil, false, "PICKUP"
+        pending("place-lantern")
+        enabled = true
+        local placed = result(exchange(nil), "place-lantern").result
+        assert(placed.target_id == "2114" and placed.lit and placed.radius == 5.5)
+        G.TheWorld.state.phase = "night"
+        exchange({id = "recover-lantern", verb = "harvest", args = {target_id = "2114"}})
+        lantern.tags.INLIMBO, items[5], nearby = true, lantern, {}
+        pending("recover-lantern")
+        assert(used[#used] == lantern)
+        equips.hands, items[5] = lantern, nil
+        local recovered = result(exchange(nil), "recover-lantern").result
+        assert(recovered.product == "lantern" and recovered.gained == 1)
+        G.TheWorld.state.phase = "day"
+        items[5], equips.hands = torch, lantern
+        torch.tags.INLIMBO, torch.action = true, nil
+        exchange({id = "store-torch", verb = "drop_light", args = {item_id = tostring(torch.GUID)}})
+        pending("store-torch")
+        assert(dropped[2] == torch)
+        items[5], torch.tags.INLIMBO, torch.action, nearby = nil, nil, "PICKUP", {torch}
+        local stored = result(exchange(nil), "store-torch").result
+        assert(stored.prefab == "torch" and stored.dropped and not stored.lit)
+        source = torch
+    end
 
     -- Ignition rejects flammable neighbours, hidden survey and nighttime,
     -- and returns out of the fire's damage zone before declaring success.

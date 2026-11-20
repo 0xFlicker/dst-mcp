@@ -58,8 +58,8 @@ local G = {
 -- from DST's CreateEnvironment. All such calls must resolve through GLOBAL.
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    assert(path == "scripts/dst_mcp/combat.lua")
-    assert(load(DST_COMBAT_SOURCE, "@mod/"..path, "t", env))()
+    local modules = {["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
 assert(postinit, "Mod did not register a startup hook")
@@ -222,6 +222,18 @@ exchange({id = "missing", verb = "harvest", args = {target_id = "123"}})
 request = exchange(nil)
 assert(request.results[1].status == "failed")
 assert(request.results[1].error:find("no longer present"))
+
+-- A missing cooking module fails the requested operation while leaving earlier
+-- layers online. A subsequent command can load the newly installed module.
+local cooking_source = DST_COOKING_SOURCE
+DST_COOKING_SOURCE = nil
+exchange({id = "missing-cooker-module", verb = "cook_meatballs", args = {target_id = "123"}})
+request = exchange(nil)
+assert(request.results[1].status == "failed" and request.results[1].error:find("dst_mcp/cooking.lua", 1, true))
+DST_COOKING_SOURCE = cooking_source
+exchange({id = "missing-cookpot", verb = "cook_meatballs", args = {target_id = "123"}})
+request = exchange(nil)
+assert(request.results[1].status == "failed" and request.results[1].error:find("visible intact crock pot", 1, true))
 
 -- JavaScript validates every emitted byte string with the real JSON.parse,
 -- catching the game's nonstandard json.encode even if its own decoder accepts it.

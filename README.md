@@ -82,6 +82,18 @@ stairs. On arrival, `dst_map` records the two witnessed endpoints. After
 returning to the surface, `dst_map {"shard":"caves"}` reads the retained cave
 map. Use the game-server terminal's `{"op":"shutdown"}` to save both shards.
 
+For lantern supplies, start a task while Wilson is beside a marked staircase.
+The radius is measured in world units. The task picks bulbs from visible
+light flowers and returns to the same stairs before reporting its inventory.
+
+```json
+{"goal":{"type":"forage_near_stairs","product":"lightbulb","count":2,"radius":48}}
+```
+
+Two bulbs, three twigs and two ropes make a lantern at an alchemy engine.
+Use `dst_drop_light` to leave the torch at base. Wilson can carry the lit
+lantern while traveling and set it on the ground to free his hand for an axe.
+
 ## Connect an MCP client
 
 Use Streamable HTTP at:
@@ -120,6 +132,8 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_attack` | Fight a visible supported mob using native attacks and local kiting |
 | `dst_toss_torch` | Use Wilson's active Torch Toss skill to establish observed stationary light |
 | `dst_ignite` | Light a currently observed isolated tree after native clearance checks |
+| `dst_drop_light` | Set down an owned torch or lantern by item ID. The lantern receipt confirms light at the drop site. |
+| `dst_cook_meatballs` | Load a visible crock pot with one raw monster meat and three suitable fillers, then cook and harvest. Use `dst_eat` on the resulting inventory item. |
 | `dst_recipes` | Read ingredients, technology, and crafting availability; `supported` distinguishes executable recipes |
 | `dst_plan` | Preview a survival goal and its next action or blocker |
 | `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, spider scouting, retreat, or health recovery |

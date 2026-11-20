@@ -17,9 +17,10 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.9.1"
+local adapter_version = "0.10.0"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
+local cooking
 local combat = nil
 local combat_update = nil
 local combat_loop = nil
@@ -56,23 +57,28 @@ local products = {
     pinecone = "pinecone", acorn = "acorn", silk = "silk", spidergland = "spidergland",
     monstermeat = "monstermeat", nitre = "nitre",
     backpack = "backpack", butterflywings = "butterflywings", butter = "butter",
-    torch = "torch", meat = "meat", pigskin = "pigskin", boards = "boards", cutstone = "cutstone",
+    torch = "torch", lantern = "lantern", lightbulb = "lightbulb", charcoal = "charcoal", meatballs = "meatballs", meat = "meat", pigskin = "pigskin", boards = "boards", cutstone = "cutstone",
     transistor = "transistor", livinglog = "livinglog", green_cap = "green_cap", blue_cap = "blue_cap",
 }
 local mushroom_caps = {green_mushroom = "green_cap", blue_mushroom = "blue_cap"}
 for prefab, cap in pairs(mushroom_caps) do products[prefab] = cap end
+local bulb_plants = {flower_cave = 1, flower_cave_double = 2, flower_cave_triple = 3}
+for prefab in pairs(bulb_plants) do products[prefab] = "lightbulb" end
+local portable_lights = {lantern = true, torch = true}
 local tree_products = {
     evergreen = {"log"}, evergreen_sparse = {"log"}, deciduoustree = {"log"},
     twiggytree = {"log", "twigs"}, evergreen_stump = {"log"},
     livingtree = {"livinglog"}, livingtree_halloween = {"livinglog"},
 }
+local charcoal_trees = {evergreen = true, evergreen_sparse = true, evergreen_burnt = true,
+    deciduoustree = true, deciduoustree_burnt = true, twiggytree = true}
 local rock_products = {
     rock1 = {"rocks", "flint", "nitre"}, rock2 = {"rocks", "flint", "goldnugget"},
     cave_entrance = {"rocks", "flint"},
     rock_flintless = {"rocks"}, rock_flintless_med = {"rocks"}, rock_flintless_low = {"rocks"},
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire",
-    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "goldenaxe", "goldenpickaxe"}
+    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "goldenaxe", "goldenpickaxe", "lantern", "cookpot"}
 local supported_recipes = {}
 for _, name in ipairs(recipe_names) do supported_recipes[name] = true end
 local combat_species = {butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true,
@@ -82,7 +88,7 @@ local weapons = {hammer = 1, pickaxe = 2, goldenpickaxe = 2, axe = 3, goldenaxe 
 local hammer_products = {pighead = {"pigskin", "twigs"}, pighouse = {"pigskin", "boards", "cutstone"}}
 -- Dens are visible landmarks for an explicitly chosen hunt, never automatic
 -- attack targets. They share the same client visibility/range filter as labs.
-local structure_names = {researchlab = true, researchlab2 = true, campfire = true, firepit = true, spiderden = true,
+local structure_names = {researchlab = true, researchlab2 = true, campfire = true, firepit = true, cookpot = true, spiderden = true,
     pighouse = true, pighead = true, pigking = true, resurrectionstone = true, tallbirdnest = true,
     livingtree = true, livingtree_halloween = true}
 local cave_destinations = {cave_entrance_open = "caves", cave_exit = "surface"}
@@ -101,6 +107,7 @@ local function food_values(prefab)
     if prefab == "seeds" then return tuning.CALORIES_TINY / 2, 0, 0 end
     if prefab == "seeds_cooked" then return tuning.CALORIES_TINY / 2, tuning.HEALING_TINY, 0 end
     if prefab == "butterflywings" then return tuning.CALORIES_TINY, tuning.HEALING_MEDSMALL, 0 end
+    if prefab == "meatballs" then return tuning.CALORIES_SMALL * 5, tuning.HEALING_SMALL, tuning.SANITY_TINY end
     if prefab == "butter" then return tuning.CALORIES_MED, tuning.HEALING_LARGE, 0 end
 end
 -- These visible creatures can proactively attack Wilson without the generic
@@ -330,9 +337,9 @@ local function action_for(target, wanted)
         end
         return nil
     end
-    if wanted == "MIGRATE" then
+    if wanted == "MIGRATE" or wanted == "RUMMAGE" or wanted == "HARVEST" then
         for _, action in ipairs(picker:GetSceneActions(target)) do
-            if action.action == G.ACTIONS.MIGRATE then return action end
+            if action.action == G.ACTIONS[wanted] then return action end
         end
         return nil
     end
@@ -388,6 +395,11 @@ local function packable_station(target)
         and not target:HasTag("burnt") and not target:HasTag("fire")
 end
 
+local function stationary_source(source)
+    return tree_products[source.prefab] or portable_lights[source.prefab] or bulb_plants[source.prefab]
+        or source.prefab == "campfire" or source.prefab == "firepit"
+end
+
 local function stationary_lights()
     local player = G.ThePlayer
     if not player then return {} end
@@ -398,13 +410,13 @@ local function stationary_lights()
         if light and light.IsEnabled and light:IsEnabled() and light.GetCalculatedRadius then
             local source = entity
             for _ = 1, 4 do
-                if tree_products[source.prefab] or source.prefab == "torch" or source.prefab == "campfire" or source.prefab == "firepit" then break end
+                if stationary_source(source) then break end
                 source = source.entity and source.entity.GetParent and source.entity:GetParent()
                 if not source then break end
             end
             if source and source ~= player and visible(source)
                 and not source:HasTag("activeprojectile") and not source:HasTag("FX")
-                and (tree_products[source.prefab] or source.prefab == "torch" or source.prefab == "campfire" or source.prefab == "firepit") then
+                and stationary_source(source) and not (portable_lights[source.prefab] and source.entity.GetParent and source.entity:GetParent()) then
                 -- Rendered light is observable; fuel duration and server fire
                 -- propagation are not. Leave a margin before the dim fringe.
                 local radius = math.max(0, light:GetCalculatedRadius() * 0.75 - 0.5)
@@ -468,6 +480,15 @@ local function isolated_tree(target)
     local spring = world.state.season == "spring"
     local clearance = 3.5 * (spring and G.TUNING.SPRING_FIRE_RANGE_MOD or 1) + 0.5
     if (x - px)^2 + (z - pz)^2 < clearance^2 then return false end
+    -- Reject crowded trees before sampling the entire disk for fog and darkness.
+    for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, 12)) do
+        if entity ~= target and entity ~= player and entity:IsValid() and not entity:HasTag("INLIMBO") then
+            local ex, _, ez = entity.Transform:GetWorldPosition()
+            if (ex - x)^2 + (ez - z)^2 <= 12^2 and (entity:HasTag("canlight") or entity:HasTag("fire")
+                or entity:HasTag("structure") or structure_names[entity.prefab]
+                or entity.replica and entity.replica.combat or entity:HasTag("animal") or entity:HasTag("monster")) then return false end
+        end
+    end
     local steps = math.max(1, math.ceil(math.sqrt((x - px)^2 + (z - pz)^2)))
     if not world.Map then return false end
     for step = 0, steps do
@@ -481,19 +502,15 @@ local function isolated_tree(target)
                 or not G.CanEntitySeePoint(player, x + dx, 0, z + dz)) then return false end
         end
     end
-    for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, 12)) do
-        if entity ~= target and entity ~= player and entity:IsValid() and not entity:HasTag("INLIMBO") then
-            local ex, _, ez = entity.Transform:GetWorldPosition()
-            if (ex - x)^2 + (ez - z)^2 <= 12^2 and (entity:HasTag("canlight") or entity:HasTag("fire")
-                or entity:HasTag("structure") or structure_names[entity.prefab]
-                or entity.replica and entity.replica.combat or entity:HasTag("animal") or entity:HasTag("monster")) then return false end
-        end
-    end
     return true
 end
 
 local function work_kind(target)
-    if target:HasTag("burnt") or target:HasTag("fire") then return nil end
+    if target:HasTag("fire") then return nil end
+    if target:HasTag("burnt") then
+        if charcoal_trees[target.prefab] and target:HasTag("CHOP_workable") then return "CHOP", "axe", {"charcoal"} end
+        return nil
+    end
     if tree_products[target.prefab] then
         if target:HasTag("stump") and target:HasTag("DIG_workable") then return "DIG", "shovel", {tree_products[target.prefab][1]} end
         if target:HasTag("CHOP_workable") then return "CHOP", "axe", tree_products[target.prefab] end
@@ -754,7 +771,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "drop_light", "cook_meatballs"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
@@ -830,6 +847,7 @@ local function observe()
             if mushroom_caps[entity.prefab] and kind == "DIG" then record.work_actions = {"DIG"} end
             if picked then
                 record.product, record.action = products[entity.prefab], picked.action.id
+                if bulb_plants[entity.prefab] then record.count = bulb_plants[entity.prefab] end
                 if record.action == "PICKUP" then
                     local stack = entity.replica and entity.replica.stackable
                     record.count = stack and stack:StackSize() or 1
@@ -837,7 +855,12 @@ local function observe()
                 state.targets[#state.targets + 1] = record
             elseif kind then
                 record.action, record.required_tool, record.products = kind, tool, yields
-                record.ignitable = kind == "CHOP" and isolated_tree(entity)
+                record.burnt = entity:HasTag("burnt") or nil
+                record.ignitable = kind == "CHOP" and not record.burnt and isolated_tree(entity)
+                state.targets[#state.targets + 1] = record
+            end
+            if charcoal_trees[entity.prefab] and entity:HasTag("fire") then
+                record.burning = true
                 state.targets[#state.targets + 1] = record
             end
             if entity.prefab == "burntground" then scorch_marks[#scorch_marks + 1] = record end
@@ -1083,20 +1106,27 @@ local function toss_held_torch(player, x, z)
     return torch
 end
 
-local function held_combat_torch()
+local function held_combat_light()
     local item = G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
-    if not item or item.prefab ~= "torch" then return nil end
+    if not item or not portable_lights[item.prefab] then return nil end
     local replica = item.replica.inventoryitem
     local fuel = replica and replica.classified and replica.classified.percentused
     local percent = fuel and fuel:value()
     if percent and percent > 0 and percent ~= 255 then return item end
 end
 
-local function equip_combat_torch()
+local function best_portable_light(data)
     local best
-    for _, item in ipairs(inventory().items) do
-        if item.prefab == "torch" and (item.percent or 0) > 0 and (not best or item.percent > best.percent) then best = item end
+    for _, item in ipairs(data.items) do
+        if portable_lights[item.prefab] and (item.percent or 0) > 0 and
+            (not best or item.prefab == "lantern" and best.prefab ~= "lantern"
+                or item.prefab == best.prefab and item.percent > best.percent) then best = item end
     end
+    return best
+end
+
+local function equip_combat_light()
+    local best = best_portable_light(inventory())
     if not best then return false end
     native_item_action(G.Ents[tonumber(best.item_id)], "EQUIP")
     return true
@@ -1134,20 +1164,17 @@ local function restore_emergency_light()
     if not needs_work_light(world) then emergency_light = nil; return end
     local data = inventory()
     local hands = data.equipped[G.EQUIPSLOTS.HANDS]
-    if hands and hands.prefab == "torch" and (hands.percent or 0) > 0 then emergency_light = nil; return end
+    if hands and portable_lights[hands.prefab] and (hands.percent or 0) > 0 then emergency_light = nil; return end
     if now() >= emergency_light.deadline then
         emergency_light = nil
-        report_error("Emergency torch could not be equipped after work stopped; immediate attention required")
+        report_error("Emergency light could not be equipped after work stopped; immediate attention required")
         return
     end
     if emergency_light.item_id or G.ThePlayer.components.playercontroller:IsBusy() or inventory_busy(G.ThePlayer) then return end
-    local best
-    for _, item in ipairs(data.items) do
-        if item.prefab == "torch" and (item.percent or 0) > 0 and (not best or item.percent > best.percent) then best = item end
-    end
+    local best = best_portable_light(data)
     if not best then
         emergency_light = nil
-        report_error("Work stopped near night without a spare torch; immediate attention required")
+        report_error("Work stopped in darkness without a fueled portable light; immediate attention required")
         return
     end
     native_item_action(G.Ents[tonumber(best.item_id)], "EQUIP")
@@ -1445,7 +1472,7 @@ combat = new_combat({
     end,
     supported = function(prefab) return combat_species[prefab] and prefab ~= "butterfly" end,
     ground = function(px,pz,x,z,lights,escaping)
-        return combat_ground(px,pz,x,z,lights,escaping and held_combat_torch())
+        return combat_ground(px,pz,x,z,lights,escaping and held_combat_light())
     end,
     safety = function()
         local player = G.ThePlayer
@@ -1455,15 +1482,15 @@ combat = new_combat({
     end,
     light = function()
         if combat_world_phase() ~= "night" then return end
-        if held_combat_torch() then return end
-        if not equip_combat_torch() then error("Dark encounter has no usable owned torch; retain control and seek lit terrain") end
+        if held_combat_light() then return end
+        if not equip_combat_light() then error("Dark encounter has no usable owned light; retain control and seek lit terrain") end
     end,
     world_phase = combat_world_phase,
     room = combat_room,
     herd_light_ready = function(escaping, target)
         if combat_world_phase() ~= "night" then return true end
         local player, e, t = G.ThePlayer, combat.encounter, now()
-        local holding = held_combat_torch()
+        local holding = held_combat_light()
         if escaping and holding then return true end
         local px, _, pz = player.Transform:GetWorldPosition()
         if t >= (e.herd_light_scan or 0) then
@@ -1491,7 +1518,7 @@ combat = new_combat({
         if t < (e.herd_light_retry or 0) or player.components.playercontroller:IsBusy() then return lit_escape, "light_pending" end
         e.herd_light_retry = t + 0.5
         if not holding then
-            local ok, equipped = pcall(equip_combat_torch)
+            local ok, equipped = pcall(equip_combat_light)
             if not ok then e.last_error = tostring(equipped); return lit_escape, "light_pending" end
             if equipped then return lit_escape, "light_pending" end
             if lit_escape and recover_combat_torch(e, px, pz) then return false, "light_pending" end
@@ -1500,7 +1527,7 @@ combat = new_combat({
         -- Place a light only once the herd has split and Wilson has a named
         -- opponent to fight here. The next tick verifies actual rendered light.
         local skills = player.components.skilltreeupdater
-        if not target or not skills or not skills:IsActivated("wilson_torch_7") then
+        if holding.prefab ~= "torch" or not target or not skills or not skills:IsActivated("wilson_torch_7") then
             return false, "no_work_light"
         end
         local ok, reason = pcall(toss_held_torch, player, px, pz)
@@ -1693,6 +1720,17 @@ local function check_movement_progress(job, approaching)
     end
 end
 
+local function cook_meatballs(command)
+    if not cooking then
+        modimport("scripts/dst_mcp/cooking.lua")
+        if type(DST_MCP_Cooking) ~= "function" then error("Cooking module is missing; install the updated client mod") end
+        cooking = DST_MCP_Cooking({now = now, inventory = inventory, visible = visible, action_for = action_for,
+            perform = perform, require_resource_approach = require_resource_approach})
+        DST_MCP_Cooking = nil
+    end
+    return cooking.start(command)
+end
+
 local function update_action()
     if combat.encounter or combat.paused or resume_after_combat then return end
     if not active then return end
@@ -1722,25 +1760,25 @@ local function update_action()
         local data = inventory()
         local count = data.counts[job.product] or 0
         local gained = count > job.before and (not job.ground_drop or job.pickup_id)
-        if gained and job.mushroom then
+        if gained and job.renewable then
             local patch = G.Ents[job.target_id]
-            if not patch or not patch:IsValid() then error("Mushroom patch disappeared before a renewable pick was verified") end
+            if not patch or not patch:IsValid() then error("Plant disappeared before a renewable pick was verified") end
             gained = not action_for(patch)
         end
         if gained then
             local world = job.recover_light and world_state()
             local hands = data.equipped[G.EQUIPSLOTS.HANDS]
-            if needs_work_light(world) and not (hands and hands.prefab == "torch" and (hands.percent or 0) > 0) then
+            if needs_work_light(world) and not (hands and portable_lights[hands.prefab] and (hands.percent or 0) > 0) then
                 -- Picking up the only work light also extinguishes it. Verify
                 -- the native hand equip before releasing this command.
                 if not job.equipping and not G.ThePlayer.components.playercontroller:IsBusy() and not inventory_busy(G.ThePlayer) then
-                    local torch = owned_item(tostring(job.target_id))
-                    native_item_action(torch, "EQUIP")
+                    local light = owned_item(tostring(job.target_id))
+                    native_item_action(light, "EQUIP")
                     job.equipping = true
                 end
                 return
             end
-            finish(job.id, "succeeded", {product = job.product, gained = count - job.before, count = count, source_retained = job.mushroom})
+            finish(job.id, "succeeded", {product = job.product, gained = count - job.before, count = count, source_retained = job.renewable})
         elseif job.ground_drop and not job.pickup_id then
             -- Juicy bushes drop their fruit. A completed PICK or new ground
             -- fruit is only intermediate evidence; collect one new visible
@@ -1787,6 +1825,24 @@ local function update_action()
         if count < job.before and (hunger_after > job.hunger_before or health_after > job.health_before) then
             finish(job.id, "succeeded", {product = job.product, consumed = job.before - count, hunger_before = job.hunger_before,
                 hunger_after = hunger_after, health_before = job.health_before, health_after = health_after})
+        end
+    elseif job.verb == "cook_meatballs" then
+        local result = cooking.update(job)
+        if result then finish(job.id, "succeeded", result) end
+    elseif job.verb == "drop_light" then
+        local target = G.Ents[job.target_id]
+        local pickup = target and visible(target, 6) and action_for(target)
+        if pickup and pickup.action == G.ACTIONS.PICKUP and not target:HasTag("activeprojectile")
+            and (inventory().counts[job.product] or 0) == job.before - 1 then
+            local light
+            for _, source in ipairs(stationary_lights()) do
+                if source.target_id == tostring(job.target_id) then light = source; break end
+            end
+            if (job.product == "lantern" and light) or (job.product == "torch" and not light) then
+                local x, _, z = target.Transform:GetWorldPosition()
+                finish(job.id, "succeeded", {target_id = tostring(job.target_id), prefab = job.product, x = x, z = z,
+                    dropped = true, lit = light ~= nil, radius = light and light.radius, min_radius = light and light.min_radius})
+            end
         end
     elseif job.verb == "toss_torch" or job.verb == "ignite" then
         local target = G.Ents[job.target_id]
@@ -1860,12 +1916,12 @@ local function update_action()
             if count > job.before then
                 local world = world_state()
                 local hands = data.equipped[G.EQUIPSLOTS.HANDS]
-                if job.product == "torch" and world and not needs_work_light(world) and hands and hands.prefab == "torch" then
+                if portable_lights[job.product] and world and not needs_work_light(world) and hands and hands.prefab == job.product then
                     -- Vanilla crafting autoequips into an empty hand slot.
                     -- Stow that torch through the ordinary inventory action
                     -- before completing daylight/dusk reserve preparation.
-                    if data.full then error("Crafted torch needs an inventory slot before it can be stowed") end
-                    if job.stow_id and hands.item_id ~= job.stow_id then error("Equipped torch changed while stowing the crafted reserve") end
+                    if data.full then error("Crafted light needs an inventory slot before it can be stowed") end
+                    if job.stow_id and hands.item_id ~= job.stow_id then error("Equipped light changed while stowing the crafted reserve") end
                     local player = G.ThePlayer
                     local inv = player.replica.inventory
                     if now() >= (job.stow_next or 0) and not player.components.playercontroller:IsBusy()
@@ -2022,8 +2078,8 @@ local function execute(command)
         local product = products[target.prefab]
         local before = inventory().counts[product] or 0
         local job = {id = command.id, verb = command.verb, target_id = target.GUID, product = product, before = before, deadline = now() + 30}
-        if mushroom_caps[target.prefab] then job.mushroom = true end
-        if product == "torch" then
+        if mushroom_caps[target.prefab] or bulb_plants[target.prefab] then job.renewable = true end
+        if portable_lights[product] then
             for _, light in ipairs(stationary_lights()) do
                 if light.target_id == tostring(target.GUID) then job.recover_light = true; break end
             end
@@ -2055,6 +2111,19 @@ local function execute(command)
             native_item_action(item, command.verb == "equip" and "EQUIP" or command.verb == "unequip" and "UNEQUIP" or "EAT")
             active = job
         end
+    elseif command.verb == "cook_meatballs" then
+        active = cook_meatballs(command)
+    elseif command.verb == "drop_light" then
+        local player = require_player()
+        local item, record = owned_item(args.item_id)
+        if not portable_lights[item.prefab] or record.location == "active" then error("Choose a carried torch or lantern to drop") end
+        if item.prefab == "lantern" and (record.percent or 0) <= 0 then error("The lantern must have fuel to make a work light") end
+        local inv = player.replica.inventory
+        if inventory_busy(player) or player.components.playercontroller:IsBusy() or inv:GetActiveItem() then error("Wait for idle hands before dropping a light") end
+        local job = {id = command.id, verb = command.verb, target_id = item.GUID, product = item.prefab,
+            before = inventory().counts[item.prefab], deadline = now() + 10}
+        inv:DropItemFromInvTile(item, false)
+        active = job
     elseif command.verb == "toss_torch" then
         local player = require_player()
         local torch = toss_held_torch(player, args.x, args.z)
@@ -2088,7 +2157,7 @@ local function execute(command)
         local available = recipes(args.recipe, precraft)[args.recipe]
         if not builder or not available or not available.supported then error("Unsupported survival recipe") end
         local world = world_state()
-        if args.recipe ~= "torch" and args.recipe ~= "campfire" and needs_work_light(world) then
+        if not portable_lights[args.recipe] and args.recipe ~= "campfire" and needs_work_light(world) then
             local px, _, pz = player.Transform:GetWorldPosition()
             if not stationary_light_at(px, pz) then error("Night crafting requires observed stationary light") end
         end
