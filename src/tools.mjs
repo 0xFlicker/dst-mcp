@@ -21,7 +21,7 @@ const shoppingGoals = [
   z.object({ type: z.literal('hunt'), product: z.literal('meat'), count: z.number().int().min(1).max(8).default(2) }),
 ];
 const goal = z.discriminatedUnion('type', [...shoppingGoals,
-  z.object({ type: z.literal('scout'), prefab: z.literal('spider') }),
+  z.object({ type: z.literal('scout'), prefab: z.enum(['spider', 'cave_entrance']) }),
   z.object({ type: z.literal('retreat') }),
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
   z.object({ type: z.literal('survive'), until_day: z.number().int().min(1).max(10000).optional() }),
@@ -52,11 +52,21 @@ export function createMcp(bridge) {
     } catch (error) { return output({ error: error.message }, true); }
   });
   register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
-  register('dst_map', 'Read bounded world-bound map memory: witnessed walked routes, revealed road/terrain coverage, last-seen resources and landmarks, observed unexplored directions, completed searches, and held destinations with selection reasons. Knowledge survives reconnects to the same save and shard. Sightings are hints; reacquire through dst_observe before acting. Contains no hidden world topology.', {}, () => {
+  register('dst_map', 'Read the current witnessed map, or select a shard reached through a recorded cave crossing. Includes routes, terrain, resources, landmarks, fog frontiers, searches, destinations and paired surface sinkhole/cave stair coordinates. Reacquire live target IDs through dst_observe before acting.', {
+    shard: z.enum(['surface', 'caves']).optional(),
+  }, ({ shard }) => {
     const state = bridge.snapshot();
-    const { nodes, edges, resources, structures, station_surveys, frontiers, coverage, searched, destinations } = bridge.tasks.navigation;
+    let world_key = bridge.tasks.navigationKey, navigation = bridge.tasks.navigation;
+    if (shard && (!world_key || JSON.parse(world_key)[1] !== shard)) {
+      const keys = new Set((navigation.cave_links ?? []).map(link => link[shard].world_key));
+      if (keys.size !== 1) throw new Error('No single linked map for this shard has been witnessed from the current world.');
+      [world_key] = keys;
+      navigation = bridge.navigationStore.get(world_key);
+      if (!navigation) throw new Error('The linked shard map is no longer in local memory.');
+    }
+    const { nodes, edges, resources, structures, station_surveys, frontiers, coverage, searched, destinations, cave_links } = navigation;
     return { connected: state.connected, age_ms: state.age_ms, session: state.session, lifecycle: state.lifecycle,
-      world_key: bridge.tasks.navigationKey, nodes, edges, resources, structures, frontiers,
+      world_key, nodes, edges, resources, structures, frontiers, cave_links: cave_links ?? [],
       station_surveys: station_surveys ?? [], coverage, searched, destinations };
   });
   register('dst_viewer_map', 'Enable or disable occasional audience map views during peaceful managed travel. Defaults off when the bridge starts. Can be changed during play without stopping the current action. dst_observe reports the setting and client display state.', {
@@ -78,6 +88,9 @@ export function createMcp(bridge) {
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,
   }, args => bridge.command('harvest', args));
+  register('dst_cave_travel', 'Use a currently observed open sinkhole or cave staircase. Native departure begins a transfer. Completion requires living Wilson on the opposite shard beside its visible arrival landmark. The pair is saved on both maps; inspect it with dst_map.', {
+    target_id: entity,
+  }, args => bridge.command('cave_travel', args));
   register('dst_work', 'Sustain native chopping, mining, digging, or hammering on one observed target with the equipped tool. Set pack_station only for a currently observed packable field science machine. Collect its drops separately.', {
     target_id: entity, action: z.enum(['DIG', 'CHOP', 'MINE', 'HAMMER']).describe('Explicit DIG required for uprooting a mushroom.').optional(), pack_station: z.literal(true).optional(),
   }, args => bridge.command('work', args));

@@ -24,7 +24,8 @@ const landmarkWork = {
   pighouse: ['HAMMER'], pighead: ['HAMMER'],
   livingtree: ['CHOP', 'DIG'], livingtree_halloween: ['CHOP', 'DIG'],
 };
-const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab) || baseLandmarks.has(prefab);
+const cavePortal = { surface: 'cave_entrance_open', caves: 'cave_exit' };
+const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab) || baseLandmarks.has(prefab) || prefab === cavePortal.caves;
 const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
 const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 4
   : ['multiplayer_portal', 'multiplayer_portal_moonrock'].includes(target.prefab) ? 3
@@ -129,7 +130,7 @@ export function readGridSurvey(corridors) {
 const edgeKey = (a, b) => [a, b].sort((x, y) => x - y).join(':');
 
 export function createNavigation() {
-  return { nodes: [], edges: [], resources: [], structures: [], frontiers: [], coverage: [], searched: [], destinations: [], stalls: [], recent_hazards: [], last: null, next_id: 1, blocked: [], last_day: null };
+  return { nodes: [], edges: [], resources: [], structures: [], cave_links: [], frontiers: [], coverage: [], searched: [], destinations: [], stalls: [], recent_hazards: [], last: null, next_id: 1, blocked: [], last_day: null };
 }
 
 // An ordinary resident can carry the hostile tag while idling beside its
@@ -465,6 +466,25 @@ export function worldNavigationKey(world) {
     ? JSON.stringify([world.id, world.shard]) : null;
 }
 
+// Both endpoints must come from the current client view. Entity IDs are local to
+// a shard session, so the durable link contains only witnessed places.
+export function observedCaveEndpoint(observation, targetId) {
+  const { player, world } = observation;
+  const world_key = worldNavigationKey(world);
+  if (!world_key || !valid(player)) return null;
+  const sites = list(observation.structures).filter(site => valid(site) && site.prefab === cavePortal[world.shard]);
+  const site = targetId !== undefined ? sites.find(site => site.target_id === targetId && site.travel_available === true)
+    : sites.filter(site => site.map_visible === true && distance(site, player) <= 12)
+      .sort((a, b) => distance(a, player) - distance(b, player))[0];
+  return site ? { world_key, shard: world.shard, prefab: site.prefab, ...point(site) } : null;
+}
+
+export function rememberCaveLink(memory, link) {
+  const matches = old => ['surface', 'caves'].some(shard => old[shard].world_key === link[shard].world_key
+    && samePosition(old[shard], link[shard]));
+  return { ...memory, cave_links: [...list(memory.cave_links).filter(old => !matches(old)), link].slice(-32) };
+}
+
 /** Planner intent is shared between tasks, but never itself authorizes a move. */
 export function commitNavigationPlan(memory, plan) {
   const search = plan?.exploration;
@@ -541,6 +561,10 @@ export function snapshotNavigation(memory) {
       ...(typeof value.approach_reachable === 'boolean' ? { approach_reachable: value.approach_reachable } : {}),
       ...(value.prefab === 'pigguard' ? { guard_site: point(valid(value.guard_site) ? value.guard_site : value) } : {}) })),
     structures: memory.structures.map(value => ({ ...cleanSpatial(value), target_id: hintId(value), prefab: value.prefab, anchor: value.anchor })),
+    cave_links: list(memory.cave_links).map(link => Object.fromEntries(['surface', 'caves'].map(shard => {
+      const e = link[shard];
+      return [shard, { shard, world_key: e.world_key, prefab: e.prefab, ...point(e) }];
+    }))),
     station_surveys: list(memory.station_surveys).map(gridExtents),
     landmark_history: landmarkHistory(memory).map(e => landmarkEvent(e, e.clock, e.present)),
     frontiers: memory.frontiers.map(value => ({ ...cleanSpatial(value), anchor: value.anchor,
@@ -558,6 +582,17 @@ export function snapshotNavigation(memory) {
 function validateNavigation(value) {
   const fail = detail => { throw new Error(`Invalid navigation snapshot: ${detail}.`); };
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('expected an object');
+  if (value.cave_links !== undefined) {
+    if (!Array.isArray(value.cave_links) || value.cave_links.length > 32) fail('invalid cave links');
+    for (const link of value.cave_links) for (const shard of ['surface', 'caves']) {
+      const e = link?.[shard];
+      if (!e || e.shard !== shard || e.prefab !== cavePortal[shard] || !finite(e.x) || !finite(e.z)
+        || typeof e.world_key !== 'string' || e.world_key.length > 512) fail('invalid cave endpoint');
+      let key;
+      try { key = JSON.parse(e.world_key); } catch { fail('invalid cave endpoint world key'); }
+      if (e.world_key !== worldNavigationKey({ id: key?.[0], shard })) fail('cave endpoint is on the wrong shard');
+    }
+  }
   for (const [name, limit] of Object.entries(limits)) {
     if (!Array.isArray(value[name]) || value[name].length > limit) fail(`${name} must be an array of at most ${limit} entries`);
   }

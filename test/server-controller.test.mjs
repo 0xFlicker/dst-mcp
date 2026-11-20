@@ -9,6 +9,7 @@ import fengari from 'fengari';
 import { ConsoleMessages, CONTROL_MARKER, TRIAL_MARKER, operationLua, validateOperation, scenarios } from '../scripts/server-operations.mjs';
 import { archiveSaveState, captureTrialBaseline, claimServerStorage, restoreTrialBaselineAfterExit, ServerController, verifyTrialManifest } from '../scripts/server-controller.mjs';
 import { progressionOperation, verifyProgressionRestoration } from '../scripts/server-progression.mjs';
+import { CaveCluster } from '../scripts/server-caves.mjs';
 
 test('typed console operations reject arbitrary source and unauthorized fixtures', () => {
   assert.throws(() => validateOperation({ id: 'a', op: 'lua', source: 'c_godmode()' }), /Unsupported/);
@@ -33,12 +34,12 @@ test('console parser preserves split messages and ignores echoed source', () => 
   assert.throws(() => parser.push(`${CONTROL_MARKER}{invalid}\n`), /Malformed/);
 });
 
-function fakeController(trial = false) {
+function fakeController(trial = false, overrides = {}) {
   const child = new EventEmitter(), writes = [];
   child.pid = 100; child.stdout = new PassThrough(); child.stderr = new PassThrough();
   child.stdin = new Writable({ write(chunk, _encoding, done) { writes.push(chunk.toString()); done(); } });
   child.kill = () => child.emit('exit', null, 'SIGTERM');
-  const server = new ServerController({ child, output: new PassThrough(), storageRoot: '/owned', clusterPath: '/owned/dst-dev/AgentDev', trialManifest: trial ? { run_id: 'run' } : null });
+  const server = new ServerController({ child, output: new PassThrough(), storageRoot: '/owned', clusterPath: '/owned/dst-dev/AgentDev', trialManifest: trial ? { run_id: 'run' } : null, ...overrides });
   return { server, child, writes };
 }
 
@@ -60,6 +61,55 @@ test('controller serializes operations and protects duplicate and stale acknowle
     child.stdout.write(`${CONTROL_MARKER}{"id":"second","ok":true,"result":{"day":2}}\n`);
     assert.deepEqual(await second, { day: 2 });
   } finally { child.emit('exit', 0, null); }
+});
+
+test('cave cluster requires peer connections and both new world snapshots before reporting a clean save', async t => {
+  const clusterPath = await mkdtemp(join(tmpdir(), 'dst-shards-'));
+  t.after(() => rm(clusterPath, { recursive: true, force: true }));
+  const master = fakeController(false, { paired: true, clusterPath });
+  const caves = fakeController(false, { paired: true, clusterPath, shard: 'Caves', port: 11000 });
+  let released = false;
+  const cluster = new CaveCluster(master.server, caves.server, { release: async () => { released = true; } }, () => {});
+  for (const [shard, port] of [[master, 10999], [caves, 11000]]) {
+    shard.child.stdout.write(`Online Server Started on port: ${port}\nTelling Client our new session identifier:\n`);
+    assert.equal(shard.server.announced, undefined);
+  }
+  master.child.stdout.write('World 2(Caves) is now connected\n');
+  caves.child.stdout.write('World 1(Master) is now connected\n');
+  await cluster.ready;
+  await assert.rejects(progressionOperation(cluster, { op: 'rollback', world_id: 'world', snapshot_id: 1 }), /paired cave cluster/);
+  await assert.rejects(cluster.request({ op: 'checkpoint' }), /Single-shard checkpoint/);
+  const stop = cluster.request({ op: 'shutdown' });
+  for (const shard of [master, caves]) {
+    assert.deepEqual(shard.writes, ['c_shutdown(true)\n']);
+    const world = join(clusterPath, shard.server.shard, 'save/session/AA11');
+    await mkdir(world, { recursive: true });
+    await writeFile(join(world, '0000000002'), 'world');
+    await writeFile(join(world, '0000000002.meta'), 'metadata');
+    shard.child.stdout.write('Serializing world: session/AA11/0000000002\n');
+    shard.child.emit('exit', 0, null);
+  }
+  const result = await stop;
+  assert.equal(result.saved, true);
+  assert.equal(result.shards.Caves.snapshot, 'session/AA11/0000000002');
+  assert.equal(released, true);
+});
+
+test('an unexpected shard exit stops the other shard and reports an incomplete save', async () => {
+  const master = fakeController(false, { paired: true });
+  const caves = fakeController(false, { paired: true, shard: 'Caves', port: 11000 });
+  let releases = 0;
+  const cluster = new CaveCluster(master.server, caves.server, { release: async () => { ++releases; } }, () => {});
+  caves.child.emit('exit', 1, null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(master.writes, ['c_shutdown(true)\n']);
+  assert.equal(releases, 0);
+  master.child.emit('exit', 0, null);
+  const result = await cluster.exit;
+  assert.equal(result.code, 1);
+  assert.equal(result.saved, false);
+  assert.match(result.shards.Master.error, /did not serialize/);
+  assert.equal(releases, 1);
 });
 
 test('timed out operation remains deduplicated with unknown outcome', async () => {

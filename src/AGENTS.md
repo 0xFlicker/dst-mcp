@@ -7,7 +7,7 @@ Read the root `AGENTS.md` and `docs/HANDOFF.md` first.
 - Game requests carry `session`, monotonic `seq`, `lifecycle`, `observation`, and repeated terminal `results`. Responses carry `ack_seq` and at most one `command`.
 - The mod retains terminal results until acknowledged and deduplicates command IDs. Repeated HTTP delivery must not restart an action.
 - One command may be active. `stop` cancels it. Report queued/running/connecting versus terminal states accurately.
-- `join` is a lifecycle transition: `connection_started` alone is not success. It can cross a Lua session reset. Other commands must not survive replacement of their world session.
+- `join` and `cave_travel` require observed arrival. An acknowledged cave departure releases native ownership. The native connecting popup may have its own Lua session before the destination runtime; verify the owned peer before carrying that transfer across the second reset. Verify the living survivor, server, opposite shard and nearby complementary landmark before linking the two maps. Every gameplay command stays bound to its issuing Lua session.
 - Old sequence numbers must not overwrite fresh observations; retired sessions must not regain control.
 - Observations are client-visible state. Their polling cadence is not the simulation or render tick rate. Do not try to fix visual movement by blindly increasing MCP polling.
 - Never expose an arbitrary Lua/shell evaluation tool. Add narrow typed game verbs as requirements justify them.

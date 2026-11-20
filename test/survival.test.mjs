@@ -887,6 +887,53 @@ test('hunger returns to remembered safe food before unexplored terrain and still
   assert.deepEqual(planSurvival(state, gather, memory).command, { verb: 'harvest', args: { target_id: 'new-berries' } });
 });
 
+test('sinkhole scout needs a reachable plugged mine on the surface', () => {
+  const state = observation(), goal = { type: 'scout', prefab: 'cave_entrance' };
+  addItem(state, 'pickaxe');
+  state.exploration_points = [{ x: 12, z: 0 }];
+  state.structures = [{ prefab: 'cave_entrance_open', target_id: 'open', x: 2, z: 0 }];
+  const search = planSurvival(state, goal);
+  assert.equal(search.command.verb, 'move_to');
+  assert.equal(search.exploration.need, 'cave_entrance');
+  const mine = { prefab: 'cave_entrance', target_id: 'plug', x: 3, z: 4, action: 'MINE' };
+  state.targets = [{ ...mine, approach: { reachable: false } }];
+  assert.equal(planSurvival(state, goal).status, 'running');
+  state.targets = [mine];
+  assert.deepEqual(planSurvival(state, goal).target, { target_id: 'plug', prefab: 'cave_entrance', x: 3, z: 4 });
+  state.world.shard = 'caves';
+  addItem(state, 'torch', { equipped: 'hands' });
+  assert.equal(planSurvival(state, goal).status, 'blocked');
+});
+
+test('gather flanks a visible loose drop blocked by the sinkhole before seeking more rock', () => {
+  const state = observation();
+  state.obstacles = [{ target_id: 'mouth', x: 2, z: 0, clearance: 1.5 }];
+  state.exploration_points = [{ x: 0, z: 12, passable: true }];
+  state.targets = [{ prefab: 'rocks', product: 'rocks', target_id: 'drop', x: 4, z: 0,
+    action: 'PICKUP', approach: { reachable: false, reason: 'collider', blocked_by: 'mouth' } }];
+  const action = planSurvival(state, { type: 'gather', product: 'rocks', count: 1 });
+  assert.equal(action.command.verb, 'move_to');
+  assert.equal(action.command.args.x, 0);
+  assert.ok(action.command.args.z > 0 && action.command.args.z <= 6);
+  assert.match(action.reason, /obstruction/);
+});
+
+test('a surface daylight clock cannot extinguish the torch on an underground travel leg', () => {
+  const state = observation(), goal = { type: 'travel', waypoints: [{ x: 5, z: 0 }] };
+  const torch = addItem(state, 'torch', { equipped: 'hands', percent: 1 });
+  for (const phase of ['day', 'dusk']) {
+    state.world = { day: 1, phase, shard: 'caves' };
+    assert.equal(planSurvival(state, goal).command.verb, 'move_to');
+    assert.equal(survivalInterrupt(state), null);
+    state.inventory.equipped = {};
+    assert.equal(planSurvival(state, goal).command.verb, 'equip');
+    state.inventory.equipped = { hands: torch };
+    state.world.shard = 'surface';
+    assert.equal(planSurvival(state, goal).command.verb, 'unequip');
+    assert.equal(survivalInterrupt(state).kind, 'stow_light');
+  }
+});
+
 test('spider scout explores under survival guards and completes only for a current attackable ordinary spider', () => {
   const state = observation();
   const goal = { type: 'scout', prefab: 'spider' };

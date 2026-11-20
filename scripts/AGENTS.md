@@ -14,7 +14,15 @@ Read the root `AGENTS.md` and `docs/HANDOFF.md` first.
   blocks the narrow installer, use the normal authorized installation path;
   request operator help only when a permission or authentication step actually
   requires them. The original Mac required operator-run Terminal installation.
-- Start only the isolated surface shard, bound to loopback. Use the native executable's required working directory. No caves or server mod are needed for this milestone.
+- Surface worlds and combat trials use one loopback shard. For a new cave world,
+  use a fresh ignored `DST_STORAGE_ROOT` and `npm run setup:game-server -- --caves`.
+  Provision the owned token at the cluster root. `npm run start:game-server`
+  reads this configuration and owns the native Master (10999) and Caves (11000)
+  processes under one lease. Wait for the cluster-ready line before joining.
+  Use the launcher's typed shutdown or SIGINT to save both shards and verify
+  both emitted world snapshots. Read-only status/snapshots return both shard
+  results. Single-shard checkpoint, rollback and combat operations require a
+  surface-only world.
 - Ordinary graceful stop invokes `c_shutdown(true)` so player and world are
   saved. The Mac engine also wrote saves after `c_shutdown(false)` in a live
   test; do not treat that flag as proof of no writes. Manifested combat trials

@@ -54,6 +54,7 @@ export function progressionOperation(server, input, options = {}) {
 
 async function executeProgressionOperation(server, request, { client: suppliedClient, timeoutMs = 120_000 } = {}) {
   if (request.op !== 'rollback') return { id: request.id, result: await server.request(request) };
+  if (server.shards) throw new Error('Single-shard progression rollback cannot operate on a paired cave cluster.');
   if (server.trialManifest) throw new Error('Progression restoration is separate from manifested combat trials.');
   const client = suppliedClient ?? new Client({ name: 'dst-progression-rollback', version: '1.0.0' });
   let archive;

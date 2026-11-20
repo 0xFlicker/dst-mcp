@@ -59,6 +59,29 @@ npm run start:game-server
 
 Wait for the server-ready message. Open DST to its authenticated main menu, accepting the standard local-mod warning if shown. Keep **Lag Compensation OFF** for the first PC comparison; this is the operator's preferred setting.
 
+### A fresh world with caves
+
+On Mac, choose an unused storage directory for the paired world. Use the same
+terminal for setup and startup, and provision the generated cluster token as above.
+
+```sh
+export DST_STORAGE_ROOT="$PWD/.local/my-cave-world"
+npm run setup:game-server -- --caves
+npm run start:game-server
+```
+
+Wait for both shards to connect, then join the surface on port 10999.
+Use a craft task for a pickaxe and a reserve torch. A scout task with
+`{"type":"scout","prefab":"cave_entrance"}` finds a plugged sinkhole.
+Equip the pickaxe and call `dst_work` with its observed target and `MINE`.
+The work receipt identifies the open mouth and fresh drops. Use `dst_harvest`
+on the loose items and verify the inventory gains before descending.
+
+`dst_cave_travel` takes the current target ID of an open sinkhole or cave
+stairs. On arrival, `dst_map` records the two witnessed endpoints. After
+returning to the surface, `dst_map {"shard":"caves"}` reads the retained cave
+map. Use the game-server terminal's `{"op":"shutdown"}` to save both shards.
+
 ## Connect an MCP client
 
 Use Streamable HTTP at:
@@ -263,6 +286,6 @@ CI exercises script fixtures on Windows and macOS. Those checks do not launch St
 
 ## Scope and movement issue
 
-Scope: one local Steam account/client, Wilson, a surface world, automatic startup, continuous survival, autumn equipment progression, and bounded combat against supported mobs. Other characters, independent multi-client play, caves, animation cancelling, and guaranteed unattended survival remain outside the implementation. The original Mac/Windows artifacts validate the earlier movement and collection milestone; survival and combat behavior have separate live evidence.
+Wilson supports surface survival, autumn crafting and combat, and paired cave entrance and exit travel through one local Steam client. The original Mac and Windows artifacts cover movement and collection. Survival, combat, and shard travel have separate verification records.
 
 The operator observed walking interrupted by small position jumps on the Mac. The same happened in manual play; enabling lag compensation removed the visible symptom. The preference remains **OFF**. Windows MCP walking was reported smooth with that setting off, using the same Lua implementation. Client/server prediction, frame timing, Rosetta, and other active mods have not been isolated as the Mac cause. A controlled same-route manual/MCP comparison remains outstanding. See [docs/HANDOFF.md](docs/HANDOFF.md).

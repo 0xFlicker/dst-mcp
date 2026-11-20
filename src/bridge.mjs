@@ -1,9 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { SurvivalTasks } from './tasks.mjs';
 import { PlaySessions } from './play.mjs';
+import { observedCaveEndpoint, rememberCaveLink, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
-const gameplay = new Set(['move_to', 'harvest', 'work', 'craft', 'precraft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite']);
+const gameplay = new Set(['move_to', 'harvest', 'work', 'craft', 'precraft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel']);
+const cavePorts = { surface: 10999, caves: 11000 }; // Owned Master and Caves server templates.
+const otherShard = shard => shard === 'surface' ? 'caves' : 'surface';
+const matchesShard = (connection, shard) => connection.host === '127.0.0.1' && connection.port === cavePorts[shard];
+const bootstrapping = observation => observation.migrating === true || !observation.screen
+  || ['ConnectingToGamePopup', 'LoadingScreen'].includes(observation.screen);
 
 export class GameBridge {
   constructor({ clock = Date.now, trace = () => {}, runtimeBuild = null, navigationStore = new Map() } = {}) {
@@ -13,6 +19,7 @@ export class GameBridge {
     this.navigationStore = navigationStore;
     this.id = randomUUID();
     this.session = null;
+    this.joinedEndpoint = null;
     this.retired = new Set();
     this.sequence = -1;
     this.lastSeen = 0;
@@ -28,7 +35,7 @@ export class GameBridge {
   }
 
   ownerId() {
-    if (this.pendingStop || this.active?.verb === 'stop') return null;
+    if (this.pendingStop || this.active?.verb === 'stop' || this.active?.status === 'traveling') return null;
     return (this.play.active?.phase === 'playing' ? this.play.active.id : null) ?? this.tasks.active?.playId ?? this.tasks.active?.id ?? this.active?.owner_id ?? null;
   }
 
@@ -73,6 +80,12 @@ export class GameBridge {
   }
 
   expire() {
+    // The crossing deadline is wall time, including native loading screens.
+    if (this.active?.verb === 'cave_travel' && this.clock() > this.active.deadline) {
+      const job = this.active;
+      if (job.session === this.session && this.lifecycle === 'in_game') this.queueStop(job.owner_id);
+      this.finish(job, 'failed', undefined, 'Cave travel timed out without a verified arrival.');
+    }
     // During a transport gap the client may have entered defense since the last
     // packet. Do not queue a stop based on an obsolete view of that encounter.
     if (this.detached()) return;
@@ -169,6 +182,21 @@ export class GameBridge {
     if (this.tasks.active && verb !== 'stop' && this.tasks.active.id !== taskId) throw new Error('A survival task is active. Use dst_stop before taking manual control.');
     if (this.pendingStop && verb !== 'stop') throw new Error('Waiting for the game to acknowledge a stop.');
     if (this.active && verb !== 'stop') throw new Error(`Action ${this.active.id} is still ${this.active.status}. Wait or stop it first.`);
+    let departure, expectedArrival;
+    if (verb === 'cave_travel') {
+      const { world, player } = this.observation;
+      departure = observedCaveEndpoint(this.observation, args.target_id);
+      if (!args.target_id || !departure || !world.server_name || player.prefab !== 'wilson' || !(player.health?.current > 0)
+        || player.controls_enabled !== true || this.observation.observation_failed)
+        throw new Error('Cave travel requires a living Wilson, a known server, and a currently observed open sinkhole or staircase on this shard.');
+      if ([this.observation.connection, this.joinedEndpoint].some(endpoint => endpoint && !matchesShard(endpoint, world.shard)))
+        throw new Error('Cave travel requires the owned local Master and Caves endpoints.');
+      const known = this.tasks.navigation.cave_links?.find(link => {
+        const e = link[world.shard];
+        return e.world_key === departure.world_key && Math.hypot(e.x - departure.x, e.z - departure.z) < 0.5;
+      });
+      expectedArrival = known?.[otherShard(world.shard)];
+    }
     if (verb === 'stop') {
       this.play.cancel();
       this.tasks.cancel();
@@ -180,8 +208,9 @@ export class GameBridge {
     const job = {
       id, verb, args, status: 'queued',
       owner_id: gameplay.has(verb) ? playId ?? this.tasks.active?.playId ?? taskId ?? id : null,
-      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : 45000),
+      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : verb === 'cave_travel' ? 90000 : 45000),
       session: this.session,
+      ...(departure ? { departure, expectedArrival, serverName: this.observation.world.server_name } : {}),
     };
     this.actions.set(job.id, job);
     this.active = job;
@@ -217,7 +246,7 @@ export class GameBridge {
     // already ended and resumed the work before this returning packet. Native
     // work deadlines still enforce the actual action budget.
     const job = this.active;
-    if (job && job.owner_id && local?.owner_id === job.owner_id
+    if (job && job.verb !== 'cave_travel' && job.owner_id && local?.owner_id === job.owner_id
       && (local.paused || previousControl?.paused
         || job.verb !== 'attack' && (this.localEncounter() || previousControl?.encounter?.active
           || this.clock() - previousSeen >= 5000))) {
@@ -232,6 +261,59 @@ export class GameBridge {
     }
   }
 
+  verifyCaveArrival() {
+    const job = this.active;
+    if (job?.status !== 'traveling') return;
+    const { player, world, connection } = this.observation;
+    if (['ghost', 'character_select', 'disconnected'].includes(this.lifecycle) || this.observation.observation_failed
+      || this.lifecycle === 'frontend' && !bootstrapping(this.observation)) {
+      this.finish(job, 'failed', undefined, 'Cave travel lost the living survivor before arrival.');
+      return;
+    }
+    if (job.session !== this.session) {
+      if (connection) {
+        if (!matchesShard(connection, otherShard(job.departure.shard))) {
+          this.finish(job, 'failed', undefined, 'Cave travel connected to an unexpected shard endpoint.');
+          return;
+        }
+        job.destinationPeer ??= { host: connection.host, port: connection.port };
+        if (!job.runtimeSeen && ['frontend', 'loading'].includes(this.lifecycle)) job.bootstrapSession ??= this.session;
+      }
+      if (this.lifecycle === 'in_game') job.runtimeSeen = true;
+    }
+    if (this.lifecycle !== 'in_game' || player?.controls_enabled !== true) return;
+    const key = worldNavigationKey(world);
+    if (job.session === this.session && key === job.departure.world_key && player.health?.current > 0) return; // departure animation
+    if (!key || world.shard === job.departure.shard || world.server_name !== job.serverName
+      || connection && !matchesShard(connection, world.shard)
+      || job.expectedArrival && job.expectedArrival.world_key !== key
+      || player.prefab !== 'wilson' || !(player.health?.current > 0)) {
+      this.finish(job, 'failed', undefined, 'Cave travel arrived in an unexpected world, shard, or survivor.');
+      return;
+    }
+    if (!Number.isFinite(player.x) || !Number.isFinite(player.z)) return;
+    job.landing ??= { x: player.x, z: player.z };
+    const to = observedCaveEndpoint(this.observation);
+    if (!to) return; // Nearby entities may replicate after the player. Stay idle until witnessed or timed out.
+    if (Math.hypot(job.landing.x - to.x, job.landing.z - to.z) > 12) {
+      this.finish(job, 'failed', undefined, 'The observed cave passage is too far from the arrival position.');
+      return;
+    }
+    const from = job.departure;
+    if (job.expectedArrival && Math.hypot(to.x - job.expectedArrival.x, to.z - job.expectedArrival.z) > 0.5) {
+      this.finish(job, 'failed', undefined, 'Cave travel reached a different passage than the recorded partner.');
+      return;
+    }
+    const link = { [from.shard]: from, [to.shard]: to };
+    const origin = this.navigationStore.get(from.world_key);
+    if (!origin || this.tasks.navigationKey !== to.world_key)
+      throw new Error('Cave arrival requires both witnessed shard maps.');
+    this.navigationStore.set(from.world_key, snapshotNavigation(rememberCaveLink(origin, link)));
+    this.tasks.navigation = rememberCaveLink(this.tasks.navigation, link);
+    this.navigationStore.set(to.world_key, snapshotNavigation(this.tasks.navigation));
+    this.finish(job, 'succeeded', { from, to, cave_link: link, ...(job.destinationPeer ? { connection: job.destinationPeer } : {}) });
+  }
+
   exchange(data) {
     // Reject stale sessions/sequences before touching ownership, deadlines or
     // cancellation. Fresh local encounter state must precede expiry decisions.
@@ -241,11 +323,18 @@ export class GameBridge {
       this.play.sessionChanged(data.session, data.lifecycle);
       if (this.session) this.retired.add(this.session);
       const job = this.active;
-      if (job && job.verb !== 'join') this.finish(job, 'failed', undefined, 'Game session changed; observe before issuing another action.');
+      // DST can load the connecting popup and the destination simulation in
+      // separate Lua instances. Only the observed, matching peer in the popup
+      // may hand off to that runtime. Neither instance receives the old command.
+      const crossing = job?.status === 'traveling'
+        && (job.session === this.session || job.bootstrapSession === this.session && !job.runtimeSeen)
+        && (['loading', 'in_game'].includes(data.lifecycle) || data.lifecycle === 'frontend' && bootstrapping(data.observation));
+      if (job && job.verb !== 'join' && !crossing) this.finish(job, 'failed', undefined, 'Game session changed; observe before issuing another action.');
       if (this.tasks.active) this.tasks.finish(this.tasks.active, 'failed', 'Game session changed; task cannot resume in another world.');
       this.pendingStop = null;
       this.disengage = null;
       this.session = data.session;
+      this.joinedEndpoint = null;
       this.sequence = -1;
       previousSeen = this.clock();
       previousControl = null;
@@ -262,9 +351,16 @@ export class GameBridge {
       if (!job || terminal.has(job.status)) continue;
       if (job.verb === 'join' && result.status === 'succeeded' && result.result?.connection_started) {
         job.status = 'connecting';
+      } else if (job.verb === 'cave_travel') {
+        if (job.session !== data.session) continue;
+        if (result.status !== 'succeeded') this.finish(job, result.status, result.result, result.error);
+        else if (result.result?.travel_started === true && result.result.target_id === job.args.target_id
+          && result.result.from_shard === job.departure.shard && result.result.to_shard === otherShard(job.departure.shard)
+          && ['running', 'traveling'].includes(job.status)) job.status = 'traveling';
+        else this.finish(job, 'failed', undefined, 'Native client did not confirm starting cave travel.');
       } else this.finish(job, result.status, result.result, result.error);
     }
-    if (this.active && gameplay.has(this.active.verb)
+    if (this.active && this.active.status !== 'traveling' && gameplay.has(this.active.verb)
       && (this.lifecycle !== 'in_game' || this.observation.observation_failed || this.observation.player?.health?.current === 0)) {
       this.finish(this.active, 'failed', undefined, 'Player lifecycle or observation changed; native control disarmed.');
     }
@@ -272,6 +368,8 @@ export class GameBridge {
       || (this.lifecycle === 'in_game' && !this.observation.observation_failed
         && this.observation.player?.controls_enabled === true);
     if (this.active?.verb === 'join' && this.active.status === 'connecting' && joinReady) {
+      const args = this.active.args;
+      this.joinedEndpoint = { host: args.host === 'localhost' ? '127.0.0.1' : args.host, port: args.port };
       this.finish(this.active, 'succeeded', { lifecycle: this.lifecycle });
     }
     this.expire();
@@ -284,6 +382,7 @@ export class GameBridge {
     }
     this.tasks.captureObservation();
     try {
+      this.verifyCaveArrival();
       if (!this.foreignOwner() && !this.localSuspended()) { this.tasks.update(); this.play.update(); }
       else if (this.lifecycle !== 'in_game' || this.observation.observation_failed || this.observation.player?.health?.current === 0) {
         this.tasks.update(); this.play.update();

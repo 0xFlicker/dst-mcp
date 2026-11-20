@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.8.0"
+local adapter_version = "0.9.1"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local combat = nil
@@ -68,6 +68,7 @@ local tree_products = {
 }
 local rock_products = {
     rock1 = {"rocks", "flint", "nitre"}, rock2 = {"rocks", "flint", "goldnugget"},
+    cave_entrance = {"rocks", "flint"},
     rock_flintless = {"rocks"}, rock_flintless_med = {"rocks"}, rock_flintless_low = {"rocks"},
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire",
@@ -84,8 +85,9 @@ local hammer_products = {pighead = {"pigskin", "twigs"}, pighouse = {"pigskin", 
 local structure_names = {researchlab = true, researchlab2 = true, campfire = true, firepit = true, spiderden = true,
     pighouse = true, pighead = true, pigking = true, resurrectionstone = true, tallbirdnest = true,
     livingtree = true, livingtree_halloween = true}
+local cave_destinations = {cave_entrance_open = "caves", cave_exit = "surface"}
 local site_landmarks = {multiplayer_portal = true, multiplayer_portal_moonrock = true, wormhole = true,
-    cave_entrance = true, cave_entrance_open = true, rock_moon = true, rock_moon_shell = true}
+    cave_entrance = true, cave_entrance_open = true, cave_exit = true, rock_moon = true, rock_moon_shell = true}
 -- Public species definitions are available to the client; never read a
 -- creature/item's authoritative edible, health, fuel, or AI components.
 local function food_values(prefab)
@@ -136,6 +138,25 @@ local function screen()
     return G.TheFrontEnd and G.TheFrontEnd:GetActiveScreen() or nil
 end
 
+-- DST's shard transition resets Lua, then starts a new client using these
+-- settings. Never serialize the settings table: it also contains credentials.
+local function migration_connection()
+    local settings = G.Settings
+    if not settings or not G.RESET_ACTION or settings.reset_action ~= G.RESET_ACTION.JOIN_SERVER then return nil end
+    local host = settings.serverIp
+    if type(host) ~= "string" or host == "" then return nil end
+    host = host:lower()
+    if host ~= "127.0.0.1" and host ~= "localhost" and host ~= "::1" and host ~= "[::1]"
+        and host ~= "::ffff:127.0.0.1" then return {loopback = false} end
+    local port = tonumber(settings.serverPort)
+    if port and port >= 1 and port <= 65535 and port == math.floor(port) then return {host = "127.0.0.1", port = port} end
+end
+
+local function migrating()
+    return not disconnected and not G.TheWorld and not G.ThePlayer and G.TheFrontEnd ~= nil
+        and G.IsMigrating ~= nil and G.IsMigrating()
+end
+
 local function lifecycle()
     if disconnected then return "disconnected" end
     if G.ThePlayer and G.ThePlayer:IsValid() then
@@ -143,7 +164,8 @@ local function lifecycle()
     end
     local current = screen()
     if current and current.name == "LobbyScreen" and current.cb then return "character_select" end
-    if G.TheWorld then return "loading" end
+    if G.TheWorld or not current or current.name == "LoadingScreen" or current.name == "ConnectingToGamePopup"
+        or migrating() then return "loading" end
     return "frontend"
 end
 
@@ -305,6 +327,12 @@ local function action_for(target, wanted)
         if not target.replica or not target.replica.combat or not combat or not combat:CanTarget(target) then return nil end
         for _, action in ipairs(picker:SortActionList({G.ACTIONS.ATTACK}, target, nil)) do
             if action.action == G.ACTIONS.ATTACK then return action end
+        end
+        return nil
+    end
+    if wanted == "MIGRATE" then
+        for _, action in ipairs(picker:GetSceneActions(target)) do
+            if action.action == G.ACTIONS.MIGRATE then return action end
         end
         return nil
     end
@@ -484,6 +512,8 @@ local function world_state()
     local result = {day = world.cycles + 1, phase = world.phase, season = world.season, time = world.time}
     local world_id = G.TheNet and G.TheNet.GetSessionIdentifier and G.TheNet:GetSessionIdentifier()
     if type(world_id) == "string" and world_id ~= "" then result.id = world_id end
+    local server_name = G.TheNet and G.TheNet.GetServerName and G.TheNet:GetServerName()
+    if type(server_name) == "string" and server_name ~= "" then result.server_name = server_name end
     result.shard = G.TheWorld.HasTag and G.TheWorld:HasTag("cave") and "caves" or "surface"
     local net = G.TheWorld.net
     local clock = net and net.components and net.components.clock
@@ -719,6 +749,8 @@ local function observe()
     local state = {
         screen = current and current.name or nil,
         lifecycle = lifecycle(),
+        migrating = migrating(),
+        connection = migration_connection(),
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
@@ -810,6 +842,11 @@ local function observe()
             end
             if entity.prefab == "burntground" then scorch_marks[#scorch_marks + 1] = record end
             if structure_names[entity.prefab] or site_landmarks[entity.prefab] then
+                if cave_destinations[entity.prefab] then
+                    record.travel_available = action_for(entity, "MIGRATE") ~= nil
+                    record.map_visible = player.CanSeePointOnMiniMap ~= nil and player.player_classified ~= nil
+                        and player:CanSeePointOnMiniMap(tx, 0, tz)
+                end
                 if entity.prefab == "researchlab" or entity.prefab == "researchlab2" then
                     record.approach = station_approach(player, tx, tz)
                     if packable_station(entity) then record.packable = true end
@@ -1079,9 +1116,13 @@ local function recover_combat_torch(encounter, px, pz)
     return true
 end
 
+local function needs_work_light(world)
+    return world and (world.shard == "caves" or world.phase == "night")
+end
+
 local function prepare_emergency_light()
     local world = world_state()
-    if lifecycle() == "in_game" and world and world.phase == "night" then
+    if lifecycle() == "in_game" and needs_work_light(world) then
         emergency_light = {deadline = now() + 4}
     end
 end
@@ -1090,7 +1131,7 @@ local function restore_emergency_light()
     if not emergency_light then return end
     if lifecycle() ~= "in_game" then emergency_light = nil; return end
     local world = world_state()
-    if not world or world.phase ~= "night" then emergency_light = nil; return end
+    if not needs_work_light(world) then emergency_light = nil; return end
     local data = inventory()
     local hands = data.equipped[G.EQUIPSLOTS.HANDS]
     if hands and hands.prefab == "torch" and (hands.percent or 0) > 0 then emergency_light = nil; return end
@@ -1147,6 +1188,19 @@ local function finish_depleted_work(job, after_defense)
         return false
     end
     local result = {target_id = tostring(job.target_id), action = job.kind, depleted = true, drops = drops, collected = false}
+    if job.prefab == "cave_entrance" then
+        if valid or not products_seen.rocks or not products_seen.flint then return false end
+        for _, entity in ipairs(G.TheSim:FindEntities(job.x, 0, job.z, 1)) do
+            if entity.prefab == "cave_entrance_open" and visible(entity) then
+                local x, _, z = entity.Transform:GetWorldPosition()
+                if (x - job.x)^2 + (z - job.z)^2 < 1 then
+                    result.opened_target_id = tostring(entity.GUID)
+                    break
+                end
+            end
+        end
+        if not result.opened_target_id then return false end
+    end
     if mushroom_caps[job.prefab] or job.products[1] == "livinglog" then
         if #drops == 0 then return false end
         if job.kind == "DIG" then
@@ -1178,7 +1232,7 @@ local function repeat_safety(job)
     local world = world_state()
     local x, _, z = player.Transform:GetWorldPosition()
     if job.verb == "work" or job.verb == "attack" then
-        if world and world.phase == "night" then
+        if needs_work_light(world) then
             local tx, tz = job.x, job.z
             local target = job.verb == "attack" and G.Ents[job.target_id]
             if target and target:IsValid() then tx, _, tz = target.Transform:GetWorldPosition() end
@@ -1227,7 +1281,7 @@ local function hunt_butterfly(job, target, attack)
             if not player:CanSeePointOnMiniMap(sx, 0, sz) or not map:IsPassableAtPoint(sx, 0, sz) then return false end
         end
         local world = world_state()
-        if world and world.phase == "night" and not lit_segment(px, pz, tx, tz) then return false end
+        if needs_work_light(world) and not lit_segment(px, pz, tx, tz) then return false end
         return true
     end
     if not walkable(wx, wz) then
@@ -1245,6 +1299,7 @@ end
 
 local function combat_world_phase()
     local state = G.TheWorld and G.TheWorld.state
+    if G.TheWorld and G.TheWorld.HasTag and G.TheWorld:HasTag("cave") then return "night" end
     return state and state.phase
 end
 
@@ -1675,7 +1730,7 @@ local function update_action()
         if gained then
             local world = job.recover_light and world_state()
             local hands = data.equipped[G.EQUIPSLOTS.HANDS]
-            if world and world.phase == "night" and not (hands and hands.prefab == "torch" and (hands.percent or 0) > 0) then
+            if needs_work_light(world) and not (hands and hands.prefab == "torch" and (hands.percent or 0) > 0) then
                 -- Picking up the only work light also extinguishes it. Verify
                 -- the native hand equip before releasing this command.
                 if not job.equipping and not G.ThePlayer.components.playercontroller:IsBusy() and not inventory_busy(G.ThePlayer) then
@@ -1805,7 +1860,7 @@ local function update_action()
             if count > job.before then
                 local world = world_state()
                 local hands = data.equipped[G.EQUIPSLOTS.HANDS]
-                if job.product == "torch" and world and world.phase ~= "night" and hands and hands.prefab == "torch" then
+                if job.product == "torch" and world and not needs_work_light(world) and hands and hands.prefab == "torch" then
                     -- Vanilla crafting autoequips into an empty hand slot.
                     -- Stow that torch through the ordinary inventory action
                     -- before completing daylight/dusk reserve preparation.
@@ -1826,7 +1881,7 @@ local function update_action()
                         job.stow_attempts = (job.stow_attempts or 0) + 1
                     end
                 else
-                    local held_for_night = world and world.phase == "night" and hands and hands.item_id == job.stow_id
+                    local held_for_night = needs_work_light(world) and hands and hands.item_id == job.stow_id
                     local retained = job.stow_id == nil or held_for_night
                     for _, item in ipairs(data.items) do
                         if item.item_id == job.stow_id and (item.location == "inventory" or item.location == "backpack") then retained = true; break end
@@ -1936,6 +1991,23 @@ local function execute(command)
         local action = G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(args.x, 0, args.z))
         perform(action, nil, args.x, args.z)
         active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z, deadline = now() + 30}
+    elseif command.verb == "cave_travel" then
+        local player = require_player()
+        local target = G.Ents[tonumber(args.target_id)]
+        local world = world_state()
+        local destination = target and cave_destinations[target.prefab]
+        if not destination or not visible(target) or not world or destination == world.shard then
+            error("Cave travel requires a visible open entrance or cave stairs on the current shard")
+        end
+        local action = action_for(target, "MIGRATE")
+        if not action then error("The native migration action is unavailable at this cave passage") end
+        local x, _, z = target.Transform:GetWorldPosition()
+        require_resource_approach(player, x, z, target)
+        perform(action, target, x, z)
+        finish(command.id, "succeeded", {travel_started = true, target_id = tostring(target.GUID),
+            from_shard = world.shard, to_shard = destination})
+        last_error = nil
+        return true
     elseif command.verb == "harvest" then
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]
@@ -2016,7 +2088,7 @@ local function execute(command)
         local available = recipes(args.recipe, precraft)[args.recipe]
         if not builder or not available or not available.supported then error("Unsupported survival recipe") end
         local world = world_state()
-        if args.recipe ~= "torch" and args.recipe ~= "campfire" and world and world.phase == "night" then
+        if args.recipe ~= "torch" and args.recipe ~= "campfire" and needs_work_light(world) then
             local px, _, pz = player.Transform:GetWorldPosition()
             if not stationary_light_at(px, pz) then error("Night crafting requires observed stationary light") end
         end
@@ -2095,7 +2167,7 @@ local function execute(command)
             job.tool_id = tool and tool.GUID
             local world = world_state()
             local px, _, pz = player.Transform:GetWorldPosition()
-            if world and world.phase == "night" then
+            if needs_work_light(world) then
                 if not lit_segment(px, pz, x, z) then
                     error("Night work requires stationary light covering both survivor and work target")
                 end
@@ -2191,6 +2263,9 @@ local function exchange()
                     if active and active.id ~= response.command.id then finish(active.id, "failed", nil, tostring(message)) end
                 end
                 finish(response.command.id or "invalid", "failed", nil, tostring(message))
+            elseif message == true then
+                -- Deliver the provisional MIGRATE receipt before the native shard reset.
+                exchange()
             end
         end
     end

@@ -4,6 +4,31 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## First cave round trip, November 19, 2026
+
+Wilson mined a natural sinkhole with a pickaxe on day-one dusk. He collected
+two rocks and three flint. All five pickups increased inventory, and the site
+was clear before he went down. The cave stairs at (470.31, 309.50) appeared on
+his revealed map. The surface mouth was at (39.68, 147.50). The Mac client
+had Lag Compensation OFF. [Live run and pickup receipts](../validation.cave-round-trip.mac.json)
+
+Two issues surfaced during the run. Four loose drops landed behind the mouth's
+collision radius. After a save and resume Wilson rejoined about 132 units from
+the mouth. He retraced observed ground, then took short steps around the rim
+to reach the drops. The first descent landed successfully, but the bridge lost
+track of it when the connecting popup and destination simulation each started
+a fresh Lua instance. The bridge now follows that sequence once it sees the
+destination's loopback port. It verifies Wilson and the revealed endpoint
+before reporting arrival.
+
+On the corrected bridge, Wilson climbed back, then completed another descent
+and ascent through the same opening. He finished 1.5 units from the original
+mouth on day two at 150 health, carrying both rocks, all three flint and a
+stowed torch. Both shard maps retain the same paired endpoints after shutdown.
+The owned world is `.local/mac-caves-roundtrip-01`. Both shards saved snapshot
+7 and exited cleanly. The client and bridge are stopped. All 441 tests passed,
+including the installed-game Lua tests, with zero skips.
+
 ## Generalized crafting trips, November 19, 2026
 
 Wilson prototyped the opulent pickaxe and luxury axe on the **same alchemy

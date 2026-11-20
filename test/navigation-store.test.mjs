@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NavigationStore } from '../src/navigation-store.mjs';
 import { GameBridge } from '../src/bridge.mjs';
-import { createNavigation, observeNavigation, snapshotNavigation, worldNavigationKey } from '../src/navigation.mjs';
+import { createNavigation, observeNavigation, rememberCaveLink, snapshotNavigation, worldNavigationKey } from '../src/navigation.mjs';
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'dst-navigation-store-'));
@@ -75,6 +75,22 @@ test('map memory reloads by native save and shard without retaining action autho
   assert.equal(reloaded.get(key('second')).nodes[0].x, 80);
   assert.equal(reloaded.get(key('unknown')), undefined);
   assert.equal(reloaded.get(key('first')).resources[0].prefab, 'goldnugget');
+  await reloaded.close();
+});
+
+test('recorded sinkhole and stairs reload in both maps without native entity IDs', async t => {
+  const { path } = await fixture(t);
+  const store = await NavigationStore.open(path);
+  const link = {
+    surface: { world_key: key('a'), shard: 'surface', prefab: 'cave_entrance_open', x: 33, z: -19 },
+    caves: { world_key: key('b', 'caves'), shard: 'caves', prefab: 'cave_exit', x: -218, z: 507 },
+  };
+  const witnessed = { ...link, caves: { ...link.caves, target_id: '9654321' } };
+  for (const endpoint of Object.values(link)) store.set(endpoint.world_key, rememberCaveLink(navigation(), witnessed));
+  await store.close();
+  assert.equal((await readFile(path, 'utf8')).includes('9654321'), false);
+  const reloaded = await NavigationStore.open(path);
+  for (const endpoint of Object.values(link)) assert.deepEqual(reloaded.get(endpoint.world_key).cave_links, [link]);
   await reloaded.close();
 });
 

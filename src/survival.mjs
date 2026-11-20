@@ -3,6 +3,7 @@ import { recipeBatch } from './recipe-batch.mjs';
 import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } from './station-route.mjs';
 import { choosePrototyper, fitsPrototypeTrip, fundedStationTrip, packForDeparture, planStationTrip, prototypers } from './station-policy.mjs';
 import { surveyBaseSites } from './base-site.mjs';
+import { chooseDropApproach } from './drop-route.mjs';
 import { searchSector, currentFrontier, guardSiteOnApproach, guardSiteAt, isIdleResidentPig, mobileHazardOnApproach } from './navigation.mjs';
 
 // Goal planning runs beside the MCP server. Every action still goes through the
@@ -41,7 +42,9 @@ const hasTorch = observation => fueledTorches(observation).length > 0;
 const remainingTorch = observation => fueledTorches(observation).sort((a, b) => torchRemaining(a) - torchRemaining(b))[0];
 const healthyTorch = observation => fueledTorches(observation).some(item => torchRemaining(item) > 0.2);
 const heldTorch = observation => equipped(observation).find(item => item.prefab === 'torch' && torchRemaining(item) > 0);
-const isNight = observation => observation.world?.phase === 'night';
+// The surface clock advances underground too. It cannot certify a lit cave route.
+const needsLight = observation => observation.world?.shard === 'caves' || observation.world?.phase === 'night';
+const surfaceDaylight = observation => observation.world?.shard !== 'caves' && ['day', 'dusk'].includes(observation.world?.phase);
 const hungry = (observation, threshold) => Number.isFinite(observation.player?.hunger?.current)
   ? observation.player.hunger.current <= threshold
   : Number.isFinite(observation.player?.hunger?.percent) && observation.player.hunger.percent <= threshold / 150;
@@ -158,7 +161,7 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
       const tool = target.required_tool ?? toolForAction[target.action];
       if (!items(observation).some(item => (item.prefab === tool || item.prefab === upgradedTool[tool])
         && item.item_id && item.percent !== 0)) continue;
-      if (isNight(observation) && !workspaceLit(observation, target)) continue;
+      if (needsLight(observation) && !workspaceLit(observation, target)) continue;
     } else if (!pickupActions.has(target.action)) continue;
     const gap = distance(player, target);
     if (gap > (product === 'meat' ? 12 : opportunisticRadius)) continue;
@@ -166,7 +169,7 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
     // at our feet or along the leg so dense patches cannot pull us sideways.
     if (!tree && target.action !== 'PICKUP' && gap > 4
       && (!validPoint(destination) || gap + distance(target, destination) - distance(player, destination) > 2)) continue;
-    if ((!isNight(observation) || portable || workspaceLit(observation, target))
+    if ((!needsLight(observation) || portable || workspaceLit(observation, target))
       && !threatOnApproach(observation, target) && !guardSiteOnApproach(navigation, player, target)
       && !mobileHazardOnApproach(navigation, player, target)) candidates.push({ ...target, product });
   }
@@ -261,11 +264,11 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
     return { reason: 'A witnessed pigguard area obstructs this route; choose a route around it.', kind: 'route' };
   }
   const torch = heldTorch(observation);
-  if (torch && ['day', 'dusk'].includes(observation.world?.phase)) {
+  if (torch && surfaceDaylight(observation)) {
     return { reason: 'Stow the torch during day and dusk to preserve its fuel.', kind: 'stow_light' };
   }
   const stationary = !retreat && workspace && workspaceLit(observation, workspace);
-  if (isNight(observation) && (!torch && !stationary
+  if (needsLight(observation) && (!torch && !stationary
     || workspace && !stationary)) {
     return { reason: 'Pause work to prepare or replace night lighting.', kind: 'light' };
   }
@@ -380,7 +383,7 @@ export function recordSurvivalResult(memory, action, observation) {
     next.prototyper_startup = { target_id: String(action.result.target_id), finished_at: action.finished_at };
   }
   if (action.status === 'succeeded' && action.verb === 'craft' && action.result?.built === true
-    && action.result.product === 'campfire' && action.result.target_id != null && isNight(observation) && !healthyTorch(observation)) {
+    && action.result.product === 'campfire' && action.result.target_id != null && needsLight(observation) && !healthyTorch(observation)) {
     next.emergency_campfire = { target_id: String(action.result.target_id), day: observation.world?.day,
       finished_at: action.finished_at };
   }
@@ -455,7 +458,7 @@ export function planSurvival(observation, goal, memory = {}) {
 function recoverPlacedTorch(observation, goal, memory, plan) {
   if (!observation?.player || observation.player.busy || (plan.status === 'blocked' && !plan.needs_portable_light) || goal?.type === 'retreat'
     || plan.combat_target != null || plan.safety === 'stow_light' || (plan.safety === 'food' && hungry(observation, 35))) return plan;
-  const daylight = ['day', 'dusk'].includes(observation.world?.phase);
+  const daylight = surfaceDaylight(observation);
   const destination = plan.command?.verb === 'move_to' ? plan.command.args
     : plan.command?.verb === 'harvest' ? list(observation.targets).find(target =>
       String(target.target_id) === String(plan.command.args.target_id)) : null;
@@ -481,7 +484,7 @@ function recoverPlacedTorch(observation, goal, memory, plan) {
   const threat = threatOnApproach(observation, target) ?? guardSiteOnApproach(memory.navigation, observation.player, target);
   if (threat) return blocked(`Cannot safely recover the placed torch. ${threatReason(threat)}`, extra);
   if (!canCarry(observation, 'torch')) return blocked('Inventory is full; make room to recover the nearby placed torch.', extra);
-  if (isNight(observation)) {
+  if (needsLight(observation)) {
     const held = heldTorch(observation);
     if (!held) {
       const spare = remainingTorch(observation);
@@ -531,7 +534,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     craftTotals.set(name, Math.max(craftTotals.get(name) ?? 0, pending.count ?? 1));
   }
   const holdingTorch = heldTorch(observation);
-  const atNight = isNight(observation);
+  const atNight = needsLight(observation);
   const opponent = immediateThreat(observation)
     ?? (goal.type === 'hunt' ? actionableThreats(observation).find(target => ['tallbird', 'beefalo'].includes(target.prefab)
       && target.targeting_player === true && target.attackable === true && validPoint(target)) : null);
@@ -599,7 +602,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       ? [...observedTargets, ...actionableThreats(observation)].find(target => String(target.target_id) === args.target_id) : null;
     const threat = routeThreat(destination ?? args, extra.combat_target);
     if (threat) return obstructionPlan(destination ?? args, extra);
-    if (isNight(observation) && destination && !holdingTorch
+    if (needsLight(observation) && destination && !holdingTorch
       && (verb === 'move_to' || !workspaceLit(observation, destination))) {
       const torch = remainingTorch(observation);
       if (torch) return issue('equip', { item_id: String(torch.item_id) }, 'Carry light before leaving the stationary workspace.',
@@ -853,9 +856,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     return unsafeLeg ? obstructionPlan(unsafeLeg, { navigation: unsafeLeg, deficits }) : blockedRoute;
   }
 
-  function scoutWorkLandmark(product, deficits, chain, safety) {
+  function scoutWorkLandmark(product, deficits, chain, safety, matches = site => landmarkProducts[site.prefab]?.includes(product)) {
     const navigation = memory.navigation;
-    const eligible = site => landmarkProducts[site.prefab]?.includes(product) && orderedSource(site, memory.sources) && validPoint(site);
+    const eligible = site => matches(site) && orderedSource(site, memory.sources) && validPoint(site);
     const fresh = list(observation.targets).filter(eligible);
     const same = (a, b) => a.prefab === b.prefab && distance(a, b) < 1;
     const sites = [...structures, ...fresh, ...list(navigation?.resources)]
@@ -900,7 +903,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     if (!best) return null;
     const { route, site } = best;
-    const tool = pigskinLandmarks.has(site.prefab) ? 'hammer' : site.action === 'DIG' ? 'shovel' : 'axe';
+    const tool = site.prefab === 'cave_entrance' ? 'pickaxe'
+      : pigskinLandmarks.has(site.prefab) ? 'hammer' : site.action === 'DIG' ? 'shovel' : 'axe';
     if (chain.includes(`recipe:${tool}`)) return null;
     if (!availableWorkTool(tool)) return build(tool, count(observation, tool) + 1, chain, safety);
     return command('move_to', { x: route.x, z: route.z }, `Reach a safe lookout to check the observed ${site.prefab} for ${product}.`,
@@ -1060,6 +1064,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
       }
       return command('harvest', { target_id: String(source.target_id) }, `Collect ${prefab} (${missing} still needed).`,
         { deficits, ...(atNight && !holdingTorch ? { workspace: { x: source.x, z: source.z } } : {}) });
+    }
+    const blockedDrops = list(observation.targets).filter(t => t.action === 'PICKUP' && t.product === prefab
+      && t.approach?.reason === 'collider' && !failedTargets.has(String(t.target_id)));
+    if (blockedDrops.length) {
+      const step = chooseDropApproach({ ...observation, targets: blockedDrops }, blockedDrops, list(memory.failed_moves));
+      if (step?.verb === 'move_to' && !routeThreat(step.args))
+        return command('move_to', step.args, `Walk around the obstruction to collect the visible ${prefab}.`, { deficits });
     }
     // A twiggy tree in the dark cannot fund the very torch needed to chop it.
     // Torch ingredients can still come from ordinary pickups or lit work.
@@ -1579,7 +1590,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   // Torch fuel burns whenever equipped, including daytime and dusk. Stow it
   // before goal completion or another journey, not only when a tool is needed.
-  if (holdingTorch && ['day', 'dusk'].includes(observation.world?.phase)) {
+  if (holdingTorch && surfaceDaylight(observation)) {
     return { ...command('unequip', { item_id: String(holdingTorch.item_id) },
       'Stow the torch in inventory during day and dusk to preserve its fuel.'), safety: 'stow_light' };
   }
@@ -1637,7 +1648,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   // Light has a shorter failure window than hunger. Finish these actions before
   // any harvesting, work, or travel, including at the end of a successful goal.
-  if (isNight(observation) && (!workspaceLit(observation) || (!hasTorch(observation) && !placedLight)
+  if (needsLight(observation) && (!workspaceLit(observation) || (!hasTorch(observation) && !placedLight)
     || goal.type === 'retreat')) {
     const torch = remainingTorch(observation);
     if (!holdingTorch) {
@@ -1844,8 +1855,20 @@ function planSurvivalStep(observation, goal, memory = {}) {
         'butterfly food', [{ prefab: 'butterflywings', amount: 1 }]);
       return route ?? explore('Look for butterflies or healing food during daylight.', []);
     };
+  } else if (goal.type === 'scout' && goal.prefab === 'cave_entrance') {
+    if (observation.world?.shard === 'caves') return blocked('Plugged sinkholes can be scouted on the surface.');
+    const mine = targets.find(t => t.prefab === 'cave_entrance' && t.action === 'MINE' && t.target_id && validPoint(t));
+    if (mine) return { status: 'succeeded', reason: 'A plugged sinkhole is visible with a native mining action.',
+      target: { target_id: String(mine.target_id), prefab: mine.prefab, x: mine.x, z: mine.z } };
+    goalPlan = () => {
+      if (!availableWorkTool('pickaxe')) return build('pickaxe');
+      const need = [{ prefab: 'cave_entrance', amount: 1 }];
+      const route = scoutWorkLandmark('a mineable plug', need, [], false, site => site.prefab === 'cave_entrance'
+        && !list(observation.structures).some(s => s.prefab === 'cave_entrance_open' && distance(s, site) < 2));
+      return route ?? explore('Look for a plugged sinkhole along revealed ground.', need);
+    };
   } else if (goal.type === 'scout') {
-    if (goal.prefab !== 'spider') return blocked('Scout currently supports ordinary spiders only.');
+    if (goal.prefab !== 'spider') return blocked('Choose an ordinary spider or a plugged sinkhole to scout.');
     const target = [...actionableThreats(observation), ...observedTargets].find(entity => entity.prefab === 'spider'
       && entity.attackable === true && entity.target_id && validPoint(entity)
       && distance(entity, observation.player) >= 8 && distance(entity, observation.player) <= 35);

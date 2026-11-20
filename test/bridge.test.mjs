@@ -4,6 +4,183 @@ import { GameBridge } from '../src/bridge.mjs';
 
 const packet = (session, seq, lifecycle = 'in_game', results = []) => ({ session, seq, lifecycle, observation: {}, results });
 
+const portalPacket = (session, seq, shard, overrides = {}, results = []) => {
+  const surface = shard === 'surface', x = surface ? 80 : -200;
+  return { ...packet(session, seq, 'in_game', results), observation: {
+    lifecycle: 'in_game', world: { id: shard + '-save', day: 1, shard, server_name: 'Cave Trial' },
+    connection: { host: '127.0.0.1', port: surface ? 10999 : 11000 },
+    player: { x, z: 0, prefab: 'wilson', health: { current: 150 }, controls_enabled: true },
+    structures: [{ target_id: surface ? '11' : '22', prefab: surface ? 'cave_entrance_open' : 'cave_exit',
+      travel_available: true, map_visible: true, x: x + 2, z: 0 }],
+    ...overrides,
+  } };
+};
+
+function leaveSurface(b) {
+  b.exchange(portalPacket('a', 1, 'surface'));
+  const job = b.command('cave_travel', { target_id: '11' });
+  assert.equal(b.exchange(portalPacket('a', 2, 'surface')).command.id, job.id);
+  const ack = [{ id: job.id, status: 'succeeded',
+    result: { travel_started: true, target_id: '11', from_shard: 'surface', to_shard: 'caves' } }];
+  const released = b.exchange(portalPacket('a', 3, 'surface', {}, ack));
+  assert.equal(released.command, null);
+  assert.equal(released.control.intent, 'release');
+  assert.equal(b.action(job.id).status, 'traveling');
+  return job;
+}
+
+test('a cave round trip links two witnessed shard maps and never replays a departure', () => {
+  const b = new GameBridge(), down = leaveSurface(b);
+  assert.equal(b.exchange(packet('b', 1, 'loading')).command, null);
+  assert.equal(b.exchange(portalPacket('b', 2, 'caves', { structures: [] })).command, null);
+  assert.equal(b.action(down.id).status, 'traveling', 'Arrival needs the visible stairs.');
+  assert.throws(() => b.exchange(portalPacket('a', 4, 'surface')), /Stale/);
+  const unrevealed = portalPacket('b', 3, 'caves');
+  unrevealed.observation.structures[0].map_visible = false;
+  b.exchange(unrevealed);
+  assert.equal(b.action(down.id).status, 'traveling', 'The stairs must be revealed on the native map.');
+  b.exchange(portalPacket('b', 4, 'caves'));
+  const { cave_link: link } = b.action(down.id).result;
+  assert.deepEqual(link.caves, { shard: 'caves', world_key: '["caves-save","caves"]', prefab: 'cave_exit', x: -198, z: 0 });
+  assert.deepEqual(link.surface, { shard: 'surface', world_key: '["surface-save","surface"]', prefab: 'cave_entrance_open', x: 82, z: 0 });
+  const up = b.command('cave_travel', { target_id: '22' });
+  b.exchange(portalPacket('b', 5, 'caves'));
+  b.exchange(portalPacket('b', 6, 'caves', {}, [{ id: up.id, status: 'succeeded',
+    result: { travel_started: true, target_id: '22', from_shard: 'caves', to_shard: 'surface' } }]));
+  b.exchange(portalPacket('c', 1, 'surface'));
+  assert.deepEqual(b.action(up.id).result, { from: link.caves, to: link.surface, cave_link: link, connection: { host: '127.0.0.1', port: 10999 } });
+  for (const site of Object.values(link)) assert.deepEqual(b.navigationStore.get(site.world_key).cave_links, [link]);
+});
+
+test('migration remains passive through an empty frontend and partially replicated player', () => {
+  const b = new GameBridge(), crossing = leaveSurface(b);
+  const connecting = packet('b', 1, 'frontend');
+  const boot = [connecting, { ...packet('b', 2, 'loading'), observation: { screen: 'ConnectingToGamePopup', migrating: true } },
+    portalPacket('b', 3, 'caves', { world: {}, player: { prefab: 'wilson', health: { current: 0 }, controls_enabled: false } })];
+  for (const frame of boot) {
+    const reply = b.exchange(frame);
+    assert.equal(reply.command, null);
+    assert.equal(reply.control.intent, 'release');
+    assert.equal(b.action(crossing.id).status, 'traveling');
+  }
+  b.exchange(portalPacket('b', 4, 'caves'));
+  assert.equal(b.action(crossing.id).status, 'succeeded');
+});
+
+test('an explicit lobby, disconnect, native error or unexpected destination endpoint ends migration', () => {
+  for (const frame of [
+    { ...packet('b', 1, 'frontend'), observation: { screen: 'MultiplayerMainScreen' } },
+    packet('a', 4, 'disconnected'), { ...packet('b', 1, 'loading'), observation: { observation_failed: true } },
+    { ...packet('b', 1, 'loading'), observation: { connection: { host: '127.0.0.1', port: 10999 } } },
+    portalPacket('b', 1, 'caves', { connection: { loopback: false } }),
+    portalPacket('b', 1, 'caves', { connection: { host: '127.0.0.1', port: 11022 } }),
+  ]) {
+    const b = new GameBridge(), crossing = leaveSurface(b);
+    assert.equal(b.exchange(frame).command, null);
+    assert.equal(b.action(crossing.id).status, 'failed');
+    assert.deepEqual(b.tasks.navigation.cave_links, []);
+  }
+});
+
+test('a typed join or native peer on another port cannot start travel in a same-named server', () => {
+  const b = new GameBridge();
+  b.exchange(packet('menu', 1, 'frontend'));
+  const join = b.command('join', { host: '127.0.0.1', port: 11222 });
+  b.exchange(packet('menu', 2, 'frontend', [{ id: join.id, status: 'succeeded', result: { connection_started: true } }]));
+  b.exchange(portalPacket('a', 1, 'surface', { connection: undefined }));
+  assert.equal(b.action(join.id).status, 'succeeded');
+  assert.throws(() => b.command('cave_travel', { target_id: '11' }), /owned local/);
+  b.exchange(portalPacket('new', 1, 'surface', { connection: { loopback: false } }));
+  assert.throws(() => b.command('cave_travel', { target_id: '11' }), /owned local/);
+});
+
+test('a known staircase cannot silently relink to another surface save or sinkhole', () => {
+  for (const wrong of ['world', 'passage']) {
+    const b = new GameBridge(), down = leaveSurface(b);
+    b.exchange(portalPacket('b', 1, 'caves'));
+    const { cave_link } = b.action(down.id).result;
+    const up = b.command('cave_travel', { target_id: '22' });
+    b.exchange(portalPacket('b', 2, 'caves'));
+    b.exchange(portalPacket('b', 3, 'caves', {}, [{ id: up.id, status: 'succeeded',
+      result: { travel_started: true, target_id: '22', from_shard: 'caves', to_shard: 'surface' } }]));
+    const arrival = portalPacket('c', 1, 'surface');
+    if (wrong === 'world') arrival.observation.world.id = 'unrelated-save';
+    else arrival.observation.structures[0].x += 4;
+    b.exchange(arrival);
+    assert.equal(b.action(up.id).status, 'failed');
+    assert.deepEqual(b.navigationStore.get(cave_link.caves.world_key).cave_links, [cave_link]);
+  }
+});
+
+test('an unopened, unseen or unacknowledged sinkhole cannot authorize migration', () => {
+  const b = new GameBridge();
+  b.exchange(portalPacket('a', 1, 'surface', { structures: [{ target_id: '11', prefab: 'cave_entrance', x: 1, z: 1 }] }));
+  assert.throws(() => b.command('cave_travel', { target_id: '11' }), /currently observed open/);
+  b.exchange(portalPacket('a', 2, 'surface'));
+  assert.throws(() => b.command('cave_travel', { target_id: '123' }), /currently observed open/);
+  const job = b.command('cave_travel', { target_id: '11' });
+  b.exchange(portalPacket('a', 3, 'surface'));
+  const arrival = b.exchange(portalPacket('b', 1, 'caves', {}, [
+    { id: job.id, status: 'succeeded', result: { travel_started: true } },
+  ]));
+  assert.equal(arrival.command, null);
+  assert.equal(b.action(job.id).status, 'failed');
+  assert.deepEqual(b.tasks.navigation.cave_links, []);
+});
+
+test('the Mac connecting popup passes its verified peer to the fresh shard runtime without replaying a command', () => {
+  const b = new GameBridge(), job = leaveSurface(b);
+  const connection = { host: '127.0.0.1', port: 11000 };
+  const bootstrap = { ...packet('popup', 1, 'loading'), observation: { screen: 'ConnectingToGamePopup', migrating: true, connection } };
+  for (const frame of [bootstrap, packet('runtime', 1, 'loading')]) {
+    const response = b.exchange(frame);
+    assert.equal(response.command, null);
+    assert.equal(response.control.intent, 'release');
+    assert.equal(b.action(job.id).status, 'traveling');
+  }
+  const ready = portalPacket('runtime', 2, 'caves', { connection: undefined });
+  assert.equal(b.exchange(ready).command, null);
+  assert.equal(b.action(job.id).status, 'succeeded');
+  assert.deepEqual(b.action(job.id).result.connection, connection);
+  assert.throws(() => b.exchange({ ...bootstrap, seq: 2 }), /Stale client session/);
+  assert.throws(() => b.exchange(portalPacket('a', 4, 'surface')), /Stale client session/);
+});
+
+test('cave travel rejects a different server, survivor, wrong shard, ghost or unverified reset', () => {
+  const bootstrap = { ...packet('b', 1, 'loading'), observation: { screen: 'ConnectingToGamePopup', connection: { host: '127.0.0.1', port: 11000 } } };
+  for (const packets of [
+    [portalPacket('b', 1, 'caves', { world: { id: 'another', shard: 'caves', server_name: 'Other World' } })],
+    [portalPacket('b', 1, 'caves', { player: { x: -200, z: 0, prefab: 'wendy', health: { current: 150 }, controls_enabled: true } })],
+    [portalPacket('b', 1, 'surface')], [packet('b', 1, 'ghost')], [packet('b', 1, 'character_select')],
+    [packet('b', 1, 'loading'), portalPacket('c', 1, 'caves')],
+    [bootstrap, { ...packet('c', 1, 'frontend'), observation: { screen: 'MultiplayerMainScreen' } }],
+    [bootstrap, portalPacket('c', 1, 'caves', { connection: { host: '127.0.0.1', port: 10999 } })],
+    [bootstrap, packet('c', 1, 'loading'), portalPacket('d', 1, 'caves')],
+    [bootstrap, portalPacket('b', 2, 'caves', { structures: [] }), portalPacket('c', 1, 'caves')],
+  ]) {
+    const b = new GameBridge(), job = leaveSurface(b);
+    for (const data of packets) assert.equal(b.exchange(data).command, null);
+    assert.equal(b.action(job.id).status, 'failed');
+    assert.deepEqual(b.tasks.navigation.cave_links, []);
+  }
+});
+
+test('stop, manual takeover and a deadline during loading prevent late cave completion', () => {
+  for (const end of ['stop', 'manual', 'timeout']) {
+    let now = 0;
+    const b = new GameBridge({ clock: () => now }), job = leaveSurface(b);
+    if (end === 'stop') b.command('stop', {});
+    if (end === 'manual') b.exchange(portalPacket('a', 4, 'surface', { local_control: { revoked_owner_id: job.id, revoked_reason: 'Manual takeover' } }));
+    if (end === 'timeout') {
+      now = 91000;
+      assert.equal(b.action(job.id).status, 'failed');
+    }
+    assert.equal(b.exchange(portalPacket('b', 1, 'caves')).command, null);
+    assert.equal(b.action(job.id).status, end === 'timeout' ? 'failed' : 'cancelled');
+    assert.deepEqual(b.tasks.navigation.cave_links, []);
+  }
+});
+
 const mappedPacket = (session, seq, x, world = 'save', local_control) => ({
   ...packet(session, seq), observation: {
     lifecycle: 'in_game', player: { x, z: 0 }, world: { id: world, shard: 'surface', day: 1 },

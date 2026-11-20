@@ -77,9 +77,10 @@ test_x = 0.6
 frame_tick()
 G.ThePlayer = nil
 
+local immediate_request = false
 local function exchange(command)
     clock = clock + 0.25
-    body = nil
+    if not immediate_request then body = nil end
     if update_fn then update_fn() end
     tick()
     assert(body, "Startup or observation error prevented the bridge heartbeat")
@@ -97,8 +98,10 @@ local function exchange(command)
             end
         end
     end
+    local sent = #payloads
     callback(jsonenv.encode_compliant({ack_seq = request.seq, command = command, control = bridge_control,
         viewer_map_enabled = viewer_map_enabled}), true, 200)
+    immediate_request = #payloads > sent
     return request
 end
 
@@ -145,6 +148,31 @@ exchange({id = "unsupported", verb = "unknown", args = {}})
 request = exchange(nil)
 assert(request.results[1].status == "failed")
 assert(request.results[1].error:find("Unsupported command"))
+
+-- Native shard bootstraps have a fresh Lua session and no world. The
+-- connecting popup or an empty screen stack is still a loading transition.
+do
+    local saved = current_screen
+    G.RESET_ACTION = {JOIN_SERVER = 3}
+    G.Settings = {reset_action = 3, serverIp = "::1", serverPort = "12014", serverPassword = "secret-fixture"}
+    G.IsMigrating = function() return not current_screen or current_screen.name == "ConnectingToGamePopup" end
+    current_screen = nil
+    local loading = exchange(nil)
+    assert(loading.lifecycle == "loading" and loading.observation.migrating)
+    current_screen = {name = "ConnectingToGamePopup"}
+    loading = exchange(nil)
+    local endpoint = loading.observation.connection
+    assert(loading.lifecycle == "loading" and loading.observation.migrating)
+    assert(endpoint.host == "127.0.0.1" and endpoint.port == 12014 and not body:find("secret%-fixture"))
+    current_screen = {name = "LoadingScreen"}
+    G.Settings.serverIp = "private.example"
+    loading = exchange(nil)
+    assert(loading.lifecycle == "loading" and loading.observation.connection.loopback == false)
+    assert(not body:find("private%.example") and not loading.observation.connection.port)
+    G.IsMigrating, G.Settings, G.RESET_ACTION, current_screen = nil, nil, nil, saved
+    local lobby = exchange(nil)
+    assert(lobby.lifecycle == "frontend" and not lobby.observation.connection)
+end
 
 G.IsCharacterOwned = function() return true end
 current_screen = {

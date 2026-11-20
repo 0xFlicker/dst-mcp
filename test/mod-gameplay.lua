@@ -30,7 +30,7 @@ local function entity(id, prefab, x, z)
 end
 
 G.ACTIONS = {}
-for index, name in ipairs({"PICK", "PICKUP", "CHOP", "MINE", "DIG", "HAMMER", "ATTACK", "EQUIP", "EAT", "WALKTO", "BUILD", "LOOKAT", "TOSS", "LIGHT", "UNEQUIP"}) do
+for index, name in ipairs({"PICK", "PICKUP", "CHOP", "MINE", "DIG", "HAMMER", "ATTACK", "EQUIP", "EAT", "WALKTO", "BUILD", "LOOKAT", "TOSS", "LIGHT", "UNEQUIP", "MIGRATE"}) do
     G.ACTIONS[name] = {id = name, code = index}
 end
 G.ACTIONS.ATTACK.canforce = true
@@ -1018,7 +1018,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.8.0" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.9.1" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -3108,6 +3108,62 @@ do
     G.TheWorld.Map, G.TheWorld.HasTag = saved_map, saved_has_tag
     player.Transform.GetWorldPosition, player.CanSeePointOnMiniMap = saved_position, saved_revealed
     G.RoadManager, G.GROUND_NAMES, G.INVERTED_WORLD_TILES = saved_roads, saved_names, saved_tiles
+end
+
+-- Both ends of a natural cave passage are native scene actions. The work
+-- receipt binds a newly opened mouth and its drops to the original plug.
+do
+    local saved_nearby, saved_hand, saved_state = nearby, equips.hands, G.TheWorld.state
+    local saved_tags, saved_name = G.TheWorld.HasTag, G.TheNet.GetServerName
+    local cave = false
+    G.TheWorld.HasTag = function(_, tag) return cave and tag == "cave" end
+    G.TheNet.GetServerName = function() return "private-cave-fixture" end
+    G.TheWorld.state = {cycles = 0, phase = "day", season = "autumn", time = 0.1}
+    local plug = entity(8200, "cave_entrance", 3, 0)
+    plug.action, plug.tags.MINE_workable = "MINE", true
+    equips.hands, nearby = entity(8201, "pickaxe"), {plug}
+    packet = exchange({id = "mine-sinkhole", verb = "work", args = {target_id = "8200", action = "MINE"}})
+    assert(packet.observation.targets[1].action == "MINE" and packet.observation.targets[1].required_tool == "pickaxe")
+    assert(dispatched[#dispatched].target == plug)
+    plug.valid = false
+    local rock, flint = entity(8202, "rocks", 3, 0), entity(8203, "flint", 3, 0)
+    rock.action, flint.action, nearby = "PICKUP", "PICKUP", {rock, flint}
+    pending("mine-sinkhole")
+    local mouth = entity(8204, "cave_entrance_open", 3, 0)
+    nearby = {mouth, rock, flint}
+    packet = exchange(nil)
+    local work = result(packet, "mine-sinkhole")
+    assert(work and work.result.opened_target_id == "8204" and #work.result.drops == 2)
+    assert(packet.observation.structures[1].travel_available == false)
+    exchange({id = "disconnected-passage", verb = "cave_travel", args = {target_id = "8204"}})
+    assert(result(exchange(nil), "disconnected-passage").status == "failed")
+    local stairs = entity(8205, "cave_exit", 3, 0)
+    mouth.action, stairs.action = "MIGRATE", "MIGRATE"
+    for _, passage in ipairs({mouth, stairs}) do
+        nearby = {passage}
+        local id = "travel-" .. passage.prefab
+        local target_id = tostring(passage.GUID)
+        local command = {id = id, verb = "cave_travel", args = {target_id = target_id}}
+        packet = exchange(command)
+        assert(packet.observation.world.server_name == "private-cave-fixture")
+        local mark = packet.observation.structures[1]
+        assert(mark.target_id == target_id and mark.travel_available and mark.map_visible and mark.x == 3 and mark.z == 0)
+        assert(dispatched[#dispatched].action == G.ACTIONS.MIGRATE and dispatched[#dispatched].target == passage)
+        local count = #dispatched
+        local receipt = result(exchange(command), id)
+        assert(receipt.status == "succeeded" and receipt.result.travel_started and receipt.result.target_id == target_id)
+        assert(receipt.result.to_shard == (cave and "surface" or "caves") and #dispatched == count)
+        cave = true
+    end
+    -- The surface clock can say afternoon in total cave darkness.
+    equips.hands, nearby = nil, {}
+    exchange({id = "underground-day-torch", verb = "craft", args = {recipe = "torch"}})
+    equips.hands = entity(8206, "torch")
+    local uses = #used
+    local crafted = result(exchange(nil), "underground-day-torch")
+    assert(crafted.status == "succeeded" and not crafted.result.stowed and #used == uses)
+    G.TheWorld.HasTag, G.TheNet.GetServerName, G.TheWorld.state = saved_tags, saved_name, saved_state
+    nearby, equips.hands = saved_nearby, saved_hand
 end
 
 -- Native disconnect can retain a player behind its modal. It must terminate

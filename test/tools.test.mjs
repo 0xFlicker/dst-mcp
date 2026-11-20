@@ -46,7 +46,7 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 24);
+    assert.equal(tools.length, 25);
     assert.ok(tools.some(tool => tool.name === 'dst_viewer_map'));
     assert.equal((await client.callTool({ name: 'dst_viewer_map', arguments: { enabled: 'yes' } })).isError, true);
     for (const enabled of [true, false]) {
@@ -54,7 +54,7 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
       assert.deepEqual(result.structuredContent, { enabled });
       assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.viewer_map_enabled, enabled);
     }
-    for (const name of ['dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
+    for (const name of ['dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
     const bad = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'anything' } });
@@ -83,6 +83,44 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
     assert.equal(recovery.structuredContent.deadline, null);
     await client.callTool({ name: 'dst_stop', arguments: {} });
     assert.equal(bridge.tasks.status(recovery.structuredContent.id).status, 'cancelled');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('MCP cave travel exposes witnessed stairs and both maps only after observed arrival', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'cave-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  const frame = (shard, seq, results = []) => {
+    const surface = shard === 'surface', x = surface ? 20 : -30;
+    return bridge.exchange({ session: shard, seq, results, lifecycle: 'in_game', observation: {
+      lifecycle: 'in_game', player: { prefab: 'wilson', controls_enabled: true, health: { current: 150 }, x, z: 0 },
+      world: { id: shard + '-world', shard, server_name: 'Test', day: 1 },
+      structures: [{ target_id: '123', prefab: surface ? 'cave_entrance_open' : 'cave_exit', travel_available: true, map_visible: true, x, z: 0 }],
+    } });
+  };
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  try {
+    frame('surface', 1);
+    assert.equal((await call('dst_map', { shard: 'caves' })).isError, true);
+    assert.equal((await call('dst_cave_travel', { target_id: 'hint:old' })).isError, true);
+    const { id } = (await call('dst_cave_travel', { target_id: '123' })).structuredContent;
+    assert.equal(frame('surface', 2).command.id, id);
+    frame('surface', 3, [{ id, status: 'succeeded', result: { travel_started: true, target_id: '123', from_shard: 'surface', to_shard: 'caves' } }]);
+    assert.deepEqual((await call('dst_map', {})).structuredContent.cave_links, []);
+    frame('caves', 1);
+    const { action } = (await call('dst_action_status', { id })).structuredContent;
+    assert.equal(action.status, 'succeeded');
+    for (const shard of ['surface', 'caves']) {
+      const map = (await call('dst_map', { shard })).structuredContent;
+      assert.deepEqual(map.cave_links, [action.result.cave_link]);
+      assert.equal(map.world_key, action.result.cave_link[shard].world_key);
+      assert.equal(map.structures[0].prefab, action.result.cave_link[shard].prefab);
+    }
   } finally {
     await client.close();
     await server.close();

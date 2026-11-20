@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { localRoot, resolveGamePaths } from './paths.mjs';
 import { ConsoleMessages, operationLua, validateOperation } from './server-operations.mjs';
+import { CaveCluster } from './server-caves.mjs';
 
 export async function verifyTrialManifest(storageRoot) {
   const root = resolve(storageRoot), info = await lstat(root);
@@ -135,30 +136,42 @@ export async function restoreTrialBaselineAfterExit(storageRoot) {
 }
 
 export class ServerController extends EventEmitter {
-  constructor({ child, output, storageRoot, clusterPath, trialManifest, lease, onLog = () => {} }) {
-    super(); Object.assign(this, { child, output, storageRoot, clusterPath, trialManifest, lease, onLog });
+  constructor({ child, output, storageRoot, clusterPath, trialManifest, lease, shard = 'Master', port = 10999, paired = false, onLog = () => {} }) {
+    super(); Object.assign(this, { child, output, storageRoot, clusterPath, trialManifest, lease, shard, onLog });
+    const logPath = join(clusterPath, shard, 'launcher.log');
+    const peerName = shard === 'Master' ? 'Caves' : 'Master';
+    const peerReady = new RegExp(`World \\d+\\(${peerName}\\) is now connected`);
+    this.peerConnected = !paired;
     this.operations = new Map(); this.pending = new Map(); this.queue = Promise.resolve();
     this.exited = false; this.stopping = false; this.readinessTail = ''; this.networkStarted = false; this.worldLoaded = false;
     this.ready = new Promise((resolveReady, rejectReady) => { this.resolveReady = resolveReady; this.rejectReady = rejectReady; });
     this.ready.catch(() => {}); // Readiness may be awaited after the child emits its first event.
     this.exit = new Promise(resolveExit => { this.resolveExit = resolveExit; });
     this.parser = new ConsoleMessages(packet => this.accept(packet), event => this.emit('trial', event));
-    this.readyTimer = setTimeout(() => this.rejectReady(new Error('Server did not report readiness within 90 seconds. Inspect the private launcher log.')), 90_000);
+    this.readyTimer = setTimeout(() => this.rejectReady(new Error(`${shard} did not report readiness. Inspect its private launcher log.`)), paired ? 240_000 : 90_000);
     this.readyTimer.unref();
     const capture = chunk => {
       output.write(chunk);
-      this.readinessTail = (this.readinessTail + chunk.toString('utf8')).slice(-8192);
-      this.networkStarted ||= /Online Server Started on port: 10999/.test(this.readinessTail);
-      this.worldLoaded ||= /Telling Client our new session identifier:/.test(this.readinessTail);
-      if (!this.announced && this.networkStarted && this.worldLoaded) {
+      const text = this.readinessTail + chunk.toString('utf8');
+      this.readinessTail = text.slice(-1024);
+      this.networkStarted ||= text.includes(`Online Server Started on port: ${port}`);
+      this.worldLoaded ||= text.includes('Telling Client our new session identifier:');
+      this.peerConnected ||= peerReady.test(text);
+      if (paired && this.stopping) {
+        const saveText = (this.shutdownTail ?? '') + chunk.toString('utf8');
+        this.shutdownTail = saveText.slice(-256);
+        const saved = /Serializing world:\s*(session\/[A-Fa-f\d]+\/\d+)(?=\s)/.exec(saveText);
+        if (saved) this.savedSessionFile = saved[1];
+      }
+      if (!this.announced && this.networkStarted && this.worldLoaded && this.peerConnected) {
         this.announced = true; clearTimeout(this.readyTimer);
-        this.onLog(`DST server ready; pid=${child.pid}; address=127.0.0.1:10999; log=${join(clusterPath, 'Master/launcher.log')}`);
+        this.onLog(`DST ${paired ? shard + ' shard' : 'server'} ready; pid=${child.pid}; address=127.0.0.1:${port}; log=${logPath}`);
         this.resolveReady(this); this.emit('ready');
       }
       try { this.parser.push(chunk); } catch (error) { this.abortPending(error); this.emit('control_error', error); }
     };
     child.stdout.on('data', capture); child.stderr.on('data', capture);
-    child.once('spawn', () => onLog(`Starting DST server; pid=${child.pid}; log=${join(clusterPath, 'Master/launcher.log')}`));
+    child.once('spawn', () => onLog(`Starting DST ${shard}; pid=${child.pid}; log=${logPath}`));
     child.once('error', async error => {
       this.rejectReady(error); this.abortPending(error);
       if (!child.pid) {
@@ -170,6 +183,17 @@ export class ServerController extends EventEmitter {
     child.once('exit', async (code, signal) => {
       this.exited = true; clearTimeout(this.readyTimer); clearTimeout(this.forceStopTimer); output.end();
       const result = { code, signal, saved: this.stopping && code === 0 ? true : null };
+      if (paired && result.saved) {
+        try {
+          if (this.forcedStop || !this.savedSessionFile) throw new Error(`${shard} did not serialize a world on graceful shutdown.`);
+          const file = join(clusterPath, shard, 'save', this.savedSessionFile);
+          for (const path of [file, file + '.meta']) {
+            const info = await lstat(path);
+            if (!info.isFile() || !info.size) throw new Error(`${shard} snapshot is missing world data or metadata.`);
+          }
+          result.snapshot = this.savedSessionFile;
+        } catch (error) { result.saved = false; result.error = error.message; }
+      }
       this.rejectReady(new Error(`Server exited before readiness: ${code ?? signal}`));
       this.abortPending(new Error(`Server exited: ${code ?? signal}`));
       onLog(`DST server exited; code=${code ?? 'none'}; signal=${signal ?? 'none'}`);
@@ -243,7 +267,7 @@ export class ServerController extends EventEmitter {
 
   armShutdownTimeout() {
     if (this.forceStopTimer) return;
-    this.forceStopTimer = setTimeout(() => { this.onLog('Graceful shutdown timed out; sending SIGTERM. A clean save is not confirmed.'); this.child.kill('SIGTERM'); }, 15_000);
+    this.forceStopTimer = setTimeout(() => { this.forcedStop = true; this.onLog('Graceful shutdown timed out; sending SIGTERM. A clean save is not confirmed.'); this.child.kill('SIGTERM'); }, 15_000);
     this.forceStopTimer.unref();
   }
 }
@@ -269,10 +293,24 @@ export async function startGameServer({ storageRoot = process.env.DST_STORAGE_RO
   await access(serverExecutable, constants.X_OK).catch(error => { throw new Error(`Cannot execute installed DST server: ${serverExecutable}`, { cause: error }); });
   const token = await stat(join(clusterPath, 'cluster_token.txt')).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
   if (!token?.isFile() || token.size === 0) throw new Error(`A nonempty Klei token is required at ${join(clusterPath, 'cluster_token.txt')}.`);
-  for (const file of ['cluster.ini', 'Master/server.ini']) await access(join(clusterPath, file));
-  await mkdir(join(clusterPath, 'Master'), { recursive: true });
-  const output = createWriteStream(join(clusterPath, 'Master/launcher.log'), { flags: 'a', mode: 0o600 });
-  const child = spawn(serverExecutable, ['-persistent_storage_root', storageRoot, '-conf_dir', 'dst-dev', '-cluster', 'AgentDev', '-shard', 'Master', '-bind_ip', '127.0.0.1', '-port', '10999', '-console', '-monitor_parent_process', String(process.pid)], { cwd: serverCwd, stdio: ['pipe', 'pipe', 'pipe'] });
-  return new ServerController({ child, output, storageRoot, clusterPath, trialManifest, lease, onLog });
+  const config = await readFile(join(clusterPath, 'cluster.ini'), 'utf8');
+  const paired = /^\s*shard_enabled\s*=\s*true\s*$/mi.test(config);
+  if (paired && trial) throw new Error('Combat fixtures require single-shard trial storage.');
+  if (paired) {
+    await ownedDirectories(storageRoot, ['dst-dev', 'AgentDev', 'Caves']);
+    for (const file of ['Caves/server.ini', 'Caves/worldgenoverride.lua']) await access(join(clusterPath, file));
+  }
+  await access(join(clusterPath, 'Master/server.ini'));
+  const launch = (shard, port) => {
+    const output = createWriteStream(join(clusterPath, shard, 'launcher.log'), { flags: 'a', mode: 0o600 });
+    const child = spawn(serverExecutable, ['-persistent_storage_root', storageRoot, '-conf_dir', 'dst-dev', '-cluster', 'AgentDev', '-shard', shard, '-bind_ip', '127.0.0.1', '-port', String(port), '-console', '-monitor_parent_process', String(process.pid)], { cwd: serverCwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    return new ServerController({ child, output, storageRoot, clusterPath, trialManifest, lease: paired ? null : lease, shard, port, paired, onLog });
+  };
+  const master = launch('Master', 10999);
+  if (!paired) return master;
+  let caves;
+  try { caves = launch('Caves', 11000); }
+  catch (error) { await master.shutdown(); throw error; }
+  return new CaveCluster(master, caves, lease, onLog);
   } catch (error) { await lease.release(); throw error; }
 }
