@@ -454,12 +454,16 @@ for (const scenario of ['shadow_trio', 'clockwork_trio']) {
     runLua(`
       local req={id="trial_spawn",op="trial_spawn",run_id="run",round_id="round",scenario="${scenario}",distance=12,bearing=0,prefabs={${prefabs}}}
       json={decode=function() return req end,encode_compliant=function(v) LAST=v;return "{}" end}
-      print=function() end; GetTime=function() return 1 end
+      local clock=1; print=function() end; GetTime=function() return clock end
       _DST_MCP_TRIAL={run_id="run"}
       local original={1,2}; TUNING={SANITYMONSTERS_MAXPOP=original}
+      local hand={prefab="axe"}
+      local inventory={GetEquippedItem=function()return hand end,FindItems=function(_,test)return test(hand) and {hand} or {} end,
+        GiveItem=function(s,item) assert(not s.spare);s.spare=item end,GetItemSlot=function(s,item)return s.spare==item and 1 or nil end}
+      EQUIPSLOTS={HANDS="hands"}
       local sanity={current=200,sets=0,IsInsanityMode=function() return true end,IsInsane=function(s)return s.current<35 or nil end,
         SetPercent=function(s,v) s.sets=s.sets+1; s.current=v*200 end}
-      local p={prefab="wilson",components={sanity=sanity,health={IsDead=function() return false end}},
+      local p={prefab="wilson",components={inventory=inventory,sanity=sanity,health={IsDead=function() return false end}},
         HasTag=function()return false end, Transform={GetWorldPosition=function()return 0,0,0 end},
         ListenForEvent=function(self,name,fn)self[name]=fn end, RemoveEventCallback=function()end,
         DoPeriodicTask=function(self,_,fn)self.sample=fn;return {Cancel=function()self.cancelled=true end} end}
@@ -468,6 +472,7 @@ for (const scenario of ['shadow_trio', 'clockwork_trio']) {
       TheSim={FindEntities=function(_,x,y,z,r,must) if must then return nearby else return {} end end}
       TheWorld={ismastersim=true,state={phase="day"},Map={IsPassableAtPoint=function()return true end},Pathfinder={IsClear=function()return true end}}
       SpawnPrefab=function(name)
+        if name=="axe" then return {prefab=name,components={finiteuses={GetUses=function()return 100 end}}} end
         local mob={prefab=name,GUID=#mobs+1,components={health={IsDead=function(s)return s.dead==true end},combat={target=p}},
           IsValid=function()return true end,Transform={SetPosition=function(self,x,y,z)self.x=x;self.z=z end},
           ListenForEvent=function(self,name,fn)self[name]=fn end}
@@ -476,6 +481,7 @@ for (const scenario of ['shadow_trio', 'clockwork_trio']) {
       ${make('trial_spawn')}
       assert(LAST.ok);local round=_DST_MCP_TRIAL.round
       if req.scenario=="shadow_trio" then
+        assert(not inventory.spare and not round.onreserveequip)
         assert(sanity.sets==1 and sanity.current==0 and TUNING.SANITYMONSTERS_MAXPOP[2]==0)
         mobs[1].components.health.dead=true;mobs[1].death(mobs[1],{afflicter=p});mobs[1].onremove(mobs[1])
         mobs[2].onremove(mobs[2]);sanity.current=40
@@ -485,6 +491,9 @@ for (const scenario of ['shadow_trio', 'clockwork_trio']) {
       else
         assert(sanity.sets==0 and mobs[3].Transform.x>mobs[2].Transform.x and mobs[3].Transform.z==mobs[2].Transform.z)
         local knight,bishop,rook=mobs[1],mobs[2],mobs[3]
+        local reserve=round.clockwork.reserve_axe
+        assert(inventory.spare and reserve.starting_uses==100 and reserve.hits==0 and not reserve.equipped_at)
+        p.equip(p,{item=hand});assert(not reserve.equipped_at)
         for _,mob in ipairs(mobs) do
           mob.Transform.GetWorldPosition=function(t)return t.x,0,t.z end
           mob.GetPhysicsRadius=function()return 0.5 end
@@ -510,13 +519,30 @@ for (const scenario of ['shadow_trio', 'clockwork_trio']) {
         mobs[1].attacked(mobs[1],{attacker=mobs[3],damageresolved=60})
         mobs[2].attacked(mobs[2],{attacker={prefab="rook"},damageresolved=60})
         mobs[2].attacked(mobs[2],{attacker=mobs[3],damageresolved=0})
+        clock=3
+        local function strike(mob,weapon,damage,direct,redirected)
+          p.onhitother(p,{target=mob,weapon={prefab=weapon},damageresolved=damage,from_doattack=direct,redirected=redirected})
+        end
+        strike(bishop,"axe",27.2,true);strike(bishop,"axe",0,true);strike(knight,"spear",34,true)
+        strike(knight,"axe",27.2,false);strike(knight,"axe",27.2,true,bishop);strike({GUID=99},"axe",27.2,true)
+        clock=5
         mobs[1].death(mobs[1],{afflicter=mobs[3]});mobs[2].death(mobs[2],{afflicter={prefab="rook"}});mobs[3].death(mobs[3],{afflicter=p})
+        p.equip(p,{item=inventory.spare})
+        p.onhitother(p,{target=rook,weapon=inventory.spare,damageresolved=20,from_doattack=true})
+        assert(reserve.equipped_at==4 and reserve.hits==1)
+        clock=8;strike(rook,"axe",27.2,true)
         p.attacked(p,{attacker=mobs[3],damageresolved=9})
         assert(round.clockwork.first_wilson_hit=="bishop" and round.clockwork.rook_hits==1 and round.clockwork.rook_damage==60)
         assert(round.clockwork.hits_on_wilson.rook==1 and round.clockwork.rook_kills==1 and round.kills==3 and round.player_kills==1)
       end
       req.id="trial_score";req.op="trial_score"; ${make('trial_score')}
       assert(LAST.ok and LAST.result.targets and LAST.result.player_kills==1)
+      local axe=LAST.result.axe_offense
+      if req.scenario=="clockwork_trio" then
+        assert(axe.hits==2 and axe.damage==47.2 and axe.seconds==4 and axe.damage_per_second==11.8)
+        assert(axe.by_target["1"].hits==0 and axe.by_target["2"].prefab=="bishop" and axe.by_target["2"].first_hit==2)
+        assert(axe.by_target["3"].hits==1 and axe.by_target["3"].last_hit==4)
+      else assert(axe.hits==0 and axe.damage_per_second==nil) end
       req.id="trial_end";req.op="trial_end"; ${make('trial_end')}
       assert(LAST.ok and TUNING.SANITYMONSTERS_MAXPOP==original)
       assert(p.cancelled)

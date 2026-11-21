@@ -71,7 +71,10 @@ test('clockwork trio initiates on the bishop and distinguishes assisted and armo
   const server = { kills:3, player_kills:2, hits:4, damage:37, healing:0, player_dead:false,
     clockwork:{first_wilson_hit:'bishop', rook_hits:1, rook_kills:1, hits_on_wilson:{rook:3,bishop:1}} };
   const input = { scenario:'clockwork_trio', server, final:observed(), timedOut:false, actionResults:[], observedDeaths:mobs };
+  const offense={hits:2,damage:54.4,seconds:4,damage_per_second:13.6,by_target:{}};
+  server.axe_offense=offense;
   const win = scoreAttempt(input);
+  assert.deepEqual(win.axe_offense,offense);
   assert.equal(win.victory,true);assert.equal(win.outcome,'armored_tank_win');
   assert.equal(win.server_player_kills,2);assert.equal(win.clockwork.rook_kills,1);assert.equal(win.damage,37);
   let resets=0;
@@ -137,6 +140,43 @@ test('MCP terminal failures remain inspectable and traceable', async () => {
     const trace = JSON.parse((await readFile(join(root, 'client.jsonl'), 'utf8')).trim());
     assert.deepEqual(trace.value.action.result.trace, [{ kind: 'death' }]);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('arena recorder keeps native observations and status transitions once, including unsequenced synthetic evidence', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-combat-recording-'));
+  try {
+    const trial = new CombatTrial({manifest:{storage_root:root},server:new EventEmitter(),client:{}});
+    const observation = { player:{health:{current:150}},local_control:{encounter:{phase:'approach'}} };
+    const base = {session:'game',observation_seq:4,lifecycle:'in_game',connected:true,age_ms:7,observation,local_control:observation.local_control};
+    const status = {id:'axe',status:'delivered'};
+    await trial.recordCall('dst_observe',{},base,false);
+    await trial.recordCall('dst_observe',{},{...base,age_ms:32},false);
+    await trial.recordCall('dst_action_status',{id:'axe'},{action:status,state:base},false);
+    await trial.recordCall('dst_action_status',{id:'axe'},{action:status,state:{...base,age_ms:53}},false);
+    await trial.recordCall('dst_action_status',{id:'axe'},{action:{...status,status:'succeeded'},state:base},false);
+    await trial.recordCall('dst_observe',{},{...base,observation_seq:5},false);
+    await trial.recordCall('dst_observe',{},{...base,session:'new',observation_seq:5},false);
+    await trial.recordCall('dst_observe',{},{...base,session:'new',observation_seq:5,connected:false},false);
+    await trial.recordCall('dst_stop',{},{id:'stop'},false);
+    const synthetic={session:null,observation};
+    await trial.recordCall('dst_observe',{},synthetic,false);
+    await trial.recordCall('dst_observe',{},synthetic,false);
+    await trial.recordCall('dst_observe',{},{...synthetic,observation:{...observation,new_sample:true}},false);
+    const rows=(await readFile(join(root,'client.jsonl'),'utf8')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(rows.map(x=>x.name),['dst_observe','dst_action_status','dst_action_status','dst_observe','dst_observe','dst_observe','dst_stop','dst_observe','dst_observe']);
+    const states=rows.map(x=>x.value.state ?? x.value);
+    assert.deepEqual(states[0].observation,observation);
+    assert.deepEqual(states[1].observation_ref,{session:'game',seq:4});
+    assert.equal(states[1].observation,undefined);
+    assert.equal(states[0].local_control,undefined);
+    assert.deepEqual(states[3].observation,observation);
+    assert.deepEqual(states[4].observation_ref,{session:'new',seq:5});
+    assert.equal(states[5].connected,false);assert.equal(states[5].observation,undefined);
+    assert.equal(rows[2].value.action.status,'succeeded');
+    assert.match(states[7].observation_ref.sha256,/^[a-f0-9]{64}$/);
+    assert.ok(states[8].observation.new_sample);
+    assert.deepEqual(base.observation,observation);
+  } finally { await rm(root,{recursive:true,force:true}); }
 });
 
 test('trial evidence fingerprints actual controller and bridge source', async () => {
@@ -352,6 +392,28 @@ test('a targeted action may kill the other pursuer and disengage, then a second 
     assert.equal(result.outcome, 'low_damage_win');
     assert.equal(result.client_confirmed_kills, 2);
     assert.equal(result.herd.turn.target_id, 'B');
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+test('one action status poll supplies the current client observation, terminal receipt and ownership state', async () => {
+  const root=await mkdtemp(join(tmpdir(),'dst-combat-poll-'));
+  try {
+    const server=new EventEmitter();
+    server.request=async ({op})=>op==='trial_score'?{hits:0,healing:0,player_kills:1,kills:1,player_dead:false}:{};
+    const {trial,state}=await mockTrial(root,server);
+    state.observation.mobs=[{prefab:'spider',target_id:'one',distance:3,attackable:true}];
+    let observations=0;
+    trial.observe=async()=>{observations++;return state;};
+    trial.client.callTool=async ({name})=>{
+      if (name==='dst_attack') return {structuredContent:{id:'swing'}};
+      assert.equal(name,'dst_action_status');
+      const finalState={...state,observation:{...state.observation,mobs:[]}};
+      return {structuredContent:{state:finalState,action:{id:'swing',status:'succeeded',result:{
+        killed:true,confirmed_kills:[{prefab:'spider',target_id:'one'}]}}}};
+    };
+    const result=await trial.attempt('spider',0,{timeoutMs:1500});
+    assert.equal(result.outcome,'low_damage_win');
+    assert.equal(observations,2);
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 

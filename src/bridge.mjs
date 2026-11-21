@@ -116,7 +116,7 @@ export class GameBridge {
     return {
       connected: age !== null && age < 5000,
       runtime_build: this.runtimeBuild,
-      session: this.session, age_ms: age, lifecycle: this.lifecycle,
+      session: this.session, observation_seq: this.session ? this.sequence : null, age_ms: age, lifecycle: this.lifecycle,
       observation: this.observation,
       viewer_map_enabled: this.viewerMapEnabled,
       local_control: this.observation.local_control ?? null,

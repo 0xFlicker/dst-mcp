@@ -143,7 +143,7 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
     : (shadowRound && confirmedWin) || (clockworkRound && victory) ? 'win' : server ? 'failed' : 'unscored',
     victory, hits: server?.hits ?? null, damage: server?.damage ?? null, healing: server?.healing ?? null,
     hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null,
-    client_confirmed_kills: clientKills,
+    client_confirmed_kills: clientKills, axe_offense: server?.axe_offense ?? null,
     ...(herd && { herd }), ...(shadow && { shadow }), ...(clockwork && { clockwork }), required_kills: wanted, health, armor: final?.inventory?.equipped?.body?.percent ?? null,
     axe: final?.inventory?.equipped?.hands?.percent ?? null, elapsed: server?.elapsed ?? null };
 }
@@ -197,12 +197,39 @@ export class CombatTrial {
       this.evaluatorWrites = this.evaluatorWrites.then(() => appendFile(join(manifest.storage_root, 'evaluator.jsonl'), JSON.stringify({ at: new Date().toISOString(), event }) + '\n', { mode: 0o600 }));
     });
   }
+  async recordCall(name, args, value, isError) {
+    const state = name === 'dst_observe' ? value : value?.state;
+    let recorded = value;
+    if (state?.observation) {
+      const { observation, local_control, age_ms, ...envelope } = state;
+      // local_control is the bridge's second view of observation.local_control.
+      const ref = state.session && Number.isSafeInteger(state.observation_seq) && state.observation_seq >= 0
+        ? { session: state.session, seq: state.observation_seq }
+        : { sha256: createHash('sha256').update(JSON.stringify(observation)).digest('hex') };
+      const key = JSON.stringify(ref);
+      envelope.observation_ref = ref;
+      recorded = state === value ? envelope : { ...value, state: envelope };
+      const isPoll = name === 'dst_observe' || name === 'dst_action_status';
+      const poll = isPoll && !isError ? JSON.stringify([name, args, recorded]) : null;
+      if (poll !== null && poll === this.lastRecordedPoll && key === this.lastObservationKey) return;
+      this.lastRecordedPoll = poll;
+      if (key !== this.lastObservationKey) {
+        envelope.observation = observation;
+        this.lastObservationKey = key;
+      }
+      envelope.age_ms = age_ms;
+    } else {
+      this.lastRecordedPoll = null;
+    }
+    await appendFile(this.tracePath, JSON.stringify({ at: new Date().toISOString(), seq: ++this.callSequence,
+      name, args, value: recorded, isError }) + '\n', { mode: 0o600 });
+  }
   async call(name, args = {}) {
     let response;
     try { response = await this.client.callTool({ name, arguments: args }, undefined, { timeout: 45_000 }); }
     catch (error) { const failure = new Error(`${name} transport failed: ${error.message}`, { cause: error }); failure.code = 'mcp_transport_error'; throw failure; }
     const value = response.structuredContent;
-    await appendFile(this.tracePath, JSON.stringify({ at: new Date().toISOString(), seq: ++this.callSequence, name, args, value, isError: response.isError }) + '\n', { mode: 0o600 });
+    await this.recordCall(name, args, value, response.isError);
     if (value?.error || response.isError && !(name === 'dst_action_status' && terminal.has(value?.action?.status))) {
       const error = new Error(`${name}: ${value?.error ?? JSON.stringify(value)}`);
       if (nativeControlBusy.has(value?.error)) error.code = 'native_control_busy';
@@ -339,10 +366,13 @@ export class CombatTrial {
       while (Date.now() - started < timeoutMs) {
         if (this.server.stopping || this.server.exited) this.interrupt({ kind: 'server_shutdown', source: 'server_lifecycle', reason: 'Owned trial server is stopping or stopped.' });
         if (this.interruption) break;
-        state = await this.observe();
+        const result = action ? await this.call('dst_action_status', { id: action.id }) : null;
+        state = result?.state ?? await this.observe();
         this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds }));
-        if (this.interruption) break;
-        if (state.lifecycle === 'ghost' || state.observation.player?.health?.current <= 0) break;
+        if (this.interruption || state.lifecycle === 'ghost' || state.observation.player?.health?.current <= 0) {
+          if (terminal.has(result?.action?.status)) { actions.push(result.action); action = null; }
+          break;
+        }
         if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Usable client telemetry was lost during the scored trial.');
         if (state.observation.player?.movement_prediction !== false) throw Error('Lag Compensation changed during the trial.');
         if (pair) pair.observe(state.observation, combatTrace(state.observation));
@@ -360,7 +390,6 @@ export class CombatTrial {
           }
         }
         if (action) {
-          const result = await this.call('dst_action_status', { id: action.id });
           if (terminal.has(result.action?.status)) {
             actions.push(result.action); action = null;
             if (result.action.result?.action === 'HAMMER' && result.action.result.depleted) houseFinishedAt = Date.now();
@@ -375,8 +404,8 @@ export class CombatTrial {
             if (result.action.status !== 'succeeded' && !(pairKill && result.action.result?.outcome === 'disengaged' && result.action.status === 'failed')) {
               failure = result.action.error ?? result.action.status; break;
             }
-            // The observation preceding this terminal receipt may still describe
-            // its owner. Read a new one before issuing any house follow-up.
+            // The native owner can outlive the action receipt. Observe its
+            // release before dispatching the next group or house action.
             if (pair || scenario === 'frankenpig_house' || shadowOrClockwork) { await sleep(100); continue; }
           }
         }

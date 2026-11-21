@@ -113,6 +113,8 @@ test('owned startup tolerates native loading gaps but retains action and runtime
   const pending = stalled.bridge.play.start();
   stalled.exchange(frontend);
   stalled.advance(46000);
+  assert.equal(stalled.bridge.play.status(pending.id).status, 'running');
+  stalled.advance(45000);
   assert.equal(stalled.bridge.play.status(pending.id).status, 'failed');
   assert.equal(stalled.bridge.active, null);
 

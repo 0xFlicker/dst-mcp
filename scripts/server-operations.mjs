@@ -217,10 +217,46 @@ local function event(kind, data)
   data = data or {}; data.kind = kind; data.run_id = q.run_id; data.round_id = q.round_id; data.elapsed = GetTime() - round.started
   print("${TRIAL_MARKER}" .. json.encode_compliant(data))
 end
+local reserve_axe
+local offense = {hits = 0, damage = 0, by_target = {}}
+round.axe_offense = offense
+round.onaxehit = function(_, data)
+  if round.ended or not data or data.from_doattack ~= true or data.redirected
+    or not data.weapon or data.weapon.prefab ~= "axe" or (data.damageresolved or 0) <= 0 then return end
+  if round.combat_finished and GetTime() > round.combat_finished then return end
+  local id = data.target and tostring(data.target.GUID)
+  local target = id and offense.by_target[id]
+  if not target then return end
+  local elapsed = GetTime() - round.started
+  target.hits, target.damage = target.hits + 1, target.damage + data.damageresolved
+  target.first_hit, target.last_hit = target.first_hit or elapsed, elapsed
+  offense.hits, offense.damage = offense.hits + 1, offense.damage + data.damageresolved
+  if data.weapon == reserve_axe then round.clockwork.reserve_axe.hits = round.clockwork.reserve_axe.hits + 1 end
+  event("wilson_axe_hit", {target_id = id, prefab = target.prefab, damage = data.damageresolved})
+end
+p:ListenForEvent("onhitother", round.onaxehit)
 local shadow_mobs = {}
 local clockwork_mobs, fixture_rooks = {}, {}
 if clockworks then
   round.clockwork = {rook_hits = 0, rook_damage = 0, rook_kills = 0, hits_on_wilson = {}}
+  if #positions == 3 then
+    local inventory = p.components.inventory
+    local hand = inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+    assert(hand and hand.prefab == "axe" and #inventory:FindItems(function(item) return item.prefab == "axe" end) == 1,
+      "Clockwork trio requires a single ordinary axe on the prepared baseline")
+    reserve_axe = assert(SpawnPrefab("axe"), "Could not create the trio's reserve axe")
+    inventory:GiveItem(reserve_axe)
+    assert(inventory:GetItemSlot(reserve_axe) and inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == hand, "Reserve axe must be stowed")
+    local reserve = {starting_uses = reserve_axe.components.finiteuses:GetUses(), hits = 0}
+    round.clockwork.reserve_axe = reserve
+    round.onreserveequip = function(_, data)
+      if not round.ended and not reserve.equipped_at and data.item == reserve_axe then
+        reserve.equipped_at = GetTime() - round.started
+        event("reserve_axe_equipped", {elapsed = reserve.equipped_at})
+      end
+    end
+    p:ListenForEvent("equip", round.onreserveequip)
+  end
 end
 if shadows then
   local sanity = assert(p.components.sanity, "Wilson needs native sanity for this fixture")
@@ -260,7 +296,11 @@ round.onhit = function(_, data)
   end
   event("player_hit", {hits = round.hits, health = p.components.health.currenthealth, attacker = data and data.attacker and data.attacker.prefab or nil})
 end
-round.ondeath = function() round.player_dead = true; event("player_death") end
+round.ondeath = function()
+  round.player_dead = true
+  round.combat_finished = round.combat_finished or GetTime()
+  event("player_death")
+end
 round.onhealth = function(_, data)
   if not round.ended and data and data.amount and data.amount > 0 then
     round.healing = round.healing + data.amount; event("player_healed", {amount = data.amount})
@@ -321,7 +361,9 @@ for i, position in ipairs(positions) do
     nest.components.childspawner:SetMaxChildren(1)
     nest.components.pickable:Regen()
   end
-  round.entities[#round.entities + 1] = {id = tostring(mob.GUID), prefab = mob.prefab}
+  local fixture_id = tostring(mob.GUID)
+  round.entities[#round.entities + 1] = {id = fixture_id, prefab = mob.prefab}
+  offense.by_target[fixture_id] = {prefab = mob.prefab, hits = 0, damage = 0}
   if clockworks then
     clockwork_mobs[mob] = true
     if mob.prefab == "rook" then table.insert(fixture_rooks, mob) end
@@ -348,6 +390,7 @@ for i, position in ipairs(positions) do
   end
   mob:ListenForEvent("death", function(_, data)
     round.kills = round.kills + 1
+    if round.kills == #positions then round.combat_finished = round.combat_finished or GetTime() end
     local by_player = data and data.afflicter == p
     if by_player then round.player_kills = round.player_kills + 1 end
     local attacker = data and data.afflicter
@@ -464,7 +507,10 @@ local state = trial()
 local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
 if round.sample_shadows then round.sample_shadows() end
-finish(true, {round_id = round.id, scenario = round.scenario, hits = round.hits, damage = round.damage, healing = round.healing,
+local offense = round.axe_offense
+offense.seconds = (round.combat_finished or GetTime()) - round.started
+offense.damage_per_second = offense.seconds > 0 and offense.damage / offense.seconds or nil
+finish(true, {round_id = round.id, scenario = round.scenario, axe_offense = offense, hits = round.hits, damage = round.damage, healing = round.healing,
  kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, player_dead = round.player_dead, elapsed = GetTime() - round.started})
 `,
   trial_end: `
@@ -477,6 +523,8 @@ if round.shadow_monitor then round.shadow_monitor:Cancel() end
 if round.charge_monitor then round.charge_monitor:Cancel() end
 if round.restore_population then round.restore_population() end
 if #AllPlayers == 1 then
+  AllPlayers[1]:RemoveEventCallback("onhitother", round.onaxehit)
+  if round.onreserveequip then AllPlayers[1]:RemoveEventCallback("equip", round.onreserveequip) end
   if round.onattackother then AllPlayers[1]:RemoveEventCallback("onattackother", round.onattackother) end
   AllPlayers[1]:RemoveEventCallback("attacked", round.onhit)
   AllPlayers[1]:RemoveEventCallback("death", round.ondeath)

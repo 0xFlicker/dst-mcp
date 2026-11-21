@@ -4,6 +4,146 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Ruins preparation and Mac combat trials, November 20–21, 2026
+
+The current adapter is **0.11.9**. The approach swing more than halved both solo
+shadow kill times with zero incoming damage. The next combat targets are
+overlapping shadow windups and bishop blasts during a mixed engagement.
+The arena is back at snapshot 4. The day-eight progression survivor is
+still on snapshot 15.
+
+All 469 checks passed on 0.11.9, including the installed-game Lua harness.
+The final arena server exited cleanly and verified the restored checkpoint.
+The Steam client and bridge are closed.
+
+The prior expedition and combat layer is committed at `8e04152`. During the
+first 0.11.1 group batch the operator saw severe stutter. The mixed clockwork
+pair lost its bishop at 51.9 seconds before the knight killed Wilson, the
+shadow pair killed Wilson, and the clockwork trio was interrupted. After
+restarting the game, the operator watched a smooth solo crawling-horror
+control. Use a fresh, focused client per encounter with Lag Compensation OFF.
+Report visible motion independently of the Lua scheduler. The host trial
+recorder now saves a full observation once per native update.
+
+On 0.11.2 the opening swing hit a crawling horror before its first windup.
+After the blink, Wilson landed another axe hit during the windup, dodged
+in the same local update, and countered after the miss. The server recorded
+12 axe hits, zero incoming hits and a kill at 17.87 seconds after spawn.
+For the same start, the smooth 0.11.1 control took 55.80 seconds to kill it
+and also cost zero health. Both numbers use the server's death timestamp.
+
+The 0.11.2 mixed shadow pair died in 53.4 seconds. Wilson landed 12 axe hits
+on the crawling horror and 15 on the terrorbeak. He took six hits for 54
+damage. Each incoming hit followed a target switch during a dodge. Against
+the bishop and knight he landed 34 axe hits on each and killed both. The
+bishop died at 35.0 seconds, the knight at 137.7 seconds. All four incoming
+hits were electrical shots. Three arrived while Wilson redirected a dodge
+for the knight. Timing comparisons use the same arena start and distinguish
+these mixed fights from the earlier solo control.
+
+Adapter 0.11.3 inadvertently omitted the shadow handoff correction during
+integration. Its mixed shadow pair took 32.6 seconds and cost Wilson 74
+health. Adapter 0.11.4 contains both the clockwork dodge changes and the
+shadow fix. On the same mixed pair it killed both shadows in 38.53 seconds,
+landed 27 axe hits for 19.06 resolved damage per second, and finished with
+150 health and full armor. Wilson delays reselecting a shadow while he is
+dodging an active strike. He can resume opening attacks after a late axe
+durability change when the game makes the hit attribution unambiguous.
+Against two crawlers and a terrorbeak on the same build, Wilson landed
+39 axe hits, killed all three in 84.8 seconds, and took one 4-damage hit.
+
+The 0.11.4 clockwork trio killed Wilson at 60.8 seconds. He landed 15 hits
+on the bishop for 408 damage. The server measured the rook passing within
+2.0 units of both the bishop and the knight, inside its forward damage cone.
+It registered zero collateral hits. Wilson requested 55 steps to put another
+clockwork between himself and the rook. In 29 of those steps the client
+predicted no crossing charge. Keep a route that happens to offer cover,
+but spend a clear attack opening on the bishop.
+
+On 0.11.5, a solo terrorbeak died at 20.30 seconds after 15 axe hits.
+Wilson took zero damage. The earlier solo trial on 0.11.0 took 43.27
+seconds and cost 10 health. The 0.11.5 clockwork trio still killed Wilson.
+He landed 22 hits on the bishop and took no hits from the rook. The final
+bishop blast took 60 health and the knight finished the fight. The trace
+shows Wilson crossing the eventual blast center during the targeting animation.
+
+On 0.11.6 the lone knight died in 45.73 seconds. Wilson landed 34 axe hits
+and finished with 150 health and full armor. He follows the knight after its
+strike registers and can chain two close-range hits when there is time to
+dodge again. This timing was tested against a lone knight.
+
+On 0.11.7, replaying one recorded bishop cast produced a path that would
+have cleared the blast. The live mixed encounters exposed a timing error.
+In the pair, the first visible windup frame appeared about 0.5–0.6 seconds
+before the server's damaging blast. The actor budgeted a full second.
+Wilson repeatedly changed his dodge destination, landed 28 hits on the
+bishop and died with both clockworks alive. The trio killed him after six
+axe hits on the bishop. All failures and checkpoint restores are recorded.
+
+On the second shadow-pair layout (16 units, 90°), 0.11.7 hit the terrorbeak
+at 2.53 seconds and switched to the crawler when the beak blinked. Both died
+in 43.80 seconds. Wilson took seven hits for 46 damage. In five of them
+the axe had landed 0.23–0.30 seconds before the shadow hit back, but the
+durability update arrived too late for Wilson to finish dodging.
+
+Adapter 0.11.8 budgets for that delay when multiple shadows are visible.
+An urgent dodge can begin with the debit pending, and the actor confirms it
+while moving. For bishops it restores the earlier sustained orbit and knight
+dodge priority, with a check for fixed blasts along the knight dodge path.
+
+Replaying the second shadow layout on 0.11.8, both opening hits again
+registered before Wilson took damage. The first hit on the crawler was at
+2.83 seconds, and the first on the terrorbeak at 3.63. Wilson killed both
+in 61.03 seconds, took two hits for 14 damage and finished at 136 health.
+The replay had zero return hits within 0.36 seconds of Wilson hitting the
+same shadow, down from five. Both remaining hits came during overlapping
+windups. This safer run also took 17.23 seconds longer.
+
+The 0.11.8 bishop-and-knight rematch lasted 64.33 seconds. Wilson landed
+28 axe hits on the bishop. Seven bishop blasts and three knight attacks
+killed him before either clockwork fell. The trio also killed him, at
+36.0 seconds. He landed seven bishop hits. The 0.11.2 pair win has yet to
+repeat. For the next clockwork iteration, isolate the delayed bishop windup
+against a solo caster before adding the knight and rook back.
+
+On 0.11.9 an ambiguous prior swing no longer suppresses future opening
+attempts. Wilson can swing normally and dodge the visible windup without
+crediting the uncertain axe use. On the second shadow-pair layout the first
+two axe hits landed at 2.70 and 3.37 seconds. Wilson requested eleven
+openings, seven after attribution became uncertain, and killed both in
+43.73 seconds. He took seven hits for 52 damage, finishing at 98 health.
+Four return hits followed damage to that same shadow by 0.27–0.37 seconds.
+The quick solo fights and the low-damage first-layout group wins have live
+evidence. Consistently low damage on the second layout remains open.
+For the next comparison, preserve the initial swing and nearest-target
+handoff. Check the second shadow's approach before committing to another
+opener, and compare both time to kill and damage on the same two layouts.
+
+Cooking is committed at `a53f5e1`. The surface progression survivor is saved
+in `.local/mac-lantern-kitchen-01` on day eight, snapshot 15, with 112 health.
+All arena trials use a separate owned world, an axe, a log suit, normal damage
+and Lag Compensation OFF. Three full-health clockworks require 102 ordinary
+axe hits if Wilson deals all damage. For that fixture only he also carries
+a second ordinary axe when the first one's 100 uses run out. The arena
+restores snapshot 4 between fights.
+
+On adapter 0.11.0, solo fights cost zero hits against the crawling horror, one
+against the terrorbeak, zero against the knight and one against the bishop.
+Wilson killed a lone rook while tanking eight hits. The mixed shadow pair
+died to Wilson but cost him 88 health. The mixed shadow trio and both mixed
+clockwork groups killed Wilson. Another clockwork crossed a charging rook's
+path, but the server recorded zero collateral damage in the trio. Record a
+charge crossing and positive damage separately. The surface and damaged rook
+both filter wild clockwork allies unless they are targeting each other.
+[Mac arena results](../validation.ruins-combat.mac.json)
+
+The cave objective is `dst_task_start {"goal":{"type":"scout","prefab":"lichen"}}`.
+Bring food and a lantern. The scout picks bulbs, refuels and looks for mud,
+chained pillars and the boundary between flowers and stalagmites. A current
+sighting of rooted lichen completes the task. The short forage-and-return
+outing remains available for collecting bulbs near stairs. Expedition
+acceptance on the original survivor is outstanding.
+
 ## Lantern, night spiders and crock pot, November 20, 2026
 
 The saved progression world is `.local/mac-lantern-kitchen-01`. Master and

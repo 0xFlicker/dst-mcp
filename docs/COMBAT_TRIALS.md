@@ -7,16 +7,25 @@ Wilson, an axe, a log suit, normal damage and Lag Compensation OFF. Test each
 species alone before judging its behavior in groups. The mixed shadow pair is
 one crawling horror and one terrorbeak. The mixed trio adds a second horror.
 The mixed clockwork pair is a bishop and a knight. The trio adds a rook.
+Three-clockwork fixtures give Wilson one spare ordinary axe in inventory alongside
+his equipped axe and single log suit. Each 900-health clockwork needs 34 normal
+27.2-damage hits. An axe lasts 100 hits and the trio needs 102. Wilson must equip
+the spare through the client. The evaluator records its starting uses, first
+equip time and confirmed hits. Compare trio clear streaks within the same loadout.
+Singles and pairs use the original single-axe loadout.
 Each species also has a same-species pair and trio fixture.
 
 * **Shadows.** Zero sanity is a setup action. Sanity gain from kills continues.
-  Bait, dodge, counter once, then look for the shadow where it reappears.
-  An opening swing on approach is viable when Wilson can cancel into a dodge.
-  Watch the other shadows before committing. Keep a teleport distinct from a
-  confirmed death and record any that stop fighting as Wilson recovers sanity.
-* **Bishops.** Focus the bishop first. Move around behind it during the
-  electrical windup, clearing the marked blast area, then swing until the next
-  windup.
+  Try one axe hit when an approaching shadow first comes into reach. Use axe
+  durability to confirm the hit, then dodge the incoming strike and counter
+  after the miss. If another shadow is about to connect first, take the dodge.
+  After a teleport, reacquire the closest reachable, targetable shadow. Count
+  kills from observed deaths and record any that stop fighting as sanity rises.
+* **Bishops.** Focus the bishop first. During the windup, the ground marker
+  tracks Wilson before it locks in place. Choose a route that clears the
+  marker by the instant the blast appears. Circle behind the bishop when
+  that route clears in time. Once the blast is fixed, resume swinging as
+  soon as Wilson and his approach path are outside it.
 * **Knights.** Walk well inside striking range. Aim for two hits before a
   dodge. Use the harmless hostility display to keep swinging, and close the
   gap again when the knight backs away.
@@ -227,3 +236,12 @@ changes. Bump the native adapter version and restart DST after Lua changes;
 the runner compares the loaded version, but cannot hash Lua already loaded in
 the game. Hashes bind the source files and bridge startup to the evidence;
 explicit native restart discipline remains part of live verification.
+
+For these Mac comparisons, restart DST between individual encounters and
+keep the game focused. Record the viewer's smoothness observation when
+available. The adapter's scheduler timing cannot measure rendered frames.
+Compare the same spawn variant and equipment. New arena receipts include
+Wilson's server-confirmed axe hits and resolved damage per target. DPS uses
+the time from fixture spawn to the terminal combat event and includes
+killing-blow overkill. The private trial log stores each distinct observed
+game update once and refers to it from subsequent polls.

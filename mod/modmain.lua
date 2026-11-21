@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.11.1"
+local adapter_version = "0.11.9"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking

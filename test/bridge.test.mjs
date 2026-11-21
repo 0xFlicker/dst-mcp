@@ -4,6 +4,16 @@ import { GameBridge } from '../src/bridge.mjs';
 
 const packet = (session, seq, lifecycle = 'in_game', results = []) => ({ session, seq, lifecycle, observation: {}, results });
 
+test('observation references identify the native exchange even across duplicate delivery and session changes', () => {
+  const bridge = new GameBridge();
+  assert.equal(bridge.snapshot().observation_seq, null);
+  bridge.exchange(packet('first', 4)); bridge.exchange(packet('first', 3));
+  assert.equal(bridge.snapshot().observation_seq, 4);
+  bridge.exchange(packet('second', 1));
+  assert.equal(bridge.snapshot().session, 'second');
+  assert.equal(bridge.snapshot().observation_seq, 1);
+});
+
 const portalPacket = (session, seq, shard, overrides = {}, results = []) => {
   const surface = shard === 'surface', x = surface ? 80 : -200;
   return { ...packet(session, seq, 'in_game', results), observation: {

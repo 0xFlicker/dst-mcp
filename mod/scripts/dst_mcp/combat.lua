@@ -69,14 +69,17 @@ DST_MCP_Combat = function(api)
             e.phase, e.phase_at = name, api.now()
         end
     end
+    local function axe_decrement(e,target_id,before)
+        local after=api.axe_state()
+        if not before or not after or before.id~=after.id or before.percent-after.percent~=1 then return false end
+        e.registered_axe_uses=(e.registered_axe_uses or 0)+1
+        event("axe_use_registered",{target_id=tostring(target_id),weapon_id=tostring(after.id),
+            before=before.percent,after=after.percent,uses=e.registered_axe_uses})
+        return true
+    end
     local function register_axe_use(e)
-        local before,after=e.swing_axe,api.axe_state()
-        if e.swing_seen and not e.swing_registered and not e.receipt_uncertain
-            and before and after and before.id==after.id and before.percent-after.percent==1 then
-            e.swing_registered=true
-            e.registered_axe_uses=(e.registered_axe_uses or 0)+1
-            event("axe_use_registered",{target_id=tostring(e.swing_target_id),weapon_id=tostring(after.id),
-                before=before.percent,after=after.percent,uses=e.registered_axe_uses})
+        if e.swing_seen and not e.swing_registered and not e.receipt_uncertain then
+            e.swing_registered=axe_decrement(e,e.swing_target_id,e.swing_axe)
         end
     end
     local function uncertain_axe_receipt(e)
@@ -85,7 +88,7 @@ DST_MCP_Combat = function(api)
         event("axe_receipt_uncertain",{target_id=e.swing_target_id and tostring(e.swing_target_id),
             reason="Unsettled axe-use receipt; retain ordinary pressure without impact cancellation"})
     end
-    local function clear_spider_swing(e,reason)
+    local function clear_swing(e,reason)
         api.stop() -- Normal WALKTO exits the attack state and discards queued chains.
         event("attack_cancel_requested",{target_id=e.swing_target_id and tostring(e.swing_target_id),reason=reason})
         e.swing_at,e.swing_seen,e.swing_target_id,e.swing_opening=nil,nil,nil,nil
@@ -109,6 +112,28 @@ DST_MCP_Combat = function(api)
     local function targeting(mob, player)
         local replica = mob.replica and mob.replica.combat
         return replica and replica.GetTarget and replica:GetTarget() == player
+    end
+    local function available_shadow(r,player)
+        return r and profile_for(r).shadow and r.visible and not r.dead and not r.attacking
+            and r.animation~="appear" and r.animation~="disappear"
+            and (r.targeting or r.entity:HostileToPlayerTest(player))
+            and player.replica.combat:CanTarget(r.entity)
+    end
+    local function closest_shadow(e,current,player,px,pz)
+        local best,gap,lights
+        for _,r in pairs(e.opponents) do
+            if available_shadow(r,player) then
+                local d=distance(px,pz,r.x,r.z)
+                local rank=d-(r==current and 0.2 or 0)
+                if not gap or rank<gap then
+                    local reach=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+r.entity:GetPhysicsRadius(0)-0.5)
+                    local leg=math.max(0,d-reach)/math.max(0.01,d)
+                    if leg>0 and not lights then lights=api.lights() end
+                    if leg==0 or api.ground(px,pz,px+(r.x-px)*leg,pz+(r.z-pz)*leg,lights) then best,gap=r,rank end
+                end
+            end
+        end
+        return best
     end
     local function threat(mob, player)
         if mob == player or not api.visible(mob) or mob:HasTag("isdead") then return false end
@@ -200,7 +225,7 @@ DST_MCP_Combat = function(api)
                 last_error = e.last_error, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
                 anchor_x=e.anchor_x, anchor_z=e.anchor_z, anchor_source=e.anchor_source, trace = self.trace}
             encounter.registered_axe_uses=e.registered_axe_uses or 0
-            encounter.axe_receipts_trusted=e.receipt_uncertain~=true
+            encounter.axe_receipts_trusted=not e.receipt_uncertain and not e.pending_shadow_use
         end
         return {owner_id = self.owner_id, revoked_owner_id = self.revoked_owner_id, revoked_status = self.revoked_status,
             revoked_reason = self.revoked_reason, orphaned = self.orphaned,
@@ -413,7 +438,24 @@ DST_MCP_Combat = function(api)
         end
         return best
     end
-    local function dodge(e, mobs, target, escape)
+    local function clears_point(px,pz,ux,uz,length,x,z,room)
+        local along=math.max(0,math.min(length,(x-px)*ux+(z-pz)*uz))
+        return distance(px+along*ux,pz+along*uz,x,z)>=math.min(room,distance(px,pz,x,z))-0.01
+    end
+    local function fixed_blasts(vicinity)
+        local points={}
+        for _,entity in ipairs(vicinity) do
+            if entity.prefab=="bishop_charge2_fx" and api.visible(entity) then
+                local frame=entity.AnimState:GetCurrentAnimationFrame()
+                if frame<18 then
+                    local x,_,z=entity.Transform:GetWorldPosition()
+                    points[#points+1]={x=x,z=z,stride=6*(18-frame)/30}
+                end
+            end
+        end
+        return points
+    end
+    local function dodge(e, mobs, target, escape, blasts)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
         local tx, tz = target.x, target.z
@@ -441,6 +483,12 @@ DST_MCP_Combat = function(api)
                     pz + (dx*math.sin(angle)+dz*math.cos(angle))*radius
                 if api.ground(px,pz,x,z,lights,escape) then
                     local safe,gap,ending = api.clearance(mobs,px,pz,x,z)
+                    if safe and blasts then
+                        local ux,uz=(x-px)/radius,(z-pz)/radius
+                        for _,point in ipairs(blasts) do
+                            if not clears_point(px,pz,ux,uz,math.min(radius,point.stride),point.x,point.z,2.25+player:GetPhysicsRadius(0)) then safe=false; break end
+                        end
+                    end
                     local lunge_gap,strike_gap,lateral=nil,nil,true
                     local mixed_gap
                     local beef_impact
@@ -809,29 +857,55 @@ DST_MCP_Combat = function(api)
         event("herd_split",e.herd_stats.split)
         resume_beefalo(e,sole,t)
     end
-    -- Choose a short visible arc towards the far side of a clockwork. During
-    -- a bishop cast, clearance of the rendered target/blast comes first.
+    -- Stay on one side through a bishop cast and resume attacking when clear.
+    -- A charging rook constrains the stride; an idle rook leaves melee open.
     local function clockwork_flank(e,target,rook_record,casting,vicinity,px,pz,t)
-        local fx={}
+        if e.bishop_cast_at~=target.commit_at then
+            e.bishop_cast_at,e.cast_side,e.cast_goal,e.aim_point=target.commit_at,nil,nil,nil
+            e.bishop_initial_x,e.bishop_initial_z=px,pz
+        end
+        local reach=math.max(1,G.ThePlayer.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5)
+        local fx,markers={},{}
+        local post=target.animation=="atk2_pst" and (target.frame or 0)<19
+        local splash=2+G.ThePlayer:GetPhysicsRadius(0)+0.25
+        -- Account for Wilson's next approach into melee as well as where he
+        -- stands. Once the shot locks, the damaging area stays at a fixed point.
+        local close=math.min(3,math.max(0,e.distance-reach))
+        local dx,dz=(target.x-px)/math.max(0.01,e.distance),(target.z-pz)/math.max(0.01,e.distance)
+        local function in_blast(x,z)
+            local along=math.max(0,math.min(close,(x-px)*dx+(z-pz)*dz))
+            return distance(px+along*dx,pz+along*dz,x,z)<splash
+        end
         for _,entity in ipairs(vicinity) do
             if (entity.prefab=="bishop_targeting_fx" or entity.prefab=="bishop_charge2_fx") and api.visible(entity) then
                 local x,_,z=entity.Transform:GetWorldPosition()
-                fx[#fx+1]={x=x,z=z}
-                if entity.prefab=="bishop_charge2_fx" and distance(px,pz,x,z)<3.5 then casting=true end
+                local marker=entity.prefab=="bishop_targeting_fx"
+                if marker and not entity.AnimState:IsCurrentAnimation("reticule_pst") then
+                    fx[#fx+1]={x=x,z=z,source="tracking_reticle"}
+                    markers[#markers+1]=fx[#fx]
+                    if in_blast(x,z) then casting=true end
+                elseif not marker and entity.AnimState:GetCurrentAnimationFrame()<18 then
+                    fx[#fx+1]={x=x,z=z,source="fixed_blast",remaining=(18-entity.AnimState:GetCurrentAnimationFrame())/30}
+                    if in_blast(x,z) then casting=true end
+                end
             end
         end
-        if e.bishop_cast_at~=target.commit_at then
-            e.bishop_cast_at,e.cast_side,e.cast_goal=target.commit_at,nil,nil
-            e.bishop_initial_x,e.bishop_initial_z=px,pz
+        if target.attacking and #markers>0 then e.aim_point=#markers==1 and markers[1] or nil end
+        if post and #fx==0 then
+            if e.aim_point then
+                fx[1]={x=e.aim_point.x,z=e.aim_point.z,source="last_reticle"}
+                casting=in_blast(e.aim_point.x,e.aim_point.z)
+            else
+                casting=true -- The cast was already underway on first sight.
+            end
         end
-        if casting and #fx==0 then fx[1]={x=e.bishop_initial_x or px,z=e.bishop_initial_z or pz} end
-        local reach=math.max(1,G.ThePlayer.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5)
+        if casting and #fx==0 then fx[1]={x=e.bishop_initial_x or px,z=e.bishop_initial_z or pz,source="cast_origin"} end
         -- Estimate closest approach during the next short stride from each
         -- visible rook's charging heading. An idle rook has no cutting lane.
         local function lane_room(ux,uz)
             local room=math.huge
             for _,r in pairs(e.opponents) do
-                if r.visible and not r.dead and profile_for(r).rook and r.attacking then
+                if r.visible and not r.dead and profile_for(r).rook and r.animation=="atk" then
                     local dir=r.entity.Transform:GetRotation()*math.pi/180
                     local dx,dz=px-r.x,pz-r.z
                     local vx,vz=ux*6-math.cos(dir)*16,uz*6+math.sin(dir)*16
@@ -842,12 +916,18 @@ DST_MCP_Combat = function(api)
             return room
         end
         local crossing=rook_record and lane_room(0,0)<3
-        if not casting and not crossing and (not rook_record or e.distance<=reach+0.15) then return false end
+        if casting or crossing then
+            api.release_attack()
+            e.swing_at,e.swing_seen=nil,nil
+        elseif not rook_record or e.distance<=reach+0.15 then
+            return false
+        end
         local angle=target.entity.Transform:GetRotation()*math.pi/180
         local dx,dz=-math.cos(angle),math.sin(angle)
         if rook_record then
-            local gap=math.max(0.1,distance(target.x,target.z,rook_record.x,rook_record.z))
-            dx,dz=(target.x-rook_record.x)/gap,(target.z-rook_record.z)/gap
+            -- The nearest melee edge is sufficient when the rook is idle.
+            local radial=math.max(0.01,e.distance)
+            dx,dz=(px-target.x)/radial,(pz-target.z)/radial
         end
         local gx,gz=target.x+dx*reach,target.z+dz*reach
         local gap=distance(px,pz,gx,gz)
@@ -864,13 +944,26 @@ DST_MCP_Combat = function(api)
         local step=(casting or crossing) and 4.5 or math.min(3,gap)
         local radial=math.max(0.1,e.distance)
         local rx,rz=(px-target.x)/radial,(pz-target.z)/radial
+        local function rook_stride_clear(ux,uz)
+            if not rook_record then return true end
+            for _,r in pairs(e.opponents) do
+                if r~=target and r.visible and not r.dead and (profile_for(r).knight or profile_for(r).rook)
+                    and not clears_point(px,pz,ux,uz,step,r.x,r.z,2) then return false end
+            end
+            for _,point in ipairs(fx) do
+                if point.remaining and not clears_point(px,pz,ux,uz,math.min(step,6*point.remaining),point.x,point.z,splash) then return false end
+            end
+            return true
+        end
+        local forward_x,forward_z=1,0
+        if rook_record and not casting and not crossing and gap>0 then forward_x,forward_z=(gx-px)/gap,(gz-pz)/gap end
         for i=0,15 do
             local a=i*math.pi/8
-            local ux,uz=math.cos(a),math.sin(a)
+            local ux,uz=forward_x*math.cos(a)-forward_z*math.sin(a),forward_z*math.cos(a)+forward_x*math.sin(a)
             local x,z=px+ux*step,pz+uz*step
             local along=math.max(0,math.min(step,(target.x-px)*ux+(target.z-pz)*uz))
             if distance(px+ux*along,pz+uz*along,target.x,target.z)>=math.min(distance(px,pz,target.x,target.z),target.entity:GetPhysicsRadius(0)+0.45)-0.05
-                and api.ground(px,pz,x,z,lights) then
+                and rook_stride_clear(ux,uz) and api.ground(px,pz,x,z,lights) then
                 local room=blast_room(x,z)
                 local tangent=rx*uz-rz*ux
                 local side=tangent>=0 and 1 or -1
@@ -885,10 +978,10 @@ DST_MCP_Combat = function(api)
         end
         if not best then return casting or crossing end
         if not casting and not crossing and distance(best.x,best.z,gx,gz)>=gap-0.15 then return false end
-        api.release_attack()
+        if not casting and not crossing then api.release_attack() end
         if move(e,best.x,best.z,true,casting or crossing) then
-            event(casting and "bishop_dodge" or "rook_screen",{x=best.x,z=best.z,target_id=tostring(target.id),
-                side=casting and best.side or nil,warning_x=fx[1] and fx[1].x,warning_z=fx[1] and fx[1].z,
+            event(casting and "bishop_dodge" or crossing and "rook_screen" or "clockwork_approach",{x=best.x,z=best.z,target_id=tostring(target.id),
+                side=casting and best.side or nil,warning_source=fx[1] and fx[1].source,warning_x=fx[1] and fx[1].x,warning_z=fx[1] and fx[1].z,
                 origin_x=px,origin_z=pz,rook_lane=crossing or nil})
             if casting then
                 e.cast_side,e.cast_goal=best.side,best
@@ -1022,6 +1115,7 @@ DST_MCP_Combat = function(api)
         -- Keep every participant until observed dead or safely beyond its last
         -- observed position. Vanishing from the replica set never proves death.
         local vicinity = api.nearby()
+        local in_shadow_pack=profiles[e.prefab] and profiles[e.prefab].shadow
         for _,mob in ipairs(vicinity) do
             if e.prefab=="tallbird" and mob.prefab=="tallbirdnest" and api.visible(mob) then
                 local x,_,z=mob.Transform:GetWorldPosition()
@@ -1037,6 +1131,12 @@ DST_MCP_Combat = function(api)
                     e.avoidance, e.disengaging, e.avoidance_prefabs[mob.prefab] = true, true, true
                 end
                 if not api.supported(mob.prefab) then e.disengaging=true end
+            elseif in_shadow_pack and profiles[mob.prefab] and profiles[mob.prefab].shadow and api.visible(mob)
+                and not mob:HasTag("isdead") and player:GetDistanceSqToInst(mob)<=7^2
+                and mob:HostileToPlayerTest(player) and player.replica.combat:CanTarget(mob) then
+                -- A nearby hostile can be attacked on approach, before its
+                -- replicated combat target is set to Wilson.
+                remember(e,mob)
             end
         end
         local nearest, nearest_distance, nearest_spider, spider_distance, imminent, impact
@@ -1047,6 +1147,9 @@ DST_MCP_Combat = function(api)
                 remember(e,mob)
                 record.visible, record.targeting = true, targeting(mob, player)
                 local name,frame=cue(mob,record.frankenpig)
+                if name=="appear" and record.animation~="appear" and profile_for(record).shadow then
+                    record.shadow_entry_spent=false
+                end
                 if name ~= record.animation then
                     event("animation",{target_id=tostring(id),animation=name,frame=frame,distance=distance(px,pz,record.x,record.z)})
                 end
@@ -1058,7 +1161,9 @@ DST_MCP_Combat = function(api)
                 end
                 local profile=profile_for(record)
                 if profile.bishop then
-                    attack_animation=name=="atk2_pre" or name=="atk2_loop" or name=="atk2_pst"
+                    -- The release animation shows a fixed ground blast, then recovery.
+                    -- Its visible hit area is checked independently of the caster.
+                    attack_animation=name=="atk2_pre" or name=="atk2_loop"
                 elseif profile.rook then
                     attack_animation=name=="atk_pre" or name=="paw_loop" or name=="atk"
                 end
@@ -1118,6 +1223,11 @@ DST_MCP_Combat = function(api)
                 if record.prefab=="beefalo" then beefalo_count=beefalo_count+1 end
             end
         end
+        local pending=e.pending_shadow_use
+        if pending and axe_decrement(e,pending.target_id,pending.axe) then
+            event("shadow_opening_settled",{target_id=tostring(pending.target_id)})
+            e.pending_shadow_use=nil
+        end
         if e.avoidance then escape_avoidance(e, mobs); return end
         if e.prefab=="beefalo" and (beefalo_count>1 or e.herd_retreat) then
             herd_phase(e,px,pz,t,beefalo_count)
@@ -1125,7 +1235,7 @@ DST_MCP_Combat = function(api)
         end
         if unresolved==0 then
             if not e.clear_since then
-                if e.prefab=="spider" or e.prefab=="spider_warrior" then clear_spider_swing(e,"No observed encounter target remains") end
+                if e.prefab=="spider" or e.prefab=="spider_warrior" then clear_swing(e,"No observed encounter target remains") end
                 e.clear_since=t; phase(e,"clearance","all opponents dead or beyond last sighting")
             end
             if t-e.clear_since>=2 then complete(e) end
@@ -1133,13 +1243,73 @@ DST_MCP_Combat = function(api)
         end
         e.clear_since=nil
         local target=e.opponents[e.target_id]
+        if target and profile_for(target).shadow and not e.disengaging and t<e.deadline then
+            if e.shadow_opening and e.swing_at then
+                if player:HasTag("attack") and not e.swing_seen then
+                    e.swing_seen=true; e.observed_swings=e.observed_swings+1; e.cycle_swings=e.cycle_swings+1
+                    e.shadow_swing_seen_at=t
+                    event("swing_observed",{target_id=tostring(e.swing_target_id),cycle_swings=e.cycle_swings})
+                end
+                register_axe_use(e)
+                if e.swing_registered then
+                    api.stop()
+                    event("shadow_opening_registered",{target_id=tostring(e.swing_target_id),uses=e.registered_axe_uses})
+                    e.shadow_opening,e.swing_at,e.swing_axe,e.swing_seen=nil,nil,nil,false
+                    e.saw_commit=false
+                    if imminent and not api.safety() then dodge(e,mobs,imminent,false); return end
+                elseif imminent then
+                    -- Give an already swinging axe the remaining safe frames
+                    -- to register. Leave before the incoming strike can land.
+                    local margin=0.16+math.max(0,3.9-distance(px,pz,imminent.x,imminent.z))/6
+                    local start_delay=e.swing_seen and 0 or math.max(0.08,0.27-(t-e.swing_at))
+                    if visible_alive>1 and e.swing_seen then
+                        -- A hit can already have landed when the first swing frame
+                        -- arrives. Budget the observed axe debit delay before waiting
+                        -- for confirmation; the pending receipt can settle in motion.
+                        start_delay=math.max(0,0.33-(t-e.shadow_swing_seen_at))
+                    end
+                    -- Without trustworthy impact attribution, the windup itself
+                    -- ends an ordinary opening; it has no receipt to wait for.
+                    if e.receipt_uncertain or impact-t<=margin+start_delay then
+                        event("shadow_opening_preempted",{target_id=tostring(e.swing_target_id),attacker_id=tostring(imminent.id),
+                            seconds_to_impact=impact-t,swing_seen=e.swing_seen})
+                        if e.swing_seen and not e.receipt_uncertain then
+                            e.pending_shadow_use={target_id=e.swing_target_id,axe=e.swing_axe}
+                        end
+                        api.stop(); e.shadow_opening,e.swing_at,e.swing_axe=nil,nil,nil
+                        if not api.safety() then dodge(e,mobs,imminent,false); return end
+                    elseif not api.safety() then return end
+                elseif (not target.visible or target.animation=="disappear" or target.dead) and not player:HasTag("attack") then
+                    -- A vanishing model can make a buffered native approach
+                    -- stale. It is neither a hit receipt nor a kill.
+                    api.stop(); e.shadow_opening,e.swing_at,e.swing_axe=nil,nil,nil
+                elseif t-e.swing_at>1.2 then
+                    if e.swing_seen then uncertain_axe_receipt(e) end
+                    e.shadow_opening=nil
+                end
+            end
+            -- A handoff stops the old native action. Finish the current
+            -- packet of incoming strikes before replacing a live dodge.
+            if not incoming and (visible_alive>1 or visible_alive==1 and not available_shadow(target,player))
+                and (not e.swing_seen or not e.swing_at or not target.visible or target.dead or target.animation=="disappear") then
+                local next_target=closest_shadow(e,target,player,px,pz)
+                if next_target and next_target~=target and not player:HasTag("attack") and (not e.swing_at or not available_shadow(target,player)
+                    or distance(px,pz,next_target.x,next_target.z)+0.8<distance(px,pz,target.x,target.z)) then
+                    api.stop()
+                    target=next_target; e.target_id,e.prefab=target.id,target.prefab
+                    e.opening,e.swing_at,e.shadow_opening,e.opening_wait,e.cycle_swings=false,nil,nil,nil,0
+                    phase(e,"approach","nearest reachable shadow")
+                    event("shadow_handoff",{target_id=tostring(target.id),distance=distance(px,pz,target.x,target.z)})
+                end
+            end
+        end
         if not target or target.dead or not target.entity or not target.entity:IsValid() or not api.visible(target.entity) then
             if nearest then
                 if target and target.dead and e.swing_target_id==target.id
                     and (target.prefab=="spider" or target.prefab=="spider_warrior") then
                     register_axe_use(e)
                     if e.swing_seen and not e.swing_registered then uncertain_axe_receipt(e) end
-                    clear_spider_swing(e,"Observed target death; hand off")
+                    clear_swing(e,"Observed target death; hand off")
                 end
                 target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0; e.opening_wait=nil
                 phase(e,"approach","next encounter participant")
@@ -1258,10 +1428,46 @@ DST_MCP_Combat = function(api)
             return
         end
         local profile=profile_for(target)
+        local lone_knight=profile.knight and unresolved==1 and target.visible and not escaping
+        local recovery=lone_knight and target.commit_at and (target.strike_cleared_at
+            or target.animation=="atk" and (target.frame or 0)>14)
+        local knight_window=recovery and target.commit_at+profile.period+profile.strike
+        if e.knight_swing and (not lone_knight or target.commit_at~=e.knight_swing) then
+            clear_swing(e,"An observed threat ended the knight combo")
+            e.knight_swing=nil
+        end
+        if recovery and e.knight_window~=target.commit_at then
+            e.knight_window,e.knight_requests=target.commit_at,0
+            e.cycle_swings,e.saw_commit,e.punish_until=0,false,knight_window
+            phase(e,"punish","close after the knight's frame-14 strike")
+        end
+        if recovery then incoming,imminent=false,nil end
+        -- Earliest possible next impact includes its own windup. Reserve
+        -- travel into range, an axe swing, then enough time to exit melee.
+        local knight_can_land=false
+        if knight_window and e.distance<=5 then
+            local reach=math.min(own_range,e.distance)
+            local close=math.max(0,e.distance-reach)/6
+            local leave=math.max(0,profile.safe_range-reach)/6
+            local cooldown=e.knight_swing and math.max(0,(e.knight_swing_started or t)
+                +player.replica.combat:MinAttackPeriod()-t) or 0
+            knight_can_land=t+close+cooldown+profile.swing_budget+leave+0.12<knight_window
+        end
         if not escaping then
-            if profile.shadow and (not target.visible or target.animation=="disappear" or target.animation=="appear") and not incoming then
+            if profile.shadow and e.phase=="evade" and not incoming and e.distance<=5 and target.strike_cleared_at
+                and target.shadow_counter_spent~=target.strike_cleared_at and t<target.strike_cleared_at+profile.punish then
+                phase(e,"punish","close directly for the shadow's witnessed recovery")
+            end
+            if profile.shadow and not available_shadow(target,player) and not incoming then
                 if e.phase~="reacquire" then api.stop(); phase(e,"reacquire","wait for a targetable shadow after the blink") end
                 e.opening,e.swing_at,e.saw_commit=false,nil,false
+                return
+            end
+            if profile.bishop and imminent then
+                -- Stay on the bishop, but a committing knight sets this dodge.
+                api.release_attack()
+                e.swing_at,e.swing_seen=nil,nil
+                if e.route_commit_serial~=e.commit_serial then dodge(e,mobs,imminent,false,fixed_blasts(vicinity)) end
                 return
             end
             if profile.bishop or profile.knight then
@@ -1271,11 +1477,7 @@ DST_MCP_Combat = function(api)
                 end
                 local casting=profile.bishop and target.attacking
                 if profile.bishop or not incoming and blocker then
-                    if clockwork_flank(e,target,not imminent and blocker or nil,casting,vicinity,px,pz,t) then
-                        if casting then e.swing_at=nil end
-                        return
-                    end
-                    if casting then return end
+                    if clockwork_flank(e,target,not imminent and blocker or nil,casting,vicinity,px,pz,t) then return end
                 end
             end
             if profile.bishop and e.phase=="evade" and not incoming then
@@ -1287,37 +1489,49 @@ DST_MCP_Combat = function(api)
                 return
             end
         end
+        if e.knight_swing and e.swing_queued and not player:HasTag("attack") then
+            -- A visible idle gap also separates two native swings.
+            e.swing_last_frame=math.huge
+        end
         if player:HasTag("attack") then
-            if pressure and e.swing_queued then
+            if (pressure or e.knight_swing) and e.swing_queued then
                 local name,frame=cue(player)
                 local restarted=name=="atk_pre" and e.swing_last_animation~="atk_pre"
                     or frame and e.swing_last_frame and frame<e.swing_last_frame
                 e.swing_last_animation,e.swing_last_frame=name,frame
                 if not restarted then
                     if incoming or escaping then
-                        clear_spider_swing(e,"Discard pending followup; prior axe use registered")
+                        clear_swing(e,"Discard pending followup; prior axe use registered")
                         dodge(e,mobs,target,escaping==true)
                     end
                     return
                 end
                 e.swing_queued,e.queue_after_registered=nil,nil
+                if e.knight_swing then api.release_attack() end
             end
             if e.swing_at and not e.swing_seen then
                 e.swing_seen=true; e.observed_swings=e.observed_swings+1
+                if e.knight_swing then e.knight_swing_started=t end
                 if not e.swing_target_id or e.swing_target_id==e.target_id then e.cycle_swings=e.cycle_swings+1 end
                 event("swing_observed",{target_id=tostring(e.swing_target_id or e.target_id),cycle_swings=e.cycle_swings})
             end
-            if pressure then
+            if pressure or e.knight_swing then
                 register_axe_use(e)
+                if e.knight_swing and e.swing_registered and (e.knight_requests>=2 or not knight_can_land) then
+                    clear_swing(e,"Knight combo complete; make room for the next strike")
+                    e.knight_requests,e.knight_swing=2,nil
+                    return
+                end
                 if incoming or escaping then
                     api.release_attack()
                     if e.swing_registered then
-                        clear_spider_swing(e,"Registered axe use before required dodge")
+                        clear_swing(e,"Registered axe use before required dodge")
                         dodge(e,mobs,target,escaping==true)
                     end
                 elseif e.swing_registered then
                     local axe=api.axe_state()
                     if dispatch(e,api.attack_held,target.entity) then
+                        if e.knight_swing then e.knight_requests=e.knight_requests+1 end
                         e.attempts=e.attempts+1
                         e.swing_at,e.swing_seen,e.swing_target_id=t,false,target.id
                         e.swing_axe,e.swing_registered=axe,false
@@ -1350,7 +1564,7 @@ DST_MCP_Combat = function(api)
         end
         if t < (e.retry_at or 0) then return end
         if e.swing_at then
-            if pressure then register_axe_use(e) end
+            if pressure or e.knight_swing then register_axe_use(e) end
             if not e.swing_seen and incoming then
                 -- An issued click is not an attack animation. Do not wait for
                 -- its acknowledgement while a visible enemy strike commits.
@@ -1362,6 +1576,11 @@ DST_MCP_Combat = function(api)
             if not e.swing_seen and t-e.swing_at<1.2 then return end
             if not e.swing_seen then event("attack_unconfirmed",{target_id=tostring(e.target_id)}); e.last_error="Native swing was not observed; retrying encounter" end
             if pressure and e.swing_axe and not e.swing_registered then uncertain_axe_receipt(e) end
+            if e.knight_swing then
+                if not e.swing_registered then e.knight_requests=2 end
+                api.release_attack()
+                e.knight_swing,e.swing_queued=nil,nil
+            end
             e.swing_at=nil
             local opening_finished=e.swing_opening and e.swing_seen
             e.swing_opening=nil
@@ -1485,7 +1704,12 @@ DST_MCP_Combat = function(api)
         local can_swing=profile.rook or profile.bishop or profile.knight and target.animation=="taunt"
             or pressure or e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
             and t+budget<(e.punish_until or 0)
-        if can_swing and profile.shadow and visible_alive>1 then
+        local shadow_opening=profile.shadow and not e.pending_shadow_use and not target.shadow_entry_spent
+            and available_shadow(target,player) and api.axe_state()~=nil
+        local shadow_counter=profile.shadow and target.strike_cleared_at and target.shadow_counter_spent~=target.strike_cleared_at
+            and t<target.strike_cleared_at+profile.punish and available_shadow(target,player)
+        if profile.shadow then can_swing=shadow_opening or shadow_counter end
+        if can_swing and profile.shadow and not shadow_opening and visible_alive>1 then
             -- A counter includes the time to close and register it. Bait an
             -- armed second shadow before swinging into its next commitment.
             local window=0.35+math.max(0,e.distance-own_range)/6
@@ -1497,6 +1721,13 @@ DST_MCP_Combat = function(api)
                     can_swing=false; break
                 end
             end
+        end
+        if knight_window then can_swing=knight_can_land and e.knight_requests<2 end
+        if profile.knight and target.animation=="taunt" then
+            -- Hits can interrupt the taunt from frame 30. Leave time to reach
+            -- the edge of melee and land one swing before that opening closes.
+            local close=math.max(0,e.distance-own_range)/6
+            can_swing=(target.frame or 30)/30+close+profile.swing_budget<1
         end
         if not can_swing then
             phase(e,"bait","wait in range for a committed attack")
@@ -1537,6 +1768,8 @@ DST_MCP_Combat = function(api)
         local range=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+mob:GetPhysicsRadius(0)-(large and 0 or 0.5))
         local arrival_attack=e.distance<=range+0.15
         local buffered_approach=arrival_attack and not profile.knight or pressure and target.prefab=="spider" and e.distance<=4
+            or profile.shadow and (shadow_opening or shadow_counter) and e.distance<=5
+            or knight_window and knight_can_land and target.animation=="atk" and e.distance<=4.8
             or (e.prefab=="tallbird" or target.frankenpig) and (e.phase=="punish" or taunt_opening) and e.distance<=5
         if e.distance>range and buffered_approach then
             local ratio=(e.distance-range)/e.distance
@@ -1547,15 +1780,18 @@ DST_MCP_Combat = function(api)
             end
         end
         if e.distance>range and not buffered_approach then
-            local wanted=range
+            -- A moving knight may stop to taunt. Aim just inside melee range
+            -- so a successful approach leaves room for the frame-14 dodge.
+            local wanted=profile.knight and range-0.15 or range
             if e.opening and e.prefab=="tallbird" and target.animation~="taunt" then wanted=4.2 end
             if e.distance<=wanted+0.15 then
                 if player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
                 return
             end
             local ratio=(e.distance-wanted)/e.distance
-            local x,z=large and px+(target.x-px)*ratio or target.x,
-                large and pz+(target.z-pz)*ratio or target.z
+            local stop_at_range=large or profile.knight
+            local x,z=stop_at_range and px+(target.x-px)*ratio or target.x,
+                stop_at_range and pz+(target.z-pz)*ratio or target.z
             if api.ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
             else e.last_error="Approach route blocked; repositioning"; dodge(e,mobs,target,false) end
             return
@@ -1571,7 +1807,8 @@ DST_MCP_Combat = function(api)
                 end
             end
         end
-        if dispatch(e,(pressure or profile.rook) and api.attack_held or api.attack,mob,pressure and e.distance>range+0.15) then
+        local hold=pressure or profile.rook or profile.bishop and e.distance<=range
+        if dispatch(e,hold and api.attack_held or api.attack,mob,pressure and e.distance>range+0.15) then
             if e.herd_return_trigger then
                 e.herd_stats.returned={target_id=tostring(mob.GUID),trigger=e.herd_return_trigger,
                     elapsed=t-e.herd_stats.split.at,world_phase=api.world_phase(),at=t}
@@ -1586,8 +1823,22 @@ DST_MCP_Combat = function(api)
                 phase(e,"opening","visible tallbird hostility windup")
             end
             e.attempts=e.attempts+1; e.swing_at,e.swing_seen=t,false
+            -- A later strike makes any outstanding debit ambiguous.
+            if e.pending_shadow_use then uncertain_axe_receipt(e); e.pending_shadow_use=nil end
+            if profile.shadow then
+                target.shadow_entry_spent=true
+                target.shadow_counter_spent=target.strike_cleared_at
+                e.shadow_opening=shadow_opening and not shadow_counter
+                event(e.shadow_opening and "shadow_opening_requested" or "shadow_counter_requested",
+                    {target_id=tostring(target.id),distance=e.distance,unattributed=e.shadow_opening and e.receipt_uncertain or nil})
+            end
+            if knight_window and target.animation~="taunt" then
+                e.knight_requests=e.knight_requests+1
+                e.knight_swing=api.axe_state()~=nil and not e.receipt_uncertain and target.commit_at or nil
+                e.knight_swing_started=nil
+            end
             e.swing_target_id=target.id
-            e.swing_axe,e.swing_registered=pressure and api.axe_state() or nil,false
+            e.swing_axe,e.swing_registered=(pressure or e.shadow_opening and not e.receipt_uncertain or e.knight_swing) and api.axe_state() or nil,false
             e.next_attack=t+math.max(0.4,player.replica.combat:MinAttackPeriod())
             event("attack_requested",{target_id=tostring(mob.GUID),distance=e.distance,phase=e.phase,
                 window_remaining=e.punish_until and e.punish_until-t or nil,swing_allowance=budget,
