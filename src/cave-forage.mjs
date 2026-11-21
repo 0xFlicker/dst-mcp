@@ -5,6 +5,53 @@ const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
 const list = value => Array.isArray(value) ? value : [];
 
+// Rank destinations already supplied by the visible survey or the walked graph.
+// Nothing here creates a movement edge or declares the ruins discovered.
+export function lichenSearchInterest(observation, navigation) {
+  const origin = observation.player;
+  const landmarks = [...list(observation.structures), ...list(navigation?.structures)].filter(point);
+  function localGroup(predicate) {
+    const sites = landmarks.filter(predicate).sort((a, b) => distance(a, origin) - distance(b, origin));
+    const group = [];
+    for (const site of sites) {
+      if (distance(site, sites[0]) <= 36 && !group.some(other => distance(site, other) < 0.5)) group.push(site);
+    }
+    return group;
+  }
+  const flowers = localGroup(s => ['flower_cave', 'flower_cave_double', 'flower_cave_triple'].includes(s.prefab));
+  const rocks = localGroup(s => /^stalagmite(?:_tall)?(?:_full|_med|_low)?$/.test(s.prefab));
+  const chain = localGroup(s => s.prefab === 'daywalker_pillar')[0];
+  const center = group => ({ x: group.reduce((sum, p) => sum + p.x, 0) / group.length,
+    z: group.reduce((sum, p) => sum + p.z, 0) / group.length });
+  let boundary;
+  if (flowers.length && rocks.length) {
+    const a = center(flowers), b = center(rocks), separation = distance(a, b);
+    if (separation >= 4 && separation <= 60) {
+      const nx = (b.x - a.x) / separation, nz = (b.z - a.z) / separation;
+      const spread = (group, mean) => Math.sqrt(group.reduce((sum, p) =>
+        sum + ((p.x - mean.x) * nx + (p.z - mean.z) * nz) ** 2, 0) / group.length);
+      const confidence = Math.min(1, flowers.length / 3, rocks.length / 3)
+        * Math.max(0, 1 - (spread(flowers, a) + spread(rocks, b)) / separation);
+      boundary = { x: (a.x + b.x) / 2, z: (a.z + b.z) / 2, nx, nz, confidence };
+    }
+  }
+  return candidate => {
+    const mud = candidate.terrain_type === 'MUD' || candidate.terrain_class === 'mud';
+    const fungus = candidate.terrain_type?.startsWith('FUNGUS') || candidate.terrain_class === 'fungus';
+    let score = mud ? 48 : fungus ? 14 : 0;
+    if (chain) score += Math.max(0, 24 - distance(candidate, chain) / 2);
+    if (boundary) {
+      // Both ends of the boundary are hypotheses. The vector between the
+      // opposing landmarks is its normal, not the direction to follow.
+      const dx = candidate.x - boundary.x, dz = candidate.z - boundary.z;
+      const across = Math.abs(dx * boundary.nx + dz * boundary.nz);
+      const beyondSightings = Math.max(0, Math.hypot(dx, dz) - 36);
+      score += boundary.confidence * Math.max(0, 30 - 2 * across - beyondSightings / 2);
+    }
+    return score;
+  };
+}
+
 export function witnessedStairs(observation, navigation) {
   const key = worldNavigationKey(observation.world);
   if (!point(observation.player) || observation.world?.shard !== 'caves' || !key) return null;

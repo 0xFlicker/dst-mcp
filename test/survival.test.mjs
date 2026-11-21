@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { carriedFoodHunger, createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt } from '../src/survival.mjs';
 import { createNavigation, observeNavigation, blockNavigationEdge, commitNavigationPlan, snapshotNavigation, restoreNavigation, guardSiteOnApproach } from '../src/navigation.mjs';
+import { lichenSearchInterest } from '../src/cave-forage.mjs';
 
 function recipe(product, ingredients, extra = {}) {
   return { product, ingredients: Object.entries(ingredients).map(([prefab, amount]) => ({ prefab, amount })), can_build: true, known: true, ...extra };
@@ -104,6 +105,111 @@ test('bounded bulb forage equips a light even at lit plants and returns to its o
   state.targets = [{ ...plant, x: 26 }];
   state.exploration_points = [{ x: 28, z: 0 }];
   assert.equal(planSurvival(state, goal, memory).status, 'blocked', 'Exhaustion at the marked exit must report an actual inventory shortfall.');
+});
+
+const lichenScout = { type: 'scout', prefab: 'lichen' };
+
+function caveScoutState() {
+  const state = observation();
+  state.world = { id: 'cavern', shard: 'caves', day: 5, phase: 'day' };
+  addItem(state, 'lantern', { equipped: 'hands', percent: 0.85 });
+  state.exploration_points = [{ x: 12, z: 0, passable: true }, { x: 0, z: 12, passable: true }];
+  return state;
+}
+
+test('lichen scout completes only for a rooted plant seen now in the caves', () => {
+  const state = caveScoutState();
+  const plant = { prefab: 'lichen', target_id: 'plant', x: 7, z: 1 };
+  const memory = createSurvivalMemory(state, lichenScout, { ...createNavigation(), structures: [plant] });
+  state.targets = [{ prefab: 'cutlichen', action: 'PICKUP', product: 'cutlichen', target_id: 'cut', x: 4, z: 0 }];
+  state.structures = [{ prefab: 'daywalker_pillar', target_id: 'chain', x: 0, z: 22 }, { ...plant, x: 80 }];
+  assert.deepEqual(planSurvival(state, lichenScout, memory).command, { verb: 'move_to', args: { x: 0, z: 12 } });
+  state.structures.push(plant);
+  assert.deepEqual(planSurvival(state, lichenScout, memory).target, plant);
+  assert.equal(planSurvival(state, lichenScout, memory).status, 'succeeded');
+  state.world.shard = 'surface';
+  assert.equal(planSurvival(state, lichenScout, memory).status, 'blocked');
+});
+
+test('lichen scout follows the light flower and stalagmite boundary in either direction far from stairs', () => {
+  for (const sign of [1, -1]) {
+    const state = caveScoutState();
+    state.player.x = 160;
+    state.structures = [{ prefab: 'cave_exit', x: 0, z: 0 }, { prefab: 'flower_cave_double', x: 150, z: 0 }];
+    const memory = createSurvivalMemory(state, lichenScout, {
+      ...createNavigation(), structures: [{ prefab: 'stalagmite_tall_low', x: 170, z: 0 }],
+    });
+    state.exploration_points = [{ x: 172, z: 0, passable: true }, { x: 160, z: sign * 12, passable: true }];
+    const step = planSurvival(state, lichenScout, memory);
+    assert.deepEqual(step.command, { verb: 'move_to', args: { x: 160, z: sign * 12 } });
+    assert.equal(step.exploration.need, 'lichen');
+  }
+});
+
+test('lichen boundary confidence requires distinct, separated patches on both sides', () => {
+  const flowers = [-6, 0, 6].map(z => ({ prefab: 'flower_cave_triple', x: -10, z }));
+  const rocks = [-6, 0, 6].map(z => ({ prefab: 'stalagmite_med', x: 10, z }));
+  const interest = (sites, remembered = []) => lichenSearchInterest({ player: { x: 0, z: 0 }, structures: sites },
+    { structures: remembered })({ x: 0, z: 12 });
+  const lonePair = [flowers[1], rocks[1]];
+  const fromLonePair = interest(lonePair);
+  const fromPatches = interest([...flowers, ...rocks]);
+  const fromOverlap = interest([...flowers, ...rocks,
+    { prefab: 'flower_cave', x: 9, z: 0 }, { prefab: 'stalagmite_full', x: -9, z: 0 }]);
+  assert.ok(fromPatches > fromLonePair && fromPatches > fromOverlap);
+  assert.equal(interest(lonePair, lonePair), fromLonePair);
+  assert.ok(Math.abs(interest(lonePair, lonePair.map(p => ({ ...p, x: p.x + 0.1 }))) - fromLonePair) < 0.1);
+});
+
+test('lichen scout prefers observed mud to fungi and rejects blocked segments', () => {
+  const state = caveScoutState();
+  state.exploration_points = [
+    { x: -12, z: 0, terrain_type: 'MUD', passable: false },
+    { x: 12, z: 0, terrain_class: 'fungus', passable: true },
+    { x: 0, z: 12, terrain_type: 'MUD', passable: true },
+  ];
+  assert.deepEqual(planSurvival(state, lichenScout).command.args, { x: 0, z: 12 });
+  state.obstacles = [{ x: 0, z: 5, clearance: 2 }];
+  assert.deepEqual(planSurvival(state, lichenScout).command.args, { x: 12, z: 0 });
+});
+
+test('lichen scout refuels an exhausted lantern and maintains its bulb and food reserve while travelling', () => {
+  const state = caveScoutState();
+  const lantern = state.inventory.items[0];
+  const bulb = addItem(state, 'lightbulb');
+  lantern.percent = 0;
+  assert.deepEqual(planSurvival(state, lichenScout).command,
+    { verb: 'refuel_lantern', args: { item_id: lantern.item_id, fuel_id: bulb.item_id } });
+  lantern.percent = 0.9;
+  const flower = { prefab: 'flower_cave', action: 'PICK', product: 'lightbulb', target_id: 'flower', x: 4, z: 0,
+    distance: 4, approach: { reachable: true } };
+  state.targets = [{ ...flower, target_id: 'blocked', x: 1, distance: 1, approach: { reachable: false } }, flower];
+  assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'harvest', args: { target_id: 'flower' } });
+  state.inventory.counts.lightbulb = 3;
+  assert.equal(planSurvival(state, lichenScout).command.verb, 'move_to');
+  state.targets = [{ ...flower, prefab: 'cave_banana_tree', product: 'cave_banana', target_id: 'banana' }];
+  assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'harvest', args: { target_id: 'banana' } });
+  const snack = addItem(state, 'cave_banana', { hunger_value: 12.5, can_eat: true });
+  state.player.hunger.current = 22;
+  assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'eat', args: { item_id: snack.item_id } });
+});
+
+test('cave nutrition weighs the actual sanity cost against healing, safer calories, and starvation', () => {
+  const state = caveScoutState();
+  state.player.health.current = 105;
+  state.player.sanity = { current: 90, percent: 0.45 };
+  const cap = addItem(state, 'blue_cap', { can_eat: true, hunger_value: 12.5, health_value: 20, sanity_value: -15 });
+  assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'eat', args: { item_id: cap.item_id } });
+  state.player.sanity = { current: 62, percent: 0.31 };
+  assert.equal(planSurvival(state, lichenScout).command.verb, 'move_to');
+  assert.equal(carriedFoodHunger(state), 0);
+  state.player.hunger.current = 10;
+  const raw = addItem(state, 'cutlichen', { can_eat: true, hunger_value: 12.5, health_value: 3, sanity_value: -5 });
+  addItem(state, 'monstermeat', { can_eat: true, hunger_value: 18.75, health_value: -20, sanity_value: -15 });
+  assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'eat', args: { item_id: raw.item_id } });
+  assert.equal(carriedFoodHunger(state), 25);
+  const banana = addItem(state, 'cave_banana', { can_eat: true, hunger_value: 12.5, health_value: 1, sanity_value: 0 });
+  assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'eat', args: { item_id: banana.item_id } });
 });
 
 test('charcoal gathering retrieves the base torch, lights only a surveyed isolated tree, then waits, chops and picks up', () => {
@@ -4235,4 +4341,46 @@ test('golden tools use remembered gold before remote conversion inputs and searc
   const field = run();
   assert.equal(field.exploration.need, 'goldnugget');
   assert.deepEqual(field.command.args, { x: 36, z: 12 });
+});
+
+test('lichen scout keeps passive clockworks out of its route without attacking them', () => {
+  const state = caveScoutState();
+  state.threats = [{prefab:'knight', target_id:'monster', distance:4, x:4, z:0, attackable:true, targeting_player:false}];
+  state.exploration_points = [{x:12,z:0,passable:true},{x:-12,z:0,passable:true}];
+  const step = planSurvival(state, lichenScout);
+  assert.deepEqual(step.command, {verb:'move_to',args:{x:-12,z:0}});
+  assert.equal(step.combat_target, undefined);
+});
+
+test('lichen scout fights a proven single pursuer only with worn armor, a weapon and verified covering light', () => {
+  const state = caveScoutState();
+  state.threats = [{prefab:'crawlinghorror', target_id:'shadow', distance:3, x:3, z:0, attackable:true, targeting_player:true}];
+  state.targets = state.threats;
+  state.exploration_points = [{x:-12,z:0,passable:true}];
+  state.lights = [{x:0,z:0,radius:8}];
+  addItem(state,'axe',{equipped:'hands',percent:1});
+  const suit=addItem(state,'armorwood',{equipped:'body',percent:.9});
+  assert.deepEqual(planSurvival(state,lichenScout).command,{verb:'attack',args:{target_id:'shadow'}});
+  suit.percent=.08;
+  const escape=planSurvival(state,lichenScout);
+  assert.equal(escape.safety,'retreat');
+  assert.equal(escape.command.verb,'equip');
+  suit.percent=.9;
+  state.lights=[];
+  assert.notEqual(planSurvival(state,lichenScout).command.verb,'attack');
+  state.lights=[{x:0,z:0,radius:8}];
+  state.threats.push({...state.threats[0],target_id:'second',prefab:'terrorbeak'});
+  assert.notEqual(planSurvival(state,lichenScout).command.verb,'attack');
+});
+
+test('lichen scout waits through a boxed-in pursuer and takes a newly observed short widening leg', () => {
+  const state = caveScoutState();
+  state.threats=[{prefab:'rook',target_id:'r',distance:3,x:3,z:0,targeting_player:true,attackable:true}];
+  state.exploration_points=[{x:-4,z:0,passable:true}];
+  state.obstacles=[{x:-2,z:0,clearance:1}];
+  assert.equal(planSurvival(state,lichenScout).status,'waiting');
+  state.obstacles=[];
+  const widen=planSurvival(state,lichenScout);
+  assert.deepEqual(widen.command,{verb:'move_to',args:{x:-4,z:0}});
+  assert.equal(widen.safety,'retreat');
 });

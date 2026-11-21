@@ -6,7 +6,7 @@ import { mkdtemp, mkdir, readFile, rename, rm, symlink, unlink, writeFile } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fengari from 'fengari';
-import { ConsoleMessages, CONTROL_MARKER, TRIAL_MARKER, operationLua, validateOperation, scenarios } from '../scripts/server-operations.mjs';
+import { ConsoleMessages, CONTROL_MARKER, TRIAL_MARKER, operationConsoleRecords, operationLua, validateOperation, scenarios } from '../scripts/server-operations.mjs';
 import { archiveSaveState, captureTrialBaseline, claimServerStorage, restoreTrialBaselineAfterExit, ServerController, verifyTrialManifest } from '../scripts/server-controller.mjs';
 import { progressionOperation, verifyProgressionRestoration } from '../scripts/server-progression.mjs';
 import { CaveCluster } from '../scripts/server-caves.mjs';
@@ -364,6 +364,44 @@ test('all fixed trial templates compile as Lua', () => {
   }
 });
 
+test('large native arena commands cross the console in short acknowledged lines and execute once', async () => {
+  const q={id:'load',op:'trial_spawn',run_id:'run',round_id:'round',scenario:'clockwork_trio',distance:12,bearing:0};
+  const records=operationConsoleRecords(q,{trial:true});
+  assert.ok(records.length>2);
+  assert.ok(records.every(r=>Buffer.byteLength(r.source)<3800 && !r.source.includes('\n')));
+  const {server,child,writes}=fakeController(true);
+  try{
+    const result=server.request(q);
+    for(const [index,record] of records.entries()){
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(writes.length,index+1);
+      assert.equal(writes[index],record.source+'\n');
+      child.stdout.write(CONTROL_MARKER+JSON.stringify({id:record.id,ok:true,result:index===records.length-1?{spawned:true}:undefined})+'\n');
+    }
+    assert.deepEqual(await result,{spawned:true});
+    assert.deepEqual(await server.request(q),{spawned:true});
+    assert.equal(writes.length,records.length);
+  }finally{child.emit('exit',0,null);}
+
+  const chunks=records.slice(0,-1);
+  const final=records.at(-1).source;
+  // Compile the exact reconstructed program; stop at its missing world with
+  // a short parseable negative acknowledgment instead of echoing the source.
+  runLua(`
+    print=function()end
+    json={encode_compliant=function(v)LAST=v;return "{}" end,decode=function()return {id="load",run_id="run"} end}
+    local compiled
+    loadstring=function(s,n) compiled=s;return load(s,n) end
+    ${chunks.slice(0,-1).map(r=>r.source).join('\n')}
+    ${final}
+    assert(not LAST.ok and LAST.id=="load" and not compiled and LAST.error:find("Incomplete console program"))
+    ${chunks.map(r=>r.source).join('\n')}
+    ${final}
+    assert(compiled==[==[${operationLua(q,{trial:true})}]==])
+    assert(LAST.ok==false and LAST.id=="load" and #LAST.error<450 and LAST.error:find("Trial identity"))
+  `);
+});
+
 test('single beefalo fixture rejects a nearby herd member before spawning', () => {
   const source = operationLua({ id: 'fixture', op: 'trial_spawn', run_id: 'run', round_id: 'round', scenario: 'beefalo', distance: 12, bearing: 0 }, { trial: true });
   runLua(`
@@ -407,6 +445,85 @@ test('independent evaluator credits fixture deaths only to the trial survivor', 
     assert(_DST_MCP_TRIAL.round.kills==3 and _DST_MCP_TRIAL.round.player_kills==1)
   `);
 });
+
+for (const scenario of ['shadow_trio', 'clockwork_trio']) {
+  test(`scored ${scenario} preserves native behavior and accounts for the cause of each death`, () => {
+    const make = op => operationLua({ id: op, op, run_id:'run', round_id:'round',
+      ...(op === 'trial_spawn' ? { scenario, distance:12, bearing:0 } : {}) }, { trial:true });
+    const prefabs = scenarios[scenario].map(p => JSON.stringify(p)).join(',');
+    runLua(`
+      local req={id="trial_spawn",op="trial_spawn",run_id="run",round_id="round",scenario="${scenario}",distance=12,bearing=0,prefabs={${prefabs}}}
+      json={decode=function() return req end,encode_compliant=function(v) LAST=v;return "{}" end}
+      print=function() end; GetTime=function() return 1 end
+      _DST_MCP_TRIAL={run_id="run"}
+      local original={1,2}; TUNING={SANITYMONSTERS_MAXPOP=original}
+      local sanity={current=200,sets=0,IsInsanityMode=function() return true end,IsInsane=function(s)return s.current<35 or nil end,
+        SetPercent=function(s,v) s.sets=s.sets+1; s.current=v*200 end}
+      local p={prefab="wilson",components={sanity=sanity,health={IsDead=function() return false end}},
+        HasTag=function()return false end, Transform={GetWorldPosition=function()return 0,0,0 end},
+        ListenForEvent=function(self,name,fn)self[name]=fn end, RemoveEventCallback=function()end,
+        DoPeriodicTask=function(self,_,fn)self.sample=fn;return {Cancel=function()self.cancelled=true end} end}
+      AllPlayers={p}
+      local nearby={};local mobs={}
+      TheSim={FindEntities=function(_,x,y,z,r,must) if must then return nearby else return {} end end}
+      TheWorld={ismastersim=true,state={phase="day"},Map={IsPassableAtPoint=function()return true end},Pathfinder={IsClear=function()return true end}}
+      SpawnPrefab=function(name)
+        local mob={prefab=name,GUID=#mobs+1,components={health={IsDead=function(s)return s.dead==true end},combat={target=p}},
+          IsValid=function()return true end,Transform={SetPosition=function(self,x,y,z)self.x=x;self.z=z end},
+          ListenForEvent=function(self,name,fn)self[name]=fn end}
+        mobs[#mobs+1]=mob; nearby[#nearby+1]=mob;return mob
+      end
+      ${make('trial_spawn')}
+      assert(LAST.ok);local round=_DST_MCP_TRIAL.round
+      if req.scenario=="shadow_trio" then
+        assert(sanity.sets==1 and sanity.current==0 and TUNING.SANITYMONSTERS_MAXPOP[2]==0)
+        mobs[1].components.health.dead=true;mobs[1].death(mobs[1],{afflicter=p});mobs[1].onremove(mobs[1])
+        mobs[2].onremove(mobs[2]);sanity.current=40
+        nearby[#nearby+1]={prefab="terrorbeak"};p.sample();p.sample()
+        assert(round.shadow.initial_sanity==0 and round.shadow.sanity==40 and round.shadow.insane==false)
+        assert(round.shadow.removed_alive==1 and round.shadow.extra_shadows==1 and round.kills==1 and round.player_kills==1)
+      else
+        assert(sanity.sets==0 and mobs[3].Transform.x>mobs[2].Transform.x and mobs[3].Transform.z==mobs[2].Transform.z)
+        local knight,bishop,rook=mobs[1],mobs[2],mobs[3]
+        for _,mob in ipairs(mobs) do
+          mob.Transform.GetWorldPosition=function(t)return t.x,0,t.z end
+          mob.GetPhysicsRadius=function()return 0.5 end
+        end
+        rook.sg={HasStateTag=function(s,tag)return s.charging and tag=="running_collides" end}
+        rook.components.combat.GetHitRange=function()return 2 end
+        rook.Transform.GetRotation=function()return 0 end
+        rook.GetAngleToPoint=function(_,x,y,z)return x>=rook.Transform.x and 0 or 180 end
+        DiffAngle=function(a,b)return math.abs(a-b) end
+        bishop.Transform:SetPosition(rook.Transform.x+2,0,rook.Transform.z)
+        knight.Transform:SetPosition(rook.Transform.x-1,0,rook.Transform.z)
+        local charges=round.clockwork.charges
+        p.sample();assert(charges.samples==0 and next(charges.closest_forward)==nil)
+        rook.sg.charging=true;p.sample()
+        local pass=charges.closest_forward["3:2"]
+        assert(charges.samples==1 and pass.in_range and pass.distance==2 and pass.reach==2.5 and pass.angle==0)
+        assert(pass.rook_x==rook.Transform.x and pass.target_x==bishop.Transform.x and pass.heading==0)
+        assert(not pass.rook_targeting_defender and not pass.defender_targeting_rook and not charges.closest_forward["3:1"])
+        bishop.Transform:SetPosition(rook.Transform.x+3,0,rook.Transform.z)
+        knight.components.health.dead=true;knight.Transform:SetPosition(rook.Transform.x+1,0,rook.Transform.z)
+        p.sample();assert(charges.closest_forward["3:2"]==pass and not charges.closest_forward["3:1"] and round.clockwork.rook_hits==0)
+        mobs[2].attacked(mobs[2],{attacker=p,damageresolved=27})
+        mobs[1].attacked(mobs[1],{attacker=mobs[3],damageresolved=60})
+        mobs[2].attacked(mobs[2],{attacker={prefab="rook"},damageresolved=60})
+        mobs[2].attacked(mobs[2],{attacker=mobs[3],damageresolved=0})
+        mobs[1].death(mobs[1],{afflicter=mobs[3]});mobs[2].death(mobs[2],{afflicter={prefab="rook"}});mobs[3].death(mobs[3],{afflicter=p})
+        p.attacked(p,{attacker=mobs[3],damageresolved=9})
+        assert(round.clockwork.first_wilson_hit=="bishop" and round.clockwork.rook_hits==1 and round.clockwork.rook_damage==60)
+        assert(round.clockwork.hits_on_wilson.rook==1 and round.clockwork.rook_kills==1 and round.kills==3 and round.player_kills==1)
+      end
+      req.id="trial_score";req.op="trial_score"; ${make('trial_score')}
+      assert(LAST.ok and LAST.result.targets and LAST.result.player_kills==1)
+      req.id="trial_end";req.op="trial_end"; ${make('trial_end')}
+      assert(LAST.ok and TUNING.SANITYMONSTERS_MAXPOP==original)
+      assert(p.cancelled)
+      if req.scenario=="shadow_trio" then assert(sanity.sets==1 and sanity.current==40) end
+    `);
+  });
+}
 
 test('dusk herd fixture observes natural shared pursuit, a split before either death, and the phase of a confirmed counter-hit', () => {
   const q = { id:'fixture', op:'trial_spawn', run_id:'run', round_id:'round', scenario:'beefalo_pair_dusk', distance:12, bearing:0 };

@@ -77,6 +77,10 @@ test('the native cookpot verifies four deposited ingredients, one Cook request, 
   runHarness(t, 'test/mod-cooking.lua');
 });
 
+test('client-visible shadow and clockwork cues drive approach, dodge, counter and reacquisition', t => {
+  runHarness(t, 'test/mod-ruins-combat.lua');
+});
+
 test('mod starts in a restricted Lua environment and emits valid external JSON', t => {
   const packets = runHarness(t);
   if (!packets) return;

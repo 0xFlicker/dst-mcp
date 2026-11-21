@@ -47,6 +47,42 @@ test('group scoring requires every client-observed kill as well as independent d
   assert.equal(scoreAttempt(inputs).outcome, 'death');
 });
 
+test('natural sanity recovery and despawns never earn another shadow kill', () => {
+  const shadow = { initial_sanity:0, sanity:40, insane:false, pursuing:0, removed_alive:1, extra_shadows:0 };
+  const server = { kills:2, player_kills:2, hits:0, healing:0, player_dead:false, shadow };
+  const inputs = { scenario:'shadow_trio', server, final:observed(), timedOut:false, actionResults:[],
+    observedDeaths:[{prefab:'crawlinghorror',target_id:'1'},{prefab:'terrorbeak',target_id:'2'}] };
+  const recovered = scoreAttempt(inputs);
+  assert.equal(recovered.outcome,'sanity_recovered');assert.equal(recovered.victory,false);
+  assert.equal(recovered.client_confirmed_kills,2);
+  server.kills++;server.player_kills++;shadow.removed_alive=0;
+  inputs.observedDeaths.push({prefab:'crawlinghorror',target_id:'3'});
+  assert.equal(scoreAttempt(inputs).outcome,'low_damage_win');
+  server.hits=10;
+  const costly=scoreAttempt(inputs);
+  assert.equal(costly.outcome,'win');assert.equal(costly.victory,true);
+  shadow.extra_shadows=1;
+  assert.equal(scoreAttempt(inputs).outcome,'failed');
+});
+
+test('clockwork trio initiates on the bishop and distinguishes assisted and armored wins', async () => {
+  const mobs = ['rook','bishop','knight'].map((prefab,index)=>({prefab,target_id:String(index+1),distance:index+5,attackable:true}));
+  assert.equal(selectObservedTarget({mobs},'clockwork_trio').prefab,'bishop');
+  const server = { kills:3, player_kills:2, hits:4, damage:37, healing:0, player_dead:false,
+    clockwork:{first_wilson_hit:'bishop', rook_hits:1, rook_kills:1, hits_on_wilson:{rook:3,bishop:1}} };
+  const input = { scenario:'clockwork_trio', server, final:observed(), timedOut:false, actionResults:[], observedDeaths:mobs };
+  const win = scoreAttempt(input);
+  assert.equal(win.victory,true);assert.equal(win.outcome,'armored_tank_win');
+  assert.equal(win.server_player_kills,2);assert.equal(win.clockwork.rook_kills,1);assert.equal(win.damage,37);
+  let resets=0;
+  const series=await runTrialSeries({attempt:async()=>({...win,build:{sha256:'stable'}}),restore:async()=>{resets++;}}, {scenario:input.scenario,attempts:2});
+  assert.equal(resets,2);assert.equal(series.failed,false);assert.equal(series.consecutive_low_damage_wins,0);
+  input.observedDeaths.pop();
+  assert.equal(scoreAttempt(input).outcome,'win');
+  server.clockwork.rook_kills=0;
+  assert.equal(scoreAttempt(input).victory,false);
+});
+
 test('house trial hammers the observed house before engaging only the visibly transformed resident', () => {
   const observation = observed();
   const house = { prefab: 'pighouse', action: 'HAMMER', approach: { reachable: true }, target_id: 'house' };

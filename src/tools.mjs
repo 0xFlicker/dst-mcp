@@ -23,7 +23,8 @@ const shoppingGoals = [
 const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('forage_near_stairs'), product: z.enum(products), count: z.number().int().min(1).max(80),
     radius: z.number().min(12).max(96).default(48) }),
-  z.object({ type: z.literal('scout'), prefab: z.enum(['spider', 'cave_entrance']) }),
+  z.object({ type: z.literal('scout'), prefab: z.enum(['spider', 'cave_entrance', 'lichen'])
+    .describe('Scout lichen to explore caves until Wilson sees a rooted lichen plant. This outing has no stair radius.') }),
   z.object({ type: z.literal('retreat') }),
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
   z.object({ type: z.literal('survive'), until_day: z.number().int().min(1).max(10000).optional() }),
@@ -118,10 +119,13 @@ export function createMcp(bridge) {
   register('dst_unequip', 'Return one currently equipped item to inventory through its native action. Requires observed removal from equipment and retention in inventory.', {
     item_id: entity,
   }, args => bridge.command('unequip', args));
+  register('dst_refuel_lantern', 'Use one carried light bulb on a carried lantern. Confirms the bulb was consumed and the same lantern gained fuel.', {
+    item_id: entity, fuel_id: entity,
+  }, args => bridge.command('refuel_lantern', args));
   register('dst_eat', 'Eat one observed edible inventory item through its native action. The local survival planner chooses safe foods; manual calls select the item explicitly.', {
     item_id: entity,
   }, args => bridge.command('eat', args));
-  register('dst_attack', 'Fight one currently observed butterfly, spider/warrior, hound variant, frog, pig, tallbird, or beefalo through native walking/attacks and local kiting. Natural death is a recorded trial outcome. The client owns approach, attack timing, recovery and safe disengagement, including during bridge transport loss. Explicit stop and physical manual input revoke control; an action deadline requests disengagement. Disappearance alone is not a kill.', {
+  register('dst_attack', 'Engage an observed attackable target, including sanity shadows and clockworks. The client controls approach, attack timing and dodges. Explicit stop and manual input revoke control. A kill needs an observed death.', {
     target_id: entity,
   }, args => bridge.command('attack', args));
   register('dst_toss_torch', 'Toss the equipped torch onto nearby revealed ground through Wilson\'s native skill. Requires the active Torch Toss skill and observed stationary light for success. Use dst_harvest to recover the landed torch.', {

@@ -1,0 +1,41 @@
+{
+  "platform": "macOS Steam client",
+  "lag_compensation_off": true,
+  "setting": "Controlled arena with Wilson, an axe and a log suit. Each scored attempt began on the restored baseline with 150 health. Both the client and an independent server evaluator recorded outcomes.",
+  "unscored_setup": [
+    {
+      "stage": "fixture spawn",
+      "scenario": "crawlinghorror",
+      "outcome": "unscored",
+      "reason": "The spawn acknowledgement timed out. Wilson remained at 150 health and 200 sanity. The trial had no verified target, player attack or evaluator result."
+    },
+    {
+      "stage": "join",
+      "outcome": "no round started",
+      "reason": "Joining timed out before preparation completed. The server shut down and restored its prepared baseline."
+    }
+  ],
+  "interpretation": {
+    "kills": "Wilson kills are server-attributed. Evaluator kills include all fixture deaths. Client kills require an observed death.",
+    "shadow": "A blink wait records temporary target loss. Sanity recovery requires Wilson alive, restored sanity, no pursuit and an uncleared fixture. Zero pursuit after a kill alone cannot establish sanity recovery. A null insanity field means the evaluator omitted the flag.",
+    "damage": "Damage is the cumulative resolved damage reported by the evaluator and can exceed starting health on a fatal hit. Rook collateral counts damage to another fixture clockwork.",
+    "builds": "Batches are grouped by the recorded controller build, in order of first use. Spawn variants distinguish initial approach distance and bearing."
+  },
+  "builds": [
+    {
+      "batch": 1,
+      "adapter": "0.11.0",
+      "rounds": [
+        {"scenario":"crawlinghorror","party":["crawlinghorror"],"spawn_variant":1,"result":"low_damage_win","fixture_cleared":true,"hits_received":0,"damage_received":0,"healing":0,"health_end":150,"kills":{"wilson":1,"evaluator":1,"client":1},"shadow":{"sanity_start":0,"sanity_end":15,"insane_end":true,"pursuing_end":0,"removed_alive":0,"additional_shadows":0,"blink_wait_in_retained_trace":true}},
+        {"scenario":"clockwork_trio","party":["knight","bishop","rook"],"spawn_variant":1,"result":"death","fixture_cleared":false,"hits_received":10,"damage_received":183,"healing":0,"health_end":0,"kills":{"wilson":0,"evaluator":0,"client":0},"clockwork":{"first_hit_by_wilson":"bishop","hits_on_wilson":{"bishop":5,"knight":2,"rook":3},"rook_collateral":{"hits":0,"damage":0,"kills":0}}},
+        {"scenario":"terrorbeak","party":["terrorbeak"],"spawn_variant":1,"result":"low_damage_win","fixture_cleared":true,"hits_received":1,"damage_received":10,"healing":0,"health_end":140,"kills":{"wilson":1,"evaluator":1,"client":1},"shadow":{"sanity_start":0,"sanity_end":33,"insane_end":true,"pursuing_end":0,"removed_alive":0,"additional_shadows":0,"blink_wait_in_retained_trace":true}},
+        {"scenario":"shadow_pair","party":["crawlinghorror","terrorbeak"],"spawn_variant":1,"result":"failed","fixture_cleared":true,"hits_received":10,"damage_received":88,"healing":0,"health_end":62,"kills":{"wilson":2,"evaluator":2,"client":2},"kill_order":[{"species":"crawlinghorror","by":"Wilson"},{"species":"terrorbeak","by":"Wilson"}],"shadow":{"sanity_start":0,"sanity_end":39.18,"insane_end":null,"pursuing_end":0,"removed_alive":0,"additional_shadows":0,"blink_wait_in_retained_trace":true,"hits_on_wilson":{"terrorbeak":8,"crawlinghorror":2}}},
+        {"scenario":"clockwork_pair","party":["knight","bishop"],"spawn_variant":1,"result":"death","fixture_cleared":false,"hits_received":11,"damage_received":180,"healing":0,"health_end":0,"kills":{"wilson":0,"evaluator":0,"client":0},"clockwork":{"first_hit_by_wilson":"bishop","hits_on_wilson":{"knight":8,"bishop":3},"rook_collateral":{"hits":0,"damage":0,"kills":0}}},
+        {"scenario":"shadow_trio","party":["crawlinghorror","crawlinghorror","terrorbeak"],"spawn_variant":1,"result":"death","fixture_cleared":false,"hits_received":12,"damage_received":188,"healing":0,"health_end":0,"kills":{"wilson":0,"evaluator":0,"client":0},"shadow":{"sanity_start":0,"sanity_end":0,"insane_end":true,"pursuing_end":0,"removed_alive":0,"additional_shadows":0,"blink_wait_in_retained_trace":false,"hits_on_wilson":{"crawlinghorror":2,"terrorbeak":10}}},
+        {"scenario":"knight","party":["knight"],"spawn_variant":1,"result":"low_damage_win","fixture_cleared":true,"hits_received":0,"damage_received":0,"healing":0,"health_end":150,"kills":{"wilson":1,"evaluator":1,"client":1},"clockwork":{"first_hit_by_wilson":"knight","hits_on_wilson":{},"rook_collateral":{"hits":0,"damage":0,"kills":0}}},
+        {"scenario":"bishop","party":["bishop"],"spawn_variant":1,"result":"low_damage_win","fixture_cleared":true,"hits_received":1,"damage_received":12,"healing":0,"health_end":138,"kills":{"wilson":1,"evaluator":1,"client":1},"clockwork":{"first_hit_by_wilson":"bishop","hits_on_wilson":{"bishop":1},"rook_collateral":{"hits":0,"damage":0,"kills":0}}},
+        {"scenario":"rook","party":["rook"],"spawn_variant":1,"result":"armored_tank_win","fixture_cleared":true,"hits_received":8,"damage_received":72,"healing":0,"health_end":78,"kills":{"wilson":1,"evaluator":1,"client":1},"clockwork":{"first_hit_by_wilson":"rook","hits_on_wilson":{"rook":8},"rook_collateral":{"hits":0,"damage":0,"kills":0}}}
+      ]
+    }
+  ]
+}

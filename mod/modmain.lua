@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.10.0"
+local adapter_version = "0.11.1"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -59,6 +59,7 @@ local products = {
     backpack = "backpack", butterflywings = "butterflywings", butter = "butter",
     torch = "torch", lantern = "lantern", lightbulb = "lightbulb", charcoal = "charcoal", meatballs = "meatballs", meat = "meat", pigskin = "pigskin", boards = "boards", cutstone = "cutstone",
     transistor = "transistor", livinglog = "livinglog", green_cap = "green_cap", blue_cap = "blue_cap",
+    lichen = "cutlichen", cutlichen = "cutlichen", cave_banana_tree = "cave_banana", cave_banana = "cave_banana",
 }
 local mushroom_caps = {green_mushroom = "green_cap", blue_mushroom = "blue_cap"}
 for prefab, cap in pairs(mushroom_caps) do products[prefab] = cap end
@@ -82,8 +83,10 @@ local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "sho
 local supported_recipes = {}
 for _, name in ipairs(recipe_names) do supported_recipes[name] = true end
 local combat_species = {butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true,
-    hound = true, firehound = true, icehound = true, frog = true, pigman = true}
-local defensive_species = {spider = true, spider_warrior = true, hound = true, firehound = true, icehound = true}
+    hound = true, firehound = true, icehound = true, frog = true, pigman = true,
+    crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
+    knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true}
+local function is_sanity_shadow(prefab) return prefab == "crawlinghorror" or prefab == "terrorbeak" end
 local weapons = {hammer = 1, pickaxe = 2, goldenpickaxe = 2, axe = 3, goldenaxe = 3, spear = 4, hambat = 5}
 local hammer_products = {pighead = {"pigskin", "twigs"}, pighouse = {"pigskin", "boards", "cutstone"}}
 -- Dens are visible landmarks for an explicitly chosen hunt, never automatic
@@ -93,7 +96,11 @@ local structure_names = {researchlab = true, researchlab2 = true, campfire = tru
     livingtree = true, livingtree_halloween = true}
 local cave_destinations = {cave_entrance_open = "caves", cave_exit = "surface"}
 local site_landmarks = {multiplayer_portal = true, multiplayer_portal_moonrock = true, wormhole = true,
-    cave_entrance = true, cave_entrance_open = true, cave_exit = true, rock_moon = true, rock_moon_shell = true}
+    cave_entrance = true, cave_entrance_open = true, cave_exit = true, rock_moon = true, rock_moon_shell = true,
+    lichen = true, daywalker_pillar = true, mushtree_tall = true, mushtree_medium = true, mushtree_small = true,
+    stalagmite = true, stalagmite_full = true, stalagmite_med = true, stalagmite_low = true,
+    stalagmite_tall = true, stalagmite_tall_full = true, stalagmite_tall_med = true, stalagmite_tall_low = true}
+for prefab in pairs(bulb_plants) do site_landmarks[prefab] = true end
 -- Public species definitions are available to the client; never read a
 -- creature/item's authoritative edible, health, fuel, or AI components.
 local function food_values(prefab)
@@ -108,6 +115,8 @@ local function food_values(prefab)
     if prefab == "seeds_cooked" then return tuning.CALORIES_TINY / 2, tuning.HEALING_TINY, 0 end
     if prefab == "butterflywings" then return tuning.CALORIES_TINY, tuning.HEALING_MEDSMALL, 0 end
     if prefab == "meatballs" then return tuning.CALORIES_SMALL * 5, tuning.HEALING_SMALL, tuning.SANITY_TINY end
+    if prefab == "blue_cap" then return tuning.CALORIES_SMALL, tuning.HEALING_MED, -tuning.SANITY_MED end
+    if prefab == "cutlichen" then return tuning.CALORIES_SMALL, tuning.HEALING_SMALL, -tuning.SANITY_TINY end
     if prefab == "butter" then return tuning.CALORIES_MED, tuning.HEALING_LARGE, 0 end
 end
 -- These visible creatures can proactively attack Wilson without the generic
@@ -547,6 +556,7 @@ local terrain_classes = {
     ROCKY = "rocky", METEOR = "rocky", GRASS = "grassland", SAVANNA = "savanna",
     FOREST = "forest", DECIDUOUS = "forest", MARSH = "marsh", DIRT = "dirt",
     DESERT_DIRT = "desert", ROAD = "road", WOODFLOOR = "floor", CARPET = "floor", CHECKER = "floor",
+    MUD = "mud", FUNGUS = "fungus", FUNGUSRED = "fungus", FUNGUSGREEN = "fungus",
 }
 local map_survey = nil
 
@@ -771,7 +781,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "drop_light", "cook_meatballs"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "drop_light", "cook_meatballs", "refuel_lantern"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
@@ -876,10 +886,6 @@ local function observe()
                 end
                 state.structures[#state.structures + 1] = record
             end
-            if combat_species[entity.prefab] and not entity:HasTag("isdead") then
-                record.action, record.attackable = "ATTACK", action_for(entity, "ATTACK") ~= nil
-                state.targets[#state.targets + 1] = record
-            end
             -- The ordinary and guard prefabs keep their identities across
             -- transformation. The native werepig tag changes with the form.
             local werepig = (entity.prefab == "pigman" or entity.prefab == "pigguard") and entity:HasTag("werepig")
@@ -890,7 +896,7 @@ local function observe()
             local targeting_player = combat and combat.GetTarget and combat:GetTarget() == player or false
             record.targeting_player, record.attacking = targeting_player, entity:HasTag("attack")
             local hostile = entity:HasTag("hostile")
-            if hostile and (entity.prefab == "crawlinghorror" or entity.prefab == "terrorbeak") then
+            if hostile and is_sanity_shadow(entity.prefab) then
                 -- These sanity shadows always carry the hostile tag, including
                 -- harmless hallucinations. Their native client predicate uses
                 -- replicated sanity/target state and is also used by the native
@@ -898,17 +904,23 @@ local function observe()
                 hostile = entity:HostileToPlayerTest(player)
             end
             local aggressive = werepig or hazard_species[entity.prefab] == true
+            local fightable = combat_species[entity.prefab] and not entity:HasTag("isdead")
+                and (not is_sanity_shadow(entity.prefab) or hostile or targeting_player)
+            if fightable then
+                record.action, record.attackable = "ATTACK", action_for(entity, "ATTACK") ~= nil
+                state.targets[#state.targets + 1] = record
+            end
             if (hostile or aggressive or targeting_player) and not entity:HasTag("isdead") then
                 record.targeting_player = targeting_player
                 record.hazard = targeting_player and "attacking_player" or aggressive and "aggressive_species" or "hostile_tag"
-                record.attackable = combat_species[entity.prefab] == true and action_for(entity, "ATTACK") ~= nil
+                record.attackable = record.attackable == true
                 state.threats[#state.threats + 1] = record
             end
             if entity ~= player and (combat or entity:HasTag("animal") or entity:HasTag("monster")) then
                 state.mobs[#state.mobs + 1] = {target_id = tostring(entity.GUID), prefab = entity.prefab,
                     x = tx, z = tz, distance = record.distance, targeting_player = targeting_player, werepig = record.werepig, frankenpig = record.frankenpig,
                     dead = entity:HasTag("isdead"), attacking = entity:HasTag("attack"), busy = entity:HasTag("busy"), moving = entity:HasTag("moving"),
-                    attackable = combat_species[entity.prefab] == true and action_for(entity, "ATTACK") ~= nil,
+                    attackable = record.attackable == true,
                     hostile = hostile or aggressive or targeting_player}
             end
         end
@@ -991,9 +1003,11 @@ local function release_combat_attack()
     end
 end
 
-local function perform(action, target, x, z, right, held)
+local function perform(action, target, x, z, right, held, interrupt_swing)
     local _, controller = require_player()
-    if controller:IsBusy() then error("Player is busy; wait for the current animation") end
+    if controller:IsBusy() and not (interrupt_swing and action.action==G.ACTIONS.WALKTO and G.ThePlayer:HasTag("attack")) then
+        error("Player is busy; wait for the current animation")
+    end
     release_combat_attack()
     controller:ClearActionHold()
     if not controller.ismastersim then
@@ -1536,8 +1550,8 @@ combat = new_combat({
         return false, "light_pending"
     end,
     clearance = combat_clearance,
-    move = function(x,z)
-        perform(G.BufferedAction(G.ThePlayer,nil,G.ACTIONS.WALKTO,nil,G.Vector3(x,0,z)),nil,x,z)
+    move = function(x,z,interrupt_swing)
+        perform(G.BufferedAction(G.ThePlayer,nil,G.ACTIONS.WALKTO,nil,G.Vector3(x,0,z)),nil,x,z,nil,nil,interrupt_swing)
     end,
     attack = function(target)
         local action = action_for(target,"ATTACK")
@@ -1826,6 +1840,17 @@ local function update_action()
             finish(job.id, "succeeded", {product = job.product, consumed = job.before - count, hunger_before = job.hunger_before,
                 hunger_after = hunger_after, health_before = job.health_before, health_after = health_after})
         end
+    elseif job.verb == "refuel_lantern" then
+        local held = inventory()
+        if (held.counts.lightbulb or 0) == job.before - 1 then
+            for _, item in ipairs(held.items) do
+                if item.item_id == job.item_id and item.percent and item.percent > job.fuel_before then
+                    finish(job.id, "succeeded", {item_id = job.item_id, consumed = 1, fuel = "lightbulb",
+                        fuel_before = job.fuel_before, fuel_after = item.percent})
+                    break
+                end
+            end
+        end
     elseif job.verb == "cook_meatballs" then
         local result = cooking.update(job)
         if result then finish(job.id, "succeeded", result) end
@@ -2111,6 +2136,23 @@ local function execute(command)
             native_item_action(item, command.verb == "equip" and "EQUIP" or command.verb == "unequip" and "UNEQUIP" or "EAT")
             active = job
         end
+    elseif command.verb == "refuel_lantern" then
+        local player, controller = require_player()
+        local lamp, item = owned_item(args.item_id)
+        local bulb = owned_item(args.fuel_id)
+        if lamp.prefab ~= "lantern" or bulb.prefab ~= "lightbulb" or not item.percent or item.percent >= 1 then
+            error("Choose a carried lantern below full fuel and a carried light bulb")
+        end
+        local inv = player.replica.inventory
+        if inventory_busy(player) or controller:IsBusy() or inv:GetActiveItem() then error("Wait for idle hands before refueling") end
+        local action = controller:GetItemUseAction(bulb, lamp)
+        if not action or action.action ~= G.ACTIONS.ADDFUEL and action.action ~= G.ACTIONS.ADDWETFUEL then
+            error("The native inventory action cannot fuel this lantern")
+        end
+        local job = {id = command.id, verb = command.verb, item_id = item.item_id, before = inventory().counts.lightbulb,
+            fuel_before = item.percent, deadline = now() + 8}
+        inv:ControllerUseItemOnItemFromInvTile(lamp, bulb)
+        active = job
     elseif command.verb == "cook_meatballs" then
         active = cook_meatballs(command)
     elseif command.verb == "drop_light" then
@@ -2214,6 +2256,10 @@ local function execute(command)
         local health = player.replica.health
         if command.verb == "attack" then
             if not combat_species[target.prefab] then error("Unsupported observed combat species") end
+            if is_sanity_shadow(target.prefab) and not target:HostileToPlayerTest(player)
+                and not (target.replica.combat and target.replica.combat:GetTarget() == player) then
+                error("The observed sanity shadow is harmless to this survivor")
+            end
             if target:HasTag("isdead") then error("Target is already dead") end
             if not health or health:GetCurrent() <= 0 then error("Combat requires a living survivor") end
             local hands = inventory().equipped.hands

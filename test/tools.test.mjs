@@ -46,7 +46,7 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 27);
+    assert.equal(tools.length, 28);
     assert.ok(tools.some(tool => tool.name === 'dst_viewer_map'));
     assert.equal((await client.callTool({ name: 'dst_viewer_map', arguments: { enabled: 'yes' } })).isError, true);
     for (const enabled of [true, false]) {
@@ -54,7 +54,7 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
       assert.deepEqual(result.structuredContent, { enabled });
       assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.viewer_map_enabled, enabled);
     }
-    for (const name of ['dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
+    for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
     const bad = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'anything' } });
@@ -89,6 +89,33 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   }
 });
 
+test('MCP lichen scout returns a witnessed plant through planning and delegated task status', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'cave-scout-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    const plant = { prefab: 'lichen', target_id: '21', x: 4, z: 3 };
+    const snapshot = { session: 'cave-scout', lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 0, z: 0, health: { current: 130 } }, world: { id: 'under', shard: 'caves' },
+      structures: [plant], targets: [], threats: [], inventory: { counts: {}, items: [] },
+    } };
+    bridge.exchange({ ...snapshot, seq: 1 });
+    const goal = { type: 'scout', prefab: 'lichen' };
+    const preview = await client.callTool({ name: 'dst_plan', arguments: { goal } });
+    assert.deepEqual(preview.structuredContent.plan.target, plant);
+    const task = await client.callTool({ name: 'dst_task_start', arguments: { goal } });
+    bridge.exchange({ ...snapshot, seq: 2 });
+    const done = await client.callTool({ name: 'dst_task_status', arguments: { id: task.structuredContent.id } });
+    assert.equal(done.structuredContent.task.status, 'succeeded');
+    assert.deepEqual(done.structuredContent.task.plan.target, plant);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
 test('light drop and crock-pot tools retain a single command ID through delivery and native completion', async () => {
   const bridge = new GameBridge(), server = createMcp(bridge);
   const client = new Client({ name: 'camp-test', version: '1' });
@@ -102,6 +129,7 @@ test('light drop and crock-pot tools retain a single command ID through delivery
     frame();
     for (const [verb, args, receipt] of [
       ['drop_light', { item_id: '12' }, { target_id: '12', prefab: 'lantern', lit: true }],
+      ['refuel_lantern', {item_id: '12', fuel_id: '13'}, {item_id: '12', consumed: 1, fuel_before: 0.4, fuel_after: 0.59}],
       ['cook_meatballs', { target_id: '24' }, { target_id: '24', product: 'meatballs', gained: 1 }],
     ]) {
       const queued = await client.callTool({ name: 'dst_' + verb, arguments: args });

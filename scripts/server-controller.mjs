@@ -5,7 +5,7 @@ import { join, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { localRoot, resolveGamePaths } from './paths.mjs';
-import { ConsoleMessages, operationLua, validateOperation } from './server-operations.mjs';
+import { ConsoleMessages, operationConsoleRecords, validateOperation } from './server-operations.mjs';
 import { CaveCluster } from './server-caves.mjs';
 
 export async function verifyTrialManifest(storageRoot) {
@@ -227,6 +227,21 @@ export class ServerController extends EventEmitter {
     this.pending.clear();
   }
 
+  sendRecord(record, request, timeoutMs) {
+    return new Promise((resolveResult, rejectResult) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(record.id);
+        const reason = record.id === request.id ? 'outcome is unknown. Do not retry with a new id.' : 'the operation was not dispatched.';
+        rejectResult(new Error(`Server ${request.op} acknowledgment timed out; ${reason}`));
+      }, timeoutMs);
+      this.pending.set(record.id, { op: request.op, resolve: resolveResult, reject: rejectResult, timer });
+      this.child.stdin.write(record.source + '\n', error => {
+        if (!error) return;
+        clearTimeout(timer); this.pending.delete(record.id); rejectResult(error);
+      });
+    });
+  }
+
   request(input, { timeoutMs = 30_000 } = {}) {
     const request = validateOperation({ ...input, id: input?.id ?? randomUUID() }, { trial: Boolean(this.trialManifest) });
     if (request.run_id && request.run_id !== this.trialManifest?.run_id) return Promise.reject(new Error('Trial operation run_id differs from the verified manifest.'));
@@ -237,15 +252,11 @@ export class ServerController extends EventEmitter {
       if (this.exited || this.stopping && request.op !== 'shutdown') throw new Error('The owned server is not accepting operations.');
       if (request.op === 'rollback' && !this.trialManifest) await archiveSaveState(this.clusterPath, join(this.storageRoot, 'rollback-evidence', request.id), request);
       if (request.op === 'shutdown') { this.stopping = true; this.armShutdownTimeout(); }
-      const source = operationLua(request, { trial: Boolean(this.trialManifest) });
-      const result = await new Promise((resolveResult, rejectResult) => {
-        const timer = setTimeout(() => { this.pending.delete(request.id); rejectResult(new Error(`Server ${request.op} acknowledgment timed out; outcome is unknown. Do not retry with a new id.`)); }, timeoutMs);
-        this.pending.set(request.id, { op: request.op, resolve: resolveResult, reject: rejectResult, timer });
-        this.child.stdin.write(source + '\n', error => {
-          if (!error) return;
-          clearTimeout(timer); this.pending.delete(request.id); rejectResult(error);
-        });
-      });
+      let result;
+      for (const record of operationConsoleRecords(request, { trial: Boolean(this.trialManifest) })) {
+        if (this.exited || (this.stopping && request.op !== 'shutdown')) throw new Error('The owned server stopped before the operation was dispatched.');
+        result = await this.sendRecord(record, request, timeoutMs);
+      }
       this.emit('operation', { request, result }); return result;
     });
     this.queue = promise.catch(() => {});

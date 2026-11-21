@@ -846,6 +846,7 @@ local crawling_horror = entity(2080, "crawlinghorror", 4, 0)
 local terrorbeak = entity(2081, "terrorbeak", 5, 0)
 for _, shadow in ipairs({crawling_horror, terrorbeak}) do
     shadow.tags.hostile, shadow.tags.shadowcreature = true, true
+    shadow.action = "ATTACK"
     shadow.replica.combat = {GetTarget = function() return shadow_target end}
     shadow.HostileToPlayerTest = function(_, observer)
         assert(observer == player, "Shadow hostility must be relative to the current player")
@@ -866,7 +867,7 @@ packet = exchange(nil)
 assert(#packet.observation.threats == 4, "Aggressive sanity shadows were hidden")
 for _, threat in ipairs(packet.observation.threats) do
     if threat.prefab == "crawlinghorror" or threat.prefab == "terrorbeak" then
-        assert(threat.attackable == false, "Shadow filtering broadened supported combat")
+        assert(threat.attackable == true, "A hostile, natively targetable shadow should be fightable")
     end
 end
 shadow_hostile, shadow_target = false, player
@@ -877,10 +878,11 @@ crawling_horror.tags.isdead, terrorbeak.tags.isdead, shadow_hostile = true, true
 packet = exchange(nil)
 assert(#packet.observation.threats == 2, "Dead shadows must not remain danger signals")
 crawling_horror.tags.isdead = nil
+shadow_hostile = false
 before = #dispatched
-exchange({id = "shadow-attack-still-unsupported", verb = "attack", args = {target_id = "2080"}})
+exchange({id = "shadow-attack-harmless", verb = "attack", args = {target_id = "2080"}})
 packet = exchange(nil)
-assert(result(packet, "shadow-attack-still-unsupported").status == "failed" and #dispatched == before)
+assert(result(packet, "shadow-attack-harmless").status == "failed" and #dispatched == before)
 
 -- Native backpack crafting with an occupied body slot produces a ground item.
 -- Existing visible or owned backpacks cannot masquerade as this new output.
@@ -1047,7 +1049,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.10.0" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.11.1" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -1101,6 +1103,26 @@ do
         equips.hands, items[5] = lantern, nil
         local recovered = result(exchange(nil), "recover-lantern").result
         assert(recovered.product == "lantern" and recovered.gained == 1)
+        local bulb = entity(7114, "lightbulb")
+        local remaining, transfers = 40, 0
+        lantern.replica.inventoryitem.classified.percentused.value = function() return remaining end
+        G.ACTIONS.ADDFUEL = {id = "ADDFUEL"}
+        controller.GetItemUseAction = function(_, fuel, target)
+            assert(fuel == bulb and target == lantern)
+            return {action = G.ACTIONS.ADDFUEL}
+        end
+        inv.ControllerUseItemOnItemFromInvTile = function(_, target, fuel)
+            assert(fuel == bulb and target == lantern)
+            transfers = transfers + 1
+        end
+        items[5] = bulb
+        exchange({id = "refuel-lit-lantern", verb = "refuel_lantern", args = {item_id = "2114", fuel_id = "7114"}})
+        assert(transfers == 1)
+        items[5] = nil
+        pending("refuel-lit-lantern")
+        remaining = 59
+        local refueled = result(exchange(nil), "refuel-lit-lantern").result
+        assert(refueled.consumed == 1 and refueled.fuel_before == 0.4 and refueled.fuel_after == 0.59 and transfers == 1)
         G.TheWorld.state.phase = "day"
         items[5], equips.hands = torch, lantern
         torch.tags.INLIMBO, torch.action = true, nil

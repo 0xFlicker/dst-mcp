@@ -270,10 +270,13 @@ test('a command is not successful until the mod confirms its outcome', () => {
   assert.equal(b.action(job.id).status, 'succeeded');
 });
 test('join completes only after the game actually reaches the next lifecycle', () => {
-  const b = new GameBridge();
+  let now = 0;
+  const b = new GameBridge({clock: () => now});
   b.exchange(packet('a', 1, 'frontend'));
   const job = b.command('join', { host: '127.0.0.1', port: 10999 });
   b.exchange(packet('a', 2, 'frontend', [{ id: job.id, status: 'succeeded', result: { connection_started: true } }]));
+  assert.equal(b.action(job.id).status, 'connecting');
+  now = 60_000; // The Mac can still be downloading world data after the first 45 seconds.
   assert.equal(b.action(job.id).status, 'connecting');
   b.exchange(packet('b', 1, 'loading'));
   assert.equal(b.action(job.id).status, 'connecting');

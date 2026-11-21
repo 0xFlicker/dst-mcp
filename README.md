@@ -94,6 +94,16 @@ Two bulbs, three twigs and two ropes make a lantern at an alchemy engine.
 Use `dst_drop_light` to leave the torch at base. Wilson can carry the lit
 lantern while traveling and set it on the ground to free his hand for an axe.
 
+For a longer cave expedition, start `dst_task_start` underground with the
+following goal. Wilson searches revealed ground for a rooted lichen plant.
+Mud, chained pillars, light flowers and stalagmites influence his route.
+Only a current sighting of lichen completes the search. The task can pick
+bulbs, refuel the lantern and gather food as it explores.
+
+```json
+{"goal":{"type":"scout","prefab":"lichen"}}
+```
+
 ## Connect an MCP client
 
 Use Streamable HTTP at:
@@ -133,10 +143,11 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_toss_torch` | Use Wilson's active Torch Toss skill to establish observed stationary light |
 | `dst_ignite` | Light a currently observed isolated tree after native clearance checks |
 | `dst_drop_light` | Set down an owned torch or lantern by item ID. The lantern receipt confirms light at the drop site. |
+| `dst_refuel_lantern` | Use a carried light bulb on a carried lantern. Verify that the bulb stack decreases and the same lantern gains fuel. |
 | `dst_cook_meatballs` | Load a visible crock pot with one raw monster meat and three suitable fillers, then cook and harvest. Use `dst_eat` on the resulting inventory item. |
 | `dst_recipes` | Read ingredients, technology, and crafting availability; `supported` distinguishes executable recipes |
 | `dst_plan` | Preview a survival goal and its next action or blocker |
-| `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, spider scouting, retreat, or health recovery |
+| `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, scouting, cave foraging, retreat, or health recovery |
 | `dst_task_status` | Inspect goal progress and recent action evidence |
 | `dst_play_start` / `dst_play_status` | Arm startup, continuous survival, and autumn milestone progression; inspect outcomes |
 | `dst_stop` | Disarm automatic play, cancel its task/action, and stop controls |

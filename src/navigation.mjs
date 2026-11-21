@@ -25,10 +25,12 @@ const landmarkWork = {
   livingtree: ['CHOP', 'DIG'], livingtree_halloween: ['CHOP', 'DIG'],
 };
 const cavePortal = { surface: 'cave_entrance_open', caves: 'cave_exit' };
-const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab) || baseLandmarks.has(prefab) || prefab === cavePortal.caves;
+const caveLandmarks = new Set(['cave_exit', 'lichen', 'daywalker_pillar']);
+const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab) || baseLandmarks.has(prefab) || caveLandmarks.has(prefab);
 const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
 const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 4
-  : ['multiplayer_portal', 'multiplayer_portal_moonrock'].includes(target.prefab) ? 3
+  : ['multiplayer_portal', 'multiplayer_portal_moonrock', 'cave_exit'].includes(target.prefab) ? 3
+  : caveLandmarks.has(target.prefab) ? 2
   : target.prefab === 'livingtree' || target.prefab === 'livingtree_halloween' ? 2
   : landmarkWork[target.prefab] || baseLandmarks.has(target.prefab) ? 1 : 0;
 const stationSurveyRadius = 64;

@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import { localRoot, projectRoot } from './paths.mjs';
 import { setupServer } from './server-setup.mjs';
 import { captureTrialBaseline, startGameServer, verifyTrialManifest } from './server-controller.mjs';
-import { scenarios } from './server-operations.mjs';
+import { isClockwork, isSanityShadow, scenarios } from './server-operations.mjs';
 import { isBeefaloPair, ObservedBeefaloPair, scoreHerdSplit } from './beefalo-pair.mjs';
 import { computeRuntimeBuild, runtimeFiles } from '../src/runtime-build.mjs';
 
@@ -60,7 +60,9 @@ export function selectObservedTarget(observation, scenario) {
     .filter(target => wanted.includes(target.prefab) && target.attackable === true && target.dead !== true
       && (scenario !== 'frankenpig_house' || isFrankenPig(target))
       && target.target_id != null && Number.isFinite(target.distance) && target.distance <= 35);
-  candidates.sort((a, b) => a.distance - b.distance);
+  const bishopFirst = wanted.includes('bishop') && wanted.some(prefab => prefab !== 'bishop');
+  candidates.sort((a, b) => (bishopFirst ? Number(b.prefab === 'bishop') - Number(a.prefab === 'bishop') : 0)
+    || a.distance - b.distance);
   return candidates[0] ?? null;
 }
 
@@ -121,14 +123,32 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
     && house.hammer_hits > 0 && house.house_loot?.pigskin >= 2 && house.resident_loot?.pigskin >= 1
     && house.resident_loot?.monstermeat >= 2 && actionResults.some(a => a.status === 'succeeded' && a.result?.action === 'HAMMER' && a.result.depleted));
   const herd = isBeefaloPair(scenario) ? scoreHerdSplit(scenario, pair, server) : null;
-  const won = Boolean(server) && (!herd || herd.complete) && houseComplete && !timedOut && !server.player_dead && health > 0 && server.kills >= wanted
-    && server.player_kills >= wanted && clientKills >= wanted && nativeCleared && final?.inventory?.equipped?.body?.prefab === 'armorwood'
+  const shadowRound = isSanityShadow(scenarios[scenario][0]);
+  const shadow = server?.shadow;
+  const clean = !shadowRound || (shadow?.initial_sanity === 0 && shadow.extra_shadows === 0);
+  const regainedSanity = shadowRound && clean && shadow.insane === false && shadow.pursuing === 0
+    && !server.player_dead && health > 0 && nativeCleared && server.kills < wanted;
+  const clockworkRound = isClockwork(scenarios[scenario][0]);
+  const clockwork = clockworkRound ? server?.clockwork : null;
+  const rookKills = clockwork?.rook_kills ?? 0;
+  const victory = Boolean(server && !timedOut && !server.player_dead && health > 0 && server.kills === wanted
+    && server.player_kills + rookKills === wanted);
+  const confirmedWin = victory && clean && (!herd || herd.complete) && houseComplete && clientKills >= wanted && nativeCleared;
+  const lowDamage = confirmedWin && final?.inventory?.equipped?.body?.prefab === 'armorwood'
     && Number.isFinite(server.hits) && server.hits <= maxHits && server.healing === 0;
-  return { outcome: won ? 'low_damage_win' : timedOut ? 'timeout' : server?.player_dead || health === 0 ? 'death' : server ? 'failed' : 'unscored',
-    hits: server?.hits ?? null, healing: server?.healing ?? null, hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null, client_confirmed_kills: clientKills,
-    ...(herd && { herd }), required_kills: wanted, health, armor: final?.inventory?.equipped?.body?.percent ?? null,
+  const armoredTank = confirmedWin && scenarios[scenario].includes('rook') && clockwork?.hits_on_wilson?.rook > 0
+    && server.hits > maxHits && server.healing === 0;
+  return { outcome: lowDamage ? 'low_damage_win' : armoredTank ? 'armored_tank_win' : timedOut ? 'timeout'
+    : server?.player_dead || health === 0 ? 'death' : regainedSanity ? 'sanity_recovered'
+    : (shadowRound && confirmedWin) || (clockworkRound && victory) ? 'win' : server ? 'failed' : 'unscored',
+    victory, hits: server?.hits ?? null, damage: server?.damage ?? null, healing: server?.healing ?? null,
+    hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null,
+    client_confirmed_kills: clientKills,
+    ...(herd && { herd }), ...(shadow && { shadow }), ...(clockwork && { clockwork }), required_kills: wanted, health, armor: final?.inventory?.equipped?.body?.percent ?? null,
     axe: final?.inventory?.equipped?.hands?.percent ?? null, elapsed: server?.elapsed ?? null };
 }
+
+export const passedTrial = outcome => outcome === 'low_damage_win' || outcome === 'armored_tank_win';
 
 export function detectTrialInterruption({ state, expectedSession, action, ownerIds = [] }) {
   const local = state?.observation?.local_control;
@@ -162,10 +182,10 @@ export async function runTrialSeries(trial, { scenario, attempts, continueAfterF
     if (result.interruption) break;
     try { await trial.restore(); }
     catch (error) { if (!trial.interruption) throw error; break; }
-    if (result.outcome !== 'low_damage_win' && !continueAfterFailure) break;
+    if (!passedTrial(result.outcome) && !continueAfterFailure) break;
   }
   return { consecutive_low_damage_wins: consecutive, interruption: trial.interruption ?? lastResult?.interruption ?? null,
-    failed: Boolean(trial.interruption) || lastResult?.outcome !== 'low_damage_win' };
+    failed: Boolean(trial.interruption) || !passedTrial(lastResult?.outcome) };
 }
 
 export class CombatTrial {
@@ -303,8 +323,11 @@ export class CombatTrial {
     const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false;
     const originalSeq = Math.max(0, ...combatTrace(before.observation).map(row => row.seq));
     const pair = isBeefaloPair(scenario) ? new ObservedBeefaloPair(originalSeq) : null;
-    const houseDeaths = new Map();
-    let houseFinishedAt;
+    const visibleDeaths = new Map();
+    const prefabs = scenarios[scenario];
+    const shadowOrClockwork = isSanityShadow(prefabs[0]) || isClockwork(prefabs[0]);
+    const priorCorpses = new Set((before.observation.mobs ?? []).filter(m => m.dead).map(m => String(m.target_id)));
+    let houseFinishedAt, missingSince;
     this.roundSession = before.session; this.roundOwnerIds = ownerIds;
     this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant });
     await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
@@ -321,14 +344,19 @@ export class CombatTrial {
         if (this.interruption) break;
         if (state.lifecycle === 'ghost' || state.observation.player?.health?.current <= 0) break;
         if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Usable client telemetry was lost during the scored trial.');
-        if (pair) {
-          if (state.observation.player?.movement_prediction !== false) throw Error('Lag Compensation changed during the pair trial.');
-          pair.observe(state.observation, combatTrace(state.observation));
-        }
-        if (scenario === 'frankenpig_house') {
+        if (state.observation.player?.movement_prediction !== false) throw Error('Lag Compensation changed during the trial.');
+        if (pair) pair.observe(state.observation, combatTrace(state.observation));
+        if (scenario === 'frankenpig_house' || shadowOrClockwork) {
           for (const row of combatTrace(state.observation)) {
-            if (row.seq > originalSeq && row.event === 'death_observed' && isFrankenPig(row) && row.target_id != null)
-              houseDeaths.set(String(row.target_id), row);
+            if (row.seq > originalSeq && row.event === 'death_observed' && row.target_id != null
+              && (scenario === 'frankenpig_house' ? isFrankenPig(row) : prefabs.includes(row.prefab)))
+              visibleDeaths.set(String(row.target_id), row);
+          }
+          if (isClockwork(prefabs[0])) {
+            for (const mob of state.observation.mobs ?? []) {
+              if (mob.dead && mob.target_id != null && prefabs.includes(mob.prefab) && !priorCorpses.has(String(mob.target_id)))
+                visibleDeaths.set(String(mob.target_id), { target_id: mob.target_id, prefab: mob.prefab });
+            }
           }
         }
         if (action) {
@@ -349,7 +377,7 @@ export class CombatTrial {
             }
             // The observation preceding this terminal receipt may still describe
             // its owner. Read a new one before issuing any house follow-up.
-            if (pair || scenario === 'frankenpig_house') { await sleep(100); continue; }
+            if (pair || scenario === 'frankenpig_house' || shadowOrClockwork) { await sleep(100); continue; }
           }
         }
         const encounter = state.observation.local_control?.encounter;
@@ -372,7 +400,7 @@ export class CombatTrial {
               }
             } else if (!pair.ids.length && Date.now() - started > 10_000) throw Error('Both initial beefalo must become visible to Wilson.');
           } else if (scenario === 'frankenpig_house') {
-            if (houseFinishedAt && (houseDeaths.size || actions.some(a => a.result?.killed && a.result.confirmed_kills?.some(isFrankenPig)))) break;
+            if (houseFinishedAt && (visibleDeaths.size || actions.some(a => a.result?.killed && a.result.confirmed_kills?.some(isFrankenPig)))) break;
             const control = state.observation.local_control;
             if (state.active_action || state.autonomy?.owner_id || control?.owner_id || control?.paused
               || (houseFinishedAt && Date.now() - houseFinishedAt < 500)) { await sleep(100); continue; }
@@ -393,8 +421,14 @@ export class CombatTrial {
             }
           } else {
             const target = selectObservedTarget(state.observation, scenario);
-            if (target) { this.requireUninterrupted(); action = await this.call('dst_attack', { target_id: String(target.target_id) }); ownerIds.push(action.owner_id ?? action.id); }
-            else if (actions.length) break;
+            if (target) {
+              missingSince = undefined;
+              this.requireUninterrupted(); action = await this.call('dst_attack', { target_id: String(target.target_id) }); ownerIds.push(action.owner_id ?? action.id);
+            } else if (actions.length) {
+              // Shadows can briefly disappear while teleporting between attacks.
+              missingSince ??= Date.now();
+              if (!isSanityShadow(prefabs[0]) || visibleDeaths.size >= prefabs.length || Date.now() - missingSince >= 3500) break;
+            }
             else if (Date.now() - started > 5000) throw new Error('Spawned fixture did not become a visible attackable client target.');
           }
         }
@@ -442,9 +476,9 @@ export class CombatTrial {
     }
     failure ??= this.interruption?.reason ?? null;
     const pairEvidence = pair?.evidence();
-    const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...houseDeaths.values()];
+    const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...visibleDeaths.values()];
     const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence });
-    if (failure && score.outcome === 'low_damage_win') score.outcome = 'failed';
+    if (failure && passedTrial(score.outcome)) score.outcome = 'failed';
     const result = { round_id: roundId, scenario, variant, started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
       ...score, outcome: this.interruption ? 'interrupted' : score.outcome, interruption: this.interruption,
       failure, fixture_ready: fixtureReady, build, adapter: before.observation.adapter?.version, lag_compensation_off: before.observation.player.movement_prediction === false, actions, observed_deaths: observedDeaths, evaluator: evaluated,

@@ -2,6 +2,7 @@
 // This module never accepts Lua source from its caller.
 export const CONTROL_MARKER = 'DST_MCP_CONTROL:';
 export const TRIAL_MARKER = 'DST_MCP_TRIAL:';
+const solitarySpecies = ['crawlinghorror', 'terrorbeak', 'knight', 'bishop', 'rook'];
 export const scenarios = Object.freeze({
   spider: ['spider'],
   spiders: ['spider', 'spider', 'spider'],
@@ -12,7 +13,17 @@ export const scenarios = Object.freeze({
   beefalo_pair: ['beefalo', 'beefalo'],
   beefalo_pair_dusk: ['beefalo', 'beefalo'],
   frankenpig_house: ['pigman'],
+  ...Object.fromEntries(solitarySpecies.flatMap(prefab => [
+    [prefab, [prefab]], [`${prefab}_pair`, [prefab, prefab]], [`${prefab}_trio`, [prefab, prefab, prefab]],
+  ])),
+  shadow_pair: ['crawlinghorror', 'terrorbeak'],
+  shadow_trio: ['crawlinghorror', 'crawlinghorror', 'terrorbeak'],
+  clockwork_pair: ['knight', 'bishop'],
+  clockwork_trio: ['knight', 'bishop', 'rook'],
 });
+
+export const isSanityShadow = prefab => prefab === 'crawlinghorror' || prefab === 'terrorbeak';
+export const isClockwork = prefab => prefab === 'knight' || prefab === 'bishop' || prefab === 'rook';
 
 const idPattern = /^[A-Za-z0-9_-]{1,100}$/;
 export function validateOperation(input, { trial = false } = {}) {
@@ -161,18 +172,22 @@ assert(not state.round, "Restore baseline before spawning another round")
 assert(TheWorld.state.phase == "day", "Combat fixture requires daylight")
 local pair = q.scenario == "beefalo_pair" or q.scenario == "beefalo_pair_dusk"
 local dusk = q.scenario == "beefalo_pair_dusk"
+local shadows = q.prefabs[1] == "crawlinghorror" or q.prefabs[1] == "terrorbeak"
+local clockworks = q.prefabs[1] == "knight" or q.prefabs[1] == "bishop" or q.prefabs[1] == "rook"
 local px, py, pz = p.Transform:GetWorldPosition()
 local angle = q.bearing * math.pi / 180
 local cx, cz = px + math.cos(angle) * q.distance, pz + math.sin(angle) * q.distance
 for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, (pair or q.scenario == "beefalo") and 70 or 35)) do
   local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity:HasTag("monster") or entity:HasTag("hostile")
+  if shadows and entity:HasTag("shadowcreature") or clockworks and entity:HasTag("chess") then interfering = true end
   if q.scenario == "frankenpig_house" and (entity.prefab == "pighouse" or entity.prefab == "pigman") then interfering = true end
   assert(entity == p or not interfering or entity:HasTag("isdead"), "Existing nearby creature would contaminate this isolated fixture")
 end
 local positions = {}
 for i, prefab in ipairs(q.prefabs) do
-  local offset = not pair and #q.prefabs > 1 and (i - 2) * 2.5 or 0
+  local offset = not pair and (i - (#q.prefabs + 1) / 2) * 2.5 or 0
   local back = pair and (i - 1) * 12 or 0
+  if q.scenario == "clockwork_trio" and prefab == "rook" then offset, back = 0, 6 end
   local x, z = cx + math.cos(angle) * back - math.sin(angle) * offset, cz + math.sin(angle) * back + math.cos(angle) * offset
   assert(TheWorld.Map:IsPassableAtPoint(x, 0, z), "Fixture position is not passable land")
   assert(TheWorld.Pathfinder:IsClear(px, 0, pz, x, 0, z, {ignorewalls = false, ignorecreep = true, allowocean = false}), "Fixture approach is obstructed")
@@ -202,10 +217,47 @@ local function event(kind, data)
   data = data or {}; data.kind = kind; data.run_id = q.run_id; data.round_id = q.round_id; data.elapsed = GetTime() - round.started
   print("${TRIAL_MARKER}" .. json.encode_compliant(data))
 end
+local shadow_mobs = {}
+local clockwork_mobs, fixture_rooks = {}, {}
+if clockworks then
+  round.clockwork = {rook_hits = 0, rook_damage = 0, rook_kills = 0, hits_on_wilson = {}}
+end
+if shadows then
+  local sanity = assert(p.components.sanity, "Wilson needs native sanity for this fixture")
+  assert(sanity:IsInsanityMode() and not sanity.inducedinsanity and not sanity.inducedlunacy, "Trial requires natural sanity")
+  local original_population = TUNING.SANITYMONSTERS_MAXPOP
+  TUNING.SANITYMONSTERS_MAXPOP = {0, 0}
+  round.restore_population = function() TUNING.SANITYMONSTERS_MAXPOP = original_population end
+  sanity:SetPercent(0)
+  assert(sanity.current == 0 and sanity:IsInsane(), "Trial failed to reach zero sanity")
+  local outsiders = {}
+  local evidence = {initial_sanity = sanity.current, removed_alive = 0, extra_shadows = 0}
+  round.shadow = evidence
+  round.sample_shadows = function()
+    local x, y, z = p.Transform:GetWorldPosition()
+    for _, mob in ipairs(TheSim:FindEntities(x, y, z, 40, {"shadowcreature"}, {"INLIMBO", "isdead"})) do
+      if (mob.prefab == "terrorbeak" or mob.prefab == "crawlinghorror") and not shadow_mobs[mob] and not outsiders[mob] then
+        outsiders[mob] = true; evidence.extra_shadows = evidence.extra_shadows + 1
+        event("unexpected_shadow", {prefab = mob.prefab})
+      end
+    end
+    evidence.sanity, evidence.insane, evidence.pursuing = sanity.current, sanity:IsInsane() == true, 0
+    for mob in pairs(shadow_mobs) do
+      if mob:IsValid() and not mob.components.health:IsDead() and mob.components.combat.target == p then
+        evidence.pursuing = evidence.pursuing + 1
+      end
+    end
+  end
+end
 round.onhit = function(_, data)
   if round.ended then return end
   round.hits = round.hits + 1
   round.damage = round.damage + (data and data.damageresolved or 0)
+  local attacker = data and data.attacker
+  if clockworks and clockwork_mobs[attacker] then
+    local counts = round.clockwork.hits_on_wilson
+    counts[attacker.prefab] = (counts[attacker.prefab] or 0) + 1
+  end
   event("player_hit", {hits = round.hits, health = p.components.health.currenthealth, attacker = data and data.attacker and data.attacker.prefab or nil})
 end
 round.ondeath = function() round.player_dead = true; event("player_death") end
@@ -270,13 +322,76 @@ for i, position in ipairs(positions) do
     nest.components.pickable:Regen()
   end
   round.entities[#round.entities + 1] = {id = tostring(mob.GUID), prefab = mob.prefab}
+  if clockworks then
+    clockwork_mobs[mob] = true
+    if mob.prefab == "rook" then table.insert(fixture_rooks, mob) end
+    mob:ListenForEvent("attacked", function(target, data)
+      if round.ended or not data or (data.damageresolved or 0) <= 0 then return end
+      local attacker = data.attacker
+      if attacker == p and not round.clockwork.first_wilson_hit then
+        round.clockwork.first_wilson_hit = target.prefab
+      elseif clockwork_mobs[attacker] and attacker ~= target and attacker.prefab == "rook" then
+        round.clockwork.rook_hits = round.clockwork.rook_hits + 1
+        round.clockwork.rook_damage = round.clockwork.rook_damage + data.damageresolved
+        event("rook_collateral_hit", {prefab = target.prefab, damage = data.damageresolved})
+      end
+    end)
+  end
+  if shadows then
+    shadow_mobs[mob] = true
+    mob:ListenForEvent("onremove", function()
+      if not round.ended and not mob.components.health:IsDead() then
+        round.shadow.removed_alive = round.shadow.removed_alive + 1
+        event("shadow_removed_alive", {prefab = mob.prefab})
+      end
+    end)
+  end
   mob:ListenForEvent("death", function(_, data)
     round.kills = round.kills + 1
     local by_player = data and data.afflicter == p
     if by_player then round.player_kills = round.player_kills + 1 end
-    event("mob_death", {prefab = mob.prefab, target_id = tostring(mob.GUID), by_trial_player = by_player == true})
+    local attacker = data and data.afflicter
+    local by_rook = clockworks and clockwork_mobs[attacker] and attacker ~= mob and attacker.prefab == "rook"
+    if by_rook then round.clockwork.rook_kills = round.clockwork.rook_kills + 1 end
+    event("mob_death", {prefab = mob.prefab, target_id = tostring(mob.GUID), by_trial_player = by_player == true, by_fixture_rook = by_rook == true})
   end)
   if q.scenario == "tallbird_engaged" then mob.components.combat:SetTarget(p) end
+end
+if #fixture_rooks > 0 and #positions > 1 then
+  local charges = {samples = 0, closest_forward = {}}
+  round.clockwork.charges = charges
+  round.charge_monitor = p:DoPeriodicTask(0.1, function()
+    if round.ended or round.player_dead then return end
+    for _, rook in ipairs(fixture_rooks) do
+      if rook:IsValid() and not rook.components.health:IsDead() and rook.sg:HasStateTag("running_collides") then
+        charges.samples = charges.samples + 1
+        local rx, _, rz = rook.Transform:GetWorldPosition()
+        local heading = rook.Transform:GetRotation()
+        for target in pairs(clockwork_mobs) do
+          if target ~= rook and target:IsValid() and not target.components.health:IsDead() then
+            local x, _, z = target.Transform:GetWorldPosition()
+            local angle = DiffAngle(heading, rook:GetAngleToPoint(x, 0, z))
+            if angle < 75 then
+              local dist = math.sqrt((x - rx)^2 + (z - rz)^2)
+              local key = tostring(rook.GUID) .. ":" .. tostring(target.GUID)
+              local last = charges.closest_forward[key]
+              if not last or dist < last.distance then
+                local reach = rook.components.combat:GetHitRange() + target:GetPhysicsRadius(0)
+                charges.closest_forward[key] = {rook = tostring(rook.GUID), target = tostring(target.GUID), prefab = target.prefab,
+                  elapsed = GetTime() - round.started, rook_x = rx, rook_z = rz, target_x = x, target_z = z,
+                  heading = heading, angle = angle, distance = dist, reach = reach, in_range = dist < reach,
+                  rook_targeting_defender = rook.components.combat.target == target, defender_targeting_rook = target.components.combat.target == rook}
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+end
+if shadows then
+  round.sample_shadows()
+  round.shadow_monitor = p:DoPeriodicTask(0.5, round.sample_shadows)
 end
 if pair then
   local a, b = pair_mobs[1], pair_mobs[2]
@@ -348,8 +463,9 @@ finish(true, {round_id = round.id, targets = round.entities, x = cx, z = cz})
 local state = trial()
 local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
+if round.sample_shadows then round.sample_shadows() end
 finish(true, {round_id = round.id, scenario = round.scenario, hits = round.hits, damage = round.damage, healing = round.healing,
- kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, player_dead = round.player_dead, elapsed = GetTime() - round.started})
+ kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, player_dead = round.player_dead, elapsed = GetTime() - round.started})
 `,
   trial_end: `
 local state = trial()
@@ -357,6 +473,9 @@ local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
 round.ended = true
 if round.herd_monitor then round.herd_monitor:Cancel() end
+if round.shadow_monitor then round.shadow_monitor:Cancel() end
+if round.charge_monitor then round.charge_monitor:Cancel() end
+if round.restore_population then round.restore_population() end
 if #AllPlayers == 1 then
   if round.onattackother then AllPlayers[1]:RemoveEventCallback("onattackother", round.onattackother) end
   AllPlayers[1]:RemoveEventCallback("attacked", round.onhit)
@@ -375,7 +494,25 @@ export function operationLua(input, options = {}) {
   const payload = JSON.stringify(q);
   // Validation restricts strings to identifiers/enums; still reject the literal delimiter.
   if (payload.includes(']=]')) throw new Error('Invalid console operation encoding.');
-  return `local q=json.decode([=[${payload}]=]); local ops=rawget(_G,"_DST_MCP_OPS") or {}; rawset(_G,"_DST_MCP_OPS",ops); local old=ops[q.id]; if old then if old.value then print("${CONTROL_MARKER}"..json.encode_compliant(old.value)) end else ops[q.id]={}; local function finish(ok,value) local packet={id=q.id,ok=ok}; if ok then packet.result=value else packet.error=tostring(value) end; ops[q.id].value=packet; print("${CONTROL_MARKER}"..json.encode_compliant(packet)) end; local ok,err=xpcall(function() ${common}\n${body}\n end,debug.traceback); if not ok then finish(false,err) end end`.replace(/\n/g, ' ');
+  return `local q=json.decode([=[${payload}]=]); local ops=rawget(_G,"_DST_MCP_OPS") or {}; rawset(_G,"_DST_MCP_OPS",ops); local old=ops[q.id]; if old then if old.value then print("${CONTROL_MARKER}"..json.encode_compliant(old.value)) end else ops[q.id]={}; local function finish(ok,value) local packet={id=q.id,ok=ok}; if ok then packet.result=value else packet.error=tostring(value):sub(1,450) end; ops[q.id].value=packet; print("${CONTROL_MARKER}"..json.encode_compliant(packet)) end; local ok,err=pcall(function() ${common}\n${body}\n end); if not ok then finish(false,err) end end`.replace(/\n/g, ' ');
+}
+
+// The native console truncates long lines and error output. Assemble only a
+// validated server-owned program. No caller-supplied source enters this path.
+export function operationConsoleRecords(request, options) {
+  const source = operationLua(request, options);
+  const { id, op } = request;
+  if (Buffer.byteLength(source) <= 3800) return [{ id, source }];
+  const parts = source.match(/.{1,1350}/g);
+  const storage = '"_DST_MCP_PENDING_SOURCE"';
+  const records = parts.map((part, index) => {
+    const receipt = `${id}:chunk:${index + 1}`;
+    const initialize = index === 0 ? `rawset(_G,${storage},{id="${id}",parts={}}); ` : '';
+    return { id: receipt, source: initialize + `local s=rawget(_G,${storage}); local ok=s and s.id=="${id}" and #s.parts==${index}; if ok then s.parts[${index + 1}]=${JSON.stringify(part)} end; print("${CONTROL_MARKER}"..json.encode_compliant({id="${receipt}",ok=ok==true,error=not ok and "Incomplete console program" or nil}))` };
+  });
+  // Check both count and byte length before executing any fixture mutations.
+  records.push({ id, source: `local s=rawget(_G,${storage}); rawset(_G,${storage},nil); local ok,err=pcall(function() assert(s and s.id=="${id}" and #s.parts==${parts.length},"Incomplete console program"); local text=table.concat(s.parts); assert(#text==${Buffer.byteLength(source)},"Truncated console program"); local fn,msg=loadstring(text,"=dst_mcp_${op}"); assert(fn,msg); fn() end); if not ok then print("${CONTROL_MARKER}"..json.encode_compliant({id="${id}",ok=false,error=tostring(err):sub(1,450)})) end` });
+  return records;
 }
 
 export class ConsoleMessages {

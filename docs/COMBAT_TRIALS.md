@@ -1,5 +1,39 @@
 # Combat trials
 
+## Preparing for a ruins expedition
+
+Run the sanity-shadow and clockwork encounters in the owned surface arena with
+Wilson, an axe, a log suit, normal damage and Lag Compensation OFF. Test each
+species alone before judging its behavior in groups. The mixed shadow pair is
+one crawling horror and one terrorbeak. The mixed trio adds a second horror.
+The mixed clockwork pair is a bishop and a knight. The trio adds a rook.
+Each species also has a same-species pair and trio fixture.
+
+* **Shadows.** Zero sanity is a setup action. Sanity gain from kills continues.
+  Bait, dodge, counter once, then look for the shadow where it reappears.
+  An opening swing on approach is viable when Wilson can cancel into a dodge.
+  Watch the other shadows before committing. Keep a teleport distinct from a
+  confirmed death and record any that stop fighting as Wilson recovers sanity.
+* **Bishops.** Focus the bishop first. Move around behind it during the
+  electrical windup, clearing the marked blast area, then swing until the next
+  windup.
+* **Knights.** Walk well inside striking range. Aim for two hits before a
+  dodge. Use the harmless hostility display to keep swinging, and close the
+  gap again when the knight backs away.
+* **Rooks.** When the rook is chasing Wilson, put the other clockworks in
+  its charge path. Record actual impacts and who dealt the damage. At the end
+  of the fight, stand beside a lone rook and hold attack in armor. Report
+  health loss, armor wear, and any collateral separately.
+
+In an expedition, keep rook charge lanes away from a pseudoscience station.
+Prepare food on the surface and use visible bulbs and food to replenish
+underground. The next navigation objective ends on a current sighting of a
+rooted lichen plant. Seek mud, use a chained werepig's pillars as a landmark,
+and test both directions along the boundary between a concentration of light
+flowers and a concentration of stalagmites. These are clues from the player’s
+observations. A clue alone cannot complete the objective. The earlier
+near-stairs bulb outing keeps its short round-trip behavior.
+
 The November 15 iteration uses a separate Mac experiment world, Wilson, an axe,
 and a log suit with Lag Compensation OFF. Controlled setup may grant that
 loadout and spawn the specified creatures. The fight itself uses ordinary
@@ -179,8 +213,11 @@ npm run combat:trial -- run --storage .local/combat-trials/mac-combat-01 --scena
 storage without printing it. Run it once per new trial world. The runner starts
 its own loopback server, joins through MCP, prepares the checkpoint, executes
 the series, records results, and restores the prepared baseline after shutdown.
-The default stops the series after the first failed attempt. Scenarios are
-`spider`, `spiders`, `spider_warrior`, `tallbird`, `tallbird_engaged`, and `beefalo`.
+The default stops the series after the first failed attempt. For ruins training,
+choose `crawlinghorror`, `terrorbeak`, `knight`, `bishop` or `rook` for a solo
+round. Append `_pair` or `_trio` for multiples of one species. Use
+`shadow_pair`, `shadow_trio`, `clockwork_pair` or `clockwork_trio` for the
+mixed groups described above.
 Manual takeover, replacement control, world/session loss, or shutdown stops
 the batch before live reset, even with `--continue-after-failure`. Unavailable
 server evaluation produces unknown metrics, never synthetic zero-hit results.

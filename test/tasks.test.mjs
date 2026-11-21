@@ -857,3 +857,26 @@ test('pursuing frogs trigger retreat until genuine clearance then resume useful 
   assert.deepEqual(b.tasks.active.memory.failed_targets, []);
   assert.deepEqual(b.tasks.navigation.blocked, []);
 });
+
+test('a blocked cave scout resumes after a pursuing shadow moves without a manual task restart', () => {
+  const {b,exchange}=harness();
+  const state=observed({world:{id:'under',shard:'caves',day:8,phase:'day'}, targets:[], structures:[], threats:[],
+    exploration_points:[]});
+  state.inventory.equipped.hands=state.inventory.items[0];
+  state.threats=[{prefab:'terrorbeak',target_id:'s',targeting_player:true,attackable:true,distance:4,x:4,z:0}];
+  exchange(state);
+  const job=b.tasks.start({type:'scout',prefab:'lichen'});
+  assert.equal(exchange(state).command,null);
+  assert.equal(b.tasks.status(job.id).status,'running');
+  assert.match(b.tasks.status(job.id).reason,/safe opening/);
+  state.exploration_points=[{x:-4,z:0,passable:true}];
+  const move=exchange(state).command;
+  assert.equal(move.verb,'move_to');
+  assert.equal(exchange(state).command.id,move.id,'A valid short escape survives repeated observations.');
+  state.player.x=-4;
+  state.threats=[];
+  state.structures=[{prefab:'lichen',target_id:'plant',x:-9,z:0}];
+  exchange(state,[{id:move.id,status:'succeeded',result:{arrived:true}}]);
+  assert.equal(b.tasks.status(job.id).status,'succeeded');
+  assert.equal(b.tasks.status(job.id).plan.target.target_id,'plant');
+});
