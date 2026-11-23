@@ -89,11 +89,10 @@ export class GameBridge {
   viewerMapAllowed() {
     const task = this.tasks.active;
     const plan = task?.plan;
-    const holdingView = this.observation.viewer_map?.visible === true && task && (!this.active || this.active.verb === 'harvest');
-    if (!this.viewerMapEnabled || (this.active?.verb !== 'move_to' && !holdingView) || this.lifecycle !== 'in_game'
+    if (!this.viewerMapEnabled || this.active?.verb !== 'move_to' || this.lifecycle !== 'in_game'
       || this.pendingStop || this.disengage || this.localSuspended() || this.foreignOwner()) return false;
     if (!task) return true;
-    return Boolean((holdingView || task.child === this.active?.id) && plan && !task.emergency_retreat
+    return Boolean(task.child === this.active.id && plan && !task.emergency_retreat
       && !['hunt', 'recover', 'retreat'].includes(task.goal.type)
       && (!plan.safety || plan.safety === 'food') && !plan.detour && !plan.combat_target && !plan.emergency_escape);
   }

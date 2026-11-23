@@ -190,6 +190,10 @@ The Mac iteration adds nearby shopping-list pickups, proactive food reserves,
 native held work, and productive nights under observed stationary light.
 Observations include active skills, rendered light coverage, food freshness and
 estimated hunger value, visible mob state, and revealed road/terrain samples.
+Wilson aims for 90% hunger when a serving fits. He eats food near spoilage
+sooner and leaves room for a large perishing meal. The viewer map closes
+six units before arrival. Nearby resources and threats stay observable while
+it is open.
 The map tool retains witnessed knowledge for the same save and shard across
 client and bridge restarts. Old sightings must be reacquired before acting.
 Recipe dependencies drive advanced crafting and normal

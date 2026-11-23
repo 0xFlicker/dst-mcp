@@ -15,7 +15,7 @@ test('a pigskin search returns for two funded prototypes, confirms both, and res
       needs_prototyper: !here && !counts[name], can_build: here && counts.goldnugget >= 2 && counts.twigs >= 4,
       ingredients: [{ prefab: 'twigs', amount: 4 }, { prefab: 'goldnugget', amount: 2 }] };
     const observation = { lifecycle: 'in_game', player: { prefab: 'wilson', x, z: 0, in_light: true,
-      controls_enabled: true, health: { current: 150 }, hunger: { current: 130 } },
+      controls_enabled: true, health: { current: 150 }, hunger: { current: 150 } },
       world: { id: 'pigskin-search', shard: 'surface', day: 3, phase: 'day', time_to_night: 300 },
       inventory: { counts: { ...counts }, free_slots: 9, items: [
         { prefab: 'torch', item_id: '10', percent: 1, location: 'inventory' },

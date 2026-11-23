@@ -37,7 +37,7 @@ test('surface exploration travels an untried wormhole, walks out from its partne
 function observation() {
   return {
     lifecycle: 'in_game', player: { x: 0, z: 0, busy: false, controls_enabled: true,
-      health: { current: 150, percent: 1 }, hunger: { current: 100 }, in_light: true },
+      health: { current: 150, percent: 1 }, hunger: { current: 150, max: 150 }, in_light: true },
     world: { day: 1, phase: 'day', time_to_night: 300 },
     inventory: { counts: { cutgrass: 4, twigs: 4 }, items: [], equipped: {}, full: false },
     targets: [], structures: [], threats: [], exploration_points: [],
@@ -59,6 +59,20 @@ function addItem(state, prefab, extra = {}) {
   state.inventory.counts[prefab] = (state.inventory.counts[prefab] ?? 0) + item.count;
   if (item.equipped) state.inventory.equipped[item.equipped] = item;
   return item;
+}
+
+function eatPlannedMeals(state, goal, memory) {
+  let servings = 0;
+  for (let plan = planSurvival(state, goal, memory); plan.command?.verb === 'eat'; plan = planSurvival(state, goal, memory)) {
+    const food = state.inventory.items.find(item => item.item_id === plan.command.args.item_id);
+    assert.ok(food?.count > 0 && food.hunger_value > 0);
+    state.player.hunger.current += food.hunger_value;
+    assert.ok(state.player.hunger.current <= state.player.hunger.max);
+    state.inventory.counts[food.prefab] -= 1;
+    if (--food.count === 0) state.inventory.items = state.inventory.items.filter(item => item !== food);
+    servings++;
+  }
+  return servings;
 }
 
 const gather = { type: 'gather', product: 'flint', count: 2 };
@@ -190,7 +204,8 @@ test('the task reacquires passing loot, verifies the gain, and resumes the origi
   assert.deepEqual(leg.args, { x: 36, z: 0, native_route: true });
   Object.assign(state.player, { x: 0, z: 8 });
   state.targets = [{ ...looseDrop('flint', 1, 'old'), z: 8 }];
-  frame();
+  state.viewer_map = { visible: true };
+  assert.equal(frame().viewer_map_enabled, false, 'The HUD view does not hide supplies or delay changing course');
   const stop = frame().command;
   assert.equal(stop.verb, 'stop');
   assert.equal(bridge.action(leg.id).status, 'cancelled');
@@ -430,9 +445,10 @@ test('a sighting across a chasm leads to a native landing click and a failed lan
 
 test('a deep search collects reachable food or turns for its own stairs with a reserve still in hand', () => {
   const state = caveScoutState();
+  state.player.hunger.current = 136;
   const stairs = {x: -20, z: 0, world_key: '["cavern","caves"]'};
   const memory = createSurvivalMemory(state, lichenScout, {...createNavigation(), cave_links: [{caves: stairs}]});
-  addItem(state, 'carrot', {count: 2, can_eat: true, hunger_value: 12.5});
+  addItem(state, 'carrot', {can_eat: true, hunger_value: 12.5});
   const forage = {target_id: '64', prefab: 'lichen', product: 'cutlichen', action: 'PICK', x: 14, z: 0, distance: 14, approach: {reachable: true}};
   const goal = {type: 'scout', prefab: 'dropperweb'};
   state.targets = [forage];
@@ -466,6 +482,101 @@ test('a full-health Wilson eats ordinary rations before fresh healing wings and 
   assert.equal(planSurvival(state, gather).command.args.item_id, carrot.item_id);
   state.inventory.items = [wings];
   assert.equal(planSurvival(state, gather).command.args.item_id, wings.item_id);
+});
+
+test('meals use the actual hunger capacity and one full serving, leaving oversized food in the pack', () => {
+  const state = observation();
+  const large = addItem(state, 'meatballs', { count: 3, hunger_value: 62.5, can_eat: true });
+  const carrot = addItem(state, 'carrot', { count: 3, hunger_value: 12.5, can_eat: true });
+  state.player.hunger = { current: 165, max: 200 };
+  assert.equal(eatPlannedMeals(state, gather), 2);
+  assert.equal(state.player.hunger.current, 190);
+  assert.equal(large.count, 3);
+  assert.equal(carrot.count, 1);
+  state.inventory.items = [large];
+  state.player.hunger = { current: 100, percent: 2 / 3 };
+  assert.notEqual(planSurvival(state, gather).command?.verb, 'eat');
+  state.player.hunger = { current: 87.5, max: 150 };
+  assert.equal(eatPlannedMeals(state, gather), 1);
+  assert.equal(state.player.hunger.current, 150);
+  assert.equal(large.count, 2);
+});
+
+test('use the earliest safe expiry above the fullness target, accounting for stale calories and shelf life', () => {
+  const state = observation();
+  state.player.hunger.current = 144;
+  state.player.sanity = { current: 180, percent: 0.9 };
+  const seeds = addItem(state, 'seeds', { hunger_value: 4.6875, perish_percent: 0.05, perish_days: 2 });
+  const berries = addItem(state, 'berries_juicy', { hunger_value: 5, sanity_value: -10, perish_percent: 0.15, perish_days: 0.3 });
+  const another = addItem(state, 'berries', { hunger_value: 5, perish_percent: 0.1, perish_days: 0.6 });
+  assert.equal(planSurvival(state, gather).command.args.item_id, berries.item_id);
+  state.player.sanity = { current: 62, percent: 0.31 };
+  assert.equal(planSurvival(state, gather).command.args.item_id, another.item_id);
+  state.player.sanity = { current: 180, percent: 0.9 };
+  assert.equal(eatPlannedMeals(state, gather), 1);
+  assert.equal(state.player.hunger.current, 149);
+  assert.equal(seeds.count, 1);
+  assert.equal(another.count, 1);
+});
+
+test('keep space for a perishing large meal and use healing rations before reserved ham-bat ingredients', () => {
+  const state = observation();
+  addItem(state, 'seeds', { hunger_value: 4.6875, perish_days: 30 });
+  const dish = addItem(state, 'meatballs', { hunger_value: 41.5, perish_days: 0.8 });
+  state.player.hunger.current = 120;
+  assert.notEqual(planSurvival(state, gather).command?.verb, 'eat');
+  state.player.hunger.current = 108;
+  assert.equal(planSurvival(state, gather).command.args.item_id, dish.item_id);
+  state.inventory.items = [];
+  const wings = addItem(state, 'butterflywings', { hunger_value: 9.375, health_value: 8, perish_days: 4 });
+  addItem(state, 'meat', { hunger_value: 25, health_value: 0, sanity_value: 0, can_eat: true, perish_days: 0.1 });
+  assert.equal(planSurvival(state, gather).command.args.item_id, wings.item_id);
+  const corn = addItem(state, 'corn', { hunger_value: 25, health_value: 3, sanity_value: 0, can_eat: true, perish_days: 6 });
+  assert.equal(planSurvival(state, gather).command.args.item_id, corn.item_id);
+  wings.perish_days = 0.5;
+  assert.equal(planSurvival(state, gather).command.args.item_id, wings.item_id);
+});
+
+test('a perishing snack can interrupt quiet native travel and resume the exact click after verified eating', () => {
+  const bridge = new GameBridge(), state = observation(), point = { x: 32, z: 0 };
+  const goal = { type: 'travel', waypoints: [point] };
+  state.map_samples = [{ x: 12, z: 0, passable: false }];
+  state.player.hunger.current = 144;
+  addItem(state, 'torch', { percent: 1 });
+  const snack = addItem(state, 'berries', { hunger_value: 5, perish_days: 1.1, can_eat: true });
+  let seq = 0;
+  const frame = (results = []) => bridge.exchange({ session: 'snack', seq: ++seq, lifecycle: 'in_game', observation: state, results });
+  frame();
+  const task = bridge.tasks.start(goal);
+  const walk = frame().command;
+  assert.equal(walk.args.native_route, true);
+  snack.perish_days = 0.9;
+  state.threats = [{ prefab: 'killerbee', x: 2, z: 0, targeting_player: true }];
+  assert.equal(frame().command.id, walk.id);
+  state.threats = [];
+  frame();
+  const stop = frame().command;
+  assert.equal(stop.verb, 'stop');
+  const meal = frame([{ id: stop.id, status: 'succeeded' }]).command;
+  assert.equal(meal.verb, 'eat');
+  assert.equal(meal.args.item_id, snack.item_id);
+  assert.equal(frame().command.id, meal.id);
+  state.inventory.items = state.inventory.items.filter(item => item !== snack);
+  state.inventory.counts.berries = 0;
+  state.player.hunger.current = 149;
+  const resume = frame([{ id: meal.id, status: 'succeeded', result: { product: 'berries', consumed: 1, hunger_before: 144, hunger_after: 149 } }]).command;
+  assert.deepEqual(resume.args, walk.args);
+  assert.equal(bridge.tasks.status(task.id).recent_actions.at(-1).result.hunger_after, 149);
+});
+
+test('arrival protection defers a meal until its hunger gain can take effect', () => {
+  const state = observation(), snack = addItem(state, 'berries', { hunger_value: 9.375, perish_days: 0.5, can_eat: true });
+  state.player.hunger.current = 98;
+  state.player.spawn_protected = true;
+  assert.equal(planSurvival(state, gather).status, 'waiting');
+  assert.equal(survivalInterrupt(state, { walking: true, destination: { x: 25, z: 0 } }), null);
+  state.player.spawn_protected = false;
+  assert.deepEqual(planSurvival(state, gather).command, { verb: 'eat', args: { item_id: snack.item_id } });
 });
 
 test('lichen boundary confidence requires distinct, separated patches on both sides', () => {
@@ -704,7 +815,7 @@ test('day-one science uses available twigs for an axe, then chops the reachable 
   Object.assign(state.inventory.counts, { twigs: 5, flint: 1, cutgrass: 1 });
   addItem(state, 'torch', { percent: 1 });
   addItem(state, 'carrot', { count: 2, hunger_value: 12.5, can_eat: true });
-  state.player.hunger.current = 124;
+  state.player.hunger.current = 140;
   const tree = { target_id: 'twiggy', prefab: 'twiggytree', action: 'CHOP', products: ['log', 'twigs'],
     required_tool: 'axe', x: 9.62, z: 0, distance: 9.62, approach: { reachable: true } };
   state.exploration_points = [{ x: 12, z: 0 }];
@@ -1973,6 +2084,7 @@ test('a food outing collects nearby needed flint, hunts useful wings, and resume
   state.exploration_points = [{ x: 12, z: 0 }];
   const goal = { type: 'craft', recipe: 'spear' };
   let memory = createSurvivalMemory(state, goal);
+  assert.equal(eatPlannedMeals(state, goal, memory), 10);
   for (let index = 0; index < 2; index++) {
     const plan = planSurvival(state, goal, memory);
     assert.deepEqual(plan.command, { verb: 'harvest', args: { target_id: `flint-${index}` } });
@@ -1989,9 +2101,10 @@ test('a food outing collects nearby needed flint, hunts useful wings, and resume
   memory = recordSurvivalResult(memory, { ...hunt.command, opportunistic_hunt: true, status: 'succeeded', result: { prefab: 'butterfly', killed: true } }, state);
   const pickup = planSurvival(state, goal, memory);
   assert.deepEqual(pickup.command, { verb: 'harvest', args: { target_id: 'wings' } });
-  addItem(state, 'butterflywings', { hunger_value: 9.375, can_eat: true });
+  addItem(state, 'butterflywings', { hunger_value: 9.375, health_value: 8, can_eat: true });
   state.targets = state.targets.filter(target => target.target_id !== 'wings');
   memory = recordSurvivalResult(memory, { ...pickup.command, status: 'succeeded', result: { gained: 1 } }, state);
+  assert.equal(eatPlannedMeals(state, goal, memory), 1);
   assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'craft', args: { recipe: 'spear' } });
   assert.equal(state.inventory.counts.flint, 2, 'The nearby third flint was not required by this shopping list.');
 });
@@ -2424,18 +2537,19 @@ test('night food outings finish before optional torch placement, then mining and
   state.player.x = 11;
   rock.distance = 10;
   state.targets = [rock, { ...berry, target_id: 'next-berry', x: 14, distance: 3 }];
-  const food = addItem(state, 'berries', { hunger_value: 9.375, can_eat: true });
+  addItem(state, 'berries', { hunger_value: 9.375, can_eat: true });
   finish(plan, { gained: 1 });
+  assert.equal(eatPlannedMeals(state, goal, memory), 1);
   plan = planSurvival(state, goal, memory);
   assert.deepEqual(plan.command, { verb: 'harvest', args: { target_id: 'next-berry' } });
   state.player.x = 13;
   rock.distance = 12;
   state.targets = [rock];
-  food.count = 2;
-  state.inventory.counts.berries = 2;
+  addItem(state, 'berries', { hunger_value: 9.375, can_eat: true });
   finish(plan, { gained: 1 });
+  assert.equal(eatPlannedMeals(state, goal, memory), 1);
   plan = planSurvival(state, goal, memory);
-  assert.equal(plan.command.verb, 'move_to', 'After enough outing food is carried, return to actual work.');
+  assert.equal(plan.command.verb, 'move_to', 'After eating the outing food, return to actual work.');
   Object.assign(state.player, plan.command.args);
   rock.distance = Math.abs(rock.x - state.player.x);
   finish(plan);
@@ -2555,10 +2669,11 @@ test('a single tossed torch stays on the ground while Wilson does the nearby sho
   state.targets = [{target_id: 'tree', prefab: 'evergreen', action: 'CHOP', products: ['log'], required_tool: 'axe', x: 1, z: 0, distance: 1}];
   const goal = {type: 'craft', recipe: 'spear'};
   let memory = createSurvivalMemory(state, goal);
+  assert.equal(eatPlannedMeals(state, goal, memory), 4);
   memory.pending_gathers = [{type: 'gather', product: 'log', count: 16}];
   const placed = planSurvival(state, goal, memory);
   assert.equal(placed.command.verb, 'toss_torch');
-  state.player.hunger.current = 40;
+  state.player.hunger.current -= 1;
   state.inventory.items = state.inventory.items.filter(i => i !== torch);
   state.inventory.equipped = {};
   state.inventory.counts.torch = 0;
@@ -4750,6 +4865,8 @@ test('preventive food returns respect the full trip cost and preserve the hunt w
   nav.resources = [food];
   state.player.x = 400;
   state.exploration_points = [{ x: 412, z: 0, passable: true }];
+  assert.equal(eatPlannedMeals(state, goal), 10);
+  const fed = state.player.hunger.current;
   const plan = () => planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
   const continuing = plan();
   assert.deepEqual(continuing.command, { verb: 'move_to', args: { x: 412, z: 0 } });
@@ -4757,13 +4874,15 @@ test('preventive food returns respect the full trip cost and preserve the hunt w
   assert.equal(continuing.safety, undefined);
   const provision = { type: 'provision', hunger: 300 };
   const stock = () => planSurvival(state, provision, createSurvivalMemory(state, provision, nav));
-  const pantry = addItem(state, 'berries', { count: 5, hunger_value: 9.375, can_eat: true });
+  state.player.hunger.current = 145;
+  const pantry = addItem(state, 'berries', { count: 8, hunger_value: 9.375, can_eat: true });
   assert.deepEqual(stock().command.args, { x: 412, z: 0 }, 'With a day of rations, continue searching fresh ground.');
   state.player.x = 20;
   assert.equal(stock().return_target.target_id, 'old-carrot', 'A nearby witnessed food patch is still worth visiting.');
   state.player.x = 400;
   state.inventory.items = state.inventory.items.filter(item => item !== pantry);
   state.inventory.counts.berries = 0;
+  state.player.hunger.current = fed;
   assert.equal(stock().return_target.target_id, 'old-carrot', 'When short on food, the distant source is available again.');
   state.targets = [looseDrop('carrot', 404, 'fresh-carrot')];
   Object.assign(state.targets[0], { distance: 4 });
@@ -4844,6 +4963,7 @@ test('day-eight reserve shortfall cannot fail idle maintenance or replace a bloc
   state.recipes.goldenaxe = recipe('goldenaxe', { goldnugget: 2, twigs: 4 }, { can_build: false });
   state.recipes.transmute_goldnugget = recipe('goldnugget', { nitre: 3 }, { can_build: false });
   assert.equal(carriedFoodHunger(state), 46.875);
+  assert.equal(eatPlannedMeals(state, goal), 9);
   const noRoute = planSurvival(state, goal);
   assert.equal(noRoute.status, 'blocked');
   assert.match(noRoute.reason, /goldnugget/);
@@ -4874,6 +4994,7 @@ test('golden tools use remembered gold before remote conversion inputs and searc
     nav = observeNavigation(nav, state);
   }
   const run = () => planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
+  assert.equal(eatPlannedMeals(state, goal), 10);
   assert.equal(run().return_target.target_id, 'last-rock');
   nav.resources[0].products = ['nitre'];
   assert.equal(run().return_target.target_id, 'last-rock', 'A verified nitre boulder still supports an active conversion.');

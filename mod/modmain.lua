@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.15.0"
+local adapter_version = "0.16.0"
 local beard = {}
 local viewer = {permitted = false, count = 0}
 local cave_light = {}
@@ -112,19 +112,19 @@ for prefab in pairs(bulb_plants) do site_landmarks[prefab] = true end
 -- creature/item's authoritative edible, health, fuel, or AI components.
 local function food_values(prefab)
     local definition = G.VEGGIES and G.VEGGIES[prefab]
-    if definition then return definition.hunger, definition.health, definition.sanity end
+    if definition then return definition.hunger, definition.health, definition.sanity, definition.perishtime end
     local raw = prefab:match("^(.*)_cooked$")
     definition = raw and G.VEGGIES and G.VEGGIES[raw]
-    if definition then return definition.cooked_hunger, definition.cooked_health, definition.cooked_sanity end
+    if definition then return definition.cooked_hunger, definition.cooked_health, definition.cooked_sanity, definition.cooked_perishtime end
     local tuning = G.TUNING
     if not tuning then return end
-    if prefab == "seeds" then return tuning.CALORIES_TINY / 2, 0, 0 end
-    if prefab == "seeds_cooked" then return tuning.CALORIES_TINY / 2, tuning.HEALING_TINY, 0 end
-    if prefab == "butterflywings" then return tuning.CALORIES_TINY, tuning.HEALING_MEDSMALL, 0 end
-    if prefab == "meatballs" then return tuning.CALORIES_SMALL * 5, tuning.HEALING_SMALL, tuning.SANITY_TINY end
-    if prefab == "blue_cap" then return tuning.CALORIES_SMALL, tuning.HEALING_MED, -tuning.SANITY_MED end
-    if prefab == "cutlichen" then return tuning.CALORIES_SMALL, tuning.HEALING_SMALL, -tuning.SANITY_TINY end
-    if prefab == "butter" then return tuning.CALORIES_MED, tuning.HEALING_LARGE, 0 end
+    if prefab == "seeds" then return tuning.CALORIES_TINY / 2, 0, 0, tuning.PERISH_SUPERSLOW end
+    if prefab == "seeds_cooked" then return tuning.CALORIES_TINY / 2, tuning.HEALING_TINY, 0, tuning.PERISH_MED end
+    if prefab == "butterflywings" then return tuning.CALORIES_TINY, tuning.HEALING_MEDSMALL, 0, tuning.PERISH_FAST end
+    if prefab == "meatballs" then return tuning.CALORIES_SMALL * 5, tuning.HEALING_SMALL, tuning.SANITY_TINY, tuning.PERISH_MED end
+    if prefab == "blue_cap" then return tuning.CALORIES_SMALL, tuning.HEALING_MED, -tuning.SANITY_MED, tuning.PERISH_MED end
+    if prefab == "cutlichen" then return tuning.CALORIES_SMALL, tuning.HEALING_SMALL, -tuning.SANITY_TINY, tuning.PERISH_TWO_DAY end
+    if prefab == "butter" then return tuning.CALORIES_MED, tuning.HEALING_LARGE, 0, tuning.PERISH_SUPERSLOW end
 end
 -- These visible creatures can proactively attack Wilson without the generic
 -- hostile tag (notably tallbirds). This is species knowledge, not server AI.
@@ -152,8 +152,7 @@ local function finish(id, status, result, message)
     end
     results[#results + 1] = {id = id, status = status, result = result, error = message}
     if active and active.id == id then
-        if (active.verb == "move_to" or active.verb == "harvest") and status == "succeeded" then viewer.run = nil
-        else viewer.close("action_finished") end
+        viewer.close("action_finished")
         active = nil
     end
 end
@@ -220,7 +219,7 @@ end
 
 function viewer.tick()
     local t, player, current = now(), G.ThePlayer, screen()
-    local owner = active and active.owner_id or viewer.owner
+    local owner = active and active.owner_id
     if not last_ack or t-last_ack > 1 or lifecycle() ~= "in_game" or not combat:allows(owner)
         or combat.encounter or combat.paused or emergency_light or resume_after_combat
         or not viewer.safe or not current or current ~= player.HUD
@@ -232,12 +231,6 @@ function viewer.tick()
     if phase ~= "day" and phase ~= "dusk" and not viewer.travel_light then viewer.close("light"); return end
     if viewer.cooldown and t < viewer.cooldown then return end
     local x, _, z = player.Transform:GetWorldPosition()
-    if viewer.widget and (not active or active.verb == "harvest" and owner == viewer.owner) then
-        viewer.travelled = viewer.travelled + math.sqrt((x-viewer.last_x)^2 + (z-viewer.last_z)^2)
-        viewer.last_x, viewer.last_z = x, z
-        if t-viewer.opened >= 4 then viewer.close("completed") end
-        return
-    end
     if not active or active.verb ~= "move_to" or player.components.playercontroller:IsBusy() or not player:HasTag("moving") then
         viewer.close("travel_interrupted")
         return
@@ -245,7 +238,7 @@ function viewer.tick()
     local remaining = math.sqrt((active.x-x)^2 + (active.z-z)^2)
     local run = viewer.run
     if not run or run.id ~= active.id then
-        viewer.run = {id=active.id, at=t, last_progress=t, start=remaining, x=x, z=z, distance=0}
+        viewer.run = {id=active.id, at=t, last_progress=t, x=x, z=z, distance=0}
         return
     end
     local walked = math.sqrt((x-run.x)^2 + (z-run.z)^2)
@@ -254,19 +247,18 @@ function viewer.tick()
     if viewer.widget then
         viewer.travelled = viewer.travelled + math.sqrt((x-viewer.last_x)^2 + (z-viewer.last_z)^2)
         viewer.last_x, viewer.last_z = x, z
-        if t-viewer.opened >= 4 then viewer.close("completed") end
+        if remaining <= 6 then viewer.close("approaching_destination")
+        elseif t-viewer.opened >= 4 then viewer.close("completed") end
         return
     end
     local elapsed, progress = t-run.at, run.distance
-    -- Exploration often turns after twelve units. The HUD can stay visible
-    -- across consecutive walking commands, while the controller keeps moving.
-    if elapsed < 0.5 or progress < 2.5 or run.start < 10 or remaining < 4 then return end
+    -- Leave roughly a second of normal running for the viewer to see the arrival.
+    if elapsed < 0.5 or progress < 2.5 or remaining < 12 then return end
     local source = G.TheWorld.minimap
     local controller = player.components.playercontroller
     if not source or not source.MiniMap or source.MiniMap:IsVisible() or not controller:IsMapControlsEnabled() then return end
     local widget = G.require("widgets/mapwidget")(player)
     viewer.widget, viewer.opened, viewer.last_x, viewer.last_z, viewer.travelled = widget, t, x, z, 0
-    viewer.owner = active.owner_id
     player.HUD:AddChild(widget)
     widget:StopUpdating() -- MapWidget's update is for mouse dragging.
     widget:SetClickable(false)
@@ -320,8 +312,12 @@ local function inventory()
             if percent and percent ~= 255 then record.percent = percent / 100 end
             local perish = classified and classified.perish and classified.perish:value()
             if perish and perish ~= 63 then record.perish_percent = perish / 62 end
-            local food_hunger, food_health, food_sanity = food_values(item.prefab)
+            local food_hunger, food_health, food_sanity, shelf_life = food_values(item.prefab)
             if food_hunger and G.TUNING then
+                if record.perish_percent and shelf_life then
+                    -- Estimated in ordinary storage at the base perish rate.
+                    record.perish_days = record.perish_percent * shelf_life / G.TUNING.TOTAL_DAY_TIME
+                end
                 local stale, spoiled = item:HasTag("stale"), item:HasTag("spoiled")
                 record.hunger_value = food_hunger * (spoiled and G.TUNING.SPOILED_FOOD_HUNGER or stale and G.TUNING.STALE_FOOD_HUNGER or 1)
                 record.health_value = food_health <= 0 and food_health or food_health * (spoiled and G.TUNING.SPOILED_FOOD_HEALTH or stale and G.TUNING.STALE_FOOD_HEALTH or 1)
@@ -961,6 +957,7 @@ local function observe()
     state.player.moving = player:HasTag("moving")
     if active and active.verb == "move_to" and active.native_detour then state.native_route_id = active.id end
     state.player.attacking = player:HasTag("attack")
+    state.player.spawn_protected = player:HasTag("spawnprotection")
     state.player.working = player:HasTag("working") or player:HasTag("prechop") or player:HasTag("premine") or player:HasTag("predig")
     state.player.movement_prediction = controller and controller.locomotor ~= nil or false
     state.player.skills = {}
@@ -986,7 +983,10 @@ local function observe()
     if player.IsInLight then state.player.in_light = player:IsInLight() end
     for _, key in ipairs({"health", "hunger", "sanity"}) do
         local replica = player.replica[key]
-        if replica then state.player[key] = {current = replica:GetCurrent(), percent = replica:GetPercent()} end
+        if replica then
+            state.player[key] = {current = replica:GetCurrent(), percent = replica:GetPercent()}
+            if key == "hunger" then state.player.hunger.max = replica:Max() end
+        end
     end
     state.world = world_state()
     state.recipes = recipes()
@@ -2581,6 +2581,7 @@ local function execute(command)
         active = job
     elseif command.verb == "equip" or command.verb == "unequip" or command.verb == "eat" then
         local player = require_player()
+        if command.verb == "eat" and player:HasTag("spawnprotection") then error("Wait for arrival protection to end before eating") end
         local item, record = owned_item(args.item_id)
         if command.verb == "equip" and record.equipped then
             finish(command.id, "succeeded", {item_id = args.item_id, prefab = item.prefab, equipped = record.equipped})

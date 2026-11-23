@@ -211,7 +211,7 @@ export class SurvivalTasks {
             if (job.memory.travel && !job.plan?.detour) job.memory.travel.error = interrupt.reason;
           }
           if (interrupt.kind === 'passage' && destination) job.memory.passage_destination = {x: destination.x, z: destination.z};
-          if (nativeRoute && (interrupt.pickup || interrupt.heading)) {
+          if (nativeRoute && (interrupt.pickup || interrupt.heading || interrupt.kind === 'food')) {
             job.memory.interrupted_walk = { plan: { ...job.plan, command: { verb: 'move_to', args: destination } },
               pickup: interrupt.pickup, heading: interrupt.heading };
             if (interrupt.pickup) job.memory.last_route_pickup = { x: b.observation.player.x, z: b.observation.player.z };

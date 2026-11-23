@@ -5,7 +5,7 @@ import { milestoneEvidence } from '../src/play.mjs';
 
 function observed(overrides = {}) {
   return { lifecycle: 'in_game', player: { prefab: 'wilson', x: 0, z: 0, controls_enabled: true, busy: false,
-    in_light: true, health: { current: 150 }, hunger: { current: 100 } },
+    in_light: true, health: { current: 150 }, hunger: { current: 150 } },
   world: { day: 1, phase: 'day', time_to_night: 300 },
   inventory: { counts: { torch: 1, carrot: 6 }, full: false, free_slots: 13,
     items: [{ item_id: '10', prefab: 'torch', count: 1, location: 'inventory', percent: 1 },

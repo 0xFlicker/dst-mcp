@@ -22,7 +22,7 @@ test('a play session mines the second pair of nuggets before one alchemy visit f
         ingredients: [{ prefab: 'twigs', amount: 4 }, { prefab: 'goldnugget', amount: 2 }] };
     }
     const observation = { lifecycle: 'in_game', player: { prefab: 'wilson', x, z: 0, controls_enabled: true,
-      in_light: true, health: { current: 150 }, hunger: { current: 120 }, skills: ['wilson_torch_7'] },
+      in_light: true, health: { current: 150 }, hunger: { current: 150 }, skills: ['wilson_torch_7'] },
       world: { id: 'trip-world', shard: 'surface', day: 7, phase: 'day', time_to_night: 300 },
       inventory: { counts: { ...counts }, free_slots: 9, items: [pick,
         { item_id: '12', prefab: 'torch', location: 'inventory', percent: 1 },

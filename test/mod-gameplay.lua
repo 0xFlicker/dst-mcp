@@ -49,7 +49,8 @@ G.TheSim.FindEntities = function() return nearby end
 player.GetDistanceSqToInst = function(_, target) return target.x ^ 2 + target.z ^ 2 end
 player.GetPosition = function() return G.Vector3(0, 0, 0) end
 player.LightWatcher = {IsInLight = function() return true end, GetLightValue = function() return 1 end}
-player.replica.hunger = {GetCurrent = function() return hunger end, GetPercent = function() return hunger / 150 end}
+player.replica.hunger = {GetCurrent = function() return hunger end, GetPercent = function() return hunger / 150 end,
+    Max = function() return 150 end}
 player.replica.health = {GetCurrent = function() return health end, GetPercent = function() return health / 150 end}
 player.replica.combat = {CanTarget = function() return can_target end,
     GetAttackRangeWithWeapon = function() return 3 end, MinAttackPeriod = function() return 0.4 end,
@@ -149,6 +150,28 @@ local carrot = entity(2002, "carrot")
 carrot.count = 2
 items[1], items[2] = torch, carrot
 
+do
+    local tuning, veggies = G.TUNING, G.VEGGIES
+    G.TUNING = {TOTAL_DAY_TIME = 480, STALE_FOOD_HUNGER = 2 / 3, STALE_FOOD_HEALTH = 1 / 3}
+    G.VEGGIES = {carrot = {hunger = 12, health = 3, sanity = 0, perishtime = 4800,
+        cooked_hunger = 12, cooked_health = 6, cooked_sanity = 0, cooked_perishtime = 2400}}
+    carrot.replica.inventoryitem = {classified = {perish = {value = function() return 31 end}}}
+    carrot.tags.stale = true
+    local function inspect_food()
+        local observed = exchange(nil).observation
+        assert(observed.player.hunger.max == 150)
+        for _, item in ipairs(observed.inventory.items) do
+            if item.item_id == tostring(carrot.GUID) then return item end
+        end
+    end
+    local raw = inspect_food()
+    assert(raw.perish_percent == 0.5 and raw.perish_days == 5 and raw.hunger_value == 8)
+    carrot.prefab = "carrot_cooked"
+    assert(inspect_food().perish_days == 2.5)
+    carrot.prefab, carrot.tags.stale, carrot.replica.inventoryitem = "carrot", nil, nil
+    G.TUNING, G.VEGGIES = tuning, veggies
+end
+
 -- Replayed commands must never trigger a second inventory action. Merely
 -- reaching the game inventory API must not count as equipment confirmation.
 local equip = {id = "equip-proof", verb = "equip", args = {item_id = "2001"}}
@@ -163,6 +186,15 @@ assert(result(packet, equip.id).status == "succeeded", "Equipped replica identit
 -- Stack consumption alone is insufficient: an unrelated drop or inventory
 -- move must not report an eating success without the hunger change.
 local eat = {id = "eat-proof", verb = "eat", args = {item_id = "2002"}}
+do
+    local has_tag = player.HasTag
+    player.HasTag = function(self, tag) return tag == "spawnprotection" or has_tag(self, tag) end
+    exchange({id="protected-meal", verb="eat", args=eat.args})
+    local protected = exchange(nil)
+    assert(protected.observation.player.spawn_protected and result(protected, "protected-meal").status == "failed")
+    assert(#used == 1 and carrot.count == 2)
+    player.HasTag = has_tag
+end
 exchange(eat)
 assert(#used == 2)
 pending(eat.id)
@@ -1071,7 +1103,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.15.0" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.16.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -2753,13 +2785,22 @@ do
         C.advance(91)
         travel("viewer-threat",60); advance(6); assert(render_count==5 and open_screen)
         nearby={bird}
-        assert(not pending("viewer-threat").observation.viewer_map.visible and mw.dead and not open_screen)
+        local alerted = pending("viewer-threat").observation
+        assert(#alerted.threats > 0 and not alerted.viewer_map.visible and mw.dead and not open_screen)
         nearby={}; stop("viewer-threat"); C.advance(91)
         travel("viewer-toggle-off",60); advance(6); assert(render_count==6 and open_screen)
         C.viewer_map(false)
         pending("viewer-toggle-off")
         assert(mw.dead and not open_screen and not pending("viewer-toggle-off").observation.local_control.paused)
         stop("viewer-toggle-off")
+        C.advance(91); C.viewer_map(true)
+        travel("viewer-arrival",21); advance(6)
+        assert(pending("viewer-arrival").observation.viewer_map.visible)
+        advance(4)
+        local approach = pending("viewer-arrival").observation
+        assert(21-px == 6 and approach.player.controls_enabled and not approach.viewer_map.visible
+            and approach.viewer_map.last_close_reason == "approaching_destination" and mw.dead and not open_screen)
+        stop("viewer-arrival")
         player_tags.moving, px, pz = false, 0, 0
         G.TheWorld.minimap, player.HUD, G.require = nil, old_hud, old_require
     end

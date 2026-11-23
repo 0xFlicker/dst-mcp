@@ -39,8 +39,7 @@ During managed detours Wilson can pick needed supplies within 2.5 units of
 his current position. He checks the direct approach, the ground, nearby
 creatures, inventory space and stock levels again after stopping. A requested
 gather comes first, then edible forage if carried food is below the 75-hunger
-reserve or the active provision target. At critical hunger he can stop a
-food trip to eat what he already carries. After a pickup he resumes the
+reserve or the active provision target. After a pickup he resumes the
 original click. Wilson keeps walking past slow bees and merms. When a merm
 or spider commits to a lunge, he judges it against his observed direction
 around the bend.
@@ -51,6 +50,26 @@ the original sapling waypoint and finished within 0.15 units at 150 health.
 On the approach the viewer map stayed visible for four seconds while he
 walked 24.4 units. Both shards saved snapshot 11 on day two. The lunge
 cases were verified in the planner tests.
+
+Wilson aims for at least 135 of his 150 hunger when a whole serving fits.
+Use the current hunger value of one item, including any spoilage penalty.
+At a safe stop he eats the food closest to spoiling first, saving fresh
+healing food when ordinary rations are available. Within roughly one day
+of spoilage he can eat above the usual target. He leaves room for a larger
+perishing meal and keeps raw big meat for the ham bat. The time estimate
+uses the visible freshness bar and the food's shelf life at the normal rate.
+During a walk he can stop for a perishing serving or critical hunger. After
+rejoining, wait for arrival protection to clear before eating.
+
+In the first feeding trial a berry left Wilson's inventory during arrival
+protection and gave him no hunger. With the guard installed, two carrots
+raised hunger from 127 to 139 and from 135 to 148. Later he ate two berries
+with about 5.5 days left, then a carrot with about 9.5 days left, and kept
+the long-lived seeds. On the walk to the shoreline sapling the map stayed
+open for 2.9 seconds. All 11 observations had controls enabled and reported
+up to 19 nearby targets. The map closed 5.54 units from the sapling, and the
+same walk finished 0.86 seconds later. Wilson returned to the bank at 150
+health. Both shards saved snapshot 15 on day three and stopped.
 
 Wilson can prototype a spear on the surface. Once he has a ham bat, leave the
 spear on the ground to free the inventory slot. After chopping a Totally Normal
@@ -581,8 +600,10 @@ stopped. The day-nine progression save was not opened.
 The audience view uses DST's built-in map widget on Wilson's gameplay HUD.
 It is enabled by default. Use `dst_viewer_map` with `{"enabled":false}` to
 turn it off. It opens on a sufficiently long, progressing, peaceful walk
-in day or dusk, or with safe cave lighting. A full view lasts four seconds
-and has a 90-second cooldown. A view interrupted within two seconds can
+in day or dusk, or with safe cave lighting. It closes when Wilson comes
+within six units of his destination, or after four seconds. He needs at
+least twelve units remaining to open it. A full view has a 90-second
+cooldown. A view interrupted within two seconds can
 retry after 12 seconds. Threats, darkness, stalls and manual input take
 priority. The planner keeps reading fresh observations while the map is up.
 

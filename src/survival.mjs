@@ -82,28 +82,59 @@ const needsLight = observation => observation.world?.shard === 'caves' || observ
 const surfaceDaylight = observation => observation.world?.shard !== 'caves' && ['day', 'dusk'].includes(observation.world?.phase);
 const hungry = (observation, threshold) => Number.isFinite(observation.player?.hunger?.current)
   ? observation.player.hunger.current <= threshold
-  : Number.isFinite(observation.player?.hunger?.percent) && observation.player.hunger.percent <= threshold / 150;
-function usableCaveFood(observation, item) {
-  if (observation.world?.shard !== 'caves' || item.can_eat !== true || !(item.hunger_value > 0)
-    || !(item.health_value >= 0) || !Number.isFinite(item.sanity_value)) return false;
-  if (item.sanity_value >= 0 || hungry(observation, 15)) return true;
+  : Number.isFinite(observation.player?.hunger?.percent) && observation.player.hunger.percent <= threshold / (observation.player.hunger.max || 150);
+function canSpendSanity(observation, cost) {
+  if (!(cost < 0)) return true;
   const sanity = observation.player?.sanity;
-  return sanity?.percent > 0 && sanity.current + item.sanity_value >= 0.30 * sanity.current / sanity.percent;
+  return sanity?.percent > 0 && sanity.current + cost >= 0.30 * sanity.current / sanity.percent;
 }
-const edibleItems = observation => items(observation).filter(item => (safeFoods.has(item.prefab) || usableCaveFood(observation, item))
+function usableFood(observation, item) {
+  if (item.can_eat !== true || !(item.hunger_value > 0)
+    || !(item.health_value >= 0) || !Number.isFinite(item.sanity_value)) return false;
+  return canSpendSanity(observation, item.sanity_value) || hungry(observation, 15);
+}
+const edibleItems = observation => items(observation).filter(item => (safeFoods.has(item.prefab) || usableFood(observation, item))
   && item.can_eat !== false && item.item_id && item.location !== 'equipped');
-function foodItem(observation) {
+function hungerRations(observation) {
+  const critical = hungry(observation, 15);
+  return edibleItems(observation).filter(item => item.prefab !== 'meat' && !(item.health_value < 0)
+    && (item.hunger_value == null || item.hunger_value > 0) && (critical || canSpendSanity(observation, item.sanity_value)));
+}
+const spoilsSoon = item => Number.isFinite(item.perish_days) ? item.perish_days <= 1
+  : Number.isFinite(item.perish_percent) && item.perish_percent <= 0.2;
+const expiresFirst = (a, b) => (a.perish_days ?? Infinity) - (b.perish_days ?? Infinity)
+  || (a.perish_percent ?? 1) - (b.perish_percent ?? 1);
+function mealToEat(observation) {
+  const hunger = observation.player?.hunger;
+  if (!hunger) return;
+  const max = hunger.max > 0 ? hunger.max : hunger.percent > 0 && hunger.current > 0 ? hunger.current / hunger.percent : 150;
+  const current = hunger.current ?? hunger.percent * max;
+  const room = max - current;
+  if (!(room > 0)) return;
+  const low = hungry(observation, 35), critical = hungry(observation, 15);
   const health = observation.player?.health;
   const healthy = health?.percent >= 0.95 || health?.current >= 145;
-  const keepForHealing = item => healthy && item.health_value >= 8 && (item.perish_percent ?? 1) > 0.2;
-  return edibleItems(observation).sort((a, b) =>
-    Math.min(0, b.sanity_value ?? 0) - Math.min(0, a.sanity_value ?? 0)
+  const keepForHealing = item => healthy && item.health_value >= 8 && !spoilsSoon(item);
+  const excess = item => Math.max(0, (item.hunger_value ?? 0) - room);
+  const rations = hungerRations(observation);
+  // Leave room for a perishing meal instead of repeatedly filling it with fresh snacks.
+  const saveRoom = !low && rations.some(item => spoilsSoon(item) && item.hunger_value > room && item.hunger_value <= max);
+  return rations.filter(item => {
+    if (!low && !spoilsSoon(item) && (saveRoom || current > 0.9 * max)) return false;
+    if (!Number.isFinite(item.hunger_value)) return low;
+    return item.hunger_value > 0 && (item.hunger_value <= room + 1e-7 || critical);
+  }).sort((a, b) =>
+    Number(!Number.isFinite(a.hunger_value)) - Number(!Number.isFinite(b.hunger_value))
+    || excess(a) - excess(b)
+    || Number(spoilsSoon(b)) - Number(spoilsSoon(a))
+    || (spoilsSoon(a) && expiresFirst(a, b))
     || Number(keepForHealing(a)) - Number(keepForHealing(b))
-    || (a.perish_percent ?? 1) - (b.perish_percent ?? 1)
+    || Math.min(0, b.sanity_value ?? 0) - Math.min(0, a.sanity_value ?? 0)
+    || expiresFirst(a, b)
     || (b.hunger_value ?? 0) - (a.hunger_value ?? 0))[0];
 }
-export const carriedFoodHunger = observation => edibleItems(observation).reduce((total, item) =>
-  total + (item.prefab === 'meat' ? 0 : Math.max(0, Number(item.hunger_value) || 0) * Math.max(1, Number(item.count) || 1)), 0);
+export const carriedFoodHunger = observation => hungerRations(observation).reduce((total, item) =>
+  total + (item.hunger_value ?? 0) * Math.max(1, Number(item.count) || 1), 0);
 
 function canCarry(observation, prefab, amount = 1, reserveSlot = false) {
   const inventory = observation.inventory;
@@ -147,7 +178,7 @@ export function workspaceLit(observation, target = observation.player) {
   });
 }
 const recoveryFood = observation => recoveryFoods.map(prefab => items(observation).find(item => item.prefab === prefab
-  && item.can_eat === true && item.item_id && item.location !== 'equipped')).find(Boolean);
+  && item.can_eat === true && item.health_value !== 0 && item.item_id && item.location !== 'equipped')).find(Boolean);
 const issue = (verb, args, reason, extra = {}) => ({ status: 'running', command: { verb, args }, reason, ...extra });
 const blocked = (reason, extra = {}) => ({ status: 'blocked', reason, ...extra });
 const waiting = reason => ({ status: 'waiting', reason });
@@ -367,7 +398,7 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   }
   // Finish the bounded defensive action before eating; cancelling it would
   // immediately choose the same still-targeting opponent again.
-  if (!retreat && !combatTarget && hungry(observation, 15) && foodItem(observation)) {
+  if (!retreat && !combatTarget && !observation.player?.spawn_protected && hungry(observation, 15) && mealToEat(observation)) {
     return { reason: 'Pause work to eat before hunger becomes critical.', kind: 'food' };
   }
   const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
@@ -394,6 +425,11 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   if (passers.length && !retreat && !combatTarget && (!walking || passers.some(m => crossesCommittedAttack(observation.player, forward, m))))
     return { reason: 'Keep moving past the pursuer and sidestep a committed attack on the route.', kind: 'passage',
       ...(heading ? { heading } : {}) };
+  if (walking && !retreat && !combatTarget && !emergencyEscape && !destination?.avoid_webs && !observation.player?.spawn_protected
+    && !passers.length && !immediateThreat(observation) && items(observation).some(spoilsSoon)) {
+    const meal = mealToEat(observation);
+    if (meal && spoilsSoon(meal)) return { reason: `Pause to eat the perishing ${meal.prefab} while the serving fits.`, kind: 'food' };
+  }
   if (opportunisticLoot && !passers.length && !retreat && !combatTarget && !emergencyEscape && !immediateThreat(observation)) {
     const loot = nearbySupply(observation, navigation, new Set(failedTargets), destination, orders);
     if (loot) return { reason: `Stop walking to collect nearby ${loot.product}.`, kind: 'loot',
@@ -817,6 +853,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const failureCount = (verb, args) => memory.failures?.[failureKey({ verb, args })] ?? 0;
 
   function command(verb, args, reason, extra = {}) {
+    if (verb === 'eat' && observation.player.spawn_protected) return waiting('Wait for arrival protection to end so the serving can restore hunger or health.');
     if (verb === 'move_to' && !args.native_route && !args.avoid_webs && !extra.detour && (extra.navigation?.native_route || crossesObservedGap(observation, args)))
       args = { ...args, native_route: true };
     if (verb !== 'attack' && failureCount(verb, args) >= 2) return blocked(`Repeated ${verb} failure; inspect the game before retrying.`, extra);
@@ -1851,7 +1888,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (source) return { ...command('harvest', { target_id: String(source.target_id) }, reason), safety: 'food' };
     if (!search) return null;
     const carried = carriedFoodHunger(observation);
-    const preventive = activePlan && carried > 0 && observation.player.hunger?.current + carried > foodReserveHunger / 2;
+    const belly = observation.player.hunger?.current;
+    const preventive = activePlan && (carried > 0 || belly >= foodReserveHunger) && belly + carried > foodReserveHunger / 2;
     if (observation.inventory?.full && ![...safeFoods, ...caveFoods].some(prefab => forageFood(observation, prefab) && canCarry(observation, prefab))) {
       return preventive ? activePlan : blocked('Inventory is full; make room for the food reserve before leaving on another outing.');
     }
@@ -1881,7 +1919,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   function beforeDeparture(plan) {
     if (!memory.autumn_progression || memory.station_salvage || plan.crafting_trip || goal.type === 'retreat' || plan.emergency_escape
-      || (plan.safety && (plan.safety !== 'food' || hungry(observation, 35) || !foodItem(observation)))) return plan;
+      || (plan.safety && (plan.safety !== 'food' || hungry(observation, 35) || !hungerRations(observation).length))) return plan;
     const pack = packForDeparture({ plan, observation, targets, navigation: memory.navigation, pendingRecipes: craftTotals.keys(),
       available: prefab => count(observation, prefab) - reserveAmount(prefab),
       canCarry: prefab => canCarry(observation, prefab), tool: availableItem, unsafe: routeThreat });
@@ -2092,8 +2130,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
         : combatEscape(opponent);
       if (holdingLight) return command('unequip', { item_id: String(holdingLight.item_id) },
         'Stow the partial torch once emergency stationary light is verified, preserving its remaining fuel.', { workspace });
-      if (hungry(observation, 35) && foodItem(observation)) return command('eat',
-        { item_id: String(foodItem(observation).item_id) }, 'Eat carried food while sheltering inside the verified light.',
+      const meal = mealToEat(observation);
+      if (meal && goal.type !== 'retreat' && !pursuer) return command('eat',
+        { item_id: String(meal.item_id) }, 'Eat carried food while sheltering inside the verified light.',
         { safety: 'food', workspace });
       const missing = new Set(ingredients('torch').filter(ingredient => count(observation, ingredient.prefab) < ingredient.amount)
         .map(ingredient => ingredient.prefab));
@@ -2191,15 +2230,19 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (opponent) return engage(opponent, `Clear the observed ${opponent.prefab} targeting or immediately blocking the player, then resume the current goal.`);
 
   const parked = memory.parked_backpack;
-  const hungryForPackedFood = parked?.has_food && hungry(observation, 35) && !foodItem(observation)
+  const meal = mealToEat(observation);
+  const hungryForPackedFood = parked?.has_food && hungry(observation, 35) && !meal
     && targets.some(t => t.prefab === 'backpack' && String(t.target_id) === parked.target_id && t.approach?.reachable === true);
-  if (hungry(observation, 35) && !hungryForPackedFood) {
-    const food = foodItem(observation);
-    if (food) return { ...command('eat', { item_id: String(food.item_id) }, `Eat ${food.prefab} to maintain hunger.`), safety: 'food' };
+  const stocked = goal.type === 'provision' && carriedFoodHunger(observation) >= goal.hunger
+    || goal.type === 'gather' && count(observation, goal.product) >= goal.count;
+  if (meal && (!stocked || hungry(observation, 35))) return command('eat', { item_id: String(meal.item_id) }, spoilsSoon(meal)
+    ? `Eat the perishing ${meal.prefab} while it still supplies hunger.`
+    : `Eat ${meal.prefab} to maintain hunger.`, { safety: 'food' });
+  if (hungry(observation, 35) && !hungryForPackedFood && !carriedFoodHunger(observation)) {
     if (goal.type !== 'forage_near_stairs') return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
   }
   if (observation.player.health?.current < 130) {
-    const healing = edibleItems(observation).find(item => ['butterflywings', 'butter'].includes(item.prefab));
+    const healing = edibleItems(observation).find(item => ['butterflywings', 'butter'].includes(item.prefab) && item.health_value !== 0);
     if (healing) return { ...command('eat', { item_id: String(healing.item_id) }, 'Use carried butterfly food for healing before continuing.'), safety: 'food' };
     const cap = caveScout && edibleItems(observation).find(item => item.prefab === 'blue_cap' && item.health_value > 0);
     if (cap) return command('eat', { item_id: String(cap.item_id) }, 'Use a blue cap for healing at its observed sanity cost.', { safety: 'food' });
