@@ -6,6 +6,31 @@ Build a local MCP interface that lets a connected agent play the Steam edition o
 
 ## Ruins preparation and Mac combat trials, November 20–21, 2026
 
+Adapter 0.11.9 is committed at `54f88ae`. On November 21 the operator
+stopped the fresh solo-knight baseline after seeing stutter with Lag
+Compensation OFF. The harness recorded a client disconnect before the
+knight died. Exclude this round from timing and repeatability comparisons.
+The cause of the stutter is unknown. The arena server exited cleanly,
+archived the interrupted round, and hash-verified the restored snapshot 4.
+The bridge is stopped. Resume when the operator returns. The two shadow-pair
+layouts, trio, and revised clockwork encounters still await testing.
+
+The fresh-client solo-knight retry with lag compensation off also stuttered.
+The operator stopped for a Mac reboot. The round ended after four confirmed
+axe hits, with Wilson at 150 health and the knight alive. Exclude this
+interrupted round from combat comparisons. The server archived the attempt,
+restored and hash-verified snapshot 4, and exited cleanly. The bridge stopped.
+The shadow trials are pending a smooth post-reboot knight run.
+
+The post-reboot retry also visibly stuttered on a fresh 0.11.9 Mac client
+with Lag Compensation OFF. The operator aborted. The server recorded two
+axe hits, zero incoming damage and no kill before the disconnect at 18.30 s.
+Treat it as an interrupted performance observation. The server archived the
+attempt and verified the restored snapshot 4. The bridge was stopped.
+The proposed group-shadow change passed its isolated Lua fixture and is
+available at `.local/group-shadow-0120.patch`. It has not been applied or
+run live. Both shadow-pair layouts and the trio remain pending.
+
 The current adapter is **0.11.9**. The approach swing more than halved both solo
 shadow kill times with zero incoming damage. The next combat targets are
 overlapping shadow windups and bishop blasts during a mixed engagement.
