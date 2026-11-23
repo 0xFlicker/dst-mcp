@@ -1071,7 +1071,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.13.2" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.13.3" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -1987,6 +1987,27 @@ do
         items[88], equips.body, nearby = nil, prior_body, {}
     end
 
+    -- An ordinary spider following a travelling Wilson cannot suspend his
+    -- walk, swap his torch, or start an unsolicited native encounter.
+    do
+        local spider = enemy(8270, "spider")
+        local previous_hand = equips.hands
+        spider.x, spider.z, px, pz = -2, 0, 0, 0
+        spider.replica.combat.GetTarget = function() return player end
+        nearby, equips.hands = {spider}, torch
+        local first_use = #used
+        exchange({id="pass-spider",verb="move_to",args={x=12,z=0}})
+        local first_dispatch = #dispatched
+        C.advance(.2); C.frame()
+        local report = pending("pass-spider").observation
+        assert(not report.local_control.encounter and equips.hands==torch and #used==first_use)
+        for i=first_dispatch+1,#dispatched do assert(dispatched[i].action~=G.ACTIONS.ATTACK) end
+        px=12
+        assert(result(exchange(nil),"pass-spider").status=="succeeded")
+        stop("pass-spider")
+        nearby, equips.hands, px, pz = {}, previous_hand, 0, 0
+    end
+
     -- Frogs are escaped immediately, including an explicit attack request.
     -- Hold an outward direction through pursuit and observed deaggro clearance;
     -- an absent nearby replica alone is not evidence that the frog gave up.
@@ -2374,7 +2395,7 @@ do
     tree.action,tree.tags.CHOP_workable="CHOP",true
     nearby={tree}
     exchange({id="defended-work",verb="work",args={target_id="2304"}})
-    local defender=enemy(2305,"spider")
+    local defender=enemy(2305,"spider_warrior")
     defender.replica.combat.GetTarget=function() return player end
     nearby={tree,defender}; C.advance(0.2); C.frame()
     packet=pending("defended-work")

@@ -2384,6 +2384,34 @@ test('Wilson baits a head-on merm swing, takes a forward flank and resumes the o
   assert.deepEqual(planSurvival(state, goal, after).command, {verb: 'move_to', args: destination});
 });
 
+test('Wilson carries his torch past a chasing cave spider and flanks only a head-on lunge', () => {
+  const state = observation(), destination = {x: 22, z: 0};
+  state.world.shard = 'caves';
+  addItem(state, 'torch', {percent: 0.8, location: 'equipped', equipped: 'hands'});
+  addItem(state, 'axe', {percent: 0.1});
+  const spider = {target_id: '19', prefab: 'spider', x: -2, z: 0, distance: 2, targeting_player: true, attackable: true};
+  state.threats = [spider];
+  state.exploration_points = [{x:12,z:0}, {x:8.5,z:8.5}, {x:-12,z:0}];
+  const travel = {type:'travel',waypoints:[destination]};
+  const memory = createSurvivalMemory(state, travel);
+  assert.deepEqual(planSurvival(state,travel,memory).command,{verb:'move_to',args:destination});
+  state.targets = [looseDrop('flint', 1)];
+  assert.equal(survivalInterrupt(state,{destination:{x:3,z:0},walking:true,opportunisticLoot:true}),null);
+  const gatherMemory = {...createSurvivalMemory(state,gather),autumn_progression:true};
+  assert.equal(planSurvival(state,gather,gatherMemory).command?.verb,'move_to');
+  state.targets = [];
+  spider.x=3; spider.attacking=false;
+  assert.deepEqual(planSurvival(state,travel,memory).command,{verb:'move_to',args:destination});
+  spider.attacking=true;
+  assert.equal(survivalInterrupt(state,{destination,walking:true}).kind,'passage');
+  const flank=planSurvival(state,travel,memory);
+  assert.deepEqual(flank.command,{verb:'move_to',args:{x:8.5,z:8.5}});
+  Object.assign(state.player,flank.command.args);
+  spider.attacking=false;
+  const after=recordSurvivalResult(memory,{...flank.command,status:'succeeded'},state);
+  assert.deepEqual(planSurvival(state,travel,after).command,{verb:'move_to',args:destination});
+});
+
 test('unavailable technology and prototyper travel do not consume stationary lights', () => {
   const state = nightTorchTravel();
   state.recipes.backpack.can_build = false;
@@ -2719,7 +2747,7 @@ test('night spider defense can establish its light without recursively treating 
   assert.equal(survivalInterrupt(state, { combatTarget: attack.combat_target, workspace: attack.workspace }).kind, 'light');
 });
 
-test('night recovery and travel keep the weapon equipped while resolving an actual lit encounter', () => {
+test('stationary night recovery can defend while travel carries light past an ordinary spider', () => {
   const state = nightWorkspace();
   state.player.health.current = 80;
   state.lights[0].radius = 12;
@@ -2732,8 +2760,7 @@ test('night recovery and travel keep the weapon equipped while resolving an actu
   state.player.health.current = 150;
   state.threats = [{ ...attacker, targeting_player: false, x: 11, distance: 11 }];
   const travel = { type: 'travel', waypoints: [{ x: 20, z: 0 }] };
-  assert.deepEqual(planSurvival(state, travel).command, { verb: 'attack', args: { target_id: 'spider' } },
-    'A blocked route is resolved before equipping a travel torch, so weapon/torch equipment cannot alternate.');
+  assert.deepEqual(planSurvival(state, travel).command, { verb: 'equip', args: { item_id: '10' } });
   state.threats = [];
   assert.equal(planSurvival(state, travel).command.verb, 'equip', 'After the encounter, actual travel still equips carried light.');
 });

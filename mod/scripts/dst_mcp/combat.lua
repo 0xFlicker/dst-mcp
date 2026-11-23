@@ -137,7 +137,7 @@ DST_MCP_Combat = function(api)
     end
     local function threat(mob, player)
         if mob == player or not api.visible(mob) or mob:HasTag("isdead") then return false end
-        if (mob.prefab=="killerbee" or mob.prefab=="merm") and api.travelling() then return false end
+        if (mob.prefab=="killerbee" or mob.prefab=="merm" or mob.prefab=="spider" and not self.encounter) and api.travelling() then return false end
         if targeting(mob, player) then return true end
         if (mob.prefab=="crawlinghorror" or mob.prefab=="terrorbeak") and not mob:HostileToPlayerTest(player) then return false end
         -- Proximity alone does not start an unsolicited fight. An observed

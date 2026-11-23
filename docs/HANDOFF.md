@@ -49,6 +49,15 @@ The game's death announcement credited a spider. Both shards saved snapshot
 If a spider starts pursuit among four nearby spiders, equip available armor
 and keep running until clear.
 
+The sixth Wilson took the wormhole with a torch and gathered 18 twigs and
+over two days of food. He reached the nearby cave stairs on day three and
+returned with four bulbs. He had no armor or ham bat. On a second outing
+beside the stairs he switched from his torch to a 10% axe and died to an
+ordinary spider. Both shards saved snapshot 6. Finish surface preparation
+before descending. Wilson walks faster than an ordinary spider. Keep the
+original waypoint and the held light while it follows. When it blocks the
+route, draw the lunge, pass its flank during recovery, and resume the route.
+
 The first Windows expedition ended by operator choice on day four. Wilson
 hammered four touchstone pig heads and picked up **eight pig skins and eight
 twigs**. Later, while travelling for gold, native defense attacked a surface

@@ -25,6 +25,15 @@ const toolForAction = { CHOP: 'axe', MINE: 'pickaxe', DIG: 'shovel', HAMMER: 'ha
 const pigskinLandmarks = new Set(['pighouse', 'pighead']);
 export const avoidedMobs = new Set(['frog', 'pigguard']);
 export const passageMobs = new Set(['killerbee', 'merm']);
+export function passesOrdinarySpiders(goal, memory = {}) {
+  if (!goal || goal.type === 'retreat' || goal.prefab === 'spider' || ['monstermeat', 'silk', 'spidergland'].includes(goal.product)) return false;
+  return memory.autumn_progression || ['travel', 'explore', 'scout', 'forage_near_stairs'].includes(goal.type);
+}
+
+function withoutOrdinarySpiders(observation) {
+  const threats = list(observation?.threats);
+  return threats.some(t => t.prefab === 'spider') ? { ...observation, threats: threats.filter(t => t.prefab !== 'spider') } : observation;
+}
 const ruinsMobs = new Set(['crawlinghorror', 'terrorbeak', 'crawlingnightmare', 'nightmarebeak',
   'knight', 'knight_nightmare', 'bishop', 'bishop_nightmare', 'rook', 'rook_nightmare']);
 export const isRuinsThreat = threat => ruinsMobs.has(threat.prefab);
@@ -295,7 +304,7 @@ export function retreatExits(observation, memory = {}) {
 /** Called during a child action so a long mining or walking command cannot hide
  * an urgent change. The runner stops that action and replans from a fresh frame. */
 export function survivalInterrupt(observation, { retreat = false, hunt = false, combatTarget, destination, retreatRoute, workspace,
-  navigation, emergencyEscape = false, opportunisticLoot = false, failedTargets = [], orders, caveScout = false, walking = false } = {}) {
+  navigation, emergencyEscape = false, opportunisticLoot = false, failedTargets = [], orders, caveScout = false, walking = false, passSpiders = walking } = {}) {
   const dangerReason = danger(observation, { retreat, hunt, combatTarget, caveScout });
   if (dangerReason) return { reason: dangerReason, terminal: true, kind: 'danger' };
   if (!retreat && !combatTarget && spiderDenOnApproach(activeSurfaceSpiderDens(observation, navigation), observation.player, destination)) {
@@ -308,7 +317,7 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   if (destination && guardSiteOnApproach(navigation, observation.player, destination)) {
     return { reason: 'A witnessed pigguard area obstructs this route; choose a route around it.', kind: 'route' };
   }
-  const passers = nearbyPassageMobs(observation);
+  const passers = nearbyPassageMobs(observation, passSpiders && !combatTarget);
   const torch = heldLight(observation);
   if (torch && surfaceDaylight(observation) && !passers.length) {
     return { reason: `Stow the ${torch.prefab} during day and dusk to preserve its fuel.`, kind: 'stow_light' };
@@ -330,11 +339,12 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   if (!retreat && !combatTarget && hungry(observation, 15) && foodItem(observation)) {
     return { reason: 'Pause work to eat before hunger becomes critical.', kind: 'food' };
   }
-  if (!retreat && !combatTarget && validPoint(destination) && threatOnApproach(observation, destination)) {
+  const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
+  if (!retreat && !combatTarget && validPoint(destination) && threatOnApproach(routeObservation, destination)) {
     return { reason: 'An observed creature obstructs the current approach; replan a detour or clear the blocking creature.', kind: 'route' };
   }
-  if (passers.length && !retreat && !combatTarget && (!walking || passers.some(m => crossesMermSwing(observation.player, destination, m))))
-    return { reason: 'Keep moving past the pursuer and sidestep a merm swing before stopping to work.', kind: 'passage' };
+  if (passers.length && !retreat && !combatTarget && (!walking || passers.some(m => crossesCommittedAttack(observation.player, destination, m))))
+    return { reason: 'Keep moving past the pursuer and sidestep a committed attack on the route.', kind: 'passage' };
   if (opportunisticLoot && !passers.length && !retreat && !combatTarget && !emergencyEscape && !immediateThreat(observation)) {
     const loot = nearbySupply(observation, navigation, new Set(failedTargets), destination, orders);
     if (loot) return { reason: `Stop walking to collect nearby ${loot.product}.`, kind: 'loot' };
@@ -493,7 +503,10 @@ function knownStructures(observation, memory) {
 /** Pure one-step planner. Re-run only after the current native action completes.
  * Counts in gather/craft goals are desired inventory totals, not dispatch counts. */
 export function planSurvival(observation, goal, memory = {}) {
-  const plan = passPursuers(observation, goal, memory, recoverPlacedLight(observation, goal, memory, planSurvivalStep(observation, goal, memory)));
+  const passSpiders = passesOrdinarySpiders(goal, memory);
+  const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
+  const next = recoverPlacedLight(routeObservation, goal, memory, planSurvivalStep(routeObservation, goal, memory));
+  const plan = passPursuers(observation, goal, memory, next, passSpiders);
   if (goal?.type !== 'travel') return plan;
   const route = memory.travel ?? createTravelMemory(observation ?? {}, goal);
   let cursor = route.cursor;
@@ -504,13 +517,14 @@ export function planSurvival(observation, goal, memory = {}) {
     remaining: route.waypoints.length - cursor, waypoint_count: route.waypoints.length };
 }
 
-function nearbyPassageMobs(observation) {
-  return validPoint(observation?.player) ? list(observation.threats).filter(t => passageMobs.has(t.prefab) && validPoint(t)
+function nearbyPassageMobs(observation, passSpiders) {
+  return validPoint(observation?.player) ? list(observation.threats).filter(t => (passageMobs.has(t.prefab)
+    || passSpiders && t.prefab === 'spider' && (t.targeting_player || t.attacking)) && validPoint(t)
     && distance(observation.player, t) <= 8) : [];
 }
 
-function crossesMermSwing(origin, dest, mob) {
-  if (mob.prefab !== 'merm' || !mob.attacking || !validPoint(dest) || distance(origin, mob) > 5) return false;
+function crossesCommittedAttack(origin, dest, mob) {
+  if (!['merm', 'spider'].includes(mob.prefab) || !mob.attacking || !validPoint(dest) || distance(origin, mob) > 5) return false;
   const dx = dest.x - origin.x, dz = dest.z - origin.z, length = Math.hypot(dx, dz);
   if (!length) return true;
   const ahead = ((mob.x - origin.x) * dx + (mob.z - origin.z) * dz) / length;
@@ -518,12 +532,13 @@ function crossesMermSwing(origin, dest, mob) {
   return ahead > 0 && ahead <= length + 1 && side < Math.min(2.2, distance(origin, mob) * 0.6);
 }
 
-function passPursuers(observation, goal, memory, plan) {
-  const passers = nearbyPassageMobs(observation);
+function passPursuers(observation, goal, memory, plan, passSpiders) {
+  const passers = nearbyPassageMobs(observation, passSpiders);
+  const passingSpiderWithLight = passers.some(m => m.prefab === 'spider') && heldLight(observation);
   if (!passers.length || observation.lifecycle !== 'in_game' || observation.player.busy || observation.player.controls_enabled === false
     || observation.player.health?.current <= 0 || observation.inventory?.active_item || plan.emergency_escape || plan.combat_target
     || goal?.type === 'retreat' || plan.status === 'succeeded'
-    || plan.safety === 'light' && needsLight(observation) || plan.safety === 'food' && hungry(observation, 15)) return plan;
+    || plan.safety === 'light' && needsLight(observation) && !passingSpiderWithLight || plan.safety === 'food' && hungry(observation, 15)) return plan;
   const origin = observation.player;
   if (danger(observation) || (needsLight(observation) && !heldLight(observation))) return plan;
   const walk = plan.command?.verb === 'move_to' ? plan.command.args : null;
@@ -532,17 +547,19 @@ function passPursuers(observation, goal, memory, plan) {
     ?? list(observation.targets).find(t => goal?.type === 'gather' && t.product === goal.product && validPoint(t));
   const dest = goalPoint ?? memory.passage_destination ?? work ?? walk;
   const clearance = point => Math.min(...passers.map(m => distance(point, m)));
-  const swing = point => passers.some(m => crossesMermSwing(origin, point, m));
+  const swing = point => passers.find(m => crossesCommittedAttack(origin, point, m));
   const progress = p => validPoint(dest) ? (p.x - origin.x) * (dest.x - origin.x) + (p.z - origin.z) * (dest.z - origin.z) : 0;
-  if (walk && (!validPoint(dest) || progress(walk) > 0) && clearance(walk) >= 7 && !swing(walk)) return plan;
+  if (walk && (!validPoint(dest) || progress(walk) > 0) && passers.every(m => m.prefab === 'spider' || distance(walk, m) >= 7) && !swing(walk)) return plan;
+  const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
   const route = list(observation.exploration_points).filter(p => validPoint(p) && p.passable !== false && !p.web && distance(origin, p) >= 5
     && (!validPoint(dest) || distance(dest, origin) < 1 || progress(p) >= 0) && !swing(p)
-    && clearance(p) >= 7 && !threatOnApproach(observation, p) && !guardSiteOnApproach(memory.navigation, origin, p)
+    && clearance(p) >= 7 && !threatOnApproach(routeObservation, p) && !guardSiteOnApproach(memory.navigation, origin, p)
     && !list(memory.failed_moves).some(f => distance(f, p) < 2)
     && !mobileHazardOnApproach(memory.navigation, origin, p) && !crossesCollider(list(observation.obstacles), origin, p))
     .sort((a,b) => progress(b) - progress(a) || clearance(b) - clearance(a))[0];
-  return route ? issue('move_to', {x: route.x, z: route.z}, swing(dest)
-    ? 'The merm has committed to a swing. Pass its flank and continue toward the destination.'
+  const strike = swing(dest);
+  return route ? issue('move_to', {x: route.x, z: route.z}, strike
+    ? `The ${strike.prefab} has committed to an attack. Pass its flank and continue toward the destination.`
     : 'Keep moving toward the objective and clear the pursuers before stopping.', {safety: 'passage', passage_destination: dest})
     : blocked('No clear forward or side passage is visible past the pursuers.');
 }
