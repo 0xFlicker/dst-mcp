@@ -4,6 +4,35 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Windows clockwork trials, November 23, 2026
+
+Adapter **0.11.10** cleared the bishop and knight on three consecutive layouts.
+Each fight started from snapshot 3 with Wilson at 150 health, an ordinary axe,
+a log suit and Lag Compensation OFF. The server credited Wilson with both kills
+in every fight. The client confirmed all six deaths. Wilson never healed.
+
+| Distance and bearing | Bishop killed | Knight killed | Hit on Wilson | Final health |
+| --- | ---: | ---: | --- | ---: |
+| 12 units, 0° | 59.67 s | 102.13 s | 1 bishop blast | 138 |
+| 16 units, 90° | 56.50 s | 111.23 s | 1 knight strike | 142 |
+| 20 units, 180° | 80.37 s | 124.87 s | 1 bishop blast | 138 |
+
+In the original 12-unit pair, a knight windup redirected Wilson into the
+bishop's ground marker. The client now evaluates one walk against both the
+visible marker at release and the knight at impact. It keeps an ongoing walk
+that clears both. A fixed blast constrains the whole part of the path where it
+can still deal damage. On the comparable 12-unit layout, this cut incoming
+hits from three to one and increased time to the final kill from 82.73 to
+102.13 seconds.
+
+The first 0.11.10 trio used a fresh client on the original 12-unit layout.
+Wilson killed the bishop with 34 axe hits at 132.83 s and died at 161.90 s.
+The rook hit him six times, the bishop three times and the knight twice.
+Neither remaining clockwork took axe damage. The rook dealt zero collateral.
+The first rook windup was visible 1.40 s before the hit. Wilson continued to
+swing, then requested his first sidestep only 0.40 s before impact.
+The [clockwork trial results](../validation.clockwork.windows.json) record each attempt.
+
 ## Windows ruins combat trials, November 22, 2026
 
 The PC resumed the interrupted Mac series on adapter **0.11.9**, from main

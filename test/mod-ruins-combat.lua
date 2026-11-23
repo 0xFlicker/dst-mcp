@@ -402,6 +402,25 @@ do
     assert(trace.event=="rook_screen" and trace.rook_lane,"Record the actual incoming charge")
 end
 do
+    -- Relative positions from the third bishop hit in the Windows pair.
+    -- Turning straight away from the knight here runs into the aiming marker.
+    local f=fixture()
+    local b=f.add("bishop",-1.4,-1)
+    local k=f.add("knight",-1.61,-3.04)
+    local marker=f.add("bishop_targeting_fx",0.42,1.38); marker.target=nil
+    b.anim="atk2_pre"; f.start(b); f.tick()
+    b.anim,k.anim="atk2_loop","atk"
+    f.tick(0.51)
+    local step=f.moves[#f.moves]
+    local length=math.sqrt(step.x^2+step.z^2)
+    local function gap(m,stride)
+        return math.sqrt((step.x*stride/length-m.x)^2+(step.z*stride/length-m.z)^2)
+    end
+    assert(gap(k,6*(14/30-0.12))>=3.7 and gap(marker,6*(1-0.51-0.10))>=2.85,
+        "Clear both the tracking marker at release and the knight at its earlier impact")
+    assert(#f.strikes==0,"Keep the native dodge active through overlapping windups")
+end
+do
     local f=fixture()
     local b=f.add("bishop",7)
     local k=f.add("knight",3.2)

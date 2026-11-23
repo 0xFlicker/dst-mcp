@@ -1,0 +1,179 @@
+{
+  "date": "2026-11-23",
+  "platform": "Windows x64 Steam client and local dedicated server",
+  "steam_build": "26474873",
+  "game_build": "762172",
+  "baseline_commit": "74fa4022715cb9bb1d24277268065d9a544022a6",
+  "baseline_evidence": "validation.ruins-combat.windows.json",
+  "snapshot": 3,
+  "starting_loadout": "Wilson at 150 health with a full ordinary axe and log suit. The trio also supplies one ordinary spare axe.",
+  "pair_requirement": {
+    "consecutive_wins": 3,
+    "max_incoming_hits_each": 2,
+    "variant_distances": [
+      12,
+      16,
+      20
+    ],
+    "variant_bearings_degrees": [
+      0,
+      90,
+      180
+    ],
+    "same_scoring_build": true
+  },
+  "lag_compensation_off": true,
+  "scoring_builds": {
+    "0.11.10": "355faa1babcbab1bcd1efc491cfafa130e38e856e7c2f5f6e7fd97e44b09a0ee"
+  },
+  "attempts": [
+    {
+      "scenario": "clockwork_pair",
+      "adapter": "0.11.10",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "low_damage_win",
+      "incoming_hits": 1,
+      "hit_sources": {
+        "bishop": 1
+      },
+      "damage_received": 12,
+      "healing": 0,
+      "health_end": 138,
+      "log_suit_end_percent": 85,
+      "server_kills": 2,
+      "kills_by_wilson": 2,
+      "client_confirmed_kills": 2,
+      "kill_order": [
+        {
+          "species": "bishop",
+          "elapsed_s": 59.67,
+          "by_wilson": true
+        },
+        {
+          "species": "knight",
+          "elapsed_s": 102.13,
+          "by_wilson": true
+        }
+      ],
+      "axe_hits": {
+        "knight": 34,
+        "bishop": 34
+      }
+    },
+    {
+      "scenario": "clockwork_pair",
+      "adapter": "0.11.10",
+      "approach": {
+        "distance": 16,
+        "bearing": 90
+      },
+      "outcome": "low_damage_win",
+      "incoming_hits": 1,
+      "hit_sources": {
+        "knight": 1
+      },
+      "damage_received": 8,
+      "healing": 0,
+      "health_end": 142,
+      "log_suit_end_percent": 90,
+      "server_kills": 2,
+      "kills_by_wilson": 2,
+      "client_confirmed_kills": 2,
+      "kill_order": [
+        {
+          "species": "bishop",
+          "elapsed_s": 56.5,
+          "by_wilson": true
+        },
+        {
+          "species": "knight",
+          "elapsed_s": 111.23,
+          "by_wilson": true
+        }
+      ],
+      "axe_hits": {
+        "knight": 34,
+        "bishop": 34
+      }
+    },
+    {
+      "scenario": "clockwork_pair",
+      "adapter": "0.11.10",
+      "approach": {
+        "distance": 20,
+        "bearing": 180
+      },
+      "outcome": "low_damage_win",
+      "incoming_hits": 1,
+      "hit_sources": {
+        "bishop": 1
+      },
+      "damage_received": 12,
+      "healing": 0,
+      "health_end": 138,
+      "log_suit_end_percent": 85,
+      "server_kills": 2,
+      "kills_by_wilson": 2,
+      "client_confirmed_kills": 2,
+      "kill_order": [
+        {
+          "species": "bishop",
+          "elapsed_s": 80.37,
+          "by_wilson": true
+        },
+        {
+          "species": "knight",
+          "elapsed_s": 124.87,
+          "by_wilson": true
+        }
+      ],
+      "axe_hits": {
+        "knight": 34,
+        "bishop": 34
+      }
+    },
+    {
+      "scenario": "clockwork_trio",
+      "adapter": "0.11.10",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "death",
+      "incoming_hits": 11,
+      "hit_sources": {
+        "bishop": 3,
+        "knight": 2,
+        "rook": 6
+      },
+      "damage_received": 190,
+      "healing": 0,
+      "health_end": 0,
+      "log_suit_end_percent": null,
+      "server_kills": 1,
+      "kills_by_wilson": 1,
+      "client_confirmed_kills": 1,
+      "kill_order": [
+        {
+          "species": "bishop",
+          "elapsed_s": 132.83,
+          "by_wilson": true
+        }
+      ],
+      "wilson_death_s": 161.9,
+      "axe_hits": {
+        "knight": 0,
+        "bishop": 34,
+        "rook": 0
+      },
+      "rook_friendly_hits": 0,
+      "rook_friendly_damage": 0,
+      "rook_friendly_kills": 0,
+      "spare_axe_equipped_s": null,
+      "spare_axe_hits": 0
+    }
+  ]
+}
