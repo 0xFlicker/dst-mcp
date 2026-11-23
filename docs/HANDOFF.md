@@ -31,7 +31,31 @@ The rook hit him six times, the bishop three times and the knight twice.
 Neither remaining clockwork took axe damage. The rook dealt zero collateral.
 The first rook windup was visible 1.40 s before the hit. Wilson continued to
 swing, then requested his first sidestep only 0.40 s before impact.
-The [clockwork trial results](../validation.clockwork.windows.json) record each attempt.
+On the 16-unit, 90° layout, 0.11.10 killed the bishop at 92.53 s and Wilson
+died at 99.93 s. The rook landed five hits on him, the bishop three and the
+knight two. The knight and rook survived both layouts with zero axe hits
+and zero rook collateral. The [clockwork trial results](../validation.clockwork.windows.json)
+record all 12 attempts from this session, including the failed candidates.
+
+Four subsequent candidates missed the pair requirement. In layout order the
+incoming hits were **1, 3** on 0.11.11, **4** on 0.11.12, **0, 2, 4** on
+0.11.13, and **7** on 0.11.14. The last fight timed out after Wilson landed
+26 axe hits on the bishop. The 16-unit failure exposed a visible twiggy tree
+blocking a requested dodge. The 20-unit failure on 0.11.13 included two
+reversals in which both the knight and bishop hit Wilson. The implementation
+and regression fixtures from these experiments are on the local branch
+`codex/clockwork-dodge-experiments` at `36e4cd8`. Main and the installed
+Steam client use the qualifying 0.11.10 code from `52ec14f`.
+
+The installed game's rook area attack filters out allied wild clockworks
+unless one is targeting the other. When all three target Wilson, lining up
+the bishop or knight in a charge lane can still produce zero collateral.
+
+After the second trio the dedicated server exited cleanly, all 13 restored
+save files matched snapshot 3, and the client and MCP bridge were closed.
+On the selected build, `npm ci` succeeded and `npm test` passed 467 tests
+with zero failures. Two installer symlink cases were skipped on Windows.
+All four installed-game Lua harnesses ran.
 
 ## Windows ruins combat trials, November 22, 2026
 
