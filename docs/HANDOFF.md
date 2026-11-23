@@ -35,6 +35,23 @@ Wilson returned to the lookout for the original berry bush. One harvest
 raised berries from two to three. Both shards saved snapshot 9 on day two
 with Wilson at 150 health.
 
+During managed detours Wilson can pick needed supplies within 2.5 units of
+his current position. He checks the direct approach, the ground, nearby
+creatures, inventory space and stock levels again after stopping. A requested
+gather comes first, then edible forage if carried food is below the 75-hunger
+reserve or the active provision target. At critical hunger he can stop a
+food trip to eat what he already carries. After a pickup he resumes the
+original click. Wilson keeps walking past slow bees and merms. When a merm
+or spider commits to a lunge, he judges it against his observed direction
+around the bend.
+
+In the PC follow-up Wilson set his single flint down on the same shoreline.
+The managed walk recovered it, raising flint from zero to one, then resumed
+the original sapling waypoint and finished within 0.15 units at 150 health.
+On the approach the viewer map stayed visible for four seconds while he
+walked 24.4 units. Both shards saved snapshot 11 on day two. The lunge
+cases were verified in the planner tests.
+
 Wilson can prototype a spear on the surface. Once he has a ham bat, leave the
 spear on the ground to free the inventory slot. After chopping a Totally Normal
 Tree, use the shovel on the stump and pick up its living log. On the seventh
@@ -562,12 +579,12 @@ to clear. The trial server saved and exited 0. The bridge and client are
 stopped. The day-nine progression save was not opened.
 
 The audience view uses DST's built-in map widget on Wilson's gameplay HUD.
-It defaults off. Call `dst_viewer_map` with `{"enabled":true}` to enable
-it, or `false` for the value to disable it mid-play. It opens only on a
-long enough, progressing, peaceful day or dusk travel leg. After closing,
-it waits at least 90 seconds before another view. Threats, nightfall,
-stalls, manual input and interruptions take priority. The planner still
-reads its normal structured observations.
+It is enabled by default. Use `dst_viewer_map` with `{"enabled":false}` to
+turn it off. It opens on a sufficiently long, progressing, peaceful walk
+in day or dusk, or with safe cave lighting. A full view lasts four seconds
+and has a 90-second cooldown. A view interrupted within two seconds can
+retry after 12 seconds. Threats, darkness, stalls and manual input take
+priority. The planner keeps reading fresh observations while the map is up.
 
 **Base selection.** Field science can unlock early equipment. If the
 first alchemy site is unsuitable, Wilson can buffer the engine at science

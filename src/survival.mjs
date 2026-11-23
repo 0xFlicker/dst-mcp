@@ -44,6 +44,7 @@ const maxVisited = 512;
 const foodReserveHunger = 75;
 const preventiveFoodTrip = 32; // One native travel leg to the lookout and on to the food.
 const opportunisticRadius = 8;
+const passingPickupRadius = 2.5;
 const landmarkProducts = { pighouse: ['pigskin', 'boards', 'cutstone'], pighead: ['pigskin', 'twigs'],
   livingtree: ['livinglog'], livingtree_halloween: ['livinglog'] };
 
@@ -154,7 +155,7 @@ const waiting = reason => ({ status: 'waiting', reason });
 // This is a clearance check of the proposed straight approach, not a global
 // navigation proof: the native pathfinder may take a different route. Recheck
 // live threats and damage while actions run.
-function threatOnApproach(observation, destination, ignoredTarget, origin = observation.player) {
+function threatOnApproach(observation, destination, ignoredTarget, origin = observation.player, inTransit = false) {
   if (!validPoint(origin) || !validPoint(destination)) return null;
   const clockwork = surfaceClockworkOnApproach(observation, origin, destination);
   if (clockwork) return clockwork;
@@ -166,7 +167,7 @@ function threatOnApproach(observation, destination, ignoredTarget, origin = obse
   return threats.find(threat => {
     if (isSurfaceClockwork(observation, threat)) return false;
     if (isIdleResidentPig(threat)) return false;
-    if (passageMobs.has(threat.prefab) && validPoint(threat)) return distance(destination, threat) < 7;
+    if (passageMobs.has(threat.prefab) && validPoint(threat)) return !inTransit && distance(destination, threat) < 7;
     if (ignoredTarget != null && String(threat.target_id) === String(ignoredTarget)) return false;
     // Native combat handles the observed common-mob group and incoming attacks.
     // Do not recursively retarget because each opponent blocks another one.
@@ -185,13 +186,20 @@ function threatOnApproach(observation, destination, ignoredTarget, origin = obse
   }) ?? null;
 }
 
-function nearbySupply(observation, navigation, failedTargets, destination, orders = {}) {
+function nearbySupply(observation, navigation, failedTargets, destination, orders = {}, pickup) {
   const player = observation.player;
-  if (!validPoint(player) || hungry(observation, 35)) return null;
-  const pending = list(orders.pending_gathers);
+  if (!validPoint(player) || hungry(observation, 35) || destination?.avoid_webs) return null;
+  const passing = destination?.native_route === true;
+  if (passing && (distance(player, destination) <= passingPickupRadius
+    || !pickup && validPoint(orders.last_route_pickup) && distance(player, orders.last_route_pickup) < 2 * passingPickupRadius)) return null;
+  const wanted = new Set(list(orders.pending_gathers).filter(goal => count(observation, goal.product) < goal.count)
+    .map(goal => goal.product));
+  const lowFood = passing && carriedFoodHunger(observation) < (orders.provision_hunger ?? foodReserveHunger);
   const portable = heldLight(observation);
   const needMeat = count(observation, 'meat') < 2;
   const priority = target => {
+    if (passing && wanted.has(target.product)) return -2;
+    if (lowFood && forageFood(observation, target.product)) return -1;
     if (needMeat && target.product === 'meat') return 0;
     if (target.action === 'PICKUP') return 1;
     if (target.product === 'livinglog') return 2;
@@ -202,6 +210,10 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
     const target = orderedSource(raw, orders.sources);
     if (!target || target.target_id == null || !validPoint(target) || target.approach?.reachable !== true
       || failedTargets.has(String(target.target_id))) continue;
+    if (passing && (!pickupActions.has(target.action) || distance(player, target) > passingPickupRadius
+      || hazardAtLanding(observation, navigation, target))) continue;
+    if (pickup && (target.prefab !== pickup.prefab || target.product !== pickup.product || target.action !== pickup.action
+      || distance(target, pickup) > 0.5)) continue;
     const tree = landmarkProducts[target.prefab]?.includes('livinglog') && ['CHOP', 'DIG'].includes(target.action);
     const pigHead = target.prefab === 'pighead' && target.action === 'HAMMER';
     const cap = target.action === 'DIG' && mushroomProducts[target.prefab];
@@ -209,13 +221,13 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
     if (pigHead) {
       product = ['pigskin', 'twigs'].find(drop => canCarry(observation, drop, 2, true)
         && (belowStandingLimit(orders.standing_orders, drop, count(observation, drop), 2)
-          || pending.some(goal => goal.product === drop && count(observation, drop) < goal.count)));
+          || wanted.has(drop)));
     }
     const held = count(observation, product);
-    const wanted = pending.some(goal => goal.product === product && held < goal.count);
+    const food = lowFood && orders.standing_orders?.[product] == null && forageFood(observation, product);
     const quantity = cap || pigHead ? 2 : target.count ?? 1;
     if (!product || !canCarry(observation, product, quantity, true)
-      || (!wanted && (tree || !belowStandingLimit(orders.standing_orders, product, held, quantity)))) continue;
+      || (!wanted.has(product) && !food && (tree || !belowStandingLimit(orders.standing_orders, product, held, quantity)))) continue;
     if (tree || cap || pigHead) {
       const tool = target.required_tool ?? toolForAction[target.action];
       if (!items(observation).some(item => (item.prefab === tool || item.prefab === upgradedTool[tool])
@@ -359,13 +371,18 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
     return { reason: 'Pause work to eat before hunger becomes critical.', kind: 'food' };
   }
   const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
+  let forward = destination?.native_route ? null : destination;
+  let heading;
   if (!retreat && !combatTarget && destination?.native_route && validPoint(previousPosition)) {
     const p = observation.player;
     const travelled = distance(previousPosition, p);
     if (travelled >= 0.1 && travelled < 6) {
-      const ahead = Math.min(3, distance(p, destination)) / travelled;
-      const next = { x: p.x + (p.x - previousPosition.x) * ahead, z: p.z + (p.z - previousPosition.z) * ahead };
-      if (threatOnApproach(routeObservation, next) || guardSiteOnApproach(navigation, p, next)
+      const dx = (p.x - previousPosition.x) / travelled, dz = (p.z - previousPosition.z) / travelled;
+      heading = { x: dx, z: dz };
+      const ahead = Math.min(3, distance(p, destination));
+      const next = { x: p.x + dx * ahead, z: p.z + dz * ahead };
+      forward = { x: p.x + dx * 5, z: p.z + dz * 5 };
+      if (threatOnApproach(routeObservation, next, undefined, p, true) || guardSiteOnApproach(navigation, p, next)
         || spiderDenOnApproach(activeSurfaceSpiderDens(observation, navigation), p, next)) {
         return { reason: 'A hazard is in Wilson’s actual walking direction. Choose another approach.', kind: 'route' };
       }
@@ -374,11 +391,13 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   if (!retreat && !combatTarget && validPoint(destination) && threatOnApproach(routeObservation, destination, undefined, approachFrom)) {
     return { reason: 'An observed creature obstructs the current approach; replan a detour or clear the blocking creature.', kind: 'route' };
   }
-  if (passers.length && !retreat && !combatTarget && (!walking || passers.some(m => crossesCommittedAttack(observation.player, destination, m))))
-    return { reason: 'Keep moving past the pursuer and sidestep a committed attack on the route.', kind: 'passage' };
+  if (passers.length && !retreat && !combatTarget && (!walking || passers.some(m => crossesCommittedAttack(observation.player, forward, m))))
+    return { reason: 'Keep moving past the pursuer and sidestep a committed attack on the route.', kind: 'passage',
+      ...(heading ? { heading } : {}) };
   if (opportunisticLoot && !passers.length && !retreat && !combatTarget && !emergencyEscape && !immediateThreat(observation)) {
     const loot = nearbySupply(observation, navigation, new Set(failedTargets), destination, orders);
-    if (loot) return { reason: `Stop walking to collect nearby ${loot.product}.`, kind: 'loot' };
+    if (loot) return { reason: `Stop walking to collect nearby ${loot.product}.`, kind: 'loot',
+      ...(destination?.native_route ? { pickup: { prefab: loot.prefab, product: loot.product, action: loot.action, x: loot.x, z: loot.z } } : {}) };
   }
   return null;
 }
@@ -405,6 +424,7 @@ export function createSurvivalMemory(observation, goal, navigation, orders) {
     failed_targets: [], failed_moves: [], failures: {},
     structures: structuresIn(observation), exploration_steps: 0,
     ...(goal?.type === 'forage_near_stairs' ? { forage_stairs: witnessedStairs(observation, navigation) } : {}),
+    ...(goal?.type === 'provision' ? { provision_hunger: goal.hunger } : {}),
     ...(goal?.type === 'travel' ? { travel: createTravelMemory(observation, goal) } : {}),
   };
 }
@@ -542,7 +562,8 @@ function knownStructures(observation, memory) {
 export function planSurvival(observation, goal, memory = {}) {
   const passSpiders = passesOrdinarySpiders(goal, memory);
   const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
-  const next = recoverPlacedLight(routeObservation, goal, memory, planSurvivalStep(routeObservation, goal, memory));
+  const step = planSurvivalStep(routeObservation, goal, memory);
+  const next = recoverPlacedLight(routeObservation, goal, memory, resumeInterruptedWalk(observation, goal, memory, step));
   const plan = passPursuers(observation, goal, memory, next, passSpiders);
   if (goal?.type !== 'travel') return plan;
   const route = memory.travel ?? createTravelMemory(observation ?? {}, goal);
@@ -552,6 +573,25 @@ export function planSurvival(observation, goal, memory = {}) {
     && distance(last, observation.player) > 1) cursor -= 1;
   return { ...plan, waypoint_index: cursor < route.waypoints.length ? cursor + 1 : null,
     remaining: route.waypoints.length - cursor, waypoint_count: route.waypoints.length };
+}
+
+// The native stop and the next action are separate exchanges. Confirm both the
+// optional pickup and the saved destination against what Wilson can see now.
+function resumeInterruptedWalk(observation, goal, memory, step) {
+  const leg = memory.interrupted_walk;
+  if (!leg || step.status !== 'running' || step.emergency_escape || step.combat_target || step.returning_to_stairs
+    || goal.type === 'retreat' || !['move_to', 'harvest', 'work', 'open_tumbleweed'].includes(step.command?.verb)
+    || step.safety && (step.safety !== 'food' || hungry(observation, 35))) return step;
+  const destination = leg.plan.command.args;
+  if (distance(observation.player, destination) > 64 || list(memory.failed_moves).some(f => distance(f, destination) < 5)
+    || survivalInterrupt(observation, { destination, walking: true, navigation: memory.navigation,
+      caveScout: isCaveScout(goal), hunt: goal.type === 'hunt' })) return step;
+  if (leg.pickup && !nearbyPassageMobs(observation, true).length && !immediateThreat(observation)) {
+    const target = nearbySupply(observation, memory.navigation, new Set(memory.failed_targets), destination, memory, leg.pickup);
+    if (target) return issue('harvest', { target_id: String(target.target_id) }, `Collect passing ${target.product} before continuing.`,
+      { route_pickup: true, ...(needsLight(observation) && !heldLight(observation) ? { workspace: { x: target.x, z: target.z } } : {}) });
+  }
+  return { ...leg.plan, resuming_walk: true };
 }
 
 function nearbyPassageMobs(observation, passSpiders) {
@@ -582,11 +622,16 @@ function passPursuers(observation, goal, memory, plan, passSpiders) {
   const goalPoint = goal?.type === 'travel' ? goal.waypoints?.[memory.travel?.cursor ?? 0] : null;
   const work = list(observation.targets).find(t => String(t.target_id) === plan.command?.args?.target_id)
     ?? list(observation.targets).find(t => goal?.type === 'gather' && t.product === goal.product && validPoint(t));
-  const dest = goalPoint ?? memory.passage_destination ?? work ?? walk;
+  const dest = plan.resuming_walk ? walk : goalPoint ?? memory.passage_destination ?? work ?? walk;
   const clearance = point => Math.min(...passers.map(m => distance(point, m)));
   const swing = point => passers.find(m => crossesCommittedAttack(origin, point, m));
-  const progress = p => validPoint(dest) ? (p.x - origin.x) * (dest.x - origin.x) + (p.z - origin.z) * (dest.z - origin.z) : 0;
-  if (walk && (!validPoint(dest) || progress(walk) > 0) && passers.every(m => m.prefab === 'spider' || distance(walk, m) >= 7) && !swing(walk)) return plan;
+  const heading = plan.resuming_walk && memory.interrupted_walk?.heading;
+  const ahead = heading ? { x: origin.x + 5 * heading.x, z: origin.z + 5 * heading.z } : null;
+  const toward = ahead ?? dest;
+  const progress = p => validPoint(toward) ? (p.x - origin.x) * (toward.x - origin.x) + (p.z - origin.z) * (toward.z - origin.z) : 0;
+  const strike = swing(walk?.native_route ? ahead : walk ?? dest);
+  if (walk && (walk.native_route || !validPoint(dest) || progress(walk) > 0)
+    && passers.every(m => m.prefab === 'spider' || distance(walk, m) >= 7) && !strike) return plan;
   const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
   const route = list(observation.exploration_points).filter(p => validPoint(p) && p.passable !== false && !p.web && distance(origin, p) >= 5
     && (!validPoint(dest) || distance(dest, origin) < 1 || progress(p) >= 0) && !swing(p)
@@ -594,7 +639,6 @@ function passPursuers(observation, goal, memory, plan, passSpiders) {
     && !list(memory.failed_moves).some(f => distance(f, p) < 2)
     && !mobileHazardOnApproach(memory.navigation, origin, p) && !crossesCollider(list(observation.obstacles), origin, p))
     .sort((a,b) => progress(b) - progress(a) || clearance(b) - clearance(a))[0];
-  const strike = swing(dest);
   return route ? issue('move_to', {x: route.x, z: route.z}, strike
     ? `The ${strike.prefab} has committed to an attack. Pass its flank and continue toward the destination.`
     : 'Keep moving toward the objective and clear the pursuers before stopping.', {safety: 'passage', passage_destination: dest})

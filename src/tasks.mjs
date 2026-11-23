@@ -173,6 +173,7 @@ export class SurvivalTasks {
         return;
       }
       job.emergency_retreat = true;
+      delete job.memory.interrupted_walk;
       job.memory.return_target = null;
       job.reason = pursuingAvoided ? 'Run away from the pursuing frog or pigguard until clear, then resume the useful objective.'
         : 'A dangerous creature is close; go around it before resuming the task.';
@@ -195,19 +196,26 @@ export class SurvivalTasks {
           passSpiders: child.verb === 'move_to' || passesOrdinarySpiders(job.goal, job.memory),
           hunt: job.goal.type === 'hunt', combatTarget: job.plan?.combat_target,
           emergencyEscape: job.plan?.emergency_escape,
-          opportunisticLoot: child.verb === 'move_to' && !nativeRoute && !retreating && !job.memory.station_salvage
+          opportunisticLoot: child.verb === 'move_to' && !escaping && !child.args.avoid_webs && !job.memory.station_salvage
+            && !job.plan?.returning_to_stairs
             && (!job.plan?.safety || job.plan.safety === 'food')
             && !job.plan?.combat_target && !['recover','forage_near_stairs'].includes(job.goal.type),
           failedTargets: job.memory.failed_targets, orders: job.memory,
           workspace: job.plan?.workspace, navigation: this.navigation,
           destination, previousPosition,
           ...(escaping ? { retreatRoute: job.plan?.retreat_route } : {}) });
-        if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety)) {
+        if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety
+          || interrupt.kind === 'food' && child.verb === 'move_to')) {
           if (interrupt.kind === 'route' && nativeRoute && !escaping) {
             job.memory.failed_moves = [...job.memory.failed_moves, { x: child.args.x, z: child.args.z }].slice(-40);
             if (job.memory.travel && !job.plan?.detour) job.memory.travel.error = interrupt.reason;
           }
           if (interrupt.kind === 'passage' && destination) job.memory.passage_destination = {x: destination.x, z: destination.z};
+          if (nativeRoute && (interrupt.pickup || interrupt.heading)) {
+            job.memory.interrupted_walk = { plan: { ...job.plan, command: { verb: 'move_to', args: destination } },
+              pickup: interrupt.pickup, heading: interrupt.heading };
+            if (interrupt.pickup) job.memory.last_route_pickup = { x: b.observation.player.x, z: b.observation.player.z };
+          }
           job.reason = interrupt.reason;
           if (interrupt.terminal) this.finish(job, 'failed', interrupt.reason, health <= 0 ? 'death' : 'blocked');
           b.cancelNative(interrupt.reason);
@@ -216,6 +224,7 @@ export class SurvivalTasks {
       return;
     }
     if (child) {
+      if (child.verb === 'move_to' && child.status !== 'cancelled') delete job.memory.last_route_pickup;
       // A deliberate safety interruption is not a failed resource/path attempt.
       if (child.status !== 'cancelled') job.memory = recordSurvivalResult(job.memory,
         { ...child, opportunistic_hunt: job.plan?.opportunistic_hunt, work_landmark: job.plan?.work_landmark }, b.observation);
@@ -268,6 +277,14 @@ export class SurvivalTasks {
     else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason, 'blocked');
     else if (plan.command) {
       const action = b.command(plan.command.verb, plan.command.args, { taskId: job.id });
+      const leg = job.memory.interrupted_walk;
+      if (leg) {
+        const preparing = plan.safety === 'light' || plan.safety === 'stow_light' || (plan.safety === 'food' && action.verb === 'eat');
+        if (!plan.resuming_walk && (plan.route_pickup || plan.safety === 'passage' || preparing)) {
+          // The heading and pickup sighting belong only to the first fresh decision after stopping.
+          job.memory.interrupted_walk = { plan: leg.plan };
+        } else delete job.memory.interrupted_walk;
+      }
       if (action.verb === 'move_to' && plan.startle_target) {
         const day = b.observation.world.day;
         const prior = job.memory.startled_gekkos;

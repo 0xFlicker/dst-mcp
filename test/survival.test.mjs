@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { GameBridge } from '../src/bridge.mjs';
 import { carriedFoodHunger, createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt } from '../src/survival.mjs';
 import { createNavigation, observeNavigation, blockNavigationEdge, commitNavigationPlan, snapshotNavigation, restoreNavigation, guardSiteOnApproach, rememberWormhole } from '../src/navigation.mjs';
 import { lichenSearchInterest } from '../src/cave-forage.mjs';
@@ -94,6 +95,142 @@ test('the shoreline berry harvest survives a distant frog, and native detours sc
   state.threats[0].z = 11;
   state.threats[0].x = 0;
   assert.equal(survivalInterrupt(state, { destination, walking:true, previousPosition:{x:0,z:-1} }).kind, 'route');
+});
+
+test('a native detour only stops for a safe, in-reach pickup that Wilson needs and can carry', () => {
+  const state = observation(), destination = { x: 35, z: 0, native_route: true };
+  const loot = (target, options = {}) => {
+    state.targets = [target];
+    return survivalInterrupt(state, { destination, walking: true, opportunisticLoot: true, ...options })?.kind;
+  };
+  const grass = { ...looseDrop('cutgrass', 2), prefab: 'grass', action: 'PICK' };
+  assert.equal(loot(grass), 'loot');
+  assert.equal(loot({ ...grass, x: 3 }), undefined);
+  assert.equal(loot({ ...grass, approach: { reachable: false, reason: 'water' } }), undefined);
+  assert.equal(loot({ ...grass, approach: { reachable: false, reason: 'webbed ground' } }), undefined);
+  assert.equal(loot({ ...grass, action: 'DIG' }), undefined);
+  assert.equal(loot(grass, { destination: { ...destination, avoid_webs: true } }), undefined);
+  assert.equal(loot(grass, { orders: { last_route_pickup: { x: -2, z: 0 } } }), undefined);
+  assert.equal(loot(grass, { orders: { last_route_pickup: { x: -6, z: 0 } } }), 'loot');
+  assert.equal(loot(grass, { orders: { standing_orders: { cutgrass: 4 } } }), undefined);
+  const berry = { ...grass, prefab: 'berrybush', product: 'berries' };
+  assert.equal(loot(berry), 'loot');
+  assert.equal(loot(berry, { orders: { standing_orders: { berries: 0 } } }), undefined);
+  state.targets = [looseDrop('flint', 1), berry];
+  const passing = { destination, walking: true, opportunisticLoot: true };
+  assert.equal(survivalInterrupt(state, passing).pickup.product, 'berries');
+  assert.equal(survivalInterrupt(state, { ...passing, orders: { pending_gathers: [gather] } }).pickup.product, 'flint');
+  addItem(state, 'carrot', { count: 6, can_eat: true, hunger_value: 12.5 });
+  assert.equal(loot(berry), undefined);
+  assert.equal(loot(berry, { orders: createSurvivalMemory(state, { type: 'provision', hunger: 150 }) }), 'loot');
+  assert.equal(loot(berry, { orders: { pending_gathers: [{ product: 'berries', count: 3 }] } }), 'loot');
+  state.inventory.full = true;
+  assert.equal(loot(looseDrop('pigskin', 1)), undefined);
+});
+
+test('a pending detour pickup yields to darkness and a completed goal, and a vanished item cannot stall travel', () => {
+  const state = observation(), waypoint = { x: 30, z: 0 }, goal = { type: 'travel', waypoints: [waypoint] };
+  const torch = addItem(state, 'torch', { percent: 1 });
+  const command = { verb: 'move_to', args: { ...waypoint, native_route: true } };
+  const pickup = looseDrop('flint', 1);
+  const memory = { ...createSurvivalMemory(state, goal), interrupted_walk: { plan: { status: 'running', command }, pickup } };
+  state.targets = [{ ...looseDrop('flint', 1, 'other'), z: 1.5 }];
+  assert.deepEqual(planSurvival(state, goal, memory).command, command);
+  state.targets = [pickup];
+  state.world.phase = 'night';
+  state.player.in_light = false;
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'equip', args: { item_id: torch.item_id } });
+  state.world.phase = 'day';
+  state.player.in_light = true;
+  state.inventory.counts.flint = 2;
+  assert.equal(planSurvival(state, gather, memory).status, 'succeeded');
+});
+
+test('passing a native bend uses the witnessed direction for lunges and returns to the same landing', () => {
+  const state = observation(), point = { x: 30, z: 0 }, destination = { ...point, native_route: true };
+  const goal = { type: 'travel', waypoints: [point] };
+  const memory = createSurvivalMemory(state, goal);
+  addItem(state, 'torch', { percent: 1 });
+  state.exploration_points = [{ x: 0, z: 12 }, { x: -9, z: 8 }, { x: 12, z: 0 }];
+  state.map_samples = [{ x: 4, z: 0, passable: false }];
+  state.targets = [looseDrop('flint', 1)];
+  const interrupt = previousPosition => survivalInterrupt(state, { destination, previousPosition, walking: true, opportunisticLoot: true });
+  const previous = { x: 0, z: -1 };
+  for (const prefab of ['merm', 'spider', 'killerbee']) {
+    const mob = { prefab, target_id: '17', x: 3, z: 0, distance: 3, targeting_player: true, attacking: true };
+    state.threats = [mob];
+    assert.equal(interrupt(undefined), null);
+    assert.equal(interrupt({ x: 0, z: -30 }), null);
+    assert.equal(interrupt(previous), null, 'A mob on the chord is clear of the actual bend');
+    Object.assign(mob, { x: 0, z: 3, attacking: false });
+    assert.equal(interrupt(previous), null, 'Walk past an ordinary pursuer and defer the pickup');
+    mob.attacking = true;
+    if (prefab === 'killerbee') { assert.equal(interrupt(previous), null); continue; }
+    const hit = interrupt(previous);
+    assert.equal(hit.kind, 'passage');
+    const leg = { plan: { status: 'running', command: { verb: 'move_to', args: destination } }, heading: hit.heading };
+    const dodge = planSurvival(state, goal, { ...memory, interrupted_walk: leg });
+    assert.deepEqual(dodge.command, { verb: 'move_to', args: { x: -9, z: 8 } });
+    const atFlank = { ...state, player: { ...state.player, ...dodge.command.args }, threats: [], targets: [] };
+    assert.deepEqual(planSurvival(atFlank, goal, { ...memory, interrupted_walk: { plan: leg.plan } }).command, leg.plan.command);
+  }
+});
+
+test('the task reacquires passing loot, verifies the gain, and resumes the original exploration click', () => {
+  const bridge = new GameBridge(), state = observation();
+  state.world.shard = 'surface';
+  addItem(state, 'torch', { percent: 1 });
+  addItem(state, 'carrot', { count: 8, can_eat: true, hunger_value: 12.5 });
+  state.fog_frontiers = [{ x: 48, z: 0, approach_x: 36, approach_z: 0 }];
+  let seq = 0;
+  const frame = (results = []) => bridge.exchange({ session: 'bend', seq: ++seq, lifecycle: 'in_game', observation: state, results });
+  frame();
+  const task = bridge.tasks.start({ type: 'explore', regions: 8 });
+  const leg = frame().command;
+  assert.deepEqual(leg.args, { x: 36, z: 0, native_route: true });
+  Object.assign(state.player, { x: 0, z: 8 });
+  state.targets = [{ ...looseDrop('flint', 1, 'old'), z: 8 }];
+  frame();
+  const stop = frame().command;
+  assert.equal(stop.verb, 'stop');
+  assert.equal(bridge.action(leg.id).status, 'cancelled');
+  state.targets[0].target_id = 'fresh';
+  state.fog_frontiers = [{ x: -48, z: 8, approach_x: -36, approach_z: 8 }];
+  const pick = frame([{ id: stop.id, status: 'succeeded' }]).command;
+  assert.equal(pick.verb, 'harvest');
+  assert.equal(pick.args.target_id, 'fresh');
+  assert.equal(frame().command.id, pick.id);
+  state.targets = [looseDrop('pigskin', 1)];
+  addItem(state, 'flint');
+  const resume = frame([{ id: pick.id, status: 'succeeded', result: { product: 'flint', before: 0, after: 1, gained: 1 } }]).command;
+  assert.deepEqual(resume.args, leg.args);
+  assert.equal(resume.verb, 'move_to');
+  assert.notEqual(resume.id, leg.id);
+  state.targets[0].z = 8;
+  assert.equal(frame().command.id, resume.id, 'Remaining in one patch cannot cause another stop');
+  assert.equal(bridge.tasks.status(task.id).recent_actions.at(-1).result.gained, 1);
+});
+
+test('critical hunger interrupts a native food trip to eat the food already in inventory', () => {
+  const bridge = new GameBridge(), state = observation(), landing = { x: 32, z: 0 };
+  addItem(state, 'torch', { percent: 1 });
+  const carrot = addItem(state, 'carrot', { can_eat: true, hunger_value: 12.5 });
+  state.targets = [{ ...landing, target_id: 'far-bush', prefab: 'berrybush', product: 'berries', action: 'PICK', distance: 32,
+    approach: { reachable: false, reason: 'water' }, route_landing: landing }];
+  let seq = 0;
+  const frame = (results = []) => bridge.exchange({ session: 'food', seq: ++seq, lifecycle: 'in_game', observation: state, results });
+  frame();
+  const task = bridge.tasks.start({ type: 'provision', hunger: 75 });
+  const leg = frame().command;
+  assert.equal(leg.args.native_route, true);
+  assert.equal(bridge.tasks.status(task.id).plan.safety, 'food');
+  state.player.hunger.current = 12;
+  frame();
+  const stop = frame().command;
+  assert.equal(stop.verb, 'stop');
+  const eat = frame([{ id: stop.id, status: 'succeeded' }]).command;
+  assert.equal(eat.verb, 'eat');
+  assert.equal(eat.args.item_id, carrot.item_id);
 });
 
 test('cave packing leaves the shovel and redundant log suit at a witnessed surface entrance', () => {
