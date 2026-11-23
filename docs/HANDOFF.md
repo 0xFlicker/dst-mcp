@@ -33,6 +33,37 @@ The first rook windup was visible 1.40 s before the hit. Wilson continued to
 swing, then requested his first sidestep only 0.40 s before impact.
 The [clockwork trial results](../validation.clockwork.windows.json) record each attempt.
 
+The installed game's rook attack checks allegiance before applying area damage.
+Wild clockworks are allies. The native filter admits the rook's own target or
+a combatant targeting the rook. With all three pursuing Wilson, lining them up
+allows a charge past the bishop or knight without a friendly hit.
+
+On 0.11.11 the rook dodge began reading its pawing windup. The pair retest
+opened with a one-hit win, then Wilson took three hits on the 16-unit layout.
+Client observations at all three hits showed the same twiggy tree beside him.
+The first cast sent a walk through its trunk. Wilson advanced less than half
+a unit during the cast while the client reported him moving. Adapter 0.11.12
+checks each proposed stride and the rest of an active walk against visible,
+stationary character colliders. It can switch sides when the trunk blocks
+the preferred way around the bishop.
+
+The 0.11.12 pair cleared the 12-unit layout with four incoming hits. During
+all three bishop hits Wilson kept moving while the marker tracked him. Adapter
+0.11.13 estimates where the marker can follow each candidate walk until it
+locks, using the visible caster, reticle and windup. At close range the aiming
+point starts on a ring three units from the bishop. The actor checks both the
+current warning and that projected position before committing to its walk.
+
+On 0.11.13 the pair took zero, two and four hits across the three layouts.
+The last round had two overlapping windups. Each forced a reversal toward
+the bishop marker when the approaching knight struck. Both enemies landed a
+hit in each exchange. On 0.11.14 Wilson also checks where a visible pursuing
+knight can close during the first stride of a bishop cast.
+That build timed out on the 12-unit layout with seven incoming hits, 26 axe
+hits on the bishop and both opponents still alive. The qualified build remains
+0.11.10. The local `codex/clockwork-dodge-experiments` branch preserves the
+later implementation and its regression fixtures.
+
 ## Windows ruins combat trials, November 22, 2026
 
 The PC resumed the interrupted Mac series on adapter **0.11.9**, from main

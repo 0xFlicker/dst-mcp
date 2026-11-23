@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.11.10"
+local adapter_version = "0.11.14"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -1549,7 +1549,7 @@ combat = new_combat({
         e.herd_torch, e.herd_toss_at = holding.GUID, t
         return false, "light_pending"
     end,
-    clearance = combat_clearance,
+    clearance = combat_clearance, obstacle_clearance = obstacle_clearance,
     move = function(x,z,interrupt_swing)
         perform(G.BufferedAction(G.ThePlayer,nil,G.ACTIONS.WALKTO,nil,G.Vector3(x,0,z)),nil,x,z,nil,nil,interrupt_swing)
     end,

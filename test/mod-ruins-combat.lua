@@ -31,6 +31,7 @@ local function fixture()
         world_phase=function() return "day" end, nearby=function() return f.nearby end,
         visible=function(m) return m.shown end, stop=function() f.stops=(f.stops or 0)+1 end, sync=noop, safety=noop, release_attack=function() f.releases=(f.releases or 0)+1 end,
         supported=function() return true end, ground=function(_,_,x,z) return not f.blocked or not f.blocked(x,z) end, lights=function() return {} end,
+        obstacle_clearance=function(_,entity) return entity.clearance end,
         clearance=function(mobs,px,pz,x,z)
             local gap=math.huge
             for _,m in ipairs(mobs) do gap=math.min(gap,math.sqrt((x-m.x)^2+(z-m.z)^2)) end
@@ -416,9 +417,78 @@ do
     local function gap(m,stride)
         return math.sqrt((step.x*stride/length-m.x)^2+(step.z*stride/length-m.z)^2)
     end
-    assert(gap(k,6*(14/30-0.12))>=3.7 and gap(marker,6*(1-0.51-0.10))>=2.85,
-        "Clear both the tracking marker at release and the knight at its earlier impact")
+    local melee,burst=gap(k,6*(14/30-0.12)),gap(marker,6*(1-0.51-0.10))
+    assert(melee>=3.7 and burst>=2.85,string.format(
+        "Clear both the tracking marker at release and the knight at its earlier impact (%.2f melee, %.2f burst)",melee,burst))
     assert(#f.strikes==0,"Keep the native dodge active through overlapping windups")
+end
+do
+    local f=fixture()
+    local b=f.add("bishop",1.6)
+    local r=f.add("rook",-5.2,4.5)
+    f.start(b); f.tick()
+    r.anim="atk_pre"; f.tick(0.05)
+    r.anim="paw_loop"; f.tick(0.5)
+    assert(#f.moves==0,"Continue attacking when the visible charge will pass wide")
+    r.z=0; f.tick(0.03)
+    local step=f.moves[1]
+    assert(step and math.abs(step.z)>3 and r.anim=="paw_loop",
+        "Use the rook's settled pawing direction to clear a five-unit charge before it starts running")
+end
+do
+    local f=fixture()
+    local b=f.add("bishop",1.6)
+    local marker=f.add("bishop_targeting_fx",0); marker.target=nil
+    local shadow=f.add("terrorbeak",0,3)
+    b.anim="atk2_pre"; f.start(b); f.tick()
+    local first=f.moves[#f.moves]
+    local length=math.sqrt(first.x^2+first.z^2)
+    shadow.x,shadow.z=3*first.x/length,3*first.z/length
+    shadow.anim="atk_pre"; f.tick(0.06)
+    local next=f.moves[#f.moves]
+    assert(next.x*shadow.x+next.z*shadow.z<0,
+        "A shadow's visible windup can still redirect a bishop dodge, using its own strike clock")
+end
+do
+    local f=fixture()
+    local b=f.add("bishop",0.78,-0.94)
+    f.add("knight",3.54,1.29)
+    b.anim="atk2_pre"; f.start(b); f.tick()
+    local first=f.moves[1]
+    local size=math.sqrt(first.x^2+first.z^2)
+    local tree=f.add("twiggytree",1.04*first.x/size,1.04*first.z/size)
+    tree.target,tree.tags.blocker,tree.clearance=nil,true,0.75
+    f.player.tags.moving=true
+    f.tick(0.40)
+    local step=f.moves[2]
+    assert(step,"A moving animation cannot certify a dodge through a visible trunk")
+    local length=math.sqrt(step.x^2+step.z^2)
+    local ux,uz=step.x/length,step.z/length
+    local along=math.max(0,math.min(length,tree.x*ux+tree.z*uz))
+    assert(math.sqrt((ux*along-tree.x)^2+(uz*along-tree.z)^2)>=0.89,
+        "The replacement dodge clears the trunk along the entire native walk")
+end
+do
+    local f=fixture()
+    local b=f.add("bishop",1.45)
+    b.anim="atk2_pre"; f.start(b); f.tick()
+    local warning=f.actor.trace[#f.actor.trace]
+    assert(warning.event=="bishop_dodge" and warning.warning_source=="cast_origin"
+        and math.abs(warning.warning_x+1.55)<0.01 and math.abs(warning.warning_z)<0.01,
+        "At melee range, start the dodge from the bishop's three-unit aiming ring before the marker renders")
+end
+do
+    local f=fixture()
+    local b=f.add("bishop",1.15,0.62)
+    local k=f.add("knight",1.65,3.92)
+    k.anim="walk_loop"; b.anim="atk2_pre"
+    f.start(b); f.tick()
+    local step=f.moves[1]
+    local length=math.sqrt(step.x^2+step.z^2)
+    -- The returning knight reached this relative position before its strike
+    -- in the 20-unit trial. A late reversal cost a knight hit and a blast.
+    local dx,dz=step.x/length*2.8-1.12,step.z/length*2.8-2.74
+    assert(math.sqrt(dx^2+dz^2)>=3.9,"The first cast stride must leave room for the approaching knight")
 end
 do
     local f=fixture()

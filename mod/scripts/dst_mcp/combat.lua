@@ -838,15 +838,43 @@ DST_MCP_Combat = function(api)
         event("herd_split",e.herd_stats.split)
         resume_beefalo(e,sole,t)
     end
+    local function bishop_aim(bx,bz,x,z)
+        local dx,dz=x-bx,z-bz
+        local gap=math.sqrt(dx*dx+dz*dz)
+        if gap<0.01 then return x,z end
+        local scale=math.max(3,math.min(12,gap))/gap
+        return bx+dx*scale,bz+dz*scale
+    end
+    -- Estimate how far the visible marker can follow this particular walk
+    -- before it locks. Near the bishop it swings around a minimum-radius ring.
+    local function projected_blast(target,point,px,pz,ux,uz,length,age,walk_delay)
+        local mx,mz=point.x,point.z
+        local horizon=math.max(0,0.98-age)
+        local time=0
+        while time<horizon do
+            local dt=math.min(0.10,horizon-time)
+            time=time+dt
+            local stride=math.min(length,6*math.max(0,time-walk_delay))
+            local x,z=px+ux*stride,pz+uz*stride
+            local tracking=math.max(0,0.80-age-time+dt/2)
+            if tracking>0 then
+                local ax,az=bishop_aim(target.x,target.z,x,z)
+                local blend=1-math.exp(-24*tracking*dt)
+                mx,mz=bishop_aim(target.x,target.z,mx+(ax-mx)*blend,mz+(az-mz)*blend)
+            end
+        end
+        local stride=math.min(length,6*math.max(0,horizon-walk_delay))
+        return distance(px+ux*stride,pz+uz*stride,mx,mz)
+    end
     -- Stay on one side through a bishop cast and resume attacking when clear.
     -- A charging rook constrains the stride; an idle rook leaves melee open.
-    local function clockwork_flank(e,target,rook_record,knight,casting,vicinity,px,pz,t)
+    local function clockwork_flank(e,target,rook_record,striker,casting,vicinity,px,pz,t)
         if e.bishop_cast_at~=target.commit_at then
             e.bishop_cast_at,e.cast_side,e.cast_goal,e.aim_point=target.commit_at,nil,nil,nil
-            e.bishop_initial_x,e.bishop_initial_z=px,pz
+            e.bishop_initial_x,e.bishop_initial_z=bishop_aim(target.x,target.z,px,pz)
         end
         local reach=math.max(1,G.ThePlayer.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5)
-        local fx,markers={},{}
+        local fx,markers,obstacles={},{},{}
         local post=target.animation=="atk2_pst" and (target.frame or 0)<19
         local splash=2+G.ThePlayer:GetPhysicsRadius(0)+0.25
         -- Account for Wilson's next approach into melee as well as where he
@@ -862,14 +890,26 @@ DST_MCP_Combat = function(api)
                 local x,_,z=entity.Transform:GetWorldPosition()
                 local marker=entity.prefab=="bishop_targeting_fx"
                 if marker and not entity.AnimState:IsCurrentAnimation("reticule_pst") then
-                    fx[#fx+1]={x=x,z=z,source="tracking_reticle"}
+                    fx[#fx+1]={x=x,z=z,source="tracking_reticle",on_ring=distance(x,z,target.x,target.z)>=2.9}
                     markers[#markers+1]=fx[#fx]
                     if in_blast(x,z) then casting=true end
                 elseif not marker and entity.AnimState:GetCurrentAnimationFrame()<18 then
                     fx[#fx+1]={x=x,z=z,source="fixed_blast",remaining=(18-entity.AnimState:GetCurrentAnimationFrame())/30}
                     if in_blast(x,z) then casting=true end
                 end
+            elseif entity:HasTag("blocker") then
+                local clearance=api.obstacle_clearance(G.ThePlayer,entity)
+                if clearance and G.ThePlayer:GetDistanceSqToInst(entity)<=(4.5+clearance+0.15)^2 and api.visible(entity) then
+                    local x,_,z=entity.Transform:GetWorldPosition()
+                    obstacles[#obstacles+1]={x=x,z=z,clearance=clearance+0.15}
+                end
             end
+        end
+        local function clears_obstacles(ux,uz,length)
+            for _,o in ipairs(obstacles) do
+                if not clears_point(px,pz,ux,uz,length,o.x,o.z,o.clearance) then return false end
+            end
+            return true
         end
         if target.attacking and #markers>0 then e.aim_point=#markers==1 and markers[1] or nil end
         if post and #fx==0 then
@@ -881,29 +921,78 @@ DST_MCP_Combat = function(api)
             end
         end
         if casting and #fx==0 then fx[1]={x=e.bishop_initial_x or px,z=e.bishop_initial_z or pz,source="cast_origin"} end
-        -- Estimate closest approach during the next short stride from each
-        -- visible rook's charging heading. An idle rook has no cutting lane.
-        local function lane_room(ux,uz)
-            local room=math.huge
+        -- The rook paws for a second and settles its facing before it runs.
+        -- A close charge can hit before a walk started on the running cue clears.
+        local charges={}
+        if rook_record then
             for _,r in pairs(e.opponents) do
-                if r.visible and not r.dead and profile_for(r).rook and r.animation=="atk" then
-                    local dir=r.entity.Transform:GetRotation()*math.pi/180
-                    local dx,dz=px-r.x,pz-r.z
-                    local vx,vz=ux*6-math.cos(dir)*16,uz*6+math.sin(dir)*16
-                    local look=math.max(0,math.min(0.65,-(dx*vx+dz*vz)/math.max(1,vx*vx+vz*vz)))
-                    room=math.min(room,math.sqrt((dx+vx*look)^2+(dz+vz*look)^2))
+                if r.visible and not r.dead and profile_for(r).rook then
+                    local windup=r.animation=="atk_pre" or r.animation=="paw_loop"
+                    local delay=windup and r.commit_at and math.max(0,r.commit_at+1-t) or 0
+                    if r.animation=="atk" or windup and delay<=0.70 then
+                        local dir=r.entity.Transform:GetRotation()*math.pi/180
+                        charges[#charges+1]={dx=px-r.x,dz=pz-r.z,vx=16*math.cos(dir),vz=-16*math.sin(dir),delay=delay}
+                    end
                 end
+            end
+        end
+        local function nearest(dx,dz,vx,vz,duration)
+            local at=math.max(0,math.min(duration,-(dx*vx+dz*vz)/math.max(0.01,vx*vx+vz*vz)))
+            return math.sqrt((dx+vx*at)^2+(dz+vz*at)^2)
+        end
+        -- Give an approaching knight room before its swing starts. Waiting
+        -- for the attack cue can force a reversal halfway through the cast.
+        local pursuers={}
+        if casting then
+            for _,r in pairs(e.opponents) do
+                if r~=striker and r.visible and r.targeting and not r.dead and profile_for(r).knight then
+                    local dx,dz=px-r.x,pz-r.z
+                    local gap=math.sqrt(dx*dx+dz*dz)
+                    if gap<9 then
+                        local speed=math.min(6,math.max(0,gap-2.7)/0.55)
+                        local rate=speed/math.max(0.01,gap)
+                        pursuers[#pursuers+1]={dx=dx,dz=dz,vx=dx*rate,vz=dz*rate}
+                    end
+                end
+            end
+        end
+        local function pursuit_room(ux,uz,length)
+            local room=math.huge
+            for _,p in ipairs(pursuers) do
+                local time=math.min(0.55,length/6)
+                local vx,vz=6*ux-p.vx,6*uz-p.vz
+                local finish=distance(p.dx+time*vx,p.dz+time*vz,0,0)
+                room=math.min(room,finish,nearest(p.dx,p.dz,vx,vz,time)+0.6)
             end
             return room
         end
-        local crossing=rook_record and lane_room(0,0)<3
-        local avoiding=casting or crossing or knight~=nil
+        local function lane_room(ux,uz,length,walk_delay)
+            local room=math.huge
+            for _,r in ipairs(charges) do
+                local walked=math.min(length,6*math.max(0,r.delay-walk_delay))
+                local dx,dz=r.dx+ux*walked,r.dz+uz*walked
+                local waiting=math.max(0,walk_delay-r.delay)
+                room=math.min(room,nearest(dx,dz,-r.vx,-r.vz,waiting))
+                dx,dz=dx-r.vx*waiting,dz-r.vz*waiting
+                local moving=math.min(0.65-waiting,(length-walked)/6)
+                local vx,vz=ux*6-r.vx,uz*6-r.vz
+                room=math.min(room,nearest(dx,dz,vx,vz,moving),
+                    nearest(dx+vx*moving,dz+vz*moving,-r.vx,-r.vz,0.65-waiting-moving))
+            end
+            return room
+        end
+        local crossing=#charges>0 and lane_room(0,0,0,0)<3
+        if crossing and not e.rook_crossing then e.move_retry=0 end
+        e.rook_crossing=crossing
+        local strike_profile=striker and profile_for(striker)
+        local safe_range=strike_profile and strike_profile.safe_range or 0
+        local avoiding=casting or crossing or striker~=nil
         if avoiding then
             api.release_attack()
             e.swing_at,e.swing_seen=nil,nil
-            if knight and e.knight_dodge_at~=knight.commit_at then
-                e.knight_dodge_at,e.move_retry=knight.commit_at,0
-                phase(e,"evade","clear the knight's strike while staying on the bishop")
+            if striker and (e.flank_striker~=striker.id or e.flank_strike_at~=striker.commit_at) then
+                e.flank_striker,e.flank_strike_at,e.move_retry=striker.id,striker.commit_at,0
+                phase(e,"evade","clear the incoming melee strike")
             end
         elseif not rook_record or e.distance<=reach+0.15 then
             e.cast_goal=nil
@@ -927,28 +1016,35 @@ DST_MCP_Combat = function(api)
         -- The burst starts damaging immediately on release. A destination
         -- outside the ring is useful only if the native walk gets there in time.
         local until_release=math.max(0,(target.commit_at or t)+1-t)
-        local until_strike=knight and math.max(0,knight.commit_at+profiles.knight.strike-t-0.12)
+        local cast_age=math.max(0,1-until_release)
+        local until_strike=striker and math.max(0,striker.commit_at+strike_profile.strike-t-0.12)
         local function impact_room(ux,uz,length,turn_delay)
-            local blast,melee=math.huge,math.huge
+            local blast,melee,forecast=math.huge,math.huge,math.huge
             for _,point in ipairs(fx) do
                 local stride=math.min(length,6*math.max(0,until_release-turn_delay))
                 if point.remaining then
                     stride=math.max(0,math.min(length,6*point.remaining,(point.x-px)*ux+(point.z-pz)*uz))
                 end
-                blast=math.min(blast,distance(px+ux*stride,pz+uz*stride,point.x,point.z))
+                local room=distance(px+ux*stride,pz+uz*stride,point.x,point.z)
+                if point.source=="cast_origin" or point.on_ring and #markers==1 and profile_for(target).bishop then
+                    forecast=math.min(forecast,projected_blast(target,point,px,pz,ux,uz,length,cast_age,turn_delay))
+                end
+                blast=math.min(blast,room)
             end
-            if knight then
+            if striker then
                 local stride=math.min(length,6*until_strike)
-                melee=distance(px+ux*stride,pz+uz*stride,knight.x,knight.z)
+                melee=distance(px+ux*stride,pz+uz*stride,striker.x,striker.z)
             end
-            return blast,melee
+            return blast,melee,forecast
         end
         if t<(e.move_retry or 0) then return true end
-        if avoiding and e.cast_goal and G.ThePlayer:HasTag("moving") and not crossing then
+        if avoiding and e.cast_goal and G.ThePlayer:HasTag("moving") then
             local length=distance(px,pz,e.cast_goal.x,e.cast_goal.z)
             if length>1 and blast_room(e.cast_goal.x,e.cast_goal.z)>=3.4 then
-                local blast,melee=impact_room((e.cast_goal.x-px)/length,(e.cast_goal.z-pz)/length,length,0)
-                if blast>=splash and melee>=profiles.knight.safe_range then return true end
+                local ux,uz=(e.cast_goal.x-px)/length,(e.cast_goal.z-pz)/length
+                local blast,melee,forecast=impact_room(ux,uz,length,0)
+                if blast>=splash and forecast>=splash and melee>=safe_range and lane_room(ux,uz,length,0)>=3
+                    and pursuit_room(ux,uz,length)>=4 and clears_obstacles(ux,uz,length) then return true end
             end
         end
         local best,lights=nil,api.lights()
@@ -967,35 +1063,38 @@ DST_MCP_Combat = function(api)
         end
         local forward_x,forward_z=1,0
         if rook_record and not casting and not crossing and gap>0 then forward_x,forward_z=(gx-px)/gap,(gz-pz)/gap end
+        local side_bonus=(striker or crossing) and 2 or 16
         for i=0,15 do
             local a=i*math.pi/8
             local ux,uz=forward_x*math.cos(a)-forward_z*math.sin(a),forward_z*math.cos(a)+forward_x*math.sin(a)
             local x,z=px+ux*step,pz+uz*step
             local along=math.max(0,math.min(step,(target.x-px)*ux+(target.z-pz)*uz))
             if distance(px+ux*along,pz+uz*along,target.x,target.z)>=math.min(distance(px,pz,target.x,target.z),target.entity:GetPhysicsRadius(0)+0.45)-0.05
-                and stride_clear(ux,uz) and api.ground(px,pz,x,z,lights) then
+                and clears_obstacles(ux,uz,step) and stride_clear(ux,uz) and api.ground(px,pz,x,z,lights) then
                 local room=blast_room(x,z)
                 local tangent=rx*uz-rz*ux
                 local side=tangent>=0 and 1 or -1
                 -- Follow one side through this cast. The reticle tracks Wilson
                 -- before locking, so reversing a dodge can walk into the blast.
-                if not casting or not e.cast_side or side==e.cast_side or knight or crossing then
-                    local blast,melee=impact_room(ux,uz,step,0.10)
-                    local margin=math.min(0,blast-splash,melee-profiles.knight.safe_range)
-                    local score=margin*64+math.min(4.4,melee)*5+math.min(4.5,room)*8+math.min(3.5,lane_room(ux,uz))*8-distance(x,z,gx,gz)
-                        +(casting and (math.abs(tangent)*4-math.abs(distance(x,z,target.x,target.z)-reach)) or 0)
-                        +(casting and side==e.cast_side and 2 or 0)
-                    if not best or score>best.score then best={x=x,z=z,score=score,side=side} end
-                end
+                local blast,melee,forecast=impact_room(ux,uz,step,0.10)
+                local lane=lane_room(ux,uz,step,0.12)
+                local pursuit=pursuit_room(ux,uz,step)
+                local margin=math.min(0,blast-splash,melee-safe_range,lane-3)
+                local score=margin*500+math.min(0,forecast-splash)*65+math.min(3.6,blast,forecast)*12
+                    +math.min(0,pursuit-4)*100+math.min(5.5,pursuit)*7
+                    +math.min(4.4,melee)*5+math.min(4.5,room)*3+math.min(3.5,lane)*8-distance(x,z,gx,gz)
+                    +(casting and (math.abs(tangent)*4-math.abs(distance(x,z,target.x,target.z)-reach)) or 0)
+                    +(casting and side==e.cast_side and side_bonus or 0)
+                if not best or score>best.score then best={x=x,z=z,score=score,side=side} end
             end
         end
         if not best then return avoiding end
         if not avoiding and distance(best.x,best.z,gx,gz)>=gap-0.15 then return false end
         if not avoiding then api.release_attack() end
         if move(e,best.x,best.z,true,avoiding) then
-            event(casting and "bishop_dodge" or crossing and "rook_screen" or knight and "knight_dodge" or "clockwork_approach",{x=best.x,z=best.z,target_id=tostring(target.id),
+            event(casting and "bishop_dodge" or crossing and "rook_screen" or striker and "melee_dodge" or "clockwork_approach",{x=best.x,z=best.z,target_id=tostring(target.id),
                 side=casting and best.side or nil,warning_source=fx[1] and fx[1].source,warning_x=fx[1] and fx[1].x,warning_z=fx[1] and fx[1].z,
-                origin_x=px,origin_z=pz,rook_lane=crossing or nil,knight_id=knight and tostring(knight.id)})
+                origin_x=px,origin_z=pz,rook_lane=crossing or nil,striker_id=striker and tostring(striker.id)})
             if avoiding then
                 e.cast_side,e.cast_goal=casting and best.side or nil,best
                 e.dodges=e.dodges+1
@@ -1482,9 +1581,7 @@ DST_MCP_Combat = function(api)
                     if r.visible and not r.dead and profile_for(r).rook then blocker=r; break end
                 end
                 local casting=profile.bishop and target.attacking
-                if profile.bishop or not incoming and blocker then
-                    if clockwork_flank(e,target,blocker,profile.bishop and imminent and profile_for(imminent).knight and imminent or nil,casting,vicinity,px,pz,t) then return end
-                end
+                if (profile.bishop or blocker) and clockwork_flank(e,target,blocker,imminent,casting,vicinity,px,pz,t) then return end
             end
             if profile.bishop and e.phase=="evade" and not incoming then
                 phase(e,"punish","nearby swing cleared; resume pressure on bishop")
