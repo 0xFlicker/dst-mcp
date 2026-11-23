@@ -188,6 +188,16 @@ test('expedition provisions count mixed food in the pack and exclude a full bell
   assert.equal(planSurvival(state, goal).status, 'succeeded');
 });
 
+test('a full-health Wilson eats ordinary rations before fresh healing wings and still eats his last food', () => {
+  const state = observation();
+  state.player.hunger.current = 28;
+  const wings = addItem(state, 'butterflywings', {can_eat: true, hunger_value: 9.375, health_value: 8, perish_percent: 0.6});
+  const carrot = addItem(state, 'carrot', {can_eat: true, hunger_value: 12.5, health_value: 1, perish_percent: 0.9});
+  assert.equal(planSurvival(state, gather).command.args.item_id, carrot.item_id);
+  state.inventory.items = [wings];
+  assert.equal(planSurvival(state, gather).command.args.item_id, wings.item_id);
+});
+
 test('lichen boundary confidence requires distinct, separated patches on both sides', () => {
   const flowers = [-6, 0, 6].map(z => ({ prefab: 'flower_cave_triple', x: -10, z }));
   const rocks = [-6, 0, 6].map(z => ({ prefab: 'stalagmite_med', x: 10, z }));

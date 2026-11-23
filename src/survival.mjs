@@ -71,10 +71,16 @@ function usableCaveFood(observation, item) {
 }
 const edibleItems = observation => items(observation).filter(item => (safeFoods.has(item.prefab) || usableCaveFood(observation, item))
   && item.can_eat !== false && item.item_id && item.location !== 'equipped');
-const foodItem = observation => edibleItems(observation).sort((a, b) =>
-  Math.min(0, b.sanity_value ?? 0) - Math.min(0, a.sanity_value ?? 0)
-  || (a.perish_percent ?? 1) - (b.perish_percent ?? 1)
-  || (b.hunger_value ?? 0) - (a.hunger_value ?? 0))[0];
+function foodItem(observation) {
+  const health = observation.player?.health;
+  const healthy = health?.percent >= 0.95 || health?.current >= 145;
+  const keepForHealing = item => healthy && item.health_value >= 8 && (item.perish_percent ?? 1) > 0.2;
+  return edibleItems(observation).sort((a, b) =>
+    Math.min(0, b.sanity_value ?? 0) - Math.min(0, a.sanity_value ?? 0)
+    || Number(keepForHealing(a)) - Number(keepForHealing(b))
+    || (a.perish_percent ?? 1) - (b.perish_percent ?? 1)
+    || (b.hunger_value ?? 0) - (a.hunger_value ?? 0))[0];
+}
 export const carriedFoodHunger = observation => edibleItems(observation).reduce((total, item) =>
   total + (item.prefab === 'meat' ? 0 : Math.max(0, Number(item.hunger_value) || 0) * Math.max(1, Number(item.count) || 1)), 0);
 

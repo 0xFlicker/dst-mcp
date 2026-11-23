@@ -88,7 +88,8 @@ has Torch Toss on this account. Gather light bulbs for lantern fuel when
 using a lantern. The operator uses glow berries for hands-free light on
 other survivors, with night vision available to a suitably equipped WX-78.
 Fresh butterfly wings and raw blue caps provide early healing. Prepare
-cooked healing food when the kitchen is available.
+cooked healing food when the kitchen is available. At full health, eat
+ordinary rations first and hold fresh healing food for injuries.
 
 ## Windows clockwork trials, November 23, 2026
 
