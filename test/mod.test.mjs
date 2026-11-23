@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { unzipSync } from 'fflate';
 import fengari from 'fengari';
 import { gameContents } from '../scripts/paths.mjs';
+import { createNavigation, observeNavigation, snapshotNavigation, restoreNavigation } from '../src/navigation.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -42,6 +43,8 @@ function runHarness(t, additionalHarness) {
     for (const [name, source] of [
       ['DST_JSON_SOURCE', jsonSource],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
+      ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
+      ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));
       lua.lua_setglobal(state, to_luastring(name));
@@ -70,6 +73,14 @@ function runHarness(t, additionalHarness) {
   }
 }
 
+test('the native cookpot verifies four deposited ingredients, one Cook request, and the harvested meatballs', t => {
+  runHarness(t, 'test/mod-cooking.lua');
+});
+
+test('client-visible shadow and clockwork cues drive approach, dodge, counter and reacquisition', t => {
+  runHarness(t, 'test/mod-ruins-combat.lua');
+});
+
 test('mod starts in a restricted Lua environment and emits valid external JSON', t => {
   const packets = runHarness(t);
   if (!packets) return;
@@ -77,6 +88,8 @@ test('mod starts in a restricted Lua environment and emits valid external JSON',
   assert.deepEqual(packets[0].results, []);
   assert.ok(packets.every(packet => Array.isArray(packet.results)));
   assert.ok(packets.every(packet => !packet.observation.observation_failed));
+  assert.ok(packets.every(packet => Array.isArray(packet.observation.map_samples)
+    && Array.isArray(packet.observation.fog_frontiers)));
   assert.ok(packets.some(packet => packet.observation.player?.name === 'Wilson\'s "survivor"\n第二'));
   assert.ok(packets.some(packet => packet.results.some(result =>
     result.id === 'choose' && result.status === 'succeeded')));
@@ -87,7 +100,22 @@ test('survival commands require replicated outcomes and preserve cancellation an
   if (!packets) return;
   assert.ok(packets.every(packet => Array.isArray(packet.results)));
   assert.ok(packets.every(packet => !packet.observation.observation_failed));
-  for (const id of ['equip-proof', 'eat-proof', 'craft-proof', 'work-proof', 'structure-proof', 'kill-proof', 'axe-spider-native', 'juicy-harvest', 'recover-backpack', 'butterfly-kill', 'wings-pickup', 'wings-healing', 'cancel-proof', 'inspect-independent-harvest']) {
+  assert.ok(packets.some(packet => packet.observation.world?.id === 'test-world-save-a'
+    && packet.observation.fog_frontiers.length === 16));
+  assert.ok(packets.some(packet => packet.observation.world?.id === 'test-world-save-b'
+    && packet.observation.world.shard === 'caves'));
+  const preyLookout = packets.find(packet => packet.observation.targets.some(target =>
+    target.target_id === '2424' && target.approach?.reachable));
+  const rememberedPrey = observeNavigation(createNavigation(), preyLookout.observation);
+  assert.ok(rememberedPrey.resources.every(target => target.products.includes('meat') && target.approach_reachable));
+  const savedLookout = snapshotNavigation(rememberedPrey);
+  assert.ok(savedLookout.resources.every(target => target.target_id.startsWith('hint:')));
+  const reacquiredPrey = packets.find(packet => packet.observation.targets.some(target =>
+    target.target_id === '2426' && target.approach?.reachable));
+  const freshLookout = observeNavigation(restoreNavigation(savedLookout), reacquiredPrey.observation);
+  assert.deepEqual(freshLookout.resources.map(target => target.target_id).sort(), ['2426', '2427']);
+  assert.ok(freshLookout.resources.every(target => target.approach_reachable));
+  for (const id of ['equip-proof', 'eat-proof', 'craft-proof', 'skill-gold-proof', 'work-proof', 'structure-proof', 'kill-proof', 'frog-evasion', 'axe-spider-native', 'juicy-harvest', 'recover-backpack', 'butterfly-kill', 'wings-pickup', 'wings-healing', 'cancel-proof', 'inspect-independent-harvest']) {
     assert.ok(packets.some(packet => packet.results.some(result => result.id === id && result.status === 'succeeded')),
       `${id} must have a terminal success backed by simulated replica updates`);
   }

@@ -1,0 +1,1168 @@
+{
+  "date": "2026-11-17",
+  "platform": "macOS",
+  "scope": "World-bound witnessed navigation and normal survival toward day 8, hambat and helmet",
+  "adapter": "0.6.5",
+  "tests": {
+    "adapter": "0.6.4",
+    "scope": "Historical full suite for the day-eight checkpoint",
+    "passed": 306,
+    "failed": 0,
+    "skipped": 0,
+    "installed_game_lua_harnesses": 2
+  },
+  "runs": [
+    {
+      "attempt_id": "5bc0e920-8959-43f7-af51-2a4704d75287",
+      "bridge_sha256": "0041df65c5b6d4564f02cde451fb6cf8d925e606d11d70c68698b2532b78fdc0",
+      "kind": "fresh normal survival; deliberate early save for persistence verification",
+      "lag_compensation_off": true,
+      "startup_idle_ms": 216,
+      "observed": [
+        "native grass and twig gathering",
+        "proactive juicy-berry gathering",
+        "flint pickup",
+        "pickaxe before reserve torch",
+        "axe crafting"
+      ],
+      "final": {
+        "day": 1,
+        "health": 150,
+        "hunger": 139,
+        "sanity": 200
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false,
+      "adapter": "0.6.0"
+    },
+    {
+      "attempt_id": "f2889e0d-7529-4464-bfde-222a44724b97",
+      "bridge_sha256": "0041df65c5b6d4564f02cde451fb6cf8d925e606d11d70c68698b2532b78fdc0",
+      "kind": "same survivor resumed after client and bridge restart",
+      "lag_compensation_off": true,
+      "map_retention": {
+        "same_world_identity": true,
+        "all_39_walked_nodes_retained": true,
+        "saved_edges": 38,
+        "saved_revealed_samples": 634,
+        "persisted_native_target_ids": 0
+      },
+      "observed": [
+        "native chopping and log pickup"
+      ],
+      "failure": "Repeated exploration reversals: shifted fresh fog boundaries did not match the held old endpoint, causing returns toward its original observer anchor. Operator independently reported back-and-forth wandering.",
+      "final": {
+        "day": 1,
+        "health": 150,
+        "hunger": 118,
+        "sanity": 200
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false,
+      "adapter": "0.6.0"
+    },
+    {
+      "attempt_id": "5c9173cb-c11f-4e7a-a0fb-4dba0764582d",
+      "bridge_sha256": "953e58689edaa80689f4e7033872fbfca54298a304c45610bae23a0a9de0fbda",
+      "kind": "same survivor resumed with moving-frontier correction",
+      "lag_compensation_off": true,
+      "observed": [
+        "Forward exploration reached the coastline."
+      ],
+      "failure": "Resource approaches repeatedly targeted grass across a coastal gap. Native passability also accepted water/boats; no land-only direct approach check was enforced.",
+      "final": {
+        "day": 1,
+        "health": 150,
+        "hunger": 105,
+        "sanity": 193
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false,
+      "adapter": "0.6.0"
+    },
+    {
+      "attempt_id": "356e5170-87e7-4710-926f-3cf26ead8f30",
+      "adapter": "0.6.1",
+      "bridge_sha256": "faa12b1bee98190df134c4726c47fa28128e392af2fe9209f9f5c7bbb41b6500",
+      "kind": "same survivor resumed with land-only resource approach checks",
+      "lag_compensation_off": true,
+      "observed": [
+        "Turned inland from shoreline.",
+        "Reachable native chopping and pickups succeeded without water-gap resource failures.",
+        "Equipped torch at night and stowed it at dawn.",
+        "Survived to day 2 at full health."
+      ],
+      "failure": "Milestone and maintenance blocked on cutgrass routing. Old unverified grass hints drew a return toward the coast. Closest-node-only route selection hid a connected route entry 2.73u away; maintenance also waited through night after local work.",
+      "final": {
+        "day": 2,
+        "health": 150,
+        "hunger": 81,
+        "sanity": 182
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false
+    },
+    {
+      "attempt_id": "4fffd134-19bb-4896-aede-0e9b24c11192",
+      "adapter": "0.6.1",
+      "bridge_sha256": "161bd2ae83d535ce4090c84b1054ff5568f5f248a5b269afdd4594dc4670e0ef",
+      "kind": "same day-two survivor with graph re-entry, verified lookouts and maintenance handoff",
+      "lag_compensation_off": true,
+      "observed": [
+        "Exited the coastal loop through witnessed terrain and entered new savanna/forest.",
+        "Collected reachable grass normally.",
+        "Maintained native encounter ownership through a frog-group engagement."
+      ],
+      "failure": "Optional exploration escalated into a large frog encounter with prolonged dodging. The native action budget triggered disengagement; play then failed and saved. This was not a combat win.",
+      "final": {
+        "day": 2,
+        "health": 130,
+        "hunger": 37,
+        "sanity": 176
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false
+    },
+    {
+      "attempt_id": "e6994fb0-8159-4e43-ab01-f50ecb7aacbb",
+      "adapter": "0.6.2",
+      "bridge_sha256": "7fd9aa7142962e33db6295d93ed24b108e8a2bad92301e2c025aae38ffaaa766",
+      "kind": "same survivor continued with verified prey lookouts and optional exploration screening",
+      "lag_compensation_off": true,
+      "observed": [
+        "Night movement and food gathering.",
+        "Food reserve consumption and replenishment with verified pickups.",
+        "Opportunistic grass/stone gathering and native mining.",
+        "A butterfly wing was collected.",
+        "Reached day 4 alive; torch stowed at dawn."
+      ],
+      "failure": "An unsupported local fog hint still routed back to its old observer despite fresh northern land/water coverage. Deliberate save/restart loads the focused correction; remote hints retain graph returns.",
+      "final": {
+        "day": 4,
+        "health": 137,
+        "hunger": 43,
+        "sanity": 133
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false
+    },
+    {
+      "attempt_id": "15971ab1-f271-49a0-a5fe-d1a0a29c905f",
+      "adapter": "0.6.2",
+      "bridge_sha256": "71ffed9d6a86ac697276bb6373a12626fc22bae84970355ff29045172d9da3f7",
+      "kind": "same day-four survivor with unsupported local frontier planning excluded",
+      "lag_compensation_off": true,
+      "observed": [
+        "Opportunistic butterfly hunting and normal food consumption restored health to150.",
+        "Resource reserves and dawn torch stow remained active."
+      ],
+      "failure": "A food approach was blocked by an otter and maintenance ended. The following build adds clear alternate food exploration and actual retirement of unsupported local hints.",
+      "final": {
+        "day": 4,
+        "health": 150,
+        "hunger": 42,
+        "sanity": 126
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false
+    },
+    {
+      "attempt_id": "c6b4dcc7-3a75-4784-a160-023e49059e70",
+      "adapter": "0.6.3",
+      "bridge_sha256": "45568c4134eae277a6c31eb3fb949cb279329e404afe83e347f799c7c5ad8dfd",
+      "kind": "same survivor resumed after operator unlock",
+      "lag_compensation_off": true,
+      "observed": [
+        "Fresh food gathered during night4.",
+        "Three nitre converted to one gold by native skill crafting with an inventory gain.",
+        "Science machine built; backpack equipped; shovel and log suit crafted.",
+        "Reached day5 at150health."
+      ],
+      "interruption": "Operator requested frogs be escaped/avoided and reported six or more repeated approaches to an aggressive pigguard set. Run was deliberately saved/stopped for the avoidance layer; no encounter win is claimed.",
+      "final": {
+        "day": 5,
+        "phase": "night",
+        "health": 150,
+        "hunger": 39,
+        "sanity": 155,
+        "counts": {
+          "seeds": 5,
+          "twigs": 2,
+          "axe": 1,
+          "pickaxe": 1,
+          "armorwood": 1,
+          "beard_sack_1": 1,
+          "torch": 3,
+          "flint": 1,
+          "cutgrass": 3,
+          "backpack": 1,
+          "carrot": 0,
+          "shovel": 1
+        },
+        "equipment": {
+          "hands": "torch",
+          "beard": "beard_sack_1",
+          "body": "backpack"
+        }
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false
+    },
+    {
+      "attempt_id": "b35a1c11-2d7c-41f2-a153-c0670cea1ad7",
+      "adapter": "0.6.4",
+      "bridge_sha256": "ceafb9c7e3302977a1645fc1dfda391ea0122056e5a792bbdf371e42b68660e9",
+      "kind": "same saved Wilson, fresh focused Mac client",
+      "lag_compensation_off": true,
+      "observed": [
+        "day 8 daylight at full health",
+        "minimum observed distance to remembered pig guard site was 33.635 units",
+        "a passive frog went from 6.61 to 34.82 units away without targeting Wilson"
+      ],
+      "active_frog_or_guard_escape_observed": false,
+      "station_blocker": "Spear ingredients were carried. The return to the known science machine had no connected observed route around the guarded passage. Play switched to survival maintenance.",
+      "final": {
+        "day": 8,
+        "health": 150,
+        "hunger": 38,
+        "sanity": 112,
+        "counts": {
+          "beard_sack_2": 1,
+          "seeds": 8,
+          "twigs": 12,
+          "axe": 2,
+          "backpack": 1,
+          "rocks": 6,
+          "pickaxe": 2,
+          "flint": 1,
+          "armorwood": 1,
+          "berries_juicy": 2,
+          "torch": 4,
+          "rope": 1,
+          "cutgrass": 5,
+          "log": 12,
+          "carrot": 1,
+          "shovel": 1
+        },
+        "equipment": {
+          "beard": "beard_sack_2",
+          "body": "backpack"
+        },
+        "phase": "day"
+      },
+      "server_exit": {
+        "code": 0,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false
+    },
+    {
+      "attempt_id": "fb067ea7-f8cf-46ee-90f7-8497d5c25997",
+      "started_at": "2026-11-18T03:24:16.775Z",
+      "finished_at": "2026-11-18T03:31:54.949Z",
+      "adapter": "0.6.5",
+      "bridge_sha256": "5d2cd36c734f95cfbe2fae2a947620896059fbc1dbe7d451d3ab653bd08a3f36",
+      "mod_sha256": "ce5d346b50884dbac45c355a0edb48366468aaf37331b672b9c2e98a6a872157",
+      "kind": "Same saved Wilson, day-eight station probe on a fresh Mac client",
+      "lag_compensation_off": true,
+      "station_decision": {
+        "choice": "scout",
+        "initial_route_cost": 220.51077610944316,
+        "local_cost": null,
+        "first_leg_units": 12,
+        "first_leg_succeeded": true,
+        "nearest_station_distance_units": 157.53,
+        "station_reached": false,
+        "new_station_placed": false,
+        "spear_obtained": false
+      },
+      "obstruction_cancellations": 45,
+      "observed_pig": {
+        "operator_identification": "werepig",
+        "native_prefab": "pigman",
+        "native_hazard": "hostile_tag",
+        "targeting_player_observed": false,
+        "native_form_available": false
+      },
+      "loose_meat": {
+        "nearest_at": "2026-11-18T03:31:06.676Z",
+        "nearest_distance_units": 0.85179670182136,
+        "phase": "night",
+        "active_verb": "move_to",
+        "native_action": "PICKUP",
+        "approach_reachable": true,
+        "observed_target_ids": 2,
+        "harvest_requests_for_these_ids": 0,
+        "max_meat_in_inventory": 0
+      },
+      "final": {
+        "day": 9,
+        "phase": "day",
+        "health": 147,
+        "hunger": 37,
+        "sanity": 89,
+        "x": 475.91189575195,
+        "z": -45.37816619873,
+        "counts": {
+          "beard_sack_2": 1,
+          "seeds": 10,
+          "twigs": 10,
+          "axe": 2,
+          "backpack": 1,
+          "rocks": 6,
+          "pickaxe": 2,
+          "flint": 1,
+          "armorwood": 1,
+          "berries_juicy": 1,
+          "torch": 5,
+          "rope": 1,
+          "cutgrass": 3,
+          "log": 12,
+          "carrot": 1,
+          "shovel": 1
+        },
+        "equipment": {
+          "hands": "torch",
+          "beard": "beard_sack_2",
+          "body": "backpack"
+        }
+      },
+      "checkpoint": "day_8_elapsed",
+      "server_exit": {
+        "code": 0,
+        "signal": null,
+        "saved": true
+      },
+      "rollback": false,
+      "item_grants": false
+    }
+  ],
+  "acceptance": {
+    "map_retention_across_bridge_and_client_restart": true,
+    "productive_exploration": false,
+    "day_8": true,
+    "hambat": false,
+    "footballhat": false,
+    "native_nitre_to_gold": true,
+    "science_and_backpack": true,
+    "shovel": true,
+    "log_suit": true,
+    "survived_to_day5": true,
+    "guard_site_bypassed": true,
+    "passive_frog_avoided": true,
+    "active_avoidance_escape": false,
+    "day_9": true,
+    "station_scout_first_leg": true,
+    "station_return_or_local_build_since_day_8": false,
+    "field_station_packed_and_precrafted": false,
+    "loose_meat_pickup": false
+  },
+  "evidence": "Raw SDK observations, planner state, map snapshots and normal server logs retained in ignored owned run storage. Historical worlds and the combat arena were not modified.",
+  "prepared_build": {
+    "adapter": "0.6.4",
+    "runtime": {
+      "sha256": "ceafb9c7e3302977a1645fc1dfda391ea0122056e5a792bbdf371e42b68660e9",
+      "files": [
+        "src/bridge.mjs",
+        "src/navigation.mjs",
+        "src/navigation-store.mjs",
+        "src/play.mjs",
+        "src/runtime-build.mjs",
+        "src/server.mjs",
+        "src/survival.mjs",
+        "src/tasks.mjs",
+        "src/tools.mjs"
+      ]
+    },
+    "mod_sha256": "4e52daacf7b136203af52360f7c63520b088c8216fe35b421e467088669b1b9e",
+    "native_combat_sha256": "d50b510f6bc68ebc9c312a95fc07ac45a299a564575aa0c07da0b0b364d074ae",
+    "live_acceptance": "Ran the same survivor through day 8; see runs and acceptance.",
+    "pending": [
+      "escape from an active pursuing frog or pig guard",
+      "spear, alchemy engine, hammer, pigskin, helmet, big meat and hambat"
+    ],
+    "scope": "Historical day-eight build identity"
+  },
+  "live_progress": {
+    "attempt_id": "fb067ea7-f8cf-46ee-90f7-8497d5c25997",
+    "status": "Same survivor saved on day nine. The day-eight probe selected station scouting and kept the spear milestone open.",
+    "verified_milestones": [
+      "science_and_backpack",
+      "shovel",
+      "log_suit"
+    ],
+    "craft_receipts": [
+      {
+        "at": "2026-11-17T12:30:25.030Z",
+        "recipe": "transmute_goldnugget",
+        "status": "succeeded",
+        "result": {
+          "recipe": "transmute_goldnugget",
+          "count": 1,
+          "stowed": false,
+          "gained": 1,
+          "product": "goldnugget"
+        }
+      },
+      {
+        "at": "2026-11-17T12:30:27.230Z",
+        "recipe": "researchlab",
+        "status": "succeeded",
+        "result": {
+          "recipe": "researchlab",
+          "x": 387.70397949219,
+          "built": true,
+          "target_id": "103329",
+          "z": 189.21672058105,
+          "product": "researchlab"
+        }
+      },
+      {
+        "at": "2026-11-17T12:30:28.556Z",
+        "recipe": "backpack",
+        "status": "succeeded",
+        "result": {
+          "recipe": "backpack",
+          "count": 1,
+          "stowed": false,
+          "gained": 1,
+          "product": "backpack"
+        }
+      },
+      {
+        "at": "2026-11-17T12:30:30.085Z",
+        "recipe": "shovel",
+        "status": "succeeded",
+        "result": {
+          "recipe": "shovel",
+          "count": 1,
+          "stowed": false,
+          "gained": 1,
+          "product": "shovel"
+        }
+      },
+      {
+        "at": "2026-11-17T12:30:56.286Z",
+        "recipe": "armorwood",
+        "status": "succeeded",
+        "result": {
+          "recipe": "armorwood",
+          "count": 1,
+          "stowed": false,
+          "gained": 1,
+          "product": "armorwood"
+        }
+      }
+    ]
+  },
+  "latest_checkpoint": {
+    "storage_root": ".local/mac-map-run-01",
+    "day": 9,
+    "phase": "day",
+    "health": 147,
+    "hunger": 37,
+    "sanity": 89,
+    "x": 475.91189575195,
+    "z": -45.37816619873,
+    "counts": {
+      "beard_sack_2": 1,
+      "seeds": 10,
+      "twigs": 10,
+      "axe": 2,
+      "backpack": 1,
+      "rocks": 6,
+      "pickaxe": 2,
+      "flint": 1,
+      "armorwood": 1,
+      "berries_juicy": 1,
+      "torch": 5,
+      "rope": 1,
+      "cutgrass": 3,
+      "log": 12,
+      "carrot": 1,
+      "shovel": 1
+    },
+    "equipment": {
+      "hands": "torch",
+      "beard": "beard_sack_2",
+      "body": "backpack"
+    },
+    "saved": true,
+    "server_exit_code": 0
+  },
+  "offline_checks": [
+    {
+      "adapter": "0.6.5",
+      "passed": 331,
+      "failed": 0,
+      "skipped": 0,
+      "installed_game_lua_harnesses": 2
+    },
+    {
+      "adapter": "0.6.6",
+      "passed": 339,
+      "failed": 0,
+      "skipped": 0,
+      "installed_game_lua_harnesses": 2,
+      "bridge_sha256": "b612c8cfecc35a4b94dcd002123cf300583b309a45f90dd8cc41e2e6c5025a72"
+    },
+    {
+      "adapter": "0.6.6",
+      "bridge_sha256": "c4e990e525fb17f946a0f92e49dac4d8ce0fd8a04e9438d55de7582932fadfe0",
+      "passed": 345,
+      "failed": 0,
+      "skipped": 0,
+      "installed_game_lua_harnesses": 2
+    }
+  ],
+  "next_live_validation": {
+    "adapter": "0.6.6",
+    "mode": "Verify the same living Wilson after native rollback to day-six snapshot 15, then run the separate retry",
+    "storage_root": ".local/mac-hambat-day8-01",
+    "goals": [
+      "Verify living Wilson and positive health after restoration",
+      "Reacquire pigskin by a native pickup receipt and inventory increase",
+      "Verify day eight, big meat, football helmet and hambat for the retry"
+    ],
+    "outcome": "pending"
+  },
+  "fresh_day_eight_challenge": {
+    "storage_root": ".local/mac-hambat-day8-01",
+    "continuity": "Four gameplay legs used the same observed Wilson and surface world. The original challenge ended in death on day six before any rollback or grants.",
+    "rollback": false,
+    "item_grants": false,
+    "gameplay_legs": [
+      {
+        "attempt_id": "2317593e-2114-4220-8f2e-914e69ff899a",
+        "started_at": "2026-11-18T03:42:43.836Z",
+        "finished_at": "2026-11-18T03:48:46.632Z",
+        "adapter": "0.6.6",
+        "bridge_sha256": "b612c8cfecc35a4b94dcd002123cf300583b309a45f90dd8cc41e2e6c5025a72",
+        "lag_compensation_off": true,
+        "operator_stop": true,
+        "server_exit": {
+          "code": 0,
+          "signal": null,
+          "saved": true
+        },
+        "final": {
+          "day": 1,
+          "phase": "dusk",
+          "health": 150,
+          "hunger": 99,
+          "sanity": 192,
+          "x": -60.99836730957,
+          "z": 193.05975341797,
+          "counts": {
+            "carrot": 2,
+            "seeds": 1,
+            "twigs": 5,
+            "flint": 1,
+            "cutgrass": 1,
+            "torch": 1
+          },
+          "equipment": {}
+        },
+        "kind": "Fresh opening from character selection",
+        "reason_for_save": "Planner still sought loose twigs with five twigs, one flint and twiggy trees visible. The last seven five-second samples kept selecting a return waypoint about 0.02 units from Wilson."
+      },
+      {
+        "attempt_id": "19e329f9-bfde-428d-af2a-481bfb6ce20b",
+        "started_at": "2026-11-18T04:05:49.617Z",
+        "finished_at": "2026-11-18T04:33:37.253Z",
+        "adapter": "0.6.6",
+        "bridge_sha256": "c4e990e525fb17f946a0f92e49dac4d8ce0fd8a04e9438d55de7582932fadfe0",
+        "lag_compensation_off": true,
+        "operator_stop": true,
+        "server_exit": {
+          "code": 0,
+          "signal": null,
+          "saved": true
+        },
+        "final": {
+          "day": 5,
+          "phase": "day",
+          "health": 150,
+          "hunger": 45,
+          "sanity": 171,
+          "x": 441.94003295898,
+          "z": -452.70562744141,
+          "counts": {
+            "seeds": 6,
+            "twigs": 0,
+            "beard_sack_1": 1,
+            "pickaxe": 1,
+            "berries": 2,
+            "armorwood": 1,
+            "backpack": 1,
+            "torch": 2,
+            "spear": 1,
+            "cutgrass": 0,
+            "carrot": 0,
+            "hammer": 1,
+            "shovel": 1
+          },
+          "equipment": {
+            "beard": "beard_sack_1",
+            "body": "backpack"
+          }
+        },
+        "kind": "Resumed the day-one survivor on the same surface world after bridge route and axe changes",
+        "minimum_observed_health": 150,
+        "native_craft_receipts": [
+          {
+            "at": "2026-11-18T04:08:33.346Z",
+            "day": 2,
+            "phase": "day",
+            "recipe": "researchlab",
+            "status": "succeeded",
+            "built": true,
+            "x": 51,
+            "z": 131,
+            "temporary": true
+          },
+          {
+            "at": "2026-11-18T04:09:53.886Z",
+            "day": 2,
+            "phase": "day",
+            "recipe": "backpack",
+            "status": "succeeded",
+            "gained": 1
+          },
+          {
+            "at": "2026-11-18T04:10:22.610Z",
+            "day": 2,
+            "phase": "day",
+            "recipe": "shovel",
+            "status": "succeeded",
+            "gained": 1
+          },
+          {
+            "at": "2026-11-18T04:15:10.962Z",
+            "day": 2,
+            "phase": "dusk",
+            "recipe": "armorwood",
+            "status": "succeeded",
+            "gained": 1
+          },
+          {
+            "at": "2026-11-18T04:17:57.359Z",
+            "day": 3,
+            "phase": "day",
+            "recipe": "spear",
+            "status": "succeeded",
+            "gained": 1
+          },
+          {
+            "at": "2026-11-18T04:22:26.437Z",
+            "day": 3,
+            "phase": "dusk",
+            "recipe": "researchlab2",
+            "status": "succeeded",
+            "built": true,
+            "x": 55,
+            "z": 132
+          },
+          {
+            "at": "2026-11-18T04:25:18.701Z",
+            "day": 4,
+            "phase": "day",
+            "recipe": "hammer",
+            "status": "succeeded",
+            "gained": 1
+          }
+        ],
+        "station_return_for_spear": {
+          "choice": "return",
+          "initial_route_cost": 259.82,
+          "spear_inventory_gain": 1
+        },
+        "day_four_sightings": {
+          "pighouse": {
+            "x": 117.94,
+            "z": 18.36,
+            "nearest_distance_units": 26.5563,
+            "visible_native_frames": 34,
+            "approach_unrevealed_frames": 34,
+            "native_action": "HAMMER",
+            "hammer_requests": 0,
+            "pigman_targeted_wilson": false,
+            "pigman_native_hostile": true,
+            "pigman_werepig_marked": false,
+            "pigguard_seen": false,
+            "retained_in_map": true
+          },
+          "tallbirdnest": {
+            "x": 225.74,
+            "z": -245.17,
+            "nearest_distance_units": 31.1742,
+            "tallbird_targeted_wilson": false,
+            "retained_in_map": true
+          }
+        },
+        "reason_for_save": "Pigskin search continued to unexplored terrain after a pig house had been observed and retained in the map. Saved intentionally to improve the return and approach."
+      },
+      {
+        "attempt_id": "5e2e74de-f84f-447a-8562-b6ac41114e99",
+        "started_at": "2026-11-18T04:50:37.869Z",
+        "finished_at": "2026-11-18T04:58:14.578Z",
+        "adapter": "0.6.6",
+        "bridge_sha256": "275681765c109fe155c230b11e555c9dee3d5754b9a586f909b182905b950ef3",
+        "kind": "Saved day-five Wilson returned to the mapped house and continued to day six",
+        "lag_compensation_off": true,
+        "operator_stop": true,
+        "server_exit": {
+          "code": 0,
+          "signal": null,
+          "saved": true
+        },
+        "final": {
+          "day": 6,
+          "phase": "day",
+          "health": 150,
+          "hunger": 41,
+          "sanity": 151,
+          "x": 124.00551605225,
+          "z": 68.665893554688,
+          "pigskin_acquired": 0
+        },
+        "house_return": {
+          "x": 117.94000244141,
+          "z": 18.360000610352,
+          "day": 5,
+          "phase": "dusk",
+          "native_observation_at": "2026-11-18T04:55:17.275Z",
+          "distance_units": 18.306579827691,
+          "action": "HAMMER",
+          "approach_reachable": true,
+          "approach_reason": "clear",
+          "resident": {
+            "prefab": "pigman",
+            "hazard": "hostile_tag",
+            "targeting_player": false,
+            "attacking": false,
+            "werepig_marked": false
+          },
+          "outcome": "Planner resumed frontier exploration while the reachable house remained visible."
+        }
+      },
+      {
+        "attempt_id": "8d2a6590-e892-43c4-a622-611a947eccb2",
+        "started_at": "2026-11-18T05:01:44.710Z",
+        "finished_at": "2026-11-18T05:02:40.703Z",
+        "adapter": "0.6.6",
+        "bridge_sha256": "d2f4f7e999613de94eddde85903ef149bee65e7e354860ecc717fb768b826c4f",
+        "kind": "Unassisted day-six continuation ending in death",
+        "lag_compensation_off": true,
+        "operator_stop": false,
+        "server_exit": {
+          "code": 0,
+          "signal": null,
+          "saved": true
+        },
+        "final": {
+          "day": 6,
+          "phase": "day",
+          "health": 0,
+          "hunger": 37,
+          "sanity": 143,
+          "x": 122.2984161377,
+          "z": 23.68275642395,
+          "pigskin_acquired": 0,
+          "play_status": "failed",
+          "outcome": "Wilson became a ghost",
+          "helmet_crafted": false,
+          "hambat_crafted": false
+        },
+        "started_with": {
+          "day": 6,
+          "phase": "day",
+          "prefab": "wilson",
+          "health": 150
+        },
+        "work_receipt": {
+          "at": "2026-11-18T05:02:29.897Z",
+          "action_id": "aeeb771a-7806-4c5b-957f-3edfe9e0068d",
+          "target_prefab": "pighouse",
+          "action": "HAMMER",
+          "status": "succeeded",
+          "depleted": true,
+          "collected": false,
+          "ground_drops": {
+            "pigskin": 2,
+            "cutstone": 2,
+            "boards": 2
+          }
+        },
+        "health_observations": [
+          {
+            "at": "2026-11-18T05:02:11.780Z",
+            "health": 150
+          },
+          {
+            "at": "2026-11-18T05:02:31.192Z",
+            "health": 110
+          },
+          {
+            "at": "2026-11-18T05:02:33.380Z",
+            "health": 70
+          },
+          {
+            "at": "2026-11-18T05:02:35.449Z",
+            "health": 30
+          },
+          {
+            "at": "2026-11-18T05:02:37.612Z",
+            "health": 0
+          }
+        ],
+        "pursuit": {
+          "actor_observed_prefab": "pigman",
+          "targeting_player": true,
+          "wilson_body_equipped": "backpack",
+          "when": "Observations at 110, 70 and 30 health"
+        }
+      }
+    ],
+    "no_join_preflight": {
+      "attempt_id": "9b3e89a6-7aa0-48b9-a276-113a6314b21d",
+      "started_at": "2026-11-18T04:03:45.187Z",
+      "finished_at": "2026-11-18T04:04:00.802Z",
+      "bridge_sha256": "c4e990e525fb17f946a0f92e49dac4d8ce0fd8a04e9438d55de7582932fadfe0",
+      "reason": "Client disconnected before main-menu preflight. No join or play start.",
+      "server_exit": {
+        "code": 0,
+        "signal": null,
+        "saved": true
+      }
+    },
+    "verified_through_day_five": [
+      "science_and_backpack",
+      "shovel",
+      "log_suit",
+      "spear",
+      "alchemy_engine",
+      "hammer"
+    ],
+    "day_five_active_milestone": "pigskin",
+    "day_eight_outcome": "Original challenge failed on day six. Wilson acquired zero pigskin and crafted neither the football helmet nor the hambat.",
+    "prepared_day_five_resume": {
+      "adapter": "0.6.6",
+      "bridge_sha256": "275681765c109fe155c230b11e555c9dee3d5754b9a586f909b182905b950ef3",
+      "offline": {
+        "passed": 353,
+        "failed": 0,
+        "skipped": 0
+      },
+      "replay": {
+        "house_sighting": "Verified lookout selected for previously unrevealed HAMMER approach",
+        "night_work_frames_selecting_spare_materials": 133
+      },
+      "live_result": "Reacquired the mapped pig house with a fresh reachable HAMMER target on day five. A subsequent day-six leg verified depletion and ground drops."
+    },
+    "rollback_retry": {
+      "outcome": "ghost on day 6 at dusk",
+      "checkpoint": {
+        "snapshot_id": 15,
+        "day": 6,
+        "phase": "day",
+        "previously_loaded_health": 150
+      },
+      "terminal_archive": "rollback-evidence/terminal-8d2a6590",
+      "archived_at": "2026-11-18T05:05:32.878Z",
+      "prepared": {
+        "adapter": "0.6.7",
+        "runtime_sha256": "4c3648661770a29b1cdc727f9e27fe23bc7109b3a23e8dc4574c17de1657891d",
+        "mod_sha256": "630e630bb48fe8f62d2019b8eaff3a74cb31cf791f9f78b4872634ccc90d37b1",
+        "combat_sha256": "fdd1b0ccb56168a2982f58b09ef2b6e9aee63ede71ba61bf001f85e2f2b88493",
+        "offline": {
+          "passed": 358,
+          "failed": 0,
+          "skipped": 0
+        },
+        "live_status": "verified living Wilson at 150 health from native snapshot 15"
+      },
+      "failed_preflight": {
+        "requested_snapshot": 15,
+        "loaded_snapshot": 17,
+        "play_armed": false,
+        "server_exit": 0
+      },
+      "rollback_verification": {
+        "selected_snapshot": 15,
+        "loaded_snapshot": 15,
+        "living_wilson": true,
+        "health": 150,
+        "hammer": 1,
+        "lag_compensation": false,
+        "offline_checks": 360,
+        "offline_skips": 0
+      },
+      "gameplay_legs": [
+        {
+          "attempt_id": "f1e28d60-3b1c-4ccb-9ead-0581504e6ebe",
+          "start_day": 6,
+          "end_day": 6,
+          "terminal": "deliberate_save",
+          "health": 150,
+          "hunger": 41,
+          "sanity": 151,
+          "meat": 2,
+          "pigskin": 0,
+          "helmet": 0,
+          "hambat": 0,
+          "tallbird_defense": "pickaxe to verified spear, tallbird died without health loss",
+          "pickup_receipts_utc": [
+            "2026-11-18T06:38:32.493Z",
+            "2026-11-18T06:38:33.247Z"
+          ],
+          "server_exit": 0
+        },
+        {
+          "attempt_id": "ab2caf05-709c-4e78-b8d8-33d0419d5cbb",
+          "continuity": "resumed living day-six tallbird save with two meat and 150 health",
+          "source_sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+          "map_recovery": {
+            "source": "same world and shard pre-checkpoint client map",
+            "source_utc": "2026-11-18T04:57:52.519Z",
+            "imported_prefabs": [
+              "researchlab",
+              "researchlab2"
+            ],
+            "imported_station_count": 2,
+            "resumed_milestone": "pigskin"
+          },
+          "start_day": 6,
+          "end_day": 6,
+          "terminal": "ghost",
+          "ghost_utc": "2026-11-18T06:54:37.456Z",
+          "starting_health": 150,
+          "last_living_health": 30,
+          "death_health": 0,
+          "armor": "armorwood",
+          "weapon": "spear",
+          "attacker_client_prefab": "pigman",
+          "spear_swings_observed": 10,
+          "spear_durability_percent": [
+            81,
+            74
+          ],
+          "incoming_attacks": 12,
+          "dodge_requests": 12,
+          "first_recognized_attack_frame": 4,
+          "dodge_request_delay_simulation_ticks": 0,
+          "nonfatal_hits": 11,
+          "nonfatal_cue_to_health_loss_seconds": [
+            0.367,
+            0.433
+          ],
+          "median_nonfatal_cue_to_health_loss_seconds": 0.4,
+          "armored_hits": 10,
+          "health_after_suit_broke": 70,
+          "house_demolition_confirmed": false,
+          "pigskin_acquired": 0,
+          "helmet_crafted": false,
+          "hambat_crafted": false,
+          "backpack_recovered": false,
+          "server_exit": 0,
+          "saved": true
+        }
+      ],
+      "automatic_restore_preflights": 2,
+      "item_grants": false,
+      "terminal_archive_after_retry": "rollback-evidence/terminal-ab2caf05",
+      "final_checks": {
+        "passed": 362,
+        "failed": 0,
+        "skipped": 0
+      }
+    },
+    "frankenpig_retry": {
+      "outcome": "football helmet and hambat crafted on day seven and retained on day eight",
+      "native_checkpoint": 17,
+      "start": {
+        "day": 6,
+        "health": 150,
+        "meat": 2,
+        "hammer": 1,
+        "armorwood": 1
+      },
+      "item_grants": false,
+      "continuity": "Day-six native rollback followed by the same living survivor across deliberate saves and one planner failure. Earlier ghost results retained.",
+      "lag_compensation_off": true,
+      "gameplay_legs": [
+        {
+          "attempt_id": "61340151-c7da-43a6-b7cd-59a0e90a0309",
+          "started_at": "2026-11-18T12:11:23.756Z",
+          "finished_at": "2026-11-18T12:12:02.690Z",
+          "adapter": "0.6.11",
+          "runtime_sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+          "end_day": 6,
+          "end_phase": "day",
+          "health": 150,
+          "hunger": 41,
+          "sanity": 151,
+          "inventory": {
+            "meat": 2,
+            "pigskin": 0,
+            "rope": 0,
+            "twigs": 0,
+            "cutgrass": 0,
+            "torch": 3,
+            "footballhat": 0,
+            "hambat": 0
+          },
+          "stop": "verified rollback, saved to restore prior map sightings",
+          "server_exit": 0,
+          "saved": true
+        },
+        {
+          "attempt_id": "a066693a-6d8f-47c5-91ab-a2436a20f885",
+          "started_at": "2026-11-18T12:14:23.163Z",
+          "finished_at": "2026-11-18T12:18:18.875Z",
+          "adapter": "0.6.11",
+          "runtime_sha256": "9f192bd9dce44f4d692c4ad40ed7b1ba16999d3b31b3ed103632e7f62df962f5",
+          "end_day": 6,
+          "end_phase": "night",
+          "health": 150,
+          "hunger": 38,
+          "sanity": 122,
+          "inventory": {
+            "meat": 2,
+            "pigskin": 2,
+            "rope": 0,
+            "twigs": 0,
+            "cutgrass": 4,
+            "torch": 3,
+            "footballhat": 0,
+            "hambat": 0
+          },
+          "stop": "planner recursion, saved living",
+          "server_exit": 0,
+          "saved": true
+        },
+        {
+          "attempt_id": "37842364-1ee5-4cdf-84cf-c1a5f3de32f3",
+          "started_at": "2026-11-18T12:24:04.144Z",
+          "finished_at": "2026-11-18T12:30:51.945Z",
+          "adapter": "0.6.11",
+          "runtime_sha256": "4bd432df66a9141c9e61b3b8e57d2bfba6dcc6e73bd734be37793d275bdeee01",
+          "end_day": 7,
+          "end_phase": "dusk",
+          "health": 150,
+          "hunger": 36,
+          "sanity": 111,
+          "inventory": {
+            "meat": 2,
+            "pigskin": 2,
+            "rope": 1,
+            "twigs": 0,
+            "cutgrass": 0,
+            "torch": 4,
+            "footballhat": 0,
+            "hambat": 0
+          },
+          "stop": "deliberate save to correct routing and supply gathering",
+          "server_exit": 0,
+          "saved": true
+        },
+        {
+          "attempt_id": "aa663deb-50fc-436a-b80e-91811694d092",
+          "started_at": "2026-11-18T12:42:20.021Z",
+          "finished_at": "2026-11-18T12:44:43.470Z",
+          "adapter": "0.6.12",
+          "runtime_sha256": "145fa09e33c28e6357af498169eecc5eb7c2b8c5df1b574f785b8037beec5a38",
+          "end_day": 8,
+          "end_phase": "day",
+          "health": 150,
+          "hunger": 45,
+          "sanity": 132,
+          "inventory": {
+            "meat": 0,
+            "pigskin": 0,
+            "rope": 0,
+            "twigs": 0,
+            "cutgrass": 1,
+            "torch": 3,
+            "footballhat": 1,
+            "hambat": 1
+          },
+          "stop": "day-eight daylight goal reached",
+          "server_exit": 0,
+          "saved": true
+        }
+      ],
+      "day_six_encounter": {
+        "mob": "pigman",
+        "frankenpig": true,
+        "lifecycle_outcome": "killed",
+        "spear_swings_observed": 20,
+        "incoming_commits": 10,
+        "health_lost": 0,
+        "pigskin_collected_from_house": 2,
+        "backpack_recovered": true
+      },
+      "map_and_supply_repair": {
+        "prior_witness_day": 5,
+        "imported_verified_station_surveys": 30,
+        "saved_position_complete_route_units": 81.66,
+        "passed_reachable_twig_min_distance": 0.237,
+        "passed_reachable_pigskin_min_distance": 1.975
+      },
+      "final_leg_receipts_utc": {
+        "cutgrass": "2026-11-18T12:43:32.388Z",
+        "footballhat": "2026-11-18T12:43:38.834Z",
+        "twigs": [
+          "2026-11-18T12:43:56.936Z",
+          "2026-11-18T12:43:58.620Z"
+        ],
+        "toss_torch": "2026-11-18T12:44:27.339Z",
+        "hambat": "2026-11-18T12:44:28.691Z",
+        "recover_torch": "2026-11-18T12:44:29.783Z"
+      },
+      "final_leg_torch_stock": {
+        "carried_at_start": 4,
+        "new_crafts": 0,
+        "carried_at_save": 3
+      },
+      "final_checks": {
+        "passed": 371,
+        "failed": 0,
+        "skipped": 0
+      }
+    }
+  }
+}

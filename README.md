@@ -6,7 +6,11 @@ On November 14, 2026, the gameplay flow passed on both macOS and Windows: Wilson
 
 The early-survival goal passed in a separate authorized Windows world: axe, pickaxe, shovel, log suit, gold/stone mining, logging, a science machine, an equipped backpack, night survival, and an armored axe kill of an ordinary spider. Retreat failures led to further fixes and normal butterfly healing from 7 to 119 health. Wilson is now saved alive on day 8 with 119 health, 80 hunger, 84 sanity, backpack equipped, and restored armor/tools. The server saved and exited cleanly; DST and the bridge are stopped. The historical ghost world remains preserved. See [early survival evidence](validation.early-survival.windows.json) and the [handoff](docs/HANDOFF.md); mocked tests remain separate from live evidence.
 
+The November 15 Mac iteration adds automatic startup, continuous survival between milestones, opportunistic gathering, and purposeful combat. Startup reached its first action in 215 ms after controls became ready. Resumed survival reached day 6 at full health; a later natural tallbird trial on world day 7 ended in a preserved ghost after a dodge failure. The later mapping run reached day nine with the same saved Wilson across client restarts, as recorded below. See [continuous-play evidence](validation.continuous-play.mac.json).
+
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
+
+The [fresh autumn run plan](docs/DAY8-SURVIVAL-PLAN.md) shows the MCP shopping and standing orders for the helmet, ham bat, golden tools and three living logs.
 
 ## Windows quick start
 
@@ -55,6 +59,51 @@ npm run start:game-server
 
 Wait for the server-ready message. Open DST to its authenticated main menu, accepting the standard local-mod warning if shown. Keep **Lag Compensation OFF** for the first PC comparison; this is the operator's preferred setting.
 
+### A fresh world with caves
+
+On Mac, choose an unused storage directory for the paired world. Use the same
+terminal for setup and startup, and provision the generated cluster token as above.
+
+```sh
+export DST_STORAGE_ROOT="$PWD/.local/my-cave-world"
+npm run setup:game-server -- --caves
+npm run start:game-server
+```
+
+Wait for both shards to connect, then join the surface on port 10999.
+Use a craft task for a pickaxe and a reserve torch. A scout task with
+`{"type":"scout","prefab":"cave_entrance"}` finds a plugged sinkhole.
+Equip the pickaxe and call `dst_work` with its observed target and `MINE`.
+The work receipt identifies the open mouth and fresh drops. Use `dst_harvest`
+on the loose items and verify the inventory gains before descending.
+
+`dst_cave_travel` takes the current target ID of an open sinkhole or cave
+stairs. On arrival, `dst_map` records the two witnessed endpoints. After
+returning to the surface, `dst_map {"shard":"caves"}` reads the retained cave
+map. Use the game-server terminal's `{"op":"shutdown"}` to save both shards.
+
+For lantern supplies, start a task while Wilson is beside a marked staircase.
+The radius is measured in world units. The task picks bulbs from visible
+light flowers and returns to the same stairs before reporting its inventory.
+
+```json
+{"goal":{"type":"forage_near_stairs","product":"lightbulb","count":2,"radius":48}}
+```
+
+Two bulbs, three twigs and two ropes make a lantern at an alchemy engine.
+Use `dst_drop_light` to leave the torch at base. Wilson can carry the lit
+lantern while traveling and set it on the ground to free his hand for an axe.
+
+For a longer cave expedition, start `dst_task_start` underground with the
+following goal. Wilson searches revealed ground for a rooted lichen plant.
+Mud, chained pillars, light flowers and stalagmites influence his route.
+Only a current sighting of lichen completes the search. The task can pick
+bulbs, refuel the lantern and gather food as it explores.
+
+```json
+{"goal":{"type":"scout","prefab":"lichen"}}
+```
+
 ## Connect an MCP client
 
 Use Streamable HTTP at:
@@ -80,22 +129,112 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | Tool | Purpose |
 | --- | --- |
 | `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, active command |
+| `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
+| `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults off. |
 | `dst_join` | Join `127.0.0.1:10999` from the authenticated main menu |
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |
 | `dst_harvest` | Collect one observed natural resource or loose item within 35 units |
-| `dst_work` | Repeatedly chop, mine, or dig a visible resource; verify depletion/drops |
-| `dst_craft` | Craft tools, light, science machine, backpack, rope, spear, shovel, log suit, or campfire |
-| `dst_equip` / `dst_eat` | Use observed inventory items and verify the resulting change |
-| `dst_attack` | Bounded native attack against one observed ordinary spider or butterfly |
-| `dst_recipes` | Read ingredients and crafting availability from the running game |
+| `dst_work` | Hold native chop, mine, dig, or hammer control on a visible target; verify depletion/drops |
+| `dst_craft` | Craft observed supported recipes, including alchemy engine, hammer, football helmet and hambat |
+| `dst_precraft` | Pay for a science machine or alchemy engine and hold it in the builder for later placement |
+| `dst_equip` / `dst_unequip` / `dst_eat` | Equip, stow, or eat observed items and verify the resulting change |
+| `dst_attack` | Fight a visible supported mob using native attacks and local kiting |
+| `dst_toss_torch` | Use Wilson's active Torch Toss skill to establish observed stationary light |
+| `dst_ignite` | Light a currently observed isolated tree after native clearance checks |
+| `dst_drop_light` | Set down an owned torch or lantern by item ID. The lantern receipt confirms light at the drop site. |
+| `dst_refuel_lantern` | Use a carried light bulb on a carried lantern. Verify that the bulb stack decreases and the same lantern gains fuel. |
+| `dst_cook_meatballs` | Load a visible crock pot with one raw monster meat and three suitable fillers, then cook and harvest. Use `dst_eat` on the resulting inventory item. |
+| `dst_recipes` | Read ingredients, technology, and crafting availability; `supported` distinguishes executable recipes |
 | `dst_plan` | Preview a survival goal and its next action or blocker |
-| `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, spider scouting, retreat, or health recovery |
+| `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, scouting, cave foraging, retreat, or health recovery |
 | `dst_task_status` | Inspect goal progress and recent action evidence |
-| `dst_stop` | Cancel the active action and stop controls |
+| `dst_play_start` / `dst_play_status` | Arm startup, continuous survival, and autumn milestone progression; inspect outcomes |
+| `dst_stop` | Disarm automatic play, cancel its task/action, and stop controls |
 | `dst_action_status` | Read or wait for the command's result |
 
-One native action runs at a time. A delegated task owns that slot and waits for animations automatically. Use `dst_stop` to take over. Joining/selection must finish with enabled player controls; manual callers also wait for `observation.player.busy` to be false. Exploration and bounded memory use observed ground and witnessed return routes. Tasks keep food/light/threat checks active only while running; raw movement has no survival management.
+Continuous play uses the ordered `shopping_list` to plan station visits. When
+two unlearned elective recipes need the same station, Wilson can gather their
+combined ingredients before returning. For the first golden pickaxe and
+golden axe, that means four nuggets and eight spendable twigs. The ordinary
+torch reserve adds two twigs and two grass. Existing items and intermediate
+ingredients count toward the bill. Standing pickup orders still apply along
+the way. An urgent first tool or armor can justify an earlier visit. If an
+earlier gather or hunt has run out of observed sources, Wilson can use a
+witnessed route to make a fully funded pair, then resume that search.
+
+One native action runs at a time. A delegated task owns that slot and waits for animations automatically. Use `dst_stop` to take over. Joining/selection must finish with enabled player controls; manual callers also wait for `observation.player.busy` to be false. Exploration and bounded memory use observed ground and witnessed return routes. A play session continues survival management between its tasks; standalone task completion ends management. Raw movement has no survival management.
+
+The Mac iteration adds nearby shopping-list pickups, proactive food reserves,
+native held work, and productive nights under observed stationary light.
+Observations include active skills, rendered light coverage, food freshness and
+estimated hunger value, visible mob state, and revealed road/terrain samples.
+The map tool retains witnessed knowledge for the same save and shard across
+client and bridge restarts. Old sightings must be reacquired before acting.
+Recipe dependencies drive advanced crafting and normal
+hammering supplies pigskin. See the handoff for the separate unit-test and live
+acceptance state.
+
+Adapter 0.6.0 distinguishes actual fog boundaries from revealed ground. Search
+choices consider current resource needs, public terrain labels, roads, and
+bounded prior searches; they retain a destination through temporary detours.
+Terrain labels are hints rather than hidden world-generation topology. Map
+memory is bounded and stored locally in ignored `.local/bridge/navigation.json`;
+it carries no authority to act on an old entity ID.
+
+Adapter 0.6.1 adds land-only approach checks for observed resources, including
+coastal gaps and walkable shoreline fringe. A sighting across water remains a
+map hint; it does not authorize a direct harvest attempt.
+
+Adapter 0.6.3 exposes Wilson's active nitre-to-gold skill recipe through ordinary
+crafting: three nitre produce one gold nugget with no science machine. Direct
+gold pickups/mining retain priority. This path produced a verified gold nugget,
+followed by a science machine, backpack, shovel and log suit in the Mac run.
+On 0.6.4, the same Mac Wilson reached day 8 at 150 health with Lag Compensation
+off. He gathered near the pig guards without returning to their guarded site
+and avoided a passive frog. His return route to the science machine was blocked.
+The spear, alchemy engine, helmet and hambat remain pending.
+[Mapping evidence](validation.mapping.mac.json)
+
+Adapter 0.6.5 compares a safe route to a known station with the cost of building
+a field science machine. It searches paths Wilson has walked and corridors the
+client has checked on revealed land, then scouts toward the station if needed.
+Automatic play can pack an explicitly temporary machine before a long trip.
+Use `dst_precraft` to buffer a station and `dst_craft` to place it.
+Pass `temporary: true` when placing a field science machine and
+`pack_station: true` to `dst_work` on its current observed ID to dismantle it.
+On the Mac, the saved day-eight Wilson chose to scout back to his old machine.
+He completed his first 12-unit leg and survived to day nine with 147 health,
+37 hunger and 89 sanity. The machine remained out of reach when the server
+saved and stopped. The spear, alchemy engine, helmet and hambat are still open.
+
+Adapter 0.6.6 recognizes the transformed werepig on the client, briefly
+remembers mobile hazards during station scouting and can interrupt travel to
+collect nearby loose meat. On 0.6.5 Wilson passed reachable meat within 0.85
+units without picking it up. A separate fresh opening reached day five at 150 health across two gameplay
+legs. Wilson built a science machine, backpack, shovel and log suit on day two,
+returned for a spear and placed an alchemy engine on day three, and crafted a
+hammer on day four. He reacquired the recorded pig house and demolished it on
+day six. The house dropped two pigskin. Its resident killed Wilson before he
+could collect them. The original challenge ended without a helmet or hambat.
+The terminal save is archived for a native rollback retry. [Handoff](docs/HANDOFF.md)
+
+With the isolated server ready and the authenticated client at its main menu,
+arm play before spawning:
+
+```sh
+npm run call -- dst_play_start '{"until_day":8}'
+```
+
+Play joins the server, selects Wilson only in a fresh character lobby, and starts
+work as soon as controls are ready. It progresses through science/backpack,
+shovel, log suit, spear, alchemy engine, hammer, pigskin, helmet, big meat, and
+hambat. `until_day` finishes only after both the equipment milestones and that
+day's daylight are reached; omit it to continue survival afterward. A saved
+living Wilson resumes normally. Ghosts, actual game/world changes, and manual
+takeover disarm play. A temporary HTTP gap preserves an owned local encounter;
+the same bridge reconciles fresh client state before resuming its objective.
+A restarted bridge cannot adopt an unknown encounter.
 
 Example goal:
 
@@ -103,7 +242,33 @@ Example goal:
 npm run call -- dst_task_start '{"goal":{"type":"science_and_backpack"}}'
 ```
 
-An optional `timeout_seconds` sets an explicit deadline. Retreat now seeks clearance through the 35-unit observation range. Health recovery can hunt harmless butterflies at positive health; hostile spider combat remains a separate explicit decision. See [survival tools and controller design](docs/SURVIVAL.md) for formats, evidence, limitations, and next improvements.
+An optional task `timeout_seconds` sets an explicit deadline. Ordinary mobs do not cancel work merely by being nearby: the planner goes around them or fights an attacker/blocker, then resumes. Butterfly hunting is opportunistic; the big-meat goal hunts an observed isolated tallbird or beefalo. Preserve death and failed-attempt evidence before any authorized checkpoint reset or progression rollback. See [survival tools and controller design](docs/SURVIVAL.md) for formats, evidence, limitations, and next improvements.
+
+The current combat iteration uses separate controlled trial worlds with axe and
+log suit. See [combat trial criteria](docs/COMBAT_TRIALS.md). Client-side combat
+and independent server scoring are separate; the actor never receives hidden
+server state. Adapters 0.5.1 and 0.5.4 each passed five zero-hit single-spider
+trials. Tallbird, beefalo, and group combat are still undergoing Mac calibration.
+Adapter 0.5.5 passed three zero-hit three-spider trials. Adapter 0.5.9 passed
+three mixed spider/warrior fights, five tallbirds plus an engaged opener, and
+five single beefalo fights within the recorded damage limits. Two-hit tallbird
+cycles are repeatable; stable nest circling and long warrior leaps still need
+work. See the
+[combat evidence](validation.combat.mac.json) for build-specific results and
+recorded failures.
+
+Adapter 0.5.11 restores spider first-strike initiative and quick target handoffs,
+with native queued pressure and registered-impact movement cancellation.
+Three ordinary groups were zero-hit wins; three mixed groups took one hit each.
+Final traces verified eight- and six-hit warrior windows. Tallbird and beefalo
+timing retains its previously verified path.
+
+Run the Hallowed Nights pig-house encounter with
+`npm run combat:trial -- run --storage <prepared-trial-directory> --scenario frankenpig_house --attempts 5`.
+Wilson hammers an occupied house on the Mac client with Lag Compensation OFF,
+then fights its Frankenswine with a spear and log suit. A passing series
+requires five consecutive wins on the same build, each with at most one hit,
+zero healing and verified drops from both the house and its resident.
 
 ## macOS setup and iteration
 
@@ -146,6 +311,6 @@ CI exercises script fixtures on Windows and macOS. Those checks do not launch St
 
 ## Scope and movement issue
 
-Scope: one local Steam account/client, Wilson, a surface world, ordinary movement, collection, bounded survival tasks, basic crafting, butterfly hunting/healing, and explicit ordinary-spider combat. Other characters, independent multi-client play, caves, general combat tactics, and guaranteed unattended survival remain outside the implementation. The original Mac/Windows artifacts validate the earlier movement and collection milestone; survival behavior has separate live evidence.
+Wilson supports surface survival, autumn crafting and combat, and paired cave entrance and exit travel through one local Steam client. The original Mac and Windows artifacts cover movement and collection. Survival, combat, and shard travel have separate verification records.
 
 The operator observed walking interrupted by small position jumps on the Mac. The same happened in manual play; enabling lag compensation removed the visible symptom. The preference remains **OFF**. Windows MCP walking was reported smooth with that setting off, using the same Lua implementation. Client/server prediction, frame timing, Rosetta, and other active mods have not been isolated as the Mac cause. A controlled same-route manual/MCP comparison remains outstanding. See [docs/HANDOFF.md](docs/HANDOFF.md).

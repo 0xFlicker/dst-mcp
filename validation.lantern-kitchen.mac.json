@@ -1,0 +1,127 @@
+{
+  "platform": "macOS Steam client",
+  "lag_compensation_off": true,
+  "progression": {
+    "resumed_day": 2,
+    "light_bulbs_returned_to_surface": 2,
+    "day_3": {
+      "alchemy_engine_built": true,
+      "lantern_crafted": true,
+      "base_torch_left_unlit": true
+    },
+    "rollback": {
+      "failure_day": 4,
+      "cause": "frog",
+      "health_before": 94,
+      "health_after": 0,
+      "ghost_saved_on_both_shards": 9,
+      "both_shards_restored_to_snapshot": 7,
+      "restored_health": 131
+    },
+    "night_spider_fight": {
+      "day": 4,
+      "phase": "night",
+      "killed": [
+        "spider"
+      ],
+      "weapon": "axe",
+      "health_before": 132,
+      "health_after": 132,
+      "observed_swings_in_lantern_light": 4,
+      "recovered_same_lantern": true
+    },
+    "charcoal": {
+      "trees_ignited": 4,
+      "units_collected": 6,
+      "day": 6
+    },
+    "crock_pot_built_day": 6,
+    "day_8_meal": {
+      "cooking_method": "native HUD",
+      "ingredients": {
+        "monstermeat": 1,
+        "berries_juicy": 3
+      },
+      "eat_action": "dst_eat",
+      "consumed": 1,
+      "hunger": [
+        25,
+        88
+      ],
+      "health": [
+        109,
+        112
+      ]
+    },
+    "saved": {
+      "day": 8,
+      "shard": "surface",
+      "survivor": "wilson",
+      "living": true,
+      "health": 112,
+      "hunger": 86.05,
+      "master_snapshot": 15,
+      "caves_snapshot": 15,
+      "shard_exit_codes": [
+        0,
+        0
+      ]
+    }
+  },
+  "cooking_trials": {
+    "setup": "Two independent copies of the paired day-eight dawn save, each restored to native snapshot 13.",
+    "day": 8,
+    "cook_action": "dst_cook_meatballs",
+    "eat_action": "dst_eat",
+    "trials": [
+      {
+        "trial": 1,
+        "ingredients": {
+          "berries_juicy": 3,
+          "monstermeat": 1
+        },
+        "harvested": true,
+        "inventory_meatballs_before_after_harvest_after_eat": [
+          0,
+          1,
+          0
+        ],
+        "first_eat_request": "rejected while the client still held control",
+        "retried_action": "eat",
+        "consumed": 1,
+        "hunger_before_after_eat": [
+          34,
+          97
+        ],
+        "health_before_after_eat": [
+          109,
+          112
+        ]
+      },
+      {
+        "trial": 2,
+        "ingredients": {
+          "berries_juicy": 3,
+          "monstermeat": 1
+        },
+        "harvested": true,
+        "inventory_meatballs_before_after_harvest_after_eat": [
+          0,
+          1,
+          0
+        ],
+        "waited_for_idle_ms": 364,
+        "eat_first_request_succeeded": true,
+        "consumed": 1,
+        "hunger_before_after_eat": [
+          39,
+          101
+        ],
+        "health_before_after_eat": [
+          109,
+          112
+        ]
+      }
+    ]
+  }
+}

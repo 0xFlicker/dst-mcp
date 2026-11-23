@@ -1,0 +1,614 @@
+{
+  "date": "2026-11-15",
+  "platform": "macOS",
+  "scope": "Continuous startup, survival, milestone progression and purposeful combat; partial Mac acceptance with a preserved natural death",
+  "tests": {
+    "passed": 205,
+    "failed": 0,
+    "skipped": 0,
+    "installed_game_lua_harnesses": 2,
+    "startup_fix_focused": {
+      "passed": 28,
+      "failed": 0,
+      "skipped": 0
+    },
+    "planner_focused": {
+      "passed": 153,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "runs": [
+    {
+      "play_id": "68d5f69e-48d8-452c-adbf-f469db755416",
+      "status": "failed",
+      "outcome": "disconnected",
+      "reason": "Client telemetry lost; play disarmed and will not resume on reconnect.",
+      "startup_idle_ms": null,
+      "adapter": "0.4.0",
+      "mod_sha256": "669c9daa17fd11d9777ebc3d9992788767e76e24633f0e895509f62777572afc",
+      "lag_compensation_off": null,
+      "sampled_action_results": {},
+      "failures": [],
+      "final_observation": {
+        "counts": {
+          "cutgrass": 0,
+          "twigs": 0,
+          "carrot": 0
+        },
+        "equipped": []
+      },
+      "milestones": [
+        {
+          "id": "science_and_backpack",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "shovel",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "log_suit",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "spear",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "alchemy_engine",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hammer",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "pigskin",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "helmet",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "big_meat",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hambat",
+          "status": "pending",
+          "attempts": 0
+        }
+      ],
+      "minimum_observed_health": null,
+      "torches_crafted_stowed": [],
+      "server_saved_and_exited_zero": true
+    },
+    {
+      "play_id": "72921942-e123-4fcf-b6b6-3407e5d0cd37",
+      "status": "cancelled",
+      "reason": "Manual takeover; automatic play disarmed.",
+      "startup_idle_ms": 215,
+      "adapter": "0.4.0",
+      "mod_sha256": "669c9daa17fd11d9777ebc3d9992788767e76e24633f0e895509f62777572afc",
+      "lag_compensation_off": true,
+      "sampled_action_results": {
+        "harvest:succeeded": 28,
+        "move_to:succeeded": 184,
+        "move_to:failed": 1,
+        "craft:succeeded": 2,
+        "equip:succeeded": 1,
+        "move_to:cancelled": 1,
+        "unequip:succeeded": 1
+      },
+      "failures": [
+        {
+          "id": "9e7f0b45-89dc-437a-8f53-88b671a060c8",
+          "verb": "move_to",
+          "error": "Action timed out without its expected position or inventory change",
+          "duration_ms": 30579
+        }
+      ],
+      "final_observation": {
+        "day": 2,
+        "phase": "day",
+        "health": 150,
+        "hunger": 84,
+        "sanity": 180,
+        "counts": {
+          "carrot": 4,
+          "seeds": 1,
+          "twigs": 7,
+          "flint": 1,
+          "cutgrass": 4,
+          "torch": 2,
+          "berries": 3
+        },
+        "equipped": []
+      },
+      "milestones": [
+        {
+          "id": "science_and_backpack",
+          "status": "running",
+          "attempts": 1
+        },
+        {
+          "id": "shovel",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "log_suit",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "spear",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "alchemy_engine",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hammer",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "pigskin",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "helmet",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "big_meat",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hambat",
+          "status": "pending",
+          "attempts": 0
+        }
+      ],
+      "minimum_observed_health": 150,
+      "torches_crafted_stowed": [
+        {
+          "id": "855d2463-691b-4bab-876f-a09e4c283369",
+          "status": "succeeded",
+          "result": {
+            "recipe": "torch",
+            "count": 1,
+            "stowed": true,
+            "gained": 1,
+            "product": "torch"
+          }
+        },
+        {
+          "id": "14e04fc8-b7d5-4481-9773-5df3a20e3c03",
+          "status": "succeeded",
+          "result": {
+            "recipe": "torch",
+            "count": 2,
+            "stowed": true,
+            "gained": 1,
+            "product": "torch"
+          }
+        }
+      ],
+      "server_saved_and_exited_zero": true
+    },
+    {
+      "play_id": "309a18f2-aed0-41a8-a262-b6c1fc84a5b0",
+      "status": "cancelled",
+      "startup_idle_ms": 215,
+      "adapter": "0.4.1",
+      "mod_sha256": "cd0ee70091ce0b1ca1329cce549603432c7fbc2f90fe4805bc26e8498a3b77c4",
+      "lag_compensation_off": true,
+      "sample_interval": {
+        "first": "2026-11-15T23:38:59.243Z",
+        "last": "2026-11-15T23:45:17.916Z"
+      },
+      "minimum_observed_health": 150,
+      "final_sample": {
+        "day": 6,
+        "phase": "day",
+        "health": 150,
+        "hunger": 38,
+        "sanity": 146,
+        "counts": {
+          "beard_sack_2": 1,
+          "seeds": 7,
+          "twigs": 0,
+          "axe": 1,
+          "backpack": 1,
+          "pickaxe": 1,
+          "rocks": 20,
+          "armorwood": 1,
+          "torch": 2,
+          "goldnugget": 5,
+          "rope": 3,
+          "cutgrass": 12,
+          "log": 8,
+          "carrot": 0,
+          "shovel": 1
+        },
+        "equipped": [
+          {
+            "slot": "beard",
+            "prefab": "beard_sack_2"
+          },
+          {
+            "slot": "body",
+            "prefab": "backpack"
+          }
+        ]
+      },
+      "milestones": [
+        {
+          "id": "science_and_backpack",
+          "status": "succeeded",
+          "attempts": 1,
+          "reason": "A science machine has been observed and the backpack is equipped."
+        },
+        {
+          "id": "shovel",
+          "status": "succeeded",
+          "attempts": 0,
+          "reason": "Required output is already observed."
+        },
+        {
+          "id": "log_suit",
+          "status": "succeeded",
+          "attempts": 0,
+          "reason": "Required output is already observed."
+        },
+        {
+          "id": "spear",
+          "status": "running",
+          "attempts": 1
+        },
+        {
+          "id": "alchemy_engine",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hammer",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "pigskin",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "helmet",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "big_meat",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hambat",
+          "status": "pending",
+          "attempts": 0
+        }
+      ],
+      "server_saved_and_exited_zero": true,
+      "trace_action_results": {
+        "join:succeeded": 1,
+        "eat:succeeded": 11,
+        "harvest:succeeded": 9,
+        "craft:succeeded": 1,
+        "move_to:succeeded": 160,
+        "move_to:cancelled": 3,
+        "stop:succeeded": 3,
+        "equip:succeeded": 1,
+        "unequip:succeeded": 1
+      },
+      "notes": [
+        "Resumed the previous day-5 survivor; this is not a fresh day-1-to-6 trial.",
+        "A new science machine was built; backpack, shovel and log suit already existed. Session-local map loss caused unnecessary rebuilding.",
+        "Maintained 150 health through night 5, ate carried seeds and stowed the torch at dawn.",
+        "Food search passed nearby useful flint; the priority was corrected after this run."
+      ]
+    },
+    {
+      "play_id": "7b903524-7552-4163-9524-1a5441f9aa8a",
+      "status": "cancelled",
+      "startup_idle_ms": 313,
+      "adapter": "0.4.1",
+      "mod_sha256": "cd0ee70091ce0b1ca1329cce549603432c7fbc2f90fe4805bc26e8498a3b77c4",
+      "lag_compensation_off": true,
+      "sample_interval": {
+        "first": "2026-11-15T23:47:56.341Z",
+        "last": "2026-11-15T23:53:22.934Z"
+      },
+      "minimum_observed_health": 150,
+      "final_sample": {
+        "day": 6,
+        "phase": "dusk",
+        "health": 150,
+        "hunger": 36,
+        "sanity": 132,
+        "counts": {
+          "beard_sack_2": 1,
+          "log": 8,
+          "twigs": 0,
+          "axe": 1,
+          "backpack": 1,
+          "pickaxe": 1,
+          "rocks": 20,
+          "armorwood": 1,
+          "torch": 2,
+          "goldnugget": 5,
+          "flint": 2,
+          "cutgrass": 12,
+          "carrot": 0,
+          "rope": 3,
+          "shovel": 1
+        },
+        "equipped": [
+          {
+            "slot": "beard",
+            "prefab": "beard_sack_2"
+          },
+          {
+            "slot": "body",
+            "prefab": "backpack"
+          }
+        ]
+      },
+      "milestones": [
+        {
+          "id": "science_and_backpack",
+          "status": "blocked",
+          "attempts": 1,
+          "reason": "Player controls are unavailable; close blocking menus."
+        },
+        {
+          "id": "shovel",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "log_suit",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "spear",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "alchemy_engine",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hammer",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "pigskin",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "helmet",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "big_meat",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hambat",
+          "status": "pending",
+          "attempts": 0
+        }
+      ],
+      "server_saved_and_exited_zero": true,
+      "trace_action_results": {
+        "join:succeeded": 1,
+        "move_to:succeeded": 179,
+        "move_to:cancelled": 1,
+        "eat:succeeded": 10,
+        "harvest:succeeded": 5
+      },
+      "notes": [
+        "Resumed day 6; verified two flint pickups after the food-search priority fix.",
+        "A brief MapScreen/controls-disabled observation blocked the current milestone; play retained its failure and continued survival maintenance.",
+        "Stopped with 10% and 20% torches and no carried food to load the emergency campfire fallback. That fallback was not exercised here."
+      ]
+    },
+    {
+      "play_id": "55a5f770-692a-4991-a945-ab7c7c16b9b5",
+      "status": "manually_disarmed_for_combat_trial",
+      "startup_idle_ms": 216,
+      "adapter": "0.4.1",
+      "mod_sha256": "cd0ee70091ce0b1ca1329cce549603432c7fbc2f90fe4805bc26e8498a3b77c4",
+      "lag_compensation_off": true,
+      "sample_interval": {
+        "first": "2026-11-16T00:06:31.369Z",
+        "last": "2026-11-16T00:08:11.594Z"
+      },
+      "minimum_observed_health": 150,
+      "final_sample": {
+        "day": 7,
+        "phase": "dusk",
+        "health": 150,
+        "hunger": 26,
+        "sanity": 125,
+        "counts": {
+          "beard_sack_2": 1,
+          "log": 8,
+          "twigs": 0,
+          "axe": 1,
+          "backpack": 1,
+          "pickaxe": 1,
+          "rocks": 20,
+          "armorwood": 1,
+          "torch": 2,
+          "goldnugget": 5,
+          "flint": 2,
+          "cutgrass": 12,
+          "carrot": 0,
+          "rope": 3,
+          "shovel": 1
+        },
+        "equipped": [
+          {
+            "slot": "beard",
+            "prefab": "beard_sack_2"
+          },
+          {
+            "slot": "body",
+            "prefab": "backpack"
+          }
+        ]
+      },
+      "milestones": [
+        {
+          "id": "science_and_backpack",
+          "status": "running",
+          "attempts": 1
+        },
+        {
+          "id": "shovel",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "log_suit",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "spear",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "alchemy_engine",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hammer",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "pigskin",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "helmet",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "big_meat",
+          "status": "pending",
+          "attempts": 0
+        },
+        {
+          "id": "hambat",
+          "status": "pending",
+          "attempts": 0
+        }
+      ],
+      "server_saved_and_exited_zero": true,
+      "notes": [
+        "Loaded the campfire fallback; joined the saved survivor in world day 7 dusk. World day is not proof Wilson survived every intervening night.",
+        "Continuous play was manually disarmed for a natural tallbird trial before night, so the emergency campfire fallback remains unverified live.",
+        "Final sample predates manual gear and travel actions. The server was later saved after the separate combat trial ended in a ghost."
+      ]
+    }
+  ],
+  "limitations": [
+    "No day-8 Mac acceptance or advanced alchemy/hammer/pigskin/helmet/hambat completion.",
+    "The natural tallbird hunt failed; combat counters are observed swings, not hits or a kill.",
+    "The emergency partial-torch/campfire fallback passes regression tests but was not exercised before the death.",
+    "Session-local map knowledge clears on restart; repeated science construction and poor food-search routes remain.",
+    "Road, biome and resource-aware exploration and automatic log-suit/backpack combat switching remain incomplete.",
+    "Native four-second stall detection is not yet live-trigger-verified.",
+    "Final combat recovery corrections need a separate live trial."
+  ],
+  "combat_trial": {
+    "task_id": "6825e30e-5af0-47ec-804f-03f604d5889e",
+    "action_id": "71d210c6-04cd-49ee-b397-7f1b7e8240c0",
+    "adapter": "0.4.1",
+    "target": "tallbird",
+    "goal": "Collect two meat for food",
+    "world_day": 7,
+    "phase": "dusk",
+    "lag_compensation_off": true,
+    "setup": "Manually equipped existing log suit and axe, walked to the previously observed area, reacquired the bird, then delegated the hunt through MCP.",
+    "outcome": "Natural death; ghost saved without revival, rollback or inventory grants",
+    "action_duration_ms": 9315,
+    "action_error": "Native dodge did not reach its observed destination",
+    "attempts": 6,
+    "observed_swings": 6,
+    "dodges": 3,
+    "counts_are_confirmed_hits": false,
+    "health_at_attack_start": 130,
+    "health_at_attack_failure": 100,
+    "meat_obtained": 0,
+    "followup": "Failed attack blacklisted the engaged bird; hunger planning then blocked on its route hazard and ended the task. The bird continued attacking the idle survivor.",
+    "server_saved_and_exited_zero": true,
+    "approach_to_attack_gap_ms": 9090,
+    "health_before_aggro": 150,
+    "completed_dodges_observed": 2,
+    "issued_dodge_count": 3,
+    "death_after_task_failure_ms": 9550,
+    "hunger_at_zero_health": 13,
+    "death_phase": "dusk",
+    "interpretation": "Two pairs of observed swings were followed by completed dodge arrivals. A third pair was followed by a hit-interrupted dodge; walking did not resume after busy cleared. At least twenty health was lost during the manual approach-to-attack handoff. The recorded death was before night with positive hunger; these observations do not establish hardware lag as the cause."
+  },
+  "movement_stall": {
+    "original_adapter": "0.4.0",
+    "original_command": "9e7f0b45-89dc-437a-8f53-88b671a060c8",
+    "timeout_ms": 30579,
+    "stationary_interval_ms": 27548,
+    "distance_from_destination": 1.1657,
+    "next_move_succeeded_ms": 2621,
+    "correction": "Adapter 0.4.1 checks displacement and fails a moving approach after four seconds without 0.25 units of progress, allowing replanning.",
+    "verification": "Harness verified and loaded live; no exact stall-guard trigger observed in the subsequent live runs."
+  },
+  "post_trial_corrections": {
+    "native_adapter": "0.4.2",
+    "source_sha256": "7a424394599e7e7443217de2edb9f82bc8aef1827cceea54e676928c9d89e9a3",
+    "native": "Resume an interrupted dodge after hit/busy clears, at most twice within its original deadline, with current route and light checks.",
+    "verification": "Full suite: 205 passed, zero failures or skips, including both installed-game Lua harnesses. Native and planner deltas independently reviewed without remaining blocking findings. Neither correction has been live-retested.",
+    "planner": "Retain failed action evidence, retry the same currently observed pressing opponent once, then take an observed escape and resume the original goal only after current threats clear. Covers disappearing/reappearing targets, replacement attackers and lit-night defense."
+  }
+}

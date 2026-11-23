@@ -10,11 +10,59 @@ This is a private repository for controlling a real Don't Starve Together **Stea
 
 ## Operator intent and boundaries
 
-- Preserve normal gameplay. Use native client actions and server validation. Do not teleport, grant inventory, spawn resources, kill/reset a survivor, or reveal authoritative hidden world state to make an acceptance test pass.
+- Autonomous iterative development and full computer use are authorized for the
+  AI-plays-DST project: inspect and edit the implementation, run checks, install
+  the owned mod, operate Steam/DST and ordinary setup dialogs, restart the local
+  bridge/client/server, create separate experiment worlds, and test normal
+  gameplay toward the operator's stated goals. Carry each working layer through
+  live verification without asking again for routine implementation or lifecycle
+  steps. Use the available computer-use tools for native UI interaction.
+- Ordinary progression uses native client actions and server validation. The
+  operator explicitly authorizes separate controlled combat worlds with scripted
+  equipment/mob setup and native checkpoint resets. Keep trial setup and evaluator
+  data separate from the client combat policy; do not feed hidden server state to
+  the actor or label controlled trials as ordinary survival acceptance.
 - The operator prefers **lag compensation OFF** for manual play. Do not change that setting automatically or present enabling it as the permanent fix. Manual Mac play also exhibited walking interspersed with position jumps; enabling prediction removed the visible symptom. Root cause is unproven.
-- Do not change expected product behavior without an explicit answer from the operator. Ordinary fixes that preserve the expected output are within the authorized task.
+- Carry one torch and keep two cut grass and two twigs for its replacement.
+  Keep the torch stowed during day and dusk to conserve fuel. Prefer crafting
+  a ready pickaxe first so that making the torch leaves it in inventory. Use
+  existing partial torches before crafting another. Urgent night light takes
+  priority. Toss a torch only for ready work that needs free hands and recover
+  it before leaving the worksite.
+- Pick up reachable loose twigs, cut grass, pigskin and big meat along the
+  route whenever there is room to carry or stack them. Keep collecting these
+  supplies after the current recipe is covered.
+- Implement behavior changes that advance the operator's explicitly requested
+  gameplay strategy. Ask only for materially new product decisions outside that
+  scope or actions that require user interaction/approval; ordinary fixes and
+  implementation choices do not require another confirmation.
+- Automatic startup, continuous survival management, and milestone progression
+  are authorized. Arm the opening objective before joining; preserve explicit
+  stop/manual takeover and disarm after game disconnects or world changes.
+  Temporary MCP transport loss must not abandon an active client-owned encounter;
+  reconcile its ownership before resuming higher-level work.
+- Ordinary overworld mobs are gameplay encounters, not blanket reasons to abort.
+  Detour or clear a blocking/attacking mob and resume the useful objective. Hunt
+  for needed resources, including big meat from tallbirds or beefalo; nearby
+  butterflies are useful opportunities. Do not attack unrelated mobs for its
+  own sake. Natural death/ghost outcomes during combat learning are accepted and
+  must be recorded honestly before any authorized retry or rollback.
+- Combat iteration uses axe and log suit, normal damage and durability, and
+  repeatable low-damage wins against spiders, tallbirds and single beefalo.
+  Spider/warrior groups and pairs of beefalo are included. If a second beefalo
+  joins, lead both away. When one visibly drops pursuit, turn back to bait
+  the remaining beefalo so it keeps chasing. Once its herdmate is outside
+  social aggro range, counter in the current recovery or after one bait.
+  At night, carry light during the pull and fight under stationary light.
+  Keep Lag Compensation OFF.
+- Agent-directed native rollback for progression is authorized after retaining
+  failure evidence and archiving the affected owned saves. Verify the selected
+  checkpoint and restored survivor; distinguish retries from uninterrupted runs.
 - Ping the operator when Steam login/Steam Guard, Klei agreements, OS installation permissions, or similar user interaction is required. Complete independent work while waiting.
 - One Steam account/client is the supported scope. This is not a headless-player or server-spawned-companion implementation.
+- Preserve unrelated personal and historical experiment saves. Bind trial/reset
+  and progression rollback operations to an explicitly owned world. Never erase
+  evidence of failed attempts or manufacture an uninterrupted success claim.
 - Private repository access is authorized. Keep the repository private and keep credentials, raw account logs, personal saves, and licensed game source out of commits and remote artifacts.
 
 ## Engineering rules

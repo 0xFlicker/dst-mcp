@@ -4,6 +4,974 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Ruins preparation and Mac combat trials, November 20–21, 2026
+
+Adapter 0.11.9 is committed at `54f88ae`. On November 21 the operator
+stopped the fresh solo-knight baseline after seeing stutter with Lag
+Compensation OFF. The harness recorded a client disconnect before the
+knight died. Exclude this round from timing and repeatability comparisons.
+The cause of the stutter is unknown. The arena server exited cleanly,
+archived the interrupted round, and hash-verified the restored snapshot 4.
+The bridge is stopped. Resume when the operator returns. The two shadow-pair
+layouts, trio, and revised clockwork encounters still await testing.
+
+The fresh-client solo-knight retry with lag compensation off also stuttered.
+The operator stopped for a Mac reboot. The round ended after four confirmed
+axe hits, with Wilson at 150 health and the knight alive. Exclude this
+interrupted round from combat comparisons. The server archived the attempt,
+restored and hash-verified snapshot 4, and exited cleanly. The bridge stopped.
+The shadow trials are pending a smooth post-reboot knight run.
+
+The post-reboot retry also visibly stuttered on a fresh 0.11.9 Mac client
+with Lag Compensation OFF. The operator aborted. The server recorded two
+axe hits, zero incoming damage and no kill before the disconnect at 18.30 s.
+Treat it as an interrupted performance observation. The server archived the
+attempt and verified the restored snapshot 4. The bridge was stopped.
+The proposed group-shadow change passed its isolated Lua fixture and is
+available at `.local/group-shadow-0120.patch`. It has not been applied or
+run live. Both shadow-pair layouts and the trio remain pending.
+
+The current adapter is **0.11.9**. The approach swing more than halved both solo
+shadow kill times with zero incoming damage. The next combat targets are
+overlapping shadow windups and bishop blasts during a mixed engagement.
+The arena is back at snapshot 4. The day-eight progression survivor is
+still on snapshot 15.
+
+All 469 checks passed on 0.11.9, including the installed-game Lua harness.
+The final arena server exited cleanly and verified the restored checkpoint.
+The Steam client and bridge are closed.
+
+The prior expedition and combat layer is committed at `8e04152`. During the
+first 0.11.1 group batch the operator saw severe stutter. The mixed clockwork
+pair lost its bishop at 51.9 seconds before the knight killed Wilson, the
+shadow pair killed Wilson, and the clockwork trio was interrupted. After
+restarting the game, the operator watched a smooth solo crawling-horror
+control. Use a fresh, focused client per encounter with Lag Compensation OFF.
+Report visible motion independently of the Lua scheduler. The host trial
+recorder now saves a full observation once per native update.
+
+On 0.11.2 the opening swing hit a crawling horror before its first windup.
+After the blink, Wilson landed another axe hit during the windup, dodged
+in the same local update, and countered after the miss. The server recorded
+12 axe hits, zero incoming hits and a kill at 17.87 seconds after spawn.
+For the same start, the smooth 0.11.1 control took 55.80 seconds to kill it
+and also cost zero health. Both numbers use the server's death timestamp.
+
+The 0.11.2 mixed shadow pair died in 53.4 seconds. Wilson landed 12 axe hits
+on the crawling horror and 15 on the terrorbeak. He took six hits for 54
+damage. Each incoming hit followed a target switch during a dodge. Against
+the bishop and knight he landed 34 axe hits on each and killed both. The
+bishop died at 35.0 seconds, the knight at 137.7 seconds. All four incoming
+hits were electrical shots. Three arrived while Wilson redirected a dodge
+for the knight. Timing comparisons use the same arena start and distinguish
+these mixed fights from the earlier solo control.
+
+Adapter 0.11.3 inadvertently omitted the shadow handoff correction during
+integration. Its mixed shadow pair took 32.6 seconds and cost Wilson 74
+health. Adapter 0.11.4 contains both the clockwork dodge changes and the
+shadow fix. On the same mixed pair it killed both shadows in 38.53 seconds,
+landed 27 axe hits for 19.06 resolved damage per second, and finished with
+150 health and full armor. Wilson delays reselecting a shadow while he is
+dodging an active strike. He can resume opening attacks after a late axe
+durability change when the game makes the hit attribution unambiguous.
+Against two crawlers and a terrorbeak on the same build, Wilson landed
+39 axe hits, killed all three in 84.8 seconds, and took one 4-damage hit.
+
+The 0.11.4 clockwork trio killed Wilson at 60.8 seconds. He landed 15 hits
+on the bishop for 408 damage. The server measured the rook passing within
+2.0 units of both the bishop and the knight, inside its forward damage cone.
+It registered zero collateral hits. Wilson requested 55 steps to put another
+clockwork between himself and the rook. In 29 of those steps the client
+predicted no crossing charge. Keep a route that happens to offer cover,
+but spend a clear attack opening on the bishop.
+
+On 0.11.5, a solo terrorbeak died at 20.30 seconds after 15 axe hits.
+Wilson took zero damage. The earlier solo trial on 0.11.0 took 43.27
+seconds and cost 10 health. The 0.11.5 clockwork trio still killed Wilson.
+He landed 22 hits on the bishop and took no hits from the rook. The final
+bishop blast took 60 health and the knight finished the fight. The trace
+shows Wilson crossing the eventual blast center during the targeting animation.
+
+On 0.11.6 the lone knight died in 45.73 seconds. Wilson landed 34 axe hits
+and finished with 150 health and full armor. He follows the knight after its
+strike registers and can chain two close-range hits when there is time to
+dodge again. This timing was tested against a lone knight.
+
+On 0.11.7, replaying one recorded bishop cast produced a path that would
+have cleared the blast. The live mixed encounters exposed a timing error.
+In the pair, the first visible windup frame appeared about 0.5–0.6 seconds
+before the server's damaging blast. The actor budgeted a full second.
+Wilson repeatedly changed his dodge destination, landed 28 hits on the
+bishop and died with both clockworks alive. The trio killed him after six
+axe hits on the bishop. All failures and checkpoint restores are recorded.
+
+On the second shadow-pair layout (16 units, 90°), 0.11.7 hit the terrorbeak
+at 2.53 seconds and switched to the crawler when the beak blinked. Both died
+in 43.80 seconds. Wilson took seven hits for 46 damage. In five of them
+the axe had landed 0.23–0.30 seconds before the shadow hit back, but the
+durability update arrived too late for Wilson to finish dodging.
+
+Adapter 0.11.8 budgets for that delay when multiple shadows are visible.
+An urgent dodge can begin with the debit pending, and the actor confirms it
+while moving. For bishops it restores the earlier sustained orbit and knight
+dodge priority, with a check for fixed blasts along the knight dodge path.
+
+Replaying the second shadow layout on 0.11.8, both opening hits again
+registered before Wilson took damage. The first hit on the crawler was at
+2.83 seconds, and the first on the terrorbeak at 3.63. Wilson killed both
+in 61.03 seconds, took two hits for 14 damage and finished at 136 health.
+The replay had zero return hits within 0.36 seconds of Wilson hitting the
+same shadow, down from five. Both remaining hits came during overlapping
+windups. This safer run also took 17.23 seconds longer.
+
+The 0.11.8 bishop-and-knight rematch lasted 64.33 seconds. Wilson landed
+28 axe hits on the bishop. Seven bishop blasts and three knight attacks
+killed him before either clockwork fell. The trio also killed him, at
+36.0 seconds. He landed seven bishop hits. The 0.11.2 pair win has yet to
+repeat. For the next clockwork iteration, isolate the delayed bishop windup
+against a solo caster before adding the knight and rook back.
+
+On 0.11.9 an ambiguous prior swing no longer suppresses future opening
+attempts. Wilson can swing normally and dodge the visible windup without
+crediting the uncertain axe use. On the second shadow-pair layout the first
+two axe hits landed at 2.70 and 3.37 seconds. Wilson requested eleven
+openings, seven after attribution became uncertain, and killed both in
+43.73 seconds. He took seven hits for 52 damage, finishing at 98 health.
+Four return hits followed damage to that same shadow by 0.27–0.37 seconds.
+The quick solo fights and the low-damage first-layout group wins have live
+evidence. Consistently low damage on the second layout remains open.
+For the next comparison, preserve the initial swing and nearest-target
+handoff. Check the second shadow's approach before committing to another
+opener, and compare both time to kill and damage on the same two layouts.
+
+Cooking is committed at `a53f5e1`. The surface progression survivor is saved
+in `.local/mac-lantern-kitchen-01` on day eight, snapshot 15, with 112 health.
+All arena trials use a separate owned world, an axe, a log suit, normal damage
+and Lag Compensation OFF. Three full-health clockworks require 102 ordinary
+axe hits if Wilson deals all damage. For that fixture only he also carries
+a second ordinary axe when the first one's 100 uses run out. The arena
+restores snapshot 4 between fights.
+
+On adapter 0.11.0, solo fights cost zero hits against the crawling horror, one
+against the terrorbeak, zero against the knight and one against the bishop.
+Wilson killed a lone rook while tanking eight hits. The mixed shadow pair
+died to Wilson but cost him 88 health. The mixed shadow trio and both mixed
+clockwork groups killed Wilson. Another clockwork crossed a charging rook's
+path, but the server recorded zero collateral damage in the trio. Record a
+charge crossing and positive damage separately. The surface and damaged rook
+both filter wild clockwork allies unless they are targeting each other.
+[Mac arena results](../validation.ruins-combat.mac.json)
+
+The cave objective is `dst_task_start {"goal":{"type":"scout","prefab":"lichen"}}`.
+Bring food and a lantern. The scout picks bulbs, refuels and looks for mud,
+chained pillars and the boundary between flowers and stalagmites. A current
+sighting of rooted lichen completes the task. The short forage-and-return
+outing remains available for collecting bulbs near stairs. Expedition
+acceptance on the original survivor is outstanding.
+
+## Lantern, night spiders and crock pot, November 20, 2026
+
+The saved progression world is `.local/mac-lantern-kitchen-01`. Master and
+Caves both saved snapshot 15 and exited cleanly. The surface save contains a
+living day-eight Wilson with 112 health and 86.05 hunger. Lag Compensation was OFF.
+
+Wilson resurfaced on day two with two light bulbs from near the marked cave
+stairs. By day three he had an alchemy engine, a lantern and an unlit torch
+parked at base. On day four a frog killed him after a movement command finished
+and local control released. The ghost save was archived. Both shards rolled
+back to snapshot 7, restoring day-four Wilson at 131 health.
+
+On the retry Wilson set down his lantern, killed a spider with four observed
+axe swings at night, and picked the lantern back up. His health held at 132.
+He retrieved the base torch to ignite four isolated trees and collected six
+charcoal by day six. He built a crock pot and filled it with one raw monster
+meat and three juicy berries through the game HUD. Eating the meatballs on day
+eight raised hunger from 25 to 88 and health from 109 to 112. The installer had
+returned macOS `EPERM` during that run.
+
+The named `dst_cook_meatballs` action subsequently cooked and harvested a
+meal on two independent copies of the day-eight dawn save. Both copies used
+the original ingredients from snapshot 13. In the first trial an immediate
+`dst_eat` request arrived while the client still held control. Retrying the
+eat request consumed the harvested meal. In the second trial the driver waited
+364 ms for control to return to idle, then ate the meal on its first request.
+For a live cooking check, confirm one meal entered inventory, wait for idle
+control, then verify `dst_eat` reduced the count and increased hunger.
+[Mac progression and cooking trial receipts](../validation.lantern-kitchen.mac.json)
+
+## First cave round trip, November 19, 2026
+
+Wilson mined a natural sinkhole with a pickaxe on day-one dusk. He collected
+two rocks and three flint. All five pickups increased inventory, and the site
+was clear before he went down. The cave stairs at (470.31, 309.50) appeared on
+his revealed map. The surface mouth was at (39.68, 147.50). The Mac client
+had Lag Compensation OFF. [Live run and pickup receipts](../validation.cave-round-trip.mac.json)
+
+Two issues surfaced during the run. Four loose drops landed behind the mouth's
+collision radius. After a save and resume Wilson rejoined about 132 units from
+the mouth. He retraced observed ground, then took short steps around the rim
+to reach the drops. The first descent landed successfully, but the bridge lost
+track of it when the connecting popup and destination simulation each started
+a fresh Lua instance. The bridge now follows that sequence once it sees the
+destination's loopback port. It verifies Wilson and the revealed endpoint
+before reporting arrival.
+
+On the corrected bridge, Wilson climbed back, then completed another descent
+and ascent through the same opening. He finished 1.5 units from the original
+mouth on day two at 150 health, carrying both rocks, all three flint and a
+stowed torch. Both shard maps retain the same paired endpoints after shutdown.
+The owned world is `.local/mac-caves-roundtrip-01`. Both shards saved snapshot
+7 and exited cleanly. The client and bridge are stopped. All 441 tests passed,
+including the installed-game Lua tests, with zero skips.
+
+## Generalized crafting trips, November 19, 2026
+
+Wilson prototyped the opulent pickaxe and luxury axe on the **same alchemy
+visit at dawn on day five**. In the last observation outside the engine's
+four-unit radius, he had seven gold, 23 twigs, 18 grass and one torch.
+Twelve consecutive client observations covered entry through both inventory
+gains. He saved at 131 health with three gold, 15 twigs, 18 grass and one
+torch. All 420 checks passed, including
+the native Lua suite, with zero skips. [Mac trial evidence](../validation.crafting-trips.mac.json)
+
+The day-eight trial uses the default autumn shopping list on a new random Mac
+world, with Lag Compensation OFF. Wilson made the science machine and backpack
+on day one. On day two he buffered an alchemy engine at the field station.
+While searching for an eligible placement he mined enough gold for both tools.
+Near the end of day two, local moves away from scorched ground repeatedly
+reversed a longer exploration route. The server saved and exited cleanly with
+Wilson at 109 health, carrying four gold and one twig. Both tools were still
+unlearned. The owned trial is under `.local/mac-crafting-trips-01`.
+
+After the routing fix the verified survivor resumed as dawn broke. The
+planner kept a reachable frontier as its destination across short steps.
+Wilson left the overlapping exclusions and placed the buffered engine near
+(46.5, −79.5) on day three, 58 seconds after the first restored observation.
+
+By day-three dusk Wilson had the materials and pack space for both tools,
+but he continued searching for pigskin. The day-four correction allows a
+funded multi-recipe visit along a known station route when gathering or
+hunting would otherwise send Wilson into unexplored ground. Visible
+sources, remembered productive targets, combat, food and light still take
+priority. The bridge regression verifies a return to the same pigskin task
+after both crafts. The real return crossed dusk, night and dawn.
+
+The same world was saved and resumed for both code changes. One later
+connection attempt started from an offline client. On another, the
+supervisor saw the world clock had advanced while the server was empty.
+The subsequent resume matched the final native inventory, health, position
+and equipment. The run used ordinary collection, zero grants and zero
+rollbacks. The client, bridge and owned server are stopped. Pigskin, the
+helmet, ham bat and living logs were still outstanding at the gold-tool stop.
+
+## Viewer map and early base sites, November 19, 2026
+
+Adapter 0.8.0 and the bridge changes were committed in `d1054d7`. All 403 tests
+passed, including both Lua integration tests, with zero skips.
+
+**Mac viewer trial.** A fresh, isolated day-one world under
+`.local/viewer-map-01` ran with Lag Compensation OFF. Wilson covered
+23.96 world units during a four-second map view, then reached his waypoint.
+On a second walk, disabling the feature closed the map at 3.4 seconds and
+the same native move succeeded. A third walk after cooldown showed the
+rendered full-screen map with Wilson centered, the spawn portal, terrain
+and tree icons. He covered 24.03 units during that four-second view. On
+day one the revealed patch occupies a small part of the screen at native
+zoom. Private trial receipts are in `acceptance.json` and `toggle.json`
+under the trial directory. The first setup attempt encountered a brief
+handover between crafting and travel. The retry waited for native ownership
+to clear. The trial server saved and exited 0. The bridge and client are
+stopped. The day-nine progression save was not opened.
+
+The audience view uses DST's built-in map widget on Wilson's gameplay HUD.
+It defaults off. Call `dst_viewer_map` with `{"enabled":true}` to enable
+it, or `false` for the value to disable it mid-play. It opens only on a
+long enough, progressing, peaceful day or dusk travel leg. After closing,
+it waits at least 90 seconds before another view. Threats, nightfall,
+stalls, manual input and interruptions take priority. The planner still
+reads its normal structured observations.
+
+**Base selection.** Field science can unlock early equipment. If the
+first alchemy site is unsuitable, Wilson can buffer the engine at science
+and carry it to surveyed ground. The planner uses observed spawn portals,
+moon boulders, scorched dirt around multiple boulders, Mosaic-like turf and
+cave entrances. Roads, wormholes and access to several resource areas
+help rank alternative sites. These are estimates from visible evidence.
+The exact meteor fields are hidden. Unit and Lua tests cover this policy.
+The subsequent ordinary crafting run above verified buffering at an
+unsuitable science site, relocating, and placing the engine. Automatic teardown covers
+only a temporary science machine that Wilson owns.
+
+The next crafting layer extends the alchemy engine's ingredient accounting
+to pending prototypes that share a station. Both golden tools together need
+four gold and eight spendable twigs. The trip also protects replacement
+torch materials. Light, armor and a missing work tool can justify an earlier
+craft. The bridge regression covers finding a second pair of nuggets in
+the field, returning to the engine and gaining both tools on that visit.
+
+## Mac two-beefalo arena, November 18, 2026
+
+The autumn shopping and batch-crafting layer is committed at `3c6f26c`.
+The herd trials use the separate prepared combat world, Wilson with an axe
+and log suit, and Lag Compensation OFF. The ordinary day-nine survivor
+remains saved. [Arena procedure](COMBAT_TRIALS.md) · [Mac attempt receipts](../validation.herd.mac.json)
+
+The first daylight pair died with Wilson at full health. The first night pull
+exposed a mistaken retreat while a tossed torch was landing. After fixing
+that, Wilson killed both but took four hits backing into the edge of the
+torchlight. Choosing a lit path before the windup produced a zero-hit dusk
+win. At a different approach bearing the second animal broke pursuit about
+a second before the first. Wilson kept retreating and both went home.
+The native chase timer makes that first opportunity to turn important.
+
+On `0.7.4` Wilson turned back at a 7.03-unit gap and baited a swing, but
+the animals rejoined before he landed a safe counterhit. The `0.7.5` client
+paces the front animal as its attack comes ready while the two are still
+chasing. If the rear animal disappears, Wilson checks its last visible
+position. A stationary former pursuer requires sustained movement evidence
+and extra separation before Wilson can strike. The independent evaluation
+still requires both kills and zero hits against a pursuing pair.
+
+All 397 checks passed on `0.7.5`, including the native Lua integration.
+On November 19 the 16-unit, 90-degree dusk retry passed on a fresh Mac client
+with Lag Compensation OFF. At night Wilson turned toward the lone pursuer
+when it was 5.67 units away and the two animals were still about one unit
+apart. The server measured 34.72 units between them when Wilson landed his
+first isolated hit. He killed both in 109 seconds and finished at 137 health.
+Both hits he took came while drawing the first animal away.
+
+From a 20-unit, 180-degree start the same client killed both animals but
+took nine hits. Version `0.7.6` moved the planned torch site farther from the
+herd. In its retry Wilson backed onto a narrow coastal overhang with water
+ahead and the pursuer blocking the inland route. He died before either kill.
+Version `0.7.7` checks for room to dodge around a destination and can take a
+short inland route around the pursuer’s shoulder. Torch equipment retries
+also allow an immediate dodge inside verified light. On the same coastal
+approach Wilson killed both, took one hit, and landed his first isolated
+hit at night with 45.19 units between the animals.
+
+The following 90-degree round ended after the first kill at full health.
+Wilson had picked up his tossed torch, but the inventory was still busy
+when the client tried to equip it. In `0.7.8` the same pickup command waits
+for that transfer and verifies the fueled torch in Wilson’s hand before
+allowing him to travel. Wilson subsequently killed both with one hit
+received, but the round failed the one-bait requirement. The pursuer’s
+first swing ended during the torch toss. Wilson had his axe back in reach
+with about 2.7 seconds left to attack and waited for a second windup.
+
+**Verified on `0.7.9`.** Once Wilson has stationary light and his axe,
+he uses the remaining time after a strike he saw during the toss. Both
+the 90-degree and 180-degree dusk trials passed consecutively. Both animals
+were pursuing at dusk. Wilson turned toward the lone pursuer at night
+when it was 6.01 and 3.65 units away, respectively. He landed the first
+isolated hit with 40.73 and 42.95 units between the animals. Each round
+ended with two kills credited to Wilson, one hit received, 144 health and
+zero healing. The same build then passed two daylight trials, at 0 and
+90 degrees. In both he used an already open recovery window and finished
+at 150 health. The server credited all eight kills across the four rounds
+and recorded zero hits against a pursuing pair. The baseline was restored
+and hash-verified after both batches. The Mac client, trial server and
+bridge are stopped. [All 16 attempts, including the shoreline death](../validation.herd.mac.json)
+
+## Mac autumn shopping-list run, November 18, 2026
+
+The previous passing survival layer is committed at `d9bf36c`. [Day-eight plan and MCP orders](DAY8-SURVIVAL-PLAN.md) · [Fresh-world evidence](../validation.cave-prep.mac.json)
+
+The fresh random world uses its own storage at `.local/mac-cave-prep-01`. Wilson built science, a backpack, shovel and log suit on day one. He made the hammer before alchemy, gathered the raw engine kit, and completed all 11 crafts at the original science machine in 14.46 seconds on day-two dusk. He then obtained two pigskins from an authorized house and returned for the football helmet before night. During the meat hunt on day-three dusk he chopped `livingtree_halloween`, dug the stump and picked up all three living logs. The first regular meat came from beside a dead otter.
+
+On day five the planner was returning several hundred units for small preventive food pickups while already carrying food. The server saved cleanly. The same Wilson resumed with matched inventory, equipment and position on a bridge that limits preventive returns to 32 units and remembers mushroom picking phases. An isolated beefalo kill supplied four more meat. During the first approach another beefalo joined, and the native controller disengaged. On re-engagement with the original it recorded 29 swings, six dodges, one hit taken and a confirmed kill. Wilson returned to the original alchemy engine and held the helmet and ham bat together on day-six dusk. The previous world first held both on day-seven night after rollback. This fresh world used ordinary play and native save/rejoins, without rollback or item grants.
+
+The golden pickaxe was prototyped on day-seven dusk. Station routing had retained the engine and its approaches. A replay traced a costly detour to two remembered frogs. Their sightings expired and refreshed as Wilson moved, repeatedly reversing his choice of flank. The two golden-tool goals also triggered separate returns to alchemy. Batching those prototypes would require four nuggets and eight twigs across the pair. A future dedicated combat trial can check lighting during a prolonged herd retreat. [Run evidence](../validation.cave-prep.mac.json)
+
+Early on day eight Wilson had 150 health and 46.9 hunger points of carried food. A failed search for an optional food reserve masked a blocked gold search and ended play. The server saved Wilson again. After replaying the failure, the planner preserved the underlying craft or safe maintenance objective, retained opportunistic eating, and compared remembered gold sources with nitre conversion. The second same-survivor rejoin verified gear, vitals and position. Wilson subsequently explored new ground and collected two more meat, but never obtained the remaining two gold nuggets for the luxury axe by day-nine dawn.
+
+**Current save.** New world `5EB1D927BF4BD595`, surface, day 9 daylight, 150 health, 40 hunger, 97 sanity. Helmet and backpack equipped. Inventory includes a ham bat, golden pickaxe, three living logs, five regular meat and one stowed torch. Golden axe outstanding. All three server legs saved and exited 0. The Mac client and bridge were closed. Native adapter `0.7.0`, final bridge `41a3a261`, 390 tests passed with zero skips. Renewable and destructive mushroom orders were exercised in the Lua/planner tests. This world did not issue a mushroom collection order. Keep `.local/mac-hambat-day8-01` as the separate earlier survivor.
+
+For the next speed attempt, acquire the four nuggets for both gold tools before leaving a productive source for alchemy. Record the current side of a frog detour through temporary loss of sight. The day-eight replay also found that an individual local search could end even while the broader map retained walked routes into rocky terrain. The fresh-world trial measured a faster combat kit and an incomplete five-item inventory objective. [Run timeline and final inventory](../validation.cave-prep.mac.json)
+
+## Mapping and survival handoff (November 17, 2026)
+
+### Saved Mac run
+
+The original mapping world `.local/mac-map-run-01` is saved at **day 9 daylight, 147 health, 37 hunger and 89 sanity**. Wilson ended near `(475.91, -45.38)` with a backpack equipped, a log suit, shovel, axes, pickaxes, five torches, 12 logs and six rocks. A torch was still equipped on the final dawn frame. The server confirmed the save and exited with code 0. These were same-survivor continuations across disclosed save/restarts, without rollback or grants. [Mapping evidence](../validation.mapping.mac.json)
+
+- **0.6.3** verified Wilson's three-nitre conversion to gold, science machine placement near `(387.70, 189.22)`, backpack, shovel and log suit.
+- **0.6.4** reached day eight at 150 health, 38 hunger and 112 sanity. All 3,749 in-game observations reported 150 health. Wilson stayed at least 33.6 units from the remembered pig guard site and increased his distance from a passive frog from 6.6 to 34.8 units. The known route back to the science machine crossed the guarded area. Active frog and guard escape remain outstanding. This build passed all 306 offline checks.
+- **0.6.5** resumed the same Wilson on a fresh Mac client with Lag Compensation OFF. The station decision was **scout toward the old science machine**. Wilson had the spear ingredients but lacked gold or an available local source for a replacement machine. His first 12-unit scouting leg succeeded. He came within 157.5 units of the old machine before the day-nine cutoff. He never reached prototyping range or built another machine. The spear, alchemy engine, hammer, pigskin, helmet, big meat and hambat remain pending in this save. This build passed all 331 offline checks.
+
+### Missed opportunities in the 0.6.5 probe
+
+The native trace contains 45 movement cancellations for an obstructing creature. The operator saw a werepig. The client reported a hostile `pigman` with no target on Wilson during repeated approaches, without a form field to identify it. Several species were in the area, so those 45 cancellations cannot all be attributed to that pig. Wilson kept gathering and feeding himself, but the pending spear task repeatedly sent him scouting.
+
+During a nighttime `move_to` at `03:31:06.676 UTC` on November 18, the native picker reported reachable loose meat **0.852 units** from Wilson. The full trace showed two loose-meat target IDs, zero harvest requests for them and zero meat carried. The close pass fell between the five-second operator samples. A visible pickup action alone gave Wilson no inventory gain. The station runner stopped at day-nine dawn as designed. Raw observations and receipts for attempt `fb067ea7-f8cf-46ee-90f7-8497d5c25997` are in the ignored run storage.
+
+### Station routing and early science
+
+For a missing prototype, the planner compares access to a suitable station with the cost of preparing a field science machine. A nearby accessible station gets first use. Longer routes use walked segments and corridors the client checked on revealed land. A disconnected route can lead Wilson to scout toward the station. Water, guarded areas, food, light and active encounters constrain travel. Trace events named `station_decision` record the choice and estimated costs.
+
+A field machine can be marked temporary during automatic play or explicitly at placement. Before leaving, Wilson can prototype ready items, hammer that machine, collect the observed drops and pre-craft a replacement when he has enough materials. Only the native client that verified a temporary placement may dismantle it. A buffered station can travel with Wilson until placement. The day-eight offline replay chose scouting on the recorded inventory and a local field machine after adding one hypothetical gold. The fresh-world run below subsequently verified a temporary science machine placement and actual returns for prototyping. Dismantling it, collecting the salvage and placing a buffered replacement still need live receipts.
+
+### Fresh challenge on 0.6.6 through day six
+
+**The original fresh-world challenge ended in death on day six.** Wilson placed an alchemy engine, returned to a pig house using its day-four sighting, and hammered it. Two pigskin dropped. He died with zero pigskin acquired, before crafting the helmet or hambat. All four gameplay legs used the same surface world and Wilson with Lag Compensation OFF, no rollback and no grants. This world is separate from the day-nine mapping probe. [Per-leg identities, receipts and checkpoints](../validation.mapping.mac.json)
+
+1. **Day 1 opening.** Wilson gathered flint, grass, twigs and food and made his first torch. With five twigs, one flint and twiggy trees in view, the planner still sought loose twigs to make an axe. It repeatedly walked to a point 0.02 units away for the last 30 seconds of sampled play. The deliberate save at dusk preserved 150 health, 99 hunger and 192 sanity. The bridge correction lets Wilson use available twigs for an axe, chop a twiggy tree and advance past a reached return waypoint. A later disconnected-client preflight stopped before joining or arming play and saved the idle server cleanly.
+2. **Day 1 resume through day 5.** The revised bridge passed 345 offline checks before the gameplay run. Wilson crafted an axe on resume. Native receipts confirmed a temporary science machine at `(51, 131)`, backpack, shovel and log suit on day 2. On day 3 he returned to the machine to prototype a spear and placed an alchemy engine at `(55, 132)`. On day 4 he crafted a hammer. All health-bearing native observations in this leg reported 150. The owned server saved and exited with code 0 after each gameplay leg.
+3. **Pigskin route.** At day-four dusk Wilson observed an ordinary pig house at `(117.94, 18.36)`. Its native action was HAMMER. All 34 sightings reported an unrevealed direct approach, with the house at least 26.56 units away. A nearby pigman had the hostile tag but never targeted Wilson in those sightings and had no werepig marker. No pigguard or hammer strike on the house was recorded. The map retained the house while the planner continued searching fog for pigskin. Later that dusk it recorded a tallbird nest at `(225.74, -245.17)` with a non-targeting tallbird nearby. No big meat was acquired.
+
+4. **Day 5 return to the house.** Wilson resumed at 150 health, 45 hunger and 171 sanity, with his hammer, log suit and two stowed torches. From an estimated 865-unit route he interrupted travel for food and torch supplies, then reacquired the house at day-five dusk. At 18.31 units its fresh HAMMER target reported a clear approach. A resident pig had the hostile tag, no werepig marker, and neither targeted nor attacked Wilson. The planner left the house and resumed exploring. The leg saved on day six at 150 health, 41 hunger and 151 sanity.
+5. **Day 6 house and death.** After the idle-resident correction Wilson returned from that checkpoint with 150 health. At 05:02:29.897 UTC on November 18 the native HAMMER receipt confirmed the house was depleted. It listed two pigskin, two cut stone and two boards on the ground. Wilson still wore his backpack when the client observed a pigman targeting him one unit away. Health fell through 110, 70 and 30 to zero within seven seconds of the first observed hit. Automatic play recorded the ghost and stopped. The server saved and exited with code 0. Wilson acquired zero pigskin.
+
+The terminal save was archived under the challenge's ignored `rollback-evidence/terminal-8d2a6590` directory before rollback. Snapshot 15 is the day-six daylight checkpoint loaded at 150 health before the fatal leg. Record any run from that checkpoint as a separate rollback retry, with its own health, harvest and crafting receipts.
+
+The prepared 0.6.7 retry equips an available helmet or log suit before hammering a pig house. Equipping the suit can put the backpack on the ground. Wilson records the bag's identity and location, keeps the suit on for the encounter, and recovers the bag through a native pickup. The native combat controller can switch from a hammer to a carried spear and verifies the equipped hand slot before swinging. The retry runner `.local/run-station-challenge.mjs fresh restore-day-six` requires the recorded ghost, selects native snapshot 15, archives the affected save, and verifies living Wilson at 150 health with the hammer and Lag Compensation OFF before arming play. The first preflight reloaded the day-six ghost save (snapshot 17) and the runner refused to arm. The launcher now selects the requested entry from the native snapshot list, accounts for DST's recently saved rollback behavior, and confirms the loaded snapshot ID, living client/server state, and loadout before arming. The corrected launcher passed 360 checks with zero skips.
+
+**Day-six rollback retry (0.6.7).** The corrected launcher restored snapshot 15. The native server and client confirmed Wilson alive and the runner checked 150 health, the hammer and Lag Compensation OFF. Wilson switched from a pickaxe to the spear during a tallbird encounter, killed the bird without losing health, and picked up two raw meat in separate confirmed harvests. The rollback cleared both research station hints while retaining the walked terrain. The planner passed a rediscovered pig house to search for science supplies, placed another science machine and began gathering materials for another alchemy engine. The retry was saved in daylight at 150 health, 41 hunger, 151 sanity and two meat, before any house work. For the continuation the bridge recovered just the two research station coordinates from the same-world, same-shard public map captured at 04:57:52 UTC, before snapshot 15. Reopening the map confirmed the original science machine and alchemy engine plus the newly placed science machine. The navigation store now retains bounded, timestamped sightings and close-inspection removals for permanent landmarks across rewinds. Native action IDs and defeated mobs do not travel with the imported sightings.
+
+**Armored retry outcome.** On the same saved retry Wilson resumed with both meat, recognized the alchemy milestone, routed to the pig house and started hammering while wearing a full log suit. A resident reported as `pigman` attacked before the house was destroyed. Native defense switched from hammer to a verified spear and observed ten swings. The spear went from 81% to 74% durability. There were twelve observed pig attacks, twelve dodge requests and twelve hits. Each of the first ten cost 8 health, taking Wilson from 150 to 70 and breaking his suit. The next two took him to 30 and then zero. The runner recorded a ghost at day-six dusk and the native server saved/exited 0. The retry acquired zero pigskin, did not recover the parked backpack, and crafted neither football helmet nor hambat. Its terminal archive is `rollback-evidence/terminal-ab2caf05`. The stored ghost's later classified health reading of 50 does not describe a living Wilson.
+
+The first visible attack cue in all twelve strikes was animation frame 4. The pig used the generic combat profile. Wilson requested movement on the same simulation tick from 1.13–2.86 units away. For the eleven nonfatal hits the first health loss followed the cue by 0.37–0.43 seconds (median 0.40). At ten of those health updates he remained within 1.90 units of the pig. These observations cannot establish the exact server hit-check instant or the pig's form. That failure motivated the occupied-house trial below. Preserve the passing spider, tallbird and single-beefalo timing. The final build passed all 362 checks, including both installed-game Lua harnesses, with zero skips. Both terminal saves are archived. The dedicated server, client and bridge were stopped.
+
+The prepared day-five bridge passed 353 checks, including both installed-game Lua harnesses. On 133 recorded night frames it pursued the missing spare-torch materials before approaching an unlit worksite. The subsequent live return confirmed that Wilson could reacquire a house first seen across unrevealed ground.
+
+This native version recognizes transformed pigmen via the replicated `werepig` tag. The bridge briefly remembers mobile hazards at the edge of sight and can interrupt travel for reachable loose meat. The first bridge build passed 339 offline checks. Loose-meat pickup and transformed-pig avoidance still need corresponding field receipts.
+
+## Hallowed Nights pig house (November 18, 2026)
+
+The native Hallowed Nights house can release a Frankenswine (Frankenpig). The client identifies the resident by its `pigman` prefab and replicated `monster` tag. An ordinary transformed pig uses a different tag. The previous day-six fight predated this form observation. The trial uses an actual occupied pig house, its native event form, ordinary hammer/spear/log suit, normal damage and normal drops. Four real hammer hits release the resident. The house drops two pigskin, two boards and two cut stone. The event resident drops one pigskin, two monster meat and seasonal loot. The two raw meat for the survival hambat came from a tallbird.
+
+Wilson uses the visible attack windup to lock the pig's heading. After up to two spear swings he stays close and moves along one shoulder, continuing across that same side when the lunge starts. Reversing sides late accounted for all four mid-fight hits in the preceding four-round series. A pig that commits as the house falls can still hit him before he gets behind it. Finishing a suspended house command now checks for new structural debris at the depleted site after defense.
+
+**Mac acceptance.** On frozen 0.6.11 with Lag Compensation OFF, five consecutive occupied-house trials ended in five kills with **1, 1, 0, 1 and 0 hits**. All three hits came on release. Wilson avoided all 45 subsequent attacks, and was behind the captured heading on 49 of 50 strike-clear samples. Different starting bearings and distances were used. Client and server confirmed every kill, without healing. The arena server exited 0 and restored all 17 prepared baseline files. The frozen build passed all 366 checks. The baseline before these edits was committed locally as `a29673c`. [All trial attempts](../validation.combat.mac.json)
+
+### Day-six rollback after the five wins
+
+The challenge rolled back to native snapshot 17, the living post-tallbird save. The client and native server verified Wilson at 150 health with hammer, suit and two raw meat. The bridge recovered the pig house and two research stations from his authenticated day-five map observations. On day six he demolished the pig house, recovered the same backpack and received two separate pigskin inventory gains. The released Frankenswine targeted him after he had put the backpack on. He switched to his spear and killed it without taking damage. The client recorded 20 swings and ten incoming attacks. He retained both raw meat and both pigskin.
+
+The night planner encountered a circular dependency while seeking twigs to light a fight with a spider obstructing its route to those same twigs. Wilson was saved alive at 150 health with four grass. A same-survivor continuation with the repaired planner crafted rope and chopped a twiggy tree on day seven. While approaching the engine, Wilson passed reachable spare twigs and pigskin. In 226 seconds the native trace covered about 1,095 units, with sixteen loose twig targets within eight units, the closest 0.24 units away. At dusk he used both twigs to craft a fourth physical torch. The engine's witnessed coordinates remained in memory, but regular terrain eviction had removed the last part of the previously walked route. The deliberate day-seven dusk save preserves two meat, two pigskin, one rope, 150 health and 36 hunger.
+
+**Goal reached.** The next bridge retained certified terrain near research stations. Thirty surveyed locations from Wilson’s day-five public map restored a complete 81.66-unit route from his day-seven save. The current policy also gathers spare twigs, cut grass, pigskin and raw meat on nearby reachable paths, subject to inventory space and urgent safety needs. One torch plus replacement materials supersedes the two-torch policy. Existing fueled torches are used before crafting a replacement. The final leg began with four inherited torches, crafted zero, and saved with three in inventory.
+
+Wilson collected cut grass on the return, reached the engine and crafted the football helmet at **12:43:38.834 UTC on day-seven dusk**. He then collected loose twigs twice, returned to the engine, tossed a torch for the craft and made the hambat at **12:44:28.691 UTC that night**. The client confirmed pickup of the work torch about a second later. At day-eight daylight Wilson had the helmet equipped and the hambat in inventory, with **150 health, 45 hunger and 132 sanity**, at approximately `(56,132)`. The native server saved and exited 0. Client and bridge were closed afterwards. The final adapter is 0.6.12 and all 371 checks passed with zero skips. Resume the current living day-eight save for further progression. The earlier uninterrupted challenge and first rollback attempt remain recorded as day-six deaths. [Survival evidence](../validation.mapping.mac.json)
+
+## Combat trial layer in progress (November 15–16, 2026)
+
+### Resumed iteration
+
+**Previous accepted state: adapter 0.5.11, all runtime stopped.** The previous passing
+layer was committed as e378d33 before the spider changes. The spider layer is
+now committed as c63dbcc; no changes were pushed.
+On one frozen build, ordinary spider groups passed three zero-hit trials and
+mixed spider/warrior groups passed three trials with one hit each. All kills
+were independently confirmed by the client and server. Warrior windows of
+eight and six registered axe uses were measured in the final mixed traces.
+The operator explicitly approved the pressure despite the nominal hits; do
+not make the controller more cautious solely from those outcomes.
+
+All 256 tests pass, including both installed-game Lua harnesses, with zero
+skips. The final CLI and dedicated server exited 0. Terminal saves were archived,
+all 17 prepared-baseline hashes were verified after restoration, DST was
+confirmed closed, and the bridge exited 0 with port 8766 no longer listening.
+Historical worlds remain untouched. Tallbird/beefalo policy retains the verified
+0.5.9 path; new live testing was scoped to spiders. Evidence includes all 56
+attempts and the earlier setup incident, including unsuccessful iterations.
+
+Adapter 0.5.11 restores ordinary-spider initiative after the operator spotted
+a regression in 0.5.10. The initial approach now sends a native buffered attack
+from up to four units, retains a credible pending first strike through the
+primary spider's early windup, and prevents ongoing dodges from re-entering
+before the old strike clears. Three ordinary-group trials were zero-hit wins
+in 11.17/11.23/14.80 seconds. In every trace the first spider died before any
+enemy attack committed; one preserved its next pending strike through a primary
+windup, then dodged a different attacker after an owned impact receipt. Target
+handoffs took 0.17–0.20 seconds. Final mixed-group wins took 19.50/21.90/23.47
+seconds. In the third mixed trace an unsettled receipt disabled receipt-based
+queueing/cancellation; pressure continued with seven/eight observed swings,
+which must not be reported as individually registered hits. A matched
+animation-speed gain is unverified; useful cancellation of a pending follow-up
+before a safe dodge, without a late queued hit, was observed.
+
+The passing 0.5.9 layer is committed as **e378d33**. The operator confirmed the
+tallbird behavior looked perfect and reported that mixed-group hits were
+unexpected warrior lunges and acceptable. The next spider-only layer addresses
+slow target handoffs and four-hit pauses: stale pending swing cleanup can
+clear the new opponent's opening state, and a conservative forecast cuts off
+warrior attacks despite a six-hit cap. Preserve the verified tallbird/beefalo
+path. Use native sustained attacks and useful movement after registered impact,
+then measure actual registered uses and handoff latency in fresh focused trials.
+
+Adapter 0.5.10 adds target-bound swing cleanup, explicit native queued attack
+requests for axe-equipped spiders, and sustained warrior pressure until an
+observed incoming strike. Owned axe durability receipts authorize useful
+post-impact movement; ambiguous updates are traced and disable receipt-based
+cancellation for that encounter while ordinary pressure continues. The first
+mixed probe passed in 21.80 seconds with zero received hits, full health and
+intact armor. It recorded warrior windows of **eight and six registered axe
+uses**, and spider death to next attack took **0.200 seconds** (the 0.5.9 trace
+had a 3.9-second stale-state delay). A pending follow-up was released before a
+safe dodge, with no late durability consumption before proper re-engagement.
+This verifies useful queue cancellation, not a measured animation-speed gain.
+All 256 tests pass, including both installed-game Lua harnesses. Later repeat
+trials exposed the initiative issue corrected in 0.5.11, as recorded above;
+tallbird and beefalo policies retain the verified path.
+
+**Final state: adapter 0.5.9, trials stopped cleanly.** On one frozen build,
+five neutral tallbirds passed with hits 0/0/1/0/1, plus an already-engaged
+tallbird with zero hits. The mixed two-spider/one-warrior series passed three
+consecutive fights with hits 0/1/1. Single beefalo passed five consecutive
+fights with hits 0/1/0/0/0. All required client-observed deaths were independently
+attributed to Wilson by the server, with no healing or broken armor. Tallbirds
+used repeated two-hit cycles; analyzed warrior windows used four hits and
+beefalo windows five, below their six-hit caps when timing required.
+
+All 256 tests pass with zero skips, including both installed-game Lua harnesses.
+Trial saves and failures are retained; the final server exited 0, terminal saves
+were archived, and all 17 prepared-baseline file hashes were verified after
+restoration. DST and the bridge are closed. Historical worlds were untouched.
+The previous layer is committed as e5d8f59; this session's fixes and evidence
+remain local and uncommitted. No changes were pushed.
+
+Remaining limits: bounded turns and mainly radial escapes support these kills,
+but a stable orbit around the nest is not proven and outward drift remains.
+Long warrior leap avoidance was not established by the analyzed melee traces.
+These controlled trials do not establish resumed survival or new crafting
+milestones. Do not repeat routine single-spider trials absent a major refactor.
+
+The previous uncommitted combat layer was committed as **e5d8f59** at the
+operator's request before resuming. Adapter 0.5.6 added the attack-arrival fix,
+one-hit large-mob opener followed by a dodge, persistent tallbird bait arcs,
+and warrior combo windows. Its full suite passed 256 tests, zero skips.
+A fresh-client beefalo trial killed the mob in 35.50 seconds with zero hits,
+150 health and intact log suit. The first attack dispatched at 2.617 units;
+the opener and subsequent five-hit recovery cycles were observed.
+
+The 0.5.6 tallbird trial died after 36.80 seconds and ten hits, with no kill.
+The operator explicitly reported smooth gameplay: this failure must not be
+attributed to Cmd-Tab stutter. Actual circling kept the fight near the nest,
+but excessive sideways movement let the bird commit from roughly 1.3–1.6
+units. All sixteen observed swings were single-hit cycles; the timing cutoff
+never permitted the requested second swing. Separate client position samples
+showed Wilson stopping near weapon range, then the bird walking into his
+stationary swing; do not misdiagnose this as native ATTACK overshooting.
+Both trials retained failure/success evidence, exited the server cleanly,
+and restored the immutable trial baseline with hash verification.
+
+The operator requested mainly outward retreat with **50% or less rotation**.
+The next correction limits bait/dodge angles, retreats directly when close,
+and explicitly calibrates a second tallbird swing. After the failed trial the
+operator clicked away from the next client launch and stopped DST; no warrior
+trial had started. Relaunch after the next native revision is frozen, keep the
+client focused, and retain Lag Compensation OFF.
+
+Adapter 0.5.7 limited ordinary retreat angles to 45 degrees, prioritizing
+direct outward movement when close, and enabled a shorter in-range follow-up
+allowance. Its fresh-client tallbird trial killed the bird in 57.83 seconds
+with **actual repeated two-hit cycles**, but four hits (110 final health) still
+failed acceptance. The trace showed damage after taunt openers whose initial
+retreat ended before the next enemy commitment; renewed bait movement then
+let pursuit close the gap. The next narrow correction retains opener retreat
+until that actual response, preserving the now-tested two-hit behavior.
+
+Adapter 0.5.8 retained that retreat correctly but still killed the bird with
+five received hits. The operator identified the remaining semantic bug:
+ground scratching shares the hostility animation, so treating every scratch
+as a fresh opening interrupted ordinary combat and caused unsafe re-entry.
+Adapter **0.5.9** permits that cue only during the initial opener, preserving
+the regular two-hit cycle afterward. Its first fresh-client trial passed:
+**zero-hit tallbird kill in 35.17 seconds**, full health and intact log suit,
+with at least fourteen observed double-swing cycles. All 256 tests pass,
+including both installed-game Lua harnesses. Subsequent acceptance is recorded
+in the final-state summary above.
+Normal dodges are mainly radial; outward nest drift remains a measured
+limitation, so do not claim sustained circling is fully solved.
+
+The operator now explicitly authorizes controlled trial worlds with server-side
+equipment/mob setup and native checkpoint reset, plus agent-directed progression
+rollback after preserving failure evidence. These permissions supersede the
+earlier natural-encounter-only restrictions below. Trial actor decisions still
+use client-visible state and normal native actions; setup/evaluator data must
+not become a combat oracle. Ordinary worlds retain normal save-on-shutdown.
+
+The revised initial matrix is single spiders, spider/warrior groups, tallbirds
+including the natural hostility opener, and **single beefalo only**. Beefalo
+herd combat is deferred. Feeding one beefalo grass or a twig and leading it
+away is a separate future isolation capability. Use axe plus log suit, normal
+damage/wear, and Lag Compensation OFF. Target five consecutive solo wins with
+at most one received hit, and three consecutive spider-group wins with at most
+two received hits, across varied starting geometry. Preserve failures and do
+not equate controller/unit tests or controlled trials with survival acceptance.
+
+Client-owned combat must retain control through ordinary native action failures,
+including during gathering/travel defense. Active opponents must not be added
+to generic failed-resource target exclusions. Temporary MCP loss must not abandon
+an encounter; explicit stop, manual takeover and actual game/world changes still
+disarm it. Implementation and live calibration are underway.
+
+The first controlled live series on adapter **0.5.1** passed five consecutive
+single-spider trials with zero received hits, 150 final health, intact log suit,
+and four axe uses each. Distances were 12, 16, 20, 14 and 18 units with varied
+bearings; elapsed times were approximately 6.2–9.0 seconds. Both the client and
+independent server evaluator recorded the deaths. This is single-spider proof;
+tallbirds, beefalo and spider groups still need live calibration/acceptance.
+Raw evidence is in ignored `.local/combat-trials/mac-combat-01/`.
+
+The first controlled tallbird trial on that build ended in death after 36.1
+seconds and ten received hits, with zero creature kills. The client retained
+encounter ownership throughout. The trace showed overly close approach/bait
+distances and a second swing overlapping the bird's next windup; native timing
+calibration is continuing. The failed attempt was recorded before the baseline
+was restored. Do not describe this as tallbird acceptance.
+
+Adapter **0.5.2** fixed the attack-window timing but over-retreated: its tallbird
+attempt timed out at 180.1 seconds with zero hits received and only twelve axe
+uses. Adapter **0.5.3** bounded the retreat and killed two tallbirds in 99.2 and
+89.8 seconds. The first was a zero-hit win; the second received two hits and
+failed the one-hit acceptance limit. Both deaths were observed by the client
+and attributed to Wilson by the independent evaluator. Tiny bait waypoints let
+the pursuing bird close too far before commitment in the failed repeat.
+
+The same build killed a single beefalo in 55.9 seconds but received six hits
+(110 final health, 48% log-suit durability). Its sixth swing repeatedly overlapped
+the next attack. The first two-spider/one-warrior trial ended in death after
+51.0 seconds and 24 received hits, with no creature kills. An obsolete dodge
+endpoint left Wilson stationary during later attackers' commitments; radial
+retreat also failed to handle the warrior's leap. These failures are retained
+in [combat evidence](../validation.combat.mac.json). Further native corrections
+and repeatable acceptance remain underway; none of these scenarios is accepted
+yet. Each trial restored the separate prepared baseline after evidence capture.
+
+Adapter **0.5.4** preserves spacing while baiting,
+anchors beefalo attack windows to observed commitment, refreshes evasion on a
+different attacker's commitment, uses the warrior's visible leap direction,
+and consumes damage recovery before choosing a new attack window. The full
+preflight suite passed **248 tests with zero failures or skips**, including
+both installed-game Lua harnesses. Repeatable live acceptance remains separate.
+
+Its five single-spider trials again passed with zero hits and intact armor.
+The later tallbird and beefalo attempts were cancelled by manual mouse input;
+the operator confirmed the clicks may have been theirs. The tallbird received
+two hits before cancellation, while the beefalo had not yet fought. A following
+three-spider attempt was stopped with the batch. Its server evaluator was
+unavailable, so default zero values in the original raw interruption result
+must not be treated as a score. The native trace showed one swing and 97 dodges,
+exposing an attack-window stalemate. All attempts and terminal saves are retained.
+The harness now stops the entire batch on manual takeover,
+even with continue-after-failure, and records missing evaluation as unknown.
+
+The operator now requests skipping routine single-spider repeats except after
+major combat refactors. Restart the client between scenario batches: early
+matches looked smooth, with stutter beginning during tallbird combat after
+tabbing away. This does not establish the cause of the Mac performance issue.
+Adapter **0.5.5** implements a one-swing buffered opening during visible tallbird
+hostility warmup, including re-engagement. Buffered approach retains terrain
+and light checks; ordinary punish allows 1.0 seconds for the observed native
+swing/movement delay. Safe dodge candidates favor the witnessed nest or initial
+engagement area and require at least 3.8 units of endpoint clearance. Spider
+groups select the nearest approaching ordinary spider, sustain stunlock, and
+evade another participant's actual nearby strike instead of letting stale
+cooldown estimates suppress every attack.
+
+Committed tallbird dodges also project separation at the visible strike time,
+using normal 6-unit/second travel and a 0.15-second input allowance, before
+applying the nest preference. Endpoint clearance alone allowed a sideways
+route that reached safety too late. If no candidate meets the projection, the
+existing fallback is explicitly traced with its predicted strike separation.
+
+The source is frozen after **256 passing tests, zero failures and zero skips**,
+including both installed-game Lua harnesses. After the operator unlocked the
+Mac, **0.5.5 passed three consecutive three-spider trials** at varied bearings
+and distances: 21.30, 13.03 and 15.33 seconds, all with zero hits, three
+client-observed/server-attributed kills, 150 health and intact log suit. The
+nearest-spider stunlock and secondary-strike preemption appeared in the trace.
+The batch exited 0 and its archived terminal saves and restored baseline were
+hash-verified.
+Routine single-spider repeats are no longer required. Raw logs are large;
+stream client.jsonl rather than loading it into one JavaScript string.
+
+The remaining 0.5.5 probes found concrete next changes. A tallbird died after
+103.53 seconds, but two received hits failed the one-hit limit. Five taunt
+openings landed; the initial farther opening was preempted when the bird
+committed before Wilson swung. Bait movement still retreats radially, pulling
+the fight about 50 units from the nest despite the new dodge preference.
+A single-beefalo probe never attacked: native movement stopped at 2.60565 units,
+outside the 2.5-unit attack range but inside the 0.15-unit arrival tolerance.
+The controller repeatedly stopped instead of issuing ATTACK. The agent stopped
+that diagnostic after 115.53 seconds; full health/equipment and zero hits/kills
+were scored and retained.
+
+The first mixed two-spider/one-warrior fight killed all three with zero hits in
+89.03 seconds. A second was interrupted for the operator's requested pack-up:
+two server-attributed kills, one received hit, 146 health, 95% armor. The
+operator reported stutter begins immediately after Cmd-Tab away from DST and
+persists until client restart, including during this mixed series. Treat this
+as a useful reproducible operator observation, not proven root cause. Retain
+the scores but rerun fresh/focused for repeated mixed-group acceptance.
+
+Operator follow-up for the next session: retry **two axe swings per tallbird
+recovery window** in a freshly restarted client kept continuously focused.
+The operator suspects the earlier failures may depend on stutter; this is an
+untested hypothesis, not grounds to discard recorded failures or conclude that
+two swings are always safe. Compare actual swing/dodge timing and received hits
+under those conditions before settling on a one-swing policy.
+
+The operator also explicitly observed **no circling at all** in the last
+tallbird trial. The anchor-biased dodge did not deliver the intended movement;
+the fight again became unreliable at maximum pursuit distance from the nest.
+Fix and verify the actual bait-and-dodge path around the witnessed nest, record
+nest distance, and distinguish pursuit-limit resets from attack-timing failures.
+
+**Session stopped at the operator's request; no 0.5.6 edits were started.**
+The owned server exited 0, terminal saves were archived, and the immutable
+baseline was restored and hash-verified. DST and the local MCP bridge were
+closed. Historical worlds remain untouched. Next implementation should add
+persistent safe tallbird bait arcs, dispatch native ATTACK inside the arrival
+tolerance, and replace the warrior's one-hit cap with repeated attacks (up to
+six when the observed recovery window permits). Shorten close-melee retreat
+while retaining the projected diagonal route for an observed leap. Preserve
+actual-commit preemption, source/build binding, and fresh-client verification.
+The combat implementation, tests, docs and evidence remain uncommitted on
+codex/productive-survival-mac. The earlier movement-probe baseline was committed
+as 08f704c at the operator's request. No combat changes were pushed.
+
+The first resumed server launch lacked network access and failed Klei login DNS
+before readiness. It changed only save/profile; world and player snapshots were
+unchanged. Finalization now archives/restores owned trial storage on confirmed
+child exit even if readiness never occurred. Evidence was preserved and all 17
+baseline hashes restored. Network-enabled launch then authenticated normally.
+Run real server/MCP lifecycle commands with the needed host network access.
+
+Live setup first exposed DST's strict-global check in the server console; the
+harness now uses explicit state storage and retains failure evidence. It also
+showed that this Mac engine writes player/world saves after `c_shutdown(false)`.
+The runner therefore captures a hash-verified immutable prepared baseline,
+archives terminal saves after confirmed server exit, and restores only the
+manifested trial save subtrees. Five native between-round resets and the final
+post-exit baseline restoration were verified in the spider series. Normal
+progression shutdown retains ordinary saves.
+
+## Mac movement timing comparison (November 15, 2026)
+
+After a computer restart the operator reported smooth DST play until MCP was
+engaged. A client static-scheduler probe now records cumulative callback gaps
+and moving-player position steps in `dst_observe` under `adapter.frame_timing`
+and `adapter.position_timing`. These are scheduler and replicated-position
+measurements, not display presentation timestamps or proof of server corrections.
+The static scheduler ran at about 30 Hz here, so the 33 ms bucket is not a
+rendered-frame-drop counter. Maxima are cumulative for the client session;
+other counters can be differenced between snapshots.
+
+In the saved day-2 Mac world with prediction off, matched approximately
+24-unit walks produced these moving position-step counts: MCP 120 samples,
+1 stationary and 28 above 0.25 units; manual with bridge connected 120,
+2 stationary and 22 above 0.25; manual with bridge disconnected 121,
+1 stationary and 23 above 0.25. None had a step above 0.5. The connected
+10-second windows recorded zero scheduler gaps over 50 ms for MCP and one for
+manual; the disconnected comparison window included idle and reconnect time
+and recorded zero. The disconnect stops the bridge, but the installed mod still
+builds observations and attempts requests; this is not a mod-disabled control.
+Observation and encode maxima during the connected motion windows were about
+2.1 and 2.2 ms; response latency includes asynchronous scheduling and is not
+blocking time. These short trials do not explain or disprove the reported
+visual stutter. A mod-disabled control and actual rendered frame-time or video
+evidence, with matched focus and route, are still needed. The living survivor
+was at full health when the server was saved and shut down before night.
+
+## Mac productive-survival iteration (November 15, 2026)
+
+### Continuous play and purposeful combat layer
+
+The operator explicitly authorizes automatic startup, continuous food/light
+management, milestone progression, and purposeful combat with ordinary mobs.
+Spiders and similar encounters should be detoured or fought through, then work
+resumed. Positive low health and damage alone must not abort the trial. Natural
+ghost outcomes are accepted evidence and must be preserved. Butterfly hunting
+is opportunistic; tallbird/beefalo hunts serve the big-meat goal. A repeatable
+natural practice area is within scope; spawning an arena, granting gear, or
+rolling back saves is not inferred authorization. Mac stutter investigation is
+deprioritized; keep Lag Compensation OFF.
+
+`dst_play_start` and `dst_play_status` now own join/selection and the sequence:
+science/backpack, shovel, log suit, spear, alchemy, hammer, pigskin, helmet, big
+meat, hambat. A saved living Wilson resumes without character replacement.
+Blocked milestones record their failure and run survival maintenance until a
+retry; unrelated food changes do not erase that history. Stop, ghosts, unexpected
+sessions, disconnects, and stale gameplay telemetry disarm play. Optional
+`until_day` finishes only after both the equipment sequence and that daylight;
+without it, survival continues. Session-local map memory still clears on resets.
+
+The native adapter executes all seventeen catalog recipes and ordinary
+HAMMER work. Local kiting supports spiders/warriors, hound variants, frogs, pigs,
+tallbirds, and beefalo. Neutral unrelated mobs remain alone. Normal swings are
+used; animation cancelling is not implemented. Combat diagnostics count attempts,
+observed swings, and dodges, not confirmed hits. Kill completion still requires
+replicated death and loot requires its own inventory increase.
+
+The final full suite passed 205 tests with no failures or skips, including both
+installed-game Lua harnesses. A first live startup
+exposed normal loading gaps exceeding the five-second gameplay heartbeat limit.
+A narrow exemption now applies only to the exact active owned join/selection,
+still bounded by action and startup deadlines; the runtime limit remains five
+seconds. Corrected startup dispatched the first action 215 ms after controls
+became ready. The separate fresh world `.local/mac-iteration-02` is saved at
+day 2, with 150 health, food in reserve, and its first night survived.
+
+Resumed tests of `.local/mac-iteration-01` maintained 150 health from day 5
+through day 6. They verified seed eating, dawn torch stowing, a new science
+machine, and opportunistic flint pickups during food search. The backpack,
+shovel and log suit were already owned. A brief MapScreen interruption blocked
+one milestone; automatic play retained its failure and continued survival
+maintenance. Session-local map loss caused unnecessary science rebuilding,
+and food search spent too long in rocky terrain. These are not fresh-world
+day-1-to-6 acceptance runs.
+
+The operator's boulder stall was reproduced in adapter 0.4.0: a move timed out
+after 30.579 seconds, then a different route succeeded 2.621 seconds later.
+Wilson reported moving while remaining 1.166 units from the destination.
+Adapter 0.4.1 detects four seconds without 0.25 units of displacement during
+movement/approach and returns failure for replanning. It is harness-verified
+and was loaded live; a new exact stall-guard trigger has not been observed.
+
+The final natural tallbird trial on world day 7 failed and the survivor is now
+a **saved ghost** in `.local/mac-iteration-01`. The existing log suit and axe
+were equipped manually, the bird was reacquired in the previously observed
+area, and a delegated meat hunt began. The native controller reported six
+swings and three dodges, then failed an interrupted dodge at 100 health.
+The planner blacklisted the still-engaged bird, blocked its food route, and
+ended the task; the bird killed the idle survivor. No meat was collected.
+The supervisor saved the ghost and the server exited 0 before world reset;
+the client and bridge were closed. Preserve this outcome, do not roll it back
+or restart this cluster casually into the pending automatic world reset.
+
+The post-trial corrections are regression-tested, not live-retested. Adapter
+0.4.2 resumes a dodge whose WALKTO was erased by a hit, after the busy state
+clears and within the original deadline. The planner retains failure history,
+permits one retry against the same currently observed pressing opponent, then
+uses an observed escape and resumes the original goal after clearance from all
+current threats. Recovery also handles a target disappearing/reappearing and
+another attacker replacing it. Night recovery still needs verified combat light
+or remaining torch fuel plus an observed escape; unavailable prerequisites fail
+explicitly rather than claiming safety.
+
+See `validation.continuous-play.mac.json` for sanitized run evidence. The
+partial-torch-to-campfire fallback and ready local work selection have regression
+coverage, but the final campfire fallback was not reached before death. No
+day-8 Mac acceptance, advanced crafting completion, or successful large-prey
+combat is claimed. Next priorities are combat interruption recovery, persistent
+witnessed map knowledge, resource-aware exploration, and automatic armor/backpack
+management. Keep progress in layers and use the separate living day-2 world or
+a new isolated world for further trials.
+
+### Operator observations to carry into the next layers
+
+The operator saw Wilson pass a natural boon/random item set containing a miner's
+hat. Treat this as an operator-reported sighting; current telemetry contains no
+`minerhat` pickup record or verified location. The adapter's supported ground
+item filter excludes it, so this is a perception/action capability gap as well
+as a future valuation decision. Eventually recognize and remember useful found
+equipment even before its crafting milestone. Lantern/miner's-hat/torch policy
+needs equipment-slot tradeoffs, remaining fuel, replenishment, and light for
+travel versus work/combat. The operator raised this for the backlog; those
+lighting tiers have not yet been designed or implemented.
+
+The operator also observed more than a day of back-and-forth travel in rocky
+terrain after the biome was fully revealed, consuming the remaining food.
+Before the 0.6.0 layer, exploration stored walked routes and sampled tile/road
+values, but its so-called frontiers were unwalked points on already revealed
+ground. Novelty scoring did not use terrain, food likelihood, or completed
+local searches, and session resets erased this memory. The requested layer
+should distinguish revealed/visited/searched
+space, preserve witnessed knowledge for the same world, retain useful item
+sightings, and choose a committed destination using current needs and the cost
+of reaching or leaving it. World-generation relationships should be uncertain
+navigation hints, never authoritative hidden topology. The 0.6.0 implementation
+and its live acceptance state are recorded at the top of this handoff. Useful
+found equipment remains a separate backlog item.
+
+### Previous layer: saved day-5 survivor
+
+The operator authorizes layered implementation of opportunistic gathering, food
+reserves, sustained native work, and productive nights, followed by real Mac
+testing with Lag Compensation OFF. Further observation work should improve the
+bridge/local engine's understanding of mobs, resources, crafting dependencies,
+skills, and the revealed map. Autonomous iteration, routine client/server/mod
+lifecycle work, and full computer use are explicitly authorized. Normal gameplay,
+save preservation, and credential boundaries remain in force.
+
+The checkout began clean. Work is on `codex/productive-survival-mac`.
+`npm ci` and the baseline Mac suite passed: 109 tests, zero skips, including both
+installed-game Lua harnesses. The operator ran the narrow installer after macOS
+blocked Codex with EPERM; installed mod links now resolve to this checkout.
+A separate `.local/mac-iteration-01` storage root contains the experiment
+configuration and a local-only token copied from the prior Mac workspace. No
+historical save was copied, replaced, or deleted. This is a separate experiment,
+not the living Windows day-8 survivor described below.
+
+The first productive-survival layer is implemented and tested. The final saved
+Mac checkpoint is day 5 daytime: 150 health, 34 hunger, and 166 sanity. The science
+machine, backpack, shovel, and log suit are crafted. An axe and pickaxe were
+replaced normally after wear; the current pickaxe is almost spent. Inventory
+includes two torches, twelve logs, three rope, six gold, twenty-four rocks, twelve
+grass, eight seeds, and one carrot; twigs need replenishing. The server saved and
+exited 0; the game client and bridge were then closed. This is not day-8 Mac
+acceptance yet.
+
+The Mac run has verified ordinary food/material pickups, food kept in reserve
+before the eating threshold, eating with observed hunger increases, sustained
+mining/chopping with depletion and separately verified drop pickups, actual
+night chopping under Wilson's tossed torch, and dawn unequipping. Night 3 also
+verified a complete toss, three rope crafts, pickup of the exact thrown torch
+(inventory count returned to two), and stow at dawn. The pickup occurred around
+the dawn transition; recovery while night remains and a spare is equipped still
+needs live verification. The pickaxe
+stayed equipped while a new reserve torch entered inventory at 100% fuel during
+dusk. Health stayed at 150 through night 2. The first native stow attempt exposed
+an inventory-busy timing issue; bounded native retries are harness-tested, while
+the tool-equipped craft path passed live. Backpack completion used the existing
+machine after rejoining; the new three-second machine-startup observation window
+has regression coverage, not a fresh live startup demonstration.
+
+A later adversarial multi-step test exposed a second possible torch loop: food
+replenishment could supersede work after light placement, then worksite setup
+could supersede the food trip after torch recovery. Food outings now precede
+optional stationary-light setup while urgent darkness handling remains first.
+The full suite passes 157 tests with zero skips, including a sequence through
+food collection, mining, loot and torch recovery. The corrected build continued
+live through gold and stone gathering and night travel with carried light, with
+no new toss loop observed. The exact conflicting-food fixture remains regression
+evidence, not a separately staged live reproduction.
+
+The final timber trip stopped before a remembered route crossed within ten
+units of an observed spider. No damage occurred. At dawn the spider was no longer
+visible; a retreat task stowed the torch and completed without moving. The stopped
+task had left the night torch equipped until that follow-up, so its fuel fell in
+daylight. Torch management belongs to active tasks, not an always-on override of
+manual control. The supervisor subsequently saved the idle world. Improve route
+alternatives and supervision around terminal tasks before claiming unattended
+day-8 acceptance. Isolated-tree ignition, nighttime recovery with a held spare,
+and the science-machine startup grace still have specific live coverage gaps.
+At this checkpoint alchemy/hammer/hambat/helmet were observed knowledge only;
+their later execution and combat expansion are described above.
+
+Operator corrections: torches belong in inventory during both day and dusk;
+craft the pickaxe first when materials and daylight allow. Torch Toss is for a
+ready workspace that needs free hands, not for placing lights along a journey.
+Resolve materials/tools/prototype access first, and recover a nearby owned
+torch when leaving completed work. Earlier premature tosses and abandoned
+torches are failures, not productive-night evidence.
+
+The operator again observed poor movement performance. A controlled Mac test
+delayed four localhost HTTP responses by two seconds: `QueryServer` returned in
+0.010–0.021 ms while 21–23 independent Lua watchdog ticks ran before each reply.
+This establishes asynchronous waiting in the tested path. Across 371 gameplay
+samples, observation building peaked at 3.204 ms, JSON encoding at 2.518 ms, and
+HTTP submission at 0.061 ms. Native Backspace overlay snapshots showed roughly
+57 FPS both moving and stationary, 0–1 ms game-server ping, and no displayed
+packet loss. These are not frame-gap measurements and do not resolve the
+rubberbanding cause. The mod observes every loaded world even with no task.
+`adapter.performance` uses native `walltime`; `GetTimeRealSeconds` proved
+unsuitable for these intra-frame measurements. Raw diagnostics remain ignored;
+sanitized evidence is in `validation.productive-survival.mac.json`.
+
 The Windows gameplay flow also passed on November 14, 2026 (America/Denver), through the native Steam client and dedicated server. Wilson collected loose twigs, grass, and a wild carrot; explicit movement and stop completed. The operator reported smooth movement with Lag Compensation OFF. See `validation.windows.json`. A controlled same-route manual/MCP movement comparison remains outstanding; the Mac movement cause remains unproven.
 
 Read root `AGENTS.md` before changing anything. The survival expansion below is authorized. There is no active request to redesign movement, enable lag compensation, publish a Workshop item, or expose MCP publicly.

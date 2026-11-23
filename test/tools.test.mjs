@@ -5,6 +5,38 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { GameBridge } from '../src/bridge.mjs';
 import { createMcp } from '../src/tools.mjs';
 
+test('MCP can arm startup once, inspect progress, and disarm it without exposing credentials', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'play-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    bridge.exchange({ session: 'frontend', seq: 1, lifecycle: 'frontend', observation: {}, results: [] });
+    const invalid = await client.callTool({ name: 'dst_play_start', arguments: { host: 'example.com' } });
+    assert.equal(invalid.isError, true);
+    const started = await client.callTool({ name: 'dst_play_start', arguments: { until_day: 8, password: 'test-secret' } });
+    assert.equal(started.isError, undefined);
+    const playId = started.structuredContent.id;
+    assert.equal(JSON.stringify(started).includes('test-secret'), false);
+    const command = bridge.exchange({ session: 'frontend', seq: 2, lifecycle: 'frontend', observation: {}, results: [] }).command;
+    assert.equal(command.verb, 'join');
+    const state = await client.callTool({ name: 'dst_play_status', arguments: { id: playId } });
+    assert.equal(state.structuredContent.play.startup_action, command.id);
+    assert.equal(JSON.stringify(state).includes('test-secret'), false);
+    const manualTask = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'survive' } } });
+    assert.equal(manualTask.isError, true);
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    const stopped = await client.callTool({ name: 'dst_play_status', arguments: { id: playId } });
+    assert.equal(stopped.structuredContent.play.status, 'cancelled');
+    assert.equal(stopped.isError, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
 test('official MCP client discovers helper schemas and receives typed lifecycle and terminal errors', async () => {
   const bridge = new GameBridge();
   const server = createMcp(bridge);
@@ -14,12 +46,21 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 16);
-    for (const name of ['dst_work', 'dst_craft', 'dst_eat', 'dst_equip', 'dst_attack', 'dst_plan', 'dst_task_start', 'dst_task_status']) {
+    assert.equal(tools.length, 28);
+    assert.ok(tools.some(tool => tool.name === 'dst_viewer_map'));
+    assert.equal((await client.callTool({ name: 'dst_viewer_map', arguments: { enabled: 'yes' } })).isError, true);
+    for (const enabled of [true, false]) {
+      const result = await client.callTool({ name: 'dst_viewer_map', arguments: { enabled } });
+      assert.deepEqual(result.structuredContent, { enabled });
+      assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.viewer_map_enabled, enabled);
+    }
+    for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
     const bad = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'anything' } });
     assert.equal(bad.isError, true);
+    assert.equal((await client.callTool({ name: 'dst_precraft', arguments: { recipe: 'spear' } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_craft', arguments: { recipe: 'hammer', temporary: true } })).isError, true);
     const emptyRoute = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'travel', waypoints: [] } } });
     assert.equal(emptyRoute.isError, true);
     const longRoute = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'travel', waypoints: Array.from({ length: 17 }, () => ({ x: 0, z: 0 })) } } });
@@ -45,5 +86,318 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   } finally {
     await client.close();
     await server.close();
+  }
+});
+
+test('MCP lichen scout returns a witnessed plant through planning and delegated task status', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'cave-scout-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    const plant = { prefab: 'lichen', target_id: '21', x: 4, z: 3 };
+    const snapshot = { session: 'cave-scout', lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 0, z: 0, health: { current: 130 } }, world: { id: 'under', shard: 'caves' },
+      structures: [plant], targets: [], threats: [], inventory: { counts: {}, items: [] },
+    } };
+    bridge.exchange({ ...snapshot, seq: 1 });
+    const goal = { type: 'scout', prefab: 'lichen' };
+    const preview = await client.callTool({ name: 'dst_plan', arguments: { goal } });
+    assert.deepEqual(preview.structuredContent.plan.target, plant);
+    const task = await client.callTool({ name: 'dst_task_start', arguments: { goal } });
+    bridge.exchange({ ...snapshot, seq: 2 });
+    const done = await client.callTool({ name: 'dst_task_status', arguments: { id: task.structuredContent.id } });
+    assert.equal(done.structuredContent.task.status, 'succeeded');
+    assert.deepEqual(done.structuredContent.task.plan.target, plant);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('light drop and crock-pot tools retain a single command ID through delivery and native completion', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'camp-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (results = []) => bridge.exchange({ session: 'camp', seq: ++seq, lifecycle: 'in_game',
+    observation: { player: { controls_enabled: true } }, results });
+  try {
+    frame();
+    for (const [verb, args, receipt] of [
+      ['drop_light', { item_id: '12' }, { target_id: '12', prefab: 'lantern', lit: true }],
+      ['refuel_lantern', {item_id: '12', fuel_id: '13'}, {item_id: '12', consumed: 1, fuel_before: 0.4, fuel_after: 0.59}],
+      ['cook_meatballs', { target_id: '24' }, { target_id: '24', product: 'meatballs', gained: 1 }],
+    ]) {
+      const queued = await client.callTool({ name: 'dst_' + verb, arguments: args });
+      const id = queued.structuredContent.id;
+      assert.deepEqual(frame().command, { id, verb, args, owner_id: id });
+      assert.equal(frame().command.id, id);
+      frame([{ id, status: 'succeeded', result: receipt }]);
+      const finished = await client.callTool({ name: 'dst_action_status', arguments: { id } });
+      assert.equal(finished.structuredContent.action.status, 'succeeded');
+      assert.deepEqual(finished.structuredContent.action.result, receipt);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('MCP cave travel exposes witnessed stairs and both maps only after observed arrival', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'cave-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  const frame = (shard, seq, results = []) => {
+    const surface = shard === 'surface', x = surface ? 20 : -30;
+    return bridge.exchange({ session: shard, seq, results, lifecycle: 'in_game', observation: {
+      lifecycle: 'in_game', player: { prefab: 'wilson', controls_enabled: true, health: { current: 150 }, x, z: 0 },
+      world: { id: shard + '-world', shard, server_name: 'Test', day: 1 },
+      structures: [{ target_id: '123', prefab: surface ? 'cave_entrance_open' : 'cave_exit', travel_available: true, map_visible: true, x, z: 0 }],
+    } });
+  };
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  try {
+    frame('surface', 1);
+    assert.equal((await call('dst_map', { shard: 'caves' })).isError, true);
+    assert.equal((await call('dst_cave_travel', { target_id: 'hint:old' })).isError, true);
+    const { id } = (await call('dst_cave_travel', { target_id: '123' })).structuredContent;
+    assert.equal(frame('surface', 2).command.id, id);
+    frame('surface', 3, [{ id, status: 'succeeded', result: { travel_started: true, target_id: '123', from_shard: 'surface', to_shard: 'caves' } }]);
+    assert.deepEqual((await call('dst_map', {})).structuredContent.cave_links, []);
+    frame('caves', 1);
+    const { action } = (await call('dst_action_status', { id })).structuredContent;
+    assert.equal(action.status, 'succeeded');
+    for (const shard of ['surface', 'caves']) {
+      const map = (await call('dst_map', { shard })).structuredContent;
+      assert.deepEqual(map.cave_links, [action.result.cave_link]);
+      assert.equal(map.world_key, action.result.cave_link[shard].world_key);
+      assert.equal(map.structures[0].prefab, action.result.cave_link[shard].prefab);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('MCP keeps buffering a station separate from placement and deliberate salvage', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'field-science-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (lifecycle, results = []) => bridge.exchange({ session: 'field', seq: ++seq, lifecycle, observation: {}, results });
+  try {
+    frame('frontend');
+    const bufferArgs = { recipe: 'researchlab' };
+    assert.equal((await client.callTool({ name: 'dst_precraft', arguments: bufferArgs })).isError, true);
+    frame('in_game');
+    for (const [verb, args, result] of [
+      ['precraft', bufferArgs, { recipe: 'researchlab', buffered: true }],
+      ['craft', { ...bufferArgs, temporary: true }, { product: 'researchlab', built: true, target_id: '57' }],
+      ['work', { target_id: '57', pack_station: true }, { packed_station: true }],
+    ]) {
+      const call = await client.callTool({ name: 'dst_' + verb, arguments: args });
+      const { id } = call.structuredContent;
+      assert.deepEqual(frame('in_game').command, { id, verb, args, owner_id: id });
+      frame('in_game', [{ id, status: 'succeeded', result }]);
+      assert.deepEqual(bridge.action(id).result, result);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('map inspection exposes world-bound coverage, search intent and isolated save knowledge', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'map-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    bridge.exchange({ session: 'first', seq: 1, lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 0, z: 0 }, terrain: { x: 0, z: 0, tile: 4, road: true },
+      world: { id: 'save', shard: 'surface', day: 1 },
+      map_samples: [{ x: 0, z: 0, tile: 4, road: true, passable: true }],
+      structures: [{ target_id: '123', prefab: 'pighouse', x: 5, z: 0 }],
+    } });
+    const map = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(map.session, 'first');
+    assert.equal(map.world_key, JSON.stringify(['save', 'surface']));
+    assert.equal(map.nodes[0].road, true);
+    assert.equal(map.structures[0].prefab, 'pighouse');
+    assert.equal(map.edges.length, 0, 'A visible landmark does not prove a traversed route.');
+    assert.equal(map.coverage[0].passable, true);
+    assert.deepEqual(map.searched, []);
+    assert.deepEqual(map.destinations, []);
+    bridge.tasks.navigation.searched = [{ need: 'goldnugget', sector: '0:0', x: 0, z: 0, visits: 1 }];
+    bridge.tasks.navigation.destinations = [{ need: 'goldnugget', x: 40, z: 0, kind: 'frontier', reason: 'Continue toward the observed fog edge.' }];
+    const audit = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(audit.searched[0].need, 'goldnugget');
+    assert.match(audit.destinations[0].reason, /fog edge/);
+    bridge.exchange({ session: 'second', seq: 1, lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 8, z: 0 }, world: { id: 'save', shard: 'surface', day: 1 },
+      terrain: { x: 8, z: 0, tile: 4, road: true },
+    } });
+    const reconnected = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(reconnected.world_key, map.world_key);
+    assert.equal(reconnected.nodes.length, 2);
+    assert.equal(reconnected.edges.length, 0);
+    bridge.exchange({ session: 'second', seq: 2, lifecycle: 'in_game', results: [], observation: {
+      lifecycle: 'in_game', player: { x: 80, z: 0 }, world: { id: 'another-save', shard: 'surface', day: 1 },
+    } });
+    const other = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(other.world_key, JSON.stringify(['another-save', 'surface']));
+    assert.equal(other.nodes.length, 1);
+    assert.deepEqual(other.structures, []);
+    bridge.exchange({ session: 'third', seq: 1, lifecycle: 'frontend', results: [], observation: {} });
+    const reset = (await client.callTool({ name: 'dst_map', arguments: {} })).structuredContent;
+    assert.equal(reset.session, 'third');
+    assert.equal(reset.lifecycle, 'frontend');
+    assert.equal(reset.world_key, other.world_key, 'Frontend packets retain the last known save map.');
+    assert.equal(reset.nodes.length, 1);
+    assert.equal(reset.structures.length, 0);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('native light tools reject invalid requests and preserve action completion evidence', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'light-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (lifecycle, results = []) => bridge.exchange({ session: 'light-test', seq: ++seq, lifecycle, observation: {}, results });
+  try {
+    frame('frontend');
+    assert.equal((await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1, z: 2 } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_ignite', arguments: { target_id: '17' } })).isError, true);
+    frame('in_game');
+    assert.equal((await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1 } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_ignite', arguments: { target_id: 'arbitrary_code' } })).isError, true);
+    const tossed = await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1, z: 2 } });
+    assert.equal(tossed.structuredContent.status, 'queued');
+    const id = tossed.structuredContent.id;
+    assert.deepEqual(frame('in_game').command, { id, verb: 'toss_torch', args: { x: 1, z: 2 }, owner_id: id });
+    frame('in_game', [{ id, status: 'failed', error: 'Torch Toss skill is not active.' }]);
+    const failed = await client.callTool({ name: 'dst_action_status', arguments: { id } });
+    assert.equal(failed.isError, true);
+    assert.match(failed.structuredContent.action.error, /skill/);
+    const ignition = await client.callTool({ name: 'dst_ignite', arguments: { target_id: '17' } });
+    assert.equal(ignition.structuredContent.status, 'queued');
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    assert.equal(bridge.action(ignition.structuredContent.id).status, 'cancelled');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('unequip requires a living player and preserves native inventory confirmation', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'equipment-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (lifecycle, results = []) => bridge.exchange({ session: 'equipment-test', seq: ++seq, lifecycle, observation: {}, results });
+  try {
+    frame('frontend');
+    assert.equal((await client.callTool({ name: 'dst_unequip', arguments: { item_id: '17' } })).isError, true);
+    frame('in_game');
+    assert.equal((await client.callTool({ name: 'dst_unequip', arguments: { item_id: 'hands' } })).isError, true);
+    const issued = await client.callTool({ name: 'dst_unequip', arguments: { item_id: '17' } });
+    const id = issued.structuredContent.id;
+    assert.equal(issued.structuredContent.status, 'queued');
+    assert.deepEqual(frame('in_game').command, { id, verb: 'unequip', args: { item_id: '17' }, owner_id: id });
+    frame('in_game', [{ id, status: 'succeeded', result: { unequipped: true, item_id: '17' } }]);
+    const completed = await client.callTool({ name: 'dst_action_status', arguments: { id } });
+    assert.equal(completed.structuredContent.action.status, 'succeeded');
+    assert.equal(completed.structuredContent.action.result.unequipped, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('dst_observe reports the bridge startup source identity before a game connects', async () => {
+  const runtimeBuild = { sha256: 'a'.repeat(64), files: ['src/bridge.mjs'] };
+  const bridge = new GameBridge({ runtimeBuild });
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'runtime-build-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    const result = await client.callTool({ name: 'dst_observe', arguments: {} });
+    assert.equal(result.structuredContent.connected, false);
+    assert.deepEqual(result.structuredContent.runtime_build, runtimeBuild);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('MCP discovers typed stock and source orders, applies custom shopping milestones and passes them to native task planning', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'orders-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a); await client.connect(b);
+  let seq = 0;
+  const state = { player: { prefab: 'wilson', x: 0, z: 0, controls_enabled: true, health: { current: 150 }, hunger: { current: 100 } },
+    world: { day: 1, phase: 'day' }, inventory: { items: [], counts: { cutgrass: 4, twigs: 4 } },
+    recipes: { torch: { ingredients: [{ prefab: 'cutgrass', amount: 2 }, { prefab: 'twigs', amount: 2 }] } } };
+  const frame = () => bridge.exchange({ session: 'orders', seq: ++seq, lifecycle: 'in_game', observation: state, results: [] });
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  try {
+    frame();
+    const discovery = await client.listTools();
+    for (const name of ['dst_plan', 'dst_task_start', 'dst_play_start']) {
+      const props = discovery.tools.find(t => t.name === name).inputSchema.properties;
+      assert.ok(props.sources && props.standing_orders);
+    }
+    assert.ok(discovery.tools.find(t => t.name === 'dst_play_start').inputSchema.properties.shopping_list);
+    for (const args of [{ sources: { pighouse: 'yes' } }, { standing_orders: { typo_flint: 10 } },
+      { standing_orders: { rocks: -1 } }, { shopping_list: [{ type: 'travel' }] }]) {
+      assert.equal((await call('dst_play_start', args)).isError, true);
+    }
+    const shopping_list = [{ type: 'gather', product: 'livinglog', count: 3 },
+      { type: 'craft', recipe: 'goldenaxe', count: 1 }, { type: 'craft', recipe: 'goldenpickaxe', count: 1 }];
+    const args = { shopping_list, sources: { pighead: false, pighouse: true, green_mushroom: 'dig' }, standing_orders: { twigs: 5, meat: 'unlimited', goldnugget: 0 } };
+    const started = await call('dst_play_start', args);
+    assert.equal(started.isError, undefined);
+    const play = started.structuredContent;
+    assert.deepEqual(play.milestones.map(m => m.goal), shopping_list);
+    assert.equal(play.standing_orders.cutgrass, 33);
+    assert.equal(play.sources.blue_mushroom, 'pick');
+    frame();
+    const child = (await call('dst_task_status', { id: bridge.tasks.active.id })).structuredContent.task;
+    assert.deepEqual(child.goal, shopping_list[0]);
+    assert.deepEqual(child.sources, play.sources);
+    assert.deepEqual(child.standing_orders, play.standing_orders);
+    const stopped = await call('dst_stop', {});
+    const stop = stopped.structuredContent;
+    bridge.exchange({ session: 'orders', seq: ++seq, lifecycle: 'in_game', observation: state,
+      results: [{ id: stop.id, status: 'succeeded', result: {} }] });
+    const defaults = (await call('dst_play_start', {})).structuredContent;
+    assert.equal(defaults.sources.pighouse, false);
+    assert.ok(['goldenaxe', 'goldenpickaxe'].every(recipe => defaults.milestones.some(m => m.goal.recipe === recipe)));
+    assert.ok(defaults.milestones.some(m => m.goal.product === 'livinglog' && m.goal.count === 3));
+  } finally {
+    await client.close(); await server.close();
   }
 });

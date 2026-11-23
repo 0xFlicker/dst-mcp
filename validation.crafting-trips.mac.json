@@ -1,0 +1,151 @@
+{
+  "date_utc": "2026-11-19",
+  "platform": "macOS",
+  "survivor": "Wilson",
+  "scenario": "New random default survival surface world, first autumn, native Steam client on an owned dedicated server. Default autumn shopping list with pig-house salvage allowed.",
+  "lag_compensation": "off",
+  "adapter_version": "0.8.0",
+  "passing_baseline_commit": "d1054d7",
+  "final_bridge_sha256": "38f31e8cab8465db98c01aacea3f61372a41776409e6f262d40294ac7a085c40",
+  "rollbacks": 0,
+  "item_or_mob_grants": 0,
+  "attempts": [
+    {
+      "note": "Day two saved to correct repeated reversals while relocating a buffered engine.",
+      "saved": true,
+      "server_exit_code": 0
+    },
+    {
+      "note": "Day four saved to let a fully funded station visit interrupt a pigskin search with no sighted source.",
+      "saved": true,
+      "server_exit_code": 0
+    },
+    {
+      "note": "The first reconnection from the offline game menu timed out before a player joined.",
+      "saved": true,
+      "server_exit_code": 0
+    },
+    {
+      "note": "Another reconnection restored the matching survivor. The supervisor paused because the empty server had advanced the world clock.",
+      "saved": true,
+      "server_exit_code": 0
+    },
+    {
+      "note": "The online client restored Wilson from that save and verified both crafts.",
+      "saved": true,
+      "server_exit_code": 0
+    }
+  ],
+  "engine": {
+    "day_first_seen": 3,
+    "position": {
+      "x": 46.5,
+      "z": -79.5
+    }
+  },
+  "visit": {
+    "funded_outside": {
+      "time_utc": "2026-11-19T18:01:50.945Z",
+      "day": 5,
+      "phase": "day",
+      "sequence": 446,
+      "distance_to_engine": 4.762,
+      "inventory": {
+        "goldnugget": 7,
+        "twigs": 23,
+        "cutgrass": 18,
+        "torch": 1,
+        "goldenpickaxe": 0,
+        "goldenaxe": 0
+      }
+    },
+    "entered_range": {
+      "time_utc": "2026-11-19T18:01:51.166Z",
+      "day": 5,
+      "phase": "day",
+      "sequence": 447,
+      "distance_to_engine": 3.132,
+      "inventory": {
+        "goldnugget": 7,
+        "twigs": 23,
+        "cutgrass": 18,
+        "torch": 1,
+        "goldenpickaxe": 0,
+        "goldenaxe": 0
+      }
+    },
+    "continuous_observations_through_receipt": 12,
+    "maximum_distance_to_same_engine": 3.132,
+    "crafts": [
+      {
+        "recipe": "goldenpickaxe",
+        "known_at_dispatch": false,
+        "in_prototyper_range": true,
+        "native_result": "succeeded",
+        "gained": 1,
+        "confirmed": {
+          "time_utc": "2026-11-19T18:01:52.794Z",
+          "day": 5,
+          "phase": "day",
+          "sequence": 453,
+          "distance_to_engine": 2.066,
+          "inventory": {
+            "goldnugget": 5,
+            "twigs": 19,
+            "cutgrass": 18,
+            "torch": 1,
+            "goldenpickaxe": 1,
+            "goldenaxe": 0
+          }
+        }
+      },
+      {
+        "recipe": "goldenaxe",
+        "known_at_dispatch": false,
+        "in_prototyper_range": true,
+        "native_result": "succeeded",
+        "gained": 1,
+        "confirmed": {
+          "time_utc": "2026-11-19T18:01:54.228Z",
+          "day": 5,
+          "phase": "day",
+          "sequence": 458,
+          "distance_to_engine": 2.066,
+          "inventory": {
+            "goldnugget": 3,
+            "twigs": 15,
+            "cutgrass": 18,
+            "torch": 1,
+            "goldenpickaxe": 1,
+            "goldenaxe": 1
+          }
+        }
+      }
+    ],
+    "held_together": {
+      "time_utc": "2026-11-19T18:01:54.228Z",
+      "day": 5,
+      "phase": "day",
+      "sequence": 458,
+      "distance_to_engine": 2.066,
+      "inventory": {
+        "goldnugget": 3,
+        "twigs": 15,
+        "cutgrass": 18,
+        "torch": 1,
+        "goldenpickaxe": 1,
+        "goldenaxe": 1
+      }
+    }
+  },
+  "ordinary_run_saved": {
+    "day": 5,
+    "health": 131,
+    "status": "Stopped after both newly prototyped gold tools were verified together."
+  },
+  "automated_checks": {
+    "passed": 420,
+    "failed": 0,
+    "skipped": 0
+  }
+}

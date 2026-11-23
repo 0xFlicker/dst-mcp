@@ -1,0 +1,202 @@
+{
+  "platform": "macOS",
+  "date": "2026-11-15",
+  "status": "first_layer_live_test_saved_day_5",
+  "lag_compensation": "OFF (UI None, observed movement_prediction false)",
+  "world": "separate mac-iteration-01; historical saves preserved",
+  "automated_checks": {
+    "passed": 157,
+    "failed": 0,
+    "skipped": 0,
+    "installed_game_lua_harnesses": 2
+  },
+  "http_diagnostic": {
+    "lifecycle": "frontend",
+    "method": "Four localhost responses deliberately delayed by 2000 ms; no game commands dispatched. Native walltime measures submission and completion; independent Lua watchdog counts execution while response is outstanding.",
+    "samples": [
+      {
+        "seq": 46,
+        "query_submit_ms": 0.020980834960938,
+        "response_ms": 2119.0586090088,
+        "lua_watchdog_ticks_during_wait": 21
+      },
+      {
+        "seq": 47,
+        "query_submit_ms": 0.010490417480469,
+        "response_ms": 2203.5064697266,
+        "lua_watchdog_ticks_during_wait": 23
+      },
+      {
+        "seq": 48,
+        "query_submit_ms": 0.017166137695312,
+        "response_ms": 2199.6841430664,
+        "lua_watchdog_ticks_during_wait": 23
+      },
+      {
+        "seq": 49,
+        "query_submit_ms": 0.0152587890625,
+        "response_ms": 2133.8520050049,
+        "lua_watchdog_ticks_during_wait": 22
+      }
+    ],
+    "conclusion": "The tested QueryServer path returns before the response and allows Lua timers to execute during the network wait. This does not identify the cause of in-world render stutter."
+  },
+  "observed_regressions": [
+    {
+      "adapter": "0.3.0",
+      "issue": "Crafted torches were left equipped during day/dusk; optional reserve returns delayed exploration.",
+      "resolution": "Added stowing, actual-night lighting policy, optional reserve priority fix, and pickaxe-first preparation when feasible."
+    },
+    {
+      "adapter": "0.3.1",
+      "issue": "Post-craft stow could be silently ignored by native inventory busy state.",
+      "resolution": "0.3.2 checks native readiness and bounds retries. Regressions pass; live torch crafting while a tool remains equipped passed. The empty-hands post-craft retry branch has harness coverage only."
+    },
+    {
+      "issue": "Night planning threw lights before ingredients were available and abandoned the torch when leaving.",
+      "resolution": "Resolve ingredients, tools and prototype access before lighting a workspace; recover an exact successfully placed nearby torch before travel or a distant harvest approach. Live night crafting followed by exact torch pickup and dawn stow passed. Food outings now precede optional worksite preparation; multi-step regressions verify progress through food, mining, loot and torch recovery."
+    },
+    {
+      "issue": "Science-machine creation succeeded before the next snapshot exposed backpack prototype access.",
+      "resolution": "A verified newly built nearby machine gets a fixed three-second observation window. Regressions cover readiness and timeout; a later live rejoin completed the backpack using the existing machine. The startup grace itself has not been re-exercised live."
+    }
+  ],
+  "latest_build": {
+    "at": "2026-11-15T19:02:00.736Z",
+    "adapter": "0.3.2",
+    "source_sha256": "cac02b37e42eafecedf963aa6654eca45f8de495ada53a9a3d27c26bc179848f",
+    "installed_matches_source": true
+  },
+  "gameplay_profile": {
+    "start_utc": "2026-11-15T19:03:51Z",
+    "end_utc": "2026-11-15T19:05:29Z",
+    "samples": 371,
+    "units": "milliseconds",
+    "columns": [
+      "p50",
+      "p95",
+      "max"
+    ],
+    "observe": [
+      1.595,
+      2.106,
+      3.204
+    ],
+    "encode": [
+      1.511,
+      2.197,
+      2.518
+    ],
+    "query_submit": [
+      0.015,
+      0.046,
+      0.061
+    ],
+    "callback": [
+      0.107,
+      0.198,
+      0.885
+    ],
+    "watchdog": [
+      0,
+      0.008,
+      0.015
+    ],
+    "response": [
+      169.31,
+      208.52,
+      226.81
+    ],
+    "limit": "Instrumentation measures these code sections, not render frame timing or all native engine/network processing."
+  },
+  "gameplay_checkpoints": [
+    {
+      "day": 2,
+      "phase": "night",
+      "health": 150,
+      "verified": "Torch Toss established stationary light; axe work depleted a tree and separately verified log pickups increased inventory.",
+      "toss_action": "f4dab09b-dfc2-47e9-8a02-6ef6dc9596bd",
+      "work_action": "6613fa50-6764-457a-a295-0ecbc9c15c1a",
+      "limit": "This preceded automatic torch-recovery fixes; the torch was abandoned."
+    },
+    {
+      "day": 3,
+      "health": 150,
+      "verified": "Science machine built, backpack crafted and equipped, shovel crafted, log suit crafted. Torches remained in inventory through day and dusk; food was collected in advance and eaten with observed hunger increases.",
+      "science_action": "d7ed5e70-dc76-48f2-9d8c-d0e4407ad04a",
+      "backpack_action": "fb608db7-4ebd-40ca-92f5-8ee568336802",
+      "shovel_action": "98c0559d-60f1-40d3-86fc-9d1ddc3b4171",
+      "log_suit_action": "14158d90-bcc0-4f7e-af5b-575afa1b1e9c"
+    },
+    {
+      "day": 4,
+      "health": 150,
+      "hunger": 38,
+      "sanity": 186,
+      "verified": "Night 3 tossed torch, crafted three rope, recovered the exact torch with inventory count returning to two, and stowed it at dawn. Server saved and exited 0 before the food/workspace priority correction.",
+      "task": "48c9de81-34d3-4ea1-83bf-efa5f77cc56f",
+      "toss_action": "f02327c4-f1c9-4fa8-bbba-5f944c1a252c",
+      "recovery_action": "29468da3-4e3a-4a2d-909e-22332814726d",
+      "stow_action": "76707d93-7e1c-4bde-832e-5cfcc6463651",
+      "limit": "Recovery happened around dawn; spare-equipped recovery while night remains has not yet passed live."
+    },
+    {
+      "day": 5,
+      "phase": "day",
+      "health": 150,
+      "hunger": 34,
+      "sanity": 166,
+      "verified": "Corrected planner completed gold6 and rocks24 gathering with native pickaxe replacement; timber route stopped before spider proximity without damage. A follow-up task stowed the torch at dawn. Supervisor saved server with exit0.",
+      "gold_task": "5250abd8-0662-4a22-9c19-9c75456799dc",
+      "rocks_task": "40c9352d-0fda-4251-bf9a-5e70dace92ac",
+      "blocked_timber_task": "c80a0b07-9099-472f-8a90-3eedc32c079b",
+      "stow_action": "8e1e6eea-2738-4216-ab3c-ed0f549e1e22",
+      "inventory": {
+        "axe": 1,
+        "pickaxe": 1,
+        "shovel": 1,
+        "backpack": 1,
+        "armorwood": 1,
+        "torch": 2,
+        "log": 12,
+        "rope": 3,
+        "goldnugget": 6,
+        "rocks": 24,
+        "cutgrass": 12,
+        "twigs": 0,
+        "seeds": 8,
+        "carrot": 1
+      },
+      "limit": "Failed task ended light management; torch stayed equipped briefly into daylight before the follow-up stow. Day8 not reached."
+    }
+  ],
+  "native_overlay": {
+    "method": "Normal Backspace debug render, enabled for two screenshots then disabled. Same running client and Lag Compensation OFF. Task stopped briefly for stationary sample, then resumed.",
+    "moving_fps": 57.43,
+    "stationary_fps": 57.31,
+    "displayed_game_ping_ms": [
+      0,
+      1
+    ],
+    "displayed_packet_loss_percent": 0,
+    "limit": "Two displayed FPS snapshots do not measure intermittent frame gaps or establish the cause of rubberbanding."
+  },
+  "live_map": {
+    "connected": true,
+    "nodes": 76,
+    "edges": 77,
+    "resources": 45,
+    "structures": 1,
+    "frontiers": 7,
+    "terrain_samples": 76,
+    "note": "Witnessed session memory queried through actual MCP on day3; not authoritative hidden topology."
+  },
+  "remaining_acceptance": [
+    "Mac day8 and beyond",
+    "Nighttime torch recovery with spare held before dawn",
+    "Fresh science-machine startup grace",
+    "Isolated-tree ignition",
+    "Controlled same-route movement comparison and intermittent frame-gap diagnosis",
+    "Advanced crafting and combat are future execution layers"
+  ]
+}

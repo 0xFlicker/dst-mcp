@@ -1,0 +1,120 @@
+{
+  "date_utc": "2026-11-19",
+  "platform": "macOS",
+  "scenario": "Fresh random surface and cave shards, one real Steam client, native Wilson actions",
+  "lag_compensation": "off",
+  "baseline_commit": "9165a3c",
+  "adapter_versions": {
+    "initial_mining": "0.9.0",
+    "verified_round_trip": "0.9.1"
+  },
+  "final_bridge_sha256": "e794461f798b4fa82f0331486884be061a1f89c9a65727bf0a637d6ad427376b",
+  "item_grants": 0,
+  "teleports": 0,
+  "rollbacks": 0,
+  "mining": {
+    "day": 1,
+    "phase": "dusk",
+    "tool": "pickaxe",
+    "depleted": true,
+    "open_mouth_witnessed": true,
+    "spawned": {
+      "rocks": 2,
+      "flint": 3
+    },
+    "inventory_before": {
+      "rocks": 0,
+      "flint": 0
+    },
+    "inventory_after": {
+      "rocks": 2,
+      "flint": 3
+    },
+    "pickups": [
+      {
+        "at": "2026-11-19T23:29:24.901Z",
+        "product": "flint",
+        "inventory_gain": 1
+      },
+      {
+        "at": "2026-11-19T23:34:16.282Z",
+        "product": "flint",
+        "inventory_gain": 1
+      },
+      {
+        "at": "2026-11-19T23:34:19.779Z",
+        "product": "rocks",
+        "inventory_gain": 1
+      },
+      {
+        "at": "2026-11-19T23:34:21.049Z",
+        "product": "rocks",
+        "inventory_gain": 1
+      },
+      {
+        "at": "2026-11-19T23:34:24.011Z",
+        "product": "flint",
+        "inventory_gain": 1
+      }
+    ],
+    "drops_remaining_before_descent": 0
+  },
+  "interruptions": [
+    "Saved and resumed the same world to correct a blocked pickup approach. Wilson rejoined about 132 units from the mouth with the first flint. He returned along observed terrain and picked up the four remaining drops.",
+    "DST completed the first descent. The bridge reported a failed action on a second Lua reset. Its replacement verified an ascent, then the full repeat descent and ascent."
+  ],
+  "native_map": {
+    "underground_stairs_revealed": true,
+    "tab_map_displayed_at_stairs": true,
+    "source": {
+      "x": 39.680000305176,
+      "z": 147.5
+    },
+    "stairs": {
+      "x": 470.30999755859,
+      "z": 309.5
+    },
+    "matching_pair_on_disk_on_both_maps": true
+  },
+  "repeat_round_trip": [
+    {
+      "at": "2026-11-19T23:36:50.323Z",
+      "from": "surface",
+      "to": "caves",
+      "status": "succeeded",
+      "port": 11000
+    },
+    {
+      "at": "2026-11-19T23:36:59.404Z",
+      "from": "caves",
+      "to": "surface",
+      "status": "succeeded",
+      "port": 10999
+    }
+  ],
+  "final": {
+    "at": "2026-11-19T23:37:00.123Z",
+    "shard": "surface",
+    "day": 2,
+    "phase": "day",
+    "health": 150,
+    "rocks": 2,
+    "flint": 3,
+    "stowed_torch": true,
+    "distance_from_original_mouth": 1.5
+  },
+  "shutdown": {
+    "Master": {
+      "snapshot": 7,
+      "metadata_present": true,
+      "saved": true,
+      "exit_code": 0
+    },
+    "Caves": {
+      "snapshot": 7,
+      "metadata_present": true,
+      "saved": true,
+      "exit_code": 0
+    }
+  }
+}

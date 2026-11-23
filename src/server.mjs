@@ -5,13 +5,20 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { GameBridge } from './bridge.mjs';
 import { createMcp } from './tools.mjs';
+import { computeRuntimeBuild } from './runtime-build.mjs';
+import { NavigationStore } from './navigation-store.mjs';
 
 const port = 8766;
+const runtimeBuild = await computeRuntimeBuild();
 const runtime = fileURLToPath(new URL('../.local/bridge/', import.meta.url));
 await mkdir(runtime, { recursive: true, mode: 0o700 });
+const navigationStore = await NavigationStore.open(`${runtime}/navigation.json`, { onError(error) {
+  console.error(`Map memory write failed; stopping bridge: ${error.message}`);
+  process.exit(1);
+} });
 let logQueue = Promise.resolve();
 let traceFailed = false;
-const bridge = new GameBridge({ trace(entry) {
+const bridge = new GameBridge({ runtimeBuild, navigationStore, trace(entry) {
   logQueue = logQueue.then(() => appendFile(`${runtime}/trace.jsonl`, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }));
   logQueue.catch(error => {
     if (!traceFailed) {
@@ -64,7 +71,17 @@ app.delete('/mcp', (_req, res) => res.status(405).json({ error: 'This server has
 app.get('/health', (_req, res) => res.json({ ok: true, connected: bridge.snapshot().connected }));
 const listener = app.listen(port, '127.0.0.1', () => console.log(`DST MCP ready at http://127.0.0.1:${port}/mcp`));
 listener.on('error', error => { console.error(error.message); process.exitCode = 1; });
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => listener.close(async () => {
-  await logQueue;
-  process.exit(0);
-}));
+let shuttingDown = false;
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  listener.close(async () => {
+    try {
+      await Promise.all([logQueue, navigationStore.close()]);
+      process.exit(0);
+    } catch (error) {
+      console.error(`Bridge shutdown failed: ${error.message}`);
+      process.exit(1);
+    }
+  });
+});

@@ -47,3 +47,26 @@ test('setup reports filesystem failures instead of treating them as existing fil
   await writeFile(join(storageRoot, 'dst-dev'), 'blocks the required directory');
   await assert.rejects(setupServer({ storageRoot }), /ENOTDIR|EEXIST/);
 });
+
+test('fresh cave setup binds both shards locally, selects the cave preset, and preserves its private key', async t => {
+  const storageRoot = await temporaryStorage(t);
+  const { clusterPath, tokenPath } = await setupServer({ storageRoot, caves: true });
+  const config = await readFile(join(clusterPath, 'cluster.ini'), 'utf8');
+  assert.match(config, /shard_enabled = true/);
+  assert.match(config, /bind_ip = 127\.0\.0\.1/);
+  assert.match(config, /master_ip = 127\.0\.0\.1/);
+  assert.match(config, /cluster_key = [0-9a-f]{48}/);
+  assert.match(await readFile(join(clusterPath, 'Caves/server.ini'), 'utf8'), /server_port = 11000/);
+  assert.match(await readFile(join(clusterPath, 'Caves/worldgenoverride.lua'), 'utf8'), /preset = "DST_CAVE"/);
+  await writeFile(tokenPath, 'fixture-token');
+  assert.deepEqual((await setupServer({ storageRoot, caves: true })).createdFiles, []);
+  assert.equal(await readFile(join(clusterPath, 'cluster.ini'), 'utf8'), config);
+  assert.equal(await readFile(tokenPath, 'utf8'), 'fixture-token');
+});
+
+test('requesting cave setup on a surface save refuses to create a Caves directory', async t => {
+  const storageRoot = await temporaryStorage(t);
+  const { clusterPath } = await setupServer({ storageRoot });
+  await assert.rejects(setupServer({ storageRoot, caves: true }), /fresh storage root/);
+  await assert.rejects(stat(join(clusterPath, 'Caves')), { code: 'ENOENT' });
+});
