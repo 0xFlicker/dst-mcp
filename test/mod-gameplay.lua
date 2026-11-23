@@ -594,6 +594,28 @@ packet = exchange(nil)
 assert(result(packet, "reject-den-attack").status == "failed")
 assert(#dispatched == before, "Den landmark became an automatic combat target")
 
+-- Native picking opens a tumbleweed. Only fresh drops confirm the opening.
+do
+    local weed = entity(9301, "tumbleweed", 2, 0)
+    weed.action = "PICK"
+    local old = entity(9302, "cutgrass", 2, 0)
+    old.action, old.replica.inventoryitem = "PICKUP", {}
+    nearby = {weed, old}
+    local cmd = {id="open-rolling-weed", verb="open_tumbleweed", args={target_id="9301"}}
+    local n = #dispatched
+    exchange(cmd)
+    assert(#dispatched == n+1 and dispatched[#dispatched].action == G.ACTIONS.PICK)
+    weed.valid = false
+    nearby = {old}
+    pending(cmd.id)
+    local twig = entity(9303, "twigs", 2, 0)
+    twig.action, twig.replica.inventoryitem = "PICKUP", {}
+    nearby = {old, twig}
+    local receipt = result(exchange(nil), cmd.id)
+    assert(receipt.status == "succeeded" and receipt.result.opened and not receipt.result.collected)
+    assert(#receipt.result.drops == 1 and receipt.result.drops[1].target_id == "9303")
+end
+
 -- Juicy bushes drop fruit instead of putting it in inventory. PICK and the
 -- arrival of new ground drops cannot complete harvest. Ignore older fruit,
 -- wait through animation, issue one native PICKUP, and confirm inventory gain.
@@ -1049,7 +1071,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.12.1" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.12.2" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})

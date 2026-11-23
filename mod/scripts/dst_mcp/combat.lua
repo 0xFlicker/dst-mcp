@@ -29,7 +29,7 @@ DST_MCP_Combat = function(api)
             period = 4, swing_budget = 0.65, safe_range = 3.8},
     }
     local frankenpig_profile = {hits = 2, dodge = 3.5, punish = 1.3, strike = 12/30, period = 2, swing_budget = 0.4}
-    local avoidance_species = {frog = true, pigguard = true}
+    local avoidance_species = {frog = true, pigguard = true, killerbee = true}
     local default_profile = {hits = 1, dodge = 3.5, punish = 0.8}
     local function profile_for(record)
         return record.frankenpig and frankenpig_profile or profiles[record.prefab] or default_profile
@@ -137,6 +137,7 @@ DST_MCP_Combat = function(api)
     end
     local function threat(mob, player)
         if mob == player or not api.visible(mob) or mob:HasTag("isdead") then return false end
+        if mob.prefab=="killerbee" and api.walking_past_bees() then return false end
         if targeting(mob, player) then return true end
         if (mob.prefab=="crawlinghorror" or mob.prefab=="terrorbeak") and not mob:HostileToPlayerTest(player) then return false end
         -- Proximity alone does not start an unsolicited fight. An observed
@@ -470,7 +471,10 @@ DST_MCP_Combat = function(api)
                 local angle = (i + (e.route_rotation or 0)) * math.pi / 8
                 local x,z = px + (dx*math.cos(angle)-dz*math.sin(angle))*radius,
                     pz + (dx*math.sin(angle)+dz*math.cos(angle))*radius
-                if api.ground(px,pz,x,z,lights,escape) then
+                -- An unseen pursuer no longer participates in live collider
+                -- checks. Keep escape legs moving away from its last sighting.
+                local outward = not escape or target.visible or (x-px)*dx + (z-pz)*dz >= -0.01
+                if outward and api.ground(px,pz,x,z,lights,escape) then
                     local safe,gap,ending = api.clearance(mobs,px,pz,x,z)
                     local lunge_gap,strike_gap,lateral=nil,nil,true
                     local mixed_gap
@@ -1238,7 +1242,8 @@ DST_MCP_Combat = function(api)
                     if not nearest or range < nearest_distance then nearest,nearest_distance=record,range end
                 end
             end
-            if not record.dead and not record.herd_separated and distance(px,pz,record.x,record.z) < 35 then
+            local clear_range = e.disengaging and e.clear_since and not record.visible and 34 or 35
+            if not record.dead and not record.herd_separated and distance(px,pz,record.x,record.z) < clear_range then
                 unresolved=unresolved+1
                 if record.prefab=="beefalo" then beefalo_count=beefalo_count+1 end
             end
@@ -1259,6 +1264,7 @@ DST_MCP_Combat = function(api)
         end
         if unresolved==0 then
             if not e.clear_since then
+                if e.disengaging then api.stop(); e.dodge_x,e.dodge_z=nil,nil end
                 if e.prefab=="spider" or e.prefab=="spider_warrior" then clear_swing(e,"No observed encounter target remains") end
                 e.clear_since=t; phase(e,"clearance","all opponents dead or beyond last sighting")
             end

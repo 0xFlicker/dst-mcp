@@ -94,6 +94,9 @@ export function createMcp(bridge) {
   register('dst_cave_travel', 'Use a currently observed open sinkhole or cave staircase. Native departure begins a transfer. Completion requires living Wilson on the opposite shard beside its visible arrival landmark. The pair is saved on both maps; inspect it with dst_map.', {
     target_id: entity,
   }, args => bridge.command('cave_travel', args));
+  register('dst_open_tumbleweed', 'Open a currently visible tumbleweed through its native pick action. The receipt verifies the opening. Collect loose items separately through dst_harvest.', {
+    target_id: entity,
+  }, args => bridge.command('open_tumbleweed', args));
   register('dst_work', 'Sustain native chopping, mining, digging, or hammering on one observed target with the equipped tool. Set pack_station only for a currently observed packable field science machine. Collect its drops separately.', {
     target_id: entity, action: z.enum(['DIG', 'CHOP', 'MINE', 'HAMMER']).describe('Explicit DIG required for uprooting a mushroom.').optional(), pack_station: z.literal(true).optional(),
   }, args => bridge.command('work', args));

@@ -135,6 +135,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |
 | `dst_harvest` | Collect one observed natural resource or loose item within 35 units |
+| `dst_open_tumbleweed` | Open a visible tumbleweed and report its observed drops for separate pickup |
 | `dst_work` | Hold native chop, mine, dig, or hammer control on a visible target; verify depletion/drops |
 | `dst_craft` | Craft observed supported recipes, including alchemy engine, hammer, football helmet and hambat |
 | `dst_precraft` | Pay for a science machine or alchemy engine and hold it in the builder for later placement |

@@ -149,7 +149,7 @@ export class SurvivalTasks {
         return;
       }
     }
-    const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !manageableMobs.has(threat.prefab)
+    const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => threat.prefab !== 'killerbee' && !manageableMobs.has(threat.prefab)
       && !(caveScout && isRuinsThreat(threat))
       && !(job.goal.type === 'hunt' && ['tallbird', 'beefalo'].includes(threat.prefab))
       && !(job.plan?.combat_target != null && String(threat.target_id) === String(job.plan.combat_target))) };
@@ -180,10 +180,10 @@ export class SurvivalTasks {
     }
     const retreating = job.goal.type === 'retreat' || Boolean(job.emergency_retreat);
     if (child && !terminal.has(child.status)) {
-      if (['harvest', 'work', 'move_to', 'attack'].includes(child.verb) || job.plan?.workspace) {
+      if (['harvest', 'open_tumbleweed', 'work', 'move_to', 'attack'].includes(child.verb) || job.plan?.workspace) {
         const candidates = child.args?.pack_station ? b.observation.structures : b.observation.targets;
         const escaping = retreating || caveScout && job.plan?.safety === 'retreat';
-        const interrupt = survivalInterrupt(b.observation, { caveScout, retreat: escaping,
+        const interrupt = survivalInterrupt(b.observation, { caveScout, retreat: escaping, walking: child.verb === 'move_to',
           hunt: job.goal.type === 'hunt', combatTarget: job.plan?.combat_target,
           emergencyEscape: job.plan?.emergency_escape,
           opportunisticLoot: child.verb === 'move_to' && !retreating && !job.memory.station_salvage
@@ -204,7 +204,7 @@ export class SurvivalTasks {
     if (child) {
       // A deliberate safety interruption is not a failed resource/path attempt.
       if (child.status !== 'cancelled') job.memory = recordSurvivalResult(job.memory,
-        { ...child, opportunistic_hunt: job.plan?.opportunistic_hunt }, b.observation);
+        { ...child, opportunistic_hunt: job.plan?.opportunistic_hunt, work_landmark: job.plan?.work_landmark }, b.observation);
       if (child.status === 'failed' && child.result?.outcome === 'fault') {
         this.finish(job, 'failed', `Native encounter controller fault: ${child.error ?? 'inspect the client trace'}`, 'fatal');
         b.cancelNative('Native encounter controller fault.');
@@ -253,6 +253,11 @@ export class SurvivalTasks {
     else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason, 'blocked');
     else if (plan.command) {
       const action = b.command(plan.command.verb, plan.command.args, { taskId: job.id });
+      if (action.verb === 'move_to' && plan.startle_target) {
+        const day = b.observation.world.day;
+        const prior = job.memory.startled_gekkos;
+        job.memory.startled_gekkos = { day, ids: [...(prior?.day === day ? prior.ids : []), plan.startle_target].slice(-64) };
+      }
       if (plan.crafting_trip && (['gather', 'hunt'].includes(job.goal.type)
         || (action.verb === 'craft' && job.goal.recipe === action.args.recipe))) {
         job.memory.crafting_trip = plan.crafting_trip.goals;

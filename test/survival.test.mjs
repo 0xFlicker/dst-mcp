@@ -2177,6 +2177,71 @@ test('night science search carries its torch and only establishes light when cra
   assert.equal(planSurvival(state, goal, memory).command.verb, 'craft');
 });
 
+test('a single tossed torch stays on the ground while Wilson does the nearby shopping-list work', () => {
+  const state = nightTorchTravel();
+  state.inventory.items.pop();
+  state.inventory.counts.torch = 1;
+  const torch = state.inventory.equipped.hands;
+  const axe = addItem(state, 'axe');
+  addItem(state, 'carrot', {count: 4, can_eat: true, hunger_value: 12.5, health_value: 1});
+  state.player.hunger.current = 41;
+  state.recipes.spear = recipe('spear', {rope: 1, twigs: 2, flint: 1});
+  state.targets = [{target_id: 'tree', prefab: 'evergreen', action: 'CHOP', products: ['log'], required_tool: 'axe', x: 1, z: 0, distance: 1}];
+  const goal = {type: 'craft', recipe: 'spear'};
+  let memory = createSurvivalMemory(state, goal);
+  memory.pending_gathers = [{type: 'gather', product: 'log', count: 16}];
+  const placed = planSurvival(state, goal, memory);
+  assert.equal(placed.command.verb, 'toss_torch');
+  state.player.hunger.current = 40;
+  state.inventory.items = state.inventory.items.filter(i => i !== torch);
+  state.inventory.equipped = {};
+  state.inventory.counts.torch = 0;
+  state.lights = [{target_id: torch.item_id, prefab: 'torch', x: 0, z: 0, radius: 8}];
+  state.targets.push({target_id: torch.item_id, prefab: 'torch', product: 'torch', action: 'PICKUP', x: 0, z: 0, distance: 0});
+  memory = recordSurvivalResult(memory, {...placed.command, status: 'succeeded', result: {...state.lights[0], lit: true}}, state);
+  assert.deepEqual(planSurvival(state, goal, memory).command, {verb:'equip', args:{item_id: axe.item_id}});
+  state.inventory.equipped.hands = axe;
+  assert.equal(planSurvival(state, goal, memory).command.verb, 'work');
+});
+
+test('grass collection startles a visible Gekko once, then counts only collected drops', () => {
+  const state = observation();
+  state.exploration_points = [{x: 12, z: 0, passable: true}];
+  state.mobs = [{target_id: 'g', prefab: 'grassgekko', x: 10, z: 2, dead: false}];
+  const goal = {type:'gather', product:'cutgrass', count:5};
+  const memory = createSurvivalMemory(state, goal);
+  const approach = planSurvival(state, goal, memory);
+  assert.deepEqual(approach.command, {verb:'move_to', args:{x:10,z:0}});
+  assert.equal(approach.startle_target, 'g');
+  memory.startled_gekkos = {day: state.world.day, ids:['g']};
+  assert.equal(planSurvival(state, goal, memory).startle_target, undefined);
+  state.targets = [{target_id:'grass', prefab:'cutgrass', product:'cutgrass', action:'PICKUP', x:8,z:1,distance:8,approach:{reachable:true}}];
+  assert.deepEqual(planSurvival(state, goal, memory).command, {verb:'harvest', args:{target_id:'grass'}});
+  state.inventory.counts.cutgrass = 5;
+  assert.equal(planSurvival(state, goal, memory).status, 'succeeded');
+  state.inventory.counts.cutgrass = 4;
+  state.targets = [{target_id:'weed', prefab:'tumbleweed', action:'OPEN', products:['twigs','cutgrass'],x:5,z:0,distance:5,approach:{reachable:true}}];
+  assert.deepEqual(planSurvival(state, goal, memory).command, {verb:'open_tumbleweed',args:{target_id:'weed'}});
+  state.targets[0].approach.reachable = false;
+  assert.notEqual(planSurvival(state, goal, memory).command?.verb, 'open_tumbleweed');
+});
+
+test('killer bees on a clear walking leg defer stops without forcing a detour', () => {
+  const state = observation(), destination = {x: 18, z: 0};
+  addItem(state, 'torch', {percent: 1});
+  state.threats = [{target_id: 'bee', prefab: 'killerbee', x: 5, z: 0, distance: 5, targeting_player: true}];
+  state.exploration_points = [{...destination, passable: true}];
+  state.targets = [looseDrop('flint', 1)];
+  const travel = planSurvival(state, {type: 'travel', waypoints: [destination]});
+  assert.deepEqual(travel.command, {verb: 'move_to', args: destination});
+  assert.equal(survivalInterrupt(state, {destination, walking: true, opportunisticLoot: true}), null);
+  const gatherPlan = planSurvival(state, gather);
+  assert.deepEqual(gatherPlan.command, {verb: 'move_to', args: destination});
+  assert.equal(survivalInterrupt(state, {destination: state.targets[0]})?.kind, 'route');
+  state.threats = [];
+  assert.equal(planSurvival(state, gather).command.verb, 'harvest');
+});
+
 test('unavailable technology and prototyper travel do not consume stationary lights', () => {
   const state = nightTorchTravel();
   state.recipes.backpack.can_build = false;
@@ -2917,6 +2982,13 @@ test('a visible rare worksite behind a pond is approached from a different witne
     const flank = planSurvival(state, goal);
     assert.deepEqual(flank.command, { verb: 'move_to', args: { x: 0, z: 12 } });
     assert.equal(flank.return_target.target_id, tree.target_id);
+    let memory = createSurvivalMemory(state, goal);
+    const sameBank = { ...state, player: { ...state.player, z: 12 } };
+    const landing = { ...flank.command, work_landmark: flank.work_landmark, status: 'succeeded' };
+    memory = recordSurvivalResult(memory, landing, sameBank);
+    memory = recordSurvivalResult(memory, landing, sameBank);
+    assert.notEqual(planSurvival(state, goal, memory).return_target?.target_id, tree.target_id,
+      'A second completed visit to the same bank must end that lookout cycle.');
     state.player.z = 12;
     state.targets = [{ ...tree, target_id: 'tree-after-approach', approach: { reachable: true } }];
     const work = planSurvival(state, goal);

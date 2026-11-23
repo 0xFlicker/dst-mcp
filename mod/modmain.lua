@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.12.1"
+local adapter_version = "0.12.2"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -884,6 +884,12 @@ local function observe()
                     record.count = stack and stack:StackSize() or 1
                 end
                 state.targets[#state.targets + 1] = record
+            elseif entity.prefab == "tumbleweed" then
+                local pick = action_for(entity)
+                if pick and pick.action == G.ACTIONS.PICK then
+                    record.action, record.products = "OPEN", {"cutgrass", "twigs"}
+                    state.targets[#state.targets + 1] = record
+                end
             elseif kind then
                 record.action, record.required_tool, record.products = kind, tool, yields
                 record.burnt = entity:HasTag("burnt") or nil
@@ -1228,6 +1234,16 @@ local function visible_loot(x, z, yields)
     return found
 end
 
+local function tumbleweed_drops(x, z, radius)
+    local seen = {}
+    for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, radius)) do
+        if visible(entity) and (entity.prefab == "tumbleweedbreakfx" or entity.replica and entity.replica.inventoryitem) then
+            seen[tostring(entity.GUID)] = entity.prefab
+        end
+    end
+    return seen
+end
+
 -- Completion needs a depleted original target and fresh expected output at
 -- the worksite. In a pig-house fight the resident itself can drop pigskin;
 -- boards or cut stone distinguish the demolished house after the encounter.
@@ -1457,8 +1473,9 @@ local function resume_suspended(e)
     if active.verb == "move_to" then
         if active.avoid_webs then require_web_free_leg(player, active.x, active.z) end
         perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(active.x, 0, active.z)), nil, active.x, active.z)
-    elseif active.verb == "work" or active.verb == "harvest" then
+    elseif active.verb == "work" or active.verb == "harvest" or active.verb == "open_tumbleweed" then
         local target = G.Ents[active.target_id]
+        if active.verb == "open_tumbleweed" and (not target or not target:IsValid()) then return end
         if not target or not target:IsValid() or not visible(target) then error("Suspended resource changed; replan after defense") end
         if active.verb == "work" then
             if active.pack_station and not packable_station(target) then error("Temporary science machine changed while work was suspended") end
@@ -1476,6 +1493,7 @@ end
 combat = new_combat({
     now = now, lifecycle = lifecycle, visible = visible, stop = stop_player, sync = sync_combat_loop,
     active_id = function() return active and active.id end,
+    walking_past_bees = function() return active and active.verb == "move_to" or not active and G.ThePlayer:HasTag("moving") end,
     nearby = function()
         local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
         return G.TheSim:FindEntities(x, 0, z, 35)
@@ -1823,6 +1841,29 @@ local function update_action()
             end
             check_movement_progress(job, true)
         end
+    elseif job.verb == "open_tumbleweed" then
+        local target = G.Ents[job.target_id]
+        if target and target:IsValid() then
+            if not visible(target) then error("Tumbleweed rolled out of sight") end
+            local x, _, z = target.Transform:GetWorldPosition()
+            job.x, job.z = x, z
+            check_movement_progress(job, G.ThePlayer:HasTag("moving"))
+        else
+            local px, _, pz = G.ThePlayer.Transform:GetWorldPosition()
+            if (px-job.x)^2 + (pz-job.z)^2 > 6^2 then error("Tumbleweed disappeared beyond picking distance") end
+            local drops, opened = {}, false
+            for id, prefab in pairs(tumbleweed_drops(job.x, job.z, 6)) do
+                if not job.before[id] then
+                    opened = true
+                    if prefab ~= "tumbleweedbreakfx" then drops[#drops+1] = {target_id=id, prefab=prefab} end
+                end
+            end
+            if opened then
+                finish(job.id, "succeeded", {opened=true, target_id=tostring(job.target_id), drops=drops, collected=false})
+            else
+                job.deadline = math.min(job.deadline, now() + 1.5)
+            end
+        end
     elseif job.verb == "harvest" then
         local data = inventory()
         local count = data.counts[job.product] or 0
@@ -2144,6 +2185,19 @@ local function execute(command)
             from_shard = world.shard, to_shard = destination})
         last_error = nil
         return true
+    elseif command.verb == "open_tumbleweed" then
+        local player = require_player()
+        local target = G.Ents[tonumber(args.target_id)]
+        if not visible(target) or target.prefab ~= "tumbleweed" then error("Choose a currently visible tumbleweed") end
+        local pick = action_for(target)
+        if not pick or pick.action ~= G.ACTIONS.PICK then error("The tumbleweed has no native pick action") end
+        local x, _, z = target.Transform:GetWorldPosition()
+        require_resource_approach(player, x, z, target)
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local job = {id=command.id, verb=command.verb, target_id=target.GUID, x=x, z=z,
+            before=tumbleweed_drops(px, pz, 35), deadline=now()+12}
+        perform(pick, target, x, z)
+        active = job
     elseif command.verb == "harvest" then
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]

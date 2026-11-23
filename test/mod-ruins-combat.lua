@@ -37,6 +37,7 @@ local function fixture()
             return true,gap,gap
         end,
         move=function(x,z) f.moves[#f.moves+1]={x=x,z=z} end,
+        walking_past_bees=function() return f.passing_bees end,
         weapon=function() return {GUID=42,prefab="axe"},true end,
         protect=function() f.protected=(f.protected or 0)+1 end, light=noop,
         axe_state=function() return f.axe_percent and {id=42,percent=f.axe_percent} end,
@@ -57,6 +58,34 @@ local function fixture()
     f.tick=function(seconds) f.time=f.time+(seconds or 0.1); actor:update() end
     f.player,f.actor=p,actor
     return f
+end
+
+do
+    local f=fixture()
+    local bird=f.add("tallbird",2)
+    f.start(bird)
+    f.actor.encounter.disengaging=true
+    bird.shown=false
+    f.player.x=-33.1
+    f.tick()
+    local moves=#f.moves
+    assert(f.actor.encounter.phase=="clearance" and not f.outcome)
+    f.player.x=-32.8
+    f.tick(); f.tick(2.1)
+    assert(f.outcome=="disengaged" and #f.moves==moves and #f.strikes==0,
+        "Small position corrections must not turn a completed escape back toward a lost tallbird")
+end
+
+do
+    local f=fixture()
+    f.add("killerbee",3)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.passing_bees=true
+    f.tick()
+    assert(not f.actor.encounter and #f.strikes==0 and #f.moves==0, "Keep walking past a pursuing killer bee")
+    f.passing_bees=false
+    f.tick(0.2)
+    assert(f.actor.encounter and f.actor.encounter.avoidance and #f.strikes==0, "Step away from a bee while stationary")
 end
 
 for _,species in ipairs({"bishop","knight","rook"}) do

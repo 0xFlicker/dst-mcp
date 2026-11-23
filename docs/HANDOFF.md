@@ -34,6 +34,25 @@ chopped tree remains a valid target for the next tool. Wilson's first PC run
 verified that a 9% pickaxe could finish its remaining swings and DST could
 equip his existing second pickaxe.
 
+When grass is scarce, walk near a Grass Gekko and collect the cut grass it
+sheds. Give an animal that has already been approached time to regrow its
+tail. A rolling tumbleweed can yield grass and twigs. Open it with the
+native pick action, inspect the loose drops, and count each inventory gain.
+Wilson can see pig houses across water. Check the native land approach,
+try a different witnessed angle, and move on after revisiting the same
+bank. Five pig skins in the pack cover the ham bat and four spares once
+the helmet is already equipped.
+Killer bees attack slowly. Follow a clear walking route through them and
+finish the crossing before stopping to harvest, craft, or change equipment.
+
+On the second PC run, a single tossed torch lit a tree, then the travel
+planner repeatedly recovered the torch before Wilson used his axe. The
+recorded night frames now produce an axe equip under the same ground light.
+A separate incident at dawn involved a tallbird lost from view. Wilson
+crossed the 35-unit clearance boundary repeatedly and kept the torch
+equipped until the encounter ended. When a pursuer is lost, escape away
+from its last known position and hold still once clear.
+
 **Cave route from the operator.** Use the cluster of entrances and the blue
 mushtree biome as bearings. Look across the cave map for the ruins. Stone
 land bridges lead from mushtree biomes into mud. On the Nightmare Werepig
