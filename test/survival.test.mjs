@@ -3682,6 +3682,18 @@ test('active transmutation adds nitre to opportunistic science shopping before i
   assert.deepEqual(planSurvival(state, goal).command, { verb: 'move_to', args: { x: 12, z: 0 } }, 'Inactive skill does not create a nitre shopping requirement.');
 });
 
+test('Wilson can finish a rock shortage with spare flint before setting out on another search', () => {
+  const state = observation(), goal = {type: 'gather', product: 'rocks', count: 12};
+  addItem(state, 'torch', {percent: 1});
+  addItem(state, 'pickaxe', {percent: 0.73});
+  Object.assign(state.inventory.counts, {rocks: 11, flint: 11});
+  state.recipes.transmute_rocks = recipe('rocks', {flint: 2});
+  assert.deepEqual(planSurvival(state, goal).command, {verb:'craft', args:{recipe:'transmute_rocks'}});
+  state.inventory.items = state.inventory.items.filter(i => i.prefab !== 'pickaxe');
+  Object.assign(state.inventory.counts, {pickaxe: 0, flint: 2});
+  assert.notEqual(planSurvival(state, goal).command?.args.recipe, 'transmute_rocks');
+});
+
 test('a nonattacking unsupported food-route creature yields to clear alternate food exploration', () => {
   const state = observation();
   addItem(state, 'torch', { percent: 1 });

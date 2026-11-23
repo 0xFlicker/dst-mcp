@@ -1301,7 +1301,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     const recipe = Object.entries(recipes).find(([name, value]) => !value.structure && value.supported !== false
       && (value.product ?? name) === prefab)?.[0];
-    const useRecipe = recipe && !chain.includes(`recipe:${recipe}`);
+    const useRecipe = recipe && !chain.includes(`recipe:${recipe}`) && (recipe !== 'transmute_rocks' || recipes[recipe].can_build
+      && (availableWorkTool('pickaxe') || count(observation, 'flint') >= (ingredients(recipe)[0]?.amount ?? Infinity)
+        + (ingredients('pickaxe').find(i => i.prefab === 'flint')?.amount ?? 0)));
     const conversion = useRecipe && recipe === 'transmute_goldnugget';
     const missingInputs = conversion ? ingredients(recipe).filter(i => count(observation, i.prefab) < i.amount) : [];
     // Convert carried or locally available nitre. A skill alone is no reason

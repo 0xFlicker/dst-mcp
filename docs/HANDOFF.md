@@ -34,6 +34,10 @@ chopped tree remains a valid target for the next tool. Wilson's first PC run
 verified that a 9% pickaxe could finish its remaining swings and DST could
 equip his existing second pickaxe.
 
+On the third expedition Wilson used his unlocked transmutation in the native
+crafting menu. Two flint raised his rock stack from eleven to twelve and
+funded the last cut stone for the Alchemy Engine.
+
 When grass is scarce, walk near a Grass Gekko and collect the cut grass it
 sheds. Give an animal that has already been approached time to regrow its
 tail. A rolling tumbleweed can yield grass and twigs. Open it with the

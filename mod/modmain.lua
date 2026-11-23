@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.12.3"
+local adapter_version = "0.12.4"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -83,7 +83,7 @@ local rock_products = {
     ruins_statue_mage = {"thulecite"}, ruins_statue_mage_nogem = {"thulecite"},
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire",
-    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "goldenaxe", "goldenpickaxe", "lantern", "cookpot", "nightmare_timepiece"}
+    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "transmute_rocks", "goldenaxe", "goldenpickaxe", "lantern", "cookpot", "nightmare_timepiece"}
 local supported_recipes = {}
 for _, name in ipairs(recipe_names) do supported_recipes[name] = true end
 local combat_species = {butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true,
