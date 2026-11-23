@@ -47,6 +47,9 @@ This is a private repository for controlling a real Don't Starve Together **Stea
   butterflies are useful opportunities. Do not attack unrelated mobs for its
   own sake. Natural death/ghost outcomes during combat learning are accepted and
   must be recorded honestly before any authorized retry or rollback.
+- Give rooks room while Wilson is fighting another enemy. If both engage him,
+  back off until he can face one at a time. Use this rule for surface rooks
+  and damaged rooks in the Ruins.
 - Combat iteration uses axe and log suit, normal damage and durability, and
   repeatable low-damage wins against spiders, tallbirds and single beefalo.
   Spider/warrior groups and pairs of beefalo are included. If a second beefalo

@@ -47,9 +47,9 @@ and regression fixtures from these experiments are on the local branch
 `codex/clockwork-dodge-experiments` at `36e4cd8`. Main and the installed
 Steam client use the qualifying 0.11.10 code from `52ec14f`.
 
-The installed game's rook area attack filters out allied wild clockworks
-unless one is targeting the other. When all three target Wilson, lining up
-the bishop or knight in a charge lane can still produce zero collateral.
+In the installed game build, the surface rook and the damaged Ruins rook
+share the same charge attack. It filters out allied wild clockworks unless
+one is targeting the other. Both live rematches used surface rooks.
 
 After the second trio the dedicated server exited cleanly, all 13 restored
 save files matched snapshot 3, and the client and MCP bridge were closed.

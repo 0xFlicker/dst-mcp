@@ -29,10 +29,10 @@ Each species also has a same-species pair and trio fixture.
 * **Knights.** Walk well inside striking range. Aim for two hits before a
   dodge. Use the harmless hostility display to keep swinging, and close the
   gap again when the knight backs away.
-* **Rooks.** When the rook is chasing Wilson, put the other clockworks in
-  its charge path. Record actual impacts and who dealt the damage. At the end
-  of the fight, stand beside a lone rook and hold attack in armor. Report
-  health loss, armor wear, and any collateral separately.
+* **Rooks.** In an expedition, give a rook room while Wilson is fighting
+  another enemy. If they both engage, back off until they separate. For a
+  lone rook trial, stand beside it and hold attack in armor. Record who dealt
+  each hit, Wilson's health loss, armor wear, and any collateral.
 
 In an expedition, keep rook charge lanes away from a pseudoscience station.
 Prepare food on the surface and use visible bulbs and food to replenish
