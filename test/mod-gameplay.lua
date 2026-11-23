@@ -1071,7 +1071,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.12.2" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.12.3" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -3135,6 +3135,17 @@ do
     end
     assert(escaped_landward and sampled_water, "Shoreline origin lost safe escape or known water evidence")
 
+    exchange({id = "click-across-gap", verb = "move_to", args = {x=6,z=0,native_route=true}})
+    pending("click-across-gap")
+    px, pz = -3, 5
+    exchange(nil)
+    pending("click-across-gap")
+    px, pz = 6, 0
+    assert(result(exchange(nil), "click-across-gap").status == "succeeded")
+    px, pz = 0, 0
+    exchange({id = "click-on-water", verb = "move_to", args = {x=2,z=0,native_route=true}})
+    assert(result(exchange(nil), "click-on-water").status == "failed")
+
     local dispatches_before = #dispatched
     exchange({id = "water-gap-harvest", verb = "harvest", args = {target_id = "2420"}})
     packet = exchange(nil)
@@ -3243,6 +3254,15 @@ do
         pending("clear-web-edge")
         px = -6
         assert(result(exchange(nil), "clear-web-edge").status == "succeeded")
+        for _, shard in ipairs({false,true}) do
+            cave, px, pz = shard, -2, 0
+            local id = shard and "cave-web-on-route" or "surface-web-on-route"
+            exchange({id=id, verb="move_to", args={x=5,z=6,native_route=true}})
+            pending(id)
+            px, pz = -1.4, 1
+            local interrupted = result(exchange(nil), id)
+            assert(interrupted.status == "failed" and interrupted.error:find("webbed ground"), interrupted.error)
+        end
         G.TheWorld.GroundCreep, G.CanEntitySeePoint = saved_creep, saved_vision
     end
     G.TheWorld.Map, G.TheWorld.HasTag = saved_map, saved_has_tag

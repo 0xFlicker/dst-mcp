@@ -858,6 +858,28 @@ test('pursuing frogs trigger retreat until genuine clearance then resume useful 
   assert.deepEqual(b.tasks.navigation.blocked, []);
 });
 
+test('a merm winding up directly ahead triggers a flank during a native walk and preserves the travel cursor', () => {
+  const { b, exchange } = harness(), destination = {x: 28, z: 0};
+  const state = observed({threats: [], targets: [], exploration_points: [{x:-12,z:0}, {x:12,z:0}, {x:8,z:9}]});
+  exchange(state);
+  const task = b.tasks.start({type: 'travel', waypoints:[destination]});
+  const first = exchange(state).command;
+  state.threats = [{target_id:'4', prefab:'merm', x:3,z:0, distance:3, targeting_player:true, attacking:false}];
+  assert.equal(exchange(state).command.id, first.id);
+  state.threats[0].attacking = true;
+  exchange(state);
+  assert.equal(b.action(first.id).status, 'cancelled');
+  assert.equal(b.tasks.status(task.id).emergency_retreat, false);
+  const stop = exchange(state).command;
+  const side = exchange(state, [{id:stop.id, status:'succeeded'}]).command;
+  assert.deepEqual(side.args, {x:8,z:9});
+  Object.assign(state.player, side.args);
+  state.threats[0].attacking = false;
+  const resume = exchange(state, [{id:side.id, status:'succeeded'}]).command;
+  assert.deepEqual(resume.args, destination);
+  assert.equal(b.tasks.active.memory.travel.cursor, 0);
+});
+
 test('the cave scout halts a running walk on first sight of a pod or a web', () => {
   for (const prefab of ['monkeybarrel', 'dropperweb']) {
     const { b, exchange } = harness();

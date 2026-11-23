@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { caveScoutSighting } from './cave-forage.mjs';
-import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, avoidedMobs, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, avoidedMobs, passageMobs, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
@@ -149,7 +149,7 @@ export class SurvivalTasks {
         return;
       }
     }
-    const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => threat.prefab !== 'killerbee' && !manageableMobs.has(threat.prefab)
+    const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !passageMobs.has(threat.prefab) && !manageableMobs.has(threat.prefab)
       && !(caveScout && isRuinsThreat(threat))
       && !(job.goal.type === 'hunt' && ['tallbird', 'beefalo'].includes(threat.prefab))
       && !(job.plan?.combat_target != null && String(threat.target_id) === String(job.plan.combat_target))) };
@@ -183,6 +183,7 @@ export class SurvivalTasks {
       if (['harvest', 'open_tumbleweed', 'work', 'move_to', 'attack'].includes(child.verb) || job.plan?.workspace) {
         const candidates = child.args?.pack_station ? b.observation.structures : b.observation.targets;
         const escaping = retreating || caveScout && job.plan?.safety === 'retreat';
+        const destination = child.verb === 'move_to' ? child.args : candidates?.find(target => String(target.target_id) === String(child.args?.target_id));
         const interrupt = survivalInterrupt(b.observation, { caveScout, retreat: escaping, walking: child.verb === 'move_to',
           hunt: job.goal.type === 'hunt', combatTarget: job.plan?.combat_target,
           emergencyEscape: job.plan?.emergency_escape,
@@ -191,9 +192,10 @@ export class SurvivalTasks {
             && !job.plan?.combat_target && !['recover','forage_near_stairs'].includes(job.goal.type),
           failedTargets: job.memory.failed_targets, orders: job.memory,
           workspace: job.plan?.workspace, navigation: this.navigation,
-          destination: child.verb === 'move_to' ? child.args : candidates?.find(target => String(target.target_id) === String(child.args?.target_id)),
+          destination,
           ...(escaping ? { retreatRoute: job.plan?.retreat_route } : {}) });
         if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety)) {
+          if (interrupt.kind === 'passage' && destination) job.memory.passage_destination = {x: destination.x, z: destination.z};
           job.reason = interrupt.reason;
           if (interrupt.terminal) this.finish(job, 'failed', interrupt.reason, health <= 0 ? 'death' : 'blocked');
           b.cancelNative(interrupt.reason);
@@ -231,6 +233,7 @@ export class SurvivalTasks {
       plan = planSurvival(b.observation, job.goal, job.memory);
     }
     job.memory.work_light_materials_day = plan.work_light_materials_day;
+    job.memory.passage_destination = plan.passage_destination;
     if (plan.returning_to_stairs) job.memory.returning_to_stairs = true;
     if (plan.backpack_resolved) job.memory.parked_backpack = null;
     if (plan.station_salvage_outcome) {

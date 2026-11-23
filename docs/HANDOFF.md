@@ -42,8 +42,22 @@ Wilson can see pig houses across water. Check the native land approach,
 try a different witnessed angle, and move on after revisiting the same
 bank. Five pig skins in the pack cover the ham bat and four spares once
 the helmet is already equipped.
-Killer bees attack slowly. Follow a clear walking route through them and
-finish the crossing before stopping to harvest, craft, or change equipment.
+Killer bees attack slowly. Keep walking toward the destination and finish
+the crossing before stopping to harvest, craft, or change equipment. When
+a merm blocks the route, approach to draw its swing. Once it commits, pass
+its flank and resume the original waypoint during its recovery.
+
+The second expedition reached rooted lichen in sight across a cave chasm on
+day 12. Wilson finished his travel food in the red mushtree biome. Both shards
+saved snapshot 15 and the operator retired the run. Mud underfoot, the monkey
+village, the labyrinth and the Guardian still required live verification.
+Click revealed, passable land on the other bank and give the native pathfinder
+time to route around the gap. Confirm arrival from Wilson's position. If the
+click stalls, try another bridge or a different entrance. Avoid visible ground
+webbing on both shards during routine travel. Stock the outward journey
+separately from the one-to-two-day fight reserve and turn toward known food or
+the marked stairs while Wilson still has a return ration. The shopping goal
+`{"type":"provision","hunger":300}` counts carried servings across food types.
 
 On the second PC run, a single tossed torch lit a tree, then the travel
 planner repeatedly recovered the torch before Wilson used his axe. The

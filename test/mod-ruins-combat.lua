@@ -37,7 +37,7 @@ local function fixture()
             return true,gap,gap
         end,
         move=function(x,z) f.moves[#f.moves+1]={x=x,z=z} end,
-        walking_past_bees=function() return f.passing_bees end,
+        travelling=function() return f.passing end,
         weapon=function() return {GUID=42,prefab="axe"},true end,
         protect=function() f.protected=(f.protected or 0)+1 end, light=noop,
         axe_state=function() return f.axe_percent and {id=42,percent=f.axe_percent} end,
@@ -80,10 +80,12 @@ do
     local f=fixture()
     f.add("killerbee",3)
     f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
-    f.passing_bees=true
+    f.passing=true
+    f.add("merm",2).tags.attack=true
     f.tick()
     assert(not f.actor.encounter and #f.strikes==0 and #f.moves==0, "Keep walking past a pursuing killer bee")
-    f.passing_bees=false
+    table.remove(f.nearby)
+    f.passing=false
     f.tick(0.2)
     assert(f.actor.encounter and f.actor.encounter.avoidance and #f.strikes==0, "Step away from a bee while stationary")
 end

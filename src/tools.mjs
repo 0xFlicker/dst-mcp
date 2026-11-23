@@ -15,6 +15,7 @@ const collection = {
 const coordinate = z.number().finite().min(-10000).max(10000);
 const entity = z.string().regex(/^\d+$/);
 const shoppingGoals = [
+  z.object({ type: z.literal('provision'), hunger: z.number().int().min(1).max(1000).describe('Required hunger value in carried, usable food. Wilson’s current hunger does not count.') }),
   z.object({ type: z.literal('gather'), product: z.enum(products), count: z.number().int().min(1).max(80) }),
   z.object({ type: z.literal('craft'), recipe: z.enum(recipes), count: z.number().int().min(1).max(10).default(1) }),
   z.object({ type: z.literal('science_and_backpack') }),
@@ -87,6 +88,7 @@ export function createMcp(bridge) {
   }, args => bridge.command('select_character', args));
   register('dst_move_to', 'One low-level walk to x,z within 64 units, without food/light management. Arrival must be observed. Use dst_task_start with a travel goal for guarded routes; stop an active task before manual control.', {
     x: coordinate, z: coordinate, avoid_webs: z.literal(true).optional().describe('Require a locally lit, revealed land segment clear of spider webbing. Use short steps along a labyrinth bridge edge.'),
+    native_route: z.literal(true).optional().describe('Click revealed passable land and let the native pathfinder route around gaps. Only observed arrival completes the walk.'),
   }, args => bridge.command('move_to', args));
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,

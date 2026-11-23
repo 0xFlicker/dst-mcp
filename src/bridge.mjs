@@ -208,7 +208,8 @@ export class GameBridge {
     const job = {
       id, verb, args, status: 'queued',
       owner_id: gameplay.has(verb) ? playId ?? this.tasks.active?.playId ?? taskId ?? id : null,
-      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : verb === 'cook_meatballs' ? 150000 : (verb === 'join' || verb === 'cave_travel') ? 90000 : 45000),
+      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : verb === 'cook_meatballs' ? 150000
+        : verb === 'move_to' && args.native_route ? 95000 : (verb === 'join' || verb === 'cave_travel') ? 90000 : 45000),
       session: this.session,
       ...(departure ? { departure, expectedArrival, serverName: this.observation.world.server_name } : {}),
     };

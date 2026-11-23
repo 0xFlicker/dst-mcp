@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createSurvivalMemory, planSurvival } from './survival.mjs';
+import { carriedFoodHunger, createSurvivalMemory, planSurvival, resourceNeed } from './survival.mjs';
 import { collectionOrders } from './orders.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
@@ -48,6 +48,8 @@ export function milestoneEvidence(goal, observation) {
   else if (goal.recipe) addRecipe(goal.recipe);
   else if (goal.product) products.add(goal.product);
   return JSON.stringify({
+    ...(goal.type === 'provision' ? { food: carriedFoodHunger(observation), forage: list(observation.targets)
+      .filter(t => t.approach?.reachable !== false && resourceNeed(t.product) === 'food').map(t => t.target_id).sort() } : {}),
     location: [Math.floor((observation.player?.x ?? 0) / 16), Math.floor((observation.player?.z ?? 0) / 16)],
     items: [...products].sort().map(name => [name, count(observation, name)]),
     full: observation.inventory?.full === true,
@@ -62,6 +64,7 @@ export function milestoneEvidence(goal, observation) {
 }
 
 function milestoneMet(goal, observation, navigation) {
+  if (goal.type === 'provision') return carriedFoodHunger(observation) >= goal.hunger;
   const structures = [...list(observation.structures), ...list(navigation.structures)];
   if (goal.type === 'science_and_backpack') return observation.inventory?.equipped?.body?.prefab === 'backpack'
     && (observation.recipes?.researchlab?.buffered || observation.recipes?.researchlab2?.buffered

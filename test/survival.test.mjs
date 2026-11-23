@@ -146,6 +146,48 @@ test('lichen scout follows the light flower and stalagmite boundary in either di
   }
 });
 
+test('a sighting across a chasm leads to a native landing click and a failed landing is not repeated', () => {
+  const state = caveScoutState(), goal = {type: 'scout', prefab: 'monkeybarrel'};
+  const landing = {x: 29, z: 3};
+  state.structures = [{prefab: 'lichen', x: 31, z: 3, target_id: 'plant', route_landing: landing}];
+  const memory = createSurvivalMemory(state, goal);
+  const step = planSurvival(state, goal, memory);
+  assert.deepEqual(step.command, {verb: 'move_to', args: {...landing, native_route: true}});
+  assert.equal(step.status, 'running');
+  memory.failed_moves.push(landing);
+  assert.notDeepEqual(planSurvival(state, goal, memory).command, step.command);
+});
+
+test('a deep search collects reachable food or turns for its own stairs with a reserve still in hand', () => {
+  const state = caveScoutState();
+  const stairs = {x: -20, z: 0, world_key: '["cavern","caves"]'};
+  const memory = createSurvivalMemory(state, lichenScout, {...createNavigation(), cave_links: [{caves: stairs}]});
+  addItem(state, 'carrot', {count: 2, can_eat: true, hunger_value: 12.5});
+  const forage = {target_id: '64', prefab: 'lichen', product: 'cutlichen', action: 'PICK', x: 14, z: 0, distance: 14, approach: {reachable: true}};
+  const goal = {type: 'scout', prefab: 'dropperweb'};
+  state.targets = [forage];
+  assert.deepEqual(planSurvival(state, goal, memory).command, {verb: 'harvest', args: {target_id: '64'}});
+  state.targets = [];
+  const back = planSurvival(state, goal, memory);
+  assert.equal(back.returning_to_stairs, true);
+  assert.equal(back.command.args.x, stairs.x);
+  state.player.x = stairs.x;
+  state.structures = [{...stairs, prefab: 'cave_exit', travel_available: true}];
+  assert.match(planSurvival(state, goal, memory).reason, /Restock food/);
+});
+
+test('expedition provisions count mixed food in the pack and exclude a full belly and reserved raw meat', () => {
+  const state = observation(), goal = {type: 'provision', hunger: 300};
+  state.player.hunger.current = 150;
+  addItem(state, 'torch', {percent: 1});
+  addItem(state, 'meatballs', {count: 4, can_eat: true, hunger_value: 62.5});
+  addItem(state, 'meat', {count: 2, can_eat: true, hunger_value: 25});
+  state.targets = [looseDrop('carrot', 2)];
+  assert.deepEqual(planSurvival(state, goal).command, {verb: 'harvest', args: {target_id:'carrot'}});
+  addItem(state, 'carrot', {count: 4, can_eat: true, hunger_value: 12.5});
+  assert.equal(planSurvival(state, goal).status, 'succeeded');
+});
+
 test('lichen boundary confidence requires distinct, separated patches on both sides', () => {
   const flowers = [-6, 0, 6].map(z => ({ prefab: 'flower_cave_triple', x: -10, z }));
   const rocks = [-6, 0, 6].map(z => ({ prefab: 'stalagmite_med', x: 10, z }));
@@ -2240,6 +2282,27 @@ test('killer bees on a clear walking leg defer stops without forcing a detour', 
   assert.equal(survivalInterrupt(state, {destination: state.targets[0]})?.kind, 'route');
   state.threats = [];
   assert.equal(planSurvival(state, gather).command.verb, 'harvest');
+});
+
+test('Wilson baits a head-on merm swing, takes a forward flank and resumes the original waypoint', () => {
+  const state = observation(), destination = {x: 20, z: 0};
+  addItem(state, 'torch', {percent: 1});
+  const merm = {target_id: '17', prefab: 'merm', x: 3, z: 0, distance: 3, targeting_player: true, attacking: false};
+  state.threats = [merm];
+  state.exploration_points = [{x: -12,z: 0}, {x: 12,z: 0}, {x: 8.5,z: 8.5}];
+  const goal = {type: 'travel', waypoints: [destination]};
+  const memory = createSurvivalMemory(state, goal);
+  assert.deepEqual(planSurvival(state, goal, memory).command, {verb: 'move_to', args: destination});
+  assert.equal(survivalInterrupt(state, {destination, walking: true}), null);
+  merm.attacking = true;
+  assert.equal(survivalInterrupt(state, {destination, walking: true}).kind, 'passage');
+  const dodge = planSurvival(state, goal, memory);
+  assert.deepEqual(dodge.command, {verb: 'move_to', args: {x: 8.5, z: 8.5}});
+  Object.assign(state.player, dodge.command.args);
+  merm.attacking = false;
+  const after = recordSurvivalResult(memory, {...dodge.command, status:'succeeded'}, state);
+  assert.equal(after.travel.cursor, 0);
+  assert.deepEqual(planSurvival(state, goal, after).command, {verb: 'move_to', args: destination});
 });
 
 test('unavailable technology and prototyper travel do not consume stationary lights', () => {

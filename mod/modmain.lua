@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.12.2"
+local adapter_version = "0.12.3"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -573,6 +573,12 @@ local function land_passability(map, x, z)
     return not not passable, not not overhang
 end
 
+local function visible_web(player, x, z)
+    local creep = G.TheWorld and G.TheWorld.GroundCreep
+    if creep and player and player.player_classified and player.CanSeePointOnMiniMap and player:CanSeePointOnMiniMap(x, 0, z)
+        and G.CanEntitySeePoint and G.CanEntitySeePoint(player, x, 0, z) then return not not creep:OnCreep(x, 0, z) end
+end
+
 local function terrain_at(map, x, z, passable, overhang)
     local tile = map.GetTileAtPoint and map:GetTileAtPoint(x, 0, z)
     local name = tile ~= nil and G.INVERTED_WORLD_TILES and G.INVERTED_WORLD_TILES[tile]
@@ -582,13 +588,8 @@ local function terrain_at(map, x, z, passable, overhang)
         or tile ~= nil and G.GROUND_ROADWAYS and G.GROUND_ROADWAYS[tile] or false
     local terrain_class = overhang and "shore" or name and name:sub(1, 6) == "OCEAN_" and "water"
         or name and terrain_classes[name:upper()] or "other"
-    local web
-    local world = G.TheWorld
-    if world and world.GroundCreep and world.HasTag and world:HasTag("cave") and G.CanEntitySeePoint and G.CanEntitySeePoint(G.ThePlayer, x, 0, z) then
-        web = not not world.GroundCreep:OnCreep(x, 0, z)
-    end
     return {x = x, z = z, tile = tile, terrain_type = name, terrain_class = terrain_class,
-        road = not not road, passable = passable, overhang = not not overhang, web = web}
+        road = not not road, passable = passable, overhang = not not overhang, web = visible_web(G.ThePlayer, x, z)}
 end
 
 local function resource_approach(player, x, z, avoid_webs)
@@ -608,12 +609,9 @@ local function resource_approach(player, x, z, avoid_webs)
             local reason = map:IsOceanAtPoint(sx, 0, sz, true) and "water" or "blocked"
             return {reachable = false, reason = reason, x = last_x, z = last_z}
         end
-        if avoid_webs then
-            if not G.TheWorld.GroundCreep or not G.CanEntitySeePoint or not G.CanEntitySeePoint(player, sx, 0, sz) then
-                return {reachable = false, reason = "outside current light"}
-            end
-            if G.TheWorld.GroundCreep:OnCreep(sx, 0, sz) then return {reachable = false, reason = "webbed ground"} end
-        end
+        local web = visible_web(player, sx, sz)
+        if web and (step > 0 or avoid_webs) then return {reachable = false, reason = "webbed ground"} end
+        if avoid_webs and web == nil then return {reachable = false, reason = "outside current light"} end
         last_x, last_z = sx, sz
     end
     return {reachable = true, reason = "clear", x = x, z = z}
@@ -622,6 +620,14 @@ end
 local function require_web_free_leg(player, x, z)
     local approach = resource_approach(player, x, z, true)
     if not approach.reachable then error("Choose another bridge-edge step: " .. approach.reason) end
+end
+
+-- Only inspect the destination on the revealed map. DST owns the route around
+-- water and cave voids, including detours through unseen ground.
+local function route_landing(player, x, z)
+    local map = G.TheWorld and G.TheWorld.Map
+    if map and player.player_classified and player.CanSeePointOnMiniMap and player:CanSeePointOnMiniMap(x, 0, z)
+        and land_passability(map, x, z) and not visible_web(player, x, z) then return {x = x, z = z} end
 end
 
 -- Validate a place to stand within prototyping range. The station's own
@@ -902,6 +908,11 @@ local function observe()
             end
             if entity.prefab == "burntground" then scorch_marks[#scorch_marks + 1] = record end
             if structure_names[entity.prefab] or site_landmarks[entity.prefab] then
+                if entity.prefab == "lichen" or entity.prefab == "monkeybarrel" or entity.prefab == "pighouse" or entity.prefab == "pighead" then
+                    local gap = math.max(0.01, record.distance)
+                    record.route_landing = route_landing(player, tx + 2.5*(x-tx)/gap, tz + 2.5*(z-tz)/gap)
+                        or route_landing(player, tx, tz)
+                end
                 if cave_destinations[entity.prefab] then
                     record.travel_available = action_for(entity, "MIGRATE") ~= nil
                     record.map_visible = player.CanSeePointOnMiniMap ~= nil and player.player_classified ~= nil
@@ -975,11 +986,25 @@ local function observe()
             local passable, overhang = land_passability(map, x, z)
             state.terrain = terrain_at(map, x, z, passable, overhang)
         end
+        if state.world and state.world.shard == "caves" and state.terrain and state.terrain.terrain_class ~= "mud" then
+            state.mud_landings = {}
+            for direction = 0, 7 do
+                local angle = direction * math.pi / 4
+                for radius = 12, 36, 8 do
+                    local sx, sz = x + radius*math.cos(angle), z + radius*math.sin(angle)
+                    local landed = route_landing(player, sx, sz)
+                    if landed and terrain_at(map, sx, sz, true).terrain_class == "mud" then
+                        state.mud_landings[#state.mud_landings+1] = landed
+                        break
+                    end
+                end
+            end
+        end
         for step = 0, 7 do
             local angle, passable = step * math.pi / 4, true
             for distance = 2, 12, 2 do
                 local px, pz = x + distance * math.cos(angle), z + distance * math.sin(angle)
-                if not player:CanSeePointOnMiniMap(px, 0, pz) or not land_passability(map, px, pz) then passable = false; break end
+                if not player:CanSeePointOnMiniMap(px, 0, pz) or not land_passability(map, px, pz) or visible_web(player, px, pz) then passable = false; break end
             end
             if passable then
                 local tx, tz = x + 12 * math.cos(angle), z + 12 * math.sin(angle)
@@ -1493,7 +1518,10 @@ end
 combat = new_combat({
     now = now, lifecycle = lifecycle, visible = visible, stop = stop_player, sync = sync_combat_loop,
     active_id = function() return active and active.id end,
-    walking_past_bees = function() return active and active.verb == "move_to" or not active and G.ThePlayer:HasTag("moving") end,
+    travelling = function()
+        return active and (active.verb == "move_to" or combat.owner_id ~= nil and combat.owner_id ~= active.id and not combat.encounter)
+            or not active and (combat.owner_id ~= nil or G.ThePlayer:HasTag("moving"))
+    end,
     nearby = function()
         local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
         return G.TheSim:FindEntities(x, 0, z, 35)
@@ -1828,6 +1856,25 @@ local function update_action()
         finish(job.id, "failed", nil, "Player left the active world")
     elseif job.verb == "move_to" then
         local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
+        -- Follow the actual movement tangent. A chord from here to the click
+        -- can cross a chasm even when the game is routing around its rim.
+        local on_web = visible_web(G.ThePlayer, x, z)
+        if on_web and not job.on_web then error("Walking route entered visible webbed ground; choose a clear side") end
+        if not job.avoid_webs and job.walk_x and not on_web then
+            local dx, dz = x - job.walk_x, z - job.walk_z
+            local length = math.sqrt(dx*dx + dz*dz)
+            if length >= 0.1 then
+                local ahead = math.min(3, math.sqrt((x-job.x)^2 + (z-job.z)^2))
+                for i = 1, math.ceil(ahead) do
+                    local step = math.min(i, ahead) / length
+                    if visible_web(G.ThePlayer, x+dx*step, z+dz*step) then
+                        error("Walking route reaches visible webbed ground; choose a clear side")
+                    end
+                end
+            end
+        end
+        job.on_web = on_web
+        job.walk_x, job.walk_z = x, z
         if (x - job.x)^2 + (z - job.z)^2 <= 1 then
             finish(job.id, "succeeded", {x = x, z = z})
         else
@@ -2163,11 +2210,14 @@ local function execute(command)
             or math.abs(args.x) > 10000 or math.abs(args.z) > 10000 then error("Invalid destination coordinates") end
         local px, _, pz = player.Transform:GetWorldPosition()
         if (args.x - px)^2 + (args.z - pz)^2 > 64^2 then error("Destination is more than 64 world units away; use shorter waypoints") end
+        if args.native_route and not route_landing(player, args.x, args.z) then error("Choose a revealed, passable land destination clear of visible webs") end
+        if visible_web(player, args.x, args.z) then error("Destination is webbed ground; choose a clear side") end
         if args.avoid_webs then require_web_free_leg(player, args.x, args.z) end
         local action = G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(args.x, 0, args.z))
         perform(action, nil, args.x, args.z)
         active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z,
-            avoid_webs = args.avoid_webs, deadline = now() + 30}
+            walk_x = px, walk_z = pz, on_web = visible_web(player, px, pz),
+            avoid_webs = args.avoid_webs, deadline = now() + (args.native_route and 90 or 30)}
     elseif command.verb == "cave_travel" then
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]
