@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isTransientBusyFailure, manageableMobs, avoidedMobs, resourceNeed, isRuinsThreat, isLichenScout } from './survival.mjs';
+import { caveScoutSighting } from './cave-forage.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, avoidedMobs, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
@@ -138,7 +139,16 @@ export class SurvivalTasks {
       b.cancelNative('Survivor death ended the task.');
       return;
     }
-    const caveScout = isLichenScout(job.goal) && b.observation.world?.shard === 'caves';
+    const caveScout = isCaveScout(job.goal) && b.observation.world?.shard === 'caves';
+    if (caveScout && child?.verb === 'move_to' && !terminal.has(child.status)) {
+      const sighting = caveScoutSighting(b.observation, job.goal);
+      if (sighting) {
+        job.plan = sighting;
+        b.cancelNative(sighting.reason);
+        this.finish(job, 'succeeded', sighting.reason);
+        return;
+      }
+    }
     const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !manageableMobs.has(threat.prefab)
       && !(caveScout && isRuinsThreat(threat))
       && !(job.goal.type === 'hunt' && ['tallbird', 'beefalo'].includes(threat.prefab))
@@ -200,13 +210,13 @@ export class SurvivalTasks {
         b.cancelNative('Native encounter controller fault.');
         return;
       }
-      if (child.status === 'failed' && child.verb !== 'attack' && !isTransientBusyFailure(child)) {
+      if (child.status === 'failed' && child.verb !== 'attack' && !isRetryableActionFailure(child)) {
         this.navigation = blockNavigationEdge(this.navigation, job.plan?.navigation);
         if (child.args?.target_id) this.navigation = forgetNavigationTarget(this.navigation, child.args.target_id);
         if (job.plan?.scout_den) job.memory.failed_scout_dens =
           [...new Set([...(job.memory.failed_scout_dens ?? []), job.plan.scout_den])].slice(-32);
       }
-      if (!isTransientBusyFailure(child)) this.navigation = recordNavigationResult(this.navigation, child, b.observation, job.plan, resourceNeed(child.result?.product));
+      if (!isRetryableActionFailure(child)) this.navigation = recordNavigationResult(this.navigation, child, b.observation, job.plan, resourceNeed(child.result?.product));
       if (this.navigationKey) b.navigationStore.set(this.navigationKey, snapshotNavigation(this.navigation));
       job.memory.navigation = this.navigation;
       job.history.push(b.publicAction(child));

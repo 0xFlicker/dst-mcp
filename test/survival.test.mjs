@@ -2925,24 +2925,27 @@ test('a visible rare worksite behind a pond is approached from a different witne
   }
 });
 
-test('almost-spent work tools are replaced when affordable and the fresh owned tool is equipped', () => {
+test('work uses the most worn usable tool, resumes a partially worked rock, and replaces the last broken tool', () => {
   const state = observation();
   addItem(state, 'torch');
   const worn = addItem(state, 'pickaxe', { percent: 0.02, location: 'equipped', equipped: 'hands' });
   Object.assign(state.inventory.counts, { twigs: 8, flint: 2 });
   state.targets = [{ target_id: 'rock', prefab: 'rock1', products: ['rocks'], action: 'MINE', x: 1, z: 0, distance: 1 }];
   const goal = { type: 'gather', product: 'rocks', count: 1 };
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'pickaxe' } });
+  const mine = { verb: 'work', args: { target_id: 'rock' } };
+  assert.deepEqual(planSurvival(state, goal).command, mine);
   const fresh = addItem(state, 'pickaxe', { percent: 1 });
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: fresh.item_id } });
-  state.inventory.items = state.inventory.items.filter(item => item !== fresh);
+  state.inventory.equipped.hands = fresh;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: worn.item_id } });
+  state.inventory.items = state.inventory.items.filter(item => item !== worn);
   state.inventory.counts.pickaxe = 1;
-  state.inventory.counts.flint = 0;
-  state.inventory.equipped.hands = worn;
-  assert.equal(planSurvival(state, goal).command.verb, 'work', 'A usable worn tool is retained when replacement materials are unavailable.');
-  state.targets.push({ target_id: 'spare-flint', prefab: 'flint', product: 'flint', action: 'PICKUP', x: 3, z: 0, distance: 3 });
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'spare-flint' } },
-    'Nearby replacement-tool ingredients are collected before the worn tool breaks.');
+  const memory = recordSurvivalResult(createSurvivalMemory(state, goal), { ...mine, status: 'failed',
+    error: 'Work tool broke or was unequipped; controls released' }, state);
+  assert.deepEqual(planSurvival(state, goal, memory).command, mine);
+  state.inventory.items = state.inventory.items.filter(item => item !== fresh);
+  state.inventory.counts.pickaxe = 0;
+  delete state.inventory.equipped.hands;
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'craft', args: { recipe: 'pickaxe' } });
 });
 
 test('alchemy dependencies refine normally, approach science, then enable level-two recipes', () => {
@@ -4147,6 +4150,23 @@ test('green and blue mushroom orders choose native renewable picks or explicit s
     state.targets = [looseDrop(product, 3)];
     assert.equal(planSurvival(state, goal, { sources: { [prefab]: 'off' } }).command.verb, 'harvest');
   }
+});
+
+test('a nearby touchstone pig head supplies twigs or pigskin during travel with a carried hammer', () => {
+  const state = observation();
+  addItem(state, 'torch');
+  const hammer = addItem(state, 'hammer', { equipped: 'hands' });
+  state.targets = [{ target_id: 'head', prefab: 'pighead', action: 'HAMMER', required_tool: 'hammer',
+    products: ['pigskin', 'twigs'], x: 2, z: 3, approach: { reachable: true } }];
+  const goal = { type: 'travel', waypoints: [{ x: 18, z: 0 }] };
+  const walking = { destination: goal.waypoints[0], opportunisticLoot: true };
+  const twigsOnly = { standing_orders: { pigskin: 0, twigs: 20 } };
+  assert.equal(survivalInterrupt(state, { ...walking, orders: twigsOnly })?.kind, 'loot');
+  assert.deepEqual(planSurvival(state, goal, twigsOnly).command, { verb: 'work', args: { target_id: 'head' } });
+  assert.equal(survivalInterrupt(state, { ...walking, orders: { sources: { pighead: false } } }), null);
+  state.inventory.items = state.inventory.items.filter(item => item !== hammer);
+  delete state.inventory.equipped.hands;
+  assert.equal(survivalInterrupt(state, walking), null);
 });
 
 test('living logs remain on the shopping list through chopping, digging the stump and collecting observed drops', () => {

@@ -5,6 +5,36 @@ const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
 const list = value => Array.isArray(value) ? value : [];
 
+export const caveScouts = {
+  lichen: { sighting: 'Wilson sees a rooted cave lichen plant.', search: 'Look for cave lichen along witnessed mud and the boundary between light flowers and stalagmites.' },
+  monkeybarrel: { sighting: 'Wilson sees a Splumonkey Pod.', search: 'Look beyond the lichen for a Splumonkey village.' },
+  dropperweb: { sighting: 'Wilson sees a Dangling Depth Dweller web.', search: 'Look beyond the village for the cobblestone road through the mud and the webbed bridges.' },
+};
+
+export function caveScoutSighting(observation, goal) {
+  if (goal?.type !== 'scout' || !Object.hasOwn(caveScouts, goal.prefab) || observation.world?.shard !== 'caves' || !point(observation.player)) return null;
+  const site = [...list(observation.structures), ...list(observation.targets)].find(s => s.prefab === goal.prefab
+    && s.target_id && point(s) && distance(s, observation.player) <= 35);
+  return site ? { status: 'succeeded', reason: caveScouts[goal.prefab].sighting,
+    target: { prefab: site.prefab, target_id: String(site.target_id), x: site.x, z: site.z } } : null;
+}
+
+export function caveSearchInterest(observation, navigation, prefab) {
+  if (prefab === 'lichen') return lichenSearchInterest(observation, navigation);
+  const landmarks = [...list(observation.structures), ...list(navigation?.structures)].filter(point);
+  const lichen = landmarks.filter(s => s.prefab === 'lichen');
+  const pods = landmarks.filter(s => s.prefab === 'monkeybarrel');
+  const nearest = (sites, p) => sites.reduce((min, site) => Math.min(min, distance(site, p)), Infinity);
+  return candidate => {
+    const mud = candidate.terrain_type === 'MUD' || candidate.terrain_class === 'mud';
+    if (prefab === 'monkeybarrel') return (mud ? 32 : 0) + Math.max(0, 24 - nearest(lichen, candidate) / 3);
+    const ruinsFloor = /^(BRICK|TILES|TRIM)(?:_GLOW)?$/.test(candidate.terrain_type);
+    const road = candidate.road || candidate.terrain_type === 'ROAD';
+    return (road ? 65 : 0) + (mud ? 30 : 0) + (ruinsFloor ? 42 : 0)
+      + Math.max(0, 18 - nearest(pods, candidate) / 5);
+  };
+}
+
 // Rank destinations already supplied by the visible survey or the walked graph.
 // Nothing here creates a movement edge or declares the ruins discovered.
 export function lichenSearchInterest(observation, navigation) {

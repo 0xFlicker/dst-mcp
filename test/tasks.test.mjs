@@ -858,6 +858,24 @@ test('pursuing frogs trigger retreat until genuine clearance then resume useful 
   assert.deepEqual(b.tasks.navigation.blocked, []);
 });
 
+test('the cave scout halts a running walk on first sight of a pod or a web', () => {
+  for (const prefab of ['monkeybarrel', 'dropperweb']) {
+    const { b, exchange } = harness();
+    const state = observed({ world: { id: 'under', shard: 'caves', day: 4, phase: 'day' }, targets: [], structures: [],
+      threats: [], exploration_points: [{ x: 12, z: 0, passable: true, terrain_type: 'MUD' }] });
+    state.inventory.equipped.hands = state.inventory.items[0];
+    exchange(state);
+    const job = b.tasks.start({ type: 'scout', prefab });
+    const walk = exchange(state).command;
+    assert.equal(walk.verb, 'move_to');
+    state.structures = [{ prefab, target_id: 'visible', x: 7, z: 0 }];
+    exchange(state);
+    assert.equal(b.action(walk.id).status, 'cancelled');
+    assert.equal(b.tasks.status(job.id).status, 'succeeded');
+    assert.equal(b.tasks.status(job.id).plan.target.target_id, 'visible');
+  }
+});
+
 test('a blocked cave scout resumes after a pursuing shadow moves without a manual task restart', () => {
   const {b,exchange}=harness();
   const state=observed({world:{id:'under',shard:'caves',day:8,phase:'day'}, targets:[], structures:[], threats:[],

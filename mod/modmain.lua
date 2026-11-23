@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.11.10"
+local adapter_version = "0.12.1"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -60,6 +60,8 @@ local products = {
     torch = "torch", lantern = "lantern", lightbulb = "lightbulb", charcoal = "charcoal", meatballs = "meatballs", meat = "meat", pigskin = "pigskin", boards = "boards", cutstone = "cutstone",
     transistor = "transistor", livinglog = "livinglog", green_cap = "green_cap", blue_cap = "blue_cap",
     lichen = "cutlichen", cutlichen = "cutlichen", cave_banana_tree = "cave_banana", cave_banana = "cave_banana",
+    thulecite = "thulecite", nightmarefuel = "nightmarefuel", redgem = "redgem", bluegem = "bluegem",
+    purplegem = "purplegem", yellowgem = "yellowgem", orangegem = "orangegem", greengem = "greengem",
 }
 local mushroom_caps = {green_mushroom = "green_cap", blue_mushroom = "blue_cap"}
 for prefab, cap in pairs(mushroom_caps) do products[prefab] = cap end
@@ -77,9 +79,11 @@ local rock_products = {
     rock1 = {"rocks", "flint", "nitre"}, rock2 = {"rocks", "flint", "goldnugget"},
     cave_entrance = {"rocks", "flint"},
     rock_flintless = {"rocks"}, rock_flintless_med = {"rocks"}, rock_flintless_low = {"rocks"},
+    ruins_statue_head = {"thulecite"}, ruins_statue_head_nogem = {"thulecite"},
+    ruins_statue_mage = {"thulecite"}, ruins_statue_mage_nogem = {"thulecite"},
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire",
-    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "goldenaxe", "goldenpickaxe", "lantern", "cookpot"}
+    "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "goldenaxe", "goldenpickaxe", "lantern", "cookpot", "nightmare_timepiece"}
 local supported_recipes = {}
 for _, name in ipairs(recipe_names) do supported_recipes[name] = true end
 local combat_species = {butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true,
@@ -98,6 +102,7 @@ local cave_destinations = {cave_entrance_open = "caves", cave_exit = "surface"}
 local site_landmarks = {multiplayer_portal = true, multiplayer_portal_moonrock = true, wormhole = true,
     cave_entrance = true, cave_entrance_open = true, cave_exit = true, rock_moon = true, rock_moon_shell = true,
     lichen = true, daywalker_pillar = true, mushtree_tall = true, mushtree_medium = true, mushtree_small = true,
+    monkeybarrel = true, dropperweb = true, ancient_altar = true, ancient_altar_broken = true,
     stalagmite = true, stalagmite_full = true, stalagmite_med = true, stalagmite_low = true,
     stalagmite_tall = true, stalagmite_tall_full = true, stalagmite_tall_med = true, stalagmite_tall_low = true}
 for prefab in pairs(bulb_plants) do site_landmarks[prefab] = true end
@@ -577,11 +582,16 @@ local function terrain_at(map, x, z, passable, overhang)
         or tile ~= nil and G.GROUND_ROADWAYS and G.GROUND_ROADWAYS[tile] or false
     local terrain_class = overhang and "shore" or name and name:sub(1, 6) == "OCEAN_" and "water"
         or name and terrain_classes[name:upper()] or "other"
+    local web
+    local world = G.TheWorld
+    if world and world.GroundCreep and world.HasTag and world:HasTag("cave") and G.CanEntitySeePoint and G.CanEntitySeePoint(G.ThePlayer, x, 0, z) then
+        web = not not world.GroundCreep:OnCreep(x, 0, z)
+    end
     return {x = x, z = z, tile = tile, terrain_type = name, terrain_class = terrain_class,
-        road = not not road, passable = passable, overhang = not not overhang}
+        road = not not road, passable = passable, overhang = not not overhang, web = web}
 end
 
-local function resource_approach(player, x, z)
+local function resource_approach(player, x, z, avoid_webs)
     local map = G.TheWorld and G.TheWorld.Map
     if not map or not player.CanSeePointOnMiniMap or not player.player_classified then
         return {reachable = false, reason = "unrevealed"}
@@ -598,9 +608,20 @@ local function resource_approach(player, x, z)
             local reason = map:IsOceanAtPoint(sx, 0, sz, true) and "water" or "blocked"
             return {reachable = false, reason = reason, x = last_x, z = last_z}
         end
+        if avoid_webs then
+            if not G.TheWorld.GroundCreep or not G.CanEntitySeePoint or not G.CanEntitySeePoint(player, sx, 0, sz) then
+                return {reachable = false, reason = "outside current light"}
+            end
+            if G.TheWorld.GroundCreep:OnCreep(sx, 0, sz) then return {reachable = false, reason = "webbed ground"} end
+        end
         last_x, last_z = sx, sz
     end
     return {reachable = true, reason = "clear", x = x, z = z}
+end
+
+local function require_web_free_leg(player, x, z)
+    local approach = resource_approach(player, x, z, true)
+    if not approach.reachable then error("Choose another bridge-edge step: " .. approach.reason) end
 end
 
 -- Validate a place to stand within prototyping range. The station's own
@@ -1434,6 +1455,7 @@ local function resume_suspended(e)
     active.movement_progress = nil
     local player = G.ThePlayer
     if active.verb == "move_to" then
+        if active.avoid_webs then require_web_free_leg(player, active.x, active.z) end
         perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(active.x, 0, active.z)), nil, active.x, active.z)
     elseif active.verb == "work" or active.verb == "harvest" then
         local target = G.Ents[active.target_id]
@@ -1576,6 +1598,29 @@ combat = new_combat({
         controller.remote_controls[G.CONTROL_PRIMARY]=0
     end,
     release_attack = release_combat_attack,
+    protect = function()
+        local player = G.ThePlayer
+        if player.components.playercontroller:IsBusy() or inventory_busy(player) then return end
+        local data = inventory()
+        for _, item in pairs(data.equipped) do
+            if (item.prefab == "footballhat" or item.prefab == "armorwood") and item.percent ~= 0 then return end
+        end
+        local suit
+        for _, item in ipairs(data.items) do
+            if item.prefab == "footballhat" and item.percent ~= 0 then
+                native_item_action(G.Ents[tonumber(item.item_id)], "EQUIP")
+                return
+            end
+            if item.prefab == "armorwood" and item.percent ~= 0 then suit = item end
+        end
+        if suit then
+            if combat_world_phase() == "night" and not held_combat_light() then
+                local portable = best_portable_light(data)
+                if portable and portable.location == "backpack" then equip_combat_light(); return end
+            end
+            native_item_action(G.Ents[tonumber(suit.item_id)], "EQUIP")
+        end
+    end,
     axe_state = function()
         local item=G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
         local classified=item and item.prefab=="axe" and item.replica.inventoryitem and item.replica.inventoryitem.classified
@@ -1676,8 +1721,8 @@ local function install_manual_takeover()
     end
     local controls = {"CONTROL_MOVE_UP","CONTROL_MOVE_DOWN","CONTROL_MOVE_LEFT","CONTROL_MOVE_RIGHT",
         "CONTROL_ATTACK","CONTROL_ACTION","CONTROL_PRIMARY","CONTROL_SECONDARY","CONTROL_CONTROLLER_ATTACK",
-        "CONTROL_CONTROLLER_ACTION","CONTROL_CONTROLLER_ALTACTION","CONTROL_CONTROLLER_USE_ITEM_ON_SELF",
-        "CONTROL_CONTROLLER_USE_ITEM_ON_SCENE","CONTROL_CONTROLLER_DROP","CONTROL_DROP"}
+        "CONTROL_CONTROLLER_ACTION","CONTROL_CONTROLLER_ALTACTION","CONTROL_INVENTORY_USEONSELF",
+        "CONTROL_INVENTORY_USEONSCENE","CONTROL_INVENTORY_DROP"}
     input.OnControl = function(this,control,down,...)
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
         if down and not inspecting_map() and (combat.owner_id or combat.encounter) then
@@ -1768,6 +1813,14 @@ local function update_action()
         if (x - job.x)^2 + (z - job.z)^2 <= 1 then
             finish(job.id, "succeeded", {x = x, z = z})
         else
+            if job.avoid_webs then
+                local approach = resource_approach(G.ThePlayer, job.x, job.z, true)
+                if not approach.reachable then
+                    stop_player()
+                    finish(job.id, "failed", nil, "Bridge-edge step interrupted: " .. approach.reason)
+                    return
+                end
+            end
             check_movement_progress(job, true)
         end
     elseif job.verb == "harvest" then
@@ -2069,9 +2122,11 @@ local function execute(command)
             or math.abs(args.x) > 10000 or math.abs(args.z) > 10000 then error("Invalid destination coordinates") end
         local px, _, pz = player.Transform:GetWorldPosition()
         if (args.x - px)^2 + (args.z - pz)^2 > 64^2 then error("Destination is more than 64 world units away; use shorter waypoints") end
+        if args.avoid_webs then require_web_free_leg(player, args.x, args.z) end
         local action = G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(args.x, 0, args.z))
         perform(action, nil, args.x, args.z)
-        active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z, deadline = now() + 30}
+        active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z,
+            avoid_webs = args.avoid_webs, deadline = now() + 30}
     elseif command.verb == "cave_travel" then
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]

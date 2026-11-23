@@ -38,6 +38,7 @@ local function fixture()
         end,
         move=function(x,z) f.moves[#f.moves+1]={x=x,z=z} end,
         weapon=function() return {GUID=42,prefab="axe"},true end,
+        protect=function() f.protected=(f.protected or 0)+1 end, light=noop,
         axe_state=function() return f.axe_percent and {id=42,percent=f.axe_percent} end,
         attack=function(m) f.strikes[#f.strikes+1]={id=m.GUID} end,
         attack_held=function(m) f.strikes[#f.strikes+1]={id=m.GUID,held=true} end,
@@ -56,6 +57,17 @@ local function fixture()
     f.tick=function(seconds) f.time=f.time+(seconds or 0.1); actor:update() end
     f.player,f.actor=p,actor
     return f
+end
+
+for _,species in ipairs({"bishop","knight","rook"}) do
+    local f=fixture()
+    local clockwork=f.add(species,9)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(f.actor.encounter.avoidance and f.protected==1 and #f.strikes==0)
+    assert(#f.moves>0 and f.moves[1].x<0, "Flee the actual pursuer before counterattacking")
+    f.player.x=-18; clockwork.target=nil; f.tick(); f.tick(2.2)
+    assert(f.outcome=="disengaged" and #f.strikes==0)
 end
 
 for _,species in ipairs({"crawlinghorror","terrorbeak","crawlingnightmare","nightmarebeak"}) do

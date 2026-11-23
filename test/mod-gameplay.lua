@@ -1049,7 +1049,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.11.10" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.12.1" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -2650,6 +2650,17 @@ do
     packet=pending("manual-owner")
     assert(packet.observation.local_control.paused and packet.observation.local_control.owner_id=="owner:manual-owner")
     C.screen("HUD"); C.frame()
+    do
+        local previous = getmetatable(G)
+        local invalid = {CONTROL_CONTROLLER_USE_ITEM_ON_SELF=true,CONTROL_CONTROLLER_USE_ITEM_ON_SCENE=true,
+            CONTROL_CONTROLLER_DROP=true,CONTROL_DROP=true}
+        setmetatable(G, {__index = function(_, name)
+            if invalid[name] then error("Undeclared DST input constant: " .. name) end
+        end})
+        G.TheInput:OnControl(-1,true)
+        setmetatable(G, previous)
+        assert(pending("manual-owner").observation.local_control.owner_id == "owner:manual-owner")
+    end
     G.CONTROL_MOVE_UP=77
     G.TheInput:OnControl(77,true)
     before=#dispatched
@@ -3193,6 +3204,24 @@ do
         G.INVERTED_WORLD_TILES = {[42] = "GRASS"}
         for _, sighting in ipairs(exchange(nil).observation.structures) do assert(sighting.prefab ~= "burntground") end
         nearby = {}
+    end
+    do
+        local saved_creep, saved_vision = G.TheWorld.GroundCreep, G.CanEntitySeePoint
+        px, pz, cave, coast_radius, revealed_radius = 0, 0, true, 32, 24
+        G.CanEntitySeePoint = function(_, x, _, z) return radius(x, z) <= 8 end
+        G.TheWorld.GroundCreep = {OnCreep = function(_, x, _, z)
+            assert_revealed(x, z)
+            assert(radius(x, z) <= 8, "Sampled webbing beyond visible light")
+            return z > 2 and math.abs(x) < 1
+        end}
+        exchange({id="webbed-center", verb="move_to", args={x=0,z=6,avoid_webs=true}})
+        local rejected = result(exchange(nil), "webbed-center")
+        assert(rejected.status == "failed" and rejected.error:find("webbed ground"), rejected.error)
+        exchange({id="clear-web-edge", verb="move_to", args={x=-6,z=0,avoid_webs=true}})
+        pending("clear-web-edge")
+        px = -6
+        assert(result(exchange(nil), "clear-web-edge").status == "succeeded")
+        G.TheWorld.GroundCreep, G.CanEntitySeePoint = saved_creep, saved_vision
     end
     G.TheWorld.Map, G.TheWorld.HasTag = saved_map, saved_has_tag
     player.Transform.GetWorldPosition, player.CanSeePointOnMiniMap = saved_position, saved_revealed

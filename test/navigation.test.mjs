@@ -1,11 +1,23 @@
 import { test } from 'node:test';
 import { resourceNeed } from '../src/survival.mjs';
 import assert from 'node:assert/strict';
-import { createNavigation, observeNavigation, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, guardSiteOnApproach } from '../src/navigation.mjs';
+import { createNavigation, observeNavigation, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, guardSiteOnApproach, surfaceClockworkOnApproach, mobileHazardOnApproach } from '../src/navigation.mjs';
 import { rememberedRoute } from '../src/station-route.mjs';
 
 const frame = (x, z = 0, targets = []) => ({ lifecycle: 'in_game', player: { x, z }, targets });
 const gold = { target_id: 'gold-rock', prefab: 'rock2', action: 'MINE', products: ['goldnugget'], x: -20, z: 0 };
+
+test('idle surface clockworks screen the whole approach while allowing an outward escape', () => {
+  const start = { x: 0, z: 0 }, finish = { x: 30, z: 0 };
+  const bishop = { target_id: 'bishop', prefab: 'bishop', x: 16, z: 6, dead: false, targeting_player: false };
+  const state = { ...frame(0), world: { shard: 'surface', day: 1, time: .25 }, mobs: [bishop], threats: [] };
+  assert.equal(surfaceClockworkOnApproach(state, start, finish), bishop);
+  assert.equal(surfaceClockworkOnApproach(state, start, { x: -12, z: 0 }), undefined);
+  const navigation = observeNavigation(createNavigation(), state);
+  assert.equal(mobileHazardOnApproach(navigation, start, finish), true);
+  state.world.shard = 'caves';
+  assert.equal(surfaceClockworkOnApproach(state, start, finish), null);
+});
 
 test('terrain memory preserves revealed samples without projecting road labels onto nearby positions', () => {
   const initial = observeNavigation(createNavigation(), { ...frame(0), terrain: { x: 0, z: 0, tile: 4, road: true },

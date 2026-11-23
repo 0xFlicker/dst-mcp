@@ -17,15 +17,17 @@ const terrain = value => ({
 });
 const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG', 'HAMMER', 'ATTACK', 'OBSERVE']);
 const guardSiteRadius = 30;
-const mobileClearance = { frog: 35, hostile_pig: 14 };
-const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40 }; // about 30s and 12s on a standard day
+const mobileClearance = { frog: 35, hostile_pig: 14, clockwork: 22 };
+const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40, clockwork: 1 / 8 };
+const clockworks = new Set(['bishop','knight','rook','bishop_nightmare','knight_nightmare','rook_nightmare']);
+export const isSurfaceClockwork = (observation, mob) => observation.world?.shard === 'surface' && clockworks.has(mob.prefab);
 const stationPrefabs = new Set(['researchlab', 'researchlab2']);
 const landmarkWork = {
   pighouse: ['HAMMER'], pighead: ['HAMMER'],
   livingtree: ['CHOP', 'DIG'], livingtree_halloween: ['CHOP', 'DIG'],
 };
 const cavePortal = { surface: 'cave_entrance_open', caves: 'cave_exit' };
-const caveLandmarks = new Set(['cave_exit', 'lichen', 'daywalker_pillar']);
+const caveLandmarks = new Set(['cave_exit', 'lichen', 'daywalker_pillar', 'monkeybarrel', 'dropperweb', 'ancient_altar', 'ancient_altar_broken']);
 const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab) || baseLandmarks.has(prefab) || caveLandmarks.has(prefab);
 const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
 const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 4
@@ -163,9 +165,14 @@ export function observeNavigation(memory, observation) {
   const threats = list(observation.threats);
   const seenIds = new Set([...threats, ...list(observation.mobs)].map(mob => String(mob.target_id)));
   const sightings = [];
+  const clockworkMobs = list(observation.mobs).filter(m => isSurfaceClockwork(observation, m) && m.dead !== true);
+  for (const mob of clockworkMobs) {
+    if (valid(mob) && mob.target_id != null) sightings.push({ ...point(mob), target_id: String(mob.target_id), kind: 'clockwork', seen: clock });
+  }
   for (const mob of threats) {
     if (!valid(mob) || mob.target_id == null || isIdleResidentPig(mob)) continue;
-    const kind = mob.prefab === 'frog' && mob.targeting_player === false ? 'frog'
+    const kind = isSurfaceClockwork(observation, mob) && !clockworkMobs.some(m => m.target_id === mob.target_id) ? 'clockwork'
+      : mob.prefab === 'frog' && mob.targeting_player === false ? 'frog'
       : mob.werepig === true || mob.prefab === 'pigman' && (mob.hazard === 'hostile_tag' || mob.targeting_player === true || mob.attacking === true)
         ? 'hostile_pig' : null;
     if (kind) sightings.push({ ...point(mob), target_id: String(mob.target_id), kind, seen: clock });
@@ -412,6 +419,12 @@ export function guardSiteOnApproach(memory, origin, destination) {
 
 export function mobileHazardOnApproach(memory, origin, destination) {
   return list(memory?.recent_hazards).some(mob => entersArea(origin, destination, mob, mobileClearance[mob.kind]));
+}
+
+export function surfaceClockworkOnApproach(observation, origin, destination) {
+  if (observation.world?.shard !== 'surface') return null;
+  return [...list(observation.mobs), ...list(observation.threats)].find(mob => isSurfaceClockwork(observation, mob)
+    && mob.dead !== true && valid(mob) && entersArea(origin, destination, mob, mobileClearance.clockwork));
 }
 
 /** Return a witnessed segment or nearby graph entrypoint; never a long shortcut. */

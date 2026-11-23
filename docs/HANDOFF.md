@@ -4,6 +4,59 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Windows Ancient Guardian expedition, November 23, 2026
+
+The operator's goal is to find the **living Ancient Guardian**, stop before the
+fight, and preserve a paired Master/Caves save. Arrive with a fresh ham bat, a
+helmet, light, healing, and enough food for one to two days. Carry two extra
+regular meats, four to six pig skins, plenty of grass and twigs, gold tools
+and living logs for ruins crafting.
+
+The first Windows expedition ended by operator choice on day four. Wilson
+hammered four touchstone pig heads and picked up **eight pig skins and eight
+twigs**. Later, while travelling for gold, native defense attacked a surface
+bishop with a spear. A knight joined. Wilson wore his backpack throughout,
+with a full log suit in main inventory. Two 60-damage hits took him from 150
+to 30 health. The client witnessed the bishop die. The last sighting before
+shutdown placed the knight two units away. Both shards saved snapshot 9.
+The operator retired that world and requested a fresh one.
+
+During progression, give surface bishops, knights and rooks room. Detour
+around visible clockworks, even while idle. When one pursues, break contact
+and replan the interrupted work. A close pursuit warrants native armor
+equipping while escaping. The operator also backs off when a rook joins
+another engagement. The armored, deliberate clockwork trials below measured
+combat timing under different starting conditions.
+
+Hammer accessible pig heads for both drops. Use the most worn compatible
+axe, pickaxe, shovel or hammer until it breaks. A partially mined rock or
+chopped tree remains a valid target for the next tool. Wilson's first PC run
+verified that a 9% pickaxe could finish its remaining swings and DST could
+equip his existing second pickaxe.
+
+**Cave route from the operator.** Use the cluster of entrances and the blue
+mushtree biome as bearings. Look across the cave map for the ruins. Stone
+land bridges lead from mushtree biomes into mud. On the Nightmare Werepig
+landmass, follow the boundary between the light-flower field and the
+stalagmites toward lichen, then look for the Splumonkey village. Beyond the
+village, look for mud with a cobblestone road leading to the labyrinth. The
+full Ancient Pseudoscience Station can be on the other branch. Walk the
+unwebbed edges of spider bridges. Confirm each landmark in the current world.
+
+Mine ancient statues for thulecite and gems. If Wilson reaches a station with
+two thulecite and two nightmare fuel, check the native Thulecite Medallion
+recipe there. Carrying the medallion enables the Guardian's map icon. A
+broken station can provide the required tech.
+
+Hide meat in Wilson's unlocked beard storage around Bunnymen or give them
+room. If a Slurper takes the head slot, remove it and re-equip the helmet.
+The operator identifies a wet Mysterious Plant as a depth-worm lure. Wilson
+has Torch Toss on this account. Gather light bulbs for lantern fuel when
+using a lantern. The operator uses glow berries for hands-free light on
+other survivors, with night vision available to a suitably equipped WX-78.
+Fresh butterfly wings and raw blue caps provide early healing. Prepare
+cooked healing food when the kitchen is available.
+
 ## Windows clockwork trials, November 23, 2026
 
 Adapter **0.11.10** cleared the bishop and knight on three consecutive layouts.

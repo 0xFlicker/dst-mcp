@@ -23,8 +23,8 @@ const shoppingGoals = [
 const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('forage_near_stairs'), product: z.enum(products), count: z.number().int().min(1).max(80),
     radius: z.number().min(12).max(96).default(48) }),
-  z.object({ type: z.literal('scout'), prefab: z.enum(['spider', 'cave_entrance', 'lichen'])
-    .describe('Scout lichen to explore caves until Wilson sees a rooted lichen plant. This outing has no stair radius.') }),
+  z.object({ type: z.literal('scout'), prefab: z.enum(['spider', 'cave_entrance', 'lichen', 'monkeybarrel', 'dropperweb'])
+    .describe('Cave scouting stops on a presently visible rooted lichen, Splumonkey Pod, or Depth Dweller web. These outings have no stair radius.') }),
   z.object({ type: z.literal('retreat') }),
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
   z.object({ type: z.literal('survive'), until_day: z.number().int().min(1).max(10000).optional() }),
@@ -86,7 +86,7 @@ export function createMcp(bridge) {
     character: z.literal('wilson').default('wilson'),
   }, args => bridge.command('select_character', args));
   register('dst_move_to', 'One low-level walk to x,z within 64 units, without food/light management. Arrival must be observed. Use dst_task_start with a travel goal for guarded routes; stop an active task before manual control.', {
-    x: coordinate, z: coordinate,
+    x: coordinate, z: coordinate, avoid_webs: z.literal(true).optional().describe('Require a locally lit, revealed land segment clear of spider webbing. Use short steps along a labyrinth bridge edge.'),
   }, args => bridge.command('move_to', args));
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,

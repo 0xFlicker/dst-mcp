@@ -153,6 +153,8 @@ DST_MCP_Combat = function(api)
             started_at = api.now(), deadline = job and job.deadline or api.now() + 120,
             origin_x = x, origin_z = z, cycle_swings = 0, opening = not (profiles[target.prefab] or {}).shadow, avoidance_prefabs = {}}
         self.encounter = e
+        local initial_profile = profiles[target.prefab] or {}
+        e.clockwork_order = job ~= nil and (initial_profile.knight or initial_profile.bishop or initial_profile.rook)
         e.avoidance = avoidance_species[target.prefab] == true
         if e.avoidance then e.avoidance_prefabs[target.prefab] = true end
         e.disengaging = e.avoidance or not api.supported(target.prefab)
@@ -1020,7 +1022,7 @@ DST_MCP_Combat = function(api)
         if not e.escape_dx then
             local x, z, count = 0, 0, 0
             for _, record in pairs(e.opponents) do
-                if avoidance_species[record.prefab] and not record.dead then x, z, count = x + record.x, z + record.z, count + 1 end
+                if e.avoidance_prefabs[record.prefab] and not record.dead then x, z, count = x + record.x, z + record.z, count + 1 end
             end
             local dx, dz = px - x / math.max(1, count), pz - z / math.max(1, count)
             local length = math.sqrt(dx * dx + dz * dz)
@@ -1036,7 +1038,7 @@ DST_MCP_Combat = function(api)
             if not record.dead then
                 local range = distance(px, pz, record.x, record.z)
                 nearest = nearest and math.min(nearest, range) or range
-                local cleared = record.visible and record.targeting == false and not record.attacking and range >= 12
+                local cleared = record.visible and record.targeting == false and not record.attacking and range >= (e.clockwork_escape and 22 or 12)
                     or not record.visible and range >= 35
                 if not cleared then clear = false end
             end
@@ -1140,7 +1142,12 @@ DST_MCP_Combat = function(api)
             end
             if threat(mob,player) then
                 remember(e,mob)
-                if avoidance_species[mob.prefab] then
+                local profile = profiles[mob.prefab] or {}
+                local clockwork = profile.bishop or profile.knight or profile.rook
+                if clockwork and not e.clockwork_order and not (G.TheWorld.HasTag and G.TheWorld:HasTag("cave")) then
+                    e.clockwork_escape = true
+                end
+                if avoidance_species[mob.prefab] or clockwork and e.clockwork_escape then
                     e.avoidance, e.disengaging, e.avoidance_prefabs[mob.prefab] = true, true, true
                 end
                 if not api.supported(mob.prefab) then e.disengaging=true end
@@ -1240,6 +1247,10 @@ DST_MCP_Combat = function(api)
         if pending and axe_decrement(e,pending.target_id,pending.axe) then
             event("shadow_opening_settled",{target_id=tostring(pending.target_id)})
             e.pending_shadow_use=nil
+        end
+        if e.clockwork_escape and nearest_distance and nearest_distance <= 12 and t >= (e.armor_retry or 0) then
+            e.armor_retry = t + 0.4
+            dispatch(e, api.protect)
         end
         if e.avoidance then escape_avoidance(e, mobs); return end
         if e.prefab=="beefalo" and (beefalo_count>1 or e.herd_retreat) then
