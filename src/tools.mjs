@@ -16,6 +16,7 @@ const coordinate = z.number().finite().min(-10000).max(10000);
 const entity = z.string().regex(/^\d+$/);
 const recipeId = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/);
 const shoppingGoals = [
+  z.object({ type: z.literal('prepare_cave_entry').describe('At an open surface sinkhole, leave the shovel and a packed log suit when wearing a usable football helmet and backpack.') }),
   z.object({ type: z.literal('explore'), regions: z.number().int().min(1).max(250).describe('Total distinct 48-unit regions Wilson must have walked on in this surface world.') }),
   z.object({ type: z.literal('provision'), hunger: z.number().int().min(1).max(1000).describe('Required hunger value in carried, usable food. Wilson’s current hunger does not count.') }),
   z.object({ type: z.literal('gather'), product: z.enum(products), count: z.number().int().min(1).max(80) }),
@@ -76,7 +77,7 @@ export function createMcp(bridge) {
       surveyed_regions: navigation.surveyed ?? [],
       station_surveys: station_surveys ?? [], coverage, searched, destinations };
   });
-  register('dst_viewer_map', 'Enable or disable occasional audience map views during peaceful managed travel. Defaults off when the bridge starts. Can be changed during play without stopping the current action. dst_observe reports the setting and client display state.', {
+  register('dst_viewer_map', 'Occasional viewer map views start enabled during peaceful, lit travel. Toggle them without interrupting the walk. dst_observe reports the setting and client display state.', {
     enabled: z.boolean(),
   }, ({ enabled }) => {
     bridge.viewerMapEnabled = enabled;
@@ -89,9 +90,9 @@ export function createMcp(bridge) {
   register('dst_select_character', 'Choose Wilson in the native lobby. An existing survivor cannot be replaced.', {
     character: z.literal('wilson').default('wilson'),
   }, args => bridge.command('select_character', args));
-  register('dst_move_to', 'One low-level walk to x,z within 64 units, without food/light management. Arrival must be observed. Use dst_task_start with a travel goal for guarded routes; stop an active task before manual control.', {
+  register('dst_move_to', 'Click a revealed land destination within 64 units. DST finds the path around water, cave gaps and obstacles. Success requires observed arrival. Use a travel task for food and light management.', {
     x: coordinate, z: coordinate, avoid_webs: z.literal(true).optional().describe('Require a locally lit, revealed land segment clear of spider webbing. Use short steps along a labyrinth bridge edge.'),
-    native_route: z.literal(true).optional().describe('Click revealed passable land and let the native pathfinder route around gaps. Only observed arrival completes the walk.'),
+    native_route: z.literal(true).optional().describe('Allow extra time at a standstill on a known detour. A ground click always uses native pathfinding.'),
   }, args => bridge.command('move_to', args));
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,

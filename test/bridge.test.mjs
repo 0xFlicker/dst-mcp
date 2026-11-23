@@ -230,8 +230,7 @@ test('viewer map permits only the active peaceful travel leg and can be switched
   const task = b.tasks.start({ type: 'travel', waypoints: [{ x: 48, z: 0 }] });
   const walk = frame();
   assert.equal(walk.command.verb, 'move_to');
-  assert.equal(walk.viewer_map_enabled, false);
-  b.viewerMapEnabled = true;
+  assert.equal(walk.viewer_map_enabled, true);
   assert.equal(frame().viewer_map_enabled, true);
   assert.equal(frame({ owner_id: task.id, encounter: { active: true } }).viewer_map_enabled, false);
   b.viewerMapEnabled = false;
@@ -243,7 +242,7 @@ test('viewer map permits only the active peaceful travel leg and can be switched
   assert.equal(frame().viewer_map_enabled, false);
   frame(null, [{ id: stop.id, status: 'succeeded' }]);
   b.command('move_to', { x: 16, z: 0 });
-  assert.equal(frame().viewer_map_enabled, false, 'Raw movement has no managed safety context');
+  assert.equal(frame().viewer_map_enabled, true, 'Native visibility and movement checks apply to direct walks too');
 });
 
 test('every fresh packet captures witnessed map memory during native combat and orphaned ownership', () => {
@@ -360,7 +359,7 @@ test('transport loss retains ownership; a fresh idle frame expires unfinished wo
   const b = new GameBridge({ clock: () => time });
   b.exchange(packet('a', 1));
   const job = b.command('move_to', { x: 1, z: 2 });
-  time += 46000;
+  time = b.active.deadline + 1;
   assert.equal(b.action(job.id).status, 'queued');
   assert.equal(b.snapshot().autonomy.state, 'detached');
   assert.equal(b.pendingStop, null);
@@ -469,7 +468,7 @@ test('manual revocation removes a queued automatic stop but preserves an explici
     b.exchange(packet('a', 1));
     const move = b.command('move_to', { x: 1, z: 2 });
     b.exchange(packet('a', 2));
-    time += 44000;
+    time = b.active.deadline - 1000;
     b.exchange(packet('a', 3));
     time += 2000;
     assert.equal(b.action(move.id).status, 'failed');

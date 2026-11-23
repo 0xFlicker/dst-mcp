@@ -17,9 +17,10 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.13.4"
+local adapter_version = "0.15.0"
 local beard = {}
 local viewer = {permitted = false, count = 0}
+local cave_light = {}
 local field_station = nil
 local cooking
 local combat = nil
@@ -151,7 +152,8 @@ local function finish(id, status, result, message)
     end
     results[#results + 1] = {id = id, status = status, result = result, error = message}
     if active and active.id == id then
-        viewer.close("action_finished")
+        if (active.verb == "move_to" or active.verb == "harvest") and status == "succeeded" then viewer.run = nil
+        else viewer.close("action_finished") end
         active = nil
     end
 end
@@ -200,7 +202,7 @@ function viewer.close(reason)
     viewer.widget, viewer.source = nil, nil
     viewer.last_reason = reason
     viewer.last_duration = now() - viewer.opened
-    viewer.cooldown = now() + 90
+    viewer.cooldown = now() + (viewer.last_duration < 2 and 12 or 90)
     local ok, message = pcall(function()
         if widget.inst:IsValid() then widget:Kill() end
     end)
@@ -218,41 +220,53 @@ end
 
 function viewer.tick()
     local t, player, current = now(), G.ThePlayer, screen()
-    if not active or active.verb ~= "move_to" or not last_ack or t-last_ack > 1
-        or lifecycle() ~= "in_game" or not combat:allows(active.owner_id)
+    local owner = active and active.owner_id or viewer.owner
+    if not last_ack or t-last_ack > 1 or lifecycle() ~= "in_game" or not combat:allows(owner)
         or combat.encounter or combat.paused or emergency_light or resume_after_combat
         or not viewer.safe or not current or current ~= player.HUD
-        or not player.components.playercontroller:IsEnabled() or player.components.playercontroller:IsBusy()
-        or not player:HasTag("moving") then
+        or not player.components.playercontroller:IsEnabled() then
         viewer.close("travel_interrupted")
         return
     end
     local phase = G.TheWorld.state and G.TheWorld.state.phase
-    if phase ~= "day" and phase ~= "dusk" then viewer.close("light"); return end
+    if phase ~= "day" and phase ~= "dusk" and not viewer.travel_light then viewer.close("light"); return end
     if viewer.cooldown and t < viewer.cooldown then return end
     local x, _, z = player.Transform:GetWorldPosition()
-    local remaining = math.sqrt((active.x-x)^2 + (active.z-z)^2)
-    local run = viewer.run
-    if not run then
-        viewer.run = {at=t, last_progress=t, start=remaining, closest=remaining}
-        return
-    end
-    if remaining <= run.closest-0.25 then run.closest, run.last_progress = remaining, t end
-    if t-run.last_progress >= 0.75 then viewer.close("stalled"); return end
-    if viewer.widget then
-        viewer.travelled = math.max(0, viewer.start_distance-remaining)
+    if viewer.widget and (not active or active.verb == "harvest" and owner == viewer.owner) then
+        viewer.travelled = viewer.travelled + math.sqrt((x-viewer.last_x)^2 + (z-viewer.last_z)^2)
+        viewer.last_x, viewer.last_z = x, z
         if t-viewer.opened >= 4 then viewer.close("completed") end
         return
     end
-    local elapsed, progress = t-run.at, run.start-remaining
-    -- Leave enough travel in this same command for the complete four-second
-    -- view. Short corrections or apparent movement into a blocker never open it.
-    if elapsed < 0.5 or progress < 2.5 or remaining < 1+4*math.max(5, progress/elapsed) then return end
+    if not active or active.verb ~= "move_to" or player.components.playercontroller:IsBusy() or not player:HasTag("moving") then
+        viewer.close("travel_interrupted")
+        return
+    end
+    local remaining = math.sqrt((active.x-x)^2 + (active.z-z)^2)
+    local run = viewer.run
+    if not run or run.id ~= active.id then
+        viewer.run = {id=active.id, at=t, last_progress=t, start=remaining, x=x, z=z, distance=0}
+        return
+    end
+    local walked = math.sqrt((x-run.x)^2 + (z-run.z)^2)
+    if walked >= 0.25 then run.distance, run.last_progress, run.x, run.z = run.distance+walked, t, x, z end
+    if t-run.last_progress >= 0.75 then viewer.close("stalled"); return end
+    if viewer.widget then
+        viewer.travelled = viewer.travelled + math.sqrt((x-viewer.last_x)^2 + (z-viewer.last_z)^2)
+        viewer.last_x, viewer.last_z = x, z
+        if t-viewer.opened >= 4 then viewer.close("completed") end
+        return
+    end
+    local elapsed, progress = t-run.at, run.distance
+    -- Exploration often turns after twelve units. The HUD can stay visible
+    -- across consecutive walking commands, while the controller keeps moving.
+    if elapsed < 0.5 or progress < 2.5 or run.start < 10 or remaining < 4 then return end
     local source = G.TheWorld.minimap
     local controller = player.components.playercontroller
     if not source or not source.MiniMap or source.MiniMap:IsVisible() or not controller:IsMapControlsEnabled() then return end
     local widget = G.require("widgets/mapwidget")(player)
-    viewer.widget, viewer.opened, viewer.start_distance, viewer.travelled = widget, t, remaining, 0
+    viewer.widget, viewer.opened, viewer.last_x, viewer.last_z, viewer.travelled = widget, t, x, z, 0
+    viewer.owner = active.owner_id
     player.HUD:AddChild(widget)
     widget:StopUpdating() -- MapWidget's update is for mouse dragging.
     widget:SetClickable(false)
@@ -652,6 +666,27 @@ local function route_landing(player, x, z)
         and land_passability(map, x, z) and not visible_web(player, x, z) then return {x = x, z = z} end
 end
 
+-- A ground click beside a solid work target must land on the target's bank.
+-- Check only the last two units here. The game's locomotor owns the approach.
+local function target_landing(player, target, solid)
+    local x, z = target.x, target.z
+    if not route_landing(player, x, z) then return nil end
+    if solid then
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local gap = math.sqrt((px-x)^2 + (pz-z)^2)
+        if gap > 2 then
+            local dx, dz = (px-x)/gap, (pz-z)/gap
+            for _, turn in ipairs({0, 1, -1, 2, -2, 3, -3, 4}) do
+                local a = turn*math.pi/4
+                local sx, sz = dx*math.cos(a)-dz*math.sin(a), dx*math.sin(a)+dz*math.cos(a)
+                local foot = route_landing(player, x+2*sx, z+2*sz)
+                if foot and route_landing(player, x+sx, z+sz) then return foot end
+            end
+        end
+    end
+    return {x=x, z=z}
+end
+
 -- Validate a place to stand within prototyping range. The station's own
 -- collision shape makes its center an unsuitable movement destination.
 local function station_approach(player, x, z)
@@ -672,6 +707,8 @@ end
 
 local function require_resource_approach(player, x, z, target, station)
     local approach = station and station_approach(player, x, z) or resource_approach(player, x, z)
+    if not approach.reachable and (approach.reason == "water" or approach.reason == "blocked" or approach.reason == "unrevealed")
+        and route_landing(player, x, z) then return end
     if not approach.reachable then error("Resource direct land approach is " .. approach.reason .. "; choose a reachable target or landward route") end
     local px, _, pz = player.Transform:GetWorldPosition()
     for _, entity in ipairs(G.TheSim:FindEntities(px, 0, pz, 35, {"blocker"})) do
@@ -732,24 +769,40 @@ local function survey_map(player, map, x, z, world_id)
                 local angle = step * math.pi / 8
                 local dx, dz = math.cos(angle), math.sin(angle)
                 local last_x, last_z, last_overhang, approach_x, approach_z = x, z, origin_overhang, x, z
+                local crossed_gap, on_land, bank = false, true, nil
                 for distance = 2, 48, 2 do
                     local px, pz = x + distance * dx, z + distance * dz
-                    -- Unknown terrain is never queried, including passability and
-                    -- roads. A coast ends a known corridor without becoming fog.
+                    -- A revealed bank beyond a gap can be clicked. It does not
+                    -- establish a land corridor across that gap.
                     if not player:CanSeePointOnMiniMap(px, 0, pz) then
-                        local edge = sample(last_x, last_z, true, last_overhang)
-                        frontiers[#frontiers + 1] = {x = edge.x, z = edge.z, tile = edge.tile,
-                            terrain_type = edge.terrain_type, terrain_class = edge.terrain_class, road = edge.road,
-                            heading_x = dx, heading_z = dz, unknown_x = px, unknown_z = pz,
-                            approach_x = approach_x, approach_z = approach_z}
-                        break
+                        if on_land then
+                            local edge = sample(last_x, last_z, true, last_overhang)
+                            if not edge.web then
+                                frontiers[#frontiers + 1] = {x = edge.x, z = edge.z, tile = edge.tile,
+                                    terrain_type = edge.terrain_type, terrain_class = edge.terrain_class, road = edge.road,
+                                    heading_x = dx, heading_z = dz, unknown_x = px, unknown_z = pz,
+                                    approach_x = crossed_gap and edge.x or approach_x, approach_z = crossed_gap and edge.z or approach_z,
+                                    native_route = crossed_gap or nil}
+                            end
+                        end
+                        crossed_gap, on_land = true, false
+                    else
+                        local passable, overhang = land_passability(map, px, pz)
+                        if passable then
+                            last_x, last_z, last_overhang = px, pz, overhang
+                            if distance % 4 == 0 then
+                                local point = sample(px, pz, true, overhang)
+                                if crossed_gap and not point.web then bank = point end
+                            end
+                            if distance <= 28 then approach_x, approach_z = px, pz end
+                        elseif on_land then
+                            sample(px, pz, false, overhang)
+                            crossed_gap = true
+                        end
+                        on_land = passable
                     end
-                    local passable, overhang = land_passability(map, px, pz)
-                    if distance % 4 == 0 or not passable then sample(px, pz, passable, overhang) end
-                    if not passable then break end
-                    last_x, last_z, last_overhang = px, pz, overhang
-                    if distance <= 28 then approach_x, approach_z = px, pz end
                 end
+                if bank then bank.native_route = true end
             end
         end
     end
@@ -906,6 +959,7 @@ local function observe()
     state.player.restoring_light = emergency_light ~= nil
     state.player.controls_enabled = controller and controller:IsEnabled() or false
     state.player.moving = player:HasTag("moving")
+    if active and active.verb == "move_to" and active.native_detour then state.native_route_id = active.id end
     state.player.attacking = player:HasTag("attack")
     state.player.working = player:HasTag("working") or player:HasTag("prechop") or player:HasTag("premine") or player:HasTag("predig")
     state.player.movement_prediction = controller and controller.locomotor ~= nil or false
@@ -981,11 +1035,7 @@ local function observe()
             end
             if entity.prefab == "burntground" then scorch_marks[#scorch_marks + 1] = record end
             if structure_names[entity.prefab] or site_landmarks[entity.prefab] then
-                if entity.prefab == "lichen" or entity.prefab == "monkeybarrel" or entity.prefab == "pighouse" or entity.prefab == "pighead" then
-                    local gap = math.max(0.01, record.distance)
-                    record.route_landing = route_landing(player, tx + 2.5*(x-tx)/gap, tz + 2.5*(z-tz)/gap)
-                        or route_landing(player, tx, tz)
-                end
+                record.route_landing = target_landing(player, record, true)
                 if cave_destinations[entity.prefab] or entity.prefab == "wormhole" then
                     record.travel_available = action_for(entity, entity.prefab == "wormhole" and "JUMPIN" or "MIGRATE") ~= nil
                     record.map_visible = player.CanSeePointOnMiniMap ~= nil and player.player_classified ~= nil
@@ -1100,6 +1150,11 @@ local function observe()
                         local blocker = obstacle_on_approach(x, z, target.x, target.z, target.target_id, state.obstacles)
                         if blocker then target.approach = {reachable = false, reason = "collider", blocked_by = blocker.target_id} end
                     end
+                end
+                if (target.product or target.products) and not target.route_landing and target.approach and not target.approach.reachable
+                    and (target.approach.reason == "water" or target.approach.reason == "blocked"
+                        or target.approach.reason == "unrevealed" or target.approach.reason == "collider") then
+                    target.route_landing = target_landing(player, target, target.required_tool ~= nil)
                 end
             end
         end
@@ -1316,10 +1371,10 @@ local function needs_work_light(world)
     return world and (world.shard == "caves" or world.phase == "night")
 end
 
-local function prepare_emergency_light()
+local function prepare_emergency_light(allow_craft)
     local world = world_state()
     if lifecycle() == "in_game" and needs_work_light(world) then
-        emergency_light = {deadline = now() + 4}
+        emergency_light = {deadline = now() + (allow_craft and 7 or 4), allow_craft = allow_craft}
     end
 end
 
@@ -1328,9 +1383,13 @@ local function restore_emergency_light()
     if lifecycle() ~= "in_game" then emergency_light = nil; return end
     local world = world_state()
     if not needs_work_light(world) then emergency_light = nil; return end
+    local player = G.ThePlayer
+    local current = screen()
+    if not current or current.name ~= "HUD" or not player.components.playercontroller:IsEnabled() then return end
     local data = inventory()
     local hands = data.equipped[G.EQUIPSLOTS.HANDS]
-    if hands and portable_lights[hands.prefab] and (hands.percent or 0) > 0 then emergency_light = nil; return end
+    local fuel = hands and portable_lights[hands.prefab] and hands.percent or 0
+    if fuel > (emergency_light.allow_craft and 0.08 or 0) then emergency_light = nil; return end
     if now() >= emergency_light.deadline then
         emergency_light = nil
         report_error("Emergency light could not be equipped after work stopped; immediate attention required")
@@ -1338,13 +1397,82 @@ local function restore_emergency_light()
     end
     if emergency_light.item_id or G.ThePlayer.components.playercontroller:IsBusy() or inventory_busy(G.ThePlayer) then return end
     local best = best_portable_light(data)
-    if not best then
+    if not best or fuel > 0 and best.item_id == hands.item_id then
+        if emergency_light.allow_craft then
+            if emergency_light.crafting then return end
+            local builder = player.replica.builder
+            local torch = recipes("torch").torch
+            if builder and not builder:IsBusy() and torch and torch.can_build then
+                emergency_light.crafting = true
+                builder:MakeRecipeFromMenu(G.AllRecipes.torch)
+                return
+            end
+            if fuel > 0 then emergency_light = nil; return end
+        end
         emergency_light = nil
         report_error("Work stopped in darkness without a fueled portable light; immediate attention required")
         return
     end
     native_item_action(G.Ents[tonumber(best.item_id)], "EQUIP")
     emergency_light.item_id = best.item_id
+end
+
+-- The dedicated server continues to burn fuel while the full map is open.
+-- Close only the native map of an actively controlled survivor in danger.
+function cave_light.protect_map()
+    local current = screen()
+    if not combat.owner_id or combat.orphaned or not current or current.name ~= "MapScreen" or lifecycle() ~= "in_game" then return end
+    if now() < (cave_light.map_check or 0) then return end
+    cave_light.map_check = now() + 0.25
+    if not needs_work_light(world_state()) then return end
+    local player = G.ThePlayer
+    local x, _, z = player.Transform:GetWorldPosition()
+    local hands = inventory().equipped[G.EQUIPSLOTS.HANDS]
+    if player:IsInLight() and (hands and portable_lights[hands.prefab] and (hands.percent or 0) > 0.08 or stationary_light_at(x,z)) then return end
+    G.TheFrontEnd:PopScreen()
+    prepare_emergency_light(true)
+end
+
+-- Use the actual walking tangent. A native route can turn around a cave gap
+-- before it points at the destination. Confirm each nearby bulb is emitting.
+function cave_light.walk(job, x, z)
+    local world, player = G.TheWorld, G.ThePlayer
+    if not world.HasTag or not world:HasTag("cave") or now() < (job.light_check or 0) then return end
+    job.light_check = now() + 0.30
+    if player.components.playercontroller:IsBusy() or inventory_busy(player) then return end
+    if job.light_resume then
+        job.light_resume = nil
+        if not player:HasTag("moving") and (x-job.x)^2 + (z-job.z)^2 > 1 then
+            perform(G.BufferedAction(player,nil,G.ACTIONS.WALKTO,nil,G.Vector3(job.x,0,job.z)),nil,job.x,job.z)
+        end
+    end
+    local dx, dz = x - (job.walk_x or x), z - (job.walk_z or z)
+    if dx*dx+dz*dz < 0.01 then dx, dz = job.x-x, job.z-z end
+    local length = math.sqrt(dx*dx+dz*dz)
+    if length < 0.1 then return end
+    local lights = stationary_lights()
+    local function covered(step, margin)
+        local sx, sz = x + step*dx/length, z + step*dz/length
+        for _, light in ipairs(lights) do
+            if bulb_plants[light.prefab] and light.radius > margin
+                and (sx-light.x)^2+(sz-light.z)^2 <= (light.radius-margin)^2 then return true end
+        end
+        return false
+    end
+    local held = held_combat_light()
+    local horizon = math.min(6, math.sqrt((job.x-x)^2+(job.z-z)^2))
+    if held and viewer.safe and covered(0,1) and covered(horizon/2,1) and covered(horizon,1) then
+        if inventory().full then return end
+        native_item_action(held,"UNEQUIP")
+        job.bulb_travel, job.light_resume = true, true
+    elseif not held and (not player:IsInLight() or not covered(0,0) or not covered(math.min(3,horizon),0)) then
+        if equip_combat_light() then job.light_resume = true
+        elseif job.bulb_travel and not emergency_light then
+            stop_player()
+            prepare_emergency_light(true)
+            job.light_resume = true
+        end
+    end
 end
 
 local function visible_loot(x, z, yields)
@@ -1632,6 +1760,9 @@ combat = new_combat({
         return current and current.name ~= "HUD" or not controller:IsEnabled()
     end,
     extend = function(seconds)
+        local player = G.ThePlayer
+        local x, _, z = player.Transform:GetWorldPosition()
+        if needs_work_light(world_state()) and not held_combat_light() and not stationary_light_at(x,z) then prepare_emergency_light(true) end
         -- Encounter resumption accounts for its whole suspended interval. Do
         -- not count a map pause twice against the interrupted job's deadline.
         if combat.encounter then return end
@@ -1820,7 +1951,7 @@ combat_update = function()
     local ok, reason = pcall(function()
         combat:update()
         local pending = resume_after_combat
-        if not pending or combat.encounter or combat.paused then return end
+        if not pending or combat.encounter or combat.paused or emergency_light then return end
         if not active then resume_after_combat = nil; return end
         local player, t = G.ThePlayer, now()
         if t >= pending.deadline then error("Suspended work could not restore its original tool") end
@@ -1865,13 +1996,25 @@ local function install_manual_takeover()
         local current=screen()
         return current and current.name=="MapScreen"
     end
+    local function over_map_button()
+        local hud = G.ThePlayer and G.ThePlayer.HUD
+        local controls = hud and hud.controls and hud.controls.mapcontrols
+        local button = controls and controls.minimapBtn
+        local entity = button and input.GetHUDEntityUnderMouse and input:GetHUDEntityUnderMouse()
+        local widget = entity and entity.widget
+        while widget do
+            if widget == button then return true end
+            widget = widget.parent
+        end
+        return false
+    end
     local controls = {"CONTROL_MOVE_UP","CONTROL_MOVE_DOWN","CONTROL_MOVE_LEFT","CONTROL_MOVE_RIGHT",
         "CONTROL_ATTACK","CONTROL_ACTION","CONTROL_PRIMARY","CONTROL_SECONDARY","CONTROL_CONTROLLER_ATTACK",
         "CONTROL_CONTROLLER_ACTION","CONTROL_CONTROLLER_ALTACTION","CONTROL_INVENTORY_USEONSELF",
         "CONTROL_INVENTORY_USEONSCENE","CONTROL_INVENTORY_DROP"}
     input.OnControl = function(this,control,down,...)
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
-        if down and not inspecting_map() and (combat.owner_id or combat.encounter) then
+        if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.encounter) then
             for _,name in ipairs(controls) do
                 if G[name] and control == G[name] then combat:cancel("Manual gameplay input took control"); break end
             end
@@ -1879,7 +2022,7 @@ local function install_manual_takeover()
         return on_control(this,control,down,...)
     end
     input.OnMouseButton = function(this,button,down,...)
-        if down and not inspecting_map() and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
+        if down and not inspecting_map() and not (button == G.MOUSEBUTTON_LEFT and over_map_button()) and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
             and (combat.owner_id or combat.encounter) then combat:cancel("Manual mouse input took control") end
         return on_mouse(this,button,down,...)
     end
@@ -1908,9 +2051,9 @@ local function check_movement_progress(job, approaching)
     local progress, t = job.movement_progress, now()
     if not progress or (x - progress.x)^2 + (z - progress.z)^2 >= 0.25^2 then
         job.movement_progress = {x = x, z = z, at = t}
-    elseif t - progress.at >= 4 then
-        error("Movement stalled for 4 seconds without 0.25 units of displacement; replan the approach")
-    elseif job.verb == "move_to" and t - progress.at >= 1.25 and not progress.checked_contact then
+    elseif t - progress.at >= (job.native_detour and 8 or 4) then
+        error("Movement stalled without 0.25 units of displacement; choose another destination")
+    elseif job.verb == "move_to" and not job.native_detour and t - progress.at >= 1.25 and not progress.checked_contact then
         progress.checked_contact = true
         for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, 6, {"blocker"})) do
             if visible(entity, 6) then
@@ -1956,6 +2099,8 @@ local function update_action()
         finish(job.id, "failed", nil, "Player left the active world")
     elseif job.verb == "move_to" then
         local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
+        if emergency_light then return end
+        if (x-job.x)^2+(z-job.z)^2 > 1 then cave_light.walk(job,x,z) end
         -- Follow the actual movement tangent. A chord from here to the click
         -- can cross a chasm even when the game is routing around its rim.
         local on_web = visible_web(G.ThePlayer, x, z)
@@ -2354,14 +2499,15 @@ local function execute(command)
             or math.abs(args.x) > 10000 or math.abs(args.z) > 10000 then error("Invalid destination coordinates") end
         local px, _, pz = player.Transform:GetWorldPosition()
         if (args.x - px)^2 + (args.z - pz)^2 > 64^2 then error("Destination is more than 64 world units away; use shorter waypoints") end
-        if args.native_route and not route_landing(player, args.x, args.z) then error("Choose a revealed, passable land destination clear of visible webs") end
         if visible_web(player, args.x, args.z) then error("Destination is webbed ground; choose a clear side") end
+        if not route_landing(player, args.x, args.z) then error("Choose a revealed, passable land destination clear of visible webs") end
         if args.avoid_webs then require_web_free_leg(player, args.x, args.z) end
         local action = G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(args.x, 0, args.z))
         perform(action, nil, args.x, args.z)
         active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z,
             walk_x = px, walk_z = pz, on_web = visible_web(player, px, pz),
-            avoid_webs = args.avoid_webs, deadline = now() + (args.native_route and 90 or 30)}
+            avoid_webs = args.avoid_webs, native_detour = args.native_route or not resource_approach(player, args.x, args.z).reachable,
+            deadline = now() + 90}
     elseif command.verb == "beard_transfer" then
         active = beard.start(command)
     elseif command.verb == "wormhole_travel" then
@@ -2664,6 +2810,12 @@ local function exchange()
     end
     viewer.safe = observed and observation.lifecycle == "in_game" and observation.player ~= nil
         and #observation.threats == 0 and observation.player.in_light == true
+    if viewer.safe then
+        local hands = observation.inventory.equipped[G.EQUIPSLOTS.HANDS]
+        viewer.travel_light = observation.world and observation.world.shard == "caves" and
+            (hands and portable_lights[hands.prefab] and (hands.percent or 0) > 0.10
+            or stationary_light_at(observation.player.x, observation.player.z) ~= nil)
+    end
     if not viewer.safe then viewer.close("unsafe") end
     observation.viewer_map = {visible = viewer.widget ~= nil, count = viewer.count, last_close_reason = viewer.last_reason,
         last_duration = viewer.last_duration, travel_distance = viewer.travelled}
@@ -2777,6 +2929,7 @@ AddGamePostInit(function()
     work_watchdog = G.TheGlobalInstance:DoStaticPeriodicTask(0.1, function()
         watchdog_ticks = watchdog_ticks + 1
         local started = G.walltime()
+        if combat.owner_id then cave_light.protect_map() end
         if viewer.permitted then
             local checked, message = pcall(viewer.tick)
             if not checked then

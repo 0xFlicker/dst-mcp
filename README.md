@@ -130,7 +130,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | --- | --- |
 | `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, active command |
 | `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
-| `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults off. |
+| `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults on. |
 | `dst_join` | Join `127.0.0.1:10999` from the authenticated main menu |
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |
@@ -203,9 +203,12 @@ Terrain labels are hints rather than hidden world-generation topology. Map
 memory is bounded and stored locally in ignored `.local/bridge/navigation.json`;
 it carries no authority to act on an old entity ID.
 
-Adapter 0.6.1 adds land-only approach checks for observed resources, including
-coastal gaps and walkable shoreline fringe. A sighting across water remains a
-map hint; it does not authorize a direct harvest attempt.
+For a loaded destination within 64 units, supply its ground coordinates to
+`dst_move_to`. DST routes the click around coastal inlets, rocks and cave
+chasms. The gatherer can use a revealed landing beside a visible resource,
+wait for arrival, then harvest it. Only observed displacement and inventory
+changes count as results. Labyrinth travel also checks for spiderwebs along
+the bridge edge.
 
 Adapter 0.6.3 exposes Wilson's active nitre-to-gold skill recipe through ordinary
 crafting: three nitre produce one gold nugget with no science machine. Direct

@@ -62,6 +62,69 @@ function addItem(state, prefab, extra = {}) {
 
 const gather = { type: 'gather', product: 'flint', count: 2 };
 
+test('surface forage and cave forage click the far bank and reacquire the resource after arrival', () => {
+  for (const [shard, prefab, product, reason] of [['surface', 'berrybush', 'berries', 'water'], ['caves', 'lichen', 'cutlichen', 'blocked']]) {
+    const state = observation(), goal = { type: 'provision', hunger: 75 };
+    state.world.shard = shard;
+    addItem(state, 'torch', { percent: 1, ...(shard === 'caves' && { equipped:'hands', location:'equipped' }) });
+    const landing = { x:32, z:0 };
+    state.targets = [{ target_id:'bank', prefab, product, action:'PICK', ...landing, distance:32,
+      approach:{ reachable:false, reason, x:4, z:0 }, route_landing:landing }];
+    const memory = createSurvivalMemory(state, goal);
+    const walk = planSurvival(state, goal, memory);
+    assert.deepEqual(walk.command, { verb:'move_to', args:{ ...landing, native_route:true } });
+    const failure = recordSurvivalResult(memory, { ...walk.command, status:'failed', error:'Movement stalled' }, state);
+    assert.notDeepEqual(planSurvival(state, goal, failure).command, walk.command);
+    state.player.x = 32;
+    state.targets = [{ ...state.targets[0], target_id:'fresh', distance:0, approach:{ reachable:true } }];
+    assert.deepEqual(planSurvival(state, goal, memory).command, { verb:'harvest', args:{ target_id:'fresh' } });
+  }
+});
+
+test('the shoreline berry harvest survives a distant frog, and native detours screen the actual next steps', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  Object.assign(state.player, { x:-106.9, z:-300.5 });
+  state.threats = [{ prefab:'frog', x:-86.8, z:-273, targeting_player:false }];
+  assert.equal(survivalInterrupt(state, { destination:{x:-93.08,z:-294.58} }), null);
+  Object.assign(state.player, { x:0, z:0 });
+  state.threats = [{ prefab:'frog', x:15, z:0, targeting_player:false }];
+  const destination = { x:35,z:0,native_route:true };
+  assert.equal(survivalInterrupt(state, { destination, walking:true, previousPosition:{x:0,z:-1} }), null);
+  state.threats[0].z = 11;
+  state.threats[0].x = 0;
+  assert.equal(survivalInterrupt(state, { destination, walking:true, previousPosition:{x:0,z:-1} }).kind, 'route');
+});
+
+test('cave packing leaves the shovel and redundant log suit at a witnessed surface entrance', () => {
+  const state = observation(), goal = { type: 'prepare_cave_entry' };
+  state.world.shard = 'surface';
+  addItem(state,'torch',{percent:1});
+  const shovel = addItem(state,'shovel'), suit = addItem(state,'armorwood',{location:'backpack'});
+  addItem(state,'backpack',{location:'equipped',equipped:'body'});
+  assert.equal(planSurvival(state,goal).status,'blocked');
+  state.structures = [{prefab:'cave_entrance_open',x:1,z:0,travel_available:true}];
+  assert.deepEqual(planSurvival(state,goal).command,{verb:'drop_item',args:{item_id:shovel.item_id}});
+  addItem(state,'footballhat',{location:'equipped',equipped:'head',percent:0.9});
+  assert.deepEqual(planSurvival(state,goal).command,{verb:'drop_item',args:{item_id:suit.item_id}});
+  state.inventory.items = state.inventory.items.filter(i=>i!==shovel && i!==suit);
+  assert.equal(planSurvival(state,goal).status,'succeeded');
+});
+
+test('a packed torch stays stowed on a bulb-lit cave walk and a dark route needs portable light', () => {
+  const state=observation(), goal={type:'travel',waypoints:[{x:13,z:0}]};
+  state.world.shard='caves';
+  const torch=addItem(state,'torch',{percent:0.6});
+  state.lights=[{prefab:'flower_cave_triple',x:3,z:0,radius:11,min_radius:0}];
+  assert.equal(planSurvival(state,goal).command.verb,'move_to');
+  assert.equal(survivalInterrupt(state,{walking:true,destination:goal.waypoints[0]}),null);
+  state.lights=[];
+  assert.deepEqual(planSurvival(state,goal).command,{verb:'equip',args:{item_id:torch.item_id}});
+  assert.equal(survivalInterrupt(state,{walking:true,destination:goal.waypoints[0]}).kind,'light');
+  torch.equipped='hands';torch.location='equipped';torch.percent=0.10;state.inventory.equipped.hands=torch;
+  assert.deepEqual(planSurvival(state,goal).command,{verb:'craft',args:{recipe:'torch'}});
+});
+
 test('managed travel keeps the ham bat and puts the prototype spear on the ground', () => {
   const state = observation();
   addItem(state, 'torch', { percent: 1 });

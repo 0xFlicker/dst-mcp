@@ -255,23 +255,23 @@ test('passive frogs leaving sight do not reopen the interrupted station approach
   const frog = { target_id: 'fresh-frog', prefab: 'frog', x: 0, z: 0, targeting_player: false };
   let m = createNavigation();
   const sample = (x, time, threats, endpoints) => frame(x, 0, { world: { day: 8, time }, threats, exploration_points: endpoints });
-  let o = sample(34, 0.2, [frog], [{ x:22,z:0 }, { x:46,z:0 }]);
+  let o = sample(18, 0.2, [frog], [{ x:6,z:0 }, { x:30,z:0 }]);
   m = observeNavigation(m,o);
-  assert.equal(stationRoute(m,o,lab).x, 46, 'The outward leg is immediately available.');
+  assert.equal(stationRoute(m,o,lab).x, 30, 'The outward leg is immediately available.');
   for (let i = 1; i <= 6; i++) {
-    o = sample(36, 0.2 + i / 500, [], [{ x:24,z:0 }, { x:36,z:12 }]);
+    o = sample(20, 0.2 + i / 500, [], [{ x:8,z:0 }, { x:20,z:12 }]);
     m = observeNavigation(m,o);
     const around = stationRoute(m,o,lab);
-    assert.deepEqual([around.x,around.z], [36,12], 'Losing the frog at 35u cannot re-arm the inward route.');
+    assert.deepEqual([around.x,around.z], [20,12], 'A recently seen frog still screens its actual position.');
   }
   assert.ok(!JSON.stringify(snapshotNavigation(m)).includes('fresh-frog'), 'Moving frog sightings are session-local.');
   m = observeNavigation(m,sample(34,0.22,[{ ...frog, targeting_player:true }],[]));
   assert.equal(m.recent_hazards.length,0, 'Current hostile pursuit supersedes a passive sighting.');
   m = observeNavigation(m,sample(34,0.23,[frog],[]));
-  o = sample(36,0.31,[],[{ x:24,z:0 }, { x:36,z:12 }]);
+  o = sample(20,0.31,[],[{ x:8,z:0 }, { x:20,z:12 }]);
   m = observeNavigation(m,o);
   assert.equal(m.recent_hazards.length,0);
-  assert.equal(stationRoute(m,o,lab).x,24, 'After the timeout the former passage is eligible again.');
+  assert.equal(stationRoute(m,o,lab).x,8, 'After the timeout the former passage is eligible again.');
 });
 
 test('the moving pigman from the live shore encounter keeps one safe flank until Wilson passes', () => {

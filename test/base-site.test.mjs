@@ -80,23 +80,22 @@ test('remembered meteor evidence survives mining, a restart and a subsequent saf
   assert.equal(planSurvival(obs, goal, { navigation: nav }).command.verb, 'precraft');
 });
 
-test('carry a buffered engine along witnessed steps toward a surveyed site without a speculative shortcut', () => {
+test('click the surveyed build site within range even when the recorded walk went around a bend', () => {
   const obs = state();
   obs.recipes.researchlab2.buffered = true;
   obs.structures = [mark('cave_entrance', 0)];
   const nav = createNavigation();
-  // The surveyed field lies around a bend. Its exact site is beyond the
-  // cave setback. Only the walked corner is reachable from Wilson.
+  // Wilson previously stood at the dry field beyond the cave setback.
   nav.nodes = [turf(0, 0), turf(0, 8), turf(8, 8), turf(16, 8), turf(24, 8), turf(32, 8), turf(40, 8)]
     .map((p, i) => ({ ...p, id: i + 1 }));
   nav.edges = nav.nodes.slice(1).map((n, i) => ({ a: i + 1, b: n.id, key: `${i+1}:${n.id}` }));
   nav.last = 1;
   nav.coverage = forest(40).map(p => ({ ...p, z: p.z + 8 }));
   const plan = planSurvival(obs, goal, { navigation: nav });
-  assert.deepEqual(plan.command, { verb: 'move_to', args: { x: 0, z: 8 } });
+  assert.deepEqual(plan.command, { verb: 'move_to', args: { x: 40, z: 8, native_route: true } });
   assert.match(plan.reason, /cave mouth/);
   nav.edges = nav.edges.slice(1);
-  assert.equal(planSurvival(obs, goal, { navigation: nav }).status, 'blocked');
+  assert.deepEqual(planSurvival(obs, goal, { navigation: nav }).command, plan.command);
 });
 
 test('a buffered engine can leave a revealed roadless spur via a surveyed corridor beyond walked ground', () => {

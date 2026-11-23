@@ -186,19 +186,27 @@ export class SurvivalTasks {
       if (['harvest', 'open_tumbleweed', 'work', 'move_to', 'attack'].includes(child.verb) || job.plan?.workspace) {
         const candidates = child.args?.pack_station ? b.observation.structures : b.observation.targets;
         const escaping = retreating || caveScout && job.plan?.safety === 'retreat';
-        const destination = child.verb === 'move_to' ? child.args : candidates?.find(target => String(target.target_id) === String(child.args?.target_id));
+        const nativeRoute = child.verb === 'move_to' && (child.args.native_route || b.observation.native_route_id === child.id);
+        const destination = child.verb === 'move_to' ? (nativeRoute ? { ...child.args, native_route: true } : child.args)
+          : candidates?.find(target => String(target.target_id) === String(child.args?.target_id));
+        const previousPosition = job.walkPosition?.id === child.id ? job.walkPosition : null;
+        if (child.verb === 'move_to') job.walkPosition = { id: child.id, x: b.observation.player.x, z: b.observation.player.z };
         const interrupt = survivalInterrupt(b.observation, { caveScout, retreat: escaping, walking: child.verb === 'move_to',
           passSpiders: child.verb === 'move_to' || passesOrdinarySpiders(job.goal, job.memory),
           hunt: job.goal.type === 'hunt', combatTarget: job.plan?.combat_target,
           emergencyEscape: job.plan?.emergency_escape,
-          opportunisticLoot: child.verb === 'move_to' && !retreating && !job.memory.station_salvage
+          opportunisticLoot: child.verb === 'move_to' && !nativeRoute && !retreating && !job.memory.station_salvage
             && (!job.plan?.safety || job.plan.safety === 'food')
             && !job.plan?.combat_target && !['recover','forage_near_stairs'].includes(job.goal.type),
           failedTargets: job.memory.failed_targets, orders: job.memory,
           workspace: job.plan?.workspace, navigation: this.navigation,
-          destination,
+          destination, previousPosition,
           ...(escaping ? { retreatRoute: job.plan?.retreat_route } : {}) });
         if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety)) {
+          if (interrupt.kind === 'route' && nativeRoute && !escaping) {
+            job.memory.failed_moves = [...job.memory.failed_moves, { x: child.args.x, z: child.args.z }].slice(-40);
+            if (job.memory.travel && !job.plan?.detour) job.memory.travel.error = interrupt.reason;
+          }
           if (interrupt.kind === 'passage' && destination) job.memory.passage_destination = {x: destination.x, z: destination.z};
           job.reason = interrupt.reason;
           if (interrupt.terminal) this.finish(job, 'failed', interrupt.reason, health <= 0 ? 'death' : 'blocked');

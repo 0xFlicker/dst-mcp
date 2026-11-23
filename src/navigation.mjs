@@ -18,7 +18,7 @@ const terrain = value => ({
 });
 const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG', 'HAMMER', 'ATTACK', 'OBSERVE']);
 const guardSiteRadius = 30;
-const mobileClearance = { frog: 35, hostile_pig: 14, clockwork: 22 };
+const mobileClearance = { frog: 10, hostile_pig: 14, clockwork: 22 };
 const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40, clockwork: 1 / 8 };
 const clockworks = new Set(['bishop','knight','rook','bishop_nightmare','knight_nightmare','rook_nightmare']);
 export const isSurfaceClockwork = (observation, mob) => observation.world?.shard === 'surface' && clockworks.has(mob.prefab);
@@ -439,6 +439,17 @@ export function activeSurfaceSpiderDens(observation, navigation) {
 export function spiderDenOnApproach(dens, origin, destination) {
   if (!valid(origin) || !valid(destination)) return null;
   return dens.find(den => entersArea(origin, destination, den, 20));
+}
+
+export function hazardAtLanding(observation, memory, destination, dens = activeSurfaceSpiderDens(observation, memory)) {
+  if (!valid(destination)) return null;
+  const guard = guardSiteAt(memory, destination);
+  if (guard) return { ...guard, prefab: 'pigguard', guard_site: guard };
+  const remembered = list(memory?.recent_hazards).find(mob => distance(mob, destination) <= mobileClearance[mob.kind]);
+  return dens.find(den => distance(den, destination) <= 20)
+    ?? [...list(observation.mobs), ...list(observation.threats)].find(mob => isSurfaceClockwork(observation, mob)
+      && mob.dead !== true && valid(mob) && distance(mob, destination) <= mobileClearance.clockwork)
+    ?? (remembered && { ...remembered, prefab: remembered.kind === 'hostile_pig' ? 'pigman' : remembered.kind });
 }
 
 /** Return a witnessed segment or nearby graph entrypoint; never a long shortcut. */

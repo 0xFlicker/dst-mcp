@@ -30,7 +30,7 @@ export class GameBridge {
     this.active = null;
     this.pendingStop = null;
     this.disengage = null;
-    this.viewerMapEnabled = false;
+    this.viewerMapEnabled = true;
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
   }
@@ -62,7 +62,8 @@ export class GameBridge {
   }
 
   localSuspended() {
-    return Boolean(this.localEncounter() || this.observation.local_control?.paused === true);
+    return Boolean(this.localEncounter() || this.observation.local_control?.paused === true
+      || this.lifecycle === 'in_game' && this.observation.screen === 'MapScreen');
   }
 
   foreignOwner() {
@@ -88,12 +89,13 @@ export class GameBridge {
   viewerMapAllowed() {
     const task = this.tasks.active;
     const plan = task?.plan;
-    if (!this.viewerMapEnabled || this.active?.verb !== 'move_to' || task?.child !== this.active.id
-      || !plan || this.lifecycle !== 'in_game' || this.pendingStop || this.disengage
-      || this.localSuspended() || this.foreignOwner() || task.emergency_retreat
-      || ['hunt', 'scout', 'recover', 'retreat'].includes(task.goal.type)
-      || plan.safety || plan.detour || plan.combat_target || plan.emergency_escape) return false;
-    return Boolean(task.goal.type === 'travel' || plan.exploration || plan.navigation);
+    const holdingView = this.observation.viewer_map?.visible === true && task && (!this.active || this.active.verb === 'harvest');
+    if (!this.viewerMapEnabled || (this.active?.verb !== 'move_to' && !holdingView) || this.lifecycle !== 'in_game'
+      || this.pendingStop || this.disengage || this.localSuspended() || this.foreignOwner()) return false;
+    if (!task) return true;
+    return Boolean((holdingView || task.child === this.active?.id) && plan && !task.emergency_retreat
+      && !['hunt', 'recover', 'retreat'].includes(task.goal.type)
+      && (!plan.safety || plan.safety === 'food') && !plan.detour && !plan.combat_target && !plan.emergency_escape);
   }
 
   expire() {
@@ -231,7 +233,7 @@ export class GameBridge {
       id, verb, args, status: 'queued',
       owner_id: gameplay.has(verb) ? playId ?? this.tasks.active?.playId ?? taskId ?? id : null,
       created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : verb === 'cook_meatballs' ? 150000
-        : verb === 'move_to' && args.native_route ? 95000 : (verb === 'join' || verb === 'cave_travel') ? 90000 : 45000),
+        : verb === 'move_to' ? 95000 : (verb === 'join' || verb === 'cave_travel') ? 90000 : 45000),
       session: this.session,
       ...(departure ? { departure, expectedArrival, serverName: this.observation.world.server_name } : {}),
     };

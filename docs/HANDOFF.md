@@ -12,6 +12,29 @@ helmet, light, healing, and enough food for one to two days. Carry two extra
 regular meats, four to six pig skins, plenty of grass and twigs, gold tools
 and living logs for ruins crafting.
 
+On the eighth Windows expedition Wilson could see resources across a surface
+inlet. The planner discarded 23 of those sightings when a straight line
+crossed water. It also cancelled 12 attempts at the same berry bush because
+walking toward it briefly brought a distant idle frog into view.
+
+Click a revealed, passable destination within the native 64-unit range. Let
+DST choose the turns, even if Wilson initially moves away from the target.
+This applies to ordinary forage, work, stations, surface exploration and cave
+chasms. Monitor his actual position and nearby threats during the walk.
+After arrival, acquire the target again and check the inventory gain. If
+Wilson stalls, try a different landing. For a labyrinth bridge, keep using
+the web-free edge steps.
+
+With lag compensation off, Wilson walked from `(-116.13, -328.68)` to a
+sapling at `(-134.05, -313.52)` after one ground click. The direct line
+crossed water. Observations recorded 26.4 units of walking for a 23.5-unit
+separation and a final distance of 0.03 units. Harvest raised twigs from six
+to seven. A managed travel task returned him to the original bank at 150
+health. On rejoin a managed task repeated the crossing in one walk, then
+Wilson returned to the lookout for the original berry bush. One harvest
+raised berries from two to three. Both shards saved snapshot 9 on day two
+with Wilson at 150 health.
+
 Wilson can prototype a spear on the surface. Once he has a ham bat, leave the
 spear on the ground to free the inventory slot. After chopping a Totally Normal
 Tree, use the shovel on the stump and pick up its living log. On the seventh
@@ -97,9 +120,8 @@ When grass is scarce, walk near a Grass Gekko and collect the cut grass it
 sheds. Give an animal that has already been approached time to regrow its
 tail. A rolling tumbleweed can yield grass and twigs. Open it with the
 native pick action, inspect the loose drops, and count each inventory gain.
-Wilson can see pig houses across water. Check the native land approach,
-try a different witnessed angle, and move on after revisiting the same
-bank. Five pig skins in the pack cover the ham bat and four spares once
+For a pig house across water, click the revealed ground beside the house and
+let DST find the land route. Five pig skins in the pack cover the ham bat and four spares once
 the helmet is already equipped.
 Killer bees attack slowly. Keep walking toward the destination and finish
 the crossing before stopping to harvest, craft, or change equipment. When

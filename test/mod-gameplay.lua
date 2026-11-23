@@ -1071,7 +1071,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.13.4" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.15.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -2622,6 +2622,53 @@ do
         "Closing map left travel stopped")
     pending("mapped-travel"); stop("mapped-travel")
 
+    do
+        local old_hud, old_hover, old_pop = player.HUD, G.TheInput.GetHUDEntityUnderMouse, G.TheFrontEnd.PopScreen
+        local old_tag, old_light, old_phase = G.TheWorld.HasTag, player.IsInLight, G.TheWorld.state.phase
+        local old_hands = equips.hands
+        local lamp = entity(7350,"torch")
+        lamp.replica.inventoryitem={classified={percentused={value=function() return 80 end}}}
+        lamp.replica.equippable={EquipSlot=function() return "hands" end}
+        local bulb = entity(7351,"flower_cave_triple",2,0)
+        bulb.Light={IsEnabled=function() return true end,GetCalculatedRadius=function() return 15 end}
+        G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+        player.IsInLight=function() return true end
+        G.TheWorld.state.phase="night"
+        local button={}
+        player.HUD={controls={mapcontrols={minimapBtn=button}}}
+        G.TheInput.GetHUDEntityUnderMouse=function() return {widget={parent=button}} end
+        equips.hands,nearby,px,pz=lamp,{bulb},0,0
+        G.MOUSEBUTTON_LEFT=1
+        exchange({id="bulb-walk",verb="move_to",args={x=25,z=0}})
+        G.TheInput:OnMouseButton(1,true,0,0); G.TheInput:OnControl(G.CONTROL_PRIMARY,true)
+        C.advance(0.4); packet=pending("bulb-walk")
+        assert(packet.observation.local_control.owner_id=="owner:bulb-walk" and used[#used]==lamp,"The map button revoked travel or the torch stayed lit in full bulb light")
+        items[97],equips.hands=lamp,nil
+        px=9; C.advance(0.5); pending("bulb-walk")
+        assert(used[#used]==lamp)
+        C.screen("MapScreen"); C.frame(); C.advance(0.4)
+        local closed=0
+        G.TheFrontEnd.PopScreen=function() closed=closed+1; C.screen("HUD") end
+        nearby={}; player.IsInLight=function() return false end
+        C.watchdog(); C.frame()
+        assert(closed==1,"The natural light went out but the native inspection map stayed open")
+        C.watchdog(); assert(used[#used]==lamp,"Map recovery did not restore portable light")
+        equips.hands,items[97]=lamp,nil
+        C.advance(0.5); C.watchdog(); C.frame()
+        packet=pending("bulb-walk")
+        assert(not packet.observation.local_control.paused and packet.observation.local_control.owner_id=="owner:bulb-walk")
+        stop("bulb-walk")
+        exchange({id="map-release",verb="move_to",args={x=14,z=0}})
+        C.screen("MapScreen"); C.frame()
+        C.control({bridge_id="test-bridge",intent="release"}); exchange(nil)
+        C.screen("HUD"); C.frame(); packet=exchange(nil)
+        assert(not packet.observation.local_control.paused,"A released map owner left the next HUD action permanently paused")
+        stop("map-release")
+        player.HUD,G.TheInput.GetHUDEntityUnderMouse,G.TheFrontEnd.PopScreen=old_hud,old_hover,old_pop
+        G.TheWorld.HasTag,player.IsInLight,G.TheWorld.state.phase=old_tag,old_light,old_phase
+        equips.hands,px,pz,nearby=old_hands,0,0,{}
+    end
+
     -- Viewer maps use a passive HUD child. The fake native renderer deliberately
     -- changes no locomotion or focus; either gameplay call would be observable.
     do
@@ -3217,25 +3264,32 @@ do
     end
     assert(escaped_landward and sampled_water, "Shoreline origin lost safe escape or known water evidence")
 
-    exchange({id = "click-across-gap", verb = "move_to", args = {x=6,z=0,native_route=true}})
-    pending("click-across-gap")
+    for _, target in ipairs(packet.observation.targets) do
+        if not target.approach.reachable then assert(target.route_landing and target.route_landing.x >= 4) end
+    end
+    assert(packet.observation.structures[1].route_landing.x >= 4)
+    local clicks_before = #dispatched
+    exchange({id = "click-across-gap", verb = "move_to", args = {x=6,z=0}})
+    assert(pending("click-across-gap").observation.native_route_id == "click-across-gap")
     px, pz = -3, 5
     exchange(nil)
     pending("click-across-gap")
     px, pz = 6, 0
     assert(result(exchange(nil), "click-across-gap").status == "succeeded")
+    assert(#dispatched == clicks_before + 1 and dispatched[#dispatched].action == G.ACTIONS.WALKTO)
     px, pz = 0, 0
-    exchange({id = "click-on-water", verb = "move_to", args = {x=2,z=0,native_route=true}})
+    exchange({id = "click-on-water", verb = "move_to", args = {x=2,z=0}})
     assert(result(exchange(nil), "click-on-water").status == "failed")
 
-    local dispatches_before = #dispatched
     exchange({id = "water-gap-harvest", verb = "harvest", args = {target_id = "2420"}})
-    packet = exchange(nil)
-    assert(result(packet, "water-gap-harvest").status == "failed"
-        and result(packet, "water-gap-harvest").error:find("direct land approach is water"))
+    pending("water-gap-harvest")
+    assert(dispatched[#dispatched].target == across_grass)
+    exchange({id = "stop-gap-harvest", verb = "stop", args = {}})
+    equips.hands = axe
     exchange({id = "water-gap-work", verb = "work", args = {target_id = "2422"}})
-    packet = exchange(nil)
-    assert(result(packet, "water-gap-work").status == "failed" and #dispatched == dispatches_before)
+    assert(result(exchange(nil), "water-gap-work").error:find("Night work requires stationary light"),
+        "Routing across a cave gap must still require a lit worksite")
+    local dispatches_before = #dispatched
 
     -- A visible resource can lie beyond minimap knowledge. Stop the corridor
     -- at the first unknown sample, without reading any of its map fields.

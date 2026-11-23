@@ -1,6 +1,6 @@
 // A station is a durable destination. Only witnessed movement or contiguous
 // client-checked land supplies route edges; isolated coverage cells do not.
-import { activeSurfaceSpiderDens, guardSiteOnApproach, readGridSurvey, mobileHazardOnApproach, searchSector, spiderDenOnApproach, walkedLookoutRoute } from './navigation.mjs';
+import { activeSurfaceSpiderDens, guardSiteOnApproach, hazardAtLanding, readGridSurvey, mobileHazardOnApproach, searchSector, spiderDenOnApproach, walkedLookoutRoute } from './navigation.mjs';
 
 const list = value => Array.isArray(value) ? value : [];
 const valid = point => Number.isFinite(point?.x) && Number.isFinite(point?.z);
@@ -150,6 +150,11 @@ function terrainGraph(memory, observation) {
 export function rememberedRoute(memory, player, anchorId, observation, options = {}) {
   const lookout = list(memory?.nodes).find(n => n.id === anchorId);
   if (!valid(player) || !lookout || distance(player, lookout) <= 2) return null;
+  if (lookout.passable === true && distance(player, lookout) <= 64
+    && !list(options.failedMoves).some(p => distance(p, lookout) < 5)
+    && !options.unsafe?.(lookout, lookout) && !hazardAtLanding(observation ?? {}, memory, lookout)) {
+    return { ...point(lookout), native_route: true, kind: 'route', distance: distance(player, lookout), anchor: anchorId };
+  }
   if (observation && (list(observation.map_corridors).length || list(observation.exploration_points).length
     || memory.nodes.some(n => n.grid))) {
     const route = terrainRoute(memory, observation, lookout, options, true);
@@ -178,6 +183,13 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
     || unsafeSegment(actor, p);
   const live = !lookoutOnly && list(observation.structures).find(s => s.prefab === station.prefab && distance(s, station) < 0.5);
   const approach = live?.approach;
+  const landing = live?.route_landing;
+  if (approach?.reachable === false && ['water','blocked','unrevealed','collider'].includes(approach.reason) && valid(landing)
+    && distance(actor, landing) > 1 && distance(actor, landing) <= 64
+    && !list(failedMoves).some(p => distance(p, landing) < 5) && !unsafe(landing, landing)
+    && !hazardAtLanding(observation, memory, landing, dens)) {
+    return { ...point(landing), native_route: true, kind: 'route', distance: distance(actor, landing) };
+  }
   if (approach?.reachable && valid(approach) && distance(approach, station) <= 3
     && distance(actor, approach) > 1 && distance(actor, approach) <= 36 && !firstUnsafe(approach)) {
     return { ...point(approach), kind: 'route', distance: distance(actor, approach) };

@@ -205,7 +205,8 @@ DST_MCP_Combat = function(api)
             self.release_requested = true
             if self.encounter then self.encounter.disengaging = true else self:cancel("Owner requested disengagement") end
         elseif control.intent == "release" then
-            if self.encounter then self.release_requested = true else self.owner_id = nil end
+            if self.encounter then self.release_requested = true
+            else self.owner_id, self.paused, self.paused_at = nil, false, nil end
         end
         api.sync()
     end

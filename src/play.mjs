@@ -49,14 +49,14 @@ export function milestoneEvidence(goal, observation) {
   else if (goal.product) products.add(goal.product);
   return JSON.stringify({
     ...(goal.type === 'provision' ? { food: carriedFoodHunger(observation), forage: list(observation.targets)
-      .filter(t => t.approach?.reachable !== false && resourceNeed(t.product) === 'food').map(t => t.target_id).sort() } : {}),
+      .filter(t => (t.approach?.reachable !== false || t.route_landing) && resourceNeed(t.product) === 'food').map(t => t.target_id).sort() } : {}),
     location: [Math.floor((observation.player?.x ?? 0) / 16), Math.floor((observation.player?.z ?? 0) / 16)],
     items: [...products].sort().map(name => [name, count(observation, name)]),
     full: observation.inventory?.full === true,
     recipes: [...visited].sort().map(name => [name, recipes[name]?.can_build, recipes[name]?.known, recipes[name]?.needs_prototyper]),
     stations: list(observation.structures).filter(station => ['researchlab', 'researchlab2'].includes(station.prefab))
       .map(station => [station.target_id, station.approach?.reachable]).sort(),
-    targets: list(observation.targets).filter(target => target.approach?.reachable !== false
+    targets: list(observation.targets).filter(target => (target.approach?.reachable !== false || target.route_landing)
       && (products.has(target.product) || list(target.products).some(product => products.has(product))))
       .map(target => String(target.target_id)).sort(),
     threats: list(observation.threats).filter(target => target.distance <= 10).map(target => String(target.target_id)).sort(),
@@ -64,6 +64,7 @@ export function milestoneEvidence(goal, observation) {
 }
 
 function milestoneMet(goal, observation, navigation) {
+  if (goal.type === 'prepare_cave_entry') return planSurvival(observation, goal).status === 'succeeded';
   if (goal.type === 'explore') return observation.world?.shard === 'surface' && (navigation.surveyed?.length ?? 0) >= goal.regions;
   if (goal.type === 'provision') return carriedFoodHunger(observation) >= goal.hunger;
   const structures = [...list(observation.structures), ...list(navigation.structures)];
