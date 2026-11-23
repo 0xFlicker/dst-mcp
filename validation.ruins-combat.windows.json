@@ -1,0 +1,523 @@
+{
+  "date": "2026-11-22",
+  "timezone": "America/Denver",
+  "project_revision": "1f7d6a8c3e8a9e8ef7285196fad264fdd3f6aef5",
+  "platform": "Native Windows x64 Steam client and dedicated server",
+  "steam_build": "26474873",
+  "game_build": "762172",
+  "adapter": "0.11.9",
+  "scoring_build_sha256": "6f6c837ed9c5497a454a3db44f489c9ade8cb652c11204d2e6a90d9291c4a0b9",
+  "lag_compensation_off": true,
+  "fixture": {
+    "storage": "windows-ruins-01",
+    "snapshot": 3,
+    "starting_health": 150,
+    "equipment": [
+      "ordinary axe",
+      "log suit"
+    ],
+    "starting_equipment_percent": 100,
+    "damage": "normal",
+    "control": "The MCP trial runner selected visible targets and the Steam client executed native actions. The dedicated server independently recorded damage and kill credit.",
+    "client_sessions": "Each scored encounter used a newly launched Steam client. The first knight client also participated in preparing the checkpoint before the scored encounter.",
+    "comparison": "The Windows arena has its own world and checkpoint. Distances and bearings use the same published fixtures as the Mac.",
+    "trio_loadout": "The three-clockwork fixture also supplies a stowed, full-durability ordinary axe."
+  },
+  "measurements": {
+    "combat": "Seconds from fixture spawn to the server-observed death. Time spent reconnecting, clearing combat and restoring the checkpoint is excluded.",
+    "display": "NVIDIA FrameView SDK 1.2.4923.0. Intervals are MsBetweenDisplayChange for the DST process and its most frequently sampled swap chain, deduplicated by performance-counter timestamp. Only positive intervals wholly within the encounter are included. Sampled seconds sum those display intervals. A null value means no in-fight frame sample.",
+    "damage": "The evaluator sums resolved incoming damage, including damage in excess of remaining health on a fatal hit. Per-hit health loss is the change in Wilson’s observed health."
+  },
+  "host": {
+    "cpu": "Intel Core i9-9900K",
+    "gpu": "NVIDIA GeForce RTX 3070",
+    "graphics_driver": "621.01",
+    "windows_build": "22621.4317"
+  },
+  "display_summary": {
+    "encounters_sampled": 6,
+    "intervals": 18422,
+    "sampled_seconds": 307.22,
+    "longest_interval_ms": 33.4,
+    "over_50_ms": 0
+  },
+  "rounds": [
+    {
+      "scenario": "knight",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "low_damage_win",
+      "fixture_cleared": true,
+      "hit_budget": 1,
+      "hits_received": 0,
+      "damage_received": 0,
+      "healing": 0,
+      "health_end": 150,
+      "log_suit_end_percent": 100,
+      "kills": {
+        "server_credited_to_wilson": 1,
+        "client_confirmed": 1,
+        "required": 1
+      },
+      "kill_order": [
+        {
+          "species": "knight",
+          "by_wilson": true,
+          "at_s": 47.8
+        }
+      ],
+      "axe_hits": 34,
+      "axe_hits_by_species": {
+        "knight": 34
+      },
+      "final_kill_or_death_s": 47.8,
+      "incoming": [],
+      "frame_pacing": null
+    },
+    {
+      "scenario": "shadow_pair",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "low_damage_win",
+      "fixture_cleared": true,
+      "hit_budget": 2,
+      "hits_received": 2,
+      "damage_received": 8,
+      "healing": 0,
+      "health_end": 142,
+      "log_suit_end_percent": 90,
+      "kills": {
+        "server_credited_to_wilson": 2,
+        "client_confirmed": 2,
+        "required": 2
+      },
+      "kill_order": [
+        {
+          "species": "crawlinghorror",
+          "by_wilson": true,
+          "at_s": 55.73
+        },
+        {
+          "species": "terrorbeak",
+          "by_wilson": true,
+          "at_s": 56.27
+        }
+      ],
+      "axe_hits": 27,
+      "axe_hits_by_species": {
+        "crawlinghorror": 12,
+        "terrorbeak": 15
+      },
+      "final_kill_or_death_s": 56.27,
+      "incoming": [
+        {
+          "species": "crawlinghorror",
+          "at_s": 11.33,
+          "health_lost": 4
+        },
+        {
+          "species": "crawlinghorror",
+          "at_s": 38,
+          "health_lost": 4
+        }
+      ],
+      "frame_pacing": null
+    },
+    {
+      "scenario": "shadow_pair",
+      "approach": {
+        "distance": 16,
+        "bearing": 90
+      },
+      "outcome": "low_damage_win",
+      "fixture_cleared": true,
+      "hit_budget": 2,
+      "hits_received": 0,
+      "damage_received": 0,
+      "healing": 0,
+      "health_end": 150,
+      "log_suit_end_percent": 100,
+      "kills": {
+        "server_credited_to_wilson": 2,
+        "client_confirmed": 2,
+        "required": 2
+      },
+      "kill_order": [
+        {
+          "species": "terrorbeak",
+          "by_wilson": true,
+          "at_s": 46.33
+        },
+        {
+          "species": "crawlinghorror",
+          "by_wilson": true,
+          "at_s": 54.33
+        }
+      ],
+      "axe_hits": 27,
+      "axe_hits_by_species": {
+        "crawlinghorror": 12,
+        "terrorbeak": 15
+      },
+      "final_kill_or_death_s": 54.33,
+      "incoming": [],
+      "frame_pacing": {
+        "intervals": 2460,
+        "sampled_seconds": 41.02,
+        "median_ms": 16.67,
+        "p95_ms": 16.71,
+        "p99_ms": 16.74,
+        "max_ms": 16.79,
+        "over_50_ms": 0,
+        "over_100_ms": 0
+      }
+    },
+    {
+      "scenario": "shadow_trio",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "win",
+      "fixture_cleared": true,
+      "hit_budget": 2,
+      "hits_received": 4,
+      "damage_received": 28,
+      "healing": 0,
+      "health_end": 122,
+      "log_suit_end_percent": 64,
+      "kills": {
+        "server_credited_to_wilson": 3,
+        "client_confirmed": 3,
+        "required": 3
+      },
+      "kill_order": [
+        {
+          "species": "terrorbeak",
+          "by_wilson": true,
+          "at_s": 67.1
+        },
+        {
+          "species": "crawlinghorror",
+          "by_wilson": true,
+          "at_s": 85.03
+        },
+        {
+          "species": "crawlinghorror",
+          "by_wilson": true,
+          "at_s": 87.13
+        }
+      ],
+      "axe_hits": 39,
+      "axe_hits_by_species": {
+        "crawlinghorror": 24,
+        "terrorbeak": 15
+      },
+      "final_kill_or_death_s": 87.13,
+      "incoming": [
+        {
+          "species": "terrorbeak",
+          "at_s": 20.77,
+          "health_lost": 10
+        },
+        {
+          "species": "terrorbeak",
+          "at_s": 34.9,
+          "health_lost": 10
+        },
+        {
+          "species": "crawlinghorror",
+          "at_s": 44.67,
+          "health_lost": 4
+        },
+        {
+          "species": "crawlinghorror",
+          "at_s": 53.33,
+          "health_lost": 4
+        }
+      ],
+      "frame_pacing": {
+        "intervals": 2444,
+        "sampled_seconds": 40.75,
+        "median_ms": 16.67,
+        "p95_ms": 16.71,
+        "p99_ms": 16.75,
+        "max_ms": 16.82,
+        "over_50_ms": 0,
+        "over_100_ms": 0
+      }
+    },
+    {
+      "scenario": "bishop",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "low_damage_win",
+      "fixture_cleared": true,
+      "hit_budget": 1,
+      "hits_received": 0,
+      "damage_received": 0,
+      "healing": 0,
+      "health_end": 150,
+      "log_suit_end_percent": 100,
+      "kills": {
+        "server_credited_to_wilson": 1,
+        "client_confirmed": 1,
+        "required": 1
+      },
+      "kill_order": [
+        {
+          "species": "bishop",
+          "by_wilson": true,
+          "at_s": 46.6
+        }
+      ],
+      "axe_hits": 34,
+      "axe_hits_by_species": {
+        "bishop": 34
+      },
+      "final_kill_or_death_s": 46.6,
+      "incoming": [],
+      "frame_pacing": {
+        "intervals": 2489,
+        "sampled_seconds": 41.5,
+        "median_ms": 16.68,
+        "p95_ms": 16.71,
+        "p99_ms": 16.74,
+        "max_ms": 17.01,
+        "over_50_ms": 0,
+        "over_100_ms": 0
+      }
+    },
+    {
+      "scenario": "clockwork_pair",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "win",
+      "fixture_cleared": true,
+      "hit_budget": 2,
+      "hits_received": 3,
+      "damage_received": 36,
+      "healing": 0,
+      "health_end": 114,
+      "log_suit_end_percent": 54,
+      "kills": {
+        "server_credited_to_wilson": 2,
+        "client_confirmed": 2,
+        "required": 2
+      },
+      "kill_order": [
+        {
+          "species": "bishop",
+          "by_wilson": true,
+          "at_s": 38
+        },
+        {
+          "species": "knight",
+          "by_wilson": true,
+          "at_s": 82.73
+        }
+      ],
+      "axe_hits": 68,
+      "axe_hits_by_species": {
+        "knight": 34,
+        "bishop": 34
+      },
+      "final_kill_or_death_s": 82.73,
+      "incoming": [
+        {
+          "species": "bishop",
+          "at_s": 15.97,
+          "health_lost": 12
+        },
+        {
+          "species": "bishop",
+          "at_s": 24.1,
+          "health_lost": 12
+        },
+        {
+          "species": "bishop",
+          "at_s": 32.5,
+          "health_lost": 12
+        }
+      ],
+      "frame_pacing": {
+        "intervals": 2459,
+        "sampled_seconds": 41,
+        "median_ms": 16.68,
+        "p95_ms": 16.71,
+        "p99_ms": 16.74,
+        "max_ms": 16.83,
+        "over_50_ms": 0,
+        "over_100_ms": 0
+      }
+    },
+    {
+      "scenario": "clockwork_trio",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "death",
+      "fixture_cleared": false,
+      "hit_budget": 2,
+      "hits_received": 10,
+      "damage_received": 170,
+      "healing": 0,
+      "health_end": 0,
+      "log_suit_end_percent": null,
+      "kills": {
+        "server_credited_to_wilson": 0,
+        "client_confirmed": 0,
+        "required": 3
+      },
+      "kill_order": [],
+      "rook_collateral": {
+        "hits": 0,
+        "damage": 0,
+        "kills": 0
+      },
+      "reserve_axe": {
+        "starting_uses": 100,
+        "first_equip_s": null,
+        "confirmed_hits": 0
+      },
+      "axe_hits": 31,
+      "axe_hits_by_species": {
+        "knight": 0,
+        "bishop": 31,
+        "rook": 0
+      },
+      "final_kill_or_death_s": 100,
+      "incoming": [
+        {
+          "species": "rook",
+          "at_s": 5.23,
+          "health_lost": 9
+        },
+        {
+          "species": "rook",
+          "at_s": 14.03,
+          "health_lost": 9
+        },
+        {
+          "species": "knight",
+          "at_s": 14.47,
+          "health_lost": 8
+        },
+        {
+          "species": "bishop",
+          "at_s": 45.03,
+          "health_lost": 12
+        },
+        {
+          "species": "bishop",
+          "at_s": 49.07,
+          "health_lost": 12
+        },
+        {
+          "species": "rook",
+          "at_s": 59.67,
+          "health_lost": 9
+        },
+        {
+          "species": "rook",
+          "at_s": 68,
+          "health_lost": 9
+        },
+        {
+          "species": "bishop",
+          "at_s": 73.53,
+          "health_lost": 12
+        },
+        {
+          "species": "rook",
+          "at_s": 83.07,
+          "health_lost": 45
+        },
+        {
+          "species": "rook",
+          "at_s": 100,
+          "health_lost": 25
+        }
+      ],
+      "frame_pacing": {
+        "intervals": 5932,
+        "sampled_seconds": 98.95,
+        "median_ms": 16.68,
+        "p95_ms": 16.72,
+        "p99_ms": 16.75,
+        "max_ms": 33.35,
+        "over_50_ms": 0,
+        "over_100_ms": 0
+      }
+    },
+    {
+      "scenario": "knight",
+      "approach": {
+        "distance": 12,
+        "bearing": 0
+      },
+      "outcome": "low_damage_win",
+      "fixture_cleared": true,
+      "hit_budget": 1,
+      "hits_received": 0,
+      "damage_received": 0,
+      "healing": 0,
+      "health_end": 150,
+      "log_suit_end_percent": 100,
+      "kills": {
+        "server_credited_to_wilson": 1,
+        "client_confirmed": 1,
+        "required": 1
+      },
+      "kill_order": [
+        {
+          "species": "knight",
+          "by_wilson": true,
+          "at_s": 45.3
+        }
+      ],
+      "axe_hits": 34,
+      "axe_hits_by_species": {
+        "knight": 34
+      },
+      "final_kill_or_death_s": 45.3,
+      "incoming": [],
+      "frame_pacing": {
+        "intervals": 2638,
+        "sampled_seconds": 44,
+        "median_ms": 16.67,
+        "p95_ms": 16.71,
+        "p99_ms": 16.74,
+        "max_ms": 33.4,
+        "over_50_ms": 0,
+        "over_100_ms": 0
+      }
+    }
+  ],
+  "clockwork_pair_hit_observations": {
+    "method": "For each server-recorded bishop hit, select the nearest host-timestamped MCP record carrying a fresh client observation. Negative offsets place the observation before the server receipt.",
+    "samples": [
+      {"server_elapsed_s": 15.97, "observation_offset_ms": -102, "client_phase": "evade"},
+      {"server_elapsed_s": 24.10, "observation_offset_ms": 41, "client_phase": "evade"},
+      {"server_elapsed_s": 32.50, "observation_offset_ms": -75, "client_phase": "punish"}
+    ]
+  },
+  "archive": {
+    "snapshot": 3,
+    "verified_save_files": 13,
+    "shutdowns_archived": 9,
+    "preparation_shutdowns": 1,
+    "scored_encounters": 8,
+    "server_exits_with_code_zero": 9,
+    "final_verification": "The live save tree and the immutable prepared tree both matched the manifest. All nine terminal archives recorded restoration of snapshot 3. The trial storage lease was released, the Steam game and dedicated server exited, and the loopback MCP listener stopped."
+  }
+}

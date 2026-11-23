@@ -224,15 +224,17 @@ test('trial handling refuses linked save ancestors and immutable or terminal arc
     await writeFile(manifestPath, JSON.stringify(manifest));
     manifest.baseline.saved_state = await captureTrialBaseline(manifest);
     await writeFile(manifestPath, JSON.stringify(manifest));
-    await rename(master, join(outside, 'Master')); await symlink(join(outside, 'Master'), master);
+    await rename(master, join(outside, 'Master'));
+    await symlink(join(outside, 'Master'), master, 'junction');
     await assert.rejects(captureTrialBaseline(manifest), /real directories/);
     await assert.rejects(restoreTrialBaselineAfterExit(root), /real directories/);
     assert.equal(await readFile(join(outside, 'Master', 'save', 'world'), 'utf8'), 'baseline');
     await unlink(master); await rename(join(outside, 'Master'), master);
-    await rename(join(root, 'prepared-baseline'), join(outside, 'baseline')); await symlink(join(outside, 'baseline'), join(root, 'prepared-baseline'));
+    await rename(join(root, 'prepared-baseline'), join(outside, 'baseline'));
+    await symlink(join(outside, 'baseline'), join(root, 'prepared-baseline'), 'junction');
     await assert.rejects(restoreTrialBaselineAfterExit(root), /real directories/);
     await unlink(join(root, 'prepared-baseline')); await rename(join(outside, 'baseline'), join(root, 'prepared-baseline'));
-    await symlink(outside, join(root, 'terminal-saves'));
+    await symlink(outside, join(root, 'terminal-saves'), 'junction');
     await assert.rejects(restoreTrialBaselineAfterExit(root), /real directories/);
     assert.equal(await readFile(join(master, 'save', 'world'), 'utf8'), 'baseline');
   } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
@@ -249,7 +251,9 @@ test('progression rollback archives owned saves without token and refuses links'
     await archiveSaveState(cluster, archive, { world_id: 'w', snapshot_id: 5 });
     assert.equal(await readFile(join(archive, 'save', 'session', 'world'), 'utf8'), 'saved-world');
     await assert.rejects(readFile(join(archive, 'cluster_token.txt')), /ENOENT/);
-    await symlink(join(cluster, 'cluster_token.txt'), join(cluster, 'Master', 'save', 'link'));
+    const link = join(cluster, 'Master', 'save', 'link');
+    if (process.platform === 'win32') await symlink(archive, link, 'junction');
+    else await symlink(join(cluster, 'cluster_token.txt'), link, 'file');
     await assert.rejects(archiveSaveState(cluster, join(root, 'unsafe'), {}), /symbolic links/);
     await assert.rejects(archiveSaveState(cluster, join(cluster, 'archive'), {}), /outside/);
   } finally { await rm(root, { recursive: true, force: true }); }

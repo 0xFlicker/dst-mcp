@@ -4,6 +4,60 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Windows ruins combat trials, November 22, 2026
+
+The PC resumed the interrupted Mac series on adapter **0.11.9**, from main
+`1f7d6a8`. Each encounter used a newly launched Windows Steam client, Lag
+Compensation OFF and the same published spawn distances, bearings and loadouts.
+The separate PC arena in `.local/combat-trials/windows-ruins-01` starts from
+snapshot 3 with a living day-one Wilson at 150 health, a full axe and a full log
+suit. The three-clockwork fixture also supplies its usual spare axe.
+
+| Encounter | Server-observed outcome | Hits on Wilson | Final health |
+| --- | --- | ---: | ---: |
+| Solo knight, 12 units at 0° | Kill at 47.80 s | 0 | 150 |
+| Crawler and terrorbeak, 12 units at 0° | Both killed by 56.27 s | 2 | 142 |
+| Crawler and terrorbeak, 16 units at 90° | Both killed by 54.33 s | 0 | 150 |
+| Two crawlers and a terrorbeak | All three killed by 87.13 s | 4 | 122 |
+| Solo bishop | Kill at 46.60 s | 0 | 150 |
+| Bishop and knight | Bishop killed at 38.00 s, knight at 82.73 s | 3 | 114 |
+| Bishop, knight and rook | Wilson died at 100.00 s with all three alive | 10 | 0 |
+| Solo knight repeat, 12 units at 0° | Kill at 45.30 s | 0 | 150 |
+
+Both knight kills required 34 server-confirmed axe hits. On the repeat,
+FrameView captured 44.00 seconds of display intervals during the fight.
+The median was 16.67 ms, the 99th percentile was 16.74 ms and the longest
+interval was 33.40 ms. Across six encounters, all 18,422 measured intervals
+were under 50 ms. These measurements describe display cadence. The earlier
+45.73 s Mac knight clear used 0.11.6. All three 0.11.9 Mac knight attempts
+were interrupted, and the cause of the visible Mac stutter remains open.
+
+Wilson exceeded the two-hit limit in the shadow trio and clockwork pair. All
+three hits in the clockwork pair came from the bishop, at 15.97, 24.10 and
+32.50 s. The nearest client observations to the server receipts were within
+102 ms and showed `evade`, `evade` and `punish`, respectively. In the clockwork trio
+he landed 31 of the 34 axe hits needed to kill the bishop. The rook hit Wilson
+six times and dealt zero recorded damage to its allies. The next clockwork
+comparison should track where Wilson moves during bishop casts when a knight
+or charging rook shares his escape route.
+
+On the second shadow-pair layout, the last completed Mac run on this adapter
+took 43.73 s and cost 52 health. The Windows clear took 54.33 s and cost zero
+health. Each is a single result in a different world. The original Mac
+progression survivor was last saved on day eight at 112 health, snapshot 15.
+The rooted-lichen expedition on that survivor remains open.
+
+The Windows server archived each run and exited cleanly. After the last
+shutdown all 13 save files matched the prepared snapshot 3. The client, server
+and bridge are stopped. The eight scored attempts, including the fatal trio,
+are in the [Windows trial results](../validation.ruins-combat.windows.json).
+
+`npm ci` succeeded. The native Windows suite passed 467 checks, with zero
+failures and two platform-specific installer skips. All four installed-game
+Lua harnesses ran. The test fixtures now exercise linked save directories
+using Windows junctions and check POSIX file-mode bits on platforms that
+report them.
+
 ## Ruins preparation and Mac combat trials, November 20–21, 2026
 
 Adapter 0.11.9 is committed at `54f88ae`. On November 21 the operator

@@ -68,7 +68,8 @@ test('map memory reloads by native save and shard without retaining action autho
   const raw = await readFile(path, 'utf8');
   assert.equal(raw.includes('992233'), false, 'Native target IDs are reacquired after reload.');
   assert.equal(raw.includes('not-map-data'), false);
-  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  // Windows uses inherited ACLs and does not report POSIX owner/group permissions.
+  if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600);
   const reloaded = await NavigationStore.open(path);
   assert.equal(reloaded.get(key('first')).nodes[0].x, 0);
   assert.equal(reloaded.get(key('first', 'caves')).nodes[0].x, 40);
