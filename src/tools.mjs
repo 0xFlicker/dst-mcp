@@ -121,13 +121,16 @@ export function createMcp(bridge) {
   register('dst_equip', 'Equip one observed inventory item through its native equipment action. Completes only when the equipment replica changes.', {
     item_id: entity,
   }, args => bridge.command('equip', args));
+  register('dst_beard_transfer', 'Store an observed inventory or backpack stack in Wilson’s open beard storage, or withdraw a stack from inventory.beard.items. Both storage counts must confirm the move.', {
+    item_id: entity, direction: z.enum(['store', 'withdraw']),
+  }, args => bridge.command('beard_transfer', args));
   register('dst_drop_light', 'Set down one observed torch or lantern at Wilson’s feet. A torch is left stowed at base. A fueled lantern supplies stationary light for work or combat. Read the ground target ID and recover it with dst_harvest.', {
     item_id: entity,
   }, args => bridge.command('drop_light', args));
   register('dst_cook_meatballs', 'Cook one raw monster meat and three suitable fillers in an observed crock pot. The native action loads individual ingredients, starts cooking and confirms harvested meatballs in inventory. Use dst_eat to eat the meal.', {
     target_id: entity,
   }, args => bridge.command('cook_meatballs', args));
-  register('dst_unequip', 'Return one currently equipped item to inventory through its native action. Requires observed removal from equipment and retention in inventory.', {
+  register('dst_unequip', 'Return an equipped item to inventory through its native action. An attached Slurper is released and verified on the ground.', {
     item_id: entity,
   }, args => bridge.command('unequip', args));
   register('dst_refuel_lantern', 'Use one carried light bulb on a carried lantern. Confirms the bulb was consumed and the same lantern gained fuel.', {

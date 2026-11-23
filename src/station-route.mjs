@@ -1,6 +1,6 @@
 // A station is a durable destination. Only witnessed movement or contiguous
 // client-checked land supplies route edges; isolated coverage cells do not.
-import { guardSiteOnApproach, readGridSurvey, mobileHazardOnApproach, searchSector, walkedLookoutRoute } from './navigation.mjs';
+import { activeSurfaceSpiderDens, guardSiteOnApproach, readGridSurvey, mobileHazardOnApproach, searchSector, spiderDenOnApproach, walkedLookoutRoute } from './navigation.mjs';
 
 const list = value => Array.isArray(value) ? value : [];
 const valid = point => Number.isFinite(point?.x) && Number.isFinite(point?.z);
@@ -170,9 +170,10 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
   const actor = observation?.player;
   if (!valid(actor) || !valid(station)) return null;
   const guards = { resources: list(memory?.resources).filter(target => target.prefab === 'pigguard') };
+  const dens = activeSurfaceSpiderDens(observation, memory);
   const obstacles = list(observation.obstacles);
   const unsafeSegment = (from, to) => crossesCollider(obstacles, from, to) || unsafe(from, to) || guardSiteOnApproach(guards, from, to)
-    || mobileHazardOnApproach(memory, from, to) || repeatsStall(list(memory?.stalls), from, to);
+    || spiderDenOnApproach(dens, from, to) || mobileHazardOnApproach(memory, from, to) || repeatsStall(list(memory?.stalls), from, to);
   const firstUnsafe = p => list(failedMoves).some(failed => distance(failed, p) <= 1.1)
     || unsafeSegment(actor, p);
   const live = !lookoutOnly && list(observation.structures).find(s => s.prefab === station.prefab && distance(s, station) < 0.5);

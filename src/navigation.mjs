@@ -431,6 +431,16 @@ export function surfaceClockworkOnApproach(observation, origin, destination) {
     && mob.dead !== true && valid(mob) && entersArea(origin, destination, mob, mobileClearance.clockwork));
 }
 
+export function activeSurfaceSpiderDens(observation, navigation) {
+  if (observation.world?.shard !== 'surface' || !['dusk', 'night'].includes(observation.world.phase)) return [];
+  return [...list(observation.structures), ...list(navigation?.structures)].filter(s => s.prefab === 'spiderden' && valid(s));
+}
+
+export function spiderDenOnApproach(dens, origin, destination) {
+  if (!valid(origin) || !valid(destination)) return null;
+  return dens.find(den => entersArea(origin, destination, den, 20));
+}
+
 /** Return a witnessed segment or nearby graph entrypoint; never a long shortcut. */
 export function walkedLookoutRoute(memory, player, anchorId, unsafe = () => false, failedMoves = []) {
   if (!valid(player)) return null;

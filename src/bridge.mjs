@@ -4,7 +4,7 @@ import { PlaySessions } from './play.mjs';
 import { observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
-const gameplay = new Set(['move_to', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'cook_meatballs', 'refuel_lantern']);
+const gameplay = new Set(['move_to', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'cook_meatballs', 'refuel_lantern']);
 const cavePorts = { surface: 10999, caves: 11000 }; // Owned Master and Caves server templates.
 const otherShard = shard => shard === 'surface' ? 'caves' : 'surface';
 const matchesShard = (connection, shard) => connection.host === '127.0.0.1' && connection.port === cavePorts[shard];

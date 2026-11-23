@@ -32,6 +32,23 @@ native receipts and inventory showed four flint becoming two flint and one
 rock, then seven logs becoming six logs with twigs increasing from two to
 four. The latter used `transmute_twigs`, outside the previous recipe list.
 
+By day four Wilson had built an Alchemy Engine and a log suit on the far
+side of the wormhole. Two marsh pig heads yielded four pig skins and four
+twigs. On the same survivor, `dst_beard_transfer` moved six seeds into his
+one-slot beard and brought all six back. Each receipt confirmed both the
+carried count and the beard count. Use the same action for a meat stack
+before approaching Bunnymen. The cave planner also removes an attached
+Slurper and re-equips a carried football helmet once Wilson has light.
+The Slurper sequence has been exercised in the gameplay harness.
+
+The fifth expedition ended on day four at dusk on the return to the Alchemy
+Engine. The client saw 28 spiders and six dens, and Wilson took the first
+hit wearing his backpack. At 30 health four spiders were within four units.
+The game's death announcement credited a spider. Both shards saved snapshot
+9. Reroute ordinary surface trips around remembered dens at dusk and night.
+If a spider starts pursuit among four nearby spiders, equip available armor
+and keep running until clear.
+
 The first Windows expedition ended by operator choice on day four. Wilson
 hammered four touchstone pig heads and picked up **eight pig skins and eight
 twigs**. Later, while travelling for gold, native defense attacked a surface

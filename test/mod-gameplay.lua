@@ -1071,7 +1071,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.13.0" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.13.2" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -1962,6 +1962,30 @@ do
         items[91],G.TheWorld.state.phase=nil,"day"
     end
     beef.replica.combat.GetTarget=nil
+
+    -- At dusk the leading spider can acquire Wilson before its neighbors do.
+    -- Put on owned armor and leave the crowd on that first frame.
+    do
+        local prior_body = equips.body
+        local suit = entity(8260, "armorwood")
+        suit.action, items[88], equips.body = "EQUIP", suit, nil
+        nearby, px, pz = {}, 0, 0
+        for i=1,4 do
+            local spider = enemy(8260+i, i==4 and "spider_warrior" or "spider")
+            spider.x, spider.z = 6+i, i-2
+            if i==1 then spider.replica.combat.GetTarget = function() return player end end
+            nearby[i] = spider
+        end
+        local first_dispatch = #dispatched
+        exchange({id="spider-crowd",verb="attack",args={target_id="8261"}})
+        C.advance(0.15); C.frame()
+        local encounter = pending("spider-crowd").observation.local_control.encounter
+        assert(encounter.disengaging and encounter.attempts==0 and used[#used]==suit)
+        assert(dispatched[#dispatched].action==G.ACTIONS.WALKTO and dispatched[#dispatched].pos.x<0)
+        for i=first_dispatch+1,#dispatched do assert(dispatched[i].action~=G.ACTIONS.ATTACK) end
+        stop("spider-crowd")
+        items[88], equips.body, nearby = nil, prior_body, {}
+    end
 
     -- Frogs are escaped immediately, including an explicit attack request.
     -- Hold an outward direction through pursuit and observed deaggro clearance;
@@ -3350,6 +3374,64 @@ do
     assert(crafted.status == "succeeded" and not crafted.result.stowed and #used == uses)
     G.TheWorld.HasTag, G.TheNet.GetServerName, G.TheWorld.state = saved_tags, saved_name, saved_state
     nearby, equips.hands = saved_nearby, saved_hand
+end
+
+-- An attached Slurper detaches to the ground, including with a full pack.
+do
+    local previous_head, previous_drop, previous_full = equips.head, inv.DropItemFromInvTile, inv.IsFull
+    local slurper = entity(8219, "slurper", 2, 0)
+    local dropped
+    equips.head = slurper
+    inv.IsFull = function() return true end
+    inv.DropItemFromInvTile = function(_, item) dropped = item end
+    exchange({id = "detach-slurper", verb = "unequip", args = {item_id = "8219"}})
+    assert(dropped == slurper)
+    pending("detach-slurper")
+    equips.head, slurper.visible = nil, false
+    pending("detach-slurper")
+    slurper.visible = true
+    local receipt = result(exchange(nil), "detach-slurper")
+    assert(receipt.status == "succeeded" and receipt.result.detached and not receipt.result.retained)
+    equips.head, inv.DropItemFromInvTile, inv.IsFull = previous_head, previous_drop, previous_full
+end
+
+-- Hidden meat stays outside the builder's inventory totals. Both halves of
+-- a native transfer must replicate even when game stacks merge or split.
+do
+    local old_slot, old_get, old_move = G.EQUIPSLOTS.BEARD, inv.GetItemInSlot, inv.MoveItemFromAllOfSlot
+    local calls, stored = {}, {}
+    G.EQUIPSLOTS.BEARD = "beard"
+    local sack = entity(8220, "beard_sack_1")
+    local meat = entity(8221, "meat")
+    meat.count, items[47] = 2, meat
+    local function move(_, slot, dest) calls[#calls + 1] = {slot = slot, dest = dest} end
+    local container = {IsOpenedBy = function(_, who) return who == player end, IsBusy = function() return false end,
+        GetNumSlots = function() return 1 end, GetItems = function() return stored end,
+        GetItemInSlot = function(_, slot) return stored[slot] end, MoveItemFromAllOfSlot = move}
+    sack.replica.container = container
+    inv.GetItemInSlot, inv.MoveItemFromAllOfSlot = function(_, slot) return items[slot] end, move
+    exchange({id = "no-beard", verb = "beard_transfer", args = {item_id = "8221", direction = "store"}})
+    assert(result(exchange(nil), "no-beard").status == "failed" and #calls == 0)
+    equips.beard = sack
+    packet = exchange({id = "hide-meat", verb = "beard_transfer", args = {item_id = "8221", direction = "store"}})
+    local carried = packet.observation.inventory.counts.meat
+    assert(calls[1].slot == 47 and calls[1].dest == sack)
+    items[47] = nil
+    pending("hide-meat")
+    stored[1] = meat
+    packet = exchange(nil)
+    local hidden = result(packet, "hide-meat")
+    assert(hidden.status == "succeeded" and hidden.result.hidden == 2 and hidden.result.carried == carried - 2)
+    assert(packet.observation.inventory.beard.items[1].item_id == "8221")
+    exchange({id = "recover-meat", verb = "beard_transfer", args = {item_id = "8221", direction = "withdraw"}})
+    assert(calls[2].slot == 1 and calls[2].dest == player)
+    stored[1] = nil
+    pending("recover-meat")
+    items[47] = meat
+    local recovered = result(exchange(nil), "recover-meat")
+    assert(recovered.status == "succeeded" and recovered.result.hidden == 0 and recovered.result.carried == carried)
+    equips.beard, items[47] = nil, nil
+    G.EQUIPSLOTS.BEARD, inv.GetItemInSlot, inv.MoveItemFromAllOfSlot = old_slot, old_get, old_move
 end
 
 -- Movement or a jump animation alone cannot prove the destination.

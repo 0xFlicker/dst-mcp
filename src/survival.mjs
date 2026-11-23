@@ -5,7 +5,7 @@ import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } fr
 import { choosePrototyper, fitsPrototypeTrip, fundedStationTrip, packForDeparture, planStationTrip, prototypers } from './station-policy.mjs';
 import { surveyBaseSites } from './base-site.mjs';
 import { chooseDropApproach } from './drop-route.mjs';
-import { searchSector, currentFrontier, guardSiteOnApproach, guardSiteAt, isIdleResidentPig, mobileHazardOnApproach, isSurfaceClockwork, surfaceClockworkOnApproach, worldNavigationKey } from './navigation.mjs';
+import { searchSector, surveyRegion, currentFrontier, guardSiteOnApproach, guardSiteAt, isIdleResidentPig, mobileHazardOnApproach, isSurfaceClockwork, surfaceClockworkOnApproach, activeSurfaceSpiderDens, spiderDenOnApproach, worldNavigationKey } from './navigation.mjs';
 
 // Goal planning runs beside the MCP server. Every action still goes through the
 // client mod and the game's native validation; this module only uses observations.
@@ -298,6 +298,9 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   navigation, emergencyEscape = false, opportunisticLoot = false, failedTargets = [], orders, caveScout = false, walking = false } = {}) {
   const dangerReason = danger(observation, { retreat, hunt, combatTarget, caveScout });
   if (dangerReason) return { reason: dangerReason, terminal: true, kind: 'danger' };
+  if (!retreat && !combatTarget && spiderDenOnApproach(activeSurfaceSpiderDens(observation, navigation), observation.player, destination)) {
+    return { reason: 'Take a route around the spider den while its spiders are out.', kind: 'route' };
+  }
   if (caveScout && !retreat && combatTarget == null && list(observation.threats).some(t =>
     isRuinsThreat(t) && t.targeting_player === true && distance(observation.player, t) <= 16)) {
     return { reason: 'A ruins creature is pursuing Wilson; replan defense or an escape.', kind: 'route' };
@@ -596,6 +599,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (observation.lifecycle !== 'in_game' || !observation.player) return blocked('The player must be alive and in the game.');
   if (observation.player.controls_enabled === false) return blocked('Player controls are unavailable; close blocking menus.');
   if (observation.inventory?.active_item) return blocked('Put away the active cursor item before autonomous play.');
+  const head = observation.inventory?.equipped?.head;
+  if (observation.world?.shard === 'caves' && !observation.player.busy && head?.prefab === 'slurper' && head.item_id) {
+    return { status: 'running', command: { verb: 'unequip', args: { item_id: String(head.item_id) } }, reason: 'Remove the attached Slurper from Wilson’s head.' };
+  }
+  if (observation.world?.shard === 'caves' && observation.player.in_light && !observation.player.busy && !head) {
+    const helmet = items(observation).find(item => item.prefab === 'footballhat' && item.percent !== 0 && item.item_id);
+    if (helmet) return { status: 'running', command: { verb: 'equip', args: { item_id: String(helmet.item_id) } }, reason: 'Put the carried football helmet back on before continuing through the caves.' };
+  }
   const passiveFood = goal?.type === 'recover' ? recoveryFood(observation) : null;
   const avoided = actionableThreats(observation).find(threat => avoidedMobs.has(threat.prefab) && validPoint(threat)
     && (threat.targeting_player === true || (validPoint(observation.player) && distance(threat, observation.player) <= 8)));
@@ -613,7 +624,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (sighting) return sighting;
   }
 
-  const routeThreat = (destination, ignoredTarget, origin = observation.player) => threatOnApproach(observation, destination, ignoredTarget, origin)
+  const roamingDens = activeSurfaceSpiderDens(observation, memory.navigation);
+  const routeThreat = (destination, ignoredTarget, origin = observation.player) => (ignoredTarget == null ? spiderDenOnApproach(roamingDens, origin, destination) : null)
+    ?? threatOnApproach(observation, destination, ignoredTarget, origin)
     ?? guardSiteOnApproach(memory.navigation, origin, destination);
   const canRouteTo = p => validPoint(p) && distance(observation.player, p) <= 64
     && !list(memory.failed_moves).some(f => distance(f, p) < 5) && !routeThreat(p);
@@ -753,6 +766,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const extra = { combat_target: targetId, ...(atNight ? { workspace: { x: target.x, z: target.z } } : {}) };
     const helmet = availableItem('footballhat');
     if (helmet && !isEquipped('footballhat')) return command('equip', { item_id: String(helmet.item_id) }, 'Equip the football helmet before combat.', extra);
+    const suit = availableItem('armorwood');
+    if (!helmet && suit && !isEquipped('armorwood')) return command('equip', { item_id: String(suit.item_id) }, 'Put on the log suit before combat.', extra);
     if (String(observation.inventory?.equipped?.hands?.item_id) !== String(weapon.item_id)) {
       return command('equip', { item_id: String(weapon.item_id) }, `Equip ${weapon.prefab} for ${target.prefab}.`, extra);
     }
@@ -1102,6 +1117,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const player = observation.player;
       const prior = list(memory.visited).findLast(point => distance(player, point) >= 7 && distance(player, point) < 65);
       const landmarks = list(navigation?.nodes);
+      const surveyed = new Set(list(navigation?.surveyed));
       const candidates = [...freshFrontiers.map(f => ({ x: f.approach_x ?? f.x, z: f.approach_z ?? f.z, fog: true })),
         ...list(observation.exploration_points).filter(point => point.passable && !point.web)];
       const scored = candidates.filter(point => validPoint(point) && distance(player, point) >= 5 && distance(player, point) <= 50
@@ -1110,7 +1126,11 @@ function planSurvivalStep(observation, goal, memory = {}) {
         const fresh = Math.min(gap, ...landmarks.map(node => distance(point, node)));
         const forward = prior ? ((player.x - prior.x) * (point.x - player.x) + (player.z - prior.z) * (point.z - player.z))
           / (distance(player, prior) * gap) : 0;
-        return { point, fresh, rank: (point.fog ? 30 : 0) + fresh + gap / 4 + 8 * forward };
+        // Estimate which region this heading opens. The actual command still
+        // ends on the observed land point inside the native walking radius.
+        const ahead = { x: player.x + 48 * (point.x - player.x) / gap, z: player.z + 48 * (point.z - player.z) / gap };
+        const opensRegion = !surveyed.has(surveyRegion(point)) || !surveyed.has(surveyRegion(ahead));
+        return { point, fresh, rank: (opensRegion ? 72 : 0) + (point.fog ? 30 : 0) + fresh + gap / 4 + 8 * forward };
       }).filter(candidate => candidate.fresh >= 5).sort((a, b) => b.rank - a.rank);
       if (scored.length) {
         const { x, z } = scored[0].point;

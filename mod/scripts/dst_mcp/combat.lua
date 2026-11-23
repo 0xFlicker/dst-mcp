@@ -1135,6 +1135,7 @@ DST_MCP_Combat = function(api)
         -- observed position. Vanishing from the replica set never proves death.
         local vicinity = api.nearby()
         local in_shadow_pack=profiles[e.prefab] and profiles[e.prefab].shadow
+        local spiders, spider_pursuit = 0, false
         for _,mob in ipairs(vicinity) do
             if e.prefab=="tallbird" and mob.prefab=="tallbirdnest" and api.visible(mob) then
                 local x,_,z=mob.Transform:GetWorldPosition()
@@ -1144,7 +1145,13 @@ DST_MCP_Combat = function(api)
                     e.anchor_x,e.anchor_z,e.anchor_source,e.anchor_nest_gap=x,z,"visible_nest",gap
                 end
             end
-            if threat(mob,player) then
+            local hostile = threat(mob,player)
+            if (mob.prefab=="spider" or mob.prefab=="spider_warrior") and api.visible(mob)
+                and not mob:HasTag("isdead") and player:GetDistanceSqToInst(mob)<=16^2 then
+                spiders = spiders + 1
+                spider_pursuit = spider_pursuit or hostile
+            end
+            if hostile then
                 remember(e,mob)
                 local profile = profiles[mob.prefab] or {}
                 local clockwork = profile.bishop or profile.knight or profile.rook
@@ -1162,6 +1169,10 @@ DST_MCP_Combat = function(api)
                 -- replicated combat target is set to Wilson.
                 remember(e,mob)
             end
+        end
+        if spiders >= 4 and spider_pursuit then
+            e.spider_escape, e.avoidance, e.disengaging = true, true, true
+            e.avoidance_prefabs.spider, e.avoidance_prefabs.spider_warrior = true, true
         end
         local nearest, nearest_distance, nearest_spider, spider_distance, imminent, impact
         for id,record in pairs(e.opponents) do
@@ -1253,7 +1264,7 @@ DST_MCP_Combat = function(api)
             event("shadow_opening_settled",{target_id=tostring(pending.target_id)})
             e.pending_shadow_use=nil
         end
-        if e.clockwork_escape and nearest_distance and nearest_distance <= 12 and t >= (e.armor_retry or 0) then
+        if (e.clockwork_escape or spider_pursuit or e.spider_escape) and nearest_distance and nearest_distance <= 16 and t >= (e.armor_retry or 0) then
             e.armor_retry = t + 0.4
             dispatch(e, api.protect)
         end

@@ -141,6 +141,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_craft` | Build by native recipe ID, including Wilson's unlocked transmutations. A receipt requires observed output or placement. |
 | `dst_precraft` | Pay for a native placeable recipe and confirm the builder holds it for later placement |
 | `dst_equip` / `dst_unequip` / `dst_eat` | Equip, stow, or eat observed items and verify the resulting change |
+| `dst_beard_transfer` | Use Wilson's open beard storage to hide a carried stack or withdraw it by item ID. Inspect hidden stacks under `inventory.beard`. |
 | `dst_attack` | Fight a visible supported mob using native attacks and local kiting |
 | `dst_toss_torch` | Use Wilson's active Torch Toss skill to establish observed stationary light |
 | `dst_ignite` | Light a currently observed isolated tree after native clearance checks |

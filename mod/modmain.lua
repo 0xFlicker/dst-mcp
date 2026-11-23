@@ -17,7 +17,8 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.13.0"
+local adapter_version = "0.13.2"
+local beard = {}
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -266,11 +267,32 @@ function viewer.tick()
     viewer.count = viewer.count + 1
 end
 
+function beard.container(player)
+    local inv = player.replica.inventory
+    local slot = G.EQUIPSLOTS and G.EQUIPSLOTS.BEARD
+    local sack = slot and inv.GetEquippedItem and inv:GetEquippedItem(slot)
+    local container = sack and sack.replica and sack.replica.container
+    if container and container:IsOpenedBy(player) then return sack, container end
+end
+
+function beard.snapshot(player)
+    local sack, container = beard.container(player)
+    if not container then return end
+    local data = {sack_id = tostring(sack.GUID), slots = container:GetNumSlots(), counts = {}, items = {}}
+    for slot, item in pairs(container:GetItems()) do
+        local count = item.replica.stackable and item.replica.stackable:StackSize() or 1
+        data.counts[item.prefab] = (data.counts[item.prefab] or 0) + count
+        data.items[#data.items + 1] = {item_id = tostring(item.GUID), prefab = item.prefab, count = count, slot = slot}
+    end
+    return data
+end
+
 local function inventory()
     local data = {items = {}, equipped = {}, counts = {twigs = 0, cutgrass = 0, carrot = 0}}
     local player = G.ThePlayer
     local inv = player and player.replica and player.replica.inventory
     if not inv then return data end
+    data.beard = beard.snapshot(player)
     local added = {}
     local function add(item, slot, location)
         if item and item:IsValid() and not added[item] then
@@ -1189,6 +1211,32 @@ local function inventory_busy(player)
     return player:HasTag("busy") or classified and classified.IsBusy and classified:IsBusy()
 end
 
+function beard.start(command)
+    local player = require_player()
+    local inv = player.replica.inventory
+    local sack, container = beard.container(player)
+    if not container then error("Wilson needs equipped, open beard storage") end
+    if inv:GetActiveItem() or inventory_busy(player) or container:IsBusy() then error("Finish the current inventory action first") end
+    local data, storing = inventory(), command.args.direction == "store"
+    local candidates = storing and data.items or data.beard.items
+    for _, item in ipairs(candidates) do
+        if item.item_id == command.args.item_id then
+            local source
+            if not storing then source = container
+            elseif item.location == "inventory" then source = inv
+            elseif item.location == "backpack" then source = inv:GetOverflowContainer() end
+            local entity = source and source:GetItemInSlot(item.slot)
+            if not entity or tostring(entity.GUID) ~= item.item_id then error("Choose a stack in the indicated storage") end
+            local job = {id = command.id, verb = command.verb, direction = command.args.direction, sack_id = tostring(sack.GUID),
+                product = item.prefab, count = item.count, carried = data.counts[item.prefab] or 0,
+                hidden = data.beard.counts[item.prefab] or 0, deadline = now() + 8}
+            source:MoveItemFromAllOfSlot(item.slot, storing and sack or player)
+            return job
+        end
+    end
+    error("The requested stack is no longer in the indicated storage")
+end
+
 local function native_item_action(item, wanted)
     local player, controller = require_player()
     if controller:IsBusy() then error("Player is busy; wait for the current animation") end
@@ -2036,7 +2084,17 @@ local function update_action()
             if item.item_id == job.item_id then finish(job.id, "succeeded", {item_id = job.item_id, prefab = item.prefab, equipped = slot}); break end
         end
     elseif job.verb == "unequip" then
-        for _, item in ipairs(inventory().items) do
+        local data = inventory()
+        if job.detach then
+            local head = data.equipped[G.EQUIPSLOTS.HEAD]
+            local slurper = G.Ents[tonumber(job.item_id)]
+            if (not head or head.item_id ~= job.item_id) and not (data.counts.slurper and data.counts.slurper > 0)
+                and visible(slurper, 12) then
+                finish(job.id, "succeeded", {item_id = job.item_id, prefab = "slurper", unequipped = true, detached = true})
+            end
+            return
+        end
+        for _, item in ipairs(data.items) do
             if item.item_id == job.item_id and (item.location == "inventory" or item.location == "backpack") then
                 finish(job.id, "succeeded", {item_id = job.item_id, prefab = item.prefab, unequipped = true, retained = true})
                 break
@@ -2061,6 +2119,18 @@ local function update_action()
                         fuel_before = job.fuel_before, fuel_after = item.percent})
                     break
                 end
+            end
+        end
+    elseif job.verb == "beard_transfer" then
+        local player = G.ThePlayer
+        local sack, container = beard.container(player)
+        if not sack or tostring(sack.GUID) ~= job.sack_id then error("Wilson's beard storage changed") end
+        if not inventory_busy(player) and not container:IsBusy() then
+            local data = inventory()
+            local hidden, carried = data.beard.counts[job.product] or 0, data.counts[job.product] or 0
+            local change = job.direction == "store" and job.count or -job.count
+            if hidden == job.hidden + change and carried == job.carried - change then
+                finish(job.id, "succeeded", {direction = job.direction, product = job.product, count = job.count, hidden = hidden, carried = carried})
             end
         end
     elseif job.verb == "cook_meatballs" then
@@ -2288,6 +2358,8 @@ local function execute(command)
         active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z,
             walk_x = px, walk_z = pz, on_web = visible_web(player, px, pz),
             avoid_webs = args.avoid_webs, deadline = now() + (args.native_route and 90 or 30)}
+    elseif command.verb == "beard_transfer" then
+        active = beard.start(command)
     elseif command.verb == "wormhole_travel" then
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]
@@ -2366,7 +2438,8 @@ local function execute(command)
             if record.location ~= "inventory" and record.location ~= "backpack" then error("Item must be equipped or safely stored before unequipping") end
             finish(command.id, "succeeded", {item_id = args.item_id, prefab = item.prefab, unequipped = true, retained = true})
         else
-            if command.verb == "unequip" and inventory().full then error("Make room in inventory before unequipping; the item must not drop") end
+            local detach = command.verb == "unequip" and item.prefab == "slurper" and record.equipped == G.EQUIPSLOTS.HEAD
+            if command.verb == "unequip" and not detach and inventory().full then error("Make room in inventory before unequipping; the item must not drop") end
             local hunger, health = player.replica.hunger, player.replica.health
             if command.verb == "eat" and hunger and health and hunger:GetPercent() >= 1 and health:GetPercent() >= 1 then
                 error("Hunger and health are full; eating would waste food")
@@ -2374,7 +2447,14 @@ local function execute(command)
             local job = {id = command.id, verb = command.verb, item_id = args.item_id, product = item.prefab,
                 before = inventory().counts[item.prefab] or 0, hunger_before = hunger and hunger:GetCurrent() or 0,
                 health_before = health and health:GetCurrent() or 0, deadline = now() + 10}
-            native_item_action(item, command.verb == "equip" and "EQUIP" or command.verb == "unequip" and "UNEQUIP" or "EAT")
+            if detach then
+                local inv = player.replica.inventory
+                if inventory_busy(player) or inv:GetActiveItem() then error("Finish the current inventory action first") end
+                inv:DropItemFromInvTile(item, false)
+                job.detach = true
+            else
+                native_item_action(item, command.verb == "equip" and "EQUIP" or command.verb == "unequip" and "UNEQUIP" or "EAT")
+            end
             active = job
         end
     elseif command.verb == "refuel_lantern" then

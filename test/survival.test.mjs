@@ -527,6 +527,17 @@ test('catalog recipes respect non-science technology and native purchases with n
   assert.equal(planSurvival(state, { type: 'craft', recipe: 'test_purchase' }).command.args.recipe, 'test_purchase');
 });
 
+test('an attached cave Slurper is removed before Wilson replaces his helmet', () => {
+  const state = observation();
+  state.world.shard = 'caves';
+  const helmet = addItem(state, 'footballhat', { percent: 1 });
+  state.inventory.equipped.head = { prefab: 'slurper', item_id: '70' };
+  const goal = { type: 'scout', prefab: 'lichen' };
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'unequip', args: { item_id: '70' } });
+  delete state.inventory.equipped.head;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: helmet.item_id } });
+});
+
 test('refining recurses through observed rope recipe and repeats until count is met', () => {
   const state = observation();
   state.inventory.counts.log = 8;
@@ -2575,6 +2586,20 @@ test('a dispatched or failed toss alone cannot create a recoverable torch claim'
   const unverified = recordSurvivalResult(initial, { verb: 'toss_torch', args: { x: 1, z: 0 }, status: 'succeeded', result: { target_id: 'owned-torch' } }, state);
   assert.deepEqual(unverified.placed_lights, []);
   assert.equal(planSurvival(state, goal, unverified).status, 'succeeded');
+});
+
+test('a surface trip reroutes around known dens at dusk and permits walking out', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  const route = { destination: { x: 30, z: 0 }, walking: true, navigation: { structures: [{ prefab: 'spiderden', x: 23, z: 8 }] } };
+  assert.equal(survivalInterrupt(state, route), null);
+  state.world.phase = 'dusk';
+  assert.match(survivalInterrupt(state, route).reason, /spider den/);
+  state.player.x = 15;
+  assert.equal(survivalInterrupt(state, { ...route, destination: { x: -18, z: 0 } }), null);
+  state.world.shard = 'caves';
+  addItem(state, 'torch', { location: 'equipped', equipped: 'hands', percent: 1 });
+  assert.equal(survivalInterrupt(state, route), null);
 });
 
 test('a blocked resource route detours around ordinary spiders before choosing combat', () => {
