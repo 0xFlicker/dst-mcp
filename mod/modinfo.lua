@@ -1,7 +1,7 @@
 name = "DST MCP Client"
 description = "Connects this Steam client to the local DST MCP bridge. Controls normal joining, Wilson selection, movement, and harvesting."
 author = "Local development"
-version = "0.12.4"
+version = "0.13.0"
 api_version = 10
 dst_compatible = true
 client_only_mod = true

@@ -30,7 +30,7 @@ local function entity(id, prefab, x, z)
 end
 
 G.ACTIONS = {}
-for index, name in ipairs({"PICK", "PICKUP", "CHOP", "MINE", "DIG", "HAMMER", "ATTACK", "EQUIP", "EAT", "WALKTO", "BUILD", "LOOKAT", "TOSS", "LIGHT", "UNEQUIP", "MIGRATE"}) do
+for index, name in ipairs({"PICK", "PICKUP", "CHOP", "MINE", "DIG", "HAMMER", "ATTACK", "EQUIP", "EAT", "WALKTO", "BUILD", "LOOKAT", "TOSS", "LIGHT", "UNEQUIP", "MIGRATE", "JUMPIN"}) do
     G.ACTIONS[name] = {id = name, code = index}
 end
 G.ACTIONS.ATTACK.canforce = true
@@ -1071,7 +1071,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.12.4" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.13.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -2775,7 +2775,7 @@ do
     assert(result(packet,"alchemy-engine").status == "succeeded")
 end
 
--- Wilson's one supported transmutation is ordinary skill-gated native
+-- Wilson's transmutations are ordinary skill-gated native
 -- crafting. Ingredient consumption alone cannot prove the gold was received.
 do
     local saved_can_learn, saved_ingredients = builder.CanLearn, builder.HasIngredients
@@ -2822,6 +2822,32 @@ do
     builder.CanLearn, builder.HasIngredients = saved_can_learn, saved_ingredients
     player.components.skilltreeupdater = saved_skills
     G.AllRecipes.transmute_goldnugget = nil
+end
+
+-- Resolve native entries outside the compact heartbeat. Search accepts the
+-- product as well as the recipe ID, and excludes ineligible skill recipes.
+do
+    local previous_can_learn = builder.CanLearn
+    for _, name in ipairs({"trap", "trap_teeth", "trap_locked"}) do
+        G.AllRecipes[name] = {name = name, product = "trap", ingredients = {{type = "cutgrass", amount = 6}}, level = {}}
+    end
+    builder.CanLearn = function(self, name) return name ~= "trap_locked" and previous_can_learn(self, name) end
+    exchange(nil, {recipe_query = {id = "first-page", query = "TRAP", limit = 1}})
+    local first = exchange(nil, {recipe_query = {id = "next-page", query = "trap", offset = 1, limit = 1}})
+    assert(first.observation.recipes.trap == nil)
+    local page = first.observation.recipe_page
+    assert(page.id == "first-page" and page.total == 2 and page.next_offset == 1)
+    assert(page.recipes.trap.can_build and page.recipes.trap.ingredients[1].amount == 6)
+    local second = exchange(nil, {recipe_watch = {"trap_teeth"}}).observation.recipe_page
+    assert(second.recipes.trap_teeth.product == "trap" and not second.next_offset)
+    local watched = exchange({id = "native-trap", verb = "craft", args = {recipe = "trap"}})
+    assert(watched.observation.recipes.trap_teeth and built[#built] == "trap")
+    pending("native-trap")
+    items[39] = entity(2365, "trap")
+    local receipt = result(exchange(nil), "native-trap")
+    assert(receipt.status == "succeeded" and receipt.result.gained == 1)
+    items[39], builder.CanLearn = nil, previous_can_learn
+    G.AllRecipes.trap, G.AllRecipes.trap_teeth, G.AllRecipes.trap_locked = nil, nil, nil
 end
 
 -- A hit erases native WALKTO. Resume after busy clears; a blocked route
@@ -3324,6 +3350,26 @@ do
     assert(crafted.status == "succeeded" and not crafted.result.stowed and #used == uses)
     G.TheWorld.HasTag, G.TheNet.GetServerName, G.TheWorld.state = saved_tags, saved_name, saved_state
     nearby, equips.hands = saved_nearby, saved_hand
+end
+
+-- Movement or a jump animation alone cannot prove the destination.
+do
+    local saved_nearby, saved_position, saved_distance = nearby, player.Transform.GetWorldPosition, player.GetDistanceSqToInst
+    local entry, exit = entity(8210, "wormhole", 3, 0), entity(8211, "wormhole", 121, 0)
+    local px = 0
+    player.Transform.GetWorldPosition = function() return px, 0, 0 end
+    player.GetDistanceSqToInst = function(_, target) return (target.x - px)^2 + target.z^2 end
+    entry.action, exit.action, nearby = "JUMPIN", "JUMPIN", {entry}
+    packet = exchange({id = "wormhole", verb = "wormhole_travel", args = {target_id = "8210"}})
+    assert(packet.observation.structures[1].travel_available and dispatched[#dispatched].target == entry)
+    pending("wormhole")
+    px, nearby = 120, {}
+    pending("wormhole")
+    nearby = {exit}
+    local receipt = result(exchange(nil), "wormhole")
+    assert(receipt.status == "succeeded" and receipt.result.from.x == 3 and receipt.result.to.x == 121)
+    assert(receipt.result.target_id == "8210" and receipt.result.arrival_id == "8211")
+    nearby, player.Transform.GetWorldPosition, player.GetDistanceSqToInst = saved_nearby, saved_position, saved_distance
 end
 
 -- Native disconnect can retain a player behind its modal. It must terminate

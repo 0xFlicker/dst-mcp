@@ -1,12 +1,37 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { carriedFoodHunger, createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt } from '../src/survival.mjs';
-import { createNavigation, observeNavigation, blockNavigationEdge, commitNavigationPlan, snapshotNavigation, restoreNavigation, guardSiteOnApproach } from '../src/navigation.mjs';
+import { createNavigation, observeNavigation, blockNavigationEdge, commitNavigationPlan, snapshotNavigation, restoreNavigation, guardSiteOnApproach, rememberWormhole } from '../src/navigation.mjs';
 import { lichenSearchInterest } from '../src/cave-forage.mjs';
 
 function recipe(product, ingredients, extra = {}) {
   return { product, ingredients: Object.entries(ingredients).map(([prefab, amount]) => ({ prefab, amount })), can_build: true, known: true, ...extra };
 }
+
+test('surface exploration travels an untried wormhole, walks out from its partner and counts only occupied regions', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  addItem(state, 'torch', { percent: 1 });
+  addItem(state, 'carrot', { count: 8, can_eat: true, hunger_value: 12.5, health_value: 1 });
+  const goal = { type: 'explore', regions: 3 };
+  const mouth = (id, x) => ({ target_id: id, prefab: 'wormhole', x, z: 0, travel_available: true, approach: { reachable: true } });
+  const entry = mouth('1', 3), exit = mouth('2', 250);
+  state.structures = [entry];
+  let navigation = observeNavigation(createNavigation(), state);
+  const plan = () => planSurvival(state, goal, createSurvivalMemory(state, goal, navigation));
+  assert.deepEqual(plan().command, { verb: 'wormhole_travel', args: { target_id: '1' } });
+  navigation = rememberWormhole(navigation, entry, exit);
+  state.player.x = exit.x;
+  state.structures = [exit];
+  state.fog_frontiers = [{ x: 290, z: 0, approach_x: 278, approach_z: 0 }];
+  navigation = observeNavigation(navigation, state);
+  assert.equal(navigation.edges.length, 0);
+  assert.equal(navigation.surveyed.length, 2);
+  assert.deepEqual(plan().command, { verb: 'move_to', args: { x: 278, z: 0, native_route: true } });
+  state.player.x = 290;
+  navigation = observeNavigation(navigation, state);
+  assert.equal(plan().status, 'succeeded');
+});
 
 function observation() {
   return {
@@ -467,6 +492,39 @@ test('a first harvesting tool can consume spare-torch materials, but it preserve
   state.inventory.items = [];
   state.exploration_points = [{ x: 12, z: 0 }];
   assert.notEqual(planSurvival(state, goal).command?.args.recipe, 'axe');
+});
+
+test('the opening gathers visible twigs before leaving grassland and uses one twig to bootstrap an axe beside a twiggy tree', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  const goal = { type: 'gather', product: 'twigs', count: 4 };
+  Object.assign(state.inventory.counts, { twigs: 0, cutgrass: 0, flint: 0 });
+  state.targets = [looseDrop('twigs', 19, 'twig'), looseDrop('cutgrass', 1, 'grass')];
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'twig' } });
+  const tree = { target_id: 'tree', prefab: 'twiggytree', products: ['twigs', 'log'], action: 'CHOP',
+    required_tool: 'axe', distance: 5, x: 5, z: 0, approach: { reachable: true } };
+  state.targets = [looseDrop('flint', 3, 'flint'), tree];
+  Object.assign(state.inventory.counts, { twigs: 1, cutgrass: 4 });
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'flint' } });
+  state.targets = [tree];
+  state.inventory.counts.flint++;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'axe' } });
+  state.world.phase = 'dusk';
+  assert.notEqual(planSurvival(state, goal).command?.args.recipe, 'axe');
+});
+
+test('catalog recipes respect non-science technology and native purchases with no inventory ingredients', () => {
+  const state = observation();
+  addItem(state, 'torch', { percent: 1 });
+  addItem(state, 'carrot', { count: 8, can_eat: true, hunger_value: 12.5, health_value: 1 });
+  state.recipes.nightmare_timepiece = recipe('nightmare_timepiece', { thulecite: 1 },
+    { known: false, can_build: false, needs_prototyper: true, technology: { ANCIENT: 2 } });
+  state.inventory.counts.thulecite = 1;
+  const ancient = planSurvival(state, { type: 'craft', recipe: 'nightmare_timepiece' });
+  assert.equal(ancient.status, 'blocked');
+  assert.match(ancient.reason, /ANCIENT 2/);
+  state.recipes.test_purchase = recipe('test_purchase', {}, { character_ingredients: [{ prefab: 'health', amount: 10 }] });
+  assert.equal(planSurvival(state, { type: 'craft', recipe: 'test_purchase' }).command.args.recipe, 'test_purchase');
 });
 
 test('refining recurses through observed rope recipe and repeats until count is met', () => {
@@ -4400,6 +4458,16 @@ test('preventive food returns respect the full trip cost and preserve the hunt w
   assert.deepEqual(continuing.command, { verb: 'move_to', args: { x: 412, z: 0 } });
   assert.match(continuing.reason, /isolated tallbird or beefalo/);
   assert.equal(continuing.safety, undefined);
+  const provision = { type: 'provision', hunger: 300 };
+  const stock = () => planSurvival(state, provision, createSurvivalMemory(state, provision, nav));
+  const pantry = addItem(state, 'berries', { count: 5, hunger_value: 9.375, can_eat: true });
+  assert.deepEqual(stock().command.args, { x: 412, z: 0 }, 'With a day of rations, continue searching fresh ground.');
+  state.player.x = 20;
+  assert.equal(stock().return_target.target_id, 'old-carrot', 'A nearby witnessed food patch is still worth visiting.');
+  state.player.x = 400;
+  state.inventory.items = state.inventory.items.filter(item => item !== pantry);
+  state.inventory.counts.berries = 0;
+  assert.equal(stock().return_target.target_id, 'old-carrot', 'When short on food, the distant source is available again.');
   state.targets = [looseDrop('carrot', 404, 'fresh-carrot')];
   Object.assign(state.targets[0], { distance: 4 });
   assert.deepEqual(plan().command.args, { target_id: 'fresh-carrot' });

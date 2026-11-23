@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { planSurvival, createSurvivalMemory } from './survival.mjs';
-import { defaultSources, defaultStandingOrders, products, recipes } from './orders.mjs';
+import { defaultSources, defaultStandingOrders, products } from './orders.mjs';
 
 const limit = z.union([z.number().int().nonnegative(), z.literal('unlimited')]);
 const mushroom = z.enum(['pick', 'dig', 'off']);
@@ -14,10 +14,12 @@ const collection = {
 };
 const coordinate = z.number().finite().min(-10000).max(10000);
 const entity = z.string().regex(/^\d+$/);
+const recipeId = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/);
 const shoppingGoals = [
+  z.object({ type: z.literal('explore'), regions: z.number().int().min(1).max(250).describe('Total distinct 48-unit regions Wilson must have walked on in this surface world.') }),
   z.object({ type: z.literal('provision'), hunger: z.number().int().min(1).max(1000).describe('Required hunger value in carried, usable food. Wilson’s current hunger does not count.') }),
   z.object({ type: z.literal('gather'), product: z.enum(products), count: z.number().int().min(1).max(80) }),
-  z.object({ type: z.literal('craft'), recipe: z.enum(recipes), count: z.number().int().min(1).max(10).default(1) }),
+  z.object({ type: z.literal('craft'), recipe: recipeId, count: z.number().int().min(1).max(10).default(1) }),
   z.object({ type: z.literal('science_and_backpack') }),
   z.object({ type: z.literal('hunt'), product: z.literal('meat'), count: z.number().int().min(1).max(8).default(2) }),
 ];
@@ -70,7 +72,8 @@ export function createMcp(bridge) {
     }
     const { nodes, edges, resources, structures, station_surveys, frontiers, coverage, searched, destinations, cave_links } = navigation;
     return { connected: state.connected, age_ms: state.age_ms, session: state.session, lifecycle: state.lifecycle,
-      world_key, nodes, edges, resources, structures, frontiers, cave_links: cave_links ?? [],
+      world_key, nodes, edges, resources, structures, frontiers, cave_links: cave_links ?? [], wormholes: navigation.wormholes ?? [],
+      surveyed_regions: navigation.surveyed ?? [],
       station_surveys: station_surveys ?? [], coverage, searched, destinations };
   });
   register('dst_viewer_map', 'Enable or disable occasional audience map views during peaceful managed travel. Defaults off when the bridge starts. Can be changed during play without stopping the current action. dst_observe reports the setting and client display state.', {
@@ -96,17 +99,20 @@ export function createMcp(bridge) {
   register('dst_cave_travel', 'Use a currently observed open sinkhole or cave staircase. Native departure begins a transfer. Completion requires living Wilson on the opposite shard beside its visible arrival landmark. The pair is saved on both maps; inspect it with dst_map.', {
     target_id: entity,
   }, args => bridge.command('cave_travel', args));
+  register('dst_wormhole_travel', 'Jump into a currently visible wormhole. Verifies arrival beside its partner and records both ends on the witnessed map.', {
+    target_id: entity,
+  }, args => bridge.command('wormhole_travel', args));
   register('dst_open_tumbleweed', 'Open a currently visible tumbleweed through its native pick action. The receipt verifies the opening. Collect loose items separately through dst_harvest.', {
     target_id: entity,
   }, args => bridge.command('open_tumbleweed', args));
   register('dst_work', 'Sustain native chopping, mining, digging, or hammering on one observed target with the equipped tool. Set pack_station only for a currently observed packable field science machine. Collect its drops separately.', {
     target_id: entity, action: z.enum(['DIG', 'CHOP', 'MINE', 'HAMMER']).describe('Explicit DIG required for uprooting a mushroom.').optional(), pack_station: z.literal(true).optional(),
   }, args => bridge.command('work', args));
-  register('dst_precraft', 'Pre-craft a science machine or alchemy engine and keep it buffered for later placement. Completes on confirmation from the native builder.', {
-    recipe: z.enum(['researchlab', 'researchlab2']),
+  register('dst_precraft', 'Buffer a native placeable recipe for later placement. Completes when the paid build replicates.', {
+    recipe: recipeId,
   }, args => bridge.command('precraft', args));
-  register('dst_craft', 'Craft one supported recipe or place a buffered structure. Optional x,z select the placement. Set temporary only when placing a field science machine that Wilson may later dismantle. Requires observed output.', {
-    recipe: z.enum(recipes), x: coordinate.optional(), z: coordinate.optional(), temporary: z.literal(true).optional(),
+  register('dst_craft', 'Craft by native recipe ID or place a buffered structure. Optional x,z select the placement. Set temporary only for a field science machine. Requires observed output.', {
+    recipe: recipeId, x: coordinate.optional(), z: coordinate.optional(), temporary: z.literal(true).optional(),
   }, args => {
     if ((args.x === undefined) !== (args.z === undefined)) throw new Error('Structure placement needs both x and z, or neither.');
     if (args.temporary && args.recipe !== 'researchlab') throw new Error('Only a field science machine can be marked temporary.');
@@ -139,14 +145,20 @@ export function createMcp(bridge) {
   register('dst_ignite', 'Light one currently observed isolated tree using an equipped torch. Refuses nearby flammables, structures, creatures, and unsafe approaches. Completion requires an observed burning tree.', {
     target_id: entity,
   }, args => bridge.command('ignite', args));
-  register('dst_recipes', 'Read the observed crafting catalog: ingredients, output counts, knowledge, technology requirements, and build availability. supported marks recipes executable by dst_craft; other entries describe future progression only.', {}, () => {
-    const state = bridge.snapshot();
-    return { connected: state.connected, age_ms: state.age_ms, recipes: state.observation.recipes ?? {} };
-  });
-  register('dst_plan', 'Preview the local survival planner without playing. Reports the next action, missing ingredients, or a blocker using current client-visible state.', { goal, ...collection }, ({ goal, ...orders }) => {
+  register('dst_recipes', 'Read the current survivor’s native crafting library during play. Search by recipe ID or product, or look up an exact recipe. Follow next_offset for more recipes. Availability comes from the live builder.', {
+    query: z.string().max(100).optional(), exact: recipeId.optional(), offset: z.number().int().min(0).default(0),
+    limit: z.number().int().min(1).max(64).default(32),
+  }, args => bridge.readRecipes(args));
+  register('dst_plan', 'Preview the local survival planner without playing. Reports the next action, missing ingredients, or a blocker using current client-visible state.', { goal, ...collection }, async ({ goal, ...orders }) => {
     const state = bridge.snapshot();
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Planning requires a connected, living player.');
-    return { plan: planSurvival(state.observation, goal, createSurvivalMemory(state.observation, goal, bridge.tasks.navigation, orders)) };
+    let view = state.observation;
+    if (goal.type === 'craft' && !view.recipes?.[goal.recipe]) {
+      const page = await bridge.readRecipes({ exact: goal.recipe }, true);
+      const fresh = bridge.snapshot().observation;
+      view = { ...fresh, recipes: { ...page.recipes, ...fresh.recipes } };
+    }
+    return { plan: planSurvival(view, goal, createSurvivalMemory(view, goal, bridge.tasks.navigation, orders)) };
   });
   register('dst_task_start', 'Delegate a survival objective. Gather inventory totals, craft with prerequisites, hunt big meat, scout, recover health, retreat, or travel observed waypoints. Forage_near_stairs starts beside the marked cave stairs, gathers a requested pickup within a bounded radius, and returns to the same stairs. The deadline is optional. Native defense suspends and resumes useful work. Use dst_play_start for continuous milestone progression and management between tasks.', {
     goal, ...collection, timeout_seconds: z.number().int().min(30).optional(),

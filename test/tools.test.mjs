@@ -5,6 +5,58 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { GameBridge } from '../src/bridge.mjs';
 import { createMcp } from '../src/tools.mjs';
 
+test('a paged recipe lookup shares the native client with a craft outside the starter list', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'crafting-library-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const frame = (observation = {}, results = []) => bridge.exchange({ session: 'crafting', seq: ++seq,
+    lifecycle: 'in_game', observation: { player: { health: { current: 150 } }, ...observation }, results });
+  try {
+    frame();
+    const craft = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'trap' } });
+    const id = craft.structuredContent.id;
+    const lookup = client.callTool({ name: 'dst_recipes', arguments: { query: 'transmute', offset: 2, limit: 4 } });
+    await new Promise(resolve => setImmediate(resolve));
+    const reply = frame();
+    assert.equal(reply.command.id, id);
+    assert.equal(reply.command.args.recipe, 'trap');
+    const query = reply.recipe_query;
+    assert.deepEqual([query.query, query.offset, query.limit], ['transmute', 2, 4]);
+    const recipes = { transmute_rocks: { product: 'rocks', can_build: true } };
+    frame({ recipe_page: { id: query.id, total: 8, offset: 2, next_offset: 6, recipes } });
+    const page = (await lookup).structuredContent;
+    assert.equal(page.next_offset, 6);
+    assert.deepEqual(page.recipes, recipes);
+    assert.equal(bridge.active.id, id);
+    frame({}, [{ id, status: 'succeeded', result: { product: 'trap', gained: 1 } }]);
+    assert.equal(bridge.action(id).result.gained, 1);
+
+    const preview = client.callTool({ name: 'dst_plan', arguments: { goal: { type: 'craft', recipe: 'icebox' } } });
+    await new Promise(resolve => setImmediate(resolve));
+    const next = frame();
+    assert.deepEqual(next.recipe_watch, ['icebox']);
+    const root = { name: 'icebox', product: 'icebox', known: true, structure: true, can_build: true,
+      ingredients: [{ prefab: 'cutstone', amount: 1 }] };
+    frame({ lifecycle: 'in_game', world: { day: 2, phase: 'day', shard: 'surface' },
+      player: { x: 0, z: 0, in_light: true, health: { current: 150 }, hunger: { current: 150 } },
+      inventory: { counts: { cutstone: 1, torch: 1, carrot: 8 }, items: [
+        { prefab: 'torch', item_id: '20', count: 1, percent: 1, location: 'inventory' },
+        { prefab: 'carrot', item_id: '21', count: 8, can_eat: true, hunger_value: 12.5, health_value: 1, location: 'inventory' },
+      ] },
+      recipes: { icebox: { ...root, placement: { x: 2, z: 0 } } }, recipe_watch: ['icebox'],
+      recipe_page: { id: next.recipe_query.id, total: 1, offset: 0, recipes: { icebox: root } } });
+    const plan = (await preview).structuredContent.plan;
+    assert.deepEqual(plan.command, { verb: 'craft', args: { recipe: 'icebox', x: 2, z: 0 } });
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
 test('MCP can arm startup once, inspect progress, and disarm it without exposing credentials', async () => {
   const bridge = new GameBridge();
   const server = createMcp(bridge);
@@ -46,7 +98,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 29);
+    assert.equal(tools.length, 30);
+    assert.ok(tools.some(tool => tool.name === 'dst_wormhole_travel'));
     assert.ok(tools.some(tool => tool.name === 'dst_open_tumbleweed'));
     assert.equal((await client.callTool({ name: 'dst_open_tumbleweed', arguments: { target_id: 'weed' } })).isError, true);
     assert.ok(tools.some(tool => tool.name === 'dst_viewer_map'));

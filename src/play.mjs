@@ -64,6 +64,7 @@ export function milestoneEvidence(goal, observation) {
 }
 
 function milestoneMet(goal, observation, navigation) {
+  if (goal.type === 'explore') return observation.world?.shard === 'surface' && (navigation.surveyed?.length ?? 0) >= goal.regions;
   if (goal.type === 'provision') return carriedFoodHunger(observation) >= goal.hunger;
   const structures = [...list(observation.structures), ...list(navigation.structures)];
   if (goal.type === 'science_and_backpack') return observation.inventory?.equipped?.body?.prefab === 'backpack'

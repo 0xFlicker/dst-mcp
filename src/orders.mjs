@@ -1,9 +1,7 @@
 // Stock ceilings apply to short collection detours. A shopping goal can still
 // request a larger amount and intentionally send Wilson out to find it.
-export const recipes = ['torch', 'lantern', 'cookpot', 'axe', 'pickaxe', 'goldenaxe', 'goldenpickaxe', 'researchlab', 'backpack', 'shovel', 'rope', 'armorwood', 'spear', 'campfire',
-  'researchlab2', 'hammer', 'boards', 'cutstone', 'transistor', 'hambat', 'footballhat', 'transmute_goldnugget', 'transmute_rocks', 'nightmare_timepiece'];
 export const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'nitre', 'goldnugget', 'carrot', 'berries', 'berries_juicy', 'seeds', 'pigskin', 'meat',
-  'butterflywings', 'butter', 'boards', 'cutstone', 'transistor', 'livinglog', 'green_cap', 'blue_cap', 'cutlichen', 'cave_banana', 'lightbulb', 'charcoal', 'monstermeat'];
+  'butterflywings', 'butter', 'boards', 'cutstone', 'transistor', 'livinglog', 'green_cap', 'blue_cap', 'cutlichen', 'cave_banana', 'lightbulb', 'charcoal', 'monstermeat', 'cactus_meat', 'cactus_meat_cooked'];
 
 export const defaultStandingOrders = Object.freeze({ twigs: 24, cutgrass: 33, flint: 20, log: 20, rocks: 20,
   meat: 'unlimited', pigskin: 'unlimited', goldnugget: 'unlimited' });

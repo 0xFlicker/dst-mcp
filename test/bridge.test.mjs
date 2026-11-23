@@ -39,6 +39,26 @@ function leaveSurface(b) {
   return job;
 }
 
+test('wormhole travel records a same-shard pair only after the living player reaches a different visible mouth', () => {
+  const entry = { prefab: 'wormhole', target_id: '11', travel_available: true, x: 82, z: 0 };
+  const exit = { ...entry, target_id: '12', x: 240 };
+  const from = { x: 82, z: 0 }, to = { x: 240, z: 0 };
+  for (const valid of [false, true]) {
+    const bridge = new GameBridge();
+    const start = portalPacket('surface', 1, 'surface', { structures: [entry] });
+    bridge.exchange(start);
+    const job = bridge.command('wormhole_travel', { target_id: '11' });
+    bridge.exchange({ ...start, seq: 2 });
+    const arrived = { ...start.observation, structures: [valid ? exit : entry],
+      player: { ...start.observation.player, x: to.x } };
+    bridge.exchange({ ...start, seq: 3, observation: arrived, results: [{ id: job.id,
+      status: 'succeeded', result: { from, to, target_id: '11', arrival_id: '12' } }] });
+    assert.equal(bridge.action(job.id).status, valid ? 'succeeded' : 'failed');
+    assert.deepEqual(bridge.tasks.navigation.wormholes ?? [], valid ? [[from, to]] : []);
+    assert.equal(bridge.tasks.navigation.edges.length, 0);
+  }
+});
+
 test('a cave round trip links two witnessed shard maps and never replays a departure', () => {
   const b = new GameBridge(), down = leaveSurface(b);
   assert.equal(b.exchange(packet('b', 1, 'loading')).command, null);

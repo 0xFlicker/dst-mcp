@@ -78,7 +78,7 @@ frame_tick()
 G.ThePlayer = nil
 
 local immediate_request = false
-local function exchange(command)
+local function exchange(command, fields)
     clock = clock + 0.25
     if not immediate_request then body = nil end
     if update_fn then update_fn() end
@@ -99,8 +99,9 @@ local function exchange(command)
         end
     end
     local sent = #payloads
-    callback(jsonenv.encode_compliant({ack_seq = request.seq, command = command, control = bridge_control,
-        viewer_map_enabled = viewer_map_enabled}), true, 200)
+    local response = {ack_seq = request.seq, command = command, control = bridge_control, viewer_map_enabled = viewer_map_enabled}
+    for key, value in pairs(fields or {}) do response[key] = value end
+    callback(jsonenv.encode_compliant(response), true, 200)
     immediate_request = #payloads > sent
     return request
 end

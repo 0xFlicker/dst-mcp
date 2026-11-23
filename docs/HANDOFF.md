@@ -12,6 +12,26 @@ helmet, light, healing, and enough food for one to two days. Carry two extra
 regular meats, four to six pig skins, plenty of grass and twigs, gold tools
 and living logs for ruins crafting.
 
+Collect twigs in the starting grassland before leaving. Make a torch and
+carry at least four spare twigs for tools. In a twiggy-tree world, one
+loose twig and one flint can fund an axe beside a reachable tree during
+daylight. Chop it and pick up the actual drops. The fourth expedition
+crossed 20 map regions with grass but no twigs or light and was retired.
+
+On the fifth Windows expedition Wilson made the torch, stocked spare
+twigs, and took a wormhole on day one. The client verified entry at
+`(300, -152)` and exit at `(-848, -264)`. Wilson continued exploring
+the desert on the far side. Keep both ends as a travel link and use the
+exit as the starting point for fresh exploration.
+
+The live Windows builder returned 727 recipes available to inspect and
+eight eligible Wilson transmutations. A recipe may still require a station
+or ingredients. Query `dst_recipes` by ID or product and craft through
+`dst_craft` with the HUD open. On day two of the fifth expedition, the
+native receipts and inventory showed four flint becoming two flint and one
+rock, then seven logs becoming six logs with twigs increasing from two to
+four. The latter used `transmute_twigs`, outside the previous recipe list.
+
 The first Windows expedition ended by operator choice on day four. Wilson
 hammered four touchstone pig heads and picked up **eight pig skins and eight
 twigs**. Later, while travelling for gold, native defense attacked a surface
@@ -62,6 +82,9 @@ webbing on both shards during routine travel. Stock the outward journey
 separately from the one-to-two-day fight reserve and turn toward known food or
 the marked stairs while Wilson still has a return ration. The shopping goal
 `{"type":"provision","hunger":300}` counts carried servings across food types.
+Once Wilson carries one day of rations, collect from nearby food patches
+and continue into fresh ground. On the third run, sending him back across
+the surface for individual remembered pickups repeatedly reversed his course.
 
 On the second PC run, a single tossed torch lit a tree, then the travel
 planner repeatedly recovered the torch before Wilson used his axe. The

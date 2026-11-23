@@ -7,6 +7,7 @@ const list = value => Array.isArray(value) ? value : [];
 const valid = point => Number.isFinite(point?.x) && Number.isFinite(point?.z);
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = ({ x, z }) => ({ x, z });
+export const surveyRegion = p => `${Math.floor(p.x / 48)}:${Math.floor(p.z / 48)}`;
 const samePosition = (a, b) => distance(a, b) < 0.001;
 const terrain = value => ({
   ...(Number.isInteger(value?.tile) ? { tile: value.tile } : {}),
@@ -192,6 +193,9 @@ export function observeNavigation(memory, observation) {
   }
   next.coverage = [...samples.values()].slice(-2048);
   const player = observation.player;
+  const region = surveyRegion(player);
+  const regions = memory.surveyed ?? [...new Set(memory.nodes.map(surveyRegion))];
+  next.surveyed = regions.includes(region) ? regions : [...regions, region].slice(-4096);
   let anchor = next.nodes.find(node => node.id === next.last);
   // Save straight runs sparsely, retaining an intermediate sampled corner
   // whenever the next observation changes bearing. A close point on the
@@ -509,6 +513,11 @@ export function rememberCaveLink(memory, link) {
   return { ...memory, cave_links: [...list(memory.cave_links).filter(old => !matches(old)), link].slice(-32) };
 }
 
+export function rememberWormhole(memory, from, to) {
+  const elsewhere = link => link.every(p => distance(p, from) > 0.5 && distance(p, to) > 0.5);
+  return { ...memory, destinations: [], wormholes: [...list(memory.wormholes).filter(elsewhere), [point(from), point(to)]].slice(-32) };
+}
+
 /** Planner intent is shared between tasks, but never itself authorizes a move. */
 export function commitNavigationPlan(memory, plan) {
   const search = plan?.exploration;
@@ -590,6 +599,8 @@ export function snapshotNavigation(memory) {
       const e = link[shard];
       return [shard, { shard, world_key: e.world_key, prefab: e.prefab, ...point(e) }];
     }))),
+    wormholes: list(memory.wormholes).map(link => link.map(point)),
+    surveyed: memory.surveyed ?? [...new Set(memory.nodes.map(surveyRegion))],
     station_surveys: list(memory.station_surveys).map(gridExtents),
     landmark_history: landmarkHistory(memory).map(e => landmarkEvent(e, e.clock, e.present)),
     frontiers: memory.frontiers.map(value => ({ ...cleanSpatial(value), anchor: value.anchor,
@@ -607,6 +618,11 @@ export function snapshotNavigation(memory) {
 function validateNavigation(value) {
   const fail = detail => { throw new Error(`Invalid navigation snapshot: ${detail}.`); };
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('expected an object');
+  if (value.surveyed !== undefined && (!Array.isArray(value.surveyed) || value.surveyed.length > 4096
+    || !value.surveyed.every(id => typeof id === 'string' && /^-?\d{1,6}:-?\d{1,6}$/.test(id)))) fail('invalid surveyed regions');
+  if (value.wormholes !== undefined && (!Array.isArray(value.wormholes) || value.wormholes.length > 32
+    || !value.wormholes.every(link => Array.isArray(link) && link.length === 2 && link.every(valid) && distance(...link) > 1)))
+    fail('invalid witnessed wormhole pair');
   if (value.cave_links !== undefined) {
     if (!Array.isArray(value.cave_links) || value.cave_links.length > 32) fail('invalid cave links');
     for (const link of value.cave_links) for (const shard of ['surface', 'caves']) {

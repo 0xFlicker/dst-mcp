@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { SurvivalTasks } from './tasks.mjs';
 import { PlaySessions } from './play.mjs';
-import { observedCaveEndpoint, rememberCaveLink, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
+import { observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
-const gameplay = new Set(['move_to', 'harvest', 'open_tumbleweed', 'work', 'craft', 'precraft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'cook_meatballs', 'refuel_lantern']);
+const gameplay = new Set(['move_to', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'cook_meatballs', 'refuel_lantern']);
 const cavePorts = { surface: 10999, caves: 11000 }; // Owned Master and Caves server templates.
 const otherShard = shard => shard === 'surface' ? 'caves' : 'surface';
 const matchesShard = (connection, shard) => connection.host === '127.0.0.1' && connection.port === cavePorts[shard];
@@ -26,6 +26,7 @@ export class GameBridge {
     this.lifecycle = 'disconnected';
     this.observation = {};
     this.actions = new Map();
+    this.recipeQueries = new Map();
     this.active = null;
     this.pendingStop = null;
     this.disengage = null;
@@ -37,6 +38,22 @@ export class GameBridge {
   ownerId() {
     if (this.pendingStop || this.active?.verb === 'stop' || this.active?.status === 'traveling') return null;
     return (this.play.active?.phase === 'playing' ? this.play.active.id : null) ?? this.tasks.active?.playId ?? this.tasks.active?.id ?? this.active?.owner_id ?? null;
+  }
+
+  async readRecipes(filters, watchDependencies = false) {
+    const state = this.snapshot();
+    if (!state.connected || state.lifecycle !== 'in_game') throw new Error('The crafting library requires a connected, living survivor.');
+    const id = randomUUID();
+    let timer;
+    try {
+      return await new Promise((resolve, reject) => {
+        this.recipeQueries.set(id, { request: { id, ...filters }, watch: watchDependencies && filters.exact, resolve, reject });
+        timer = setTimeout(() => reject(new Error('The native crafting library did not respond in time.')), 10000);
+      });
+    } finally {
+      clearTimeout(timer);
+      this.recipeQueries.delete(id);
+    }
   }
 
   localEncounter() {
@@ -183,6 +200,11 @@ export class GameBridge {
     if (this.pendingStop && verb !== 'stop') throw new Error('Waiting for the game to acknowledge a stop.');
     if (this.active && verb !== 'stop') throw new Error(`Action ${this.active.id} is still ${this.active.status}. Wait or stop it first.`);
     let departure, expectedArrival;
+    if (verb === 'wormhole_travel') {
+      const mouth = this.observation.structures?.find(t => t.prefab === 'wormhole' && t.travel_available && String(t.target_id) === args.target_id);
+      if (!mouth || !worldNavigationKey(this.observation.world)) throw new Error('Choose a currently observed, usable wormhole.');
+      departure = { x: mouth.x, z: mouth.z, world_key: worldNavigationKey(this.observation.world) };
+    }
     if (verb === 'cave_travel') {
       const { world, player } = this.observation;
       departure = observedCaveEndpoint(this.observation, args.target_id);
@@ -321,6 +343,8 @@ export class GameBridge {
     if (this.retired.has(data.session)) throw new Error('Stale client session');
     let previousSeen = this.lastSeen, previousControl = this.observation.local_control;
     if (this.session !== data.session) {
+      for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
+      this.recipeQueries.clear();
       this.play.sessionChanged(data.session, data.lifecycle);
       if (this.session) this.retired.add(this.session);
       const job = this.active;
@@ -345,7 +369,15 @@ export class GameBridge {
     this.sequence = data.seq;
     this.lastSeen = this.clock();
     this.lifecycle = data.lifecycle;
-    this.observation = data.observation;
+    const { recipe_page: page, ...observation } = data.observation;
+    this.observation = observation;
+    if (page && this.recipeQueries.has(page.id)) {
+      const query = this.recipeQueries.get(page.id);
+      this.recipeQueries.delete(page.id);
+      if (page.error) query.reject(new Error(page.error));
+      else query.resolve({ connected: true, age_ms: 0, total: page.total, offset: page.offset, next_offset: page.next_offset ?? null,
+        recipes: Array.isArray(page.recipes) ? {} : page.recipes });
+    }
     this.reconcileLocal(previousSeen, previousControl, data.results);
     for (const result of data.results) {
       const job = this.actions.get(result.id);
@@ -359,6 +391,19 @@ export class GameBridge {
           && result.result.from_shard === job.departure.shard && result.result.to_shard === otherShard(job.departure.shard)
           && ['running', 'traveling'].includes(job.status)) job.status = 'traveling';
         else this.finish(job, 'failed', undefined, 'Native client did not confirm starting cave travel.');
+      } else if (job.verb === 'wormhole_travel' && result.status === 'succeeded') {
+        const { from, to, target_id, arrival_id } = result.result ?? {};
+        const view = this.observation;
+        const exit = view.structures?.find(t => t.prefab === 'wormhole' && String(t.target_id) === arrival_id);
+        const near = (a, b, range) => a && b && Math.hypot(a.x - b.x, a.z - b.z) <= range;
+        if (job.session !== this.session || !(view.player?.health?.current > 0) || this.lifecycle !== 'in_game' || view.observation_failed
+          || job.departure.world_key !== worldNavigationKey(view.world) || target_id !== job.args.target_id || target_id === arrival_id
+          || !near(from, job.departure, 0.5) || !near(to, exit, 0.5) || !near(to, view.player, 6) || near(from, to, 1)) {
+          this.finish(job, 'failed', undefined, 'The wormhole exit could not be verified on this shard.');
+        } else {
+          this.tasks.navigation = rememberWormhole(this.tasks.navigation, from, to);
+          this.finish(job, 'succeeded', { from, to });
+        }
       } else this.finish(job, result.status, result.result, result.error);
     }
     if (this.active && this.active.status !== 'traveling' && gameplay.has(this.active.verb)
@@ -401,6 +446,11 @@ export class GameBridge {
       command = { id: job.id, verb: job.verb, args: job.args, owner_id: job.owner_id };
     }
     this.trace({ event: 'observation', session: this.session, seq: data.seq, lifecycle: this.lifecycle, observation: this.observation });
-    return { ack_seq: data.seq, command, control: this.control(), viewer_map_enabled: this.viewerMapAllowed() };
+    const tracked = [this.tasks.active?.goal, ...(this.play.active?.milestones ?? []).filter(m => m.status !== 'succeeded').map(m => m.goal)]
+      .filter(g => g?.type === 'craft').map(g => g.recipe);
+    const query = this.recipeQueries.values().next().value;
+    if (query?.watch) tracked.push(query.watch);
+    return { ack_seq: data.seq, command, control: this.control(), viewer_map_enabled: this.viewerMapAllowed(),
+      recipe_watch: [...new Set(tracked)], recipe_query: query?.request };
   }
 }

@@ -135,10 +135,11 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |
 | `dst_harvest` | Collect one observed natural resource or loose item within 35 units |
+| `dst_wormhole_travel` | Enter a visible wormhole and record the pair after Wilson arrives beside a different mouth on the same shard |
 | `dst_open_tumbleweed` | Open a visible tumbleweed and report its observed drops for separate pickup |
 | `dst_work` | Hold native chop, mine, dig, or hammer control on a visible target; verify depletion/drops |
-| `dst_craft` | Craft observed supported recipes, including alchemy engine, hammer, football helmet and hambat |
-| `dst_precraft` | Pay for a science machine or alchemy engine and hold it in the builder for later placement |
+| `dst_craft` | Build by native recipe ID, including Wilson's unlocked transmutations. A receipt requires observed output or placement. |
+| `dst_precraft` | Pay for a native placeable recipe and confirm the builder holds it for later placement |
 | `dst_equip` / `dst_unequip` / `dst_eat` | Equip, stow, or eat observed items and verify the resulting change |
 | `dst_attack` | Fight a visible supported mob using native attacks and local kiting |
 | `dst_toss_torch` | Use Wilson's active Torch Toss skill to establish observed stationary light |
@@ -146,13 +147,31 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_drop_light` | Set down an owned torch or lantern by item ID. The lantern receipt confirms light at the drop site. |
 | `dst_refuel_lantern` | Use a carried light bulb on a carried lantern. Verify that the bulb stack decreases and the same lantern gains fuel. |
 | `dst_cook_meatballs` | Load a visible crock pot with one raw monster meat and three suitable fillers, then cook and harvest. Use `dst_eat` on the resulting inventory item. |
-| `dst_recipes` | Read ingredients, technology, and crafting availability; `supported` distinguishes executable recipes |
+| `dst_recipes` | Search the survivor's native crafting library by ID or product. Read costs, technology, prototype requirements and current availability. |
 | `dst_plan` | Preview a survival goal and its next action or blocker |
 | `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, scouting, cave foraging, retreat, or health recovery |
 | `dst_task_status` | Inspect goal progress and recent action evidence |
 | `dst_play_start` / `dst_play_status` | Arm startup, continuous survival, and autumn milestone progression; inspect outcomes |
 | `dst_stop` | Disarm automatic play, cancel its task/action, and stop controls |
 | `dst_action_status` | Read or wait for the command's result |
+
+Crafting works with the menu closed. Call `dst_recipes` with
+`{"query":"transmute"}` to see Wilson's eligible conversions, or with
+`{"exact":"transmute_rocks"}` to check the flint cost and availability.
+Pass the recipe ID to `dst_craft` and check its action receipt for the rocks
+gained. To browse the whole library, omit the query and use each returned
+`next_offset` as the next request's `offset` until it is null. A lookup can
+run while Wilson walks or works.
+
+An `explore` shopping goal takes a `regions` count. Each region is a 48-by-48
+area Wilson has physically visited on this shard. Wilson seeks new ground,
+uses untried wormholes, and records both mouths after verified travel.
+`dst_map` returns the visited regions and witnessed wormhole pairs.
+
+For a Guardian run, start the shopping list with two twigs, a torch, four
+spare twigs, then exploration. Append the expedition's crafting and food
+goals to the same list. The opening goals are
+`[{"type":"gather","product":"twigs","count":2},{"type":"craft","recipe":"torch"},{"type":"gather","product":"twigs","count":4},{"type":"explore","regions":10}]`.
 
 Continuous play uses the ordered `shopping_list` to plan station visits. When
 two unlearned elective recipes need the same station, Wilson can gather their

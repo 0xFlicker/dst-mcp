@@ -115,6 +115,9 @@ export class SurvivalTasks {
     const job = this.active;
     if (!job) return;
     job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock() };
+    if (job.session === b.session && b.lifecycle === 'in_game' && !b.observation.observation_failed
+      && job.goal.type === 'craft' && Array.isArray(b.observation.recipe_watch) && !b.observation.recipes?.[job.goal.recipe]
+      && !b.observation.recipe_watch.includes(job.goal.recipe)) return;
     const returnTarget = job.memory.return_target;
     const returnAnchor = returnTarget && this.navigation.nodes.find(node => node.id === returnTarget.anchor);
     if (returnTarget?.kind === 'frontier' && returnAnchor

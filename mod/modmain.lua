@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.12.4"
+local adapter_version = "0.13.0"
 local viewer = {permitted = false, count = 0}
 local field_station = nil
 local cooking
@@ -53,6 +53,7 @@ local products = {
     twigs = "twigs", cutgrass = "cutgrass", carrot = "carrot",
     berrybush = "berries", berrybush2 = "berries", berrybush_juicy = "berries_juicy",
     berries = "berries", berries_juicy = "berries_juicy", seeds = "seeds",
+    cactus = "cactus_meat", oasis_cactus = "cactus_meat", cactus_meat = "cactus_meat", cactus_meat_cooked = "cactus_meat_cooked",
     flint = "flint", rocks = "rocks", goldnugget = "goldnugget", log = "log",
     pinecone = "pinecone", acorn = "acorn", silk = "silk", spidergland = "spidergland",
     monstermeat = "monstermeat", nitre = "nitre",
@@ -84,8 +85,7 @@ local rock_products = {
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire",
     "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "transmute_rocks", "goldenaxe", "goldenpickaxe", "lantern", "cookpot", "nightmare_timepiece"}
-local supported_recipes = {}
-for _, name in ipairs(recipe_names) do supported_recipes[name] = true end
+local catalog = {watch = {}}
 local combat_species = {butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true,
     hound = true, firehound = true, icehound = true, frog = true, pigman = true,
     crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
@@ -351,7 +351,7 @@ local function action_for(target, wanted)
         end
         return nil
     end
-    if wanted == "MIGRATE" or wanted == "RUMMAGE" or wanted == "HARVEST" then
+    if wanted == "MIGRATE" or wanted == "JUMPIN" or wanted == "RUMMAGE" or wanted == "HARVEST" then
         for _, action in ipairs(picker:GetSceneActions(target)) do
             if action.action == G.ACTIONS[wanted] then return action end
         end
@@ -764,12 +764,29 @@ local function recipes(requested, skip_placement)
     local player = G.ThePlayer
     local builder = player and player.replica and player.replica.builder
     if not builder or not G.AllRecipes then return result end
-    for _, name in ipairs(requested and {requested} or recipe_names) do
+    local names = requested and {requested} or {}
+    if not requested then
+        local added = {}
+        local function include(name, dependencies)
+            if added[name] then return end
+            added[name] = true
+            names[#names + 1] = name
+            local recipe = G.AllRecipes[name]
+            if dependencies and recipe then
+                for _, ing in ipairs(recipe.ingredients) do
+                    if G.AllRecipes[ing.type] then include(ing.type, true) end
+                end
+            end
+        end
+        for _, name in ipairs(catalog.watch) do include(name, true) end
+        for _, name in ipairs(recipe_names) do include(name, false) end
+    end
+    for _, name in ipairs(names) do
         local recipe = G.AllRecipes[name]
         local can_learn = recipe and builder:CanLearn(name)
         -- Native CanLearn checks the activated builder skill. Omit inaccessible
         -- skill recipes rather than inventing a prototyper dependency for them.
-        if recipe and (not recipe.builder_skill or can_learn) then
+        if recipe and can_learn then
             local known = builder:KnowsRecipe(recipe)
             local can_prototype = can_learn and G.CanPrototypeRecipe(recipe.level, builder:GetTechTrees())
             local buffered = confirmed_buffer(builder, name)
@@ -778,8 +795,7 @@ local function recipes(requested, skip_placement)
                 needs_prototyper = not known and not can_prototype,
                 can_build = buffered or (builder:HasIngredients(recipe) and (known or can_prototype)),
                 structure = recipe.placer ~= nil, buffered = buffered,
-                supported = supported_recipes[name] == true, technology = {},
-                amount = recipe.numtogive or 1,
+                supported = true, technology = {}, amount = recipe.numtogive or 1,
             }
             for technology, level in pairs(recipe.level or {}) do
                 if level > 0 then record.technology[technology] = level end
@@ -790,11 +806,41 @@ local function recipes(requested, skip_placement)
                     prefab = ingredient.type, amount = math.max(1, G.RoundBiasedUp(ingredient.amount * modifier)),
                 }
             end
+            for _, group in ipairs({"character_ingredients", "tech_ingredients"}) do
+                if recipe[group] and #recipe[group] > 0 then
+                    record[group] = {}
+                    for _, ingredient in ipairs(recipe[group]) do
+                        record[group][#record[group]+1] = {prefab = ingredient.type, amount = ingredient.amount}
+                    end
+                end
+            end
             if record.structure and not skip_placement then record.placement = placement(recipe) end
             result[name] = record
         end
     end
     return result
+end
+
+function catalog.page(query)
+    local builder = G.ThePlayer.replica.builder
+    local matches = {}
+    local query_text = (query.query or ""):lower()
+    for name, recipe in pairs(G.AllRecipes) do
+        if type(name) == "string" and type(recipe.product) == "string" and
+            (not query.exact or name == query.exact) and
+            (name:lower():find(query_text, 1, true) or recipe.product:lower():find(query_text, 1, true)) and builder:CanLearn(name) then
+            matches[#matches+1] = name
+        end
+    end
+    table.sort(matches)
+    local offset = query.offset or 0
+    local last = math.min(offset + (query.limit or 32), #matches)
+    local page = {id = query.id, total = #matches, offset = offset, recipes = {}, next_offset = last < #matches and last or nil}
+    for index = offset + 1, last do
+        local name = matches[index]
+        page.recipes[name] = recipes(name, true)[name]
+    end
+    return page
 end
 
 local function observe()
@@ -868,6 +914,11 @@ local function observe()
     end
     state.world = world_state()
     state.recipes = recipes()
+    state.recipe_watch = catalog.watch
+    if catalog.query then
+        local ok, page = pcall(catalog.page, catalog.query)
+        state.recipe_page = ok and page or {id = catalog.query.id, error = tostring(page)}
+    end
     state.lights = stationary_lights()
     local scorch_marks = {}
     for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, 35)) do
@@ -913,10 +964,11 @@ local function observe()
                     record.route_landing = route_landing(player, tx + 2.5*(x-tx)/gap, tz + 2.5*(z-tz)/gap)
                         or route_landing(player, tx, tz)
                 end
-                if cave_destinations[entity.prefab] then
-                    record.travel_available = action_for(entity, "MIGRATE") ~= nil
+                if cave_destinations[entity.prefab] or entity.prefab == "wormhole" then
+                    record.travel_available = action_for(entity, entity.prefab == "wormhole" and "JUMPIN" or "MIGRATE") ~= nil
                     record.map_visible = player.CanSeePointOnMiniMap ~= nil and player.player_classified ~= nil
                         and player:CanSeePointOnMiniMap(tx, 0, tz)
+                    if entity.prefab == "wormhole" then record.approach = resource_approach(player, tx, tz, true) end
                 end
                 if entity.prefab == "researchlab" or entity.prefab == "researchlab2" then
                     record.approach = station_approach(player, tx, tz)
@@ -1888,6 +1940,25 @@ local function update_action()
             end
             check_movement_progress(job, true)
         end
+    elseif job.verb == "wormhole_travel" then
+        local player = G.ThePlayer
+        local x, _, z = player.Transform:GetWorldPosition()
+        if (x-job.last_x)^2 + (z-job.last_z)^2 > 8^2 or (player.AnimState and player.AnimState:IsCurrentAnimation("jumpout")) then
+            job.crossed = true
+        end
+        job.last_x, job.last_z = x, z
+        if job.crossed and not player:HasTag("busy") then
+            for _, exit in ipairs(G.TheSim:FindEntities(x, 0, z, 6)) do
+                if exit.prefab == "wormhole" and exit.GUID ~= job.target_id and visible(exit) then
+                    local ex, _, ez = exit.Transform:GetWorldPosition()
+                    if (ex-job.x)^2 + (ez-job.z)^2 > 1 then
+                        finish(job.id, "succeeded", {from = {x = job.x, z = job.z}, to = {x = ex, z = ez},
+                            target_id = tostring(job.target_id), arrival_id = tostring(exit.GUID)})
+                        return
+                    end
+                end
+            end
+        end
     elseif job.verb == "open_tumbleweed" then
         local target = G.Ents[job.target_id]
         if target and target:IsValid() then
@@ -2114,10 +2185,9 @@ local function update_action()
                     end
                 end
             elseif job.ground_before then
-                -- A backpack cannot enter ordinary inventory. With body armor
-                -- equipped, native crafting leaves its output on the ground.
-                -- Verify a new nearby entity, then leave pickup/equip to a
-                -- separate action with its own inventory evidence.
+                -- The native builder can drop its product (for example, a
+                -- backpack while wearing armor). Confirm a new nearby entity.
+                -- A later pickup has its own inventory receipt.
                 for id in pairs(visible_loot(job.x, job.z, {job.product})) do
                     if not job.ground_before[id] then
                         local entity = G.Ents[tonumber(id)]
@@ -2218,6 +2288,18 @@ local function execute(command)
         active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z,
             walk_x = px, walk_z = pz, on_web = visible_web(player, px, pz),
             avoid_webs = args.avoid_webs, deadline = now() + (args.native_route and 90 or 30)}
+    elseif command.verb == "wormhole_travel" then
+        local player = require_player()
+        local target = G.Ents[tonumber(args.target_id)]
+        if not visible(target) or target.prefab ~= "wormhole" then error("Choose a visible wormhole") end
+        local action, right = action_for(target, "JUMPIN")
+        if not action then error("Native jump into this wormhole is unavailable") end
+        local x, _, z = target.Transform:GetWorldPosition()
+        require_resource_approach(player, x, z, target)
+        local px, _, pz = player.Transform:GetWorldPosition()
+        perform(action, target, x, z, right)
+        active = {id = command.id, verb = command.verb, target_id = target.GUID, x = x, z = z,
+            last_x = px, last_z = pz, deadline = now() + 18}
     elseif command.verb == "cave_travel" then
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]
@@ -2349,14 +2431,14 @@ local function execute(command)
         local player, controller = require_player()
         if controller:IsBusy() then error("Player is busy; wait before crafting") end
         local precraft = command.verb == "precraft"
-        if precraft and (args.recipe ~= "researchlab" and args.recipe ~= "researchlab2"
-            or args.x ~= nil or args.z ~= nil) then error("Precraft requires a science machine or alchemy engine without a placement point") end
+        if precraft and (args.x ~= nil or args.z ~= nil) then error("Precraft takes no placement point") end
         if args.temporary ~= nil and (args.temporary ~= true or args.recipe ~= "researchlab" or precraft) then
             error("Only placement of a science machine can designate a temporary station")
         end
         local builder = player.replica.builder
         local available = recipes(args.recipe, precraft)[args.recipe]
-        if not builder or not available or not available.supported then error("Unsupported survival recipe") end
+        if not builder or not available then error("Recipe is unavailable to this survivor in the native crafting library") end
+        if precraft and not available.structure then error("Precraft requires a placeable structure") end
         local world = world_state()
         if not portable_lights[args.recipe] and args.recipe ~= "campfire" and needs_work_light(world) then
             local px, _, pz = player.Transform:GetWorldPosition()
@@ -2384,7 +2466,7 @@ local function execute(command)
             if not builder:IsBuildBuffered(recipe.name) then builder:BufferBuild(recipe.name) end
         else
             if args.x ~= nil or args.z ~= nil then error("Inventory recipes do not take a build position") end
-            if recipe.product == "backpack" and inventory().equipped[G.EQUIPSLOTS.BODY] then
+            do
                 local px, _, pz = player.Transform:GetWorldPosition()
                 job.x, job.z = px, pz
                 job.ground_before = {}
@@ -2512,6 +2594,8 @@ local function exchange()
         if not ok or type(response) ~= "table" then report_error("Bridge returned invalid JSON"); return end
         if response.ack_seq ~= sent_seq then report_error("Bridge response did not acknowledge this observation"); return end
         last_ack = now()
+        catalog.query = response.recipe_query
+        catalog.watch = response.recipe_watch or {}
         viewer.permitted = response.viewer_map_enabled == true
         if not viewer.permitted then viewer.close("permission_ended") end
         combat:control(response.control)
