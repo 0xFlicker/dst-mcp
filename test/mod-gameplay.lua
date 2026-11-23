@@ -1071,7 +1071,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.13.3" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.13.4" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -1154,6 +1154,17 @@ do
         items[5], torch.tags.INLIMBO, torch.action, nearby = nil, nil, "PICKUP", {torch}
         local stored = result(exchange(nil), "store-torch").result
         assert(stored.prefab == "torch" and stored.dropped and not stored.lit)
+        local spear = entity(7115, "spear", 0, 0)
+        items[5], nearby, spear.tags.INLIMBO = spear, {spear}, true
+        exchange({id = "leave-spear", verb = "drop_item", args = {item_id = "7115"}})
+        assert(dropped[#dropped] == spear)
+        pending("leave-spear")
+        items[5] = nil
+        pending("leave-spear")
+        spear.tags.INLIMBO, spear.action = false, "PICKUP"
+        local left = result(exchange(nil), "leave-spear").result
+        assert(left.prefab == "spear" and left.target_id == "7115" and left.dropped)
+        nearby = {torch}
         source = torch
     end
 

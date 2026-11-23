@@ -17,7 +17,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.13.3"
+local adapter_version = "0.13.4"
 local beard = {}
 local viewer = {permitted = false, count = 0}
 local field_station = nil
@@ -876,7 +876,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "drop_light", "cook_meatballs", "refuel_lantern"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "drop_light", "drop_item", "cook_meatballs", "refuel_lantern"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
@@ -2136,17 +2136,21 @@ local function update_action()
     elseif job.verb == "cook_meatballs" then
         local result = cooking.update(job)
         if result then finish(job.id, "succeeded", result) end
-    elseif job.verb == "drop_light" then
+    elseif job.verb == "drop_light" or job.verb == "drop_item" then
         local target = G.Ents[job.target_id]
         local pickup = target and visible(target, 6) and action_for(target)
         if pickup and pickup.action == G.ACTIONS.PICKUP and not target:HasTag("activeprojectile")
             and (inventory().counts[job.product] or 0) == job.before - 1 then
+            local x, _, z = target.Transform:GetWorldPosition()
+            if job.verb == "drop_item" then
+                finish(job.id, "succeeded", {target_id = tostring(job.target_id), prefab = job.product, x = x, z = z, dropped = true})
+                return
+            end
             local light
             for _, source in ipairs(stationary_lights()) do
                 if source.target_id == tostring(job.target_id) then light = source; break end
             end
             if (job.product == "lantern" and light) or (job.product == "torch" and not light) then
-                local x, _, z = target.Transform:GetWorldPosition()
                 finish(job.id, "succeeded", {target_id = tostring(job.target_id), prefab = job.product, x = x, z = z,
                     dropped = true, lit = light ~= nil, radius = light and light.radius, min_radius = light and light.min_radius})
             end
@@ -2476,13 +2480,17 @@ local function execute(command)
         active = job
     elseif command.verb == "cook_meatballs" then
         active = cook_meatballs(command)
-    elseif command.verb == "drop_light" then
+    elseif command.verb == "drop_light" or command.verb == "drop_item" then
         local player = require_player()
         local item, record = owned_item(args.item_id)
-        if not portable_lights[item.prefab] or record.location == "active" then error("Choose a carried torch or lantern to drop") end
-        if item.prefab == "lantern" and (record.percent or 0) <= 0 then error("The lantern must have fuel to make a work light") end
+        if command.verb == "drop_light" then
+            if not portable_lights[item.prefab] or record.location == "active" then error("Choose a carried torch or lantern to drop") end
+            if item.prefab == "lantern" and (record.percent or 0) <= 0 then error("The lantern must have fuel to make a work light") end
+        elseif (record.location ~= "inventory" and record.location ~= "backpack") or record.count ~= 1 then
+            error("Choose a single item in the inventory or backpack to set down")
+        end
         local inv = player.replica.inventory
-        if inventory_busy(player) or player.components.playercontroller:IsBusy() or inv:GetActiveItem() then error("Wait for idle hands before dropping a light") end
+        if inventory_busy(player) or player.components.playercontroller:IsBusy() or inv:GetActiveItem() then error("Wait for idle hands before dropping an item") end
         local job = {id = command.id, verb = command.verb, target_id = item.GUID, product = item.prefab,
             before = inventory().counts[item.prefab], deadline = now() + 10}
         inv:DropItemFromInvTile(item, false)

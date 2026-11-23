@@ -62,6 +62,51 @@ function addItem(state, prefab, extra = {}) {
 
 const gather = { type: 'gather', product: 'flint', count: 2 };
 
+test('managed travel keeps the ham bat and puts the prototype spear on the ground', () => {
+  const state = observation();
+  addItem(state, 'torch', { percent: 1 });
+  addItem(state, 'hambat', { perish_percent: 0.9 });
+  const spear = addItem(state, 'spear', { location: 'backpack' });
+  const trip = { type: 'travel', waypoints: [{ x: 8, z: 0 }] };
+  assert.deepEqual(planSurvival(state, trip, { autumn_progression: true }).command, { verb: 'drop_item', args: { item_id: spear.item_id } });
+  assert.equal(planSurvival(state, trip, { autumn_progression: true, pending_crafts: [{recipe:'spear'}] }).command.verb, 'move_to');
+  assert.equal(planSurvival(state, trip).command.verb, 'move_to');
+});
+
+test('a mapped wormhole behind a web gets a forward walking leg on the clear side', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  addItem(state, 'torch', { percent: 1 });
+  addItem(state, 'carrot', { count: 9, can_eat: true, hunger_value: 12.5, health_value: 1 });
+  addItem(state, 'goldnugget', { count: 2 });
+  addItem(state, 'twigs', { count: 8 });
+  state.recipes.goldenpickaxe = recipe('goldenpickaxe', { twigs: 4, goldnugget: 2 },
+    { known: false, can_build: false, needs_prototyper: true, technology: { SCIENCE: 2 } });
+  state.structures = [];
+  state.exploration_points = [{ x: 10, z: 0, passable: true, web: true }, { x: 8, z: 8, passable: true, web: false },
+    { x: -10, z: 0, passable: true, web: false }];
+  const nav = rememberWormhole(createNavigation(), { x: 38, z: 0 }, { x: 400, z: 0 });
+  nav.structures = [{ prefab: 'researchlab2', x: 410, z: 0 }];
+  const goal = { type: 'craft', recipe: 'goldenpickaxe', count: 1 };
+  const plan = planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
+  assert.deepEqual(plan.command, { verb: 'move_to', args: { x: 8, z: 8, avoid_webs: true } }, plan.reason);
+});
+
+test('finish a nearby living stump and pick up its third log when two are already packed', () => {
+  const state = observation();
+  addItem(state, 'livinglog', { count: 2 });
+  addItem(state, 'shovel', { location: 'equipped', equipped: 'hands' });
+  const goal = { type: 'gather', product: 'livinglog', count: 2 };
+  state.targets = [{ target_id: '42', prefab: 'livingtree_halloween', action: 'DIG', products: ['livinglog'], x: 5, z: 0, approach: { reachable: false, reason: 'collider' } }];
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'work', args: { target_id: '42', action: 'DIG' } });
+  state.targets = [{ target_id: '43', prefab: 'livinglog', action: 'PICKUP', product: 'livinglog', x: 1, z: 0 }];
+  const memory = recordSurvivalResult({}, { verb: 'work', status: 'succeeded', args: { target_id: '42', action: 'DIG' },
+    result: { action: 'DIG', drops: [{ prefab: 'livinglog', target_id: '43' }] } }, state);
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: '43' } });
+  state.targets = [];
+  assert.equal(planSurvival(state, goal).status, 'succeeded');
+});
+
 test('a charged lantern replaces the torch reserve and supplies a recoverable light for night spider combat', () => {
   const state = observation();
   state.inventory.counts = {};

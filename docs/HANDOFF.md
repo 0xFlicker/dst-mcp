@@ -12,6 +12,15 @@ helmet, light, healing, and enough food for one to two days. Carry two extra
 regular meats, four to six pig skins, plenty of grass and twigs, gold tools
 and living logs for ruins crafting.
 
+Wilson can prototype a spear on the surface. Once he has a ham bat, leave the
+spear on the ground to free the inventory slot. After chopping a Totally Normal
+Tree, use the shovel on the stump and pick up its living log. On the seventh
+Windows expedition, the native dig and pickup took his stack from two to three.
+Beside the wormhole, two short walks along the clear side of the web brought
+him within reach of the mouth. The return jump landed at the original entrance.
+On rejoin, adapter 0.13.4 confirmed the same spear as a ground pickup at
+`(-292.7, 422.0)`. Wilson's inventory retained the ham bat and lost the spear.
+
 Collect twigs in the starting grassland before leaving. Make a torch and
 carry at least four spare twigs for tools. In a twiggy-tree world, one
 loose twig and one flint can fund an axe beside a reachable tree during

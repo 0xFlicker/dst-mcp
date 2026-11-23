@@ -416,6 +416,12 @@ export function recordSurvivalResult(memory, action, observation) {
       drops: list(action.result.drops).map(drop => ({ target_id: String(drop.target_id), prefab: drop.prefab })) };
     next.structures = next.structures.filter(station => String(station.target_id) !== String(action.result.target_id));
   }
+  if (action.status === 'succeeded' && action.verb === 'work' && action.result?.action === 'DIG') {
+    next.dug_living_logs = list(action.result.drops).filter(drop => drop.prefab === 'livinglog').map(drop => String(drop.target_id));
+  }
+  if (action.status === 'succeeded' && action.verb === 'harvest' && next.dug_living_logs) {
+    next.dug_living_logs = next.dug_living_logs.filter(id => id !== String(action.args?.target_id));
+  }
   const salvage = memory.station_salvage;
   if (salvage && action.status === 'succeeded' && action.verb === 'harvest' && action.result?.gained > 0
     && validPoint(observation.player) && distance(observation.player, salvage) <= 12) {
@@ -1085,8 +1091,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   function approachWormhole(mouth, reason) {
     const live = list(observation.structures).find(s => s.prefab === 'wormhole' && distance(mouth, s) < 0.5);
-    if (live && (failedTargets.has(String(live.target_id)) || routeThreat(live))) return null;
-    if (live?.travel_available && live.approach?.reachable !== false) {
+    if (live && failedTargets.has(String(live.target_id))) return null;
+    if (live?.travel_available && live.approach?.reachable !== false && !routeThreat(live)) {
       return command('wormhole_travel', { target_id: String(live.target_id) }, reason);
     }
     const end = live?.approach;
@@ -1094,7 +1100,15 @@ function planSurvivalStep(observation, goal, memory = {}) {
       && !list(memory.failed_moves).some(p => distance(p, end) < 2)) {
       return command('move_to', { x: end.x, z: end.z, native_route: true }, reason);
     }
-    if (distance(mouth, observation.player) <= 5) return null;
+    const gap = distance(mouth, observation.player);
+    if (gap <= 5) return null;
+    if (gap <= 64) {
+      const flank = list(observation.exploration_points).filter(p => p.web === false && p.passable === true
+        && validPoint(p) && distance(p, mouth) + 2 < gap && canRouteTo(p)
+        && !crossesCollider(list(observation.obstacles), observation.player, p))
+        .sort((a, b) => distance(a, mouth) - distance(b, mouth))[0];
+      if (flank) return command('move_to', { x: flank.x, z: flank.z, avoid_webs: true }, reason);
+    }
     const route = stationRoute(memory.navigation, observation, mouth, { failedMoves: memory.failed_moves,
       unsafe: (a, b) => Boolean(routeThreat(b, undefined, a)) });
     return route && command('move_to', { x: route.x, z: route.z }, reason, { navigation: route });
@@ -1514,7 +1528,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       }
     }
     if (String(observation.inventory?.equipped?.hands?.item_id) !== String(item.item_id)) return command('equip', { item_id: String(item.item_id) }, `Equip ${item.prefab} to ${work.action.toLowerCase()} ${work.prefab}.`, extra);
-    return command('work', { target_id: String(work.target_id), ...(mushroomProducts[work.prefab] ? { action: 'DIG' } : {}) }, `${work.action} ${work.prefab}; collect its drops afterward.`, extra);
+    return command('work', { target_id: String(work.target_id), ...(work.action === 'DIG' ? { action: 'DIG' } : {}) }, `${work.action} ${work.prefab}; collect its drops afterward.`, extra);
   }
 
   function approachPrototyper(name, recipe, nextChain, safety, committed, deficits) {
@@ -2089,6 +2103,25 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (healing) return { ...command('eat', { item_id: String(healing.item_id) }, 'Use carried butterfly food for healing before continuing.'), safety: 'food' };
     const cap = caveScout && edibleItems(observation).find(item => item.prefab === 'blue_cap' && item.health_value > 0);
     if (cap) return command('eat', { item_id: String(cap.item_id) }, 'Use a blue cap for healing at its observed sanity cost.', { safety: 'food' });
+  }
+
+  const bat = availableItem('hambat');
+  if (memory.autumn_progression && goal.recipe !== 'spear' && !list(memory.pending_crafts).some(craft => craft.recipe === 'spear')
+    && observation.player.in_light !== false && !immediateThreat(observation) && bat) {
+    const spear = availableItem('spear');
+    if (spear?.location === 'equipped') return command('equip', { item_id: String(bat.item_id) }, 'Switch to the ham bat before setting down the spear.');
+    if (spear && ['inventory', 'backpack'].includes(spear.location)) return command('drop_item', { item_id: String(spear.item_id) }, 'Set down the spare spear and keep the ham bat.');
+  }
+
+  if ((goal.product === 'livinglog' || memory.autumn_progression && belowStandingLimit(memory.standing_orders, 'livinglog', count(observation, 'livinglog')))
+    && canCarry(observation, 'livinglog') && !immediateThreat(observation)) {
+    const drop = targets.find(t => t.product === 'livinglog' && t.action === 'PICKUP' && distance(t, observation.player) <= opportunisticRadius
+      && (count(observation, 'livinglog') < (goal.product === 'livinglog' ? goal.count : Infinity) || list(memory.dug_living_logs).includes(String(t.target_id))));
+    if (drop) return command('harvest', { target_id: String(drop.target_id) }, 'Pick up the living log beside the worked tree.');
+    const stump = list(observation.targets).find(t => t.action === 'DIG' && landmarkProducts[t.prefab]?.includes('livinglog')
+      && validPoint(t) && distance(t, observation.player) <= opportunisticRadius && !failedTargets.has(String(t.target_id))
+      && (reachableTarget(t) || t.approach?.reason === 'collider') && !routeThreat(t));
+    if (stump && availableWorkTool('shovel')) return workResource(stump, 'livinglog', count(observation, 'livinglog') + 1);
   }
 
   if (goal.type === 'forage_near_stairs') {

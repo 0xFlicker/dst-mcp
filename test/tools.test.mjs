@@ -98,7 +98,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 31);
+    assert.equal(tools.length, 32);
+    assert.ok(tools.some(tool => tool.name === 'dst_drop_item'));
     assert.ok(tools.some(tool => tool.name === 'dst_wormhole_travel'));
     assert.ok(tools.some(tool => tool.name === 'dst_open_tumbleweed'));
     assert.equal((await client.callTool({ name: 'dst_open_tumbleweed', arguments: { target_id: 'weed' } })).isError, true);
@@ -184,6 +185,7 @@ test('light drop and crock-pot tools retain a single command ID through delivery
     frame();
     for (const [verb, args, receipt] of [
       ['drop_light', { item_id: '12' }, { target_id: '12', prefab: 'lantern', lit: true }],
+      ['drop_item', { item_id: '14' }, { target_id: '14', prefab: 'spear', dropped: true, x: 1, z: 2 }],
       ['refuel_lantern', {item_id: '12', fuel_id: '13'}, {item_id: '12', consumed: 1, fuel_before: 0.4, fuel_after: 0.59}],
       ['cook_meatballs', { target_id: '24' }, { target_id: '24', product: 'meatballs', gained: 1 }],
     ]) {
