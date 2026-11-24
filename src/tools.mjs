@@ -83,6 +83,12 @@ export function createMcp(bridge) {
     bridge.viewerMapEnabled = enabled;
     return { enabled };
   });
+  register('dst_viewer_camera', 'Turn automatic Q/E camera rotation on or off during travel. Starts enabled. Follows the direction Wilson is walking and yields to combat, maps and manual camera turns. dst_observe reports the setting, heading and automatic turn count.', {
+    enabled: z.boolean(),
+  }, ({ enabled }) => {
+    bridge.viewerCameraEnabled = enabled;
+    return { enabled };
+  });
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),

@@ -17,9 +17,10 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.16.0"
+local adapter_version = "0.17.0"
 local beard = {}
 local viewer = {permitted = false, count = 0}
+local travel_camera = {permitted = false, turns = 0}
 local cave_light = {}
 local field_station = nil
 local cooking
@@ -36,6 +37,7 @@ local on_network_disconnect = G.OnNetworkDisconnect
 G.OnNetworkDisconnect = function(...)
     disconnected = true
     viewer.permitted = false
+    travel_camera.permitted, travel_camera.run = false, nil
     viewer.close("disconnected")
     return on_network_disconnect(...)
 end
@@ -217,13 +219,50 @@ function viewer.close(reason)
     if not ok then report_error("Viewer map texture cleanup: " .. tostring(message)) end
 end
 
+function viewer.walking(t)
+    if not active or not last_ack or t-last_ack > 1 or lifecycle() ~= "in_game"
+        or not combat:allows(active.owner_id) or combat.encounter or combat.paused or emergency_light or resume_after_combat then return false end
+    local player = G.ThePlayer
+    local controller = player.components.playercontroller
+    return player.HUD ~= nil and screen() == player.HUD and controller:IsEnabled()
+        and not controller:IsBusy() and player:HasTag("moving")
+end
+
+function travel_camera.tick()
+    local t, camera = now(), G.TheCamera
+    if not viewer.walking(t) or viewer.widget or not camera or not camera:CanControl()
+        or active.id == travel_camera.manual_walk or t < (travel_camera.manual_until or 0) then
+        travel_camera.run = nil
+        return
+    end
+    local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
+    local run = travel_camera.run
+    if not run or run.id ~= active.id then
+        travel_camera.run = {id=active.id, x=x, z=z, at=t}
+        return
+    end
+    -- A click can initially lead away from its destination around water.
+    -- Sample displacement over a stride to ignore brief sidesteps and jitter.
+    if t-run.at < 0.7 then return end
+    local dx, dz = x-run.x, z-run.z
+    run.x, run.z, run.at, run.sampled = x, z, t, true
+    local distance = math.sqrt(dx*dx + dz*dz)
+    if distance < 2.5 or (active.x-x)^2 + (active.z-z)^2 < 3^2 then return end
+    local down, right = camera:GetDownVec(), camera:GetRightVec()
+    -- The 30-degree margin keeps neighboring 45-degree views from alternating.
+    if -(dx*down.x + dz*down.z) >= distance * math.cos(math.rad(30)) then return end
+    local controller = G.ThePlayer.components.playercontroller
+    local before = camera:GetHeadingTarget()
+    if dx*right.x + dz*right.z > 0 then controller:RotLeft() else controller:RotRight() end
+    if camera:GetHeadingTarget() ~= before then
+        travel_camera.turns = travel_camera.turns + 1
+        run.turned = true
+    end
+end
+
 function viewer.tick()
-    local t, player, current = now(), G.ThePlayer, screen()
-    local owner = active and active.owner_id
-    if not last_ack or t-last_ack > 1 or lifecycle() ~= "in_game" or not combat:allows(owner)
-        or combat.encounter or combat.paused or emergency_light or resume_after_combat
-        or not viewer.safe or not current or current ~= player.HUD
-        or not player.components.playercontroller:IsEnabled() then
+    local t, player = now(), G.ThePlayer
+    if not viewer.safe or not viewer.walking(t) or active.verb ~= "move_to" then
         viewer.close("travel_interrupted")
         return
     end
@@ -231,10 +270,6 @@ function viewer.tick()
     if phase ~= "day" and phase ~= "dusk" and not viewer.travel_light then viewer.close("light"); return end
     if viewer.cooldown and t < viewer.cooldown then return end
     local x, _, z = player.Transform:GetWorldPosition()
-    if not active or active.verb ~= "move_to" or player.components.playercontroller:IsBusy() or not player:HasTag("moving") then
-        viewer.close("travel_interrupted")
-        return
-    end
     local remaining = math.sqrt((active.x-x)^2 + (active.z-z)^2)
     local run = viewer.run
     if not run or run.id ~= active.id then
@@ -254,6 +289,11 @@ function viewer.tick()
     local elapsed, progress = t-run.at, run.distance
     -- Leave roughly a second of normal running for the viewer to see the arrival.
     if elapsed < 0.5 or progress < 2.5 or remaining < 12 then return end
+    -- Give the first stride a chance to frame the route and let the native
+    -- turn settle before revealing a stationary map.
+    local framing = travel_camera.run
+    if framing and (not framing.sampled or framing.turned and
+        math.abs((G.TheCamera:GetHeading() - G.TheCamera:GetHeadingTarget() + 180) % 360 - 180) > 2) then return end
     local source = G.TheWorld.minimap
     local controller = player.components.playercontroller
     if not source or not source.MiniMap or source.MiniMap:IsVisible() or not controller:IsMapControlsEnabled() then return end
@@ -925,7 +965,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "drop_light", "drop_item", "cook_meatballs", "refuel_lantern"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "drop_light", "drop_item", "cook_meatballs", "refuel_lantern"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
@@ -948,6 +988,9 @@ local function observe()
     end
     local player = G.ThePlayer
     if state.lifecycle == "disconnected" or not player or not player:IsValid() then return state end
+    if G.TheCamera and G.TheCamera.GetHeadingTarget then
+        state.viewer_camera = {heading=G.TheCamera:GetHeading(), target_heading=G.TheCamera:GetHeadingTarget(), turns=travel_camera.turns}
+    end
     local x, _, z = player.Transform:GetWorldPosition()
     state.player = {prefab = player.prefab, name = player:GetDisplayName(), x = x, z = z}
     local controller = player.components.playercontroller
@@ -2013,6 +2056,9 @@ local function install_manual_takeover()
         "CONTROL_CONTROLLER_ACTION","CONTROL_CONTROLLER_ALTACTION","CONTROL_INVENTORY_USEONSELF",
         "CONTROL_INVENTORY_USEONSCENE","CONTROL_INVENTORY_DROP"}
     input.OnControl = function(this,control,down,...)
+        if down and control ~= nil and (control == G.CONTROL_ROTATE_LEFT or control == G.CONTROL_ROTATE_RIGHT) then
+            travel_camera.manual_walk, travel_camera.manual_until, travel_camera.run = active and active.id, now()+5, nil
+        end
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
         if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.encounter) then
             for _,name in ipairs(controls) do
@@ -2520,7 +2566,7 @@ local function execute(command)
         require_resource_approach(player, x, z, target)
         local px, _, pz = player.Transform:GetWorldPosition()
         perform(action, target, x, z, right)
-        active = {id = command.id, verb = command.verb, target_id = target.GUID, x = x, z = z,
+        active = {id = command.id, owner_id = command.owner_id, verb = command.verb, target_id = target.GUID, x = x, z = z,
             last_x = px, last_z = pz, deadline = now() + 18}
     elseif command.verb == "cave_travel" then
         local player = require_player()
@@ -2548,7 +2594,7 @@ local function execute(command)
         local x, _, z = target.Transform:GetWorldPosition()
         require_resource_approach(player, x, z, target)
         local px, _, pz = player.Transform:GetWorldPosition()
-        local job = {id=command.id, verb=command.verb, target_id=target.GUID, x=x, z=z,
+        local job = {id=command.id, owner_id=command.owner_id, verb=command.verb, target_id=target.GUID, x=x, z=z,
             before=tumbleweed_drops(px, pz, 35), deadline=now()+12}
         perform(pick, target, x, z)
         active = job
@@ -2565,7 +2611,8 @@ local function execute(command)
         if not action then error("Target cannot currently be harvested or picked up") end
         local product = products[target.prefab]
         local before = inventory().counts[product] or 0
-        local job = {id = command.id, verb = command.verb, target_id = target.GUID, product = product, before = before, deadline = now() + 30}
+        local job = {id = command.id, owner_id = command.owner_id, verb = command.verb, target_id = target.GUID, x = x, z = z,
+            product = product, before = before, deadline = now() + 30}
         if mushroom_caps[target.prefab] or bulb_plants[target.prefab] then job.renewable = true end
         if portable_lights[product] then
             for _, light in ipairs(stationary_lights()) do
@@ -2573,7 +2620,7 @@ local function execute(command)
             end
         end
         if target.prefab == "berrybush_juicy" then
-            job.ground_drop, job.target_id, job.x, job.z = true, target.GUID, x, z
+            job.ground_drop = true
             job.loot_before = visible_loot(x, z, {product})
             job.health_before = G.ThePlayer.replica.health and G.ThePlayer.replica.health:GetCurrent()
         end
@@ -2754,6 +2801,7 @@ local function execute(command)
             health_before = health and health:GetCurrent(), next_attempt = now(),
             deadline = now() + (command.verb == "attack" and 180 or 40)}
         if command.verb == "work" then
+            job.owner_id = command.owner_id
             local tool = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
             job.tool_id = tool and tool.GUID
             local world = world_state()
@@ -2839,6 +2887,8 @@ local function exchange()
         catalog.watch = response.recipe_watch or {}
         viewer.permitted = response.viewer_map_enabled == true
         if not viewer.permitted then viewer.close("permission_ended") end
+        travel_camera.permitted = response.viewer_camera_enabled == true
+        if not travel_camera.permitted then travel_camera.run = nil end
         combat:control(response.control)
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
@@ -2931,6 +2981,13 @@ AddGamePostInit(function()
         watchdog_ticks = watchdog_ticks + 1
         local started = G.walltime()
         if combat.owner_id then cave_light.protect_map() end
+        if travel_camera.permitted then
+            local ok, message = pcall(travel_camera.tick)
+            if not ok then
+                travel_camera.run = nil
+                report_error("Travel camera update: " .. tostring(message))
+            end
+        end
         if viewer.permitted then
             local checked, message = pcall(viewer.tick)
             if not checked then

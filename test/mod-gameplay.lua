@@ -1103,7 +1103,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.16.0" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.17.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -2741,9 +2741,9 @@ do
             px, pz, nearby, player_tags.moving = 0, 0, {}, true
             exchange({id=id, verb="move_to", args={x=length, z=0}})
         end
-        local function advance(ticks)
+        local function advance(ticks, dx, dz)
             for _ = 1,ticks do
-                px = px + 1.5
+                px, pz = px + (dx or 1.5), pz + (dz or 0)
                 exchange(nil)
                 C.watchdog()
             end
@@ -2801,6 +2801,60 @@ do
         assert(21-px == 6 and approach.player.controls_enabled and not approach.viewer_map.visible
             and approach.viewer_map.last_close_reason == "approaching_destination" and mw.dead and not open_screen)
         stop("viewer-arrival")
+        local heading, rendered = 0, nil
+        local function axis(angle)
+            return {x=math.cos(math.rad(angle)), z=math.sin(math.rad(angle))}
+        end
+        G.TheCamera = {CanControl=function() return true end, GetHeading=function() return rendered or heading end,
+            GetHeadingTarget=function() return heading end, GetDownVec=function() return axis(heading) end,
+            GetRightVec=function() return axis(heading+90) end}
+        controller.RotLeft = function() heading=(heading-45)%360 end
+        controller.RotRight = function() heading=(heading+45)%360 end
+        C.viewer_map(false); C.viewer_camera(true)
+        travel("camera-detour",60)
+        local clicks = #dispatched
+        advance(2,0,1.5)
+        assert(heading == 0, "Short sidestep turned the camera")
+        advance(6,0,1.5)
+        assert(heading == 270, "Camera should follow the shoreline tangent before turning toward the click")
+        advance(7,-1.5,0)
+        local cam = pending("camera-detour").observation.viewer_camera
+        assert(cam.heading == 0 and cam.target_heading == 0 and cam.turns == 4 and #dispatched == clicks)
+        advance(4,-1.5,0.7)
+        assert(heading == 0, "Small deviations should keep the current view")
+        C.viewer_camera(false); advance(6,0,1.5)
+        assert(heading == 0 and #dispatched == clicks)
+        C.viewer_camera(true); advance(4,0,1.5)
+        assert(heading == 315, "Re-enabling camera should take effect during the same walk")
+        G.CONTROL_ROTATE_LEFT = 8831
+        G.TheInput:OnControl(G.CONTROL_ROTATE_LEFT,true); controller:RotLeft()
+        C.advance(6); advance(6,1.5,0)
+        assert(heading == 270 and #dispatched == clicks, "A manual camera turn should last for the current walk")
+        stop("camera-detour")
+        C.advance(91); C.viewer_map(true)
+        travel("camera-and-map",58)
+        rendered = heading; advance(5)
+        assert(heading == 225 and not open_screen, "The map should wait for the native camera animation")
+        rendered = nil; advance(1)
+        assert(open_screen and pending("camera-and-map").observation.viewer_map.visible)
+        advance(6,0,1.5)
+        assert(heading == 225, "The viewer map rotated during display")
+        C.viewer_map(false); advance(8,0,1.5)
+        assert(not open_screen and heading == 270)
+        C.screen("MapScreen"); advance(6)
+        assert(heading == 270, "Manual map inspection turned the travel camera")
+        hud(); stop("camera-and-map")
+        px, pz, player_tags.moving = 0, 0, true
+        local grass = entity(2850, "grass", 18, 0)
+        grass.action, G.Ents[2850], nearby = "PICK", grass, {grass}
+        exchange({id="camera-grass",verb="harvest",args={target_id="2850"}})
+        clicks = #dispatched
+        advance(8)
+        assert(heading == 180 and not open_screen and #dispatched == clicks,
+            "Walk up to the grass on the original harvest action with the camera facing ahead")
+        stop("camera-grass"); G.Ents[2850], nearby = nil, {}
+        C.viewer_camera(false)
+        G.TheCamera, controller.RotLeft, controller.RotRight, G.CONTROL_ROTATE_LEFT = nil, nil, nil, nil
         player_tags.moving, px, pz = false, 0, 0
         G.TheWorld.minimap, player.HUD, G.require = nil, old_hud, old_require
     end

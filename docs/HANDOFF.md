@@ -71,6 +71,15 @@ up to 19 nearby targets. The map closed 5.54 units from the sapling, and the
 same walk finished 0.86 seconds later. Wilson returned to the bank at 150
 health. Both shards saved snapshot 15 on day three and stopped.
 
+On November 24 the PC agent enabled the travel camera during the shoreline
+walk. The camera turned from 45° through 0° to 315° on the same ground click.
+Wilson arrived within 0.14 units of the sapling. In daylight the agent switched
+the camera off while the viewer map was visible, then switched the map off
+with 13.4 units left to walk. Wilson continued to the original destination.
+A separate harvest click sent him 27.5 units to loose flint. Two camera
+turns framed the approach and his stack increased from two to three. Both
+shards saved snapshot 20 on day four with Wilson at 150 health and 129 hunger.
+
 Wilson can prototype a spear on the surface. Once he has a ham bat, leave the
 spear on the ground to free the inventory slot. After chopping a Totally Normal
 Tree, use the shovel on the stump and pick up its living log. On the seventh
@@ -606,6 +615,15 @@ least twelve units remaining to open it. A full view has a 90-second
 cooldown. A view interrupted within two seconds can
 retry after 12 seconds. Threats, darkness, stalls and manual input take
 priority. The planner keeps reading fresh observations while the map is up.
+
+The operator wants both the travel camera and the viewer map on during
+playthroughs. Each starts enabled on a fresh bridge. Use `dst_viewer_camera`
+and `dst_viewer_map` independently with `{"enabled":true}` or `{"enabled":false}`.
+Wilson frames the direction he actually walks, including detours around water.
+After about 0.7 seconds of travel he can take a native 45-degree camera turn.
+The view stays steady while fighting or reading either map. A manual Q/E
+turn takes priority for the rest of the current walk and for at least five
+seconds. The settings survive shard transitions within the same bridge.
 
 **Base selection.** Field science can unlock early equipment. If the
 first alchemy site is unsuitable, Wilson can buffer the engine at science

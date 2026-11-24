@@ -5,6 +5,7 @@ import { observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavig
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const gameplay = new Set(['move_to', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'refuel_lantern']);
+const walkingActions = new Set(['move_to', 'harvest', 'work', 'open_tumbleweed', 'wormhole_travel']);
 const cavePorts = { surface: 10999, caves: 11000 }; // Owned Master and Caves server templates.
 const otherShard = shard => shard === 'surface' ? 'caves' : 'surface';
 const matchesShard = (connection, shard) => connection.host === '127.0.0.1' && connection.port === cavePorts[shard];
@@ -31,6 +32,7 @@ export class GameBridge {
     this.pendingStop = null;
     this.disengage = null;
     this.viewerMapEnabled = true;
+    this.viewerCameraEnabled = true;
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
   }
@@ -86,10 +88,10 @@ export class GameBridge {
       intent: this.disengage?.owner_id === owner && owner ? 'disengage' : owner ? 'run' : 'release' };
   }
 
-  viewerMapAllowed() {
+  viewerTravelAllowed() {
     const task = this.tasks.active;
     const plan = task?.plan;
-    if (!this.viewerMapEnabled || this.active?.verb !== 'move_to' || this.lifecycle !== 'in_game'
+    if (!walkingActions.has(this.active?.verb) || this.lifecycle !== 'in_game'
       || this.pendingStop || this.disengage || this.localSuspended() || this.foreignOwner()) return false;
     if (!task) return true;
     return Boolean(task.child === this.active.id && plan && !task.emergency_retreat
@@ -137,6 +139,7 @@ export class GameBridge {
       session: this.session, observation_seq: this.session ? this.sequence : null, age_ms: age, lifecycle: this.lifecycle,
       observation: this.observation,
       viewer_map_enabled: this.viewerMapEnabled,
+      viewer_camera_enabled: this.viewerCameraEnabled,
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
         : this.observation.local_control?.paused ? 'paused' : this.localEncounter() ? 'defending' : this.ownerId() ? 'active' : 'idle' },
@@ -366,7 +369,8 @@ export class GameBridge {
       previousControl = null;
       this.trace({ event: 'session', session: data.session });
     }
-    if (data.seq <= this.sequence) return { ack_seq: data.seq, command: null, control: this.control(), viewer_map_enabled: false };
+    if (data.seq <= this.sequence) return { ack_seq: data.seq, command: null, control: this.control(),
+      viewer_map_enabled: false, viewer_camera_enabled: false };
     this.sequence = data.seq;
     this.lastSeen = this.clock();
     this.lifecycle = data.lifecycle;
@@ -451,7 +455,10 @@ export class GameBridge {
       .filter(g => g?.type === 'craft').map(g => g.recipe);
     const query = this.recipeQueries.values().next().value;
     if (query?.watch) tracked.push(query.watch);
-    return { ack_seq: data.seq, command, control: this.control(), viewer_map_enabled: this.viewerMapAllowed(),
+    const viewerTravel = this.viewerTravelAllowed();
+    return { ack_seq: data.seq, command, control: this.control(),
+      viewer_map_enabled: this.viewerMapEnabled && viewerTravel && job.verb === 'move_to',
+      viewer_camera_enabled: this.viewerCameraEnabled && viewerTravel,
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request };
   }
 }

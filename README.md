@@ -131,6 +131,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, active command |
 | `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
 | `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults on. |
+| `dst_viewer_camera` | Set `enabled` to follow Wilson's walking direction with native 45° camera turns. Defaults on. |
 | `dst_join` | Join `127.0.0.1:10999` from the authenticated main menu |
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |
@@ -193,7 +194,12 @@ estimated hunger value, visible mob state, and revealed road/terrain samples.
 Wilson aims for 90% hunger when a serving fits. He eats food near spoilage
 sooner and leaves room for a large perishing meal. The viewer map closes
 six units before arrival. Nearby resources and threats stay observable while
-it is open.
+it is open. For playthroughs, keep both the travel camera and viewer map on.
+Each takes `{"enabled":true}` or `{"enabled":false}` at any time, including
+during a walk. The camera follows Wilson around bends and on long approaches
+to resources. It holds steady during combat and while a map is open.
+If you press Q or E, your view takes priority for the rest of that walk.
+`dst_observe` reports both settings and the client's camera heading and turn count.
 The map tool retains witnessed knowledge for the same save and shard across
 client and bridge restarts. Old sightings must be reacquired before acting.
 Recipe dependencies drive advanced crafting and normal

@@ -219,30 +219,53 @@ const mappedPacket = (session, seq, x, world = 'save', local_control) => ({
   },
 });
 
-test('viewer map permits only the active peaceful travel leg and can be switched off mid-walk', () => {
+test('viewer map and camera independently follow the active travel leg and suspend for combat and stop', () => {
   const b = new GameBridge();
   let sequence = 0;
   const frame = (local_control, results = []) => b.exchange({ ...packet('client', ++sequence, 'in_game', results),
     observation: { lifecycle: 'in_game', player: { x: 0, z: 0, controls_enabled: true, health: { current: 150 }, hunger: { current: 100 } },
       world: { day: 2, phase: 'day' }, targets: [], local_control,
       inventory: { counts: { torch: 1 }, items: [{ item_id: '10', prefab: 'torch', percent: 1, location: 'inventory' }], equipped: {} } } });
-  assert.equal(frame().viewer_map_enabled, false);
+  const idle = frame();
+  assert.equal(idle.viewer_map_enabled, false);
+  assert.equal(idle.viewer_camera_enabled, false);
   const task = b.tasks.start({ type: 'travel', waypoints: [{ x: 48, z: 0 }] });
   const walk = frame();
   assert.equal(walk.command.verb, 'move_to');
   assert.equal(walk.viewer_map_enabled, true);
-  assert.equal(frame().viewer_map_enabled, true);
-  assert.equal(frame({ owner_id: task.id, encounter: { active: true } }).viewer_map_enabled, false);
+  assert.equal(walk.viewer_camera_enabled, true);
+  const combat = frame({ owner_id: task.id, encounter: { active: true } });
+  assert.equal(combat.viewer_map_enabled, false);
+  assert.equal(combat.viewer_camera_enabled, false);
   b.viewerMapEnabled = false;
   const disabled = frame();
   assert.equal(disabled.viewer_map_enabled, false);
+  assert.equal(disabled.viewer_camera_enabled, true);
   assert.equal(disabled.command.id, walk.command.id);
   b.viewerMapEnabled = true;
+  b.viewerCameraEnabled = false;
+  const mapOnly = frame();
+  assert.equal(mapOnly.viewer_map_enabled, true);
+  assert.equal(mapOnly.viewer_camera_enabled, false);
+  assert.equal(mapOnly.command.id, walk.command.id);
+  b.viewerCameraEnabled = true;
+  const duplicate = b.exchange(packet('client', sequence));
+  assert.equal(duplicate.viewer_camera_enabled, false);
+  assert.equal(duplicate.viewer_map_enabled, false);
   const stop = b.command('stop', {});
-  assert.equal(frame().viewer_map_enabled, false);
+  const stopping = frame();
+  assert.equal(stopping.viewer_map_enabled, false);
+  assert.equal(stopping.viewer_camera_enabled, false);
   frame(null, [{ id: stop.id, status: 'succeeded' }]);
   b.command('move_to', { x: 16, z: 0 });
-  assert.equal(frame().viewer_map_enabled, true, 'Native visibility and movement checks apply to direct walks too');
+  const rawWalk = frame();
+  assert.equal(rawWalk.viewer_map_enabled, true);
+  assert.equal(rawWalk.viewer_camera_enabled, true);
+  frame(null, [{ id: rawWalk.command.id, status: 'succeeded' }]);
+  b.command('harvest', { target_id: 'sapling' });
+  const picking = frame();
+  assert.equal(picking.viewer_camera_enabled, true);
+  assert.equal(picking.viewer_map_enabled, false);
 });
 
 test('every fresh packet captures witnessed map memory during native combat and orphaned ownership', () => {

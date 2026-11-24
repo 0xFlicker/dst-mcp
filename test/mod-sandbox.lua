@@ -15,6 +15,7 @@ local update_fn = nil
 local bridge_control = {bridge_id = "test-bridge", owner_id = nil, intent = "release"}
 local native_world_id = "test-world-save-a"
 local viewer_map_enabled = false
+local viewer_camera_enabled = false
 local G = {
     pcall = pcall, error = error, tonumber = tonumber,
     pairs = pairs, ipairs = ipairs, print = function() end,
@@ -99,7 +100,8 @@ local function exchange(command, fields)
         end
     end
     local sent = #payloads
-    local response = {ack_seq = request.seq, command = command, control = bridge_control, viewer_map_enabled = viewer_map_enabled}
+    local response = {ack_seq = request.seq, command = command, control = bridge_control,
+        viewer_map_enabled = viewer_map_enabled, viewer_camera_enabled = viewer_camera_enabled}
     for key, value in pairs(fields or {}) do response[key] = value end
     callback(jsonenv.encode_compliant(response), true, 200)
     immediate_request = #payloads > sent
@@ -246,6 +248,7 @@ TEST_CONTEXT = {
     frame = function() if update_fn then update_fn() end end,
     screen = function(name) current_screen = {name = name} end,
     viewer_map = function(enabled) viewer_map_enabled = enabled end,
+    viewer_camera = function(enabled) viewer_camera_enabled = enabled end,
     control = function(control) bridge_control = control end,
     disconnect_args = function() return disconnect_args end,
     world_id = function(id) native_world_id = id end,

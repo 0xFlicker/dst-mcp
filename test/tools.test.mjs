@@ -98,17 +98,20 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 32);
+    assert.equal(tools.length, 33);
     assert.ok(tools.some(tool => tool.name === 'dst_drop_item'));
     assert.ok(tools.some(tool => tool.name === 'dst_wormhole_travel'));
     assert.ok(tools.some(tool => tool.name === 'dst_open_tumbleweed'));
     assert.equal((await client.callTool({ name: 'dst_open_tumbleweed', arguments: { target_id: 'weed' } })).isError, true);
-    assert.ok(tools.some(tool => tool.name === 'dst_viewer_map'));
-    assert.equal((await client.callTool({ name: 'dst_viewer_map', arguments: { enabled: 'yes' } })).isError, true);
-    for (const enabled of [true, false]) {
-      const result = await client.callTool({ name: 'dst_viewer_map', arguments: { enabled } });
-      assert.deepEqual(result.structuredContent, { enabled });
-      assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.viewer_map_enabled, enabled);
+    for (const feature of ['viewer_map', 'viewer_camera']) {
+      const name = 'dst_' + feature;
+      assert.ok(tools.some(tool => tool.name === name));
+      assert.equal((await client.callTool({ name, arguments: { enabled: 'yes' } })).isError, true);
+      for (const enabled of [false, true]) {
+        const result = await client.callTool({ name, arguments: { enabled } });
+        assert.deepEqual(result.structuredContent, { enabled });
+        assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent[feature + '_enabled'], enabled);
+      }
     }
     for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
