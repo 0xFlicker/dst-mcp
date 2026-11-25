@@ -1032,6 +1032,30 @@ local function observe()
         end
     end
     state.world = world_state()
+    if state.world.shard == "caves" and player:HasTag("nightmaretracker") then
+        local icons = G.GlobalMapIconsDB and G.GlobalMapIconsDB.prefabs.globalmapicon
+        if icons then
+            -- The replica has no icon-name getter. Identify the restriction
+            -- with a local tag probe, after checking Wilson's own visibility.
+            local probe = G.CreateEntity()
+            probe.persists = false
+            local markers = {}
+            for icon in pairs(icons) do
+                local map = icon.MiniMapEntity
+                if icon:IsValid() and map and map:EntityHasRestriction(player.GUID)
+                    and not map:EntityHasRestriction(probe.GUID) then
+                    probe:AddTag("nightmaretracker")
+                    if map:EntityHasRestriction(probe.GUID) then
+                        local mx, _, mz = icon.Transform:GetWorldPosition()
+                        markers[#markers + 1] = {x = mx, z = mz}
+                    end
+                    probe:RemoveTag("nightmaretracker")
+                end
+            end
+            probe:Remove()
+            state.medallion_markers = markers
+        end
+    end
     state.recipes = recipes()
     state.recipe_watch = catalog.watch
     if catalog.query then

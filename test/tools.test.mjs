@@ -218,6 +218,7 @@ test('MCP cave travel exposes witnessed stairs and both maps only after observed
     return bridge.exchange({ session: shard, seq, results, lifecycle: 'in_game', observation: {
       lifecycle: 'in_game', player: { prefab: 'wilson', controls_enabled: true, health: { current: 150 }, x, z: 0 },
       world: { id: shard + '-world', shard, server_name: 'Test', day: 1 },
+      medallion_markers: !surface && seq === 1 ? [{ x: -664, z: -100 }] : [],
       structures: [{ target_id: '123', prefab: surface ? 'cave_entrance_open' : 'cave_exit', travel_available: true, map_visible: true, x, z: 0 }],
     } });
   };
@@ -237,8 +238,11 @@ test('MCP cave travel exposes witnessed stairs and both maps only after observed
       const map = (await call('dst_map', { shard })).structuredContent;
       assert.deepEqual(map.cave_links, [action.result.cave_link]);
       assert.equal(map.world_key, action.result.cave_link[shard].world_key);
+      assert.deepEqual(map.medallion_markers, shard === 'caves' ? [{ x: -664, z: -100 }] : []);
       assert.equal(map.structures[0].prefab, action.result.cave_link[shard].prefab);
     }
+    frame('caves', 2);
+    assert.deepEqual((await call('dst_map', {})).structuredContent.medallion_markers, []);
   } finally {
     await client.close();
     await server.close();

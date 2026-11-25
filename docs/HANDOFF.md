@@ -6,6 +6,8 @@ Build a local MCP interface that lets a connected agent play the Steam edition o
 
 ## Windows Ancient Guardian expedition, November 23, 2026
 
+For a new run, follow the [Ancient Guardian expedition plan](ANCIENT-GUARDIAN-EXPEDITION.md). It includes the operator’s updated raw-meat, pigskin and nighttime blue-cap instructions. The notes below describe earlier runs.
+
 The operator's goal is to find the **living Ancient Guardian**, stop before the
 fight, and preserve a paired Master/Caves save. Arrive with a fresh ham bat, a
 helmet, light, healing, and enough food for one to two days. Carry two extra

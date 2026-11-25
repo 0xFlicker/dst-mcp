@@ -75,6 +75,8 @@ export function createMcp(bridge) {
     return { connected: state.connected, age_ms: state.age_ms, session: state.session, lifecycle: state.lifecycle,
       world_key, nodes, edges, resources, structures, frontiers, cave_links: cave_links ?? [], wormholes: navigation.wormholes ?? [],
       surveyed_regions: navigation.surveyed ?? [],
+      medallion_markers: state.connected && state.lifecycle === 'in_game' && state.observation?.world?.shard === 'caves'
+        && (!shard || shard === 'caves') && Array.isArray(state.observation.medallion_markers) ? state.observation.medallion_markers : [],
       station_surveys: station_surveys ?? [], coverage, searched, destinations };
   });
   register('dst_viewer_map', 'Occasional viewer map views start enabled during peaceful, lit travel. Toggle them without interrupting the walk. dst_observe reports the setting and client display state.', {
