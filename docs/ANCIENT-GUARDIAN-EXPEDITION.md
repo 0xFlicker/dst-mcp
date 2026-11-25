@@ -4,6 +4,7 @@
 
 ## 1. Arm the fresh run
 
+- **Start recording before joining.** Use the isolated `DST` OBS profile and scene, which capture the game window and game audio only. Call `dst_record_status`, start the expedition recording with `dst_record_start`, and confirm `outputActive: true`. If OBS is closed, follow the [portable recorder startup instructions](../README.md#recording-gameplay-on-the-windows-pc).
 - Start an isolated, cave-enabled world. Record its storage root so shutdown and recovery target the right pair of shards. Arm the opening shopping list before joining, select Wilson on fresh character selection, and verify the surface HUD and inventory. Keep lag compensation off. Enable `dst_viewer_map` and `dst_viewer_camera`.
 - Set these collection options on `dst_play_start` and retain them when rearming. **Big meat and pigskin have no stock ceiling.** Set mushroom digging explicitly because the default is picking. Add a `blue_cap` gather goal for the night outing so Wilson actually searches.
 
@@ -53,6 +54,8 @@ Inspect Wilson at the mouth. Resolve shortfalls on the surface.
 
 Use `dst_cave_travel` and verify living Wilson on the cave shard beside the arrival stairs. Record the paired exit for a supply trip.
 
+Keep the recording running through the shard transfer. At the cave stairs and again at the labyrinth entrance, check `dst_record_status` and note its `outputTimecode` for the handoff. If recording has stopped unexpectedly, resume at a safe moment and note the gap.
+
 **Beard storage through MCP.** Read `dst_observe` and inspect `observation.inventory.beard` for the open beard container’s slots, counts, and item IDs. Call `dst_beard_transfer` with a carried stack’s `item_id` and `direction: "store"`. To withdraw, read the current ID from `beard.items` and use `direction: "withdraw"`. The command moves a whole stack. Check the receipt and whether any meat remains exposed. An absent beard record means the open storage prerequisite is missing.
 
 ## 5. Navigate by observed landmarks
@@ -78,3 +81,5 @@ On seeing the living Guardian, issue `dst_stop` immediately. Confirm the client 
 ```
 
 Wait for both `Master` and `Caves` to report `saved: true`, their snapshot identifiers, and clean exits. Give the operator both identifiers and Wilson’s arrival condition. If the sighting or either save is unconfirmed, report exactly what was observed and what remains. Leave the fight for the operator.
+
+After shutdown, call `dst_record_stop` and use its returned `outputPath` to locate the video under `F:/dst-videos`. Check playback for game audio and the final sighting. Link the video alongside the snapshot identifiers and give timestamps for cave entry, labyrinth entry and the Guardian. If the run ends early, finalize and link the partial recording with the last verified milestone.

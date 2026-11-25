@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { withRecorder } from './obs.mjs';
 import { z } from 'zod';
 import { planSurvival, createSurvivalMemory } from './survival.mjs';
 import { defaultSources, defaultStandingOrders, products } from './orders.mjs';
@@ -58,6 +59,12 @@ export function createMcp(bridge) {
       return output(value, [value.action?.status, value.task?.status, value.play?.status].some(status => ['failed', 'cancelled'].includes(status)));
     } catch (error) { return output({ error: error.message }, true); }
   });
+  register('dst_record_start', 'Start a local recording in the isolated DST OBS profile.', {}, () =>
+    withRecorder(async call => { await call('StartRecord'); return call('GetRecordStatus'); }));
+  register('dst_record_status', 'Read recording state and duration from the isolated DST OBS profile.', {}, () =>
+    withRecorder(call => call('GetRecordStatus')));
+  register('dst_record_stop', 'Finalize the DST recording and return its video path.', {}, () =>
+    withRecorder(call => call('StopRecord')));
   register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
   register('dst_map', 'Read the current witnessed map, or select a shard reached through a recorded cave crossing. Includes routes, terrain, resources, landmarks, fog frontiers, searches, destinations and paired surface sinkhole/cave stair coordinates. Reacquire live target IDs through dst_observe before acting.', {
     shard: z.enum(['surface', 'caves']).optional(),

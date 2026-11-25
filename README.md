@@ -349,3 +349,16 @@ CI exercises script fixtures on Windows and macOS. Those checks do not launch St
 Wilson supports surface survival, autumn crafting and combat, and paired cave entrance and exit travel through one local Steam client. The original Mac and Windows artifacts cover movement and collection. Survival, combat, and shard travel have separate verification records.
 
 The operator observed walking interrupted by small position jumps on the Mac. The same happened in manual play; enabling lag compensation removed the visible symptom. The preference remains **OFF**. Windows MCP walking was reported smooth with that setting off, using the same Lua implementation. Client/server prediction, frame timing, Rosetta, and other active mods have not been isolated as the Mac cause. A controlled same-route manual/MCP comparison remains outstanding. See [docs/HANDOFF.md](docs/HANDOFF.md).
+
+## Recording gameplay on the Windows PC
+
+Use `dst_record_start`, `dst_record_status`, and `dst_record_stop` to control recording. Stop returns `outputPath`. This PC's portable OBS instance saves game video and DST process audio to `F:/dst-videos`. The recorder runs independently of Wilson and continues across MCP connections.
+
+If the recorder is closed, start the configured portable copy from the repository root:
+
+```powershell
+$bin = (Resolve-Path .local/obs-portable/bin/64bit).Path
+Start-Process -FilePath (Join-Path $bin 'obs64.exe') -WorkingDirectory $bin -ArgumentList '--portable','--multi','--profile','DST','--collection','DST','--minimize-to-tray' -WindowStyle Hidden
+```
+
+The MCP bridge reads the portable installation's private WebSocket configuration from the ignored `.local` directory and connects over loopback. Both the profile and scene collection must be named `DST`.
