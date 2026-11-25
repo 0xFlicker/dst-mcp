@@ -271,7 +271,11 @@ DST_MCP_Combat = function(api)
                     e.bait_progress_x,e.bait_progress_z,e.bait_progress_at=px,pz,t
                 end
                 if t-e.bait_progress_at<=1.2 then
-                    if not player:HasTag("moving") then move(e,e.bait_x,e.bait_z,true) end
+                    -- A throttled first request can leave Wilson moving on
+                    -- the previous leg. Retry until this bait leg was sent.
+                    if e.move_x~=e.bait_x or e.move_z~=e.bait_z or not player:HasTag("moving") then
+                        move(e,e.bait_x,e.bait_z,true)
+                    end
                     return
                 end
                 event("bait_route_blocked",{x=e.bait_x,z=e.bait_z})

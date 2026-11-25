@@ -170,10 +170,11 @@ area Wilson has physically visited on this shard. Wilson seeks new ground,
 uses untried wormholes, and records both mouths after verified travel.
 `dst_map` returns the visited regions and witnessed wormhole pairs.
 
-For a Guardian run, start the shopping list with two twigs, a torch, four
-spare twigs, then exploration. Append the expedition's crafting and food
-goals to the same list. The opening goals are
-`[{"type":"gather","product":"twigs","count":2},{"type":"craft","recipe":"torch"},{"type":"gather","product":"twigs","count":4},{"type":"explore","regions":10}]`.
+For a Guardian run, explicitly gather starting twigs and flint. Two flint
+pay for the pickaxe and one pays for the axe. Craft each as soon as funded,
+keep a torch for night, and collect four spare twigs before leaving the
+starting biome. Include both tools before science and long exploration in
+the shopping list. A standing order alone can pass visible flint.
 
 Continuous play uses the ordered `shopping_list` to plan station visits. When
 two unlearned elective recipes need the same station, Wilson can gather their

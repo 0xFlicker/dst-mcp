@@ -254,14 +254,17 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
   const index = path.findIndex(node => distance(start, node) > 1);
   if (index < 0 || firstUnsafe(path[index])) return null;
   let next = path[index];
-  const edge = cameFrom.get(next).edge;
-  // A straight surveyed corridor can be walked in a single native action.
-  // Keep corners and witnessed trail edges so a stall invalidates the right leg.
-  for (let i = index + 1; !edge && i < path.length; i++) {
+  let edge = cameFrom.get(next).edge;
+  // Dense samples on one straight trail can share a click. Keep ordinary
+  // trail edges and retry legs individually for accurate failure attribution.
+  const denseTrail = !failedMoves.length && distance(start, next) < 4 && path[index + 1]
+    && distance(next, path[index + 1]) <= 4;
+  for (let i = index + 1; i < path.length; i++) {
     const candidate = path[i];
-    if (cameFrom.get(candidate).edge || distance(start, candidate) > 32
+    if ((edge || cameFrom.get(candidate).edge) && !denseTrail || distance(start, candidate) > 32
       || Math.abs(distance(start, next) + distance(next, candidate) - distance(start, candidate)) > 0.001
       || firstUnsafe(candidate)) break;
+    edge = undefined;
     next = candidate;
   }
   const estimate = costs.get(destination) + distance(destination, station);

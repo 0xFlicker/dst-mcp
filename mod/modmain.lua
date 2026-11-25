@@ -1634,7 +1634,8 @@ local function hunt_butterfly(job, target, attack)
     -- ATTACK is not a native busy state. Never replace an unfinished swing
     -- with walking simply because the butterfly moved during its windup.
     if controller:IsBusy() or player:HasTag("attack") or t < (job.hunt_retry or 0) then return end
-    if (x - px)^2 + (z - pz)^2 <= 0.6^2 then
+    local gap = math.sqrt((x - px)^2 + (z - pz)^2)
+    if gap <= 0.6 then
         perform(attack, target, x, z)
         job.attempts = (job.attempts or 0) + 1
         job.phase = "swing"
@@ -1644,7 +1645,10 @@ local function hunt_butterfly(job, target, attack)
     -- A maximum-range axe swing misses prey fleeing during the native attack
     -- windup. Close the gap with ordinary walking before asking for ATTACK.
     -- The short lead uses replicated motion, never authoritative creature AI.
-    local wx, wz = x + dx * 0.6, z + dz * 0.6
+    -- A butterfly circling within a few steps can turn sharply before a
+    -- distant intercept. Shorten the lead as Wilson closes on it.
+    local lead = math.min(0.6, gap / 6)
+    local wx, wz = x + dx * lead, z + dz * lead
     local map = G.TheWorld and G.TheWorld.Map
     local function walkable(tx, tz)
         local distance = math.sqrt((tx - px)^2 + (tz - pz)^2)
@@ -1663,11 +1667,11 @@ local function hunt_butterfly(job, target, attack)
         if not walkable(wx, wz) then error("Butterfly approach has no observed passable ground route") end
     end
     if t >= (job.walk_retry or 0) and (not job.walk_x
-        or (wx - job.walk_x)^2 + (wz - job.walk_z)^2 >= 1
+        or (wx - job.walk_x)^2 + (wz - job.walk_z)^2 >= 0.4^2
         or not player:HasTag("moving")) then
         perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(wx, 0, wz)), nil, wx, wz)
         job.phase = "approach"
-        job.walk_x, job.walk_z, job.walk_retry = wx, wz, t + 0.5
+        job.walk_x, job.walk_z, job.walk_retry = wx, wz, t + math.min(0.5, lead)
     end
 end
 
@@ -2097,7 +2101,7 @@ local function check_movement_progress(job, approaching)
     local progress, t = job.movement_progress, now()
     if not progress or (x - progress.x)^2 + (z - progress.z)^2 >= 0.25^2 then
         job.movement_progress = {x = x, z = z, at = t}
-    elseif t - progress.at >= (job.native_detour and 8 or 4) then
+    elseif t - progress.at >= 4 then
         error("Movement stalled without 0.25 units of displacement; choose another destination")
     elseif job.verb == "move_to" and not job.native_detour and t - progress.at >= 1.25 and not progress.checked_contact then
         progress.checked_contact = true
@@ -2818,6 +2822,7 @@ local function execute(command)
         if not action then error("Native " .. kind .. " action unavailable; equip the required tool") end
         active = job
         if command.verb == "attack" and target.prefab == "butterfly" then
+            job.deadline = now() + 5
             hunt_butterfly(job, target, action)
         elseif command.verb == "attack" then
             combat:begin(job, target)

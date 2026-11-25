@@ -35,7 +35,8 @@ test('a partially walked leg can rejoin an old lookout route from its exact obse
   let m = observeNavigation(createNavigation(), frame(0,0,{ map_corridors:[ray(0,0,0,8)] }));
   for (const x of [4,8,10]) m = observeNavigation(m, frame(x,0));
   const o = frame(10,0,{ exploration_points:[] });
-  assert.deepEqual(rememberedRoute(m,o.player,1,o), { x:8, z:0, kind:'route', anchor:1, distance:10 });
+  assert.deepEqual(rememberedRoute(m,o.player,1,o), { x:0, z:0, kind:'route', anchor:1, distance:10 },
+    'One click follows the connected straight trail through the intermediate samples.');
   const across = frame(10,0.5,{ exploration_points:[] });
   assert.equal(rememberedRoute(m,across.player,1,across),null, 'The same connection is unavailable off the witnessed leg.');
 });

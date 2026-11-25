@@ -848,6 +848,13 @@ pending("butterfly-close-approach")
 assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO)
 assert(dispatched[#dispatched].pos.x > hunting_target.x, "Walking did not lead the observed prey motion")
 assert(dispatched[#dispatched].pos.x <= hunting_target.x + 3.6)
+hunting_target.x = 1.15
+C.advance(0.6)
+pending("butterfly-close-approach")
+assert(dispatched[#dispatched].action == G.ACTIONS.WALKTO, "Do not swing early at fleeing prey")
+local intercept = dispatched[#dispatched].pos.x
+assert(intercept < hunting_target.x and intercept >= 0,
+    "Close pursuit must turn with the butterfly without projecting a long walk past Wilson")
 hunting_target.x = 0.5
 pending("butterfly-close-approach")
 assert(dispatched[#dispatched].action == G.ACTIONS.ATTACK and dispatched[#dispatched].target == hunting_target)
@@ -1597,7 +1604,10 @@ do
         "Tallbird bait rotated more than45 degrees or lost its controlled arc")
     before=#dispatched; player_tags.moving=true; bird.x=5.1; C.advance(0.1); C.frame()
     assert(#dispatched==before,"Pursuit replaced a still-safe committed bait arc every frame")
-    bird.x=7; C.advance(0.4); C.frame()
+    -- The arc is invalidated while walk requests are throttled. The old
+    -- moving tag persists even though the straight retreat hasn't been sent.
+    bird.x=7; C.advance(0.1); C.frame()
+    player_tags.moving=true; C.advance(0.4); C.frame()
     destination=dispatched[#dispatched].pos
     assert(destination.x>px and math.abs(destination.z-pz)<0.001,
         "Pursuing bird entered close range but Wilson retained a lateral bait arc")

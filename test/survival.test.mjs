@@ -9,6 +9,21 @@ function recipe(product, ingredients, extra = {}) {
   return { product, ingredients: Object.entries(ingredients).map(([prefab, amount]) => ({ prefab, amount })), can_build: true, known: true, ...extra };
 }
 
+test('first science outing keeps harvesting grass for queued rope recipes after the backpack is funded', () => {
+  const state = observation(), goal = {type:'science_and_backpack'};
+  for (const [prefab, amount] of Object.entries({torch:1, cutgrass:6, twigs:12, log:16, rocks:6, goldnugget:2}))
+    addItem(state, prefab, {count:amount, percent:1});
+  addItem(state,'carrot',{count:8, hunger_value:12.5, can_eat:true});
+  state.recipes.researchlab = recipe('researchlab',{log:4,rocks:4,goldnugget:1},{structure:true});
+  const science = {known:false,technology:{SCIENCE:1}};
+  state.recipes.backpack = recipe('backpack',{cutgrass:4,twigs:4},science);
+  state.recipes.armorwood = recipe('armorwood',{log:8,rope:2},science);
+  state.recipes.rope = recipe('rope',{cutgrass:3});
+  state.targets = [{target_id:'grass',prefab:'grass',product:'cutgrass',action:'PICK',x:3,z:0,distance:3,approach:{reachable:true}}];
+  const memory = {...createSurvivalMemory(state,goal),autumn_progression:true,pending_crafts:[{recipe:'armorwood',count:1}]};
+  assert.deepEqual(planSurvival(state,goal,memory).command,{verb:'harvest',args:{target_id:'grass'}});
+});
+
 test('surface exploration travels an untried wormhole, walks out from its partner and counts only occupied regions', () => {
   const state = observation();
   state.world.shard = 'surface';
@@ -3204,11 +3219,11 @@ test('a fresh loose-meat observation diverts travel, scouting, crafting and earl
     assert.deepEqual(planSurvival(state, goal).command, { verb: 'harvest', args: { target_id: 'meat' } });
   }
   state.inventory.counts.meat = 2;
-  assert.equal(planSurvival(state, gather).command.args.target_id, 'pigskin', 'A distant surplus steak can wait; loose needed skin is close.');
+  assert.equal(planSurvival(state, gather).command.args.target_id, 'meat', 'Collect the observed steak even with enough for a replacement ham bat.');
   state.targets = [looseDrop('meat', 3, 'new-stack')];
   assert.equal(planSurvival(state, gather).command.args.target_id, 'new-stack', 'Keep collecting easy meat even past the recipe reserve.');
   state.targets = [looseDrop('meat', 14)];
-  assert.notEqual(planSurvival(state, gather).command?.args.target_id, 'meat');
+  assert.equal(planSurvival(state, { type: 'provision', hunger: 150 }).command?.args.target_id, 'meat');
 });
 
 test('ordinary travel keeps nearby supplies after every reserve and considers room in backpack stacks', () => {
@@ -3421,7 +3436,7 @@ test('a previously unseen house occupant cannot surprise unarmored Wilson; retai
   state.inventory.equipped.body = pack;
   state.inventory.counts.backpack = 1;
   const done = planSurvival(state, goal, memory);
-  assert.equal(done.status, 'succeeded');
+  assert.deepEqual(done.command, { verb: 'harvest', args: { target_id: 'other-loot' } });
   assert.equal(done.backpack_resolved, 'equipped');
 });
 

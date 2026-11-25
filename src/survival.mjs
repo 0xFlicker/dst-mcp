@@ -1747,6 +1747,25 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const stockForCraft = prefab => (firstLightOnly ? firstLightStock(prefab) : !safety && name !== 'torch' ? reserveAmount(prefab) : 0)
       + (committedStock?.get(prefab) ?? 0);
     const available = prefab => count(observation, prefab) - stockForCraft(prefab);
+    if (!chain.length && !safety && memory.autumn_progression
+      && (goal.type === 'science_and_backpack' || goal.type === 'craft' && recipe.technology?.SCIENCE === 1)) {
+      const pending = new Map(craftTotals);
+      if (goal.type === 'science_and_backpack') pending.set('backpack', 1);
+      const roots = [...pending].filter(([id, total]) => recipes[id]?.technology?.SCIENCE === 1
+        && !recipes[id].structure && count(observation, recipes[id].product ?? id) < total)
+        .map(([id, total]) => ({ recipe: id, count: total - count(observation, recipes[id].product ?? id) }));
+      const bill = recipeBatch(recipes, roots, available);
+      if (!bill.unavailable) {
+        const material = bill.missing.find(m => ['cutgrass', 'twigs'].includes(m.prefab)
+          && canCarry(observation, m.prefab) && targets.some(t => t.product === m.prefab
+            && pickupActions.has(t.action) && t.approach?.reachable === true && t.distance <= 20));
+        if (material) return obtain(material.prefab, count(observation, material.prefab) + material.amount, nextChain);
+      }
+      if (name === 'researchlab' && recipe.can_build && !count(observation, 'backpack') && recipes.backpack) {
+        const missing = recipeBatch(recipes, [{ recipe: 'backpack' }], available).missing[0];
+        if (missing) return obtain(missing.prefab, count(observation, missing.prefab) + missing.amount, nextChain);
+      }
+    }
     const workTool = Object.values(toolForAction).find(tool => tool === name || upgradedTool[tool] === name);
     const trip = !chain.length && goal.type === 'craft' && name === recipeName(goal.recipe) && !recipe.structure
       && !recipe.known && recipe.technology?.SCIENCE > 0 && craftTotals.size
@@ -2246,6 +2265,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (healing) return { ...command('eat', { item_id: String(healing.item_id) }, 'Use carried butterfly food for healing before continuing.'), safety: 'food' };
     const cap = caveScout && edibleItems(observation).find(item => item.prefab === 'blue_cap' && item.health_value > 0);
     if (cap) return command('eat', { item_id: String(cap.item_id) }, 'Use a blue cap for healing at its observed sanity cost.', { safety: 'food' });
+  }
+
+  const looseMeat = targets.find(target => target.product === 'meat' && target.action === 'PICKUP'
+    && target.approach?.reachable === true && !failedTargets.has(String(target.target_id))
+    && canCarry(observation, 'meat', target.count ?? 1)
+    && belowStandingLimit(memory.standing_orders, 'meat', count(observation, 'meat'), target.count ?? 1));
+  if (looseMeat && !parked && !immediateThreat(observation)) {
+    return command('harvest', { target_id: String(looseMeat.target_id) }, 'Collect reachable big meat before leaving for the next objective.');
   }
 
   const bat = availableItem('hambat');
