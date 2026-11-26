@@ -7,6 +7,7 @@ import { GameBridge } from './bridge.mjs';
 import { createMcp } from './tools.mjs';
 import { computeRuntimeBuild } from './runtime-build.mjs';
 import { NavigationStore } from './navigation-store.mjs';
+import { periodicSnapshots } from './snapshots.mjs';
 
 const port = 8766;
 const runtimeBuild = await computeRuntimeBuild();
@@ -69,12 +70,17 @@ app.post('/mcp', express.json({ limit: '256kb' }), async (req, res) => {
 app.get('/mcp', (_req, res) => res.status(405).json({ error: 'This server uses stateless MCP POST requests.' }));
 app.delete('/mcp', (_req, res) => res.status(405).json({ error: 'This server has no persistent MCP transport sessions.' }));
 app.get('/health', (_req, res) => res.json({ ok: true, connected: bridge.snapshot().connected }));
+const snapshot = periodicSnapshots(bridge, { onError(error) {
+  console.error(`DST periodic snapshot: ${error.message}`);
+} });
+const snapshotTimer = setInterval(snapshot, 5000).unref();
 const listener = app.listen(port, '127.0.0.1', () => console.log(`DST MCP ready at http://127.0.0.1:${port}/mcp`));
 listener.on('error', error => { console.error(error.message); process.exitCode = 1; });
 let shuttingDown = false;
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(snapshotTimer);
   listener.close(async () => {
     try {
       await Promise.all([logQueue, navigationStore.close()]);

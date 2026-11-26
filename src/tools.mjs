@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { withRecorder } from './obs.mjs';
 import { captureIncident } from './incident.mjs';
+import { latestSnapshot } from './snapshots.mjs';
 import { z } from 'zod';
 import { planSurvival, createSurvivalMemory } from './survival.mjs';
 import { defaultSources, defaultStandingOrders, products } from './orders.mjs';
@@ -66,6 +67,7 @@ export function createMcp(bridge) {
     withRecorder(call => call('GetRecordStatus')));
   register('dst_record_stop', 'Finalize the DST recording and return its video path.', {}, () =>
     withRecorder(call => call('StopRecord')));
+  register('dst_snapshot_latest', 'Read the latest local periodic OBS frame and safe native map overlay, with separate recording timestamps. Does not take gameplay control.', {}, () => latestSnapshot());
   register('dst_capture_incident', 'Save a DST OBS frame, its recording offset, a witnessed local map, and recent native action receipts for a handoff. Requires an active recording and a fresh client position. Does not take gameplay control.', {
     note: z.string().trim().min(1).max(1000).describe('What happened and what the operator should review.'),
     native_map: z.boolean().optional().describe('Also capture a native map overlay when stationary, safe and in light. The base incident is kept if the map is interrupted.'),

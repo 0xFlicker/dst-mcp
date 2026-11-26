@@ -59,10 +59,9 @@ function renderMap({ center, nodes, edges, coverage, frontiers, landmarks }) {
 </svg>`;
 }
 
-export async function captureIncident(bridge, note, { root = incidents, recorder = withRecorder, nativeMap = false } = {}) {
-  const requestedAt = new Date().toISOString();
+export function captureContext(bridge) {
   const state = bridge.snapshot();
-  const { player, world, adapter, viewer_map } = state.observation;
+  const { player, world } = state.observation;
   const worldKey = worldNavigationKey(world);
   if (!state.connected || !['in_game', 'ghost'].includes(state.lifecycle)
     || state.observation.observation_failed || !Number.isFinite(state.age_ms) || state.age_ms > 1000
@@ -70,7 +69,13 @@ export async function captureIncident(bridge, note, { root = incidents, recorder
     throw new Error('Incident capture requires a fresh client position in the world.');
   }
   const memory = bridge.tasks.navigationKey === worldKey ? bridge.tasks.navigation : null;
-  const map = localMap(state, memory, worldKey);
+  return { state, map: localMap(state, memory, worldKey), worldKey };
+}
+
+export async function captureIncident(bridge, note, { root = incidents, recorder = withRecorder, nativeMap = false } = {}) {
+  const requestedAt = new Date().toISOString();
+  const { state, map, worldKey } = captureContext(bridge);
+  const { player, world, adapter, viewer_map } = state.observation;
   const actions = bridge.recentActions(state.session);
   const { frame, scene, captured_at, recording } = await recorder(captureRecordingFrame);
   const current = bridge.snapshot();
@@ -112,7 +117,7 @@ export async function captureIncident(bridge, note, { root = incidents, recorder
   await writeFile(manifest, json(metadata), { flag: 'wx', mode: 0o600 });
   return { manifest, frame: join(directory, files.frame), map: join(directory, files.map),
     map_data: join(directory, files.map_data), actions: join(directory, files.actions),
-    recording_offset_ms: recording.offset_ms, world: metadata.world,
+    recording_offset_ms: recording.offset_ms, captured_at, session: state.session, world: metadata.world,
     ...(native?.frame ? { native_map: join(directory, files.native_map), overlay: join(directory, files.overlay),
       native_map_offset_ms: native.recording.offset_ms, walked_segments: native.routes, sampled_cells: native.cells } : {}),
     ...(native?.error ? { native_map_error: native.error } : {}) };

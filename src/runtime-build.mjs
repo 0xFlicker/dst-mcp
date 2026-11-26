@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 
 export const runtimeFiles = Object.freeze([
   'src/base-site.mjs', 'src/bridge.mjs', 'src/cave-forage.mjs', 'src/drop-route.mjs', 'src/incident.mjs', 'src/native-map.mjs', 'src/navigation.mjs', 'src/navigation-store.mjs', 'src/obs.mjs', 'src/orders.mjs', 'src/play.mjs', 'src/recipe-batch.mjs', 'src/runtime-build.mjs',
-  'src/server.mjs', 'src/station-policy.mjs', 'src/station-route.mjs', 'src/survival.mjs', 'src/tasks.mjs', 'src/tools.mjs',
+  'src/server.mjs', 'src/snapshots.mjs', 'src/station-policy.mjs', 'src/station-route.mjs', 'src/survival.mjs', 'src/tasks.mjs', 'src/tools.mjs',
 ]);
 
 // A startup snapshot, not a live disk fingerprint: edits require a restart.

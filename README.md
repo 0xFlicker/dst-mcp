@@ -361,6 +361,8 @@ During an active recording, call `dst_capture_incident` with a short `note` desc
 
 Set `native_map: true` while Wilson is stationary, lit, and clear of threats or active work. The client briefly shows DST's map in the HUD and returns its projection for an aligned OBS frame. The overlay shades sampled land and blocked cells, hatches mixed cells, and draws only witnessed walking edges. The manifest includes the native map's separate recording offset. If the map view is interrupted, the ordinary incident still saves with the reason.
 
+During active recordings, the bridge automatically saves a gameplay frame when it first sees Wilson in-game and about once a minute afterward. It captures the native overlay at the next safe pause, with its own timestamp. Use `dst_snapshot_latest` or open `.local/snapshots/latest.json` to find the latest frame and map. The map can be older than the frame and the latest check-in stays available after recording stops. Set `dst_viewer_map` to false to suppress automatic map views while keeping periodic gameplay frames. Explicit incident captures stay in their separate directory.
+
 If the recorder is closed, start the configured portable copy from the repository root:
 
 ```powershell
