@@ -1,10 +1,10 @@
 // Stock ceilings apply to short collection detours. A shopping goal can still
 // request a larger amount and intentionally send Wilson out to find it.
-export const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'nitre', 'goldnugget', 'carrot', 'berries', 'berries_juicy', 'seeds', 'pigskin', 'meat',
-  'butterflywings', 'butter', 'boards', 'cutstone', 'transistor', 'livinglog', 'green_cap', 'blue_cap', 'cutlichen', 'cave_banana', 'lightbulb', 'charcoal', 'monstermeat', 'cactus_meat', 'cactus_meat_cooked'];
+export const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'nitre', 'goldnugget', 'carrot', 'pumpkin', 'berries', 'berries_juicy', 'seeds', 'petals', 'pigskin', 'meat',
+  'butterflywings', 'butter', 'boards', 'cutstone', 'transistor', 'livinglog', 'green_cap', 'blue_cap', 'cutlichen', 'cave_banana', 'lightbulb', 'charcoal', 'monstermeat', 'nightmarefuel', 'cactus_meat', 'cactus_meat_cooked', 'panflute'];
 
 export const defaultStandingOrders = Object.freeze({ twigs: 24, cutgrass: 33, flint: 20, log: 20, rocks: 20,
-  meat: 'unlimited', pigskin: 'unlimited', goldnugget: 'unlimited' });
+  meat: 'unlimited', pigskin: 'unlimited', goldnugget: 'unlimited', nightmarefuel: 'unlimited', panflute: 1 });
 export const defaultSources = Object.freeze({ pighead: true, pighouse: false, green_mushroom: 'pick', blue_mushroom: 'pick' });
 export const mushroomPickPhase = Object.freeze({ green_mushroom: 'dusk', blue_mushroom: 'night' });
 export const mushroomProducts = Object.freeze({ green_mushroom: 'green_cap', blue_mushroom: 'blue_cap' });

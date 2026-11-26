@@ -142,6 +142,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_craft` | Build by native recipe ID, including Wilson's unlocked transmutations. A receipt requires observed output or placement. |
 | `dst_precraft` | Pay for a native placeable recipe and confirm the builder holds it for later placement |
 | `dst_equip` / `dst_unequip` / `dst_eat` | Equip, stow, or eat observed items and verify the resulting change |
+| `dst_play_pan_flute` | Play a carried Pan Flute near an awake ordinary Splumonkey or bishop. Check the verified charge and newly sleeping targets. |
 | `dst_beard_transfer` | Use Wilson's open beard storage to hide a carried stack or withdraw it by item ID. Inspect hidden stacks under `inventory.beard`. |
 | `dst_attack` | Fight a visible supported mob using native attacks and local kiting |
 | `dst_toss_torch` | Use Wilson's active Torch Toss skill to establish observed stationary light |
@@ -149,6 +150,8 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_drop_light` | Set down an owned torch or lantern by item ID. The lantern receipt confirms light at the drop site. |
 | `dst_refuel_lantern` | Use a carried light bulb on a carried lantern. Verify that the bulb stack decreases and the same lantern gains fuel. |
 | `dst_cook_meatballs` | Load a visible crock pot with one raw monster meat and three suitable fillers, then cook and harvest. Use `dst_eat` on the resulting inventory item. |
+| `dst_cook_green_cap` | Cook one carried green cap at a nearby lit fire. Verify that the raw count drops and the cooked count rises before using `dst_eat`. |
+| `dst_cook_blue_cap` | Cook one carried blue cap at a nearby lit fire. Verify the cooked cap before choosing it for sanity recovery. |
 | `dst_recipes` | Search the survivor's native crafting library by ID or product. Read costs, technology, prototype requirements and current availability. |
 | `dst_plan` | Preview a survival goal and its next action or blocker |
 | `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, scouting, cave foraging, retreat, or health recovery |

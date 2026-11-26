@@ -23,6 +23,58 @@ function harness() {
 }
 const start = b => b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1 }, 60);
 
+test('a native defense armor swap retains the exact backpack for recovery', () => {
+  const { b, exchange } = harness();
+  const frame = observed();
+  frame.inventory.equipped.body = { prefab: 'backpack', item_id: '51' };
+  frame.targets[0] = { ...frame.targets[0], x: 2, z: 0, approach: { reachable: true } };
+  exchange(frame);
+  const task = start(b);
+  const work = exchange(frame).command;
+  assert.equal(work.verb, 'harvest');
+
+  frame.inventory.equipped.body = { prefab: 'armorwood', item_id: '61' };
+  frame.local_control = { owner_id: task.id, encounter: { active: true, prefab: 'spider' } };
+  frame.targets.push(
+    { prefab: 'backpack', product: 'backpack', action: 'PICKUP', target_id: '51', x: 1, z: 0, approach: { reachable: true } },
+    { prefab: 'backpack', product: 'backpack', action: 'PICKUP', target_id: '52', x: 0, z: 0, approach: { reachable: true } },
+  );
+  assert.equal(exchange(frame, [{ id: work.id, status: 'cancelled' }]).command, null);
+
+  frame.local_control.encounter = null;
+  const recovery = exchange(frame).command;
+  assert.deepEqual([recovery.verb, recovery.args], ['harvest', { target_id: '51' }]);
+});
+
+test('autonomous play interrupts the old walk after defense to recover its backpack', () => {
+  const { b, exchange } = harness();
+  const frame = observed({ targets: [], exploration_points: [{ x: 12, z: 0, passable: true, web: false }] });
+  frame.player.prefab = 'wilson';
+  frame.inventory.equipped.body = { prefab: 'backpack', item_id: '51' };
+  exchange(frame);
+  const play = b.play.start({ shopping_list: [{ type: 'gather', product: 'cutgrass', count: 1 }] });
+  exchange(frame);
+  const walk = exchange(frame).command;
+  assert.equal(walk.verb, 'move_to');
+
+  frame.inventory.equipped.body = { prefab: 'armorwood', item_id: '61' };
+  frame.targets = [{ prefab: 'backpack', product: 'backpack', action: 'PICKUP', target_id: '51', x: 1, z: 0,
+    approach: { reachable: true } }];
+  frame.local_control = { owner_id: play.id, encounter: { active: true, prefab: 'spider' }, suspended_command_id: walk.id };
+  assert.equal(exchange(frame).command?.id, walk.id);
+
+  frame.local_control.encounter = null;
+  delete frame.local_control.suspended_command_id;
+  assert.equal(exchange(frame).command, null);
+  const stop = exchange(frame).command;
+  assert.deepEqual([stop.verb, stop.args], ['stop', { action_id: walk.id }]);
+  const recovery = exchange(frame, [
+    { id: walk.id, status: 'cancelled' },
+    { id: stop.id, status: 'succeeded', result: { owner_retained: true } },
+  ]).command;
+  assert.deepEqual([recovery.verb, recovery.args], ['harvest', { target_id: '51' }]);
+});
+
 test('an active night mining task collects replacement ingredients without crafting a second torch', () => {
   const { b, exchange } = harness();
   const state = observed();
@@ -549,6 +601,18 @@ test('emergency escape preserves immediate lighting and fails explicitly without
   isolated.exchange(observed({ threats: [{ prefab: 'tallbird', x: 3, z: 0, distance: 3 }], exploration_points: [] }));
   assert.equal(isolated.b.tasks.status(blocked.id).status, 'failed');
   assert.match(isolated.b.tasks.status(blocked.id).reason, /no currently observed clear escape/);
+
+  const boxed = harness();
+  const cave = observed({ world: { day: 3, phase: 'night', shard: 'caves' },
+    threats: [{ prefab: 'tentacle', x: 4, z: 0, distance: 4 },
+      { prefab: 'crawlinghorror', x: 2, z: 0, distance: 2, targeting_player: true }],
+    exploration_points: [] });
+  boxed.exchange(cave);
+  const scout = boxed.b.tasks.start({ type: 'scout', prefab: 'lichen' });
+  const retained = boxed.exchange(cave);
+  assert.equal(boxed.b.tasks.status(scout.id).status, 'running');
+  assert.equal(retained.control.owner_id, scout.id);
+  assert.equal(retained.control.intent, 'run');
 });
 
 test('delegated butterfly attacks are interrupted for night light before the recovery task continues', () => {
@@ -870,8 +934,19 @@ test('a merm winding up directly ahead triggers a flank during a native walk and
   exchange(state);
   assert.equal(b.action(first.id).status, 'cancelled');
   assert.equal(b.tasks.status(task.id).emergency_retreat, false);
-  const stop = exchange(state).command;
-  const side = exchange(state, [{id:stop.id, status:'succeeded'}]).command;
+  const stopping = exchange(state);
+  assert.equal(stopping.control.owner_id, task.id);
+  assert.equal(stopping.control.intent, 'run');
+  assert.deepEqual(stopping.command.args, {action_id: first.id});
+  const stop = stopping.command;
+  const exits = state.exploration_points;
+  state.exploration_points = [];
+  const boxedIn = exchange(state, [{id:stop.id, status:'succeeded'}]);
+  assert.equal(boxedIn.command, null);
+  assert.equal(boxedIn.control.owner_id, task.id);
+  assert.equal(b.tasks.status(task.id).plan.status, 'waiting');
+  state.exploration_points = exits;
+  const side = exchange(state).command;
   assert.deepEqual(side.args, {x:8,z:9});
   Object.assign(state.player, side.args);
   state.threats[0].attacking = false;
@@ -880,7 +955,7 @@ test('a merm winding up directly ahead triggers a flank during a native walk and
   assert.equal(b.tasks.active.memory.travel.cursor, 0);
 });
 
-test('the cave scout halts a running walk on first sight of a pod or a web', () => {
+test('the cave scout halts its walk on first sight and keeps native defense until explicit stop', () => {
   for (const prefab of ['monkeybarrel', 'dropperweb']) {
     const { b, exchange } = harness();
     const state = observed({ world: { id: 'under', shard: 'caves', day: 4, phase: 'day' }, targets: [], structures: [],
@@ -891,11 +966,64 @@ test('the cave scout halts a running walk on first sight of a pod or a web', () 
     const walk = exchange(state).command;
     assert.equal(walk.verb, 'move_to');
     state.structures = [{ prefab, target_id: 'visible', x: 7, z: 0 }];
-    exchange(state);
+    state.local_control = { owner_id: job.id, armed: true };
+    const sighted = exchange(state);
     assert.equal(b.action(walk.id).status, 'cancelled');
     assert.equal(b.tasks.status(job.id).status, 'succeeded');
     assert.equal(b.tasks.status(job.id).plan.target.target_id, 'visible');
+    assert.equal(sighted.control.owner_id, job.id);
+    assert.equal(sighted.control.keep_defense, true);
+    const stopWalk = exchange(state);
+    assert.deepEqual(stopWalk.command.args, { action_id: walk.id });
+    assert.equal(stopWalk.control.keep_defense, true);
+    const guarded = exchange(state, [{ id: stopWalk.command.id, status: 'succeeded' }]);
+    assert.equal(guarded.command, null);
+    assert.equal(guarded.control.owner_id, job.id);
+    assert.equal(guarded.control.keep_defense, true);
+    state.local_control.encounter = { active: true };
+    assert.equal(exchange(state).control.intent, 'run');
+    b.command('stop', {});
+    const released = exchange(state);
+    assert.deepEqual(released.command.args, {});
+    assert.equal(released.control.intent, 'release');
+    assert.equal(released.control.keep_defense, false);
   }
+});
+
+test('a completed cave travel keeps defense until the client adopts the next task', () => {
+  const { b, exchange } = harness();
+  const state = observed({ world: { id: 'under', shard: 'caves', day: 4, phase: 'day' }, targets: [], structures: [],
+    threats: [], exploration_points: [{ x: 12, z: 0, passable: true, terrain_type: 'MUD' }] });
+  state.inventory.equipped.hands = state.inventory.items[0];
+  exchange(state);
+  const first = b.tasks.start({ type: 'travel', waypoints: [{ x: 0, z: 0 }] });
+  assert.equal(exchange(state).control.owner_id, first.id);
+  assert.equal(b.tasks.status(first.id).status, 'succeeded');
+  state.local_control = { owner_id: first.id, armed: true };
+  assert.equal(exchange(state).control.keep_defense, true);
+  const next = b.tasks.start({ type: 'travel', waypoints: [{ x: 12, z: 0 }] });
+  const handoff = exchange(state);
+  assert.equal(handoff.control.owner_id, next.id);
+  assert.equal(handoff.command, null);
+  state.local_control.owner_id = next.id;
+  assert.equal(exchange(state).command.verb, 'move_to');
+});
+
+test('a failed cave waypoint leaves defense armed for the next route', () => {
+  const { b, exchange } = harness();
+  const state = observed({ world: { id: 'under', shard: 'caves', day: 4, phase: 'day' }, targets: [],
+    exploration_points: [{ x: 12, z: 0, passable: true, terrain_type: 'MUD' }] });
+  state.inventory.equipped.hands = state.inventory.items[0];
+  exchange(state);
+  const task = b.tasks.start({ type: 'travel', waypoints: [{ x: 12, z: 0 }] });
+  const walk = exchange(state).command;
+  assert.equal(walk.verb, 'move_to');
+  state.local_control = { owner_id: task.id, armed: true };
+  const blocked = exchange(state, [{ id: walk.id, status: 'failed', error: 'Movement stalled.' }]);
+  assert.equal(b.tasks.status(task.id).failure_kind, 'blocked');
+  assert.equal(blocked.command, null);
+  assert.equal(blocked.control.owner_id, task.id);
+  assert.equal(blocked.control.keep_defense, true);
 });
 
 test('a blocked cave scout resumes after a pursuing shadow moves without a manual task restart', () => {

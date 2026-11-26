@@ -4,6 +4,8 @@ import { worldNavigationKey } from './navigation.mjs';
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
 const list = value => Array.isArray(value) ? value : [];
+const bulbYields = { flower_cave_triple: 3, flower_cave_double: 2 };
+export const bulbYield = target => bulbYields[target.prefab] ?? target.count ?? 1;
 
 export const caveScouts = {
   lichen: { sighting: 'Wilson sees a rooted cave lichen plant.', search: 'Look for cave lichen along witnessed mud and the boundary between light flowers and stalagmites.' },
@@ -100,8 +102,10 @@ export function forageNearStairs(observation, goal, memory, targets, unsafe, com
   const atStairs = distance(origin, stairs) <= 9 && list(observation.structures).some(s => s.prefab === 'cave_exit'
     && s.travel_available === true && s.map_visible === true && point(s) && distance(s, stairs) < 0.5);
   if (!full && !returnReason && !memory.returning_to_stairs) {
-    const source = targets.find(t => ['PICK', 'PICKUP'].includes(t.action) && t.product === goal.product && point(t)
+    const sources = targets.filter(t => ['PICK', 'PICKUP'].includes(t.action) && t.product === goal.product && point(t)
       && t.approach?.reachable === true && distance(t, stairs) <= radius);
+    if (goal.product === 'lightbulb') sources.sort((a, b) => bulbYield(b) - bulbYield(a));
+    const [source] = sources;
     if (source) return command('harvest', { target_id: String(source.target_id) }, `Forage ${goal.product} near the marked stairs.`);
     // Native rays certify each short outbound segment. Revisit only on the return leg.
     const candidate = list(observation.exploration_points).filter(p => point(p) && p.passable !== false

@@ -17,6 +17,7 @@ const terrain = value => ({
   ...(typeof value?.passable === 'boolean' ? { passable: value.passable } : {}),
 });
 const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG', 'HAMMER', 'ATTACK', 'OBSERVE']);
+export const meatPrey = new Set(['tallbird', 'beefalo', 'catcoon']);
 const guardSiteRadius = 30;
 const mobileClearance = { frog: 10, hostile_pig: 14, clockwork: 22 };
 const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40, clockwork: 1 / 8 };
@@ -28,7 +29,7 @@ const landmarkWork = {
   livingtree: ['CHOP', 'DIG'], livingtree_halloween: ['CHOP', 'DIG'],
 };
 const cavePortal = { surface: 'cave_entrance_open', caves: 'cave_exit' };
-const caveLandmarks = new Set(['cave_exit', 'lichen', 'daywalker_pillar', 'monkeybarrel', 'dropperweb', 'ancient_altar', 'ancient_altar_broken']);
+const caveLandmarks = new Set(['cave_exit', 'lichen', 'daywalker_pillar', 'monkeybarrel', 'dropperweb', 'ancient_altar', 'ancient_altar_broken', 'nightmarelight', 'nightmarefissure']);
 const durableStructure = prefab => stationPrefabs.has(prefab) || Object.hasOwn(landmarkWork, prefab) || baseLandmarks.has(prefab) || caveLandmarks.has(prefab);
 const sameLandmark = (a, b) => durableStructure(a.prefab) && a.prefab === b.prefab && distance(a, b) < 0.5;
 const landmarkPriority = target => stationPrefabs.has(target.prefab) ? 4
@@ -251,10 +252,10 @@ export function observeNavigation(memory, observation) {
   const rememberedResources = memory.resources.map(target => target.prefab === 'pigguard'
     ? { ...target, action: 'OBSERVE', guard_site: point(valid(target.guard_site) ? target.guard_site : target) } : target);
   const charcoalSites = rememberedResources.filter(r => r.charcoal_lookout != null && ids.has(r.charcoal_lookout));
-  const current = [...list(observation.targets), ...list(observation.threats).filter(target => ['tallbird', 'beefalo', 'pigguard'].includes(target.prefab)),
+  const current = [...list(observation.targets), ...list(observation.threats).filter(target => meatPrey.has(target.prefab) || target.prefab === 'pigguard'),
     ...list(observation.mobs).filter(target => target.prefab === 'pigguard' && target.dead !== true)]
     .filter(target => valid(target) && target.target_id != null
-      && (resourceActions.has(target.action) || target.burning === true || ['tallbird', 'beefalo', 'pigguard'].includes(target.prefab)))
+      && (resourceActions.has(target.action) || target.burning === true || meatPrey.has(target.prefab) || target.prefab === 'pigguard'))
     .filter((target, index, all) => all.findIndex(other => String(other.target_id) === String(target.target_id)) === index);
   const currentIds = new Set(current.map(target => String(target.target_id)));
   // Suppress a hint when a fresh look from its observer position does not find
@@ -280,7 +281,7 @@ export function observeNavigation(memory, observation) {
       charcoalLookout = charcoalSites.find(r => r.prefab === target.prefab && distance(r, target) < 1)?.charcoal_lookout;
     }
     next.resources.push({ ...point(target), target_id: String(target.target_id), prefab: target.prefab,
-      products: [...new Set([target.product, ...list(target.products), ...(['tallbird', 'beefalo'].includes(target.prefab) ? ['meat'] : [])].filter(Boolean))],
+      products: [...new Set([target.product, ...list(target.products), ...(meatPrey.has(target.prefab) ? ['meat'] : [])].filter(Boolean))],
       action: target.prefab === 'pigguard' || target.burning === true ? 'OBSERVE' : target.action ?? 'ATTACK', required_tool: target.required_tool, anchor: usableLookout?.anchor ?? anchor.id,
       ...(charcoalLookout != null ? { charcoal_lookout: charcoalLookout } : {}),
       ...(target.prefab === 'pigguard' ? { guard_site: point(guard?.guard_site ?? target) } : {}),

@@ -89,7 +89,7 @@ local function exchange(command, fields)
     if command and command.verb ~= "stop" and command.verb ~= "join" and command.verb ~= "select_character" then
         command.owner_id = command.owner_id or "owner:" .. command.id
         bridge_control = {bridge_id = bridge_control.bridge_id, owner_id = command.owner_id, intent = "run"}
-    elseif command and command.verb == "stop" then
+    elseif command and command.verb == "stop" and not (command.args and command.args.action_id) then
         bridge_control = {bridge_id = bridge_control.bridge_id, owner_id = nil, intent = "release"}
     end
     if not command then

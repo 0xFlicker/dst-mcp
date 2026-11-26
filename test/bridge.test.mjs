@@ -39,6 +39,28 @@ function leaveSurface(b) {
   return job;
 }
 
+test('a finished standalone cave walk keeps defense through the next decision', () => {
+  for (const [verb, args] of [
+    ['move_to', { x: -205, z: 0 }],
+    ['follow_cave_edge', { x: -205, z: 0, void_x: -200, void_z: -2 }],
+  ]) {
+    const bridge = new GameBridge();
+    bridge.exchange(portalPacket('caves', 1, 'caves'));
+    const walk = bridge.command(verb, args);
+    assert.equal(bridge.exchange(portalPacket('caves', 2, 'caves')).command.id, walk.id);
+    const done = bridge.exchange(portalPacket('caves', 3, 'caves',
+      { local_control: { owner_id: walk.id, armed: true } },
+      [{ id: walk.id, status: 'succeeded', result: { x: -205, z: 0 } }]));
+    assert.equal(bridge.action(walk.id).status, 'succeeded');
+    assert.equal(done.control.owner_id, walk.id);
+    assert.equal(done.control.keep_defense, true);
+    bridge.command('stop', {});
+    const released = bridge.exchange(portalPacket('caves', 4, 'caves'));
+    assert.equal(released.command.verb, 'stop');
+    assert.equal(released.control.keep_defense, false);
+  }
+});
+
 test('wormhole travel records a same-shard pair only after the living player reaches a different visible mouth', () => {
   const entry = { prefab: 'wormhole', target_id: '11', travel_available: true, x: 82, z: 0 };
   const exit = { ...entry, target_id: '12', x: 240 };
@@ -404,6 +426,21 @@ test('stop cancels a disconnected direct action locally and is delivered on reco
   assert.equal(b.exchange(packet('a', 2)).command.id, stop.id);
 });
 
+test('a session-bound stop only interrupts the currently connected session', () => {
+  let time = 1000;
+  const b = new GameBridge({ clock: () => time });
+  b.exchange(packet('old', 1));
+  b.exchange(packet('current', 1));
+  const move = b.command('move_to', { x: 1, z: 2 });
+  assert.throws(() => b.command('stop', { expected_session: 'old' }), /session changed/);
+  assert.equal(b.action(move.id).status, 'queued');
+  time += 6000;
+  assert.throws(() => b.command('stop', { expected_session: 'current' }), /disconnected/);
+  b.exchange(packet('current', 2));
+  const stop = b.command('stop', { expected_session: 'current' });
+  assert.equal(b.exchange(packet('current', 3)).command.id, stop.id);
+});
+
 test('attack deadline requests local disengagement and ends only after observed clearance', () => {
   let time = 1000;
   const b = new GameBridge({ clock: () => time });
@@ -479,6 +516,7 @@ test('fresh native lifecycle loss disarms direct actions', () => {
   const b = new GameBridge();
   b.exchange(packet('a', 1));
   const action = b.command('attack', { target_id: 'bird' });
+  assert.equal(b.control().keep_defense, true);
   b.exchange(packet('a', 2, 'disconnected'));
   assert.equal(b.action(action.id).status, 'failed');
   assert.equal(b.control().intent, 'release');

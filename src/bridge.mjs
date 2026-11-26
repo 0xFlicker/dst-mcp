@@ -4,7 +4,7 @@ import { PlaySessions } from './play.mjs';
 import { observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
-const gameplay = new Set(['move_to', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'refuel_lantern']);
+const gameplay = new Set(['move_to', 'follow_cave_edge', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'cook_green_cap', 'cook_blue_cap', 'refuel_lantern', 'feed_beefalo', 'play_pan_flute']);
 const walkingActions = new Set(['move_to', 'harvest', 'work', 'open_tumbleweed', 'wormhole_travel']);
 const cavePorts = { surface: 10999, caves: 11000 }; // Owned Master and Caves server templates.
 const otherShard = shard => shard === 'surface' ? 'caves' : 'surface';
@@ -29,6 +29,7 @@ export class GameBridge {
     this.actions = new Map();
     this.recipeQueries = new Map();
     this.active = null;
+    this.guardOwner = null;
     this.pendingStop = null;
     this.disengage = null;
     this.viewerMapEnabled = true;
@@ -38,8 +39,11 @@ export class GameBridge {
   }
 
   ownerId() {
-    if (this.pendingStop || this.active?.verb === 'stop' || this.active?.status === 'traveling') return null;
-    return (this.play.active?.phase === 'playing' ? this.play.active.id : null) ?? this.tasks.active?.playId ?? this.tasks.active?.id ?? this.active?.owner_id ?? null;
+    const releasing = (this.pendingStop && !this.pendingStop.actionId)
+      || (this.active?.verb === 'stop' && !this.active.args.action_id);
+    if (releasing || this.active?.status === 'traveling') return null;
+    return (this.play.active?.phase === 'playing' ? this.play.active.id : null) ?? this.tasks.active?.playId ?? this.tasks.active?.id
+      ?? this.active?.owner_id ?? this.guardOwner;
   }
 
   async readRecipes(filters, watchDependencies = false) {
@@ -85,6 +89,7 @@ export class GameBridge {
   control() {
     const owner = this.ownerId();
     return { bridge_id: this.id, owner_id: owner,
+      keep_defense: Boolean(this.tasks.active || this.play.active || gameplay.has(this.active?.verb) || this.guardOwner),
       intent: this.disengage?.owner_id === owner && owner ? 'disengage' : owner ? 'run' : 'release' };
   }
 
@@ -150,6 +155,13 @@ export class GameBridge {
   }
 
   finish(job, status, result, error) {
+    if (this.active === job && status === 'succeeded' && job.session === this.session
+      && !this.tasks.active && !this.play.active && this.lifecycle === 'in_game'
+      && this.observation.world?.shard === 'caves' && !this.observation.observation_failed
+      && this.observation.player?.health?.current > 0
+      && (job.verb === 'move_to' || job.verb === 'follow_cave_edge')) {
+      this.guardOwner = job.owner_id;
+    }
     job.status = status;
     job.result = result;
     job.error = error;
@@ -173,23 +185,29 @@ export class GameBridge {
     return this.publicAction(job);
   }
 
-  queueStop(owner = this.ownerId()) {
-    this.pendingStop = { session: this.session, owner_id: owner ?? this.observation.local_control?.owner_id ?? null };
+  queueStop(owner = this.ownerId(), actionId) {
+    if (!actionId) this.guardOwner = null;
+    this.pendingStop = { session: this.session, owner_id: owner ?? this.observation.local_control?.owner_id ?? null, actionId };
   }
 
   cancelNative(reason) {
+    const owner = this.ownerId();
+    const actionId = this.active && this.tasks.active?.child === this.active.id ? this.active.id : undefined;
+    const defensivelySuspended = actionId && this.observation.local_control?.suspended_command_id === actionId;
     if (this.localEncounter() && this.ownerId() && this.lifecycle === 'in_game'
-      && !this.observation.observation_failed && this.observation.player?.health?.current !== 0) {
+      && !defensivelySuspended && !this.observation.observation_failed && this.observation.player?.health?.current !== 0) {
       this.requestDisengage(reason);
       return;
     }
-    const owner = this.ownerId();
     if (this.active) this.finish(this.active, 'cancelled', undefined, reason);
-    this.queueStop(owner);
+    this.queueStop(owner, actionId);
   }
 
   command(verb, args, { taskId, playId } = {}) {
     const state = this.snapshot();
+    if (verb === 'stop' && args.expected_session && (args.expected_session !== this.session || !state.connected)) {
+      throw new Error('The client session changed or disconnected before the stop request.');
+    }
     if (!state.connected && (verb !== 'stop' || !this.session)) throw new Error('DST client bridge is disconnected. Open DST with the local mod enabled.');
     if (verb === 'join' && state.lifecycle !== 'frontend') throw new Error('Join requires the authenticated main menu.');
     if (verb === 'select_character' && state.lifecycle !== 'character_select') throw new Error('Character selection is not open.');
@@ -224,6 +242,7 @@ export class GameBridge {
       expectedArrival = known?.[otherShard(world.shard)];
     }
     if (verb === 'stop') {
+      this.guardOwner = null;
       this.play.cancel();
       this.tasks.cancel();
       this.pendingStop = null;
@@ -251,7 +270,8 @@ export class GameBridge {
     const local = this.observation.local_control;
     const owner = this.ownerId();
     const revoked = local?.revoked_owner_id;
-    if (revoked && [owner, this.active?.owner_id, this.pendingStop?.owner_id].includes(revoked)) {
+    if (revoked && [owner, this.active?.owner_id, this.pendingStop?.owner_id, this.guardOwner].includes(revoked)) {
+      this.guardOwner = null;
       const failed = local.revoked_status === 'failed';
       const status = failed ? 'failed' : 'cancelled';
       const reason = local.revoked_reason ?? 'Native manual takeover revoked automatic control.';
@@ -268,6 +288,7 @@ export class GameBridge {
       this.disengage = null;
       return;
     }
+    if (this.guardOwner && owner !== this.guardOwner && local?.owner_id === owner) this.guardOwner = null;
     // Work deadlines measure work time, not time spent in locally owned defense
     // or a map screen. Pause across detached gaps too: native defense may have
     // already ended and resumed the work before this returning packet. Native
@@ -347,6 +368,7 @@ export class GameBridge {
     if (this.retired.has(data.session)) throw new Error('Stale client session');
     let previousSeen = this.lastSeen, previousControl = this.observation.local_control;
     if (this.session !== data.session) {
+      this.guardOwner = null;
       for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
       this.recipeQueries.clear();
       this.play.sessionChanged(data.session, data.lifecycle);
@@ -376,6 +398,9 @@ export class GameBridge {
     this.lifecycle = data.lifecycle;
     const { recipe_page: page, ...observation } = data.observation;
     this.observation = observation;
+    if (this.lifecycle !== 'in_game' || observation.observation_failed || observation.player?.health?.current === 0) {
+      this.guardOwner = null;
+    }
     if (page && this.recipeQueries.has(page.id)) {
       const query = this.recipeQueries.get(page.id);
       this.recipeQueries.delete(page.id);
@@ -425,7 +450,8 @@ export class GameBridge {
     }
     this.expire();
     if (this.pendingStop?.session === this.session && !this.active) {
-      const stop = { id: randomUUID(), verb: 'stop', args: {}, status: 'queued', owner_id: this.pendingStop.owner_id,
+      const { owner_id, actionId } = this.pendingStop;
+      const stop = { id: randomUUID(), verb: 'stop', args: actionId ? { action_id: actionId } : {}, status: 'queued', owner_id,
         created_at: this.clock(), deadline: this.clock() + 45000, session: this.session };
       this.pendingStop = null;
       this.actions.set(stop.id, stop);

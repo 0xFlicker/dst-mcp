@@ -29,21 +29,40 @@ local function fixture()
     local actor=env.DST_MCP_Combat({
         now=function() return f.time end, lifecycle=function() return "in_game" end, paused=function() return false end,
         world_phase=function() return "day" end, nearby=function() return f.nearby end,
-        visible=function(m) return m.shown end, stop=function() f.stops=(f.stops or 0)+1 end, sync=noop, safety=noop, release_attack=function() f.releases=(f.releases or 0)+1 end,
+        falling_hazards=function() return f.hazards or {} end,
+        active_fissures=function() return f.fissures or {} end,
+        extend=function(seconds) f.extended=seconds end,
+        visible=function(m) return m.shown end, stop=function() f.stops=(f.stops or 0)+1 end, sync=noop,
+        safety=function() return f.safety end, release_attack=function() f.releases=(f.releases or 0)+1 end,
         supported=function() return true end, ground=function(_,_,x,z) return not f.blocked or not f.blocked(x,z) end, lights=function() return {} end,
+        room=function(x,z) return f.room and f.room(x,z) or 8 end,
+        escape_webbed=function(x,z) return f.webbed and f.webbed(x,z) or false end,
         clearance=function(mobs,px,pz,x,z)
-            local gap=math.huge
-            for _,m in ipairs(mobs) do gap=math.min(gap,math.sqrt((x-m.x)^2+(z-m.z)^2)) end
-            return true,gap,gap
+            local gap,initial=math.huge,math.huge
+            for _,m in ipairs(mobs) do
+                gap=math.min(gap,math.sqrt((x-m.x)^2+(z-m.z)^2))
+                initial=math.min(initial,math.sqrt((px-m.x)^2+(pz-m.z)^2))
+            end
+            return true,gap,gap,initial
         end,
         move=function(x,z) f.moves[#f.moves+1]={x=x,z=z} end,
+        travel_goal=function() if f.goal then return f.goal.x,f.goal.z end end,
+        recent_walk=function() return f.recent_walk end,
         travelling=function() return f.passing end,
-        weapon=function() return {GUID=42,prefab="axe"},true end,
-        protect=function() f.protected=(f.protected or 0)+1 end, light=noop,
+        rook_passage_allowed=function() return not f.protected_station end,
+        weapon=function() return {GUID=42,prefab=f.weapon or "axe"},true end,
+        protect=function() f.protected=(f.protected or 0)+1 end,
+        light=function() f.light_requested=true end,
         axe_state=function() return f.axe_percent and {id=42,percent=f.axe_percent} end,
         attack=function(m) f.strikes[#f.strikes+1]={id=m.GUID} end,
         attack_held=function(m) f.strikes[#f.strikes+1]={id=m.GUID,held=true} end,
-        complete=function(_,outcome) f.outcome=outcome end,
+        recover_light=function(_,id) f.light_to_recover=id; return id==f.recovered_light end,
+        recover_fuel=function() f.fuel_recovery_started=true; return not f.expect_fuel or f.fuel_recovered end,
+        recover_backpack=function(radius) f.pack_range=radius; return radius==f.pending_pack_range end,
+        escape_refuel=function(e,t,clear)
+            if f.escape_refuel then return f.escape_refuel(e,t,clear) end
+        end,
+        complete=function(_,outcome) f.outcome=outcome end, cancel=noop,
     })
     f.add=function(prefab,x,z)
         local m=unit(100+#f.nearby,prefab,x,z or 0)
@@ -58,6 +77,298 @@ local function fixture()
     f.tick=function(seconds) f.time=f.time+(seconds or 0.1); actor:update() end
     f.player,f.actor=p,actor
     return f
+end
+
+do
+    local f=fixture()
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.hazards={{id=9,x=0,z=0,radius=3,prefab="warningshadow"}}
+    f.blocked=function(x) return x > -4 end
+    f.tick()
+    local step=f.moves[1]
+    assert(step and step.x <= -4 and f.actor:snapshot().avoiding_falling_debris,
+        "An observed falling column interrupts travel and takes a revealed clear path")
+    f.player.x,f.player.z=step.x,step.z
+    f.tick(0.2)
+    assert(#f.moves==1 and not f.extended,"Hold away from the impact until the observed warning clears")
+    f.hazards={}
+    f.tick(0.2)
+    assert(f.extended > 0 and not f.actor:snapshot().avoiding_falling_debris,
+        "Native work can resume after the warning disappears")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local rook=f.add("rook_nightmare",-7,0)
+    f.goal={x=-20,z=0}
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    rook.anim="walk_loop"
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0,"A walking cave rook leaves an open travel leg moving")
+    rook.anim="paw_loop"
+    f.tick(0.2)
+    local step=f.moves[#f.moves]
+    assert(step and math.abs(step.z)>=3.2 and #f.strikes==0,"Sidestep the observed charge lane without attacking the rook")
+    f.player.x,f.player.z=step.x,step.z
+    rook.anim="atk_skid"
+    f.tick(0.2)
+    assert(not f.actor.encounter and f.outcome=="disengaged","Resume the useful walk when the charge clears")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local knight=f.add("knight_nightmare",2.7,0)
+    f.goal={x=10,z=3}
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    knight.anim="walk_loop"
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0,"A pursuing damaged knight leaves the open travel leg moving")
+    f.goal,f.recent_walk=nil,true
+    f.tick()
+    assert(not f.actor.encounter,"Finishing a leg does not turn a passing knight into a fight between travel commands")
+    f.goal,f.recent_walk={x=10,z=3},false
+    knight.anim="atk"
+    f.tick()
+    local step=f.moves[#f.moves]
+    assert(step and #f.strikes==0,"Sidestep the committed melee attack while passing the knight")
+    f.player.x,f.player.z=step.x,step.z
+    knight.anim="walk_loop"
+    f.tick()
+    assert(not f.actor.encounter and f.outcome=="disengaged","Resume the walk after the knight's swing clears")
+end
+
+do
+    local f=fixture()
+    local shadow=f.add("terrorbeak",4)
+    local requests, confirmations=0,0
+    f.escape_refuel=function(e,_,clear)
+        if e.escape_refuel_pending then
+            assert(not clear, "Receipt polling remains available during renewed pursuit")
+            confirmations=confirmations+1
+            e.escape_refuel_pending=nil
+            return {status="confirmed"}
+        end
+        assert(clear, "Wait for a clear gap before requesting fuel")
+        requests=requests+1
+        e.escape_refuel_pending=true
+        return {status="requested"}
+    end
+    f.start(shadow)
+    f.actor.encounter.disengaging=true
+    f.tick()
+    assert(requests==0, "Do not refuel with a pursuer at striking distance")
+    shadow.x=19
+    f.tick()
+    assert(requests==1, "Refuel before the lantern expires once the pursuer falls behind")
+    shadow.x=4
+    f.tick()
+    assert(confirmations==1, "Verify an in-flight refuel after the pursuer catches up")
+end
+
+do
+    local f=fixture()
+    local slurper=f.add("slurper",-3)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.passing=true
+    f.goal={x=0,z=-8}
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0, "Let travel continue during slurper pursuit")
+    slurper.anim,slurper.frame="headslurp",8
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0, "Keep travelling through the first part of the leap")
+    slurper.frame=16
+    f.tick()
+    local side=f.moves[#f.moves]
+    assert(side and -side.z>math.abs(side.x) and #f.strikes==0,
+        "Sidestep the committed leap toward safe travel while keeping the weapon stowed")
+    slurper.anim="headslurpmiss"
+    f.tick()
+    assert(not f.actor.encounter and #f.strikes==0, "Release travel as soon as the leap is over")
+end
+
+do
+    local f=fixture()
+    local slurper=f.add("slurper",-6.5)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.passing=true
+    slurper.anim,slurper.frame="atk",13
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0, "Continue during the early roll windup")
+    slurper.frame=14
+    f.tick()
+    local side=f.moves[#f.moves]
+    local projection
+    for _, event in ipairs(f.actor.trace) do
+        if event.event=="slurper_roll_route" then projection=event end
+    end
+    assert(side and math.abs(side.z)>math.abs(side.x) and projection and projection.predicted_gap>=2.2,
+        "Start the roll dodge before the Slurper moves and clear its projected contact")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local first=f.add("slurper",-3)
+    f.add("slurper",-6)
+    f.add("crawlinghorror",-7)
+    first.anim,first.frame="headslurp",16
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.passing=true
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.slurper and #f.moves==1 and f.moves[1].x>0,
+        "Escape two pursuing Slurpers on a continuous outward leg")
+    assert(f.light_requested and #f.strikes==0, "Take carried light out of the mixed encounter")
+end
+
+do
+    local f=fixture()
+    local worm=f.add("worm",-2)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.passing=true
+    f.goal={x=12,z=0}
+    f.tick()
+    assert(not f.actor.encounter, "Run past a pursuing Depth Worm")
+    worm.anim,worm.frame="atk",5
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0, "Keep a walk that will clear the bite by contact")
+    worm.x,worm.frame=3,11
+    f.tick()
+    local side=f.moves[#f.moves]
+    assert(f.actor.encounter and f.actor.encounter.passage_only and side
+        and math.abs(side.z)>1 and #f.strikes==0, "Sidestep only when the bite threatens the current walk")
+    worm.frame=25
+    f.tick()
+    assert(not f.actor.encounter and f.outcome=="disengaged", "Release the waypoint after the committed bite")
+end
+
+do
+    local f=fixture()
+    f.add("worm",-6)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run",keep_defense=true})
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.worm and f.light_requested and f.moves[1].x>0,
+        "An armed, stationary survivor immediately moves outside a nearby Depth Worm's reach")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local first,second=f.add("worm",-3),f.add("worm",-5)
+    local shadow=f.add("crawlinghorror",-7)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.passing=true
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.worm and f.light_requested and #f.strikes==0,
+        "Keep moving under carried light when pursuing Depth Worms overlap a shadow")
+    assert(f.moves[1] and f.moves[1].x>0, "Create space from the pursuing Depth Worms")
+    first.x,second.x,shadow.x=-24,-32,-4
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.worm, "Confirm clearance before standing to fight")
+    f.tick(0.7)
+    assert(f.actor.encounter and not f.actor.encounter.avoidance and f.actor.encounter.phase=="bait",
+        "Resume the shadow encounter after creating room from the Depth Worms")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.add("terrorbeak",-4)
+    local trailing=f.add("nightmarebeak",-6)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run",keep_defense=true})
+    f.tick()
+    assert(f.actor.encounter.beak_escape and f.light_requested and #f.strikes==0
+        and f.moves[1].x>0, "Run with carried light when two fast shadows pursue together")
+    trailing.x=-20
+    f.tick(1.3)
+    assert(f.actor.encounter.beak_escape, "A nearby trailing beak can still rejoin the pack")
+    trailing.x=-35
+    f.tick()
+    f.tick(1.3)
+    assert(f.actor.encounter and not f.actor.encounter.avoidance and f.actor.encounter.phase=="bait",
+        "Resume the remaining encounter after sustained separation")
+end
+
+do
+    local f=fixture()
+    local slurper=f.add("slurper",2)
+    f.start(slurper)
+    f.tick()
+    assert(f.actor.encounter.job and #f.strikes==1 and f.strikes[1].id==slurper.GUID,
+        "A typed order can swing at a blocking Slurper between its attacks")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local slurper, monkey=f.add("slurper",2),f.add("monkey",10)
+    monkey.target=nil
+    f.start(slurper)
+    f.tick()
+    assert(#f.strikes==0 and f.outcome=="disengaged", "Leave a Slurper alone when a monkey is near the fight")
+end
+
+do
+    local f=fixture()
+    local spider=f.add("spider",3)
+    f.start(spider)
+    f.safety="darkness"
+    f.tick()
+    assert(f.actor.encounter.phase=="disengage" and f.actor.encounter.dodge_x)
+    f.safety=nil
+    f.tick()
+    assert(f.actor.encounter and f.actor.encounter.phase~="disengage",
+        "Keep defending when restored light clears the stale disengagement coordinates")
+end
+
+do
+    local f=fixture()
+    f.weapon="hambat"
+    local shadow=f.add("terrorbeak",3.4)
+    shadow.target,shadow.hostile=nil,false
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(not f.actor.encounter and #f.strikes==0, "Ignore a harmless shadow")
+    shadow.hostile=true
+    f.tick()
+    assert(f.actor.encounter and #f.strikes==1 and f.strikes[1].id==shadow.GUID,
+        "Take the opening with a ham bat before the hostile shadow acquires Wilson")
+    shadow.anim="atk_pre"
+    f.tick()
+    assert(f.actor.encounter.phase=="evade" and #f.moves>0,
+        "Start the dodge on windup when the weapon has no axe receipt")
+end
+
+do
+    local f=fixture()
+    f.weapon="hambat"
+    local shadow=f.add("terrorbeak",3.9)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    f.player.tags.attack=true
+    f.tick(0.04)
+    shadow.anim="atk_pre"
+    f.tick(0.04); f.tick(0.12)
+    assert(#f.moves==0 and #f.strikes==1,"A safe Ham Bat windup survives the first frames of the shadow commitment")
+    f.tick(0.14)
+    assert(#f.moves>0 and f.actor.encounter.phase=="evade","Leave after the native melee release window")
+end
+
+do
+    local f=fixture()
+    f.weapon="hambat"
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run",keep_defense=true})
+    f.tick()
+    f.actor:control({bridge_id="fixture",intent="release"})
+    assert(f.actor.armed and not f.actor.owner_id)
+    local shadow=f.add("terrorbeak",3.4)
+    shadow.target=nil
+    f.tick()
+    assert(f.actor.encounter and #f.strikes==1, "Defend the moment a hostile shadow approaches between commands")
+    f.actor:cancel("Manual stop")
+    f.tick()
+    assert(not f.actor.armed and not f.actor.encounter, "Explicit stop gives defense control back to the player")
 end
 
 do
@@ -87,7 +398,222 @@ do
     table.remove(f.nearby)
     f.passing=false
     f.tick(0.2)
-    assert(f.actor.encounter and f.actor.encounter.avoidance and #f.strikes==0, "Step away from a bee while stationary")
+    assert(f.actor.encounter and not f.actor.encounter.avoidance, "Defend against a pursuing bee already within reach")
+end
+
+do
+    local f=fixture()
+    f.weapon="hambat"
+    local bee=f.add("killerbee",1.4)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(#f.strikes==1 and #f.moves==0)
+    f.player.tags.attack=true
+    f.tick(0.05)
+    assert(#f.moves==0, "The start of the swing is too early to cancel")
+    bee.anim="hit"
+    f.tick(0.2)
+    local retreat=f.moves[1]
+    assert(retreat and retreat.x<0 and #f.strikes==1, "The witnessed hit immediately triggers a native retreat")
+    f.player.tags.attack=false
+    f.player.x,f.player.z=retreat.x,retreat.z
+    bee.x,bee.z,bee.anim=retreat.x+1.4,retreat.z,"walk_loop"
+    f.tick(0.45)
+    assert(#f.strikes==2 and f.strikes[2].id==bee.GUID, "Repeat after the retreat and native cooldown")
+end
+
+for _,group in ipairs({false,true}) do
+    local f=fixture()
+    f.weapon="hambat"
+    local monkey=f.add("monkey",3)
+    monkey.tags.nightmare=true
+    local partner=group and f.add("monkey",7)
+    if partner then partner.tags.nightmare=true end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run",keep_defense=true})
+    f.tick()
+    assert(#f.strikes==0 and f.actor.encounter.phase=="bait", "Bait the first shadow monkey swing")
+    monkey.anim="atk"
+    f.tick()
+    assert(f.actor.encounter.phase=="evade" and #f.moves>0 and #f.strikes==0)
+    local retreat=f.moves[#f.moves]
+    f.player.x,f.player.z=retreat.x,retreat.z
+    f.tick(0.75)
+    monkey.anim,monkey.x,monkey.z="idle",retreat.x+1.4,retreat.z
+    f.tick()
+    assert(#f.strikes==1, "Counter after the dodge")
+    for _=1,2 do
+        f.player.tags.attack,monkey.anim=true,"hit"
+        f.tick(0.12)
+        f.player.tags.attack=false
+        f.tick(0.32)
+    end
+    if group then
+        assert(#f.strikes==2 and f.actor.encounter.phase=="bait", "Cap group pressure at two swings")
+        partner.x,partner.z,partner.anim=f.player.x+3,f.player.z,"atk"
+        f.tick()
+        assert(f.actor.encounter.phase=="evade", "Dodge the partner's next commitment")
+    else
+        assert(#f.strikes==3, "Keep attacking the isolated shadow monkey after it enters hit stun")
+    end
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
+    local first, second=f.add("monkey",3,2),f.add("monkey",3,-2)
+    first.tags.nightmare,second.tags.nightmare=true,true
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.monkey and #f.strikes==0 and f.moves[1].x<0,
+        "Move away from two pursuing cave shadow monkeys without taking a swing")
+    second.shown=false
+    f.tick()
+    assert(not f.actor.encounter.avoidance and f.actor.encounter.target_id==first.GUID and #f.strikes==0,
+        "Return to baiting once just one shadow monkey comes through the separation")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
+    for _, z in ipairs({-2, 2}) do
+        f.add("monkey",3,z).tags.nightmare=true
+    end
+    f.add("nightmarebeak",5,0)
+    f.room=function(_,z) return z > 6 and 8 or 1 end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local move=f.moves[1]
+    assert(move and move.x < 0 and move.z > 6 and #f.strikes==0,
+        "Take the open flank early while fleeing a shadow group beside a chasm")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
+    f.add("monkey",3,2).tags.nightmare=true
+    f.add("monkey",3,-2).tags.nightmare=true
+    f.fissures={{x=-8,z=0}}
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local move=f.moves[1]
+    assert(move and move.x<0 and math.abs(move.z)>5,
+        "Prefer a clear flank over running at an observed active fissure")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
+    f.add("monkey",3,2).tags.nightmare=true
+    f.add("monkey",3,-2).tags.nightmare=true
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local initial=f.moves[#f.moves]
+    assert(initial and initial.x^2+initial.z^2>25)
+    f.webbed=function(x,z) return x^2+z^2>25 end
+    f.tick(0.4)
+    local step=f.moves[#f.moves]
+    assert(step and step~=initial and not f.webbed(step.x,step.z),
+        "Replan a newly webbed escape and take a short clear turn before entering it")
+end
+
+do
+    local f=fixture()
+    local original=f.add("crawlinghorror",3,0)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    f.actor.encounter.deadline=0.1
+    f.tick()
+    assert(f.actor.encounter.disengaging, "The original defense reached its time limit")
+    original.shown=false
+    local replacement=f.add("terrorbeak",4,0)
+    f.tick()
+    assert(f.actor.encounter.target_id==replacement.GUID and not f.actor.encounter.disengaging
+        and f.actor.encounter.deadline>f.time, "An isolated new shadow has its own defense window")
+end
+
+do
+    local f=fixture()
+    local shadow=f.add("crawlinghorror",3,0)
+    f.goal={x=-3,z=5}
+    f.webbed=function(x,z) return math.abs(x)>5 or math.abs(z)>5 end
+    f.start(shadow)
+    f.actor.encounter.deadline=0.1
+    f.tick()
+    local step=f.moves[#f.moves]
+    assert(step and step.x<0 and step.z>0 and not f.webbed(step.x,step.z),
+        "Take the short dry escape toward the owned walk when longer routes cross visible webs")
+end
+
+do
+    local f=fixture()
+    local shadow=f.add("crawlinghorror",2)
+    f.start(shadow)
+    f.expect_fuel=true
+    f.actor.encounter.work_lantern_id=418
+    f.actor.encounter.herd_torch=419
+    shadow.tags.isdead=true
+    f.tick(); f.tick(2.5); f.tick(0.3)
+    assert(f.light_to_recover==418 and not f.outcome and not f.fuel_recovery_started)
+    f.recovered_light=418
+    f.tick()
+    assert(f.light_to_recover==419 and not f.outcome, "Keep control until the exact tossed torch is back in inventory")
+    f.recovered_light=419
+    f.tick()
+    assert(f.fuel_recovery_started and not f.outcome,"Prioritize the fuel before releasing the shadow encounter")
+    f.fuel_recovered=true
+    f.tick(); assert(f.outcome=="killed")
+end
+
+for _,species in ipairs({"bunnyman","bat","spider_dropper","spider_hider","spider_spitter"}) do
+    local f=fixture()
+    local pursuer=f.add(species,3)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local first=f.moves[1]
+    assert(f.actor.encounter.avoidance and first and first.x<=-8 and f.light_requested and #f.strikes==0,
+        "Run outward immediately without trying a weapon or waiting for the next strike")
+    f.player.x=first.x
+    f.tick()
+    assert(f.moves[#f.moves].x<first.x and #f.strikes==0,"Keep running while the pursuer still targets Wilson")
+    pursuer.target=nil
+    f.player.x=-24
+    f.tick(); f.tick(2.2)
+    assert(f.outcome=="disengaged")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local shadow=f.add("terrorbeak",4)
+    f.add("slurper",-2)
+    f.add("slurper",-4)
+    f.start(shadow)
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.slurper, "Separate the pursuing Slurpers before fighting the shadow")
+    f.player.x,shadow.x=24,28
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.slurper, "Confirm the Slurpers are still clear before resuming")
+    f.tick(0.7)
+    assert(not f.actor.encounter.avoidance and not f.actor.encounter.disengaging,
+        "Two outdistanced Slurpers do not keep Wilson running from the remaining shadow")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local bat=f.add("bat",-3)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.goal={x=0,z=-8}
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0, "A pursuing cave bat leaves the active waypoint intact before movement replicates")
+    bat.anim,bat.tags.attack="atk",true
+    f.tick()
+    local sidestep=f.moves[#f.moves]
+    assert(f.actor.encounter.passage_only and not f.actor.encounter.avoidance and sidestep and sidestep.z<0
+        and #f.strikes==0, "Dodge a cave bat's committed attack in the travel direction")
+    bat.anim,bat.tags.attack="idle",nil
+    f.tick()
+    assert(f.outcome=="disengaged" and not f.actor.encounter, "Resume travel after the strike stops")
 end
 
 for _,species in ipairs({"bishop","knight","rook"}) do
@@ -99,6 +625,66 @@ for _,species in ipairs({"bishop","knight","rook"}) do
     assert(#f.moves>0 and f.moves[1].x<0, "Flee the actual pursuer before counterattacking")
     f.player.x=-18; clockwork.target=nil; f.tick(); f.tick(2.2)
     assert(f.outcome=="disengaged" and #f.strikes==0)
+end
+
+do
+    local f=fixture()
+    local frog=f.add("frog",10)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.pending_pack_range=2.5
+    f.tick()
+    assert(f.pack_range==2.5 and #f.moves==0,"A short clear backpack pickup starts before the escape leg")
+    f.pending_pack_range=nil
+    f.tick()
+    assert(#f.moves>0,"Resume the escape when the backpack pickup settles")
+    f.player.x=-6; frog.target=nil; f.tick()
+    f.pending_pack_range=7
+    f.tick(2.2)
+    assert(f.pack_range==7 and not f.outcome,"Give the exact pack a short recovery window at encounter clearance")
+    f.pending_pack_range=nil
+    f.tick()
+    assert(f.outcome=="disengaged")
+end
+
+do
+    local f=fixture()
+    local shadow=f.add("crawlinghorror",-3)
+    f.blocked=function(x,z) return x<0 or x*x+z*z>17 end
+    f.start(shadow)
+    f.actor.encounter.disengaging=true
+    f.tick()
+    local step=f.moves[1]
+    assert(step and step.x>0 and step.x*step.x+step.z*step.z<=17 and #f.strikes==0,
+        "When pillars block long escape legs, take a short outward step")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    local first=f.add("slurper",-3)
+    f.add("slurper",-6)
+    first.anim,first.frame="headslurp",16
+    f.webbed=function(x,z) return x>5 and math.abs(z)<5 end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local step=f.moves[1]
+    assert(step and step.x>0 and not f.webbed(step.x,step.z),
+        "When separating Slurpers, favor a clear outward lane over the web ahead")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.add("crawlinghorror",-3)
+    f.add("bishop_nightmare",-8)
+    f.blocked=function(x,z) return x<0 or x*x+z*z>17 end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local e,step=f.actor.encounter,f.moves[1]
+    assert(e.clockwork_escape and e.avoidance_prefabs.bishop_nightmare and #f.strikes==0,
+        "The cave defender separates an engaged bishop and shadow before attacking")
+    assert(step and step.x>0 and step.x*step.x+step.z*step.z<=17,
+        "Use the short outward turn when the mixed encounter is beside a pillar")
 end
 
 for _,species in ipairs({"crawlinghorror","terrorbeak","crawlingnightmare","nightmarebeak"}) do
@@ -126,6 +712,20 @@ for _,species in ipairs({"crawlinghorror","terrorbeak","crawlingnightmare","nigh
     m.tags.isdead=true; f.tick(); f.tick(2.1)
     assert(f.outcome=="killed")
 end
+do
+    local f=fixture()
+    f.weapon="hambat"
+    local shadow=f.add("crawlinghorror",2)
+    shadow.anim="appear"; shadow.targetable=false
+    f.start(shadow); f.tick()
+    assert(#f.strikes==0,"A materializing model must first become a valid native target")
+    shadow.targetable=true
+    f.tick(0.2)
+    assert(#f.strikes==1 and f.strikes[1].id==shadow.GUID and #f.moves==0,
+        "Take the in-reach native opener during materialization before repositioning: strikes="..
+            #f.strikes.." moves="..#f.moves.." phase="..f.actor.encounter.phase)
+end
+
 for _,species in ipairs({"crawlinghorror","terrorbeak"}) do
     local f=fixture()
     f.axe_percent=100
@@ -212,8 +812,10 @@ do
         "An ambiguous debit still permits a native opener on the next reachable shadow")
     local moves=#f.moves
     f.player.tags.attack=true; alternate.anim="atk_pre"; f.tick(0.03)
+    assert(#f.moves==moves, "An uncredited opener waits when the remaining strike window is safe")
+    f.tick(0.28)
     assert(#f.moves==moves+1 and not f.actor.encounter.pending_shadow_use,
-        "An uncredited opener dodges at the first windup even with a full windup remaining")
+        "The move after the release window does not create a durability receipt")
     f.axe_percent=88; f.tick(0.1)
     assert(not f.actor.encounter.registered_axe_uses and not f.actor:snapshot().encounter.axe_receipts_trusted,
         "Later axe changes cannot create a receipt for an ambiguous opener")

@@ -5,7 +5,7 @@ local math, table, pairs, ipairs = G.math, G.table, G.pairs, G.ipairs
 local pcall, tostring = G.pcall, G.tostring
 
 DST_MCP_Combat = function(api)
-    local self = {owner_id = nil, bridge_id = nil, revoked_owner_id = nil, orphaned = false,
+    local self = {owner_id = nil, armed = false, bridge_id = nil, revoked_owner_id = nil, orphaned = false,
         encounter = nil, trace = {}, trace_seq = 0, paused = false}
     local animations = {"atk_pre", "atk", "warrior_atk", "taunt", "hit", "death", "idle", "idle_loop", "walk_loop", "run_loop"}
     local slow_shadow = {shadow=true, shadow_period=2.5, speed=3, hits=1, dodge=2, strike=16/30, safe_range=3.9, bait_range=3.2, punish=1.3}
@@ -13,13 +13,19 @@ DST_MCP_Combat = function(api)
     local knight = {knight=true, hits=2, dodge=2.2, safe_range=3.7, bait_range=2.8, strike=14/30, period=2, swing_budget=0.45}
     local bishop = {bishop=true, hits=3, dodge=4, punish=1.4, period=4, swing_budget=0.5}
     local rook = {rook=true, dodge=4.5}
+    local bee = {bee=true, hits=1, dodge=4.5, punish=0.8, strike=15/30, safe_range=3.6}
+    local melee_release_delay = 8/30 -- Wilson releases ordinary melee at frame six; allow two frames for replication.
+    local nightmare_monkey = {monkey=true, hits=2, dodge=2.5, punish=1.65, strike=17/30,
+        safe_range=3.8, bait_range=3.1, swing_budget=0.28}
     local cave_animations = {
         shadow={"disappear", "appear"}, bishop={"atk2_pre","atk2_loop","atk2_pst"},
-        rook={"paw_loop","atk_skid","atk_collide"},
+        rook={"paw_loop","atk_skid","atk_collide"}, slurper={"headslurp","headslurpmiss"},
     }
     local profiles = {
         crawlinghorror=slow_shadow, crawlingnightmare=slow_shadow, terrorbeak=fast_shadow, nightmarebeak=fast_shadow,
         knight=knight, knight_nightmare=knight, bishop=bishop, bishop_nightmare=bishop, rook=rook, rook_nightmare=rook,
+        bee=bee, killerbee=bee, slurper={slurper=true,hits=1,dodge=3.4,strike=1,lunge_strike=24/30,bait_range=2.8,punish=0.9},
+        worm={worm=true,dodge=3.6,strike=25/30},
         tallbird = {hits = 2, dodge = 3.2, punish = 1.2, strike = 0.4, period = 2,
             swing_budget = 1.0, bait_range = 4.2, safe_range = 3.8},
         beefalo = {hits = 6, dodge = 4, punish = 3.5, strike = 0.5, period = 4,
@@ -29,17 +35,45 @@ DST_MCP_Combat = function(api)
             period = 4, swing_budget = 0.65, safe_range = 3.8},
     }
     local frankenpig_profile = {hits = 2, dodge = 3.5, punish = 1.3, strike = 12/30, period = 2, swing_budget = 0.4}
-    local avoidance_species = {frog = true, pigguard = true, killerbee = true}
+    local avoidance_species = {frog = true, pigguard = true, bunnyman = true, bat = true}
+    local passage_pursuers = {"worm", "slurper"}
+    local spiders_to_pass = {spider = true, spider_warrior = true, spider_dropper = true,
+        spider_hider = true, spider_spitter = true}
+    local hounds = {hound = true, firehound = true, icehound = true}
     local default_profile = {hits = 1, dodge = 3.5, punish = 0.8}
     local function profile_for(record)
-        return record.frankenpig and frankenpig_profile or profiles[record.prefab] or default_profile
+        return record.frankenpig and frankenpig_profile or record.nightmare_monkey and nightmare_monkey
+            or profiles[record.prefab] or default_profile
+    end
+    local function can_fight(mob)
+        return api.supported(mob.prefab) and (mob.prefab ~= "monkey" or mob:HasTag("nightmare"))
     end
     local function distance(x, z, xx, zz) return math.sqrt((x - xx)^2 + (z - zz)^2) end
+    local function prefer_route(candidate, current)
+        if not current then return true end
+        if candidate.webbed ~= current.webbed then return not candidate.webbed end
+        return (candidate.travel_score or candidate.score) > (current.travel_score or current.score)
+    end
+    local function fissure_penalty(points, px, pz, x, z)
+        local dx, dz = x-px, z-pz
+        local length_sq = math.max(0.01, dx*dx + dz*dz)
+        local score = 0
+        for _, point in ipairs(points) do
+            local fraction = math.max(0, math.min(1, ((point.x-px)*dx+(point.z-pz)*dz)/length_sq))
+            local nearest = distance(px+dx*fraction, pz+dz*fraction, point.x, point.z)
+            local initial = distance(px, pz, point.x, point.z)
+            local ending = distance(x, z, point.x, point.z)
+            score = score + math.max(0, math.min(initial, 8)-nearest)*7
+                + math.max(0, math.min(initial, 12)-ending)*10
+        end
+        return score
+    end
     local function cue(entity, frankenpig)
         local name, anim = nil, entity.AnimState
         local profile = profiles[entity.prefab]
         if anim and profile then
-            local names = profile.shadow and cave_animations.shadow or profile.bishop and cave_animations.bishop or profile.rook and cave_animations.rook
+            local names = profile.shadow and cave_animations.shadow or profile.bishop and cave_animations.bishop
+                or profile.rook and cave_animations.rook or profile.slurper and cave_animations.slurper
             for _, candidate in ipairs(names or {}) do
                 if anim:IsCurrentAnimation(candidate) then return candidate, anim:GetCurrentAnimationFrame() end
             end
@@ -101,10 +135,12 @@ DST_MCP_Combat = function(api)
         if not record then record = {id = id, prefab = mob.prefab}; e.opponents[id] = record end
         record.entity = mob
         record.frankenpig = record.frankenpig or (mob.prefab == "pigman" and mob:HasTag("monster")) or nil
+        record.nightmare_monkey = mob.prefab == "monkey" and mob:HasTag("nightmare")
         record.x, _, record.z = mob.Transform:GetWorldPosition()
         record.last_seen = api.now()
         if mob:HasTag("isdead") and not record.dead then
             record.dead = true
+            if profile_for(record).shadow or record.nightmare_monkey then e.shadow_kill = true end
             event("death_observed", {target_id = tostring(id), prefab = mob.prefab, frankenpig = record.frankenpig})
         end
         return record
@@ -113,16 +149,43 @@ DST_MCP_Combat = function(api)
         local replica = mob.replica and mob.replica.combat
         return replica and replica.GetTarget and replica:GetTarget() == player
     end
-    local function available_shadow(r,player)
-        return r and profile_for(r).shadow and r.visible and not r.dead and not r.attacking
-            and r.animation~="appear" and r.animation~="disappear"
-            and (r.targeting or r.entity:HostileToPlayerTest(player))
-            and player.replica.combat:CanTarget(r.entity)
+    local function slurper_strike_window(animation, frame)
+        -- The roll starts moving at frame 20 and resolves at 30. The jump
+        -- attempts to attach at 24. Reserve movement time before the roll.
+        return frame ~= nil and (animation=="atk" and frame>=14 or animation=="headslurp" and frame>=16)
+    end
+    local function worm_needs_sidestep(mob, player, animation, frame)
+        if animation~="atk" or not frame or frame>=25 or not targeting(mob,player) then return false end
+        local x,_,z=player.Transform:GetWorldPosition()
+        local wx,_,wz=mob.Transform:GetWorldPosition()
+        local gx,gz
+        if not self.encounter and api.travel_goal then gx,gz=api.travel_goal() end
+        if gx then
+            local length=distance(x,z,gx,gz)
+            if length>0.01 then
+                local run=math.min(length,6*math.max(0,(25-frame)/30-0.15))/length
+                x,z=x+(gx-x)*run,z+(gz-z)*run
+            end
+        end
+        return distance(x,z,wx,wz)<3.5
+    end
+    local function worm_pressures_idle_player(mob, player)
+        return not api.travelling() and not (api.travel_goal and api.travel_goal())
+            and player:GetDistanceSqToInst(mob)<=10^2 and targeting(mob,player)
+    end
+    local function available_shadow(r,player,entry)
+        if not r or not profile_for(r).shadow or not r.visible or r.dead or r.attacking or r.animation=="disappear"
+            or not (r.targeting or r.entity:HostileToPlayerTest(player)) or not player.replica.combat:CanTarget(r.entity) then return false end
+        if r.animation=="appear" then
+            local reach=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+r.entity:GetPhysicsRadius(0)-0.35)
+            return entry and player:GetDistanceSqToInst(r.entity)<=reach^2
+        end
+        return true
     end
     local function closest_shadow(e,current,player,px,pz)
         local best,gap,lights
         for _,r in pairs(e.opponents) do
-            if available_shadow(r,player) then
+            if available_shadow(r,player,true) then
                 local d=distance(px,pz,r.x,r.z)
                 local rank=d-(r==current and 0.2 or 0)
                 if not gap or rank<gap then
@@ -135,11 +198,56 @@ DST_MCP_Combat = function(api)
         end
         return best
     end
+    local function cave_bat_travel(mob)
+        return mob.prefab=="bat" and G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
+            and api.travel_goal and api.travel_goal()~=nil
+    end
+    local function cave_rook_travel(mob)
+        return mob.prefab=="rook_nightmare" and G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
+            and api.travel_goal and api.travel_goal()~=nil and api.rook_passage_allowed and api.rook_passage_allowed(mob)
+    end
+    local function cave_knight_travel(mob)
+        if mob.prefab~="knight_nightmare" or not G.TheWorld.HasTag or not G.TheWorld:HasTag("cave") or not api.travel_goal then return false end
+        local gx,gz=api.travel_goal()
+        if not gx then return api.recent_walk and api.recent_walk() end
+        local x,_,z=mob.Transform:GetWorldPosition()
+        return distance(x,z,gx,gz)>=knight.safe_range
+    end
+    local function passage_opponent(e, mob, profile)
+        return profile.slurper or profile.worm or e.passage_only
+            and (e.bat_passage and mob.prefab=="bat" or e.rook_passage and profile.rook or e.knight_passage and profile.knight)
+    end
     local function threat(mob, player)
         if mob == player or not api.visible(mob) or mob:HasTag("isdead") then return false end
-        if (mob.prefab=="killerbee" or mob.prefab=="merm" or mob.prefab=="spider" and not self.encounter) and api.travelling() then return false end
+        if mob.prefab=="slurper" then
+            return player:GetDistanceSqToInst(mob)<8^2 and targeting(mob,player) and slurper_strike_window(cue(mob))
+        end
+        if mob.prefab=="worm" then
+            return not self.encounter and worm_pressures_idle_player(mob,player)
+                or worm_needs_sidestep(mob,player,cue(mob))
+        end
+        if mob.prefab=="bat" and (self.encounter and self.encounter.passage_only and self.encounter.bat_passage
+            or not self.encounter and cave_bat_travel(mob)) then
+            return player:GetDistanceSqToInst(mob)<6^2 and targeting(mob,player)
+                and (mob:HasTag("attack") or cue(mob)=="atk")
+        end
+        if not self.encounter and cave_rook_travel(mob) then
+            local animation = cue(mob)
+            return (animation=="paw_loop" or animation=="atk") and targeting(mob,player)
+                and player:GetDistanceSqToInst(mob)<13^2
+        end
+        if not self.encounter and cave_knight_travel(mob) then
+            local animation,frame=cue(mob)
+            return (animation=="atk_pre" or animation=="atk" and (not frame or frame<=14))
+                and targeting(mob,player) and player:GetDistanceSqToInst(mob)<5^2
+        end
+        if (mob.prefab=="killerbee" or mob.prefab=="merm" or spiders_to_pass[mob.prefab] and not self.encounter) and api.travelling() then return false end
         if targeting(mob, player) then return true end
-        if (mob.prefab=="crawlinghorror" or mob.prefab=="terrorbeak") and not mob:HostileToPlayerTest(player) then return false end
+        local profile = profiles[mob.prefab]
+        if profile and profile.shadow then
+            return player:GetDistanceSqToInst(mob) < 7^2 and mob:HostileToPlayerTest(player)
+                and player.replica.combat:CanTarget(mob)
+        end
         -- Proximity alone does not start an unsolicited fight. An observed
         -- committed hostile strike close to Wilson is enough to defend.
         return mob:HasTag("hostile") and mob:HasTag("attack") and player:GetDistanceSqToInst(mob) < 7^2
@@ -155,12 +263,20 @@ DST_MCP_Combat = function(api)
             origin_x = x, origin_z = z, cycle_swings = 0, opening = not (profiles[target.prefab] or {}).shadow, avoidance_prefabs = {}}
         self.encounter = e
         local initial_profile = profiles[target.prefab] or {}
+        e.bat_passage = not job and cave_bat_travel(target)
+        e.rook_passage = not job and cave_rook_travel(target)
+        e.knight_passage = not job and cave_knight_travel(target)
         e.clockwork_order = job ~= nil and (initial_profile.knight or initial_profile.bishop or initial_profile.rook)
-        e.avoidance = avoidance_species[target.prefab] == true
+        e.spider_escape = not job and spiders_to_pass[target.prefab] == true
+        e.avoidance = e.spider_escape or (avoidance_species[target.prefab] == true and not e.bat_passage)
+            or target.prefab == "killerbee" and not job and player:GetDistanceSqToInst(target) > 7^2
+            or initial_profile.worm and not job and worm_pressures_idle_player(target,player)
         if e.avoidance then e.avoidance_prefabs[target.prefab] = true end
-        e.disengaging = e.avoidance or not api.supported(target.prefab)
+        e.passage_only = not job and (initial_profile.slurper or initial_profile.worm or e.bat_passage or e.rook_passage or e.knight_passage)
+        e.disengaging = e.avoidance or not e.passage_only and not can_fight(target)
         local first=remember(e, target)
         e.frankenpig = first.frankenpig
+        if first.nightmare_monkey then e.opening = false end
         if target.prefab=="tallbird" then
             e.anchor_x,e.anchor_z,e.anchor_source=first.x,first.z,"observed_encounter_start"
         end
@@ -181,6 +297,7 @@ DST_MCP_Combat = function(api)
             self.revoked_status, self.revoked_reason = status or "cancelled", reason
         end
         self.owner_id, self.encounter, self.orphaned, self.paused = nil, nil, false, false
+        self.armed, self.floor_escape, self.floor_sample = false, nil, nil
         self.release_requested = nil
         api.stop()
         api.cancel(reason, status or "cancelled", e)
@@ -191,6 +308,7 @@ DST_MCP_Combat = function(api)
         if not control or not control.bridge_id then return end
         local owner = control.owner_id ~= G.json.null and control.owner_id or nil
         if self.bridge_id and self.bridge_id ~= control.bridge_id then
+            self.armed = false
             if self.encounter then
                 self.orphaned, self.release_requested = true, true
                 event("bridge_changed", {orphaned = true})
@@ -201,12 +319,17 @@ DST_MCP_Combat = function(api)
         if control.intent == "run" and owner and owner ~= self.revoked_owner_id then
             if self.owner_id and self.owner_id ~= owner and self.encounter then return end
             self.owner_id, self.release_requested = owner, nil
+            self.keep_defense = control.keep_defense == true
         elseif control.intent == "disengage" then
             self.release_requested = true
             if self.encounter then self.encounter.disengaging = true else self:cancel("Owner requested disengagement") end
         elseif control.intent == "release" then
-            if self.encounter then self.release_requested = true
-            else self.owner_id, self.paused, self.paused_at = nil, false, nil end
+            if self.encounter then
+                if self.owner_id then self.release_requested = true end
+            else
+                self.owner_id = nil
+                if not self.armed then self.paused, self.paused_at = false, nil end
+            end
         end
         api.sync()
     end
@@ -225,15 +348,16 @@ DST_MCP_Combat = function(api)
                 dodges = e.dodges, dodge_resumes = e.dodge_resumes, opponents = opponents,
                 distance = e.distance, animation = e.animation, frame = e.frame, started_at = e.started_at,
                 health_before = e.health_before, health = e.health,
-                disengaging = e.disengaging == true or e.herd_retreat == true or e.beefalo_light_escape == true, herd = e.herd_stats,
+                disengaging = e.disengaging == true or e.herd_retreat == true or e.beefalo_light_escape == true or e.safety ~= nil,
+                herd = e.herd_stats,
                 last_error = e.last_error, reason = e.avoidance and "avoidance_escape" or nil, avoidance_prefabs = e.avoidance and avoided or nil,
                 anchor_x=e.anchor_x, anchor_z=e.anchor_z, anchor_source=e.anchor_source, trace = self.trace}
             encounter.registered_axe_uses=e.registered_axe_uses or 0
             encounter.axe_receipts_trusted=not e.receipt_uncertain and not e.pending_shadow_use
         end
-        return {owner_id = self.owner_id, revoked_owner_id = self.revoked_owner_id, revoked_status = self.revoked_status,
+        return {owner_id = self.owner_id, armed = self.armed, revoked_owner_id = self.revoked_owner_id, revoked_status = self.revoked_status,
             revoked_reason = self.revoked_reason, orphaned = self.orphaned,
-            paused = self.paused, encounter = encounter,
+            paused = self.paused, encounter = encounter, avoiding_falling_debris = self.floor_escape ~= nil,
             suspended_command_id = e and not e.job and api.active_id() or nil, trace = not e and self.trace or nil}
     end
     local function dispatch(e, fn, ...)
@@ -242,7 +366,7 @@ DST_MCP_Combat = function(api)
             e.last_error, e.retry_at = tostring(reason), api.now() + 0.25
             event("action_retry", {reason = e.last_error, phase = e.phase})
         end
-        return ok
+        return ok, reason
     end
     local function move(e, x, z, force, interrupt_swing)
         local t, player = api.now(), G.ThePlayer
@@ -450,6 +574,14 @@ DST_MCP_Combat = function(api)
         local along=math.max(0,math.min(length,(x-px)*ux+(z-pz)*uz))
         return distance(px+along*ux,pz+along*uz,x,z)>=math.min(room,distance(px,pz,x,z))-0.01
     end
+    local function web_crossing_revealed(e, t)
+        if not e.dodge_x or e.route_uses_web or not api.escape_webbed or t < (e.web_check_at or 0) then return false end
+        e.web_check_at = t + 0.25
+        if not api.escape_webbed(e.dodge_x, e.dodge_z) then return false end
+        api.stop()
+        event("route_replan", {reason = "Newly visible web on the escape leg"})
+        return true
+    end
     local function dodge(e, mobs, target, escape)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
@@ -460,6 +592,12 @@ DST_MCP_Combat = function(api)
         dx,dz = dx/length,dz/length
         local profile = profile_for(target)
         local best, anchored_best, alternate, fallback, lights = nil, nil, nil, nil, api.lights()
+        local fissures = escape and api.active_fissures and api.active_fissures(px, pz) or {}
+        local goal_x, goal_z
+        local passage = passage_opponent(e,target,profile)
+        if api.travel_goal and (passage and e.passage_only or escape and profile.shadow) then
+            goal_x, goal_z = api.travel_goal()
+        end
         -- A tallbird already baited at 3.4 units needs only enough retreat to
         -- clear its strike. A fixed 3.2-unit displacement wastes its punish window.
         e.bait_x,e.bait_z=nil,nil
@@ -471,7 +609,9 @@ DST_MCP_Combat = function(api)
             and math.max(0.6,4-length) or profile.dodge
         local lit_beef=not escape and target.prefab=="beefalo" and #lights>0
         if lit_beef then retreat=math.max(1.5,4.65-length) end
-        for _, radius in ipairs(best and {} or {escape and 8 or retreat, escape and 12 or retreat + 2}) do
+        local radii = escape and {8, 12, 4, 2} or {retreat, retreat + 2}
+        for _, radius in ipairs(best and {} or radii) do
+            if escape and radius < 8 and best and not best.webbed then break end
             for i = 0, 15 do
                 local angle = (i + (e.route_rotation or 0)) * math.pi / 8
                 local x,z = px + (dx*math.cos(angle)-dz*math.sin(angle))*radius,
@@ -479,9 +619,21 @@ DST_MCP_Combat = function(api)
                 -- An unseen pursuer no longer participates in live collider
                 -- checks. Keep escape legs moving away from its last sighting.
                 local outward = not escape or target.visible or (x-px)*dx + (z-pz)*dz >= -0.01
-                if outward and api.ground(px,pz,x,z,lights,escape) then
+                if outward and api.ground(px,pz,x,z,lights,escape or passage) then
                     local safe,gap,ending = api.clearance(mobs,px,pz,x,z)
-                    local lunge_gap,strike_gap,lateral=nil,nil,true
+                    local lunge_gap,strike_gap,roll_gap,lateral=nil,nil,nil,true
+                    if profile.slurper and target.lunge_dx and not escape then
+                        lateral=math.abs((x-px)*target.lunge_dz-(z-pz)*target.lunge_dx)/radius>=0.75
+                        safe=safe and lateral
+                        if target.animation=="atk" and target.frame<30 then
+                            local remaining=(30-target.frame)/30
+                            local travel=math.min(radius,6*math.max(0,remaining-0.15))
+                            local roll=20*(30-math.max(20,target.frame))/30
+                            roll_gap=distance(px+(x-px)*travel/radius,pz+(z-pz)*travel/radius,
+                                tx+target.lunge_dx*roll,tz+target.lunge_dz*roll)
+                            safe=safe and roll_gap>=2.2
+                        end
+                    end
                     local mixed_gap
                     local beef_impact
                     if lit_beef and target.attacking and target.commit_at then
@@ -532,6 +684,13 @@ DST_MCP_Combat = function(api)
                         end
                     end
                     if e.prefab=="tallbird" and not escape then safe=safe and ending>=profile.safe_range end
+                    if profile.bee and not escape then safe=safe and ending>=profile.safe_range end
+                    if profile.worm then safe=safe and ending>=3.5 end
+                    if not escape and e.rook_passage and profile.rook and target.lunge_dx then
+                        local before=(px-target.x)*target.lunge_dz-(pz-target.z)*target.lunge_dx
+                        local after=(x-target.x)*target.lunge_dz-(z-target.z)*target.lunge_dx
+                        safe=safe and math.abs(after)>=3.2 and (math.abs(before)<1 or before*after>0)
+                    end
                     if strike_gap then safe=safe and strike_gap>=profiles.tallbird.safe_range end
                     local anchor_cost=safe and not escape and e.prefab=="tallbird" and e.anchor_x
                         and math.max(0,distance(x,z,e.anchor_x,e.anchor_z)-distance(px,pz,e.anchor_x,e.anchor_z))*4 or 0
@@ -546,21 +705,30 @@ DST_MCP_Combat = function(api)
                         safe=safe and ending>=math.min(profile.safe_range,length+radius)
                     end
                     local herd_room=escape and e.herd_retreat and api.room(x,z) or nil
-                    local candidate = {x=x,z=z,room=herd_room,lunge_gap=lunge_gap,strike_gap=strike_gap,beef_impact=beef_impact,rotation=rotation*180/math.pi,
+                    local progress=goal_x and distance(px,pz,goal_x,goal_z)-distance(x,z,goal_x,goal_z) or 0
+                    local webbed=(escape or passage or profile.shadow) and safe and api.escape_webbed and api.escape_webbed(x,z) or false
+                    local candidate = {x=x,z=z,room=herd_room,lunge_gap=lunge_gap,strike_gap=strike_gap,beef_impact=beef_impact,
+                        roll_gap=roll_gap,rotation=rotation*180/math.pi,webbed=webbed,
                         score=math.min(8,gap)*4+math.min(escape and 20 or 4,ending)-radius*0.4
                             +(mixed_gap and math.min(4,mixed_gap)*24 or 0)
                             +(lunge_gap and math.min(8,lunge_gap)*8 or 0)
                             +(strike_gap and math.min(8,strike_gap)*8 or 0)
+                            +(roll_gap and math.min(3,roll_gap)*12 or 0)
                             +(beef_impact and math.min(4.5,beef_impact)*32 or 0)+(herd_room and math.min(7,herd_room)*3 or 0)
-                            -anchor_cost-light_cost-herd_edge_cost(e,x,z)}
+                            -anchor_cost-light_cost-herd_edge_cost(e,x,z)-fissure_penalty(fissures,px,pz,x,z)}
                     if safe and (not lunge_gap or lunge_gap>=3.8 and lateral) then
-                        if preferred and (not best or candidate.score>best.score) then best=candidate end
+                        if goal_x then
+                            -- Choose a safe sidestep toward the walk's destination.
+                            -- Retain the ordinary clearance score for emergency fallback.
+                            candidate.travel_score=candidate.score+progress*(e.rook_passage and 4 or 2)
+                        end
+                        if preferred and prefer_route(candidate,best) then best=candidate end
                         if not preferred and (not alternate or candidate.score>alternate.score) then alternate=candidate end
                         if preferred and not escape and e.prefab=="tallbird" and e.anchor_x
                             and distance(x,z,e.anchor_x,e.anchor_z)<=distance(px,pz,e.anchor_x,e.anchor_z)+0.01
                             and (not anchored_best or candidate.score>anchored_best.score) then anchored_best=candidate end
                     end
-                    if not fallback or candidate.score > fallback.score then fallback=candidate end
+                    if (escape or not (e.rook_passage and profile.rook)) and (not fallback or candidate.score > fallback.score) then fallback=candidate end
                 end
             end
         end
@@ -575,22 +743,27 @@ DST_MCP_Combat = function(api)
             local inland=inland_shoulder(mobs,target,px,pz,lights)
             if inland and (not best or inland.room>best.room) then best=inland end
         end
+        if not best and not escape and e.rook_passage and profile.rook then return dodge(e, mobs, target, true) end
         if not best then
             e.last_error, e.retry_at = "No observed passable lit escape route; retain encounter and retry", t + 0.3
             event("route_blocked", {phase=e.phase})
             return
         end
         e.dodge_x,e.dodge_z,e.dodge_at = best.x,best.z,t
+        e.route_uses_web = escape and api.escape_webbed and api.escape_webbed(best.x,best.z) or false
+        e.web_check_at = t + 0.25
         e.progress_x,e.progress_z,e.progress_at = px,pz,t
         e.dodges,e.move_retry,e.route_commit_serial = e.dodges+1,0,e.commit_serial
-        event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance,rear=best.rear,shoulder=best.shoulder})
+        event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance,
+            stride=distance(px,pz,best.x,best.z),rear=best.rear,shoulder=best.shoulder})
         if best.rear then event("pig_shoulder_route",{x=best.x,z=best.z,side=e.pig_side,
             heading_x=target.lunge_dx,heading_z=target.lunge_dz,frame=target.frame}) end
         if best.lunge_gap then event("lunge_route",{x=best.x,z=best.z,predicted_gap=best.lunge_gap}) end
         if best.strike_gap then event("strike_route",{x=best.x,z=best.z,predicted_gap=best.strike_gap}) end
+        if best.roll_gap then event("slurper_roll_route",{x=best.x,z=best.z,predicted_gap=best.roll_gap,frame=target.frame}) end
         if best.beef_impact then event("strike_route",{x=best.x,z=best.z,predicted_gap=best.beef_impact}) end
         phase(e,escape and "disengage" or "evade","observed attack commitment")
-        move(e,best.x,best.z,true,profile.shadow or profile.knight)
+        move(e,best.x,best.z,true,profile.shadow or profile.knight or profile.bee or profile.monkey or passage)
     end
     -- A secondary disappears from the visible replica list in darkness or behind
     -- cover. Only its observed loss of target and actual separation give a split.
@@ -1015,6 +1188,31 @@ DST_MCP_Combat = function(api)
         return true
     end
     local function complete(e)
+        if api.recover_backpack then
+            local ok, pending = dispatch(e, api.recover_backpack, 7)
+            if ok and pending then return end
+        end
+        for _, light_id in ipairs({e.work_lantern_id or false, e.herd_torch or false}) do
+            if light_id and not (e.light_recovered and e.light_recovered[light_id]) then
+                local t=api.now()
+                e.recover_light_deadline=e.recover_light_deadline or t+10
+                if not api.recover_light(e,light_id) then
+                    if t<e.recover_light_deadline then return end
+                    event("combat_light_left",{target_id=tostring(light_id)})
+                else
+                    event("combat_light_recovered",{target_id=tostring(light_id)})
+                end
+                e.light_recovered=e.light_recovered or {}
+                e.light_recovered[light_id]=true
+                e.recover_light_deadline,e.light_pickup_at=nil,nil
+            end
+        end
+        if e.shadow_kill and api.recover_fuel then
+            local before = e.fuel_picked or 0
+            local finished = api.recover_fuel(e)
+            if (e.fuel_picked or 0)>before then event("nightmarefuel_picked",{gained=e.fuel_picked-before}) end
+            if not finished then return end
+        end
         local killed = e.opponents[e.job and e.job.target_id or e.target_id]
         local outcome = killed and killed.dead and not e.disengaging and "killed" or "disengaged"
         event("encounter_clear", {outcome=outcome})
@@ -1067,8 +1265,13 @@ DST_MCP_Combat = function(api)
         if player.components.playercontroller:IsBusy() or player:HasTag("busy") then return end
         if e.dodge_x then
             local ahead = (e.dodge_x - px) * e.escape_dx + (e.dodge_z - pz) * e.escape_dz
+            local safe, gap, ending, initial = api.clearance(mobs, px, pz, e.dodge_x, e.dodge_z)
+            local flank_clear = e.escape_flank and gap >= math.min(0.65, initial) and ending >= 1.5
             if distance(px, pz, e.dodge_x, e.dodge_z) < 0.8 or ahead < -0.1
-                or not api.clearance(mobs, px, pz, e.dodge_x, e.dodge_z) then e.dodge_x, e.dodge_z = nil, nil
+                or not (safe or flank_clear)
+                or web_crossing_revealed(e, t)
+                or e.monkey_group and #e.monkey_group > 1 and not api.ground(px,pz,e.dodge_x,e.dodge_z,api.lights(),true) then
+                e.dodge_x, e.dodge_z = nil, nil
             elseif distance(px, pz, e.progress_x, e.progress_z) > 0.25 then
                 e.progress_x, e.progress_z, e.progress_at = px, pz, t
             elseif t - e.progress_at > 1.2 then
@@ -1079,6 +1282,14 @@ DST_MCP_Combat = function(api)
         if not e.dodge_x then
             if t < (e.escape_route_retry or 0) then return end
             local best, lights = nil, api.lights()
+            local group_escape = e.avoidance_prefabs.monkey or e.beak_escape
+            local fissures = api.active_fissures and api.active_fissures(px, pz) or {}
+            local gx, gz
+            if api.travel_goal then gx, gz = api.travel_goal() end
+            local function route_bias(x, z)
+                local progress = gx and (distance(px,pz,gx,gz)-distance(x,z,gx,gz))*1.2 or 0
+                return progress-fissure_penalty(fissures,px,pz,x,z)
+            end
             for _, radius in ipairs({8, 12}) do
                 for _, turn in ipairs({0, 1, -1, 2, -2, 3, -3, 4, -4}) do
                     local angle = turn * math.pi / 8
@@ -1087,9 +1298,52 @@ DST_MCP_Combat = function(api)
                     local x, z = px + dx * radius, pz + dz * radius
                     if api.ground(px, pz, x, z, lights, true) then
                         local safe, gap, ending = api.clearance(mobs, px, pz, x, z)
-                        local score = math.cos(angle) * radius * 2 + math.min(20, ending) + math.min(8, gap)
-                        if safe and (not best or score > best.score) then best = {x=x, z=z, score=score} end
+                        if safe then
+                            -- Leave room to turn before a pursuing group can close off the shore.
+                            local room = group_escape and api.room(x, z) or 0
+                            local webbed = api.escape_webbed and api.escape_webbed(x, z) or false
+                            local score = math.cos(angle) * radius * 2 + math.min(20, ending) + math.min(8, gap) + room * 3
+                                + route_bias(x,z)
+                            local option = {x=x, z=z, score=score, webbed=webbed}
+                            if prefer_route(option,best) then best = option end
+                        end
                     end
+                end
+            end
+            if best and best.webbed or not best and (e.clockwork_escape or e.spider_escape or e.avoidance_prefabs.killerbee or e.avoidance_prefabs.monkey
+                or e.avoidance_prefabs.slurper or e.avoidance_prefabs.worm
+                or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.beak_escape) then
+                -- A shore pocket may have its only exit behind the initial
+                -- heading. Find a short revealed leg with room to turn inland.
+                local flank
+                for turn = 0, 15 do
+                    local angle = turn * math.pi / 8
+                    local dx, dz = math.cos(angle), math.sin(angle)
+                    for _, radius in ipairs({4, 2}) do
+                        local x, z = px + dx * radius, pz + dz * radius
+                        if api.ground(px, pz, x, z, lights, true) then
+                            local safe, gap, ending, initial = api.clearance(mobs, px, pz, x, z)
+                            local room = api.room(x, z)
+                            local webbed = api.escape_webbed and api.escape_webbed(x, z) or false
+                            local score = room * 3 + math.min(8, ending) + math.min(3, gap) + route_bias(x,z)
+                            local option = {x=x, z=z, score=score, dx=dx, dz=dz, webbed=webbed}
+                            if safe and prefer_route(option,best) then best = option end
+                            if room >= 3 and gap >= math.min(0.65, initial) and ending >= math.max(1.5, initial + 0.25)
+                                and prefer_route(option,flank) then flank = option end
+                        end
+                    end
+                end
+                if not best and flank then best = flank; best.flank = true end
+                if best and best.dx then
+                    e.escape_dx, e.escape_dz = best.dx, best.dz
+                    event(e.spider_escape and "spider_escape_turn" or e.avoidance_prefabs.monkey and "shadow_monkey_escape_turn"
+                        or e.avoidance_prefabs.slurper and "slurper_escape_turn"
+                        or e.avoidance_prefabs.worm and "worm_escape_turn"
+                        or e.avoidance_prefabs.bunnyman and "bunnyman_escape_turn"
+                        or e.avoidance_prefabs.bat and "bat_escape_turn"
+                        or e.beak_escape and "beak_escape_turn"
+                        or e.clockwork_escape and "clockwork_escape_turn"
+                        or "bee_escape_turn", {x=best.x, z=best.z, flank=best.flank})
                 end
             end
             if not best then
@@ -1098,21 +1352,86 @@ DST_MCP_Combat = function(api)
                 return
             end
             e.dodge_x, e.dodge_z, e.progress_x, e.progress_z, e.progress_at = best.x, best.z, px, pz, t
+            e.route_uses_web, e.web_check_at = best.webbed, t + 0.25
+            e.escape_flank = best.flank
             e.dodges, e.move_retry = e.dodges + 1, 0
-            event("avoidance_route", {x=best.x, z=best.z})
+            event("avoidance_route", {x=best.x, z=best.z, webbed=best.webbed})
         end
         if not player:HasTag("moving") then
             if move(e, e.dodge_x, e.dodge_z, true) then e.dodge_resumes = e.dodge_resumes + 1 end
         elseif e.move_x ~= e.dodge_x or e.move_z ~= e.dodge_z then move(e, e.dodge_x, e.dodge_z, true) end
     end
+    local function resume_after_separation(e, reason)
+        for _ in pairs(e.avoidance_prefabs) do return false end
+        api.stop()
+        e.avoidance, e.disengaging = false, false
+        e.escape_dx, e.escape_dz, e.dodge_x, e.dodge_z = nil, nil, nil, nil
+        phase(e,"bait",reason)
+        return true
+    end
+    local function evade_falling_debris(px, pz, t)
+        if not api.falling_hazards then return false end
+        if not self.floor_sample or t >= self.floor_sample.until_time then
+            self.floor_sample = {hazards=api.falling_hazards(px, pz), until_time=t + 0.1}
+        end
+        local escape, exposed, pending = self.floor_escape, false, false
+        local hazards = self.floor_sample.hazards
+        for _, hazard in ipairs(hazards) do
+            if distance(px, pz, hazard.x, hazard.z) < hazard.radius + 0.45 then
+                if not escape then
+                    escape = {started=t, next_try=t, warnings={}}
+                    self.floor_escape = escape
+                    api.stop()
+                    event("debris_warning", {prefab=hazard.prefab, x=hazard.x, z=hazard.z})
+                end
+                escape.warnings[hazard.id] = true
+                exposed = true
+            end
+            if escape and escape.warnings[hazard.id] then pending = true end
+        end
+        if not escape then return false end
+        if not pending then
+            self.floor_escape = nil
+            api.stop()
+            local elapsed = t - escape.started
+            if self.encounter then
+                self.encounter.deadline = self.encounter.deadline + elapsed
+                self.encounter.dodge_x, self.encounter.dodge_z = nil, nil
+            end
+            api.extend(elapsed)
+            event("debris_clear")
+            return false
+        end
+        if not exposed or t < escape.next_try then return true end
+        escape.next_try = t + 0.35
+        local lights, best = api.lights(), nil
+        for turn = 0, 11 do
+            local angle = turn * math.pi / 6
+            local x, z = px + 5 * math.cos(angle), pz + 5 * math.sin(angle)
+            local clearance = math.huge
+            for _, hazard in ipairs(hazards) do
+                clearance = math.min(clearance, distance(x, z, hazard.x, hazard.z) - hazard.radius)
+            end
+            if clearance >= 0.75 and (not best or clearance > best.clearance)
+                and api.ground(px, pz, x, z, lights, true) then best = {x=x, z=z, clearance=clearance} end
+        end
+        if best then
+            local ok = pcall(api.move, best.x, best.z, true)
+            if ok then event("debris_dodge", {x=best.x, z=best.z}) end
+        else
+            pcall(api.light)
+        end
+        return true
+    end
     function self:update()
-        if not self.owner_id and not self.encounter then return end
+        if not self.owner_id and not self.armed and not self.encounter then return end
         if api.lifecycle() ~= "in_game" then self:cancel("Player left the active world", "failed"); return end
         local player, t = G.ThePlayer, api.now()
         if self.player and self.player ~= player or self.world and self.world ~= G.TheWorld then
             self:cancel("Player or world changed", "failed"); return
         end
         self.player,self.world = player,G.TheWorld
+        self.armed = self.armed or self.owner_id ~= nil and self.keep_defense and not self.orphaned
         local ui = api.paused()
         if ui then
             if not self.paused then self.paused_at=t; self.paused=true; api.stop(); event("ui_paused") end
@@ -1125,6 +1444,8 @@ DST_MCP_Combat = function(api)
             event("ui_resumed")
         end
         if player.replica.health:GetCurrent() <= 0 then self:cancel("Player has no health", "failed"); return end
+        local px,_,pz = player.Transform:GetWorldPosition()
+        if evade_falling_debris(px, pz, t) then return end
         local e = self.encounter
         if not e then
             if t < (self.scan_at or 0) then return end
@@ -1134,13 +1455,43 @@ DST_MCP_Combat = function(api)
             end
             if not e then return end
         end
-        local px,_,pz = player.Transform:GetWorldPosition()
         local mobs, unresolved, visible_alive, incoming, beefalo_count = {},0,0,false,0
         -- Keep every participant until observed dead or safely beyond its last
         -- observed position. Vanishing from the replica set never proves death.
         local vicinity = api.nearby()
-        local in_shadow_pack=profiles[e.prefab] and profiles[e.prefab].shadow
-        local spiders, spider_pursuit = 0, false
+        e.monkey_group = nil
+        local cave = G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
+        if cave then
+            local pursuing_monkeys, monkey_nearby, pursuing_slurpers = 0, false, {}
+            for _, mob in ipairs(vicinity) do
+                if mob.prefab=="monkey" and not mob:HasTag("isdead") and api.visible(mob) then
+                    local range_sq = player:GetDistanceSqToInst(mob)
+                    monkey_nearby = monkey_nearby or range_sq<=18^2
+                    if mob:HasTag("nightmare") then
+                        e.monkey_group = e.monkey_group or {}
+                        e.monkey_group[#e.monkey_group+1] = mob
+                        if range_sq<=16^2 and targeting(mob,player) then pursuing_monkeys=pursuing_monkeys+1 end
+                    end
+                elseif mob.prefab=="slurper" and not mob:HasTag("isdead")
+                    and player:GetDistanceSqToInst(mob)<=12^2 and targeting(mob,player) and api.visible(mob) then
+                    pursuing_slurpers[#pursuing_slurpers+1] = mob
+                end
+            end
+            if monkey_nearby and (#pursuing_slurpers>0 or e.prefab=="slurper") then
+                e.disengaging = true
+                if e.prefab=="slurper" then e.passage_only = true end
+            end
+            if pursuing_monkeys>=2 then
+                e.avoidance, e.disengaging, e.avoidance_prefabs.monkey = true, true, true
+            end
+            if #pursuing_slurpers>=2 then
+                e.avoidance, e.disengaging, e.avoidance_prefabs.slurper = true, true, true
+                for _, mob in ipairs(pursuing_slurpers) do remember(e,mob) end
+            end
+        end
+        local spiders, spider_pursuit, hound_pursuit = 0, false, false
+        local shadow_pursuit = false
+        local close_worms, close_clockworks, pursuing_beaks = {}, {}, 0
         for _,mob in ipairs(vicinity) do
             if e.prefab=="tallbird" and mob.prefab=="tallbirdnest" and api.visible(mob) then
                 local x,_,z=mob.Transform:GetWorldPosition()
@@ -1150,6 +1501,8 @@ DST_MCP_Combat = function(api)
                     e.anchor_x,e.anchor_z,e.anchor_source,e.anchor_nest_gap=x,z,"visible_nest",gap
                 end
             end
+            if mob.prefab=="worm" and not mob:HasTag("isdead") and player:GetDistanceSqToInst(mob)<14^2
+                and targeting(mob,player) and api.visible(mob) then close_worms[#close_worms+1]=mob end
             local hostile = threat(mob,player)
             if (mob.prefab=="spider" or mob.prefab=="spider_warrior") and api.visible(mob)
                 and not mob:HasTag("isdead") and player:GetDistanceSqToInst(mob)<=16^2 then
@@ -1158,40 +1511,71 @@ DST_MCP_Combat = function(api)
             end
             if hostile then
                 remember(e,mob)
+                hound_pursuit = hound_pursuit or hounds[mob.prefab] == true
                 local profile = profiles[mob.prefab] or {}
-                local clockwork = profile.bishop or profile.knight or profile.rook
-                if clockwork and not e.clockwork_order and not (G.TheWorld.HasTag and G.TheWorld:HasTag("cave")) then
-                    e.clockwork_escape = true
+                local passage = passage_opponent(e,mob,profile)
+                if e.passage_only and not passage then
+                    e.passage_only=nil
+                    e.target_id,e.prefab,e.opening=mob.GUID,mob.prefab,not profile.shadow
                 end
-                if avoidance_species[mob.prefab] or clockwork and e.clockwork_escape then
+                shadow_pursuit = shadow_pursuit or profile.shadow == true or mob.prefab=="ruinsnightmare"
+                if (mob.prefab=="terrorbeak" or mob.prefab=="nightmarebeak")
+                    and player:GetDistanceSqToInst(mob)<=18^2 and targeting(mob,player) then
+                    pursuing_beaks=pursuing_beaks+1
+                end
+                local clockwork = profile.bishop or profile.knight or profile.rook
+                if clockwork and not e.clockwork_order then
+                    if not cave then
+                        e.clockwork_escape = true
+                    elseif player:GetDistanceSqToInst(mob)<=18^2 then
+                        close_clockworks[#close_clockworks+1] = mob
+                    end
+                end
+                if spiders_to_pass[mob.prefab] and not (e.job and spiders_to_pass[e.prefab]) then
+                    e.spider_escape, e.avoidance, e.disengaging, e.avoidance_prefabs[mob.prefab] = true, true, true, true
+                end
+                if avoidance_species[mob.prefab] and not passage or clockwork and e.clockwork_escape then
                     e.avoidance, e.disengaging, e.avoidance_prefabs[mob.prefab] = true, true, true
                 end
-                if not api.supported(mob.prefab) then e.disengaging=true end
-            elseif in_shadow_pack and profiles[mob.prefab] and profiles[mob.prefab].shadow and api.visible(mob)
-                and not mob:HasTag("isdead") and player:GetDistanceSqToInst(mob)<=7^2
-                and mob:HostileToPlayerTest(player) and player.replica.combat:CanTarget(mob) then
-                -- A nearby hostile can be attacked on approach, before its
-                -- replicated combat target is set to Wilson.
-                remember(e,mob)
+                if not passage and not can_fight(mob) then e.disengaging=true end
             end
+        end
+        if shadow_pursuit and #close_worms>0 then
+            if not e.avoidance_prefabs.worm then event("worm_shadow_separation") end
+            e.avoidance, e.disengaging, e.avoidance_prefabs.worm = true, true, true
+            for _,mob in ipairs(close_worms) do remember(e,mob) end
+        end
+        if shadow_pursuit and #close_clockworks>0 then
+            if not e.clockwork_escape then event("clockwork_shadow_separation") end
+            e.clockwork_escape, e.avoidance, e.disengaging = true, true, true
+            for _, mob in ipairs(close_clockworks) do e.avoidance_prefabs[mob.prefab] = true end
+        end
+        if pursuing_beaks>=2 then
+            if not e.beak_escape then event("beak_pack_escape",{count=pursuing_beaks}) end
+            e.beak_escape, e.avoidance, e.disengaging = true, true, true
+            e.avoidance_prefabs.terrorbeak, e.avoidance_prefabs.nightmarebeak = true, true
         end
         if spiders >= 4 and spider_pursuit then
             e.spider_escape, e.avoidance, e.disengaging = true, true, true
             e.avoidance_prefabs.spider, e.avoidance_prefabs.spider_warrior = true, true
         end
-        local nearest, nearest_distance, nearest_spider, spider_distance, imminent, impact
+        local nearest, nearest_distance, nearest_spider, spider_distance, imminent, impact, passage_strike
         for id,record in pairs(e.opponents) do
             local mob=G.Ents[id]
             record.visible = false
             if mob and mob:IsValid() and api.visible(mob) then
                 remember(e,mob)
                 record.visible, record.targeting = true, targeting(mob, player)
+                if mob.prefab == "monkey" and not record.nightmare_monkey and id == e.target_id then
+                    e.disengaging = true
+                end
                 local name,frame=cue(mob,record.frankenpig)
                 if name=="appear" and record.animation~="appear" and profile_for(record).shadow then
                     record.shadow_entry_spent=false
                 end
                 if name ~= record.animation then
                     event("animation",{target_id=tostring(id),animation=name,frame=frame,distance=distance(px,pz,record.x,record.z)})
+                    if name=="hit" and (profile_for(record).bee or profile_for(record).shadow) then record.hit_at=t end
                 end
                 if name=="taunt" and record.animation~="taunt" then record.taunt_at=t-(frame or 0)/30 end
                 local attack_animation=name=="atk_pre" or name=="atk" or name=="warrior_atk" or mob:HasTag("attack")
@@ -1206,19 +1590,26 @@ DST_MCP_Combat = function(api)
                     attack_animation=name=="atk2_pre" or name=="atk2_loop"
                 elseif profile.rook then
                     attack_animation=name=="atk_pre" or name=="paw_loop" or name=="atk"
+                elseif profile.slurper then
+                    attack_animation=record.targeting and slurper_strike_window(name,frame)
+                elseif profile.worm then
+                    attack_animation=record.targeting and name=="atk" and frame and frame<25
+                        and (record.attack_animation or worm_needs_sidestep(mob,player,name,frame))
                 end
-                if attack_animation and (not record.attack_animation or name=="atk_pre" and record.animation~="atk_pre") then
-                    local single_animation=(record.prefab=="spider" or record.prefab=="spider_warrior" or profile.knight)
+                if attack_animation and (not record.attack_animation or name=="atk_pre" and record.animation~="atk_pre"
+                    or e.rook_passage and profile.rook and name=="atk" and name~=record.animation
+                    or profile.slurper and name~=record.animation) then
+                    local single_animation=(record.prefab=="spider" or record.prefab=="spider_warrior" or profile.knight or profile.bee or profile.monkey)
                         and (name=="atk" or name=="warrior_atk")
-                    local elapsed=(name=="atk_pre" or single_animation) and (frame or 0)/30 or 0
+                    local elapsed=(name=="atk_pre" or single_animation or profile.slurper or profile.worm) and (frame or 0)/30 or 0
                     if record.frankenpig then
                         if name=="were_atk_pre" then elapsed=math.max(0,(frame or 4)-4)/30
                         elseif name=="were_atk" then elapsed=(11+(frame or 0))/30 end
                     end
                     record.commit_at=t-elapsed
                     record.strike_cleared_at=nil
-                    record.strike_duration=name=="warrior_atk" and profile.lunge_strike or profile.strike
-                    if name=="warrior_atk" or record.frankenpig then
+                    record.strike_duration=(name=="warrior_atk" or name=="headslurp") and profile.lunge_strike or profile.strike
+                    if name=="warrior_atk" or record.frankenpig or profile.slurper then
                         local angle=mob.Transform:GetRotation()*math.pi/180
                         record.lunge_dx,record.lunge_dz=math.cos(angle),-math.sin(angle)
                     else record.lunge_dx,record.lunge_dz=nil,nil end
@@ -1236,18 +1627,26 @@ DST_MCP_Combat = function(api)
                     event("strike_clear",{target_id=tostring(id),frame=frame,elapsed=t-record.commit_at,forward=forward})
                 end
                 record.animation,record.frame,record.attack_animation=name,frame,attack_animation
+                if e.rook_passage and profile.rook and attack_animation then
+                    local angle=mob.Transform:GetRotation()*math.pi/180
+                    record.lunge_dx,record.lunge_dz=math.cos(angle),-math.sin(angle)
+                end
                 if record.prefab=="beefalo" then
                     observe_beefalo_motion(record,px,pz,t)
                     if (record.targeting and not record.herd_stationary) or attack_animation then
                         record.herd_clear_sighting,record.herd_separated=nil,nil
                     end
                 end
-                if not record.dead and not record.herd_separated then
+                local ordered = e.job and id == e.job.target_id and not e.passage_only
+                local passage = passage_opponent(e,record,profile)
+                if not record.dead and not record.herd_separated
+                    and (not passage or ordered or attack_animation or e.avoidance_prefabs[record.prefab]) then
                     visible_alive=visible_alive+1; mobs[#mobs+1]=mob
                     local range=distance(px,pz,record.x,record.z)
                     local attacking=attack_animation and (not profile.strike or not record.strike_cleared_at)
                     record.attacking=attacking
-                    if attacking and (profile.shadow or profile.knight) and range<8 then
+                    if passage and attacking and range<(e.rook_passage and profile.rook and 13 or 8) then passage_strike=record end
+                    if attacking and (profile.shadow or profile.knight or profile.monkey or profile.bee) and range<8 then
                         local strike=record.commit_at+profile.strike
                         if strike>=t-0.12 and (not impact or strike<impact) then imminent,impact=record,strike end
                     end
@@ -1259,21 +1658,117 @@ DST_MCP_Combat = function(api)
                 end
             end
             local clear_range = e.disengaging and e.clear_since and not record.visible and 34 or 35
-            if not record.dead and not record.herd_separated and distance(px,pz,record.x,record.z) < clear_range then
+            if not record.dead and not record.herd_separated
+                and (not passage_opponent(e,record,profile_for(record)) or e.job and id == e.job.target_id and not e.passage_only
+                    or record.visible and record.attack_animation)
+                and distance(px,pz,record.x,record.z) < clear_range then
                 unresolved=unresolved+1
                 if record.prefab=="beefalo" then beefalo_count=beefalo_count+1 end
             end
+        end
+        if e.passage_only and not e.avoidance then
+            local health=player.replica.health:GetCurrent()
+            if health<e.health then event("damage",{health_before=e.health,health=health,phase=e.phase}) end
+            e.health=health
+        end
+        if passage_strike and not e.avoidance then
+            if e.passage_dodged_at~=passage_strike.commit_at or e.passage_dodged_id~=passage_strike.id then
+                local prior=e.dodges
+                dodge(e,mobs,passage_strike,false)
+                if e.dodges>prior then
+                    e.passage_dodged_at,e.passage_dodged_id=passage_strike.commit_at,passage_strike.id
+                    event(passage_strike.prefab.."_sidestep",
+                        {target_id=tostring(passage_strike.id),animation=passage_strike.animation})
+                end
+            end
+            return
+        end
+        if e.passage_only and not e.avoidance then
+            if unresolved==0 then complete(e) end
+            return
         end
         local pending=e.pending_shadow_use
         if pending and axe_decrement(e,pending.target_id,pending.axe) then
             event("shadow_opening_settled",{target_id=tostring(pending.target_id)})
             e.pending_shadow_use=nil
         end
-        if (e.clockwork_escape or spider_pursuit or e.spider_escape) and nearest_distance and nearest_distance <= 16 and t >= (e.armor_retry or 0) then
-            e.armor_retry = t + 0.4
-            dispatch(e, api.protect)
+        local escaping_for_gear = e.disengaging or e.herd_retreat or e.beefalo_light_escape
+            or t >= e.deadline or e.prefab == "beefalo" and beefalo_count > 1 or api.safety()
+        if escaping_for_gear and not incoming and (not nearest_distance or nearest_distance > 7)
+            and api.recover_backpack then
+            local ok, pending = dispatch(e, api.recover_backpack, 2.5)
+            if ok and pending then return end
         end
-        if e.avoidance then escape_avoidance(e, mobs); return end
+        if (e.clockwork_escape or spider_pursuit or e.spider_escape or hound_pursuit or shadow_pursuit
+                or nearest and profile_for(nearest).bee and nearest.targeting and not e.avoidance
+                or nearest and (nearest.targeting or nearest.attacking) and nearest.prefab ~= "butterfly"
+                    and G.TheWorld.HasTag and G.TheWorld:HasTag("cave"))
+            and nearest_distance and nearest_distance <= 16 and t >= (e.armor_retry or 0) then
+            e.armor_retry = t + 0.15
+            dispatch(e, api.protect, escaping_for_gear)
+        end
+        local refuel_clear = e.disengaging and not incoming and (not nearest_distance or nearest_distance > 16)
+        if api.escape_refuel and (refuel_clear or e.escape_refuel_pending) then
+            local ok, refuel = dispatch(e, api.escape_refuel, e, t, refuel_clear)
+            if ok and refuel then
+                event(refuel.status == "confirmed" and "escape_lantern_refueled" or "escape_lantern_refuel_requested", refuel)
+            end
+        end
+        if e.disengaging and api.emergency_meal and (not nearest_distance or nearest_distance > 12) then
+            local eaten, requested = dispatch(e, api.emergency_meal, e, t)
+            if eaten and requested then
+                event("emergency_meal_requested", {phase=e.phase})
+                return
+            end
+        end
+        if e.avoidance then
+            if e.beak_escape then
+                local beaks=0
+                for _,record in pairs(e.opponents) do
+                    if (record.prefab=="terrorbeak" or record.prefab=="nightmarebeak") and not record.dead
+                        and (record.visible and record.targeting or not record.visible and t-record.last_seen<2)
+                        and distance(px,pz,record.x,record.z)<=24 then beaks=beaks+1 end
+                end
+                e.beak_clear_since = beaks<2 and (e.beak_clear_since or t) or nil
+                if e.beak_clear_since and t-e.beak_clear_since>=1.2 then
+                    e.beak_escape, e.beak_clear_since = nil, nil
+                    e.avoidance_prefabs.terrorbeak, e.avoidance_prefabs.nightmarebeak = nil, nil
+                    if resume_after_separation(e,"The fast shadow pack has separated") then return end
+                end
+            end
+            for _,prefab in ipairs(passage_pursuers) do
+                if e.avoidance_prefabs[prefab] then
+                    local clear = true
+                    for _,record in pairs(e.opponents) do
+                        if record.prefab==prefab and not record.dead
+                            and distance(px,pz,record.x,record.z)<(record.visible and not record.targeting and 10 or 14) then
+                            clear = false
+                            break
+                        end
+                    end
+                    local clear_since = prefab.."_clear_since"
+                    e[clear_since] = clear and (e[clear_since] or t) or nil
+                    if e[clear_since] and t-e[clear_since]>=0.6 then
+                        e.avoidance_prefabs[prefab], e[clear_since] = nil, nil
+                        local reason = prefab=="worm" and "Depth Worms are clear of the shadow fight"
+                            or "Slurpers are clear of the remaining encounter"
+                        if resume_after_separation(e,reason) then return end
+                    end
+                end
+            end
+            local isolated = nearest and nearest.nightmare_monkey and nearest.targeting
+                and e.monkey_group and #e.monkey_group == 1 and visible_alive == 1 and t < e.deadline
+                and e.avoidance_prefabs.monkey
+            for prefab in pairs(e.avoidance_prefabs) do
+                if prefab ~= "monkey" then isolated = false; break end
+            end
+            if not isolated then escape_avoidance(e, mobs); return end
+            api.stop()
+            e.avoidance, e.disengaging, e.avoidance_prefabs = false, false, {}
+            e.escape_dx, e.escape_dz, e.dodge_x, e.dodge_z = nil, nil, nil, nil
+            e.target_id, e.prefab, e.opening = nearest.id, nearest.prefab, false
+            phase(e, "bait", "one pursuing shadow monkey remains after separation")
+        end
         if e.prefab=="beefalo" and (beefalo_count>1 or e.herd_retreat) then
             herd_phase(e,px,pz,t,beefalo_count)
             if e.herd_quiet_done then complete(e); return end
@@ -1288,6 +1783,7 @@ DST_MCP_Combat = function(api)
             return
         end
         e.clear_since=nil
+        local previous_target_id=e.target_id
         local target=e.opponents[e.target_id]
         if target and profile_for(target).shadow and not e.disengaging and t<e.deadline then
             if e.shadow_opening and e.swing_at then
@@ -1297,9 +1793,13 @@ DST_MCP_Combat = function(api)
                     event("swing_observed",{target_id=tostring(e.swing_target_id),cycle_swings=e.cycle_swings})
                 end
                 register_axe_use(e)
-                if e.swing_registered then
+                local struck=e.opponents[e.swing_target_id]
+                local impact_seen=e.swing_registered or e.swing_seen and struck
+                    and (struck.dead or struck.hit_at and struck.hit_at>=e.shadow_swing_seen_at)
+                if impact_seen then
                     api.stop()
-                    event("shadow_opening_registered",{target_id=tostring(e.swing_target_id),uses=e.registered_axe_uses})
+                    event("shadow_opening_registered",{target_id=tostring(e.swing_target_id),uses=e.registered_axe_uses,
+                        source=e.swing_registered and "axe_use" or struck.dead and "death" or "hit_animation"})
                     e.shadow_opening,e.swing_at,e.swing_axe,e.swing_seen=nil,nil,nil,false
                     e.saw_commit=false
                     if imminent and not api.safety() then dodge(e,mobs,imminent,false); return end
@@ -1314,23 +1814,30 @@ DST_MCP_Combat = function(api)
                         -- for confirmation; the pending receipt can settle in motion.
                         start_delay=math.max(0,0.33-(t-e.shadow_swing_seen_at))
                     end
-                    -- Without trustworthy impact attribution, the windup itself
-                    -- ends an ordinary opening; it has no receipt to wait for.
-                    if e.receipt_uncertain or impact-t<=margin+start_delay then
-                        event("shadow_opening_preempted",{target_id=tostring(e.swing_target_id),attacker_id=tostring(imminent.id),
+                    local can_verify_use=e.swing_axe and not e.receipt_uncertain
+                    local release_elapsed=not can_verify_use and e.swing_seen and t-e.shadow_swing_seen_at>=melee_release_delay
+                    local must_leave=impact-t<=margin+(can_verify_use and start_delay
+                        or not e.swing_seen and start_delay+melee_release_delay or 0)
+                    if must_leave or release_elapsed then
+                        event(release_elapsed and "shadow_opening_window_elapsed" or "shadow_opening_preempted",
+                            {target_id=tostring(e.swing_target_id),attacker_id=tostring(imminent.id),
                             seconds_to_impact=impact-t,swing_seen=e.swing_seen})
-                        if e.swing_seen and not e.receipt_uncertain then
+                        if e.swing_seen and e.swing_axe and not e.receipt_uncertain then
                             e.pending_shadow_use={target_id=e.swing_target_id,axe=e.swing_axe}
                         end
                         api.stop(); e.shadow_opening,e.swing_at,e.swing_axe=nil,nil,nil
                         if not api.safety() then dodge(e,mobs,imminent,false); return end
                     elseif not api.safety() then return end
+                elseif struck and struck.animation=="disappear" and e.swing_seen and t-e.shadow_swing_seen_at>=melee_release_delay then
+                    e.shadow_opening=nil
+                    clear_swing(e,"Target blinked after the melee release window")
+                    return
                 elseif (not target.visible or target.animation=="disappear" or target.dead) and not player:HasTag("attack") then
                     -- A vanishing model can make a buffered native approach
                     -- stale. It is neither a hit receipt nor a kill.
                     api.stop(); e.shadow_opening,e.swing_at,e.swing_axe=nil,nil,nil
                 elseif t-e.swing_at>1.2 then
-                    if e.swing_seen then uncertain_axe_receipt(e) end
+                    if e.swing_seen and e.swing_axe then uncertain_axe_receipt(e) end
                     e.shadow_opening=nil
                 end
             end
@@ -1358,6 +1865,7 @@ DST_MCP_Combat = function(api)
                     clear_swing(e,"Observed target death; hand off")
                 end
                 target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0; e.opening_wait=nil
+                if target.nightmare_monkey then e.opening = false end
                 phase(e,"approach","next encounter participant")
             elseif target and profile_for(target).shadow and t<e.deadline and not e.disengaging then
                 if e.phase~="reacquire" then api.stop(); phase(e,"reacquire","wait for the shadow to reappear") end
@@ -1369,6 +1877,14 @@ DST_MCP_Combat = function(api)
         end
         if not target then return end
         local primary=profile_for(target)
+        if not e.job and self.owner_id and not self.orphaned and not self.release_requested
+            and t>=e.deadline and target.id~=previous_target_id and visible_alive==1
+            and primary.shadow and available_shadow(target,player) then
+            -- An isolated new attacker needs its own defense window.
+            e.deadline,e.disengaging=t+120,false
+            e.dodge_x,e.dodge_z,e.move_retry=nil,nil,0
+            event("shadow_defense_renewed",{target_id=tostring(target.id)})
+        end
         if primary.bishop or primary.knight or primary.rook then
             local best,priority,gap=target,0,math.huge
             for _,r in pairs(e.opponents) do
@@ -1421,7 +1937,8 @@ DST_MCP_Combat = function(api)
         if t>=e.deadline then e.disengaging=true end
         local escaping=e.disengaging or e.herd_retreat
         local safety=api.safety()
-        if e.prefab=="beefalo" and api.world_phase()=="night" and (not safety or safety=="darkness") then
+        local cave_nightmare = (primary.shadow or primary.monkey) and G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
+        if (e.prefab=="beefalo" or cave_nightmare) and api.world_phase()=="night" and (not safety or safety=="darkness") then
             local ready,reason,light=api.herd_light_ready(escaping==true,target.visible and target.entity or nil)
             if not ready then
                 if reason=="recenter" and light then
@@ -1432,22 +1949,31 @@ DST_MCP_Combat = function(api)
                     move(e,light.x,light.z,false)
                     return
                 end
-                if reason~="no_work_light" then return end
+                if reason~="no_work_light" then
+                    if cave_nightmare and imminent then dodge(e,mobs,imminent,true) end
+                    return
+                end
                 e.beefalo_light_escape,escaping=true,true
                 e.last_error="Seeking usable combat light"
                 if not api.herd_light_ready(true,target.entity) then return end
             elseif not escaping and e.beefalo_light_escape then
                 e.beefalo_light_escape,e.beefalo_recenter,e.last_error=nil,nil,nil
-                resume_beefalo(e,target,t)
+                if not cave_nightmare then resume_beefalo(e,target,t) end
             end
             if safety=="darkness" then safety=nil end
+        elseif not e.job and (e.prefab=="spider" or e.prefab=="spider_warrior") and api.world_phase()=="night"
+            and not api.ground(px,pz,px,pz,api.lights()) then
+            safety = safety or "portable light required for escape"
         elseif e.beefalo_light_escape and not escaping and not safety then
             e.beefalo_light_escape,e.beefalo_recenter,e.last_error=nil,nil,nil
             resume_beefalo(e,target,t)
         end
         if safety then
             if not e.safety then event("safety_disengage",{reason=safety}) end
-            e.safety,e.disengaging,escaping=safety,true,true
+            e.safety,escaping=safety,true
+        elseif e.safety then
+            event("safety_restored")
+            e.safety,e.dodge_x,e.dodge_z=nil,nil,nil
         end
         if e.herd_retreat and not e.disengaging then
             if e.herd_quiet_since then return end
@@ -1504,7 +2030,7 @@ DST_MCP_Combat = function(api)
                 and target.shadow_counter_spent~=target.strike_cleared_at and t<target.strike_cleared_at+profile.punish then
                 phase(e,"punish","close directly for the shadow's witnessed recovery")
             end
-            if profile.shadow and not available_shadow(target,player) and not incoming then
+            if profile.shadow and not available_shadow(target,player,true) and not incoming then
                 if e.phase~="reacquire" then api.stop(); phase(e,"reacquire","wait for a targetable shadow after the blink") end
                 e.opening,e.swing_at,e.saw_commit=false,nil,false
                 return
@@ -1554,6 +2080,21 @@ DST_MCP_Combat = function(api)
                 if not e.swing_target_id or e.swing_target_id==e.target_id then e.cycle_swings=e.cycle_swings+1 end
                 event("swing_observed",{target_id=tostring(e.swing_target_id or e.target_id),cycle_swings=e.cycle_swings})
             end
+            if profile.bee and e.swing_seen and e.swing_at and not escaping then
+                register_axe_use(e)
+                local struck = e.opponents[e.swing_target_id]
+                if struck and (struck.dead or struck.hit_at and struck.hit_at >= e.swing_at or e.swing_registered) then
+                    event("bee_hit_confirmed",{target_id=tostring(struck.id),source=struck.dead and "death"
+                        or e.swing_registered and "axe_use" or "hit_animation"})
+                    clear_swing(e,"Leave after the observed bee hit")
+                    e.opening=false
+                    dodge(e,mobs,target,false)
+                elseif imminent and impact-t<=0.15+math.max(0,bee.safe_range-distance(px,pz,imminent.x,imminent.z))/6 then
+                    clear_swing(e,"Leave before the bee strike when our hit is still unconfirmed")
+                    dodge(e,mobs,imminent,false)
+                end
+                return
+            end
             if pressure or e.knight_swing then
                 register_axe_use(e)
                 if e.knight_swing and e.swing_registered and (e.knight_requests>=2 or not knight_can_land) then
@@ -1590,11 +2131,12 @@ DST_MCP_Combat = function(api)
             e.hit_recovery=nil
             event("hit_recovered",{phase=e.phase})
         end
-        if e.safety and t>=(e.light_retry or 0) then
+        if (e.safety or escaping and G.TheWorld.HasTag and G.TheWorld:HasTag("cave")) and t>=(e.light_retry or 0) then
             dispatch(e,api.light)
             e.light_retry=t+0.5
         end
         if escaping then
+            if web_crossing_revealed(e, t) then e.dodge_x, e.dodge_z = nil, nil end
             if e.phase~="disengage" or not e.dodge_x or distance(px,pz,e.dodge_x,e.dodge_z)<0.8 then
                 if t<(e.retry_at or 0) then return end
                 dodge(e,mobs,target,true)
@@ -1642,9 +2184,12 @@ DST_MCP_Combat = function(api)
             and e.distance<=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)-0.5 then
             phase(e,"punish","nearby spider can be stunlocked")
         end
-        if e.phase=="evade" and incoming and e.route_commit_serial~=e.commit_serial then
-            dodge(e,mobs,target,false)
+        if e.phase=="evade" and incoming and (not e.dodge_x or e.route_commit_serial~=e.commit_serial) then
+            dodge(e,mobs,primary.monkey and imminent or target,false)
             return -- A new attacker invalidates a completed or older escape.
+        end
+        if (e.phase=="evade" or e.phase=="disengage") and not e.dodge_x then
+            phase(e,"bait","Recheck the encounter after releasing its previous movement")
         end
         if e.phase=="evade" or e.phase=="disengage" then
             local profile=profile_for(target)
@@ -1677,6 +2222,7 @@ DST_MCP_Combat = function(api)
             if e.saw_commit then
                 e.saw_commit=false; e.cycle_swings=0
                 local profile=profile_for(target)
+                if profile.monkey then e.monkey_baited = target.id end
                 e.punish_until=profile.period and target.commit_at and target.commit_at+profile.period-0.15 or t+profile.punish
                 if visible_alive>1 then
                     for _,opponent in pairs(e.opponents) do
@@ -1690,7 +2236,7 @@ DST_MCP_Combat = function(api)
                 event("punish_window",{until_at=e.punish_until,remaining=e.punish_until-t,distance=e.distance})
             else phase(e,"bait","wait for pursuit and commitment") end
         end
-        if incoming then dodge(e,mobs,target,false); return end
+        if incoming then dodge(e,mobs,primary.monkey and imminent or target,false); return end
         local weapon, equipped = api.weapon(e.job == nil)
         if not weapon then
             e.last_error, e.disengaging = "No usable owned combat weapon remains", true
@@ -1744,10 +2290,17 @@ DST_MCP_Combat = function(api)
             or pressure or e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
             and t+budget<(e.punish_until or 0)
         local shadow_opening=profile.shadow and not e.pending_shadow_use and not target.shadow_entry_spent
-            and available_shadow(target,player) and api.axe_state()~=nil
+            and available_shadow(target,player,true) and (weapon.prefab~="axe" or api.axe_state()~=nil)
         local shadow_counter=profile.shadow and target.strike_cleared_at and target.shadow_counter_spent~=target.strike_cleared_at
             and t<target.strike_cleared_at+profile.punish and available_shadow(target,player)
         if profile.shadow then can_swing=shadow_opening or shadow_counter end
+        if profile.bee then can_swing=target.visible and not target.attacking end
+        if profile.monkey then
+            local after_bait = e.monkey_baited == target.id and not target.attacking
+            local group_window = e.phase == "punish" and e.cycle_swings < profile.hits
+                and t + budget + math.max(0,e.distance-own_range)/6 < (e.punish_until or 0)
+            can_swing = after_bait and (unresolved == 1 or group_window)
+        end
         if can_swing and profile.shadow and not shadow_opening and visible_alive>1 then
             -- A counter includes the time to close and register it. Bait an
             -- armed second shadow before swinging into its next commitment.
@@ -1791,7 +2344,7 @@ DST_MCP_Combat = function(api)
                     if step<0 then step=-math.max(1.2,-step) end
                     local ratio=step/math.max(0.1,e.distance)
                     local x,z=px+(target.x-px)*ratio,pz+(target.z-pz)*ratio
-                    if e.prefab~="beefalo" or api.ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
+                    if e.prefab~="beefalo" and not profile.monkey or api.ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
                     elseif player:HasTag("moving") then api.stop() end
                 elseif player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
                 return
@@ -1808,6 +2361,7 @@ DST_MCP_Combat = function(api)
         local arrival_attack=e.distance<=range+0.15
         local buffered_approach=arrival_attack and not profile.knight or pressure and target.prefab=="spider" and e.distance<=4
             or profile.shadow and (shadow_opening or shadow_counter) and e.distance<=5
+            or profile.bee and e.distance<=4.8
             or knight_window and knight_can_land and target.animation=="atk" and e.distance<=4.8
             or (e.prefab=="tallbird" or target.frankenpig) and (e.phase=="punish" or taunt_opening) and e.distance<=5
         if e.distance>range and buffered_approach then
@@ -1828,7 +2382,7 @@ DST_MCP_Combat = function(api)
                 return
             end
             local ratio=(e.distance-wanted)/e.distance
-            local stop_at_range=large or profile.knight
+            local stop_at_range=large or profile.knight or profile.bee
             local x,z=stop_at_range and px+(target.x-px)*ratio or target.x,
                 stop_at_range and pz+(target.z-pz)*ratio or target.z
             if api.ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
@@ -1869,7 +2423,8 @@ DST_MCP_Combat = function(api)
                 target.shadow_counter_spent=target.strike_cleared_at
                 e.shadow_opening=shadow_opening and not shadow_counter
                 event(e.shadow_opening and "shadow_opening_requested" or "shadow_counter_requested",
-                    {target_id=tostring(target.id),distance=e.distance,unattributed=e.shadow_opening and e.receipt_uncertain or nil})
+                    {target_id=tostring(target.id),distance=e.distance,
+                        unattributed=e.shadow_opening and (weapon.prefab~="axe" or e.receipt_uncertain) or nil})
             end
             if knight_window and target.animation~="taunt" then
                 e.knight_requests=e.knight_requests+1
@@ -1877,7 +2432,7 @@ DST_MCP_Combat = function(api)
                 e.knight_swing_started=nil
             end
             e.swing_target_id=target.id
-            e.swing_axe,e.swing_registered=(pressure or e.shadow_opening and not e.receipt_uncertain or e.knight_swing) and api.axe_state() or nil,false
+            e.swing_axe,e.swing_registered=(pressure or profile.bee or e.shadow_opening and not e.receipt_uncertain or e.knight_swing) and api.axe_state() or nil,false
             e.next_attack=t+math.max(0.4,player.replica.combat:MinAttackPeriod())
             event("attack_requested",{target_id=tostring(mob.GUID),distance=e.distance,phase=e.phase,
                 window_remaining=e.punish_until and e.punish_until-t or nil,swing_allowance=budget,

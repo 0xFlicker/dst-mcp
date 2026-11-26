@@ -4,6 +4,7 @@ const exclusion = {
   multiplayer_portal: [64, 'the spawn portal'], multiplayer_portal_moonrock: [64, 'the spawn portal'],
   rock_moon: [136, 'a witnessed moon boulder'], rock_moon_shell: [136, 'a witnessed moon boulder'],
   burntground: [136, 'scorched dirt in a boulder field'],
+  gravestone: [24, 'a visible gravestone'], mound: [24, 'a visible grave mound'],
   cave_entrance: [32, 'a cave mouth'], cave_entrance_open: [32, 'a cave mouth'],
 };
 export const baseLandmarks = new Set([...Object.keys(exclusion), 'wormhole', 'pigking']);

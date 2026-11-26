@@ -98,7 +98,15 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 36);
+    assert.equal(tools.length, 41);
+    const edgeWalk = tools.find(tool => tool.name === 'dst_follow_cave_edge');
+    assert.deepEqual(edgeWalk.inputSchema.required.sort(), ['void_x', 'void_z', 'x', 'z']);
+    for (const name of ['dst_cook_green_cap', 'dst_cook_blue_cap']) {
+      const cookCap = tools.find(tool => tool.name === name);
+      assert.deepEqual(cookCap.inputSchema.required.sort(), ['item_id', 'target_id']);
+    }
+    const playFlute = tools.find(tool => tool.name === 'dst_play_pan_flute');
+    assert.deepEqual(playFlute.inputSchema.required, ['item_id']);
     for (const name of ['dst_record_start', 'dst_record_status', 'dst_record_stop']) {
       assert.ok(tools.some(tool => tool.name === name));
     }
@@ -116,7 +124,7 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
         assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent[feature + '_enabled'], enabled);
       }
     }
-    for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
+    for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_feed_beefalo', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
     const bad = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'anything' } });
@@ -339,7 +347,7 @@ test('map inspection exposes world-bound coverage, search intent and isolated sa
   }
 });
 
-test('native light tools reject invalid requests and preserve action completion evidence', async () => {
+test('native light and Beefalo feeding tools preserve typed requests and action completion evidence', async () => {
   const bridge = new GameBridge();
   const server = createMcp(bridge);
   const client = new Client({ name: 'light-test', version: '1.0.0' });
@@ -352,9 +360,19 @@ test('native light tools reject invalid requests and preserve action completion 
     frame('frontend');
     assert.equal((await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1, z: 2 } })).isError, true);
     assert.equal((await client.callTool({ name: 'dst_ignite', arguments: { target_id: '17' } })).isError, true);
+    const feeding = { target_id: '17', item_id: '42' };
+    assert.equal((await client.callTool({ name: 'dst_feed_beefalo', arguments: feeding })).isError, true);
     frame('in_game');
     assert.equal((await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1 } })).isError, true);
     assert.equal((await client.callTool({ name: 'dst_ignite', arguments: { target_id: 'arbitrary_code' } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_feed_beefalo', arguments: { ...feeding, item_id: 'grass' } })).isError, true);
+    const offered = await client.callTool({ name: 'dst_feed_beefalo', arguments: feeding });
+    const feedId = offered.structuredContent.id;
+    assert.equal(offered.structuredContent.status, 'queued');
+    assert.deepEqual(frame('in_game').command, { id: feedId, verb: 'feed_beefalo', args: feeding, owner_id: feedId });
+    frame('in_game', [{ id: feedId, status: 'succeeded', result: { target_id: '17', consumed: 1 } }]);
+    const receipt = await client.callTool({ name: 'dst_action_status', arguments: { id: feedId } });
+    assert.equal(receipt.structuredContent.action.result.consumed, 1);
     const tossed = await client.callTool({ name: 'dst_toss_torch', arguments: { x: 1, z: 2 } });
     assert.equal(tossed.structuredContent.status, 'queued');
     const id = tossed.structuredContent.id;

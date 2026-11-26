@@ -35,6 +35,13 @@ test('nearest gold, roads and small dirt patches can coexist with an eligible si
   assert.match(surveyBaseSites(obs)(site).reason, /Mosaic/);
 });
 
+test('a visible grave keeps a permanent engine buffered even on otherwise suitable forest', () => {
+  const obs = state();
+  obs.structures = [mark('gravestone', 16)];
+  assert.match(surveyBaseSites(obs)(obs.recipes.researchlab2.placement).reason, /gravestone/);
+  assert.deepEqual(planSurvival(obs, goal).command, { verb: 'precraft', args: { recipe: 'researchlab2' } });
+});
+
 test('precraft in prototype range, carry the kit away from an unsuitable site, then place at a newly surveyed location', () => {
   const obs = state();
   obs.structures = [mark('multiplayer_portal', 30)];

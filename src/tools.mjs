@@ -109,6 +109,9 @@ export function createMcp(bridge) {
     x: coordinate, z: coordinate, avoid_webs: z.literal(true).optional().describe('Require a locally lit, revealed land segment clear of spider webbing. Use short steps along a labyrinth bridge edge.'),
     native_route: z.literal(true).optional().describe('Allow extra time at a standstill on a known detour. A ground click always uses native pathfinding.'),
   }, args => bridge.command('move_to', args));
+  register('dst_follow_cave_edge', 'Hold native directional walking against a locally visible cave boundary while moving sideways. Stage within 1.5 units of the edge before starting. Pass a nearby waypoint along the edge and a revealed point in the adjacent void to identify the outward side.', {
+    x: coordinate, z: coordinate, void_x: coordinate, void_z: coordinate,
+  }, args => bridge.command('follow_cave_edge', args));
   register('dst_harvest', 'Collect one visible natural resource or loose item. Requires an inventory increase; waits are reported by action status.', {
     target_id: entity,
   }, args => bridge.command('harvest', args));
@@ -149,6 +152,12 @@ export function createMcp(bridge) {
   register('dst_cook_meatballs', 'Cook one raw monster meat and three suitable fillers in an observed crock pot. The native action loads individual ingredients, starts cooking and confirms harvested meatballs in inventory. Use dst_eat to eat the meal.', {
     target_id: entity,
   }, args => bridge.command('cook_meatballs', args));
+  register('dst_cook_green_cap', 'Cook one carried raw green cap at a nearby lit fire. Verify the cooked cap in inventory before eating it with dst_eat.', {
+    item_id: entity, target_id: entity,
+  }, args => bridge.command('cook_green_cap', args));
+  register('dst_cook_blue_cap', 'Cook one carried raw blue cap at a nearby lit fire. Verify the cooked cap in inventory before eating it with dst_eat.', {
+    item_id: entity, target_id: entity,
+  }, args => bridge.command('cook_blue_cap', args));
   register('dst_unequip', 'Return an equipped item to inventory through its native action. An attached Slurper is released and verified on the ground.', {
     item_id: entity,
   }, args => bridge.command('unequip', args));
@@ -158,6 +167,12 @@ export function createMcp(bridge) {
   register('dst_eat', 'Eat one observed edible inventory item through its native action. The local survival planner chooses safe foods; manual calls select the item explicitly.', {
     item_id: entity,
   }, args => bridge.command('eat', args));
+  register('dst_play_pan_flute', 'Play a carried Pan Flute when an awake ordinary Splumonkey or bishop is visible within range. Verify the charge spent and read the newly sleeping target IDs before relying on the opening.', {
+    item_id: entity, use_last_charge: z.literal(true).optional(),
+  }, args => bridge.command('play_pan_flute', args));
+  register('dst_feed_beefalo', 'Offer one carried cut grass to a nearby observed Beefalo through the native action. Requires the grass count to fall by one. Check the animal’s movement separately before attempting to separate it from the herd.', {
+    target_id: entity, item_id: entity,
+  }, args => bridge.command('feed_beefalo', args));
   register('dst_attack', 'Engage an observed attackable target, including sanity shadows and clockworks. The client controls approach, attack timing and dodges. Explicit stop and manual input revoke control. A kill needs an observed death.', {
     target_id: entity,
   }, args => bridge.command('attack', args));
@@ -199,7 +214,9 @@ export function createMcp(bridge) {
   register('dst_play_status', 'Read startup timing, current child task, milestone outcomes and recent task failures for an automatic play session. Optionally wait up to 30 seconds. A survival day alone is not crafting completion.', {
     id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
   }, async ({ id, wait_ms }) => ({ play: await waitFor(() => bridge.play.status(id), wait_ms), state: bridge.snapshot() }));
-  register('dst_stop', 'Disarm automatic play, cancel its task/action, and release native player controls. No startup, task or play session resumes automatically after stop.', {}, () => bridge.command('stop', {}));
+  register('dst_stop', 'Disarm automatic play, cancel its task/action, and release native player controls. Optionally require the observed client session to still be current.', {
+    expected_session: z.string().min(1).max(128).optional(),
+  }, args => bridge.command('stop', args));
   register('dst_action_status', 'Read a native action result; optionally wait up to 30 seconds. Dispatch and animation are not completion.', {
     id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
   }, async ({ id, wait_ms }) => ({ action: await waitFor(() => bridge.action(id), wait_ms), state: bridge.snapshot() }));
