@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.18.52"
+local adapter_version = "0.18.53"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -217,6 +217,7 @@ function viewer.close(reason)
     if not viewer.widget then return end
     local widget, source = viewer.widget, viewer.source
     viewer.widget, viewer.source = nil, nil
+    viewer.capture_view = nil
     viewer.last_reason = reason
     viewer.last_duration = now() - viewer.opened
     viewer.cooldown = now() + (viewer.last_duration < 2 and 12 or 90)
@@ -287,8 +288,60 @@ function travel_camera.tick()
     end
 end
 
+function viewer.open(player, t, x, z)
+    local source = G.TheWorld.minimap
+    local controller = player.components.playercontroller
+    if not source or not source.MiniMap or source.MiniMap:IsVisible() or not controller:IsMapControlsEnabled() then return end
+    local widget = G.require("widgets/mapwidget")(player)
+    viewer.widget, viewer.opened, viewer.last_x, viewer.last_z, viewer.travelled = widget, t, x, z, 0
+    player.HUD:AddChild(widget)
+    widget:StopUpdating() -- MapWidget's update is for mouse dragging.
+    widget:SetClickable(false)
+    widget.bg:SetClickable(false)
+    widget.img:SetClickable(false)
+    widget.centerreticle:SetClickable(false)
+    widget.centerreticle:Hide()
+    viewer.source = source
+    source.MiniMap:ToggleVisibility()
+    widget:UpdateTexture()
+    viewer.count = viewer.count + 1
+    widget:MoveToFront()
+    return true
+end
+
+function viewer.capture_safe(player, t)
+    return viewer.safe and player and player.HUD and screen() == player.HUD and last_ack and t-last_ack <= 1
+        and not active and not emergency_light and not combat.encounter and not combat.paused
+        and not player:HasTag("moving") and player.components.playercontroller:IsEnabled()
+        and not player.components.playercontroller:IsBusy()
+end
+
+function viewer.capture_projection()
+    local view = viewer.capture_view
+    if not view or not viewer.widget or now() - viewer.opened < 0.35 or not viewer.capture_safe(G.ThePlayer, now()) then return end
+    local step, points = 32, {}
+    for _, offset in ipairs({{0, 0}, {step, 0}, {0, step}, {step, step}}) do
+        local x, z = view.x + offset[1], view.z + offset[2]
+        -- DST's own MapScreen uses these normalized coordinates about the screen center.
+        local u, v = viewer.widget:WorldPosToMapPos(x, z, 0)
+        points[#points + 1] = {x = x, z = z, u = u, v = v}
+    end
+    return {id = view.id, points = points}
+end
+
 function viewer.tick()
     local t, player = now(), G.ThePlayer
+    if viewer.capture_request then
+        if not viewer.capture_safe(player, t) then viewer.close("capture_unsafe"); return end
+        if not viewer.widget and viewer.last_capture ~= viewer.capture_request then
+            local x, _, z = player.Transform:GetWorldPosition()
+            if viewer.open(player, t, x, z) then
+                viewer.last_capture = viewer.capture_request
+                viewer.capture_view = {id = viewer.capture_request, x = x, z = z}
+            end
+        end
+        return
+    end
     if not viewer.safe or not viewer.walking(t) or active.verb ~= "move_to" then
         viewer.close("travel_interrupted")
         return
@@ -321,23 +374,7 @@ function viewer.tick()
     local framing = travel_camera.run
     if framing and (not framing.sampled or framing.turned and
         math.abs((G.TheCamera:GetHeading() - G.TheCamera:GetHeadingTarget() + 180) % 360 - 180) > 2) then return end
-    local source = G.TheWorld.minimap
-    local controller = player.components.playercontroller
-    if not source or not source.MiniMap or source.MiniMap:IsVisible() or not controller:IsMapControlsEnabled() then return end
-    local widget = G.require("widgets/mapwidget")(player)
-    viewer.widget, viewer.opened, viewer.last_x, viewer.last_z, viewer.travelled = widget, t, x, z, 0
-    player.HUD:AddChild(widget)
-    widget:StopUpdating() -- MapWidget's update is for mouse dragging.
-    widget:SetClickable(false)
-    widget.bg:SetClickable(false)
-    widget.img:SetClickable(false)
-    widget.centerreticle:SetClickable(false)
-    widget.centerreticle:Hide()
-    viewer.source = source
-    source.MiniMap:ToggleVisibility()
-    widget:UpdateTexture()
-    widget:MoveToFront()
-    viewer.count = viewer.count + 1
+    viewer.open(player, t, x, z)
 end
 
 function beard.container(player)
@@ -3642,8 +3679,14 @@ local function exchange()
             or stationary_light_at(observation.player.x, observation.player.z) ~= nil)
     end
     if not viewer.safe then viewer.close("unsafe") end
+    local projected, projection = pcall(viewer.capture_projection)
+    if not projected then
+        viewer.close("projection_error")
+        report_error("Viewer map projection: " .. tostring(projection))
+        projection = nil
+    end
     observation.viewer_map = {visible = viewer.widget ~= nil, count = viewer.count, last_close_reason = viewer.last_reason,
-        last_duration = viewer.last_duration, travel_distance = viewer.travelled}
+        last_duration = viewer.last_duration, travel_distance = viewer.travelled, capture = projection}
     started = G.walltime()
     local payload = json.encode_compliant({session = session, seq = seq, lifecycle = lifecycle(), observation = observation, results = results})
     sample.encode_ms = (G.walltime() - started) * 1000
@@ -3662,7 +3705,9 @@ local function exchange()
         catalog.query = response.recipe_query
         catalog.watch = response.recipe_watch or {}
         viewer.permitted = response.viewer_map_enabled == true
-        if not viewer.permitted then viewer.close("permission_ended") end
+        viewer.capture_request = response.map_capture_id
+        if viewer.capture_view and viewer.capture_view.id ~= viewer.capture_request then viewer.close("capture_ended") end
+        if not viewer.permitted and not viewer.capture_request then viewer.close("permission_ended") end
         travel_camera.permitted = response.viewer_camera_enabled == true
         if not travel_camera.permitted then travel_camera.run = nil end
         combat:control(response.control)
@@ -3764,7 +3809,7 @@ AddGamePostInit(function()
                 report_error("Travel camera update: " .. tostring(message))
             end
         end
-        if viewer.permitted then
+        if viewer.permitted or viewer.capture_request then
             local checked, message = pcall(viewer.tick)
             if not checked then
                 viewer.close("render_error")

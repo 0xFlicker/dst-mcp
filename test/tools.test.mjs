@@ -98,7 +98,7 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 41);
+    assert.equal(tools.length, 42);
     const edgeWalk = tools.find(tool => tool.name === 'dst_follow_cave_edge');
     assert.deepEqual(edgeWalk.inputSchema.required.sort(), ['void_x', 'void_z', 'x', 'z']);
     for (const name of ['dst_cook_green_cap', 'dst_cook_blue_cap']) {
@@ -110,6 +110,11 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
     for (const name of ['dst_record_start', 'dst_record_status', 'dst_record_stop']) {
       assert.ok(tools.some(tool => tool.name === name));
     }
+    const incident = tools.find(tool => tool.name === 'dst_capture_incident');
+    assert.deepEqual(incident.inputSchema.required, ['note']);
+    const capture = await client.callTool({ name: incident.name, arguments: { note: 'Disconnected fixture' } });
+    assert.equal(capture.isError, true);
+    assert.match(capture.structuredContent.error, /fresh client position/);
     assert.ok(tools.some(tool => tool.name === 'dst_drop_item'));
     assert.ok(tools.some(tool => tool.name === 'dst_wormhole_travel'));
     assert.ok(tools.some(tool => tool.name === 'dst_open_tumbleweed'));

@@ -185,6 +185,30 @@ export class GameBridge {
     return this.publicAction(job);
   }
 
+  recentActions(session) {
+    return [...this.actions.values()].filter(job => job.session === session)
+      .slice(-20).map(job => this.publicAction(job));
+  }
+
+  mapCaptureReady() {
+    return this.lifecycle === 'in_game' && !this.active && !this.tasks.active && !this.play.active
+      && !this.pendingStop && !this.localSuspended() && this.observation.player?.in_light === true
+      && !this.observation.player.moving && !this.observation.player.busy
+      && !this.observation.threats?.length && !this.observation.local_control?.encounter?.active;
+  }
+
+  requestMapCapture() {
+    if (!this.mapCaptureReady()) throw new Error('The native map requires a stationary, lit survivor clear of threats and active work.');
+    if (this.mapCapture?.expires > this.clock()) throw new Error('A native map capture is already in progress.');
+    const id = randomUUID();
+    this.mapCapture = { id, session: this.session, expires: this.clock() + 6000 };
+    return id;
+  }
+
+  releaseMapCapture(id) {
+    if (this.mapCapture?.id === id) this.mapCapture = null;
+  }
+
   queueStop(owner = this.ownerId(), actionId) {
     if (!actionId) this.guardOwner = null;
     this.pendingStop = { session: this.session, owner_id: owner ?? this.observation.local_control?.owner_id ?? null, actionId };
@@ -482,9 +506,12 @@ export class GameBridge {
     const query = this.recipeQueries.values().next().value;
     if (query?.watch) tracked.push(query.watch);
     const viewerTravel = this.viewerTravelAllowed();
+    const mapCapture = this.mapCapture;
     return { ack_seq: data.seq, command, control: this.control(),
       viewer_map_enabled: this.viewerMapEnabled && viewerTravel && job.verb === 'move_to',
       viewer_camera_enabled: this.viewerCameraEnabled && viewerTravel,
+      ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
+        ? { map_capture_id: mapCapture.id } : {}),
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request };
   }
 }

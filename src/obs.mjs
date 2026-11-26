@@ -4,6 +4,28 @@ import { readFile } from 'node:fs/promises';
 const configFile = new URL('../.local/obs-portable/config/obs-studio/plugin_config/obs-websocket/config.json', import.meta.url);
 const digest = text => createHash('sha256').update(text).digest('base64');
 
+export async function captureRecordingFrame(call) {
+  const { currentProgramSceneName: scene } = await call('GetCurrentProgramScene');
+  if (!scene) throw new Error('OBS did not report its active DST scene.');
+  const before = await call('GetRecordStatus');
+  if (!before.outputActive || before.outputPaused) throw new Error('Start or resume the DST recording before capturing an incident.');
+  const { imageData } = await call('GetSourceScreenshot', { sourceName: scene, imageFormat: 'png', imageWidth: 1280 });
+  const capturedAt = new Date().toISOString();
+  const after = await call('GetRecordStatus');
+  if (!after.outputActive || after.outputPaused || !Number.isFinite(before.outputDuration)
+    || !Number.isFinite(after.outputDuration) || after.outputDuration < before.outputDuration) {
+    throw new Error('The OBS recording changed during incident capture.');
+  }
+  const prefix = 'data:image/png;base64,';
+  if (typeof imageData !== 'string' || !imageData.startsWith(prefix)) throw new Error('OBS did not return a PNG frame.');
+  const frame = Buffer.from(imageData.slice(prefix.length), 'base64');
+  if (frame.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('OBS returned an invalid PNG frame.');
+  return { frame, scene, captured_at: capturedAt, recording: {
+    offset_ms: Math.round((before.outputDuration + after.outputDuration) / 2),
+    before_ms: before.outputDuration, after_ms: after.outputDuration,
+  } };
+}
+
 // One authenticated OBS v5 session per operation. Closing the socket leaves
 // the recording running independently of MCP client connections.
 export async function withRecorder(operation) {

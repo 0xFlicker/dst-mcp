@@ -357,6 +357,10 @@ The operator observed walking interrupted by small position jumps on the Mac. Th
 
 Use `dst_record_start`, `dst_record_status`, and `dst_record_stop` to control recording. Stop returns `outputPath`. This PC's portable OBS instance saves game video and DST process audio to `F:/dst-videos`. The recorder runs independently of Wilson and continues across MCP connections.
 
+During an active recording, call `dst_capture_incident` with a short `note` describing what happened. It returns the path to an incident manifest under `.local/incidents/`, along with the OBS frame, a rendered map of witnessed terrain around Wilson, the map data, and up to 20 recent native action receipts from that session. The manifest records the estimated recording offset in milliseconds and the before/after OBS readings that bound it. Share the manifest path with the reviewing agent and add the finalized video path from `dst_record_stop` when available. Capturing leaves recording and gameplay control in place.
+
+Set `native_map: true` while Wilson is stationary, lit, and clear of threats or active work. The client briefly shows DST's map in the HUD and returns its projection for an aligned OBS frame. The overlay shades sampled land and blocked cells, hatches mixed cells, and draws only witnessed walking edges. The manifest includes the native map's separate recording offset. If the map view is interrupted, the ordinary incident still saves with the reason.
+
 If the recorder is closed, start the configured portable copy from the repository root:
 
 ```powershell
