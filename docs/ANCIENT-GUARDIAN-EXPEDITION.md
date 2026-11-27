@@ -56,6 +56,18 @@ Use native actions for gameplay. If an action is missing, reach a safe stop and 
 
 On Windows, 542 of 544 local tests passed, including all four installed-game Lua harnesses. Two platform-specific symlink tests skipped and none failed. The [trial queue](ANCIENT-GUARDIAN-TODO.md) records the Steam checks for passage, combat timing, provisioning and rendered performance.
 
+### Observations for the next expedition
+
+Collect these when they occur during useful travel. Keep Lag Compensation OFF and record encounter times against the expedition video.
+
+| Watch for | Evidence to retain |
+|---|---|
+| Idle frog, lone Slurper or damaged knight | Record the original waypoint, movement inputs and actual landing. At a knight passage try the next dry leg when defense releases movement. If the adjacent shore stalls Wilson, record the changed bearing, footing and web contact. |
+| Ruins hazards and clockworks | Record the witnessed fissure or Nightmare Light, cycle, Ruins variant and usable footing. For a bishop and knight together, check the landing against both strikes. If a rook joins, capture separation. |
+| Catcoons and butterflies | With food already packed, observe a short hunt, the drop collected and the interrupted work resuming. Record all attacked IDs when neutral neighbors are near a catcoon. |
+| Newly visible pickups and routine provisions | When a source appears mid-walk, record the waypoint, shopping choice and estimated extra distance, actual inventory change and where Wilson goes next. Watch freshness, meal choices and the replacement ham-bat reserve over ordinary travel. |
+| Windows performance and Guardian arrival | Collect timings in the background during trials or travel. Record unnecessary stops, input count, time to forward progress, damage and available rendered frame times. At the living Guardian retain the sighting, zero attack attempts, confirmed Master and Caves saves and recording. |
+
 ## 2. Explore and fund the first science visit
 
 Gather twigs in the starting patch and collect reachable loose flint as you walk. Put the first two flint toward a pickaxe so Wilson can mine for more flint and gold. Spend the next flint on the axe for logs. Use loose twigs before chopping twiggy trees. If first light is urgent, keep its materials ready and make the torch before taking a longer flint detour. Retain two grass and two twigs for a replacement. Use partial tools first. Take reachable grass, saplings, loose supplies and food, including pumpkins, while moving toward new ground. Walk near grass geckos for shed grass, open tumbleweeds, and use untried wormholes. Mark where Wilson actually emerges and explore outward.
