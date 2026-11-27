@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.0"
+local adapter_version = "0.19.11"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -1132,6 +1132,7 @@ local function observe()
         available_characters = {"wilson"},
     }
     state.adapter.performance = performance
+    if combat and combat.encounter and combat.encounter.trial_recovery then state.adapter.client_clock = now() end
     state.adapter.frame_timing = frame_timing
     state.adapter.position_timing = position_timing
     if active and active.verb == "attack" then
@@ -1672,9 +1673,10 @@ function beard.start(command)
     error("The requested stack is no longer in the indicated storage")
 end
 
-local function native_item_action(item, wanted)
+local function native_item_action(item, wanted, trial_recovery)
     local player, controller = require_player()
-    if controller:IsBusy() then error("Player is busy; wait for the current animation") end
+    local attacking = trial_recovery and wanted == "EQUIP" and not controller.locomotor and player:HasTag("attack")
+    if controller:IsBusy() and not attacking then error("Player is busy; wait for the current animation") end
     local inv = player.replica.inventory
     if inventory_busy(player) then error("Inventory action is busy; wait for native crafting or item transfer to finish") end
     if inv:GetActiveItem() then error("Put away the active cursor item before using inventory items") end
@@ -2702,6 +2704,26 @@ combat = new_combat({
     end,
     equip_weapon = function(item)
         native_item_action(item, "EQUIP")
+    end,
+    trial_weapon = function()
+        local item = G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        if not item then return nil end
+        local classified=item.prefab=="spear" and item.replica and item.replica.inventoryitem and item.replica.inventoryitem.classified
+        local percent=classified and classified.percentused and classified.percentused:value()
+        return {id=tostring(item.GUID),prefab=item.prefab,wear=percent and percent~=255 and percent or nil}
+    end,
+    trial_swap = function()
+        local inv = G.ThePlayer.replica.inventory
+        local held = inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        if not held or not weapons[held.prefab] then return end
+        for _, candidate in pairs(inv:GetItems()) do
+            local replica = candidate.replica.inventoryitem
+            local uses = replica and replica.classified and replica.classified.percentused
+            if candidate ~= held and candidate.prefab == held.prefab and (not uses or uses:value() ~= 0) then
+                native_item_action(candidate, "EQUIP", true)
+                return tostring(candidate.GUID)
+            end
+        end
     end,
     recover_light = function(e,id)
         local light_id = tostring(id)
@@ -3821,7 +3843,11 @@ local function execute(command)
             job.deadline = now() + 5
             hunt_butterfly(job, target, action)
         elseif command.verb == "attack" then
-            if args.short_hunt or not combat_species[target.prefab] then job.deadline = now() + 5; job.short_hunt = true end
+            if args.short_hunt or not combat_species[target.prefab] then
+                job.short_hunt = true
+                if target.prefab ~= "mole" then job.deadline = now() + 5 end
+            end
+            job.trial_recovery = args.trial_recovery
             combat:begin(job, target)
             combat_update()
         else

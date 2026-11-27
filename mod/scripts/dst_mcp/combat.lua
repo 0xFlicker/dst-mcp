@@ -268,6 +268,7 @@ DST_MCP_Combat = function(api)
             health_before = player.replica.health:GetCurrent(), health = player.replica.health:GetCurrent(),
             started_at = api.now(), deadline = job and job.deadline or api.now() + 120,
             origin_x = x, origin_z = z, cycle_swings = 0, opening = not (profiles[target.prefab] or {}).shadow, avoidance_prefabs = {}}
+        e.trial_recovery = job and job.trial_recovery
         self.encounter = e
         local initial_profile = profiles[target.prefab] or {}
         e.bat_passage = not job and cave_bat_travel(target)
@@ -287,7 +288,8 @@ DST_MCP_Combat = function(api)
                 e.avoidance,e.disengaging,e.avoidance_prefabs[target.prefab]=true,true,true
             elseif flag=="hostile" and (reason=="target override" or reason=="prefab override") then
                 self.attempted_hunts[target.GUID]=true
-                e.policy_hunt=true; e.avoidance,e.disengaging=false,false; e.avoidance_prefabs={}; e.deadline=api.now()+5
+                e.policy_hunt=true; e.avoidance,e.disengaging=false,false; e.avoidance_prefabs={}
+                if target.prefab~="mole" then e.deadline=api.now()+5 end
             end
         end
         local first=remember(e, target)
@@ -400,6 +402,31 @@ DST_MCP_Combat = function(api)
             e.move_x, e.move_z, e.move_retry, e.bait_stopped = x, z, t + 0.35, false
             event("walk_requested",{x=x,z=z,phase=e.phase,distance=e.distance})
             return true
+        end
+        return false
+    end
+    local function recovery_step(e, mobs, struck, target, px, pz)
+        local dx,dz=px-struck.x,pz-struck.z
+        local gap=distance(0,0,dx,dz)
+        if gap<=0.1 then return false end
+        local lights=api.lights()
+        local angle=math.min(0.4,0.65/gap)
+        if e.trial_recovery=="step" and target.prefab=="beefalo" and e.phase=="punish" then
+            local combat=G.ThePlayer.replica.combat
+            local reach=combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0)
+            local ratio=math.max(gap,math.min(gap+0.55,reach-0.25))/gap
+            dx,dz=dx*ratio,dz*ratio
+        end
+        local others={}
+        for _,other in ipairs(mobs) do
+            if other~=struck.entity then others[#others+1]=other end
+        end
+        for _,side in ipairs({1,-1}) do
+            local c,s=math.cos(angle),side*math.sin(angle)
+            local x,z=struck.x+dx*c-dz*s,struck.z+dx*s+dz*c
+            if api.ground(px,pz,x,z,lights,target.prefab=="mole")
+                and not api.escape_webbed(x,z) and api.clearance(others,px,pz,x,z)
+                and move(e,x,z,true,true) then return true end
         end
         return false
     end
@@ -1364,7 +1391,7 @@ DST_MCP_Combat = function(api)
             end
             if best and best.webbed or not best and (e.avoidance_stalls or e.clockwork_escape or e.spider_escape or e.avoidance_prefabs.killerbee or e.avoidance_prefabs.monkey
                 or e.avoidance_prefabs.slurper or e.avoidance_prefabs.worm
-                or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.beak_escape) then
+                or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.avoidance_prefabs.hound or e.beak_escape) then
                 -- A shore pocket may have its only exit behind the initial
                 -- heading. Find a short revealed leg with room to turn inland.
                 local flank
@@ -1520,6 +1547,14 @@ DST_MCP_Combat = function(api)
             route = {id=id, waypoint={x=gx,z=gz}, px=px,pz=pz, rejected={}, maneuver="continue"}
             self.route=route
         end
+        -- A native hit reaction can lock input between a blocked leg and its
+        -- replacement. Retain the current goal until we can actually issue it.
+        if player.components.playercontroller:IsBusy() or player:HasTag("busy") then
+            if route.maneuver=="continue" and not route.leg then route.resume_after_busy=true end
+            return true
+        end
+        local resume_after_busy=route.resume_after_busy and not player:HasTag("moving")
+        route.resume_after_busy=nil
         local dx,dz = px-route.px,pz-route.pz
         local step = distance(0,0,dx,dz)
         if step>0.05 and step<4 and not route.leg then route.dx,route.dz=dx/step,dz/step end
@@ -1618,7 +1653,11 @@ DST_MCP_Combat = function(api)
             ahead=limiting(px+hx*horizon,pz+hz*horizon)
         end
         if not ahead then
-            if not hard and (leg or route.maneuver=="blocked" or route.maneuver=="lantern_strike") then api.resume_walk(); route.changed_at=t end
+            if not hard and (leg or resume_after_busy or route.maneuver=="blocked" or route.maneuver=="lantern_strike") then
+                api.resume_walk()
+                route.changed_at=t
+                if resume_after_busy then event("passage_resumed_after_busy",{x=gx,z=gz}) end
+            end
             route.maneuver,route.limiter,route.flank_count="continue",nil,0
             return not hard
         end
@@ -1685,6 +1724,31 @@ DST_MCP_Combat = function(api)
         end
         if player.replica.health:GetCurrent() <= 0 then self:cancel("Player has no health", "failed"); return end
         local px,_,pz = player.Transform:GetWorldPosition()
+        local trial = self.encounter
+        if trial and trial.trial_recovery then
+            local cooldown = player.replica.combat:InCooldown()
+            if trial.trial_cooldown and not cooldown then
+                event("native_cooldown_released", {swing_id=trial.attempts, hand=api.trial_weapon(), guard_until=trial.next_attack,
+                    attacking=player:HasTag("attack")})
+            end
+            trial.trial_cooldown = cooldown
+            if trial.trial_swap_id then
+                local hand=api.trial_weapon()
+                if hand and hand.id==trial.trial_swap_id then
+                    event("recovery_swap_observed", {swing_id=trial.trial_swap_swing, hand=hand})
+                    trial.trial_swap_id=nil
+                end
+            end
+            local step=trial.trial_step
+            if step then
+                local displacement=distance(px,pz,step.x,step.z)
+                if displacement>=0.1 or t-step.at>=0.35 then
+                    event("recovery_step_observed", {swing_id=step.swing_id, x=px, z=pz, displacement=displacement,
+                        moving=player:HasTag("moving")})
+                    trial.trial_step=nil
+                end
+            end
+        end
         if evade_falling_debris(px, pz, t) then return end
         local previous=self.last_lantern_target and G.Ents[self.last_lantern_target]
         if previous and api.visible(previous) and player:GetDistanceSqToInst(previous)>5^2 then
@@ -1740,8 +1804,33 @@ DST_MCP_Combat = function(api)
             if not e then return end
         end
         local primary = G.Ents[e.target_id]
-        if (e.policy_hunt or e.job and e.job.short_hunt) and (t>=e.deadline or not primary or not api.visible(primary)
-            or primary:HasTag("noattack") or player:GetDistanceSqToInst(primary)>8^2) then
+        local short_hunt = e.policy_hunt or e.job and e.job.short_hunt
+        local obscured = short_hunt and (not primary or not api.visible(primary) or primary:HasTag("noattack"))
+        if short_hunt and e.prefab=="mole" and obscured and not e.disengaging and t<e.deadline then
+            e.mole_burrow_since=e.mole_burrow_since or t
+            local last=e.opponents[e.target_id]
+            if last and not last.dead and not (primary and primary:HasTag("isdead"))
+                and t-e.mole_burrow_since<5 and distance(px,pz,last.x,last.z)<=8 and not api.safety() then
+                vicinity=vicinity or api.nearby()
+                local unsafe=false
+                for _,mob in ipairs(vicinity) do
+                    if mob~=player and mob~=primary and api.visible(mob) and player:GetDistanceSqToInst(mob)<10^2
+                        and threat(mob,player) then unsafe=true; break end
+                end
+                if not unsafe then
+                    if e.phase~="reacquire" then
+                        api.stop()
+                        e.swing_at,e.swing_seen,e.swing_target_id=nil,false,nil
+                        phase(e,"reacquire","wait for the same mole to surface inside the short hunt")
+                    end
+                    return
+                end
+            end
+        elseif short_hunt and e.prefab=="mole" and e.phase=="reacquire" and not obscured then
+            e.mole_burrow_since=nil
+            phase(e,"approach","the same mole surfaced again")
+        end
+        if short_hunt and (t>=e.deadline or obscured or player:GetDistanceSqToInst(primary)>8^2) then
             e.disengaging=true
             if not primary or not api.visible(primary) or not targeting(primary,player) then complete(e); return end
         end
@@ -2396,6 +2485,7 @@ DST_MCP_Combat = function(api)
                 e.swing_seen_at=t
                 e.swing_seen=true; e.observed_swings=e.observed_swings+1
                 if e.knight_swing then e.knight_swing_started=t end
+                if e.trial_recovery then e.trial_spear_hand=api.trial_weapon() end
                 if not e.swing_target_id or e.swing_target_id==e.target_id then e.cycle_swings=e.cycle_swings+1 end
                 event("swing_observed",{target_id=tostring(e.swing_target_id or e.target_id),cycle_swings=e.cycle_swings})
             end
@@ -2417,7 +2507,7 @@ DST_MCP_Combat = function(api)
             -- Release the backswing only after the same target shows a new hit or
             -- Wilson's same axe reports a use. Preserve the native attack deadline.
             if e.swing_seen and e.swing_at and not e.recovery_cancelled and not escaping
-                and not e.knight_swing and not (pressure and e.swing_axe) and not e.shadow_opening then
+                and not e.knight_swing and (e.trial_recovery or not (pressure and e.swing_axe)) and not e.shadow_opening then
                 register_axe_use(e)
                 local struck=e.opponents[e.swing_target_id]
                 local hit=struck and struck.hit_at and struck.hit_at>e.swing_at and struck.hit_at>=(e.swing_seen_at or e.shadow_swing_seen_at or math.huge)
@@ -2427,36 +2517,55 @@ DST_MCP_Combat = function(api)
                             and (targeting(other,struck.entity) or other:HasTag("attack")) then hit=false; break end
                     end
                 end
-                if struck and (e.swing_registered or hit) then
+                local spear_wear=false
+                local before=e.trial_spear_hand
+                if e.trial_recovery and before and before.prefab=="spear" then
+                    local hand=api.trial_weapon()
+                    e.trial_spear_hand=hand
+                    -- Sample successive replica values. A change before the
+                    -- earliest plausible impact is not evidence for this swing.
+                    spear_wear=hand and hand.id==before.id and before.wear and hand.wear
+                        and before.wear-hand.wear==1 and t-(e.swing_seen_at or t)>=melee_release_delay-1/30
+                end
+                if struck and (e.swing_registered or hit or spear_wear) then
                     e.recovery_cancelled=true
-                    local recovery="hold_position"
-                    local dx,dz=px-struck.x,pz-struck.z
-                    local gap=distance(0,0,dx,dz)
-                    local lights=api.lights()
-                    -- Take a short step around the target without giving up melee
-                    -- reach. A WALKTO at Wilson's feet also releases the swing.
-                    local moved=false
-                    if not incoming and gap>0.1 then
-                        local angle=math.min(0.4,0.65/gap)
-                        local others={}
-                        for _,other in ipairs(mobs) do
-                            if other~=struck.entity then others[#others+1]=other end
+                    if e.trial_recovery then
+                        if e.trial_recovery=="step" and e.prefab=="beefalo" and e.phase=="punish"
+                            and e.cycle_swings==profiles.beefalo.hits and struck==target and not incoming then
+                            e.beefalo_sixth_confirmed_window=e.punish_until
                         end
-                        for _,side in ipairs({1,-1}) do
-                            local c,s=math.cos(angle),side*math.sin(angle)
-                            local x,z=struck.x+dx*c-dz*s,struck.z+dx*s+dz*c
-                            if api.ground(px,pz,x,z,lights,target.prefab=="mole")
-                                and not api.escape_webbed(x,z) and api.clearance(others,px,pz,x,z)
-                                and move(e,x,z,true,true) then
-                                moved,recovery=true,"step"
-                                break
-                            end
+                        local hand=api.trial_weapon()
+                        local source=e.swing_registered and "axe_use" or spear_wear and "spear_wear" or "target_hit"
+                        event("recovery_hit_confirmed", {swing_id=e.attempts, target_id=tostring(e.swing_target_id), source=source,
+                            hand=hand, x=px, z=pz, distance=e.distance})
+                        local maneuver, swapped = "natural", nil
+                        local final_tallbird_swing=e.prefab=="tallbird" and e.phase=="punish"
+                            and e.cycle_swings>=profiles.tallbird.hits
+                        if incoming or struck.dead or not struck.visible or struck~=target then
+                            maneuver=incoming and "passed_for_dodge" or "passed_for_target"
+                        elseif final_tallbird_swing and e.trial_recovery~="natural" then
+                            maneuver="natural_before_bait"
+                        elseif e.trial_recovery=="step" then
+                            maneuver=recovery_step(e,mobs,struck,target,px,pz) and "step" or "step_unavailable"
+                            if maneuver=="step" then e.trial_step={x=px,z=pz,at=t,swing_id=e.attempts} end
+                        elseif e.trial_recovery=="swap" then
+                            local ok, requested = dispatch(e,api.trial_swap)
+                            swapped = ok and requested or nil
+                            maneuver = swapped and "swap_requested" or "swap_unavailable"
+                            if swapped then e.trial_swap_id,e.trial_swap_swing=swapped,e.attempts end
                         end
+                        event("recovery_experiment", {swing_id=e.attempts, target_id=tostring(e.swing_target_id), maneuver=maneuver,
+                            hand=hand, requested_item_id=swapped, x=px, z=pz, distance=e.distance, guard_until=e.next_attack})
+                        if maneuver=="step" or swapped then return end
+                    else
+                        local recovery="hold_position"
+                        -- Take a short step around the target without giving up melee
+                        -- reach. A WALKTO at Wilson's feet also releases the swing.
+                        if not incoming and recovery_step(e,mobs,struck,target,px,pz) then recovery="step" else api.stop() end
+                        event("hit_recovery_cancel",{target_id=tostring(e.swing_target_id),maneuver=recovery,
+                            evidence=e.swing_registered and "axe_use" or "target_hit",ready_at=e.next_attack})
+                        return
                     end
-                    if not moved then api.stop() end
-                    event("hit_recovery_cancel",{target_id=tostring(e.swing_target_id),maneuver=recovery,
-                        evidence=e.swing_registered and "axe_use" or "target_hit",ready_at=e.next_attack})
-                    return
                 end
             end
             if pressure or e.knight_swing then
@@ -2481,7 +2590,10 @@ DST_MCP_Combat = function(api)
                         e.swing_axe,e.swing_registered=axe,false
                         e.swing_queued,e.queue_after_registered=true,true
                         e.swing_last_animation,e.swing_last_frame=cue(player)
-                        event("attack_requested",{target_id=tostring(target.id),queued=true,phase=e.phase,distance=e.distance})
+                        if e.trial_recovery then e.recovery_cancelled=false end
+                        event("attack_requested",{target_id=tostring(target.id),queued=true,phase=e.phase,distance=e.distance,
+                            swing_id=e.trial_recovery and e.attempts or nil, hand=e.trial_recovery and api.trial_weapon() or nil,
+                            x=e.trial_recovery and px or nil, z=e.trial_recovery and pz or nil})
                     end
                 end
             end
@@ -2650,7 +2762,21 @@ DST_MCP_Combat = function(api)
                 event("punish_window",{until_at=window,remaining=window-t,distance=e.distance})
             end
         end
-        local can_swing=target.prefab=="mole" and not target.entity:HasTag("noattack") or profile.rook or profile.bishop or profile.knight and target.animation=="taunt"
+        local extra_beefalo_swing=false
+        if e.trial_recovery=="step" and e.prefab=="beefalo" and not e.herd_stats and e.phase=="punish"
+            and e.cycle_swings==profile.hits and e.punish_until and e.beefalo_sixth_confirmed_window==e.punish_until
+            and e.distance>=1.7 and e.distance<=player.replica.combat:GetAttackRangeWithWeapon()+target.entity:GetPhysicsRadius(0) then
+            -- Allow the extra hit only when there is time to reach the bait distance
+            -- before the projected impact of the next observed attack cycle.
+            local retreat=profile.bait_range-e.distance
+            local earliest=math.max(t,e.next_attack or t)
+            if earliest+melee_release_delay+retreat/6+0.1<e.punish_until+profile.strike then
+                local dx,dz=px-target.x,pz-target.z
+                local scale=retreat/e.distance
+                extra_beefalo_swing=api.ground(px,pz,px+dx*scale,pz+dz*scale,api.lights(),true)
+            end
+        end
+        local can_swing=extra_beefalo_swing or target.prefab=="mole" and not target.entity:HasTag("noattack") or profile.rook or profile.bishop or profile.knight and target.animation=="taunt"
             or pressure or e.opening or spider_lock or taunt_opening or e.phase=="punish" and e.cycle_swings<profile.hits
             and t+budget<(e.punish_until or 0)
         local shadow_opening=profile.shadow and not e.pending_shadow_use and not target.shadow_entry_spent
@@ -2809,7 +2935,10 @@ DST_MCP_Combat = function(api)
             e.next_attack=t+math.max(0.4,player.replica.combat:MinAttackPeriod())
             event("attack_requested",{target_id=tostring(mob.GUID),distance=e.distance,phase=e.phase,
                 window_remaining=e.punish_until and e.punish_until-t or nil,swing_allowance=budget,
-                repeat_swing=repeat_swing,buffered_approach=buffered_approach,taunt_opening=taunt_opening})
+                swing_id=e.trial_recovery and e.attempts or nil, hand=e.trial_recovery and api.trial_weapon() or nil,
+                x=e.trial_recovery and px or nil, z=e.trial_recovery and pz or nil,
+                repeat_swing=repeat_swing,extra_beefalo_swing=extra_beefalo_swing or nil,
+                buffered_approach=buffered_approach,taunt_opening=taunt_opening})
         end
     end
     return self

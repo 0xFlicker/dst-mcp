@@ -25,6 +25,63 @@ test('trial requires observed ordinary loadout, prediction off and real durabili
   assert.throws(() => verifyLoadout(observation), /OFF/);
 });
 
+test('trial waits for replicated arrival protection to end before returning control', async () => {
+  const playing = { connected: true, lifecycle: 'in_game', session: 'restored', observation: observed() };
+  const protectedPlayer = { ...playing.observation.player, spawn_protected: true };
+  const snapshots = [{ ...playing, observation: { ...playing.observation, player: protectedPlayer } }, playing];
+  const trial = Object.assign(Object.create(CombatTrial.prototype), {
+    server: {},
+    observe: async () => {
+      assert.ok(snapshots.length, 'unexpected poll');
+      return snapshots.shift();
+    },
+  });
+  assert.equal(await trial.ensureJoined({ previousSession: 'prior' }), playing);
+  assert.equal(snapshots.length, 0);
+});
+
+test('nightmare passage waits for the replicated lantern kit before spawning and retains its observed waypoint', async () => {
+  const storage = await mkdtemp(join(tmpdir(), 'dst-passage-test-'));
+  try {
+    const adapter = /local adapter_version = "([^"]+)"/.exec(await readFile(join(projectRoot, 'mod/modmain.lua'), 'utf8'))[1];
+    const baseline = observed();
+    Object.assign(baseline, { adapter: { version: adapter }, world: { phase: 'day' } });
+    Object.assign(baseline.player, { x: 10, z: 20 });
+    const kit = { ...baseline, world: { phase: 'night' }, inventory: {
+      counts: { lantern: 1, torch: 1, twigs: 2, cutgrass: 2, carrot: 7 },
+      equipped: { hands: { prefab: 'lantern', percent: 1 }, body: baseline.inventory.equipped.body },
+    } };
+    const state = { connected: true, session: 'passage', lifecycle: 'in_game', runtime_build: await computeRuntimeBuild() };
+    const snapshots = [baseline, baseline, kit, kit];
+    const operations = [];
+    const trial = Object.assign(Object.create(CombatTrial.prototype), {
+      manifest: { storage_root: storage, run_id: 'owned', baseline: { snapshot_id: 3 } },
+      observe: async () => ({ ...state, observation: snapshots.shift() }),
+      server: { request: async request => {
+        operations.push(request.op);
+        if (request.op === 'trial_spawn') assert.deepEqual(snapshots, [kit]);
+        return request.op === 'trial_score' ? { damage: 0, x: 900, z: 900 } : {};
+      } },
+      call: async (name, args) => {
+        if (name === 'dst_record_status') return { outputActive: true };
+        if (name === 'dst_task_start') {
+          assert.deepEqual(args.goal.waypoints, [{ x: 28, z: 20 }]);
+          assert.deepEqual(args.mob_policy, { prefabs: { terrorbeak: 'safe' } });
+          return { id: 'travel' };
+        }
+        assert.equal(name, 'dst_task_status');
+        return { task: { id: 'travel', status: 'succeeded' }, state: { ...state, observation: {
+          ...kit, player: { ...kit.player, x: 28 },
+        } } };
+      },
+      onProgress() {},
+    });
+    const result = await trial.passage('nightmare_safe', { distance: 18, bearing: 0 });
+    assert.equal(result.outcome, 'arrived');
+    assert.deepEqual(operations, ['trial_passage_kit', 'trial_spawn', 'trial_score', 'trial_end', 'checkpoint']);
+  } finally { await rm(storage, { recursive: true, force: true }); }
+});
+
 test('actor selects only visible, attackable scenario targets, never evaluator fixtures', () => {
   assert.equal(selectObservedTarget({ evaluator: { targets: [{ target_id: 'oracle', prefab: 'spider', distance: 1 }] } }, 'spider'), null);
   const targets = [

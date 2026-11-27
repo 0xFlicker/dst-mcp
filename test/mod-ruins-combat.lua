@@ -23,7 +23,7 @@ local function fixture(staged)
     p.replica.health={GetCurrent=function() return 150 end}
     p.replica.combat={GetAttackRangeWithWeapon=function() return 2 end, MinAttackPeriod=function() return 0.4 end,
         InCooldown=function() return f.cooldown or false end, CanTarget=function(_,m) return m.targetable~=false end}
-    p.components={playercontroller={IsBusy=function() return false end}}
+    p.components={playercontroller={IsBusy=function() return f.busy or false end}}
     G.ThePlayer,G.TheWorld=p,{}
     local function noop() end
     local actor=env.DST_MCP_Combat({
@@ -55,7 +55,7 @@ local function fixture(staged)
         end,
         ready_shadows=staged and function() return true end,
         ready_attack=staged and function() return true end,
-        resume_walk=function() f.resumed={x=p.x,z=p.z} end,
+        resume_walk=function() f.resumed={x=p.x,z=p.z}; f.resume_count=(f.resume_count or 0)+1 end,
         blocked_walk=function(limiter) f.limiter=limiter end,
         travel_goal=function() if f.goal then return f.goal.x,f.goal.z end end,
         recent_walk=function() return f.recent_walk end,
@@ -65,6 +65,8 @@ local function fixture(staged)
         protect=function() f.protected=(f.protected or 0)+1 end,
         light=function() f.light_requested=true end,
         axe_state=function() return f.axe_percent and {id=42,percent=f.axe_percent} end,
+        trial_weapon=function() return {id=f.hand or "42",prefab=f.weapon or "axe",wear=f.wear} end,
+        trial_swap=function() f.swaps=(f.swaps or 0)+1; return "43" end,
         attack=function(m) f.strikes[#f.strikes+1]={id=m.GUID} end,
         attack_held=function(m) f.strikes[#f.strikes+1]={id=m.GUID,held=true} end,
         recover_light=function(_,id) f.light_to_recover=id; return id==f.recovered_light end,
@@ -83,7 +85,7 @@ local function fixture(staged)
     end
     f.start=function(m)
         actor:control({bridge_id="fixture",owner_id="trial",intent="run"})
-        actor:begin({id="trial",target_id=m.GUID,deadline=180},m)
+        actor:begin({id="trial",target_id=m.GUID,deadline=f.deadline or 180,short_hunt=f.short_hunt,trial_recovery=f.trial_recovery},m)
     end
     f.tick=function(seconds) f.time=f.time+(seconds or 0.1); actor:update() end
     f.player,f.actor=p,actor
@@ -123,6 +125,38 @@ for _,reverse in ipairs({false,true}) do
     f.tick(0.2)
     local passage=f.actor:snapshot().passage
     assert(f.resumed.x==alternate.x and f.resumed.z==alternate.z and passage.waypoint.x==12 and not passage.defense_owns_movement)
+end
+
+do
+    local f=fixture(true)
+    f.goal,f.passing={x=12,z=0},true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    local frog=f.add("frog",2)
+    frog.anim,frog.tags.attack="atk_pre",true
+    f.busy=true
+    f.tick()
+    assert(#f.moves==0 and not f.resumed,"Defer a passage replacement while a hit locks native input")
+    f.busy=false
+    f.tick()
+    assert(#f.moves==1 and f.actor:snapshot().passage.maneuver=="flank")
+    assert(f.actor:snapshot().passage.waypoint.x==12,"Retain the original waypoint through the hit reaction")
+end
+
+for _,moving in ipairs({false,true}) do
+    local f=fixture(true)
+    f.goal,f.passing={x=12,z=0},true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.player.x=2
+    f.tick()
+    f.busy=true
+    f.tick()
+    f.tick()
+    assert(not f.resume_count,"Do not dispatch a replacement while native input is busy")
+    f.busy,f.player.tags.moving=false,moving
+    f.tick()
+    f.tick()
+    assert((f.resume_count or 0)==(moving and 0 or 1),"Reissue the same interrupted passage once only if the native walk stopped")
+    assert(f.actor:snapshot().passage.waypoint.x==12)
 end
 
 for _,flag in ipairs({"safe","ignore"}) do
@@ -173,6 +207,54 @@ for _,unarmed in ipairs({true,false}) do
     assert(#f.strikes==2)
 end
 
+do
+    local f=fixture()
+    f.unarmed,f.short_hunt,f.deadline=true,true,5
+    local mole=f.add("mole",1)
+    mole.target=nil
+    f.start(mole); f.tick()
+    assert(#f.strikes==1)
+    f.player.tags.attack,f.cooldown=true,true
+    f.tick(0.15)
+    f.player.tags.attack,mole.tags.noattack=false,true
+    f.tick(0.5)
+    assert(f.actor.encounter.phase=="reacquire" and #f.strikes==1)
+    mole.tags.noattack=false
+    f.tick(0.3)
+    assert(#f.strikes==1,"A surfacing mole does not release the attack cooldown")
+    f.cooldown=false
+    f.tick()
+    assert(#f.strikes==2 and f.strikes[2].id==mole.GUID,"Follow up on the same target after it surfaces")
+    mole.tags.noattack=true
+    f.tick(5)
+    assert(f.outcome=="disengaged" and #f.strikes==2,"A hidden mole does not extend the short-hunt timeout")
+end
+
+do
+    local f=fixture()
+    f.unarmed,f.short_hunt=true,true
+    local mole=f.add("mole",1)
+    mole.target=nil
+    f.start(mole); f.tick()
+    f.tick(3)
+    mole.tags.noattack=true
+    f.tick(0.2)
+    f.tick(2.5)
+    mole.tags.noattack=false
+    f.cooldown=true
+    f.tick(0.1)
+    assert(f.time>5 and #f.strikes==1)
+    f.cooldown=false
+    f.tick(0.7)
+    assert(#f.strikes==2,"Keep attacking after the former cutoff when the same mole resurfaces")
+    mole.tags.noattack=true
+    f.tick(0.2)
+    f.tick(4.9)
+    assert(f.actor.encounter.phase=="reacquire" and #f.strikes==2)
+    f.tick(0.2)
+    assert(f.outcome=="disengaged" and #f.strikes==2,"Give up when underground contact stays lost")
+end
+
 for _,weapon in ipairs({"spear","hambat"}) do
     local f=fixture()
     f.weapon=weapon
@@ -192,6 +274,159 @@ for _,weapon in ipairs({"spear","hambat"}) do
     f.cooldown=false
     f.tick()
     assert(#f.strikes==2)
+end
+
+for _,mode in ipairs({"natural","step","swap"}) do
+    local f=fixture()
+    f.weapon, f.trial_recovery="spear", mode
+    local spider=f.add("spider",1)
+    f.start(spider); f.tick()
+    f.player.tags.attack,f.cooldown=true,true
+    f.tick(0.1)
+    local before=#f.moves
+    assert(not f.swaps and #f.strikes==1,"Recovery comparison must wait for a fresh hit")
+    spider.anim="hit"
+    f.tick(0.1)
+    assert(#f.moves==before+(mode=="step" and 1 or 0))
+    assert((f.swaps or 0)==(mode=="swap" and 1 or 0))
+    if mode=="swap" then f.hand="43" end
+    if mode=="step" then f.player.z=0.25 end
+    f.tick(0.05)
+    assert(#f.moves==before+(mode=="step" and 1 or 0) and (f.swaps or 0)==(mode=="swap" and 1 or 0),
+        "One recovery input at most per hit")
+    f.player.tags.attack=false
+    f.tick(0.5)
+    assert(#f.strikes==1,"Comparison modes preserve the replica cooldown gate")
+    f.cooldown=false
+    f.tick()
+    assert(#f.strikes==2)
+    local events={}
+    for _,event in ipairs(f.actor.trace) do events[event.event]=event end
+    assert(events.recovery_hit_confirmed.swing_id==1)
+    assert(events.native_cooldown_released.swing_id==1)
+    if mode=="swap" then assert(events.recovery_swap_observed.hand.id=="43") end
+    if mode=="step" then assert(events.recovery_step_observed.displacement==0.25) end
+end
+
+
+for _,mode in ipairs({"step","swap"}) do
+    for prior_swings=0,1 do
+        local f=fixture()
+        f.weapon,f.trial_recovery="spear",mode
+        local bird=f.add("tallbird",1)
+        f.start(bird)
+        local encounter=f.actor.encounter
+        encounter.opening,encounter.phase,encounter.cycle_swings=false,"punish",prior_swings
+        encounter.punish_until=2
+        f.tick()
+        assert(#f.strikes==1)
+        f.player.tags.attack=true
+        f.tick(0.1)
+        bird.anim="hit"
+        local before=#f.moves
+        f.tick(0.1)
+        local recovery
+        for _,entry in ipairs(f.actor.trace) do
+            if entry.event=="recovery_experiment" then recovery=entry end
+        end
+        local cancel=prior_swings==0
+        assert(recovery and recovery.maneuver==(cancel and (mode=="step" and "step" or "swap_requested") or "natural_before_bait"))
+        assert(#f.moves==before+(cancel and mode=="step" and 1 or 0))
+        assert((f.swaps or 0)==(cancel and mode=="swap" and 1 or 0))
+        if not cancel then
+            f.player.tags.attack=false
+            f.tick(0.3)
+            assert(encounter.phase=="bait" and #f.strikes==1)
+            assert(f.moves[#f.moves].x<-2.5 and math.abs(f.moves[#f.moves].z)<0.01)
+        end
+    end
+end
+
+for _,distance in ipairs({1.0,2.2}) do
+    local f=fixture()
+    f.weapon,f.trial_recovery="spear","step"
+    local beefalo=f.add("beefalo",distance)
+    f.start(beefalo)
+    local encounter=f.actor.encounter
+    encounter.opening,encounter.phase,encounter.punish_until=false,"punish",3
+    f.tick()
+    assert(#f.strikes==1)
+    f.player.tags.attack=true
+    f.tick(0.1)
+    beefalo.anim="hit"
+    f.tick(0.1)
+    local step=f.moves[1]
+    assert(step and #f.moves==1)
+    local gap=math.sqrt((step.x-beefalo.x)^2+(step.z-beefalo.z)^2)
+    assert(math.abs(gap-math.min(distance+0.55,2.35))<0.001,
+        "Move outward while retaining weapon reach after a confirmed beefalo hit")
+end
+
+for _,case in ipairs({
+    {distance=2.1, deadline=1.45, confirmed=true, accepted=true},
+    {distance=2.1, deadline=0.65, confirmed=true},
+    {distance=1.05, deadline=1.45, confirmed=true},
+    {distance=2.1, deadline=1.45, confirmed=false},
+}) do
+    local f=fixture()
+    f.weapon,f.trial_recovery="spear","step"
+    local beefalo=f.add("beefalo",case.distance)
+    f.start(beefalo)
+    local e=f.actor.encounter
+    e.opening,e.phase,e.cycle_swings=false,"punish",5
+    e.punish_until=case.deadline
+    f.tick()
+    assert(#f.strikes==1 or case.deadline==0.65)
+    if #f.strikes==0 then
+        -- Exercise an already-started sixth swing close to the deadline.
+        e.phase,e.cycle_swings="punish",5
+        e.swing_at,e.swing_target_id=f.time,beefalo.GUID
+    end
+    f.player.tags.attack=true
+    f.tick(0.1)
+    if case.confirmed then beefalo.anim="hit" end
+    f.tick(0.1)
+    assert((e.beefalo_sixth_confirmed_window==e.punish_until)==case.confirmed)
+    f.player.tags.attack=false
+    f.tick(0.3)
+    local extra=false
+    for _,row in ipairs(f.actor.trace) do
+        if row.extra_beefalo_swing then extra=true end
+    end
+    assert(extra==not not case.accepted,"Only take the seventh swing after confirmed hit six with reach and time to exit")
+end
+
+for _,case in ipairs({
+    {weapon="spear", accepted=true},
+    {weapon="spear", early=true},
+    {weapon="spear", different_hand=true},
+    {weapon="spear", unchanged=true},
+    {weapon="hambat"},
+}) do
+    local f=fixture()
+    f.weapon,f.trial_recovery,f.wear=case.weapon,"step",90
+    local target=f.add("beefalo",1.0)
+    f.start(target); f.tick()
+    f.player.tags.attack=true
+    f.tick(0.1)
+    if case.early then
+        f.wear=89
+        f.tick(0.1)
+    end
+    if case.different_hand then f.hand="43" end
+    if not case.unchanged then f.wear=89 end
+    f.tick(0.3)
+    local recognized
+    for _,row in ipairs(f.actor.trace) do
+        if row.event=="recovery_hit_confirmed" then recognized=row.source end
+    end
+    if case.accepted then
+        assert(recognized=="spear_wear" and #f.moves==1)
+        f.tick(0.1)
+        assert(#f.moves==1,"Only one recovery input per proven use")
+    else
+        assert(not recognized and #f.moves==0,"An early, unrelated or absent wear change cannot confirm this swing")
+    end
 end
 
 for count=1,3 do
@@ -819,6 +1054,25 @@ do
     f.tick()
     f.tick(2.1)
     assert(f.outcome=="disengaged", "Release the escape after the actual chase clears")
+end
+
+do
+    local f=fixture(true)
+    local hound=f.add("hound",7)
+    hound.flag="ignore"
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local leg=f.moves[1]
+    assert(leg and leg.x<0)
+    f.player.x,f.player.z=leg.x,leg.z
+    hound.x,hound.z=leg.x+3,leg.z-3
+    f.blocked=function(x,z)
+        return x<leg.x+1 or z<leg.z+1 or (x-leg.x)^2+(z-leg.z)^2>17
+    end
+    f.tick()
+    local exit=f.moves[2]
+    assert(exit and exit.x>leg.x and exit.z>leg.z and #f.strikes==0,
+        "After a completed leg exhausts outward headings, try a clear short turn")
 end
 
 do

@@ -9,7 +9,8 @@ import { parseArgs } from 'node:util';
 import { localRoot, projectRoot } from './paths.mjs';
 import { setupServer } from './server-setup.mjs';
 import { captureTrialBaseline, startGameServer, verifyTrialManifest } from './server-controller.mjs';
-import { isClockwork, isSanityShadow, scenarios } from './server-operations.mjs';
+import { isClockwork, isSanityShadow, passageScenarios, scenarios } from './server-operations.mjs';
+import { provisionScenarios } from './provision-fixtures.mjs';
 import { isBeefaloPair, ObservedBeefaloPair, scoreHerdSplit } from './beefalo-pair.mjs';
 import { computeRuntimeBuild, runtimeFiles } from '../src/runtime-build.mjs';
 
@@ -22,7 +23,8 @@ const nativeControlBusy = new Set([
 ]);
 const variants = [{ distance: 12, bearing: 0 }, { distance: 16, bearing: 90 }, { distance: 20, bearing: 180 }, { distance: 14, bearing: 270 }, { distance: 18, bearing: 45 }];
 export async function buildIdentity() {
-  const files = ['mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', ...runtimeFiles, 'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
+  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
+    'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
   const hashes = Object.fromEntries(await Promise.all(files.map(async file => [file, createHash('sha256').update(await readFile(join(projectRoot, file))).digest('hex')])));
   return { sha256: createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), files: hashes };
 }
@@ -171,10 +173,10 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
   return null;
 }
 
-export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false }) {
+export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false, recovery, weapon, recording, variantIndex = 0 }) {
   let consecutive = 0, seriesBuild = null, lastResult = null;
   for (let i = 0; i < attempts; i += 1) {
-    const result = await trial.attempt(scenario, i); lastResult = result;
+    const result = await trial.attempt(scenario, i + variantIndex, { recovery, weapon, recording }); lastResult = result;
     if (seriesBuild !== result.build.sha256) { consecutive = 0; seriesBuild = result.build.sha256; }
     consecutive = result.outcome === 'low_damage_win' ? consecutive + 1 : 0;
     // A takeover/disconnect ends this authorization. Shutdown may preserve the
@@ -186,6 +188,21 @@ export async function runTrialSeries(trial, { scenario, attempts, continueAfterF
   }
   return { consecutive_low_damage_wins: consecutive, interruption: trial.interruption ?? lastResult?.interruption ?? null,
     failed: Boolean(trial.interruption) || !passedTrial(lastResult?.outcome) };
+}
+
+async function runRecoveryComparison(trial, options) {
+  const modes = ['natural', 'step', 'swap'];
+  const results = [];
+  for (let index = 0; index < options.attempts; index++) {
+    for (let offset = 0; offset < modes.length; offset++) {
+      const recovery = modes[(index + offset) % modes.length];
+      const variantIndex = (options.variantIndex + index) % variants.length;
+      const result = await runTrialSeries(trial, { ...options, attempts: 1, recovery, variantIndex });
+      results.push({ index, recovery, ...result });
+      if (result.interruption) return results;
+    }
+  }
+  return results;
 }
 
 export class CombatTrial {
@@ -230,7 +247,8 @@ export class CombatTrial {
     catch (error) { const failure = new Error(`${name} transport failed: ${error.message}`, { cause: error }); failure.code = 'mcp_transport_error'; throw failure; }
     const value = response.structuredContent;
     await this.recordCall(name, args, value, response.isError);
-    if (value?.error || response.isError && !(name === 'dst_action_status' && terminal.has(value?.action?.status))) {
+    const status = name === 'dst_action_status' ? value?.action?.status : name === 'dst_task_status' ? value?.task?.status : null;
+    if (value?.error || response.isError && !terminal.has(status)) {
       const error = new Error(`${name}: ${value?.error ?? JSON.stringify(value)}`);
       if (nativeControlBusy.has(value?.error)) error.code = 'native_control_busy';
       throw error;
@@ -276,7 +294,11 @@ export class CombatTrial {
         if (!fresh) throw new Error('Checkpoint restoration reached character selection; refusing to replace the saved survivor.');
         await this.action('dst_select_character', { character: 'wilson' }); fresh = false; continue;
       }
-      if (state.lifecycle === 'in_game' && state.observation.player?.controls_enabled && (!previousSession || state.session !== previousSession)) return state;
+      if (state.lifecycle === 'in_game' && state.observation.player?.controls_enabled && (!previousSession || state.session !== previousSession)) {
+        if (!state.observation.player.spawn_protected) return state;
+        await sleep(250);
+        continue;
+      }
       if (state.lifecycle === 'ghost' && !previousSession) throw new Error('Existing trial survivor is a ghost; explicit baseline restoration is required.');
       if (announced !== state.lifecycle) {
         announced = state.lifecycle; this.onProgress({ stage: 'waiting_for_client', lifecycle: announced, message: 'Keep the authenticated client available; dismiss a disconnect dialog through the normal UI if needed.' });
@@ -285,11 +307,23 @@ export class CombatTrial {
     }
     throw new Error('Client did not reach restored living gameplay within 120 seconds.');
   }
-  async prepare() {
+  async prepare({ arena = false } = {}) {
     this.requireUninterrupted();
     let state = await this.ensureJoined({ fresh: !this.manifest.baseline });
     if (state.active_action || state.active_task || state.active_play) await this.action('dst_stop', {});
     if (!this.manifest.baseline) {
+      if (arena) {
+        const placement = await this.server.request({ op: 'trial_place_arena', run_id: this.manifest.run_id });
+        const atPlacement = player => Math.hypot(player.x - placement.x, player.z - placement.z) <= 0.5;
+        const deadline = Date.now() + 5000;
+        do {
+          state = await this.observe();
+          if (atPlacement(state.observation?.player ?? {})) break;
+          await sleep(150);
+        } while (Date.now() < deadline);
+        if (!atPlacement(state.observation?.player ?? {})) throw new Error('Staged arena position was not observed in the Steam client.');
+        this.onProgress({ stage: 'arena_ready', world_id: placement.world_id, x: placement.x, z: placement.z });
+      }
       await this.server.request({ op: 'trial_prepare', run_id: this.manifest.run_id });
       await sleep(700); state = await this.observe();
       const player = verifyLoadout(state.observation);
@@ -300,6 +334,7 @@ export class CombatTrial {
       this.manifest.baseline.saved_state = await captureTrialBaseline(this.manifest);
       await writeFile(join(this.manifest.storage_root, 'trial-manifest.json'), JSON.stringify(this.manifest, null, 2) + '\n', { mode: 0o600 });
     } else {
+      if (arena) throw new Error('Arena placement requires a newly manifested trial without a prepared checkpoint.');
       verifyLoadout(state.observation, this.manifest.baseline.player);
       await this.server.request({ op: 'trial_resume', run_id: this.manifest.run_id });
       const available = await this.server.request({ op: 'snapshots' });
@@ -338,7 +373,101 @@ export class CombatTrial {
     await writeFile(join(this.manifest.storage_root, 'trial-manifest.json'), JSON.stringify(this.manifest, null, 2) + '\n', { mode: 0o600 });
     this.onProgress({ stage: 'baseline_restored', snapshot_id: latest.snapshot_id });
   }
-  async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : 180_000 } = {}) {
+  async passage(scenario, { distance, bearing }) {
+    this.requireUninterrupted();
+    const before = await this.observe();
+    const { x, z, health } = verifyLoadout(before.observation, this.manifest.baseline.player);
+    await verifyRuntimeBuild(before);
+    const radians = bearing * Math.PI / 180;
+    const waypoint = { x: x + distance * Math.cos(radians), z: z + distance * Math.sin(radians) };
+    const roundId = randomUUID(), build = await buildIdentity();
+    const roundDir = join(this.manifest.storage_root, 'attempts', roundId);
+    await mkdir(roundDir, { recursive: true, mode: 0o700 });
+    const status = async () => this.call('dst_record_status').catch(error => ({ error: error.message }));
+    const start = { round_id: roundId, scenario, waypoint, origin: { x, z }, bearing, distance, build,
+      adapter: before.observation.adapter.version, lag_compensation_off: true, snapshot_id: this.manifest.baseline.snapshot_id,
+      recording_start: await status(), started_at: new Date().toISOString() };
+    await writeFile(join(roundDir, 'started.json'), JSON.stringify(start, null, 2) + '\n', { flag: 'wx' });
+    this.onProgress({ stage: 'round_start', round_id: roundId, scenario, waypoint });
+    const evaluate = op => this.server.request({ op, run_id: this.manifest.run_id, round_id: roundId });
+    const ownerIds = [];
+    this.roundSession = before.session;
+    this.roundOwnerIds = ownerIds;
+    let state = before, task, dispatched, elapsed, evaluator, failure, fixtureReady = false;
+    try {
+      if (!start.recording_start.outputActive || start.recording_start.outputPaused) throw new Error('Start an active DST OBS recording before the passage trial.');
+      await this.server.request({ op: 'trial_passage_kit', run_id: this.manifest.run_id, scenario });
+      const nightmare = scenario.startsWith('nightmare_');
+      const matchesKit = ({ world, inventory }) => {
+        const counts = inventory?.counts, hand = inventory?.equipped?.hands;
+        return counts?.torch === 1 && counts.twigs === 2 && counts.cutgrass === 2 && counts.carrot === 7
+          && (!nightmare || world?.phase === 'night' && hand?.prefab === 'lantern' && hand.percent > 0 && !counts.axe);
+      };
+      const readyDeadline = Date.now() + 5000;
+      do {
+        state = await this.observe();
+        this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds }));
+        this.requireUninterrupted();
+        if (matchesKit(state.observation)) break;
+        await sleep(100);
+      } while (Date.now() < readyDeadline);
+      if (!matchesKit(state.observation)) throw new Error('Passage supplies and hand slot did not replicate before spawning.');
+      // Fixture receipts are solely for evaluation. Wilson receives a travel goal
+      // derived from his visible starting position and the requested heading.
+      await this.server.request({ op: 'trial_spawn', run_id: this.manifest.run_id, round_id: roundId, scenario, distance, bearing });
+      fixtureReady = true;
+      const stance = { nightmare_safe: 'safe', nightmare_ignore: 'ignore' }[scenario];
+      const mobPolicy = stance ? { mob_policy: { prefabs: { terrorbeak: stance } } } : {};
+      dispatched = Date.now();
+      task = await this.call('dst_task_start', { goal: { type: 'travel', waypoints: [waypoint] }, timeout_seconds: 30, ...mobPolicy });
+      ownerIds.push(task.id);
+      while (Date.now() - dispatched < 35_000) {
+        const response = await this.call('dst_task_status', { id: task.id, wait_ms: 100 });
+        state = response.state;
+        task = response.task;
+        const child = typeof task.child_action === 'string' ? task.child_action : task.child_action?.id;
+        if (child && !ownerIds.includes(child)) ownerIds.push(child);
+        this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds,
+          action: task.status === 'cancelled' ? { ...task, error: task.reason } : null }));
+        if (this.interruption || terminal.has(task.status) || state.lifecycle === 'ghost') break;
+        await sleep(100);
+      }
+      elapsed = Date.now() - dispatched;
+      failure = this.interruption?.reason ?? (task.status !== 'succeeded' ? task.reason ?? 'Waypoint deadline reached.' : null);
+    } catch (error) {
+      failure = error.message;
+      if (error.code === 'mcp_transport_error') this.interrupt({ kind: 'transport_failure', source: 'mcp_transport', reason: failure });
+    }
+    if (fixtureReady && !this.server.stopping && !this.server.exited) {
+      try { evaluator = await evaluate('trial_score'); }
+      catch (error) { failure = [failure, error.message].filter(Boolean).join(' '); }
+    }
+    const player = state.observation?.player;
+    const landing = player && { x: player.x, z: player.z };
+    const remaining = landing && Math.hypot(landing.x - waypoint.x, landing.z - waypoint.z);
+    const arrived = task?.status === 'succeeded' && remaining <= 1.1 && state.lifecycle === 'in_game';
+    const result = { ...start, finished_at: new Date().toISOString(), recording_end: await status(),
+      outcome: this.interruption ? 'interrupted' : (arrived && evaluator && !failure) ? 'arrived' : 'failed', failure,
+      task, landing, remaining, time_to_waypoint_ms: arrived ? elapsed : null, fixture_ready: fixtureReady,
+      health_before: health, health_after: player?.health?.current, evaluator, interrupted: this.interruption };
+    await this.evaluatorWrites;
+    await writeFile(join(roundDir, 'result.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
+    await appendFile(join(this.manifest.storage_root, 'results.jsonl'), JSON.stringify(result) + '\n');
+    this.onProgress({ stage: 'round_result', round_id: roundId, scenario, outcome: result.outcome, remaining, failure });
+    if (fixtureReady && !this.server.stopping && !this.server.exited) {
+      await evaluate('trial_end');
+      if (!this.interruption) {
+        const latest = await this.observe();
+        this.interrupt(detectTrialInterruption({ state: latest, expectedSession: before.session, ownerIds }));
+        if (!this.interruption) {
+          const saved = await this.server.request({ op: 'checkpoint' });
+          await writeFile(join(roundDir, 'terminal-checkpoint.json'), JSON.stringify(saved, null, 2) + '\n', { flag: 'wx' });
+        }
+      }
+    }
+    return result;
+  }
+  async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : 180_000, recovery, weapon = 'axe', recording } = {}) {
     this.requireUninterrupted();
     if (!Object.hasOwn(scenarios, scenario)) throw new Error('Unknown combat scenario.');
     const before = await this.observe(); verifyLoadout(before.observation, this.manifest.baseline.player);
@@ -347,6 +476,8 @@ export class CombatTrial {
     const roundDir = join(this.manifest.storage_root, 'attempts', roundId);
     await mkdir(roundDir, { recursive: true, mode: 0o700 });
     const build = await buildIdentity();
+    const recordingStatus = () => recording ? this.call('dst_record_status').catch(error => ({ error: error.message })) : null;
+    const recordingStart = await recordingStatus();
     const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false;
     const originalSeq = Math.max(0, ...combatTrace(before.observation).map(row => row.seq));
     const pair = isBeefaloPair(scenario) ? new ObservedBeefaloPair(originalSeq) : null;
@@ -357,10 +488,12 @@ export class CombatTrial {
     let houseFinishedAt, missingSince;
     this.roundSession = before.session; this.roundOwnerIds = ownerIds;
     this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant });
-    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     // Returned fixture identities and evaluator state never choose the actor's target.
     try {
-      await this.server.request({ op: 'trial_spawn', run_id: this.manifest.run_id, round_id: roundId, scenario, ...variant });
+      if (recording && (!recordingStart.outputActive || recordingStart.outputPaused)) throw new Error('Start an active DST OBS recording before the combat trial.');
+      await this.server.request({ op: 'trial_spawn', run_id: this.manifest.run_id, round_id: roundId, scenario, ...variant,
+        ...(recovery ? { comparison_weapon: weapon } : {}) });
       fixtureReady = true;
       let lastPhase = '';
       while (Date.now() - started < timeoutMs) {
@@ -422,7 +555,7 @@ export class CombatTrial {
             if (next) {
               this.requireUninterrupted();
               try {
-                action = await this.call(next.name, next.args);
+                action = await this.call(next.name, recovery && next.name === 'dst_attack' ? { ...next.args, trial_recovery: recovery } : next.args);
                 ownerIds.push(action.owner_id ?? action.id);
               } catch (error) {
                 if (error.code !== 'native_control_busy') throw error;
@@ -452,7 +585,13 @@ export class CombatTrial {
             const target = selectObservedTarget(state.observation, scenario);
             if (target) {
               missingSince = undefined;
-              this.requireUninterrupted(); action = await this.call('dst_attack', { target_id: String(target.target_id) }); ownerIds.push(action.owner_id ?? action.id);
+              this.requireUninterrupted();
+              if (recovery && state.observation.inventory?.equipped?.hands?.prefab !== weapon) {
+                if (Date.now() - started > 5000) throw new Error('Comparison weapon did not replicate in Wilson’s hand.');
+                await sleep(100); continue;
+              }
+              action = await this.call('dst_attack', { target_id: String(target.target_id), ...(recovery ? { trial_recovery: recovery } : {}) });
+              ownerIds.push(action.owner_id ?? action.id);
             } else if (actions.length) {
               // Shadows can briefly disappear while teleporting between attacks.
               missingSince ??= Date.now();
@@ -483,13 +622,13 @@ export class CombatTrial {
     if (this.server.stopping || this.server.exited) {
       this.interrupt({ kind: 'server_shutdown', source: 'server_lifecycle', reason: 'Owned trial server is stopping or stopped.' });
       evaluationError = 'Owned trial server stopped before evaluation was available.';
-    } else {
+    } else if (fixtureReady) {
       try { evaluated = await this.server.request({ op: 'trial_score', run_id: this.manifest.run_id, round_id: roundId }); }
       catch (error) {
         evaluationError = error.message; failure = `${failure ?? 'Evaluation failed'}; ${error.message}`;
         if (this.server.stopping || this.server.exited) this.interrupt({ kind: 'server_shutdown', source: 'server_lifecycle', reason: 'Owned trial server stopped during evaluation.' });
       }
-    }
+    } else evaluationError = 'Fixture did not spawn.';
     // Scoring and file I/O can outlast a control handoff. Recheck ownership
     // before the residual-encounter cleanup, and record a handoff before writing
     // the immutable result. The later restore performs its own fresh check.
@@ -508,7 +647,8 @@ export class CombatTrial {
     const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...visibleDeaths.values()];
     const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence });
     if (failure && passedTrial(score.outcome)) score.outcome = 'failed';
-    const result = { round_id: roundId, scenario, variant, started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
+    const result = { round_id: roundId, scenario, variant, recovery, weapon, recording_start: recordingStart,
+      recording_end: await recordingStatus(), started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
       ...score, outcome: this.interruption ? 'interrupted' : score.outcome, interruption: this.interruption,
       failure, fixture_ready: fixtureReady, build, adapter: before.observation.adapter?.version, lag_compensation_off: before.observation.player.movement_prediction === false, actions, observed_deaths: observedDeaths, evaluator: evaluated,
       evaluation_available: evaluated !== null, evaluation_error: evaluationError,
@@ -532,6 +672,10 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     'run-id': { type: 'string' }, 'token-from': { type: 'string' }, storage: { type: 'string' },
     scenario: { type: 'string', default: 'spider' }, attempts: { type: 'string', default: '5' },
+    bearing: { type: 'string', default: '0' }, distance: { type: 'string', default: '18' },
+    recovery: { type: 'string' }, weapon: { type: 'string', default: 'axe' }, 'variant-index': { type: 'string', default: '0' },
+    recording: { type: 'boolean', default: false },
+    arena: { type: 'boolean', default: false },
     'continue-after-failure': { type: 'boolean', default: false },
   } });
   const operation = positionals[0];
@@ -542,9 +686,22 @@ async function main() {
     const rows = await readFile(join(manifest.storage_root, 'results.jsonl'), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; });
     console.log(JSON.stringify({ manifest, results: rows.trim() ? rows.trim().split('\n').map(row => { const r = JSON.parse(row); return { round_id: r.round_id, scenario: r.scenario, outcome: r.outcome, hits: r.hits, health: r.health, adapter: r.adapter }; }) : [] }, null, 2)); return;
   }
-  if (!['prepare', 'run'].includes(operation)) throw new Error('Use create, prepare, run or status.');
+  if (!['prepare', 'run', 'passage', 'provision'].includes(operation)) throw new Error('Use create, prepare, run, passage, provision or status.');
   const attempts = Number(values.attempts);
-  if (!Number.isInteger(attempts) || attempts < 1 || attempts > 50 || !Object.hasOwn(scenarios, values.scenario)) throw new Error('Choose a supported scenario and 1–50 attempts.');
+  const variantIndex = Number(values['variant-index']);
+  if (!Number.isInteger(variantIndex) || variantIndex < 0 || variantIndex >= variants.length) throw new Error('Choose a variant index from 0 through 4.');
+  if (values.recovery && (operation !== 'run' || !['natural', 'step', 'swap', 'matched'].includes(values.recovery))) throw new Error('Choose natural, step, swap or matched recovery for a combat run.');
+  if ((!values.recovery && values.weapon !== 'axe') || !['axe', 'spear', 'hambat'].includes(values.weapon)) throw new Error('Choose axe, spear or ham bat for the recovery comparison.');
+  const distance = Number(values.distance), bearing = Number(values.bearing);
+  if (operation === 'passage') {
+    if (!Object.hasOwn(passageScenarios, values.scenario)) throw new Error('Choose a supported passage scenario.');
+    if (!(distance >= 10 && distance <= 24 && bearing >= 0 && bearing < 360)) throw new Error('Choose a 10–24 unit distance and bearing from 0 through 359 degrees.');
+  } else if (operation === 'provision') {
+    if (!Object.hasOwn(provisionScenarios, values.scenario)) throw new Error('Choose a supported provision scenario.');
+    if (!(bearing >= 0 && bearing < 360)) throw new Error('Choose a bearing from 0 through 359 degrees.');
+  } else if (!Number.isInteger(attempts) || attempts < 1 || attempts > 50 || !Object.hasOwn(scenarios, values.scenario)) {
+    throw new Error('Choose a supported combat scenario and 1–50 attempts.');
+  }
   const server = await startGameServer({ storageRoot: manifest.storage_root, trial: true });
   const client = new Client({ name: 'dst-combat-trials', version: '1.0.0' });
   let trial;
@@ -557,17 +714,36 @@ async function main() {
     await server.ready;
     await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:8766/mcp')));
     trial = new CombatTrial({ manifest, server, client });
-    await trial.prepare();
+    await trial.prepare({ arena: values.arena });
     if (operation === 'run') {
-      const result = await runTrialSeries(trial, { scenario: values.scenario, attempts, continueAfterFailure: values['continue-after-failure'] });
-      if (result.failed || result.interruption) process.exitCode = 2;
-      console.log(JSON.stringify({ stage: 'series_end', scenario: values.scenario, ...result }));
+      const options = { scenario: values.scenario, attempts, continueAfterFailure: values['continue-after-failure'],
+        recovery: values.recovery, weapon: values.weapon, recording: values.recording, variantIndex };
+      if (values.recovery === 'matched') {
+        const comparisons = await runRecoveryComparison(trial, options);
+        if (comparisons.some(result => result.failed || result.interruption)) process.exitCode = 2;
+        console.log(JSON.stringify({ stage: 'comparison_end', scenario: values.scenario, comparisons }));
+      } else {
+        const result = await runTrialSeries(trial, options);
+        if (result.failed || result.interruption) process.exitCode = 2;
+        console.log(JSON.stringify({ stage: 'series_end', scenario: values.scenario, ...result }));
+      }
+    }
+    if (operation === 'passage') {
+      const result = await trial.passage(values.scenario, { distance, bearing });
+      if (result.outcome !== 'arrived') process.exitCode = 2;
+    }
+    if (operation === 'provision') {
+      const { runProvisionTrial } = await import('./provision-trials.mjs');
+      const result = await runProvisionTrial(trial, values.scenario, { bearing });
+      if (result.outcome !== 'passed') process.exitCode = 2;
     }
   } finally {
-    await client.close();
-    const exit = await server.shutdown();
-    if (exit.code !== 0 || exit.error) { process.exitCode = 1; if (exit.error) console.error(exit.error); }
-    process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+    try { await client.close(); }
+    finally {
+      const exit = await server.shutdown();
+      if (exit.code !== 0 || exit.error) { process.exitCode = 1; if (exit.error) console.error(exit.error); }
+      process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+    }
   }
 }
 

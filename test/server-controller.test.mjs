@@ -359,13 +359,19 @@ test('native rollback resolves the selected identity to the correct native count
 });
 
 test('all fixed trial templates compile as Lua', () => {
-  for (const op of ['trial_prepare', 'trial_resume', 'trial_spawn', 'trial_score', 'trial_end']) {
+  for (const op of ['trial_prepare', 'trial_resume', 'trial_place_arena', 'trial_passage_kit', 'trial_spawn', 'trial_score', 'trial_end',
+    'trial_provision_setup', 'trial_provision_score', 'trial_provision_end']) {
     const input = { id: 'compile', op, run_id: 'run' };
-    if (['trial_spawn', 'trial_score', 'trial_end'].includes(op)) input.round_id = 'round';
+    if (!['trial_prepare', 'trial_resume', 'trial_place_arena', 'trial_passage_kit'].includes(op)) input.round_id = 'round';
+    if (op === 'trial_passage_kit') input.scenario = 'nightmare_mixed';
     if (op === 'trial_spawn') Object.assign(input, { scenario: 'tallbird', distance: 12, bearing: 90 });
+    if (op === 'trial_provision_setup') Object.assign(input, { scenario: 'mole_loose', bearing: 90 });
     const source = operationLua(input, { trial: true });
     runLua(`assert(load([==[${source}]==]))`);
   }
+  const comparison = operationLua({ id: 'compare', op: 'trial_spawn', run_id: 'run', round_id: 'round',
+    scenario: 'beefalo', distance: 12, bearing: 0, comparison_weapon: 'axe' }, { trial: true });
+  runLua(`assert(load([==[${comparison}]==]))`);
 });
 
 test('large native arena commands cross the console in short acknowledged lines and execute once', async () => {

@@ -1,8 +1,19 @@
 // Fixed server-console operations for the owned local development server.
 // This module never accepts Lua source from its caller.
+import { provisionPrograms, provisionScenarios } from './provision-fixtures.mjs';
+
 export const CONTROL_MARKER = 'DST_MCP_CONTROL:';
 export const TRIAL_MARKER = 'DST_MCP_TRIAL:';
 const solitarySpecies = ['crawlinghorror', 'terrorbeak', 'knight', 'bishop', 'rook'];
+export const passageScenarios = Object.freeze({
+  frog_pin: ['frog', 'frog', 'frog'],
+  hound_lunge: ['hound'],
+  nightmare_mixed: ['crawlinghorror', 'terrorbeak'],
+  nightmare_beaks: ['terrorbeak', 'terrorbeak'],
+  nightmare_three: ['crawlinghorror', 'terrorbeak', 'terrorbeak'],
+  nightmare_safe: ['terrorbeak'],
+  nightmare_ignore: ['terrorbeak'],
+});
 export const scenarios = Object.freeze({
   spider: ['spider'],
   spiders: ['spider', 'spider', 'spider'],
@@ -34,8 +45,12 @@ export function validateOperation(input, { trial = false } = {}) {
     status: [], snapshots: [], checkpoint: [], shutdown: [],
     rollback: ['world_id', 'snapshot_id'],
     trial_prepare: ['run_id'], trial_resume: ['run_id'],
-    trial_spawn: ['run_id', 'round_id', 'scenario', 'distance', 'bearing'],
+    trial_place_arena: ['run_id'],
+    trial_passage_kit: ['run_id', 'scenario'],
+    trial_spawn: ['run_id', 'round_id', 'scenario', 'distance', 'bearing', 'comparison_weapon'],
     trial_score: ['run_id', 'round_id'], trial_end: ['run_id', 'round_id'],
+    trial_provision_setup: ['run_id', 'round_id', 'scenario', 'bearing'],
+    trial_provision_score: ['run_id', 'round_id'], trial_provision_end: ['run_id', 'round_id'],
   }[q.op];
   if (!fields) throw new Error(`Unsupported server operation: ${q.op}`);
   for (const key of Object.keys(q)) if (!['id', 'op', ...fields].includes(key)) throw new Error(`Unexpected ${q.op} field: ${key}`);
@@ -44,12 +59,19 @@ export function validateOperation(input, { trial = false } = {}) {
     if (!idPattern.test(q.world_id ?? '') || !Number.isInteger(q.snapshot_id) || q.snapshot_id <= 0) throw new Error('Rollback requires an observed world_id and positive snapshot_id.');
   }
   if (q.op.startsWith('trial_') && !idPattern.test(q.run_id ?? '')) throw new Error('Trial run_id is required.');
-  if (['trial_spawn', 'trial_score', 'trial_end'].includes(q.op) && !idPattern.test(q.round_id ?? '')) throw new Error('Trial round_id is required.');
+  if (fields.includes('round_id') && !idPattern.test(q.round_id ?? '')) throw new Error('Trial round_id is required.');
+  if (fields.includes('bearing') && (!Number.isFinite(q.bearing) || q.bearing < 0 || q.bearing >= 360)) {
+    throw new Error('Fixture bearing must be within 0–359 degrees.');
+  }
+  if (q.op === 'trial_provision_setup' && !Object.hasOwn(provisionScenarios, q.scenario)) throw new Error('Unknown provision scenario.');
+  if (q.op === 'trial_passage_kit' && !Object.hasOwn(passageScenarios, q.scenario)) throw new Error('Unknown passage scenario.');
   if (q.op === 'trial_spawn') {
-    if (!Object.hasOwn(scenarios, q.scenario)) throw new Error('Unknown combat scenario.');
+    if (!Object.hasOwn(scenarios, q.scenario) && !Object.hasOwn(passageScenarios, q.scenario)) throw new Error('Unknown combat scenario.');
     if (!Number.isFinite(q.distance) || q.distance < 10 || q.distance > 24) throw new Error('Fixture distance must be within 10–24 units.');
-    if (!Number.isFinite(q.bearing) || q.bearing < 0 || q.bearing >= 360) throw new Error('Fixture bearing must be within 0–359 degrees.');
-    q.prefabs = scenarios[q.scenario];
+    if (q.comparison_weapon !== undefined && (!['axe', 'spear', 'hambat'].includes(q.comparison_weapon)
+      || !['spider', 'spiders', 'spider_warrior', 'tallbird', 'tallbird_engaged', 'beefalo', 'beefalo_pair', 'beefalo_pair_dusk'].includes(q.scenario)
+      || q.scenario.startsWith('beefalo_pair') && q.comparison_weapon !== 'axe')) throw new Error('Unsupported recovery-comparison weapon or scenario.');
+    q.prefabs = passageScenarios[q.scenario] ?? scenarios[q.scenario];
   }
   return q;
 }
@@ -115,6 +137,7 @@ end
 `;
 
 const programs = {
+  ...provisionPrograms,
   status: 'finish(true, summary(true))',
   snapshots: 'snapshots(function(value) finish(true, value) end)',
   checkpoint: 'assert(TheWorld and TheWorld.ismastersim, "World is unavailable"); ShardGameIndex:SaveCurrent(function() snapshots(function(value) finish(true, value) end) end)',
@@ -156,6 +179,39 @@ p.components.inventory:Equip(armor)
 rawset(_G, "_DST_MCP_TRIAL", {run_id = q.run_id})
 local value = summary(); value.loadout = {"axe", "armorwood"}; finish(true, value)
 `,
+  trial_place_arena: `
+assert(not rawget(_G, "_DST_MCP_TRIAL"), "Arena placement requires a new, unprepared trial world")
+local p = player()
+assert(TheWorld.state.phase == "day", "Choose the arena in daylight")
+local px, _, pz = p.Transform:GetWorldPosition()
+local flags = {ignorewalls = false, ignorecreep = true, allowocean = false}
+local function suitable(x, z)
+  if not TheWorld.Map:IsPassableAtPoint(x, 0, z) then return false end
+  for _, approach in ipairs({{0, 24}, {90, 28}, {180, 32}, {270, 26}, {45, 30}}) do
+    local angle = approach[1] * math.pi / 180
+    local tx, tz = x + math.cos(angle) * approach[2], z + math.sin(angle) * approach[2]
+    if not TheWorld.Map:IsPassableAtPoint(tx, 0, tz)
+      or not TheWorld.Pathfinder:IsClear(x, 0, z, tx, 0, tz, flags) then return false end
+  end
+  for _, entity in ipairs(TheSim:FindEntities(x, 0, z, 86)) do
+    if entity ~= p and not entity:HasTag("isdead")
+      and (entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity:HasTag("monster") or entity:HasTag("hostile")) then return false end
+  end
+  return true
+end
+for radius = 32, 768, 32 do
+  for bearing = 0, 15 do
+    local angle = bearing * math.pi / 8
+    local x, z = px + math.cos(angle) * radius, pz + math.sin(angle) * radius
+    if suitable(x, z) then
+      p.Physics:Teleport(x, 0, z)
+      finish(true, {world_id = worldid(), x = x, z = z})
+      return
+    end
+  end
+end
+error("No dry arena with clear approaches and 86 units of creature isolation was found")
+`,
   trial_resume: `
 local p = player()
 settings()
@@ -166,12 +222,38 @@ rawset(_G, "_DST_MCP_TRIAL", state)
 assert(not state.round, "Previous round remains; restore the baseline before retrying")
 finish(true, summary())
 `,
+  trial_passage_kit: `
+local state, p = trial(), player()
+assert(not state.round and not state.passage_kit, "Restore baseline before preparing the passage kit")
+assert(TheWorld.state.phase == "day", "Passage kit must start in daylight")
+for _, supply in ipairs({{"carrot", 7}, {"torch", 1}, {"twigs", 2}, {"cutgrass", 2}}) do
+  local item = assert(SpawnPrefab(supply[1]), "Could not create ordinary passage supplies")
+  if supply[2] > 1 then item.components.stackable:SetStackSize(supply[2]) end
+  p.components.inventory:GiveItem(item)
+end
+if q.scenario:sub(1, 10) == "nightmare_" then
+  local inv = p.components.inventory
+  local axe = assert(inv:GetEquippedItem(EQUIPSLOTS.HANDS), "Prepared axe is missing")
+  assert(axe.prefab == "axe", "Unexpected hands before lantern setup")
+  local lantern = assert(SpawnPrefab("lantern"), "Could not create ordinary passage light")
+  inv:GiveItem(lantern)
+  inv:Equip(lantern)
+  axe:Remove()
+  TheWorld:PushEvent("ms_setphase", "night")
+end
+state.passage_kit = q.scenario
+finish(true, {scenario = q.scenario})
+`,
   trial_spawn: `
 local state, p = trial(), player()
 assert(not state.round, "Restore baseline before spawning another round")
-assert(TheWorld.state.phase == "day", "Combat fixture requires daylight")
 local pair = q.scenario == "beefalo_pair" or q.scenario == "beefalo_pair_dusk"
 local dusk = q.scenario == "beefalo_pair_dusk"
+local nightmare_passage = q.scenario:sub(1, 10) == "nightmare_"
+local single_nightmare = nightmare_passage and #q.prefabs == 1
+local passage = q.scenario == "frog_pin" or q.scenario == "hound_lunge" or nightmare_passage
+assert(not passage or state.passage_kit == q.scenario, "Confirm the matching passage kit before spawning threats")
+assert(TheWorld.state.phase == (nightmare_passage and "night" or "day"), "Unexpected fixture start light phase")
 local shadows = q.prefabs[1] == "crawlinghorror" or q.prefabs[1] == "terrorbeak"
 local clockworks = q.prefabs[1] == "knight" or q.prefabs[1] == "bishop" or q.prefabs[1] == "rook"
 local px, py, pz = p.Transform:GetWorldPosition()
@@ -184,14 +266,44 @@ for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, (pa
   assert(entity == p or not interfering or entity:HasTag("isdead"), "Existing nearby creature would contaminate this isolated fixture")
 end
 local positions = {}
+local fx, fz = math.cos(angle), math.sin(angle)
+local function fixturepoint(forward, side)
+  return px + fx * forward - fz * side, pz + fz * forward + fx * side
+end
 for i, prefab in ipairs(q.prefabs) do
   local offset = not pair and (i - (#q.prefabs + 1) / 2) * 2.5 or 0
   local back = pair and (i - 1) * 12 or 0
   if q.scenario == "clockwork_trio" and prefab == "rook" then offset, back = 0, 6 end
   local x, z = cx + math.cos(angle) * back - math.sin(angle) * offset, cz + math.sin(angle) * back + math.cos(angle) * offset
+  if passage then
+    local approach = q.scenario == "frog_pin" and 1.8 or prefab == "hound" and 3 or single_nightmare and 1.35 or 6
+    x, z = fixturepoint(approach, offset * (q.scenario == "frog_pin" and 0.38 or 1))
+  end
   assert(TheWorld.Map:IsPassableAtPoint(x, 0, z), "Fixture position is not passable land")
   assert(TheWorld.Pathfinder:IsClear(px, 0, pz, x, 0, z, {ignorewalls = false, ignorecreep = true, allowocean = false}), "Fixture approach is obstructed")
   positions[i] = {x = x, z = z, prefab = prefab}
+end
+if passage then
+  assert(TheWorld.Map:IsPassableAtPoint(cx, 0, cz), "Passage waypoint is not passable land")
+  if q.scenario == "frog_pin" then
+    local wall_points = {}
+    for side = -2, 2 do
+      local x, z = fixturepoint(-1.7, side)
+      assert(TheWorld.Map:IsPassableAtPoint(x, 0, z), "Frog pocket wall is off land")
+      wall_points[#wall_points + 1] = {x = x, z = z}
+    end
+    for _, side in ipairs({-1.7, 1.7}) do
+      for forward = -1, 3 do
+        local x, z = fixturepoint(forward, side)
+        assert(TheWorld.Map:IsPassableAtPoint(x, 0, z), "Frog pocket side wall is off land")
+        wall_points[#wall_points + 1] = {x = x, z = z}
+      end
+    end
+    for _, point in ipairs(wall_points) do
+      local wall = assert(SpawnPrefab("wall_stone"), "Could not create native pocket wall")
+      wall.Transform:SetPosition(point.x, 0, point.z)
+    end
+  end
 end
 if dusk then
   local clock = assert(TheWorld.net and TheWorld.net.components.clock, "Native master clock unavailable")
@@ -220,13 +332,69 @@ end
 local reserve_axe
 local offense = {hits = 0, damage = 0, by_target = {}}
 round.axe_offense = offense
+local function weapon_condition(item)
+  if not item:IsValid() then return {id = tostring(item.GUID), broken = true, prefab = item.prefab} end
+  return {id = tostring(item.GUID), prefab = item.prefab,
+    uses = item.components.finiteuses and item.components.finiteuses:GetUses() or nil,
+    freshness = item.components.perishable and item.components.perishable:GetPercent() or nil}
+end
+if q.comparison_weapon then
+  local inv = p.components.inventory
+  local first = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+  if q.comparison_weapon ~= "axe" then
+    first = assert(SpawnPrefab(q.comparison_weapon), "Could not supply comparison weapon")
+    inv:GiveItem(first)
+    inv:Equip(first)
+  end
+  assert(first and first.prefab == q.comparison_weapon, "Comparison weapon was not equipped")
+  local second = assert(SpawnPrefab(q.comparison_weapon), "Could not supply identical comparison spare")
+  inv:GiveItem(second)
+  assert(inv:GetItemSlot(second), "Comparison spare must be stowed")
+  round.comparison = {hands = {first, second}, starting = {weapon_condition(first), weapon_condition(second)},
+    offense = {hits = 0, damage = 0}}
+  round.comparison.equipment = function() return {weapon_condition(first), weapon_condition(second)} end
+  round.comparison_equip = function(_, data)
+    if not round.ended and (data.item == first or data.item == second) then
+      event("comparison_equipped", {item = weapon_condition(data.item)})
+    end
+  end
+  p:ListenForEvent("equip", round.comparison_equip)
+  local combat = assert(p.components.combat, "Native combat cooldown is unavailable")
+  local prior_cooldown, prior_start, prior_period = false, nil, nil
+  round.comparison_cooldown = p:DoPeriodicTask(FRAMES, function()
+    if round.ended or round.player_dead then return end
+    local cooling = combat:InCooldown()
+    local started = combat.laststartattacktime
+    if prior_cooldown and not cooling then
+      event("wilson_cooldown_released", {attack_started = prior_start - round.started,
+        expected_release = prior_start + prior_period - round.started})
+    end
+    if started and started ~= prior_start then
+      event("wilson_native_attack_started", {attack_started = started - round.started,
+        expected_release = started + combat.min_attack_period - round.started})
+    end
+    prior_cooldown, prior_start, prior_period = cooling, started, combat.min_attack_period
+  end)
+end
 round.onaxehit = function(_, data)
   if round.ended or not data or data.from_doattack ~= true or data.redirected
-    or not data.weapon or data.weapon.prefab ~= "axe" or (data.damageresolved or 0) <= 0 then return end
+    or (data.damageresolved or 0) <= 0 then return end
   if round.combat_finished and GetTime() > round.combat_finished then return end
   local id = data.target and tostring(data.target.GUID)
   local target = id and offense.by_target[id]
   if not target then return end
+  local hand = passage and p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+  if hand and hand.prefab == "lantern" then
+    event("wilson_lantern_hit", {target_id = id, prefab = target.prefab, damage = data.damageresolved,
+      item_id = tostring(hand.GUID), registered_weapon = data.weapon and data.weapon.prefab or nil})
+  end
+  if round.comparison and data.weapon and data.weapon.prefab == q.comparison_weapon then
+    local measured = round.comparison.offense
+    measured.hits, measured.damage = measured.hits + 1, measured.damage + data.damageresolved
+    event("wilson_weapon_hit", {target_id = id, prefab = target.prefab, damage = data.damageresolved,
+      weapon_id = tostring(data.weapon.GUID), weapon = data.weapon.prefab})
+  end
+  if not data.weapon or data.weapon.prefab ~= "axe" then return end
   local elapsed = GetTime() - round.started
   target.hits, target.damage = target.hits + 1, target.damage + data.damageresolved
   target.first_hit, target.last_hit = target.first_hit or elapsed, elapsed
@@ -315,7 +483,7 @@ local function trackloot(source, counts)
     counts[loot.prefab] = (counts[loot.prefab] or 0) + (loot.components.stackable and loot.components.stackable:StackSize() or 1)
   end)
 end
-local pair_mobs = {}
+local pair_mobs, passage_mobs = {}, {}
 for i, position in ipairs(positions) do
   local nest
   if position.prefab == "tallbird" then
@@ -399,6 +567,41 @@ for i, position in ipairs(positions) do
     event("mob_death", {prefab = mob.prefab, target_id = tostring(mob.GUID), by_trial_player = by_player == true, by_fixture_rook = by_rook == true})
   end)
   if q.scenario == "tallbird_engaged" then mob.components.combat:SetTarget(p) end
+  if passage then
+    passage_mobs[mob] = false
+    if single_nightmare then
+      mob.components.combat:RestartCooldown()
+      mob.sg:GoToState("idle")
+    end
+    mob.components.combat:SetTarget(p)
+  end
+end
+if passage then
+  round.passage = {waypoint_x = cx, waypoint_z = cz, health_before = p.components.health.currenthealth}
+  round.passage_monitor = p:DoPeriodicTask(0.1, function()
+    if round.ended or round.player_dead then return end
+    local x, _, z = p.Transform:GetWorldPosition()
+    local rows = {}
+    for mob in pairs(passage_mobs) do
+      if mob:IsValid() and not mob.components.health:IsDead() then
+        local mx, _, mz = mob.Transform:GetWorldPosition()
+        local attacking = mob.sg and mob.sg:HasStateTag("attack") or false
+        if passage_mobs[mob] ~= attacking then
+          event("passage_attack_phase", {target_id = tostring(mob.GUID), prefab = mob.prefab, attacking = attacking,
+            state = mob.sg and mob.sg.currentstate.name or nil, x = x, z = z, mob_x = mx, mob_z = mz})
+          passage_mobs[mob] = attacking
+        end
+        rows[#rows + 1] = {target_id = tostring(mob.GUID), x = mx, z = mz, pursuing = mob.components.combat.target == p}
+      end
+    end
+    local remaining = math.sqrt((cx - x)^2 + (cz - z)^2)
+    if not round.passage.arrival_elapsed and remaining <= 1.1 then
+      round.passage.arrival_elapsed = GetTime() - round.started
+      event("passage_arrival", {x = x, z = z, remaining = remaining, health = p.components.health.currenthealth})
+    end
+    round.passage.health = p.components.health.currenthealth
+    event("passage_position", {x = x, z = z, targets = rows})
+  end)
 end
 if #fixture_rooks > 0 and #positions > 1 then
   local charges = {samples = 0, closest_forward = {}}
@@ -510,8 +713,16 @@ if round.sample_shadows then round.sample_shadows() end
 local offense = round.axe_offense
 offense.seconds = (round.combat_finished or GetTime()) - round.started
 offense.damage_per_second = offense.seconds > 0 and offense.damage / offense.seconds or nil
+local comparison = round.comparison
+if comparison then
+  local measured = comparison.offense
+  measured.seconds = offense.seconds
+  measured.damage_per_second = measured.seconds > 0 and measured.damage / measured.seconds or nil
+end
 finish(true, {round_id = round.id, scenario = round.scenario, axe_offense = offense, hits = round.hits, damage = round.damage, healing = round.healing,
- kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, player_dead = round.player_dead, elapsed = GetTime() - round.started})
+ weapon_offense = comparison and comparison.offense or nil, starting_weapons = comparison and comparison.starting or nil,
+ final_weapons = comparison and comparison.equipment() or nil,
+ kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, passage = round.passage, player_dead = round.player_dead, elapsed = GetTime() - round.started})
 `,
   trial_end: `
 local state = trial()
@@ -521,10 +732,13 @@ round.ended = true
 if round.herd_monitor then round.herd_monitor:Cancel() end
 if round.shadow_monitor then round.shadow_monitor:Cancel() end
 if round.charge_monitor then round.charge_monitor:Cancel() end
+if round.passage_monitor then round.passage_monitor:Cancel() end
+if round.comparison_cooldown then round.comparison_cooldown:Cancel() end
 if round.restore_population then round.restore_population() end
 if #AllPlayers == 1 then
   AllPlayers[1]:RemoveEventCallback("onhitother", round.onaxehit)
   if round.onreserveequip then AllPlayers[1]:RemoveEventCallback("equip", round.onreserveequip) end
+  if round.comparison_equip then AllPlayers[1]:RemoveEventCallback("equip", round.comparison_equip) end
   if round.onattackother then AllPlayers[1]:RemoveEventCallback("onattackother", round.onattackother) end
   AllPlayers[1]:RemoveEventCallback("attacked", round.onhit)
   AllPlayers[1]:RemoveEventCallback("death", round.ondeath)

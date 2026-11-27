@@ -205,6 +205,7 @@ export function createMcp(bridge) {
   }, args => bridge.command('feed_beefalo', args));
   register('dst_attack', 'Engage an observed attackable target, including sanity shadows and clockworks. A surfaced mole accepts an empty-hand or lantern strike. The client controls approach, confirmed-hit recovery, cooldown and dodges. Explicit stop and manual input revoke control. A kill needs an observed death.', {
     target_id: entity,
+    trial_recovery: z.enum(['natural', 'step', 'swap']).optional().describe('Controlled combat comparison using ordinary client inputs after a confirmed hit.'),
   }, args => bridge.command('attack', args));
   register('dst_toss_torch', 'Toss the equipped torch onto nearby revealed ground through Wilson\'s native skill. Requires the active Torch Toss skill and observed stationary light for success. Use dst_harvest to recover the landed torch.', {
     x: coordinate, z: coordinate,
