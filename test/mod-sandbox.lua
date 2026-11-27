@@ -32,6 +32,7 @@ local G = {
         AddChild = function(_, child) return child end,
     }},
     require = function(path)
+        if path == "screens/redux/scrapbookdata" then return assert(load(DST_SCRAPBOOK_SOURCE))() end
         assert(path == "widgets/text")
         return function()
             return {SetHAnchor = noop, SetVAnchor = noop, SetScaleMode = noop, SetPosition = noop,
@@ -99,7 +100,8 @@ local function exchange(command, fields)
     local request = jsonenv.decode(body)
     if command and command.verb ~= "stop" and command.verb ~= "join" and command.verb ~= "select_character" then
         command.owner_id = command.owner_id or "owner:" .. command.id
-        bridge_control = {bridge_id = bridge_control.bridge_id, owner_id = command.owner_id, intent = "run"}
+        bridge_control = {bridge_id = bridge_control.bridge_id, owner_id = command.owner_id, intent = "run",
+            mob_policy=command.policy or (bridge_control.owner_id==command.owner_id and bridge_control.mob_policy or nil)}
     elseif command and command.verb == "stop" and not (command.args and command.args.action_id) then
         bridge_control = {bridge_id = bridge_control.bridge_id, owner_id = nil, intent = "release"}
     end

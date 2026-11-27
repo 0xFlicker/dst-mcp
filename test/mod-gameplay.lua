@@ -527,6 +527,27 @@ C.frame(); C.advance(2.1)
 packet = exchange(nil)
 assert(result(packet, "kill-proof").status == "succeeded")
 
+-- Native force attack works with bare hands or a lantern still in the hand slot.
+do
+    local held=equips.hands
+    local lamp=entity(29502,"lantern")
+    lamp.replica.inventoryitem={classified={percentused={value=function() return 80 end}}}
+    for _,mode in ipairs({"punch","lantern"}) do
+        local id="mole-"..mode
+        local mole=entity(29501,"mole",1,0)
+        mole.action,mole.replica.combat="ATTACK",{}
+        nearby,equips.hands={mole},mode=="lantern" and lamp or nil
+        exchange({id=id,verb="attack",args={target_id="29501",short_hunt=true}})
+        pending(id)
+        assert(dispatched[#dispatched].target==mole and dispatched[#dispatched].action==G.ACTIONS.ATTACK)
+        mole.tags.isdead=true
+        C.frame(); C.advance(2.1)
+        assert(result(exchange(nil),id).status=="succeeded")
+        assert(equips.hands==(mode=="lantern" and lamp or nil))
+    end
+    equips.hands=held
+end
+
 -- The real native picker constructs ATTACK separately from equipped-tool
 -- actions. Respect both combat replica eligibility and picker action filters.
 local guarded_spider = entity(2015, "spider", 3, 0)
@@ -1152,7 +1173,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.18.57" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.19.0" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -1245,6 +1266,18 @@ do
         spear.tags.INLIMBO, spear.action = false, "PICKUP"
         local left = result(exchange(nil), "leave-spear").result
         assert(left.prefab == "spear" and left.target_id == "7115" and left.dropped)
+        local stack = entity(7116,"rocks",0,0)
+        local bait = entity(7117,"rocks",1,0)
+        stack.count, stack.tags.INLIMBO, items[5], nearby = 4,true,stack,{}
+        inv.DropItemFromInvTile=function(_, item, single) assert(item==stack and single==true) end
+        exchange({id="split-bait",verb="drop_item",args={item_id="7116"}})
+        pending("split-bait")
+        stack.count=3
+        pending("split-bait")
+        bait.action, nearby="PICKUP",{bait}
+        local split=result(exchange(nil),"split-bait")
+        assert(split.status=="succeeded" and split.result.target_id=="7117" and stack.count==3)
+        items[5]=nil
         nearby = {torch}
         source = torch
     end
@@ -2085,7 +2118,7 @@ do
         items[88], equips.body, nearby = nil, prior_body, {}
     end
 
-    -- An unsolicited hound pursuit should use carried armor before countering.
+    -- A pursuing hound beside the clear travel lane need not interrupt the click.
     do
         local prior_body = equips.body
         local suit = entity(8290, "armorwood")
@@ -2097,9 +2130,9 @@ do
         hound.replica.combat.GetTarget = function() return player end
         nearby = {hound}
         C.advance(0.35); C.frame()
-        local encounter = exchange(nil).observation.local_control.encounter
-        assert(encounter and encounter.prefab=="hound" and used[#used]==suit,
-            "Pursuit must equip a carried log suit")
+        local control = exchange(nil).observation.local_control
+        assert(not control.encounter and control.passage.maneuver=="continue" and control.passage.waypoint.z==8,
+            "Keep the clear northbound route while the ignored hound is east of Wilson")
         stop("hound-walk")
         items[88], equips.body, nearby = nil, prior_body, {}
     end
@@ -2588,7 +2621,7 @@ do
     local tree=entity(2304,"evergreen",2,0)
     tree.action,tree.tags.CHOP_workable="CHOP",true
     nearby={tree}
-    exchange({id="defended-work",verb="work",args={target_id="2304"}})
+    exchange({id="defended-work",verb="work",args={target_id="2304"}, policy={prefabs={hound="hostile"}}})
     local defender=enemy(2305,"hound")
     defender.replica.combat.GetTarget=function() return player end
     nearby={tree,defender}; C.advance(0.2); C.frame()
@@ -2605,7 +2638,7 @@ do
     stump.action,stump.tags.DIG_workable,stump.tags.stump="DIG",true,true
     items[90],equips.hands=axe,shovel
     nearby={stump}
-    exchange({id="defended-dig",verb="work",args={target_id="2307"}})
+    exchange({id="defended-dig",verb="work",args={target_id="2307"}, policy={prefabs={hound="hostile"}}})
     defender.tags.isdead=false; nearby={stump,defender}
     C.advance(0.2); C.frame()
     assert(used[#used]==axe,"Defense did not request an owned weapon")
@@ -2694,7 +2727,7 @@ do
         house.action, house.tags.HAMMER_workable, skin.action = "HAMMER", true, "PICKUP"
         equips.hands, items[90], items[91], overflow[90] = hammer, axe, empty_bat, spear
         nearby = {house}
-        exchange({id="resident-house", owner_id="pigskin-run", verb="work", args={target_id="2572"}})
+        exchange({id="resident-house", owner_id="pigskin-run", policy={prefabs={pigman="hostile"}}, verb="work", args={target_id="2572"}})
         house.valid, nearby = false, {skin}
         packet = exchange(nil)
         assert(result(packet,"resident-house").result.depleted and result(packet,"resident-house").result.collected == false)
@@ -2736,7 +2769,7 @@ do
             resident.replica.combat.GetTarget = function() return player end
             equips.hands,items[93],items[94] = hammer,spear,nil
             nearby = kind=="old_debris" and {house,boards} or {house}
-            exchange({id=id,verb="work",args={target_id=tostring(house.GUID)}})
+            exchange({id=id,verb="work",args={target_id=tostring(house.GUID)},policy={prefabs={pigman="hostile"}}})
             nearby = {resident,house}
             C.frame()
             house.valid = false
@@ -3219,6 +3252,10 @@ do
     assert(page.recipes.trap.can_build and page.recipes.trap.ingredients[1].amount == 6)
     local second = exchange(nil, {recipe_watch = {"trap_teeth"}}).observation.recipe_page
     assert(second.recipes.trap_teeth.product == "trap" and not second.next_offset)
+    exchange(nil,{recipe_query={id="guardian-catalog",catalog="mobs",query="minotaur",limit=1}})
+    local catalog = exchange(nil,{recipe_watch={"trap_teeth"}}).observation.recipe_page
+    assert(catalog and catalog.mobs and catalog.mobs[1].prefab=="minotaur" and catalog.mobs[1].disposition=="safe",
+        catalog and catalog.error or "Installed Scrapbook must identify the Guardian")
     local watched = exchange({id = "native-trap", verb = "craft", args = {recipe = "trap"}})
     assert(watched.observation.recipes.trap_teeth and built[#built] == "trap")
     pending("native-trap")
@@ -3694,6 +3731,13 @@ do
         px, pz = 0.4, 5.8
         local arrived = result(exchange(nil), "boundary-web-walk")
         assert(arrived.status == "succeeded" and arrived.result.directional and arrived.result.on_web and released)
+        assert(arrived.result.landing.x==px and arrived.result.landing.web and arrived.result.end_reason=="arrived")
+        exchange({id="edge-interrupted", verb="follow_cave_edge", args={x=0.4,z=7.5,void_x=1,void_z=5.8}})
+        pending("edge-interrupted")
+        px,pz=0.35,6.3
+        exchange({id="interrupt-edge", owner_id="owner:edge-interrupted", verb="stop",args={action_id="edge-interrupted"}})
+        local partial=result(exchange(nil),"edge-interrupted")
+        assert(partial.status=="cancelled" and partial.result.end_reason=="interrupted" and partial.result.landing.z==pz)
         controller.RemoteDirectWalking, controller.RemoteStopWalking, controller.ismastersim = nil, saved_stop, saved_master
         G.TheWorld.Map.IsPassableAtPoint, equips.hands, player.IsInLight = saved_passable, saved_hand, saved_light
         G.TheWorld.GroundCreep, G.CanEntitySeePoint = saved_creep, saved_vision
@@ -3837,9 +3881,9 @@ do
     nearby, player.Transform.GetWorldPosition, player.GetDistanceSqToInst = saved_nearby, saved_position, saved_distance
 end
 
-for _, prefab in ipairs({"green_cap", "blue_cap"}) do
+for _, prefab in ipairs({"green_cap", "blue_cap", "meat"}) do
     local raw = entity(8230, prefab)
-    local roasted = entity(8231, prefab .. "_cooked")
+    local roasted = entity(8231, prefab == "meat" and "cookedmeat" or prefab .. "_cooked")
     local id = "cook-cap-proof-" .. prefab
     local fire = entity(8232, "campfire", 2, 0)
     local old_nearby, old_master = nearby, controller.ismastersim
@@ -3987,6 +4031,7 @@ do
     local old_passable, old_creep, old_vision = G.TheWorld.Map.IsPassableAtPoint, G.TheWorld.GroundCreep, G.CanEntitySeePoint
     local picker = player.components.playeractionpicker
     local old_points = picker.GetPointSpecialActions
+    local old_head = equips.head
     local lamp, spare = entity(8244, "lantern"), entity(8245, "torch")
     for _, light in ipairs({lamp,spare}) do
         light.replica.equippable = {EquipSlot = function() return "hands" end}
@@ -4006,7 +4051,8 @@ do
     inv.DropItemFromInvTile = function() error("Leave the lantern in Wilson's inventory when Torch Toss is available") end
     local grass, twigs = entity(8255, "cutgrass"), entity(8256, "twigs")
     grass.count, twigs.count = 2, 2
-    items, overflow = {[45] = grass, [46] = twigs}, {}
+    items, overflow = {[45] = grass, [46] = twigs, [49] = axe}, {}
+    equips.head = entity(8257, "footballhat")
     equips.hands, nearby = lamp, {shadow}
     C.control({bridge_id = "lantern-retention", owner_id = "cave-lantern", intent = "run", keep_defense = true})
     exchange(nil)
@@ -4031,6 +4077,7 @@ do
         and (placement.pos.x - x)^2 + (placement.pos.z - z)^2 <= 1.26^2,
         "Place the torch just inside the cave edge within reach for pickup")
     exchange({id = "halt-lantern-retention", verb = "stop", args = {}})
+    equips.head = old_head
     equips.hands, nearby, G.TheWorld.HasTag = old_hands, old_nearby, old_shard
     items, overflow = old_items, old_overflow
     player.components.skilltreeupdater, player.IsInLight, inv.DropItemFromInvTile = old_skill, old_light, old_drop

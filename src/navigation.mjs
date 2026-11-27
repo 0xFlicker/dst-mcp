@@ -162,6 +162,7 @@ export function observeNavigation(memory, observation) {
     const uncertain = new Set(history.filter(e => e.clock > observation.world.day && e.clock <= clock).map(landmarkKey));
     const certain = history.filter(e => !uncertain.has(landmarkKey(e)));
     memory = { ...memory, ...rewindLandmarks(certain, clock), resources: [], searched: [], destinations: [],
+      edge_landings: list(memory.edge_landings).filter(leg => Number.isFinite(leg.day) && leg.day <= clock),
       blocked: [], stalls: [], recent_hazards: [], last: null, last_sample: undefined, last_health: undefined };
   }
   const next = { ...memory, nodes: [...memory.nodes], edges: [...memory.edges], last_day: clock ?? memory.last_day };
@@ -568,6 +569,26 @@ export function commitNavigationPlan(memory, plan) {
 }
 
 /** A completed exploratory leg witnesses a search; dispatch and interruptions do not. */
+export function recordEdgeLanding(memory, action) {
+  const { from, landing, end_reason } = action.result ?? {};
+  if (!valid(from) || !valid(landing) || !valid(action.args) ||
+    !['arrived','stalled','boundary_ended','interrupted'].includes(end_reason)) return memory;
+  const fact = { from: point(from), requested: point(action.args), landing: { ...point(landing), passable: landing.passable,
+    terrain_type: landing.terrain_type, overhang: landing.overhang, web: landing.web }, end_reason, day: memory.last_day };
+  const prior = list(memory.edge_landings).filter(record =>
+    distance(record.from, from) > 0.5 || distance(record.requested, action.args) > 0.5 || record.end_reason !== end_reason);
+  const next = { ...memory, edge_landings: [...prior,fact].slice(-64) };
+  if (end_reason === 'stalled') {
+    const remaining = distance(landing, action.args);
+    if (remaining > 0.1 && Number.isFinite(memory.last_day)) {
+      const stall = { ...point(landing), dx: (action.args.x - landing.x) / remaining,
+        dz: (action.args.z - landing.z) / remaining, day: memory.last_day };
+      next.stalls = [...list(memory.stalls), stall].slice(-32);
+    }
+  }
+  return next;
+}
+
 export function recordNavigationResult(memory, action, observation, plan, collectedNeed) {
   // A native no-displacement receipt identifies one unsuccessful approach.
   // Record the actual stopping point and bearing, even when an action spans
@@ -648,6 +669,7 @@ export function snapshotNavigation(memory) {
       ...Object.fromEntries(['heading_x', 'heading_z', 'unknown_x', 'unknown_z', 'approach_x', 'approach_z']
         .filter(name => Number.isFinite(value[name])).map(name => [name, value[name]])) })),
     coverage: memory.coverage.map(cleanSpatial),
+    edge_landings: list(memory.edge_landings),
     stalls: list(memory.stalls).map(({ x, z, dx, dz, day }) => ({ x, z, dx, dz, day })),
     searched: memory.searched.map(value => ({ need: value.need, sector: value.sector, ...point(value), visits: value.visits })),
     destinations: [], last: null, next_id: memory.next_id, blocked: [], last_day: memory.last_day,
@@ -678,6 +700,9 @@ function validateNavigation(value) {
   for (const [name, limit] of Object.entries(limits)) {
     if (!Array.isArray(value[name]) || value[name].length > limit) fail(`${name} must be an array of at most ${limit} entries`);
   }
+  if (value.edge_landings !== undefined && (!Array.isArray(value.edge_landings) || value.edge_landings.length > 64 ||
+    !value.edge_landings.every(e => valid(e.from) && valid(e.requested) && valid(e.landing)
+      && ['arrived','interrupted','boundary_ended','stalled'].includes(e.end_reason)))) fail('invalid cave edge landing');
   if (value.stalls !== undefined) {
     if (!Array.isArray(value.stalls) || value.stalls.length > 32) fail('at most 32 traversal stalls are supported');
     for (const stall of value.stalls) {

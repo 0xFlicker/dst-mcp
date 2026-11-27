@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { SurvivalTasks } from './tasks.mjs';
 import { PlaySessions } from './play.mjs';
-import { observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
+import { recordEdgeLanding, observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
-const gameplay = new Set(['move_to', 'follow_cave_edge', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'cook_green_cap', 'cook_blue_cap', 'refuel_lantern', 'feed_beefalo', 'play_pan_flute']);
+const gameplay = new Set(['move_to', 'follow_cave_edge', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'cook_meat', 'cook_green_cap', 'cook_blue_cap', 'refuel_lantern', 'feed_beefalo', 'play_pan_flute']);
 const walkingActions = new Set(['move_to', 'harvest', 'work', 'open_tumbleweed', 'wormhole_travel']);
 const cavePorts = { surface: 10999, caves: 11000 }; // Owned Master and Caves server templates.
 const otherShard = shard => shard === 'surface' ? 'caves' : 'surface';
@@ -48,13 +48,14 @@ export class GameBridge {
 
   async readRecipes(filters, watchDependencies = false) {
     const state = this.snapshot();
-    if (!state.connected || state.lifecycle !== 'in_game') throw new Error('The crafting library requires a connected, living survivor.');
+    const library = filters.catalog === 'mobs' ? 'mob catalog' : 'crafting library';
+    if (!state.connected || state.lifecycle !== 'in_game') throw new Error(`The ${library} requires a connected, living survivor.`);
     const id = randomUUID();
     let timer;
     try {
       return await new Promise((resolve, reject) => {
         this.recipeQueries.set(id, { request: { id, ...filters }, watch: watchDependencies && filters.exact, resolve, reject });
-        timer = setTimeout(() => reject(new Error('The native crafting library did not respond in time.')), 10000);
+        timer = setTimeout(() => reject(new Error(`The native ${library} did not respond in time.`)), 10000);
       });
     } finally {
       clearTimeout(timer);
@@ -68,7 +69,7 @@ export class GameBridge {
   }
 
   localSuspended() {
-    return Boolean(this.localEncounter() || this.observation.local_control?.paused === true
+    return Boolean(this.localEncounter() || this.observation.local_control?.passage?.defense_owns_movement || this.observation.local_control?.paused === true
       || this.lifecycle === 'in_game' && this.observation.screen === 'MapScreen');
   }
 
@@ -86,9 +87,31 @@ export class GameBridge {
     if (owner && !this.disengage) this.disengage = { owner_id: owner, reason };
   }
 
+  validateMobTargets(policy) {
+    for (const id of Object.keys(policy?.targets ?? {})) {
+      if (this.lifecycle !== 'in_game' || !this.observation.mobs?.some(m => String(m.target_id) === id && !m.dead))
+        throw new Error('Target override requires a currently observed living mob in this session.');
+    }
+  }
+
+  setMobPolicy({ owner_id, expected_session, mob_policy }) {
+    const state = this.snapshot();
+    const holder = this.play.active?.orders ?? this.tasks.active?.memory;
+    if (!owner_id || state.lifecycle !== 'in_game' || !state.connected || this.foreignOwner() || this.detached()
+      || this.ownerId() !== owner_id || this.session !== expected_session) throw new Error('Mob policy requires the current native owner and fresh session.');
+    this.validateMobTargets(mob_policy);
+    if (holder) holder.mob_policy = mob_policy;
+    else this.directPolicy = { owner_id, session: expected_session, mob_policy };
+    if (this.tasks.active) this.tasks.active.memory.mob_policy = mob_policy;
+    return { owner_id, session: this.session, mob_policy };
+  }
+
   control() {
     const owner = this.ownerId();
-    return { bridge_id: this.id, owner_id: owner,
+    const direct = this.directPolicy;
+    const policy = this.play.active?.orders?.mob_policy ?? this.tasks.active?.memory.mob_policy
+      ?? (direct && direct.owner_id === owner && direct.session === this.session ? direct.mob_policy : undefined);
+    return { bridge_id: this.id, owner_id: owner, ...(owner && policy ? { mob_policy: policy } : {}),
       keep_defense: Boolean(this.tasks.active || this.play.active || gameplay.has(this.active?.verb) || this.guardOwner),
       intent: this.disengage?.owner_id === owner && owner ? 'disengage' : owner ? 'run' : 'release' };
   }
@@ -275,7 +298,7 @@ export class GameBridge {
     }
     const id = randomUUID();
     const job = {
-      id, verb, args, status: 'queued',
+      id, verb, args, status: 'queued', ...(verb === 'follow_cave_edge' ? { world_key: worldNavigationKey(this.observation.world) } : {}),
       owner_id: gameplay.has(verb) ? playId ?? this.tasks.active?.playId ?? taskId ?? id : null,
       created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : verb === 'cook_meatballs' ? 150000
         : verb === 'move_to' ? 95000 : (verb === 'join' || verb === 'cave_travel') ? 90000 : 45000),
@@ -429,6 +452,7 @@ export class GameBridge {
       const query = this.recipeQueries.get(page.id);
       this.recipeQueries.delete(page.id);
       if (page.error) query.reject(new Error(page.error));
+      else if (query.request.catalog === 'mobs') query.resolve({ total: page.total, offset: page.offset, next_offset: page.next_offset ?? null, mobs: page.mobs });
       else query.resolve({ connected: true, age_ms: 0, total: page.total, offset: page.offset, next_offset: page.next_offset ?? null,
         recipes: Array.isArray(page.recipes) ? {} : page.recipes });
     }
@@ -482,6 +506,15 @@ export class GameBridge {
       this.active = stop;
     }
     this.tasks.captureObservation();
+    for (const receipt of data.results) {
+      const edge = this.actions.get(receipt.id);
+      if (edge?.verb !== 'follow_cave_edge' || edge.edge_recorded || edge.session !== this.session
+        || !edge.world_key || edge.world_key !== this.tasks.navigationKey || !receipt.result?.landing || this.lifecycle !== 'in_game') continue;
+      edge.edge_recorded = true;
+      edge.result = receipt.result;
+      this.tasks.navigation = recordEdgeLanding(this.tasks.navigation, edge);
+      this.navigationStore.set(edge.world_key,snapshotNavigation(this.tasks.navigation));
+    }
     try {
       this.verifyCaveArrival();
       if (!this.foreignOwner() && !this.localSuspended()) { this.tasks.update(); this.play.update(); }

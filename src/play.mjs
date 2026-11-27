@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { carriedFoodHunger, createSurvivalMemory, planSurvival, resourceNeed } from './survival.mjs';
-import { collectionOrders } from './orders.mjs';
+import { collectionOrders, shoppingCost } from './orders.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const list = value => Array.isArray(value) ? value : [];
@@ -77,6 +77,40 @@ function milestoneMet(goal, observation, navigation) {
   return recipe?.structure ? structures.some(structure => structure.prefab === product) : count(observation, product) >= goal.count;
 }
 
+export function shoppingAllowed(plan, observation) {
+  if (!plan || plan.emergency_escape || plan.combat_target || plan.preparing_workspace) return false;
+  return !plan.safety || plan.safety === 'food' && plan.command?.verb === 'harvest'
+    && observation.player.hunger?.current > 35 && carriedFoodHunger(observation) > 0;
+}
+
+export function rankShopping(observation, milestones, memory, waypoint) {
+  const p = observation.player;
+  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) return null;
+  let best = null;
+  for (const [index, milestone] of milestones.entries()) {
+    const goal = milestone.goal ?? milestone;
+    if (!['gather', 'hunt', 'provision', 'craft'].includes(goal.type) || milestone.status === 'succeeded'
+      || milestoneMet(goal, observation, memory.navigation ?? {})) continue;
+    const plan = planSurvival(observation, goal, { ...memory, shopping_waypoint: waypoint, pending_gathers: [], pending_crafts: [] });
+    const action = plan.command;
+    const provisionPickup = goal.type === 'provision' && action?.verb === 'harvest' && plan.safety === 'food'
+      && observation.player.hunger?.current > 35;
+    if (!action || plan.safety && !provisionPickup || plan.preparing_workspace || plan.emergency_escape) continue;
+    const target = list(observation.targets).find(t => String(t.target_id) === action.args.target_id);
+    const readyCraft = goal.type === 'craft' && action.verb === 'craft' && action.args.recipe === goal.recipe;
+    const readySource = target && (['harvest','work'].includes(action.verb)
+      && (goal.type === 'gather' && (target.product === goal.product || list(target.products).includes(goal.product))
+        || goal.type === 'provision' && resourceNeed(target.product) === 'food')
+      || action.verb === 'attack' && goal.type === 'hunt');
+    if (!readyCraft && !readySource) continue;
+    const cost = shoppingCost(p, readyCraft ? p : target, waypoint, goal);
+    if (cost && (!best || cost.score > best.score)) {
+      best = { index, goal, target_id: target?.target_id, ...cost };
+    }
+  }
+  return best;
+}
+
 function executableMilestonePlan(plan, observation) {
   if (plan.status === 'succeeded') return true;
   if (!plan.command) return false;
@@ -94,6 +128,7 @@ function playMemory(job, memory) {
     autumn_progression: true, ...job.orders,
     pending_gathers: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'gather').map(m => m.goal),
     pending_crafts: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal),
+    mole_bait: memory?.mole_bait, bait_attempt: memory?.bait_attempt, short_hunts: memory?.short_hunts,
     placed_lights: list(memory?.placed_lights),
     hammer_drops: list(memory?.hammer_drops),
     station_salvage: memory?.station_salvage ?? null,
@@ -121,6 +156,7 @@ export class PlaySessions {
     return { id: job.id, ...job.orders, status: job.status, phase: job.phase, reason: job.reason,
       created_at: job.created_at, finished_at: job.finished_at, until_day: job.until_day,
       child_task: job.child, startup_action: job.startupAction, session: job.boundSession,
+      shopping_choice: job.shopping_choice ?? null,
       milestones: job.milestones.map(({ id, goal, status, attempts, reason }) => ({ id, goal, status, attempts, reason })),
       recent_tasks: job.history, ready_at: job.readyAt, first_action_at: job.firstActionAt,
       startup_idle_ms: job.firstActionAt != null && job.readyAt != null ? job.firstActionAt - job.readyAt : null,
@@ -135,6 +171,7 @@ export class PlaySessions {
     if (b.foreignOwner() || b.localSuspended()) throw new Error('The client still owns an encounter; wait for clearance or use dst_stop.');
     if (this.active || b.tasks.active || b.active || b.pendingStop) throw new Error('Another play session, task, action, or stop is active. Use dst_stop before taking over.');
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
+    b.validateMobTargets(orders.mob_policy);
     const requested = shopping_list?.map((goal, index) => ({ id: `${index + 1}_${goal.recipe ?? goal.product ?? goal.type}`, goal })) ?? autumnMilestones;
     const job = { id: randomUUID(), orders: collectionOrders(orders), status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
       created_at: b.clock(), startupDeadline: b.clock() + 90000, until_day: until_day ?? null,
@@ -208,6 +245,7 @@ export class PlaySessions {
     const child = this.bridge.tasks.start(goal, undefined, { playId: job.id, ...job.orders });
     const internal = this.bridge.tasks.jobs.get(child.id);
     Object.assign(internal.memory, playMemory(job, job.sharedMemory));
+    if (job.shopping_choice?.goal === goal) internal.memory.shopping_waypoint = job.shopping_waypoint;
     job.child = child.id;
     job.maintenance = maintenance;
     job.reason = maintenance ? 'Maintain food and light while the next milestone is blocked or complete.'
@@ -281,10 +319,11 @@ export class PlaySessions {
       rememberChild(job, child);
       const milestone = job.milestones.find(value => value.status === 'running');
       if (child.status === 'succeeded' && milestone && !job.maintenance) {
-        if (!milestoneMet(milestone.goal, o, b.tasks.navigation)) {
+        const met = milestoneMet(milestone.goal, o, b.tasks.navigation);
+        if (!met && !child.memory.shopping_detour) {
           this.fail('A milestone task ended without its observed output; inspect the result.', 'invalid_completion'); return;
         }
-        milestone.status = 'succeeded';
+        milestone.status = met ? 'succeeded' : 'pending';
         milestone.reason = child.reason;
       } else if (child.status !== 'succeeded') {
         if (child.failure_kind !== 'blocked') { this.fail(`Child task stopped: ${child.reason}`, child.failure_kind ?? 'task_failed'); return; }
@@ -300,7 +339,16 @@ export class PlaySessions {
       job.child = null;
       job.maintenance = false;
     }
-    const milestone = job.milestones.find(value => value.status !== 'succeeded');
+    const first = job.milestones.find(value => value.status !== 'succeeded');
+    const memory = first && { ...createSurvivalMemory(o, first.goal, b.tasks.navigation, job.orders), ...playMemory(job, job.sharedMemory) };
+    const baseline = first && planSurvival(o, first.goal, memory);
+    const waypoint = baseline?.command?.verb === 'move_to' ? baseline.command.args
+      : list(o.targets).find(t => String(t.target_id) === baseline?.command?.args.target_id);
+    const ranked = first && shoppingAllowed(baseline, o) && !milestoneMet(first.goal,o,b.tasks.navigation)
+      ? rankShopping(o,job.milestones,memory,waypoint) : null;
+    job.shopping_choice = ranked ?? null;
+    job.shopping_waypoint = waypoint;
+    const milestone = ranked ? job.milestones[ranked.index] : first;
     if (!milestone) {
       if (job.until_day != null && o.world?.day >= job.until_day && o.world?.phase === 'day') {
         // Let the survival planner perform dawn stow/placed-light cleanup before
@@ -327,5 +375,6 @@ export class PlaySessions {
     milestone.status = 'running';
     milestone.attempts += 1;
     this.startChild(job, milestone.goal);
+    if (ranked && milestone !== first) b.tasks.active.memory.shopping_detour = true;
   }
 }

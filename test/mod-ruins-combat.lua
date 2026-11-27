@@ -3,7 +3,7 @@
 local G = TEST_CONTEXT.G
 local env = {GLOBAL=G}
 assert(load(DST_COMBAT_SOURCE, "@combat", "t", env))()
-local function fixture()
+local function fixture(staged)
     local f={time=0, moves={}, strikes={}, nearby={}}
     local function unit(id,prefab,x,z)
         local m={GUID=id,prefab=prefab,x=x,z=z,shown=true,tags={},anim="idle",frame=0,replica={}}
@@ -22,7 +22,7 @@ local function fixture()
     p.GetDistanceSqToInst=function(_,other) return (other.x-p.x)^2+(other.z-p.z)^2 end
     p.replica.health={GetCurrent=function() return 150 end}
     p.replica.combat={GetAttackRangeWithWeapon=function() return 2 end, MinAttackPeriod=function() return 0.4 end,
-        InCooldown=function() return false end, CanTarget=function(_,m) return m.targetable~=false end}
+        InCooldown=function() return f.cooldown or false end, CanTarget=function(_,m) return m.targetable~=false end}
     p.components={playercontroller={IsBusy=function() return false end}}
     G.ThePlayer,G.TheWorld=p,{}
     local function noop() end
@@ -46,11 +46,22 @@ local function fixture()
             return true,gap,gap,initial
         end,
         move=function(x,z) f.moves[#f.moves+1]={x=x,z=z} end,
+        active_id=function() return f.goal and "walk" end,
+        lantern_ready=function() return f.lantern end,
+        disposition=staged and function(m)
+            if m.flag then return m.flag,"target override" end
+            if m.prefab=="terrorbeak" or m.prefab=="crawlinghorror" then return "hostile","targetable sanity nightmare" end
+            return m.flag or "ignore","ordinary passage"
+        end,
+        ready_shadows=staged and function() return true end,
+        ready_attack=staged and function() return true end,
+        resume_walk=function() f.resumed={x=p.x,z=p.z} end,
+        blocked_walk=function(limiter) f.limiter=limiter end,
         travel_goal=function() if f.goal then return f.goal.x,f.goal.z end end,
         recent_walk=function() return f.recent_walk end,
         travelling=function() return f.passing end,
         rook_passage_allowed=function() return not f.protected_station end,
-        weapon=function() return {GUID=42,prefab=f.weapon or "axe"},true end,
+        weapon=function() if f.unarmed then return nil,true end; return {GUID=42,prefab=f.weapon or "axe"},true end,
         protect=function() f.protected=(f.protected or 0)+1 end,
         light=function() f.light_requested=true end,
         axe_state=function() return f.axe_percent and {id=42,percent=f.axe_percent} end,
@@ -77,6 +88,122 @@ local function fixture()
     f.tick=function(seconds) f.time=f.time+(seconds or 0.1); actor:update() end
     f.player,f.actor=p,actor
     return f
+end
+
+-- A route click can carry Wilson past ordinary mobs, even when the pathfinder
+-- initially takes him away from the destination. Only an intersecting strike changes input.
+local first_flank
+for _,reverse in ipairs({false,true}) do
+    local f=fixture(true)
+    f.goal,f.passing={x=12,z=0},true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    local frog=f.add("frog",2,0)
+    frog.target=nil
+    local knight=f.add("knight_nightmare",0,5)
+    f.add("slurper",1,-5)
+    if reverse then f.nearby[1],f.nearby[3]=f.nearby[3],f.nearby[1] end
+    f.tick()
+    f.player.x=-0.5
+    f.tick(0.2)
+    assert(#f.moves==0 and not f.actor.encounter, "Preserve the existing click through a clear passage")
+    f.player.x=0
+    knight.x,knight.z,knight.anim,knight.tags.attack=3,0,"atk_pre",true
+    f.tick(0.2)
+    local flank=f.moves[1]
+    assert(flank and f.actor:snapshot().passage.maneuver=="flank")
+    if first_flank then assert(first_flank.x==flank.x and first_flank.z==flank.z,"Enumeration order changed the maneuver") end
+    first_flank=flank
+    f.tick(0.2)
+    assert(#f.moves==1,"Unchanged strike and footing must not duplicate a flank")
+    f.tick(1.3)
+    local alternate=f.moves[2]
+    assert(alternate and (alternate.x~=flank.x or alternate.z~=flank.z),"Stalled bearing must change")
+    f.player.x,f.player.z=alternate.x,alternate.z
+    knight.x,knight.z,knight.anim,knight.tags.attack=0,8,"idle",false
+    f.tick(0.2)
+    local passage=f.actor:snapshot().passage
+    assert(f.resumed.x==alternate.x and f.resumed.z==alternate.z and passage.waypoint.x==12 and not passage.defense_owns_movement)
+end
+
+for _,flag in ipairs({"safe","ignore"}) do
+    local f=fixture(true)
+    f.lantern=true
+    f.actor:control({bridge_id="fixture",owner_id="walk",intent="run"})
+    local shadow=f.add("terrorbeak",1.5)
+    shadow.flag=flag
+    f.tick()
+    assert(#f.strikes==1 and f.actor:snapshot().passage.maneuver=="lantern_strike")
+    shadow.anim="disappear"
+    f.tick(0.2)
+    assert(#f.strikes==1 and #f.moves==0 and not f.outcome, "Disappearance alone is neither a kill nor a reason to chase")
+    shadow.x,shadow.anim=9,"appear"
+    f.tick(0.25)
+    assert(#f.strikes==1 and not f.actor.lantern_hit and shadow.GUID==100)
+    assert(not f.actor:snapshot().passage.defense_owns_movement,"The next leg can proceed under the displaced shadow's pursuit")
+end
+
+do
+    local f=fixture(true)
+    f.lantern=true
+    f.actor:control({bridge_id="fixture",owner_id="guard",intent="run"})
+    f.add("terrorbeak",1).flag="safe"
+    f.add("crawlinghorror",3).flag="safe"
+    f.tick()
+    assert(not f.actor.lantern_hit and #f.strikes==0,"Additional close pressure takes priority over a lantern strike")
+end
+
+for _,unarmed in ipairs({true,false}) do
+    local f=fixture(true)
+    f.unarmed,f.weapon=unarmed,"lantern"
+    local mole=f.add("mole",1)
+    mole.target=nil
+    f.start(mole); f.tick()
+    assert(#f.strikes==1,"Native mole hunt can open with the current hands")
+    f.player.tags.attack=true
+    f.tick(0.1)
+    local before=#f.moves
+    f.tick(0.1)
+    assert(#f.moves==before,"A swing without an impact must continue")
+    assert(not f.actor.encounter.recovery_cancelled,"A fleeing mole need not show a hit reaction")
+    f.player.tags.attack,f.cooldown=false,true
+    f.tick(0.45)
+    assert(#f.strikes==1,"Wait for actual attack cooldown")
+    f.cooldown=false
+    f.tick()
+    assert(#f.strikes==2)
+end
+
+for _,weapon in ipairs({"spear","hambat"}) do
+    local f=fixture()
+    f.weapon=weapon
+    local spider=f.add("spider",1)
+    f.start(spider); f.tick()
+    f.player.tags.attack=true
+    f.tick(0.1)
+    local before=#f.moves
+    spider.anim="hit"
+    f.tick(0.1)
+    assert(#f.moves==before+1 and #f.strikes==1,"One recovery step on the target's fresh hit reaction")
+    f.tick(0.05)
+    assert(#f.moves==before+1,"No second recovery input for the same impact")
+    f.player.tags.attack,f.cooldown=false,true
+    f.tick(0.5)
+    assert(#f.strikes==1,"A completed movement cannot shorten the server attack cooldown")
+    f.cooldown=false
+    f.tick()
+    assert(#f.strikes==2)
+end
+
+for count=1,3 do
+    local f=fixture(true)
+    f.actor:control({bridge_id="fixture",owner_id="shadows",intent="run"})
+    f.add(count==1 and "crawlinghorror" or "terrorbeak",4,1)
+    f.add("terrorbeak",5,-2)
+    if count==3 then f.add("crawlinghorror",6,4) end
+    f.tick()
+    local e=f.actor.encounter
+    assert(e and e.prefab=="terrorbeak","Select a fast, targetable nightmare first")
+    assert((e.disengaging==true)==(count==3),"Separate three engaged shadows and allow a prepared pair")
 end
 
 do

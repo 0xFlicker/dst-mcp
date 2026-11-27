@@ -32,7 +32,7 @@ function runHarness(t, additionalHarness) {
   // Read the owning game installation without copying licensed game source into
   // this project. The Node ZIP reader needs no separate Python installation.
   const entries = unzipSync(readFileSync(archive), {
-    filter: entry => entry.name === 'scripts/json.lua',
+    filter: entry => ['scripts/json.lua', 'scripts/screens/redux/scrapbookdata.lua'].includes(entry.name),
   });
   assert.ok(entries['scripts/json.lua'], `Missing scripts/json.lua in ${archive}`);
   const jsonSource = Buffer.from(entries['scripts/json.lua']).toString('utf8');
@@ -42,6 +42,7 @@ function runHarness(t, additionalHarness) {
   try {
     for (const [name, source] of [
       ['DST_JSON_SOURCE', jsonSource],
+      ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],

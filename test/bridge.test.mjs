@@ -564,3 +564,43 @@ test('map suspension extends an explicit encounter deadline without requesting d
   assert.equal(response.control.intent, 'run');
   assert.equal(b.action(action.id).status, 'running');
 });
+
+test('mob rules bind to the observed session and native owner through a cave guard handoff', () => {
+  const b = new GameBridge();
+  const mobs = [{ target_id: '99', prefab: 'frog', attackable: true }];
+  b.exchange(portalPacket('c', 1, 'caves', { mobs }));
+  const job = b.tasks.start({ type: 'gather', product: 'twigs', count: 8 });
+  const change = { owner_id: job.id, expected_session: 'c', mob_policy: { targets: { '99': 'safe' } } };
+  assert.throws(() => b.setMobPolicy({ ...change, expected_session: 'old' }));
+  assert.throws(() => b.setMobPolicy({ ...change, owner_id: 'stranger' }));
+  assert.throws(() => b.setMobPolicy({ ...change, mob_policy: { targets: { '100': 'hostile' } } }));
+  b.setMobPolicy(change);
+  assert.deepEqual(b.control().mob_policy, change.mob_policy);
+  b.tasks.finish(b.tasks.active, 'succeeded', 'Completed useful work');
+  assert.deepEqual(b.control().mob_policy, change.mob_policy);
+  b.command('stop', {});
+  assert.equal(b.control().mob_policy, undefined);
+});
+
+test('catalog pages use the native reply and late edge receipts stay in their cave map', async () => {
+  const b = new GameBridge();
+  b.exchange(portalPacket('c', 1, 'caves'));
+  const read = b.readRecipes({ catalog: 'mobs', query: 'mole', limit: 1, offset: 0 });
+  const { recipe_query } = b.exchange(portalPacket('c', 2, 'caves'));
+  assert.equal(recipe_query.catalog, 'mobs');
+  const mobs = [{ prefab: 'mole', disposition: 'hostile', observed: [] }];
+  b.exchange(portalPacket('c', 3, 'caves', { recipe_page: { id: recipe_query.id, total: 2, offset: 0, next_offset: 1, mobs } }));
+  assert.deepEqual(await read, { total: 2, offset: 0, next_offset: 1, mobs });
+  const edge = b.command('follow_cave_edge', { x: -195, z: 0, void_x: -200, void_z: 1 });
+  b.exchange(portalPacket('c', 4, 'caves'));
+  b.command('stop', {});
+  const receipt = { id: edge.id, status: 'cancelled', result: { from: { x: -200, z: 0 },
+    landing: { x: -198, z: 0, web: true, passable: true }, end_reason: 'interrupted' } };
+  b.exchange(portalPacket('c', 5, 'caves', {}, [receipt]));
+  b.exchange(portalPacket('c', 6, 'caves', {}, [receipt]));
+  assert.equal(b.tasks.navigation.edge_landings.length, 1);
+  assert.equal(b.actions.get(edge.id).result.landing.web, true);
+  assert.equal(b.tasks.navigation.stalls.length, 0);
+  b.exchange(portalPacket('s', 1, 'surface', {}, [receipt]));
+  assert.equal(b.tasks.navigation.edge_landings?.length ?? 0, 0);
+});

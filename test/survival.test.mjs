@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { rankShopping } from '../src/play.mjs';
+import { recordEdgeLanding } from '../src/navigation.mjs';
 import { GameBridge } from '../src/bridge.mjs';
 import { carriedFoodHunger, createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt } from '../src/survival.mjs';
 import { createNavigation, observeNavigation, blockNavigationEdge, commitNavigationPlan, snapshotNavigation, restoreNavigation, guardSiteOnApproach, rememberWormhole } from '../src/navigation.mjs';
@@ -2197,7 +2199,7 @@ test('a food outing collects nearby needed flint, hunts useful wings, and resume
     memory = recordSurvivalResult(memory, { ...plan.command, status: 'succeeded', result: { gained: 1 } }, state);
   }
   const hunt = planSurvival(state, goal, memory);
-  assert.deepEqual(hunt.command, { verb: 'attack', args: { target_id: 'butterfly' } }, 'Food search can use the observed butterfly after collecting only the required flint.');
+  assert.deepEqual(hunt.command, { verb: 'attack', args: { target_id: 'butterfly', short_hunt: true } }, 'Food search can use the observed butterfly after collecting only the required flint.');
   assert.equal(hunt.opportunistic_hunt, true);
   state.targets = state.targets.filter(target => target.target_id !== 'butterfly');
   state.targets.push({ target_id: 'wings', prefab: 'butterflywings', product: 'butterflywings', action: 'PICKUP', x: 7, z: 0, distance: 1 });
@@ -3909,7 +3911,7 @@ test('urgent surface provisioning uses a close butterfly before searching the fr
   state.targets = [butterfly];
   const goal = { type: 'provision', hunger: 200 };
   const hunt = planSurvival(state, goal);
-  assert.deepEqual(hunt.command, { verb: 'attack', args: { target_id: 'butterfly' } });
+  assert.deepEqual(hunt.command, { verb: 'attack', args: { target_id: 'butterfly', short_hunt: true } });
   assert.equal(hunt.safety, 'food');
   assert.equal(planSurvival(state, goal, { butterfly_hunts: 2 }).command.verb, 'move_to');
 
@@ -5364,4 +5366,111 @@ test('lichen scout waits through a boxed-in pursuer and takes a newly observed s
   const widen=planSurvival(state,lichenScout);
   assert.deepEqual(widen.command,{verb:'move_to',args:{x:-4,z:0}});
   assert.equal(widen.safety,'retreat');
+});
+
+test('shopping compares extra walking and breaks equal scores by list order', () => {
+  const state = observation();
+  addItem(state, 'torch');
+  addItem(state, 'carrot', { count: 8, can_eat: true, hunger_value: 12.5 });
+  const goal = product => ({ type: 'gather', product, count: 4, x: 8, z: 2 });
+  const site = (product, x, z) => ({ target_id: product, prefab: product, product, action: 'PICKUP',
+    x, z, distance: Math.hypot(x, z), approach: { reachable: true } });
+  state.targets = [site('flint', 2, 2), site('rocks', 5, 0)];
+  const goals = [goal('flint'), goal('rocks')];
+  const choose = () => rankShopping(state, goals, createSurvivalMemory(state, goals[0]), { x: 12, z: 0 });
+  assert.equal(choose().target_id, 'rocks');
+  assert.equal(choose().extra_distance, 0);
+  state.targets[0] = site('flint', 4, 0);
+  assert.equal(choose().target_id, 'flint');
+  state.targets.reverse();
+  assert.equal(choose().target_id, 'flint');
+});
+
+test('ration totals protect two meats across beard and pack, and withdrawal precedes eating', () => {
+  const state = observation();
+  const goal = { type: 'survive', until_day: 8 };
+  addItem(state, 'torch');
+  const meat = addItem(state, 'meat', { count: 2, hunger_value: 25, can_eat: true, perish_percent: 0.85 });
+  state.inventory.beard = { items: [{ item_id: 'beard1', prefab: 'smallmeat', count: 2,
+    hunger_value: 10, can_eat: true, perish_percent: 0.3 }] };
+  state.player.hunger.current = 31;
+  assert.equal(carriedFoodHunger(state), 20);
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'beard_transfer', args: { direction: 'withdraw', item_id: 'beard1' } });
+  state.inventory.beard.items = [];
+  const morsel = addItem(state, 'smallmeat', { count: 2, hunger_value: 10, can_eat: true });
+  state.player.hunger.current = 14;
+  assert.equal(planSurvival(state, goal).command.args.item_id, morsel.item_id);
+  state.inventory.items = state.inventory.items.filter(item => item !== morsel);
+  state.inventory.counts.smallmeat = 0;
+  assert.equal(planSurvival(state, goal).command.args.item_id, meat.item_id);
+});
+
+test('mole bait is reserved during work, recovered before leaving, and never credited after loss', () => {
+  const state = observation();
+  addItem(state, 'torch');
+  addItem(state, 'carrot', { count: 8, can_eat: true, hunger_value: 12.5 });
+  addItem(state, 'axe', { location: 'equipped', equipped: 'hands' });
+  const flint = addItem(state, 'flint', { count: 4 });
+  const goal = { type: 'gather', product: 'twigs', count: 10 };
+  const twig = { target_id: 'twig', prefab: 'sapling', product: 'twigs', x: 2, z: 0, distance: 2, action: 'PICK' };
+  const ground = { target_id: 'split', prefab: 'flint', product: 'flint', x: 0, z: 0, distance: 0, action: 'PICKUP' };
+  state.targets = [twig];
+  state.mobs = [{ target_id: 'm', prefab: 'mole', distance: 6, attackable: false }];
+  let memory = { ...createSurvivalMemory(state, goal), observed_at: 1000 };
+  const drop = planSurvival(state, goal, memory);
+  assert.deepEqual(drop.command, { verb: 'drop_item', args: { item_id: flint.item_id } });
+  memory = recordSurvivalResult(memory, { ...drop.command, bait_for: 'm', finished_at: 1000,
+    status: 'succeeded', result: { target_id: 'split', x: 0, z: 0, dropped: true } }, state);
+  state.targets = [ground, twig];
+  assert.equal(planSurvival(state, goal, memory).command.args.target_id, twig.target_id);
+  memory.observed_at += 9000;
+  assert.equal(planSurvival(state, goal, memory).command.args.target_id, ground.target_id);
+  state.targets = [twig];
+  state.mobs[0].attackable = true;
+  state.targets.push({ ...state.mobs[0], x: 6, z: 0, action: 'ATTACK' });
+  const hunt = planSurvival(state, goal, memory);
+  assert.deepEqual(hunt.command, { verb: 'attack', args: { target_id: 'm', short_hunt: true } });
+  const pickup = { ...ground, target_id: 'morsel', prefab: 'smallmeat', product: 'smallmeat' };
+  state.targets = [twig, pickup];
+  state.mobs = [];
+  memory.interrupted_walk = { plan: { status: 'running', command: { verb: 'move_to', args: { x: 12, z: 0 } } } };
+  memory = recordSurvivalResult(memory, { ...hunt.command, opportunistic_hunt: true,
+    status: 'succeeded', result: { prefab: 'mole', killed: true } }, state);
+  assert.equal(state.inventory.counts.smallmeat ?? 0, 0);
+  assert.equal(planSurvival(state, goal, memory).command.args.target_id, 'morsel');
+  state.targets = [twig];
+  addItem(state, 'smallmeat', { hunger_value: 12.5, can_eat: true });
+  assert.deepEqual(planSurvival(state, goal, memory).command, memory.interrupted_walk.plan.command);
+});
+
+test('partial cave-edge receipts distinguish interrupted landings, stalled exits, and sighted banks', () => {
+  let map = { ...createNavigation(), last_day: 5 };
+  const action = { args: { x: 8, z: 0 }, result: { from: { x: 0, z: 0 },
+    landing: { x: 2, z: 0, web: true, passable: true }, end_reason: 'interrupted' } };
+  map = recordEdgeLanding(map, action);
+  assert.equal(map.edge_landings[0].landing.web, true);
+  assert.equal(map.stalls.length, 0);
+  action.result.end_reason = 'stalled';
+  map = recordEdgeLanding(map, action);
+  assert.equal(map.stalls[0].x, 2);
+  assert.equal(map.stalls[0].dx, 1);
+  assert.equal(map.edges.length, 0);
+});
+
+test('short mole hunts keep a carried lantern equipped or strike with empty hands', () => {
+  for (const lantern of [false, true]) {
+    const state = observation();
+    state.targets = [{ target_id: 'mole', prefab: 'mole', distance: 2, x: 2, z: 0, action: 'ATTACK', attackable: true }];
+    state.mobs = state.targets;
+    addItem(state, 'torch');
+    addItem(state, 'carrot', { count: 8, can_eat: true, hunger_value: 12.5 });
+    if (lantern) {
+      state.world.phase = 'night';
+      addItem(state, 'lantern', { percent: 0.8, location: 'equipped', equipped: 'hands' });
+    }
+    const goal = { type: 'travel', waypoints: [{ x: 8, z: 0 }] };
+    const plan = planSurvival(state, goal);
+    assert.deepEqual(plan.command, { verb: 'attack', args: { target_id: 'mole', short_hunt: true } });
+    assert.equal(survivalInterrupt(state, { walking: true, opportunisticLoot: true, destination: goal.waypoints[0] }).kind, 'short_hunt');
+  }
 });

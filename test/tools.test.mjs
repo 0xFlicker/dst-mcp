@@ -98,7 +98,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 43);
+    assert.equal(tools.length, 46);
+    for (const name of ['dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat']) assert.ok(tools.some(t => t.name === name));
     const edgeWalk = tools.find(tool => tool.name === 'dst_follow_cave_edge');
     assert.deepEqual(edgeWalk.inputSchema.required.sort(), ['void_x', 'void_z', 'x', 'z']);
     for (const name of ['dst_cook_green_cap', 'dst_cook_blue_cap']) {

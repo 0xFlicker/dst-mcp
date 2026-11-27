@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.18.57"
+local adapter_version = "0.19.0"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -62,6 +62,7 @@ local products = {
     cactus = "cactus_meat", oasis_cactus = "cactus_meat", cactus_meat = "cactus_meat", cactus_meat_cooked = "cactus_meat_cooked",
     flint = "flint", rocks = "rocks", goldnugget = "goldnugget", log = "log",
     pinecone = "pinecone", acorn = "acorn", silk = "silk", spidergland = "spidergland",
+    smallmeat = "smallmeat", cookedsmallmeat = "cookedsmallmeat", cookedmeat = "cookedmeat",
     monstermeat = "monstermeat", nitre = "nitre", panflute = "panflute",
     backpack = "backpack", butterflywings = "butterflywings", butter = "butter",
     torch = "torch", lantern = "lantern", lightbulb = "lightbulb", charcoal = "charcoal", meatballs = "meatballs", meat = "meat", pigskin = "pigskin", boards = "boards", cutstone = "cutstone",
@@ -92,8 +93,8 @@ local rock_products = {
 }
 local recipe_names = {"torch", "axe", "pickaxe", "researchlab", "backpack", "shovel", "rope", "armorwood", "spear", "campfire",
     "researchlab2", "hammer", "boards", "cutstone", "transistor", "hambat", "footballhat", "transmute_goldnugget", "transmute_rocks", "transmute_meat", "transmute_smallmeat", "goldenaxe", "goldenpickaxe", "lantern", "cookpot", "nightmare_timepiece"}
-local catalog = {watch = {}}
-local combat_species = {butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true, catcoon = true, slurper = true,
+local catalog = {watch = {}, witnessed = {}}
+local combat_species = {mole = true, butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true, catcoon = true, slurper = true,
     hound = true, firehound = true, icehound = true, frog = true, pigman = true, bee = true, killerbee = true, monkey = true,
     crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
     knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true}
@@ -137,6 +138,10 @@ local function food_values(prefab)
     if prefab == "seeds" then return tuning.CALORIES_TINY / 2, 0, 0, tuning.PERISH_SUPERSLOW end
     if prefab == "seeds_cooked" then return tuning.CALORIES_TINY / 2, tuning.HEALING_TINY, 0, tuning.PERISH_MED end
     if prefab == "butterflywings" then return tuning.CALORIES_TINY, tuning.HEALING_MEDSMALL, 0, tuning.PERISH_FAST end
+    if prefab == "meat" then return tuning.CALORIES_MED, tuning.HEALING_TINY, -(tuning.SANITY_SMALL or 0), tuning.PERISH_FAST end
+    if prefab == "cookedmeat" then return tuning.CALORIES_MED, tuning.HEALING_SMALL, 0, tuning.PERISH_MED end
+    if prefab == "smallmeat" then return tuning.CALORIES_SMALL, 0, -(tuning.SANITY_SMALL or 0), tuning.PERISH_FAST end
+    if prefab == "cookedsmallmeat" then return tuning.CALORIES_SMALL, tuning.HEALING_TINY, 0, tuning.PERISH_MED end
     if prefab == "meatballs" then return tuning.CALORIES_SMALL * 5, tuning.HEALING_SMALL, tuning.SANITY_TINY, tuning.PERISH_MED end
     if prefab == "blue_cap" then return tuning.CALORIES_SMALL, tuning.HEALING_MED, -tuning.SANITY_MED, tuning.PERISH_MED end
     if prefab == "cutlichen" then return tuning.CALORIES_SMALL, tuning.HEALING_SMALL, -tuning.SANITY_TINY, tuning.PERISH_TWO_DAY end
@@ -194,7 +199,14 @@ function transport.update_marker()
     transport.marker_status = status
 end
 
+local cave_edge = {}
 local function finish(id, status, result, message)
+    if active and active.id == id and active.verb == "follow_cave_edge" and active.world == G.TheWorld and G.ThePlayer then
+        result = result or {}
+        result.landing = cave_edge.landing()
+        result.from = {x=active.start_x,z=active.start_z}
+        result.end_reason = active.edge_reason or (status=="succeeded" and "arrived" or "interrupted")
+    end
     if not result and active and active.id == id and active.verb == "attack" then
         result = {target_id = tostring(active.target_id), prefab = active.prefab,
             attempts = active.attempts or 0, observed_swings = active.observed_swings or 0,
@@ -418,24 +430,13 @@ function beard.container(player)
     if container and container:IsOpenedBy(player) then return sack, container end
 end
 
-function beard.snapshot(player)
-    local sack, container = beard.container(player)
-    if not container then return end
-    local data = {sack_id = tostring(sack.GUID), slots = container:GetNumSlots(), counts = {}, items = {}}
-    for slot, item in pairs(container:GetItems()) do
-        local count = item.replica.stackable and item.replica.stackable:StackSize() or 1
-        data.counts[item.prefab] = (data.counts[item.prefab] or 0) + count
-        data.items[#data.items + 1] = {item_id = tostring(item.GUID), prefab = item.prefab, count = count, slot = slot}
-    end
-    return data
-end
 
 local function inventory()
     local data = {items = {}, equipped = {}, counts = {twigs = 0, cutgrass = 0, carrot = 0}}
     local player = G.ThePlayer
     local inv = player and player.replica and player.replica.inventory
     if not inv then return data end
-    data.beard = beard.snapshot(player)
+    local sack, beard_container = beard.container(player)
     local added = {}
     local function add(item, slot, location)
         if item and item:IsValid() and not added[item] then
@@ -466,6 +467,11 @@ local function inventory()
                 local actions = picker:GetInventoryActions(item)
                 record.can_eat = actions[1] ~= nil and actions[1].action == G.ACTIONS.EAT
             end
+            if location == "beard" then
+                data.beard.items[#data.beard.items + 1] = record
+                data.beard.counts[item.prefab] = (data.beard.counts[item.prefab] or 0) + count
+                return
+            end
             if location == "equipped" then
                 record.equipped = slot
                 data.equipped[slot] = record
@@ -483,6 +489,10 @@ local function inventory()
     local overflow = inv.GetOverflowContainer and inv:GetOverflowContainer()
     if overflow then
         for slot, item in pairs(overflow:GetItems()) do add(item, slot, "backpack") end
+    end
+    if beard_container then
+        data.beard = {sack_id = tostring(sack.GUID), slots = beard_container:GetNumSlots(), counts = {}, items = {}}
+        for slot, item in pairs(beard_container:GetItems()) do add(item, slot, "beard") end
     end
     add(inv:GetActiveItem(), nil, "active")
     data.full = inv:IsFull() and (not overflow or not overflow.IsFull or overflow:IsFull())
@@ -1035,7 +1045,54 @@ local function recipes(requested, skip_placement)
     return result
 end
 
+function catalog.disposition(prefab, id, epic)
+    if prefab == "minotaur" then return "safe", "Guardian arrival stop" end
+    local policy = combat and combat.policy or {}
+    local target = policy.targets and policy.targets[tostring(id)]
+    if target then return target, "target override" end
+    local rule = policy.prefabs and policy.prefabs[prefab]
+    if rule then return rule, "prefab override" end
+    if epic or prefab == "dragonfly" then return "safe", "boss" end
+    if prefab == "butterfly" or prefab == "catcoon" or prefab == "mole" then return "hostile", "short hunt" end
+    if is_sanity_shadow(prefab) then return "hostile", "targetable sanity nightmare" end
+    return "ignore", "ordinary passage"
+end
+
+function catalog.routine(prefab) return combat:routine(prefab) end
+
+function catalog.mob_page(query)
+    if not catalog.identities then
+        local ids = {}
+        for _, entry in pairs(G.require("screens/redux/scrapbookdata")) do
+            if entry.type == "creature" or entry.type == "giant" then ids[entry.prefab] = entry.type end
+        end
+        for prefab in pairs(combat_species) do ids[prefab] = ids[prefab] or "variant" end
+        catalog.identities = ids
+    end
+    local names, observations = {}, {}
+    for prefab in pairs(catalog.witnessed) do catalog.identities[prefab] = catalog.identities[prefab] or "witnessed" end
+    for _, mob in ipairs(catalog.observed or {}) do
+        catalog.identities[mob.prefab] = catalog.identities[mob.prefab] or "witnessed"
+        observations[mob.prefab] = observations[mob.prefab] or {}
+        table.insert(observations[mob.prefab], mob)
+    end
+    for prefab in pairs(catalog.identities) do
+        if prefab:find((query.query or ""):lower(), 1, true) then names[#names+1] = prefab end
+    end
+    table.sort(names)
+    local offset, page = query.offset or 0, {}
+    local last = math.min(offset + (query.limit or 32), #names)
+    for n = offset+1, last do
+        local name = names[n]
+        local flag, reason = catalog.disposition(name, nil, catalog.identities[name] == "giant")
+        page[#page+1] = {prefab=name, category=catalog.identities[name], disposition=flag, reason=reason,
+            routine=combat:routine(name), observed=observations[name] or {}}
+    end
+    return {id=query.id,total=#names,offset=offset,next_offset=last<#names and last or nil,mobs=page}
+end
+
 function catalog.page(query)
+    if query.catalog == "mobs" then return catalog.mob_page(query) end
     local builder = G.ThePlayer.replica.builder
     local matches = {}
     local query_text = (query.query or ""):lower()
@@ -1068,7 +1125,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "drop_light", "drop_item", "cook_meatballs", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
@@ -1162,7 +1219,7 @@ local function observe()
     end
     state.recipes = recipes()
     state.recipe_watch = catalog.watch
-    if catalog.query then
+    if catalog.query and catalog.query.catalog ~= "mobs" then
         local ok, page = pcall(catalog.page, catalog.query)
         state.recipe_page = ok and page or {id = catalog.query.id, error = tostring(page)}
     end
@@ -1237,12 +1294,18 @@ local function observe()
                 hostile = entity:HostileToPlayerTest(player)
             end
             local aggressive = werepig or hazard_species[entity.prefab] == true
-            local fightable = combat_species[entity.prefab] and not entity:HasTag("isdead")
+            local mob_entity = entity ~= player and not entity:HasTag("player") and (combat or entity:HasTag("animal") or entity:HasTag("monster"))
+            local flag, policy_reason = catalog.disposition(entity.prefab, entity.GUID, entity:HasTag("epic"))
+            record.disposition, record.policy_reason = flag, policy_reason
+            local fightable = mob_entity and (combat_species[entity.prefab] or combat) and not entity:HasTag("noattack") and not entity:HasTag("isdead")
                 and (entity.prefab ~= "monkey" or entity:HasTag("nightmare"))
                 and (not is_sanity_shadow(entity.prefab) or hostile or targeting_player)
             if fightable then
-                record.action, record.attackable = "ATTACK", action_for(entity, "ATTACK") ~= nil
-                state.targets[#state.targets + 1] = record
+                record.attackable = action_for(entity, "ATTACK") ~= nil
+                if not kind and not picked and not structure_names[entity.prefab] and not site_landmarks[entity.prefab] then
+                    record.action = "ATTACK"
+                    state.targets[#state.targets + 1] = record
+                end
             end
             if (hostile or aggressive or targeting_player) and not entity:HasTag("isdead") then
                 record.targeting_player = targeting_player
@@ -1250,7 +1313,7 @@ local function observe()
                 record.attackable = record.attackable == true
                 state.threats[#state.threats + 1] = record
             end
-            if entity ~= player and (combat or entity:HasTag("animal") or entity:HasTag("monster")) then
+            if mob_entity then
                 local guardian_approach
                 if entity.prefab == "minotaur" and state.lifecycle == "in_game" and not entity:HasTag("isdead")
                     and state.world and state.world.shard == "caves" then
@@ -1259,7 +1322,8 @@ local function observe()
                 state.mobs[#state.mobs + 1] = {target_id = tostring(entity.GUID), prefab = entity.prefab,
                     x = tx, z = tz, distance = record.distance, targeting_player = targeting_player, werepig = record.werepig, frankenpig = record.frankenpig,
                     dead = entity:HasTag("isdead"), attacking = entity:HasTag("attack"), busy = entity:HasTag("busy"), moving = entity:HasTag("moving"),
-                    attackable = record.attackable == true, guardian_approach = guardian_approach,
+                    attackable = record.attackable == true, disposition = flag, policy_reason = policy_reason,
+                    routine = catalog.routine(entity.prefab), guardian_approach = guardian_approach,
                     nightmare_corrupted = entity:HasTag("nightmare"),
                     hostile = hostile or aggressive or targeting_player}
             end
@@ -1267,6 +1331,24 @@ local function observe()
     end
     table.sort(state.targets, function(a, b) return a.distance < b.distance end)
     while #state.targets > 100 do table.remove(state.targets) end
+    catalog.observed = state.mobs
+    for _,mob in ipairs(state.mobs) do catalog.witnessed[mob.prefab]=true end
+    local engaged_sanity = 0
+    for _,m in ipairs(state.mobs) do
+        if is_sanity_shadow(m.prefab) and m.attackable and m.hostile and m.distance<=18 then engaged_sanity=engaged_sanity+1 end
+    end
+    for _,group in ipairs({state.mobs,state.threats,state.targets}) do
+        for _,m in ipairs(group) do
+            if is_sanity_shadow(m.prefab) then
+                if not m.attackable then m.disposition,m.policy_reason="ignore","unavailable sanity shadow"
+                elseif engaged_sanity>=3 then m.disposition,m.policy_reason="safe","three engaged nightmares" end
+            end
+        end
+    end
+    if catalog.query and catalog.query.catalog == "mobs" then
+        local ok,page=pcall(catalog.mob_page,catalog.query)
+        state.recipe_page=ok and page or {id=catalog.query.id,error=tostring(page)}
+    end
     table.sort(state.threats, function(a, b) return a.distance < b.distance end)
     -- Local retreat endpoints refresh immediately. The larger, cached survey
     -- distinguishes already known ground from actual fog boundaries.
@@ -1377,7 +1459,7 @@ local function perform(action, target, x, z, right, held, interrupt_swing)
         -- neutral prey/creatures need explicit force-attack;
         -- never inherit physical inspect/trade/stack modifiers.
         local controlmods = action.action == G.ACTIONS.ATTACK and target
-            and (target.prefab == "butterfly" or target.prefab == "beefalo" or target.prefab == "catcoon"
+            and (catalog.disposition(target.prefab, target.GUID) == "hostile" or target.prefab == "butterfly" or target.prefab == "beefalo" or target.prefab == "catcoon"
                 or target.prefab == "pigman" or target.prefab == "frog") and 2 or 0
         local control = right and G.CONTROL_SECONDARY or G.CONTROL_PRIMARY
         local function send(noforce)
@@ -1429,7 +1511,10 @@ local function stop_player()
     end
 end
 
-local cave_edge = {}
+function cave_edge.landing()
+    local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
+    return terrain_at(G.TheWorld.Map,x,z,land_passability(G.TheWorld.Map,x,z))
+end
 
 function cave_edge.revealed(player, x, z)
     return player:CanSeePointOnMiniMap(x, 0, z) and G.CanEntitySeePoint(player, x, 0, z)
@@ -1468,6 +1553,7 @@ function cave_edge.update(job)
     if (x - job.last_x)^2 + (z - job.last_z)^2 >= 0.2^2 then
         job.last_x, job.last_z, job.progress = x, z, now()
     elseif now() - job.progress > 1.8 then
+        job.edge_reason = "stalled"
         error("Wilson stopped advancing along the cave edge")
     end
     local outward_x, outward_z, gap
@@ -1479,7 +1565,7 @@ function cave_edge.update(job)
         local edge_gap = along > 0.2 and cave_edge.boundary(player, x, z, nx, nz, 12)
         if edge_gap and (not gap or edge_gap < gap) then outward_x, outward_z, gap = nx, nz, edge_gap end
     end
-    if not gap then error("Lost the adjacent cave boundary in the direction of travel") end
+    if not gap then job.edge_reason="boundary_ended"; error("Lost the adjacent cave boundary in the direction of travel") end
     job.normal_x, job.normal_z = outward_x, outward_z
     -- Press out against the collision boundary. Increase the sideways input
     -- once it is close enough for the native movement to slide along it.
@@ -1519,7 +1605,7 @@ function cave_edge.start(command)
         x = args.x, z = args.z, forward_x = dx / distance, forward_z = dz / distance,
         normal_x = vx / side_distance, normal_z = vz / side_distance,
         side = cross > 0 and 1 or -1,
-        last_x = x, last_z = z, progress = now(), deadline = now() + 12}
+        start_x=x, start_z=z, world=G.TheWorld, last_x = x, last_z = z, progress = now(), deadline = now() + 12}
 end
 
 local function owned_item(id)
@@ -1879,7 +1965,9 @@ local function repeat_safety(job)
             local tx, tz = job.x, job.z
             local target = job.verb == "attack" and G.Ents[job.target_id]
             if target and target:IsValid() then tx, _, tz = target.Transform:GetWorldPosition() end
-            if not lit_segment(x, z, tx, tz) then
+            local hand = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+            local lit_mole = target and target.prefab == "mole" and hand and hand.prefab == "lantern" and G.CanEntitySeePoint(player,tx,0,tz)
+            if not lit_mole and not lit_segment(x, z, tx, tz) then
                 return "Safety interruption: stationary work light was lost"
             end
         end
@@ -1888,6 +1976,10 @@ local function repeat_safety(job)
 end
 
 local function hunt_butterfly(job, target, attack)
+    local flag=catalog.disposition(target.prefab,target.GUID,false)
+    if flag~="hostile" or G.ThePlayer:GetDistanceSqToInst(target)>8^2 then
+        stop_player(); error("Butterfly hunt ended outside its short hostile opportunity")
+    end
     local player, controller = require_player()
     local x, _, z = target.Transform:GetWorldPosition()
     local px, _, pz = player.Transform:GetWorldPosition()
@@ -1991,7 +2083,7 @@ end
 local function combat_room(x, z)
     -- This score ranks destinations. The actual leg still uses the exact
     -- coordinates, live light and creature clearances before moving.
-    local e = combat.encounter
+    local e = combat.encounter or combat.route or {}
     x, z = math.floor(x + 0.5), math.floor(z + 0.5)
     local key = tostring(x) .. "," .. tostring(z)
     e.terrain_room = e.terrain_room or {}
@@ -2058,7 +2150,12 @@ local function resume_suspended(e)
     active.deadline = active.deadline + now() - e.suspended_at
     active.movement_progress = nil
     local player = G.ThePlayer
-    if active.verb == "move_to" then
+    if active.verb == "follow_cave_edge" then
+        local x, _, z = player.Transform:GetWorldPosition()
+        active.last_x,active.last_z,active.progress=x,z,now()
+    elseif active.verb == "move_to" then
+        local x, _, z = player.Transform:GetWorldPosition()
+        active.walk_x, active.walk_z = x, z
         if active.avoid_webs then require_web_free_leg(player, active.x, active.z) end
         perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(active.x, 0, active.z)), nil, active.x, active.z)
     elseif active.verb == "work" or active.verb == "harvest" or active.verb == "open_tumbleweed" then
@@ -2223,6 +2320,10 @@ combat = new_combat({
     travel_goal = function()
         if active and (active.verb == "move_to" or active.verb == "follow_cave_edge") then return active.x, active.z end
     end,
+    lantern_ready = function()
+        local light, fuel = held_combat_light()
+        return light and light.prefab=="lantern" and fuel>0
+    end,
     recent_walk = function()
         return not active and last_walk_completed_at and now() - last_walk_completed_at < 1
     end,
@@ -2255,11 +2356,12 @@ combat = new_combat({
         end
         return hazards
     end,
-    active_fissures = function(px, pz)
+    active_fissures = function(px, pz, vicinity)
+        if not G.TheWorld.HasTag or not G.TheWorld:HasTag("cave") then return {} end
         local world = world_state()
         local points = {}
         if not world or world.shard ~= "caves" or not world.nightmare_phase or world.nightmare_phase == "calm" then return points end
-        for _, entity in ipairs(G.TheSim:FindEntities(px, 0, pz, 29)) do
+        for _, entity in ipairs(vicinity or G.TheSim:FindEntities(px, 0, pz, 29)) do
             if (entity.prefab == "nightmarelight" or entity.prefab == "nightmarefissure") and visible(entity, 29) then
                 local x, _, z = entity.Transform:GetWorldPosition()
                 points[#points + 1] = {x=x, z=z}
@@ -2296,6 +2398,26 @@ combat = new_combat({
         if e and e.herd_lights and now() < e.herd_light_scan then return e.herd_lights end
         return stationary_lights()
     end,
+    resume_walk = function()
+        if active then resume_suspended({suspended_at=now()}) end
+    end,
+    blocked_walk = stop_player,
+    ready_attack = function(mob)
+        local hand=G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        local mole = mob.prefab == "mole" and (not hand or hand.prefab == "lantern")
+        return (mole or hand and weapons[hand.prefab] and (mob.prefab~="mole" or hand.prefab~="hammer")) and action_for(mob,"ATTACK")~=nil
+    end,
+    ready_shadows = function(weapon)
+        local p=G.ThePlayer
+        local x,_,z=p.Transform:GetWorldPosition()
+        local inv=p.replica.inventory
+        local head=inv:GetEquippedItem(G.EQUIPSLOTS.HEAD)
+        local body=inv:GetEquippedItem(G.EQUIPSLOTS.BODY)
+        return weapon and (head and head.prefab=="footballhat" or body and body.prefab=="armorwood")
+            and (p.LightWatcher and p.LightWatcher:IsInLight() or p.IsInLight and p:IsInLight())
+            and combat_room(x, z) >= 4
+    end,
+    disposition = function(mob) return catalog.disposition(mob.prefab, mob.GUID, mob:HasTag("epic")) end,
     supported = function(prefab) return combat_species[prefab] and prefab ~= "butterfly" end,
     ground = function(px,pz,x,z,lights,escaping)
         local e = combat.encounter
@@ -2486,7 +2608,7 @@ combat = new_combat({
     clearance = combat_clearance,
     escape_webbed = function(x, z)
         local world = G.TheWorld
-        return world.HasTag and world:HasTag("cave") and world.GroundCreep
+        return world.GroundCreep
             and resource_approach(G.ThePlayer, x, z, false).reason == "webbed ground" or false
     end,
     move = function(x,z,interrupt_swing)
@@ -2545,7 +2667,7 @@ combat = new_combat({
         local percent=classified and classified.percentused and classified.percentused:value()
         return percent and percent~=255 and {id=item.GUID,percent=percent} or nil
     end,
-    weapon = function(defending)
+    weapon = function(defending, target_prefab)
         local inv = G.ThePlayer.replica.inventory
         local function rank(item)
             if not item or not item:IsValid() or not weapons[item.prefab] then return 0 end
@@ -2562,6 +2684,7 @@ combat = new_combat({
             return weapons[item.prefab]
         end
         local held = inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        if target_prefab == "mole" and (not held or held.prefab == "lantern") then return held, true end
         local priority = rank(held)
         local weak_bat = priority > 0 and held.prefab == "hambat" and priority < weapons.spear
         if priority > 0 and (not defending or not weak_bat and priority >= weapons.axe) then return held, true end
@@ -2670,7 +2793,7 @@ combat = new_combat({
         if e.job then
             finish(e.job.id,"succeeded",combat_result(e,outcome))
         elseif active then
-            if e.avoidance then finish(active.id,"cancelled",combat_result(e,outcome),"Avoidance escape cleared; replan the useful objective")
+            if e.avoidance and active.verb ~= "move_to" and active.verb ~= "follow_cave_edge" then finish(active.id,"cancelled",combat_result(e,outcome),"Avoidance escape cleared; replan the useful objective")
             elseif released then finish(active.id,"cancelled",nil,"Owner released after local defense")
             else
                 resume_after_combat = {encounter = e, deadline = now() + 4, next_try = now()}
@@ -2848,8 +2971,16 @@ local function update_gifts()
 end
 
 local function update_action()
-    if combat.encounter or combat.floor_escape or combat.paused or resume_after_combat then return end
-    if not active then return end
+    if combat.encounter or combat.lantern_hit or combat.floor_escape or combat.paused or resume_after_combat or not active then return end
+    local route = combat.route
+    if route and route.id == active.id and (route.leg or route.maneuver == "blocked") then
+        if now() >= active.deadline then
+            stop_player()
+            finish(active.id, "failed", {temporary_obstruction=route.limiter or "terrain"}, "Route deadline reached during local avoidance")
+            combat.route = nil
+        end
+        return
+    end
     local job = active
     if job.verb == "select_character" then
         if lifecycle() == "in_game" then
@@ -3060,7 +3191,7 @@ local function update_action()
     elseif job.verb == "cook_meatballs" then
         local result = cooking.update(job)
         if result then finish(job.id, "succeeded", result) end
-    elseif job.verb == "cook_green_cap" or job.verb == "cook_blue_cap" then
+    elseif job.verb == "cook_meat" or job.verb == "cook_green_cap" or job.verb == "cook_blue_cap" then
         local counts = inventory().counts
         if (counts[job.raw] or 0) == job.raw_before - 1 and (counts[job.cooked] or 0) == job.cooked_before + 1 then
             finish(job.id, "succeeded", {target_id = tostring(job.target_id), product = job.cooked, gained = 1, consumed = 1})
@@ -3071,12 +3202,24 @@ local function update_action()
         end
     elseif job.verb == "drop_light" or job.verb == "drop_item" then
         local target = G.Ents[job.target_id]
+        if job.stack_before then
+            local source=target and target.replica and target.replica.stackable
+            if not source or source:StackSize()~=job.stack_before-1 then return end
+            target=nil
+            for _,ent in ipairs(G.TheSim:FindEntities(job.x,0,job.z,3)) do
+                if ent.prefab==job.product and visible(ent,6) and not job.ground_before[ent.GUID]
+                    and action_for(ent) and (not ent.replica.stackable or ent.replica.stackable:StackSize()==1) then
+                    if target then error("Ambiguous new ground bait after single drop") end
+                    target=ent
+                end
+            end
+        end
         local pickup = target and visible(target, 6) and action_for(target)
         if pickup and pickup.action == G.ACTIONS.PICKUP and not target:HasTag("activeprojectile")
             and (inventory().counts[job.product] or 0) == job.before - 1 then
             local x, _, z = target.Transform:GetWorldPosition()
             if job.verb == "drop_item" then
-                finish(job.id, "succeeded", {target_id = tostring(job.target_id), prefab = job.product, x = x, z = z, dropped = true})
+                finish(job.id, "succeeded", {target_id = tostring(target.GUID), prefab = job.product, x = x, z = z, dropped = true})
                 return
             end
             local light
@@ -3252,7 +3395,7 @@ local function execute(command)
     if type(command) ~= "table" or type(command.id) ~= "string" then error("Malformed bridge command") end
     if seen[command.id] then return end
     -- The bridge repeats deferred commands after the encounter clears.
-    if command.verb ~= "stop" and (combat.encounter or combat.floor_escape) and combat:allows(command.owner_id) then return end
+    if command.verb ~= "stop" and (combat.encounter or combat.lantern_hit or combat.floor_escape) and combat:allows(command.owner_id) then return end
     seen[command.id] = true
     local args = command.args or {}
     if command.verb == "stop" then
@@ -3450,12 +3593,12 @@ local function execute(command)
         active = job
     elseif command.verb == "cook_meatballs" then
         active = cook_meatballs(command)
-    elseif command.verb == "cook_green_cap" or command.verb == "cook_blue_cap" then
+    elseif command.verb == "cook_meat" or command.verb == "cook_green_cap" or command.verb == "cook_blue_cap" then
         local player, controller = require_player()
         local cap, record = owned_item(args.item_id)
-        local raw = command.verb == "cook_green_cap" and "green_cap" or "blue_cap"
+        local raw = command.verb == "cook_meat" and "meat" or command.verb == "cook_green_cap" and "green_cap" or "blue_cap"
         if cap.prefab ~= raw or (record.location ~= "inventory" and record.location ~= "backpack") then
-            error("Choose a matching raw cap carried in inventory or backpack")
+            error("Choose a matching raw ingredient carried in inventory or backpack")
         end
         local fire = G.Ents[tonumber(args.target_id)]
         if not visible(fire, 4) or (fire.prefab ~= "campfire" and fire.prefab ~= "firepit") then
@@ -3473,7 +3616,7 @@ local function execute(command)
         if inventory_busy(player) or controller:IsBusy() or player.replica.inventory:GetActiveItem() then
             error("Wait for idle hands before cooking")
         end
-        local counts, cooked = inventory().counts, raw .. "_cooked"
+        local counts, cooked = inventory().counts, raw == "meat" and "cookedmeat" or raw .. "_cooked"
         for _, action in ipairs(player.components.playeractionpicker:GetUseItemActions(fire, cap, false)) do
             if action.action == G.ACTIONS.COOK then
                 if controller.ismastersim then controller:DoAction(action)
@@ -3483,7 +3626,7 @@ local function execute(command)
                 return
             end
         end
-        error("The fire has no native Cook action for this cap")
+        error("The fire has no native Cook action for this ingredient")
     elseif command.verb == "feed_beefalo" then
         local player, controller = require_player()
         local grass, record = owned_item(args.item_id)
@@ -3523,14 +3666,22 @@ local function execute(command)
         if command.verb == "drop_light" then
             if not portable_lights[item.prefab] or record.location == "active" then error("Choose a carried torch or lantern to drop") end
             if item.prefab == "lantern" and (record.percent or 0) <= 0 then error("The lantern must have fuel to make a work light") end
-        elseif (record.location ~= "inventory" and record.location ~= "backpack") or record.count ~= 1 then
+        elseif (record.location ~= "inventory" and record.location ~= "backpack") or record.count ~= 1 and item.prefab ~= "flint" and item.prefab ~= "rocks" then
             error("Choose a single item in the inventory or backpack to set down")
         end
         local inv = player.replica.inventory
         if inventory_busy(player) or player.components.playercontroller:IsBusy() or inv:GetActiveItem() then error("Wait for idle hands before dropping an item") end
         local job = {id = command.id, verb = command.verb, target_id = item.GUID, product = item.prefab,
             before = inventory().counts[item.prefab], deadline = now() + 10}
-        inv:DropItemFromInvTile(item, false)
+        if command.verb=="drop_item" and record.count>1 then
+            job.ground_before,job.stack_before={},record.count
+            local x,_,z=player.Transform:GetWorldPosition()
+            for _,ent in ipairs(G.TheSim:FindEntities(x,0,z,6)) do
+                if ent.prefab==item.prefab and visible(ent,6) then job.ground_before[ent.GUID]=true end
+            end
+            job.x,job.z=x,z
+        end
+        inv:DropItemFromInvTile(item, job.stack_before~=nil)
         active = job
     elseif command.verb == "toss_torch" then
         local player = require_player()
@@ -3621,8 +3772,11 @@ local function execute(command)
         end
         local health = player.replica.health
         if command.verb == "attack" then
-            if not combat_species[target.prefab] or target.prefab == "monkey" and not target:HasTag("nightmare") then
-                error("Unsupported observed combat species")
+            if target:HasTag("player") or target.prefab == "minotaur" or target:HasTag("noattack") then
+                error("The target is unavailable for this expedition")
+            end
+            if not combat_species[target.prefab] and catalog.disposition(target.prefab, target.GUID, target:HasTag("epic")) ~= "hostile" then
+                error("Mark this observed creature hostile before generic combat")
             end
             if is_sanity_shadow(target.prefab) and not target:HostileToPlayerTest(player)
                 and not (target.replica.combat and target.replica.combat:GetTarget() == player) then
@@ -3631,7 +3785,8 @@ local function execute(command)
             if target:HasTag("isdead") then error("Target is already dead") end
             if not health or health:GetCurrent() <= 0 then error("Combat requires a living survivor") end
             local hands = inventory().equipped.hands
-            if not hands or not weapons[hands.prefab] then
+            local mole = target.prefab == "mole" and (not hands or hands.prefab == "lantern")
+            if not mole and (not hands or not weapons[hands.prefab] or target.prefab == "mole" and hands.prefab == "hammer") then
                 error("Equip an axe, pickaxe, spear, hammer, or hambat before combat")
             end
             kind, yields = "ATTACK", {}
@@ -3666,6 +3821,7 @@ local function execute(command)
             job.deadline = now() + 5
             hunt_butterfly(job, target, action)
         elseif command.verb == "attack" then
+            if args.short_hunt or not combat_species[target.prefab] then job.deadline = now() + 5; job.short_hunt = true end
             combat:begin(job, target)
             combat_update()
         else
@@ -3883,7 +4039,7 @@ AddGamePostInit(function()
         local gifts_ok, gifts_error = pcall(update_gifts)
         if not gifts_ok then report_error("Native present update: " .. tostring(gifts_error)) end
         if not active or active.verb ~= "work" and active.verb ~= "ignite" and active.verb ~= "attack"
-            and active.verb ~= "cook_green_cap" and active.verb ~= "cook_blue_cap" and active.verb ~= "follow_cave_edge" then
+            and active.verb ~= "cook_meat" and active.verb ~= "cook_green_cap" and active.verb ~= "cook_blue_cap" and active.verb ~= "follow_cave_edge" then
             watchdog_ms = (G.walltime() - started) * 1000
             return
         end

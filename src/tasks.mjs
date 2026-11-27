@@ -24,6 +24,9 @@ export class SurvivalTasks {
       created_at: job.created_at, finished_at: job.finished_at,
       deadline: job.deadline, steps: job.steps, child_action: job.child,
       plan: job.plan, recent_actions: job.history,
+      mob_policy: job.memory.mob_policy,
+      passage: this.active === job ? this.bridge.observation.local_control?.passage : job.finalPassage,
+      observation_age_ms: this.bridge.clock() - (job.finalObservation ?? this.bridge.lastSeen),
       emergency_retreat: Boolean(job.emergency_retreat),
       failure_kind: job.failure_kind ?? null,
     };
@@ -34,7 +37,10 @@ export class SurvivalTasks {
       && this.bridge.lifecycle === 'in_game'
       && this.bridge.observation.world?.shard === 'caves') {
       this.bridge.guardOwner = job.id;
+      this.bridge.directPolicy = { owner_id: job.id, session: job.session, mob_policy: job.memory.mob_policy };
     }
+    job.finalPassage = this.bridge.observation.local_control?.passage;
+    job.finalObservation = this.bridge.lastSeen;
     job.status = status;
     job.reason = reason;
     job.finished_at = this.bridge.clock();
@@ -52,6 +58,7 @@ export class SurvivalTasks {
     if (this.bridge.foreignOwner() || this.bridge.localSuspended()) throw new Error('The client owns an encounter or paused action; wait for clearance or use dst_stop.');
     if (this.active || this.bridge.active || this.bridge.pendingStop) throw new Error('Another action or task is active. Wait or use dst_stop first.');
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
+    if (!playId) this.bridge.validateMobTargets(orders.mob_policy);
     const job = {
       id: randomUUID(), goal, status: 'running', session: state.session, playId,
       created_at: this.bridge.clock(), deadline: timeoutSeconds == null ? null : this.bridge.clock() + timeoutSeconds * 1000,
@@ -140,6 +147,10 @@ export class SurvivalTasks {
     if (job.session === b.session && b.lifecycle === 'in_game' && !b.observation.observation_failed
       && job.goal.type === 'craft' && Array.isArray(b.observation.recipe_watch) && !b.observation.recipes?.[job.goal.recipe]
       && !b.observation.recipe_watch.includes(job.goal.recipe)) return;
+    const bait = job.memory.mole_bait;
+    if (bait && Array.isArray(b.observation.targets) && b.observation.targets.length < 100
+      && b.observation.player?.in_light && Math.hypot(b.observation.player.x - bait.x, b.observation.player.z - bait.z) <= 6
+      && !b.observation.targets.some(target => String(target.target_id) === bait.id)) job.memory.mole_bait = null;
     const returnTarget = job.memory.return_target;
     const returnAnchor = returnTarget && this.navigation.nodes.find(node => node.id === returnTarget.anchor);
     if (returnTarget?.kind === 'frontier' && returnAnchor
@@ -189,7 +200,7 @@ export class SurvivalTasks {
     // local exploration grid exposes no additional >=5-unit departure.
     const escapeAvailable = health > 0 && (nearbyThreat || pursuingAvoided)
       && (continuingEscape || retreatExits(b.observation, job.memory).length > 0);
-    if ((closeThreat || pursuingAvoided) && job.goal.type !== 'retreat' && !job.emergency_retreat) {
+    if (!b.observation.local_control?.passage && (closeThreat || pursuingAvoided) && job.goal.type !== 'retreat' && !job.emergency_retreat) {
       if (!escapeAvailable) {
         if (caveScout || pursuingNearby) {
           job.plan = { status: 'running', reason: 'Keep native defense active while rechecking the observed escape routes.' };
@@ -201,8 +212,7 @@ export class SurvivalTasks {
         return;
       }
       job.emergency_retreat = true;
-      delete job.memory.interrupted_walk;
-      job.memory.return_target = null;
+      if (child?.verb === 'move_to' && job.plan?.command) job.memory.interrupted_walk = { plan: job.plan };
       job.reason = pursuingAvoided ? 'Run away from the pursuing frog or pigguard until clear, then resume the useful objective.'
         : 'A dangerous creature is close; go around it before resuming the task.';
       if (child && !terminal.has(child.status)) {
@@ -227,6 +237,8 @@ export class SurvivalTasks {
         const previousPosition = job.walkPosition?.id === child.id ? job.walkPosition : null;
         if (child.verb === 'move_to') job.walkPosition = { id: child.id, x: b.observation.player.x, z: b.observation.player.z };
         const interrupt = survivalInterrupt(b.observation, { caveScout, retreat: escaping, walking: child.verb === 'move_to',
+          working: ['harvest', 'work'].includes(child.verb) && !job.plan?.safety && !job.plan?.route_pickup
+            && !job.plan?.returning_to_stairs && !child.args.pack_station && !job.memory.station_salvage,
           passSpiders: child.verb === 'move_to' || passesOrdinarySpiders(job.goal, job.memory),
           hunt: job.goal.type === 'hunt', combatTarget: job.plan?.combat_target,
           emergencyEscape: job.plan?.emergency_escape,
@@ -245,7 +257,7 @@ export class SurvivalTasks {
             if (job.memory.travel && !job.plan?.detour) job.memory.travel.error = interrupt.reason;
           }
           if (interrupt.kind === 'passage' && destination) job.memory.passage_destination = {x: destination.x, z: destination.z};
-          if (nativeRoute && (interrupt.pickup || interrupt.heading || interrupt.kind === 'food')) {
+          if (child.verb === 'move_to' && (interrupt.kind === 'short_hunt' || nativeRoute && (interrupt.pickup || interrupt.heading || interrupt.kind === 'food'))) {
             job.memory.interrupted_walk = { plan: { ...job.plan, command: { verb: 'move_to', args: destination } },
               pickup: interrupt.pickup, heading: interrupt.heading };
             if (interrupt.pickup) job.memory.last_route_pickup = { x: b.observation.player.x, z: b.observation.player.z };
@@ -264,7 +276,7 @@ export class SurvivalTasks {
       if (child.verb === 'move_to' && child.status !== 'cancelled') delete job.memory.last_route_pickup;
       // A deliberate safety interruption is not a failed resource/path attempt.
       if (child.status !== 'cancelled') job.memory = recordSurvivalResult(job.memory,
-        { ...child, opportunistic_hunt: job.plan?.opportunistic_hunt, work_landmark: job.plan?.work_landmark,
+        { ...child, bait_for:job.plan?.bait_for, opportunistic_hunt: job.plan?.opportunistic_hunt, work_landmark: job.plan?.work_landmark,
           lichen_meal: job.plan?.lichen_meal }, b.observation);
       if (child.status === 'failed' && child.result?.outcome === 'fault') {
         this.finish(job, 'failed', `Native encounter controller fault: ${child.error ?? 'inspect the client trace'}`, 'fatal');
@@ -284,6 +296,10 @@ export class SurvivalTasks {
       if (job.history.length > 20) job.history.shift();
       job.child = null;
       job.steps += 1;
+      if (job.memory.shopping_detour && !isRetryableActionFailure(child) && child.status !== 'cancelled') {
+        this.finish(job, 'succeeded', 'Local shopping attempt ended. Recheck inventory and rank the remaining work.');
+        return;
+      }
     }
     if (b.active || b.pendingStop) return;
     let plan = planSurvival(b.observation, job.emergency_retreat ? { type: 'retreat' } : job.goal, job.memory);
@@ -309,6 +325,7 @@ export class SurvivalTasks {
         goal: job.goal, decision: plan.station_decision, reason: plan.reason });
     }
     job.plan = plan;
+    if (plan.reserve_bait) { job.memory.mole_bait=plan.reserve_bait; job.memory.bait_attempt=plan.reserve_bait.mole; }
     if (plan.emergency_escape) job.emergency_retreat = true;
     job.reason = plan.reason;
     if (plan.status === 'blocked' && (pursuingNearby || caveScout && closeThreat)) {
@@ -322,7 +339,7 @@ export class SurvivalTasks {
       const leg = job.memory.interrupted_walk;
       if (leg) {
         const preparing = plan.safety === 'light' || plan.safety === 'stow_light' || (plan.safety === 'food' && action.verb === 'eat');
-        if (!plan.resuming_walk && (plan.route_pickup || plan.safety === 'passage' || preparing)) {
+        if (!plan.resuming_walk && (plan.route_pickup || plan.opportunistic_hunt || plan.safety === 'passage' || preparing)) {
           // The heading and pickup sighting belong only to the first fresh decision after stopping.
           job.memory.interrupted_walk = { plan: leg.plan };
         } else delete job.memory.interrupted_walk;
