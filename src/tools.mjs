@@ -173,7 +173,7 @@ export function createMcp(bridge) {
   register('dst_drop_light', 'Set down one observed torch or lantern at Wilson’s feet. A torch is left stowed at base. A fueled lantern supplies stationary light for work or combat. Read the ground target ID and recover it with dst_harvest.', {
     item_id: entity,
   }, args => bridge.command('drop_light', args));
-  register('dst_drop_item', 'Set down one carried item. For a stack of flint or rocks, split exactly one and return the observed new ground pickup ID after verifying the inventory decrease.', {
+  register('dst_drop_item', 'Set down the selected carried item or stack. A flint or rock stack releases exactly one piece. Verify the ground pickup and matching inventory decrease.', {
     item_id: entity,
   }, args => bridge.command('drop_item', args));
   register('dst_cook_meatballs', 'Cook one raw monster meat and three suitable fillers in an observed crock pot. The native action loads individual ingredients, starts cooking and confirms harvested meatballs in inventory. Use dst_eat to eat the meal.', {

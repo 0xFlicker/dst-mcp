@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.11"
+local adapter_version = "0.19.12"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -3237,11 +3237,14 @@ local function update_action()
             end
         end
         local pickup = target and visible(target, 6) and action_for(target)
+        local stack = target and target.replica and target.replica.stackable
         if pickup and pickup.action == G.ACTIONS.PICKUP and not target:HasTag("activeprojectile")
-            and (inventory().counts[job.product] or 0) == job.before - 1 then
+            and (stack and stack:StackSize() or 1) == job.drop_count
+            and (inventory().counts[job.product] or 0) == job.before - job.drop_count then
             local x, _, z = target.Transform:GetWorldPosition()
             if job.verb == "drop_item" then
-                finish(job.id, "succeeded", {target_id = tostring(target.GUID), prefab = job.product, x = x, z = z, dropped = true})
+                finish(job.id, "succeeded", {target_id = tostring(target.GUID), prefab = job.product,
+                    x = x, z = z, dropped = true, count = job.drop_count})
                 return
             end
             local light
@@ -3688,14 +3691,15 @@ local function execute(command)
         if command.verb == "drop_light" then
             if not portable_lights[item.prefab] or record.location == "active" then error("Choose a carried torch or lantern to drop") end
             if item.prefab == "lantern" and (record.percent or 0) <= 0 then error("The lantern must have fuel to make a work light") end
-        elseif (record.location ~= "inventory" and record.location ~= "backpack") or record.count ~= 1 and item.prefab ~= "flint" and item.prefab ~= "rocks" then
-            error("Choose a single item in the inventory or backpack to set down")
+        elseif record.location ~= "inventory" and record.location ~= "backpack" then
+            error("Choose an item or stack in the inventory or backpack to set down")
         end
         local inv = player.replica.inventory
         if inventory_busy(player) or player.components.playercontroller:IsBusy() or inv:GetActiveItem() then error("Wait for idle hands before dropping an item") end
+        local split = command.verb == "drop_item" and record.count > 1 and (item.prefab == "flint" or item.prefab == "rocks")
         local job = {id = command.id, verb = command.verb, target_id = item.GUID, product = item.prefab,
-            before = inventory().counts[item.prefab], deadline = now() + 10}
-        if command.verb=="drop_item" and record.count>1 then
+            before = inventory().counts[item.prefab], drop_count = split and 1 or record.count, deadline = now() + 10}
+        if split then
             job.ground_before,job.stack_before={},record.count
             local x,_,z=player.Transform:GetWorldPosition()
             for _,ent in ipairs(G.TheSim:FindEntities(x,0,z,6)) do
@@ -3703,7 +3707,7 @@ local function execute(command)
             end
             job.x,job.z=x,z
         end
-        inv:DropItemFromInvTile(item, job.stack_before~=nil)
+        inv:DropItemFromInvTile(item, split)
         active = job
     elseif command.verb == "toss_torch" then
         local player = require_player()

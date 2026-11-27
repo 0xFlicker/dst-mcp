@@ -1173,7 +1173,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.19.11" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.19.12" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -1278,6 +1278,18 @@ do
         local split=result(exchange(nil),"split-bait")
         assert(split.status=="succeeded" and split.result.target_id=="7117" and stack.count==3)
         items[5]=nil
+        local boards = entity(7118, "boards", 0, 0)
+        boards.count, boards.tags.INLIMBO, items[5], nearby = 6, true, boards, {}
+        inv.DropItemFromInvTile = function(_, item, single)
+            assert(item == boards and single == false)
+        end
+        exchange({id = "leave-boards", verb = "drop_item", args = {item_id = "7118"}})
+        items[5], nearby, boards.tags.INLIMBO, boards.action = nil, {boards}, false, "PICKUP"
+        boards.count = 1
+        pending("leave-boards")
+        boards.count = 6
+        local cached = result(exchange(nil), "leave-boards")
+        assert(cached.status == "succeeded" and cached.result.count == 6 and cached.result.target_id == "7118")
         nearby = {torch}
         source = torch
     end
