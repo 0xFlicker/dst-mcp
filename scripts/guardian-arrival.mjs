@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 
 export function verifiedGuardian(state, worldId) {
   const observation = state.observation;
@@ -17,13 +18,22 @@ export function verifiedGuardian(state, worldId) {
 
 // The launcher owns the actual shard processes and supplies their native world
 // identity. Neither a map marker nor a world ID supplied by the actor can arm it.
-export async function watchGuardianArrival(server, { call, signal, onArrival }) {
+export async function watchGuardianArrival(server, { call, signal, onArrival, onReadTimeout = () => {} }) {
   if (!server.shards || server.shards.length !== 2) throw new Error('Guardian arrival requires an owned paired cave cluster.');
   const { Caves } = await server.request({ op: 'status' });
   if (!Caves?.world_id) throw new Error('The owned Caves shard did not report its world identity.');
+  let readTimedOut = false;
   while (!signal.aborted && !server.stopping) {
-    const state = await call('dst_observe');
-    const guardian = verifiedGuardian(state, Caves.world_id);
+    let state;
+    try {
+      state = await call('dst_observe');
+      readTimedOut = false;
+    } catch (error) {
+      if (!(error instanceof McpError) || error.code !== ErrorCode.RequestTimeout) throw error;
+      if (!readTimedOut && !signal.aborted && !server.stopping) onReadTimeout(error);
+      readTimedOut = true;
+    }
+    const guardian = state && verifiedGuardian(state, Caves.world_id);
     if (guardian && !signal.aborted && !server.stopping) {
       const stop = await call('dst_stop', { expected_session: state.session });
       if (!stop.id) throw new Error('The native stop request returned no action ID.');
@@ -58,11 +68,16 @@ export async function runGuardianArrivalWatch(server) {
   };
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:8766/mcp')));
-    return await watchGuardianArrival(server, { call, signal: controller.signal, async onArrival(arrival) {
-      const file = join(server.storageRoot, `guardian-arrival-${randomUUID()}.json`);
-      await writeFile(file, JSON.stringify(arrival, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-      console.log(JSON.stringify({ op: 'guardian_arrival', evidence: file, saved: arrival.result.saved, shards: arrival.result.shards }));
-    } });
+    return await watchGuardianArrival(server, {
+      call,
+      signal: controller.signal,
+      onReadTimeout(error) { console.error(`Guardian arrival observation timed out; continuing to watch: ${error.message}`); },
+      async onArrival(arrival) {
+        const file = join(server.storageRoot, `guardian-arrival-${randomUUID()}.json`);
+        await writeFile(file, JSON.stringify(arrival, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+        console.log(JSON.stringify({ op: 'guardian_arrival', evidence: file, saved: arrival.result.saved, shards: arrival.result.shards }));
+      },
+    });
   } finally {
     await client.close();
   }

@@ -16,6 +16,8 @@ local bridge_control = {bridge_id = "test-bridge", owner_id = nil, intent = "rel
 local native_world_id = "test-world-save-a"
 local viewer_map_enabled = false
 local viewer_camera_enabled = false
+local marker_text
+local function noop() end
 local G = {
     pcall = pcall, error = error, tonumber = tonumber,
     pairs = pairs, ipairs = ipairs, print = function() end,
@@ -26,7 +28,16 @@ local G = {
     GetTimeRealSeconds = function() return clock end,
     walltime = function() real_clock = real_clock + 0.001; return real_clock end,
     OnNetworkDisconnect = function(...) disconnect_args = {...}; return "native-disconnect" end,
-    TheFrontEnd = {GetActiveScreen = function() return current_screen end},
+    TheFrontEnd = {GetActiveScreen = function() return current_screen end, overlayroot = {
+        AddChild = function(_, child) return child end,
+    }},
+    require = function(path)
+        assert(path == "widgets/text")
+        return function()
+            return {SetHAnchor = noop, SetVAnchor = noop, SetScaleMode = noop, SetPosition = noop,
+                SetClickable = noop, SetColour = noop, SetString = function(_, value) marker_text = value end}
+        end
+    end,
     TheNet = {IsDedicated = function() return false end, GetSessionIdentifier = function() return native_world_id end},
     TheInput = {OnControl = function() end, OnMouseButton = function() end, OnRawKey = function() end},
     TheGlobalInstance = {
@@ -146,6 +157,35 @@ assert(delayed_perf.watchdog_ticks_at_response - delayed_perf.watchdog_ticks_at_
     "Independent Lua watchdog did not advance during the delayed response")
 assert(request.observation.adapter.counters.observations == delayed_request.observation.adapter.counters.observations + 1)
 assert(request.observation.adapter.counters.watchdog_ticks == delayed_request.observation.adapter.counters.watchdog_ticks + 20)
+
+do
+    watchdog()
+    assert(marker_text == "DST MCP: connected")
+    clock = clock + 0.25
+    tick()
+    callback("", false, 0)
+    watchdog()
+    assert(marker_text == "DST MCP: waiting for bridge")
+    local requests = #payloads
+    clock = clock + 1
+    tick()
+    assert(#payloads == requests, "A refused connection should back off instead of polling each frame")
+    clock = clock + 1.1
+    tick()
+    assert(#payloads == requests + 1)
+    local timed_out, old_callback = jsonenv.decode(body), callback
+    clock = clock + 8.1
+    tick()
+    old_callback(jsonenv.encode_compliant({ack_seq = timed_out.seq}), true, 200)
+    watchdog()
+    assert(marker_text == "DST MCP: waiting for bridge" and #payloads == requests + 1,
+        "A stale callback cannot restore the connection or bypass backoff")
+    clock = clock + 4.1
+    request = exchange(nil)
+    watchdog()
+    assert(marker_text == "DST MCP: connected", "A fresh acknowledgement must recover the existing adapter session")
+    assert(exchange(nil).session == request.session, "The client resumes normal polling after the bridge returns")
+end
 
 exchange({id = "unsupported", verb = "unknown", args = {}})
 request = exchange(nil)

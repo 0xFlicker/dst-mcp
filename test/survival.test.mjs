@@ -148,7 +148,9 @@ test('the shoreline berry harvest survives a distant frog, and native detours sc
   assert.equal(survivalInterrupt(state, { destination, walking:true, previousPosition:{x:0,z:-1} }), null);
   state.threats[0].z = 11;
   state.threats[0].x = 0;
-  assert.equal(survivalInterrupt(state, { destination, walking:true, previousPosition:{x:0,z:-1} }).kind, 'route');
+  assert.equal(survivalInterrupt(state, { destination, walking:true, previousPosition:{x:0,z:-1} }), null);
+  state.threats[0].z = 7.5;
+  assert.equal(survivalInterrupt(state, { destination, walking:true, previousPosition:{x:0,z:-1} }).kind, 'detour');
 });
 
 test('a native detour only stops for a safe, in-reach pickup that Wilson needs and can carry', () => {
@@ -3554,6 +3556,79 @@ test('the first pig house reveals a safe scouting direction and only a fresh usa
   state.targets = [looseDrop('pigskin', 14, 'actual-drop')];
   state.structures = [];
   assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'harvest', args: { target_id: 'actual-drop' } });
+});
+
+test('a pig-house harvest finishes gathering its boards and cut stone after meeting the pigskin goal', () => {
+  const { state, goal } = pigskinLookout();
+  const skin = looseDrop('pigskin', 4, 'house-skin');
+  const boards = looseDrop('boards', 5, 'house-boards');
+  const stone = looseDrop('cutstone', 6, 'house-stone');
+  const unrelated = looseDrop('boards', 2, 'unrelated-boards');
+  state.targets = [unrelated, boards, stone, skin];
+  state.structures = [];
+  let memory = recordSurvivalResult(createSurvivalMemory(state, goal), {
+    verb: 'work', status: 'succeeded', result: { action: 'HAMMER', drops: [skin, boards, stone] },
+  }, state);
+  function harvest(drop, gained) {
+    assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: drop.target_id } });
+    addItem(state, drop.product, { count: gained });
+    state.targets = state.targets.filter(target => target !== drop);
+    memory = recordSurvivalResult(memory, { verb: 'harvest', status: 'succeeded',
+      args: { target_id: drop.target_id }, result: { product: drop.product, gained } }, state);
+  }
+  harvest(skin, goal.count);
+  harvest(boards, 1);
+  harvest(stone, 1);
+  assert.equal(planSurvival(state, goal, memory).status, 'succeeded');
+});
+
+test('food gathering gives a recently damaging merm site room, then can return after it expires', () => {
+  const state = observation();
+  state.world = { ...state.world, shard: 'surface', time: 0.4 };
+  addItem(state, 'torch', { percent: 1 });
+  const goal = { type: 'gather', product: 'carrot', count: 1 };
+  const carrot = looseDrop('carrot', 32, 'east-carrot');
+  state.targets = [carrot];
+  const merm = { prefab: 'merm', target_id: 'merm', x: 31, z: 0, distance: 31,
+    targeting_player: false, attacking: false, attackable: true };
+  let navigation = observeNavigation(createNavigation(), state);
+  const plan = () => planSurvival(state, goal, createSurvivalMemory(state, goal, navigation)).command;
+  assert.deepEqual(plan(), { verb: 'harvest', args: { target_id: carrot.target_id } });
+
+  state.player = { ...state.player, x: 30, health: { current: 120, percent: 0.8 } };
+  state.threats = [{ ...merm, distance: 1, targeting_player: true, attacking: true }];
+  navigation = observeNavigation(navigation, state);
+  state.player.x = 0;
+  state.threats = [];
+  navigation = observeNavigation(navigation, state);
+  assert.notEqual(plan()?.args?.target_id, carrot.target_id, 'Do not retry the same work after observed damage');
+
+  state.world.time = 0.74;
+  navigation = observeNavigation(navigation, state);
+  assert.deepEqual(plan(), { verb: 'harvest', args: { target_id: carrot.target_id } });
+});
+
+test('idle frogs leave a safe walk alone and a hop into the corridor causes a local detour', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  addItem(state, 'torch', { percent: 1 });
+  const waypoint = { x: 24, z: 0 };
+  const flank = { x: 8, z: -6 };
+  const frog = { prefab: 'frog', target_id: 'frog', x: 4, z: 6, targeting_player: false, attacking: false };
+  state.threats = [frog];
+  state.exploration_points = [flank];
+  const goal = { type: 'travel', waypoints: [waypoint] };
+  const memory = createSurvivalMemory(state, goal);
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'move_to', args: waypoint });
+  assert.equal(survivalInterrupt(state, { destination: waypoint, walking: true }), null);
+
+  frog.z = 4.5;
+  assert.equal(survivalInterrupt(state, { destination: waypoint, walking: true }).kind, 'detour');
+  const detour = planSurvival(state, goal, memory);
+  assert.deepEqual(detour.command, { verb: 'move_to', args: flank });
+  assert.equal(detour.emergency_escape, undefined);
+  Object.assign(state.player, flank);
+  assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'move_to', args: waypoint });
 });
 
 test('an idle resident permits the hammer swap and work, while an actual pursuit, strike, transformation or guard interrupts it', () => {

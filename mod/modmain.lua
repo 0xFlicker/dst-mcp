@@ -7,7 +7,7 @@ local endpoint = "http://127.0.0.1:8766/exchange"
 local session = "dst-" .. tostring({}):gsub("table: ", "")
 local seq = 0
 local request_generation = 0
-local inflight_since = nil
+local transport = {}
 local results = {}
 local seen = {}
 local active = nil
@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.18.53"
+local adapter_version = "0.18.57"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -159,6 +159,39 @@ local function report_error(message)
     message = tostring(message)
     if last_error ~= message then print("[DST MCP] " .. message) end
     last_error = message
+end
+
+function transport.failed(message)
+    transport.error = message
+    transport.delay = math.min(8, (transport.delay or 1) * 2)
+    transport.retry_at = now() + transport.delay
+    report_error(message)
+end
+
+function transport.connected()
+    return last_ack ~= nil and now() - last_ack <= 2 and transport.error == nil
+end
+
+function transport.update_marker()
+    local root = G.TheFrontEnd and G.TheFrontEnd.overlayroot
+    if not root then return end
+    if not transport.marker then
+        local marker = root:AddChild(G.require("widgets/text")(G.UIFONT, 18))
+        marker:SetHAnchor(G.ANCHOR_LEFT)
+        marker:SetVAnchor(G.ANCHOR_BOTTOM)
+        marker:SetScaleMode(G.SCALEMODE_PROPORTIONAL)
+        marker:SetPosition(156, 30)
+        marker:SetClickable(false)
+        transport.marker = marker
+    end
+    local connected = transport.connected()
+    local status = connected and "DST MCP: connected" or combat and combat.encounter
+        and "DST MCP: waiting (local defense)" or "DST MCP: waiting for bridge"
+    if status == transport.marker_status then return end
+    transport.marker:SetString(status)
+    if connected then transport.marker:SetColour(0.55, 0.92, 0.64, 1)
+    else transport.marker:SetColour(1, 0.76, 0.43, 1) end
+    transport.marker_status = status
 end
 
 local function finish(id, status, result, message)
@@ -3655,8 +3688,15 @@ local function exchange()
             stop_player(); finish(active.id, "failed", nil, tostring(update_error))
         end
     end
-    if inflight_since and now() - inflight_since < 8 then return end
-    if inflight_since then report_error("Local bridge response timed out; reconnecting") end
+    local t = now()
+    if transport.inflight_since then
+        if t - transport.inflight_since < 8 then return end
+        transport.inflight_since = nil
+        request_generation = request_generation + 1
+        transport.failed("Local bridge response timed out; waiting to retry")
+        return
+    end
+    if transport.retry_at and t < transport.retry_at then return end
     seq = seq + 1
     request_generation = request_generation + 1
     local generation = request_generation
@@ -3690,17 +3730,19 @@ local function exchange()
     started = G.walltime()
     local payload = json.encode_compliant({session = session, seq = seq, lifecycle = lifecycle(), observation = observation, results = results})
     sample.encode_ms = (G.walltime() - started) * 1000
-    inflight_since = now()
+    transport.inflight_since = now()
     local function handle_response(body, success, status)
         if generation ~= request_generation then return end
-        inflight_since = nil
+        transport.inflight_since = nil
         if not success or status ~= 200 then
-            if last_error ~= "Local bridge unavailable" then report_error("Local bridge unavailable") end
+            transport.failed("Local bridge unavailable")
             return
         end
         local ok, response = pcall(json.decode, body)
-        if not ok or type(response) ~= "table" then report_error("Bridge returned invalid JSON"); return end
-        if response.ack_seq ~= sent_seq then report_error("Bridge response did not acknowledge this observation"); return end
+        if not ok or type(response) ~= "table" then transport.failed("Bridge returned invalid JSON"); return end
+        if response.ack_seq ~= sent_seq then transport.failed("Bridge response did not acknowledge this observation"); return end
+        if last_error == transport.error then last_error = nil end
+        transport.error, transport.delay, transport.retry_at = nil, nil, nil
         last_ack = now()
         catalog.query = response.recipe_query
         catalog.watch = response.recipe_watch or {}
@@ -3801,6 +3843,13 @@ AddGamePostInit(function()
     work_watchdog = G.TheGlobalInstance:DoStaticPeriodicTask(0.1, function()
         watchdog_ticks = watchdog_ticks + 1
         local started = G.walltime()
+        if not transport.marker_failed then
+            local marker_ok, marker_error = pcall(transport.update_marker)
+            if not marker_ok then
+                transport.marker_failed = true
+                report_error("Connection marker: " .. tostring(marker_error))
+            end
+        end
         if combat.owner_id then cave_light.protect_map() end
         if travel_camera.permitted then
             local ok, message = pcall(travel_camera.tick)

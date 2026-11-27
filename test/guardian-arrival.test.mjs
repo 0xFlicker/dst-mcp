@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { verifiedGuardian, watchGuardianArrival } from '../scripts/guardian-arrival.mjs';
 
 const guardian = { prefab: 'minotaur', target_id: '5', dead: false, guardian_approach: true };
@@ -41,4 +42,28 @@ test('verified arrival stops the observed session, saves both owned shards, and 
   });
   assert.equal(arrival.guardian, guardian);
   assert.deepEqual(calls, ['status', 'dst_observe', 'dst_stop', 'dst_action_status', 'shutdown', 'evidence']);
+});
+
+test('arrival stays armed after multiple MCP read timeouts and stops only on a fresh observation', async () => {
+  const saved = { saved: true, shards: { Master: { snapshot: 'master' }, Caves: { snapshot: 'caves' } } };
+  const server = { shards: [{}, {}], async request({ op }) {
+    return op === 'status' ? { Caves: { world_id: 'owned' } } : saved;
+  } };
+  let reads = 0, warnings = 0, stops = 0;
+  const receipt = await watchGuardianArrival(server, {
+    signal: new AbortController().signal,
+    async call(name) {
+      if (name === 'dst_observe') {
+        reads += 1;
+        if (reads <= 2) throw new McpError(ErrorCode.RequestTimeout, 'Request timed out');
+        return reads === 3 ? { ...sighting, age_ms: 1000 } : sighting;
+      }
+      if (name === 'dst_stop') { stops += 1; return { id: 'stop' }; }
+      return { action: { status: 'succeeded' } };
+    },
+    onReadTimeout() { warnings += 1; },
+    async onArrival() {},
+  });
+  assert.equal(receipt.result, saved);
+  assert.deepEqual({ reads, warnings, stops }, { reads: 4, warnings: 1, stops: 1 });
 });

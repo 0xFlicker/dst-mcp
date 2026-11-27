@@ -19,8 +19,12 @@ const terrain = value => ({
 const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG', 'HAMMER', 'ATTACK', 'OBSERVE']);
 export const meatPrey = new Set(['tallbird', 'beefalo', 'catcoon']);
 const guardSiteRadius = 30;
-const mobileClearance = { frog: 10, hostile_pig: 14, clockwork: 22 };
-const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40, clockwork: 1 / 8 };
+// Native frogs acquire a target within four units. Leave one unit of room
+// and resample the frog's position while Wilson is walking.
+export const idleFrogClearance = 5;
+export const isIdleFrog = mob => mob?.prefab === 'frog' && mob.targeting_player !== true && mob.attacking !== true;
+const mobileClearance = { frog: idleFrogClearance, hostile_pig: 14, clockwork: 22, merm: 18 };
+const sightLifetime = { frog: 1 / 16, hostile_pig: 1 / 40, clockwork: 1 / 8, merm: 1 / 3 };
 const clockworks = new Set(['bishop','knight','rook','bishop_nightmare','knight_nightmare','rook_nightmare']);
 export const isSurfaceClockwork = (observation, mob) => observation.world?.shard === 'surface' && clockworks.has(mob.prefab);
 const stationPrefabs = new Set(['researchlab', 'researchlab2']);
@@ -158,7 +162,7 @@ export function observeNavigation(memory, observation) {
     const uncertain = new Set(history.filter(e => e.clock > observation.world.day && e.clock <= clock).map(landmarkKey));
     const certain = history.filter(e => !uncertain.has(landmarkKey(e)));
     memory = { ...memory, ...rewindLandmarks(certain, clock), resources: [], searched: [], destinations: [],
-      blocked: [], stalls: [], recent_hazards: [], last: null, last_sample: undefined };
+      blocked: [], stalls: [], recent_hazards: [], last: null, last_sample: undefined, last_health: undefined };
   }
   const next = { ...memory, nodes: [...memory.nodes], edges: [...memory.edges], last_day: clock ?? memory.last_day };
   // At the edge of sight, disappearance alone cannot reopen a just-obstructed
@@ -174,14 +178,23 @@ export function observeNavigation(memory, observation) {
   for (const mob of threats) {
     if (!valid(mob) || mob.target_id == null || isIdleResidentPig(mob)) continue;
     const kind = isSurfaceClockwork(observation, mob) && !clockworkMobs.some(m => m.target_id === mob.target_id) ? 'clockwork'
-      : mob.prefab === 'frog' && mob.targeting_player === false ? 'frog'
+      : isIdleFrog(mob) ? 'frog'
       : mob.werepig === true || mob.prefab === 'pigman' && (mob.hazard === 'hostile_tag' || mob.targeting_player === true || mob.attacking === true)
         ? 'hostile_pig' : null;
     if (kind) sightings.push({ ...point(mob), target_id: String(mob.target_id), kind, seen: clock });
   }
+  const health = observation.player.health?.current;
+  const attackingMerm = observation.world?.shard === 'surface' && health < memory.last_health
+    && threats.find(mob => mob.prefab === 'merm' && mob.target_id != null && valid(mob)
+      && (mob.targeting_player === true || mob.attacking === true) && distance(mob, observation.player) <= 7);
+  // Keep the location where Wilson took the hit. A pursuing merm moving away
+  // or briefly losing its target does not make that worksite safe to revisit.
+  if (attackingMerm) sightings.push({ ...point(observation.player), target_id: String(attackingMerm.target_id), kind: 'merm', seen: clock });
+  next.last_health = health;
   next.recent_hazards = clock === null ? [] : [
-    ...list(memory.recent_hazards).filter(mob => !seenIds.has(mob.target_id) && clock - mob.seen < sightLifetime[mob.kind]
-      && (!Array.isArray(observation.threats) || distance(mob, observation.player) > 12)),
+    ...list(memory.recent_hazards).filter(mob => clock - mob.seen < sightLifetime[mob.kind]
+      && (mob.kind === 'merm' ? !attackingMerm || distance(mob, observation.player) > 12
+        : !seenIds.has(mob.target_id) && (!Array.isArray(observation.threats) || distance(mob, observation.player) > 12))),
     ...sightings,
   ].slice(-16);
   next.stalls = list(memory.stalls).filter(stall => next.last_day === null || next.last_day - stall.day < 1);
@@ -424,6 +437,12 @@ export function guardSiteOnApproach(memory, origin, destination) {
 
 export function mobileHazardOnApproach(memory, origin, destination) {
   return list(memory?.recent_hazards).some(mob => entersArea(origin, destination, mob, mobileClearance[mob.kind]));
+}
+
+export function recentMermHitOnApproach(memory, origin, destination) {
+  if (!valid(origin) || !valid(destination)) return null;
+  const hit = list(memory?.recent_hazards).find(mob => mob.kind === 'merm' && entersArea(origin, destination, mob, mobileClearance.merm));
+  return hit ? { ...hit, prefab: 'merm' } : null;
 }
 
 export function surfaceClockworkOnApproach(observation, origin, destination) {

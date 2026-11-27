@@ -582,7 +582,7 @@ DST_MCP_Combat = function(api)
         event("route_replan", {reason = "Newly visible web on the escape leg"})
         return true
     end
-    local function dodge(e, mobs, target, escape)
+    local function dodge(e, mobs, target, escape, pig_sidestep)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
         local tx, tz = target.x, target.z
@@ -601,7 +601,19 @@ DST_MCP_Combat = function(api)
         -- A tallbird already baited at 3.4 units needs only enough retreat to
         -- clear its strike. A fixed 3.2-unit displacement wastes its punish window.
         e.bait_x,e.bait_z=nil,nil
-        if not escape and target.frankenpig and target.attacking and target.lunge_dx then
+        if pig_sidestep then
+            local hx, hz = target.lunge_dx, target.lunge_dz
+            local offset = (px-target.x)*(-hz) + (pz-target.z)*hx
+            local side = offset < 0 and -1 or 1
+            for _, sign in ipairs({side, -side}) do
+                local x, z = px-hz*sign*3.5, pz+hx*sign*3.5
+                if api.ground(px,pz,x,z,lights,true) and api.clearance(mobs,px,pz,x,z) then
+                    best = {x=x,z=z}
+                    break
+                end
+            end
+            if not best then return end
+        elseif not escape and target.frankenpig and target.attacking and target.lunge_dx then
             best = rear_route(e, mobs, target, px, pz, lights)
         end
         local close_warrior=e.prefab=="spider_warrior" and target.animation~="warrior_atk"
@@ -756,6 +768,8 @@ DST_MCP_Combat = function(api)
         e.dodges,e.move_retry,e.route_commit_serial = e.dodges+1,0,e.commit_serial
         event("dodge_route",{rotation_degrees=best.rotation,distance=e.distance,
             stride=distance(px,pz,best.x,best.z),rear=best.rear,shoulder=best.shoulder})
+        if pig_sidestep then event("pig_escape_sidestep",{target_id=tostring(target.id), x=best.x,z=best.z,
+            heading_x=target.lunge_dx,heading_z=target.lunge_dz,frame=target.frame}) end
         if best.rear then event("pig_shoulder_route",{x=best.x,z=best.z,side=e.pig_side,
             heading_x=target.lunge_dx,heading_z=target.lunge_dz,frame=target.frame}) end
         if best.lunge_gap then event("lunge_route",{x=best.x,z=best.z,predicted_gap=best.lunge_gap}) end
@@ -1275,6 +1289,12 @@ DST_MCP_Combat = function(api)
             elseif distance(px, pz, e.progress_x, e.progress_z) > 0.25 then
                 e.progress_x, e.progress_z, e.progress_at = px, pz, t
             elseif t - e.progress_at > 1.2 then
+                local dx, dz = e.dodge_x-px, e.dodge_z-pz
+                local length = distance(px, pz, e.dodge_x, e.dodge_z)
+                local stalls = e.avoidance_stalls or {}
+                stalls[#stalls+1] = {x=px, z=pz, dx=dx/length, dz=dz/length}
+                if #stalls > 8 then table.remove(stalls, 1) end
+                e.avoidance_stalls = stalls
                 e.dodge_x, e.dodge_z = nil, nil
                 event("route_replan", {reason = "Avoidance escape stopped making progress"})
             end
@@ -1286,6 +1306,14 @@ DST_MCP_Combat = function(api)
             local fissures = api.active_fissures and api.active_fissures(px, pz) or {}
             local gx, gz
             if api.travel_goal then gx, gz = api.travel_goal() end
+            local function stalled_heading(dx, dz)
+                for _, stall in ipairs(e.avoidance_stalls or {}) do
+                    if distance(px, pz, stall.x, stall.z) < 4 and dx*stall.dx+dz*stall.dz > math.cos(math.pi/8)+0.001 then
+                        return true
+                    end
+                end
+                return false
+            end
             local function route_bias(x, z)
                 local progress = gx and (distance(px,pz,gx,gz)-distance(x,z,gx,gz))*1.2 or 0
                 return progress-fissure_penalty(fissures,px,pz,x,z)
@@ -1296,7 +1324,7 @@ DST_MCP_Combat = function(api)
                     local dx = e.escape_dx * math.cos(angle) - e.escape_dz * math.sin(angle)
                     local dz = e.escape_dx * math.sin(angle) + e.escape_dz * math.cos(angle)
                     local x, z = px + dx * radius, pz + dz * radius
-                    if api.ground(px, pz, x, z, lights, true) then
+                    if not stalled_heading(dx, dz) and api.ground(px, pz, x, z, lights, true) then
                         local safe, gap, ending = api.clearance(mobs, px, pz, x, z)
                         if safe then
                             -- Leave room to turn before a pursuing group can close off the shore.
@@ -1310,7 +1338,7 @@ DST_MCP_Combat = function(api)
                     end
                 end
             end
-            if best and best.webbed or not best and (e.clockwork_escape or e.spider_escape or e.avoidance_prefabs.killerbee or e.avoidance_prefabs.monkey
+            if best and best.webbed or not best and (e.avoidance_stalls or e.clockwork_escape or e.spider_escape or e.avoidance_prefabs.killerbee or e.avoidance_prefabs.monkey
                 or e.avoidance_prefabs.slurper or e.avoidance_prefabs.worm
                 or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.beak_escape) then
                 -- A shore pocket may have its only exit behind the initial
@@ -1321,7 +1349,7 @@ DST_MCP_Combat = function(api)
                     local dx, dz = math.cos(angle), math.sin(angle)
                     for _, radius in ipairs({4, 2}) do
                         local x, z = px + dx * radius, pz + dz * radius
-                        if api.ground(px, pz, x, z, lights, true) then
+                        if not stalled_heading(dx, dz) and api.ground(px, pz, x, z, lights, true) then
                             local safe, gap, ending, initial = api.clearance(mobs, px, pz, x, z)
                             local room = api.room(x, z)
                             local webbed = api.escape_webbed and api.escape_webbed(x, z) or false
@@ -1343,7 +1371,8 @@ DST_MCP_Combat = function(api)
                         or e.avoidance_prefabs.bat and "bat_escape_turn"
                         or e.beak_escape and "beak_escape_turn"
                         or e.clockwork_escape and "clockwork_escape_turn"
-                        or "bee_escape_turn", {x=best.x, z=best.z, flank=best.flank})
+                        or e.avoidance_prefabs.killerbee and "bee_escape_turn"
+                        or "avoidance_escape_turn", {x=best.x, z=best.z, flank=best.flank})
                 end
             end
             if not best then
@@ -1559,7 +1588,7 @@ DST_MCP_Combat = function(api)
             e.spider_escape, e.avoidance, e.disengaging = true, true, true
             e.avoidance_prefabs.spider, e.avoidance_prefabs.spider_warrior = true, true
         end
-        local nearest, nearest_distance, nearest_spider, spider_distance, imminent, impact, passage_strike
+        local nearest, nearest_distance, nearest_spider, spider_distance, imminent, impact, passage_strike, escape_strike
         for id,record in pairs(e.opponents) do
             local mob=G.Ents[id]
             record.visible = false
@@ -1645,6 +1674,11 @@ DST_MCP_Combat = function(api)
                     local range=distance(px,pz,record.x,record.z)
                     local attacking=attack_animation and (not profile.strike or not record.strike_cleared_at)
                     record.attacking=attacking
+                    if attacking and record.targeting and (record.frankenpig and record.lunge_dx or record.prefab=="tallbird") and range<8
+                        and record.escape_dodge_at~=record.commit_at
+                        and (not escape_strike or record.commit_at<escape_strike.commit_at) then
+                        escape_strike=record
+                    end
                     if passage and attacking and range<(e.rook_passage and profile.rook and 13 or 8) then passage_strike=record end
                     if attacking and (profile.shadow or profile.knight or profile.monkey or profile.bee) and range<8 then
                         local strike=record.commit_at+profile.strike
@@ -1985,6 +2019,14 @@ DST_MCP_Combat = function(api)
             if e.herd_pacing then e.herd_pacing,e.dodge_x,e.dodge_z,e.move_retry=nil,nil,nil,0 end
         end
         if e.prefab=="beefalo" and not target.visible and not escaping then return end
+        if escaping and escape_strike then
+            -- Replan once per windup while the existing escape is still moving.
+            -- A Frankenpig needs its lateral leg. Tallbirds use projected peck clearance.
+            escape_strike.escape_dodge_at=escape_strike.commit_at
+            local prior=e.dodges
+            dodge(e,mobs,escape_strike,true,escape_strike.frankenpig)
+            if e.dodges>prior then return end
+        end
         if target.frankenpig and incoming and e.route_commit_serial~=e.commit_serial and not escaping then
             -- A new windup can interrupt hammering or our second swing. Send
             -- the ordinary WALKTO immediately, including during recovery.

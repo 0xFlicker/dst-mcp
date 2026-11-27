@@ -253,7 +253,7 @@ test('a turn inside one walked sampling interval does not create an owner-to-ent
 
 test('passive frogs leaving sight do not reopen the interrupted station approach; memory expires', () => {
   const lab = station(-50, 0);
-  const frog = { target_id: 'fresh-frog', prefab: 'frog', x: 0, z: 0, targeting_player: false };
+  const frog = { target_id: 'fresh-frog', prefab: 'frog', x: 4, z: 0, targeting_player: false };
   let m = createNavigation();
   const sample = (x, time, threats, endpoints) => frame(x, 0, { world: { day: 8, time }, threats, exploration_points: endpoints });
   let o = sample(18, 0.2, [frog], [{ x:6,z:0 }, { x:30,z:0 }]);

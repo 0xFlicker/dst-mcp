@@ -81,6 +81,54 @@ end
 
 do
     local f=fixture()
+    local pig=f.add("pigman",0,0)
+    pig.tags.monster=true
+    f.player.x=2.8
+    f.start(pig)
+    f.actor.encounter.deadline=0
+    f.tick()
+    local opening=f.moves[#f.moves]
+    assert(opening and opening.x>f.player.x and math.abs(opening.z)<0.001, "Begin by leaving the pursuing Frankenpig")
+    f.blocked=function(_,z) return z>0 end
+    pig.anim,pig.frame="were_atk_pre",4
+    f.tick()
+    local sidestep=f.moves[#f.moves]
+    assert(sidestep~=opening and math.abs(sidestep.x-f.player.x)<0.001 and sidestep.z<=-3,
+        "Replace a straight retreat with a lateral leg on the clear side of the committed lunge")
+    assert(f.actor.encounter.phase=="disengage" and #f.strikes==0, "Retain retreat ownership without counterattacking")
+    local dodges=f.actor.encounter.dodges
+    pig.anim,pig.frame="were_atk",1
+    f.tick(0.1)
+    assert(f.actor.encounter.dodges==dodges, "Do not issue a second sidestep for the same lunge")
+    f.player.x,f.player.z=sidestep.x,sidestep.z
+    pig.anim,pig.frame="halloween_atk_pst",0
+    f.tick(0.3)
+    assert(f.moves[#f.moves]~=sidestep and f.actor.encounter.phase=="disengage" and #f.strikes==0,
+        "Keep running after the lateral leg")
+end
+
+do
+    local f=fixture()
+    local bird=f.add("tallbird",0,0)
+    f.player.x=-3
+    f.start(bird)
+    f.actor.encounter.deadline=0
+    f.tick()
+    local leg=f.moves[#f.moves]
+    local dodges=f.actor.encounter.dodges
+    bird.anim,bird.frame="atk_pre",0
+    f.tick()
+    assert(f.moves[#f.moves]~=leg and f.actor.encounter.dodges==dodges+1,
+        "A committed tallbird strike replans an already-moving retreat")
+    local trace=f.actor:snapshot().encounter.trace
+    local projected=false
+    for _, row in ipairs(trace) do if row.event=="strike_route" then projected=true end end
+    assert(projected and f.actor.encounter.phase=="disengage" and #f.strikes==0,
+        "Use projected peck clearance while leaving without counterattacking")
+end
+
+do
+    local f=fixture()
     f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
     f.hazards={{id=9,x=0,z=0,radius=3,prefab="warningshadow"}}
     f.blocked=function(x) return x > -4 end
@@ -625,6 +673,25 @@ for _,species in ipairs({"bishop","knight","rook"}) do
     assert(#f.moves>0 and f.moves[1].x<0, "Flee the actual pursuer before counterattacking")
     f.player.x=-18; clockwork.target=nil; f.tick(); f.tick(2.2)
     assert(f.outcome=="disengaged" and #f.strikes==0)
+end
+
+do
+    local f=fixture()
+    local frog=f.add("frog",10)
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local blocked=f.moves[#f.moves]
+    assert(blocked and blocked.x<0 and math.abs(blocked.z)<0.001, "Start with the open-looking outward leg")
+    f.tick(1.3)
+    local escape=f.moves[#f.moves]
+    assert(escape~=blocked and math.abs(escape.z)>1,
+        "No observed movement forces a different escape bearing from the same spot")
+    assert(f.actor.encounter.phase=="disengage" and #f.strikes==0)
+    f.player.x,f.player.z=escape.x,escape.z
+    frog.target=nil
+    f.tick()
+    f.tick(2.1)
+    assert(f.outcome=="disengaged", "Release the escape after the actual chase clears")
 end
 
 do

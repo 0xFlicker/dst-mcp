@@ -5,7 +5,7 @@ import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } fr
 import { choosePrototyper, fitsPrototypeTrip, fundedStationTrip, packForDeparture, planStationTrip, prototypers } from './station-policy.mjs';
 import { surveyBaseSites } from './base-site.mjs';
 import { chooseDropApproach } from './drop-route.mjs';
-import { searchSector, surveyRegion, currentFrontier, guardSiteOnApproach, guardSiteAt, hazardAtLanding, isIdleResidentPig, mobileHazardOnApproach, isSurfaceClockwork, surfaceClockworkOnApproach, activeSurfaceSpiderDens, spiderDenOnApproach, worldNavigationKey, meatPrey } from './navigation.mjs';
+import { searchSector, surveyRegion, currentFrontier, guardSiteOnApproach, guardSiteAt, hazardAtLanding, isIdleFrog, idleFrogClearance, isIdleResidentPig, mobileHazardOnApproach, recentMermHitOnApproach, isSurfaceClockwork, surfaceClockworkOnApproach, activeSurfaceSpiderDens, spiderDenOnApproach, worldNavigationKey, meatPrey } from './navigation.mjs';
 
 // Goal planning runs beside the MCP server. Every action still goes through the
 // client mod and the game's native validation; this module only uses observations.
@@ -248,15 +248,18 @@ function threatOnApproach(observation, destination, ignoredTarget, origin = obse
     if (fightingGroup && manageableMobs.has(threat.prefab)) return false;
     if (!validPoint(threat)) return false;
     const originClearance = distance(origin, threat);
+    const outward = dx * (origin.x - threat.x) + dz * (origin.z - threat.z) >= 0;
+    const idleFrog = isIdleFrog(threat);
+    if (idleFrog && outward && lengthSquared > 0) return false;
     // A creature entering the screening margin must not trap every direction:
     // this dot product makes distance nondecreasing along the entire segment.
     // Require a clear endpoint; the independent <=8-unit danger stop remains.
     if ((originClearance >= 8 || observation.world?.shard === 'caves' && isRuinsThreat(threat))
       && originClearance <= 10 && distance(destination, threat) >= 12
-      && dx * (origin.x - threat.x) + dz * (origin.z - threat.z) >= 0) return false;
+      && outward) return false;
     const along = lengthSquared === 0 ? 0 : Math.max(0, Math.min(1,
       ((threat.x - origin.x) * dx + (threat.z - origin.z) * dz) / lengthSquared));
-    return Math.hypot(threat.x - origin.x - along * dx, threat.z - origin.z - along * dz) <= 10;
+    return Math.hypot(threat.x - origin.x - along * dx, threat.z - origin.z - along * dz) <= (idleFrog ? idleFrogClearance : 10);
   }) ?? null;
 }
 
@@ -336,7 +339,7 @@ function danger(observation, { retreat = false, hunt = false, combatTarget, cave
   const health = observation.player?.health;
   if (observation.lifecycle === 'ghost' || (Number.isFinite(health?.current) && health.current <= 0)) return 'The player must be alive.';
   if (retreat) return null;
-  const threat = actionableThreats(observation).find(entity => !passageMobs.has(entity.prefab) && !manageableMobs.has(entity.prefab)
+  const threat = actionableThreats(observation).find(entity => !isIdleFrog(entity) && !passageMobs.has(entity.prefab) && !manageableMobs.has(entity.prefab)
     && !(caveScout && isRuinsThreat(entity)) && (combatTarget == null || String(entity.target_id) !== String(combatTarget))
     && !(hunt && meatPrey.has(entity.prefab))
     && Number.isFinite(entity.distance) && entity.distance <= 8);
@@ -409,8 +412,9 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   // A native ground click can go around an inlet. Only its endpoint and
   // Wilson's actual surroundings are known until he walks the route.
   const approachFrom = destination?.native_route ? destination : observation.player;
-  if (!retreat && !combatTarget && destination?.native_route && hazardAtLanding(observation, navigation, destination))
-    return { reason: 'The selected landing is occupied by a hazard. Choose another destination.', kind: 'route' };
+  const landingHazard = !retreat && !combatTarget && destination?.native_route && hazardAtLanding(observation, navigation, destination);
+  if (landingHazard) return { reason: 'The selected landing is occupied by a hazard. Choose another approach.',
+    kind: isIdleFrog(landingHazard) ? 'detour' : 'route' };
   if (!retreat && !combatTarget && spiderDenOnApproach(activeSurfaceSpiderDens(observation, navigation), approachFrom, destination)) {
     return { reason: 'Take a route around the spider den while its spiders are out.', kind: 'route' };
   }
@@ -456,15 +460,17 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
       const ahead = Math.min(3, distance(p, destination));
       const next = { x: p.x + dx * ahead, z: p.z + dz * ahead };
       forward = { x: p.x + dx * 5, z: p.z + dz * 5 };
-      if (threatOnApproach(routeObservation, next, undefined, p, true) || guardSiteOnApproach(navigation, p, next)
+      const threat = threatOnApproach(routeObservation, next, undefined, p, true);
+      if (threat || guardSiteOnApproach(navigation, p, next)
         || spiderDenOnApproach(activeSurfaceSpiderDens(observation, navigation), p, next)) {
-        return { reason: 'A hazard is in Wilson’s actual walking direction. Choose another approach.', kind: 'route' };
+        return { reason: 'A hazard is in Wilson’s actual walking direction. Choose another approach.',
+          kind: isIdleFrog(threat) ? 'detour' : 'route' };
       }
     }
   }
-  if (!retreat && !combatTarget && validPoint(destination) && threatOnApproach(routeObservation, destination, undefined, approachFrom)) {
-    return { reason: 'An observed creature obstructs the current approach; replan a detour or clear the blocking creature.', kind: 'route' };
-  }
+  const obstruction = !retreat && !combatTarget && threatOnApproach(routeObservation, destination, undefined, approachFrom);
+  if (obstruction) return { reason: 'An observed creature obstructs the current approach. Choose another approach.',
+    kind: isIdleFrog(obstruction) ? 'detour' : 'route' };
   if (passers.length && !retreat && !combatTarget && (!walking || passers.some(m => crossesCommittedAttack(observation.player, forward, m))))
     return { reason: 'Keep moving past the pursuer and sidestep a committed attack on the route.', kind: 'passage',
       ...(heading ? { heading } : {}) };
@@ -548,6 +554,16 @@ export function recordSurvivalResult(memory, action, observation) {
   }
   if (action.status === 'succeeded' && action.verb === 'work' && action.result?.action === 'DIG') {
     next.dug_living_logs = list(action.result.drops).filter(drop => drop.prefab === 'livinglog').map(drop => String(drop.target_id));
+  }
+  if (action.status === 'succeeded' && action.verb === 'work' && action.result?.action === 'HAMMER'
+    && !action.result.packed_station) {
+    const dropIds = list(action.result.drops)
+      .filter(drop => drop.target_id != null && ['pigskin', 'boards', 'cutstone', 'twigs'].includes(drop.prefab))
+      .map(drop => String(drop.target_id));
+    if (dropIds.length) next.hammer_drops = [...new Set([...list(memory.hammer_drops), ...dropIds])].slice(-24);
+  }
+  if (action.status === 'succeeded' && action.verb === 'harvest' && action.result?.gained > 0 && memory.hammer_drops) {
+    next.hammer_drops = memory.hammer_drops.filter(id => id !== String(action.args?.target_id));
   }
   if (action.status === 'succeeded' && action.verb === 'harvest' && next.dug_living_logs) {
     next.dug_living_logs = next.dug_living_logs.filter(id => id !== String(action.args?.target_id));
@@ -792,7 +808,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (helmet) return { status: 'running', command: { verb: 'equip', args: { item_id: String(helmet.item_id) } }, reason: 'Put the carried football helmet back on before continuing through the caves.' };
   }
   const passiveFood = goal?.type === 'recover' ? recoveryFood(observation) : null;
-  const avoided = actionableThreats(observation).find(threat => avoidedMobs.has(threat.prefab) && validPoint(threat)
+  const avoided = actionableThreats(observation).find(threat => avoidedMobs.has(threat.prefab) && !isIdleFrog(threat) && validPoint(threat)
     && (threat.targeting_player === true || (validPoint(observation.player) && distance(threat, observation.player) <= 8)));
   if (goal?.type !== 'retreat' && avoided) {
     return { ...planSurvivalStep(observation, { type: 'retreat' }, memory), emergency_escape: true };
@@ -817,7 +833,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     return (ignoredTarget == null ? spiderDenOnApproach(roamingDens, origin, destination) : null)
       ?? threatOnApproach(observation, destination, ignoredTarget, origin)
-      ?? guardSiteOnApproach(memory.navigation, origin, destination);
+      ?? guardSiteOnApproach(memory.navigation, origin, destination)
+      ?? (goal.type !== 'retreat' ? recentMermHitOnApproach(memory.navigation, origin, destination) : null);
   };
   const canRouteTo = p => validPoint(p) && distance(observation.player, p) <= 64
     && !list(memory.failed_moves).some(f => distance(f, p) < 5) && !routeThreat({ ...p, native_route: true });
@@ -1029,7 +1046,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   function obstructionPlan(destination, extra = {}) {
     const threat = routeThreat(destination, extra.combat_target);
     if (!threat) return blocked('The blocked approach changed; observe a fresh route before continuing.', extra);
-    const detours = list(observation.exploration_points).filter(point => validPoint(point)
+    const detours = list(observation.exploration_points).filter(point => validPoint(point) && point.passable !== false
       && distance(point, observation.player) >= 5 && distance(point, observation.player) <= 35
       && distance(point, destination) < distance(observation.player, destination) + 4
       && !list(memory.visited).some(previous => distance(previous, point) < 5)
@@ -1038,6 +1055,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     detours.sort((a, b) => distance(a, destination) - distance(b, destination));
     if (detours.length) return command('move_to', { x: detours[0].x, z: detours[0].z },
       `Go around observed ${threat.prefab} to continue the resource goal.`, { ...extra, detour: true });
+    if (isIdleFrog(threat) && goal.type === 'travel') return waiting('Keep the waypoint while waiting for a clear flank around the frog.');
     if (avoidedMobs.has(threat.prefab) || isSurfaceClockwork(observation, threat)) {
       return explore(`Avoid the observed ${threat.prefab} and find another approach.`, extra.deficits ?? []);
     }
@@ -2500,6 +2518,15 @@ function planSurvivalStep(observation, goal, memory = {}) {
       if (nearby) return combatEscape(nearby);
     }
     return search.command?.verb === 'move_to' ? opportunisticPickup(shoppingList(search), search) : search;
+  }
+
+  if (memory.hammer_drops?.length && goal.type !== 'retreat' && !hungryForPackedFood && !immediateThreat(observation)) {
+    const drop = targets.filter(target => target.action === 'PICKUP' && target.approach?.reachable === true
+      && memory.hammer_drops.includes(String(target.target_id))
+      && canCarry(observation, target.product, target.count ?? 1, Boolean(parked)))
+      .sort((a, b) => Number(b.product === 'pigskin') - Number(a.product === 'pigskin'))[0];
+    if (drop) return command('harvest', { target_id: String(drop.target_id) },
+      `Collect the observed ${drop.product} from the hammer worksite.`);
   }
 
   if (parked && validPoint(parked)) {

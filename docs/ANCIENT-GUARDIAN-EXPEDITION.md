@@ -40,6 +40,10 @@ If a goal is across water, give DST the destination and allow it to walk around.
 
 Scout desert gold from a clear edge in daylight. Turn back if hounds start to converge. If Wilson is already being chased, keep native defense active so it can equip carried armor and dodge or strike. Once the pursuit ends, recover the exact backpack before resuming. If hounds block the approach, look for gold-bearing rocks elsewhere or collect nitre for Wilson’s unlocked Gold Transmutation.
 
+When a known hunting route leads back through a pocket that already forced a retreat, choose the next hunt by sighting and reach it with native waypoints. An earlier Alchemy Engine visit can fund a lantern and football helmet first when the bulb scout and pigskin salvage are already done. Return with meat for the Ham Bat.
+
+Give idle frogs about five units of clearance. Watch for a frog hopping into the next stretch of the route and take a local flank while keeping the destination. If a frog pursues or hits Wilson, run until the group clears. Check for dropped inventory only after the escape, and return for useful items from a clear approach.
+
 ## 3. Collect the whole drop and feed Wilson
 
 | Opportunity | Agent action before walking away |
@@ -49,6 +53,8 @@ Scout desert gold from a clear edge in daylight. Turn back if hounds start to co
 | Regular big meat | Hunt catcoons on clear approaches. Open on one chosen target and sustain the native attack while the other catcoons stay neutral. Find isolated tallbirds or beefalo before engaging. Use `dst_feed_beefalo` with a nearby living Beefalo's ID and a carried cut grass stack. Verify one grass was consumed, then observe that same animal following. Walk a little farther after it slows and confirm the other Beefalo are out of range before equipping the weapon and starting the hunt. Pick up every reachable piece or stack, including after a defensive kill. If surviving attackers force Wilson away, remember the position and return as soon as clear. Reacquire the live pickup IDs and verify meat in inventory. |
 | Mealtime | Keep Wilson nearly full. Choose the earliest-spoiling useful serving that fits. **Raw regular big meat is food.** Reserve two pieces for a replacement ham bat when supplies allow, eat surplus raw meat, and keep collecting beyond two. Spend the reserve if Wilson needs it to survive, then replenish it. Fresh regular meat has a modest sanity cost when eaten raw. Cook it at a fire when there is a safe stop and Wilson needs healing. Use fresh regular meat for a fresh Ham Bat. Keep monster meat separate. |
 | Packed-food check | Count edible servings at their current freshness. Count only meat available to eat after setting aside the bat ingredients. The current planner excludes raw `meat` from both automatic meals and packed hunger. Inspect stacks yourself, withdraw from beard storage in a safe spot if needed, and use `dst_eat` with the observed item ID. Verify consumption and the resulting hunger. If the ration value is unclear, credit only a value supported by observation. |
+
+When a seasonal Frankenpig closes during a surface retreat, use the committed windup to step sideways across its fixed lunge heading on clear ground, then continue leaving. Watch for the next windup even if the separation briefly grows. Avoid taking the chase past tallbird nests or other active threats. Capture the native encounter trace if the controller stays on a straight leg through repeated windups.
 
 **Wilson’s Meat Transmutation.** With the skill unlocked, the native recipes turn one regular meat into two morsels and three morsels into one fresh regular meat. Two regular meats can therefore become one fresh regular meat and leave one morsel. Refresh near-spoiling meat during safe stops with enough hunger in reserve. The planner checks the actual recipe, stack freshness and inventory space before crafting. Keep harvesting meat to replace the yield lost over repeated cycles.
 

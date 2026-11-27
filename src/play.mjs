@@ -95,6 +95,7 @@ function playMemory(job, memory) {
     pending_gathers: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'gather').map(m => m.goal),
     pending_crafts: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal),
     placed_lights: list(memory?.placed_lights),
+    hammer_drops: list(memory?.hammer_drops),
     station_salvage: memory?.station_salvage ?? null,
     parked_backpack: memory?.parked_backpack ?? null,
   };
