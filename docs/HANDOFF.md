@@ -4,6 +4,121 @@
 
 Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
 
+## Windows Ancient Guardian expedition, December 2, 2026
+
+**The Guardian goal is paused.** Retry 19 reached the Labyrinth on day 20.
+The Guardian was never sighted or attacked. This expedition used commit
+`285c283b872fcde75f67ded530e2fd920d5a70e5`, adapter `0.19.11`, and native
+actions with Lag Compensation OFF. The route below belongs to owned Caves
+world `10D2508B0A6BA3A0`. Use the landmarks on other seeds and reacquire the
+footing through the client before acting.
+
+### Follow the stone path to the Labyrinth
+
+1. From the Rocky shelf near `(108, 134)`, travel north across Mud during
+   nightmare calm. The witnessed route passed near `(114, 204)`,
+   `(118, 247)`, `(129, 320)`, and `(167, 335)`, then reached Underrock
+   near `(183, 350)` and brick near `(200, 371)`. This avoided the eastern
+   monkey barrels. Ruins statues confirm the platform. The western and
+   southern webs explored from this platform led toward Monkey Villages.
+2. Cross the northern Ruins platform east along the revealed tile and
+   Underrock lanes, roughly via `(215, 387)`, `(237, 396)`, `(259, 396)`,
+   and `(283, 396)`, to the eastern bank near `(394, 377)`. Use
+   `dst_move_to` with `native_route: true` for the revealed Mud landing
+   at `(414.38, 385.52)`. The straight line crosses a gap. The native
+   route went around its northern end and arrived in 18.4 seconds with
+   Wilson at full health. Let the walk continue while he is progressing.
+3. Look for **Mud, a stone path, and light bulbs**, the entrance cues the
+   operator identified. Follow the stone path through the eastern Mud near
+   `(436, 407)` and `(468, 439)`. The first confirmed Labyrinth brick
+   footing was at `(462.35, 445.24)`. From there the path led onto brick
+   near `(476.42, 459.50)` and toward a dropper web at `(493.92, 490.61)`.
+   Use current revealed connections at each fork.
+
+The Retry 19 OBS recording `DST-2026-12-02-07-33-04.mp4` has first brick footing
+at `00:03:35.515` and the edge walk at `00:06:21.490`. It has verified video
+and game audio. The file and matching evidence are under the ignored
+`.local/windows-guardian-18-retry-19` run directory.
+
+### Practice the edge walk past spiders
+
+- Keep a working light in hand and a spare ready. Use short
+  `dst_move_to` legs with `avoid_webs: true` only when a clear strip runs
+  beside the web. The adapter checks the straight line before sending the
+  ground click and rejects the step if it crosses visible webbing.
+- When the web reaches the rim, switch to `dst_follow_cave_edge`. Stage
+  within 1.5 units of the visible cave edge, then give it a short forward
+  waypoint and a revealed point in the adjacent void on the outward side.
+  The native input holds toward the void while moving sideways along the
+  collision edge, including where the web overlaps the footing. Recheck the
+  foothold, the outward side, and spider pursuit at each corner. Use the
+  verified landing as the starting point for the next turn.
+- Retry 19's initial edge input was refused because Wilson was too far from
+  the boundary. A short staging step fixed adjacency. The next input moved
+  from `(490.42, 455.93)` to `(488.50, 458.15)`, about three units, with
+  no spider acquisition or damage during the pass. It ended with
+  `boundary_ended` on a passable overhang, before clearing the web.
+  Practice reacquiring the new boundary and making the next short turn
+  onto solid brick. Record each command's actual landing and end reason.
+  A full pass is still open. Verify that Wilson reaches solid ground beyond
+  the web without drawing spiders, and record any pursuit and damage.
+
+### Other findings to carry forward
+
+- **Food, sanity, and light each need their own reserve.** Wilson picked up
+  all 12 big meat from three damage-free beefalo kills and entered the caves
+  with 150 packed hunger on day 13. One later retry had spare bulbs and still
+  lost the route to persistent shadow pursuit at low sanity. Staging with
+  cooked blue caps, a full backup torch, spare bulbs, and food gave Wilson a
+  clean calm approach to the Ruins. Gather reachable carrots and pick up
+  meat after kills when clear. The Daywalker flank had reachable carrots
+  confirmed by the native picker, plus a verified bulb patch. At hammered
+  pig houses, pick up pigskin first. A pig ate one skin during a prior
+  opening while Wilson collected other drops.
+- **Have the first stair-exit move ready.** Wilson lost 100 health while
+  stationary at one dusk exit. At a different daylight exit, the prepared
+  move was dispatched 19 ms after the transfer receipt and he left
+  unharmed. Timing and location both changed. For an early protective
+  shutdown during pursuit, leave native defense running through the
+  launcher save and stop. One attempt died after an explicit stop removed
+  its defense. On a qualifying Guardian sighting, use the armed arrival
+  watch for the required immediate stop and paired save.
+- **Apply combat findings by matchup.** Confirmed-hit recovery steps made
+  single-beefalo and tested spider-group fights faster. Wider beefalo spacing
+  allowed a guarded seventh axe hit. Spear wear provided a partial impact
+  cue. Ham bat relied on target reactions and showed no gain in the tested
+  three-spider layout. Tallbird first-hit cancelling gave the same two-hit
+  cycles and no whole-fight speed gain. Several variants still missed the
+  dodge after hit two. Wait for herdmates to split before countering.
+- **Keep the waypoint and verify pickups.** The frog replay resumed on the
+  same waypoint after hit stun, and the controlled close hound lunge missed.
+  The tested nightmare groups reached the retained waypoint damage-free.
+  A single confirmed lantern hit let travel resume under both `safe` and
+  `ignore`. A mole kill took three confirmed hits. Verify bait placement,
+  emergence, kill, morsel pickup, and bait outcome separately. Later commit
+  `85294cf` extended the provisional bait wait and prioritized pigskin
+  recovery. The pinned expedition used the earlier build. Meat and cap
+  cooking were verified. Carrot and pumpkin lacked typed fire-cooking
+  actions. See the [controlled trial results](ANCIENT-GUARDIAN-TODO.md).
+- **Batch predictable inputs with the Light agent.** Opening batches
+  dispatched follow-ups in 0.24–0.44 seconds after receipt. Independent
+  calls typically took 3–5 seconds including tools and reasoning.
+  Ultrafast and relative performance against Medium remain unverified.
+  Retracing came from repeated scout choices, native pursuit reroutes, and
+  some legitimate pathfinding detours. The evidence does not implicate Lag
+  Compensation OFF. Retry 19 displayed frame intervals were 16.72 ms at
+  p95 and 16.76 ms at p99 over 14,333 samples.
+
+Retry 19 preserved both shards at snapshot `0000000023`, with Wilson last
+observed at 136 health, 6 hunger, and 47 sanity, about 75 seconds before
+winter on day 21. That save preserves the Labyrinth evidence. Retry 20
+restored the earlier day-17 Wilson at 150 health, 36 hunger, and 71 sanity
+with a working lantern, then saved both shards at `0000000020` before any
+gameplay resumed. Both run directories were preserved separately and their
+servers exited cleanly. The initial fresh-attempt recording was black and
+silent. Later recordings were verified, and the watch list remains in the
+[expedition plan](ANCIENT-GUARDIAN-EXPEDITION.md).
+
 ## Windows Ancient Guardian expedition, November 23, 2026
 
 For a new run, follow the [Ancient Guardian expedition plan](ANCIENT-GUARDIAN-EXPEDITION.md). It includes the operator’s updated raw-meat, pigskin and nighttime blue-cap instructions. The notes below describe earlier runs.
