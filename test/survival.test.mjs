@@ -3560,16 +3560,17 @@ test('the first pig house reveals a safe scouting direction and only a fresh usa
   assert.deepEqual(planSurvival(state, goal, { sources: { pighouse: true } }).command, { verb: 'harvest', args: { target_id: 'actual-drop' } });
 });
 
-test('a pig-house harvest finishes gathering its boards and cut stone after meeting the pigskin goal', () => {
+test('a pig-house harvest collects both pigskins before its closer boards and cut stone', () => {
   const { state, goal } = pigskinLookout();
-  const skin = looseDrop('pigskin', 4, 'house-skin');
-  const boards = looseDrop('boards', 5, 'house-boards');
-  const stone = looseDrop('cutstone', 6, 'house-stone');
-  const unrelated = looseDrop('boards', 2, 'unrelated-boards');
-  state.targets = [unrelated, boards, stone, skin];
+  const firstSkin = looseDrop('pigskin', 4, 'house-skin-1');
+  const secondSkin = looseDrop('pigskin', 5, 'house-skin-2');
+  const boards = looseDrop('boards', 2, 'house-boards');
+  const stone = looseDrop('cutstone', 3, 'house-stone');
+  const unrelated = looseDrop('boards', 1, 'unrelated-boards');
+  state.targets = [unrelated, boards, stone, firstSkin, secondSkin];
   state.structures = [];
   let memory = recordSurvivalResult(createSurvivalMemory(state, goal), {
-    verb: 'work', status: 'succeeded', result: { action: 'HAMMER', drops: [skin, boards, stone] },
+    verb: 'work', status: 'succeeded', result: { action: 'HAMMER', drops: [boards, stone, secondSkin, firstSkin] },
   }, state);
   function harvest(drop, gained) {
     assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: drop.target_id } });
@@ -3578,7 +3579,8 @@ test('a pig-house harvest finishes gathering its boards and cut stone after meet
     memory = recordSurvivalResult(memory, { verb: 'harvest', status: 'succeeded',
       args: { target_id: drop.target_id }, result: { product: drop.product, gained } }, state);
   }
-  harvest(skin, goal.count);
+  harvest(firstSkin, 1);
+  harvest(secondSkin, 1);
   harvest(boards, 1);
   harvest(stone, 1);
   assert.equal(planSurvival(state, goal, memory).status, 'succeeded');
@@ -5417,14 +5419,24 @@ test('mole bait is reserved during work, recovered before leaving, and never cre
   state.targets = [twig];
   state.mobs = [{ target_id: 'm', prefab: 'mole', distance: 6, attackable: false }];
   let memory = { ...createSurvivalMemory(state, goal), observed_at: 1000 };
+  memory = recordSurvivalResult(memory, { verb: 'attack', args: { target_id: 'm' }, opportunistic_hunt: true,
+    status: 'failed', error: 'The target is unavailable for this expedition' }, state);
+  assert.deepEqual(memory.short_hunts, ['m']);
   const drop = planSurvival(state, goal, memory);
   assert.deepEqual(drop.command, { verb: 'drop_item', args: { item_id: flint.item_id } });
   memory = recordSurvivalResult(memory, { ...drop.command, bait_for: 'm', finished_at: 1000,
     status: 'succeeded', result: { target_id: 'split', x: 0, z: 0, dropped: true } }, state);
+  assert.deepEqual(memory.short_hunts, []);
   state.targets = [ground, twig];
   assert.equal(planSurvival(state, goal, memory).command.args.target_id, twig.target_id);
-  memory.observed_at += 9000;
-  assert.equal(planSurvival(state, goal, memory).command.args.target_id, ground.target_id);
+  state.targets = [ground];
+  state.inventory.counts.twigs = goal.count;
+  memory.observed_at = 10_000;
+  assert.equal(planSurvival(state, goal, memory).status, 'waiting');
+  memory.observed_at = 20_999;
+  assert.equal(planSurvival(state, goal, memory).status, 'waiting');
+  assert.equal(planSurvival(state, goal, { ...memory, observed_at: 21_000 }).command.args.target_id, ground.target_id);
+  state.inventory.counts.twigs = 1;
   state.targets = [twig];
   state.mobs[0].attackable = true;
   state.targets.push({ ...state.mobs[0], x: 6, z: 0, action: 'ATTACK' });

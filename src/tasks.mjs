@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { caveScoutSighting } from './cave-forage.mjs';
-import { createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, isIdleFrog } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
@@ -325,7 +325,7 @@ export class SurvivalTasks {
         goal: job.goal, decision: plan.station_decision, reason: plan.reason });
     }
     job.plan = plan;
-    if (plan.reserve_bait) { job.memory.mole_bait=plan.reserve_bait; job.memory.bait_attempt=plan.reserve_bait.mole; }
+    if (plan.reserve_bait) reserveMoleBait(job.memory, plan.reserve_bait);
     if (plan.emergency_escape) job.emergency_retreat = true;
     job.reason = plan.reason;
     if (plan.status === 'blocked' && (pursuingNearby || caveScout && closeThreat)) {

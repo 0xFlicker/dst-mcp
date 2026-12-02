@@ -32,6 +32,9 @@ This is a private repository for controlling a real Don't Starve Together **Stea
 - Pick up reachable loose twigs, cut grass, pigskin and big meat along the
   route whenever there is room to carry or stack them. Keep collecting these
   supplies after the current recipe is covered.
+- After hammering a pig house or pig head, collect each reachable pigskin from
+  the work receipt before boards, cut stone or twigs. Confirm the inventory
+  gain and refresh the visible drops after each pickup.
 - Implement behavior changes that advance the operator's explicitly requested
   gameplay strategy. Ask only for materially new product decisions outside that
   scope or actions that require user interaction/approval; ordinary fixes and

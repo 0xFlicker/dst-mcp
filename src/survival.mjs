@@ -44,6 +44,7 @@ const maxVisited = 512;
 const foodReserveHunger = 75;
 const preventiveFoodTrip = 32; // One native travel leg to the lookout and on to the food.
 const opportunisticRadius = 8;
+const moleBaitWaitMs = 20_000;
 const preyDrop = { butterfly: 'butterflywings', mole: 'smallmeat', catcoon: 'meat' };
 function canStrikeMole(observation, prey) {
   const hand = observation.inventory?.equipped?.hands;
@@ -579,6 +580,12 @@ export function isRetryableActionFailure(action) {
     || (action.verb === 'work' && action.error.endsWith('Work tool broke or was unequipped; controls released'));
 }
 
+export function reserveMoleBait(memory, bait) {
+  memory.mole_bait = bait;
+  memory.bait_attempt = bait.mole;
+  memory.short_hunts = list(memory.short_hunts).filter(id => id !== bait.mole);
+}
+
 /** Store only witnessed outcomes, never infer inventory or structures from a
  * submitted command. The caller replaces its memory with this returned value. */
 export function recordSurvivalResult(memory, action, observation) {
@@ -648,8 +655,12 @@ export function recordSurvivalResult(memory, action, observation) {
   }
   if (action.verb === 'drop_item' && action.bait_for) {
     next.bait_attempt = action.bait_for;
-    if (action.status === 'succeeded' && action.result?.dropped && action.result.target_id)
-      next.mole_bait = { id:String(action.result.target_id), mole:action.bait_for, x:action.result.x, z:action.result.z, at:action.finished_at };
+    if (action.status === 'succeeded' && action.result?.dropped && action.result.target_id) {
+      reserveMoleBait(next, {
+        id: String(action.result.target_id), mole: action.bait_for,
+        x: action.result.x, z: action.result.z, at: action.finished_at,
+      });
+    }
   }
   if (action.verb === 'harvest' && String(action.args?.target_id) === memory.mole_bait?.id && action.status === 'succeeded')
     next.mole_bait = null;
@@ -2254,8 +2265,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const bait=memory.mole_bait;
     const ground = list(observation.targets).find(t => String(t.target_id) === bait?.id && t.action === 'PICKUP' && reachableTarget(t));
     if (bait) {
-      if (ground && (!staying || memory.observed_at-bait.at>=8000) && ground.distance<=8 && canCarry(observation,ground.product))
-        return command('harvest',{target_id:bait.id},'Recover the unused bait before leaving the worksite.');
+      if (!ground || ground.distance > 8 || plan.safety || plan.combat_target || atNight || hungry(observation, 35)) return plan;
+      if (memory.observed_at - bait.at < moleBaitWaitMs) {
+        return staying ? plan : waiting('Wait near the bait for the moleworm to surface.');
+      }
+      if (canCarry(observation, ground.product))
+        return command('harvest', { target_id: bait.id }, 'Recover the unused bait before leaving the worksite.');
       return plan;
     }
     if (!staying || atNight || hungry(observation,35) || plan.safety || plan.combat_target) return plan;
@@ -2760,7 +2775,10 @@ function planSurvivalStep(observation, goal, memory = {}) {
     goalPlan = () => collectFood(`Stock food for the expedition (${Math.floor(carried)} of ${goal.hunger} hunger packed).`, true, null, goal.hunger);
   } else if (goal.type === 'gather') {
     if (typeof goal.product !== 'string' || !Number.isInteger(goal.count) || goal.count < 1) return blocked('Gather requires a product and a positive integer count.');
-    if (count(observation, goal.product) >= goal.count) return { status: 'succeeded', reason: `Inventory contains ${count(observation, goal.product)} ${goal.product}.` };
+    if (count(observation, goal.product) >= goal.count) {
+      const done = { status: 'succeeded', reason: `Inventory contains ${count(observation, goal.product)} ${goal.product}.` };
+      return memory.mole_bait ? shortHunt() ?? baitAtWork(done) : done;
+    }
     goalPlan = () => obtain(goal.product, goal.count);
   } else if (goal.type === 'craft') {
     const name = recipeName(goal.recipe);
