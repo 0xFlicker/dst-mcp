@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.18"
+local adapter_version = "0.19.19"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2834,6 +2834,8 @@ combat = new_combat({
         elseif active then
             if e.avoidance and active.verb ~= "move_to" and active.verb ~= "follow_cave_edge" then finish(active.id,"cancelled",combat_result(e,outcome),"Avoidance escape cleared; replan the useful objective")
             elseif released then finish(active.id,"cancelled",nil,"Owner released after local defense")
+            elseif e.lost_passage then
+                finish(active.id,"failed",combat_result(e,outcome),"Bishop pinned the route. Cleared pursuit, choose another approach")
             else
                 resume_after_combat = {encounter = e, deadline = now() + 4, next_try = now()}
             end
@@ -3013,9 +3015,10 @@ local function update_action()
     if combat.encounter or combat.lantern_hit or combat.floor_escape or combat.paused or resume_after_combat or not active then return end
     local route = combat.route
     if route and route.id == active.id and (route.leg or route.maneuver == "blocked") then
-        if now() >= active.deadline then
+        if route.stalled or now() >= active.deadline then
             stop_player()
-            finish(active.id, "failed", {temporary_obstruction=route.limiter or "terrain"}, "Route deadline reached during local avoidance")
+            finish(active.id, "failed", {temporary_obstruction=route.limiter or "terrain"},
+                route.stalled and "Repeated flanks made no progress. Choose another approach" or "Route deadline reached during local avoidance")
             combat.route = nil
         end
         return

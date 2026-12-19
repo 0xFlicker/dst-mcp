@@ -150,6 +150,70 @@ do
     assert(f.actor:snapshot().passage.waypoint.x==12,"Retain the original waypoint through the hit reaction")
 end
 
+-- The bank forces native pathfinding to go closer to the light before the
+-- eastern bridge. The light predicts spawns. A bishop's blast is immediate.
+for _,mode in ipairs({"unopposed","pursuit","blast","ordered","injured","advancing"}) do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.goal,f.passing,f.lantern={x=10,z=14},true,true
+    f.fissures={{x=5,z=10}}
+    local bishop=f.add("bishop_nightmare",-2,-6)
+    if mode=="unopposed" then bishop.target=nil end
+    if mode=="ordered" then bishop.flag="safe" end
+    if mode=="blast" then f.add("bishop_charge2_fx",2,3).target=nil end
+    f.tick()
+    local passage=f.actor:snapshot().passage
+    if mode=="unopposed" or mode=="ordered" then
+        assert(passage.defense_owns_movement, "Keep ordinary nightmare site clearance without a pursuing bishop")
+    elseif mode=="blast" then
+        assert(passage.defense_owns_movement and passage.limiting=="bishop_charge2_fx",
+            "Do not cross a marked blast to escape a ranged pursuer")
+    else
+        assert(not f.actor.encounter and #f.moves==0 and passage.maneuver=="continue",
+            "Preserve the walk through a spawn site's buffer while under fire")
+        if mode~="pursuit" then f.player.replica.health.GetCurrent=function() return 138 end end
+        if mode=="advancing" then f.player.z=6 end
+        f.tick(2)
+        if mode=="injured" then
+            local e=f.actor.encounter
+            assert(e and e.lost_passage and e.avoidance and #f.strikes==0,
+                "Escape a pinned passage after damage, without starting a weapon fight")
+            f.tick()
+            f.tick()
+            assert(f.actor.encounter==e and not f.outcome and #f.moves>0,
+                "A single dodge cannot hand a trapped survivor back to the failed click")
+            bishop.target,bishop.x=nil,-28
+            f.tick()
+            f.tick(2.1)
+            assert(not f.actor.encounter and f.outcome=="disengaged","Release escape after sustained clearance")
+        else
+            assert(not f.actor.encounter, "A travelling survivor still gaining ground can finish the crossing")
+        end
+    end
+end
+
+do
+    local f=fixture(true)
+    f.goal,f.passing={x=11,z=0},true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    local boss=f.add("daywalker",14,0)
+    boss.target,boss.flag=nil,"safe"
+    for i=1,6 do
+        f.tick(0.2)
+        assert(#f.moves==i)
+        -- A clear tick between detours used to reset the progress budget.
+        boss.shown=false
+        f.blocked=function() return true end
+        f.tick(0.2)
+        f.blocked=nil
+        boss.shown=true
+    end
+    f.tick(0.2)
+    assert(#f.moves==6 and f.limiter=="daywalker" and f.actor.route.stalled and not f.actor.encounter,
+        "Report a protected obstruction instead of circling for the entire walk deadline")
+end
+
 for _,moving in ipairs({false,true}) do
     local f=fixture(true)
     f.goal,f.passing={x=12,z=0},true
@@ -593,6 +657,26 @@ for _,mode in ipairs({"pending","suspended","guarded","mixed","orphaned","dark",
     else
         assert(f.actor.encounter==e and not f.outcome, "Unsafe clockwork handoff: "..mode)
     end
+end
+
+-- A blast can also land while escape owns movement, before travel resumes.
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.lantern=true
+    local bishop=f.add("bishop_nightmare",-8,3)
+    bishop.anim="atk2_loop"
+    f.tick()
+    local e=f.actor.encounter
+    assert(e and e.clockwork_escape and e.avoidance)
+    f.goal={x=16,z=10}
+    f.player.replica.health.GetCurrent=function() return 138 end
+    bishop.anim="walk_loop"
+    f.tick()
+    f.tick()
+    assert(f.actor.encounter==e and e.lost_passage and not f.outcome,
+        "Do not return a wounded survivor to an interrupted walk under bishop fire")
 end
 
 -- A bishop joining a rook sidestep used to promote the passage to a

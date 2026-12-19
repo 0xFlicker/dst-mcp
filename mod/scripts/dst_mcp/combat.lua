@@ -1297,11 +1297,16 @@ DST_MCP_Combat = function(api)
         return mob.prefab=="bishop_targeting_fx" and not mob.AnimState:IsCurrentAnimation("reticule_pst")
             or mob.prefab=="bishop_charge2_fx" and mob.AnimState:GetCurrentAnimationFrame()<18
     end
+    local function abandon_passage(e, bishop_id)
+        local x,z=api.travel_goal()
+        e.clockwork_escape,e.lost_passage=true,true
+        event("clockwork_passage_abandoned",{x=x,z=z,target_id=tostring(bishop_id)})
+    end
     -- A short dodge between clicks can leave the next walk waiting on the
     -- bridge. Return to guarded travel in the recovery window, without
     -- claiming deaggro or accepting the queued command as completed.
     local function rejoin_passage(e, vicinity, player, t)
-        if not e.clockwork_escape or e.job or e.policy_hunt or e.dodges==0
+        if not e.clockwork_escape or e.job or e.policy_hunt or e.lost_passage or e.dodges==0
             or not self.owner_id or self.orphaned or self.release_requested
             or e.escape_refuel_pending or e.work_lantern_id or e.herd_torch or e.shadow_kill
             or not G.TheWorld.HasTag or not G.TheWorld:HasTag("cave")
@@ -1311,6 +1316,11 @@ DST_MCP_Combat = function(api)
             if r.prefab~="rook_nightmare" and r.prefab~="bishop_nightmare" and r.prefab~="knight_nightmare" then return false end
             if r.visible and not r.dead then
                 local flag, reason=api.disposition(r.entity)
+                if r.prefab=="bishop_nightmare" and r.targeting and api.ordinary_walk()
+                    and player.replica.health:GetCurrent()<e.health_before and player:GetDistanceSqToInst(r.entity)<18^2 then
+                    abandon_passage(e,r.id)
+                    return false
+                end
                 if r.attack_animation or player:GetDistanceSqToInst(r.entity)<4^2
                     or flag~="ignore" or reason~="ordinary passage"
                     or r.prefab=="rook_nightmare" and not api.rook_passage_allowed(r.entity) then return false end
@@ -1320,7 +1330,15 @@ DST_MCP_Combat = function(api)
             if bishop_warning(mob) and api.visible(mob) and player:GetDistanceSqToInst(mob)<7^2 then return false end
         end
         event("clockwork_passage_resumed",{target_id=tostring(e.target_id)})
-        self.encounter,self.route=nil,nil
+        self.encounter=nil
+        local route=self.route
+        if route then
+            -- Discard the pre-dodge heading, not the record of how far
+            -- this same command has actually advanced.
+            route.leg,route.dx,route.dz,route.maneuver,route.limiter=nil,nil,nil,"continue",nil
+            local x,_,z=player.Transform:GetWorldPosition()
+            route.px,route.pz=x,z
+        end
         api.complete(e,"passage",false)
         api.sync()
         return true
@@ -1394,7 +1412,7 @@ DST_MCP_Combat = function(api)
                 or e.avoidance_prefabs.crawlingnightmare or e.avoidance_prefabs.nightmarebeak
             local fissures = api.active_fissures and api.active_fissures(px, pz) or {}
             local gx, gz
-            if api.travel_goal then gx, gz = api.travel_goal() end
+            if not e.lost_passage and api.travel_goal then gx, gz = api.travel_goal() end
             local function stalled_heading(dx, dz)
                 for _, stall in ipairs(e.avoidance_stalls or {}) do
                     if distance(px, pz, stall.x, stall.z) < 4 and dx*stall.dx+dz*stall.dz > math.cos(math.pi/8)+0.001 then
@@ -1609,12 +1627,13 @@ DST_MCP_Combat = function(api)
         -- Productive successive flanks can follow a long group or the edge of a shore.
         -- Bound only the legs that fail to improve on the closest witnessed landing.
         if not route.closest or length+0.5<route.closest then
-            route.closest,route.flank_count=length,0
+            route.closest,route.flank_count,route.progress_at=length,0,t
+            route.health=player.replica.health:GetCurrent()
         end
         if length<0.65 then route.leg=nil; route.maneuver="continue"; return true end
         local hx,hz = route.dx or (gx-px)/length, route.dz or (gz-pz)/length
         local hazards, sane, hard, foes = {},0,false,{}
-        local shadows, beaks=0,0
+        local shadows, beaks, bishop_pursuer=0,0,nil
         for _, mob in ipairs(vicinity) do
             if mob~=player and api.visible(mob) and not mob:HasTag("isdead") then
                 local profile=profiles[mob.prefab] or {}
@@ -1627,6 +1646,10 @@ DST_MCP_Combat = function(api)
                 local attacking=mob:HasTag("attack") or locked and threat(mob,player)
                     and (profile.knight or profile.rook or profile.worm or profile.slurper) and cue(mob)~="idle"
                 local gap=math.sqrt(player:GetDistanceSqToInst(mob))
+                if locked and mob.prefab=="bishop_nightmare" and gap<18 and reason=="ordinary passage"
+                    and flag=="ignore" and (not bishop_pursuer or mob.GUID<bishop_pursuer.GUID) then
+                    bishop_pursuer=mob
+                end
                 local anim,frame
                 if locked and (profile.rook or profile.slurper or mob.prefab=="pigman") then
                     anim,frame=cue(mob,mob.prefab=="pigman" and mob:HasTag("monster"))
@@ -1678,8 +1701,21 @@ DST_MCP_Combat = function(api)
                     or #foes>=4 and spiders_to_pass[h.prefab] then h.radius=12 end
             end
         end
-        for _,f in ipairs(api.active_fissures(px,pz,vicinity)) do
-            hazards[#hazards+1]={x=f.x,z=f.z,radius=10,id=0,prefab="active nightmare site"}
+        local under_fire=cave and bishop_pursuer and not hard and api.ordinary_walk() and api.lantern_ready()
+        local sites=api.active_fissures(px,pz,vicinity)
+        if under_fire then
+            -- At a chasm the only path out of range can cross the buffer
+            -- around a spawn site. Keep actual creatures and blast markers
+            -- as hard constraints. Do not resume a losing click after a dodge.
+            if route.flank_count>=6 or t-route.progress_at>=1.5 and player.replica.health:GetCurrent()<route.health then
+                local e=begin(bishop_pursuer,nil)
+                abandon_passage(e,bishop_pursuer.GUID)
+                return true
+            end
+        else
+            for _,f in ipairs(sites) do
+                hazards[#hazards+1]={x=f.x,z=f.z,radius=10,id=0,prefab="active nightmare site"}
+            end
         end
         local function limiting(x,z)
             local vx,vz=x-px,z-pz
@@ -1718,7 +1754,7 @@ DST_MCP_Combat = function(api)
                 route.changed_at=t
                 if resume_after_busy then event("passage_resumed_after_busy",{x=gx,z=gz}) end
             end
-            route.maneuver,route.limiter,route.flank_count="continue",nil,0
+            route.maneuver,route.limiter="continue",nil
             return not hard
         end
         if not leg and lantern_strike(vicinity,player,ahead,t) then
@@ -1738,6 +1774,7 @@ DST_MCP_Combat = function(api)
             if allowed and not limiting(x,z) and api.ground(px,pz,x,z,lights,true)
                 and not api.escape_webbed(x,z) then
                 local rank=length-distance(x,z,gx,gz)
+                if under_fire then rank=rank-math.min(1.5,0.05*fissure_penalty(sites,px,pz,x,z)) end
                 if not score or rank>score then score=rank; best={x=x,z=z,px=px,pz=pz,dx=vx,dz=vz,progress=t} end
             end
         end
@@ -1756,6 +1793,7 @@ DST_MCP_Combat = function(api)
             begin(nearest,nil)
             return true
         else
+            route.stalled=#foes==0 and route.flank_count>=6
             if route.maneuver~="blocked" then api.blocked_walk(ahead.prefab); route.changed_at=t end
             route.maneuver="blocked"
         end
