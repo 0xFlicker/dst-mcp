@@ -723,6 +723,43 @@ separate directories. Each archive verified. No Guardian in either.
   two-bird poses preserved the original choice. This measures geometry.
   Aggro and damage effects need a separate live result.
 
+## Rush 03 · second session
+
+* Windows Steam 768736, Lag Compensation off, adapter 0.19.23, clean
+  `420f3f49c0f83919b404667c570d5f6f8f7be03e`. 2026-12-19
+  16:05:57–16:52:45 UTC, OBS 09-05-57. Resumed latest pair 6,
+  no rollback. Day 3, 87/134/175. Supervised MCP shopping, hunt
+  and travel, with explicit route changes during escapes.
+* Retrieved the same dropped backpack by the bush at 16:06:39, gained
+  one, equipped with seven gold and 14 rocks inside. Day 4.21 alchemy,
+  both gold tools, fresh bat and helmet. First descent day 5.26. Seven
+  bulbs, back to surface for lantern, down again day 5.50 at 143/145/193
+  with 12 carrots, 4 blue caps, 2 helmets and 5 spare bulbs.
+* 29 grass interrupts in the first cave patch without a harvest.
+  Repeated stops on the green mushroom bank. Directed the scout north,
+  then east across the mud, past Daywalker. Saw lichen day 6.77,
+  harvested ten. Barrel by 6.92. Village webs on mud, then military.
+  Waited through wild. Northern crossing, western broken altar,
+  eastern intact altar around day 8.3. Eastern rocky loop returned to
+  the same hall. On the way south, repeated flight between rooks.
+  From 149 HP to 50, one helmet broken. Replaced the helmet, ate a
+  blue cap and killed one horror. Nine lichen spoiled.
+* Retargeted north past rooks, then west toward the village. During
+  wild, flight led around the military hall, then into a northeast
+  corner with two fast shadows and a horror. Final retarget to the
+  west lost to flight. Attempted stop and heal. Ghost at day 9.47
+  before the eat resolved. Last living sample 2/93/14. Pair 14
+  saved and archived, both hashes verified. No Guardian.
+* 10,092 living samples, 551.386 clear idle seconds in 2,736.111,
+  including the deliberate wait. 486 successful non-stop receipts,
+  19 failed, 106 cancelled. 624 tests passed and two platform skips.
+  Training gate blocked. Before this run, the cave routing change
+  agreed with the following four seconds of observed travel on
+  168/219 moving samples versus 51/219 in nine earlier windows
+  (cosine at least 0.7, displacement over nine). Strongly backward
+  choices fell from 113 to 15. Three regressions. This comparison
+  measures heading agreement only.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
