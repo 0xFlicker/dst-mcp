@@ -3902,6 +3902,14 @@ do
         pending("clear-web-edge")
         px = -6
         assert(result(exchange(nil), "clear-web-edge").status == "succeeded")
+        -- The original and remaining chords are dry but native movement
+        -- has veered toward creep. Interrupt while the player is still clear.
+        px, pz = -2, 0
+        exchange({id="curved-lip", verb="move_to", args={x=-2,z=6,avoid_webs=true}})
+        pending("curved-lip")
+        px, pz = -1.4, 1
+        local curved = result(exchange(nil), "curved-lip")
+        assert(curved.status == "failed" and curved.error:find("reaches visible webbed ground"), curved.error)
         for _, shard in ipairs({false,true}) do
             cave, px, pz = shard, -2, 0
             local id = shard and "cave-web-on-route" or "surface-web-on-route"

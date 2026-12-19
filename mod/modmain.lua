@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.25"
+local adapter_version = "0.19.26"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2630,8 +2630,9 @@ combat = new_combat({
             return obstacle_on_approach(px, pz, x, z, nil, obstacles)
         end
     end,
-    escape_webbed = function(x, z)
+    escape_webbed = function(x, z, require_lit)
         local world = G.TheWorld
+        if require_lit then return not resource_approach(G.ThePlayer, x, z, true).reachable end
         return world.GroundCreep
             and resource_approach(G.ThePlayer, x, z, false).reason == "webbed ground" or false
     end,
@@ -3069,7 +3070,9 @@ local function update_action()
         -- can cross a chasm even when the game is routing around its rim.
         local on_web = visible_web(G.ThePlayer, x, z)
         if on_web and not job.on_web then error("Walking route entered visible webbed ground; choose a clear side") end
-        if not job.avoid_webs and job.walk_x and not on_web then
+        -- Even a checked click can curve onto creep before the next
+        -- survey. The remaining chord alone misses that drift.
+        if job.walk_x and not on_web then
             local dx, dz = x - job.walk_x, z - job.walk_z
             local length = math.sqrt(dx*dx + dz*dz)
             if length >= 0.1 then

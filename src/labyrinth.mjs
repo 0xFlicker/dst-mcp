@@ -221,10 +221,102 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting
       }
     } else if (goal ? t === finish || (end.brick && cell === end) : cell.brick && cell.links.length) {
       return walk(first);
+    } else if (!goal && start && !t.walked && t.web === false && steps <= 6) {
+      // On a narrow entrance the first few bricks can be all we see.
+      // Approach a survey gap or a turn toward the next connector, never
+      // retreat to an old footfall on the incoming causeway.
+      const landing = tile(first.x,first.z);
+      if (!landing.walked && landing.web === false && directions.some(([,dx,dz]) => {
+        const a = x + dx/2, b = z + dz/2, c = cells.get(key(a,b));
+        const next = tile(a,b);
+        return cell.brick ? !c?.tiles.has([a,b].join(',')) || (c.transition && next && !next.walked)
+          : next && !next.walked && next.web == null && !cell.hazards.size;
+      })) {
+        const score = (cell.brick ? 32 : 0) + distance(foot,{x,z}) - steps;
+        if (score > best) { best = score; onward = first; }
+      }
     }
     for (const [,dx,dz] of directions) visit(x + dx / 2, z + dz / 2, first, steps + 1);
   }
   if (onward) return walk(onward);
+}
+
+// A den can cover the passage immediately after a one-tile entrance.
+// Find the inside corner between a dry approach and the exposed face
+// of the den. Trace the witnessed boundary, never bridge a missing tile.
+function connectorBank({ cells, key, tileCenter, foot }, failures) {
+  const tile = (x,z) => cells.get(key(x,z))?.tiles.get([x,z].join(','));
+  const web = (x,z) => cells.get(key(x,z))?.hazards.has([x,z].join(','));
+  const at = tile(...tileCenter(foot));
+  const failed = p => failures.some(m => distance(m,p) < 0.5);
+  for (const c of cells.values()) {
+    if (!c.transition || distance(foot,c) > 28) continue;
+    for (const base of c.tiles.values()) {
+      const [x,z] = base.tile;
+      if (base.kind !== 'brick' || web(x,z)) continue;
+      for (const [,dx,dz] of directions) for (const sign of [-1,1]) {
+        const u = dx/8, v = dz/8, nx = -v*sign, nz = u*sign;
+        const side = tile(x+4*nx,z+4*nz);
+        if (side?.kind !== 'brick' || web(...side.tile) || !web(x+4*u,z+4*v)) continue;
+        const faces = [];
+        let a = x+4*u, b = z+4*v, h = nx, k = nz, f = u, g = v;
+        while (faces.length < 8 && tile(a,b)?.kind === 'brick' && tile(a+4*h,b+4*k)?.kind === 'void') {
+          const face = { x:a+2*h, z:b+2*k, h,k,f,g };
+          faces.push(face);
+          const cell = cells.get(key(a,b));
+          if (cell.brick && cell.links.length && !web(a,b)) break;
+          const p = a+4*f, q = b+4*g;
+          const front = tile(p,q)?.kind, outer = tile(p+4*h,q+4*k)?.kind;
+          if (front === 'brick' && outer === 'void') {
+            a = p; b = q;
+          } else if (front === 'void' && outer === 'void') {
+            face.tip = true;
+            [h,k,f,g] = [f,g,-h,-k];
+          } else if (front === 'brick' && outer === 'brick') {
+            a = p+4*h; b = q+4*k;
+            [h,k,f,g] = [-f,-g,h,k];
+          } else break;
+        }
+        if (faces.length < 2 || faces[1].h !== nx || faces[1].k !== nz) continue;
+        if (!foot.overhang) {
+          if ((at !== base && at !== side) || base.web !== false || side.web !== false) continue;
+          const corner = { x:x+2*(nx+u), z:z+2*(nz+v) };
+          const stage = { x:corner.x+1.25*nx-u, z:corner.z+1.25*nz-v };
+          const start = { x:corner.x+nx+1.25*u, z:corner.z+nz+1.25*v };
+          const landing = at === side && distance(foot,stage) < 1.05 ? start : stage;
+          if (!failed(landing)) return { status:'running', command:{verb:'move_to',args:{...landing,avoid_webs:true}},
+            reason:'Line up beside the web on the dry entrance corner.' };
+        } else if (base.walked || side.walked) {
+          const leg = alongBank(foot, faces);
+          if (leg && !failed(leg) && tile(...tileCenter({x:leg.void_x,z:leg.void_z}))?.kind === 'void')
+            return { status:'running', command:{verb:'follow_cave_edge',args:leg},
+            reason:'Follow the observed outer edge of the entrance web.' };
+        }
+      }
+    }
+  }
+}
+
+function alongBank(foot, faces) {
+  // Find the current face again after each native landing. At the tip
+  // switch to the next normal before sliding around the outside corner.
+  const index = faces.findLastIndex(({x,z,h,k,f,g}, i) => {
+    const gap = (foot.x-x)*h + (foot.z-z)*k;
+    return gap >= (faces[i-1]?.tip ? -0.85 : -0.46) && gap <= 1.15
+      && Math.abs((foot.x-x)*f+(foot.z-z)*g) <= 2.65;
+  });
+  if (index < 0) return;
+  const {h,k,f,g} = faces[index];
+  let leg;
+  for (const e of faces.slice(index)) {
+    if (e.h*h + e.k*k < 0) break;
+    const end = { x:e.x + 0.4*e.h + (e.tip ? 1.8*e.f : 0), z:e.z + 0.4*e.k + (e.tip ? 1.8*e.g : 0) };
+    const d = distance(foot,end), along = (end.x-foot.x)*f + (end.z-foot.z)*g;
+    if (d > 7.1) break;
+    if (d >= 1.1 && along >= 0.4*d) leg = { ...end, void_x:foot.x+2.25*h, void_z:foot.z+2.25*k };
+    if (e.tip) break;
+  }
+  return leg;
 }
 
 // A walked, single-tile causeway with mud behind it gives a bearing into
@@ -361,6 +453,13 @@ function step(grid, route, a, b, length) {
     if (c.brick) {
       const [u,v] = tileCenter({ x, z }), k = [u,v].join(',');
       if (!route.includes(c) || c.hazards.has(k)) return;
+      // A click onto the lip can curve toward its supporting brick.
+      // Approach the bend from the dry tile center before sliding past
+      // a web on the inside. A straight edge input has no native detour.
+      if (!normal) for (const n of b.sides) {
+        const h = u - n.x*4, w = v - n.z*4;
+        if ((x-u)*n.x + (z-v)*n.z < -0.5 && cells.get(key(h,w))?.hazards.has([h,w].join(','))) return;
+      }
       // WALKTO rounds a diagonal. Skimming a creep corner can release
       // droppers between two web-free observations. Stage on the dry side.
       if (!normal && Math.abs(x-u) > 1.4 && Math.abs(z-v) > 1.4) {
@@ -416,6 +515,10 @@ export function labyrinthStep(observation, goal, memory = {}) {
   }
   if (search && grid.here) {
     const fronts = mazeFrontiers(grid, observation);
+    if (!fronts.length && !grid.here.links.length && grid.here.transitions.length) {
+      const next = connectorBank(grid, list(memory.failed_moves)) ?? connectorStep(grid, null, list(memory.failed_moves));
+      if (next) return next;
+    }
     if (!fronts.length)
       return blocked('No unexplored connected brick branch remains in view. Inspect the entrance, room edges and earlier forks.');
     // A connected lane graph can still lead through impassable creep.
@@ -423,9 +526,21 @@ export function labyrinthStep(observation, goal, memory = {}) {
     for (const target of fronts.slice(0,3)) {
       const next = laneStep(grid, observation, memory, target, true);
       if (next?.command) return next;
+      // A far bend can be missing its outer bank from this survey.
+      // Get a closer look along this branch before trying a different one.
+      const path = approach(grid, target);
+      for (const cell of path.slice(1,-1).reverse()) {
+        if (cell.walked || inLane(grid.foot, cell)) continue;
+        const nearer = laneStep(grid, observation, memory, cell, true);
+        if (nearer?.command) return nearer;
+      }
     }
   } else {
     const next = laneStep(grid, observation, memory, search ? undefined : goal, search);
+    if (next) return next;
+  }
+  if (search) {
+    const next = connectorBank(grid, list(memory.failed_moves));
     if (next) return next;
   }
   return blocked('No clear checked step to this lane. Inspect the nearest web, lip and turn.');

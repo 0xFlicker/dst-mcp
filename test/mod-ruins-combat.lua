@@ -47,8 +47,9 @@ local function fixture(staged)
         safety=function() return f.safety end, release_attack=function() f.releases=(f.releases or 0)+1 end,
         supported=function() return true end, ground=function(_,_,x,z) return not f.blocked or not f.blocked(x,z) end, lights=function() return {} end,
         room=function(x,z) return f.room and f.room(x,z) or 8 end,
-        escape_webbed=function(x,z) return f.webbed and f.webbed(x,z) or false end,
+        escape_webbed=function(x,z,require_lit) return f.webbed and f.webbed(x,z,require_lit) or false end,
         clearance=function(mobs,px,pz,x,z)
+            if f.clearance then return f.clearance(mobs,px,pz,x,z) end
             local gap,initial=math.huge,math.huge
             for _,m in ipairs(mobs) do
                 gap=math.min(gap,math.sqrt((x-m.x)^2+(z-m.z)^2))
@@ -1318,6 +1319,61 @@ do
     f.goal={x=0,z=0}
     f.tick()
     assert(f.moves[#f.moves].z>f.player.z,"Avoid reversing into the droppers for the earlier waypoint")
+end
+
+-- Seven droppers at the end of a brick lane, relative to Wilson. The only
+-- dry exit runs south. The short steps end alongside the second dropper.
+for _,mode in ipairs({"dry","short","web","unseen","gap","ending","room","blocked","dark","mixed","single","surface"}) do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" and mode~="surface" end
+    f.night,f.lantern,f.goal=true,mode~="dark",{x=0.36,z=-37}
+    local positions={{2.78,0.56},{1.86,-3.23},{2.92,-2.97},{4.27,-1.66},{5.26,0.09},{6.03,1.16},{5.04,-5.16}}
+    for i,pos in ipairs(positions) do
+        if mode~="single" or i==2 then
+            local m=f.add("spider_dropper",pos[1],pos[2])
+            if mode=="short" and i==2 then m.z=-1 end
+            if mode=="gap" and i==2 then m.x=0.4 end
+        end
+    end
+    if mode=="ending" then f.add("spider_dropper",1,-8) end
+    if mode=="mixed" then f.add("spider_hider",6,-3) end
+    f.blocked=function(x,z) return not f.lantern or math.abs(x)>0.35 or z>=0 end
+    f.obstructed=function(_,z) return mode=="blocked" and z< -5 end
+    f.webbed=function(_,z,require_lit)
+        return z< -5 and (mode=="web" or mode=="unseen" and require_lit)
+    end
+    f.room=function() return mode=="room" and 2 or 4 end
+    -- On the straight strip the closest point is the spider's z clamped
+    -- to the walked segment. Test the whole segment, including its origin.
+    f.clearance=function(mobs,px,pz,x,z)
+        assert(math.abs(x)<0.001 and z<pz)
+        local safe,gap,ending,initial=true,math.huge,math.huge,math.huge
+        for _,m in ipairs(mobs) do
+            local start=math.sqrt(m.x^2+(m.z-pz)^2)
+            local nearest=math.sqrt(m.x^2+(m.z-math.max(z,math.min(pz,m.z)))^2)
+            if nearest+0.01<math.min(3,start) then safe=false end
+            gap,initial=math.min(gap,nearest),math.min(initial,start)
+            ending=math.min(ending,math.sqrt(m.x^2+(m.z-z)^2))
+        end
+        return safe,gap,ending,initial
+    end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(#f.strikes==0 and f.actor.encounter and f.actor.encounter.spider_escape)
+    if mode=="dry" then
+        assert(#f.moves==1 and f.moves[1].z== -8 and f.actor.encounter.escape_flank,
+            "Take the dry dropper flank before the pack closes the lane")
+        f.player.tags.moving=true
+        f.tick(1/30)
+        assert(#f.moves==1 and f.actor.encounter.dodge_z== -8)
+        f.webbed=function(_,z) return z< -5 end
+        f.tick(0.3)
+        assert(not f.actor.encounter.dodge_z and #f.moves==1,"Recheck newly revealed creep during the flank")
+    elseif mode=="short" then
+        assert(#f.moves==1 and f.moves[1].z== -4,"Keep the shorter flank when it already clears the pack")
+    else
+        assert(#f.moves==0,"Unsafe extended dropper flank: "..mode)
+    end
 end
 
 -- At a rim, nearest clearance grows on the only exit. A more distant

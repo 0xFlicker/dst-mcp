@@ -1390,6 +1390,17 @@ DST_MCP_Combat = function(api)
         api.sync()
         return true
     end
+    local function dropper_pack(e)
+        if not e.spider_escape or not G.TheWorld.HasTag or not G.TheWorld:HasTag("cave") then return false end
+        local count = 0
+        for _, record in pairs(e.opponents) do
+            if not record.dead and not record.escaped_sighting then
+                if record.prefab ~= "spider_dropper" then return false end
+                if record.visible and record.targeting then count = count + 1 end
+            end
+        end
+        return count >= 2
+    end
     local function escape_avoidance(e, mobs, vicinity)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
@@ -1512,32 +1523,41 @@ DST_MCP_Combat = function(api)
                 -- A shore pocket may have its only exit behind the initial
                 -- heading. Find a short revealed leg with room to turn inland.
                 local flank, rim
-                for turn = 0, 15 do
-                    local angle = turn * math.pi / 8
-                    local dx, dz = math.cos(angle), math.sin(angle)
-                    for _, radius in ipairs({4, 2}) do
-                        local x, z = px + dx * radius, pz + dz * radius
-                        local stalled = stalled_heading(dx, dz) or obstructed(x, z)
-                        local strict = not stalled and ground(px,pz,x,z,lights,true)
-                        if strict or radius==4 and not stalled and not best and not flank and e.monkey_group and #e.monkey_group > 1
-                            and ground(px,pz,x,z,lights,true,true) then
-                            local safe, gap, ending, initial = api.clearance(mobs, px, pz, x, z)
-                            local room = api.room(x, z)
-                            local webbed = api.escape_webbed and api.escape_webbed(x, z) or false
-                            local score = room * 3 + math.min(8, ending) + math.min(3, gap) + route_bias(x,z)
-                            local option = {x=x, z=z, score=score, dx=dx, dz=dz, webbed=webbed}
-                            if strict then
-                                if safe and prefer_route(option,best) then best = option end
-                                if room >= 3 and gap >= math.min(0.65, initial) and ending >= math.max(1.5, initial + 0.25)
-                                    and prefer_route(option,flank) then flank = option end
-                            elseif safe and not webbed and room >= 3 and ending >= math.max(1.5,initial + 0.25)
-                                and prefer_route(option,rim) then
-                                -- Only a short dry leg away from the nearest threat.
-                                -- Distant pursuers can close a little as Wilson turns.
-                                rim = option
+                local function search_turns(radii, dry_flank_only)
+                    for turn = 0, 15 do
+                        local angle = turn * math.pi / 8
+                        local dx, dz = math.cos(angle), math.sin(angle)
+                        for _, radius in ipairs(radii) do
+                            local x, z = px + dx * radius, pz + dz * radius
+                            local stalled = stalled_heading(dx, dz) or obstructed(x, z)
+                            local strict = not stalled and ground(px,pz,x,z,lights,true)
+                            if strict or radius==4 and not stalled and not best and not flank and e.monkey_group and #e.monkey_group > 1
+                                and ground(px,pz,x,z,lights,true,true) then
+                                local safe, gap, ending, initial = api.clearance(mobs, px, pz, x, z)
+                                local room = api.room(x, z)
+                                local webbed = api.escape_webbed and api.escape_webbed(x, z, dry_flank_only) or false
+                                local score = room * 3 + math.min(8, ending) + math.min(3, gap) + route_bias(x,z)
+                                local option = {x=x, z=z, score=score, dx=dx, dz=dz, webbed=webbed}
+                                if strict then
+                                    if not dry_flank_only and safe and prefer_route(option,best) then best = option end
+                                    if (not dry_flank_only or not webbed) and room >= 3
+                                        and gap >= math.min(0.65, initial) and ending >= math.max(1.5, initial + 0.25)
+                                        and prefer_route(option,flank) then flank = option end
+                                elseif safe and not webbed and room >= 3 and ending >= math.max(1.5,initial + 0.25)
+                                    and prefer_route(option,rim) then
+                                    -- Only a short dry leg away from the nearest threat.
+                                    -- Distant pursuers can close a little as Wilson turns.
+                                    rim = option
+                                end
                             end
                         end
                     end
+                end
+                search_turns({4, 2}, false)
+                -- On a narrow lip both short landings can end beside a dropper.
+                -- Check for a dry exit beyond the pack before it closes the gap.
+                if not best and not flank and not rim and api.escape_webbed and dropper_pack(e) then
+                    search_turns({8}, true)
                 end
                 if not best and flank then best = flank; best.flank = true end
                 if not best and rim then best = rim; best.pinned = true end
