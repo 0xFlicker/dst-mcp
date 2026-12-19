@@ -41,6 +41,42 @@ test('a partially walked leg can rejoin an old lookout route from its exact obse
   assert.equal(rememberedRoute(m,across.player,1,across),null, 'The same connection is unavailable off the witnessed leg.');
 });
 
+// The blue mushroom return recorded roughly 4.8 units between straight samples.
+function walkedTrail(bend = 0) {
+  let m = createNavigation();
+  for (let i = 0; i <= 16; i++) {
+    const x = i * 4.8, z = i === 1 ? bend : 0;
+    m = observeNavigation(m, frame(x, z, { terrain: { x, z, passable: true } }));
+  }
+  const o = frame(0, 0, { exploration_points: [{ x: 0, z: 12 }] });
+  return { m, o, route: options => rememberedRoute(m, o.player, m.last, o, options) };
+}
+
+test('normal walked samples on a confirmed straight share a bounded leg while retry edges stay attributable', () => {
+  const { route } = walkedTrail();
+  const leg = route();
+  assert.deepEqual([leg.x, leg.z, leg.edge], [6 * 4.8, 0, undefined]);
+  assert.equal(leg.distance, 16 * 4.8);
+  const retry = route({ failedMoves: [{ x: 6 * 4.8, z: 0 }] });
+  assert.deepEqual([retry.x, retry.edge], [4.8, '1:2']);
+  const limited = route({ unsafe: (from, to) => Math.abs(to.x - from.x) > 15 });
+  assert.equal(limited.x, 3 * 4.8, 'The whole proposed leg must be safe, even if each edge is safe.');
+});
+
+test('longer walks respect small bends, disconnected edges, colliders and remembered mobile threats', () => {
+  const bent = walkedTrail(0.04).route();
+  assert.deepEqual([bent.x, bent.z, bent.edge], [4.8, 0.04, '1:2']);
+  const { m, o, route } = walkedTrail();
+  o.obstacles = [{ x: 17, z: 0, clearance: 1.2 }];
+  assert.equal(route(), null);
+  o.obstacles = [];
+  m.recent_hazards = [{ kind: 'frog', x: 17, z: 0 }];
+  assert.equal(route(), null);
+  const disconnected = walkedTrail();
+  disconnected.m.edges.splice(3, 1);
+  assert.equal(disconnected.route(), null);
+});
+
 test('the verified station-side endpoint is usable without saved map memory', () => {
   const lab = { ...station(15, 1), approach: { reachable: true, x: 13, z: 1 } };
   assert.deepEqual(stationRoute(null, frame(0, 1, { structures: [lab] }), lab), { x: 13, z: 1, kind: 'route', distance: 13 });

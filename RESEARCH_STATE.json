@@ -17,7 +17,8 @@
     "observation_actions": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c"
   },
   "bridge_sha256": {
-    "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119"
+    "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
+    "rush-01/2": "2678bcc8916aa033b6b7c69fa6fc6f345fb4aa1548f267c4c33512079a7f1baf"
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

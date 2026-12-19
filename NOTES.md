@@ -58,6 +58,36 @@ packed servings, and ranks brick near mud and bulbs in cave search.
 Two historical cave maps were used to develop the route ranking with
 supplies and threats held constant. These are development checks only.
 
+## rush-01, second leg, day 5 to day 7
+
+Resumed pair 8 without a rollback. Windows Steam 768736, Lag Compensation
+off, adapter 0.19.12, runtime at `60112a5b341af1a10441953b593e09e41d2cb2ef`.
+The route and maze work below was not running on this leg. OBS recorded
+12:56 including the round trip for two light bulbs. Across 2,585 samples
+and 721.4 observed seconds, 54.019 clear idle seconds, zero trace gaps,
+ghosts or manual revocations. Of 294 non-stop actions, 257 succeeded,
+35 were cancelled and two harvests failed. Four attacks succeeded. Three
+confirmed wing meals took HP from 86 to 94 to 102 to 110.
+
+Both shards saved pair 12 at the surface entrance. HP 110, hunger 133,
+sanity 156, about 206 packed hunger plus a blue cap, two helmets, a 55
+damage ham bat, one spare skin, an 85% lantern and a backup torch.
+This speed trial defers gold tools, living logs and replacement meat.
+The bulb trip proved both passages. Replenish bulbs while advancing.
+
+### Checks on recorded decisions
+
+* Replayed 32 decisions on a blue cap trip. With consecutive straight
+  walked segments combined, 13 first waypoints extended toward the same
+  destination. Median proposed leg rose from 5.18 to 11.52 units. The
+  number at most six units fell from 24 to 11. No live timing inference.
+* On the revealed World 11 maze, eight-unit cells with four-unit tiles
+  kept 17/17 correct branches and pruned 16/18 false arms. Restricting
+  observations to the partial walk retained 9/9 correct branches, pruned
+  6/10 false arms and ranked the onward arm first at 6/9 forks. This is
+  a retrospective check. At a lost boundary, inspect the new location
+  before retrying. All 20 such historical attempts moved 3.0–6.2 units.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

@@ -411,3 +411,17 @@ Decision replay tries alternative goals at the first client frame of each
 clear pause longer than five seconds. It times independent planner calls.
 Repeated passes add no new evidence, and proposals do not advance DST.
 See [the research contract](GAME_ONTOLOGY.md) and [trial notes](NOTES.md).
+
+For a Labyrinth junction, capture both responses on the same cave shard.
+
+```powershell
+node scripts/call.mjs dst_observe | Set-Content .local/view.json
+node scripts/call.mjs dst_map | Set-Content .local/cave-map.json
+node scripts/maze.mjs .local/view.json .local/cave-map.json
+```
+
+The read-only report traces revealed brick corridors from Wilson and
+sets aside boxed branches. Check `unseen` sides and `verify_gap` steps in
+the game. At irregular connectors the report switches to four-unit tiles.
+The bearings cannot establish a clear path through webs. Inspect the local
+light, terrain and threats before moving.

@@ -10,6 +10,18 @@ const same = (a, b) => valid(a) && valid(b) && distance(a, b) < 0.001;
 const key = p => `${Math.round(p.x * 1e6)}:${Math.round(p.z * 1e6)}`;
 const cross = (ax, az, bx, bz) => ax * bz - az * bx;
 
+// Match observeNavigation's 0.01u turn tolerance across the entire straight,
+// including short joins inside move_to's 1u arrival radius.
+function straightTrail(start, path, end) {
+  const dx = path[end].x - start.x, dz = path[end].z - start.z;
+  const tolerance = 0.01 * Math.hypot(dx, dz);
+  for (let i = 0; i < end; i++) {
+    const { x, z } = path[i];
+    if (Math.abs(cross(dx, dz, x - start.x, z - start.z)) > tolerance) return false;
+  }
+  return true;
+}
+
 // Clearance includes Wilson's radius. Permit a step away from existing contact.
 export function crossesCollider(obstacles, from, to) {
   const dx = to.x - from.x, dz = to.z - from.z, lengthSq = dx*dx + dz*dz;
@@ -102,7 +114,7 @@ function terrainGraph(memory, observation) {
   const walked = new Map(list(memory?.nodes).map(node => [node.id, node]));
   for (const survey of list(memory?.station_surveys)) addGrid(survey);
   for (const node of walked.values()) {
-    vertex(node, true);
+    vertex(node, true).walkedLand = node.passable === true;
     addGrid(node.grid);
   }
   for (const edge of list(memory?.edges)) {
@@ -255,14 +267,17 @@ function terrainRoute(memory, observation, station, { failedMoves = [], unsafe =
   if (index < 0 || firstUnsafe(path[index])) return null;
   let next = path[index];
   let edge = cameFrom.get(next).edge;
-  // Dense samples on one straight trail can share a click. Keep ordinary
-  // trail edges and retry legs individually for accurate failure attribution.
+  // A normal walk records samples just over 4u apart. Extend across confirmed
+  // land on the same straight, but keep retries on individually attributable edges.
   const denseTrail = !failedMoves.length && distance(start, next) < 4 && path[index + 1]
     && distance(next, path[index + 1]) <= 4;
+  let walkedTrail = Boolean(edge);
   for (let i = index + 1; i < path.length; i++) {
     const candidate = path[i];
-    if ((edge || cameFrom.get(candidate).edge) && !denseTrail || distance(start, candidate) > 32
+    walkedTrail ||= Boolean(cameFrom.get(candidate).edge);
+    if (distance(start, candidate) > 32
       || Math.abs(distance(start, next) + distance(next, candidate) - distance(start, candidate)) > 0.001
+      || walkedTrail && !denseTrail && (failedMoves.length || !next.walkedLand || !candidate.walkedLand || !straightTrail(start, path, i))
       || firstUnsafe(candidate)) break;
     edge = undefined;
     next = candidate;
