@@ -257,6 +257,24 @@ export class SurvivalTasks {
           workspace: job.plan?.workspace, navigation: this.navigation,
           destination, previousPosition,
           ...(escaping ? { retreatRoute: job.plan?.retreat_route } : {}) });
+        // A long scouting click can cross a nest before the hunt gets
+        // another turn. Stop only if the ordinary planner can prepare for
+        // this bird now. It must reacquire the target after the stop.
+        if (!interrupt && child.verb === 'move_to' && job.goal.type === 'hunt' && !escaping
+          && !job.plan?.safety && !job.plan?.combat_target && !job.memory.parked_backpack
+          && !pursuingNearby && !b.observation.mobs?.some(m => m.attacking || m.targeting_player)) {
+          const birds = b.observation.targets?.filter(t => t.prefab === 'tallbird' && t.attackable
+            && !t.dead && t.approach?.reachable && t.distance <= 35);
+          if (birds?.length) {
+            const ready = planSurvival(b.observation, job.goal, job.memory);
+            if (['equip', 'attack'].includes(ready.command?.verb)
+              && birds.some(t => String(t.target_id) === ready.combat_target)) {
+              job.reason = 'Stop scouting to prepare for the visible tallbird.';
+              b.cancelNative(job.reason);
+              return;
+            }
+          }
+        }
         if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety
           || interrupt.kind === 'food' && child.verb === 'move_to')) {
           if (interrupt.kind === 'route' && nativeRoute && !escaping) {

@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.22"
+local adapter_version = "0.19.23"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -566,17 +566,20 @@ local function obstacle_clearance(player, entity)
     if radius > 0 then return radius + player:GetPhysicsRadius(0.5) end
 end
 
-local function obstructs_leg(x, z, tx, tz, ox, oz, clearance)
+local function obstructs_leg(x, z, tx, tz, ox, oz, clearance, pickup)
     local dx, dz, ax, az = tx - x, tz - z, ox - x, oz - z
     local length_sq, dot = dx*dx + dz*dz, ax*dx + az*dz
     if dot <= 0 or length_sq == 0 then return false end -- moving out of contact
+    -- Drops touching a bush can replicate just inside the contact radius.
+    -- Allow rounding at the pickup endpoint only, never on a crossing leg.
+    if pickup and dot >= length_sq then clearance = clearance - 0.001 end
     local along = math.min(1, dot / length_sq)
     return (ax - along*dx)^2 + (az - along*dz)^2 < clearance^2
 end
 
-local function obstacle_on_approach(x, z, tx, tz, target_id, obstacles)
+local function obstacle_on_approach(x, z, tx, tz, target_id, obstacles, pickup)
     for _, obstacle in ipairs(obstacles) do
-        if obstacle.target_id ~= target_id and obstructs_leg(x, z, tx, tz, obstacle.x, obstacle.z, obstacle.clearance) then
+        if obstacle.target_id ~= target_id and obstructs_leg(x, z, tx, tz, obstacle.x, obstacle.z, obstacle.clearance, pickup) then
             return obstacle
         end
     end
@@ -855,7 +858,7 @@ local function station_approach(player, x, z)
     return first
 end
 
-local function require_resource_approach(player, x, z, target, station)
+local function require_resource_approach(player, x, z, target, station, pickup)
     local approach = station and station_approach(player, x, z) or resource_approach(player, x, z)
     if not approach.reachable and (approach.reason == "water" or approach.reason == "blocked" or approach.reason == "unrevealed")
         and route_landing(player, x, z) then return end
@@ -865,7 +868,7 @@ local function require_resource_approach(player, x, z, target, station)
         if entity ~= target and visible(entity) then
             local clearance = obstacle_clearance(player, entity)
             local ox, _, oz = entity.Transform:GetWorldPosition()
-            if clearance and obstructs_leg(px, pz, approach.x, approach.z, ox, oz, clearance) then
+            if clearance and obstructs_leg(px, pz, approach.x, approach.z, ox, oz, clearance, pickup) then
                 error("Resource direct land approach is blocked by " .. entity.prefab .. "; choose a different lookout")
             end
         end
@@ -1415,7 +1418,8 @@ local function observe()
                     or target.prefab == "tallbird" or target.prefab == "beefalo" or target.prefab == "catcoon") then
                     target.approach = resource_approach(player, target.x, target.z)
                     if target.approach.reachable and (target.product or target.products) then
-                        local blocker = obstacle_on_approach(x, z, target.x, target.z, target.target_id, state.obstacles)
+                        local blocker = obstacle_on_approach(x, z, target.x, target.z, target.target_id,
+                            state.obstacles, target.action == "PICKUP")
                         if blocker then target.approach = {reachable = false, reason = "collider", blocked_by = blocker.target_id} end
                     end
                 end
@@ -3559,9 +3563,9 @@ local function execute(command)
         if not visible(target) then
             error("Harvest target is outside the observed area")
         end
-        require_resource_approach(player, x, z, target)
         local action = action_for(target)
         if not action then error("Target cannot currently be harvested or picked up") end
+        require_resource_approach(player, x, z, target, false, action.action == G.ACTIONS.PICKUP)
         local product = products[target.prefab]
         local before = inventory().counts[product] or 0
         local job = {id = command.id, owner_id = command.owner_id, verb = command.verb, target_id = target.GUID, x = x, z = z,

@@ -182,6 +182,41 @@ test('native spider defense suspends gathering and both work budgets, then resum
   assert.ok([...b.actions.values()].every(action => action.verb !== 'stop'));
 });
 
+test('a hunting walk yields to armor preparation and reacquires the bird after stopping', () => {
+  for (const present of [true,false]) {
+    const { b, exchange } = harness();
+    const frame = observed({ targets: [], threats: [], mobs: [], world: { day:3, phase:'day', shard:'surface' },
+      exploration_points: [{ x:18, z:0, passable:true }, { x:-10, z:0, passable:true }],
+      local_control: { passage: { maneuver:'continue' } } });
+    frame.inventory.equipped.body = { prefab: 'backpack', item_id: '51' };
+    for (const prefab of ['spear','armorwood']) {
+      frame.inventory.items.push({ prefab, item_id:prefab, location:'inventory', count:1, percent:1 });
+      frame.inventory.counts[prefab] = 1;
+    }
+    exchange(frame);
+    b.tasks.start({ type:'hunt', product:'meat', count:4 });
+    const walk = exchange(frame).command;
+    assert.equal(walk.verb,'move_to');
+    const bird = { target_id:'bird', prefab:'tallbird', attackable:true, x:24, z:0, distance:24, approach:{reachable:true} };
+    frame.targets = [{...bird,approach:{reachable:false}}];
+    assert.equal(exchange(frame).command.id, walk.id);
+    frame.targets = [bird,{...bird,target_id:'other',x:28,distance:28}];
+    assert.equal(exchange(frame).command.id, walk.id);
+    frame.targets = [bird];
+    assert.equal(exchange(frame).command, null);
+    const stop = exchange(frame).command;
+    assert.deepEqual([stop.verb,stop.args], ['stop',{action_id:walk.id}]);
+    frame.targets = present ? [{...bird,target_id:'fresh'}] : [];
+    const next = exchange(frame,[{id:walk.id,status:'cancelled'},
+      {id:stop.id,status:'succeeded',result:{owner_retained:true}}]).command;
+    if (present) {
+      assert.deepEqual([next.verb,next.args], ['equip',{item_id:'armorwood'}]);
+      assert.equal(b.tasks.active.memory.parked_backpack.combat_target, 'fresh');
+    } else assert.equal(next.verb, 'move_to');
+    assert.deepEqual(b.tasks.active.memory.failed_moves, []);
+  }
+});
+
 test('tallbird recovery stays inside its native encounter without blacklisting or duplicate attacks', () => {
   const { b, exchange, advance } = harness();
   const axe = { item_id: 'axe', prefab: 'axe', count: 1, location: 'equipped', equipped: 'hands' };

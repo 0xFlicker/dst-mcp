@@ -1737,13 +1737,14 @@ do
         "Tallbird bait rotated more than45 degrees or lost its controlled arc")
     before=#dispatched; player_tags.moving=true; bird.x=5.1; C.advance(0.1); C.frame()
     assert(#dispatched==before,"Pursuit replaced a still-safe committed bait arc every frame")
-    -- The arc is invalidated while walk requests are throttled. The old
-    -- moving tag persists even though the straight retreat hasn't been sent.
+    -- Close pursuit invalidates the arc inside the normal walk throttle.
+    -- Send the safe radial retreat on this very frame despite the moving tag.
     bird.x=7; C.advance(0.1); C.frame()
-    player_tags.moving=true; C.advance(0.4); C.frame()
     destination=dispatched[#dispatched].pos
-    assert(destination.x>px and math.abs(destination.z-pz)<0.001,
+    assert(#dispatched>before and destination.x>px and math.abs(destination.z-pz)<0.001,
         "Pursuing bird entered close range but Wilson retained a lateral bait arc")
+    before=#dispatched; player_tags.moving=true; C.advance(0.1); C.frame()
+    assert(#dispatched==before,"Close radial retreat was sent more than once")
     player_tags.moving=false; passable=false; C.advance(0.1); C.frame()
     packet=pending("tallbird-circle-bait")
     assert(packet.observation.local_control.encounter.last_error=="No observed passable lit bait route",
@@ -3461,6 +3462,34 @@ do
     assert(result(exchange(nil),"pond-blocks-chop").error:find("blocked by pond"))
     exchange({id="pond-blocks-pickup", verb="harvest", args={target_id="9103"}})
     assert(result(exchange(nil),"pond-blocks-pickup").error:find("blocked by pond"))
+    do
+        local bush = entity(9104, "berrybush", 2, 0)
+        bush.tags.blocker = true
+        bush.Physics = {GetMass = function() return 0 end, GetRadius = function() return 0.1 end,
+            GetCollisionMask = function() return 1024 end}
+        local pack = entity(9105, "backpack", 1.400026, 0)
+        pack.action, nearby = "PICKUP", {bush,pack}
+        local function pack_approach()
+            for _,v in ipairs(exchange(nil).observation.targets) do
+                if v.prefab=="backpack" then return v.approach end
+            end
+            error("No ground backpack")
+        end
+        px = 3
+        assert(pack_approach().reason=="collider","A pickup through the bush was offered")
+        px,pack.x = 0,1.42
+        assert(pack_approach().reason=="collider","A pickup inside the bush was offered")
+        exchange({id="bush-blocks-pickup",verb="harvest",args={target_id="9105"}})
+        assert(result(exchange(nil),"bush-blocks-pickup").error:find("blocked by berrybush"))
+        pack.x = 1.400026
+        assert(pack_approach().reachable,"A pack touching the near edge of a bush was stranded")
+        local count = #dispatched
+        exchange({id="pack-on-bush-edge",verb="harvest",args={target_id="9105"}})
+        assert(#dispatched==count+1 and dispatched[#dispatched].action==G.ACTIONS.PICKUP)
+        pending("pack-on-bush-edge")
+        exchange({id="stop-pack-on-bush-edge",verb="stop",args={}}); exchange(nil)
+        nearby = {pond, wood, skin}
+    end
     -- From the pond's far side, neither backing out of contact nor the work
     -- target's own collider is an obstruction.
     px = 3

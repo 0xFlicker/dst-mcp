@@ -473,12 +473,16 @@ DST_MCP_Combat = function(api)
     local function circle_bait(e, mobs, target)
         local player,t=G.ThePlayer,api.now()
         local px,_,pz=player.Transform:GetWorldPosition()
-        if e.bait_x and (e.distance<3 and e.bait_turn~=0
+        local closing=e.bait_x and e.distance<3 and e.bait_turn~=0
+        if e.bait_x and (closing
             or not ground(px,pz,e.bait_x,e.bait_z,api.lights())
             or not api.clearance(mobs,px,pz,e.bait_x,e.bait_z)) then
             event("bait_route_invalidated",{reason="Observed route clearance changed"})
             e.bait_x,e.bait_z,e.bait_turn=nil,nil,nil
             api.stop()
+            -- A pursuing bird can close a full unit during the remaining
+            -- throttle. The stopped arc must not delay a fresh radial leg.
+            if closing then e.move_retry=nil end
         end
         if e.bait_x then
             if distance(px,pz,e.bait_x,e.bait_z)>0.4 then
