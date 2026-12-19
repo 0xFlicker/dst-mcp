@@ -881,6 +881,30 @@ test('cave nutrition weighs the actual sanity cost against healing, safer calori
   assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'eat', args: { item_id: banana.item_id } });
 });
 
+test('cave travel can heal at a safe stop without eating through pursuit or exhausting sanity', () => {
+  const state = caveScoutState(), goal = { type:'travel', waypoints:[{x:15,z:0}] };
+  const cap = addItem(state,'blue_cap',{can_eat:true, hunger_value:12.5, health_value:20, sanity_value:-15});
+  state.local_control = {passage:{defense_owns_movement:false}};
+  state.player.health.current = 61;
+  state.player.sanity = {current:60,percent:0.3};
+  const plan = () => planSurvival(state,goal).command;
+  assert.deepEqual(plan(),{verb:'eat',args:{item_id:cap.item_id}});
+  state.player.health.current = 110;
+  assert.equal(plan().verb,'move_to');
+  state.player.health.current = 50;
+  state.player.sanity = {current:54,percent:0.27};
+  assert.equal(plan().verb,'move_to');
+  state.player.sanity = {current:98,percent:0.49};
+  state.mobs = [{prefab:'bishop',target_id:'b',targeting_player:true,x:14,z:0,distance:14}];
+  assert.notEqual(plan()?.verb,'eat');
+  state.mobs=[];
+  state.local_control.passage.defense_owns_movement=true;
+  assert.notEqual(plan()?.verb,'eat');
+  state.local_control.passage.defense_owns_movement=false;
+  cap.health_value=0;
+  assert.notEqual(plan()?.verb,'eat');
+});
+
 test('charcoal gathering retrieves the base torch, lights only a surveyed isolated tree, then waits, chops and picks up', () => {
   const state = observation();
   addItem(state, 'lantern', { percent: 1 });
@@ -2801,6 +2825,25 @@ test('opening science gathers the second flint for a pickaxe instead of crafting
   assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'pickaxe' } });
 });
 
+test('an explicit first pickaxe search protects the last flint from incidental logging', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  Object.assign(state.inventory.counts, {twigs:8, cutgrass:11, flint:1});
+  state.recipes.pickaxe.can_build=false;
+  addItem(state,'torch',{percent:1});
+  addItem(state,'carrot',{count:5, hunger_value:12.5});
+  state.targets = [{target_id:'tree', prefab:'evergreen', action:'CHOP', required_tool:'axe',
+    products:['log'], distance:5.7, x:5.7,z:0, approach:{reachable:true}}];
+  state.exploration_points=[{x:0,z:15,passable:true}];
+  const goal={type:'craft',recipe:'pickaxe',count:1};
+  const memory={standing_orders:{log:16, flint:10}, pending_crafts:[goal,{type:'craft',recipe:'armorwood',count:1}]};
+  assert.equal(planSurvival(state,goal,memory).command.verb,'move_to');
+  assert.equal(planSurvival(state,{type:'craft',recipe:'axe'},memory).command.args.recipe,'axe');
+  state.inventory.counts.flint=2;
+  state.recipes.pickaxe.can_build=true;
+  assert.equal(planSurvival(state,goal,memory).command.args.recipe,'pickaxe');
+});
+
 test('nonurgent torch crafting equips an owned usable tool first without creating a tool dependency', () => {
   for (const phase of ['day', 'dusk']) {
     const state = observation();
@@ -3512,6 +3555,18 @@ test('an isolated hunt uses the prepared log suit before recovering the exact ba
   assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'attack', args: { target_id: 'bird' } });
   state.targets.shift();
   assert.deepEqual(planSurvival(state, goal, memory).command, { verb: 'harvest', args: { target_id: pack.item_id } });
+  delete memory.parked_backpack.combat_target;
+  state.targets[0].x = state.targets[0].distance = 30;
+  const meat = looseDrop('meat',4,'drops');
+  state.targets.push(meat);
+  state.inventory.main_free_slots = state.inventory.free_slots = 2;
+  assert.equal(planSurvival(state,goal,memory).command.args.target_id,meat.target_id);
+  state.inventory.main_free_slots = state.inventory.free_slots = 1;
+  assert.equal(planSurvival(state,goal,memory).command.args.target_id,pack.item_id);
+  addItem(state,'meat',{count:1,max_stack:20});
+  assert.equal(planSurvival(state,goal,memory).command.args.target_id,meat.target_id);
+  meat.x = meat.distance = 15;
+  assert.equal(planSurvival(state,goal,memory).command.args.target_id,pack.item_id);
 });
 
 test('an explicit meat hunt uses a ready animal instead of generic food-search movement while hungry', () => {
@@ -5712,6 +5767,9 @@ test('mole bait is reserved during work, recovered before leaving, and never cre
   assert.equal(planSurvival(state, goal, memory).status, 'waiting');
   memory.observed_at = 20_999;
   assert.equal(planSurvival(state, goal, memory).status, 'waiting');
+  const killed = recordSurvivalResult(memory, {verb:'attack',args:{target_id:'m'}, opportunistic_hunt:true,
+    status:'succeeded',result:{prefab:'mole',killed:true}},state);
+  assert.equal(planSurvival(state,goal,killed).command.args.target_id,ground.target_id);
   assert.equal(planSurvival(state, goal, { ...memory, observed_at: 21_000 }).command.args.target_id, ground.target_id);
   state.inventory.counts.twigs = 1;
   state.targets = [twig];

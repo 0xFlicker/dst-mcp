@@ -122,10 +122,10 @@ function daylightStow(observation, light) {
 const hungry = (observation, threshold) => Number.isFinite(observation.player?.hunger?.current)
   ? observation.player.hunger.current <= threshold
   : Number.isFinite(observation.player?.hunger?.percent) && observation.player.hunger.percent <= threshold / (observation.player.hunger.max || 150);
-function spareSanity(observation) {
+function spareSanity(observation, floor = 0.30) {
   const sanity = observation.player?.sanity;
   if (!(sanity?.percent > 0) || !Number.isFinite(sanity.current)) return 0;
-  return Math.max(0, sanity.current - 0.30 * sanity.current / sanity.percent);
+  return Math.max(0, sanity.current - floor * sanity.current / sanity.percent);
 }
 function canSpendSanity(observation, cost) {
   return !(cost < 0) || spareSanity(observation) >= -cost;
@@ -707,6 +707,8 @@ export function recordSurvivalResult(memory, action, observation) {
   }
   if (action.verb === 'attack' && action.opportunistic_hunt && !retryableFailure) {
     next.short_hunts = [...list(memory.short_hunts), String(action.args.target_id)].slice(-32);
+    if (action.status === 'succeeded' && action.result?.killed && memory.mole_bait?.mole === String(action.args.target_id))
+      next.mole_bait = { ...memory.mole_bait, killed: true };
     const prey = action.result?.prefab ?? list(observation.targets).find(t => String(t.target_id) === action.args.target_id)?.prefab;
     if (prey === 'butterfly') next.butterfly_hunts = (memory.butterfly_hunts ?? 0) + 1;
   }
@@ -2383,7 +2385,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const ground = list(observation.targets).find(t => String(t.target_id) === bait?.id && t.action === 'PICKUP' && reachableTarget(t));
     if (bait) {
       if (!ground || ground.distance > 8 || plan.safety || plan.combat_target || atNight || hungry(observation, 35)) return plan;
-      if (memory.observed_at - bait.at < moleBaitWaitMs) {
+      if (!bait.killed && memory.observed_at - bait.at < moleBaitWaitMs) {
         return staying ? plan : waiting('Wait near the bait for the moleworm to surface.');
       }
       if (canCarry(observation, ground.product))
@@ -2447,6 +2449,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
             (target.product === prefab || list(target.products).includes(prefab)) && count(observation, prefab) < reserveAmount(prefab)))) return false;
         const owned = availableWorkTool(tool);
         if (!owned && !firstWorkToolReady(tool)) return false;
+        // The future log suit must not spend the flint we are still
+        // collecting for the first pickaxe. Required work is planned earlier.
+        if (!owned && tool === 'axe' && goal.recipe === 'pickaxe' && !availableWorkTool('pickaxe')) return false;
         if (!atNight) return true;
         // Routine stocking can wait for daylight. Keep carried light on a
         // journey unless this tree addresses a deficit in the current plan.
@@ -2631,6 +2636,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (pursuer && !soloDefense) return combatEscape(pursuer);
   if (opponent) return engage(opponent, `Clear the observed ${opponent.prefab} targeting or immediately blocking the player, then resume the current goal.`);
 
+  // A serious injury can justify using some of the usual sanity reserve.
+  // Only eat between legs, with light, no pursuit and a known cost.
+  if (safeCaveSupplies && observation.player.health?.current <= 70 && observation.player.in_light
+    && !observation.player.moving && !observation.local_control?.passage?.defense_owns_movement
+    && !list(observation.mobs).some(m => !m.dead && (m.targeting_player || m.attacking && m.distance <= 10))) {
+    const budget = spareSanity(observation, 0.20);
+    const cap = items(observation).find(item => item.prefab === 'blue_cap' && item.item_id && item.can_eat
+      && item.health_value > 0 && item.perish_percent !== 0 && Number.isFinite(item.sanity_value) && -item.sanity_value <= budget);
+    if (cap) return command('eat', {item_id: String(cap.item_id)}, 'Heal at a clear cave stop while retaining a fifth of maximum sanity.', { safety: 'food' });
+  }
+
   const meal = passing && !hungry(observation, 15) ? null : mealToEat(observation);
   if (safeCaveSupplies && goal.type !== 'labyrinth') {
     const lichen = items(observation).find(item => item.prefab === 'cutlichen' && item.can_eat === true && item.item_id);
@@ -2705,9 +2721,11 @@ function planSurvivalStep(observation, goal, memory = {}) {
 
   const looseMeat = targets.find(target => target.product === 'meat' && target.action === 'PICKUP'
     && target.approach?.reachable === true && !failedTargets.has(String(target.target_id))
-    && canCarry(observation, 'meat', target.count ?? 1)
+    && (!parked || !parked.combat_target && !parked.product && !hungryForPackedFood
+      && validPoint(target) && distance(observation.player,target) <= opportunisticRadius && !routeThreat(target))
+    && canCarry(observation, 'meat', target.count ?? 1, Boolean(parked))
     && belowStandingLimit(memory.standing_orders, 'meat', count(observation, 'meat'), target.count ?? 1));
-  if (looseMeat && !parked && !immediateThreat(observation)) {
+  if (looseMeat && !immediateThreat(observation)) {
     return command('harvest', { target_id: String(looseMeat.target_id) }, 'Collect reachable big meat before leaving for the next objective.');
   }
 

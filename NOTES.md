@@ -569,6 +569,40 @@ separate directories. Each archive verified. No Guardian in either.
   14:21:34.182. 725 living samples. 37.130 clear idle seconds in
   192.996 observed. Restored the original map with a hash check.
 
+### Retry 9 · one order from the Labyrinth entrance
+
+* Clean `b99389bf3a02e0ed8d791a6fc7a74fdda416d42b`, adapter
+  0.19.19, Windows Steam build 768736, Lag Compensation off. UTC
+  2026-12-19 14:30:16–14:32:09. Recording 07-30-16. Native cave
+  checkpoint from retry 5, snapshot 18. Digests agree on both worlds
+  and Wilson. Health, hunger, sanity and inventory matched on load.
+  The game clock advanced about 40 simulated seconds across the restore.
+  Isolated bridge map history, then restored and hash checked it after
+  shutdown. Map visibility and earlier development on this world remain.
+* Wait for the local survey. Use a walked narrow neck and the mud behind
+  it to favor depth at early forks. Leave a margin at web corners,
+  recognize the measured inside lip and try another checked branch when
+  the best one has no clear route. 314 targeted tests passed.
+* A single Labyrinth task at 14:30:47.197 crossed the first fork inward,
+  backed out of a dead end and used the other edge of the web that
+  triggered spiders on retry 8. The final connector followed observed
+  brick along the mud. No steering during the search. One failed walk
+  into chess junk at the entrance recovered automatically. All 14 edge
+  walks succeeded. 296 living samples, 78.83 observed seconds, zero
+  clear idle seconds and no gaps. First connected sighting 14:32:03.456
+  at 01:46.829 in the video, 76.259 seconds from the order. Verified
+  the picture, sound and synchronized playback at 01:47.830.
+* Day 9 + 0.60795. 72 HP, 142 hunger, 103 sanity, 169.8 packed hunger,
+  two full helmets, 48.46 damage bat, 14 bulbs, 77% lantern stowed while
+  lit and 74% torch. Missing healing, spare meat, skins, gold tools and
+  living logs. No observed Wilson attacks or damage. Guardian targeting
+  on first sight at 14.94, closing to 6.06 units. The task ended blocked
+  on purpose. The stop succeeded at 14:32:03.989. Last HUD still said
+  moving. Both shards saved snapshot 20, exited 0 and were archived.
+  Treat the save as an immediate encounter. Independent BehaviorChecker
+  passed only the restored entrance, one order, living sighting, no
+  observed attack by Wilson or damage and paired save.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
