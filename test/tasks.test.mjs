@@ -831,6 +831,76 @@ test('dawn interrupts torch-held work to stow the actual torch before resuming',
   assert.equal(b.tasks.status(task.id).status, 'running');
 });
 
+function missingHarvest(action = 'PICKUP') {
+  const { b, exchange, advance } = harness();
+  const item = { target_id: '41', prefab: action === 'PICKUP' ? 'cutgrass' : 'grass', product: 'cutgrass',
+    action, distance: 5.55, x: 5.55, z: 0 };
+  const frame = observed({ targets: [item] });
+  Object.assign(frame.player, { moving: false, in_light: true });
+  exchange(frame);
+  const task = start(b);
+  const work = exchange(frame).command;
+  assert.equal(work.verb, 'harvest');
+  frame.local_control = { owner_id: task.id };
+  frame.active_command = { id: work.id, verb: 'harvest' };
+  frame.targets = [];
+  const tick = (changes = {}, results = []) => {
+    advance(250);
+    return exchange({ ...frame, ...changes }, results);
+  };
+  return { b, frame, task, work, tick, item, advance };
+}
+
+test('a vanished loose pickup fails after continuous idle frames, retaining ownership and replanning after the scoped stop', () => {
+  const { b, frame, task, work, tick, item } = missingHarvest();
+  frame.targets.push({ ...item, target_id: '42' });
+  for (let i = 0; i < 6; i++) assert.equal(tick().command.id, work.id);
+  const { command: stop, control } = tick();
+  assert.equal(control.owner_id, task.id);
+  assert.equal(stop.verb, 'stop');
+  assert.deepEqual(stop.args, { action_id: work.id });
+  assert.equal(b.action(work.id).status, 'failed');
+  assert.match(b.action(work.id).error, /without an inventory gain/);
+  assert.equal(tick().command.id, stop.id);
+  const next = tick({ active_command: null }, [
+    { id: work.id, status: 'cancelled' }, { id: stop.id, status: 'succeeded' },
+  ]).command;
+  assert.equal(next.verb, 'harvest');
+  assert.equal(next.args.target_id, '42');
+  assert.deepEqual(b.tasks.active.memory.failed_targets, ['41']);
+});
+
+test('pickup loss needs a complete nearby scan, no gain, matching ownership and an uninterrupted idle interval', () => {
+  const { frame, work, item, advance, tick } = missingHarvest();
+  const waiting = changes => assert.equal(tick(changes).command.id, work.id);
+  for (const interruption of [
+    { targets: [item] }, { targets: Array(100).fill({ ...item, target_id: '42' }) },
+    { active_command: null }, { local_control: { ...frame.local_control, encounter: { active: true } } },
+    { player: { ...frame.player, moving: true } }, { player: { ...frame.player, busy: true } },
+    { player: { ...frame.player, in_light: false } }, { player: { ...frame.player, x: -8 } },
+    { inventory: { ...frame.inventory, counts: { torch: 1, cutgrass: 1 } } },
+  ]) {
+    for (let i = 0; i < 6; i++) waiting();
+    waiting(interruption);
+  }
+  for (let i = 0; i < 6; i++) waiting();
+  advance(6000);
+  for (let i = 0; i < 6; i++) waiting();
+  assert.equal(tick().command.verb, 'stop');
+});
+
+test('native harvest results take precedence and stationary plant picking retains its native deadline', () => {
+  const plant = missingHarvest('PICK');
+  for (let i = 0; i < 12; i++) assert.equal(plant.tick().command.id, plant.work.id);
+  const { b, task, work, frame, tick } = missingHarvest();
+  for (let i = 0; i < 6; i++) tick();
+  frame.inventory.counts.cutgrass = 1;
+  const done = tick({}, [{ id: work.id, status: 'succeeded', result: { product: 'cutgrass', gained: 1 } }]);
+  assert.equal(done.command, null);
+  assert.equal(b.action(work.id).status, 'succeeded');
+  assert.equal(b.tasks.status(task.id).status, 'succeeded');
+});
+
 test('a combat-invalidated suspended resource replans without resource or navigation blacklisting', () => {
   const { b, exchange } = harness();
   const task = start(b);

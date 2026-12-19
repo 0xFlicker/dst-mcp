@@ -31,7 +31,11 @@ test('verified arrival stops the observed session, saves both owned shards, and 
     signal: new AbortController().signal,
     async call(name, args) {
       calls.push(name);
-      if (name === 'dst_observe') return sighting;
+      if (name === 'dst_observe') return { ...sighting, observation: { ...sighting.observation, inventory: {
+        counts: { hambat: 1, carrot: 3 }, beard: { counts: { meat: 2 } },
+        items: [{ item_id: 'secret', prefab: 'hambat', weapon_damage: 51, perish_percent: 0.8, location: 'inventory' },
+          { item_id: 'other', prefab: 'carrot', count: 3, can_eat: true, hunger_value: 12.5 }],
+      } } };
       if (name === 'dst_stop') {
         assert.deepEqual(args, { expected_session: 'client' });
         return { id: 'stop' };
@@ -41,6 +45,12 @@ test('verified arrival stops the observed session, saves both owned shards, and 
     async onArrival(receipt) { calls.push('evidence'); assert.equal(receipt.result, saved); },
   });
   assert.equal(arrival.guardian, guardian);
+  assert.equal(arrival.stock.hp, 43);
+  assert.equal(arrival.stock.packed_hunger, 37.5);
+  assert.equal(arrival.stock.supplies.meat, 2);
+  assert.equal(arrival.stock.supplies.lightbulb, 0);
+  assert.equal(arrival.stock.kit[0].damage, 51);
+  assert.doesNotMatch(JSON.stringify(arrival.stock), /secret/);
   assert.deepEqual(calls, ['status', 'dst_observe', 'dst_stop', 'dst_action_status', 'shutdown', 'evidence']);
 });
 

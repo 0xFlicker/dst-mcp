@@ -18,6 +18,8 @@ const terrain = value => ({
 });
 const resourceActions = new Set(['PICK', 'PICKUP', 'CHOP', 'MINE', 'DIG', 'HAMMER', 'ATTACK', 'OBSERVE']);
 export const meatPrey = new Set(['tallbird', 'beefalo', 'catcoon']);
+const resourcePriority = site => site.prefab === 'pigguard' ? 2
+  : site.products.some(product => product === 'goldnugget' || product === 'meat' || product === 'pigskin') ? 1 : 0;
 const guardSiteRadius = 30;
 // Native frogs acquire a target within four units. Leave one unit of room
 // and resample the frog's position while Wilson is walking.
@@ -304,8 +306,13 @@ export function observeNavigation(memory, observation) {
       ...(usableLookout ? { approach_reachable: true } : typeof target.approach?.reachable === 'boolean'
         ? { approach_reachable: target.approach.reachable } : {}) });
   }
-  next.resources = [...next.resources.filter(value => value.prefab !== 'pigguard'),
-    ...next.resources.filter(value => value.prefab === 'pigguard')].slice(-512);
+  // A forest can fill the cache with trees in a single outing. Evict common
+  // sightings first without changing normal search order or pinning dead IDs.
+  if (next.resources.length > 512) {
+    const expired = new Set([...next.resources].sort((a,b) => resourcePriority(a) - resourcePriority(b))
+      .slice(0, next.resources.length - 512));
+    next.resources = next.resources.filter(site => !expired.has(site));
+  }
   const structures = list(observation.structures).filter(valid);
   const structureIds = new Set(structures.map(target => String(target.target_id)));
   const inspectRadius = target => landmarkWork[target.prefab] && observation.world?.phase === 'night'

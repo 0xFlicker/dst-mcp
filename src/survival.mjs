@@ -32,7 +32,11 @@ export function passesOrdinarySpiders(goal, memory = {}) {
 
 function withoutOrdinarySpiders(observation) {
   const threats = list(observation?.threats);
-  return threats.some(t => t.prefab === 'spider') ? { ...observation, threats: threats.filter(t => t.prefab !== 'spider') } : observation;
+  // Ignore the passive den's hostile tag for native passage, just as the
+  // planner does. Active dens still have their separate dusk/night corridor.
+  const passing = t => t.prefab === 'spider' || t.prefab === 'spiderden' && t.disposition === 'ignore'
+    && observation.local_control?.passage && observation.world?.shard === 'surface' && !t.targeting_player && !t.attacking;
+  return threats.some(passing) ? { ...observation, threats: threats.filter(t => !passing(t)) } : observation;
 }
 const ruinsMobs = new Set(['crawlinghorror', 'terrorbeak', 'crawlingnightmare', 'nightmarebeak',
   'knight', 'knight_nightmare', 'bishop', 'bishop_nightmare', 'rook', 'rook_nightmare']);
@@ -50,12 +54,15 @@ function canStrikeMole(observation, prey) {
   const hand = observation.inventory?.equipped?.hands;
   return prey?.prefab === 'mole' && (!hand || hand.prefab === 'lantern');
 }
-function shortPrey(observation, memory = {}) {
-  return list(observation.targets).filter(t => Object.hasOwn(preyDrop,t.prefab) && t.attackable === true
-    && t.distance <= opportunisticRadius && t.approach?.reachable !== false && canCarry(observation,preyDrop[t.prefab])
-    && (t.prefab !== 'butterfly' || (memory.butterfly_hunts ?? 0) < 2)
+function availablePrey(observation, memory, t) {
+  return Object.hasOwn(preyDrop, t.prefab) && t.attackable === true && reachableTarget(t)
+    && canCarry(observation, preyDrop[t.prefab])
     && !list(memory.short_hunts).includes(String(t.target_id))
-    && (memory.mob_policy?.targets?.[t.target_id] ?? memory.mob_policy?.prefabs?.[t.prefab] ?? t.disposition ?? 'hostile') === 'hostile')
+    && (memory.mob_policy?.targets?.[t.target_id] ?? memory.mob_policy?.prefabs?.[t.prefab] ?? t.disposition ?? 'hostile') === 'hostile';
+}
+function shortPrey(observation, memory = {}) {
+  return list(observation.targets).filter(t => t.distance <= opportunisticRadius && availablePrey(observation, memory, t)
+    && (t.prefab !== 'butterfly' || (memory.butterfly_hunts ?? 0) < 2))
     .sort((a,b) => a.distance-b.distance || String(a.target_id).localeCompare(String(b.target_id)))[0];
 }
 const passingPickupRadius = 2.5;
@@ -110,10 +117,13 @@ function daylightStow(observation, light) {
 const hungry = (observation, threshold) => Number.isFinite(observation.player?.hunger?.current)
   ? observation.player.hunger.current <= threshold
   : Number.isFinite(observation.player?.hunger?.percent) && observation.player.hunger.percent <= threshold / (observation.player.hunger.max || 150);
-function canSpendSanity(observation, cost) {
-  if (!(cost < 0)) return true;
+function spareSanity(observation) {
   const sanity = observation.player?.sanity;
-  return sanity?.percent > 0 && sanity.current + cost >= 0.30 * sanity.current / sanity.percent;
+  if (!(sanity?.percent > 0) || !Number.isFinite(sanity.current)) return 0;
+  return Math.max(0, sanity.current - 0.30 * sanity.current / sanity.percent);
+}
+function canSpendSanity(observation, cost) {
+  return !(cost < 0) || spareSanity(observation) >= -cost;
 }
 function usableFood(observation, item) {
   if (item.can_eat !== true || !(item.hunger_value > 0)
@@ -174,8 +184,24 @@ function mealToEat(observation) {
     || expiresFirst(a, b)
     || (b.hunger_value ?? 0) - (a.hunger_value ?? 0))[0];
 }
-export const carriedFoodHunger = observation => hungerRations(observation).reduce((total, item) =>
-  total + (item.hunger_value ?? 0) * Math.max(1, Number(item.count) || 1), 0);
+// Price whole servings against one shared sanity budget. A stack can contain
+// several meals even when only the first would leave Wilson above the floor.
+// Keep emergency meals available, and never bank a future sanity gain.
+export function carriedFoodHunger(observation) {
+  let budget = hungry(observation, 15) ? Infinity : spareSanity(observation);
+  let total = 0;
+  const cost = item => Math.max(0, -(item.sanity_value ?? 0));
+  const rations = hungerRations(observation).filter(item => item.hunger_value > 0);
+  rations.sort((a, b) => cost(a) / a.hunger_value - cost(b) / b.hunger_value || expiresFirst(a, b));
+  for (const item of rations) {
+    const servingCost = cost(item);
+    const available = servingCost ? Math.floor(budget / servingCost) : Infinity;
+    const servings = Math.min(item.count ?? 1, available);
+    total += item.hunger_value * servings;
+    budget -= servingCost * servings;
+  }
+  return total;
+}
 
 function meatTransmutation(observation, recipes) {
   const player = observation.player;
@@ -302,6 +328,7 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
   const lowFood = passing && carriedFoodHunger(observation) < (orders.provision_hunger ?? foodReserveHunger);
   const portable = heldLight(observation);
   const needMeat = count(observation, 'meat') < 2;
+  const dens = activeSurfaceSpiderDens(observation, navigation);
   const priority = target => {
     if (passing && wanted.has(target.product)) return -2;
     if (lowFood && forageFood(observation, target.product)) return -1;
@@ -351,6 +378,7 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
     if (!cost && !tree && !pigHead && target.action !== 'PICKUP' && gap > 4
       && (!validPoint(destination) || gap + distance(target, destination) - distance(player, destination) > 2)) continue;
     if ((!needsLight(observation) || portable || workspaceLit(observation, target))
+      && !spiderDenOnApproach(dens, player, target)
       && !threatOnApproach(observation, target) && !guardSiteOnApproach(navigation, player, target)
       && !mobileHazardOnApproach(navigation, player, target)) candidates.push({ ...target, product, cost, order });
   }
@@ -647,6 +675,9 @@ export function recordSurvivalResult(memory, action, observation) {
   if (salvage && (observation.recipes?.researchlab?.buffered
     || (action.status === 'succeeded' && action.verb === 'craft' && action.result?.built === true && action.result.product === 'researchlab'))) {
     next.station_salvage = null;
+  }
+  if (action.verb === 'move_to' && action.butterfly_approach && !retryableFailure) {
+    next.butterfly_approaches = [...list(memory.butterfly_approaches), action.butterfly_approach].slice(-32);
   }
   if (action.verb === 'attack' && action.opportunistic_hunt && !retryableFailure) {
     next.short_hunts = [...list(memory.short_hunts), String(action.args.target_id)].slice(-32);
@@ -1071,6 +1102,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const light = shelteredDefense && workspaceLit(observation, target) ? null : prepareWorkspace(target, targetId);
     if (light) return { ...light, combat_target: targetId, preparing_workspace: { x: target.x, z: target.z } };
     const extra = { combat_target: targetId, ...(atNight ? { workspace: { x: target.x, z: target.z } } : {}) };
+    // Prepare for long hunts before the armor swap can strand supplies in
+    // the backpack. Keep the fallback weapon for an attack already underway.
+    if (!opponent && !target.targeting_player && !target.attacking && ['tallbird', 'beefalo'].includes(target.prefab)
+      && ['hammer', 'pickaxe', 'goldenpickaxe'].includes(weapon.prefab) && firstWorkToolReady('axe')
+      && ingredients('axe').every(i => count(observation, i.prefab) >= i.amount + reserveAmount(i.prefab))) {
+      return command('craft', { recipe: 'axe' }, `Make an axe before hunting the ${target.prefab}.`, extra);
+    }
     if (!['butterfly','mole'].includes(target.prefab)) {
       const helmet = availableItem('footballhat');
       if (helmet && !isEquipped('footballhat')) return command('equip', { item_id: String(helmet.item_id) }, 'Equip the football helmet before combat.', extra);
@@ -1717,8 +1755,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
         }
       }
     }
+    // Never split fresh meat to fund another meat recipe. Only the deliberate
+    // spoilage refresh above or an explicit craft can convert meat to morsels.
     const recipe = Object.entries(recipes).find(([name, value]) => !value.structure && value.supported !== false
-      && (value.product ?? name) === prefab)?.[0];
+      && (value.product ?? name) === prefab && name !== 'transmute_smallmeat'
+      && (name !== 'transmute_meat' || value.can_build
+        && ingredients(name).every(i => count(observation, i.prefab) >= i.amount)))?.[0];
     const useRecipe = recipe && !chain.includes(`recipe:${recipe}`) && (recipe !== 'transmute_rocks' || recipes[recipe].can_build
       && (availableWorkTool('pickaxe') || count(observation, 'flint') >= (ingredients(recipe)[0]?.amount ?? Infinity)
         + (ingredients('pickaxe').find(i => i.prefab === 'flint')?.amount ?? 0)));
@@ -2177,7 +2219,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     // These totals only influence incidental pickups/work on a trip already
     // being made. A future prototype never starts a remote resource search.
     const pending = [];
+    const seekingSkins = memory.sources?.pighouse && list(memory.pending_gathers)
+      .some(g => g.product === 'pigskin' && count(observation, 'pigskin') < g.count);
     for (const [name, total] of craftTotals) {
+      // Houses drop boards and cut stone. Defer stocking the future engine
+      // until the skin trip settles. Active requirements and explicit gathers
+      // still apply, and no salvage is credited before a verified pickup.
+      if (name === 'researchlab2' && seekingSkins) continue;
       const r = recipes[name];
       if (!r || r.supported === false || r.buffered || (r.structure && structures.some(s => s.prefab === (r.product ?? name)))) continue;
       const outstanding = total - count(observation, r.product ?? name);
@@ -2825,13 +2873,23 @@ function planSurvivalStep(observation, goal, memory = {}) {
         && ['butterflywings', 'butter'].includes(target.product));
       if (healingDrop) return command('harvest', { target_id: String(healingDrop.target_id) }, 'Collect observed butterfly food for health recovery.');
       if (observation.world?.phase !== 'day') return waiting('Maintain food and light overnight; resume butterfly hunting in daylight.');
-      const butterfly = targets.find(target => target.prefab === 'butterfly' && target.attackable === true
-        && target.target_id && validPoint(target));
-      if (butterfly) {
-        const weapon = availableWorkTool('axe') ?? availableItem('spear') ?? availableWorkTool('pickaxe');
-        if (!weapon) return build('axe');
-        if (!isEquipped(weapon.prefab)) return command('equip', { item_id: String(weapon.item_id) }, `Equip ${weapon.prefab} for an ordinary butterfly hunt.`);
-        return command('attack', { target_id: String(butterfly.target_id) }, 'Hunt the observed butterfly for natural healing drops.');
+      // The native butterfly attack rejects targets beyond eight units.
+      // Approach a sampled landing once, then reacquire from a fresh frame.
+      for (const target of targets) {
+        if (target.prefab !== 'butterfly' || !target.target_id || !validPoint(target)
+          || !availablePrey(observation, memory, target)) continue;
+        const id = String(target.target_id);
+        if (distance(observation.player, target) <= opportunisticRadius) {
+          const weapon = availableWorkTool('axe') ?? availableItem('spear') ?? availableWorkTool('pickaxe') ?? availableItem('hambat');
+          if (!weapon) return build('axe');
+          if (!isEquipped(weapon.prefab)) return command('equip', { item_id: String(weapon.item_id) }, `Equip ${weapon.prefab} for an ordinary butterfly hunt.`);
+          return command('attack', { target_id: id }, 'Hunt the observed butterfly for natural healing drops.', { opportunistic_hunt: true });
+        }
+        if (list(memory.butterfly_approaches).includes(id)) continue;
+        const landing = list(observation.map_samples).filter(p => p.passable && !p.web && distance(p, target) <= 4
+          && canRouteTo(p) && !routeThreat(p)).sort((a, b) => distance(a, target) - distance(b, target))[0];
+        if (landing) return command('move_to', { x: landing.x, z: landing.z, native_route: true },
+          'Approach the butterfly on visible ground before checking its range again.', { butterfly_approach: id });
       }
       const route = returnToResource(target => target.products.some(product => ['butterflywings', 'butter'].includes(product)),
         'butterfly food', [{ prefab: 'butterflywings', amount: 1 }]);

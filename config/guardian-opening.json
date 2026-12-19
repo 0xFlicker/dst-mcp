@@ -1,0 +1,46 @@
+{
+  "mob_policy": {
+    "prefabs": {
+      "pigman": "ignore",
+      "dragonfly": "safe",
+      "minotaur": "safe"
+    }
+  },
+  "standing_orders": {
+    "twigs": "unlimited",
+    "cutgrass": "unlimited",
+    "flint": 10,
+    "log": 16,
+    "rocks": 14,
+    "meat": "unlimited",
+    "pigskin": "unlimited",
+    "goldnugget": "unlimited",
+    "nightmarefuel": "unlimited",
+    "panflute": 1,
+    "carrot": 20,
+    "pumpkin": "unlimited",
+    "livinglog": 3
+  },
+  "sources": {
+    "pighead": true,
+    "pighouse": true,
+    "green_mushroom": "pick",
+    "blue_mushroom": "dig"
+  },
+  "shopping_list": [
+    {"type":"craft","recipe":"pickaxe","count":1},
+    {"type":"craft","recipe":"axe","count":1},
+    {"type":"craft","recipe":"torch","count":1},
+    {"type":"craft","recipe":"hammer","count":1},
+    {"type":"science_and_backpack"},
+    {"type":"craft","recipe":"shovel","count":1},
+    {"type":"craft","recipe":"armorwood","count":1},
+    {"type":"gather","product":"pigskin","count":4},
+    {"type":"gather","product":"goldnugget","count":4},
+    {"type":"hunt","product":"meat","count":4},
+    {"type":"craft","recipe":"researchlab2","count":1},
+    {"type":"craft","recipe":"footballhat","count":1},
+    {"type":"craft","recipe":"hambat","count":1},
+    {"type":"provision","hunger":150}
+  ]
+}

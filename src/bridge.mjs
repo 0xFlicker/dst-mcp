@@ -305,12 +305,41 @@ export class GameBridge {
       session: this.session,
       ...(departure ? { departure, expectedArrival, serverName: this.observation.world.server_name } : {}),
     };
+    if (taskId && verb === 'harvest') {
+      const target = this.observation.targets?.find(t => t.action === 'PICKUP' && String(t.target_id) === args.target_id);
+      const counts = this.observation.inventory?.counts;
+      if (target?.product && counts) job.pickup = { x: target.x, z: target.z, product: target.product, before: counts[target.product] ?? 0 };
+    }
     this.actions.set(job.id, job);
     this.active = job;
     while (this.actions.size > 200) this.actions.delete(this.actions.keys().next().value);
     this.trace({ event: 'command', id: job.id, verb, owner_id: job.owner_id,
       args: { ...args, ...(args.password ? { password: '[redacted]' } : {}) } });
     return this.publicAction(job);
+  }
+
+  reconcilePickup(previousSeen) {
+    const job = this.active;
+    const pickup = job?.pickup;
+    if (!pickup) return;
+    // Loose food can disappear on approach. Require continuous idle observations
+    // near the original spot, with room left in the client's 100-target scan.
+    const { player, inventory, targets, active_command, local_control } = this.observation;
+    if (active_command?.id !== job.id || local_control?.owner_id !== job.owner_id || local_control.suspended_command_id
+      || this.foreignOwner() || this.localSuspended() || this.disengage || this.pendingStop
+      || !player?.controls_enabled || !player.in_light || player.busy !== false || player.moving !== false
+      || player.working || player.attacking || player.active_item_id || inventory?.active_item
+      || !(Math.hypot(player.x - pickup.x, player.z - pickup.z) <= 6)
+      || !inventory?.counts || (inventory.counts[pickup.product] ?? 0) !== pickup.before
+      || !Array.isArray(targets) || targets.length >= 100 || targets.some(t => String(t.target_id) === job.args.target_id)) {
+      pickup.missingSince = null;
+      return;
+    }
+    if (this.lastSeen - previousSeen >= 1000) pickup.missingSince = null;
+    pickup.missingSince ??= this.lastSeen;
+    if (this.lastSeen - pickup.missingSince < 1500) return;
+    this.finish(job, 'failed', undefined, 'Loose pickup disappeared without an inventory gain.');
+    this.queueStop(job.owner_id, job.id);
   }
 
   reconcileLocal(previousSeen, previousControl, results) {
@@ -496,6 +525,7 @@ export class GameBridge {
       this.joinedEndpoint = { host: args.host === 'localhost' ? '127.0.0.1' : args.host, port: args.port };
       this.finish(this.active, 'succeeded', { lifecycle: this.lifecycle });
     }
+    this.reconcilePickup(previousSeen);
     this.expire();
     if (this.pendingStop?.session === this.session && !this.active) {
       const { owner_id, actionId } = this.pendingStop;

@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { expeditionStock } from './expedition-stock.mjs';
 
 export function verifiedGuardian(state, worldId) {
   const observation = state.observation;
@@ -43,7 +44,7 @@ export async function watchGuardianArrival(server, { call, signal, onArrival, on
         .catch(error => ({ error: error.message }));
       const result = await server.request({ op: 'shutdown', id: `guardian-${stop.id}` });
       const { player, world, inventory } = state.observation;
-      const arrival = { session: state.session, observation_seq: state.observation_seq,
+      const arrival = { session: state.session, observation_seq: state.observation_seq, stock: expeditionStock(state.observation),
         player, world, guardian, equipment: inventory?.equipped, stop: acknowledgment.action ?? acknowledgment, result };
       await onArrival(arrival);
       if (!result.saved || !result.shards?.Master?.snapshot || !result.shards?.Caves?.snapshot) {

@@ -373,3 +373,41 @@ Start-Process -FilePath (Join-Path $bin 'obs64.exe') -WorkingDirectory $bin -Arg
 ```
 
 The MCP bridge reads the portable installation's private WebSocket configuration from the ignored `.local` directory and connects over loopback. Both the profile and scene collection must be named `DST`.
+
+## Guardian rush and local replay
+
+Use [the expedition guide](docs/ANCIENT-GUARDIAN-EXPEDITION.md) for the owned
+paired world, recording and pre-fight save. [The opening](config/guardian-opening.json)
+is a complete `dst_play_start` argument. It arms surface progression through
+the helmet, ham bat and 150 packed hunger. It does not enter the caves.
+Check healing, light, replacement supplies and the route before descending.
+With the game installed, record the binary, Lua, MCP and bridge fingerprints
+before each trial. Compare the bridge hash with `dst_observe.runtime_build.sha256`.
+
+```sh
+node scripts/research-build.mjs
+node scripts/behavior-runner.mjs --from 2026-12-02T14:33:26Z --to 2026-12-02T14:40:24Z --tier historical --report .local/attempt.json --replay .local/frames.json
+node scripts/decision-replay.mjs --from 2026-12-02T06:41:00Z --to 2026-12-02T06:43:00Z --passes 10
+```
+
+Replace the UTC bounds with one attempt, starting before joining. The end
+is exclusive. The report and replay require unused filenames. The runner
+reads the ignored bridge trace by byte range and reports action outcomes,
+resource changes, milestone observations and per-day results. Action success
+excludes stops and counts cancellations against the total. Resolved success
+excludes cancellations too. Inventory changes include equipment transfers.
+Inspect the receipts before inferring consumption. Check the separate launcher
+receipt for a paired save and verify the kit on the sighting frame.
+
+Open [replay.html](scripts/replay.html) locally in a browser. Drop in the OBS
+video, exported frames and either `expedition-observations.jsonl` or a periodic
+`incident.json` from that recording. An incident estimates the origin within
+its capture window. Without a clock file, enter the recording's UTC start.
+Choose **Risks** for damage, low resources and defense. Use the arrow keys
+to step through observations. Shift and an arrow skip five seconds. Speed
+ranges from 0.25× to 10×. Files stay on the machine.
+
+Decision replay tries alternative goals at the first client frame of each
+clear pause longer than five seconds. It times independent planner calls.
+Repeated passes add no new evidence, and proposals do not advance DST.
+See [the research contract](GAME_ONTOLOGY.md) and [trial notes](NOTES.md).

@@ -1,16 +1,20 @@
 import { crossesCollider, stationRoute } from './station-route.mjs';
-import { worldNavigationKey } from './navigation.mjs';
+import { searchSector, worldNavigationKey } from './navigation.mjs';
 
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
 const list = value => Array.isArray(value) ? value : [];
 const bulbYields = { flower_cave_triple: 3, flower_cave_double: 2 };
 export const bulbYield = target => bulbYields[target.prefab] ?? target.count ?? 1;
+const lightFlower = site => ['flower_cave', 'flower_cave_double', 'flower_cave_triple'].includes(site.prefab);
+const isMud = p => p.terrain_type === 'MUD' || p.terrain_class === 'mud';
+const isBrick = p => /^BRICK(?:_GLOW)?$/.test(p?.terrain_type);
+const isTiled = p => /^(TILES|TRIM)(?:_GLOW)?$/.test(p.terrain_type);
 
 export const caveScouts = {
   lichen: { sighting: 'Wilson sees a rooted cave lichen plant.', search: 'Look for cave lichen along witnessed mud and the boundary between light flowers and stalagmites.' },
   monkeybarrel: { sighting: 'Wilson sees a Splumonkey Pod.', search: 'Look beyond the lichen for a Splumonkey village.' },
-  dropperweb: { sighting: 'Wilson sees a Dangling Depth Dweller web.', search: 'Look beyond the village for the cobblestone road through the mud and the webbed bridges.' },
+  dropperweb: { sighting: 'Wilson sees a Dangling Depth Dweller web.', search: 'Look for brick through mud near light flowers and scout the bridges for hanging webs.' },
 };
 
 export function caveScoutSighting(observation, goal) {
@@ -21,19 +25,54 @@ export function caveScoutSighting(observation, goal) {
     target: { prefab: site.prefab, target_id: String(site.target_id), x: site.x, z: site.z } } : null;
 }
 
+// The Labyrinth entrance is paved with BRICK, which has no road flag.
+// A nearby patch of mud and bulbs helps distinguish it from the other Ruins
+// rooms. A glimpse across a gap is a bearing only, never a route or a sighting.
+function bridgeInterest(observation, navigation, landmarks) {
+  const solid = p => point(p) && p.passable !== false && !p.overhang;
+  const survey = [observation.terrain, ...list(observation.map_samples)].filter(solid);
+  const nearRuins = survey.some(isTiled);
+  const onBrick = isBrick(observation.terrain);
+  const mudSamples = [...survey, ...list(navigation?.coverage).filter(solid)].filter(isMud);
+  const flowers = landmarks.filter(lightFlower);
+  const near = (sites, p, range) => sites.some(s => (s.x - p.x) ** 2 + (s.z - p.z) ** 2 <= range ** 2);
+  return candidate => {
+    // Once on brick, don't let the entrance bonus pull Wilson back to the
+    // last mud bank. Favor fresh survey leads over a distant remembered fork.
+    const approaching = !onBrick && distance(observation.player, candidate) <= 48.001;
+    if (isTiled(candidate)) return 42;
+    if (isBrick(candidate)) {
+      if (!approaching || !near(mudSamples, candidate, 20)) return 42;
+      return 60 + (near(flowers, candidate, 24) ? 12 : 0);
+    }
+    if (isMud(candidate)) return 30 + (approaching && nearRuins ? 16 : 0)
+      + (approaching && near(flowers, candidate, 24) ? 6 : 0);
+    return 0;
+  };
+}
+
 export function caveSearchInterest(observation, navigation, prefab) {
-  if (prefab === 'lichen') return lichenSearchInterest(observation, navigation);
   const landmarks = [...list(observation.structures), ...list(navigation?.structures)].filter(point);
   const lichen = landmarks.filter(s => s.prefab === 'lichen');
-  const pods = landmarks.filter(s => s.prefab === 'monkeybarrel');
-  const nearest = (sites, p) => sites.reduce((min, site) => Math.min(min, distance(site, p)), Infinity);
+  const podInterest = p => (isMud(p) ? 32 : 0) + Math.max(0,
+    24 - lichen.reduce((min, site) => Math.min(min, distance(site, p)), Infinity) / 3);
+  const score = prefab === 'lichen' ? lichenSearchInterest(observation, navigation)
+    : prefab === 'monkeybarrel' ? podInterest : bridgeInterest(observation, navigation, landmarks);
+  const searches = list(navigation?.searched).filter(s => s.need === prefab && point(s));
+  const scores = new Map();
   return candidate => {
-    const mud = candidate.terrain_type === 'MUD' || candidate.terrain_class === 'mud';
-    if (prefab === 'monkeybarrel') return (mud ? 32 : 0) + Math.max(0, 24 - nearest(lichen, candidate) / 3);
-    const ruinsFloor = /^(BRICK|TILES|TRIM)(?:_GLOW)?$/.test(candidate.terrain_type);
-    const road = candidate.road || candidate.terrain_type === 'ROAD';
-    return (road ? 65 : 0) + (mud ? 30 : 0) + (ruinsFloor ? 42 : 0)
-      + Math.max(0, 18 - nearest(pods, candidate) / 5);
+    if (scores.has(candidate)) return scores.get(candidate);
+    // The explorer prices completed searches in the same 16-unit sector.
+    // A fork can straddle a sector boundary. Fade the strongest adjacent
+    // penalty with distance so the other exits remain worth inspecting.
+    const sector = searchSector(candidate);
+    let penalty = 0;
+    for (const s of searches) {
+      if (s.sector !== sector) penalty = Math.max(penalty, 18 * s.visits * (1 - distance(candidate, s) / 16));
+    }
+    const value = score(candidate) - penalty;
+    scores.set(candidate, value);
+    return value;
   };
 }
 
@@ -50,7 +89,7 @@ export function lichenSearchInterest(observation, navigation) {
     }
     return group;
   }
-  const flowers = localGroup(s => ['flower_cave', 'flower_cave_double', 'flower_cave_triple'].includes(s.prefab));
+  const flowers = localGroup(lightFlower);
   const rocks = localGroup(s => /^stalagmite(?:_tall)?(?:_full|_med|_low)?$/.test(s.prefab));
   const chain = localGroup(s => s.prefab === 'daywalker_pillar')[0];
   const center = group => ({ x: group.reduce((sum, p) => sum + p.x, 0) / group.length,
@@ -68,9 +107,8 @@ export function lichenSearchInterest(observation, navigation) {
     }
   }
   return candidate => {
-    const mud = candidate.terrain_type === 'MUD' || candidate.terrain_class === 'mud';
     const fungus = candidate.terrain_type?.startsWith('FUNGUS') || candidate.terrain_class === 'fungus';
-    let score = mud ? 48 : fungus ? 14 : 0;
+    let score = isMud(candidate) ? 48 : fungus ? 14 : 0;
     if (chain) score += Math.max(0, 24 - distance(candidate, chain) / 2);
     if (boundary) {
       // Both ends of the boundary are hypotheses. The vector between the

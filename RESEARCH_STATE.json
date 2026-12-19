@@ -1,0 +1,33 @@
+{
+  "mode": "wrap",
+  "loop": "campaign",
+  "platform": "Windows Steam 768736",
+  "adapter": "0.19.12",
+  "target": "living equipped Wilson, connected Guardian approach, stop before combat, paired save before day 11",
+  "development": ["historical World 11", "historical World 18", "rush-01"],
+  "validation": [],
+  "locked_test": [],
+  "fresh_pre_day_11_verified": false,
+  "trace_regime": "supervised MCP with native action receipts and partial retries",
+  "engine_sha256": {
+    "client": "479393d2187a96cc0c01c9dae9431a14ea33c49eb31bfc73a7cde29ab4fb0494",
+    "dedicated": "5dba574fffe688df282886029d782a33bf84b855c80c616d13d8c798384112f2",
+    "game_scripts": "2ca690d9a8467c8bb92f8e19210d29f731fc31e4529edb66bd57257a420a6aa3",
+    "adapter": "a32ceaf933b1cd2ad7b5164681101514077895acb261490594cfac929cc095c5",
+    "observation_actions": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c"
+  },
+  "bridge_sha256": {
+    "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119"
+  },
+  "cloud_spend_usd": 0,
+  "active_jobs": [],
+  "training_gate": {
+    "verdict": "BLOCK",
+    "reachability": "partial supervised evidence",
+    "zero_takeover": "incomplete horizon",
+    "opponent_fairness": "unverified",
+    "random_floor": "unavailable",
+    "terminal_once_and_alive_mask": "no training reward implementation",
+    "train_eval_lock": "no matched training and evaluation runs"
+  }
+}

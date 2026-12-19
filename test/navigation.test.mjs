@@ -62,6 +62,17 @@ test('unobserved position jumps do not connect islands of remembered terrain', (
   assert.equal(rememberedRoute(memory, { x: 100, z: 0 }, anchor), null);
 });
 
+test('a dense forest preserves the gold lookout until a fresh visit rules it out', () => {
+  const initial = observeNavigation(createNavigation(), frame(0, 0, [gold]));
+  const trees = Array.from({ length: 512 }, (_, i) => ({ prefab: 'evergreen', target_id: String(i),
+    x: 15 + i % 20, z: Math.floor(i / 20), action: 'CHOP', product: 'log' }));
+  const full = observeNavigation(initial, frame(10, 0, trees));
+  assert.equal(full.resources.length, 512);
+  assert.equal(full.resources[0].target_id, gold.target_id);
+  assert.equal(full.resources[1].target_id, '1');
+  assert.equal(observeNavigation(full, frame(0)).resources.some(site => site.prefab === 'rock2'), false);
+});
+
 test('spatial memory bounds storage while continuing to record new terrain', () => {
   let memory = createNavigation();
   for (let index = 0; index < 1100; index += 1) {

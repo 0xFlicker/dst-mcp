@@ -277,7 +277,7 @@ export class SurvivalTasks {
       // A deliberate safety interruption is not a failed resource/path attempt.
       if (child.status !== 'cancelled') job.memory = recordSurvivalResult(job.memory,
         { ...child, bait_for:job.plan?.bait_for, opportunistic_hunt: job.plan?.opportunistic_hunt, work_landmark: job.plan?.work_landmark,
-          lichen_meal: job.plan?.lichen_meal }, b.observation);
+          lichen_meal: job.plan?.lichen_meal, butterfly_approach: job.plan?.butterfly_approach }, b.observation);
       if (child.status === 'failed' && child.result?.outcome === 'fault') {
         this.finish(job, 'failed', `Native encounter controller fault: ${child.error ?? 'inspect the client trace'}`, 'fatal');
         b.cancelNative('Native encounter controller fault.');
