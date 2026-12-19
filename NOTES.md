@@ -628,6 +628,30 @@ separate directories. Each archive verified. No Guardian in either.
   for loose flint. The opening, earlier meat and bait pickup, and healing
   changes remain pending live verification.
 
+## Rush 02 · northern village
+
+* Retry 2 on clean `3f6ae0e2ac1d59ca219f9c512c54541759cfa107`,
+  adapter 0.19.20, Steam 768736, Windows, Lag Compensation off.
+  2026-12-19 14:50:30–15:04:09, OBS 07-50-30. Verified pre-join
+  snapshot 9 on both shards, including hashes against the fresh run's
+  archive. Day 8.085, 150 HP, 141 hunger and 115 sanity. Supervised
+  waypoints from earlier sightings with a stop and replan after dodging.
+* Northern branch traversed in calm, banquet reached by day 8.87 with
+  150 HP. A broken altar, chasm, armory and brick across a second
+  chasm. No verified entrance. Two partial torches, 14 bulbs,
+  eight blue caps, nine cut lichen and two meat still carried after
+  the last carrot. Only 14 usable packed hunger at the sanity floor.
+* In wild, one worm led to a long retreat around mud. During the
+  return two nightmarebeaks drove Wilson back south through the hall
+  into the village at dawn. Broke out of the first shadow monkey pin
+  at 46 HP. Nine pursued into the hall. Pinned next to a chair.
+  At 15:03:43.234, 2 HP, 124 hunger, 36 sanity. Zero HP at
+  15:03:43.468, day 9.671, then ghost. No Guardian or safe healing stop.
+  Both shards saved pair 12 and exited 0, archive digests verified.
+  2,855 living samples, 68.087 clear idle seconds in 761.595 observed.
+  These samples cannot attribute delivery of the short escape to the
+  modified branch alone.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
