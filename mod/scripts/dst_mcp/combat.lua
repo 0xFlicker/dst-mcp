@@ -670,10 +670,31 @@ DST_MCP_Combat = function(api)
         local along=math.max(0,math.min(length,(x-px)*ux+(z-pz)*uz))
         return distance(px+along*ux,pz+along*uz,x,z)>=math.min(room,distance(px,pz,x,z))-0.01
     end
+    local function leaving_dropper_web(e)
+        if not e.avoidance_prefabs.spider_dropper or not G.ThePlayer:HasTag("moving") then return false end
+        local px, _, pz = G.ThePlayer.Transform:GetWorldPosition()
+        if not api.web_at(px, pz) then return false end
+        -- Reversing on an occupied web runs straight back into the pack.
+        -- Require a continuous visible crossing ending on two dry units.
+        local x, z = e.dodge_x, e.dodge_z
+        local length = distance(px, pz, x, z)
+        local steps = math.max(1, math.ceil(length * 2))
+        local dry = 0
+        for i = 1, steps do
+            local web = api.web_at(px + (x-px)*i/steps, pz + (z-pz)*i/steps)
+            if web == nil or web and dry > 0 then return false end
+            if not web then dry = dry + 1 end
+        end
+        return (dry-1)*length/steps >= 2 and ground(px,pz,x,z,api.lights(),true)
+    end
     local function web_crossing_revealed(e, t)
         if not e.dodge_x or e.route_uses_web or not api.escape_webbed or t < (e.web_check_at or 0) then return false end
         e.web_check_at = t + 0.25
         if not api.escape_webbed(e.dodge_x, e.dodge_z) then return false end
+        if leaving_dropper_web(e) then
+            event("web_exit", {x=e.dodge_x, z=e.dodge_z})
+            return false
+        end
         api.stop()
         event("route_replan", {reason = "Newly visible web on the escape leg"})
         return true

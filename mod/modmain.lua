@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.29"
+local adapter_version = "0.19.30"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2641,6 +2641,7 @@ combat = new_combat({
             return obstacle_on_approach(px, pz, x, z, nil, obstacles)
         end
     end,
+    web_at = function(x, z) return visible_web(G.ThePlayer, x, z) end,
     escape_webbed = function(x, z, require_lit)
         local world = G.TheWorld
         if require_lit then return not resource_approach(G.ThePlayer, x, z, true).reachable end

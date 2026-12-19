@@ -48,6 +48,7 @@ local function fixture(staged)
         supported=function() return true end, ground=function(_,_,x,z) return not f.blocked or not f.blocked(x,z) end, lights=function() return {} end,
         room=function(x,z) return f.room and f.room(x,z) or 8 end,
         escape_webbed=function(x,z,require_lit) return f.webbed and f.webbed(x,z,require_lit) or false end,
+        web_at=function(x,z) if f.web_at then return f.web_at(x,z) end end,
         clearance=function(mobs,px,pz,x,z)
             if f.clearance then return f.clearance(mobs,px,pz,x,z) end
             local gap,initial=math.huge,math.huge
@@ -1347,6 +1348,41 @@ do
     f.goal={x=0,z=0}
     f.tick()
     assert(f.moves[#f.moves].z>f.player.z,"Avoid reversing into the droppers for the earlier waypoint")
+end
+
+-- World 6. A new pair dropped to the left after Wilson stepped onto
+-- the edge of a web. The brick lane ahead was dry and the pack behind
+-- closed in when the client stopped to turn around.
+for _,mode in ipairs({"exit","dry_origin","more_web","unseen","short","blocked","no_dropper"}) do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.player.x,f.player.z=-321.5,724.49
+    f.add("ruinsnightmare",-321.5,717.53)
+    if mode~="no_dropper" then f.add("spider_dropper",-321.5,716.52) end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    local step=f.moves[1]
+    assert(step and step.z>735)
+    f.player.tags.moving=true
+    f.player.x,f.player.z=-323.01,726.52
+    if mode~="no_dropper" then
+        f.add("spider_dropper",-326.92,729.73)
+        f.add("spider_dropper",-328.45,730.32)
+    end
+    f.web_at=function(_,z)
+        if mode=="unseen" and z>734 then return nil end
+        if mode=="dry_origin" and z<727 then return false end
+        return z<729 or mode=="more_web" and z>732 and z<734 or mode=="short" and z<736
+    end
+    f.webbed=function(_,z) return z>727 end
+    f.clearance=function(_,_,_,_,z) return mode~="blocked" or z<730,4.2,7,5 end
+    local stops=f.stops
+    f.tick(0.4)
+    if mode=="exit" then
+        assert(f.stops==stops and #f.moves==1,"Keep running off the triggered web toward visible dry brick")
+    else
+        assert(f.stops~=stops or #f.moves>1,"No safe dry exit on the old leg: "..mode)
+    end
 end
 
 -- Seven droppers at the end of a brick lane, relative to Wilson. The only

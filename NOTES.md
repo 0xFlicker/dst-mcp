@@ -998,6 +998,31 @@ separate directories. Each archive verified. No Guardian in either.
   sightings, renewed pursuit, an attacking monkey and Slurper strikes.
   Both changes await the corresponding conditions in Steam.
 
+## World 6 · fresh validation, now development
+
+* Windows Steam 768736, clean `d3c465b591edb190baa4ad315e1711b7455f247c`
+  with installed 0.19.29, prediction off. Supervised 20:51:37–21:38:20 UTC
+  Dec 19. Day 1.31 first play. Four pig heads gave eight skins, first
+  bulb dip day 3.38, lantern and helmet day 3.82. Two beefalo separated
+  and killed for meat. No hits on Wilson in the first hunt, one in the
+  second. Bat made day 4.25. Descent 5.07, blue mushrooms, lichen 5.62,
+  barrels 5.86, first statue 6.17. Two helmets, six stored meat and
+  twenty bulbs. A long north detour and stalled waypoint near active
+  fissures cost most of the quiet phase.
+* Wilson and the pack entered the Labyrinth in wild. At 21:37:46 he
+  had a dry landing ahead, but on detecting the web underfoot he
+  stopped and doubled back. The next dry 12-unit turn ended in a spur.
+  Ghost day 7.06. Last living sample 1/122/69. No Guardian. Archived
+  55 files at paired save 10. Pair 7 opens day 6 and 8 the chase.
+  10,208 living samples over 2,734.307 s, 280.959 clear idle seconds.
+  687 successful non-stop receipts, 23 failed, 84 cancelled. Gate blocked.
+* 0.19.30 keeps an existing movement order off the same occupied web
+  only with a dropper encounter, a visible dry finish of at least two
+  units and continued footing, light and opponent clearance. The prior
+  code failed the occupied-web fixture. Other cases cover dry origin,
+  another patch, unseen ground, short landing, unsafe leg and no droppers.
+  Live test pending. World 7 reserved for fresh validation.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
