@@ -38,6 +38,10 @@ local function fixture(staged)
         end,
         falling_hazards=function() return f.hazards or {} end,
         active_fissures=function() return f.fissures or {} end,
+        escape_obstruction=function(_,_,nearby)
+            assert(nearby==f.nearby)
+            return f.obstructed or noop
+        end,
         extend=function(seconds) f.extended=seconds end,
         visible=function(m) return m.shown end, stop=function() f.stops=(f.stops or 0)+1 end, sync=noop,
         safety=function() return f.safety end, release_attack=function() f.releases=(f.releases or 0)+1 end,
@@ -1212,7 +1216,7 @@ end
 
 -- At a rim, nearest clearance grows on the only exit. A more distant
 -- pursuer briefly gets closer. The same move must not engage another group.
-for _,scenario in ipairs({"pursuing","near","bystander","web","gap"}) do
+for _,scenario in ipairs({"pursuing","near","bystander","web","gap","chair"}) do
     local f=fixture()
     G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
     f.add("monkey",-1.5,-2.8).tags.nightmare=true
@@ -1222,6 +1226,7 @@ for _,scenario in ipairs({"pursuing","near","bystander","web","gap"}) do
         third.tags.nightmare,third.target=true,nil
     end
     f.blocked=function(x,z) return z>0.01 or scenario=="gap" and x>0 end
+    f.obstructed=function(x) return scenario=="chair" and x>0 end
     f.webbed=function(x) return scenario=="web" and x>0 end
     f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
     f.tick()

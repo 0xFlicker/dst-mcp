@@ -159,11 +159,22 @@ const spoilsSoon = item => Number.isFinite(item.perish_days) ? item.perish_days 
   : Number.isFinite(item.perish_percent) && item.perish_percent <= 0.2;
 const expiresFirst = (a, b) => (a.perish_days ?? Infinity) - (b.perish_days ?? Infinity)
   || (a.perish_percent ?? 1) - (b.perish_percent ?? 1);
+// Count a separate ration supply for long crossings. Keep the bat ingredients,
+// healing items and emergency light available even after those meals.
+function neutralHunger(rations) {
+  return rations.reduce((sum, item) => item.sanity_value >= 0 && item.hunger_value > 0 && !item.reserved
+    && !['blue_cap', 'butter', 'butterflywings', 'wormlight_lesser'].includes(item.prefab)
+    ? sum + item.hunger_value * (item.count ?? 1) : sum, 0);
+}
+export function neutralFoodHunger(observation) {
+  return neutralHunger(hungerRations(observation));
+}
 // Wait for room for the next neutral serving even when a smaller stale bite
 // fits now. Otherwise a near-full Wilson can spend five sanity every minute.
 function caveMealBudget(observation, rations = hungerRations(observation)) {
   if (observation.world?.shard !== 'caves' || hungry(observation, 15)
     || !rations.some(item => item.sanity_value >= 0 && item.hunger_value > 0)) return Infinity;
+  if (neutralHunger(rations) >= foodReserveHunger) return 0;
   return Math.max(0, spareSanity(observation) - 40);
 }
 function mealToEat(observation) {
@@ -1039,7 +1050,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const preparingMachineAndPack = goal.type === 'science_and_backpack'
     && !structures.some(structure => prototypers[structure.prefab])
     && !recipes.researchlab?.buffered && !recipes.researchlab2?.buffered && count(observation, 'backpack') === 0;
-  const reserveCampfire = !lantern && ['gather', 'craft', 'science_and_backpack', 'survive'].includes(goal.type)
+  const campfire = recipes.campfire;
+  const canBuildFire = campfire?.can_build && campfire.supported !== false && validPoint(campfire.placement)
+    && distance(campfire.placement, observation.player) <= 3
+    && (campfire.buffered || ingredients('campfire').length > 0
+      && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount));
+  const reserveCampfire = !lantern && !campfire?.buffered && ['gather', 'craft', 'science_and_backpack', 'survive'].includes(goal.type)
     && !list(observation.player.skills).includes('wilson_torch_7') && !workspaceLit(observation);
   const reserveTotals = new Map();
   for (const ingredient of [
@@ -1277,10 +1293,6 @@ function planSurvivalStep(observation, goal, memory = {}) {
       && (!target.target_id || candidate.target_id !== target.target_id)
       && distance(candidate, target) >= 4 && distance(candidate, target) <= 6
       && distance(candidate, observation.player) >= 4 && distance(candidate, observation.player) <= 6);
-    const campfire = recipes.campfire;
-    const canBuildFire = campfire?.can_build && validPoint(campfire.placement)
-      && distance(campfire.placement, observation.player) <= 3
-      && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount);
     if (!hasPortableLight(observation)) {
       if (placedLight) return blocked('Recover the working torch before moving to a different worksite.', { needs_portable_light: true });
       const plan = build('torch', count(observation, 'torch') + 1, [], true);
@@ -2466,9 +2478,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         // light solely to craft a tool before moving to a different worksite.
         if (!owned) return false;
         const toss = Boolean(lantern) || list(observation.player.skills).includes('wilson_torch_7') && canLightWorksite;
-        const fire = recipes.campfire?.can_build && validPoint(recipes.campfire.placement)
-          && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount);
-        return hasPortableLight(observation) && (toss || fire);
+        return hasPortableLight(observation) && (toss || canBuildFire);
       })());
     if (!source) return normalPlan;
     const prefab = [source.product, ...list(source.products)].find(product => wantedDrop(source, product));
@@ -2566,13 +2576,10 @@ function planSurvivalStep(observation, goal, memory = {}) {
         && memory.observed_at - built.finished_at < 3000) return waiting('Wait briefly for the built emergency campfire to report its light.');
       return blocked('The built emergency campfire no longer provides verified covering light; no safe portable reserve remains.');
     }
-    const fire = recipes.campfire;
-    if (holdingLight && fire?.can_build && fire.supported !== false && validPoint(fire.placement)
-      && distance(fire.placement, observation.player) <= 3 && ingredients('campfire').length
-      && ingredients('campfire').every(ingredient => count(observation, ingredient.prefab) >= ingredient.amount)) {
-      const obstruction = routeThreat(fire.placement, opponent?.target_id);
+    if (holdingLight && canBuildFire) {
+      const obstruction = routeThreat(campfire.placement, opponent?.target_id);
       if (obstruction) return blocked(`The emergency campfire placement has an obstructed approach. ${threatReason(obstruction)}`);
-      return { ...command('craft', { recipe: 'campfire', x: fire.placement.x, z: fire.placement.z },
+      return { ...command('craft', { recipe: 'campfire', x: campfire.placement.x, z: campfire.placement.z },
         'Build one immediately affordable campfire under the remaining torch light, then shelter until dawn.',
         { combat_target: opponent?.target_id }), safety: 'light' };
     }
@@ -2664,7 +2671,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
       && (memory.lichen_meal || (hungry(observation, 35) && !meal) || picked >= 10 || (picked >= 5 && (!patch || spoilsSoon(lichen))))) {
       return command('eat', { item_id: String(lichen.item_id) }, 'Eat through the gathered lichen batch while there is room for hunger.', { safety: 'food', lichen_meal: true });
     }
-    if (patch && !spareLichen && picked < 20 && hungry(observation, 135)) {
+    const requested = goal.type === 'gather' && goal.product === 'cutlichen' && picked < goal.count;
+    if (patch && (!spareLichen || requested) && picked < 20 && hungry(observation, 135)) {
       const forage = collectCaveSupply(patch, 'Gather lichen into a batch before eating.');
       if (forage) return forage;
     }

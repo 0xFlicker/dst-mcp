@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { rankShopping } from '../src/play.mjs';
 import { recordEdgeLanding } from '../src/navigation.mjs';
 import { GameBridge } from '../src/bridge.mjs';
-import { carriedFoodHunger, createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt } from '../src/survival.mjs';
+import { carriedFoodHunger, neutralFoodHunger, createSurvivalMemory, planSurvival, recordSurvivalResult, survivalInterrupt } from '../src/survival.mjs';
 import { createNavigation, observeNavigation, blockNavigationEdge, commitNavigationPlan, snapshotNavigation, restoreNavigation, guardSiteOnApproach, rememberWormhole } from '../src/navigation.mjs';
 import { lichenSearchInterest } from '../src/cave-forage.mjs';
 
@@ -814,6 +814,27 @@ test('cave travel preserves the next day of sanity when a carrot can cover the m
   assert.equal(planSurvival(state, goal).command.verb, 'harvest');
 });
 
+test('a day of cave rations lets Wilson pass lichen without spending healing, light or sanity', () => {
+  const state = caveScoutState();
+  const goal = { type: 'travel', waypoints: [{ x: 0, z: 12 }] };
+  state.player.hunger.current = 135;
+  state.player.sanity = { current: 112, percent: 0.56 };
+  const food = { can_eat: true, hunger_value: 12.5, health_value: 1, sanity_value: 0 };
+  const carrot = addItem(state, 'carrot', { ...food, count: 6 });
+  addItem(state, 'blue_cap', { ...food, count: 8, health_value: 20, sanity_value: -15 });
+  addItem(state, 'wormlight_lesser', { ...food, count: 2, sanity_value: -10 });
+  addItem(state, 'butterflywings', { ...food, count: 2, health_value: 8, hunger_value: 9.375 });
+  addItem(state, 'meat', { ...food, count: 2, hunger_value: 25 });
+  state.targets = [{ prefab: 'lichen', action: 'PICK', product: 'cutlichen', target_id: 'patch',
+    x: 4, z: 0, distance: 4, approach: { reachable: true } }];
+  assert.equal(neutralFoodHunger(state), 75);
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'eat', args: { item_id: carrot.item_id } });
+  assert.equal(planSurvival(state, { type: 'gather', product: 'cutlichen', count: 10 }).command.verb, 'harvest');
+  state.inventory.counts.carrot = carrot.count = 5;
+  assert.equal(neutralFoodHunger(state), 62.5);
+  assert.equal(planSurvival(state, goal).command.verb, 'harvest');
+});
+
 test('near-full travel waits for carrot space instead of topping up on stale lichen', () => {
   const state = caveScoutState();
   const goal = { type: 'travel', waypoints: [{ x: 0, z: 12 }] };
@@ -1350,6 +1371,20 @@ function emergencyCampfireState() {
   state.exploration_points = [{ x: 12, z: 0 }];
   return state;
 }
+
+test('a prepaid fire needs an observed nearby placement and no second payment', () => {
+  const state = emergencyCampfireState(), goal = { type: 'survive', until_day: 7 };
+  const torch = state.inventory.items.find(item => item.percent === 0.2);
+  state.inventory.equipped.hands = torch;
+  torch.location = 'equipped';
+  torch.equipped = 'hands';
+  state.inventory.counts.log = state.inventory.counts.cutgrass = 0;
+  assert.notEqual(planSurvival(state, goal).command?.args?.recipe, 'campfire');
+  state.recipes.campfire.buffered = true;
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'craft', args: { recipe: 'campfire', x: 1, z: 0 } });
+  state.recipes.campfire.placement.x = 5;
+  assert.notEqual(planSurvival(state, goal).command?.args?.recipe, 'campfire');
+});
 
 test('partial torches establish one emergency campfire, maintain food inside its light, and resume at dawn', () => {
   const state = emergencyCampfireState();

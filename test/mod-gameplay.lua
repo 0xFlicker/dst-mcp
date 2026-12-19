@@ -2257,6 +2257,53 @@ do
     local frog = enemy(2500, "frog")
     local frog_chasing = true
     frog.replica.combat.GetTarget = function() return frog_chasing and player or nil end
+    do
+        -- Use a single pursuer to reproduce the escape bearing at the banquet.
+        -- The native map allows walking onto every tile between the props.
+        local bit, collision, radius = G.bit, G.COLLISION, player.GetPhysicsRadius
+        G.bit = {band=function(mask, flag) return mask==flag and flag or 0 end}
+        G.COLLISION = {CHARACTERS=1024}
+        player.GetPhysicsRadius = function() return 0.5 end
+        local angle = 5*math.pi/8
+        frog.x, frog.z = -3*math.cos(angle), -3*math.sin(angle)
+        px, pz, nearby = 0, 0, {frog}
+        local mask
+        local function prop(id, prefab, x, z, r)
+            local item = entity(id, prefab, x, z)
+            item.tags.blocker = true
+            item.Physics = {GetMass=function() return 0 end, GetRadius=function() return r end,
+                GetCollisionMask=function() return mask end}
+            nearby[#nearby+1] = item
+        end
+        prop(9701, "ruins_chair", -0.68, 3.07, 0.25)
+        prop(9702, "ruins_chair", -3.27, 3.93, 0.25)
+        prop(9703, "pillar_ruins", -0.91, 8.65, 2.35)
+        prop(9704, "ruins_chair", -4.25, 8.88, 0.25)
+        for _, mode in ipairs({"hidden", "open", "blocking"}) do
+            mask = mode=="open" and 0 or 1024
+            for i=2,#nearby do nearby[i].visible = mode~="hidden" end
+            local before = #dispatched
+            exchange({id="banquet-"..mode,verb="attack",args={target_id="2500"}})
+            local walk = dispatched[#dispatched]
+            assert(#dispatched>before and walk.action==G.ACTIONS.WALKTO)
+            local x, z = walk.pos.x, walk.pos.z
+            local length = math.sqrt(x*x+z*z)
+            if mode=="blocking" then
+                assert(length>=7.99, "The banquet has an open long escape")
+                for i=2,#nearby do
+                    local obj=nearby[i]
+                    local along=math.min(1,math.max(0,(obj.x*x+obj.z*z)/(length*length)))
+                    assert((obj.x-x*along)^2+(obj.z-z*along)^2 >= (0.5+obj.Physics:GetRadius())^2,
+                        "Escape pressed Wilson into "..obj.prefab)
+                end
+            else
+                assert(math.abs(x/length-math.cos(angle))<0.001, "Only visible active blockers affect the escape")
+            end
+            stop("banquet-"..mode)
+        end
+        G.bit, G.COLLISION, player.GetPhysicsRadius = bit, collision, radius
+        frog.x, frog.z = 2, 0
+    end
     nearby, px, pz = {frog}, 0, 0
     player_tags.attack, player_tags.moving = false, false
     local frog_dispatches = #dispatched

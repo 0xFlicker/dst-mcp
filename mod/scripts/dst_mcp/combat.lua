@@ -1359,7 +1359,7 @@ DST_MCP_Combat = function(api)
         api.sync()
         return true
     end
-    local function escape_avoidance(e, mobs)
+    local function escape_avoidance(e, mobs, vicinity)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
         if not e.escape_dx then
@@ -1426,7 +1426,8 @@ DST_MCP_Combat = function(api)
             local best, lights = nil, api.lights()
             local group_escape = e.avoidance_prefabs.monkey or e.beak_escape or e.clockwork_escape or e.spider_escape
                 or e.avoidance_prefabs.crawlingnightmare or e.avoidance_prefabs.nightmarebeak
-            local fissures = api.active_fissures and api.active_fissures(px, pz) or {}
+            local fissures = api.active_fissures(px, pz, vicinity)
+            local obstructed = api.escape_obstruction(px, pz, vicinity)
             local gx, gz
             if not e.lost_passage and api.travel_goal then gx, gz = api.travel_goal() end
             local function stalled_heading(dx, dz)
@@ -1447,7 +1448,7 @@ DST_MCP_Combat = function(api)
                     local dx = e.escape_dx * math.cos(angle) - e.escape_dz * math.sin(angle)
                     local dz = e.escape_dx * math.sin(angle) + e.escape_dz * math.cos(angle)
                     local x, z = px + dx * radius, pz + dz * radius
-                    if not stalled_heading(dx, dz) and ground(px, pz, x, z, lights, true) then
+                    if not stalled_heading(dx, dz) and not obstructed(x, z) and ground(px, pz, x, z, lights, true) then
                         local safe, gap, ending = api.clearance(mobs, px, pz, x, z)
                         if safe then
                             -- Leave room to turn before a pursuing group can close off the shore.
@@ -1472,7 +1473,7 @@ DST_MCP_Combat = function(api)
                     local dx, dz = math.cos(angle), math.sin(angle)
                     for _, radius in ipairs({4, 2}) do
                         local x, z = px + dx * radius, pz + dz * radius
-                        local stalled = stalled_heading(dx, dz)
+                        local stalled = stalled_heading(dx, dz) or obstructed(x, z)
                         local strict = not stalled and ground(px,pz,x,z,lights,true)
                         if strict or radius==4 and not stalled and not best and not flank and e.monkey_group and #e.monkey_group > 1
                             and ground(px,pz,x,z,lights,true,true) then
@@ -1525,7 +1526,7 @@ DST_MCP_Combat = function(api)
             e.escape_flank = best.flank
             e.pinned = best.pinned
             e.dodges, e.move_retry = e.dodges + 1, 0
-            event("avoidance_route", {x=best.x, z=best.z, webbed=best.webbed})
+            event("avoidance_route", {x=best.x, z=best.z, webbed=best.webbed, pinned=best.pinned})
         end
         if not player:HasTag("moving") then
             if move(e, e.dodge_x, e.dodge_z, true) then e.dodge_resumes = e.dodge_resumes + 1 end
@@ -2328,7 +2329,7 @@ DST_MCP_Combat = function(api)
             for prefab in pairs(e.avoidance_prefabs) do
                 if prefab ~= "monkey" then isolated = false; break end
             end
-            if not isolated then escape_avoidance(e, mobs); return end
+            if not isolated then escape_avoidance(e, mobs, vicinity); return end
             api.stop()
             e.avoidance, e.disengaging, e.avoidance_prefabs = false, false, {}
             e.escape_dx, e.escape_dz, e.dodge_x, e.dodge_z = nil, nil, nil, nil
@@ -2445,7 +2446,7 @@ DST_MCP_Combat = function(api)
                 -- Use the same separation rule as a group. Resume only
                 -- after one live, targeting monkey is visible on its own.
                 e.avoidance,e.avoidance_prefabs.monkey=true,true
-                escape_avoidance(e,mobs)
+                escape_avoidance(e,mobs,vicinity)
                 return
             elseif target and profile_for(target).shadow and t<e.deadline and not e.disengaging then
                 if e.phase~="reacquire" then api.stop(); phase(e,"reacquire","wait for the shadow to reappear") end

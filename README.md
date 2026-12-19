@@ -376,6 +376,21 @@ The MCP bridge reads the portable installation's private WebSocket configuration
 
 ## Guardian rush and local replay
 
+For quicker feedback on movement and combat, the optional Python runner
+executes the existing fixtures in native Lua 5.3. With Python 3.12 in a
+local virtual environment, run the following from the project root.
+
+```sh
+python -m pip install lupa==2.9
+python scripts/lua-trials.py ruins-combat
+python scripts/lua-trials.py all
+```
+
+The runner reads installed definitions into memory and checks the Lua
+assertions and emitted JSON. Packet counts include the initial sandbox.
+Use `npm test` for the full suite including JavaScript assertions. These
+fixtures cannot establish live movement speed or survival in a new world.
+
 Use [the expedition guide](docs/ANCIENT-GUARDIAN-EXPEDITION.md) for the owned
 paired world, recording and pre-fight save. [The opening](config/guardian-opening.json)
 is a complete `dst_play_start` argument. It arms surface progression through
@@ -398,6 +413,9 @@ excludes stops and counts cancellations against the total. Resolved success
 excludes cancellations too. Inventory changes include equipment transfers.
 Inspect the receipts before inferring consumption. Check the separate launcher
 receipt for a paired save and verify the kit on the sighting frame.
+The stock report includes both `packed_hunger`, which prices meals against
+current sanity, and `neutral_hunger`, the subset with no sanity cost after
+retaining healing items, emergency glow berries and replacement bat meat.
 
 Open [replay.html](scripts/replay.html) locally in a browser. Drop in the OBS
 video, exported frames and either `expedition-observations.jsonl` or a periodic

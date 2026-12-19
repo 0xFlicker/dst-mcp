@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.20"
+local adapter_version = "0.19.21"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2606,6 +2606,23 @@ combat = new_combat({
         return false, "light_pending"
     end,
     clearance = combat_clearance,
+    escape_obstruction = function(px, pz, vicinity)
+        -- Sample stationary blockers once for the whole set of candidate legs.
+        -- WALKTO can stall in a gap between two props on passable cave tiles.
+        local obstacles = {}
+        for _, entity in ipairs(vicinity) do
+            if entity:HasTag("blocker") and visible(entity) then
+                local clearance = obstacle_clearance(G.ThePlayer, entity)
+                if clearance then
+                    local x, _, z = entity.Transform:GetWorldPosition()
+                    obstacles[#obstacles+1] = {target_id=entity.GUID, x=x, z=z, clearance=clearance}
+                end
+            end
+        end
+        return function(x, z)
+            return obstacle_on_approach(px, pz, x, z, nil, obstacles)
+        end
+    end,
     escape_webbed = function(x, z)
         local world = G.TheWorld
         return world.GroundCreep
