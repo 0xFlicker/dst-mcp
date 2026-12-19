@@ -2822,10 +2822,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const crossing = landings.filter(p => canRouteTo(p) && distance(p, observation.player) > 11
       && ![...list(memory.visited), ...list(memory.navigation?.nodes)].some(old => distance(old,p) < 10))
       .sort((a,b) => distance(observation.player,a) - distance(observation.player,b))[0];
-    if (crossing) return command('move_to', { x:crossing.x, z:crossing.z, native_route:true },
+    const freshExit = () => list(observation.fog_frontiers).some(p => p.passable !== false && !p.overhang
+      && /^(?:MUD|ROCKY|TRIM|BRICK|TILES)(?:_GLOW)?$/.test(p.terrain_type) && canRouteTo(p));
+    const bridge = goal.prefab === 'monkeybarrel' && observation.terrain?.terrain_type === 'ROCKY' && freshExit();
+    if (crossing && !bridge) return command('move_to', { x:crossing.x, z:crossing.z, native_route:true },
       'Click the revealed landing across the gap and follow the native land route.', {deficits:need});
     for (const site of list(memory.navigation?.structures).filter(s => s.prefab === goal.prefab && validPoint(s)
       && distance(s, observation.player) > 35).sort((a, b) => distance(a, observation.player) - distance(b, observation.player))) {
+      // A village web on mud is a valid sighting, but a poor reason to
+      // abandon an open survey once we have left the village.
+      if (goal.prefab === 'dropperweb' && freshExit() && !list(memory.navigation?.coverage).some(
+        p => /^BRICK(?:_GLOW)?$/.test(p.terrain_type) && p.passable !== false && !p.overhang && distance(p, site) < 6)) continue;
       const route = returnTo(site.anchor, 'Revisit the last sighting and confirm the landmark is visible.', need);
       if (route && route.status !== 'blocked') return route;
     }

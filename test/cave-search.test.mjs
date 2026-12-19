@@ -80,6 +80,58 @@ test('pod scouting on mud passes local lichen and still takes a witnessed crossi
   assert.deepEqual(planSurvival(observation, search, memory).command.args, { x: 24, z: 0 });
 });
 
+test('a pod scout follows a fresh rocky crossing and can still return when the exit closes', () => {
+  for (const dir of [-1, 1]) {
+    const search = { type:'scout', prefab:'monkeybarrel' };
+    const landing = { x:-18*dir, z:12 };
+    const plant = { prefab:'lichen', x:-22*dir, z:12, route_landing:landing };
+    const forward = { ...land(22*dir, 0, 'ROCKY'), heading_x:dir, heading_z:0 };
+    const back = { ...land(-22*dir, 0, 'MUD'), heading_x:-dir, heading_z:0 };
+    const state = view(land(0, 0, 'ROCKY'), [back,forward], [], [plant]);
+    let nav = createNavigation();
+    for (let x=-16; x<0; x+=4) nav = observeNavigation(nav, view(land(dir*x, 0, 'ROCKY'), []));
+    nav = observeNavigation(nav, state);
+    const mem = createSurvivalMemory(state, search, nav);
+    assert.equal(planSurvival(state, search, mem).command.args.x, forward.x);
+    state.fog_frontiers = [];
+    assert.deepEqual(planSurvival(state, search, mem).command.args, { ...landing, native_route:true });
+  }
+});
+
+test('the cave heading bonus requires a nearby trail and a real fog direction', () => {
+  const origin = land(0,0,'MUD');
+  const state = view(origin, []);
+  const forward = { ...land(22,0,'ROCKY'), heading_x:1 };
+  const reverse = { ...land(-22,0,'ROCKY'), heading_x:-1 };
+  const trail = { nodes:[land(-12,0,'ROCKY')] };
+  const score = caveSearchInterest(state, trail, 'dropperweb');
+  assert.ok(score(forward) > score(reverse));
+  assert.equal(score(land(22,0,'ROCKY')), score(land(-22,0,'ROCKY')));
+  const stale = caveSearchInterest(state, { nodes:[land(-100,0,'MUD')] }, 'dropperweb');
+  assert.equal(stale(forward),stale(reverse));
+  const oldPlant = { prefab:'lichen', x:70, z:0 };
+  const distant = caveSearchInterest(state, { structures:[oldPlant] }, 'monkeybarrel');
+  assert.equal(distant(land(70,0,'MUD')),distant(land(-70,0,'MUD')));
+});
+
+test('a remembered village web yields to fresh terrain but remains a fallback sighting', () => {
+  const state = view(land(0,0,'MUD'), [{ ...land(24,0,'BRICK'), heading_x:1, heading_z:0 }]);
+  let nav = createNavigation();
+  for (let x=-48; x<=0; x+=4) nav = observeNavigation(nav, view(land(x,0,'MUD'), []));
+  nav = observeNavigation(nav, state);
+  const web = { prefab:'dropperweb', x:-48, z:0, target_id:'web', anchor:nav.nodes[0].id };
+  nav.structures = [web];
+  const plan = () => planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
+  assert.equal(plan().command.args.x, 24);
+  nav.coverage.push(land(-48,0,'BRICK'));
+  assert.ok(plan().command.args.x < 0);
+  nav.coverage = [];
+  state.fog_frontiers = [];
+  assert.ok(plan().command.args.x < 0);
+  state.structures = [{...web,x:5}];
+  assert.equal(plan().status,'succeeded');
+});
+
 test('World 11 mud fork follows the unflagged brick near bulbs and stops short of the fog', () => {
   const south = { ...land(-326, -572, 'BRICK'), approach_x: -326, approach_z: -556 };
   const step = scout(land(-326, -528, 'MUD'), [land(-309, -511, 'TRIM'), south],

@@ -54,8 +54,23 @@ function bridgeInterest(observation, navigation, landmarks) {
 export function caveSearchInterest(observation, navigation, prefab) {
   const landmarks = [...list(observation.structures), ...list(navigation?.structures)].filter(point);
   const lichen = landmarks.filter(s => s.prefab === 'lichen');
-  const podInterest = p => (isMud(p) ? 32 : 0) + Math.max(0,
-    24 - lichen.reduce((min, site) => Math.min(min, distance(site, p)), Infinity) / 3);
+  const origin = observation.player;
+  // Bias only the local survey, never a remote return route. A short
+  // rocky causeway can be the only way forward out of the lichen.
+  const prior = list(navigation?.nodes).findLast(n => point(n) && distance(n, origin) > 10);
+  const approach = prior && distance(prior, origin);
+  const bridge = lichen.some(p => distance(origin, p) <= 48)
+    || observation.terrain?.terrain_type === 'ROCKY' && !list(observation.fog_frontiers).some(isMud);
+  const podInterest = p => (isMud(p) ? 32 : 0) + (distance(origin, p) > 48 ? 0 : Math.max(0,
+    24 - lichen.reduce((min, site) => Math.min(min, distance(site, p)), Infinity) / 3));
+  function direction(p) {
+    if (prefab === 'lichen' || !Number.isFinite(p.heading_x) || p.terrain_type === 'IMPASSABLE') return 0;
+    const gap = distance(p, origin);
+    if (gap < 3 || gap > 48) return 0;
+    const forward = prior && approach < 20 ? ((origin.x - prior.x) * (p.x - origin.x)
+      + (origin.z - prior.z) * (p.z - origin.z)) / (gap * approach) : 0;
+    return 12 * forward + (bridge && p.terrain_type === 'ROCKY' ? 40 : 0);
+  }
   const score = prefab === 'lichen' ? lichenSearchInterest(observation, navigation)
     : prefab === 'monkeybarrel' ? podInterest : bridgeInterest(observation, navigation, landmarks);
   const searches = list(navigation?.searched).filter(s => s.need === prefab && point(s));
@@ -70,7 +85,7 @@ export function caveSearchInterest(observation, navigation, prefab) {
     for (const s of searches) {
       if (s.sector !== sector) penalty = Math.max(penalty, 18 * s.visits * (1 - distance(candidate, s) / 16));
     }
-    const value = score(candidate) - penalty;
+    const value = score(candidate) + direction(candidate) - penalty;
     scores.set(candidate, value);
     return value;
   };
