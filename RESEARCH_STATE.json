@@ -4,7 +4,7 @@
   "platform": "Windows Steam 768736",
   "adapter": "0.19.18",
   "target": "living equipped Wilson, connected Guardian approach, stop before combat, paired save before day 11",
-  "development": ["historical World 11", "historical World 18", "rush-01"],
+  "development": ["historical World 11", "historical World 18", "rush-01", "rush-02"],
   "validation": [],
   "locked_test": [],
   "fresh_pre_day_11_verified": false,

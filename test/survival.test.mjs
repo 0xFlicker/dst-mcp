@@ -377,6 +377,32 @@ test('managed travel keeps the backup spear and switches before dropping a weake
   assert.equal(planSurvival(state, trip).command.verb, 'move_to');
 });
 
+test('a dry daytime hunt can revisit an untried wormhole via a witnessed pair using only live IDs', () => {
+  const state = observation(), goal = { type:'hunt', product:'meat', count:2 };
+  state.world.shard = 'surface';
+  state.player.sanity = { current:120, percent:0.6 };
+  addItem(state, 'torch', {percent:1});
+  addItem(state, 'carrot', {count:10,can_eat:true,hunger_value:12.5});
+  const entry = { target_id:'live', prefab:'wormhole',x:6,z:0, travel_available:true, approach:{reachable:true} };
+  const other = {x:740,z:0};
+  state.structures = [entry];
+  state.fog_frontiers = [{x:36,z:0,approach_x:28,approach_z:0}];
+  const nav = rememberWormhole(observeNavigation(createNavigation(),state),entry,other);
+  const mouth = { ...entry, x:850,target_id:'stale' };
+  nav.structures.push(mouth);
+  nav.searched = [1,2,3].map(i=>({need:'food',visits:1,x:-i*16,z:0,sector:-i+':0'}));
+  const plan = () => planSurvival(state,goal,createSurvivalMemory(state,goal,nav)).command;
+  assert.deepEqual(plan(), { verb:'wormhole_travel', args:{target_id:'live'} });
+  state.player.sanity.current = 45;
+  assert.notEqual(plan()?.verb,'wormhole_travel');
+  state.player.sanity.current = 120;
+  state.world.phase = 'dusk';
+  assert.notEqual(plan()?.verb,'wormhole_travel');
+  state.world.phase = 'day';
+  nav.searched.pop();
+  assert.notEqual(plan()?.verb,'wormhole_travel');
+});
+
 test('a mapped wormhole behind a web gets a forward walking leg on the clear side', () => {
   const state = observation();
   state.world.shard = 'surface';
@@ -5241,6 +5267,23 @@ test('stock ceilings gate planning and active travel interrupts, while active de
   state.inventory.counts.rocks = 0;
   assert.equal(planSurvival(state, travel).command.verb, 'move_to');
   assert.equal(planSurvival(state, { type: 'survive' }).status, 'waiting', 'An incidental stock order cannot create a trip.');
+});
+
+test('reserve stack space for loose supplies during travel while honoring explicit plant demand', () => {
+  const state = observation(), destination = { x:16,z:0 };
+  addItem(state,'torch');
+  const orders = { standing_orders:{ twigs:'unlimited',cutgrass:'unlimited' } };
+  for (const [product,count] of [['twigs',32],['cutgrass',36]]) {
+    const walking = {destination,opportunisticLoot:true,orders};
+    state.inventory.counts[product] = count;
+    const plant = { ...looseDrop(product,3), prefab:product==='twigs'?'sapling':'grass',action:'PICK' };
+    state.targets=[plant];
+    assert.equal(survivalInterrupt(state,walking),null);
+    const goal = { type:'gather',product,count:count+1 };
+    assert.equal(planSurvival(state,goal,orders).command.verb,'harvest');
+    state.targets=[looseDrop(product,3)];
+    assert.equal(survivalInterrupt(state,walking)?.kind,'loot');
+  }
 });
 
 test('pighead and house permissions independently gate work, remembered return, and protected backpack continuation', () => {

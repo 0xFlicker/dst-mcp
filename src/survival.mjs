@@ -375,6 +375,10 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
           || wanted.has(drop)));
     }
     const held = count(observation, product);
+    // Leave space in the stack for loose drops. An explicit gather or
+    // recipe deficit still uses plants when more supplies are required.
+    if (target.action === 'PICK' && !wanted.has(product) && orders.standing_orders?.[product] === 'unlimited'
+      && (product === 'twigs' && held >= 32 || product === 'cutgrass' && held >= 36)) continue;
     const food = lowFood && orders.standing_orders?.[product] == null && forageFood(observation, product);
     const quantity = cap || pigHead ? 2 : target.count ?? 1;
     if (!product || !canCarry(observation, product, quantity, true)
@@ -1493,12 +1497,15 @@ function planSurvivalStep(observation, goal, memory = {}) {
     return route && command('move_to', { x: route.x, z: route.z }, reason, { navigation: route });
   }
 
-  function wormholeShortcut(destination) {
+  function wormholePaths(destination) {
     const origin = observation.player;
-    const paths = list(memory.navigation?.wormholes).flatMap(([a, b]) => [[a, b], [b, a]])
+    return list(memory.navigation?.wormholes).flatMap(([a, b]) => [[a, b], [b, a]])
       .map(([entry, exit]) => ({ entry, cost: distance(origin, entry) + distance(exit, destination) }))
       .filter(path => path.cost + 32 < distance(origin, destination)).sort((a, b) => a.cost - b.cost);
-    for (const path of paths) {
+  }
+
+  function wormholeShortcut(destination) {
+    for (const path of wormholePaths(destination)) {
       const plan = approachWormhole(path.entry, 'Take the mapped wormhole shortcut to the known destination.');
       if (plan) return plan;
     }
@@ -1509,18 +1516,35 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const navigation = memory.navigation;
     const wanted = deficits.find(deficit => deficit.amount > 0)?.prefab ?? 'exploration';
     const need = resourceNeed(wanted);
+    const searched = list(navigation?.searched).filter(entry => entry.need === need);
     if (observation.world?.shard === 'surface' && !assessBaseSite && !chain.includes('recipe:torch')
       && (observation.player.sanity?.current ?? 100) > 25) {
-      const wormholes = list(observation.structures).filter(t => t.prefab === 'wormhole' && t.travel_available
-        && !list(navigation?.wormholes).some(link => link.some(endpoint => distance(endpoint, t) < 0.5)))
+      const untried = t => t.prefab === 'wormhole' && validPoint(t)
+        && !list(navigation?.wormholes).some(link => link.some(endpoint => distance(endpoint, t) < 0.5));
+      const wormholes = list(observation.structures).filter(t => untried(t) && t.travel_available)
         .sort((a, b) => distance(observation.player, a) - distance(observation.player, b));
       for (const mouth of wormholes) {
         const plan = approachWormhole(mouth, 'Explore beyond the untried wormhole and map its partner on arrival.');
         if (plan) return plan;
       }
+      // An earlier sighting can open a new biome after the local search
+      // runs dry. Return by a witnessed pair if that shortens the walk.
+      // Approach by position only. Jumping always requires a live mouth.
+      if (['meat','goldnugget','pigskin','livinglog'].includes(wanted) && searched.length >= 3
+        && observation.world.phase === 'day' && observation.player.sanity?.current >= 85
+        && !hungry(observation, 50) && healthyLight(observation)) {
+        const routes = list(navigation?.structures).filter(t => untried(t) && distance(observation.player, t) > 35
+          && !hazardAtLanding(observation, navigation, t))
+          .map(mouth => wormholePaths(mouth)[0] ?? { entry: mouth, cost: distance(observation.player, mouth) })
+          .filter(p => p.cost <= 320 && p.cost / 6 + 25 < observation.world.time_to_night)
+          .sort((a,b) => a.cost - b.cost);
+        for (const path of routes) {
+          const plan = approachWormhole(path.entry, `Reacquire the untried wormhole after searching for ${wanted}.`);
+          if (plan) return plan;
+        }
+      }
     }
     const visited = [...list(memory.visited), ...list(navigation?.nodes)];
-    const searched = list(navigation?.searched).filter(entry => entry.need === need);
     const failed = candidate => list(memory.failed_moves).some(previous => distance(candidate, previous) < 5);
     const freshFrontiers = list(observation.fog_frontiers).filter(validPoint);
     const banks = list(observation.map_samples).filter(p => p.native_route && p.passable && !p.web);
@@ -1637,7 +1661,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         livinglog: { forest: 26, rocky: -18 },
         meat: { savanna: 20, rocky: 14 },
       };
-      return (preferences[need]?.[terrain] ?? 0) + (candidate.road === true ? 6 : 0);
+      return ((preferences[wanted] ?? preferences[need])?.[terrain] ?? 0) + (candidate.road === true ? 6 : 0);
     };
     const rank = (candidate, discovery, cost) => {
       const searchedCount = searched.filter(entry => entry.sector === searchSector(candidate)).reduce((sum, entry) => sum + entry.visits, 0);

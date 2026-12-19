@@ -488,6 +488,25 @@ copies of both day-7 saves in pair 12.
   no hostile attack, safe stationary handoff, complete kit, fresh
   autonomous success or training readiness.
 
+## Rush 02, fresh development world
+
+Before joining, try the same native rules with a stronger departure kit.
+The original surface trace saw a wormhole at 08:15:30. Wilson used it
+at 08:40:06 on day 4 after returning through another pair. The search
+also had 52 twigs in hand on day 3. Trial changes for this opening:
+
+* Meat uses the savanna and rocky search preferences. Previously the
+  general food category took priority and penalized rocky terrain.
+* After three searched sectors and no reachable objective, try an
+  earlier unpaired wormhole in daylight when fed, lit and sane. Cost
+  one witnessed shortcut and reacquire a live entrance for each jump.
+* Leave stack space above 32 twigs and 36 grass when foraging plants on
+  unlimited orders. Loose items and explicit demand retain priority.
+* Preserve the full first attempt as one world group regardless of the
+  outcome. Evaluate stock and time at science, descent and the Guardian.
+  The survival, navigation, play, runner, arrival and maze tests passed
+  349/349 before the opening.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
