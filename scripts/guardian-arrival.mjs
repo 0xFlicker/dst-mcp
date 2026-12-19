@@ -38,11 +38,13 @@ export async function watchGuardianArrival(server, { call, signal, onArrival, on
     if (guardian && !signal.aborted && !server.stopping) {
       const stop = await call('dst_stop', { expected_session: state.session });
       if (!stop.id) throw new Error('The native stop request returned no action ID.');
-      // Give the native command one exchange window. The save still takes
-      // priority if the acknowledgment is delayed.
-      const acknowledgment = await call('dst_action_status', { id: stop.id, wait_ms: 300 })
+      // One exchange can dispatch a stop and the next can deliver its
+      // receipt. Keep listening during shutdown without delaying the save.
+      const receipt = call('dst_action_status', { id: stop.id, wait_ms: 1500 })
         .catch(error => ({ error: error.message }));
+      await Promise.race([receipt, delay(300, null, { ref: false })]);
       const result = await server.request({ op: 'shutdown', id: `guardian-${stop.id}` });
+      const acknowledgment = await receipt;
       const { player, world, inventory } = state.observation;
       const arrival = { session: state.session, observation_seq: state.observation_seq, stock: expeditionStock(state.observation),
         player, world, guardian, equipment: inventory?.equipped, stop: acknowledgment.action ?? acknowledgment, result };

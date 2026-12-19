@@ -403,7 +403,11 @@ Open [replay.html](scripts/replay.html) locally in a browser. Drop in the OBS
 video, exported frames and either `expedition-observations.jsonl` or a periodic
 `incident.json` from that recording. An incident estimates the origin within
 its capture window. Without a clock file, enter the recording's UTC start.
-Choose **Risks** for damage, low resources and defense. Use the arrow keys
+Use **Jump to a milestone** for the first observed kit, cave, web and
+Guardian events on each leg. On a resumed recording, the first observed
+item may have been acquired earlier. **Risks** includes damage, low
+resources, defense, Guardian targeting and the first recorded hostile
+attack cue. Use the arrow keys
 to step through observations. Shift and an arrow skip five seconds. Speed
 ranges from 0.25× to 10×. Files stay on the machine.
 

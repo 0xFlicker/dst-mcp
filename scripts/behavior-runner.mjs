@@ -84,7 +84,7 @@ function stock(o, prefab) {
   return (o.inventory.counts[prefab] ?? 0) + (o.inventory.beard?.counts?.[prefab] ?? 0);
 }
 
-function sightings(o) {
+function sightings(o, guardian) {
   const result = kit.filter(name => o.inventory?.counts && stock(o, name) > 0);
   const seen = new Set(o.structures?.map(x => x.prefab));
   for (const name of ['researchlab', 'researchlab2', 'cave_entrance', 'cave_entrance_open', 'lichen', 'monkeybarrel', 'dropperweb']) {
@@ -93,7 +93,6 @@ function sightings(o) {
   if (o.world.shard === 'caves') {
     result.push('underground');
     if (/^BRICK(?:_GLOW)?$/.test(o.terrain?.terrain_type)) result.push('brick_footing');
-    const guardian = o.mobs?.find(m => m.prefab === 'minotaur' && m.target_id && m.dead === false);
     if (guardian) result.push('seen_minotaur');
     if (guardian?.guardian_approach === true) result.push('living_guardian');
   }
@@ -210,7 +209,6 @@ function summarize(rows, tier, replay, onIdle) {
     }
     if (p.movement_prediction) execution.prediction_on_samples++;
     const frame = sample(o, t, command ?? o.active_command);
-    if (replay != null) writeSync(replay, (execution.living_samples ? ',\n' : '[\n') + JSON.stringify(frame));
     execution.living_samples++;
     const key = w.shard + '/' + w.id;
     if (!maps.has(key)) maps.set(key, maps.size + 1);
@@ -230,12 +228,29 @@ function summarize(rows, tier, replay, onIdle) {
     dayRow.samples++;
     dayRow.end = utc(t);
     for (const stat of ['hp', 'hunger', 'sanity']) dayRow[stat] = frame[stat];
-    for (const name of sightings(o)) {
+    const guardian = w.shard === 'caves' && o.mobs?.find(m => m.prefab === 'minotaur' && m.target_id && m.dead === false);
+    if (guardian) {
+      frame.guardian = {
+        connected: guardian.guardian_approach === true,
+        targeting: guardian.targeting_player === true,
+        distance: Number.isFinite(guardian.distance) ? guardian.distance : undefined,
+      };
+      // The native trace is a rolling history. Annotate only the first
+      // observation of a hostile windup in this segment, never each tick.
+      if (!segment.first_seen.guardian_windup && Array.isArray(o.local_control?.trace) && o.local_control.trace.some(e =>
+        e.event === 'attack_commit' && e.target_id === guardian.target_id)) {
+        segment.first_seen.guardian_windup = { day: w.day, at: utc(t) };
+        frame.windup = true;
+      }
+    }
+    for (const name of sightings(o, guardian)) {
       if (segment.first_seen[name]) continue;
+      (frame.first ??= []).push(name);
       segment.first_seen[name] = { day: w.day, at: utc(t) };
       if (['underground', 'seen_lichen', 'brick_footing', 'living_guardian'].includes(name))
         segment.first_seen[name].stock = expeditionStock(o);
     }
+    if (replay != null) writeSync(replay, (execution.living_samples > 1 ? ',\n' : '[\n') + JSON.stringify(frame));
     previous = { frame, observation: o, managed: task || play };
   }
   endIdle();

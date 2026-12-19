@@ -53,6 +53,9 @@
   dl { display:grid; grid-template-columns:1fr 1fr 1fr; margin:14px 0 8px; gap:5px }
   dd { margin:0; font-size:24px; line-height:1.25 }
   #events { display:grid; gap:3px; margin-top:10px }
+  #highlights { width:100%; margin-top:12px; color:var(--gold) }
+  #guardian { color:var(--gold); margin-top:6px }
+  #guardian:empty { display:none }
   #events button { text-align:left; padding:7px; font-size:13px; background:transparent; border-color:transparent; overflow-wrap:anywhere }
   #events button:hover, #events [aria-current=true] { background:#373027; border-color:var(--line) }
   #events time { color:var(--gold); font-family:monospace; margin-right:9px }
@@ -125,6 +128,7 @@
         <div><dt>Sanity</dt><dd id="sanity" class="sanity">—</dd></div>
       </dl>
       <div id="state">No observation</div>
+      <div id="guardian"></div>
       <small id="age"></small>
     </div>
     <div>
@@ -134,6 +138,7 @@
           <option value="all">All</option><option value="risk">Risks</option><option value="actions">Actions</option>
         </select>
       </div>
+      <select id="highlights" aria-label="Jump to a milestone" disabled><option>Jump to a milestone</option></select>
       <div id="events" class="sub">Load a trace to jump to events.</div>
     </div>
     <div class="clock">
@@ -203,6 +208,14 @@ function parseClock(text, incident) {
   if (!finite(start)) throw Error('No active OBS recording timestamps in the observations file.');
   return { start, samples };
 }
+const highlights = new Map(Object.entries({
+  seen_researchlab:'Science machine', seen_researchlab2:'Alchemy engine',
+  backpack:'Backpack', footballhat:'Helmet', hambat:'Ham bat', lantern:'Lantern',
+  seen_cave_entrance:'Sinkhole', seen_cave_entrance_open:'Open sinkhole',
+  underground:'In caves', seen_lichen:'Lichen', brick_footing:'On brick',
+  seen_monkeybarrel:'Monkey barrel', seen_dropperweb:'Dropper web',
+  seen_minotaur:'Guardian in view', living_guardian:'Connected Guardian approach',
+}));
 function eventsFor(rows, gap) {
   const result = [];
   for (const [i, row] of rows.entries()) {
@@ -215,6 +228,12 @@ function eventsFor(rows, gap) {
       if (finite(row.hunger) && row.hunger <= 15 && prev.hunger > 15) add('risk', 'Hunger ≤ 15');
       if (finite(row.sanity) && row.sanity <= 60 && prev.sanity > 60) add('risk', 'Sanity ≤ 60');
     }
+    if (Array.isArray(row.first)) for (const key of row.first) {
+      if (highlights.has(key) && !(key === 'seen_minotaur' && row.guardian?.connected))
+        add('milestone', highlights.get(key));
+    }
+    if (row.guardian?.targeting && !prev?.guardian?.targeting) add('risk','Guardian targeting Wilson');
+    if (row.windup === true) add('risk','Guardian attack cue');
     if (row.mode === 'defense' && prev?.mode !== row.mode) add('risk', 'Defense');
     if (row.verb && row.verb !== prev?.verb) add('actions', row.verb);
   }
@@ -277,6 +296,9 @@ function update(ms) {
   $('position').textContent = finite(row?.x) && finite(row.z) ? 'X ' + row.x.toFixed(1) + '    Z ' + row.z.toFixed(1) : 'No position';
   for (const field of ['hp','hunger','sanity']) $(field).textContent = finite(row?.[field]) ? +row[field].toFixed(1) : '—';
   $('state').textContent = row ? [row.verb, row.mode].filter(Boolean).join(' · ') || 'Observed' : 'No observation';
+  const g = row?.guardian;
+  $('guardian').textContent = g ? [g.connected ? 'Guardian on approach' : 'Guardian in view',
+    finite(g.distance) && g.distance.toFixed(1) + ' units', g.targeting && 'Targeting Wilson'].filter(Boolean).join(' · ') : '';
   $('age').textContent = row ? new Date(row.t).toISOString().slice(11,23) + ' UTC · ' + age + ' ms ago' : '';
   $('prev').disabled = !(rows[atOrBefore(rows,t-1)]?.t >= origin);
   $('next').disabled = !(rows[i + 1]?.t <= origin + duration);
@@ -309,6 +331,11 @@ function refresh() {
   $('scrub').max = duration;
   $('scrub').disabled = !duration;
   events = eventsFor(rows, gap).filter(e => e.t >= origin && e.t <= origin + duration);
+  const jumps = $('highlights');
+  jumps.replaceChildren(new Option('Jump to a milestone',''));
+  for (const e of events) if (e.kind === 'milestone')
+    jumps.add(new Option(stamp(e.t - origin,false) + ' · ' + e.label, String(e.t - origin)));
+  jumps.disabled = jumps.length === 1;
   applyFilter();
   draw();
   update(finite(video.duration) ? video.currentTime * 1000 : 0);
@@ -372,6 +399,10 @@ $('jump').onsubmit = e => {
 };
 $('scrub').oninput = e => seek(Number(e.target.value));
 $('filter').onchange = applyFilter;
+$('highlights').onchange = e => {
+  if (e.target.value !== '') seek(Number(e.target.value));
+  e.target.selectedIndex = 0;
+};
 $('speed').onchange = e => { video.playbackRate = Number(e.target.value); };
 video.onloadedmetadata = () => { video.playbackRate = Number($('speed').value); refresh(); };
 video.onerror = () => { $('error').textContent = 'Video unavailable. Select a browser-supported OBS recording.'; };

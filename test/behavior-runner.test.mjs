@@ -124,6 +124,23 @@ test('the Guardian marker and dead creatures never count as a living approach, d
   assert.deepEqual(scorecard.map(row => [row.leg, row.map, row.ghost]), [[1, 1, true], [2, 1, false]]);
 });
 
+test('replay distinguishes a sighting, connection, pursuit and hostile windup without leaking target IDs', t => {
+  const mob = { prefab: 'minotaur', target_id: 'sensitive', distance: 14, dead: false };
+  const row = (t, changes, target_id) => frame(t, { shard: 'caves', observation: {
+    mobs: [{ ...mob, ...changes }], local_control: { trace: [{ event: 'attack_commit', target_id }] },
+  } });
+  const connected = { guardian_approach: true, targeting_player: true };
+  const { trace, replay } = fixture(t,[row(0,{},'other'),row(250,connected,'other'),
+    row(500,connected,mob.target_id),row(750,connected,mob.target_id)]);
+  const report = analyzeTrace({ trace,replay });
+  const frames = JSON.parse(readFileSync(replay));
+  assert.deepEqual(frames.map(r=>r.first), [['underground','seen_minotaur'],['living_guardian'],undefined,undefined]);
+  assert.deepEqual(frames[1].guardian, { connected: true, targeting: true, distance: 14 });
+  assert.deepEqual(frames.map(r=>!!r.windup), [false,false,true,false]);
+  assert.equal(report.milestones[0].first_seen.guardian_windup.at, at(500));
+  assert.doesNotMatch(JSON.stringify([frames,report]), /sensitive/);
+});
+
 test('transfers into beard storage are not charged as food consumption', t => {
   const { trace } = fixture(t, [
     command(0, 'a', 'beard_transfer'),

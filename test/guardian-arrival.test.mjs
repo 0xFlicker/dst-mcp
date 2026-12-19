@@ -54,6 +54,31 @@ test('verified arrival stops the observed session, saves both owned shards, and 
   assert.deepEqual(calls, ['status', 'dst_observe', 'dst_stop', 'dst_action_status', 'shutdown', 'evidence']);
 });
 
+test('an outstanding stop can be acknowledged during paired shutdown without delaying it', async () => {
+  const saved = { saved: true, shards: { Master: { snapshot: 'master' }, Caves: { snapshot: 'caves' } } };
+  const pending = Promise.withResolvers();
+  const limit = setTimeout(() => pending.reject(new Error('Shutdown waited for the stop receipt')), 1200);
+  const server = { shards: [{}, {}], async request({ op }) {
+    if (op === 'status') return { Caves: { world_id: 'owned' } };
+    clearTimeout(limit);
+    pending.resolve({ action: { id: 'late', status: 'succeeded', result: { stopped: true } } });
+    return saved;
+  } };
+  const arrival = await watchGuardianArrival(server, {
+    signal: new AbortController().signal,
+    async call(name, args) {
+      if (name === 'dst_observe') return sighting;
+      if (name === 'dst_stop') return { id: 'late' };
+      assert.equal(args.id, 'late');
+      assert.ok(args.wait_ms > 300);
+      return pending.promise;
+    },
+    async onArrival() {},
+  });
+  assert.equal(arrival.result, saved);
+  assert.equal(arrival.stop.result.stopped,true);
+});
+
 test('arrival stays armed after multiple MCP read timeouts and stops only on a fresh observation', async () => {
   const saved = { saved: true, shards: { Master: { snapshot: 'master' }, Caves: { snapshot: 'caves' } } };
   const server = { shards: [{}, {}], async request({ op }) {
