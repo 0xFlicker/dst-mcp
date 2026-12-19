@@ -343,6 +343,30 @@ east. These are replay choices. The directional crossing above was the
 result of an explicit western goal. Retry 2 starts from separate verified
 copies of both day-7 saves in pair 12.
 
+### Rush 01, second known-map retry, part 1
+
+* Clean `d0de57bec9a37ed8112e0b321756e37a3004787a`, Windows 0.19.15,
+  UTC 11:41:20–11:57:04. Resumed from a verified copy of the paired day 7
+  snapshot 12. Withdrew six carrots and cooked seven green caps after
+  repositioning by the fire. Collected ten lichen and up to twenty bulbs.
+  Day 8 at 11:53:48.362, first BRICK underfoot at 132 HP, 148 hunger,
+  129 sanity, 240.625 packed, 16 bulbs. Two cooked caps brought sanity to
+  159. The eastern spiral reached the military junction at 11:54:27.
+* At 11:54:34.174 a completed move was followed by the next bridge command
+  five milliseconds later. The local encounter trace shows a damaged rook
+  winding up 3.42 units away (frame 1). The controller entered full
+  avoidance at the handoff. It circled the west pocket twice and crossed
+  the eastern room. The last living sample on day 9 had 94 HP, 131 hunger
+  and 138 sanity. Both shards saved and exited cleanly. Archived pair 16.
+  No maze or Guardian in this segment. Of 109 walks, 95 succeeded, five
+  failed and nine were cancelled. Observed clear idle was 187.483 s out of
+  904.667 s. No ghost, prediction, manual takeover or report gap.
+* The 0.19.16 test reproduces the interrupted handoff and checks that a
+  committed charge still prompts a sidestep. A separate two-rook case
+  tests the open lane, transverse charge, resumption and station buffer.
+  Live checks pending. The absent replacement bat stock, gold tools and
+  living logs remain expedition kit shortfalls.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

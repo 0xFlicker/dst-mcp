@@ -533,6 +533,72 @@ do
     assert(not f.actor.encounter and f.outcome=="disengaged","Resume the useful walk when the charge clears")
 end
 
+for _,station in ipairs({false,true}) do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.goal,f.passing,f.protected_station={x=14,z=0},true,station
+    local left=f.add("rook_nightmare",5,6)
+    local right=f.add("rook_nightmare",5,-6)
+    left.anim,right.anim="walk_loop","walk_loop"
+    f.tick()
+    if station then
+        assert(#f.moves>0 or f.actor.encounter,"Keep the full buffer by an ancient station")
+    else
+        assert(#f.moves==0 and not f.actor.encounter,
+            "Two approaching rooks must leave an open twelve-unit passage traversable")
+        left.anim="paw_loop"
+        left.Transform.GetRotation=function() return 90 end
+        f.tick(0.2)
+        assert(#f.moves==1 and f.moves[1].x<2 and #f.strikes==0,
+            "A projected charge crossing the path must still interrupt the click")
+        left.anim,left.z,right.z="atk_skid",-12,-10
+        f.player.x,f.player.z=f.moves[1].x,f.moves[1].z
+        f.tick(0.2)
+        assert(f.resumed and not f.actor.encounter and #f.strikes==0,
+            "Resume the same walk as soon as the lane reopens")
+    end
+end
+
+-- A 0.1s client scan can fall between the previous receipt and the next click.
+-- A charge that commits during that gap still needs its own sidestep.
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    local rook=f.add("rook_nightmare",-3.4,0)
+    rook.anim,rook.frame="atk_pre",1
+    f.recent_walk=true
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0,
+        "A rook winding up during the waypoint handoff must not start an open-ended flight")
+    rook.anim="paw_loop"
+    f.tick(0.12)
+    local step=f.moves[1]
+    assert(step and math.abs(step.z)>3 and #f.strikes==0 and f.actor.encounter.rook_passage,
+        "The charge must still trigger a cross-lane sidestep before the next click")
+    f.player.x,f.player.z=step.x,step.z
+    rook.anim="atk_skid"
+    f.tick(0.12)
+    assert(not f.actor.encounter and f.outcome=="disengaged")
+end
+
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.recent_walk=true
+    local bishop=f.add("bishop_nightmare",-8,2)
+    bishop.anim="walk_loop"
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0,
+        "A trailing bishop cannot interrupt an otherwise clear waypoint handoff")
+    f.recent_walk=false
+    f.tick(0.2)
+    assert(f.actor.encounter.clockwork_escape and #f.moves==1,
+        "With no more clicks, the idle survivor must disengage")
+end
+
 do
     local f=fixture()
     G.TheWorld.HasTag=function(_,tag) return tag=="cave" end

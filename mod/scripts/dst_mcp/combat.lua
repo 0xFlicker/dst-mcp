@@ -211,7 +211,8 @@ DST_MCP_Combat = function(api)
     end
     local function cave_rook_travel(mob)
         return mob.prefab=="rook_nightmare" and G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
-            and api.travel_goal and api.travel_goal()~=nil and api.rook_passage_allowed and api.rook_passage_allowed(mob)
+            and (api.travel_goal and api.travel_goal()~=nil or api.recent_walk and api.recent_walk())
+            and api.rook_passage_allowed and api.rook_passage_allowed(mob)
     end
     local function cave_knight_travel(mob)
         if mob.prefab~="knight_nightmare" or not G.TheWorld.HasTag or not G.TheWorld:HasTag("cave") or not api.travel_goal then return false end
@@ -247,6 +248,10 @@ DST_MCP_Combat = function(api)
             local animation,frame=cue(mob)
             return (animation=="atk_pre" or animation=="atk" and (not frame or frame<=14))
                 and targeting(mob,player) and player:GetDistanceSqToInst(mob)<5^2
+        end
+        if not self.encounter and mob.prefab=="bishop_nightmare" and G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
+            and api.recent_walk and api.recent_walk() and not mob:HasTag("attack") then
+            return false
         end
         if (mob.prefab=="killerbee" or mob.prefab=="merm" or spiders_to_pass[mob.prefab] and not self.encounter) and api.travelling() then return false end
         if targeting(mob, player) then return true end
@@ -1596,7 +1601,9 @@ DST_MCP_Combat = function(api)
                 if locked and (profile.rook or profile.slurper or mob.prefab=="pigman") then
                     anim,frame=cue(mob,mob.prefab=="pigman" and mob:HasTag("monster"))
                 end
-                local charge = (profile.rook and anim=="paw_loop" or profile.slurper and slurper_strike_window(anim,frame)
+                local passing_rook = locked and flag=="ignore" and profile.rook and cave_rook_travel(mob)
+                local charge = (profile.rook and anim=="paw_loop" or passing_rook and anim=="atk"
+                    or profile.slurper and slurper_strike_window(anim,frame)
                     or anim=="were_atk_pre" or anim=="were_atk")
                 if locked and charge and gap<14 and gap>0.01 then
                     -- Stage the committed path toward Wilson as well as the attacker's current footprint.
@@ -1604,7 +1611,8 @@ DST_MCP_Combat = function(api)
                     local angle=mob.Transform:GetRotation()*math.pi/180
                     local vx,vz=math.cos(angle),-math.sin(angle)
                     for offset=2,10,2 do
-                        hazards[#hazards+1]={x=x+offset*vx,z=z+offset*vz,radius=2.5,id=mob.GUID,prefab=mob.prefab}
+                        hazards[#hazards+1]={x=x+offset*vx,z=z+offset*vz,radius=passing_rook and 3 or 2.5,
+                            id=mob.GUID,prefab=mob.prefab,passing_rook=passing_rook}
                     end
                 end
                 if profile.shadow and gap<=18 then
@@ -1615,8 +1623,8 @@ DST_MCP_Combat = function(api)
                 end
                 if flag=="safe" or locked or attacking then
                     local x,_,z=mob.Transform:GetWorldPosition()
-                    local radius = flag=="safe" and 12 or attacking and (profile.rook and 13 or profile.bishop and 12 or 4.5) or 1.5
-                    hazards[#hazards+1]={x=x,z=z,radius=radius,id=mob.GUID,prefab=mob.prefab}
+                    local radius = passing_rook and 4.5 or flag=="safe" and 12 or attacking and (profile.rook and 13 or profile.bishop and 12 or 4.5) or 1.5
+                    hazards[#hazards+1]={x=x,z=z,radius=radius,id=mob.GUID,prefab=mob.prefab,passing_rook=passing_rook}
                     if locked then foes[#foes+1]=mob end
                 end
                 if reason=="prefab override" or reason=="target override" then
@@ -1634,7 +1642,10 @@ DST_MCP_Combat = function(api)
         end
         if #foes>=2 then
             for _,h in ipairs(hazards) do
-                if (profiles[h.prefab] or {}).rook or h.prefab=="monkey" or #foes>=4 and spiders_to_pass[h.prefab] then h.radius=12 end
+                -- In transit use a rook's body and projected charge lane. Inflating
+                -- every point on that lane to aggro range can close both exits.
+                if (profiles[h.prefab] or {}).rook and not h.passing_rook or h.prefab=="monkey"
+                    or #foes>=4 and spiders_to_pass[h.prefab] then h.radius=12 end
             end
         end
         for _,f in ipairs(api.active_fissures(px,pz,vicinity)) do
