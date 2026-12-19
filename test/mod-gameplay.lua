@@ -1682,6 +1682,48 @@ do
         "Close committed strike did not prioritize a direct outward dodge")
     stop("anchor-impact"); bird.x,bird.animation,bird.tags.attack=2,"idle",false
 
+    -- A recovery step also sets up the next close-range radial bait.
+    -- Stay away from a second visible nest without stepping onto water.
+    do
+        local map=G.TheWorld.Map
+        local normal=map.IsPassableAtPoint
+        local other=entity(2394,"tallbirdnest",2,-10)
+        local pursuer=enemy(2395,"tallbird")
+        pursuer.x=16
+        pursuer.replica.combat.GetTarget=function() return player end
+        local function step(id,z,visible,blocked,joined)
+            px,pz,other.z,other.visible=0,0,z,visible
+            nearby={bird,nest,other}
+            if joined then nearby[#nearby+1]=pursuer end
+            exchange({id=id,verb="attack",args={target_id="2300"}})
+            player_tags.attack=true; C.advance(0.1); C.frame()
+            if blocked then map.IsPassableAtPoint=function(_,x,_,z) return z<=0 end end
+            bird.animation="hit"; C.advance(0.2); C.frame()
+            local action=dispatched[#dispatched]
+            map.IsPassableAtPoint=normal
+            player_tags.attack,bird.animation=false,"idle"
+            assert(action.action==G.ACTIONS.WALKTO and action.pos and math.abs(action.pos.z)>0.1,id)
+            stop(id)
+            return action.pos.z
+        end
+        assert(step("nest-south",-10,true)>0 and step("nest-north",10,true)<0,
+            "A close recovery step aimed the next radial bait toward a visible second nest")
+        assert(step("nest-hidden",-10,false)<0,"An unseen nest affected the escape direction")
+        assert(step("nest-water",-10,true,true)<0,"Nest preference overrode impassable ground")
+        assert(step("nest-group",-10,true,false,true)<0,"Prioritized a nest during a group fight")
+
+        bird.x=6
+        nearby={bird,pursuer}
+        exchange({id="pursuing-handoff",verb="attack",args={target_id="2300"}})
+        bird.tags.isdead,pursuer.x=true,1.1
+        C.advance(0.5); C.frame()
+        local next_bird=pending("pursuing-handoff").observation.local_control.encounter
+        assert(next_bird.target_id=="2395" and next_bird.phase=="bait" and next_bird.attempts==0,
+            "A second bird already in melee got an unsafe opening swing")
+        bird.tags.isdead,bird.x=false,2
+        stop("pursuing-handoff")
+    end
+
     -- With room to maneuver, bait can turn at most45 degrees away from the
     -- outward vector. A valid chosen route persists while the bird pursues.
     bird.x,bird.animation,bird.tags.attack,bird.frame=5,"atk_pre",true,0

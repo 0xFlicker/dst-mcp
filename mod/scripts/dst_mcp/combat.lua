@@ -426,7 +426,7 @@ DST_MCP_Combat = function(api)
         end
         return false
     end
-    local function recovery_step(e, mobs, struck, target, px, pz)
+    local function recovery_step(e, mobs, struck, target, px, pz, vicinity)
         local dx,dz=px-struck.x,pz-struck.z
         local gap=distance(0,0,dx,dz)
         if gap<=0.1 then return false end
@@ -442,8 +442,27 @@ DST_MCP_Combat = function(api)
         for _,other in ipairs(mobs) do
             if other~=struck.entity then others[#others+1]=other end
         end
-        for _,side in ipairs({1,-1}) do
-            local c,s=math.cos(angle),side*math.sin(angle)
+        local c,sine,first=math.cos(angle),math.sin(angle),1
+        if target.prefab=="tallbird" and e.anchor_source=="visible_nest" and #others==0 then
+            -- At melee range the next bait is radial. Rank the two short
+            -- recovery steps by how far that retreat stays from other nests.
+            local scale=profiles.tallbird.bait_range/gap
+            local cx,cz=struck.x+dx*c*scale,struck.z+dz*c*scale
+            local tx,tz=-dz*sine*scale,dx*sine*scale
+            local left,right=math.huge,math.huge
+            for _,nest in ipairs(vicinity) do
+                if nest.prefab=="tallbirdnest" and api.visible(nest) then
+                    local x,_,z=nest.Transform:GetWorldPosition()
+                    if x~=e.anchor_x or z~=e.anchor_z then
+                        left=math.min(left,distance(cx+tx,cz+tz,x,z))
+                        right=math.min(right,distance(cx-tx,cz-tz,x,z))
+                    end
+                end
+            end
+            if right>left then first=-1 end
+        end
+        for _,side in ipairs({first,-first}) do
+            local s=side*sine
             local x,z=struck.x+dx*c-dz*s,struck.z+dx*s+dz*c
             if ground(px,pz,x,z,lights,target.prefab=="mole")
                 and not api.escape_webbed(x,z) and api.clearance(others,px,pz,x,z)
@@ -2432,7 +2451,9 @@ DST_MCP_Combat = function(api)
                     clear_swing(e,"Observed target death; hand off")
                 end
                 target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0; e.opening_wait=nil
-                if target.nightmare_monkey then e.opening = false end
+                if target.nightmare_monkey or target.prefab=="tallbird" and target.targeting then
+                    e.opening=false
+                end
                 phase(e,"approach","next encounter participant")
             elseif cave and target and target.nightmare_monkey and target.targeting and not target.dead
                 and not e.job and not e.disengaging and t<e.deadline then
@@ -2729,7 +2750,7 @@ DST_MCP_Combat = function(api)
                         elseif final_tallbird_swing and e.trial_recovery~="natural" then
                             maneuver="natural_before_bait"
                         elseif e.trial_recovery=="step" then
-                            maneuver=recovery_step(e,mobs,struck,target,px,pz) and "step" or "step_unavailable"
+                            maneuver=recovery_step(e,mobs,struck,target,px,pz,vicinity) and "step" or "step_unavailable"
                             if maneuver=="step" then e.trial_step={x=px,z=pz,at=t,swing_id=e.attempts} end
                         elseif e.trial_recovery=="swap" then
                             local ok, requested = dispatch(e,api.trial_swap)
@@ -2744,7 +2765,7 @@ DST_MCP_Combat = function(api)
                         local recovery="hold_position"
                         -- Take a short step around the target without giving up melee
                         -- reach. A WALKTO at Wilson's feet also releases the swing.
-                        if not incoming and recovery_step(e,mobs,struck,target,px,pz) then recovery="step" else api.stop() end
+                        if not incoming and recovery_step(e,mobs,struck,target,px,pz,vicinity) then recovery="step" else api.stop() end
                         event("hit_recovery_cancel",{target_id=tostring(e.swing_target_id),maneuver=recovery,
                             evidence=e.swing_registered and "axe_use" or "target_hit",ready_at=e.next_attack})
                         return
