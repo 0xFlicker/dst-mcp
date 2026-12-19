@@ -2,9 +2,9 @@
   "mode": "wrap",
   "loop": "campaign",
   "platform": "Windows Steam 768736",
-  "adapter": "0.19.21",
+  "adapter": "0.19.22",
   "target": "living equipped Wilson, connected Guardian approach, stop before combat, paired save before day 11",
-  "development": ["historical World 11", "historical World 18", "rush-01", "rush-02"],
+  "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03"],
   "validation": [],
   "locked_test": [],
   "fresh_pre_day_11_verified": false,
@@ -24,7 +24,8 @@
     "0.19.18": "531035d3e5858d7fe8d9fedb90d12bd9372c46f492270e05ffd47ef31e2cf161",
     "0.19.19": "1ebd0e93fd711a39694111394172efa229f9c5da91267b19f3f07f7dc1fa4499",
     "0.19.20": "8afad0dfd51a5f2ceba1e40a4112a0442020858814f049377e254ea93563b47e",
-    "0.19.21": "5f58e97c9e237d2c52801d77ae1170cdf7651662c7e4ee8d725d1330e04b3664"
+    "0.19.21": "5f58e97c9e237d2c52801d77ae1170cdf7651662c7e4ee8d725d1330e04b3664",
+    "0.19.22": "79e96fe3f13336c3e50588e528cd8c72bc6d7ba5287f16bcec8d899a15e7d533"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -46,7 +47,8 @@
     "rush-01-retry-9/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e",
     "rush-02-retry-1/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e",
     "rush-02-retry-2/1": "576927c7532d284f8982d7f54c3556847522b9c1a1a6137f2846fb26f0f91858",
-    "rush-02-retry-3/1": "cc0c19cf1c919c3dd5c8d593a9aeb74493a09b727513db15955f33d04c7f3b4e"
+    "rush-02-retry-3/1": "cc0c19cf1c919c3dd5c8d593a9aeb74493a09b727513db15955f33d04c7f3b4e",
+    "rush-03/1": "016a740a37fd195b3862a25f61fa7f8aaf0f74c2e72a2eb94cd0c5a04586dac6"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -70,7 +72,8 @@
     "rush-01-retry-9/1": "1f00f65b5911c8c1120d18bd6fe586f3859e5d801018852b3814d0af579720b1",
     "rush-02-retry-1/1": "f0a199ca2a4007706174378ccbbfedc5206240f185825452e85d32580b61e804",
     "rush-02-retry-2/1": "f0a199ca2a4007706174378ccbbfedc5206240f185825452e85d32580b61e804",
-    "rush-02-retry-3/1": "4b52e25d0d55d36bc3c90df89593efbb37107a4686412bf044338dd529bea272"
+    "rush-02-retry-3/1": "4b52e25d0d55d36bc3c90df89593efbb37107a4686412bf044338dd529bea272",
+    "rush-03/1": "4b52e25d0d55d36bc3c90df89593efbb37107a4686412bf044338dd529bea272"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
@@ -86,7 +89,8 @@
     "rush-01-retry-9": "One maze order from retry 5 pair 18 with isolated bridge map. Living Guardian on connected approach day 9.60795. HP 72, hunger 142, sanity 103, 169.8 packed. No damage or attack by Wilson. Stop succeeded, both saved pair 20. Targeted, not safe to resume. Incomplete kit.",
     "rush-02-retry-1": "Day 9 pair 10. Eastern station arm closed, escaped through clockworks and two nightmares with all 127 HP. Died pinned against the southern mud rim in a shadow monkey pack during wild. Pair 12 archived.",
     "rush-02-retry-2": "Restored pair 9. New northern Ruins route at full HP. Evaded two beaks into shadow monkeys, escaped one rim, then pinned by banquet chairs. Day 9.671 ghost at 124 hunger. Pair 12 saved. No Guardian.",
-    "rush-02-retry-3": "Supervised D8 retry from pair 9. D9.297 connected living Guardian 150 HP 119 hunger 62 sanity, native escape in wild, armed threats. Stopped and saved pair 12. No fresh, safety or autonomous maze credit."
+    "rush-02-retry-3": "Supervised D8 retry from pair 9. D9.297 connected living Guardian 150 HP 119 hunger 62 sanity, native escape in wild, armed threats. Stopped and saved pair 12. No fresh, safety or autonomous maze credit.",
+    "rush-03": "Fresh supervised, D3.622 live save #6 to fix a blocked pack. No rollback. 87 HP, three meat, fourteen skins. Pending resume."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

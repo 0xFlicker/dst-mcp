@@ -685,6 +685,44 @@ separate directories. Each archive verified. No Guardian in either.
   in the preceding chase. Checked all five linked clips and 4× speed.
   Full suite 620 passed, two platform skips. Training gate blocked.
 
+## Rush 03 · first surface session
+
+* Fresh supervised Wilson, Windows Steam 768736, Lag Compensation off.
+  Clean `c4338f1f7eecd4b9a2d1f0c0ffb5765383c92d4a`, adapter
+  0.19.22, 2026-12-19 15:35:37–15:56:29 UTC, OBS 08-35-37.
+  Character select, fresh day 1 surface, empty kit, 150/150/200.
+  Started with the Rush 02 shopping list. Later adjusted gold, skins
+  and hunt order, used directed waypoints past a stalled coast,
+  directed a pig head detour, and supervised the Tallbird approach.
+* Pickaxe before torch at day 1.23. Wilson made gold from nitre.
+  Killed a mole, picked up the morsel and recovered his bait.
+  First night pack, shovel and spear. From the first suit rope to the
+  finished suit, about 359 units walked in 85.914 seconds. Visible
+  grass just outside the kit search radius vanished in darkness.
+  Day 2, three pig houses and a Touch Stone site yielded 14 skins.
+  A third morsel funded one meat. Seven gold in the backpack.
+* On the hunt, saw a bird before crossing the nest on a long click,
+  but did not equip in time. Two retreats. 150 to 100 HP at 15:53:03,
+  then recovered 16 with wings. Normal planner put on the suit at
+  15:53:21 and equipped the spear. Three more hits cost 30 HP and 38%
+  of the suit. Kill confirmed at 15:54:01.611, 24 observed swings in
+  25 attempts. Meat 1 to 3 by 15:54:03.271 before returning for the bag.
+  No second nest in this fight. The two-nest change remains untested live.
+* Backpack landed 0.599974 units from a berry bush with clearance 0.6.
+  Repeated approaches and a supervised pickup failed even from the near
+  side. Saved latest pair 6, archived and checked both file sets. Last
+  living day 3.622 at 87/134/175 in the log suit, backpack still on the
+  ground. No rollback. 4,471 living samples, 38.051 clear idle seconds
+  of 1,214.167 observed. Non-stop receipts 482 successful, 8 failed,
+  58 cancelled. All eight attack commands succeeded. 620 tests passed,
+  two platform skips. Training gate blocked.
+* Before this run an offline controller comparison used the 48 poses
+  around 24 hit recovery steps in Rush 02. Assuming clear terrain, all
+  18 poses preceding the second bird's approach increased projected
+  clearance of its nest at the next bait, median 2.15 units. All six
+  two-bird poses preserved the original choice. This measures geometry.
+  Aggro and damage effects need a separate live result.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
