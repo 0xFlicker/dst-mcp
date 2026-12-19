@@ -603,6 +603,31 @@ separate directories. Each archive verified. No Guardian in either.
   passed only the restored entrance, one order, living sighting, no
   observed attack by Wilson or damage and paired save.
 
+## Rush 02 · day 9 replay
+
+* Clean `bfc26cbdf8beccb20885e03e9a1b7f4ceec252a0`, adapter
+  0.19.19, Windows Steam 768736, Lag Compensation off. UTC 14:39:35
+  to 14:43:10 on 2026-12-19, recording 07-39-35. Supervised retry 1,
+  both shards from archived pair 10. Day 9.091, 127 HP, 142 hunger,
+  70 sanity and eight blue caps. Exact position and stock checked.
+* The upper approach to the eastern station arm was passable, though
+  a knight engaged at the turn. Sighted a chasm across the eastern tip.
+  Autonomous flight drew a bishop, another knight and two nightmares.
+  Reached the return bridge at 14:41:14 with no damage. No controlled
+  comparison with the earlier fatal bishop route.
+* A second route toward southern mud was overtaken by native escape.
+  Up to 14 shadow monkeys targeted Wilson in wild. After one turn at the
+  rim he retained 91 HP. At the next turn he was pinned on the overhang.
+  No safe stop for healing. HP 7, hunger 115 and sanity 55 at 14:42:57.350.
+  Zero HP at 14:42:57.576, then ghost. No Guardian. 648 living samples,
+  21.297 clear idle seconds in 172.548 observed. Both shards saved
+  snapshot 12 and exited 0. Archive digests verified.
+* 409 targeted tests passed after limiting the incidental axe change to
+  an explicit pickaxe order. Replaying the opening observation at
+  12:57:16.570 with the recorded shopping list now proposes searching
+  for loose flint. The opening, earlier meat and bait pickup, and healing
+  changes remain pending live verification.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

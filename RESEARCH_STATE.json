@@ -41,7 +41,8 @@
     "rush-02/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
     "rush-01-retry-7/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e",
     "rush-01-retry-8/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e",
-    "rush-01-retry-9/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e"
+    "rush-01-retry-9/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e",
+    "rush-02-retry-1/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -62,7 +63,8 @@
     "rush-02/1": "eb733210417808160b9ad253b47a66283f19ea71d55beabaad9e9b768976e2d0",
     "rush-01-retry-7/1": "2c5931210bdd29883822f362f165d908598c57d75e8a16f364e4e193806920b0",
     "rush-01-retry-8/1": "2c5931210bdd29883822f362f165d908598c57d75e8a16f364e4e193806920b0",
-    "rush-01-retry-9/1": "1f00f65b5911c8c1120d18bd6fe586f3859e5d801018852b3814d0af579720b1"
+    "rush-01-retry-9/1": "1f00f65b5911c8c1120d18bd6fe586f3859e5d801018852b3814d0af579720b1",
+    "rush-02-retry-1/1": "f0a199ca2a4007706174378ccbbfedc5206240f185825452e85d32580b61e804"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
@@ -75,7 +77,8 @@
     "rush-02": "Fresh supervised. First dip day 4.27, lantern 4.39, descent 6.215. Lichen 8.10, first brick 8.68. Ghost 9.22 after bishop barrage at a chasm. Archived pair 12. No Guardian.",
     "rush-01-retry-7": "Known-map from retry 5 pair 18. One maze order went west. Blocked at webbed overhang. Alive with 73 HP, 143 hunger and 96 sanity at pair 20. No Guardian.",
     "rush-01-retry-8": "Retry 5 pair 18, isolated map memory. Supervised rescue from western inside bend. Eastern diagonal woke droppers. Ghost after repeated evasions. Archived pair 20. No Guardian.",
-    "rush-01-retry-9": "One maze order from retry 5 pair 18 with isolated bridge map. Living Guardian on connected approach day 9.60795. HP 72, hunger 142, sanity 103, 169.8 packed. No damage or attack by Wilson. Stop succeeded, both saved pair 20. Targeted, not safe to resume. Incomplete kit."
+    "rush-01-retry-9": "One maze order from retry 5 pair 18 with isolated bridge map. Living Guardian on connected approach day 9.60795. HP 72, hunger 142, sanity 103, 169.8 packed. No damage or attack by Wilson. Stop succeeded, both saved pair 20. Targeted, not safe to resume. Incomplete kit.",
+    "rush-02-retry-1": "Day 9 pair 10. Eastern station arm closed, escaped through clockworks and two nightmares with all 127 HP. Died pinned against the southern mud rim in a shadow monkey pack during wild. Pair 12 archived."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

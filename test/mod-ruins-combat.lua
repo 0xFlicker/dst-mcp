@@ -1191,6 +1191,52 @@ do
     assert(f.moves[3].z< -7, "Turn a second corner when the original outward half-plane is blocked")
 end
 
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.add("spider_dropper",-6,-1)
+    f.add("spider_dropper",-6,1)
+    f.blocked=function(x,z) return math.abs(x)>.25 or z<0 end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(f.moves[1] and f.moves[1].z>8)
+    f.player.tags.moving=true
+    f.player.x=.2
+    f.tick(1/30)
+    assert(#f.moves==1,"Keep the tangent after turning past a dropper web")
+    f.player.x,f.player.z=0,f.moves[1].z
+    f.goal={x=0,z=0}
+    f.tick()
+    assert(f.moves[#f.moves].z>f.player.z,"Avoid reversing into the droppers for the earlier waypoint")
+end
+
+-- At a rim, nearest clearance grows on the only exit. A more distant
+-- pursuer briefly gets closer. The same move must not engage another group.
+for _,scenario in ipairs({"pursuing","near","bystander","web","gap"}) do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.add("monkey",-1.5,-2.8).tags.nightmare=true
+    f.add("monkey",1,scenario=="near" and -3.5 or -6.9).tags.nightmare=true
+    if scenario=="bystander" then
+        local third=f.add("monkey",1,-7.5)
+        third.tags.nightmare,third.target=true,nil
+    end
+    f.blocked=function(x,z) return z>0.01 or scenario=="gap" and x>0 end
+    f.webbed=function(x) return scenario=="web" and x>0 end
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(#f.strikes==0)
+    if scenario=="pursuing" then
+        assert(#f.moves==1 and f.moves[1].x==4 and f.moves[1].z==0,"Slide along the revealed rim away from the nearest pursuer")
+        f.player.tags.moving=true
+        f.player.x=.1
+        f.tick(1/30)
+        assert(#f.moves==1 and f.actor.encounter.dodge_x==4,"Keep checking the short leg under the same clearance rule")
+    else
+        assert(#f.moves==0,"Unsafe rim shortcut: "..scenario)
+    end
+end
+
 for _,group in ipairs({false,true}) do
     local f=fixture()
     f.weapon="hambat"

@@ -156,6 +156,22 @@ DST_MCP_Combat = function(api)
         local replica = mob.replica and mob.replica.combat
         return replica and replica.GetTarget and replica:GetTarget() == player
     end
+    local function ground(px, pz, x, z, lights, escaping, pinned)
+        local group = self.encounter and self.encounter.monkey_group
+        local dx, dz = x-px, z-pz
+        local length_sq = dx*dx + dz*dz
+        if group and #group > 1 and length_sq > 0 then
+            for _, monkey in ipairs(group) do
+                local mx, _, mz = monkey.Transform:GetWorldPosition()
+                local along = math.max(0, math.min(1, ((mx-px)*dx + (mz-pz)*dz) / length_sq))
+                local start = (mx-px)^2 + (mz-pz)^2
+                local gap = (mx-px-along*dx)^2 + (mz-pz-along*dz)^2
+                local buffer = pinned and targeting(monkey,G.ThePlayer) and 4 or 8
+                if gap + 0.25 < math.min(buffer^2, start) then return false end
+            end
+        end
+        return api.ground(px,pz,x,z,lights,escaping)
+    end
     local function slurper_strike_window(animation, frame)
         -- The roll starts moving at frame 20 and resolves at 30. The jump
         -- attempts to attach at 24. Reserve movement time before the roll.
@@ -199,7 +215,7 @@ DST_MCP_Combat = function(api)
                     local reach=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+r.entity:GetPhysicsRadius(0)-0.5)
                     local leg=math.max(0,d-reach)/math.max(0.01,d)
                     if leg>0 and not lights then lights=api.lights() end
-                    if leg==0 or api.ground(px,pz,px+(r.x-px)*leg,pz+(r.z-pz)*leg,lights) then best,gap=r,rank end
+                    if leg==0 or ground(px,pz,px+(r.x-px)*leg,pz+(r.z-pz)*leg,lights) then best,gap=r,rank end
                 end
             end
         end
@@ -429,7 +445,7 @@ DST_MCP_Combat = function(api)
         for _,side in ipairs({1,-1}) do
             local c,s=math.cos(angle),side*math.sin(angle)
             local x,z=struck.x+dx*c-dz*s,struck.z+dx*s+dz*c
-            if api.ground(px,pz,x,z,lights,target.prefab=="mole")
+            if ground(px,pz,x,z,lights,target.prefab=="mole")
                 and not api.escape_webbed(x,z) and api.clearance(others,px,pz,x,z)
                 and move(e,x,z,true,true) then return true end
         end
@@ -439,7 +455,7 @@ DST_MCP_Combat = function(api)
         local player,t=G.ThePlayer,api.now()
         local px,_,pz=player.Transform:GetWorldPosition()
         if e.bait_x and (e.distance<3 and e.bait_turn~=0
-            or not api.ground(px,pz,e.bait_x,e.bait_z,api.lights())
+            or not ground(px,pz,e.bait_x,e.bait_z,api.lights())
             or not api.clearance(mobs,px,pz,e.bait_x,e.bait_z)) then
             event("bait_route_invalidated",{reason="Observed route clearance changed"})
             e.bait_x,e.bait_z,e.bait_turn=nil,nil,nil
@@ -477,7 +493,7 @@ DST_MCP_Combat = function(api)
             local x=px+(dx*math.cos(angle)-dz*math.sin(angle))*step
             local z=pz+(dx*math.sin(angle)+dz*math.cos(angle))*step
             local travel=distance(px,pz,x,z)
-            if travel>=(step<0 and 0.1 or 1.2) and travel<=6 and api.ground(px,pz,x,z,lights) then
+            if travel>=(step<0 and 0.1 or 1.2) and travel<=6 and ground(px,pz,x,z,lights) then
                 local safe=api.clearance(mobs,px,pz,x,z)
                 if safe then
                     local nest_gap=e.anchor_x and distance(x,z,e.anchor_x,e.anchor_z) or travel
@@ -519,7 +535,7 @@ DST_MCP_Combat = function(api)
         local t=api.now()
         if e.bait_x and e.bait_mob_x and distance(px,pz,e.bait_x,e.bait_z)>0.6
             and distance(target.x,target.z,e.bait_mob_x,e.bait_mob_z)<1
-            and api.ground(px,pz,e.bait_x,e.bait_z,lights) and api.clearance(mobs,px,pz,e.bait_x,e.bait_z) then
+            and ground(px,pz,e.bait_x,e.bait_z,lights) and api.clearance(mobs,px,pz,e.bait_x,e.bait_z) then
             if distance(px,pz,e.bait_progress_x,e.bait_progress_z)>0.25 then
                 e.bait_progress_x,e.bait_progress_z,e.bait_progress_at=px,pz,t
             end
@@ -542,7 +558,7 @@ DST_MCP_Combat = function(api)
             for _,step in ipairs({travel,travel*0.65}) do
                 local x,z=px+(dx*c-dz*s)*step,pz+(dz*c+dx*s)*step
                 local gap=distance(x,z,target.x,target.z)
-                if gap>range+0.2 and api.ground(px,pz,x,z,lights) and api.clearance(mobs,px,pz,x,z) then
+                if gap>range+0.2 and ground(px,pz,x,z,lights) and api.clearance(mobs,px,pz,x,z) then
                     local margin=light_margin(lights,x,z)
                     local score=math.min(wanted,gap)*6+math.min(3,margin)*1.5-step-herd_edge_cost(e,x,z)
                     if not best or score>best.score then best={x=x,z=z,score=score,turn=turn,gap=gap,margin=margin} end
@@ -566,7 +582,7 @@ DST_MCP_Combat = function(api)
         for _,sign in ipairs({side,-side}) do
             local x = target.x + 0.6*dx - sign*1.0*dz
             local z = target.z + 0.6*dz + sign*1.0*dx
-            if api.ground(px,pz,x,z,api.lights()) then
+            if ground(px,pz,x,z,api.lights()) then
                 if move(e,x,z,false) then
                     e.pig_side = sign
                     event("pig_shoulder_bait",{side=sign,distance=e.distance,x=x,z=z})
@@ -592,7 +608,7 @@ DST_MCP_Combat = function(api)
         for _, sign in ipairs({side, -side}) do
             local x = target.x - hx*0.7 + sign*side_x*1.5
             local z = target.z - hz*0.7 + sign*side_z*1.5
-            if api.ground(px,pz,x,z,lights) and api.clearance(others,px,pz,x,z) then
+            if ground(px,pz,x,z,lights) and api.clearance(others,px,pz,x,z) then
                 e.pig_side = sign
                 return {x=x,z=z,rear=true}
             end
@@ -610,7 +626,7 @@ DST_MCP_Combat = function(api)
             local dx,dz=math.cos(angle),math.sin(angle)
             for _,step in ipairs({3.8,2.3,1.3}) do
                 local x,z=px+dx*step,pz+dz*step
-                if api.ground(px,pz,x,z,lights,true) and api.clearance(others,px,pz,x,z) then
+                if ground(px,pz,x,z,lights,true) and api.clearance(others,px,pz,x,z) then
                     local along=math.max(0,math.min(step,(target.x-px)*dx+(target.z-pz)*dz))
                     local gap=distance(px+dx*along,pz+dz*along,target.x,target.z)
                     local ending=distance(x,z,target.x,target.z)
@@ -663,7 +679,7 @@ DST_MCP_Combat = function(api)
             local side = offset < 0 and -1 or 1
             for _, sign in ipairs({side, -side}) do
                 local x, z = px-hz*sign*3.5, pz+hx*sign*3.5
-                if api.ground(px,pz,x,z,lights,true) and api.clearance(mobs,px,pz,x,z) then
+                if ground(px,pz,x,z,lights,true) and api.clearance(mobs,px,pz,x,z) then
                     best = {x=x,z=z}
                     break
                 end
@@ -687,7 +703,7 @@ DST_MCP_Combat = function(api)
                 -- An unseen pursuer no longer participates in live collider
                 -- checks. Keep escape legs moving away from its last sighting.
                 local outward = not escape or target.visible or (x-px)*dx + (z-pz)*dz >= -0.01
-                if outward and api.ground(px,pz,x,z,lights,escape or passage) then
+                if outward and ground(px,pz,x,z,lights,escape or passage) then
                     local safe,gap,ending = api.clearance(mobs,px,pz,x,z)
                     local lunge_gap,strike_gap,roll_gap,lateral=nil,nil,nil,true
                     if profile.slurper and target.lunge_dx and not escape then
@@ -935,7 +951,7 @@ DST_MCP_Combat = function(api)
                 x,z=px+(lead.x-px)*ratio,pz+(lead.z-pz)*ratio
             end
         end
-        if x and api.ground(px,pz,x,z,api.lights(),true) then move(e,x,z,false)
+        if x and ground(px,pz,x,z,api.lights(),true) then move(e,x,z,false)
         elseif G.ThePlayer:HasTag("moving") then api.stop(); e.move_retry=t+0.15 end
         return true
     end
@@ -943,7 +959,7 @@ DST_MCP_Combat = function(api)
         local partner=e.opponents[e.herd_partner]
         if e.shore_x then
             if t<e.shore_until and distance(px,pz,e.shore_x,e.shore_z)>0.7
-                and api.ground(px,pz,e.shore_x,e.shore_z,api.lights(),true) then
+                and ground(px,pz,e.shore_x,e.shore_z,api.lights(),true) then
                 if not G.ThePlayer:HasTag("moving") then move(e,e.shore_x,e.shore_z,true) end
                 return
             end
@@ -982,7 +998,7 @@ DST_MCP_Combat = function(api)
             for _,travel in ipairs({step,step*0.65}) do
                 local x,z=px+vx*travel,pz+vz*travel
                 local ending=distance(x,z,sole.x,sole.z)
-                if api.ground(px,pz,x,z,lights,true)
+                if ground(px,pz,x,z,lights,true)
                     and api.clearance(mobs,px,pz,x,z) and (intent~="bait" or ending>=3) then
                     local room=api.room(x,z)
                     local score=travel*(vx*dx+vz*dz)+math.min(7,room)*3
@@ -1227,7 +1243,7 @@ DST_MCP_Combat = function(api)
             local x,z=px+ux*step,pz+uz*step
             local along=math.max(0,math.min(step,(target.x-px)*ux+(target.z-pz)*uz))
             if distance(px+ux*along,pz+uz*along,target.x,target.z)>=math.min(distance(px,pz,target.x,target.z),target.entity:GetPhysicsRadius(0)+0.45)-0.05
-                and stride_clear(ux,uz) and api.ground(px,pz,x,z,lights) then
+                and stride_clear(ux,uz) and ground(px,pz,x,z,lights) then
                 local room=blast_room(x,z)
                 local tangent=rx*uz-rz*ux
                 local side=tangent>=0 and 1 or -1
@@ -1390,7 +1406,7 @@ DST_MCP_Combat = function(api)
             if distance(px, pz, e.dodge_x, e.dodge_z) < 0.8 or ahead < -0.1
                 or not (safe or flank_clear)
                 or web_crossing_revealed(e, t)
-                or e.monkey_group and #e.monkey_group > 1 and not api.ground(px,pz,e.dodge_x,e.dodge_z,api.lights(),true) then
+                or e.monkey_group and #e.monkey_group > 1 and not ground(px,pz,e.dodge_x,e.dodge_z,api.lights(),true,e.pinned) then
                 e.dodge_x, e.dodge_z = nil, nil
             elseif distance(px, pz, e.progress_x, e.progress_z) > 0.25 then
                 e.progress_x, e.progress_z, e.progress_at = px, pz, t
@@ -1408,7 +1424,7 @@ DST_MCP_Combat = function(api)
         if not e.dodge_x then
             if t < (e.escape_route_retry or 0) then return end
             local best, lights = nil, api.lights()
-            local group_escape = e.avoidance_prefabs.monkey or e.beak_escape or e.clockwork_escape
+            local group_escape = e.avoidance_prefabs.monkey or e.beak_escape or e.clockwork_escape or e.spider_escape
                 or e.avoidance_prefabs.crawlingnightmare or e.avoidance_prefabs.nightmarebeak
             local fissures = api.active_fissures and api.active_fissures(px, pz) or {}
             local gx, gz
@@ -1431,7 +1447,7 @@ DST_MCP_Combat = function(api)
                     local dx = e.escape_dx * math.cos(angle) - e.escape_dz * math.sin(angle)
                     local dz = e.escape_dx * math.sin(angle) + e.escape_dz * math.cos(angle)
                     local x, z = px + dx * radius, pz + dz * radius
-                    if not stalled_heading(dx, dz) and api.ground(px, pz, x, z, lights, true) then
+                    if not stalled_heading(dx, dz) and ground(px, pz, x, z, lights, true) then
                         local safe, gap, ending = api.clearance(mobs, px, pz, x, z)
                         if safe then
                             -- Leave room to turn before a pursuing group can close off the shore.
@@ -1445,30 +1461,41 @@ DST_MCP_Combat = function(api)
                     end
                 end
             end
-            if best and best.webbed or not best and (e.avoidance_stalls or group_escape or e.spider_escape or e.avoidance_prefabs.killerbee
+            if best and best.webbed or not best and (e.avoidance_stalls or group_escape or e.avoidance_prefabs.killerbee
                 or e.avoidance_prefabs.slurper or e.avoidance_prefabs.worm
                 or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.avoidance_prefabs.hound) then
                 -- A shore pocket may have its only exit behind the initial
                 -- heading. Find a short revealed leg with room to turn inland.
-                local flank
+                local flank, rim
                 for turn = 0, 15 do
                     local angle = turn * math.pi / 8
                     local dx, dz = math.cos(angle), math.sin(angle)
                     for _, radius in ipairs({4, 2}) do
                         local x, z = px + dx * radius, pz + dz * radius
-                        if not stalled_heading(dx, dz) and api.ground(px, pz, x, z, lights, true) then
+                        local stalled = stalled_heading(dx, dz)
+                        local strict = not stalled and ground(px,pz,x,z,lights,true)
+                        if strict or radius==4 and not stalled and not best and not flank and e.monkey_group and #e.monkey_group > 1
+                            and ground(px,pz,x,z,lights,true,true) then
                             local safe, gap, ending, initial = api.clearance(mobs, px, pz, x, z)
                             local room = api.room(x, z)
                             local webbed = api.escape_webbed and api.escape_webbed(x, z) or false
                             local score = room * 3 + math.min(8, ending) + math.min(3, gap) + route_bias(x,z)
                             local option = {x=x, z=z, score=score, dx=dx, dz=dz, webbed=webbed}
-                            if safe and prefer_route(option,best) then best = option end
-                            if room >= 3 and gap >= math.min(0.65, initial) and ending >= math.max(1.5, initial + 0.25)
-                                and prefer_route(option,flank) then flank = option end
+                            if strict then
+                                if safe and prefer_route(option,best) then best = option end
+                                if room >= 3 and gap >= math.min(0.65, initial) and ending >= math.max(1.5, initial + 0.25)
+                                    and prefer_route(option,flank) then flank = option end
+                            elseif safe and not webbed and room >= 3 and ending >= math.max(1.5,initial + 0.25)
+                                and prefer_route(option,rim) then
+                                -- Only a short dry leg away from the nearest threat.
+                                -- Distant pursuers can close a little as Wilson turns.
+                                rim = option
+                            end
                         end
                     end
                 end
                 if not best and flank then best = flank; best.flank = true end
+                if not best and rim then best = rim; best.pinned = true end
                 if best and best.dx then
                     e.escape_dx, e.escape_dz = best.dx, best.dz
                     event(e.spider_escape and "spider_escape_turn" or e.avoidance_prefabs.monkey and "shadow_monkey_escape_turn"
@@ -1492,9 +1519,11 @@ DST_MCP_Combat = function(api)
             if group_escape and best.heading_x then
                 e.escape_dx, e.escape_dz = best.heading_x, best.heading_z
             end
+            e.last_error = nil
             e.dodge_x, e.dodge_z, e.progress_x, e.progress_z, e.progress_at = best.x, best.z, px, pz, t
             e.route_uses_web, e.web_check_at = best.webbed, t + 0.25
             e.escape_flank = best.flank
+            e.pinned = best.pinned
             e.dodges, e.move_retry = e.dodges + 1, 0
             event("avoidance_route", {x=best.x, z=best.z, webbed=best.webbed})
         end
@@ -1554,7 +1583,7 @@ DST_MCP_Combat = function(api)
                 clearance = math.min(clearance, distance(x, z, hazard.x, hazard.z) - hazard.radius)
             end
             if clearance >= 0.75 and (not best or clearance > best.clearance)
-                and api.ground(px, pz, x, z, lights, true) then best = {x=x, z=z, clearance=clearance} end
+                and ground(px, pz, x, z, lights, true) then best = {x=x, z=z, clearance=clearance} end
         end
         if best then
             local ok = pcall(api.move, best.x, best.z, true)
@@ -1742,7 +1771,7 @@ DST_MCP_Combat = function(api)
                 route.rejected[#route.rejected+1]={x=px,z=pz,dx=leg.dx,dz=leg.dz}
                 if #route.rejected>8 then table.remove(route.rejected,1) end
             elseif distance(px,pz,leg.x,leg.z)>0.6 and not limiting(leg.x,leg.z)
-                and api.ground(px,pz,leg.x,leg.z,api.lights(),true) and not api.escape_webbed(leg.x,leg.z) then return true end
+                and ground(px,pz,leg.x,leg.z,api.lights(),true) and not api.escape_webbed(leg.x,leg.z) then return true end
             route.leg=nil
             hx,hz=(gx-px)/length,(gz-pz)/length
             route.dx,route.dz=nil,nil
@@ -1771,7 +1800,7 @@ DST_MCP_Combat = function(api)
             for _,old in ipairs(route.rejected) do
                 if distance(px,pz,old.x,old.z)<3 and vx*old.dx+vz*old.dz>0.91 then allowed=false end
             end
-            if allowed and not limiting(x,z) and api.ground(px,pz,x,z,lights,true)
+            if allowed and not limiting(x,z) and ground(px,pz,x,z,lights,true)
                 and not api.escape_webbed(x,z) then
                 local rank=length-distance(x,z,gx,gz)
                 if under_fire then rank=rank-math.min(1.5,0.05*fissure_penalty(sites,px,pz,x,z)) end
@@ -2514,7 +2543,7 @@ DST_MCP_Combat = function(api)
             end
             if safety=="darkness" then safety=nil end
         elseif not e.job and (e.prefab=="spider" or e.prefab=="spider_warrior") and api.world_phase()=="night"
-            and not api.ground(px,pz,px,pz,api.lights()) then
+            and not ground(px,pz,px,pz,api.lights()) then
             safety = safety or "portable light required for escape"
         elseif e.beefalo_light_escape and not escaping and not safety then
             e.beefalo_light_escape,e.beefalo_recenter,e.last_error=nil,nil,nil
@@ -2926,7 +2955,7 @@ DST_MCP_Combat = function(api)
             if earliest+melee_release_delay+retreat/6+0.1<e.punish_until+profile.strike then
                 local dx,dz=px-target.x,pz-target.z
                 local scale=retreat/e.distance
-                extra_beefalo_swing=api.ground(px,pz,px+dx*scale,pz+dz*scale,api.lights(),true)
+                extra_beefalo_swing=ground(px,pz,px+dx*scale,pz+dz*scale,api.lights(),true)
             end
         end
         local can_swing=extra_beefalo_swing or target.prefab=="mole" and not target.entity:HasTag("noattack") or profile.rook or profile.bishop or profile.knight and target.animation=="taunt"
@@ -2987,7 +3016,7 @@ DST_MCP_Combat = function(api)
                     if step<0 then step=-math.max(1.2,-step) end
                     local ratio=step/math.max(0.1,e.distance)
                     local x,z=px+(target.x-px)*ratio,pz+(target.z-pz)*ratio
-                    if e.prefab~="beefalo" and not profile.monkey or api.ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
+                    if e.prefab~="beefalo" and not profile.monkey or ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
                     elseif player:HasTag("moving") then api.stop() end
                 elseif player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
                 return
@@ -3010,7 +3039,7 @@ DST_MCP_Combat = function(api)
             or (e.prefab=="tallbird" or target.frankenpig) and (e.phase=="punish" or taunt_opening) and e.distance<=5
         if e.distance>range and buffered_approach then
             local ratio=(e.distance-range)/e.distance
-            if not api.ground(px,pz,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,api.lights(),mobile_light) then
+            if not ground(px,pz,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,api.lights(),mobile_light) then
                 e.last_error="Buffered attack approach blocked; repositioning"
                 dodge(e,mobs,target,false)
                 return
@@ -3029,7 +3058,7 @@ DST_MCP_Combat = function(api)
             local stop_at_range=large or profile.knight or profile.bee
             local x,z=stop_at_range and px+(target.x-px)*ratio or target.x,
                 stop_at_range and pz+(target.z-pz)*ratio or target.z
-            if api.ground(px,pz,x,z,api.lights(),mobile_light) then move(e,x,z,false)
+            if ground(px,pz,x,z,api.lights(),mobile_light) then move(e,x,z,false)
             else e.last_error="Approach route blocked; repositioning"; dodge(e,mobs,target,false) end
             return
         end

@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.19"
+local adapter_version = "0.19.20"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2074,21 +2074,6 @@ local function combat_ground(px, pz, x, z, lights, carried_light)
     return false
 end
 
-local function clears_shadow_monkeys(px, pz, x, z, group)
-    if not group or #group < 2 then return true end
-    local dx, dz = x-px, z-pz
-    local length_sq = dx*dx + dz*dz
-    if length_sq == 0 then return true end
-    for _, monkey in ipairs(group) do
-        local mx, _, mz = monkey.Transform:GetWorldPosition()
-        local along = math.max(0, math.min(1, ((mx-px)*dx + (mz-pz)*dz) / length_sq))
-        local start = (mx-px)^2 + (mz-pz)^2
-        local gap = (mx-px-along*dx)^2 + (mz-pz-along*dz)^2
-        if gap + 0.25 < math.min(8^2, start) then return false end
-    end
-    return true
-end
-
 local function combat_room(x, z)
     -- This score ranks destinations. The actual leg still uses the exact
     -- coordinates, live light and creature clearances before moving.
@@ -2432,9 +2417,7 @@ combat = new_combat({
     disposition = function(mob) return catalog.disposition(mob.prefab, mob.GUID, mob:HasTag("epic")) end,
     supported = function(prefab) return combat_species[prefab] and prefab ~= "butterfly" end,
     ground = function(px,pz,x,z,lights,escaping)
-        local e = combat.encounter
-        return clears_shadow_monkeys(px,pz,x,z,e and e.monkey_group)
-            and combat_ground(px,pz,x,z,lights,escaping and held_combat_light())
+        return combat_ground(px,pz,x,z,lights,escaping and held_combat_light())
     end,
     safety = function()
         local player = G.ThePlayer
