@@ -652,6 +652,39 @@ separate directories. Each archive verified. No Guardian in either.
   These samples cannot attribute delivery of the short escape to the
   modified branch alone.
 
+## Rush 02 · western crossing
+
+* Retry 3, clean `67a9123fec11316b534526d43804bb2e96e44846`,
+  adapter 0.19.21, Steam 768736, Windows, Lag Compensation off.
+  2026-12-19 15:18:13–15:28:30 UTC, OBS 08-18-13. Restored pair 9
+  with both survivor and shard hashes verified, day 8.099, 150 HP,
+  141 hunger, 115 sanity. Supervised MCP using prior sightings.
+  Crafted a new ham bat with both meat, dropped the older one.
+  Long waypoint sequences reached the village by day 8.39. A flight
+  through the previous banquet pinch cost 9 HP. Food restored it.
+* West of the hall past multiple clockworks, the last directed leg
+  gave way to native flight from a bishop. A 71.182 s clear idle
+  during supervision left Wilson in place into wild. From 15:27:15
+  native flight carried Wilson through mud, across brick at 15:27:25.869
+  and past webs, spiders and two nightmarebeaks. No maze command
+  accepted during flight. No attribution to the maze planner or to
+  one particular change to the escape code.
+* First connected living Guardian at 15:28:19.524, day 9.297,
+  22.91 units, targeting, just outside the camera. 150 HP, 119 hunger,
+  62 sanity, 39.06 usable packed hunger. Two helmets (89% and full),
+  ham bat 56.14 damage, lit lantern 42%, 17 bulbs, 8 blue caps, both
+  gold tools and 4 skins. No living logs or meat left. No attack
+  observed by Wilson or the Guardian. Stop issued 11 ms later,
+  confirmed at 15:28:20.093. Movement flag still set. Nearest beak
+  within 5 units, two droppers also targeting. Expect immediate danger
+  on resume. Paired snapshot 12 saved, exit 0, archive hashes checked.
+* Fresh-context checker passed the restored living approach only.
+  2,160 living samples, 110.972 clear idle seconds in 575.902 observed.
+  81/88 successful non-stop receipts, 3 failed, 4 cancelled.
+  Local Chrome replay at 10:06.007, 150/119/62, audio RMS 0.0279
+  in the preceding chase. Checked all five linked clips and 4× speed.
+  Full suite 620 passed, two platform skips. Training gate blocked.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
