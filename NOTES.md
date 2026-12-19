@@ -790,6 +790,35 @@ separate directories. Each archive verified. No Guardian in either.
   receipts, 15 failed walks and 16 cancellations. 627 tests passed,
   two platform skips. Training gate blocked.
 
+## Rush 03 · retry 2
+
+* Windows Steam 768736, Lag Compensation off, 0.19.25, clean
+  `6edf3a6e4d5a90885aefdb747ccd31e164efa287`. 2026-12-19
+  17:43:36–17:50:55 UTC, OBS 10-43-36. Supervised copy of original
+  pair 10, both shards verified. Earlier observed atlas retained.
+  Provisions armed before joining. Day 7.107 with 150/140/131,
+  247 packed hunger, two full helmets and 19 spare bulbs.
+* From the northern village, a thin eastward mud path by a pod
+  connected to rock, then the Sacred Banquet on day 7.18. Followed
+  bricks on mud into the maze by 7.25. The narrow connector stopped
+  the automatic search. Crossed under supervision along the western
+  edge of a den. The maze command then ran for 47 seconds before
+  oscillating in a closed arm. Moved to the opposite bank, followed
+  the edge and restarted search. Still 150/141/104, full helmet
+  and 172 packed just before the last bend.
+* At 17:49:36 the native walk curved onto a web. Two droppers,
+  then four after another curved retreat across the same web.
+  Redirected south, seven pinned Wilson at the dead end. One helmet
+  destroyed, spare equipped, attempted heal cancelled. Last living
+  2/131/36. Ghost day 7.91. No Guardian. Saved and archived both
+  shards at pair 12, hashes verified. 1,441 living samples, 151.448
+  clear idle seconds in 384.015, 84 successful non-stop receipts,
+  10 failures and four cancellations. Training gate blocked.
+* Prior offline review of 2,459 walks flagged one failed hole and
+  one cancelled pillar approach as enclosed, zero of 1,924 successful
+  walks. Replay projected earlier release after the old shadow in
+  retry 1. Neither particular change has a matched live comparison.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
