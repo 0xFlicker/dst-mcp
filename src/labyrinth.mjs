@@ -375,9 +375,10 @@ export function mazeFrontiers(grid, observation) {
     const sameLane = guardian && cells.get(key(guardian.x,guardian.z)) === cell;
     const corners = clippedCorners(cell).length;
     if (!open && !corners && !(nearer && (sameLane || cell.transitions.length))) continue;
-    // Prefer a broad unexplored front over an isolated gap in the survey.
+    // A broad gap helps break ties, but should not buy a long detour
+    // when a nearer fork still has a single unsurveyed side.
     // Graves and a medallion icon can guide travel but cannot finish the run.
-    const score = cost - 2 * open + (clue ? (distance(cell,clue) - distance(foot,clue)) / 6
+    const score = cost - 0.5 * open + (clue ? (distance(cell,clue) - distance(foot,clue)) / 6
       : corners ? -12 - corners : bearing ? Math.max(-8, Math.min(8, (remaining(cell)-remaining(foot))/4)) : 0);
     candidates.push({ x: cell.x, z: cell.z, score });
   }
@@ -532,19 +533,24 @@ export function labyrinthStep(observation, goal, memory = {}) {
     }
     if (!fronts.length)
       return blocked('No unexplored connected brick branch remains in view. Inspect the entrance, room edges and earlier forks.');
-    // A connected lane graph can still lead through impassable creep.
-    // Try the next best branches with the same web and light checks.
-    for (const target of fronts.slice(0,3)) {
-      const next = laneStep(grid, observation, memory, target, true);
+    // Several survey gaps can require the same blocked turn. Count
+    // distinct local approaches against the three attempts per landing.
+    const tried = new Set();
+    for (const target of fronts) {
+      const path = approach(grid, target);
+      const end = path.at(-1);
+      if (!end || tried.has(end)) continue;
+      tried.add(end);
+      const next = laneStep(grid, observation, memory, target, true, path);
       if (next?.command) return next;
       // A far bend can be missing its outer bank from this survey.
       // Get a closer look along this branch before trying a different one.
-      const path = approach(grid, target);
       for (const cell of path.slice(1,-1).reverse()) {
         if (cell.walked || inLane(grid.foot, cell)) continue;
         const nearer = laneStep(grid, observation, memory, cell, true);
         if (nearer?.command) return nearer;
       }
+      if (tried.size === 3) break;
     }
   } else {
     const next = laneStep(grid, observation, memory, search ? undefined : goal, search);
@@ -557,9 +563,9 @@ export function labyrinthStep(observation, goal, memory = {}) {
   return blocked('No clear checked step to this lane. Inspect the nearest web, lip and turn.');
 }
 
-function laneStep(grid, observation, memory, target, search) {
+function laneStep(grid, observation, memory, target, search, path = target ? approach(grid, target) : []) {
   const p = observation.player;
-  const route = target ? approach(grid, target) : [], end = route.at(-1);
+  const route = [...path], end = route.at(-1);
   if (!search && end && inLane(p, end)) return { status: 'succeeded', reason: 'Reached the requested Labyrinth lane on clear footing.' };
   if (!end) return connectorStep(grid, target, list(memory.failed_moves));
   // A web can force a turn around a side opening, then back onto the

@@ -73,7 +73,7 @@ const search = { type: 'labyrinth' };
 const mazeFrontier = (grid,o) => mazeFrontiers(grid,o)[0];
 
 // Four-unit survey tiles from the final bend. W is a walked brick,
-// * a web, b a brick without current creep data and ? unseen terrain.
+// * a web, X a walked web, b a brick without current creep data and ? unseen terrain.
 function exitSurvey(rows, at, rotate = false, [left,top] = [-76,-628], overhang = false) {
   const transform = (x, z) => rotate ? { x: -z + 12, z: x - 20 } : { x, z };
   const p = transform(...at);
@@ -83,8 +83,8 @@ function exitSurvey(rows, at, rotate = false, [left,top] = [-76,-628], overhang 
   rows.split('/').forEach((row, j) => [...row].forEach((ch, i) => {
     if (ch === '?') return;
     const { x, z } = transform(left + 4*i, top - 4*j);
-    const t = ch === '.' ? gap(x,z) : brick(x,z,ch === '*');
-    if (ch === 'W') nodes.push(t);
+    const t = ch === '.' ? gap(x,z) : brick(x,z,ch === '*' || ch === 'X');
+    if (ch === 'W' || ch === 'X') nodes.push(t);
     if (ch === 'm') t.terrain_type = 'MUD';
     if (ch === 'b') delete t.web;
     o.map_samples.push(t);
@@ -307,6 +307,43 @@ test('clipped corners attract the lane search and never authorize a gap, den or 
     if (block==='failed') m.failed_moves=[bad];
     const step = labyrinthStep(o,search,m).command?.args;
     assert.ok(!step || step.x!==bad.x || step.z!==bad.z, block);
+  }
+});
+
+test('a broad survey gap does not outweigh a dry fork two links closer', () => {
+  const o = crossing();
+  o.map_samples = [];
+  for (let x = -14; x <= 38; x += 4) {
+    o.map_samples.push(brick(x,2), brick(x,6));
+    if (x < 32) o.map_samples.push(gap(x,-2), gap(x,10));
+  }
+  assert.deepEqual(mazeFrontiers(revealedMaze(o),o), [{x:-12,z:4},{x:36,z:4}]);
+  const step = labyrinthStep(o,search).command;
+  assert.ok(step.args.avoid_webs && step.args.x < o.player.x);
+});
+
+test('several distant gaps behind one blocked turn leave another checked bank available', () => {
+  const rows = [
+    '?????????????.bb.?..bb','????????????..bb...?bb','???????????b..bbbb.?..',
+    '??????????bb..**bB.???','?????????.bb..**...???','?????????.bb..**.....?',
+    '??????????..?.b*WWWb.?','????????......bbWbbB.?','???????bb******W.....?',
+    '???????bbb*b*XXW.....?','???????b..**..WWB*bb.?','???????b..*B..W****b.?',
+    'bbbbbbbb..**..X*.....?','bbbbbbbb..*B..BX.WW..?','..bb..bb..BB..BBWW*W..',
+    '..bb..bb..bB..******Wm..??','?...................WWm..?',
+    '.....................WWm..','WWWWWWbWWWWWWWWWWWWbWWWWm.',
+    '.....................mmWbm',
+  ].join('/');
+  for (const rotate of [false,true]) {
+    const { o, m, transform } = exitSurvey(rows, [-330.5,669.37], rotate, [-384,720], true);
+    for (const [x,z] of [[-331.96,683.61],[-344.69,679.01],[-343.96,687.75],[-332.50,687.74],[-343.69,672.46]])
+      o.structures.push({ prefab:'dropperweb', ...transform(x,z) });
+    const fronts = mazeFrontiers(revealedMaze(o,m.navigation),o);
+    assert.ok(fronts.length > 3);
+    for (const front of fronts.slice(0,3)) assert.equal(labyrinthStep(o,front,m).status,'blocked');
+    const step = labyrinthStep(o,search,m).command;
+    assert.equal(step.verb,'follow_cave_edge');
+    const next = transform(-330.4,676);
+    assert.ok(Math.hypot(step.args.x-next.x,step.args.z-next.z) < 0.01);
   }
 });
 

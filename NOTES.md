@@ -1023,6 +1023,35 @@ separate directories. Each archive verified. No Guardian in either.
   another patch, unseen ground, short landing, unsafe leg and no droppers.
   Live test pending. World 7 reserved for fresh validation.
 
+## World 6 · retry 1 from the chase
+
+* Same installation, clean `894030dc85d056344cedb5731d5c9d2248fe4bd0`
+  with installed 0.19.30. Original pair 8 restored on both owned shards.
+  Empty navigation, prior route knowledge. Dec 19 21:46:14–22:01:19 UTC.
+  Living Wilson resumed on day 7 at 115/126/83. The chase diverged.
+  Reached mud at 69 health, used a blue cap. The long thin west bridge
+  ended at a table. Entered at the webbed fork. Manually advanced around
+  the inside corner where three adjacent destinations failed together.
+* A single maze task from 21:50:28 to 22:00:31 crossed the site of the
+  original loss without damage. Three Crawling Horror fights. A bishop
+  chased Wilson off the safe route. Replaced the stale waypoint during
+  pursuit. The client logged seven web exit checks on three legs.
+  At 22:00:36 the client kept going across an occupied web to within
+  0.9 units of its dry target with no loss on that part of the leg.
+  Other exits were interrupted. Seven droppers in the western maze.
+  One emergency cap consumed, then ghost day 8.87, last living 4/61/10.
+  No Guardian. Pair 11 saved, check against original 8 passed. 3,199
+  living samples over 853.693 s. 83.091 clear idle seconds. 301 successful
+  non-stop receipts, ten failures and six cancelled. Training gate blocked.
+* Review of the first 202 maze movement plans from 21:50:28–21:57:20
+  suggested reducing credit per open side from two links to half a link.
+  Frozen frames at the 21:51:48, 21:53:47 and 21:56:25 junctions now
+  choose nearer branches. Existing excursions delayed those checks by
+  67, 52 and 50 seconds including combat. Savings unmeasured. Count
+  distinct reachable subgoals for the three local attempts. The old
+  planner failed both new tests. All three historical entrance blocks
+  yielded checked steps on replay. Live verification pending.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
