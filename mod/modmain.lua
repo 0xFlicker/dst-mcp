@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.12"
+local adapter_version = "0.19.13"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -1370,6 +1370,12 @@ local function observe()
         if player:CanSeePointOnMiniMap(x, 0, z) then
             local passable, overhang = land_passability(map, x, z)
             state.terrain = terrain_at(map, x, z, passable, overhang)
+            if map.GetTileCenterPoint then
+                -- Only sample Wilson's revealed current tile. Different
+                -- worlds can have their tile boundaries two units apart.
+                local cx, _, cz = map:GetTileCenterPoint(x, 0, z)
+                state.terrain.tile_center = {x = cx, z = cz}
+            end
         end
         if state.world and state.world.shard == "caves" and state.terrain and state.terrain.terrain_class ~= "mud" then
             state.mud_landings = {}
@@ -2530,9 +2536,13 @@ combat = new_combat({
             and (is_sanity_shadow(target.prefab) or target.prefab == "crawlingnightmare" or target.prefab == "nightmarebeak"
                 or target.prefab == "monkey" and target:HasTag("nightmare")) then
             local inv = player.replica.inventory
-            local spare
-            for _, item in ipairs(inventory().items) do
-                if item.prefab == "torch" and (item.percent or 0) > (spare and spare.percent or 0.08) then spare = item end
+            local spare, data = nil, inventory()
+            -- The emergency watchdog replaces a light at 12%. Allow a
+            -- further two fuel ticks for the equip and toss to replicate.
+            for _, item in ipairs(data.items) do
+                if item.prefab == "torch" and (item.percent or 0) > (spare and spare.percent or emergency_fuel_floor + 0.02) then
+                    spare = item
+                end
             end
             local isolated = true
             for id, opponent in pairs(e.opponents) do
@@ -2545,9 +2555,10 @@ combat = new_combat({
             if target:HasTag("attack") or opponent and opponent.attacking or inventory_busy(player) or inv:GetActiveItem() then
                 return false, "light_pending"
             end
-            if not spare and isolated and held_fuel >= 0.30 then
+            if not spare and t < (e.work_torch_retry or 0) then return false, "light_pending" end
+            if not spare and isolated and not data.full and held_fuel >= 0.30 then
                 local torch, builder = recipes("torch").torch, player.replica.builder
-                if t >= (e.work_torch_retry or 0) and builder and not builder:IsBusy() and torch and torch.can_build then
+                if builder and not builder:IsBusy() and torch and torch.can_build then
                     e.work_torch_retry = t + 5
                     builder:MakeRecipeFromMenu(G.AllRecipes.torch)
                     return false, "light_pending"

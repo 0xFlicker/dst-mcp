@@ -1173,7 +1173,7 @@ do
     assert(result(packet, "toss-lit-proof").status == "succeeded")
     assert(packet.observation.targets[1].product == "torch", "Tossed torch cannot be recovered through ordinary pickup")
     assert(packet.observation.player.skills[1] == "wilson_torch_7")
-    assert(packet.observation.adapter.version == "0.19.12" and packet.observation.player.movement_prediction == false)
+    assert(packet.observation.adapter.version == "0.19.13" and packet.observation.player.movement_prediction == false)
     G.TheWorld.state.phase = "night"
     local pickup_start = #dispatched
     exchange({id = "recover-only-lit-torch", verb = "harvest", args = {target_id = tostring(torch.GUID)}})
@@ -3545,6 +3545,10 @@ do
     local close_gap = false
     G.INVERTED_WORLD_TILES = {[42] = "GRASS", [202] = "OCEAN_COASTAL_SHORE"}
     G.TheWorld.Map = {
+        GetTileCenterPoint = function(_, x, _, z)
+            assert_revealed(x, z)
+            return math.floor(x / 4) * 4 + 2, 0, math.floor(z / 4) * 4 + 2
+        end,
         GetTileAtPoint = function(_, x, _, z)
             assert_revealed(x, z)
             return x >= 0 and x < 4 and 202 or 42
@@ -3572,6 +3576,7 @@ do
     for _, target in ipairs(packet.observation.targets) do routes[target.target_id] = target.approach end
     assert(packet.observation.terrain.passable and packet.observation.terrain.overhang
         and packet.observation.terrain.terrain_class == "shore")
+    assert(packet.observation.terrain.tile_center.x == 2 and packet.observation.terrain.tile_center.z == 2)
     assert(routes["2420"].reachable == false and routes["2420"].reason == "water" and routes["2420"].x <= 1)
     assert(routes["2422"].reachable == false and routes["2422"].reason == "water")
     assert(routes["2421"].reachable and routes["2421"].reason == "clear")
@@ -4064,6 +4069,10 @@ do
     local grass, twigs = entity(8255, "cutgrass"), entity(8256, "twigs")
     grass.count, twigs.count = 2, 2
     items, overflow = {[45] = grass, [46] = twigs, [49] = axe}, {}
+    local stub = entity(8258, "torch")
+    stub.replica.equippable = {EquipSlot = function() return "hands" end}
+    stub.replica.inventoryitem = {classified = {percentused = {value = function() return 12 end}}}
+    items[44] = stub
     equips.head = entity(8257, "footballhat")
     equips.hands, nearby = lamp, {shadow}
     C.control({bridge_id = "lantern-retention", owner_id = "cave-lantern", intent = "run", keep_defense = true})
@@ -4071,9 +4080,10 @@ do
     local calls, crafts = #used, #built
     C.advance(0.2); C.frame()
     assert(#built == crafts + 1 and built[#built] == "torch" and #used == calls,
-        "Craft work light for the isolated shadow while carrying the fueled lantern")
+        "Craft work light for the isolated shadow instead of swapping to a torch the watchdog will reject")
     C.advance(0.6); C.frame()
-    assert(#built == crafts + 1, "Wait for the new torch to replicate without duplicate crafting")
+    assert(#built == crafts + 1 and #used == calls and not exchange(nil).observation.local_control.encounter.disengaging,
+        "Wait for the new torch to replicate without duplicate crafting or an emergency retreat")
     C.advance(5); exchange(nil); C.frame()
     assert(#built == crafts + 2, "Retry work light if the pending torch never arrived")
     items[47] = spare

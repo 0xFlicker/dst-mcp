@@ -32,6 +32,26 @@ test('a four-unit tile preserves its own side of a negative-coordinate seam', ()
   assert.deepEqual(nav.coverage.map(t => t.terrain_type).sort(), ['BRICK', 'IMPASSABLE']);
 });
 
+test('tile centers and observed lane boundaries align independently on a shifted shard', () => {
+  const o = crossing(lip(6,-0.5));
+  o.map_samples.push(gap(-2,2), gap(-2,6));
+  for (const q of [o.terrain, o.player, ...o.map_samples]) {
+    q.x += 2;
+    q.z -= 2;
+  }
+  o.terrain.tile_center = { x: 8, z: -4 };
+  const { cells, here, tileCenter } = revealedMaze(o);
+  assert.deepEqual(tileCenter(o.player), [8,-4]);
+  assert.deepEqual([here.x,here.z], [6,2]);
+  assert.equal(cells.get('14,2').hazards.size, 4);
+  const step = labyrinthStep(o, { ...goal, x:22, z:2 });
+  assert.equal(step.command.verb, 'follow_cave_edge');
+  assert.equal(step.command.args.void_x, 8);
+  assert.ok(step.command.args.z < -2 && step.command.args.x > 12);
+  const nav = observeNavigation(createNavigation(), { ...o, map_samples: [brick(8,-1.9)] });
+  assert.deepEqual(nav.coverage.map(t => t.terrain_type).sort(), ['BRICK', 'IMPASSABLE']);
+});
+
 test('a known off-center den screens brick by tile center, never the entire eight-unit cell', () => {
   const o = crossing();
   o.structures = [{ prefab: 'dropperweb', x: 6.1, z: 6 }];

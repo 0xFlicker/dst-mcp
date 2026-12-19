@@ -155,6 +155,13 @@ const spoilsSoon = item => Number.isFinite(item.perish_days) ? item.perish_days 
   : Number.isFinite(item.perish_percent) && item.perish_percent <= 0.2;
 const expiresFirst = (a, b) => (a.perish_days ?? Infinity) - (b.perish_days ?? Infinity)
   || (a.perish_percent ?? 1) - (b.perish_percent ?? 1);
+// Wait for room for the next neutral serving even when a smaller stale bite
+// fits now. Otherwise a near-full Wilson can spend five sanity every minute.
+function caveMealBudget(observation, rations = hungerRations(observation)) {
+  if (observation.world?.shard !== 'caves' || hungry(observation, 15)
+    || !rations.some(item => item.sanity_value >= 0 && item.hunger_value > 0)) return Infinity;
+  return Math.max(0, spareSanity(observation) - 40);
+}
 function mealToEat(observation) {
   const hunger = observation.player?.hunger;
   if (!hunger) return;
@@ -167,14 +174,9 @@ function mealToEat(observation) {
   const healthy = health?.percent >= 0.95 || health?.current >= 145;
   const keepForHealing = item => healthy && item.health_value >= 8 && !spoilsSoon(item);
   const excess = item => Math.max(0, (item.hunger_value ?? 0) - room);
-  let rations = hungerRations(observation);
-  // Reserve a day of passive cave drain when a neutral ration is available.
-  // Let the player use the last food rather than saving sanity at zero hunger.
-  if (observation.world?.shard === 'caves' && !critical && rations.some(item =>
-    item.sanity_value >= 0 && item.hunger_value > 0 && item.hunger_value <= room)) {
-    const budget = spareSanity(observation) - 40;
-    rations = rations.filter(item => !(item.sanity_value < 0) || -item.sanity_value <= budget);
-  }
+  const available = hungerRations(observation);
+  const budget = caveMealBudget(observation, available);
+  const rations = available.filter(item => !(item.sanity_value < 0) || -item.sanity_value <= budget);
   // Leave room for a perishing meal instead of repeatedly filling it with fresh snacks.
   const saveRoom = !low && rations.some(item => spoilsSoon(item) && item.hunger_value > room && item.hunger_value <= max);
   return rations.filter(item => {
@@ -2610,8 +2612,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
         && validPoint(s) && distance(s, observation.player) <= 35);
     // Preserve a day's passive cave drain above the sanity floor when the
     // pack already holds a gentler meal. Never abandon a meal in progress.
-    const spareLichen = !memory.lichen_meal && meal && meal.prefab !== 'cutlichen'
-      && (meal.sanity_value ?? 0) >= 0 && spareSanity(observation) < 40 + Math.max(0, -(lichen?.sanity_value ?? -5));
+    const spareLichen = !memory.lichen_meal && (lichen || patch)
+      && caveMealBudget(observation) < -(lichen?.sanity_value ?? -5);
     if (lichen && !spareLichen && safeMeal && hungry(observation, 140)
       && (memory.lichen_meal || (hungry(observation, 35) && !meal) || picked >= 10 || (picked >= 5 && (!patch || spoilsSoon(lichen))))) {
       return command('eat', { item_id: String(lichen.item_id) }, 'Eat through the gathered lichen batch while there is room for hunger.', { safety: 'food', lichen_meal: true });

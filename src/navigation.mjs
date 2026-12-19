@@ -201,9 +201,10 @@ export function observeNavigation(memory, observation) {
     ...sightings,
   ].slice(-16);
   next.stalls = list(memory.stalls).filter(stall => next.last_day === null || next.last_day - stall.day < 1);
-  const samples = new Map(memory.coverage.map(sample => [coverageKey(sample), sample]));
+  const grid = tileOrigin(observation.terrain);
+  const samples = new Map(memory.coverage.map(sample => [coverageKey(sample, grid), sample]));
   for (const sample of [...list(observation.map_samples), observation.terrain].filter(valid)) {
-    const key = coverageKey(sample);
+    const key = coverageKey(sample, grid);
     const previousSample = samples.get(key);
     samples.delete(key);
     samples.set(key, { ...(previousSample && distance(previousSample, sample) < 0.1 ? previousSample : {}), ...point(sample), ...terrain(sample) });
@@ -536,9 +537,15 @@ export function walkedLookoutRoute(memory, player, anchorId, unsafe = () => fals
   return entry ? leg(entry) : null;
 }
 
-// Tile boundaries lie at multiples of four on both sides of zero. Rounding
-// would let an overhang replace the neighboring brick (and vice versa).
-const coverageKey = value => `${Math.floor(value.x / 4)}:${Math.floor(value.z / 4)}`;
+// An odd number of tiles moves the boundary by half a tile. Use the
+// client's center for the current footing, including at negative positions.
+export function tileOrigin(terrain) {
+  const center = terrain?.tile_center;
+  const offset = n => n - Math.floor(n / 4) * 4 - 2;
+  return valid(center) ? { x: offset(center.x), z: offset(center.z) } : { x: 0, z: 0 };
+}
+const coverageKey = (value, { x = 0, z = 0 } = {}) =>
+  `${Math.floor((value.x - x) / 4)}:${Math.floor((value.z - z) / 4)}`;
 export const searchSector = value => `${Math.floor(value.x / 16)}:${Math.floor(value.z / 16)}`;
 export function worldNavigationKey(world) {
   return typeof world?.id === 'string' && world.id.length > 0 && ['surface', 'caves'].includes(world.shard)

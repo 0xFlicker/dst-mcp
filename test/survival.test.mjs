@@ -758,6 +758,23 @@ test('cave travel preserves the next day of sanity when a carrot can cover the m
   assert.equal(planSurvival(state, goal).command.verb, 'harvest');
 });
 
+test('near-full travel waits for carrot space instead of topping up on stale lichen', () => {
+  const state = caveScoutState();
+  const goal = { type: 'travel', waypoints: [{ x: 0, z: 12 }] };
+  const plant = addItem(state, 'cutlichen', { can_eat: true, count: 6, hunger_value: 8.3375,
+    health_value: 0.999, sanity_value: -5, perish_days: 0.77 });
+  const carrot = addItem(state, 'carrot', { count: 10, can_eat: true, hunger_value: 12.5, health_value: 1, sanity_value: 0 });
+  state.player.sanity = { current: 74, percent: 0.37 };
+  state.player.hunger.current = 139;
+  assert.equal(planSurvival(state, goal).command.verb, 'move_to');
+  addItem(state, 'seeds', { can_eat: true, hunger_value: 4.6875, health_value: 0, sanity_value: 0 });
+  assert.equal(planSurvival(state, goal).command.verb, 'move_to');
+  state.player.hunger.current = 133;
+  assert.equal(planSurvival(state, goal).command.args.item_id, carrot.item_id);
+  state.inventory.items = state.inventory.items.filter(i => !['carrot', 'seeds'].includes(i.prefab));
+  assert.equal(planSurvival(state, goal).command.args.item_id, plant.item_id);
+});
+
 test('cave travel continues a lichen meal across verified bites at zero sanity', () => {
   const state = caveScoutState();
   const goal = { type: 'travel', waypoints: [{ x: 0, z: 12 }] };

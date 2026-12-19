@@ -28,7 +28,13 @@ local function fixture(staged)
     local function noop() end
     local actor=env.DST_MCP_Combat({
         now=function() return f.time end, lifecycle=function() return "in_game" end, paused=function() return false end,
-        world_phase=function() return "day" end, nearby=function() return f.nearby end,
+        world_phase=function() return f.night and "night" or "day" end, nearby=function() return f.nearby end,
+        herd_light_ready=function(escaping)
+            if escaping then return true end
+            f.light_checks=(f.light_checks or 0)+1
+            if f.lighting then return false,"light_pending" end
+            return true
+        end,
         falling_hazards=function() return f.hazards or {} end,
         active_fissures=function() return f.fissures or {} end,
         extend=function(seconds) f.extended=seconds end,
@@ -830,6 +836,63 @@ do
     bee.x,bee.z,bee.anim=retreat.x+1.4,retreat.z,"walk_loop"
     f.tick(0.45)
     assert(#f.strikes==2 and f.strikes[2].id==bee.GUID, "Repeat after the retreat and native cooldown")
+end
+
+-- Reproduce a pursuer vanishing while changing from a lantern to a torch.
+for _,scenario in ipairs({"return","late","cleared","pair","safe","ignore","orphan","release","expired","stop","calm"}) do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
+    f.night,f.lighting,f.weapon=true,true,"hambat"
+    local m=f.add("monkey",17.2)
+    m.tags.nightmare=true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run",keep_defense=true})
+    f.tick()
+    assert(f.light_checks==1 and #f.strikes==0)
+    m.shown=false
+    f.tick(0.04)
+    assert(f.actor.encounter.phase=="reacquire" and #f.moves==0)
+    if scenario=="late" then
+        f.tick(3.05)
+        assert(f.actor.encounter.avoidance and #f.moves>0)
+    elseif scenario=="cleared" then m.target=nil
+    elseif scenario=="pair" then f.add("monkey",5).tags.nightmare=true
+    elseif scenario=="safe" or scenario=="ignore" then m.flag=scenario
+    elseif scenario=="orphan" then f.actor:control({bridge_id="replacement",intent="release"})
+    elseif scenario=="release" then f.actor:control({bridge_id="fixture",intent="release"})
+    elseif scenario=="expired" then f.actor.encounter.deadline=f.time
+    elseif scenario=="stop" then f.actor:control({bridge_id="fixture",owner_id="travel",intent="disengage"})
+    elseif scenario=="calm" then m.tags.nightmare=false end
+    m.shown,m.x=true,11.3
+    f.tick(2.1)
+    assert(#f.strikes==0 and not f.outcome)
+    if scenario=="return" or scenario=="late" then
+        assert(f.light_checks==2 and not f.actor.encounter.disengaging)
+        f.lighting,m.x=false,3
+        f.tick()
+        m.anim="atk"
+        f.tick()
+        assert(f.actor.encounter.phase=="evade" and #f.moves>0)
+        local retreat=f.moves[#f.moves]
+        f.player.x,f.player.z=retreat.x,retreat.z
+        f.tick(0.75)
+        m.anim,m.x,m.z="idle",retreat.x+1.4,retreat.z
+        f.tick()
+        assert(#f.strikes==1 and f.strikes[1].id==m.GUID, "Bait and counter the returning single pursuer")
+    else
+        assert(f.light_checks==1, "Do not start combat lighting after "..scenario)
+    end
+end
+
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
+    f.night,f.lighting=true,true
+    local m=f.add("crawlinghorror",3)
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.tick()
+    m.anim="atk"
+    for _=1,9 do f.tick(1/30) end
+    assert(#f.moves==1, "One committed shadow strike needs one escape route during light setup")
 end
 
 for _,group in ipairs({false,true}) do

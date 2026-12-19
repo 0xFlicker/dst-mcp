@@ -151,6 +151,43 @@ found no known web conflict on the clicks or failed footing checks using
 the pooled historical terrain. This screen cannot verify native movement,
 actual lighting, pursuit, safe turns, or the choice of branch.
 
+## rush-01, fourth leg, day 9 to day 10
+
+Resumed pair 16, no rollback. Windows Steam 768736, Lag Compensation off,
+adapter 0.19.12, runtime at `157155ab6dc4f219c60ee07e10176f29a3c750ab`.
+2026-12-19 10:08:41–10:20:52. Supervised MCP waypoints and native defense.
+2,606 living samples, 696.178 observed seconds, 71.492 in clear idle and
+307.806 in defense. Zero trace gaps, ghosts or native manual revocations.
+68 non-stop actions succeeded, two failed and six were cancelled.
+
+* Confirmed one shadow monkey death. When the next one pursued, equipping
+  the work torch lost sight for 2.1 seconds. It reappeared targeting Wilson.
+  Disengagement lasted over three minutes, with 19 incoming commitments,
+  zero counterattacks and a drop from 127 to 115 HP.
+* Crossed the southern village in calm. Took the western branch off Rocky.
+  First brick at 10:16:59.356, about 08:18 in the recording. HP 121, hunger
+  139, sanity 42, packed hunger 140.625 and 20 bulbs. Reached Military and
+  the western barracks. No Labyrinth or Guardian yet.
+* A Crawling Horror pursued while a 12% torch and the lantern alternated.
+  No strike landed. Saved and stopped both shards at pair 19, day 10.88.
+  HP 123, hunger 129, sanity 23, packed hunger 115.625, 18 bulbs, 65%
+  lantern, helmets at 61% and 100%, ham bat at 44.145 damage, one skin.
+  No replacement meat, gold tools or living logs.
+
+### Checks before the fifth leg
+
+Three stale lichen bites cost 15 sanity with ten carrots still packed.
+Replaying those decisions with the next ration budgeted when nearly full
+now selects one bulb harvest and two walks. Torch selection now accounts for
+the emergency light threshold and switch time. A brief lost sight during a
+light change requires fresh proof of solo pursuit before reengagement.
+
+On 139,025 terrain samples near Military the old origin caused 19,655
+conflicting observations. Using the observed tile center removed those
+conflicts. World 11 had a different origin. The historical 310-step check
+still produced 287 proposals with no known conflicts. Neither replay
+establishes live success.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { worldNavigationKey } from '../src/navigation.mjs';
 
-import { directions, key, revealedMaze, tileCenter } from '../src/labyrinth.mjs';
+import { directions, revealedMaze } from '../src/labyrinth.mjs';
 
 const list = v => Array.isArray(v) ? v : [];
 const point = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
@@ -33,7 +33,7 @@ export function mazeAdvice(snapshot, map) {
   if (map && (!map.world_key || map.world_key !== worldNavigationKey(o.world) || !Array.isArray(map.coverage)))
     throw new Error('Expected dst_map for the observed cave world.');
 
-  const { cells, maze, here, foot } = revealedMaze(o, map);
+  const { cells, maze, here, foot, key, tileCenter } = revealedMaze(o, map);
   const notice = 'Estimated 8-unit bearings only. Verify the lit edge and webs locally. Unseen means missing evidence.';
   if (!here) {
     const [x, z] = tileCenter(foot);

@@ -2119,6 +2119,10 @@ DST_MCP_Combat = function(api)
                 return
             end
         end
+        if e.phase=="reacquire" and e.prefab=="monkey" and visible_alive>0 and not e.disengaging then
+            -- Check pursuit and ownership again after a visibility gap.
+            e.avoidance,e.avoidance_prefabs.monkey=true,true
+        end
         if e.avoidance then
             if e.beak_escape then
                 local beaks=0
@@ -2157,7 +2161,13 @@ DST_MCP_Combat = function(api)
             end
             local isolated = nearest and nearest.nightmare_monkey and nearest.targeting
                 and e.monkey_group and #e.monkey_group == 1 and visible_alive == 1 and t < e.deadline
-                and e.avoidance_prefabs.monkey
+                and e.avoidance_prefabs.monkey and not self.orphaned and not self.release_requested
+            if isolated and api.disposition then
+                local flag, reason = api.disposition(nearest.entity)
+                if flag == "safe" or flag == "ignore" and (reason == "target override" or reason == "prefab override") then
+                    isolated = false
+                end
+            end
             for prefab in pairs(e.avoidance_prefabs) do
                 if prefab ~= "monkey" then isolated = false; break end
             end
@@ -2266,6 +2276,20 @@ DST_MCP_Combat = function(api)
                 target=nearest; e.target_id,e.prefab=target.id,target.prefab; e.opening=true; e.cycle_swings=0; e.opening_wait=nil
                 if target.nightmare_monkey then e.opening = false end
                 phase(e,"approach","next encounter participant")
+            elseif cave and target and target.nightmare_monkey and target.targeting and not target.dead
+                and not e.job and not e.disengaging and t<e.deadline then
+                -- A lantern-to-torch swap can briefly put a distant pursuer
+                -- outside visible light. Never pursue a last-seen position.
+                if not target.attacking and distance(px,pz,target.x,target.z)>=6
+                    and t-target.last_seen<3 and not api.safety() then
+                    if e.phase~="reacquire" then api.stop(); phase(e,"reacquire","check for the same shadow monkey in torchlight") end
+                    return
+                end
+                -- Use the same separation rule as a group. Resume only
+                -- after one live, targeting monkey is visible on its own.
+                e.avoidance,e.avoidance_prefabs.monkey=true,true
+                escape_avoidance(e,mobs)
+                return
             elseif target and profile_for(target).shadow and t<e.deadline and not e.disengaging then
                 if e.phase~="reacquire" then api.stop(); phase(e,"reacquire","wait for the shadow to reappear") end
                 e.opening,e.swing_at,e.saw_commit=false,nil,false
@@ -2349,7 +2373,9 @@ DST_MCP_Combat = function(api)
                     return
                 end
                 if reason~="no_work_light" then
-                    if cave_nightmare and imminent then dodge(e,mobs,imminent,true) end
+                    if cave_nightmare and imminent and (not e.dodge_x or e.route_commit_serial~=e.commit_serial) then
+                        dodge(e,mobs,imminent,true)
+                    end
                     return
                 end
                 e.beefalo_light_escape,escaping=true,true
