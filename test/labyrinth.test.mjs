@@ -6,7 +6,7 @@ import { GameBridge } from '../src/bridge.mjs';
 import { createMcp } from '../src/tools.mjs';
 import { createNavigation, observeNavigation } from '../src/navigation.mjs';
 import { createSurvivalMemory, planSurvival, recordSurvivalResult } from '../src/survival.mjs';
-import { labyrinthStep, mazeFrontier, revealedMaze } from '../src/labyrinth.mjs';
+import { labyrinthStep, mazeFrontiers, revealedMaze } from '../src/labyrinth.mjs';
 
 const brick = (x, z, web = false) => ({ x, z, terrain_type: 'BRICK', passable: true, web });
 const gap = (x, z) => ({ x, z, terrain_type: 'IMPASSABLE', passable: false, web: false });
@@ -70,18 +70,19 @@ test('a gap, unseen tile, or spider web stops the four-unit entrance walk', () =
 });
 
 const search = { type: 'labyrinth' };
+const mazeFrontier = (grid,o) => mazeFrontiers(grid,o)[0];
 
 // Four-unit survey tiles from the final bend. W is a walked brick,
 // * a web, b a brick without current creep data and ? unseen terrain.
-function exitSurvey(rows, at, rotate = false) {
+function exitSurvey(rows, at, rotate = false, [left,top] = [-76,-628], overhang = false) {
   const transform = (x, z) => rotate ? { x: -z + 12, z: x - 20 } : { x, z };
   const p = transform(...at);
-  const o = crossing(brick(p.x,p.z)), nodes = [];
+  const o = crossing((overhang ? lip : brick)(p.x,p.z)), nodes = [];
   o.map_samples = [];
-  o.terrain.tile_center = p;
+  o.terrain.tile_center = { x: Math.round(p.x/4)*4, z: Math.round(p.z/4)*4 };
   rows.split('/').forEach((row, j) => [...row].forEach((ch, i) => {
     if (ch === '?') return;
-    const { x, z } = transform(-76 + 4*i, -628 - 4*j);
+    const { x, z } = transform(left + 4*i, top - 4*j);
     const t = ch === '.' ? gap(x,z) : brick(x,z,ch === '*');
     if (ch === 'W') nodes.push(t);
     if (ch === 'm') t.terrain_type = 'MUD';
@@ -90,6 +91,56 @@ function exitSurvey(rows, at, rotate = false) {
   }));
   return { o, m: { navigation: { nodes } }, transform };
 }
+
+test('the search waits for a local survey and follows the entrance inland at the first fork', () => {
+  const rows = '????bmmmmmmbmmm.?/????....?..Bmmm.?/???..Bb.??.W..???/?bb?.B*....W..?.?/??b..***BBWW.bb.?/.bb..B*WWWBB.bb.?/????bBW...bb.bb.?/??bBBBB...*..bb.?/b.??.BBBB*****bb?/????.BbBBb*b*bb??/??b??......bb.???/?????.????.b?????/?????b?.?b???????';
+  for (const rotate of [true,false]) {
+    const {o,m,transform} = exitSurvey(rows, [-123.65,-595.72], rotate, [-148,-572]);
+    assert.equal(labyrinthStep({...o,map_samples:[]},search,m).status,'waiting');
+    assert.deepEqual(mazeFrontier(revealedMaze(o,m.navigation),o),transform(-102,-614));
+    const cmd = labyrinthStep(o, search, m).command;
+    assert.ok(cmd.args.avoid_webs);
+    assert.ok(rotate ? cmd.args.x > o.player.x : cmd.args.z < o.player.z);
+    // Without the muddy mouth, do not infer a compass direction.
+    o.map_samples = o.map_samples.filter(t => t.terrain_type !== 'MUD');
+    assert.notDeepEqual(mazeFrontier(revealedMaze(o,m.navigation),o),transform(-102,-614));
+  }
+});
+
+test('a supported inside turn can keep sliding from the actual native landing', () => {
+  const rows = '?.WbBB....../..BWBB.?...?/BB*W....*b../B***....Bb.?/..***BB**b??/?.***B***b??/?...BB..bb??/???.BB..b???';
+  const {o,m} = exitSurvey(rows,[-144.479,-625.234],false,[-160,-612],true);
+  const cmd = labyrinthStep(o,search,m).command;
+  assert.equal(cmd.verb,'follow_cave_edge');
+  assert.ok(cmd.args.x > -144 && cmd.args.z === -625.6 && cmd.args.void_z > o.player.z);
+});
+
+test('stage clear of a web corner even when the nominal diagonal misses by a fraction', () => {
+  const rows = '**b.??????/*bB.....??/.BBBBBb???/.WWBBBBBb?/...*B.????/??.**....?/??.*B..b??/...BB..b??/.**b?b????/.*bbbb????';
+  for (const rotate of [true,false]) {
+    const {o,m,transform} = exitSurvey(rows,[-72.111,-616.005],rotate,[-84,-604]);
+    const goal = transform(-70,-630);
+    const first = labyrinthStep(o,goal,m).command;
+    assert.deepEqual(first, {verb:'move_to',args:{...transform(-68,-616),avoid_webs:true}});
+    Object.assign(o.player,transform(-68,-616));
+    o.terrain = {...brick(o.player.x,o.player.z),tile_center:transform(-68,-616)};
+    const next = labyrinthStep(o,goal,m).command;
+    assert.ok(next.args.avoid_webs && [-620,-622].some(z => {
+      const p = transform(-65.6,z);
+      return next.args.x === p.x && next.args.z === p.z;
+    }));
+  }
+});
+
+test('a fully webbed route allows another checked frontier only in search mode', () => {
+  const rows = '..??????????/..bb.???????/..bb..b?????/..b*..**.???/..*B..**????/b*****BB.???/Wb***BB?????/......BB.???/...??.B*.???/bb.??.***bb?/bb....**b???/WWbb..bb.???/Wbbb..bb????/**....bb????';
+  const {o,m} = exitSurvey(rows,[-78.46,-714.497],false,[-96,-688],true);
+  const target = mazeFrontier(revealedMaze(o,m.navigation),o);
+  assert.equal(labyrinthStep(o,target,m).status,'blocked');
+  const next = labyrinthStep(o,search,m);
+  assert.equal(next.status,'running');
+  assert.ok(next.command.args.avoid_webs || next.command.verb === 'follow_cave_edge');
+});
 
 const exitBend = '.*b..Bbbb/.bW..*Bbb/*WBB***../BBWBB*B../.BBWB..??/..BBB.???/b..BB.???/B...Bb.??/b.?..B???/b.??.b???/b.??.b???/b.?..b???/..?.?b???';
 const exitNeck = '.*b..bbbb/.bW..*bbb/*WBb***../bBWBB*b../.bBWB..??/..BWB.???/B..BW.???/b...BB.??/B.?..BBbB/b.??.B?m?/b.??.bm??/b.??.bm??/..?.mb???';
