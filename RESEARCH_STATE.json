@@ -36,7 +36,8 @@
     "rush-01-retry-4/1": "7917f8cc6d76d0134929846d49a77596f754da5ac148cff3224de8500a45465f",
     "rush-01-retry-5/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
     "rush-01-retry-5/2": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
-    "rush-01-retry-6/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319"
+    "rush-01-retry-6/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
+    "rush-02/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -53,7 +54,8 @@
     "rush-01-retry-4/1": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9",
     "rush-01-retry-5/1": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9",
     "rush-01-retry-5/2": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9",
-    "rush-01-retry-6/1": "208526dff317beedc880792f065462e8040dedce141388270e576dfb5ceb9e09"
+    "rush-01-retry-6/1": "208526dff317beedc880792f065462e8040dedce141388270e576dfb5ceb9e09",
+    "rush-02/1": "eb733210417808160b9ad253b47a66283f19ea71d55beabaad9e9b768976e2d0"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
@@ -62,7 +64,8 @@
     "rush-01-retry-3": "Copy of retry 2 day 9 pair 16. Continued charged crossings but overshot a sharp turn while evading clockworks. Saved alive at 67 HP, 139 hunger and 113 sanity, verified pair 18. No arrival.",
     "rush-01-retry-4": "From retry 2 day 9 pair 16. Zero damage in military but joining bishop displaced the lantern and Wilson retreated north. Pair 18 saved at 98 HP, 134 hunger and 119 sanity. No arrival.",
     "rush-01-retry-5": "Retry 5 pair 18. Automatic at entrance, supervised after branch reversal, reached web bend on day 9. Native detour woke droppers. Last 32 HP, 133 hunger. Saved pair 20. No arrival.",
-    "rush-01-retry-6": "Day 9.73531 living Guardian on connected brick approach. Known-map supervised retry of retry 5 pair 18. HP 72, hunger 132, sanity 97, packed 161.4625. Stop acknowledged, hostile attack animation, no Wilson attack or hit taken. Both shards saved pair 20. Kit incomplete."
+    "rush-01-retry-6": "Day 9.73531 living Guardian on connected brick approach. Known-map supervised retry of retry 5 pair 18. HP 72, hunger 132, sanity 97, packed 161.4625. Stop acknowledged, hostile attack animation, no Wilson attack or hit taken. Both shards saved pair 20. Kit incomplete.",
+    "rush-02": "Fresh supervised. First dip day 4.27, lantern 4.39, descent 6.215. Lichen 8.10, first brick 8.68. Ghost 9.22 after bishop barrage at a chasm. Archived pair 12. No Guardian."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

@@ -507,6 +507,42 @@ also had 52 twigs in hand on day 3. Trial changes for this opening:
   The survival, navigation, play, runner, arrival and maze tests passed
   349/349 before the opening.
 
+### Rush 02 · fresh outcome
+
+* Clean `d96b8b35050c6b51074ad8c68bc9dd0cd671a782`, Windows Steam
+  768736, adapter 0.19.18, Lag Compensation off. UTC 12:54:22–14:00:15
+  on 2026-12-19, recording 05-54-22. One supervised fresh attempt.
+  14,388 living samples, 517.094 seconds clear idle in 3,876.738
+  observed seconds, one gap. 879 succeeded, 20 failed and 116 cancelled
+  commands excluding stops. Steering included MCP waypoints, work
+  orders, stops and native item actions. Zero manual input revocations.
+* The opening still spent the first flint on an axe. Four pig heads
+  funded eight skins. Day 1 backpack. Two tallbird kills on day 3 gave
+  four confirmed meat at a cost of 60 HP and 76% of the log suit.
+  Placed the engine by day 4.12. First dip day 4.27 at 26:02.216,
+  returned for the lantern by 4.39. Extra exploration for living logs
+  found none. Day 6.14 fresh ham bat. Day 6.215 descent at 41:32.533
+  with 145 health, 137 hunger, 189 sanity, two full helmets, five spare
+  skins, a spare spear, gold axe and pick, four blue caps and two big
+  meat in the beard. Added four more caps underground.
+* First mud day 6.4. A southern detour reached red mushrooms.
+  At 13:49:30 a passive chained Daywalker kept the controller circling
+  a target inside its avoidance distance until a supervised reroute.
+  Followed light flowers north to lichen by day 8.10. First monkey hut
+  8.24. A Slurper displaced a helmet and Wilson made a replacement.
+  Lost 30 HP to worms. Two wings restored 16. The next rocky bridge
+  led to another monkey village, walls and brick on day 8.68.
+* The first rook and bishop cost 12 HP. The western rock arm and
+  southern spur ended at chasms. At 13:59:09 the eastbound route
+  encountered a bishop beside a Nightmare Light. Repeated flanks
+  competed with the pathfinder. An explicit stop and a new waypoint
+  at 13:59:33 also failed. The cycle went wild at 13:59:39.190.
+  Last living sample at 13:59:57.081 had 4 HP, 138 hunger and 60 sanity.
+  Death at 13:59:57.417, then ghost. No Guardian. Both shards saved
+  pair 12 and exited 0. Both save directories archived and hash checked.
+  The BehaviorChecker blocked acceptance. Prioritize projected attacks
+  over spawn sites when trapped and bound repeated unproductive flanks.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
