@@ -73,14 +73,18 @@ This is a private repository for controlling a real Don't Starve Together **Stea
 
 ## Engineering rules
 
+- Develop, test, and commit on `main` by default. Honor exact revisions
+  requested for trials. Use a separate branch or worktree when the operator
+  explicitly requests one.
+- This is a single-maintainer project. Work directly and use subagents only
+  when the operator explicitly requests delegation.
 - Choose the simplest implementation that completely meets the current requirement. Keep concerns modular; avoid speculative configuration, abstractions, and indirection.
 - Grow from working end-to-end behavior. Preserve a runnable product at each step.
 - Do not preserve obsolete interfaces with compatibility layers or fallbacks. Remove obsolete paths; do not add migrations for this prototype.
 - Prefer maintained libraries and existing dependencies for common functionality. Check documentation and types before assuming a library lacks a capability.
 - Fail fast with understandable errors. Do not swallow exceptions or turn a broken prerequisite into apparent success.
 - Deployment is the feature gate. Do not add feature flags or disabled-but-visible behavior without a request.
-- If an existing checkout is dirty with the operator's active work, inspect it and ask **“Commit first or continue in place?”** Do not automatically create a worktree; use one only if explicitly chosen.
-- Do not revert other agents' edits. Assign separate file ownership when delegating.
+- If an existing checkout is dirty with the operator's active work, inspect it and ask **“Commit first or continue in place?”** Preserve the operator's edits.
 
 ## Repository map
 
@@ -104,5 +108,9 @@ Run `npm ci` and `npm test`. Without DST installed, the Lua integration test may
 For gameplay changes, verify through an actual MCP client and the real Steam game. An accepted command or an animation is not completion. Harvest success requires an inventory increase. Joining succeeds only after the actual lifecycle reaches character selection or gameplay. Fresh character selection must not silently replace an existing survivor.
 
 Use the live acceptance sequence in `docs/HANDOFF.md`. Save and stop the isolated server after unattended testing so the survivor does not die while work continues. Distinguish unit tests, local gameplay, Windows fixtures, and Windows live evidence in reports.
+
+Record the exact commit, installed adapter version, and any local changes
+used for each live result. Mark live verification as pending until the
+intended scenario exercises the change.
 
 Before pushing, inspect the staged file list and diff for credentials, `.local`, raw logs, personal saves, hardcoded host paths, and copied Klei source. A private repository is not a place to store the server token.
