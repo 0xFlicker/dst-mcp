@@ -1118,6 +1118,34 @@ do
     assert(#f.strikes==2 and f.strikes[2].id==bee.GUID, "Repeat after the retreat and native cooldown")
 end
 
+-- Two merms close on the only landward turn after the long escape leg
+-- reaches a peninsula. Grass is visible four units south of the shore.
+for _,mode in ipairs({"clear","frog","blocked","unsafe","unrevealed"}) do
+    local f=fixture(true)
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    local species=mode=="frog" and "frog" or "merm"
+    f.add(species,-4,1)
+    f.add(species,-8,0)
+    f.blocked=function(x,z) return mode=="unrevealed" or math.abs(x)>0.3 or z>0 or z< -4.1 end
+    f.obstructed=function() return mode=="blocked" end
+    f.clearance=function()
+        if mode=="unsafe" then return false,0,1,4 end
+        return true,4,5,4
+    end
+    f.tick()
+    assert(f.actor.encounter and f.actor.encounter.avoidance and #f.strikes==0)
+    if mode=="clear" or mode=="frog" then
+        local turn=f.moves[1]
+        assert(turn and turn.z<=-2 and math.abs(turn.x)<0.3, "Turn inland before pursuers pin Wilson at the shoreline")
+        f.player.x,f.player.z=turn.x,turn.z
+        f.blocked=function(x,z) return z>=f.player.z end
+        f.tick(0.5)
+        assert(f.moves[2] and f.moves[2].z<turn.z, "Keep the inland heading after leaving the shore")
+    else
+        assert(#f.moves==0, "An inland turn still needs visible clear ground and mob clearance")
+    end
+end
+
 -- Reproduce a pursuer vanishing while changing from a lantern to a torch.
 for _,scenario in ipairs({"return","late","cleared","pair","safe","ignore","orphan","release","expired","stop","calm"}) do
     local f=fixture(true)

@@ -1473,7 +1473,7 @@ DST_MCP_Combat = function(api)
         if not e.dodge_x then
             if t < (e.escape_route_retry or 0) then return end
             local best, lights = nil, api.lights()
-            local group_escape = e.avoidance_prefabs.monkey or e.beak_escape or e.clockwork_escape or e.spider_escape
+            local group_escape = e.avoidance_prefabs.monkey or e.avoidance_prefabs.merm or e.beak_escape or e.clockwork_escape or e.spider_escape
                 or e.avoidance_prefabs.crawlingnightmare or e.avoidance_prefabs.nightmarebeak or e.avoidance_prefabs.ruinsnightmare
             local fissures = api.active_fissures(px, pz, vicinity)
             local obstructed = api.escape_obstruction(px, pz, vicinity)
@@ -1517,9 +1517,7 @@ DST_MCP_Combat = function(api)
                     end
                 end
             end
-            if best and best.webbed or not best and (e.avoidance_stalls or group_escape or e.avoidance_prefabs.killerbee
-                or e.avoidance_prefabs.slurper or e.avoidance_prefabs.worm
-                or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.avoidance_prefabs.hound) then
+            if not best or best.webbed then
                 -- A shore pocket may have its only exit behind the initial
                 -- heading. Find a short revealed leg with room to turn inland.
                 local flank, rim

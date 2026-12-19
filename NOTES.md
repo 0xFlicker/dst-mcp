@@ -890,6 +890,35 @@ separate directories. Each archive verified. No Guardian in either.
   validation of this build, with no restart or earlier route knowledge
   counted towards that result.
 
+## Rush 04 · fresh validation
+
+* Windows Steam 768736, 0.19.26, clean
+  `5260b932b3850fa9bffa59cbe68764eb3dde072b`. Survival, Lag
+  Compensation off. 2026-12-19 18:37:29–18:49:03 UTC, OBS 11-37-29.
+  Supervised from character selection, day 1, 150/150/200, no kit.
+  The same opening list as Rush 03. No rollback or save resume.
+* Two twigs, two flint and three reachable twiggy trees by day 1.16.
+  Walked off to seek more loose twigs. Lost 30 HP to merms on a meat
+  detour. Redirected toward the grassland. The travel task used the
+  two twigs for a torch. Passed through savanna, found a large gold
+  field, reached the north coast. Directed the return to forest.
+  Four loose twigs collected at night, cleared a merm. Saw a sinkhole.
+* Day 2 pickaxe, axe, hammer. Recovered to 131 HP after a butterfly.
+  Returning to the known gold field, a merm forced a retreat toward
+  another. 30 damage then stranded on the shore near passable grass.
+  No outward leg. Lost another 90 HP. Sent stop and an inland move
+  too late. Last living 11/135/180. Ghost day 2.43. Both shards
+  saved pair 5 and archives checked. No Guardian. 2,397 living
+  samples, clear idle 34.111 in 645.130 observed seconds. 189 successful
+  non-stop receipts, five failures and 27 cancellations. Training blocked.
+* Retired to development after scoring. In a fresh, isolated pickaxe
+  plan at each of 1,663 recorded observations, 47 walks changed to
+  axe crafts and 27 walks or grass pickups changed to collecting twigs.
+  Also four walks toward twigs and one berry choice instead of grass.
+  Repeated samples, no measured time savings yet. Pre-fix tests
+  reproduced both the axe detour and the failure to turn inland.
+  Reserve Rush 05 for the next supervised validation.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

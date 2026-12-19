@@ -1094,6 +1094,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   // A needed first tool unlocks the source that replenishes the stockpile.
   // Preserve the first usable torch; the spare and backpack can be funded later.
   const firstLightStock = prefab => lightCount ? 0 : (ingredients('torch').find(i => i.prefab === prefab)?.amount ?? 0);
+  const firstPickaxe = goal.type === 'craft' && goal.recipe === 'pickaxe' && !availableWorkTool('pickaxe');
   function firstWorkToolReady(tool) {
     const cost = ingredients(tool);
     return !availableWorkTool(tool) && recipes[tool]?.can_build && recipes[tool].supported !== false && canCarry(observation, tool)
@@ -1942,8 +1943,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (!item) {
       if (prefab === 'twigs' && work.prefab === 'twiggytree' && work.approach?.reachable === true
         && observation.world?.phase === 'day' && observation.world.time_to_night > 45 && !lightCount
-        && count(observation, 'twigs') === 1 && recipes.axe?.can_build) {
-        return command('craft', { recipe: 'axe' }, 'Use the first twig and flint to chop the reachable twiggy tree for torch materials.', { deficits });
+        && recipes.axe?.can_build && recipes.axe.supported !== false && canCarry(observation, 'axe')) {
+        // On twiggy worlds a search for loose sticks can leave the forest.
+        // A nearby chop repays the twig well before the first night.
+        const openingPick = firstPickaxe && observation.world.shard === 'surface' && observation.world.time_to_night > 90
+          && work.distance <= 12 && count(observation, 'twigs') === firstLightStock('twigs');
+        if (count(observation, 'twigs') === 1 || openingPick)
+          return command('craft', { recipe: 'axe' }, 'Use an axe to replenish torch materials from the reachable twiggy tree.', { deficits });
       }
       if (chain.includes(`recipe:${tool}`)) return explore(`Loose ${prefab} is needed before crafting ${tool}.`, deficits, chain);
       return build(tool, count(observation, tool) + 1, [...chain, `resource:${prefab}`], safety);
@@ -3158,7 +3164,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const phase = observation.world?.phase;
   const readyLight = healthyLight(observation);
   const pickaxeCost = ingredients('pickaxe');
-  if (preparingMachineAndPack && !atNight && !availableWorkTool('pickaxe')
+  if ((preparingMachineAndPack || firstPickaxe) && !atNight && !availableWorkTool('pickaxe')
     && recipes.pickaxe?.supported !== false && pickaxeCost.length && canCarry(observation, 'pickaxe')
     && (readyLight || phase === 'day' && canCraftTorch)) {
     const needed = new Map();
@@ -3179,7 +3185,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   // Pick the starting biome's loose twigs and saplings when they are in
   // reach. A distant grass search can otherwise walk straight out of them.
   if (observation.world?.shard === 'surface' && observation.world.day === 1 && !atNight
-    && (preparingMachineAndPack || goal.type === 'explore' || goal.type === 'gather' && goal.product === 'twigs')
+    && (preparingMachineAndPack || firstPickaxe || goal.type === 'explore' || goal.type === 'gather' && goal.product === 'twigs')
     && count(observation, 'twigs') < (lightCount ? 4 : 6)) {
     const twig = targets.find(t => pickupActions.has(t.action) && t.product === 'twigs' && canCarry(observation, 'twigs'));
     if (twig) return command('harvest', { target_id: String(twig.target_id) }, 'Collect starting twigs for the torch and field tools.');

@@ -1167,6 +1167,38 @@ test('the opening gathers visible twigs before leaving grassland and uses one tw
   assert.notEqual(planSurvival(state, goal).command?.args.recipe, 'axe');
 });
 
+test('a first pickaxe can start with two twigs and a nearby twiggy tree in daylight', () => {
+  const state = observation(), goal = { type: 'craft', recipe: 'pickaxe', count: 1 };
+  state.world.shard = 'surface';
+  Object.assign(state.inventory.counts, { twigs: 2, cutgrass: 3, flint: 2 });
+  const tree = { target_id: 'tree', prefab: 'twiggytree', action: 'CHOP', products: ['log', 'twigs'],
+    required_tool: 'axe', distance: 11.4, x: 11.4, z: 0, approach: { reachable: true } };
+  state.targets = [tree];
+  state.exploration_points = [{ x: 0, z: 15, passable: true }];
+  const next = () => planSurvival(state, goal).command;
+  assert.deepEqual(next(), { verb: 'craft', args: { recipe: 'axe' } });
+  state.world.phase = 'dusk';
+  assert.equal(next().args.recipe, 'torch');
+  state.world.phase = 'day';
+  state.world.time_to_night = 60;
+  assert.notEqual(next()?.args.recipe, 'axe');
+  state.world.time_to_night = 300;
+  tree.distance = tree.x = 22;
+  assert.notEqual(next()?.args.recipe, 'axe');
+  tree.distance = tree.x = 11.4;
+  tree.approach.reachable = false;
+  assert.notEqual(next()?.args.recipe, 'axe');
+  tree.approach.reachable = true;
+  state.targets.push(looseDrop('twigs', 5, 'nearby'));
+  assert.deepEqual(next(), { verb: 'harvest', args: { target_id: 'nearby' } });
+  state.targets.pop();
+  state.inventory.counts.twigs = 4;
+  assert.equal(next().args.recipe, 'pickaxe');
+  Object.assign(state.inventory.counts, { twigs: 1, flint: 1 });
+  addItem(state, 'axe', { equipped: 'hands', location: 'equipped' });
+  assert.deepEqual(next(), { verb: 'work', args: { target_id: 'tree' } });
+});
+
 test('catalog recipes respect non-science technology and native purchases with no inventory ingredients', () => {
   const state = observation();
   addItem(state, 'torch', { percent: 1 });
