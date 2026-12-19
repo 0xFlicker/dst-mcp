@@ -233,6 +233,7 @@ function eventsFor(rows, gap) {
         add('milestone', highlights.get(key));
     }
     if (row.guardian?.targeting && !prev?.guardian?.targeting) add('risk','Guardian targeting Wilson');
+    if (row.guardian?.attacking && !prev?.guardian?.attacking) add('risk','Guardian attack animation');
     if (row.windup === true) add('risk','Guardian attack cue');
     if (row.mode === 'defense' && prev?.mode !== row.mode) add('risk', 'Defense');
     if (row.verb && row.verb !== prev?.verb) add('actions', row.verb);
@@ -298,7 +299,8 @@ function update(ms) {
   $('state').textContent = row ? [row.verb, row.mode].filter(Boolean).join(' · ') || 'Observed' : 'No observation';
   const g = row?.guardian;
   $('guardian').textContent = g ? [g.connected ? 'Guardian on approach' : 'Guardian in view',
-    finite(g.distance) && g.distance.toFixed(1) + ' units', g.targeting && 'Targeting Wilson'].filter(Boolean).join(' · ') : '';
+    finite(g.distance) && g.distance.toFixed(1) + ' units', g.targeting && 'Targeting Wilson',
+    g.attacking && 'Attack animation'].filter(Boolean).join(' · ') : '';
   $('age').textContent = row ? new Date(row.t).toISOString().slice(11,23) + ' UTC · ' + age + ' ms ago' : '';
   $('prev').disabled = !(rows[atOrBefore(rows,t-1)]?.t >= origin);
   $('next').disabled = !(rows[i + 1]?.t <= origin + duration);

@@ -130,12 +130,14 @@ test('replay distinguishes a sighting, connection, pursuit and hostile windup wi
     mobs: [{ ...mob, ...changes }], local_control: { trace: [{ event: 'attack_commit', target_id }] },
   } });
   const connected = { guardian_approach: true, targeting_player: true };
-  const { trace, replay } = fixture(t,[row(0,{},'other'),row(250,connected,'other'),
-    row(500,connected,mob.target_id),row(750,connected,mob.target_id)]);
+  const { trace, replay } = fixture(t,[row(0,{attacking:true},'other'),row(250,connected,'other'),
+    row(500,{...connected,attacking:true},mob.target_id),row(750,connected,mob.target_id)]);
   const report = analyzeTrace({ trace,replay });
   const frames = JSON.parse(readFileSync(replay));
   assert.deepEqual(frames.map(r=>r.first), [['underground','seen_minotaur'],['living_guardian'],undefined,undefined]);
-  assert.deepEqual(frames[1].guardian, { connected: true, targeting: true, distance: 14 });
+  assert.deepEqual(frames[1].guardian, { connected: true, targeting: true, attacking: false, distance: 14 });
+  assert.deepEqual(frames.map(r=>r.guardian.attacking), [true,false,true,false]);
+  assert.equal(report.milestones[0].first_seen.guardian_animation.at, at(0));
   assert.deepEqual(frames.map(r=>!!r.windup), [false,false,true,false]);
   assert.equal(report.milestones[0].first_seen.guardian_windup.at, at(500));
   assert.doesNotMatch(JSON.stringify([frames,report]), /sensitive/);

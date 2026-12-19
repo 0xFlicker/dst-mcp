@@ -233,8 +233,13 @@ function summarize(rows, tier, replay, onIdle) {
       frame.guardian = {
         connected: guardian.guardian_approach === true,
         targeting: guardian.targeting_player === true,
+        attacking: guardian.attacking === true,
         distance: Number.isFinite(guardian.distance) ? guardian.distance : undefined,
       };
+      // A visible attack animation can precede the local defense trace,
+      // even before the intervening ground is known to be connected.
+      if (frame.guardian.attacking && !segment.first_seen.guardian_animation)
+        segment.first_seen.guardian_animation = { day: w.day, at: utc(t) };
       // The native trace is a rolling history. Annotate only the first
       // observation of a hostile windup in this segment, never each tick.
       if (!segment.first_seen.guardian_windup && Array.isArray(o.local_control?.trace) && o.local_control.trace.some(e =>
@@ -327,7 +332,9 @@ are excluded. Stock changes include drops and gains as well as consumption.
 Clear idle means stationary, lit, controls enabled, no command, threats or
 defense. Some pauses are deliberate. Hungry means below 40. First sightings
 can include restored items. seen_minotaur requires a live mob. living_guardian
-also requires a connected approach. Verify paired saves separately.
+also requires a connected approach. guardian_animation records the first
+visible attack tag. guardian_windup records the first local attack_commit
+for this Guardian. Neither proves contact. Verify paired saves separately.
 Tier is an analyst label. Verify independent seed assignments separately.`);
   } else {
     const report = analyzeTrace({ ...values, offset: Number(values.offset ?? 0) });
