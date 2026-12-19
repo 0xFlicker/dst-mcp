@@ -160,17 +160,26 @@ function approach({ cells, key, foot }, target) {
 // A clipped corner has three witnessed bricks and one witnessed void.
 // Two perpendicular corners are a bearing for the narrow exit. Missing
 // samples, the straight entrance and ordinary webs cannot create this cue.
-function clippedCorners(cell) {
-  return cell.transitions.filter(({ tiles }) => tiles.filter(t => t.kind === 'brick').length === 3
-    && tiles.some(t => t.kind === 'void')).map(t => t.dir);
+function clipped(tiles) {
+  return tiles.filter(t => t.kind === 'brick').length === 3 && tiles.some(t => t.kind === 'void');
 }
 
-function atExit({ maze, here, foot }) {
-  return maze.some(c => {
+function clippedCorners(cell) {
+  return cell.transitions.filter(({ tiles }) => clipped(tiles)).map(t => t.dir);
+}
+
+function exitCue({ maze, here, foot, cells }) {
+  if (maze.some(c => {
     if (here ? c !== here : !c.walked || distance(foot,c) > 40) return false;
     const corners = clippedCorners(c);
     return corners.some(d => d.endsWith('x')) && corners.some(d => d.endsWith('z'));
-  });
+  })) return 'bend';
+  // The Guardian room can also border a single clipped corner at
+  // the end of a regular passage. In this case insist on a whole
+  // path of unwalked bricks to the mud before leaving the lane.
+  const nearby = [...cells.values()].filter(c => c.transition && distance(foot,c) <= 36);
+  if (nearby.some(c => clipped([...c.tiles.values()]))
+    && nearby.some(c => [...c.tiles.values()].some(t => t.kind === 'mud'))) return 'border';
 }
 
 // The entrance can be only one tile wide. A mixed cell cannot be treated
@@ -215,7 +224,7 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting
         const a = x + dx/2, b = z + dz/2;
         return cells.get(key(a,b))?.tiles.get([a,b].join(','))?.kind === 'mud';
       });
-      if (border || cell.transition) {
+      if (border || (exiting === 'bend' && cell.transition)) {
         const score = (border ? 64 : 0) + distance(foot,{x,z}) - steps;
         if (score > best) { best = score; onward = first; }
       }
@@ -230,7 +239,7 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting
         const a = x + dx/2, b = z + dz/2, c = cells.get(key(a,b));
         const next = tile(a,b);
         return cell.brick ? !c?.tiles.has([a,b].join(',')) || (c.transition && next && !next.walked)
-          : next && !next.walked && next.web == null && !cell.hazards.size;
+          : next && !next.walked && next.web == null;
       })) {
         const score = (cell.brick ? 32 : 0) + distance(foot,{x,z}) - steps;
         if (score > best) { best = score; onward = first; }
@@ -397,7 +406,8 @@ function footing(grid, route) {
       const x = c.x + dx / 2, z = c.z + dz / 2;
       const gap = (x - start.x) * side.x + (z - start.z) * side.z;
       const offset = (x - start.x) * side.z - (z - start.z) * side.x;
-      if (gap >= -0.9 && gap <= 0.46 && Math.abs(offset) <= 4.65
+      const tip = foot.overhang && Math.abs(offset) > 4;
+      if (gap >= -0.9 && gap <= (tip ? 0.8 : 0.46) && Math.abs(offset) <= 4.65
         && voidAt(start.x + side.x * 1.5, start.z + side.z * 1.5)
         && !supported(grid, start.x + side.x * 1.5, start.z + side.z * 1.5, null, -0.01)) start.sides.push(side);
       for (const t of [-2, 0, 2]) points.push({ x: x + side.x * 0.4 - side.z * t,
@@ -421,7 +431,7 @@ function edgeNormal(a, b) {
   for (const n of a.sides) for (const next of b.sides) {
     const dx = b.x - a.x, dz = b.z - a.z;
     const out = dx * n.x + dz * n.z, along = Math.abs(dx * n.z - dz * n.x);
-    if (n.x === next.x && n.z === next.z && Math.abs(out) <= 0.95 && along >= 1) return n;
+    if (n.x === next.x && n.z === next.z && Math.abs(out) <= (a.sides.length > 1 ? 1.2 : 0.95) && along >= 1) return n;
     // The inside of a bend has a single void quadrant. Start turning while
     // there is still a boundary, aiming into the adjoining perpendicular lip.
     const back = dx * next.x + dz * next.z;
@@ -509,8 +519,9 @@ export function labyrinthStep(observation, goal, memory = {}) {
   const grid = revealedMaze(observation, memory.navigation);
   if (list(memory.lane_landings).filter(q => distance(p, q) <= 0.85).length >= 3)
     return blocked('Returned to the same footing three times. Inspect the lane before retrying.');
-  if (search && atExit(grid)) {
-    const next = connectorStep(grid, null, list(memory.failed_moves), true);
+  const exit = search && exitCue(grid);
+  if (exit) {
+    const next = connectorStep(grid, null, list(memory.failed_moves), exit);
     if (next) return next;
   }
   if (search && grid.here) {
@@ -556,7 +567,11 @@ function laneStep(grid, observation, memory, target, search) {
   for (let i = 0; i < 2; i++) {
     for (const c of [...route]) for (const n of c.links) if (!route.includes(n)) route.push(n);
   }
-  const points = footing(grid, route);
+  // A click inside a chair or vase can meet the one-unit arrival test
+  // while Wilson still pushes against it. Leave those points out so
+  // the next survey actually sees him stopped.
+  const points = footing(grid, route).filter((p,i) => !i || !list(observation.obstacles)
+    .some(o => point(o) && distance(o,p) < o.clearance));
   const [start] = points;
   start.cost = 0;
   const limit = observation.inventory?.equipped?.hands?.prefab === 'torch' ? 6 : 11.8;

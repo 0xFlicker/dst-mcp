@@ -156,6 +156,61 @@ test('a missing bank, an unseen void or a web on the staging tile prevents linin
   }
 });
 
+test('a neighboring den does not close the last dry tile of an irregular approach', () => {
+  const rows = '?????b?/???.?*?/???BBb./??.BB../...B**./.mmBm.?/mmmWm.?/mmWWm.?';
+  for (const rotate of [false,true]) {
+    const {o,m,transform} = exitSurvey(rows,[0,-0.03],rotate,[-12,20]);
+    o.structures.push({prefab:'dropperweb',...transform(7.36,3.08)});
+    assert.deepEqual(labyrinthStep(o,search,m).command,
+      {verb:'move_to',args:{...transform(0,4),avoid_webs:true}});
+  }
+});
+
+test('turn from the actual short landing at an exposed tip without reversing along the same edge', () => {
+  const rows = '???b??b??????/..bb.?b?.????/..b****Bbb???/..b******b???/?.Bb......???/?.bB...?..???/..BW**..BB.??/..WW**..BB.??/..WW....Bb..?/..bB....Bb.??/WbbbBb..**..?/bbbbbb..**.??/........bb???';
+  for (const rotate of [false,true]) {
+    const {o,m,transform} = exitSurvey(rows,[6.499,1.426],rotate,[-16,24],true);
+    const cmd = labyrinthStep(o,transform(2,14),m).command;
+    assert.equal(cmd.verb,'follow_cave_edge');
+    const end = transform(0,2.4), outside = transform(6.499,3.676);
+    assert.ok(Math.hypot(cmd.args.x-end.x,cmd.args.z-end.z)<0.01);
+    assert.ok(Math.hypot(cmd.args.void_x-outside.x,cmd.args.void_z-outside.z)<0.01);
+  }
+});
+
+test('a single clipped corner with an unwalked brick path to mud outweighs a distant branch', () => {
+  const rows = '..**.????????/..**...??????/..b*Bb.??????/..bBbB..bB???/..Bb..BBBbm??/..bWBBB..B???/..BWWWBB.Bmm?/..bWWBBB.B???/..BW.......m?/..bW...??????/..Wb**.????.?/..bbb*.....??/..*b....bb.??';
+  for (const rotate of [true,false]) {
+    const {o,m,transform} = exitSurvey(rows,[-0.06,0],rotate,[-24,24]);
+    const leg = transform(4,8);
+    const broken = o.map_samples.filter(t => t.x !== leg.x || t.z !== leg.z);
+    for (const map_samples of [broken, [...broken,brick(leg.x,leg.z,true)],o.map_samples.filter(t=>t.terrain_type!=='MUD')]) {
+      assert.doesNotMatch(labyrinthStep({...o,map_samples},search,m).reason,/mud border/);
+    }
+    for (const step of [[0,4],[0,8],[4,8],[8,8],[12,8]]) {
+      const plan = labyrinthStep(o,search,m), p = transform(...step);
+      assert.match(plan.reason,/mud border/);
+      assert.deepEqual(plan.command,{verb:'move_to',args:{...p,avoid_webs:true}});
+      m.navigation.nodes.push(o.terrain);
+      Object.assign(o.player,p);
+      o.terrain = {...brick(p.x,p.z),tile_center:p};
+    }
+  }
+});
+
+test('the maze avoids clicking inside stationary rubble even when the arrival disk overlaps dry ground', () => {
+  const o = crossing();
+  for (const t of o.map_samples) t.web = false;
+  const first = labyrinthStep(o,goal).command.args;
+  for (const [dx,dz] of [[-0.29,0.42],[0.19,-0.33]]) {
+    const x = first.x+dx, z = first.z+dz;
+    o.obstacles = [{x,z,clearance:0.75}];
+    const cmd = labyrinthStep(o,goal).command;
+    assert.ok(Math.hypot(cmd.args.x-x,cmd.args.z-z) >= 0.75);
+    assert.ok(cmd.args.avoid_webs || cmd.verb === 'follow_cave_edge');
+  }
+});
+
 test('a supported inside turn can keep sliding from the actual native landing', () => {
   const rows = '?.WbBB....../..BWBB.?...?/BB*W....*b../B***....Bb.?/..***BB**b??/?.***B***b??/?...BB..bb??/???.BB..b???';
   const {o,m} = exitSurvey(rows,[-144.479,-625.234],false,[-160,-612],true);
