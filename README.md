@@ -426,9 +426,23 @@ the game. At irregular connectors the report switches to four-unit tiles.
 The bearings cannot establish a clear path through webs. Inspect the local
 light, terrain and threats before moving.
 
-On a lit, clear brick lane, choose a revealed cell from the report. Preview
-the next step with `dst_plan`, then pass the same goal to `dst_task_start`.
-For a lane centered on (12, 4) the request body is
+On a lit, clear brick lane, preview the next step with `dst_plan`, then pass
+the same goal to `dst_task_start`. To let Wilson scout from the first web,
+omit both coordinates.
+
+```json
+{"goal":{"type":"labyrinth"},"mob_policy":{"prefabs":{"minotaur":"safe"}}}
+```
+
+After each landing Wilson checks for connected passages with unexplored
+sides. He can return along a walked corridor to reach an open branch, and
+ignores dead ends even if he has never walked to the far wall. Gravestones
+and a current medallion marker can influence direction. Neither establishes
+arrival. If the local map runs out of usable branches, inspect the earlier
+forks and the four-unit tiles around mixed rooms.
+
+To request a specific brick lane, supply both coordinates. The following
+example selects the lane centered on (12, 4).
 
 ```json
 {"goal":{"type":"labyrinth","x":12,"z":4},"mob_policy":{"prefabs":{"minotaur":"safe"}}}

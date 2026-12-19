@@ -158,15 +158,15 @@ function approach({ cells, key, foot }, target) {
 // as a lane, but its individually observed bricks can lead to the first
 // regular lane. Never fill the other half or step over an unseen tile.
 function connectorStep({ cells, key, foot, tileCenter }, goal, failures) {
-  const end = cells.get(key(goal.x, goal.z));
+  const end = goal && cells.get(key(goal.x, goal.z));
   const tile = (x, z) => {
     const c = cells.get(key(x, z)), id = [x, z].join(',');
     const sample = c?.tiles.get(id);
     if (sample?.kind === 'brick' && !c.hazards.has(id)) return sample;
   };
   const start = tile(...tileCenter(foot));
-  const finish = tile(...tileCenter(goal));
-  if (!end?.brick && !finish) return;
+  const finish = goal && tile(...tileCenter(goal));
+  if (goal && !end?.brick && !finish) return;
   if (start && start === finish) return { status: 'succeeded', reason: 'Reached the requested connector brick on clear footing.' };
   const queue = [], seen = new Set();
   function visit(x, z, first) {
@@ -184,12 +184,45 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures) {
     if (start || (foot.overhang && Math.max(Math.abs(u-foot.x), Math.abs(v-foot.z)) <= 2.9)) visit(u, v);
   }
   for (const { x, z, first, t } of queue) {
-    if (t === finish || (end.brick && cells.get(key(x, z)) === end)) {
+    const cell = cells.get(key(x, z));
+    if (goal ? t === finish || (end.brick && cell === end) : cell.brick && cell.links.length) {
       return { status: 'running', command: { verb: 'move_to', args: { ...first, avoid_webs: true } },
         reason: 'Follow the observed four-unit connector to the next brick.' };
     }
     for (const [,dx,dz] of directions) visit(x + dx / 2, z + dz / 2, first);
   }
+}
+
+// Survey from the current passage, not from the nearest bit of brick across
+// a chasm. A fully seen dead end has no frontier, even if it is unwalked.
+// Rerank after each landing so an arm can close before the next web.
+export function mazeFrontier({ cells, here, foot, key }, observation) {
+  if (!here) return;
+  const graves = list(observation.structures).filter(s => point(s) && ['gravestone','mound'].includes(s.prefab));
+  const guardian = list(observation.mobs).find(m => point(m) && m.prefab === 'minotaur' && m.dead === false);
+  const clue = guardian ?? list(observation.medallion_markers).find(point) ?? (graves.length >= 2 ? graves[0] : null);
+  const seen = new Set([here]), queue = [{ cell: here, cost: 0 }];
+  let best, bestCost = Infinity;
+  for (const { cell, cost } of queue) {
+    for (const n of cell.links) {
+      if (seen.has(n)) continue;
+      seen.add(n);
+      queue.push({ cell: n, cost: cost + 1 + (n.hazards.size ? 2 : 0) });
+    }
+    if (cell.walked || inLane(foot, cell)) continue;
+    const open = directions.filter(([,dx,dz]) => !cells.has(key(cell.x + dx, cell.z + dz))).length;
+    const nearer = clue && distance(cell, clue) + 4 < distance(foot, clue);
+    const sameLane = guardian && cells.get(key(guardian.x,guardian.z)) === cell;
+    if (!open && !(nearer && (sameLane || cell.transitions.length))) continue;
+    // Prefer a broad unexplored front over an isolated gap in the survey.
+    // Graves and a medallion icon can guide travel but cannot finish the run.
+    const score = cost - 2 * open + (clue ? (distance(cell,clue) - distance(foot,clue)) / 6 : 0);
+    if (score < bestCost) {
+      best = cell;
+      bestCost = score;
+    }
+  }
+  if (best) return { x: best.x, z: best.z };
 }
 
 // Paths through the center of a webbed tile are unavailable. Sample the
@@ -274,7 +307,8 @@ function step(grid, route, a, b, length) {
 export function labyrinthStep(observation, goal, memory = {}) {
   const blocked = reason => ({ status: 'blocked', reason });
   const p = observation.player;
-  if (!point(p) || !point(goal) || observation.world?.shard !== 'caves')
+  const search = goal?.type === 'labyrinth' && goal.x === undefined && goal.z === undefined;
+  if (!point(p) || !(search || point(goal)) || observation.world?.shard !== 'caves')
     return blocked('Choose a revealed Labyrinth lane while in the caves.');
   if (p.movement_prediction === true) return blocked('Cave edge walking requires Lag Compensation off.');
   if (p.moving) return { status: 'waiting', reason: 'Check the stopped position before the next edge step.' };
@@ -282,11 +316,14 @@ export function labyrinthStep(observation, goal, memory = {}) {
     || !/^(BRICK(_GLOW)?|IMPASSABLE)$/.test(observation.terrain.terrain_type))
     return blocked('Check the current light and web-free footing before advancing.');
   const grid = revealedMaze(observation, memory.navigation);
-  const route = approach(grid, goal), end = route.at(-1);
-  if (end && inLane(p, end)) return { status: 'succeeded', reason: 'Reached the requested Labyrinth lane on clear footing.' };
+  const target = search ? mazeFrontier(grid, observation) : goal;
+  if (search && grid.here && !target)
+    return blocked('No unexplored connected brick branch remains in view. Inspect the entrance, room edges and earlier forks.');
+  const route = target ? approach(grid, target) : [], end = route.at(-1);
+  if (!search && end && inLane(p, end)) return { status: 'succeeded', reason: 'Reached the requested Labyrinth lane on clear footing.' };
   if (list(memory.lane_landings).filter(q => distance(p, q) <= 0.85).length >= 3)
     return blocked('Returned to the same footing three times. Inspect the lane before retrying.');
-  if (!end) return connectorStep(grid, goal, list(memory.failed_moves))
+  if (!end) return connectorStep(grid, target, list(memory.failed_moves))
     ?? blocked('No connected revealed brick lanes lead to the requested cell.');
   // A web can force a turn around a side opening, then back onto the
   // desired branch. Include its adjoining banks without changing the goal.
@@ -304,8 +341,10 @@ export function labyrinthStep(observation, goal, memory = {}) {
     for (const pt of points) if (!pt.done && pt.cost < (a?.cost ?? Infinity)) a = pt;
     if (!a) break;
     a.done = true;
-    if (inLane(a, end)) {
+    if (a.first && inLane(a, end)) {
       const { verb, args } = a.first;
+      if (search) return { status: 'running', command: { verb, args },
+        reason: `Scout the connected brick branch toward (${target.x}, ${target.z}) for the Guardian.` };
       return { status: 'running', command: { verb, args }, reason: verb === 'follow_cave_edge'
         ? 'Slide along the lit boundary before checking the next brick lane.'
         : 'Cross a revealed brick lane with the native web guard.' };

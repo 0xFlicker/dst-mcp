@@ -6,7 +6,7 @@ import { GameBridge } from '../src/bridge.mjs';
 import { createMcp } from '../src/tools.mjs';
 import { createNavigation, observeNavigation } from '../src/navigation.mjs';
 import { createSurvivalMemory, planSurvival, recordSurvivalResult } from '../src/survival.mjs';
-import { labyrinthStep, revealedMaze } from '../src/labyrinth.mjs';
+import { labyrinthStep, mazeFrontier, revealedMaze } from '../src/labyrinth.mjs';
 
 const brick = (x, z, web = false) => ({ x, z, terrain_type: 'BRICK', passable: true, web });
 const gap = (x, z) => ({ x, z, terrain_type: 'IMPASSABLE', passable: false, web: false });
@@ -67,6 +67,38 @@ test('a gap, unseen tile, or spider web stops the four-unit entrance walk', () =
     assert.equal(revealedMaze(o).here, undefined);
     assert.equal(labyrinthStep(o,{x:2,z:10}).status,'blocked');
   }
+});
+
+const search = { type: 'labyrinth' };
+test('Guardian search leaves a boxed web alone and follows a walked lane to an open branch', () => {
+  const o = crossing(brick(12,4));
+  for (const p of o.map_samples) p.web = p.x < 8 && p.passable;
+  o.map_samples.push(gap(-2,2),gap(-2,6),brick(-10,2),brick(-10,6));
+  o.mobs.push({ prefab:'minotaur', dead:false, x:-10, z:2, target_id:'remote', guardian_approach:false });
+  const navigation = { nodes: [brick(20,4)] };
+  const grid = revealedMaze(o,navigation);
+  assert.deepEqual(mazeFrontier(grid,o), { x:28, z:4 });
+  const plan = labyrinthStep(o,search,{ navigation });
+  assert.equal(plan.command.verb, 'move_to');
+  assert.ok(plan.command.args.avoid_webs && plan.command.args.x > o.player.x);
+  o.map_samples.push(gap(34,2),gap(34,6));
+  assert.equal(labyrinthStep(o,search,{navigation}).status,'blocked');
+});
+
+test('a witnessed bearing can change the next unexplored branch without awarding a sighting', () => {
+  const o = crossing(brick(12,4));
+  for (const p of o.map_samples) p.web = false;
+  const grid = revealedMaze(o);
+  assert.equal(mazeFrontier(grid,o).x,4);
+  for (const hint of [
+    { medallion_markers:[{x:64,z:4}] },
+    { structures:[{prefab:'mound',x:34,z:4},{prefab:'gravestone',x:34,z:6}] }
+  ]) {
+    const move = labyrinthStep({...o, ...hint},search);
+    assert.equal(move.status,'running');
+    assert.ok(move.command.args.x > 12);
+  }
+  assert.equal(labyrinthStep(o,{...search, x:20}).status,'blocked');
 });
 
 test('tile centers and observed lane boundaries align independently on a shifted shard', () => {
@@ -192,6 +224,8 @@ test('MCP previews and chains one edge at a time, then stops for a connected liv
     frame(1, view);
     const call = (name, args) => client.callTool({ name: 'dst_' + name, arguments: args });
     assert.equal((await call('task_start', { goal: { type: 'labyrinth', x: 4 } })).isError, true);
+    const scout = await call('plan', { goal: search });
+    assert.equal(scout.structuredContent.plan.command.verb, 'follow_cave_edge');
     const preview = (await call('plan', { goal })).structuredContent.plan;
     const job = (await call('task_start', { goal })).structuredContent;
     const edge = frame(2, view).command;

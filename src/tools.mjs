@@ -47,8 +47,9 @@ const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
   z.object({ type: z.literal('survive'), until_day: z.number().int().min(1).max(10000).optional() }),
   z.object({ type: z.literal('travel'), waypoints: z.array(z.object({ x: coordinate, z: coordinate })).min(1).max(16) }),
-  z.object({ type: z.literal('labyrinth'), x: coordinate, z: coordinate })
-    .describe('Reach the revealed eight-unit brick lane containing this point, or the requested four-unit brick at a narrow entrance. Check light and footing on each step.'),
+  z.object({ type: z.literal('labyrinth'), x: coordinate.optional(), z: coordinate.optional() })
+    .refine(g => (g.x === undefined) === (g.z === undefined), 'Provide both coordinates or neither.')
+    .describe('Scout connected brick branches for the Guardian. Provide x and z together to reach a specific revealed lane or narrow connector instead. Check light and footing on each step.'),
 ]);
 
 function output(value, isError = false) {

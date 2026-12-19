@@ -302,6 +302,47 @@ the shifted grid, passable overhang, web, void and missing middle tile.
 Verify those steps on the client. The second web reaches the very edge
 of the bricks and calls for a directional crossing.
 
+## rush-01, retry 1, third leg
+
+Windows Steam 768736, adapter 0.19.15, runtime
+`970a3ba830115f4ca7b7c5ffa6dcb3dca7344c3a`. Lag Compensation off, no
+local runtime changes. Resume of pair 18. Supervised MCP 2026-12-19
+11:32:06–11:33:59 UTC, OBS `DST-2026-12-19-04-32-06.mp4`.
+286 living observations, 76.146 s observed, 1.55 s clear idle.
+Six non-stop commands succeeded, one failed, one cancelled. No gaps,
+manual revocations, deaths or Guardian sightings.
+
+* The first full live web pass used a guarded staging click, directional
+  walk from (-181.96, -577.62) to (-187.58, -577.50), and a guarded click
+  to solid brick at (-191.98, -583.89). The slide ended with `arrived`
+  at 11:32:45.691, the solid landing at 11:32:47.715. No web, spider
+  pursuit or HP loss observed through that landing. See about 00:37–00:41.
+* A damaged rook targeted at 11:32:48.037. The escape entered web at
+  11:32:48.590 with two spiders targeting. First loss at 11:32:50.691.
+  The spare helmet took over automatically. Repeated escapes returned
+  to the same dead end. Protective shutdown under native defense.
+  Last living sample 63 HP, 114 hunger, 38 sanity and no counted rations.
+  Saved and archived pair 20. The time and kit targets were missed.
+* Use the earlier stocked pair 12 for a separate route trial. Avoid
+  the western detour after the first spiral and the boxed passage at
+  the second maze web. Both are known here. No unseen-world claim.
+
+### Branch selection before retry 2
+
+With both coordinates omitted, the Labyrinth task now ranks connected
+unwalked frontiers, including those reached through earlier corridors.
+Open sides and a bearing from visible graves, a medallion or the Guardian
+help order the search. The installed room definitions place mounds and
+gravestones in the muddy final room (`map/rooms/cave/ruins.lua`, 491–506).
+A marker cannot complete the task.
+
+On the revealed map from 11:25:35, the proposed next step returns east
+toward unexplored branches, avoiding the boxed web to the west. With only
+the observations after rejoining at 11:32:44 the proposed step is also
+east. These are replay choices. The directional crossing above was the
+result of an explicit western goal. Retry 2 starts from separate verified
+copies of both day-7 saves in pair 12.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
