@@ -169,6 +169,11 @@ function clippedCorners(cell) {
 }
 
 function exitCue({ maze, here, foot, cells }) {
+  // The far bank of a single-width crossing can be an isolated lane.
+  // Require the actual walk along its lip as well as the muddy border.
+  if (here && !here.links.length
+    && here.transitions.some(({tiles}) => tiles.some(t => t.kind === 'void' && t.walked) && tiles.some(t => t.kind === 'brick'))
+    && here.transitions.some(({tiles}) => tiles.some(t => t.kind === 'mud'))) return 'border';
   if (maze.some(c => {
     if (here ? c !== here : !c.walked || distance(foot,c) > 40) return false;
     const corners = clippedCorners(c);
@@ -250,22 +255,56 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting
   if (onward) return walk(onward);
 }
 
+// A web can cover a one-tile bridge to the room beyond the regular
+// maze. Require two bricks flanked by void on both sides and an unvisited
+// opposite bank. Only the starting lane becomes a search target.
+function webBridge({cells,key}, c) {
+  if (!c?.brick || !c.transitions.length) return;
+  for (const [dir,dx,dz] of directions) {
+    const next = c.transitions.find(t => t.dir === dir);
+    if (!next || next.tiles.length !== 4) continue;
+    for (const sign of [-1,1]) {
+      const u = dx/8, v = dz/8, nx = -v*sign, nz = u*sign;
+      const tile = (forward,side) => {
+        const x = c.x+forward*u+side*nx, z = c.z+forward*v+side*nz;
+        return cells.get(key(x,z))?.tiles.get([x,z].join(','));
+      };
+      const base = tile(2,-2), side = tile(2,2);
+      if (!base || !side || [base,side].some(t => c.hazards.has(t.tile.join(',')))) continue;
+      const bridge = cells.get(key(c.x+dx,c.z+dz));
+      if ([6,10].every(d => {
+        const t = tile(d,-2);
+        return t?.kind === 'brick' && bridge.hazards.has(t.tile.join(','))
+          && tile(d,2)?.kind === 'void' && tile(d,-6)?.kind === 'void';
+      }) && [-2,2].every(n => {
+        const t = tile(14,n);
+        return t?.kind === 'brick' && !t.walked;
+      })) return {base,side};
+    }
+  }
+}
+
 // A den can cover the passage immediately after a one-tile entrance.
 // Find the inside corner between a dry approach and the exposed face
 // of the den. Trace the witnessed boundary, never bridge a missing tile.
-function connectorBank({ cells, key, tileCenter, foot }, failures) {
+function connectorBank(grid, failures) {
+  const { cells, key, tileCenter, foot, here } = grid;
   const tile = (x,z) => cells.get(key(x,z))?.tiles.get([x,z].join(','));
   const web = (x,z) => cells.get(key(x,z))?.hazards.has([x,z].join(','));
   const at = tile(...tileCenter(foot));
   const failed = p => failures.some(m => distance(m,p) < 0.5);
   for (const c of cells.values()) {
-    if (!c.transition || distance(foot,c) > 28) continue;
+    if (distance(foot,c) > 28) continue;
+    const bridge = webBridge(grid,c);
+    if (!c.transition && !bridge) continue;
     for (const base of c.tiles.values()) {
+      if (bridge && bridge.base !== base) continue;
       const [x,z] = base.tile;
       if (base.kind !== 'brick' || web(x,z)) continue;
       for (const [,dx,dz] of directions) for (const sign of [-1,1]) {
         const u = dx/8, v = dz/8, nx = -v*sign, nz = u*sign;
         const side = tile(x+4*nx,z+4*nz);
+        if (bridge && bridge.side !== side) continue;
         if (side?.kind !== 'brick' || web(...side.tile) || !web(x+4*u,z+4*v)) continue;
         const faces = [];
         let a = x+4*u, b = z+4*v, h = nx, k = nz, f = u, g = v;
@@ -287,6 +326,13 @@ function connectorBank({ cells, key, tileCenter, foot }, failures) {
           } else break;
         }
         if (faces.length < 2 || faces[1].h !== nx || faces[1].k !== nz) continue;
+        if (bridge && here === c && at !== base && at !== side && side.web === false
+          && key(foot.x,foot.z) !== key(x+4*u,z+4*v)) {
+          const landing = { x:side.tile[0], z:side.tile[1] };
+          if (distance(foot,landing) <= 6 && !failed(landing))
+            return { status:'running', command:{verb:'move_to',args:{...landing,avoid_webs:true}},
+              reason:'Return to dry brick beside the narrow webbed crossing.' };
+        }
         if (!foot.overhang) {
           if ((at !== base && at !== side) || base.web !== false || side.web !== false) continue;
           const corner = { x:x+2*(nx+u), z:z+2*(nz+v) };
@@ -294,12 +340,12 @@ function connectorBank({ cells, key, tileCenter, foot }, failures) {
           const start = { x:corner.x+nx+1.25*u, z:corner.z+nz+1.25*v };
           const landing = at === side && distance(foot,stage) < 1.05 ? start : stage;
           if (!failed(landing)) return { status:'running', command:{verb:'move_to',args:{...landing,avoid_webs:true}},
-            reason:'Line up beside the web on the dry entrance corner.' };
+            reason:'Line up beside the web on the dry corner.' };
         } else if (base.walked || side.walked) {
           const leg = alongBank(foot, faces);
           if (leg && !failed(leg) && tile(...tileCenter({x:leg.void_x,z:leg.void_z}))?.kind === 'void')
             return { status:'running', command:{verb:'follow_cave_edge',args:leg},
-            reason:'Follow the observed outer edge of the entrance web.' };
+            reason:'Follow the observed outer edge of the web.' };
         }
       }
     }
@@ -374,12 +420,13 @@ export function mazeFrontiers(grid, observation) {
     const nearer = clue && distance(cell, clue) + 4 < distance(foot, clue);
     const sameLane = guardian && cells.get(key(guardian.x,guardian.z)) === cell;
     const corners = clippedCorners(cell).length;
-    if (!open && !corners && !(nearer && (sameLane || cell.transitions.length))) continue;
+    const crossing = webBridge(grid,cell);
+    if (!open && !corners && !crossing && !(nearer && (sameLane || cell.transitions.length))) continue;
     // A broad gap helps break ties, but should not buy a long detour
     // when a nearer fork still has a single unsurveyed side.
     // Graves and a medallion icon can guide travel but cannot finish the run.
     const score = cost - 0.5 * open + (clue ? (distance(cell,clue) - distance(foot,clue)) / 6
-      : corners ? -12 - corners : bearing ? Math.max(-8, Math.min(8, (remaining(cell)-remaining(foot))/4)) : 0);
+      : crossing ? -14 : corners ? -12 - corners : bearing ? Math.max(-8, Math.min(8, (remaining(cell)-remaining(foot))/4)) : 0);
     candidates.push({ x: cell.x, z: cell.z, score });
   }
   return candidates.sort((a,b) => a.score-b.score).map(({x,z}) => ({x,z}));
@@ -525,6 +572,11 @@ export function labyrinthStep(observation, goal, memory = {}) {
     const next = connectorStep(grid, null, list(memory.failed_moves), exit);
     if (next) return next;
   }
+  const atBank = search && (!grid.here || webBridge(grid,grid.here));
+  if (atBank) {
+    const next = connectorBank(grid, list(memory.failed_moves));
+    if (next) return next;
+  }
   if (search && grid.here) {
     const fronts = mazeFrontiers(grid, observation);
     if (!fronts.length && !grid.here.links.length && grid.here.transitions.length) {
@@ -556,7 +608,7 @@ export function labyrinthStep(observation, goal, memory = {}) {
     const next = laneStep(grid, observation, memory, search ? undefined : goal, search);
     if (next) return next;
   }
-  if (search) {
+  if (search && !atBank) {
     const next = connectorBank(grid, list(memory.failed_moves));
     if (next) return next;
   }

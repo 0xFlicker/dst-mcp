@@ -125,6 +125,57 @@ test('search advances across isolated dry entrance tiles while the linked lanes 
 });
 
 const webNeck = '???.BB*BB?b?/???.B***BB??/????..*...bb/????..B...b?/????.**B***?/??...***B*bb/??.BWW....b?/??.WB..?????/...W**.?????/mmmWm..????';
+test('take the dry lip of an entrance web before turning back down a walked causeway', () => {
+  const rows = '..bb.....????????/..bb.Bb..????????/..bbBb*B...??????/..******Wm..?????/?.......WWm..????/????.....WWm..???/bbbbWWWWWWWWm..../????.....mmBWmmmm/????????.mmmbWmmm/????????.mmmmbbmm';
+  for (const rotate of [false,true]) {
+    const {o,m,transform} = exitSurvey(rows,[-304.89,656.65],rotate,[-336,672]);
+    assert.deepEqual(labyrinthStep(o,search,m).command,
+      {verb:'move_to',args:{...transform(-307.25,657),avoid_webs:true}});
+  }
+});
+
+const exitFork = '????............./?.??.BbBBWW***Wbb/?.??.bBBWB****Wbb/?.??...WB..**..WW/?..?...WW..BB..Wb/?bb..BbWW..BB..WW/?b***bBWW..bb..WW/?.b..BBWW......WW/?.b....WW......Wb/?.b?.bbWW..bbWWWb';
+const exitBank = '??b.??.BBBWb/mmb.??...Wb./?mB..?...WW./mmBBB..WBWW./???B***BBWW./?mB.B..BBWW./mm?.b....WW./??b.b..bBWW.';
+test('approach a narrow webbed crossing with a visible far bank before retracing the maze', () => {
+  for (const rotate of [false,true]) {
+    const {o,m,transform} = exitSurvey(exitFork,[-395.93,733.08],rotate,[-428,748]);
+    const target = transform(-406,726);
+    assert.deepEqual(mazeFrontier(revealedMaze(o,m.navigation),o),target);
+    for (const p of [[-412,728],[-416,724],[-416,720],[-420,728]]) {
+      const {x,z} = transform(...p);
+      const broken = {...o,map_samples:o.map_samples.filter(t => t.x!==x || t.z!==z)};
+      assert.notDeepEqual(mazeFrontier(revealedMaze(broken,m.navigation),broken),target);
+    }
+  }
+});
+
+test('rejoin the dry corner, walk the observed web edge and turn onto the mud approach', () => {
+  for (const rotate of [false,true]) {
+    for (const [at,aim,overhang] of [
+      [[-404.01,730.4],[-408,728],true], [[-408,728],[-409,727.25],false],
+      [[-408.33,728.04],[-411.25,727],false],
+      [[-409,727.25],[-411.25,727],false], [[-410.7,727],null,true], [[-411.25,727],null,true]
+    ]) {
+      const {o,m,transform} = exitSurvey(exitBank,at,rotate,[-436,740],overhang);
+      const cmd = labyrinthStep(o,search,m).command;
+      if (aim) assert.deepEqual(cmd,{verb:'move_to',args:{...transform(...aim),avoid_webs:true}});
+      else {
+        assert.equal(cmd?.verb,'follow_cave_edge');
+        const end = transform(-417.4,727);
+        assert.ok(Math.hypot(cmd.args.x-end.x,cmd.args.z-end.z)<1.5);
+      }
+      m.failed_moves = [cmd.args];
+      assert.notDeepEqual(labyrinthStep(o,search,m).command,cmd);
+    }
+    const rows = '??mB.??.bBbW/mmmb.??...Wb/??mB......WW/mmmBBB..WBWW/???BB***BbWW/mmmb.B..BBWW/mmmB.B....WW/?mmb.b..bbWW';
+    const {o,m,transform} = exitSurvey(rows,[-417.2,727.45],rotate,[-440,740],true);
+    const {x,z} = transform(-412,727);
+    m.navigation.nodes.push(lip(x,z));
+    assert.deepEqual(labyrinthStep(o,search,m).command,
+      {verb:'move_to',args:{...transform(-420,728),avoid_webs:true}});
+  }
+});
+
 test('a web across the neck uses the exposed bank, including the outer tip and inner bend', () => {
   for (const rotate of [true,false]) {
     for (const [at,aim,normal] of [
