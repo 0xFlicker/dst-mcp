@@ -11,14 +11,14 @@ local transport = {}
 local results = {}
 local seen = {}
 local active = nil
-local last_walk_completed_at = nil
+local last_passage_at = nil
 local pending_join = nil
 local last_error = nil
 local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.16"
+local adapter_version = "0.19.17"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -215,7 +215,7 @@ local function finish(id, status, result, message)
     results[#results + 1] = {id = id, status = status, result = result, error = message}
     if active and active.id == id then
         viewer.close("action_finished")
-        last_walk_completed_at = status == "succeeded" and (active.verb == "move_to" or active.verb == "follow_cave_edge") and now() or nil
+        last_passage_at = status == "succeeded" and (active.verb == "move_to" or active.verb == "follow_cave_edge") and now() or nil
         active = nil
     end
 end
@@ -2329,12 +2329,15 @@ combat = new_combat({
     travel_goal = function()
         if active and (active.verb == "move_to" or active.verb == "follow_cave_edge") then return active.x, active.z end
     end,
+    ordinary_walk = function()
+        return active and active.verb == "move_to" and not active.avoid_webs
+    end,
     lantern_ready = function()
         local light, fuel = held_combat_light()
         return light and light.prefab=="lantern" and fuel>0
     end,
     recent_walk = function()
-        return not active and last_walk_completed_at and now() - last_walk_completed_at < 1
+        return not active and last_passage_at and now() - last_passage_at < 1
     end,
     travelling = function()
         return G.ThePlayer:HasTag("moving") or active and active.verb == "follow_cave_edge"
@@ -2817,9 +2820,11 @@ combat = new_combat({
         if active then finish(active.id,status,e and combat_result(e,status == "cancelled" and "cancelled" or "fault") or nil,reason) end
     end,
     complete = function(e,outcome,released)
+        if outcome=="passage" or e.passage_only and not e.job then last_passage_at=now() end
+        local _,fuel=held_combat_light()
         if e.disengaging then
-            prepare_emergency_light()
-        elseif G.TheWorld and G.TheWorld.HasTag and G.TheWorld:HasTag("cave") then
+            if not fuel then prepare_emergency_light() end
+        elseif (fuel or 0)<=emergency_fuel_floor and G.TheWorld and G.TheWorld.HasTag and G.TheWorld:HasTag("cave") then
             local x, _, z = G.ThePlayer.Transform:GetWorldPosition()
             local source = stationary_light_at(x, z)
             if not source or bulb_plants[source.prefab] then prepare_emergency_light(true) end
@@ -3432,7 +3437,13 @@ local function execute(command)
     if type(command) ~= "table" or type(command.id) ~= "string" then error("Malformed bridge command") end
     if seen[command.id] then return end
     -- The bridge repeats deferred commands after the encounter clears.
-    if command.verb ~= "stop" and (combat.encounter or combat.lantern_hit or combat.floor_escape) and combat:allows(command.owner_id) then return end
+    if command.verb ~= "stop" and (combat.encounter or combat.lantern_hit or combat.floor_escape or emergency_light)
+        and combat:allows(command.owner_id) then
+        if combat.encounter and not active and command.verb=="move_to" and command.args and not command.args.avoid_webs then
+            combat.encounter.walk_waiting_until=now()+0.4
+        end
+        return
+    end
     seen[command.id] = true
     local args = command.args or {}
     if command.verb == "stop" then

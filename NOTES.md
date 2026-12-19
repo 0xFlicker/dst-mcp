@@ -387,6 +387,25 @@ copies of both day-7 saves in pair 12.
   with no interruption. This replay says nothing about the next game tick.
   Retry 3 uses a hash-verified copy of retry 2 pair 16 to test the crossing.
 
+### Rush 01, third known-map retry
+
+* Clean `a5b508efb60ed5cffb439985962d0f5cefadb53f`, Windows 0.19.16,
+  UTC 12:10:49–12:13:17. Restored retry 2 pair 16 at 94/131/138 on day 9.
+  A refill before aggro succeeded. Five consecutive waypoints crossed
+  the east field. An earlier rook joined on the next leg. There was no
+  meal cancellation, but pursuit differed from the previous trial.
+* At 12:11:58.735 a completed sidestep was followed by an escape from
+  the skidding rook. At 12:12:45.137 a bishop interrupted the handoff.
+  Wilson crossed the connecting BRICK without taking the south turn.
+  Three walks failed during emergency-light restoration despite 60%+
+  carried lamp fuel. Last sample 67 HP, 139 hunger, 113 sanity, spare
+  helmet automatically equipped. Saved and verified pair 18. No arrival.
+* For 0.19.17, test return to normal travel during a recovery from
+  clockworks alone. A waiting walk gets no early receipt. Explicit
+  combat, mixed pursuit, blaster warnings, stations, manual control,
+  orphaned ownership, web-edge clicks and lack of a lit lantern retain the guard.
+  Retry 4 starts on its own verified copy of retry 2 pair 16.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

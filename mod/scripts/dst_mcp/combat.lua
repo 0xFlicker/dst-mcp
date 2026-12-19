@@ -1293,6 +1293,38 @@ DST_MCP_Combat = function(api)
         if released then self.owner_id, self.orphaned, self.release_requested = nil,false,nil end
         api.sync()
     end
+    local function bishop_warning(mob)
+        return mob.prefab=="bishop_targeting_fx" and not mob.AnimState:IsCurrentAnimation("reticule_pst")
+            or mob.prefab=="bishop_charge2_fx" and mob.AnimState:GetCurrentAnimationFrame()<18
+    end
+    -- A short dodge between clicks can leave the next walk waiting on the
+    -- bridge. Return to guarded travel in the recovery window, without
+    -- claiming deaggro or accepting the queued command as completed.
+    local function rejoin_passage(e, vicinity, player, t)
+        if not e.clockwork_escape or e.job or e.policy_hunt or e.dodges==0
+            or not self.owner_id or self.orphaned or self.release_requested
+            or e.escape_refuel_pending or e.work_lantern_id or e.herd_torch or e.shadow_kill
+            or not G.TheWorld.HasTag or not G.TheWorld:HasTag("cave")
+            or not api.disposition or not (api.ordinary_walk() or (e.walk_waiting_until or 0)>t)
+            or not api.lantern_ready() or player:HasTag("busy") or player.components.playercontroller:IsBusy() then return false end
+        for _, r in pairs(e.opponents) do
+            if r.prefab~="rook_nightmare" and r.prefab~="bishop_nightmare" and r.prefab~="knight_nightmare" then return false end
+            if r.visible and not r.dead then
+                local flag, reason=api.disposition(r.entity)
+                if r.attack_animation or player:GetDistanceSqToInst(r.entity)<4^2
+                    or flag~="ignore" or reason~="ordinary passage"
+                    or r.prefab=="rook_nightmare" and not api.rook_passage_allowed(r.entity) then return false end
+            end
+        end
+        for _, mob in ipairs(vicinity) do
+            if bishop_warning(mob) and api.visible(mob) and player:GetDistanceSqToInst(mob)<7^2 then return false end
+        end
+        event("clockwork_passage_resumed",{target_id=tostring(e.target_id)})
+        self.encounter,self.route=nil,nil
+        api.complete(e,"passage",false)
+        api.sync()
+        return true
+    end
     local function escape_avoidance(e, mobs)
         local player, t = G.ThePlayer, api.now()
         local px, _, pz = player.Transform:GetWorldPosition()
@@ -1587,9 +1619,7 @@ DST_MCP_Combat = function(api)
             if mob~=player and api.visible(mob) and not mob:HasTag("isdead") then
                 local profile=profiles[mob.prefab] or {}
                 local flag,reason=api.disposition(mob)
-                local marker=mob.prefab=="bishop_targeting_fx" and not mob.AnimState:IsCurrentAnimation("reticule_pst")
-                    or mob.prefab=="bishop_charge2_fx" and mob.AnimState:GetCurrentAnimationFrame()<18
-                if marker then
+                if bishop_warning(mob) then
                     local x,_,z=mob.Transform:GetWorldPosition()
                     hazards[#hazards+1]={x=x,z=z,radius=4,id=mob.GUID,prefab=mob.prefab}
                 end
@@ -2172,6 +2202,7 @@ DST_MCP_Combat = function(api)
             e.avoidance,e.avoidance_prefabs.monkey=true,true
         end
         if e.avoidance then
+            if rejoin_passage(e,vicinity,player,t) then return end
             if e.beak_escape then
                 local trailing, beaks=0,0
                 for _,record in pairs(e.opponents) do

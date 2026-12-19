@@ -65,6 +65,7 @@ local function fixture(staged)
         resume_walk=function() f.resumed={x=p.x,z=p.z}; f.resume_count=(f.resume_count or 0)+1 end,
         blocked_walk=function(limiter) f.limiter=limiter end,
         travel_goal=function() if f.goal then return f.goal.x,f.goal.z end end,
+        ordinary_walk=function() return f.goal and not f.goal.avoid_webs end,
         recent_walk=function() return f.recent_walk end,
         travelling=function() return f.passing end,
         rook_passage_allowed=function() return not f.protected_station end,
@@ -557,6 +558,40 @@ for _,station in ipairs({false,true}) do
         f.tick(0.2)
         assert(f.resumed and not f.actor.encounter and #f.strikes==0,
             "Resume the same walk as soon as the lane reopens")
+    end
+end
+
+-- A pending walk stays on the bridge until native defense can put the
+-- ordinary travel controller back in charge. A skid is not another attack.
+for _,mode in ipairs({"pending","suspended","guarded","mixed","orphaned","dark","station","expired","ordered","blast"}) do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.lantern=mode~="dark"
+    local rook=f.add("rook_nightmare",-7,0)
+    rook.anim="atk"
+    f.tick()
+    local e=f.actor.encounter
+    assert(e and e.clockwork_escape and e.avoidance)
+    if mode=="suspended" or mode=="guarded" then
+        f.goal={x=12,z=0,avoid_webs=mode=="guarded"}
+    else
+        e.walk_waiting_until=f.time+0.4
+    end
+    f.tick()
+    assert(f.actor.encounter==e, "Keep the active dodge until the charge clears")
+    rook.anim="atk_skid"
+    if mode=="orphaned" then f.actor:control({bridge_id="restarted",intent="release"}) end
+    if mode=="mixed" then f.add("nightmarebeak",-4,2) end
+    if mode=="station" then f.protected_station=true end
+    if mode=="ordered" then rook.flag="safe" end
+    if mode=="blast" then f.add("bishop_charge2_fx",1,0).target=nil end
+    f.tick(mode=="expired" and 1 or 0.1)
+    if mode=="pending" or mode=="suspended" then
+        assert(not f.actor.encounter and f.outcome=="passage" and #f.strikes==0,
+            "Hand the route back to native passage on a clear recovery")
+    else
+        assert(f.actor.encounter==e and not f.outcome, "Unsafe clockwork handoff: "..mode)
     end
 end
 
