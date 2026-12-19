@@ -2,7 +2,7 @@
   "mode": "wrap",
   "loop": "campaign",
   "platform": "Windows Steam 768736",
-  "adapter": "0.19.17",
+  "adapter": "0.19.18",
   "target": "living equipped Wilson, connected Guardian approach, stop before combat, paired save before day 11",
   "development": ["historical World 11", "historical World 18", "rush-01"],
   "validation": [],
@@ -20,7 +20,8 @@
     "0.19.14": "23fc7a45b2e047997d795e91ecba23464e58e5b3182f487bb85675a80b4be97c",
     "0.19.15": "e12e687754375e34c690010d589fd5bace45c6901732da3b1a6742624228e7ae",
     "0.19.16": "87b902a13492d33fe2bf9d82c3351de9bfa7d951d743147de9758125ccfe6cc7",
-    "0.19.17": "7f90601da605cb19932996e97dc1029f6dc89e1b912cd6228086c3ec4b77b278"
+    "0.19.17": "7f90601da605cb19932996e97dc1029f6dc89e1b912cd6228086c3ec4b77b278",
+    "0.19.18": "531035d3e5858d7fe8d9fedb90d12bd9372c46f492270e05ffd47ef31e2cf161"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -32,7 +33,8 @@
     "rush-01-retry-2/1": "679308cd909a18f6c77ca022c77e03c413d75029cee2bc84e9ea7e0801ae5eef",
     "rush-01-retry-2/2": "8c65c3608877da2a6d02f5cf305f6dbea5b19a86155c60e9f584a284a3f361ba",
     "rush-01-retry-3/1": "8c65c3608877da2a6d02f5cf305f6dbea5b19a86155c60e9f584a284a3f361ba",
-    "rush-01-retry-4/1": "7917f8cc6d76d0134929846d49a77596f754da5ac148cff3224de8500a45465f"
+    "rush-01-retry-4/1": "7917f8cc6d76d0134929846d49a77596f754da5ac148cff3224de8500a45465f",
+    "rush-01-retry-5/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -46,14 +48,16 @@
     "rush-01-retry-2/1": "b11cef303f83737d43e0c75f50354d73c1f484d102e0b5ca353099dd4056abb7",
     "rush-01-retry-2/2": "b11cef303f83737d43e0c75f50354d73c1f484d102e0b5ca353099dd4056abb7",
     "rush-01-retry-3/1": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9",
-    "rush-01-retry-4/1": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9"
+    "rush-01-retry-4/1": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9",
+    "rush-01-retry-5/1": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
     "rush-01-retry-1": "from day 7 pair 12, Labyrinth day 10.65, crossed web, rook escape at dead end, saved alive day 11 pair 20, no Guardian",
     "rush-01-retry-2": "Day 7 pair 12 route retry. Day 8.63 eastern spiral, military chase, saved pair 16. Day 9 a meal interrupted pursuit at 141 hunger. Pair 18 alive at 75 HP, 130 hunger, 118 sanity. No arrival.",
     "rush-01-retry-3": "Copy of retry 2 day 9 pair 16. Continued charged crossings but overshot a sharp turn while evading clockworks. Saved alive at 67 HP, 139 hunger and 113 sanity, verified pair 18. No arrival.",
-    "rush-01-retry-4": "From retry 2 day 9 pair 16. Zero damage in military but joining bishop displaced the lantern and Wilson retreated north. Pair 18 saved at 98 HP, 134 hunger and 119 sanity. No arrival."
+    "rush-01-retry-4": "From retry 2 day 9 pair 16. Zero damage in military but joining bishop displaced the lantern and Wilson retreated north. Pair 18 saved at 98 HP, 134 hunger and 119 sanity. No arrival.",
+    "rush-01-retry-5": "Known-map retry from day 9 pair 16. Passed the clockworks. Saved pair 18 at the Labyrinth connector D9.35, 71 HP and 145 hunger."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

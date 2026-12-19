@@ -421,6 +421,19 @@ copies of both day-7 saves in pair 12.
   joining clockwork through local protection and movement instead of a
   weapon change. Test from another copy of retry 2 pair 16.
 
+### Rush 01, fifth known-map retry
+
+* Clean `1ef34fd47556bf7289e175fea717ea55a78322ee`, Windows 0.19.18,
+  UTC 12:25:06–12:27:32. Day 9 pair 16 of retry 2. Aiming through
+  military kept the second leg west along the same corridor. Four
+  armored hits (97 to 61 HP) during two detours. Local passage resumed
+  during the second recovery at 12:26:21.346. Eating lichen interrupted
+  travel. One busy receipt and a retry before the south turn. No
+  prolonged trip back north. Wilson reached the connector at 12:27:01,
+  ate eight petals, then saved pair 18 with 71 HP, 145 hunger and
+  114 sanity on day 9.35. See OBS 05-25-06 at 00:02:04.816.
+  This crossing used observed waypoints on a known map. No arrival.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
