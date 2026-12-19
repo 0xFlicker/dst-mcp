@@ -760,6 +760,36 @@ separate directories. Each archive verified. No Guardian in either.
   choices fell from 113 to 15. Three regressions. This comparison
   measures heading agreement only.
 
+## Rush 03 · retry 1
+
+* Windows Steam 768736, Lag Compensation off, 0.19.24, clean
+  `c62d89e02b3f7d9db94d63594f1c3e3a7c839917`. 2026-12-19
+  17:08:28–17:32:59 UTC, OBS 10-08-28. Separate copy of pair 9,
+  both shard files verified. Supervised route with the earlier
+  observed map. Armed provisions before reconnecting. Restored at
+  144/139/173 on day 6 with both helmets, 11 carrots, four blue caps.
+* The scout backed away from a stalled crossing, then headed west.
+  Redirected it north to the mud. Lichen day 6.53, previously 6.77.
+  A slurper knocked off a helmet, the player made a replacement.
+  The southern village ended over rock lobster terrain. On the way
+  back a waypoint turned out to be inside an algae pillar. A worm,
+  slurper and then shadows chased Wilson through the lichen field.
+  Crossing the map in wild cost four HP. Dawn still had monkeys
+  targeting Wilson in 424 of 430 observed frames. After the last
+  targeting slurper disappeared, an old shadow position delayed
+  release by about 15 seconds beyond the two-second clearance check.
+* Directed the player back through the northern village. Released a
+  stalled route near a slurper. The rocky causeway beyond the pods
+  led to mud and two FAKE_GROUND tiles, consistent with the Atrium.
+  The middle passage and northwest lichen field ended at chasms.
+  Gathered six lichen, ate two. Stopped alive south of the field.
+  Last observation day 9.09, 150/129/37, two helmets, 21 spare bulbs,
+  four blue caps and four lichen. Low sanity. No Guardian.
+* Saved and archived both shards at pair 14. 5,359 living samples,
+  156.476 clear idle seconds in 1,431.406, 213 successful non-stop
+  receipts, 15 failed walks and 16 cancellations. 627 tests passed,
+  two platform skips. Training gate blocked.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
