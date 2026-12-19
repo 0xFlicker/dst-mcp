@@ -860,6 +860,36 @@ separate directories. Each archive verified. No Guardian in either.
   first visible attack animation. Full suite 631 passed, two platform
   skips, then one more entrance negative test passed separately.
 
+## Rush 03 · retry 4
+
+* Windows Steam 768736, Lag Compensation off, 0.19.26, clean
+  `e64f3cef728cf48d9f22f2f1bb2d42f6baaeec15`. 2026-12-19
+  18:29:39–18:34:12 UTC, OBS 11-29-39. Separate verified copy of
+  original pair 10, Survival. Supervised with the previous route in
+  mind. Archived the planner's navigation file before launch and
+  restored it after exit. New observations only in the planner.
+* Rejoined day 7.095 with 150/140/131 and 247 packed. Directed the
+  Sacred route. Sparse terrain survey stalled the first bend. Moved
+  to the next bank and gave an edge target. The planner handled the
+  two bends. About 56 seconds to the dry lane. Redirected the first
+  fork, then one maze order around 18:32:12 traversed the webbed
+  banks, turned east through the clipped corner and reached the room.
+* Connected at 18:32:48.375, day 7.42710, 19.02 units. Guardian
+  targeting, no attack by Wilson. 150/141/118, 209.375 packed,
+  75 neutral, four blue caps, 10 lichen, 20 bulbs, 79% lantern,
+  two full helmets, both gold tools, 50.38 damage bat, 11 skins.
+  Stop succeeded, both shards saved, verified archive of pair 12.
+  Local replay at 03:08.653 checked for picture, sound and alignment.
+  All seven linked replays passed in Chrome.
+* 600 living samples, 47.601 clear idle seconds in 160.059 observed,
+  61 successful non-stop receipts, one failure and three cancellations.
+  Independent audit passed for the supervised retry. No Guardian
+  attack in 1.39 seconds of observations. Targeting persisted.
+  Full suite 636 passed, two Windows symlink skips. Training blocked.
+  Rush 04 is reserved for a fresh supervised
+  validation of this build, with no restart or earlier route knowledge
+  counted towards that result.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

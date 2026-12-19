@@ -5,7 +5,7 @@
   "adapter": "0.19.26",
   "target": "living equipped Wilson, connected Guardian approach, stop before combat, paired save before day 11",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03"],
-  "validation": [],
+  "validation": ["rush-04"],
   "locked_test": [],
   "fresh_pre_day_11_verified": false,
   "trace_regime": "supervised MCP with native action receipts and partial retries",
@@ -56,7 +56,8 @@
     "rush-03/2": "014d01985eb03ac396ed142c467d982e4ea37e3bb86c8e82ac81c5f05a290058",
     "rush-03-retry-1/1": "7b1ec53119510d7ce1a518200655ec4e0eeeb12bb475e8353780bbbc678ca9fa",
     "rush-03-retry-2/1": "65be7d01a92bb744f8f100b742a05e16cf2063d30bad538638e99362662a9ef5",
-    "rush-03-retry-3/1": "91128351ed137309dbf88e7b7c0c3f827da24980c1a38d7a63200f264798ab51"
+    "rush-03-retry-3/1": "91128351ed137309dbf88e7b7c0c3f827da24980c1a38d7a63200f264798ab51",
+    "rush-03-retry-4/1": "91128351ed137309dbf88e7b7c0c3f827da24980c1a38d7a63200f264798ab51"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -85,7 +86,8 @@
     "rush-03/2": "d5f57a7a47af5f190fe6471372f0848d3d9d873e87c7eb674c483317a624b8bd",
     "rush-03-retry-1/1": "ecfbcf86f7d80effeb8c4338638346159b9a7b09acec255ef0985f82ef1ef8e0",
     "rush-03-retry-2/1": "ecfbcf86f7d80effeb8c4338638346159b9a7b09acec255ef0985f82ef1ef8e0",
-    "rush-03-retry-3/1": "e0f3568e3f626ba59519cc2e63f7c1d17965f0abe4ac10f16cea66a686fcccab"
+    "rush-03-retry-3/1": "e0f3568e3f626ba59519cc2e63f7c1d17965f0abe4ac10f16cea66a686fcccab",
+    "rush-03-retry-4/1": "a89f9b39d5a357f06eb2ee7712e7b1b987c21f8263822852be08a83d84b5b0dc"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
@@ -105,7 +107,8 @@
     "rush-03": "Fresh, supervised, resumed latest pair 6. Recovered backpack, Day 5.50 lantern descent, 6.77 lichen, 8.3 intact altar. Ghost at Day 9.47 cornered during wild. Saved pair 14. No Guardian.",
     "rush-03-retry-1": "Paired day 6 restore, supervised. Lichen day 6.53. Survived wild, ruled out an Atrium branch. Saved alive day 9.09 at 150/129/37, pair 14, no Guardian.",
     "rush-03-retry-2": "Restored day 7 with earlier observations. Sacred and maze by 7.25. Killed by droppers day 7.91. Paired save 12 archived.",
-    "rush-03-retry-3": "Supervised day 7 restore, earlier atlas. Living Guardian on connected approach day 8.59066. 122/136/71, two helmets. Pursued and attack animations, no Wilson attacks. Paired save 13. Fresh and training gates remain open."
+    "rush-03-retry-3": "Supervised day 7 restore, earlier atlas. Living Guardian on connected approach day 8.59066. 122/136/71, two helmets. Pursued and attack animations, no Wilson attacks. Paired save 13. Fresh and training gates remain open.",
+    "rush-03-retry-4": "Supervised day 7 restore with prior route knowledge, isolated planner map. Connected living Guardian at 7.42710 with 150/141/118, 209 packed, full helmets, 20 bulbs. Targeted. No Wilson attack. Both saved pair 12."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],
