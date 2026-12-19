@@ -88,6 +88,43 @@ The bulb trip proved both passages. Replenish bulbs while advancing.
   a retrospective check. At a lost boundary, inspect the new location
   before retrying. All 20 such historical attempts moved 3.0–6.2 units.
 
+## rush-01, third leg, day 7 to day 9
+
+Resumed pair 12, no rollback. Windows Steam 768736, Lag Compensation off,
+adapter 0.19.12, runtime at `72c51a93b167fa32f57364367ab577c1554ca465`.
+Supervised MCP travel with selected bearings, foraging, and cave scouting.
+3,948 living samples across 1,054.043 observed seconds, including 220.859
+in clear idle. Zero ghosts, trace gaps or native manual revocations.
+173 non-stop actions succeeded, 15 failed and 46 were cancelled.
+
+* Day 7. Same stair pair at OBS 00:52.133. Blue cap healed 20 HP.
+  Five green caps gathered, cooked and eaten at a campfire. Sanity went
+  from 111 to 185 after passive loss. The meals cost 5 HP.
+* Day 8. Reached Mud, lichen, 22 spare bulbs and two dry glow berries.
+  Took the longer rocky passage around a gap. The southwestern lichen
+  shelf ended at a chasm. Redirected east.
+* Day 9. A worm hit cost 15 HP. Wilson saw Splumonkeys, rubble, a pod,
+  a web and a Ruins wall from rocky ground. No brick footing yet. Backed
+  off the village in warning phase. Last observation before pair 16
+  saved on both shards was 130 HP, 135 hunger and 99 sanity, with 17
+  bulbs and helmets at 81% and 100%.
+
+### Decisions reviewed after pair 16
+
+The old planner reproduced 37/37 scout move coordinates in replay. The
+lichen scout kept a frontier over 450 units away after a different outing.
+The village scout clicked 14 lichen landings in 16 decisions. Reranking
+stale forks and requiring a gap before pursuing a lichen landing from Mud
+increased fresh-frontier choices from 4 to 13 of 21 and 2 to 16 of 16
+respectively. Scoring before routing produced the same 37 new proposals
+as eager routing, taking 107 vs 3,233 ms in one local replay.
+
+Two of 12 failed walks were refused before dispatch during light recovery.
+After the first, Wilson spent 30.334 s stationary between Slurper evasions.
+Allow one retry of this specific refusal, leaving native defense armed and
+retaining the original failed receipt. The other ten still fail normally.
+These are offline proposals. Verify timing and outcomes in play.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

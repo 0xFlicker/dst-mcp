@@ -9,18 +9,76 @@ const land = (x, z, terrain_type) => ({ x, z, terrain_type, passable: true, road
 
 // Keep supplies fixed to compare route choices independently of arrival,
 // resource pickups, pursuit, and lamp maintenance in the original observations.
-function scout(terrain, fog_frontiers, map_samples = [], structures = [], searched = []) {
+function view(terrain, fog_frontiers, map_samples = [], structures = []) {
   const lamp = { prefab: 'lantern', item_id: 'lamp', percent: 0.9, location: 'equipped', count: 1 };
-  const observation = {
+  return {
     lifecycle: 'in_game', world: { shard: 'caves', day: 6, phase: 'day' },
     player: { x: terrain.x, z: terrain.z, health: { current: 150 }, hunger: { current: 150, max: 150 },
       in_light: true, busy: false, controls_enabled: true },
     inventory: { items: [lamp], counts: { lantern: 1, lightbulb: 20 }, equipped: { hands: lamp } },
     terrain, fog_frontiers, map_samples, structures, targets: [], threats: [], recipes: {},
   };
+}
+
+function scout(terrain, fog_frontiers, map_samples, structures, searched = []) {
+  const observation = view(terrain, fog_frontiers, map_samples, structures);
   const navigation = observeNavigation({ ...createNavigation(), searched }, observation);
   return planSurvival(observation, goal, createSurvivalMemory(observation, goal, navigation));
 }
+
+test('a distant lichen search competes with newly revealed mud after another outing', () => {
+  const search = { type: 'scout', prefab: 'lichen' };
+  const old = land(-24, 0, 'FUNGUSGREEN');
+  let navigation = observeNavigation(createNavigation(), view(land(0, 0, 'FUNGUSGREEN'), [old]));
+  const held = { need: search.prefab, kind: 'frontier', x: old.x, z: old.z, anchor: navigation.last };
+  navigation.destinations = [held];
+  for (let x = 4; x < 40; x += 4) navigation = observeNavigation(navigation, view(land(x, 0, 'ROCKY'), []));
+  const fresh = land(64, 0, 'MUD');
+  const observation = view(land(40, 0, 'MUD'), [fresh]);
+  navigation = observeNavigation(navigation, observation);
+  const memory = createSurvivalMemory(observation, search, navigation);
+  const step = planSurvival(observation, search, memory);
+  assert.deepEqual(step.command.args, { x: fresh.x, z: fresh.z });
+  assert.equal(step.exploration.returning, false);
+  memory.failed_moves.push(fresh);
+  const fallback = planSurvival(observation, search, memory);
+  assert.equal(fallback.exploration.returning, true);
+  assert.equal(fallback.exploration.destination.x, old.x);
+  assert.equal(fallback.command.args.x, 0, 'Route to the witnessed lookout, never click a remote fog hint.');
+});
+
+test('a fresh staircase prompts the lichen scout to reassess a moving fog edge', () => {
+  const search = { type: 'scout', prefab: 'lichen' };
+  const towardStairs = land(22, 0, 'SINKHOLE'), onward = land(-24, 0, 'FUNGUSGREEN');
+  const observation = view(land(0, 0, 'FUNGUSGREEN'), [towardStairs, onward]);
+  const navigation = observeNavigation(createNavigation(), observation);
+  navigation.destinations = [{ need: search.prefab, kind: 'frontier', x: 22, z: 0, anchor: navigation.last }];
+  const memory = createSurvivalMemory(observation, search, navigation);
+  assert.equal(planSurvival(observation, search, memory).command.args.x, towardStairs.x);
+  observation.structures = [{ prefab: 'cave_exit', x: 30, z: 4 }];
+  assert.equal(planSurvival(observation, search, memory).command.args.x, onward.x);
+  observation.obstacles = [{ x: -10, z: 0, clearance: 2 }];
+  assert.equal(planSurvival(observation, search, memory).command.args.x, towardStairs.x);
+});
+
+test('pod scouting on mud passes local lichen and still takes a witnessed crossing', () => {
+  const search = { type: 'scout', prefab: 'monkeybarrel' };
+  const landing = { x: -13, z: 0 };
+  const plant = { prefab: 'lichen', x: -15, z: 0, route_landing: landing };
+  const observation = view(land(0, 0, 'MUD'), [land(24, 0, 'MUD')], [], [plant]);
+  const navigation = observeNavigation(createNavigation(), observation);
+  const memory = createSurvivalMemory(observation, search, navigation);
+  for (const reason of ['clear', 'collider', 'webbed ground']) {
+    plant.approach = { reachable: reason === 'clear', reason };
+    const step = planSurvival(observation, search, memory);
+    assert.deepEqual(step.command.args, { x: 24, z: 0 });
+    assert.equal(step.exploration.destination.kind, 'frontier');
+  }
+  plant.approach = { reachable: false, reason: 'blocked' };
+  assert.deepEqual(planSurvival(observation, search, memory).command.args, { ...landing, native_route: true });
+  memory.failed_moves.push(landing);
+  assert.deepEqual(planSurvival(observation, search, memory).command.args, { x: 24, z: 0 });
+});
 
 test('World 11 mud fork follows the unflagged brick near bulbs and stops short of the fog', () => {
   const south = { ...land(-326, -572, 'BRICK'), approach_x: -326, approach_z: -556 };

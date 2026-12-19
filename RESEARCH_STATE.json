@@ -18,7 +18,8 @@
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
-    "rush-01/2": "2678bcc8916aa033b6b7c69fa6fc6f345fb4aa1548f267c4c33512079a7f1baf"
+    "rush-01/2": "2678bcc8916aa033b6b7c69fa6fc6f345fb4aa1548f267c4c33512079a7f1baf",
+    "rush-01/3": "a8faaaa5a3e5d493879c3168fbd70ea96eb8e45da05fe096be6da105248a1201"
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

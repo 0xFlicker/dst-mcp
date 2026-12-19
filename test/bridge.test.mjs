@@ -61,6 +61,73 @@ test('a finished standalone cave walk keeps defense through the next decision', 
   }
 });
 
+const lampRejection = '[string "../mods/dst_mcp/modmain.lua"]:3454: Emergency light restoration is still in progress';
+
+function caveWaypoint() {
+  let now = 1000, seq = 0;
+  const b = new GameBridge({ clock: () => now });
+  const frame = portalPacket('caves', 1, 'caves').observation;
+  const lamp = { item_id: '31', prefab: 'lantern', percent: 0.8, location: 'equipped', equipped: 'hands' };
+  frame.inventory = { counts: { lantern: 1 }, items: [lamp], equipped: { hands: lamp } };
+  Object.assign(frame.player, { hunger: { current: 100 }, in_light: true, busy: false });
+  const tick = (results = []) => b.exchange({ ...packet('caves', ++seq, 'in_game', results), observation: frame });
+  tick();
+  const task = b.tasks.start({ type: 'travel', waypoints: [{ x: -228, z: 0 }] });
+  frame.local_control = { owner_id: task.id, armed: true, passage: { maneuver: 'idle', defense_owns_movement: false } };
+  const move = tick().command;
+  assert.equal(move.verb, 'move_to');
+  return { b, task, frame, move, tick, advance: ms => { now += ms; } };
+}
+
+test('a cave walk refused during light restoration replans only after native defense and light recovery', () => {
+  const { b, task, frame, move, tick, advance } = caveWaypoint();
+  frame.threats = [{ target_id: 's', prefab: 'slurper', targeting_player: true, distance: 4, x: -196, z: 0 }];
+  frame.local_control.encounter = { active: true, prefab: 'slurper', phase: 'evade' };
+  frame.local_control.passage.defense_owns_movement = true;
+  const failed = [{ id: move.id, status: 'failed', error: lampRejection }];
+  const defending = tick(failed);
+  assert.equal(defending.command, null);
+  assert.equal(defending.control.keep_defense, true);
+  advance(6000);
+  assert.equal(b.snapshot().autonomy.state, 'detached');
+  assert.equal(b.control().owner_id, task.id);
+  frame.local_control.encounter = null;
+  assert.equal(tick().command, null, 'Local avoidance still owns movement.');
+  frame.local_control.passage.defense_owns_movement = false;
+  frame.player.restoring_light = frame.player.busy = true;
+  assert.equal(tick().command, null);
+  frame.player.restoring_light = frame.player.busy = false;
+  const resumed = tick(failed);
+  assert.equal(resumed.control.owner_id, task.id);
+  assert.equal(resumed.control.keep_defense, true);
+  assert.equal(resumed.command.verb, 'move_to');
+  assert.notEqual(resumed.command.id, move.id);
+  assert.deepEqual(resumed.command.args, move.args);
+  assert.equal(b.action(move.id).status, 'failed');
+  assert.equal(b.tasks.active.memory.travel.cursor, 0);
+  assert.deepEqual(b.tasks.active.memory.failed_moves, []);
+  frame.threats = [];
+  frame.player.x = move.args.x;
+  const done = tick([{ id: resumed.command.id, status: 'succeeded' }]);
+  assert.equal(b.tasks.status(task.id).status, 'succeeded');
+  assert.equal(done.control.keep_defense, true);
+});
+
+test('light restoration refusal gets one retry per waypoint and actual movement failures get none', () => {
+  for (const error of [lampRejection, 'Emergency light restoration failed', 'Movement stalled.']) {
+    const { b, task, move, tick } = caveWaypoint();
+    let reply = tick([{ id: move.id, status: 'failed', error }]);
+    if (error === lampRejection) {
+      assert.equal(reply.command.verb, 'move_to');
+      reply = tick([{ id: reply.command.id, status: 'failed', error }]);
+    }
+    assert.equal(reply.command, null);
+    assert.equal(b.tasks.status(task.id).failure_kind, 'blocked');
+    assert.equal(reply.control.keep_defense, true);
+    assert.equal(reply.control.owner_id, task.id);
+  }
+});
+
 test('wormhole travel records a same-shard pair only after the living player reaches a different visible mouth', () => {
   const entry = { prefab: 'wormhole', target_id: '11', travel_available: true, x: 82, z: 0 };
   const exit = { ...entry, target_id: '12', x: 240 };

@@ -602,9 +602,15 @@ function failureKey(action) {
     ?? (validPoint(action.args) ? `${action.args.x},${action.args.z}` : '')}`;
 }
 
+// Native light recovery can start between an evade and dispatch. The client
+// rejects this move before testing the waypoint or issuing a walk.
+const moveAwaitingLight = action => action.verb === 'move_to' && action.result == null
+  && action.error.endsWith('Emergency light restoration is still in progress');
+
 export function isRetryableActionFailure(action) {
   if (action.status !== 'failed' || typeof action.error !== 'string') return false;
-  return Boolean(action.result?.temporary_obstruction) || action.error.endsWith('Player is busy; wait for the current animation')
+  return Boolean(action.result?.temporary_obstruction) || moveAwaitingLight(action)
+    || action.error.endsWith('Player is busy; wait for the current animation')
     || (action.verb === 'work' && action.error.endsWith('Work tool broke or was unequipped; controls released'));
 }
 
@@ -737,9 +743,13 @@ export function recordSurvivalResult(memory, action, observation) {
     }
   }
   next.structures = next.structures.slice(-32);
+  // Retain the two-attempt budget for the same destination even when a
+  // light refusal leaves its route eligible for replanning.
+  if (action.status === 'failed' && (!retryableFailure || moveAwaitingLight(action))) {
+    next.failures[failureKey(action)] = (next.failures[failureKey(action)] ?? 0) + 1;
+  }
   if (action.status === 'failed' && !retryableFailure) {
     if (action.verb === 'move_to' && validPoint(action.args)) next.failed_moves.push({ x: action.args.x, z: action.args.z });
-    next.failures[failureKey(action)] = (next.failures[failureKey(action)] ?? 0) + 1;
     if (action.verb !== 'attack' && action.args?.target_id) next.failed_targets.push(String(action.args.target_id));
   } else if (action.status === 'succeeded') {
     delete next.failures[failureKey(action)];
@@ -1552,7 +1562,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     // Every leg still needs fresh native visibility or a witnessed graph edge.
     const held = list(navigation?.destinations).find(entry => entry.need === need)
       ?? (!list(navigation?.destinations).length && memory.return_target?.kind === 'frontier' ? memory.return_target : null);
-    if (held && distance(held, origin) > 3) {
+    // Rerank a cave fork when another outing has left the survey behind,
+    // or a moving fog edge now leads the lichen search toward visible stairs.
+    // The old fork still competes if the new exits are worse or unsafe.
+    const reconsiderFork = caveScout && held?.kind === 'frontier' && freshFrontiers.length > 0
+      && (distance(held, origin) > 48 || need === 'lichen' && list(observation.structures).some(s =>
+        s.prefab === 'cave_exit' && validPoint(s) && distance(s, held) < distance(s, origin)));
+    if (held && !reconsiderFork && distance(held, origin) > 3) {
       if (held.kind === 'frontier') {
         const candidate = frontiers.find(candidate => distance(candidate, held) < 3);
         const plan = candidate && frontierPlan({ ...candidate, anchor: held.anchor });
@@ -1602,12 +1618,11 @@ function planSurvivalStep(observation, goal, memory = {}) {
     };
     const rank = (candidate, discovery, cost) => {
       const searchedCount = searched.filter(entry => entry.sector === searchSector(candidate)).reduce((sum, entry) => sum + entry.visits, 0);
-      const novelty = visited.length ? Math.min(...visited.map(previous => distance(candidate, previous))) : 12;
-      return terrainInterest(candidate) + (discovery ? 32 : Math.min(16, novelty)) - searchedCount * 18 - cost / 8;
+      const novelty = discovery ? 32 : visited.length ? Math.min(16, ...visited.map(previous => distance(candidate, previous))) : 12;
+      return terrainInterest(candidate) + novelty - searchedCount * 18 - cost / 8;
     };
     for (const candidate of frontiers) {
-      const plan = frontierPlan(candidate);
-      if (plan && plan.status !== 'blocked') candidates.push({ plan, score: rank(candidate, true, distance(candidate, origin)) });
+      candidates.push({ route: () => frontierPlan(candidate), score: rank(candidate, true, distance(candidate, origin)) });
     }
     // A revealed region gets a bounded local search, even across new tasks.
     // No fog nearby is only local evidence; it never declares a biome complete.
@@ -1631,12 +1646,19 @@ function planSurvivalStep(observation, goal, memory = {}) {
       considered.add(sector);
       if (considered.size > 8) break;
       const destination = { kind: 'terrain', x: candidate.x, z: candidate.z, anchor: candidate.id };
-      const plan = clearSearchReturn(candidate.id, `${reason} Return along witnessed ground to a terrain lookout suited to ${need}.`, deficits);
-      if (plan && plan.status !== 'blocked') candidates.push({ score: terrainInterest(candidate) - distance(candidate, origin) / 8,
-        plan: { ...plan, ...metadata(destination, true) } });
+      candidates.push({ score: terrainInterest(candidate) - distance(candidate, origin) / 8, route: () => {
+        const plan = clearSearchReturn(candidate.id, `${reason} Return along witnessed ground to a terrain lookout suited to ${need}.`, deficits);
+        return plan && { ...plan, ...metadata(destination, true) };
+      } });
     }
+    // A remembered fork may require a graph search. Check routes in score
+    // order so a safe fresh exit can win without routing to every old lookout.
     candidates.sort((a, b) => b.score - a.score);
-    if (candidates.length) return candidates[0].plan;
+    for (const candidate of candidates) {
+      if (candidate.plan) return candidate.plan;
+      const plan = candidate.route();
+      if (plan && plan.status !== 'blocked') return plan;
+    }
     const threat = localRoutes.length && routeThreat(localRoutes[0]);
     if (threat && !avoidedMobs.has(threat.prefab) && !isSurfaceClockwork(observation, threat)
       && canClearForIngredients(threat, chain)) return obstructionPlan(localRoutes[0], { deficits });
@@ -2695,8 +2717,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     const need = [{ prefab: goal.prefab, amount: 1 }];
     const previousLandmark = {monkeybarrel: 'lichen', dropperweb: 'monkeybarrel'}[goal.prefab];
-    const landings = list(observation.structures).filter(s => s.prefab === previousLandmark).map(s => s.route_landing);
-    if (observation.terrain?.terrain_class !== 'mud' && goal.prefab !== 'dropperweb') landings.push(...list(observation.mud_landings));
+    // Every reachable lichen can have a landing. Once on mud, only cross
+    // toward another plant when the client actually observed a terrain gap.
+    const onMud = observation.terrain?.terrain_class === 'mud' || observation.terrain?.terrain_type === 'MUD';
+    const landings = list(observation.structures).filter(s => s.prefab === previousLandmark
+      && (s.prefab !== 'lichen' || !onMud || ['blocked', 'water'].includes(s.approach?.reason))).map(s => s.route_landing);
+    if (!onMud && goal.prefab !== 'dropperweb') landings.push(...list(observation.mud_landings));
     const crossing = landings.filter(p => canRouteTo(p) && distance(p, observation.player) > 11
       && ![...list(memory.visited), ...list(memory.navigation?.nodes)].some(old => distance(old,p) < 10))
       .sort((a,b) => distance(observation.player,a) - distance(observation.player,b))[0];
