@@ -42,6 +42,10 @@ function withoutOrdinarySpiders(observation) {
 const ruinsMobs = new Set(['crawlinghorror', 'terrorbeak', 'crawlingnightmare', 'nightmarebeak',
   'knight', 'knight_nightmare', 'bishop', 'bishop_nightmare', 'rook', 'rook_nightmare']);
 export const isRuinsThreat = threat => ruinsMobs.has(threat.prefab);
+// Native passage owns mobile threats. A pursuing mob may be absent from
+// strategic threats and still be close enough to catch the next food stop.
+const cavePursuit = observation => observation.world?.shard === 'caves' && observation.local_control?.passage
+  && list(observation.mobs).some(m => !m.dead && m.targeting_player);
 export const isCaveScout = goal => goal?.type === 'scout' && Object.hasOwn(caveScouts, goal.prefab);
 const provenSoloDefense = new Set(['crawlinghorror', 'terrorbeak', 'knight', 'bishop']);
 export const manageableMobs = new Set(['spider', 'spider_warrior', 'hound', 'firehound', 'icehound', 'pigman']);
@@ -531,6 +535,7 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   if (!retreat && !combatTarget && !observation.player?.spawn_protected && hungry(observation, 15) && mealToEat(observation)) {
     return { reason: 'Pause work to eat before hunger becomes critical.', kind: 'food' };
   }
+  if (nativeWalk && cavePursuit(observation)) return null;
   const routeObservation = passSpiders ? withoutOrdinarySpiders(observation) : observation;
   let forward = destination?.native_route ? null : destination;
   let heading;
@@ -2467,11 +2472,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
   }
   const caveExpedition = observation.world?.shard === 'caves' && (caveScout || ['travel', 'explore', 'labyrinth'].includes(goal.type)
     || (goal.type === 'gather' && goal.product === 'cutlichen'));
-  const safeCaveSupplies = caveExpedition && !opponent && !pursuer;
-  if (safeCaveSupplies) {
+  const passing = caveExpedition && cavePursuit(observation);
+  const safeCaveSupplies = caveExpedition && !opponent && !pursuer && !passing;
+  if (caveExpedition && !opponent && !pursuer) {
     const lamp = items(observation).find(i => i.prefab === 'lantern' && i.item_id && Number.isFinite(i.percent));
     const fuel = items(observation).find(i => i.prefab === 'lightbulb' && i.item_id);
-    if (lamp && lamp.percent <= 0.65 && fuel) {
+    if (lamp && lamp.percent <= (passing ? 0.2 : 0.65) && fuel) {
       return command('refuel_lantern', { item_id: String(lamp.item_id), fuel_id: String(fuel.item_id) },
         'Refuel the lantern with carried fuel before travelling farther.', { safety: 'light' });
     }
@@ -2601,7 +2607,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (pursuer && !soloDefense) return combatEscape(pursuer);
   if (opponent) return engage(opponent, `Clear the observed ${opponent.prefab} targeting or immediately blocking the player, then resume the current goal.`);
 
-  const meal = mealToEat(observation);
+  const meal = passing && !hungry(observation, 15) ? null : mealToEat(observation);
   if (safeCaveSupplies && goal.type !== 'labyrinth') {
     const lichen = items(observation).find(item => item.prefab === 'cutlichen' && item.can_eat === true && item.item_id);
     const picked = count(observation, 'cutlichen');
@@ -2654,7 +2660,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (hungry(observation, 35) && !hungryForPackedFood && !carriedFoodHunger(observation)) {
     if (goal.type !== 'forage_near_stairs') return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
   }
-  const transmutation = meatTransmutation(observation, recipes);
+  const transmutation = !passing && meatTransmutation(observation, recipes);
   if (transmutation) return transmutation;
   if (safeCaveSupplies) {
     if (count(observation, 'wormlight_lesser') < 2) {
@@ -2666,7 +2672,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       if (forage) return forage;
     }
   }
-  if (observation.player.health?.current < 130) {
+  if (!passing && observation.player.health?.current < 130) {
     const healing = edibleItems(observation).find(item => ['butterflywings', 'butter'].includes(item.prefab) && item.health_value !== 0);
     if (healing) return { ...command('eat', { item_id: String(healing.item_id) }, 'Use carried butterfly food for healing before continuing.'), safety: 'food' };
     const cap = caveScout && edibleItems(observation).find(item => item.prefab === 'blue_cap' && item.health_value > 0);
@@ -3120,6 +3126,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
   }
   const normalPlan = goalPlan() ?? blocked('The goal has no executable next step; inspect the observation.');
+  if (passing && normalPlan.command?.verb === 'move_to') return normalPlan;
   if (memory.shopping_waypoint && !reservePlan && !normalPlan.safety
     && ['harvest', 'work'].includes(normalPlan.command?.verb)
     && targets.some(t => String(t.target_id) === normalPlan.command.args.target_id

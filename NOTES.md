@@ -367,6 +367,26 @@ copies of both day-7 saves in pair 12.
   Live checks pending. The absent replacement bat stock, gold tools and
   living logs remain expedition kit shortfalls.
 
+### Rush 01, second known-map retry, part 2
+
+* Clean `c687a717e34a808a9b3c1978b22f0b8265460d78`, Windows 0.19.16,
+  UTC 12:03:34–12:06:08. Day 9 pair 16 restored at 94 HP, 131 hunger,
+  138 sanity. A top-up at 58% lamp fuel under rook pursuit led to a
+  retreat and a cancelled refuel action. The fuel increase was visible.
+* The new movement controller crossed the eastern military room under
+  pursuit at 96 HP. At 12:04:46.726 Wilson started west from the fifth
+  waypoint. At 12:04:46.951 the planner cancelled that move for perishing
+  lichen with 141 hunger, two rooks and a bishop targeting him. The local
+  retreat entered clearance at 12:05:07.476, then a rook resumed pursuit
+  before the required two seconds elapsed. Two more hits in wild.
+  Saved both shards in pair 18, last sample 75 HP, 130 hunger, 118 sanity.
+  No ghost, gap or takeover. No Guardian.
+* The upcoming planner preserves movement through mob pursuit while food
+  and lamp fuel have ample margin. On the three observations at 12:04:10.273,
+  12:04:46.952 and 12:04:47.190, the revised policy picked the supplied walk
+  with no interruption. This replay says nothing about the next game tick.
+  Retry 3 uses a hash-verified copy of retry 2 pair 16 to test the crossing.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

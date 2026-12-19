@@ -670,6 +670,36 @@ test('a perishing snack can interrupt quiet native travel and resume the exact c
   assert.equal(bridge.tasks.status(task.id).recent_actions.at(-1).result.hunger_after, 149);
 });
 
+test('a pursuing cave mob keeps the walk through a perishing meal and a routine lantern top-up', () => {
+  const state = observation(), destination = { x: 14, z: 0 };
+  const goal = { type: 'travel', waypoints: [destination] };
+  state.world.shard = 'caves';
+  state.local_control = { passage: { maneuver: 'continue' } };
+  state.mobs = [{ prefab: 'rook_nightmare', targeting_player: true, disposition: 'ignore', distance: 14, x: -14, z: 0 }];
+  state.player.hunger.current = 141;
+  state.player.sanity = { current: 125, percent: 0.625 };
+  const lamp = addItem(state, 'lantern', { equipped: 'hands', location: 'equipped', percent: 0.58 });
+  addItem(state, 'lightbulb', { count: 12 });
+  addItem(state, 'cutlichen', { count: 2, hunger_value: 8.3375, perish_days: 0.935, health_value: 0.999, sanity_value: -5, can_eat: true });
+  const interrupt = () => survivalInterrupt(state, { walking: true, destination, opportunisticLoot: true });
+  const next = () => planSurvival(state, goal).command?.verb;
+  assert.equal(interrupt(), null);
+  assert.equal(next(), 'move_to');
+  lamp.percent = 0.13;
+  assert.equal(next(), 'refuel_lantern', 'retain urgent light replacement');
+  lamp.percent = 0.8;
+  assert.equal(next(), 'move_to', 'do not turn a waypoint receipt into a food stop');
+  state.player.hunger.current = 11;
+  assert.equal(interrupt()?.kind, 'food');
+  assert.equal(next(), 'eat');
+  state.player.hunger.current = 141;
+  state.mobs[0].targeting_player = false;
+  assert.equal(interrupt()?.kind, 'food');
+  assert.equal(next(), 'eat');
+  lamp.percent = 0.58;
+  assert.equal(next(), 'refuel_lantern');
+});
+
 test('arrival protection defers a meal until its hunger gain can take effect', () => {
   const state = observation(), snack = addItem(state, 'berries', { hunger_value: 9.375, perish_days: 0.5, can_eat: true });
   state.player.hunger.current = 98;
