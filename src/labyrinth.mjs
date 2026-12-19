@@ -255,10 +255,9 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting
   if (onward) return walk(onward);
 }
 
-// A web can cover a one-tile bridge to the room beyond the regular
-// maze. Require two bricks flanked by void on both sides and an unvisited
-// opposite bank. Only the starting lane becomes a search target.
-function webBridge({cells,key}, c) {
+// The terrain can be visible before the den. Use the shape alone to
+// approach the starting lane. Reserve the edge walk for a confirmed web.
+function narrowBridge({cells,key}, c, requireWeb = false) {
   if (!c?.brick || !c.transitions.length) return;
   for (const [dir,dx,dz] of directions) {
     const next = c.transitions.find(t => t.dir === dir);
@@ -274,12 +273,12 @@ function webBridge({cells,key}, c) {
       const bridge = cells.get(key(c.x+dx,c.z+dz));
       if ([6,10].every(d => {
         const t = tile(d,-2);
-        return t?.kind === 'brick' && bridge.hazards.has(t.tile.join(','))
+        return t?.kind === 'brick' && (!requireWeb || bridge.hazards.has(t.tile.join(',')))
           && tile(d,2)?.kind === 'void' && tile(d,-6)?.kind === 'void';
       }) && [-2,2].every(n => {
         const t = tile(14,n);
         return t?.kind === 'brick' && !t.walked;
-      })) return {base,side};
+      })) return {base,side,far:cells.get(key(c.x+2*dx,c.z+2*dz))};
     }
   }
 }
@@ -295,7 +294,7 @@ function connectorBank(grid, failures) {
   const failed = p => failures.some(m => distance(m,p) < 0.5);
   for (const c of cells.values()) {
     if (distance(foot,c) > 28) continue;
-    const bridge = webBridge(grid,c);
+    const bridge = narrowBridge(grid,c,true);
     if (!c.transition && !bridge) continue;
     for (const base of c.tiles.values()) {
       if (bridge && bridge.base !== base) continue;
@@ -415,12 +414,17 @@ export function mazeFrontiers(grid, observation) {
       // while there is still an unexplored front on this arm.
       queue.push({ cell: n, cost: cost + 1 + (n.hazards.size ? 2 : 0) + (n.walked ? 3 : 0) });
     }
+  }
+  for (const { cell, cost } of queue) {
     if (cell.walked || inLane(foot, cell)) continue;
     const open = directions.filter(([,dx,dz]) => !cells.has(key(cell.x + dx, cell.z + dz))).length;
     const nearer = clue && distance(cell, clue) + 4 < distance(foot, clue);
     const sameLane = guardian && cells.get(key(guardian.x,guardian.z)) === cell;
     const corners = clippedCorners(cell).length;
-    const crossing = webBridge(grid,cell);
+    // An ordinary shortcut between two reachable lanes can have the
+    // same outline. Prefer a crossing only if it leads off this graph.
+    const bridge = narrowBridge(grid,cell);
+    const crossing = bridge && !bridge.far.walked && !seen.has(bridge.far);
     if (!open && !corners && !crossing && !(nearer && (sameLane || cell.transitions.length))) continue;
     // A broad gap helps break ties, but should not buy a long detour
     // when a nearer fork still has a single unsurveyed side.
@@ -572,7 +576,7 @@ export function labyrinthStep(observation, goal, memory = {}) {
     const next = connectorStep(grid, null, list(memory.failed_moves), exit);
     if (next) return next;
   }
-  const atBank = search && (!grid.here || webBridge(grid,grid.here));
+  const atBank = search && (!grid.here || narrowBridge(grid,grid.here,true));
   if (atBank) {
     const next = connectorBank(grid, list(memory.failed_moves));
     if (next) return next;

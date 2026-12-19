@@ -141,11 +141,23 @@ test('approach a narrow webbed crossing with a visible far bank before retracing
     const {o,m,transform} = exitSurvey(exitFork,[-395.93,733.08],rotate,[-428,748]);
     const target = transform(-406,726);
     assert.deepEqual(mazeFrontier(revealedMaze(o,m.navigation),o),target);
+    const dark = exitSurvey(exitFork.replaceAll('*','b'),[-395.93,733.08],rotate,[-428,748]);
+    assert.deepEqual(mazeFrontier(revealedMaze(dark.o,dark.m.navigation),dark.o),target);
     for (const p of [[-412,728],[-416,724],[-416,720],[-420,728]]) {
       const {x,z} = transform(...p);
       const broken = {...o,map_samples:o.map_samples.filter(t => t.x!==x || t.z!==z)};
       assert.notDeepEqual(mazeFrontier(revealedMaze(broken,m.navigation),broken),target);
     }
+  }
+});
+
+test('a narrow shortcut between linked lanes does not advertise a hidden room', () => {
+  const rows = '...b*..bb..**bbbb/b..bb..bb..*b..../b..bb..BB..bb...?/bbbbb*BBB..Bbbb../bbbbbBBBB..BBbb../.......BW..bb..../.??....BW..BB..?./.bbbbBBBBBBBBbbbb/.bbbbBB*BBBBbbbbb/...b...**......../??.b...?B.?...???/?.bbbbb?bb?bbbbbb/.?b?bbb?bb?bbb?bb/bb??..??b.?...?bb/b????????????????/?????????????????';
+  for (const rotate of [false,true]) {
+    const {o,m,transform} = exitSurvey(rows,[452.39,312.56],rotate,[420,336]);
+    const fronts = mazeFrontiers(revealedMaze(o,m.navigation),o);
+    assert.ok(fronts.length);
+    for (const z of [290,306]) assert.notDeepEqual(fronts[0],transform(434,z));
   }
 });
 

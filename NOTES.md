@@ -1083,6 +1083,40 @@ separate directories. Each archive verified. No Guardian in either.
   makes the Guardian visible against the darkness at 06:06.020. The
   original OBS video and game lighting remain untouched.
 
+## rush-06, third checkpoint retry, 2026-12-19 22:31:44–22:36:22
+
+* Clean `9e63d5c73c901d55d72f8fda74429bee04d66c7b`, Steam 768736,
+  adapter 0.19.30, prediction off, map and camera on. Fresh copy of
+  pair 7, verified worlds and survivor. Blank navigation, known route.
+  Full tests 646 passed, two Windows skips. The slurper took the first
+  helmet. Automatic removal, re-equip and replacement. 23 supervised
+  travel waypoints to the entrance. No bishop hits.
+* From 22:34:05 the maze scout lined up beside the entrance web,
+  crossed first try and reached the far fork without a correction.
+  One directed lane back to the western bank after the search turned
+  east. The second scout automatically staged and followed the web all
+  the way to the mud approach. Across these three tasks, 75 of 76 actions
+  succeeded including 23 of 24 edges. One cancelled when redirected.
+* Connected Guardian day 6.58602 at 22:36:14.785. 239.456 s after the
+  first living frame. 129 HP, 139 hunger, 104 sanity. 167.19 packed
+  hunger, 67.19 neutral. Two full helmets, 80% lantern, 18 bulbs, 77.4%
+  ham bat, six beard meats, ten blue caps, four skins, no living logs.
+  The Guardian was targeting at 15.23 units. Stop requested +94 ms,
+  first hostile windup +319 ms, stop receipt +538 ms. No Wilson attacks
+  or observed contact. Last frame targeting at 11.77. Treat as dangerous.
+  Pair 9 saved, 49 files checked. Independent review passed the supervised
+  checkpoint approach only. Training remains blocked.
+* 904 living frames, 240.854 s with 7.257 clear idle. 105 successful
+  non-stop receipts, one failed, four cancelled. Chrome verified 13
+  recording jumps including 04:30.461, synchronized HUD and nonzero audio.
+* The dark crossing was already on the visible map by 22:35:32, but
+  the den was out of sight. Approach the dry bank using the shape alone.
+  Require witnessed web and both voids for edge travel. Exclude shortcuts
+  within the same known graph. Replaying 659 distinct stopped samples
+  changed 11 choices here and 13 by the same exit in retry 1. Only one
+  other change on rush-03 retry 3, down from 11 before excluding shortcuts.
+  No reduction in available steps. 37 maze tests passed.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

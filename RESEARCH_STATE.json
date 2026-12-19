@@ -67,7 +67,8 @@
     "rush-05-retry-1/1": "c5483ae26966fb69a7299e53125f40bd1982078683955e246455d015d987e392",
     "rush-06/1": "b2c97c8d3fa682307b9b1d80fecd6d7be7afebc691162c5b6d7322521c5edf50",
     "rush-06-retry-1/1": "91783c10f80cfd2d5496a33a694b3a35d18d3e3249883d678dc3c6a8ff1ce827",
-    "rush-06-retry-2/1": "91783c10f80cfd2d5496a33a694b3a35d18d3e3249883d678dc3c6a8ff1ce827"
+    "rush-06-retry-2/1": "91783c10f80cfd2d5496a33a694b3a35d18d3e3249883d678dc3c6a8ff1ce827",
+    "rush-06-retry-3/1": "91783c10f80cfd2d5496a33a694b3a35d18d3e3249883d678dc3c6a8ff1ce827"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -103,7 +104,8 @@
     "rush-05-retry-1/1": "fad23ede3fefefd6d2eeda7d1a7d53206f8b51abc599375ec0f979c11ef90425",
     "rush-06/1": "0a06a406a68c1d5b871bb270a444597332502e8e929ad08414ff70ba0015fb1c",
     "rush-06-retry-1/1": "0a06a406a68c1d5b871bb270a444597332502e8e929ad08414ff70ba0015fb1c",
-    "rush-06-retry-2/1": "b4144c00b5b32628867ddcb7cb7d354110141e11bb798cf0b9b87c5f9e64936a"
+    "rush-06-retry-2/1": "b4144c00b5b32628867ddcb7cb7d354110141e11bb798cf0b9b87c5f9e64936a",
+    "rush-06-retry-3/1": "785b33861c4dcb56ba63676578ceb64f00710a9908b5d7210f24b461e7346c07"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
@@ -130,7 +132,8 @@
     "rush-05-retry-1": "Day 6 restored from pair 7. Statues by 6.92, intact station day 7.14. Escaped a four-minute monkey chase unharmed, two shadows killed together at low sanity. Saved alive 77/144/24 at 10.85, pair 13, no Guardian.",
     "rush-06": "Fresh supervised. Day 3.82 helmet and lantern, two beefalo and day 4.25 bat. Full descent 5.07, pods 5.86, first statue 6.17. A nightmare and droppers trapped Wilson at a brick spur. Ghost day 7.06 at 122 hunger, paired save 10. No Guardian.",
     "rush-06-retry-1": "Day 7 paired restore from 8. Survived the first corridor. Three Crawling Horrors, then a bishop and droppers in the western maze. Ghost day 8.87, last living 4/61/10, pair 11. No Guardian.",
-    "rush-06-retry-2": "Day 6 restore from pair 7, prior route. Connected living Guardian day 6.78893 at 130/136/96. Zero Wilson attempts. Pursuit and hostile windup, no observed contact. Saved pair 9."
+    "rush-06-retry-2": "Day 6 restore from pair 7, prior route. Connected living Guardian day 6.78893 at 130/136/96. Zero Wilson attempts. Pursuit and hostile windup, no observed contact. Saved pair 9.",
+    "rush-06-retry-3": "Day 6 restore from pair 7. Same survivor and prior route. Connected living Guardian day 6.58602 at 129/139/104 with one maze redirection. Guardian targeting, windup after 319 ms. No Wilson attack or observed hit. Saved pair 9."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],
