@@ -47,6 +47,8 @@ const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
   z.object({ type: z.literal('survive'), until_day: z.number().int().min(1).max(10000).optional() }),
   z.object({ type: z.literal('travel'), waypoints: z.array(z.object({ x: coordinate, z: coordinate })).min(1).max(16) }),
+  z.object({ type: z.literal('labyrinth'), x: coordinate, z: coordinate })
+    .describe('Reach the eight-unit revealed brick lane containing this point. Check light and footing at each guarded move or edge slide.'),
 ]);
 
 function output(value, isError = false) {

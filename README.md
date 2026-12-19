@@ -425,3 +425,17 @@ sets aside boxed branches. Check `unseen` sides and `verify_gap` steps in
 the game. At irregular connectors the report switches to four-unit tiles.
 The bearings cannot establish a clear path through webs. Inspect the local
 light, terrain and threats before moving.
+
+On a lit, clear brick lane, choose a revealed cell from the report. Preview
+the next step with `dst_plan`, then pass the same goal to `dst_task_start`.
+For a lane centered on (12, 4) the request body is
+
+```json
+{"goal":{"type":"labyrinth","x":12,"z":4},"mob_policy":{"prefabs":{"minotaur":"safe"}}}
+```
+
+The task plans short web-checked clicks and directional passes along the
+edge. It checks the actual landing before each step. Inspect the next
+junction after success or a refusal. A living Guardian on the connected
+approach interrupts the task. Run the paired server with `--guardian-arrival`
+to stop and save both shards at that point.

@@ -153,10 +153,16 @@ test('overlapping meteor exclusions keep a reachable frontier through locally wo
     assert.equal(plan.command?.verb, 'move_to');
     assert.deepEqual([plan.exploration?.destination.x, plan.exploration?.destination.z], [70, -56]);
     if (!i) assert.ok(assess(plan.command.args).clearance < assess(obs.player).clearance);
-    assert.ok(plan.command.args.x < x, 'Advance toward the western frontier on each witnessed leg.');
+    // Straight samples can share one click. At the elbow, follow the
+    // witnessed turn before continuing down the second straight.
+    const next = plan.command.args;
+    if (x > 118) assert.ok(next.x >= 118 && next.x < x && next.z === 28);
+    else if (x === 118) assert.deepEqual([next.x, next.z], [116, 24]);
+    else assert.ok(next.x === 116 && next.z < z && next.z >= -56);
     nav = commitNavigationPlan(nav, plan);
     Object.assign(obs.player, plan.command.args);
   }
+  assert.deepEqual([obs.player.x, obs.player.z], [116, -56]);
 });
 
 test('unknown or cave-adjacent terrain defers a lasting engine; in-field science can still unlock tools', () => {

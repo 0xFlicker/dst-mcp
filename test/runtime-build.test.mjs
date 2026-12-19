@@ -19,9 +19,9 @@ test('runtime identity hashes the fixed source set in deterministic path order',
   const { directory, root } = await fixture(t);
   await writeFile(join(directory, '.env'), 'unrelated fixture data');
   const build = await computeRuntimeBuild(root);
-  assert.equal(build.sha256, 'f15c2306e1edefd7adbe5892d8148475c945b28ebd83102a6074eac1ceba2b6c');
+  assert.equal(build.sha256, 'cb1758637a3440dd2f5a06794cd2b1f70acab67f3c32f0db917b27001663d1ba');
   assert.deepEqual(build.files, [
-    'src/base-site.mjs', 'src/bridge.mjs', 'src/cave-forage.mjs', 'src/drop-route.mjs', 'src/incident.mjs', 'src/native-map.mjs', 'src/navigation.mjs', 'src/navigation-store.mjs', 'src/obs.mjs', 'src/orders.mjs', 'src/play.mjs', 'src/recipe-batch.mjs', 'src/runtime-build.mjs',
+    'src/base-site.mjs', 'src/bridge.mjs', 'src/cave-forage.mjs', 'src/drop-route.mjs', 'src/incident.mjs', 'src/labyrinth.mjs', 'src/native-map.mjs', 'src/navigation.mjs', 'src/navigation-store.mjs', 'src/obs.mjs', 'src/orders.mjs', 'src/play.mjs', 'src/recipe-batch.mjs', 'src/runtime-build.mjs',
     'src/server.mjs', 'src/snapshots.mjs', 'src/station-policy.mjs', 'src/station-route.mjs', 'src/survival.mjs', 'src/tasks.mjs', 'src/tools.mjs',
   ]);
   assert.ok(Object.isFrozen(build));

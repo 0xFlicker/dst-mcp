@@ -5,6 +5,7 @@ import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } fr
 import { choosePrototyper, fitsPrototypeTrip, fundedStationTrip, packForDeparture, planStationTrip, prototypers } from './station-policy.mjs';
 import { surveyBaseSites } from './base-site.mjs';
 import { chooseDropApproach } from './drop-route.mjs';
+import { guardianOnApproach, labyrinthStep } from './labyrinth.mjs';
 import { searchSector, surveyRegion, currentFrontier, guardSiteOnApproach, guardSiteAt, hazardAtLanding, isIdleFrog, idleFrogClearance, isIdleResidentPig, mobileHazardOnApproach, recentMermHitOnApproach, isSurfaceClockwork, surfaceClockworkOnApproach, activeSurfaceSpiderDens, spiderDenOnApproach, worldNavigationKey, meatPrey } from './navigation.mjs';
 
 // Goal planning runs beside the MCP server. Every action still goes through the
@@ -166,7 +167,14 @@ function mealToEat(observation) {
   const healthy = health?.percent >= 0.95 || health?.current >= 145;
   const keepForHealing = item => healthy && item.health_value >= 8 && !spoilsSoon(item);
   const excess = item => Math.max(0, (item.hunger_value ?? 0) - room);
-  const rations = hungerRations(observation);
+  let rations = hungerRations(observation);
+  // Reserve a day of passive cave drain when a neutral ration is available.
+  // Let the player use the last food rather than saving sanity at zero hunger.
+  if (observation.world?.shard === 'caves' && !critical && rations.some(item =>
+    item.sanity_value >= 0 && item.hunger_value > 0 && item.hunger_value <= room)) {
+    const budget = spareSanity(observation) - 40;
+    rations = rations.filter(item => !(item.sanity_value < 0) || -item.sanity_value <= budget);
+  }
   // Leave room for a perishing meal instead of repeatedly filling it with fresh snacks.
   const saveRoom = !low && rations.some(item => spoilsSoon(item) && item.hunger_value > room && item.hunger_value <= max);
   return rations.filter(item => {
@@ -594,6 +602,7 @@ export function createSurvivalMemory(observation, goal, navigation, orders) {
     ...(goal?.type === 'forage_near_stairs' ? { forage_stairs: witnessedStairs(observation, navigation) } : {}),
     ...(goal?.type === 'provision' ? { provision_hunger: goal.hunger } : {}),
     ...(goal?.type === 'travel' ? { travel: createTravelMemory(observation, goal) } : {}),
+    ...(goal?.type === 'labyrinth' ? { lane_landings: [] } : {}),
   };
 }
 
@@ -716,6 +725,11 @@ export function recordSurvivalResult(memory, action, observation) {
     && action.result.product === 'campfire' && action.result.target_id != null && needsLight(observation) && !healthyLight(observation)) {
     next.emergency_campfire = { target_id: String(action.result.target_id), day: observation.world?.day,
       finished_at: action.finished_at };
+  }
+  if (next.lane_landings && !retryableFailure && validPoint(observation.player)
+    && (action.verb === 'move_to' || action.verb === 'follow_cave_edge')) {
+    const { x, z } = observation.player;
+    next.lane_landings = [...next.lane_landings, { x, z }].slice(-10);
   }
   if (next.travel && action.verb === 'move_to') {
     const route = next.travel;
@@ -917,6 +931,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (observation.lifecycle !== 'in_game' || !observation.player) return blocked('The player must be alive and in the game.');
   if (observation.player.controls_enabled === false) return blocked('Player controls are unavailable; close blocking menus.');
   if (observation.inventory?.active_item) return blocked('Put away the active cursor item before autonomous play.');
+  if (goal?.type === 'labyrinth' && observation.world?.shard !== 'caves') return blocked('Start the Labyrinth task in the caves.');
+  if (goal?.type === 'labyrinth' && guardianOnApproach(observation)) return blocked('Living Guardian on the connected approach. Stop for the paired save.');
   const head = observation.inventory?.equipped?.head;
   if (observation.world?.shard === 'caves' && !observation.player.busy && head?.prefab === 'slurper' && head.item_id) {
     return { status: 'running', command: { verb: 'unequip', args: { item_id: String(head.item_id) } }, reason: 'Remove the attached Slurper from Wilson’s head.' };
@@ -934,7 +950,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt', caveScout: isCaveScout(goal) && observation.world?.shard === 'caves' });
   if (dangerReason) return blocked(dangerReason);
   if (observation.player.busy) return waiting('Waiting for the native action animation to finish.');
-  if (!goal || !['gather', 'provision', 'craft', 'science_and_backpack', 'survive', 'travel', 'explore', 'scout', 'retreat', 'recover', 'hunt', 'forage_near_stairs', 'prepare_cave_entry'].includes(goal.type)) return blocked('Unknown survival goal.');
+  if (!goal || !['gather', 'provision', 'craft', 'science_and_backpack', 'survive', 'travel', 'labyrinth', 'explore', 'scout', 'retreat', 'recover', 'hunt', 'forage_near_stairs', 'prepare_cave_entry'].includes(goal.type)) return blocked('Unknown survival goal.');
   const caveScout = isCaveScout(goal);
   if (caveScout) {
     if (observation.world?.shard !== 'caves') return blocked('Start this search in the caves.');
@@ -2447,7 +2463,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     && lightCount === 1 && canCraftTorch && !bulbLightAtPlayer(observation) && !opponent && !pursuer && canCarry(observation, 'torch')) {
     return command('craft', { recipe: 'torch' }, 'Make a spare before the last burning torch goes out.', { safety: 'light' });
   }
-  const caveExpedition = observation.world?.shard === 'caves' && (caveScout || ['travel', 'explore'].includes(goal.type)
+  const caveExpedition = observation.world?.shard === 'caves' && (caveScout || ['travel', 'explore', 'labyrinth'].includes(goal.type)
     || (goal.type === 'gather' && goal.product === 'cutlichen'));
   const safeCaveSupplies = caveExpedition && !opponent && !pursuer;
   if (safeCaveSupplies) {
@@ -2584,7 +2600,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (opponent) return engage(opponent, `Clear the observed ${opponent.prefab} targeting or immediately blocking the player, then resume the current goal.`);
 
   const meal = mealToEat(observation);
-  if (safeCaveSupplies) {
+  if (safeCaveSupplies && goal.type !== 'labyrinth') {
     const lichen = items(observation).find(item => item.prefab === 'cutlichen' && item.can_eat === true && item.item_id);
     const picked = count(observation, 'cutlichen');
     const patch = caveSupply('cutlichen');
@@ -2592,11 +2608,15 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const safeMeal = !phase || phase === 'calm'
       || !list(observation.structures).some(s => ['monkeybarrel', 'nightmarelight'].includes(s.prefab)
         && validPoint(s) && distance(s, observation.player) <= 35);
-    if (lichen && safeMeal && hungry(observation, 140)
+    // Preserve a day's passive cave drain above the sanity floor when the
+    // pack already holds a gentler meal. Never abandon a meal in progress.
+    const spareLichen = !memory.lichen_meal && meal && meal.prefab !== 'cutlichen'
+      && (meal.sanity_value ?? 0) >= 0 && spareSanity(observation) < 40 + Math.max(0, -(lichen?.sanity_value ?? -5));
+    if (lichen && !spareLichen && safeMeal && hungry(observation, 140)
       && (memory.lichen_meal || (hungry(observation, 35) && !meal) || picked >= 10 || (picked >= 5 && (!patch || spoilsSoon(lichen))))) {
       return command('eat', { item_id: String(lichen.item_id) }, 'Eat through the gathered lichen batch while there is room for hunger.', { safety: 'food', lichen_meal: true });
     }
-    if (patch && picked < 20 && hungry(observation, 135)) {
+    if (patch && !spareLichen && picked < 20 && hungry(observation, 135)) {
       const forage = collectCaveSupply(patch, 'Gather lichen into a batch before eating.');
       if (forage) return forage;
     }
@@ -2617,6 +2637,18 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (meal && (!stocked || hungry(observation, 35))) return command('eat', { item_id: String(meal.item_id) }, spoilsSoon(meal)
     ? `Eat the perishing ${meal.prefab} while it still supplies hunger.`
     : `Eat ${meal.prefab} to maintain hunger.`, { safety: 'food' });
+  if (goal.type === 'labyrinth') {
+    if (hungry(observation, 35) && !carriedFoodHunger(observation)) return blocked('Resupply before the next Labyrinth crossing.');
+    if (!holdingLight) {
+      const light = travelLight(observation);
+      return light ? command('equip', { item_id: String(light.item_id) }, 'Carry light throughout the Labyrinth crossing.', { safety: 'light' })
+        : blocked('Recover portable light before entering the Labyrinth.');
+    }
+    const plan = labyrinthStep(observation, goal, memory);
+    if (!plan.command) return plan;
+    if (routeThreat(plan.command.args)) return blocked('The next Labyrinth step leads into an observed threat.');
+    return command(plan.command.verb, plan.command.args, plan.reason);
+  }
   if (hungry(observation, 35) && !hungryForPackedFood && !carriedFoodHunger(observation)) {
     if (goal.type !== 'forage_near_stairs') return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
   }

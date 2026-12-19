@@ -103,7 +103,7 @@ test('idle windows exclude defense, threats, busy periods, stale telemetry and s
 test('the Guardian marker and dead creatures never count as a living approach, death is terminal once', t => {
   const guardian = { prefab: 'minotaur', target_id: '3', dead: false, guardian_approach: true };
   const observation = { local_control: { revoked_reason: 'Manual mouse input took control' },
-    medallion_markers: [{}], terrain: { terrain_type: 'BRICK' } };
+    medallion_markers: [{}], terrain: { terrain_type: 'BRICK' }, structures: [{ prefab: 'dropperweb' }] };
   const { trace } = fixture(t, [
     frame(0, { shard: 'caves', observation }),
     frame(300, { shard: 'caves', observation: { ...observation, mobs: [{ ...guardian, dead: true }] } }),
@@ -116,6 +116,7 @@ test('the Guardian marker and dead creatures never count as a living approach, d
   assert.equal(execution.manual_takeover_rate, 0.5);
   assert.equal(milestones.length, 2);
   assert.equal(milestones[0].first_seen.brick_footing.at, at(0));
+  assert.equal(milestones[0].first_seen.seen_dropperweb.at, at(0));
   assert.equal(milestones[0].first_seen.seen_minotaur.at, at(600));
   assert.equal(milestones[0].first_seen.living_guardian.at, at(600));
   assert.equal(milestones[1].first_seen.seen_minotaur.at, at(1000));

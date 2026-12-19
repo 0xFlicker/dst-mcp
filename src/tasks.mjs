@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { caveScoutSighting } from './cave-forage.mjs';
+import { guardianOnApproach } from './labyrinth.mjs';
 import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, isIdleFrog } from './navigation.mjs';
 
@@ -173,6 +174,12 @@ export class SurvivalTasks {
     if (Number.isFinite(health) && health <= 0) {
       this.finish(job, 'failed', 'The survivor died; preserve this outcome for inspection.', 'death');
       b.cancelNative('Survivor death ended the task.');
+      return;
+    }
+    if (job.goal.type === 'labyrinth' && guardianOnApproach(b.observation)) {
+      const reason = 'Living Guardian on the connected approach. Stop for the paired save.';
+      b.cancelNative(reason);
+      this.finish(job, 'failed', reason, 'blocked');
       return;
     }
     const caveScout = isCaveScout(job.goal) && b.observation.world?.shard === 'caves';

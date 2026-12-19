@@ -536,7 +536,9 @@ export function walkedLookoutRoute(memory, player, anchorId, unsafe = () => fals
   return entry ? leg(entry) : null;
 }
 
-const coverageKey = value => `${Math.round(value.x / 4)}:${Math.round(value.z / 4)}`;
+// Tile boundaries lie at multiples of four on both sides of zero. Rounding
+// would let an overhang replace the neighboring brick (and vice versa).
+const coverageKey = value => `${Math.floor(value.x / 4)}:${Math.floor(value.z / 4)}`;
 export const searchSector = value => `${Math.floor(value.x / 16)}:${Math.floor(value.z / 16)}`;
 export function worldNavigationKey(world) {
   return typeof world?.id === 'string' && world.id.length > 0 && ['surface', 'caves'].includes(world.shard)

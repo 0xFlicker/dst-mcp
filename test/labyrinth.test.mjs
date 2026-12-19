@@ -1,0 +1,165 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { GameBridge } from '../src/bridge.mjs';
+import { createMcp } from '../src/tools.mjs';
+import { createNavigation, observeNavigation } from '../src/navigation.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult } from '../src/survival.mjs';
+import { labyrinthStep, revealedMaze } from '../src/labyrinth.mjs';
+
+const brick = (x, z, web = false) => ({ x, z, terrain_type: 'BRICK', passable: true, web });
+const gap = (x, z) => ({ x, z, terrain_type: 'IMPASSABLE', passable: false, web: false });
+const lip = (x, z) => ({ ...gap(x,z), passable: true, overhang: true });
+const goal = { type: 'labyrinth', x: 20, z: 4 };
+function crossing(at = brick(4,4)) {
+  const lantern = { prefab: 'lantern', item_id: 'lamp', count: 1, location: 'equipped', percent: 0.9 };
+  const map_samples = [];
+  for (let x = 2; x < 32; x += 4) {
+    for (const z of [2,6]) map_samples.push(brick(x,z,x >= 8 && x < 16));
+    map_samples.push(gap(x,-2), gap(x,10));
+  }
+  return { lifecycle: 'in_game', world: { id: 'cave', shard: 'caves', day: 7, phase: 'night' },
+    player: { x: at.x, z: at.z, health: { current: 150 }, hunger: { current: 145 },
+      sanity: { current: 130, percent: 0.65 }, controls_enabled: true, in_light: true, movement_prediction: false },
+    inventory: { items: [lantern], counts: { lantern: 1 }, equipped: { hands: lantern } },
+    terrain: at, structures: [], threats: [], targets: [], mobs: [], local_control: { passage: {} }, map_samples };
+}
+
+test('a four-unit tile preserves its own side of a negative-coordinate seam', () => {
+  const a = brick(-8.01, -6), b = lip(-7.92, -6);
+  const nav = observeNavigation(createNavigation(), { ...crossing(a), map_samples: [b] });
+  assert.deepEqual(nav.coverage.map(t => t.terrain_type).sort(), ['BRICK', 'IMPASSABLE']);
+});
+
+test('a known off-center den screens brick by tile center, never the entire eight-unit cell', () => {
+  const o = crossing();
+  o.structures = [{ prefab: 'dropperweb', x: 6.1, z: 6 }];
+  o.map_samples.push(brick(2,2,true), { ...brick(3,2), web: undefined }, brick(3,3));
+  const {cells} = revealedMaze(o), c = cells.get('4,4');
+  assert.equal(c.tiles.get('2,2').web, true, 'dark samples cannot erase a current web');
+  assert.equal(c.hazards.has('6,2'), true);
+  assert.equal(c.tiles.get('6,2').web, false, 'den inference does not fabricate a witnessed tile');
+  o.structures = [];
+  o.map_samples = o.map_samples.filter(q => q.web !== true);
+  const later = revealedMaze(o, { coverage: [brick(6,2,true)] });
+  assert.equal(later.cells.get('4,4').tiles.get('6,2').web, false);
+  assert.equal(later.cells.get('4,4').hazards.has('6,2'), false);
+});
+
+test('a blocked center requires staging and directional passes with a new outward point at each landing', () => {
+  const staged = planSurvival(crossing(), goal).command;
+  assert.equal(staged.verb, 'move_to');
+  assert.equal(staged.args.avoid_webs, true);
+  assert.ok(staged.args.x < 8 && Math.abs(staged.args.z - 4) > 4);
+  const edge = planSurvival(crossing(lip(6,-0.5)), goal).command;
+  assert.equal(edge.verb, 'follow_cave_edge');
+  assert.ok(edge.args.x > 10 && edge.args.x <= 13.1 && edge.args.z < 0);
+  assert.equal(edge.args.void_x, 6);
+  assert.ok(edge.args.void_z < -1);
+  const next = planSurvival(crossing(lip(11.7,-0.5)), goal).command;
+  assert.equal(next.verb, 'follow_cave_edge');
+  assert.equal(next.args.void_x, 11.7);
+  assert.ok(next.args.x > edge.args.x);
+  assert.equal(planSurvival(crossing(lip(18,-0.5)), goal).status, 'succeeded');
+});
+
+test('no shortcut across an unobserved lane, unlit position or web, even with a nominally reached cell', () => {
+  const o = crossing();
+  o.map_samples = o.map_samples.filter(q => q.x < 8 || q.x >= 16);
+  assert.equal(labyrinthStep(o, goal).status, 'blocked');
+  for (const bad of [{ terrain: brick(20,4,true) }, { player: { in_light: false } },
+    { player: { movement_prediction: true } }, { world: { shard: 'surface' } }]) {
+    const view = crossing(brick(20,4));
+    for (const [k, v] of Object.entries(bad)) Object.assign(view[k],v);
+    assert.equal(labyrinthStep(view,goal).status, 'blocked');
+  }
+  const rolling = crossing(lip(18,-0.5));
+  rolling.player.moving = true;
+  assert.equal(labyrinthStep(rolling,goal).status, 'waiting');
+});
+
+test('the maze task walks to a distant goal one visible stretch at a time and stops in the requested lane', () => {
+  const o = crossing();
+  for (let x = 34; x < 72; x += 4)
+    o.map_samples.push(brick(x,2), brick(x,6), gap(x,-2), gap(x,10));
+  for (const p of o.map_samples) p.web = false;
+  const end = { ...goal, x: 68 };
+  let steps = 0;
+  while (steps < 12) {
+    const plan = labyrinthStep(o, end);
+    if (plan.status === 'succeeded') break;
+    assert.equal(plan.command.verb, 'move_to');
+    const { x, z, avoid_webs } = plan.command.args;
+    assert.ok(avoid_webs && x > o.player.x && Math.hypot(x-o.player.x,z-o.player.z) <= 11.8);
+    Object.assign(o.player, { x,z });
+    o.terrain = brick(x,z);
+    steps++;
+  }
+  assert.ok(steps >= 6 && steps < 12);
+  assert.ok(o.player.x >= 64 && o.player.x < 72);
+});
+
+test('a clear lane uses a checked walk, preserves food and tops up the lantern before the crossing', () => {
+  const o = crossing();
+  for (const p of o.map_samples) p.web = false;
+  o.inventory.items.push({ item_id: 'bulb', prefab: 'lightbulb', count: 6 });
+  o.inventory.equipped.hands.percent = 0.54;
+  assert.equal(planSurvival(o, goal).command.verb, 'refuel_lantern');
+  o.inventory.equipped.hands.percent = 0.73;
+  o.targets.push({ target_id: 'b', action: 'PICK', product: 'lightbulb', x: 4, z: 6, approach: { reachable: true } });
+  const step = planSurvival(o,goal);
+  assert.equal(step.command.verb, 'move_to');
+  assert.equal(step.command.args.avoid_webs, true);
+  assert.ok(step.command.args.x > 12 && step.command.args.x < 16);
+});
+
+test('edge refusal uses the actual landing and bounds repeated returns to the same footing', () => {
+  const o = crossing(lip(6,-0.5));
+  let m = createSurvivalMemory(o,goal);
+  const refusal = { ...planSurvival(o,goal,m).command, status: 'failed', error: 'boundary ended' };
+  for (let i = 0; i < 3; i++) m = recordSurvivalResult(m,refusal,o);
+  assert.match(labyrinthStep(o,goal,m).reason,/three times/);
+  assert.equal(labyrinthStep(crossing(lip(10,-0.5)),goal,m).status,'running');
+});
+
+test('MCP previews and chains one edge at a time, then stops for a connected living Guardian', async () => {
+  const bridge = new GameBridge(), server = createMcp(bridge);
+  const client = new Client({ name: 'labyrinth-test', version: '1' });
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    const frame = (seq, observation, results = []) => bridge.exchange({ session: 'labyrinth', seq, observation, results, lifecycle: 'in_game' });
+    const view = crossing(lip(6,-0.5));
+    frame(1, view);
+    const call = (name, args) => client.callTool({ name: 'dst_' + name, arguments: args });
+    assert.equal((await call('task_start', { goal: { type: 'labyrinth', x: 4 } })).isError, true);
+    const preview = (await call('plan', { goal })).structuredContent.plan;
+    const job = (await call('task_start', { goal })).structuredContent;
+    const edge = frame(2, view).command;
+    assert.deepEqual([edge.verb, edge.args], ['follow_cave_edge', preview.command.args]);
+    assert.equal(frame(3, view).command.id, edge.id);
+    const after = crossing(lip(11.7,-0.5));
+    const result = [{ id: edge.id, status: 'succeeded', result: { directional:true, x:11.7, z:-0.5, on_web:false } }];
+    const next = frame(4,after,result).command;
+    assert.equal(next.verb,'follow_cave_edge');
+    assert.notEqual(next.id,edge.id);
+    assert.equal(next.args.void_x,11.7);
+    assert.equal(frame(5,after,result).command.id,next.id);
+    const mob = { prefab: 'minotaur', target_id: 'boss', dead: false, guardian_approach: false };
+    assert.equal(frame(6,{...after,mobs:[mob]}).command.id,next.id);
+    mob.guardian_approach = true;
+    assert.equal(frame(7,{...after,mobs:[mob]}).command,null);
+    assert.equal((await call('plan', { goal })).structuredContent.plan.status, 'blocked');
+    assert.equal(bridge.action(next.id).status,'cancelled');
+    const stop = frame(8,{...after,mobs:[mob]}).command;
+    assert.equal(stop.verb,'stop');
+    assert.equal(stop.args.action_id,next.id);
+    assert.match(bridge.tasks.status(job.id).reason,/paired save/);
+    assert.notEqual(bridge.tasks.status(job.id).status, 'succeeded');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});

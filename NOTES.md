@@ -125,6 +125,32 @@ Allow one retry of this specific refusal, leaving native defense armed and
 retaining the original failed receipt. The other ten still fail normally.
 These are offline proposals. Verify timing and outcomes in play.
 
+### Labyrinth replay before part 4
+
+On World 11, 118 of 146 historical directional passes succeeded. Of the
+28 refusals, 23 lost the boundary, three needed staging, and two asked for
+a destination outside the allowed range. A click into the center of a
+webbed lane is unsafe. The path planner now separates eight-unit passages
+from four-unit tiles and uses fresh landings to choose the next step.
+
+The old rounded position key mixed terrain types in 718 of 1,630 sampled
+buckets. Flooring at tile boundaries mixed none in 1,509. Among witnessed
+brick tiles, a den within five units of a tile center identified 144 of
+146 webbed tiles with zero matches on 464 dry tiles. The same screen
+found nine of nine on World 18 and zero of 76 dry ones. A predicted web
+can veto a path but cannot establish that Wilson witnessed a crossing.
+
+Matched 382 archived movement starts to the preceding observation within
+1.5 seconds and 1.4 units. For 310, a later position in the next five
+starts identified a nearby destination on currently revealed brick.
+Future positions only supplied that goal. Of 310 first-step decisions,
+201 proposed guarded walks, 86 proposed directional passes and 23 refused
+to move. Allowing short detours around branch openings added 18 proposals.
+244 would shorten straight-line distance by over one unit. Offline sampling
+found no known web conflict on the clicks or failed footing checks using
+the pooled historical terrain. This screen cannot verify native movement,
+actual lighting, pursuit, safe turns, or the choice of branch.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

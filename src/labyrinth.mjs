@@ -1,0 +1,252 @@
+// Revealed Labyrinth passages group the game's four-unit tiles into eight-unit
+// cells. Keep barricades, holes and irregular entrances out of the lane graph.
+export const directions = [['+x', 8, 0], ['-x', -8, 0], ['+z', 0, 8], ['-z', 0, -8]];
+const list = v => Array.isArray(v) ? v : [];
+const point = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
+const center = v => Math.floor(v / 8) * 8 + 4;
+export const tileCenter = p => [Math.floor(p.x / 4) * 4 + 2, Math.floor(p.z / 4) * 4 + 2];
+export const key = (x, z) => `${center(x)},${center(z)}`;
+export const guardianOnApproach = o => o.world?.shard === 'caves' && list(o.mobs).some(m =>
+  m.prefab === 'minotaur' && m.target_id && m.dead === false && m.guardian_approach === true);
+
+export function revealedMaze(o, map) {
+  // Inside the four-way maze, passages occupy aligned 2 x 2 groups of
+  // four-unit tiles. Keep partial connectors at the entrance and exit separate.
+  const cells = new Map();
+  const foot = { ...o.terrain, x: o.player.x, z: o.player.z };
+  const history = [...list(map?.coverage), ...list(map?.nodes)];
+  const samples = [...history, ...list(o.map_samples), foot];
+  for (const [i, p] of samples.entries()) {
+    if (!point(p) || !p.terrain_type) continue;
+    const k = key(p.x, p.z);
+    if (!cells.has(k)) cells.set(k, { x: center(p.x), z: center(p.z), tiles: new Map(), hazards: new Set(), links: [],
+      unseen: [], transitions: [], boxed: [], size: 1 });
+    const c = cells.get(k);
+    const tile = tileCenter(p);
+    const kind = /^BRICK(?:_GLOW)?$/.test(p.terrain_type) ? 'brick' : p.terrain_type === 'IMPASSABLE' ? 'void' : 'other';
+    // A dark sample cannot clear another sample's visible web. A previous
+    // walk is evidence of terrain only, never evidence of current creep.
+    const k4 = tile.join(',');
+    const web = i < history.length ? undefined : c.hazards.has(k4) || (p.web ?? c.tiles.get(k4)?.web);
+    c.tiles.set(k4, { tile, kind, ...(web != null && { web }) });
+    if (p.passable === false && kind === 'void') c.blocked = true;
+    if (web) c.hazards.add(k4);
+    if (p.web) c.web = true;
+  }
+  const maze = [];
+  for (const c of cells.values()) {
+    const kinds = new Set([...c.tiles.values()].map(t => t.kind));
+    if (kinds.size === 1 && kinds.has('brick')) {
+      c.brick = true;
+      maze.push(c);
+    } else if (kinds.size > 1 || kinds.has('other')) c.transition = true;
+  }
+  for (const c of maze) {
+    for (const [dir, dx, dz] of directions) {
+      const next = cells.get(key(c.x + dx, c.z + dz));
+      if (next?.brick) c.links.push(next);
+      else if (next?.transition) c.transitions.push({ dir, tiles: [...next.tiles.values()] });
+      else if (!next?.blocked) c.unseen.push(dir);
+    }
+  }
+  // Wilson can slide half a unit outside the solid brick on a passable
+  // overhang. Attribute that footfall to a unique nearby lane, never a gap.
+  function lane(p) {
+    const cell = cells.get(key(p.x, p.z));
+    if (cell?.brick) return cell;
+    if (p.terrain_type !== 'IMPASSABLE' || !p.passable) return;
+    const nearby = maze.filter(c => Math.max(Math.abs(p.x - c.x), Math.abs(p.z - c.z)) <= 5);
+    if (nearby.length === 1) return nearby[0];
+  }
+  for (const p of list(map?.nodes)) {
+    const c = lane(p);
+    if (c) c.walked = true;
+  }
+  for (const p of [...list(map?.structures), ...list(o.structures)]) {
+    const c = cells.get(key(p.x, p.z));
+    if (!c || p.prefab !== 'dropperweb') continue;
+    c.web = true;
+    // A den can be off center. Its footprint is determined by tile
+    // centers, including those on the other side of an eight-unit seam.
+    const [x, z] = tileCenter(p);
+    for (const u of [x-4, x, x+4]) for (const v of [z-4, z, z+4]) {
+      if (Math.hypot(p.x-u, p.z-v) > 5) continue;
+      const lane = cells.get(key(u,v));
+      if (lane?.brick) lane.hazards.add([u,v].join(','));
+    }
+  }
+  const here = lane(foot);
+  return { cells, maze, here, foot };
+}
+
+const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+const nearCell = (p, c) => Math.max(Math.abs(p.x - c.x), Math.abs(p.z - c.z)) <= 4.75;
+function inLane(p, c) {
+  return nearCell(p, c) && Math.min(Math.abs(p.x - c.x), Math.abs(p.z - c.z)) <= 2.9;
+}
+
+// A native cave lip runs about one unit beyond the brick. Inside a
+// corner two banks support a wider diagonal. Leave a margin for steering.
+function supported(cells, x, z, route, margin) {
+  const h = center(x), v = center(z);
+  const dx = 4 - Math.abs(x - h), dz = 4 - Math.abs(z - v);
+  const u = h + Math.sign(x - h) * 8, w = v + Math.sign(z - v) * 8;
+  const brick = (x, z) => {
+    const c = cells.get(key(x, z));
+    return c?.brick && (!route || route.includes(c));
+  };
+  const sideX = brick(u, v), sideZ = brick(h, w);
+  return sideX && dx <= 1 - margin || sideZ && dz <= 1 - margin
+    || sideX && sideZ && dx + dz <= 3 - margin || dx + dz <= 1 - margin && brick(u, w);
+}
+
+// Search back from the requested lane. At a turn two cells can support the
+// same footfall on the lip. Prefer the support leading to the destination.
+function approach(cells, foot, target) {
+  const end = cells.get(key(target.x, target.z));
+  if (!end?.brick) return [];
+  const queue = [end], onward = new Map([[end, null]]);
+  for (const cell of queue) {
+    if (nearCell(foot, cell)) {
+      const route = [];
+      for (let c = cell; c && route.length < 5; c = onward.get(c)) route.push(c);
+      return route;
+    }
+    for (const n of cell.links) {
+      if (onward.has(n)) continue;
+      onward.set(n, cell);
+      queue.push(n);
+    }
+  }
+  return [];
+}
+
+// Paths through the center of a webbed tile are unavailable. Sample the
+// exposed sides separately, including tips and the two approaches to a bend.
+// All movement still goes through the native visibility and landing checks.
+function footing(cells, route, foot) {
+  const start = { x: foot.x, z: foot.z, sides: [] }, points = [start];
+  const voidAt = (x, z) => {
+    const c = cells.get(key(x, z));
+    return c && !c.brick && !c.transition;
+  };
+  for (const c of route) {
+    for (const dx of [-2, 2]) for (const dz of [-2, 2]) {
+      const x = c.x + dx, z = c.z + dz;
+      if (!c.hazards.has([x,z].join(','))) points.push({ x, z, sides: [] });
+    }
+    const edges = [];
+    for (const [,dx,dz] of directions) {
+      if (!voidAt(c.x + dx, c.z + dz)) continue;
+      const side = { x: dx / 8, z: dz / 8 };
+      const x = c.x + dx / 2, z = c.z + dz / 2;
+      const gap = (x - start.x) * side.x + (z - start.z) * side.z;
+      const offset = (x - start.x) * side.z - (z - start.z) * side.x;
+      if (gap >= -0.75 && gap <= 0.46 && Math.abs(offset) <= 4.5
+        && voidAt(start.x + side.x * 1.5, start.z + side.z * 1.5)
+        && !supported(cells, start.x + side.x * 1.5, start.z + side.z * 1.5, null, -0.01)) start.sides.push(side);
+      for (const t of [-2, 0, 2]) points.push({ x: x + side.x * 0.4 - side.z * t,
+        z: z + side.z * 0.4 + side.x * t, sides: [side] });
+      for (const prev of edges) {
+        if (prev.x * side.x + prev.z * side.z !== 0) continue;
+        points.push({ x: c.x + (side.x + prev.x) * 4.16, z: c.z + (side.z + prev.z) * 4.16,
+          sides: [side, prev] });
+      }
+      edges.push(side);
+    }
+  }
+  return points;
+}
+
+function edgeNormal(a, b) {
+  for (const n of a.sides) for (const next of b.sides) {
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const out = dx * n.x + dz * n.z, along = Math.abs(dx * n.z - dz * n.x);
+    if (n.x === next.x && n.z === next.z && Math.abs(out) <= 0.95 && along >= 1) return n;
+    // The inside of a bend has a single void quadrant. Start turning while
+    // there is still a boundary, aiming into the adjoining perpendicular lip.
+    const back = dx * next.x + dz * next.z;
+    if (n.x * next.x + n.z * next.z === 0 && out >= 1 && out <= 3.8 && back <= -1 && back >= -4) return n;
+  }
+}
+
+function step(cells, route, a, b, length) {
+  const normal = length <= 7.1 && edgeNormal(a, b);
+  let unknown = false, overhang = false;
+  const steps = Math.ceil(length * 5);
+  for (let i = 1; i <= steps; i++) {
+    const x = a.x + (b.x - a.x) * i / steps, z = a.z + (b.z - a.z) * i / steps;
+    const c = cells.get(key(x, z));
+    if (!c || c.transition) return;
+    if (c.brick) {
+      const k = tileCenter({ x, z }).join(',');
+      if (!route.includes(c) || c.hazards.has(k)) return;
+      if (c.tiles.get(k)?.web !== false) unknown = true;
+    } else {
+      if (!supported(cells, x, z, route, 0.08)) return;
+      overhang = true;
+    }
+  }
+  const {x, z} = b;
+  if (normal) {
+    return { cost: length + 3, verb: 'follow_cave_edge',
+      args: { x, z, void_x: a.x + 2.25 * normal.x, void_z: a.z + 2.25 * normal.z } };
+  }
+  // Do not click across a bend in the lip. Native pathfinding could cut
+  // inward over the web even when both endpoints are clear.
+  if (a.sides.length && b.sides.length && overhang && !route.some(c => inLane(a, c) && inLane(b, c))) return;
+  return { cost: length + 3 + (unknown ? 5 : 0), verb: 'move_to', args: { x, z, avoid_webs: true } };
+}
+
+export function labyrinthStep(observation, goal, memory = {}) {
+  const blocked = reason => ({ status: 'blocked', reason });
+  const p = observation.player;
+  if (!point(p) || !point(goal) || observation.world?.shard !== 'caves')
+    return blocked('Choose a revealed Labyrinth lane while in the caves.');
+  if (p.movement_prediction === true) return blocked('Cave edge walking requires Lag Compensation off.');
+  if (p.moving) return { status: 'waiting', reason: 'Check the stopped position before the next edge step.' };
+  if (!p.in_light || observation.terrain?.web !== false || !observation.terrain.passable
+    || !/^(BRICK(_GLOW)?|IMPASSABLE)$/.test(observation.terrain.terrain_type))
+    return blocked('Check the current light and web-free footing before advancing.');
+  const { cells, foot } = revealedMaze(observation, memory.navigation);
+  const route = approach(cells, foot, goal);
+  if (!route.length) return blocked('No connected revealed brick lanes lead to the requested cell.');
+  const end = route.at(-1);
+  if (inLane(p, end)) return { status: 'succeeded', reason: 'Reached the requested Labyrinth lane on clear footing.' };
+  if (list(memory.lane_landings).filter(q => distance(p, q) <= 0.85).length >= 3)
+    return blocked('Returned to the same footing three times. Inspect the lane before retrying.');
+  // A web can force a turn around a side opening, then back onto the
+  // desired branch. Include its adjoining banks without changing the goal.
+  for (let i = 0; i < 2; i++) {
+    for (const c of [...route]) for (const n of c.links) if (!route.includes(n)) route.push(n);
+  }
+  const points = footing(cells, route, foot);
+  const [start] = points;
+  start.cost = 0;
+  const limit = observation.inventory?.equipped?.hands?.prefab === 'torch' ? 6 : 11.8;
+  // Plan a few cells ahead, then issue just one checked leg. The actual
+  // landing can differ even on success, especially on an overhang.
+  while (true) {
+    let a;
+    for (const pt of points) if (!pt.done && pt.cost < (a?.cost ?? Infinity)) a = pt;
+    if (!a) break;
+    a.done = true;
+    if (inLane(a, end)) {
+      const { verb, args } = a.first;
+      return { status: 'running', command: { verb, args }, reason: verb === 'follow_cave_edge'
+        ? 'Slide along the lit boundary before checking the next brick lane.'
+        : 'Cross a revealed brick lane with the native web guard.' };
+    }
+    for (const b of points) {
+      if (b.done) continue;
+      const length = distance(a, b);
+      if (length < 1.1 || length > limit || a.cost + length + 3 >= (b.cost ?? Infinity)) continue;
+      if (a === start && list(memory.failed_moves).some(m => distance(m,b) < 0.5)) continue;
+      const leg = step(cells, route, a, b, length);
+      if (!leg || a.cost + leg.cost >= (b.cost ?? Infinity)) continue;
+      b.cost = a.cost + leg.cost;
+      b.first = a.first ?? leg;
+    }
+  }
+  return blocked('No clear checked step to this lane. Inspect the nearest web, lip and turn.');
+}

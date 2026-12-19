@@ -5,12 +5,10 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { worldNavigationKey } from '../src/navigation.mjs';
 
-const directions = [['+x', 8, 0], ['-x', -8, 0], ['+z', 0, 8], ['-z', 0, -8]];
+import { directions, key, revealedMaze, tileCenter } from '../src/labyrinth.mjs';
+
 const list = v => Array.isArray(v) ? v : [];
 const point = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
-const center = v => Math.floor(v / 8) * 8 + 4;
-const tileCenter = p => [Math.floor(p.x / 4) * 4 + 2, Math.floor(p.z / 4) * 4 + 2];
-const key = (x, z) => `${center(x)},${center(z)}`;
 const coords = c => [c.x, c.z];
 
 // A survey ray confirms only passability, including overhang. Ignore diagonal
@@ -35,56 +33,7 @@ export function mazeAdvice(snapshot, map) {
   if (map && (!map.world_key || map.world_key !== worldNavigationKey(o.world) || !Array.isArray(map.coverage)))
     throw new Error('Expected dst_map for the observed cave world.');
 
-  // Inside the four-way maze, passages occupy aligned 2 x 2 groups of
-  // four-unit tiles. Keep partial connectors at the entrance and exit separate.
-  const cells = new Map();
-  const foot = { ...o.terrain, x: o.player.x, z: o.player.z };
-  for (const p of [...list(map?.coverage), ...list(map?.nodes), ...list(o.map_samples), foot]) {
-    if (!point(p) || !p.terrain_type) continue;
-    const k = key(p.x, p.z);
-    if (!cells.has(k)) cells.set(k, { x: center(p.x), z: center(p.z), tiles: new Map(), links: [],
-      unseen: [], transitions: [], boxed: [], size: 1 });
-    const c = cells.get(k);
-    const tile = tileCenter(p);
-    const kind = /^BRICK(?:_GLOW)?$/.test(p.terrain_type) ? 'brick' : p.terrain_type === 'IMPASSABLE' ? 'void' : 'other';
-    c.tiles.set(tile.join(','), { tile, kind });
-    if (p.passable === false && kind === 'void') c.blocked = true;
-    if (p.web) c.web = true;
-  }
-  const maze = [];
-  for (const c of cells.values()) {
-    const kinds = new Set([...c.tiles.values()].map(t => t.kind));
-    if (kinds.size === 1 && kinds.has('brick')) {
-      c.brick = true;
-      maze.push(c);
-    } else if (kinds.size > 1 || kinds.has('other')) c.transition = true;
-  }
-  for (const c of maze) {
-    for (const [dir, dx, dz] of directions) {
-      const next = cells.get(key(c.x + dx, c.z + dz));
-      if (next?.brick) c.links.push(next);
-      else if (next?.transition) c.transitions.push({ dir, tiles: [...next.tiles.values()] });
-      else if (!next?.blocked) c.unseen.push(dir);
-    }
-  }
-  // Wilson can slide half a unit outside the solid brick on a passable
-  // overhang. Attribute that footfall to a unique nearby lane, never a gap.
-  function lane(p) {
-    const cell = cells.get(key(p.x, p.z));
-    if (cell?.brick) return cell;
-    if (p.terrain_type !== 'IMPASSABLE' || !p.passable) return;
-    const nearby = maze.filter(c => Math.max(Math.abs(p.x - c.x), Math.abs(p.z - c.z)) <= 5);
-    if (nearby.length === 1) return nearby[0];
-  }
-  for (const p of list(map?.nodes)) {
-    const c = lane(p);
-    if (c) c.walked = true;
-  }
-  for (const p of [...list(map?.structures), ...list(o.structures)]) {
-    const c = cells.get(key(p.x, p.z));
-    if (c && p.prefab === 'dropperweb') c.web = true;
-  }
-  const here = lane(foot);
+  const { cells, maze, here, foot } = revealedMaze(o, map);
   const notice = 'Estimated 8-unit bearings only. Verify the lit edge and webs locally. Unseen means missing evidence.';
   if (!here) {
     const [x, z] = tileCenter(foot);

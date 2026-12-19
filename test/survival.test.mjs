@@ -742,6 +742,22 @@ test('lichen scout refuels an exhausted lantern and maintains its bulb and food 
   assert.deepEqual(planSurvival(state, lichenScout).command, { verb: 'eat', args: { item_id: snack.item_id } });
 });
 
+test('cave travel preserves the next day of sanity when a carrot can cover the meal', () => {
+  const state = caveScoutState();
+  const goal = { type: 'travel', waypoints: [{ x: 0, z: 12 }] };
+  const lichen = addItem(state, 'cutlichen', { can_eat: true, count: 7, hunger_value: 12.5, health_value: 3, sanity_value: -5, perish_days: 0.9 });
+  const carrot = addItem(state, 'carrot', { can_eat: true, hunger_value: 12.5, health_value: 1, sanity_value: 0 });
+  state.player.hunger.current = 132;
+  state.player.sanity = { current: 99, percent: 0.495 };
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'eat', args: { item_id: carrot.item_id } });
+  lichen.perish_days = 1.1;
+  state.targets = [{ prefab: 'lichen', action: 'PICK', product: 'cutlichen', target_id: 'plant', x: 4, z: 0,
+    distance: 4, approach: { reachable: true } }];
+  assert.deepEqual(planSurvival(state, goal).command, { verb: 'eat', args: { item_id: carrot.item_id } });
+  state.player.sanity = { current: 150, percent: 0.75 };
+  assert.equal(planSurvival(state, goal).command.verb, 'harvest');
+});
+
 test('cave travel continues a lichen meal across verified bites at zero sanity', () => {
   const state = caveScoutState();
   const goal = { type: 'travel', waypoints: [{ x: 0, z: 12 }] };

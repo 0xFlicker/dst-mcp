@@ -87,7 +87,7 @@ function stock(o, prefab) {
 function sightings(o) {
   const result = kit.filter(name => o.inventory?.counts && stock(o, name) > 0);
   const seen = new Set(o.structures?.map(x => x.prefab));
-  for (const name of ['researchlab', 'researchlab2', 'cave_entrance', 'cave_entrance_open', 'lichen', 'monkeybarrel']) {
+  for (const name of ['researchlab', 'researchlab2', 'cave_entrance', 'cave_entrance_open', 'lichen', 'monkeybarrel', 'dropperweb']) {
     if (seen.has(name)) result.push('seen_' + name);
   }
   if (o.world.shard === 'caves') {
