@@ -2,7 +2,7 @@
   "mode": "wrap",
   "loop": "campaign",
   "platform": "Windows Steam 768736",
-  "adapter": "0.19.27",
+  "adapter": "0.19.28",
   "target": "living equipped Wilson, connected Guardian approach, stop before combat, paired save before day 11",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05"],
   "validation": ["rush-06"],
@@ -30,7 +30,8 @@
     "0.19.24": "712481fe2b8023d62599275af10bfeb3fffcd5380b3988d8c5869a91877dfcb8",
     "0.19.25": "5d7eb99714c016a1bbc18ca9a6ac8776863aa2c9669afbffdc64cc3e6218f2fb",
     "0.19.26": "f5fe8817c62bb1979d7b80a6a1eaacdaed44838f23ba1fc7f2ce067e166f1643",
-    "0.19.27": "9afbb19dea8ec6b8739bcf55fc6f51b93f554815d4d632faa2d1a87eac5bbf0e"
+    "0.19.27": "9afbb19dea8ec6b8739bcf55fc6f51b93f554815d4d632faa2d1a87eac5bbf0e",
+    "0.19.28": "dbdfd56538695f7c9f4ca8121f4fc13e87a595be7d9f9396aa81736a4bbceb6e"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -60,7 +61,8 @@
     "rush-03-retry-3/1": "91128351ed137309dbf88e7b7c0c3f827da24980c1a38d7a63200f264798ab51",
     "rush-03-retry-4/1": "91128351ed137309dbf88e7b7c0c3f827da24980c1a38d7a63200f264798ab51",
     "rush-04/1": "91128351ed137309dbf88e7b7c0c3f827da24980c1a38d7a63200f264798ab51",
-    "rush-05/1": "b907875bbd424e883e28ea45537eb609289359da2ae3809922addee34d09f526"
+    "rush-05/1": "b907875bbd424e883e28ea45537eb609289359da2ae3809922addee34d09f526",
+    "rush-05-retry-1/1": "c5483ae26966fb69a7299e53125f40bd1982078683955e246455d015d987e392"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -92,7 +94,8 @@
     "rush-03-retry-3/1": "e0f3568e3f626ba59519cc2e63f7c1d17965f0abe4ac10f16cea66a686fcccab",
     "rush-03-retry-4/1": "a89f9b39d5a357f06eb2ee7712e7b1b987c21f8263822852be08a83d84b5b0dc",
     "rush-04/1": "a89f9b39d5a357f06eb2ee7712e7b1b987c21f8263822852be08a83d84b5b0dc",
-    "rush-05/1": "06af0146397aa36838d80c65f715260cf89676a32cbb682078374d3bd7565cd6"
+    "rush-05/1": "06af0146397aa36838d80c65f715260cf89676a32cbb682078374d3bd7565cd6",
+    "rush-05-retry-1/1": "fad23ede3fefefd6d2eeda7d1a7d53206f8b51abc599375ec0f979c11ef90425"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
@@ -115,7 +118,8 @@
     "rush-03-retry-3": "Supervised day 7 restore, earlier atlas. Living Guardian on connected approach day 8.59066. 122/136/71, two helmets. Pursued and attack animations, no Wilson attacks. Paired save 13. Fresh and training gates remain open.",
     "rush-03-retry-4": "Supervised day 7 restore with prior route knowledge, isolated planner map. Connected living Guardian at 7.42710 with 150/141/118, 209 packed, full helmets, 20 bulbs. Targeted. No Wilson attack. Both saved pair 12.",
     "rush-04": "Fresh supervised validation on 0.19.26. Merms pinned Wilson against the shore. Ghost day 2.43 at 135 hunger. Both shard saves 5 archived. Used for subsequent development only.",
-    "rush-05": "Fresh supervised. First cave trip day 4.46, lantern day 5.49, three spears, no ham bat. Full health until bat_boss attached in the western stalagmites. Ghost day 6.88, paired save 9. No Guardian."
+    "rush-05": "Fresh supervised. First cave trip day 4.46, lantern day 5.49, three spears, no ham bat. Full health until bat_boss attached in the western stalagmites. Ghost day 6.88, paired save 9. No Guardian.",
+    "rush-05-retry-1": "Day 6 restored from pair 7. Statues by 6.92, intact station day 7.14. Escaped a four-minute monkey chase unharmed, two shadows killed together at low sanity. Saved alive 77/144/24 at 10.85, pair 13, no Guardian."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

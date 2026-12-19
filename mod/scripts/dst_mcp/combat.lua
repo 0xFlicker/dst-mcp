@@ -1421,10 +1421,16 @@ DST_MCP_Combat = function(api)
         end
         e.disengaging = true
         local clear, nearest = true, nil
+        local calm = G.TheWorld.state and G.TheWorld.state.nightmarephase == "calm"
         for _, record in pairs(e.opponents) do
             if not record.dead and not record.escaped_sighting then
                 local range = distance(px, pz, record.x, record.z)
-                if not record.visible and range >= 35 then
+                if calm and record.prefab == "monkey" and (not record.visible
+                    or not record.nightmare_monkey and record.targeting == false and not record.attacking) then
+                    -- Ordinary followers can stay close indefinitely. A new
+                    -- sighting refreshes the record before the next check.
+                    record.escaped_sighting = true
+                elseif not record.visible and range >= 35 then
                     -- Looping back during a different pursuit is not a new sighting.
                     -- Keep the record so the next visible update can rearm it.
                     record.escaped_sighting = true

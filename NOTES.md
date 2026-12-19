@@ -958,6 +958,46 @@ separate directories. Each archive verified. No Guardian in either.
   live retry from snapshot 7 exercises the bulb stop and mud fork.
   No live bite credit until the bite itself is seen and cleared.
 
+## Rush 05 retry 1, 2026-12-19
+
+* Supervised retry on Steam 768736, 0.19.28, clean
+  `64bbd30f66f946187efc6d1059503cd4ea4e857b`, 19:56:16–20:35:05 UTC.
+  OBS 12-56-16. Lag compensation off. Copied the original pair 7
+  from archived pair 9, verified file digests at copy and both native
+  pre-join receipts. Isolated route memory. Known early route. Pair 7
+  rotated out of the new saves by shutdown. Original archive intact,
+  both retry shards retain 8 through 13. Observed the restored Wilson
+  at day 6.089 with 150/143/168 and 334 packed.
+* The flower by the Slurtle Mound gave a bulb. Directed the mud turn
+  after the scout headed east. Lichen day 6.20, monkey pods 6.40,
+  statues 6.92, full station 7.14. Lost ground to a dead end and
+  several Crawling Nightmares. Tried the military sector and both
+  villages. No Labyrinth. No second Hound Batilisk attachment to
+  verify the new emergency unequip.
+* Directed Wilson toward the pods during wild on day 9.27. From
+  20:22:12.077 to 20:26:11.852 the chase covered about 1,420 units
+  of sampled travel. Up to ten simultaneous pursuers. Health held
+  at 91, hunger 139 to 102, sanity 41 to 20, lantern 77% to 26%.
+  Continued running beside ordinary monkeys after calm. Stopped by
+  hand. OBS with audio and aligned HUD at 29:54.060 and 29:55.020.
+  Avoid entering occupied villages during wild, especially at a rim.
+* Eight lichen receipts at 109–140 hunger and at most 41 sanity.
+  The serving at 20:32:50 left 3 sanity. Later killed two shadows
+  together and recovered 30 sanity. Saved day 10.85 with 77/144/24.
+  No Guardian. Both shards saved pair 13. 53 archived files. 8,594
+  living observations over 2,292.022 s, 322.898 clear idle seconds
+  including long supervised pauses. 347 successful non-stop receipts,
+  41 failed and 22 cancelled. Training gate blocked.
+* For 0.19.29 check the sanity cost of every lichen serving and limit
+  discretionary gathering at low sanity. Replayed 939 observations
+  with lichen, hunger above 75 and no busy or active combat state.
+  Fixed destination, varying the meal flag. Batch eat choices fell
+  from 15 to 0 with a fresh meal and from 234 to 0 mid-meal. Repeated
+  observations, no live outcome inferred. Let the client disengage
+  from ordinary monkey followers once calm is observed. Tested missing
+  sightings, renewed pursuit, an attacking monkey and Slurper strikes.
+  Both changes await the corresponding conditions in Steam.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

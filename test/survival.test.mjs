@@ -869,6 +869,31 @@ test('near-full travel waits for carrot space instead of topping up on stale lic
   assert.equal(planSurvival(state, goal).command.args.item_id, plant.item_id);
 });
 
+test('a nearly full Wilson protects his remaining sanity even when lichen is the only ration', () => {
+  const state = caveScoutState();
+  const goal = { type: 'travel', waypoints: [{ x: 12, z: 0 }] };
+  state.world.nightmare_phase = 'calm';
+  state.local_control = { passage: { maneuver: 'idle', defense_owns_movement: false } };
+  state.player.hunger.current = 126;
+  state.player.sanity = { current: 8, percent: 0.04 };
+  const plant = addItem(state, 'cutlichen', { can_eat: true, count: 5, hunger_value: 12.5,
+    health_value: 3, sanity_value: -5, perish_days: 1.52 });
+  assert.equal(planSurvival(state, goal).command.verb, 'move_to');
+  const memory = recordSurvivalResult({}, { verb: 'eat', lichen_meal: true, status: 'succeeded',
+    result: { product: 'cutlichen', hunger_after: 126 } }, state);
+  assert.equal(planSurvival(state, goal, memory).command.verb, 'move_to');
+  state.player.sanity = { current: 64, percent: 0.32 };
+  assert.equal(planSurvival(state, goal, memory).command.verb, 'move_to');
+  state.player.sanity = { current: 65, percent: 0.325 };
+  assert.equal(planSurvival(state, goal, memory).command.args.item_id, plant.item_id);
+  state.player.sanity = { current: 8, percent: 0.04 };
+  state.player.hunger.current = 33;
+  assert.equal(planSurvival(state, goal, memory).command.args.item_id, plant.item_id);
+  const carrot = addItem(state, 'carrot', { can_eat: true, count: 3, hunger_value: 12.5,
+    health_value: 1, sanity_value: 0 });
+  assert.equal(planSurvival(state, goal, memory).command.args.item_id, carrot.item_id);
+});
+
 test('cave travel continues a lichen meal across verified bites at zero sanity', () => {
   const state = caveScoutState();
   const goal = { type: 'travel', waypoints: [{ x: 0, z: 12 }] };

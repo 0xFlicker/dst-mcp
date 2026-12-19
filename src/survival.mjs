@@ -2696,16 +2696,19 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const safeMeal = !phase || phase === 'calm'
       || !list(observation.structures).some(s => ['monkeybarrel', 'nightmarelight'].includes(s.prefab)
         && validPoint(s) && distance(s, observation.player) <= 35);
-    // Preserve a day's passive cave drain above the sanity floor when the
-    // pack already holds a gentler meal. Never abandon a meal in progress.
-    const spareLichen = !memory.lichen_meal && (lichen || patch)
-      && caveMealBudget(observation) < -(lichen?.sanity_value ?? -5);
-    if (lichen && !spareLichen && safeMeal && hungry(observation, 140)
+    // Check each serving. Even without a better ration, a day's hunger
+    // in the stomach buys time to wait for food or sanity recovery. At
+    // zero sanity Wilson can finish a meal without paying another penalty.
+    const cost = lichen?.sanity_value ?? -5;
+    const spareLichen = (lichen || patch) && caveMealBudget(observation) < -cost;
+    const costlyTopUp = !hungry(observation, foodReserveHunger)
+      && observation.player.sanity?.current !== 0 && !canSpendSanity(observation, cost);
+    if (lichen && !spareLichen && !costlyTopUp && safeMeal && hungry(observation, 140)
       && (memory.lichen_meal || (hungry(observation, 35) && !meal) || picked >= 10 || (picked >= 5 && (!patch || spoilsSoon(lichen))))) {
       return command('eat', { item_id: String(lichen.item_id) }, 'Eat through the gathered lichen batch while there is room for hunger.', { safety: 'food', lichen_meal: true });
     }
     const requested = goal.type === 'gather' && goal.product === 'cutlichen' && picked < goal.count;
-    if (patch && (!spareLichen || requested) && picked < 20 && hungry(observation, 135)) {
+    if (patch && (requested || !spareLichen && (!costlyTopUp || picked < 5)) && picked < 20 && hungry(observation, 135)) {
       const forage = collectCaveSupply(patch, 'Gather lichen into a batch before eating.');
       if (forage) return forage;
     }

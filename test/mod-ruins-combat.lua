@@ -1482,6 +1482,43 @@ do
         "Return to baiting once just one shadow monkey comes through the separation")
 end
 
+-- A crowd can follow Wilson as ordinary monkeys after dawn. Near followers
+-- and old sightings inside the visibility radius used to sustain a retreat.
+for _, mode in ipairs({"followers","missing","still_attacking","slurper_attack","new_threat"}) do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
+    G.TheWorld.state={nightmarephase="dawn"}
+    local first, second=f.add("monkey",6,2),f.add("monkey",7,-2)
+    first.tags.nightmare,second.tags.nightmare=true,true
+    f.actor:control({bridge_id="fixture",owner_id="expedition",intent="run"})
+    f.tick()
+    assert(f.actor.encounter.avoidance_prefabs.monkey)
+    first.target,second.target=nil,nil
+    first.tags.nightmare,second.tags.nightmare=false,false
+    if mode=="missing" then
+        second.shown=false
+        f.tick()
+        f.tick(2.1)
+        assert(not f.outcome, "Keep distance until the calm phase is actually observed")
+    end
+    G.TheWorld.state.nightmarephase="calm"
+    if mode=="still_attacking" then first.anim="atk";first.target=f.player end
+    if mode=="slurper_attack" then
+        local slurper=f.add("slurper",3)
+        slurper.anim,slurper.frame="headslurp",16
+    elseif mode=="new_threat" then
+        f.add("crawlinghorror",3)
+    end
+    f.tick()
+    f.tick(2.1)
+    if mode=="still_attacking" or mode=="new_threat" or mode=="slurper_attack" then
+        assert(not f.outcome,"A visible attack or another pursuer still owns the escape: "..mode)
+    else
+        assert(f.outcome=="disengaged" and #f.strikes==0,
+            "Resume the expedition after the calm followers stop attacking: "..mode)
+    end
+end
+
 do
     local f=fixture()
     G.TheWorld.HasTag=function(_, tag) return tag=="cave" end
