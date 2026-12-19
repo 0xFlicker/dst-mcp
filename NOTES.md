@@ -452,6 +452,42 @@ copies of both day-7 saves in pair 12.
   12:32:09.610 it turns east. In 12:32:41.904 it keeps steering along
   the web. Test on a separate copy of retry 5 pair 18.
 
+### Rush 01, sixth known-map retry · day 9 encounter
+
+* Clean `9c16f553016eb727a972def804ebb410ab59ea04`, Windows Steam
+  768736, 0.19.18, Lag Compensation off. UTC 12:38:21–12:41:20.
+  Used retry 5 pair 18, itself through retry 2 pair 16 and the original
+  pair 12. This is a supervised route result on the development world.
+  The fresh attempt died. No completion credit toward the fresh target.
+* The autonomous maze task recovered from a movement stall, cleared the
+  first webbed bend, and took the eastern fork. Supervised lanes then
+  checked a dead end, returned to the fork and continued along the other
+  side. Three short guarded ground clicks followed the irregular brick
+  connector around mud. All seven directional passes succeeded. No
+  sampled web contact, damage, Wilson attacks, ghost, manual revocation or
+  observation gaps in this segment. 51.592 clear idle seconds in
+  141.795 observed, of which 50.206 were outside tasks.
+* At 12:41:11.272, day 9 + 0.73531, a living Guardian was on connected
+  ground. Wilson had 72 HP, 132 hunger, 97 sanity, 161.46 usable packed
+  hunger, two full helmets, a 48 damage bat, a lit 64% lantern, 14 bulbs
+  and a 74% torch. No spare skins, meat, gold tools, living logs or
+  dedicated healing. The Guardian had already acquired Wilson. Its
+  attack animation triggered avoidance just before the stop. The
+  launcher recorded a pending stop. The matching native receipt returned
+  stopped at 12:41:11.817 in the trace. Closing distance fell from 16.28
+  to 6.61. Movement still reported at shutdown. Treat this as a live
+  encounter on resume. Both shards saved snapshot 20 and exited cleanly.
+* Recording offsets from the local OBS clocks, 2026-12-19. Retry 2
+  04-41-20 at 00:45.483 cave entry, 07:15.115 lichen, 12:27.672 brick.
+  Retry 5 05-25-06 at 01:54.789 maze connector. Retry 6 05-38-21 at
+  00:29.017 brick, 00:34.976 first web, 02:49.174 verified Guardian.
+  Confirmed video and nonzero audio locally. At 02:50.510 the Guardian
+  is visible beside the column. The clips span checkpoint restores.
+* Independent BehaviorChecker passed the limited sighting, paired
+  save, no Wilson attacks and improved food. It blocked any claim of
+  no hostile attack, safe stationary handoff, complete kit, fresh
+  autonomous success or training readiness.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
