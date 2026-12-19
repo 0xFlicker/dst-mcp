@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { caveSearchInterest } from '../src/cave-forage.mjs';
 import { createNavigation, observeNavigation, searchSector } from '../src/navigation.mjs';
-import { createSurvivalMemory, planSurvival } from '../src/survival.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult } from '../src/survival.mjs';
 
 const goal = { type: 'scout', prefab: 'dropperweb' };
 const land = (x, z, terrain_type) => ({ x, z, terrain_type, passable: true, road: false });
@@ -25,6 +25,32 @@ function scout(terrain, fog_frontiers, map_samples, structures, searched = []) {
   const navigation = observeNavigation({ ...createNavigation(), searched }, observation);
   return planSurvival(observation, goal, createSurvivalMemory(observation, goal, navigation));
 }
+
+test('only a witnessed movement stall backs the survey off a cave rim', () => {
+  const search = { type: 'scout', prefab: 'lichen' };
+  const far = land(22, -7, 'MUD');
+  const rim = { ...land(0, 0, 'IMPASSABLE'), overhang: true };
+  const state = view(rim, [{ ...far, native_route: true }]);
+  state.mud_landings = [far];
+  state.exploration_points = [{ ...land(0, 12, 'MUD'), overhang: true },
+    { ...land(-14, 0, 'MUD'), web: true }, land(-8, -8, 'FUNGUSGREEN')];
+  const memory = createSurvivalMemory(state, search, observeNavigation(createNavigation(), state));
+  const click = { verb: 'move_to', args: { x: 14, z: 0, native_route: true } };
+  const pause = 'Movement stalled without 0.25 units of displacement; choose another destination';
+  for (const [status, error] of [['cancelled', pause], ['failed', 'Player is busy; wait for the current animation'],
+    ['failed', 'Emergency light restoration is still in progress'], ['failed', 'Destination is webbed ground']]) {
+    const next = recordSurvivalResult(memory, { ...click, status, error }, state);
+    assert.deepEqual(planSurvival(state, search, next).command.args, { x: 22, z: -7, native_route: true });
+  }
+  const failed = recordSurvivalResult(memory, { ...click, status: 'failed', error: pause }, state);
+  assert.deepEqual(planSurvival(state, search, failed).command.args, { x: -8, z: -8 });
+  const bank = view(land(-8, -8, 'FUNGUSGREEN'), []);
+  bank.mud_landings = [far, land(-8, 18, 'MUD')];
+  assert.deepEqual(planSurvival(bank, search, failed).command.args, { x: -8, z: 18, native_route: true });
+  bank.player.z = -23;
+  bank.mud_landings = [far];
+  assert.deepEqual(planSurvival(bank, search, failed).command.args, { x: 22, z: -7, native_route: true });
+});
 
 test('a distant lichen search competes with newly revealed mud after another outing', () => {
   const search = { type: 'scout', prefab: 'lichen' };

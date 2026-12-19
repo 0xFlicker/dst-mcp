@@ -790,7 +790,12 @@ export function recordSurvivalResult(memory, action, observation) {
     next.failures[failureKey(action)] = (next.failures[failureKey(action)] ?? 0) + 1;
   }
   if (action.status === 'failed' && !retryableFailure) {
-    if (action.verb === 'move_to' && validPoint(action.args)) next.failed_moves.push({ x: action.args.x, z: action.args.z });
+    if (action.verb === 'move_to' && validPoint(action.args)) {
+      const failure = { x: action.args.x, z: action.args.z };
+      if (observation.world?.shard === 'caves' && observation.terrain?.overhang && validPoint(observation.player)
+        && action.error?.includes('Movement stalled without')) failure.rim = { x: observation.player.x, z: observation.player.z };
+      next.failed_moves.push(failure);
+    }
     if (action.verb !== 'attack' && action.args?.target_id) next.failed_targets.push(String(action.args.target_id));
   } else if (action.status === 'succeeded') {
     delete next.failures[failureKey(action)];
@@ -998,8 +1003,15 @@ function planSurvivalStep(observation, goal, memory = {}) {
       ?? guardSiteOnApproach(memory.navigation, origin, destination)
       ?? (goal.type !== 'retreat' ? recentMermHitOnApproach(memory.navigation, origin, destination) : null);
   };
+  const failedLanding = p => list(memory.failed_moves).some(f => {
+    if (distance(f, p) < 5) return true;
+    if (!caveScout || !f.rim || distance(observation.player, f.rim) > 18) return false;
+    // Nearby clicks on the far bank can all lead back to the same stuck lip.
+    const forward = (p.x - f.rim.x) * (f.x - f.rim.x) + (p.z - f.rim.z) * (f.z - f.rim.z);
+    return forward > 0.5 * distance(f, f.rim) * distance(p, f.rim);
+  });
   const canRouteTo = p => validPoint(p) && distance(observation.player, p) <= 64
-    && !list(memory.failed_moves).some(f => distance(f, p) < 5) && !routeThreat({ ...p, native_route: true });
+    && !failedLanding(p) && !routeThreat({ ...p, native_route: true });
   const recipes = observation.recipes ?? {};
   const failedTargets = new Set(list(memory.failed_targets).map(String));
   const observedTargets = list(observation.targets).filter(t => String(t.target_id) !== memory.mole_bait?.id).map(target => orderedSource(target, memory.sources))
@@ -1563,7 +1575,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       }
     }
     const visited = [...list(memory.visited), ...list(navigation?.nodes)];
-    const failed = candidate => list(memory.failed_moves).some(previous => distance(candidate, previous) < 5);
+    const failed = failedLanding;
     const freshFrontiers = list(observation.fog_frontiers).filter(validPoint);
     const banks = list(observation.map_samples).filter(p => p.native_route && p.passable && !p.web);
     if (goal.type === 'explore') {
@@ -2816,6 +2828,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
       }
     }
     const need = [{ prefab: goal.prefab, amount: 1 }];
+    if (observation.terrain?.overhang && list(memory.failed_moves).some(f => f.rim && distance(observation.player, f.rim) < 4)) {
+      const bank = list(observation.exploration_points).filter(p => validPoint(p) && p.passable && !p.web && !p.overhang
+        && !p.native_route && p.terrain_type !== 'IMPASSABLE' && distance(observation.player, p) <= 16
+        && !failedLanding(p) && !routeThreat(p) && !crossesCollider(list(observation.obstacles), observation.player, p))
+        .sort((a,b) => distance(b, observation.player) - distance(a, observation.player))[0];
+      if (bank) return command('move_to', { x: bank.x, z: bank.z },
+        'Step back onto solid ground before trying another crossing.', { deficits: need });
+    }
     const previousLandmark = {monkeybarrel: 'lichen', dropperweb: 'monkeybarrel'}[goal.prefab];
     // Every reachable lichen can have a landing. Once on mud, only cross
     // toward another plant when the client actually observed a terrain gap.
