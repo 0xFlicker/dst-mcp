@@ -140,7 +140,8 @@ function approach({ cells, key, foot }, target) {
   if (!end?.brick) return [];
   const queue = [end], onward = new Map([[end, null]]);
   for (const cell of queue) {
-    if (nearCell(foot, cell)) {
+    if (nearCell(foot, cell) || (foot.overhang &&
+      Math.max(Math.abs(foot.x-cell.x), Math.abs(foot.z-cell.z)) <= 5)) {
       const route = [];
       for (let c = cell; c && route.length < 5; c = onward.get(c)) route.push(c);
       return route;
@@ -207,7 +208,9 @@ export function mazeFrontier({ cells, here, foot, key }, observation) {
     for (const n of cell.links) {
       if (seen.has(n)) continue;
       seen.add(n);
-      queue.push({ cell: n, cost: cost + 1 + (n.hazards.size ? 2 : 0) });
+      // A new den must not turn Wilson back through walked junctions
+      // while there is still an unexplored front on this arm.
+      queue.push({ cell: n, cost: cost + 1 + (n.hazards.size ? 2 : 0) + (n.walked ? 3 : 0) });
     }
     if (cell.walked || inLane(foot, cell)) continue;
     const open = directions.filter(([,dx,dz]) => !cells.has(key(cell.x + dx, cell.z + dz))).length;
@@ -247,15 +250,19 @@ function footing(grid, route) {
       const x = c.x + dx / 2, z = c.z + dz / 2;
       const gap = (x - start.x) * side.x + (z - start.z) * side.z;
       const offset = (x - start.x) * side.z - (z - start.z) * side.x;
-      if (gap >= -0.75 && gap <= 0.46 && Math.abs(offset) <= 4.5
+      if (gap >= -0.75 && gap <= 0.46 && Math.abs(offset) <= 4.65
         && voidAt(start.x + side.x * 1.5, start.z + side.z * 1.5)
         && !supported(grid, start.x + side.x * 1.5, start.z + side.z * 1.5, null, -0.01)) start.sides.push(side);
       for (const t of [-2, 0, 2]) points.push({ x: x + side.x * 0.4 - side.z * t,
         z: z + side.z * 0.4 + side.x * t, sides: [side] });
       for (const prev of edges) {
         if (prev.x * side.x + prev.z * side.z !== 0) continue;
-        points.push({ x: c.x + (side.x + prev.x) * 4.16, z: c.z + (side.z + prev.z) * 4.16,
-          sides: [side, prev] });
+        // Stop on the current face of an outside corner. The diagonal
+        // void beyond the tip can be outside the revealed part of the map.
+        for (const [a,b] of [[side,prev],[prev,side]]) {
+          points.push({ x: c.x + a.x*4.4 + b.x*3.8, z: c.z + a.z*4.4 + b.z*3.8,
+            sides: [side, prev] });
+        }
       }
       edges.push(side);
     }
@@ -278,18 +285,39 @@ function edgeNormal(a, b) {
 function step(grid, route, a, b, length) {
   const { cells, key, tileCenter } = grid;
   const normal = length <= 7.1 && edgeNormal(a, b);
+  // At the outside of a bend the native stop can leave Wilson on the
+  // previous face, just short of the corner. Directional walking presses
+  // out against the new side before sliding along it. Check that contour.
+  const straight = normal && b.sides.some(s => s.x === normal.x && s.z === normal.z);
+  const push = straight ? Math.max(0, (b.x-a.x)*normal.x + (b.z-a.z)*normal.z) : 0;
+  const sx = a.x + (push ? push*normal.x : 0), sz = a.z + (push ? push*normal.z : 0);
   let unknown = false, overhang = false;
   const steps = Math.ceil(length * 5);
   for (let i = 1; i <= steps; i++) {
-    const x = a.x + (b.x - a.x) * i / steps, z = a.z + (b.z - a.z) * i / steps;
+    const x = sx + (b.x - sx) * i / steps, z = sz + (b.z - sz) * i / steps;
     const c = cells.get(key(x, z));
-    if (!c || c.transition) return;
+    if (!c) {
+      // Price the rounded tip only for a future turn. Re-observe from
+      // the near face before sending any leg that would cross the tip.
+      if (straight && a.sides.length === 2 && a.first && supported(grid, x, z, route, 0.08)) continue;
+      return;
+    }
+    if (c.transition) return;
     if (c.brick) {
       const k = tileCenter({ x, z }).join(',');
       if (!route.includes(c) || c.hazards.has(k)) return;
       if (c.tiles.get(k)?.web !== false) unknown = true;
     } else {
       if (!supported(grid, x, z, route, 0.08)) return;
+      // WALKTO may route inward from the overhang even with a clear
+      // line and a dry destination. Only steer along a webbed bank.
+      if (!normal && (b.sides.length || i * length / steps > 1.25)) {
+        const [u, v] = tileCenter({x,z});
+        for (const [,dx,dz] of directions) {
+          const h = u + dx / 2, k = v + dz / 2;
+          if (cells.get(key(h,k))?.hazards.has([h,k].join(','))) return;
+        }
+      }
       overhang = true;
     }
   }

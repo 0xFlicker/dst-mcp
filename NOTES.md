@@ -434,6 +434,24 @@ copies of both day-7 saves in pair 12.
   114 sanity on day 9.35. See OBS 05-25-06 at 00:02:04.816.
   This crossing used observed waypoints on a known map. No arrival.
 
+* Part 2, clean `3f50cadb21ee1f4c28978d11859ba15ade3685be`, same
+  adapter. UTC 12:30:38–12:33:30, OBS 05-30-38. Pair 18 restored at
+  71/145/114. The automatic search followed the connector and picked
+  south. Once two dens came into view it reversed toward the western
+  dead end at 12:31:40. Explicit lanes resumed south. Edge moves
+  oscillated by a convex corner, then a supervised slide cleared it.
+  A checked ground click from a lip to clear brick bent into the web
+  at 12:32:42.244. Two droppers acquired Wilson, four in the ensuing
+  retreat. Saved pair 20 alive, last sample 32/133/90. No arrival.
+  Full 0.19.18 suite passed 603 with two Windows symlink skips.
+
+* Next hypothesis from local decision replay. Price revisited lanes,
+  check a turn using the actual landing on the near face of the tip,
+  and require edge steering when crossing beside webbed brick on the
+  overhang. In 12:31:40.470 the new choice advances south. In
+  12:32:09.610 it turns east. In 12:32:41.904 it keeps steering along
+  the web. Test on a separate copy of retry 5 pair 18.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

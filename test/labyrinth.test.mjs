@@ -70,6 +70,50 @@ test('a gap, unseen tile, or spider web stops the four-unit entrance walk', () =
 });
 
 const search = { type: 'labyrinth' };
+test('a newly visible den does not immediately reverse the search through a walked junction', () => {
+  const o = crossing(brick(12,4));
+  o.map_samples.push(brick(-6,2), brick(-6,6), gap(-6,-2), gap(-6,10));
+  for (const t of o.map_samples) t.web = t.x > 16 && t.x < 24 && t.passable;
+  const grid = revealedMaze(o, { nodes: [brick(4,4)] });
+  assert.deepEqual(mazeFrontier(grid,o), { x:28, z:4 });
+  o.map_samples.push(gap(34,2),gap(34,6));
+  assert.deepEqual(mazeFrontier(revealedMaze(o,{nodes:[brick(4,4)]}),o), { x:-4, z:4 });
+});
+
+function doubleBend(at) {
+  const o = crossing(at);
+  o.map_samples = [];
+  for (let x = -6; x < 40; x += 4) for (let z = -14; z < 24; z += 4) {
+    const lane = x > 0 && x < 32 && z > 0 && z < 8;
+    const spur = z < 0 && z > -8 && (x > 8 && x < 16 || x > 24 && x < 32);
+    const web = lane && (x < 12 || x > 16 && x < 28);
+    o.map_samples.push(lane || spur ? brick(x,z,web) : gap(x,z));
+  }
+  return o;
+}
+
+test('a convex turn stages before the unknown tip and uses the new normal after the actual stop', () => {
+  const o = doubleBend(lip(-0.64,6.36));
+  const end = { ...goal, x:12, z:-4 };
+  o.map_samples = o.map_samples.filter(q => q.x >= 0 || q.z >= 0);
+  const p = labyrinthStep(o,end).command;
+  assert.equal(p.verb,'follow_cave_edge');
+  assert.ok(p.args.x < 0 && p.args.z > 0 && p.args.z < 1 && p.args.void_x < -1);
+  const turn = labyrinthStep(doubleBend(lip(-0.50003,0.21)),end).command;
+  assert.equal(turn.verb,'follow_cave_edge');
+  assert.ok(turn.args.x > 4 && turn.args.z < 0 && turn.args.void_z < -1);
+  const land = labyrinthStep(doubleBend(lip(7.07,-1.35)),end).command;
+  assert.equal(land.verb,'move_to');
+  assert.ok(land.args.avoid_webs && land.args.x > 8 && land.args.z < 0);
+});
+
+test('a clear destination across a webbed lip still requires steering through the inside bend', () => {
+  const o = doubleBend(lip(19.51,-0.5));
+  const step = labyrinthStep(o,{...goal,x:28}).command;
+  assert.equal(step.verb,'follow_cave_edge');
+  assert.ok(step.args.x > 20 && step.args.x < 24 && step.args.void_z < -1);
+});
+
 test('Guardian search leaves a boxed web alone and follows a walked lane to an open branch', () => {
   const o = crossing(brick(12,4));
   for (const p of o.map_samples) p.web = p.x < 8 && p.passable;
