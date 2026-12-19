@@ -819,6 +819,47 @@ separate directories. Each archive verified. No Guardian in either.
   walks. Replay projected earlier release after the old shadow in
   retry 1. Neither particular change has a matched live comparison.
 
+## Rush 03 · retry 3
+
+* Windows Steam 768736, Lag Compensation off, 0.19.26, clean
+  `c2db9dc967671b659cf2df1e830c98b21f4b552f`. 2026-12-19
+  18:05:59–18:18:42 UTC, OBS 11-05-59. Separate copy of original
+  pair 10, both shards verified. Earlier client map retained.
+  Provisions armed, reconnect to day 7.10 with 150/140/131 and 247
+  packed. Directed the Sacred route to the first brick bend by 7.18.
+* Search took three steps then stalled. Supplied two waypoints to
+  the staging tile. From there the new planner aligned, skirted the
+  entrance web and crossed the two bends on its own. First arrival
+  at the dry lane about 37 seconds after the initial bend, previously
+  over 130 seconds. Explored the east and west arms, then directed
+  the northbound route. Passed the former boxed spur. One outside
+  corner oscillated until a 0.3-unit change to the target. The
+  alternate northern branch ended beyond the earlier dead end.
+* Returned south. A bishop hit Wilson for 12, then twice more after
+  eating wings and attracting droppers. Rerouted through the junction
+  to the upper eastbound passage. Restarted the search at a vase.
+  The chair and vase both left a walking flag after successful arrival.
+  Spotted a thin connector to mud off the middle of three northern
+  branches. Directed Wilson back and supplied the final four clicks.
+* First sight at 18:18:19.137, Guardian targeting at 19.13. The
+  Guardian chased Wilson out of the room. Connected at 18:18:29.877,
+  day 8.59066 at 9.91. Stop cancelled a bulb harvest. Receipt after
+  512 ms, stable last three positions despite movement tag. Enemy
+  attack animations, no Wilson attack or damage from the Guardian.
+  Day 8.59 snapshot 122/136/71, 17.19 packed, 4.69 neutral, four blue
+  caps, 14 bulbs, 75% lantern, 54% and full helmets, 11 skins,
+  backpack, both gold tools, 47.02 damage bat and three torches.
+  Low reserves. Both shards saved pair 13 and archived with verified
+  hashes. Six local replay links checked including the OBS frame
+  at 12:30.782 and nonzero decoded audio.
+* 2,678 living samples, 79.971 clear idle in 717.284 seconds, 306
+  successful non-stop receipts, six failures and eight cancellations.
+  Independent review passed for the supervised retry only. Blocked
+  for no engagement by either side, a fresh world, generalization
+  and training. The first committed-attack trace was later than the
+  first visible attack animation. Full suite 631 passed, two platform
+  skips, then one more entrance negative test passed separately.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
