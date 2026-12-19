@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.14"
+local adapter_version = "0.19.15"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -727,6 +727,7 @@ local function world_state()
     if type(server_name) == "string" and server_name ~= "" then result.server_name = server_name end
     result.shard = G.TheWorld.HasTag and G.TheWorld:HasTag("cave") and "caves" or "surface"
     result.full_moon = result.shard == "surface" and (world.isfullmoon == true or world.moonphase == "full")
+    if result.shard == "caves" then result.cave_phase = world.cavephase end
     if result.shard == "caves" and world.nightmarephase ~= "none" then
         result.nightmare_phase = world.nightmarephase
     end

@@ -1,4 +1,4 @@
-import { mushroomPickPhase } from './orders.mjs';
+import { mushroomPhase, mushroomPickPhase } from './orders.mjs';
 import { baseLandmarks } from './base-site.mjs';
 
 // World-bound player memory. Edges come only from consecutive observed player
@@ -302,7 +302,7 @@ export function observeNavigation(memory, observation) {
       action: target.prefab === 'pigguard' || target.burning === true ? 'OBSERVE' : target.action ?? 'ATTACK', required_tool: target.required_tool, anchor: usableLookout?.anchor ?? anchor.id,
       ...(charcoalLookout != null ? { charcoal_lookout: charcoalLookout } : {}),
       ...(target.prefab === 'pigguard' ? { guard_site: point(guard?.guard_site ?? target) } : {}),
-      ...(target.action === 'DIG' && mushroomPickPhase[target.prefab] && mushroomPickPhase[target.prefab] === observation.world?.phase
+      ...(target.action === 'DIG' && mushroomPickPhase[target.prefab] && mushroomPickPhase[target.prefab] === mushroomPhase(observation.world)
         && Number.isInteger(observation.world.day) ? { closed_on_day: observation.world.day } : {}),
       ...(usableLookout ? { approach_reachable: true } : typeof target.approach?.reachable === 'boolean'
         ? { approach_reachable: target.approach.reachable } : {}) });

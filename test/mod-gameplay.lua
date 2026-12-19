@@ -2903,12 +2903,15 @@ do
 
     do
         local old_tag, old_phase = G.TheWorld.HasTag, G.TheWorld.state.nightmarephase
+        local old_cavephase = G.TheWorld.state.cavephase
         local monkey = entity(7352, "monkey", 4, 0)
         monkey.tags.animal, monkey.tags.nightmare = true, true
         G.TheWorld.HasTag = function(_, tag) return tag == "cave" end
         G.TheWorld.state.nightmarephase, nearby = "wild", {monkey}
+        G.TheWorld.state.cavephase = "dusk"
         packet = exchange(nil)
         assert(packet.observation.world.nightmare_phase == "wild")
+        assert(packet.observation.world.cave_phase == "dusk")
         assert(packet.observation.mobs[1].nightmare_corrupted == true)
 
         G.TheWorld.state.nightmarephase, monkey.tags.nightmare = "calm", false
@@ -2916,6 +2919,7 @@ do
         assert(packet.observation.world.nightmare_phase == "calm")
         assert(packet.observation.mobs[1].nightmare_corrupted == false)
         G.TheWorld.HasTag, G.TheWorld.state.nightmarephase, nearby = old_tag, old_phase, {}
+        G.TheWorld.state.cavephase = old_cavephase
     end
 
     -- Viewer maps use a passive HUD child. The fake native renderer deliberately

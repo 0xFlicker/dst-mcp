@@ -5433,6 +5433,31 @@ test('map lookouts use the current mushroom phase and source order, then require
   }
 });
 
+test('cave mushroom memory uses the replicated opening cycle while the lighting phase stays night', () => {
+  const state = observation(), goal = { type: 'gather', product: 'green_cap', count: 2 };
+  Object.assign(state.world, { shard: 'caves', phase: 'night', cave_phase: 'dusk', time_to_night: 0 });
+  state.inventory.equipped.hands = addItem(state, 'lantern', { percent: 1 });
+  addItem(state, 'torch', { percent: 1 });
+  const patch = { ...looseDrop('green_cap', -10, 'old-cap'), prefab: 'green_mushroom',
+    action: 'PICK', products: ['green_cap'] };
+  let nav = observeNavigation(createNavigation(), { ...state, targets: [patch] });
+  for (let x = 4; x <= 20; x += 4) {
+    state.player.x = x;
+    nav = observeNavigation(nav, state);
+  }
+  const plan = () => planSurvival(state, goal, createSurvivalMemory(state, goal, nav));
+  assert.equal(plan().command.verb, 'move_to');
+  assert.equal(plan().return_target?.kind, 'resource');
+  state.world.cave_phase = 'night';
+  assert.equal(plan().return_target, undefined);
+  state.world.cave_phase = 'dusk';
+  state.targets = [{ ...patch, target_id: 'fresh-cap' }];
+  assert.deepEqual(plan().command, { verb: 'harvest', args: { target_id: 'fresh-cap' } });
+  state.targets[0].action = 'DIG';
+  nav = observeNavigation(nav, state);
+  assert.equal(nav.resources.find(t => t.prefab === 'green_mushroom').closed_on_day, state.world.day);
+});
+
 test('day-eight reserve shortfall cannot fail idle maintenance or replace a blocked golden-axe objective', () => {
   const state = observation(), goal = { type: 'craft', recipe: 'goldenaxe', count: 1 };
   state.world.day = 8;

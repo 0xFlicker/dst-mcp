@@ -9,6 +9,12 @@ export const defaultSources = Object.freeze({ pighead: true, pighouse: false, gr
 export const mushroomPickPhase = Object.freeze({ green_mushroom: 'dusk', blue_mushroom: 'night' });
 export const mushroomProducts = Object.freeze({ green_mushroom: 'green_cap', blue_mushroom: 'blue_cap' });
 
+// Underground, the lighting phase stays at night even during a mushroom's
+// daylight or dusk cycle. An unknown opening cannot authorize a return trip.
+export function mushroomPhase(world) {
+  return world?.shard === 'caves' ? world.cave_phase : world?.phase;
+}
+
 // Estimate the extra walk from the current position through the source and on to the waypoint.
 export function shoppingCost(player, site, waypoint, goal = {}) {
   const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -52,7 +58,7 @@ export function rememberedSource(target, sources = defaultSources, world) {
   if (!cap) return orderedSource(target, sources);
   const rule = sources[target.prefab] ?? defaultSources[target.prefab];
   if (rule === 'dig') return { ...target, action: 'DIG', required_tool: 'shovel' };
-  if (rule !== 'pick' || world?.phase !== mushroomPickPhase[target.prefab]
+  if (rule !== 'pick' || mushroomPhase(world) !== mushroomPickPhase[target.prefab]
     || target.closed_on_day != null && target.closed_on_day === world?.day) return null;
   return { ...target, action: 'PICK', required_tool: undefined };
 }

@@ -1354,6 +1354,7 @@ DST_MCP_Combat = function(api)
             if t < (e.escape_route_retry or 0) then return end
             local best, lights = nil, api.lights()
             local group_escape = e.avoidance_prefabs.monkey or e.beak_escape or e.clockwork_escape
+                or e.avoidance_prefabs.crawlingnightmare or e.avoidance_prefabs.nightmarebeak
             local fissures = api.active_fissures and api.active_fissures(px, pz) or {}
             local gx, gz
             if api.travel_goal then gx, gz = api.travel_goal() end
@@ -1389,9 +1390,9 @@ DST_MCP_Combat = function(api)
                     end
                 end
             end
-            if best and best.webbed or not best and (e.avoidance_stalls or e.clockwork_escape or e.spider_escape or e.avoidance_prefabs.killerbee or e.avoidance_prefabs.monkey
+            if best and best.webbed or not best and (e.avoidance_stalls or group_escape or e.spider_escape or e.avoidance_prefabs.killerbee
                 or e.avoidance_prefabs.slurper or e.avoidance_prefabs.worm
-                or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.avoidance_prefabs.hound or e.beak_escape) then
+                or e.avoidance_prefabs.bunnyman or e.avoidance_prefabs.bat or e.avoidance_prefabs.hound) then
                 -- A shore pocket may have its only exit behind the initial
                 -- heading. Find a short revealed leg with room to turn inland.
                 local flank
@@ -1433,7 +1434,7 @@ DST_MCP_Combat = function(api)
             end
             -- Preserve the turn around a cliff. With the original heading
             -- both opposite tangents would remain equally eligible forever.
-            if (e.clockwork_escape or e.beak_escape) and best.heading_x then
+            if group_escape and best.heading_x then
                 e.escape_dx, e.escape_dz = best.heading_x, best.heading_z
             end
             e.dodge_x, e.dodge_z, e.progress_x, e.progress_z, e.progress_at = best.x, best.z, px, pz, t
@@ -1936,7 +1937,9 @@ DST_MCP_Combat = function(api)
                 end
                 local clockwork = profile.bishop or profile.knight or profile.rook
                 if clockwork and not selected and not e.clockwork_order then
-                    if not cave then
+                    -- A passage interrupted at a waypoint can already be
+                    -- avoiding a clockwork without a shadow in the group.
+                    if not cave or e.avoidance then
                         e.clockwork_escape = true
                     elseif player:GetDistanceSqToInst(mob)<=18^2 then
                         close_clockworks[#close_clockworks+1] = mob
@@ -1972,10 +1975,15 @@ DST_MCP_Combat = function(api)
         end
         local crowded = separate_shadows(shadows, pursuing_beaks)
         if crowded then
-            if not e.beak_escape then event("beak_pack_escape",{count=pursuing_beaks,shadows=shadows}) end
+            if not e.beak_escape then
+                event("beak_pack_escape",{count=pursuing_beaks,shadows=shadows})
+                -- Separation only releases the reasons introduced by this
+                -- group. Keep earlier passage decisions and explicit orders.
+                for _,prefab in ipairs({"crawlinghorror","crawlingnightmare","terrorbeak","nightmarebeak"}) do
+                    e.avoidance_prefabs[prefab]=e.avoidance_prefabs[prefab] or "pack"
+                end
+            end
             e.beak_escape, e.avoidance, e.disengaging = true, true, true
-            e.avoidance_prefabs.crawlinghorror, e.avoidance_prefabs.crawlingnightmare = true, true
-            e.avoidance_prefabs.terrorbeak, e.avoidance_prefabs.nightmarebeak = true, true
         end
         if spiders >= 4 and spider_pursuit then
             e.spider_escape, e.avoidance, e.disengaging = true, true, true
@@ -2168,8 +2176,9 @@ DST_MCP_Combat = function(api)
                     and (e.beak_clear_since or t) or nil
                 if e.beak_clear_since and t-e.beak_clear_since>=1.2 then
                     e.beak_escape, e.beak_clear_since = nil, nil
-                    e.avoidance_prefabs.crawlinghorror, e.avoidance_prefabs.crawlingnightmare=nil,nil
-                    e.avoidance_prefabs.terrorbeak, e.avoidance_prefabs.nightmarebeak = nil, nil
+                    for prefab,reason in pairs(e.avoidance_prefabs) do
+                        if reason=="pack" then e.avoidance_prefabs[prefab]=nil end
+                    end
                     if resume_after_separation(e,"The fast shadow pack has separated") then return end
                 end
             end

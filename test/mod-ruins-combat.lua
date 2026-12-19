@@ -909,6 +909,31 @@ do
         "Never reverse a dodge into a committed strike to reach the dropped torch")
 end
 
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.night,f.lantern=true,true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.add("crawlingnightmare",-4)
+    f.tick()
+    local second=f.add("crawlingnightmare",-6)
+    local third=f.add("crawlingnightmare",-9)
+    f.tick()
+    assert(f.actor.encounter.beak_escape)
+    second.x,third.x=-32,-33
+    f.tick()
+    f.tick(1.3)
+    local e=f.actor.encounter
+    assert(not e.beak_escape and e.avoidance and e.avoidance_prefabs.crawlingnightmare and not f.light_checks,
+        "Keep the original passage under carried light after the wild group separates")
+    assert(not e.avoidance_prefabs.terrorbeak and not e.avoidance_prefabs.crawlinghorror)
+    for _,mob in ipairs(f.nearby) do mob.shown=false end
+    f.player.x=40
+    f.tick()
+    f.tick(2.1)
+    assert(f.outcome=="disengaged" and #f.strikes==0,"Walk clear instead of waiting for a departed shadow")
+end
+
 for _,fast_pair in ipairs({false,true}) do
     local f=fixture(true)
     G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
@@ -1259,6 +1284,18 @@ do
         "The cave defender separates an engaged bishop and shadow before attacking")
     assert(step and step.x>0 and step.x*step.x+step.z*step.z<=17,
         "Use the short outward turn when the mixed encounter is beside a pillar")
+end
+
+for _,species in ipairs({"bishop_nightmare","knight_nightmare","rook_nightmare"}) do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.add(species,-7,4)
+    f.blocked=function(x,z) return x>=0 or math.abs(z)>0.01 or x< -4.1 end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.tick()
+    assert(f.actor.encounter.clockwork_escape and #f.strikes==0 and f.moves[1] and f.moves[1].x< -1.9
+        and not f.blocked(f.moves[1].x,f.moves[1].z),
+        "An ignored clockwork at a cliff needs a short sideways exit even without shadows")
 end
 
 for _,species in ipairs({"crawlinghorror","terrorbeak","crawlingnightmare","nightmarebeak"}) do

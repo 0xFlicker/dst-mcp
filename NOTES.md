@@ -220,6 +220,48 @@ Retry 1 starts from a copy of pair 12, day 7, before the second descent.
 The paired saves were verified file by file. Route knowledge from this
 world is allowed in this development retry. Exclude it from fresh times.
 
+## rush-01, retry 1, first leg
+
+Restored pair 12 with 110 HP, 133 hunger, 156 sanity, two intact helmets,
+82% lantern and ham bat. Windows Steam 768736, adapter 0.19.14, runtime
+`2f795e1ddb674efa825d3f532d56a066f8011a75`. Supervised MCP from
+10:47:43–11:02:56 on 2026-12-19, prediction off. 3,259 living samples,
+869.789 s observed, 140.714 s clear idle. 185 non-stop commands succeeded,
+six failed and 13 cancelled. One cave crossing. No trace gaps, manual
+revocations or deaths. Agent stops included a prolonged wait after a lost
+shadow and redirecting two cornered clockwork escapes.
+
+* Skipped the northern carrot trip, cooked seven green caps, bypassed the
+  west lichen dead end and crossed the southern village during calm.
+  On the same world the first brick advanced from day 10.398 to 8.463
+  (10:58:51.874 UTC, around 11:08 into the recording). HP 137, hunger 149,
+  sanity 146, packed 253.125, 18 bulbs and a 51.34 damage ham bat. The
+  advantage includes prior knowledge. No unseen-world speed claim.
+* The pursuers on Mud cost zero HP. A brief torch switch and five repeated
+  separations showed the controller kept cancelling ordinary avoidance.
+  Three shadows disappeared in the phase change. No player kill credit.
+* The other Military arm led to two more broken altars. A knight cornered
+  Wilson, then a rook. He lost 51 HP in all. A Rocky connection continues
+  south from beside the western altar. Saved both shards at pair 15, day
+  8.95, alive with 93 HP, 146 hunger, 141 sanity and two helmets (35%, 100%).
+  The speed kit still lacks replacement meat, living logs and gold tools.
+
+### Checks after retry 1, first leg
+
+Replayed two stuck positions with replicated attacker locations, the
+initial escape bearing, prior observed solid tiles, carried light and
+the mod's clearance calculation. Short turns available on 54/54 knight
+frames and 39/39 rook frames versus zero for both previously. The two
+incidents include repeated frames. This approximation omits props and
+native pathfinding. Verify actual turns in play.
+
+For mushrooms, the cave lighting phase remained night. The replicated
+cave phase governs opening (installed prefabs/mushrooms.lua, lines 77
+and 255–259). Replayed the seven-cap task from 10:51:53 to 10:52:20.9
+with dusk inferred from the observed green PICK actions. The proposed
+sixth pick now returns toward a previously seen cap instead of exploring.
+Fresh live affordances still govern harvesting.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
