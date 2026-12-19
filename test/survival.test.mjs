@@ -85,6 +85,7 @@ test('first science outing keeps harvesting grass for queued rope recipes after 
   assert.deepEqual(planSurvival(state,goal,memory).command,{verb:'harvest',args:{target_id:'grass'}});
 
   // Backpack (4), suit (6), spear (3) and one replacement torch (2).
+  addItem(state, 'flint');
   state.recipes.spear = recipe('spear',{twigs:2,flint:1,rope:1},science);
   memory.pending_crafts.push({recipe:'spear',count:1});
   const grass = state.inventory.items.find(item => item.prefab === 'cutgrass');
@@ -95,11 +96,83 @@ test('first science outing keeps harvesting grass for queued rope recipes after 
   }
   assert.equal(next(11,24).verb,'harvest');
   assert.equal(next(14,25).verb,'harvest');
-  assert.equal(next(14,25,false).args.recipe,'researchlab');
-  assert.equal(next(14,30).args.recipe,'researchlab');
+  assert.notEqual(next(14,25,false)?.args.recipe,'researchlab');
+  assert.equal(next(14,30).verb,'harvest');
   assert.equal(next(15,4).args.recipe,'researchlab');
   addItem(state,'rope',{count:1});
   assert.equal(next(12,4).args.recipe,'researchlab');
+});
+
+function engineOpening() {
+  const state = observation(), goal = { type: 'science_and_backpack' };
+  state.world.shard = 'surface';
+  state.player.skills = ['wilson_torch_7'];
+  state.inventory.counts = {};
+  for (const [prefab, count] of Object.entries({ torch:1, hammer:1, axe:1, pickaxe:1, cutgrass:12, twigs:10,
+    log:4, rocks:10, goldnugget:5, boards:4, cutstone:2, pigskin:2, flint:3 }))
+    addItem(state, prefab, { count, percent:1 });
+  addItem(state, 'carrot', { count:8, hunger_value:12.5, can_eat:true });
+  const science = { known:false, needs_prototyper:true, can_build:false, technology:{ SCIENCE:1 } };
+  Object.assign(state.recipes, {
+    shovel: recipe('shovel', { twigs:2, flint:2 }, science),
+    spear: recipe('spear', { twigs:2, flint:1, rope:1 }, science),
+    boards: recipe('boards', { log:4 }, science),
+    cutstone: recipe('cutstone', { rocks:3 }, science),
+    transistor: recipe('transistor', { goldnugget:2, cutstone:1 }, science),
+    researchlab2: recipe('researchlab2', { boards:4, cutstone:2, transistor:2 }, { ...science, structure:true }),
+    footballhat: recipe('footballhat', { pigskin:1, rope:1 }, { ...science, technology:{ SCIENCE:2 } }),
+  });
+  state.map_samples = [[2,0],[14,0],[-12,0],[0,14],[0,-14]].map(([x,z]) => ({ x,z,terrain_class:'grassland' }));
+  state.targets = ['berries', 'twigs'].map((product, i) => ({ product, target_id:String(i), prefab:i ? 'sapling' : 'berrybush',
+    distance:12+i, action:'PICK', x:12+i, z:0, approach:{ reachable:true } }));
+  const memory = { ...createSurvivalMemory(state,goal), autumn_progression:true, sources:{ pighouse:true },
+    pending_crafts:['shovel','spear','researchlab2','footballhat'].map(recipe => ({ recipe, count:1 })) };
+  return { state, goal, memory, next: () => planSurvival(state,goal,memory) };
+}
+
+test('one stop funds the pack, shovel, spear, engine and helmet while reserving a torch', () => {
+  const { state, next } = engineOpening();
+  const place = { verb:'craft', args:{ recipe:'researchlab', temporary:true, x:2, z:0 } };
+  assert.deepEqual(next().command, place);
+  state.inventory.counts.cutgrass = 11;
+  state.targets.unshift({ target_id:'more', action:'PICK', prefab:'grass', product:'cutgrass', distance:30, x:30, z:0, approach:{ reachable:true } });
+  assert.deepEqual(next().command, { verb:'harvest', args:{ target_id:'more' } });
+  state.inventory.free_slots = 2;
+  assert.equal(next().command.verb, 'precraft');
+  state.recipes.researchlab.buffered = true;
+  state.inventory.counts.log = 0;
+  state.inventory.counts.rocks -= 4;
+  state.inventory.counts.goldnugget--;
+  assert.deepEqual(next().command, { verb:'harvest', args:{ target_id:'more' } });
+  state.inventory.counts.cutgrass++;
+  assert.deepEqual(next().command, place);
+});
+
+test('a missing engine board comes from a house even with spare logs', () => {
+  const { state, next } = engineOpening();
+  state.inventory.counts.boards--;
+  state.inventory.counts.log = 20;
+  const { house } = pigskinLookout();
+  house.approach = { reachable:true };
+  state.targets.unshift(house);
+  const tool = state.inventory.items.find(i => i.prefab === 'hammer');
+  tool.location = 'equipped';
+  tool.equipped = 'hands';
+  state.inventory.equipped.hands = tool;
+  assert.deepEqual(next().command, { verb:'work', args:{ target_id:house.target_id } });
+  state.targets.shift();
+  assert.deepEqual(next().deficits, [{ prefab:'boards', amount:1 }]);
+});
+
+test('a fully funded machine stays packed at a shoreline or stripped site', () => {
+  const { state, next } = engineOpening();
+  state.map_samples.push({ x:8, z:0, terrain_class:'water', passable:false });
+  assert.match(next().reason, /shoreline/);
+  assert.equal(next().command.verb, 'precraft');
+  state.map_samples.pop();
+  state.targets = [];
+  assert.match(next().reason, /remaining supplies/);
+  assert.equal(next().command.verb, 'precraft');
 });
 
 test('surface exploration travels an untried wormhole, walks out from its partner and counts only occupied regions', () => {
@@ -3992,7 +4065,7 @@ test('an idle resident permits the hammer swap and work, while an actual pursuit
   }
 });
 
-test('a previously unseen house occupant cannot surprise unarmored Wilson; retain the exact backpack through loot and recovery', () => {
+test('ordinary houses keep the backpack on; an observed event pig warrants protection and exact pack recovery', () => {
   const { state, house, goal } = pigskinLookout();
   house.x = 34;
   const pack = addItem(state, 'backpack', { location: 'equipped', equipped: 'body' });
@@ -4004,6 +4077,11 @@ test('a previously unseen house occupant cannot surprise unarmored Wilson; retai
   assert.deepEqual(approach.command, { verb: 'move_to', args: { ...house.route_landing, native_route: true } });
   assert.equal(approach.park_backpack, undefined);
   house.approach = { reachable: true, reason: 'clear', x: 34, z: 0 };
+  const normal = () => planSurvival(state, goal, { sources: { pighouse: true } });
+  assert.deepEqual(normal().command, { verb: 'work', args: { target_id: house.target_id } });
+  state.mobs = [{ prefab: 'pigman', target_id: 'resident', x: 34, z: 0, distance: 34 }];
+  assert.deepEqual(normal().command, { verb: 'work', args: { target_id: house.target_id } });
+  state.mobs[0].frankenpig = true;
   const protect = planSurvival(state, goal, { sources: { pighouse: true } });
   assert.deepEqual(protect.command, { verb: 'equip', args: { item_id: suit.item_id } });
   assert.equal(protect.park_backpack.target_id, pack.item_id);
@@ -4039,6 +4117,7 @@ test('a previously unseen house occupant cannot surprise unarmored Wilson; retai
 test('helmet protects without a body swap; overflow hammer and suit are staged before risking the pack', () => {
   const { state, house, goal } = pigskinLookout();
   house.approach = { reachable: true, reason: 'clear' };
+  state.mobs = [{ prefab: 'pigman', frankenpig: true, target_id: 'resident', x: 28, z: 0, distance: 28 }];
   addItem(state, 'backpack', { location: 'equipped', equipped: 'body' });
   const suit = addItem(state, 'armorwood', { location: 'backpack' });
   const helmet = addItem(state, 'footballhat', { location: 'backpack' });
@@ -5808,6 +5887,18 @@ test('lichen scout waits through a boxed-in pursuer and takes a newly observed s
   const widen=planSurvival(state,lichenScout);
   assert.deepEqual(widen.command,{verb:'move_to',args:{x:-4,z:0}});
   assert.equal(widen.safety,'retreat');
+});
+
+test('opportunistic shopping waits for the queued helmet before a large hunt', () => {
+  const state = observation();
+  addItem(state, 'torch');
+  addItem(state, 'axe', { location:'equipped', equipped:'hands' });
+  addItem(state, 'carrot', { count:8, can_eat:true, hunger_value:12.5 });
+  state.targets = [{ target_id:'bird', prefab:'tallbird', attackable:true, distance:4, x:4, z:0 }];
+  const hunt = { type:'hunt', product:'meat', count:4 };
+  const choose = goals => rankShopping(state, goals, createSurvivalMemory(state, hunt), { x:12, z:0 });
+  assert.equal(choose([hunt]).target_id, 'bird');
+  assert.equal(choose([{ type:'craft', recipe:'footballhat', count:1 },hunt]), null);
 });
 
 test('shopping compares extra walking and breaks equal scores by list order', () => {

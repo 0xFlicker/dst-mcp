@@ -5,7 +5,7 @@ const expectedRefinements = new Set(['rope', 'boards', 'cutstone', 'transistor']
 
 // Each root count is the additional output requested. The caller supplies
 // spendable inventory, after protecting supplies for light and other needs.
-export function recipeBatch(recipes, goals, available) {
+export function recipeBatch(recipes, goals, available, gathered) {
   const committed = new Map();
   const surplus = new Map();
   const missing = new Map();
@@ -32,7 +32,7 @@ export function recipeBatch(recipes, goals, available) {
   function consume(prefab, quantity, parents) {
     // A directly named refinement is part of the recipe tree. Alternate
     // sources such as transmute_goldnugget remain choices for the gatherer.
-    const refinement = (recipes[prefab] || expectedRefinements.has(prefab))
+    const refinement = !gathered?.has(prefab) && (recipes[prefab] || expectedRefinements.has(prefab))
       && (recipes[prefab]?.product ?? prefab) === prefab;
     if (!refinement) raw.set(prefab, (raw.get(prefab) ?? 0) + quantity);
     const allocated = committed.get(prefab) ?? 0;

@@ -265,9 +265,12 @@ npm run call -- dst_play_start '{"until_day":8}'
 ```
 
 Play joins the server, selects Wilson only in a fresh character lobby, and starts
-work as soon as controls are ready. It progresses through science/backpack,
-shovel, log suit, spear, alchemy engine, hammer, pigskin, helmet, big meat, and
-hambat. `until_day` finishes only after both the equipment milestones and that
+work as soon as controls are ready. For an opening with an Alchemy Engine,
+play defaults to four logs and pig house salvage. Explicit orders take priority.
+Gather enough for the Science Machine, backpack, hammer, shovel, spear,
+engine and helmet together. Place the machine inland near useful supplies.
+Follow the helmet with pigskin, big meat, ham bat, gold tools and living logs.
+`until_day` finishes only after both the equipment milestones and that
 day's daylight are reached; omit it to continue survival afterward. A saved
 living Wilson resumes normally. Ghosts, actual game/world changes, and manual
 takeover disarm play. A temporary HTTP gap preserves an owned local encounter;

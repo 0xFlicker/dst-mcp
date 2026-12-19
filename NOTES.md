@@ -1148,6 +1148,12 @@ separate directories. Each archive verified. No Guardian in either.
   corrective lane, fourth jumps directly to the single maze command
   at 02:09.688. All video and full traces remain local.
 
+## World 7 opening stopped by the operator
+
+Windows Steam `29161d45808f65e8b2c892129399a4f2699968c9`, installed 0.19.30, clean main. Fresh supervised start. At 22:57:29 UTC the machine placement was about six units from water. The pack left two grass. From 22:58:32 to 22:59:28 the observed path went from (438, −155) via a single rope craft near (327, −93) back to (431, −155). About 276 units walked for seven units of displacement. This interval includes incidental pickups and eating. Only 1.283 s clear idle across 452.818 s of living observations, so idle time alone misses this cost.
+
+Native stop day 2.025, Wilson 150/142/193. Both owned shards saved at 5 and archived. No death or arrival. Restore the pre-selection pair 2 into separate storage for the requested same-map replay. Use the actual house boards and wait for a productive inland site with the engine funded. Reserve a different map for fresh validation. Live verification of the new opening pending.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

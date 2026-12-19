@@ -5,6 +5,24 @@ export const prototypers = { researchlab: 1, researchlab2: 2 };
 const observationRadius = 35;
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 
+// Before the first science stop, share one inventory across the machine,
+// basic prototypes and the entire engine tree. A saved board, cut stone
+// or rope can pay for exactly one part of the visit.
+export function scienceVisit({ recipes, pending, held, available, machine, backpack, gathered }) {
+  const goals = [];
+  if (machine && !recipes.researchlab?.buffered) goals.push({ recipe: 'researchlab' });
+  if (backpack && !held('backpack')) goals.push({ recipe: 'backpack' });
+  for (const [name, total] of pending) {
+    if (!['shovel', 'armorwood', 'spear', 'hammer', 'researchlab2'].includes(name)
+      && !(name === 'footballhat' && gathered?.has('boards') && pending.has('researchlab2'))) continue;
+    const recipe = recipes[name];
+    if (!recipe || recipe.buffered) continue;
+    const count = total - held(recipe.product ?? name);
+    if (count > 0) goals.push({ recipe: name, count });
+  }
+  return { goals, batch: recipeBatch(recipes, goals, available, gathered) };
+}
+
 // Fund the primary prototype first. Related prototypes can share the search
 // for its raw materials. Take on other ingredients only while a safe source
 // is visible. Treat recipes competing for a scarce ingredient together.

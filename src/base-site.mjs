@@ -12,6 +12,32 @@ const firmGround = new Set(['grassland', 'savanna', 'forest', 'desert']);
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const valid = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
 
+// A short walk to grass, wood or food is useful after prototyping. Count
+// remaining sources, not bare stumps or plants already harvested. When
+// checking the actual placement, use only what Wilson can still see.
+export function surveyScienceSites(observation, navigation) {
+  const base = surveyBaseSites(observation, navigation);
+  const coast = [...(navigation?.coverage ?? []), ...(observation.map_samples ?? [])]
+    .filter(t => valid(t) && ['water','shore'].includes(t.terrain_class));
+  const live = (observation.targets ?? []).filter(t => valid(t) && t.approach?.reachable !== false);
+  const remembered = [...live, ...(navigation?.resources ?? [])];
+  const goods = new Set(['cutgrass','twigs','log','rocks','goldnugget','pigskin','carrot','berries','berries_juicy']);
+  return site => {
+    const result = base(site);
+    if (result.reason) return result;
+    const shore = coast.reduce((gap,t) => Math.min(gap,distance(site,t)-16),Infinity);
+    if (shore <= 0) return { reason:'a shoreline too close to the worksite', clearance:shore };
+    const supplies = new Set();
+    for (const t of distance(observation.player,site) <= 6 ? live : remembered) {
+      if (!['PICK','PICKUP','CHOP','MINE','HAMMER'].includes(t.action) || distance(t,site) > 28) continue;
+      for (const p of [t.product,...(t.products ?? [])]) if (goods.has(p)) supplies.add(p);
+    }
+    if (!supplies.size || (supplies.size < 2 && !result.access))
+      return { reason:'too few remaining supplies around the worksite', clearance:result.clearance };
+    return { ...result, access:result.access + supplies.size };
+  };
+}
+
 export function surveyBaseSites(observation, navigation) {
   const landmarks = [...(navigation?.structures ?? []), ...(observation.structures ?? [])].filter(valid);
   // Even a mined moon boulder or faded scorch is evidence about its location.

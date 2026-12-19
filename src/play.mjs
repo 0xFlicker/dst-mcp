@@ -9,14 +9,13 @@ const craft = recipe => ({ type: 'craft', recipe, count: 1 });
 
 export const autumnMilestones = [
   { id: 'science_and_backpack', goal: { type: 'science_and_backpack' } },
-  { id: 'shovel', goal: craft('shovel') },
-  { id: 'log_suit', goal: craft('armorwood') },
-  { id: 'spear', goal: craft('spear') },
   { id: 'hammer', goal: craft('hammer') },
-  { id: 'pigskin', goal: { type: 'gather', product: 'pigskin', count: 2 } },
-  { id: 'big_meat', goal: { type: 'hunt', product: 'meat', count: 2 } },
+  { id: 'shovel', goal: craft('shovel') },
+  { id: 'spear', goal: craft('spear') },
   { id: 'alchemy_engine', goal: craft('researchlab2') },
   { id: 'helmet', goal: craft('footballhat') },
+  { id: 'pigskin', goal: { type: 'gather', product: 'pigskin', count: 2 } },
+  { id: 'big_meat', goal: { type: 'hunt', product: 'meat', count: 2 } },
   { id: 'hambat', goal: craft('hambat') },
   { id: 'gold_pickaxe', goal: craft('goldenpickaxe') },
   { id: 'gold_axe', goal: craft('goldenaxe') },
@@ -79,6 +78,7 @@ function milestoneMet(goal, observation, navigation) {
 
 export function shoppingAllowed(plan, observation) {
   if (!plan || plan.emergency_escape || plan.combat_target || plan.preparing_workspace) return false;
+  if (['craft', 'precraft'].includes(plan.command?.verb)) return false;
   return !plan.safety || plan.safety === 'food' && plan.command?.verb === 'harvest'
     && observation.player.hunger?.current > 35 && carriedFoodHunger(observation) > 0;
 }
@@ -86,9 +86,12 @@ export function shoppingAllowed(plan, observation) {
 export function rankShopping(observation, milestones, memory, waypoint) {
   const p = observation.player;
   if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) return null;
+  const helmetPending = !observation.inventory?.counts?.footballhat && milestones.some(m =>
+    m.status !== 'succeeded' && (m.goal ?? m).recipe === 'footballhat');
   let best = null;
   for (const [index, milestone] of milestones.entries()) {
     const goal = milestone.goal ?? milestone;
+    if (helmetPending && goal.type === 'hunt') continue;
     if (!['gather', 'hunt', 'provision', 'craft'].includes(goal.type) || milestone.status === 'succeeded'
       || milestoneMet(goal, observation, memory.navigation ?? {})) continue;
     const plan = planSurvival(observation, goal, { ...memory, shopping_waypoint: waypoint, pending_gathers: [], pending_crafts: [] });
@@ -173,7 +176,10 @@ export class PlaySessions {
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     b.validateMobTargets(orders.mob_policy);
     const requested = shopping_list?.map((goal, index) => ({ id: `${index + 1}_${goal.recipe ?? goal.product ?? goal.type}`, goal })) ?? autumnMilestones;
-    const job = { id: randomUUID(), orders: collectionOrders(orders), status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
+    const supplies = collectionOrders(requested.some(m => m.goal.recipe === 'researchlab2')
+      ? { ...orders, sources: { pighouse: true, ...orders.sources }, standing_orders: { log: 4, ...orders.standing_orders } }
+      : orders);
+    const job = { id: randomUUID(), orders: supplies, status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
       created_at: b.clock(), startupDeadline: b.clock() + 90000, until_day: until_day ?? null,
       host, port, password, originSession: b.session, boundSession: state.lifecycle === 'frontend' ? null : b.session,
       crossedJoin: false, startupAction: null, child: null, maintenance: false, history: [], sharedMemory: null,
