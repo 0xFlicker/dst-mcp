@@ -32,6 +32,43 @@ test('a four-unit tile preserves its own side of a negative-coordinate seam', ()
   assert.deepEqual(nav.coverage.map(t => t.terrain_type).sort(), ['BRICK', 'IMPASSABLE']);
 });
 
+test('a one-tile entrance connects the cave lip to the regular maze using individually witnessed bricks', () => {
+  const o = crossing(lip(-101.4, -579.6));
+  o.terrain.tile_center = { x: -100, z: -580 };
+  o.map_samples = [];
+  for (const z of [-580,-584,-588,-592]) o.map_samples.push(brick(-104,z), gap(-100,z));
+  for (const x of [-108,-112,-116,-120,-124,-128]) {
+    o.map_samples.push(gap(x,-584), brick(x,-588), brick(x,-592), gap(x,-596));
+  }
+  // Both sides of the parallel passage pin the eight-unit alignment.
+  for (const z of [-580,-584,-588,-592]) o.map_samples.push(brick(-96,z), brick(-92,z), gap(-88,z));
+  const dest = { x: -126, z: -590 };
+  const check = (x, z) => {
+    const step = labyrinthStep(o,dest);
+    assert.deepEqual(step.command, { verb: 'move_to', args: {x, z, avoid_webs:true} });
+    Object.assign(o.player, { x, z });
+    o.terrain = { ...brick(x, z), tile_center: { x, z } };
+  };
+  check(-104,-580);
+  check(-104,-584);
+  assert.equal(labyrinthStep(o,{x:-104,z:-584}).status,'succeeded');
+  assert.equal(labyrinthStep(o,{x:-100,z:-584}).status,'blocked');
+  check(-104,-588);
+  check(-108,-588);
+  assert.ok(revealedMaze(o).here.brick);
+  assert.equal(labyrinthStep(o,dest).status,'running');
+});
+
+test('a gap, unseen tile, or spider web stops the four-unit entrance walk', () => {
+  for (const cross of [[], [gap(2,6)], [brick(2,6,true)]]) {
+    const o = crossing(brick(2,2));
+    o.map_samples = [...cross, brick(2,10)];
+    for (const z of [2,6,10]) o.map_samples.push(gap(-2,z), gap(6,z));
+    assert.equal(revealedMaze(o).here, undefined);
+    assert.equal(labyrinthStep(o,{x:2,z:10}).status,'blocked');
+  }
+});
+
 test('tile centers and observed lane boundaries align independently on a shifted shard', () => {
   const o = crossing(lip(6,-0.5));
   o.map_samples.push(gap(-2,2), gap(-2,6));

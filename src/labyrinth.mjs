@@ -105,7 +105,7 @@ export function revealedMaze(o, map) {
     for (const u of [x-4, x, x+4]) for (const v of [z-4, z, z+4]) {
       if (Math.hypot(p.x-u, p.z-v) > 5) continue;
       const lane = cells.get(key(u,v));
-      if (lane?.brick) lane.hazards.add([u,v].join(','));
+      if (lane) lane.hazards.add([u,v].join(','));
     }
   }
   const here = lane(foot);
@@ -152,6 +152,44 @@ function approach({ cells, key, foot }, target) {
     }
   }
   return [];
+}
+
+// The entrance can be only one tile wide. A mixed cell cannot be treated
+// as a lane, but its individually observed bricks can lead to the first
+// regular lane. Never fill the other half or step over an unseen tile.
+function connectorStep({ cells, key, foot, tileCenter }, goal, failures) {
+  const end = cells.get(key(goal.x, goal.z));
+  const tile = (x, z) => {
+    const c = cells.get(key(x, z)), id = [x, z].join(',');
+    const sample = c?.tiles.get(id);
+    if (sample?.kind === 'brick' && !c.hazards.has(id)) return sample;
+  };
+  const start = tile(...tileCenter(foot));
+  const finish = tile(...tileCenter(goal));
+  if (!end?.brick && !finish) return;
+  if (start && start === finish) return { status: 'succeeded', reason: 'Reached the requested connector brick on clear footing.' };
+  const queue = [], seen = new Set();
+  function visit(x, z, first) {
+    const t = tile(x, z);
+    if (!t || seen.has(t)) return;
+    const landing = first ?? { x, z };
+    if (!first && failures.some(m => distance(m, landing) < 0.5)) return;
+    seen.add(t);
+    queue.push({ x, z, t, first: landing });
+  }
+  const [x, z] = tileCenter(foot);
+  if (start) seen.add(start);
+  for (const [,dx,dz] of directions) {
+    const u = x + dx / 2, v = z + dz / 2;
+    if (start || (foot.overhang && Math.max(Math.abs(u-foot.x), Math.abs(v-foot.z)) <= 2.9)) visit(u, v);
+  }
+  for (const { x, z, first, t } of queue) {
+    if (t === finish || (end.brick && cells.get(key(x, z)) === end)) {
+      return { status: 'running', command: { verb: 'move_to', args: { ...first, avoid_webs: true } },
+        reason: 'Follow the observed four-unit connector to the next brick.' };
+    }
+    for (const [,dx,dz] of directions) visit(x + dx / 2, z + dz / 2, first);
+  }
 }
 
 // Paths through the center of a webbed tile are unavailable. Sample the
@@ -244,12 +282,12 @@ export function labyrinthStep(observation, goal, memory = {}) {
     || !/^(BRICK(_GLOW)?|IMPASSABLE)$/.test(observation.terrain.terrain_type))
     return blocked('Check the current light and web-free footing before advancing.');
   const grid = revealedMaze(observation, memory.navigation);
-  const route = approach(grid, goal);
-  if (!route.length) return blocked('No connected revealed brick lanes lead to the requested cell.');
-  const end = route.at(-1);
-  if (inLane(p, end)) return { status: 'succeeded', reason: 'Reached the requested Labyrinth lane on clear footing.' };
+  const route = approach(grid, goal), end = route.at(-1);
+  if (end && inLane(p, end)) return { status: 'succeeded', reason: 'Reached the requested Labyrinth lane on clear footing.' };
   if (list(memory.lane_landings).filter(q => distance(p, q) <= 0.85).length >= 3)
     return blocked('Returned to the same footing three times. Inspect the lane before retrying.');
+  if (!end) return connectorStep(grid, goal, list(memory.failed_moves))
+    ?? blocked('No connected revealed brick lanes lead to the requested cell.');
   // A web can force a turn around a side opening, then back onto the
   // desired branch. Include its adjoining banks without changing the goal.
   for (let i = 0; i < 2; i++) {

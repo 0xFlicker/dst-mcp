@@ -262,6 +262,46 @@ with dusk inferred from the observed green PICK actions. The proposed
 sixth pick now returns toward a previously seen cap instead of exploring.
 Fresh live affordances still govern harvesting.
 
+## rush-01, retry 1, second leg
+
+Windows Steam 768736 with Lag Compensation off, adapter 0.19.15 at
+`8447db7a6d87ac292a6bdf978917062e9889ca38`. Supervised MCP, 2026-12-19
+11:10:24–11:25:51 UTC. OBS `DST-2026-12-19-04-10-24.mp4`.
+Pair 15 resumed in the Barracks. 3,343 living observations over 891.639 s,
+149.407 s clear idle, no ghost, revoked controls, attacks or trace gaps.
+104 non-stop commands succeeded, 14 failed and five were cancelled.
+
+* The escape passed the earlier corner under active pursuit, continued
+  through the Barracks for several minutes, and emerged at a rocky bridge.
+  The southwestern arm had a complete Ancient Pseudoscience Station.
+  Returning through clockworks, Wilson passed his next waypoint in an
+  escape and began to backtrack. The operator route was redirected by MCP.
+* A narrow northern shelf led back to the village. The southern bulb
+  inlet had fake ground. A separate Mud branch led through a second
+  spiral room and a long two-tile Underrock and Rocky connector. Two
+  damaged rooks and a bishop cost 12 HP. A narrow brick path led out of
+  the lower armoury across Mud, lichen and light flowers.
+* First dropper web at 11:23:48.139, around 13:24 in the recording,
+  day 10.65. Two guarded tasks stopped on a mixed entrance cell. A direct
+  click later touched creep at 11:24:37.276 and drew two droppers.
+  Wilson escaped with no damage. Several westbound clicks stopped at
+  the next web. At paired save 18 he had 84 HP, 121 hunger, 47 sanity,
+  helmets at 15% and 100%, 12 bulbs and a working lantern. The five
+  lichen had spoiled, with just a seed counted as packed hunger.
+* Independent behavior review accepted retry Labyrinth evidence only.
+  No Guardian seen. No fresh time or training claim. Keep the initial
+  losses and the missing gold tools, living logs and spare bat meat visible.
+
+### Entrance replay
+
+At 11:23:42 and 11:23:53 the eight-unit lane model incorrectly rejected
+a four-unit brick connector beside an observed void. With the preceding
+observed terrain, the new connector walk proposes guarded clicks back
+onto the narrow bridge and then into the regular maze. A test covers
+the shifted grid, passable overhang, web, void and missing middle tile.
+Verify those steps on the client. The second web reaches the very edge
+of the bricks and calls for a directional crossing.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
