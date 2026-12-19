@@ -46,6 +46,10 @@
   #scrub { cursor:ew-resize; width:100%; height:100%; padding:0; position:absolute; inset:0; margin:0; opacity:0 }
   #plot:focus-within { outline:2px solid var(--gold) }
   #keys { margin-top:9px; gap:15px }
+  #approach { border-top:1px solid var(--line); margin-top:12px; padding-top:10px }
+  #approach .bar { margin:8px 0 0 }
+  #approach button { display:grid; text-align:left; gap:3px; padding:6px 9px; font-size:13px }
+  #approach time { color:var(--gold); font:12px monospace }
   .hp { color:#f58980 } .hunger { color:#f6ca70 } .sanity { color:#89caba }
   aside { display:flex; flex-direction:column }
   aside > div { padding:16px }
@@ -129,6 +133,10 @@
         <span class="hp">● Health / 150</span><span class="hunger">● Hunger / 150</span><span class="sanity">● Sanity / 200</span>
         <span id="info">No samples loaded</span>
       </div>
+      <div id="approach" hidden>
+        <h2>First connected approach</h2>
+        <div class="bar" id="sequence"></div>
+      </div>
     </div>
   </section>
   <aside aria-label="Observed state">
@@ -149,7 +157,7 @@
       <div class="row">
         <h2>Run events</h2>
         <select id="filter" aria-label="Filter events">
-          <option value="all">All</option><option value="risk">Risks</option><option value="actions">Actions</option>
+          <option value="all">All</option><option value="risk">Risks</option><option value="route">Route</option><option value="actions">Actions</option>
         </select>
       </div>
       <select id="highlights" aria-label="Jump to a milestone" disabled><option>Jump to a milestone</option></select>
@@ -235,6 +243,19 @@ function eventsFor(rows, gap) {
   for (const [i, row] of rows.entries()) {
     const prev = rows[i-1];
     const add = (kind, label) => result.push({t:row.t, kind, label});
+    if (Array.isArray(row.orders)) for (const order of row.orders) {
+      if (!Number.isSafeInteger(order?.t) || order.t > row.t) continue;
+      let label;
+      if (order.type === 'travel' && Number.isSafeInteger(order.count))
+        label = 'Travel · ' + order.count + (order.count === 1 ? ' waypoint' : ' waypoints');
+      if (order.type === 'lane' && finite(order.x) && finite(order.z))
+        label = 'Directed lane · ' + order.x + ', ' + order.z;
+      if (order.type === 'maze') label = 'Maze search';
+      if (order.type === 'stop') label = 'Stop requested';
+      if (order.type === 'receipt' && ['succeeded','failed','cancelled'].includes(order.status))
+        label = 'Stop ' + order.status;
+      if (label) result.push({t:order.t,kind:'route',type:order.type,label});
+    }
     if (!prev || row.shard !== prev.shard || row.day !== prev.day || row.t - prev.t > gap) {
       add('location', [row.shard, row.day && 'Day ' + row.day].filter(Boolean).join(' · ') || 'Observation');
     } else {
@@ -252,7 +273,45 @@ function eventsFor(rows, gap) {
     if (row.mode === 'defense' && prev?.mode !== row.mode) add('risk', 'Defense');
     if (row.verb && row.verb !== prev?.verb) add('actions', row.verb);
   }
-  return result;
+  return result.sort((a,b)=>a.t-b.t);
+}
+// Show the actual sequence, including pursuit after a stop receipt.
+// Keep later attempts separated by gaps or a lost sighting out of this one.
+function renderApproach() {
+  const start = rows.findIndex(r => r.t >= origin && r.t <= origin + duration && r.guardian?.connected);
+  $('approach').hidden = start < 0;
+  const sequence = $('sequence');
+  sequence.replaceChildren();
+  if (start < 0) return;
+  const first = rows[start];
+  let begin = start;
+  while (begin > 0 && rows[begin-1].guardian && rows[begin-1].t >= origin &&
+    rows[begin].t - rows[begin-1].t <= gap) begin--;
+  let leg = begin;
+  while (leg > 0 && rows[leg-1].shard === first.shard && rows[leg].t - rows[leg-1].t <= gap) leg--;
+  let last = first, windup;
+  for (let i = begin; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.t > origin + duration || r.t - last.t > gap || !r.guardian) break;
+    if (r.windup) windup ??= r;
+    last = r;
+  }
+  function mark(t, label) {
+    const b = document.createElement('button'), time = document.createElement('time');
+    time.textContent = stamp(t - origin);
+    b.append(time,document.createTextNode(label));
+    b.onclick = () => seek(t - origin);
+    sequence.append(b);
+  }
+  const route = events.filter(e => e.kind === 'route' && e.t >= rows[leg].t && e.t <= last.t);
+  for (const e of route.filter(e => e.t <= first.t && ['maze','lane'].includes(e.type)).slice(-2))
+    mark(e.t,e.label);
+  if (begin < start) mark(rows[begin].t,'In view');
+  const end = route.filter(e => e.t >= first.t && ['stop','receipt'].includes(e.type));
+  end.push({t:first.t,label:(begin < start ? 'Connected' : 'Sighted') + (first.guardian.targeting ? ' · targeting' : '')});
+  if (windup) end.push({t:windup.t,label:'Attack cue'});
+  for (const e of end.sort((a,b)=>a.t-b.t)) mark(e.t,e.label);
+  if (last !== first) mark(last.t,'Last sight' + (last.guardian.targeting ? ' · targeting' : ''));
 }
 let trace = [], clock = null, rows = [], events = [], visible = [];
 let manual = null, origin = 0, duration = 0, position = 0, gap = 2000, lastEvent = null, url, frameId;
@@ -347,6 +406,7 @@ function refresh() {
   $('scrub').max = duration;
   $('scrub').disabled = !duration;
   events = eventsFor(rows, gap).filter(e => e.t >= origin && e.t <= origin + duration);
+  renderApproach();
   const jumps = $('highlights');
   jumps.replaceChildren(new Option('Jump to a milestone',''));
   for (const e of events) if (e.kind === 'milestone')

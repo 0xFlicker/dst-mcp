@@ -143,6 +143,26 @@ test('replay distinguishes a sighting, connection, pursuit and hostile windup wi
   assert.doesNotMatch(JSON.stringify([frames,report]), /sensitive/);
 });
 
+test('replay keeps route orders and matching stop receipts at dispatch times without copying task payloads', t => {
+  const start = (ms,goal) => event(ms,'task_started',{task:{goal:{...goal,extra:'sensitive'}}});
+  const {trace,replay} = fixture(t,[
+    frame(0), start(10,{type:'travel',waypoints:[{x:9,z:1}]}), frame(40),
+    start(60,{type:'labyrinth',x:-2,z:0}), frame(100),
+    start(120,{type:'labyrinth'}), command(135,'check','stop'),
+    receipt(140,'internal','stop','succeeded'), receipt(160,'check','stop','failed'), frame(200),
+    start(220,{type:'labyrinth',x:'sensitive',z:1}), frame(240),
+    start(260,{type:'labyrinth'}), frame(300,{session:'different'}),
+  ]);
+  analyzeTrace({trace,replay});
+  const frames = JSON.parse(readFileSync(replay));
+  const time = ms => Date.parse(at(ms));
+  assert.deepEqual(frames.flatMap(r=>r.orders??[]),[
+    {t:time(10),type:'travel',count:1}, {t:time(60),type:'lane',x:-2,z:0},
+    {t:time(120),type:'maze'}, {t:time(135),type:'stop'}, {t:time(160),type:'receipt',status:'failed'},
+  ]);
+  assert.doesNotMatch(JSON.stringify(frames),/sensitive|check|internal|waypoints/);
+});
+
 test('the first active Guardian windup precedes the completed encounter history', t => {
   const mob = { prefab:'minotaur', target_id:'boss-id', dead:false, guardian_approach:true, attacking:false };
   const cue = { event:'attack_commit', target_id:mob.target_id };

@@ -1117,6 +1117,37 @@ separate directories. Each archive verified. No Guardian in either.
   other change on rush-03 retry 3, down from 11 before excluding shortcuts.
   No reduction in available steps. 37 maze tests passed.
 
+## rush-06, fourth checkpoint retry, 2026-12-19 22:43:02–22:47:07
+
+* Clean `ce0078262913547f54e11c8c70355a2be494d1c0`, Steam 768736,
+  adapter 0.19.30, prediction off, map and camera enabled. Restored
+  pair 7 with verified matching survivor and shards. Blank navigation.
+  Two travel tasks with 16 and seven waypoints from prior experience.
+  Immediate movement after joining avoided a slurper and helmet loss.
+* At the webbed brick entrance, one destination-free maze search
+  ran 105.286 s from 22:45:11.939 until connected living sight. All
+  22 edge walks landed off web. 40 other moves, one refuel and one
+  carrot succeeded. Arrival cancelled the final move. No directions
+  inside the maze, no damage. First sight 22:46:57.225 day 6.50954,
+  206.67 s after first living observation. 781 samples over 208.086 s,
+  0.223 clear idle seconds. 92 successful non-stop receipts, zero
+  failed, four cancelled.
+* Wilson 135/144/107. 167.19 packed hunger, 67.19 neutral. Ten blue
+  caps, six beard meats, five pigskins, 17 twigs, 20 grass. Zero
+  living logs. Full spare helmet, equipped helmet 69%, lantern 68%
+  and 19 bulbs, ham bat 79% fresh, two full gold tools and spear 79%.
+  Zero Wilson attacks. Guardian targeting with windup visible on
+  first sight, separation 13.31 to 10.84. No observed contact.
+  Stop requested +15 ms and receipt +549 ms. Both shards saved pair 9,
+  49 files checked. Independent review passed one search and supervised
+  checkpoint arrival. No claim of a safe resume, complete shopping list,
+  fresh completion or training readiness.
+* Verified game audio and the 03:54.974 arrival in Chrome. Added
+  route orders, matched stop receipts and clickable arrival events
+  to playback. Verified 14 linked recordings. Third retry shows the
+  corrective lane, fourth jumps directly to the single maze command
+  at 02:09.688. All video and full traces remain local.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

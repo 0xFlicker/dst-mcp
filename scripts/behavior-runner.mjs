@@ -106,6 +106,16 @@ function sample(o, t, command) {
     hp: p.health.current, hunger: p.hunger.current, sanity: p.sanity.current, verb, mode: activity(o, verb) };
 }
 
+// Preserve the difference between a search and a directed route without
+// serializing task payloads, account identifiers or command arguments.
+function routeOrder(t, goal) {
+  if (goal?.type === 'travel' && Array.isArray(goal.waypoints))
+    return { t, type: 'travel', count: goal.waypoints.length };
+  if (goal?.type !== 'labyrinth') return;
+  if (goal.x === undefined && goal.z === undefined) return { t, type: 'maze' };
+  if (Number.isFinite(goal.x) && Number.isFinite(goal.z)) return { t, type: 'lane', x: goal.x, z: goal.z };
+}
+
 function summarize(rows, tier, replay, onIdle) {
   const execution = { tier, observations: 0, living_samples: 0, invalid_samples: 0, sessions: 0,
     commands: 0, receipts: 0, succeeded: 0, failed: 0, cancelled: 0, by_verb: {},
@@ -113,6 +123,7 @@ function summarize(rows, tier, replay, onIdle) {
     observed_s: 0, clear_idle_s: 0, idle_outside_tasks_s: 0, idle_over_5s: 0, excess_over_5s: 0, longest_idle: [] };
   const maps = new Map(), flow = new Map(), milestones = [], scorecard = [];
   let previous, dayRow, idle, segment, command, task, play, session;
+  const orders = [];
   const census = a => execution.by_verb[verbOf(a)] ??= { commands: 0, succeeded: 0, failed: 0, cancelled: 0 };
   function endIdle() {
     if (!idle) return;
@@ -165,23 +176,31 @@ function summarize(rows, tier, replay, onIdle) {
   for (const { event: r, t } of rows) {
     if (r.event === 'command') {
       command = r;
+      if (r.verb === 'stop') orders.push({ t, type: 'stop' });
       census(r).commands++;
       execution.commands++;
     } else if (r.event === 'action_result') {
       const a = r.action;
       if (!['succeeded', 'failed', 'cancelled'].includes(a.status)) throw new Error('Unknown terminal receipt status.');
-      if (a.id === command?.id) command = null;
+      if (a.id && a.id === command?.id) {
+        if (a.verb === 'stop' && command.verb === 'stop') orders.push({ t, type: 'receipt', status: a.status });
+        command = null;
+      }
       census(a)[a.status]++;
       execution[a.status]++;
       execution.receipts++;
-    } else if (r.event === 'task_started') task = true;
-    else if (r.event === 'task_result') task = false;
+    } else if (r.event === 'task_started') {
+      task = true;
+      const order = routeOrder(t, r.task?.goal);
+      if (order) orders.push(order);
+    } else if (r.event === 'task_result') task = false;
     else if (r.event === 'play_started') play = true;
     else if (r.event === 'play_result') play = false;
     if (r.event !== 'observation') continue;
     execution.observations++;
     const o = r.observation, w = o.world, p = o.player;
     if (session?.id !== r.session || !session) {
+      if (session) orders.length = 0;
       session = { id: r.session };
       if (previous && !['join', 'cave_travel'].includes(command?.verb)) command = null;
       segment = null;
@@ -209,6 +228,7 @@ function summarize(rows, tier, replay, onIdle) {
     }
     if (p.movement_prediction) execution.prediction_on_samples++;
     const frame = sample(o, t, command ?? o.active_command);
+    if (orders.length) frame.orders = orders.splice(0);
     execution.living_samples++;
     const key = w.shard + '/' + w.id;
     if (!maps.has(key)) maps.set(key, maps.size + 1);

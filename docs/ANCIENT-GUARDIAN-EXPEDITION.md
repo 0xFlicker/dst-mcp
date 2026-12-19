@@ -2,7 +2,7 @@
 
 **Mission complete when** the client sees the living Ancient Guardian, Wilson stops before the fight with his kit ready, and the owned Master and Caves servers both confirm a saved snapshot. A medallion marker is a bearing. Continue to a safe sighting distance to finish the mission.
 
-**Fastest supervised checkpoint arrival, day 6.79.** On the second rush-06 retry Wilson reached the connected brick approach with 130 health, 136 hunger, 96 sanity and two full helmets. Both shards saved pair 9. Wilson never attacked. The Guardian had begun a windup, so treat the save as dangerous. The day 7.43 rush-03 retry had no observed windup. See the [trial records](../NOTES.md) for the route, kit and interventions.
+**Fastest supervised checkpoint arrival, day 6.51.** On the fourth rush-06 retry Wilson reached the connected brick approach with 135 health, 144 hunger and 107 sanity. After two travel orders, one maze search reached the Guardian in 105 seconds. Both shards saved pair 9. Wilson never attacked. The Guardian had begun a windup, so treat the save as dangerous. The day 7.43 rush-03 retry had no observed windup. See the [trial records](../NOTES.md) for the route, kit and interventions.
 
 **Original World 11 arrival, day 19.** Wilson reached the living Guardian after rollback from pair 56. Both shards saved pair 58 at 43 health and zero hunger. See the original recording `DST-2026-11-26-11-48-46.mp4` in the local video archive.
 

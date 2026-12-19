@@ -426,7 +426,12 @@ Guardian events on each leg. On a resumed recording, the first observed
 item may have been acquired earlier. **Risks** includes damage, low
 resources, defense, Guardian targeting and the first recorded hostile
 attack cue. The first cue includes a windup in an active encounter even
-if the attack tag is absent. It does not establish a hit. **Lift shadows**
+if the attack tag is absent. It does not establish a hit.
+Use **Route** to find travel orders, maze searches, directed lanes and
+stop requests with matching receipts. The strip below the health graph
+links the first connected approach to those orders and the final sight
+of the Guardian. The Guardian can still be pursuing Wilson after a
+successful stop receipt. **Lift shadows**
 or the L key makes the cave footage brighter in the viewer. The recording
 is unchanged. Step through observations with the arrow keys.
 Shift and an arrow skip five seconds. Speed
