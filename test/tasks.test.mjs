@@ -1060,6 +1060,50 @@ test('a merm winding up directly ahead triggers a flank during a native walk and
   assert.equal(b.tasks.active.memory.travel.cursor, 0);
 });
 
+test('cave scouts preserve the route through passing pickups, torch reserves and requested plants', () => {
+  for (const change of ['reacquired', 'gone', 'unreachable', 'reserve', 'requested']) {
+    const { b, exchange } = harness();
+    const state = observed({ world: { id: 'under', shard: 'caves', day: 5, phase: 'night' }, targets: [],
+      exploration_points: [{ x: 12, z: 0, passable: true, terrain_type: 'MUD' }] });
+    state.player.in_light = true;
+    state.inventory.equipped.hands = state.inventory.items[0];
+    state.inventory.counts.cutgrass = change === 'reserve' ? 1 : 12;
+    exchange(state);
+    b.tasks.start({ type: 'scout', prefab: 'lichen' });
+    const walk = exchange(state).command;
+    assert.equal(walk.verb, 'move_to');
+    assert.ok(!walk.args.native_route);
+    if (change === 'requested') b.tasks.active.memory.pending_gathers = [{ type: 'gather', product: 'cutgrass', count: 14 }];
+    const plant = { target_id: 'tuft', prefab: 'grass', action: 'PICK', product: 'cutgrass',
+      distance: 1.5, x: 1.5, z: 0, approach: { reachable: true } };
+    state.targets = [plant];
+    exchange(state);
+    const rooted = change === 'reserve' || change === 'requested';
+    const drop = rooted ? plant : { ...plant, target_id: 'loose', prefab: 'cutgrass', action: 'PICKUP' };
+    if (!rooted) {
+      assert.equal(b.action(walk.id).status, 'running');
+      state.targets.push(drop);
+      exchange(state);
+    }
+    assert.equal(b.action(walk.id).status, 'cancelled');
+    const stop = exchange(state).command;
+    assert.equal(stop.verb, 'stop');
+    state.player.x = 3;
+    state.targets = change === 'gone' ? [plant] : [{ ...drop, target_id: 'fresh', approach: { reachable: change !== 'unreachable' } }];
+    let next = exchange(state, [{ id: stop.id, status: 'succeeded' }]).command;
+    if (rooted || change === 'reacquired') {
+      assert.equal(next.verb, 'harvest');
+      assert.equal(next.args.target_id, 'fresh');
+      state.targets = [];
+      state.inventory.counts.cutgrass++;
+      next = exchange(state, [{ id: next.id, status: 'succeeded', result: { product: 'cutgrass', gained: 1 } }]).command;
+    }
+    assert.equal(next.verb, 'move_to');
+    assert.deepEqual(next.args, walk.args);
+  }
+});
+
+
 test('the cave scout halts its walk on first sight and keeps native defense until explicit stop', () => {
   for (const prefab of ['monkeybarrel', 'dropperweb']) {
     const { b, exchange } = harness();

@@ -342,10 +342,10 @@ function threatOnApproach(observation, destination, ignoredTarget, origin = obse
   }) ?? null;
 }
 
-function nearbySupply(observation, navigation, failedTargets, destination, orders = {}, pickup) {
+function nearbySupply(observation, navigation, failedTargets, destination, orders = {}, { pickup, caveScout } = {}) {
   const player = observation.player;
   if (!validPoint(player) || hungry(observation, 35) || destination?.avoid_webs) return null;
-  const passing = destination?.native_route === true;
+  const passing = destination?.native_route === true || caveScout && validPoint(destination);
   if (passing && (distance(player, destination) <= passingPickupRadius
     || !pickup && validPoint(orders.last_route_pickup) && distance(player, orders.last_route_pickup) < 2 * passingPickupRadius)) return null;
   const gathers = list(orders.pending_gathers).filter(goal => count(observation, goal.product) < goal.count);
@@ -386,10 +386,12 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
           || wanted.has(drop)));
     }
     const held = count(observation, product);
-    // Leave space in the stack for loose drops. An explicit gather or
-    // recipe deficit still uses plants when more supplies are required.
-    if (target.action === 'PICK' && !wanted.has(product) && orders.standing_orders?.[product] === 'unlimited'
-      && (product === 'twigs' && held >= 32 || product === 'cutgrass' && held >= 36)) continue;
+    // Preserve room for loose drops. On cave surveys, pass dense patches
+    // once we have a replacement torch unless a gather needs more.
+    if (target.action === 'PICK' && !wanted.has(product) && (product === 'twigs' || product === 'cutgrass')) {
+      if (caveScout && held >= 2) continue;
+      if (orders.standing_orders?.[product] === 'unlimited' && held >= (product === 'twigs' ? 32 : 36)) continue;
+    }
     const food = lowFood && orders.standing_orders?.[product] == null && forageFood(observation, product);
     const quantity = cap || pigHead ? 2 : target.count ?? 1;
     if (!product || !canCarry(observation, product, quantity, true)
@@ -593,9 +595,9 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
     }
   }
   if (opportunisticLoot && !passers.length && !retreat && !combatTarget && !emergencyEscape && !immediateThreat(observation)) {
-    const loot = nearbySupply(observation, navigation, new Set(failedTargets), destination, orders);
+    const loot = nearbySupply(observation, navigation, new Set(failedTargets), destination, orders, { caveScout });
     if (loot) return { reason: `Stop walking to collect nearby ${loot.product}.`, kind: 'loot',
-      ...(destination?.native_route ? { pickup: { prefab: loot.prefab, product: loot.product, action: loot.action, x: loot.x, z: loot.z } } : {}) };
+      ...(destination?.native_route || caveScout ? { pickup: { prefab: loot.prefab, product: loot.product, action: loot.action, x: loot.x, z: loot.z } } : {}) };
   }
   return null;
 }
@@ -845,7 +847,8 @@ function resumeInterruptedWalk(observation, goal, memory, step) {
     || survivalInterrupt(observation, { destination, walking: true, navigation: memory.navigation,
       caveScout: isCaveScout(goal), hunt: goal.type === 'hunt' })) return step;
   if (leg.pickup && !nearbyPassageMobs(observation, true).length && !immediateThreat(observation)) {
-    const target = nearbySupply(observation, memory.navigation, new Set(memory.failed_targets), destination, memory, leg.pickup);
+    const target = nearbySupply(observation, memory.navigation, new Set(memory.failed_targets), destination, memory,
+      { pickup: leg.pickup, caveScout: isCaveScout(goal) });
     if (target) return issue('harvest', { target_id: String(target.target_id) }, `Collect passing ${target.product} before continuing.`,
       { route_pickup: true, ...(needsLight(observation) && !heldLight(observation) ? { workspace: { x: target.x, z: target.z } } : {}) });
   }
