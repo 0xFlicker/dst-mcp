@@ -70,6 +70,65 @@ test('a gap, unseen tile, or spider web stops the four-unit entrance walk', () =
 });
 
 const search = { type: 'labyrinth' };
+
+// Four-unit survey tiles from the final bend. W is a walked brick,
+// * a web, b a brick without current creep data and ? unseen terrain.
+function exitSurvey(rows, at, rotate = false) {
+  const transform = (x, z) => rotate ? { x: -z + 12, z: x - 20 } : { x, z };
+  const p = transform(...at);
+  const o = crossing(brick(p.x,p.z)), nodes = [];
+  o.map_samples = [];
+  o.terrain.tile_center = p;
+  rows.split('/').forEach((row, j) => [...row].forEach((ch, i) => {
+    if (ch === '?') return;
+    const { x, z } = transform(-76 + 4*i, -628 - 4*j);
+    const t = ch === '.' ? gap(x,z) : brick(x,z,ch === '*');
+    if (ch === 'W') nodes.push(t);
+    if (ch === 'm') t.terrain_type = 'MUD';
+    if (ch === 'b') delete t.web;
+    o.map_samples.push(t);
+  }));
+  return { o, m: { navigation: { nodes } }, transform };
+}
+
+const exitBend = '.*b..Bbbb/.bW..*Bbb/*WBB***../BBWBB*B../.BBWB..??/..BBB.???/b..BB.???/B...Bb.??/b.?..B???/b.??.b???/b.??.b???/b.?..b???/..?.?b???';
+const exitNeck = '.*b..bbbb/.bW..*bbb/*WBb***../bBWBB*b../.bBWB..??/..BWB.???/B..BW.???/b...BB.??/B.?..BBbB/b.??.B?m?/b.??.bm??/b.??.bm??/..?.mb???';
+const exitRim = '.*b..bbbb/.bW..*bbb/*Wbb***../bbWbb*b../.bbWb..??/..BWB.???/b..BW..??/b...WB..?/b.?..WBBB/b.??.Bmmm/b.??.Bmm?/b.??.Bm?m/..?.mBmm?';
+
+test('the clipped bend leads out on individual bricks even before mud is visible', () => {
+  for (const rotate of [false,true]) {
+    for (const [rows, start, destination] of [
+      [exitBend, [-64,-644], [-60,-644]], [exitNeck, [-60,-652], [-60,-656]], [exitRim, [-56,-660], [-56,-664]],
+    ]) {
+      const {o,m,transform} = exitSurvey(rows,start,rotate);
+      const plan = labyrinthStep(o,search,m);
+      assert.equal(plan.status, 'running');
+      assert.match(plan.reason, /mud border/);
+      // Either first step around the open 2x2 bend reaches the same neck.
+      const next = rows===exitBend && rotate ? transform(-64,-648) : transform(...destination);
+      assert.deepEqual(plan.command, {verb:'move_to',args:{...next,avoid_webs:true}});
+      assert.equal(o.map_samples.find(t => t.x===next.x && t.z===next.z).terrain_type,'BRICK');
+    }
+  }
+});
+
+test('clipped corners attract the lane search and never authorize a gap, den or failed step', () => {
+  const {o,m} = exitSurvey(exitBend,[-72,-636]);
+  m.navigation.nodes = m.navigation.nodes.filter(n => n.z>=-636);
+  assert.deepEqual(mazeFrontier(revealedMaze(o,m.navigation),o),{x:-62,z:-646});
+  for (const block of ['web','gap','den','unknown','failed']) {
+    const {o,m} = exitSurvey(exitNeck,[-60,-652]);
+    const bad = o.map_samples.find(t => t.x===-60 && t.z===-656);
+    if (block==='web') bad.web=true;
+    if (block==='gap') Object.assign(bad,gap(bad.x,bad.z));
+    if (block==='den') o.structures.push({prefab:'dropperweb', x:-57,z:-657});
+    if (block==='unknown') o.map_samples=o.map_samples.filter(t=>t!==bad);
+    if (block==='failed') m.failed_moves=[bad];
+    const step = labyrinthStep(o,search,m).command?.args;
+    assert.ok(!step || step.x!==bad.x || step.z!==bad.z, block);
+  }
+});
+
 test('a newly visible den does not immediately reverse the search through a walked junction', () => {
   const o = crossing(brick(12,4));
   o.map_samples.push(brick(-6,2), brick(-6,6), gap(-6,-2), gap(-6,10));

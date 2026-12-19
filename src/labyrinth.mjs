@@ -56,7 +56,7 @@ export function revealedMaze(o, map) {
       unseen: [], transitions: [], boxed: [], size: 1 });
     const c = cells.get(k);
     const tile = tileCenter(p);
-    const kind = brick(p) ? 'brick' : p.terrain_type === 'IMPASSABLE' ? 'void' : 'other';
+    const kind = brick(p) ? 'brick' : p.terrain_type === 'IMPASSABLE' ? 'void' : p.terrain_type === 'MUD' ? 'mud' : 'other';
     // A dark sample cannot clear another sample's visible web. A previous
     // walk is evidence of terrain only, never evidence of current creep.
     const k4 = tile.join(',');
@@ -72,7 +72,7 @@ export function revealedMaze(o, map) {
     if (kinds.size === 1 && kinds.has('brick')) {
       c.brick = true;
       maze.push(c);
-    } else if (kinds.size > 1 || kinds.has('other')) c.transition = true;
+    } else if (kinds.size > 1 || !kinds.has('void')) c.transition = true;
   }
   for (const c of maze) {
     for (const [dir, dx, dz] of directions) {
@@ -94,6 +94,8 @@ export function revealedMaze(o, map) {
   for (const p of list(map?.nodes)) {
     const c = lane(p);
     if (c) c.walked = true;
+    const t = cells.get(key(p.x,p.z))?.tiles.get(tileCenter(p).join(','));
+    if (t) t.walked = true;
   }
   for (const p of [...list(map?.structures), ...list(o.structures)]) {
     const c = cells.get(key(p.x, p.z));
@@ -155,10 +157,26 @@ function approach({ cells, key, foot }, target) {
   return [];
 }
 
+// A clipped corner has three witnessed bricks and one witnessed void.
+// Two perpendicular corners are a bearing for the narrow exit. Missing
+// samples, the straight entrance and ordinary webs cannot create this cue.
+function clippedCorners(cell) {
+  return cell.transitions.filter(({ tiles }) => tiles.filter(t => t.kind === 'brick').length === 3
+    && tiles.some(t => t.kind === 'void')).map(t => t.dir);
+}
+
+function atExit({ maze, here, foot }) {
+  return maze.some(c => {
+    if (here ? c !== here : !c.walked || distance(foot,c) > 40) return false;
+    const corners = clippedCorners(c);
+    return corners.some(d => d.endsWith('x')) && corners.some(d => d.endsWith('z'));
+  });
+}
+
 // The entrance can be only one tile wide. A mixed cell cannot be treated
 // as a lane, but its individually observed bricks can lead to the first
 // regular lane. Never fill the other half or step over an unseen tile.
-function connectorStep({ cells, key, foot, tileCenter }, goal, failures) {
+function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting = false) {
   const end = goal && cells.get(key(goal.x, goal.z));
   const tile = (x, z) => {
     const c = cells.get(key(x, z)), id = [x, z].join(',');
@@ -170,13 +188,15 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures) {
   if (goal && !end?.brick && !finish) return;
   if (start && start === finish) return { status: 'succeeded', reason: 'Reached the requested connector brick on clear footing.' };
   const queue = [], seen = new Set();
-  function visit(x, z, first) {
+  let onward, best = -Infinity;
+  function visit(x, z, first, steps = 1) {
     const t = tile(x, z);
     if (!t || seen.has(t)) return;
+    if (exiting && (t.walked || steps > 10)) return;
     const landing = first ?? { x, z };
     if (!first && failures.some(m => distance(m, landing) < 0.5)) return;
     seen.add(t);
-    queue.push({ x, z, t, first: landing });
+    queue.push({ x, z, t, first: landing, steps });
   }
   const [x, z] = tileCenter(foot);
   if (start) seen.add(start);
@@ -184,14 +204,27 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures) {
     const u = x + dx / 2, v = z + dz / 2;
     if (start || (foot.overhang && Math.max(Math.abs(u-foot.x), Math.abs(v-foot.z)) <= 2.9)) visit(u, v);
   }
-  for (const { x, z, first, t } of queue) {
+  const walk = first => ({ status: 'running', command: { verb: 'move_to', args: { ...first, avoid_webs: true } },
+    reason: exiting ? 'Follow observed connector bricks toward the mud border.' : 'Follow the observed four-unit connector to the next brick.' });
+  for (const { x, z, first, t, steps } of queue) {
     const cell = cells.get(key(x, z));
-    if (goal ? t === finish || (end.brick && cell === end) : cell.brick && cell.links.length) {
-      return { status: 'running', command: { verb: 'move_to', args: { ...first, avoid_webs: true } },
-        reason: 'Follow the observed four-unit connector to the next brick.' };
+    if (exiting) {
+      // The border itself is often visible before the Guardian. Look
+      // along it, but click just the next observed brick. Never cross mud.
+      const border = directions.some(([,dx,dz]) => {
+        const a = x + dx/2, b = z + dz/2;
+        return cells.get(key(a,b))?.tiles.get([a,b].join(','))?.kind === 'mud';
+      });
+      if (border || cell.transition) {
+        const score = (border ? 64 : 0) + distance(foot,{x,z}) - steps;
+        if (score > best) { best = score; onward = first; }
+      }
+    } else if (goal ? t === finish || (end.brick && cell === end) : cell.brick && cell.links.length) {
+      return walk(first);
     }
-    for (const [,dx,dz] of directions) visit(x + dx / 2, z + dz / 2, first);
+    for (const [,dx,dz] of directions) visit(x + dx / 2, z + dz / 2, first, steps + 1);
   }
+  if (onward) return walk(onward);
 }
 
 // Survey from the current passage, not from the nearest bit of brick across
@@ -216,10 +249,11 @@ export function mazeFrontier({ cells, here, foot, key }, observation) {
     const open = directions.filter(([,dx,dz]) => !cells.has(key(cell.x + dx, cell.z + dz))).length;
     const nearer = clue && distance(cell, clue) + 4 < distance(foot, clue);
     const sameLane = guardian && cells.get(key(guardian.x,guardian.z)) === cell;
-    if (!open && !(nearer && (sameLane || cell.transitions.length))) continue;
+    const corners = clippedCorners(cell).length;
+    if (!open && !corners && !(nearer && (sameLane || cell.transitions.length))) continue;
     // Prefer a broad unexplored front over an isolated gap in the survey.
     // Graves and a medallion icon can guide travel but cannot finish the run.
-    const score = cost - 2 * open + (clue ? (distance(cell,clue) - distance(foot,clue)) / 6 : 0);
+    const score = cost - 2 * open + (clue ? (distance(cell,clue) - distance(foot,clue)) / 6 : corners ? -12 - corners : 0);
     if (score < bestCost) {
       best = cell;
       bestCost = score;
@@ -344,13 +378,17 @@ export function labyrinthStep(observation, goal, memory = {}) {
     || !/^(BRICK(_GLOW)?|IMPASSABLE)$/.test(observation.terrain.terrain_type))
     return blocked('Check the current light and web-free footing before advancing.');
   const grid = revealedMaze(observation, memory.navigation);
+  if (list(memory.lane_landings).filter(q => distance(p, q) <= 0.85).length >= 3)
+    return blocked('Returned to the same footing three times. Inspect the lane before retrying.');
+  if (search && atExit(grid)) {
+    const next = connectorStep(grid, null, list(memory.failed_moves), true);
+    if (next) return next;
+  }
   const target = search ? mazeFrontier(grid, observation) : goal;
   if (search && grid.here && !target)
     return blocked('No unexplored connected brick branch remains in view. Inspect the entrance, room edges and earlier forks.');
   const route = target ? approach(grid, target) : [], end = route.at(-1);
   if (!search && end && inLane(p, end)) return { status: 'succeeded', reason: 'Reached the requested Labyrinth lane on clear footing.' };
-  if (list(memory.lane_landings).filter(q => distance(p, q) <= 0.85).length >= 3)
-    return blocked('Returned to the same footing three times. Inspect the lane before retrying.');
   if (!end) return connectorStep(grid, target, list(memory.failed_moves))
     ?? blocked('No connected revealed brick lanes lead to the requested cell.');
   // A web can force a turn around a side opening, then back onto the
