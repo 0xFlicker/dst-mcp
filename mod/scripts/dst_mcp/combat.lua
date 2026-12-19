@@ -145,6 +145,7 @@ DST_MCP_Combat = function(api)
         record.nightmare_monkey = mob.prefab == "monkey" and mob:HasTag("nightmare")
         record.x, _, record.z = mob.Transform:GetWorldPosition()
         record.last_seen = api.now()
+        record.escaped_sighting = nil
         if mob:HasTag("isdead") and not record.dead then
             record.dead = true
             if profile_for(record).shadow or record.nightmare_monkey then e.shadow_kill = true end
@@ -1395,7 +1396,9 @@ DST_MCP_Combat = function(api)
         if not e.escape_dx then
             local x, z, count = 0, 0, 0
             for _, record in pairs(e.opponents) do
-                if e.avoidance_prefabs[record.prefab] and not record.dead then x, z, count = x + record.x, z + record.z, count + 1 end
+                if e.avoidance_prefabs[record.prefab] and not record.dead and not record.escaped_sighting then
+                    x, z, count = x + record.x, z + record.z, count + 1
+                end
             end
             local dx, dz = px - x / math.max(1, count), pz - z / math.max(1, count)
             local length = math.sqrt(dx * dx + dz * dz)
@@ -1408,12 +1411,17 @@ DST_MCP_Combat = function(api)
         e.disengaging = true
         local clear, nearest = true, nil
         for _, record in pairs(e.opponents) do
-            if not record.dead then
+            if not record.dead and not record.escaped_sighting then
                 local range = distance(px, pz, record.x, record.z)
-                nearest = nearest and math.min(nearest, range) or range
-                local cleared = record.visible and record.targeting == false and not record.attacking and range >= (e.clockwork_escape and 22 or 12)
-                    or not record.visible and range >= 35
-                if not cleared then clear = false end
+                if not record.visible and range >= 35 then
+                    -- Looping back during a different pursuit is not a new sighting.
+                    -- Keep the record so the next visible update can rearm it.
+                    record.escaped_sighting = true
+                else
+                    nearest = nearest and math.min(nearest, range) or range
+                    if not record.visible or record.targeting ~= false or record.attacking
+                        or range < (e.clockwork_escape and 22 or 12) then clear = false end
+                end
             end
         end
         e.distance = nearest
@@ -2345,7 +2353,7 @@ DST_MCP_Combat = function(api)
                 if e.avoidance_prefabs[prefab] then
                     local clear = true
                     for _,record in pairs(e.opponents) do
-                        if record.prefab==prefab and not record.dead
+                        if record.prefab==prefab and not record.dead and not record.escaped_sighting
                             and distance(px,pz,record.x,record.z)<(record.visible and not record.targeting and 10 or 14) then
                             clear = false
                             break

@@ -1212,6 +1212,46 @@ do
     assert(f.outcome=="disengaged" and #f.strikes==0,"Walk clear instead of waiting for a departed shadow")
 end
 
+-- In a long chase Wilson may loop past a shadow's old position while
+-- escaping a different pursuer. Only a new sighting can revive that risk.
+for _,returns in ipairs({false,true}) do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.night,f.lantern=true,true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    local lost=f.add("crawlingnightmare",-4)
+    local other=f.add("crawlingnightmare",-7)
+    f.tick()
+    lost.shown=false
+    f.player.x,other.x,other.target=30,16,nil
+    f.tick(6)
+    assert(f.actor.encounter.phase=="disengage","Keep an unseen threat inside the 35-unit boundary")
+    other.target=f.player
+    f.player.x,other.x=40,35
+    f.tick(2)
+    assert(f.actor.encounter.phase=="disengage","A second pursuer still owns movement")
+    f.player.x,other.x,other.target=0,15,nil
+    f.tick(8)
+    local e=f.actor.encounter
+    assert(e.phase=="clearance" and e.distance==15 and not e.opponents[lost.GUID].dead,
+        "Walking past an old sighting must not resurrect a separated threat or count a kill")
+    f.tick(1.8)
+    assert(f.actor.encounter,"Do not skip the two-second guard")
+    if returns then
+        lost.shown=true
+        f.tick(0.3)
+        assert(e.phase=="disengage" and not e.clear_since and e.distance==4,
+            "Renewed targeting cancels clearance")
+        lost.shown=false
+        f.tick(2.1)
+        assert(e.phase=="disengage","A fresh nearby disappearance is protected again")
+        f.player.x,other.x=40,25
+        f.tick()
+    end
+    f.tick(2.1)
+    assert(f.outcome=="disengaged" and #f.strikes==0)
+end
+
 for _,fast_pair in ipairs({false,true}) do
     local f=fixture(true)
     G.TheWorld.HasTag=function(_,tag) return tag=="cave" end

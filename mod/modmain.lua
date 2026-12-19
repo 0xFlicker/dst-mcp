@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.24"
+local adapter_version = "0.19.25"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2954,6 +2954,20 @@ local function check_movement_progress(job, approaching)
     end
     local x, _, z = player.Transform:GetWorldPosition()
     local progress, t = job.movement_progress, now()
+    -- A long click can reveal a pillar after dispatch. Walking around a
+    -- blocker is fine, but a whole arrival disk inside it is unreachable.
+    -- Use only the stationary object's own radius, without player padding.
+    if job.verb == "move_to" and (x-job.x)^2 + (z-job.z)^2 <= 35^2 then
+        for _, entity in ipairs(G.TheSim:FindEntities(job.x, 0, job.z, 6, {"blocker"})) do
+            if visible(entity) and obstacle_clearance(player, entity) then
+                local radius = entity.Physics:GetRadius()
+                local ox, _, oz = entity.Transform:GetWorldPosition()
+                if radius > 1 and (ox-job.x)^2 + (oz-job.z)^2 < (radius-1)^2 then
+                    error("Move destination is inside visible " .. tostring(entity.prefab) .. "; choose another landing")
+                end
+            end
+        end
+    end
     if not progress or (x - progress.x)^2 + (z - progress.z)^2 >= 0.25^2 then
         job.movement_progress = {x = x, z = z, at = t}
     elseif t - progress.at >= 4 then

@@ -3483,6 +3483,27 @@ do
     packet = exchange(nil)
     assert(result(packet,"visible-pond-contact").error:find("Movement stalled against visible pond"))
     assert(packet.observation.obstacles[1].clearance == 2.4)
+    do
+        local pillar = entity(9121, "pillar_algae", 10.11, 0.47)
+        pillar.tags.blocker = true
+        pillar.Physics = {GetMass = function() return 0 end, GetRadius = function() return 2.35 end,
+            GetCollisionMask = function() return 1024 end}
+        nearby = {}
+        exchange({id="new-pillar", verb="move_to", args={x=10,z=0,native_route=true}})
+        px = 2
+        pending("new-pillar")
+        px,nearby,before_release = 4,{pillar},released
+        local failed = result(exchange(nil),"new-pillar")
+        assert(failed and failed.status=="failed" and failed.error:find("inside visible pillar_algae"))
+        assert(released>before_release, "Release the impossible click even during displacement")
+        -- Part of the arrival disk remains outside the obstacle.
+        pillar.x,pillar.z=12.3,0
+        exchange({id="near-pillar", verb="move_to", args={x=10,z=0}})
+        pending("near-pillar")
+        px=9.25
+        assert(result(exchange(nil),"near-pillar").status=="succeeded")
+        px=0
+    end
     local wood = entity(9102, "livingtree", 8, 0)
     wood.Physics = {GetMass = function() return 0 end, GetRadius = function() return 1 end,
         GetCollisionMask = function() return 1024 end}
