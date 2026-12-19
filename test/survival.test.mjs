@@ -83,6 +83,23 @@ test('first science outing keeps harvesting grass for queued rope recipes after 
   state.targets = [{target_id:'grass',prefab:'grass',product:'cutgrass',action:'PICK',x:3,z:0,distance:3,approach:{reachable:true}}];
   const memory = {...createSurvivalMemory(state,goal),autumn_progression:true,pending_crafts:[{recipe:'armorwood',count:1}]};
   assert.deepEqual(planSurvival(state,goal,memory).command,{verb:'harvest',args:{target_id:'grass'}});
+
+  // Backpack (4), suit (6), spear (3) and one replacement torch (2).
+  state.recipes.spear = recipe('spear',{twigs:2,flint:1,rope:1},science);
+  memory.pending_crafts.push({recipe:'spear',count:1});
+  const grass = state.inventory.items.find(item => item.prefab === 'cutgrass');
+  function next(amount, distance, reachable = true) {
+    state.inventory.counts.cutgrass = grass.count = amount;
+    Object.assign(state.targets[0], { x:distance, distance, approach:{reachable} });
+    return planSurvival(state,goal,memory).command;
+  }
+  assert.equal(next(11,24).verb,'harvest');
+  assert.equal(next(14,25).verb,'harvest');
+  assert.equal(next(14,25,false).args.recipe,'researchlab');
+  assert.equal(next(14,30).args.recipe,'researchlab');
+  assert.equal(next(15,4).args.recipe,'researchlab');
+  addItem(state,'rope',{count:1});
+  assert.equal(next(12,4).args.recipe,'researchlab');
 });
 
 test('surface exploration travels an untried wormhole, walks out from its partner and counts only occupied regions', () => {

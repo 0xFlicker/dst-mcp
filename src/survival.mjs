@@ -2065,15 +2065,21 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const roots = [...pending].filter(([id, total]) => recipes[id]?.technology?.SCIENCE === 1
         && !recipes[id].structure && count(observation, recipes[id].product ?? id) < total)
         .map(([id, total]) => ({ recipe: id, count: total - count(observation, recipes[id].product ?? id) }));
-      const bill = recipeBatch(recipes, roots, available);
+      // The first backpack is included in this batch. Its reserved ingredients
+      // are available to this bill, but the replacement torch remains protected.
+      const kitStock = preparingMachineAndPack
+        ? prefab => available(prefab) + (ingredients('backpack').find(i => i.prefab === prefab)?.amount ?? 0)
+        : available;
+      const bill = recipeBatch(recipes, roots, kitStock);
       if (!bill.unavailable) {
         const material = bill.missing.find(m => ['cutgrass', 'twigs'].includes(m.prefab)
           && canCarry(observation, m.prefab) && targets.some(t => t.product === m.prefab
-            && pickupActions.has(t.action) && t.approach?.reachable === true && t.distance <= 20));
+            && pickupActions.has(t.action) && t.approach?.reachable === true
+            && t.distance <= (preparingMachineAndPack && m.prefab === 'cutgrass' ? 26 : 20)));
         if (material) return obtain(material.prefab, count(observation, material.prefab) + material.amount, nextChain);
       }
       if (name === 'researchlab' && recipe.can_build && !count(observation, 'backpack') && recipes.backpack) {
-        const missing = recipeBatch(recipes, [{ recipe: 'backpack' }], available).missing[0];
+        const missing = recipeBatch(recipes, [{ recipe: 'backpack' }], kitStock).missing[0];
         if (missing) return obtain(missing.prefab, count(observation, missing.prefab) + missing.amount, nextChain);
       }
     }
