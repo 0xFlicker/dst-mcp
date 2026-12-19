@@ -143,6 +143,23 @@ test('replay distinguishes a sighting, connection, pursuit and hostile windup wi
   assert.doesNotMatch(JSON.stringify([frames,report]), /sensitive/);
 });
 
+test('the first active Guardian windup precedes the completed encounter history', t => {
+  const mob = { prefab:'minotaur', target_id:'boss-id', dead:false, guardian_approach:true, attacking:false };
+  const cue = { event:'attack_commit', target_id:mob.target_id };
+  const row = (time, local_control) => frame(time, { shard:'caves', observation:{ mobs:[mob], local_control } });
+  const { trace, replay } = fixture(t, [
+    row(0, { encounter:{ trace:[{...cue,target_id:'other'}] } }),
+    row(250, { trace:[], encounter:{ active:true, trace:[cue] } }),
+    row(500, { trace:[cue] }),
+  ]);
+  const report = analyzeTrace({ trace, replay });
+  const frames = JSON.parse(readFileSync(replay));
+  assert.equal(report.milestones[0].first_seen.guardian_windup.at, at(250));
+  assert.equal(report.milestones[0].first_seen.guardian_animation, undefined);
+  assert.deepEqual(frames.map(r=>!!r.windup), [false,true,false]);
+  assert.doesNotMatch(JSON.stringify([frames,report]), /boss-id/);
+});
+
 test('transfers into beard storage are not charged as food consumption', t => {
   const { trace } = fixture(t, [
     command(0, 'a', 'beard_transfer'),

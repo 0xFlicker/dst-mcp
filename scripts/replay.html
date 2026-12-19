@@ -31,6 +31,8 @@
   section, aside { border:1px solid var(--line); background:var(--bg); border-radius:9px; min-width:0; overflow:hidden }
   .stage { aspect-ratio:16/9; background:#0c0c0b; display:grid; place-items:center; position:relative }
   video { position:absolute; width:100%; height:100%; object-fit:contain }
+  video.lift { filter:url(#shadow-curve) }
+  #lift[aria-pressed="true"] { background:var(--gold); color:var(--bg); border-color:var(--gold) }
   .empty { width:min(90%,390px); text-align:center; color:var(--muted) }
   .empty strong { display:block; font:normal 24px Georgia,serif; color:var(--gold); margin-bottom:10px }
   .transport { padding:12px 15px }
@@ -84,6 +86,17 @@
   </div>
 </header>
 <div id="error" role="alert"></div>
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+  <defs>
+    <filter id="shadow-curve" color-interpolation-filters="sRGB">
+      <feComponentTransfer>
+        <feFuncR type="gamma" exponent="0.48"/>
+        <feFuncG type="gamma" exponent="0.48"/>
+        <feFuncB type="gamma" exponent="0.48"/>
+      </feComponentTransfer>
+    </filter>
+  </defs>
+</svg>
 <main>
   <section aria-label="Playback">
     <div class="stage">
@@ -102,6 +115,7 @@
         </form>
         <button id="prev" disabled title="Previous recorded sample (left arrow)">‹ Sample</button>
         <button id="next" disabled title="Next recorded sample (right arrow)">Sample ›</button>
+        <button id="lift" aria-pressed="false" title="Brighten dark cave footage in this viewer only (L)">Lift shadows</button>
         <select id="speed" aria-label="Playback speed">
           <option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option>
           <option value="2">2×</option><option value="4">4×</option><option value="10">10×</option>
@@ -300,7 +314,7 @@ function update(ms) {
   const g = row?.guardian;
   $('guardian').textContent = g ? [g.connected ? 'Guardian on approach' : 'Guardian in view',
     finite(g.distance) && g.distance.toFixed(1) + ' units', g.targeting && 'Targeting Wilson',
-    g.attacking && 'Attack animation'].filter(Boolean).join(' · ') : '';
+    g.attacking && 'Attack animation', row.windup && 'Attack cue'].filter(Boolean).join(' · ') : '';
   $('age').textContent = row ? new Date(row.t).toISOString().slice(11,23) + ' UTC · ' + age + ' ms ago' : '';
   $('prev').disabled = !(rows[atOrBefore(rows,t-1)]?.t >= origin);
   $('next').disabled = !(rows[i + 1]?.t <= origin + duration);
@@ -406,6 +420,7 @@ $('highlights').onchange = e => {
   e.target.selectedIndex = 0;
 };
 $('speed').onchange = e => { video.playbackRate = Number(e.target.value); };
+$('lift').onclick = () => $('lift').setAttribute('aria-pressed', String(video.classList.toggle('lift')));
 video.onloadedmetadata = () => { video.playbackRate = Number($('speed').value); refresh(); };
 video.onerror = () => { $('error').textContent = 'Video unavailable. Select a browser-supported OBS recording.'; };
 video.ontimeupdate = video.onseeked = () => update(video.currentTime * 1000);
@@ -420,6 +435,7 @@ video.onplay = () => {
 };
 document.onkeydown = event => {
   if (event.altKey || event.ctrlKey || event.metaKey || event.target.matches('input,select,video')) return;
+  if (event.key.toLowerCase() === 'l' && !event.repeat) $('lift').click();
   if (event.key === ' ' && url && !event.target.matches('button')) {
     event.preventDefault();
     if (video.paused) video.play().catch(error => { $('error').textContent = error.message; });

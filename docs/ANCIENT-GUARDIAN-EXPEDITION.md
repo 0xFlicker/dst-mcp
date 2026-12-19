@@ -2,7 +2,9 @@
 
 **Mission complete when** the client sees the living Ancient Guardian, Wilson stops before the fight with his kit ready, and the owned Master and Caves servers both confirm a saved snapshot. A medallion marker is a bearing. Continue to a safe sighting distance to finish the mission.
 
-**Completed on World 11, day 19.** Wilson reached the living Guardian on the connected brick approach. Native control stopped with zero attack attempts, and both shards saved pair 58 while Wilson was alive with 43 health. This was a rollback from the pre-arrival pair 56. [Arrival recording](/F:/dst-videos/DST-2026-11-26-11-48-46.mp4)
+**Fastest supervised checkpoint arrival, day 6.79.** On the second rush-06 retry Wilson reached the connected brick approach with 130 health, 136 hunger, 96 sanity and two full helmets. Both shards saved pair 9. Wilson never attacked. The Guardian had begun a windup, so treat the save as dangerous. The day 7.43 rush-03 retry had no observed windup. See the [trial records](../NOTES.md) for the route, kit and interventions.
+
+**Original World 11 arrival, day 19.** Wilson reached the living Guardian after rollback from pair 56. Both shards saved pair 58 at 43 health and zero hunger. See the original recording `DST-2026-11-26-11-48-46.mp4` in the local video archive.
 
 See the [expedition journal](ANCIENT-GUARDIAN-JOURNAL.md) for the run history and the [TODO journal](ANCIENT-GUARDIAN-TODO.md) for local verification and the Sol ultrafast trial queue.
 
@@ -10,7 +12,7 @@ See the [expedition journal](ANCIENT-GUARDIAN-JOURNAL.md) for the run history an
 
 - **Start recording before joining.** Use the isolated `DST` OBS profile and scene, which capture the game window and game audio only. Call `dst_record_status`, start the expedition recording with `dst_record_start`, and confirm `outputActive: true`. If OBS is closed, follow the [portable recorder startup instructions](../README.md#recording-gameplay-on-the-windows-pc).
 - Launch the isolated, cave-enabled world with `npm run start:game-server -- --guardian-arrival` after starting the MCP bridge. The owned launcher arms the automatic stop and paired save. Record its storage root so shutdown and recovery target the right pair of shards. Arm the opening shopping list before joining, select Wilson on fresh character selection, and verify the surface HUD and inventory. Keep lag compensation off. Enable `dst_viewer_map` and `dst_viewer_camera`.
-- Aim to reach the Ruins approach by day 8. Arrival before day 15 still improves on the previous world and gives Wilson time before winter. Check the day at cave entry, the lichen field, and first sight of a Ruins entrance. If a late approach also lacks food or healing, save the survivor and reassess the world before committing to the maze.
+- Aim to reach the Guardian on a fresh world before day 11 without rollback. Check the day at cave entry, the lichen field, and first sight of a Ruins entrance. If a late approach also lacks food or healing, save the survivor and reassess the world before committing to the maze.
 - Set these collection options on `dst_play_start` and retain them when rearming. **Big meat and pigskin have no stock ceiling.** Set mushroom digging explicitly because the default is picking. Add a `blue_cap` gather goal for the night outing so Wilson actually searches.
 
 ```json

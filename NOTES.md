@@ -1052,6 +1052,37 @@ separate directories. Each archive verified. No Guardian in either.
   planner failed both new tests. All three historical entrance blocks
   yielded checked steps on replay. Live verification pending.
 
+## rush-06, second checkpoint retry, 2026-12-19 22:10:46–22:16:59
+
+* Clean `68987bdb62d546c89e4d78d07d0cb4fa6c1070a8`, Steam 768736,
+  adapter 0.19.30, lag compensation off, map and camera on. Restored
+  archived pair 7 under a separate root. Verified both world and player
+  copies and the living survivor. Empty route memory, supervisor knew the
+  world. Original pair 10 retained. No server observations for decisions.
+* A single maze order after steering onto the entry lip crossed both
+  previously blocked junctions without damage. The planner had retreated
+  toward the entry mud and later missed a narrow western exit. Supervised
+  both crossings. First connected sighting 22:16:51.491, day 6.78893,
+  335.009 s from first living frame. Wilson 130 HP, 136 hunger, 96 sanity,
+  129.69 packed hunger of which 54.69 neutral. Two full helmets,
+  75.8% fresh ham bat, spear, lantern at 58%, 18 bulbs, ten blue caps,
+  four carrots, four skins, six beard meats, 17 grass and 17 twigs.
+  No living logs.
+* Stop dispatched 40 ms after the sighting, receipt at 22:16:51.925.
+  Zero Wilson attack attempts. The Guardian closed from 16.43 to 7.63
+  units. No observed hit. Both shards saved pair 9, 49 files verified.
+  Independent audit passed a supervised checkpoint arrival and blocked
+  any claim of no hostile windup, safe resume, fresh completion or
+  training readiness. 1,262 living observations over 336.322 s, 55.948
+  clear idle seconds. 112 successful non-stop receipts, four failed,
+  five cancelled.
+* Active encounter history showed a Guardian windup on first sight,
+  443 ms before the completed history. Check both sources in the runner.
+  Regenerated derived playback data. Local Chrome verified all 12 video
+  jumps, 4× playback and the attack cue at 06:04.958. Lift shadows
+  makes the Guardian visible against the darkness at 06:06.020. The
+  original OBS video and game lighting remain untouched.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

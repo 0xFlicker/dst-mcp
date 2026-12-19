@@ -240,10 +240,11 @@ function summarize(rows, tier, replay, onIdle) {
       // even before the intervening ground is known to be connected.
       if (frame.guardian.attacking && !segment.first_seen.guardian_animation)
         segment.first_seen.guardian_animation = { day: w.day, at: utc(t) };
-      // The native trace is a rolling history. Annotate only the first
-      // observation of a hostile windup in this segment, never each tick.
-      if (!segment.first_seen.guardian_windup && Array.isArray(o.local_control?.trace) && o.local_control.trace.some(e =>
-        e.event === 'attack_commit' && e.target_id === guardian.target_id)) {
+      // A windup can be visible in the active encounter before control
+      // returns to the bridge. Count its first appearance across both traces.
+      const control = o.local_control;
+      if (!segment.first_seen.guardian_windup && [control?.encounter?.trace, control?.trace].some(events =>
+        Array.isArray(events) && events.some(e => e.event === 'attack_commit' && e.target_id === guardian.target_id))) {
         segment.first_seen.guardian_windup = { day: w.day, at: utc(t) };
         frame.windup = true;
       }
@@ -334,7 +335,8 @@ defense. Some pauses are deliberate. Hungry means below 40. First sightings
 can include restored items. seen_minotaur requires a live mob. living_guardian
 also requires a connected approach. guardian_animation records the first
 visible attack tag. guardian_windup records the first local attack_commit
-for this Guardian. Neither proves contact. Verify paired saves separately.
+for this Guardian in the active encounter or completed history. Neither
+proves contact. Verify paired saves separately.
 Tier is an analyst label. Verify independent seed assignments separately.`);
   } else {
     const report = analyzeTrace({ ...values, offset: Number(values.offset ?? 0) });

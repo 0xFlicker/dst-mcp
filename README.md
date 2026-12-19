@@ -425,8 +425,11 @@ Use **Jump to a milestone** for the first observed kit, cave, web and
 Guardian events on each leg. On a resumed recording, the first observed
 item may have been acquired earlier. **Risks** includes damage, low
 resources, defense, Guardian targeting and the first recorded hostile
-attack cue. Use the arrow keys
-to step through observations. Shift and an arrow skip five seconds. Speed
+attack cue. The first cue includes a windup in an active encounter even
+if the attack tag is absent. It does not establish a hit. **Lift shadows**
+or the L key makes the cave footage brighter in the viewer. The recording
+is unchanged. Step through observations with the arrow keys.
+Shift and an arrow skip five seconds. Speed
 ranges from 0.25× to 10×. Files stay on the machine.
 
 Decision replay tries alternative goals at the first client frame of each
