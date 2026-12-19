@@ -1353,7 +1353,7 @@ DST_MCP_Combat = function(api)
         if not e.dodge_x then
             if t < (e.escape_route_retry or 0) then return end
             local best, lights = nil, api.lights()
-            local group_escape = e.avoidance_prefabs.monkey or e.beak_escape
+            local group_escape = e.avoidance_prefabs.monkey or e.beak_escape or e.clockwork_escape
             local fissures = api.active_fissures and api.active_fissures(px, pz) or {}
             local gx, gz
             if api.travel_goal then gx, gz = api.travel_goal() end
@@ -1383,7 +1383,7 @@ DST_MCP_Combat = function(api)
                             local webbed = api.escape_webbed and api.escape_webbed(x, z) or false
                             local score = math.cos(angle) * radius * 2 + math.min(20, ending) + math.min(8, gap) + room * 3
                                 + route_bias(x,z)
-                            local option = {x=x, z=z, score=score, webbed=webbed}
+                            local option = {x=x, z=z, score=score, webbed=webbed, heading_x=dx, heading_z=dz}
                             if prefer_route(option,best) then best = option end
                         end
                     end
@@ -1430,6 +1430,11 @@ DST_MCP_Combat = function(api)
                 e.last_error = "No revealed safe outward escape route; retain avoidance and retry"
                 e.escape_route_retry = t + 0.3
                 return
+            end
+            -- Preserve the turn around a cliff. With the original heading
+            -- both opposite tangents would remain equally eligible forever.
+            if (e.clockwork_escape or e.beak_escape) and best.heading_x then
+                e.escape_dx, e.escape_dz = best.heading_x, best.heading_z
             end
             e.dodge_x, e.dodge_z, e.progress_x, e.progress_z, e.progress_at = best.x, best.z, px, pz, t
             e.route_uses_web, e.web_check_at = best.webbed, t + 0.25
@@ -1538,6 +1543,9 @@ DST_MCP_Combat = function(api)
 
     -- Compare the click already in flight and its possible replacements against
     -- the same observed group. Only the winning change reaches the controller.
+    local function shadow_pack(count, beaks, cave)
+        return count>=3 or cave and beaks>=2
+    end
     local function stage_walk(vicinity, player, px, pz, t)
         local gx, gz = api.travel_goal()
         if not gx then self.route=nil; return false end
@@ -1568,6 +1576,7 @@ DST_MCP_Combat = function(api)
         if length<0.65 then route.leg=nil; route.maneuver="continue"; return true end
         local hx,hz = route.dx or (gx-px)/length, route.dz or (gz-pz)/length
         local hazards, sane, hard, foes = {},0,false,{}
+        local shadows, beaks=0,0
         for _, mob in ipairs(vicinity) do
             if mob~=player and api.visible(mob) and not mob:HasTag("isdead") then
                 local profile=profiles[mob.prefab] or {}
@@ -1597,7 +1606,12 @@ DST_MCP_Combat = function(api)
                         hazards[#hazards+1]={x=x+offset*vx,z=z+offset*vz,radius=2.5,id=mob.GUID,prefab=mob.prefab}
                     end
                 end
-                if profile.shadow and flag=="hostile" and gap<=18 and (locked or mob:HostileToPlayerTest(player)) and player.replica.combat:CanTarget(mob) then sane=sane+1 end
+                if profile.shadow and gap<=18 then
+                    local hostile=flag=="hostile" and (locked or mob:HostileToPlayerTest(player)) and player.replica.combat:CanTarget(mob)
+                    if hostile then sane=sane+1 end
+                    if hostile or locked then shadows=shadows+1 end
+                    if locked and profile==fast_shadow then beaks=beaks+1 end
+                end
                 if flag=="safe" or locked or attacking then
                     local x,_,z=mob.Transform:GetWorldPosition()
                     local radius = flag=="safe" and 12 or attacking and (profile.rook and 13 or profile.bishop and 12 or 4.5) or 1.5
@@ -1610,9 +1624,13 @@ DST_MCP_Combat = function(api)
                 end
             end
         end
-        local prepared = sane>0 and api.ready_shadows(api.weapon(true))
-        if sane>0 and sane<=2 and prepared then hard=true end
-        if sane>=3 or sane>0 and not prepared then for _, h in ipairs(hazards) do if (profiles[h.prefab] or {}).shadow then h.radius=12 end end end
+        local cave=G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
+        local pack=shadow_pack(cave and shadows or sane,beaks,cave)
+        if not pack and sane>0 and api.ready_shadows(api.weapon(true)) then
+            hard=true
+        elseif pack or sane>0 then
+            for _, h in ipairs(hazards) do if (profiles[h.prefab] or {}).shadow then h.radius=12 end end
+        end
         if #foes>=2 then
             for _,h in ipairs(hazards) do
                 if (profiles[h.prefab] or {}).rook or h.prefab=="monkey" or #foes>=4 and spiders_to_pass[h.prefab] then h.radius=12 end
@@ -1876,7 +1894,8 @@ DST_MCP_Combat = function(api)
         end
         local spiders, spider_pursuit, hound_pursuit = 0, false, false
         local shadow_pursuit = false
-        local close_worms, close_clockworks, pursuing_beaks, sanity_count, ruins_beaks = {}, {}, 0, 0, 0
+        local close_worms, close_clockworks = {}, {}
+        local shadows, pursuing_beaks, sanity_count, ruins_beaks = 0, 0, 0, 0
         for _,mob in ipairs(vicinity) do
             if e.prefab=="tallbird" and mob.prefab=="tallbirdnest" and api.visible(mob) then
                 local x,_,z=mob.Transform:GetWorldPosition()
@@ -1911,9 +1930,9 @@ DST_MCP_Combat = function(api)
                     e.target_id,e.prefab,e.opening=mob.GUID,mob.prefab,not profile.shadow
                 end
                 shadow_pursuit = shadow_pursuit or profile.shadow == true or mob.prefab=="ruinsnightmare"
-                if (mob.prefab=="terrorbeak" or mob.prefab=="nightmarebeak")
-                    and player:GetDistanceSqToInst(mob)<=18^2 and targeting(mob,player) then
-                    pursuing_beaks=pursuing_beaks+1
+                if profile.shadow and player:GetDistanceSqToInst(mob)<=18^2 then
+                    shadows=shadows+1
+                    if profile==fast_shadow and targeting(mob,player) then pursuing_beaks=pursuing_beaks+1 end
                 end
                 local clockwork = profile.bishop or profile.knight or profile.rook
                 if clockwork and not selected and not e.clockwork_order then
@@ -1942,10 +1961,20 @@ DST_MCP_Combat = function(api)
             e.clockwork_escape, e.avoidance, e.disengaging = true, true, true
             for _, mob in ipairs(close_clockworks) do e.avoidance_prefabs[mob.prefab] = true end
         end
-        if sanity_count>=3 or sanity_count>0 and api.ready_shadows and not api.ready_shadows(api.weapon(true)) or pursuing_beaks>=2 and (ruins_beaks>0 or not api.ready_shadows or not api.ready_shadows(api.weapon(true))) then
-            if not e.beak_escape then event("beak_pack_escape",{count=pursuing_beaks}) end
+        -- Ruins and sanity shadows can pursue together. A second fast
+        -- attacker can also cut off the return to a stationary cave light.
+        local function separate_shadows(count, beaks)
+            if shadow_pack(cave and count or sanity_count,beaks,cave) then return true end
+            if sanity_count==0 and beaks<2 then return false end
+            local ready=api.ready_shadows and api.ready_shadows(api.weapon(true))
+            return sanity_count>0 and api.ready_shadows and not ready
+                or beaks>=2 and (ruins_beaks>0 or not ready)
+        end
+        local crowded = separate_shadows(shadows, pursuing_beaks)
+        if crowded then
+            if not e.beak_escape then event("beak_pack_escape",{count=pursuing_beaks,shadows=shadows}) end
             e.beak_escape, e.avoidance, e.disengaging = true, true, true
-            e.avoidance_prefabs.crawlinghorror = true
+            e.avoidance_prefabs.crawlinghorror, e.avoidance_prefabs.crawlingnightmare = true, true
             e.avoidance_prefabs.terrorbeak, e.avoidance_prefabs.nightmarebeak = true, true
         end
         if spiders >= 4 and spider_pursuit then
@@ -2125,16 +2154,21 @@ DST_MCP_Combat = function(api)
         end
         if e.avoidance then
             if e.beak_escape then
-                local beaks=0
+                local trailing, beaks=0,0
                 for _,record in pairs(e.opponents) do
-                    if (record.prefab=="terrorbeak" or record.prefab=="nightmarebeak") and not record.dead
+                    local profile=profile_for(record)
+                    if profile.shadow and not record.dead
                         and (record.visible and record.targeting or not record.visible and t-record.last_seen<2)
-                        and distance(px,pz,record.x,record.z)<=24 then beaks=beaks+1 end
+                        and distance(px,pz,record.x,record.z)<=24 then
+                        trailing=trailing+1
+                        if profile==fast_shadow then beaks=beaks+1 end
+                    end
                 end
-                e.beak_clear_since = (sanity_count==0 or not api.ready_shadows or api.ready_shadows(api.weapon(true))) and sanity_count<3 and (beaks<2 or ruins_beaks==0 and api.ready_shadows and api.ready_shadows(api.weapon(true))) and (e.beak_clear_since or t) or nil
+                e.beak_clear_since = not crowded and not separate_shadows(trailing, beaks)
+                    and (e.beak_clear_since or t) or nil
                 if e.beak_clear_since and t-e.beak_clear_since>=1.2 then
                     e.beak_escape, e.beak_clear_since = nil, nil
-                    e.avoidance_prefabs.crawlinghorror=nil
+                    e.avoidance_prefabs.crawlinghorror, e.avoidance_prefabs.crawlingnightmare=nil,nil
                     e.avoidance_prefabs.terrorbeak, e.avoidance_prefabs.nightmarebeak = nil, nil
                     if resume_after_separation(e,"The fast shadow pack has separated") then return end
                 end
@@ -2364,6 +2398,10 @@ DST_MCP_Combat = function(api)
         if (e.prefab=="beefalo" or cave_nightmare) and api.world_phase()=="night" and (not safety or safety=="darkness") then
             local ready,reason,light=api.herd_light_ready(escaping==true,target.visible and target.entity or nil)
             if not ready then
+                if cave_nightmare and imminent and reason~="no_work_light" then
+                    if not e.dodge_x or e.route_commit_serial~=e.commit_serial then dodge(e,mobs,imminent,true) end
+                    return
+                end
                 if reason=="recenter" and light then
                     if not e.beefalo_recenter then
                         event("work_light_recenter",{target_id=tostring(target.id),light_id=light.target_id})
@@ -2372,12 +2410,7 @@ DST_MCP_Combat = function(api)
                     move(e,light.x,light.z,false)
                     return
                 end
-                if reason~="no_work_light" then
-                    if cave_nightmare and imminent and (not e.dodge_x or e.route_commit_serial~=e.commit_serial) then
-                        dodge(e,mobs,imminent,true)
-                    end
-                    return
-                end
+                if reason~="no_work_light" then return end
                 e.beefalo_light_escape,escaping=true,true
                 e.last_error="Seeking usable combat light"
                 if not api.herd_light_ready(true,target.entity) then return end

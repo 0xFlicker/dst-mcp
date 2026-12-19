@@ -32,6 +32,7 @@ local function fixture(staged)
         herd_light_ready=function(escaping)
             if escaping then return true end
             f.light_checks=(f.light_checks or 0)+1
+            if f.recenter then return false,"recenter",f.recenter end
             if f.lighting then return false,"light_pending" end
             return true
         end,
@@ -893,6 +894,68 @@ do
     m.anim="atk"
     for _=1,9 do f.tick(1/30) end
     assert(#f.moves==1, "One committed shadow strike needs one escape route during light setup")
+end
+
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.night,f.lantern=true,true
+    f.recenter={x=7,z=0,target_id="torch"}
+    local m=f.add("crawlinghorror",3)
+    m.anim="atk"
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    for _=1,8 do f.tick(1/30) end
+    assert(#f.moves==1 and f.moves[1].x<0 and not f.actor.encounter.beefalo_recenter,
+        "Never reverse a dodge into a committed strike to reach the dropped torch")
+end
+
+for _,fast_pair in ipairs({false,true}) do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.night,f.lantern,f.goal=true,true,{x=24,z=0}
+    f.add("terrorbeak",-6)
+    local second=f.add(fast_pair and "terrorbeak" or "crawlinghorror",-9,2)
+    local third=not fast_pair and f.add("crawlingnightmare",-12,-1)
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.tick()
+    assert(not f.actor.encounter and #f.strikes==0, "Continue a clear walk away from a pursuing cave group")
+    f.goal=nil
+    f.tick(0.2)
+    assert(f.actor.encounter.beak_escape and f.light_requested and f.moves[1].x>0 and #f.strikes==0,
+        "Prepared armor and a weapon do not make a cave pack safe at the end of a walk")
+    local trailer=third or second
+    trailer.shown=false
+    f.tick(1.5)
+    assert(f.actor.encounter.beak_escape and #f.strikes==0, "A visibility gap cannot prove separation")
+    trailer.shown,trailer.x=true,-21
+    f.tick(1.4)
+    assert(f.actor.encounter.beak_escape, "Do not lose a trailing wild shadow from the group count")
+    trailer.x=-30
+    f.tick()
+    f.tick(1.3)
+    assert(not f.actor.encounter.avoidance and f.actor.encounter.phase=="bait",
+        "Confirm separation before returning to combat")
+end
+
+do
+    local f=fixture()
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.add("bishop_nightmare",0,-9)
+    f.add("crawlingnightmare",0,-14)
+    -- A northbound escape must turn west at the cliff. At the next
+    -- decision the eastward return would score higher on distance alone.
+    f.blocked=function(x,z) return z>0.01 or x>0.01 or z< -0.01 and x> -23.99 end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.tick()
+    assert(f.moves[1].x< -11)
+    f.player.x,f.player.z=f.moves[1].x,f.moves[1].z
+    for _,mob in ipairs(f.nearby) do mob.x=-17 end
+    f.tick(2)
+    assert(f.moves[2].x< -23, "Keep the cliff turn instead of alternating between the same two landings")
+    f.player.x,f.player.z=f.moves[2].x,f.moves[2].z
+    f.blocked=function(x,z) return x< -24.01 or z>0.01 or z< -0.01 and x> -23.99 end
+    f.tick(2)
+    assert(f.moves[3].z< -7, "Turn a second corner when the original outward half-plane is blocked")
 end
 
 for _,group in ipairs({false,true}) do

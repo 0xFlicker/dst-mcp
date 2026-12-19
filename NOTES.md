@@ -188,6 +188,38 @@ conflicts. World 11 had a different origin. The historical 310-step check
 still produced 287 proposals with no known conflicts. Neither replay
 establishes live success.
 
+## rush-01, fifth leg, death on day 11
+
+Resumed pair 19. Windows Steam 768736, Lag Compensation off, adapter
+0.19.13, `dfbb57f254a26763e890d2c9ff8e349c8b5ea16d`. The original
+run ended here. Supervised MCP, 2026-12-19 10:35:49–10:38:12. First
+zero HP sample 10:37:58.946, hunger 126, sanity 0. Confirmed ghost,
+stopped and archived pair 21. 366 living samples, 97.503 s observed,
+1.345 s clear idle. Five non-stop successes, two failures and two
+cancellations, zero trace gaps or manual revocations. Three agent stops
+during pursuit. The final stop revoked defense at 14 HP, about 0.8 s
+before zero. Preserve defense under pursuit on future saves.
+
+* The north Military spur ended at two broken altars. A bishop cost 36 HP
+  as the escape alternated 11 destinations between the same two landings.
+  Preserve the turn when a long escape leg skirts a cliff.
+* A new work torch was crafted and landed. A second Terrorbeak and a
+  Crawling Nightmare joined the first. The old policy allowed a prepared
+  pair and missed the wild crawler. Eleven target switches, no confirmed
+  kills. It redirected a dodge toward the torch. Five hits cost 44 HP in
+  2.07 s with the replacement helmet equipped.
+* Replayed 135 independent first decisions from client sightings between
+  10:37:23 and 10:37:59, holding readiness, light and clearance available
+  in the Lua fixture, with no travel goal. For all 65 trios and both
+  double-beak frames, group escape changed from false to true. For the
+  remaining 68 it stayed false. This checks dispatch, not damage or escape
+  success. Additional fixtures cover temporary visibility loss, two cliff
+  turns, lantern travel and a committed strike during light recovery.
+
+Retry 1 starts from a copy of pair 12, day 7, before the second descent.
+The paired saves were verified file by file. Route knowledge from this
+world is allowed in this development retry. Exclude it from fresh times.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

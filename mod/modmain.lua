@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.13"
+local adapter_version = "0.19.14"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
