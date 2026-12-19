@@ -39,7 +39,7 @@ function withoutOrdinarySpiders(observation) {
     && observation.local_control?.passage && observation.world?.shard === 'surface' && !t.targeting_player && !t.attacking;
   return threats.some(passing) ? { ...observation, threats: threats.filter(t => !passing(t)) } : observation;
 }
-const ruinsMobs = new Set(['crawlinghorror', 'terrorbeak', 'crawlingnightmare', 'nightmarebeak',
+const ruinsMobs = new Set(['crawlinghorror', 'terrorbeak', 'crawlingnightmare', 'nightmarebeak', 'ruinsnightmare',
   'knight', 'knight_nightmare', 'bishop', 'bishop_nightmare', 'rook', 'rook_nightmare']);
 export const isRuinsThreat = threat => ruinsMobs.has(threat.prefab);
 // Native passage owns mobile threats. A pursuing mob may be absent from
@@ -764,14 +764,15 @@ export function recordSurvivalResult(memory, action, observation) {
     if (validPoint(waypoint) && validPoint(action.args) && distance(waypoint, action.args) < 0.000001) {
       if (action.status === 'failed' && !retryableFailure) route.error = `Waypoint ${index + 1} failed; inspect the route before starting another travel task.`;
       if (action.status === 'succeeded') {
-        if (!validPoint(observation.player) || distance(observation.player, waypoint) > 1) {
+        const arrival = action.waypointObservation ?? observation.player;
+        if (!validPoint(arrival) || distance(arrival, waypoint) > 1) {
           route.error = `Waypoint ${index + 1} has no observed arrival despite a completed move; inspect the player position.`;
         } else {
           route.cursor = Math.max(route.cursor, index + 1);
           // Consecutive duplicate/near-identical waypoints can share one actual
           // arrival. Unrelated moves, food collection, and visited points cannot.
           while (route.cursor < route.waypoints.length
-            && distance(observation.player, route.waypoints[route.cursor]) <= 1) route.cursor += 1;
+            && distance(arrival, route.waypoints[route.cursor]) <= 1) route.cursor += 1;
         }
       }
     }

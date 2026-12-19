@@ -629,6 +629,72 @@ for _,station in ipairs({false,true}) do
     end
 end
 
+-- At a military corner the horned nightmare led a beak and a horror.
+-- A long outward leg is impossible but there is a short dry exit.
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.lantern=true
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.add("ruinsnightmare",-2.9,1.7).tags.attack=true
+    f.add("nightmarebeak",-2.3,-1.7)
+    f.add("crawlinghorror",-9,-6)
+    f.blocked=function(x,z) return x>3.8 or z>1 or x*x+z*z>16.01 end
+    f.tick()
+    local step=f.moves[1]
+    assert(step and step.x>0 and step.z<=1 and #f.strikes==0,
+        "Seek a short exit even when the horned nightmare started the escape")
+    assert(f.actor.encounter.beak_escape, "Count the targeting horned nightmare in the group")
+end
+
+-- A seventh flank with no gain must not park the survivor under fire.
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.goal,f.passing,f.lantern={x=14,z=0},true,true
+    local left=f.add("rook_nightmare",4,1)
+    local right=f.add("rook_nightmare",5,-1)
+    left.anim,right.anim="walk_loop","walk_loop"
+    f.tick()
+    assert(f.actor.route.leg)
+    f.actor.route.leg=nil
+    f.actor.route.flank_count=6
+    f.tick()
+    assert(f.actor.encounter and f.actor.route.maneuver=="separate" and not f.limiter)
+    f.tick()
+    assert(#f.moves>=2 and f.moves[#f.moves].x<0 and #f.strikes==0,
+        "Run clear of the rook pair when flanking fails to advance")
+    f.tick()
+    assert(f.actor.encounter, "A single dodge tick cannot reopen the same blocked passage")
+    f.player.x=-10
+    f.tick()
+    assert(f.outcome=="passage" and not f.actor.encounter)
+end
+
+-- An in-range queued click can move out of range before the charge clears.
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.lantern=true
+    local rook=f.add("rook_nightmare",-7,0)
+    rook.anim="atk"
+    f.tick()
+    local e=f.actor.encounter
+    e.waiting_walk={x=0,z=58,expires=f.time+0.4}
+    f.player.z,rook.z,rook.anim=-25,-25,"atk_skid"
+    e.dodge_x,e.dodge_z=nil,nil -- Evaluate a fresh local leg at this position.
+    f.tick()
+    assert(f.actor.encounter==e and not f.outcome,"Do not hand back a walk 83 units away")
+    local step=f.moves[#f.moves]
+    assert(step.z>f.player.z and step.z<0, "Bend a short safe leg toward the pending goal")
+    f.player.z,rook.z=-2,-2
+    f.tick()
+    assert(f.outcome=="passage" and not f.actor.encounter and #f.strikes==0,
+        "Allow the pending walk again at 60 units without claiming arrival")
+end
+
 -- A pending walk stays on the bridge until native defense can put the
 -- ordinary travel controller back in charge. A skid is not another attack.
 for _,mode in ipairs({"pending","suspended","guarded","mixed","orphaned","dark","station","expired","ordered","blast"}) do
@@ -644,7 +710,7 @@ for _,mode in ipairs({"pending","suspended","guarded","mixed","orphaned","dark",
     if mode=="suspended" or mode=="guarded" then
         f.goal={x=12,z=0,avoid_webs=mode=="guarded"}
     else
-        e.walk_waiting_until=f.time+0.4
+        e.waiting_walk={x=12,z=0,expires=f.time+0.4}
     end
     f.tick()
     assert(f.actor.encounter==e, "Keep the active dodge until the charge clears")
@@ -696,7 +762,7 @@ do
     assert(f.actor.encounter.rook_passage and not f.actor.encounter.avoidance)
     local bishop=f.add("bishop_nightmare",-7,4)
     bishop.anim="atk2_loop"
-    f.actor.encounter.walk_waiting_until=f.time+0.4
+    f.actor.encounter.waiting_walk={x=12,z=0,expires=f.time+0.4}
     f.tick()
     local e=f.actor.encounter
     assert(e and e.clockwork_escape and e.avoidance_prefabs.bishop_nightmare and #f.strikes==0,

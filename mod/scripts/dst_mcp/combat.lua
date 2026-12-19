@@ -35,7 +35,7 @@ DST_MCP_Combat = function(api)
             period = 4, swing_budget = 0.65, safe_range = 3.8},
     }
     local frankenpig_profile = {hits = 2, dodge = 3.5, punish = 1.3, strike = 12/30, period = 2, swing_budget = 0.4}
-    local avoidance_species = {frog = true, pigguard = true, bunnyman = true, bat = true}
+    local avoidance_species = {frog = true, pigguard = true, bunnyman = true, bat = true, ruinsnightmare = true}
     local passage_pursuers = {"worm", "slurper"}
     local spiders_to_pass = {spider = true, spider_warrior = true, spider_dropper = true,
         spider_hider = true, spider_spitter = true}
@@ -1349,8 +1349,15 @@ DST_MCP_Combat = function(api)
             or not self.owner_id or self.orphaned or self.release_requested
             or e.escape_refuel_pending or e.work_lantern_id or e.herd_torch or e.shadow_kill
             or not G.TheWorld.HasTag or not G.TheWorld:HasTag("cave")
-            or not api.disposition or not (api.ordinary_walk() or (e.walk_waiting_until or 0)>t)
+            or not api.disposition
             or not api.lantern_ready() or player:HasTag("busy") or player.components.playercontroller:IsBusy() then return false end
+        local waiting=e.waiting_walk
+        if not api.ordinary_walk() and (not waiting or waiting.expires<=t) then return false end
+        local gx,gz=api.travel_goal()
+        if not gx then gx,gz=waiting.x,waiting.z end
+        local px,_,pz=player.Transform:GetWorldPosition()
+        if distance(px,pz,gx,gz)>64 then return false end
+        local clearance=self.route and (self.route.flank_count or 0)>=6 and 12 or 4
         for _, r in pairs(e.opponents) do
             if r.prefab~="rook_nightmare" and r.prefab~="bishop_nightmare" and r.prefab~="knight_nightmare" then return false end
             if r.visible and not r.dead then
@@ -1360,7 +1367,7 @@ DST_MCP_Combat = function(api)
                     abandon_passage(e,r.id)
                     return false
                 end
-                if r.attack_animation or player:GetDistanceSqToInst(r.entity)<4^2
+                if r.attack_animation or player:GetDistanceSqToInst(r.entity)<clearance^2
                     or flag~="ignore" or reason~="ordinary passage"
                     or r.prefab=="rook_nightmare" and not api.rook_passage_allowed(r.entity) then return false end
             end
@@ -1448,11 +1455,17 @@ DST_MCP_Combat = function(api)
             if t < (e.escape_route_retry or 0) then return end
             local best, lights = nil, api.lights()
             local group_escape = e.avoidance_prefabs.monkey or e.beak_escape or e.clockwork_escape or e.spider_escape
-                or e.avoidance_prefabs.crawlingnightmare or e.avoidance_prefabs.nightmarebeak
+                or e.avoidance_prefabs.crawlingnightmare or e.avoidance_prefabs.nightmarebeak or e.avoidance_prefabs.ruinsnightmare
             local fissures = api.active_fissures(px, pz, vicinity)
             local obstructed = api.escape_obstruction(px, pz, vicinity)
             local gx, gz
-            if not e.lost_passage and api.travel_goal then gx, gz = api.travel_goal() end
+            if not e.lost_passage and self.owner_id and not self.orphaned and not self.release_requested then
+                if api.travel_goal then gx,gz=api.travel_goal() end
+                -- A command still waiting for defense can guide the ranking of
+                -- safe local legs. It is never issued by the encounter loop.
+                local waiting=e.waiting_walk
+                if not gx and waiting and waiting.expires>t then gx,gz=waiting.x,waiting.z end
+            end
             local function stalled_heading(dx, dz)
                 for _, stall in ipairs(e.avoidance_stalls or {}) do
                     if distance(px, pz, stall.x, stall.z) < 4 and dx*stall.dx+dz*stall.dz > math.cos(math.pi/8)+0.001 then
@@ -1721,7 +1734,9 @@ DST_MCP_Combat = function(api)
                             id=mob.GUID,prefab=mob.prefab,passing_rook=passing_rook}
                     end
                 end
-                if profile.shadow and gap<=18 then
+                if mob.prefab=="ruinsnightmare" and locked and gap<=18 then
+                    shadows=shadows+1
+                elseif profile.shadow and gap<=18 then
                     local hostile=flag=="hostile" and (locked or mob:HostileToPlayerTest(player)) and player.replica.combat:CanTarget(mob)
                     if hostile then sane=sane+1 end
                     if hostile or locked then shadows=shadows+1 end
@@ -1744,7 +1759,7 @@ DST_MCP_Combat = function(api)
         if not pack and sane>0 and api.ready_shadows(api.weapon(true)) then
             hard=true
         elseif pack or sane>0 then
-            for _, h in ipairs(hazards) do if (profiles[h.prefab] or {}).shadow then h.radius=12 end end
+            for _, h in ipairs(hazards) do if (profiles[h.prefab] or {}).shadow or h.prefab=="ruinsnightmare" then h.radius=12 end end
         end
         if #foes>=2 then
             for _,h in ipairs(hazards) do
@@ -1836,14 +1851,20 @@ DST_MCP_Combat = function(api)
             route.flank_count=(route.flank_count or 0)+1
             route.leg,route.maneuver,route.changed_at=best,"flank",t
             api.move(best.x,best.z)
-        elseif #foes>0 and not best then
+        elseif #foes>0 then
             route.maneuver="separate"
             local nearest
             for _,mob in ipairs(foes) do
                 if not nearest or player:GetDistanceSqToInst(mob)<player:GetDistanceSqToInst(nearest)
                     or player:GetDistanceSqToInst(mob)==player:GetDistanceSqToInst(nearest) and mob.GUID<nearest.GUID then nearest=mob end
             end
-            begin(nearest,nil)
+            local e=begin(nearest,nil)
+            -- A passive passing rook normally releases its dodge immediately.
+            -- After six fruitless flanks that would repeat the blocked walk.
+            if route.flank_count>=6 and (e.rook_passage or e.knight_passage) then
+                e.avoidance,e.disengaging,e.clockwork_escape=true,true,true
+                e.avoidance_prefabs[nearest.prefab]=true
+            end
             return true
         else
             route.stalled=#foes==0 and route.flank_count>=6
@@ -2069,7 +2090,7 @@ DST_MCP_Combat = function(api)
                     e.target_id,e.prefab,e.opening=mob.GUID,mob.prefab,not profile.shadow
                 end
                 shadow_pursuit = shadow_pursuit or profile.shadow == true or mob.prefab=="ruinsnightmare"
-                if profile.shadow and player:GetDistanceSqToInst(mob)<=18^2 then
+                if (profile.shadow or mob.prefab=="ruinsnightmare" and targeting(mob,player)) and player:GetDistanceSqToInst(mob)<=18^2 then
                     shadows=shadows+1
                     if profile==fast_shadow and targeting(mob,player) then pursuing_beaks=pursuing_beaks+1 end
                 end
@@ -2303,7 +2324,7 @@ DST_MCP_Combat = function(api)
                 local trailing, beaks=0,0
                 for _,record in pairs(e.opponents) do
                     local profile=profile_for(record)
-                    if profile.shadow and not record.dead
+                    if (profile.shadow or record.prefab=="ruinsnightmare") and not record.dead
                         and (record.visible and record.targeting or not record.visible and t-record.last_seen<2)
                         and distance(px,pz,record.x,record.z)<=24 then
                         trailing=trailing+1

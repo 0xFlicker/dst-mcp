@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.23"
+local adapter_version = "0.19.24"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2153,6 +2153,7 @@ local function resume_suspended(e)
         active.last_x,active.last_z,active.progress=x,z,now()
     elseif active.verb == "move_to" then
         local x, _, z = player.Transform:GetWorldPosition()
+        if (x-active.x)^2+(z-active.z)^2>64^2 then error("Defense carried the waypoint out of range; choose a closer destination") end
         active.walk_x, active.walk_z = x, z
         if active.avoid_webs then require_web_free_leg(player, active.x, active.z) end
         perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(active.x, 0, active.z)), nil, active.x, active.z)
@@ -2317,6 +2318,8 @@ combat = new_combat({
     active_id = function() return active and active.id end,
     travel_goal = function()
         if active and (active.verb == "move_to" or active.verb == "follow_cave_edge") then return active.x, active.z end
+        local hint=combat.encounter and combat.encounter.next_waypoint
+        if hint and not combat.orphaned and not combat.release_requested then return hint.x,hint.z end
     end,
     ordinary_walk = function()
         return active and active.verb == "move_to" and not active.avoid_webs
@@ -3447,7 +3450,10 @@ local function execute(command)
     if command.verb ~= "stop" and (combat.encounter or combat.lantern_hit or combat.floor_escape or emergency_light)
         and combat:allows(command.owner_id) then
         if combat.encounter and not active and command.verb=="move_to" and command.args and not command.args.avoid_webs then
-            combat.encounter.walk_waiting_until=now()+0.4
+            local x,z=command.args.x,command.args.z
+            if type(x)=="number" and type(z)=="number" and math.abs(x)<=10000 and math.abs(z)<=10000 then
+                combat.encounter.waiting_walk={x=x,z=z,expires=now()+0.4}
+            end
         end
         return
     end
@@ -3509,6 +3515,7 @@ local function execute(command)
         perform(action, nil, args.x, args.z)
         active = {id = command.id, owner_id = command.owner_id, verb = command.verb, x = args.x, z = args.z,
             walk_x = px, walk_z = pz, on_web = visible_web(player, px, pz), started_at = now(),
+            next_waypoint = command.next_waypoint,
             avoid_webs = args.avoid_webs, native_detour = args.native_route or not resource_approach(player, args.x, args.z).reachable,
             deadline = now() + 90}
     elseif command.verb == "beard_transfer" then
@@ -3913,6 +3920,17 @@ local function exchange()
         return
     end
     if transport.retry_at and t < transport.retry_at then return end
+    -- An actual crossing during a dodge counts for an intermediate waypoint.
+    -- Leave movement with defense. The next click still needs its own command.
+    if combat.encounter and active and active.verb=="move_to" and active.next_waypoint and not active.avoid_webs
+        and combat:allows(active.owner_id) and not combat.release_requested and not combat.paused and lifecycle()=="in_game" then
+        local x,_,z=G.ThePlayer.Transform:GetWorldPosition()
+        if (x-active.x)^2+(z-active.z)^2<=1 and not visible_web(G.ThePlayer,x,z) then
+            combat.encounter.next_waypoint=active.next_waypoint
+            combat.route=nil
+            finish(active.id,"succeeded",{x=x,z=z,during_defense=true})
+        end
+    end
     seq = seq + 1
     request_generation = request_generation + 1
     local generation = request_generation

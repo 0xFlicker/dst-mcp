@@ -178,6 +178,13 @@ export class GameBridge {
   }
 
   finish(job, status, result, error) {
+    // Defense can carry Wilson farther before the task planner runs again.
+    // Preserve the observed position paired with the intermediate receipt.
+    if (job.nextWaypoint && status === 'succeeded' && job.session === this.session
+      && this.lifecycle === 'in_game' && !this.observation.observation_failed && this.observation.player) {
+      const { x, z } = this.observation.player;
+      job.waypointObservation = { x, z };
+    }
     if (this.active === job && status === 'succeeded' && job.session === this.session
       && !this.tasks.active && !this.play.active && this.lifecycle === 'in_game'
       && this.observation.world?.shard === 'caves' && !this.observation.observation_failed
@@ -309,6 +316,11 @@ export class GameBridge {
       const target = this.observation.targets?.find(t => t.action === 'PICKUP' && String(t.target_id) === args.target_id);
       const counts = this.observation.inventory?.counts;
       if (target?.product && counts) job.pickup = { x: target.x, z: target.z, product: target.product, before: counts[target.product] ?? 0 };
+    }
+    if (taskId && verb === 'move_to' && !args.avoid_webs) {
+      const route = this.tasks.active?.memory.travel;
+      const point = route?.waypoints[route.cursor];
+      if (point && point.x === args.x && point.z === args.z) job.nextWaypoint = route.waypoints[route.cursor + 1];
     }
     this.actions.set(job.id, job);
     this.active = job;
@@ -562,6 +574,7 @@ export class GameBridge {
       && (job.verb === 'stop' || !this.foreignOwner())) {
       job.status = 'running';
       command = { id: job.id, verb: job.verb, args: job.args, owner_id: job.owner_id };
+      if (job.nextWaypoint) command.next_waypoint = job.nextWaypoint;
     }
     this.trace({ event: 'observation', session: this.session, seq: data.seq, lifecycle: this.lifecycle, observation: this.observation });
     const tracked = [this.tasks.active?.goal, ...(this.play.active?.milestones ?? []).filter(m => m.status !== 'succeeded').map(m => m.goal)]

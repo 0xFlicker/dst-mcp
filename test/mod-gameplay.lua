@@ -2196,6 +2196,41 @@ do
         items[88], equips.body, nearby = nil, prior_body, {}
     end
 
+    -- A defensive chase can carry Wilson through an intermediate waypoint.
+    for _, through in ipairs({true,false}) do
+        local id=through and "crossing" or "final-stop"
+        nearby,px,pz={},0,0
+        exchange({id=id,owner_id="task:"..id,verb="move_to",args={x=10,z=0},
+            next_waypoint=through and {x=15,z=6} or nil})
+        local hostile=enemy(8292,"ruinsnightmare")
+        hostile.replica.combat.GetTarget=function() return player end
+        hostile.x,hostile.z=2,0
+        nearby={hostile}
+        local map=G.TheWorld.Map
+        local passable=map.IsPassableAtPoint
+        map.IsPassableAtPoint=function() return false end
+        C.advance(.35); C.frame()
+        map.IsPassableAtPoint=passable
+        assert(pending(id).observation.local_control.encounter)
+        px=9.6
+        local before=#dispatched
+        local packet=exchange(nil)
+        assert(packet.observation.local_control.encounter,"Retain local defense through a waypoint")
+        for i=before+1,#dispatched do
+            local q=dispatched[i].pos
+            assert(not q or q.x~=15 or q.z~=6,"Never issue the next waypoint as a command during defense")
+        end
+        local receipt=result(packet,id)
+        if through then
+            assert(receipt and receipt.status=="succeeded" and receipt.result.during_defense)
+            assert(not result(exchange(nil),id),"No duplicate receipt after acknowledgment")
+        else
+            assert(not receipt,"Final arrival waits until defense releases movement")
+        end
+        stop(id)
+        nearby,px,pz={},0,0
+    end
+
     -- A spider chase can drive Wilson into a shoreline pocket with no long leg.
     -- Reuse the torch and take a short inland turn while combat still owns him.
     do

@@ -473,6 +473,36 @@ test('guarded travel interrupts for light and resumes the same waypoint before a
   assert.equal(b.tasks.status(task.id).status, 'succeeded');
 });
 
+test('defense can cross an intermediate waypoint without handing the client back early', () => {
+  for (const reached of [true, false]) {
+    const { b, exchange } = harness();
+    const state = observed({ targets: [] });
+    exchange(state);
+    const waypoints = [{ x: 12, z: 0 }, { x: 20, z: 4 }];
+    const task = b.tasks.start({ type: 'travel', waypoints });
+    const first = exchange(state).command;
+    assert.deepEqual(first.next_waypoint, waypoints[1]);
+    state.local_control = { owner_id: task.id, encounter: { active: true } };
+    state.player.x = reached ? 11.5 : 8;
+    const receipt = { id: first.id, status: 'succeeded', result: { x: 12, z: 0, during_defense: true } };
+    assert.equal(exchange(state, [receipt]).command, null);
+    state.player.x = reached ? 17 : 12;
+    assert.equal(exchange(state, [receipt]).command, null);
+    delete state.local_control.encounter;
+    const next = exchange(state).command;
+    if (reached) {
+      assert.deepEqual(next.args, waypoints[1]);
+      assert.equal(next.next_waypoint, undefined);
+      Object.assign(state.player, waypoints[1]);
+      exchange(state, [{ id: next.id, status: 'succeeded' }]);
+      assert.equal(b.tasks.status(task.id).status, 'succeeded');
+    } else {
+      assert.equal(next, null);
+      assert.match(b.tasks.status(task.id).reason, /no observed arrival/);
+    }
+  }
+});
+
 test('spatial memory records fresh walking frames between actions, survives tasks, and clears for a new session', () => {
   const { b, exchange } = harness();
   const resource = { target_id: 'gold', prefab: 'rock2', action: 'MINE', products: ['goldnugget'], x: -20, z: 0 };
