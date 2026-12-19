@@ -919,6 +919,45 @@ separate directories. Each archive verified. No Guardian in either.
   reproduced both the axe detour and the failure to turn inland.
   Reserve Rush 05 for the next supervised validation.
 
+## Rush 05 · fresh validation
+
+* Windows Steam 768736, Lag Compensation off, 0.19.27, clean
+  `ac6a7652d5e67267b341c59220f0b5fa5ec7f80e`, 18:55:24–19:42:36 UTC
+  on 2026-12-19, OBS 11-55-24. Fresh Wilson, supervised through MCP.
+  First pick on day 1. Used a wormhole to mine, dismantled the field
+  lab and returned to the village. Seven skins by day 3.48. Built the
+  Alchemy Engine and both gold tools by 3.93. Day 4.46 bulb dip.
+* The material search doubled back past old grass sightings. Directed
+  it toward new terrain. Day 5.49 lantern. No big meat found. Used
+  three spears instead. Day 5.79 descent with 150/145/176 and 247
+  packed. Up to 17 carrots in a cave patch. Reached 21 light bulbs.
+* Day 6.00 automatic snapshot 7 at a flower. A passive Slurtle Mound
+  cancelled the same pickup 25 times. The new check let it proceed on
+  all 98 isolated nearby observations. Keep screening active creatures.
+  In the next mud fork, directed Wilson west past a briefly witnessed
+  cave banana tree. The narrow southern mud leads toward the tree.
+  The scout alone chose closer positions on 9/9 eligible observations
+  before and after weighting unvisited trees. One choice advanced 24
+  units instead of 4. This comparison held bulbs and busy state fixed.
+* Wrong turn into the western tall stalagmites. At 19:41:58 a Hound
+  Batilisk knocked off one helmet, replaced from inventory. Cornered
+  at a cliff, the second attachment landed at 19:42:08.309 without
+  another spare. 132 to 122 HP then repeated 5s and bat strikes. Sent
+  stop then eat too late. Last living frame 2/128/112. Ghost at 6.88.
+  No Guardian. Both shards saved pair 9. Verified 55 archived files.
+  OBS checked with audio and aligned HUD at 46:42.900 and 46:43.860.
+* 10,215 living observations, 375.248 clear idle seconds in 2758.815
+  observed, including long supervised pauses on the surface. 729
+  successful non-stop receipts, 40 failed, 149 cancelled. Training
+  blocked. Retired to development. Reserve Rush 06 for fresh validation.
+* On 0.19.28 the client detaches an equipped Hound Batilisk without a
+  spare and retries after 350 ms if the replica still shows it.
+  Returned unequip on 18 non-busy observations of the attachment,
+  first 225 ms after the second bite, and waited on 20 busy frames.
+  Native Lua gameplay fixture passed with 1,230 packets. The next
+  live retry from snapshot 7 exercises the bulb stop and mud fork.
+  No live bite credit until the bite itself is seen and cleared.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

@@ -1213,14 +1213,16 @@ test('catalog recipes respect non-science technology and native purchases with n
   assert.equal(planSurvival(state, { type: 'craft', recipe: 'test_purchase' }).command.args.recipe, 'test_purchase');
 });
 
-test('an attached cave Slurper is removed before Wilson replaces his helmet', () => {
+test('remove an attached cave creature before replacing the helmet, even when no spare remains', () => {
   const state = observation();
   state.world.shard = 'caves';
-  const helmet = addItem(state, 'footballhat', { percent: 1 });
-  state.inventory.equipped.head = { prefab: 'slurper', item_id: '70' };
   const goal = { type: 'scout', prefab: 'lichen' };
-  assert.deepEqual(planSurvival(state, goal).command, { verb: 'unequip', args: { item_id: '70' } });
+  for (const prefab of ['slurper', 'bat_boss', 'bat_boss_shadow']) {
+    state.inventory.equipped.head = { prefab, item_id: '70' };
+    assert.deepEqual(planSurvival(state, goal).command, { verb: 'unequip', args: { item_id: '70' } });
+  }
   delete state.inventory.equipped.head;
+  const helmet = addItem(state, 'footballhat', { percent: 1 });
   assert.deepEqual(planSurvival(state, goal).command, { verb: 'equip', args: { item_id: helmet.item_id } });
 });
 
@@ -4994,6 +4996,23 @@ test('native daytime work beside a passive den does not cancel and retry the sam
   den.disposition = 'ignore';
   state.world.phase = 'dusk';
   assert.equal(work().kind, 'route');
+});
+
+test('a passive Slurtle Mound cannot repeatedly interrupt a light flower pickup', () => {
+  const state = observation();
+  state.world.shard = 'caves';
+  state.player.in_light = true;
+  state.inventory.equipped.hands = addItem(state, 'lantern', { location: 'equipped', percent: 0.8 });
+  state.local_control = { passage: { maneuver: 'idle', defense_owns_movement: false } };
+  const mound = { prefab: 'slurtlehole', disposition: 'ignore', x: -4.4, z: -3.2, distance: 5.46 };
+  state.threats = [mound];
+  const pick = () => survivalInterrupt(state, { destination: { x: 0.15, z: 0.5 } });
+  assert.equal(pick(), null);
+  mound.disposition = 'safe';
+  assert.equal(pick().kind, 'route');
+  mound.disposition = 'ignore';
+  state.threats.push({ ...mound, prefab: 'slurtle', targeting_player: true });
+  assert.equal(pick().kind, 'route');
 });
 
 test('an optional drop inside a roaming den corridor cannot interrupt a safe departure', () => {

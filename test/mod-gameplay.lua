@@ -4010,22 +4010,24 @@ do
     nearby, equips.hands = saved_nearby, saved_hand
 end
 
--- An attached Slurper detaches to the ground, including with a full pack.
-do
+-- Each head parasite must actually detach, including with a full pack.
+for index, prefab in ipairs({"slurper", "bat_boss", "bat_boss_shadow"}) do
     local previous_head, previous_drop, previous_full = equips.head, inv.DropItemFromInvTile, inv.IsFull
-    local slurper = entity(8219, "slurper", 2, 0)
+    local creature = entity(12000 + index, prefab, 2, 0)
+    local id = "detach-" .. prefab
     local dropped
-    equips.head = slurper
+    equips.head = creature
     inv.IsFull = function() return true end
     inv.DropItemFromInvTile = function(_, item) dropped = item end
-    exchange({id = "detach-slurper", verb = "unequip", args = {item_id = "8219"}})
-    assert(dropped == slurper)
-    pending("detach-slurper")
-    equips.head, slurper.visible = nil, false
-    pending("detach-slurper")
-    slurper.visible = true
-    local receipt = result(exchange(nil), "detach-slurper")
-    assert(receipt.status == "succeeded" and receipt.result.detached and not receipt.result.retained)
+    exchange({id = id, verb = "unequip", args = {item_id = tostring(creature.GUID)}})
+    assert(dropped == creature)
+    pending(id)
+    equips.head, creature.visible = nil, false
+    pending(id)
+    creature.visible = true
+    local receipt = result(exchange(nil), id)
+    assert(receipt.status == "succeeded" and receipt.result.prefab == prefab
+        and receipt.result.detached and not receipt.result.retained)
     equips.head, inv.DropItemFromInvTile, inv.IsFull = previous_head, previous_drop, previous_full
 end
 
@@ -4186,6 +4188,25 @@ do
     C.advance(0.2)
     C.watchdog()
     assert(#used == before_slurp + 2 and used[#used] == worn, "Immediately request a carried helmet after the Slurper comes off")
+    local drop, drops = inv.DropItemFromInvTile, {}
+    inv.DropItemFromInvTile = function(_, item, single)
+        assert(single == false)
+        drops[#drops+1] = item
+    end
+    local bat = entity(8248, "bat_boss")
+    equips.head, items[47] = bat, nil
+    C.advance(0.4)
+    C.watchdog()
+    C.watchdog()
+    assert(#drops == 1 and drops[1] == bat, "A second bite must detach with no spare helmet without spamming the native action")
+    C.advance(0.4)
+    C.watchdog()
+    assert(#drops == 2 and drops[2] == bat, "Retry while the parasite is still attached, within the stun window")
+    equips.head, items[47] = nil, spare
+    C.advance(0.1)
+    C.watchdog()
+    assert(#drops == 2 and used[#used] == spare, "Replace the helmet as soon as the bat detaches")
+    inv.DropItemFromInvTile = drop
     equips.head, equips.hands, items[47], nearby, G.TheWorld.HasTag = old_head, old_hands, nil, old_nearby, old_shard
     C.control({bridge_id = "armor-rotation", owner_id = "cave-armor", intent = "run"})
     exchange({id = "halt-armor-rotation", verb = "stop", args = {}})

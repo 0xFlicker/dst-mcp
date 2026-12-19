@@ -18,7 +18,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.27"
+local adapter_version = "0.19.28"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -2174,6 +2174,10 @@ local function resume_suspended(e)
     end
 end
 
+function armor.attached(item)
+    return item and (item.prefab == "slurper" or item.prefab == "bat_boss" or item.prefab == "bat_boss_shadow")
+end
+
 function armor.helmet(data, prefer_weaker)
     local head = data.equipped.head
     local wearing = head and head.prefab == "footballhat" and head.percent ~= 0
@@ -2263,19 +2267,26 @@ function armor.watchdog()
     local player = G.ThePlayer
     if armor.player ~= player or armor.world ~= G.TheWorld then
         armor.player, armor.world = player, G.TheWorld
-        armor.last_helmet, armor.displaced, armor.craft, armor.pending, armor.replacing = nil, nil, nil, nil, nil
+        armor.last_helmet, armor.displaced, armor.craft, armor.pending, armor.replacing, armor.remove_retry = nil, nil, nil, nil, nil, nil
     end
     if combat.encounter or active or emergency_light then armor.craft = nil end
     local equipped = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HEAD)
     if equipped and equipped.prefab == "footballhat" then armor.last_helmet = equipped.GUID end
     local t = now()
     if player.components.playercontroller:IsBusy() or inventory_busy(player) or player.replica.inventory:GetActiveItem() then return end
-    if equipped and equipped.prefab == "slurper" then
+    if armor.attached(equipped) then
+        -- Remove a biting bat even in a chase and with no spare helmet.
+        -- Waiting for clearance can outlast both the stun window and Wilson.
+        if active and active.detach and active.item_id == tostring(equipped.GUID) then return end
         if t >= (armor.remove_retry or 0) then
             armor.remove_retry = t + 0.35
             armor.pending, armor.replacing = nil, true
             armor.displaced = armor.last_helmet
-            native_item_action(equipped, "UNEQUIP")
+            if equipped.prefab == "slurper" then
+                native_item_action(equipped, "UNEQUIP")
+            else
+                player.replica.inventory:DropItemFromInvTile(equipped, false)
+            end
         end
         return
     end
@@ -2667,7 +2678,7 @@ combat = new_combat({
         local player = G.ThePlayer
         if player.components.playercontroller:IsBusy() or inventory_busy(player) then return end
         local data = inventory()
-        if data.equipped.head and data.equipped.head.prefab == "slurper" then return end
+        if armor.attached(data.equipped.head) then return end
         if armor.helmet(data, false) then return end
         if escaping and data.equipped.body and data.equipped.body.prefab == "backpack" then return end
         for _, item in pairs(data.equipped) do
@@ -3199,10 +3210,10 @@ local function update_action()
         local data = inventory()
         if job.detach then
             local head = data.equipped[G.EQUIPSLOTS.HEAD]
-            local slurper = G.Ents[tonumber(job.item_id)]
-            if (not head or head.item_id ~= job.item_id) and not (data.counts.slurper and data.counts.slurper > 0)
-                and visible(slurper, 12) then
-                finish(job.id, "succeeded", {item_id = job.item_id, prefab = "slurper", unequipped = true, detached = true})
+            local released = G.Ents[tonumber(job.item_id)]
+            if (not head or head.item_id ~= job.item_id) and (data.counts[job.product] or 0) == 0
+                and released and released.prefab == job.product and visible(released, 12) then
+                finish(job.id, "succeeded", {item_id = job.item_id, prefab = job.product, unequipped = true, detached = true})
             end
             return
         end
@@ -3617,7 +3628,7 @@ local function execute(command)
             if record.location ~= "inventory" and record.location ~= "backpack" then error("Item must be equipped or safely stored before unequipping") end
             finish(command.id, "succeeded", {item_id = args.item_id, prefab = item.prefab, unequipped = true, retained = true})
         else
-            local detach = command.verb == "unequip" and item.prefab == "slurper" and record.equipped == G.EQUIPSLOTS.HEAD
+            local detach = command.verb == "unequip" and armor.attached(item) and record.equipped == G.EQUIPSLOTS.HEAD
             if command.verb == "unequip" and not detach and inventory().full then error("Make room in inventory before unequipping; the item must not drop") end
             local hunger, health, sanity = player.replica.hunger, player.replica.health, player.replica.sanity
             local needs_sanity = (item.prefab == "green_cap_cooked" or item.prefab == "blue_cap_cooked")

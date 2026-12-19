@@ -107,6 +107,11 @@ export function lichenSearchInterest(observation, navigation) {
   const flowers = localGroup(lightFlower);
   const rocks = localGroup(s => /^stalagmite(?:_tall)?(?:_full|_med|_low)?$/.test(s.prefab));
   const chain = localGroup(s => s.prefab === 'daywalker_pillar')[0];
+  // A tree can be visible for a moment across a chasm at the edge of
+  // the Wilds. Favor a nearby survey in that direction until we visit it.
+  const trees = [...list(observation.targets), ...list(navigation?.resources)].filter(t =>
+    t.prefab === 'cave_banana_tree' && point(t) && distance(origin, t) <= 48
+    && !list(navigation?.nodes).some(n => point(n) && distance(n, t) < 12));
   const center = group => ({ x: group.reduce((sum, p) => sum + p.x, 0) / group.length,
     z: group.reduce((sum, p) => sum + p.z, 0) / group.length });
   let boundary;
@@ -125,6 +130,10 @@ export function lichenSearchInterest(observation, navigation) {
     const fungus = candidate.terrain_type?.startsWith('FUNGUS') || candidate.terrain_class === 'fungus';
     let score = isMud(candidate) ? 48 : fungus ? 14 : 0;
     if (chain) score += Math.max(0, 24 - distance(candidate, chain) / 2);
+    if (trees.length && isMud(candidate) && distance(candidate, origin) <= 48) {
+      const gap = trees.reduce((closest, tree) => Math.min(closest, distance(tree, candidate)), Infinity);
+      score += Math.max(0, 36 - gap);
+    }
     if (boundary) {
       // Both ends of the boundary are hypotheses. The vector between the
       // opposing landmarks is its normal, not the direction to follow.

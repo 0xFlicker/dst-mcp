@@ -52,6 +52,26 @@ test('only a witnessed movement stall backs the survey off a cave rim', () => {
   assert.deepEqual(planSurvival(bank, search, failed).command.args, { x: 22, z: -7, native_route: true });
 });
 
+test('a brief banana tree sighting favors nearby mud in the Wilds direction until visited', () => {
+  const tree = { x: 6, z: -29, prefab: 'cave_banana_tree', action: 'PICK', target_id: 'tree',
+    product: 'cave_banana', approach: { reachable: false, reason: 'blocked' } };
+  const south = land(0, -24, 'MUD'), west = land(-24, 0, 'MUD');
+  const state = view(land(0, 0, 'MUD'), [west, south]);
+  state.targets = [tree];
+  const navigation = observeNavigation(createNavigation(), state);
+  const search = { type: 'scout', prefab: 'lichen' };
+  const rank = () => caveSearchInterest(state, navigation, search.prefab);
+  assert.ok(rank()(south) > rank()(west));
+  state.targets = [];
+  const step = planSurvival(state, search, createSurvivalMemory(state, search, navigation));
+  assert.deepEqual(step.command, { verb: 'move_to', args: { x: 0, z: -24 } });
+  navigation.nodes.push(south);
+  assert.equal(rank()(south), rank()(west));
+  navigation.nodes.pop();
+  navigation.resources[0].prefab = 'cave_banana';
+  assert.equal(rank()(south), rank()(west), 'A dropped banana does not identify a grove');
+});
+
 test('a distant lichen search competes with newly revealed mud after another outing', () => {
   const search = { type: 'scout', prefab: 'lichen' };
   const old = land(-24, 0, 'FUNGUSGREEN');

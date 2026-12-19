@@ -191,7 +191,7 @@ export function createMcp(bridge) {
   register('dst_cook_blue_cap', 'Cook one carried raw blue cap at a nearby lit fire. Verify the cooked cap in inventory before eating it with dst_eat.', {
     item_id: entity, target_id: entity,
   }, args => bridge.command('cook_blue_cap', args));
-  register('dst_unequip', 'Return an equipped item to inventory through its native action. An attached Slurper is released and verified on the ground.', {
+  register('dst_unequip', 'Return an equipped item to inventory through its native action. An attached Slurper or biting bat is released and verified nearby.', {
     item_id: entity,
   }, args => bridge.command('unequip', args));
   register('dst_refuel_lantern', 'Use one carried light bulb on a carried lantern. Confirms the bulb was consumed and the same lantern gained fuel.', {

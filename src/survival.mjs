@@ -320,6 +320,10 @@ function threatOnApproach(observation, destination, ignoredTarget, origin = obse
   return threats.find(threat => {
     if (isSurfaceClockwork(observation, threat)) return false;
     if (isIdleResidentPig(threat)) return false;
+    // An idle Slurtle Mound has the hostile tag. It cannot pursue a picker.
+    // Keep checking the live Slurtles and any explicit avoidance order.
+    if (threat.prefab === 'slurtlehole' && threat.disposition === 'ignore' && !threat.targeting_player
+      && !threat.attacking && observation.local_control?.passage && observation.world?.shard === 'caves') return false;
     if (passageMobs.has(threat.prefab) && validPoint(threat)) return !inTransit && distance(destination, threat) < 7;
     if (ignoredTarget != null && String(threat.target_id) === String(ignoredTarget)) return false;
     // Native combat handles the observed common-mob group and incoming attacks.
@@ -967,8 +971,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (goal?.type === 'labyrinth' && observation.world?.shard !== 'caves') return blocked('Start the Labyrinth task in the caves.');
   if (goal?.type === 'labyrinth' && guardianOnApproach(observation)) return blocked('Living Guardian on the connected approach. Stop for the paired save.');
   const head = observation.inventory?.equipped?.head;
-  if (observation.world?.shard === 'caves' && !observation.player.busy && head?.prefab === 'slurper' && head.item_id) {
-    return { status: 'running', command: { verb: 'unequip', args: { item_id: String(head.item_id) } }, reason: 'Remove the attached Slurper from Wilson’s head.' };
+  if (observation.world?.shard === 'caves' && !observation.player.busy
+    && ['slurper', 'bat_boss', 'bat_boss_shadow'].includes(head?.prefab) && head.item_id) {
+    return { status: 'running', command: { verb: 'unequip', args: { item_id: String(head.item_id) } }, reason: 'Knock the attached creature off Wilson’s head.' };
   }
   if (observation.world?.shard === 'caves' && observation.player.in_light && !observation.player.busy && !head) {
     const helmet = items(observation).find(item => item.prefab === 'footballhat' && item.percent !== 0 && item.item_id);
