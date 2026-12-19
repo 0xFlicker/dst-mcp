@@ -406,6 +406,21 @@ copies of both day-7 saves in pair 12.
   orphaned ownership, web-edge clicks and lack of a lit lantern retain the guard.
   Retry 4 starts on its own verified copy of retry 2 pair 16.
 
+### Rush 01, fourth known-map retry
+
+* Clean `78bd7811a9b3a2f93e67b70d95e8badb7f980a1f`, Windows 0.19.17,
+  UTC 12:19:28–12:21:59. Day 9 pair 16 of retry 2. First three
+  waypoints completed. The first recovery handed back to passage. No
+  damage on either military approach. On the second crossing, at
+  12:21:02.721 a rook sidestep began. An ordinary bishop joined.
+  The trace records a ham bat equip, failed action and darkness retreat.
+  Wilson returned north to the first spiral. Saved pair 18, last sample
+  98 HP, 134 hunger, 119 sanity. No arrival.
+* A bishop joining an in-progress rook dodge reproduced the missing
+  group separation in the fixture. Version 0.19.18 routes an ignored
+  joining clockwork through local protection and movement instead of a
+  weapon change. Test from another copy of retry 2 pair 16.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

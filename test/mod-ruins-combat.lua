@@ -595,6 +595,29 @@ for _,mode in ipairs({"pending","suspended","guarded","mixed","orphaned","dark",
     end
 end
 
+-- A bishop joining a rook sidestep used to promote the passage to a
+-- weapon fight, replacing the lantern and forcing an accidental dark retreat.
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.actor:control({bridge_id="fixture",owner_id="travel",intent="run"})
+    f.recent_walk,f.lantern=true,true
+    local rook=f.add("rook_nightmare",-6,0)
+    rook.anim="paw_loop"
+    f.tick()
+    assert(f.actor.encounter.rook_passage and not f.actor.encounter.avoidance)
+    local bishop=f.add("bishop_nightmare",-7,4)
+    bishop.anim="atk2_loop"
+    f.actor.encounter.walk_waiting_until=f.time+0.4
+    f.tick()
+    local e=f.actor.encounter
+    assert(e and e.clockwork_escape and e.avoidance_prefabs.bishop_nightmare and #f.strikes==0,
+        "An ordinary passing bishop must not turn a rook dodge into a weapon fight")
+    bishop.anim,rook.anim="walk_loop","atk_skid"
+    f.tick()
+    assert(f.outcome=="passage" and not f.actor.encounter and #f.strikes==0)
+end
+
 -- A 0.1s client scan can fall between the previous receipt and the next click.
 -- A charge that commits during that gap still needs its own sidestep.
 do

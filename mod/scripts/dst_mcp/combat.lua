@@ -1967,7 +1967,13 @@ DST_MCP_Combat = function(api)
                 hound_pursuit = hound_pursuit or hounds[mob.prefab] == true
                 local profile = profiles[mob.prefab] or {}
                 local passage = passage_opponent(e,mob,profile)
+                local clockwork = profile.bishop or profile.knight or profile.rook
                 if e.passage_only and not passage then
+                    -- A second clockwork can join between the sidestep and
+                    -- the next click. Keep the light and separate the group.
+                    if cave and clockwork and flag=="ignore" and not e.job then
+                        e.clockwork_escape=true
+                    end
                     e.passage_only=nil
                     e.target_id,e.prefab,e.opening=mob.GUID,mob.prefab,not profile.shadow
                 end
@@ -1976,7 +1982,6 @@ DST_MCP_Combat = function(api)
                     shadows=shadows+1
                     if profile==fast_shadow and targeting(mob,player) then pursuing_beaks=pursuing_beaks+1 end
                 end
-                local clockwork = profile.bishop or profile.knight or profile.rook
                 if clockwork and not selected and not e.clockwork_order then
                     -- A passage interrupted at a waypoint can already be
                     -- avoiding a clockwork without a shadow in the group.
