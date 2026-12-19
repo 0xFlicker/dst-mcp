@@ -543,6 +543,32 @@ also had 52 twigs in hand on day 3. Trial changes for this opening:
   The BehaviorChecker blocked acceptance. Prioritize projected attacks
   over spawn sites when trapped and bound repeated unproductive flanks.
 
+## Rush 01 · entrance replays
+
+Both trials used the clean Windows revision
+`64e19d347c95ebc0c2c11f2484995e7ad07d7772`, adapter 0.19.19 and
+Lag Compensation off on build 768736. Each loaded a hash-checked copy
+of retry 5 pair 18. Both shards saved and exited 0 on pair 20 in
+separate directories. Each archive verified. No Guardian in either.
+
+* Retry 7, UTC 14:12:25–14:15:38 on 2026-12-19, recording 07-12-25.
+  Retained bridge map history. A single maze order took the western arm
+  past a bishop and webs. It ran out of checked steps on a lip near a web
+  at 14:15:19. 579 living samples. 18.828 clear idle seconds in 154.818
+  observed. 16/17 directional passes and 53/54 walks succeeded. Saved
+  alive with 73 HP, 143 hunger and 96 sanity.
+* Retry 8, UTC 14:17:52–14:22:16, recording 07-17-52. Isolated bridge
+  map memory. The first order blocked on sparse observations. The
+  second went west and stalled on the inside of a bend. One directed
+  edge pass and two lane orders returned to the fork. Resumed search
+  went east, checked a dead end and turned back. At 14:20:37.035 two
+  droppers targeted Wilson next to a web while the observed tile was
+  still clear. The planned diagonal passed within 0.06 of the corner.
+  Escape reversed through the same lanes repeatedly, attracting more
+  spiders. Last living HP 5, hunger 137 and sanity 86. Ghost at
+  14:21:34.182. 725 living samples. 37.130 clear idle seconds in
+  192.996 observed. Restored the original map with a hash check.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

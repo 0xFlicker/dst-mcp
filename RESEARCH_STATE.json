@@ -2,7 +2,7 @@
   "mode": "wrap",
   "loop": "campaign",
   "platform": "Windows Steam 768736",
-  "adapter": "0.19.18",
+  "adapter": "0.19.19",
   "target": "living equipped Wilson, connected Guardian approach, stop before combat, paired save before day 11",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02"],
   "validation": [],
@@ -21,7 +21,8 @@
     "0.19.15": "e12e687754375e34c690010d589fd5bace45c6901732da3b1a6742624228e7ae",
     "0.19.16": "87b902a13492d33fe2bf9d82c3351de9bfa7d951d743147de9758125ccfe6cc7",
     "0.19.17": "7f90601da605cb19932996e97dc1029f6dc89e1b912cd6228086c3ec4b77b278",
-    "0.19.18": "531035d3e5858d7fe8d9fedb90d12bd9372c46f492270e05ffd47ef31e2cf161"
+    "0.19.18": "531035d3e5858d7fe8d9fedb90d12bd9372c46f492270e05ffd47ef31e2cf161",
+    "0.19.19": "1ebd0e93fd711a39694111394172efa229f9c5da91267b19f3f07f7dc1fa4499"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -37,7 +38,9 @@
     "rush-01-retry-5/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
     "rush-01-retry-5/2": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
     "rush-01-retry-6/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
-    "rush-02/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319"
+    "rush-02/1": "7da37e3e0f703c3789e5019258a2276f61b131e7f4db165c6b205f12ef016319",
+    "rush-01-retry-7/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e",
+    "rush-01-retry-8/1": "7df10e7f44a312b2242f0c4b1803b337cf2790d7c7987f033930a75eca7ead0e"
   },
   "bridge_sha256": {
     "rush-01/1": "656015b2b567ba5718c462a4a1a9938e5f49a3ddf19dd1d876228021b4fb8119",
@@ -55,7 +58,9 @@
     "rush-01-retry-5/1": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9",
     "rush-01-retry-5/2": "76fd36e1441e92612b636e085fec84c7316b1e05d05d88386b4f6c8dfde6a8a9",
     "rush-01-retry-6/1": "208526dff317beedc880792f065462e8040dedce141388270e576dfb5ceb9e09",
-    "rush-02/1": "eb733210417808160b9ad253b47a66283f19ea71d55beabaad9e9b768976e2d0"
+    "rush-02/1": "eb733210417808160b9ad253b47a66283f19ea71d55beabaad9e9b768976e2d0",
+    "rush-01-retry-7/1": "2c5931210bdd29883822f362f165d908598c57d75e8a16f364e4e193806920b0",
+    "rush-01-retry-8/1": "2c5931210bdd29883822f362f165d908598c57d75e8a16f364e4e193806920b0"
   },
   "development_outcomes": {
     "rush-01": "death, day 11, Military, archived pair 21",
@@ -65,7 +70,9 @@
     "rush-01-retry-4": "From retry 2 day 9 pair 16. Zero damage in military but joining bishop displaced the lantern and Wilson retreated north. Pair 18 saved at 98 HP, 134 hunger and 119 sanity. No arrival.",
     "rush-01-retry-5": "Retry 5 pair 18. Automatic at entrance, supervised after branch reversal, reached web bend on day 9. Native detour woke droppers. Last 32 HP, 133 hunger. Saved pair 20. No arrival.",
     "rush-01-retry-6": "Day 9.73531 living Guardian on connected brick approach. Known-map supervised retry of retry 5 pair 18. HP 72, hunger 132, sanity 97, packed 161.4625. Stop acknowledged, hostile attack animation, no Wilson attack or hit taken. Both shards saved pair 20. Kit incomplete.",
-    "rush-02": "Fresh supervised. First dip day 4.27, lantern 4.39, descent 6.215. Lichen 8.10, first brick 8.68. Ghost 9.22 after bishop barrage at a chasm. Archived pair 12. No Guardian."
+    "rush-02": "Fresh supervised. First dip day 4.27, lantern 4.39, descent 6.215. Lichen 8.10, first brick 8.68. Ghost 9.22 after bishop barrage at a chasm. Archived pair 12. No Guardian.",
+    "rush-01-retry-7": "Known-map from retry 5 pair 18. One maze order went west. Blocked at webbed overhang. Alive with 73 HP, 143 hunger and 96 sanity at pair 20. No Guardian.",
+    "rush-01-retry-8": "Retry 5 pair 18, isolated map memory. Supervised rescue from western inside bend. Eastern diagonal woke droppers. Ghost after repeated evasions. Archived pair 20. No Guardian."
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],
