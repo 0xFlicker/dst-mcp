@@ -59,10 +59,12 @@ components/sanity.lua:532–540, components/nightmareclock.lua:11–17,199–202
 ## Economy and route
 
 Two intact pig houses can yield four boards, four cut stone and four skins.
-Collect skins first. With that salvage the pick, axe, shovel, hammer, torch
-and replacement materials, pack, log suit, science, alchemy, helmet, ham bat
-and lantern require 21 twigs, 29 grass, 5 flint, 7 rocks, 12 logs, 5 gold,
-2 meat and 2 bulbs before wear. Both gold tools add 8 twigs and 4 gold.
+Collect skins first. The [rush opening](config/guardian-opening.json) plus a
+lantern requires all four boards, four cut stone and two skins.
+For the pick, axe, shovel, hammer, torch and replacement materials, pack,
+spear, science, alchemy, helmet, ham bat and lantern, also budget 23 twigs,
+26 grass, 6 flint, 7 rocks, 4 logs, 5 gold, 2 meat and 2 bulbs before wear.
+Both gold tools add 8 twigs and 4 gold.
 Add a skin and 3 grass per extra helmet. Budget further for spares, food and
 healing. Place near eligible turf, outside the sinkhole exclusion.
 See recipes.lua:382–401,425–433,457–462,478–480,497–515,582,
@@ -111,5 +113,5 @@ World 11 day 19 was a rollback sighting. World 18 retry 19 reached the Labyrinth
 only. Use historical runs for development, keep all copies of a world together,
 and reserve untouched worlds for validation and locked test. No elite uninterrupted
 pre-day-11 demonstration or fair full-horizon random comparison has been verified.
-See src/bridge.mjs:193–201,301–312,536, docs/ANCIENT-GUARDIAN-JOURNAL.md:215–225,
-docs/HANDOFF.md:7–120.
+See src/bridge.mjs:193–201,301–312,536, docs/ANCIENT-GUARDIAN-JOURNAL.md:215–225
+and the [current handoff](docs/HANDOFF.md#four-attempts-on-world-7).

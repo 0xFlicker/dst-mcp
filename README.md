@@ -2,6 +2,8 @@
 
 Control a real Don't Starve Together **Steam client** through MCP. Join a local dedicated server, select Wilson, and delegate gathering, crafting, food, and night-light management through normal game actions. The local controller handles repeated actions and recipe prerequisites; the MCP agent chooses goals and can take over.
 
+**December 20, 2026.** The [latest Guardian attempt](docs/HANDOFF.md#four-attempts-on-world-7) reached the living Guardian on day 9.74 with Wilson at 150 health, 148 hunger and 36 sanity. This was a supervised checkpoint retry. Both shards saved before combat. The campaign is stopped. A fully provisioned arrival on a fresh world remains open.
+
 On November 14, 2026, the gameplay flow passed on both macOS and Windows: Wilson collected one wild carrot, one naturally present loose twig, and one cut grass. Movement and stop commands also completed. See [Mac evidence](validation.json) and [Windows evidence](validation.windows.json). The Windows operator reported smooth MCP walking with Lag Compensation OFF; a controlled comparison with manual walking remains outstanding.
 
 The early-survival goal passed in a separate authorized Windows world: axe, pickaxe, shovel, log suit, gold/stone mining, logging, a science machine, an equipped backpack, night survival, and an armored axe kill of an ordinary spider. Retreat failures led to further fixes and normal butterfly healing from 7 to 119 health. Wilson is now saved alive on day 8 with 119 health, 80 hunger, 84 sanity, backpack equipped, and restored armor/tools. The server saved and exited cleanly; DST and the bridge are stopped. The historical ghost world remains preserved. See [early survival evidence](validation.early-survival.windows.json) and the [handoff](docs/HANDOFF.md); mocked tests remain separate from live evidence.
@@ -10,13 +12,13 @@ The November 15 Mac iteration adds automatic startup, continuous survival betwee
 
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
 
-The [fresh autumn run plan](docs/DAY8-SURVIVAL-PLAN.md) shows the MCP shopping and standing orders for the helmet, ham bat, golden tools and three living logs.
+For the current [Guardian rush](#guardian-rush-and-local-replay), use the [opening orders](config/guardian-opening.json). The [day eight plan](docs/DAY8-SURVIVAL-PLAN.md) describes the earlier Mac experiment.
 
 ## Windows quick start
 
-Install Steam and DST, Node.js 22 or newer, and Git. Sign into Steam and launch DST once to complete any Klei setup. Clone this private repository using your authenticated GitHub account, then open PowerShell in the clone.
+Install Steam and DST, Node.js 22 or newer, and Git. Sign into Steam and launch DST once to complete any Klei setup. Clone the repository, then open PowerShell in the clone.
 
-When switching checkouts, identify the previous MCP bridge before stopping it; only one bridge can use port 8766. Run `npm ci` and reinstall the mod from the chosen checkout with DST closed. Git does not transfer `.local/` tokens, saves, or traces. Preserve the historical stopped ghost world. The currently authorized experiment uses separate `.local/iteration-01` storage; starting a server from a fresh clone does not resume either saved survivor.
+When switching checkouts, identify the previous MCP bridge before stopping it. Only one bridge can use port 8766. Run `npm ci` and reinstall the mod from the chosen checkout with DST closed. Git does not transfer `.local/` tokens, saves, or traces. Preserve the historical worlds and use a new isolated `DST_STORAGE_ROOT` for a fresh experiment. Starting a server from a fresh clone does not resume a saved survivor.
 
 ```powershell
 npm ci
@@ -396,8 +398,10 @@ fixtures cannot establish live movement speed or survival in a new world.
 
 Use [the expedition guide](docs/ANCIENT-GUARDIAN-EXPEDITION.md) for the owned
 paired world, recording and pre-fight save. [The opening](config/guardian-opening.json)
-is a complete `dst_play_start` argument. It arms surface progression through
-the helmet, ham bat and 150 packed hunger. It does not enter the caves.
+reproduces the effective `dst_play_start` settings from World 7 retry 1.
+It reserves four logs for Science, uses pig houses for boards and puts the
+helmet before hunting. Later goals include a ham bat, gold tools, three
+living logs and 165 packed hunger. It does not enter the caves.
 Check healing, light, replacement supplies and the route before descending.
 With the game installed, record the binary, Lua, MCP and bridge fingerprints
 before each trial. Compare the bridge hash with `dst_observe.runtime_build.sha256`.
@@ -431,7 +435,10 @@ resources, defense, Guardian targeting and the first recorded hostile
 attack cue. The first cue includes a windup in an active encounter even
 if the attack tag is absent. It does not establish a hit.
 Use **Route** to find travel orders, maze searches, directed lanes and
-stop requests with matching receipts. The strip below the health graph
+stop requests with matching receipts. Use **Crafts and salvage** to check
+house drops, verified pickups and crafting receipts. The opening buttons
+below the graph jump to the machine, each rope and the helmet.
+The approach strip below the health graph
 links the first connected approach to those orders and the final sight
 of the Guardian. The Guardian can still be pursuing Wilson after a
 successful stop receipt. **Lift shadows**

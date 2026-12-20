@@ -10,7 +10,7 @@
     "twigs": "unlimited",
     "cutgrass": "unlimited",
     "flint": 10,
-    "log": 16,
+    "log": 4,
     "rocks": 14,
     "meat": "unlimited",
     "pigskin": "unlimited",
@@ -34,13 +34,16 @@
     {"type":"craft","recipe":"hammer","count":1},
     {"type":"science_and_backpack"},
     {"type":"craft","recipe":"shovel","count":1},
-    {"type":"craft","recipe":"armorwood","count":1},
-    {"type":"gather","product":"pigskin","count":4},
-    {"type":"gather","product":"goldnugget","count":4},
-    {"type":"hunt","product":"meat","count":4},
+    {"type":"craft","recipe":"spear","count":1},
     {"type":"craft","recipe":"researchlab2","count":1},
     {"type":"craft","recipe":"footballhat","count":1},
+    {"type":"gather","product":"pigskin","count":6},
+    {"type":"gather","product":"goldnugget","count":4},
+    {"type":"hunt","product":"meat","count":4},
     {"type":"craft","recipe":"hambat","count":1},
-    {"type":"provision","hunger":150}
+    {"type":"craft","recipe":"goldenpickaxe","count":1},
+    {"type":"craft","recipe":"goldenaxe","count":1},
+    {"type":"gather","product":"livinglog","count":3},
+    {"type":"provision","hunger":165}
   ]
 }

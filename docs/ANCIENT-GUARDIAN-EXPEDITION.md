@@ -2,6 +2,8 @@
 
 **Mission complete when** the client sees the living Ancient Guardian, Wilson stops before the fight with his kit ready, and the owned Master and Caves servers both confirm a saved snapshot. A medallion marker is a bearing. Continue to a safe sighting distance to finish the mission.
 
+**Latest result, December 20, 2026.** World 7 closed after the third retry. The restored day 9 Wilson reached the Guardian on day 9.74 at 150 health, 148 hunger and 36 sanity. Neither side attacked. Both shards saved pair 12. Rations, ham bat freshness and living logs fell short. See the [handoff](HANDOFF.md#four-attempts-on-world-7) for the separate saves and [opening order](../config/guardian-opening.json) for the verified day 1 setup. Leave this campaign stopped until the operator requests another run.
+
 **Fastest supervised checkpoint arrival, day 6.51.** On the fourth rush-06 retry Wilson reached the connected brick approach with 135 health, 144 hunger and 107 sanity. After two travel orders, one maze search reached the Guardian in 105 seconds. Both shards saved pair 9. Wilson never attacked. The Guardian had begun a windup, so treat the save as dangerous. The day 7.43 rush-03 retry had no observed windup. See the [trial records](../NOTES.md) for the route, kit and interventions.
 
 **Original World 11 arrival, day 19.** Wilson reached the living Guardian after rollback from pair 56. Both shards saved pair 58 at 43 health and zero hunger. See the original recording `DST-2026-11-26-11-48-46.mp4` in the local video archive.
@@ -56,7 +58,7 @@ DST finds the route to a clicked, revealed land destination within 64 units and 
 
 Use native actions for gameplay. If an action is missing, reach a safe stop and implement it before proceeding. Reserve computer use for launching DST and opening presents. While play is active, the adapter opens available presents during a clear stop by a Science Machine or Alchemy Engine and dismisses the reveal with Use Later.
 
-On Windows, 542 of 544 local tests passed, including all four installed-game Lua harnesses. Two platform-specific symlink tests skipped and none failed. The [trial queue](ANCIENT-GUARDIAN-TODO.md) records the Steam checks for passage, combat timing, provisioning and rendered performance.
+The [handoff](HANDOFF.md#evidence-and-remaining-work) records the Windows checks at the final live revision, including the four installed-game Lua harnesses. The [trial queue](ANCIENT-GUARDIAN-TODO.md) records the Steam checks for passage, combat timing, provisioning and rendered performance.
 
 ### Observations for the next expedition
 

@@ -1,6 +1,6 @@
 # Ancient Guardian expedition journal
 
-The run-by-run record for the [expedition guide](ANCIENT-GUARDIAN-EXPEDITION.md). Snapshot numbers belong to the named run and its owned copy of the world. The recordings preserve the individual attempts.
+This journal covers the earlier [expeditions](ANCIENT-GUARDIAN-EXPEDITION.md). The December 19–20 [rush trials](../NOTES.md) use separate world numbering. See the [World 7 handoff](HANDOFF.md#four-attempts-on-world-7) for the final attempt. Snapshot numbers belong to the named run and its owned copy of the world.
 
 ## World 14 progress
 

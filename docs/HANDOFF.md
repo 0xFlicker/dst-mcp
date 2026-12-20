@@ -2,12 +2,88 @@
 
 ## Objective and current state
 
-Build a local MCP interface that lets a connected agent play the Steam edition of Don't Starve Together through a real game client. The first goal is complete on macOS: join an isolated server, select Wilson, and collect twigs, carrots, and grass through ordinary gameplay.
+**December 20, 2026 · World 7 closed at the operator's request.** Wilson
+reached the living Ancient Guardian on **day 9.74** with 150 health, 148
+hunger and 36 sanity. He stopped before combat. Both shards saved snapshot
+12. The game, paired servers, bridge and recording session are stopped.
+No attempt is armed. Leave the saves intact and wait for a new play request.
 
-## Windows Ancient Guardian expedition, December 2, 2026
+The goal is to reach the connected Guardian approach before day 11 in a
+fresh autumn world, equipped and provisioned, then stop and save both
+shards. The latest result passed independent review for a **supervised
+checkpoint arrival**. A fresh uninterrupted run and the full kit remain
+open. The first collection and movement milestone passed through a real
+Steam client on both macOS and Windows. The same-route manual versus MCP
+movement comparison is still open. Keep Lag Compensation **OFF**.
 
-**The Guardian goal is paused.** Retry 19 reached the Labyrinth on day 20.
-The Guardian was never sighted or attacked. This expedition used commit
+### Four attempts on World 7
+
+| Attempt | Start | Outcome | Saved pair |
+|---|---|---|---|
+| Original | Fresh world | Operator stopped on day 2.03 after a coastal Science Machine and a 276-unit rope detour. | 5 |
+| Retry 1 | Pre-selection pair 2, day 1 | One inland science visit on day 3. Alive under pursuit in the maze on day 10.15. | 13 |
+| Retry 2 | Retry 1, pair 10, day 9 | Blocked shadow approach triggered repeated dodges onto webbing. Saved alive at 74 HP. | 12 |
+| Retry 3 | Retry 1, pair 10, day 9 | Connected sighting on day 9.73941. No targeting, windup or attack observed from either side. | 12 |
+
+Each row has separate storage under `.local/`. The original is `rush-07`,
+followed by `rush-07-retry-1`, `rush-07-retry-2` and `rush-07-retry-3`.
+The successful archive is `.local/rush-07-retry-3/evidence-pair-12/`.
+Do not identify a world by snapshot number alone. Both restored shard
+hashes matched the source, and 47 files were verified after shutdown.
+Six sightings at 20.65 to 18.16 units do not guarantee a safe resume.
+
+### What worked
+
+- Use [the verified opening](../config/guardian-opening.json) as the
+  complete `dst_play_start` input on a future fresh run. It matches
+  retry 1's 17 ordered goals. Keep four logs for Science, skip the log
+  suit and use Winter's Feast pig houses for boards and cut stone.
+  Hallowed Nights combat trials are historical. Collect and verify every
+  pigskin first. Wilson recovered all 12 drops from two houses.
+- Buffer Science and wait for a productive inland site and enough materials
+  for the backpack, shovel, spear, Alchemy Engine, helmet and both ropes.
+  Retain two grass and two twigs for a torch. Wilson walked 2.77 units
+  in the 16.413 seconds between the placement command and the confirmed
+  helmet. Equip it before hunting. Recheck the kit before descending.
+- In the maze, give `dst_task_start` the goal `{"type":"labyrinth"}`
+  to search revealed lanes. Adding `x` and `z` directs the search to a
+  specific lane. Verify the actual landing on each edge. Wilson held dry
+  ground when the route to a shadow was blocked.
+  He killed two crawlers without damage and landed off-web on all 31 edge
+  passes. One sample reported darkness during light recovery.
+- Two searches stopped after revisiting the same footing. Two directed
+  lanes got Wilson past the junction. The final search followed a one-tile
+  brick path between gaps. Wilson saw the Guardian 25.446 seconds after
+  that search began. The arrival watch cancelled the last walk and
+  closed the maze task as failed.
+  Confirm the sighting, stop receipt and both shard saves independently.
+
+### Evidence and remaining work
+
+The last live build was clean `a53481695df52272d49a479a0c477eb61112ef1f`
+on Windows Steam 768736, adapter `0.19.32`. The [closeout](../NOTES.md#world-7-closeout-2026-12-20)
+records the final inventory and interventions. The [research state](../RESEARCH_STATE.json)
+pins each trial's hashes. The full suite passed 654 tests with two Windows
+symlink skips and all four installed-game Lua harnesses running.
+
+On the recording PC, open `.local/rush-07-retry-1/review.html` at 17:32
+for science or `.local/rush-07-retry-3/review.html` at 05:45 for the
+Guardian. [Replay instructions](../README.md#guardian-rush-and-local-replay)
+cover the local video, clock and trace. Git carries none of these files.
+The fastest checkpoint sighting was day 6.51 in World 6, with the Guardian
+already winding up. Keep that result separate from World 7.
+
+If the operator requests more work, prioritize the repeated maze landings,
+idle mole bait waits and provisioning. The last save has two helmets,
+18 bulbs and a full health bar, but only 16.675 usable packed hunger, a
+38.7% fresh ham bat and no raw meat or living logs. `rush-08` was reserved
+for fresh validation and never created. SkyDive stayed off. Cloud spend
+was $0. The [training checks](../GAME_ONTOLOGY.md) remain incomplete.
+
+## Historical Windows Ancient Guardian expedition, December 2, 2026
+
+Retry 19 reached the Labyrinth on day 20.
+This particular run ended without seeing or attacking the Guardian. It used commit
 `285c283b872fcde75f67ded530e2fd920d5a70e5`, adapter `0.19.11`, and native
 actions with Lag Compensation OFF. The route below belongs to owned Caves
 world `10D2508B0A6BA3A0`. Use the landmarks on other seeds and reacquire the
@@ -60,8 +136,8 @@ and game audio. The file and matching evidence are under the ignored
   `boundary_ended` on a passable overhang, before clearing the web.
   Practice reacquiring the new boundary and making the next short turn
   onto solid brick. Record each command's actual landing and end reason.
-  A full pass is still open. Verify that Wilson reaches solid ground beyond
-  the web without drawing spiders, and record any pursuit and damage.
+  A full pass was still open on December 2. The December 20 results above
+  include confirmed edge crossings on a different map.
 
 ### Other findings to carry forward
 
@@ -1427,7 +1503,7 @@ The Windows gameplay flow also passed on November 14, 2026 (America/Denver), thr
 
 Read root `AGENTS.md` before changing anything. The survival expansion below is authorized. There is no active request to redesign movement, enable lag compensation, publish a Workshop item, or expose MCP publicly.
 
-## Current native Windows iteration: early-survival goal complete; saved alive
+## Historical native Windows iteration, early-survival goal complete
 
 **Subsequent authorization:** The operator now explicitly authorizes new worlds,
 client/server restarts, mod reinstalls, and unattended engineering iteration toward
@@ -1755,7 +1831,7 @@ The original client also had ActionQueue RB2, Instantly Insights, Craft Pot, Geo
 7. Compare manual and MCP movement over the same clear route with lag compensation **off**. Record rendered motion as well as command completion; sparse positions alone do not prove smoothness.
 8. Test a small move and stop, then save/shut down before leaving the player unattended. Preserve a sanitized new acceptance artifact with Windows/game build details.
 
-Only then claim live Windows validation. Additional survival actions, characters, navigation, and visual smoothing should follow the operator's next instruction.
+The original Windows gameplay flow is verified. The controlled movement comparison in step 7 is still pending.
 
 ## Owning sources
 

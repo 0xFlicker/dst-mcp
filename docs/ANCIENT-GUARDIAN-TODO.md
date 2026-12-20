@@ -1,6 +1,6 @@
 # Ancient Guardian implementation and trial queue
 
-Adapter 0.19.0 is the candidate for the next expedition. The [expedition guide](ANCIENT-GUARDIAN-EXPEDITION.md) covers commands and policy defaults. The [journal](ANCIENT-GUARDIAN-JOURNAL.md) preserves the earlier runs, deaths, retries and recordings.
+The December 20 campaign closed on adapter `0.19.32`. See the [handoff](HANDOFF.md#evidence-and-remaining-work) for the current verification gaps. This historical queue started with adapter `0.19.0`. The [expedition guide](ANCIENT-GUARDIAN-EXPEDITION.md) covers commands and policy defaults. The [journal](ANCIENT-GUARDIAN-JOURNAL.md) preserves the earlier runs, deaths, retries and recordings.
 
 World 8 repeatedly cancelled travel beside an idle frog. World 14 provides the counterexample. The frogs at (-292, 96) pinned Wilson, the chosen escape bearing produced no displacement, and the server recorded his death. In World 11, Wilson passed a damaged knight with 95 health before and after, while the neighboring shore really did stall him. World 12's single Slurper on open mud and World 13's two 40-damage Frankenpig hits make useful comparisons for a clear passage and a committed lunge. Count repeated samples of one encounter together when comparing stops.
 
