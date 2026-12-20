@@ -6,7 +6,7 @@
 2. Read `README.md` for setup and commands.
 3. Read `mod/AGENTS.md` before touching Lua. Consult `scripts/AGENTS.md` for installation or game-server lifecycle work and `src/AGENTS.md` for the MCP bridge.
 
-This is a private repository for controlling a real Don't Starve Together **Steam client** through MCP. The first milestone worked on macOS and Windows: join a dedicated server, choose Wilson, collect a wild carrot, natural loose twigs, and grass, then move and stop. Windows live evidence is in `validation.windows.json`; the operator reported smooth MCP walking with Lag Compensation OFF. A controlled same-route manual/MCP comparison remains outstanding.
+This repository is **intentionally public**. The project controls a real Don't Starve Together **Steam client** through MCP. On macOS and Windows, the client joined a dedicated server and selected Wilson. He collected a wild carrot, natural loose twigs and grass, then moved and stopped. Windows live evidence is in `validation.windows.json`. The operator reported smooth MCP walking with Lag Compensation OFF. A controlled same-route manual/MCP comparison remains outstanding.
 
 ## Operator intent and boundaries
 
@@ -69,7 +69,10 @@ This is a private repository for controlling a real Don't Starve Together **Stea
 - Preserve unrelated personal and historical experiment saves. Bind trial/reset
   and progression rollback operations to an explicitly owned world. Never erase
   evidence of failed attempts or manufacture an uninterrupted success claim.
-- Private repository access is authorized. Keep the repository private and keep credentials, raw account logs, personal saves, and licensed game source out of commits and remote artifacts.
+- Keep the repository public unless the operator explicitly requests a visibility change.
+  Keep credentials, raw account logs, raw gameplay traces, recordings, personal saves
+  and licensed game source out of commits and remote artifacts. Publish only
+  sanitized gameplay evidence.
 
 ## Engineering rules
 
@@ -113,4 +116,6 @@ Record the exact commit, installed adapter version, and any local changes
 used for each live result. Mark live verification as pending until the
 intended scenario exercises the change.
 
-Before pushing, inspect the staged file list and diff for credentials, `.local`, raw logs, personal saves, hardcoded host paths, and copied Klei source. A private repository is not a place to store the server token.
+Before committing, inspect the staged file list and diff. Before pushing, review
+all outgoing commits for credentials, `.local` files, raw logs, personal saves,
+hardcoded host paths and copied Klei source. Never publish the server token.
