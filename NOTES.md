@@ -1172,6 +1172,21 @@ At 00:50:30 UTC a crawler 10.5 units away interrupted a checked edge crossing. N
 
 All 654 runnable tests passed, including installed-game Lua. Two Windows symlink skips. Chrome verified 16 linked replays including all 17 opening buttons across the two World 7 recordings. Added regression cases for a distant crawler interrupting an edge leg and for blocked approaches causing fictitious dodges. Live coverage pending.
 
+## World 7 closeout, 2026-12-20
+
+Stopped at the operator's request after four attempts, three of them retries. The first retry restarted from day 1. The next two restored that run's day 9 snapshot. World 8 was never created. All original saves and failed attempts remain separate.
+
+**Retry 3 reached the living Guardian on day 9.73941.** Windows Steam 768736, clean main `a53481695df52272d49a479a0c477eb61112ef1f`, installed 0.19.32. Both archived snapshot 10 hashes matched, with zero players on both day 9 shards. Same Wilson, 150/146/35. Movement prediction off, no native manual revocation. This was supervised play on a known map.
+
+* Two travel orders, three lichen and one guarded step to the entrance. Two crawler kills without health loss. Each defense recorded eight swings and three dodges. The new wait on clear ground ran three times, including on a dry lip. Zero sampled web contact. A native movement guard rejected a path toward webbing.
+* The first two searches stopped after repeated landings. Two directed lanes got Wilson through that junction. The last undirected search took 25.446 s to first sight, following the single-width passage into the arena. The arrival watch cancelled the final move and closed the task with a failure status. Arrival evidence comes from the observed Guardian and the successful stop and saves.
+* First connected sight at 01:01:14.589 UTC, 313.136 s after the first living sample. Separation 20.65 to 18.16 units. No targeting, windup or attack from either side observed. Stop requested +18 ms, completed +535 ms, logged +543 ms. Both shards saved at 12 and 47 files verified. Six sightings do not guarantee a safe resume.
+* Independent review passed the supervised checkpoint approach and paired save. All 31 edge receipts landed off-web. One observation reported darkness after the first crawler fight. Both fights ended with recovered light. Full kit, fresh success and training remain unverified.
+* Wilson at 150/148/36 with helmet 80%, full spare, lantern 79%, 18 bulbs, 36 grass, 19 twigs, seven skins, two gold tools, ham bat 39% fresh, spear 80%, torch 23%. One stale steak, three raw blue caps, three lichen and no living logs. Only 16.675 packed hunger credited. The clock and approach passed. Provisioning is incomplete.
+* 1,180 living samples over 314.445 s, 39.987 clear idle seconds. 126 successful non-stop commands, one failed and one cancelled. Chrome verified all 18 local recordings, including the final 05:44.999 arrival and game audio. Full tests at the live revision passed 654 with two Windows symlink skips. All four installed-game Lua harnesses ran. Closed the local client, paired servers, recorder session and bridge. No new trial armed.
+
+Future work, if requested, is to recognize alternating edge landings before exhausting the three-return limit, avoid mineral bait waits, and measure a complete uninterrupted fresh run. The campaign ledger keeps the fresh metric at zero.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
