@@ -1820,6 +1820,36 @@ for _,species in ipairs({"bishop_nightmare","knight_nightmare","rook_nightmare"}
         "An ignored clockwork at a cliff needs a short sideways exit even without shadows")
 end
 
+for _,gap in ipairs({7.58,4.5}) do
+    local f=fixture()
+    f.weapon="hambat"
+    local shadow=f.add("crawlinghorror",gap)
+    f.webbed=function(x) return x>0.5 end
+    f.start(shadow); f.tick()
+    assert(#f.moves==0 and #f.strikes==0 and f.actor.encounter.phase=="bait",
+        "Neither a long walk nor a buffered swing should pull Wilson across creep")
+    shadow.x=2
+    f.tick(0.1)
+    assert(#f.strikes==1 and #f.moves==0,"Strike when the shadow comes within reach")
+end
+do
+    local f=fixture()
+    f.weapon="hambat"
+    local shadow=f.add("crawlinghorror",7.58)
+    f.webbed=function(x) return x>5.6 end
+    f.start(shadow); f.tick()
+    assert(#f.moves==1 and f.moves[1].x>5 and f.moves[1].x<5.6,
+        "Walk only to dry melee range when the shadow stands on the web")
+end
+do
+    local f=fixture()
+    local shadow=f.add("terrorbeak",2.4)
+    f.webbed=function(x) return x<0 end
+    f.start(shadow); f.tick()
+    assert(#f.moves==0 and #f.strikes==0,"Avoid backing onto a web during bait")
+    shadow.anim="atk_pre"; f.tick(0.2)
+    assert(#f.moves>0 and f.moves[1].x>=0,"Keep a dry dodge available when it commits")
+end
 for _,species in ipairs({"crawlinghorror","terrorbeak","crawlingnightmare","nightmarebeak"}) do
     local f=fixture()
     local m=f.add(species,3.2)

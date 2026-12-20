@@ -46,10 +46,10 @@
   #scrub { cursor:ew-resize; width:100%; height:100%; padding:0; position:absolute; inset:0; margin:0; opacity:0 }
   #plot:focus-within { outline:2px solid var(--gold) }
   #keys { margin-top:9px; gap:15px }
-  #approach { border-top:1px solid var(--line); margin-top:12px; padding-top:10px }
-  #approach .bar { margin:8px 0 0 }
-  #approach button { display:grid; text-align:left; gap:3px; padding:6px 9px; font-size:13px }
-  #approach time { color:var(--gold); font:12px monospace }
+  .sequence { border-top:1px solid var(--line); margin-top:12px; padding-top:10px }
+  .sequence .bar { margin:8px 0 0 }
+  .sequence button { display:grid; text-align:left; gap:3px; padding:6px 9px; font-size:13px }
+  .sequence time { color:var(--gold); font:12px monospace }
   .hp { color:#f58980 } .hunger { color:#f6ca70 } .sanity { color:#89caba }
   aside { display:flex; flex-direction:column }
   aside > div { padding:16px }
@@ -133,9 +133,13 @@
         <span class="hp">● Health / 150</span><span class="hunger">● Hunger / 150</span><span class="sanity">● Sanity / 200</span>
         <span id="info">No samples loaded</span>
       </div>
-      <div id="approach" hidden>
+      <div id="approach" class="sequence" hidden>
         <h2>First connected approach</h2>
         <div class="bar" id="sequence"></div>
+      </div>
+      <div id="science" class="sequence" hidden>
+        <h2>Opening crafts and salvage</h2>
+        <div class="bar" id="crafts"></div>
       </div>
     </div>
   </section>
@@ -157,7 +161,7 @@
       <div class="row">
         <h2>Run events</h2>
         <select id="filter" aria-label="Filter events">
-          <option value="all">All</option><option value="risk">Risks</option><option value="route">Route</option><option value="actions">Actions</option>
+          <option value="all">All</option><option value="risk">Risks</option><option value="route">Route</option><option value="craft">Crafts and salvage</option><option value="actions">Actions</option>
         </select>
       </div>
       <select id="highlights" aria-label="Jump to a milestone" disabled><option>Jump to a milestone</option></select>
@@ -238,6 +242,12 @@ const highlights = new Map(Object.entries({
   seen_monkeybarrel:'Monkey barrel', seen_dropperweb:'Dropper web',
   seen_minotaur:'Guardian in view', living_guardian:'Connected Guardian approach',
 }));
+const crafts = new Map(Object.entries({
+  researchlab:'Science Machine', researchlab2:'Alchemy Engine', backpack:'Backpack',
+  rope:'Rope', shovel:'Shovel', spear:'Spear', transistor:'Electrical Doodad',
+  footballhat:'Football Helmet', hambat:'Ham Bat',
+}));
+const materials = new Map(Object.entries({pigskin:'Pig Skin', boards:'Boards', cutstone:'Cut Stone'}));
 function eventsFor(rows, gap) {
   const result = [];
   for (const [i, row] of rows.entries()) {
@@ -255,6 +265,13 @@ function eventsFor(rows, gap) {
       if (order.type === 'receipt' && ['succeeded','failed','cancelled'].includes(order.status))
         label = 'Stop ' + order.status;
       if (label) result.push({t:order.t,kind:'route',type:order.type,label});
+      if (order.type === 'salvage') label = 'House drops';
+      else if (order.type === 'buffer') label = 'Machine buffered';
+      else if (order.type === 'craft') label = crafts.get(order.product);
+      else if (order.type === 'pickup' && materials.has(order.product) && Number.isSafeInteger(order.count))
+        label = materials.get(order.product) + ' · ' + order.count + ' held';
+      else continue;
+      if (label) result.push({t:order.t,kind:'craft',type:order.type,product:order.product,label});
     }
     if (!prev || row.shard !== prev.shard || row.day !== prev.day || row.t - prev.t > gap) {
       add('location', [row.shard, row.day && 'Day ' + row.day].filter(Boolean).join(' · ') || 'Observation');
@@ -275,13 +292,35 @@ function eventsFor(rows, gap) {
   }
   return result.sort((a,b)=>a.t-b.t);
 }
+function markers(sequence) {
+  sequence.replaceChildren();
+  return (t, label) => {
+    const b = document.createElement('button'), time = document.createElement('time');
+    time.textContent = stamp(t - origin);
+    b.append(time,document.createTextNode(label));
+    b.onclick = () => seek(t - origin);
+    sequence.append(b);
+  };
+}
+function renderScience() {
+  const mark = markers($('crafts'));
+  const receipts = events.filter(e => e.kind === 'craft');
+  const machine = receipts.findIndex(e => e.product === 'researchlab');
+  $('science').hidden = machine < 0;
+  if (machine < 0) return;
+  const supplies = receipts.slice(0,machine).filter(e => ['buffer','salvage'].includes(e.type));
+  for (const e of supplies.slice(-3)) mark(e.t,e.label);
+  for (const e of receipts.slice(machine).filter(e => e.type === 'craft').slice(0,12)) {
+    mark(e.t,e.label);
+    if (e.product === 'footballhat') break;
+  }
+}
 // Show the actual sequence, including pursuit after a stop receipt.
 // Keep later attempts separated by gaps or a lost sighting out of this one.
 function renderApproach() {
   const start = rows.findIndex(r => r.t >= origin && r.t <= origin + duration && r.guardian?.connected);
   $('approach').hidden = start < 0;
-  const sequence = $('sequence');
-  sequence.replaceChildren();
+  const mark = markers($('sequence'));
   if (start < 0) return;
   const first = rows[start];
   let begin = start;
@@ -295,13 +334,6 @@ function renderApproach() {
     if (r.t > origin + duration || r.t - last.t > gap || !r.guardian) break;
     if (r.windup) windup ??= r;
     last = r;
-  }
-  function mark(t, label) {
-    const b = document.createElement('button'), time = document.createElement('time');
-    time.textContent = stamp(t - origin);
-    b.append(time,document.createTextNode(label));
-    b.onclick = () => seek(t - origin);
-    sequence.append(b);
   }
   const route = events.filter(e => e.kind === 'route' && e.t >= rows[leg].t && e.t <= last.t);
   for (const e of route.filter(e => e.t <= first.t && ['maze','lane'].includes(e.type)).slice(-2))
@@ -407,6 +439,7 @@ function refresh() {
   $('scrub').disabled = !duration;
   events = eventsFor(rows, gap).filter(e => e.t >= origin && e.t <= origin + duration);
   renderApproach();
+  renderScience();
   const jumps = $('highlights');
   jumps.replaceChildren(new Option('Jump to a milestone',''));
   for (const e of events) if (e.kind === 'milestone')

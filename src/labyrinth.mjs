@@ -168,7 +168,33 @@ function clippedCorners(cell) {
   return cell.transitions.filter(({ tiles }) => clipped(tiles)).map(t => t.dir);
 }
 
-function exitCue({ maze, here, foot, cells }) {
+// A passage can shrink to one dry tile and turn before it widens again.
+// The paired voids distinguish its mouth from a diagonal glimpse of brick.
+// Only scout the approach. Each tile beyond it still needs a fresh check.
+function narrowTurn({ cells, key }, cell) {
+  if (cell.links.length !== 1 || !cell.transitions.length) return false;
+  for (const [dir,dx,dz] of directions) {
+    if (!cell.transitions.some(t => t.dir === dir)) continue;
+    for (const sign of [-1,1]) {
+      const tile = (ahead,side) => {
+        const x = cell.x + (ahead*dx - sign*side*dz)/8;
+        const z = cell.z + (ahead*dz + sign*side*dx)/8;
+        return cells.get(key(x,z))?.tiles.get([x,z].join(','));
+      };
+      const mouth = tile(6,2), next = tile(10,2);
+      if (mouth?.kind !== 'brick' || mouth.walked || tile(2,2)?.kind !== 'brick'
+        || tile(6,-2)?.kind !== 'void' || tile(6,6)?.kind !== 'void') continue;
+      if (next && (next.kind !== 'brick' || next.walked)) continue;
+      // A second bank straight ahead is handled by narrowBridge.
+      if (tile(14,-2)?.kind === 'brick') continue;
+      if (![mouth,next].some(t => t && cells.get(key(...t.tile)).hazards.has(t.tile.join(',')))) return true;
+    }
+  }
+  return false;
+}
+
+function exitCue(grid) {
+  const { maze, here, foot, cells } = grid;
   // The far bank of a single-width crossing can be an isolated lane.
   // Require the actual walk along its lip as well as the muddy border.
   if (here && !here.links.length
@@ -185,6 +211,16 @@ function exitCue({ maze, here, foot, cells }) {
   const nearby = [...cells.values()].filter(c => c.transition && distance(foot,c) <= 36);
   if (nearby.some(c => clipped([...c.tiles.values()]))
     && nearby.some(c => [...c.tiles.values()].some(t => t.kind === 'mud'))) return 'border';
+  if (here && narrowTurn(grid,here)) return 'neck';
+  if (!here && !foot.overhang) {
+    const [x,z] = grid.tileCenter(foot);
+    const at = (u,v) => cells.get(grid.key(u,v))?.tiles.get([u,v].join(','));
+    // Keep walking through a single-width section after leaving the last
+    // full lane. Never reverse solely because the next bend is still dark.
+    if (directions.some(([,dx,dz]) => at(x-dx/2,z-dz/2)?.walked
+      && at(x+dz/2,z+dx/2)?.kind === 'void' && at(x-dz/2,z-dx/2)?.kind === 'void'
+      && at(x+dx/2,z+dz/2)?.kind === 'brick')) return 'neck';
+  }
 }
 
 // The entrance can be only one tile wide. A mixed cell cannot be treated
@@ -219,7 +255,8 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting
     if (start || (foot.overhang && Math.max(Math.abs(u-foot.x), Math.abs(v-foot.z)) <= 2.9)) visit(u, v);
   }
   const walk = first => ({ status: 'running', command: { verb: 'move_to', args: { ...first, avoid_webs: true } },
-    reason: exiting ? 'Follow observed connector bricks toward the mud border.' : 'Follow the observed four-unit connector to the next brick.' });
+    reason: exiting === 'neck' ? 'Follow the dry single-width passage to its turn.'
+      : exiting ? 'Follow observed connector bricks toward the mud border.' : 'Follow the observed four-unit connector to the next brick.' });
   for (const { x, z, first, t, steps } of queue) {
     const cell = cells.get(key(x, z));
     if (exiting) {
@@ -229,7 +266,7 @@ function connectorStep({ cells, key, foot, tileCenter }, goal, failures, exiting
         const a = x + dx/2, b = z + dz/2;
         return cells.get(key(a,b))?.tiles.get([a,b].join(','))?.kind === 'mud';
       });
-      if (border || (exiting === 'bend' && cell.transition)) {
+      if (border || (exiting !== 'border' && cell.transition)) {
         const score = (border ? 64 : 0) + distance(foot,{x,z}) - steps;
         if (score > best) { best = score; onward = first; }
       }
@@ -420,7 +457,7 @@ export function mazeFrontiers(grid, observation) {
     const open = directions.filter(([,dx,dz]) => !cells.has(key(cell.x + dx, cell.z + dz))).length;
     const nearer = clue && distance(cell, clue) + 4 < distance(foot, clue);
     const sameLane = guardian && cells.get(key(guardian.x,guardian.z)) === cell;
-    const corners = clippedCorners(cell).length;
+    const corners = clippedCorners(cell).length || Number(narrowTurn(grid, cell));
     // An ordinary shortcut between two reachable lanes can have the
     // same outline. Prefer a crossing only if it leads off this graph.
     const bridge = narrowBridge(grid,cell);

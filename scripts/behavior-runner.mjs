@@ -116,6 +116,34 @@ function routeOrder(t, goal) {
   if (Number.isFinite(goal.x) && Number.isFinite(goal.z)) return { t, type: 'lane', x: goal.x, z: goal.z };
 }
 
+// Only link pickups to drops from the same demolition in this client
+// session. Keep entity identities local, never in the exported frames.
+function scienceReceipt(t, command, action, drops) {
+  const r = action.result, args = command.args;
+  if (action.status !== 'succeeded' || command.verb !== action.verb || !r || !args) return;
+  if (action.verb === 'work' && r.action === 'HAMMER' && r.depleted === true
+    && r.target_id && args.target_id === r.target_id && Array.isArray(r.drops)) {
+    const materials = ['pigskin','boards','cutstone'];
+    const batch = new Map(r.drops.filter(d => d?.target_id && materials.includes(d.prefab))
+      .map(d => [d.target_id,d.prefab]));
+    if (new Set(batch.values()).size !== materials.length) return;
+    for (const [id,product] of batch) drops.set(id,product);
+    return { t, type:'salvage' };
+  }
+  if (action.verb === 'harvest' && r.product && drops.get(args.target_id) === r.product
+    && Number.isInteger(r.gained) && r.gained > 0 && Number.isInteger(r.count) && r.count >= r.gained) {
+    drops.delete(args.target_id);
+    return { t, type:'pickup', product:r.product, count:r.count };
+  }
+  if (args.recipe !== r.recipe || r.recipe !== r.product) return;
+  if (action.verb === 'precraft' && r.buffered === true && r.recipe === 'researchlab')
+    return { t, type:'buffer' };
+  if (action.verb !== 'craft') return;
+  if (['researchlab','researchlab2'].includes(r.recipe) && r.built === true ||
+    ['backpack','rope','shovel','spear','transistor','footballhat','hambat'].includes(r.recipe)
+      && Number.isInteger(r.gained) && r.gained > 0) return { t, type:'craft', product:r.recipe };
+}
+
 function summarize(rows, tier, replay, onIdle) {
   const execution = { tier, observations: 0, living_samples: 0, invalid_samples: 0, sessions: 0,
     commands: 0, receipts: 0, succeeded: 0, failed: 0, cancelled: 0, by_verb: {},
@@ -124,6 +152,7 @@ function summarize(rows, tier, replay, onIdle) {
   const maps = new Map(), flow = new Map(), milestones = [], scorecard = [];
   let previous, dayRow, idle, segment, command, task, play, session;
   const orders = [];
+  const drops = new Map();
   const census = a => execution.by_verb[verbOf(a)] ??= { commands: 0, succeeded: 0, failed: 0, cancelled: 0 };
   function endIdle() {
     if (!idle) return;
@@ -184,6 +213,8 @@ function summarize(rows, tier, replay, onIdle) {
       if (!['succeeded', 'failed', 'cancelled'].includes(a.status)) throw new Error('Unknown terminal receipt status.');
       if (a.id && a.id === command?.id) {
         if (a.verb === 'stop' && command.verb === 'stop') orders.push({ t, type: 'receipt', status: a.status });
+        const science = scienceReceipt(t, command, a, drops);
+        if (science) orders.push(science);
         command = null;
       }
       census(a)[a.status]++;
@@ -201,6 +232,7 @@ function summarize(rows, tier, replay, onIdle) {
     const o = r.observation, w = o.world, p = o.player;
     if (session?.id !== r.session || !session) {
       if (session) orders.length = 0;
+      drops.clear();
       session = { id: r.session };
       if (previous && !['join', 'cave_travel'].includes(command?.verb)) command = null;
       segment = null;

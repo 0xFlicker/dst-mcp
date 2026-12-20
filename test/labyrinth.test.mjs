@@ -75,7 +75,10 @@ const mazeFrontier = (grid,o) => mazeFrontiers(grid,o)[0];
 // Four-unit survey tiles from the final bend. W is a walked brick,
 // * a web, X a walked web, b a brick without current creep data and ? unseen terrain.
 function exitSurvey(rows, at, rotate = false, [left,top] = [-76,-628], overhang = false) {
-  const transform = (x, z) => rotate ? { x: -z + 12, z: x - 20 } : { x, z };
+  const transform = (x, z) => {
+    for (let i = 0; i < Number(rotate); i++) [x,z] = [-z+12,x-20];
+    return { x, z };
+  };
   const p = transform(...at);
   const o = crossing((overhang ? lip : brick)(p.x,p.z)), nodes = [];
   o.map_samples = [];
@@ -148,6 +151,36 @@ test('approach a narrow webbed crossing with a visible far bank before retracing
       const broken = {...o,map_samples:o.map_samples.filter(t => t.x!==x || t.z!==z)};
       assert.notDeepEqual(mazeFrontier(revealedMaze(broken,m.navigation),broken),target);
     }
+  }
+});
+
+test('survey a one-tile passage before backtracking past a web, even before its bend or mud is visible', () => {
+  const fork = '??????.????b??????????/?????b?.???.??????????/?????bB.?.B.??????????/????.bB.?BB.?bb???????/????.BB?.BB..bb???????/??b..BB..BB.?Bb.??????/???..bB..WB.?bb.??????/????.B***WB..bbb??????/????.bB*bWB..*bbb?????/???bbbb..WB****....?.?/???bbbb..W****b......./???......Wb......bbbbb/???..???.bW......bbbbb/??bbb.??.WWWbbb......*';
+  for (const rotated of [0,1,2,3]) {
+    const {o,m,transform} = exitSurvey(fork,[-641.6,518.7],rotated,[-676,540]);
+    const target = transform(-638,526);
+    assert.deepEqual(mazeFrontier(revealedMaze(o,m.navigation),o),target);
+    for (const [x,z] of [[-640,532],[-632,532],[-636,532]]) {
+      const p = transform(x,z);
+      const partial = {...o,map_samples:o.map_samples.filter(t => t.x !== p.x || t.z !== p.z)};
+      assert.notDeepEqual(mazeFrontier(revealedMaze(partial,m.navigation),partial),target);
+    }
+    const mouth = transform(-636,532);
+    o.structures.push({prefab:'dropperweb',...mouth});
+    assert.notDeepEqual(mazeFrontier(revealedMaze(o,m.navigation),o),target);
+    o.structures.length = 0;
+    Object.assign(o.player,transform(-636,528));
+    o.terrain = {...brick(o.player.x,o.player.z), tile_center:transform(-636,528)};
+    const enter = labyrinthStep(o,search,m);
+    assert.deepEqual(enter.command,{verb:'move_to',args:{...mouth,avoid_webs:true}});
+    m.navigation.nodes.push(o.terrain);
+    Object.assign(o.player,mouth);
+    o.terrain = {...brick(mouth.x,mouth.z),tile_center:mouth};
+    const beyond = transform(-636,536);
+    o.map_samples.push(brick(beyond.x,beyond.z));
+    assert.deepEqual(labyrinthStep(o,search,m).command,{verb:'move_to',args:{...beyond,avoid_webs:true}});
+    m.failed_moves = [beyond];
+    assert.notDeepEqual(labyrinthStep(o,search,m).command?.args,{...beyond,avoid_webs:true});
   }
 });
 

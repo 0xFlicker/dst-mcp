@@ -216,7 +216,8 @@ DST_MCP_Combat = function(api)
                     local reach=math.max(0.6,player.replica.combat:GetAttackRangeWithWeapon()+r.entity:GetPhysicsRadius(0)-0.5)
                     local leg=math.max(0,d-reach)/math.max(0.01,d)
                     if leg>0 and not lights then lights=api.lights() end
-                    if leg==0 or ground(px,pz,px+(r.x-px)*leg,pz+(r.z-pz)*leg,lights) then best,gap=r,rank end
+                    local x,z=px+(r.x-px)*leg,pz+(r.z-pz)*leg
+                    if leg==0 or ground(px,pz,x,z,lights) and not api.escape_webbed(x,z) then best,gap=r,rank end
                 end
             end
         end
@@ -3093,6 +3094,15 @@ DST_MCP_Combat = function(api)
             local close=math.max(0,e.distance-own_range)/6
             can_swing=(target.frame or 30)/30+close+profile.swing_budget<1
         end
+        -- A shadow can walk across creep without waking the droppers. Let
+        -- it come to us if even the short leg to melee or bait would not
+        -- stay dry. Incoming strikes still use the normal dodge above.
+        local function wait_off_web(x,z)
+            if not profile.shadow or not api.escape_webbed(x,z) then return false end
+            if player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
+            if e.phase~="bait" then phase(e,"bait","wait off the web for the shadow") end
+            return true
+        end
         if not can_swing then
             phase(e,"bait","wait in range for a committed attack")
             if e.prefab=="tallbird" then circle_bait(e,mobs,target); return end
@@ -3116,6 +3126,7 @@ DST_MCP_Combat = function(api)
                     if step<0 then step=-math.max(1.2,-step) end
                     local ratio=step/math.max(0.1,e.distance)
                     local x,z=px+(target.x-px)*ratio,pz+(target.z-pz)*ratio
+                    if wait_off_web(x,z) then return end
                     if e.prefab~="beefalo" and not profile.monkey or ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
                     elseif player:HasTag("moving") then api.stop() end
                 elseif player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
@@ -3139,7 +3150,9 @@ DST_MCP_Combat = function(api)
             or (e.prefab=="tallbird" or target.frankenpig) and (e.phase=="punish" or taunt_opening) and e.distance<=5
         if e.distance>range and buffered_approach then
             local ratio=(e.distance-range)/e.distance
-            if not ground(px,pz,px+(target.x-px)*ratio,pz+(target.z-pz)*ratio,api.lights(),mobile_light) then
+            local x,z=px+(target.x-px)*ratio,pz+(target.z-pz)*ratio
+            if wait_off_web(x,z) then return end
+            if not ground(px,pz,x,z,api.lights(),mobile_light) then
                 e.last_error="Buffered attack approach blocked; repositioning"
                 dodge(e,mobs,target,false)
                 return
@@ -3155,9 +3168,10 @@ DST_MCP_Combat = function(api)
                 return
             end
             local ratio=(e.distance-wanted)/e.distance
-            local stop_at_range=large or profile.knight or profile.bee
+            local stop_at_range=large or profile.knight or profile.bee or profile.shadow
             local x,z=stop_at_range and px+(target.x-px)*ratio or target.x,
                 stop_at_range and pz+(target.z-pz)*ratio or target.z
+            if wait_off_web(x,z) then return end
             if ground(px,pz,x,z,api.lights(),mobile_light) then move(e,x,z,false)
             else e.last_error="Approach route blocked; repositioning"; dodge(e,mobs,target,false) end
             return

@@ -143,6 +143,39 @@ test('replay distinguishes a sighting, connection, pursuit and hostile windup wi
   assert.doesNotMatch(JSON.stringify([frames,report]), /sensitive/);
 });
 
+test('replay shows proven crafts and only harvests linked to the same house drops', t => {
+  const pair = (ms,verb,args,result,status='succeeded') => [
+    {...command(ms,'a'+ms,verb),args},
+    event(ms+1,'action_result',{action:{id:'a'+ms,verb,status,result}}),
+  ];
+  const lab = {recipe:'researchlab'}, rope = {recipe:'rope'};
+  const product = {product:'pigskin',gained:1,count:2};
+  const drops = ['pigskin','cutstone','boards'].map((prefab,i)=>({target_id:'private'+i,prefab}));
+  const work = {action:'HAMMER',depleted:true,drops,target_id:'house'};
+  const {trace,replay} = fixture(t,[
+    frame(0), ...pair(5,'precraft',lab,{...lab,product:'researchlab',buffered:true}),
+    ...pair(10,'work',{target_id:'house'},work),
+    ...pair(20,'harvest',{target_id:'unrelated'},product),
+    ...pair(30,'harvest',{target_id:'private0'},product,'failed'),
+    ...pair(40,'harvest',{target_id:'private0'},product),
+    ...pair(50,'harvest',{target_id:'private0'},product),
+    ...pair(60,'craft',lab,{...lab,product:'researchlab',built:true,target_id:'private4'}),
+    ...pair(70,'craft',rope,{...rope,product:'rope',gained:0}),
+    ...pair(80,'craft',rope,{...rope,product:'rope',gained:1}),
+    ...pair(90,'craft',rope,{...rope,product:'private5',gained:1}), frame(100),
+    frame(110,{session:'new'}), ...pair(120,'harvest',{target_id:'private1'},{...product,product:'cutstone'}), frame(130),
+  ]);
+  analyzeTrace({trace,replay});
+  const frames = JSON.parse(readFileSync(replay));
+  const time = n => Date.parse(at(n));
+  assert.deepEqual(frames.flatMap(r=>r.orders??[]),[
+    {t:time(6),type:'buffer'}, {t:time(11),type:'salvage'},
+    {t:time(41),type:'pickup',product:'pigskin',count:2},
+    {t:time(61),type:'craft',product:'researchlab'}, {t:time(81),type:'craft',product:'rope'},
+  ]);
+  assert.doesNotMatch(JSON.stringify(frames),/sensitive|private/);
+});
+
 test('replay keeps route orders and matching stop receipts at dispatch times without copying task payloads', t => {
   const start = (ms,goal) => event(ms,'task_started',{task:{goal:{...goal,extra:'sensitive'}}});
   const {trace,replay} = fixture(t,[

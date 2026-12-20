@@ -485,7 +485,12 @@ test('MCP discovers typed stock and source orders, applies custom shopping miles
     bridge.exchange({ session: 'orders', seq: ++seq, lifecycle: 'in_game', observation: state,
       results: [{ id: stop.id, status: 'succeeded', result: {} }] });
     const defaults = (await call('dst_play_start', {})).structuredContent;
-    assert.equal(defaults.sources.pighouse, false);
+    assert.equal(defaults.sources.pighouse, true);
+    assert.equal(defaults.standing_orders.log, 4);
+    assert.equal(defaults.milestones.some(m => m.goal.recipe === 'armorwood'), false);
+    const goals = defaults.milestones.map(m => m.goal);
+    const helmet = goals.findIndex(g => g.recipe === 'footballhat');
+    assert.ok(helmet >= 0 && helmet < goals.findIndex(g => g.type === 'hunt'));
     assert.ok(['goldenaxe', 'goldenpickaxe'].every(recipe => defaults.milestones.some(m => m.goal.recipe === recipe)));
     assert.ok(defaults.milestones.some(m => m.goal.product === 'livinglog' && m.goal.count === 3));
   } finally {

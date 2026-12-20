@@ -1154,6 +1154,16 @@ Windows Steam `29161d45808f65e8b2c892129399a4f2699968c9`, installed 0.19.30, cle
 
 Native stop day 2.025, Wilson 150/142/193. Both owned shards saved at 5 and archived. No death or arrival. Restore the pre-selection pair 2 into separate storage for the requested same-map replay. Use the actual house boards and wait for a productive inland site with the engine funded. Reserve a different map for fresh validation. Live verification of the new opening pending.
 
+## World 7, same-map opening retry
+
+Windows Steam `bd271e22a001f12f02df3f55c2a0b57c4029e2cc`, installed 0.19.30, clean at launch. Only the default-order test changed during play. Reused the archived paired pre-selection snapshot 2 in separate storage. Verified both preboot hashes, day one, zero players and both shard identities. New Wilson, empty, first controls about 45 world seconds in. Supervised, map knowledge retained.
+
+* Four logs for the buffered machine. Hammered two houses and collected all twelve drops by identity and inventory change, both pigskins first each time. No crafted boards or log suit. Forest with 15 trees and four saplings within 12 units. Nearest sampled shore 14.64 units including demolition. Winter's Feast run, ordinary pig houses enabled.
+* Day 3.256. Machine at (−364.11, 192.33), engine 2.11 units away. From placement command to observed helmet 16.413 s, 2.77 units of sampled movement. Ten task-owned crafts including both ropes. Equipped backpack and helmet with 26 grass, 16 twigs and three skins remaining. Independent opening review passed. The opening used a different route, so this does not establish an overall time gain.
+* Beefalo kills with spear and ham bat. Scouted stairs, returned for lantern and descended again on day 5.42. Six meats, two helmets, seven skins, no living logs. Two exposed meat chases, cave cooking and several dead ends. Lichen day 8.04, brick 8.58, webs 9.13. After three successful shadow defenses the maze search passed a single-width brick fork. At 00:26:35 UTC a fourth defense began on a dry overhang. Four seconds later a direct approach to a crawler entered webbing and triggered droppers.
+* Stopped under pursuit. Both shards saved at 13 and 53 files verified. Last living day 10.146, 50/111/0, helmet 57%, lantern 31%, 16 bulbs, three blue caps, two lichen and a stale steak. No Guardian or ghost. 15,955 living samples over 4,324.419 seconds, 842.835 clear idle, 943 successes, 31 failures and 127 cancellations. Supervised stops and order changes, prediction off. Full replay preserved locally.
+* The next revision tests the narrow passage on four rotations of the actual visible survey and checks the approach to shadow melee, buffered strikes and bait for webs. Live coverage pending.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent
