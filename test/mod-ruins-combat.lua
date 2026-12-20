@@ -1820,6 +1820,31 @@ for _,species in ipairs({"bishop_nightmare","knight_nightmare","rook_nightmare"}
         "An ignored clockwork at a cliff needs a short sideways exit even without shadows")
 end
 
+do
+    local f=fixture(true)
+    G.TheWorld.HasTag=function(_,tag) return tag=="cave" end
+    f.goal,f.passing={x=2.8,z=0,avoid_webs=true},true
+    f.actor:control({bridge_id="fixture",owner_id="maze",intent="run"})
+    local shadow=f.add("crawlinghorror",10.5)
+    f.tick()
+    assert(not f.actor.encounter and #f.moves==0,"Finish the short checked leg with a distant pursuing crawler")
+    shadow.x=6.8
+    f.tick(0.2)
+    assert(f.actor.encounter,"Take over defense as the shadow closes")
+end
+for _,gap in ipairs({10.5,4.5}) do
+    local f=fixture()
+    f.weapon="hambat"
+    f.blocked=function(x) return x>0.25 end
+    local shadow=f.add("crawlinghorror",gap)
+    f.start(shadow)
+    for tick=1,30 do f.tick(1/30) end
+    assert(#f.moves==0 and #f.strikes==0 and f.actor.encounter.phase=="bait",
+        "A blocked shadow approach must not request a dodge each tick")
+    shadow.x=2
+    f.tick(0.1)
+    assert(#f.strikes==1 and #f.moves==0,"Strike when the shadow comes into the light")
+end
 for _,gap in ipairs({7.58,4.5}) do
     local f=fixture()
     f.weapon="hambat"

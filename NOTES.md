@@ -1164,6 +1164,14 @@ Windows Steam `bd271e22a001f12f02df3f55c2a0b57c4029e2cc`, installed 0.19.30, cle
 * Stopped under pursuit. Both shards saved at 13 and 53 files verified. Last living day 10.146, 50/111/0, helmet 57%, lantern 31%, 16 bulbs, three blue caps, two lichen and a stale steak. No Guardian or ghost. 15,955 living samples over 4,324.419 seconds, 842.835 clear idle, 943 successes, 31 failures and 127 cancellations. Supervised stops and order changes, prediction off. Full replay preserved locally.
 * The next revision tests the narrow passage on four rotations of the actual visible survey and checks the approach to shadow melee, buffered strikes and bait for webs. Live coverage pending.
 
+## World 7, paired day 9 retry
+
+Windows Steam `77c913adbaef512294374d256314e9f47eeb63d5`, installed 0.19.31, clean. Restored snapshot 10 from the first retry's archive. Verified both digests and zero players on both day 9 shards. Client and server confirmed living Wilson at (−400.1, 283.9) with 150/146/35, helmet and lantern 80%, spare helmet and three cooked meats. Supervised known route. One crawler killed, full health, lantern refueled. Entered the maze with 20 bulbs. One destination-free search took a different western branch before reaching the intended test fork.
+
+At 00:50:30 UTC a crawler 10.5 units away interrupted a checked edge crossing. No strike cue. A blocked approach triggered 12 dodge requests between weapon readiness and entering webbing in less than a second. Droppers trapped Wilson at a dead end. Voluntary save during pursuit, day 9.695, last living 74/127/16 with replacement helmet 85%. No Guardian or ghost. Archived pair 12, 47 files verified. 1,066 living observations, 284.153 s, 5.546 clear idle, 99 successful non-stop commands, two failures and three cancellations. No manual input flag or movement prediction. Training gate blocked.
+
+All 654 runnable tests passed, including installed-game Lua. Two Windows symlink skips. Chrome verified 16 linked replays including all 17 opening buttons across the two World 7 recordings. Added regression cases for a distant crawler interrupting an edge leg and for blocked approaches causing fictitious dodges. Live coverage pending.
+
 ## Training decision
 
 Local native control and offline replay cost no cloud credits. Independent

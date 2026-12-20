@@ -272,8 +272,13 @@ DST_MCP_Combat = function(api)
             return false
         end
         if (mob.prefab=="killerbee" or mob.prefab=="merm" or spiders_to_pass[mob.prefab] and not self.encounter) and api.travelling() then return false end
-        if targeting(mob, player) then return true end
         local profile = profiles[mob.prefab]
+        -- Finish a checked web-avoidance leg while a distant shadow is
+        -- closing. Recheck each scan and yield to a close or attacking one.
+        if profile and profile.shadow and not self.encounter and G.TheWorld.HasTag and G.TheWorld:HasTag("cave")
+            and api.travel_goal() and not api.ordinary_walk() and player:GetDistanceSqToInst(mob)>7^2
+            and not mob:HasTag("attack") then return false end
+        if targeting(mob, player) then return true end
         if profile and profile.shadow then
             return player:GetDistanceSqToInst(mob) < 7^2 and mob:HostileToPlayerTest(player)
                 and player.replica.combat:CanTarget(mob)
@@ -3094,13 +3099,13 @@ DST_MCP_Combat = function(api)
             local close=math.max(0,e.distance-own_range)/6
             can_swing=(target.frame or 30)/30+close+profile.swing_budget<1
         end
-        -- A shadow can walk across creep without waking the droppers. Let
-        -- it come to us if even the short leg to melee or bait would not
-        -- stay dry. Incoming strikes still use the normal dodge above.
-        local function wait_off_web(x,z)
-            if not profile.shadow or not api.escape_webbed(x,z) then return false end
+        -- Wait for a shadow to cross the web, void or edge of torchlight.
+        -- A blocked approach is not a strike. Issuing a dodge every frame
+        -- can push Wilson onto creep. Incoming strikes are handled above.
+        local function wait_for_shadow(x,z)
+            if not profile.shadow or ground(px,pz,x,z,api.lights()) and not api.escape_webbed(x,z) then return false end
             if player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
-            if e.phase~="bait" then phase(e,"bait","wait off the web for the shadow") end
+            if e.phase~="bait" then phase(e,"bait","wait on clear ground for the shadow") end
             return true
         end
         if not can_swing then
@@ -3126,7 +3131,7 @@ DST_MCP_Combat = function(api)
                     if step<0 then step=-math.max(1.2,-step) end
                     local ratio=step/math.max(0.1,e.distance)
                     local x,z=px+(target.x-px)*ratio,pz+(target.z-pz)*ratio
-                    if wait_off_web(x,z) then return end
+                    if wait_for_shadow(x,z) then return end
                     if e.prefab~="beefalo" and not profile.monkey or ground(px,pz,x,z,api.lights()) then move(e,x,z,false)
                     elseif player:HasTag("moving") then api.stop() end
                 elseif player:HasTag("moving") and not e.bait_stopped then api.stop(); e.bait_stopped=true end
@@ -3151,8 +3156,8 @@ DST_MCP_Combat = function(api)
         if e.distance>range and buffered_approach then
             local ratio=(e.distance-range)/e.distance
             local x,z=px+(target.x-px)*ratio,pz+(target.z-pz)*ratio
-            if wait_off_web(x,z) then return end
-            if not ground(px,pz,x,z,api.lights(),mobile_light) then
+            if wait_for_shadow(x,z) then return end
+            if not profile.shadow and not ground(px,pz,x,z,api.lights(),mobile_light) then
                 e.last_error="Buffered attack approach blocked; repositioning"
                 dodge(e,mobs,target,false)
                 return
@@ -3171,8 +3176,8 @@ DST_MCP_Combat = function(api)
             local stop_at_range=large or profile.knight or profile.bee or profile.shadow
             local x,z=stop_at_range and px+(target.x-px)*ratio or target.x,
                 stop_at_range and pz+(target.z-pz)*ratio or target.z
-            if wait_off_web(x,z) then return end
-            if ground(px,pz,x,z,api.lights(),mobile_light) then move(e,x,z,false)
+            if wait_for_shadow(x,z) then return end
+            if profile.shadow or ground(px,pz,x,z,api.lights(),mobile_light) then move(e,x,z,false)
             else e.last_error="Approach route blocked; repositioning"; dodge(e,mobs,target,false) end
             return
         end
