@@ -447,6 +447,11 @@ is unchanged. Step through observations with the arrow keys.
 Shift and an arrow skip five seconds. Speed
 ranges from 0.25× to 10×. Files stay on the machine.
 
+The [offline video editor](scripts/reel/README.md) finds combat highlights
+in the bridge trace and renders chaptered OBS cuts with movement trails,
+combat cues, inventory gains and split-screen comparisons. Store the edits,
+sources and rendered footage locally.
+
 Decision replay tries alternative goals at the first client frame of each
 clear pause longer than five seconds. It times independent planner calls.
 Repeated passes add no new evidence, and proposals do not advance DST.

@@ -144,7 +144,7 @@ function scienceReceipt(t, command, action, drops) {
       && Number.isInteger(r.gained) && r.gained > 0) return { t, type:'craft', product:r.recipe };
 }
 
-function summarize(rows, tier, replay, onIdle) {
+function summarize(rows, tier, replay, onIdle, onSample) {
   const execution = { tier, observations: 0, living_samples: 0, invalid_samples: 0, sessions: 0,
     commands: 0, receipts: 0, succeeded: 0, failed: 0, cancelled: 0, by_verb: {},
     manual_takeover_sessions: 0, ghost_sessions: 0, gaps: 0, prediction_on_samples: 0,
@@ -309,6 +309,8 @@ function summarize(rows, tier, replay, onIdle) {
         segment.first_seen[name].stock = expeditionStock(o);
     }
     if (replay != null) writeSync(replay, (execution.living_samples > 1 ? ',\n' : '[\n') + JSON.stringify(frame));
+    // Local editors can project selected fields without re-reading the full trace.
+    onSample?.(frame, o, segment.leg);
     previous = { frame, observation: o, managed: task || play };
   }
   endIdle();
@@ -335,7 +337,7 @@ function summarize(rows, tier, replay, onIdle) {
 }
 
 export function analyzeTrace({ trace = join(localRoot, 'bridge', 'trace.jsonl'), from, to, offset = 0,
-  tier = 'historical', replay, onIdle } = {}) {
+  tier = 'historical', replay, onIdle, onSample } = {}) {
   const lower = from ? timestamp(from) : -Infinity, upper = to ? timestamp(to) : Infinity;
   if (upper <= lower) throw new Error('Choose an end time later than the start.');
   if (!tiers.includes(tier)) throw new Error('Unknown evaluation tier.');
@@ -355,7 +357,7 @@ export function analyzeTrace({ trace = join(localRoot, 'bridge', 'trace.jsonl'),
       }
     }
     if (replay) out = openSync(replay, 'wx', 0o600);
-    const result = summarize(range(), tier, out, onIdle);
+    const result = summarize(range(), tier, out, onIdle, onSample);
     result.execution.window = window;
     return result;
   } finally {

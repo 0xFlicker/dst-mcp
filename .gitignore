@@ -9,3 +9,15 @@ work/
 .env
 .env.*
 !.env.example
+
+# Temporary workspace and scratch files
+/tmp/
+*.tmp
+
+# Local OBS captures, audio and generated reel files
+*.mkv
+*.mp4
+*.mp4.json
+*.wav
+*.ffconcat
+*.ffmeta
