@@ -12,7 +12,7 @@ The November 15 Mac iteration adds automatic startup, continuous survival betwee
 
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
 
-For the current [Guardian rush](#guardian-rush-and-local-replay), use the [opening orders](config/guardian-opening.json). The [day eight plan](docs/DAY8-SURVIVAL-PLAN.md) describes the earlier Mac experiment.
+For the current [Guardian rush](#guardian-rush-and-local-replay), use the [opening orders](config/guardian-opening.json). The [day eight plan](docs/DAY8-SURVIVAL-PLAN.md) describes the earlier Mac experiment. For manual Ancient Guardian arena play and 20 Hz demo recording, see [docs/PLAY_ARENA.md](docs/PLAY_ARENA.md). For the next-stage clean-room Rust simulator and local training plan, see [docs/RUST_SIM_PLAN.md](docs/RUST_SIM_PLAN.md).
 
 ## Windows quick start
 
@@ -134,6 +134,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
 | `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults on. |
 | `dst_viewer_camera` | Set `enabled` to follow Wilson's walking direction with native 45° camera turns. Defaults on. |
+| `dst_demo_record` | Toggle passive 20 Hz arena state + native client RPC recording to `.local/human-demos/<run_id>.jsonl` without interfering with manual controls. See [docs/PLAY_ARENA.md](docs/PLAY_ARENA.md). |
 | `dst_join` | Join `127.0.0.1:10999` from the authenticated main menu |
 | `dst_select_character` | Choose Wilson in the native character lobby |
 | `dst_move_to` | Walk to `x,z`, at most 64 world units from the player |

@@ -98,8 +98,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 46);
-    for (const name of ['dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat']) assert.ok(tools.some(t => t.name === name));
+    assert.equal(tools.length, 48);
+    for (const name of ['dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat', 'dst_loot_container', 'dst_demo_record']) assert.ok(tools.some(t => t.name === name));
     const edgeWalk = tools.find(tool => tool.name === 'dst_follow_cave_edge');
     assert.deepEqual(edgeWalk.inputSchema.required.sort(), ['void_x', 'void_z', 'x', 'z']);
     for (const name of ['dst_cook_green_cap', 'dst_cook_blue_cap']) {
@@ -130,6 +130,12 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
         assert.equal((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent[feature + '_enabled'], enabled);
       }
     }
+    assert.equal((await client.callTool({ name: 'dst_demo_record', arguments: { active: true, run_id: '../escape' } })).isError, true);
+    const demoOn = await client.callTool({ name: 'dst_demo_record', arguments: { active: true, run_id: 'human-test-01', source: 'human', hz: 20 } });
+    assert.deepEqual(demoOn.structuredContent, { active: true, run_id: 'human-test-01', source: 'human', hz: 20 });
+    assert.deepEqual((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.demo_record, demoOn.structuredContent);
+    const demoOff = await client.callTool({ name: 'dst_demo_record', arguments: { active: false } });
+    assert.equal(demoOff.structuredContent.active, false);
     for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_feed_beefalo', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }

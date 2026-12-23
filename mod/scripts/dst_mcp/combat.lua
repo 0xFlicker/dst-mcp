@@ -33,6 +33,7 @@ DST_MCP_Combat = function(api)
         spider = {hits = 1, dodge = 3, punish = 0.8, strike = 25/30, period = 3, swing_budget = 0.65},
         spider_warrior = {hits = 6, dodge = 4.5, punish = 0.7, strike = 25/30, lunge_strike = 19/30,
             period = 4, swing_budget = 0.65, safe_range = 3.8},
+        minotaur = {minotaur = true, dodge = 7.5},
     }
     local frankenpig_profile = {hits = 2, dodge = 3.5, punish = 1.3, strike = 12/30, period = 2, swing_budget = 0.4}
     local avoidance_species = {frog = true, pigguard = true, bunnyman = true, bat = true, ruinsnightmare = true}
@@ -1656,9 +1657,9 @@ DST_MCP_Combat = function(api)
             if escape and escape.warnings[hazard.id] then pending = true end
         end
         if not escape then return false end
-        if not pending then
+        if not pending or (not exposed and self.encounter and self.encounter.prefab == "minotaur") then
             self.floor_escape = nil
-            api.stop()
+            if not pending then api.stop() end
             local elapsed = t - escape.started
             if self.encounter then
                 self.encounter.deadline = self.encounter.deadline + elapsed
@@ -1671,6 +1672,8 @@ DST_MCP_Combat = function(api)
         if not exposed or t < escape.next_try then return true end
         escape.next_try = t + 0.35
         local lights, best = api.lights(), nil
+        local mino_ax = self.encounter and self.encounter.prefab == "minotaur" and self.encounter.arena_x or nil
+        local mino_az = mino_ax and self.encounter.arena_z or nil
         for turn = 0, 11 do
             local angle = turn * math.pi / 6
             local x, z = px + 5 * math.cos(angle), pz + 5 * math.sin(angle)
@@ -1678,8 +1681,10 @@ DST_MCP_Combat = function(api)
             for _, hazard in ipairs(hazards) do
                 clearance = math.min(clearance, distance(x, z, hazard.x, hazard.z) - hazard.radius)
             end
-            if clearance >= 0.75 and (not best or clearance > best.clearance)
-                and ground(px, pz, x, z, lights, true) then best = {x=x, z=z, clearance=clearance} end
+            local arena_ok = not mino_ax or distance(x, z, mino_ax, mino_az) <= 19.5
+            local score = clearance - (mino_ax and distance(x, z, mino_ax, mino_az) * 0.25 or 0)
+            if arena_ok and clearance >= 0.75 and (not best or score > best.score)
+                and ground(px, pz, x, z, lights, true) then best = {x=x, z=z, clearance=clearance, score=score} end
         end
         if best then
             local ok = pcall(api.move, best.x, best.z, true)
@@ -1933,6 +1938,2824 @@ DST_MCP_Combat = function(api)
         return true
     end
 
+    local guardian_anims = {
+        "stun_pre", "stun_jump_pre", "stun_loop", "stun_hit", "stun_pst",
+        "jump_atk_pre", "jump_atk_loop", "jump_atk_pst",
+        "atk_pre", "paw_loop", "atk", "gore", "bite", "taunt", "hit", "walk_loop", "idle",
+    }
+    local function guardian_anim(mob)
+        local anim = mob and mob.AnimState
+        if not anim then return nil, nil end
+        for _, name in ipairs(guardian_anims) do
+            if anim:IsCurrentAnimation(name) then
+                return name, anim:GetCurrentAnimationFrame()
+            end
+        end
+        return nil, anim:GetCurrentAnimationFrame()
+    end
+    local function guardian_passable(x, z, tight)
+        local map = G.TheWorld and G.TheWorld.Map
+        if not map or not map:IsPassableAtPoint(x, 0, z) then return false end
+        local m = tight and 0.70 or 1.5
+        for _, off in ipairs({{m, 0}, {-m, 0}, {0, m}, {0, -m}}) do
+            if not map:IsPassableAtPoint(x + off[1], 0, z + off[2]) then return false end
+        end
+        if api.escape_webbed and api.escape_webbed(x, z) then return false end
+        return true
+    end
+    local function guardian_min_dist(x, z, list)
+        local best = math.huge
+        for _, item in ipairs(list) do
+            local d = distance(x, z, item.x, item.z)
+            if d < best then best = d end
+        end
+        return best
+    end
+    local function guardian_tentacle_danger(x, z, tentacles)
+        for _, tent in ipairs(tentacles) do
+            local r = tent.danger_r or 5.2
+            if distance(x, z, tent.x, tent.z) < r then return true, tent end
+        end
+        return false, nil
+    end
+    local function guardian_tentacle_blocks(px, pz, tx, tz, tentacles)
+        local dx, dz = tx - px, tz - pz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len < 0.8 then return nil end
+        local ux, uz = dx / len, dz / len
+        local hit_t, best_proj = nil, math.huge
+        for _, tent in ipairs(tentacles) do
+            local rx, rz = tent.x - px, tent.z - pz
+            local proj = rx * ux + rz * uz
+            if proj > 0.2 and proj < len - 0.2 then
+                local perp = math.abs(rx * (-uz) + rz * ux)
+                local block_r = (tent.danger_r or 5.2) - 0.4
+                if perp < block_r and proj < best_proj then
+                    hit_t, best_proj = tent, proj
+                end
+            end
+        end
+        return hit_t
+    end
+    local function guardian_pillar_clear(x, z, pillars, perm_r, rock_r)
+        local pr = perm_r or 2.95
+        local rr = rock_r or 1.85
+        for _, p in ipairs(pillars) do
+            if distance(x, z, p.x, p.z) < (p.permanent and pr or rr) then return false end
+        end
+        return true
+    end
+    local function guardian_safe_pt(x, z, tentacles, pillars, lx, lz, max_light_dist, ax, az, max_arena_dist, tight)
+        if not guardian_passable(x, z, tight) then return false end
+        if guardian_tentacle_danger(x, z, tentacles) then return false end
+        if not guardian_pillar_clear(x, z, pillars, 2.95, 1.85) then return false end
+        if lx and max_light_dist and distance(x, z, lx, lz) > max_light_dist then return false end
+        if ax and max_arena_dist then
+            -- Never step onto the West labyrinth bridge (x < ax - 15.0 near z = az), while allowing the real navigable rim behind corner pillars!
+            if x < ax - 15.0 and math.abs(z - az) < 4.5 then return false end
+            local box = math.min(tight and 16.3 or 15.5, max_arena_dist)
+            if math.abs(x - ax) > box or math.abs(z - az) > box then return false end
+        end
+        return true
+    end
+    local function guardian_pillar_blocks(gx, gz, px, pz, pillars, width)
+        local dx, dz = px - gx, pz - gz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len < 0.5 then return nil end
+        local ux, uz = dx / len, dz / len
+        local min_proj = width and 0.3 or 1.5
+        for _, p in ipairs(pillars) do
+            if width or p.barrier then
+                local rx, rz = p.x - gx, p.z - gz
+                local proj = rx * ux + rz * uz
+                if proj > min_proj and proj < len - 0.3 then
+                    local perp = math.abs(rx * (-uz) + rz * ux)
+                    -- pillar_ruins has MakeObstaclePhysics(2.35) (+ AG 2.2 = 4.55u); ruins_cavein_obstacle has maxradius=1.0 (+ AG 2.2 = 3.20u).
+                    -- For charge-blocking (width == nil): use tight 2.20u (pillar_ruins) / 1.65u (fallen column) so hold_behind_pillar ONLY holds when genuinely dead-center (Attempt 196 230.9s edge gore!)
+                    -- For movement-blocking (width ~= nil): 2.90u / 1.95u seals impassable <4.35u pillar+boulder gaps so Wilson routes around the open side!
+                    local pw = width and (p.permanent and math.max(width, 2.90) or math.max(width, 1.95)) or (p.permanent and 2.20 or 1.65)
+                    if perp < pw then return p end
+                end
+            end
+        end
+        return nil
+    end
+    local function guardian_segment_clears(px, pz, tx, tz, gx, gz, min_clear)
+        local dx, dz = tx - px, tz - pz
+        local len_sq = dx * dx + dz * dz
+        if len_sq < 0.01 then return distance(px, pz, gx, gz) >= min_clear end
+        local t = math.max(0, math.min(1, ((gx - px) * dx + (gz - pz) * dz) / len_sq))
+        local cx, cz = px + dx * t, pz + dz * t
+        return distance(cx, cz, gx, gz) >= min_clear
+    end
+    local function guardian_pillar_hide(p, gx, gz, tentacles, pillars, ax, az)
+        local dx, dz = p.x - gx, p.z - gz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len < 0.5 then return nil, nil end
+        local ux, uz = dx / len, dz / len
+        local offsets = p.permanent and {3.35, 3.6, 3.15} or {2.25, 2.0, 2.55}
+        -- Try dead-center behind pillar first; if a cliff edge cuts off 0 deg, try +/-15 deg shoulders that STILL physically block AG's charge!
+        local angs = {0, 0.26, -0.26}
+        for _, da in ipairs(angs) do
+            local ca, sa = math.cos(da), math.sin(da)
+            local rux, ruz = ux * ca - uz * sa, ux * sa + uz * ca
+            for _, offset in ipairs(offsets) do
+                local hx, hz = p.x + rux * offset, p.z + ruz * offset
+                local pinched, near_boulders = false, 0
+                for _, p2 in ipairs(pillars) do
+                    if p2 ~= p then
+                        local dp2 = distance(hx, hz, p2.x, p2.z)
+                        -- Reject genuinely pinched cracks while NOT falsely discarding valid columns near loose fallen boulders
+                        -- (boulder radius=1.0 + player=0.5 = 1.5u; pillar=2.35 + 0.5 = 2.85u; esc_open >= 1 still enforces open lateral exit!).
+                        local min_p2 = p.permanent and (p2.permanent and 4.6 or 2.6) or (p2.permanent and 3.2 or 2.2)
+                        if dp2 < min_p2 then pinched = true; break end
+                        if not p2.permanent and (dp2 < 6.8 or distance(p.x, p.z, p2.x, p2.z) < 6.2) then near_boulders = near_boulders + 1 end
+                    end
+                end
+                local esc_open = (p.permanent and near_boulders == 0) and 1 or 0
+                if not pinched and esc_open == 0 then
+                    local esc_step = p.permanent and 3.6 or 3.2
+                    -- Check both pure 90 deg lateral exit AND 55 deg inward-rim exit (pure 90 deg at a corner pillar steps off the cliff even when South/East rim is wide open!)
+                    for _, sgn in ipairs({1, -1}) do
+                        for _, ep in ipairs({{1.0, 0.0}, {0.82, -0.57}}) do
+                            local ex = hx + ((-ruz) * sgn * ep[1] + rux * ep[2]) * esc_step
+                            local ez = hz + (rux * sgn * ep[1] + ruz * ep[2]) * esc_step
+                            if guardian_passable(ex, ez, true) and guardian_pillar_clear(ex, ez, pillars, 2.95, 1.85)
+                                and not guardian_pillar_blocks(hx, hz, ex, ez, pillars, 1.75) then
+                                esc_open = esc_open + 1; break
+                            end
+                        end
+                    end
+                end
+                if not pinched and esc_open >= 1
+                    and (da == 0 or guardian_pillar_blocks(gx, gz, hx, hz, pillars) == p)
+                    and guardian_safe_pt(hx, hz, tentacles, pillars, nil, nil, nil, ax, az, ax and 19.5 or nil, true) then
+                    return hx, hz
+                end
+            end
+        end
+        return nil, nil
+    end
+    local function guardian_steer_around_pillar(px, pz, tx, tz, pillars, tentacles, ax, az, no_short, gx, gz)
+        local dx, dz = tx - px, tz - pz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len < 0.8 then return tx, tz end
+        local ux, uz = dx / len, dz / len
+        local hit_p, best_proj = nil, math.huge
+        for _, p in ipairs(pillars) do
+            local rx, rz = p.x - px, p.z - pz
+            local proj = rx * ux + rz * uz
+            if proj > 0.2 and proj < len - 0.3 then
+                local perp = math.abs(rx * (-uz) + rz * ux)
+                local hit_r = p.permanent and 2.85 or 1.95
+                if perp < hit_r and proj < best_proj then
+                    hit_p, best_proj = p, proj
+                end
+            end
+        end
+        if not hit_p then
+            -- Also steer wide around any Phase 2 bigshadowtentacle / minotaur_blood_big blocking the direct path,
+            -- EXCEPT during active charge dodges (no_short == true), which already score tentacles in guardian_perp_dodge
+            -- (otherwise a 6.1u tentacle overwrites a clean perpendicular dodge into AG's 17 u/s charge ray — Attempt 191 473.7s!)
+            local hit_t = (not no_short) and tentacles and guardian_tentacle_blocks(px, pz, tx, tz, tentacles)
+            if hit_t then
+                local best_x, best_z, best_sc = nil, nil, -math.huge
+                local clear_r = (hit_t.danger_r or 5.2) + 0.9
+                for _, sign in ipairs({1, -1}) do
+                    for _, off in ipairs({clear_r, clear_r + 1.2, clear_r - 0.6}) do
+                        local wx = hit_t.x + (-uz) * sign * off + ux * 1.2
+                        local wz = hit_t.z + ux * sign * off + uz * 1.2
+                        if guardian_passable(wx, wz, true) and not guardian_tentacle_danger(wx, wz, tentacles)
+                            and guardian_pillar_clear(wx, wz, pillars, 2.65, 1.65) then
+                            local sc = -distance(px, pz, wx, wz) - distance(wx, wz, tx, tz) * 0.5
+                            if ax and (math.abs(wx - ax) > 14.5 or math.abs(wz - az) > 14.5) then sc = sc - 14 end
+                            if sc > best_sc then best_x, best_z, best_sc = wx, wz, sc end
+                        end
+                    end
+                end
+                if best_x then return best_x, best_z end
+            end
+            return tx, tz
+        end
+        -- Pick wide tangent waypoint around pillar_ruins (radius 2.35 + player 0.5 = 2.85u) or cave-in boulder (1.0 + 0.5 = 1.50u),
+        -- verifying the straight chord from (px, pz) -> (wx, wz) clears hit_p so Wilson NEVER clips the pillar edge!
+        -- Include negative fwd_offs (-1.6..-3.3) as Pass-2 fallback (skipped on charge dodges so sprints never truncate short!).
+        local best_x, best_z, best_sc = nil, nil, -math.huge
+        local hit_clear = hit_p.permanent and 2.86 or 1.75
+        local dp_now = distance(px, pz, hit_p.x, hit_p.z)
+        local seg_clear = math.min(hit_clear, math.max(1.5, dp_now - 0.05))
+        local side_dot = (-uz) * (px - hit_p.x) + ux * (pz - hit_p.z)
+        local offs = hit_p.permanent and {3.2, 4.0, 5.0} or {2.2, 3.2, 4.5, 5.8}
+        local fwd_primary = {1.5, 0.7, 0.0, -0.7}
+        local fwd_fallback = {-1.6, -2.5, -3.3}
+        local function eval_wp(wx, wz, rock_r, sign)
+            if guardian_passable(wx, wz, true) and not guardian_tentacle_danger(wx, wz, tentacles)
+                and guardian_pillar_clear(wx, wz, pillars, 2.95, rock_r)
+                and guardian_segment_clears(px, pz, wx, wz, hit_p.x, hit_p.z, seg_clear) then
+                -- During a charge dodge (no_short + gx), NEVER steer around a corner pillar straight onto AG's 17 u/s charge line!
+                local ag_pen = 0
+                if no_short and gx and gz then
+                    local wd = distance(px, pz, wx, wz)
+                    local gd = distance(px, pz, gx, gz)
+                    if wd > 0.2 and gd > 0.2 then
+                        local dot_ag = ((wx - px) * (gx - px) + (wz - pz) * (gz - pz)) / (wd * gd)
+                        if dot_ag > 0.30 then ag_pen = -120 end
+                    end
+                end
+                local blk_pen = guardian_pillar_blocks(px, pz, wx, wz, pillars, 1.75) and -40 or 0
+                local side_b = (sign and math.abs(side_dot) > 0.35 and ((side_dot > 0 and sign == 1) or (side_dot < 0 and sign == -1))) and 4.0 or 0.0
+                local sc = -distance(px, pz, wx, wz) * 0.7 - distance(wx, wz, tx, tz) * 1.1 + blk_pen + side_b + ag_pen
+                if ax and (math.abs(wx - ax) > 15.6 or math.abs(wz - az) > 15.6) then sc = sc - 12 end
+                if sc > best_sc then best_x, best_z, best_sc = wx, wz, sc end
+            end
+        end
+        for _, rock_r in ipairs({1.85, 1.55}) do
+            for _, sign in ipairs({1, -1}) do
+                for _, off in ipairs(offs) do
+                    for _, fwd in ipairs(fwd_primary) do
+                        eval_wp(hit_p.x + (-uz) * sign * off + ux * fwd, hit_p.z + ux * sign * off + uz * fwd, rock_r, sign)
+                    end
+                end
+            end
+            if not best_x and not no_short and dp_now <= 4.3 then
+                for _, sign in ipairs({1, -1}) do
+                    for _, off in ipairs(offs) do
+                        for _, fwd in ipairs(fwd_fallback) do
+                            eval_wp(hit_p.x + (-uz) * sign * off + ux * fwd, hit_p.z + ux * sign * off + uz * fwd, rock_r, sign)
+                        end
+                    end
+                end
+            end
+            if not best_x and not no_short and dp_now > 0.1 and dp_now <= 4.3 then
+                local rux, ruz = (px - hit_p.x) / dp_now, (pz - hit_p.z) / dp_now
+                -- Include pure-tangent (0.15, 0.99) and slight-inward (-0.12, 0.99) rim escapes so hiding at a cliff edge behind an outer pillar
+                -- NEVER pushes all waypoints over the void cliff (fixing Attempt 161 Stun #8 4s pillar freeze)!
+                for _, ang_pair in ipairs({{0.65, 0.76}, {0.20, 0.98}, {-0.10, 0.995}}) do
+                    local c_out, c_tan = ang_pair[1], ang_pair[2]
+                    for _, sign in ipairs({1, -1}) do
+                        for _, off in ipairs({3.4, 4.0, 4.6}) do
+                            eval_wp(hit_p.x + (rux * c_out - ruz * sign * c_tan) * off, hit_p.z + (ruz * c_out + rux * sign * c_tan) * off, rock_r, sign)
+                        end
+                    end
+                    if best_x then break end
+                end
+            end
+            if best_x then break end
+        end
+        if best_x then return best_x, best_z end
+        return tx, tz
+    end
+    local function guardian_commit_move(e, px, pz, tx, tz, t, hold_sec, force, pillars, tentacles, ax, az, kind, gx, gz)
+        if not tx then return end
+        local is_charge_dodge = kind == "charge_perp" or kind == "charge_open"
+        if pillars then tx, tz = guardian_steer_around_pillar(px, pz, tx, tz, pillars, tentacles or {}, ax, az, is_charge_dodge, gx, gz) end
+        -- Urgent dodges MUST bypass move()'s 0.35s throttle (otherwise move() silently drops the dodge while Wilson keeps walking into a shadow/AG!)
+        if force then e.move_retry = 0 end
+        if move(e, tx, tz, force, true) then
+            e.dodge_tx, e.dodge_tz, e.dodge_until = tx, tz, t + (hold_sec or 0.85)
+            e.dodge_kind = kind
+            e.dodge_set_at = t
+            e.dodge_prog_x, e.dodge_prog_z, e.dodge_prog_at = px, pz, t
+        end
+    end
+    local function guardian_continue_dodge(e, px, pz, t)
+        local stop_r = (e.dodge_kind == "shadow") and 0.65 or 1.2
+        if e.dodge_tx and t < (e.dodge_until or 0) and distance(px, pz, e.dodge_tx, e.dodge_tz) > stop_r then
+            -- Never blacklist a tentacle escape direction on 1-tick lag, but detect boulder/pillar wedges fast (0.32s = 1.92u open sprint; <0.65u means physically blocked!).
+            local is_tent = e.dodge_kind == "tentacle"
+            local stuck_sec = is_tent and 0.32 or 0.35
+            local min_prog = is_tent and 0.65 or 0.5
+            if e.dodge_prog_at and t - e.dodge_prog_at >= stuck_sec then
+                if distance(px, pz, e.dodge_prog_x, e.dodge_prog_z) < min_prog then
+                    -- Pinned against Guardian/pillar! Blacklist this blocked direction for 2.0s (remembering up to 6 angles so we never ping-pong!)
+                    local bdx, bdz = e.dodge_tx - px, e.dodge_tz - pz
+                    local bl = math.max(0.1, math.sqrt(bdx * bdx + bdz * bdz))
+                    e.blocked_dx, e.blocked_dz, e.blocked_until = bdx / bl, bdz / bl, t + 2.0
+                    e.blocked_dirs = e.blocked_dirs or {}
+                    e.blocked_dirs[#e.blocked_dirs + 1] = {dx = bdx / bl, dz = bdz / bl, until_t = t + 2.0}
+                    if #e.blocked_dirs > 6 then table.remove(e.blocked_dirs, 1) end
+                    e.dodge_tx, e.dodge_tz, e.dodge_until = nil, nil, nil
+                    return false
+                end
+                e.dodge_prog_x, e.dodge_prog_z, e.dodge_prog_at = px, pz, t
+            end
+            if not G.ThePlayer:HasTag("moving") then
+                -- If a shadow/tentacle hit-flinch cancelled server locomotion mid-dodge, bypass move()'s 0.35s throttle after initial RPC replication grace!
+                local flinch_grace = (e.dodge_kind == "charge_perp" or e.dodge_kind == "charge_open" or e.dodge_kind == "bite_escape") and 0.08 or 0.12
+                if (e.dodge_kind == "charge_perp" or e.dodge_kind == "charge_open" or e.dodge_kind == "tentacle"
+                    or e.dodge_kind == "shadow" or e.dodge_kind == "bite_escape" or e.dodge_kind == "melee")
+                    and (t - (e.dodge_set_at or 0)) >= flinch_grace and t >= (e.dodge_resume_at or 0) then
+                    e.move_retry = 0
+                    e.dodge_resume_at = t + 0.15
+                end
+                move(e, e.dodge_tx, e.dodge_tz, true, true)
+            end
+            return true
+        end
+        e.dodge_tx, e.dodge_tz, e.dodge_until = nil, nil, nil
+        return false
+    end
+    local function guardian_perp_dodge(px, pz, gx, gz, tentacles, pillars, lx, lz, ax, az, step_len, prefer_sign, shadows, diag_away, lock_side)
+        local dx, dz = px - gx, pz - gz
+        local len = math.max(0.1, math.sqrt(dx * dx + dz * dz))
+        local ux, uz = dx / len, dz / len
+        local rad = step_len or 12.0
+        -- Analytical optimum against 17 u/s charge at 6 u/s walk speed: cos(theta*) = 6/17 = 0.353, sin(theta*) = 0.936!
+        -- Pick the perpendicular side (s = +1 or -1) with the longest safe runway inside the arena box (never reversing mid-charge).
+        local s = prefer_sign or 1
+        local dirs
+        if diag_away then
+            -- Stage 1 of open-ground paw_loop: run STRAIGHT AWAY to maximize D_launch without telegraphing our sideways escape to AG's rotation;
+            -- include pure perpendicular 90 deg fallbacks so Wilson curves cleanly inside the arena instead of backing nose-first into a cliff wall!
+            dirs = {
+                {ux, uz, s},
+                {-uz * s * 0.35 + ux * 0.94, ux * s * 0.35 + uz * 0.94, s},
+                {uz * s * 0.35 + ux * 0.94, -ux * s * 0.35 + uz * 0.94, -s},
+                {-uz * s * 0.70 + ux * 0.71, ux * s * 0.70 + uz * 0.71, s},
+                {uz * s * 0.70 + ux * 0.71, -ux * s * 0.70 + uz * 0.71, -s},
+                {-uz * s * 0.936 + ux * 0.353, ux * s * 0.936 + uz * 0.353, s},
+                {uz * s * 0.936 + ux * 0.353, -ux * s * 0.936 + uz * 0.353, -s},
+                {-uz * s, ux * s, s},
+                {uz * s, -ux * s, -s},
+            }
+            if len >= 13.0 then
+                -- When pinned in a corner at dist>=13u by cliff + pillar + tentacles (Attempt 197 368s NW corner!), allow 105 deg inward escape into tentacle-free center!
+                dirs[#dirs + 1] = {-uz * s * 0.966 - ux * 0.259, ux * s * 0.966 - uz * 0.259, s}
+                dirs[#dirs + 1] = {uz * s * 0.966 - ux * 0.259, -ux * s * 0.966 - uz * 0.259, -s}
+            end
+        else
+            -- NEVER include straight-away {ux, uz} in charge_perp/sidestep_charge! You CANNOT outrun a 17 u/s bull at 6 u/s in a straight line!
+            -- Analytical optimum against 17 u/s charge at 6 u/s: d_min/D = 6*sin(th)/sqrt(325 - 204*cos(th)):
+            -- 69.3 deg = 0.3529 (global max), 53.1 deg = 0.3401, 90 deg = 0.3328, 105 deg = 0.2981 (edge-escape fallback only).
+            dirs = {
+                {-uz * s * 0.936 + ux * 0.353, ux * s * 0.936 + uz * 0.353, s},
+                {uz * s * 0.936 + ux * 0.353, -ux * s * 0.936 + uz * 0.353, -s},
+                {-uz * s, ux * s, s},
+                {uz * s, -ux * s, -s},
+                {-uz * s * 0.80 + ux * 0.60, ux * s * 0.80 + uz * 0.60, s},
+                {uz * s * 0.80 + ux * 0.60, -ux * s * 0.80 + uz * 0.60, -s},
+                {-uz * s * 0.966 - ux * 0.259, ux * s * 0.966 - uz * 0.259, s},
+                {uz * s * 0.966 - ux * 0.259, -ux * s * 0.966 - uz * 0.259, -s},
+            }
+        end
+        local function clears_shadows(sx, sz, d_vec, r)
+            if not shadows then return true end
+            local step_f = math.min(3.2, r)
+            local fx, fz = px + d_vec[1] * step_f, pz + d_vec[2] * step_f
+            for _, sh in ipairs(shadows) do
+                local sh_d0 = distance(px, pz, sh.x, sh.z)
+                local cr = sh.attacking and (sh.is_ruins and 4.35 or 3.75) or ((sh.is_beak or sh.is_ruins) and 3.2 or 2.4)
+                local seg_r = math.min(cr, math.max(0.5, sh_d0 - 0.10))
+                if not guardian_segment_clears(px, pz, sx, sz, sh.x, sh.z, seg_r) then return false end
+                if diag_away and sh.attacking and distance(fx, fz, sh.x, sh.z) < math.min(cr, sh_d0 + math.min(2.4, r * 0.7)) then return false end
+                if distance(sx, sz, sh.x, sh.z) < cr then return false end
+            end
+            return true
+        end
+        local function shadow_dodge_pen(sx, sz, d_vec, r)
+            if not shadows then return 0 end
+            local step_f = math.min(3.2, r)
+            local fx, fz = px + d_vec[1] * step_f, pz + d_vec[2] * step_f
+            local pen = 0
+            for _, sh in ipairs(shadows) do
+                local sh_d0 = distance(px, pz, sh.x, sh.z)
+                local atk_r = sh.is_ruins and 4.4 or 3.9
+                local seg_r = math.min(sh.attacking and atk_r or 2.6, math.max(0.5, sh_d0 - 0.10))
+                if sh.attacking then
+                    local mid_d = distance(fx, fz, sh.x, sh.z)
+                    if not guardian_segment_clears(px, pz, sx, sz, sh.x, sh.z, seg_r) then pen = pen - (diag_away and 100 or 45) end
+                    if mid_d < atk_r then pen = pen - (atk_r - mid_d) * (diag_away and 35 or 28) end
+                    if distance(sx, sz, sh.x, sh.z) < atk_r then pen = pen - (diag_away and 35 or 20) end
+                elseif not guardian_segment_clears(px, pz, sx, sz, sh.x, sh.z, math.min(2.6, math.max(0.5, sh_d0 - 0.10))) then
+                    pen = pen - (diag_away and 28 or 10)
+                end
+            end
+            return pen
+        end
+        -- Pass 1: clears shadows AND tentacles (>=6.5u, NEVER inward idx 7/8); Pass 2: clears tentacles (>=6.5u);
+        -- Pass 3: short tentacle-free escape (>=4.5u, STILL avoids whipping tentacles! Attempt 197 369s NW corner tentacle-suicide fix!);
+        -- Pass 4: ignoring tentacles (>=6.5u); Pass 5: short cliff-edge perpendicular (>=3.5u); Pass 6: absolute last-resort inward idx 7/8!
+        local radii = {rad, 12.5, 10.5, 8.5, 6.5, 5.2, 4.5, 3.5}
+        for _, pass in ipairs({1, 2, 3, 4, 5, 6}) do
+            local bx, bz, bsign, bsc = nil, nil, s, -math.huge
+            local min_r = (pass == 3) and 4.5 or (pass <= 4 and 6.5 or 3.5)
+            local strict_tent = pass <= 3
+            for idx, d in ipairs(dirs) do
+                if (not lock_side or d[3] == lock_side) and (diag_away or idx <= 6 or pass == 6) then
+                    for _, r in ipairs(radii) do
+                        if r >= min_r then
+                            local sx, sz = px + d[1] * r, pz + d[2] * r
+                            local pt_ok = (strict_tent and guardian_safe_pt(sx, sz, tentacles, pillars, lx, lz, nil, ax, az, ax and 19.5 or nil))
+                                or ((not strict_tent) and guardian_passable(sx, sz, true) and guardian_pillar_clear(sx, sz, pillars, 2.95, 1.65)
+                                    and (not ax or (math.abs(sx - ax) <= 15.0 and math.abs(sz - az) <= 15.0)))
+                            if pt_ok
+                                and (pass == 6 or guardian_passable((px + sx) * 0.5, (pz + sz) * 0.5, true))
+                                and (pass == 6 or not guardian_pillar_blocks(px, pz, sx, sz, pillars, 1.75))
+                                and ((not strict_tent) or not guardian_tentacle_blocks(px, pz, sx, sz, tentacles))
+                                and (pass >= 2 or clears_shadows(sx, sz, d, r)) then
+                                local center_bonus = ax and (-distance(sx, sz, ax, az) * 0.25) or 0
+                                local pref_bonus = (d[3] == s) and 1.2 or 0
+                                local sh_pen = (pass >= 2) and shadow_dodge_pen(sx, sz, d, r) or 0
+                                local tent_pen = ((not strict_tent) and (guardian_tentacle_blocks(px, pz, sx, sz, tentacles) or guardian_tentacle_danger(sx, sz, tentacles))) and -140 or 0
+                                local sc
+                                if diag_away then
+                                    -- Stage 1 (charge_open): MAXIMIZE distance from AG at launch while curving smoothly inside the arena (never backing nose-first into a cliff wall or corner pillar!).
+                                    local step8 = math.min(r, 8.0)
+                                    local d8 = distance(px + d[1] * step8, pz + d[2] * step8, gx, gz)
+                                    local ex = ax and math.abs(sx - ax) > 12.2
+                                    local ez = ax and math.abs(sz - az) > 12.2
+                                    local close_open = len < 10.5
+                                    local edge_pen = (ex and ez) and (close_open and -36 or -76) or ((ex or ez) and (close_open and -14 or -38) or 0)
+                                    -- If already near a cliff edge (>10.5u), penalize backing FURTHER outward into a corner trap (Attempt 189 325s SE corner gore!)
+                                    if not close_open and ax and ((math.abs(px - ax) > 10.5 and math.abs(sx - ax) > math.abs(px - ax) + 0.5)
+                                        or (math.abs(pz - az) > 10.5 and math.abs(sz - az) > math.abs(pz - az) + 0.5)) then
+                                        edge_pen = edge_pen - 32
+                                    end
+                                    -- Bonus if our getaway run naturally pulls a ready fallen column between AG and Wilson (ONLY when d8 >= 12.5 so we never sacrifice launch distance!)
+                                    local blk_col = d8 >= 12.5 and guardian_pillar_blocks(gx, gz, sx, sz, pillars) or nil
+                                    local col_bait_b = (blk_col and blk_col.barrier and not blk_col.permanent) and 10 or 0
+                                    sc = d8 * 4.5 + math.min(14.0, r) * 1.4 - (idx - 1) * 0.4 + pref_bonus + edge_pen + col_bait_b + sh_pen + tent_pen
+                                else
+                                    local cos_th = d[1] * ux + d[2] * uz
+                                    local sin_th = math.abs(d[1] * (-uz) + d[2] * ux)
+                                    local dmin_ratio = (6.0 * sin_th) / math.sqrt(325.0 - 204.0 * cos_th)
+                                    local inward_pen = (idx >= 7) and -30.0 or 0.0
+                                    local ex = ax and math.abs(sx - ax) > 13.4
+                                    local ez = ax and math.abs(sz - az) > 13.4
+                                    local edge_pen = (ex and ez) and -28.0 or ((ex or ez) and -12.0 or 0.0)
+                                    sc = dmin_ratio * 60.0 + math.min(12.5, r) * 1.6 - (idx - 1) * 0.4 + pref_bonus + center_bonus + inward_pen + edge_pen + sh_pen + tent_pen
+                                end
+                                if sc > bsc then bx, bz, bsign, bsc = sx, sz, d[3], sc end
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+            if bx then return bx, bz, bsign end
+        end
+        return nil, nil, s
+    end
+    local function guardian_retreat(px, pz, gx, gz, tentacles, pillars, want_dist, avoid_pillar_line, lx, lz, ax, az, e, t, shadows)
+        local cur_d = distance(px, pz, gx, gz)
+        local bdx, bdz = nil, nil
+        if e and e.blocked_until and t and t < e.blocked_until then bdx, bdz = e.blocked_dx, e.blocked_dz end
+        local function not_blocked_dir(x, z)
+            if not e or not e.blocked_dirs or not t then return true end
+            local vx, vz = x - px, z - pz
+            local vl = math.max(0.1, math.sqrt(vx * vx + vz * vz))
+            local ux, uz = vx / vl, vz / vl
+            for _, b in ipairs(e.blocked_dirs) do
+                if t < b.until_t and (ux * b.dx + uz * b.dz) >= 0.70 then return false end
+            end
+            return true
+        end
+        local function shadow_bonus(x, z)
+            if not shadows or #shadows == 0 then return 0 end
+            local min_d, path_pen = math.huge, 0
+            for _, sh in ipairs(shadows) do
+                local d = distance(x, z, sh.x, sh.z)
+                if d < min_d then min_d = d end
+                local cr = sh.attacking and (sh.is_ruins and 4.9 or 4.4) or (sh.is_ruins and 3.4 or 2.8)
+                if not guardian_segment_clears(px, pz, x, z, sh.x, sh.z, cr) then
+                    path_pen = path_pen - (sh.attacking and 60 or 18)
+                end
+            end
+            return math.min(7, min_d) * 2.2 + path_pen
+        end
+        local best_x, best_z, best_score = nil, nil, -math.huge
+        local min_gain = cur_d < 5.5 and 0.45 or 1.0
+        local near_edge = ax ~= nil and (math.abs(px - ax) > 13.8 or math.abs(pz - az) > 13.8)
+        local ag_seg_r = math.min(5.2, math.max(0.5, cur_d - 0.15))
+        for _, max_ld in ipairs({10.5, 14.0, nil}) do
+            for _, rad in ipairs({6.5, 4.5, 8.5}) do
+                for i = 0, 15 do
+                    local ang = i * (math.pi / 8)
+                    local x, z = px + math.cos(ang) * rad, pz + math.sin(ang) * rad
+                    local dg = distance(x, z, gx, gz)
+                    if not_blocked_dir(x, z) and dg > cur_d + min_gain and guardian_safe_pt(x, z, tentacles, pillars, lx, lz, max_ld, ax, az, ax and 19.5 or nil, near_edge)
+                        and not guardian_pillar_blocks(px, pz, x, z, pillars, 1.75)
+                        and guardian_segment_clears(px, pz, x, z, gx, gz, ag_seg_r) then
+                        local tent_pen = guardian_tentacle_blocks(px, pz, x, z, tentacles) and -28 or 0
+                        local boulder_pen = 0
+                        for _, p in ipairs(pillars) do
+                            if not p.permanent and distance(x, z, p.x, p.z) < 2.6 then boulder_pen = boulder_pen - 18 end
+                        end
+                        local step_x, step_z = px + math.cos(ang) * math.min(2.5, rad), pz + math.sin(ang) * math.min(2.5, rad)
+                        local step_away_pen = distance(step_x, step_z, gx, gz) < cur_d + 0.25 and -40 or 0
+                        local score = -math.abs(dg - want_dist) * 2.5 + math.min(10, guardian_min_dist(x, z, tentacles)) * 1.5 + shadow_bonus(x, z) + tent_pen + boulder_pen + step_away_pen
+                        if lx then score = score - distance(x, z, lx, lz) * 0.6 end
+                        if ax then
+                            -- Escape toward the wide-open arena interior instead of backing deeper into a dead-end corner cliff behind a pillar!
+                            score = score - distance(x, z, ax, az) * 1.15
+                            local wx = math.abs(x - ax) > 12.2
+                            local wz = math.abs(z - az) > 12.2
+                            if wx and wz then score = score - 44 elseif wx or wz then score = score - 22 end
+                        end
+                        if avoid_pillar_line and guardian_pillar_blocks(gx, gz, x, z, pillars) then score = score - 10 end
+                        if score > best_score then best_x, best_z, best_score = x, z, score end
+                    end
+                end
+                if best_x then return best_x, best_z end
+            end
+        end
+        -- Emergency fallback 1: any tight-passable point inside the arena box (allow inward/parallel moves if already on the >16u outer rim!)
+        local box_x = ax and math.max(16.0, math.abs(px - ax)) or 16.0
+        local box_z = ax and math.max(16.0, math.abs(pz - az)) or 16.0
+        for _, rad in ipairs({5.5, 4.0, 2.8}) do
+            for i = 0, 15 do
+                local ang = i * (math.pi / 8)
+                local x, z = px + math.cos(ang) * rad, pz + math.sin(ang) * rad
+                local dg = distance(x, z, gx, gz)
+                local in_box = not ax or (math.abs(x - ax) <= box_x and math.abs(z - az) <= box_z)
+                if not_blocked_dir(x, z) and in_box and dg > (cur_d < 4.5 and (cur_d - 0.1) or (cur_d + 0.4)) and guardian_passable(x, z, true)
+                    and guardian_pillar_clear(x, z, pillars, 2.95, 1.55)
+                    and not guardian_pillar_blocks(px, pz, x, z, pillars, 1.55)
+                    and guardian_segment_clears(px, pz, x, z, gx, gz, math.min(2.3, math.max(1.3, cur_d - 0.05))) then
+                    local c_pen = 0
+                    if ax then
+                        local wx, wz = math.abs(x - ax) > 13.2, math.abs(z - az) > 13.2
+                        c_pen = (wx and wz) and -28 or ((math.abs(x - ax) > 13.8 or math.abs(z - az) > 13.8) and -14 or 0)
+                    end
+                    local ag_clr_b = guardian_segment_clears(px, pz, x, z, gx, gz, ag_seg_r) and 35 or 0
+                    local step_x, step_z = px + math.cos(ang) * math.min(2.5, rad), pz + math.sin(ang) * math.min(2.5, rad)
+                    local step_away_b = distance(step_x, step_z, gx, gz) >= cur_d + 0.2 and 20 or 0
+                    local sc = dg * 2.0 - (ax and distance(x, z, ax, az) * 0.8 or 0) + c_pen + ag_clr_b + step_away_b
+                    if sc > best_score then best_x, best_z, best_score = x, z, sc end
+                end
+            end
+            if best_x then return best_x, best_z end
+        end
+        -- Emergency fallback 2 (corner-pin escape): use tight 0.5u cliff margin (the 14.9..16.0u rim behind a corner pillar!)
+        -- so Wilson ALWAYS escapes around AG's shoulder instead of falling through to (ax, az) straight into AG's chest!
+        local map = G.TheWorld and G.TheWorld.Map
+        local function rim_passable(x, z)
+            if not map or not map:IsPassableAtPoint(x, 0, z) then return false end
+            for _, off in ipairs({{0.5, 0}, {-0.5, 0}, {0, 0.5}, {0, -0.5}}) do
+                if not map:IsPassableAtPoint(x + off[1], 0, z + off[2]) then return false end
+            end
+            return true
+        end
+        local ax_g, az_g = px - gx, pz - gz
+        local d_g = math.max(0.1, cur_d)
+        for _, dot_floor in ipairs({-0.55, -1.01}) do
+            for _, rad in ipairs({4.5, 3.0, 2.0}) do
+                for i = 0, 15 do
+                    local ang = i * (math.pi / 8)
+                    local x, z = px + math.cos(ang) * rad, pz + math.sin(ang) * rad
+                    local in_box = not ax or (math.abs(x - ax) <= math.max(16.1, box_x) and math.abs(z - az) <= math.max(16.1, box_z))
+                    local away_dot = (x - px) * ax_g + (z - pz) * az_g
+                    if not_blocked_dir(x, z) and in_box and away_dot >= dot_floor * rad * d_g
+                        and distance(x, z, gx, gz) >= 2.2
+                        and (dot_floor < -0.9 or guardian_segment_clears(px, pz, x, z, gx, gz, math.min(2.1, math.max(1.2, cur_d - 0.1))))
+                        and rim_passable(x, z) and guardian_pillar_clear(x, z, pillars, 2.88, 1.55) then
+                        local sc = distance(x, z, gx, gz) * 2.5 - (ax and distance(x, z, ax, az) * 0.6 or 0)
+                        if sc > best_score then best_x, best_z, best_score = x, z, sc end
+                    end
+                end
+                if best_x then return best_x, best_z end
+            end
+        end
+        -- Final tangent fallback: step perpendicular to AG instead of walking straight into AG toward (ax, az)!
+        local ux, uz = ax_g / d_g, az_g / d_g
+        for _, step in ipairs({3.5, 2.2}) do
+            for _, sign in ipairs({1, -1}) do
+                local tx, tz = px + (-uz) * sign * step + ux * 0.8, pz + ux * sign * step + uz * 0.8
+                if rim_passable(tx, tz) then return tx, tz end
+            end
+        end
+        if ax and distance(ax, az, gx, gz) >= cur_d - 0.5 and guardian_segment_clears(px, pz, ax, az, gx, gz, math.min(5.0, math.max(1.5, cur_d - 0.2))) then return ax, az end
+        return px + ux * 2.5, pz + uz * 2.5
+    end
+    local function guardian_radial(cx, cz, radius, gx, gz, tentacles, pillars, prefer_dist, avoid_pillar_line, lx, lz, ax, az)
+        local best_x, best_z, best_score = nil, nil, -math.huge
+        for _, max_ld in ipairs({9.0, 12.5, nil}) do
+            for i = 0, 15 do
+                local ang = i * (math.pi / 8)
+                local x, z = cx + math.cos(ang) * radius, cz + math.sin(ang) * radius
+                if guardian_safe_pt(x, z, tentacles, pillars, lx, lz, max_ld, ax, az, ax and 19.5 or nil) then
+                    local dg = distance(x, z, gx, gz)
+                    local score = -math.abs(dg - prefer_dist) * 2.5
+                    local td = math.min(10, guardian_min_dist(x, z, tentacles))
+                    score = score + td * 1.5
+                    if lx then score = score - distance(x, z, lx, lz) * 0.8 end
+                    if ax then score = score - distance(x, z, ax, az) * 0.5 end
+                    if avoid_pillar_line and guardian_pillar_blocks(gx, gz, x, z, pillars) then score = score - 12 end
+                    if score > best_score then best_x, best_z, best_score = x, z, score end
+                end
+            end
+            if best_x then return best_x, best_z end
+        end
+        return best_x, best_z
+    end
+    local function guardian_step(e, mob, player, px, pz, t)
+        if not mob or not mob:IsValid() or mob:HasTag("isdead") then
+            local rec = e.opponents[e.target_id]
+            if rec then rec.dead = true end
+            event("death_observed", {target_id = tostring(e.target_id), prefab = "minotaur"})
+            complete(e)
+            return
+        end
+        if t >= e.deadline then
+            e.last_error = "Ancient Guardian encounter timed out"
+            complete(e)
+            return
+        end
+        e.health = player.replica.health and player.replica.health:GetCurrent() or e.health
+        local gx, _, gz = mob.Transform:GetWorldPosition()
+        local dist = distance(px, pz, gx, gz)
+        e.distance = dist
+        local rec = remember(e, mob)
+        local anim_name, anim_frame = guardian_anim(mob)
+        local phase2 = e.phase2_seen or mob:HasTag("shadow_aligned") or anim_name == "jump_atk_pre"
+            or anim_name == "jump_atk_loop" or anim_name == "jump_atk_pst" or anim_name == "stun_jump_pre"
+        if phase2 then e.phase2_seen = true end
+        local base_stunned = anim_name == "stun_pre" or anim_name == "stun_jump_pre"
+            or anim_name == "stun_loop" or anim_name == "stun_hit"
+        if anim_name ~= e.guardian_last_anim then
+            local prev_anim = e.guardian_last_anim
+            e.guardian_last_anim = anim_name
+            event("guardian_anim", {anim = anim_name or "unknown", frame = anim_frame, dist = dist, phase2 = phase2, hp = e.health})
+            if anim_name == "atk" then
+                -- Guardian's charge direction just LOCKED! Record charge start time & position for exact stun prediction and charge-ray tracking.
+                -- Keep a freshly-snapped pre-launch charge_perp (<=0.30s old, aligned with launch vector); refresh any stale dodge!
+                e.atk_started_at = t
+                e.atk_start_gx, e.atk_start_gz = gx, gz
+                e.atk_sidestepping = false
+                if e.dodge_kind ~= "charge_perp" or not e.dodge_set_at or (t - e.dodge_set_at) > 0.30 then
+                    e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+                end
+            elseif anim_name == "atk_pre" or (anim_name == "paw_loop" and prev_anim ~= "atk_pre") then
+                e.paw_at = t
+            elseif anim_name == "jump_atk_pre" then
+                -- Always track jump_atk_pre start BEFORE evade_tentacle/evade_shadow can return early, so ag_urgent ALWAYS fires at 0.95s!
+                -- When prev_anim ~= nil, we observed the exact transition tick (ignore stale AnimState frame from the previous animation!).
+                e.leap_pre_at = t
+                e.leap_pre_fresh = (prev_anim ~= nil)
+                e.leap_dodge_x, e.leap_dodge_z, e.leap_dodge_sent_at = nil, nil, nil
+            elseif anim_name == "stun_pre" then
+                local charge_sec = e.atk_started_at and math.max(0.3, t - e.atk_started_at) or 0.5
+                local stun_dur = math.max(1.5, math.min(6.0, charge_sec * 6.0))
+                e.stun_end_at = t + stun_dur
+                -- minotaur.lua: quake_on_charge (pillar_ruins) gets 20s recentlycharged; fallen columns get 3s (and shatter on collision!).
+                e.pillar_cd = e.pillar_cd or {}
+                for _, p in ipairs(G.TheSim:FindEntities(gx, 0, gz, 5.8, {"charge_barrier"})) do
+                    if p and p:IsValid() then e.pillar_cd[p.GUID] = t + (p.prefab == "pillar_ruins" and 20.5 or 3.5) end
+                end
+            elseif anim_name == "stun_jump_pre" then
+                e.stun_end_at = t + 3.6
+                -- minotaur.lua + groundpounder.lua: Ring 2 (radius 3.0 + ringWidth 1.65 + player 0.5 = ~5.35u!) fires ~0.20-0.40s after jump_atk_loop lands (often right after stun_jump_pre -> stun_loop!).
+                e.groundpound_ring2_until = t + 0.55
+                e.ring2_escaped_at = nil
+            elseif anim_name == "hit" and prev_anim == "atk" then
+                e.pillar_cd = e.pillar_cd or {}
+                for _, p in ipairs(G.TheSim:FindEntities(gx, 0, gz, 5.8, {"charge_barrier"})) do
+                    if p and p:IsValid() then e.pillar_cd[p.GUID] = t + (p.prefab == "pillar_ruins" and 20.5 or 3.5) end
+                end
+            elseif not base_stunned and anim_name ~= "stun_pst" then
+                e.stun_end_at = nil
+                e.stun_no_redrop = nil
+            end
+        end
+        -- Stay on punish_stun for the FULL stun_loop until stun_pst starts (don't peel off 1-1.5s early!)
+        -- Track post-bite 2.0s attack cooldown window for free melee counter-hits (kite-and-punish!)
+        if anim_name == "bite" and (anim_frame or 0) >= 16 then
+            if not e.bite_done_at or t - e.bite_done_at > 1.2 then
+                e.bite_done_at = t
+                e.bite_punish_until = t + 0.95
+            end
+        end
+        if anim_name == "atk_pre" or anim_name == "paw_loop" or anim_name == "atk"
+            or anim_name == "jump_atk_pre" or anim_name == "jump_atk_loop" or anim_name == "gore" then
+            e.bite_punish_until = nil
+        end
+        -- Scan arena pillars & landed fallen columns (ruins_cavein_obstacle), tentacles, horn projectiles, and secondary threats FIRST!
+        -- minotaur.lua + ruins_cavein_obstacle.lua: landed fallen columns have tag "charge_barrier" (full 6-8s collision_stun!)
+        -- and NO "quake_on_charge" (ZERO falling ceiling rocks!) and shatter cleanly on impact!
+        local pillars, tentacles, other_threats, horns, falling_pillars = {}, {}, {}, {}, {}
+        local arena_x, arena_z, perm_count = 0, 0, 0
+        e.obstacle_seen_at = e.obstacle_seen_at or {}
+        for _, p in ipairs(G.TheSim:FindEntities(px, 0, pz, 46, {"charge_barrier"})) do
+            if p and p:IsValid() then
+                local p_anim = p.AnimState
+                local x, py_obs, z = p.Transform:GetWorldPosition()
+                local is_fallen = p.prefab == "ruins_cavein_obstacle"
+                local breaking = is_fallen and p_anim
+                    and (p_anim:IsCurrentAnimation("break_big") or p_anim:IsCurrentAnimation("break_small"))
+                local falling = is_fallen and ((py_obs or 0) > 0.3
+                    or (p_anim and (p_anim:IsCurrentAnimation("fall1") or p_anim:IsCurrentAnimation("fall2")
+                        or p_anim:IsCurrentAnimation("fall3") or p_anim:IsCurrentAnimation("fall4"))))
+                if falling and not breaking then
+                    -- ruins_cavein_obstacle.lua: lands with 3.0u hit radius for 200 base (40 HP through helmet!) damage!
+                    -- Track falling columns ONLY (still ignoring minor pebble cave-ins!) so Wilson steps 3.85u clear before impact.
+                    falling_pillars[#falling_pillars + 1] = {entity = p, x = x, z = z, y = py_obs or 35, danger_r = 3.85}
+                elseif not breaking and not falling then
+                    local permanent = p.prefab == "pillar_ruins"
+                    local barrier = permanent
+                    if is_fallen then
+                        if not e.obstacle_seen_at[p.GUID] then e.obstacle_seen_at[p.GUID] = t end
+                        -- OnChangeToObstacle fires 0.5s after _endfall; require 0.65s settled on ground before baiting AG into it!
+                        barrier = (t - e.obstacle_seen_at[p.GUID]) >= 0.65
+                    end
+                    pillars[#pillars + 1] = {entity = p, x = x, z = z, permanent = permanent, barrier = barrier, d_player = distance(px, pz, x, z), d_guardian = distance(gx, gz, x, z)}
+                    if permanent then
+                        arena_x, arena_z, perm_count = arena_x + x, arena_z + z, perm_count + 1
+                    end
+                end
+            end
+        end
+        if perm_count > 0 then arena_x, arena_z = arena_x / perm_count, arena_z / perm_count else arena_x, arena_z = gx, gz end
+        -- Lock true arena center ONLY once all 4 permanent pillar_ruins are seen (3-pillar average shifts 4u off-center onto the West bridge!);
+        -- keep upgrading e.arena_x/z whenever more permanent pillars become visible (3 -> 4)!
+        if perm_count >= 3 and perm_count > (e.arena_perm_count or 0) then
+            e.arena_x, e.arena_z, e.arena_perm_count = arena_x, arena_z, perm_count
+        end
+        local ax, az = e.arena_x or (perm_count >= 2 and arena_x or nil), e.arena_z or (perm_count >= 2 and arena_z or nil)
+        local any_close_shadow, any_attacking_shadow, any_heal_blocking_shadow, any_urgent_heal_block = false, false, false, false
+        local ground_lantern_x, ground_lantern_z = nil, nil
+        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 22)) do
+            if ent and ent:IsValid() and ent ~= player and ent ~= mob then
+                if ent.prefab == "lantern" and not ent:HasTag("INLIMBO") then
+                    local lx, _, lz = ent.Transform:GetWorldPosition()
+                    ground_lantern_x, ground_lantern_z = lx, lz
+                elseif ent.prefab == "ruinsnightmare_horn_attack" and not ent:HasTag("FX") then
+                    local x, _, z = ent.Transform:GetWorldPosition()
+                    horns[#horns + 1] = {entity = ent, x = x, z = z, rot = ent.Transform:GetRotation() or 0}
+                elseif ent.prefab == "bigshadowtentacle" or ent.prefab == "shadowtentacle" or ent.prefab == "minotaur_blood_big" then
+                    local t_anim = ent.AnimState
+                    -- SGbigshadowtentacle.lua: atk_pst and breach_pst are despawning (0 damage, immediately removed on animover)!
+                    local leaving = ent.prefab ~= "minotaur_blood_big" and t_anim
+                        and (t_anim:IsCurrentAnimation("atk_pst") or t_anim:IsCurrentAnimation("breach_pst"))
+                    if not leaving then
+                        local x, _, z = ent.Transform:GetWorldPosition()
+                        local is_emerging = ent.prefab == "minotaur_blood_big"
+                            or (t_anim and t_anim:IsCurrentAnimation("breach_pre"))
+                        local t_atk = (not is_emerging) and (ent:HasTag("attack")
+                            or (t_anim and (t_anim:IsCurrentAnimation("atk_pre") or t_anim:IsCurrentAnimation("atk_loop"))))
+                        -- Exact engine reach (bigshadowtentacle.lua): CalcHitRangeSq(wilson) = 4.50u; idle retarget = 4.00u; blood_drop takes ~2.25s before whipping!
+                        -- During AG stuns: only ignore early minotaur_blood_big puddles (NOT breach_pre, which whips within ~0.7s!) and keep 4.85/5.45u margins!
+                        if not (base_stunned and ent.prefab == "minotaur_blood_big") then
+                            local danger_r
+                            if base_stunned then
+                                danger_r = t_atk and 5.45 or 4.85
+                            else
+                                danger_r = t_atk and 6.2 or (ent.prefab == "minotaur_blood_big" and 4.4 or 5.2)
+                            end
+                            tentacles[#tentacles + 1] = {entity = ent, x = x, z = z, attacking = t_atk, danger_r = danger_r, is_blood = ent.prefab == "minotaur_blood_big"}
+                        end
+                    end
+                    e.phase2_seen = true
+                    phase2 = true
+                elseif not ent:HasTag("isdead") and not ent:HasTag("noattack") and player:GetDistanceSqToInst(ent) <= 14^2 then
+                    local is_ruins = ent.prefab == "ruinsnightmare"
+                    local is_beak = ent.prefab == "terrorbeak" or ent.prefab == "nightmarebeak" or is_ruins
+                    local is_crawl = ent.prefab == "crawlinghorror" or ent.prefab == "crawlingnightmare"
+                    local is_spider = ent.prefab == "spider_dropper" or ent.prefab == "spider_warrior"
+                        or ent.prefab == "spider" or ent.prefab == "spider_hider" or ent.prefab == "spider_spitter"
+                    local sh_anim = ent.AnimState
+                    local disappearing = sh_anim and (sh_anim:IsCurrentAnimation("disappear") or sh_anim:IsCurrentAnimation("appear"))
+                    local is_walk_atk = sh_anim and sh_anim:IsCurrentAnimation("atk_walk_pre")
+                    local is_spider_leap = is_spider and sh_anim and sh_anim:IsCurrentAnimation("warrior_atk")
+                    local sh_atk = ent:HasTag("attack") or is_walk_atk or is_spider_leap
+                        or (sh_anim and (sh_anim:IsCurrentAnimation("atk_pre") or sh_anim:IsCurrentAnimation("atk")))
+                    local hostile_shadow = (is_beak or is_crawl or is_spider) and not disappearing
+                        and not ent:HasTag("INLIMBO") and not ent:HasTag("invisible") and not ent:HasTag("notarget")
+                        and (targeting(ent, player)
+                            or (not is_spider and ent.HostileToPlayerTest and ent:HostileToPlayerTest(player))
+                            or (is_spider and ent:HasTag("hostile") and player:GetDistanceSqToInst(ent) <= 8.5^2))
+                    if hostile_shadow or (targeting(ent, player) and sh_atk) then
+                        local x, _, z = ent.Transform:GetWorldPosition()
+                        local sd = distance(px, pz, x, z)
+                        local can_hit = player.replica.combat and player.replica.combat:CanTarget(ent) or false
+                        if sd <= 3.8 then any_close_shadow = true end
+                        if sh_atk and sd <= (is_ruins and 6.5 or 5.0) then any_attacking_shadow = true end
+                        -- Eating takes ~0.85s (Wilson is busy/frozen): NEVER eat when a Terrorbeak/Ruinsnightmare is within 9.5u or Crawler/Spider within 6.5u!
+                        if (is_beak and sd <= 9.5) or ((is_crawl or is_spider) and sd <= 6.5) or (sh_atk and sd <= 6.5) then
+                            any_heal_blocking_shadow = true
+                        end
+                        if (is_beak and sd <= 7.2) or sd <= 5.2 or (sh_atk and sd <= 6.5) then
+                            any_urgent_heal_block = true
+                        end
+                        other_threats[#other_threats + 1] = {entity = ent, x = x, z = z, rot = ent.Transform:GetRotation() or 0, prefab = ent.prefab, attacking = sh_atk, can_hit = can_hit, is_crawl = is_crawl, is_beak = is_beak, is_ruins = is_ruins, is_spider = is_spider, is_spider_leap = is_spider_leap, is_walk_atk = is_walk_atk}
+                    end
+                end
+            end
+        end
+        -- Include falling ruins_cavein_obstacle columns (dist < 3.0u -> 40 HP!) as temporary spatial hazards right alongside tentacles!
+        for _, fp in ipairs(falling_pillars) do
+            tentacles[#tentacles + 1] = {entity = fp.entity, x = fp.x, z = fp.z, attacking = true, danger_r = fp.danger_r, is_falling_pillar = true}
+        end
+        local charging = anim_name == "atk" or anim_name == "atk_pre" or anim_name == "paw_loop" or anim_name == "jump_atk_loop"
+        -- SGminotaur.lua: stun_pst is tags={"busy"} through Frame 38 (~1.35s completely immobile!).
+        -- When safe (no close/attacking shadow or tentacle), keep swinging through Frame 24 (0.80s, +2 extra hits!) when lit,
+        -- or Frame 14 (0.47s, +1 extra hit!) when our dropped lantern sits right at Wilson's feet (<=3.5u), then scoop & peel cleanly!
+        local lx_chk = ground_lantern_x or e.lantern_x
+        local lz_chk = ground_lantern_z or e.lantern_z
+        local lantern_near_feet = lx_chk and distance(px, pz, lx_chk, lz_chk) <= 3.5
+        local stun_pst_safe = (not any_close_shadow) and (not any_attacking_shadow)
+            and not guardian_tentacle_danger(px, pz, tentacles)
+            and not (e.stun_picked_lantern_at and t - e.stun_picked_lantern_at < 2.0)
+        local stun_pst_max_f = (not lx_chk) and 22 or -1
+        local stunned = base_stunned or (anim_name == "stun_pst" and stun_pst_safe and (anim_frame or 0) <= stun_pst_max_f)
+        local blocker_now = guardian_pillar_blocks(gx, gz, px, pz, pillars)
+        local behind_pillar = blocker_now ~= nil and blocker_now.barrier
+        local behind_ready_pillar = behind_pillar
+            and ((t + (blocker_now.d_guardian / 17.0)) >= (e.pillar_cd and e.pillar_cd[blocker_now.entity.GUID] or 0))
+        local safe_window = (stunned and not any_close_shadow)
+            or (behind_pillar and dist >= 6.5 and not charging and not any_close_shadow)
+            or (dist >= 13.0 and not charging and anim_name ~= "jump_atk_pre" and not any_close_shadow)
+        -- Compute shadow clearance for safe crafting (reused by both helmet crafting and backup torch crafting!)
+        local craft_shadow_clear = (not any_attacking_shadow) and (not any_close_shadow)
+        if craft_shadow_clear then
+            for _, sh in ipairs(other_threats) do
+                local sd = distance(px, pz, sh.x, sh.z)
+                local guid = sh.entity.GUID
+                local on_cd = e.beak_punish_until and (e.beak_punish_until[guid] or 0) > (t + 0.40)
+                if (sh.is_beak or sh.is_ruins) and sd <= (on_cd and 5.5 or 9.2) then
+                    craft_shadow_clear = false; break
+                elseif (sh.is_crawl or sh.is_spider) and sd <= 6.0 then
+                    craft_shadow_clear = false; break
+                end
+            end
+        end
+        -- Auto-armor maintenance: ZERO-DELAY helmet swap every tick if missing/<=22%.
+        -- "Do or do not" crafting: only START crafting when genuinely safe (no shadows close enough to interrupt the ~0.9s craft, behind pillar >=8u or far >=12u, not low HP),
+        -- and once started, COMMIT until finished unless real immediate danger fires!
+        if api.guardian_armor then
+            local no_craft_threats = #other_threats == 0
+            local need_emerg = api.guardian_armor("need_emergency") == true
+            local emerg_craft_ok = need_emerg and craft_shadow_clear
+            local hp_worth_craft = (e.health or 150) > 55 or need_emerg
+            local safe_craft = (no_craft_threats or emerg_craft_ok) and hp_worth_craft
+                and not guardian_tentacle_danger(px, pz, tentacles) and (
+                (behind_pillar and dist >= 8.0 and not charging and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop")
+                or ((phase2 or need_emerg) and dist >= (need_emerg and 11.5 or 12.0) and not charging and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop")
+                or (base_stunned and need_emerg))
+            if e.armor_crafting_until and t < e.armor_crafting_until then
+                local craft_abort = anim_name == "atk" or anim_name == "jump_atk_loop" or anim_name == "gore"
+                    or (anim_name == "bite" and (anim_frame or 0) < 16 and dist < 6.5)
+                    or ((anim_name == "atk_pre" or anim_name == "paw_loop") and not behind_ready_pillar and dist < 12.0)
+                    or (anim_name == "jump_atk_pre" and e.leap_pre_at and (t - e.leap_pre_at) >= 0.85)
+                    or any_attacking_shadow or any_close_shadow or guardian_tentacle_danger(px, pz, tentacles)
+                if not craft_abort and api.guardian_armor(true) == "crafting" then return end
+                e.armor_crafting_until = nil
+            end
+            if t >= (e.armor_check_at or 0) then
+                e.armor_check_at = t + 0.35
+                local res = api.guardian_armor(safe_craft)
+                if res == "crafting" then
+                    e.armor_crafting_until = t + 1.1
+                    return
+                end
+            else
+                -- Instant swap check (no crafting) so Wilson is NEVER bare-headed for even 1 tick!
+                api.guardian_armor(false)
+            end
+        end
+        local hands = player.replica.inventory and player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        local in_light = not player.IsInLight or player:IsInLight()
+        -- As soon as a tossed torch leaves Wilson's hand (even if interrupted out of punish_stun!), immediately register the 65s lit ground torch!
+        if e.toss_pending_until and (not hands or hands.prefab ~= "torch") then
+            e.tossed_lights = e.tossed_lights or {}
+            e.tossed_lights[#e.tossed_lights + 1] = {x = e.toss_x or px, z = e.toss_z or pz, expires = t + 65}
+            event("guardian_torch_tossed", {x = e.toss_x or px, z = e.toss_z or pz})
+            e.toss_pending_until = nil
+        end
+        -- Always sync e.lantern_x/z from the REAL ground lantern entity (never fake-set before server replicates!)
+        if ground_lantern_x then
+            e.lantern_x, e.lantern_z = ground_lantern_x, ground_lantern_z
+            e.lantern_drop_wait = nil
+        elseif hands and hands.prefab == "lantern" then
+            e.lantern_x, e.lantern_z = nil, nil
+        end
+        -- Cache permanent arena light flowers once per tick (the Labyrinth arena has ~10 permanent flower_cave lights!)
+        local arena_lights = api.lights and api.lights() or {}
+        local function pt_ambient_lit(x, z)
+            for _, l in ipairs(arena_lights) do
+                if l and l.x and l.z and l.radius and l.radius >= 2.2 and distance(x, z, l.x, l.z) <= math.max(1.5, l.radius - 1.4) then
+                    return true
+                end
+            end
+            return false
+        end
+        -- Save wormlight_lesser (-10 sanity each!) ONLY for Phase 2 or emergency darkness/San <= 3!
+        -- wormlight.lua: wormlight_lesser lasts 60s and shrinks linearly from 3.0u -> 0.0u!
+        -- During t=34..62s, player:IsInLight() STILL returns true even at 0.5u tunnel vision (blinding CanEntitySeeTarget for shadows/AG!).
+        -- Never trust player:IsInLight() alone as ambient_lit while a glowberry is fading!
+        local ambient_lit = (e.glow_until ~= nil and t < e.glow_until)
+        if not ambient_lit and not (e.force_drop_lantern_until and t < e.force_drop_lantern_until) then
+            if pt_ambient_lit(px, pz) then ambient_lit = true end
+            -- NEVER trust bare player:IsInLight() as ambient_lit on the dim outer rim of a flower_cave (Terrorbeaks 2.5u away go invisible to CanTarget!).
+            -- Require deep pt_ambient_lit (radius - 1.4u), active glowberry (<21s), or lit ground lantern (<=4.2u real 50% fuel radius!) / tossed torch!
+            if not ambient_lit and in_light and e.lantern_x and distance(px, pz, e.lantern_x, e.lantern_z) <= 4.2 then
+                ambient_lit = true
+            end
+            if not ambient_lit and e.tossed_lights then
+                for _, tl in ipairs(e.tossed_lights) do
+                    if t < tl.expires and distance(px, pz, tl.x, tl.z) <= 5.8 then ambient_lit = true; break end
+                end
+            end
+        end
+        -- Verify whether an interrupted/queued glowberry eat actually consumed the wormlight_lesser (prevents double-eating 4s later OR false-glow!)
+        if e.glow_verify_at and t >= e.glow_verify_at then
+            e.glow_verify_at = nil
+            if e.glow_pre_count and api.guardian_item_count and api.guardian_item_count("wormlight_lesser") >= e.glow_pre_count then
+                e.glow_until, e.glow_fading_until = nil, nil
+                e.glow_retry = t + 0.5
+            end
+            e.glow_pre_count = nil
+        end
+        -- If a glowberry eat was just queued, don't let neutral movement cancel it before the ~0.75s eat finishes;
+        -- if an urgent dodge breaks it early, verify actual item consumption 0.55s later instead of blindly wiping glow_until (quickeat often finishes on Frame 12!).
+        if e.glow_eating_until then
+            if t >= e.glow_eating_until then
+                e.glow_eating_until = nil
+                if e.glow_pre_count and api.guardian_item_count and api.guardian_item_count("wormlight_lesser") >= e.glow_pre_count then
+                    e.glow_until, e.glow_fading_until = nil, nil
+                    e.glow_retry = t + 0.5
+                end
+                e.glow_pre_count = nil
+            elseif not (anim_name == "atk" or anim_name == "bite" or anim_name == "gore"
+                or anim_name == "jump_atk_loop" or any_attacking_shadow or guardian_tentacle_danger(px, pz, tentacles)
+                or ((anim_name == "atk_pre" or anim_name == "paw_loop") and not behind_ready_pillar and dist < 13.0)) then
+                return
+            else
+                if e.glow_pre_count and api.guardian_item_count then
+                    e.glow_verify_at = t + 0.55
+                elseif t < e.glow_eating_until - 0.35 then
+                    e.glow_until, e.glow_fading_until = nil, nil
+                    e.glow_retry = t + 0.8
+                end
+                e.glow_eating_until = nil
+            end
+        end
+        -- Save BOTH wormlight_lesser (hands-free Ham Bat light + 40-dmg shadow kills!) strictly for Phase 2!
+        -- Wait until the previous glowberry actually finishes (~52s via glow_fading_until - 10, NOT glow_until at 21s!) before eating the 2nd glowberry!
+        if phase2 and (not e.glow_until or t >= e.glow_until) and (not e.glow_fading_until or t >= e.glow_fading_until - 10) and not any_urgent_heal_block
+            and not stunned
+            and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop" and anim_name ~= "bite" and not charging
+            and (safe_window or dist >= 7.5)
+            and not guardian_tentacle_danger(px, pz, tentacles)
+            and t >= (e.glow_retry or 0) and api.guardian_eat then
+            local pre_glow = api.guardian_item_count and api.guardian_item_count("wormlight_lesser") or nil
+            local ate_glow = api.guardian_eat("wormlight_lesser")
+            if ate_glow == "wait" then return end
+            if ate_glow == true then
+                -- wormlight_lesser shrinks linearly from 3.0u -> 0.0u over 60s; at +21.6s radius drops <1.9u and shadows at 3.5u vanish from CanEntitySeeTarget!
+                -- Treat glow as full combat light ONLY for 20s, then equip lantern (5.0u radius!) while glow_fading_until (62s) prevents IsInLight() from lying!
+                e.glow_until = t + 21
+                e.glow_fading_until = t + 62
+                e.glow_eating_until = t + 0.75
+                e.glow_pre_count = pre_glow
+                e.glow_verify_at = nil
+                e.glow_retry = t + 5.0
+                event("guardian_glowberry_eaten", {x = px, z = pz})
+                return
+            else
+                e.glow_retry = t + 10.0
+            end
+        end
+        -- Auto-refuel lantern with lightbulbs when fuel <= 55% and safe (Wilson carries 18 lightbulbs!)
+        if api.guardian_refuel_lantern and (safe_window or (not stunned and not charging and anim_name ~= "jump_atk_pre" and dist >= 10.5 and not any_attacking_shadow))
+            and t >= (e.refuel_at or 0) then
+            e.refuel_at = t + 2.0
+            if api.guardian_refuel_lantern() then
+                event("guardian_lantern_refueled", {x = px, z = pz})
+                return
+            end
+        end
+        -- Opportunistic & early-stun lantern recovery: NEVER abandon the dropped lantern and run into darkness!
+        -- Account for walk time + time to dismiss shadows around the lantern to pick it up EARLY before stun_pst,
+        -- and when time is up (stun_pst or late stun) or in open ground, PICK UP THE LANTERN even if it means accepting a shadow hit!
+        local tent_blocks_lantern = guardian_tentacle_danger(px, pz, tentacles)
+            or (e.lantern_x and guardian_tentacle_danger(e.lantern_x, e.lantern_z, tentacles))
+        local ring2_blocks_lantern = e.groundpound_ring2_until ~= nil and t < e.groundpound_ring2_until and dist < 5.95
+        local dl_lantern = e.lantern_x and distance(px, pz, e.lantern_x, e.lantern_z) or 99
+        local lantern_walk_t = math.max(0, dl_lantern - 0.8) / 6.0
+        local sh_near_lantern, beak_near_lantern = 0, false
+        local can_quick_dismiss_at_lantern = false
+        if e.lantern_x then
+            for _, sh in ipairs(other_threats) do
+                local sd_l = distance(e.lantern_x, e.lantern_z, sh.x, sh.z)
+                local sd_p = distance(px, pz, sh.x, sh.z)
+                if sd_l <= 7.2 or sd_p <= 6.0 then
+                    sh_near_lantern = sh_near_lantern + 1
+                    if sh.is_beak or sh.is_ruins then beak_near_lantern = true end
+                    if sh.can_hit and not sh.is_ruins and sd_p <= 4.3 then
+                        local guid = sh.entity.GUID
+                        local atk_el = sh.attacking and (t - (e.shadow_atk_start and e.shadow_atk_start[guid] or t)) or 99
+                        local pun_ok = e.beak_punish_until and (e.beak_punish_until[guid] or 0) > (t + 0.35)
+                        if (sh.is_crawl and not sh.attacking)
+                            or (pun_ok and ((not sh.attacking) or atk_el >= 0.80)) then
+                            can_quick_dismiss_at_lantern = true
+                        end
+                    end
+                end
+            end
+        end
+        local stun_left = e.stun_end_at and (e.stun_end_at - t) or 99
+        local lantern_near_ag = e.lantern_x and (distance(e.lantern_x, e.lantern_z, gx, gz) <= 8.0 or not behind_pillar)
+        local early_grab_budget = 0
+        if base_stunned and lantern_near_ag then
+            if sh_near_lantern >= 1 then
+                early_grab_budget = math.min(2.6, 1.35 + lantern_walk_t + (beak_near_lantern and 0.55 or 0.0) + (sh_near_lantern >= 2 and 0.45 or 0.0))
+            elseif dl_lantern > 2.2 then
+                early_grab_budget = 0.55 + lantern_walk_t
+            end
+        end
+        local early_stun_lantern = base_stunned and lantern_near_ag and early_grab_budget > 0 and stun_left <= early_grab_budget
+        local let_dismiss_first = early_stun_lantern and stun_left >= (0.95 + lantern_walk_t)
+            and (can_quick_dismiss_at_lantern or (e.shadow_swing_until and t < e.shadow_swing_until))
+        local fighting_shadows_at_lantern = behind_pillar and (#other_threats > 0)
+            and e.lantern_x and dl_lantern <= 7.5
+            and distance(e.lantern_x, e.lantern_z, gx, gz) >= 8.0
+            and not charging and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop" and anim_name ~= "stun_pst"
+        local leap_el_now = e.leap_pre_at and (e.leap_pre_fresh and (t - e.leap_pre_at) or math.max(t - e.leap_pre_at, (anim_frame or 0) / 30)) or 0
+        local paw_el_now = e.paw_at and (t - e.paw_at) or 99
+        local active_bite_now = (anim_name == "bite" and (anim_frame or 0) < 16) or anim_name == "gore"
+        local grabbing_lantern = e.lantern_x and not tent_blocks_lantern and not ring2_blocks_lantern and dl_lantern <= 7.5
+            and (
+                -- 1) stun_pst: ALWAYS grab the lantern immediately (accept a -4/-10 HP shadow scratch rather than abandoning lantern into darkness!)
+                (anim_name == "stun_pst" and not stunned and (anim_frame or 0) <= 34)
+                -- 2) Early stun-end grab: dismiss quick shadows if >=0.95s+walk left, otherwise scoop the lantern BEFORE stun_pst!
+                or (early_stun_lantern and not let_dismiss_first)
+                -- 3) Early jump_atk_pre (<0.55s before 1.00s lock) or early atk_pre/paw_loop (<0.40s, dist>=10.5): scoop underfoot lantern before dodging away!
+                or (anim_name == "jump_atk_pre" and leap_el_now < 0.55 and dl_lantern <= 4.0)
+                or ((anim_name == "atk_pre" or (anim_name == "paw_loop" and paw_el_now < 0.40)) and dist >= 10.5 and dl_lantern <= 3.2)
+                -- 4) Holding torch near dropped lantern: grab it back cleanly!
+                or (hands and hands.prefab == "torch" and (stunned or (not charging and not active_bite_now and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop" and dist >= 6.0)))
+                -- 5) Neutral / open-ground recovery (when NOT intentionally fighting shadows behind safe pillar cover): ALWAYS grab lantern (accept shadow hit over darkness!)
+                or (not stunned and not fighting_shadows_at_lantern and not charging and not active_bite_now
+                    and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop"
+                    and ((safe_window and distance(e.lantern_x, e.lantern_z, gx, gz) >= 5.8) or dist >= 6.0))
+            )
+        if grabbing_lantern and api.guardian_pickup_lantern then
+            -- If hit-flinched mid-pickup (stopped moving before reaching lantern), re-send PICKUP immediately!
+            if e.lantern_pickup_retry and t < e.lantern_pickup_retry and e.lantern_pickup_sent_at
+                and (t - e.lantern_pickup_sent_at) >= 0.16 and not player:HasTag("moving") then
+                e.lantern_pickup_retry = 0
+            end
+            if t >= (e.lantern_pickup_retry or 0) then
+                local pr = api.guardian_pickup_lantern(not (e.glow_until ~= nil and t < e.glow_until))
+                if pr == "have" then
+                    e.lantern_x, e.lantern_z = nil, nil
+                    if stunned or anim_name == "stun_pst" then
+                        e.stun_picked_lantern_at = t
+                        e.stun_no_redrop = true
+                    end
+                elseif pr == "picking" then
+                    local pick_wait = math.min(1.05, 0.35 + math.max(0, dl_lantern - 0.8) / 6.0)
+                    e.lantern_pickup_retry = t + pick_wait
+                    e.lantern_pickup_sent_at = t
+                    if stunned or anim_name == "stun_pst" then e.stun_picked_lantern_at = t end
+                    return
+                elseif pr == "busy" then
+                    -- Finishing last ~0.15s of a Ham Bat swing: wait 1-2 ticks to scoop the lantern instead of bolting via evade_melee!
+                    return
+                end
+            else
+                -- Wait for the native PICKUP walk/action to complete so evade_melee/evade_shadow doesn't cancel it!
+                return
+            end
+        elseif early_stun_lantern and not let_dismiss_first and not tent_blocks_lantern and not ring2_blocks_lantern and dl_lantern > 7.5 then
+            -- Drifted >7.5u from our dropped lantern late in stun: walk straight back to it so we scoop it before AG wakes!
+            phase(e, "recover_lantern", "return to dropped lantern early before stun ends")
+            local sx, sz = guardian_steer_around_pillar(px, pz, e.lantern_x, e.lantern_z, pillars, tentacles, ax, az)
+            move(e, sx, sz, true, true)
+            return
+        end
+        -- Track continuous darkness duration (Charlie growls at 5-10s and hits at 10-15s):
+        -- NEVER let return_to_light abort a 0.8s sidestep_charge or dodge_leap during the first 4.0s of darkness!
+        if not in_light then
+            e.dark_since = e.dark_since or t
+        else
+            e.dark_since = nil
+        end
+        local dark_dur = e.dark_since and (t - e.dark_since) or 0
+        local leap_el = e.leap_pre_at and (e.leap_pre_fresh and (t - e.leap_pre_at) or math.max(t - e.leap_pre_at, (anim_frame or 0) / 30)) or 0
+        local urgent_ag_avoid = anim_name == "atk" or anim_name == "jump_atk_loop"
+            or ((anim_name == "atk_pre" or anim_name == "paw_loop") and not behind_ready_pillar and dist < 13.0)
+            or (anim_name == "jump_atk_pre" and e.leap_pre_at and leap_el >= 0.90)
+            or (((anim_name == "bite" and (anim_frame or 0) < 16) or anim_name == "gore") and dist < 6.5)
+        -- Hold an in-flight backup torch craft (~0.85s) so return_to_light/move() NEVER cancels it on Frame 0!
+        -- Compare actual torch inventory count against pre-craft count so crafting backup torch #2 while holding torch #1 isn't cancelled on Frame 1!
+        if e.torch_crafting_until then
+            local cur_tc = api.guardian_item_count and api.guardian_item_count("torch") or 0
+            local craft_done = (e.torch_craft_pre_cnt ~= nil and cur_tc > e.torch_craft_pre_cnt)
+                or (e.torch_craft_pre_cnt == nil and hands and (hands.prefab == "torch" or hands.prefab == "lantern"))
+            if t >= e.torch_crafting_until or craft_done then
+                e.torch_crafting_until = nil
+                e.torch_craft_pre_cnt = nil
+            elseif not urgent_ag_avoid and not any_attacking_shadow and not guardian_tentacle_danger(px, pz, tentacles) then
+                return
+            else
+                e.torch_crafting_until = nil
+                e.torch_craft_pre_cnt = nil
+            end
+        end
+        -- Backup torch crafting ONLY when completely safe (lit + lantern dropped across arena + <2 torches left + no closing shadows + dist>=11.5u or behind pillar!)
+        -- "Do or do not": stop moving first, then hold full 1.25s so live RTT never cancels the craft mid-animation!
+        if in_light and e.lantern_x and (not hands or hands.prefab ~= "lantern")
+            and not stunned and not charging and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop"
+            and (behind_pillar or dist >= 11.5)
+            and craft_shadow_clear and not guardian_tentacle_danger(px, pz, tentacles)
+            and api.guardian_craft_torch and t >= (e.torch_craft_at or 0) then
+            local pre_tc = api.guardian_item_count and api.guardian_item_count("torch") or 0
+            local tc_res = api.guardian_craft_torch(2)
+            if tc_res == "stopping" then return end
+            if tc_res then
+                e.torch_craft_at = t + 2.5
+                e.torch_crafting_until = t + 1.25
+                e.torch_craft_pre_cnt = pre_tc
+                return
+            end
+            e.torch_craft_at = t + 2.0
+        end
+        local in_tentacle, closest_tent = guardian_tentacle_danger(px, pz, tentacles)
+        local in_immediate_tentacle = false
+        if in_tentacle then
+            for _, tn in ipairs(tentacles) do
+                if not tn.is_blood and distance(px, pz, tn.x, tn.z) <= (tn.danger_r or 5.5) then
+                    in_immediate_tentacle = true; break
+                end
+            end
+        end
+        if not in_light then
+            e.glow_until = nil
+            if stunned then e.force_drop_lantern_until = t + 3.0 end
+            -- Equipping lantern or torch is a ZERO-STOP inventory RPC: NEVER return early and freeze Wilson motionless during an active charge/dodge!
+            local equipped_now = false
+            if api.guardian_equip_lantern and t >= (e.weapon_retry or 0) and api.guardian_equip_lantern() then
+                e.weapon_retry = t + 0.35
+                equipped_now = true
+            elseif (not hands or (hands.prefab ~= "lantern" and hands.prefab ~= "torch")) and t >= (e.light_retry or 0) and api.light then
+                e.light_retry = t + 0.5
+                local ok, lit = pcall(api.light)
+                if ok and lit then
+                    e.weapon_retry = t + 0.35
+                    equipped_now = true
+                end
+            end
+            local has_hand_light = equipped_now or (hands and (hands.prefab == "lantern" or hands.prefab == "torch"))
+                or (e.weapon_retry and t < e.weapon_retry)
+            if not has_hand_light then
+                -- Eat glow berry BEFORE crafting/walking through darkness to an abandoned lantern (prevents Charlie 1-shots!)
+                if not urgent_ag_avoid and not in_immediate_tentacle and not any_attacking_shadow and t >= (e.glow_retry or 0) and api.guardian_eat then
+                    local ate_glow = api.guardian_eat("wormlight_lesser")
+                    if ate_glow == "wait" then return end
+                    if ate_glow == true then
+                        e.glow_until = t + 21
+                        e.glow_fading_until = t + 62
+                        e.glow_retry = t + 5.0
+                        event("guardian_glowberry_eaten", {x = px, z = pz})
+                        return
+                    end
+                end
+                -- Craft replacement backup torch ONLY if no urgent AG/shadow/tentacle threat, and hold 1.25s so return_to_light/move() NEVER cancels it!
+                if not urgent_ag_avoid and not any_attacking_shadow and not guardian_tentacle_danger(px, pz, tentacles)
+                    and api.guardian_craft_torch and t >= (e.torch_craft_at or 0) then
+                    local pre_tc = api.guardian_item_count and api.guardian_item_count("torch") or 0
+                    local tc_res = api.guardian_craft_torch()
+                    if tc_res == "stopping" then return end
+                    if tc_res then
+                        e.torch_craft_at = t + 2.5
+                        e.torch_crafting_until = t + 1.25
+                        e.torch_craft_pre_cnt = pre_tc
+                        return
+                    end
+                    e.torch_craft_at = t + 2.0
+                end
+                -- If dropped lantern is right nearby (<=7.5u) and no urgent AG/tentacle hazard, GRAB IT immediately even if a shadow is swinging (never stay in darkness!)
+                if not urgent_ag_avoid and not in_immediate_tentacle and e.lantern_x and not tent_blocks_lantern
+                    and distance(px, pz, e.lantern_x, e.lantern_z) <= 7.5
+                    and api.guardian_pickup_lantern and t >= (e.lantern_pickup_retry or 0) then
+                    local pr = api.guardian_pickup_lantern(true)
+                    if pr == "have" then
+                        e.lantern_x, e.lantern_z = nil, nil
+                    elseif pr == "picking" or pr == "busy" then
+                        if pr == "picking" then
+                            e.lantern_pickup_retry = t + math.min(1.05, 0.35 + math.max(0, distance(px, pz, e.lantern_x, e.lantern_z) - 0.8) / 6.0)
+                            e.lantern_pickup_sent_at = t
+                        end
+                        return
+                    end
+                end
+                -- Do NOT abort an active AG dodge, tentacle escape, or shadow dodge during the first 4.0s of darkness (Charlie takes 10-15s to strike; Attempt 194 374.6s lethal freeze!)
+                if not ((urgent_ag_avoid or in_immediate_tentacle or any_attacking_shadow) and dark_dur < 4.0) then
+                    -- Head to the CLOSEST unobstructed REAL light source (require flower_cave radius >= 2.2 AND >2.2u away so dim/underfoot flowers never freeze return_to_light!)
+                    local tx, tz, best_ld = nil, nil, math.huge
+                    if e.lantern_x and distance(px, pz, e.lantern_x, e.lantern_z) > 2.2
+                        and guardian_segment_clears(px, pz, e.lantern_x, e.lantern_z, gx, gz, 5.2)
+                        and not guardian_tentacle_danger(e.lantern_x, e.lantern_z, tentacles) then
+                        tx, tz, best_ld = e.lantern_x, e.lantern_z, distance(px, pz, e.lantern_x, e.lantern_z)
+                    end
+                    for _, l in ipairs(arena_lights) do
+                        if l and l.x and l.z and l.radius and l.radius >= 2.2
+                            and guardian_segment_clears(px, pz, l.x, l.z, gx, gz, 5.2)
+                            and not guardian_tentacle_danger(l.x, l.z, tentacles) then
+                            local dl = distance(px, pz, l.x, l.z)
+                            if dl > 2.2 and dl < best_ld then tx, tz, best_ld = l.x, l.z, dl end
+                        end
+                    end
+                    if not tx and e.lantern_x and distance(px, pz, e.lantern_x, e.lantern_z) > 2.2 then
+                        local rx, rz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 7.0, false, nil, nil, ax, az, e, t, other_threats)
+                        if rx then tx, tz = rx, rz else tx, tz = e.lantern_x, e.lantern_z end
+                    end
+                    if tx then
+                        phase(e, "return_to_light", "return to lit dropped lantern")
+                        local sx, sz = guardian_steer_around_pillar(px, pz, tx, tz, pillars, tentacles, ax, az)
+                        move(e, sx, sz, not player:HasTag("moving"), true)
+                        return
+                    end
+                end
+            end
+        end
+        -- Carry lit lantern (or backup torch if lantern is dropped on the arena floor!) whenever outside permanent flower_cave / fresh glow (<21s) / ground light!
+        -- Crucial: during fading glowberry (t=21..60s), player:IsInLight() still lies true at a 0.4u pinhole — falling back to api.light() prevents total-darkness blindness!
+        if not stunned and not ambient_lit and not (e.shadow_swing_until and t < e.shadow_swing_until)
+            and (not hands or hands.prefab ~= "lantern") and t >= (e.weapon_retry or 0) then
+            if api.guardian_equip_lantern and api.guardian_equip_lantern() then
+                e.weapon_retry = t + 0.4
+            elseif (not hands or hands.prefab ~= "torch") and api.light and t >= (e.light_retry or 0) then
+                e.light_retry = t + 0.45
+                local ok, lit = pcall(api.light)
+                if ok and lit then
+                    e.weapon_retry = t + 0.4
+                elseif not urgent_ag_avoid and not any_attacking_shadow and not any_close_shadow
+                    and not guardian_tentacle_danger(px, pz, tentacles)
+                    and api.guardian_craft_torch and t >= (e.torch_craft_at or 0) then
+                    local pre_tc = api.guardian_item_count and api.guardian_item_count("torch") or 0
+                    local tc_res = api.guardian_craft_torch()
+                    if tc_res == "stopping" then return end
+                    if tc_res then
+                        e.torch_craft_at = t + 2.5
+                        e.torch_crafting_until = t + 1.25
+                        e.torch_craft_pre_cnt = pre_tc
+                        return
+                    end
+                    e.torch_craft_at = t + 2.0
+                end
+            end
+        end
+        local anchor_x, anchor_z = e.lantern_x or arena_x, e.lantern_z or arena_z
+        -- Safe healing: require no shadow within 9.5u normally, and ALWAYS require no shadow within 5.2u (any_urgent_heal_block) even at low HP!
+        -- Stale blue_cap only heals +7 HP while freezing Wilson for 0.85s — eating inside 5.2u of a Terrorbeak (-10 HP in 0.53s!) is a guaranteed net HP loss!
+        local heal_hp = e.health or 150
+        local low_hp_heal = heal_hp <= 55 or (e.slamming_caps and heal_hp <= 85)
+        local heal_sh_ok = ((heal_hp <= 75 or (e.slamming_caps and heal_hp <= 95)) and not any_urgent_heal_block)
+            or (not any_heal_blocking_shadow)
+        local dangerous_bite = anim_name == "bite" and dist < 8.5
+        local heal_stun_ok = (not stunned) or (heal_hp <= 40 and anim_name ~= "stun_pst" and not any_urgent_heal_block)
+        if t >= (e.heal_retry or 0) and heal_sh_ok
+            and heal_stun_ok
+            and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop" and not dangerous_bite and not charging
+            and (safe_window or (low_hp_heal and stunned and anim_name ~= "stun_pst") or dist >= (low_hp_heal and 8.0 or 11.5))
+            and not in_tentacle then
+            local hp = e.health or 150
+            local san = player.replica.sanity and player.replica.sanity:GetCurrent() or 100
+            local ate = false
+            if hp <= 135 and dist >= 12.5 and #other_threats == 0 and api.guardian_eat then ate = api.guardian_eat("cookedmeat") end
+            if not ate and hp <= 115 and (hp <= 55 or (san <= 5 and hp <= 112) or e.slamming_caps) and api.guardian_eat then
+                ate = api.guardian_eat("blue_cap")
+                if ate == true or ate == "wait" then e.slamming_caps = true end
+            end
+            if ate == "wait" then return end
+            if ate == true then
+                e.heal_retry = t + (e.slamming_caps and 0.45 or 1.2)
+                event("guardian_heal", {hp = hp})
+                return
+            end
+        end
+        -- Priority 0.5: GroundPound Ring 2 (5.35u, -20 HP!) fires ~0.20-0.40s after leap landing (persists across stun_jump_pre -> stun_loop!) — NEVER step or stall inside 5.95u!
+        -- Never stop dead on top of a tentacle at 5.95..6.2u (Attempt 189 425.1s death!): let evade_tentacle immediately bolt clear!
+        if e.groundpound_ring2_until and t < e.groundpound_ring2_until and (dist < 5.95 or (dist < 6.2 and not in_tentacle)) then
+            phase(e, "dodge_leap_air", "stay outside leap groundpound Ring 2")
+            if dist < 5.95 then
+                local rx, rz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 7.2, false, nil, nil, ax, az, e, t, other_threats)
+                if rx then
+                    -- Bypass move()'s 0.35s throttle on Tick 1 of stun_jump_pre (or after hit-flinch!) so Ring 2 escape fires IMMEDIATELY!
+                    if not e.ring2_escaped_at or (not player:HasTag("moving") and t >= e.ring2_escaped_at + 0.14) then
+                        e.move_retry = 0
+                        e.ring2_escaped_at = t
+                    end
+                    move(e, rx, rz, true, true)
+                end
+            elseif player:HasTag("moving") then
+                api.stop()
+            end
+            return
+        end
+        -- Per SGshadowcreature.lua & SGruinsnightmare.lua: StartAttack() runs on Frame 0 (Terrorbeak/Ruinsnightmare period=1.5s, Crawler=2.5s),
+        -- DoAttack hits Frame 16 (0.533s) for atk_pre or Frame 20 (0.667s) for ruinsnightmare atk_walk_pre!
+        e.shadow_was_atk = e.shadow_was_atk or {}
+        e.shadow_atk_start = e.shadow_atk_start or {}
+        e.shadow_was_walk_atk = e.shadow_was_walk_atk or {}
+        e.beak_punish_until = e.beak_punish_until or {}
+        local close_shadow, clearable_shadow, baitable_shadow = nil, nil, nil
+        local new_sh_atk = false
+        local atk_shadows = {}
+        local best_dodge_d, best_clear_d, best_bait_d = math.huge, math.huge, math.huge
+        -- NEVER let evade_shadow walk Wilson OUT from behind a pillar during an active 17 u/s charge (atk) or final 0.25s launch lock (Attempt 196 223.8s/230.9s/234.9s gores!)
+        -- During the first 1.22s of atk_pre/paw_loop behind cover, ag_urgent stays false so Wilson can still dodge/swat shadows cleanly behind the pillar!
+        local ag_urgent = (anim_name == "atk" and dist < 20.0)
+            or (((anim_name == "bite" and (anim_frame or 0) < 16) or anim_name == "gore") and dist < 6.2)
+            or (not stunned and not behind_pillar and dist < 4.8)
+            or ((anim_name == "atk_pre" or anim_name == "paw_loop") and not behind_pillar and (dist < 7.0 or (dist < 11.2 and (t - (e.paw_at or t)) >= 0.25)))
+            or ((anim_name == "paw_loop") and e.paw_at and ((not behind_pillar and dist < 11.5 and (t - e.paw_at) >= 0.85) or (t - e.paw_at) >= 1.22))
+            or anim_name == "jump_atk_loop"
+            or (anim_name == "jump_atk_pre" and e.leap_pre_at and leap_el >= (dist < 5.2 and 0.70 or 0.95))
+        -- Dodge ruinsnightmare double pincer horn projectiles (50 dmg AOE along Transform:GetRotation()!) strictly perpendicular!
+        if #horns > 0 and not ag_urgent then
+            for _, h in ipairs(horns) do
+                local theta = h.rot * (math.pi / 180)
+                local vx, vz = math.cos(theta), -math.sin(theta)
+                local rx, rz = px - h.x, pz - h.z
+                local along = rx * vx + rz * vz
+                local perp = rx * (-vz) + rz * vx
+                if along >= -1.5 and along <= 12.5 and math.abs(perp) < 3.0 then
+                    phase(e, "evade_shadow", "sidestep ruinsnightmare double horn projectile")
+                    if e.dodge_kind ~= "horn" or not guardian_continue_dodge(e, px, pz, t) then
+                        local sign = perp >= 0 and 1 or -1
+                        local tx, tz = nil, nil
+                        for _, sgn in ipairs({sign, -sign}) do
+                            for _, step in ipairs({4.8, 3.6}) do
+                                local cx, cz = px + (-vz) * sgn * step, pz + vx * sgn * step
+                                if guardian_safe_pt(cx, cz, tentacles, pillars, nil, nil, nil, ax, az, ax and 19.5 or nil)
+                                    and (stunned or distance(cx, cz, gx, gz) >= 4.2) then
+                                    tx, tz = cx, cz; break
+                                end
+                            end
+                            if tx then break end
+                        end
+                        if tx then guardian_commit_move(e, px, pz, tx, tz, t, 0.55, true, pillars, tentacles, ax, az, "horn") end
+                    end
+                    return
+                end
+            end
+        end
+        -- Allow swinging at shadows while SAFE behind a pillar during AG charge windup/charge (no stepping out: capped <=3.8u below!)
+        local safe_cover_charge = behind_pillar and dist >= 7.0 and anim_name ~= "jump_atk_loop"
+        local can_clear_shadow = (stunned and anim_name ~= "stun_pst")
+            or ((not ag_urgent) and ((safe_cover_charge and anim_name ~= "jump_atk_pre")
+                or (dist >= 8.5 and not charging and anim_name ~= "jump_atk_pre")))
+        local can_dismiss_shadow = (not ag_urgent) and (not charging or safe_cover_charge) and anim_name ~= "jump_atk_pre" and (anim_name ~= "bite" or (anim_frame or 0) >= 16)
+            and ((stunned and anim_name ~= "stun_pst") or dist >= 8.5 or behind_pillar)
+        local near_ground_light_now = ambient_lit
+        local fast_shadow_count, beak_count, crawl_count, near_beak_count, near_shadow_total = 0, 0, 0, 0, 0
+        for _, sh in ipairs(other_threats) do
+            local sh_d = distance(px, pz, sh.x, sh.z)
+            if sh.is_beak or sh.is_ruins then fast_shadow_count = fast_shadow_count + 1 end
+            if sh.is_beak and not sh.is_ruins then
+                beak_count = beak_count + 1
+                if sh_d <= 9.5 then near_beak_count = near_beak_count + 1 end
+            elseif sh.is_crawl then
+                crawl_count = crawl_count + 1
+            end
+            if (sh.is_beak or sh.is_crawl) and sh_d <= 8.0 then near_shadow_total = near_shadow_total + 1 end
+        end
+        -- Exact strategy: 1 Crawling Horror alone -> ignore (only pre-hit/swat if right in the way);
+        -- ANY Terrorbeak/Nightmarebeak (stay committed across its 10-15u hit-teleports when arena light exists so we FINISH killing it!)
+        -- OR 2+ nightmare creatures of ANY kind -> get to safety first (behind pillar / far lit interior) and clear them (+33/+15 sanity)!
+        local has_arena_light = near_ground_light_now or (#arena_lights > 0) or (e.lantern_x ~= nil)
+        local focus_clear_shadows = (has_arena_light and beak_count >= 1) or (near_beak_count >= 1) or (near_shadow_total >= 2)
+        -- ALWAYS update shadow attack/cooldown state every tick (even during ag_urgent!) so punish windows are never missed!
+        for _, sh in ipairs(other_threats) do
+            local guid = sh.entity.GUID
+            local sd = distance(px, pz, sh.x, sh.z)
+            local was_atk = e.shadow_was_atk[guid]
+            if sh.attacking and not was_atk then
+                e.shadow_atk_start[guid] = t
+                e.shadow_was_walk_atk[guid] = (sh.is_walk_atk == true) or (sh.is_spider_leap == true)
+                -- StartAttack() fires on Frame 0 (Terrorbeak/Nightmarebeak period=1.50s, Crawler=2.50s, Spider=2.0s+).
+                -- Cap beak punish window at 1.24s (NOT 1.32s!) so counter-swings finish cleanly before the 1.50s cooldown resets!
+                e.beak_punish_until[guid] = t + (sh.is_ruins and 1.24 or (sh.is_beak and 1.24 or 2.10))
+            end
+            e.shadow_was_atk[guid] = sh.attacking
+            local atk_el = sh.attacking and (t - (e.shadow_atk_start[guid] or t)) or 99
+            -- SGshadowcreature Frame 16 (0.533s) + 150ms lag = 0.72s; SGruinsnightmare atk_walk_pre Frame 20 (0.667s) + 150ms lag = 0.86s!
+            local danger_dur = sh.is_spider and (e.shadow_was_walk_atk[guid] and 0.75 or 0.92)
+                or (e.shadow_was_walk_atk[guid] and 0.86 or 0.72)
+            local sh_dangerous = sh.attacking and atk_el < danger_dur
+            local cover_atk_swat = ag_urgent and anim_name == "atk" and behind_pillar and dist >= 6.5 and sd <= 3.3
+            if (not ag_urgent) or cover_atk_swat then
+                local punish_window = (not sh_dangerous) and t < (e.beak_punish_until[guid] or 0)
+                if not ag_urgent then
+                    -- When caught in open ground < 13.0u during AG charge windup, NEVER let a -4 HP Crawler/Spider stall charge_open into a -20 HP AG gore!
+                    -- Use behind_pillar (NOT behind_ready_pillar!) so standing behind a cooldown pillar NEVER suppresses dodging an attacking Crawler!
+                    local skip_crawl_for_open = (sh.is_crawl or sh.is_spider) and not behind_pillar and dist < 13.0
+                        and (anim_name == "atk_pre" or anim_name == "paw_loop")
+                    -- SGruinsnightmare.lua: real engine hitrange = 3.5 + Wilson 0.5 = 4.0u (6.5u if planar); terrorbeak/crawler = 3.0 + 0.5 = 3.5u!
+                    local sh_atk_r = sh.is_ruins and (sh.entity:HasTag("planar") and 6.5 or 4.9)
+                        or (sh.is_spider and (e.shadow_was_walk_atk[guid] and 6.2 or 3.8) or 4.3)
+                    -- NEVER flee from a non-attacking Crawling Horror at 2.2u (let Wilson pre-hit/teleport it OR dodge only once it actually starts atk_pre!).
+                    local must_dodge = (not skip_crawl_for_open) and ((sh_dangerous and sd <= sh_atk_r)
+                        or (not stunned and (sh.is_beak or sh.is_spider) and not sh_dangerous and not punish_window and sd <= (sh.is_ruins and 2.8 or 2.2))
+                        or (stunned and (sh.is_beak or sh.is_ruins) and not sh_dangerous and t >= ((e.beak_punish_until[guid] or 0) - 0.15) and sd <= 1.75))
+                    if sh_dangerous and sd <= sh_atk_r + 1.0 then
+                        atk_shadows[#atk_shadows + 1] = sh
+                    end
+                    if must_dodge then
+                        -- ANY newly-attacking shadow within reach MUST break a stale dodge immediately (even if a slower Crawler was closer!)
+                        if sh_dangerous and not was_atk then new_sh_atk = true end
+                        local eff_d = sd - ((sh_dangerous and (sh.is_beak or sh.is_ruins)) and 1.2 or 0)
+                        if eff_d < best_dodge_d then
+                            close_shadow, best_dodge_d = sh, eff_d
+                        end
+                    end
+                end
+                local safe_from_second = true
+                local pinned_or_lantern_tap = sh.is_beak and punish_window and sd <= 3.3
+                    and (behind_pillar
+                        or (ax and (math.abs(px - ax) > 11.5 and math.abs(pz - az) > 11.5))
+                        or (hands and (hands.prefab == "lantern" or hands.prefab == "torch")))
+                if #other_threats >= 2 then
+                    for _, osh in ipairs(other_threats) do
+                        if osh ~= sh then
+                            local oguid = osh.entity.GUID
+                            local o_el = osh.attacking and (t - (e.shadow_atk_start[oguid] or t)) or 99
+                            local o_dd = osh.is_spider and (e.shadow_was_walk_atk[oguid] and 0.78 or 0.94)
+                                or (e.shadow_was_walk_atk[oguid] and 0.90 or 0.76)
+                            local o_dangerous = osh.attacking and o_el < o_dd
+                            local o_d = distance(px, pz, osh.x, osh.z)
+                            -- Require NOT currently in strike windup AND >=0.45s remaining attack cooldown (0.55s for ruinsnightmare!) so Shadow #2 cannot hit mid-swing!
+                            -- Use real cooldown end (atk_start + 1.45s for Beaks / 2.35s for Crawlers) rather than capped punish_until (1.24s), which expired 0.21s too early!
+                            local cd_end = e.shadow_atk_start[oguid] and (e.shadow_atk_start[oguid] + (osh.is_beak and 1.45 or (osh.is_crawl and 2.35 or 1.95))) or (e.beak_punish_until[oguid] or 0)
+                            local o_on_cd = (not o_dangerous) and cd_end > (t + (osh.is_ruins and 0.55 or 0.45))
+                            -- Block clear_shadow when a 2nd shadow is attacking within 6.8-7.2u, OR an unbaited 7 u/s Beak/Ruinsnightmare is within 7.2u
+                            -- (relaxed to 3.8u for instant zero-walk <=3.3u teleport taps when pinned behind cover/corner or holding lantern so 2 Terrorbeaks can't trap Wilson forever!),
+                            -- OR an unbaited slow Crawler/Spider is literally touching Wilson (<2.4u behind pillar / <3.1u open) or directly blocking the walk path!
+                            local beak_unbaited_r = (pinned_or_lantern_tap and not osh.is_ruins) and 3.8 or 7.2
+                            local block_path_r = (o_dangerous or osh.is_beak or osh.is_ruins) and 2.8 or 1.8
+                            if (o_dangerous and o_d <= (osh.is_ruins and 7.2 or (osh.is_spider and 5.0 or (osh.is_crawl and 5.2 or 6.8))))
+                                or ((osh.is_beak or osh.is_ruins) and not o_on_cd and o_d <= beak_unbaited_r)
+                                or ((osh.is_crawl or osh.is_spider) and not o_on_cd and o_d <= (behind_pillar and 2.4 or 3.1))
+                                or (sd > 3.6 and not guardian_segment_clears(px, pz, sh.x, sh.z, osh.x, osh.z, block_path_r)) then
+                                safe_from_second = false; break
+                            end
+                        end
+                    end
+                end
+                local far_enough_from_ag = stunned
+                    or (behind_pillar and distance(sh.x, sh.z, gx, gz) >= 4.2)
+                    or (distance(sh.x, sh.z, gx, gz) >= 6.0
+                        and guardian_segment_clears(px, pz, sh.x, sh.z, gx, gz, math.min(5.2, math.max(1.5, dist - 0.1))))
+                -- For 1.50s-period Terrorbeak/Nightmarebeak:
+                --   * Terrorbeak (7 u/s, 3.5u reach == Wilson's 3.5u reach) triggers atk_pre before Frame 8 under 150ms Lag Comp OFF latency if unbaited;
+                --     always bait its swing cleanly (behind cover or safe lit spot) -> evade_shadow -> instant hitless post-dodge counter-hit!
+                --   * On post-dodge counter-hits (punish_window): verify Frame 8 lands BEFORE t_0 + 1.48s (never trade with Attack #2!).
+                local swap_t = (near_ground_light_now and hands and (hands.prefab == "torch" or hands.prefab == "lantern")) and 0.25 or 0.0
+                local walk_t = math.max(0, (sd - 3.3) / 10.0)
+                local beak_time_ok = (not sh.is_beak) or (t + 0.38 + walk_t + swap_t <= (e.shadow_atk_start[guid] or 0) + 1.48)
+                -- SGruinsnightmare.lua:14: hitting an 850 HP ruinsnightmare triggers a 75%-chance double 50-dmg horn_attack counter-pincer!
+                -- NEVER provoke ruinsnightmare in clear_shadow (just dodge its slow 5 u/s melee strike cleanly); counter-swing ONLY terrorbeak/nightmarebeak/crawlers/spiders!
+                if sh.can_hit and not sh.is_ruins and (sh.is_crawl or sh.is_beak or sh.is_spider) and not sh_dangerous and safe_from_second and beak_time_ok then
+                    local rt = e.shadow_was_walk_atk[guid] and 0.96 or 0.84
+                    local ready_now = (not sh.attacking) or ((sh.is_beak or sh.is_crawl) and atk_el >= rt)
+                    local eff_clear_d = sd - ((sh.is_beak and punish_window) and 2.5 or 0)
+                    local max_cover_d = (charging and safe_cover_charge) and 3.8 or 99
+                    local instant_beak_ok = sh.is_beak and punish_window and (not ag_urgent) and (not charging)
+                        and anim_name ~= "jump_atk_pre" and (anim_name ~= "bite" or (anim_frame or 0) >= 16)
+                        and dist >= 5.8 and sd <= 3.6
+                    if stunned then
+                        -- During AG stuns (not stun_pst!): AG is completely immobilized — safely pre-hit an isolated approaching Crawler (<=3.6u)
+                        -- or dismiss a recovering Terrorbeak (<=5.4u, prioritized over Crawlers!) / Crawler (<=4.6u).
+                        -- Only restrict fast_shadow_count <= 1 when ALREADY in melee range (dist <= 5.0) smashing AG; when farther away (dist > 5.0),
+                        -- safe_from_second ALREADY guarantees hitless teleports against 2 Terrorbeaks (fixes Attempt 198 27s 2-Terrorbeak no-swing loop!).
+                        local stun_light_ok = near_ground_light_now or (hands and (hands.prefab == "torch" or hands.prefab == "lantern"))
+                        local stun_swarm_ok = fast_shadow_count <= 1 or dist > 5.0
+                        local spider_swat = sh.is_spider and punish_window and sd <= 3.4
+                        local crawl_prehit_stun = sh.is_crawl and stun_swarm_ok and stun_light_ok and (not sh.attacking) and sd <= 3.6
+                        local stun_clear_ok = stun_swarm_ok and ((sh.is_beak and stun_light_ok and sd <= 5.4)
+                            or (sh.is_crawl and stun_light_ok and sd <= 4.6))
+                        if anim_name ~= "stun_pst" and (spider_swat or crawl_prehit_stun or (punish_window and ready_now and stun_clear_ok)) and eff_clear_d < best_clear_d then
+                            clearable_shadow, best_clear_d = sh, eff_clear_d
+                        end
+                    elseif sh.is_spider and punish_window and can_clear_shadow and far_enough_from_ag and sd <= math.min(4.2, max_cover_d) and eff_clear_d < best_clear_d then
+                        -- Punish recovering spider_dropper AFTER baiting its leap (never facetank unbaited depth dwellers!)
+                        clearable_shadow, best_clear_d = sh, eff_clear_d
+                    elseif sh.is_crawl and (not sh.attacking) and can_dismiss_shadow and far_enough_from_ag and (behind_pillar or dist >= 7.0) and (fast_shadow_count == 0 or sd >= 2.8) and sd <= math.min(4.3, max_cover_d) and eff_clear_d < best_clear_d then
+                        -- SGshadowcreature.lua:16: Wilson's 3.5u melee range out-reaches slow 3 u/s Crawling Horror's 3.0u attack trigger!
+                        -- Pre-hitting from <=4.3u (or <=3.8u behind cover during charge) either teleports it instantly OR deals pre-hit -> cancel-dodge -> post-hit!
+                        clearable_shadow, best_clear_d = sh, eff_clear_d
+                    elseif cover_atk_swat and punish_window and ready_now and eff_clear_d < best_clear_d then
+                        -- Zero-step in-place swat behind cover during active AG charge (teleports close shadow 15u away without leaving pillar!)
+                        clearable_shadow, best_clear_d = sh, eff_clear_d
+                    elseif (punish_window and (can_dismiss_shadow or instant_beak_ok)) and far_enough_from_ag and sd <= math.min(5.5, max_cover_d) and eff_clear_d < best_clear_d then
+                        -- Instant hitless punish/dismissal right after Frame 16/20 (server walks final step into melee range!)
+                        clearable_shadow, best_clear_d = sh, eff_clear_d
+                    elseif can_clear_shadow and far_enough_from_ag and punish_window and sd <= math.min(6.2, max_cover_d) and eff_clear_d < best_clear_d then
+                        clearable_shadow, best_clear_d = sh, eff_clear_d
+                    end
+                    -- Active baiting during Terrorbeak / 2+ nightmare focus: hold ground in lit open interior when safely far from AG (>=10.5u or behind pillar)!
+                    if focus_clear_shadows and near_ground_light_now and not stunned and not charging
+                        and anim_name ~= "jump_atk_pre" and anim_name ~= "jump_atk_loop" and (anim_name ~= "bite" or (anim_frame or 0) >= 16)
+                        and (dist >= 10.5 or (behind_pillar and dist >= 7.5)) and not in_tentacle
+                        and (#tentacles == 0 or guardian_min_dist(px, pz, tentacles) >= 6.4)
+                        and not sh.attacking and not punish_window
+                        and sh.is_beak
+                        and (behind_pillar or not ax or (math.abs(px - ax) <= 12.2 and math.abs(pz - az) <= 12.2))
+                        and sd <= 4.8 then
+                        local eff_b = sd - 1.5
+                        if eff_b < best_bait_d then
+                            baitable_shadow, best_bait_d = sh, eff_b
+                        end
+                    end
+                end
+            end
+        end
+        -- Hold an in-progress shadow swing until Frame 8 finishes (~0.40s) so move()/evade_melee/punish_stun NEVER cancel Wilson's swing!
+        -- Crucial pre-hit fix: if our target enters Frame 0 of atk_pre MID-SWING (atk_el <= 0.16s, still 0.37s before Frame 16 hits!) and no 2nd shadow is attacking,
+        -- LET FRAME 8 CONNECT FIRST (t - shadow_swing_at <= 0.30s) before animation-cancel dodging out of Frame 16!
+        local prehit_finish_ok = false
+        if close_shadow and #atk_shadows <= 1 and e.shadow_swing_target and e.shadow_swing_at then
+            local cs_guid = close_shadow.entity.GUID
+            local cs_el = close_shadow.attacking and (t - (e.shadow_atk_start[cs_guid] or t)) or 0
+            local sw_el = t - e.shadow_swing_at
+            local el_lim = (e.shadow_swing_target == close_shadow.entity) and 0.16 or 0.14
+            if close_shadow.is_crawl and close_shadow.attacking and cs_el <= el_lim and sw_el >= 0.05 and sw_el <= 0.30 then
+                prehit_finish_ok = true
+            end
+        end
+        if e.shadow_swing_until and t < e.shadow_swing_until and ((not ag_urgent) or (behind_pillar and anim_name == "atk" and dist >= 6.5)) and (not close_shadow or prehit_finish_ok)
+            and not in_immediate_tentacle and ((stunned and anim_name ~= "stun_pst") or dist >= 4.8)
+            and not ((anim_name == "atk_pre" or anim_name == "paw_loop") and not behind_pillar and dist < 12.0) then
+            local st_ent = e.shadow_swing_target
+            local swing_started_ok = (t - (e.shadow_swing_at or t) < 0.32) or player:HasTag("attack") or player:HasTag("moving")
+            if swing_started_ok and st_ent and st_ent:IsValid() and not st_ent:HasTag("isdead") then
+                local stx, _, stz = st_ent.Transform:GetWorldPosition()
+                if distance(px, pz, stx, stz) <= 5.5 then
+                    phase(e, "clear_shadow", "finishing committed swing on nightmare creature")
+                    return
+                end
+            end
+            e.shadow_swing_until, e.shadow_swing_target = nil, nil
+        end
+        -- Counter-smack / pre-hit shadow (100% hitless teleport + kill for +15/+33 sanity!).
+        -- When holding lantern or torch in the dark (including behind a pillar!), still smack shadows within 5.8u (teleports them 15u away!) — NEVER drop lantern in open dark!
+        local clear_sh_d = clearable_shadow and distance(px, pz, clearable_shadow.x, clearable_shadow.z) or 99
+        local can_swing_shadow = near_ground_light_now
+            or (hands and (hands.prefab == "lantern" or hands.prefab == "torch") and clear_sh_d <= 5.8)
+        if clearable_shadow and can_swing_shadow and not close_shadow and not in_immediate_tentacle then
+            phase(e, "clear_shadow", "punish recovering nightmare creature (+15/+33 sanity)")
+            -- Break any active evade_shadow/evade_melee walk immediately so Wilson stops running AWAY from the recovering shadow!
+            if e.dodge_tx then
+                e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+                e.move_retry = 0
+            end
+            if near_ground_light_now then
+                local weapon, equipped = api.weapon(false, "minotaur")
+                if weapon and (not equipped or (hands and (hands.prefab == "torch" or hands.prefab == "lantern"))) then
+                    if t >= (e.weapon_retry or 0) then
+                        e.weapon_retry = t + 0.25
+                        dispatch(e, api.equip_weapon, weapon)
+                    end
+                    return
+                end
+            end
+            -- SGshadowcreature.lua: State "attack" keeps StateTag("attack") until animqueueover (~1.10s), suppressing EventHandler("attacked") -> GoToState("hit") teleport!
+            -- Step back into melee range during [0.58s..0.88s], then swing ONLY once (not sh.attacking) or (beak and atk_el >= 0.88s) so Frame 8 lands at server ~1.20-1.32s:
+            -- AFTER State "attack" ends (guaranteed teleport!) and BEFORE Terrorbeak's 1.50s next attack!
+            local sh_guid = clearable_shadow.entity.GUID
+            local sh_atk_el = clearable_shadow.attacking and (t - (e.shadow_atk_start[sh_guid] or t)) or 99
+            local ready_t = e.shadow_was_walk_atk[sh_guid] and 0.96 or 0.84
+            local ready_to_teleport_hit = clearable_shadow.is_spider or (not clearable_shadow.attacking) or ((clearable_shadow.is_beak or clearable_shadow.is_crawl) and sh_atk_el >= ready_t)
+            local pillar_in_way = guardian_pillar_blocks(px, pz, clearable_shadow.x, clearable_shadow.z, pillars, 2.2) ~= nil
+            local tent_in_way = guardian_tentacle_blocks(px, pz, clearable_shadow.x, clearable_shadow.z, tentacles) ~= nil
+            if not ready_to_teleport_hit then
+                -- Close smoothly to 3.4u while waiting for animqueueover so the teleport-swing fires with 0 walk delay!
+                if clear_sh_d > 3.5 or pillar_in_way or tent_in_way then
+                    local sx, sz = guardian_steer_around_pillar(px, pz, clearable_shadow.x, clearable_shadow.z, pillars, tentacles, ax, az)
+                    move(e, sx, sz, true, true)
+                end
+                return
+            end
+            -- Send native RPC.LeftClick(ACTIONS.ATTACK, noforce=true) directly from <= 4.8u (server walks final <=1.3u and swings on Frame 1 of 3.5u!)
+            if clear_sh_d > 4.8 or pillar_in_way or tent_in_way then
+                local sx, sz = guardian_steer_around_pillar(px, pz, clearable_shadow.x, clearable_shadow.z, pillars, tentacles, ax, az)
+                move(e, sx, sz, true, true)
+                return
+            end
+            -- NEVER call api.stop() here! Native RPC.LeftClick(ACTIONS.ATTACK) walks the final step and swings cleanly on the server;
+            -- calling api.stop() on subsequent ticks cancels the buffered ATTACK action before Frame 8!
+            if t >= (e.shadow_hit_at or 0) and not player.replica.combat:InCooldown() then
+                e.shadow_hit_at = t + 0.50
+                local sent = false
+                if api.guardian_attack_shadow then
+                    sent = api.guardian_attack_shadow(clearable_shadow.entity)
+                else
+                    sent = dispatch(e, api.attack_held, clearable_shadow.entity, true)
+                end
+                if sent then
+                    local walk_t = math.min(0.22, math.max(0, (clear_sh_d - 3.4) / 6.0))
+                    e.shadow_swing_at = t
+                    e.shadow_swing_until = t + 0.40 + walk_t
+                    e.shadow_swing_target = clearable_shadow.entity
+                    if stunned then e.stun_shadow_swiped_at = t end
+                end
+            end
+            return
+        end
+        -- Never let tentacle/blood-drop avoidance hijack an active 17 u/s AG charge, open-ground charge windup (<15.0u or >=0.65s -> charge_open avoids tentacles while opening distance!), or Phase 2 leap dodge!
+        local tent_ag_urgent = ag_urgent
+            or ((anim_name == "atk_pre" or anim_name == "paw_loop") and not behind_pillar and dist < 15.0)
+            or ((anim_name == "paw_loop") and e.paw_at and not behind_pillar and (t - e.paw_at) >= 0.65)
+        if (in_tentacle and not tent_ag_urgent) or close_shadow then
+            -- Immediate tentacle / falling-column danger takes priority, EXCEPT emerging minotaur_blood_big puddles (~2.25s before whipping)
+            -- MUST NEVER hijack evade_shadow away from an actively attacking nightmare creature (0.53s to -10 HP)!
+            local tent_priority = in_tentacle and not tent_ag_urgent
+                and (in_immediate_tentacle or not (close_shadow and close_shadow.attacking))
+            phase(e, tent_priority and "evade_tentacle" or "evade_shadow", tent_priority and "bolt clear of shadow tentacle cluster" or "sidestep committed shadow strike")
+            -- Break stale non-matching dodges immediately!
+            -- Crucially: break charge_perp/melee dodges when entering a tentacle, AND never let evade_shadow break a valid tentacle escape!
+            if tent_priority then
+                -- Break non-tentacle dodges immediately; only break our own tentacle dodge if >0.35s old (prevents 33ms self-wipe on Pass-3 fallback!)
+                if e.dodge_tx and (e.dodge_kind ~= "tentacle" or (t - (e.dodge_set_at or 0) >= 0.35 and guardian_tentacle_danger(e.dodge_tx, e.dodge_tz, tentacles))) then
+                    e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+                end
+            elseif close_shadow and e.dodge_tx and e.dodge_kind ~= "shadow" then
+                e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+            elseif new_sh_atk and e.dodge_tx and e.dodge_kind == "shadow" then
+                -- Only hold an active ATTACK-triggered shadow sprint if our current target clears ALL attacking shadows (never hold a pre-step dodge!).
+                local still_safe = e.dodge_was_atk == true
+                if still_safe then
+                    for _, ash in ipairs(atk_shadows) do
+                        local req = ash.is_ruins and 4.65 or 4.20
+                        local d_now_a = distance(px, pz, ash.x, ash.z)
+                        if distance(e.dodge_tx, e.dodge_tz, ash.x, ash.z) < req
+                            or not guardian_segment_clears(px, pz, e.dodge_tx, e.dodge_tz, ash.x, ash.z, math.min(req - 0.5, math.max(1.8, d_now_a - 0.1))) then
+                            still_safe = false; break
+                        end
+                    end
+                end
+                if not still_safe then
+                    e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind, e.dodge_was_atk = nil, nil, nil, nil, nil
+                end
+            end
+            if not guardian_continue_dodge(e, px, pz, t) then
+                local sx, sz = close_shadow and close_shadow.x or gx, close_shadow and close_shadow.z or gz
+                local sd_now = distance(px, pz, sx, sz)
+                local cur_td = guardian_min_dist(px, pz, tentacles)
+                local tx, tz, best_sc = nil, nil, -math.huge
+                -- Tentacle escape bolts 6.0-7.5u completely out of the 4.5-6.0u whip cluster in ONE decisive sprint;
+                -- shadow sidestep uses a compact radius landing cleanly at ~5.0-5.4u (well outside 3.5u claws, right inside instant counter-smack range!).
+                local truly_stunned = stunned and anim_name ~= "stun_pst"
+                local ring2_active = e.groundpound_ring2_until ~= nil and t < e.groundpound_ring2_until
+                local compact_r = close_shadow and math.max(3.0, (close_shadow.is_ruins and 5.8 or 5.3) - sd_now) or 4.2
+                local rads = tent_priority and ((truly_stunned and not ring2_active) and {4.0, 5.5, 7.0} or {6.5, 5.2, 8.0})
+                    or (truly_stunned and {math.min(4.2, compact_r), 4.2, 5.4} or {compact_r, 4.2, 5.4, 6.6})
+                local paw_winding = (anim_name == "atk_pre" or anim_name == "paw_loop") and not behind_pillar
+                local min_ag = ring2_active and 6.2 or (truly_stunned and 0 or (tent_priority and math.max(paw_winding and (dist - 0.5) or 5.5, math.min(7.5, dist + 0.5)) or (dist < 4.5 and (dist + 0.8) or 5.0)))
+                for _, pass in ipairs({1, 2, 3}) do
+                    local ag_floor = ring2_active and 6.0 or (pass == 1 and min_ag or (truly_stunned and 0 or (anim_name == "stun_pst" and 3.6 or (tent_priority and math.max(paw_winding and (dist - 1.0) or 5.2, math.min(6.0, dist + 0.2)) or math.max(4.8, math.min(5.4, dist + 0.3))))))
+                    for _, rad in ipairs(rads) do
+                        for i = 0, 15 do
+                            local ang = i * (math.pi / 8)
+                            local x, z = px + math.cos(ang) * rad, pz + math.sin(ang) * rad
+                            local not_blk = true
+                            if pass < 3 and e.blocked_dirs then
+                                local cx, cz = math.cos(ang), math.sin(ang)
+                                for _, b in ipairs(e.blocked_dirs) do
+                                    if t < b.until_t and (cx * b.dx + cz * b.dz) >= 0.70 then not_blk = false; break end
+                                end
+                            end
+                            local ds = distance(x, z, sx, sz)
+                            local dg = distance(x, z, gx, gz)
+                            local td = guardian_min_dist(x, z, tentacles)
+                            local fx, fz = px + math.cos(ang) * math.min(2.25, rad), pz + math.sin(ang) * math.min(2.25, rad)
+                            local impact_d = distance(fx, fz, sx, sz)
+                            local min_all_sh = impact_d
+                            local clears_other_sh = true
+                            for _, sh in ipairs(other_threats) do
+                                local d_sh = distance(fx, fz, sh.x, sh.z)
+                                if d_sh < min_all_sh then min_all_sh = d_sh end
+                                if sh ~= close_shadow then
+                                    local sh_d0 = distance(px, pz, sh.x, sh.z)
+                                    local body_r = math.min(2.6, math.max(1.3, sh_d0 - 0.15))
+                                    if not guardian_segment_clears(px, pz, x, z, sh.x, sh.z, body_r) or distance(x, z, sh.x, sh.z) < 2.6 then
+                                        clears_other_sh = false
+                                    end
+                                end
+                            end
+                            -- Real engine hit ranges: ruinsnightmare = 3.5 + 0.5 = 4.0u, terrorbeak/crawler = 3.0 + 0.5 = 3.5u!
+                            -- Require BOTH mid-step (fx, fz) AND destination (ds) clear of strike reach, AND Pass 1 must NEVER run straight through another shadow's body!
+                            local min_impact = (close_shadow and close_shadow.is_ruins) and 4.65 or 4.20
+                            local clears_all_atk = impact_d >= min_impact and ds >= (min_impact + 0.40)
+                            local min_atk_impact = impact_d
+                            if #atk_shadows >= 2 then
+                                for _, ash in ipairs(atk_shadows) do
+                                    local ad = distance(fx, fz, ash.x, ash.z)
+                                    local ad_end = distance(x, z, ash.x, ash.z)
+                                    local req = ash.is_ruins and 4.65 or 4.20
+                                    if ad < min_atk_impact then min_atk_impact = ad end
+                                    if ad < req or ad_end < req + 0.30 then clears_all_atk = false end
+                                end
+                            end
+                            local away_dot = (x - px) * (px - sx) + (z - pz) * (pz - sz)
+                            local not_thru_sh = (not close_shadow) or sd_now < 0.35 or away_dot >= -0.15 * rad * sd_now
+                            local clears_sh = (not close_shadow) or (pass == 1 and clears_all_atk and clears_other_sh and not_thru_sh) or (pass == 2 and not_thru_sh and ds > sd_now + 1.8 and (#atk_shadows < 2 or min_atk_impact >= 3.85)) or (pass == 3)
+                            -- Even while stunned, AG's physics capsule (2.2u) + Wilson (0.5u) = 2.70u SOLID WALL — NEVER pick an orbit chord crossing < 2.85u (stalls Wilson nose-first into AG for -10 HP)!
+                            -- NEVER drop ag_floor when AG is AWAKE (walking into AG's 5.1u bite reach triggers -20 HP x2 bites!); only allow brushing past while stunned or waking in stun_pst!
+                            local ag_body_only = (truly_stunned and not ring2_active) or (tent_priority and anim_name == "stun_pst" and not ring2_active)
+                            local clears_ag = (ag_body_only and dg >= 3.05 and guardian_segment_clears(px, pz, x, z, gx, gz, math.min(2.85, math.max(2.0, dist - 0.10))))
+                                or (not ag_body_only and dg >= ag_floor and guardian_segment_clears(px, pz, x, z, gx, gz, math.min(3.6, math.max(2.2, dist - 0.3))))
+                            -- Pass 1 & 2 require fully clear of ALL tentacles + passable midpoint; Pass 3 (multi-tentacle surround) bolts to the point maximizing min tentacle distance!
+                            local tent_ok = (pass < 3 and guardian_safe_pt(x, z, tentacles, pillars, nil, nil, nil, ax, az, ax and 20.0 or nil)
+                                and guardian_passable((px + x) * 0.5, (pz + z) * 0.5, true)
+                                and not guardian_tentacle_blocks(px, pz, x, z, tentacles))
+                                or (pass == 3 and guardian_passable(x, z, true) and guardian_pillar_clear(x, z, pillars, 2.95, 1.65)
+                                    and (not ax or (math.abs(x - ax) <= 15.2 and math.abs(z - az) <= 15.2))
+                                    and (not tent_priority or td > cur_td + 0.35))
+                            if not_blk and clears_sh and clears_ag and tent_ok
+                                and (pass == 3 or not guardian_pillar_blocks(px, pz, x, z, pillars, 1.75)) then
+                                -- NEVER trap Wilson inside a dead-end exterior corner pocket with 2+ shadows while AG is NOT charging (Attempt 199 SE corner death!)
+                                local corner_swarmed = ax and (math.abs(px - ax) > 11.5 and math.abs(pz - az) > 11.5) and #other_threats >= 2 and not charging
+                                local stays_behind_col = (not truly_stunned) and (not corner_swarmed) and behind_pillar and guardian_pillar_blocks(gx, gz, x, z, pillars) ~= nil
+                                local dl_cand = e.lantern_x and distance(x, z, e.lantern_x, e.lantern_z) or 99
+                                local near_dropped_lantern = e.lantern_x and distance(px, pz, e.lantern_x, e.lantern_z) <= 10.5
+                                    and not guardian_tentacle_danger(e.lantern_x, e.lantern_z, tentacles)
+                                local wx_out = ax and math.abs(x - ax) > 12.6
+                                local wz_out = ax and math.abs(z - az) > 12.6
+                                -- Never let exterior-corner wall_pen (-34) eject Wilson OUT from behind a safe exterior column or AWAY from his dropped lantern!
+                                local wall_pen = (stays_behind_col or (near_dropped_lantern and dl_cand <= 4.5)) and 0 or ((wx_out and wz_out) and -34 or ((wx_out or wz_out) and -16 or 0))
+                                local atk_sh_pen = (close_shadow and close_shadow.attacking and not clears_all_atk) and -90 or 0
+                                local other_sh_pen = (clears_other_sh and 0 or -48) + (not_thru_sh and 0 or -60) + atk_sh_pen
+                                local sc
+                                if tent_priority then
+                                    -- Maximize immediate exit velocity away from closest tentacle + stay clear of AG & shadows!
+                                    local exit_step = closest_tent and (distance(fx, fz, closest_tent.x, closest_tent.z) - distance(px, pz, closest_tent.x, closest_tent.z)) or 0
+                                    if truly_stunned and not ring2_active then
+                                        sc = math.min(9, td) * 3.5 + exit_step * 4.0 - math.abs(dg - 3.8) * 2.0 + math.min(6, min_all_sh) + wall_pen + other_sh_pen
+                                    else
+                                        sc = math.min(10, td) * 4.0 + exit_step * 4.5 + math.min(12, dg) * 1.3 + math.min(6, min_all_sh) * 1.5 - (ax and distance(x, z, ax, az) * 0.25 or 0) + wall_pen + other_sh_pen
+                                    end
+                                else
+                                    -- During AG stuns, orbit tangentially around AG's 3.8u melee ring in Pass 1 while strictly clearing AG's 2.7u capsule AND shadows >=4.2-4.65u!
+                                    local stun_stay_w = (pass == 1) and 2.2 or 1.2
+                                    local stun_stay = truly_stunned
+                                        and (-math.abs(dg - 3.75) * stun_stay_w)
+                                        or (math.min(12, dg) * 1.2)
+                                    -- Stand ground ON our dropped lantern (BOTH during stuns AND outside stuns!): dodge AROUND the lantern within <=4.2u
+                                    -- so Wilson stays lit, dismisses shadows from the lantern, and can scoop the lantern immediately instead of dodging away into darkness!
+                                    local lantern_tether = 0
+                                    if near_dropped_lantern then
+                                        if dl_cand <= 4.2 then
+                                            lantern_tether = 40.0 - dl_cand * 2.5
+                                        else
+                                            lantern_tether = -12.0 * (dl_cand - 4.2)
+                                        end
+                                    end
+                                    -- SGruinsnightmare lunges straight forward at 20 u/s for ~5.5u! Reward perpendicular sidestep off its dash line instead of running straight away!
+                                    local dash_perp_b = 0
+                                    if close_shadow and close_shadow.is_ruins and close_shadow.attacking then
+                                        local rdx, rdz = px - sx, pz - sz
+                                        local rl = math.max(0.1, math.sqrt(rdx * rdx + rdz * rdz))
+                                        local rux, ruz = rdx / rl, rdz / rl
+                                        local mvx, mvz = math.cos(ang), math.sin(ang)
+                                        local sin_perp = math.abs(mvx * (-ruz) + mvz * rux)
+                                        dash_perp_b = sin_perp * 18.0
+                                    end
+                                    local lit_b = (close_shadow and not close_shadow.is_ruins and pt_ambient_lit(x, z)) and 6.0 or 0
+                                    -- When fighting shadows behind a column, stay tightly inside cover instead of bolting out into the open!
+                                    local cover_stay_b = lantern_tether
+                                    if not truly_stunned and stays_behind_col then
+                                        local cover_w = (anim_name == "atk_pre" or anim_name == "paw_loop") and 42.0 or 16.0
+                                        cover_stay_b = cover_stay_b + cover_w
+                                    end
+                                    -- Hard-avoid active tentacles even on evade_shadow Pass 3 (Attempt 192 648.2s lethal 11->0 HP tentacle whip!)
+                                    local sh_tent_pen = (pass == 3 and (guardian_tentacle_danger(x, z, tentacles) or guardian_tentacle_blocks(px, pz, x, z, tentacles))) and -110 or (math.min(8, td) * 1.8)
+                                    local ds_term = (close_shadow and not close_shadow.is_ruins and #atk_shadows <= 1 and rad == compact_r)
+                                        and (-math.abs(ds - 5.2) * 1.2) or (ds * 0.6)
+                                    sc = min_all_sh * 4.0 + min_atk_impact * 3.5 + impact_d * 2.0 + ds_term + dash_perp_b + lit_b + cover_stay_b + sh_tent_pen + stun_stay - (ax and distance(x, z, ax, az) * 0.25 or 0) + wall_pen + other_sh_pen
+                                end
+                                if sc > best_sc then tx, tz, best_sc = x, z, sc end
+                            end
+                        end
+                        if tx then break end
+                    end
+                    if tx then break end
+                end
+                if not tx then
+                    tx, tz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, stunned and 4.5 or 10.0, phase2, nil, nil, ax, az, e, t, other_threats)
+                end
+                local hold_t = tent_priority and 0.70 or 0.64
+                guardian_commit_move(e, px, pz, tx, tz, t, hold_t, true, pillars, tentacles, ax, az, tent_priority and "tentacle" or "shadow")
+                e.dodge_was_atk = tent_priority or (close_shadow and close_shadow.attacking == true) or false
+            end
+            return
+        end
+        -- Passive safe bait: NEVER walk TOWARD a 7 u/s Terrorbeak! If a ready shadow is already closing inside 4.8u when safe & lit,
+        -- simply hold ground with Ham Bat equipped so it swings at 3.5u -> step out cleanly -> instant counter-smack!
+        if baitable_shadow and not close_shadow and not in_tentacle then
+            phase(e, "hunt_shadow", "hold ground to bait approaching shadow swing cleanly")
+            local weapon, equipped = api.weapon(false, "minotaur")
+            if weapon and (not equipped or (hands and (hands.prefab == "torch" or hands.prefab == "lantern"))) then
+                if t >= (e.weapon_retry or 0) then
+                    e.weapon_retry = t + 0.25
+                    dispatch(e, api.equip_weapon, weapon)
+                end
+                return
+            end
+            if player:HasTag("moving") then api.stop() end
+            return
+        end
+        -- Priority 2: STUNNED — 100% of stun_loop goes to Ham Bat DPS, EXCEPT NEVER walk through / dance in the middle of 2+ unbaited shadows
+        -- (Attempt 189 191s, 209s, 252s, 388s: -68 HP from dancing inside 2 Crawlers / Beak+Crawler on AG's stun ring!).
+        -- While AG is stunned & harmless, peel cleanly to 6.5..9.5u to separate & dismiss/kill crowded shadows, then smash AG safely!
+        local stun_crowd_cnt, stun_crowd_very_close = 0, 0
+        for _, sh in ipairs(other_threats) do
+            if sh.is_beak or sh.is_crawl then
+                local guid = sh.entity.GUID
+                local on_cd = (not sh.attacking) and (e.beak_punish_until[guid] or 0) > (t + 0.45)
+                local sd_p = distance(px, pz, sh.x, sh.z)
+                local sd_g = distance(gx, gz, sh.x, sh.z)
+                if not on_cd and (sd_p <= 4.4 or sd_g <= 4.8) then
+                    stun_crowd_cnt = stun_crowd_cnt + 1
+                    if sd_p <= 3.3 then stun_crowd_very_close = stun_crowd_very_close + 1 end
+                end
+            end
+        end
+        local stun_ring_swarmed = (stun_crowd_very_close >= 2) or (stun_crowd_cnt >= 2 and dist > 5.0)
+        local dark_combo_blocks_stun = (not near_ground_light_now) and (hands and hands.prefab == "lantern")
+            and dist > 5.0 and near_beak_count >= 1 and near_shadow_total >= 2
+            and (function()
+                for _, sh in ipairs(other_threats) do
+                    if sh.is_beak and not sh.is_ruins and distance(px, pz, sh.x, sh.z) <= 4.2 then return true end
+                end
+                return false
+            end)()
+        -- IGNORE stunned AG and FINISH live Terrorbeaks first when:
+        --   (a) Wilson already dropped his lantern nearby (<=7.5u) and AG stunned in the dark (>5.5u from lantern), OR
+        --   (b) Phase 2 AG stunned far away (dist > 7.5u) with any live Terrorbeak while Wilson is lit, OR
+        --   (c) 2+ Terrorbeaks are swarming while AG stunned > 5.0u away!
+        -- Prevents breaking off Terrorbeak pursuit during stuns or sprinting 20u through 2 Terrorbeaks (Attempt 198 421-448s!).
+        local stay_at_lantern_beak = (beak_count >= 1 or (near_shadow_total >= 2 and phase2))
+            and e.lantern_x and distance(px, pz, e.lantern_x, e.lantern_z) <= 7.5
+            and distance(gx, gz, e.lantern_x, e.lantern_z) > 5.5
+            and not pt_ambient_lit(gx, gz)
+            and not guardian_tentacle_danger(e.lantern_x, e.lantern_z, tentacles)
+        local stun_beak_lit = near_ground_light_now or (beak_count >= 2 and hands and (hands.prefab == "lantern" or hands.prefab == "torch"))
+        local finish_beaks_during_stun = beak_count >= 1 and stun_beak_lit
+            and ((phase2 and dist > 7.5) or (beak_count >= 2 and dist > 5.0))
+        if stunned and (stay_at_lantern_beak or finish_beaks_during_stun) and anim_name ~= "stun_pst" then
+            phase(e, "hunt_shadow", stay_at_lantern_beak and "stay at dropped lantern during AG stun to finish Terrorbeak" or "finish live Terrorbeak(s) while AG is harmlessly stunned")
+            local weapon, equipped = api.weapon(false, "minotaur")
+            if weapon and (not equipped or (hands and (hands.prefab == "torch" or hands.prefab == "lantern"))) then
+                if t >= (e.weapon_retry or 0) then
+                    e.weapon_retry = t + 0.25
+                    dispatch(e, api.equip_weapon, weapon)
+                end
+                return
+            end
+            if stay_at_lantern_beak and distance(px, pz, e.lantern_x, e.lantern_z) > 3.6 then
+                local sx, sz = guardian_steer_around_pillar(px, pz, e.lantern_x, e.lantern_z, pillars, tentacles, ax, az)
+                move(e, sx, sz, not player:HasTag("moving"), true)
+            elseif player:HasTag("moving") then
+                api.stop()
+            end
+            return
+        end
+        if stunned and (dark_combo_blocks_stun or (anim_name ~= "stun_pst" and stun_ring_swarmed)) then
+            -- If our dropped lantern is right nearby (<=8.5u) and clear of tentacles, NEVER peel away to a distant flower_cave and abandon the lantern!
+            -- Stand ground ON the lantern, fight/dismiss shadows around it, and scoop it before stun ends!
+            if e.lantern_x and distance(px, pz, e.lantern_x, e.lantern_z) <= 8.5 and not guardian_tentacle_danger(e.lantern_x, e.lantern_z, tentacles) then
+                phase(e, "hunt_shadow", "stand ground on dropped lantern during stun to fight shadows and keep lantern")
+                local weapon, equipped = api.weapon(false, "minotaur")
+                if weapon and (not equipped or (hands and (hands.prefab == "torch" or hands.prefab == "lantern"))) then
+                    if t >= (e.weapon_retry or 0) then
+                        e.weapon_retry = t + 0.25
+                        dispatch(e, api.equip_weapon, weapon)
+                    end
+                    return
+                end
+                if distance(px, pz, e.lantern_x, e.lantern_z) > 3.0 then
+                    local sx, sz = guardian_steer_around_pillar(px, pz, e.lantern_x, e.lantern_z, pillars, tentacles, ax, az)
+                    move(e, sx, sz, not player:HasTag("moving"), true)
+                elseif player:HasTag("moving") then
+                    api.stop()
+                end
+                return
+            end
+            -- Peel cleanly out of the 2-shadow stun mosh pit into a lit open spot (6.5..10u) while AG is stunned to separate & dismiss shadows!
+            phase(e, "hunt_shadow", "peel out of crowded shadows during stun to clear them safely")
+            if e.dodge_kind ~= "dark_combo" or not guardian_continue_dodge(e, px, pz, t) then
+                local bx, bz, bsc = nil, nil, -math.huge
+                for _, l in ipairs(arena_lights) do
+                    if l and l.x and l.z and l.radius and l.radius >= 2.2 then
+                        local dl = distance(px, pz, l.x, l.z)
+                        local dg_l = distance(l.x, l.z, gx, gz)
+                        if dl >= 2.5 and dl <= 14.0 and dg_l >= 5.5
+                            and guardian_safe_pt(l.x, l.z, tentacles, pillars, nil, nil, nil, ax, az, ax and 13.5 or nil)
+                            and not guardian_tentacle_blocks(px, pz, l.x, l.z, tentacles) then
+                            local sh_pen = 0
+                            for _, sh in ipairs(other_threats) do
+                                local sh_d0 = distance(px, pz, sh.x, sh.z)
+                                if not guardian_segment_clears(px, pz, l.x, l.z, sh.x, sh.z, math.min(2.8, math.max(0.5, sh_d0 - 0.1))) then sh_pen = sh_pen - 55 end
+                                if distance(l.x, l.z, sh.x, sh.z) < 4.2 then sh_pen = sh_pen - 35 end
+                            end
+                            local sc = 25 - dl + sh_pen
+                            if sc > bsc then bx, bz, bsc = l.x, l.z, sc end
+                        end
+                    end
+                end
+                if not bx then
+                    bx, bz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 8.5, false, nil, nil, ax, az, e, t, other_threats)
+                end
+                if bx then guardian_commit_move(e, px, pz, bx, bz, t, 0.55, true, pillars, tentacles, ax, az, "dark_combo") end
+            end
+            return
+        elseif stunned then
+            e.leap_pre_at, e.leap_dodge_x, e.leap_dodge_z = nil, nil, nil
+            e.dodge_tx, e.dodge_tz, e.dodge_until = nil, nil, nil
+            phase(e, "punish_stun", "Ancient Guardian is stunned")
+            -- Stay outside GroundPound Ring 2 (5.35u!) for full 0.55s after jump_atk_loop lands (across stun_jump_pre -> stun_loop!)
+            if e.groundpound_ring2_until and t < e.groundpound_ring2_until and dist < 6.2 then
+                if dist < 5.95 then
+                    local rx, rz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 7.2, false, nil, nil, ax, az, e, t, other_threats)
+                    if rx then
+                        if not e.ring2_escaped_at or (not player:HasTag("moving") and t >= e.ring2_escaped_at + 0.14) then
+                            e.move_retry = 0
+                            e.ring2_escaped_at = t
+                        end
+                        move(e, rx, rz, true, true)
+                    end
+                elseif player:HasTag("moving") then
+                    api.stop()
+                end
+                return
+            end
+            local attack_reach = player.replica.combat:GetAttackRangeWithWeapon() + mob:GetPhysicsRadius(0)
+            local own_range = math.max(1.5, attack_reach - 0.15)
+            local function stun_melee_ring_pt(ring_r)
+                local r = math.max(2.5, ring_r)
+                local mx = gx + (px - gx) / math.max(0.1, dist) * r
+                local mz = gz + (pz - gz) / math.max(0.1, dist) * r
+                local direct_sh_blk = false
+                for _, sh in ipairs(other_threats) do
+                    local sh_d0 = distance(px, pz, sh.x, sh.z)
+                    if not guardian_segment_clears(px, pz, mx, mz, sh.x, sh.z, math.min(2.5, math.max(1.2, sh_d0 - 0.1)))
+                        or distance(mx, mz, sh.x, sh.z) < 2.2 then
+                        direct_sh_blk = true; break
+                    end
+                end
+                if direct_sh_blk or not guardian_pillar_clear(mx, mz, pillars, 2.95, 1.85) or guardian_pillar_blocks(px, pz, mx, mz, pillars, 1.75)
+                    or guardian_tentacle_danger(mx, mz, tentacles) or guardian_tentacle_blocks(px, pz, mx, mz, tentacles) then
+                    local bmx, bmz, bsc = nil, nil, -math.huge
+                    for i = 0, 15 do
+                        local ang = i * (math.pi / 8)
+                        local cx, cz = gx + math.cos(ang) * r, gz + math.sin(ang) * r
+                        if guardian_safe_pt(cx, cz, tentacles, pillars, nil, nil, nil, ax, az, ax and 21.5 or nil, true)
+                            and not guardian_tentacle_danger(cx, cz, tentacles) then
+                            local blk = guardian_pillar_blocks(px, pz, cx, cz, pillars, 1.75) and -8.0 or 0.0
+                            local tblk = guardian_tentacle_blocks(px, pz, cx, cz, tentacles) and -12.0 or 0.0
+                            local sh_blk = 0.0
+                            for _, sh in ipairs(other_threats) do
+                                local sh_d0 = distance(px, pz, sh.x, sh.z)
+                                if not guardian_segment_clears(px, pz, cx, cz, sh.x, sh.z, math.min(2.5, math.max(1.2, sh_d0 - 0.1))) then sh_blk = sh_blk - 18.0 end
+                                if distance(cx, cz, sh.x, sh.z) < 2.5 then sh_blk = sh_blk - 12.0 end
+                            end
+                            local hyst = (e.stun_ring_x and distance(cx, cz, e.stun_ring_x, e.stun_ring_z) < 2.4) and 2.5 or 0.0
+                            local sc = -distance(px, pz, cx, cz) + blk + tblk + sh_blk + hyst
+                            if sc > bsc then bmx, bmz, bsc = cx, cz, sc end
+                        end
+                    end
+                    if bmx then mx, mz = bmx, bmz end
+                end
+                e.stun_ring_x, e.stun_ring_z = mx, mz
+                return mx, mz
+            end
+            -- Wait briefly for an in-flight lantern drop to replicate before equipping Ham Bat!
+            if e.lantern_drop_wait and t < e.lantern_drop_wait then return end
+            -- CanEntitySeeTarget checks light at AG's center (gx, gz)! If Wilson is on a flower_cave rim while AG stunned in pitch darkness,
+            -- server GetAttackTarget returns nil -> empty-air swings! Drop lantern so BOTH Wilson AND AG are brightly lit!
+            local mob_lit = (not mob.IsInLight or mob:IsInLight())
+                and (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, mob))
+            local stun_lit = near_ground_light_now and mob_lit
+            -- Drop lantern straight from hands OR inventory right at Wilson's feet inside melee reach — ONLY if >= 0.85s of stun remains and we haven't already picked it up on this stun!
+            local drop_r = math.max(4.6, own_range + 0.75)
+            local enough_stun_for_drop = (not e.stun_no_redrop) and ((not e.stun_end_at) or ((e.stun_end_at - t) >= 0.85))
+            if anim_name ~= "stun_pst" and enough_stun_for_drop and not stun_lit and not ground_lantern_x and dist <= drop_r
+                and api.guardian_drop_lantern and t >= (e.lantern_drop_retry or 0) then
+                if api.guardian_drop_lantern() then
+                    e.lantern_drop_wait = t + 0.35
+                    e.lantern_drop_retry = t + 0.6
+                    event("guardian_light_dropped", {x = px, z = pz})
+                    return
+                end
+            end
+            if anim_name ~= "stun_pst" and enough_stun_for_drop and not mob_lit and dist <= drop_r
+                and (not hands or (hands.prefab ~= "lantern" and hands.prefab ~= "torch"))
+                and not any_close_shadow and api.light and t >= (e.light_retry or 0) then
+                local torch_cnt = api.guardian_item_count and api.guardian_item_count("torch") or 0
+                local can_craft_torch = api.guardian_item_count
+                    and (api.guardian_item_count("cutgrass") >= 2 and api.guardian_item_count("twigs") >= 2)
+                if (not e.lantern_x and can_craft_torch) or (torch_cnt >= 2) then
+                    e.light_retry = t + 0.5
+                    local ok, lit = pcall(api.light)
+                    if ok and lit then return end
+                end
+            end
+            if hands and hands.prefab == "lantern" then
+                if stun_lit then
+                    -- Both Wilson and AG are in stationary/ambient light — skip dropping lantern and swap straight to Ham Bat!
+                elseif anim_name ~= "stun_pst" and enough_stun_for_drop and not ground_lantern_x and dist <= drop_r then
+                    return
+                elseif dist <= drop_r then
+                    -- Too little stun left (<0.85s) to drop+recover lantern safely in darkness: peel early toward next pillar instead of freezing motionless!
+                    local rx, rz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 9.5, phase2, nil, nil, ax, az, e, t, other_threats)
+                    if rx then move(e, rx, rz, true, true) end
+                    return
+                else
+                    -- Walk cleanly around any blocking pillar_ruins directly to AG's melee ring while holding the lit lantern!
+                    local mx, mz = stun_melee_ring_pt(own_range - 0.25)
+                    local sx, sz = guardian_steer_around_pillar(px, pz, mx, mz, pillars, tentacles, ax, az)
+                    move(e, sx, sz, true, true)
+                    return
+                end
+            elseif hands and hands.prefab == "torch" then
+                if e.toss_pending_until then
+                    if t < e.toss_pending_until then
+                        -- Let the 0.55s native TOSS action finish without cancelling it via equip_weapon!
+                        return
+                    end
+                    e.toss_pending_until = nil
+                end
+                local torch_cnt = api.guardian_item_count and api.guardian_item_count("torch") or 0
+                local can_craft_torch = api.guardian_item_count
+                    and (api.guardian_item_count("cutgrass") >= 2 and api.guardian_item_count("twigs") >= 2)
+                local can_toss_torch = (not e.lantern_x and can_craft_torch) or (torch_cnt >= 2)
+                if stun_lit then
+                    -- Both Wilson and AG are in stationary/ambient light (flower_cave, glowberry, nearby lantern, or tossed torch) — swap straight to Ham Bat!
+                elseif anim_name == "stun_pst" or not enough_stun_for_drop then
+                    if dist <= drop_r then
+                        local rx, rz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 9.5, phase2, nil, nil, ax, az, e, t, other_threats)
+                        if rx then move(e, rx, rz, true, true) end
+                    end
+                    return
+                elseif not can_toss_torch and not pt_ambient_lit(gx, gz) then
+                    -- Down to LAST torch with lantern dropped and AG in darkness: NEVER ping-pong across dist=drop_r!
+                    -- Walk straight to recover dropped lantern from ANY dist; only craft/retreat if lantern is tentacle-blocked or absent!
+                    if e.lantern_x and not guardian_tentacle_danger(e.lantern_x, e.lantern_z, tentacles) then
+                        local sx, sz = guardian_steer_around_pillar(px, pz, e.lantern_x, e.lantern_z, pillars, tentacles, ax, az)
+                        move(e, sx, sz, true, true)
+                    elseif can_craft_torch and not any_attacking_shadow and not any_close_shadow and not in_tentacle
+                        and api.guardian_craft_torch and t >= (e.torch_craft_at or 0) then
+                        e.torch_craft_at = t + 2.0
+                        local pre_tc = api.guardian_item_count and api.guardian_item_count("torch") or 0
+                        if api.guardian_craft_torch(2) then
+                            e.torch_crafting_until = t + 0.85
+                            e.torch_craft_pre_cnt = pre_tc
+                            return
+                        end
+                    elseif dist <= drop_r + 1.5 then
+                        local rx, rz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 9.5, phase2, nil, nil, ax, az, e, t, other_threats)
+                        if rx then move(e, rx, rz, true, true) end
+                    end
+                    return
+                elseif dist > drop_r then
+                    -- Approach stunned AG's melee ring FIRST (either we can toss torch on arrival OR AG is in flower_cave light!)
+                    local mx, mz = stun_melee_ring_pt(own_range - 0.25)
+                    local sx, sz = guardian_steer_around_pillar(px, pz, mx, mz, pillars, tentacles, ax, az)
+                    move(e, sx, sz, true, true)
+                    return
+                else
+                    -- Inside melee reach of stunned AG in darkness while holding torch with >=2 torches (or no dropped lantern + grass/twigs):
+                    if can_toss_torch and not any_close_shadow and api.guardian_toss_torch and t >= (e.toss_retry or 0) then
+                        if api.guardian_toss_torch() then
+                            e.toss_retry = t + 1.5
+                            e.toss_pending_until = t + 0.70
+                            e.toss_x, e.toss_z = px, pz
+                            return
+                        else
+                            e.toss_retry = t + 0.25
+                        end
+                    end
+                    -- Still holding torch outside stationary light (toss on cooldown or shadow nearby): don't swap to hambat into darkness!
+                    return
+                end
+            end
+            local weapon, equipped = api.weapon(false, "minotaur")
+            if weapon and (not equipped or (hands and (hands.prefab == "torch" or hands.prefab == "lantern"))) then
+                if t >= (e.weapon_retry or 0) then
+                    e.weapon_retry = t + 0.25
+                    dispatch(e, api.equip_weapon, weapon)
+                end
+                -- NEVER waste swings hitting AG with a 10-dmg lantern or torch! Wait 1 tick for Ham Bat to equip.
+                return
+            end
+            attack_reach = player.replica.combat:GetAttackRangeWithWeapon() + mob:GetPhysicsRadius(0)
+            own_range = math.max(1.5, attack_reach - 0.05)
+            local approaching = dist > own_range
+            if approaching then
+                -- In Phase 2 with active tentacles: NEVER stall in move() when already at/within server melee reach (4.20u)!
+                -- Only search the safe melee ring when > attack_reach + 0.05 AND the direct approach actually hits a tentacle!
+                if #tentacles > 0 and dist > attack_reach + 0.05 then
+                    local direct_ux, direct_uz = (px - gx) / math.max(0.1, dist), (pz - gz) / math.max(0.1, dist)
+                    local direct_mx, direct_mz = gx + direct_ux * (attack_reach - 0.25), gz + direct_uz * (attack_reach - 0.25)
+                    local direct_clear = not guardian_tentacle_blocks(px, pz, direct_mx, direct_mz, tentacles)
+                        and not guardian_tentacle_danger(direct_mx, direct_mz, tentacles)
+                    if not direct_clear then
+                        local best_x, best_z, best_d = nil, nil, math.huge
+                        for _, pass_ag in ipairs({true, false}) do
+                            for _, r_off in ipairs({0.20, 0.40}) do
+                                for i = 0, 23 do
+                                    local ang = i * (math.pi / 12)
+                                    local cx, cz = gx + math.cos(ang) * (attack_reach - r_off), gz + math.sin(ang) * (attack_reach - r_off)
+                                    if guardian_safe_pt(cx, cz, tentacles, pillars, nil, nil, nil, ax, az, ax and 21.5 or nil)
+                                        and not guardian_tentacle_danger(cx, cz, tentacles)
+                                        and (not pass_ag or guardian_segment_clears(px, pz, cx, cz, gx, gz, 2.0)) then
+                                        local dp = distance(px, pz, cx, cz)
+                                        if dp < best_d then best_x, best_z, best_d = cx, cz, dp end
+                                    end
+                                end
+                                if best_x then break end
+                            end
+                            if best_x then break end
+                        end
+                        if best_x and best_d >= 0.45 then
+                            local sx, sz = guardian_steer_around_pillar(px, pz, best_x, best_z, pillars, tentacles, ax, az)
+                            move(e, sx, sz, true, true)
+                            return
+                        elseif not best_x then
+                            local rx, rz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 8.5, phase2, nil, nil, ax, az, e, t, other_threats)
+                            if rx then move(e, rx, rz, true, true) end
+                            return
+                        end
+                    end
+                end
+                -- Pick the closest pillar-clear point on stunned Guardian's 3.85u melee ring so Wilson arcs directly into solid hit range!
+                local mx, mz = stun_melee_ring_pt(own_range - 0.30)
+                local sx, sz = guardian_steer_around_pillar(px, pz, mx, mz, pillars, tentacles, ax, az)
+                if distance(sx, sz, mx, mz) > 0.5 then
+                    move(e, sx, sz, true, true)
+                    return
+                elseif dist > own_range + 0.65 then
+                    move(e, mx, mz, true, true)
+                    return
+                end
+            end
+            -- Native DST server-side attack chaining (`PlayerController:OnRemoteAttackButton` -> `chainattack_cb`!):
+            -- Sending RPC.AttackButton ONCE while `attack` tag is active arms `chainattack_cb` on the server so the next swing
+            -- fires on exact Frame 13 (0.433s = 2.31 swings/s) with ZERO client roundtrip delay or walk-cancel penalty!
+            local in_atk = player:HasTag("attack")
+            local can_send = approaching and (t >= (e.next_attack or 0))
+                or (not approaching and not in_atk and t >= (e.next_attack or 0) and not player.replica.combat:InCooldown())
+                or (not approaching and in_atk and t >= (e.chain_arm_at or 0))
+            if can_send then
+                if dispatch(e, api.attack_held, mob, approaching) then
+                    e.attempts = (e.attempts or 0) + 1
+                    if e.phase2_seen then e.p2_swings = (e.p2_swings or 0) + 1 end
+                    if in_atk and not approaching then
+                        e.chain_arm_at = t + 0.36
+                    else
+                        e.next_attack = t + (approaching and 0.30 or 0.25)
+                        e.chain_arm_at = t + 0.14
+                    end
+                end
+            end
+            return
+        end
+        e.stun_ring_x, e.stun_ring_z = nil, nil
+        -- Priority 3: LEAP ATTACK (Phase 2) — sidestep right after 1.00s target lock to force 3.6s self-stun!
+        if anim_name == "jump_atk_pre" then
+            if not e.leap_pre_at then
+                e.leap_pre_at = t
+                e.leap_dodge_x, e.leap_dodge_z, e.leap_dodge_sent_at = nil, nil, nil
+            end
+            local elapsed = e.leap_pre_fresh and (t - e.leap_pre_at) or math.max(t - e.leap_pre_at, (anim_frame or 0) / 30)
+            -- SGminotaur.lua: leap_attack_pre locks targetpos at EXACTLY t=1.00s, leaps at 1.50s, GroundPounds at 1.97s (+2u overshoot, 4.0u radius).
+            -- Hold until t=1.02s (RIGHT AFTER lock!), then sprint 6.0u strictly perpendicular -> 100% miss + 3.6s land_stun!
+            if elapsed < 1.02 then
+                phase(e, "bait_leap", "hold medium range until 1.00s leap target lock")
+                local near_leap_shadow = false
+                for _, sh in ipairs(other_threats) do
+                    if distance(px, pz, sh.x, sh.z) <= 8.5 then near_leap_shadow = true; break end
+                end
+                if near_leap_shadow then
+                    -- NEVER freeze with api.stop() during 0..1.00s jump_atk_pre when shadows are closing (causes -10x2 Terrorbeak/Nightmarebeak burst!)
+                    if e.dodge_kind ~= "leap_kite" or not guardian_continue_dodge(e, px, pz, t) then
+                        local tx, tz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, math.max(9.5, math.min(12.5, dist)), false, nil, nil, ax, az, e, t, other_threats)
+                        if tx then guardian_commit_move(e, px, pz, tx, tz, t, 0.35, true, pillars, tentacles, ax, az, "leap_kite") end
+                    end
+                elseif dist < 6.2 then
+                    -- Never use guardian_radial inside 6.2u (can pick a point on the opposite side of AG and walk straight into AG's chest!)
+                    local tx, tz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 8.5, false, nil, nil, ax, az, e, t, other_threats)
+                    if tx then move(e, tx, tz, true, true) end
+                elseif dist > 11.5 then
+                    local tx, tz = guardian_radial(gx, gz, 8.5, gx, gz, tentacles, pillars, 8.5, true, anchor_x, anchor_z, ax, az)
+                    if tx then move(e, tx, tz, false) end
+                elseif player:HasTag("moving") then
+                    api.stop()
+                end
+            else
+                phase(e, "dodge_leap", "sprint perpendicular after 1.00s lock to trigger 3.6s land_stun")
+                local fresh_dodge = false
+                -- Compute the leap escape ONCE right after 1.00s lock — NEVER re-roll a 2nd dodge on arrival (which boomerangs 180 deg back into AG's landing!)
+                if not e.leap_dodge_x then
+                    local dx, dz = px - gx, pz - gz
+                    local len = math.max(0.1, math.sqrt(dx * dx + dz * dz))
+                    local ux, uz = dx / len, dz / len
+                    -- Perpendicular + diagonal-under-arc (NEVER +ux when dist>=7.2 — AG leaps +2.0u PAST lock pos so +ux walks straight into landing!)
+                    -- Keep compact 6.0-8.2u candidates so pillars/walls never reject all candidates; strongly prefer open interior over arena cliff walls!
+                    local cands, cands_fallback
+                    if dist < 7.2 then
+                        cands = {
+                            {px - uz * 6.8 + ux * 3.0, pz + ux * 6.8 + uz * 3.0},
+                            {px + uz * 6.8 + ux * 3.0, pz - ux * 6.8 + uz * 3.0},
+                            {px - uz * 7.5, pz + ux * 7.5},
+                            {px + uz * 7.5, pz - ux * 7.5},
+                            {px - uz * 5.0 + ux * 5.0, pz + ux * 5.0 + uz * 5.0},
+                            {px + uz * 5.0 + ux * 5.0, pz - ux * 5.0 + uz * 5.0},
+                            {px + ux * 7.0, pz + uz * 7.0},
+                        }
+                        local under_arc = {
+                            {px - uz * 6.8 - ux * 3.0, pz + ux * 6.8 - uz * 3.0},
+                            {px + uz * 6.8 - ux * 3.0, pz - ux * 6.8 - uz * 3.0},
+                            {px - uz * 5.2 - ux * 4.5, pz + ux * 5.2 - uz * 4.5},
+                            {px + uz * 5.2 - ux * 4.5, pz - ux * 5.2 - uz * 4.5},
+                        }
+                        cands_fallback = under_arc
+                    else
+                        cands = {
+                            {px - uz * 7.5 - ux * 3.2, pz + ux * 7.5 - uz * 3.2},
+                            {px + uz * 7.5 - ux * 3.2, pz - ux * 7.5 - uz * 3.2},
+                            {px - uz * 6.8 - ux * 3.0, pz + ux * 6.8 - uz * 3.0},
+                            {px + uz * 6.8 - ux * 3.0, pz - ux * 6.8 - uz * 3.0},
+                            {px - uz * 7.5, pz + ux * 7.5},
+                            {px + uz * 7.5, pz - ux * 7.5},
+                            {px - uz * 5.2 - ux * 4.5, pz + ux * 5.2 - uz * 4.5},
+                            {px + uz * 5.2 - ux * 4.5, pz - ux * 5.2 - uz * 4.5},
+                            {px - uz * 6.0, pz + ux * 6.0},
+                            {px + uz * 6.0, pz - ux * 6.0},
+                        }
+                    end
+                    local lx_gp, lz_gp = px + ux * 2.0, pz + uz * 2.0
+                    local bx, bz, bscore = nil, nil, -math.huge
+                    -- Pass 1: dodge clear of BOTH leap GroundPound AND tentacles; Pass 2: ignore tentacles (dodging 100-dmg leap > 5.2u blood drop!)
+                    -- For close-range (<7.2u) leaps: only fall back to under-arc (-ux) interior escape if every away/perp candidate is blocked OR forced onto a cliff wall (>13.8u)!
+                    local cand_sets = cands_fallback and {cands, cands_fallback} or {cands}
+                    for set_idx, cset in ipairs(cand_sets) do
+                        local prev_corner = bx and ax and (math.abs(bx - ax) > 13.8 or math.abs(bz - az) > 13.8)
+                        if set_idx == 2 and bx and not prev_corner then break end
+                        for _, check_tent in ipairs({true, false}) do
+                            for _, c in ipairs(cset) do
+                                local ok_pt = check_tent
+                                    and (guardian_safe_pt(c[1], c[2], tentacles, pillars, nil, nil, nil, ax, az, ax and 19.5 or nil)
+                                        and not guardian_tentacle_blocks(px, pz, c[1], c[2], tentacles))
+                                    or (guardian_passable(c[1], c[2], true) and guardian_pillar_clear(c[1], c[2], pillars, 2.95, 1.65)
+                                        and (not ax or (math.abs(c[1] - ax) <= 15.6 and math.abs(c[2] - az) <= 15.6)))
+                                local in_interior = (not ax) or (math.abs(c[1] - ax) <= 13.8 and math.abs(c[2] - az) <= 13.8)
+                                if ok_pt and (set_idx == 1 or in_interior) and not guardian_pillar_blocks(px, pz, c[1], c[2], pillars, 1.75)
+                                    and guardian_segment_clears(px, pz, c[1], c[2], gx, gz, math.min(2.3, math.max(1.5, dist - 0.1))) then
+                                    -- Strongly prefer sprinting into the open arena interior over pinning against a cliff wall or corner!
+                                    local ex = ax and math.abs(c[1] - ax) > 12.6
+                                    local ez = ax and math.abs(c[2] - az) > 12.6
+                                    local cpen = (ex and ez) and -44 or ((ex or ez) and -22 or 0)
+                                    local tent_pen = (not check_tent and (guardian_tentacle_blocks(px, pz, c[1], c[2], tentacles) or guardian_tentacle_danger(c[1], c[2], tentacles))) and -90 or 0
+                                    local sh_pen = 0
+                                    for _, sh in ipairs(other_threats) do
+                                        if not guardian_segment_clears(px, pz, c[1], c[2], sh.x, sh.z, 3.2) then sh_pen = sh_pen - 28 end
+                                        if distance(c[1], c[2], sh.x, sh.z) < 3.5 then sh_pen = sh_pen - 12 end
+                                    end
+                                    local gp_sep = distance(c[1], c[2], lx_gp, lz_gp)
+                                    local sc = gp_sep * 2.2 - distance(c[1], c[2], anchor_x, anchor_z) * 0.25 + math.min(10, guardian_min_dist(c[1], c[2], tentacles)) + cpen + tent_pen + sh_pen
+                                    if sc > bscore then bx, bz, bscore = c[1], c[2], sc end
+                                end
+                            end
+                            if bx and (set_idx == 2 or not (ax and (math.abs(bx - ax) > 13.8 or math.abs(bz - az) > 13.8))) then break end
+                        end
+                    end
+                    if not bx then bx, bz = guardian_radial(px, pz, 7.5, lx_gp, lz_gp, {}, pillars, 8.5, false, anchor_x, anchor_z, ax, az) end
+                    if bx then bx, bz = guardian_steer_around_pillar(px, pz, bx, bz, pillars, tentacles, ax, az, true) end
+                    e.leap_dodge_x, e.leap_dodge_z = bx, bz
+                    e.leap_prog_x, e.leap_prog_z, e.leap_prog_at = px, pz, t
+                    fresh_dodge = true
+                end
+                if e.leap_dodge_x and distance(px, pz, e.leap_dodge_x, e.leap_dodge_z) > 0.8 then
+                    -- Detect genuine solid-obstacle wedge during dodge_leap (>=0.45s & <0.25u while mv=true — NEVER false-trigger on 180-250ms live RTT like Attempt 194!)
+                    local leap_stuck = false
+                    if not fresh_dodge and player:HasTag("moving") and e.leap_prog_at and (t - e.leap_prog_at) >= 0.45 then
+                        if distance(px, pz, e.leap_prog_x, e.leap_prog_z) < 0.25 then
+                            local bdx, bdz = e.leap_dodge_x - px, e.leap_dodge_z - pz
+                            local bl = math.max(0.1, math.sqrt(bdx * bdx + bdz * bdz))
+                            local bux, buz = bdx / bl, bdz / bl
+                            local rbx, rbz, rbsc = nil, nil, -math.huge
+                            for _, sgn in ipairs({1, -1}) do
+                                for _, step in ipairs({6.5, 5.0}) do
+                                    local rx = px + (-buz) * sgn * step + bux * 1.2
+                                    local rz = pz + bux * sgn * step + buz * 1.2
+                                    if guardian_passable(rx, rz, true) and guardian_pillar_clear(rx, rz, pillars, 2.85, 1.65)
+                                        and not guardian_pillar_blocks(px, pz, rx, rz, pillars, 1.65)
+                                        and (not ax or (math.abs(rx - ax) <= 15.5 and math.abs(rz - az) <= 15.5)) then
+                                        local sc = distance(rx, rz, gx, gz) * 1.2 - (ax and distance(rx, rz, ax, az) * 0.5 or 0)
+                                        if sc > rbsc then rbx, rbz, rbsc = rx, rz, sc end
+                                    end
+                                end
+                            end
+                            if rbx then
+                                e.leap_dodge_x, e.leap_dodge_z = rbx, rbz
+                                leap_stuck = true
+                            end
+                        end
+                        e.leap_prog_x, e.leap_prog_z, e.leap_prog_at = px, pz, t
+                    end
+                    if fresh_dodge or leap_stuck or (t >= (e.leap_dodge_sent_at or 0) + 0.10 and not player:HasTag("moving")) then
+                        e.move_retry = 0
+                        local sx, sz = guardian_steer_around_pillar(px, pz, e.leap_dodge_x, e.leap_dodge_z, pillars, tentacles, ax, az, true)
+                        if move(e, sx, sz, true, true) then
+                            e.leap_dodge_sent_at = t
+                        end
+                    end
+                elseif e.leap_dodge_x and player:HasTag("moving") then
+                    api.stop()
+                end
+            end
+            return
+        end
+        e.leap_pre_at = nil
+        if anim_name == "jump_atk_loop" then
+            phase(e, "dodge_leap_air", "stay clear of leap groundpound")
+            if e.leap_dodge_x and distance(px, pz, e.leap_dodge_x, e.leap_dodge_z) > 0.8 then
+                local air_stuck = false
+                if player:HasTag("moving") and e.leap_prog_at and (t - e.leap_prog_at) >= 0.45 then
+                    if distance(px, pz, e.leap_prog_x, e.leap_prog_z) < 0.25 then
+                        local bdx, bdz = e.leap_dodge_x - px, e.leap_dodge_z - pz
+                        local bl = math.max(0.1, math.sqrt(bdx * bdx + bdz * bdz))
+                        local bux, buz = bdx / bl, bdz / bl
+                        local rbx, rbz, rbsc = nil, nil, -math.huge
+                        for _, sgn in ipairs({1, -1}) do
+                            for _, step in ipairs({6.0, 4.5}) do
+                                local rx = px + (-buz) * sgn * step + bux * 1.0
+                                local rz = pz + bux * sgn * step + buz * 1.0
+                                if guardian_passable(rx, rz, true) and guardian_pillar_clear(rx, rz, pillars, 2.85, 1.65)
+                                    and not guardian_pillar_blocks(px, pz, rx, rz, pillars, 1.65)
+                                    and (not ax or (math.abs(rx - ax) <= 15.5 and math.abs(rz - az) <= 15.5)) then
+                                    local sc = distance(rx, rz, gx, gz) * 1.2 - (ax and distance(rx, rz, ax, az) * 0.5 or 0)
+                                    if sc > rbsc then rbx, rbz, rbsc = rx, rz, sc end
+                                end
+                            end
+                        end
+                        if rbx then e.leap_dodge_x, e.leap_dodge_z = rbx, rbz; air_stuck = true end
+                    end
+                    e.leap_prog_x, e.leap_prog_z, e.leap_prog_at = px, pz, t
+                end
+                if air_stuck or (t >= (e.leap_dodge_sent_at or 0) + 0.10 and not player:HasTag("moving")) then
+                    e.move_retry = 0
+                    local sx, sz = guardian_steer_around_pillar(px, pz, e.leap_dodge_x, e.leap_dodge_z, pillars, tentacles, ax, az, true)
+                    if move(e, sx, sz, true, true) then e.leap_dodge_sent_at = t end
+                end
+            elseif not e.leap_dodge_x then
+                e.leap_dodge_x, e.leap_dodge_z = guardian_radial(px, pz, 7.0, gx, gz, tentacles, pillars, 8.5, false, anchor_x, anchor_z, ax, az)
+                if e.leap_dodge_x then
+                    e.leap_prog_x, e.leap_prog_z, e.leap_prog_at = px, pz, t
+                    e.move_retry = 0
+                    local sx, sz = guardian_steer_around_pillar(px, pz, e.leap_dodge_x, e.leap_dodge_z, pillars, tentacles, ax, az, true)
+                    if move(e, sx, sz, true, true) then e.leap_dodge_sent_at = t end
+                end
+            end
+            return
+        end
+        e.leap_dodge_x, e.leap_dodge_z, e.leap_dodge_sent_at, e.leap_prog_at = nil, nil, nil, nil
+        -- Priority 4: CHARGE WINDUP & CHARGE — hide behind a READY long-runway (>=6.5u) pillar for full stun;
+        -- otherwise commit a clean 1.5s perpendicular sprint (9u!) so Guardian whiffs past and resets runway!
+        e.pillar_cd = e.pillar_cd or {}
+        if anim_name == "atk_pre" or anim_name == "paw_loop" then
+            phase(e, "bait_pillar_charge", "position behind pillar during charge windup")
+            if not e.paw_at then e.paw_at = t end
+            local paw_left = math.max(0.0, 1.45 - (t - e.paw_at))
+            local best_hx, best_hz, best_score, best_p_guid = nil, nil, -math.huge, nil
+            for _, p in ipairs(pillars) do
+                if p.barrier and p.d_guardian >= 3.5 then
+                    local time_to_pillar = paw_left + (p.d_guardian / 17.0)
+                    -- minotaur.lua: pillar_ruins has 20s recentlycharged, BUT STILL 100% PHYSICALLY STOPS AG'S CHARGE WITH ZERO DAMAGE!
+                    -- NEVER abandon a column we are ALREADY behind, hugging, or standing directly in front of (Attempt 191 245.4s: 4.5u in front of NW column -> wrap behind it instead of dodging sideways into AG!)
+                    local already_p = guardian_pillar_blocks(gx, gz, px, pz, pillars) == p
+                    local hugging_p = p.d_player <= 4.6 and p.d_guardian >= 3.8
+                    -- Wrap around a column directly behind Wilson when caught at the start of paw_loop (paw_left >= 1.15s);
+                    -- once committed (prev_dive_p), NEVER drop commitment as dist grows past p.d_guardian while rounding the pillar shoulder!
+                    local prev_dive_p = (e.dive_pillar_guid == p.entity.GUID)
+                    local in_front_col = p.d_player <= 4.8 and p.d_guardian > dist + 1.5 and paw_left >= 1.15
+                    local wrap_p = in_front_col or (prev_dive_p and p.d_player <= 5.5 and paw_left >= 0.20)
+                    local ready_at_impact = (t + time_to_pillar) >= (e.pillar_cd[p.entity.GUID] or 0)
+                    local hx, hz = nil, nil
+                    if ready_at_impact or already_p or hugging_p or wrap_p then hx, hz = guardian_pillar_hide(p, gx, gz, tentacles, pillars, ax, az) end
+                    local d_hide = hx and distance(px, pz, hx, hz) or 999
+                    local committed_p = prev_dive_p and d_hide <= (wrap_p and 8.2 or 4.6)
+                    -- AG locks its charge heading at t=launch (paw_left=0), NOT at impact! Wilson MUST reach cover BEFORE launch!
+                    local dive_lag = (player:HasTag("moving") or committed_p or hugging_p or wrap_p) and 0.16 or 0.28
+                    local dive_cap = p.permanent and (dist < 10.5 and 5.0 or 6.6) or (dist < 10.5 and 5.6 or 7.2)
+                    local detour = (hx and guardian_pillar_blocks(px, pz, hx, hz, pillars, 1.75)) and (wrap_p and 0.6 or (p.permanent and 2.2 or 1.1)) or 0.0
+                    local max_dive = already_p and 12.5
+                        or (wrap_p and math.min(8.6, paw_left * 5.8 + (prev_dive_p and 1.15 or 0.45))
+                        or (hugging_p and math.max(6.4, dive_cap)
+                        or math.min(dive_cap, math.max(0, (paw_left - dive_lag) * 5.6) + (committed_p and 0.30 or 0.25))))
+                    local tent_blocks_dive = hx and (not already_p) and guardian_tentacle_blocks(px, pz, hx, hz, tentacles) ~= nil
+                    local sh_atk_blocks_dive = false
+                    if hx and not already_p then
+                        for _, sh in ipairs(other_threats) do
+                            if sh.attacking and not guardian_segment_clears(px, pz, hx, hz, sh.x, sh.z, 3.6) then
+                                sh_atk_blocks_dive = true; break
+                            end
+                        end
+                    end
+                    local ag_dive_clr = p.permanent and 4.8 or math.min(4.4, math.max(3.4, dist - 0.5))
+                    if hx and not tent_blocks_dive and not sh_atk_blocks_dive and (d_hide + detour) <= max_dive and (already_p or guardian_segment_clears(px, pz, hx, hz, gx, gz, ag_dive_clr)) then
+                        local ready = t >= (e.pillar_cd[p.entity.GUID] or 0)
+                        -- SGminotaur stun_dur = clamp(charge_sec * 6.0, 1.5, 6.0); STRONGLY prefer ready stun columns, while STILL holding cover on cd columns we're already behind!
+                        local runway = math.min(28, p.d_guardian * 1.5)
+                        local fallen_b = (not p.permanent) and 24 or 0
+                        local light_b = pt_ambient_lit(hx, hz) and 10 or 0
+                        local corner_pen = (ax and (math.abs(hx - ax) > 13.5 or math.abs(hz - az) > 13.5)) and -10 or 0
+                        local sh_pen = 0
+                        for _, sh in ipairs(other_threats) do
+                            if not guardian_segment_clears(px, pz, hx, hz, sh.x, sh.z, 3.0) then sh_pen = sh_pen - 6 end
+                        end
+                        local tent_pen = guardian_tentacle_blocks(px, pz, hx, hz, tentacles) and -24 or 0
+                        local commit_b = (committed_p or already_p or hugging_p or in_front_col) and 18 or 0
+                        local cd_b = ready_at_impact and (ready and 55 or 35) or -15
+                        local sc = cd_b + runway + fallen_b + light_b + corner_pen + sh_pen + tent_pen + commit_b - d_hide * 1.1
+                        if sc > best_score then best_hx, best_hz, best_score, best_p_guid = hx, hz, sc, p.entity.GUID end
+                    end
+                end
+            end
+            if best_hx then
+                e.dive_pillar_guid = best_p_guid
+                e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+                if distance(px, pz, best_hx, best_hz) > 0.8 then
+                    local sx, sz = guardian_steer_around_pillar(px, pz, best_hx, best_hz, pillars, tentacles, ax, az)
+                    move(e, sx, sz, true, true)
+                elseif player:HasTag("moving") then api.stop() end
+            else
+                e.dive_pillar_guid = nil
+                -- Stage 1 (paw_elapsed < 1.30s): maximize launch distance away from AG without telegraphing our sideways turn to AG's canrotate!
+                -- Stage 2 (paw_elapsed >= 1.30s — 0.16..0.20s before launch): snap sharply onto theta*=69.3 deg right as ram_angle locks!
+                local paw_elapsed = t - e.paw_at
+                local near_paw_shadow = false
+                for _, sh in ipairs(other_threats) do
+                    local thr = (sh.is_beak or sh.is_ruins) and 13.0 or 10.0
+                    if distance(px, pz, sh.x, sh.z) <= thr then near_paw_shadow = true; break end
+                end
+                local near_wall_open = ax and (math.abs(px - ax) > 11.5 or math.abs(pz - az) > 11.5)
+                if paw_elapsed < 1.30 and dist >= 18.0 and not near_wall_open then
+                    if near_paw_shadow then
+                        -- NEVER stand still with api.stop() when a 7 u/s Terrorbeak is closing! Kite shadows smoothly at dist >= 15.0u until 1.30s launch snap!
+                        if e.dodge_kind ~= "charge_hold" or not guardian_continue_dodge(e, px, pz, t) then
+                            local bx, bz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, math.max(18.0, dist), false, nil, nil, ax, az, e, t, other_threats)
+                            if bx then guardian_commit_move(e, px, pz, bx, bz, t, 0.40, true, pillars, tentacles, ax, az, "charge_hold") end
+                        end
+                    elseif player:HasTag("moving") then
+                        e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+                        api.stop()
+                    end
+                else
+                    local want_kind = (paw_elapsed < 1.30) and "charge_open" or "charge_perp"
+                    if e.dodge_kind ~= want_kind or not guardian_continue_dodge(e, px, pz, t) then
+                        local bx, bz, sign = guardian_perp_dodge(px, pz, gx, gz, tentacles, pillars, nil, nil, ax, az, 15.0, e.orbit_sign or 1, other_threats, want_kind == "charge_open")
+                        e.orbit_sign = sign
+                        if not bx then bx, bz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 15.5, false, nil, nil, ax, az, e, t, other_threats) end
+                        guardian_commit_move(e, px, pz, bx, bz, t, want_kind == "charge_open" and 1.25 or 2.4, true, pillars, tentacles, ax, az, want_kind, gx, gz)
+                    end
+                end
+            end
+            return
+        end
+        e.paw_at = nil
+        e.dive_pillar_guid = nil
+        if anim_name == "atk" then
+            -- AG locks his charge ray permanently at launch! NEVER abort an active sidestep_charge to hold_behind_pillar mid-charge,
+            -- AND ALWAYS hold behind ANY physical barrier pillar blocking an active charge — EXCEPT release immediately if AG's actual locked charge
+            -- trajectory already missed or passed the pillar (prevents freezing motionless in a corner with shadows; Attempt 199 +284s death!).
+            local blocker = (not e.atk_sidestepping) and guardian_pillar_blocks(gx, gz, px, pz, pillars) or nil
+            if blocker and e.atk_start_gx then
+                local cdx, cdz = gx - e.atk_start_gx, gz - e.atk_start_gz
+                local clen = math.sqrt(cdx * cdx + cdz * cdz)
+                if clen >= 3.0 then
+                    local cvx, cvz = cdx / clen, cdz / clen
+                    local along = (blocker.x - gx) * cvx + (blocker.z - gz) * cvz
+                    local perp = math.abs((blocker.x - gx) * (-cvz) + (blocker.z - gz) * cvx)
+                    if along < -1.0 or perp > (blocker.permanent and 3.85 or 3.25) then
+                        blocker = nil
+                        e.hold_pillar_until = nil
+                    end
+                end
+            end
+            if blocker and blocker.barrier then
+                e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+                e.hold_pillar_until = t + 0.35
+                phase(e, "hold_behind_pillar", "pillar physically blocks active charge")
+                local hx, hz = guardian_pillar_hide(blocker, gx, gz, tentacles, pillars, ax, az)
+                if hx and distance(px, pz, hx, hz) > 0.5 then move(e, hx, hz, true, true)
+                elseif player:HasTag("moving") then api.stop() end
+            elseif not e.atk_sidestepping and e.hold_pillar_until and t < e.hold_pillar_until and dist >= 5.0 then
+                -- Brief hysteresis so Wilson doesn't step out from behind a pillar mid-charge
+                if player:HasTag("moving") then api.stop() end
+            else
+                e.atk_sidestepping = true
+                phase(e, "sidestep_charge", "committed perpendicular sidestep of unblocked charge")
+                -- NEVER ride a stale "shadow" or "charge_open" dodge into an active 17 u/s charge, AND NEVER keep running into AG's nose
+                -- if AG has already charged past/near our dodge destination (Attempt 189 403.9s -20 HP bite at dist=3.9u)!
+                local dodge_runs_into_ag = false
+                if e.dodge_tx and dist < 7.0 then
+                    local dd = distance(px, pz, e.dodge_tx, e.dodge_tz)
+                    if dd > 0.3 then
+                        local dot_ag = ((e.dodge_tx - px) * (gx - px) + (e.dodge_tz - pz) * (gz - pz)) / (dd * math.max(0.1, dist))
+                        if dot_ag > 0.45 or distance(e.dodge_tx, e.dodge_tz, gx, gz) < math.min(5.2, dist - 0.3) then
+                            dodge_runs_into_ag = true
+                        end
+                    end
+                end
+                if e.dodge_kind ~= "charge_perp" or dodge_runs_into_ag then
+                    e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+                end
+                if not guardian_continue_dodge(e, px, pz, t) then
+                    -- Lock perpendicular escape side for the entire active charge so hitting a cliff edge NEVER reverses 180 deg back across AG's charge line (Attempt 190 346.8s -20 HP gore)!
+                    local bx, bz, sign = guardian_perp_dodge(px, pz, gx, gz, tentacles, pillars, nil, nil, ax, az, 11.0, e.atk_dodge_side or e.orbit_sign or 1, other_threats, false, e.atk_dodge_side)
+                    if bx then
+                        e.atk_dodge_side = e.atk_dodge_side or sign
+                        e.orbit_sign = sign
+                        guardian_commit_move(e, px, pz, bx, bz, t, 0.95, true, pillars, tentacles, ax, az, "charge_perp", gx, gz)
+                    elseif e.atk_dodge_side then
+                        -- Already on our committed side near the cliff edge: run straight away/parallel along the cliff OR hold safely clear — NEVER reverse back into AG!
+                        local dx_a, dz_a = px - gx, pz - gz
+                        local dl_a = math.max(0.1, math.sqrt(dx_a * dx_a + dz_a * dz_a))
+                        local ux_a, uz_a = dx_a / dl_a, dz_a / dl_a
+                        local sx_c, sz_c = px + ux_a * 4.5, pz + uz_a * 4.5
+                        if guardian_passable(sx_c, sz_c, true) and guardian_pillar_clear(sx_c, sz_c, pillars, 2.95, 1.65) then
+                            guardian_commit_move(e, px, pz, sx_c, sz_c, t, 0.60, true, pillars, tentacles, ax, az, "charge_perp", gx, gz)
+                        elseif player:HasTag("moving") then
+                            api.stop()
+                        end
+                    else
+                        bx, bz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 11.0, false, nil, nil, ax, az, e, t, other_threats)
+                        guardian_commit_move(e, px, pz, bx, bz, t, 0.95, true, pillars, tentacles, ax, az, "charge_perp", gx, gz)
+                    end
+                end
+            end
+            return
+        end
+        e.atk_dodge_side = nil
+        -- Carry lit lantern ONLY when outside permanent flower_cave / glow / ground light; when safely lit, keep Ham Bat in hand!
+        if not stunned and not ambient_lit and (not hands or hands.prefab ~= "lantern") and api.guardian_equip_lantern and t >= (e.weapon_retry or 0) then
+            if api.guardian_equip_lantern() then
+                e.weapon_retry = t + 0.4
+            end
+        elseif not stunned and ambient_lit and hands and hands.prefab == "lantern" and t >= (e.weapon_retry or 0) then
+            local weapon = api.weapon(false, "minotaur")
+            if weapon then
+                e.weapon_retry = t + 0.4
+                dispatch(e, api.equip_weapon, weapon)
+            end
+        end
+        -- Priority 5: Bite / Gore / Stun Recovery / Too Close — NEVER cancel an active retreat at dist=6.8!
+        -- Hold retreat until dist >= 9.5 (or behind a READY pillar) so Guardian ALWAYS gets a long charge runway!
+        local already_blocked = guardian_pillar_blocks(gx, gz, px, pz, pillars) ~= nil
+        local retreat_stop = phase2 and 8.5 or 10.0
+        local retreat_start = phase2 and 6.4 or 7.2
+        local active_bite = (anim_name == "bite" and (anim_frame or 0) < 16) or anim_name == "gore"
+        local retreating = e.dodge_tx and t < (e.dodge_until or 0) and dist < retreat_stop and not already_blocked
+        if retreating or (active_bite and dist < 6.8)
+            or anim_name == "stun_pst" or anim_name == "jump_atk_pst"
+            or dist < 5.4 or (dist < retreat_start and not already_blocked) then
+            phase(e, "evade_melee", "escape Guardian melee range")
+            -- On an active bite/gore inside 6.5u, IMMEDIATELY break any stale/wall-hugging dodge and sprint straight out of 5.5u bite reach!
+            if active_bite and dist < 6.5 and (e.dodge_kind ~= "bite_escape" or (e.dodge_tx and distance(e.dodge_tx, e.dodge_tz, gx, gz) < 7.5)) then
+                e.dodge_tx, e.dodge_tz, e.dodge_until, e.dodge_kind = nil, nil, nil, nil
+            end
+            if dist < retreat_stop and not guardian_continue_dodge(e, px, pz, t) then
+                local tx, tz = nil, nil
+                if dist >= 5.6 and not (active_bite and dist < 6.5) and not (dist < 5.5 and #other_threats > 0) then
+                    local best_sc = -math.huge
+                    for _, p in ipairs(pillars) do
+                        local ready = t >= (e.pillar_cd[p.entity.GUID] or 0)
+                        if p.barrier and ready and p.d_guardian >= (p.permanent and 7.5 or 3.8) then
+                            local hx, hz = guardian_pillar_hide(p, gx, gz, tentacles, pillars, ax, az)
+                            local min_hx_ag = p.permanent and math.max(7.5, dist + 0.5) or math.max(6.8, dist + 0.5)
+                            if hx and not guardian_tentacle_blocks(px, pz, hx, hz, tentacles)
+                                and guardian_segment_clears(px, pz, hx, hz, gx, gz, 5.2)
+                                and distance(hx, hz, gx, gz) >= min_hx_ag then
+                                local sh_pen = 0
+                                for _, sh in ipairs(other_threats) do
+                                    if not guardian_segment_clears(px, pz, hx, hz, sh.x, sh.z, 3.0) then sh_pen = sh_pen - 15 end
+                                end
+                                local tent_pen = guardian_tentacle_blocks(px, pz, hx, hz, tentacles) and -24 or 0
+                                local fallen_b = (not p.permanent) and 22 or 0
+                                local sc = math.min(22, p.d_guardian * 1.15) + fallen_b - distance(px, pz, hx, hz) * 0.85 + sh_pen + tent_pen
+                                if sc > best_sc then tx, tz, best_sc = hx, hz, sc end
+                            end
+                        end
+                    end
+                end
+                if not tx then tx, tz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 10.5, phase2, e.lantern_x, e.lantern_z, ax, az, e, t, other_threats) end
+                guardian_commit_move(e, px, pz, tx, tz, t, active_bite and 0.65 or 0.95, true, pillars, tentacles, ax, az, active_bite and "bite_escape" or "melee")
+            end
+            return
+        end
+        e.dodge_tx, e.dodge_tz, e.dodge_until = nil, nil, nil
+        -- Priority 6: Neutral positioning (ALWAYS fight back to recover any safely AG-clear dropped lantern — never leave it behind for shadows!)
+        if e.lantern_x and not in_tentacle
+            and distance(e.lantern_x, e.lantern_z, gx, gz) >= 5.8
+            and not guardian_tentacle_danger(e.lantern_x, e.lantern_z, tentacles)
+            and guardian_segment_clears(px, pz, e.lantern_x, e.lantern_z, gx, gz, 5.2) then
+            local dl = distance(px, pz, e.lantern_x, e.lantern_z)
+            if dl > 2.5 and dl <= 32.0 then
+                phase(e, "recover_lantern", "fight back to dropped lantern and retrieve it")
+                local sx, sz = guardian_steer_around_pillar(px, pz, e.lantern_x, e.lantern_z, pillars, tentacles, ax, az)
+                move(e, sx, sz, not player:HasTag("moving"), true)
+                return
+            end
+        end
+        if dist > 23.0 then
+            phase(e, "reengage", "close distance back into Guardian arena")
+            local sx, sz = guardian_steer_around_pillar(px, pz, gx, gz, pillars, tentacles, ax, az)
+            move(e, sx, sz, false)
+            return
+        end
+        -- Priority 5.8: Terrorbeak OR 2+ Nightmare Creatures Clearing Focus!
+        -- 1 Crawling Horror alone -> ignore (falls through to position_pillar_bait);
+        -- ANY Terrorbeak/Nightmarebeak OR 2+ nightmare creatures of ANY kind -> clear them in lit open interior while maintaining safe >=13.0u distance from AG (or pillar cover)!
+        if focus_clear_shadows and dist >= 7.5 then
+            local focus_sh, focus_d = nil, math.huge
+            for _, sh in ipairs(other_threats) do
+                if sh.can_hit and not sh.is_ruins and (sh.is_beak or (near_shadow_total >= 2 and sh.is_crawl)) then
+                    local sd = distance(px, pz, sh.x, sh.z) - (sh.is_beak and 3.0 or 0)
+                    if sd < focus_d then focus_sh, focus_d = sh, sd end
+                end
+            end
+            if focus_sh then
+                local fsd = distance(px, pz, focus_sh.x, focus_sh.z)
+                local in_interior = (not ax) or (math.abs(px - ax) <= 11.8 and math.abs(pz - az) <= 11.8)
+                -- Just finished dodging an active shadow strike to 4.4..6.0u: hold ready 0.2s for Frame 16 to pass so clear_shadow fires immediately!
+                if focus_sh.attacking and fsd >= 4.4 and fsd <= 6.2 and (dist >= 11.5 or behind_pillar) and not in_tentacle then
+                    phase(e, "hunt_shadow", "hold at 4.5-6u for shadow swing to whiff before counter-attack")
+                    if player:HasTag("moving") then api.stop() end
+                    return
+                end
+                -- Check whether a 2nd shadow is currently too close to safely stand & bait focus_sh
+                local second_crowding = false
+                for _, osh in ipairs(other_threats) do
+                    if osh ~= focus_sh then
+                        local oguid = osh.entity.GUID
+                        local o_on_cd = (not osh.attacking) and (e.beak_punish_until[oguid] or 0) > (t + 0.45)
+                        local od = distance(px, pz, osh.x, osh.z)
+                        if osh.attacking or ((osh.is_beak or osh.is_ruins) and not o_on_cd and od <= 6.8) or (not o_on_cd and od <= 3.6) then
+                            second_crowding = true; break
+                        end
+                    end
+                end
+                -- Safe behind a column (>=7.5u from AG) in the dark: DROP LANTERN behind cover (or eat glowberry if lantern dropped far away)
+                -- so Wilson equips Ham Bat and kills the shadows right here from safety instead of dancing in the dark middle of the arena!
+                if behind_pillar and dist >= 7.5 and not near_ground_light_now
+                    and not any_attacking_shadow and not in_tentacle
+                    and (#tentacles == 0 or guardian_min_dist(px, pz, tentacles) >= 6.4) then
+                    if not ground_lantern_x and api.guardian_drop_lantern and t >= (e.lantern_drop_retry or 0) then
+                        if api.guardian_drop_lantern() then
+                            phase(e, "hunt_shadow", "drop lantern behind safe column to fight shadows with Ham Bat")
+                            e.lantern_drop_wait = t + 0.35
+                            e.lantern_drop_retry = t + 0.8
+                            event("guardian_light_dropped", {x = px, z = pz})
+                            return
+                        end
+                    elseif ground_lantern_x and distance(px, pz, ground_lantern_x, ground_lantern_z) > 6.5
+                        and (api.guardian_item_count and api.guardian_item_count("wormlight_lesser") or 0) > 0
+                        and api.guardian_eat and t >= (e.glow_retry or 0) then
+                        local pre_gc = api.guardian_item_count("wormlight_lesser")
+                        local ate = api.guardian_eat("wormlight_lesser")
+                        if ate == true or ate == "wait" then
+                            phase(e, "hunt_shadow", "eat glowberry behind safe column to fight shadows with Ham Bat")
+                            e.glow_retry = t + 1.2
+                            e.glow_eating_until = t + 1.0
+                            e.glow_pre_cnt = pre_gc
+                            return
+                        end
+                    end
+                end
+                if near_ground_light_now and ((in_interior and dist >= 12.5) or (behind_pillar and dist >= 7.5))
+                    and (#tentacles == 0 or guardian_min_dist(px, pz, tentacles) >= 6.4) and not second_crowding then
+                    -- Safely behind a lit column OR in a lit interior far from AG: hold cover with Ham Bat ready -> bait -> dodge -> SMACK until DEAD!
+                    -- Do NOT leave column cover to chase Crawlers into the middle of the arena — let them walk into our lit safe spot!
+                    phase(e, "hunt_shadow", behind_pillar and "hold lit column cover to bait and clear nightmare creatures" or "hold safe lit spot to bait and clear nightmare creatures")
+                    local weapon, equipped = api.weapon(false, "minotaur")
+                    if weapon and (not equipped or (hands and (hands.prefab == "torch" or hands.prefab == "lantern"))) then
+                        if t >= (e.weapon_retry or 0) then
+                            e.weapon_retry = t + 0.25
+                            dispatch(e, api.equip_weapon, weapon)
+                        end
+                        return
+                    end
+                    if player:HasTag("moving") then api.stop() end
+                    return
+                end
+                -- Get to SAFETY FIRST: behind a column (>=8.5u from AG, strongly preferring off-cooldown & lit columns!) OR a genuinely LIT flower_cave (>=13.5u from AG)!
+                -- NEVER send Wilson into unlit middle-of-arena circles to dance in the dark!
+                local cand_pts = {}
+                for _, p in ipairs(pillars) do
+                    if p.barrier and p.d_guardian >= 5.5 then
+                        local hx, hz = guardian_pillar_hide(p, gx, gz, tentacles, pillars, ax, az)
+                        if hx and distance(hx, hz, gx, gz) >= 8.5 then
+                            local p_ready = t >= (e.pillar_cd and e.pillar_cd[p.entity.GUID] or 0)
+                            cand_pts[#cand_pts + 1] = {hx, hz, true, p_ready}
+                        end
+                    end
+                end
+                for _, l in ipairs(arena_lights) do
+                    if l and l.x and l.z and l.radius and l.radius >= 2.2 then
+                        cand_pts[#cand_pts + 1] = {l.x, l.z, false, false}
+                    end
+                end
+                if e.lantern_x then cand_pts[#cand_pts + 1] = {e.lantern_x, e.lantern_z, false, false} end
+                local bx, bz, bsc = nil, nil, -math.huge
+                for _, c in ipairs(cand_pts) do
+                    local x, z, is_pillar_spot, p_ready = c[1], c[2], c[3], c[4]
+                    local dg = distance(x, z, gx, gz)
+                    local min_dg = is_pillar_spot and 8.5 or 13.5
+                    local box_lim = is_pillar_spot and 16.6 or 12.2
+                    if dg >= min_dg and distance(px, pz, x, z) >= 1.5
+                        and guardian_safe_pt(x, z, tentacles, pillars, nil, nil, nil, ax, az, ax and box_lim or nil, is_pillar_spot)
+                        and not guardian_tentacle_blocks(px, pz, x, z, tentacles)
+                        and guardian_segment_clears(px, pz, x, z, gx, gz, 6.2) then
+                        local sh_pen = 0
+                        for _, sh in ipairs(other_threats) do
+                            local sh_d0 = distance(px, pz, sh.x, sh.z)
+                            if not guardian_segment_clears(px, pz, x, z, sh.x, sh.z, math.min(2.8, math.max(1.3, sh_d0 - 0.1))) then sh_pen = sh_pen - 45 end
+                            if distance(x, z, sh.x, sh.z) < 3.5 then sh_pen = sh_pen - 20 end
+                        end
+                        local lit_b = pt_ambient_lit(x, z) and 30 or 0
+                        local pil_b = is_pillar_spot and (p_ready and 48 or 24) or 0
+                        local dist_pen = distance(px, pz, x, z) * 0.75
+                        local ag_b = math.min(18, dg) * 1.2
+                        local sc = lit_b + pil_b + ag_b - dist_pen + sh_pen
+                        if sc > bsc then bx, bz, bsc = x, z, sc end
+                    end
+                end
+                if bx then
+                    phase(e, "hunt_shadow", "get behind safe column or lit spot to clear nightmare creatures")
+                    local sx, sz = guardian_steer_around_pillar(px, pz, bx, bz, pillars, tentacles, ax, az)
+                    move(e, sx, sz, not player:HasTag("moving"), true)
+                    return
+                end
+            end
+        end
+        do
+            -- Unified single-pass column baiting: NEVER hard-exclude nearby fallen columns (>= 3.5u from AG)!
+            -- Smoothly prefer longer runways (longer stun up to 6s) AND strongly favor landed fallen columns (zero falling rocks, interior lit, clears arena clutter!),
+            -- while keeping safe permanent-pillar clearance (5.2u) so bulky room pillars never cause early corner gores!
+            local best_hx, best_hz, best_score = nil, nil, -math.huge
+            local ideal_runway = phase2 and 14.0 or 14.5
+            local perm_runs = phase2 and {9.5, 6.5} or {9.0, 6.0}
+            -- minotaur.lua: chargecount < 0.30s bounces with zero-stun light_stun ("hit")! Reject nose-to-column (<5.2u) on Pass 1 so AG gets a real stun runway!
+            for pass_i, perm_min in ipairs(perm_runs) do
+                for _, p in ipairs(pillars) do
+                    local ready = t >= (e.pillar_cd[p.entity.GUID] or 0)
+                    local min_d = p.permanent and perm_min or (pass_i == 1 and 5.2 or 3.8)
+                    if p.barrier and ready and p.d_guardian >= min_d then
+                        local hx, hz = guardian_pillar_hide(p, gx, gz, tentacles, pillars, ax, az)
+                        -- AG walks at 5.0 u/s toward Wilson! Static 5.2u clearance collapses into a 3.8u face-bite (Attempt 191 142.0s)!
+                        -- Require wide 7.4u/6.4u clearance around awake AG AND never walk straight toward AG within 10u!
+                        local ag_clr = p.permanent and math.min(7.4, math.max(5.2, dist - 0.3)) or math.min(6.4, math.max(4.5, dist - 0.3))
+                        local walks_toward_ag = false
+                        if hx and dist < 10.5 then
+                            local dh = distance(px, pz, hx, hz)
+                            if dh > 1.0 then
+                                local dot_ag = ((hx - px) * (gx - px) + (hz - pz) * (gz - pz)) / (dh * math.max(0.1, dist))
+                                if dot_ag > 0.45 then walks_toward_ag = true end
+                            end
+                        end
+                        if hx and not walks_toward_ag and not guardian_tentacle_blocks(px, pz, hx, hz, tentacles) and guardian_segment_clears(px, pz, hx, hz, gx, gz, ag_clr) then
+                            -- Smoothly reward longer runways without hard-excluding nearby fallen columns!
+                            local runway = p.permanent and (22 - math.abs(p.d_guardian - ideal_runway) * 1.0)
+                                or math.min(24.0, p.d_guardian * 1.6)
+                            local fallen_b = (not p.permanent) and 24 or 0
+                            local light_bias = (pt_ambient_lit(hx, hz) and 14 or 0) + (e.lantern_x and -distance(hx, hz, e.lantern_x, e.lantern_z) * 1.1 or 0)
+                            local corner_pen = (ax and (math.abs(hx - ax) > 13.5 or math.abs(hz - az) > 13.5)) and -10 or 0
+                            local sh_pen = 0
+                            for _, sh in ipairs(other_threats) do
+                                if not guardian_segment_clears(px, pz, hx, hz, sh.x, sh.z, 3.0) then sh_pen = sh_pen - 28 end
+                            end
+                            local tent_pen = guardian_tentacle_blocks(px, pz, hx, hz, tentacles) and -24 or 0
+                            local sc = runway + fallen_b + light_bias + corner_pen + sh_pen + tent_pen - distance(px, pz, hx, hz) * 0.85
+                            if sc > best_score then best_hx, best_hz, best_score = hx, hz, sc end
+                        end
+                    end
+                end
+                if best_hx then break end
+            end
+            if best_hx then
+                phase(e, "position_pillar_bait", "rotate to next off-cooldown pillar for Phase 1 stun")
+                if distance(px, pz, best_hx, best_hz) > 1.0 then
+                    local sx, sz = guardian_steer_around_pillar(px, pz, best_hx, best_hz, pillars, tentacles, ax, az)
+                    move(e, sx, sz, not player:HasTag("moving"), true)
+                elseif player:HasTag("moving") then api.stop() end
+            else
+                phase(e, "evade_melee", "all pillars on cooldown; maintain safe spacing")
+                if dist < 8.5 then
+                    local tx, tz = guardian_retreat(px, pz, gx, gz, tentacles, pillars, 10.0, false, nil, nil, ax, az, e, t, other_threats)
+                    if tx then move(e, tx, tz, dist < 7.0 or not player:HasTag("moving"), true) end
+                elseif player:HasTag("moving") then
+                    api.stop()
+                end
+            end
+        end
+    end
+
     function self:update()
         if not self.owner_id and not self.armed and not self.encounter then return end
         if api.lifecycle() ~= "in_game" then self:cancel("Player left the active world", "failed"); return end
@@ -1980,7 +4803,8 @@ DST_MCP_Combat = function(api)
                 end
             end
         end
-        if evade_falling_debris(px, pz, t) then return end
+        -- Ignore minor earthquake rock cave-ins during the Ancient Guardian fight so they never interrupt positioning or stuns!
+        if not (self.encounter and self.encounter.prefab == "minotaur") and evade_falling_debris(px, pz, t) then return end
         local previous=self.last_lantern_target and G.Ents[self.last_lantern_target]
         if previous and api.visible(previous) and player:GetDistanceSqToInst(previous)>5^2 then
             self.cleared_shadow,self.last_lantern_target=previous.GUID,nil
@@ -2035,6 +4859,10 @@ DST_MCP_Combat = function(api)
             if not e then return end
         end
         local primary = G.Ents[e.target_id]
+        if e.prefab == "minotaur" and e.job and e.job.target_id == e.target_id then
+            guardian_step(e, primary, player, px, pz, t)
+            return
+        end
         local short_hunt = e.policy_hunt or e.job and e.job.short_hunt
         local obscured = short_hunt and (not primary or not api.visible(primary) or primary:HasTag("noattack"))
         if short_hunt and e.prefab=="mole" and obscured and not e.disengaging and t<e.deadline then

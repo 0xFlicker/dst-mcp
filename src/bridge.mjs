@@ -4,7 +4,7 @@ import { PlaySessions } from './play.mjs';
 import { recordEdgeLanding, observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
-const gameplay = new Set(['move_to', 'follow_cave_edge', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'cook_meat', 'cook_green_cap', 'cook_blue_cap', 'refuel_lantern', 'feed_beefalo', 'play_pan_flute']);
+const gameplay = new Set(['move_to', 'follow_cave_edge', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'cook_meat', 'cook_green_cap', 'cook_blue_cap', 'refuel_lantern', 'feed_beefalo', 'play_pan_flute', 'loot_container']);
 const walkingActions = new Set(['move_to', 'harvest', 'work', 'open_tumbleweed', 'wormhole_travel']);
 const cavePorts = { surface: 10999, caves: 11000 }; // Owned Master and Caves server templates.
 const otherShard = shard => shard === 'surface' ? 'caves' : 'surface';
@@ -34,6 +34,7 @@ export class GameBridge {
     this.disengage = null;
     this.viewerMapEnabled = true;
     this.viewerCameraEnabled = true;
+    this.demoRecord = { active: false, run_id: null, source: 'human', hz: 20 };
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
   }
@@ -116,6 +117,19 @@ export class GameBridge {
       intent: this.disengage?.owner_id === owner && owner ? 'disengage' : owner ? 'run' : 'release' };
   }
 
+  setDemoRecord({ active, run_id, source = 'human', hz = 20 }) {
+    const cleanHz = Math.min(30, Math.max(5, Math.round(hz)));
+    if (active) {
+      const resolved = run_id ?? `${source}-${new Date(this.clock()).toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
+      if (!/^[A-Za-z0-9._-]{1,80}$/.test(resolved)) throw new Error('Invalid demo run_id.');
+      this.demoRecord = { active: true, run_id: resolved, source, hz: cleanHz };
+    } else {
+      this.demoRecord = { active: false, run_id: null, source: this.demoRecord.source, hz: cleanHz };
+    }
+    this.trace({ event: 'demo_record', demo_record: this.demoRecord });
+    return { ...this.demoRecord };
+  }
+
   viewerTravelAllowed() {
     const task = this.tasks.active;
     const plan = task?.plan;
@@ -168,6 +182,7 @@ export class GameBridge {
       observation: this.observation,
       viewer_map_enabled: this.viewerMapEnabled,
       viewer_camera_enabled: this.viewerCameraEnabled,
+      demo_record: this.demoRecord,
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
         : this.observation.local_control?.paused ? 'paused' : this.localEncounter() ? 'defending' : this.ownerId() ? 'active' : 'idle' },
@@ -304,10 +319,12 @@ export class GameBridge {
       if (this.active) this.finish(this.active, 'cancelled', undefined, 'Cancelled by stop request.');
     }
     const id = randomUUID();
+    const isMinotaurAttack = verb === 'attack'
+      && Boolean(this.observation.mobs?.some(m => String(m.target_id) === String(args.target_id) && m.prefab === 'minotaur'));
     const job = {
       id, verb, args, status: 'queued', ...(verb === 'follow_cave_edge' ? { world_key: worldNavigationKey(this.observation.world) } : {}),
       owner_id: gameplay.has(verb) ? playId ?? this.tasks.active?.playId ?? taskId ?? id : null,
-      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? 185000 : verb === 'cook_meatballs' ? 150000
+      created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? (isMinotaurAttack ? 970000 : 185000) : verb === 'cook_meatballs' ? 150000
         : verb === 'move_to' ? 95000 : (verb === 'join' || verb === 'cave_travel') ? 90000 : 45000),
       session: this.session,
       ...(departure ? { departure, expectedArrival, serverName: this.observation.world.server_name } : {}),
@@ -586,6 +603,7 @@ export class GameBridge {
     return { ack_seq: data.seq, command, control: this.control(),
       viewer_map_enabled: this.viewerMapEnabled && viewerTravel && job.verb === 'move_to',
       viewer_camera_enabled: this.viewerCameraEnabled && viewerTravel,
+      demo_record: this.demoRecord,
       ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
         ? { map_capture_id: mapCapture.id } : {}),
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request };

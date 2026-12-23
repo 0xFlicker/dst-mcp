@@ -4,6 +4,7 @@ local pairs, ipairs, print = G.pairs, G.ipairs, G.print
 local math, table, tostring, type = G.math, G.table, G.tostring, G.type
 local json = G.json
 local endpoint = "http://127.0.0.1:8766/exchange"
+local demo_endpoint = "http://127.0.0.1:8766/demo"
 local session = "dst-" .. tostring({}):gsub("table: ", "")
 local seq = 0
 local request_generation = 0
@@ -18,11 +19,12 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.32"
+local adapter_version = "0.19.62"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
 local travel_camera = {permitted = false, turns = 0}
+local demo_rec = {active = false, run_id = nil, source = "human", hz = 20, seq = 0, buffer = {}, rpcs = {}, ghost_frames = 0}
 local cave_light = {}
 local field_station = nil
 local cooking
@@ -41,6 +43,7 @@ G.OnNetworkDisconnect = function(...)
     viewer.permitted = false
     travel_camera.permitted, travel_camera.run = false, nil
     viewer.close("disconnected")
+    if demo_rec.flush then pcall(demo_rec.flush, true) end
     return on_network_disconnect(...)
 end
 local performance = nil
@@ -71,6 +74,10 @@ local products = {
     wormlight_lesser = "wormlight_lesser", wormlight_plant = "wormlight_lesser",
     thulecite = "thulecite", nightmarefuel = "nightmarefuel", redgem = "redgem", bluegem = "bluegem",
     purplegem = "purplegem", yellowgem = "yellowgem", orangegem = "orangegem", greengem = "greengem",
+    minotaurhorn = "minotaurhorn", atrium_key = "atrium_key", thulecite_pieces = "thulecite_pieces",
+    support_pillar_scaffold_blueprint = "support_pillar_scaffold_blueprint", chesspiece_minotaur_sketch = "chesspiece_minotaur_sketch",
+    armorruins = "armorruins", ruinshat = "ruinshat", ruins_bat = "ruins_bat",
+    orangestaff = "orangestaff", yellowstaff = "yellowstaff", orangeamulet = "orangeamulet", yellowamulet = "yellowamulet",
 }
 local mushroom_caps = {green_mushroom = "green_cap", blue_mushroom = "blue_cap"}
 for prefab, cap in pairs(mushroom_caps) do products[prefab] = cap end
@@ -97,7 +104,8 @@ local catalog = {watch = {}, witnessed = {}}
 local combat_species = {mole = true, butterfly = true, spider = true, spider_warrior = true, tallbird = true, beefalo = true, catcoon = true, slurper = true,
     hound = true, firehound = true, icehound = true, frog = true, pigman = true, bee = true, killerbee = true, monkey = true,
     crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
-    knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true}
+    knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
+    minotaur = true}
 local function is_sanity_shadow(prefab) return prefab == "crawlinghorror" or prefab == "terrorbeak" end
 local weapons = {hammer = 1, pickaxe = 2, goldenpickaxe = 2, axe = 3, goldenaxe = 3, spear = 4, hambat = 5}
 local function weapon_damage(prefab, freshness)
@@ -114,7 +122,7 @@ local hammer_products = {pighead = {"pigskin", "twigs"}, pighouse = {"pigskin", 
 -- attack targets. They share the same client visibility/range filter as labs.
 local structure_names = {researchlab = true, researchlab2 = true, campfire = true, firepit = true, cookpot = true, spiderden = true,
     pighouse = true, pighead = true, pigking = true, resurrectionstone = true, tallbirdnest = true,
-    livingtree = true, livingtree_halloween = true}
+    livingtree = true, livingtree_halloween = true, minotaurchest = true}
 local cave_destinations = {cave_entrance_open = "caves", cave_exit = "surface"}
 local site_landmarks = {multiplayer_portal = true, multiplayer_portal_moonrock = true, wormhole = true,
     cave_entrance = true, cave_entrance_open = true, cave_exit = true, rock_moon = true, rock_moon_shell = true,
@@ -1050,12 +1058,12 @@ local function recipes(requested, skip_placement)
 end
 
 function catalog.disposition(prefab, id, epic)
-    if prefab == "minotaur" then return "safe", "Guardian arrival stop" end
     local policy = combat and combat.policy or {}
     local target = policy.targets and policy.targets[tostring(id)]
     if target then return target, "target override" end
     local rule = policy.prefabs and policy.prefabs[prefab]
     if rule then return rule, "prefab override" end
+    if prefab == "minotaur" then return "safe", "Guardian arrival stop" end
     if epic or prefab == "dragonfly" then return "safe", "boss" end
     if prefab == "butterfly" or prefab == "catcoon" or prefab == "mole" then return "hostile", "short hunt" end
     if is_sanity_shadow(prefab) then return "hostile", "targetable sanity nightmare" end
@@ -1129,7 +1137,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         last_error = last_error,
@@ -1458,7 +1466,9 @@ end
 
 local function perform(action, target, x, z, right, held, interrupt_swing)
     local _, controller = require_player()
-    if controller:IsBusy() and not (interrupt_swing and action.action==G.ACTIONS.WALKTO and G.ThePlayer:HasTag("attack")) then
+    -- With Lag Comp OFF, client IsBusy() is 150ms stale after hit-flinch/attack animations; match native OnLeftClick/DoAction
+    -- (playercontroller.lua:4609) by letting urgent combat WALKTO send RPC.LeftClick immediately instead of stunlocking Wilson for 0.5-0.9s!
+    if controller:IsBusy() and not (interrupt_swing and action.action==G.ACTIONS.WALKTO) then
         error("Player is busy; wait for the current animation")
     end
     release_combat_attack()
@@ -1968,12 +1978,12 @@ local function repeat_safety(job)
     local health = player.replica.health
     if health and health.IsTakingFireDamage and health:IsTakingFireDamage() then return "Safety interruption: fire damage" end
     if health and health:GetCurrent() <= 0 then return "Player has no health; controls released" end
-    if player.IsInLight and not player:IsInLight() then
+    if job.prefab ~= "minotaur" and player.IsInLight and not player:IsInLight() then
         return "Safety interruption: darkness; equip light before continuing"
     end
     local world = world_state()
     local x, _, z = player.Transform:GetWorldPosition()
-    if job.verb == "work" or job.verb == "attack" then
+    if job.verb == "work" or (job.verb == "attack" and job.prefab ~= "minotaur") then
         if needs_work_light(world) then
             local tx, tz = job.x, job.z
             local target = job.verb == "attack" and G.Ents[job.target_id]
@@ -2668,7 +2678,9 @@ combat = new_combat({
             controller:ClearActionHold()
             -- The native explicit-target chain path queues on the server until
             -- its ordinary attack state/cooldown permits the next swing.
-            G.SendRPCToServer(G.RPC.AttackButton,target,false,nil,true,false)
+            -- Pass force_attack=true for hostile boss/mobs so switching back from clear_shadow never fails IsRecentTarget!
+            local force_atk = target and (target.prefab == "minotaur" or target:HasTag("hostile")) or false
+            G.SendRPCToServer(G.RPC.AttackButton,target,force_atk,nil,true,false)
         end
         combat_attack_held=true
         controller.remote_controls[G.CONTROL_PRIMARY]=0
@@ -2739,6 +2751,278 @@ combat = new_combat({
     end,
     equip_weapon = function(item)
         native_item_action(item, "EQUIP")
+    end,
+    guardian_armor = function(allow_craft)
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        local builder = player.replica.builder
+        if builder and builder:IsBusy() then return "crafting" end
+        local data = inventory()
+        local head = data.equipped.head
+        -- Swap to a fuller helmet if unequipped or equipped helmet is <= 22% (22% = 99 durability, still absorbs a full 100-dmg Guardian hit!)
+        if not head or (head.prefab == "footballhat" and (head.percent or 1) <= 0.22) then
+            for _, item in ipairs(data.items) do
+                if item.prefab == "footballhat" and item.location ~= "equipped" and item.location ~= "active" and (item.percent or 1) > 0.22 then
+                    pcall(native_item_action, G.Ents[tonumber(item.item_id)], "EQUIP")
+                    return true
+                end
+            end
+        end
+        local ok = pcall(armor.helmet, data, false)
+        -- Craft 1 spare footballhat (1 rope -> 1 hat, strictly 1 at a time with 1.2s cooldown!) when < 2 healthy hats (>62%) and < 3 total hats AND safe!
+        -- Never craft if total existing helmet durability ALREADY exceeds what remaining HP can burn through (315 dur/hat * 0.25 HP/dur = 78.75 HP/hat),
+        -- or if HP <= 55 while already carrying at least one helmet (stopping to craft at low HP only gets Wilson killed)!
+        local usable_hats, total_hats, total_hat_pct = 0, 0, 0
+        for _, item in ipairs(data.items) do
+            if item.prefab == "footballhat" then
+                local pct = item.percent or 1
+                total_hats = total_hats + 1
+                total_hat_pct = total_hat_pct + pct
+                if pct > 0.62 then usable_hats = usable_hats + 1 end
+            end
+        end
+        local hp = player.replica.health and player.replica.health:GetCurrent() or 150
+        local needed_pct = (hp * 4.0) / 315.0
+        if allow_craft == "need_emergency" then
+            -- Treat bare-headed, <18% total hat, or <35% total hat at >40 HP as emergency when pigskin available (at <=40 HP, >=18% hat already covers remaining HP!).
+            return (total_hats == 0 or (total_hat_pct < 0.35 and hp > 40) or total_hat_pct < 0.18) and (data.counts.pigskin or 0) >= 1
+        end
+        local armor_already_enough = (total_hats >= 1 and total_hat_pct >= needed_pct + 0.25)
+            or (total_hats >= 1 and hp <= 55 and total_hat_pct >= math.max(0.35, needed_pct))
+        if allow_craft and not armor_already_enough and usable_hats < 2 and total_hats < 3 and (data.counts.pigskin or 0) >= 1 then
+            -- Hold "crafting" while the 1.2s server-replication cooldown is active so combat.lua never calls move() and aborts the craft!
+            if now() < (player._dst_mcp_craft_cd or 0) then return "crafting" end
+            -- If inventory is full and we need a slot for rope, drop shovel/flint/rocks to make room!
+            if data.full and (data.counts.rope or 0) == 0 then
+                local inv = player.replica.inventory
+                if inv and not inv:GetActiveItem() and not inventory_busy(player) then
+                    for _, junk in ipairs({"shovel", "flint", "rocks", "goldenaxe", "goldenpickaxe"}) do
+                        for _, item in ipairs(data.items) do
+                            if item.prefab == junk and item.location ~= "equipped" and item.location ~= "active" then
+                                local ent = G.Ents[tonumber(item.item_id)]
+                                if ent and ent:IsValid() then inv:DropItemFromInvTile(ent, false); player._dst_mcp_craft_cd = now() + 0.6; return "crafting" end
+                            end
+                        end
+                    end
+                end
+            end
+            if builder and not builder:IsBusy() and (not data.full or (data.counts.rope or 0) > 0) then
+                local hat = recipes("footballhat", true).footballhat
+                if hat and not hat.needs_prototyper then
+                    local name = (data.counts.rope or 0) > 0 and "footballhat" or "rope"
+                    local rec = name == "footballhat" and hat or recipes("rope", true).rope
+                    if rec and rec.can_build then
+                        if player:HasTag("moving") then
+                            stop_player()
+                            return "crafting"
+                        end
+                        builder:MakeRecipeFromMenu(G.AllRecipes[name])
+                        player._dst_mcp_craft_cd = now() + (name == "rope" and 0.75 or 1.2)
+                        return "crafting"
+                    end
+                end
+            end
+        end
+        return ok
+    end,
+    guardian_item_count = function(prefab)
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return 0 end
+        local data = inventory()
+        return (data and data.counts and data.counts[prefab]) or 0
+    end,
+    guardian_eat = function(prefab)
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        local data = inventory()
+        local found = nil
+        for _, item in ipairs(data.items) do
+            if item.prefab == prefab and item.location ~= "equipped" and item.location ~= "active" and item.can_eat then
+                found = G.Ents[tonumber(item.item_id)]
+                if found and found:IsValid() then break else found = nil end
+            end
+        end
+        if not found then return false end
+        if player.components.playercontroller:IsBusy() or inventory_busy(player) or player:HasTag("moving") or player:HasTag("attack") then
+            stop_player()
+            return "wait"
+        end
+        local ok = pcall(native_item_action, found, "EAT")
+        return ok and true or false
+    end,
+    guardian_attack_shadow = function(target)
+        local player = G.ThePlayer
+        if not player or not player:IsValid() or not target or not target:IsValid() then return false end
+        local controller = player.components.playercontroller
+        if not controller then return false end
+        local tx, _, tz = target.Transform:GetWorldPosition()
+        if controller.ismastersim then
+            local action = action_for(target, "ATTACK")
+            if action then perform(action, target, tx, tz, nil, true); return true end
+            return false
+        end
+        release_combat_attack()
+        controller:ClearActionHold()
+        -- Native F/Ctrl+F ATTACK via OnRemoteAttackButton(target, force_attack=true, noforce=true, isleftmouse=false, isreleased=true):
+        -- Bypasses DoGetMouseActions (never hijacked by ground rocks/flowers/lantern!) and directly buffers BufferedAction(ATTACK)
+        -- which walks Wilson cleanly into melee range (<=8.6u) and swings on Frame 1!
+        G.SendRPCToServer(G.RPC.AttackButton, target, true, true, false, true)
+        combat_attack_held = false
+        controller.remote_controls[G.CONTROL_PRIMARY] = nil
+        return true
+    end,
+    guardian_drop_lantern = function()
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        if player.components.playercontroller:IsBusy() or inventory_busy(player) then return false end
+        local inv = player.replica.inventory
+        if not inv or inv:GetActiveItem() then return false end
+        local held = inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        if held and held.prefab == "lantern" then
+            inv:DropItemFromInvTile(held, false)
+            return true
+        end
+        local data = inventory()
+        for _, item in ipairs(data.items) do
+            if item.prefab == "lantern" and item.location ~= "active" and (item.percent or 1) > 0.02 then
+                local ent = G.Ents[tonumber(item.item_id)]
+                if ent and ent:IsValid() then
+                    inv:DropItemFromInvTile(ent, false)
+                    return true
+                end
+            end
+        end
+        return false
+    end,
+    guardian_refuel_lantern = function()
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        if player.components.playercontroller:IsBusy() or inventory_busy(player) then return false end
+        local inv = player.replica.inventory
+        if not inv or inv:GetActiveItem() then return false end
+        local data = inventory()
+        local lamp, bulb = nil, nil
+        for _, item in ipairs(data.items) do
+            if not lamp and item.prefab == "lantern" and item.location ~= "active" and (item.percent or 1) <= 0.55 then
+                lamp = G.Ents[tonumber(item.item_id)]
+            elseif not bulb and item.prefab == "lightbulb" and item.location ~= "active" then
+                bulb = G.Ents[tonumber(item.item_id)]
+            end
+        end
+        if lamp and bulb and lamp:IsValid() and bulb:IsValid() then
+            local ok, res = pcall(request_lantern_refuel, player, lamp, bulb)
+            return ok and res and true or false
+        end
+        return false
+    end,
+    guardian_equip_lantern = function()
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        local inv = player.replica.inventory
+        if not inv or inv:GetActiveItem() then return false end
+        local held = inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        if held and held.prefab == "lantern" then return true end
+        local data = inventory()
+        for _, item in ipairs(data.items) do
+            if item.prefab == "lantern" and item.location ~= "equipped" and item.location ~= "active" and (item.percent or 1) > 0.02 then
+                local ent = G.Ents[tonumber(item.item_id)]
+                if ent and ent:IsValid() then
+                    pcall(native_item_action, ent, "EQUIP")
+                    return true
+                end
+            end
+        end
+        return false
+    end,
+    guardian_pickup_lantern = function(equip_it)
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        local inv = player.replica.inventory
+        if not inv or inv:GetActiveItem() then return false end
+        local held = inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        if held and held.prefab == "lantern" then return "have" end
+        local data = inventory()
+        for _, item in ipairs(data.items) do
+            if item.prefab == "lantern" and item.location ~= "active" then
+                if equip_it and (item.percent or 1) > 0.02 then
+                    local ent = G.Ents[tonumber(item.item_id)]
+                    if ent and ent:IsValid() then pcall(native_item_action, ent, "EQUIP") end
+                end
+                return "have"
+            end
+        end
+        if player.components.playercontroller:IsBusy() or inventory_busy(player) then return "busy" end
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local nearest, best_sq = nil, 7.5 * 7.5
+        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 7.5)) do
+            if ent and ent:IsValid() and ent.prefab == "lantern" and not ent:HasTag("INLIMBO") then
+                local sq = player:GetDistanceSqToInst(ent)
+                if sq < best_sq then nearest, best_sq = ent, sq end
+            end
+        end
+        if not nearest then return false end
+        if data.full then
+            for _, junk in ipairs({"shovel", "flint", "rocks", "goldenaxe", "goldenpickaxe"}) do
+                for _, item in ipairs(data.items) do
+                    if item.prefab == junk and item.location ~= "equipped" and item.location ~= "active" then
+                        local ent = G.Ents[tonumber(item.item_id)]
+                        if ent and ent:IsValid() then inv:DropItemFromInvTile(ent, false); return "busy" end
+                    end
+                end
+            end
+        end
+        local lx, _, lz = nearest.Transform:GetWorldPosition()
+        local picker = player.components.playeractionpicker
+        for _, cand in ipairs(picker:GetLeftClickActions(G.Vector3(lx, 0, lz), nearest)) do
+            if cand.action == G.ACTIONS.PICKUP then
+                perform(cand, nearest, lx, lz, false)
+                return "picking"
+            end
+        end
+        return false
+    end,
+    guardian_toss_torch = function()
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        if player.components.playercontroller:IsBusy() or inventory_busy(player) then return false end
+        local inv = player.replica.inventory
+        if not inv or inv:GetActiveItem() then return false end
+        local held = inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        if held and held.prefab == "torch" then
+            local px, _, pz = player.Transform:GetWorldPosition()
+            local ok, tossed = pcall(toss_held_torch, player, px, pz)
+            return ok and tossed ~= nil
+        end
+        return false
+    end,
+    guardian_craft_torch = function(max_torches)
+        local player = G.ThePlayer
+        if not player or not player:IsValid() then return false end
+        local data = inventory()
+        if (data.counts.torch or 0) >= (max_torches or 1) then return false end
+        if data.full then
+            local inv = player.replica.inventory
+            if inv and not inv:GetActiveItem() and not inventory_busy(player) then
+                for _, junk in ipairs({"shovel", "flint", "rocks", "goldenaxe", "goldenpickaxe", "nitre", "goldnugget"}) do
+                    for _, item in ipairs(data.items) do
+                        if item.prefab == junk and item.location ~= "equipped" and item.location ~= "active" then
+                            local ent = G.Ents[tonumber(item.item_id)]
+                            if ent and ent:IsValid() then inv:DropItemFromInvTile(ent, false); return false end
+                        end
+                    end
+                end
+            end
+            return false
+        end
+        local builder = player.replica.builder
+        if not builder or builder:IsBusy() then return false end
+        local torch = recipes("torch", true).torch
+        if torch and torch.can_build then
+            if player:HasTag("moving") then stop_player(); return "stopping" end
+            builder:MakeRecipeFromMenu(G.AllRecipes.torch)
+            return true
+        end
+        return false
     end,
     trial_weapon = function()
         local item = G.ThePlayer.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
@@ -3312,6 +3596,66 @@ local function update_action()
                     dropped = true, lit = light ~= nil, radius = light and light.radius, min_radius = light and light.min_radius})
             end
         end
+    elseif job.verb == "loot_container" then
+        local player = G.ThePlayer
+        local target = G.Ents[job.target_id]
+        if not target or not target:IsValid() then error("Target container disappeared") end
+        local container = target.replica and target.replica.container
+        if not container then error("Target has no container") end
+        local t = now()
+        if not container:IsOpenedBy(player) then
+            if t >= (job.next_open or 0) and not player.components.playercontroller:IsBusy() and not player:HasTag("moving") then
+                local action = action_for(target, "RUMMAGE")
+                if not action then error("Native RUMMAGE action unavailable on container") end
+                local tx, _, tz = target.Transform:GetWorldPosition()
+                perform(action, target, tx, tz)
+                job.next_open = t + 1.5
+            end
+            return
+        end
+        if inventory_busy(player) or container:IsBusy() then return end
+        local items = container:GetItems()
+        local next_slot, next_item = nil, nil
+        for slot = 1, container:GetNumSlots() do
+            local ent = items[slot]
+            if ent and ent:IsValid() then next_slot, next_item = slot, ent; break end
+        end
+        if not next_slot then
+            finish(job.id, "succeeded", {target_id = tostring(job.target_id), prefab = target.prefab,
+                looted = job.looted, remaining = {}})
+            return
+        end
+        local data = inventory()
+        if data.full then
+            local can_stack = false
+            local stackable = next_item.replica and next_item.replica.stackable
+            if stackable then
+                for _, carried in ipairs(data.items) do
+                    if carried.prefab == next_item.prefab and carried.max_stack and carried.count < carried.max_stack then
+                        can_stack = true; break
+                    end
+                end
+            end
+            if not can_stack then
+                local rem = {}
+                for slot = 1, container:GetNumSlots() do
+                    local ent = items[slot]
+                    if ent and ent:IsValid() then
+                        local st = ent.replica and ent.replica.stackable
+                        rem[#rem + 1] = {prefab = ent.prefab, count = st and st:StackSize() or 1}
+                    end
+                end
+                finish(job.id, "succeeded", {target_id = tostring(job.target_id), prefab = target.prefab,
+                    looted = job.looted, remaining = rem, inventory_full = true})
+                return
+            end
+        end
+        if t < (job.next_move or 0) then return end
+        local st = next_item.replica and next_item.replica.stackable
+        local cnt = st and st:StackSize() or 1
+        job.looted[#job.looted + 1] = {prefab = next_item.prefab, count = cnt}
+        container:MoveItemFromAllOfSlot(next_slot, player)
+        job.next_move = t + 0.35
     elseif job.verb == "toss_torch" or job.verb == "ignite" then
         local target = G.Ents[job.target_id]
         if not target or not target:IsValid() then error("Light source disappeared before ignition was verified") end
@@ -3852,7 +4196,7 @@ local function execute(command)
         local player = require_player()
         local target = G.Ents[tonumber(args.target_id)]
         if not target or not target:IsValid() then error("Target is no longer present") end
-        if not visible(target) then error("Target is outside the observed area") end
+        if not visible(target) and not (command.verb == "attack" and target.prefab == "minotaur" and player:GetDistanceSqToInst(target) <= 35^2) then error("Target is outside the observed area") end
         local kind, _, yields = work_kind(target)
         if args.pack_station ~= nil then
             if command.verb ~= "work" or args.pack_station ~= true or not packable_station(target) then
@@ -3864,7 +4208,7 @@ local function execute(command)
         end
         local health = player.replica.health
         if command.verb == "attack" then
-            if target:HasTag("player") or target.prefab == "minotaur" or target:HasTag("noattack") then
+            if target:HasTag("player") or target:HasTag("noattack") then
                 error("The target is unavailable for this expedition")
             end
             if not combat_species[target.prefab] and catalog.disposition(target.prefab, target.GUID, target:HasTag("epic")) ~= "hostile" then
@@ -3878,7 +4222,8 @@ local function execute(command)
             if not health or health:GetCurrent() <= 0 then error("Combat requires a living survivor") end
             local hands = inventory().equipped.hands
             local mole = target.prefab == "mole" and (not hands or hands.prefab == "lantern")
-            if not mole and (not hands or not weapons[hands.prefab] or target.prefab == "mole" and hands.prefab == "hammer") then
+            local guardian = target.prefab == "minotaur"
+            if not mole and not guardian and (not hands or not weapons[hands.prefab] or target.prefab == "mole" and hands.prefab == "hammer") then
                 error("Equip an axe, pickaxe, spear, hammer, or hambat before combat")
             end
             kind, yields = "ATTACK", {}
@@ -3891,7 +4236,7 @@ local function execute(command)
         local job = {id = command.id, verb = command.verb, target_id = target.GUID, prefab = target.prefab,
             kind = kind, products = yields, pack_station = args.pack_station, x = x, z = z, loot_before = visible_loot(x, z, yields),
             health_before = health and health:GetCurrent(), next_attempt = now(),
-            deadline = now() + (command.verb == "attack" and 180 or 40)}
+            deadline = now() + (command.verb == "attack" and (target.prefab == "minotaur" and 960 or 180) or 40)}
         if command.verb == "work" then
             job.owner_id = command.owner_id
             local tool = player.replica.inventory:GetEquippedItem(G.EQUIPSLOTS.HANDS)
@@ -3925,10 +4270,339 @@ local function execute(command)
             -- picker exposes the action in its primary list.
             perform(action, target, x, z, kind == "HAMMER" or right, true)
         end
+    elseif command.verb == "loot_container" then
+        local player = require_player()
+        local target = G.Ents[tonumber(args.target_id)]
+        if not target or not target:IsValid() then error("Container is no longer present") end
+        if not visible(target) then error("Container is outside the observed area") end
+        if not (target.replica and target.replica.container) then error("Target has no container") end
+        local action = action_for(target, "RUMMAGE")
+        if not action and not target.replica.container:IsOpenedBy(player) then error("Native RUMMAGE action unavailable on container") end
+        local job = {id = command.id, verb = "loot_container", target_id = target.GUID, prefab = target.prefab,
+            looted = {}, next_open = 0, next_move = 0, deadline = now() + 30}
+        active = job
+        if not target.replica.container:IsOpenedBy(player) then
+            local tx, _, tz = target.Transform:GetWorldPosition()
+            perform(action, target, tx, tz)
+            job.next_open = now() + 1.5
+        end
     else
         error("Unsupported command: " .. tostring(command.verb))
     end
     last_error = nil
+end
+
+do
+    local function r2(v)
+        if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return nil end
+        return math.floor(v * 100 + 0.5) / 100
+    end
+    local player_anims = {"run_loop", "run_pre", "run_pst", "idle_loop", "atk", "atk_pre", "hit", "quick_eat", "eat", "pickup", "build_pre", "build_loop", "build_pst", "death", "ghost_idle"}
+    local ag_anims = {"idle", "walk_loop", "taunt", "atk_pre", "paw_loop", "atk", "bite", "gore", "hit", "stun_pre", "stun_jump_pre", "stun_loop", "stun_hit", "stun_pst", "jump_atk_pre", "jump_atk_loop", "jump_atk_pst", "death"}
+    local mob_anims = {"atk_walk_pre", "atk_pre", "atk", "atk_loop", "atk_pst", "warrior_atk", "breach_pre", "breach_loop", "breach_pst", "disappear", "appear", "walk_loop", "idle_loop"}
+    local pillar_anims = {"fall1", "fall2", "fall3", "fall4", "break_big", "break_small", "idle1", "idle2", "idle3", "idle4"}
+    local shadow_prefabs = {crawlinghorror = true, crawlingnightmare = true, terrorbeak = true, nightmarebeak = true,
+        ruinsnightmare = true, ruinsnightmare_horn_attack = true, spider_dropper = true, spider_warrior = true, spider = true}
+    local tentacle_prefabs = {bigshadowtentacle = true, shadowtentacle = true, minotaur_blood_big = true}
+    local loot_prefabs = {minotaurchest = true, minotaurhorn = true, atrium_key = true, thulecite = true, thulecite_pieces = true,
+        armorruins = true, ruinshat = true, ruins_bat = true, orangestaff = true, yellowstaff = true, orangeamulet = true, yellowamulet = true,
+        redgem = true, bluegem = true, purplegem = true, yellowgem = true, orangegem = true, greengem = true,
+        support_pillar_scaffold_blueprint = true, chesspiece_minotaur_sketch = true}
+    local function detect_anim(ent, list)
+        local anim = ent and ent.AnimState
+        if not anim or not anim.IsCurrentAnimation then return nil, nil end
+        for _, name in ipairs(list) do
+            if anim:IsCurrentAnimation(name) then
+                return name, anim.GetCurrentAnimationFrame and anim:GetCurrentAnimationFrame() or nil
+            end
+        end
+        return nil, anim.GetCurrentAnimationFrame and anim:GetCurrentAnimationFrame() or nil
+    end
+    local function refresh_maps()
+        demo_rec.rpc_names = {}
+        if type(G.RPC) == "table" then
+            for k, v in pairs(G.RPC) do if type(v) == "number" then demo_rec.rpc_names[v] = k end end
+        end
+        demo_rec.action_names = {}
+        if type(G.ACTIONS) == "table" then
+            for k, v in pairs(G.ACTIONS) do
+                if type(v) == "table" and type(v.code) == "number" then demo_rec.action_names[v.code] = k end
+            end
+        end
+        demo_rec.recipe_names = {}
+        if type(G.AllRecipes) == "table" then
+            for k, v in pairs(G.AllRecipes) do
+                if type(v) == "table" and type(v.rpc_id) == "number" then demo_rec.recipe_names[v.rpc_id] = k end
+            end
+        end
+    end
+    local function clean_arg(v)
+        local tv = type(v)
+        if tv == "number" then return r2(v)
+        elseif tv == "boolean" or tv == "string" then return v
+        elseif tv == "table" then
+            if v.GUID ~= nil then
+                return {id = tostring(v.GUID), prefab = type(v.prefab) == "string" and v.prefab or nil}
+            elseif type(v.x) == "number" and type(v.z) == "number" then
+                return {x = r2(v.x), z = r2(v.z)}
+            end
+        end
+        return nil
+    end
+    local function on_rpc(code, a1, a2, a3, a4, a5, a6)
+        if not demo_rec.active then return end
+        local name = (demo_rec.rpc_names and demo_rec.rpc_names[code]) or tostring(code)
+        if name == "SetMovementPredictionEnabled" or name == "DoWidgetButtonAction" then return end
+        local ev = {t = G.walltime(), sim_t = r2(now()), rpc = name}
+        if name == "DirectWalking" or name == "DragWalking" or name == "PredictWalking" or name == "PredictOverrideLocomote" then
+            ev.x, ev.z = r2(a1), r2(a2)
+        elseif name == "LeftClick" then
+            ev.action = (demo_rec.action_names and demo_rec.action_names[a1]) or a1
+            ev.x, ev.z = r2(a2), r2(a3)
+            local tgt = clean_arg(a4)
+            if tgt then ev.target = tgt end
+            if a5 ~= nil then ev.released = a5 == true end
+        elseif name == "RightClick" then
+            ev.action = (demo_rec.action_names and demo_rec.action_names[a1]) or a1
+            ev.x, ev.z = r2(a2), r2(a3)
+            local tgt = clean_arg(a4)
+            if tgt then ev.target = tgt end
+            if type(a5) == "number" then ev.rot = r2(a5) end
+            if a6 ~= nil then ev.released = a6 == true end
+        elseif name == "AttackButton" then
+            if type(a1) == "boolean" then ev.released = a1 else
+                local tgt = clean_arg(a1)
+                if tgt then ev.target = tgt end
+            end
+            if a2 ~= nil then ev.force = a2 == true end
+            if a3 ~= nil then ev.noforce = a3 == true end
+            if a4 ~= nil then ev.leftmouse = a4 == true end
+            if a5 ~= nil then ev.released = a5 == true end
+        elseif name == "ControllerAttackButton" then
+            if type(a1) == "boolean" then ev.released = a1 else
+                local tgt = clean_arg(a1)
+                if tgt then ev.target = tgt end
+            end
+            if a2 ~= nil then ev.released = a2 == true end
+            if a3 ~= nil then ev.noforce = a3 == true end
+        elseif name == "ActionButton" or name == "ControllerActionButton" then
+            ev.action = (demo_rec.action_names and demo_rec.action_names[a1]) or a1
+            local tgt = clean_arg(a2)
+            if tgt then ev.target = tgt end
+            if a3 ~= nil then ev.released = a3 == true end
+            if a4 ~= nil then ev.noforce = a4 == true end
+        elseif name == "MakeRecipeFromMenu" or name == "MakeRecipeAtPoint" or name == "BufferBuild" then
+            ev.recipe = (type(a1) == "number" and demo_rec.recipe_names and demo_rec.recipe_names[a1]) or tostring(a1)
+            if type(a2) == "number" then ev.x = r2(a2) end
+            if type(a3) == "number" then ev.z = r2(a3) end
+        elseif name == "UseItemFromInvTile" then
+            ev.action = (type(a1) == "number" and demo_rec.action_names and demo_rec.action_names[a1]) or a1
+            local it = clean_arg(a2)
+            if it then ev.item = it end
+        elseif name == "DropItemFromInvTile" then
+            local it = clean_arg(a1)
+            if it then ev.item = it end
+            if a2 ~= nil then ev.single = a2 == true end
+        elseif name == "EquipActionItem" then
+            local it = clean_arg(a1)
+            if it then ev.item = it end
+        else
+            local raw_args = {a1, a2, a3, a4, a5, a6}
+            local cleaned, max_i = {}, 0
+            for i = 1, 6 do
+                local ca = clean_arg(raw_args[i])
+                if ca ~= nil then cleaned[i] = ca; max_i = i end
+            end
+            if max_i > 0 then
+                local out = {}
+                for i = 1, max_i do out[i] = cleaned[i] ~= nil and cleaned[i] or json.null end
+                ev.args = out
+            end
+            if (name == "ControllerUseItemOnSelfFromInvTile"
+                or name == "ControllerUseItemOnSceneFromInvTile" or name == "ControllerUseItemOnItemFromInvTile")
+                and type(a1) == "number" and demo_rec.action_names and demo_rec.action_names[a1] then
+                ev.action = demo_rec.action_names[a1]
+            end
+        end
+        if #demo_rec.rpcs < 64 then demo_rec.rpcs[#demo_rec.rpcs + 1] = ev end
+    end
+    local function install_rpc_hook()
+        if demo_rec.wrapped_fn and G.SendRPCToServer == demo_rec.wrapped_fn then return end
+        local orig = G.SendRPCToServer
+        if type(orig) ~= "function" then return end
+        refresh_maps()
+        local function wrapped(code, ...)
+            if demo_rec.active then pcall(on_rpc, code, ...) end
+            return orig(code, ...)
+        end
+        demo_rec.wrapped_fn = wrapped
+        G.SendRPCToServer = wrapped
+    end
+    function demo_rec.flush(force)
+        if #demo_rec.buffer == 0 then return end
+        if not demo_rec.run_id then return end
+        if demo_rec.flushing and not force and demo_rec.flushed_at and now() - demo_rec.flushed_at < 5 then return end
+        local frames = demo_rec.buffer
+        demo_rec.buffer = {}
+        local ok, payload = pcall(json.encode_compliant, {
+            run_id = demo_rec.run_id,
+            source = demo_rec.source or "human",
+            session = session,
+            frames = frames,
+        })
+        if not ok or not payload then return end
+        demo_rec.flushing = true
+        demo_rec.flushed_at = now()
+        G.TheSim:QueryServer(demo_endpoint, function()
+            demo_rec.flushing = false
+        end, "POST", payload)
+    end
+    local function capture_frame()
+        if not demo_rec.active then return end
+        local lc = lifecycle()
+        if lc ~= "in_game" and lc ~= "ghost" then return end
+        if lc == "in_game" and G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
+        if lc == "ghost" then
+            if demo_rec.ghost_frames >= 2 then return end
+            demo_rec.ghost_frames = demo_rec.ghost_frames + 1
+        else
+            demo_rec.ghost_frames = 0
+        end
+        local player = G.ThePlayer
+        if not player or not player:IsValid() or not player.Transform then return end
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local inv_ok, inv_data = pcall(inventory)
+        inv_data = (inv_ok and type(inv_data) == "table") and inv_data or {}
+        local counts = inv_data.counts or {}
+        local hands = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.HANDS]
+        local head = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.HEAD]
+        local body = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.BODY]
+        local hambat_pct, lantern_pct, hat_cnt = nil, nil, 0
+        for _, item in ipairs(inv_data.items or {}) do
+            if item.prefab == "footballhat" then hat_cnt = hat_cnt + (item.count or 1)
+            elseif item.prefab == "hambat" then
+                local hpct = item.perish_percent or item.percent
+                if hpct and (not hambat_pct or hpct > hambat_pct) then hambat_pct = hpct end
+            elseif item.prefab == "lantern" and (not lantern_pct or (item.percent or 0) > lantern_pct) then lantern_pct = item.percent end
+        end
+        local panim, pframe = detect_anim(player, player_anims)
+        local ctrl = player.components and player.components.playercontroller
+        local p_rec = {
+            x = r2(px), z = r2(pz), rot = r2(player.Transform:GetRotation()),
+            hp = player.replica.health and r2(player.replica.health:GetCurrent()) or nil,
+            hun = player.replica.hunger and r2(player.replica.hunger:GetCurrent()) or nil,
+            san = player.replica.sanity and r2(player.replica.sanity:GetCurrent()) or nil,
+            mv = player:HasTag("moving") == true,
+            busy = ctrl and ctrl.IsBusy and ctrl:IsBusy() == true or false,
+            atk = player:HasTag("attack") == true,
+            lit = (not player.IsInLight) or player:IsInLight() == true,
+            lval = player.LightWatcher and player.LightWatcher.GetLightValue and r2(player.LightWatcher:GetLightValue()) or nil,
+            anim = panim, frame = pframe,
+            hands = hands and hands.prefab or nil, hands_pct = hands and r2(hands.perish_percent or hands.percent) or nil,
+            head = head and head.prefab or nil, head_pct = head and r2(head.percent) or nil,
+            body = body and body.prefab or nil,
+            hats = hat_cnt, hambat_pct = r2(hambat_pct), lantern_pct = r2(lantern_pct),
+            torch_cnt = counts.torch or 0, glow_cnt = counts.wormlight_lesser or 0,
+            blue_cnt = counts.blue_cap or 0, bulb_cnt = counts.lightbulb or 0,
+            grass_cnt = counts.cutgrass or 0, twigs_cnt = counts.twigs or 0, skin_cnt = counts.pigskin or 0,
+            phase = combat and combat.encounter and combat.encounter.phase or nil,
+        }
+        local ag_rec, pillars, shadows, tentacles, lights, loot = nil, {}, {}, {}, {}, {}
+        local combat_rep = player.replica and player.replica.combat
+        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 48)) do
+            if ent and ent:IsValid() and ent ~= player and not ent:HasTag("INLIMBO") and ent.Transform then
+                local pr = ent.prefab
+                if pr == "minotaur" then
+                    local gx, _, gz = ent.Transform:GetWorldPosition()
+                    local an, af = detect_anim(ent, ag_anims)
+                    ag_rec = {
+                        id = tostring(ent.GUID), x = r2(gx), z = r2(gz), rot = r2(ent.Transform:GetRotation()),
+                        anim = an, frame = af, p2 = ent:HasTag("shadow_aligned") == true,
+                        atk = ent:HasTag("attack") == true, dead = ent:HasTag("isdead") == true,
+                        dist = r2(math.sqrt((gx - px)^2 + (gz - pz)^2)),
+                    }
+                elseif pr == "pillar_ruins" or pr == "ruins_cavein_obstacle" then
+                    local ex, ey, ez = ent.Transform:GetWorldPosition()
+                    local an = detect_anim(ent, pillar_anims)
+                    pillars[#pillars + 1] = {
+                        id = tostring(ent.GUID), prefab = pr, x = r2(ex), y = r2(ey), z = r2(ez),
+                        anim = an, barrier = ent:HasTag("charge_barrier") == true,
+                    }
+                elseif shadow_prefabs[pr] and not ent:HasTag("isdead") then
+                    local ex, _, ez = ent.Transform:GetWorldPosition()
+                    local an, af = detect_anim(ent, mob_anims)
+                    shadows[#shadows + 1] = {
+                        id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez), rot = r2(ent.Transform:GetRotation()),
+                        anim = an, frame = af, atk = ent:HasTag("attack") == true,
+                        can_hit = combat_rep and combat_rep.CanTarget and combat_rep:CanTarget(ent) == true or false,
+                    }
+                elseif tentacle_prefabs[pr] then
+                    local ex, _, ez = ent.Transform:GetWorldPosition()
+                    local an, af = detect_anim(ent, mob_anims)
+                    tentacles[#tentacles + 1] = {
+                        id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez),
+                        anim = an, frame = af, atk = ent:HasTag("attack") == true,
+                    }
+                elseif pr == "lantern" or pr == "torch" or pr == "flower_cave" or pr == "flower_cave_double" or pr == "flower_cave_triple" then
+                    local ex, _, ez = ent.Transform:GetWorldPosition()
+                    local lr = ent.Light and ent.Light.GetCalculatedRadius and r2(ent.Light:GetCalculatedRadius()) or nil
+                    if pr == "lantern" or (lr and lr > 0.5) then
+                        lights[#lights + 1] = {id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez), r = lr}
+                    end
+                elseif loot_prefabs[pr] then
+                    local ex, _, ez = ent.Transform:GetWorldPosition()
+                    loot[#loot + 1] = {id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez)}
+                end
+            end
+        end
+        local rpcs = demo_rec.rpcs
+        demo_rec.rpcs = {}
+        demo_rec.seq = demo_rec.seq + 1
+        local world = G.TheWorld
+        local day = world and world.state and world.state.cycles and r2(world.state.cycles + 1 + (world.state.time or 0)) or nil
+        demo_rec.buffer[#demo_rec.buffer + 1] = {
+            t = G.walltime(), sim_t = r2(now()), seq = demo_rec.seq, lc = lc, day = day,
+            p = p_rec, ag = ag_rec, pillars = pillars, shadows = shadows, tentacles = tentacles,
+            lights = lights, loot = loot, rpcs = rpcs,
+        }
+        if #demo_rec.buffer >= 10 or lc == "ghost" or (ag_rec and ag_rec.dead) then
+            demo_rec.flush(lc == "ghost" or (ag_rec and ag_rec.dead))
+        end
+    end
+    function demo_rec.sync(cfg)
+        if type(cfg) ~= "table" then return end
+        local want_active = cfg.active == true and type(cfg.run_id) == "string" and #cfg.run_id > 0
+        local want_hz = math.min(30, math.max(5, tonumber(cfg.hz) or 20))
+        if not want_active then
+            if demo_rec.active then
+                demo_rec.active = false
+                demo_rec.flush(true)
+            end
+            if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
+            demo_rec.run_id = nil
+            demo_rec.rpcs = {}
+            return
+        end
+        local changed = (not demo_rec.active) or (demo_rec.run_id ~= cfg.run_id) or (demo_rec.hz ~= want_hz)
+        if changed then
+            if demo_rec.active and demo_rec.run_id ~= cfg.run_id then demo_rec.flush(true) end
+            demo_rec.active = true
+            demo_rec.run_id = cfg.run_id
+            demo_rec.source = cfg.source or "human"
+            demo_rec.hz = want_hz
+            demo_rec.seq = 0
+            demo_rec.ghost_frames = 0
+            demo_rec.buffer = {}
+            demo_rec.rpcs = {}
+            install_rpc_hook()
+            if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
+            if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
+                demo_rec.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / want_hz, function()
+                    pcall(capture_frame)
+                end)
+            end
+        end
+    end
 end
 
 local function exchange()
@@ -4015,6 +4689,7 @@ local function exchange()
         if not viewer.permitted and not viewer.capture_request then viewer.close("permission_ended") end
         travel_camera.permitted = response.viewer_camera_enabled == true
         if not travel_camera.permitted then travel_camera.run = nil end
+        if response.demo_record ~= nil then pcall(demo_rec.sync, response.demo_record) end
         combat:control(response.control)
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
@@ -4129,7 +4804,8 @@ AddGamePostInit(function()
                 report_error("Viewer map update: " .. tostring(message))
             end
         end
-        if (combat.owner_id or combat.armed) and (not active or combat.encounter) and not emergency_light
+        local in_guardian = combat and combat.encounter and combat.encounter.prefab == "minotaur"
+        if not in_guardian and (combat.owner_id or combat.armed) and (not active or combat.encounter) and not emergency_light
             and lifecycle() == "in_game" and combat_world_phase() == "night" then
             local player = G.ThePlayer
             local _, fuel = held_combat_light()
@@ -4137,12 +4813,15 @@ AddGamePostInit(function()
             if (fuel or 0) <= emergency_fuel_floor
                 and (player.IsInLight and not player:IsInLight() or not stationary_light_at(x,z)) then prepare_emergency_light(true) end
         end
+        if in_guardian and emergency_light then emergency_light = nil end
         if emergency_light then
             local restored, message = pcall(restore_emergency_light)
             if not restored then emergency_light = nil; report_error("Emergency light failed: " .. tostring(message)) end
         end
-        local armor_ok, armor_error = pcall(armor.watchdog)
-        if not armor_ok then report_error("Native helmet update: " .. tostring(armor_error)) end
+        if not in_guardian then
+            local armor_ok, armor_error = pcall(armor.watchdog)
+            if not armor_ok then report_error("Native helmet update: " .. tostring(armor_error)) end
+        end
         local gifts_ok, gifts_error = pcall(update_gifts)
         if not gifts_ok then report_error("Native present update: " .. tostring(gifts_error)) end
         if not active or active.verb ~= "work" and active.verb ~= "ignite" and active.verb ~= "attack"

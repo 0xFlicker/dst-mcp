@@ -128,6 +128,12 @@ export function createMcp(bridge) {
     bridge.viewerCameraEnabled = enabled;
     return { enabled };
   });
+  register('dst_demo_record', 'Toggle passive high-rate (default 20 Hz) arena state and native client RPC recording to .local/human-demos/<run_id>.jsonl without interfering with manual controls. Works during manual human play or automated combat.', {
+    active: z.boolean(),
+    run_id: z.string().regex(/^[A-Za-z0-9._-]{1,80}$/).optional(),
+    source: z.enum(['human', 'bot']).default('human'),
+    hz: z.number().int().min(5).max(30).default(20),
+  }, args => bridge.setDemoRecord(args));
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),
@@ -179,6 +185,9 @@ export function createMcp(bridge) {
   register('dst_drop_item', 'Set down the selected carried item or stack. A flint or rock stack releases exactly one piece. Verify the ground pickup and matching inventory decrease.', {
     item_id: entity,
   }, args => bridge.command('drop_item', args));
+  register('dst_loot_container', 'Open an observed container (such as a Large Ornate Chest) via native RUMMAGE and move all items into inventory. Returns the looted items and any remaining items if inventory is full.', {
+    target_id: entity,
+  }, args => bridge.command('loot_container', args));
   register('dst_cook_meatballs', 'Cook one raw monster meat and three suitable fillers in an observed crock pot. The native action loads individual ingredients, starts cooking and confirms harvested meatballs in inventory. Use dst_eat to eat the meal.', {
     target_id: entity,
   }, args => bridge.command('cook_meatballs', args));

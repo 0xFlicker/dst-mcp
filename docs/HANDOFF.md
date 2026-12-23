@@ -1,6 +1,172 @@
 # Fresh-context handoff: DST MCP
 
-## Objective and current state
+## Ancient Guardian Combat Campaign (Paused after Attempt 200 · December 22, 2026)
+
+**Paused at operator request after Attempt 200.** All local runtime processes are
+stopped cleanly: isolated dedicated server exited `code=0, saved=true` on both
+shards (snapshot 15 in `.local/guardian-fight-01/dst-dev`), Steam DST client
+closed, OBS stopped (`DST-2026-12-22-16-28-06.mp4` finalized locally), and
+MCP bridge (`port 8766`) stopped. No attempt or timer is armed.
+
+- **Revision & build:** Dirty working tree on `main` above base commit
+  `3866d14e626fb1129d143fa99cf9f10fe54523e5`, adapter **`0.19.62`** installed
+  locally (`mod/modinfo.lua`, `mod/modmain.lua`, `mod/scripts/dst_mcp/combat.lua`,
+  `src/bridge.mjs`, `src/server.mjs`, `src/tools.mjs`, `test/tools.test.mjs`,
+  plus untracked `scripts/play-arena.mjs`, `test/demo-record.test.mjs`,
+  `test/guardian-combat.test.mjs`). Windows Steam build 768736, **Lag
+  Compensation OFF**, unmodified client, zero server cheats or hidden state.
+  Live verification of `0.19.62` is pending the next live session.
+- **Checkpoint save:** Immutable Day 9.74 World 7 arrival checkpoint preserved
+  untouched at `.local/guardian-fight-checkpoint/dst-dev` (copied from
+  `.local/rush-07-retry-3`: Wilson 150 HP, 148 hunger, 36 sanity, 38.7% Ham Bat,
+  2 Football Helmets + 7 spare pigskins, 79% Lantern + 18 bulbs, 23% Torch +
+  grass/twigs, 2 Lesser Glow Berries, 3 raw Blue Caps, 1 stale Meat).
+- **Campaign result (honest ledger):** **0 live kills in 200 attempts**
+  (`166` traced runs in `.local/guardian-fight-01/*-trace.json`, local OBS
+  recordings). Wilson now routinely clears Phase 1 with `145–150/150 HP`,
+  survives 7–10+ minutes into Phase 2, chains 10/14 leap stuns and 29+ column
+  stuns, kills nightmare creatures live for sanity recovery, and reaches
+  ~75–85% of the Guardian's 10,000 HP pool before dying in late Phase 2.
+- **Test status (ALL PASSING on `0.19.62`):**
+  - **31 / 31 test files pass (`npm test`):** **727 passed, 0 failed, 2 skipped**
+    (expected Windows symlink skips in `test/install-mod.test.mjs`; `323.1s`),
+    including:
+    - **4 / 4** installed-game Lua harnesses in `test/mod.test.mjs` (`mod-cooking.lua`,
+      `mod-ruins-combat.lua`, `mod-sandbox.lua`, `mod-gameplay.lua` — root-caused
+      earlier timeout: `mod-gameplay.lua` executes ~1,230 JSON exchanges inside
+      pure-JS Fengari at ~190ms/exchange on both `HEAD` and this branch, taking
+      ~5m17s total rather than stalling).
+    - **53 / 53** in `test/guardian-combat.test.mjs` (full 10,000 HP closed-loop
+      Phase 1 + Phase 2 + Shadows + 150ms latency sim + updated Attempt 199/200
+      grazing-pillar regression test).
+    - **2 / 2** in `test/demo-record.test.mjs` (Node `GameBridge` + installed-game
+      Lua Fengari harness verifying 20 Hz passive `SendRPCToServer` hook, shard-load
+      reattach, arena entity capture, and `/demo` batch flush).
+  - Live HTTP + MCP smoke test of `POST /demo`, `GET /demo/status`, and
+    `dst_demo_record` passed against `src/server.mjs` (`0o600` NDJSON write to
+    `.local/human-demos/` + path-traversal rejection).
+- **Passive Human-Play Demo Recorder (`0.19.62`):**
+  - Launch a manual arena session from the immutable Day 9.74 checkpoint with:
+    `node scripts/play-arena.mjs` (optional flags: `--label <name>`, `--hz 20`,
+    `--no-obs`, `--manual-join`, `--no-restore`).
+  - Restores `.local/guardian-fight-01/dst-dev` from `.local/guardian-fight-checkpoint/dst-dev`,
+    starts bridge/server/Steam DST, leaves combat 100% disarmed/manual, and arms
+    passive 20 Hz recording (`dst_demo_record` -> `POST /demo` ->
+    `.local/human-demos/<run_id>.jsonl`), capturing arena state (`p`, `ag`,
+    `pillars`, `shadows`, `tentacles`, `lights`, `loot`) + passthrough native
+    `SendRPCToServer` human actions (`DirectWalking`, `StopWalking`, `LeftClick`,
+    `RightClick`, `AttackButton`, `MakeRecipeFromMenu`, `UseItemFromInvTile`,
+    `DropItemFromInvTile`, etc.). Press `Ctrl+C` when done to flush and save/stop
+    both shards cleanly.
+
+### Most Interesting & Milestone Matches
+
+| Attempt | Version | Duration | Swings | Verified Highlights & What It Proved | Recording (local) |
+|---|---|---:|---:|---|---|
+| **#122** | early P2 | `628.7s` (`10m29s`) | `426` | First 10-minute Phase 2 marathon (`146 HP` at 3m); proved sustained Phase 2 leap/column pacing was viable. | `.local/guardian-fight-01/122-trace.json` |
+| **#180** | `0.19.44` | `469.3s` (`7m49s`) | `396` | **0 darkness ticks (`0/583`)**, only 2 big hits (`>=18`), sanity rebounded `0 -> 44` via live shadow kills. | `.local/guardian-fight-01/180-trace.json` |
+| **#192** | `0.19.53` | **`645.8s` (`10m46s`)** | **`453`** | **Longest & highest-swing run of the campaign**, only 2 big hits in 10m46s, sanity rebounded `0 -> 44`. Exposed late-fight `evade_shadow` tentacle pathing (`11 -> 0`). | `DST-2026-12-22-14-37-16.mp4` |
+| **#194** | `0.19.55` | `371.6s` (`6m12s`) | `299` | **100% HITLESS Phase 1 (`88` P1 `stun_hit`s, `150/150 HP` at 2m36s) & 0 charge gores.** Exposed 250ms live RTT false-triggering a `0.30s` leap-stuck reroute and corner-pillar `90°` `esc_open` cliff rejections. | `DST-2026-12-22-15-12-59.mp4` |
+| **#195** | `0.19.56` | `443.6s` (`7m24s`) | `378` | **Peak Phase 2 `stun_hit` count: `166` total (`80` P1 + `86` P2, ~8,000+ / 10,000 HP!)**, exact `61.6s` glowberry pacing (`176.8s -> 238.4s`), `71 HP` at `7m07s`, zero leap hits for 7m25s. Died in a 5s Terrorbeak flinch -> gore -> leap chain. | `DST-2026-12-22-15-25-21.mp4` |
+| **#197** | `0.19.58` | `367.5s` (`6m08s`) | `276` | **ZERO Ancient Guardian hits for the first 6m10s** (`0` gores, `0` leaps, `0` bites; only 1 big hit all run). Exposed abandoning a dropped lantern during a dark AG stun and `evade_melee` hit-flinch stun-lock inside tentacles. | `DST-2026-12-22-15-44-55.mp4` |
+| **#198** | `0.19.59` | `449.6s` (`7m30s`) | `313` | Entered Phase 2 at **`149/150 HP`**, `130` `stun_hit`s (`89` P1 + `41` P2). Exposed a 27s 2-Terrorbeak stun no-swing dodge loop (`fast_shadow_count <= 1`) and dropping lantern pickup too late. | `DST-2026-12-22-15-55-01.mp4` |
+| **#199** | `0.19.60` | `286.2s` (`4m46s`) | `179` | **`0/357` dark samples**, **`150/150 HP` through 3m08s** (zero lantern abandons after lantern-tether/early-pickup rewrite). Exposed 15s SE-corner trap (`stays_behind_col` pulling back into 2 Terrorbeaks during `walk_loop` + stale `hold_behind_pillar`). | `DST-2026-12-22-16-17-27.mp4` |
+| **#200** | `0.19.61` | `503.9s` (`8m24s`) | `365` | **`144` `stun_hit`s (`81` P1 + `63` P2)**, `29` column stuns, **`10/14` leap stuns**, **`68` `clear_shadow` engagements**, sanity rebounded `0 -> 28` in Phase 2, only `2/621` dark samples, 3rd helmet crafted cleanly (`x3`). Exposed `0.19.61` `hold_behind_pillar` charge-ray false-release (`perp > 2.35`) and a final `4.0u` leap graze (`21 -> 1 HP`). | `DST-2026-12-22-16-28-06.mp4` |
+
+### Key Things Learned (Verified Against Installed DST `scripts.zip` & Live Traces)
+
+1. **Real Lag-Comp-OFF latency is 150–250ms, not 50ms:** Live Steam `response_ms`
+   regularly hits `175–215ms`. Any stuck-detection threshold below `0.45s`
+   false-triggers on normal command RTT (Attempt 194's `0.30s` leap-stuck check
+   steered Wilson 90° into 3 leaps). Movement and attack chaining must use DST's
+   native server-side `RPC.AttackButton` chaining (`chainattack_cb`, exact Frame
+   13 = 0.433s) and committed move timers (`guardian_commit_move`).
+2. **Column hiding geometry & corner pillars:**
+   - Permanent `pillar_ruins` hide offset must be `{3.35, 3.6, 3.15}` (never
+     `3.0u` -> clips at `d=4.0u`), with `±15°` shoulder fallback.
+   - Checking `esc_open` strictly at `90°` tangents steps straight off the two
+     adjacent arena cliffs at every corner pillar whenever a fallen boulder lands
+     nearby; adding `55°` inward-rim candidates and relaxing loose-boulder pinch
+     restored all 4 corner pillars (Attempt 195).
+   - Never hard-exclude nearby fallen columns (`ruins_cavein_obstacle`, `tag =
+     "charge_barrier"`, `OnChangeToObstacle` 0.5s after `_endfall`, zero ceiling
+     rocks); DO hard-avoid falling columns (`y > 0.3` / `fall1..4`, 3.0u radius,
+     -40 HP through helmet) while ignoring minor pebble cave-ins.
+   - `guardian_pillar_blocks` charge-block width must stay tight (`2.20u`
+     permanent / `1.65u` fallen) so Wilson doesn't freeze on a grazing edge, and
+     `ag_urgent` must keep `evade_shadow` from stepping Wilson out into active
+     `atk` (`dist < 20`) or late `paw_loop >= 1.22s`.
+   - `in_front_col` wraps around a pillar require a time-budget slope `< 6.0 u/s`
+     (`5.8 u/s`) AND sticky `prev_dive_p` commitment (dropping the `p.d_guardian
+     > dist + 1.5` check once committed, since `dist` naturally grows past
+     `d_guardian` halfway around the column shoulder!).
+3. **Dropped lantern discipline ("stand ground on it, pick it up earlier, or accept the hit"):**
+   - Never skip lantern pickup because a shadow is near it (`shadow_on_lantern`
+     causes Wilson to bolt into darkness, which is far deadlier than `-4/-10 HP`).
+   - Anchor `evade_shadow` tightly around the dropped lantern (`<= 4.2u`), fight
+     on the lantern instead of peeling to distant `flower_cave`s, budget early
+     stun-end recovery (`early_grab_budget`) to dismiss nearby shadows and grab
+     the lantern before `stun_pst`, wait out `"busy"` swing recovery, and re-click
+     immediately after a hit-flinch (`>= 0.16s` & `not moving`).
+   - `wormlight_lesser` shrinks linearly over `60s` (`IsInLight()` stays `true`
+     at a `0.4u` pinhole during `t=21..60s` while `CanEntitySeeTarget` blinds
+     Wilson to shadows!). Equip lantern at `glow_until` (`21s`) while pacing the
+     2nd glowberry until `glow_fading_until - 10` (`~52s`).
+4. **Nightmare creature & Phase 2 combat rules:**
+   - **1 Crawling Horror alone:** ignore unless directly in the way (pre-hit
+     from `<= 4.3u` exploits Wilson's `+0.5u` reach advantage over Crawler's
+     `3.0u` trigger -> finish Frame 8 -> cancel-dodge -> post-hit dismissal at
+     `0.84s`).
+   - **Any Terrorbeak or 2+ nightmare creatures:** prioritize clearing them from
+     safety (behind cover with dropped lantern/glowberry, or during AG stuns),
+     and ignore far/dark Phase 2 AG stuns to finish live Terrorbeaks. Never
+     pre-hit an unbaited `7 u/s` Terrorbeak (`0` range advantage + RTT = trade).
+   - **SGshadowcreature teleport timing:** `State "attack"` holds `StateTag("attack")`
+     until `animqueueover` (~`1.10s`), suppressing hit-teleport; swing at
+     `atk_el >= 0.84s` so Frame 8 lands post-`animqueueover` and before
+     Terrorbeak's `1.50s` cooldown reset (`beak_time_ok <= atk_start + 1.48s`).
+   - **SGruinsnightmare:** never provoke in `clear_shadow` (75% double 50-dmg
+     `horn_attack` counter-pincer); detect `atk_walk_pre` (Frame 20, `0.86s`)
+     and sidestep horn projectiles strictly perpendicular.
+   - **Phase 2 leaps & tentacles:** `jump_atk_pre` locks target at exact `1.00s`,
+     GroundPound Ring 1 hits `4.0u + 2.0u` overshoot, and Ring 2 (`5.35u`,
+     `-20 HP`) persists `0.20–0.40s` across `stun_jump_pre -> stun_loop`. Hard-
+     avoid `bigshadowtentacle` everywhere (`evade_shadow`, `dodge_leap`,
+     `paw_loop`, `return_to_light`) and never let `return_to_light` target
+     dim/underfoot flowers (`radius < 2.2` or `dl <= 2.2`).
+   - **"Do or do not" crafting:** stop moving first, then hold full craft window
+     (`1.25s` torch / `1.1s` helmet) only when safe (`craft_shadow_clear`,
+     `hp > 55` unless bare-headed).
+
+### Priority Open Issues for Next Session
+
+1. **Resolved in `0.19.62` (unit-tested, live verification pending):**
+   - `hold_behind_pillar` charge-ray false-release (`mod/scripts/dst_mcp/combat.lua:4431-4435`)
+     tightened from `clen >= 1.5, along < -0.5 or perp > 2.35` to `clen >= 3.0,
+     along < -1.0 or perp > (blocker.permanent and 3.85 or 3.25)`, verified in
+     `test/guardian-combat.test.mjs`.
+   - `test/mod.test.mjs` verified passing (`4/4`, `319s` solo / `727/729` full
+     `npm test`).
+   - Passive 20 Hz human-play demo recorder (`dst_demo_record`, `/demo`,
+     `scripts/play-arena.mjs`) implemented, installed (`0.19.62`), and verified.
+2. **Collect live human Ancient Guardian demos & begin `game-autoresearch` Phase 1:**
+   - Run `node scripts/play-arena.mjs` to record 3–10 human arena games
+     (`.local/human-demos/*.jsonl`) as ground-truth parity/comparison snippets
+     (alongside heuristic traces in `.local/guardian-fight-01/*-trace.json`) for
+     the upcoming clean-room Rust `dst-ag-sim` simulator.
+3. **Remaining heuristic polish (if continuing heuristic baseline):**
+   - Attempt 200's lethal `-20 HP` leap hit (`+496.5s`, `21 -> 1 HP`) came from
+     `dodge_leap` choosing a diagonal-under-arc vector (`-ux * 3.2`) that grazed
+     AG's landing at exact `d=4.0u` under `~210ms` RTT; prefer pure perpendicular
+     (`7.5u`) whenever clear of cliffs/tentacles, reserving `-ux` strictly for
+     near-cliff escapes.
+   - Attempt 200's two `-20 HP` Phase 2 gores (`+265.7s` from `17.59u`, `+403.0s`
+     from `11.76u`) happened on unblocked `bait_pillar_charge -> sidestep_charge`
+     transitions.
+
+---
+
+## Objective and current state (Historical · World 7 Arrival)
 
 **December 20, 2026 · World 7 closed at the operator's request.** Wilson
 reached the living Ancient Guardian on **day 9.74** with 150 health, 148

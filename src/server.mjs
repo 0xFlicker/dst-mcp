@@ -12,7 +12,11 @@ import { periodicSnapshots } from './snapshots.mjs';
 const port = 8766;
 const runtimeBuild = await computeRuntimeBuild();
 const runtime = fileURLToPath(new URL('../.local/bridge/', import.meta.url));
+const demoDir = fileURLToPath(new URL('../.local/human-demos/', import.meta.url));
 await mkdir(runtime, { recursive: true, mode: 0o700 });
+let demoDirReady = false;
+let demoQueue = Promise.resolve();
+const demoStats = new Map();
 const navigationStore = await NavigationStore.open(`${runtime}/navigation.json`, { onError(error) {
   console.error(`Map memory write failed; stopping bridge: ${error.message}`);
   process.exit(1);
@@ -55,6 +59,50 @@ app.post('/exchange', express.text({ type: '*/*', limit: '256kb' }), (req, res) 
   }
 });
 
+const demoBatchSchema = z.object({
+  run_id: z.string().regex(/^[A-Za-z0-9._-]{1,80}$/),
+  source: z.enum(['human', 'bot']).default('human'),
+  session: z.string().min(1).max(128).optional(),
+  frames: z.array(z.record(z.string(), z.unknown())).max(200),
+});
+app.post('/demo', express.text({ type: '*/*', limit: '512kb' }), (req, res) => {
+  try {
+    const batch = demoBatchSchema.parse(JSON.parse(req.body));
+    if (batch.frames.length > 0) {
+      const recordedAt = new Date().toISOString();
+      let rpcCount = 0;
+      const lines = batch.frames.map(frame => {
+        if (Array.isArray(frame.rpcs)) rpcCount += frame.rpcs.length;
+        return JSON.stringify({ recorded_at: recordedAt, run_id: batch.run_id, source: batch.source, session: batch.session ?? null, ...frame });
+      }).join('\n') + '\n';
+      const cur = demoStats.get(batch.run_id) ?? { run_id: batch.run_id, source: batch.source, frames: 0, rpcs: 0, last_at: null };
+      cur.frames += batch.frames.length;
+      cur.rpcs += rpcCount;
+      cur.last_at = recordedAt;
+      demoStats.set(batch.run_id, cur);
+      demoQueue = demoQueue.then(async () => {
+        if (!demoDirReady) {
+          await mkdir(demoDir, { recursive: true, mode: 0o700 });
+          demoDirReady = true;
+        }
+        await appendFile(`${demoDir}/${batch.run_id}.jsonl`, lines, { mode: 0o600 });
+      });
+      demoQueue.catch(error => console.error(`Demo write failed: ${error.message}`));
+    }
+    res.json({ ok: true, accepted: batch.frames.length });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+app.get('/demo/status', (_req, res) => {
+  const activeRun = bridge.demoRecord.run_id;
+  res.json({
+    demo_record: bridge.demoRecord,
+    active_stats: activeRun ? (demoStats.get(activeRun) ?? { run_id: activeRun, source: bridge.demoRecord.source, frames: 0, rpcs: 0, last_at: null }) : null,
+    runs: [...demoStats.values()],
+  });
+});
+
 app.post('/mcp', express.json({ limit: '256kb' }), async (req, res) => {
   const server = createMcp(bridge);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -83,7 +131,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   clearInterval(snapshotTimer);
   listener.close(async () => {
     try {
-      await Promise.all([logQueue, navigationStore.close()]);
+      await Promise.all([logQueue, demoQueue, navigationStore.close()]);
       process.exit(0);
     } catch (error) {
       console.error(`Bridge shutdown failed: ${error.message}`);

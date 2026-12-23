@@ -1196,3 +1196,41 @@ semantics, or train/eval equivalence. A native save is not an RL rollout.
 Keep retries grouped by world. Keep raw traces, OBS files, and private world
 identifiers under local control. [Campaign state](RESEARCH_STATE.json)
 records the evaluation split and remaining checks.
+
+## Ancient Guardian combat campaign pause (Attempts 1–200, 2026-12-21–2026-12-22)
+
+Paused at operator request after live Attempt 200. All attempts ran on Windows
+Steam build 768736 with **Lag Compensation OFF**, client-only mod, zero server
+cheats, and restored from the immutable Day 9.74 World 7 arrival checkpoint
+(`.local/guardian-fight-checkpoint/dst-dev`, copied from `.local/rush-07-retry-3`).
+Dirty working tree on `main` above `3866d14e626fb1129d143fa99cf9f10fe54523e5`,
+installed adapter **`0.19.61`** (`mod/modmain.lua` SHA-256 prefix `33a83c52494d7e1b`,
+`mod/scripts/dst_mcp/combat.lua` SHA-256 prefix `4237edc3692ef85c`).
+
+* **Overall ledger:** 200 live attempts (`166` traced in `.local/guardian-fight-01/*-trace.json`,
+  recent runs recorded locally via OBS). **0 live kills yet** (`outcome = wilson_died`).
+* **Best & milestone runs:**
+  * **#192** (`0.19.53`, `DST-2026-12-22-14-37-16.mp4`): `645.8s` (`10m46s`), `453` swings, 2 big hits (`>=18`), sanity rebounded `0 -> 44`.
+  * **#194** (`0.19.55`, `DST-2026-12-22-15-12-59.mp4`): `371.6s`, `299` swings, **100% hitless Phase 1 (`88` P1 `stun_hit`s, `150/150 HP` at 2m36s)** and 0 charge gores.
+  * **#195** (`0.19.56`, `DST-2026-12-22-15-25-21.mp4`): `443.6s`, `378` swings, **`166` `stun_hit`s (`80` P1 + `86` P2, ~8,000+ / 10,000 HP)**, exact `61.6s` glowberry spacing, `71 HP` at `7m07s`.
+  * **#197** (`0.19.58`, `DST-2026-12-22-15-44-55.mp4`): `367.5s`, `276` swings, **0 Ancient Guardian hits for the first 6m10s**.
+  * **#198** (`0.19.59`, `DST-2026-12-22-15-55-01.mp4`): `449.6s`, `313` swings, `130` `stun_hit`s (`89` P1 + `41` P2), entered Phase 2 at `149/150 HP`.
+  * **#199** (`0.19.60`, `DST-2026-12-22-16-17-27.mp4`): `286.2s`, `179` swings, `82` P1 `stun_hit`s, `0/357` dark samples, `150/150 HP` through 3m08s; died in a 15s SE-corner 2-Terrorbeak trap.
+  * **#200** (`0.19.61`, `DST-2026-12-22-16-28-06.mp4`): `503.9s` (`8m24s`), `365` swings, `144` `stun_hit`s (`81` P1 + `63` P2), `29` column stuns, `10/14` leap stuns, `68` `clear_shadow` engagements, `2/621` dark samples, sanity rebounded `0 -> 28` via Phase 2 shadow kills, 3rd helmet crafted (`x3`). Exposed `0.19.61` `hold_behind_pillar` charge-ray false-release (`perp > 2.35` after `1.5u` broke cover 5× `0.07–0.50s` before AG slammed the pillar) and a late `4.0u` diagonal-under-arc leap graze (`21 -> 1 HP`).
+* **Verification & shutdown:** Dedicated server saved and exited cleanly (`code=0`,
+  snapshot 15 on both shards); Steam DST, OBS, and MCP bridge stopped.
+  Following the pause, adapter **`0.19.62`** (`mod/modmain.lua` SHA-256 prefix
+  `b1793e13e165310c`, `mod/scripts/dst_mcp/combat.lua` SHA-256 prefix
+  `53f0e02f5675beea`) was installed locally with:
+  1. The `hold_behind_pillar` charge-ray false-release fix (`clen >= 3.0`,
+     `along < -1.0 or perp > 3.85/3.25`), covered in `test/guardian-combat.test.mjs`.
+  2. A passive 20 Hz human-play demo recorder (`dst_demo_record`, loopback
+     `POST /demo` + `GET /demo/status`, `scripts/play-arena.mjs`) writing
+     arena snapshots + passthrough `SendRPCToServer` human RPCs to
+     `.local/human-demos/<run_id>.jsonl` without interfering with manual play.
+  3. Full `npm test` verification across **all 31 / 31 test files: 727 passed,
+     0 failed, 2 expected Windows symlink skips (`323.1s`)**, confirming
+     `test/mod.test.mjs` was never deadlocked (`mod-gameplay.lua` takes ~5m17s
+     in pure-JS Fengari on both `HEAD` and this branch). Live verification of
+     `0.19.62` is pending the operator's first recorded arena session. See
+     [HANDOFF.md](docs/HANDOFF.md) for full lessons learned and next steps.
