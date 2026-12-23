@@ -295,6 +295,7 @@ def _compute_tentacle_prox_penalty(
 ) -> np.ndarray:
     """Non-farmable tentacle danger-zone shaping from client-visible obs[131:147]:
     returns penalty >= 0.0 (zero anywhere at/outside `radius` or on terminal auto-reset steps)."""
+    radius = _validate_finite_float("tentacle_prox_radius", radius, 0.5, 25.0)
     num_envs = obs_np.shape[0]
     if tentacle_prox_pen <= 0.0:
         return np.zeros((num_envs,), dtype=np.float32)
@@ -308,6 +309,31 @@ def _compute_tentacle_prox_penalty(
         float(tentacle_prox_pen) * ((radius - min_td) / radius),
         0.0,
     ).astype(np.float32)
+
+
+def _compute_hp_shaping(
+    prev_hp: np.ndarray,
+    cur_hp: np.ndarray,
+    is_done: np.ndarray,
+    is_death: np.ndarray,
+    hp_loss_coef: float,
+    hp_heal_coef: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute non-farmable HP delta shaping (`hp_lost`, `hp_gained`, `hp_reward`).
+    Requires `hp_heal_coef <= 0.9 * hp_loss_coef` so damage+heal round-trips are strictly negative;
+    terminal/auto-reset steps never grant heal reward."""
+    hp_lost = np.where(
+        is_death,
+        prev_hp,
+        np.where(is_done, 0.0, np.maximum(0.0, prev_hp - cur_hp)),
+    ).astype(np.float32)
+    hp_gained = np.where(
+        is_done,
+        0.0,
+        np.maximum(0.0, cur_hp - prev_hp),
+    ).astype(np.float32)
+    hp_reward = (float(hp_heal_coef) * hp_gained - float(hp_loss_coef) * hp_lost).astype(np.float32)
+    return hp_lost, hp_gained, hp_reward
 
 
 class _MixedArenaVecEnv:
@@ -433,12 +459,13 @@ def train_ppo(
     ent_verb_coef: float = 0.004,
     ent_end_mult: float = 0.35,
     max_grad_norm: float = 0.5,
-    critic_warmup_updates: int = 12,
+    critic_warmup_updates: Optional[int] = None,
     allow_critic_only: bool = False,
-    kl_init_coef: float = 0.02,
+    kl_init_coef: Optional[float] = None,
     kl_decay_frac: float = 0.12,
     step_penalty: float = 0.0015,
     hp_loss_coef: float = 0.025,
+    hp_heal_coef: float = 0.0,
     dmg_scale: float = 2.5,
     dmg_scale_end: float = 0.5,
     adaptive_anneal_win: float = 0.40,
@@ -450,6 +477,7 @@ def train_ppo(
     shadow_kill_cap: int = 6,
     exact_kit_frac: float = 0.0,
     tentacle_prox_pen: float = 0.0,
+    tentacle_prox_radius: float = 5.2,
     unbury_bias: float = -2.0,
     eval_every: int = 40,
     eval_seeds: int = 25,
@@ -492,6 +520,14 @@ def train_ppo(
     shadow_kill_cap = _validate_nonneg_int("shadow_kill_cap", shadow_kill_cap, hi=MAX_INT32)
     exact_kit_frac = _validate_finite_float("exact_kit_frac", exact_kit_frac, 0.0, 1.0)
     tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
+    tentacle_prox_radius = _validate_finite_float("tentacle_prox_radius", tentacle_prox_radius, 0.5, 25.0)
+    hp_loss_coef = _validate_finite_float("hp_loss_coef", hp_loss_coef, 0.0, MAX_SHAPING_FLOAT)
+    hp_heal_coef = _validate_finite_float("hp_heal_coef", hp_heal_coef, 0.0, MAX_SHAPING_FLOAT)
+    if hp_heal_coef > 0.0 and (hp_loss_coef <= 0.0 or hp_heal_coef > 0.9 * hp_loss_coef):
+        raise ValueError(
+            f"hp_heal_coef ({hp_heal_coef}) must be <= 0.9 * hp_loss_coef ({0.9 * hp_loss_coef}) "
+            f"so damage+heal cannot be farmed"
+        )
 
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
@@ -538,10 +574,27 @@ def train_ppo(
         tentacle_prox_pen = _validate_finite_float(
             "resumed tentacle_prox_pen", resumed_ts["tentacle_prox_pen"], 0.0, MAX_SHAPING_FLOAT
         )
+        tentacle_prox_radius = _validate_finite_float(
+            "resumed tentacle_prox_radius", resumed_ts["tentacle_prox_radius"], 0.5, 25.0
+        )
+        hp_loss_coef = _validate_finite_float(
+            "resumed hp_loss_coef", resumed_ts["hp_loss_coef"], 0.0, MAX_SHAPING_FLOAT
+        )
+        hp_heal_coef = _validate_finite_float(
+            "resumed hp_heal_coef", resumed_ts["hp_heal_coef"], 0.0, MAX_SHAPING_FLOAT
+        )
+        if hp_heal_coef > 0.0 and (hp_loss_coef <= 0.0 or hp_heal_coef > 0.9 * hp_loss_coef):
+            raise ValueError(
+                f"resumed hp_heal_coef ({hp_heal_coef}) must be <= 0.9 * hp_loss_coef ({0.9 * hp_loss_coef})"
+            )
         # Restore full warmup & actor schedules from the required persisted training state.
-        critic_warmup_updates = int(resumed_ts["critic_warmup_updates"])
+        critic_warmup_updates = _validate_nonneg_int(
+            "resumed critic_warmup_updates", resumed_ts["critic_warmup_updates"], hi=MAX_INT32
+        )
         allow_critic_only = bool(resumed_ts["allow_critic_only"])
-        kl_init_coef = float(resumed_ts["kl_init_coef"])
+        kl_init_coef = _validate_finite_float(
+            "resumed kl_init_coef", resumed_ts["kl_init_coef"], 0.0, MAX_SHAPING_FLOAT
+        )
         kl_decay_frac = float(resumed_ts["kl_decay_frac"])
         lr = float(resumed_ts["lr"])
         lr_end = float(resumed_ts["lr_end"])
@@ -594,16 +647,32 @@ def train_ppo(
         model, ckpt_meta = load_checkpoint(init_ckpt, device=device, load_critic=True)
         arch = model.arch
         hidden_dim = model.hidden_dim
-        critic_warmup_updates = 0
-        kl_init_coef = 0.0
+        critic_warmup_updates = _validate_nonneg_int(
+            "critic_warmup_updates", 0 if critic_warmup_updates is None else critic_warmup_updates, hi=MAX_INT32
+        )
+        kl_init_coef = _validate_finite_float(
+            "kl_init_coef", 0.0 if kl_init_coef is None else kl_init_coef, 0.0, MAX_SHAPING_FLOAT
+        )
+        if kl_init_coef > 0.0:
+            bc_ref_actor = copy.deepcopy(model.actor).to(device)
+            bc_ref_actor.eval()
+            for p in bc_ref_actor.parameters():
+                p.requires_grad_(False)
         print(
             f"[PPO:{run_name}] Warm-started weights only from {init_ckpt} "
-            f"(arch={arch}, hidden={hidden_dim}, fresh optimizer/schedule; preserved_best={existing_best})"
+            f"(arch={arch}, hidden={hidden_dim}, warmup={critic_warmup_updates}, "
+            f"kl_init={kl_init_coef}, preserved_best={existing_best})"
         )
     elif init_bc:
         model, bc_meta = load_checkpoint(init_bc, device=device, load_critic=False)
         arch = model.arch
         hidden_dim = model.hidden_dim
+        critic_warmup_updates = _validate_nonneg_int(
+            "critic_warmup_updates", 12 if critic_warmup_updates is None else critic_warmup_updates, hi=MAX_INT32
+        )
+        kl_init_coef = _validate_finite_float(
+            "kl_init_coef", 0.02 if kl_init_coef is None else kl_init_coef, 0.0, MAX_SHAPING_FLOAT
+        )
         unburied = model.actor.unbury_verb_biases(min_bias=unbury_bias)
         print(
             f"[PPO:{run_name}] Loaded BC init {init_bc} (arch={arch}, hidden={hidden_dim}, "
@@ -616,8 +685,14 @@ def train_ppo(
                 p.requires_grad_(False)
     else:
         model = ActorCritic(hidden_dim=hidden_dim, arch=arch).to(device)
-        critic_warmup_updates = 0
-        kl_init_coef = 0.0
+        critic_warmup_updates = _validate_nonneg_int(
+            "critic_warmup_updates", 0 if critic_warmup_updates is None else critic_warmup_updates, hi=MAX_INT32
+        )
+        kl_init_coef = _validate_finite_float(
+            "kl_init_coef", 0.0 if kl_init_coef is None else kl_init_coef, 0.0, MAX_SHAPING_FLOAT
+        )
+        if kl_init_coef > 0.0:
+            raise ValueError("kl_init_coef > 0 requires --init-bc or --init-ckpt")
         print(f"[PPO:{run_name}] Scratch init (arch={arch}, hidden={hidden_dim})")
 
     if stop_after_update is not None and stop_after_update <= start_update:
@@ -729,7 +804,7 @@ def train_ppo(
             f"[PPO:{run_name}] Starting {num_updates} updates ({num_updates * batch_steps:,} env-steps, "
             f"N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, threads={threads_desc}, "
             f"torch_threads={torch.get_num_threads()}, sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, "
-            f"tent_pen={tentacle_prox_pen})"
+            f"tent_pen={tentacle_prox_pen}@{tentacle_prox_radius:.1f}u, hp={hp_loss_coef}/{hp_heal_coef})"
         )
 
         for upd in range(start_update + 1, num_updates + 1):
@@ -830,13 +905,16 @@ def train_ppo(
                 )
                 prev_ag_hp_frac = cur_ag_hp_frac.copy()
 
-                # Non-farmable HP-loss discipline: penalize only HP lost (never reward healing).
+                # Non-farmable HP discipline (penalize HP lost; optionally return <=0.9x on real bluecap heals).
                 cur_hp = (obs_np[:, 0] * 150.0).astype(np.float32)
-                hp_lost = np.where(
-                    is_death,
-                    prev_hp,
-                    np.where(is_done, 0.0, np.maximum(0.0, prev_hp - cur_hp)),
-                ).astype(np.float32)
+                _, _, hp_rew = _compute_hp_shaping(
+                    prev_hp=prev_hp,
+                    cur_hp=cur_hp,
+                    is_done=is_done,
+                    is_death=is_death,
+                    hp_loss_coef=hp_loss_coef,
+                    hp_heal_coef=hp_heal_coef,
+                )
                 prev_hp = cur_hp.copy()
 
                 # One-time HWM milestone when AG dies (bridges 3s chest-spawn window before +win_bonus).
@@ -845,9 +923,11 @@ def train_ppo(
                 prev_ag_dead = np.where(is_done, False, prev_ag_dead | ag_dead_now)
 
                 # Non-farmable tentacle danger-zone shaping (pure client-visible obs[131:147]):
-                # penalizes lingering inside 5.2u of any tentacle so Wilson avoids 60-dmg flinch-locks
-                # before the 0.45s AtkPre + 200ms RTT window closes. Strictly <= 0 (zero penalty >= 5.2u).
-                t_pen = _compute_tentacle_prox_penalty(obs_np, is_done, tentacle_prox_pen)
+                # penalizes lingering inside `tentacle_prox_radius` of any tentacle so Wilson avoids
+                # 60-dmg flinch-locks before the 0.45s AtkPre + 200ms RTT window closes. Strictly <= 0.
+                t_pen = _compute_tentacle_prox_penalty(
+                    obs_np, is_done, tentacle_prox_pen, radius=tentacle_prox_radius
+                )
 
                 term_train = np.where(
                     is_win,
@@ -856,7 +936,7 @@ def train_ppo(
                 ).astype(np.float32)
                 train_rew = (
                     -step_penalty
-                    - hp_loss_coef * hp_lost
+                    + hp_rew
                     - t_pen
                     + dense_term
                     + kill_bonus
@@ -1056,6 +1136,9 @@ def train_ppo(
                     "shadow_kill_cap": shadow_kill_cap,
                     "exact_kit_frac": exact_kit_frac,
                     "tentacle_prox_pen": tentacle_prox_pen,
+                    "tentacle_prox_radius": tentacle_prox_radius,
+                    "hp_loss_coef": hp_loss_coef,
+                    "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
                     "allow_critic_only": allow_critic_only,
                     "kl_init_coef": kl_init_coef,
@@ -1110,6 +1193,9 @@ def train_ppo(
                     "shadow_kill_cap": shadow_kill_cap,
                     "exact_kit_frac": exact_kit_frac,
                     "tentacle_prox_pen": tentacle_prox_pen,
+                    "tentacle_prox_radius": tentacle_prox_radius,
+                    "hp_loss_coef": hp_loss_coef,
+                    "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
                     "allow_critic_only": allow_critic_only,
                     "kl_init_coef": kl_init_coef,
@@ -1174,12 +1260,13 @@ def main() -> None:
     parser.add_argument("--ent-move-coef", type=float, default=0.006)
     parser.add_argument("--ent-verb-coef", type=float, default=0.004)
     parser.add_argument("--ent-end-mult", type=float, default=0.35)
-    parser.add_argument("--critic-warmup", type=int, default=12)
+    parser.add_argument("--critic-warmup", type=int, default=None)
     parser.add_argument("--allow-critic-only", action="store_true")
-    parser.add_argument("--kl-init", type=float, default=0.02)
+    parser.add_argument("--kl-init", type=float, default=None)
     parser.add_argument("--kl-decay-frac", type=float, default=0.12)
     parser.add_argument("--step-penalty", type=float, default=0.0015)
     parser.add_argument("--hp-loss-coef", type=float, default=0.025)
+    parser.add_argument("--hp-heal-coef", type=float, default=0.0)
     parser.add_argument("--dmg-scale", type=float, default=2.5)
     parser.add_argument("--dmg-scale-end", type=float, default=0.5)
     parser.add_argument("--adaptive-anneal-win", type=float, default=0.40)
@@ -1191,6 +1278,7 @@ def main() -> None:
     parser.add_argument("--shadow-kill-cap", type=int, default=6)
     parser.add_argument("--exact-kit-frac", type=float, default=0.0)
     parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
+    parser.add_argument("--tentacle-prox-radius", type=float, default=5.2)
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-seeds", type=int, default=25)
     parser.add_argument("--seed", type=int, default=101)
@@ -1228,6 +1316,7 @@ def main() -> None:
         kl_decay_frac=args.kl_decay_frac,
         step_penalty=args.step_penalty,
         hp_loss_coef=args.hp_loss_coef,
+        hp_heal_coef=args.hp_heal_coef,
         dmg_scale=args.dmg_scale,
         dmg_scale_end=args.dmg_scale_end,
         adaptive_anneal_win=args.adaptive_anneal_win,
@@ -1239,6 +1328,7 @@ def main() -> None:
         shadow_kill_cap=args.shadow_kill_cap,
         exact_kit_frac=args.exact_kit_frac,
         tentacle_prox_pen=args.tentacle_prox_pen,
+        tentacle_prox_radius=args.tentacle_prox_radius,
         eval_every=args.eval_every,
         eval_seeds=args.eval_seeds,
         seed=args.seed,

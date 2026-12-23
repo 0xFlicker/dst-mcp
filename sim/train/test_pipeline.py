@@ -65,6 +65,7 @@ from sim.train.ppo import (
     _allocate_pool_threads,
     _build_training_env_specs,
     _compute_dense_with_shadow_bonus,
+    _compute_hp_shaping,
     _compute_tentacle_prox_penalty,
     compute_update_schedule,
     train_ppo,
@@ -1318,6 +1319,9 @@ class TestSimTrainPipeline(unittest.TestCase):
                     "shadow_kill_cap": 6,
                     "exact_kit_frac": 0.5,
                     "tentacle_prox_pen": 0.04,
+                    "tentacle_prox_radius": 5.8,
+                    "hp_loss_coef": 0.05,
+                    "hp_heal_coef": 0.04,
                     "critic_warmup_updates": 0,
                     "allow_critic_only": False,
                     "kl_init_coef": 0.0,
@@ -1913,6 +1917,29 @@ class TestSimTrainPipeline(unittest.TestCase):
         self.assertEqual(float(t_pen[1]), 0.0)
         self.assertEqual(float(t_pen[2]), 0.0)
         self.assertEqual(float(t_pen[3]), 0.0)
+        # Custom tentacle radius (e.g., 6.0u) scales cleanly and rejects invalid radii
+        t_pen_6 = _compute_tentacle_prox_penalty(
+            obs_t, np.array([False, False, True, False], dtype=bool), tentacle_prox_pen=0.30, radius=6.0
+        )
+        self.assertAlmostEqual(float(t_pen_6[1]), 0.30 * (6.0 - 5.2) / 6.0, places=5)
+        with self.assertRaises(ValueError):
+            _compute_tentacle_prox_penalty(obs_t, np.zeros(4, dtype=bool), 0.1, radius=0.0)
+
+        # 2b) Non-farmable HP shaping: round-trip damage + heal is strictly < 0, and auto-reset pays 0 heal
+        hp_lost, hp_gain, hp_rew = _compute_hp_shaping(
+            prev_hp=np.array([150.0, 130.0, 15.0, 80.0], dtype=np.float32),
+            cur_hp=np.array([130.0, 150.0, 150.0, 150.0], dtype=np.float32),
+            is_done=np.array([False, False, True, True], dtype=bool),
+            is_death=np.array([False, False, True, False], dtype=bool),
+            hp_loss_coef=0.06,
+            hp_heal_coef=0.045,
+        )
+        self.assertAlmostEqual(float(hp_rew[0]), -1.20, places=5)
+        self.assertAlmostEqual(float(hp_rew[1]), +0.90, places=5)
+        self.assertLess(float(hp_rew[0] + hp_rew[1]), 0.0)
+        self.assertAlmostEqual(float(hp_rew[2]), -0.90, places=5)
+        self.assertEqual(float(hp_gain[2]), 0.0)
+        self.assertEqual(float(hp_rew[3]), 0.0)
 
         # 3) _MixedArenaVecEnv lifecycle (including nested-enter rejection), shape checks,
         #    thread-budget partitioning, and env_idx offsetting across pools
@@ -2013,6 +2040,13 @@ class TestSimTrainPipeline(unittest.TestCase):
                 {"tentacle_prox_pen": 1e40},
                 {"tentacle_prox_pen": MAX_SHAPING_FLOAT + 1.0},
                 {"tentacle_prox_pen": False},
+                {"tentacle_prox_radius": 0.1},
+                {"tentacle_prox_radius": 30.0},
+                {"hp_loss_coef": -0.01},
+                {"hp_heal_coef": -0.01},
+                {"hp_loss_coef": 0.05, "hp_heal_coef": 0.05},  # violates <= 0.9 * hp_loss_coef
+                {"hp_loss_coef": 0.0, "hp_heal_coef": 0.01},
+                {"kl_init_coef": 0.05},  # scratch run has no reference actor
             ]:
                 with self.assertRaises(ValueError):
                     train_ppo(
@@ -2046,6 +2080,9 @@ class TestSimTrainPipeline(unittest.TestCase):
                 "shadow_kill_cap": 6,
                 "exact_kit_frac": 0.5,
                 "tentacle_prox_pen": 0.05,
+                "tentacle_prox_radius": 5.8,
+                "hp_loss_coef": 0.06,
+                "hp_heal_coef": 0.045,
                 "critic_warmup_updates": 0,
                 "allow_critic_only": False,
                 "kl_init_coef": 0.0,
@@ -2062,6 +2099,9 @@ class TestSimTrainPipeline(unittest.TestCase):
                 ("shadow_kill_bonus", 1e40),
                 ("shadow_kill_cap", MAX_INT32 + 1),
                 ("tentacle_prox_pen", 1e40),
+                ("tentacle_prox_radius", 0.0),
+                ("hp_loss_coef", -0.1),
+                ("hp_heal_coef", 0.06),  # > 0.9 * 0.06
                 ("exact_kit_frac", 1.5),
             ]:
                 ts_bad = dict(base_ts)
@@ -2082,6 +2122,38 @@ class TestSimTrainPipeline(unittest.TestCase):
                         eval_seeds=1,
                         out_dir=td,
                     )
+
+            # Warm-starting via init_ckpt honors explicit critic_warmup_updates & kl_init_coef
+            seed_ckpt = Path(td) / "seed_init.pt"
+            save_checkpoint(seed_ckpt, m_bad, metadata={"tag": "seed"})
+            train_ppo(
+                run_name="warm_init_kl",
+                init_ckpt=str(seed_ckpt),
+                total_steps=8,
+                num_envs=2,
+                num_threads=1,
+                rollout_len=2,
+                ppo_epochs=1,
+                num_minibatches=1,
+                critic_warmup_updates=1,
+                kl_init_coef=0.05,
+                hp_loss_coef=0.06,
+                hp_heal_coef=0.045,
+                tentacle_prox_pen=0.3,
+                tentacle_prox_radius=5.8,
+                eval_every=2,
+                eval_seeds=1,
+                out_dir=td,
+            )
+            _, _, warm_ts = load_checkpoint_with_training_state(
+                Path(td) / "warm_init_kl" / "latest.pt", require_full=True
+            )
+            assert warm_ts is not None
+            self.assertEqual(warm_ts["critic_warmup_updates"], 1)
+            self.assertAlmostEqual(float(warm_ts["kl_init_coef"]), 0.05, places=6)
+            self.assertIsNotNone(warm_ts["bc_ref_actor_state_dict"])
+            self.assertAlmostEqual(float(warm_ts["tentacle_prox_radius"]), 5.8, places=5)
+            self.assertAlmostEqual(float(warm_ts["hp_heal_coef"]), 0.045, places=5)
 
     def test_quantize_dir(self) -> None:
         self.assertEqual(quantize_dir(0.0, 0.0), 0)
