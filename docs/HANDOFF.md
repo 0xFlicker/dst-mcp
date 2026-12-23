@@ -1,5 +1,119 @@
 # Fresh-context handoff: DST MCP
 
+## Rust Ancient Guardian Simulator, Hybrid GPU PPO & Live Sim-to-Real Transition (December 23, 2026)
+
+**Work is transitioning from macOS Apple Silicon training back to the native
+Windows PC workstation (CUDA GPU + Steam/DST host) for both recurrent (`GRU`)
+policy scaling and live sim-to-real DST testing.**
+
+### Verified Code & Environment State
+
+- **Revision:** `main` at `808d4ea` (plus this handoff update), working tree
+  clean. All simulator, viewer, and hybrid GPU PPO changes passed multi-round
+  Codex code review and live verification.
+- **Clean-room 30 Hz Rust Ancient Guardian simulator ([sim/dst-ag-sim](../sim/dst-ag-sim)):**
+  - `SIM_SEMANTICS_REV = 6`, `engine_fingerprint = 0xb468_db85_b76a_55fc`,
+    `obs_schema_hash = 0x1450_6574_103c_945d`.
+  - Exact Day 9.74 World 7 layout/kit + domain randomization, build-768736
+    Ancient Guardian P1/P2 stategraph (`paw_loop`, solid cooldown-pillar
+    sliding, `4.10u` `atk_cd`-gated running `Gore`, `105t` run cap, falling
+    cave-ins, `jump_atk_pre` 1.00s lock + 2-ring GroundPound, `stun_pst`
+    recovery, `bigshadowtentacle`), sanity shadows (`SGshadowcreature`
+    `animqueueover` teleport timing), spiders, light/lantern/glowberry/Charlie,
+    Wilson torch-toss skill, post-kill chest clear/open, and a 150–250ms
+    Lag-Comp-OFF RTT queue.
+  - Strictly client-visible 196-float ego-centric actor observation
+    ([sim/dst-ag-sim/src/obs.rs](../sim/dst-ag-sim/src/obs.rs)) with factored
+    legality-masked outputs (`move_17`, `verb_18`) and optional 16-float
+    training-only CTDE Omni-Critic ([sim/dst-ag-sim/src/ffi.rs](../sim/dst-ag-sim/src/ffi.rs)).
+  - **Rust tests:** `cargo build --release && cargo test --release` passes
+    **20/20** on both macOS and native Windows (`dst_ag_sim.dll`, 3 lib + 2
+    parity + 15 Truth Gate & regression tests; 681 human-demo snippet parity
+    at `mean_drift = 2.46u`).
+- **HTML5 visual replay verifier ([sim/viewer/index.html](../sim/viewer/index.html)):**
+  - Side-by-side playback for `.local/human-demos/*.jsonl`, live traces, and
+    Rust sim rollouts; HUD height lock (no AG-charge canvas jump), AG `stun_pst`
+    `REC` arc, spiders, responsive narrow panes, adaptive zoom (`0.5` min), and
+    automated Node DOM + DPR (`1 / 1.25 / 2`) regression tests.
+- **Hybrid CPU-rollout / GPU-update PPO ([sim/train/ppo.py](../sim/train/ppo.py), [sim/train/model.py](../sim/train/model.py)):**
+  - Supports `--device {cpu,mps,cuda,auto}` and `--rollout-device {auto,cpu,train}`.
+  - Portable CPU-serialized checkpoints (`load_checkpoint` /
+    `load_checkpoint_with_training_state` preserve strict `engine_fingerprint`
+    and `obs_schema_hash` locks across CPU, MPS, and CUDA).
+  - **Python + GPU tests:** `python -m unittest discover -s sim/train -p "test_*.py" -v`
+    passes **17/17** live on both macOS MPS and Windows CUDA (`RTX 3070`,
+    `torch 2.14.1+cu126`), verifying CPU-vs-GPU numerical parity, shadow sync,
+    KL controls, and bidirectional cross-device resume (`accel -> CPU` MLP and
+    `CPU -> accel` GRU).
+
+### Verified `rev 6` Training Ledger (Honest Validation, `n=100` @ 200ms RTT)
+
+All runs below are stateless `MLP-256` policies evaluated deterministically on the
+stratified Day 9.74 validation split (`50` Spiders ON + `50` Spiders OFF, 200ms
+Lag-Comp-OFF RTT, `takeover_rate = 0.00%`):
+
+| Run | Hardware | Steps | Best Update | Win (Chest) | AG Kill | Phase 2 | Mean AG Dmg | Hits/ep (`ag / sh / tn`) | Timeout |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `r9_tent_50plus` (zero-shot `rev 5 -> 6`) | CPU | 0 | — | 1.0% | 2.0% | 82% | 5,775 | `6.15 / 4.07 / 0.84` | 0% |
+| `b768v6_r2_sharp` | macOS CPU (`69k SPS`) | 100M | `1320` | 10.0% | 11.0% | 96% | 6,865 | `4.94 / 4.02 / 2.53` | 0% |
+| `b768v6_r4_clean` | macOS CPU (`69k SPS`) | 100M | `1140` | 19.0% | 23.0% | 98% | 8,016 | `4.34 / 5.20 / 3.10` | 0% |
+| **`b768v6_r5_mps`** | **macOS MPS (`185k SPS`)** | **150M** | **`2289`** | **26.0%** | **28.0%** | **99%** | **8,257** | **`4.26 / 3.71 / 3.12`** | **0%** |
+
+- **`b768v6_r5_mps` per-queue breakdown (`upd 2289`):**
+  - `Day9.74 Spiders=ON  @200ms`: `Win = 24.0% | Kill = 26.0% | P2 = 100.0% | Dmg = 8,113`
+  - `Day9.74 Spiders=OFF @200ms`: `Win = 28.0% | Kill = 30.0% | P2 = 98.0% | Dmg = 8,401`
+  - Remaining supplies at episode end: `1.94` hats, `5.5` pigskins, `20.7` grass,
+    `93%` lantern, `5.04` torches, `2.99` bluecaps, `1.82` glowberries — Wilson
+    still dies from avoidable chip damage, not resource exhaustion.
+- **Reward shaping lessons to keep:**
+  - Keep `hp_heal_coef = 0.0` and `shadow_kill_bonus <= 0.15 × 4` (higher values
+    cause bluecap-eating shadow farming).
+  - Keep `ent_move / ent_verb` low (`0.0003–0.0008`) when fine-tuning strong
+    actors.
+  - Keep `tentacle_prox_pen` gentle (`0.04–0.06`, never `>= 0.14` while
+    `dmg_scale` is low, or Wilson retreats out of Phase-2 melee).
+
+### Measured Windows PC RTX 3070 CUDA Benchmark (`N=512, T=128`)
+
+- Raw Rust simulator (`dst_ag_sim.dll`, 12 threads): **`1.62M SPS`** (`0.040s` / 65,536 steps).
+- `MLP-256` (`--device cuda --rollout-device auto`): `~108k SPS`, **`198 MB` peak VRAM**.
+- `MLP-512` (`--device cuda --rollout-device auto`): `~69k SPS`, **`309 MB` peak VRAM**.
+- `GRU-256` (`--device cuda --rollout-device auto`): `~35k SPS`, **`387 MB` peak VRAM** (`cuda_upd = 0.825s`, 2× faster than MPS).
+- `GRU-512` (`--device cuda --rollout-device auto`): `~21k SPS`, **`703 MB` peak VRAM**.
+- Tip: benchmark `--rollout-device train` (full CUDA rollout + update) for
+  `GRU-256` / `GRU-512` on RTX 3070 — CUDA launch overhead is tiny, so running
+  GRU rollout inference on GPU may substantially beat CPU rollout inference.
+
+### Next Priority Workstreams on Windows PC
+
+1. **Live DST Sim-to-Real Policy Bridge & Early Reality Check (Do NOT touch `combat.lua`!):**
+   - `combat.lua` is explicitly **outside scope** — never tweak heuristics in it.
+   - Instead, build a **tiny, clean RL inference/action bridge**:
+     - Reuse the tested frame-to-`(obs_196, move_mask_17, verb_mask_18)` logic
+       from [sim/train/dataset.py](../sim/train/dataset.py) in a loopback Python
+       inference server (loads `ActorNet` + optional GRU hidden state, `< 1 ms`
+       inference per tick).
+     - Add a thin Lua RL execution hook in [mod/modmain.lua](../mod/modmain.lua)
+       that posts the existing 20 Hz arena snapshot (`demo_rec` frame) and
+       executes the returned `(move_17, verb_18)` purely through native client
+       `SendRPCToServer` calls while keeping Lag Compensation OFF and passive
+       demo recording ON so every live RL trial can be inspected side-by-side in
+       [sim/viewer/index.html](../sim/viewer/index.html).
+   - Run early live trials from the immutable Day 9.74 checkpoint
+     (`.local/guardian-fight-checkpoint/dst-dev`) to surface any sim-vs-real
+     micro-gaps immediately before pushing to 90%+ in sim.
+2. **Recurrent Lookback (`GRU-256`) Distillation + CUDA PPO Push (Breaking the MLP Ceiling):**
+   - `ActorNet` / `OmniCriticNet` already support `--arch gru` with exact
+     episode-reset sequence handling and CUDA backprop ([sim/train/model.py](../sim/train/model.py)).
+   - Harvest high-quality winning rollouts from `b768v6_r5_mps/best.pt` (e.g.,
+     filtered for `ChestOpened`, high ending HP, low AG/tentacle hits), distill
+     via Behavioral Cloning into a fresh **`--arch gru --hidden-dim 256`**
+     policy so it inherits `r5_mps`'s skills while gaining temporal memory for
+     200ms in-flight RPCs, pillar cooldowns, AG `atk_cd`, and shadow teleports,
+     then push CUDA PPO toward 60–90%+ win rate.
+
+---
+
 ## Ancient Guardian Combat Campaign (Paused after Attempt 200 · December 22, 2026)
 
 **Paused at operator request after Attempt 200.** All local runtime processes are
