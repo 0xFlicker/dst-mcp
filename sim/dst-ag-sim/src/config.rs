@@ -253,6 +253,7 @@ pub const SHADOW_SPAWN_INTERVAL_MIN: f32 = 5.0; // SANITYMONSTERS_SPAWN_INTERVAL
 pub const SHADOW_SPAWN_INTERVAL_MAX: f32 = 15.0; // + SANITYMONSTERS_SPAWN_VARIANCE = 10
 pub const SHADOW_DEAGGRO_SECS: f32 = 2.5; // shadowcreature.lua _deaggrotime + 2.5
 pub const SHADOW_PROVOKED_SECS: f32 = 6.0; // shadowcreature.lua lastwasattackedbytargettime + 6
+pub const SHADOW_RECENT_ATTACK_SECS: f32 = 5.0; // shadowcreature.lua laststartattacktime + 5
 pub const CRAWLER_MAX_HP: f32 = 300.0;
 pub const CRAWLER_SPEED: f32 = 3.0;
 pub const CRAWLER_RAW_DAMAGE: f32 = 20.0; // 4 HP armored
@@ -466,6 +467,14 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_CHARGE_STUN_MIN_TICKS as u64);
     mix(&mut h, AG_STUN_MULT_TICKS as u64);
     mix(&mut h, AG_STUN_MIN_TICKS as u64);
+    mix(&mut h, AG_MELEE_TRIGGER_DIST.to_bits() as u64);
+    mix(&mut h, AG_MELEE_HIT_RADIUS.to_bits() as u64);
+    mix(&mut h, AG_MELEE_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, AG_CHARGE_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, AG_LEAP_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, HAMBAT_BASE_DAMAGE.to_bits() as u64);
+    mix(&mut h, FOOTBALLHAT_ABSORB.to_bits() as u64);
+    mix(&mut h, FOOTBALLHAT_DURABILITY.to_bits() as u64);
     mix(&mut h, AG_BURN_SECS.to_bits() as u64);
     mix(&mut h, AG_BURN_DELAY_SECS.to_bits() as u64);
     mix(&mut h, AG_BURN_DPS.to_bits() as u64);
@@ -536,9 +545,29 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, SHADOW_SPAWN_INTERVAL_MAX.to_bits() as u64);
     mix(&mut h, SHADOW_DEAGGRO_SECS.to_bits() as u64);
     mix(&mut h, SHADOW_PROVOKED_SECS.to_bits() as u64);
+    mix(&mut h, SHADOW_RECENT_ATTACK_SECS.to_bits() as u64);
+    mix(&mut h, SHADOW_ATK_RANGE.to_bits() as u64);
+    mix(&mut h, SHADOW_ATK_HIT_REACH.to_bits() as u64);
     mix(&mut h, SHADOW_ATK_IMPACT_SECS.to_bits() as u64);
+    mix(&mut h, SHADOW_TELEPORT_MIN_DIST.to_bits() as u64);
+    mix(&mut h, SHADOW_TELEPORT_MAX_DIST.to_bits() as u64);
+    mix(&mut h, CRAWLER_MAX_HP.to_bits() as u64);
+    mix(&mut h, CRAWLER_SPEED.to_bits() as u64);
+    mix(&mut h, CRAWLER_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, CRAWLER_SANITY_GAIN.to_bits() as u64);
+    mix(&mut h, CRAWLER_ATK_COOLDOWN.to_bits() as u64);
+    mix(&mut h, BEAK_MAX_HP.to_bits() as u64);
+    mix(&mut h, BEAK_SPEED.to_bits() as u64);
+    mix(&mut h, BEAK_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, BEAK_SANITY_GAIN.to_bits() as u64);
+    mix(&mut h, BEAK_ATK_COOLDOWN.to_bits() as u64);
     mix(&mut h, RUINS_NIGHTMARE_MAX_HP.to_bits() as u64);
     mix(&mut h, RUINS_NIGHTMARE_SPEED.to_bits() as u64);
+    mix(&mut h, RUINS_NIGHTMARE_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, RUINS_NIGHTMARE_SANITY_GAIN.to_bits() as u64);
+    mix(&mut h, RUINS_NIGHTMARE_HORN_TRIGGER_SECS.to_bits() as u64);
+    mix(&mut h, RUINS_NIGHTMARE_DASH_SPEED.to_bits() as u64);
+    mix(&mut h, MAX_SHADOWS as u64);
     mix(&mut h, CRAWLER_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, BEAK_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, SHADOW_ANIMQUEUEOVER_SECS.to_bits() as u64);

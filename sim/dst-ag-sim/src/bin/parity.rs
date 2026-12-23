@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use dst_ag_sim::arena::dist;
 use dst_ag_sim::config::*;
 use dst_ag_sim::latency::{PolicyAction, VerbAction};
-use dst_ag_sim::replay::{load_heuristic_trace_json, load_human_demo_jsonl};
+use dst_ag_sim::replay::{load_heuristic_trace_json, load_human_demo_jsonl, HeuristicSample};
 use dst_ag_sim::ArenaEnv;
 
 fn repo_root() -> PathBuf {
@@ -203,6 +203,42 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
     Ok((total_snippets, global_mean, max_err))
 }
 
+/// Diagnostic-only lit-cave baseline sanity drain (samples/min).
+/// Stops strictly before darkness, sanity gain, hunger gain, <=20 sanity, or an
+/// implausibly sharp single-step sanity drop (e.g. blue cap/glowberry eaten at capped hunger).
+/// Returns `None` when fewer than 2.0s of clean lit data exist.
+fn compute_lit_baseline_spm(samples: &[HeuristicSample]) -> Option<f32> {
+    let s0 = samples.first()?;
+    if !s0.in_light {
+        return None;
+    }
+    let mut last_clean_idx = 0usize;
+    for i in 1..samples.len() {
+        let prev = &samples[i - 1];
+        let smp = &samples[i];
+        let step_dt = (smp.t_sec - prev.t_sec).max(0.0);
+        let max_plausible_drop = step_dt * 1.0 + 3.0;
+        if !smp.in_light
+            || smp.sanity > prev.sanity
+            || smp.hunger > prev.hunger
+            || (prev.sanity - smp.sanity) > max_plausible_drop
+            || smp.sanity <= 20.0
+        {
+            break;
+        }
+        last_clean_idx = i;
+    }
+    if last_clean_idx == 0 {
+        return None;
+    }
+    let clean = &samples[last_clean_idx];
+    let sdt = clean.t_sec - s0.t_sec;
+    if !sdt.is_finite() || sdt < 2.0 {
+        return None;
+    }
+    Some((s0.sanity - clean.sanity) / sdt * 60.0)
+}
+
 fn check_heuristic_traces(dir: &Path) -> Result<bool, String> {
     let files = collect_files(dir, "-trace.json")?;
     if files.is_empty() {
@@ -342,31 +378,13 @@ fn check_heuristic_traces(dir: &Path) -> Result<bool, String> {
         hun_err_sum += hun_residual;
         hun_n += 1;
 
-        // Diagnostic-only lit-cave baseline sanity drain: require continuously lit samples and stop
-        // strictly BEFORE any sanity gain, hunger gain (consumable), darkness, or <=20 sanity threshold.
-        let mut san_rate_str = String::from("n/a");
-        if s0.in_light {
-            let mut last_clean_idx = 0usize;
-            for i in 1..tr.samples.len() {
-                let prev = &tr.samples[i - 1];
-                let smp = &tr.samples[i];
-                if !smp.in_light
-                    || smp.sanity > prev.sanity
-                    || smp.hunger > prev.hunger
-                    || smp.sanity <= 20.0
-                {
-                    break;
-                }
-                last_clean_idx = i;
-            }
-            if last_clean_idx >= 1 {
-                let clean = &tr.samples[last_clean_idx];
-                let sdt = (clean.t_sec - s0.t_sec).max(1.0);
-                let live_spm = (s0.sanity - clean.sanity) / sdt * 60.0;
+        let san_rate_str = match compute_lit_baseline_spm(&tr.samples) {
+            Some(live_spm) => {
                 let sim_spm = WILSON_CAVE_SANITY_DRAIN_PER_SEC * 60.0;
-                san_rate_str = format!("{live_spm:.1} vs diag lit_base {sim_spm:.1}/m");
+                format!("{live_spm:.1} vs diag lit_base {sim_spm:.1}/m")
             }
-        }
+            None => String::from("n/a"),
+        };
 
         let trace_ag_d0 = if s0.mino_dist.is_finite() {
             format!("{:.2}u", s0.mino_dist)
@@ -461,5 +479,40 @@ fn main() {
     println!("\nNote: Core build 768736 constants were verified in memory against local .local/scripts.zip (spider_dropper, TOSS ground-torch verb, and spear remain deferred).");
     if had_err {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(t_sec: f32, sanity: f32, hunger: f32, in_light: bool) -> HeuristicSample {
+        HeuristicSample {
+            t_sec,
+            hp: 150.0,
+            hunger,
+            sanity,
+            px: 0.0,
+            pz: 0.0,
+            in_light,
+            head_pct: None,
+            hats: None,
+            hands: None,
+            mino_dist: 10.0,
+            mino_dead: false,
+            phase: "test".to_string(),
+            attempts: 0,
+        }
+    }
+
+    #[test]
+    fn lit_baseline_rejects_capped_hunger_consumable_and_short_windows() {
+        // Capped hunger (150) + blue cap (-15 sanity at t=10s) must stop strictly before t=10s.
+        let s = vec![mk(0.0, 50.0, 150.0, true), mk(6.0, 49.5, 150.0, true), mk(10.0, 34.0, 150.0, true)];
+        let rate = compute_lit_baseline_spm(&s).expect("clean 6s lit prefix");
+        assert!((rate - 5.0).abs() < 0.05, "got {rate}");
+        // Subsecond window (< 2.0s) returns None instead of flooring duration to 1.0s.
+        let short = vec![mk(0.0, 50.0, 150.0, true), mk(0.8, 49.9, 150.0, true)];
+        assert!(compute_lit_baseline_spm(&short).is_none());
     }
 }

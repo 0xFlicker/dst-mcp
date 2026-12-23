@@ -350,10 +350,19 @@ impl Arena {
         None
     }
 
-    /// Queue a staggered falling cave-in (0.3..2.3s delay before spawn_cavein).
-    pub fn schedule_cavein(&mut self, delay: f32, x: f32, z: f32) {
+    /// Queue a staggered falling cave-in (0.3..2.3s delay before spawn_cavein),
+    /// enforcing total fallen + pending capacity and shared pillar clearance upfront.
+    pub fn schedule_cavein(&mut self, delay: f32, x: f32, z: f32) -> bool {
+        let fallen_count = self.pillars.iter().filter(|p| !p.permanent && !p.breaking).count();
+        if fallen_count + self.pending_caveins.len() >= MAX_FALLEN_PILLARS {
+            return false;
+        }
         let (cx, cz) = self.clamp(x, z);
+        if self.pillars.iter().any(|p| p.permanent && dist(cx, cz, p.x, p.z) < CAVEIN_PILLAR_CLEARANCE) {
+            return false;
+        }
         self.pending_caveins.push((delay.max(0.0), cx, cz));
+        true
     }
 
     /// Advance scheduled/falling cave-in debris, obstacle settle timers, pillar cooldowns, and shatter timers.

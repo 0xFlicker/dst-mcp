@@ -16,7 +16,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0xece8_8a6e_d6b8_e6b8;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0xc336_3eab_25fd_3e54;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x9761_f20e_7526_16a4;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -317,7 +317,28 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     let realized_rocks = env_c.arena.pillars.len() - pillars_before;
     assert_eq!(realized_rocks, total_queued_or_spawned, "Scheduled cave-ins must never be silently dropped!");
 
-    // 3b. Unobstructed charge hit radius boundary: immediately inside (3.85u) vs outside (3.95u) of 3.90u.
+    // 3b. Near-capacity cave-in scheduling enforces MAX_FALLEN_PILLARS upfront (F-040).
+    let mut env_cap = ArenaEnv::new(cfg.clone(), 14);
+    for i in 0..7u32 {
+        let mut fp = dst_ag_sim::arena::Pillar::falling_cavein(800 + i, -640.0 + (i as f32) * 2.0, 560.0);
+        fp.falling = false;
+        fp.y = 0.0;
+        fp.barrier = true;
+        env_cap.arena.pillars.push(fp);
+    }
+    assert!(env_cap.arena.schedule_cavein(0.4, -634.0, 562.0), "8th rock must be accepted!");
+    assert!(!env_cap.arena.schedule_cavein(0.4, -630.0, 562.0), "9th rock must be rejected at capacity!");
+    assert!(!env_cap.arena.schedule_cavein(0.4, -626.0, 562.0), "10th rock must be rejected at capacity!");
+    let pending_n = env_cap.arena.pending_caveins.len();
+    assert_eq!(pending_n, 1);
+    for _ in 0..30 {
+        env_cap.step_single_tick();
+    }
+    assert!(env_cap.arena.pending_caveins.is_empty());
+    let fallen_after = env_cap.arena.pillars.iter().filter(|p| !p.permanent && !p.breaking).count();
+    assert_eq!(fallen_after, MAX_FALLEN_PILLARS, "All accepted rocks must realize with zero silent drops!");
+
+    // 3c. Unobstructed charge hit radius boundary: immediately inside (3.85u) vs outside (3.95u) of 3.90u.
     let mut env_hit = ArenaEnv::new(cfg.clone(), 12);
     env_hit.arena.pillars.clear();
     env_hit.ag.x = -640.0;
@@ -624,6 +645,12 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut p_ae = p_pr.clone();
     p_ae.shadows[0].aggro_engaged = true;
     assert_ne!(p_pr.state_hash(), p_ae.state_hash(), "state_hash must cover shadow.aggro_engaged");
+    let mut p_ra = p_pr.clone();
+    p_ra.shadows[0].recent_attack_rem = 2.0;
+    assert_ne!(p_pr.state_hash(), p_ra.state_hash(), "state_hash must cover shadow.recent_attack_rem");
+    let mut p_scd = base.clone();
+    p_scd.shadow_spawn_cd = Some(7.5);
+    assert_ne!(h0, p_scd.state_hash(), "state_hash must cover shadow_spawn_cd");
     let mut p_dmg = base.clone();
     p_dmg.ag.total_damage_taken = 42.0;
     assert_ne!(h0, p_dmg.state_hash(), "state_hash must cover AG total_damage_taken");
@@ -878,7 +905,7 @@ fn mechanics_and_safety_regressions() {
     //    plus falling cave-in (-8 HP armored, 1.40s fall).
     let mut env = ArenaEnv::new(cfg.clone(), 5);
     env.arena.flowers.clear();
-    env.shadow_spawn_cd = 999.0;
+    env.shadow_spawn_cd = Some(999.0);
     env.shadow_pop_cd = 999.0;
     env.player.x = -634.0;
     env.player.z = 562.0;
@@ -1076,7 +1103,7 @@ fn mechanics_and_safety_regressions() {
     //     plus combined-light visibility with Torch equipped (F-044), post-tick refresh (F-045), and lethal burn ordering (F-042/F-048).
     let mut eto = ArenaEnv::new(cfg.clone(), 17);
     eto.arena.flowers.clear();
-    eto.shadow_spawn_cd = 999.0;
+    eto.shadow_spawn_cd = Some(999.0);
     eto.shadow_pop_cd = 999.0;
     eto.player.x = -634.0;
     eto.player.z = 559.0;
@@ -1251,6 +1278,54 @@ fn mechanics_and_safety_regressions() {
         let _ = sp_ret.tick(DT, -634.0, 562.0, &ar_ret, false);
     }
     assert!(!sp_ret.is_engaged() && sp_ret.provoked_rem == 0.0 && sp_ret.deaggro_rem == 0.0, "Provoked shadow must disengage after 6.0s recovery while sane!");
+
+    // Recent-attack grace period (F-053): swing start at provoked_rem=0.05s keeps shadow engaged for 5.0s.
+    let mut e_ra = ArenaEnv::new(cfg.clone(), 23);
+    e_ra.shadow_pop_cd = 999.0;
+    e_ra.shadow_target_pop = 0; // cleanup eligible if disengaged
+    e_ra.shadow_spawn_cd = Some(DT * 0.5);
+    e_ra.player.sanity = 60.0;
+    e_ra.player.insane = false;
+    e_ra.player.hands = HandItem::Hambat;
+    e_ra.player.glow_rem = 55.0;
+    e_ra.player.update_lighting(&e_ra.arena, None);
+    let sid_ra = e_ra.arena.alloc_id();
+    let mut s_ra = Shadow::spawn(sid_ra, ShadowKind::CrawlingHorror, e_ra.player.x + 2.0, e_ra.player.z);
+    s_ra.provoked_rem = 0.05;
+    s_ra.cooldown = 99.0;
+    e_ra.shadows.push(s_ra);
+    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // sets recent_attack_rem = 5.0
+    assert!(!e_ra.shadows.is_empty(), "Shadow under active recent-attack grace must NOT despawn during swing!");
+    assert!(e_ra.shadows[0].recent_attack_rem > 4.5 && e_ra.shadows[0].is_engaged());
+
+    // Kill-and-replacement scheduling (F-038): killing a shadow at target_pop=1 schedules 5..15s replacement, NOT instant respawn.
+    let mut e_rep = ArenaEnv::new(cfg.clone(), 24);
+    e_rep.shadow_pop_cd = 999.0;
+    e_rep.shadow_target_pop = 1;
+    e_rep.shadow_spawn_cd = None;
+    e_rep.player.sanity = 10.0;
+    e_rep.player.insane = true;
+    e_rep.player.hands = HandItem::Hambat;
+    e_rep.player.glow_rem = 55.0;
+    e_rep.player.update_lighting(&e_rep.arena, None);
+    let sid_rep = e_rep.arena.alloc_id();
+    let mut s_rep = Shadow::spawn(sid_rep, ShadowKind::CrawlingHorror, e_rep.player.x + 2.0, e_rep.player.z);
+    s_rep.hp = 1.0;
+    s_rep.cooldown = 99.0;
+    e_rep.shadows.push(s_rep);
+    e_rep.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    for _ in 0..8 {
+        e_rep.step_single_tick();
+    }
+    assert!(e_rep.shadows.is_empty(), "Killed shadow must NOT respawn immediately!");
+    let delay = e_rep.shadow_spawn_cd.expect("Replacement spawn task must be scheduled!");
+    assert!((SHADOW_SPAWN_INTERVAL_MIN - 0.5..=SHADOW_SPAWN_INTERVAL_MAX).contains(&delay), "Replacement delay {delay} outside 5..15s!");
+    // Changing target_pop (1 -> 2) while replacement is already pending must preserve existing delay.
+    e_rep.player.sanity = 10.0;
+    e_rep.shadow_spawn_cd = Some(9.0);
+    e_rep.shadow_pop_cd = DT * 0.5;
+    e_rep.step_single_tick();
+    assert!(e_rep.shadow_spawn_cd.unwrap() > 8.5, "StartSpawn must preserve existing scheduled replacement!");
 
     // Population target grows probabilistically (not instantly) at <=100 and <=20 sanity.
     let mut saw_pop_zero = false;

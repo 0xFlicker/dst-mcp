@@ -63,10 +63,10 @@ pub struct ArenaEnv {
     pub terminal_paid: bool,
     pub outcome: Outcome,
 
-    // Shadow population & spawn timers (shadowcreaturespawner.lua) & AG tentacle check ticks (minotaur.lua: 0.2s).
+    // Shadow population & spawn task (shadowcreaturespawner.lua) & AG tentacle check ticks (minotaur.lua: 0.2s).
     pub shadow_target_pop: usize,
     pub shadow_pop_cd: f32,
-    pub shadow_spawn_cd: f32,
+    pub shadow_spawn_cd: Option<f32>,
     pub tentacle_check_ticks: u32,
 
     // Telemetry / truth-gate counters
@@ -117,9 +117,9 @@ impl ArenaEnv {
             terminal_paid: false,
             outcome: Outcome::Ongoing,
             shadow_target_pop: 0,
-            // Native shadowcreaturespawner evaluates population and starts spawning immediately on target change.
+            // Native shadowcreaturespawner evaluates population immediately; spawntask starts on target change.
             shadow_pop_cd: 0.0,
-            shadow_spawn_cd: 0.0,
+            shadow_spawn_cd: None,
             tentacle_check_ticks: 0,
             ag_hits_landed: 0,
             shadow_kills: 0,
@@ -213,7 +213,13 @@ impl ArenaEnv {
         mix_f32(&mut mix_u64, self.config.pillar_jitter);
         mix_u64(self.shadow_target_pop as u64);
         mix_f32(&mut mix_u64, self.shadow_pop_cd);
-        mix_f32(&mut mix_u64, self.shadow_spawn_cd);
+        match self.shadow_spawn_cd {
+            Some(cd) => {
+                mix_u64(1);
+                mix_f32(&mut mix_u64, cd);
+            }
+            None => mix_u64(0),
+        }
         mix_u64(self.tentacle_check_ticks as u64);
         mix_f32(&mut mix_u64, self.reward_damage_paid);
 
@@ -350,6 +356,7 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, s.rot_rad);
             mix_u64(s.aggro_engaged as u64);
             mix_f32(&mut mix_u64, s.provoked_rem);
+            mix_f32(&mut mix_u64, s.recent_attack_rem);
             mix_f32(&mut mix_u64, s.deaggro_rem);
         }
         mix_u64(self.tentacles.len() as u64);
@@ -692,6 +699,13 @@ impl ArenaEnv {
             return true;
         }
         self.pending_shadow_target = None;
+        if let SwingTarget::Shadow(id) = target {
+            // shadowcreature.lua keeptargetfn: recent attack start retains target for 5.0s.
+            if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+                s.recent_attack_rem = SHADOW_RECENT_ATTACK_SECS;
+                s.aggro_engaged = true;
+            }
+        }
         self.player.moving = false;
         self.player.move_dir = 0;
         self.player.swing_active = true;
@@ -928,38 +942,51 @@ impl ArenaEnv {
                 }
             }
             if self.shadow_target_pop != prev_target_pop {
-                // StartSpawn schedules reconciliation immediately (DoTaskInTime(0, UpdateSpawn)).
-                self.shadow_spawn_cd = 0.0;
+                // StartSpawn: only schedule immediately when no spawntask is already pending.
+                if self.shadow_spawn_cd.is_none() {
+                    self.shadow_spawn_cd = Some(0.0);
+                }
             }
             self.shadow_pop_cd = self.rng.range_f32(SHADOW_POP_CHANGE_MIN, SHADOW_POP_CHANGE_MAX);
         }
-        if !self.player.dead && self.shadows.len() != self.shadow_target_pop {
-            self.shadow_spawn_cd -= DT;
-            if self.shadow_spawn_cd <= 0.0 {
-                if self.shadows.len() < self.shadow_target_pop && self.shadows.len() < MAX_SHADOWS {
-                    let kind = if self.config.spawn_ruins_nightmare && self.ag.phase2 && self.rng.chance(0.25) {
-                        ShadowKind::RuinsNightmare
-                    } else if san_pct < SHADOW_SPAWN_PCT_HIGH && self.rng.chance(0.5) {
-                        ShadowKind::Terrorbeak
-                    } else {
-                        ShadowKind::CrawlingHorror
-                    };
-                    let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
-                    let r = self.rng.range_f32(9.0, 15.0);
-                    let (sx, sz) = self.arena.clamp(
-                        self.player.x + ang.cos() * r,
-                        self.player.z + ang.sin() * r,
-                    );
-                    let sid = self.arena.alloc_id();
-                    self.shadows.push(Shadow::spawn(sid, kind, sx, sz));
-                    if self.shadows.len() < self.shadow_target_pop {
-                        self.shadow_spawn_cd = self.rng.range_f32(SHADOW_SPAWN_INTERVAL_MIN, SHADOW_SPAWN_INTERVAL_MAX);
-                    }
-                } else if self.shadows.len() > self.shadow_target_pop {
-                    if let Some(pos) = self.shadows.iter().rposition(|s| !s.is_engaged() && !s.attacking) {
-                        self.shadows.remove(pos);
+        if self.shadows.len() == self.shadow_target_pop {
+            self.shadow_spawn_cd = None;
+        } else if !self.player.dead {
+            if let Some(rem) = self.shadow_spawn_cd.as_mut() {
+                *rem -= DT;
+                if *rem <= 0.0 {
+                    if self.shadows.len() < self.shadow_target_pop && self.shadows.len() < MAX_SHADOWS {
+                        let kind = if self.config.spawn_ruins_nightmare && self.ag.phase2 && self.rng.chance(0.25) {
+                            ShadowKind::RuinsNightmare
+                        } else if san_pct < SHADOW_SPAWN_PCT_HIGH && self.rng.chance(0.5) {
+                            ShadowKind::Terrorbeak
+                        } else {
+                            ShadowKind::CrawlingHorror
+                        };
+                        let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
+                        let r = self.rng.range_f32(9.0, 15.0);
+                        let (sx, sz) = self.arena.clamp(
+                            self.player.x + ang.cos() * r,
+                            self.player.z + ang.sin() * r,
+                        );
+                        let sid = self.arena.alloc_id();
+                        self.shadows.push(Shadow::spawn(sid, kind, sx, sz));
+                        self.shadow_spawn_cd = if self.shadows.len() != self.shadow_target_pop {
+                            Some(self.rng.range_f32(SHADOW_SPAWN_INTERVAL_MIN, SHADOW_SPAWN_INTERVAL_MAX))
+                        } else {
+                            None
+                        };
+                    } else if self.shadows.len() > self.shadow_target_pop {
+                        if let Some(pos) = self.shadows.iter().rposition(|s| !s.is_engaged() && !s.attacking) {
+                            self.shadows.remove(pos);
+                        }
+                        if self.shadows.len() == self.shadow_target_pop {
+                            self.shadow_spawn_cd = None;
+                        }
                     }
                 }
+            } else if self.shadows.len() < self.shadow_target_pop {
+                self.shadow_spawn_cd = Some(self.rng.range_f32(SHADOW_SPAWN_INTERVAL_MIN, SHADOW_SPAWN_INTERVAL_MAX));
             }
         }
 
@@ -1043,6 +1070,17 @@ impl ArenaEnv {
                     self.shadow_kills += 1;
                     self.player.sanity = (self.player.sanity + san_gain).min(WILSON_MAX_SANITY);
                     self.player.sync_insanity();
+                    // StopTracking: schedule randomized 5..15s replacement if under target and no task exists.
+                    if self.shadows.len() != self.shadow_target_pop {
+                        if self.shadow_spawn_cd.is_none() {
+                            self.shadow_spawn_cd = Some(self.rng.range_f32(
+                                SHADOW_SPAWN_INTERVAL_MIN,
+                                SHADOW_SPAWN_INTERVAL_MAX,
+                            ));
+                        }
+                    } else {
+                        self.shadow_spawn_cd = None;
+                    }
                 }
             }
         }
