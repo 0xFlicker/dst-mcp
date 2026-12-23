@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x5b94_9e7a_ed92_b44d;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x1313_7fd8_1cc9_68c7;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -217,6 +217,15 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(AG_PAW_LOOP_TICKS, 45);
     assert_eq!(AG_MELEE_HIT_TICKS, 16);
     assert_eq!(AG_MELEE_DUR_TICKS, 32);
+    assert_eq!(AG_MELEE_TRIGGER_DIST, 4.10);
+    assert_eq!(AG_HASRAMMED_MELEE_DIST, 5.80);
+    assert_eq!(AG_RAMMED_COOLDOWN_SECS, 3.00);
+    assert_eq!(AG_CLOSE_TO_PILLAR_RADIUS, 4.00);
+    assert_eq!(AG_CHARGE_MAX_DIST, 25.0);
+    assert_eq!(AG_CHARGE_MAX_TICKS, 150);
+    assert_eq!(AG_CHARGE_GIVEUP_DIST, 10.0);
+    assert_eq!(AG_GORE_DUR_TICKS, 18);
+    assert_eq!(AG_LEAP_MAX_RANGE, 15.0);
     assert_eq!(AG_STUN_PRE_TICKS, 16);
     assert_eq!(AG_STUN_JUMP_PRE_TICKS, 14);
     assert_eq!(AG_STUN_PST_TICKS, 74);
@@ -379,8 +388,8 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_c.ag.charge_dx = -1.0;
     env_c.ag.charge_dz = 0.0;
     env_c.ag.charge_ticks = 0;
-    env_c.player.x = -625.0;
-    env_c.player.z = 570.0;
+    env_c.player.x = sw.x - 4.0;
+    env_c.player.z = sw.z;
     let pillars_before = env_c.arena.pillars.len();
     for _ in 0..30 {
         env_c.step_single_tick();
@@ -459,7 +468,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_hit.player.glow_rem = 55.0;
     env_hit.player.update_lighting(&env_hit.arena, env_hit.ag.fire_pos());
     env_hit.step_single_tick();
-    assert_eq!(env_hit.ag.state, AgState::Walk, "Charge inside 3.90u must hit and end charge!");
+    assert_eq!(env_hit.ag.state, AgState::Gore, "Charge inside 3.90u must hit and enter Gore!");
     assert!((150.0 - env_hit.player.hp - 20.0).abs() < 0.1, "Charge hit must deal 20 HP armored!");
 
     let mut env_miss = ArenaEnv::new(cfg.clone(), 12);
@@ -1830,6 +1839,7 @@ fn mechanics_and_safety_regressions() {
     eb.ag.z = 576.0;
     eb.ag.state = AgState::Walk;
     eb.ag.atk_cd = 99.0;
+    eb.ag.rammed_cd = 99.0;
     let bsid = eb.arena.alloc_id();
     let mut bs = Shadow::spawn(bsid, ShadowKind::CrawlingHorror, -629.0, 562.0); // 5.0u East
     bs.attacking = true;
@@ -1874,6 +1884,7 @@ fn mechanics_and_safety_regressions() {
     eb2.ag.z = 576.0;
     eb2.ag.state = AgState::Walk;
     eb2.ag.atk_cd = 99.0;
+    eb2.ag.rammed_cd = 99.0;
     let bsid2 = eb2.arena.alloc_id();
     let mut bs2 = Shadow::spawn(bsid2, ShadowKind::CrawlingHorror, -628.5, 562.0); // 5.5u East
     bs2.attacking = true;
@@ -2481,6 +2492,10 @@ fn codex_round1_fidelity_and_privacy_regressions() {
         e_chg.step_single_tick();
     }
     assert_eq!(e_chg.spiders[0].hp, SPIDER_DROPPER_MAX_HP - AG_CHARGE_RAW_DAMAGE);
+    assert_eq!(e_chg.ag.state, AgState::Gore, "Charge contact must enter SGminotaur runningattack (Gore)!");
+    for _ in 0..AG_GORE_DUR_TICKS {
+        e_chg.step_single_tick();
+    }
     assert_eq!(e_chg.ag.state, AgState::Walk);
 
     // F-008 & F-010: Fuel conservation across toss partial -> craft spare -> recover partial -> toss both, PLUS 5 simultaneous active ground torches!
@@ -3391,5 +3406,222 @@ fn stationary_reach_boundaries_and_pursuit_cancellation_regressions() {
             env.player.x,
             x_after_move
         );
+    }
+}
+
+#[test]
+fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::zero();
+    cfg.spawn_spiders = true;
+
+    // 1. `shouldramattack`: no 6.8u minimum distance; charges immediately at 5.0u when rammed_cd == 0,
+    //    and obeys 3.0s `rammed` cooldown by falling through to stutter-step walk after a charge.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 501);
+        env.shadow_pop_cd = 999.0;
+        env.arena.pillars.clear();
+        env.ag.x = -634.0;
+        env.ag.z = 562.0;
+        env.ag.state = AgState::Walk;
+        env.ag.rammed_cd = 0.0;
+        env.ag.has_rammed = false;
+        env.player.x = -634.0;
+        env.player.z = 557.0; // 5.0u South (< old fake 6.8u threshold)
+        env.step_single_tick();
+        assert_eq!(env.ag.state, AgState::PawLoop, "AG must start PawLoop at 5.0u when rammed_cd == 0");
+
+        // With rammed_cd > 0, AG stays in stutter-step Walk (frames 0..6 stopped, frames 7..19 moving).
+        let mut env_w = ArenaEnv::new(cfg.clone(), 502);
+        env_w.shadow_pop_cd = 999.0;
+        env_w.arena.pillars.clear();
+        env_w.ag.x = -634.0;
+        env_w.ag.z = 562.0;
+        env_w.ag.state = AgState::Walk;
+        env_w.ag.rammed_cd = 3.0;
+        env_w.ag.walk_cycle_ticks = 0;
+        env_w.player.x = -634.0;
+        env_w.player.z = 552.0; // 10u South
+        let z0 = env_w.ag.z;
+        for _ in 0..7 {
+            env_w.step_single_tick();
+        }
+        assert_eq!(env_w.ag.state, AgState::Walk);
+        assert!((env_w.ag.z - z0).abs() < 1e-4, "Stutter-step walk must pause on frames 0..7");
+        for _ in 0..13 {
+            env_w.step_single_tick();
+        }
+        assert!(env_w.ag.z < z0 - 1.5, "Stutter-step walk must advance during frames 7..20");
+    }
+
+    // 2. `closetopillar` (<= 4.0u to permanent pillar) blocks PawLoop, and `hasrammed` <= 5.8u forces Bite.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 503);
+        env.shadow_pop_cd = 999.0;
+        let sw = env.arena.pillars[0].clone();
+        env.ag.x = sw.x + 3.8; // <= 4.0u from permanent pillar
+        env.ag.z = sw.z;
+        env.ag.state = AgState::Walk;
+        env.ag.rammed_cd = 0.0;
+        env.player.x = sw.x + 14.0;
+        env.player.z = sw.z;
+        env.step_single_tick();
+        assert_eq!(env.ag.state, AgState::Walk, "closetopillar (<= 4.0u) must prevent starting PawLoop");
+
+        let mut env_hr = ArenaEnv::new(cfg.clone(), 504);
+        env_hr.shadow_pop_cd = 999.0;
+        env_hr.arena.pillars.clear();
+        env_hr.ag.x = -634.0;
+        env_hr.ag.z = 562.0;
+        env_hr.ag.state = AgState::Walk;
+        env_hr.ag.rammed_cd = 0.0;
+        env_hr.ag.has_rammed = true;
+        env_hr.ag.atk_cd = 0.0;
+        env_hr.player.x = -634.0;
+        env_hr.player.z = 558.2; // 3.8u <= 4.1u melee and <= 5.8u hasrammed
+        env_hr.step_single_tick();
+        assert_eq!(env_hr.ag.state, AgState::Bite, "hasrammed near target must trigger Bite instead of PawLoop");
+        assert!(!env_hr.ag.has_rammed, "hasrammed flag must be cleared after close-bite override");
+    }
+
+    // 3. `ChaseAndRam` overshoot (> 60 deg past target at >= 10u) and 25u max charge dist both enter Gore (18t).
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 505);
+        env.shadow_pop_cd = 999.0;
+        env.arena.pillars.clear();
+        env.ag.x = -634.0;
+        env.ag.z = 562.0;
+        env.ag.state = AgState::Charge;
+        env.ag.charge_dx = 1.0;
+        env.ag.charge_dz = 0.0;
+        env.ag.charge_ticks = 0;
+        env.player.x = -645.0; // 11u behind AG (> 60 deg, >= 10u)
+        env.player.z = 562.0;
+        env.step_single_tick();
+        assert_eq!(env.ag.state, AgState::Gore, "Overshooting >60 deg at >=10u must stop charge into Gore");
+        assert!(env.ag.rammed_cd > 2.5, "Entering Charge must start 3.0s rammed cooldown");
+        for _ in 0..(AG_GORE_DUR_TICKS - 1) {
+            env.step_single_tick();
+            assert_eq!(env.ag.state, AgState::Gore);
+        }
+        env.step_single_tick();
+        assert_eq!(env.ag.state, AgState::Walk);
+    }
+
+    // 4. Phase 2 `shouldjumpattack`: 0..15u, blocked by permanent pillar within 90 deg, cooldown only blocks < 4.1u,
+    //    and mid-air JumpAtkLoop smoothly interpolates position toward leap_tx/leap_tz.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 506);
+        env.shadow_pop_cd = 999.0;
+        env.ag.take_damage(4500.0);
+        assert!(env.ag.phase2);
+        let sw = env.arena.pillars[0].clone(); // (-646.07, 550.06)
+        env.ag.x = sw.x + 6.0;
+        env.ag.z = sw.z;
+        env.ag.state = AgState::Walk;
+        env.ag.rammed_cd = 0.0;
+        env.ag.leap_cd = 0.0;
+        env.player.x = sw.x - 4.0; // 10u West, permanent pillar directly between AG & Wilson!
+        env.player.z = sw.z;
+        env.step_single_tick();
+        assert_eq!(
+            env.ag.state,
+            AgState::PawLoop,
+            "Permanent pillar between AG and Wilson must block JumpAttack and fall through to PawLoop!"
+        );
+
+        // Cooldown rule: with leap_cd > 0 and no pillar between, <4.1u blocks leap while 8.0u allows leap.
+        let mut env_cd = ArenaEnv::new(cfg.clone(), 507);
+        env_cd.shadow_pop_cd = 999.0;
+        env_cd.arena.pillars.clear();
+        env_cd.ag.take_damage(4500.0);
+        env_cd.ag.x = -634.0;
+        env_cd.ag.z = 562.0;
+        env_cd.ag.state = AgState::Walk;
+        env_cd.ag.leap_cd = 5.0;
+        env_cd.ag.rammed_cd = 5.0;
+        env_cd.ag.atk_cd = 5.0;
+        env_cd.player.x = -634.0;
+        env_cd.player.z = 558.5; // 3.5u < 4.1u -> blocked while leap_cd > 0
+        env_cd.step_single_tick();
+        assert_eq!(env_cd.ag.state, AgState::Walk, "leap_cd > 0 must block leap inside 4.1u melee range");
+        env_cd.player.z = 554.0; // 8.0u >= 4.1u and < 15.0u -> allowed even while leap_cd > 0!
+        env_cd.step_single_tick();
+        assert_eq!(env_cd.ag.state, AgState::JumpAtkPre, "Phase 2 must allow leap at >= 4.1u even during leap_cd");
+        assert!(env_cd.ag.has_rammed, "JumpAtkPre must set has_rammed = true");
+
+        // Mid-air interpolation during JumpAtkLoop
+        for _ in 0..AG_LEAP_LAUNCH_TICKS {
+            env_cd.step_single_tick();
+        }
+        assert_eq!(env_cd.ag.state, AgState::JumpAtkLoop);
+        let z_launch = env_cd.ag.z;
+        for _ in 0..8 {
+            env_cd.step_single_tick();
+        }
+        assert!(
+            env_cd.ag.z < z_launch - 2.0 && env_cd.ag.z > env_cd.ag.leap_tz + 1.0,
+            "JumpAtkLoop must interpolate smoothly mid-air (z={} between {} and {})",
+            env_cd.ag.z,
+            z_launch,
+            env_cd.ag.leap_tz
+        );
+    }
+
+    // 5. `ruins_cavein_obstacle` settle passthrough (`player_passthrough`): does NOT shove Wilson on impact
+    //    or during 0.5s settle/occupation, then locks permanently solid once Wilson clears >= 1.50u.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 508);
+        env.shadow_pop_cd = 999.0;
+        env.ag.state = AgState::StunLoop;
+        env.ag.stun_target_ticks = 99_999;
+        let pid = env.arena.spawn_cavein(-634.0, 555.0).expect("spawn cavein");
+        env.player.x = -634.0;
+        env.player.z = 555.6; // 0.6u from falling rock
+        for _ in 0..50 {
+            env.step_single_tick(); // impact + part of 0.5s settle
+        }
+        let pl = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+        assert!(!pl.falling);
+        assert!(pl.player_passthrough, "Cave-in must stay character-passthrough while Wilson stands inside!");
+        assert!((env.player.z - 555.6).abs() < 0.05, "Settling cave-in must not shove occupied Wilson!");
+        // Advance past 0.5s settle while Wilson still inside -> barrier=true for AG, still passthrough for Wilson!
+        for _ in 0..20 {
+            env.step_single_tick();
+        }
+        let pl2 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+        assert!(pl2.barrier);
+        assert!(pl2.player_passthrough);
+        // Move Wilson clear (>= 1.50u) -> locks solid and subsequently blocks re-entry!
+        env.player.z = 557.2; // 2.2u clear
+        env.step_single_tick();
+        let pl3 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+        assert!(!pl3.player_passthrough, "Cave-in must lock solid once Wilson clears >= 1.50u!");
+        let (rx, rz) = env.arena.resolve_player_pos(-634.0, 555.6);
+        assert!(
+            ((rx + 634.0).hypot(rz - 555.0)) >= PILLAR_FALLEN_PLAYER_CLEAR,
+            "Locked cave-in must block Wilson at >= 1.50u!"
+        );
+    }
+
+    // 6. Replay JSON includes dropper_web metadata when spiders active + pillar `pt` field;
+    //    state_hash detects rammed_cd / has_rammed / player_passthrough mutations.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 509);
+        let mut rep = dst_ag_sim::replay::SimReplay::start("web_check", &env);
+        rep.capture_frame(&env, 0, VerbAction::None, "");
+        let j = rep.to_json();
+        assert!(j.contains("\"dropper_web\":{\"x\":"), "Spiders=ON replay must include dropper_web arena metadata");
+        assert!(j.contains("\"pt\":false"), "Replay pillar JSON must include pt passthrough flag");
+
+        let h0 = env.state_hash();
+        env.ag.rammed_cd = 1.5;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover ag.rammed_cd");
+        env.ag.rammed_cd = 0.0;
+        env.ag.has_rammed = true;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover ag.has_rammed");
+        env.ag.has_rammed = false;
+        env.arena.pillars[0].player_passthrough = true;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.player_passthrough");
     }
 }

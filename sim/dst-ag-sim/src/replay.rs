@@ -33,6 +33,7 @@ pub struct SimReplay {
     pub events: Vec<ReplayEvent>,
     pub arena_center: (f32, f32),
     pub arena_half: (f32, f32),
+    pub dropper_web: Option<(f32, f32, f32)>,
     pub pillars_init: Vec<(u32, f32, f32)>,
     pub flowers: Vec<(f32, f32, f32)>,
 }
@@ -61,6 +62,15 @@ impl SimReplay {
             events: Vec::new(),
             arena_center: (env.arena.center_x, env.arena.center_z),
             arena_half: (env.arena.half_x, env.arena.half_z),
+            dropper_web: if env.arena.dropper_web.active {
+                Some((
+                    env.arena.dropper_web.x,
+                    env.arena.dropper_web.z,
+                    crate::config::DROPPERWEB_CREEP_RADIUS,
+                ))
+            } else {
+                None
+            },
             pillars_init,
             flowers,
         }
@@ -168,7 +178,13 @@ impl SimReplay {
             fmt_f32(&mut s, pl.y);
             s.push_str(",\"z\":");
             fmt_f32(&mut s, pl.z);
-            let _ = write!(s, ",\"anim\":\"{}\",\"barrier\":{},\"cd\":", pl.anim_name(), pl.barrier);
+            let _ = write!(
+                s,
+                ",\"anim\":\"{}\",\"barrier\":{},\"pt\":{},\"cd\":",
+                pl.anim_name(),
+                pl.barrier,
+                pl.player_passthrough
+            );
             fmt_f32(&mut s, pl.cooldown);
             s.push('}');
         }
@@ -313,6 +329,15 @@ impl SimReplay {
         fmt_f32(&mut out, self.arena_half.0);
         out.push_str(",\"hz\":");
         fmt_f32(&mut out, self.arena_half.1);
+        if let Some((wx, wz, wr)) = self.dropper_web {
+            out.push_str(",\"dropper_web\":{\"x\":");
+            fmt_f32(&mut out, wx);
+            out.push_str(",\"z\":");
+            fmt_f32(&mut out, wz);
+            out.push_str(",\"r\":");
+            fmt_f32(&mut out, wr);
+            out.push('}');
+        }
         out.push_str("},\"events\":[");
         for (i, ev) in self.events.iter().enumerate() {
             if i > 0 {

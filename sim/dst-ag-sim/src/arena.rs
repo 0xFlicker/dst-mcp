@@ -14,8 +14,9 @@ pub struct Pillar {
     pub falling: bool,
     pub falling_timer: f32,
     pub settle_timer: f32,
-    pub barrier: bool, // Has tag "charge_barrier"
-    pub cooldown: f32, // `recentlycharged` remaining seconds
+    pub barrier: bool,            // Has tag "charge_barrier"
+    pub player_passthrough: bool, // `ruins_cavein_obstacle.lua` `ischaracterpassthrough` while settling/occupied
+    pub cooldown: f32,            // `recentlycharged` remaining seconds
     pub breaking: bool,
     pub break_timer: f32,
 }
@@ -32,6 +33,7 @@ impl Pillar {
             falling_timer: 0.0,
             settle_timer: 0.0,
             barrier: true,
+            player_passthrough: false,
             cooldown: 0.0,
             breaking: false,
             break_timer: 0.0,
@@ -49,6 +51,7 @@ impl Pillar {
             falling_timer: PILLAR_FALLING_SECS,
             settle_timer: 0.0,
             barrier: false,
+            player_passthrough: true,
             cooldown: 0.0,
             breaking: false,
             break_timer: 0.0,
@@ -335,7 +338,7 @@ impl Arena {
         let (mut nx, mut nz) = self.clamp(x, z);
         for _ in 0..2 {
             for p in &self.pillars {
-                if p.falling || p.breaking {
+                if p.falling || p.breaking || p.player_passthrough {
                     continue;
                 }
                 let r = p.player_clear_radius();
@@ -399,7 +402,7 @@ impl Arena {
             best = best.min((self.min_z() - z) / uz);
         }
         for p in &self.pillars {
-            if p.falling || p.breaking {
+            if p.falling || p.breaking || p.player_passthrough {
                 continue;
             }
             let rx = p.x - x;
@@ -522,6 +525,19 @@ impl Arena {
         }
         self.pillars.retain(|p| !p.breaking || p.break_timer > 0.0);
         impacts
+    }
+
+    /// Lock settled `ruins_cavein_obstacle` capsules solid to characters once Wilson clears them
+    /// (`ruins_cavein_obstacle.lua` `OnUpdateObstacleSize`: stays passthrough during the 0.5s
+    /// settle delay and while occupied, then permanently collides once cleared).
+    pub fn update_cavein_passthrough(&mut self, px: f32, pz: f32) {
+        for p in &mut self.pillars {
+            if !p.permanent && !p.falling && !p.breaking && p.barrier && p.player_passthrough {
+                if dist(px, pz, p.x, p.z) >= PILLAR_FALLEN_PLAYER_CLEAR {
+                    p.player_passthrough = false;
+                }
+            }
+        }
     }
 
     pub fn shatter_pillar(&mut self, id: u32) {

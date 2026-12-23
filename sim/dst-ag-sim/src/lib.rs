@@ -426,15 +426,23 @@ impl ArenaEnv {
         mix_u64(a.retarget_ticks as u64);
         mix_f32(&mut mix_u64, a.atk_cd);
         mix_f32(&mut mix_u64, a.leap_cd);
+        mix_f32(&mut mix_u64, a.rammed_cd);
+        mix_u64(a.has_rammed as u64);
+        mix_u64(a.walk_cycle_ticks as u64);
         mix_u64(a.melee_hit_done as u64);
+        mix_u64(((a.gore_hit_done as u64) << 8) | a.gore_hit_tick as u64);
         mix_f32(&mut mix_u64, a.charge_dx);
         mix_f32(&mut mix_u64, a.charge_dz);
+        mix_f32(&mut mix_u64, a.charge_start_x);
+        mix_f32(&mut mix_u64, a.charge_start_z);
         mix_u64(a.charge_ticks as u64);
         mix_u64(a.stun_target_ticks as u64);
         mix_u64(a.stun_total_ticks as u64);
         mix_f32(&mut mix_u64, a.burn_rem);
         mix_f32(&mut mix_u64, a.burn_delay);
         mix_u64(a.leap_locked as u64);
+        mix_f32(&mut mix_u64, a.leap_start_x);
+        mix_f32(&mut mix_u64, a.leap_start_z);
         mix_f32(&mut mix_u64, a.leap_tx);
         mix_f32(&mut mix_u64, a.leap_tz);
         mix_u64(((a.ring2_active as u64) << 1) | a.ring2_hit_done as u64);
@@ -494,7 +502,13 @@ impl ArenaEnv {
             mix_u64(pl.id as u64);
             mix_f32(&mut mix_u64, pl.x);
             mix_f32(&mut mix_u64, pl.z);
-            mix_u64(((pl.permanent as u64) << 3) | ((pl.falling as u64) << 2) | ((pl.barrier as u64) << 1) | pl.breaking as u64);
+            mix_u64(
+                ((pl.permanent as u64) << 4)
+                    | ((pl.falling as u64) << 3)
+                    | ((pl.barrier as u64) << 2)
+                    | ((pl.player_passthrough as u64) << 1)
+                    | pl.breaking as u64,
+            );
             mix_f32(&mut mix_u64, pl.falling_timer);
             mix_f32(&mut mix_u64, pl.settle_timer);
             mix_f32(&mut mix_u64, pl.cooldown);
@@ -1316,6 +1330,7 @@ impl ArenaEnv {
 
         // 4. Arena scheduled/falling cave-ins & obstacle timers.
         let impacts = self.arena.tick(DT);
+        self.arena.update_cavein_passthrough(self.player.x, self.player.z);
         for (ix, iz) in impacts {
             if !self.player.dead && dist(self.player.x, self.player.z, ix, iz) <= PILLAR_FALLING_HIT_RADIUS {
                 self.player.apply_damage(PILLAR_FALLING_RAW_DAMAGE);

@@ -1144,6 +1144,32 @@ class ReplayPane {
       ctx.setLineDash([]);
     }
 
+    // 4b. SE dropperweb creep zone (when Spiders=ON in sim replays)
+    const dweb = this.data.arena && this.data.arena.dropper_web;
+    if (dweb && typeof dweb.x === "number" && typeof dweb.z === "number") {
+      const [wx, wy] = this.toScreen(dweb.x, dweb.z);
+      const wr = (dweb.r ?? 5.0) * ppu;
+      ctx.fillStyle = "rgba(210, 215, 230, 0.08)";
+      ctx.strokeStyle = "rgba(210, 215, 230, 0.45)";
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.arc(wx, wy, wr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.strokeStyle = "rgba(210, 215, 230, 0.22)";
+      ctx.lineWidth = 0.8;
+      for (let k = 0; k < 8; k++) {
+        const a = (k * Math.PI) / 4;
+        ctx.beginPath();
+        ctx.moveTo(wx, wy);
+        ctx.lineTo(wx + Math.cos(a) * wr, wy + Math.sin(a) * wr);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "rgba(225, 230, 242, 0.72)";
+      ctx.font = `bold ${Math.max(8, Math.round(ppu * 0.55))}px ui-monospace, monospace`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("WEB", wx, wy);
+    }
+
     // 5. Tentacles / blood puddles
     for (const t of f.tentacles || []) {
       const [tx, ty] = this.toScreen(t.x, t.z);
@@ -1161,7 +1187,9 @@ class ReplayPane {
     for (const pl of f.pillars || []) {
       const [sx, sy] = this.toScreen(pl.x, pl.z);
       const isPerm = pl.prefab === "pillar_ruins";
-      const falling = (pl.y ?? 0) > 0.3 || String(pl.anim || "").startsWith("fall");
+      const animStr = String(pl.anim || "");
+      const falling = (pl.y ?? 0) > 0.3 || animStr.startsWith("fall");
+      const breaking = animStr.startsWith("break");
       if (falling) {
         ctx.fillStyle = "rgba(255, 80, 50, 0.20)";
         ctx.strokeStyle = "#ff5b3b";
@@ -1171,12 +1199,27 @@ class ReplayPane {
         const dropFrac = clamp(1 - (pl.y ?? 0) / 35, 0.15, 1);
         ctx.fillStyle = "#c98b55";
         ctx.beginPath(); ctx.arc(sx, sy, 0.9 * dropFrac * ppu, 0, Math.PI * 2); ctx.fill();
+      } else if (breaking) {
+        const r = 0.95 * ppu;
+        ctx.fillStyle = "rgba(110, 102, 92, 0.24)";
+        ctx.strokeStyle = "rgba(180, 168, 150, 0.55)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.setLineDash([]);
       } else {
         const r = (isPerm ? 2.35 : 1.0) * ppu;
-        ctx.fillStyle = isPerm ? (pl.cd > 0 ? "#4a433d" : "#6b655c") : "#534e47";
-        ctx.strokeStyle = pl.barrier ? (pl.cd > 0 ? "#c99d4e" : "#b8ab92") : "#444";
+        const settling = !isPerm && (!pl.barrier || pl.pt);
+        ctx.fillStyle = isPerm
+          ? (pl.cd > 0 ? "#4a433d" : "#6b655c")
+          : (settling ? "rgba(83, 78, 71, 0.45)" : "#534e47");
+        ctx.strokeStyle = isPerm
+          ? (pl.cd > 0 ? "#c99d4e" : "#b8ab92")
+          : (settling ? "rgba(184, 171, 146, 0.55)" : "#b8ab92");
         ctx.lineWidth = isPerm ? 2 : 1.4;
+        if (settling) ctx.setLineDash([3, 3]);
         ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        if (settling) ctx.setLineDash([]);
         if (isPerm && pl.cd > 0) {
           ctx.fillStyle = "#f0b44c";
           ctx.font = `bold ${Math.max(9, Math.round(ppu * 0.65))}px ui-monospace, monospace`;
@@ -1208,6 +1251,12 @@ class ReplayPane {
           ctx.moveTo(c1[0], c1[1]); ctx.lineTo(c2[0], c2[1]);
           ctx.lineTo(c3[0], c3[1]); ctx.lineTo(c4[0], c4[1]); ctx.closePath();
           ctx.fill(); ctx.stroke();
+        }
+        if (ag.anim === "bite" || ag.anim === "gore") {
+          ctx.fillStyle = "rgba(224,72,67,0.12)";
+          ctx.strokeStyle = "rgba(255,104,95,0.65)";
+          ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.arc(ax, ay, 5.1 * ppu, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
         }
         if (ag.leap_locked && typeof ag.leap_tx === "number") {
           const [lx, ly] = this.toScreen(ag.leap_tx, ag.leap_tz);

@@ -22,7 +22,10 @@ pub const DST_TARGET_BUILD: &str = "768736";
 /// Bump whenever transition logic changes even if numeric constants in `config.rs` do not:
 /// - rev 2: build 768736 AttackAg pursuit, flinch retreat cancel, pure-STOP chain cancel,
 ///   zero-direction verb stop, and Condvar worker-pool panic recovery.
-pub const SIM_SEMANTICS_REV: u32 = 2;
+/// - rev 3: build 768736 minotaurbrain (`ChaseAndRam`, `rammed` 3s cooldown, `hasrammed` close-bite,
+///   `closetopillar`, `shouldjumpattack` 0..15u + pillar-between + cooldown rule, `gore` finisher,
+///   stutter-step walk, mid-air leap interpolation) + `ruins_cavein_obstacle` settle passthrough.
+pub const SIM_SEMANTICS_REV: u32 = 3;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -223,8 +226,14 @@ pub const AG_PHYSICS_RADIUS: f32 = 2.2;
 pub const AG_TARGET_DIST: f32 = 25.0; // MINOTAUR_TARGET_DIST = 25 (tuning.lua)
 pub const AG_RETARGET_TICKS: u32 = 90; // Exact 3.0s @ 30 Hz (minotaur.lua SetRetargetFunction(3, Retarget))
 pub const AG_RETARGET_SECS: f32 = (AG_RETARGET_TICKS as f32) / 30.0;
-pub const AG_MELEE_TRIGGER_DIST: f32 = 4.6;
-pub const AG_MELEE_HIT_RADIUS: f32 = 5.1;
+pub const AG_MELEE_TRIGGER_DIST: f32 = 4.10; // CalcAttackRange = target(0.5) + attackrange(3.6) (minotaur.lua SetRange(3.6, 4.6))
+pub const AG_MELEE_HIT_RADIUS: f32 = 5.10; // CalcHitRange = target(0.5) + hitrange(4.6)
+pub const AG_HASRAMMED_MELEE_DIST: f32 = 5.80; // physicsradius(2.2) + attackrange(3.6) (minotaurbrain.lua shouldramattack)
+pub const AG_RAMMED_COOLDOWN_SECS: f32 = 3.00; // SGminotaur.lua run StartTimer("rammed", 3)
+pub const AG_CLOSE_TO_PILLAR_RADIUS: f32 = 4.00; // minotaurbrain.lua closetopillar FindEntities(..., 4, {"quake_on_charge"})
+pub const AG_WALK_CYCLE_TICKS: u32 = 26; // SGminotaur.lua AddWalkStates stutter-step cycle
+pub const AG_WALK_MOVE_START_TICK: u32 = 7; // Frame 7 WalkForward()
+pub const AG_WALK_MOVE_END_TICK: u32 = 20; // Frame 20 Physics:Stop()
 pub const AG_MELEE_HIT_TICKS: u32 = 16; // Frame 16 @ 30 Hz (0.533 s)
 pub const AG_MELEE_DUR_TICKS: u32 = 32; // Empirical p50=1.06s, p90=1.07s (n=69)
 pub const AG_MELEE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
@@ -235,9 +244,14 @@ pub const AG_BURN_DPS: f32 = 7.75; // MakeLargePropagator heatoutput = 6..9.5 mi
 pub const AG_BURN_LIGHT_RADIUS: f32 = 4.0; // FXLevel 3 fire radius = 4 (prefabs/fire.lua)
 
 pub const AG_PAW_LOOP_TICKS: u32 = 45; // SGminotaur run_start SetTimeout(1.5) = 45t
-pub const AG_CHARGE_MIN_TRIGGER_DIST: f32 = 6.8;
-pub const AG_CHARGE_MAX_TICKS: u32 = 44; // ~1.467s max unobstructed charge
-pub const AG_CHARGE_HIT_RADIUS: f32 = 3.90; // Empirical max=3.88u (n=9, run-01..06; pending scripts.zip)
+pub const AG_CHARGE_MAX_DIST: f32 = 25.0; // minotaurbrain.lua MAX_CHARGE_DIST = 25
+pub const AG_CHARGE_MAX_TICKS: u32 = 150; // minotaurbrain.lua MAX_CHASE_TIME = 5.0s @ 30 Hz
+pub const AG_CHARGE_GIVEUP_DIST: f32 = 10.0; // minotaurbrain.lua CHASE_GIVEUP_DIST = 10
+pub const AG_CHARGE_GIVEUP_COS: f32 = 0.5; // cos(60 deg) (chaseandram.lua offset_angle > 60)
+pub const AG_GORE_DUR_TICKS: u32 = 18; // Empirical p50=p90=0.60s (n=51, SGminotaur runningattack/run_stop)
+pub const AG_GORE_RUN_HIT_TICK: u32 = 1; // SGminotaur runningattack TimeEvent(FRAMES)
+pub const AG_GORE_STOP_HIT_TICK: u32 = 5; // SGminotaur run_stop TimeEvent(5*FRAMES)
+pub const AG_CHARGE_HIT_RADIUS: f32 = 3.90; // Empirical max=3.88u (n=9, run-01..06)
 pub const AG_CHARGE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 pub const AG_CHARGE_KNOCKBACK: f32 = 2.5;
 pub const AG_CHARGE_STUN_MIN_TICKS: u32 = 9; // 0.30 s @ 30 Hz -> <9t gives hit recoil instead of full stun
@@ -264,8 +278,7 @@ pub const PILLAR_SETTLE_SECS: f32 = 0.50; // OnChangeToObstacle delay after _end
 pub const MAX_FALLEN_PILLARS: usize = 8;
 
 /// Phase 2 leap + 2-ring GroundPound (authoritative 30 Hz tick deadlines).
-pub const AG_LEAP_MIN_DIST: f32 = 6.5;
-pub const AG_LEAP_MAX_DIST: f32 = 13.5;
+pub const AG_LEAP_MAX_RANGE: f32 = 15.0; // minotaurbrain.lua MAX_JUMP_ATTACK_RANGE = 15
 pub const AG_LEAP_LOCK_TICKS: u32 = 30; // Exact 1.00 s SGminotaur target lock tick
 pub const AG_LEAP_LAUNCH_TICKS: u32 = 45; // Exact 1.50 s launch tick
 pub const AG_LEAP_AIR_TICKS: u32 = 16; // Empirical p50=0.53s, p90=0.54s (n=39)
@@ -547,13 +560,26 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_MAX_HP.to_bits() as u64);
     mix(&mut h, AG_PHASE2_HP.to_bits() as u64);
     mix(&mut h, AG_CHARGE_SPEED.to_bits() as u64);
+    mix(&mut h, AG_CHARGE_MAX_DIST.to_bits() as u64);
     mix(&mut h, AG_CHARGE_MAX_TICKS as u64);
+    mix(&mut h, AG_CHARGE_GIVEUP_DIST.to_bits() as u64);
+    mix(&mut h, AG_CHARGE_GIVEUP_COS.to_bits() as u64);
+    mix(&mut h, AG_GORE_DUR_TICKS as u64);
+    mix(&mut h, AG_GORE_RUN_HIT_TICK as u64);
+    mix(&mut h, AG_GORE_STOP_HIT_TICK as u64);
     mix(&mut h, AG_CHARGE_HIT_RADIUS.to_bits() as u64);
     mix(&mut h, AG_CHARGE_STUN_MIN_TICKS as u64);
     mix(&mut h, AG_STUN_MULT_TICKS as u64);
     mix(&mut h, AG_STUN_MIN_TICKS as u64);
     mix(&mut h, AG_MELEE_TRIGGER_DIST.to_bits() as u64);
     mix(&mut h, AG_MELEE_HIT_RADIUS.to_bits() as u64);
+    mix(&mut h, AG_HASRAMMED_MELEE_DIST.to_bits() as u64);
+    mix(&mut h, AG_RAMMED_COOLDOWN_SECS.to_bits() as u64);
+    mix(&mut h, AG_CLOSE_TO_PILLAR_RADIUS.to_bits() as u64);
+    mix(&mut h, AG_WALK_CYCLE_TICKS as u64);
+    mix(&mut h, AG_WALK_MOVE_START_TICK as u64);
+    mix(&mut h, AG_WALK_MOVE_END_TICK as u64);
+    mix(&mut h, AG_LEAP_MAX_RANGE.to_bits() as u64);
     mix(&mut h, AG_MELEE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, AG_CHARGE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, AG_LEAP_RAW_DAMAGE.to_bits() as u64);

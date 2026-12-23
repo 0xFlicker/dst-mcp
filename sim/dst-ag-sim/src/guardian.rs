@@ -21,6 +21,7 @@ pub enum AgState {
     Idle,
     Walk,
     Bite,
+    Gore,
     PawLoop,
     Charge,
     HitRecoil,
@@ -41,6 +42,7 @@ impl AgState {
             Self::Idle => "idle",
             Self::Walk => "walk_loop",
             Self::Bite => "bite",
+            Self::Gore => "gore",
             Self::PawLoop => "paw_loop",
             Self::Charge => "atk",
             Self::HitRecoil => "hit",
@@ -63,7 +65,7 @@ impl AgState {
             Self::Walk | Self::HitRecoil => 1,
             Self::PawLoop => 2,
             Self::Charge => 3,
-            Self::Bite => 4,
+            Self::Bite | Self::Gore => 4,
             Self::StunPre | Self::StunJumpPre => 5,
             Self::StunLoop => 6,
             Self::StunPst | Self::JumpAtkPst | Self::Taunt => 7,
@@ -78,7 +80,7 @@ impl AgState {
     }
 
     pub fn is_attack_active(self) -> bool {
-        matches!(self, Self::Bite | Self::Charge | Self::JumpAtkLoop)
+        matches!(self, Self::Bite | Self::Gore | Self::Charge | Self::JumpAtkLoop)
     }
 }
 
@@ -111,9 +113,16 @@ pub struct AncientGuardian {
     pub retarget_ticks: u32,
     pub atk_cd: f32,
     pub leap_cd: f32,
+    pub rammed_cd: f32,
+    pub has_rammed: bool,
+    pub walk_cycle_ticks: u32,
     pub melee_hit_done: bool,
+    pub gore_hit_done: bool,
+    pub gore_hit_tick: u32,
     pub charge_dx: f32,
     pub charge_dz: f32,
+    pub charge_start_x: f32,
+    pub charge_start_z: f32,
     pub charge_ticks: u32,
     pub stun_target_ticks: u32,
     pub stun_total_ticks: u32,
@@ -122,6 +131,8 @@ pub struct AncientGuardian {
 
     // Phase 2 Leap + 2-ring GroundPound (exact integer tick deadlines avoid f32 accumulation drift).
     pub leap_locked: bool,
+    pub leap_start_x: f32,
+    pub leap_start_z: f32,
     pub leap_tx: f32,
     pub leap_tz: f32,
     pub ring2_elapsed_ticks: u32,
@@ -153,15 +164,24 @@ impl AncientGuardian {
             retarget_ticks: 0,
             atk_cd: 0.5,
             leap_cd: 0.0,
+            rammed_cd: 0.0,
+            has_rammed: false,
+            walk_cycle_ticks: 0,
             melee_hit_done: false,
+            gore_hit_done: false,
+            gore_hit_tick: AG_GORE_RUN_HIT_TICK,
             charge_dx: 0.0,
             charge_dz: 0.0,
+            charge_start_x: x,
+            charge_start_z: z,
             charge_ticks: 0,
             stun_target_ticks: 0,
             stun_total_ticks: 0,
             burn_rem: 0.0,
             burn_delay: 0.0,
             leap_locked: false,
+            leap_start_x: x,
+            leap_start_z: z,
             leap_tx: x,
             leap_tz: z,
             ring2_elapsed_ticks: 0,
@@ -220,6 +240,40 @@ impl AncientGuardian {
         (false, entered_p2)
     }
 
+    /// `minotaurbrain.lua:closetopillar` — blocks starting a new ram while within 4.0u of a permanent pillar.
+    fn close_to_pillar(&self, arena: &Arena) -> bool {
+        arena
+            .pillars
+            .iter()
+            .any(|p| p.permanent && dist(self.x, self.z, p.x, p.z) <= AG_CLOSE_TO_PILLAR_RADIUS)
+    }
+
+    /// `minotaurbrain.lua:shouldjumpattack` — Phase 2 leap eligibility (0..15u, cooldown rule,
+    /// and no permanent `quake_on_charge` pillar closer than target within +/-90 deg).
+    fn should_jump_attack(&self, tx: f32, tz: f32, gd: f32, arena: &Arena) -> bool {
+        if !self.phase2 || gd >= AG_LEAP_MAX_RANGE {
+            return false;
+        }
+        if self.leap_cd > 0.0 && gd < AG_MELEE_TRIGGER_DIST {
+            return false;
+        }
+        let dtx = tx - self.x;
+        let dtz = tz - self.z;
+        for p in &arena.pillars {
+            if !p.permanent {
+                continue;
+            }
+            let pd = dist(self.x, self.z, p.x, p.z);
+            if pd < AG_LEAP_MAX_RANGE && pd < gd {
+                let dot = (p.x - self.x) * dtx + (p.z - self.z) * dtz;
+                if dot > 0.0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Advance Ancient Guardian stategraph for one 30 Hz tick (no spiders convenience wrapper).
     pub fn tick(
         &mut self,
@@ -255,6 +309,7 @@ impl AncientGuardian {
         self.state_timer = (self.state_ticks as f32) * DT;
         self.atk_cd = (self.atk_cd - dt).max(0.0);
         self.leap_cd = (self.leap_cd - dt).max(0.0);
+        self.rammed_cd = (self.rammed_cd - dt).max(0.0);
         self.retarget_ticks = self.retarget_ticks.saturating_add(1);
         if self.burn_rem > 0.0 {
             self.burn_rem = (self.burn_rem - dt).max(0.0);
@@ -358,6 +413,9 @@ impl AncientGuardian {
             ag.state = st;
             ag.state_ticks = 0;
             ag.state_timer = 0.0;
+            if st == AgState::Walk {
+                ag.walk_cycle_ticks = 0;
+            }
         };
 
         match self.state {
@@ -371,27 +429,38 @@ impl AncientGuardian {
                     enter_state(self, AgState::Idle);
                 } else {
                     self.rot_rad = (tz - self.z).atan2(tx - self.x);
-                    if self.phase2
-                        && self.leap_cd <= 0.0
-                        && gd >= AG_LEAP_MIN_DIST
-                        && gd <= AG_LEAP_MAX_DIST
-                    {
+                    // `minotaurbrain.lua` PriorityNode: 1. JumpAttack, 2. RamAttack, 3. ChaseAndAttack (walk + bite).
+                    if self.should_jump_attack(tx, tz, gd, arena) {
                         enter_state(self, AgState::JumpAtkPre);
+                        self.has_rammed = true;
                         self.leap_locked = false;
-                    } else if gd <= AG_MELEE_TRIGGER_DIST && self.atk_cd <= 0.0 {
-                        enter_state(self, AgState::Bite);
-                        self.melee_hit_done = false;
-                    } else if gd >= AG_CHARGE_MIN_TRIGGER_DIST && self.atk_cd <= 0.0 {
-                        enter_state(self, AgState::PawLoop);
-                    } else if gd > 2.6 {
-                        let ux = (tx - self.x) / gd;
-                        let uz = (tz - self.z) / gd;
-                        let (nx, nz) = arena.resolve_ag_walk_pos(
-                            self.x + ux * AG_WALK_SPEED * dt,
-                            self.z + uz * AG_WALK_SPEED * dt,
-                        );
-                        self.x = nx;
-                        self.z = nz;
+                    } else {
+                        let start_ram = if self.has_rammed && gd <= AG_HASRAMMED_MELEE_DIST {
+                            self.has_rammed = false;
+                            false
+                        } else {
+                            self.rammed_cd <= 0.0 && !self.close_to_pillar(arena)
+                        };
+                        if start_ram {
+                            enter_state(self, AgState::PawLoop);
+                        } else if gd <= AG_MELEE_TRIGGER_DIST && self.atk_cd <= 0.0 {
+                            enter_state(self, AgState::Bite);
+                            self.melee_hit_done = false;
+                        } else if gd > 2.6 {
+                            // `SGminotaur.lua:AddWalkStates` stutter-step stride (moves frames 7..20 of 26).
+                            let stride_tick = self.walk_cycle_ticks % AG_WALK_CYCLE_TICKS;
+                            self.walk_cycle_ticks = (stride_tick + 1) % AG_WALK_CYCLE_TICKS;
+                            if (AG_WALK_MOVE_START_TICK..AG_WALK_MOVE_END_TICK).contains(&stride_tick) {
+                                let ux = (tx - self.x) / gd;
+                                let uz = (tz - self.z) / gd;
+                                let (nx, nz) = arena.resolve_ag_walk_pos(
+                                    self.x + ux * AG_WALK_SPEED * dt,
+                                    self.z + uz * AG_WALK_SPEED * dt,
+                                );
+                                self.x = nx;
+                                self.z = nz;
+                            }
+                        }
                     }
                 }
             }
@@ -422,6 +491,33 @@ impl AncientGuardian {
                     self.atk_cd = AG_MELEE_COOLDOWN_SECS;
                 }
             }
+            AgState::Gore => {
+                if !self.gore_hit_done && self.state_ticks >= self.gore_hit_tick {
+                    self.gore_hit_done = true;
+                    match self.target {
+                        AgTarget::None => {}
+                        AgTarget::Wilson if !wilson_dead => {
+                            if pd <= AG_MELEE_HIT_RADIUS {
+                                ev.player_raw_dmg += AG_MELEE_RAW_DAMAGE;
+                                self.hits_dealt += 1;
+                            }
+                        }
+                        AgTarget::Wilson => {}
+                        AgTarget::Spider(sid) => {
+                            if let Some(sp) = spiders.iter().find(|s| s.id == sid && s.hp > 0.0) {
+                                if dist(self.x, self.z, sp.x, sp.z) <= AG_MELEE_HIT_RADIUS {
+                                    ev.spider_hits.push((sid, AG_MELEE_RAW_DAMAGE));
+                                    self.hits_dealt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.state_ticks >= AG_GORE_DUR_TICKS {
+                    self.atk_cd = AG_MELEE_COOLDOWN_SECS;
+                    enter_state(self, AgState::Walk);
+                }
+            }
             AgState::PawLoop => {
                 // Tracks heading during paw_loop before committing straight-line charge.
                 if target_pos.is_some() {
@@ -437,11 +533,23 @@ impl AncientGuardian {
                         self.charge_dx = self.rot_rad.cos();
                         self.charge_dz = self.rot_rad.sin();
                     }
+                    self.charge_start_x = self.x;
+                    self.charge_start_z = self.z;
                     self.charge_ticks = 0;
+                    if self.rammed_cd <= 0.0 {
+                        self.rammed_cd = AG_RAMMED_COOLDOWN_SECS;
+                    }
                     enter_state(self, AgState::Charge);
                 }
             }
             AgState::Charge => {
+                if self.charge_ticks == 0 {
+                    self.charge_start_x = self.x;
+                    self.charge_start_z = self.z;
+                    if self.rammed_cd <= 0.0 {
+                        self.rammed_cd = AG_RAMMED_COOLDOWN_SECS;
+                    }
+                }
                 self.charge_ticks = self.charge_ticks.saturating_add(1);
                 let (nx, nz) = arena.clamp(
                     self.x + self.charge_dx * AG_CHARGE_SPEED * dt,
@@ -462,7 +570,7 @@ impl AncientGuardian {
                 }).map(|p| (p.id, p.permanent, p.x, p.z));
 
                 // `SGminotaur.lua` `runningattack`: charge combat damage hits ONLY the current
-                // `combat.target`, NOT collateral bystanders (`minotaur.lua:219-280` `breakobjects`
+                // `combat.target`, NOT collateral bystanders (`minotaur.lua` `breakobjects`
                 // only smashes `workable`/`smashable` obstacles, never calls `DoAttack` on mobs).
                 let hit_target_wilson = self.target == AgTarget::Wilson
                     && !wilson_dead
@@ -525,16 +633,36 @@ impl AncientGuardian {
                         self.charge_dz * AG_CHARGE_KNOCKBACK,
                     ));
                     self.hits_dealt += 1;
-                    enter_state(self, AgState::Walk);
-                    self.atk_cd = 1.5;
+                    self.gore_hit_done = true;
+                    self.gore_hit_tick = AG_GORE_RUN_HIT_TICK;
+                    self.atk_cd = AG_MELEE_COOLDOWN_SECS;
+                    enter_state(self, AgState::Gore);
                 } else if let Some(sid) = hit_target_spider {
                     ev.spider_hits.push((sid, AG_CHARGE_RAW_DAMAGE));
                     self.hits_dealt += 1;
-                    enter_state(self, AgState::Walk);
-                    self.atk_cd = 1.5;
-                } else if hit_wall || self.charge_ticks >= AG_CHARGE_MAX_TICKS {
-                    enter_state(self, AgState::Walk);
-                    self.atk_cd = 1.0;
+                    self.gore_hit_done = true;
+                    self.gore_hit_tick = AG_GORE_RUN_HIT_TICK;
+                    self.atk_cd = AG_MELEE_COOLDOWN_SECS;
+                    enter_state(self, AgState::Gore);
+                } else {
+                    let charge_dist = dist(self.x, self.z, self.charge_start_x, self.charge_start_z);
+                    let overshot = target_pos.map_or(false, |(tpx, tpz)| {
+                        let d = dist(self.x, self.z, tpx, tpz);
+                        d >= AG_CHARGE_GIVEUP_DIST
+                            && ((tpx - self.x) * self.charge_dx + (tpz - self.z) * self.charge_dz)
+                                / d
+                                < AG_CHARGE_GIVEUP_COS
+                    });
+                    if hit_wall
+                        || overshot
+                        || charge_dist >= AG_CHARGE_MAX_DIST
+                        || self.charge_ticks >= AG_CHARGE_MAX_TICKS
+                    {
+                        self.gore_hit_done = false;
+                        self.gore_hit_tick = AG_GORE_STOP_HIT_TICK;
+                        self.atk_cd = AG_MELEE_COOLDOWN_SECS;
+                        enter_state(self, AgState::Gore);
+                    }
                 }
             }
             AgState::HitRecoil => {
@@ -583,10 +711,26 @@ impl AncientGuardian {
                     }
                 }
                 if self.state_ticks >= AG_LEAP_LAUNCH_TICKS {
+                    self.leap_start_x = self.x;
+                    self.leap_start_z = self.z;
+                    self.leap_cd = AG_LEAP_COOLDOWN_SECS;
                     enter_state(self, AgState::JumpAtkLoop);
                 }
             }
             AgState::JumpAtkLoop => {
+                if self.state_ticks == 1 {
+                    self.leap_start_x = self.x;
+                    self.leap_start_z = self.z;
+                }
+                if self.state_ticks < AG_LEAP_AIR_TICKS {
+                    let frac = (self.state_ticks as f32) / (AG_LEAP_AIR_TICKS as f32);
+                    let (nx, nz) = arena.clamp(
+                        self.leap_start_x + (self.leap_tx - self.leap_start_x) * frac,
+                        self.leap_start_z + (self.leap_tz - self.leap_start_z) * frac,
+                    );
+                    self.x = nx;
+                    self.z = nz;
+                }
                 if self.state_ticks >= AG_LEAP_AIR_TICKS {
                     self.x = self.leap_tx;
                     self.z = self.leap_tz;
