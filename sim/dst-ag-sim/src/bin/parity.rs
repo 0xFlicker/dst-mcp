@@ -342,20 +342,29 @@ fn check_heuristic_traces(dir: &Path) -> Result<bool, String> {
         hun_err_sum += hun_residual;
         hun_n += 1;
 
-        // Initial lit-cave baseline sanity drain (ends strictly BEFORE any gain or threshold crossing; diagnostic only).
+        // Diagnostic-only lit-cave baseline sanity drain: require continuously lit samples and stop
+        // strictly BEFORE any sanity gain, hunger gain (consumable), darkness, or <=20 sanity threshold.
         let mut san_rate_str = String::from("n/a");
-        for i in 1..tr.samples.len() {
-            let prev = &tr.samples[i - 1];
-            let smp = &tr.samples[i];
-            if smp.sanity > prev.sanity || smp.sanity <= 20.0 {
-                if i >= 2 {
-                    let clean = &tr.samples[i - 1];
-                    let sdt = (clean.t_sec - s0.t_sec).max(1.0);
-                    let live_spm = (s0.sanity - clean.sanity) / sdt * 60.0;
-                    let sim_spm = WILSON_CAVE_SANITY_DRAIN_PER_SEC * 60.0;
-                    san_rate_str = format!("{live_spm:.1} vs lit_base {sim_spm:.1}/m");
+        if s0.in_light {
+            let mut last_clean_idx = 0usize;
+            for i in 1..tr.samples.len() {
+                let prev = &tr.samples[i - 1];
+                let smp = &tr.samples[i];
+                if !smp.in_light
+                    || smp.sanity > prev.sanity
+                    || smp.hunger > prev.hunger
+                    || smp.sanity <= 20.0
+                {
+                    break;
                 }
-                break;
+                last_clean_idx = i;
+            }
+            if last_clean_idx >= 1 {
+                let clean = &tr.samples[last_clean_idx];
+                let sdt = (clean.t_sec - s0.t_sec).max(1.0);
+                let live_spm = (s0.sanity - clean.sanity) / sdt * 60.0;
+                let sim_spm = WILSON_CAVE_SANITY_DRAIN_PER_SEC * 60.0;
+                san_rate_str = format!("{live_spm:.1} vs diag lit_base {sim_spm:.1}/m");
             }
         }
 

@@ -90,8 +90,12 @@ pub struct Shadow {
     pub dash_rem: f32,
     pub dash_dx: f32,
     pub dash_dz: f32,
-    /// True once Wilson attacks this shadow (retaliation bypasses insanity gate).
-    pub provoked: bool,
+    /// Bounded retaliation & sane-target disengagement (`shadowcreature.lua` keeptargetfn):
+    /// `provoked_rem` ticks down from 6.0s after Wilson attacks; `deaggro_rem` ticks down
+    /// from 2.5s once Wilson leaves insanity.
+    pub aggro_engaged: bool,
+    pub provoked_rem: f32,
+    pub deaggro_rem: f32,
 }
 
 impl Shadow {
@@ -112,7 +116,9 @@ impl Shadow {
             dash_rem: 0.0,
             dash_dx: 0.0,
             dash_dz: 0.0,
-            provoked: false,
+            aggro_engaged: false,
+            provoked_rem: 0.0,
+            deaggro_rem: 0.0,
         }
     }
 
@@ -151,7 +157,8 @@ impl Shadow {
         rng: &mut Rng,
     ) -> (bool, bool, f32) {
         self.hp -= dmg;
-        self.provoked = true;
+        self.aggro_engaged = true;
+        self.provoked_rem = SHADOW_PROVOKED_SECS;
         if self.hp <= 0.0 {
             return (true, false, self.kind.sanity_gain());
         }
@@ -181,14 +188,34 @@ impl Shadow {
         self.teleports += 1;
     }
 
+    #[inline]
+    pub fn is_engaged(&self) -> bool {
+        self.aggro_engaged || self.provoked_rem > 0.0 || self.deaggro_rem > 0.0
+    }
+
     /// Advance shadow AI for one 30 Hz tick.
-    /// `can_aggro`: true when Wilson is insane (hysteresis 30/35) OR this shadow was provoked.
+    /// `player_insane`: Wilson insanity hysteresis (30/35). Shadow keeps aggro while insane,
+    /// within 6.0s of being hit (`provoked_rem`), or within 2.5s of Wilson recovering (`deaggro_rem`).
     /// Returns `Some(raw_damage)` if the shadow landed a strike on Wilson this tick.
-    pub fn tick(&mut self, dt: f32, px: f32, pz: f32, arena: &Arena, can_aggro: bool) -> Option<f32> {
+    pub fn tick(&mut self, dt: f32, px: f32, pz: f32, arena: &Arena, player_insane: bool) -> Option<f32> {
         self.cooldown = (self.cooldown - dt).max(0.0);
+        if self.provoked_rem > 0.0 {
+            self.provoked_rem = (self.provoked_rem - dt).max(0.0);
+        }
+        if player_insane {
+            self.aggro_engaged = true;
+            self.deaggro_rem = 0.0;
+        } else if self.aggro_engaged {
+            // Transitioned out of insanity (or freshly provoked while sane): arm 2.5s deaggro window.
+            self.aggro_engaged = false;
+            self.deaggro_rem = SHADOW_DEAGGRO_SECS;
+        } else if self.deaggro_rem > 0.0 {
+            self.deaggro_rem = (self.deaggro_rem - dt).max(0.0);
+        }
+        let can_aggro = player_insane || self.provoked_rem > 0.0 || self.deaggro_rem > 0.0;
         let d = dist(self.x, self.z, px, pz);
         if !can_aggro && !self.attacking && self.dash_rem <= 0.0 {
-            // Neutral shadow creatures spawned between 30..100 sanity wait peacefully until Wilson turns insane or attacks them.
+            // Neutral or disengaged shadow creatures wait peacefully until Wilson turns insane or attacks them.
             return None;
         }
 
@@ -336,11 +363,11 @@ impl Tentacle {
     }
 
     /// Tick tentacle lifecycle. Returns `Some(raw_damage)` if whip strikes Wilson.
-    /// Per `bigshadowtentacle.lua`: the 30s `testremove` timer starts when emerging into `Active`
-    /// and defers removal by re-scheduling 30s if busy (attacking).
+    /// Per `bigshadowtentacle.lua`: the 30s `testremove` timer starts on arrival (`BreachPre`)
+    /// and defers removal by re-scheduling 30s if busy (not `Active`).
     pub fn tick(&mut self, dt: f32, px: f32, pz: f32) -> Option<f32> {
         self.cooldown = (self.cooldown - dt).max(0.0);
-        if !matches!(self.state, TentacleState::BloodPuddle | TentacleState::BreachPre | TentacleState::Despawn) {
+        if !matches!(self.state, TentacleState::BloodPuddle | TentacleState::Despawn) {
             self.lifetime -= dt;
             if self.lifetime <= 0.0 {
                 if self.state == TentacleState::Active {

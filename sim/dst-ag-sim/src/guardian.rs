@@ -358,7 +358,7 @@ impl AncientGuardian {
                                 let rock_x = CAVEIN_CENTER_X + ang.cos() * r;
                                 let rock_z = CAVEIN_CENTER_Z + ang.sin() * r;
                                 if arena.is_passable(rock_x, rock_z)
-                                    && !arena.pillars.iter().any(|p| p.permanent && dist(rock_x, rock_z, p.x, p.z) < 4.0)
+                                    && !arena.pillars.iter().any(|p| p.permanent && dist(rock_x, rock_z, p.x, p.z) < CAVEIN_PILLAR_CLEARANCE)
                                 {
                                     chosen = Some((rock_x, rock_z));
                                     break;

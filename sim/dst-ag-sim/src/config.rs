@@ -214,6 +214,7 @@ pub const CAVEIN_MAX_PER_SLAM: u32 = 4;
 pub const CAVEIN_DELAY_MIN_SECS: f32 = 0.3; // DoTaskInTime(0.3 + math.random() * 2)
 pub const CAVEIN_DELAY_MAX_SECS: f32 = 2.3;
 pub const CAVEIN_SAMPLE_RETRIES: u32 = 8;
+pub const CAVEIN_PILLAR_CLEARANCE: f32 = 4.0; // Shared exclusion radius (minotaur.lua FindEntities(..., 4, PILLAR_MUST_TAGS))
 
 /// Phase 2 bigshadowtentacle hazard (prefabs/bigshadowtentacle.lua + SGbigshadowtentacle.lua + minotaur.lua).
 pub const TENTACLE_BLOOD_DELAY_SECS: f32 = 21.0 / 30.0; // minotaur_blood_big DoTaskInTime(21*FRAMES) = 0.70s
@@ -250,6 +251,8 @@ pub const SHADOW_POP_INC_HIGH: f32 = 0.3; // SANITYMONSTERS_CHANCES[2]
 pub const SHADOW_POP_DEC_HIGH: f32 = 0.2;
 pub const SHADOW_SPAWN_INTERVAL_MIN: f32 = 5.0; // SANITYMONSTERS_SPAWN_INTERVAL = 5
 pub const SHADOW_SPAWN_INTERVAL_MAX: f32 = 15.0; // + SANITYMONSTERS_SPAWN_VARIANCE = 10
+pub const SHADOW_DEAGGRO_SECS: f32 = 2.5; // shadowcreature.lua _deaggrotime + 2.5
+pub const SHADOW_PROVOKED_SECS: f32 = 6.0; // shadowcreature.lua lastwasattackedbytargettime + 6
 pub const CRAWLER_MAX_HP: f32 = 300.0;
 pub const CRAWLER_SPEED: f32 = 3.0;
 pub const CRAWLER_RAW_DAMAGE: f32 = 20.0; // 4 HP armored
@@ -499,6 +502,8 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, CAVEIN_DELAY_MIN_SECS.to_bits() as u64);
     mix(&mut h, CAVEIN_DELAY_MAX_SECS.to_bits() as u64);
     mix(&mut h, CAVEIN_SAMPLE_RETRIES as u64);
+    mix(&mut h, CAVEIN_PILLAR_CLEARANCE.to_bits() as u64);
+    mix(&mut h, MAX_FALLEN_PILLARS as u64);
     mix(&mut h, TENTACLE_BLOOD_DELAY_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_BREACH_PRE_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_HIT_RANGE.to_bits() as u64);
@@ -516,6 +521,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, TENTACLE_LOCAL_CAP as u64);
     mix(&mut h, TENTACLE_LOCAL_CAP_RADIUS.to_bits() as u64);
     mix(&mut h, TENTACLE_SPAWN_R.to_bits() as u64);
+    mix(&mut h, MAX_TENTACLES as u64);
     mix(&mut h, SANITY_BECOME_INSANE_PCT.to_bits() as u64);
     mix(&mut h, SANITY_BECOME_SANE_PCT.to_bits() as u64);
     mix(&mut h, SHADOW_SPAWN_PCT_LOW.to_bits() as u64);
@@ -528,6 +534,9 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, SHADOW_POP_DEC_HIGH.to_bits() as u64);
     mix(&mut h, SHADOW_SPAWN_INTERVAL_MIN.to_bits() as u64);
     mix(&mut h, SHADOW_SPAWN_INTERVAL_MAX.to_bits() as u64);
+    mix(&mut h, SHADOW_DEAGGRO_SECS.to_bits() as u64);
+    mix(&mut h, SHADOW_PROVOKED_SECS.to_bits() as u64);
+    mix(&mut h, SHADOW_ATK_IMPACT_SECS.to_bits() as u64);
     mix(&mut h, RUINS_NIGHTMARE_MAX_HP.to_bits() as u64);
     mix(&mut h, RUINS_NIGHTMARE_SPEED.to_bits() as u64);
     mix(&mut h, CRAWLER_ATK_DUR_SECS.to_bits() as u64);

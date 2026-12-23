@@ -117,8 +117,9 @@ impl ArenaEnv {
             terminal_paid: false,
             outcome: Outcome::Ongoing,
             shadow_target_pop: 0,
-            shadow_pop_cd: SHADOW_POP_CHANGE_MIN,
-            shadow_spawn_cd: SHADOW_SPAWN_INTERVAL_MIN,
+            // Native shadowcreaturespawner evaluates population and starts spawning immediately on target change.
+            shadow_pop_cd: 0.0,
+            shadow_spawn_cd: 0.0,
             tentacle_check_ticks: 0,
             ag_hits_landed: 0,
             shadow_kills: 0,
@@ -347,7 +348,9 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, s.dash_dx);
             mix_f32(&mut mix_u64, s.dash_dz);
             mix_f32(&mut mix_u64, s.rot_rad);
-            mix_u64(s.provoked as u64);
+            mix_u64(s.aggro_engaged as u64);
+            mix_f32(&mut mix_u64, s.provoked_rem);
+            mix_f32(&mut mix_u64, s.deaggro_rem);
         }
         mix_u64(self.tentacles.len() as u64);
         for t in &self.tentacles {
@@ -902,58 +905,68 @@ impl ArenaEnv {
         let (maxpop, inc_ch, dec_ch) = if san_pct > SHADOW_SPAWN_PCT_LOW {
             (0usize, 0.0f32, 0.0f32)
         } else if san_pct > SHADOW_SPAWN_PCT_HIGH {
-            (1usize, SHADOW_POP_INC_LOW, SHADOW_POP_DEC_LOW)
+            let inc = if self.shadow_target_pop >= 1 { 0.0 } else { SHADOW_POP_INC_LOW };
+            let dec = if self.shadow_target_pop >= 1 { SHADOW_POP_DEC_LOW } else { 0.0 };
+            (1usize, inc, dec)
         } else {
-            (2usize, SHADOW_POP_INC_HIGH, SHADOW_POP_DEC_HIGH)
+            let inc = if self.shadow_target_pop >= 2 { 0.0 } else { SHADOW_POP_INC_HIGH };
+            let dec = if self.shadow_target_pop <= 0 { 0.0 } else { SHADOW_POP_DEC_HIGH };
+            (2usize, inc, dec)
         };
-        if self.shadow_target_pop > maxpop {
-            self.shadow_target_pop = maxpop;
-        }
+        let prev_target_pop = self.shadow_target_pop;
         self.shadow_pop_cd -= DT;
         if self.shadow_pop_cd <= 0.0 {
-            self.shadow_pop_cd = self.rng.range_f32(SHADOW_POP_CHANGE_MIN, SHADOW_POP_CHANGE_MAX);
-            if inc_ch > 0.0 && self.shadow_target_pop < maxpop && self.rng.chance(inc_ch) {
-                self.shadow_target_pop += 1;
-            } else if dec_ch > 0.0 && self.shadow_target_pop > 0 && self.rng.chance(dec_ch) {
+            if self.shadow_target_pop > maxpop {
                 self.shadow_target_pop -= 1;
+            } else if inc_ch > 0.0 && self.rng.chance(inc_ch) {
+                if self.shadow_target_pop < maxpop {
+                    self.shadow_target_pop += 1;
+                }
+            } else if dec_ch > 0.0 && self.rng.chance(dec_ch) {
+                if self.shadow_target_pop < maxpop {
+                    self.shadow_target_pop -= 1;
+                }
             }
-        }
-        while self.shadows.len() > self.shadow_target_pop {
-            if let Some(pos) = self.shadows.iter().rposition(|s| !s.provoked && !s.attacking) {
-                self.shadows.remove(pos);
-            } else {
-                break;
+            if self.shadow_target_pop != prev_target_pop {
+                // StartSpawn schedules reconciliation immediately (DoTaskInTime(0, UpdateSpawn)).
+                self.shadow_spawn_cd = 0.0;
             }
+            self.shadow_pop_cd = self.rng.range_f32(SHADOW_POP_CHANGE_MIN, SHADOW_POP_CHANGE_MAX);
         }
-        if !self.player.dead && self.shadows.len() < self.shadow_target_pop && self.shadows.len() < MAX_SHADOWS {
+        if !self.player.dead && self.shadows.len() != self.shadow_target_pop {
             self.shadow_spawn_cd -= DT;
             if self.shadow_spawn_cd <= 0.0 {
-                let kind = if self.config.spawn_ruins_nightmare && self.ag.phase2 && self.rng.chance(0.25) {
-                    ShadowKind::RuinsNightmare
-                } else if san_pct < SHADOW_SPAWN_PCT_HIGH && self.rng.chance(0.5) {
-                    ShadowKind::Terrorbeak
-                } else {
-                    ShadowKind::CrawlingHorror
-                };
-                let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
-                let r = self.rng.range_f32(9.0, 15.0);
-                let (sx, sz) = self.arena.clamp(
-                    self.player.x + ang.cos() * r,
-                    self.player.z + ang.sin() * r,
-                );
-                let sid = self.arena.alloc_id();
-                self.shadows.push(Shadow::spawn(sid, kind, sx, sz));
-                self.shadow_spawn_cd = self.rng.range_f32(SHADOW_SPAWN_INTERVAL_MIN, SHADOW_SPAWN_INTERVAL_MAX);
+                if self.shadows.len() < self.shadow_target_pop && self.shadows.len() < MAX_SHADOWS {
+                    let kind = if self.config.spawn_ruins_nightmare && self.ag.phase2 && self.rng.chance(0.25) {
+                        ShadowKind::RuinsNightmare
+                    } else if san_pct < SHADOW_SPAWN_PCT_HIGH && self.rng.chance(0.5) {
+                        ShadowKind::Terrorbeak
+                    } else {
+                        ShadowKind::CrawlingHorror
+                    };
+                    let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
+                    let r = self.rng.range_f32(9.0, 15.0);
+                    let (sx, sz) = self.arena.clamp(
+                        self.player.x + ang.cos() * r,
+                        self.player.z + ang.sin() * r,
+                    );
+                    let sid = self.arena.alloc_id();
+                    self.shadows.push(Shadow::spawn(sid, kind, sx, sz));
+                    if self.shadows.len() < self.shadow_target_pop {
+                        self.shadow_spawn_cd = self.rng.range_f32(SHADOW_SPAWN_INTERVAL_MIN, SHADOW_SPAWN_INTERVAL_MAX);
+                    }
+                } else if self.shadows.len() > self.shadow_target_pop {
+                    if let Some(pos) = self.shadows.iter().rposition(|s| !s.is_engaged() && !s.attacking) {
+                        self.shadows.remove(pos);
+                    }
+                }
             }
-        } else {
-            self.shadow_spawn_cd = self.shadow_spawn_cd.max(SHADOW_SPAWN_INTERVAL_MIN);
         }
 
-        // 9. Shadows tick (only insane Wilson or provoked shadows engage).
+        // 9. Shadows tick (insane Wilson or bounded provoked/deaggro retaliation timers).
         let is_insane = self.player.insane;
         for s in &mut self.shadows {
-            let can_aggro = is_insane || s.provoked;
-            if let Some(raw_dmg) = s.tick(DT, self.player.x, self.player.z, &self.arena, can_aggro) {
+            if let Some(raw_dmg) = s.tick(DT, self.player.x, self.player.z, &self.arena, is_insane) {
                 if !self.player.dead {
                     self.player.apply_damage(raw_dmg);
                     self.shadow_hits_taken += 1;

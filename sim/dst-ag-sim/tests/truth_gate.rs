@@ -16,7 +16,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0xece8_8a6e_d6b8_e6b8;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0xa069_cb22_c13f_f81d;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0xc336_3eab_25fd_3e54;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -286,7 +286,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_ls.step_single_tick();
     assert_eq!(env_ls.ag.state, AgState::StunPst, "Leap stun MUST enter StunPst on exact tick 108 (3.60s)!");
 
-    // 3. Charge pillar collision -> permanent pillar cooldown + scaled stun + 3..4 staggered pending cave-ins (F-040).
+    // 3. Charge pillar collision -> permanent pillar cooldown + scaled stun + 3..4 staggered cave-ins actually realized (F-040).
     let mut env_c = ArenaEnv::new(cfg.clone(), 12);
     let sw = env_c.arena.pillars[0].clone(); // (-646.07, 550.06)
     env_c.ag.x = sw.x + 12.0;
@@ -305,10 +305,17 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert!(env_c.arena.pillars[0].cooldown > 0.0, "Slammed pillar must enter recentlycharged cooldown!");
     let total_queued_or_spawned = (env_c.arena.pillars.len() - pillars_before) + env_c.arena.pending_caveins.len();
     assert!((3..=4).contains(&total_queued_or_spawned), "Expected 3..4 staggered cave-ins, got {total_queued_or_spawned}");
-    if !env_c.arena.pending_caveins.is_empty() {
+    if env_c.arena.pending_caveins.len() >= 2 {
         let first_delay = env_c.arena.pending_caveins[0].0;
         assert!(env_c.arena.pending_caveins.iter().any(|p| (p.0 - first_delay).abs() > 1e-4) || env_c.arena.pillars.len() > pillars_before, "Cave-ins should be independently delayed!");
     }
+    // Advance past max 2.3s delay: ZERO scheduled rocks may be silently dropped by spawn_cavein!
+    for _ in 0..90 {
+        env_c.step_single_tick();
+    }
+    assert!(env_c.arena.pending_caveins.is_empty());
+    let realized_rocks = env_c.arena.pillars.len() - pillars_before;
+    assert_eq!(realized_rocks, total_queued_or_spawned, "Scheduled cave-ins must never be silently dropped!");
 
     // 3b. Unobstructed charge hit radius boundary: immediately inside (3.85u) vs outside (3.95u) of 3.90u.
     let mut env_hit = ArenaEnv::new(cfg.clone(), 12);
@@ -609,8 +616,14 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let sid_pr = p_pr.arena.alloc_id();
     p_pr.shadows.push(Shadow::spawn(sid_pr, ShadowKind::CrawlingHorror, -630.0, 562.0));
     let h_pr0 = p_pr.state_hash();
-    p_pr.shadows[0].provoked = true;
-    assert_ne!(h_pr0, p_pr.state_hash(), "state_hash must cover shadow.provoked");
+    p_pr.shadows[0].provoked_rem = 3.0;
+    assert_ne!(h_pr0, p_pr.state_hash(), "state_hash must cover shadow.provoked_rem");
+    let mut p_dg = p_pr.clone();
+    p_dg.shadows[0].deaggro_rem = 1.5;
+    assert_ne!(p_pr.state_hash(), p_dg.state_hash(), "state_hash must cover shadow.deaggro_rem");
+    let mut p_ae = p_pr.clone();
+    p_ae.shadows[0].aggro_engaged = true;
+    assert_ne!(p_pr.state_hash(), p_ae.state_hash(), "state_hash must cover shadow.aggro_engaged");
     let mut p_dmg = base.clone();
     p_dmg.ag.total_damage_taken = 42.0;
     assert_ne!(h0, p_dmg.state_hash(), "state_hash must cover AG total_damage_taken");
@@ -981,20 +994,24 @@ fn mechanics_and_safety_regressions() {
     assert_eq!(t_exp.state, dst_ag_sim::shadows::TentacleState::AtkLoop);
     assert!((t_exp.lifetime - TENTACLE_LIFETIME_SECS).abs() < 1e-3);
 
-    // Idle tentacle removes cleanly once 30s timer expires (and blood puddle does not consume lifetime).
+    // Idle tentacle removes cleanly once 30s timer expires; BloodPuddle does NOT tick lifetime, BreachPre DOES (F-052).
     let mut t_bp = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(5, 0.0, 0.0);
     t_bp.tick(DT, 9.0, 9.0);
-    assert_eq!(t_bp.lifetime, TENTACLE_LIFETIME_SECS, "Blood puddle must NOT tick 30s lifetime!");
+    assert_eq!(t_bp.lifetime, TENTACLE_LIFETIME_SECS, "BloodPuddle must NOT tick 30s lifetime!");
+    let mut t_br = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(7, 0.0, 0.0);
+    t_br.state = dst_ag_sim::shadows::TentacleState::BreachPre;
+    t_br.tick(DT, 9.0, 9.0);
+    assert!(t_br.lifetime < TENTACLE_LIFETIME_SECS, "BreachPre (arrival) MUST start ticking 30s lifetime!");
     let mut t_idle_exp = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(6, 0.0, 0.0);
     t_idle_exp.state = dst_ag_sim::shadows::TentacleState::Active;
     t_idle_exp.lifetime = DT * 0.5;
     t_idle_exp.tick(DT, 9.0, 9.0);
     assert_eq!(t_idle_exp.state, dst_ag_sim::shadows::TentacleState::Despawn);
 
-    // 1d. Phase 2 `checkfortentacledrop`: exact 6-tick cadence, HP-scaled chance, local <5 within 5u cap, and global cap 6 (F-046).
-    let probe_spawn_rate = |ag_hp: f32, existing_near: usize, existing_far: usize| -> usize {
+    // 1d. Phase 2 `checkfortentacledrop`: 2 consecutive 6-tick periods, bounded HP rates, local <5 cap, 5 distant allows 6th (F-046).
+    let probe_spawn_rate = |ag_hp: f32, existing_near: usize, existing_far: usize, seeds: u64, periods: u32| -> usize {
         let mut spawns = 0usize;
-        for seed in 1..=200u64 {
+        for seed in 1..=seeds {
             let mut e = ArenaEnv::new(cfg.clone(), seed);
             e.ag.phase2 = true;
             e.ag.hp = ag_hp;
@@ -1012,28 +1029,36 @@ fn mechanics_and_safety_regressions() {
                 t.state = dst_ag_sim::shadows::TentacleState::Active;
                 e.tentacles.push(t);
             }
-            let n0 = e.tentacles.len();
-            for _ in 0..5 {
-                e.step_single_tick();
-                assert_eq!(e.tentacles.len(), n0, "Must NOT roll checkfortentacledrop before tick 6!");
-            }
-            e.step_single_tick(); // tick 6
-            if e.tentacles.len() > n0 {
-                spawns += 1;
-                let nt = e.tentacles.last().unwrap();
-                let sd = dst_ag_sim::arena::dist(nt.x, nt.z, e.ag.x, e.ag.z);
-                assert!((sd - TENTACLE_SPAWN_R).abs() < 0.05, "Expected spawn dist 4.0u, got {sd}");
+            for _ in 0..periods {
+                let n0 = e.tentacles.len();
+                for _ in 0..5 {
+                    e.step_single_tick();
+                    assert_eq!(e.tentacles.len(), n0, "Must NOT roll checkfortentacledrop before tick 6!");
+                }
+                e.step_single_tick(); // tick 6
+                if e.tentacles.len() > n0 {
+                    spawns += 1;
+                    let nt = e.tentacles.last().unwrap();
+                    let sd = dst_ag_sim::arena::dist(nt.x, nt.z, e.ag.x, e.ag.z);
+                    assert!((sd - TENTACLE_SPAWN_R).abs() < 0.05, "Expected spawn dist 4.0u, got {sd}");
+                    break;
+                }
             }
         }
         spawns
     };
-    let s_low = probe_spawn_rate(6000.0, 0, 0); // 1% chance
-    let s_hi = probe_spawn_rate(100.0, 0, 0);   // ~5% chance
-    assert!(s_hi > s_low, "Lower AG HP must yield higher spawn rate ({s_hi} vs {s_low})!");
-    assert!(probe_spawn_rate(100.0, 4, 0) > 0, "4 local tentacles (<5 cap) must allow spawn!");
-    assert_eq!(probe_spawn_rate(100.0, 5, 0), 0, "5 local tentacles within 5u must block spawn!");
-    assert!(probe_spawn_rate(100.0, 0, 4) > 0, "4 distant tentacles (>5u) must NOT block local cap!");
-    assert_eq!(probe_spawn_rate(100.0, 0, 6), 0, "Global cap 6 must block spawn!");
+    let s_low = probe_spawn_rate(6000.0, 0, 0, 400, 1); // p=0.01 -> expect ~4/400
+    let s_hi = probe_spawn_rate(100.0, 0, 0, 400, 1);   // p~0.049 -> expect ~20/400
+    assert!((1..=14).contains(&s_low), "Expected 1% spawn count in [1..=14]/400, got {s_low}");
+    assert!((8..=36).contains(&s_hi), "Expected ~5% spawn count in [8..=36]/400, got {s_hi}");
+    assert!(s_hi > s_low);
+    // Confirm recurring 6-tick cadence produces strictly more spawns in 2 periods than 1.
+    let s_hi_2p = probe_spawn_rate(100.0, 0, 0, 400, 2);
+    assert!(s_hi_2p > s_hi, "Second 6-tick roll must fire ({s_hi_2p} vs {s_hi})!");
+    assert!(probe_spawn_rate(100.0, 4, 0, 200, 1) > 0, "4 local tentacles (<5 cap) must allow spawn!");
+    assert_eq!(probe_spawn_rate(100.0, 5, 0, 200, 1), 0, "5 local tentacles within 5u must block spawn!");
+    assert!(probe_spawn_rate(100.0, 0, 5, 200, 1) > 0, "5 distant tentacles (>5u) must allow 6th global spawn!");
+    assert_eq!(probe_spawn_rate(100.0, 0, 6, 200, 1), 0, "Global cap 6 must block spawn!");
 
     let mut es_leap = ArenaEnv::new(cfg.clone(), 16);
     es_leap.ag.phase2 = true;
@@ -1095,12 +1120,25 @@ fn mechanics_and_safety_regressions() {
     ecomb.ag.z = 561.0; // 11.0u away
     ecomb.ag.ignite();
     assert!(ecomb.player.can_see_point(&ecomb.arena, ecomb.ag.fire_pos(), -634.0, 561.0), "Held torch must NOT hide burning-AG-lit distant target!");
-    // Burn expires after 10s -> loses light immediately on the final tick (F-045).
-    for _ in 0..230 {
+    // Burn expires at exact 10s (300 ticks) -> lit right before expiry, dark on extinction tick, no dmg after (F-048).
+    // Tick 8 ran step 5 (`ag.tick`) after step 2 ignited, so 1 + 29 + 61 = 91 burn ticks have elapsed.
+    let mut t_burn_ticks = 91u32;
+    while t_burn_ticks < 299 {
+        eto.step_single_tick();
+        t_burn_ticks += 1;
+    }
+    assert!(eto.ag.burn_rem > 0.0 && eto.player.in_light, "AG must still be burning and lighting Wilson right before tick 300!");
+    eto.step_single_tick(); // tick 300 (or 301 under f32)
+    if eto.ag.burn_rem > 0.0 {
         eto.step_single_tick();
     }
-    assert_eq!(eto.ag.burn_rem, 0.0, "Burn must expire after 10s!");
+    assert_eq!(eto.ag.burn_rem, 0.0, "Burn must expire at ~300 ticks (10s)!");
     assert!(!eto.player.in_light, "Derived player lighting must turn dark on the exact extinction tick!");
+    let hp_ext = eto.ag.hp;
+    for _ in 0..30 {
+        eto.step_single_tick();
+    }
+    assert_eq!(eto.ag.hp, hp_ext, "Extinguished AG must take zero further burn damage!");
     eto.ag.ignite();
     assert_eq!(eto.ag.burn_rem, AG_BURN_SECS, "AG must re-ignite cleanly after extinction!");
 
@@ -1180,12 +1218,40 @@ fn mechanics_and_safety_regressions() {
     for _ in 0..30 { e_sh.step_single_tick(); }
     assert_eq!(e_sh.shadows[0].x, sx0, "Unprovoked shadow must NOT chase sane Wilson (36 sanity)!");
     assert!((36.0 - e_sh.player.sanity - 5.0 / 60.0).abs() < 0.03, "Sane Wilson must NOT take shadowcreature sanity aura!");
-    // Recovery above 50% (100) clamps shadow_target_pop and despawns idle shadows.
+    // Scheduled recovery above 50% (100) steps shadow_target_pop down by 1 per scheduled update and reconciles immediately (F-038).
     e_sh.shadow_target_pop = 2;
+    e_sh.shadow_pop_cd = DT * 0.5;
     e_sh.player.sanity = 120.0;
     e_sh.step_single_tick();
+    assert_eq!(e_sh.shadow_target_pop, 1, "Over-cap target_pop must step down by 1 per scheduled update!");
+    assert_eq!(e_sh.shadows.len(), 1, "1 shadow matches target_pop=1 after first step down!");
+    e_sh.shadow_pop_cd = DT * 0.5;
+    e_sh.step_single_tick();
     assert_eq!(e_sh.shadow_target_pop, 0);
-    assert!(e_sh.shadows.is_empty(), "Recovering above 100 sanity must despawn unprovoked shadows!");
+    assert!(e_sh.shadows.is_empty(), "Immediate reconciliation at target_pop=0 must clean up idle unprovoked shadow!");
+
+    // Ceiling guard (F-038): at target_pop == maxpop (1) and 80 sanity, native spawner must NOT decrease.
+    for s in 1..=50u64 {
+        let mut ec = ArenaEnv::new(cfg.clone(), s);
+        ec.player.sanity = 80.0;
+        ec.shadow_target_pop = 1;
+        ec.shadow_pop_cd = DT * 0.5;
+        ec.step_single_tick();
+        assert_eq!(ec.shadow_target_pop, 1, "target_pop at maxpop ceiling (1) must NOT drop on dec roll!");
+    }
+
+    // Bounded retaliation & sane disengagement (F-051): provoked shadow fights while active, then disengages after 6s+2.5s.
+    let mut sp_ret = Shadow::spawn(777, ShadowKind::CrawlingHorror, -630.0, 562.0);
+    let mut r_ret = Rng::seed(3);
+    let ar_ret = Arena::world7(&mut r_ret, 0.0);
+    sp_ret.take_hit(10.0, -634.0, 562.0, &ar_ret, &mut r_ret);
+    assert!(sp_ret.is_engaged() && sp_ret.provoked_rem == SHADOW_PROVOKED_SECS);
+    sp_ret.attacking = false;
+    for _ in 0..200 {
+        let _ = sp_ret.tick(DT, -634.0, 562.0, &ar_ret, false);
+    }
+    assert!(!sp_ret.is_engaged() && sp_ret.provoked_rem == 0.0 && sp_ret.deaggro_rem == 0.0, "Provoked shadow must disengage after 6.0s recovery while sane!");
+
     // Population target grows probabilistically (not instantly) at <=100 and <=20 sanity.
     let mut saw_pop_zero = false;
     let mut saw_pop_one = false;

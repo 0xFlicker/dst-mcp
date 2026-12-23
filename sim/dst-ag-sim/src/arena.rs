@@ -210,9 +210,9 @@ impl Arena {
             return None;
         }
         let (cx, cz) = self.clamp(x, z);
-        // Avoid stacking directly inside a permanent pillar.
+        // Avoid stacking directly inside a permanent pillar (shared 4.0u exclusion rule).
         for p in &self.pillars {
-            if p.permanent && dist(cx, cz, p.x, p.z) < 4.2 {
+            if p.permanent && dist(cx, cz, p.x, p.z) < CAVEIN_PILLAR_CLEARANCE {
                 return None;
             }
         }
