@@ -561,6 +561,16 @@ impl ScriptedBaseline {
                 }
             }
             if chest_ex && chest_clear {
+                // Ensure the chest itself is illuminated (Wilson may stand on the edge of a flower light
+                // while a dark chest rejects OpenChest).
+                if !holding_lantern && !holding_torch && !lan_ground && !self.dropped_in_flight {
+                    if lantern_pct > 0.02 {
+                        return (PolicyAction::new(steer(chest_rx, chest_rz, 0.0), VerbAction::EquipLantern), "light_chest_lantern");
+                    }
+                    if torch_cnt > 0 {
+                        return (PolicyAction::new(steer(chest_rx, chest_rz, 0.0), VerbAction::EquipTorch), "light_chest_torch");
+                    }
+                }
                 if chest_d <= 2.4 {
                     return (PolicyAction::new(0, VerbAction::OpenChest), "open_chest");
                 }

@@ -378,7 +378,7 @@ function normalizeSimReplay(obj, name) {
       shadows: Array.isArray(f.shadows) ? f.shadows : [],
       tentacles: Array.isArray(f.tentacles) ? f.tentacles : [],
       lights: Array.isArray(f.lights) ? f.lights : [],
-      chest: f.chest && typeof f.chest === "object" ? f.chest : null,
+      chest: f.chest !== undefined ? f.chest : null,
       rpcs: Array.isArray(f.rpcs) ? f.rpcs : [],
     };
   });
@@ -493,9 +493,15 @@ function validateNormalizedReplay(data) {
         throw new Error(`Invalid tentacle entry at ${ctx}`);
       }
     }
-    if (f.chest) {
+    if (f.chest !== null && f.chest !== undefined) {
+      if (typeof f.chest !== "object" || Array.isArray(f.chest)) {
+        throw new Error(`Invalid chest object at ${ctx}`);
+      }
       if (typeof f.chest.x !== "number" || !Number.isFinite(f.chest.x) || typeof f.chest.z !== "number" || !Number.isFinite(f.chest.z)) {
         throw new Error(`Invalid chest coordinates at ${ctx}`);
+      }
+      if (typeof f.chest.clear !== "boolean" || typeof f.chest.opened !== "boolean") {
+        throw new Error(`Invalid chest boolean flags (clear/opened) at ${ctx}`);
       }
     }
   }
@@ -565,6 +571,7 @@ function normalizeHumanDemo(text, name) {
       shadows: Array.isArray(obj.shadows) ? obj.shadows : [],
       tentacles: Array.isArray(obj.tentacles) ? obj.tentacles : [],
       lights: Array.isArray(obj.lights) ? obj.lights : [],
+      chest: obj.chest !== undefined ? obj.chest : null,
       rpcs: Array.isArray(obj.rpcs) ? obj.rpcs : [],
     });
   }

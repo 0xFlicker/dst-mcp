@@ -34,6 +34,11 @@ pub struct Spider {
     pub rot_rad: f32,
     pub hp: f32,
     pub target: SpiderTarget,
+    /// Victim snapshotted at attack entry (`SGspider.lua`: `statemem.target`) so mid-swing
+    /// target switches never redirect an in-flight melee or leap attack.
+    pub atk_target: SpiderTarget,
+    /// Per-spider attack period sampled once at spawn (`spider.lua`: `4 + math.random() * 2`).
+    pub atk_period: f32,
     pub drop_rem: f32,
     pub attacking: bool,
     pub is_leap: bool,
@@ -84,7 +89,18 @@ fn resolve_spider_pos(
 }
 
 impl Spider {
-    pub fn spawn(id: u32, x: f32, z: f32, initial_target: SpiderTarget) -> Self {
+    pub fn spawn(id: u32, x: f32, z: f32, initial_target: SpiderTarget, rng: &mut Rng) -> Self {
+        let atk_period = rng.range_f32(SPIDER_DROPPER_ATK_PERIOD_MIN, SPIDER_DROPPER_ATK_PERIOD_MAX);
+        Self::spawn_with_period(id, x, z, initial_target, atk_period)
+    }
+
+    pub fn spawn_with_period(
+        id: u32,
+        x: f32,
+        z: f32,
+        initial_target: SpiderTarget,
+        atk_period: f32,
+    ) -> Self {
         Self {
             id,
             x,
@@ -92,6 +108,8 @@ impl Spider {
             rot_rad: 0.0,
             hp: SPIDER_DROPPER_MAX_HP,
             target: initial_target,
+            atk_target: SpiderTarget::None,
+            atk_period: atk_period.clamp(SPIDER_DROPPER_ATK_PERIOD_MIN, SPIDER_DROPPER_ATK_PERIOD_MAX),
             drop_rem: SPIDER_DROPPER_DROP_SECS,
             attacking: false,
             is_leap: false,
@@ -145,7 +163,6 @@ impl Spider {
         ag_z: f32,
         ag_dead: bool,
         arena: &Arena,
-        rng: &mut Rng,
     ) -> SpiderTickEvents {
         let mut ev = SpiderTickEvents::default();
         if self.hp <= 0.0 {
@@ -200,21 +217,19 @@ impl Spider {
             };
             if !self.hit_done && self.atk_ticks >= impact_tick {
                 self.hit_done = true;
-                match self.target {
+                // Resolve strictly against snapshotted `atk_target` (`SGspider.lua` `statemem.target`)
+                // using `combat.lua` `CalcHitRangeSq` = hitrange + victim:GetPhysicsRadius(0).
+                match self.atk_target {
                     SpiderTarget::Wilson if !wilson_dead => {
                         if dist(self.x, self.z, px, pz)
-                            <= SPIDER_DROPPER_HIT_RANGE
-                                + SPIDER_DROPPER_PHYSICS_RADIUS
-                                + WILSON_PHYSICS_RADIUS
+                            <= SPIDER_DROPPER_HIT_RANGE + WILSON_PHYSICS_RADIUS
                         {
                             ev.dmg_wilson = SPIDER_DROPPER_DAMAGE;
                         }
                     }
                     SpiderTarget::Ag if !ag_dead => {
                         if dist(self.x, self.z, ag_x, ag_z)
-                            <= SPIDER_DROPPER_HIT_RANGE
-                                + SPIDER_DROPPER_PHYSICS_RADIUS
-                                + AG_PHYSICS_RADIUS
+                            <= SPIDER_DROPPER_HIT_RANGE + AG_PHYSICS_RADIUS
                         {
                             ev.dmg_ag = SPIDER_DROPPER_DAMAGE;
                         }
@@ -225,10 +240,9 @@ impl Spider {
             if self.atk_ticks >= dur_ticks {
                 self.attacking = false;
                 self.is_leap = false;
+                self.atk_target = SpiderTarget::None;
                 self.atk_ticks = 0;
                 self.hit_done = false;
-                self.cooldown =
-                    rng.range_f32(SPIDER_DROPPER_ATK_PERIOD_MIN, SPIDER_DROPPER_ATK_PERIOD_MAX);
             }
             return ev;
         }
@@ -239,17 +253,21 @@ impl Spider {
             _ => return ev,
         };
         let d = dist(self.x, self.z, tx, tz);
-        let atk_reach = SPIDER_DROPPER_ATK_RANGE + SPIDER_DROPPER_PHYSICS_RADIUS + extra_r;
+        // `combat.lua` `CalcAttackRangeSq` = attackrange + victim:GetPhysicsRadius(0).
+        let atk_reach = SPIDER_DROPPER_ATK_RANGE + extra_r;
         if d <= atk_reach && self.cooldown <= 0.0 {
             let l = d.max(0.1);
             self.leap_dx = (tx - self.x) / l;
             self.leap_dz = (tz - self.z) / l;
             self.rot_rad = self.leap_dz.atan2(self.leap_dx);
-            // SGspider.lua:49-56: `not inst:IsNear(target, SPIDER_WARRIOR_MELEE_RANGE)` -> leap; else stationary melee.
+            // `SGspider.lua:49-56`: `not inst:IsNear(target, SPIDER_WARRIOR_MELEE_RANGE)` -> leap; else stationary melee.
             self.is_leap = d >= SPIDER_DROPPER_MELEE_RANGE;
+            self.atk_target = self.target;
             self.attacking = true;
             self.atk_ticks = 0;
             self.hit_done = false;
+            // `combat.lua` `StartAttack`: cooldown begins on attack entry using spawn-sampled period.
+            self.cooldown = self.atk_period;
             return ev;
         }
         if d > SPIDER_DROPPER_PHYSICS_RADIUS + extra_r + 0.15 {
@@ -273,13 +291,24 @@ impl Spider {
     }
 }
 
-/// Mirror `spider.lua` `OnAttacked -> ShareTarget(attacker, 30, ...)`.
-pub fn share_target(spiders: &mut [Spider], src_x: f32, src_z: f32, attacker: SpiderTarget) {
+/// Mirror `spider.lua` `OnAttacked -> ShareTarget(attacker, 30, ...)` (`combat.lua:188-238`):
+/// `SuggestTarget` only assigns `attacker` to other living spiders whose target is currently `None`.
+pub fn share_target(
+    spiders: &mut [Spider],
+    src_id: u32,
+    src_x: f32,
+    src_z: f32,
+    attacker: SpiderTarget,
+) {
     if attacker == SpiderTarget::None {
         return;
     }
     for sp in spiders.iter_mut() {
-        if sp.hp > 0.0 && dist(sp.x, sp.z, src_x, src_z) <= SPIDER_SHARE_TARGET_DIST {
+        if sp.id != src_id
+            && sp.hp > 0.0
+            && sp.target == SpiderTarget::None
+            && dist(sp.x, sp.z, src_x, src_z) <= SPIDER_SHARE_TARGET_DIST
+        {
             sp.target = attacker;
         }
     }

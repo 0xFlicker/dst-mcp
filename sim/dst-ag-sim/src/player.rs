@@ -25,7 +25,13 @@ pub enum SwingTarget {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ShortActionKind {
     RefuelLantern,
-    TossTorch { target_x: f32, target_z: f32 },
+    TossTorch {
+        target_x: f32,
+        target_z: f32,
+        prev_hands: HandItem,
+        released: bool,
+    },
+    PickupTorch,
     OpenChest,
 }
 
@@ -96,9 +102,9 @@ pub struct Player {
     pub has_lantern_carried: bool,
     pub lantern_fuel: f32, // 0..=468 s
     pub ground_lantern: Option<GroundLantern>,
-    pub torch_cnt: u32,
-    pub torch_fuel: f32, // current active torch fuel 0..=75 s
-    pub glow_rem: f32,   // active wormlight_lesser remaining 0..=60 s
+    /// Per-torch remaining fuel in seconds (`0..=75s`), active torch at index 0.
+    pub torch_fuels: Vec<f32>,
+    pub glow_rem: f32, // active wormlight_lesser remaining 0..=60 s
 
     // Consumables & crafting mats
     pub glow_cnt: u32,
@@ -131,6 +137,13 @@ impl Player {
         } else {
             HandItem::Hambat
         };
+        let mut torch_fuels = Vec::with_capacity(kit.torch_cnt as usize);
+        if kit.torch_cnt > 0 {
+            torch_fuels.push(kit.torch_pct.clamp(0.01, 1.0) * TORCH_FULL_SECS);
+            for _ in 1..kit.torch_cnt {
+                torch_fuels.push(TORCH_FULL_SECS);
+            }
+        }
         Self {
             x: kit.start_x,
             z: kit.start_z,
@@ -169,12 +182,7 @@ impl Player {
             has_lantern_carried: true,
             lantern_fuel,
             ground_lantern: None,
-            torch_cnt: kit.torch_cnt,
-            torch_fuel: if kit.torch_cnt > 0 {
-                kit.torch_pct.clamp(0.01, 1.0) * TORCH_FULL_SECS
-            } else {
-                0.0
-            },
+            torch_fuels,
             glow_rem: 0.0,
             glow_cnt: kit.glow_cnt,
             blue_cnt: kit.blue_cnt,
@@ -222,14 +230,91 @@ impl Player {
         }
     }
 
-    /// Advance active `doshortaction` / `throw_keep_equip` integer tick counter,
-    /// returning the completed kind on exact target frame (Frame 6 / Frame 7).
+    #[inline]
+    pub fn torch_cnt(&self) -> u32 {
+        self.torch_fuels.len() as u32
+    }
+
+    #[inline]
+    pub fn active_torch_fuel(&self) -> f32 {
+        self.torch_fuels.first().copied().unwrap_or(0.0)
+    }
+
+    /// Replace inventory torches with `cnt` torches (`active_fuel` for index 0, full for spares).
+    pub fn set_torches(&mut self, cnt: u32, active_fuel: f32) {
+        self.torch_fuels.clear();
+        if cnt > 0 {
+            let f0 = active_fuel.clamp(0.0, TORCH_FULL_SECS);
+            if f0 > 0.0 {
+                self.torch_fuels.push(f0);
+            } else {
+                self.torch_fuels.push(TORCH_FULL_SECS);
+            }
+            for _ in 1..cnt {
+                self.torch_fuels.push(TORCH_FULL_SECS);
+            }
+        }
+    }
+
+    pub fn pop_active_torch(&mut self) -> Option<f32> {
+        if self.torch_fuels.is_empty() {
+            None
+        } else {
+            Some(self.torch_fuels.remove(0))
+        }
+    }
+
+    pub fn push_torch_fuel(&mut self, fuel: f32) {
+        let f = fuel.clamp(0.0, TORCH_FULL_SECS);
+        if f > 0.0 {
+            self.torch_fuels.push(f);
+        }
+    }
+
+    /// Cancel an active short action / throw, restoring prior hand equipment if `TossTorch`
+    /// was interrupted before its Frame-7 release.
+    pub fn cancel_short_action(&mut self) {
+        if let Some(ShortActionKind::TossTorch {
+            prev_hands,
+            released: false,
+            ..
+        }) = self.short_action
+        {
+            self.hands = prev_hands;
+        }
+        self.short_action = None;
+        self.short_action_ticks = 0;
+    }
+
+    /// Advance active `doshortaction` / `throw_keep_equip` integer tick counter.
+    /// `TossTorch` runs in two phases (`SGwilson.lua:10600-10652`):
+    /// - Frame 7 (`released == false`): returns the release event and enters 7-frame recovery (`released == true`).
+    /// - Frame 14 (`released == true`): clears `short_action` and returns to idle.
     pub fn tick_short_action(&mut self) -> Option<ShortActionKind> {
         let kind = self.short_action?;
         self.short_action_ticks = self.short_action_ticks.saturating_sub(1);
         if self.short_action_ticks == 0 {
-            self.short_action = None;
-            Some(kind)
+            match kind {
+                ShortActionKind::TossTorch {
+                    target_x,
+                    target_z,
+                    prev_hands,
+                    released: false,
+                } => {
+                    self.short_action = Some(ShortActionKind::TossTorch {
+                        target_x,
+                        target_z,
+                        prev_hands,
+                        released: true,
+                    });
+                    self.short_action_ticks = TORCH_TOSS_RECOVERY_TICKS;
+                    Some(kind)
+                }
+                _ => {
+                    self.short_action = None;
+                    Some(kind)
+                }
+            }
         } else {
             None
         }
@@ -293,7 +378,9 @@ impl Player {
         } else if let Some(sa) = self.short_action {
             match sa {
                 ShortActionKind::TossTorch { .. } => "throw",
-                ShortActionKind::RefuelLantern | ShortActionKind::OpenChest => "doshortaction",
+                ShortActionKind::RefuelLantern
+                | ShortActionKind::PickupTorch
+                | ShortActionKind::OpenChest => "doshortaction",
             }
         } else if self.swing_active {
             if self.swing_timer < 4.0 / 30.0 {
@@ -344,7 +431,7 @@ impl Player {
             return true;
         }
         if self.hands == HandItem::Torch
-            && self.torch_fuel > 0.0
+            && self.active_torch_fuel() > 0.0
             && dist(self.x, self.z, tx, tz) <= self.torch_light_radius() + 8.0
         {
             return true;
@@ -400,8 +487,7 @@ impl Player {
         self.craft_rem = 0.0;
         self.eat_kind = None;
         self.eat_rem = 0.0;
-        self.short_action = None;
-        self.short_action_ticks = 0;
+        self.cancel_short_action();
         self.exit_swing();
         if self.hp <= 0.0 {
             self.dead = true;
@@ -420,7 +506,7 @@ impl Player {
             max_r = max_r.max(r);
             lit = true;
         }
-        if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
+        if self.hands == HandItem::Torch && self.active_torch_fuel() > 0.0 {
             max_r = max_r.max(self.torch_light_radius());
             lit = true;
         }
@@ -480,16 +566,19 @@ impl Player {
                 self.lantern_fuel = (self.lantern_fuel - dt).max(0.0);
             }
         }
-        // Torch fuel burns while equipped.
-        if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
-            self.torch_fuel = (self.torch_fuel - dt * self.torch_fuel_rate_mult()).max(0.0);
-            if self.torch_fuel <= 0.0 {
-                self.torch_cnt = self.torch_cnt.saturating_sub(1);
-                if self.torch_cnt > 0 {
-                    self.torch_fuel = TORCH_FULL_SECS;
-                } else {
-                    self.hands = HandItem::None;
+        // Torch fuel burns while equipped (per-torch inventory fuel conservation).
+        if self.hands == HandItem::Torch {
+            let rate = self.torch_fuel_rate_mult();
+            if let Some(f0) = self.torch_fuels.first_mut() {
+                *f0 = (*f0 - dt * rate).max(0.0);
+                if *f0 <= 0.0 {
+                    self.torch_fuels.remove(0);
+                    if self.torch_fuels.is_empty() {
+                        self.hands = HandItem::None;
+                    }
                 }
+            } else {
+                self.hands = HandItem::None;
             }
         }
         if self.glow_rem > 0.0 {
@@ -542,10 +631,7 @@ impl Player {
                         {
                             self.grass_cnt -= TORCH_RECIPE_GRASS;
                             self.twigs_cnt -= TORCH_RECIPE_TWIGS;
-                            if self.torch_cnt == 0 {
-                                self.torch_fuel = TORCH_FULL_SECS;
-                            }
-                            self.torch_cnt += 1;
+                            self.torch_fuels.push(TORCH_FULL_SECS);
                         }
                     }
                 }

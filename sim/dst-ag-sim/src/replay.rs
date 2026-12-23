@@ -124,7 +124,7 @@ impl SimReplay {
             s,
             ",\"hats\":{},\"torch_cnt\":{},\"glow_cnt\":{},\"blue_cnt\":{},\"bulb_cnt\":{},\"grass_cnt\":{},\"twigs_cnt\":{},\"skin_cnt\":{},\"phase\":",
             p.total_hats(),
-            p.torch_cnt,
+            p.torch_cnt(),
             p.glow_cnt,
             p.blue_cnt,
             p.bulb_cnt,

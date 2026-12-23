@@ -3,7 +3,7 @@
 
 use crate::arena::{dist, Arena};
 use crate::config::{
-    CHEST_INTERACT_RANGE, LANTERN_FULL_SECS, MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS,
+    CHEST_INTERACT_RANGE, ENTITY_OBS_RANGE, LANTERN_FULL_SECS, MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS,
 };
 use crate::guardian::{AgState, AncientGuardian};
 use crate::player::{HandItem, Player};
@@ -55,20 +55,30 @@ pub fn build_action_mask(
     }
     let mut verb_ok = [false; VERB_ACTIONS];
     verb_ok[0] = true; // NONE
-    verb_ok[1] = ag.state != AgState::Dead && dist(player.x, player.z, ag.x, ag.z) <= 48.0;
     let ag_fire = ag.fire_pos();
-    verb_ok[2] = shadows.iter().any(|s| {
-        matches!(s.kind, ShadowKind::Terrorbeak | ShadowKind::RuinsNightmare)
-            && player.can_see_point(arena, ag_fire, s.x, s.z)
-    });
-    verb_ok[3] = shadows
-        .iter()
-        .any(|s| s.kind == ShadowKind::CrawlingHorror && player.can_see_point(arena, ag_fire, s.x, s.z));
+    // Share exact attack eligibility with `lib.rs::issue_attack_target` (busy check, cooldown or active chaining,
+    // client visibility, and shared `ENTITY_OBS_RANGE` for shadows/spiders).
+    let can_attack = !player.is_busy() && (player.swing_active || player.swing_cd <= 0.0);
+    verb_ok[1] = can_attack
+        && ag.state != AgState::Dead
+        && player.can_see_point(arena, ag_fire, ag.x, ag.z);
+    verb_ok[2] = can_attack
+        && shadows.iter().any(|s| {
+            matches!(s.kind, ShadowKind::Terrorbeak | ShadowKind::RuinsNightmare)
+                && dist(player.x, player.z, s.x, s.z) <= ENTITY_OBS_RANGE
+                && player.can_see_point(arena, ag_fire, s.x, s.z)
+        });
+    verb_ok[3] = can_attack
+        && shadows.iter().any(|s| {
+            s.kind == ShadowKind::CrawlingHorror
+                && dist(player.x, player.z, s.x, s.z) <= ENTITY_OBS_RANGE
+                && player.can_see_point(arena, ag_fire, s.x, s.z)
+        });
     verb_ok[4] = player.has_hambat && player.hands != HandItem::Hambat;
     verb_ok[5] = player.has_lantern_carried
         && player.lantern_fuel > 0.0
         && player.hands != HandItem::Lantern;
-    verb_ok[6] = player.torch_cnt > 0 && player.hands != HandItem::Torch;
+    verb_ok[6] = player.torch_cnt() > 0 && player.hands != HandItem::Torch;
     verb_ok[7] = player.has_lantern_carried && player.ground_lantern.is_none();
     verb_ok[8] = player
         .ground_lantern
@@ -87,13 +97,15 @@ pub fn build_action_mask(
         && player.bulb_cnt > 0
         && player.lantern_fuel < LANTERN_FULL_SECS - 1.0
         && (player.has_lantern_carried || near_ground_lantern);
-    verb_ok[14] = can_item_act && player.torch_skill && player.torch_cnt > 0;
-    verb_ok[15] = arena.ground_torches.iter().any(|gt| {
-        gt.is_landed() && gt.fuel > 0.0 && dist(player.x, player.z, gt.x, gt.z) <= 3.2
-    });
-    verb_ok[16] = spiders
-        .iter()
-        .any(|sp| sp.hp > 0.0 && sp.drop_rem <= 0.0 && player.can_see_point(arena, ag_fire, sp.x, sp.z));
+    verb_ok[14] = can_item_act && player.torch_skill && player.torch_cnt() > 0;
+    verb_ok[15] = can_item_act && arena.has_landed_torch_within(player.x, player.z, 3.2);
+    verb_ok[16] = can_attack
+        && spiders.iter().any(|sp| {
+            sp.hp > 0.0
+                && sp.drop_rem <= 0.0
+                && dist(player.x, player.z, sp.x, sp.z) <= ENTITY_OBS_RANGE
+                && player.can_see_point(arena, ag_fire, sp.x, sp.z)
+        });
     verb_ok[17] = can_item_act
         && chest_clear
         && chest_pos.map_or(false, |(cx, cz)| {
@@ -146,7 +158,7 @@ pub fn build_obs(
     out[15] = player.lantern_pct();
     out[16] = player.head_pct();
     out[17] = (player.total_hats() as f32) / 4.0;
-    out[18] = (player.torch_cnt as f32) / 3.0;
+    out[18] = (player.torch_cnt() as f32) / 3.0;
     out[19] = (player.glow_cnt as f32) / 3.0;
     out[20] = (player.blue_cnt as f32) / 5.0;
     out[21] = (player.bulb_cnt as f32) / 20.0;
@@ -210,7 +222,7 @@ pub fn build_obs(
         .iter()
         .enumerate()
         .map(|(i, s)| (dist(px, pz, s.x, s.z), i))
-        .filter(|(d, _)| *d <= 30.0)
+        .filter(|(d, _)| *d <= ENTITY_OBS_RANGE)
         .collect();
     s_idx.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (slot, &(sd, i)) in s_idx.iter().take(4).enumerate() {
@@ -294,7 +306,7 @@ pub fn build_obs(
         .enumerate()
         .filter(|(_, sp)| sp.hp > 0.0)
         .map(|(i, sp)| (dist(px, pz, sp.x, sp.z), i))
-        .filter(|(d, _)| *d <= 30.0)
+        .filter(|(d, _)| *d <= ENTITY_OBS_RANGE)
         .collect();
     sp_idx.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (slot, &(sd, i)) in sp_idx.iter().take(3).enumerate() {

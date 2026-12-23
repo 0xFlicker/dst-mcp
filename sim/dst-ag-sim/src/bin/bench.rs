@@ -16,11 +16,18 @@ use dst_ag_sim::guardian::AgState;
 use dst_ag_sim::replay::SimReplay;
 use dst_ag_sim::{ArenaEnv, Outcome};
 
-fn run_worker(num_steps: usize, seed_base: u64) -> (usize, usize) {
+#[derive(Default)]
+struct BenchStats {
+    ag_kills: usize,
+    chest_wins: usize,
+    deaths: usize,
+    timeouts: usize,
+}
+
+fn run_worker(num_steps: usize, seed_base: u64) -> BenchStats {
     let mut env = ArenaEnv::new(SimConfig::default(), seed_base);
     let mut bot = ScriptedBaseline::new();
-    let mut kills = 0usize;
-    let mut deaths = 0usize;
+    let mut st = BenchStats::default();
     let mut obs = env.observe();
     let mut ep = 0u64;
     for _ in 0..num_steps {
@@ -28,17 +35,21 @@ fn run_worker(num_steps: usize, seed_base: u64) -> (usize, usize) {
         let res = env.step(act);
         obs = res.obs;
         if res.done {
+            if env.ag.state == AgState::Dead {
+                st.ag_kills += 1;
+            }
             match res.outcome {
-                Outcome::AgKilled | Outcome::ChestOpened => kills += 1,
-                Outcome::WilsonDied | Outcome::Timeout => deaths += 1,
-                Outcome::Ongoing => {}
+                Outcome::ChestOpened => st.chest_wins += 1,
+                Outcome::WilsonDied => st.deaths += 1,
+                Outcome::Timeout => st.timeouts += 1,
+                Outcome::AgKilled | Outcome::Ongoing => {}
             }
             ep += 1;
             bot = ScriptedBaseline::new();
             obs = env.reset(seed_base.wrapping_add(ep));
         }
     }
-    (kills, deaths)
+    st
 }
 
 fn export_replay(out_path: &PathBuf, seed: u64, rtt_ms: f32) -> Result<(), String> {
@@ -173,13 +184,13 @@ fn main() {
 
     let steps_per_thread = 100_000usize;
     let t0 = Instant::now();
-    let (k1, d1) = run_worker(steps_per_thread, 1000);
+    let s1 = run_worker(steps_per_thread, 1000);
     let dt1 = t0.elapsed().as_secs_f64();
     let sps_10hz_1t = steps_per_thread as f64 / dt1;
     let sps_30hz_1t = (steps_per_thread * TICKS_PER_ACTION as usize) as f64 / dt1;
     println!(
-        "1 thread : {:.0} env-steps/s (10 Hz) | {:.0} sim-ticks/s (30 Hz) | kills={k1} deaths={d1} ({dt1:.3}s)",
-        sps_10hz_1t, sps_30hz_1t
+        "1 thread : {:.0} env-steps/s (10 Hz) | {:.0} sim-ticks/s (30 Hz) | ag_kills={} chest_wins={} deaths={} timeouts={} ({dt1:.3}s)",
+        sps_10hz_1t, sps_30hz_1t, s1.ag_kills, s1.chest_wins, s1.deaths, s1.timeouts
     );
 
     let n_threads = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -190,19 +201,20 @@ fn main() {
             run_worker(steps_per_thread, 10_000 + tid as u64 * 100)
         }));
     }
-    let mut kt = 0usize;
-    let mut dt = 0usize;
+    let mut st = BenchStats::default();
     for h in handles {
-        let (k, d) = h.join().unwrap();
-        kt += k;
-        dt += d;
+        let w = h.join().unwrap();
+        st.ag_kills += w.ag_kills;
+        st.chest_wins += w.chest_wins;
+        st.deaths += w.deaths;
+        st.timeouts += w.timeouts;
     }
     let dt_n = t1.elapsed().as_secs_f64();
     let total_steps = steps_per_thread * n_threads;
     let sps_10hz_n = total_steps as f64 / dt_n;
     let sps_30hz_n = (total_steps * TICKS_PER_ACTION as usize) as f64 / dt_n;
     println!(
-        "{n_threads} threads: {:.0} env-steps/s (10 Hz) | {:.0} sim-ticks/s (30 Hz) | kills={kt} deaths={dt} ({dt_n:.3}s)",
-        sps_10hz_n, sps_30hz_n
+        "{n_threads} threads: {:.0} env-steps/s (10 Hz) | {:.0} sim-ticks/s (30 Hz) | ag_kills={} chest_wins={} deaths={} timeouts={} ({dt_n:.3}s)",
+        sps_10hz_n, sps_30hz_n, st.ag_kills, st.chest_wins, st.deaths, st.timeouts
     );
 }

@@ -11,6 +11,7 @@ use crate::spiders::Spider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgTarget {
+    None,
     Wilson,
     Spider(u32),
 }
@@ -105,16 +106,15 @@ pub struct AncientGuardian {
     pub state_timer: f32,
     pub state_ticks: u32,
 
-    // Combat timers & targeting (`minotaur.lua` Retarget every 3s across character/monster)
+    // Combat timers & targeting (`minotaur.lua` Retarget every 90 ticks across character/monster)
     pub target: AgTarget,
-    pub retarget_cd: f32,
+    pub retarget_ticks: u32,
     pub atk_cd: f32,
     pub leap_cd: f32,
     pub melee_hit_done: bool,
     pub charge_dx: f32,
     pub charge_dz: f32,
     pub charge_ticks: u32,
-    pub charge_hit_spiders: Vec<u32>,
     pub stun_target_ticks: u32,
     pub stun_total_ticks: u32,
     pub burn_rem: f32,
@@ -150,14 +150,13 @@ impl AncientGuardian {
             state_timer: 0.0,
             state_ticks: 0,
             target: AgTarget::Wilson,
-            retarget_cd: AG_RETARGET_SECS,
+            retarget_ticks: 0,
             atk_cd: 0.5,
             leap_cd: 0.0,
             melee_hit_done: false,
             charge_dx: 0.0,
             charge_dz: 0.0,
             charge_ticks: 0,
-            charge_hit_spiders: Vec::new(),
             stun_target_ticks: 0,
             stun_total_ticks: 0,
             burn_rem: 0.0,
@@ -230,15 +229,17 @@ impl AncientGuardian {
         arena: &mut Arena,
         rng: &mut Rng,
     ) -> AgTickEvents {
-        self.tick_with_spiders(dt, px, pz, &[], arena, rng)
+        self.tick_with_spiders(dt, px, pz, false, &[], arena, rng)
     }
 
     /// Advance Ancient Guardian stategraph for one 30 Hz tick with optional `spider_dropper` targets.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick_with_spiders(
         &mut self,
         dt: f32,
         px: f32,
         pz: f32,
+        wilson_dead: bool,
         spiders: &[Spider],
         arena: &mut Arena,
         rng: &mut Rng,
@@ -254,7 +255,7 @@ impl AncientGuardian {
         self.state_timer = (self.state_ticks as f32) * DT;
         self.atk_cd = (self.atk_cd - dt).max(0.0);
         self.leap_cd = (self.leap_cd - dt).max(0.0);
-        self.retarget_cd = (self.retarget_cd - dt).max(0.0);
+        self.retarget_ticks = self.retarget_ticks.saturating_add(1);
         if self.burn_rem > 0.0 {
             self.burn_rem = (self.burn_rem - dt).max(0.0);
             if self.burn_delay > 0.0 {
@@ -272,41 +273,55 @@ impl AncientGuardian {
         let prev_x = self.x;
         let prev_z = self.z;
 
-        // Validate current target; run 3s `minotaur.lua` Retarget across Wilson + living spiders.
-        let cur_target_missing = match self.target {
-            AgTarget::Wilson => false,
+        // Validate current target; clear dead/missing targets to explicit `AgTarget::None`.
+        let cur_target_invalid = match self.target {
+            AgTarget::None => false,
+            AgTarget::Wilson => wilson_dead,
             AgTarget::Spider(sid) => !spiders.iter().any(|s| s.id == sid && s.hp > 0.0),
         };
-        if cur_target_missing {
-            self.target = AgTarget::Wilson;
-            self.retarget_cd = 0.0;
+        if cur_target_invalid {
+            self.target = AgTarget::None;
         }
-        if self.retarget_cd <= 0.0 && !matches!(self.state, AgState::Charge | AgState::JumpAtkLoop) {
-            self.retarget_cd = AG_RETARGET_SECS;
-            let pd_cur = dist(self.x, self.z, px, pz);
-            let mut best_target = AgTarget::Wilson;
-            let mut best_d = if pd_cur <= AG_TARGET_DIST { pd_cur } else { f32::INFINITY };
-            for sp in spiders {
-                if sp.hp <= 0.0 || sp.drop_rem > 0.0 {
-                    continue;
+        // `combat.lua` `TryRetarget` -> `SuggestTarget`: every 90 ticks (3.0s), suggest a target
+        // within `AG_TARGET_DIST` (25u) ONLY when `self.target == AgTarget::None` (never forcibly
+        // drops a valid engaged target; direct retaliation sets target via OnAttacked).
+        if self.retarget_ticks >= AG_RETARGET_TICKS {
+            self.retarget_ticks = 0;
+            if self.target == AgTarget::None && !matches!(self.state, AgState::Charge | AgState::JumpAtkLoop) {
+                let mut best_target = AgTarget::None;
+                let mut best_d = f32::INFINITY;
+                if !wilson_dead {
+                    let pd_cur = dist(self.x, self.z, px, pz);
+                    if pd_cur <= AG_TARGET_DIST {
+                        best_d = pd_cur;
+                        best_target = AgTarget::Wilson;
+                    }
                 }
-                let sd = dist(self.x, self.z, sp.x, sp.z);
-                if sd <= AG_TARGET_DIST && sd < best_d {
-                    best_d = sd;
-                    best_target = AgTarget::Spider(sp.id);
+                for sp in spiders {
+                    if sp.hp <= 0.0 || sp.drop_rem > 0.0 {
+                        continue;
+                    }
+                    let sd = dist(self.x, self.z, sp.x, sp.z);
+                    if sd <= AG_TARGET_DIST && sd < best_d {
+                        best_d = sd;
+                        best_target = AgTarget::Spider(sp.id);
+                    }
                 }
+                self.target = best_target;
             }
-            self.target = best_target;
         }
 
-        let (tx, tz) = match self.target {
-            AgTarget::Wilson => (px, pz),
+        let target_pos: Option<(f32, f32)> = match self.target {
+            AgTarget::None => None,
+            AgTarget::Wilson if !wilson_dead => Some((px, pz)),
+            AgTarget::Wilson => None,
             AgTarget::Spider(sid) => spiders
                 .iter()
                 .find(|s| s.id == sid && s.hp > 0.0)
-                .map_or((px, pz), |s| (s.x, s.z)),
+                .map(|s| (s.x, s.z)),
         };
-        let gd = dist(self.x, self.z, tx, tz);
+        let (tx, tz) = target_pos.unwrap_or((self.x + self.rot_rad.cos(), self.z + self.rot_rad.sin()));
+        let gd = target_pos.map_or(f32::INFINITY, |(x, z)| dist(self.x, self.z, x, z));
         let pd = dist(self.x, self.z, px, pz);
 
         // Persistent GroundPound Ring 2 (inclusive ticks AG_LEAP_RING2_START_TICK..=AG_LEAP_RING2_END_TICK).
@@ -314,7 +329,7 @@ impl AncientGuardian {
             self.ring2_elapsed_ticks = self.ring2_elapsed_ticks.saturating_add(1);
             let t = self.ring2_elapsed_ticks;
             if (AG_LEAP_RING2_START_TICK..=AG_LEAP_RING2_END_TICK).contains(&t) {
-                if !self.ring2_hit_done && pd <= AG_LEAP_RING2_RADIUS {
+                if !wilson_dead && !self.ring2_hit_done && pd <= AG_LEAP_RING2_RADIUS {
                     self.ring2_hit_done = true;
                     ev.player_raw_dmg += AG_LEAP_RAW_DAMAGE;
                     self.hits_dealt += 1;
@@ -347,43 +362,51 @@ impl AncientGuardian {
 
         match self.state {
             AgState::Idle => {
-                enter_state(self, AgState::Walk);
+                if target_pos.is_some() {
+                    enter_state(self, AgState::Walk);
+                }
             }
             AgState::Walk => {
-                self.rot_rad = (tz - self.z).atan2(tx - self.x);
-                if self.phase2
-                    && self.leap_cd <= 0.0
-                    && gd >= AG_LEAP_MIN_DIST
-                    && gd <= AG_LEAP_MAX_DIST
-                {
-                    enter_state(self, AgState::JumpAtkPre);
-                    self.leap_locked = false;
-                } else if gd <= AG_MELEE_TRIGGER_DIST && self.atk_cd <= 0.0 {
-                    enter_state(self, AgState::Bite);
-                    self.melee_hit_done = false;
-                } else if gd >= AG_CHARGE_MIN_TRIGGER_DIST && self.atk_cd <= 0.0 {
-                    enter_state(self, AgState::PawLoop);
-                } else if gd > 2.6 {
-                    let ux = (tx - self.x) / gd;
-                    let uz = (tz - self.z) / gd;
-                    let (nx, nz) = arena.resolve_ag_walk_pos(
-                        self.x + ux * AG_WALK_SPEED * dt,
-                        self.z + uz * AG_WALK_SPEED * dt,
-                    );
-                    self.x = nx;
-                    self.z = nz;
+                if target_pos.is_none() {
+                    enter_state(self, AgState::Idle);
+                } else {
+                    self.rot_rad = (tz - self.z).atan2(tx - self.x);
+                    if self.phase2
+                        && self.leap_cd <= 0.0
+                        && gd >= AG_LEAP_MIN_DIST
+                        && gd <= AG_LEAP_MAX_DIST
+                    {
+                        enter_state(self, AgState::JumpAtkPre);
+                        self.leap_locked = false;
+                    } else if gd <= AG_MELEE_TRIGGER_DIST && self.atk_cd <= 0.0 {
+                        enter_state(self, AgState::Bite);
+                        self.melee_hit_done = false;
+                    } else if gd >= AG_CHARGE_MIN_TRIGGER_DIST && self.atk_cd <= 0.0 {
+                        enter_state(self, AgState::PawLoop);
+                    } else if gd > 2.6 {
+                        let ux = (tx - self.x) / gd;
+                        let uz = (tz - self.z) / gd;
+                        let (nx, nz) = arena.resolve_ag_walk_pos(
+                            self.x + ux * AG_WALK_SPEED * dt,
+                            self.z + uz * AG_WALK_SPEED * dt,
+                        );
+                        self.x = nx;
+                        self.z = nz;
+                    }
                 }
             }
             AgState::Bite => {
                 if !self.melee_hit_done && self.state_ticks >= AG_MELEE_HIT_TICKS {
                     self.melee_hit_done = true;
                     match self.target {
-                        AgTarget::Wilson => {
+                        AgTarget::None => {}
+                        AgTarget::Wilson if !wilson_dead => {
                             if pd <= AG_MELEE_HIT_RADIUS {
                                 ev.player_raw_dmg += AG_MELEE_RAW_DAMAGE;
                                 self.hits_dealt += 1;
                             }
                         }
+                        AgTarget::Wilson => {}
                         AgTarget::Spider(sid) => {
                             if let Some(sp) = spiders.iter().find(|s| s.id == sid && s.hp > 0.0) {
                                 if dist(self.x, self.z, sp.x, sp.z) <= AG_MELEE_HIT_RADIUS {
@@ -401,14 +424,20 @@ impl AncientGuardian {
             }
             AgState::PawLoop => {
                 // Tracks heading during paw_loop before committing straight-line charge.
-                self.rot_rad = (tz - self.z).atan2(tx - self.x);
+                if target_pos.is_some() {
+                    self.rot_rad = (tz - self.z).atan2(tx - self.x);
+                }
                 if self.state_ticks >= AG_PAW_LOOP_TICKS {
-                    let l = gd.max(0.1);
-                    self.charge_dx = (tx - self.x) / l;
-                    self.charge_dz = (tz - self.z) / l;
-                    self.rot_rad = self.charge_dz.atan2(self.charge_dx);
+                    if target_pos.is_some() {
+                        let l = gd.max(0.1);
+                        self.charge_dx = (tx - self.x) / l;
+                        self.charge_dz = (tz - self.z) / l;
+                        self.rot_rad = self.charge_dz.atan2(self.charge_dx);
+                    } else {
+                        self.charge_dx = self.rot_rad.cos();
+                        self.charge_dz = self.rot_rad.sin();
+                    }
                     self.charge_ticks = 0;
-                    self.charge_hit_spiders.clear();
                     enter_state(self, AgState::Charge);
                 }
             }
@@ -423,19 +452,6 @@ impl AncientGuardian {
                 self.x = nx;
                 self.z = nz;
 
-                // Non-player living mobs in the charge path take a single charge hit without halting the charge.
-                for sp in spiders {
-                    if sp.hp > 0.0
-                        && sp.drop_rem <= 0.0
-                        && !self.charge_hit_spiders.contains(&sp.id)
-                        && dist(self.x, self.z, sp.x, sp.z) <= AG_CHARGE_HIT_RADIUS
-                    {
-                        self.charge_hit_spiders.push(sp.id);
-                        ev.spider_hits.push((sp.id, AG_CHARGE_RAW_DAMAGE));
-                        self.hits_dealt += 1;
-                    }
-                }
-
                 // Check pillar collision (`pillar_ruins` 4.15 u / `ruins_cavein_obstacle` 2.80 u).
                 let hit_pillar = arena.pillars.iter().find(|p| {
                     p.barrier
@@ -444,6 +460,22 @@ impl AncientGuardian {
                         && p.cooldown <= 0.0
                         && dist(self.x, self.z, p.x, p.z) <= p.ag_collide_radius()
                 }).map(|p| (p.id, p.permanent, p.x, p.z));
+
+                // `SGminotaur.lua` `runningattack`: charge combat damage hits ONLY the current
+                // `combat.target`, NOT collateral bystanders (`minotaur.lua:219-280` `breakobjects`
+                // only smashes `workable`/`smashable` obstacles, never calls `DoAttack` on mobs).
+                let hit_target_wilson = self.target == AgTarget::Wilson
+                    && !wilson_dead
+                    && dist(self.x, self.z, px, pz) <= AG_CHARGE_HIT_RADIUS;
+                let hit_target_spider = match self.target {
+                    AgTarget::Spider(sid) => spiders.iter().find(|s| {
+                        s.id == sid
+                            && s.hp > 0.0
+                            && s.drop_rem <= 0.0
+                            && dist(self.x, self.z, s.x, s.z) <= AG_CHARGE_HIT_RADIUS
+                    }).map(|s| s.id),
+                    _ => None,
+                };
 
                 if let Some((pid, is_perm, _plx, _plz)) = hit_pillar {
                     arena.shatter_pillar(pid);
@@ -486,19 +518,21 @@ impl AncientGuardian {
                         enter_state(self, AgState::HitRecoil);
                         self.atk_cd = 1.2;
                     }
-                    self.charge_hit_spiders.clear();
-                } else if dist(self.x, self.z, px, pz) <= AG_CHARGE_HIT_RADIUS {
+                } else if hit_target_wilson {
                     ev.player_raw_dmg += AG_CHARGE_RAW_DAMAGE;
                     ev.player_knockback = Some((
                         self.charge_dx * AG_CHARGE_KNOCKBACK,
                         self.charge_dz * AG_CHARGE_KNOCKBACK,
                     ));
                     self.hits_dealt += 1;
-                    self.charge_hit_spiders.clear();
+                    enter_state(self, AgState::Walk);
+                    self.atk_cd = 1.5;
+                } else if let Some(sid) = hit_target_spider {
+                    ev.spider_hits.push((sid, AG_CHARGE_RAW_DAMAGE));
+                    self.hits_dealt += 1;
                     enter_state(self, AgState::Walk);
                     self.atk_cd = 1.5;
                 } else if hit_wall || self.charge_ticks >= AG_CHARGE_MAX_TICKS {
-                    self.charge_hit_spiders.clear();
                     enter_state(self, AgState::Walk);
                     self.atk_cd = 1.0;
                 }
@@ -565,7 +599,7 @@ impl AncientGuardian {
                     // Phase 2 `minotaur_blood_big` puddles spawn continuously on a timer around AG
                     // (see `lib.rs` step 6), not unconditionally on every leap landing.
                     let mut hit_any = false;
-                    if dist(self.x, self.z, px, pz) <= AG_LEAP_RING1_RADIUS {
+                    if !wilson_dead && dist(self.x, self.z, px, pz) <= AG_LEAP_RING1_RADIUS {
                         hit_any = true;
                         ev.leap_hit_player = true;
                         self.ring2_hit_done = true; // Do not double-hit the same leap across Ring 1 + Ring 2

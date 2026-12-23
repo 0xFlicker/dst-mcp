@@ -74,8 +74,8 @@ pub struct ArenaEnv {
     pub terminal_paid: bool,
     pub outcome: Outcome,
 
-    // Post-AG-kill `minotaurchest` objective (`minotaur.lua:686` 3.0s spawn timer).
-    pub chest_spawn_rem: Option<f32>,
+    // Post-AG-kill `minotaurchest` objective (`minotaur.lua:686` exact 90-tick spawn deadline).
+    pub chest_spawn_tick: Option<u64>,
     pub chest_pos: Option<(f32, f32)>,
     pub chest_opened: bool,
 
@@ -146,7 +146,7 @@ impl ArenaEnv {
             done: false,
             terminal_paid: false,
             outcome: Outcome::Ongoing,
-            chest_spawn_rem: None,
+            chest_spawn_tick: None,
             chest_pos: None,
             chest_opened: false,
             shadow_target_pop: 0,
@@ -270,10 +270,10 @@ impl ArenaEnv {
         mix_u64(self.active_move_dir as u64);
         mix_u64(match self.pending_shadow_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
         mix_u64(match self.pending_spider_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
-        match self.chest_spawn_rem {
-            Some(rem) => {
+        match self.chest_spawn_tick {
+            Some(tk) => {
                 mix_u64(1);
-                mix_f32(&mut mix_u64, rem);
+                mix_u64(tk);
             }
             None => mix_u64(0),
         }
@@ -364,12 +364,19 @@ impl ArenaEnv {
         match p.short_action {
             None => mix_u64(0),
             Some(ShortActionKind::RefuelLantern) => mix_u64(1),
-            Some(ShortActionKind::TossTorch { target_x, target_z }) => {
+            Some(ShortActionKind::TossTorch {
+                target_x,
+                target_z,
+                prev_hands,
+                released,
+            }) => {
                 mix_u64(2);
                 mix_f32(&mut mix_u64, target_x);
                 mix_f32(&mut mix_u64, target_z);
+                mix_u64(((prev_hands as u64) << 1) | released as u64);
             }
-            Some(ShortActionKind::OpenChest) => mix_u64(3),
+            Some(ShortActionKind::PickupTorch) => mix_u64(3),
+            Some(ShortActionKind::OpenChest) => mix_u64(4),
         }
         mix_u64(p.short_action_ticks as u64);
         mix_u64(p.torch_skill as u64);
@@ -382,8 +389,10 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, gl.x);
             mix_f32(&mut mix_u64, gl.z);
         }
-        mix_u64(p.torch_cnt as u64);
-        mix_f32(&mut mix_u64, p.torch_fuel);
+        mix_u64(p.torch_fuels.len() as u64);
+        for &tf in &p.torch_fuels {
+            mix_f32(&mut mix_u64, tf);
+        }
         mix_f32(&mut mix_u64, p.glow_rem);
         mix_u64(p.glow_cnt as u64);
         mix_u64(p.blue_cnt as u64);
@@ -406,20 +415,17 @@ impl ArenaEnv {
         mix_u64(a.state as u64);
         mix_u64(a.state_ticks as u64);
         mix_u64(match a.target {
-            AgTarget::Wilson => 0,
-            AgTarget::Spider(id) => 1 | ((id as u64) << 8),
+            AgTarget::None => 0,
+            AgTarget::Wilson => 1,
+            AgTarget::Spider(id) => 2 | ((id as u64) << 8),
         });
-        mix_f32(&mut mix_u64, a.retarget_cd);
+        mix_u64(a.retarget_ticks as u64);
         mix_f32(&mut mix_u64, a.atk_cd);
         mix_f32(&mut mix_u64, a.leap_cd);
         mix_u64(a.melee_hit_done as u64);
         mix_f32(&mut mix_u64, a.charge_dx);
         mix_f32(&mut mix_u64, a.charge_dz);
         mix_u64(a.charge_ticks as u64);
-        mix_u64(a.charge_hit_spiders.len() as u64);
-        for &sid in &a.charge_hit_spiders {
-            mix_u64(sid as u64);
-        }
         mix_u64(a.stun_target_ticks as u64);
         mix_u64(a.stun_total_ticks as u64);
         mix_f32(&mut mix_u64, a.burn_rem);
@@ -456,10 +462,12 @@ impl ArenaEnv {
         for gt in &self.arena.ground_torches {
             mix_u64(gt.id as u64);
             mix_f32(&mut mix_u64, gt.x);
+            mix_f32(&mut mix_u64, gt.y);
             mix_f32(&mut mix_u64, gt.z);
-            mix_f32(&mut mix_u64, gt.target_x);
-            mix_f32(&mut mix_u64, gt.target_z);
-            mix_f32(&mut mix_u64, gt.flight_rem);
+            mix_f32(&mut mix_u64, gt.vx);
+            mix_f32(&mut mix_u64, gt.vy);
+            mix_f32(&mut mix_u64, gt.vz);
+            mix_u64(gt.landed as u64);
             mix_f32(&mut mix_u64, gt.fuel);
             mix_f32(&mut mix_u64, gt.fuel_rate_mult);
             mix_f32(&mut mix_u64, gt.radius);
@@ -526,7 +534,8 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, sp.z);
             mix_f32(&mut mix_u64, sp.rot_rad);
             mix_f32(&mut mix_u64, sp.hp);
-            mix_u64(sp.target as u64);
+            mix_u64(((sp.target as u64) << 4) | (sp.atk_target as u64));
+            mix_f32(&mut mix_u64, sp.atk_period);
             mix_f32(&mut mix_u64, sp.drop_rem);
             mix_u64(((sp.attacking as u64) << 2) | ((sp.is_leap as u64) << 1) | sp.hit_done as u64);
             mix_u64(sp.atk_ticks as u64);
@@ -642,7 +651,11 @@ impl ArenaEnv {
                 self.player.eat_kind = None;
                 self.player.eat_rem = 0.0;
             }
-            if self.player.short_action.is_some() && cmd.verb == VerbAction::None {
+            if matches!(
+                self.player.short_action,
+                Some(ShortActionKind::RefuelLantern | ShortActionKind::PickupTorch | ShortActionKind::OpenChest)
+            ) && cmd.verb == VerbAction::None
+            {
                 self.player.short_action = None;
                 self.player.short_action_ticks = 0;
             }
@@ -691,6 +704,10 @@ impl ArenaEnv {
             }
             VerbAction::EquipHambat => {
                 if self.player.has_hambat {
+                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
+                        self.player.short_action = None;
+                        self.player.short_action_ticks = 0;
+                    }
                     self.player.hands = HandItem::Hambat;
                     true
                 } else {
@@ -699,6 +716,10 @@ impl ArenaEnv {
             }
             VerbAction::EquipLantern => {
                 if self.player.has_lantern_carried && self.player.lantern_fuel > 0.0 {
+                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
+                        self.player.short_action = None;
+                        self.player.short_action_ticks = 0;
+                    }
                     self.player.hands = HandItem::Lantern;
                     true
                 } else {
@@ -706,9 +727,10 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EquipTorch => {
-                if self.player.torch_cnt > 0 {
-                    if self.player.torch_fuel <= 0.0 {
-                        self.player.torch_fuel = TORCH_FULL_SECS;
+                if self.player.torch_cnt() > 0 {
+                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
+                        self.player.short_action = None;
+                        self.player.short_action_ticks = 0;
                     }
                     self.player.hands = HandItem::Torch;
                     true
@@ -718,6 +740,9 @@ impl ArenaEnv {
             }
             VerbAction::DropLantern => {
                 if self.player.has_lantern_carried && self.player.ground_lantern.is_none() {
+                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
+                        self.player.cancel_short_action();
+                    }
                     self.player.has_lantern_carried = false;
                     self.player.ground_lantern = Some(GroundLantern {
                         x: self.player.x,
@@ -813,7 +838,7 @@ impl ArenaEnv {
                 if !self.player.is_busy()
                     && !self.player.swing_active
                     && self.player.torch_skill
-                    && self.player.torch_cnt > 0
+                    && self.player.torch_cnt() > 0
                 {
                     let (ux, uz, d) = if let Some((mx, mz)) = PolicyAction::move_vec(cmd.move_dir) {
                         (mx, mz, TORCH_TOSS_MOVE_DIST)
@@ -821,12 +846,18 @@ impl ArenaEnv {
                         (self.player.rot_rad.cos(), self.player.rot_rad.sin(), TORCH_TOSS_STAND_DIST)
                     };
                     let (tx, tz) = self.arena.clamp(self.player.x + ux * d, self.player.z + uz * d);
+                    let prev_hands = self.player.hands;
                     self.player.moving = false;
                     self.player.move_dir = 0;
                     self.player.rot_rad = uz.atan2(ux);
+                    // `SGwilson.lua` `throw_keep_equip`: temporarily equip thrown torch during Frames 1..7,
+                    // then restore `prev_hands` at Frame 7 release and stay busy through Frame 14.
+                    self.player.hands = HandItem::Torch;
                     self.player.short_action = Some(ShortActionKind::TossTorch {
                         target_x: tx,
                         target_z: tz,
+                        prev_hands,
+                        released: false,
                     });
                     self.player.short_action_ticks = TORCH_TOSS_CAST_TICKS;
                     true
@@ -835,11 +866,14 @@ impl ArenaEnv {
                 }
             }
             VerbAction::PickupTorch => {
-                if let Some(fuel) = self.arena.pickup_nearest_torch(self.player.x, self.player.z, 3.2) {
-                    if self.player.torch_cnt == 0 {
-                        self.player.torch_fuel = fuel;
-                    }
-                    self.player.torch_cnt += 1;
+                if !self.player.is_busy()
+                    && !self.player.swing_active
+                    && self.arena.has_landed_torch_within(self.player.x, self.player.z, 3.2)
+                {
+                    self.player.moving = false;
+                    self.player.move_dir = 0;
+                    self.player.short_action = Some(ShortActionKind::PickupTorch);
+                    self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
                     true
                 } else {
                     false
@@ -882,10 +916,13 @@ impl ArenaEnv {
             if is_beak != want_beak {
                 continue;
             }
+            let d = dist(self.player.x, self.player.z, s.x, s.z);
+            if d > ENTITY_OBS_RANGE {
+                continue;
+            }
             if !self.player.can_see_point(&self.arena, self.ag.fire_pos(), s.x, s.z) {
                 continue;
             }
-            let d = dist(self.player.x, self.player.z, s.x, s.z);
             if best.map_or(true, |(bd, _)| d < bd) {
                 best = Some((d, s.id));
             }
@@ -899,10 +936,13 @@ impl ArenaEnv {
             if sp.hp <= 0.0 || sp.drop_rem > 0.0 {
                 continue;
             }
+            let d = dist(self.player.x, self.player.z, sp.x, sp.z);
+            if d > ENTITY_OBS_RANGE {
+                continue;
+            }
             if !self.player.can_see_point(&self.arena, self.ag.fire_pos(), sp.x, sp.z) {
                 continue;
             }
-            let d = dist(self.player.x, self.player.z, sp.x, sp.z);
             if best.map_or(true, |(bd, _)| d < bd) {
                 best = Some((d, sp.id));
             }
@@ -975,9 +1015,12 @@ impl ArenaEnv {
     }
 
     fn on_ag_died(&mut self) {
+        if self.player.dead {
+            return;
+        }
         if self.config.require_chest_open {
-            if self.chest_spawn_rem.is_none() && self.chest_pos.is_none() {
-                self.chest_spawn_rem = Some(CHEST_SPAWN_DELAY_SECS);
+            if self.chest_spawn_tick.is_none() && self.chest_pos.is_none() {
+                self.chest_spawn_tick = Some(self.tick + CHEST_SPAWN_DELAY_TICKS as u64);
             }
         } else {
             self.done = true;
@@ -988,9 +1031,9 @@ impl ArenaEnv {
     fn advance_physics_tick(&mut self) {
         self.tick += 1;
 
-        // 0. Active ground torches & Wilson short actions (ADDFUEL, TOSS, OpenChest).
-        //    Completed before survival/lighting so tossing a torch or refueling on a Charlie tick saves Wilson!
-        self.arena.tick_ground_torches(DT);
+        // 0a. Wilson short actions (ADDFUEL, TOSS Frame 7 release / Frame 14 recovery, PickupTorch, OpenChest).
+        //     Evaluated before ground torches & survival/lighting so releasing a torch burns continuously
+        //     from tick 7 with zero skipped fuel ticks and protects Wilson on a Charlie tick!
         if !self.player.dead {
             if let Some(done_act) = self.player.tick_short_action() {
                 match done_act {
@@ -1008,33 +1051,42 @@ impl ArenaEnv {
                                 .min(LANTERN_FULL_SECS);
                         }
                     }
-                    ShortActionKind::TossTorch { target_x, target_z } => {
-                        if self.player.torch_skill && self.player.torch_cnt > 0 {
-                            let fuel = if self.player.torch_fuel > 0.0 {
-                                self.player.torch_fuel
+                    ShortActionKind::TossTorch {
+                        target_x,
+                        target_z,
+                        prev_hands,
+                        released: false,
+                    } => {
+                        let restored = if prev_hands == HandItem::Torch {
+                            HandItem::None
+                        } else {
+                            prev_hands
+                        };
+                        if self.player.torch_skill {
+                            if let Some(fuel) = self.player.pop_active_torch() {
+                                self.player.hands = restored;
+                                let rate = self.player.torch_fuel_rate_mult();
+                                let rad = self.player.torch_light_radius();
+                                self.arena.spawn_ground_torch(
+                                    self.player.x,
+                                    self.player.z,
+                                    target_x,
+                                    target_z,
+                                    fuel,
+                                    rate,
+                                    rad,
+                                );
                             } else {
-                                TORCH_FULL_SECS
-                            };
-                            self.player.torch_cnt -= 1;
-                            self.player.torch_fuel = if self.player.torch_cnt > 0 {
-                                TORCH_FULL_SECS
-                            } else {
-                                0.0
-                            };
-                            if self.player.hands == HandItem::Torch {
-                                self.player.hands = HandItem::None;
+                                self.player.hands = restored;
                             }
-                            let rate = self.player.torch_fuel_rate_mult();
-                            let rad = self.player.torch_light_radius();
-                            self.arena.spawn_ground_torch(
-                                self.player.x,
-                                self.player.z,
-                                target_x,
-                                target_z,
-                                fuel,
-                                rate,
-                                rad,
-                            );
+                        } else {
+                            self.player.hands = restored;
+                        }
+                    }
+                    ShortActionKind::TossTorch { released: true, .. } => {}
+                    ShortActionKind::PickupTorch => {
+                        if let Some(fuel) = self.arena.pickup_nearest_torch(self.player.x, self.player.z, 3.2) {
+                            self.player.push_torch_fuel(fuel);
                         }
                     }
                     ShortActionKind::OpenChest => {
@@ -1060,6 +1112,9 @@ impl ArenaEnv {
                 }
             }
         }
+
+        // 0b. Active ground torches (ballistic flight + fuel burn).
+        self.arena.tick_ground_torches(DT);
 
         // 1. Player movement (6.0 u/s) if not busy/flinching/swinging.
         let prev_px = self.player.x;
@@ -1158,7 +1213,7 @@ impl ArenaEnv {
             if self.player.hands == HandItem::Lantern && self.player.lantern_fuel > 0.0 {
                 ext_lights.push((self.player.x, self.player.z, self.player.lantern_radius()));
             }
-            if self.player.hands == HandItem::Torch && self.player.torch_fuel > 0.0 {
+            if self.player.hands == HandItem::Torch && self.player.active_torch_fuel() > 0.0 {
                 ext_lights.push((self.player.x, self.player.z, self.player.torch_light_radius()));
             }
             if self.player.glow_rem > 0.0 {
@@ -1230,6 +1285,7 @@ impl ArenaEnv {
             DT,
             self.player.x,
             self.player.z,
+            self.player.dead,
             &self.spiders,
             &mut self.arena,
             &mut self.rng,
@@ -1242,17 +1298,17 @@ impl ArenaEnv {
             }
         }
         if !ag_ev.spider_hits.is_empty() {
-            let mut share_pts: Vec<(f32, f32)> = Vec::new();
+            let mut share_pts: Vec<(u32, f32, f32)> = Vec::new();
             for (sid, raw_dmg) in ag_ev.spider_hits {
                 if let Some(sp) = self.spiders.iter_mut().find(|s| s.id == sid && s.hp > 0.0) {
                     let sx = sp.x;
                     let sz = sp.z;
                     let _ = sp.take_damage(raw_dmg, SpiderTarget::Ag);
-                    share_pts.push((sx, sz));
+                    share_pts.push((sid, sx, sz));
                 }
             }
-            for (sx, sz) in share_pts {
-                spiders::share_target(&mut self.spiders, sx, sz, SpiderTarget::Ag);
+            for (sid, sx, sz) in share_pts {
+                spiders::share_target(&mut self.spiders, sid, sx, sz, SpiderTarget::Ag);
             }
             self.spiders.retain(|s| s.hp > 0.0);
         }
@@ -1270,17 +1326,6 @@ impl ArenaEnv {
             self.outcome = Outcome::WilsonDied;
             self.player.update_lighting(&self.arena, self.ag.fire_pos());
             return;
-        }
-
-        // 5.5. Post-AG-kill `minotaurchest` spawn delay (3.0s, minotaur.lua:686).
-        if self.ag.state == AgState::Dead && self.config.require_chest_open {
-            if let Some(rem) = self.chest_spawn_rem.as_mut() {
-                *rem -= DT;
-                if *rem <= 0.0 {
-                    self.chest_spawn_rem = None;
-                    self.chest_pos = Some((self.ag.x, self.ag.z));
-                }
-            }
         }
 
         // 6. Phase 2 `minotaur.lua` `checkfortentacledrop`: every 0.2 s (6t),
@@ -1353,22 +1398,33 @@ impl ArenaEnv {
             {
                 let wx = self.arena.dropper_web.x;
                 let wz = self.arena.dropper_web.z;
-                let wilson_on_web = !self.player.dead && dist(self.player.x, self.player.z, wx, wz) <= DROPPERWEB_CREEP_RADIUS;
-                let ag_on_web = self.ag.state != AgState::Dead && dist(self.ag.x, self.ag.z, wx, wz) <= DROPPERWEB_CREEP_RADIUS;
+                let wilson_d = dist(self.player.x, self.player.z, wx, wz);
+                let ag_d = dist(self.ag.x, self.ag.z, wx, wz);
+                let wilson_on_web = !self.player.dead && wilson_d <= DROPPERWEB_CREEP_RADIUS;
+                let ag_on_web = self.ag.state != AgState::Dead && ag_d <= DROPPERWEB_CREEP_RADIUS;
                 if wilson_on_web || ag_on_web {
                     let to_release = (self.arena.dropper_web.children_inside.min(2) as usize)
                         .min(MAX_SPIDERS - self.spiders.len());
-                    let init_tgt = if wilson_on_web {
-                        SpiderTarget::Wilson
-                    } else {
-                        SpiderTarget::None
+                    // `dropperweb.lua` `SpawnInvestigators`: forward triggering entity as initial target;
+                    // when both overlap the creep, pick closer (Wilson on exact tie).
+                    let init_tgt = match (wilson_on_web, ag_on_web) {
+                        (true, true) => {
+                            if wilson_d <= ag_d {
+                                SpiderTarget::Wilson
+                            } else {
+                                SpiderTarget::Ag
+                            }
+                        }
+                        (true, false) => SpiderTarget::Wilson,
+                        (false, true) => SpiderTarget::Ag,
+                        (false, false) => SpiderTarget::None,
                     };
                     for _ in 0..to_release {
                         let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
                         let r = self.rng.range_f32(0.5, 3.0);
                         let (sx, sz) = self.arena.resolve_player_pos(wx + ang.cos() * r, wz + ang.sin() * r);
                         let sid = self.arena.alloc_id();
-                        self.spiders.push(Spider::spawn(sid, sx, sz, init_tgt));
+                        self.spiders.push(Spider::spawn(sid, sx, sz, init_tgt, &mut self.rng));
                         self.arena.dropper_web.children_inside -= 1;
                     }
                     self.arena.dropper_web.trigger_cd = DROPPERWEB_TRIGGER_COOLDOWN;
@@ -1392,7 +1448,6 @@ impl ArenaEnv {
                 ag_z_sp,
                 ag_dead_sp,
                 &self.arena,
-                &mut self.rng,
             );
             if sev.dmg_wilson > 0.0 && !self.player.dead {
                 self.player.apply_damage(sev.dmg_wilson);
@@ -1402,24 +1457,29 @@ impl ArenaEnv {
                 ag_hits_from_spiders.push((sp.id, sev.dmg_ag));
             }
         }
+        let mut ag_killed_by_spider = false;
         for (sid, dmg) in ag_hits_from_spiders {
             if self.ag.state != AgState::Dead {
                 let (killed, _) = self.ag.take_damage(dmg);
                 self.ag.target = AgTarget::Spider(sid);
                 if killed {
-                    self.on_ag_died();
-                    if self.done {
-                        self.player.update_lighting(&self.arena, self.ag.fire_pos());
-                        return;
-                    }
+                    ag_killed_by_spider = true;
                 }
             }
         }
+        // Simultaneous lethal precedence: if Wilson died on this tick, `WilsonDied` always wins over `AgKilled`.
         if self.player.dead {
             self.done = true;
             self.outcome = Outcome::WilsonDied;
             self.player.update_lighting(&self.arena, self.ag.fire_pos());
             return;
+        }
+        if ag_killed_by_spider {
+            self.on_ag_died();
+            if self.done {
+                self.player.update_lighting(&self.arena, self.ag.fire_pos());
+                return;
+            }
         }
 
         // 8. Sanity nightmare population & spawn (`shadowcreaturespawner.lua` + `tuning.lua`).
@@ -1524,19 +1584,30 @@ impl ArenaEnv {
             }
         }
 
+        // 9.5. Post-AG-kill `minotaurchest` exact integer deadline (`death_tick + 90`), evaluated
+        //      uniformly after player melee, burn, and spider kills.
+        if self.ag.state == AgState::Dead
+            && self.config.require_chest_open
+            && self.chest_pos.is_none()
+            && self.chest_spawn_tick == Some(self.tick)
+        {
+            self.chest_spawn_tick = None;
+            self.chest_pos = Some((self.ag.x, self.ag.z));
+        }
+
         // Refresh derived lighting so obs/replay always agree with post-tick AG fire & player position.
         self.player.update_lighting(&self.arena, self.ag.fire_pos());
 
-        // 10. Terminal checks.
-        if self.ag.state == AgState::Dead && !self.config.require_chest_open {
+        // 10. Terminal checks (WilsonDied takes strict precedence over AgKilled).
+        if self.player.dead {
+            self.done = true;
+            self.outcome = Outcome::WilsonDied;
+        } else if self.ag.state == AgState::Dead && !self.config.require_chest_open {
             self.done = true;
             self.outcome = Outcome::AgKilled;
         } else if self.chest_opened {
             self.done = true;
             self.outcome = Outcome::ChestOpened;
-        } else if self.player.dead {
-            self.done = true;
-            self.outcome = Outcome::WilsonDied;
         } else if self.tick >= self.config.max_ticks as u64 {
             self.done = true;
             self.outcome = Outcome::Timeout;
@@ -1559,7 +1630,7 @@ impl ArenaEnv {
                 {
                     let (killed, _p2) = self.ag.take_damage(dmg);
                     self.ag.target = AgTarget::Wilson;
-                    if !killed && self.player.hands == HandItem::Torch && self.player.torch_fuel > 0.0 {
+                    if !killed && self.player.hands == HandItem::Torch && self.player.active_torch_fuel() > 0.0 {
                         // TORCH_ATTACK_IGNITE_PERCENT = 1.0 (torch.lua + tuning.lua)
                         self.ag.ignite();
                     }
@@ -1622,7 +1693,7 @@ impl ArenaEnv {
                     }
                 }
                 if let Some((sx, sz)) = hit_pos {
-                    spiders::share_target(&mut self.spiders, sx, sz, SpiderTarget::Wilson);
+                    spiders::share_target(&mut self.spiders, id, sx, sz, SpiderTarget::Wilson);
                     if killed {
                         self.spiders.retain(|s| s.hp > 0.0);
                         self.spider_kills += 1;

@@ -158,13 +158,12 @@ pub struct GroundLantern {
 pub struct GroundTorch {
     pub id: u32,
     pub x: f32,
+    pub y: f32,
     pub z: f32,
-    pub start_x: f32,
-    pub start_z: f32,
-    pub target_x: f32,
-    pub target_z: f32,
-    pub flight_rem: f32,
-    pub flight_dur: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub landed: bool,
     pub fuel: f32,
     pub fuel_rate_mult: f32,
     pub radius: f32,
@@ -173,7 +172,7 @@ pub struct GroundTorch {
 impl GroundTorch {
     #[inline]
     pub fn is_landed(&self) -> bool {
-        self.flight_rem <= 0.0
+        self.landed
     }
 
     #[inline]
@@ -538,7 +537,9 @@ impl Arena {
         }
     }
 
-    /// Launch a lit tossed torch (`torch.lua`: OnThrown -> IgniteTossed -> OnHit).
+    /// Launch a lit tossed torch (`torch.lua` + `components/complexprojectile.lua`):
+    /// `LAUNCH_OFFSET = (0.25, 1.0, 0)`, `horizontalSpeed = 15`, `gravity = -35`, `usehigharc = true`.
+    /// All active torches stay in simulation state (observation serialization caps at nearest 4).
     pub fn spawn_ground_torch(
         &mut self,
         start_x: f32,
@@ -549,23 +550,58 @@ impl Arena {
         fuel_rate_mult: f32,
         radius: f32,
     ) -> u32 {
-        if self.ground_torches.len() >= MAX_GROUND_TORCHES {
-            self.ground_torches.remove(0);
-        }
         let (tx, tz) = self.clamp(target_x, target_z);
-        let d = dist(start_x, start_z, tx, tz);
-        let flight_dur = (d / TORCH_TOSS_SPEED).max(DT);
+        let raw_dx = tx - start_x;
+        let raw_dz = tz - start_z;
+        let raw_d = (raw_dx * raw_dx + raw_dz * raw_dz).sqrt();
+        let (dir_x, dir_z) = if raw_d > 1e-4 {
+            (raw_dx / raw_d, raw_dz / raw_d)
+        } else {
+            (1.0, 0.0)
+        };
+        let (sx, sz) = self.clamp(
+            start_x + dir_x * TORCH_TOSS_LAUNCH_OFFSET_X,
+            start_z + dir_z * TORCH_TOSS_LAUNCH_OFFSET_X,
+        );
+        let sy = TORCH_TOSS_LAUNCH_OFFSET_Y;
+        let dx = tx - sx;
+        let dz = tz - sz;
+        let range = (dx * dx + dz * dz).sqrt();
+        let dy = -sy;
+        let speed = TORCH_TOSS_SPEED;
+        let speed_sq = speed * speed;
+        let g = -TORCH_TOSS_GRAVITY;
+        let disc = speed_sq * speed_sq - g * (g * range * range + 2.0 * dy * speed_sq);
+        let angle = if range <= 1e-4 {
+            std::f32::consts::FRAC_PI_2
+        } else if disc >= 0.0 {
+            let disc_sqrt = disc.sqrt();
+            let gx = g * range;
+            let angle_a = ((speed_sq - disc_sqrt) / gx).atan();
+            let angle_b = ((speed_sq + disc_sqrt) / gx).atan();
+            angle_a.max(angle_b) // usehigharc = true
+        } else {
+            30.0_f32.to_radians()
+        };
+        let (fdir_x, fdir_z) = if range > 1e-4 {
+            (dx / range, dz / range)
+        } else {
+            (dir_x, dir_z)
+        };
+        let hspeed = angle.cos() * speed;
+        let vx = fdir_x * hspeed;
+        let vz = fdir_z * hspeed;
+        let vy = angle.sin() * speed;
         let id = self.alloc_id();
         self.ground_torches.push(GroundTorch {
             id,
-            x: start_x,
-            z: start_z,
-            start_x,
-            start_z,
-            target_x: tx,
-            target_z: tz,
-            flight_rem: flight_dur,
-            flight_dur,
+            x: sx,
+            y: sy,
+            z: sz,
+            vx,
+            vy,
+            vz,
+            landed: false,
             fuel: fuel.max(DT),
             fuel_rate_mult: fuel_rate_mult.max(0.05),
             radius,
@@ -574,21 +610,39 @@ impl Arena {
     }
 
     pub fn tick_ground_torches(&mut self, dt: f32) {
-        for gt in &mut self.ground_torches {
-            if gt.flight_rem > 0.0 {
-                gt.flight_rem = (gt.flight_rem - dt).max(0.0);
-                if gt.flight_rem <= 0.0 {
-                    gt.x = gt.target_x;
-                    gt.z = gt.target_z;
-                } else {
-                    let frac = (1.0 - gt.flight_rem / gt.flight_dur.max(1e-4)).clamp(0.0, 1.0);
-                    gt.x = gt.start_x + (gt.target_x - gt.start_x) * frac;
-                    gt.z = gt.start_z + (gt.target_z - gt.start_z) * frac;
+        for i in 0..self.ground_torches.len() {
+            if !self.ground_torches[i].landed {
+                let raw_x = self.ground_torches[i].x + self.ground_torches[i].vx * dt;
+                let raw_z = self.ground_torches[i].z + self.ground_torches[i].vz * dt;
+                let (cx, cz) = self.clamp(raw_x, raw_z);
+                let gt = &mut self.ground_torches[i];
+                gt.x = cx;
+                gt.z = cz;
+                gt.y += gt.vy * dt;
+                gt.vy += TORCH_TOSS_GRAVITY * dt;
+                if gt.vy < 0.0 && gt.y <= TORCH_TOSS_LAND_Y {
+                    let (lx, lz) = self.resolve_player_pos(cx, cz);
+                    let gt = &mut self.ground_torches[i];
+                    gt.x = lx;
+                    gt.z = lz;
+                    gt.y = 0.0;
+                    gt.vx = 0.0;
+                    gt.vy = 0.0;
+                    gt.vz = 0.0;
+                    gt.landed = true;
                 }
             }
+            let gt = &mut self.ground_torches[i];
             gt.fuel = (gt.fuel - dt * gt.fuel_rate_mult).max(0.0);
         }
         self.ground_torches.retain(|gt| gt.fuel > 0.0);
+    }
+
+    /// True if any landed lit ground torch is within `max_dist` of `(px, pz)`.
+    pub fn has_landed_torch_within(&self, px: f32, pz: f32, max_dist: f32) -> bool {
+        self.ground_torches.iter().any(|gt| {
+            gt.is_landed() && gt.fuel > 0.0 && dist(px, pz, gt.x, gt.z) <= max_dist
+        })
     }
 
     /// Pick up the nearest landed lit ground torch within `max_dist`, returning its remaining fuel.
@@ -649,11 +703,11 @@ impl Arena {
                     if fl.tween_dur > 0.0 {
                         fl.tween_elapsed = (fl.tween_elapsed + dt).min(fl.tween_dur);
                         let k = (fl.tween_elapsed / fl.tween_dur).clamp(0.0, 1.0);
-                        if k < 0.5 {
-                            let p = k * 2.0;
+                        if k < FLOWER_CAVE_FLARE_PEAK_FRAC {
+                            let p = k / FLOWER_CAVE_FLARE_PEAK_FRAC;
                             fl.radius = fl.base_radius * FLOWER_CAVE_FLARE_MULT * p;
                         } else {
-                            let p = (k - 0.5) * 2.0;
+                            let p = (k - FLOWER_CAVE_FLARE_PEAK_FRAC) / (1.0 - FLOWER_CAVE_FLARE_PEAK_FRAC);
                             fl.radius =
                                 fl.base_radius * (p + FLOWER_CAVE_FLARE_MULT * (1.0 - p));
                         }
