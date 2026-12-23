@@ -408,6 +408,8 @@ impl ArenaEnv {
         mix_f32(&mut mix_u64, p.dark_timer);
         mix_f32(&mut mix_u64, p.charlie_target);
         mix_u64(((p.charlie_warned as u64) << 1) | p.charlie_has_struck as u64);
+        mix_f32(&mut mix_u64, p.fire_exposure_secs);
+        mix_f32(&mut mix_u64, p.fire_cooldown_secs);
 
         // AG state
         let a = &self.ag;

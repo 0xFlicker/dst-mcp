@@ -429,6 +429,36 @@ def _compute_hp_shaping(
     return hp_lost, hp_gained, hp_reward
 
 
+def _compute_hat_craft_bonus(
+    prev_hats: np.ndarray,
+    cur_hats: np.ndarray,
+    prev_skins: np.ndarray,
+    cur_skins: np.ndarray,
+    is_done: np.ndarray,
+    ep_hat_crafts: np.ndarray,
+    hat_craft_bonus: float,
+    hat_craft_cap: int = 3,
+    low_hat_thresh: float = 1.5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Non-farmable low-armor replacement credit bridge (`obs[17]*4` hats, `obs[24]*10` pig skins).
+
+    Pays `hat_craft_bonus` ONLY when Wilson crafts a replacement football helmet while at `<= 1`
+    helmet (`prev_hats <= 1.5`), strictly verifying pigskin consumption (`cur_skins < prev_skins - 0.5`)
+    and enforcing a per-episode cap (`hat_craft_cap`). Never fires on terminal/auto-reset steps
+    and never rewards helmet hoarding when already carrying >= 2 helmets.
+    """
+    crafted = (~is_done) & (cur_hats > prev_hats + 0.5) & (cur_skins < prev_skins - 0.5)
+    needed = crafted & (prev_hats <= low_hat_thresh)
+    if hat_craft_bonus > 0.0 and hat_craft_cap > 0:
+        eligible = needed & (ep_hat_crafts < hat_craft_cap)
+        bonus = np.where(eligible, float(hat_craft_bonus), 0.0).astype(np.float32)
+        next_cnt = np.where(is_done, 0, ep_hat_crafts + eligible.astype(np.int32)).astype(np.int32)
+    else:
+        bonus = np.zeros_like(prev_hats, dtype=np.float32)
+        next_cnt = np.where(is_done, 0, ep_hat_crafts).astype(np.int32)
+    return bonus, next_cnt
+
+
 class _MixedArenaVecEnv:
     """Combines multiple `ArenaVecEnv` pools (e.g. domain-randomized + exact Day 9.74 kit)
     behind the exact same `reset`/`step` interface without modifying the Rust simulator."""
@@ -568,6 +598,8 @@ def train_ppo(
     ag_kill_bonus: float = 3.0,
     shadow_kill_bonus: float = 0.0,
     shadow_kill_cap: int = 6,
+    hat_craft_bonus: float = 0.0,
+    hat_craft_cap: int = 3,
     exact_kit_frac: float = 0.0,
     tentacle_prox_pen: float = 0.0,
     tentacle_prox_radius: float = 5.2,
@@ -613,6 +645,8 @@ def train_ppo(
         )
     shadow_kill_bonus = _validate_finite_float("shadow_kill_bonus", shadow_kill_bonus, 0.0, MAX_SHAPING_FLOAT)
     shadow_kill_cap = _validate_nonneg_int("shadow_kill_cap", shadow_kill_cap, hi=MAX_INT32)
+    hat_craft_bonus = _validate_finite_float("hat_craft_bonus", hat_craft_bonus, 0.0, MAX_SHAPING_FLOAT)
+    hat_craft_cap = _validate_nonneg_int("hat_craft_cap", hat_craft_cap, hi=MAX_INT32)
     exact_kit_frac = _validate_finite_float("exact_kit_frac", exact_kit_frac, 0.0, 1.0)
     tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
     tentacle_prox_radius = _validate_finite_float("tentacle_prox_radius", tentacle_prox_radius, 0.5, 25.0)
@@ -659,6 +693,10 @@ def train_ppo(
             "resumed shadow_kill_bonus", resumed_ts["shadow_kill_bonus"], 0.0, MAX_SHAPING_FLOAT
         )
         shadow_kill_cap = _validate_nonneg_int("resumed shadow_kill_cap", resumed_ts["shadow_kill_cap"], hi=MAX_INT32)
+        hat_craft_bonus = _validate_finite_float(
+            "resumed hat_craft_bonus", resumed_ts.get("hat_craft_bonus", 0.0), 0.0, MAX_SHAPING_FLOAT
+        )
+        hat_craft_cap = _validate_nonneg_int("resumed hat_craft_cap", resumed_ts.get("hat_craft_cap", 3), hi=MAX_INT32)
         exact_kit_frac = _validate_finite_float("resumed exact_kit_frac", resumed_ts["exact_kit_frac"], 0.0, 1.0)
         tentacle_prox_pen = _validate_finite_float(
             "resumed tentacle_prox_pen", resumed_ts["tentacle_prox_pen"], 0.0, MAX_SHAPING_FLOAT
@@ -898,8 +936,11 @@ def train_ppo(
             obs_np, extra_np, _, d_s, _, mm_np, vm_np, _ = env.step(mv_s, vb_s, collect_stats=False)
             assert extra_np is not None
         prev_hp = (obs_np[:, 0] * 150.0).astype(np.float32).copy()
+        prev_hats = (obs_np[:, 17] * 4.0).astype(np.float32).copy()
+        prev_skins = (obs_np[:, 24] * 10.0).astype(np.float32).copy()
         prev_ag_hp_frac = extra_np[:, 0].astype(np.float32).copy()
         ep_sh_kills = np.zeros((num_envs,), dtype=np.int32)
+        ep_hat_crafts = np.zeros((num_envs,), dtype=np.int32)
 
         threads_desc = (
             f"{sum(env.pool_threads)} ({env.pool_threads})"
@@ -911,7 +952,7 @@ def train_ppo(
             f"[PPO:{run_name}] Starting {num_updates} updates ({num_updates * batch_steps:,} env-steps, "
             f"device={dev_desc}, N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, "
             f"threads={threads_desc}, torch_threads={torch.get_num_threads()}, "
-            f"sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, "
+            f"sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, hat_bonus={hat_craft_bonus}x{hat_craft_cap}, "
             f"tent_pen={tentacle_prox_pen}@{tentacle_prox_radius:.1f}u, hp={hp_loss_coef}/{hp_heal_coef})"
         )
 
@@ -1028,6 +1069,21 @@ def train_ppo(
                 )
                 prev_hp = cur_hp.copy()
 
+                cur_hats = (obs_np[:, 17] * 4.0).astype(np.float32)
+                cur_skins = (obs_np[:, 24] * 10.0).astype(np.float32)
+                hat_rew, ep_hat_crafts = _compute_hat_craft_bonus(
+                    prev_hats=prev_hats,
+                    cur_hats=cur_hats,
+                    prev_skins=prev_skins,
+                    cur_skins=cur_skins,
+                    is_done=is_done,
+                    ep_hat_crafts=ep_hat_crafts,
+                    hat_craft_bonus=hat_craft_bonus,
+                    hat_craft_cap=hat_craft_cap,
+                )
+                prev_hats = cur_hats.copy()
+                prev_skins = cur_skins.copy()
+
                 # One-time HWM milestone when AG dies (bridges 3s chest-spawn window before +win_bonus).
                 ag_dead_now = (~is_done) & (extra_np[:, 1] > 0.5)
                 kill_bonus = np.where(ag_dead_now & (~prev_ag_dead), ag_kill_bonus, 0.0).astype(np.float32)
@@ -1048,6 +1104,7 @@ def train_ppo(
                 train_rew = (
                     -step_penalty
                     + hp_rew
+                    + hat_rew
                     - t_pen
                     + dense_term
                     + kill_bonus
@@ -1270,6 +1327,8 @@ def train_ppo(
                     "adaptive_anneal_win": adaptive_anneal_win,
                     "shadow_kill_bonus": shadow_kill_bonus,
                     "shadow_kill_cap": shadow_kill_cap,
+                    "hat_craft_bonus": hat_craft_bonus,
+                    "hat_craft_cap": hat_craft_cap,
                     "exact_kit_frac": exact_kit_frac,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
@@ -1327,6 +1386,8 @@ def train_ppo(
                     "adaptive_anneal_win": adaptive_anneal_win,
                     "shadow_kill_bonus": shadow_kill_bonus,
                     "shadow_kill_cap": shadow_kill_cap,
+                    "hat_craft_bonus": hat_craft_bonus,
+                    "hat_craft_cap": hat_craft_cap,
                     "exact_kit_frac": exact_kit_frac,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
@@ -1412,6 +1473,8 @@ def main() -> None:
     parser.add_argument("--ag-kill-bonus", type=float, default=3.0)
     parser.add_argument("--shadow-kill-bonus", type=float, default=0.0)
     parser.add_argument("--shadow-kill-cap", type=int, default=6)
+    parser.add_argument("--hat-craft-bonus", type=float, default=0.0)
+    parser.add_argument("--hat-craft-cap", type=int, default=3)
     parser.add_argument("--exact-kit-frac", type=float, default=0.0)
     parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
     parser.add_argument("--tentacle-prox-radius", type=float, default=5.2)
@@ -1469,6 +1532,8 @@ def main() -> None:
         ag_kill_bonus=args.ag_kill_bonus,
         shadow_kill_bonus=args.shadow_kill_bonus,
         shadow_kill_cap=args.shadow_kill_cap,
+        hat_craft_bonus=args.hat_craft_bonus,
+        hat_craft_cap=args.hat_craft_cap,
         exact_kit_frac=args.exact_kit_frac,
         tentacle_prox_pen=args.tentacle_prox_pen,
         tentacle_prox_radius=args.tentacle_prox_radius,

@@ -19,12 +19,13 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.62"
+local adapter_version = "0.19.65"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
 local travel_camera = {permitted = false, turns = 0}
 local demo_rec = {active = false, run_id = nil, source = "human", hz = 20, seq = 0, buffer = {}, rpcs = {}, ghost_frames = 0}
+local rl_policy = {active = false, url = "http://127.0.0.1:8767/act", hz = 10, rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0, activation_id = nil, revoked_activation_id = nil, revoked_reason = nil, last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0, pursuing = false, verb_cd = {}}
 local cave_light = {}
 local field_station = nil
 local cooking
@@ -43,6 +44,7 @@ G.OnNetworkDisconnect = function(...)
     viewer.permitted = false
     travel_camera.permitted, travel_camera.run = false, nil
     viewer.close("disconnected")
+    if rl_policy.stop then pcall(rl_policy.stop, "disconnected") end
     if demo_rec.flush then pcall(demo_rec.flush, true) end
     return on_network_disconnect(...)
 end
@@ -1137,9 +1139,15 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
+        rl_policy = {
+            active = rl_policy.active == true,
+            activation_id = rl_policy.activation_id,
+            revoked_activation_id = rl_policy.revoked_activation_id,
+            revoked_reason = rl_policy.revoked_reason,
+        },
         last_error = last_error,
         available_characters = {"wilson"},
     }
@@ -1286,6 +1294,10 @@ local function observe()
                 if entity.prefab == "researchlab" or entity.prefab == "researchlab2" then
                     record.approach = station_approach(player, tx, tz)
                     if packable_station(entity) then record.packable = true end
+                end
+                local container = entity.replica and entity.replica.container
+                if container and container.IsOpenedBy and container:IsOpenedBy(player) then
+                    record.opened = true
                 end
                 state.structures[#state.structures + 1] = record
             end
@@ -3216,22 +3228,33 @@ local function install_manual_takeover()
             travel_camera.manual_walk, travel_camera.manual_until, travel_camera.run = active and active.id, now()+5, nil
         end
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
-        if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.armed or combat.encounter) then
+        if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active) then
             for _,name in ipairs(controls) do
-                if G[name] and control == G[name] then combat:cancel("Manual gameplay input took control"); break end
+                if G[name] and control == G[name] then
+                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual gameplay input took control") end
+                    if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual gameplay input took control") end
+                    break
+                end
             end
         end
         return on_control(this,control,down,...)
     end
     input.OnMouseButton = function(this,button,down,...)
         if down and not inspecting_map() and not (button == G.MOUSEBUTTON_LEFT and over_map_button()) and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
-            and (combat.owner_id or combat.armed or combat.encounter) then combat:cancel("Manual mouse input took control") end
+            and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active) then
+            if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual mouse input took control") end
+            if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual mouse input took control") end
+        end
         return on_mouse(this,button,down,...)
     end
     input.OnRawKey = function(this,key,down,...)
-        if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter) then
+        if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active) then
             for _,name in ipairs({"KEY_1","KEY_2","KEY_3","KEY_4","KEY_5","KEY_6","KEY_7","KEY_8","KEY_9","KEY_0"}) do
-                if G[name] and key == G[name] then combat:cancel("Manual inventory input took control"); break end
+                if G[name] and key == G[name] then
+                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual inventory input took control") end
+                    if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual inventory input took control") end
+                    break
+                end
             end
         end
         return on_key(this,key,down,...)
@@ -4350,7 +4373,7 @@ do
         return nil
     end
     local function on_rpc(code, a1, a2, a3, a4, a5, a6)
-        if not demo_rec.active then return end
+        if not demo_rec.active and not rl_policy.active then return end
         local name = (demo_rec.rpc_names and demo_rec.rpc_names[code]) or tostring(code)
         if name == "SetMovementPredictionEnabled" or name == "DoWidgetButtonAction" then return end
         local ev = {t = G.walltime(), sim_t = r2(now()), rpc = name}
@@ -4424,7 +4447,8 @@ do
                 ev.action = demo_rec.action_names[a1]
             end
         end
-        if #demo_rec.rpcs < 64 then demo_rec.rpcs[#demo_rec.rpcs + 1] = ev end
+        if demo_rec.active and #demo_rec.rpcs < 64 then demo_rec.rpcs[#demo_rec.rpcs + 1] = ev end
+        if rl_policy.active and #rl_policy.rpcs < 64 then rl_policy.rpcs[#rl_policy.rpcs + 1] = ev end
     end
     local function install_rpc_hook()
         if demo_rec.wrapped_fn and G.SendRPCToServer == demo_rec.wrapped_fn then return end
@@ -4432,7 +4456,7 @@ do
         if type(orig) ~= "function" then return end
         refresh_maps()
         local function wrapped(code, ...)
-            if demo_rec.active then pcall(on_rpc, code, ...) end
+            if demo_rec.active or rl_policy.active then pcall(on_rpc, code, ...) end
             return orig(code, ...)
         end
         demo_rec.wrapped_fn = wrapped
@@ -4457,19 +4481,9 @@ do
             demo_rec.flushing = false
         end, "POST", payload)
     end
-    local function capture_frame()
-        if not demo_rec.active then return end
-        local lc = lifecycle()
-        if lc ~= "in_game" and lc ~= "ghost" then return end
-        if lc == "in_game" and G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
-        if lc == "ghost" then
-            if demo_rec.ghost_frames >= 2 then return end
-            demo_rec.ghost_frames = demo_rec.ghost_frames + 1
-        else
-            demo_rec.ghost_frames = 0
-        end
+    local function build_arena_frame(lc, rpcs, frame_seq)
         local player = G.ThePlayer
-        if not player or not player:IsValid() or not player.Transform then return end
+        if not player or not player:IsValid() or not player.Transform then return nil end
         local px, _, pz = player.Transform:GetWorldPosition()
         local inv_ok, inv_data = pcall(inventory)
         inv_data = (inv_ok and type(inv_data) == "table") and inv_data or {}
@@ -4504,11 +4518,13 @@ do
             hats = hat_cnt, hambat_pct = r2(hambat_pct), lantern_pct = r2(lantern_pct),
             torch_cnt = counts.torch or 0, glow_cnt = counts.wormlight_lesser or 0,
             blue_cnt = counts.blue_cap or 0, bulb_cnt = counts.lightbulb or 0,
-            grass_cnt = counts.cutgrass or 0, twigs_cnt = counts.twigs or 0, skin_cnt = counts.pigskin or 0,
+            grass_cnt = counts.cutgrass or 0, rope_cnt = counts.rope or 0,
+            twigs_cnt = counts.twigs or 0, skin_cnt = counts.pigskin or 0,
             phase = combat and combat.encounter and combat.encounter.phase or nil,
         }
         local ag_rec, pillars, shadows, tentacles, lights, loot = nil, {}, {}, {}, {}, {}
         local combat_rep = player.replica and player.replica.combat
+        local ground_lantern_r = nil
         for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 48)) do
             if ent and ent:IsValid() and ent ~= player and not ent:HasTag("INLIMBO") and ent.Transform then
                 local pr = ent.prefab
@@ -4519,6 +4535,7 @@ do
                         id = tostring(ent.GUID), x = r2(gx), z = r2(gz), rot = r2(ent.Transform:GetRotation()),
                         anim = an, frame = af, p2 = ent:HasTag("shadow_aligned") == true,
                         atk = ent:HasTag("attack") == true, dead = ent:HasTag("isdead") == true,
+                        burning = ent:HasTag("fire") == true,
                         dist = r2(math.sqrt((gx - px)^2 + (gz - pz)^2)),
                     }
                 elseif pr == "pillar_ruins" or pr == "ruins_cavein_obstacle" then
@@ -4546,8 +4563,11 @@ do
                 elseif pr == "lantern" or pr == "torch" or pr == "flower_cave" or pr == "flower_cave_double" or pr == "flower_cave_triple" then
                     local ex, _, ez = ent.Transform:GetWorldPosition()
                     local lr = ent.Light and ent.Light.GetCalculatedRadius and r2(ent.Light:GetCalculatedRadius()) or nil
-                    if pr == "lantern" or (lr and lr > 0.5) then
-                        lights[#lights + 1] = {id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez), r = lr}
+                    if pr == "lantern" then ground_lantern_r = lr end
+                    if pr == "lantern" or (pr == "torch" and (ent:HasTag("fire") or (lr and lr > 0.5))) or (lr and lr > 0.5) then
+                        local rec = {id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez), r = lr}
+                        if pr == "torch" then rec.landed = not ent:HasTag("FX") end
+                        lights[#lights + 1] = rec
                     end
                 elseif loot_prefabs[pr] then
                     local ex, _, ez = ent.Transform:GetWorldPosition()
@@ -4555,18 +4575,64 @@ do
                 end
             end
         end
-        local rpcs = demo_rec.rpcs
-        demo_rec.rpcs = {}
-        demo_rec.seq = demo_rec.seq + 1
+        -- Mirror obs.rs:165 when lantern is dropped on the ground: keep client-visible fuel estimate
+        -- (derived from its visible light radius Lerp(3,5,pct) or last carried pct decayed at 1/468 s)
+        -- and refresh immediately if visible radius jumps up (e.g. after ground refueling).
+        if p_rec.lantern_pct ~= nil then
+            demo_rec.last_lantern_pct = p_rec.lantern_pct
+            demo_rec.last_lantern_t = now()
+        elseif ground_lantern_r ~= nil then
+            local est = nil
+            if ground_lantern_r > 0.5 then
+                local rad_est = math.max(0.01, math.min(1, (ground_lantern_r - 3) / 2))
+                if demo_rec.last_lantern_pct and demo_rec.last_lantern_t then
+                    local decayed = math.max(0.01, demo_rec.last_lantern_pct - math.max(0, now() - demo_rec.last_lantern_t) / 468)
+                    if rad_est > decayed + 0.05 then
+                        demo_rec.last_lantern_pct = rad_est
+                        demo_rec.last_lantern_t = now()
+                        est = rad_est
+                    else
+                        est = decayed
+                    end
+                else
+                    demo_rec.last_lantern_pct = rad_est
+                    demo_rec.last_lantern_t = now()
+                    est = rad_est
+                end
+            else
+                demo_rec.last_lantern_pct = 0
+                demo_rec.last_lantern_t = now()
+                est = 0
+            end
+            p_rec.lantern_pct = r2(est)
+        end
         local world = G.TheWorld
         local day = world and world.state and world.state.cycles and r2(world.state.cycles + 1 + (world.state.time or 0)) or nil
-        demo_rec.buffer[#demo_rec.buffer + 1] = {
-            t = G.walltime(), sim_t = r2(now()), seq = demo_rec.seq, lc = lc, day = day,
+        return {
+            session = session, t = G.walltime(), sim_t = r2(now()), seq = frame_seq, lc = lc, day = day,
             p = p_rec, ag = ag_rec, pillars = pillars, shadows = shadows, tentacles = tentacles,
             lights = lights, loot = loot, rpcs = rpcs,
         }
-        if #demo_rec.buffer >= 10 or lc == "ghost" or (ag_rec and ag_rec.dead) then
-            demo_rec.flush(lc == "ghost" or (ag_rec and ag_rec.dead))
+    end
+    local function capture_frame()
+        if not demo_rec.active then return end
+        local lc = lifecycle()
+        if lc ~= "in_game" and lc ~= "ghost" then return end
+        if lc == "in_game" and G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
+        if lc == "ghost" then
+            if demo_rec.ghost_frames >= 2 then return end
+            demo_rec.ghost_frames = demo_rec.ghost_frames + 1
+        else
+            demo_rec.ghost_frames = 0
+        end
+        local rpcs = demo_rec.rpcs
+        demo_rec.rpcs = {}
+        demo_rec.seq = demo_rec.seq + 1
+        local frame = build_arena_frame(lc, rpcs, demo_rec.seq)
+        if not frame then return end
+        demo_rec.buffer[#demo_rec.buffer + 1] = frame
+        if #demo_rec.buffer >= 10 or lc == "ghost" or (frame.ag and frame.ag.dead) then
+            demo_rec.flush(lc == "ghost" or (frame.ag and frame.ag.dead))
         end
     end
     function demo_rec.sync(cfg)
@@ -4599,6 +4665,466 @@ do
             if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
                 demo_rec.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / want_hz, function()
                     pcall(capture_frame)
+                end)
+            end
+        end
+    end
+
+    -- Minimal RL policy action executor (separate from combat.lua): posts 10 Hz arena snapshots
+    -- to loopback live_policy.py and executes returned (move_17, verb_18) via native SendRPCToServer.
+    local function rl_find_inv_item(player, prefab, allow_equipped, need_fuel)
+        local inv = player.replica and player.replica.inventory
+        if not inv then return nil end
+        local best, best_pct = nil, -1
+        local function consider(item)
+            if not item or not item:IsValid() or item.prefab ~= prefab then return end
+            local cl = item.replica and item.replica.inventoryitem and item.replica.inventoryitem.classified
+            local pct = cl and cl.percentused and cl.percentused:value()
+            local pval = (pct and pct ~= 255) and (pct / 100) or 1
+            if need_fuel and pval <= 0 then return end
+            if pval > best_pct then best, best_pct = item, pval end
+        end
+        if inv.GetItems then for _, it in pairs(inv:GetItems() or {}) do consider(it) end end
+        local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
+        if ov and ov.GetItems then for _, it in pairs(ov:GetItems() or {}) do consider(it) end end
+        if allow_equipped and inv.GetEquips then for _, it in pairs(inv:GetEquips() or {}) do consider(it) end end
+        return best
+    end
+    local function rl_find_nearest(px, pz, max_r, pred)
+        local best, best_d2 = nil, max_r * max_r
+        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, max_r)) do
+            if ent and ent:IsValid() and not ent:HasTag("INLIMBO") and ent.Transform and pred(ent) then
+                local ex, _, ez = ent.Transform:GetWorldPosition()
+                local d2 = (ex - px)^2 + (ez - pz)^2
+                if d2 <= best_d2 then best, best_d2 = ent, d2 end
+            end
+        end
+        return best
+    end
+    local function rl_release_attack()
+        if rl_policy.pursuing and G.RPC and G.RPC.StopControl and G.CONTROL_ATTACK then
+            G.SendRPCToServer(G.RPC.StopControl, G.CONTROL_ATTACK)
+        end
+    end
+    local function rl_release_movement()
+        local had_motion = rl_policy.last_move ~= 0 or rl_policy.pursuing or rl_policy.pending_toss ~= nil
+        local was_pursuing = rl_policy.pursuing
+        if had_motion and lifecycle() == "in_game" and G.SendRPCToServer and G.RPC then
+            pcall(rl_release_attack)
+            pcall(G.SendRPCToServer, G.RPC.StopWalking)
+            local player = G.ThePlayer
+            if was_pursuing and player and player:IsValid() and player.Transform and G.ACTIONS and G.ACTIONS.WALKTO then
+                local px, _, pz = player.Transform:GetWorldPosition()
+                pcall(G.SendRPCToServer, G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+            end
+        end
+        rl_policy.last_move = 0
+        rl_policy.pursuing = false
+        rl_policy.pursuing_id = nil
+        rl_policy.pursuing_verb = nil
+        rl_policy.pending_toss = nil
+    end
+    local function rl_apply_move(player, px, pz, move, dx, dz)
+        rl_release_attack()
+        rl_policy.pursuing_id = nil
+        rl_policy.pursuing_verb = nil
+        if move and move > 0 and type(dx) == "number" and type(dz) == "number" then
+            if rl_policy.last_move ~= move or rl_policy.pursuing or not player:HasTag("moving") then
+                G.SendRPCToServer(G.RPC.DirectWalking, dx, dz)
+            end
+            rl_policy.last_move = move
+            rl_policy.pursuing = false
+        else
+            if rl_policy.last_move ~= 0 or rl_policy.pursuing or player:HasTag("moving") then
+                G.SendRPCToServer(G.RPC.StopWalking)
+                if rl_policy.pursuing and G.ACTIONS and G.ACTIONS.WALKTO then
+                    G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+                end
+            end
+            rl_policy.last_move = 0
+            rl_policy.pursuing = false
+        end
+    end
+    local function rl_verb_ready(verb, cd)
+        local t = now()
+        if t < (rl_policy.verb_cd[verb] or 0) then return false end
+        rl_policy.verb_cd[verb] = t + cd
+        return true
+    end
+    local function rl_execute(resp)
+        if not rl_policy.active or type(resp) ~= "table" or resp.ok ~= true or resp.active ~= true then return end
+        if lifecycle() ~= "in_game" or active or (combat and combat.encounter) then return end
+        local player = G.ThePlayer
+        if not player or not player:IsValid() or not player.Transform then return end
+        local ctrl = player.components and player.components.playercontroller
+        if ctrl and ctrl.IsEnabled and not ctrl:IsEnabled() then return end
+        local inv = player.replica and player.replica.inventory
+        if not inv or not G.SendRPCToServer or not G.RPC or not G.ACTIONS then return end
+        local t = now()
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local busy = ctrl and ctrl.IsBusy and ctrl:IsBusy() == true or false
+        local hands = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        local head = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD)
+        local active_item = inv.GetActiveItem and inv:GetActiveItem()
+
+        -- Crafting with a full inventory overflows onto the cursor (`active_item`) in DST, which blocks
+        -- LeftClick(ATTACK) and inventory RPCs until cleared. Return (or equip bare-head helmet) immediately!
+        if active_item then
+            if t >= (rl_policy.active_clear_cd or 0) then
+                if not head and active_item.prefab == "footballhat" and G.RPC.EquipActiveItem then
+                    G.SendRPCToServer(G.RPC.EquipActiveItem)
+                elseif G.RPC.ReturnActiveItem then
+                    G.SendRPCToServer(G.RPC.ReturnActiveItem)
+                end
+                rl_policy.active_clear_cd = t + 0.30
+            end
+            rl_apply_move(player, px, pz, tonumber(resp.move) or 0, tonumber(resp.move_dx) or 0, tonumber(resp.move_dz) or 0)
+            return
+        end
+
+        -- Mirror player.rs:94-97 zero-downside bookkeeping: auto-equip carried spare footballhat when head is bare.
+        if not head and not rl_policy.pending_toss and not busy and not active_item and t >= (rl_policy.hat_cd or 0) then
+            local spare_hat = rl_find_inv_item(player, "footballhat", false, true)
+            if spare_hat and G.ACTIONS.EQUIP then
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, spare_hat)
+                rl_policy.hat_cd = t + 0.5
+            end
+        end
+
+        -- Finish 2-step live DST TOSS_TORCH once torch finishes equipping into HANDS.
+        if rl_policy.pending_toss then
+            local pt = rl_policy.pending_toss
+            if t > pt.expire then
+                rl_policy.pending_toss = nil
+            elseif hands and hands.prefab == "torch" and not busy and G.ACTIONS.TOSS then
+                if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
+                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, pt.x, pt.z, nil, nil, true, 0, nil, nil, nil, false)
+                rl_policy.pending_toss = nil
+                rl_policy.pursuing = false
+                return
+            else
+                return
+            end
+        end
+
+        local move = tonumber(resp.move) or 0
+        local dx = tonumber(resp.move_dx) or 0
+        local dz = tonumber(resp.move_dz) or 0
+        local verb = tonumber(resp.verb) or 0
+        rl_policy.last_verb = verb
+
+        if verb == 0 then
+            -- Do not let a pre-action pipelined DirectWalking cancel an in-flight craft/eat/refuel during 200ms RTT.
+            if rl_policy.action_hold_until and t < rl_policy.action_hold_until then return end
+            rl_apply_move(player, px, pz, move, dx, dz)
+            return
+        end
+
+        -- Instant equip / drop verbs execute alongside movement (matching sim lib.rs:660-780).
+        if verb == 4 or verb == 5 or verb == 6 or verb == 7 then
+            rl_apply_move(player, px, pz, move, dx, dz)
+            if active_item then return end
+            if verb == 4 and (not hands or hands.prefab ~= "hambat") and rl_verb_ready(4, 0.25) then
+                local it = rl_find_inv_item(player, "hambat", false, false)
+                if it and G.ACTIONS.EQUIP then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 5 and (not hands or hands.prefab ~= "lantern") and rl_verb_ready(5, 0.25) then
+                local it = rl_find_inv_item(player, "lantern", false, true)
+                if it and G.ACTIONS.EQUIP then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 6 and (not hands or hands.prefab ~= "torch") and rl_verb_ready(6, 0.25) then
+                local it = rl_find_inv_item(player, "torch", false, false)
+                if it and G.ACTIONS.EQUIP then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 7 and rl_verb_ready(7, 0.35) then
+                local it = rl_find_inv_item(player, "lantern", true, false)
+                if it then G.SendRPCToServer(G.RPC.DropItemFromInvTile, it, false) end
+            end
+            return
+        end
+
+        -- Attack verbs (1=AG, 2=BEAK/RUINS, 3=CRAWLER, 16=SPIDER).
+        if verb == 1 or verb == 2 or verb == 3 or verb == 16 then
+            local combat_rep = player.replica and player.replica.combat
+            local target = nil
+            if verb == 1 then
+                target = rl_find_nearest(px, pz, 48, function(e) return e.prefab == "minotaur" and not e:HasTag("isdead") end)
+            elseif verb == 2 then
+                target = rl_find_nearest(px, pz, 30, function(e)
+                    return (e.prefab == "terrorbeak" or e.prefab == "ruinsnightmare") and not e:HasTag("isdead")
+                        and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(e))
+                end)
+            elseif verb == 3 then
+                target = rl_find_nearest(px, pz, 30, function(e)
+                    return e.prefab == "crawlinghorror" and not e:HasTag("isdead")
+                        and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(e))
+                end)
+            else
+                target = rl_find_nearest(px, pz, 30, function(e)
+                    return e.prefab == "spider_dropper" and not e:HasTag("isdead")
+                        and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(e))
+                end)
+            end
+            if target then
+                if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
+                local tx, _, tz = target.Transform:GetWorldPosition()
+                local dist2 = (tx - px)^2 + (tz - pz)^2
+                local melee_r = (verb == 1) and 5.5 or 4.5
+                if player:HasTag("attack") and dist2 <= melee_r * melee_r then
+                    -- Mid-swing in melee range: arm server chainattack_cb with force_attack=false & isreleased=true
+                    -- so CONTROL_ATTACK never sticks and never auto-targets neutral thulecite walls!
+                    G.SendRPCToServer(G.RPC.AttackButton, target, false, nil, false, true)
+                elseif rl_policy.pursuing_id ~= target.GUID or not player:HasTag("moving") or t >= (rl_policy.atk_retry or 0) then
+                    -- Out of range or starting attack: explicit targeted LeftClick(ATTACK, noforce=true)
+                    -- walks Wilson straight into melee range from up to 48u without targeting nearby walls!
+                    G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.ATTACK.code, tx, tz, target, true, 0, true, nil, nil, false)
+                    rl_policy.atk_retry = t + 0.35
+                end
+                rl_policy.pursuing = true
+                rl_policy.pursuing_id = target.GUID
+                rl_policy.pursuing_verb = verb
+            else
+                rl_policy.pursuing_id = nil
+                rl_policy.pursuing_verb = nil
+                rl_apply_move(player, px, pz, move, dx, dz)
+            end
+            return
+        end
+
+        -- Repeating an in-flight ground pickup/rummage click while its cooldown is active must NOT
+        -- clear `pursuing`, otherwise manual takeover/watchdog loses track of the native walk!
+        if (verb == 8 or verb == 15 or verb == 17) and rl_policy.pursuing and rl_policy.pursuing_verb == verb
+            and t < (rl_policy.verb_cd[verb] or 0) then
+            return
+        end
+
+        -- Non-locomoting ground/item/craft/toss verbs: release attack & stop directional walking first.
+        rl_release_attack()
+        if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
+        rl_policy.pursuing = false
+        rl_policy.pursuing_id = nil
+        rl_policy.pursuing_verb = nil
+
+        if verb == 8 and rl_verb_ready(8, 0.35) then
+            local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" end)
+            if gl and G.ACTIONS.PICKUP then
+                local ex, _, ez = gl.Transform:GetWorldPosition()
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gl, true, 0, nil, nil, nil, false)
+                rl_policy.pursuing = true
+                rl_policy.pursuing_verb = 8
+            end
+        elseif verb == 15 and rl_verb_ready(15, 0.35) then
+            local gt = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "torch" and not e:HasTag("FX") end)
+            if gt and G.ACTIONS.PICKUP then
+                local ex, _, ez = gt.Transform:GetWorldPosition()
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gt, true, 0, nil, nil, nil, false)
+                rl_policy.pursuing = true
+                rl_policy.pursuing_verb = 15
+            end
+        elseif verb == 17 and rl_verb_ready(17, 0.45) then
+            local ch = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "minotaurchest" end)
+            if ch and G.ACTIONS.RUMMAGE then
+                local ex, _, ez = ch.Transform:GetWorldPosition()
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.RUMMAGE.code, ex, ez, ch, true, 0, nil, nil, nil, false)
+                rl_policy.pursuing = true
+                rl_policy.pursuing_verb = 17
+            end
+        elseif verb == 9 and not active_item and rl_verb_ready(9, 0.45) then
+            local it = rl_find_inv_item(player, "wormlight_lesser", false, false)
+            if it and G.ACTIONS.EAT then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it); rl_policy.action_hold_until = t + 0.30 end
+        elseif verb == 10 and not active_item and rl_verb_ready(10, 0.45) then
+            local it = rl_find_inv_item(player, "blue_cap", false, false)
+            if it and G.ACTIONS.EAT then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it); rl_policy.action_hold_until = t + 0.30 end
+        elseif verb == 11 and rl_verb_ready(11, 0.60) then
+            local builder = player.replica and player.replica.builder
+            if builder and not (builder.IsBusy and builder:IsBusy()) and G.AllRecipes then
+                local inv_ok, inv_data = pcall(inventory)
+                local counts = (inv_ok and inv_data and inv_data.counts) or {}
+                if (counts.rope or 0) >= 1 and (counts.pigskin or 0) >= 1 and G.AllRecipes.footballhat then
+                    G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, G.AllRecipes.footballhat.rpc_id)
+                    rl_policy.action_hold_until = t + 0.35
+                elseif (counts.cutgrass or 0) >= 3 and (counts.pigskin or 0) >= 1 and G.AllRecipes.rope then
+                    G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, G.AllRecipes.rope.rpc_id)
+                    rl_policy.action_hold_until = t + 0.35
+                end
+            end
+        elseif verb == 12 and rl_verb_ready(12, 0.60) then
+            local builder = player.replica and player.replica.builder
+            if builder and not (builder.IsBusy and builder:IsBusy()) and G.AllRecipes and G.AllRecipes.torch then
+                local inv_ok, inv_data = pcall(inventory)
+                local counts = (inv_ok and inv_data and inv_data.counts) or {}
+                if (counts.cutgrass or 0) >= 2 and (counts.twigs or 0) >= 2 then
+                    G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, G.AllRecipes.torch.rpc_id)
+                    rl_policy.action_hold_until = t + 0.35
+                end
+            end
+        elseif verb == 13 and not active_item and rl_verb_ready(13, 0.45) then
+            local bulb = rl_find_inv_item(player, "lightbulb", false, false)
+            if bulb and G.ACTIONS.ADDFUEL then
+                local lamp = rl_find_inv_item(player, "lantern", true, false)
+                if lamp and G.RPC.ControllerUseItemOnItemFromInvTile then
+                    G.SendRPCToServer(G.RPC.ControllerUseItemOnItemFromInvTile, G.ACTIONS.ADDFUEL.code, lamp, bulb)
+                    rl_policy.action_hold_until = t + 0.30
+                else
+                    local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" end)
+                    if gl and G.RPC.ControllerUseItemOnSceneFromInvTile then
+                        G.SendRPCToServer(G.RPC.ControllerUseItemOnSceneFromInvTile, G.ACTIONS.ADDFUEL.code, bulb, gl)
+                        rl_policy.action_hold_until = t + 0.30
+                    end
+                end
+            end
+        elseif verb == 14 and not active_item and rl_verb_ready(14, 0.50) then
+            local ux, uz, dist = dx, dz, 4.0
+            if move <= 0 or (ux * ux + uz * uz) < 0.01 then
+                local rot_rad = -math.rad(player.Transform:GetRotation() or 0)
+                ux, uz, dist = math.cos(rot_rad), math.sin(rot_rad), 1.5
+            end
+            local map = G.TheWorld and G.TheWorld.Map
+            local tx, tz = px + ux * dist, pz + uz * dist
+            if map and map.IsPassableAtPoint then
+                for _, scale in ipairs({1.0, 0.75, 0.5, 0.25, 0.0}) do
+                    local cx, cz = px + ux * dist * scale, pz + uz * dist * scale
+                    if map:IsPassableAtPoint(cx, 0, cz) then tx, tz = cx, cz; break end
+                end
+            end
+            if hands and hands.prefab == "torch" and G.ACTIONS.TOSS then
+                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, tx, tz, nil, nil, true, 0, nil, nil, nil, false)
+            else
+                local torch_item = rl_find_inv_item(player, "torch", false, false)
+                if torch_item and G.ACTIONS.EQUIP then
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, torch_item)
+                    rl_policy.pending_toss = {x = tx, z = tz, expire = t + 0.9}
+                end
+            end
+        end
+    end
+    local function rl_tick()
+        if not rl_policy.active then return end
+        local lc = lifecycle()
+        if lc ~= "in_game" then
+            if rl_policy.last_move ~= 0 or rl_policy.pursuing then
+                rl_policy.last_move, rl_policy.pursuing, rl_policy.pending_toss = 0, false, nil
+            end
+            return
+        end
+        if active or (combat and combat.encounter) then return end
+        if G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
+        local t = now()
+        -- Release RL-owned movement/pursuit if inference stops responding beyond a bounded deadline.
+        if (rl_policy.last_move ~= 0 or rl_policy.pursuing or rl_policy.pending_toss ~= nil)
+            and rl_policy.last_ok_at and (t - rl_policy.last_ok_at) >= 1.0 then
+            rl_release_movement()
+        end
+        if rl_policy.inflight_count >= 2 and rl_policy.inflight_at and (t - rl_policy.inflight_at) < 1.5 then return end
+        if rl_policy.inflight_at and (t - rl_policy.inflight_at) >= 1.5 then rl_policy.inflight_count = 0 end
+        local rpcs = rl_policy.rpcs
+        rl_policy.rpcs = {}
+        rl_policy.step = rl_policy.step + 1
+        local frame = build_arena_frame(lc, rpcs, rl_policy.step)
+        if not frame then return end
+        local ok, payload = pcall(json.encode_compliant, frame)
+        if not ok or not payload then return end
+        rl_policy.req_id = rl_policy.req_id + 1
+        local my_id = rl_policy.req_id
+        local my_gen = rl_policy.gen
+        local sent_at = t
+        rl_policy.inflight_count = rl_policy.inflight_count + 1
+        rl_policy.inflight_at = t
+        G.TheSim:QueryServer(rl_policy.url, function(body, success, status)
+            if my_gen ~= rl_policy.gen then return end
+            rl_policy.inflight_count = math.max(0, rl_policy.inflight_count - 1)
+            if not rl_policy.active or my_id <= rl_policy.last_applied then return end
+            local reply_t = now()
+            if (reply_t - sent_at) >= 1.0 then
+                rl_policy.fail_streak = (rl_policy.fail_streak or 0) + 1
+                rl_release_movement()
+                return
+            end
+            if not success or status ~= 200 then
+                rl_policy.fail_streak = (rl_policy.fail_streak or 0) + 1
+                if rl_policy.fail_streak >= 2 or (rl_policy.last_ok_at and (reply_t - rl_policy.last_ok_at) >= 0.75) then
+                    rl_release_movement()
+                end
+                return
+            end
+            local dok, resp = pcall(json.decode, body)
+            if not dok or type(resp) ~= "table" then
+                rl_policy.fail_streak = (rl_policy.fail_streak or 0) + 1
+                if rl_policy.fail_streak >= 2 or (rl_policy.last_ok_at and (reply_t - rl_policy.last_ok_at) >= 0.75) then
+                    rl_release_movement()
+                end
+                return
+            end
+            if resp.ok == true and resp.active == true then
+                rl_policy.fail_streak = 0
+                rl_policy.last_ok_at = reply_t
+            end
+            rl_policy.last_applied = my_id
+            pcall(rl_execute, resp)
+        end, "POST", payload)
+    end
+    function rl_policy.stop(reason)
+        if rl_policy.task then rl_policy.task:Cancel(); rl_policy.task = nil end
+        local was_active = rl_policy.active
+        rl_policy.gen = (rl_policy.gen or 0) + 1
+        rl_policy.active = false
+        rl_policy.activation_id = nil
+        rl_policy.inflight_count = 0
+        rl_policy.fail_streak = 0
+        rl_policy.rpcs = {}
+        if was_active and reason ~= "disconnected" then
+            rl_release_movement()
+        else
+            rl_policy.last_move, rl_policy.pursuing, rl_policy.pursuing_id, rl_policy.pending_toss = 0, false, nil, nil
+        end
+    end
+    function rl_policy.revoke(reason)
+        if not rl_policy.active then return end
+        rl_policy.revoked_activation_id = rl_policy.activation_id or ("local:" .. tostring(rl_policy.gen))
+        rl_policy.revoked_reason = reason or "Manual gameplay input took control"
+        rl_policy.stop("manual_takeover")
+    end
+    function rl_policy.sync(cfg)
+        if type(cfg) ~= "table" then return end
+        local want_active = cfg.active == true and type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
+        local want_hz = math.min(20, math.max(5, tonumber(cfg.hz) or 10))
+        local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
+        if not want_active then
+            if rl_policy.active or rl_policy.task then rl_policy.stop("disabled") end
+            rl_policy.revoked_activation_id = nil
+            rl_policy.revoked_reason = nil
+            return
+        end
+        -- Do not re-arm an activation already revoked locally by manual operator input.
+        if rl_policy.revoked_activation_id ~= nil then
+            if want_act_id == nil or want_act_id == rl_policy.revoked_activation_id then return end
+        end
+        local changed = (not rl_policy.active) or (rl_policy.url ~= cfg.url) or (rl_policy.hz ~= want_hz) or (rl_policy.activation_id ~= want_act_id)
+        if changed then
+            rl_policy.gen = (rl_policy.gen or 0) + 1
+            rl_policy.active = true
+            rl_policy.url = cfg.url
+            rl_policy.hz = want_hz
+            rl_policy.activation_id = want_act_id
+            rl_policy.revoked_activation_id = nil
+            rl_policy.revoked_reason = nil
+            rl_policy.inflight_count = 0
+            rl_policy.req_id = 0
+            rl_policy.last_applied = 0
+            rl_policy.last_ok_at = now()
+            rl_policy.fail_streak = 0
+            rl_policy.step = 0
+            rl_policy.last_move = 0
+            rl_policy.last_verb = 0
+            rl_policy.pursuing = false
+            rl_policy.pursuing_id = nil
+            rl_policy.pending_toss = nil
+            rl_policy.action_hold_until = 0
+            rl_policy.active_clear_cd = 0
+            rl_policy.verb_cd = {}
+            rl_policy.rpcs = {}
+            install_rpc_hook()
+            if rl_policy.task then rl_policy.task:Cancel(); rl_policy.task = nil end
+            if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
+                rl_policy.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / want_hz, function()
+                    pcall(rl_tick)
                 end)
             end
         end
@@ -4690,6 +5216,7 @@ local function exchange()
         travel_camera.permitted = response.viewer_camera_enabled == true
         if not travel_camera.permitted then travel_camera.run = nil end
         if response.demo_record ~= nil then pcall(demo_rec.sync, response.demo_record) end
+        if response.rl_policy ~= nil then pcall(rl_policy.sync, response.rl_policy) end
         combat:control(response.control)
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then

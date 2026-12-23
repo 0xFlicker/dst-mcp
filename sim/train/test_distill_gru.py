@@ -1,0 +1,236 @@
+"""Unit tests for `sim.train.distill_gru` chunking and GRU distillation loop."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from sim.train import (
+    EXPECTED_ENGINE_FINGERPRINT,
+    EXPECTED_OBS_SCHEMA_HASH,
+    MOVE_ACTIONS,
+    OBS_DIM,
+    VERB_ACTIONS,
+)
+from sim.train.distill_gru import (
+    HarvestedDataset,
+    _slice_episode_chunks,
+    dagger_distill_to_gru,
+    distill_to_gru,
+    load_harvested_cache,
+)
+from sim.train.model import ActorCritic, load_checkpoint, save_checkpoint
+
+
+class DistillGruTests(unittest.TestCase):
+    def test_slice_episode_chunks_respects_episode_boundaries(self) -> None:
+        ep_ids = np.array([0] * 10 + [1] * 5, dtype=np.int32)
+        chunks = _slice_episode_chunks(ep_ids, seq_len=6)
+        self.assertEqual(chunks, [(0, 6), (6, 10), (10, 15)])
+        with self.assertRaises(ValueError):
+            _slice_episode_chunks(ep_ids, seq_len=0)
+        with self.assertRaises(ValueError):
+            _slice_episode_chunks(ep_ids, seq_len=-4)
+
+    def test_distill_to_gru_trains_and_saves_schema_locked_checkpoint(self) -> None:
+        rng = np.random.default_rng(7)
+        n = 48
+        obs = rng.normal(0.0, 0.2, size=(n, OBS_DIM)).astype(np.float32)
+        mp = np.full((n, MOVE_ACTIONS), 1.0 / MOVE_ACTIONS, dtype=np.float32)
+        vp = np.zeros((n, VERB_ACTIONS), dtype=np.float32)
+        vp[:, 0] = 0.8
+        vp[:, 1] = 0.2
+        ma = rng.integers(0, MOVE_ACTIONS, size=(n,), dtype=np.int64)
+        va = np.zeros((n,), dtype=np.int64)
+        vm = np.ones((n, VERB_ACTIONS), dtype=np.uint8)
+        ep = np.array([0] * 24 + [1] * 24, dtype=np.int32)
+        ds = HarvestedDataset(obs=obs, move_probs=mp, verb_probs=vp, move_acts=ma, verb_acts=va, verb_masks=vm, ep_ids=ep, meta={"unit": True})
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = distill_to_gru(
+                ds,
+                hidden_dim=32,
+                arch="gru",
+                epochs=2,
+                batch_size=4,
+                seq_len=16,
+                human_mix_weight=0.0,
+                device_str="cpu",
+                out_dir=Path(tmp),
+                eval_seeds=1,
+                demos_dir=None,
+            )
+            self.assertTrue(ckpt.is_file())
+            model, meta = load_checkpoint(ckpt, device="cpu", load_critic=False)
+            self.assertEqual(model.arch, "gru")
+            self.assertEqual(model.hidden_dim, 32)
+            self.assertEqual(meta["stage"], "distill")
+
+    def test_unbury_verb_logit_gaps_raises_buried_verbs_without_flipping_argmax(self) -> None:
+        import torch
+        from sim.train.model import ActorCritic
+
+        model = ActorCritic(hidden_dim=32, arch="gru")
+        vl = torch.zeros((64, VERB_ACTIONS), dtype=torch.float32)
+        vl[:, 0] = 2.0
+        vl[:, 10] = -6.0  # gap = -8.0 (buried!)
+        vm = torch.ones((64, VERB_ACTIONS), dtype=torch.uint8)
+        before_b = float(model.actor.verb_head.bias[10].item())
+        boosts = model.actor.unbury_verb_logit_gaps(
+            vl, vm, target_p90_gap=-2.2, trigger_p90_gap=-4.0, cap_max_gap=-1.5, max_boost=6.0
+        )
+        self.assertIn(10, boosts)
+        self.assertAlmostEqual(boosts[10], 5.8, places=2)
+        self.assertAlmostEqual(float(model.actor.verb_head.bias[10].item()) - before_b, 5.8, places=2)
+        self.assertNotIn(0, boosts)
+        # Verify cap_max_gap (p99) prevents flipping argmax when top tail is already close
+        vl2 = vl.clone()
+        vl2[:2, 10] = 0.0  # top 2/64 (>1%) at gap=-2.0 -> p99=-2.0 -> safe_delta <= -1.5 - (-2.0) = 0.5
+        b2_before = float(model.actor.verb_head.bias[10].item())
+        boosts2 = model.actor.unbury_verb_logit_gaps(
+            vl2, vm, target_p90_gap=-2.2, trigger_p90_gap=-4.0, cap_max_gap=-1.5, max_boost=6.0
+        )
+        self.assertAlmostEqual(boosts2[10], 0.5, places=2)
+        self.assertAlmostEqual(float(model.actor.verb_head.bias[10].item()) - b2_before, 0.5, places=2)
+
+    def test_dagger_distill_to_gru_runs_and_saves_schema_locked_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t_ckpt = Path(tmp) / "teacher_mlp.pt"
+            save_checkpoint(t_ckpt, ActorCritic(hidden_dim=32, arch="mlp"), metadata={"stage": "unit"})
+            s_ckpt = dagger_distill_to_gru(
+                t_ckpt,
+                hidden_dim=32,
+                arch="gru",
+                rounds=2,
+                num_envs=4,
+                num_threads=2,
+                rollout_len=8,
+                train_epochs=1,
+                num_minibatches=2,
+                device_str="cpu",
+                out_dir=Path(tmp) / "out",
+                eval_seeds=1,
+            )
+            self.assertTrue(s_ckpt.is_file())
+            stu, meta = load_checkpoint(s_ckpt, device="cpu", load_critic=False)
+            self.assertEqual(stu.arch, "gru")
+            self.assertEqual(meta["stage"], "dagger_distill")
+
+    def test_dagger_handles_non_divisible_and_small_num_envs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t_ckpt = Path(tmp) / "teacher_mlp.pt"
+            save_checkpoint(t_ckpt, ActorCritic(hidden_dim=32, arch="mlp"), metadata={"stage": "unit"})
+            # num_envs=5 < num_minibatches=8 (and non-divisible) must not drop envs or produce empty slices/NaNs
+            s_ckpt = dagger_distill_to_gru(
+                t_ckpt,
+                hidden_dim=32,
+                arch="gru",
+                rounds=1,
+                num_envs=5,
+                num_threads=2,
+                rollout_len=6,
+                train_epochs=1,
+                num_minibatches=8,
+                device_str="cpu",
+                out_dir=Path(tmp) / "out_small",
+                eval_seeds=1,
+            )
+            stu, _ = load_checkpoint(s_ckpt, device="cpu", load_critic=False)
+            for p in stu.actor.parameters():
+                self.assertTrue(bool(np.all(np.isfinite(p.detach().numpy()))))
+
+    def test_load_harvested_cache_validates_schema_and_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def _write_cache(name: str, meta: dict) -> Path:
+                p = Path(tmp) / name
+                np.savez_compressed(
+                    p,
+                    obs=np.zeros((4, OBS_DIM), dtype=np.float32),
+                    move_probs=np.full((4, MOVE_ACTIONS), 1.0 / MOVE_ACTIONS, dtype=np.float32),
+                    verb_probs=np.full((4, VERB_ACTIONS), 1.0 / VERB_ACTIONS, dtype=np.float32),
+                    move_acts=np.zeros((4,), dtype=np.int64),
+                    verb_acts=np.zeros((4,), dtype=np.int64),
+                    verb_masks=np.ones((4, VERB_ACTIONS), dtype=np.uint8),
+                    ep_ids=np.zeros((4,), dtype=np.int32),
+                    meta_json=json.dumps(meta),
+                )
+                return p
+
+            good = _write_cache(
+                "good.npz",
+                {
+                    "obs_schema_hash": EXPECTED_OBS_SCHEMA_HASH,
+                    "engine_fingerprint": EXPECTED_ENGINE_FINGERPRINT,
+                    "clean_wins": 1,
+                },
+            )
+            ds = load_harvested_cache(good)
+            self.assertEqual(len(ds.obs), 4)
+
+            bad_fp = _write_cache(
+                "bad_fp.npz",
+                {
+                    "obs_schema_hash": EXPECTED_OBS_SCHEMA_HASH,
+                    "engine_fingerprint": EXPECTED_ENGINE_FINGERPRINT ^ 1,
+                },
+            )
+            with self.assertRaises(ValueError):
+                load_harvested_cache(bad_fp)
+
+            bad_schema = _write_cache(
+                "bad_schema.npz",
+                {
+                    "obs_schema_hash": EXPECTED_OBS_SCHEMA_HASH ^ 1,
+                    "engine_fingerprint": EXPECTED_ENGINE_FINGERPRINT,
+                },
+            )
+            with self.assertRaises(ValueError):
+                load_harvested_cache(bad_schema)
+
+    def test_load_distill_teacher_prior_rev_uses_weights_only_and_checks_schema(self) -> None:
+        import torch
+        from sim.train.distill_gru import _load_distill_teacher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "prior_rev.pt"
+            save_checkpoint(p, ActorCritic(hidden_dim=32, arch="mlp"), metadata={"stage": "unit"})
+            ck = torch.load(p, map_location="cpu", weights_only=True)
+            ck["engine_fingerprint"] = EXPECTED_ENGINE_FINGERPRINT ^ 0xFF
+            torch.save(ck, p)
+            # Strict mode rejects prior rev; allow_prior_rev_teacher accepts with weights_only=True
+            with self.assertRaises(RuntimeError):
+                _load_distill_teacher(p, torch.device("cpu"), allow_prior_rev_teacher=False)
+            teacher = _load_distill_teacher(p, torch.device("cpu"), allow_prior_rev_teacher=True)
+            self.assertEqual(teacher.arch, "mlp")
+            # Mismatched obs_schema_hash is STILL rejected even with allow_prior_rev_teacher=True!
+            ck["obs_schema_hash"] = EXPECTED_OBS_SCHEMA_HASH ^ 1
+            torch.save(ck, p)
+            with self.assertRaises(ValueError):
+                _load_distill_teacher(p, torch.device("cpu"), allow_prior_rev_teacher=True)
+
+    def test_compute_hat_craft_bonus_is_non_farmable_and_capped(self) -> None:
+        from sim.train.ppo import _compute_hat_craft_bonus
+
+        # Env 0: low hats (1 -> 2) & skin consumed (7 -> 6) -> pays bonus!
+        # Env 1: already has 2 hats (2 -> 3) & skin consumed -> pays 0 (no hoarding!)
+        # Env 2: low hats (1 -> 2) on auto-reset terminal step -> pays 0 & resets count!
+        # Env 3: low hats (1 -> 2) at cap (3/3) -> pays 0!
+        rew, cnt = _compute_hat_craft_bonus(
+            prev_hats=np.array([1.0, 2.0, 1.0, 1.0], dtype=np.float32),
+            cur_hats=np.array([2.0, 3.0, 2.0, 2.0], dtype=np.float32),
+            prev_skins=np.array([7.0, 7.0, 7.0, 4.0], dtype=np.float32),
+            cur_skins=np.array([6.0, 6.0, 6.0, 3.0], dtype=np.float32),
+            is_done=np.array([False, False, True, False], dtype=bool),
+            ep_hat_crafts=np.array([0, 0, 2, 3], dtype=np.int32),
+            hat_craft_bonus=0.80,
+            hat_craft_cap=3,
+        )
+        np.testing.assert_allclose(rew, [0.80, 0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_array_equal(cnt, [1, 0, 0, 3])
+
+
+if __name__ == "__main__":
+    unittest.main()

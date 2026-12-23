@@ -57,6 +57,7 @@ export class SurvivalTasks {
     const state = this.bridge.snapshot();
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('A survival task requires a connected, living player.');
     if (this.bridge.foreignOwner() || this.bridge.localSuspended()) throw new Error('The client owns an encounter or paused action; wait for clearance or use dst_stop.');
+    if (this.bridge.rlPolicy?.active) throw new Error('RL policy is active. Disarm it or use dst_stop before starting a survival task.');
     if (this.active || this.bridge.active || this.bridge.pendingStop) throw new Error('Another action or task is active. Wait or use dst_stop first.');
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
     if (!playId) this.bridge.validateMobTargets(orders.mob_policy);

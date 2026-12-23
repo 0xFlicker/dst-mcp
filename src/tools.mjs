@@ -134,6 +134,12 @@ export function createMcp(bridge) {
     source: z.enum(['human', 'bot']).default('human'),
     hz: z.number().int().min(5).max(30).default(20),
   }, args => bridge.setDemoRecord(args));
+  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (separate from combat.lua). Posts client-visible arena frames to the loopback Python policy server (127.0.0.1:<port>/act) at hz (default 10 Hz) and executes returned (move_17, verb_18) purely through native SendRPCToServer calls.', {
+    active: z.boolean(),
+    port: z.number().int().min(1024).max(65535).default(8767),
+    hz: z.number().int().min(5).max(20).default(10),
+    expected_session: z.string().min(1).max(128).optional(),
+  }, args => bridge.setRlPolicy(args));
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),

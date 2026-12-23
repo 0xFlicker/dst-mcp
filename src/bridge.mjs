@@ -35,6 +35,7 @@ export class GameBridge {
     this.viewerMapEnabled = true;
     this.viewerCameraEnabled = true;
     this.demoRecord = { active: false, run_id: null, source: 'human', hz: 20 };
+    this.rlPolicy = { active: false, url: 'http://127.0.0.1:8767/act', hz: 10, session: null, activation_id: null };
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
   }
@@ -130,6 +131,55 @@ export class GameBridge {
     return { ...this.demoRecord };
   }
 
+  disarmRlPolicy(reason = null) {
+    if (!this.rlPolicy.active && this.rlPolicy.session === null && this.rlPolicy.activation_id === null) return;
+    this.rlPolicy = { ...this.rlPolicy, active: false, session: null, activation_id: null };
+    this.trace({ event: 'rl_policy', rl_policy: this.rlPolicy, ...(reason ? { reason } : {}) });
+  }
+
+  setRlPolicy({ active, port = 8767, hz = 10, expected_session } = {}) {
+    const cleanPort = Math.round(port);
+    if (!Number.isInteger(cleanPort) || cleanPort < 1024 || cleanPort > 65535) {
+      throw new Error('RL policy port must be an integer between 1024 and 65535.');
+    }
+    const cleanHz = Math.min(20, Math.max(5, Math.round(hz)));
+    const url = `http://127.0.0.1:${cleanPort}/act`;
+    if (active) {
+      const state = this.snapshot();
+      if (expected_session && expected_session !== this.session) {
+        throw new Error('The client session changed before arming RL policy.');
+      }
+      if (!state.connected || !this.session || state.lifecycle !== 'in_game'
+        || this.observation.observation_failed || this.observation.player?.health?.current === 0) {
+        throw new Error('Arming RL policy requires a connected, living in-game session.');
+      }
+      if (this.observation.player?.movement_prediction === true) {
+        throw new Error('Arming RL policy requires Lag Compensation (movement_prediction) OFF.');
+      }
+      if (this.active || this.tasks.active || this.play.active || this.pendingStop
+        || this.guardOwner || this.foreignOwner() || this.localSuspended()) {
+        throw new Error('Another action, task, play session, or local defense owns the client; stop or wait for clearance before arming RL policy.');
+      }
+      this.rlPolicy = {
+        active: true,
+        url,
+        hz: cleanHz,
+        session: this.session,
+        activation_id: randomUUID(),
+      };
+    } else {
+      this.rlPolicy = {
+        active: false,
+        url,
+        hz: cleanHz,
+        session: null,
+        activation_id: null,
+      };
+    }
+    this.trace({ event: 'rl_policy', rl_policy: this.rlPolicy });
+    return { ...this.rlPolicy };
+  }
+
   viewerTravelAllowed() {
     const task = this.tasks.active;
     const plan = task?.plan;
@@ -183,6 +233,9 @@ export class GameBridge {
       viewer_map_enabled: this.viewerMapEnabled,
       viewer_camera_enabled: this.viewerCameraEnabled,
       demo_record: this.demoRecord,
+      rl_policy: this.rlPolicy.active && this.rlPolicy.session === this.session
+        ? this.rlPolicy
+        : { active: false, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
         : this.observation.local_control?.paused ? 'paused' : this.localEncounter() ? 'defending' : this.ownerId() ? 'active' : 'idle' },
@@ -288,6 +341,7 @@ export class GameBridge {
       throw new Error('Automatic play is active. Use dst_stop before taking manual control.');
     }
     if (this.tasks.active && verb !== 'stop' && this.tasks.active.id !== taskId) throw new Error('A survival task is active. Use dst_stop before taking manual control.');
+    if (this.rlPolicy.active && verb !== 'stop') throw new Error('RL policy is active. Disarm it or use dst_stop before issuing another command.');
     if (this.pendingStop && verb !== 'stop') throw new Error('Waiting for the game to acknowledge a stop.');
     if (this.active && verb !== 'stop') throw new Error(`Action ${this.active.id} is still ${this.active.status}. Wait or stop it first.`);
     let departure, expectedArrival;
@@ -314,6 +368,7 @@ export class GameBridge {
       this.guardOwner = null;
       this.play.cancel();
       this.tasks.cancel();
+      this.disarmRlPolicy('stop_requested');
       this.pendingStop = null;
       this.disengage = null;
       if (this.active) this.finish(this.active, 'cancelled', undefined, 'Cancelled by stop request.');
@@ -474,6 +529,7 @@ export class GameBridge {
     let previousSeen = this.lastSeen, previousControl = this.observation.local_control;
     if (this.session !== data.session) {
       this.guardOwner = null;
+      this.disarmRlPolicy('session_changed');
       for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
       this.recipeQueries.clear();
       this.play.sessionChanged(data.session, data.lifecycle);
@@ -505,6 +561,11 @@ export class GameBridge {
     this.observation = observation;
     if (this.lifecycle !== 'in_game' || observation.observation_failed || observation.player?.health?.current === 0) {
       this.guardOwner = null;
+      this.disarmRlPolicy('lifecycle_or_observation_changed');
+    }
+    if (this.rlPolicy.active && (this.rlPolicy.session !== this.session
+      || (this.rlPolicy.activation_id && observation.rl_policy?.revoked_activation_id === this.rlPolicy.activation_id))) {
+      this.disarmRlPolicy(observation.rl_policy?.revoked_reason ?? 'manual_takeover_or_session_mismatch');
     }
     if (page && this.recipeQueries.has(page.id)) {
       const query = this.recipeQueries.get(page.id);
@@ -604,6 +665,9 @@ export class GameBridge {
       viewer_map_enabled: this.viewerMapEnabled && viewerTravel && job.verb === 'move_to',
       viewer_camera_enabled: this.viewerCameraEnabled && viewerTravel,
       demo_record: this.demoRecord,
+      rl_policy: this.rlPolicy.active && this.rlPolicy.session === this.session
+        ? this.rlPolicy
+        : { active: false, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
       ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
         ? { map_capture_id: mapCapture.id } : {}),
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request };

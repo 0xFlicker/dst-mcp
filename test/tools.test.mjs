@@ -98,8 +98,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 48);
-    for (const name of ['dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat', 'dst_loot_container', 'dst_demo_record']) assert.ok(tools.some(t => t.name === name));
+    assert.equal(tools.length, 49);
+    for (const name of ['dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat', 'dst_loot_container', 'dst_demo_record', 'dst_rl_policy']) assert.ok(tools.some(t => t.name === name));
     const edgeWalk = tools.find(tool => tool.name === 'dst_follow_cave_edge');
     assert.deepEqual(edgeWalk.inputSchema.required.sort(), ['void_x', 'void_z', 'x', 'z']);
     for (const name of ['dst_cook_green_cap', 'dst_cook_blue_cap']) {
@@ -136,6 +136,10 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
     assert.deepEqual((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.demo_record, demoOn.structuredContent);
     const demoOff = await client.callTool({ name: 'dst_demo_record', arguments: { active: false } });
     assert.equal(demoOff.structuredContent.active, false);
+    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 80 } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10 } })).isError, true);
+    const rlOff = await client.callTool({ name: 'dst_rl_policy', arguments: { active: false } });
+    assert.equal(rlOff.structuredContent.active, false);
     for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_feed_beefalo', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
@@ -501,5 +505,73 @@ test('MCP discovers typed stock and source orders, applies custom shopping miles
     assert.ok(defaults.milestones.some(m => m.goal.product === 'livinglog' && m.goal.count === 3));
   } finally {
     await client.close(); await server.close();
+  }
+});
+
+test('RL policy activation is session-bound and disarms on session change, death, stop, and manual takeover', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'rl-policy-session-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    // Disconnected / frontend cannot arm RL
+    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true } })).isError, true);
+    bridge.exchange({ session: 'fe', seq: 1, lifecycle: 'frontend', observation: {}, results: [] });
+    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true } })).isError, true);
+
+    // Living in-game session can arm RL, rejects expected_session mismatches, and requires Lag Compensation OFF
+    const predObs = { player: { prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: true } };
+    bridge.exchange({ session: 's1', seq: 1, lifecycle: 'in_game', observation: predObs, results: [] });
+    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, expected_session: 's1' } })).isError, true);
+    const livingObs = { player: { prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false } };
+    bridge.exchange({ session: 's1', seq: 2, lifecycle: 'in_game', observation: livingObs, results: [] });
+    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, expected_session: 'other-session' } })).isError, true);
+    const armed1 = await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10, expected_session: 's1' } });
+    assert.equal(armed1.isError, undefined);
+    assert.equal(armed1.structuredContent.active, true);
+    assert.equal(armed1.structuredContent.session, 's1');
+    const act1 = armed1.structuredContent.activation_id;
+    assert.ok(typeof act1 === 'string' && act1.length > 0);
+    const ex1 = bridge.exchange({ session: 's1', seq: 3, lifecycle: 'in_game', observation: livingObs, results: [] });
+    assert.equal(ex1.rl_policy.active, true);
+    assert.equal(ex1.rl_policy.activation_id, act1);
+
+    // Manual takeover reported by mod immediately disarms bridge-side RL so next heartbeat never rearms
+    const exRevoked = bridge.exchange({
+      session: 's1', seq: 4, lifecycle: 'in_game',
+      observation: { ...livingObs, rl_policy: { active: false, revoked_activation_id: act1, revoked_reason: 'Manual gameplay input took control' } },
+      results: [],
+    });
+    assert.equal(exRevoked.rl_policy.active, false);
+    assert.equal(bridge.rlPolicy.active, false);
+
+    // Re-arm in s1, then switch to a new session s2 -> very first tick of s2 gets active=false
+    const armed2 = await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10 } });
+    assert.equal(armed2.structuredContent.active, true);
+    const exNewSess = bridge.exchange({ session: 's2', seq: 1, lifecycle: 'in_game', observation: livingObs, results: [] });
+    assert.equal(exNewSess.rl_policy.active, false);
+    assert.equal(bridge.rlPolicy.active, false);
+
+    // Re-arm in s2, verify mutual exclusion with gameplay commands/tasks/play, then disarm via ghost
+    const armed3 = await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10 } });
+    assert.equal(armed3.structuredContent.active, true);
+    assert.equal((await client.callTool({ name: 'dst_craft', arguments: { recipe: 'torch' } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'survive' } } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_play_start', arguments: {} })).isError, true);
+    const exGhost = bridge.exchange({ session: 's2', seq: 2, lifecycle: 'ghost', observation: { player: { health: { current: 0 } } }, results: [] });
+    assert.equal(exGhost.rl_policy.active, false);
+    assert.equal(bridge.rlPolicy.active, false);
+
+    // Conversely, an active gameplay command blocks arming RL until completed or stopped
+    bridge.exchange({ session: 's3', seq: 1, lifecycle: 'in_game', observation: livingObs, results: [] });
+    const craftCmd = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'torch' } });
+    assert.equal(craftCmd.isError, undefined);
+    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true } })).isError, true);
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+  } finally {
+    await client.close();
+    await server.close();
   }
 });

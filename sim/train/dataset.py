@@ -317,209 +317,121 @@ def _split_monotonic_segments(frames: list[dict]) -> list[list[dict]]:
 
 
 @dataclass
-class HumanBCDataset:
-    obs: np.ndarray          # float32 [N, 196]
-    move_targets: np.ndarray # int64   [N]
-    verb_targets: np.ndarray # int64   [N]  (-100 when target violates legal mask)
-    verb_masks: np.ndarray   # uint8   [N, 18]
-    weights: np.ndarray      # float32 [N]
-    seg_ids: np.ndarray      # int32   [N]
-    seg_is_win: np.ndarray   # uint8   [N]
-    meta: dict
+class FrameObsResult:
+    """Single-frame 196-float observation and legality mask emitted by `FrameObsTracker`."""
+
+    obs: np.ndarray                 # float32 [OBS_DIM]
+    move_mask: np.ndarray           # uint8   [MOVE_ACTIONS]
+    verb_mask: np.ndarray           # uint8   [VERB_ACTIONS]
+    px: float
+    pz: float
+    ag_p2: bool
+    unrecorded_light_present: bool
+    recorded_torches: list[dict]
 
 
-def _build_segment_transitions(
-    seg: list[dict],
-    seg_id: int,
-    file_name: str,
-    death_trim_secs: float = 8.0,
-) -> tuple[list[np.ndarray], list[int], list[int], list[np.ndarray], list[float], bool, int]:
-    # Detect win (AG dead + chest opened or AG dead) and end cutoff
-    win_cutoff_idx = None
-    death_idx = None
-    ag_died = False
-    for idx, fr in enumerate(seg):
-        ag = fr.get("ag") or {}
-        if ag.get("dead"):
-            ag_died = True
-        p = fr.get("p") or {}
-        if p.get("hp", 1.0) <= 0.0 or fr.get("lc") == "ghost":
-            if death_idx is None:
-                death_idx = idx
-        for r in fr.get("rpcs") or []:
-            tgt = r.get("target") or {}
-            if r.get("rpc") == "LeftClick" and r.get("action") == "RUMMAGE" and tgt.get("prefab") == "minotaurchest":
-                win_cutoff_idx = min(len(seg) - 1, idx + 4)
-                break
-        if win_cutoff_idx is not None:
-            break
+class FrameObsTracker:
+    """Stateful single-source-of-truth 20 Hz / 10 Hz frame -> `(obs_196, move_mask_17, verb_mask_18)` converter.
 
-    is_win = ag_died and (death_idx is None or (win_cutoff_idx is not None and win_cutoff_idx < death_idx))
-    if is_win and win_cutoff_idx is not None:
-        end_idx = win_cutoff_idx + 1
-    elif death_idx is not None:
-        death_t = float(seg[death_idx]["sim_t"])
-        end_idx = death_idx
-        while end_idx > 0 and (death_t - float(seg[end_idx - 1]["sim_t"])) < death_trim_secs:
-            end_idx -= 1
-    else:
-        # Also trim trailing idle give-up (e.g., standing still > 4s with no movement/attack before segment end)
-        end_idx = len(seg)
-        last_active = end_idx - 1
-        while last_active > 0:
-            p = seg[last_active].get("p") or {}
-            if p.get("mv") or p.get("atk") or (seg[last_active].get("rpcs") or []):
-                break
-            last_active -= 1
-        if (float(seg[-1]["sim_t"]) - float(seg[last_active]["sim_t"])) > 4.0:
-            end_idx = last_active + 1
+    Shared by BOTH offline Behavior Cloning (`dataset.py`) and live DST RL inference
+    (`live_policy.py`) so train, eval, and live deployment obey the exact same `obs.rs` schema.
+    """
 
-    if end_idx < 10:
-        return [], [], [], [], [], is_win, 0
+    def __init__(self) -> None:
+        self.reset()
 
-    # Trim leading AFK startup frames before the human's first movement or RPC
-    start_idx = 0
-    while start_idx + 10 < end_idx:
-        p0 = seg[start_idx].get("p") or {}
-        if p0.get("mv") or p0.get("atk") or (seg[start_idx].get("rpcs") or []):
-            break
-        start_idx += 1
-    seg = seg[start_idx:end_idx]
-    end_idx = len(seg)
-    if end_idx < 10:
-        return [], [], [], [], [], is_win, 0
+    def reset(self) -> None:
+        self.glow_rem: float = 0.0
+        self.pending_glow_eat_until_t: float = -99.0
+        self.pending_toss: Optional[tuple[float, float, float, frozenset[str]]] = None
+        self.pending_pickup_torch: Optional[tuple[Optional[float], Optional[float], Optional[str], float]] = None
+        self.pending_craft_torch_until_t: float = -99.0
+        self.prev_glow_cnt: Optional[int] = None
+        self.prev_torch_cnt: Optional[int] = None
+        self.ground_torches: list[dict] = []
+        self.prev_px: Optional[float] = None
+        self.prev_pz: Optional[float] = None
+        self.prev_t: Optional[float] = None
+        self.prev_ag_x: Optional[float] = None
+        self.prev_ag_z: Optional[float] = None
+        self.prev_ag_anim: str = ""
+        self.ag_anim_start_t: Optional[float] = None
+        self.leap_locked: bool = False
+        self.leap_tx: float = 0.0
+        self.leap_tz: float = 0.0
+        self.shadow_atk_start: dict[str, float] = {}
 
-    # Running state reconstructed along the full segment (at 20 Hz) before binning at 10 Hz
-    cur_move_dir = 0
-    walk_dest: Optional[tuple[float, float]] = None
-    walk_dest_set_t = -99.0
-    glow_rem = 0.0
-    pending_glow_eat_until_t = -99.0
-    pending_toss: Optional[tuple[float, float, float, frozenset[str]]] = None  # (tx, tz, expire_t, excluded_ids)
-    pending_pickup_torch: Optional[tuple[Optional[float], Optional[float], Optional[str], float]] = None  # (tx, tz, tgt_id, expire_t)
-    pending_craft_torch_until_t = -99.0
-    prev_glow_cnt: Optional[int] = None
-    prev_torch_cnt: Optional[int] = None
-    ground_torches: list[dict] = []  # confirmed tossed torches: {"x", "z", "rem", "land_t", "excluded_ids"}
-    prev_px, prev_pz, prev_t = None, None, None
-    prev_ag_x, prev_ag_z = None, None
-    prev_ag_anim = ""
-    ag_anim_start_t = float(seg[0]["sim_t"])
-    leap_locked = False
-    leap_tx, leap_tz = 0.0, 0.0
-    shadow_atk_start: dict[str, float] = {}
-
-    # First pass: bin into 10 Hz (0.10s) decision windows
-    obs_list: list[np.ndarray] = []
-    move_list: list[int] = []
-    verb_list: list[int] = []
-    mask_list: list[np.ndarray] = []
-    weight_list: list[float] = []
-    uncertain_vis_steps = 0
-
-    bin_start_t = float(seg[0]["sim_t"])
-    bin_obs: Optional[np.ndarray] = None
-    bin_mask: Optional[np.ndarray] = None
-    bin_move: int = 0
-    bin_direct_walk: bool = False
-    bin_verb: int = V_NONE
-    bin_verb_prio: int = -1
-    bin_verb_synthetic: bool = False
-    bin_uncertain_vis: bool = False
-    bin_p2: bool = False
-    held_atk_verb: int = V_NONE
-    held_atk_until_t: float = -99.0
-
-    def flush_bin() -> None:
-        nonlocal uncertain_vis_steps
-        if bin_obs is None or bin_mask is None:
-            return
-        v_tgt = bin_verb
-        if v_tgt != V_NONE and bin_mask[v_tgt] == 0:
-            # Target wasn't legal under sim's strict mask (e.g. RTT lag, misclick, or unrecorded
-            # light source like burning AG fire) -> ignore verb loss cleanly.
-            if bin_uncertain_vis and v_tgt in (
-                V_ATTACK_AG,
-                V_ATTACK_BEAK,
-                V_ATTACK_CRAWLER,
-                V_ATTACK_SPIDER,
-                V_OPEN_CHEST,
-            ):
-                uncertain_vis_steps += 1
-            v_tgt = -100
-        obs_list.append(bin_obs)
-        move_list.append(bin_move)
-        verb_list.append(v_tgt)
-        mask_list.append(bin_mask)
-        w = 3.0 if is_win else 1.0
-        if bin_p2:
-            w *= 1.35
-        weight_list.append(w)
-
-    for idx in range(end_idx):
-        fr = seg[idx]
-        t = float(fr["sim_t"])
-        dt = max(0.0, t - prev_t) if prev_t is not None else 0.05
+    def extract_frame(self, fr: dict) -> FrameObsResult:
+        """Convert one `demo_rec` arena frame into `(obs_196, move_mask_17, verb_mask_18)`.
+        Call `observe_rpcs()` after `extract_frame()` with the RPCs emitted on this frame so
+        pending glowberry/torch-toss/pickup/craft timers track cleanly."""
+        t = float(fr.get("sim_t", 0.0))
+        if self.ag_anim_start_t is None:
+            self.ag_anim_start_t = t
+        dt = max(0.0, t - self.prev_t) if self.prev_t is not None else 0.05
         p = fr.get("p") or {}
         px = float(p.get("x", ARENA_CENTER_X))
         pz = float(p.get("z", ARENA_CENTER_Z))
         ag = fr.get("ag") or {}
 
         # Advance tracked glowberry & tossed torch timers
-        if glow_rem > 0.0:
-            glow_rem = max(0.0, glow_rem - dt)
-        for gt in ground_torches:
+        if self.glow_rem > 0.0:
+            self.glow_rem = max(0.0, self.glow_rem - dt)
+        for gt in self.ground_torches:
             gt["rem"] -= dt
-        ground_torches = [gt for gt in ground_torches if gt["rem"] > 0.0]
+        self.ground_torches = [gt for gt in self.ground_torches if gt["rem"] > 0.0]
 
         # Track velocities
-        if prev_px is not None and dt > 1e-3:
-            pvx = max(-6.0, min(6.0, (px - prev_px) / dt))
-            pvz = max(-6.0, min(6.0, (pz - prev_pz) / dt))
+        if self.prev_px is not None and self.prev_pz is not None and dt > 1e-3:
+            pvx = max(-6.0, min(6.0, (px - self.prev_px) / dt))
+            pvz = max(-6.0, min(6.0, (pz - self.prev_pz) / dt))
         else:
             pvx, pvz = 0.0, 0.0
 
         ag_x = float(ag["x"]) if ag.get("x") is not None else None
         ag_z = float(ag["z"]) if ag.get("z") is not None else None
-        if ag_x is not None and prev_ag_x is not None and dt > 1e-3:
-            ag_vx = max(-18.0, min(18.0, (ag_x - prev_ag_x) / dt))
-            ag_vz = max(-18.0, min(18.0, (ag_z - prev_ag_z) / dt))
+        if ag_x is not None and ag_z is not None and self.prev_ag_x is not None and self.prev_ag_z is not None and dt > 1e-3:
+            ag_vx = max(-18.0, min(18.0, (ag_x - self.prev_ag_x) / dt))
+            ag_vz = max(-18.0, min(18.0, (ag_z - self.prev_ag_z) / dt))
         else:
             ag_vx, ag_vz = 0.0, 0.0
 
         # Track AG anim elapsed & Phase 2 leap lock at 1.00s
         ag_anim = str(ag.get("anim") or "")
-        if ag_anim != prev_ag_anim:
-            ag_anim_start_t = t
+        if ag_anim != self.prev_ag_anim:
+            self.ag_anim_start_t = t
             if ag_anim != "jump_atk_loop":
-                leap_locked = False
-            prev_ag_anim = ag_anim
-        ag_el = max(0.0, t - ag_anim_start_t)
-        if ag_anim == "jump_atk_pre" and ag_el >= 1.00 and not leap_locked and ag_x is not None and ag_z is not None:
-            leap_locked = True
+                self.leap_locked = False
+            self.prev_ag_anim = ag_anim
+        ag_el = max(0.0, t - self.ag_anim_start_t)
+        if ag_anim == "jump_atk_pre" and ag_el >= 1.00 and not self.leap_locked and ag_x is not None and ag_z is not None:
+            self.leap_locked = True
             dx_l = px - ag_x
             dz_l = pz - ag_z
             dl = max(0.1, math.hypot(dx_l, dz_l))
-            leap_tx = max(ARENA_MIN_X, min(ARENA_MAX_X, px + (dx_l / dl) * 2.0))
-            leap_tz = max(ARENA_MIN_Z, min(ARENA_MAX_Z, pz + (dz_l / dl) * 2.0))
+            self.leap_tx = max(ARENA_MIN_X, min(ARENA_MAX_X, px + (dx_l / dl) * 2.0))
+            self.leap_tz = max(ARENA_MIN_Z, min(ARENA_MAX_Z, pz + (dz_l / dl) * 2.0))
         elif ag_anim not in ("jump_atk_pre", "jump_atk_loop"):
-            leap_locked = False
+            self.leap_locked = False
 
         # Build exact 196-float obs vector matching sim/dst-ag-sim/src/obs.rs
         obs = np.zeros((OBS_DIM,), dtype=np.float32)
 
-        hp = float(p.get("hp", 150.0))
-        hun = float(p.get("hun", 148.0))
-        san = float(p.get("san", 36.0))
+        hp = float(p.get("hp", 150.0) if p.get("hp") is not None else 150.0)
+        hun = float(p.get("hun", 148.0) if p.get("hun") is not None else 148.0)
+        san = float(p.get("san", 36.0) if p.get("san") is not None else 36.0)
         hands = p.get("hands")
         p_anim = str(p.get("anim") or "")
         p_busy = bool(p.get("busy", False))
         p_atk = bool(p.get("atk", False))
         p_mv = bool(p.get("mv", False))
         p_lit = bool(p.get("lit", True))
-        p_lval = min(1.0, max(0.0, float(p.get("lval", 1.0 if p_lit else 0.0))))
-        hambat_pct = float(p.get("hambat_pct", 0.387))
-        lantern_pct = float(p.get("lantern_pct", 0.0))
+        raw_lval = p.get("lval", 1.0 if p_lit else 0.0)
+        p_lval = min(1.0, max(0.0, float(0.0 if raw_lval is None else raw_lval)))
+        raw_hb = p.get("hambat_pct", 0.387)
+        hambat_pct = 0.0 if raw_hb is None else float(raw_hb)
+        raw_lp = p.get("lantern_pct")
+        lantern_pct = 0.0 if raw_lp is None else float(raw_lp)
         head_pct = float(p.get("head_pct", 0.0) or 0.0)
         hats = int(p.get("hats", 0) or 0)
         torch_cnt = int(p.get("torch_cnt", 0) or 0)
@@ -529,24 +441,20 @@ def _build_segment_transitions(
         grass_cnt = int(p.get("grass_cnt", 0) or 0)
         twigs_cnt = int(p.get("twigs_cnt", 0) or 0)
         skin_cnt = int(p.get("skin_cnt", 0) or 0)
+        rope_cnt = int(p.get("rope_cnt", 0) or 0)
 
         # Confirm glowberry consumption, torch toss, and torch pickup from recorded inventory deltas
-        # paired with matching pending actions and state checks so interrupted/rejected RPCs,
-        # nearby torch crafting, or fuel burnout during windup never corrupt lighting or masks.
-        if prev_glow_cnt is not None and glow_cnt < prev_glow_cnt and t <= pending_glow_eat_until_t:
-            glow_rem = GLOWBERRY_DURATION_SECS
-            pending_glow_eat_until_t = -99.0
-        elif t > pending_glow_eat_until_t:
-            pending_glow_eat_until_t = -99.0
+        if self.prev_glow_cnt is not None and glow_cnt < self.prev_glow_cnt and t <= self.pending_glow_eat_until_t:
+            self.glow_rem = GLOWBERRY_DURATION_SECS
+            self.pending_glow_eat_until_t = -99.0
+        elif t > self.pending_glow_eat_until_t:
+            self.pending_glow_eat_until_t = -99.0
 
-        if prev_torch_cnt is not None and torch_cnt < prev_torch_cnt:
-            if pending_toss is not None and t <= pending_toss[2]:
-                # In DST `throw_keep_equip`, Frame-7 release decrements `torch_cnt` while Wilson remains
-                # busy in throw recovery (Frames 7..14). Fuel expiration during windup cancels `short_action`
-                # (`p_busy=False`), and flinch sets `p_anim="hit"` — neither places a ground torch.
+        if self.prev_torch_cnt is not None and torch_cnt < self.prev_torch_cnt:
+            if self.pending_toss is not None and t <= self.pending_toss[2]:
                 if p_busy and p_anim != "hit":
-                    tx_p, tz_p, _, excl_ids = pending_toss
-                    ground_torches.append(
+                    tx_p, tz_p, _, excl_ids = self.pending_toss
+                    self.ground_torches.append(
                         {
                             "x": tx_p,
                             "z": tz_p,
@@ -555,33 +463,27 @@ def _build_segment_transitions(
                             "excluded_ids": excl_ids,
                         }
                     )
-                pending_toss = None
-        elif pending_toss is not None and t > pending_toss[2]:
-            pending_toss = None
+                self.pending_toss = None
+        elif self.pending_toss is not None and t > self.pending_toss[2]:
+            self.pending_toss = None
 
-        if prev_torch_cnt is not None and torch_cnt > prev_torch_cnt:
-            if t <= pending_craft_torch_until_t:
-                # Completed a torch craft — do NOT remove any nearby ground torch.
-                pending_craft_torch_until_t = -99.0
-            elif pending_pickup_torch is not None and t <= pending_pickup_torch[3] and ground_torches:
-                ptx, ptz, ptgt_id, _ = pending_pickup_torch
-                # For coordinate-free pickups (e.g. ActionButton), use the player's position at
-                # confirmed inventory gain rather than the stale position at RPC issuance.
+        if self.prev_torch_cnt is not None and torch_cnt > self.prev_torch_cnt:
+            if t <= self.pending_craft_torch_until_t:
+                self.pending_craft_torch_until_t = -99.0
+            elif self.pending_pickup_torch is not None and t <= self.pending_pickup_torch[3] and self.ground_torches:
+                ptx, ptz, ptgt_id, _ = self.pending_pickup_torch
                 search_x = ptx if ptx is not None else px
                 search_z = ptz if ptz is not None else pz
                 matched_i: Optional[int] = None
                 if ptgt_id is not None:
-                    for gi, gt in enumerate(ground_torches):
+                    for gi, gt in enumerate(self.ground_torches):
                         if gt.get("id") == ptgt_id:
                             matched_i = gi
                             break
                 if matched_i is None:
-                    # When a pickup supplies a target ID that doesn't match any inferred torch,
-                    # only unnamed inferred entries (that did not exclude that ID as preexisting)
-                    # are eligible for proximity fallback — never remove a different known ID.
                     candidates = [
                         gi
-                        for gi, gt in enumerate(ground_torches)
+                        for gi, gt in enumerate(self.ground_torches)
                         if ptgt_id is None
                         or (gt.get("id") is None and ptgt_id not in gt.get("excluded_ids", ()))
                     ]
@@ -589,25 +491,25 @@ def _build_segment_transitions(
                         best_i = min(
                             candidates,
                             key=lambda gi: math.hypot(
-                                ground_torches[gi]["x"] - search_x,
-                                ground_torches[gi]["z"] - search_z,
+                                self.ground_torches[gi]["x"] - search_x,
+                                self.ground_torches[gi]["z"] - search_z,
                             ),
                         )
                         if (
                             math.hypot(
-                                ground_torches[best_i]["x"] - search_x,
-                                ground_torches[best_i]["z"] - search_z,
+                                self.ground_torches[best_i]["x"] - search_x,
+                                self.ground_torches[best_i]["z"] - search_z,
                             )
                             <= 4.5
                         ):
                             matched_i = best_i
                 if matched_i is not None:
-                    ground_torches.pop(matched_i)
-                pending_pickup_torch = None
-        if pending_pickup_torch is not None and t > pending_pickup_torch[3]:
-            pending_pickup_torch = None
-        if t > pending_craft_torch_until_t:
-            pending_craft_torch_until_t = -99.0
+                    self.ground_torches.pop(matched_i)
+                self.pending_pickup_torch = None
+        if self.pending_pickup_torch is not None and t > self.pending_pickup_torch[3]:
+            self.pending_pickup_torch = None
+        if t > self.pending_craft_torch_until_t:
+            self.pending_craft_torch_until_t = -99.0
 
         # Solid pillars for clearance_8dir + obs
         pillars_raw = fr.get("pillars") or []
@@ -638,7 +540,7 @@ def _build_segment_transitions(
         obs[7] = 1.0 if p_atk else 0.0
         obs[8] = 1.0 if p_lit else 0.0
         obs[9] = p_lval
-        obs[10] = glow_rem / 60.0
+        obs[10] = self.glow_rem / 60.0
         obs[11] = 1.0 if hands == "hambat" else 0.0
         obs[12] = 1.0 if hands == "lantern" else 0.0
         obs[13] = 1.0 if hands == "torch" else 0.0
@@ -653,8 +555,6 @@ def _build_segment_transitions(
         obs[22] = grass_cnt / 40.0
         obs[23] = twigs_cnt / 40.0
         obs[24] = skin_cnt / 10.0
-        # Rust `Player::swing_cd` is initialized to 0.0 and never assigned positive during ordinary swings
-        # (`obs.rs:175`, `player.rs:168,615`, `lib.rs:1236`), so obs[25] matches Rust's 0.0 semantics.
         obs[25] = 0.0
         obs[26] = 0.5 if p_anim == "hit" else 0.0
         obs[27] = 0.5 if p_anim == "build_loop" else 0.0
@@ -664,6 +564,7 @@ def _build_segment_transitions(
         ag_dead = bool(ag.get("dead", False))
         ag_p2 = bool(ag.get("p2", False))
         ag_visible = False
+        ag_fire_pos = (ag_x, ag_z) if (ag.get("burning") and ag_x is not None and ag_z is not None) else None
         if ag_x is not None and ag_z is not None:
             gd = math.hypot(ag_x - px, ag_z - pz)
             if gd <= AG_OBS_RANGE:
@@ -681,9 +582,9 @@ def _build_segment_transitions(
                 oh = 10 if ag_dead else AG_ANIM_MAP.get(ag_anim, 0)
                 obs[45 + oh] = 1.0
                 obs[56] = min(2.0, ag_el / 10.0)
-                if leap_locked and not ag_dead:
-                    obs[57] = (leap_tx - px) / 25.0
-                    obs[58] = (leap_tz - pz) / 25.0
+                if self.leap_locked and not ag_dead:
+                    obs[57] = (self.leap_tx - px) / 25.0
+                    obs[58] = (self.leap_tz - pz) / 25.0
 
         # 3. Pillars K=6 * 6 (59..95)
         p_entries.sort(key=lambda item: (item[0], item[1]))
@@ -719,14 +620,14 @@ def _build_segment_transitions(
                 eid = str(ent.get("id") or "")
                 alive_sh_ids.add(eid)
                 if ent.get("atk"):
-                    if eid not in shadow_atk_start:
-                        shadow_atk_start[eid] = t
+                    if eid not in self.shadow_atk_start:
+                        self.shadow_atk_start[eid] = t
                 else:
-                    shadow_atk_start.pop(eid, None)
+                    self.shadow_atk_start.pop(eid, None)
                 sh_entries.append((d_e, ent))
-        for k in list(shadow_atk_start.keys()):
+        for k in list(self.shadow_atk_start.keys()):
             if k not in alive_sh_ids:
-                shadow_atk_start.pop(k, None)
+                self.shadow_atk_start.pop(k, None)
 
         sh_entries.sort(key=lambda item: item[0])
         for slot, (sd, sh) in enumerate(sh_entries[:4]):
@@ -738,7 +639,7 @@ def _build_segment_transitions(
             is_ruins = pref == "ruinsnightmare"
             is_atk = bool(sh.get("atk", False))
             eid = str(sh.get("id") or "")
-            atk_el = (t - shadow_atk_start[eid]) if (is_atk and eid in shadow_atk_start) else 0.0
+            atk_el = (t - self.shadow_atk_start[eid]) if (is_atk and eid in self.shadow_atk_start) else 0.0
             can_hit = bool(sh.get("can_hit", True))
             obs[base] = 1.0
             obs[base + 1] = (sx - px) / 25.0
@@ -771,7 +672,6 @@ def _build_segment_transitions(
             obs[base + 3] = 1.0 if t_atk else 0.0
 
         # 6. Lights (147..156): dropped lantern + nearest 2 lit flower_cave* + recorded ground torches
-        # Note: `mod/modmain.lua` records `lantern`, `torch`, and `flower_cave*` (not entity `fire`).
         raw_lights = fr.get("lights") or []
         ground_lantern_pos = None
         ground_lantern_r = 0.0
@@ -795,17 +695,15 @@ def _build_segment_transitions(
             elif pref == "torch":
                 rad = raw_r if raw_r > 0.0 else TORCH_SKILL_LIGHT_RADIUS
                 tid = str(lt["id"]) if lt.get("id") is not None else None
-                recorded_torches.append({"id": tid, "x": lx, "z": lz, "r": rad, "landed": True})
+                landed = bool(lt.get("landed", True))
+                recorded_torches.append({"id": tid, "x": lx, "z": lz, "r": rad, "landed": landed})
                 ambient_lights.append((lx, lz, rad))
             elif raw_r > 0.0:
                 ambient_lights.append((lx, lz, raw_r))
 
-        # Bind observed torch entity IDs onto inferred ground torches globally (independent of
-        # `raw_lights` ordering): preserve existing ID bindings first, then greedily assign
-        # remaining (distance, id, slot) pairs so exact matches always win over nearby torches.
         recorded_by_id = {rt["id"]: rt for rt in recorded_torches if rt.get("id") is not None}
         bound_ids: set[str] = set()
-        for gt in ground_torches:
+        for gt in self.ground_torches:
             gt_id = gt.get("id")
             if gt_id is not None:
                 bound_ids.add(gt_id)
@@ -819,7 +717,7 @@ def _build_segment_transitions(
             if tid is None or tid in bound_ids:
                 continue
             lx, lz = rt["x"], rt["z"]
-            for gi, gt in enumerate(ground_torches):
+            for gi, gt in enumerate(self.ground_torches):
                 if gt.get("id") is not None or tid in gt.get("excluded_ids", ()):
                     continue
                 d_gt = math.hypot(gt["x"] - lx, gt["z"] - lz)
@@ -833,9 +731,9 @@ def _build_segment_transitions(
                 continue
             used_tids.add(tid)
             used_gis.add(gi)
-            ground_torches[gi]["id"] = tid
-            ground_torches[gi]["x"] = lx
-            ground_torches[gi]["z"] = lz
+            self.ground_torches[gi]["id"] = tid
+            self.ground_torches[gi]["x"] = lx
+            self.ground_torches[gi]["z"] = lz
 
         if ground_lantern_pos is not None:
             obs[147] = 1.0
@@ -848,10 +746,9 @@ def _build_segment_transitions(
             obs[base + 1] = (fz - pz) / 25.0
             obs[base + 2] = frad / 10.0
 
-        # 7. Ground torches K=4 * 4 (156..172): prefer recorded `torch` light positions, augmented
-        # by inventory-confirmed thrown torches when child torchfire isn't reflected on `torch.Light`.
+        # 7. Ground torches K=4 * 4 (156..172)
         combined_torches: list[dict] = list(recorded_torches)
-        for gt in ground_torches:
+        for gt in self.ground_torches:
             if gt["rem"] <= 0.0:
                 continue
             gt_id = gt.get("id")
@@ -930,17 +827,15 @@ def _build_segment_transitions(
                 hands=hands,
                 lantern_pct=lantern_pct,
                 torch_cnt=torch_cnt,
-                glow_rem=glow_rem,
+                glow_rem=self.glow_rem,
                 ground_lantern_pos=ground_lantern_pos,
                 ground_lantern_r=ground_lantern_r,
-                ag_fire_pos=None,
+                ag_fire_pos=ag_fire_pos,
                 ambient_lights=ambient_lights,
                 tx=tx,
                 tz=tz,
             )
 
-        # Detect unrecorded light sources (e.g. burning AG fire not emitted in `fr["lights"]`):
-        # Wilson is reported `lit=True` despite no carried, ground-lantern, confirmed-torch, or flower light.
         unrecorded_light_present = bool(p_lit and not can_see(px, pz))
 
         # Compute legal verb_mask (18) matching obs.rs::build_action_mask target-point visibility rules
@@ -972,10 +867,10 @@ def _build_segment_transitions(
         vmask[V_ATTACK_BEAK] = 1 if (can_attack and has_vis_beak) else 0
         vmask[V_ATTACK_CRAWLER] = 1 if (can_attack and has_vis_crawler) else 0
         vmask[V_EQUIP_HAMBAT] = 1 if (hands != "hambat" and hambat_pct > 0.0) else 0
-        has_carried_lantern = ground_lantern_pos is None and lantern_pct > 0.0
-        vmask[V_EQUIP_LANTERN] = 1 if (has_carried_lantern and hands != "lantern") else 0
+        has_carried_lantern = (ground_lantern_pos is None) and (raw_lp is not None or hands == "lantern")
+        vmask[V_EQUIP_LANTERN] = 1 if (has_carried_lantern and lantern_pct > 0.0 and hands != "lantern") else 0
         vmask[V_EQUIP_TORCH] = 1 if (torch_cnt > 0 and hands != "torch") else 0
-        vmask[V_DROP_LANTERN] = 1 if (ground_lantern_pos is None and lantern_pct >= 0.0) else 0
+        vmask[V_DROP_LANTERN] = 1 if has_carried_lantern else 0
         near_gl = (
             ground_lantern_pos is not None
             and math.hypot(ground_lantern_pos[0] - px, ground_lantern_pos[1] - pz) <= 3.2
@@ -984,9 +879,9 @@ def _build_segment_transitions(
         can_item = (not p_busy) and (not p_atk)
         vmask[V_EAT_GLOWBERRY] = 1 if (can_item and glow_cnt > 0) else 0
         vmask[V_EAT_BLUECAP] = 1 if (can_item and blue_cnt > 0) else 0
-        vmask[V_CRAFT_HAT] = 1 if (can_item and skin_cnt >= 1 and grass_cnt >= 3) else 0
+        vmask[V_CRAFT_HAT] = 1 if (can_item and skin_cnt >= 1 and (rope_cnt >= 1 or grass_cnt >= 3)) else 0
         vmask[V_CRAFT_TORCH] = 1 if (can_item and grass_cnt >= 2 and twigs_cnt >= 2) else 0
-        vmask[V_REFUEL_LANTERN] = 1 if (can_item and bulb_cnt > 0 and lantern_pct < 0.995 and (ground_lantern_pos is None or near_gl)) else 0
+        vmask[V_REFUEL_LANTERN] = 1 if (can_item and bulb_cnt > 0 and lantern_pct < 0.995 and (has_carried_lantern or near_gl)) else 0
         vmask[V_TOSS_TORCH] = 1 if (can_item and torch_cnt > 0) else 0
         vmask[V_PICKUP_TORCH] = 1 if (can_item and has_near_torch) else 0
         vmask[V_ATTACK_SPIDER] = 1 if (can_attack and has_vis_spider) else 0
@@ -1001,6 +896,200 @@ def _build_segment_transitions(
             )
             else 0
         )
+
+        self.prev_px, self.prev_pz, self.prev_t = px, pz, t
+        self.prev_glow_cnt = glow_cnt
+        self.prev_torch_cnt = torch_cnt
+        if ag_x is not None and ag_z is not None:
+            self.prev_ag_x, self.prev_ag_z = ag_x, ag_z
+
+        mmask = np.ones((MOVE_ACTIONS,), dtype=np.uint8)
+        return FrameObsResult(
+            obs=obs,
+            move_mask=mmask,
+            verb_mask=vmask,
+            px=px,
+            pz=pz,
+            ag_p2=ag_p2,
+            unrecorded_light_present=unrecorded_light_present,
+            recorded_torches=recorded_torches,
+        )
+
+    def observe_verb_intent(
+        self,
+        v_id: int,
+        rpc: dict,
+        t: float,
+        px: float,
+        pz: float,
+        recorded_torches: list[dict],
+    ) -> None:
+        """Register pending inventory-delta confirmation timers from an observed RPC."""
+        if v_id == V_EAT_GLOWBERRY:
+            self.pending_glow_eat_until_t = t + 1.5
+        elif v_id == V_TOSS_TORCH:
+            tx = float(rpc.get("x", px))
+            tz = float(rpc.get("z", pz))
+            excl_ids = frozenset(rt["id"] for rt in recorded_torches if rt.get("id") is not None)
+            self.pending_toss = (tx, tz, t + 1.2, excl_ids)
+        elif v_id == V_PICKUP_TORCH:
+            tx = float(rpc["x"]) if rpc.get("x") is not None else None
+            tz = float(rpc["z"]) if rpc.get("z") is not None else None
+            tgt_obj = rpc.get("target")
+            tgt_id = str(tgt_obj["id"]) if (isinstance(tgt_obj, dict) and tgt_obj.get("id") is not None) else None
+            self.pending_pickup_torch = (tx, tz, tgt_id, t + 2.5)
+            self.pending_craft_torch_until_t = -99.0
+        elif v_id == V_CRAFT_TORCH:
+            self.pending_craft_torch_until_t = t + 2.0
+            self.pending_pickup_torch = None
+
+    def observe_rpcs(self, rpcs: list[dict], t: float, px: float, pz: float, recorded_torches: list[dict]) -> None:
+        """Scan an observed RPC list (e.g. from live `demo_rec` passthrough) to track pending timers."""
+        for rpc in rpcs or []:
+            v_id, _ = _map_rpc_to_verb(rpc, px, pz)
+            if v_id != V_NONE:
+                self.observe_verb_intent(v_id, rpc, t, px, pz, recorded_torches)
+
+
+@dataclass
+class HumanBCDataset:
+    obs: np.ndarray          # float32 [N, 196]
+    move_targets: np.ndarray # int64   [N]
+    verb_targets: np.ndarray # int64   [N]  (-100 when target violates legal mask)
+    verb_masks: np.ndarray   # uint8   [N, 18]
+    weights: np.ndarray      # float32 [N]
+    seg_ids: np.ndarray      # int32   [N]
+    seg_is_win: np.ndarray   # uint8   [N]
+    meta: dict
+
+
+def _build_segment_transitions(
+    seg: list[dict],
+    seg_id: int,
+    file_name: str,
+    death_trim_secs: float = 8.0,
+) -> tuple[list[np.ndarray], list[int], list[int], list[np.ndarray], list[float], bool, int]:
+    # Detect win (AG dead + chest opened or AG dead) and end cutoff
+    win_cutoff_idx = None
+    death_idx = None
+    ag_died = False
+    for idx, fr in enumerate(seg):
+        ag = fr.get("ag") or {}
+        if ag.get("dead"):
+            ag_died = True
+        p = fr.get("p") or {}
+        if p.get("hp", 1.0) <= 0.0 or fr.get("lc") == "ghost":
+            if death_idx is None:
+                death_idx = idx
+        for r in fr.get("rpcs") or []:
+            tgt = r.get("target") or {}
+            if r.get("rpc") == "LeftClick" and r.get("action") == "RUMMAGE" and tgt.get("prefab") == "minotaurchest":
+                win_cutoff_idx = min(len(seg) - 1, idx + 4)
+                break
+        if win_cutoff_idx is not None:
+            break
+
+    is_win = ag_died and (death_idx is None or (win_cutoff_idx is not None and win_cutoff_idx < death_idx))
+    if is_win and win_cutoff_idx is not None:
+        end_idx = win_cutoff_idx + 1
+    elif death_idx is not None:
+        death_t = float(seg[death_idx]["sim_t"])
+        end_idx = death_idx
+        while end_idx > 0 and (death_t - float(seg[end_idx - 1]["sim_t"])) < death_trim_secs:
+            end_idx -= 1
+    else:
+        # Also trim trailing idle give-up (e.g., standing still > 4s with no movement/attack before segment end)
+        end_idx = len(seg)
+        last_active = end_idx - 1
+        while last_active > 0:
+            p = seg[last_active].get("p") or {}
+            if p.get("mv") or p.get("atk") or (seg[last_active].get("rpcs") or []):
+                break
+            last_active -= 1
+        if (float(seg[-1]["sim_t"]) - float(seg[last_active]["sim_t"])) > 4.0:
+            end_idx = last_active + 1
+
+    if end_idx < 10:
+        return [], [], [], [], [], is_win, 0
+
+    # Trim leading AFK startup frames before the human's first movement or RPC
+    start_idx = 0
+    while start_idx + 10 < end_idx:
+        p0 = seg[start_idx].get("p") or {}
+        if p0.get("mv") or p0.get("atk") or (seg[start_idx].get("rpcs") or []):
+            break
+        start_idx += 1
+    seg = seg[start_idx:end_idx]
+    end_idx = len(seg)
+    if end_idx < 10:
+        return [], [], [], [], [], is_win, 0
+
+    # Running state reconstructed along the full segment (at 20 Hz) before binning at 10 Hz
+    tracker = FrameObsTracker()
+    cur_move_dir = 0
+    walk_dest: Optional[tuple[float, float]] = None
+    walk_dest_set_t = -99.0
+
+    # First pass: bin into 10 Hz (0.10s) decision windows
+    obs_list: list[np.ndarray] = []
+    move_list: list[int] = []
+    verb_list: list[int] = []
+    mask_list: list[np.ndarray] = []
+    weight_list: list[float] = []
+    uncertain_vis_steps = 0
+
+    bin_start_t = float(seg[0]["sim_t"])
+    bin_obs: Optional[np.ndarray] = None
+    bin_mask: Optional[np.ndarray] = None
+    bin_move: int = 0
+    bin_direct_walk: bool = False
+    bin_verb: int = V_NONE
+    bin_verb_prio: int = -1
+    bin_verb_synthetic: bool = False
+    bin_uncertain_vis: bool = False
+    bin_p2: bool = False
+    held_atk_verb: int = V_NONE
+    held_atk_until_t: float = -99.0
+
+    def flush_bin() -> None:
+        nonlocal uncertain_vis_steps
+        if bin_obs is None or bin_mask is None:
+            return
+        v_tgt = bin_verb
+        if v_tgt != V_NONE and bin_mask[v_tgt] == 0:
+            # Target wasn't legal under sim's strict mask (e.g. RTT lag, misclick, or unrecorded
+            # light source like burning AG fire) -> ignore verb loss cleanly.
+            if bin_uncertain_vis and v_tgt in (
+                V_ATTACK_AG,
+                V_ATTACK_BEAK,
+                V_ATTACK_CRAWLER,
+                V_ATTACK_SPIDER,
+                V_OPEN_CHEST,
+            ):
+                uncertain_vis_steps += 1
+            v_tgt = -100
+        obs_list.append(bin_obs)
+        move_list.append(bin_move)
+        verb_list.append(v_tgt)
+        mask_list.append(bin_mask)
+        w = 3.0 if is_win else 1.0
+        if bin_p2:
+            w *= 1.35
+        weight_list.append(w)
+
+    for idx in range(end_idx):
+        fr = seg[idx]
+        t = float(fr["sim_t"])
+        p = fr.get("p") or {}
+        p_atk = bool(p.get("atk", False))
+        p_mv = bool(p.get("mv", False))
+        res = tracker.extract_frame(fr)
+        obs = res.obs
+        vmask = res.verb_mask
+        px, pz = res.px, res.pz
+        ag_p2 = res.ag_p2
+        unrecorded_light_present = res.unrecorded_light_present
+        recorded_torches = res.recorded_torches
 
         # Maintain or clear active world-space destination movement (DragWalking / LeftClick WALKTO).
         if walk_dest is not None:
@@ -1113,30 +1202,7 @@ def _build_segment_transitions(
                 else:
                     held_atk_verb = V_NONE
                     held_atk_until_t = -99.0
-                # Record pending action intents; confirm only from subsequent inventory/light observations.
-                if v_id == V_EAT_GLOWBERRY:
-                    pending_glow_eat_until_t = t + 1.5
-                elif v_id == V_TOSS_TORCH:
-                    tx = float(rpc.get("x", px))
-                    tz = float(rpc.get("z", pz))
-                    excl_ids = frozenset(rt["id"] for rt in recorded_torches if rt.get("id") is not None)
-                    pending_toss = (tx, tz, t + 1.2, excl_ids)
-                elif v_id == V_PICKUP_TORCH:
-                    tx = float(rpc["x"]) if rpc.get("x") is not None else None
-                    tz = float(rpc["z"]) if rpc.get("z") is not None else None
-                    tgt_obj = rpc.get("target")
-                    tgt_id = str(tgt_obj["id"]) if (isinstance(tgt_obj, dict) and tgt_obj.get("id") is not None) else None
-                    pending_pickup_torch = (tx, tz, tgt_id, t + 2.5)
-                    pending_craft_torch_until_t = -99.0
-                elif v_id == V_CRAFT_TORCH:
-                    pending_craft_torch_until_t = t + 2.0
-                    pending_pickup_torch = None
-
-        prev_px, prev_pz, prev_t = px, pz, t
-        prev_glow_cnt = glow_cnt
-        prev_torch_cnt = torch_cnt
-        if ag_x is not None and ag_z is not None:
-            prev_ag_x, prev_ag_z = ag_x, ag_z
+                tracker.observe_verb_intent(v_id, rpc, t, px, pz, recorded_torches)
 
     flush_bin()
     return obs_list, move_list, verb_list, mask_list, weight_list, is_win, uncertain_vis_steps

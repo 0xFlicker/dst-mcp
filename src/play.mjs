@@ -172,6 +172,7 @@ export class PlaySessions {
     if (!state.connected) throw new Error('Open the authenticated DST client before arming play.');
     if (!['frontend', 'character_select', 'in_game'].includes(state.lifecycle)) throw new Error('Arm play from the authenticated menu, character selection, or a living world.');
     if (b.foreignOwner() || b.localSuspended()) throw new Error('The client still owns an encounter; wait for clearance or use dst_stop.');
+    if (b.rlPolicy?.active) throw new Error('RL policy is active. Disarm it or use dst_stop before arming automatic play.');
     if (this.active || b.tasks.active || b.active || b.pendingStop) throw new Error('Another play session, task, action, or stop is active. Use dst_stop before taking over.');
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     b.validateMobTargets(orders.mob_policy);

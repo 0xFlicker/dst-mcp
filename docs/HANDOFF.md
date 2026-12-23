@@ -1,5 +1,67 @@
 # Fresh-context handoff: DST MCP
 
+## Live Sim-to-Real RL Policy Bridge, `rev 7` Fire-Damage Fix & RTX 3070 `GRU-256` Push (December 23, 2026)
+
+**Both Windows PC goals completed through live Steam DST verification and multi-pass Codex code review, with `mod/scripts/dst_mcp/combat.lua` completely untouched (`SHA-256 = 53f0e02f5675beea...`).**
+
+### Verified Code & Environment State
+
+- **Revision:** `main` above base `9d22a8b`, adapter **`0.19.65`** installed locally (`mod/modmain.lua` SHA-256 `040ea525c4c819c1...`; `mod/scripts/dst_mcp/combat.lua` untouched). Note: live Steam DST trials #1–#6 ran on `0.19.64`; live verification of the `0.19.65` safety hardening (manual takeover revocation, generation-guarded callbacks, inference-outage movement release, container `opened` flag) is pending the next live run.
+- **Loopback Live RL Policy Bridge & Native Executor (zero edits to `combat.lua`):**
+  - [sim/train/dataset.py](../sim/train/dataset.py): Shared `FrameObsTracker` / `FrameObsResult` (single source of truth for offline BC and live inference; supports `rope_cnt`, `ag.burning`, burning ground torches with `landed`, and carried vs missing lantern legality masking).
+  - [sim/train/live_policy.py](../sim/train/live_policy.py): Loopback-only (`127.0.0.1:8767`, `403` browser `Origin` rejection) `GET /health` (exposing `ckpt_resolved`, `ckpt_sha256`, `obs_schema_hash`, `engine_fingerprint`, `device`, `deterministic`), `POST /reset`, `POST /act`. Supports both `mlp` and `gru` checkpoints, enforces strict schema/fingerprint locks, registers RPCs before inventory-delta extraction, and preserves batched RPCs from minor `<1s` out-of-order pipelined frames.
+  - [src/bridge.mjs](../src/bridge.mjs) / [src/tools.mjs](../src/tools.mjs): Registered MCP tool `dst_rl_policy` (`49` total tools). Strictly session-bound (`expected_session`, `activation_id`), requires Lag Compensation OFF (`movement_prediction !== true`), mutually exclusive with commands/tasks/play/defense, and auto-disarms on session change, disconnect, death/ghost, `dst_stop`, or local manual operator takeover.
+  - [mod/modmain.lua](../mod/modmain.lua) (`0.19.65`): Separate 10 Hz `rl_policy` executor using native `SendRPCToServer` calls (`DirectWalking`, targeted `LeftClick(ACTIONS.ATTACK, noforce=true)` + melee `AttackButton` chaining + `StopControl(CONTROL_ATTACK)` without targeting neutral thulecite walls, 2-step `rope -> footballhat`, 2-step `EQUIP torch -> RightClick(TOSS)`, spare-helmet auto-equip, full-inventory cursor overflow clearing via `RPC.EquipActiveItem` / `RPC.ReturnActiveItem`, ground-lantern refuel radius refresh, manual input revocation, generation-guarded callbacks, and bounded `1.0s` inference-outage movement release).
+  - [scripts/run-rl-arena.mjs](../scripts/run-rl-arena.mjs): Automated live trial runner (validates checkpoint digest & sim locks before touching saves, archives previous saves under `claimServerStorage` lease before restoring Day 9.74 checkpoint, verifies owned native Caves `world_id` & `players === 1` + `expected_session` before arming, monitors inference step progress, detects `minotaurchest.opened` separately from kill, and verifies graceful save-and-shutdown of both shards).
+- **Verified `rev 7` Simulator Physics Fix ([sim/dst-ag-sim](../sim/dst-ag-sim)):**
+  - `SIM_SEMANTICS_REV = 7`, `engine_fingerprint = 0x740b_494f_2ede_c74d`, `obs_schema_hash = 0x1450_6574_103c_945d` (unchanged).
+  - Modeled real DST burning-AG fire proximity damage surfaced in Live Trial #4 (`standardcomponents.lua` `MakeLargePropagator`, `propagator.lua`, `health.lua:DoFireDamage`): `3.0u` damage range, `3.875` unarmored HP/s (`7.75 * 0.5` PvP mod) after `1.0s` `fire_timestart` (elapsed clock kept running during `<1.5s` short retreats), `1.5s` decay reset. Verified by `truth_gate_21_burning_ag_fire_proximity_damage`.
+- **Full Automated Test Suites (ALL PASSING on native Windows PC + RTX 3070):**
+  - **Rust (`cargo test --release`):** **21/21 passed** (3 lib + 2 parity + 16 truth_gate).
+  - **Python + CUDA (`unittest discover -s sim/train`):** **32/32 passed** (`torch 2.14.1+cu126`, CUDA True on RTX 3070).
+  - **Node + Installed-Game Lua (`npm test`):** **732 passed, 0 failed, 2 expected Windows symlink skips** (`372.3s`, all 31 test files including `mod-gameplay.lua`, `demo-record.test.mjs`, and `tools.test.mjs`).
+
+### Live Steam DST RL Trials Ledger (Real Windows Steam Build 768736, Lag Comp OFF, `combat.lua` DISARMED)
+
+All 6 live trials restored from immutable Day 9.74 World 7 checkpoint (`.local/guardian-fight-checkpoint/dst-dev`) with passive 20 Hz `source="bot"` traces in `.local/human-demos/` (gitignored):
+
+| Trial | Trace | Model (`arch`) | Mod | Duration | Highlights & Findings |
+|---|---|---|---|---:|---|
+| #1 | `rl-r5mps-trial-01.jsonl` | `b768v6_r5_mps` (`MLP-256`) | `0.19.63` | 118s (aborted) | Surfaced `AttackButton` non-closing/wall-targeting & 1-slot `4.3 Hz` throttle -> fixed with targeted `LeftClick(ATTACK)` + 2-slot pipelining (`9.1 Hz`). |
+| #2 | `rl-r5mps-trial-02.jsonl` | `b768v6_r5_mps` (`MLP-256`) | `0.19.63` | 179.3s | `~3,038` est. dmg, `3` Crawler kills, `13` P1 stuns; surfaced ground-lantern `obs[15]` nil drop & craft RTT cancel -> fixed. |
+| #3 | `rl-r5mps-trial-03.jsonl` | `b768v6_r5_mps` (`MLP-256`) | `0.19.63` | 281.5s | `0` dark frames, `15` P1 stuns, `2` live 2-step `rope -> footballhat` crafts; surfaced full-inventory `active_item` cursor overflow deadlock -> fixed in `0.19.64`. |
+| #4 | `rl-r5mps-trial-04.jsonl` | `b768v6_r5_mps` (`MLP-256`) | `0.19.64` | 349.5s | `135` swings (`18` P1 stuns, `~3.5–3.8k` est. dmg), `3` Crawler kills, `2` Glow Berries eaten, `0` Charlie hits, `ReturnActiveItem` `8×` clean. **Surfaced `rev 7` sim gap:** lost `27` unarmored HP standing `<3.0u` from burning AG. |
+| #5 | `rl-gru256-trial-01.jsonl` | `gru256_v7_dagger_r2` (`GRU-256`) | `0.19.64` | 215.3s | **`0` AG hits for first `181.9s`**, `14` P1 stuns, `2` shadow kills (`crawlinghorror` + `terrorbeak`), `2` Glow Berries, `2` hats crafted + auto-equipped, **`1` live `TOSS_TORCH`**, only `1 HP` fire dmg (down from `27 HP`). |
+| #6 | `rl-gru256-trial-02.jsonl` | `gru256_v7_polish` (`GRU-256`) | `0.19.64` | **420.6s** | Longest live neural-net run (`7m01s`, `6,310` frames, `1,700` RPCs): `22` P1 stuns, **`~3,938` direct dmg (1 swing shy of Phase 2)**, **`192.2s` straight with `0` AG hits**, `3` Crawler kills, `0` Charlie hits, survived `72.3s` at `1 HP`. |
+
+**Honest live ledger:** **0 live RL Ancient Guardian kills yet** (real gameplay outcome = `wilson_died` on trials #2–#6; trial #1 operator-aborted). Both `MLP-256` and `GRU-256` demonstrate coherent pillar-baited stuns, shadow kills, 2-step helmet crafting, glowberry timing, and zero Charlie deaths under real 200ms Lag-Comp-OFF DST.
+
+### RTX 3070 `GRU-256` Throughput Benchmark & `rev 7` Training Ledger (`n=100` Day 9.74 Val @ 200ms RTT)
+
+- **RTX 3070 `GRU-256` CUDA throughput (`rev 7`, 12 Rust threads):**
+  - `N=512, rollout=auto (cpu)`: `24,259 SPS` (`407 MB` VRAM)
+  - `N=512, rollout=train (cuda)`: `30,315 SPS` (`+25%`)
+  - `N=1024, rollout=train (cuda), ppo_epochs=4, mb=16`: `41,542 SPS` (`473 MB` VRAM)
+  - `N=1024, rollout=train (cuda), ppo_epochs=2, mb=8`: **`65k–91k SPS`** (`~111k SPS` during critic warmup, `<500 MB` VRAM).
+- **On-policy DAgger vs Offline BC (`sim/train/distill_gru.py`):**
+  - Offline BC from `140` harvested clean `rev 6` wins (`512,909` steps) dropped stochastic Win `21.9% -> 6.2%` (`entM=0.743`) due to covariate shift and `init_h=None` boundary mismatch.
+  - On-policy DAgger KL distillation (`dagger_distill_to_gru`, `80` rounds = `5.2M` steps in `96.5s` on RTX 3070) hit **`kl=0.0158, mv_acc=96.7%, vb_acc=98.6%`**, matching the teacher on stochastic rollouts (`21.9%` Win / `31.2%` Kill / `8,472` Dmg).
+
+| Run (`rev 7` eval, `n=100` val) | Arch | Steps | Best Upd | Overall Win / Kill | Spiders=ON Win / Kill | Spiders=OFF Win / Kill | Phase 2 | Mean AG Dmg | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `b768v6_r5_mps` (teacher on `rev 7`) | `MLP-256` | 150M (`rev 6`) | `2289` | `24.0% / 27.0%` | `22.0% / 24.0%` | `26.0% / 30.0%` | `99%` | `8,262` | Prior `rev 6` teacher evaluated on `rev 7`. |
+| `gru256_v7_dagger` (DAgger init) | `GRU-256` | `5.2M` KL | `80` | `16.0% / 21.0%` | `14.0% / 18.0%` | `18.0% / 24.0%` | `99%` | `7,962` | `96.7%` move / `98.6%` verb teacher agreement. |
+| `gru256_v7_dagger_r1` | `GRU-256` | `63M` PPO | `160` | `19.0% / 21.0%` | `16.0% / 18.0%` | `22.0% / 24.0%` | `98%` | `7,814` | Collapsed after `upd 160` when `CRAFT_FOOTBALLHAT` decayed to `0%` (`86%` bare-head deaths). |
+| **`gru256_v7_dagger_r2`** | **`GRU-256`** | **`105M` PPO** | **`320`** | **`23.0% / 26.0%`** | **`16.0% / 16.0%`** | **`30.0% / 36.0%`** | **`99%`** | **`7,631`** | **Best `GRU-256` overall & Spiders=OFF (`30%/36%` beats teacher `26%/30%`);** tentacle hits cut `3.16 -> 1.9/ep`. Later dipped from `hp_heal=0.022` raw Blue Cap sanity crash. |
+| `gru256_v7_polish` | `GRU-256` | `80M` PPO | `420` | `19.0% / 22.0%` | `8.0% / 10.0%` | `30.0% / 34.0%` | `99%` | `7,759` | Clean utility profile (`hp_heal=0.0`, `hat_craft_bonus=0.12x2`, `hats=1.5`, `torches=2.7`, `tn=1.4–2.2`). |
+
+### Key Next Steps
+1. **Verify `0.19.65` live & push `GRU-256` past 50%+ Win Rate on RTX 3070:**
+   - Focus next CUDA PPO push on `Spiders=ON` survivability (currently the main gap: `16%` vs `30%` Spiders=OFF on `gru256_v7_dagger_r2/best.pt`), keeping `hp_heal_coef = 0.0`, `hat_craft_bonus = 0.12–0.25 × 2`, and low `ent_move / ent_verb`.
+   - Investigate real-vs-sim P1 DPS gap (live trials hit `~3.5–3.9k` dmg in `350–420s` vs sim P2 entry in `~110–140s`): compare live `.local/human-demos/rl-gru256-trial-02.jsonl` side-by-side in `sim/viewer/index.html` to check whether live AG melee window / pillar-stun positioning / 10 Hz vs 30 Hz cadence is costing 1–2 swings per stun.
+
+---
+
 ## Rust Ancient Guardian Simulator, Hybrid GPU PPO & Live Sim-to-Real Transition (December 23, 2026)
 
 **Work is transitioning from macOS Apple Silicon training back to the native

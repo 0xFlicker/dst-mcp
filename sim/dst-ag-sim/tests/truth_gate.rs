@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0xb468_db85_b76a_55fc;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x740b_494f_2ede_c74d;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -886,6 +886,12 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut p_ts = base.clone();
     p_ts.player.torch_skill = !p_ts.player.torch_skill;
     assert_ne!(h0, p_ts.state_hash(), "state_hash must cover player.torch_skill");
+    let mut p_fe = base.clone();
+    p_fe.player.fire_exposure_secs = 0.5;
+    assert_ne!(h0, p_fe.state_hash(), "state_hash must cover player.fire_exposure_secs");
+    let mut p_fc = base.clone();
+    p_fc.player.fire_cooldown_secs = 0.5;
+    assert_ne!(h0, p_fc.state_hash(), "state_hash must cover player.fire_cooldown_secs");
 }
 
 // ---------------------------------------------------------------------------
@@ -4174,4 +4180,77 @@ fn ag_charge_cooldown_pillar_sliding_and_run_cap_regressions() {
         }
         assert!(stunned, "AG should eventually collide with the adjacent ready rock along the solid surface");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Truth Gate #21 — Burning-AG Fire Proximity Damage (rev 7, Live Trial #4)
+// ---------------------------------------------------------------------------
+#[test]
+fn truth_gate_21_burning_ag_fire_proximity_damage() {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::zero();
+    cfg.spawn_spiders = false;
+    let mut env = ArenaEnv::new(cfg, 701);
+    env.shadow_pop_cd = 999.0;
+    env.ag.state = AgState::StunLoop;
+    env.ag.stun_target_ticks = 600;
+    env.ag.x = -634.0;
+    env.ag.z = 562.0;
+    env.ag.ignite();
+    env.player.x = -634.0;
+    env.player.z = 562.0 - 2.5; // 2.5u < AG_FIRE_DAMAGE_RANGE (3.0u)
+    env.player.hp = 150.0;
+    let helm0 = env.player.head_durability;
+
+    // First 0.9s (27 ticks <= 1.0s fire_timestart): zero fire damage.
+    for _ in 0..27 {
+        env.step_single_tick();
+    }
+    assert!((env.player.hp - 150.0).abs() < 1e-3, "Must respect 1.0s fire_timestart warmup");
+
+    // Next 3.0s (90 ticks) standing at 2.5u from burning AG: ~11.6 HP unarmored fire damage!
+    for _ in 0..90 {
+        env.step_single_tick();
+    }
+    let dmg = 150.0 - env.player.hp;
+    assert!(
+        dmg > 10.0 && dmg < 13.0,
+        "Expected ~11.6 unarmored fire dmg over 3s inside 3.0u, got {dmg:.2}"
+    );
+    assert!(
+        (env.player.head_durability - helm0).abs() < 1e-4,
+        "Fire proximity damage must bypass football helmet armor!"
+    );
+
+    // Step back to 3.5u (>= 3.0u) for 2.0s (60 ticks): zero additional damage and exposure resets.
+    let hp_before_safe = env.player.hp;
+    env.player.z = 562.0 - 3.5;
+    for _ in 0..60 {
+        env.step_single_tick();
+    }
+    assert!(
+        (env.player.hp - hp_before_safe).abs() < 1e-4,
+        "Must take zero fire damage at >= 3.0u"
+    );
+    assert_eq!(env.player.fire_exposure_secs, 0.0, "fire_exposure_secs must clear after 1.5s out of fire");
+
+    // Re-enter for 0.5s (15t), step out for 0.8s (24t < 1.5s cooldown), then re-enter:
+    // warmup clock keeps running during short retreats (Klei health.lua:DoFireDamage),
+    // so elapsed exposure is 1.3s > 1.0s and damage starts immediately on re-entry!
+    env.player.z = 562.0 - 2.5;
+    for _ in 0..15 {
+        env.step_single_tick();
+    }
+    assert!((env.player.hp - hp_before_safe).abs() < 1e-4, "0.5s exposure must still be inside 1.0s warmup");
+    env.player.z = 562.0 - 3.5;
+    for _ in 0..24 {
+        env.step_single_tick();
+    }
+    assert!((env.player.hp - hp_before_safe).abs() < 1e-4, "Must take zero fire damage during 0.8s retreat");
+    env.player.z = 562.0 - 2.5;
+    env.step_single_tick();
+    assert!(
+        env.player.hp < hp_before_safe - 0.05,
+        "Re-entering fire after 0.5s in + 0.8s out must take damage immediately (elapsed 1.3s > 1.0s warmup)"
+    );
 }

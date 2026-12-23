@@ -1,0 +1,340 @@
+"""Unit & loopback HTTP tests for `FrameObsTracker` and `sim.train.live_policy`."""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from sim.train import MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS
+from sim.train.dataset import (
+    FrameObsTracker,
+    V_CRAFT_HAT,
+    V_DROP_LANTERN,
+    V_EQUIP_LANTERN,
+    V_OPEN_CHEST,
+    V_PICKUP_LANTERN,
+    V_REFUEL_LANTERN,
+    _build_segment_transitions,
+    quantize_dir,
+)
+from sim.train.live_policy import (
+    LivePolicyEngine,
+    create_policy_http_server,
+    move_dir_to_vec,
+)
+from sim.train.model import ActorCritic, save_checkpoint
+
+
+def _sample_frame(
+    *,
+    session: str = "dst-sess-1",
+    sim_t: float = 10.0,
+    lc: str = "in_game",
+    px: float = -636.0,
+    pz: float = 544.0,
+    hands: str = "hambat",
+    grass_cnt: int = 10,
+    rope_cnt: int = 0,
+    skin_cnt: int = 3,
+    chest: bool = False,
+    chest_tentacle: bool = False,
+    rpcs: list[dict] | None = None,
+) -> dict:
+    tentacles = (
+        [{"id": "901", "prefab": "bigshadowtentacle", "x": px + 1.0, "z": pz, "anim": "atk_pre", "atk": True}]
+        if chest_tentacle
+        else []
+    )
+    loot = [{"id": "999", "prefab": "minotaurchest", "x": px + 1.0, "z": pz}] if chest else []
+    return {
+        "session": session,
+        "sim_t": sim_t,
+        "lc": lc,
+        "p": {
+            "x": px,
+            "z": pz,
+            "rot": 0.0,
+            "hp": 140.0,
+            "hun": 145.0,
+            "san": 32.0,
+            "mv": False,
+            "busy": False,
+            "atk": False,
+            "lit": True,
+            "lval": 0.8,
+            "anim": "idle_loop",
+            "hands": hands,
+            "hands_pct": 0.39,
+            "head": "footballhat",
+            "head_pct": 0.8,
+            "hats": 2,
+            "hambat_pct": 0.39,
+            "lantern_pct": 0.79,
+            "torch_cnt": 1,
+            "glow_cnt": 2,
+            "blue_cnt": 3,
+            "bulb_cnt": 18,
+            "grass_cnt": grass_cnt,
+            "rope_cnt": rope_cnt,
+            "twigs_cnt": 19,
+            "skin_cnt": skin_cnt,
+        },
+        "ag": {
+            "id": "3001",
+            "x": px + 8.0,
+            "z": pz,
+            "rot": 180.0,
+            "anim": "paw_loop",
+            "frame": 5,
+            "p2": False,
+            "atk": False,
+            "dead": False,
+            "dist": 8.0,
+        },
+        "pillars": [
+            {"id": "4001", "prefab": "pillar_ruins", "x": -646.07, "y": 0.0, "z": 550.06, "anim": "idle1", "barrier": True},
+        ],
+        "shadows": [],
+        "tentacles": tentacles,
+        "lights": [
+            {"id": "5001", "prefab": "flower_cave", "x": px, "z": pz, "r": 11.58},
+        ],
+        "loot": loot,
+        "rpcs": rpcs or [],
+    }
+
+
+class LivePolicyTests(unittest.TestCase):
+    def test_move_dir_roundtrip_and_dst_unit_circle_limit(self) -> None:
+        self.assertEqual(move_dir_to_vec(0), (0.0, 0.0))
+        for m in range(1, MOVE_ACTIONS):
+            dx, dz = move_dir_to_vec(m)
+            self.assertLess(dx * dx + dz * dz, 1.01)
+            self.assertGreater(dx * dx + dz * dz, 0.99)
+            self.assertEqual(quantize_dir(dx, dz), m)
+
+    def test_frame_obs_tracker_rope_craft_and_chest_clear_masks(self) -> None:
+        tr = FrameObsTracker()
+        # With 0 grass and 1 rope + 1 pigskin, CRAFT_FOOTBALLHAT remains legal.
+        res1 = tr.extract_frame(_sample_frame(grass_cnt=0, rope_cnt=1, skin_cnt=1))
+        self.assertEqual(res1.obs.shape, (OBS_DIM,))
+        self.assertEqual(res1.verb_mask.shape, (VERB_ACTIONS,))
+        self.assertEqual(int(res1.verb_mask[V_CRAFT_HAT]), 1)
+        self.assertEqual(int(res1.verb_mask[V_OPEN_CHEST]), 0)
+
+        # Chest blocked by tentacle -> illegal; clear chest within 2.8u -> legal.
+        res2 = tr.extract_frame(_sample_frame(sim_t=10.1, chest=True, chest_tentacle=True))
+        self.assertEqual(int(res2.verb_mask[V_OPEN_CHEST]), 0)
+        res3 = tr.extract_frame(_sample_frame(sim_t=10.2, chest=True, chest_tentacle=False))
+        self.assertEqual(int(res3.verb_mask[V_OPEN_CHEST]), 1)
+
+    def test_lantern_verbs_masked_when_missing_vs_empty_carried_vs_ground(self) -> None:
+        tr = FrameObsTracker()
+        # 1. Missing lantern (lantern_pct=None, no ground lantern, not in hands) -> DROP/REFUEL/EQUIP/PICKUP all 0
+        f_missing = _sample_frame(sim_t=1.0, hands="hambat")
+        f_missing["p"]["lantern_pct"] = None
+        r_miss = tr.extract_frame(f_missing)
+        self.assertEqual(int(r_miss.verb_mask[V_DROP_LANTERN]), 0)
+        self.assertEqual(int(r_miss.verb_mask[V_REFUEL_LANTERN]), 0)
+        self.assertEqual(int(r_miss.verb_mask[V_EQUIP_LANTERN]), 0)
+        self.assertEqual(int(r_miss.verb_mask[V_PICKUP_LANTERN]), 0)
+
+        # 2. Carried empty lantern (lantern_pct=0.0, bulbs>0) -> DROP=1, REFUEL=1, EQUIP=0
+        f_empty = _sample_frame(sim_t=1.1, hands="hambat")
+        f_empty["p"]["lantern_pct"] = 0.0
+        r_empty = tr.extract_frame(f_empty)
+        self.assertEqual(int(r_empty.verb_mask[V_DROP_LANTERN]), 1)
+        self.assertEqual(int(r_empty.verb_mask[V_REFUEL_LANTERN]), 1)
+        self.assertEqual(int(r_empty.verb_mask[V_EQUIP_LANTERN]), 0)
+
+        # 3. Distant ground lantern (d=8u > 3.2u) -> DROP=0, PICKUP=0, REFUEL=0
+        f_far_gl = _sample_frame(sim_t=1.2, hands="hambat")
+        f_far_gl["p"]["lantern_pct"] = 0.5
+        f_far_gl["lights"].append({"id": "7001", "prefab": "lantern", "x": -628.0, "z": 544.0, "r": 4.0})
+        r_far = tr.extract_frame(f_far_gl)
+        self.assertEqual(int(r_far.verb_mask[V_DROP_LANTERN]), 0)
+        self.assertEqual(int(r_far.verb_mask[V_PICKUP_LANTERN]), 0)
+        self.assertEqual(int(r_far.verb_mask[V_REFUEL_LANTERN]), 0)
+
+        # 4. Near ground lantern (d=1.5u <= 3.2u, pct=0.5) -> PICKUP=1, REFUEL=1, DROP=0
+        f_near_gl = _sample_frame(sim_t=1.3, hands="hambat")
+        f_near_gl["p"]["lantern_pct"] = 0.5
+        f_near_gl["lights"].append({"id": "7001", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 4.0})
+        r_near = tr.extract_frame(f_near_gl)
+        self.assertEqual(int(r_near.verb_mask[V_DROP_LANTERN]), 0)
+        self.assertEqual(int(r_near.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_near.verb_mask[V_REFUEL_LANTERN]), 1)
+
+    def test_frame_obs_tracker_matches_dataset_segment_builder(self) -> None:
+        frames = [
+            _sample_frame(sim_t=1.0 + i * 0.05, px=-636.0 + i * 0.1, rpcs=[{"rpc": "DirectWalking", "x": 1.0, "z": 0.0}] if i == 0 else [])
+            for i in range(12)
+        ]
+        obs_l, _, _, mask_l, _, _, _ = _build_segment_transitions(frames, 0, "unit.jsonl")
+        self.assertGreaterEqual(len(obs_l), 3)
+        tr = FrameObsTracker()
+        r0 = tr.extract_frame(frames[0])
+        np.testing.assert_allclose(r0.obs, obs_l[0], atol=1e-6)
+        np.testing.assert_array_equal(r0.verb_mask, mask_l[0])
+
+    def test_gru_hidden_state_evolves_and_resets_on_session_time_ghost_and_manual(self) -> None:
+        torch.manual_seed(7)
+        model = ActorCritic(hidden_dim=64, arch="gru")
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "gru_test.pt"
+            save_checkpoint(ckpt, model, metadata={"stage": "unit"})
+            eng = LivePolicyEngine.from_checkpoint(ckpt, device="cpu", deterministic=True)
+
+            out1 = eng.step(_sample_frame(session="s1", sim_t=10.0))
+            self.assertTrue(out1["ok"] and out1["active"])
+            self.assertEqual(out1["episode_id"], 0)
+            self.assertEqual(out1["step"], 1)
+            h1 = eng.h_actor.clone()
+            self.assertGreater(float(h1.abs().sum().item()), 0.0)
+
+            out2 = eng.step(_sample_frame(session="s1", sim_t=10.1))
+            self.assertEqual(out2["step"], 2)
+            self.assertFalse(torch.allclose(h1, eng.h_actor))
+            h2 = eng.h_actor.clone()
+
+            # Minor (<1s) out-of-order pipelined packet is ignored without resetting GRU hidden state.
+            out_stale = eng.step(_sample_frame(session="s1", sim_t=10.0))
+            self.assertFalse(out_stale["active"])
+            self.assertTrue(out_stale.get("stale"))
+            self.assertEqual(eng.episode_id, 0)
+            self.assertEqual(eng.episode_steps, 2)
+            self.assertTrue(torch.allclose(h2, eng.h_actor))
+
+            # Genuine (>1s) backward sim_t triggers automatic episode + hidden-state reset.
+            out3 = eng.step(_sample_frame(session="s1", sim_t=1.0))
+            self.assertEqual(out3["episode_id"], 1)
+            self.assertEqual(out3["step"], 1)
+
+            # Session change triggers automatic reset.
+            out4 = eng.step(_sample_frame(session="s2", sim_t=2.0))
+            self.assertEqual(out4["episode_id"], 2)
+            self.assertEqual(out4["step"], 1)
+
+            # Non-in_game lifecycle returns inactive STOP/NONE and resets hidden state.
+            out_ghost = eng.step(_sample_frame(session="s2", sim_t=2.1, lc="ghost"))
+            self.assertFalse(out_ghost["active"])
+            self.assertEqual(out_ghost["move"], 0)
+            self.assertEqual(out_ghost["verb"], 0)
+            self.assertEqual(float(eng.h_actor.abs().sum().item()), 0.0)
+
+            # Explicit reset increments episode_id and zeroes hidden state.
+            eng.step(_sample_frame(session="s2", sim_t=3.0))
+            rst = eng.reset()
+            self.assertTrue(rst["ok"])
+            self.assertEqual(float(eng.h_actor.abs().sum().item()), 0.0)
+
+    def test_same_frame_rpc_and_inventory_delta_confirms_glowberry_immediately(self) -> None:
+        torch.manual_seed(13)
+        model = ActorCritic(hidden_dim=32, arch="mlp")
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "mlp_glow.pt"
+            save_checkpoint(ckpt, model, metadata={"stage": "unit"})
+            eng = LivePolicyEngine.from_checkpoint(ckpt, device="cpu", deterministic=True)
+            f1 = _sample_frame(session="s1", sim_t=10.0)
+            f1["p"]["glow_cnt"] = 2
+            eng.step(f1)
+            self.assertEqual(eng.tracker.glow_rem, 0.0)
+
+            # Next frame carries BOTH the batched EAT(wormlight_lesser) RPC AND the already-decremented glow_cnt=1!
+            f2 = _sample_frame(
+                session="s1",
+                sim_t=10.1,
+                rpcs=[{"rpc": "UseItemFromInvTile", "action": "EAT", "item": {"prefab": "wormlight_lesser"}}],
+            )
+            f2["p"]["glow_cnt"] = 1
+            eng.step(f2)
+            self.assertAlmostEqual(eng.tracker.glow_rem, 60.0, places=3)
+
+            # Out-of-order pipelined case: newer frame (t=80.1) arrives first with glow_cnt=0,
+            # then older frame (t=80.0) arrives carrying the batched EAT RPC -> still confirms glowberry!
+            eng.reset()
+            g1 = _sample_frame(session="s1", sim_t=79.9)
+            g1["p"]["glow_cnt"] = 1
+            eng.step(g1)
+            g_newer = _sample_frame(session="s1", sim_t=80.1)
+            g_newer["p"]["glow_cnt"] = 0
+            eng.step(g_newer)
+            self.assertEqual(eng.tracker.glow_rem, 0.0)
+            g_older = _sample_frame(
+                session="s1",
+                sim_t=80.0,
+                rpcs=[{"rpc": "UseItemFromInvTile", "action": "EAT", "item": {"prefab": "wormlight_lesser"}}],
+            )
+            g_older["p"]["glow_cnt"] = 1
+            out_stale = eng.step(g_older)
+            self.assertTrue(out_stale.get("stale"))
+            self.assertGreater(eng.tracker.glow_rem, 59.0)
+
+    def test_checkpoint_loads_and_serves_loopback_http(self) -> None:
+        torch.manual_seed(11)
+        model = ActorCritic(hidden_dim=64, arch="mlp")
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "mlp_http_test.pt"
+            save_checkpoint(ckpt, model, metadata={"stage": "unit"})
+            eng = LivePolicyEngine.from_checkpoint(ckpt, device="cpu", deterministic=True)
+            self.assertEqual(eng.model.arch, "mlp")
+
+            srv = create_policy_http_server(eng, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # 1. GET /health
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(health["ok"])
+                    self.assertEqual(health["obs_dim"], OBS_DIM)
+                    self.assertEqual(Path(health["ckpt_resolved"]).resolve(), ckpt.resolve())
+                    self.assertTrue(isinstance(health["ckpt_sha256"], str) and len(health["ckpt_sha256"]) == 64)
+
+                # 2. POST /act
+                payload = json.dumps(_sample_frame(sim_t=5.0)).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/act",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    act = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(act["ok"] and act["active"])
+                    self.assertIn(act["move"], range(MOVE_ACTIONS))
+                    self.assertIn(act["verb"], act["legal_verbs"])
+
+                # 3. POST /reset
+                req_r = urllib.request.Request(f"http://127.0.0.1:{port}/reset", data=b"{}", method="POST")
+                with urllib.request.urlopen(req_r, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+                # 4. Reject browser Origin header with 403
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/health",
+                    headers={"Origin": "https://evil.example"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_bad, timeout=3)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

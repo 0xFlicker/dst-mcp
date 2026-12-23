@@ -1234,3 +1234,49 @@ installed adapter **`0.19.61`** (`mod/modmain.lua` SHA-256 prefix `33a83c52494d7
      in pure-JS Fengari on both `HEAD` and this branch). Live verification of
      `0.19.62` is pending the operator's first recorded arena session. See
      [HANDOFF.md](docs/HANDOFF.md) for full lessons learned and next steps.
+
+## Live RL Policy Bridge, `rev 7` Sim Fix & RTX 3070 `GRU-256` Trials (2026-12-23)
+
+Transitioned from macOS `9d22a8b` to native Windows PC (RTX 3070 + Steam build
+768736, **Lag Compensation OFF**, `mod/scripts/dst_mcp/combat.lua` completely
+untouched at SHA-256 `53f0e02f5675beea...`).
+
+* **Live RL Bridge (`mod 0.19.63 -> 0.19.65`, `dst_rl_policy`, `live_policy.py`, `run-rl-arena.mjs`):**
+  * Runs trained `MLP-256` / `GRU-256` checkpoints directly on real Steam DST via
+    client-visible 196-float `FrameObsTracker` observations and native
+    `SendRPCToServer` calls while passively recording 20 Hz `source="bot"` traces
+    into `.local/human-demos/`.
+  * Six live Steam DST trials from the immutable Day 9.74 World 7 checkpoint
+    (`rl-r5mps-trial-01..04.jsonl`, `rl-gru256-trial-01..02.jsonl`, all on
+    `0.19.63–0.19.64`, **0 live kills yet**):
+    * Trial #4 (`b768v6_r5_mps`, `349.5s`, `0.19.64`): `135` swings (`18` P1
+      stuns, `~3.5–3.8k` est. dmg), `3` Crawler kills, `2` Glow Berries, `0`
+      Charlie hits, `ReturnActiveItem` cursor-overflow recovery `8×`. Surfaced a
+      verified sim gap: Wilson lost `27` unarmored HP standing `<3.0u` from a
+      torch-ignited AG.
+    * Trial #5 (`gru256_v7_dagger_r2`, `215.3s`, `0.19.64`): `0` AG hits for the
+      first `181.9s`, `14` P1 stuns, `2` shadow kills (`crawlinghorror` +
+      `terrorbeak`), `2` hats crafted + auto-equipped, `1` live `TOSS_TORCH`,
+      only `1 HP` fire proximity damage.
+    * Trial #6 (`gru256_v7_polish`, `420.6s`, `0.19.64`): longest live neural
+      run (`7m01s`, `6,310` frames, `1,700` RPCs), `22` P1 stuns, `~3,938`
+      direct dmg (1 swing shy of Phase 2), `192.2s` straight with `0` AG hits,
+      `3` Crawler kills, `0` Charlie hits, survived `72.3s` at `1 HP`.
+* **Simulator `rev 7` (`0x740b_494f_2ede_c74d`):** Added verified Klei
+  `MakeLargePropagator` / `DoFireDamage` burning-AG proximity fire damage
+  (`3.0u`, `3.875` unarmored HP/s after `1.0s` warmup with elapsed clock running
+  during `<1.5s` retreats, `1.5s` reset decay) + `truth_gate_21`.
+* **`GRU-256` Distillation & RTX 3070 CUDA PPO:**
+  * On-policy DAgger KL distillation (`sim/train/distill_gru.py`, `96.5s` on RTX
+    3070) matched the `MLP-256` teacher (`mv_acc=96.7%`, `vb_acc=98.6%`, `21.9%`
+    stochastic Win) vs `6.2%` for offline BC.
+  * Best `rev 7` `GRU-256` checkpoint (`gru256_v7_dagger_r2/best.pt`, `41.9M`
+    steps @ `65k–91k SPS` on RTX 3070): **`23.0% Win / 26.0% Kill / 99.0% P2`**
+    (`30.0% Win / 36.0% Kill` Spiders=OFF, beating `MLP-256`'s `26%/30%`,
+    `16%/16%` Spiders=ON).
+* **Verification & Review:** Passed multi-round Codex code review (`0.19.65`
+  modmain SHA-256 `040ea525c4c819c1...`, installed locally; live verification of
+  `0.19.65` safety updates pending next live run). Full test suites pass:
+  **21/21 Rust**, **32/32 Python+CUDA**, and **732 passed / 0 failed / 2 Windows
+  symlink skips** in `npm test` (`372.3s`). All local DST/server/bridge/policy
+  processes stopped cleanly.

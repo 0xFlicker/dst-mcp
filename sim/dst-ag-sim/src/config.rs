@@ -33,7 +33,11 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   105-tick (3.5s) max `Charge` run duration (`5.0s MAX_CHASE_TIME - 1.5s paw_loop`).
 /// - rev 6: resolve solid cooldown-pillar contact before testing ready cave-in/pillar hits
 ///   so simultaneous contact never leaves AG embedded in a solid cooldown pillar.
-pub const SIM_SEMANTICS_REV: u32 = 6;
+/// - rev 7: model burning-AG `MakeLargePropagator` fire proximity damage on Wilson
+///   (`damagerange=3.0u`, `heatoutput * pvp_damagemod = 3.875` unarmored HP/s after
+///   `1.0s` `fire_timestart`, `1.5s` out-of-range decay), verified against `propagator.lua`,
+///   `health.lua`, and Live Trial #4 (`rl-r5mps-trial-04.jsonl`).
+pub const SIM_SEMANTICS_REV: u32 = 7;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -250,6 +254,10 @@ pub const AG_BURN_SECS: f32 = 10.0; // MakeLargeBurnableCharacter burntime = 10 
 pub const AG_BURN_DELAY_SECS: f32 = 1.0; // health.fire_timestart = 1 (components/health.lua)
 pub const AG_BURN_DPS: f32 = 7.75; // MakeLargePropagator heatoutput = 6..9.5 midpoint
 pub const AG_BURN_LIGHT_RADIUS: f32 = 4.0; // FXLevel 3 fire radius = 4 (prefabs/fire.lua)
+pub const AG_FIRE_DAMAGE_RANGE: f32 = 3.0; // MakeLargePropagator damagerange = 3 (standardcomponents.lua)
+pub const AG_FIRE_PLAYER_DPS: f32 = AG_BURN_DPS * 0.5; // heatoutput * PVP_DAMAGE_MOD(0.5) = 3.875 unarmored HP/s (propagator.lua)
+pub const PLAYER_FIRE_TIMESTART_SECS: f32 = 1.0; // Health.fire_timestart = 1 (components/health.lua)
+pub const PLAYER_FIRE_DECAY_SECS: f32 = 1.5; // Health:OnUpdate clears takingfiredamage after 1.5s out of fire
 
 pub const AG_PAW_LOOP_TICKS: u32 = 45; // SGminotaur run_start SetTimeout(1.5) = 45t
 pub const AG_CHARGE_MAX_DIST: f32 = 25.0; // minotaurbrain.lua MAX_CHARGE_DIST = 25
@@ -602,6 +610,10 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_BURN_DELAY_SECS.to_bits() as u64);
     mix(&mut h, AG_BURN_DPS.to_bits() as u64);
     mix(&mut h, AG_BURN_LIGHT_RADIUS.to_bits() as u64);
+    mix(&mut h, AG_FIRE_DAMAGE_RANGE.to_bits() as u64);
+    mix(&mut h, AG_FIRE_PLAYER_DPS.to_bits() as u64);
+    mix(&mut h, PLAYER_FIRE_TIMESTART_SECS.to_bits() as u64);
+    mix(&mut h, PLAYER_FIRE_DECAY_SECS.to_bits() as u64);
     mix(&mut h, AG_PAW_LOOP_TICKS as u64);
     mix(&mut h, AG_MELEE_HIT_TICKS as u64);
     mix(&mut h, AG_MELEE_DUR_TICKS as u64);

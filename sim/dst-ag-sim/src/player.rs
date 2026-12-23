@@ -124,6 +124,9 @@ pub struct Player {
     pub charlie_has_struck: bool,
     pub charlie_hits: u32,
     pub dark_ticks: u32,
+    /// `health.lua` fire proximity tracking (`fire_timestart = 1.0s`, `1.5s` reset delay).
+    pub fire_exposure_secs: f32,
+    pub fire_cooldown_secs: f32,
 
     pub last_verb: VerbAction,
     pub dead: bool,
@@ -199,6 +202,8 @@ impl Player {
             charlie_has_struck: false,
             charlie_hits: 0,
             dark_ticks: 0,
+            fire_exposure_secs: 0.0,
+            fire_cooldown_secs: 0.0,
             last_verb: VerbAction::None,
             dead: false,
         }
@@ -607,6 +612,30 @@ impl Player {
             if self.hp <= 0.0 {
                 self.dead = true;
                 return false;
+            }
+        }
+
+        // Burning-AG fire proximity damage (`propagator.lua` + `health.lua:DoFireDamage`):
+        // Unarmored fire DPS (3.875 HP/s) when standing < 3.0u from burning AG after 1.0s warmup.
+        let in_ag_fire = match ag_fire {
+            Some((fx, fz)) => dist(self.x, self.z, fx, fz) < AG_FIRE_DAMAGE_RANGE,
+            None => false,
+        };
+        if in_ag_fire {
+            self.fire_exposure_secs += dt;
+            self.fire_cooldown_secs = PLAYER_FIRE_DECAY_SECS;
+            if self.fire_exposure_secs > PLAYER_FIRE_TIMESTART_SECS {
+                self.hp = (self.hp - AG_FIRE_PLAYER_DPS * dt).max(0.0);
+                if self.hp <= 0.0 {
+                    self.dead = true;
+                    return false;
+                }
+            }
+        } else if self.fire_cooldown_secs > 0.0 {
+            self.fire_exposure_secs += dt;
+            self.fire_cooldown_secs = (self.fire_cooldown_secs - dt).max(0.0);
+            if self.fire_cooldown_secs <= 0.0 {
+                self.fire_exposure_secs = 0.0;
             }
         }
 

@@ -168,6 +168,44 @@ class ActorNet(nn.Module):
             b.data = torch.where(mask, torch.full_like(b, min_bias), b.data)
         return count
 
+    @torch.no_grad()
+    def unbury_verb_logit_gaps(
+        self,
+        verb_logits: torch.Tensor,
+        verb_masks: torch.Tensor,
+        *,
+        target_p90_gap: float = -3.2,
+        trigger_p90_gap: float = -4.5,
+        cap_max_gap: float = -1.5,
+        max_boost: float = 4.5,
+        min_legal_samples: int = 32,
+        verbs: Optional[tuple[int, ...]] = None,
+    ) -> dict[int, float]:
+        """Raise deeply buried verb biases based on empirical p90 logit gap below the top legal verb,
+        while capping the post-boost p99 gap at `cap_max_gap` (< 0) so no verb flips argmax in bulk
+        or causes spam-firing during warmup/rollouts (using p99 avoids single-frame outlier paralysis).
+        """
+        vl = verb_logits.detach().to(dtype=torch.float32, device="cpu").reshape(-1, self.verb_actions)
+        vm = verb_masks.detach().to(dtype=torch.bool, device="cpu").reshape(-1, self.verb_actions)
+        vl_masked = torch.where(vm, vl, torch.full_like(vl, -1e9))
+        top_legal = vl_masked.max(dim=-1).values
+        boosts: dict[int, float] = {}
+        indices = range(self.verb_actions) if verbs is None else verbs
+        for v in indices:
+            sel = vm[:, v]
+            if int(sel.sum().item()) < min_legal_samples:
+                continue
+            gaps = vl[sel, v] - top_legal[sel]
+            p90 = float(torch.quantile(gaps, 0.90).item())
+            p99 = float(torch.quantile(gaps, 0.99).item())
+            if p90 < trigger_p90_gap:
+                raw_delta = min(float(max_boost), float(target_p90_gap) - p90)
+                safe_delta = min(raw_delta, float(cap_max_gap) - p99)
+                if safe_delta > 0.0:
+                    self.verb_head.bias.data[v] += safe_delta
+                    boosts[int(v)] = round(safe_delta, 3)
+        return boosts
+
 
 class OmniCriticNet(nn.Module):
     """Training-only CTDE Value Critic (`obs_196 + critic_extra_16` -> scalar `V(s)`).
