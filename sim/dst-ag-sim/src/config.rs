@@ -157,13 +157,13 @@ pub const AG_SANITY_AURA_RADIUS: f32 = 12.0;
 
 pub const AG_PAW_LOOP_TICKS: u32 = 44; // 6t atk_pre (0.20s) + 38t paw_loop (1.27s) = 44t (1.467s)
 pub const AG_CHARGE_MIN_TRIGGER_DIST: f32 = 6.8;
-pub const AG_CHARGE_MAX_DUR_SECS: f32 = 1.45;
+pub const AG_CHARGE_MAX_TICKS: u32 = 44; // ~1.467s max unobstructed charge
 pub const AG_CHARGE_HIT_RADIUS: f32 = 3.90; // Empirical max=3.88u (n=9, run-01..06; pending scripts.zip)
 pub const AG_CHARGE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 pub const AG_CHARGE_KNOCKBACK: f32 = 2.5;
-pub const AG_CHARGE_STUN_MIN_DUR: f32 = 0.30; // Charge <0.30s -> short hit recoil instead of full stun
-pub const AG_STUN_SCALE: f32 = 6.0;
-pub const AG_STUN_MIN_SECS: f32 = 1.5;
+pub const AG_CHARGE_STUN_MIN_TICKS: u32 = 9; // 0.30 s @ 30 Hz -> <9t gives hit recoil instead of full stun
+pub const AG_STUN_MULT_TICKS: u32 = 6; // charge_ticks * 6 = linear total stun ticks (uncapped)
+pub const AG_STUN_MIN_TICKS: u32 = 45; // 1.50 s @ 30 Hz
 pub const AG_STUN_PRE_TICKS: u32 = 16; // Empirical p50=0.54s (n=198)
 pub const AG_STUN_JUMP_PRE_TICKS: u32 = 14; // Empirical p50=0.46s, p90=0.47s (n=26)
 pub const AG_STUN_PST_TICKS: u32 = 74; // Empirical p50=2.47s, p90=2.47s (n=220)
@@ -196,7 +196,7 @@ pub const AG_LEAP_RING1_RADIUS: f32 = 4.00;
 pub const AG_LEAP_RING2_RADIUS: f32 = 5.35; // r=3.0 + ringWidth=1.65 + player=0.5 (plus margin)
 pub const AG_LEAP_RING2_START_TICK: u32 = 8; // ceil(0.25 * 30) = 8 ticks after landing
 pub const AG_LEAP_RING2_END_TICK: u32 = 12; // round(0.40 * 30) = 12 ticks after landing
-pub const AG_LEAP_LAND_STUN_SECS: f32 = 3.60; // Total stun (stun_jump_pre 14t + stun_loop 3.13s; n=26 min=3.60 p50=3.60)
+pub const AG_LEAP_LAND_STUN_TICKS: u32 = 108; // Exact 3.60 s total stun (14t stun_jump_pre + 94t stun_loop; n=26 min=3.60 p50=3.60)
 pub const AG_LEAP_COOLDOWN_SECS: f32 = 10.0;
 pub const AG_LEAP_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 
@@ -429,36 +429,89 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_MAX_HP.to_bits() as u64);
     mix(&mut h, AG_PHASE2_HP.to_bits() as u64);
     mix(&mut h, AG_CHARGE_SPEED.to_bits() as u64);
+    mix(&mut h, AG_CHARGE_MAX_TICKS as u64);
     mix(&mut h, AG_CHARGE_HIT_RADIUS.to_bits() as u64);
+    mix(&mut h, AG_CHARGE_STUN_MIN_TICKS as u64);
+    mix(&mut h, AG_STUN_MULT_TICKS as u64);
+    mix(&mut h, AG_STUN_MIN_TICKS as u64);
     mix(&mut h, AG_PAW_LOOP_TICKS as u64);
     mix(&mut h, AG_MELEE_HIT_TICKS as u64);
     mix(&mut h, AG_MELEE_DUR_TICKS as u64);
     mix(&mut h, AG_STUN_PRE_TICKS as u64);
     mix(&mut h, AG_STUN_JUMP_PRE_TICKS as u64);
     mix(&mut h, AG_STUN_PST_TICKS as u64);
+    mix(&mut h, AG_HIT_RECOIL_SECS.to_bits() as u64);
     mix(&mut h, AG_LEAP_LOCK_TICKS as u64);
     mix(&mut h, AG_LEAP_LAUNCH_TICKS as u64);
     mix(&mut h, AG_LEAP_AIR_TICKS as u64);
     mix(&mut h, AG_JUMP_ATK_PST_TICKS as u64);
+    mix(&mut h, AG_LEAP_LAND_STUN_TICKS as u64);
     mix(&mut h, AG_LEAP_RING2_START_TICK as u64);
     mix(&mut h, AG_LEAP_RING2_END_TICK as u64);
     mix(&mut h, AG_LEAP_RING1_RADIUS.to_bits() as u64);
     mix(&mut h, AG_LEAP_RING2_RADIUS.to_bits() as u64);
     mix(&mut h, PILLAR_PERM_AG_COLLIDE.to_bits() as u64);
+    mix(&mut h, PILLAR_PERM_AG_WALK_CLEAR.to_bits() as u64);
     mix(&mut h, PILLAR_FALLEN_AG_COLLIDE.to_bits() as u64);
     mix(&mut h, PILLAR_FALLING_SECS.to_bits() as u64);
+    mix(&mut h, PILLAR_FALLING_HIT_RADIUS.to_bits() as u64);
     mix(&mut h, PILLAR_FALLING_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, CAVEIN_CENTER_X.to_bits() as u64);
+    mix(&mut h, CAVEIN_CENTER_Z.to_bits() as u64);
+    mix(&mut h, CAVEIN_SPAWN_RADIUS.to_bits() as u64);
     mix(&mut h, TENTACLE_BLOOD_DELAY_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_BREACH_PRE_SECS.to_bits() as u64);
+    mix(&mut h, TENTACLE_HIT_RANGE.to_bits() as u64);
+    mix(&mut h, TENTACLE_RETARGET_RANGE.to_bits() as u64);
+    mix(&mut h, TENTACLE_ATK_WINDUP_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_DOUBLE_STRIKE_TICKS as u64);
+    mix(&mut h, TENTACLE_ATK_COOLDOWN_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, TENTACLE_LIFETIME_SECS.to_bits() as u64);
+    mix(&mut h, TENTACLE_SPAWN_MIN_CD.to_bits() as u64);
+    mix(&mut h, TENTACLE_SPAWN_MAX_CD.to_bits() as u64);
+    mix(&mut h, TENTACLE_SPAWN_MIN_R.to_bits() as u64);
+    mix(&mut h, TENTACLE_SPAWN_MAX_R.to_bits() as u64);
     mix(&mut h, CRAWLER_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, BEAK_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, SHADOW_ANIMQUEUEOVER_SECS.to_bits() as u64);
     mix(&mut h, WILSON_MOVE_SPEED.to_bits() as u64);
     mix(&mut h, WILSON_CHAIN_FRAME_SECS.to_bits() as u64);
+    mix(&mut h, ARENA_CENTER_X.to_bits() as u64);
+    mix(&mut h, ARENA_CENTER_Z.to_bits() as u64);
     mix(&mut h, ARENA_HALF_X.to_bits() as u64);
     mix(&mut h, ARENA_HALF_Z.to_bits() as u64);
+    mix(&mut h, WORLD7_PILLARS.len() as u64);
+    for &(px, pz) in &WORLD7_PILLARS {
+        mix(&mut h, px.to_bits() as u64);
+        mix(&mut h, pz.to_bits() as u64);
+    }
+    mix(&mut h, WORLD7_FLOWERS.len() as u64);
+    for &(fx, fz, fr) in &WORLD7_FLOWERS {
+        mix(&mut h, fx.to_bits() as u64);
+        mix(&mut h, fz.to_bits() as u64);
+        mix(&mut h, fr.to_bits() as u64);
+    }
+    let kit = StartingKit::world7_day974();
+    mix(&mut h, kit.hp.to_bits() as u64);
+    mix(&mut h, kit.hunger.to_bits() as u64);
+    mix(&mut h, kit.sanity.to_bits() as u64);
+    mix(&mut h, kit.hambat_freshness.to_bits() as u64);
+    mix(&mut h, kit.lantern_pct.to_bits() as u64);
+    mix(&mut h, kit.head_pct.to_bits() as u64);
+    mix(&mut h, kit.spare_hats as u64);
+    mix(&mut h, kit.torch_cnt as u64);
+    mix(&mut h, kit.torch_pct.to_bits() as u64);
+    mix(&mut h, kit.glow_cnt as u64);
+    mix(&mut h, kit.blue_cnt as u64);
+    mix(&mut h, kit.bulb_cnt as u64);
+    mix(&mut h, kit.grass_cnt as u64);
+    mix(&mut h, kit.twigs_cnt as u64);
+    mix(&mut h, kit.skin_cnt as u64);
+    mix(&mut h, kit.start_x.to_bits() as u64);
+    mix(&mut h, kit.start_z.to_bits() as u64);
+    mix(&mut h, kit.ag_x.to_bits() as u64);
+    mix(&mut h, kit.ag_z.to_bits() as u64);
+    mix(&mut h, kit.start_with_lantern_equipped as u64);
     h
 }

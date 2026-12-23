@@ -90,6 +90,12 @@ impl ArenaEnv {
         let kit = Self::sample_kit(&config, &mut rng);
         let arena = Arena::world7(&mut rng, if config.randomize { config.pillar_jitter } else { 0.0 });
         let mut player = Player::from_kit(&kit);
+        if config.randomize {
+            // Ensure randomized spawn positions never overlap jittered pillars or walls.
+            let (px, pz) = arena.resolve_player_pos(player.x, player.z);
+            player.x = px;
+            player.z = pz;
+        }
         player.update_lighting(&arena);
         let ag = AncientGuardian::spawn(kit.ag_x, kit.ag_z);
         let latency = LatencyQueue::new(config.latency.clone(), &mut rng);
@@ -274,9 +280,9 @@ impl ArenaEnv {
         mix_u64(a.melee_hit_done as u64);
         mix_f32(&mut mix_u64, a.charge_dx);
         mix_f32(&mut mix_u64, a.charge_dz);
-        mix_f32(&mut mix_u64, a.charge_dur);
-        mix_f32(&mut mix_u64, a.stun_target);
-        mix_f32(&mut mix_u64, a.stun_elapsed);
+        mix_u64(a.charge_ticks as u64);
+        mix_u64(a.stun_target_ticks as u64);
+        mix_u64(a.stun_total_ticks as u64);
         mix_u64(a.leap_locked as u64);
         mix_f32(&mut mix_u64, a.leap_tx);
         mix_f32(&mut mix_u64, a.leap_tz);

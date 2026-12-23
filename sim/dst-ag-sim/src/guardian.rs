@@ -101,9 +101,9 @@ pub struct AncientGuardian {
     pub melee_hit_done: bool,
     pub charge_dx: f32,
     pub charge_dz: f32,
-    pub charge_dur: f32,
-    pub stun_target: f32,
-    pub stun_elapsed: f32,
+    pub charge_ticks: u32,
+    pub stun_target_ticks: u32,
+    pub stun_total_ticks: u32,
 
     // Phase 2 Leap + 2-ring GroundPound (exact integer tick deadlines avoid f32 accumulation drift).
     pub leap_locked: bool,
@@ -138,9 +138,9 @@ impl AncientGuardian {
             melee_hit_done: false,
             charge_dx: 0.0,
             charge_dz: 0.0,
-            charge_dur: 0.0,
-            stun_target: 0.0,
-            stun_elapsed: 0.0,
+            charge_ticks: 0,
+            stun_target_ticks: 0,
+            stun_total_ticks: 0,
             leap_locked: false,
             leap_tx: x,
             leap_tz: z,
@@ -280,12 +280,12 @@ impl AncientGuardian {
                     self.charge_dx = (px - self.x) / l;
                     self.charge_dz = (pz - self.z) / l;
                     self.rot_rad = self.charge_dz.atan2(self.charge_dx);
-                    self.charge_dur = 0.0;
+                    self.charge_ticks = 0;
                     enter_state(self, AgState::Charge);
                 }
             }
             AgState::Charge => {
-                self.charge_dur += dt;
+                self.charge_ticks = self.charge_ticks.saturating_add(1);
                 let (nx, nz) = arena.clamp(
                     self.x + self.charge_dx * AG_CHARGE_SPEED * dt,
                     self.z + self.charge_dz * AG_CHARGE_SPEED * dt,
@@ -316,10 +316,13 @@ impl AncientGuardian {
                         let rock_z = CAVEIN_CENTER_Z + ang.sin() * r;
                         arena.spawn_cavein(rock_x, rock_z);
                     }
-                    if self.charge_dur >= AG_CHARGE_STUN_MIN_DUR {
-                        // Linear total stun from StunPre entry (no 6.0 s cap; empirical max 7.60s).
-                        self.stun_target = (self.charge_dur * AG_STUN_SCALE).max(AG_STUN_MIN_SECS);
-                        self.stun_elapsed = 0.0;
+                    if self.charge_ticks >= AG_CHARGE_STUN_MIN_TICKS {
+                        // Exact integer tick total stun from StunPre entry (no 6.0 s cap; empirical max 7.60s).
+                        self.stun_target_ticks = self
+                            .charge_ticks
+                            .saturating_mul(AG_STUN_MULT_TICKS)
+                            .max(AG_STUN_MIN_TICKS);
+                        self.stun_total_ticks = 0;
                         enter_state(self, AgState::StunPre);
                         self.column_stuns += 1;
                     } else {
@@ -335,7 +338,7 @@ impl AncientGuardian {
                     self.hits_dealt += 1;
                     enter_state(self, AgState::Walk);
                     self.atk_cd = 1.5;
-                } else if hit_wall || self.charge_dur >= AG_CHARGE_MAX_DUR_SECS {
+                } else if hit_wall || self.charge_ticks >= AG_CHARGE_MAX_TICKS {
                     enter_state(self, AgState::Walk);
                     self.atk_cd = 1.0;
                 }
@@ -346,20 +349,20 @@ impl AncientGuardian {
                 }
             }
             AgState::StunPre => {
-                self.stun_elapsed += dt;
+                self.stun_total_ticks = self.stun_total_ticks.saturating_add(1);
                 if self.state_ticks >= AG_STUN_PRE_TICKS {
                     enter_state(self, AgState::StunLoop);
                 }
             }
             AgState::StunJumpPre => {
-                self.stun_elapsed += dt;
+                self.stun_total_ticks = self.stun_total_ticks.saturating_add(1);
                 if self.state_ticks >= AG_STUN_JUMP_PRE_TICKS {
                     enter_state(self, AgState::StunLoop);
                 }
             }
             AgState::StunLoop => {
-                self.stun_elapsed += dt;
-                if self.stun_elapsed >= self.stun_target {
+                self.stun_total_ticks = self.stun_total_ticks.saturating_add(1);
+                if self.stun_total_ticks >= self.stun_target_ticks {
                     enter_state(self, AgState::StunPst);
                 }
             }
@@ -409,8 +412,8 @@ impl AncientGuardian {
                         ev.player_knockback = Some(((px - self.x) / d * 2.0, (pz - self.z) / d * 2.0));
                         enter_state(self, AgState::JumpAtkPst);
                     } else {
-                        self.stun_target = AG_LEAP_LAND_STUN_SECS;
-                        self.stun_elapsed = 0.0;
+                        self.stun_target_ticks = AG_LEAP_LAND_STUN_TICKS;
+                        self.stun_total_ticks = 0;
                         enter_state(self, AgState::StunJumpPre);
                         self.leap_stuns += 1;
                     }

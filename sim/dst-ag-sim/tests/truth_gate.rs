@@ -16,7 +16,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0xece8_8a6e_d6b8_e6b8;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x20a1_8795_0009_677e;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x26f6_451d_a01e_a1e9;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -262,17 +262,12 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_ls.player.z = 562.0; // far away -> miss
     env_ls.step_single_tick();
     assert_eq!(env_ls.ag.state, AgState::StunJumpPre);
-    let mut stun_ticks = 0u32;
-    while env_ls.ag.state != AgState::StunPst {
+    for _ in 0..(AG_LEAP_LAND_STUN_TICKS - 1) {
         env_ls.step_single_tick();
-        stun_ticks += 1;
-        assert!(stun_ticks <= 130, "Leap stun took too long!");
+        assert_ne!(env_ls.ag.state, AgState::StunPst, "Leap stun must NOT end before tick 108!");
     }
-    assert!(
-        ((stun_ticks as f32) * DT - 3.60).abs() <= 0.07,
-        "Leap total stun must be ~3.60s, got {}s",
-        (stun_ticks as f32) * DT
-    );
+    env_ls.step_single_tick();
+    assert_eq!(env_ls.ag.state, AgState::StunPst, "Leap stun MUST enter StunPst on exact tick 108 (3.60s)!");
 
     // 3. Charge pillar collision -> permanent pillar cooldown + scaled stun + cave-in spawn.
     let mut env_c = ArenaEnv::new(cfg.clone(), 12);
@@ -282,7 +277,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_c.ag.state = AgState::Charge;
     env_c.ag.charge_dx = -1.0;
     env_c.ag.charge_dz = 0.0;
-    env_c.ag.charge_dur = 0.0;
+    env_c.ag.charge_ticks = 0;
     env_c.player.x = -625.0;
     env_c.player.z = 570.0;
     let pillars_before = env_c.arena.pillars.len();
@@ -301,7 +296,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_hit.ag.state = AgState::Charge;
     env_hit.ag.charge_dx = 1.0;
     env_hit.ag.charge_dz = 0.0;
-    env_hit.ag.charge_dur = 0.2;
+    env_hit.ag.charge_ticks = 6;
     env_hit.player.x = -640.0 + AG_CHARGE_SPEED * DT + 3.85; // exact post-tick dist 3.85 <= 3.90
     env_hit.player.z = 562.0;
     env_hit.player.glow_rem = 55.0;
@@ -317,7 +312,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_miss.ag.state = AgState::Charge;
     env_miss.ag.charge_dx = 1.0;
     env_miss.ag.charge_dz = 0.0;
-    env_miss.ag.charge_dur = 0.2;
+    env_miss.ag.charge_ticks = 6;
     env_miss.player.x = -640.0 + AG_CHARGE_SPEED * DT + 3.95; // exact post-tick dist 3.95 > 3.90
     env_miss.player.z = 562.0;
     env_miss.player.glow_rem = 55.0;
@@ -326,7 +321,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(env_miss.ag.state, AgState::Charge, "Charge outside 3.90u must NOT hit Wilson!");
     assert_eq!(env_miss.player.hp, 150.0);
 
-    // 3c. Long charge stun is uncapped (charge 1.3s -> ~7.8s total stun, NO 6.0s cap!).
+    // 3c. Long charge stun uses exact integer ticks and is uncapped (39t charge -> 234t = 7.80s, NO 6.0s cap!).
     let mut env_st = ArenaEnv::new(cfg.clone(), 12);
     let p0 = env_st.arena.pillars[0].clone();
     env_st.ag.x = p0.x + PILLAR_PERM_AG_COLLIDE + 0.1;
@@ -334,14 +329,20 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_st.ag.state = AgState::Charge;
     env_st.ag.charge_dx = -1.0;
     env_st.ag.charge_dz = 0.0;
-    env_st.ag.charge_dur = 1.30;
+    env_st.ag.charge_ticks = 38; // increments to 39 on collision tick
     env_st.player.x = -620.0;
     env_st.player.z = 578.0;
     env_st.step_single_tick();
     assert_eq!(env_st.ag.state, AgState::StunPre);
-    assert!(env_st.ag.stun_target > 7.5, "Expected uncapped stun >7.5s, got {}", env_st.ag.stun_target);
+    assert_eq!(env_st.ag.stun_target_ticks, 234, "Expected uncapped 39*6=234 stun ticks!");
+    for _ in 0..233 {
+        env_st.step_single_tick();
+        assert_ne!(env_st.ag.state, AgState::StunPst, "39-tick charge stun must NOT end before tick 234!");
+    }
+    env_st.step_single_tick();
+    assert_eq!(env_st.ag.state, AgState::StunPst, "39-tick charge stun MUST enter StunPst on exact tick 234!");
 
-    // 4. Wilson Frame-8 hit & Frame-13 `chainattack_cb` `next_swing_target` (does NOT clobber current target!).
+    // 4. Wilson Frame-8 hit & Frame-14 `chainattack_cb` `next_swing_target` (does NOT clobber current target!).
     let mut env_w = ArenaEnv::new(cfg.clone(), 13);
     env_w.player.hands = HandItem::Hambat;
     env_w.player.glow_rem = 55.0;
@@ -351,23 +352,32 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_w.ag.x = -634.0;
     env_w.ag.z = 562.0;
     env_w.ag.state = AgState::StunLoop;
-    env_w.ag.stun_target = 10.0;
+    env_w.ag.stun_target_ticks = 300;
     let sid = env_w.arena.alloc_id();
     let mut sh_t = Shadow::spawn(sid, ShadowKind::CrawlingHorror, -634.0, 557.0);
     sh_t.cooldown = 99.0;
     env_w.shadows.push(sh_t);
     let ag_hp0 = env_w.ag.hp;
-    env_w.step(PolicyAction::new(0, VerbAction::AttackAg)); // starts swing targeting AG (3 ticks)
-    env_w.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // queues next_swing_target=Shadow without clobbering AG!
+    env_w.step(PolicyAction::new(0, VerbAction::AttackAg)); // ticks 1..=3: starts swing targeting AG
+    env_w.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // ticks 4..=6: queues next_swing_target=Shadow
     assert_eq!(env_w.player.swing_target, Some(SwingTarget::Ag));
     assert_eq!(env_w.player.next_swing_target, Some(SwingTarget::Shadow(sid)));
-    env_w.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // hits AG at Frame 8 (~tick 8), chains to Shadow at Frame 13!
-    assert!(env_w.ag.hp < ag_hp0, "In-flight swing must still hit AG on Frame 8 despite queued chain!");
-    // Advance past Frame 13 chain start + Frame 8 impact of the chained swing (tick 21+ from start).
-    for _ in 0..15 {
+    // Advance ticks 7..=13: AG is hit at tick 8, original swing stays active targeting AG through tick 13.
+    for tk in 7..=13 {
         env_w.step_single_tick();
+        if tk == 8 {
+            assert!(env_w.ag.hp < ag_hp0, "In-flight swing must hit AG on exact tick 8!");
+        }
+        assert_eq!(env_w.player.swing_target, Some(SwingTarget::Ag), "Must NOT chain before tick 14 (tick={tk})!");
     }
-    assert!(env_w.shadows.is_empty() || env_w.shadows[0].hp < CRAWLER_MAX_HP, "Chained Frame-13 swing must hit the Crawler!");
+    env_w.step_single_tick(); // tick 14: chains to Shadow
+    assert_eq!(env_w.player.swing_target, Some(SwingTarget::Shadow(sid)), "MUST chain to Shadow on exact tick 14!");
+    for _ in 15..=21 {
+        env_w.step_single_tick();
+        assert!(env_w.shadows[0].hp == CRAWLER_MAX_HP, "Chained swing must NOT hit before tick 22!");
+    }
+    env_w.step_single_tick(); // tick 22: Frame 8 of chained swing hits Shadow
+    assert!(env_w.shadows.is_empty() || env_w.shadows[0].hp < CRAWLER_MAX_HP, "Chained Frame-14 swing MUST hit Crawler on tick 22!");
 
     // 5. `SGshadowcreature` animqueueover hit-teleport timing (Terrorbeak 22t=0.73s, Crawler 26t=0.87s).
     let mut sh = Shadow::spawn(900, ShadowKind::Terrorbeak, -634.0, 555.0);
@@ -476,7 +486,7 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut ev = ArenaEnv::new(zcfg.clone(), 1);
     ev.ag.hp = 10.0;
     ev.ag.state = AgState::StunLoop;
-    ev.ag.stun_target = 10.0;
+    ev.ag.stun_target_ticks = 300;
     ev.player.hands = HandItem::Hambat;
     ev.player.glow_rem = 55.0;
     ev.player.x = ev.ag.x;
@@ -537,8 +547,8 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     p_ag.ag.atk_cd = 9.0;
     assert_ne!(h0, p_ag.state_hash(), "state_hash must cover AG timers");
     let mut p_st_el = base.clone();
-    p_st_el.ag.stun_elapsed = 1.25;
-    assert_ne!(h0, p_st_el.state_hash(), "state_hash must cover AG stun_elapsed");
+    p_st_el.ag.stun_total_ticks = 37;
+    assert_ne!(h0, p_st_el.state_hash(), "state_hash must cover AG stun_total_ticks");
     let mut p_th = base.clone();
     let tid_h = p_th.arena.alloc_id();
     p_th.tentacles.push(dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(tid_h, -634.0, 562.0));
@@ -812,7 +822,7 @@ fn mechanics_and_safety_regressions() {
     env.ag.z = 577.0;
     env.ag.atk_cd = 99.0;
     env.ag.state = AgState::StunLoop;
-    env.ag.stun_target = 99.0;
+    env.ag.stun_target_ticks = 3000;
     for _ in 0..170 {
         env.step_single_tick();
     }
@@ -827,14 +837,14 @@ fn mechanics_and_safety_regressions() {
     assert_eq!(env.cavein_hits_taken, 1);
     assert!((150.0 - env.player.hp - 8.0).abs() < 0.2);
 
-    // 1b. Tentacle double-strike cadence (0.67s blood, 0.67s breach, 2 x 12 HP armored = 24 HP, 0.33s apart).
+    // 1b. Tentacle double-strike cadence (0.67s blood, 0.67s breach, 0.45s windup -> exact tick 57, then +10t = tick 67).
     let mut et = ArenaEnv::new(cfg.clone(), 5);
     et.player.x = -634.0;
     et.player.z = 562.0;
     et.ag.x = -618.0;
     et.ag.z = 580.0;
     et.ag.state = AgState::StunLoop;
-    et.ag.stun_target = 99.0;
+    et.ag.stun_target_ticks = 3000;
     let tid = et.arena.alloc_id();
     et.tentacles.push(dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(tid, -634.0, 564.0));
     let mut hits = Vec::new();
@@ -847,8 +857,61 @@ fn mechanics_and_safety_regressions() {
         }
     }
     assert_eq!(hits.len(), 2, "Tentacle must double-strike in atk_loop! got {hits:?}");
+    assert_eq!(hits[0].0, 57, "First tentacle hit must land on exact tick 57!");
+    assert_eq!(hits[1].0, 67, "Second tentacle hit must land on exact tick 67 (+10t = 0.333s)!");
     assert!((hits[0].1 - 12.0).abs() < 0.2 && (hits[1].1 - 12.0).abs() < 0.2);
-    assert!((hits[1].0 - hits[0].0) == 10, "Tentacle double-strike gap must be 10 ticks (0.33s), got {hits:?}");
+
+    // 1c. Tentacle edge cases: leave range between strikes, re-enter after first miss, expire mid-burst (F-035).
+    let mut t_leave = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(1, 0.0, 0.0);
+    t_leave.state = dst_ag_sim::shadows::TentacleState::AtkPre;
+    t_leave.state_timer = DT * 0.5;
+    assert_eq!(t_leave.tick(DT, 2.0, 0.0), Some(TENTACLE_RAW_DAMAGE));
+    for _ in 0..9 {
+        assert_eq!(t_leave.tick(DT, 5.0, 0.0), None);
+    }
+    assert_eq!(t_leave.tick(DT, 5.0, 0.0), None, "Leaving range before 2nd strike must avoid hit 2!");
+
+    let mut t_reenter = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(2, 0.0, 0.0);
+    t_reenter.state = dst_ag_sim::shadows::TentacleState::AtkPre;
+    t_reenter.state_timer = DT * 0.5;
+    assert_eq!(t_reenter.tick(DT, 5.0, 0.0), None, "Out of range on hit 1 must miss!");
+    for _ in 0..9 {
+        assert_eq!(t_reenter.tick(DT, 2.0, 0.0), None);
+    }
+    assert_eq!(t_reenter.tick(DT, 2.0, 0.0), Some(TENTACLE_RAW_DAMAGE), "Re-entering range must still land hit 2!");
+
+    let mut t_exp = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(3, 0.0, 0.0);
+    t_exp.state = dst_ag_sim::shadows::TentacleState::AtkLoop;
+    t_exp.state_ticks = TENTACLE_DOUBLE_STRIKE_TICKS - 1;
+    t_exp.hits_left = 1;
+    t_exp.lifetime = DT * 0.5;
+    assert_eq!(t_exp.tick(DT, 2.0, 0.0), None, "Lifetime expiry during AtkLoop must cancel pending hit 2!");
+    assert_eq!(t_exp.state, dst_ag_sim::shadows::TentacleState::Despawn);
+
+    // 1d. Phase 2 ambient tentacle spawns during StunLoop when cooldown expires, NOT unconditionally on leap landing (F-035).
+    let mut es_amb = ArenaEnv::new(cfg.clone(), 15);
+    es_amb.ag.phase2 = true;
+    es_amb.ag.state = AgState::StunLoop;
+    es_amb.ag.stun_target_ticks = 300;
+    es_amb.tentacle_ambient_cd = DT * 0.5;
+    es_amb.player.x = -650.0;
+    es_amb.player.z = 544.0;
+    es_amb.step_single_tick();
+    assert_eq!(es_amb.tentacles.len(), 1, "Ambient tentacle MUST spawn during Phase 2 StunLoop!");
+    let spawn_d = dst_ag_sim::arena::dist(es_amb.tentacles[0].x, es_amb.tentacles[0].z, es_amb.ag.x, es_amb.ag.z);
+    assert!(spawn_d >= TENTACLE_SPAWN_MIN_R - 0.1 && spawn_d <= TENTACLE_SPAWN_MAX_R + 0.1, "Unexpected tentacle spawn dist {spawn_d}");
+
+    let mut es_leap = ArenaEnv::new(cfg.clone(), 16);
+    es_leap.ag.phase2 = true;
+    es_leap.ag.state = AgState::JumpAtkLoop;
+    es_leap.ag.state_ticks = AG_LEAP_AIR_TICKS - 1;
+    es_leap.ag.leap_tx = -634.0;
+    es_leap.ag.leap_tz = 562.0;
+    es_leap.tentacle_ambient_cd = 10.0;
+    es_leap.player.x = -650.0;
+    es_leap.player.z = 544.0;
+    es_leap.step_single_tick();
+    assert!(es_leap.tentacles.is_empty(), "Leap landing with unexpired ambient cooldown must NOT force-spawn a tentacle!");
 
     // 2. Glowberry finishing on exact Charlie threshold tick MUST protect Wilson (F-014).
     let mut eg = ArenaEnv::new(cfg.clone(), 6);
@@ -862,7 +925,7 @@ fn mechanics_and_safety_regressions() {
     eg.player.eat_rem = 0.01;
     eg.player.glow_cnt = 1;
     eg.ag.state = AgState::StunLoop;
-    eg.ag.stun_target = 99.0;
+    eg.ag.stun_target_ticks = 3000;
     eg.step_single_tick();
     assert_eq!(eg.player.charlie_hits, 0, "Glowberry completing on Charlie tick must block strike!");
     assert!(eg.player.in_light && eg.player.glow_rem > 59.0);
@@ -1028,4 +1091,17 @@ fn mechanics_and_safety_regressions() {
     let p_ok = write_tmp("opt_ok", r#"{"samples":[{"t":0,"hp":100,"hunger":100,"sanity":50,"px":0,"pz":0,"in_light":true}]}"#);
     assert!(dst_ag_sim::replay::load_heuristic_trace_json(&p_ok).is_ok());
     let _ = std::fs::remove_file(&p_ok);
+
+    // 10. Randomized training spawns (incl. seed 63) never overlap arena walls or permanent pillars (F-033).
+    let rcfg = SimConfig::randomized_training();
+    for seed in 0..200u64 {
+        let renv = ArenaEnv::new(rcfg.clone(), seed);
+        assert!(renv.arena.is_passable(renv.player.x, renv.player.z), "seed {seed} spawned out of bounds!");
+        for pl in &renv.arena.pillars {
+            if pl.permanent {
+                let d = dst_ag_sim::arena::dist(renv.player.x, renv.player.z, pl.x, pl.z);
+                assert!(d >= PILLAR_PERM_PLAYER_CLEAR, "seed {seed} spawned inside pillar clearance ({d:.3} < {PILLAR_PERM_PLAYER_CLEAR})!");
+            }
+        }
+    }
 }
