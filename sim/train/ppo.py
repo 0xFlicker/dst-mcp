@@ -186,6 +186,7 @@ def train_ppo(
     device_str: str = "cpu",
     torch_threads: int = 8,
     spawn_ruins_nightmare: bool = False,
+    stop_after_update: Optional[int] = None,
 ) -> Path:
     init_modes = sum(1 for x in (init_bc, init_ckpt, resume_ckpt) if x)
     if init_modes > 1:
@@ -249,8 +250,10 @@ def train_ppo(
             )
         start_update = int(resumed_ts["update"])
         global_steps = int(resumed_ts["global_steps"])
-        cur_dmg_scale = float(resumed_ts.get("cur_dmg_scale", ckpt_meta.get("dmg_scale", dmg_scale)))
-        anneal_unlocked = bool(resumed_ts.get("anneal_unlocked", False))
+        cur_dmg_scale = float(resumed_ts["cur_dmg_scale"])
+        anneal_unlocked = bool(resumed_ts["anneal_unlocked"])
+        dmg_scale_end = float(resumed_ts["dmg_scale_end"])
+        adaptive_anneal_win = float(resumed_ts["adaptive_anneal_win"])
         # Restore full warmup & actor schedules from the required persisted training state.
         critic_warmup_updates = int(resumed_ts["critic_warmup_updates"])
         allow_critic_only = bool(resumed_ts["allow_critic_only"])
@@ -333,6 +336,10 @@ def train_ppo(
         kl_init_coef = 0.0
         print(f"[PPO:{run_name}] Scratch init (arch={arch}, hidden={hidden_dim})")
 
+    if stop_after_update is not None and stop_after_update <= start_update:
+        raise ValueError(
+            f"stop_after_update ({stop_after_update}) must exceed start_update ({start_update})"
+        )
     # Validate update/warmup schedule up front before launching workers.
     compute_update_schedule(
         upd=start_update + 1,
@@ -666,7 +673,8 @@ def train_ppo(
                     + (" [CRITIC_WARMUP]" if in_critic_warmup else "")
                 )
 
-            if upd % eval_every == 0 or upd == num_updates:
+            should_stop = stop_after_update is not None and upd >= stop_after_update
+            if upd % eval_every == 0 or upd == num_updates or should_stop:
                 rep = run_behavior_runner(
                     label=f"{run_name}@upd{upd}",
                     agent_kind="policy",
@@ -714,6 +722,8 @@ def train_ppo(
                     "best_score": list(best_score),
                     "cur_dmg_scale": cur_dmg_scale,
                     "anneal_unlocked": anneal_unlocked,
+                    "dmg_scale_end": dmg_scale_end,
+                    "adaptive_anneal_win": adaptive_anneal_win,
                     "critic_warmup_updates": critic_warmup_updates,
                     "allow_critic_only": allow_critic_only,
                     "kl_init_coef": kl_init_coef,
@@ -736,6 +746,8 @@ def train_ppo(
                     )
                 with metrics_path.open("a", encoding="utf-8") as mf:
                     mf.write(json.dumps(meta) + "\n")
+                if should_stop:
+                    break
 
     # Export replays from best checkpoint (or latest if resumed into a fresh dir without a new best)
     selected_ckpt = best_ckpt if best_ckpt.is_file() else latest_ckpt

@@ -271,8 +271,9 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertEqual(verbs.shape, (3,))
 
     def test_vec_env_output_buffers_cannot_be_replaced_or_resized(self) -> None:
-        # F-018: public output buffers are non-owning views over fixed-size ctypes arrays so neither
-        # direct resize nor walking `.base` with `refcheck=False` can shrink or relocate native buffers.
+        # F-018: public output buffers are non-owning views over non-owning ctypes arrays backed by
+        # pinned bytearrays — rejecting setattr, ndarray.resize(refcheck=False), ctypes.resize on
+        # the ctypes array, AND resizing the underlying bytearray (BufferError).
         with ArenaVecEnv(2, num_threads=1, config=SimConfigSpec(auto_reset=False)) as env:
             env.reset([1, 2])
             for attr in ("obs", "critic_extra", "move_mask", "verb_mask", "rewards", "dones", "outcomes"):
@@ -280,18 +281,36 @@ class TestSimTrainPipeline(unittest.TestCase):
                     setattr(env, attr, np.zeros((1,), dtype=np.float32))
                 arr = getattr(env, attr)
                 self.assertIsNotNone(arr)
+                orig_ptr = int(arr.ctypes.data)
                 with self.assertRaises(ValueError):
                     arr.resize((1,), refcheck=False)
-                # Walk the entire `.base` ownership chain: no ancestor may be a resizable ndarray!
+                # Walk the entire `.base` chain: reject ndarray.resize AND ctypes.resize on every ancestor!
                 cur = arr.base
+                saw_ctypes = False
                 while cur is not None:
                     if isinstance(cur, np.ndarray):
                         with self.assertRaises(ValueError):
                             cur.resize((1,), refcheck=False)
                         cur = cur.base
-                    else:
-                        self.assertFalse(hasattr(cur, "resize"))
+                    elif isinstance(cur, ctypes.Array):
+                        saw_ctypes = True
+                        with self.assertRaises(ValueError):
+                            ctypes.resize(cur, ctypes.sizeof(cur) * 2)
                         break
+                    else:
+                        break
+                self.assertTrue(saw_ctypes, f"Expected non-owning ctypes.Array in .base chain for {attr}")
+                self.assertEqual(int(arr.ctypes.data), orig_ptr)
+
+            # Underlying pinned bytearrays must also reject resizing due to active buffer exports.
+            self.assertGreater(len(env._pinned_storage), 0)
+            for backing, _mv in env._pinned_storage:
+                self.assertIsInstance(backing, bytearray)
+                with self.assertRaises(BufferError):
+                    backing.clear()
+                with self.assertRaises(BufferError):
+                    backing.extend(b"\x00" * 64)
+
             # Native stepping remains completely valid after rejected attempts.
             o, c, _, _, _, mm, vm, _ = env.step([0, 0], [0, 0], collect_stats=False)
             self.assertEqual(o.shape, (2, OBS_DIM))
@@ -793,6 +812,55 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertTrue(np.all(ds_tc.obs[b_idx, 156] == 0.0))
             self.assertEqual(int(ds_tc.verb_masks[b_idx[-1], V_ATTACK_AG]), 0)
 
+            # 6) F-012 (reopened): coordinate-free ActionButton PICKUP issued 6u from ground torch,
+            #    approached within 1u, and confirmed 1.05s later MUST clear obs[156] and vmask[PICKUP_TORCH]!
+            ab_dir = Path(td) / "ab_pickup"
+            ab_dir.mkdir()
+            ab_frames: list[dict] = []
+            for i in range(44):
+                t = i * 0.05
+                rpcs = []
+                busy = False
+                tc = 2
+                px_i = -633.0
+                pz_i = 563.0
+                if i == 0:
+                    rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 569.0}]
+                    busy = True
+                elif 1 <= i <= 5:
+                    busy = True
+                elif i == 6:
+                    busy = True
+                    tc = 1
+                elif 7 <= i <= 15:
+                    tc = 1
+                elif i == 16:
+                    # Issue coordinate-free ActionButton PICKUP while still 6u away at (-633, 563)!
+                    rpcs = [{"rpc": "ActionButton", "action": "PICKUP", "target": {"prefab": "torch"}}]
+                    tc = 1
+                elif 17 <= i <= 36:
+                    # Walk North from z=563 toward torch at z=569 (within 1u by i=36, dt=1.0s)
+                    frac = (i - 16) / 20.0
+                    pz_i = 563.0 + 5.5 * frac
+                    tc = 1
+                else:
+                    # Confirmed inventory gain at z=568.5 (0.5u from ground torch at z=569)!
+                    pz_i = 568.5
+                    tc = 2
+                fr = _make_demo_frame(
+                    t, px=px_i, pz=pz_i, mv=(17 <= i <= 36), hands="hambat", lantern_pct=0.0,
+                    lights=[], rpcs=rpcs, source="human", run_id="ab-pickup",
+                )
+                fr["p"]["busy"] = busy
+                fr["p"]["torch_cnt"] = tc
+                ab_frames.append(fr)
+            (ab_dir / "ab-pickup.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in ab_frames) + "\n", encoding="utf-8"
+            )
+            ds_ab = load_human_bc_dataset(demos_dir=ab_dir, cache_path=None, force_rebuild=True)
+            self.assertEqual(float(ds_ab.obs[-1, 156]), 0.0)
+            self.assertEqual(int(ds_ab.verb_masks[-1, V_PICKUP_TORCH]), 0)
+
     def test_bc_chunking_preserves_short_tail_and_validates_seq_len(self) -> None:
         # F-010: segment of seq_len + 1 steps keeps terminal OPEN_CHEST; seq_len <= 0 rejected.
         seq_len = 16
@@ -972,8 +1040,10 @@ class TestSimTrainPipeline(unittest.TestCase):
                     "num_envs": 4,
                     "rollout_len": 16,
                     "best_score": [0.99, 0.99, 9999.0],
-                    "cur_dmg_scale": 2.5,
-                    "anneal_unlocked": False,
+                    "cur_dmg_scale": 0.2,
+                    "anneal_unlocked": True,
+                    "dmg_scale_end": 0.1,
+                    "adaptive_anneal_win": 0.35,
                     "critic_warmup_updates": 0,
                     "allow_critic_only": False,
                     "kl_init_coef": 0.0,
@@ -1021,6 +1091,14 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertEqual(ret_same, best_ckpt)
             _, preserved_meta = load_checkpoint(best_ckpt, load_critic=False)
             self.assertEqual(preserved_meta.get("tag"), "superior_original")
+            # F-016 (reopened): adaptive reward schedule (cur_dmg_scale=0.2, dmg_scale_end=0.1, anneal_unlocked=True)
+            # must continue annealing below 0.2 rather than jumping up to default dmg_scale_end=0.5!
+            _, _, resumed_ts_after = load_checkpoint_with_training_state(latest_ckpt, require_full=True)
+            assert resumed_ts_after is not None
+            self.assertAlmostEqual(float(resumed_ts_after["dmg_scale_end"]), 0.1, places=6)
+            self.assertAlmostEqual(float(resumed_ts_after["adaptive_anneal_win"]), 0.35, places=6)
+            self.assertTrue(bool(resumed_ts_after["anneal_unlocked"]))
+            self.assertAlmostEqual(float(resumed_ts_after["cur_dmg_scale"]), 0.2 * 0.992, places=6)
 
             # F-020: resuming into a FRESH run directory with superior historical best_score must return an existing, loadable ckpt!
             ret_fresh = train_ppo(
@@ -1132,12 +1210,15 @@ class TestSimTrainPipeline(unittest.TestCase):
             # check upd=4 had intermediate KL or run 8 updates (6 actor updates) so upd=5 has active 0 < kl < 0.05!
             self.assertGreaterEqual(u5_meta["kl_coef"], 0.0)
 
-            # Explicit mid-KL-decay resume test (8 updates total = 2 warmup + 6 actor updates, kl_decay_frac=0.8):
-            # Run updates 1..4 (actor_upd 1..2), interrupt mid-KL, resume for updates 5..8 -> upd 5 must have 0 < kl < 0.05!
+            # F-016 & F-026: true mid-KL-decay interruption & continuity over an UNCHANGED 8-update horizon!
+            # Schedule: 8 updates total (total_steps=512), 2 warmup + 6 actor updates, kl_init=0.05, kl_decay_frac=0.80:
+            #   upd=3 -> actor_upd=1/6 (frac=0.0) -> kl=0.05
+            #   upd=4 -> actor_upd=2/6 (frac=0.2) -> kl=0.05*(1 - 0.2/0.8) = 0.0375  <-- interrupted here!
+            #   upd=5 -> actor_upd=3/6 (frac=0.4) -> kl=0.05*(1 - 0.4/0.8) = 0.0250  <-- resumed seamlessly!
             train_ppo(
                 run_name="r_mid_kl",
                 init_bc=str(bc_seed_ckpt),
-                total_steps=256,
+                total_steps=512,
                 num_envs=4,
                 num_threads=1,
                 rollout_len=16,
@@ -1149,6 +1230,7 @@ class TestSimTrainPipeline(unittest.TestCase):
                 eval_every=4,
                 eval_seeds=1,
                 out_dir=out_dir,
+                stop_after_update=4,
             )
             mid_latest = out_dir / "r_mid_kl" / "latest.pt"
             train_ppo(
@@ -1169,8 +1251,9 @@ class TestSimTrainPipeline(unittest.TestCase):
                 for line in (out_dir / "r_mid_kl" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
+            u4_mid = next(m for m in mid_lines if m["update"] == 4)
             u5_mid = next(m for m in mid_lines if m["update"] == 5)
-            # upd=5 of 8 with warmup=2 -> actor_upd=3 of 6 -> actor_frac=2/5=0.4 -> kl=0.05*(1 - 0.4/0.8)=0.025!
+            self.assertAlmostEqual(u4_mid["kl_coef"], 0.0375, places=4)
             self.assertAlmostEqual(u5_mid["kl_coef"], 0.025, places=4)
 
             # Same check for weights-only init_ckpt reusing the same run_dir

@@ -158,15 +158,23 @@ def _validate_sim_lib(lib: object) -> None:
         )
 
 
-def _alloc_fixed_buffer(ctype, shape: tuple[int, ...], dtype) -> tuple[ctypes.Array, np.ndarray]:
-    """Allocate a fixed-size ctypes array and a non-owning NumPy view over it.
-    Neither the view nor any `.base` ancestor can be resized via ndarray.resize(refcheck=False)."""
+def _alloc_fixed_buffer(ctype, shape: tuple[int, ...], dtype) -> tuple[bytearray, memoryview, ctypes.Array, np.ndarray]:
+    """Allocate a pinned, 16-byte-aligned backing bytearray exported via a non-owning ctypes.Array
+    and non-owning NumPy view. Because the ctypes array does not own the memory (`ctypes.resize`
+    raises ValueError) and holds an active buffer export on the bytearray (`bytearray.clear/resize`
+    raises BufferError), neither the view nor any `.base` ancestor can be resized or relocated."""
     n_elems = 1
     for dim in shape:
         n_elems *= dim
-    raw = (ctype * n_elems)()
+    nbytes = n_elems * ctypes.sizeof(ctype)
+    align = max(16, ctypes.alignment(ctype))
+    backing = bytearray(nbytes + align)
+    base_addr = ctypes.addressof(ctypes.c_char.from_buffer(backing))
+    pad = (-base_addr) % align
+    mv = memoryview(backing)[pad : pad + nbytes]
+    raw = (ctype * n_elems).from_buffer(mv)
     arr = np.frombuffer(raw, dtype=dtype).reshape(shape)
-    return raw, arr
+    return backing, mv, raw, arr
 
 
 def load_sim_lib(lib_path: Optional[Path] = None) -> ctypes.CDLL:
@@ -350,44 +358,49 @@ class ArenaVecEnv:
         if not self._handle:
             raise RuntimeError(f"dst_vec_env_create failed for num_envs={num_envs}, cfg={self.config}")
 
-        # Pre-allocated fixed-size ctypes backing storage wrapped by non-owning NumPy views.
-        # Because the underlying owner is a fixed-size ctypes Array (not an owning ndarray),
-        # neither `.resize(refcheck=False)` nor `.base.resize(refcheck=False)` can shrink or
-        # relocate the native buffers passed to Rust.
-        self._obs_raw, self._obs_view = _alloc_fixed_buffer(
-            ctypes.c_float, (self.num_envs, OBS_DIM), np.float32
-        )
+        # Pre-allocated pinned backing bytearrays exported through non-owning ctypes Arrays and
+        # non-owning NumPy views. Active buffer exports prevent bytearray resizing (BufferError),
+        # non-owning ctypes arrays reject `ctypes.resize` (ValueError), and non-owning views reject
+        # `ndarray.resize(..., refcheck=False)` (ValueError).
+        self._pinned_storage: list[object] = []
+
+        def alloc(ctype, shape: tuple[int, ...], dtype) -> tuple[ctypes.Array, np.ndarray]:
+            backing, mv, raw, view = _alloc_fixed_buffer(ctype, shape, dtype)
+            self._pinned_storage.append((backing, mv))
+            return raw, view
+
+        self._obs_raw, self._obs_view = alloc(ctypes.c_float, (self.num_envs, OBS_DIM), np.float32)
         if self.with_critic_extra:
-            self._critic_extra_raw, self._critic_extra_view = _alloc_fixed_buffer(
+            self._critic_extra_raw, self._critic_extra_view = alloc(
                 ctypes.c_float, (self.num_envs, CRITIC_EXTRA_DIM), np.float32
             )
         else:
             self._critic_extra_raw = None
             self._critic_extra_view = None
-        self._move_mask_raw, self._move_mask_view = _alloc_fixed_buffer(
+        self._move_mask_raw, self._move_mask_view = alloc(
             ctypes.c_uint8, (self.num_envs, MOVE_ACTIONS), np.uint8
         )
-        self._verb_mask_raw, self._verb_mask_view = _alloc_fixed_buffer(
+        self._verb_mask_raw, self._verb_mask_view = alloc(
             ctypes.c_uint8, (self.num_envs, VERB_ACTIONS), np.uint8
         )
-        self._rewards_raw, self._rewards_view = _alloc_fixed_buffer(
+        self._rewards_raw, self._rewards_view = alloc(
             ctypes.c_float, (self.num_envs,), np.float32
         )
-        self._dones_raw, self._dones_view = _alloc_fixed_buffer(
+        self._dones_raw, self._dones_view = alloc(
             ctypes.c_uint8, (self.num_envs,), np.uint8
         )
-        self._outcomes_raw, self._outcomes_view = _alloc_fixed_buffer(
+        self._outcomes_raw, self._outcomes_view = alloc(
             ctypes.c_uint8, (self.num_envs,), np.uint8
         )
 
         self._stats_buf = (CEpisodeStats * self.num_envs)()
-        self._seeds_raw, self._seeds_buf = _alloc_fixed_buffer(
+        self._seeds_raw, self._seeds_buf = alloc(
             ctypes.c_uint64, (self.num_envs,), np.uint64
         )
-        self._move_in_raw, self._move_in = _alloc_fixed_buffer(
+        self._move_in_raw, self._move_in = alloc(
             ctypes.c_uint8, (self.num_envs,), np.uint8
         )
-        self._verb_in_raw, self._verb_in = _alloc_fixed_buffer(
+        self._verb_in_raw, self._verb_in = alloc(
             ctypes.c_uint8, (self.num_envs,), np.uint8
         )
 

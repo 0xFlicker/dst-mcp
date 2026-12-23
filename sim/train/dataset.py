@@ -396,7 +396,7 @@ def _build_segment_transitions(
     glow_rem = 0.0
     pending_glow_eat_until_t = -99.0
     pending_toss: Optional[tuple[float, float, float]] = None  # (tx, tz, expire_t)
-    pending_pickup_torch: Optional[tuple[float, float, float]] = None  # (tx, tz, expire_t)
+    pending_pickup_torch: Optional[tuple[Optional[float], Optional[float], Optional[str], float]] = None  # (tx, tz, tgt_id, expire_t)
     pending_craft_torch_until_t = -99.0
     prev_glow_cnt: Optional[int] = None
     prev_torch_cnt: Optional[int] = None
@@ -555,16 +555,29 @@ def _build_segment_transitions(
             if t <= pending_craft_torch_until_t:
                 # Completed a torch craft — do NOT remove any nearby ground torch.
                 pending_craft_torch_until_t = -99.0
-            elif pending_pickup_torch is not None and t <= pending_pickup_torch[2] and ground_torches:
-                ptx, ptz, _ = pending_pickup_torch
-                best_i = min(
-                    range(len(ground_torches)),
-                    key=lambda gi: math.hypot(ground_torches[gi]["x"] - ptx, ground_torches[gi]["z"] - ptz),
-                )
-                if math.hypot(ground_torches[best_i]["x"] - ptx, ground_torches[best_i]["z"] - ptz) <= 4.5:
-                    ground_torches.pop(best_i)
+            elif pending_pickup_torch is not None and t <= pending_pickup_torch[3] and ground_torches:
+                ptx, ptz, ptgt_id, _ = pending_pickup_torch
+                # For coordinate-free pickups (e.g. ActionButton), use the player's position at
+                # confirmed inventory gain rather than the stale position at RPC issuance.
+                search_x = ptx if ptx is not None else px
+                search_z = ptz if ptz is not None else pz
+                matched_i: Optional[int] = None
+                if ptgt_id is not None:
+                    for gi, gt in enumerate(ground_torches):
+                        if gt.get("id") == ptgt_id:
+                            matched_i = gi
+                            break
+                if matched_i is None:
+                    best_i = min(
+                        range(len(ground_torches)),
+                        key=lambda gi: math.hypot(ground_torches[gi]["x"] - search_x, ground_torches[gi]["z"] - search_z),
+                    )
+                    if math.hypot(ground_torches[best_i]["x"] - search_x, ground_torches[best_i]["z"] - search_z) <= 4.5:
+                        matched_i = best_i
+                if matched_i is not None:
+                    ground_torches.pop(matched_i)
                 pending_pickup_torch = None
-        if pending_pickup_torch is not None and t > pending_pickup_torch[2]:
+        if pending_pickup_torch is not None and t > pending_pickup_torch[3]:
             pending_pickup_torch = None
         if t > pending_craft_torch_until_t:
             pending_craft_torch_until_t = -99.0
@@ -1032,9 +1045,11 @@ def _build_segment_transitions(
                     tz = float(rpc.get("z", pz))
                     pending_toss = (tx, tz, t + 1.2)
                 elif v_id == V_PICKUP_TORCH:
-                    tx = float(rpc.get("x", px)) if rpc.get("x") is not None else px
-                    tz = float(rpc.get("z", pz)) if rpc.get("z") is not None else pz
-                    pending_pickup_torch = (tx, tz, t + 1.5)
+                    tx = float(rpc["x"]) if rpc.get("x") is not None else None
+                    tz = float(rpc["z"]) if rpc.get("z") is not None else None
+                    tgt_obj = rpc.get("target")
+                    tgt_id = str(tgt_obj["id"]) if (isinstance(tgt_obj, dict) and tgt_obj.get("id") is not None) else None
+                    pending_pickup_torch = (tx, tz, tgt_id, t + 2.5)
                     pending_craft_torch_until_t = -99.0
                 elif v_id == V_CRAFT_TORCH:
                     pending_craft_torch_until_t = t + 2.0
@@ -1052,7 +1067,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v6".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v7".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())
