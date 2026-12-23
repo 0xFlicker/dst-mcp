@@ -217,6 +217,7 @@ impl ArenaEnv {
         mix_u64(p.moving as u64);
         mix_u64(p.dead as u64);
         mix_u64(p.hands as u64);
+        mix_u64(p.has_hambat as u64);
         mix_f32(&mut mix_u64, p.hambat_freshness);
         mix_u64(p.swing_active as u64);
         mix_f32(&mut mix_u64, p.swing_timer);
@@ -250,8 +251,12 @@ impl ArenaEnv {
         mix_u64(p.torch_cnt as u64);
         mix_f32(&mut mix_u64, p.torch_fuel);
         mix_f32(&mut mix_u64, p.glow_rem);
-        mix_u64(((p.glow_cnt as u64) << 24) | ((p.blue_cnt as u64) << 16) | ((p.bulb_cnt as u64) << 8) | p.skin_cnt as u64);
-        mix_u64(((p.grass_cnt as u64) << 16) | p.twigs_cnt as u64);
+        mix_u64(p.glow_cnt as u64);
+        mix_u64(p.blue_cnt as u64);
+        mix_u64(p.bulb_cnt as u64);
+        mix_u64(p.skin_cnt as u64);
+        mix_u64(p.grass_cnt as u64);
+        mix_u64(p.twigs_cnt as u64);
         mix_f32(&mut mix_u64, p.dark_timer);
         mix_u64(((p.charlie_warned as u64) << 1) | p.charlie_has_struck as u64);
 
@@ -278,14 +283,25 @@ impl ArenaEnv {
         mix_u64(a.ring2_elapsed_ticks as u64);
         mix_f32(&mut mix_u64, a.total_damage_taken);
 
-        // Arena pillars
+        // Arena bounds, flowers & pillars
+        mix_f32(&mut mix_u64, self.arena.center_x);
+        mix_f32(&mut mix_u64, self.arena.center_z);
+        mix_f32(&mut mix_u64, self.arena.half_x);
+        mix_f32(&mut mix_u64, self.arena.half_z);
+        mix_u64(self.arena.flowers.len() as u64);
+        for fl in &self.arena.flowers {
+            mix_u64(fl.id as u64);
+            mix_f32(&mut mix_u64, fl.x);
+            mix_f32(&mut mix_u64, fl.z);
+            mix_f32(&mut mix_u64, fl.radius);
+        }
         mix_u64(self.arena.next_entity_id as u64);
         mix_u64(self.arena.pillars.len() as u64);
         for pl in &self.arena.pillars {
             mix_u64(pl.id as u64);
             mix_f32(&mut mix_u64, pl.x);
             mix_f32(&mut mix_u64, pl.z);
-            mix_u64(((pl.falling as u64) << 2) | ((pl.barrier as u64) << 1) | pl.breaking as u64);
+            mix_u64(((pl.permanent as u64) << 3) | ((pl.falling as u64) << 2) | ((pl.barrier as u64) << 1) | pl.breaking as u64);
             mix_f32(&mut mix_u64, pl.falling_timer);
             mix_f32(&mut mix_u64, pl.settle_timer);
             mix_f32(&mut mix_u64, pl.cooldown);

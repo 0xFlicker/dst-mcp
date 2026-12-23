@@ -1371,8 +1371,8 @@ function stepPanes(delta) {
     if (loaded.length === 1) {
       const only = loaded[0];
       const nextIdx = clamp(only.idx + delta, 0, only.data.frames.length - 1);
-      state.syncTime = only.data.frames[nextIdx].sim_t;
-      seekPaneToTime(only, state.syncTime);
+      only.setIndex(nextIdx, true);
+      return;
     } else {
       state.syncTime = clamp(state.syncTime + delta * 0.2, 0, maxDur);
       for (const p of loaded) seekPaneToTime(p, state.syncTime);

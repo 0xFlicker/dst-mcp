@@ -799,6 +799,10 @@ impl ScriptedBaseline {
             return (PolicyAction::new(0, VerbAction::AttackAg), "punish_stun");
         }
 
+        // Shared safety & lighting gate used identically when starting AND continuing out-of-range shadow pursuit.
+        let safe_vs_ag_sh = ag_dist >= 8.0 || (is_behind_ready && ag_dist >= 6.0);
+        let can_swing_sh_now = stationary_lit || self.dropped_in_flight || ag_dist >= 9.5;
+
         // 11. Finish in-flight shadow punish swing (or continue explicit pursuit until swing starts;
         //     never emit HOLD while pursuing an out-of-range shadow or STOP cancels pending_shadow_target).
         if self.shadow_pursue_rem > 0.0 {
@@ -807,7 +811,7 @@ impl ScriptedBaseline {
                 self.shadow_swing_hold = 0.45;
                 return (PolicyAction::HOLD, "finish_shadow_swing");
             }
-            if ag_dist >= 9.5 && !lan_ground {
+            if safe_vs_ag_sh && can_swing_sh_now {
                 let v = if self.shadow_pursue_beak {
                     VerbAction::AttackNearestBeak
                 } else {
@@ -836,8 +840,6 @@ impl ScriptedBaseline {
 
         // 12b. Proactive clean shadow-kite & kill!
         if let Some(sh) = shadows.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) {
-            let safe_vs_ag = ag_dist >= 8.0 || (is_behind_ready && ag_dist >= 6.0);
-            let can_swing_sh = stationary_lit || self.dropped_in_flight || ag_dist >= 9.5;
             if sh.atk && sh.atk_el <= 0.52 && sh.dist <= 4.15 {
                 let d = steer_ex(-sh.rx, -sh.rz, if ag_dist >= 6.8 { 0.2 } else { 2.0 }, 0.0);
                 return (PolicyAction::new(d, VerbAction::None), "evade_shadow");
@@ -847,8 +849,8 @@ impl ScriptedBaseline {
                 && sh.atk_el <= 0.66
                 && sh.dist <= 5.5
                 && sh.can_hit
-                && safe_vs_ag
-                && can_swing_sh
+                && safe_vs_ag_sh
+                && can_swing_sh_now
                 && self.shadow_atk_cd <= 0.0
             {
                 if !stationary_lit && holding_lantern && !lan_ground && !self.dropped_in_flight && self.drop_lantern_cd <= 0.0 && sh.dist <= 3.6 {

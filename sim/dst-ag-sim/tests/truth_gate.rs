@@ -476,6 +476,25 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut p_lat = base.clone();
     p_lat.latency = LatencyQueue::new(LatencyConfig::fixed_ms(220.0), &mut p_lat.rng.clone());
     assert_ne!(h0, p_lat.state_hash(), "state_hash must cover latency config / episode mean");
+    let mut p_hb = base.clone();
+    p_hb.player.has_hambat = false;
+    assert_ne!(h0, p_hb.state_hash(), "state_hash must cover player.has_hambat");
+    let mut p_inv1 = base.clone();
+    p_inv1.player.bulb_cnt = 1;
+    p_inv1.player.skin_cnt = 0;
+    let mut p_inv2 = base.clone();
+    p_inv2.player.bulb_cnt = 0;
+    p_inv2.player.skin_cnt = 256;
+    assert_ne!(p_inv1.state_hash(), p_inv2.state_hash(), "inventory counts must NOT collide when packed!");
+    let mut p_bounds = base.clone();
+    p_bounds.arena.half_x += 1.0;
+    assert_ne!(h0, p_bounds.state_hash(), "state_hash must cover arena bounds");
+    let mut p_fl = base.clone();
+    p_fl.arena.flowers[0].radius += 0.5;
+    assert_ne!(h0, p_fl.state_hash(), "state_hash must cover flower light radii");
+    let mut p_perm = base.clone();
+    p_perm.arena.pillars[0].permanent = false;
+    assert_ne!(h0, p_perm.state_hash(), "state_hash must cover pillar.permanent");
 }
 
 // ---------------------------------------------------------------------------
@@ -494,66 +513,153 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
         "engine_fingerprint changed! Update PINNED_ENGINE_FINGERPRINT only alongside a deliberate tuning bump."
     );
 
-    // Populated deterministic observation fixture covering ALL 6 feature groups (F-009).
+    // Complete 156-slot deterministic observation fixture with distinguishable values across ALL 6 groups (F-009).
     let mut env = ArenaEnv::new(SimConfig::default(), 1);
     env.player.x = -634.0;
     env.player.z = 562.0;
+    env.player.vx = 3.0;
+    env.player.vz = -1.5;
+    env.player.hp = 120.0;
+    env.player.hunger = 105.0;
+    env.player.sanity = 64.0;
+    env.player.moving = true;
+    env.player.swing_active = true;
     env.player.hands = HandItem::Hambat;
+    env.player.hambat_freshness = 0.72;
+    env.player.lantern_fuel = 234.0; // 0.50
+    env.player.head_durability = 189.0; // 0.60
+    env.player.spare_hats = 2; // total_hats = 3
+    env.player.torch_cnt = 2;
+    env.player.glow_cnt = 1;
+    env.player.blue_cnt = 4;
+    env.player.bulb_cnt = 11;
+    env.player.grass_cnt = 17;
+    env.player.twigs_cnt = 9;
+    env.player.skin_cnt = 3;
+    env.player.swing_cd = 0.25;
+    env.player.flinch_rem = 0.15;
+    env.player.craft_rem = 0.75;
     env.player.glow_rem = 45.0;
     env.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -632.0, z: 562.0 });
     env.player.update_lighting(&env.arena);
     env.ag.x = -624.0;
     env.ag.z = 562.0;
+    env.ag.rot_rad = 0.5;
+    env.ag.vx = -4.5;
+    env.ag.vz = 9.0;
     env.ag.phase2 = true;
     env.ag.state = AgState::JumpAtkPre;
+    env.ag.state_timer = 1.25;
     env.ag.leap_locked = true;
     env.ag.leap_tx = -630.0;
     env.ag.leap_tz = 564.0;
-    let sid = env.arena.alloc_id();
-    let mut s_fix = Shadow::spawn(sid, ShadowKind::Terrorbeak, -631.0, 562.0);
-    s_fix.attacking = true;
-    s_fix.atk_elapsed = 0.6;
-    env.shadows.push(s_fix);
-    let tid = env.arena.alloc_id();
-    env.tentacles.push(dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(tid, -634.0, 565.0));
-    let obs = env.observe();
-    assert_eq!(obs.len(), 156);
-    // Group 1: Wilson [0..36]
-    assert!((obs[0] - 1.0).abs() < 1e-5);
-    assert!((obs[1] - 148.0 / 150.0).abs() < 1e-5);
-    assert!((obs[2] - 36.0 / 200.0).abs() < 1e-5);
-    assert_eq!(obs[11], 1.0); // Hambat equipped
-    assert_eq!(obs[12], 0.0); // Lantern dropped
-    assert!((obs[10] - 0.75).abs() < 1e-5); // glow_rem 45/60
-    assert!(obs[28] > 0.0 && obs[30] > 0.0); // clearance_8dir populated
-    // Group 2: AG [36..59]
-    assert_eq!(obs[36], 1.0); // AG visible
-    assert!((obs[37] - 10.0 / 25.0).abs() < 1e-5); // ag.rx
-    assert_eq!(obs[44], 1.0); // phase2
-    assert_eq!(obs[45 + 8], 1.0); // JumpAtkPre onehot
-    assert!((obs[57] - 4.0 / 25.0).abs() < 1e-5); // leap_tx rel
-    assert!((obs[58] - 2.0 / 25.0).abs() < 1e-5); // leap_tz rel
-    // Group 3: Pillars [59..95]
-    assert_eq!(obs[59], 1.0); // pillar 0 present
-    assert_eq!(obs[62], 1.0); // permanent
-    assert_eq!(obs[64], 1.0); // barrier
-    // Group 4: Shadows [95..131]
-    assert_eq!(obs[95], 1.0); // shadow 0 present
-    assert!((obs[96] - 3.0 / 25.0).abs() < 1e-5); // shadow rx
-    assert_eq!(obs[98], 1.0); // Terrorbeak flag
-    assert_eq!(obs[100], 1.0); // attacking
-    assert!((obs[101] - 0.3).abs() < 1e-5); // atk_elapsed 0.6/2.0
-    assert_eq!(obs[102], 1.0); // can_hit / visible
-    // Group 5: Tentacles [131..147]
-    assert_eq!(obs[131], 1.0); // tentacle 0 present
-    assert!((obs[133] - 3.0 / 25.0).abs() < 1e-5); // tentacle rz
-    // Group 6: Lights [147..156]
-    assert_eq!(obs[147], 1.0); // dropped lantern present
-    assert!((obs[148] - 2.0 / 25.0).abs() < 1e-5); // lantern rx
-    assert!(obs[152] > 0.05); // flower 1 radius populated
+    env.arena.pillars.clear();
+    env.arena.pillars.push(dst_ag_sim::arena::Pillar::permanent_pillar(1, -630.0, 560.0));
+    env.arena.flowers.clear();
+    env.arena.flowers.push(dst_ag_sim::arena::FlowerLight { id: 10, x: -638.0, z: 562.0, radius: 4.0 });
+    env.arena.flowers.push(dst_ag_sim::arena::FlowerLight { id: 11, x: -634.0, z: 567.0, radius: 6.0 });
+    let s1 = env.arena.alloc_id();
+    let mut sh1 = Shadow::spawn(s1, ShadowKind::Terrorbeak, -631.0, 562.0);
+    sh1.attacking = true;
+    sh1.atk_elapsed = 0.6;
+    env.shadows.push(sh1);
+    let s2 = env.arena.alloc_id();
+    let sh2 = Shadow::spawn(s2, ShadowKind::RuinsNightmare, -634.0, 556.0);
+    env.shadows.push(sh2);
+    let t1 = env.arena.alloc_id();
+    env.tentacles.push(dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(t1, -634.0, 565.0));
 
-    // Verify Lag-Comp-OFF RTT queue delivery tick & strict FIFO ordering under jitter inversions.
+    let obs = env.observe();
+    let mut expected = [0.0f32; 156];
+    expected[0] = 120.0 / 150.0;
+    expected[1] = 105.0 / 150.0;
+    expected[2] = 64.0 / 200.0;
+    expected[3] = 3.0 / 6.0;
+    expected[4] = -1.5 / 6.0;
+    expected[5] = 1.0; // moving
+    expected[6] = 1.0; // is_busy (flinch_rem > 0)
+    expected[7] = 1.0; // swing_active
+    expected[8] = 1.0; // in_light
+    expected[9] = env.player.light_val;
+    expected[10] = 45.0 / 60.0;
+    expected[11] = 1.0; // Hambat
+    expected[14] = 0.72;
+    expected[15] = 234.0 / LANTERN_FULL_SECS;
+    expected[16] = 189.0 / FOOTBALLHAT_DURABILITY;
+    expected[17] = 3.0 / 4.0;
+    expected[18] = 2.0 / 3.0;
+    expected[19] = 1.0 / 3.0;
+    expected[20] = 4.0 / 5.0;
+    expected[21] = 11.0 / 20.0;
+    expected[22] = 17.0 / 40.0;
+    expected[23] = 9.0 / 40.0;
+    expected[24] = 3.0 / 10.0;
+    expected[25] = 0.25 / 0.5;
+    expected[26] = 0.15 / 0.3;
+    expected[27] = 0.75 / 1.5;
+    expected[28..36].copy_from_slice(&env.arena.clearance_8dir(-634.0, 562.0));
+    // Group 2: AG [36..59]
+    expected[36] = 1.0;
+    expected[37] = 10.0 / 25.0;
+    expected[39] = 10.0 / 25.0;
+    expected[40] = 0.5f32.cos();
+    expected[41] = 0.5f32.sin();
+    expected[42] = -4.5 / 18.0;
+    expected[43] = 9.0 / 18.0;
+    expected[44] = 1.0;
+    expected[45 + 8] = 1.0;
+    expected[56] = 1.25 / 10.0;
+    expected[57] = 4.0 / 25.0;
+    expected[58] = 2.0 / 25.0;
+    // Group 3: Pillars [59..95] (1 permanent pillar at (+4, -2))
+    expected[59] = 1.0;
+    expected[60] = 4.0 / 25.0;
+    expected[61] = -2.0 / 25.0;
+    expected[62] = 1.0;
+    expected[64] = 1.0;
+    // Group 4: Shadows [95..131] (Terrorbeak at (+3, 0), RuinsNightmare at (0, -6))
+    expected[95] = 1.0;
+    expected[96] = 3.0 / 25.0;
+    expected[98] = 1.0;
+    expected[100] = 1.0;
+    expected[101] = 0.6 / 2.0;
+    expected[102] = 1.0;
+    expected[103] = 3.0 / 25.0;
+    expected[104] = 1.0;
+    expected[106] = -6.0 / 25.0;
+    expected[108] = 1.0; // RuinsNightmare flag
+    expected[111] = 1.0; // visible
+    expected[112] = 6.0 / 25.0;
+    // Group 5: Tentacles [131..147] (blood puddle at (0, +3))
+    expected[131] = 1.0;
+    expected[133] = 3.0 / 25.0;
+    // Group 6: Lights [147..156]
+    expected[147] = 1.0;
+    expected[148] = 2.0 / 25.0;
+    expected[150] = -4.0 / 25.0;
+    expected[152] = 4.0 / 10.0;
+    expected[154] = 5.0 / 25.0;
+    expected[155] = 6.0 / 10.0;
+    for i in 0..156 {
+        assert!(
+            (obs[i] - expected[i]).abs() < 1e-5,
+            "obs[{i}] mismatch: got {}, expected {}",
+            obs[i],
+            expected[i]
+        );
+    }
+
+    // Verify Lag-Comp-OFF RTT queue delivery tick (fixed 180 ms -> tick 15) & jitter inversion FIFO clamping.
     let mut rng = Rng::seed(2026);
+    let mut lq_fixed = LatencyQueue::new(LatencyConfig::fixed_ms(180.0), &mut rng);
+    lq_fixed.push(10, PolicyAction::new(1, VerbAction::AttackAg), &mut rng);
+    lq_fixed.push(10, PolicyAction::new(2, VerbAction::EquipHambat), &mut rng);
+    assert!(lq_fixed.drain_ready(14).is_empty(), "Must NOT deliver before scheduled tick 15!");
+    let got_fixed = lq_fixed.drain_ready(15);
+    assert_eq!(got_fixed.len(), 2);
+    assert_eq!(got_fixed[0].verb, VerbAction::AttackAg);
+    assert_eq!(got_fixed[1].verb, VerbAction::EquipHambat);
+
     let mut lq_jit = LatencyQueue::new(LatencyConfig::default(), &mut rng);
     for _ in 0..100 {
         let d = lq_jit.sample_delay_ticks(&mut rng);
