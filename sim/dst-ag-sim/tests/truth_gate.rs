@@ -3365,4 +3365,31 @@ fn stationary_reach_boundaries_and_pursuit_cancellation_regressions() {
         assert!(!env.player.swing_active);
         assert!(!env.pending_ag_target, "Frame-14 callback must not restart pursuit after STOP");
     }
+
+    // F-019: Zero-direction verb `(0, EquipHambat)` after moving East `(1, None)` must STOP movement.
+    {
+        let mut env = make_clean_env();
+        env.player.hands = HandItem::Lantern;
+        env.player.x = -634.0;
+        env.player.z = 546.0;
+        env.player.update_lighting(&env.arena, None);
+
+        env.latency.push(env.tick, PolicyAction::new(1, VerbAction::None), &mut env.rng);
+        env.step_single_tick();
+        assert!(env.player.x > -634.0, "Wilson should move East on (1, None)");
+        let x_after_move = env.player.x;
+
+        env.latency.push(env.tick, PolicyAction::new(0, VerbAction::EquipHambat), &mut env.rng);
+        for _ in 0..5 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.player.hands, HandItem::Hambat);
+        assert!(!env.player.moving, "Zero-direction verb must clear moving state");
+        assert!(
+            (env.player.x - x_after_move).abs() < 1e-4,
+            "Wilson must not continue moving East after (0, EquipHambat) (x={} vs {})",
+            env.player.x,
+            x_after_move
+        );
+    }
 }

@@ -678,14 +678,19 @@ impl ArenaEnv {
                 }
                 self.player.moving = true;
             }
-        } else if cmd.move_dir == 0 && cmd.verb == VerbAction::None {
+        } else {
+            // Direction 0 (STOP/HOLD) always stops directional movement even when paired with a verb
+            // (e.g. `(0, EquipHambat)`). Pure STOP (`VerbAction::None`) additionally cancels pending
+            // pursuit and any queued chain follow-up.
             self.player.move_dir = 0;
             self.player.moving = false;
-            self.pending_ag_target = false;
-            self.pending_shadow_target = None;
-            self.pending_spider_target = None;
-            self.player.chain_armed = false;
-            self.player.next_swing_target = None;
+            if cmd.verb == VerbAction::None {
+                self.pending_ag_target = false;
+                self.pending_shadow_target = None;
+                self.pending_spider_target = None;
+                self.player.chain_armed = false;
+                self.player.next_swing_target = None;
+            }
         }
 
         if cmd.verb == VerbAction::None {
@@ -1198,12 +1203,7 @@ impl ArenaEnv {
                     None
                 }
             } else if self.player.moving || self.player.move_dir != 0 {
-                let dir = if self.player.move_dir != 0 {
-                    self.player.move_dir
-                } else {
-                    self.active_move_dir
-                };
-                PolicyAction::move_vec(dir)
+                PolicyAction::move_vec(self.player.move_dir)
             } else {
                 None
             };

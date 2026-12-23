@@ -433,11 +433,22 @@ impl WorkerPool {
                         while !st.shutdown && st.generation == my_gen {
                             st = sh.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
-                        if st.shutdown {
+                        if st.generation != my_gen {
+                            my_gen = st.generation;
+                            if st.poisoned {
+                                // Another worker panicked in this generation before we woke:
+                                // acknowledge completion without touching buffers so dispatch
+                                // cannot deadlock, then wait cleanly for Drop shutdown.
+                                st.completed_workers += 1;
+                                if st.completed_workers >= st.expected_workers {
+                                    sh.done_cv.notify_all();
+                                }
+                                continue;
+                            }
+                            st.job
+                        } else {
                             break;
                         }
-                        my_gen = st.generation;
-                        st.job
                     };
                     // SAFETY: [start..end) is disjoint across workers and caller holds buffers alive
                     // until done_cv signals that every worker completed this generation.
@@ -448,14 +459,12 @@ impl WorkerPool {
                     let panicked = res.is_err();
                     if panicked {
                         st.poisoned = true;
-                        st.shutdown = true;
                     }
                     st.completed_workers += 1;
                     if st.completed_workers >= st.expected_workers {
                         sh.done_cv.notify_all();
                     }
                     if panicked {
-                        sh.work_cv.notify_all();
                         break;
                     }
                 }
@@ -1158,5 +1167,62 @@ mod ffi_pool_tests {
             .expect("worker panic must unblock dispatcher and clean up promptly");
         assert!(r1_err, "Dispatch encountering worker panic must return Err");
         assert!(r2_err, "Subsequent dispatch on poisoned pool must return Err");
+    }
+
+    #[test]
+    fn worker_pool_panic_with_delayed_late_worker_never_deadlocks() {
+        // F-008 deterministic interleaving: hold worker 0 before it ever acquires generation 1
+        // until worker 1 has already panicked and poisoned the pool, then release worker 0.
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let release_late = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_for_w0 = Arc::clone(&release_late);
+            let pool = WorkerPool::new_with_spawner(
+                vec![(0, 4), (4, 8), (8, 12), (12, 16)],
+                |idx, task| {
+                    let gate = Arc::clone(&release_for_w0);
+                    thread::Builder::new().name(format!("late-w{idx}")).spawn(move || {
+                        if idx == 0 {
+                            let (lk, cv) = &*gate;
+                            let mut go = lk.lock().unwrap();
+                            while !*go {
+                                go = cv.wait(go).unwrap();
+                            }
+                        }
+                        task();
+                    })
+                },
+            )
+            .expect("pool creation");
+
+            let shared_probe = Arc::clone(&pool.shared);
+            let release_trigger = Arc::clone(&release_late);
+            let releaser = thread::spawn(move || {
+                // Spin-wait with tiny sleep until worker 1 has panicked & set poisoned=true.
+                loop {
+                    {
+                        let st = shared_probe.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.poisoned {
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let (lk, cv) = &*release_trigger;
+                *lk.lock().unwrap() = true;
+                cv.notify_all();
+            });
+
+            let r1 = unsafe { pool.dispatch(BatchJob::TestPanic { panic_index: 5 }) };
+            let r2 = unsafe { pool.dispatch(BatchJob::None) };
+            releaser.join().unwrap();
+            drop(pool);
+            let _ = tx.send((r1.is_err(), r2.is_err()));
+        });
+        let (r1_err, r2_err) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("late worker waking after another worker panicked must never deadlock dispatch");
+        assert!(r1_err);
+        assert!(r2_err);
     }
 }
