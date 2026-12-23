@@ -329,6 +329,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert!(env_cap.arena.schedule_cavein(0.4, -634.0, 562.0), "8th rock must be accepted!");
     assert!(!env_cap.arena.schedule_cavein(0.4, -630.0, 562.0), "9th rock must be rejected at capacity!");
     assert!(!env_cap.arena.schedule_cavein(0.4, -626.0, 562.0), "10th rock must be rejected at capacity!");
+    assert!(env_cap.arena.spawn_cavein(-628.0, 562.0).is_none(), "Immediate spawn must NOT steal reserved pending capacity!");
     let pending_n = env_cap.arena.pending_caveins.len();
     assert_eq!(pending_n, 1);
     for _ in 0..30 {
@@ -337,6 +338,28 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert!(env_cap.arena.pending_caveins.is_empty());
     let fallen_after = env_cap.arena.pillars.iter().filter(|p| !p.permanent && !p.breaking).count();
     assert_eq!(fallen_after, MAX_FALLEN_PILLARS, "All accepted rocks must realize with zero silent drops!");
+
+    // Mixed simultaneous ready + still-pending reservations (5 fallen + 2 due + 1 pending = 8).
+    let mut env_mix = ArenaEnv::new(cfg.clone(), 15);
+    for i in 0..5u32 {
+        let mut fp = dst_ag_sim::arena::Pillar::falling_cavein(900 + i, -640.0 + (i as f32) * 2.0, 560.0);
+        fp.falling = false;
+        fp.y = 0.0;
+        fp.barrier = true;
+        env_mix.arena.pillars.push(fp);
+    }
+    assert!(env_mix.arena.schedule_cavein(DT * 0.5, -634.0, 562.0));
+    assert!(env_mix.arena.schedule_cavein(DT * 0.5, -630.0, 562.0));
+    assert!(env_mix.arena.schedule_cavein(0.5, -626.0, 562.0));
+    assert!(env_mix.arena.spawn_cavein(-624.0, 562.0).is_none(), "Immediate spawn rejected while 5 + 3 == MAX!");
+    env_mix.arena.tick(DT);
+    assert_eq!(env_mix.arena.pending_caveins.len(), 1);
+    assert_eq!(env_mix.arena.pillars.iter().filter(|p| !p.permanent && !p.breaking).count(), 7);
+    for _ in 0..30 {
+        env_mix.arena.tick(DT);
+    }
+    assert!(env_mix.arena.pending_caveins.is_empty());
+    assert_eq!(env_mix.arena.pillars.iter().filter(|p| !p.permanent && !p.breaking).count(), MAX_FALLEN_PILLARS);
 
     // 3c. Unobstructed charge hit radius boundary: immediately inside (3.85u) vs outside (3.95u) of 3.90u.
     let mut env_hit = ArenaEnv::new(cfg.clone(), 12);
@@ -645,9 +668,18 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut p_ae = p_pr.clone();
     p_ae.shadows[0].aggro_engaged = true;
     assert_ne!(p_pr.state_hash(), p_ae.state_hash(), "state_hash must cover shadow.aggro_engaged");
-    let mut p_ra = p_pr.clone();
-    p_ra.shadows[0].recent_attack_rem = 2.0;
-    assert_ne!(p_pr.state_hash(), p_ra.state_hash(), "state_hash must cover shadow.recent_attack_rem");
+    let mut p_ds = p_pr.clone();
+    p_ds.shadows[0].deaggro_started = true;
+    assert_ne!(p_pr.state_hash(), p_ds.state_hash(), "state_hash must cover shadow.deaggro_started");
+    let mut p_ct = base.clone();
+    p_ct.player.combat_target = Some(dst_ag_sim::player::SwingTarget::Shadow(9));
+    assert_ne!(h0, p_ct.state_hash(), "state_hash must cover player.combat_target");
+    let mut p_lct = base.clone();
+    p_lct.player.last_combat_target = Some(dst_ag_sim::player::SwingTarget::Shadow(9));
+    assert_ne!(h0, p_lct.state_hash(), "state_hash must cover player.last_combat_target");
+    let mut p_lsa = base.clone();
+    p_lsa.player.last_start_attack_rem = 2.0;
+    assert_ne!(h0, p_lsa.state_hash(), "state_hash must cover player.last_start_attack_rem");
     let mut p_scd = base.clone();
     p_scd.shadow_spawn_cd = Some(7.5);
     assert_ne!(h0, p_scd.state_hash(), "state_hash must cover shadow_spawn_cd");
@@ -1275,28 +1307,118 @@ fn mechanics_and_safety_regressions() {
     assert!(sp_ret.is_engaged() && sp_ret.provoked_rem == SHADOW_PROVOKED_SECS);
     sp_ret.attacking = false;
     for _ in 0..200 {
-        let _ = sp_ret.tick(DT, -634.0, 562.0, &ar_ret, false);
+        let _ = sp_ret.tick(DT, -634.0, 562.0, &ar_ret, false, false);
     }
     assert!(!sp_ret.is_engaged() && sp_ret.provoked_rem == 0.0 && sp_ret.deaggro_rem == 0.0, "Provoked shadow must disengage after 6.0s recovery while sane!");
 
-    // Recent-attack grace period (F-053): swing start at provoked_rem=0.05s keeps shadow engaged for 5.0s.
+    // Recent-attack grace period & multi-target switching (F-053):
+    // Engaged shadow A at provoked_rem=0.05s is retained while A is combat_target or last_combat_target,
+    // and disengages once Wilson switches through B to C.
     let mut e_ra = ArenaEnv::new(cfg.clone(), 23);
     e_ra.shadow_pop_cd = 999.0;
-    e_ra.shadow_target_pop = 0; // cleanup eligible if disengaged
-    e_ra.shadow_spawn_cd = Some(DT * 0.5);
+    e_ra.shadow_target_pop = 3; // hold all three shadows while testing target-switch retention
+    e_ra.shadow_spawn_cd = None;
     e_ra.player.sanity = 60.0;
     e_ra.player.insane = false;
     e_ra.player.hands = HandItem::Hambat;
     e_ra.player.glow_rem = 55.0;
     e_ra.player.update_lighting(&e_ra.arena, None);
-    let sid_ra = e_ra.arena.alloc_id();
-    let mut s_ra = Shadow::spawn(sid_ra, ShadowKind::CrawlingHorror, e_ra.player.x + 2.0, e_ra.player.z);
-    s_ra.provoked_rem = 0.05;
-    s_ra.cooldown = 99.0;
-    e_ra.shadows.push(s_ra);
-    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // sets recent_attack_rem = 5.0
-    assert!(!e_ra.shadows.is_empty(), "Shadow under active recent-attack grace must NOT despawn during swing!");
-    assert!(e_ra.shadows[0].recent_attack_rem > 4.5 && e_ra.shadows[0].is_engaged());
+    let sid_a = e_ra.arena.alloc_id();
+    let mut s_a = Shadow::spawn(sid_a, ShadowKind::CrawlingHorror, e_ra.player.x + 2.0, e_ra.player.z);
+    s_a.aggro_engaged = true;
+    s_a.deaggro_started = true;
+    s_a.deaggro_rem = 0.0;
+    s_a.provoked_rem = 0.05;
+    s_a.cooldown = 99.0;
+    let sid_b = e_ra.arena.alloc_id();
+    let mut s_b = Shadow::spawn(sid_b, ShadowKind::CrawlingHorror, e_ra.player.x, e_ra.player.z + 2.2);
+    s_b.cooldown = 99.0;
+    let sid_c = e_ra.arena.alloc_id();
+    let mut s_c = Shadow::spawn(sid_c, ShadowKind::CrawlingHorror, e_ra.player.x - 2.3, e_ra.player.z);
+    s_c.cooldown = 99.0;
+    e_ra.shadows.push(s_a);
+    e_ra.shadows.push(s_b);
+    e_ra.shadows.push(s_c);
+    // Start swing at A (sets combat_target=A, last_start_attack_rem=5.0).
+    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    assert_eq!(e_ra.player.combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_a)));
+    assert!(e_ra.player.last_start_attack_rem > 4.5);
+    assert!(e_ra.shadows.iter().any(|s| s.id == sid_a && s.is_engaged()), "Engaged shadow A must stay retained by active swing!");
+    // Wait until A's provoked_rem expires to 0.0 while recent-attack still holds.
+    for _ in 0..3 {
+        e_ra.step_single_tick();
+    }
+    let a_still = e_ra.shadows.iter().find(|s| s.id == sid_a).expect("A must survive recent-attack window");
+    assert!(a_still.provoked_rem == 0.0 && a_still.is_engaged());
+    // Move slightly closer to B and switch combat_target: A becomes last_combat_target (still retained).
+    e_ra.player.swing_active = false;
+    e_ra.player.swing_cd = 0.0;
+    e_ra.shadows[1].x = e_ra.player.x + 1.5;
+    e_ra.shadows[1].z = e_ra.player.z;
+    e_ra.shadows[0].x = e_ra.player.x + 3.0;
+    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    assert_eq!(e_ra.player.combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_b)));
+    assert_eq!(e_ra.player.last_combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_a)));
+    assert!(e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap().is_engaged(), "A as last_combat_target stays retained!");
+    // Switch to C: A is evicted from both combat_target and last_combat_target, so A MUST disengage on next tick.
+    e_ra.player.swing_active = false;
+    e_ra.player.swing_cd = 0.0;
+    e_ra.shadows[2].x = e_ra.player.x + 1.2;
+    e_ra.shadows[2].z = e_ra.player.z;
+    e_ra.shadows[1].x = e_ra.player.x + 3.2;
+    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    assert_eq!(e_ra.player.combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_c)));
+    assert_eq!(e_ra.player.last_combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_b)));
+    assert!(!e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap().is_engaged(), "A must disengage after switching through B to C!");
+    // Once disengaged and population target drops below len (with B/C still engaged), A is removed by cleanup.
+    for s in e_ra.shadows.iter_mut().filter(|s| s.id != sid_a) {
+        s.aggro_engaged = true;
+    }
+    e_ra.shadow_target_pop = 2;
+    e_ra.shadow_spawn_cd = Some(DT * 0.5);
+    e_ra.step_single_tick();
+    assert!(e_ra.shadows.iter().all(|s| s.id != sid_a), "Disengaged A must be removed by cleanup!");
+
+    // Neutral shadow with ready attack (F-054):
+    // 1) Starting and canceling/missing a swing while sane must NOT provoke the neutral shadow.
+    let mut e_n1 = ArenaEnv::new(cfg.clone(), 25);
+    e_n1.shadow_pop_cd = 999.0;
+    e_n1.player.sanity = 60.0;
+    e_n1.player.insane = false;
+    e_n1.player.hands = HandItem::Hambat;
+    e_n1.player.glow_rem = 55.0;
+    e_n1.player.update_lighting(&e_n1.arena, None);
+    let sid_n1 = e_n1.arena.alloc_id();
+    let mut s_n1 = Shadow::spawn(sid_n1, ShadowKind::CrawlingHorror, e_n1.player.x + 2.0, e_n1.player.z);
+    s_n1.cooldown = 0.0; // ready to attack immediately if provoked!
+    e_n1.shadows.push(s_n1);
+    e_n1.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    // Move shadow out of range before Frame 8 so the swing misses.
+    e_n1.shadows[0].x = e_n1.player.x + 8.0;
+    for _ in 0..10 {
+        e_n1.step_single_tick();
+    }
+    assert!(!e_n1.shadows[0].is_engaged() && !e_n1.shadows[0].attacking, "Missed swing at neutral shadow must NOT provoke it!");
+    assert_eq!(e_n1.shadow_hits_taken, 0);
+
+    // 2) Landed first hit on a neutral shadow with ready attack MUST teleport it (no premature windup).
+    let mut e_n2 = ArenaEnv::new(cfg.clone(), 26);
+    e_n2.shadow_pop_cd = 999.0;
+    e_n2.player.sanity = 60.0;
+    e_n2.player.insane = false;
+    e_n2.player.hands = HandItem::Hambat;
+    e_n2.player.glow_rem = 55.0;
+    e_n2.player.update_lighting(&e_n2.arena, None);
+    let sid_n2 = e_n2.arena.alloc_id();
+    let mut s_n2 = Shadow::spawn(sid_n2, ShadowKind::CrawlingHorror, e_n2.player.x + 2.0, e_n2.player.z);
+    s_n2.cooldown = 0.0; // ready attack would suppress teleport if prematurely provoked!
+    e_n2.shadows.push(s_n2);
+    e_n2.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    for _ in 0..6 {
+        e_n2.step_single_tick();
+    }
+    assert_eq!(e_n2.shadows[0].teleports, 1, "First landed hit on neutral shadow with ready attack must teleport!");
+    assert!(e_n2.shadows[0].is_engaged(), "Landed hit must engage retaliation!");
 
     // Kill-and-replacement scheduling (F-038): killing a shadow at target_pop=1 schedules 5..15s replacement, NOT instant respawn.
     let mut e_rep = ArenaEnv::new(cfg.clone(), 24);
@@ -1320,12 +1442,26 @@ fn mechanics_and_safety_regressions() {
     assert!(e_rep.shadows.is_empty(), "Killed shadow must NOT respawn immediately!");
     let delay = e_rep.shadow_spawn_cd.expect("Replacement spawn task must be scheduled!");
     assert!((SHADOW_SPAWN_INTERVAL_MIN - 0.5..=SHADOW_SPAWN_INTERVAL_MAX).contains(&delay), "Replacement delay {delay} outside 5..15s!");
-    // Changing target_pop (1 -> 2) while replacement is already pending must preserve existing delay.
-    e_rep.player.sanity = 10.0;
-    e_rep.shadow_spawn_cd = Some(9.0);
-    e_rep.shadow_pop_cd = DT * 0.5;
-    e_rep.step_single_tick();
-    assert!(e_rep.shadow_spawn_cd.unwrap() > 8.5, "StartSpawn must preserve existing scheduled replacement!");
+    // Changing target_pop (1 -> 2) while replacement is already pending must preserve existing delay (F-055).
+    let mut saw_preserved = false;
+    for s in 1..=50u64 {
+        let mut ep = ArenaEnv::new(cfg.clone(), s);
+        ep.shadow_target_pop = 1;
+        ep.player.sanity = 10.0;
+        ep.shadow_spawn_cd = Some(9.0);
+        ep.shadow_pop_cd = DT * 0.5;
+        ep.step_single_tick();
+        if ep.shadow_target_pop == 2 {
+            let rem = ep.shadow_spawn_cd.expect("Existing spawn task must remain scheduled");
+            assert!(
+                (rem - (9.0 - DT)).abs() < 1e-4,
+                "StartSpawn must preserve existing 9.0s delay on 1->2 transition, got {rem}"
+            );
+            saw_preserved = true;
+            break;
+        }
+    }
+    assert!(saw_preserved, "Expected a deterministic seed triggering shadow_target_pop 1 -> 2!");
 
     // Population target grows probabilistically (not instantly) at <=100 and <=20 sanity.
     let mut saw_pop_zero = false;
@@ -1392,7 +1528,7 @@ fn mechanics_and_safety_regressions() {
     rn.dash_dx = 1.0;
     rn.dash_dz = 0.0;
     let ar = Arena::world7(&mut Rng::seed(1), 0.0);
-    let hit = rn.tick(DT, -633.0, 562.0, &ar, true);
+    let hit = rn.tick(DT, -633.0, 562.0, &ar, true, false);
     assert!(hit.is_some());
     assert!(!rn.attacking && rn.dash_rem == 0.0 && rn.cooldown >= BEAK_ATK_COOLDOWN - 1e-4);
 

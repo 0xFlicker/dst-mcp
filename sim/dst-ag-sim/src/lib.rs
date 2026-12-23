@@ -254,6 +254,17 @@ impl ArenaEnv {
             Some(SwingTarget::Ag) => 1,
             Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
         });
+        mix_u64(match p.combat_target {
+            None => 0,
+            Some(SwingTarget::Ag) => 1,
+            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
+        });
+        mix_u64(match p.last_combat_target {
+            None => 0,
+            Some(SwingTarget::Ag) => 1,
+            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
+        });
+        mix_f32(&mut mix_u64, p.last_start_attack_rem);
         mix_f32(&mut mix_u64, p.flinch_rem);
         mix_u64(match p.craft_kind { None => 0, Some(CraftKind::Footballhat) => 1, Some(CraftKind::Torch) => 2 });
         mix_f32(&mut mix_u64, p.craft_rem);
@@ -354,9 +365,8 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, s.dash_dx);
             mix_f32(&mut mix_u64, s.dash_dz);
             mix_f32(&mut mix_u64, s.rot_rad);
-            mix_u64(s.aggro_engaged as u64);
+            mix_u64(((s.aggro_engaged as u64) << 1) | s.deaggro_started as u64);
             mix_f32(&mut mix_u64, s.provoked_rem);
-            mix_f32(&mut mix_u64, s.recent_attack_rem);
             mix_f32(&mut mix_u64, s.deaggro_rem);
         }
         mix_u64(self.tentacles.len() as u64);
@@ -699,13 +709,13 @@ impl ArenaEnv {
             return true;
         }
         self.pending_shadow_target = None;
-        if let SwingTarget::Shadow(id) = target {
-            // shadowcreature.lua keeptargetfn: recent attack start retains target for 5.0s.
-            if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
-                s.recent_attack_rem = SHADOW_RECENT_ATTACK_SECS;
-                s.aggro_engaged = true;
-            }
+        // Mirror combat.lua SetTarget + StartAttack: retain only already-engaged shadows in Shadow::tick,
+        // never provoke a neutral shadow before Wilson's impact frame lands.
+        if self.player.combat_target != Some(target) {
+            self.player.last_combat_target = self.player.combat_target;
+            self.player.combat_target = Some(target);
         }
+        self.player.last_start_attack_rem = SHADOW_RECENT_ATTACK_SECS;
         self.player.moving = false;
         self.player.move_dir = 0;
         self.player.swing_active = true;
@@ -990,10 +1000,25 @@ impl ArenaEnv {
             }
         }
 
-        // 9. Shadows tick (insane Wilson or bounded provoked/deaggro retaliation timers).
+        // 9. Shadows tick (insane Wilson or bounded provoked/recent-attack/deaggro retention).
         let is_insane = self.player.insane;
+        let px = self.player.x;
+        let pz = self.player.z;
+        let combat_target = self.player.combat_target;
+        let last_combat_target = self.player.last_combat_target;
+        let attack_active = self.player.last_start_attack_rem > 0.0;
         for s in &mut self.shadows {
-            if let Some(raw_dmg) = s.tick(DT, self.player.x, self.player.z, &self.arena, is_insane) {
+            let tgt = Some(SwingTarget::Shadow(s.id));
+            let recent_attack_active =
+                attack_active && (combat_target == tgt || last_combat_target == tgt);
+            if let Some(raw_dmg) = s.tick(
+                DT,
+                px,
+                pz,
+                &self.arena,
+                is_insane,
+                recent_attack_active,
+            ) {
                 if !self.player.dead {
                     self.player.apply_damage(raw_dmg);
                     self.shadow_hits_taken += 1;

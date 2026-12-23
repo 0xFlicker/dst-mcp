@@ -206,7 +206,7 @@ impl Arena {
 
     pub fn spawn_cavein(&mut self, x: f32, z: f32) -> Option<u32> {
         let fallen_count = self.pillars.iter().filter(|p| !p.permanent && !p.breaking).count();
-        if fallen_count >= MAX_FALLEN_PILLARS {
+        if fallen_count + self.pending_caveins.len() >= MAX_FALLEN_PILLARS {
             return None;
         }
         let (cx, cz) = self.clamp(x, z);
@@ -379,7 +379,11 @@ impl Arena {
             }
         });
         for (rx, rz) in ready {
-            self.spawn_cavein(rx, rz);
+            let spawned = self.spawn_cavein(rx, rz);
+            assert!(
+                spawned.is_some(),
+                "reserved cave-in failed to realize at ({rx}, {rz})"
+            );
         }
         let mut impacts = Vec::new();
         for p in &mut self.pillars {

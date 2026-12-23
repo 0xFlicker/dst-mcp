@@ -60,6 +60,11 @@ pub struct Player {
     pub chain_armed: bool,
     pub next_swing_target: Option<SwingTarget>,
     pub swing_cd: f32, // Cooldown before next swing can start
+    /// Mirrors `combat.lua` (`target`, `lasttargetGUID`, `laststartattacktime`) for
+    /// `shadowcreature.lua` `IsRecentTarget` retention (5.0s from swing start).
+    pub combat_target: Option<SwingTarget>,
+    pub last_combat_target: Option<SwingTarget>,
+    pub last_start_attack_rem: f32,
 
     // Stagger / busy windows
     pub flinch_rem: f32,
@@ -136,6 +141,9 @@ impl Player {
             chain_armed: false,
             next_swing_target: None,
             swing_cd: 0.0,
+            combat_target: None,
+            last_combat_target: None,
+            last_start_attack_rem: 0.0,
             flinch_rem: 0.0,
             craft_kind: None,
             craft_rem: 0.0,
@@ -449,6 +457,9 @@ impl Player {
         // so a glowberry finishing on the exact Charlie strike tick illuminates and protects Wilson.
         if self.swing_cd > 0.0 {
             self.swing_cd = (self.swing_cd - dt).max(0.0);
+        }
+        if self.last_start_attack_rem > 0.0 {
+            self.last_start_attack_rem = (self.last_start_attack_rem - dt).max(0.0);
         }
         if self.flinch_rem > 0.0 {
             self.flinch_rem = (self.flinch_rem - dt).max(0.0);

@@ -212,13 +212,17 @@ fn compute_lit_baseline_spm(samples: &[HeuristicSample]) -> Option<f32> {
     if !s0.in_light {
         return None;
     }
+    let min_consumable_loss = (-GLOWBERRY_SANITY_DELTA).min(-BLUECAP_SANITY_DELTA);
     let mut last_clean_idx = 0usize;
     for i in 1..samples.len() {
         let prev = &samples[i - 1];
         let smp = &samples[i];
-        let step_dt = (smp.t_sec - prev.t_sec).max(0.0);
-        let max_plausible_drop = step_dt * 1.0 + 3.0;
+        let step_dt = smp.t_sec - prev.t_sec;
+        let max_plausible_drop = step_dt.max(0.0) * 1.0 + 3.0;
         if !smp.in_light
+            || !smp.t_sec.is_finite()
+            || step_dt < 0.0
+            || max_plausible_drop >= min_consumable_loss
             || smp.sanity > prev.sanity
             || smp.hunger > prev.hunger
             || (prev.sanity - smp.sanity) > max_plausible_drop
@@ -511,6 +515,10 @@ mod tests {
         let s = vec![mk(0.0, 50.0, 150.0, true), mk(6.0, 49.5, 150.0, true), mk(10.0, 34.0, 150.0, true)];
         let rate = compute_lit_baseline_spm(&s).expect("clean 6s lit prefix");
         assert!((rate - 5.0).abs() < 0.05, "got {rate}");
+        // Sparse capped-hunger interval where glowberry (-10) would be indistinguishable from allowed drain.
+        let sparse = vec![mk(0.0, 50.0, 150.0, true), mk(6.0, 49.5, 150.0, true), mk(18.0, 38.5, 150.0, true)];
+        let sparse_rate = compute_lit_baseline_spm(&sparse).expect("clean 6s lit prefix before sparse gap");
+        assert!((sparse_rate - 5.0).abs() < 0.05, "got {sparse_rate}");
         // Subsecond window (< 2.0s) returns None instead of flooring duration to 1.0s.
         let short = vec![mk(0.0, 50.0, 150.0, true), mk(0.8, 49.9, 150.0, true)];
         assert!(compute_lit_baseline_spm(&short).is_none());

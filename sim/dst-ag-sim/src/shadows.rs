@@ -91,11 +91,11 @@ pub struct Shadow {
     pub dash_dx: f32,
     pub dash_dz: f32,
     /// Bounded retaliation & sane-target disengagement (`shadowcreature.lua` keeptargetfn):
-    /// `provoked_rem` (6.0s from hit), `recent_attack_rem` (5.0s from swing start), and
-    /// `deaggro_rem` (2.5s after leaving insanity).
+    /// `aggro_engaged` mirrors `combat.target == wilson`; `provoked_rem` (6.0s from hit);
+    /// `deaggro_started` / `deaggro_rem` (2.5s after leaving insanity).
     pub aggro_engaged: bool,
     pub provoked_rem: f32,
-    pub recent_attack_rem: f32,
+    pub deaggro_started: bool,
     pub deaggro_rem: f32,
 }
 
@@ -119,7 +119,7 @@ impl Shadow {
             dash_dz: 0.0,
             aggro_engaged: false,
             provoked_rem: 0.0,
-            recent_attack_rem: 0.0,
+            deaggro_started: false,
             deaggro_rem: 0.0,
         }
     }
@@ -194,37 +194,55 @@ impl Shadow {
     pub fn is_engaged(&self) -> bool {
         self.aggro_engaged
             || self.provoked_rem > 0.0
-            || self.recent_attack_rem > 0.0
             || self.deaggro_rem > 0.0
     }
 
     /// Advance shadow AI for one 30 Hz tick.
-    /// `player_insane`: Wilson insanity hysteresis (30/35). Shadow keeps aggro while insane,
-    /// within 6.0s of being hit (`provoked_rem`), within 5.0s of an attack start (`recent_attack_rem`),
-    /// or within 2.5s of Wilson recovering (`deaggro_rem`).
+    /// `player_insane`: Wilson insanity hysteresis (30/35).
+    /// `recent_attack_active`: true iff this shadow matches Wilson's `combat.target` or
+    /// `lasttargetGUID` within 5.0s of Wilson starting an attack (`shadowcreature.lua`
+    /// `keeptargetfn`). Applies only to an already-engaged shadow; neutral shadows acquire
+    /// Wilson only via insanity or `take_hit`.
     /// Returns `Some(raw_damage)` if the shadow landed a strike on Wilson this tick.
-    pub fn tick(&mut self, dt: f32, px: f32, pz: f32, arena: &Arena, player_insane: bool) -> Option<f32> {
+    pub fn tick(
+        &mut self,
+        dt: f32,
+        px: f32,
+        pz: f32,
+        arena: &Arena,
+        player_insane: bool,
+        recent_attack_active: bool,
+    ) -> Option<f32> {
         self.cooldown = (self.cooldown - dt).max(0.0);
         if self.provoked_rem > 0.0 {
             self.provoked_rem = (self.provoked_rem - dt).max(0.0);
         }
-        if self.recent_attack_rem > 0.0 {
-            self.recent_attack_rem = (self.recent_attack_rem - dt).max(0.0);
-        }
         if player_insane {
             self.aggro_engaged = true;
+            self.deaggro_started = false;
             self.deaggro_rem = 0.0;
-        } else if self.aggro_engaged {
-            // Transitioned out of insanity (or freshly provoked/targeted while sane): arm 2.5s deaggro window.
-            self.aggro_engaged = false;
-            self.deaggro_rem = SHADOW_DEAGGRO_SECS;
-        } else if self.deaggro_rem > 0.0 {
-            self.deaggro_rem = (self.deaggro_rem - dt).max(0.0);
+        } else {
+            if self.deaggro_started {
+                self.deaggro_rem = (self.deaggro_rem - dt).max(0.0);
+            } else if self.aggro_engaged {
+                // First tick sane while engaged: mirror `_deaggrotime = t` (2.5s window).
+                self.deaggro_started = true;
+                self.deaggro_rem = SHADOW_DEAGGRO_SECS;
+            } else if self.deaggro_rem > 0.0 {
+                self.deaggro_rem = (self.deaggro_rem - dt).max(0.0);
+            }
+            if self.aggro_engaged
+                && self.provoked_rem <= 0.0
+                && self.deaggro_rem <= 0.0
+                && !recent_attack_active
+            {
+                self.aggro_engaged = false;
+                self.provoked_rem = 0.0;
+                self.deaggro_started = false;
+                self.deaggro_rem = 0.0;
+            }
         }
-        let can_aggro = player_insane
-            || self.provoked_rem > 0.0
-            || self.recent_attack_rem > 0.0
-            || self.deaggro_rem > 0.0;
+        let can_aggro = player_insane || self.is_engaged();
         let d = dist(self.x, self.z, px, pz);
         if !can_aggro && !self.attacking && self.dash_rem <= 0.0 {
             // Neutral or disengaged shadow creatures wait peacefully until Wilson turns insane or attacks them.
