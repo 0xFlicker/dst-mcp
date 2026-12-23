@@ -63,6 +63,127 @@ fn split_monotonic_segments(frames: &[DemoFrame]) -> Result<Vec<&[DemoFrame]>, S
     Ok(segs)
 }
 
+fn build_snippet_config(f0: &DemoFrame) -> SimConfig {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::fixed_ms(180.0);
+    cfg.kit.start_x = f0.px;
+    cfg.kit.start_z = f0.pz;
+    cfg.kit.hp = f0.hp.max(1.0);
+    cfg.kit.hunger = f0.hun;
+    cfg.kit.sanity = f0.san;
+    if let Some((gx, gz)) = f0.ag_pos {
+        cfg.kit.ag_x = gx;
+        cfg.kit.ag_z = gz;
+    }
+    cfg
+}
+
+fn eval_demo_frames(
+    name: &str,
+    frames: &[DemoFrame],
+) -> Result<(usize, f32, f32, usize, usize, usize), String> {
+    if frames.is_empty() {
+        return Err(format!("[human-demos] {name}: ERROR empty file (0 frames)"));
+    }
+    let segs = split_monotonic_segments(frames)
+        .map_err(|msg| format!("[human-demos] {name}: {msg}"))?;
+
+    let mut file_err_sum = 0.0f32;
+    let mut file_max = 0.0f32;
+    let mut file_n = 0usize;
+    let mut eval_segs = 0usize;
+    let mut skipped_tail_segs = 0usize;
+    let mut skipped_tail_frames = 0usize;
+
+    // Evaluate 5-second non-overlapping snippets (100 frames at ~20 Hz) per segment.
+    const MAX_FRAME_GAP_SECS: f32 = 5.0;
+    const MAX_SNIPPET_SECS: f32 = 30.0;
+    for (seg_idx, seg) in segs.iter().enumerate() {
+        if seg.len() < 21 {
+            skipped_tail_segs += 1;
+            skipped_tail_frames += seg.len();
+            continue;
+        }
+        eval_segs += 1;
+        for start in (0..seg.len().saturating_sub(20)).step_by(100) {
+            let end = (start + 100).min(seg.len() - 1);
+            let f0 = &seg[start];
+            let f_end = &seg[end];
+            let snip_dur = f_end.sim_t - f0.sim_t;
+            if !snip_dur.is_finite() || snip_dur <= 0.0 || snip_dur > MAX_SNIPPET_SECS {
+                return Err(format!(
+                    "[human-demos] {name} seg {}: invalid snippet duration {snip_dur}s (expected 0 < dur <= {MAX_SNIPPET_SECS}s)",
+                    seg_idx + 1
+                ));
+            }
+            let cfg = build_snippet_config(f0);
+            let mut env = ArenaEnv::new(cfg, 42);
+            let mut snip_err = 0.0f32;
+            let mut cur_move_dir: u8 = 0;
+            // Track cumulative elapsed ticks from snippet start to avoid rounding drift bias.
+            let mut sim_ticks_done: u64 = 0;
+            let max_snip_ticks = (MAX_SNIPPET_SECS * TICK_RATE_HZ as f32).ceil() as u64;
+            for i in start..end {
+                let fr = &seg[i];
+                let fnxt = &seg[i + 1];
+                let gap = fnxt.sim_t - fr.sim_t;
+                if !gap.is_finite() || gap < 0.0 || gap > MAX_FRAME_GAP_SECS {
+                    return Err(format!(
+                        "[human-demos] {name} seg {}: invalid frame gap {gap}s at frame {i} (expected 0..={MAX_FRAME_GAP_SECS}s)",
+                        seg_idx + 1
+                    ));
+                }
+                for rpc in &fr.rpcs {
+                    match rpc.rpc.as_str() {
+                        "DirectWalking" | "DragWalking" => {
+                            if let (Some(dx), Some(dz)) = (rpc.x, rpc.z) {
+                                cur_move_dir = PolicyAction::quantize_dir(dx, dz);
+                            }
+                        }
+                        "StopWalking" => cur_move_dir = 0,
+                        _ => {}
+                    }
+                }
+                // Enqueue commands through the exact 180 ms Lag-Comp-OFF RTT queue used in training/eval.
+                env.latency.push(
+                    env.tick,
+                    PolicyAction::new(cur_move_dir, VerbAction::None),
+                    &mut env.rng,
+                );
+                let target_ticks = (((fnxt.sim_t - f0.sim_t).max(0.0) * TICK_RATE_HZ as f32).round() as u64)
+                    .max(sim_ticks_done)
+                    .min(max_snip_ticks);
+                let delta_ticks = target_ticks - sim_ticks_done;
+                for _ in 0..delta_ticks {
+                    if env.done {
+                        break;
+                    }
+                    env.step_single_tick();
+                }
+                sim_ticks_done = target_ticks;
+                snip_err += dist(env.player.x, env.player.z, fnxt.px, fnxt.pz);
+            }
+            if sim_ticks_done == 0 {
+                return Err(format!(
+                    "[human-demos] {name} seg {}: snippet [{start}..{end}] advanced 0 simulation ticks",
+                    seg_idx + 1
+                ));
+            }
+            let mean_snip = snip_err / ((end - start) as f32);
+            file_err_sum += mean_snip;
+            file_max = file_max.max(mean_snip);
+            file_n += 1;
+        }
+    }
+    if file_n == 0 {
+        return Err(format!(
+            "[human-demos] {name}: ERROR produced 0 snippets across {} segment(s)",
+            segs.len()
+        ));
+    }
+    Ok((file_n, file_err_sum, file_max, eval_segs, skipped_tail_segs, skipped_tail_frames))
+}
+
 fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
     let files = collect_files(dir, ".jsonl")?;
     if files.is_empty() {
@@ -79,127 +200,11 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy();
         match load_human_demo_jsonl(path) {
-            Ok(frames) if !frames.is_empty() => {
-                let segs = match split_monotonic_segments(&frames) {
-                    Ok(segs) => segs,
-                    Err(msg) => {
-                        invalid_files += 1;
-                        eprintln!("[human-demos] {name}: {msg}");
-                        continue;
-                    }
-                };
-                let mut cfg = SimConfig::default();
-                cfg.latency = LatencyConfig::fixed_ms(180.0);
-                let mut file_err_sum = 0.0f32;
-                let mut file_max = 0.0f32;
-                let mut file_n = 0usize;
-                let mut eval_segs = 0usize;
-                let mut skipped_tail_segs = 0usize;
-                let mut skipped_tail_frames = 0usize;
-
-                // Evaluate 5-second non-overlapping snippets (100 frames at ~20 Hz) per segment.
-                const MAX_FRAME_GAP_SECS: f32 = 5.0;
-                const MAX_SNIPPET_SECS: f32 = 30.0;
-                let mut seg_err: Option<String> = None;
-                'seg_loop: for (seg_idx, seg) in segs.iter().enumerate() {
-                    if seg.len() < 21 {
-                        skipped_tail_segs += 1;
-                        skipped_tail_frames += seg.len();
-                        continue;
-                    }
-                    eval_segs += 1;
-                    for start in (0..seg.len().saturating_sub(20)).step_by(100) {
-                        let end = (start + 100).min(seg.len() - 1);
-                        let f0 = &seg[start];
-                        let f_end = &seg[end];
-                        let snip_dur = f_end.sim_t - f0.sim_t;
-                        if !snip_dur.is_finite() || snip_dur <= 0.0 || snip_dur > MAX_SNIPPET_SECS {
-                            seg_err = Some(format!(
-                                "[human-demos] {name} seg {}: invalid snippet duration {snip_dur}s (expected 0 < dur <= {MAX_SNIPPET_SECS}s)",
-                                seg_idx + 1
-                            ));
-                            break 'seg_loop;
-                        }
-                        cfg.kit.start_x = f0.px;
-                        cfg.kit.start_z = f0.pz;
-                        cfg.kit.hp = f0.hp.max(1.0);
-                        cfg.kit.hunger = f0.hun;
-                        cfg.kit.sanity = f0.san;
-                        if let Some((gx, gz)) = f0.ag_pos {
-                            cfg.kit.ag_x = gx;
-                            cfg.kit.ag_z = gz;
-                        }
-                        let mut env = ArenaEnv::new(cfg.clone(), 42);
-                        let mut snip_err = 0.0f32;
-                        let mut cur_move_dir: u8 = 0;
-                        // Track cumulative elapsed ticks from snippet start to avoid rounding drift bias.
-                        let mut sim_ticks_done: u64 = 0;
-                        let max_snip_ticks = (MAX_SNIPPET_SECS * TICK_RATE_HZ as f32).ceil() as u64;
-                        for i in start..end {
-                            let fr = &seg[i];
-                            let fnxt = &seg[i + 1];
-                            let gap = fnxt.sim_t - fr.sim_t;
-                            if !gap.is_finite() || gap < 0.0 || gap > MAX_FRAME_GAP_SECS {
-                                seg_err = Some(format!(
-                                    "[human-demos] {name} seg {}: invalid frame gap {gap}s at frame {i} (expected 0..={MAX_FRAME_GAP_SECS}s)",
-                                    seg_idx + 1
-                                ));
-                                break 'seg_loop;
-                            }
-                            for rpc in &fr.rpcs {
-                                match rpc.rpc.as_str() {
-                                    "DirectWalking" | "DragWalking" => {
-                                        if let (Some(dx), Some(dz)) = (rpc.x, rpc.z) {
-                                            cur_move_dir = PolicyAction::quantize_dir(dx, dz);
-                                        }
-                                    }
-                                    "StopWalking" => cur_move_dir = 0,
-                                    _ => {}
-                                }
-                            }
-                            // Enqueue commands through the exact 180 ms Lag-Comp-OFF RTT queue used in training/eval.
-                            env.latency.push(
-                                env.tick,
-                                PolicyAction::new(cur_move_dir, VerbAction::None),
-                                &mut env.rng,
-                            );
-                            let target_ticks = (((fnxt.sim_t - f0.sim_t).max(0.0) * TICK_RATE_HZ as f32).round() as u64)
-                                .max(sim_ticks_done)
-                                .min(max_snip_ticks);
-                            let delta_ticks = target_ticks - sim_ticks_done;
-                            for _ in 0..delta_ticks {
-                                if env.done {
-                                    break;
-                                }
-                                env.step_single_tick();
-                            }
-                            sim_ticks_done = target_ticks;
-                            snip_err += dist(env.player.x, env.player.z, fnxt.px, fnxt.pz);
-                        }
-                        if sim_ticks_done == 0 {
-                            seg_err = Some(format!(
-                                "[human-demos] {name} seg {}: snippet [{start}..{end}] advanced 0 simulation ticks",
-                                seg_idx + 1
-                            ));
-                            break 'seg_loop;
-                        }
-                        let mean_snip = snip_err / ((end - start) as f32);
-                        file_err_sum += mean_snip;
-                        file_max = file_max.max(mean_snip);
-                        file_n += 1;
-                        total_snippets += 1;
-                        sum_mean_err += mean_snip;
-                        max_err = max_err.max(mean_snip);
-                    }
-                }
-
-                if let Some(msg) = seg_err {
-                    invalid_files += 1;
-                    eprintln!("{msg}");
-                } else if file_n == 0 {
-                    invalid_files += 1;
-                    eprintln!("[human-demos] {name}: ERROR produced 0 snippets across {} segment(s)", segs.len());
-                } else {
+            Ok(frames) => match eval_demo_frames(&name, &frames) {
+                Ok((file_n, file_err_sum, file_max, eval_segs, skipped_tail_segs, skipped_tail_frames)) => {
+                    total_snippets += file_n;
+                    sum_mean_err += file_err_sum;
+                    max_err = max_err.max(file_max);
                     let seg_note = if eval_segs > 1 || skipped_tail_segs > 0 {
                         format!(", {eval_segs} seg(s) evaluated, {skipped_tail_segs} short tail(s)/{skipped_tail_frames}f skipped")
                     } else {
@@ -212,11 +217,11 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
                         file_max
                     );
                 }
-            }
-            Ok(_) => {
-                invalid_files += 1;
-                eprintln!("[human-demos] {name}: ERROR empty file (0 frames)");
-            }
+                Err(msg) => {
+                    invalid_files += 1;
+                    eprintln!("{msg}");
+                }
+            },
             Err(e) => {
                 invalid_files += 1;
                 eprintln!("[human-demos] ERROR {e}");
@@ -591,5 +596,59 @@ mod tests {
 
         let bad = vec![mk_demo(0.7), mk_demo(f32::NAN), mk_demo(1.0)];
         assert!(split_monotonic_segments(&bad).is_err());
+
+        // Concatenated game 2 without ag_pos must NOT inherit game 1's Guardian coordinates (F-057).
+        let mk_at = |sim_t: f32, px: f32, pz: f32, ag_pos: Option<(f32, f32)>| {
+            let mut f = mk_demo(sim_t);
+            f.px = px;
+            f.pz = pz;
+            f.ag_pos = ag_pos;
+            f
+        };
+        let game1: Vec<DemoFrame> = (0..25)
+            .map(|i| mk_at(1.0 + i as f32 * 0.05, -634.0, 562.0, Some((-632.0, 562.0))))
+            .collect();
+        let game2: Vec<DemoFrame> = (0..25)
+            .map(|i| {
+                let mut f = mk_at(1.0 + i as f32 * 0.05, -634.0 + i as f32 * 0.2, 562.0, None);
+                if i == 0 {
+                    f.rpcs.push(dst_ag_sim::replay::DemoRpc {
+                        rpc: "DirectWalking".to_string(),
+                        x: Some(1.0),
+                        z: Some(0.0),
+                        action: None,
+                        target_prefab: None,
+                        recipe: None,
+                    });
+                }
+                f
+            })
+            .collect();
+        let tail: Vec<DemoFrame> = (0..8)
+            .map(|i| mk_at(0.5 + i as f32 * 0.05, -634.0, 562.0, None))
+            .collect();
+
+        let (n_solo, err_solo, _, segs_solo, _, _) =
+            eval_demo_frames("solo.jsonl", &game2).expect("standalone game2");
+        let mut combined = game1;
+        combined.extend(game2);
+        combined.extend(tail.clone());
+        let (n_comb, err_comb, _, segs_comb, skipped_segs, skipped_frames) =
+            eval_demo_frames("combined.jsonl", &combined).expect("combined games + tail");
+        assert_eq!(n_solo, 1);
+        assert_eq!(segs_solo, 1);
+        assert_eq!(n_comb, 2);
+        assert_eq!(segs_comb, 2);
+        assert_eq!(skipped_segs, 1);
+        assert_eq!(skipped_frames, 8);
+        let (_, err_g1, _, _, _, _) =
+            eval_demo_frames("game1.jsonl", &combined[..25]).expect("standalone game1");
+        assert!(
+            ((err_comb - err_g1) - err_solo).abs() < 1e-4,
+            "game2 drift must be identical standalone vs after game1"
+        );
+
+        // An all-short recording (< 21 frames) must fail.
+        assert!(eval_demo_frames("short.jsonl", &tail).is_err());
     }
 }
