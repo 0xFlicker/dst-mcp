@@ -48,6 +48,12 @@ DROPPERWEB_X = -619.5
 DROPPERWEB_Z = 541.5
 CHEST_INTERACT_RANGE = 2.8
 CHEST_TENTACLE_CLEAR_RADIUS = 4.0
+LANTERN_MIN_RADIUS = 3.0
+LANTERN_MAX_RADIUS = 5.0
+TORCH_SKILL_LIGHT_RADIUS = 5.0
+GLOWBERRY_DURATION_SECS = 60.0
+GLOWBERRY_MAX_RADIUS = 3.0
+AG_BURN_LIGHT_RADIUS = 4.0
 
 # AG animation -> exact `AgState::anim_onehot_index()` (11 slots)
 AG_ANIM_MAP = {
@@ -155,6 +161,57 @@ def _clearance_8dir(px: float, pz: float, solid_pillars: list[tuple[float, float
     return out
 
 
+def _can_see_point(
+    px: float,
+    pz: float,
+    hands: Optional[str],
+    lantern_pct: float,
+    torch_cnt: int,
+    glow_rem: float,
+    ground_lantern_pos: Optional[tuple[float, float]],
+    ground_lantern_r: float,
+    ag_fire_pos: Optional[tuple[float, float]],
+    ambient_lights: list[tuple[float, float, float]],
+    tx: float,
+    tz: float,
+) -> bool:
+    """Mirror `Player::can_see_point` (`player.rs:420-458`) + `Arena::max_ambient_light_at`."""
+    lantern_r = (
+        LANTERN_MIN_RADIUS + (LANTERN_MAX_RADIUS - LANTERN_MIN_RADIUS) * lantern_pct
+        if lantern_pct > 0.0
+        else 0.0
+    )
+    if hands == "lantern" and lantern_pct > 0.0 and math.hypot(tx - px, tz - pz) <= lantern_r + 10.0:
+        return True
+    if hands == "torch" and torch_cnt > 0 and math.hypot(tx - px, tz - pz) <= TORCH_SKILL_LIGHT_RADIUS + 8.0:
+        return True
+    glow_r = (
+        GLOWBERRY_MAX_RADIUS * min(1.0, max(0.0, glow_rem / GLOWBERRY_DURATION_SECS))
+        if glow_rem > 0.0
+        else 0.0
+    )
+    if glow_r >= 1.95:
+        return True
+    if ag_fire_pos is not None and math.hypot(tx - ag_fire_pos[0], tz - ag_fire_pos[1]) <= AG_BURN_LIGHT_RADIUS + 0.5:
+        return True
+    if ground_lantern_pos is not None:
+        gl_rad = lantern_r if lantern_pct > 0.0 else ground_lantern_r
+        if gl_rad > 0.0 and math.hypot(tx - ground_lantern_pos[0], tz - ground_lantern_pos[1]) <= gl_rad + 0.5:
+            return True
+    best_amb = 0.0
+    for lx, lz, lr in ambient_lights:
+        if lr <= 0.0:
+            continue
+        d = math.hypot(tx - lx, tz - lz)
+        if d <= lr:
+            cov = lr - d
+            if cov > best_amb:
+                best_amb = cov
+    if best_amb > 0.25:
+        return True
+    return glow_r > 0.2 and math.hypot(tx - px, tz - pz) <= glow_r
+
+
 def _map_rpc_to_verb(rpc: dict, px: float, pz: float) -> tuple[int, Optional[int]]:
     """Map one DST demo RPC dict to `(verb_id, optional_override_move_dir)`."""
     name = rpc.get("rpc")
@@ -166,6 +223,8 @@ def _map_rpc_to_verb(rpc: dict, px: float, pz: float) -> tuple[int, Optional[int
     recipe = rpc.get("recipe")
 
     if name == "AttackButton":
+        if rpc.get("released"):
+            return V_NONE, None
         if tgt_prefab == "minotaur":
             return V_ATTACK_AG, None
         if tgt_prefab in ("terrorbeak", "ruinsnightmare"):
@@ -226,16 +285,34 @@ def _map_rpc_to_verb(rpc: dict, px: float, pz: float) -> tuple[int, Optional[int
 
 def _split_monotonic_segments(frames: list[dict]) -> list[list[dict]]:
     segs: list[list[dict]] = []
-    start = 0
-    for i, fr in enumerate(frames):
+    cur: list[dict] = []
+    prev_st: Optional[float] = None
+    prev_sess = None
+    prev_run = None
+    for fr in frames:
         st = fr.get("sim_t")
         if st is None:
             continue
-        if i > start and float(st) < float(frames[i - 1]["sim_t"]):
-            segs.append(frames[start:i])
-            start = i
-    if start < len(frames):
-        segs.append(frames[start:])
+        st_f = float(st)
+        sess = fr.get("session")
+        run_id = fr.get("run_id")
+        boundary = (
+            prev_st is not None
+            and (
+                st_f < prev_st
+                or (sess is not None and prev_sess is not None and sess != prev_sess)
+                or (run_id is not None and prev_run is not None and run_id != prev_run)
+            )
+        )
+        if boundary and cur:
+            segs.append(cur)
+            cur = []
+        cur.append(fr)
+        prev_st = st_f
+        prev_sess = sess
+        prev_run = run_id
+    if cur:
+        segs.append(cur)
     return [s for s in segs if len(s) >= 21]
 
 
@@ -314,6 +391,8 @@ def _build_segment_transitions(
 
     # Running state reconstructed along the full segment (at 20 Hz) before binning at 10 Hz
     cur_move_dir = 0
+    walk_dest: Optional[tuple[float, float]] = None
+    walk_dest_set_t = -99.0
     glow_rem = 0.0
     ground_torches: list[dict] = []  # {"x", "z", "rem", "land_t"}
     prev_px, prev_pz, prev_t = None, None, None
@@ -323,7 +402,6 @@ def _build_segment_transitions(
     leap_locked = False
     leap_tx, leap_tz = 0.0, 0.0
     shadow_atk_start: dict[str, float] = {}
-    last_player_atk_t = -99.0
 
     # First pass: bin into 10 Hz (0.10s) decision windows
     obs_list: list[np.ndarray] = []
@@ -338,6 +416,7 @@ def _build_segment_transitions(
     bin_move: int = 0
     bin_verb: int = V_NONE
     bin_verb_prio: int = -1
+    bin_verb_synthetic: bool = False
     bin_p2: bool = False
     held_atk_verb: int = V_NONE
     held_atk_until_t: float = -99.0
@@ -406,9 +485,6 @@ def _build_segment_transitions(
             leap_tz = max(ARENA_MIN_Z, min(ARENA_MAX_Z, pz + (dz_l / dl) * 2.0))
         elif ag_anim not in ("jump_atk_pre", "jump_atk_loop"):
             leap_locked = False
-
-        if p.get("atk"):
-            last_player_atk_t = t
 
         # Build exact 196-float obs vector matching sim/dst-ag-sim/src/obs.rs
         obs = np.zeros((OBS_DIM,), dtype=np.float32)
@@ -479,7 +555,9 @@ def _build_segment_transitions(
         obs[22] = grass_cnt / 40.0
         obs[23] = twigs_cnt / 40.0
         obs[24] = skin_cnt / 10.0
-        obs[25] = max(0.0, min(1.0, (0.47 - (t - last_player_atk_t)) / 0.5)) if not p_atk else 0.0
+        # Rust `Player::swing_cd` is initialized to 0.0 and never assigned positive during ordinary swings
+        # (`obs.rs:175`, `player.rs:168,615`, `lib.rs:1236`), so obs[25] matches Rust's 0.0 semantics.
+        obs[25] = 0.0
         obs[26] = 0.5 if p_anim == "hit" else 0.0
         obs[27] = 0.5 if p_anim == "build_loop" else 0.0
         obs[28:36] = _clearance_8dir(px, pz, solid_pillars)
@@ -553,8 +631,6 @@ def _build_segment_transitions(
                 shadow_atk_start.pop(k, None)
 
         sh_entries.sort(key=lambda item: item[0])
-        has_beak = False
-        has_crawler = False
         for slot, (sd, sh) in enumerate(sh_entries[:4]):
             base = 95 + slot * 9
             pref = str(sh.get("prefab") or "")
@@ -566,11 +642,6 @@ def _build_segment_transitions(
             eid = str(sh.get("id") or "")
             atk_el = (t - shadow_atk_start[eid]) if (is_atk and eid in shadow_atk_start) else 0.0
             can_hit = bool(sh.get("can_hit", True))
-            if can_hit:
-                if is_beak or is_ruins:
-                    has_beak = True
-                else:
-                    has_crawler = True
             obs[base] = 1.0
             obs[base + 1] = (sx - px) / 25.0
             obs[base + 2] = (sz - pz) / 25.0
@@ -604,18 +675,30 @@ def _build_segment_transitions(
         # 6. Lights (147..156): dropped lantern + nearest 2 lit flower_cave*
         raw_lights = fr.get("lights") or []
         ground_lantern_pos = None
+        ground_lantern_r = 0.0
+        ag_fire_pos = None
         fl_entries: list[tuple[float, float, float, float]] = []
+        ambient_lights: list[tuple[float, float, float]] = []
         for lt in raw_lights:
             pref = str(lt.get("prefab") or "")
             lx = float(lt.get("x", 0.0))
             lz = float(lt.get("z", 0.0))
+            raw_r = float(lt.get("r", 0.0) or 0.0)
             if pref == "lantern":
                 ground_lantern_pos = (lx, lz)
+                ground_lantern_r = raw_r
             elif pref.startswith("flower_cave"):
-                raw_r = float(lt.get("r", 0.0) or 0.0)
                 vis_r = max(0.0, raw_r * 0.75 - 0.5)
                 if vis_r > 0.5:
                     fl_entries.append((math.hypot(lx - px, lz - pz), lx, lz, vis_r))
+                if vis_r > 0.0:
+                    ambient_lights.append((lx, lz, vis_r))
+            elif pref in ("fire", "campfirefire", "charcoal") and raw_r > 0.0:
+                if ag_x is not None and ag_z is not None and math.hypot(lx - ag_x, lz - ag_z) <= 2.5:
+                    ag_fire_pos = (lx, lz)
+                ambient_lights.append((lx, lz, raw_r))
+            elif raw_r > 0.0:
+                ambient_lights.append((lx, lz, raw_r))
         if ground_lantern_pos is not None:
             obs[147] = 1.0
             obs[148] = (ground_lantern_pos[0] - px) / 25.0
@@ -630,6 +713,9 @@ def _build_segment_transitions(
         # 7. Ground torches K=4 * 4 (156..172)
         gt_sorted = sorted(ground_torches, key=lambda g: math.hypot(g["x"] - px, g["z"] - pz))
         has_near_torch = False
+        for gt in gt_sorted:
+            if gt["rem"] > 0.0:
+                ambient_lights.append((gt["x"], gt["z"], TORCH_SKILL_LIGHT_RADIUS))
         for slot, gt in enumerate(gt_sorted[:4]):
             base = 156 + slot * 4
             landed = t >= gt["land_t"]
@@ -642,7 +728,6 @@ def _build_segment_transitions(
 
         # 8. Spiders K=3 * 6 (172..190)
         sp_entries.sort(key=lambda item: item[0])
-        has_spider = False
         for slot, (sd, sp) in enumerate(sp_entries[:3]):
             base = 172 + slot * 6
             sx = float(sp.get("x", 0.0))
@@ -650,8 +735,6 @@ def _build_segment_transitions(
             s_rot = -math.radians(float(sp.get("rot", 0.0) or 0.0))
             fdot = ((px - sx) * math.cos(s_rot) + (pz - sz) * math.sin(s_rot)) / sd if sd > 1e-4 else 0.0
             can_hit = bool(sp.get("can_hit", True))
-            if can_hit:
-                has_spider = True
             obs[base] = 1.0
             obs[base + 1] = (sx - px) / 25.0
             obs[base + 2] = (sz - pz) / 25.0
@@ -679,13 +762,50 @@ def _build_segment_transitions(
         obs[194] = 1.0
         obs[195] = min(2.0, math.hypot(DROPPERWEB_X - px, DROPPERWEB_Z - pz) / 25.0)
 
-        # Compute legal verb_mask (18) matching obs.rs::build_action_mask
+        def can_see(tx: float, tz: float) -> bool:
+            return _can_see_point(
+                px=px,
+                pz=pz,
+                hands=hands,
+                lantern_pct=lantern_pct,
+                torch_cnt=torch_cnt,
+                glow_rem=glow_rem,
+                ground_lantern_pos=ground_lantern_pos,
+                ground_lantern_r=ground_lantern_r,
+                ag_fire_pos=ag_fire_pos,
+                ambient_lights=ambient_lights,
+                tx=tx,
+                tz=tz,
+            )
+
+        # Compute legal verb_mask (18) matching obs.rs::build_action_mask target-point visibility rules
         vmask = np.zeros((VERB_ACTIONS,), dtype=np.uint8)
         vmask[V_NONE] = 1
         can_attack = not p_busy
-        vmask[V_ATTACK_AG] = 1 if (can_attack and ag_visible and not ag_dead and p_lit) else 0
-        vmask[V_ATTACK_BEAK] = 1 if (can_attack and has_beak) else 0
-        vmask[V_ATTACK_CRAWLER] = 1 if (can_attack and has_crawler) else 0
+        vmask[V_ATTACK_AG] = (
+            1
+            if (can_attack and ag_visible and not ag_dead and ag_x is not None and ag_z is not None and can_see(ag_x, ag_z))
+            else 0
+        )
+        has_vis_beak = any(
+            str(sh.get("prefab") or "") in ("terrorbeak", "ruinsnightmare")
+            and bool(sh.get("can_hit", True))
+            and can_see(float(sh.get("x", 0.0)), float(sh.get("z", 0.0)))
+            for _, sh in sh_entries
+        )
+        has_vis_crawler = any(
+            str(sh.get("prefab") or "") == "crawlinghorror"
+            and bool(sh.get("can_hit", True))
+            and can_see(float(sh.get("x", 0.0)), float(sh.get("z", 0.0)))
+            for _, sh in sh_entries
+        )
+        has_vis_spider = any(
+            bool(sp.get("can_hit", True))
+            and can_see(float(sp.get("x", 0.0)), float(sp.get("z", 0.0)))
+            for _, sp in sp_entries
+        )
+        vmask[V_ATTACK_BEAK] = 1 if (can_attack and has_vis_beak) else 0
+        vmask[V_ATTACK_CRAWLER] = 1 if (can_attack and has_vis_crawler) else 0
         vmask[V_EQUIP_HAMBAT] = 1 if (hands != "hambat" and hambat_pct > 0.0) else 0
         has_carried_lantern = ground_lantern_pos is None and lantern_pct > 0.0
         vmask[V_EQUIP_LANTERN] = 1 if (has_carried_lantern and hands != "lantern") else 0
@@ -704,7 +824,7 @@ def _build_segment_transitions(
         vmask[V_REFUEL_LANTERN] = 1 if (can_item and bulb_cnt > 0 and lantern_pct < 0.995 and (ground_lantern_pos is None or near_gl)) else 0
         vmask[V_TOSS_TORCH] = 1 if (can_item and torch_cnt > 0) else 0
         vmask[V_PICKUP_TORCH] = 1 if (can_item and has_near_torch) else 0
-        vmask[V_ATTACK_SPIDER] = 1 if (can_attack and has_spider) else 0
+        vmask[V_ATTACK_SPIDER] = 1 if (can_attack and has_vis_spider) else 0
         vmask[V_OPEN_CHEST] = (
             1
             if (
@@ -712,9 +832,20 @@ def _build_segment_transitions(
                 and chest_clear
                 and chest_pos is not None
                 and math.hypot(chest_pos[0] - px, chest_pos[1] - pz) <= CHEST_INTERACT_RANGE
+                and can_see(chest_pos[0], chest_pos[1])
             )
             else 0
         )
+
+        # Maintain or clear active world-space destination movement (DragWalking / LeftClick WALKTO).
+        if walk_dest is not None:
+            dx_w = walk_dest[0] - px
+            dz_w = walk_dest[1] - pz
+            if math.hypot(dx_w, dz_w) <= 0.6 or (not p_mv and t > walk_dest_set_t + 0.12):
+                walk_dest = None
+                cur_move_dir = 0
+            else:
+                cur_move_dir = quantize_dir(dx_w, dz_w)
 
         # Start new 10 Hz bin if elapsed >= 0.095s
         if bin_obs is not None and (t - bin_start_t) >= 0.095:
@@ -723,6 +854,7 @@ def _build_segment_transitions(
             bin_mask = None
             bin_verb = V_NONE
             bin_verb_prio = -1
+            bin_verb_synthetic = False
             bin_start_t = t
 
         if bin_obs is None:
@@ -730,8 +862,12 @@ def _build_segment_transitions(
             bin_mask = vmask
             bin_move = cur_move_dir
             bin_p2 = ag_p2
+            bin_verb = V_NONE
+            bin_verb_prio = -1
+            bin_verb_synthetic = False
             # Mirror holding F (`chainattack_cb`): while player keeps attacking continuously after an
-            # AttackButton RPC, carry that attack verb across the held swing burst (cancelled on movement).
+            # AttackButton press, carry that attack verb across the held swing burst (cancelled on
+            # release, movement, or STOP).
             if (
                 held_atk_verb != V_NONE
                 and (p_atk or t <= held_atk_until_t)
@@ -740,36 +876,63 @@ def _build_segment_transitions(
             ):
                 bin_verb = held_atk_verb
                 bin_verb_prio = VERB_PRIORITY.get(held_atk_verb, 1)
+                bin_verb_synthetic = True
             elif not p_atk and t > held_atk_until_t:
                 held_atk_verb = V_NONE
+
+        def cancel_held_attack() -> None:
+            nonlocal held_atk_verb, held_atk_until_t, bin_verb, bin_verb_prio, bin_verb_synthetic
+            held_atk_verb = V_NONE
+            held_atk_until_t = -99.0
+            if bin_verb_synthetic:
+                bin_verb = V_NONE
+                bin_verb_prio = -1
+                bin_verb_synthetic = False
 
         # Process RPCs on this frame (updating movement state, verb label, and tracked light timers)
         for rpc in fr.get("rpcs") or []:
             rname = rpc.get("rpc")
-            if rname in ("DirectWalking", "DragWalking"):
+            if rname == "AttackButton" and rpc.get("released"):
+                cancel_held_attack()
+                continue
+            if rname == "DirectWalking":
                 rx, rz = rpc.get("x"), rpc.get("z")
                 if rx is not None and rz is not None:
+                    walk_dest = None
                     cur_move_dir = quantize_dir(float(rx), float(rz))
                     bin_move = cur_move_dir
-                    held_atk_verb = V_NONE
+                    cancel_held_attack()
+            elif rname == "DragWalking" or (rname == "LeftClick" and rpc.get("action") == "WALKTO"):
+                rx, rz = rpc.get("x"), rpc.get("z")
+                if rx is not None and rz is not None:
+                    dest_x, dest_z = float(rx), float(rz)
+                    walk_dest = (dest_x, dest_z)
+                    walk_dest_set_t = t
+                    cur_move_dir = quantize_dir(dest_x - px, dest_z - pz)
+                    bin_move = cur_move_dir
+                    cancel_held_attack()
             elif rname in ("StopWalking", "StopAllControls"):
+                walk_dest = None
                 cur_move_dir = 0
                 bin_move = 0
-                held_atk_verb = V_NONE
+                cancel_held_attack()
 
             v_id, mv_override = _map_rpc_to_verb(rpc, px, pz)
             if v_id != V_NONE:
                 pr = VERB_PRIORITY.get(v_id, 1)
-                if pr >= bin_verb_prio:
+                if bin_verb_synthetic or pr >= bin_verb_prio:
                     bin_verb = v_id
                     bin_verb_prio = pr
+                    bin_verb_synthetic = False
                     if mv_override is not None:
                         bin_move = mv_override
+                walk_dest = None
                 if v_id in (V_ATTACK_AG, V_ATTACK_BEAK, V_ATTACK_CRAWLER, V_ATTACK_SPIDER):
                     held_atk_verb = v_id
                     held_atk_until_t = t + 0.65
                 else:
                     held_atk_verb = V_NONE
+                    held_atk_until_t = -99.0
                 # Update tracked timers for subsequent frames
                 if v_id == V_EAT_GLOWBERRY:
                     glow_rem = 60.0
@@ -794,7 +957,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v3".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v4".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())
@@ -807,9 +970,9 @@ def load_human_bc_dataset(
     force_rebuild: bool = False,
 ) -> HumanBCDataset:
     demos_dir = Path(demos_dir)
-    files = sorted(demos_dir.glob("run-*.jsonl"))
+    files = sorted(p for p in demos_dir.glob("*.jsonl") if p.is_file() and not p.name.startswith("."))
     if not files:
-        raise FileNotFoundError(f"No run-*.jsonl human demo files found in {demos_dir}")
+        raise FileNotFoundError(f"No *.jsonl demo files found in {demos_dir}")
     fp = _demos_fingerprint(files)
 
     if cache_path is not None and not force_rebuild:
@@ -842,6 +1005,8 @@ def load_human_bc_dataset(
     all_seg_wins: list[int] = []
     seg_summary: list[dict] = []
     seg_counter = 0
+    used_files = 0
+    skipped_non_human_frames = 0
 
     for path in files:
         frames: list[dict] = []
@@ -850,12 +1015,21 @@ def load_human_bc_dataset(
                 s = line.strip()
                 if not s:
                     continue
-                frames.append(json.loads(s))
+                fr = json.loads(s)
+                src = fr.get("source")
+                if src is not None and src != "human":
+                    skipped_non_human_frames += 1
+                    continue
+                frames.append(fr)
+        if not frames:
+            continue
         segs = _split_monotonic_segments(frames)
+        file_had_seg = False
         for seg_idx, seg in enumerate(segs):
             o_l, m_l, v_l, mk_l, w_l, is_win = _build_segment_transitions(seg, seg_counter, path.name)
             if not o_l:
                 continue
+            file_had_seg = True
             n_s = len(o_l)
             all_obs.extend(o_l)
             all_moves.extend(m_l)
@@ -876,6 +1050,14 @@ def load_human_bc_dataset(
                 }
             )
             seg_counter += 1
+        if file_had_seg:
+            used_files += 1
+
+    if not all_obs:
+        raise ValueError(
+            f"No usable human transitions found in {demos_dir} "
+            f"(inspected {len(files)} .jsonl files, skipped {skipped_non_human_frames} non-human frames)"
+        )
 
     obs_arr = np.asarray(all_obs, dtype=np.float32)
     move_arr = np.asarray(all_moves, dtype=np.int64)
@@ -895,7 +1077,9 @@ def load_human_bc_dataset(
         "fingerprint": fp,
         "obs_schema_hash": EXPECTED_OBS_SCHEMA_HASH,
         "engine_fingerprint": EXPECTED_ENGINE_FINGERPRINT,
-        "num_files": len(files),
+        "num_files": used_files,
+        "num_files_inspected": len(files),
+        "skipped_non_human_frames": skipped_non_human_frames,
         "num_segments": seg_counter,
         "num_steps": int(obs_arr.shape[0]),
         "ignored_verb_steps": int(np.sum(verb_arr < 0)),

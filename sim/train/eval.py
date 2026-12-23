@@ -41,6 +41,26 @@ class QueueReport:
     logit_steps: int
 
 
+def _episode_rng(action_seed: int, ep_seed: int, spawn_spiders: bool) -> np.random.Generator:
+    """Per-episode deterministic action RNG so batch size never alters stochastic trajectories."""
+    return np.random.default_rng(
+        np.random.SeedSequence([int(action_seed), int(ep_seed), 1 if spawn_spiders else 0])
+    )
+
+
+def _sample_categorical(probs_row: np.ndarray, rng: np.random.Generator) -> int:
+    """Batch-invariant inverse-CDF categorical sampling using a per-episode Generator."""
+    p = np.asarray(probs_row, dtype=np.float64)
+    total = float(p.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return 0
+    cdf = np.cumsum(p) / total
+    cdf[-1] = 1.0
+    u = float(rng.random())
+    idx = int(np.searchsorted(cdf, u, side="right"))
+    return min(idx, len(p) - 1)
+
+
 def _run_queue(
     queue_name: str,
     seeds: Sequence[int],
@@ -51,6 +71,7 @@ def _run_queue(
     device: torch.device,
     deterministic: bool = True,
     num_threads: int = 8,
+    action_seed: int = 12345,
 ) -> QueueReport:
     n = len(seeds)
     cfg = SimConfigSpec(
@@ -73,7 +94,7 @@ def _run_queue(
         alive = np.ones((n,), dtype=bool)
         episodes: list[Optional[dict]] = [None] * n
 
-        rng = np.random.default_rng(12345 + (1 if spawn_spiders else 0))
+        ep_rngs = [_episode_rng(action_seed, int(sd), spawn_spiders) for sd in seeds]
         baseline = ScriptedBaselineBatch(n) if agent_kind == "baseline" else None
         h_actor = model.actor.init_hidden(n, device) if (model is not None) else None
 
@@ -83,11 +104,12 @@ def _run_queue(
                 if not np.any(alive):
                     break
                 if agent_kind == "random":
-                    moves = rng.integers(0, MOVE_ACTIONS, size=(n,), dtype=np.uint8)
+                    moves = np.zeros((n,), dtype=np.uint8)
                     verbs = np.zeros((n,), dtype=np.uint8)
                     for i in np.nonzero(alive)[0]:
                         legal = np.nonzero(vm[i])[0]
-                        verbs[i] = int(rng.choice(legal)) if len(legal) > 0 else 0
+                        moves[i] = int(ep_rngs[i].integers(0, MOVE_ACTIONS))
+                        verbs[i] = int(ep_rngs[i].choice(legal)) if len(legal) > 0 else 0
                 elif agent_kind == "baseline":
                     assert baseline is not None
                     moves, verbs = baseline.act_batch(obs)
@@ -96,11 +118,23 @@ def _run_queue(
                     obs_t = torch.from_numpy(obs).to(device)
                     mm_t = torch.from_numpy(mm).to(device)
                     vm_t = torch.from_numpy(vm).to(device)
-                    m_t, v_t, h_actor, raw_v_logits = model.act_inference(
-                        obs_t, mm_t, vm_t, h_actor, deterministic=deterministic
-                    )
-                    moves = m_t.cpu().numpy().astype(np.uint8)
-                    verbs = v_t.cpu().numpy().astype(np.uint8)
+                    if deterministic:
+                        m_t, v_t, h_actor, raw_v_logits = model.act_inference(
+                            obs_t, mm_t, vm_t, h_actor, deterministic=True
+                        )
+                        moves = m_t.cpu().numpy().astype(np.uint8)
+                        verbs = v_t.cpu().numpy().astype(np.uint8)
+                    else:
+                        m_probs_t, v_probs_t, h_actor, raw_v_logits = model.act_probs(
+                            obs_t, mm_t, vm_t, h_actor
+                        )
+                        m_probs_np = m_probs_t.cpu().numpy()
+                        v_probs_np = v_probs_t.cpu().numpy()
+                        moves = np.zeros((n,), dtype=np.uint8)
+                        verbs = np.zeros((n,), dtype=np.uint8)
+                        for i in np.nonzero(alive)[0]:
+                            moves[i] = _sample_categorical(m_probs_np[i], ep_rngs[i])
+                            verbs[i] = _sample_categorical(v_probs_np[i], ep_rngs[i])
                     alive_idx = np.nonzero(alive)[0]
                     if len(alive_idx) > 0:
                         lv = raw_v_logits.cpu().numpy()[alive_idx]
@@ -158,7 +192,9 @@ def summarize_queue(q: QueueReport) -> dict:
         "phase2_rate": p2 / n,
         "death_rate": deaths / n,
         "timeout_rate": timeouts / n,
-        "action_ok_rate": (verbs_ok / verbs_issued) if verbs_issued > 0 else 1.0,
+        "verbs_issued_total": int(verbs_issued),
+        "verbs_accepted_total": int(verbs_ok),
+        "action_ok_rate": (verbs_ok / verbs_issued) if verbs_issued > 0 else None,
         "takeover_rate": takeovers / n,
         "mean_return": float(np.mean([e["episode_return"] for e in eps])),
         "mean_ag_dmg": float(np.mean([e["ag_damage"] for e in eps])),
@@ -199,6 +235,7 @@ def run_behavior_runner(
     deterministic: bool = True,
     max_seeds_per_queue: Optional[int] = None,
     print_tables: bool = True,
+    action_seed: int = 12345,
 ) -> dict:
     """Run the full 4-table Behavior Runner across both stratified Day 9.74 queues."""
     if split == "val":
@@ -223,6 +260,7 @@ def run_behavior_runner(
         model,
         device,
         deterministic=deterministic,
+        action_seed=action_seed,
     )
     q_off = _run_queue(
         f"Day9.74 Spiders=OFF @{rtt_ms:.0f}ms",
@@ -233,6 +271,7 @@ def run_behavior_runner(
         model,
         device,
         deterministic=deterministic,
+        action_seed=action_seed,
     )
 
     all_eps = q_on.episodes + q_off.episodes
@@ -277,6 +316,7 @@ def run_behavior_runner(
         "split": split,
         "rtt_ms": rtt_ms,
         "deterministic": deterministic,
+        "action_seed": int(action_seed),
         "obs_schema_hash": f"{EXPECTED_OBS_SCHEMA_HASH:016x}",
         "engine_fingerprint": f"{EXPECTED_ENGINE_FINGERPRINT:016x}",
         "overall": sum_all,
@@ -287,10 +327,16 @@ def run_behavior_runner(
 
     if print_tables:
         print(f"\n================ Behavior Runner: {label} ({split}, {rtt_ms:.0f}ms RTT) ================")
-        print(f"Schema lock: obs={report['obs_schema_hash']} | fp={report['engine_fingerprint']}")
+        print(f"Schema lock: obs={report['obs_schema_hash']} | fp={report['engine_fingerprint']} | action_seed={action_seed}")
         print("\n[Table 1] Execution & Invariant Health")
+        ok_rate = sum_all["action_ok_rate"]
+        ok_str = (
+            f"{ok_rate*100:.1f}% ({sum_all['verbs_accepted_total']}/{sum_all['verbs_issued_total']})"
+            if ok_rate is not None
+            else "N/A (0 issued)"
+        )
         print(
-            f"  episodes={sum_all['n']} | action_ok={sum_all['action_ok_rate']*100:.1f}% | "
+            f"  episodes={sum_all['n']} | action_ok={ok_str} | "
             f"takeover_rate={sum_all['takeover_rate']*100:.2f}% | timeout={sum_all['timeout_rate']*100:.1f}% | "
             f"mean_t={sum_all['mean_sim_secs']:.1f}s | charlie_hits/ep={sum_all['hits_taken']['charlie']:.2f}"
         )
@@ -346,8 +392,11 @@ def export_policy_replay(
     label: str,
     device: torch.device = torch.device("cpu"),
     deterministic: bool = True,
+    action_seed: int = 12345,
 ) -> dict:
-    """Run 1 deterministic episode and write a `sim/viewer/index.html`-compatible replay JSON."""
+    """Run 1 reproducible episode and write a `sim/viewer/index.html`-compatible replay JSON.
+    Uses the identical per-episode action RNG as `run_behavior_runner` so stochastic and random
+    exports reproduce the scored trajectory identically regardless of evaluation batch size."""
     cfg = SimConfigSpec(
         randomize=False,
         spawn_spiders=spawn_spiders,
@@ -364,7 +413,7 @@ def export_policy_replay(
         obs, _, mm, vm = env.reset([seed])
         baseline = ScriptedBaselineBatch(1) if agent_kind == "baseline" else None
         h_actor = model.actor.init_hidden(1, device) if model is not None else None
-        rng = np.random.default_rng(seed)
+        ep_rng = _episode_rng(action_seed, int(seed), spawn_spiders)
 
         with ReplayRecorder(env, 0, label) as rec:
             rec.capture(0, 0, "start")
@@ -378,18 +427,29 @@ def export_policy_replay(
                         moves, verbs = baseline.act_batch(obs)
                     elif agent_kind == "random":
                         legal = np.nonzero(vm[0])[0]
-                        moves = np.array([rng.integers(0, MOVE_ACTIONS)], dtype=np.uint8)
-                        verbs = np.array([int(rng.choice(legal)) if len(legal) else 0], dtype=np.uint8)
+                        moves = np.array([int(ep_rng.integers(0, MOVE_ACTIONS))], dtype=np.uint8)
+                        verbs = np.array([int(ep_rng.choice(legal)) if len(legal) else 0], dtype=np.uint8)
                     else:
                         assert model is not None
                         obs_t = torch.from_numpy(obs).to(device)
                         mm_t = torch.from_numpy(mm).to(device)
                         vm_t = torch.from_numpy(vm).to(device)
-                        m_t, v_t, h_actor, _ = model.act_inference(
-                            obs_t, mm_t, vm_t, h_actor, deterministic=deterministic
-                        )
-                        moves = m_t.cpu().numpy().astype(np.uint8)
-                        verbs = v_t.cpu().numpy().astype(np.uint8)
+                        if deterministic:
+                            m_t, v_t, h_actor, _ = model.act_inference(
+                                obs_t, mm_t, vm_t, h_actor, deterministic=True
+                            )
+                            moves = m_t.cpu().numpy().astype(np.uint8)
+                            verbs = v_t.cpu().numpy().astype(np.uint8)
+                        else:
+                            m_probs_t, v_probs_t, h_actor, _ = model.act_probs(
+                                obs_t, mm_t, vm_t, h_actor
+                            )
+                            moves = np.array(
+                                [_sample_categorical(m_probs_t.cpu().numpy()[0], ep_rng)], dtype=np.uint8
+                            )
+                            verbs = np.array(
+                                [_sample_categorical(v_probs_t.cpu().numpy()[0], ep_rng)], dtype=np.uint8
+                            )
 
                     obs, _, _, dones, outcomes, mm, vm, done_stats = env.step(moves, verbs, collect_stats=True)
                     hp_now = float(obs[0, 0] * 150.0)
@@ -425,8 +485,9 @@ def main() -> None:
     parser.add_argument("--rtt", type=float, default=200.0)
     parser.add_argument("--max-seeds", type=int, default=None)
     parser.add_argument("--stochastic", action="store_true")
+    parser.add_argument("--action-seed", type=int, default=12345)
     parser.add_argument("--export-replay", type=str, default=None)
-    parser.add_argument("--replay-seed", type=int, default=10_000)
+    parser.add_argument("--replay-seed", type=int, default=None)
     parser.add_argument("--replay-spiders", type=int, default=1)
     parser.add_argument("--save-json", type=str, default=None)
     args = parser.parse_args()
@@ -451,25 +512,35 @@ def main() -> None:
         deterministic=not args.stochastic,
         max_seeds_per_queue=args.max_seeds,
         print_tables=True,
+        action_seed=args.action_seed,
     )
     if args.save_json:
         p = Path(args.save_json)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(rep, indent=2), encoding="utf-8")
     if args.export_replay:
+        sp_on = bool(args.replay_spiders)
+        if args.replay_seed is not None:
+            replay_seed = args.replay_seed
+        elif args.split == "test":
+            replay_seed = TEST_SEEDS_SPIDERS_ON[0] if sp_on else TEST_SEEDS_SPIDERS_OFF[0]
+        else:
+            replay_seed = VAL_SEEDS_SPIDERS_ON[0] if sp_on else VAL_SEEDS_SPIDERS_OFF[0]
         st = export_policy_replay(
             model=model,
             agent_kind=kind,
-            seed=args.replay_seed,
-            spawn_spiders=bool(args.replay_spiders),
+            seed=replay_seed,
+            spawn_spiders=sp_on,
             rtt_ms=args.rtt,
             out_path=args.export_replay,
-            label=f"{label}_seed_{args.replay_seed}",
+            label=f"{label}_seed_{replay_seed}",
             device=device,
             deterministic=not args.stochastic,
+            action_seed=args.action_seed,
         )
         print(
-            f"Exported replay to {args.export_replay} | outcome={OUTCOME_NAMES[st['outcome']]} "
+            f"Exported replay to {args.export_replay} (seed={replay_seed}, action_seed={args.action_seed}) | "
+            f"outcome={OUTCOME_NAMES[st['outcome']]} "
             f"t={st['sim_secs']:.1f}s ag_dmg={st['ag_damage']:.0f} hp={st['wilson_hp_end']:.1f}"
         )
 

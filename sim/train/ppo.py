@@ -32,7 +32,91 @@ from . import (
 )
 from .env import ArenaVecEnv, SimConfigSpec
 from .eval import export_policy_replay, run_behavior_runner
-from .model import ActorCritic, load_checkpoint, masked_logits, save_checkpoint
+from .model import (
+    ActorCritic,
+    load_checkpoint,
+    load_checkpoint_with_training_state,
+    masked_logits,
+    save_checkpoint,
+)
+
+
+def compute_update_schedule(
+    upd: int,
+    num_updates: int,
+    critic_warmup_updates: int,
+    lr: float,
+    lr_end: float,
+    ent_move_coef: float,
+    ent_verb_coef: float,
+    ent_end_mult: float,
+    kl_init_coef: float,
+    kl_decay_frac: float,
+    has_bc_ref: bool,
+    allow_critic_only: bool = False,
+) -> dict[str, float | bool]:
+    """Compute update hyperparameters anchored to post-warmup actor updates.
+
+    Critic-only warmup updates (`upd <= critic_warmup_updates`) do not consume the actor's
+    KL decay, LR annealing, or entropy schedule. Rejects runs with zero actor-update budget
+    unless `allow_critic_only=True`.
+    """
+    if num_updates < 1:
+        raise ValueError(f"num_updates must be >= 1, got {num_updates}")
+    if critic_warmup_updates < 0:
+        raise ValueError(f"critic_warmup_updates must be >= 0, got {critic_warmup_updates}")
+    actor_updates = num_updates - critic_warmup_updates
+    if actor_updates <= 0 and not allow_critic_only:
+        raise ValueError(
+            f"No actor updates scheduled: num_updates={num_updates} <= critic_warmup_updates={critic_warmup_updates}. "
+            f"Increase total_steps, lower critic_warmup_updates, or pass allow_critic_only=True."
+        )
+    if upd < 1 or upd > num_updates:
+        raise ValueError(f"upd={upd} out of range 1..={num_updates}")
+
+    in_critic_warmup = upd <= critic_warmup_updates
+    if in_critic_warmup:
+        actor_frac = 0.0
+        cur_lr = float(lr)
+        ent_mult = 1.0
+        cur_kl = 0.0
+    else:
+        actor_upd = upd - critic_warmup_updates
+        actor_frac = (actor_upd - 1) / max(1, actor_updates - 1)
+        cur_lr = float(lr) + (float(lr_end) - float(lr)) * actor_frac
+        ent_mult = 1.0 + (float(ent_end_mult) - 1.0) * actor_frac
+        cur_kl = (
+            float(kl_init_coef) * max(0.0, 1.0 - actor_frac / max(1e-6, float(kl_decay_frac)))
+            if (has_bc_ref and kl_init_coef > 0.0)
+            else 0.0
+        )
+
+    return {
+        "in_critic_warmup": in_critic_warmup,
+        "actor_frac": float(actor_frac),
+        "cur_lr": float(cur_lr),
+        "cur_ent_m": float(ent_move_coef) * ent_mult,
+        "cur_ent_v": float(ent_verb_coef) * ent_mult,
+        "cur_kl": float(cur_kl),
+    }
+
+
+def _score_from_meta(meta: Optional[dict]) -> Optional[tuple[float, float, float]]:
+    if not isinstance(meta, dict):
+        return None
+    ov = meta.get("val_overall")
+    if not isinstance(ov, dict):
+        return None
+    if not all(k in ov for k in ("win_rate", "ag_kill_rate", "mean_ag_dmg")):
+        return None
+    return (float(ov["win_rate"]), float(ov["ag_kill_rate"]), float(ov["mean_ag_dmg"]))
+
+
+def _read_existing_best_score(best_ckpt: Path, device: torch.device) -> Optional[tuple[float, float, float]]:
+    if not best_ckpt.is_file():
+        return None
+    _, meta = load_checkpoint(best_ckpt, device=device, load_critic=False)
+    return _score_from_meta(meta)
 
 
 def _compute_gae(
@@ -61,6 +145,7 @@ def train_ppo(
     run_name: str,
     init_bc: Optional[str] = None,
     init_ckpt: Optional[str] = None,
+    resume_ckpt: Optional[str] = None,
     arch: str = "gru",
     hidden_dim: int = 256,
     total_steps: int = 20_000_000,
@@ -80,6 +165,7 @@ def train_ppo(
     ent_end_mult: float = 0.35,
     max_grad_norm: float = 0.5,
     critic_warmup_updates: int = 12,
+    allow_critic_only: bool = False,
     kl_init_coef: float = 0.02,
     kl_decay_frac: float = 0.12,
     step_penalty: float = 0.0015,
@@ -100,6 +186,10 @@ def train_ppo(
     torch_threads: int = 8,
     spawn_ruins_nightmare: bool = False,
 ) -> Path:
+    init_modes = sum(1 for x in (init_bc, init_ckpt, resume_ckpt) if x)
+    if init_modes > 1:
+        raise ValueError("Specify at most one of init_bc, init_ckpt, or resume_ckpt")
+
     torch.manual_seed(seed)
     np.random.seed(seed)
     if device_str == "cpu" and torch_threads > 0:
@@ -109,15 +199,67 @@ def train_ppo(
     run_dir = Path(out_dir) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = run_dir / "metrics.jsonl"
+    best_ckpt = run_dir / "best.pt"
+    latest_ckpt = run_dir / "latest.pt"
+
+    batch_steps = num_envs * rollout_len
+    num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
+    assert num_envs % num_minibatches == 0, f"num_envs ({num_envs}) must be divisible by num_minibatches ({num_minibatches})"
+    envs_per_mb = num_envs // num_minibatches
 
     bc_ref_actor = None
-    if init_ckpt:
+    resumed_ts: Optional[dict] = None
+    start_update = 0
+    global_steps = 0
+    cur_dmg_scale = float(dmg_scale)
+    anneal_unlocked = False
+    best_score = (-1.0, -1.0, -1.0)  # (win_rate, ag_kill_rate, mean_ag_dmg)
+
+    # Preserve any pre-existing superior best.pt in run_dir so warm-starts or resumes cannot clobber it.
+    existing_best = _read_existing_best_score(best_ckpt, device)
+    if existing_best is not None:
+        best_score = existing_best
+
+    if resume_ckpt:
+        model, ckpt_meta, resumed_ts = load_checkpoint_with_training_state(resume_ckpt, device=device)
+        arch = model.arch
+        hidden_dim = model.hidden_dim
+        critic_warmup_updates = 0
+        kl_init_coef = 0.0
+        if resumed_ts is not None:
+            start_update = int(resumed_ts.get("update", ckpt_meta.get("update", 0)))
+            global_steps = int(resumed_ts.get("global_steps", ckpt_meta.get("global_steps", 0)))
+            cur_dmg_scale = float(resumed_ts.get("cur_dmg_scale", ckpt_meta.get("dmg_scale", dmg_scale)))
+            anneal_unlocked = bool(resumed_ts.get("anneal_unlocked", False))
+            saved_bs = resumed_ts.get("best_score")
+            if isinstance(saved_bs, (list, tuple)) and len(saved_bs) == 3:
+                best_score = max(best_score, (float(saved_bs[0]), float(saved_bs[1]), float(saved_bs[2])))
+        else:
+            start_update = int(ckpt_meta.get("update", 0))
+            global_steps = int(ckpt_meta.get("global_steps", 0))
+            cur_dmg_scale = float(ckpt_meta.get("dmg_scale", dmg_scale))
+            ckpt_score = _score_from_meta(ckpt_meta)
+            if ckpt_score is not None:
+                best_score = max(best_score, ckpt_score)
+        if start_update >= num_updates:
+            raise ValueError(
+                f"resume_ckpt {resume_ckpt} is already at update {start_update} >= num_updates={num_updates}; "
+                f"increase total_steps to continue training."
+            )
+        print(
+            f"[PPO:{run_name}] Resumed full training state from {resume_ckpt} "
+            f"(arch={arch}, hidden={hidden_dim}, start_upd={start_update}, best={best_score})"
+        )
+    elif init_ckpt:
         model, ckpt_meta = load_checkpoint(init_ckpt, device=device, load_critic=True)
         arch = model.arch
         hidden_dim = model.hidden_dim
         critic_warmup_updates = 0
         kl_init_coef = 0.0
-        print(f"[PPO:{run_name}] Resumed checkpoint {init_ckpt} (arch={arch}, hidden={hidden_dim})")
+        print(
+            f"[PPO:{run_name}] Warm-started weights only from {init_ckpt} "
+            f"(arch={arch}, hidden={hidden_dim}, fresh optimizer/schedule; preserved_best={existing_best})"
+        )
     elif init_bc:
         model, bc_meta = load_checkpoint(init_bc, device=device, load_critic=False)
         arch = model.arch
@@ -138,13 +280,29 @@ def train_ppo(
         kl_init_coef = 0.0
         print(f"[PPO:{run_name}] Scratch init (arch={arch}, hidden={hidden_dim})")
 
-    batch_steps = num_envs * rollout_len
-    num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
-    assert num_envs % num_minibatches == 0, f"num_envs ({num_envs}) must be divisible by num_minibatches ({num_minibatches})"
-    envs_per_mb = num_envs // num_minibatches
+    # Validate update/warmup schedule up front before launching workers.
+    compute_update_schedule(
+        upd=start_update + 1,
+        num_updates=num_updates,
+        critic_warmup_updates=critic_warmup_updates,
+        lr=lr,
+        lr_end=lr_end,
+        ent_move_coef=ent_move_coef,
+        ent_verb_coef=ent_verb_coef,
+        ent_end_mult=ent_end_mult,
+        kl_init_coef=kl_init_coef,
+        kl_decay_frac=kl_decay_frac,
+        has_bc_ref=bc_ref_actor is not None,
+        allow_critic_only=allow_critic_only,
+    )
 
     actor_opt = torch.optim.Adam(model.actor.parameters(), lr=lr, eps=1e-5)
     critic_opt = torch.optim.Adam(model.critic.parameters(), lr=lr * 1.5, eps=1e-5)
+    if resumed_ts is not None:
+        if "actor_opt" in resumed_ts:
+            actor_opt.load_state_dict(resumed_ts["actor_opt"])
+        if "critic_opt" in resumed_ts:
+            critic_opt.load_state_dict(resumed_ts["critic_opt"])
 
     train_cfg = SimConfigSpec(
         randomize=True,
@@ -169,13 +327,8 @@ def train_ppo(
     b_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
     b_prev_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
 
-    best_score = (-1.0, -1.0, -1.0)  # (win_rate, ag_kill_rate, mean_ag_dmg)
-    best_ckpt = run_dir / "best.pt"
-    latest_ckpt = run_dir / "latest.pt"
-
     recent_eps: list[dict] = []
     t_start = time.perf_counter()
-    global_steps = 0
 
     with ArenaVecEnv(
         num_envs=num_envs,
@@ -196,8 +349,6 @@ def train_ppo(
         h_ref = bc_ref_actor.init_hidden(num_envs, device) if bc_ref_actor is not None else None
         prev_done = torch.zeros((num_envs,), dtype=torch.float32, device=device)
         prev_ag_dead = np.zeros((num_envs,), dtype=bool)
-        cur_dmg_scale = float(dmg_scale)
-        anneal_unlocked = False
 
         # Light episode-phase stagger (0..120 steps across envs) so parallel envs desync naturally
         stagger_rng = np.random.default_rng(seed + 777)
@@ -214,9 +365,27 @@ def train_ppo(
             f"N={num_envs}, T={rollout_len}, threads={num_threads}, torch_threads={torch.get_num_threads()})"
         )
 
-        for upd in range(1, num_updates + 1):
-            frac = (upd - 1) / max(1, num_updates - 1)
-            cur_lr = lr + (lr_end - lr) * frac
+        for upd in range(start_update + 1, num_updates + 1):
+            sched = compute_update_schedule(
+                upd=upd,
+                num_updates=num_updates,
+                critic_warmup_updates=critic_warmup_updates,
+                lr=lr,
+                lr_end=lr_end,
+                ent_move_coef=ent_move_coef,
+                ent_verb_coef=ent_verb_coef,
+                ent_end_mult=ent_end_mult,
+                kl_init_coef=kl_init_coef,
+                kl_decay_frac=kl_decay_frac,
+                has_bc_ref=bc_ref_actor is not None,
+                allow_critic_only=allow_critic_only,
+            )
+            cur_lr = float(sched["cur_lr"])
+            cur_ent_m = float(sched["cur_ent_m"])
+            cur_ent_v = float(sched["cur_ent_v"])
+            cur_kl = float(sched["cur_kl"])
+            in_critic_warmup = bool(sched["in_critic_warmup"])
+
             for pg in actor_opt.param_groups:
                 pg["lr"] = cur_lr
             for pg in critic_opt.param_groups:
@@ -227,16 +396,7 @@ def train_ppo(
             if anneal_unlocked:
                 cur_dmg_scale = max(dmg_scale_end, cur_dmg_scale * 0.992)
 
-            ent_mult = 1.0 + (ent_end_mult - 1.0) * frac
-            cur_ent_m = ent_move_coef * ent_mult
-            cur_ent_v = ent_verb_coef * ent_mult
-            cur_kl = (
-                kl_init_coef * max(0.0, 1.0 - frac / max(1e-6, kl_decay_frac))
-                if (bc_ref_actor is not None and kl_init_coef > 0.0)
-                else 0.0
-            )
-            in_critic_warmup = upd <= critic_warmup_updates
-
+            track_ref = bc_ref_actor is not None and h_ref is not None and (cur_kl > 0.0 or (in_critic_warmup and kl_init_coef > 0.0))
             init_ha = h_actor.detach().clone() if h_actor is not None else None
             init_hc = h_critic.detach().clone() if h_critic is not None else None
             init_href = h_ref.detach().clone() if (h_ref is not None and cur_kl > 0.0) else None
@@ -253,7 +413,7 @@ def train_ppo(
                     reset_m = (1.0 - prev_done).view(1, num_envs, 1)
                     h_actor = h_actor * reset_m
                     h_critic = h_critic * reset_m
-                    if h_ref is not None and cur_kl > 0.0:
+                    if track_ref:
                         h_ref = h_ref * reset_m
 
                 b_obs[t] = obs_t
@@ -265,7 +425,7 @@ def train_ppo(
                 m_act, v_act, logp, val, h_actor, h_critic = model.rollout_step(
                     obs_t, extra_t, mm_t, vm_t, h_actor, h_critic
                 )
-                if bc_ref_actor is not None and h_ref is not None and cur_kl > 0.0:
+                if track_ref:
                     with torch.no_grad():
                         _, _, h_ref = bc_ref_actor.forward_step(obs_t, h_ref)
                 b_mact[t] = m_act
@@ -479,6 +639,7 @@ def train_ppo(
                     "run_name": run_name,
                     "init_bc": init_bc,
                     "init_ckpt": init_ckpt,
+                    "resume_ckpt": resume_ckpt,
                     "update": upd,
                     "global_steps": global_steps,
                     "elapsed_sec": round(total_dt, 1),
@@ -489,10 +650,21 @@ def train_ppo(
                     "val_queues": rep["queues"],
                     "buried_verbs": rep["buried_verbs"],
                 }
-                save_checkpoint(latest_ckpt, model, metadata=meta)
-                if score > best_score:
+                is_new_best = score > best_score
+                if is_new_best:
                     best_score = score
-                    save_checkpoint(best_ckpt, model, metadata=meta)
+                t_state = {
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "best_score": list(best_score),
+                    "cur_dmg_scale": cur_dmg_scale,
+                    "anneal_unlocked": anneal_unlocked,
+                    "actor_opt": actor_opt.state_dict(),
+                    "critic_opt": critic_opt.state_dict(),
+                }
+                save_checkpoint(latest_ckpt, model, metadata=meta, training_state=t_state)
+                if is_new_best:
+                    save_checkpoint(best_ckpt, model, metadata=meta, training_state=t_state)
                     print(
                         f"  >>> NEW BEST [{run_name}] Win={ov['win_rate']*100:.1f}% "
                         f"Kill={ov['ag_kill_rate']*100:.1f}% Dmg={ov['mean_ag_dmg']:.0f} -> {best_ckpt}"
@@ -500,9 +672,10 @@ def train_ppo(
                 with metrics_path.open("a", encoding="utf-8") as mf:
                     mf.write(json.dumps(meta) + "\n")
 
-    # Export replays from best checkpoint (1 Spiders=ON seed + 1 Spiders=OFF seed)
-    best_model, _ = load_checkpoint(best_ckpt, device=device, load_critic=False)
-    rep_dir = Path(out_dir).parent / "replays"
+    # Export replays from best checkpoint (or latest if resumed into a dir without a new best)
+    replay_ckpt = best_ckpt if best_ckpt.is_file() else latest_ckpt
+    best_model, _ = load_checkpoint(replay_ckpt, device=device, load_critic=False)
+    rep_dir = run_dir / "replays"
     rep_dir.mkdir(parents=True, exist_ok=True)
     for tag, sd, sp_on in [("spiders_on", 10_000, True), ("spiders_off", 20_000, False)]:
         rp = rep_dir / f"{run_name}_{tag}_seed{sd}.json"
@@ -528,7 +701,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Vectorized CTDE PPO trainer for dst-ag-sim")
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--init-bc", type=str, default=None)
-    parser.add_argument("--init-ckpt", type=str, default=None)
+    parser.add_argument("--init-ckpt", type=str, default=None, help="Weights-only warm start into a fresh schedule")
+    parser.add_argument("--resume", type=str, default=None, help="Resume full training state (optimizers, update, best score)")
     parser.add_argument("--arch", default="gru", choices=["mlp", "gru"])
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--total-steps", type=int, default=20_000_000)
@@ -547,6 +721,7 @@ def main() -> None:
     parser.add_argument("--ent-verb-coef", type=float, default=0.004)
     parser.add_argument("--ent-end-mult", type=float, default=0.35)
     parser.add_argument("--critic-warmup", type=int, default=12)
+    parser.add_argument("--allow-critic-only", action="store_true")
     parser.add_argument("--kl-init", type=float, default=0.02)
     parser.add_argument("--kl-decay-frac", type=float, default=0.12)
     parser.add_argument("--step-penalty", type=float, default=0.0015)
@@ -571,6 +746,7 @@ def main() -> None:
         run_name=args.run_name,
         init_bc=args.init_bc,
         init_ckpt=args.init_ckpt,
+        resume_ckpt=args.resume,
         arch=args.arch,
         hidden_dim=args.hidden_dim,
         total_steps=args.total_steps,
@@ -589,6 +765,7 @@ def main() -> None:
         ent_verb_coef=args.ent_verb_coef,
         ent_end_mult=args.ent_end_mult,
         critic_warmup_updates=args.critic_warmup,
+        allow_critic_only=args.allow_critic_only,
         kl_init_coef=args.kl_init,
         kl_decay_frac=args.kl_decay_frac,
         step_penalty=args.step_penalty,

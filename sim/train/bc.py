@@ -25,6 +25,8 @@ from .model import ActorCritic, masked_logits, save_checkpoint
 
 def _build_chunks(ds: HumanBCDataset, seq_len: int) -> list[tuple[int, int]]:
     """Build contiguous `(start, end)` chunks strictly within single human segments."""
+    if seq_len <= 0:
+        raise ValueError(f"seq_len must be positive, got {seq_len}")
     chunks: list[tuple[int, int]] = []
     n = len(ds.seg_ids)
     i = 0
@@ -33,11 +35,12 @@ def _build_chunks(ds: HumanBCDataset, seq_len: int) -> list[tuple[int, int]]:
         j = i
         while j < n and ds.seg_ids[j] == seg:
             j += 1
-        # Slice [i..j) into overlapping or strided chunks of length seq_len
+        # Slice [i..j) into contiguous chunks of length <= seq_len, preserving short tails
+        # (e.g. terminal OPEN_CHEST steps) via the padded batch valid mask.
         pos = i
         while pos < j:
             end = min(j, pos + seq_len)
-            if end - pos >= 8:
+            if end > pos:
                 chunks.append((pos, end))
             pos += seq_len
         i = j
@@ -81,6 +84,8 @@ def train_bc(
 
     ds = load_human_bc_dataset()
     chunks = _build_chunks(ds, seq_len=seq_len)
+    if not chunks:
+        raise ValueError(f"No usable BC training chunks constructed (steps={len(ds.obs)}, seq_len={seq_len})")
     verb_class_w = _compute_verb_class_weights(ds.verb_targets).to(device)
     # Downweight STOP (0) so BC does not fall into a causal-confusion inertia lock at t=0.
     move_class_w = torch.ones((17,), dtype=torch.float32, device=device)

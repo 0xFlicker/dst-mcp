@@ -262,6 +262,21 @@ class ActorCritic(nn.Module):
         )
 
     @torch.no_grad()
+    def act_probs(
+        self,
+        obs: torch.Tensor,
+        move_mask: Optional[torch.Tensor] = None,
+        verb_mask: Optional[torch.Tensor] = None,
+        h_actor: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        """Strictly client-visible actor probabilities (NEVER reads critic_extra).
+        Returns `(move_probs, verb_probs, next_h_actor, raw_verb_logits)`."""
+        m_logits, v_logits, next_h = self.actor.forward_step(obs, h_actor)
+        m_masked = masked_logits(m_logits, move_mask)
+        v_masked = masked_logits(v_logits, verb_mask)
+        return F.softmax(m_masked, dim=-1), F.softmax(v_masked, dim=-1), next_h, v_logits
+
+    @torch.no_grad()
     def act_inference(
         self,
         obs: torch.Tensor,
@@ -357,6 +372,7 @@ def save_checkpoint(
     path: Path | str,
     model: ActorCritic | ActorNet,
     metadata: Optional[dict[str, Any]] = None,
+    training_state: Optional[dict[str, Any]] = None,
 ) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -370,7 +386,7 @@ def save_checkpoint(
         critic_sd = None
         arch = model.arch
         hidden_dim = model.hidden_dim
-    payload = {
+    payload: dict[str, Any] = {
         "obs_schema_hash": EXPECTED_OBS_SCHEMA_HASH,
         "engine_fingerprint": EXPECTED_ENGINE_FINGERPRINT,
         "obs_dim": OBS_DIM,
@@ -383,6 +399,8 @@ def save_checkpoint(
         "critic_state_dict": critic_sd,
         "metadata": metadata or {},
     }
+    if training_state is not None:
+        payload["training_state"] = training_state
     tmp = p.with_suffix(p.suffix + ".tmp")
     torch.save(payload, tmp)
     tmp.replace(p)
@@ -412,3 +430,29 @@ def load_checkpoint(
     if load_critic and ckpt.get("critic_state_dict") is not None:
         model.critic.load_state_dict(ckpt["critic_state_dict"])
     return model, dict(ckpt.get("metadata") or {})
+
+
+def load_checkpoint_with_training_state(
+    path: Path | str,
+    device: torch.device | str = "cpu",
+) -> tuple[ActorCritic, dict[str, Any], Optional[dict[str, Any]]]:
+    ckpt = torch.load(Path(path), map_location=device, weights_only=True)
+    if ckpt.get("obs_schema_hash") != EXPECTED_OBS_SCHEMA_HASH:
+        raise RuntimeError(
+            f"Checkpoint {path} obs_schema_hash mismatch: "
+            f"{ckpt.get('obs_schema_hash')} != {EXPECTED_OBS_SCHEMA_HASH:016x}"
+        )
+    if ckpt.get("engine_fingerprint") != EXPECTED_ENGINE_FINGERPRINT:
+        raise RuntimeError(
+            f"Checkpoint {path} engine_fingerprint mismatch: "
+            f"{ckpt.get('engine_fingerprint')} != {EXPECTED_ENGINE_FINGERPRINT:016x}"
+        )
+    model = ActorCritic(
+        hidden_dim=int(ckpt["hidden_dim"]),
+        arch=str(ckpt["arch"]),
+    ).to(device)
+    model.actor.load_state_dict(ckpt["actor_state_dict"])
+    if ckpt.get("critic_state_dict") is not None:
+        model.critic.load_state_dict(ckpt["critic_state_dict"])
+    ts = ckpt.get("training_state")
+    return model, dict(ckpt.get("metadata") or {}), (dict(ts) if isinstance(ts, dict) else None)

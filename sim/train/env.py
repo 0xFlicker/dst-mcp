@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
@@ -316,6 +317,8 @@ class ArenaVecEnv:
         with_critic_extra: bool = True,
         lib_path: Optional[Path] = None,
     ) -> None:
+        self._lock = threading.RLock()
+        self._handle = None
         self.lib = load_sim_lib(lib_path)
         self.num_envs = int(num_envs)
         self.num_threads = int(num_threads)
@@ -354,30 +357,32 @@ class ArenaVecEnv:
         return self.critic_extra.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
     def set_dense_reward_scale(self, scale: float) -> None:
-        if not self._handle:
-            raise RuntimeError("ArenaVecEnv is closed")
-        rc = self.lib.dst_vec_env_set_dense_reward_scale(self._handle, ctypes.c_float(scale))
-        if rc != 0:
-            raise RuntimeError(f"dst_vec_env_set_dense_reward_scale({scale}) failed: rc={rc}")
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("ArenaVecEnv is closed")
+            rc = self.lib.dst_vec_env_set_dense_reward_scale(self._handle, ctypes.c_float(scale))
+            if rc != 0:
+                raise RuntimeError(f"dst_vec_env_set_dense_reward_scale({scale}) failed: rc={rc}")
 
     def reset(self, seeds: Sequence[int] | np.ndarray) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray]:
-        if not self._handle:
-            raise RuntimeError("ArenaVecEnv is closed")
         arr = np.asarray(seeds, dtype=np.uint64)
         if arr.shape != (self.num_envs,):
             raise ValueError(f"Expected {self.num_envs} seeds, got shape {arr.shape}")
-        np.copyto(self._seeds_buf, arr)
-        rc = self.lib.dst_vec_env_reset(
-            self._handle,
-            self._seeds_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
-            self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            self._critic_ptr(),
-            self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"dst_vec_env_reset failed: rc={rc}")
-        return self.obs, self.critic_extra, self.move_mask, self.verb_mask
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("ArenaVecEnv is closed")
+            np.copyto(self._seeds_buf, arr)
+            rc = self.lib.dst_vec_env_reset(
+                self._handle,
+                self._seeds_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self._critic_ptr(),
+                self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"dst_vec_env_reset failed: rc={rc}")
+            return self.obs, self.critic_extra, self.move_mask, self.verb_mask
 
     def step(
         self,
@@ -394,66 +399,85 @@ class ArenaVecEnv:
         np.ndarray,
         list[dict],
     ]:
-        if not self._handle:
-            raise RuntimeError("ArenaVecEnv is closed")
         m_arr = np.asarray(moves, dtype=np.uint8)
         v_arr = np.asarray(verbs, dtype=np.uint8)
         if m_arr.shape != (self.num_envs,) or v_arr.shape != (self.num_envs,):
             raise ValueError(f"Action shapes must be ({self.num_envs},), got {m_arr.shape}, {v_arr.shape}")
-        np.copyto(self._move_in, m_arr)
-        np.copyto(self._verb_in, v_arr)
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("ArenaVecEnv is closed")
+            np.copyto(self._move_in, m_arr)
+            np.copyto(self._verb_in, v_arr)
 
-        stats_ptr = self._stats_buf if collect_stats else ctypes.POINTER(CEpisodeStats)()
-        rc = self.lib.dst_vec_env_step(
-            self._handle,
-            self._move_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self._verb_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            self._critic_ptr(),
-            self.rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            self.dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.outcomes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            stats_ptr,
-        )
-        if rc != 0:
-            raise RuntimeError(f"dst_vec_env_step failed: rc={rc}")
+            stats_ptr = self._stats_buf if collect_stats else ctypes.POINTER(CEpisodeStats)()
+            rc = self.lib.dst_vec_env_step(
+                self._handle,
+                self._move_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._verb_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self._critic_ptr(),
+                self.rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self.dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.outcomes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                stats_ptr,
+            )
+            if rc != 0:
+                raise RuntimeError(f"dst_vec_env_step failed: rc={rc}")
 
-        finished_stats: list[dict] = []
-        if collect_stats and np.any(self.dones):
-            done_indices = np.nonzero(self.dones)[0]
-            for idx in done_indices:
-                st = self._stats_buf[int(idx)]
-                if st.finished:
-                    d = episode_stats_to_dict(st)
-                    d["env_idx"] = int(idx)
-                    finished_stats.append(d)
+            finished_stats: list[dict] = []
+            if collect_stats and np.any(self.dones):
+                done_indices = np.nonzero(self.dones)[0]
+                for idx in done_indices:
+                    st = self._stats_buf[int(idx)]
+                    if st.finished:
+                        d = episode_stats_to_dict(st)
+                        d["env_idx"] = int(idx)
+                        finished_stats.append(d)
 
-        return (
-            self.obs,
-            self.critic_extra,
-            self.rewards,
-            self.dones,
-            self.outcomes,
-            self.move_mask,
-            self.verb_mask,
-            finished_stats,
-        )
+            return (
+                self.obs,
+                self.critic_extra,
+                self.rewards,
+                self.dones,
+                self.outcomes,
+                self.move_mask,
+                self.verb_mask,
+                finished_stats,
+            )
 
     def get_stats(self, env_idx: int) -> dict:
-        if not self._handle:
-            raise RuntimeError("ArenaVecEnv is closed")
-        st = CEpisodeStats()
-        rc = self.lib.dst_vec_env_get_stats(self._handle, ctypes.c_uint32(env_idx), ctypes.byref(st))
-        if rc != 0:
-            raise RuntimeError(f"dst_vec_env_get_stats({env_idx}) failed: rc={rc}")
-        return episode_stats_to_dict(st)
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("ArenaVecEnv is closed")
+            st = CEpisodeStats()
+            rc = self.lib.dst_vec_env_get_stats(self._handle, ctypes.c_uint32(env_idx), ctypes.byref(st))
+            if rc != 0:
+                raise RuntimeError(f"dst_vec_env_get_stats({env_idx}) failed: rc={rc}")
+            return episode_stats_to_dict(st)
 
     def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self.lib.dst_vec_env_destroy(self._handle)
-            self._handle = None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            handle = getattr(self, "_handle", None)
+            if handle:
+                self._handle = None
+                self.lib.dst_vec_env_destroy(handle)
+
+    def __copy__(self):
+        raise TypeError("ArenaVecEnv owns a native handle and cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("ArenaVecEnv owns a native handle and cannot be copied")
+
+    def __reduce__(self):
+        raise TypeError("ArenaVecEnv owns a native handle and cannot be pickled")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("ArenaVecEnv owns a native handle and cannot be pickled")
 
     def __enter__(self) -> "ArenaVecEnv":
         return self
@@ -472,38 +496,78 @@ class ScriptedBaselineBatch:
     """Batch of stateful Rust ScriptedBaseline agents for Behavior Runner comparison."""
 
     def __init__(self, num_envs: int, lib_path: Optional[Path] = None) -> None:
+        self._lock = threading.RLock()
+        self._handles: list = []
         self.lib = load_sim_lib(lib_path)
         self.num_envs = int(num_envs)
-        self._handles = [self.lib.dst_baseline_create() for _ in range(self.num_envs)]
-        if any(not h for h in self._handles):
-            self.close()
+        if self.num_envs < 0:
+            raise ValueError(f"num_envs must be non-negative, got {num_envs}")
+        handles = [self.lib.dst_baseline_create() for _ in range(self.num_envs)]
+        if any(not h for h in handles):
+            for h in handles:
+                if h:
+                    self.lib.dst_baseline_destroy(h)
             raise RuntimeError("dst_baseline_create failed")
+        self._handles = handles
 
     def reset_env(self, idx: int) -> None:
-        rc = self.lib.dst_baseline_reset(self._handles[idx])
-        if rc != 0:
-            raise RuntimeError(f"dst_baseline_reset failed: rc={rc}")
+        with self._lock:
+            if not self._handles:
+                raise RuntimeError("ScriptedBaselineBatch is closed")
+            if idx < 0 or idx >= len(self._handles):
+                raise IndexError(f"env index {idx} out of range for batch of {len(self._handles)}")
+            rc = self.lib.dst_baseline_reset(self._handles[idx])
+            if rc != 0:
+                raise RuntimeError(f"dst_baseline_reset failed: rc={rc}")
 
     def act_batch(self, obs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        obs_c = np.ascontiguousarray(obs, dtype=np.float32)
-        moves = np.zeros((self.num_envs,), dtype=np.uint8)
-        verbs = np.zeros((self.num_envs,), dtype=np.uint8)
-        mv = ctypes.c_uint8(0)
-        vb = ctypes.c_uint8(0)
-        for i in range(self.num_envs):
-            row_ptr = obs_c[i].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-            rc = self.lib.dst_baseline_act(self._handles[i], row_ptr, ctypes.byref(mv), ctypes.byref(vb))
-            if rc != 0:
-                raise RuntimeError(f"dst_baseline_act failed at {i}: rc={rc}")
-            moves[i] = mv.value
-            verbs[i] = vb.value
-        return moves, verbs
+        obs_raw = np.asarray(obs)
+        if obs_raw.ndim != 2 or obs_raw.shape != (self.num_envs, OBS_DIM):
+            raise ValueError(
+                f"Expected obs shape ({self.num_envs}, {OBS_DIM}), got {obs_raw.shape}"
+            )
+        obs_c = np.require(obs_raw, dtype=np.float32, requirements=("C", "A"))
+        if obs_c.shape != (self.num_envs, OBS_DIM) or not (obs_c.flags.c_contiguous and obs_c.flags.aligned):
+            raise ValueError("Failed to prepare aligned C-contiguous float32 observation buffer")
+        with self._lock:
+            if len(self._handles) != self.num_envs:
+                raise RuntimeError("ScriptedBaselineBatch is closed")
+            moves = np.zeros((self.num_envs,), dtype=np.uint8)
+            verbs = np.zeros((self.num_envs,), dtype=np.uint8)
+            mv = ctypes.c_uint8(0)
+            vb = ctypes.c_uint8(0)
+            for i in range(self.num_envs):
+                row_ptr = obs_c[i].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                rc = self.lib.dst_baseline_act(self._handles[i], row_ptr, ctypes.byref(mv), ctypes.byref(vb))
+                if rc != 0:
+                    raise RuntimeError(f"dst_baseline_act failed at {i}: rc={rc}")
+                moves[i] = mv.value
+                verbs[i] = vb.value
+            return moves, verbs
 
     def close(self) -> None:
-        for h in getattr(self, "_handles", []):
-            if h:
-                self.lib.dst_baseline_destroy(h)
-        self._handles = []
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            handles = getattr(self, "_handles", None)
+            if handles:
+                self._handles = []
+                for h in handles:
+                    if h:
+                        self.lib.dst_baseline_destroy(h)
+
+    def __copy__(self):
+        raise TypeError("ScriptedBaselineBatch owns native handles and cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("ScriptedBaselineBatch owns native handles and cannot be copied")
+
+    def __reduce__(self):
+        raise TypeError("ScriptedBaselineBatch owns native handles and cannot be pickled")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("ScriptedBaselineBatch owns native handles and cannot be pickled")
 
     def __enter__(self) -> "ScriptedBaselineBatch":
         return self
@@ -522,65 +586,100 @@ class ReplayRecorder:
     """Records a live episode from `ArenaVecEnv` into the exact `SimReplay` JSON format for `sim/viewer/index.html`."""
 
     def __init__(self, vec_env: ArenaVecEnv, env_idx: int, label: str) -> None:
+        self._lock = threading.RLock()
+        self._handle = None
         self.vec_env = vec_env
         self.env_idx = int(env_idx)
         self.lib = vec_env.lib
         b_label = label.encode("utf-8")
-        self._handle = self.lib.dst_replay_create(
-            vec_env._handle,
-            ctypes.c_uint32(self.env_idx),
-            b_label,
-            ctypes.c_size_t(len(b_label)),
-        )
-        if not self._handle:
-            raise RuntimeError(f"dst_replay_create failed for env_idx={env_idx}")
+        with self._lock, self.vec_env._lock:
+            if not self.vec_env._handle:
+                raise RuntimeError("ArenaVecEnv is closed")
+            self._handle = self.lib.dst_replay_create(
+                self.vec_env._handle,
+                ctypes.c_uint32(self.env_idx),
+                b_label,
+                ctypes.c_size_t(len(b_label)),
+            )
+            if not self._handle:
+                raise RuntimeError(f"dst_replay_create failed for env_idx={env_idx}")
 
     def capture(self, move_dir: int, verb: int, note: str = "") -> None:
         b_note = note.encode("utf-8")
-        rc = self.lib.dst_replay_capture(
-            self._handle,
-            self.vec_env._handle,
-            ctypes.c_uint32(self.env_idx),
-            ctypes.c_uint8(move_dir),
-            ctypes.c_uint8(verb),
-            b_note,
-            ctypes.c_size_t(len(b_note)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"dst_replay_capture failed: rc={rc}")
+        with self._lock, self.vec_env._lock:
+            if not self._handle:
+                raise RuntimeError("ReplayRecorder is closed")
+            if not self.vec_env._handle:
+                raise RuntimeError("ArenaVecEnv is closed")
+            rc = self.lib.dst_replay_capture(
+                self._handle,
+                self.vec_env._handle,
+                ctypes.c_uint32(self.env_idx),
+                ctypes.c_uint8(move_dir),
+                ctypes.c_uint8(verb),
+                b_note,
+                ctypes.c_size_t(len(b_note)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"dst_replay_capture failed: rc={rc}")
 
     def record_event(self, kind: str, detail: str) -> None:
         bk = kind.encode("utf-8")
         bd = detail.encode("utf-8")
-        rc = self.lib.dst_replay_record_event(
-            self._handle,
-            self.vec_env._handle,
-            ctypes.c_uint32(self.env_idx),
-            bk,
-            ctypes.c_size_t(len(bk)),
-            bd,
-            ctypes.c_size_t(len(bd)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"dst_replay_record_event failed: rc={rc}")
+        with self._lock, self.vec_env._lock:
+            if not self._handle:
+                raise RuntimeError("ReplayRecorder is closed")
+            if not self.vec_env._handle:
+                raise RuntimeError("ArenaVecEnv is closed")
+            rc = self.lib.dst_replay_record_event(
+                self._handle,
+                self.vec_env._handle,
+                ctypes.c_uint32(self.env_idx),
+                bk,
+                ctypes.c_size_t(len(bk)),
+                bd,
+                ctypes.c_size_t(len(bd)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"dst_replay_record_event failed: rc={rc}")
 
     def write(self, outcome: str, path: Path | str) -> None:
         bo = outcome.encode("utf-8")
         bp = str(path).encode("utf-8")
-        rc = self.lib.dst_replay_write(
-            self._handle,
-            bo,
-            ctypes.c_size_t(len(bo)),
-            bp,
-            ctypes.c_size_t(len(bp)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"dst_replay_write({path}) failed: rc={rc}")
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("ReplayRecorder is closed")
+            rc = self.lib.dst_replay_write(
+                self._handle,
+                bo,
+                ctypes.c_size_t(len(bo)),
+                bp,
+                ctypes.c_size_t(len(bp)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"dst_replay_write({path}) failed: rc={rc}")
 
     def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self.lib.dst_replay_destroy(self._handle)
-            self._handle = None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            handle = getattr(self, "_handle", None)
+            if handle:
+                self._handle = None
+                self.lib.dst_replay_destroy(handle)
+
+    def __copy__(self):
+        raise TypeError("ReplayRecorder owns a native handle and cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("ReplayRecorder owns a native handle and cannot be copied")
+
+    def __reduce__(self):
+        raise TypeError("ReplayRecorder owns a native handle and cannot be pickled")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("ReplayRecorder owns a native handle and cannot be pickled")
 
     def __enter__(self) -> "ReplayRecorder":
         return self
