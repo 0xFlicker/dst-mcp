@@ -34,6 +34,7 @@ from .env import ArenaVecEnv, SimConfigSpec
 from .eval import export_policy_replay, run_behavior_runner
 from .model import (
     ActorCritic,
+    ActorNet,
     load_checkpoint,
     load_checkpoint_with_training_state,
     masked_logits,
@@ -202,10 +203,21 @@ def train_ppo(
     best_ckpt = run_dir / "best.pt"
     latest_ckpt = run_dir / "latest.pt"
 
+    if rollout_len < 1:
+        raise ValueError(f"rollout_len must be >= 1, got {rollout_len}")
+    if num_envs < 1 or num_minibatches < 1 or num_envs % num_minibatches != 0:
+        raise ValueError(
+            f"num_envs ({num_envs}) must be positive and divisible by num_minibatches ({num_minibatches})"
+        )
+    envs_per_mb = num_envs // num_minibatches
+    if rollout_len * envs_per_mb < 2:
+        raise ValueError(
+            f"Actor minibatch must have at least 2 samples for finite advantage normalization "
+            f"(got rollout_len={rollout_len} * envs_per_mb={envs_per_mb} = {rollout_len * envs_per_mb})"
+        )
+
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
-    assert num_envs % num_minibatches == 0, f"num_envs ({num_envs}) must be divisible by num_minibatches ({num_minibatches})"
-    envs_per_mb = num_envs // num_minibatches
 
     bc_ref_actor = None
     resumed_ts: Optional[dict] = None
@@ -221,34 +233,67 @@ def train_ppo(
         best_score = existing_best
 
     if resume_ckpt:
-        model, ckpt_meta, resumed_ts = load_checkpoint_with_training_state(resume_ckpt, device=device)
+        model, ckpt_meta, resumed_ts = load_checkpoint_with_training_state(
+            resume_ckpt, device=device, require_full=True
+        )
+        assert resumed_ts is not None
         arch = model.arch
         hidden_dim = model.hidden_dim
-        critic_warmup_updates = 0
-        kl_init_coef = 0.0
-        if resumed_ts is not None:
-            start_update = int(resumed_ts.get("update", ckpt_meta.get("update", 0)))
-            global_steps = int(resumed_ts.get("global_steps", ckpt_meta.get("global_steps", 0)))
-            cur_dmg_scale = float(resumed_ts.get("cur_dmg_scale", ckpt_meta.get("dmg_scale", dmg_scale)))
-            anneal_unlocked = bool(resumed_ts.get("anneal_unlocked", False))
-            saved_bs = resumed_ts.get("best_score")
-            if isinstance(saved_bs, (list, tuple)) and len(saved_bs) == 3:
-                best_score = max(best_score, (float(saved_bs[0]), float(saved_bs[1]), float(saved_bs[2])))
-        else:
-            start_update = int(ckpt_meta.get("update", 0))
-            global_steps = int(ckpt_meta.get("global_steps", 0))
-            cur_dmg_scale = float(ckpt_meta.get("dmg_scale", dmg_scale))
-            ckpt_score = _score_from_meta(ckpt_meta)
-            if ckpt_score is not None:
-                best_score = max(best_score, ckpt_score)
+        start_update = int(resumed_ts["update"])
+        global_steps = int(resumed_ts["global_steps"])
+        cur_dmg_scale = float(resumed_ts.get("cur_dmg_scale", ckpt_meta.get("dmg_scale", dmg_scale)))
+        anneal_unlocked = bool(resumed_ts.get("anneal_unlocked", False))
+        # Restore full warmup & actor schedules from the saved training state.
+        critic_warmup_updates = int(resumed_ts.get("critic_warmup_updates", 0))
+        allow_critic_only = bool(resumed_ts.get("allow_critic_only", allow_critic_only))
+        kl_init_coef = float(resumed_ts.get("kl_init_coef", 0.0))
+        kl_decay_frac = float(resumed_ts.get("kl_decay_frac", kl_decay_frac))
+        lr = float(resumed_ts.get("lr", lr))
+        lr_end = float(resumed_ts.get("lr_end", lr_end))
+        ent_move_coef = float(resumed_ts.get("ent_move_coef", ent_move_coef))
+        ent_verb_coef = float(resumed_ts.get("ent_verb_coef", ent_verb_coef))
+        ent_end_mult = float(resumed_ts.get("ent_end_mult", ent_end_mult))
+        saved_bs = resumed_ts.get("best_score")
+        if isinstance(saved_bs, (list, tuple)) and len(saved_bs) == 3:
+            best_score = max(best_score, (float(saved_bs[0]), float(saved_bs[1]), float(saved_bs[2])))
         if start_update >= num_updates:
             raise ValueError(
                 f"resume_ckpt {resume_ckpt} is already at update {start_update} >= num_updates={num_updates}; "
                 f"increase total_steps to continue training."
             )
+        ref_sd = resumed_ts.get("bc_ref_actor_state_dict")
+        if kl_init_coef > 0.0:
+            if ref_sd is None:
+                # Check whether any remaining update actually needs BC KL regularization.
+                next_sched = compute_update_schedule(
+                    upd=min(num_updates, max(start_update + 1, critic_warmup_updates + 1)),
+                    num_updates=num_updates,
+                    critic_warmup_updates=critic_warmup_updates,
+                    lr=lr,
+                    lr_end=lr_end,
+                    ent_move_coef=ent_move_coef,
+                    ent_verb_coef=ent_verb_coef,
+                    ent_end_mult=ent_end_mult,
+                    kl_init_coef=kl_init_coef,
+                    kl_decay_frac=kl_decay_frac,
+                    has_bc_ref=True,
+                    allow_critic_only=allow_critic_only,
+                )
+                if float(next_sched["cur_kl"]) > 0.0:
+                    raise ValueError(
+                        f"resume_ckpt {resume_ckpt} requires remaining BC KL regularization "
+                        f"(kl_init_coef={kl_init_coef}) but lacks bc_ref_actor_state_dict"
+                    )
+            else:
+                bc_ref_actor = ActorNet(obs_dim=OBS_DIM, hidden_dim=hidden_dim, arch=arch).to(device)
+                bc_ref_actor.load_state_dict(ref_sd)
+                bc_ref_actor.eval()
+                for p in bc_ref_actor.parameters():
+                    p.requires_grad_(False)
         print(
             f"[PPO:{run_name}] Resumed full training state from {resume_ckpt} "
-            f"(arch={arch}, hidden={hidden_dim}, start_upd={start_update}, best={best_score})"
+            f"(arch={arch}, hidden={hidden_dim}, start_upd={start_update}, warmup={critic_warmup_updates}, "
+            f"kl_init={kl_init_coef}, has_bc_ref={bc_ref_actor is not None}, best={best_score})"
         )
     elif init_ckpt:
         model, ckpt_meta = load_checkpoint(init_ckpt, device=device, load_critic=True)
@@ -659,8 +704,18 @@ def train_ppo(
                     "best_score": list(best_score),
                     "cur_dmg_scale": cur_dmg_scale,
                     "anneal_unlocked": anneal_unlocked,
+                    "critic_warmup_updates": critic_warmup_updates,
+                    "allow_critic_only": allow_critic_only,
+                    "kl_init_coef": kl_init_coef,
+                    "kl_decay_frac": kl_decay_frac,
+                    "lr": lr,
+                    "lr_end": lr_end,
+                    "ent_move_coef": ent_move_coef,
+                    "ent_verb_coef": ent_verb_coef,
+                    "ent_end_mult": ent_end_mult,
                     "actor_opt": actor_opt.state_dict(),
                     "critic_opt": critic_opt.state_dict(),
+                    "bc_ref_actor_state_dict": bc_ref_actor.state_dict() if bc_ref_actor is not None else None,
                 }
                 save_checkpoint(latest_ckpt, model, metadata=meta, training_state=t_state)
                 if is_new_best:
@@ -672,9 +727,9 @@ def train_ppo(
                 with metrics_path.open("a", encoding="utf-8") as mf:
                     mf.write(json.dumps(meta) + "\n")
 
-    # Export replays from best checkpoint (or latest if resumed into a dir without a new best)
-    replay_ckpt = best_ckpt if best_ckpt.is_file() else latest_ckpt
-    best_model, _ = load_checkpoint(replay_ckpt, device=device, load_critic=False)
+    # Export replays from best checkpoint (or latest if resumed into a fresh dir without a new best)
+    selected_ckpt = best_ckpt if best_ckpt.is_file() else latest_ckpt
+    best_model, _ = load_checkpoint(selected_ckpt, device=device, load_critic=False)
     rep_dir = run_dir / "replays"
     rep_dir.mkdir(parents=True, exist_ok=True)
     for tag, sd, sp_on in [("spiders_on", 10_000, True), ("spiders_off", 20_000, False)]:
@@ -694,7 +749,7 @@ def train_ppo(
             f"[PPO:{run_name}] Replay {rp} -> {OUTCOME_NAMES[st['outcome']]} "
             f"(t={st['sim_secs']:.1f}s, ag_dmg={st['ag_damage']:.0f}, hp={st['wilson_hp_end']:.1f})"
         )
-    return best_ckpt
+    return selected_ckpt
 
 
 def main() -> None:

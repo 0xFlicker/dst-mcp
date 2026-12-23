@@ -39,6 +39,7 @@ class QueueReport:
     logit_sum: np.ndarray
     logit_min: np.ndarray
     logit_steps: int
+    trajectories: Optional[dict[int, tuple[np.ndarray, np.ndarray]]] = None
 
 
 def _episode_rng(action_seed: int, ep_seed: int, spawn_spiders: bool) -> np.random.Generator:
@@ -48,12 +49,25 @@ def _episode_rng(action_seed: int, ep_seed: int, spawn_spiders: bool) -> np.rand
     )
 
 
-def _sample_categorical(probs_row: np.ndarray, rng: np.random.Generator) -> int:
-    """Batch-invariant inverse-CDF categorical sampling using a per-episode Generator."""
+def _sample_categorical(
+    probs_row: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    ep_seed: Optional[int] = None,
+    head: str = "action",
+) -> int:
+    """Batch-invariant inverse-CDF categorical sampling using a per-episode Generator.
+    Raises ValueError on nonfinite, negative, empty, or zero-mass probability rows."""
     p = np.asarray(probs_row, dtype=np.float64)
+    if p.ndim != 1 or p.size == 0:
+        raise ValueError(f"Invalid {head} probability shape {p.shape} (seed={ep_seed})")
+    if not np.all(np.isfinite(p)):
+        raise ValueError(f"Non-finite {head} probabilities encountered (seed={ep_seed})")
+    if np.any(p < 0.0):
+        raise ValueError(f"Negative {head} probability {float(np.min(p))} encountered (seed={ep_seed})")
     total = float(p.sum())
     if not np.isfinite(total) or total <= 0.0:
-        return 0
+        raise ValueError(f"Zero-mass {head} probability distribution (sum={total}, seed={ep_seed})")
     cdf = np.cumsum(p) / total
     cdf[-1] = 1.0
     u = float(rng.random())
@@ -72,6 +86,7 @@ def _run_queue(
     deterministic: bool = True,
     num_threads: int = 8,
     action_seed: int = 12345,
+    record_trajectories: bool = False,
 ) -> QueueReport:
     n = len(seeds)
     cfg = SimConfigSpec(
@@ -88,6 +103,8 @@ def _run_queue(
     logit_sum = np.zeros((VERB_ACTIONS,), dtype=np.float64)
     logit_min = np.full((VERB_ACTIONS,), np.inf, dtype=np.float64)
     logit_steps = 0
+    rec_moves: Optional[list[list[int]]] = [[] for _ in range(n)] if record_trajectories else None
+    rec_verbs: Optional[list[list[int]]] = [[] for _ in range(n)] if record_trajectories else None
 
     with ArenaVecEnv(num_envs=n, num_threads=min(num_threads, n), config=cfg, with_critic_extra=False) as env:
         obs, _, mm, vm = env.reset(seeds)
@@ -96,17 +113,23 @@ def _run_queue(
 
         ep_rngs = [_episode_rng(action_seed, int(sd), spawn_spiders) for sd in seeds]
         baseline = ScriptedBaselineBatch(n) if agent_kind == "baseline" else None
-        h_actor = model.actor.init_hidden(n, device) if (model is not None) else None
+        h_actor = model.actor.init_hidden(n, device) if (model is not None and deterministic) else None
+        h_actors_single = (
+            [model.actor.init_hidden(1, device) for _ in range(n)]
+            if (model is not None and not deterministic)
+            else None
+        )
 
         try:
             max_steps = 9050
             for _ in range(max_steps):
                 if not np.any(alive):
                     break
+                alive_idx = np.nonzero(alive)[0]
                 if agent_kind == "random":
                     moves = np.zeros((n,), dtype=np.uint8)
                     verbs = np.zeros((n,), dtype=np.uint8)
-                    for i in np.nonzero(alive)[0]:
+                    for i in alive_idx:
                         legal = np.nonzero(vm[i])[0]
                         moves[i] = int(ep_rngs[i].integers(0, MOVE_ACTIONS))
                         verbs[i] = int(ep_rngs[i].choice(legal)) if len(legal) > 0 else 0
@@ -124,27 +147,38 @@ def _run_queue(
                         )
                         moves = m_t.cpu().numpy().astype(np.uint8)
                         verbs = v_t.cpu().numpy().astype(np.uint8)
+                        if len(alive_idx) > 0:
+                            lv = raw_v_logits.cpu().numpy()[alive_idx]
+                            logit_sum += lv.sum(axis=0, dtype=np.float64)
+                            logit_min = np.minimum(logit_min, lv.min(axis=0))
+                            logit_steps += len(alive_idx)
                     else:
-                        m_probs_t, v_probs_t, h_actor, raw_v_logits = model.act_probs(
-                            obs_t, mm_t, vm_t, h_actor
-                        )
-                        m_probs_np = m_probs_t.cpu().numpy()
-                        v_probs_np = v_probs_t.cpu().numpy()
+                        # Execute each alive episode with exact [1, OBS_DIM] inference shape so
+                        # floating-point probabilities match single-episode export_policy_replay bit-for-bit.
+                        assert h_actors_single is not None
                         moves = np.zeros((n,), dtype=np.uint8)
                         verbs = np.zeros((n,), dtype=np.uint8)
-                        for i in np.nonzero(alive)[0]:
-                            moves[i] = _sample_categorical(m_probs_np[i], ep_rngs[i])
-                            verbs[i] = _sample_categorical(v_probs_np[i], ep_rngs[i])
-                    alive_idx = np.nonzero(alive)[0]
-                    if len(alive_idx) > 0:
-                        lv = raw_v_logits.cpu().numpy()[alive_idx]
-                        logit_sum += lv.sum(axis=0, dtype=np.float64)
-                        logit_min = np.minimum(logit_min, lv.min(axis=0))
-                        logit_steps += len(alive_idx)
+                        for i in alive_idx:
+                            mp_i, vp_i, h_next, raw_v_i = model.act_probs(
+                                obs_t[i : i + 1], mm_t[i : i + 1], vm_t[i : i + 1], h_actors_single[i]
+                            )
+                            h_actors_single[i] = h_next
+                            moves[i] = _sample_categorical(
+                                mp_i.cpu().numpy()[0], ep_rngs[i], ep_seed=int(seeds[i]), head="move"
+                            )
+                            verbs[i] = _sample_categorical(
+                                vp_i.cpu().numpy()[0], ep_rngs[i], ep_seed=int(seeds[i]), head="verb"
+                            )
+                            lv_i = raw_v_i.cpu().numpy()[0]
+                            logit_sum += lv_i.astype(np.float64)
+                            logit_min = np.minimum(logit_min, lv_i)
+                            logit_steps += 1
 
-                alive_idx = np.nonzero(alive)[0]
-                for v in verbs[alive_idx]:
-                    verb_counts[int(v)] += 1
+                for i in alive_idx:
+                    verb_counts[int(verbs[i])] += 1
+                    if rec_moves is not None and rec_verbs is not None:
+                        rec_moves[int(i)].append(int(moves[i]))
+                        rec_verbs[int(i)].append(int(verbs[i]))
 
                 obs, _, _, dones, _, mm, vm, done_stats = env.step(moves, verbs, collect_stats=True)
                 if done_stats:
@@ -162,6 +196,17 @@ def _run_queue(
             if episodes[i] is None:
                 episodes[i] = env.get_stats(i)
 
+    trajs = (
+        {
+            int(seeds[i]): (
+                np.asarray(rec_moves[i], dtype=np.uint8),
+                np.asarray(rec_verbs[i], dtype=np.uint8),
+            )
+            for i in range(n)
+        }
+        if (rec_moves is not None and rec_verbs is not None)
+        else None
+    )
     return QueueReport(
         name=queue_name,
         episodes=[e for e in episodes if e is not None],
@@ -169,6 +214,7 @@ def _run_queue(
         logit_sum=logit_sum,
         logit_min=logit_min,
         logit_steps=logit_steps,
+        trajectories=trajs,
     )
 
 
@@ -236,6 +282,7 @@ def run_behavior_runner(
     max_seeds_per_queue: Optional[int] = None,
     print_tables: bool = True,
     action_seed: int = 12345,
+    trajectories_out: Optional[dict[tuple[int, bool], tuple[np.ndarray, np.ndarray]]] = None,
 ) -> dict:
     """Run the full 4-table Behavior Runner across both stratified Day 9.74 queues."""
     if split == "val":
@@ -251,6 +298,7 @@ def run_behavior_runner(
     if model is not None:
         model.eval()
 
+    rec_flag = trajectories_out is not None
     q_on = _run_queue(
         f"Day9.74 Spiders=ON  @{rtt_ms:.0f}ms",
         s_on,
@@ -261,6 +309,7 @@ def run_behavior_runner(
         device,
         deterministic=deterministic,
         action_seed=action_seed,
+        record_trajectories=rec_flag,
     )
     q_off = _run_queue(
         f"Day9.74 Spiders=OFF @{rtt_ms:.0f}ms",
@@ -272,7 +321,15 @@ def run_behavior_runner(
         device,
         deterministic=deterministic,
         action_seed=action_seed,
+        record_trajectories=rec_flag,
     )
+    if trajectories_out is not None:
+        if q_on.trajectories is not None:
+            for sd, pair in q_on.trajectories.items():
+                trajectories_out[(int(sd), True)] = pair
+        if q_off.trajectories is not None:
+            for sd, pair in q_off.trajectories.items():
+                trajectories_out[(int(sd), False)] = pair
 
     all_eps = q_on.episodes + q_off.episodes
     total_vcounts = q_on.verb_counts + q_off.verb_counts
@@ -393,10 +450,12 @@ def export_policy_replay(
     device: torch.device = torch.device("cpu"),
     deterministic: bool = True,
     action_seed: int = 12345,
+    recorded_actions: Optional[tuple[Sequence[int], Sequence[int]]] = None,
+    actions_out: Optional[list[tuple[int, int]]] = None,
 ) -> dict:
     """Run 1 reproducible episode and write a `sim/viewer/index.html`-compatible replay JSON.
-    Uses the identical per-episode action RNG as `run_behavior_runner` so stochastic and random
-    exports reproduce the scored trajectory identically regardless of evaluation batch size."""
+    When `recorded_actions=(moves, verbs)` is provided, replays that exact scored sequence;
+    otherwise uses the identical per-episode `[1, OBS_DIM]` inference and action RNG as `_run_queue`."""
     cfg = SimConfigSpec(
         randomize=False,
         spawn_spiders=spawn_spiders,
@@ -409,10 +468,15 @@ def export_policy_replay(
     )
     if model is not None:
         model.eval()
+    rec_m = np.asarray(recorded_actions[0], dtype=np.uint8) if recorded_actions is not None else None
+    rec_v = np.asarray(recorded_actions[1], dtype=np.uint8) if recorded_actions is not None else None
+    if rec_m is not None and rec_v is not None and len(rec_m) != len(rec_v):
+        raise ValueError(f"recorded_actions length mismatch: {len(rec_m)} vs {len(rec_v)}")
+
     with ArenaVecEnv(num_envs=1, num_threads=1, config=cfg, with_critic_extra=False) as env:
         obs, _, mm, vm = env.reset([seed])
-        baseline = ScriptedBaselineBatch(1) if agent_kind == "baseline" else None
-        h_actor = model.actor.init_hidden(1, device) if model is not None else None
+        baseline = ScriptedBaselineBatch(1) if (recorded_actions is None and agent_kind == "baseline") else None
+        h_actor = model.actor.init_hidden(1, device) if (recorded_actions is None and model is not None) else None
         ep_rng = _episode_rng(action_seed, int(seed), spawn_spiders)
 
         with ReplayRecorder(env, 0, label) as rec:
@@ -421,8 +485,12 @@ def export_policy_replay(
             prev_p2 = False
             final_stats = None
             try:
-                for step_i in range(9050):
-                    if agent_kind == "baseline":
+                max_steps = len(rec_m) if rec_m is not None else 9050
+                for step_i in range(max_steps):
+                    if rec_m is not None and rec_v is not None:
+                        moves = np.array([int(rec_m[step_i])], dtype=np.uint8)
+                        verbs = np.array([int(rec_v[step_i])], dtype=np.uint8)
+                    elif agent_kind == "baseline":
                         assert baseline is not None
                         moves, verbs = baseline.act_batch(obs)
                     elif agent_kind == "random":
@@ -445,11 +513,16 @@ def export_policy_replay(
                                 obs_t, mm_t, vm_t, h_actor
                             )
                             moves = np.array(
-                                [_sample_categorical(m_probs_t.cpu().numpy()[0], ep_rng)], dtype=np.uint8
+                                [_sample_categorical(m_probs_t.cpu().numpy()[0], ep_rng, ep_seed=int(seed), head="move")],
+                                dtype=np.uint8,
                             )
                             verbs = np.array(
-                                [_sample_categorical(v_probs_t.cpu().numpy()[0], ep_rng)], dtype=np.uint8
+                                [_sample_categorical(v_probs_t.cpu().numpy()[0], ep_rng, ep_seed=int(seed), head="verb")],
+                                dtype=np.uint8,
                             )
+
+                    if actions_out is not None:
+                        actions_out.append((int(moves[0]), int(verbs[0])))
 
                     obs, _, _, dones, outcomes, mm, vm, done_stats = env.step(moves, verbs, collect_stats=True)
                     hp_now = float(obs[0, 0] * 150.0)
@@ -502,6 +575,9 @@ def main() -> None:
         model, meta = load_checkpoint(args.agent, device=device, load_critic=False)
         label = Path(args.agent).name
 
+    trajectories: Optional[dict[tuple[int, bool], tuple[np.ndarray, np.ndarray]]] = (
+        {} if args.export_replay else None
+    )
     rep = run_behavior_runner(
         label=label,
         agent_kind=kind,
@@ -513,6 +589,7 @@ def main() -> None:
         max_seeds_per_queue=args.max_seeds,
         print_tables=True,
         action_seed=args.action_seed,
+        trajectories_out=trajectories,
     )
     if args.save_json:
         p = Path(args.save_json)
@@ -526,6 +603,7 @@ def main() -> None:
             replay_seed = TEST_SEEDS_SPIDERS_ON[0] if sp_on else TEST_SEEDS_SPIDERS_OFF[0]
         else:
             replay_seed = VAL_SEEDS_SPIDERS_ON[0] if sp_on else VAL_SEEDS_SPIDERS_OFF[0]
+        scored_traj = trajectories.get((int(replay_seed), sp_on)) if trajectories is not None else None
         st = export_policy_replay(
             model=model,
             agent_kind=kind,
@@ -537,6 +615,7 @@ def main() -> None:
             device=device,
             deterministic=not args.stochastic,
             action_seed=args.action_seed,
+            recorded_actions=scored_traj,
         )
         print(
             f"Exported replay to {args.export_replay} (seed={replay_seed}, action_seed={args.action_seed}) | "

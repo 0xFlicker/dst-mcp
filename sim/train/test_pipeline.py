@@ -21,6 +21,7 @@ from sim.train import (
     EXPECTED_OBS_SCHEMA_HASH,
     MOVE_ACTIONS,
     OBS_DIM,
+    OUTCOME_NAMES,
     VERB_ACTIONS,
 )
 from sim.train.bc import _build_chunks
@@ -44,6 +45,7 @@ from sim.train.env import (
 from sim.train.eval import (
     QueueReport,
     _run_queue,
+    _sample_categorical,
     export_policy_replay,
     summarize_queue,
 )
@@ -245,13 +247,31 @@ class TestSimTrainPipeline(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bot.act_batch(bad)
 
-            # Construct intentionally misaligned float32 array (1-byte offset inside raw byte buffer)
+            # Unaligned float32 array (1-byte offset inside raw byte buffer)
             raw = np.zeros(3 * OBS_DIM * 4 + 1, dtype=np.uint8)
             unaligned = np.ndarray(shape=(3, OBS_DIM), dtype=np.float32, buffer=raw[1:])
             self.assertFalse(unaligned.flags.aligned)
             moves, verbs = bot.act_batch(unaligned)
             self.assertEqual(moves.shape, (3,))
             self.assertEqual(verbs.shape, (3,))
+
+    def test_vec_env_output_buffers_cannot_be_replaced_or_resized(self) -> None:
+        # F-018: public output buffers are read-only non-owning views so callers cannot swap/resize them.
+        with ArenaVecEnv(2, num_threads=1, config=SimConfigSpec(auto_reset=False)) as env:
+            env.reset([1, 2])
+            for attr in ("obs", "critic_extra", "move_mask", "verb_mask", "rewards", "dones", "outcomes"):
+                with self.assertRaises(AttributeError):
+                    setattr(env, attr, np.zeros((1,), dtype=np.float32))
+                arr = getattr(env, attr)
+                self.assertIsNotNone(arr)
+                with self.assertRaises(ValueError):
+                    arr.resize((1,))
+            # Native stepping remains completely valid after rejected attempts.
+            o, c, _, _, _, mm, vm, _ = env.step([0, 0], [0, 0], collect_stats=False)
+            self.assertEqual(o.shape, (2, OBS_DIM))
+            self.assertEqual(c.shape, (2, CRITIC_EXTRA_DIM))
+            self.assertEqual(mm.shape, (2, MOVE_ACTIONS))
+            self.assertEqual(vm.shape, (2, VERB_ACTIONS))
 
     def test_gru_reset_parity_and_mask_safety(self) -> None:
         torch.manual_seed(0)
@@ -497,6 +517,151 @@ class TestSimTrainPipeline(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_human_bc_dataset(demos_dir=bot_only_dir, cache_path=None, force_rebuild=True)
 
+    def test_dataset_walkto_cancel_human_bot_split_and_confirmed_lights(self) -> None:
+        # Regressions for F-006 (reopened), F-007 (reopened), and F-012 (reopened).
+        with tempfile.TemporaryDirectory() as td:
+            ddir = Path(td)
+            ag_flower = [{"prefab": "flower_cave", "x": -633.0, "z": 570.0, "r": 6.0}]
+
+            # 1) F-006: LeftClick WALKTO East followed by AttackButton without StopWalking ->
+            #    subsequent stationary attack bins must have move=0 and synthesize held-attack!
+            walk_atk_frames: list[dict] = []
+            for i in range(30):
+                t = i * 0.05
+                rpcs: list[dict] = []
+                mv = False
+                atk = False
+                if i == 0:
+                    rpcs = [{"rpc": "LeftClick", "action": "WALKTO", "x": -626.0, "z": 563.0}]
+                    mv = True
+                elif i == 1:
+                    mv = True
+                elif i == 2:
+                    rpcs = [{"rpc": "AttackButton", "target": {"prefab": "minotaur"}, "force": True}]
+                    atk = True
+                elif 3 <= i <= 9:
+                    atk = True
+                else:
+                    mv = True
+                walk_atk_frames.append(
+                    _make_demo_frame(
+                        t, px=-633.0, pz=563.0, mv=mv, atk=atk, hands="hambat",
+                        lights=ag_flower, rpcs=rpcs, source="human", run_id="walk-atk",
+                    )
+                )
+            (ddir / "01-walk-atk.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in walk_atk_frames) + "\n", encoding="utf-8"
+            )
+
+            # 2) F-007: Single file with human -> bot -> human (same session, same run_id, monotonic sim_t)
+            #    MUST produce TWO distinct segments and NOT carry East movement across the bot interval!
+            mixed_frames: list[dict] = []
+            for i in range(72):
+                t = i * 0.05
+                if i < 24:
+                    rpcs = [{"rpc": "DirectWalking", "x": 1.0, "z": 0.0}] if i == 0 else []
+                    mixed_frames.append(
+                        _make_demo_frame(
+                            t, mv=True, lights=ag_flower, rpcs=rpcs,
+                            source="human", session="same-sess", run_id="same-run",
+                        )
+                    )
+                elif i < 40:
+                    mixed_frames.append(
+                        _make_demo_frame(
+                            t, mv=True, lights=ag_flower,
+                            source="bot", session="same-sess", run_id="same-run",
+                        )
+                    )
+                else:
+                    # Second human interval starts stationary with no DirectWalking RPC
+                    mixed_frames.append(
+                        _make_demo_frame(
+                            t, mv=False, atk=True, lights=ag_flower,
+                            source="human", session="same-sess", run_id="same-run",
+                        )
+                    )
+            (ddir / "02-mixed.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in mixed_frames) + "\n", encoding="utf-8"
+            )
+
+            # 3) F-012:
+            #    a) Interrupted glowberry eat (glow_cnt stays 2) -> NO phantom glow vision!
+            #    b) Rejected torch toss (torch_cnt stays 1, no torch in lights) -> NO phantom torch!
+            #    c) Burning Guardian (unrecorded fire: p.lit=True with no known light, human attacks AG) ->
+            #       vmask[V_ATTACK_AG] stays 0, verb_target=-100, uncertain_visibility_steps >= 1!
+            light_frames: list[dict] = []
+            for i in range(44):
+                t = i * 0.05
+                rpcs = []
+                p_lit = False
+                if i == 0:
+                    rpcs = [{"rpc": "UseItemFromInvTile", "action": "EAT", "item": {"prefab": "wormlight_lesser"}}]
+                elif i == 6:
+                    rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 570.0}]
+                elif i >= 16:
+                    # Unrecorded burning AG illuminates Wilson (p.lit=True) with no recorded light entries
+                    p_lit = True
+                    if i == 20:
+                        rpcs = [{"rpc": "AttackButton", "target": {"prefab": "minotaur"}, "force": True}]
+                light_frames.append(
+                    _make_demo_frame(
+                        t,
+                        px=-633.0,
+                        pz=555.0,
+                        mv=True,
+                        lit=p_lit,
+                        hands="hambat",
+                        lantern_pct=0.0,
+                        ag_x=-633.0,
+                        ag_z=570.0,
+                        lights=[],
+                        rpcs=rpcs,
+                        source="human",
+                        run_id="light-confirm",
+                    )
+                )
+            (ddir / "03-lights.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in light_frames) + "\n", encoding="utf-8"
+            )
+
+            ds = load_human_bc_dataset(demos_dir=ddir, cache_path=None, force_rebuild=True)
+            # 01-walk-atk (1 seg) + 02-mixed (2 human segs) + 03-lights (1 seg) = 4 segments
+            self.assertEqual(ds.meta["num_segments"], 4)
+            segs_by_file: dict[str, list[dict]] = {}
+            for s in ds.meta["segments"]:
+                segs_by_file.setdefault(s["file"], []).append(s)
+
+            # F-006 check
+            wa_seg = segs_by_file["01-walk-atk.jsonl"][0]["seg_id"]
+            wa_idx = np.nonzero(ds.seg_ids == wa_seg)[0]
+            self.assertEqual(int(ds.move_targets[wa_idx[0]]), 1)  # WALKTO East
+            self.assertEqual(int(ds.move_targets[wa_idx[1]]), 0)  # Attack cancelled WALKTO
+            self.assertEqual(int(ds.verb_targets[wa_idx[1]]), V_ATTACK_AG)
+            self.assertEqual(int(ds.move_targets[wa_idx[2]]), 0)  # Subsequent bin stays stationary
+            self.assertEqual(int(ds.verb_targets[wa_idx[2]]), V_ATTACK_AG)  # Held attack synthesized!
+
+            # F-007 check
+            self.assertEqual(len(segs_by_file["02-mixed.jsonl"]), 2)
+            seg_h1 = segs_by_file["02-mixed.jsonl"][0]["seg_id"]
+            seg_h2 = segs_by_file["02-mixed.jsonl"][1]["seg_id"]
+            self.assertNotEqual(seg_h1, seg_h2)
+            h1_idx = np.nonzero(ds.seg_ids == seg_h1)[0]
+            h2_idx = np.nonzero(ds.seg_ids == seg_h2)[0]
+            self.assertEqual(int(ds.move_targets[h1_idx[0]]), 1)
+            self.assertTrue(np.all(ds.move_targets[h2_idx] == 0))  # No carry-over across bot interval
+
+            # F-012 check
+            lt_seg = segs_by_file["03-lights.jsonl"][0]["seg_id"]
+            lt_idx = np.nonzero(ds.seg_ids == lt_seg)[0]
+            # Neither interrupted glowberry nor rejected torch toss may illuminate dark AG!
+            self.assertTrue(np.all(ds.verb_masks[lt_idx, V_ATTACK_AG] == 0))
+            self.assertTrue(np.all(ds.obs[lt_idx, 10] == 0.0))   # glow_rem stayed 0
+            self.assertTrue(np.all(ds.obs[lt_idx, 156] == 0.0))  # no phantom ground torch
+            # Burning AG attack under unrecorded light is ignored (-100) and tracked as uncertain visibility
+            self.assertIn(-100, ds.verb_targets[lt_idx].tolist())
+            self.assertGreaterEqual(ds.meta["uncertain_visibility_steps"], 1)
+
     def test_bc_chunking_preserves_short_tail_and_validates_seq_len(self) -> None:
         # F-010: segment of seq_len + 1 steps keeps terminal OPEN_CHEST; seq_len <= 0 rejected.
         seq_len = 16
@@ -588,6 +753,42 @@ class TestSimTrainPipeline(unittest.TestCase):
                 for p in weaker.parameters():
                     p.fill_(-0.1)
 
+            # F-022: single-sample PPO minibatch must be rejected before training
+            with self.assertRaises(ValueError):
+                train_ppo(
+                    run_name="bad_singleton",
+                    total_steps=4,
+                    num_envs=2,
+                    num_threads=1,
+                    rollout_len=1,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds=1,
+                    out_dir=out_dir,
+                )
+
+            # Weights-only checkpoint without optimizers must be rejected by resume_ckpt (F-016)
+            weights_only_ckpt = out_dir / "weights_only.pt"
+            save_checkpoint(weights_only_ckpt, weaker, metadata={"tag": "bc_only"})
+            with self.assertRaises(ValueError):
+                train_ppo(
+                    run_name="bad_resume",
+                    resume_ckpt=str(weights_only_ckpt),
+                    total_steps=128,
+                    num_envs=4,
+                    num_threads=1,
+                    rollout_len=16,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds=1,
+                    out_dir=out_dir,
+                )
+
+            # Build realistic optimizer state for full resume checks
+            a_opt = torch.optim.Adam(weaker.actor.parameters(), lr=3e-4)
+            c_opt = torch.optim.Adam(weaker.critic.parameters(), lr=4.5e-4)
             save_checkpoint(
                 best_ckpt,
                 superior,
@@ -611,11 +812,15 @@ class TestSimTrainPipeline(unittest.TestCase):
                     "best_score": [0.99, 0.99, 9999.0],
                     "cur_dmg_scale": 2.5,
                     "anneal_unlocked": False,
+                    "critic_warmup_updates": 0,
+                    "kl_init_coef": 0.0,
+                    "actor_opt": a_opt.state_dict(),
+                    "critic_opt": c_opt.state_dict(),
                 },
             )
 
             # Run 1 tiny update via resume_ckpt (update 2, 4 envs x 16 steps = 64 steps, 1 eval seed)
-            train_ppo(
+            ret_same = train_ppo(
                 run_name="r_test",
                 resume_ckpt=str(latest_ckpt),
                 total_steps=128,
@@ -628,8 +833,99 @@ class TestSimTrainPipeline(unittest.TestCase):
                 eval_seeds=1,
                 out_dir=out_dir,
             )
+            self.assertEqual(ret_same, best_ckpt)
             _, preserved_meta = load_checkpoint(best_ckpt, load_critic=False)
             self.assertEqual(preserved_meta.get("tag"), "superior_original")
+
+            # F-020: resuming into a FRESH run directory with superior historical best_score must return an existing, loadable ckpt!
+            ret_fresh = train_ppo(
+                run_name="r_fresh_dir",
+                resume_ckpt=str(latest_ckpt),
+                total_steps=192,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            self.assertTrue(ret_fresh.is_file(), f"Returned checkpoint {ret_fresh} must exist")
+            loaded_fresh, _ = load_checkpoint(ret_fresh, load_critic=False)
+            self.assertEqual(loaded_fresh.hidden_dim, 32)
+
+            # F-016: BC-initialized run interrupted during warmup preserves warmup & frozen BC ref on resume,
+            # and interrupted during KL decay preserves positive KL regularization!
+            bc_seed_ckpt = out_dir / "bc_init.pt"
+            bc_model = ActorCritic(hidden_dim=32, arch="mlp")
+            save_checkpoint(bc_seed_ckpt, bc_model.actor, metadata={"tag": "bc_init"})
+
+            # Phase A: run 1 warmup update out of 2 warmup updates (allow_critic_only=True so 1-update interrupt works)
+            train_ppo(
+                run_name="r_bc_resume",
+                init_bc=str(bc_seed_ckpt),
+                total_steps=64,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                critic_warmup_updates=2,
+                allow_critic_only=True,
+                kl_init_coef=0.05,
+                kl_decay_frac=0.50,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            bc_latest = out_dir / "r_bc_resume" / "latest.pt"
+            before_warm_model, _, ts_warm = load_checkpoint_with_training_state(bc_latest, require_full=True)
+            self.assertEqual(ts_warm["critic_warmup_updates"], 2)
+            self.assertAlmostEqual(ts_warm["kl_init_coef"], 0.05, places=6)
+            self.assertIsNotNone(ts_warm["bc_ref_actor_state_dict"])
+            actor_before = {k: v.clone() for k, v in before_warm_model.actor.state_dict().items()}
+
+            # Phase B: resume for update 2 (still inside warmup!) -> actor weights must stay identical!
+            train_ppo(
+                run_name="r_bc_resume",
+                resume_ckpt=str(bc_latest),
+                total_steps=128,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            after_warm_model, meta_u2 = load_checkpoint(bc_latest, load_critic=False)
+            self.assertEqual(meta_u2["update"], 2)
+            for k, v in after_warm_model.actor.state_dict().items():
+                self.assertTrue(torch.equal(actor_before[k], v), f"Actor param {k} changed during resumed warmup!")
+
+            # Phase C: resume for updates 3..4 (actor updates during KL decay!) -> kl_coef must be > 0!
+            train_ppo(
+                run_name="r_bc_resume",
+                resume_ckpt=str(bc_latest),
+                total_steps=256,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            metrics_lines = [
+                json.loads(line)
+                for line in (out_dir / "r_bc_resume" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            u3_meta = next(m for m in metrics_lines if m["update"] == 3)
+            self.assertAlmostEqual(u3_meta["kl_coef"], 0.05, places=4)
 
             # Same check for weights-only init_ckpt reusing the same run_dir
             train_ppo(
@@ -647,6 +943,25 @@ class TestSimTrainPipeline(unittest.TestCase):
             )
             _, preserved_meta2 = load_checkpoint(best_ckpt, load_critic=False)
             self.assertEqual(preserved_meta2.get("tag"), "superior_original")
+
+            # F-022: smallest valid minibatch (rollout_len=2, num_envs=2, num_minibatches=2 => 2 samples/mb) produces finite weights
+            ret_min = train_ppo(
+                run_name="r_min_mb",
+                arch="mlp",
+                hidden_dim=16,
+                total_steps=4,
+                num_envs=2,
+                num_threads=1,
+                rollout_len=2,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            min_model, _ = load_checkpoint(ret_min, load_critic=True)
+            for p in min_model.parameters():
+                self.assertTrue(torch.isfinite(p).all().item())
 
     def test_behavior_runner_accounting_and_stochastic_replay_reproducibility(self) -> None:
         # F-013: NONE-only policy reports verbs_issued_total=0 and action_ok_rate=None; mixed reports exact ratio.
@@ -709,7 +1024,19 @@ class TestSimTrainPipeline(unittest.TestCase):
         self.assertAlmostEqual(s_mix["win_rate"], 0.5, places=6)
         self.assertAlmostEqual(s_mix["phase2_rate"], 1.0, places=6)
 
-        # F-014 & F-017: stochastic random & neural replay export MUST match scored queue stats across batch sizes!
+        # F-021: invalid probability rows (NaN, negative, zero-mass) must raise ValueError, never return 0!
+        rng_chk = np.random.default_rng(1)
+        for bad_probs in [
+            np.array([np.nan, 0.5, 0.5], dtype=np.float32),
+            np.array([0.0, 0.0, 0.0], dtype=np.float32),
+            np.array([-0.1, 0.6, 0.5], dtype=np.float32),
+        ]:
+            with self.assertRaises(ValueError):
+                _sample_categorical(bad_probs, rng_chk, ep_seed=10_000, head="move")
+
+        # F-014 & F-017: stochastic random & neural replay export MUST match scored queue stats AND
+        # complete action sequences across batch sizes (including boundary-sensitive MLP case!),
+        # plus parsed JSON terminal outcome and staggered multi-slot seed attribution.
         seeds = [10_000, 10_001, 10_002]
         action_seed = 7777
         with tempfile.TemporaryDirectory() as td:
@@ -725,8 +1052,14 @@ class TestSimTrainPipeline(unittest.TestCase):
                 deterministic=False,
                 num_threads=2,
                 action_seed=action_seed,
+                record_trajectories=True,
             )
+            # Verify slot-to-seed attribution across staggered completions
+            self.assertEqual([ep["seed"] for ep in q_rand.episodes], seeds)
+            self.assertEqual([ep["env_idx"] for ep in q_rand.episodes], [0, 1, 2])
+
             rep_rand = Path(td) / "rand.json"
+            rand_actions_out: list[tuple[int, int]] = []
             st_rand = export_policy_replay(
                 model=None,
                 agent_kind="random",
@@ -737,12 +1070,58 @@ class TestSimTrainPipeline(unittest.TestCase):
                 label="rand_10001",
                 deterministic=False,
                 action_seed=action_seed,
+                actions_out=rand_actions_out,
             )
             scored_rand = {k: v for k, v in q_rand.episodes[1].items() if k != "env_idx"}
             exported_rand = {k: v for k, v in st_rand.items() if k != "env_idx"}
             self.assertEqual(scored_rand, exported_rand)
+            assert q_rand.trajectories is not None
+            exp_m, exp_v = q_rand.trajectories[10_001]
+            self.assertEqual(rand_actions_out, list(zip(exp_m.tolist(), exp_v.tolist())))
 
-            # Stochastic neural policy across batch size 3 vs single-episode replay export of seed 10_002
+            # Boundary-sensitive MLP reproduction from F-014 (batch=3 vs batch=1 MUST match EVERY action!)
+            torch.manual_seed(123)
+            mlp_pol = ActorCritic(hidden_dim=64, arch="mlp")
+            with torch.no_grad():
+                mlp_pol.actor.move_head.bias[0] = -1.7622408866882324
+            mlp_pol.eval()
+            q_mlp = _run_queue(
+                "mlp_q",
+                seeds,
+                spawn_spiders=True,
+                rtt_ms=200.0,
+                agent_kind="policy",
+                model=mlp_pol,
+                device=torch.device("cpu"),
+                deterministic=False,
+                num_threads=2,
+                action_seed=907,
+                record_trajectories=True,
+            )
+            rep_mlp = Path(td) / "mlp.json"
+            mlp_actions_out: list[tuple[int, int]] = []
+            st_mlp = export_policy_replay(
+                model=mlp_pol,
+                agent_kind="policy",
+                seed=10_000,
+                spawn_spiders=True,
+                rtt_ms=200.0,
+                out_path=rep_mlp,
+                label="mlp_10000",
+                deterministic=False,
+                action_seed=907,
+                actions_out=mlp_actions_out,
+            )
+            assert q_mlp.trajectories is not None
+            mlp_m, mlp_v = q_mlp.trajectories[10_000]
+            self.assertEqual(mlp_actions_out, list(zip(mlp_m.tolist(), mlp_v.tolist())))
+            parsed_mlp = json.loads(rep_mlp.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_mlp["seed"], 10_000)
+            self.assertEqual(parsed_mlp["format"], "dst_ag_sim_replay")
+            self.assertEqual(parsed_mlp["outcome"], OUTCOME_NAMES[q_mlp.episodes[0]["outcome"]])
+            self.assertEqual(parsed_mlp["frames"][1]["p"]["move_dir"], int(mlp_m[0]))
+
+            # Stochastic GRU policy + recorded_actions replay check
             torch.manual_seed(123)
             policy = ActorCritic(hidden_dim=32, arch="gru")
             policy.eval()
@@ -757,8 +1136,10 @@ class TestSimTrainPipeline(unittest.TestCase):
                 deterministic=False,
                 num_threads=2,
                 action_seed=action_seed,
+                record_trajectories=True,
             )
             rep_pol = Path(td) / "pol.json"
+            gru_actions_out: list[tuple[int, int]] = []
             st_pol = export_policy_replay(
                 model=policy,
                 agent_kind="policy",
@@ -769,14 +1150,39 @@ class TestSimTrainPipeline(unittest.TestCase):
                 label="pol_10002",
                 deterministic=False,
                 action_seed=action_seed,
+                actions_out=gru_actions_out,
             )
             scored_pol = {k: v for k, v in q_pol.episodes[2].items() if k != "env_idx"}
             exported_pol = {k: v for k, v in st_pol.items() if k != "env_idx"}
             self.assertEqual(scored_pol, exported_pol)
+            assert q_pol.trajectories is not None
+            gru_m, gru_v = q_pol.trajectories[10_002]
+            self.assertEqual(gru_actions_out, list(zip(gru_m.tolist(), gru_v.tolist())))
 
             parsed_pol = json.loads(rep_pol.read_text(encoding="utf-8"))
             self.assertEqual(parsed_pol["seed"], 10_002)
             self.assertEqual(parsed_pol["format"], "dst_ag_sim_replay")
+            self.assertEqual(parsed_pol["outcome"], OUTCOME_NAMES[q_pol.episodes[2]["outcome"]])
+
+            # Also exercise explicit recorded_actions replay mode
+            rep_rec = Path(td) / "pol_recorded.json"
+            rec_actions_out: list[tuple[int, int]] = []
+            st_rec = export_policy_replay(
+                model=None,
+                agent_kind="policy",
+                seed=10_002,
+                spawn_spiders=False,
+                rtt_ms=200.0,
+                out_path=rep_rec,
+                label="pol_recorded_10002",
+                recorded_actions=q_pol.trajectories[10_002],
+                actions_out=rec_actions_out,
+            )
+            self.assertEqual(rec_actions_out, list(zip(gru_m.tolist(), gru_v.tolist())))
+            self.assertEqual(
+                {k: v for k, v in st_rec.items() if k != "env_idx"},
+                scored_pol,
+            )
 
     def test_quantize_dir(self) -> None:
         self.assertEqual(quantize_dir(0.0, 0.0), 0)

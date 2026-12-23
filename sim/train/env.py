@@ -334,27 +334,64 @@ class ArenaVecEnv:
         if not self._handle:
             raise RuntimeError(f"dst_vec_env_create failed for num_envs={num_envs}, cfg={self.config}")
 
-        # Pre-allocated contiguous zero-copy buffers
-        self.obs = np.zeros((self.num_envs, OBS_DIM), dtype=np.float32)
-        self.critic_extra = (
+        # Pre-allocated private contiguous zero-copy backing buffers (never exposed as replaceable attributes)
+        self._obs = np.zeros((self.num_envs, OBS_DIM), dtype=np.float32)
+        self._critic_extra = (
             np.zeros((self.num_envs, CRITIC_EXTRA_DIM), dtype=np.float32)
             if self.with_critic_extra
             else None
         )
-        self.move_mask = np.zeros((self.num_envs, MOVE_ACTIONS), dtype=np.uint8)
-        self.verb_mask = np.zeros((self.num_envs, VERB_ACTIONS), dtype=np.uint8)
-        self.rewards = np.zeros((self.num_envs,), dtype=np.float32)
-        self.dones = np.zeros((self.num_envs,), dtype=np.uint8)
-        self.outcomes = np.zeros((self.num_envs,), dtype=np.uint8)
+        self._move_mask = np.zeros((self.num_envs, MOVE_ACTIONS), dtype=np.uint8)
+        self._verb_mask = np.zeros((self.num_envs, VERB_ACTIONS), dtype=np.uint8)
+        self._rewards = np.zeros((self.num_envs,), dtype=np.float32)
+        self._dones = np.zeros((self.num_envs,), dtype=np.uint8)
+        self._outcomes = np.zeros((self.num_envs,), dtype=np.uint8)
+        # Non-owning views prevent caller `.resize()` and keep backing buffers pinned.
+        self._obs_view = self._obs.view()
+        self._critic_extra_view = self._critic_extra.view() if self._critic_extra is not None else None
+        self._move_mask_view = self._move_mask.view()
+        self._verb_mask_view = self._verb_mask.view()
+        self._rewards_view = self._rewards.view()
+        self._dones_view = self._dones.view()
+        self._outcomes_view = self._outcomes.view()
+
         self._stats_buf = (CEpisodeStats * self.num_envs)()
         self._seeds_buf = np.zeros((self.num_envs,), dtype=np.uint64)
         self._move_in = np.zeros((self.num_envs,), dtype=np.uint8)
         self._verb_in = np.zeros((self.num_envs,), dtype=np.uint8)
 
+    @property
+    def obs(self) -> np.ndarray:
+        return self._obs_view
+
+    @property
+    def critic_extra(self) -> Optional[np.ndarray]:
+        return self._critic_extra_view
+
+    @property
+    def move_mask(self) -> np.ndarray:
+        return self._move_mask_view
+
+    @property
+    def verb_mask(self) -> np.ndarray:
+        return self._verb_mask_view
+
+    @property
+    def rewards(self) -> np.ndarray:
+        return self._rewards_view
+
+    @property
+    def dones(self) -> np.ndarray:
+        return self._dones_view
+
+    @property
+    def outcomes(self) -> np.ndarray:
+        return self._outcomes_view
+
     def _critic_ptr(self):
-        if self.critic_extra is None:
+        if self._critic_extra is None:
             return ctypes.POINTER(ctypes.c_float)()
-        return self.critic_extra.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        return self._critic_extra.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
     def set_dense_reward_scale(self, scale: float) -> None:
         with self._lock:
@@ -375,14 +412,14 @@ class ArenaVecEnv:
             rc = self.lib.dst_vec_env_reset(
                 self._handle,
                 self._seeds_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
-                self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self._obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 self._critic_ptr(),
-                self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             )
             if rc != 0:
                 raise RuntimeError(f"dst_vec_env_reset failed: rc={rc}")
-            return self.obs, self.critic_extra, self.move_mask, self.verb_mask
+            return self._obs_view, self._critic_extra_view, self._move_mask_view, self._verb_mask_view
 
     def step(
         self,
@@ -414,21 +451,21 @@ class ArenaVecEnv:
                 self._handle,
                 self._move_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                 self._verb_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self._obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 self._critic_ptr(),
-                self.rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                self.dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self.outcomes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self._dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._outcomes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                 stats_ptr,
             )
             if rc != 0:
                 raise RuntimeError(f"dst_vec_env_step failed: rc={rc}")
 
             finished_stats: list[dict] = []
-            if collect_stats and np.any(self.dones):
-                done_indices = np.nonzero(self.dones)[0]
+            if collect_stats and np.any(self._dones):
+                done_indices = np.nonzero(self._dones)[0]
                 for idx in done_indices:
                     st = self._stats_buf[int(idx)]
                     if st.finished:
@@ -437,13 +474,13 @@ class ArenaVecEnv:
                         finished_stats.append(d)
 
             return (
-                self.obs,
-                self.critic_extra,
-                self.rewards,
-                self.dones,
-                self.outcomes,
-                self.move_mask,
-                self.verb_mask,
+                self._obs_view,
+                self._critic_extra_view,
+                self._rewards_view,
+                self._dones_view,
+                self._outcomes_view,
+                self._move_mask_view,
+                self._verb_mask_view,
                 finished_stats,
             )
 

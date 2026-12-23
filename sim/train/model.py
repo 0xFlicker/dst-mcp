@@ -435,6 +435,7 @@ def load_checkpoint(
 def load_checkpoint_with_training_state(
     path: Path | str,
     device: torch.device | str = "cpu",
+    require_full: bool = False,
 ) -> tuple[ActorCritic, dict[str, Any], Optional[dict[str, Any]]]:
     ckpt = torch.load(Path(path), map_location=device, weights_only=True)
     if ckpt.get("obs_schema_hash") != EXPECTED_OBS_SCHEMA_HASH:
@@ -447,12 +448,25 @@ def load_checkpoint_with_training_state(
             f"Checkpoint {path} engine_fingerprint mismatch: "
             f"{ckpt.get('engine_fingerprint')} != {EXPECTED_ENGINE_FINGERPRINT:016x}"
         )
+    has_critic = ckpt.get("critic_state_dict") is not None
+    ts = ckpt.get("training_state")
+    if require_full:
+        if not has_critic or not isinstance(ts, dict):
+            raise ValueError(
+                f"Checkpoint {path} lacks full critic/training_state required for --resume; "
+                f"use --init-ckpt for a weights-only warm start."
+            )
+        missing = [k for k in ("update", "global_steps", "actor_opt", "critic_opt") if k not in ts]
+        if missing:
+            raise ValueError(
+                f"Checkpoint {path} training_state is missing required keys {missing} for --resume; "
+                f"use --init-ckpt for a weights-only warm start."
+            )
     model = ActorCritic(
         hidden_dim=int(ckpt["hidden_dim"]),
         arch=str(ckpt["arch"]),
     ).to(device)
     model.actor.load_state_dict(ckpt["actor_state_dict"])
-    if ckpt.get("critic_state_dict") is not None:
+    if has_critic:
         model.critic.load_state_dict(ckpt["critic_state_dict"])
-    ts = ckpt.get("training_state")
     return model, dict(ckpt.get("metadata") or {}), (dict(ts) if isinstance(ts, dict) else None)

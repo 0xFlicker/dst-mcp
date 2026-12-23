@@ -333,7 +333,7 @@ def _build_segment_transitions(
     seg_id: int,
     file_name: str,
     death_trim_secs: float = 8.0,
-) -> tuple[list[np.ndarray], list[int], list[int], list[np.ndarray], list[float], bool]:
+) -> tuple[list[np.ndarray], list[int], list[int], list[np.ndarray], list[float], bool, int]:
     # Detect win (AG dead + chest opened or AG dead) and end cutoff
     win_cutoff_idx = None
     death_idx = None
@@ -375,7 +375,7 @@ def _build_segment_transitions(
             end_idx = last_active + 1
 
     if end_idx < 10:
-        return [], [], [], [], [], is_win
+        return [], [], [], [], [], is_win, 0
 
     # Trim leading AFK startup frames before the human's first movement or RPC
     start_idx = 0
@@ -387,14 +387,18 @@ def _build_segment_transitions(
     seg = seg[start_idx:end_idx]
     end_idx = len(seg)
     if end_idx < 10:
-        return [], [], [], [], [], is_win
+        return [], [], [], [], [], is_win, 0
 
     # Running state reconstructed along the full segment (at 20 Hz) before binning at 10 Hz
     cur_move_dir = 0
     walk_dest: Optional[tuple[float, float]] = None
     walk_dest_set_t = -99.0
     glow_rem = 0.0
-    ground_torches: list[dict] = []  # {"x", "z", "rem", "land_t"}
+    pending_glow_eat_until_t = -99.0
+    pending_toss: Optional[tuple[float, float, float]] = None  # (tx, tz, expire_t)
+    prev_glow_cnt: Optional[int] = None
+    prev_torch_cnt: Optional[int] = None
+    ground_torches: list[dict] = []  # confirmed tossed torches: {"x", "z", "rem", "land_t"}
     prev_px, prev_pz, prev_t = None, None, None
     prev_ag_x, prev_ag_z = None, None
     prev_ag_anim = ""
@@ -409,24 +413,37 @@ def _build_segment_transitions(
     verb_list: list[int] = []
     mask_list: list[np.ndarray] = []
     weight_list: list[float] = []
+    uncertain_vis_steps = 0
 
     bin_start_t = float(seg[0]["sim_t"])
     bin_obs: Optional[np.ndarray] = None
     bin_mask: Optional[np.ndarray] = None
     bin_move: int = 0
+    bin_direct_walk: bool = False
     bin_verb: int = V_NONE
     bin_verb_prio: int = -1
     bin_verb_synthetic: bool = False
+    bin_uncertain_vis: bool = False
     bin_p2: bool = False
     held_atk_verb: int = V_NONE
     held_atk_until_t: float = -99.0
 
     def flush_bin() -> None:
+        nonlocal uncertain_vis_steps
         if bin_obs is None or bin_mask is None:
             return
         v_tgt = bin_verb
         if v_tgt != V_NONE and bin_mask[v_tgt] == 0:
-            # Target wasn't legal under sim's strict mask (e.g. RTT lag / misclick) -> ignore verb loss
+            # Target wasn't legal under sim's strict mask (e.g. RTT lag, misclick, or unrecorded
+            # light source like burning AG fire) -> ignore verb loss cleanly.
+            if bin_uncertain_vis and v_tgt in (
+                V_ATTACK_AG,
+                V_ATTACK_BEAK,
+                V_ATTACK_CRAWLER,
+                V_ATTACK_SPIDER,
+                V_OPEN_CHEST,
+            ):
+                uncertain_vis_steps += 1
             v_tgt = -100
         obs_list.append(bin_obs)
         move_list.append(bin_move)
@@ -510,6 +527,29 @@ def _build_segment_transitions(
         grass_cnt = int(p.get("grass_cnt", 0) or 0)
         twigs_cnt = int(p.get("twigs_cnt", 0) or 0)
         skin_cnt = int(p.get("skin_cnt", 0) or 0)
+
+        # Confirm glowberry consumption, torch toss, and torch pickup from recorded inventory deltas
+        # so interrupted/rejected RPCs never manufacture phantom lights or visibility.
+        if prev_glow_cnt is not None and glow_cnt < prev_glow_cnt and t <= pending_glow_eat_until_t:
+            glow_rem = GLOWBERRY_DURATION_SECS
+            pending_glow_eat_until_t = -99.0
+        elif t > pending_glow_eat_until_t:
+            pending_glow_eat_until_t = -99.0
+
+        if prev_torch_cnt is not None and torch_cnt < prev_torch_cnt and pending_toss is not None and t <= pending_toss[2]:
+            tx_p, tz_p, _ = pending_toss
+            ground_torches.append({"x": tx_p, "z": tz_p, "rem": 150.0, "land_t": t + 0.35})
+            pending_toss = None
+        elif pending_toss is not None and t > pending_toss[2]:
+            pending_toss = None
+
+        if prev_torch_cnt is not None and torch_cnt > prev_torch_cnt and ground_torches:
+            best_i = min(
+                range(len(ground_torches)),
+                key=lambda gi: math.hypot(ground_torches[gi]["x"] - px, ground_torches[gi]["z"] - pz),
+            )
+            if math.hypot(ground_torches[best_i]["x"] - px, ground_torches[best_i]["z"] - pz) <= 4.5:
+                ground_torches.pop(best_i)
 
         # Solid pillars for clearance_8dir + obs
         pillars_raw = fr.get("pillars") or []
@@ -672,12 +712,13 @@ def _build_segment_transitions(
             obs[base + 2] = (tz - pz) / 25.0
             obs[base + 3] = 1.0 if t_atk else 0.0
 
-        # 6. Lights (147..156): dropped lantern + nearest 2 lit flower_cave*
+        # 6. Lights (147..156): dropped lantern + nearest 2 lit flower_cave* + recorded ground torches
+        # Note: `mod/modmain.lua` records `lantern`, `torch`, and `flower_cave*` (not entity `fire`).
         raw_lights = fr.get("lights") or []
         ground_lantern_pos = None
         ground_lantern_r = 0.0
-        ag_fire_pos = None
         fl_entries: list[tuple[float, float, float, float]] = []
+        recorded_torches: list[dict] = []
         ambient_lights: list[tuple[float, float, float]] = []
         for lt in raw_lights:
             pref = str(lt.get("prefab") or "")
@@ -693,10 +734,10 @@ def _build_segment_transitions(
                     fl_entries.append((math.hypot(lx - px, lz - pz), lx, lz, vis_r))
                 if vis_r > 0.0:
                     ambient_lights.append((lx, lz, vis_r))
-            elif pref in ("fire", "campfirefire", "charcoal") and raw_r > 0.0:
-                if ag_x is not None and ag_z is not None and math.hypot(lx - ag_x, lz - ag_z) <= 2.5:
-                    ag_fire_pos = (lx, lz)
-                ambient_lights.append((lx, lz, raw_r))
+            elif pref == "torch":
+                rad = raw_r if raw_r > 0.0 else TORCH_SKILL_LIGHT_RADIUS
+                recorded_torches.append({"x": lx, "z": lz, "r": rad, "landed": True})
+                ambient_lights.append((lx, lz, rad))
             elif raw_r > 0.0:
                 ambient_lights.append((lx, lz, raw_r))
         if ground_lantern_pos is not None:
@@ -710,15 +751,28 @@ def _build_segment_transitions(
             obs[base + 1] = (fz - pz) / 25.0
             obs[base + 2] = frad / 10.0
 
-        # 7. Ground torches K=4 * 4 (156..172)
-        gt_sorted = sorted(ground_torches, key=lambda g: math.hypot(g["x"] - px, g["z"] - pz))
+        # 7. Ground torches K=4 * 4 (156..172): prefer recorded `torch` light positions, augmented
+        # by inventory-confirmed thrown torches when child torchfire isn't reflected on `torch.Light`.
+        combined_torches: list[dict] = list(recorded_torches)
+        for gt in ground_torches:
+            if gt["rem"] <= 0.0:
+                continue
+            if any(math.hypot(rt["x"] - gt["x"], rt["z"] - gt["z"]) <= 2.5 for rt in recorded_torches):
+                continue
+            combined_torches.append(
+                {
+                    "x": gt["x"],
+                    "z": gt["z"],
+                    "r": TORCH_SKILL_LIGHT_RADIUS,
+                    "landed": t >= gt["land_t"],
+                }
+            )
+            ambient_lights.append((gt["x"], gt["z"], TORCH_SKILL_LIGHT_RADIUS))
+        gt_sorted = sorted(combined_torches, key=lambda g: math.hypot(g["x"] - px, g["z"] - pz))
         has_near_torch = False
-        for gt in gt_sorted:
-            if gt["rem"] > 0.0:
-                ambient_lights.append((gt["x"], gt["z"], TORCH_SKILL_LIGHT_RADIUS))
         for slot, gt in enumerate(gt_sorted[:4]):
             base = 156 + slot * 4
-            landed = t >= gt["land_t"]
+            landed = bool(gt["landed"])
             if landed and math.hypot(gt["x"] - px, gt["z"] - pz) <= 3.2:
                 has_near_torch = True
             obs[base] = 1.0
@@ -772,11 +826,15 @@ def _build_segment_transitions(
                 glow_rem=glow_rem,
                 ground_lantern_pos=ground_lantern_pos,
                 ground_lantern_r=ground_lantern_r,
-                ag_fire_pos=ag_fire_pos,
+                ag_fire_pos=None,
                 ambient_lights=ambient_lights,
                 tx=tx,
                 tz=tz,
             )
+
+        # Detect unrecorded light sources (e.g. burning AG fire not emitted in `fr["lights"]`):
+        # Wilson is reported `lit=True` despite no carried, ground-lantern, confirmed-torch, or flower light.
+        unrecorded_light_present = bool(p_lit and not can_see(px, pz))
 
         # Compute legal verb_mask (18) matching obs.rs::build_action_mask target-point visibility rules
         vmask = np.zeros((VERB_ACTIONS,), dtype=np.uint8)
@@ -852,19 +910,23 @@ def _build_segment_transitions(
             flush_bin()
             bin_obs = None
             bin_mask = None
+            bin_direct_walk = False
             bin_verb = V_NONE
             bin_verb_prio = -1
             bin_verb_synthetic = False
+            bin_uncertain_vis = False
             bin_start_t = t
 
         if bin_obs is None:
             bin_obs = obs
             bin_mask = vmask
             bin_move = cur_move_dir
+            bin_direct_walk = False
             bin_p2 = ag_p2
             bin_verb = V_NONE
             bin_verb_prio = -1
             bin_verb_synthetic = False
+            bin_uncertain_vis = unrecorded_light_present
             # Mirror holding F (`chainattack_cb`): while player keeps attacking continuously after an
             # AttackButton press, carry that attack verb across the held swing burst (cancelled on
             # release, movement, or STOP).
@@ -879,6 +941,8 @@ def _build_segment_transitions(
                 bin_verb_synthetic = True
             elif not p_atk and t > held_atk_until_t:
                 held_atk_verb = V_NONE
+        elif unrecorded_light_present:
+            bin_uncertain_vis = True
 
         def cancel_held_attack() -> None:
             nonlocal held_atk_verb, held_atk_until_t, bin_verb, bin_verb_prio, bin_verb_synthetic
@@ -889,7 +953,7 @@ def _build_segment_transitions(
                 bin_verb_prio = -1
                 bin_verb_synthetic = False
 
-        # Process RPCs on this frame (updating movement state, verb label, and tracked light timers)
+        # Process RPCs on this frame (updating movement state, verb label, and pending confirmations)
         for rpc in fr.get("rpcs") or []:
             rname = rpc.get("rpc")
             if rname == "AttackButton" and rpc.get("released"):
@@ -901,6 +965,7 @@ def _build_segment_transitions(
                     walk_dest = None
                     cur_move_dir = quantize_dir(float(rx), float(rz))
                     bin_move = cur_move_dir
+                    bin_direct_walk = True
                     cancel_held_attack()
             elif rname == "DragWalking" or (rname == "LeftClick" and rpc.get("action") == "WALKTO"):
                 rx, rz = rpc.get("x"), rpc.get("z")
@@ -915,10 +980,18 @@ def _build_segment_transitions(
                 walk_dest = None
                 cur_move_dir = 0
                 bin_move = 0
+                bin_direct_walk = False
                 cancel_held_attack()
 
             v_id, mv_override = _map_rpc_to_verb(rpc, px, pz)
             if v_id != V_NONE:
+                had_walk_dest = walk_dest is not None
+                if had_walk_dest:
+                    # A non-WALKTO verb cancels any active mouse walk destination and its derived direction.
+                    walk_dest = None
+                    cur_move_dir = 0
+                    if not bin_direct_walk:
+                        bin_move = 0
                 pr = VERB_PRIORITY.get(v_id, 1)
                 if bin_verb_synthetic or pr >= bin_verb_prio:
                     bin_verb = v_id
@@ -926,38 +999,33 @@ def _build_segment_transitions(
                     bin_verb_synthetic = False
                     if mv_override is not None:
                         bin_move = mv_override
-                walk_dest = None
                 if v_id in (V_ATTACK_AG, V_ATTACK_BEAK, V_ATTACK_CRAWLER, V_ATTACK_SPIDER):
                     held_atk_verb = v_id
                     held_atk_until_t = t + 0.65
                 else:
                     held_atk_verb = V_NONE
                     held_atk_until_t = -99.0
-                # Update tracked timers for subsequent frames
+                # Record pending action intents; confirm only from subsequent inventory/light observations.
                 if v_id == V_EAT_GLOWBERRY:
-                    glow_rem = 60.0
+                    pending_glow_eat_until_t = t + 1.5
                 elif v_id == V_TOSS_TORCH:
                     tx = float(rpc.get("x", px))
                     tz = float(rpc.get("z", pz))
-                    ground_torches.append({"x": tx, "z": tz, "rem": 150.0, "land_t": t + 0.55})
-                elif v_id == V_PICKUP_TORCH and ground_torches:
-                    best_i = min(
-                        range(len(ground_torches)),
-                        key=lambda gi: math.hypot(ground_torches[gi]["x"] - px, ground_torches[gi]["z"] - pz),
-                    )
-                    ground_torches.pop(best_i)
+                    pending_toss = (tx, tz, t + 1.2)
 
         prev_px, prev_pz, prev_t = px, pz, t
+        prev_glow_cnt = glow_cnt
+        prev_torch_cnt = torch_cnt
         if ag_x is not None and ag_z is not None:
             prev_ag_x, prev_ag_z = ag_x, ag_z
 
     flush_bin()
-    return obs_list, move_list, verb_list, mask_list, weight_list, is_win
+    return obs_list, move_list, verb_list, mask_list, weight_list, is_win, uncertain_vis_steps
 
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v4".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v5".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())
@@ -1007,9 +1075,13 @@ def load_human_bc_dataset(
     seg_counter = 0
     used_files = 0
     skipped_non_human_frames = 0
+    total_uncertain_vis_steps = 0
 
     for path in files:
-        frames: list[dict] = []
+        # Break contiguous human-control intervals whenever any non-human frame is encountered
+        # so intervening bot control can never glue separate human segments together.
+        human_chunks: list[list[dict]] = []
+        cur_chunk: list[dict] = []
         with path.open("r", encoding="utf-8") as f:
             for line in f:
                 s = line.strip()
@@ -1019,37 +1091,48 @@ def load_human_bc_dataset(
                 src = fr.get("source")
                 if src is not None and src != "human":
                     skipped_non_human_frames += 1
+                    if cur_chunk:
+                        human_chunks.append(cur_chunk)
+                        cur_chunk = []
                     continue
-                frames.append(fr)
-        if not frames:
+                cur_chunk.append(fr)
+        if cur_chunk:
+            human_chunks.append(cur_chunk)
+        if not human_chunks:
             continue
-        segs = _split_monotonic_segments(frames)
+
         file_had_seg = False
-        for seg_idx, seg in enumerate(segs):
-            o_l, m_l, v_l, mk_l, w_l, is_win = _build_segment_transitions(seg, seg_counter, path.name)
-            if not o_l:
-                continue
-            file_had_seg = True
-            n_s = len(o_l)
-            all_obs.extend(o_l)
-            all_moves.extend(m_l)
-            all_verbs.extend(v_l)
-            all_masks.extend(mk_l)
-            all_weights.extend(w_l)
-            all_seg_ids.extend([seg_counter] * n_s)
-            all_seg_wins.extend([1 if is_win else 0] * n_s)
-            seg_summary.append(
-                {
-                    "seg_id": seg_counter,
-                    "file": path.name,
-                    "sub_seg": seg_idx,
-                    "steps": n_s,
-                    "is_win": is_win,
-                    "non_none_verbs": sum(1 for v in v_l if v > 0),
-                    "masked_ignored": sum(1 for v in v_l if v < 0),
-                }
-            )
-            seg_counter += 1
+        sub_seg_idx = 0
+        for chunk in human_chunks:
+            segs = _split_monotonic_segments(chunk)
+            for seg in segs:
+                o_l, m_l, v_l, mk_l, w_l, is_win, unc_v = _build_segment_transitions(seg, seg_counter, path.name)
+                if not o_l:
+                    continue
+                file_had_seg = True
+                n_s = len(o_l)
+                all_obs.extend(o_l)
+                all_moves.extend(m_l)
+                all_verbs.extend(v_l)
+                all_masks.extend(mk_l)
+                all_weights.extend(w_l)
+                all_seg_ids.extend([seg_counter] * n_s)
+                all_seg_wins.extend([1 if is_win else 0] * n_s)
+                total_uncertain_vis_steps += unc_v
+                seg_summary.append(
+                    {
+                        "seg_id": seg_counter,
+                        "file": path.name,
+                        "sub_seg": sub_seg_idx,
+                        "steps": n_s,
+                        "is_win": is_win,
+                        "non_none_verbs": sum(1 for v in v_l if v > 0),
+                        "masked_ignored": sum(1 for v in v_l if v < 0),
+                        "uncertain_vis_steps": unc_v,
+                    }
+                )
+                seg_counter += 1
+                sub_seg_idx += 1
         if file_had_seg:
             used_files += 1
 
@@ -1080,6 +1163,7 @@ def load_human_bc_dataset(
         "num_files": used_files,
         "num_files_inspected": len(files),
         "skipped_non_human_frames": skipped_non_human_frames,
+        "uncertain_visibility_steps": total_uncertain_vis_steps,
         "num_segments": seg_counter,
         "num_steps": int(obs_arr.shape[0]),
         "ignored_verb_steps": int(np.sum(verb_arr < 0)),
