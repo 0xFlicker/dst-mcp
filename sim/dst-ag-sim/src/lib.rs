@@ -489,10 +489,7 @@ impl ArenaEnv {
                 self.player.eat_rem = 0.0;
             }
             if self.player.swing_active && cmd.verb == VerbAction::None {
-                self.player.swing_active = false;
-                self.player.chain_armed = false;
-                self.player.swing_target = None;
-                self.player.next_swing_target = None;
+                self.player.exit_swing();
             }
             self.player.move_dir = cmd.move_dir;
             self.player.moving = true;
@@ -709,11 +706,12 @@ impl ArenaEnv {
             return true;
         }
         self.pending_shadow_target = None;
-        // Mirror combat.lua SetTarget + StartAttack: retain only already-engaged shadows in Shadow::tick,
-        // never provoke a neutral shadow before Wilson's impact frame lands.
-        if self.player.combat_target != Some(target) {
-            self.player.last_combat_target = self.player.combat_target;
-            self.player.combat_target = Some(target);
+        // Mirror combat.lua SetTarget + StartAttack: preserve last_combat_target when combat_target is empty;
+        // retain only already-engaged shadows in Shadow::tick, never provoke a neutral shadow before impact.
+        if let Some(prev) = self.player.combat_target.replace(target) {
+            if prev != target {
+                self.player.last_combat_target = Some(prev);
+            }
         }
         self.player.last_start_attack_rem = SHADOW_RECENT_ATTACK_SECS;
         self.player.moving = false;
@@ -795,17 +793,13 @@ impl ArenaEnv {
             if self.player.swing_timer >= WILSON_CHAIN_FRAME_SECS {
                 if self.player.chain_armed {
                     let next_tgt = self.player.next_swing_target.take().or(self.player.swing_target);
-                    self.player.chain_armed = false;
-                    self.player.swing_active = false;
+                    self.player.exit_swing();
                     self.player.swing_cd = 0.0;
                     if let Some(t) = next_tgt {
                         let _ = self.issue_attack_target(t);
                     }
                 } else {
-                    self.player.swing_active = false;
-                    self.player.swing_timer = 0.0;
-                    self.player.swing_target = None;
-                    self.player.next_swing_target = None;
+                    self.player.exit_swing();
                 }
             }
         }

@@ -1311,12 +1311,13 @@ fn mechanics_and_safety_regressions() {
     }
     assert!(!sp_ret.is_engaged() && sp_ret.provoked_rem == 0.0 && sp_ret.deaggro_rem == 0.0, "Provoked shadow must disengage after 6.0s recovery while sane!");
 
-    // Recent-attack grace period & multi-target switching (F-053):
-    // Engaged shadow A at provoked_rem=0.05s is retained while A is combat_target or last_combat_target,
-    // and disengages once Wilson switches through B to C.
+    // Recent-attack grace period & native attack-exit target drop (F-053):
+    // Engaged shadow A at provoked_rem=0.05s is retained after A's executed swing exits naturally
+    // (combat_target=None, last_combat_target=A), stays retained during B's swing, and is evicted
+    // when B's swing exits naturally (both unchained and chained) even without a third target C.
     let mut e_ra = ArenaEnv::new(cfg.clone(), 23);
     e_ra.shadow_pop_cd = 999.0;
-    e_ra.shadow_target_pop = 3; // hold all three shadows while testing target-switch retention
+    e_ra.shadow_target_pop = 2; // hold A and B while verifying target drop
     e_ra.shadow_spawn_cd = None;
     e_ra.player.sanity = 60.0;
     e_ra.player.insane = false;
@@ -1331,53 +1332,147 @@ fn mechanics_and_safety_regressions() {
     s_a.provoked_rem = 0.05;
     s_a.cooldown = 99.0;
     let sid_b = e_ra.arena.alloc_id();
-    let mut s_b = Shadow::spawn(sid_b, ShadowKind::CrawlingHorror, e_ra.player.x, e_ra.player.z + 2.2);
+    let mut s_b = Shadow::spawn(sid_b, ShadowKind::CrawlingHorror, e_ra.player.x + 5.0, e_ra.player.z);
     s_b.cooldown = 99.0;
-    let sid_c = e_ra.arena.alloc_id();
-    let mut s_c = Shadow::spawn(sid_c, ShadowKind::CrawlingHorror, e_ra.player.x - 2.3, e_ra.player.z);
-    s_c.cooldown = 99.0;
     e_ra.shadows.push(s_a);
     e_ra.shadows.push(s_b);
-    e_ra.shadows.push(s_c);
-    // Start swing at A (sets combat_target=A, last_start_attack_rem=5.0).
+    // Start swing at A, move A past reach before Frame 8 so the swing executes & misses naturally
+    // (preserving last_start_attack_rem without refreshing provoked_rem).
     e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
     assert_eq!(e_ra.player.combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_a)));
-    assert!(e_ra.player.last_start_attack_rem > 4.5);
-    assert!(e_ra.shadows.iter().any(|s| s.id == sid_a && s.is_engaged()), "Engaged shadow A must stay retained by active swing!");
-    // Wait until A's provoked_rem expires to 0.0 while recent-attack still holds.
-    for _ in 0..3 {
+    e_ra.shadows[0].x = e_ra.player.x + 6.0;
+    e_ra.shadows[1].x = e_ra.player.x + 9.0;
+    for _ in 0..12 {
         e_ra.step_single_tick();
     }
-    let a_still = e_ra.shadows.iter().find(|s| s.id == sid_a).expect("A must survive recent-attack window");
-    assert!(a_still.provoked_rem == 0.0 && a_still.is_engaged());
-    // Move slightly closer to B and switch combat_target: A becomes last_combat_target (still retained).
-    e_ra.player.swing_active = false;
-    e_ra.player.swing_cd = 0.0;
+    assert!(!e_ra.player.swing_active, "Swing at A must exit naturally!");
+    assert_eq!(e_ra.player.combat_target, None);
+    assert_eq!(e_ra.player.last_combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_a)));
+    assert!(e_ra.player.last_start_attack_rem > 4.0);
+    let a_after = e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap();
+    assert!(a_after.provoked_rem == 0.0 && a_after.is_engaged(), "A stays retained after executed swing exit!");
+    // Attack B (combat_target starts empty -> preserves last_combat_target=A during B's swing).
     e_ra.shadows[1].x = e_ra.player.x + 1.5;
-    e_ra.shadows[1].z = e_ra.player.z;
-    e_ra.shadows[0].x = e_ra.player.x + 3.0;
+    e_ra.shadows[0].x = e_ra.player.x + 6.0;
     e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
     assert_eq!(e_ra.player.combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_b)));
     assert_eq!(e_ra.player.last_combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_a)));
-    assert!(e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap().is_engaged(), "A as last_combat_target stays retained!");
-    // Switch to C: A is evicted from both combat_target and last_combat_target, so A MUST disengage on next tick.
-    e_ra.player.swing_active = false;
-    e_ra.player.swing_cd = 0.0;
-    e_ra.shadows[2].x = e_ra.player.x + 1.2;
-    e_ra.shadows[2].z = e_ra.player.z;
-    e_ra.shadows[1].x = e_ra.player.x + 3.2;
-    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
-    assert_eq!(e_ra.player.combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_c)));
-    assert_eq!(e_ra.player.last_combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_b)));
-    assert!(!e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap().is_engaged(), "A must disengage after switching through B to C!");
-    // Once disengaged and population target drops below len (with B/C still engaged), A is removed by cleanup.
-    for s in e_ra.shadows.iter_mut().filter(|s| s.id != sid_a) {
-        s.aggro_engaged = true;
+    assert!(e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap().is_engaged(), "A remains last_combat_target during B's swing!");
+    // Complete B's swing naturally (no third target C): B drops into last_combat_target, evicting A!
+    e_ra.shadows[1].x = e_ra.player.x + 6.0;
+    for _ in 0..12 {
+        e_ra.step_single_tick();
     }
-    e_ra.shadow_target_pop = 2;
+    assert!(!e_ra.player.swing_active);
+    assert_eq!(e_ra.player.combat_target, None);
+    assert_eq!(e_ra.player.last_combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_b)));
+    assert!(!e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap().is_engaged(), "A must disengage when B's swing exits!");
+    // Chained attack path: re-engage A with expired provoked_rem, start B, queue chained B swing -> exit_swing drops A!
+    let a_idx = e_ra.shadows.iter().position(|s| s.id == sid_a).unwrap();
+    let b_idx = e_ra.shadows.iter().position(|s| s.id == sid_b).unwrap();
+    e_ra.shadows[a_idx].aggro_engaged = true;
+    e_ra.shadows[a_idx].deaggro_started = true;
+    e_ra.shadows[a_idx].deaggro_rem = 0.0;
+    e_ra.shadows[a_idx].provoked_rem = 0.05;
+    e_ra.player.combat_target = None;
+    e_ra.player.last_combat_target = Some(dst_ag_sim::player::SwingTarget::Shadow(sid_a));
+    e_ra.shadows[b_idx].x = e_ra.player.x + 1.5;
+    e_ra.shadows[a_idx].x = e_ra.player.x + 6.0;
+    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // starts B
+    e_ra.shadows[b_idx].x = e_ra.player.x + 2.0;
+    e_ra.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // queues chain_armed on B
+    e_ra.shadows[b_idx].x = e_ra.player.x + 6.0;
+    for _ in 0..4 {
+        e_ra.step_single_tick(); // passes Frame 8 as executed miss
+    }
+    e_ra.shadows[b_idx].x = e_ra.player.x + 1.8;
+    for _ in 0..6 {
+        e_ra.step_single_tick(); // Frame 13/14 chains cleanly into 2nd swing on B
+    }
+    assert_eq!(e_ra.player.combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_b)));
+    assert_eq!(e_ra.player.last_combat_target, Some(dst_ag_sim::player::SwingTarget::Shadow(sid_b)));
+    assert!(!e_ra.shadows.iter().find(|s| s.id == sid_a).unwrap().is_engaged(), "Chained B attack must NOT keep A retained!");
+    // Cleanup removes disengaged A once B is engaged and population target drops below len.
+    e_ra.shadows[b_idx].aggro_engaged = true;
+    e_ra.shadow_target_pop = 1;
     e_ra.shadow_spawn_cd = Some(DT * 0.5);
     e_ra.step_single_tick();
     assert!(e_ra.shadows.iter().all(|s| s.id != sid_a), "Disengaged A must be removed by cleanup!");
+
+    // Pre-impact cancellation (F-056):
+    // 1) Movement cancel before Frame 8 clears last_start_attack_rem so engaged A disengages when provoked_rem expires.
+    let mut e_mc = ArenaEnv::new(cfg.clone(), 27);
+    e_mc.shadow_pop_cd = 999.0;
+    e_mc.shadow_target_pop = 1;
+    e_mc.player.sanity = 60.0;
+    e_mc.player.insane = false;
+    e_mc.player.hands = HandItem::Hambat;
+    e_mc.player.glow_rem = 55.0;
+    e_mc.player.update_lighting(&e_mc.arena, None);
+    let sid_mc = e_mc.arena.alloc_id();
+    let mut s_mc = Shadow::spawn(sid_mc, ShadowKind::CrawlingHorror, e_mc.player.x + 2.0, e_mc.player.z);
+    s_mc.aggro_engaged = true;
+    s_mc.deaggro_started = true;
+    s_mc.deaggro_rem = 0.0;
+    s_mc.provoked_rem = 0.05;
+    s_mc.cooldown = 99.0;
+    e_mc.shadows.push(s_mc);
+    e_mc.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // 3 ticks (< Frame 8)
+    assert!(e_mc.player.swing_active && !e_mc.player.swing_hit_done);
+    e_mc.step(PolicyAction::new(1, VerbAction::None)); // move cancels before impact
+    assert!(!e_mc.player.swing_active && e_mc.player.last_start_attack_rem == 0.0, "Pre-impact move cancel must clear last_start_attack_rem!");
+    assert!(!e_mc.shadows[0].is_engaged(), "Engaged shadow must disengage after aborted swing!");
+
+    // 2) Damage interruption before Frame 8 clears last_start_attack_rem identically.
+    let mut e_dc = ArenaEnv::new(cfg.clone(), 28);
+    e_dc.shadow_pop_cd = 999.0;
+    e_dc.shadow_target_pop = 1;
+    e_dc.player.sanity = 60.0;
+    e_dc.player.insane = false;
+    e_dc.player.hands = HandItem::Hambat;
+    e_dc.player.glow_rem = 55.0;
+    e_dc.player.update_lighting(&e_dc.arena, None);
+    let sid_dc = e_dc.arena.alloc_id();
+    let mut s_dc = Shadow::spawn(sid_dc, ShadowKind::CrawlingHorror, e_dc.player.x + 2.0, e_dc.player.z);
+    s_dc.aggro_engaged = true;
+    s_dc.deaggro_started = true;
+    s_dc.deaggro_rem = 0.0;
+    s_dc.provoked_rem = 0.05;
+    s_dc.cooldown = 99.0;
+    e_dc.shadows.push(s_dc);
+    e_dc.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    assert!(e_dc.player.swing_active && !e_dc.player.swing_hit_done);
+    e_dc.player.apply_damage(10.0);
+    assert!(!e_dc.player.swing_active && e_dc.player.last_start_attack_rem == 0.0, "Pre-impact damage flinch must clear last_start_attack_rem!");
+    e_dc.step_single_tick();
+    assert!(!e_dc.shadows[0].is_engaged(), "Engaged shadow must disengage after damage-interrupted swing!");
+
+    // 3) Executed miss canceled AFTER Frame 8 preserves last_start_attack_rem and retains engaged A.
+    let mut e_pm = ArenaEnv::new(cfg.clone(), 29);
+    e_pm.shadow_pop_cd = 999.0;
+    e_pm.shadow_target_pop = 1;
+    e_pm.player.sanity = 60.0;
+    e_pm.player.insane = false;
+    e_pm.player.hands = HandItem::Hambat;
+    e_pm.player.glow_rem = 55.0;
+    e_pm.player.update_lighting(&e_pm.arena, None);
+    let sid_pm = e_pm.arena.alloc_id();
+    let mut s_pm = Shadow::spawn(sid_pm, ShadowKind::CrawlingHorror, e_pm.player.x + 2.0, e_pm.player.z);
+    s_pm.aggro_engaged = true;
+    s_pm.deaggro_started = true;
+    s_pm.deaggro_rem = 0.0;
+    s_pm.provoked_rem = 0.05;
+    s_pm.cooldown = 99.0;
+    e_pm.shadows.push(s_pm);
+    e_pm.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // 3 ticks
+    e_pm.shadows[0].x = e_pm.player.x + 6.0; // out of reach so Frame 8 executes and misses
+    for _ in 0..6 {
+        e_pm.step_single_tick(); // total 9 ticks -> past Frame 8
+    }
+    assert!(e_pm.player.swing_active && e_pm.player.swing_hit_done);
+    e_pm.step(PolicyAction::new(1, VerbAction::None)); // cancel recovery after executed miss
+    assert!(!e_pm.player.swing_active && e_pm.player.last_start_attack_rem > 4.0, "Post-impact cancel must preserve last_start_attack_rem!");
+    assert!(e_pm.shadows[0].provoked_rem == 0.0 && e_pm.shadows[0].is_engaged(), "Engaged shadow stays retained after executed miss!");
 
     // Neutral shadow with ready attack (F-054):
     // 1) Starting and canceling/missing a swing while sane must NOT provoke the neutral shadow.

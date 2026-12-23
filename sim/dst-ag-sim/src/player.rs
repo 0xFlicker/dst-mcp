@@ -346,10 +346,7 @@ impl Player {
         self.craft_rem = 0.0;
         self.eat_kind = None;
         self.eat_rem = 0.0;
-        self.swing_active = false;
-        self.chain_armed = false;
-        self.swing_target = None;
-        self.next_swing_target = None;
+        self.exit_swing();
         if self.hp <= 0.0 {
             self.dead = true;
             self.moving = false;
@@ -572,6 +569,27 @@ impl Player {
             self.charlie_has_struck = false;
         }
         false
+    }
+
+    /// Mirror `SGwilson.lua` attack state `onexit`: drop `combat_target` into
+    /// `last_combat_target` (preserving the prior dropped target if already `None`),
+    /// and cancel `last_start_attack_rem` when exiting before the Frame-8 execution frame.
+    pub fn exit_swing(&mut self) {
+        if !self.swing_active {
+            return;
+        }
+        if !self.swing_hit_done {
+            self.last_start_attack_rem = 0.0;
+        }
+        if let Some(tgt) = self.combat_target.take() {
+            self.last_combat_target = Some(tgt);
+        }
+        self.swing_active = false;
+        self.swing_timer = 0.0;
+        self.swing_hit_done = false;
+        self.swing_target = None;
+        self.chain_armed = false;
+        self.next_swing_target = None;
     }
 
     pub fn can_craft_hat(&self) -> bool {
