@@ -71,14 +71,16 @@
   }
   #deltaStrip {
     margin-left: auto; display: flex; gap: 8px; align-items: center;
-    justify-content: flex-end; width: 360px; max-width: 100%; flex-shrink: 0;
-    white-space: nowrap; overflow: hidden;
+    justify-content: flex-start; width: 396px; max-width: 100%; flex-shrink: 0;
+    white-space: nowrap; overflow-x: auto; scrollbar-width: none;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-variant-numeric: tabular-nums;
     font-size: 11px; color: var(--muted);
     background: #101217; border: 1px solid var(--border);
     padding: 3px 9px; border-radius: 5px;
   }
+  #deltaStrip::-webkit-scrollbar { display: none; }
+  .delta-item { white-space: nowrap; flex-shrink: 0; }
   #deltaStrip strong { color: var(--brass); font-weight: 600; }
 
   main {
@@ -173,7 +175,10 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-variant-numeric: tabular-nums;
     font-size: 10.5px; line-height: 15px; color: var(--muted);
-    height: 49px; overflow: hidden; flex-shrink: 0;
+    height: 49px; overflow-y: auto; scrollbar-width: thin; flex-shrink: 0;
+  }
+  @media (max-width: 900px) {
+    .meta-row { height: 66px; }
   }
   .meta-row span { white-space: nowrap; }
   .meta-row span b { color: var(--text); font-weight: 600; }
@@ -1330,12 +1335,29 @@ class ReplayPane {
         }
       }
 
-      // AG body
+      // AG body (distinct visuals for stunned vs stun_pst recovery vs active)
       const agR = 2.2 * ppu;
-      ctx.fillStyle = ag.anim.startsWith("stun") ? "#c99d4e" : (ag.p2 ? "#6935a8" : "#9c3631");
-      ctx.strokeStyle = ag.atk ? "#ff685f" : (ag.p2 ? "#d0a4ff" : "#e8a59e");
-      ctx.lineWidth = ag.anim.startsWith("stun") ? 3 : 2;
+      const isStunPst = ag.anim === "stun_pst";
+      const isStunned = !isStunPst && ag.anim.startsWith("stun");
+      ctx.fillStyle = isStunPst
+        ? "#b86b28"
+        : (isStunned ? "#c99d4e" : (ag.p2 ? "#6935a8" : "#9c3631"));
+      ctx.strokeStyle = isStunPst
+        ? "#ffd180"
+        : (ag.atk ? "#ff685f" : (ag.p2 ? "#d0a4ff" : "#e8a59e"));
+      ctx.lineWidth = (isStunned || isStunPst) ? 3 : 2;
+      if (isStunPst) ctx.setLineDash([4, 3]);
       ctx.beginPath(); ctx.arc(ax, ay, agR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (isStunPst) {
+        ctx.setLineDash([]);
+        // Recovery progress arc across the 74-frame (2.47s) stun_pst animation
+        const recFrac = clamp((ag.frame ?? 0) / 74, 0, 1);
+        ctx.strokeStyle = "#ffd180";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(ax, ay, agR + 4, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * recFrac);
+        ctx.stroke();
+      }
       // Heading horn indicator
       ctx.strokeStyle = "#f4e6cf";
       ctx.lineWidth = 2.5;
@@ -1346,7 +1368,7 @@ class ReplayPane {
       ctx.fillStyle = "#fff";
       ctx.font = `bold ${Math.max(9, Math.round(ppu * 0.62))}px ui-monospace, monospace`;
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(ag.anim.startsWith("stun") ? "STUN" : (ag.p2 ? "AG2" : "AG"), ax, ay);
+      ctx.fillText(isStunPst ? "REC" : (isStunned ? "STUN" : (ag.p2 ? "AG2" : "AG")), ax, ay);
     }
 
     // 8. Shadows (`crawlinghorror`, `terrorbeak`, `ruinsnightmare`) & `spider_dropper`
@@ -1468,8 +1490,10 @@ function updateDelta() {
   const dag = (typeof agL === "number" && typeof agR === "number") ? (agR - agL) : null;
   strip.textContent = "";
   const add = (k, v) => {
-    strip.appendChild(el("span", "", k + " "));
-    strip.appendChild(el("strong", "", v));
+    const item = el("span", "delta-item");
+    item.appendChild(document.createTextNode(k + " "));
+    item.appendChild(el("strong", "", v));
+    strip.appendChild(item);
   };
   add("Δt", `${dt >= 0 ? "+" : ""}${dt.toFixed(1)}s`);
   add("ΔHP", `${dhp >= 0 ? "+" : ""}${dhp.toFixed(0)}`);

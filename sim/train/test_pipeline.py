@@ -2319,6 +2319,246 @@ class TestSimTrainPipeline(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"Viewer normalization test failed: {proc.stderr}\n{proc.stdout}")
 
+    def test_viewer_layout_stability_and_ag_recovery_visual(self) -> None:
+        """Verify HUD/header CSS locks prevent ResizeObserver camera jumps across AG charge/stun/recovery
+        transitions (both linkCam on/off), deltaStrip does not clip Δt, narrow meta-row remains accessible,
+        and stun_pst renders distinct 'REC' visuals + progress arc."""
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+        viewer_path = Path(__file__).resolve().parents[1] / "viewer" / "index.html"
+        html = viewer_path.read_text(encoding="utf-8")
+        style_start = html.index("<style>") + len("<style>")
+        style_end = html.index("</style>", style_start)
+        css = html[style_start:style_end]
+        script_start = html.index("<script>") + len("<script>")
+        script_end = html.index("window.addEventListener(\"DOMContentLoaded\"", script_start)
+        viewer_js = html[script_start:script_end]
+
+        node_script = r"""
+const css = process.argv[1];
+const viewerJs = process.argv[2];
+
+// 1. Verify static CSS layout invariants that prevent playback-driven canvas reflows.
+const ruleBody = (sel) => {
+  const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = css.match(new RegExp(esc + '\\s*\\{([^}]*)\\}'));
+  if (!m) throw new Error('Missing CSS rule for ' + sel);
+  return m[1];
+};
+const deltaCss = ruleBody('#deltaStrip');
+if (!/width:\s*(\d+)px/.test(deltaCss) || Number(deltaCss.match(/width:\s*(\d+)px/)[1]) < 380) {
+  throw new Error('#deltaStrip must reserve >=380px fixed width: ' + deltaCss);
+}
+if (!/justify-content:\s*flex-start/.test(deltaCss) || !/overflow-x:\s*auto/.test(deltaCss)) {
+  throw new Error('#deltaStrip must be left-aligned with overflow-x:auto so Δt is never clipped: ' + deltaCss);
+}
+const hudCss = ruleBody('.hud');
+if (!/flex-shrink:\s*0/.test(hudCss)) throw new Error('.hud must set flex-shrink:0');
+const metaCss = ruleBody('.meta-row');
+if (!/height:\s*(\d+)px/.test(metaCss) || !/overflow-y:\s*auto/.test(metaCss) || !/flex-shrink:\s*0/.test(metaCss)) {
+  throw new Error('.meta-row must use fixed height + overflow-y:auto + flex-shrink:0: ' + metaCss);
+}
+if (!/@media\s*\(max-width:\s*900px\)[\s\S]*?\.meta-row\s*\{\s*height:\s*66px/.test(css)) {
+  throw new Error('Narrow viewport breakpoint must reserve 4-line height (66px) for .meta-row');
+}
+const barLblCss = ruleBody('.bar-lbl');
+if (!/white-space:\s*nowrap/.test(barLblCss)) throw new Error('.bar-lbl must prevent line wrap');
+
+// 2. Execute real ReplayPane, updateHud, updateDelta, render, and ResizeObserver inside a DOM stub.
+let roCallbacks = [];
+class FakeResizeObserver {
+  constructor(cb) { this.cb = cb; roCallbacks.push(cb); }
+  observe() {}
+}
+function makeElem(tag, id) {
+  const children = [];
+  const drawnTexts = [];
+  const drawnArcs = [];
+  const ctx = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', textBaseline: '',
+    setTransform() {}, fillRect() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    closePath() {}, fill() {}, stroke() {}, setLineDash() {},
+    createRadialGradient() { return { addColorStop() {} }; },
+    arc(x, y, r, s, e) { drawnArcs.push({ x, y, r, s, e }); },
+    fillText(txt) { drawnTexts.push(String(txt)); },
+  };
+  const elem = {
+    tagName: tag.toUpperCase(), id: id || '', className: '', style: {},
+    children, listeners: {}, value: '0', max: '0', width: 0, height: 0,
+    _text: '',
+    _rectW: 520, _rectH: 420,
+    get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); },
+    set textContent(v) { this._text = String(v); this.children.length = 0; },
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    classList: { add() {}, remove() {} },
+    getContext() { return ctx; },
+    _drawnTexts: drawnTexts,
+    _drawnArcs: drawnArcs,
+    parentElement: null,
+    getBoundingClientRect() { return { width: this._rectW, height: this._rectH }; },
+  };
+  elem.parentElement = { getBoundingClientRect: () => ({ width: elem._rectW, height: elem._rectH }) };
+  return elem;
+}
+const byId = {};
+for (const id of [
+  'paneL','canvasL','badgeL','metaL','hintL','chipL','barsL','infoL','markersL','scrubL','timeL','fileL','resetCamL',
+  'paneR','canvasR','badgeR','metaR','hintR','chipR','barsR','infoR','markersR','scrubR','timeR','fileR','resetCamR',
+  'deltaStrip','globalStatus',
+]) {
+  byId[id] = makeElem(id.startsWith('canvas') ? 'canvas' : 'div', id);
+}
+const document = {
+  getElementById: (id) => byId[id] || makeElem('div', id),
+  createElement: (tag) => makeElem(tag),
+  createTextNode: (t) => ({ textContent: String(t) }),
+};
+const window = { devicePixelRatio: 1, addEventListener() {} };
+global.document = document;
+global.window = window;
+global.ResizeObserver = FakeResizeObserver;
+
+const fn = new Function('document', 'window', 'ResizeObserver', viewerJs + '\nreturn { state, ReplayPane, updateDelta, normalizeSimReplay };');
+const mod = fn(document, window, FakeResizeObserver);
+mod.state.panes.L = new mod.ReplayPane('L');
+mod.state.panes.R = new mod.ReplayPane('R');
+
+// Simulate CSS-driven reflow: if .meta-row lacked a fixed height, line wrapping would change
+// canvas-wrap height and fire ResizeObserver -> fitCamera() (reproducing the original jump bug).
+const fixedMetaDesktopH = Number((metaCss.match(/height:\s*(\d+)px/) || [])[1] || 0);
+const fixedMetaNarrowH = Number((css.match(/@media\s*\(max-width:\s*900px\)[\s\S]*?\.meta-row\s*\{\s*height:\s*(\d+)px/) || [])[1] || 0);
+const fixedDeltaW = Number((deltaCss.match(/width:\s*(\d+)px/) || [])[1] || 0);
+function simulateLayoutReflow(viewportW) {
+  const paneInnerW = Math.floor(viewportW / 2) - 32;
+  const fixedMetaH = viewportW <= 900 ? fixedMetaNarrowH : fixedMetaDesktopH;
+  const headerWrapped = (260 + 510 + fixedDeltaW + 60) > viewportW ? 1 : 0;
+  for (const [idx, side] of ['L', 'R'].entries()) {
+    const info = byId['info' + side];
+    let x = 0, lines = 1;
+    for (const ch of info.children) {
+      const w = ch.textContent.length * 6.32;
+      if (x > 0 && x + w > paneInnerW) { lines += 1; x = 0; }
+      x += w + 10;
+    }
+    const metaH = fixedMetaH > 0 ? fixedMetaH : (lines * 15 + Math.max(0, lines - 1) * 2);
+    const nextW = Math.max(200, paneInnerW);
+    const nextH = 600 - headerWrapped * 34 - metaH;
+    const canvas = byId['canvas' + side];
+    if (canvas._rectW !== nextW || canvas._rectH !== nextH) {
+      canvas._rectW = nextW;
+      canvas._rectH = nextH;
+      if (roCallbacks[idx]) roCallbacks[idx]();
+    }
+  }
+}
+
+function makeFrame(simT, agAnim, agFrame, pPhase, tntCnt, glowRem, pxOffset) {
+  const tents = [];
+  for (let i = 0; i < tntCnt; i++) tents.push({ id: String(i), prefab: 'bigshadowtentacle', x: -634 + i, z: 562, anim: 'atk', atk: true });
+  return {
+    sim_t: simT,
+    p: {
+      x: -634 + pxOffset, z: 556, hp: 150 - tntCnt * 12, hun: 120, san: 35,
+      lit: true, vis_r: 4.5, glow_rem: glowRem, hands: 'hambat',
+      hambat_pct: 0.39, lantern_pct: 0.72, head_pct: 0.80, hats: 2,
+      bulb_cnt: 12, blue_cnt: 3, glow_cnt: 2, skin_cnt: 7, grass_cnt: 36,
+      phase: pPhase, anim: pPhase,
+    },
+    ag: { x: -634, z: 562, rot: -90, hp: 5500, anim: agAnim, frame: agFrame, p2: true, atk: agAnim === 'atk', dead: false },
+    pillars: [{ id: '101', prefab: 'pillar_ruins', x: -646.07, z: 550.06, y: 0, anim: 'idle1', barrier: true, pt: false, r: 2.35, cd: 0 }],
+    shadows: [],
+    tentacles: tents,
+    lights: [],
+  };
+}
+
+const framesL = [
+  makeFrame(0.0, 'walk_loop', 18, 'NONE', 0, 0, 0),
+  makeFrame(0.5, 'paw_loop', 44, 'ATTACK_NEAREST_CRAWLER', 4, 52, 2),
+  makeFrame(1.0, 'atk', 1, 'NONE', 0, 0, 4),
+  makeFrame(1.5, 'atk', 14, 'DROP_LANTERN', 3, 40, 5),
+  makeFrame(2.0, 'stun_pre', 10, 'EQUIP_HAMBAT', 5, 30, 3),
+  makeFrame(2.5, 'stun_loop', 90, 'ATTACK_AG', 5, 20, 2),
+  makeFrame(3.0, 'stun_pst', 37, 'ATTACK_AG', 4, 10, 1),
+  makeFrame(3.5, 'jump_atk_pre', 30, 'CRAFT_FOOTBALLHAT', 2, 0, -2),
+];
+const framesR = framesL.map((f) => ({
+  ...f,
+  sim_t: f.sim_t + 100.4,
+  p: { ...f.p, hp: Math.max(0, f.p.hp - 120), san: 200, x: f.p.x + 22.5 },
+}));
+
+mod.state.panes.L.loadParsed(mod.normalizeSimReplay({ format: 'dst_ag_sim_replay', arena: { cx: -632.6, cz: 562.7, hx: 24, hz: 23.8 }, frames: framesL, events: [] }, 'L.json'));
+mod.state.panes.R.loadParsed(mod.normalizeSimReplay({ format: 'dst_ag_sim_replay', arena: { cx: -632.6, cz: 562.7, hx: 24, hz: 23.8 }, frames: framesR, events: [] }, 'R.json'));
+
+for (const viewportW of [1280, 768]) {
+  simulateLayoutReflow(viewportW);
+  for (const linkCam of [true, false]) {
+    mod.state.opts.linkCam = linkCam;
+    const camL0 = { ...mod.state.panes.L.cam };
+    const camR0 = { ...mod.state.panes.R.cam };
+    const wL0 = byId.canvasL.width, hL0 = byId.canvasL.height;
+    for (let i = 0; i < framesL.length; i++) {
+      mod.state.panes.L.setIndex(i, false);
+      mod.state.panes.R.setIndex(i, false);
+      simulateLayoutReflow(viewportW);
+      if (JSON.stringify(mod.state.panes.L.cam) !== JSON.stringify(camL0) ||
+          JSON.stringify(mod.state.panes.R.cam) !== JSON.stringify(camR0) ||
+          byId.canvasL.width !== wL0 || byId.canvasL.height !== hL0) {
+        throw new Error(`Camera or canvas jumped at frame ${i} (vw=${viewportW}, linkCam=${linkCam})`);
+      }
+      const items = byId.deltaStrip.children.map((c) => c.textContent);
+      if (items.length !== 5 || !items[0].startsWith('Δt ') || !items[4].startsWith('ΔAGd ')) {
+        throw new Error('Grouped deltaStrip items malformed: ' + JSON.stringify(items));
+      }
+      const totalDeltaChars = items.reduce((a, s) => a + s.length, 0);
+      const estPx = totalDeltaChars * 6.6 + (items.length - 1) * 8;
+      if (estPx > fixedDeltaW - 20) {
+        throw new Error(`deltaStrip content (${estPx.toFixed(1)}px) exceeds ${fixedDeltaW - 20}px box: ${items.join(' | ')}`);
+      }
+      const infoTxt = byId.infoL.textContent;
+      if (!infoTxt.includes('ag: ' + framesL[i].ag.anim + '#')) {
+        throw new Error('Missing ag anim in HUD: ' + infoTxt);
+      }
+    }
+  }
+}
+
+// 3. Verify distinct AG body label & recovery arc for stun_loop ('STUN') vs stun_pst ('REC') vs atk ('AG2').
+const checkLabel = (idx, expected) => {
+  byId.canvasL._drawnTexts.length = 0;
+  byId.canvasL._drawnArcs.length = 0;
+  mod.state.panes.L.setIndex(idx, false);
+  if (!byId.canvasL._drawnTexts.includes(expected)) {
+    throw new Error(`Expected label '${expected}' at frame ${idx}, saw ${JSON.stringify(byId.canvasL._drawnTexts)}`);
+  }
+  return byId.canvasL._drawnArcs.slice();
+};
+checkLabel(2, 'AG2');
+checkLabel(5, 'STUN');
+const recArcs = checkLabel(6, 'REC');
+const hasHalfRecoveryArc = recArcs.some(
+  (a) => Math.abs(a.s + Math.PI / 2) < 1e-3 && Math.abs((a.e - a.s) - Math.PI) < 0.05
+);
+if (!hasHalfRecoveryArc) {
+  throw new Error('Expected half-circle stun_pst recovery progress arc at frame 37/74: ' + JSON.stringify(recArcs));
+}
+console.log('VIEWER_LAYOUT_AND_REC_OK');
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", node_script, css, viewer_js],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Viewer layout/recovery test failed: {proc.stderr}\n{proc.stdout}")
+        self.assertIn("VIEWER_LAYOUT_AND_REC_OK", proc.stdout)
+
     def test_quantize_dir(self) -> None:
         self.assertEqual(quantize_dir(0.0, 0.0), 0)
         self.assertEqual(quantize_dir(1.0, 0.0), 1)
