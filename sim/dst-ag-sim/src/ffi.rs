@@ -8,11 +8,12 @@
 //!   via lockstep barriers before returning to the caller, producing bit-identical results regardless of
 //!   thread count (`num_threads = 1` vs `num_threads = N`).
 
+use std::mem::align_of;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::slice;
 use std::str;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::baseline::ScriptedBaseline;
@@ -365,66 +366,147 @@ enum BatchJob {
         auto_reset: bool,
         dense_reward_scale: f32,
     },
+    #[cfg(test)]
+    TestPanic {
+        panic_index: usize,
+    },
 }
 
 // SAFETY: BatchJob carries disjoint buffer pointers only while the main thread blocks across
-// start_barrier -> end_barrier. Every worker accesses strictly non-overlapping env indices.
+// work_cv -> done_cv. Every worker accesses strictly non-overlapping env indices.
 unsafe impl Send for BatchJob {}
+
+struct PoolState {
+    generation: u64,
+    job: BatchJob,
+    expected_workers: usize,
+    completed_workers: usize,
+    shutdown: bool,
+    poisoned: bool,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
 
 struct WorkerPool {
     shared: Arc<PoolShared>,
     handles: Vec<JoinHandle<()>>,
 }
 
-struct PoolShared {
-    start_barrier: Barrier,
-    end_barrier: Barrier,
-    shutdown: AtomicBool,
-    job: Mutex<BatchJob>,
-}
-
 impl WorkerPool {
-    fn new(ranges: Vec<(usize, usize)>) -> Self {
+    fn new(ranges: Vec<(usize, usize)>) -> Result<Self, &'static str> {
+        Self::new_with_spawner(ranges, |idx, f| {
+            thread::Builder::new()
+                .name(format!("dst-sim-w{idx}"))
+                .spawn(f)
+        })
+    }
+
+    fn new_with_spawner<S>(ranges: Vec<(usize, usize)>, mut spawner: S) -> Result<Self, &'static str>
+    where
+        S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
+    {
         let n_workers = ranges.len();
         let shared = Arc::new(PoolShared {
-            start_barrier: Barrier::new(n_workers + 1),
-            end_barrier: Barrier::new(n_workers + 1),
-            shutdown: AtomicBool::new(false),
-            job: Mutex::new(BatchJob::None),
+            state: Mutex::new(PoolState {
+                generation: 0,
+                job: BatchJob::None,
+                expected_workers: n_workers,
+                completed_workers: 0,
+                shutdown: false,
+                poisoned: false,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
         });
         let mut handles = Vec::with_capacity(n_workers);
-        for (start, end) in ranges {
+        for (idx, (start, end)) in ranges.into_iter().enumerate() {
             let sh = Arc::clone(&shared);
-            handles.push(thread::spawn(move || loop {
-                sh.start_barrier.wait();
-                if sh.shutdown.load(Ordering::Acquire) {
-                    break;
+            let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+                let mut my_gen = 0u64;
+                loop {
+                    let job = {
+                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.shutdown && st.generation == my_gen {
+                            st = sh.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        my_gen = st.generation;
+                        st.job
+                    };
+                    // SAFETY: [start..end) is disjoint across workers and caller holds buffers alive
+                    // until done_cv signals that every worker completed this generation.
+                    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+                        execute_range(job, start, end);
+                    }));
+                    let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let panicked = res.is_err();
+                    if panicked {
+                        st.poisoned = true;
+                        st.shutdown = true;
+                    }
+                    st.completed_workers += 1;
+                    if st.completed_workers >= st.expected_workers {
+                        sh.done_cv.notify_all();
+                    }
+                    if panicked {
+                        sh.work_cv.notify_all();
+                        break;
+                    }
                 }
-                let job = *sh.job.lock().unwrap();
-                // SAFETY: [start..end) is disjoint across workers and caller holds buffers alive
-                // until end_barrier completes.
-                unsafe {
-                    execute_range(job, start, end);
+            });
+            match spawner(idx, task) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    {
+                        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.shutdown = true;
+                        shared.work_cv.notify_all();
+                    }
+                    for h in handles.drain(..) {
+                        let _ = h.join();
+                    }
+                    return Err("failed to spawn worker thread");
                 }
-                sh.end_barrier.wait();
-            }));
+            }
         }
-        Self { shared, handles }
+        Ok(Self { shared, handles })
     }
 
     /// Safety: Caller must keep every pointer inside `job` valid and unaliased for the duration of this call.
-    unsafe fn dispatch(&self, job: BatchJob) {
-        *self.shared.job.lock().unwrap() = job;
-        self.shared.start_barrier.wait();
-        self.shared.end_barrier.wait();
-        *self.shared.job.lock().unwrap() = BatchJob::None;
+    unsafe fn dispatch(&self, job: BatchJob) -> Result<(), &'static str> {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.poisoned || st.shutdown {
+            return Err("worker pool is poisoned or shut down");
+        }
+        st.job = job;
+        st.completed_workers = 0;
+        st.generation = st.generation.wrapping_add(1);
+        self.shared.work_cv.notify_all();
+        while st.completed_workers < st.expected_workers {
+            st = self.shared.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.job = BatchJob::None;
+        if st.poisoned {
+            Err("worker thread panicked during batch execution")
+        } else {
+            Ok(())
+        }
     }
 }
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.start_barrier.wait();
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            self.shared.work_cv.notify_all();
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -506,6 +588,12 @@ unsafe fn execute_range(job: BatchJob, start: usize, end: usize) {
                 *outcome_out.add(i) = o;
             }
         }
+        #[cfg(test)]
+        BatchJob::TestPanic { panic_index } => {
+            if panic_index >= start && panic_index < end {
+                panic!("injected worker panic at index {panic_index}");
+            }
+        }
     }
 }
 
@@ -542,7 +630,7 @@ impl VecEnv {
                 ranges.push((cur, cur + len));
                 cur += len;
             }
-            Some(WorkerPool::new(ranges))
+            Some(WorkerPool::new(ranges)?)
         } else {
             None
         };
@@ -579,7 +667,7 @@ impl VecEnv {
         critic_out: *mut f32,
         move_mask_out: *mut u8,
         verb_mask_out: *mut u8,
-    ) {
+    ) -> Result<(), &'static str> {
         let n = self.slots.len();
         let job = BatchJob::Reset {
             slots: self.slots.as_mut_ptr(),
@@ -590,9 +678,10 @@ impl VecEnv {
             verb_mask_out,
         };
         if let Some(pool) = &self.pool {
-            pool.dispatch(job);
+            pool.dispatch(job)
         } else {
             execute_range(job, 0, n);
+            Ok(())
         }
     }
 
@@ -610,7 +699,7 @@ impl VecEnv {
         move_mask_out: *mut u8,
         verb_mask_out: *mut u8,
         stats_out: *mut CEpisodeStats,
-    ) {
+    ) -> Result<(), &'static str> {
         let n = self.slots.len();
         let job = BatchJob::Step {
             slots: self.slots.as_mut_ptr(),
@@ -628,9 +717,10 @@ impl VecEnv {
             dense_reward_scale: self.dense_reward_scale,
         };
         if let Some(pool) = &self.pool {
-            pool.dispatch(job);
+            pool.dispatch(job)
         } else {
             execute_range(job, 0, n);
+            Ok(())
         }
     }
 }
@@ -674,28 +764,41 @@ pub extern "C" fn dst_sim_engine_fingerprint() -> u64 {
     engine_fingerprint()
 }
 
+#[inline]
+fn is_aligned<T>(ptr: *const T) -> bool {
+    (ptr as usize) % align_of::<T>() == 0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dst_vec_env_create(
     num_envs: u32,
     num_threads: u32,
     cfg: *const CSimConfig,
 ) -> *mut VecEnv {
-    let config = if cfg.is_null() {
-        CSimConfig::default()
-    } else {
-        *cfg
-    };
-    match VecEnv::new(num_envs as usize, num_threads as usize, config) {
-        Ok(ve) => Box::into_raw(Box::new(ve)),
-        Err(_) => std::ptr::null_mut(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if !cfg.is_null() && !is_aligned(cfg) {
+            return std::ptr::null_mut();
+        }
+        let config = if cfg.is_null() {
+            CSimConfig::default()
+        } else {
+            *cfg
+        };
+        match VecEnv::new(num_envs as usize, num_threads as usize, config) {
+            Ok(ve) => Box::into_raw(Box::new(ve)),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dst_vec_env_destroy(handle: *mut VecEnv) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    }));
 }
 
 #[no_mangle]
@@ -703,13 +806,16 @@ pub unsafe extern "C" fn dst_vec_env_set_dense_reward_scale(
     handle: *mut VecEnv,
     scale: f32,
 ) -> i32 {
-    if handle.is_null() {
-        return -1;
-    }
-    match (*handle).set_dense_reward_scale(scale) {
-        Ok(()) => 0,
-        Err(_) => -2,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        match (*handle).set_dense_reward_scale(scale) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 #[no_mangle]
@@ -721,16 +827,27 @@ pub unsafe extern "C" fn dst_vec_env_reset(
     move_mask_out: *mut u8,
     verb_mask_out: *mut u8,
 ) -> i32 {
-    if handle.is_null()
-        || seeds.is_null()
-        || obs_out.is_null()
-        || move_mask_out.is_null()
-        || verb_mask_out.is_null()
-    {
-        return -1;
-    }
-    (*handle).reset_raw(seeds, obs_out, critic_out, move_mask_out, verb_mask_out);
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || seeds.is_null()
+            || obs_out.is_null()
+            || move_mask_out.is_null()
+            || verb_mask_out.is_null()
+        {
+            return -1;
+        }
+        if !is_aligned(seeds)
+            || !is_aligned(obs_out)
+            || (!critic_out.is_null() && !is_aligned(critic_out))
+        {
+            return -3;
+        }
+        match (*handle).reset_raw(seeds, obs_out, critic_out, move_mask_out, verb_mask_out) {
+            Ok(()) => 0,
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 #[no_mangle]
@@ -748,31 +865,43 @@ pub unsafe extern "C" fn dst_vec_env_step(
     verb_mask_out: *mut u8,
     stats_out: *mut CEpisodeStats,
 ) -> i32 {
-    if handle.is_null()
-        || move_in.is_null()
-        || verb_in.is_null()
-        || obs_out.is_null()
-        || reward_out.is_null()
-        || done_out.is_null()
-        || outcome_out.is_null()
-        || move_mask_out.is_null()
-        || verb_mask_out.is_null()
-    {
-        return -1;
-    }
-    (*handle).step_raw(
-        move_in,
-        verb_in,
-        obs_out,
-        critic_out,
-        reward_out,
-        done_out,
-        outcome_out,
-        move_mask_out,
-        verb_mask_out,
-        stats_out,
-    );
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || move_in.is_null()
+            || verb_in.is_null()
+            || obs_out.is_null()
+            || reward_out.is_null()
+            || done_out.is_null()
+            || outcome_out.is_null()
+            || move_mask_out.is_null()
+            || verb_mask_out.is_null()
+        {
+            return -1;
+        }
+        if !is_aligned(obs_out)
+            || !is_aligned(reward_out)
+            || (!critic_out.is_null() && !is_aligned(critic_out))
+            || (!stats_out.is_null() && !is_aligned(stats_out))
+        {
+            return -3;
+        }
+        match (*handle).step_raw(
+            move_in,
+            verb_in,
+            obs_out,
+            critic_out,
+            reward_out,
+            done_out,
+            outcome_out,
+            move_mask_out,
+            verb_mask_out,
+            stats_out,
+        ) {
+            Ok(()) => 0,
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 #[no_mangle]
@@ -781,15 +910,21 @@ pub unsafe extern "C" fn dst_vec_env_get_stats(
     env_idx: u32,
     out: *mut CEpisodeStats,
 ) -> i32 {
-    if handle.is_null() || out.is_null() {
-        return -1;
-    }
-    let ve = &*handle;
-    let Some(slot) = ve.slots.get(env_idx as usize) else {
-        return -2;
-    };
-    *out = snapshot_stats(&slot.env, slot.ep_return, slot.env.done);
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out.is_null() {
+            return -1;
+        }
+        if !is_aligned(out) {
+            return -3;
+        }
+        let ve = &*handle;
+        let Some(slot) = ve.slots.get(env_idx as usize) else {
+            return -2;
+        };
+        *out = snapshot_stats(&slot.env, slot.ep_return, slot.env.done);
+        0
+    }))
+    .unwrap_or(-99)
 }
 
 // ---------------------------------------------------------------------------
@@ -798,23 +933,29 @@ pub unsafe extern "C" fn dst_vec_env_get_stats(
 
 #[no_mangle]
 pub extern "C" fn dst_baseline_create() -> *mut ScriptedBaseline {
-    Box::into_raw(Box::new(ScriptedBaseline::new()))
+    catch_unwind(|| Box::into_raw(Box::new(ScriptedBaseline::new())))
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dst_baseline_destroy(bot: *mut ScriptedBaseline) {
-    if !bot.is_null() {
-        drop(Box::from_raw(bot));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !bot.is_null() {
+            drop(Box::from_raw(bot));
+        }
+    }));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dst_baseline_reset(bot: *mut ScriptedBaseline) -> i32 {
-    if bot.is_null() {
-        return -1;
-    }
-    *bot = ScriptedBaseline::new();
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if bot.is_null() {
+            return -1;
+        }
+        *bot = ScriptedBaseline::new();
+        0
+    }))
+    .unwrap_or(-99)
 }
 
 #[no_mangle]
@@ -824,14 +965,20 @@ pub unsafe extern "C" fn dst_baseline_act(
     out_move: *mut u8,
     out_verb: *mut u8,
 ) -> i32 {
-    if bot.is_null() || obs.is_null() || out_move.is_null() || out_verb.is_null() {
-        return -1;
-    }
-    let obs_arr = &*(obs as *const [f32; OBS_DIM]);
-    let (act, _) = (*bot).act(obs_arr);
-    *out_move = act.move_dir;
-    *out_verb = act.verb as u8;
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if bot.is_null() || obs.is_null() || out_move.is_null() || out_verb.is_null() {
+            return -1;
+        }
+        if !is_aligned(obs) {
+            return -3;
+        }
+        let obs_arr = &*(obs as *const [f32; OBS_DIM]);
+        let (act, _) = (*bot).act(obs_arr);
+        *out_move = act.move_dir;
+        *out_verb = act.verb as u8;
+        0
+    }))
+    .unwrap_or(-99)
 }
 
 // ---------------------------------------------------------------------------
@@ -855,23 +1002,28 @@ pub unsafe extern "C" fn dst_replay_create(
     label_ptr: *const u8,
     label_len: usize,
 ) -> *mut SimReplay {
-    if vec_env.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Some(env) = (*vec_env).env(env_idx as usize) else {
-        return std::ptr::null_mut();
-    };
-    let Some(label) = utf8_from_raw(label_ptr, label_len) else {
-        return std::ptr::null_mut();
-    };
-    Box::into_raw(Box::new(SimReplay::start(label, env)))
+    catch_unwind(AssertUnwindSafe(|| {
+        if vec_env.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Some(env) = (*vec_env).env(env_idx as usize) else {
+            return std::ptr::null_mut();
+        };
+        let Some(label) = utf8_from_raw(label_ptr, label_len) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(SimReplay::start(label, env)))
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dst_replay_destroy(rep: *mut SimReplay) {
-    if !rep.is_null() {
-        drop(Box::from_raw(rep));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !rep.is_null() {
+            drop(Box::from_raw(rep));
+        }
+    }));
 }
 
 #[no_mangle]
@@ -884,17 +1036,20 @@ pub unsafe extern "C" fn dst_replay_capture(
     note_ptr: *const u8,
     note_len: usize,
 ) -> i32 {
-    if rep.is_null() || vec_env.is_null() {
-        return -1;
-    }
-    let Some(env) = (*vec_env).env(env_idx as usize) else {
-        return -2;
-    };
-    let Some(note) = utf8_from_raw(note_ptr, note_len) else {
-        return -3;
-    };
-    (*rep).capture_frame(env, move_dir, VerbAction::from_u8(verb), note);
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if rep.is_null() || vec_env.is_null() {
+            return -1;
+        }
+        let Some(env) = (*vec_env).env(env_idx as usize) else {
+            return -2;
+        };
+        let Some(note) = utf8_from_raw(note_ptr, note_len) else {
+            return -3;
+        };
+        (*rep).capture_frame(env, move_dir, VerbAction::from_u8(verb), note);
+        0
+    }))
+    .unwrap_or(-99)
 }
 
 #[no_mangle]
@@ -907,20 +1062,23 @@ pub unsafe extern "C" fn dst_replay_record_event(
     detail_ptr: *const u8,
     detail_len: usize,
 ) -> i32 {
-    if rep.is_null() || vec_env.is_null() {
-        return -1;
-    }
-    let Some(env) = (*vec_env).env(env_idx as usize) else {
-        return -2;
-    };
-    let Some(kind) = utf8_from_raw(kind_ptr, kind_len) else {
-        return -3;
-    };
-    let Some(detail) = utf8_from_raw(detail_ptr, detail_len) else {
-        return -4;
-    };
-    (*rep).record_event(env.sim_time(), kind, detail);
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if rep.is_null() || vec_env.is_null() {
+            return -1;
+        }
+        let Some(env) = (*vec_env).env(env_idx as usize) else {
+            return -2;
+        };
+        let Some(kind) = utf8_from_raw(kind_ptr, kind_len) else {
+            return -3;
+        };
+        let Some(detail) = utf8_from_raw(detail_ptr, detail_len) else {
+            return -4;
+        };
+        (*rep).record_event(env.sim_time(), kind, detail);
+        0
+    }))
+    .unwrap_or(-99)
 }
 
 #[no_mangle]
@@ -931,21 +1089,74 @@ pub unsafe extern "C" fn dst_replay_write(
     path_ptr: *const u8,
     path_len: usize,
 ) -> i32 {
-    if rep.is_null() {
-        return -1;
+    catch_unwind(AssertUnwindSafe(|| {
+        if rep.is_null() {
+            return -1;
+        }
+        let Some(outcome) = utf8_from_raw(outcome_ptr, outcome_len) else {
+            return -2;
+        };
+        let Some(path_str) = utf8_from_raw(path_ptr, path_len) else {
+            return -3;
+        };
+        if path_str.is_empty() {
+            return -4;
+        }
+        (*rep).outcome = outcome.to_string();
+        match (*rep).write_to(Path::new(path_str)) {
+            Ok(()) => 0,
+            Err(_) => -5,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[cfg(test)]
+mod ffi_pool_tests {
+    use super::*;
+    use std::io;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn worker_pool_startup_failure_cleans_up_partial_threads() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut spawned = 0usize;
+            let res = WorkerPool::new_with_spawner(
+                vec![(0, 4), (4, 8), (8, 12), (12, 16)],
+                |idx, task| {
+                    if idx == 2 {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "injected spawn fail"));
+                    }
+                    spawned += 1;
+                    thread::Builder::new().name(format!("test-w{idx}")).spawn(task)
+                },
+            );
+            let _ = tx.send((res.is_err(), spawned));
+        });
+        let (failed, spawned) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("partial pool startup cleanup must complete promptly without deadlock");
+        assert!(failed, "Pool creation must return Err on spawn failure");
+        assert_eq!(spawned, 2);
     }
-    let Some(outcome) = utf8_from_raw(outcome_ptr, outcome_len) else {
-        return -2;
-    };
-    let Some(path_str) = utf8_from_raw(path_ptr, path_len) else {
-        return -3;
-    };
-    if path_str.is_empty() {
-        return -4;
-    }
-    (*rep).outcome = outcome.to_string();
-    match (*rep).write_to(Path::new(path_str)) {
-        Ok(()) => 0,
-        Err(_) => -5,
+
+    #[test]
+    fn worker_pool_panic_completes_dispatch_and_poisons_cleanly() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let pool = WorkerPool::new(vec![(0, 4), (4, 8), (8, 12), (12, 16)])
+                .expect("pool creation");
+            let r1 = unsafe { pool.dispatch(BatchJob::TestPanic { panic_index: 5 }) };
+            let r2 = unsafe { pool.dispatch(BatchJob::None) };
+            drop(pool);
+            let _ = tx.send((r1.is_err(), r2.is_err()));
+        });
+        let (r1_err, r2_err) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker panic must unblock dispatcher and clean up promptly");
+        assert!(r1_err, "Dispatch encountering worker panic must return Err");
+        assert!(r2_err, "Subsequent dispatch on poisoned pool must return Err");
     }
 }

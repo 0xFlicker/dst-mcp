@@ -644,39 +644,48 @@ impl ArenaEnv {
         self.active_move_dir = cmd.move_dir;
         self.player.last_verb = cmd.verb;
 
-        // Movement cancels active craft/eat immediately, and cancels swing recovery AFTER Frame 8
-        // (or cancels the whole swing if issued before Frame 8).
-        if cmd.move_dir != 0 && self.player.flinch_rem <= 0.0 {
-            if self.player.craft_kind.is_some() {
-                self.player.craft_kind = None;
-                self.player.craft_rem = 0.0;
-            }
-            if self.player.eat_kind.is_some() {
-                self.player.eat_kind = None;
-                self.player.eat_rem = 0.0;
-            }
-            if matches!(
-                self.player.short_action,
-                Some(ShortActionKind::RefuelLantern | ShortActionKind::PickupTorch | ShortActionKind::OpenChest)
-            ) && cmd.verb == VerbAction::None
-            {
-                self.player.short_action = None;
-                self.player.short_action_ticks = 0;
-            }
-            if self.player.swing_active && cmd.verb == VerbAction::None {
-                self.player.exit_swing();
-            }
-            self.player.move_dir = cmd.move_dir;
-            self.player.moving = true;
+        // Explicit movement always cancels pending target pursuit immediately (even during hit flinch),
+        // preserving the requested direction for post-flinch recovery. Cancellation of active craft/eat/
+        // short actions/swing recovery and immediate locomotion wait until flinch ends.
+        if cmd.move_dir != 0 {
             self.pending_ag_target = false;
             self.pending_shadow_target = None;
             self.pending_spider_target = None;
+            if cmd.verb == VerbAction::None {
+                self.player.chain_armed = false;
+                self.player.next_swing_target = None;
+            }
+            self.player.move_dir = cmd.move_dir;
+            if self.player.flinch_rem <= 0.0 {
+                if self.player.craft_kind.is_some() {
+                    self.player.craft_kind = None;
+                    self.player.craft_rem = 0.0;
+                }
+                if self.player.eat_kind.is_some() {
+                    self.player.eat_kind = None;
+                    self.player.eat_rem = 0.0;
+                }
+                if matches!(
+                    self.player.short_action,
+                    Some(ShortActionKind::RefuelLantern | ShortActionKind::PickupTorch | ShortActionKind::OpenChest)
+                ) && cmd.verb == VerbAction::None
+                {
+                    self.player.short_action = None;
+                    self.player.short_action_ticks = 0;
+                }
+                if self.player.swing_active && cmd.verb == VerbAction::None {
+                    self.player.exit_swing();
+                }
+                self.player.moving = true;
+            }
         } else if cmd.move_dir == 0 && cmd.verb == VerbAction::None {
             self.player.move_dir = 0;
             self.player.moving = false;
             self.pending_ag_target = false;
             self.pending_shadow_target = None;
             self.pending_spider_target = None;
+            self.player.chain_armed = false;
+            self.player.next_swing_target = None;
         }
 
         if cmd.verb == VerbAction::None {
@@ -1188,8 +1197,13 @@ impl ArenaEnv {
                     self.pending_spider_target = None;
                     None
                 }
-            } else if self.player.moving {
-                PolicyAction::move_vec(self.active_move_dir)
+            } else if self.player.moving || self.player.move_dir != 0 {
+                let dir = if self.player.move_dir != 0 {
+                    self.player.move_dir
+                } else {
+                    self.active_move_dir
+                };
+                PolicyAction::move_vec(dir)
             } else {
                 None
             };

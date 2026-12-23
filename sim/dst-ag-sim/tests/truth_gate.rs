@@ -3192,3 +3192,177 @@ fn pending_ag_pursuit_and_build768736_attack_range() {
     env.step_single_tick();
     assert!(!env.pending_ag_target, "Loss of visibility must cancel pending_ag_target!");
 }
+
+#[test]
+fn stationary_reach_boundaries_and_pursuit_cancellation_regressions() {
+    let make_clean_env = || {
+        let mut cfg = SimConfig::default();
+        cfg.latency = LatencyConfig::zero();
+        cfg.spawn_spiders = false;
+        let mut env = ArenaEnv::new(cfg, 77);
+        env.arena.pillars.clear();
+        env.player.hands = HandItem::Hambat;
+        env.player.glow_rem = 55.0;
+        env.ag.x = -634.0;
+        env.ag.z = 562.0;
+        env.ag.state = AgState::StunLoop;
+        env.ag.stun_target_ticks = 600;
+        env
+    };
+
+    // F-009a: Stationary AG boundary at 4.20u (distinguishes 4.20u from old 3.85u!).
+    {
+        // Inside 4.20u (4.15u > old 3.85u): MUST start swing immediately on tick 1 without walking.
+        let mut env = make_clean_env();
+        env.player.x = -634.0;
+        env.player.z = 562.0 - 4.15;
+        env.player.update_lighting(&env.arena, None);
+        let hp0 = env.ag.hp;
+        env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+        env.step_single_tick();
+        assert!(env.player.swing_active, "At d=4.15u (<=4.20u), AttackAg must start swing immediately");
+        assert!(!env.pending_ag_target, "At d=4.15u, must not enter pending pursuit");
+        assert!((env.player.z - (562.0 - 4.15)).abs() < 1e-4, "Must stay stationary during immediate swing");
+        for _ in 0..8 {
+            env.step_single_tick();
+        }
+        assert!(env.ag.hp < hp0, "Stationary swing at d=4.15u must land impact at Frame 8");
+    }
+    {
+        // Outside 4.20u (4.25u): MUST enter pending pursuit rather than swinging on tick 1.
+        let mut env = make_clean_env();
+        env.player.x = -634.0;
+        env.player.z = 562.0 - 4.25;
+        env.player.update_lighting(&env.arena, None);
+        env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+        env.step_single_tick();
+        assert!(!env.player.swing_active, "At d=4.25u (>4.20u), AttackAg must not start swing immediately");
+        assert!(env.pending_ag_target, "At d=4.25u, AttackAg must activate pending pursuit");
+    }
+    {
+        // Impact reach boundary at Frame 8: moving AG out to 4.25u misses; 4.18u hits.
+        for (impact_d, expect_hit) in [(4.25f32, false), (4.18f32, true)] {
+            let mut env = make_clean_env();
+            env.player.x = -634.0;
+            env.player.z = 562.0 - 4.10;
+            env.player.update_lighting(&env.arena, None);
+            let hp0 = env.ag.hp;
+            env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+            env.step_single_tick();
+            assert!(env.player.swing_active);
+            env.ag.z = env.player.z + impact_d;
+            for _ in 0..9 {
+                env.step_single_tick();
+            }
+            assert_eq!(
+                env.ag.hp < hp0,
+                expect_hit,
+                "AG impact at d={impact_d}u expected hit={expect_hit}"
+            );
+        }
+    }
+
+    // F-009b: Stationary Spider boundary at 3.50u (2.0 + 1.5).
+    {
+        let mut env = make_clean_env();
+        env.ag.state = AgState::Dead;
+        env.player.x = -634.0;
+        env.player.z = 550.0;
+        env.player.update_lighting(&env.arena, None);
+        let sid = env.arena.alloc_id();
+        let mut sp = Spider::spawn(sid, -634.0, 550.0 + 3.45, SpiderTarget::None, &mut env.rng);
+        sp.drop_rem = 0.0;
+        env.spiders.push(sp);
+        env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackNearestSpider), &mut env.rng);
+        env.step_single_tick();
+        assert!(env.player.swing_active, "Spider at d=3.45u (<=3.50u) must swing immediately");
+        assert!(env.pending_spider_target.is_none());
+
+        let mut env2 = make_clean_env();
+        env2.ag.state = AgState::Dead;
+        env2.player.x = -634.0;
+        env2.player.z = 550.0;
+        env2.player.update_lighting(&env2.arena, None);
+        let sid2 = env2.arena.alloc_id();
+        let mut sp2 = Spider::spawn(sid2, -634.0, 550.0 + 3.55, SpiderTarget::None, &mut env2.rng);
+        sp2.drop_rem = 0.0;
+        env2.spiders.push(sp2);
+        env2.latency.push(env2.tick, PolicyAction::new(0, VerbAction::AttackNearestSpider), &mut env2.rng);
+        env2.step_single_tick();
+        assert!(!env2.player.swing_active, "Spider at d=3.55u (>3.50u) must pursue instead of swinging");
+        assert_eq!(env2.pending_spider_target, Some(sid2));
+    }
+
+    // F-003: Retreat command during flinch MUST cancel pending AG pursuit and walk away on recovery.
+    {
+        let mut env = make_clean_env();
+        env.player.x = -634.0;
+        env.player.z = 554.0; // 8.0u South of AG (-634, 562)
+        env.player.update_lighting(&env.arena, None);
+        env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+        env.step_single_tick();
+        assert!(env.pending_ag_target);
+
+        // Hit Wilson -> flinch!
+        env.player.apply_damage(10.0);
+        assert!(env.player.flinch_rem > 0.0);
+
+        // Issue South retreat (dir 13 => (0, -1)) while still flinching.
+        let z_at_hit = env.player.z;
+        env.latency.push(env.tick, PolicyAction::new(13, VerbAction::None), &mut env.rng);
+        env.step_single_tick();
+        assert!(!env.pending_ag_target, "Retreat during flinch must clear pending_ag_target immediately");
+
+        // Advance until flinch ends + 2 recovery ticks (no further commands).
+        for _ in 0..10 {
+            env.step_single_tick();
+        }
+        assert!(!env.pending_ag_target, "Pending pursuit must stay cleared after flinch");
+        assert!(
+            env.player.z < z_at_hit - 0.1,
+            "Wilson must retreat South on recovery (z={} vs hit z={})",
+            env.player.z,
+            z_at_hit
+        );
+    }
+
+    // F-004: STOP before Frame 14 cancels queued AttackAg chain without aborting the committed Frame-8 hit.
+    {
+        let mut env = make_clean_env();
+        env.player.x = -634.0;
+        env.player.z = 562.0 - 4.0; // In melee range of AG
+        env.player.update_lighting(&env.arena, None);
+        let hp0 = env.ag.hp;
+
+        // Tick 1: begin swing on AG.
+        env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+        env.step_single_tick();
+        assert!(env.player.swing_active);
+
+        // Tick 2: AG jumps out of range (to +10u), policy queues follow-up AttackAg (`chain_armed=true`).
+        env.ag.z = env.player.z + 10.0;
+        env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+        env.step_single_tick();
+        assert!(env.player.chain_armed);
+
+        // Tick 3: STOP arrives before Frame 14 -> must clear queued chain!
+        // Also move AG back within 4.0u just for Frame-8 committed swing check, then back to 10u before Frame 14.
+        env.ag.z = env.player.z + 4.0;
+        env.latency.push(env.tick, PolicyAction::HOLD, &mut env.rng);
+        env.step_single_tick();
+        assert!(!env.player.chain_armed, "STOP must cancel queued follow-up chain");
+        assert!(env.player.swing_active, "STOP must not cancel the already-committed swing");
+
+        // Advance to Frame 9 (committed swing lands), then move AG far away and advance past Frame 14.
+        for _ in 0..7 {
+            env.step_single_tick();
+        }
+        assert!(env.ag.hp < hp0, "Committed Frame-8 swing must still land after STOP");
+        env.ag.z = env.player.z + 10.0;
+        for _ in 0..10 {
+            env.step_single_tick();
+        }
+        assert!(!env.player.swing_active);
+        assert!(!env.pending_ag_target, "Frame-14 callback must not restart pursuit after STOP");
+    }
+}
