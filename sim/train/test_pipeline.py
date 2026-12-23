@@ -59,7 +59,11 @@ from sim.train.model import (
     save_checkpoint,
 )
 from sim.train.ppo import (
+    MAX_INT32,
+    MAX_SHAPING_FLOAT,
     _MixedArenaVecEnv,
+    _allocate_pool_threads,
+    _build_training_env_specs,
     _compute_dense_with_shadow_bonus,
     _compute_tentacle_prox_penalty,
     compute_update_schedule,
@@ -1910,13 +1914,18 @@ class TestSimTrainPipeline(unittest.TestCase):
         self.assertEqual(float(t_pen[2]), 0.0)
         self.assertEqual(float(t_pen[3]), 0.0)
 
-        # 3) _MixedArenaVecEnv lifecycle, shape checks, and env_idx offsetting across pools
+        # 3) _MixedArenaVecEnv lifecycle (including nested-enter rejection), shape checks,
+        #    thread-budget partitioning, and env_idx offsetting across pools
         cfg_a = SimConfigSpec(randomize=False, spawn_spiders=True, auto_reset=False, max_ticks=1)
         cfg_b = SimConfigSpec(randomize=False, spawn_spiders=False, auto_reset=False, max_ticks=1)
-        mixed = _MixedArenaVecEnv([(2, cfg_a), (1, cfg_b)], num_threads=1)
+        mixed = _MixedArenaVecEnv([(2, cfg_a), (1, cfg_b)], num_threads=6)
+        self.assertEqual(sum(mixed.pool_threads), 6)
         with self.assertRaises(RuntimeError):
             mixed.reset([1, 2, 3])
         with mixed as env:
+            # F-004: re-entering an open mixed env must fail cleanly without corrupting active pools!
+            with self.assertRaises(RuntimeError):
+                env.__enter__()
             with self.assertRaises(ValueError):
                 env.reset([1, 2])
             o, ex, mm, vm = env.reset([10, 11, 12])
@@ -1934,19 +1943,48 @@ class TestSimTrainPipeline(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             mixed.step([0, 0, 0], [0, 0, 0])
 
-        # 4) Reject invalid/bool/non-finite shaping & mixed-kit args up front
+        # F-002 & F-003: production pool construction & worker-budget allocation across 0 / 0.5 / 1 and odd exact counts
+        base_rand = SimConfigSpec(randomize=True, spawn_spiders=True, auto_reset=True)
+        specs_0 = _build_training_env_specs(8, base_rand, 0.0, False)
+        self.assertEqual([(n, c.randomize, c.spawn_spiders, c.auto_reset) for n, c in specs_0], [(8, True, True, True)])
+        specs_half = _build_training_env_specs(8, base_rand, 0.5, False)
+        self.assertEqual(
+            [(n, c.randomize, c.spawn_spiders, c.auto_reset) for n, c in specs_half],
+            [(4, True, True, True), (2, False, True, True), (2, False, False, True)],
+        )
+        self.assertEqual(sum(_allocate_pool_threads(specs_half, 8)), 8)
+        specs_odd = _build_training_env_specs(5, base_rand, 0.6, False)
+        self.assertEqual(
+            [(n, c.randomize, c.spawn_spiders, c.auto_reset) for n, c in specs_odd],
+            [(2, True, True, True), (2, False, True, True), (1, False, False, True)],
+        )
+        specs_all = _build_training_env_specs(6, base_rand, 1.0, False)
+        self.assertEqual(
+            [(n, c.randomize, c.spawn_spiders, c.auto_reset) for n, c in specs_all],
+            [(3, False, True, True), (3, False, False, True)],
+        )
+
+        # 4) F-001: reject invalid, bool, non-finite, float32-overflowing, and int32-overflowing shaping args
+        #    on both fresh runs AND resumed checkpoints!
         with tempfile.TemporaryDirectory() as td:
             for kwargs in [
                 {"shadow_kill_bonus": -0.1},
                 {"shadow_kill_bonus": float("nan")},
+                {"shadow_kill_bonus": 1e40},
+                {"shadow_kill_bonus": MAX_SHAPING_FLOAT + 1.0},
+                {"shadow_kill_bonus": 10**400},
                 {"shadow_kill_bonus": True},
                 {"shadow_kill_cap": -1},
+                {"shadow_kill_cap": MAX_INT32 + 1},
                 {"shadow_kill_cap": True},
                 {"exact_kit_frac": -0.1},
                 {"exact_kit_frac": 1.1},
+                {"exact_kit_frac": 10**400},
                 {"exact_kit_frac": True},
                 {"tentacle_prox_pen": -0.05},
                 {"tentacle_prox_pen": float("inf")},
+                {"tentacle_prox_pen": 1e40},
+                {"tentacle_prox_pen": MAX_SHAPING_FLOAT + 1.0},
                 {"tentacle_prox_pen": False},
             ]:
                 with self.assertRaises(ValueError):
@@ -1962,6 +2000,60 @@ class TestSimTrainPipeline(unittest.TestCase):
                         eval_seeds=1,
                         out_dir=td,
                         **kwargs,
+                    )
+
+            # Also reject overflowing shaping values persisted inside a resumed checkpoint!
+            m_bad = ActorCritic(hidden_dim=16, arch="mlp")
+            ao = torch.optim.Adam(m_bad.actor.parameters(), lr=1e-4)
+            co = torch.optim.Adam(m_bad.critic.parameters(), lr=1e-4)
+            base_ts = {
+                "update": 1,
+                "global_steps": 4,
+                "num_envs": 2,
+                "rollout_len": 2,
+                "cur_dmg_scale": 1.0,
+                "anneal_unlocked": False,
+                "dmg_scale_end": 0.5,
+                "adaptive_anneal_win": 0.4,
+                "shadow_kill_bonus": 0.5,
+                "shadow_kill_cap": 6,
+                "exact_kit_frac": 0.5,
+                "tentacle_prox_pen": 0.05,
+                "critic_warmup_updates": 0,
+                "allow_critic_only": False,
+                "kl_init_coef": 0.0,
+                "kl_decay_frac": 0.1,
+                "lr": 1e-4,
+                "lr_end": 1e-5,
+                "ent_move_coef": 0.001,
+                "ent_verb_coef": 0.001,
+                "ent_end_mult": 0.3,
+                "actor_opt": ao.state_dict(),
+                "critic_opt": co.state_dict(),
+            }
+            for bad_field, bad_val in [
+                ("shadow_kill_bonus", 1e40),
+                ("shadow_kill_cap", MAX_INT32 + 1),
+                ("tentacle_prox_pen", 1e40),
+                ("exact_kit_frac", 1.5),
+            ]:
+                ts_bad = dict(base_ts)
+                ts_bad[bad_field] = bad_val
+                bad_ckpt = Path(td) / f"bad_resume_{bad_field}.pt"
+                save_checkpoint(bad_ckpt, m_bad, metadata={"tag": "bad"}, training_state=ts_bad)
+                with self.assertRaises(ValueError):
+                    train_ppo(
+                        run_name=f"bad_res_{bad_field}",
+                        resume_ckpt=str(bad_ckpt),
+                        total_steps=8,
+                        num_envs=2,
+                        num_threads=1,
+                        rollout_len=2,
+                        ppo_epochs=1,
+                        num_minibatches=1,
+                        eval_every=1,
+                        eval_seeds=1,
+                        out_dir=td,
                     )
 
     def test_quantize_dir(self) -> None:

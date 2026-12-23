@@ -144,23 +144,109 @@ def _compute_gae(
     return advantages, returns
 
 
+MAX_INT32 = (1 << 31) - 1
+MAX_SHAPING_FLOAT = 1e6
+
+
 def _validate_finite_float(name: str, value: object, lo: float, hi: Optional[float] = None) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name} must be a finite number >= {lo}, got {value!r}")
-    fv = float(value)
+    try:
+        fv = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} out of float range: {value!r}") from exc
     if not math.isfinite(fv) or fv < lo or (hi is not None and fv > hi):
         bound = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
         raise ValueError(f"{name} must be finite and {bound}, got {value!r}")
     return fv
 
 
-def _validate_nonneg_int(name: str, value: object) -> int:
+def _validate_nonneg_int(name: str, value: object, hi: int = MAX_INT32) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+        raise ValueError(f"{name} must be an integer in [0, {hi}], got {value!r}")
     iv = int(value)
-    if iv < 0:
-        raise ValueError(f"{name} must be >= 0, got {iv}")
+    if iv < 0 or iv > hi:
+        raise ValueError(f"{name} must be in [0, {hi}], got {iv}")
     return iv
+
+
+def _build_training_env_specs(
+    num_envs: int,
+    train_cfg: SimConfigSpec,
+    exact_kit_frac: float,
+    spawn_ruins_nightmare: bool,
+) -> list[tuple[int, SimConfigSpec]]:
+    """Partition `num_envs` between domain-randomized and exact Day 9.74 (Spiders ON/OFF) pools."""
+    n_exact = int(round(num_envs * exact_kit_frac))
+    n_rand = num_envs - n_exact
+    env_specs: list[tuple[int, SimConfigSpec]] = []
+    if n_rand > 0:
+        env_specs.append((n_rand, train_cfg))
+    if n_exact > 0:
+        n_exact_on = (n_exact + 1) // 2
+        n_exact_off = n_exact - n_exact_on
+        if n_exact_on > 0:
+            env_specs.append(
+                (
+                    n_exact_on,
+                    SimConfigSpec(
+                        randomize=False,
+                        spawn_ruins_nightmare=spawn_ruins_nightmare,
+                        torch_skill=True,
+                        spawn_spiders=True,
+                        require_chest_open=True,
+                        auto_reset=True,
+                        rtt_mean_ms=200.0,
+                        rtt_jitter_ms=25.0,
+                        rtt_min_ms=150.0,
+                        rtt_max_ms=250.0,
+                        dense_reward_scale=1.0,
+                    ),
+                )
+            )
+        if n_exact_off > 0:
+            env_specs.append(
+                (
+                    n_exact_off,
+                    SimConfigSpec(
+                        randomize=False,
+                        spawn_ruins_nightmare=spawn_ruins_nightmare,
+                        torch_skill=True,
+                        spawn_spiders=False,
+                        require_chest_open=True,
+                        auto_reset=True,
+                        rtt_mean_ms=200.0,
+                        rtt_jitter_ms=25.0,
+                        rtt_min_ms=150.0,
+                        rtt_max_ms=250.0,
+                        dense_reward_scale=1.0,
+                    ),
+                )
+            )
+    return env_specs
+
+
+def _allocate_pool_threads(specs: list[tuple[int, SimConfigSpec]], total_threads: int) -> list[int]:
+    """Allocate a total worker-thread budget across sub-pools proportionally to env count."""
+    if total_threads <= 0:
+        return [0 for _ in specs]
+    if len(specs) == 1:
+        return [total_threads]
+    if total_threads <= len(specs):
+        return [1 for _ in specs]
+    total_envs = sum(n for n, _ in specs)
+    alloc = [1 for _ in specs]
+    remaining = total_threads - len(specs)
+    # Distribute remaining threads proportionally by pool size, largest remainder first.
+    raw_extra = [remaining * n / total_envs for n, _ in specs]
+    floors = [int(math.floor(x)) for x in raw_extra]
+    for i, f in enumerate(floors):
+        alloc[i] += f
+    leftover = remaining - sum(floors)
+    order = sorted(range(len(specs)), key=lambda i: (raw_extra[i] - floors[i], specs[i][0]), reverse=True)
+    for i in order[:leftover]:
+        alloc[i] += 1
+    return alloc
 
 
 def _compute_dense_with_shadow_bonus(
@@ -230,17 +316,20 @@ class _MixedArenaVecEnv:
             raise ValueError("_MixedArenaVecEnv requires at least one non-empty pool")
         self.num_envs = sum(n for n, _ in self._specs)
         self._num_threads = num_threads
+        self.pool_threads = _allocate_pool_threads(self._specs, num_threads)
         self._stack = contextlib.ExitStack()
         self._pools: list[tuple[int, int, ArenaVecEnv]] = []
 
     def __enter__(self) -> "_MixedArenaVecEnv":
+        if self._pools:
+            raise RuntimeError("_MixedArenaVecEnv is already open")
         offset = 0
         try:
-            for count, cfg in self._specs:
+            for (count, cfg), p_threads in zip(self._specs, self.pool_threads):
                 env = self._stack.enter_context(
                     ArenaVecEnv(
                         num_envs=count,
-                        num_threads=self._num_threads,
+                        num_threads=p_threads,
                         config=cfg,
                         with_critic_extra=True,
                     )
@@ -395,10 +484,10 @@ def train_ppo(
             f"Actor minibatch must have at least 2 samples for finite advantage normalization "
             f"(got rollout_len={rollout_len} * envs_per_mb={envs_per_mb} = {rollout_len * envs_per_mb})"
         )
-    shadow_kill_bonus = _validate_finite_float("shadow_kill_bonus", shadow_kill_bonus, 0.0)
-    shadow_kill_cap = _validate_nonneg_int("shadow_kill_cap", shadow_kill_cap)
+    shadow_kill_bonus = _validate_finite_float("shadow_kill_bonus", shadow_kill_bonus, 0.0, MAX_SHAPING_FLOAT)
+    shadow_kill_cap = _validate_nonneg_int("shadow_kill_cap", shadow_kill_cap, hi=MAX_INT32)
     exact_kit_frac = _validate_finite_float("exact_kit_frac", exact_kit_frac, 0.0, 1.0)
-    tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0)
+    tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
 
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
@@ -437,10 +526,14 @@ def train_ppo(
         anneal_unlocked = bool(resumed_ts["anneal_unlocked"])
         dmg_scale_end = float(resumed_ts["dmg_scale_end"])
         adaptive_anneal_win = float(resumed_ts["adaptive_anneal_win"])
-        shadow_kill_bonus = _validate_finite_float("resumed shadow_kill_bonus", resumed_ts["shadow_kill_bonus"], 0.0)
-        shadow_kill_cap = _validate_nonneg_int("resumed shadow_kill_cap", resumed_ts["shadow_kill_cap"])
+        shadow_kill_bonus = _validate_finite_float(
+            "resumed shadow_kill_bonus", resumed_ts["shadow_kill_bonus"], 0.0, MAX_SHAPING_FLOAT
+        )
+        shadow_kill_cap = _validate_nonneg_int("resumed shadow_kill_cap", resumed_ts["shadow_kill_cap"], hi=MAX_INT32)
         exact_kit_frac = _validate_finite_float("resumed exact_kit_frac", resumed_ts["exact_kit_frac"], 0.0, 1.0)
-        tentacle_prox_pen = _validate_finite_float("resumed tentacle_prox_pen", resumed_ts["tentacle_prox_pen"], 0.0)
+        tentacle_prox_pen = _validate_finite_float(
+            "resumed tentacle_prox_pen", resumed_ts["tentacle_prox_pen"], 0.0, MAX_SHAPING_FLOAT
+        )
         # Restore full warmup & actor schedules from the required persisted training state.
         critic_warmup_updates = int(resumed_ts["critic_warmup_updates"])
         allow_critic_only = bool(resumed_ts["allow_critic_only"])
@@ -561,52 +654,14 @@ def train_ppo(
         dense_reward_scale=1.0,  # Keep raw Rust dense deltas intact; scale cleanly in train_rew below
     )
 
-    n_exact = int(round(num_envs * exact_kit_frac))
+    env_specs = _build_training_env_specs(
+        num_envs=num_envs,
+        train_cfg=train_cfg,
+        exact_kit_frac=exact_kit_frac,
+        spawn_ruins_nightmare=spawn_ruins_nightmare,
+    )
+    n_exact = sum(n for n, cfg in env_specs if not cfg.randomize)
     n_rand = num_envs - n_exact
-    env_specs: list[tuple[int, SimConfigSpec]] = []
-    if n_rand > 0:
-        env_specs.append((n_rand, train_cfg))
-    if n_exact > 0:
-        n_exact_on = (n_exact + 1) // 2
-        n_exact_off = n_exact - n_exact_on
-        if n_exact_on > 0:
-            env_specs.append(
-                (
-                    n_exact_on,
-                    SimConfigSpec(
-                        randomize=False,
-                        spawn_ruins_nightmare=spawn_ruins_nightmare,
-                        torch_skill=True,
-                        spawn_spiders=True,
-                        require_chest_open=True,
-                        auto_reset=True,
-                        rtt_mean_ms=200.0,
-                        rtt_jitter_ms=25.0,
-                        rtt_min_ms=150.0,
-                        rtt_max_ms=250.0,
-                        dense_reward_scale=1.0,
-                    ),
-                )
-            )
-        if n_exact_off > 0:
-            env_specs.append(
-                (
-                    n_exact_off,
-                    SimConfigSpec(
-                        randomize=False,
-                        spawn_ruins_nightmare=spawn_ruins_nightmare,
-                        torch_skill=True,
-                        spawn_spiders=False,
-                        require_chest_open=True,
-                        auto_reset=True,
-                        rtt_mean_ms=200.0,
-                        rtt_jitter_ms=25.0,
-                        rtt_min_ms=150.0,
-                        rtt_max_ms=250.0,
-                        dense_reward_scale=1.0,
-                    ),
-                )
-            )
 
     # Pre-allocate rollout tensors on device
     b_obs = torch.zeros((rollout_len, num_envs, OBS_DIM), dtype=torch.float32, device=device)
@@ -661,9 +716,14 @@ def train_ppo(
         prev_ag_hp_frac = extra_np[:, 0].astype(np.float32).copy()
         ep_sh_kills = np.zeros((num_envs,), dtype=np.int32)
 
+        threads_desc = (
+            f"{sum(env.pool_threads)} ({env.pool_threads})"
+            if isinstance(env, _MixedArenaVecEnv)
+            else str(num_threads)
+        )
         print(
             f"[PPO:{run_name}] Starting {num_updates} updates ({num_updates * batch_steps:,} env-steps, "
-            f"N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, threads={num_threads}, "
+            f"N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, threads={threads_desc}, "
             f"torch_threads={torch.get_num_threads()}, sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, "
             f"tent_pen={tentacle_prox_pen})"
         )
