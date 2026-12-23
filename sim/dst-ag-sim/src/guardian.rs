@@ -571,41 +571,97 @@ impl AncientGuardian {
                     }
                 }
                 self.charge_ticks = self.charge_ticks.saturating_add(1);
-                let (nx, nz) = arena.clamp(
-                    self.x + self.charge_dx * AG_CHARGE_SPEED * dt,
-                    self.z + self.charge_dz * AG_CHARGE_SPEED * dt,
-                );
-                let hit_wall = (nx - (self.x + self.charge_dx * AG_CHARGE_SPEED * dt)).abs() > 0.01
-                    || (nz - (self.z + self.charge_dz * AG_CHARGE_SPEED * dt)).abs() > 0.01;
-                self.x = nx;
-                self.z = nz;
+                let raw_x = self.x + self.charge_dx * AG_CHARGE_SPEED * dt;
+                let raw_z = self.z + self.charge_dz * AG_CHARGE_SPEED * dt;
+                let (mut cand_x, mut cand_z) = arena.clamp(raw_x, raw_z);
+                let hit_wall = (cand_x - raw_x).abs() > 0.01 || (cand_z - raw_z).abs() > 0.01;
 
-                // Check pillar collision (`pillar_ruins` 4.15 u / `ruins_cavein_obstacle` 2.80 u).
-                let hit_pillar = arena.pillars.iter().find(|p| {
-                    p.barrier
-                        && !p.falling
-                        && !p.breaking
-                        && p.cooldown <= 0.0
-                        && dist(self.x, self.z, p.x, p.z) <= p.ag_collide_radius()
-                }).map(|p| (p.id, p.permanent, p.x, p.z));
-
-                // `SGminotaur.lua` `runningattack`: charge combat damage hits ONLY the current
-                // `combat.target`, NOT collateral bystanders (`minotaur.lua` `breakobjects`
-                // only smashes `workable`/`smashable` obstacles, never calls `DoAttack` on mobs).
-                let hit_target_wilson = self.target == AgTarget::Wilson
-                    && !wilson_dead
-                    && dist(self.x, self.z, px, pz) <= AG_CHARGE_HIT_RADIUS;
-                let hit_target_spider = match self.target {
-                    AgTarget::Spider(sid) => spiders.iter().find(|s| {
-                        s.id == sid
-                            && s.hp > 0.0
-                            && s.drop_rem <= 0.0
-                            && dist(self.x, self.z, s.x, s.z) <= AG_CHARGE_HIT_RADIUS
-                    }).map(|s| s.id),
-                    _ => None,
+                // Check ready barrier pillars (`pillar_ruins` 4.15 u / `ruins_cavein_obstacle` 2.80 u).
+                // Cooldown pillars (`cooldown > 0.0`) remain solid `COLLISION.OBSTACLES` that AG
+                // slides around tangentially without stunning (`minotaur.lua` `recentlycharged`).
+                let find_ready_pillar = |x: f32, z: f32, arena: &Arena| {
+                    arena
+                        .pillars
+                        .iter()
+                        .find(|p| {
+                            p.barrier
+                                && !p.falling
+                                && !p.breaking
+                                && p.cooldown <= 0.0
+                                && dist(x, z, p.x, p.z) <= p.ag_collide_radius()
+                        })
+                        .map(|p| (p.id, p.permanent, p.x, p.z, p.ag_collide_radius()))
                 };
 
-                if let Some((pid, is_perm, _plx, _plz)) = hit_pillar {
+                let mut hit_pillar = find_ready_pillar(cand_x, cand_z, arena);
+                if hit_pillar.is_none() {
+                    let (sx, sz) = arena.resolve_ag_cooldown_pillars(
+                        cand_x,
+                        cand_z,
+                        self.charge_dx,
+                        self.charge_dz,
+                    );
+                    cand_x = sx;
+                    cand_z = sz;
+                    hit_pillar = find_ready_pillar(cand_x, cand_z, arena);
+                }
+                if let Some((_, true, plx, plz, rad)) = hit_pillar {
+                    // Project onto the solid permanent pillar surface so AG never stops sunk inside it.
+                    let dx = cand_x - plx;
+                    let dz = cand_z - plz;
+                    let d2 = dx * dx + dz * dz;
+                    let (ux, uz) = if d2 > 1e-12 {
+                        let d = d2.sqrt();
+                        (dx / d, dz / d)
+                    } else {
+                        let pdx = self.x - plx;
+                        let pdz = self.z - plz;
+                        let pd2 = pdx * pdx + pdz * pdz;
+                        if pd2 > 1e-12 {
+                            let pd = pd2.sqrt();
+                            (pdx / pd, pdz / pd)
+                        } else {
+                            let cl = self.charge_dx.hypot(self.charge_dz);
+                            if cl > 1e-6 {
+                                (-self.charge_dx / cl, -self.charge_dz / cl)
+                            } else {
+                                (1.0, 0.0)
+                            }
+                        }
+                    };
+                    let (px_out, pz_out) = arena.clamp(plx + ux * rad, plz + uz * rad);
+                    cand_x = px_out;
+                    cand_z = pz_out;
+                }
+                self.x = cand_x;
+                self.z = cand_z;
+
+                // `chaseandram.lua:124` + `SGminotaur.lua` `runningattack`: calls `combat:TryAttack()`
+                // (gated by `atk_cd <= 0.0` and `CalcAttackRange = 4.10u`) ONLY against the current
+                // `combat.target`, NOT collateral bystanders (`minotaur.lua` `breakobjects` only
+                // smashes `workable`/`smashable` obstacles, never calls `DoAttack` on mobs).
+                let hit_target_wilson = self.atk_cd <= 0.0
+                    && self.target == AgTarget::Wilson
+                    && !wilson_dead
+                    && dist(self.x, self.z, px, pz) <= AG_CHARGE_HIT_RADIUS;
+                let hit_target_spider = if self.atk_cd <= 0.0 {
+                    match self.target {
+                        AgTarget::Spider(sid) => spiders
+                            .iter()
+                            .find(|s| {
+                                s.id == sid
+                                    && s.hp > 0.0
+                                    && s.drop_rem <= 0.0
+                                    && dist(self.x, self.z, s.x, s.z) <= AG_CHARGE_HIT_RADIUS
+                            })
+                            .map(|s| s.id),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((pid, is_perm, _plx, _plz, _rad)) = hit_pillar {
                     arena.shatter_pillar(pid);
                     ev.pillar_slammed = true;
                     if is_perm {

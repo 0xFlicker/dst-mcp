@@ -27,7 +27,11 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   stutter-step walk, mid-air leap interpolation) + `ruins_cavein_obstacle` settle passthrough.
 /// - rev 4: exact 15-tick `ruins_cavein_obstacle` settle & periodic `OnUpdateObstacleSize`
 ///   cadence plus tick-exact AG cooldown expiration (`atk_cd`, `rammed_cd`, `leap_cd`).
-pub const SIM_SEMANTICS_REV: u32 = 4;
+/// - rev 5: solid cooldown-pillar tangential sliding during `AgState::Charge` (plus surface
+///   projection on ready permanent pillar slams), `atk_cd`-gated 4.10u running `Gore`
+///   (`minotaur.lua` `SetRange(3.6, 4.6)` + `chaseandram.lua` `combat:TryAttack()`), and
+///   105-tick (3.5s) max `Charge` run duration (`5.0s MAX_CHASE_TIME - 1.5s paw_loop`).
+pub const SIM_SEMANTICS_REV: u32 = 5;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -247,13 +251,13 @@ pub const AG_BURN_LIGHT_RADIUS: f32 = 4.0; // FXLevel 3 fire radius = 4 (prefabs
 
 pub const AG_PAW_LOOP_TICKS: u32 = 45; // SGminotaur run_start SetTimeout(1.5) = 45t
 pub const AG_CHARGE_MAX_DIST: f32 = 25.0; // minotaurbrain.lua MAX_CHARGE_DIST = 25
-pub const AG_CHARGE_MAX_TICKS: u32 = 150; // minotaurbrain.lua MAX_CHASE_TIME = 5.0s @ 30 Hz
+pub const AG_CHARGE_MAX_TICKS: u32 = 105; // minotaurbrain.lua MAX_CHASE_TIME (5.0s) - paw_loop (1.5s) = 3.5s @ 30 Hz
 pub const AG_CHARGE_GIVEUP_DIST: f32 = 10.0; // minotaurbrain.lua CHASE_GIVEUP_DIST = 10
 pub const AG_CHARGE_GIVEUP_COS: f32 = 0.5; // cos(60 deg) (chaseandram.lua offset_angle > 60)
 pub const AG_GORE_DUR_TICKS: u32 = 18; // Empirical p50=p90=0.60s (n=51, SGminotaur runningattack/run_stop)
 pub const AG_GORE_RUN_HIT_TICK: u32 = 1; // SGminotaur runningattack TimeEvent(FRAMES)
 pub const AG_GORE_STOP_HIT_TICK: u32 = 5; // SGminotaur run_stop TimeEvent(5*FRAMES)
-pub const AG_CHARGE_HIT_RADIUS: f32 = 3.90; // Empirical max=3.88u (n=9, run-01..06)
+pub const AG_CHARGE_HIT_RADIUS: f32 = 4.10; // CalcAttackRange = target(0.5) + attackrange(3.6) (minotaur.lua SetRange(3.6, 4.6))
 pub const AG_CHARGE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 pub const AG_CHARGE_KNOCKBACK: f32 = 2.5;
 pub const AG_CHARGE_STUN_MIN_TICKS: u32 = 9; // 0.30 s @ 30 Hz -> <9t gives hit recoil instead of full stun

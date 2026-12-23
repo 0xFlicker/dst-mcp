@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0xd0ee_f169_9518_eb90;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x7f9a_2997_9bbc_b10b;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -213,7 +213,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(AG_PHASE2_HP, 6_000.0);
     assert_eq!(AG_WALK_SPEED, 5.0);
     assert_eq!(AG_CHARGE_SPEED, 17.0);
-    assert_eq!(AG_CHARGE_HIT_RADIUS, 3.90);
+    assert_eq!(AG_CHARGE_HIT_RADIUS, 4.10);
     assert_eq!(AG_PAW_LOOP_TICKS, 45);
     assert_eq!(AG_MELEE_HIT_TICKS, 16);
     assert_eq!(AG_MELEE_DUR_TICKS, 32);
@@ -222,7 +222,7 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(AG_RAMMED_COOLDOWN_SECS, 3.00);
     assert_eq!(AG_CLOSE_TO_PILLAR_RADIUS, 4.00);
     assert_eq!(AG_CHARGE_MAX_DIST, 25.0);
-    assert_eq!(AG_CHARGE_MAX_TICKS, 150);
+    assert_eq!(AG_CHARGE_MAX_TICKS, 105);
     assert_eq!(AG_CHARGE_GIVEUP_DIST, 10.0);
     assert_eq!(AG_GORE_DUR_TICKS, 18);
     assert_eq!(AG_LEAP_MAX_RANGE, 15.0);
@@ -454,21 +454,23 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert!(env_mix.arena.pending_caveins.is_empty());
     assert_eq!(env_mix.arena.pillars.iter().filter(|p| !p.permanent && !p.breaking).count(), MAX_FALLEN_PILLARS);
 
-    // 3c. Unobstructed charge hit radius boundary: immediately inside (3.85u) vs outside (3.95u) of 3.90u.
+    // 3c. Unobstructed charge hit radius boundary: immediately inside (4.05u) vs outside (4.15u)
+    //     of 4.10u (`minotaur.lua SetRange(3.6, 4.6)`), gated by `atk_cd <= 0.0` (`chaseandram.lua TryAttack`).
     let mut env_hit = ArenaEnv::new(cfg.clone(), 12);
     env_hit.arena.pillars.clear();
     env_hit.ag.x = -640.0;
     env_hit.ag.z = 562.0;
     env_hit.ag.state = AgState::Charge;
+    env_hit.ag.atk_cd = 0.0;
     env_hit.ag.charge_dx = 1.0;
     env_hit.ag.charge_dz = 0.0;
     env_hit.ag.charge_ticks = 6;
-    env_hit.player.x = -640.0 + AG_CHARGE_SPEED * DT + 3.85; // exact post-tick dist 3.85 <= 3.90
+    env_hit.player.x = -640.0 + AG_CHARGE_SPEED * DT + 4.05; // exact post-tick dist 4.05 <= 4.10
     env_hit.player.z = 562.0;
     env_hit.player.glow_rem = 55.0;
     env_hit.player.update_lighting(&env_hit.arena, env_hit.ag.fire_pos());
     env_hit.step_single_tick();
-    assert_eq!(env_hit.ag.state, AgState::Gore, "Charge inside 3.90u must hit and enter Gore!");
+    assert_eq!(env_hit.ag.state, AgState::Gore, "Charge inside 4.10u with atk_cd == 0 must hit and enter Gore!");
     assert_eq!(env_hit.player.hp, 150.0, "Running Gore damage must wait for AG_GORE_RUN_HIT_TICK (Frame 1)!");
     env_hit.step_single_tick();
     assert!((150.0 - env_hit.player.hp - 20.0).abs() < 0.1, "Running Gore Frame-1 strike must deal 20 HP armored!");
@@ -478,16 +480,33 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_miss.ag.x = -640.0;
     env_miss.ag.z = 562.0;
     env_miss.ag.state = AgState::Charge;
+    env_miss.ag.atk_cd = 0.0;
     env_miss.ag.charge_dx = 1.0;
     env_miss.ag.charge_dz = 0.0;
     env_miss.ag.charge_ticks = 6;
-    env_miss.player.x = -640.0 + AG_CHARGE_SPEED * DT + 3.95; // exact post-tick dist 3.95 > 3.90
+    env_miss.player.x = -640.0 + AG_CHARGE_SPEED * DT + 4.15; // exact post-tick dist 4.15 > 4.10
     env_miss.player.z = 562.0;
     env_miss.player.glow_rem = 55.0;
     env_miss.player.update_lighting(&env_miss.arena, env_miss.ag.fire_pos());
     env_miss.step_single_tick();
-    assert_eq!(env_miss.ag.state, AgState::Charge, "Charge outside 3.90u must NOT hit Wilson!");
+    assert_eq!(env_miss.ag.state, AgState::Charge, "Charge outside 4.10u must NOT hit Wilson!");
     assert_eq!(env_miss.player.hp, 150.0);
+
+    // Attack cooldown gate: while `atk_cd > 0.0`, Charge does NOT trigger running Gore even inside 4.10u.
+    let mut env_cd_blk = ArenaEnv::new(cfg.clone(), 12);
+    env_cd_blk.arena.pillars.clear();
+    env_cd_blk.ag.x = -640.0;
+    env_cd_blk.ag.z = 562.0;
+    env_cd_blk.ag.state = AgState::Charge;
+    env_cd_blk.ag.atk_cd = 0.5;
+    env_cd_blk.ag.charge_dx = 1.0;
+    env_cd_blk.ag.charge_dz = 0.0;
+    env_cd_blk.ag.charge_ticks = 6;
+    env_cd_blk.player.x = -640.0 + AG_CHARGE_SPEED * DT + 2.50;
+    env_cd_blk.player.z = 562.0;
+    env_cd_blk.step_single_tick();
+    assert_eq!(env_cd_blk.ag.state, AgState::Charge, "Running Gore must be gated by atk_cd <= 0.0!");
+    assert_eq!(env_cd_blk.player.hp, 150.0);
 
     // 3c. Long charge stun uses exact integer ticks and is uncapped (39t charge -> 234t = 7.80s, NO 6.0s cap!).
     let mut env_st = ArenaEnv::new(cfg.clone(), 12);
@@ -2485,6 +2504,7 @@ fn codex_round1_fidelity_and_privacy_regressions() {
     e_chg.ag.x = -640.0;
     e_chg.ag.z = 562.0;
     e_chg.ag.state = AgState::Charge;
+    e_chg.ag.atk_cd = 0.0;
     e_chg.ag.target = AgTarget::Spider(820);
     e_chg.ag.charge_dx = 1.0;
     e_chg.ag.charge_dz = 0.0;
@@ -3602,6 +3622,7 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         e_esc.ag.x = -640.0;
         e_esc.ag.z = 562.0;
         e_esc.ag.state = AgState::Charge;
+        e_esc.ag.atk_cd = 0.0;
         e_esc.ag.charge_dx = 1.0;
         e_esc.ag.charge_dz = 0.0;
         e_esc.ag.charge_ticks = 6;
@@ -3622,6 +3643,7 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         e_cd.ag.x = -640.0;
         e_cd.ag.z = 562.0;
         e_cd.ag.state = AgState::Charge;
+        e_cd.ag.atk_cd = 0.0;
         e_cd.ag.charge_dx = 1.0;
         e_cd.ag.charge_dz = 0.0;
         e_cd.ag.charge_ticks = 6;
@@ -3863,5 +3885,208 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         env.arena.pillars[0].settle_ticks = 0;
         env.arena.pillars[0].obstacle_update_ticks = 7;
         assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.obstacle_update_ticks");
+    }
+}
+
+#[test]
+fn ag_charge_cooldown_pillar_sliding_and_run_cap_regressions() {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::zero();
+    cfg.spawn_spiders = false;
+
+    // 1. Off-center charge against a cooldown permanent pillar slides tangentially around
+    //    `PILLAR_PERM_AG_COLLIDE` without passing through or triggering a stun, preserves
+    //    charge heading, and continues straight East past the pillar.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 601);
+        env.shadow_pop_cd = 999.0;
+        env.arena.pillars.truncate(1); // Keep SW permanent pillar at (-646.07, 550.06)
+        env.arena.pillars[0].cooldown = 15.0;
+        let sw = env.arena.pillars[0].clone();
+        env.ag.x = sw.x - 6.0;
+        env.ag.z = sw.z + 1.0;
+        env.ag.state = AgState::Charge;
+        env.ag.atk_cd = 0.0;
+        env.ag.charge_dx = 1.0;
+        env.ag.charge_dz = 0.0;
+        env.ag.rot_rad = 0.0;
+        env.ag.charge_ticks = 0;
+        env.player.x = sw.x + 18.0; // Far East so charge does not overshoot or early-gore
+        env.player.z = sw.z + 1.0;
+
+        let mut max_z = env.ag.z;
+        let mut cleared_east = false;
+        let mut touched_slide = false;
+        for _ in 0..35 {
+            env.step_single_tick();
+            assert_eq!(
+                env.ag.state,
+                AgState::Charge,
+                "Sliding around a cooldown pillar must stay in Charge without stunning"
+            );
+            assert_eq!(env.ag.column_stuns, 0);
+            assert!((env.ag.charge_dx - 1.0).abs() < 1e-6 && env.ag.charge_dz.abs() < 1e-6);
+            assert!(env.ag.rot_rad.abs() < 1e-6, "Charge heading must remain constant while sliding");
+            let d = dst_ag_sim::arena::dist(env.ag.x, env.ag.z, sw.x, sw.z);
+            assert!(
+                d >= PILLAR_PERM_AG_COLLIDE - 1e-4,
+                "AG must never pass inside cooldown pillar capsule (d={d} < {PILLAR_PERM_AG_COLLIDE})"
+            );
+            if d <= PILLAR_PERM_AG_COLLIDE + 0.15 {
+                touched_slide = true;
+            }
+            max_z = max_z.max(env.ag.z);
+            if env.ag.x > sw.x + PILLAR_PERM_AG_COLLIDE {
+                cleared_east = true;
+                break;
+            }
+        }
+        assert!(touched_slide, "Expected AG to contact the cooldown pillar capsule");
+        assert!(max_z > sw.z + 2.5, "Expected tangential northward deflection around pillar (max_z={max_z})");
+        assert!(cleared_east, "Expected AG to slide past the east side of the cooldown pillar");
+    }
+
+    // 2. Dead-center head-on stall against a cooldown pillar stays pinned outside the capsule on
+    //    the approach side and exits cleanly into stopped Gore on exact tick `AG_CHARGE_MAX_TICKS` (105).
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 602);
+        env.shadow_pop_cd = 999.0;
+        env.arena.pillars.truncate(1);
+        env.arena.pillars[0].cooldown = 20.0;
+        let sw = env.arena.pillars[0].clone();
+        env.ag.x = sw.x - PILLAR_PERM_AG_COLLIDE - 0.10;
+        env.ag.z = sw.z;
+        env.ag.state = AgState::Charge;
+        env.ag.atk_cd = 0.0;
+        env.ag.charge_dx = 1.0;
+        env.ag.charge_dz = 0.0;
+        env.ag.rot_rad = 0.0;
+        env.ag.charge_ticks = 0;
+        env.player.x = sw.x + 15.0;
+        env.player.z = sw.z;
+
+        for tk in 1..AG_CHARGE_MAX_TICKS {
+            env.step_single_tick();
+            assert_eq!(
+                env.ag.state,
+                AgState::Charge,
+                "Head-on cooldown stall must stay in Charge before tick {AG_CHARGE_MAX_TICKS} (stopped at {tk})"
+            );
+            let d = dst_ag_sim::arena::dist(env.ag.x, env.ag.z, sw.x, sw.z);
+            assert!(
+                d >= PILLAR_PERM_AG_COLLIDE - 1e-4 && env.ag.x < sw.x,
+                "Head-on cooldown stall must stay pinned outside approach face (x={}, sw.x={}, d={d})",
+                env.ag.x,
+                sw.x
+            );
+        }
+        env.step_single_tick(); // Exact tick 105
+        assert_eq!(env.ag.state, AgState::Gore, "Head-on stall must exit into stopped Gore on exact tick 105");
+        assert_eq!(env.ag.atk_cd, 0.0, "Timeout run_stop Gore must not restart atk_cd");
+        assert_eq!(env.ag.column_stuns, 0);
+    }
+
+    // 3. Sliding around a cooldown permanent pillar into an adjacent ready cave-in pillar must
+    //    still trigger the ready pillar collision, shattering it and stunning AG.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 603);
+        env.shadow_pop_cd = 999.0;
+        env.arena.pillars.truncate(1);
+        env.arena.pillars[0].cooldown = 20.0;
+        let sw = env.arena.pillars[0].clone();
+        let mut rock = dst_ag_sim::arena::Pillar::falling_cavein(777, sw.x - 1.5, sw.z + 5.6);
+        rock.falling = false;
+        rock.falling_timer = 0.0;
+        rock.y = 0.0;
+        rock.barrier = true;
+        rock.player_passthrough = false;
+        rock.player_radius = PILLAR_FALLEN_PHYS_RADIUS;
+        env.arena.pillars.push(rock);
+
+        env.ag.x = sw.x - 5.2;
+        env.ag.z = sw.z + 1.8;
+        env.ag.state = AgState::Charge;
+        env.ag.atk_cd = 0.0;
+        env.ag.charge_dx = 1.0;
+        env.ag.charge_dz = 0.0;
+        env.ag.charge_ticks = 12;
+        env.player.x = sw.x + 18.0;
+        env.player.z = sw.z + 1.8;
+
+        for _ in 0..25 {
+            env.step_single_tick();
+            if env.ag.state == AgState::StunPre {
+                break;
+            }
+        }
+        assert_eq!(env.ag.state, AgState::StunPre, "Sliding around a cooldown pillar into a ready rock must stun AG");
+        assert_eq!(env.ag.column_stuns, 1);
+        assert!(
+            env.arena.pillars.iter().find(|p| p.id == 777).map_or(true, |p| p.breaking),
+            "Collided ready cave-in rock must shatter"
+        );
+    }
+
+    // 4. Ready permanent pillar slam projects AG onto the solid capsule surface instead of sinking inside.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 604);
+        env.shadow_pop_cd = 999.0;
+        let sw = env.arena.pillars[0].clone();
+        env.ag.x = sw.x + PILLAR_PERM_AG_COLLIDE + 0.15;
+        env.ag.z = sw.z;
+        env.ag.state = AgState::Charge;
+        env.ag.atk_cd = 0.0;
+        env.ag.charge_dx = -1.0;
+        env.ag.charge_dz = 0.0;
+        env.ag.charge_ticks = 15;
+        env.player.x = sw.x - 10.0;
+        env.player.z = sw.z;
+        env.step_single_tick();
+        assert_eq!(env.ag.state, AgState::StunPre);
+        let d = dst_ag_sim::arena::dist(env.ag.x, env.ag.z, sw.x, sw.z);
+        assert!(
+            d >= PILLAR_PERM_AG_COLLIDE - 1e-3,
+            "Ready permanent pillar slam must stop on the solid surface (d={d} < {PILLAR_PERM_AG_COLLIDE})"
+        );
+    }
+
+    // 5. Degenerate center-overlap fallback on a cooldown pillar pushes deterministically to the approach side.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 605);
+        env.arena.pillars.truncate(1);
+        env.arena.pillars[0].cooldown = 15.0;
+        let sw = env.arena.pillars[0].clone();
+        let (rx, rz) = env.arena.resolve_ag_cooldown_pillars(sw.x, sw.z, 1.0, 0.0);
+        assert!(rx.is_finite() && rz.is_finite());
+        assert!(
+            dst_ag_sim::arena::dist(rx, rz, sw.x, sw.z) >= PILLAR_PERM_AG_COLLIDE,
+            "Center overlap fallback must push outside cooldown pillar capsule"
+        );
+        assert!(rx < sw.x, "Center overlap fallback with +X charge must push back to approach side (-X)");
+    }
+
+    // 6. Spider-targeted charge is also gated by `atk_cd <= 0.0` (matches `chaseandram.lua TryAttack`).
+    {
+        let mut sp_cfg = cfg.clone();
+        sp_cfg.spawn_spiders = true;
+        let mut env = ArenaEnv::new(sp_cfg, 606);
+        env.shadow_pop_cd = 999.0;
+        env.arena.pillars.clear();
+        let mut sp = Spider::spawn_with_period(888, -636.5, 562.0, SpiderTarget::None, 5.0);
+        sp.drop_rem = 0.0;
+        env.spiders.push(sp);
+        env.ag.x = -640.0;
+        env.ag.z = 562.0;
+        env.ag.state = AgState::Charge;
+        env.ag.target = AgTarget::Spider(888);
+        env.ag.atk_cd = 0.5;
+        env.ag.charge_dx = 1.0;
+        env.ag.charge_dz = 0.0;
+        env.ag.charge_ticks = 6;
+        env.player.x = -620.0;
+        env.player.z = 578.0;
+        env.step_single_tick();
+        assert_eq!(env.ag.state, AgState::Charge, "Spider-targeted running Gore must be gated by atk_cd <= 0.0");
+        assert_eq!(env.spiders[0].hp, SPIDER_DROPPER_MAX_HP);
     }
 }

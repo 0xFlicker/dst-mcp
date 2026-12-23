@@ -396,6 +396,51 @@ impl Arena {
         self.clamp(nx, nz)
     }
 
+    /// Resolve solid 2D capsule collision against cooldown barrier pillars during `AgState::Charge`
+    /// (`minotaur.lua`: `recentlycharged` skips stun/quake callbacks, NOT `COLLISION.OBSTACLES`).
+    /// Slides AG tangentially around solid cooldown pillars while keeping its charge heading intact.
+    pub fn resolve_ag_cooldown_pillars(
+        &self,
+        x: f32,
+        z: f32,
+        fallback_dx: f32,
+        fallback_dz: f32,
+    ) -> (f32, f32) {
+        let (mut nx, mut nz) = self.clamp(x, z);
+        for _ in 0..2 {
+            for p in &self.pillars {
+                if !p.barrier || p.falling || p.breaking || p.cooldown <= 0.0 {
+                    continue;
+                }
+                let r = p.ag_collide_radius();
+                let dx = nx - p.x;
+                let dz = nz - p.z;
+                let d2 = dx * dx + dz * dz;
+                if d2 < r * r {
+                    let (ux, uz) = if d2 > 1e-12 {
+                        let d = d2.sqrt();
+                        (dx / d, dz / d)
+                    } else {
+                        let fl = fallback_dx.hypot(fallback_dz);
+                        if fl > 1e-6 {
+                            (-fallback_dx / fl, -fallback_dz / fl)
+                        } else if p.x > self.center_x {
+                            (-1.0, 0.0)
+                        } else {
+                            (1.0, 0.0)
+                        }
+                    };
+                    nx = p.x + ux * (r + 0.01);
+                    nz = p.z + uz * (r + 0.01);
+                }
+            }
+            let c = self.clamp(nx, nz);
+            nx = c.0;
+            nz = c.1;
+        }
+        (nx, nz)
+    }
+
     /// Distance from `(x, z)` along unit vector `(ux, uz)` until island edge or solid pillar.
     pub fn clearance_along(&self, x: f32, z: f32, ux: f32, uz: f32, max_dist: f32) -> f32 {
         let mut best = max_dist;
