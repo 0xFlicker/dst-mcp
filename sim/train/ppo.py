@@ -715,11 +715,12 @@ def train_ppo(
                         f"(kl_init_coef={kl_init_coef}) but lacks bc_ref_actor_state_dict"
                     )
             else:
-                bc_ref_actor = ActorNet(obs_dim=OBS_DIM, hidden_dim=hidden_dim, arch=arch).to(device)
-                bc_ref_actor.load_state_dict(ref_sd)
-                bc_ref_actor.eval()
-                for p in bc_ref_actor.parameters():
-                    p.requires_grad_(False)
+                with torch.random.fork_rng(devices=[]):
+                    bc_ref_actor = ActorNet(obs_dim=OBS_DIM, hidden_dim=hidden_dim, arch=arch).to(device)
+                    bc_ref_actor.load_state_dict(ref_sd)
+                    bc_ref_actor.eval()
+                    for p in bc_ref_actor.parameters():
+                        p.requires_grad_(False)
         print(
             f"[PPO:{run_name}] Resumed full training state from {resume_ckpt} "
             f"(arch={arch}, hidden={hidden_dim}, start_upd={start_update}, warmup={critic_warmup_updates}, "
