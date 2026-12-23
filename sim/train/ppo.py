@@ -825,22 +825,24 @@ def train_ppo(
     n_rand = num_envs - n_exact
 
     # Hybrid CPU-rollout shadow copy eliminates per-step host/device sync stalls on MPS/CUDA.
+    # Isolate shadow construction from global RNG so seeded rollouts stay identical to CPU mode (F-001).
     if hybrid_rollout:
-        rollout_model = ActorCritic(hidden_dim=hidden_dim, arch=arch).to(rollout_device)
-        rollout_model.eval()
-        for p in rollout_model.parameters():
-            p.requires_grad_(False)
-        _sync_module_weights(model, rollout_model)
-        if bc_ref_actor is not None and arch == "gru":
-            rollout_bc_ref: Optional[ActorNet] = ActorNet(
-                obs_dim=OBS_DIM, hidden_dim=hidden_dim, arch=arch
-            ).to(rollout_device)
-            rollout_bc_ref.eval()
-            for p in rollout_bc_ref.parameters():
+        with torch.random.fork_rng(devices=[]):
+            rollout_model = ActorCritic(hidden_dim=hidden_dim, arch=arch).to(rollout_device)
+            rollout_model.eval()
+            for p in rollout_model.parameters():
                 p.requires_grad_(False)
-            _sync_module_weights(bc_ref_actor, rollout_bc_ref)
-        else:
-            rollout_bc_ref = bc_ref_actor
+            _sync_module_weights(model, rollout_model)
+            if bc_ref_actor is not None and arch == "gru":
+                rollout_bc_ref: Optional[ActorNet] = ActorNet(
+                    obs_dim=OBS_DIM, hidden_dim=hidden_dim, arch=arch
+                ).to(rollout_device)
+                rollout_bc_ref.eval()
+                for p in rollout_bc_ref.parameters():
+                    p.requires_grad_(False)
+                _sync_module_weights(bc_ref_actor, rollout_bc_ref)
+            else:
+                rollout_bc_ref = bc_ref_actor
     else:
         rollout_model = model
         rollout_bc_ref = bc_ref_actor

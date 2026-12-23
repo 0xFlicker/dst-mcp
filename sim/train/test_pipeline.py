@@ -6,11 +6,13 @@ from __future__ import annotations
 import copy
 import ctypes
 import json
+import math
 import pickle
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
@@ -2805,6 +2807,13 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
         self.assertTrue(torch.equal(src_m.scale, dst_m.scale))
         _sync_module_weights(src_m, src_m)  # aliased no-op
 
+        # 2b. Verify isolated shadow construction preserves global CPU RNG state (F-001, runs on CPU-only hosts too).
+        torch.manual_seed(704)
+        rng_before = torch.random.get_rng_state().clone()
+        with torch.random.fork_rng(devices=[]):
+            _ = ActorCritic(hidden_dim=16, arch="gru")
+        self.assertTrue(torch.equal(rng_before, torch.random.get_rng_state()))
+
         # 3. Auto device resolution matches available accelerator.
         auto_dev, auto_roll = _resolve_devices("auto", "auto")
         if torch.cuda.is_available():
@@ -2834,11 +2843,30 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
                 for v in obj:
                     _assert_all_cpu(v)
 
-        # 4. Live end-to-end hybrid accelerator PPO (MLP + GRU w/ BC KL) + cross-device --resume (CPU <-> accel)
-        #    and pure on-device rollout ("train").
+        def _opt_steps(opt_sd: dict) -> list[int]:
+            return [int(st["step"].item()) for st in opt_sd["state"].values() if "step" in st]
+
+        def _assert_opt_restore_on_device(opt_sd: dict, target_dev: torch.device, model_params) -> None:
+            opt = torch.optim.Adam(model_params, lr=1e-4, eps=1e-5)
+            opt.load_state_dict(opt_sd)
+            self.assertGreater(len(opt.state), 0, "Expected non-empty Adam optimizer state")
+            src_states = list(opt_sd["state"].values())
+            for st, src_st in zip(opt.state.values(), src_states):
+                self.assertEqual(int(st["step"].item()), int(src_st["step"].item()))
+                self.assertEqual(st["step"].device.type, "cpu", "Non-capturable Adam step must stay on CPU")
+                for key in ("exp_avg", "exp_avg_sq"):
+                    self.assertEqual(st[key].device.type, target_dev.type)
+                    self.assertTrue(
+                        torch.allclose(st[key].cpu(), src_st[key].cpu(), atol=1e-6, rtol=0.0),
+                        f"Restored Adam {key} mismatch on {target_dev}",
+                    )
+
+        # 4. Live end-to-end hybrid accelerator PPO (MLP + GRU w/ active BC KL), cross-device --resume
+        #    with Adam continuity (F-004), pure on-device rollout, and RNG+weight parity (F-001, F-002, F-003).
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            # 4a. MLP hybrid train on accelerator (with critic warmup), verify portable CPU checkpoint, then resume on CPU.
+            # 4a. MLP hybrid train on accelerator (1 critic warmup + 1 full update, 2 epochs x 2 mbs = 4 steps/upd),
+            #     verify portable CPU checkpoint & Adam step continuity across accel -> CPU --resume (F-004).
             mlp_ckpt = train_ppo(
                 run_name="accel_mlp_hybrid",
                 arch="mlp",
@@ -2862,8 +2890,16 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
             raw_mlp = torch.load(td_p / "accel_mlp_hybrid" / "latest.pt", weights_only=True)
             _assert_all_cpu(raw_mlp)
             self.assertTrue(mlp_ckpt.is_file())
+            src_actor_steps = _opt_steps(raw_mlp["training_state"]["actor_opt"])
+            src_critic_steps = _opt_steps(raw_mlp["training_state"]["critic_opt"])
+            self.assertTrue(src_actor_steps and all(s == 4 for s in src_actor_steps), f"Expected actor step=4, got {src_actor_steps}")
+            self.assertTrue(src_critic_steps and all(s == 8 for s in src_critic_steps), f"Expected critic step=8, got {src_critic_steps}")
+            # Verify Adam state restores intact onto CPU with matching moments & CPU step tensor.
+            probe_cpu, _ = load_checkpoint(td_p / "accel_mlp_hybrid" / "latest.pt", device="cpu", load_critic=True)
+            _assert_opt_restore_on_device(raw_mlp["training_state"]["actor_opt"], torch.device("cpu"), probe_cpu.actor.parameters())
+            _assert_opt_restore_on_device(raw_mlp["training_state"]["critic_opt"], torch.device("cpu"), probe_cpu.critic.parameters())
 
-            # Resume accelerator checkpoint on CPU for update 3.
+            # Resume accelerator checkpoint on CPU for update 3 (+4 actor & +4 critic optimizer steps).
             train_ppo(
                 run_name="accel_mlp_res_cpu",
                 resume_ckpt=str(td_p / "accel_mlp_hybrid" / "latest.pt"),
@@ -2881,15 +2917,20 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
                 rollout_device_str="auto",
                 torch_threads=2,
             )
+            res_cpu_raw = torch.load(td_p / "accel_mlp_res_cpu" / "latest.pt", weights_only=True)
+            self.assertTrue(all(s == 8 for s in _opt_steps(res_cpu_raw["training_state"]["actor_opt"])))
+            self.assertTrue(all(s == 12 for s in _opt_steps(res_cpu_raw["training_state"]["critic_opt"])))
 
-            # 4b. GRU on CPU (with BC KL tether) -> cross-device --resume onto hybrid accelerator!
+            # 4b. GRU on CPU (with active BC KL tether across resumed updates) -> cross-device --resume onto
+            #     hybrid accelerator; verify Adam state continuity (F-004), active positive KL across updates 2 & 3,
+            #     non-zero reference hidden-state transfer, and measurable KL gradient effect (F-003).
             bc_gru = ActorNet(hidden_dim=16, arch="gru")
             bc_gru_p = td_p / "bc_gru.pt"
             save_checkpoint(bc_gru_p, bc_gru, metadata={"kind": "test_bc_gru"})
             train_ppo(
                 run_name="cpu_gru_seed",
                 init_bc=str(bc_gru_p),
-                total_steps=16,
+                total_steps=64,
                 num_envs=4,
                 num_threads=1,
                 rollout_len=4,
@@ -2897,6 +2938,7 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
                 num_minibatches=2,
                 critic_warmup_updates=0,
                 kl_init_coef=0.05,
+                kl_decay_frac=1.0,
                 eval_every=1,
                 eval_seeds=1,
                 seed=702,
@@ -2906,16 +2948,77 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
                 torch_threads=2,
                 stop_after_update=1,
             )
+            cpu_gru_raw = torch.load(td_p / "cpu_gru_seed" / "latest.pt", weights_only=True)
+            self.assertTrue(all(s == 2 for s in _opt_steps(cpu_gru_raw["training_state"]["actor_opt"])))
+            self.assertTrue(all(s == 2 for s in _opt_steps(cpu_gru_raw["training_state"]["critic_opt"])))
+            # Verify Adam state restores intact onto accelerator device with CPU step tensor and accel moments.
+            probe_acc, _ = load_checkpoint(td_p / "cpu_gru_seed" / "latest.pt", device=accel, load_critic=True)
+            _assert_opt_restore_on_device(cpu_gru_raw["training_state"]["actor_opt"], torch.device(accel), probe_acc.actor.parameters())
+            _assert_opt_restore_on_device(cpu_gru_raw["training_state"]["critic_opt"], torch.device(accel), probe_acc.critic.parameters())
+
+            # Spy on ActorNet.forward_sequence to prove reference hidden-state continuity across resumed updates.
+            orig_fwd_seq = ActorNet.forward_sequence
+            ref_seq_href_norms: list[float] = []
+
+            def _spy_fwd_seq(self_net, obs_seq, dones_seq=None, init_h=None):
+                if not next(self_net.parameters()).requires_grad and init_h is not None:
+                    self.assertEqual(init_h.device.type, accel)
+                    ref_seq_href_norms.append(float(init_h.detach().abs().max().item()))
+                return orig_fwd_seq(self_net, obs_seq, dones_seq, init_h)
+
+            with mock.patch.object(ActorNet, "forward_sequence", _spy_fwd_seq):
+                train_ppo(
+                    run_name="accel_gru_res",
+                    resume_ckpt=str(td_p / "cpu_gru_seed" / "latest.pt"),
+                    total_steps=64,
+                    num_envs=4,
+                    num_threads=1,
+                    rollout_len=4,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds=1,
+                    seed=702,
+                    out_dir=td_p,
+                    device_str=accel,
+                    rollout_device_str="auto",
+                    torch_threads=2,
+                )
+            raw_gru = torch.load(td_p / "accel_gru_res" / "latest.pt", weights_only=True)
+            _assert_all_cpu(raw_gru)
+            # 1 update on CPU (2 opt steps) + 3 updates on accel (6 opt steps) = 8 steps total.
+            self.assertTrue(all(s == 8 for s in _opt_steps(raw_gru["training_state"]["actor_opt"])))
+            self.assertTrue(all(s == 8 for s in _opt_steps(raw_gru["training_state"]["critic_opt"])))
+            gru_metrics = [
+                json.loads(line)
+                for line in (td_p / "accel_gru_res" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            # Updates 2 & 3 must have strictly positive scheduled KL (upd 4 decays to 0).
+            self.assertEqual([m["update"] for m in gru_metrics], [2, 3, 4])
+            self.assertGreater(gru_metrics[0]["kl_coef"], 0.03)
+            self.assertGreater(gru_metrics[1]["kl_coef"], 0.01)
+            # 2 minibatches on upd 2 + 2 minibatches on upd 3 = 4 reference forward_sequence calls,
+            # and upd 3's carried-over reference hidden states must be strictly nonzero!
+            self.assertEqual(len(ref_seq_href_norms), 4, f"Expected 4 active BC KL ref calls, got {len(ref_seq_href_norms)}")
+            self.assertTrue(all(math.isfinite(v) for v in ref_seq_href_norms))
+            self.assertGreater(max(ref_seq_href_norms[2:]), 1e-4, f"Expected nonzero carried-over ref h on upd 3, got {ref_seq_href_norms}")
+
+            # Confirm active KL actually shifts accelerator GRU gradients vs a zero-KL control from the same checkpoint.
+            no_kl_ckpt_p = td_p / "cpu_gru_seed_nokl.pt"
+            nokl_payload = copy.deepcopy(cpu_gru_raw)
+            nokl_payload["training_state"]["kl_init_coef"] = 0.0
+            torch.save(nokl_payload, no_kl_ckpt_p)
             train_ppo(
-                run_name="accel_gru_res",
-                resume_ckpt=str(td_p / "cpu_gru_seed" / "latest.pt"),
-                total_steps=32,
+                run_name="accel_gru_res_nokl",
+                resume_ckpt=str(no_kl_ckpt_p),
+                total_steps=64,
                 num_envs=4,
                 num_threads=1,
                 rollout_len=4,
                 ppo_epochs=1,
                 num_minibatches=2,
-                eval_every=2,
+                eval_every=4,
                 eval_seeds=1,
                 seed=702,
                 out_dir=td_p,
@@ -2923,8 +3026,13 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
                 rollout_device_str="auto",
                 torch_threads=2,
             )
-            raw_gru = torch.load(td_p / "accel_gru_res" / "latest.pt", weights_only=True)
-            _assert_all_cpu(raw_gru)
+            m_gru_kl, _ = load_checkpoint(td_p / "accel_gru_res" / "latest.pt", device="cpu", load_critic=False)
+            m_gru_nokl, _ = load_checkpoint(td_p / "accel_gru_res_nokl" / "latest.pt", device="cpu", load_critic=False)
+            kl_weight_effect = max(
+                float((p1 - p2).abs().max().item())
+                for p1, p2 in zip(m_gru_kl.actor.parameters(), m_gru_nokl.actor.parameters())
+            )
+            self.assertGreater(kl_weight_effect, 1e-6, "Active BC KL on accelerator GRU must alter updated actor weights")
 
             # 4c. Pure on-device rollout ("train") smoke check.
             train_ppo(
@@ -2947,31 +3055,86 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
                 torch_threads=2,
             )
 
-            # 4d. CPU vs hybrid accelerator numerical parity (same seed & rollout -> matching updated weights).
+            # 4d. CPU vs hybrid accelerator RNG preservation, trajectory/permutation identity,
+            #     post-update shadow sync, and calibrated numerical parity (F-001, F-002).
             init_m = ActorCritic(hidden_dim=16, arch="mlp")
             init_p = td_p / "parity_init.pt"
             save_checkpoint(init_p, init_m, metadata={"kind": "parity_init"})
+            traces: dict[str, dict[str, list[torch.Tensor]]] = {}
+            orig_rollout_step = ActorCritic.rollout_step
+            orig_randperm = torch.randperm
+
             for run_lbl, dev_s in [("parity_cpu", "cpu"), ("parity_accel", accel)]:
-                train_ppo(
-                    run_name=run_lbl,
-                    init_ckpt=str(init_p),
-                    total_steps=16,
-                    num_envs=4,
-                    num_threads=1,
-                    rollout_len=2,
-                    ppo_epochs=2,
-                    num_minibatches=2,
-                    critic_warmup_updates=0,
-                    eval_every=2,
-                    eval_seeds=1,
-                    seed=704,
-                    out_dir=td_p,
-                    device_str=dev_s,
-                    rollout_device_str="auto",
-                    torch_threads=2,
+                rec: dict[str, list[torch.Tensor]] = {"acts": [], "logps": [], "vals": [], "perms": []}
+
+                def _spy_rollout(self_ac, obs, extra, mm, vm, ha, hc):
+                    out = orig_rollout_step(self_ac, obs, extra, mm, vm, ha, hc)
+                    rec["acts"].append(torch.stack([out[0].detach().cpu(), out[1].detach().cpu()], dim=0))
+                    rec["logps"].append(out[2].detach().cpu().clone())
+                    rec["vals"].append(out[3].detach().cpu().clone())
+                    return out
+
+                def _spy_perm(n, *args, **kwargs):
+                    p = orig_randperm(n, *args, **kwargs)
+                    rec["perms"].append(p.detach().cpu().clone())
+                    return p
+
+                with mock.patch.object(ActorCritic, "rollout_step", _spy_rollout), mock.patch.object(
+                    torch, "randperm", _spy_perm
+                ):
+                    train_ppo(
+                        run_name=run_lbl,
+                        init_ckpt=str(init_p),
+                        total_steps=16,
+                        num_envs=4,
+                        num_threads=1,
+                        rollout_len=2,
+                        ppo_epochs=2,
+                        num_minibatches=2,
+                        lr=1e-3,
+                        lr_end=1e-3,
+                        critic_warmup_updates=0,
+                        eval_every=2,
+                        eval_seeds=1,
+                        seed=704,
+                        out_dir=td_p,
+                        device_str=dev_s,
+                        rollout_device_str="auto",
+                        torch_threads=2,
+                    )
+                traces[run_lbl] = rec
+
+            # F-001: Identical seeded rollout actions AND minibatch permutations across update 1 and update 2!
+            self.assertEqual(len(traces["parity_cpu"]["acts"]), 4)
+            for step_i in range(4):
+                self.assertTrue(
+                    torch.equal(traces["parity_cpu"]["acts"][step_i], traces["parity_accel"]["acts"][step_i]),
+                    f"Seeded rollout actions diverged at step {step_i} (RNG or shadow sync bug)",
                 )
+            self.assertEqual(len(traces["parity_cpu"]["perms"]), len(traces["parity_accel"]["perms"]))
+            for pi, (p_c, p_a) in enumerate(zip(traces["parity_cpu"]["perms"], traces["parity_accel"]["perms"])):
+                self.assertTrue(torch.equal(p_c, p_a), f"Minibatch permutation diverged at epoch {pi}")
+
+            # F-002: Update-2 rollout logps & values must match CPU tightly AND differ from stale init weights
+            #        (proving _sync_module_weights updated the CPU rollout shadow after update 1).
+            for step_i in (2, 3):
+                lp_diff = float((traces["parity_cpu"]["logps"][step_i] - traces["parity_accel"]["logps"][step_i]).abs().max().item())
+                val_diff = float((traces["parity_cpu"]["vals"][step_i] - traces["parity_accel"]["vals"][step_i]).abs().max().item())
+                self.assertLess(lp_diff, 1e-4, f"Update-2 rollout logp diverged (stale shadow?): {lp_diff}")
+                self.assertLess(val_diff, 1e-4, f"Update-2 rollout value diverged (stale shadow?): {val_diff}")
+
+            # Calibrated parameter-delta parity: both actor and critic must move measurably from init
+            # and match CPU within <= 2% of actual movement (and <= 1e-4 absolute).
             m_cpu, _ = load_checkpoint(td_p / "parity_cpu" / "latest.pt", device="cpu", load_critic=True)
             m_acc, _ = load_checkpoint(td_p / "parity_accel" / "latest.pt", device="cpu", load_critic=True)
+            moved_actor = max(
+                float((p1 - p2).abs().max().item())
+                for p1, p2 in zip(init_m.actor.parameters(), m_acc.actor.parameters())
+            )
+            moved_critic = max(
+                float((p1 - p2).abs().max().item())
+                for p1, p2 in zip(init_m.critic.parameters(), m_acc.critic.parameters())
+            )
             max_actor_diff = max(
                 float((p1 - p2).abs().max().item())
                 for p1, p2 in zip(m_cpu.actor.parameters(), m_acc.actor.parameters())
@@ -2980,13 +3143,10 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
                 float((p1 - p2).abs().max().item())
                 for p1, p2 in zip(m_cpu.critic.parameters(), m_acc.critic.parameters())
             )
-            moved_from_init = max(
-                float((p1 - p2).abs().max().item())
-                for p1, p2 in zip(init_m.actor.parameters(), m_acc.actor.parameters())
-            )
-            self.assertGreater(moved_from_init, 1e-6, "Hybrid accelerator PPO must actually update actor weights")
-            self.assertLess(max_actor_diff, 5e-3, f"CPU vs {accel} actor parity diverged: {max_actor_diff}")
-            self.assertLess(max_critic_diff, 5e-3, f"CPU vs {accel} critic parity diverged: {max_critic_diff}")
+            self.assertGreater(moved_actor, 1e-3, f"Expected measurable actor update, got {moved_actor}")
+            self.assertGreater(moved_critic, 1e-3, f"Expected measurable critic update, got {moved_critic}")
+            self.assertLess(max_actor_diff, min(1e-4, moved_actor * 0.02), f"CPU vs {accel} actor parity: diff={max_actor_diff} vs move={moved_actor}")
+            self.assertLess(max_critic_diff, min(1e-4, moved_critic * 0.02), f"CPU vs {accel} critic parity: diff={max_critic_diff} vs move={moved_critic}")
 
     def test_quantize_dir(self) -> None:
         self.assertEqual(quantize_dir(0.0, 0.0), 0)
