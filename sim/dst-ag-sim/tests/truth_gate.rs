@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x7f9a_2997_9bbc_b10b;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0xb468_db85_b76a_55fc;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)

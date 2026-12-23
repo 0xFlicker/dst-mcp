@@ -2363,11 +2363,22 @@ function ruleDecls(cssText, sel) {
   return parseDecls(m[1]);
 }
 function mediaRuleDecls(cssText, maxW, sel) {
+  const hdr = new RegExp('@media\\s*\\(max-width:\\s*' + maxW + 'px\\)\\s*\\{', 'g');
   const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp('@media\\s*\\(max-width:\\s*' + maxW + 'px\\)\\s*\\{[\\s\\S]*?' + esc + '\\s*\\{([^}]*)\\}');
-  const m = cssText.match(re);
-  if (!m) throw new Error(`Missing @media (max-width: ${maxW}px) rule for ${sel}`);
-  return parseDecls(m[1]);
+  let m;
+  while ((m = hdr.exec(cssText)) !== null) {
+    let i = m.index + m[0].length;
+    let depth = 1;
+    while (i < cssText.length && depth > 0) {
+      if (cssText[i] === '{') depth += 1;
+      else if (cssText[i] === '}') depth -= 1;
+      i += 1;
+    }
+    const body = cssText.slice(m.index + m[0].length, i - 1);
+    const sm = body.match(new RegExp('(?:^|[}\\s])' + esc + '\\s*\\{([^}]*)\\}'));
+    if (sm) return parseDecls(sm[1]);
+  }
+  throw new Error(`Missing @media (max-width: ${maxW}px) rule for ${sel}`);
 }
 function parsePx(val) {
   const m = String(val || '').match(/^(\d+(?:\.\d+)?)px$/);
@@ -2393,7 +2404,29 @@ const fixedMetaNarrowH = parsePx(metaNarrowDecls.get('height'));
 if (fixedMetaNarrowH < 64) throw new Error('Narrow .meta-row must reserve 4-line fixed height >= 64px');
 const barsNarrowDecls = mediaRuleDecls(css, 720, '.bars');
 if (barsNarrowDecls.get('grid-template-columns') !== '1fr 1fr') {
-  throw new Error('Narrow .bars must switch to 2-column grid to avoid value truncation');
+  throw new Error('Narrow .bars must switch to 2-column grid at <= 720px to avoid value truncation');
+}
+const barsTinyDecls = mediaRuleDecls(css, 440, '.bars');
+if (barsTinyDecls.get('grid-template-columns') !== '1fr') {
+  throw new Error('Very narrow .bars must switch to 1-column grid at <= 440px to fit AG dist 12.3u');
+}
+const canvasTinyDecls = mediaRuleDecls(css, 440, '.canvas-wrap');
+if (parsePx(canvasTinyDecls.get('min-height')) > 110 || parsePx(canvasTinyDecls.get('min-height')) < 80) {
+  throw new Error('Very narrow .canvas-wrap must lower min-height to keep HUD visible on 320x740 displays');
+}
+const paneDecls = ruleDecls(css, '.pane');
+if (paneDecls.get('overflow-y') !== 'auto') {
+  throw new Error('.pane must set overflow-y:auto so short displays never clip metadata or scrubber controls');
+}
+for (const vw of [320, 440, 441, 560, 720, 721, 1280]) {
+  const barsInnerW = vw / 2 - 34;
+  const cols = vw <= 440 ? 1 : (vw <= 720 ? 2 : 4);
+  const stdBarW = cols === 1 ? barsInnerW : (cols === 2 ? (barsInnerW - 8) / 2 : (barsInnerW - 24) / 4.15);
+  const agBarW = cols === 4 ? stdBarW * 1.15 : stdBarW;
+  // Longest standard label 'HUN 150/150' ~64px, heuristic trace 'AG dist 12.3u' ~76px (10px mono + 4px gap).
+  if (stdBarW < 68 || agBarW < 80) {
+    throw new Error(`Bar width too narrow at vw=${vw}px (cols=${cols}): std=${stdBarW.toFixed(1)}px ag=${agBarW.toFixed(1)}px`);
+  }
 }
 const barLblDecls = ruleDecls(css, '.bar-lbl');
 if (barLblDecls.get('white-space') !== 'nowrap') throw new Error('.bar-lbl must prevent line wrap');

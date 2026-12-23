@@ -31,7 +31,9 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   projection on ready permanent pillar slams), `atk_cd`-gated 4.10u running `Gore`
 ///   (`minotaur.lua` `SetRange(3.6, 4.6)` + `chaseandram.lua` `combat:TryAttack()`), and
 ///   105-tick (3.5s) max `Charge` run duration (`5.0s MAX_CHASE_TIME - 1.5s paw_loop`).
-pub const SIM_SEMANTICS_REV: u32 = 5;
+/// - rev 6: resolve solid cooldown-pillar contact before testing ready cave-in/pillar hits
+///   so simultaneous contact never leaves AG embedded in a solid cooldown pillar.
+pub const SIM_SEMANTICS_REV: u32 = 6;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
