@@ -132,27 +132,8 @@ class SimConfigSpec:
 _LIB_CACHE: dict[Path, ctypes.CDLL] = {}
 
 
-def load_sim_lib(lib_path: Optional[Path] = None) -> ctypes.CDLL:
-    path = Path(lib_path) if lib_path is not None else _default_lib_path()
-    path = path.resolve()
-    if path in _LIB_CACHE:
-        return _LIB_CACHE[path]
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Compiled Rust simulator library not found at {path}. "
-            "Build it with: cargo build --release --manifest-path sim/dst-ag-sim/Cargo.toml"
-        )
-    lib = ctypes.CDLL(str(path))
-
-    # Schema & ABI lock symbols
-    lib.dst_sim_abi_version.restype = ctypes.c_uint32
-    lib.dst_sim_obs_dim.restype = ctypes.c_uint32
-    lib.dst_sim_critic_extra_dim.restype = ctypes.c_uint32
-    lib.dst_sim_move_actions.restype = ctypes.c_uint32
-    lib.dst_sim_verb_actions.restype = ctypes.c_uint32
-    lib.dst_sim_obs_schema_hash.restype = ctypes.c_uint64
-    lib.dst_sim_engine_fingerprint.restype = ctypes.c_uint64
-
+def _validate_sim_lib(lib: object) -> None:
+    """Validate ABI version, dimensions, and Truth Gate #6 schema/engine hashes."""
     abi = lib.dst_sim_abi_version()
     obs_dim = lib.dst_sim_obs_dim()
     c_dim = lib.dst_sim_critic_extra_dim()
@@ -175,6 +156,41 @@ def load_sim_lib(lib_path: Optional[Path] = None) -> ctypes.CDLL:
             f"expected=(obs_schema={EXPECTED_OBS_SCHEMA_HASH:016x}, fingerprint={EXPECTED_ENGINE_FINGERPRINT:016x}). "
             "Rebuild libdst_ag_sim or update pinned hashes intentionally."
         )
+
+
+def _alloc_fixed_buffer(ctype, shape: tuple[int, ...], dtype) -> tuple[ctypes.Array, np.ndarray]:
+    """Allocate a fixed-size ctypes array and a non-owning NumPy view over it.
+    Neither the view nor any `.base` ancestor can be resized via ndarray.resize(refcheck=False)."""
+    n_elems = 1
+    for dim in shape:
+        n_elems *= dim
+    raw = (ctype * n_elems)()
+    arr = np.frombuffer(raw, dtype=dtype).reshape(shape)
+    return raw, arr
+
+
+def load_sim_lib(lib_path: Optional[Path] = None) -> ctypes.CDLL:
+    path = Path(lib_path) if lib_path is not None else _default_lib_path()
+    path = path.resolve()
+    if path in _LIB_CACHE:
+        return _LIB_CACHE[path]
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Compiled Rust simulator library not found at {path}. "
+            "Build it with: cargo build --release --manifest-path sim/dst-ag-sim/Cargo.toml"
+        )
+    lib = ctypes.CDLL(str(path))
+
+    # Schema & ABI lock symbols
+    lib.dst_sim_abi_version.restype = ctypes.c_uint32
+    lib.dst_sim_obs_dim.restype = ctypes.c_uint32
+    lib.dst_sim_critic_extra_dim.restype = ctypes.c_uint32
+    lib.dst_sim_move_actions.restype = ctypes.c_uint32
+    lib.dst_sim_verb_actions.restype = ctypes.c_uint32
+    lib.dst_sim_obs_schema_hash.restype = ctypes.c_uint64
+    lib.dst_sim_engine_fingerprint.restype = ctypes.c_uint64
+
+    _validate_sim_lib(lib)
 
     # VecEnv signatures
     lib.dst_vec_env_create.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(CSimConfig)]
@@ -334,31 +350,46 @@ class ArenaVecEnv:
         if not self._handle:
             raise RuntimeError(f"dst_vec_env_create failed for num_envs={num_envs}, cfg={self.config}")
 
-        # Pre-allocated private contiguous zero-copy backing buffers (never exposed as replaceable attributes)
-        self._obs = np.zeros((self.num_envs, OBS_DIM), dtype=np.float32)
-        self._critic_extra = (
-            np.zeros((self.num_envs, CRITIC_EXTRA_DIM), dtype=np.float32)
-            if self.with_critic_extra
-            else None
+        # Pre-allocated fixed-size ctypes backing storage wrapped by non-owning NumPy views.
+        # Because the underlying owner is a fixed-size ctypes Array (not an owning ndarray),
+        # neither `.resize(refcheck=False)` nor `.base.resize(refcheck=False)` can shrink or
+        # relocate the native buffers passed to Rust.
+        self._obs_raw, self._obs_view = _alloc_fixed_buffer(
+            ctypes.c_float, (self.num_envs, OBS_DIM), np.float32
         )
-        self._move_mask = np.zeros((self.num_envs, MOVE_ACTIONS), dtype=np.uint8)
-        self._verb_mask = np.zeros((self.num_envs, VERB_ACTIONS), dtype=np.uint8)
-        self._rewards = np.zeros((self.num_envs,), dtype=np.float32)
-        self._dones = np.zeros((self.num_envs,), dtype=np.uint8)
-        self._outcomes = np.zeros((self.num_envs,), dtype=np.uint8)
-        # Non-owning views prevent caller `.resize()` and keep backing buffers pinned.
-        self._obs_view = self._obs.view()
-        self._critic_extra_view = self._critic_extra.view() if self._critic_extra is not None else None
-        self._move_mask_view = self._move_mask.view()
-        self._verb_mask_view = self._verb_mask.view()
-        self._rewards_view = self._rewards.view()
-        self._dones_view = self._dones.view()
-        self._outcomes_view = self._outcomes.view()
+        if self.with_critic_extra:
+            self._critic_extra_raw, self._critic_extra_view = _alloc_fixed_buffer(
+                ctypes.c_float, (self.num_envs, CRITIC_EXTRA_DIM), np.float32
+            )
+        else:
+            self._critic_extra_raw = None
+            self._critic_extra_view = None
+        self._move_mask_raw, self._move_mask_view = _alloc_fixed_buffer(
+            ctypes.c_uint8, (self.num_envs, MOVE_ACTIONS), np.uint8
+        )
+        self._verb_mask_raw, self._verb_mask_view = _alloc_fixed_buffer(
+            ctypes.c_uint8, (self.num_envs, VERB_ACTIONS), np.uint8
+        )
+        self._rewards_raw, self._rewards_view = _alloc_fixed_buffer(
+            ctypes.c_float, (self.num_envs,), np.float32
+        )
+        self._dones_raw, self._dones_view = _alloc_fixed_buffer(
+            ctypes.c_uint8, (self.num_envs,), np.uint8
+        )
+        self._outcomes_raw, self._outcomes_view = _alloc_fixed_buffer(
+            ctypes.c_uint8, (self.num_envs,), np.uint8
+        )
 
         self._stats_buf = (CEpisodeStats * self.num_envs)()
-        self._seeds_buf = np.zeros((self.num_envs,), dtype=np.uint64)
-        self._move_in = np.zeros((self.num_envs,), dtype=np.uint8)
-        self._verb_in = np.zeros((self.num_envs,), dtype=np.uint8)
+        self._seeds_raw, self._seeds_buf = _alloc_fixed_buffer(
+            ctypes.c_uint64, (self.num_envs,), np.uint64
+        )
+        self._move_in_raw, self._move_in = _alloc_fixed_buffer(
+            ctypes.c_uint8, (self.num_envs,), np.uint8
+        )
+        self._verb_in_raw, self._verb_in = _alloc_fixed_buffer(
+            ctypes.c_uint8, (self.num_envs,), np.uint8
+        )
 
     @property
     def obs(self) -> np.ndarray:
@@ -389,9 +420,21 @@ class ArenaVecEnv:
         return self._outcomes_view
 
     def _critic_ptr(self):
-        if self._critic_extra is None:
+        if self._critic_extra_raw is None:
             return ctypes.POINTER(ctypes.c_float)()
-        return self._critic_extra.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        return self._critic_extra_raw
+
+    def _verify_backing_capacities(self) -> None:
+        if len(self._obs_raw) != self.num_envs * OBS_DIM:
+            raise RuntimeError("Native obs buffer capacity invariant violated")
+        if self._critic_extra_raw is not None and len(self._critic_extra_raw) != self.num_envs * CRITIC_EXTRA_DIM:
+            raise RuntimeError("Native critic_extra buffer capacity invariant violated")
+        if len(self._move_mask_raw) != self.num_envs * MOVE_ACTIONS:
+            raise RuntimeError("Native move_mask buffer capacity invariant violated")
+        if len(self._verb_mask_raw) != self.num_envs * VERB_ACTIONS:
+            raise RuntimeError("Native verb_mask buffer capacity invariant violated")
+        if len(self._rewards_raw) != self.num_envs or len(self._dones_raw) != self.num_envs or len(self._outcomes_raw) != self.num_envs:
+            raise RuntimeError("Native scalar output buffer capacity invariant violated")
 
     def set_dense_reward_scale(self, scale: float) -> None:
         with self._lock:
@@ -408,14 +451,15 @@ class ArenaVecEnv:
         with self._lock:
             if not self._handle:
                 raise RuntimeError("ArenaVecEnv is closed")
+            self._verify_backing_capacities()
             np.copyto(self._seeds_buf, arr)
             rc = self.lib.dst_vec_env_reset(
                 self._handle,
-                self._seeds_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
-                self._obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self._seeds_raw,
+                self._obs_raw,
                 self._critic_ptr(),
-                self._move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self._verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._move_mask_raw,
+                self._verb_mask_raw,
             )
             if rc != 0:
                 raise RuntimeError(f"dst_vec_env_reset failed: rc={rc}")
@@ -443,29 +487,30 @@ class ArenaVecEnv:
         with self._lock:
             if not self._handle:
                 raise RuntimeError("ArenaVecEnv is closed")
+            self._verify_backing_capacities()
             np.copyto(self._move_in, m_arr)
             np.copyto(self._verb_in, v_arr)
 
             stats_ptr = self._stats_buf if collect_stats else ctypes.POINTER(CEpisodeStats)()
             rc = self.lib.dst_vec_env_step(
                 self._handle,
-                self._move_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self._verb_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self._obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self._move_in_raw,
+                self._verb_in_raw,
+                self._obs_raw,
                 self._critic_ptr(),
-                self._rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                self._dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self._outcomes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self._move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                self._verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._rewards_raw,
+                self._dones_raw,
+                self._outcomes_raw,
+                self._move_mask_raw,
+                self._verb_mask_raw,
                 stats_ptr,
             )
             if rc != 0:
                 raise RuntimeError(f"dst_vec_env_step failed: rc={rc}")
 
             finished_stats: list[dict] = []
-            if collect_stats and np.any(self._dones):
-                done_indices = np.nonzero(self._dones)[0]
+            if collect_stats and np.any(self._dones_view):
+                done_indices = np.nonzero(self._dones_view)[0]
                 for idx in done_indices:
                     st = self._stats_buf[int(idx)]
                     if st.finished:

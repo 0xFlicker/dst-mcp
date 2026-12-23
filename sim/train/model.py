@@ -432,6 +432,25 @@ def load_checkpoint(
     return model, dict(ckpt.get("metadata") or {})
 
 
+REQUIRED_RESUME_KEYS = (
+    "update",
+    "global_steps",
+    "num_envs",
+    "rollout_len",
+    "critic_warmup_updates",
+    "allow_critic_only",
+    "kl_init_coef",
+    "kl_decay_frac",
+    "lr",
+    "lr_end",
+    "ent_move_coef",
+    "ent_verb_coef",
+    "ent_end_mult",
+    "actor_opt",
+    "critic_opt",
+)
+
+
 def load_checkpoint_with_training_state(
     path: Path | str,
     device: torch.device | str = "cpu",
@@ -456,7 +475,7 @@ def load_checkpoint_with_training_state(
                 f"Checkpoint {path} lacks full critic/training_state required for --resume; "
                 f"use --init-ckpt for a weights-only warm start."
             )
-        missing = [k for k in ("update", "global_steps", "actor_opt", "critic_opt") if k not in ts]
+        missing = [k for k in REQUIRED_RESUME_KEYS if k not in ts]
         if missing:
             raise ValueError(
                 f"Checkpoint {path} training_state is missing required keys {missing} for --resume; "

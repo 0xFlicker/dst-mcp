@@ -18,6 +18,11 @@
 pub const ENGINE_NAME: &str = "dst-ag-sim";
 pub const ENGINE_VERSION: &str = "0.2.0";
 pub const DST_TARGET_BUILD: &str = "768736";
+/// Monotonic simulator transition-semantics revision mixed into `engine_fingerprint()`.
+/// Bump whenever transition logic changes even if numeric constants in `config.rs` do not:
+/// - rev 2: build 768736 AttackAg pursuit, flinch retreat cancel, pure-STOP chain cancel,
+///   zero-direction verb stop, and Condvar worker-pool panic recovery.
+pub const SIM_SEMANTICS_REV: u32 = 2;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -533,6 +538,7 @@ pub fn engine_fingerprint() -> u64 {
         *h ^= v;
         *h = h.wrapping_mul(0x0100_0000_01b3);
     };
+    mix(&mut h, SIM_SEMANTICS_REV as u64);
     mix(&mut h, TICK_RATE_HZ as u64);
     mix(&mut h, TICKS_PER_ACTION as u64);
     mix(&mut h, OBS_DIM as u64);

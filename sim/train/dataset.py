@@ -396,6 +396,8 @@ def _build_segment_transitions(
     glow_rem = 0.0
     pending_glow_eat_until_t = -99.0
     pending_toss: Optional[tuple[float, float, float]] = None  # (tx, tz, expire_t)
+    pending_pickup_torch: Optional[tuple[float, float, float]] = None  # (tx, tz, expire_t)
+    pending_craft_torch_until_t = -99.0
     prev_glow_cnt: Optional[int] = None
     prev_torch_cnt: Optional[int] = None
     ground_torches: list[dict] = []  # confirmed tossed torches: {"x", "z", "rem", "land_t"}
@@ -529,27 +531,43 @@ def _build_segment_transitions(
         skin_cnt = int(p.get("skin_cnt", 0) or 0)
 
         # Confirm glowberry consumption, torch toss, and torch pickup from recorded inventory deltas
-        # so interrupted/rejected RPCs never manufacture phantom lights or visibility.
+        # paired with matching pending actions and state checks so interrupted/rejected RPCs,
+        # nearby torch crafting, or fuel burnout during windup never corrupt lighting or masks.
         if prev_glow_cnt is not None and glow_cnt < prev_glow_cnt and t <= pending_glow_eat_until_t:
             glow_rem = GLOWBERRY_DURATION_SECS
             pending_glow_eat_until_t = -99.0
         elif t > pending_glow_eat_until_t:
             pending_glow_eat_until_t = -99.0
 
-        if prev_torch_cnt is not None and torch_cnt < prev_torch_cnt and pending_toss is not None and t <= pending_toss[2]:
-            tx_p, tz_p, _ = pending_toss
-            ground_torches.append({"x": tx_p, "z": tz_p, "rem": 150.0, "land_t": t + 0.35})
-            pending_toss = None
+        if prev_torch_cnt is not None and torch_cnt < prev_torch_cnt:
+            if pending_toss is not None and t <= pending_toss[2]:
+                # In DST `throw_keep_equip`, Frame-7 release decrements `torch_cnt` while Wilson remains
+                # busy in throw recovery (Frames 7..14). Fuel expiration during windup cancels `short_action`
+                # (`p_busy=False`), and flinch sets `p_anim="hit"` — neither places a ground torch.
+                if p_busy and p_anim != "hit":
+                    tx_p, tz_p, _ = pending_toss
+                    ground_torches.append({"x": tx_p, "z": tz_p, "rem": 150.0, "land_t": t + 0.35})
+                pending_toss = None
         elif pending_toss is not None and t > pending_toss[2]:
             pending_toss = None
 
-        if prev_torch_cnt is not None and torch_cnt > prev_torch_cnt and ground_torches:
-            best_i = min(
-                range(len(ground_torches)),
-                key=lambda gi: math.hypot(ground_torches[gi]["x"] - px, ground_torches[gi]["z"] - pz),
-            )
-            if math.hypot(ground_torches[best_i]["x"] - px, ground_torches[best_i]["z"] - pz) <= 4.5:
-                ground_torches.pop(best_i)
+        if prev_torch_cnt is not None and torch_cnt > prev_torch_cnt:
+            if t <= pending_craft_torch_until_t:
+                # Completed a torch craft — do NOT remove any nearby ground torch.
+                pending_craft_torch_until_t = -99.0
+            elif pending_pickup_torch is not None and t <= pending_pickup_torch[2] and ground_torches:
+                ptx, ptz, _ = pending_pickup_torch
+                best_i = min(
+                    range(len(ground_torches)),
+                    key=lambda gi: math.hypot(ground_torches[gi]["x"] - ptx, ground_torches[gi]["z"] - ptz),
+                )
+                if math.hypot(ground_torches[best_i]["x"] - ptx, ground_torches[best_i]["z"] - ptz) <= 4.5:
+                    ground_torches.pop(best_i)
+                pending_pickup_torch = None
+        if pending_pickup_torch is not None and t > pending_pickup_torch[2]:
+            pending_pickup_torch = None
+        if t > pending_craft_torch_until_t:
+            pending_craft_torch_until_t = -99.0
 
         # Solid pillars for clearance_8dir + obs
         pillars_raw = fr.get("pillars") or []
@@ -975,6 +993,7 @@ def _build_segment_transitions(
                     walk_dest_set_t = t
                     cur_move_dir = quantize_dir(dest_x - px, dest_z - pz)
                     bin_move = cur_move_dir
+                    bin_direct_walk = False
                     cancel_held_attack()
             elif rname in ("StopWalking", "StopAllControls"):
                 walk_dest = None
@@ -1012,6 +1031,14 @@ def _build_segment_transitions(
                     tx = float(rpc.get("x", px))
                     tz = float(rpc.get("z", pz))
                     pending_toss = (tx, tz, t + 1.2)
+                elif v_id == V_PICKUP_TORCH:
+                    tx = float(rpc.get("x", px)) if rpc.get("x") is not None else px
+                    tz = float(rpc.get("z", pz)) if rpc.get("z") is not None else pz
+                    pending_pickup_torch = (tx, tz, t + 1.5)
+                    pending_craft_torch_until_t = -99.0
+                elif v_id == V_CRAFT_TORCH:
+                    pending_craft_torch_until_t = t + 2.0
+                    pending_pickup_torch = None
 
         prev_px, prev_pz, prev_t = px, pz, t
         prev_glow_cnt = glow_cnt
@@ -1025,7 +1052,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v5".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v6".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())

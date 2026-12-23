@@ -239,20 +239,28 @@ def train_ppo(
         assert resumed_ts is not None
         arch = model.arch
         hidden_dim = model.hidden_dim
+        saved_ne = int(resumed_ts["num_envs"])
+        saved_rl = int(resumed_ts["rollout_len"])
+        if saved_ne != num_envs or saved_rl != rollout_len:
+            raise ValueError(
+                f"Resume rollout batch size mismatch: checkpoint used num_envs={saved_ne}, rollout_len={saved_rl}, "
+                f"but resume requested num_envs={num_envs}, rollout_len={rollout_len}. "
+                f"Match original batch dimensions for --resume or use --init-ckpt for a fresh schedule."
+            )
         start_update = int(resumed_ts["update"])
         global_steps = int(resumed_ts["global_steps"])
         cur_dmg_scale = float(resumed_ts.get("cur_dmg_scale", ckpt_meta.get("dmg_scale", dmg_scale)))
         anneal_unlocked = bool(resumed_ts.get("anneal_unlocked", False))
-        # Restore full warmup & actor schedules from the saved training state.
-        critic_warmup_updates = int(resumed_ts.get("critic_warmup_updates", 0))
-        allow_critic_only = bool(resumed_ts.get("allow_critic_only", allow_critic_only))
-        kl_init_coef = float(resumed_ts.get("kl_init_coef", 0.0))
-        kl_decay_frac = float(resumed_ts.get("kl_decay_frac", kl_decay_frac))
-        lr = float(resumed_ts.get("lr", lr))
-        lr_end = float(resumed_ts.get("lr_end", lr_end))
-        ent_move_coef = float(resumed_ts.get("ent_move_coef", ent_move_coef))
-        ent_verb_coef = float(resumed_ts.get("ent_verb_coef", ent_verb_coef))
-        ent_end_mult = float(resumed_ts.get("ent_end_mult", ent_end_mult))
+        # Restore full warmup & actor schedules from the required persisted training state.
+        critic_warmup_updates = int(resumed_ts["critic_warmup_updates"])
+        allow_critic_only = bool(resumed_ts["allow_critic_only"])
+        kl_init_coef = float(resumed_ts["kl_init_coef"])
+        kl_decay_frac = float(resumed_ts["kl_decay_frac"])
+        lr = float(resumed_ts["lr"])
+        lr_end = float(resumed_ts["lr_end"])
+        ent_move_coef = float(resumed_ts["ent_move_coef"])
+        ent_verb_coef = float(resumed_ts["ent_verb_coef"])
+        ent_end_mult = float(resumed_ts["ent_end_mult"])
         saved_bs = resumed_ts.get("best_score")
         if isinstance(saved_bs, (list, tuple)) and len(saved_bs) == 3:
             best_score = max(best_score, (float(saved_bs[0]), float(saved_bs[1]), float(saved_bs[2])))
@@ -701,6 +709,8 @@ def train_ppo(
                 t_state = {
                     "update": upd,
                     "global_steps": global_steps,
+                    "num_envs": num_envs,
+                    "rollout_len": rollout_len,
                     "best_score": list(best_score),
                     "cur_dmg_scale": cur_dmg_scale,
                     "anneal_unlocked": anneal_unlocked,

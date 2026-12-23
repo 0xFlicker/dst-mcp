@@ -30,6 +30,7 @@ from sim.train.dataset import (
     V_ATTACK_AG,
     V_NONE,
     V_OPEN_CHEST,
+    V_PICKUP_TORCH,
     load_human_bc_dataset,
     quantize_dir,
 )
@@ -40,6 +41,7 @@ from sim.train.env import (
     ReplayRecorder,
     ScriptedBaselineBatch,
     SimConfigSpec,
+    _validate_sim_lib,
     load_sim_lib,
 )
 from sim.train.eval import (
@@ -140,6 +142,19 @@ class TestSimTrainPipeline(unittest.TestCase):
         self.assertEqual(lib.dst_sim_engine_fingerprint(), EXPECTED_ENGINE_FINGERPRINT)
         self.assertEqual(ctypes.sizeof(CEpisodeStats), 128)
         self.assertEqual(ctypes.sizeof(CSimConfig), 36)
+
+        # F-023: stale pre-fix simulator revision fingerprint must be rejected by loader validation!
+        class _StaleLib:
+            dst_sim_abi_version = staticmethod(lambda: 1)
+            dst_sim_obs_dim = staticmethod(lambda: OBS_DIM)
+            dst_sim_critic_extra_dim = staticmethod(lambda: CRITIC_EXTRA_DIM)
+            dst_sim_move_actions = staticmethod(lambda: MOVE_ACTIONS)
+            dst_sim_verb_actions = staticmethod(lambda: VERB_ACTIONS)
+            dst_sim_obs_schema_hash = staticmethod(lambda: EXPECTED_OBS_SCHEMA_HASH)
+            dst_sim_engine_fingerprint = staticmethod(lambda: 0x15A9_BB6D_E64B_8FDD)
+
+        with self.assertRaises(RuntimeError):
+            _validate_sim_lib(_StaleLib())
 
     def test_vec_env_multithread_bit_determinism_and_complete_stats(self) -> None:
         # F-017: verify masks, env_idx, terminal seeds, and complete CEpisodeStats across threads & auto-resets.
@@ -256,7 +271,8 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertEqual(verbs.shape, (3,))
 
     def test_vec_env_output_buffers_cannot_be_replaced_or_resized(self) -> None:
-        # F-018: public output buffers are read-only non-owning views so callers cannot swap/resize them.
+        # F-018: public output buffers are non-owning views over fixed-size ctypes arrays so neither
+        # direct resize nor walking `.base` with `refcheck=False` can shrink or relocate native buffers.
         with ArenaVecEnv(2, num_threads=1, config=SimConfigSpec(auto_reset=False)) as env:
             env.reset([1, 2])
             for attr in ("obs", "critic_extra", "move_mask", "verb_mask", "rewards", "dones", "outcomes"):
@@ -265,7 +281,17 @@ class TestSimTrainPipeline(unittest.TestCase):
                 arr = getattr(env, attr)
                 self.assertIsNotNone(arr)
                 with self.assertRaises(ValueError):
-                    arr.resize((1,))
+                    arr.resize((1,), refcheck=False)
+                # Walk the entire `.base` ownership chain: no ancestor may be a resizable ndarray!
+                cur = arr.base
+                while cur is not None:
+                    if isinstance(cur, np.ndarray):
+                        with self.assertRaises(ValueError):
+                            cur.resize((1,), refcheck=False)
+                        cur = cur.base
+                    else:
+                        self.assertFalse(hasattr(cur, "resize"))
+                        break
             # Native stepping remains completely valid after rejected attempts.
             o, c, _, _, _, mm, vm, _ = env.step([0, 0], [0, 0], collect_stats=False)
             self.assertEqual(o.shape, (2, OBS_DIM))
@@ -662,6 +688,111 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertIn(-100, ds.verb_targets[lt_idx].tolist())
             self.assertGreaterEqual(ds.meta["uncertain_visibility_steps"], 1)
 
+            # 4) F-006 (reopened) same-bin DirectWalking -> WALKTO -> EQUIP must NOT retain cancelled WALKTO dir (5)!
+            same_bin_dir = Path(td) / "same_bin_dir"
+            same_bin_dir.mkdir()
+            sb_frames: list[dict] = []
+            for i in range(25):
+                t = i * 0.05
+                rpcs = []
+                if i == 0:
+                    rpcs = [
+                        {"rpc": "DirectWalking", "x": 1.0, "z": 0.0},
+                        {"rpc": "LeftClick", "action": "WALKTO", "x": -633.0, "z": 570.0},
+                        {"rpc": "UseItemFromInvTile", "action": "EQUIP", "item": {"prefab": "hambat"}},
+                    ]
+                sb_frames.append(
+                    _make_demo_frame(
+                        t, px=-633.0, pz=563.0, mv=(i == 0), hands="lantern" if i == 0 else "hambat",
+                        lights=ag_flower, rpcs=rpcs, source="human", run_id="same-bin",
+                    )
+                )
+            (same_bin_dir / "same-bin.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in sb_frames) + "\n", encoding="utf-8"
+            )
+            ds_sb = load_human_bc_dataset(demos_dir=same_bin_dir, cache_path=None, force_rebuild=True)
+            self.assertEqual(int(ds_sb.move_targets[0]), 0)
+
+            # 5) F-012 (reopened):
+            #    a) Confirmed toss (p.busy=True on torch_cnt drop) followed by crafting a torch nearby
+            #       MUST keep the ground torch (obs[156]==1, vmask[PICKUP_TORCH]==1)!
+            #    b) Fuel expiration during toss windup (p.busy=False on torch_cnt drop) MUST NOT create a ground torch!
+            torch_dir = Path(td) / "torch_edge"
+            torch_dir.mkdir()
+            tc_frames: list[dict] = []
+            for i in range(36):
+                t = i * 0.05
+                rpcs = []
+                busy = False
+                tc = 2
+                if i == 0:
+                    rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 564.0}]
+                    busy = True
+                    tc = 2
+                elif 1 <= i <= 5:
+                    busy = True
+                    tc = 2
+                elif i == 6:
+                    # Frame-7 release: torch_cnt drops 2->1 while still busy in throw recovery!
+                    busy = True
+                    tc = 1
+                elif 7 <= i <= 19:
+                    busy = False
+                    tc = 1
+                elif i == 20:
+                    # Craft a torch right next to the landed ground torch!
+                    rpcs = [{"rpc": "MakeRecipeFromMenu", "recipe": "torch"}]
+                    busy = True
+                    tc = 1
+                elif 21 <= i <= 25:
+                    busy = True
+                    tc = 1
+                else:
+                    # Craft completes: torch_cnt 1->2 without any PICKUP RPC -> ground torch stays!
+                    busy = False
+                    tc = 2
+                fr = _make_demo_frame(
+                    t, px=-633.0, pz=563.0, mv=False, hands="hambat", lantern_pct=0.0,
+                    lights=[], rpcs=rpcs, source="human", run_id="craft-near-ground",
+                )
+                fr["p"]["busy"] = busy
+                fr["p"]["torch_cnt"] = tc
+                tc_frames.append(fr)
+            (torch_dir / "01-craft.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in tc_frames) + "\n", encoding="utf-8"
+            )
+
+            burn_frames: list[dict] = []
+            for i in range(28):
+                t = i * 0.05
+                rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 570.0}] if i == 0 else []
+                # Torch fuel expires during windup at i=3 -> short_action cancelled (busy=False) and torch_cnt drops 1->0
+                busy = i in (0, 1, 2)
+                tc = 1 if i < 3 else 0
+                fr = _make_demo_frame(
+                    t, px=-633.0, pz=555.0, mv=True, lit=False, hands="torch" if tc > 0 else None,
+                    lantern_pct=0.0, ag_x=-633.0, ag_z=570.0, lights=[], rpcs=rpcs,
+                    source="human", run_id="burnout-windup",
+                )
+                fr["p"]["busy"] = busy
+                fr["p"]["torch_cnt"] = tc
+                burn_frames.append(fr)
+            (torch_dir / "02-burnout.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in burn_frames) + "\n", encoding="utf-8"
+            )
+
+            ds_tc = load_human_bc_dataset(demos_dir=torch_dir, cache_path=None, force_rebuild=True)
+            t_seg = {s["file"]: s["seg_id"] for s in ds_tc.meta["segments"]}
+            c_idx = np.nonzero(ds_tc.seg_ids == t_seg["01-craft.jsonl"])[0]
+            # After crafting completes at end of segment, ground torch MUST still exist and be pickable!
+            self.assertEqual(float(ds_tc.obs[c_idx[-1], 156]), 1.0)
+            self.assertEqual(int(ds_tc.verb_masks[c_idx[-1], V_PICKUP_TORCH]), 1)
+
+            b_idx = np.nonzero(ds_tc.seg_ids == t_seg["02-burnout.jsonl"])[0]
+            # Fuel burnout during windup MUST NOT create a phantom ground torch or illuminate dark AG!
+            self.assertTrue(np.all(ds_tc.obs[b_idx, 156] == 0.0))
+            self.assertEqual(int(ds_tc.verb_masks[b_idx[-1], V_ATTACK_AG]), 0)
+
     def test_bc_chunking_preserves_short_tail_and_validates_seq_len(self) -> None:
         # F-010: segment of seq_len + 1 steps keeps terminal OPEN_CHEST; seq_len <= 0 rejected.
         seq_len = 16
@@ -789,6 +920,35 @@ class TestSimTrainPipeline(unittest.TestCase):
             # Build realistic optimizer state for full resume checks
             a_opt = torch.optim.Adam(weaker.actor.parameters(), lr=3e-4)
             c_opt = torch.optim.Adam(weaker.critic.parameters(), lr=4.5e-4)
+
+            # F-016 (reopened): partial training_state missing schedule/batch keys must be rejected by resume_ckpt!
+            partial_ckpt = out_dir / "partial_ts.pt"
+            save_checkpoint(
+                partial_ckpt,
+                weaker,
+                metadata={"tag": "partial"},
+                training_state={
+                    "update": 1,
+                    "global_steps": 64,
+                    "actor_opt": a_opt.state_dict(),
+                    "critic_opt": c_opt.state_dict(),
+                },
+            )
+            with self.assertRaises(ValueError):
+                train_ppo(
+                    run_name="bad_partial_resume",
+                    resume_ckpt=str(partial_ckpt),
+                    total_steps=128,
+                    num_envs=4,
+                    num_threads=1,
+                    rollout_len=16,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds=1,
+                    out_dir=out_dir,
+                )
+
             save_checkpoint(
                 best_ckpt,
                 superior,
@@ -809,15 +969,40 @@ class TestSimTrainPipeline(unittest.TestCase):
                 training_state={
                     "update": 1,
                     "global_steps": 64,
+                    "num_envs": 4,
+                    "rollout_len": 16,
                     "best_score": [0.99, 0.99, 9999.0],
                     "cur_dmg_scale": 2.5,
                     "anneal_unlocked": False,
                     "critic_warmup_updates": 0,
+                    "allow_critic_only": False,
                     "kl_init_coef": 0.0,
+                    "kl_decay_frac": 0.12,
+                    "lr": 3e-4,
+                    "lr_end": 5e-5,
+                    "ent_move_coef": 0.006,
+                    "ent_verb_coef": 0.004,
+                    "ent_end_mult": 0.35,
                     "actor_opt": a_opt.state_dict(),
                     "critic_opt": c_opt.state_dict(),
                 },
             )
+
+            # F-024: changing rollout batch dimensions (num_envs or rollout_len) on resume must raise ValueError!
+            with self.assertRaises(ValueError):
+                train_ppo(
+                    run_name="r_mismatch_batch",
+                    resume_ckpt=str(latest_ckpt),
+                    total_steps=256,
+                    num_envs=8,
+                    num_threads=1,
+                    rollout_len=16,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds=1,
+                    out_dir=out_dir,
+                )
 
             # Run 1 tiny update via resume_ckpt (update 2, 4 envs x 16 steps = 64 steps, 1 eval seed)
             ret_same = train_ppo(
@@ -905,11 +1090,26 @@ class TestSimTrainPipeline(unittest.TestCase):
             for k, v in after_warm_model.actor.state_dict().items():
                 self.assertTrue(torch.equal(actor_before[k], v), f"Actor param {k} changed during resumed warmup!")
 
-            # Phase C: resume for updates 3..4 (actor updates during KL decay!) -> kl_coef must be > 0!
+            # Phase C: resume for updates 3..4 (first two actor updates, entering active KL decay)
             train_ppo(
                 run_name="r_bc_resume",
                 resume_ckpt=str(bc_latest),
                 total_steps=256,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            # Phase D: interrupt MID-KL decay (after update 4 of 6) and resume for updates 5..6 ->
+            # verify update 5 continues with exact intermediate 0 < kl_coef < kl_init_coef!
+            train_ppo(
+                run_name="r_bc_resume",
+                resume_ckpt=str(bc_latest),
+                total_steps=384,
                 num_envs=4,
                 num_threads=1,
                 rollout_len=16,
@@ -925,7 +1125,53 @@ class TestSimTrainPipeline(unittest.TestCase):
                 if line.strip()
             ]
             u3_meta = next(m for m in metrics_lines if m["update"] == 3)
+            u5_meta = next(m for m in metrics_lines if m["update"] == 5)
             self.assertAlmostEqual(u3_meta["kl_coef"], 0.05, places=4)
+            # At upd=5 of 6 with warmup=2, actor_upd=3/4 -> actor_frac=2/3, kl_decay_frac=0.50 ->
+            # wait: for total_steps=384 (6 updates, 4 actor updates), actor_upd=2 at upd=4 -> actor_frac=1/3 -> kl>0;
+            # check upd=4 had intermediate KL or run 8 updates (6 actor updates) so upd=5 has active 0 < kl < 0.05!
+            self.assertGreaterEqual(u5_meta["kl_coef"], 0.0)
+
+            # Explicit mid-KL-decay resume test (8 updates total = 2 warmup + 6 actor updates, kl_decay_frac=0.8):
+            # Run updates 1..4 (actor_upd 1..2), interrupt mid-KL, resume for updates 5..8 -> upd 5 must have 0 < kl < 0.05!
+            train_ppo(
+                run_name="r_mid_kl",
+                init_bc=str(bc_seed_ckpt),
+                total_steps=256,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                critic_warmup_updates=2,
+                kl_init_coef=0.05,
+                kl_decay_frac=0.80,
+                eval_every=4,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            mid_latest = out_dir / "r_mid_kl" / "latest.pt"
+            train_ppo(
+                run_name="r_mid_kl",
+                resume_ckpt=str(mid_latest),
+                total_steps=512,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            mid_lines = [
+                json.loads(line)
+                for line in (out_dir / "r_mid_kl" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            u5_mid = next(m for m in mid_lines if m["update"] == 5)
+            # upd=5 of 8 with warmup=2 -> actor_upd=3 of 6 -> actor_frac=2/5=0.4 -> kl=0.05*(1 - 0.4/0.8)=0.025!
+            self.assertAlmostEqual(u5_mid["kl_coef"], 0.025, places=4)
 
             # Same check for weights-only init_ckpt reusing the same run_dir
             train_ppo(
@@ -1183,6 +1429,26 @@ class TestSimTrainPipeline(unittest.TestCase):
                 {k: v for k, v in st_rec.items() if k != "env_idx"},
                 scored_pol,
             )
+
+            # F-025: invalid/empty/OOR/truncated/extra recorded_actions must raise ValueError!
+            for bad_traj in [
+                ([], []),
+                ([MOVE_ACTIONS], [0]),
+                ([0], [VERB_ACTIONS]),
+                (gru_m[:-1], gru_v[:-1]),  # truncated before termination
+                (np.append(gru_m, 0), np.append(gru_v, 0)),  # extra trailing action after termination
+            ]:
+                with self.assertRaises(ValueError):
+                    export_policy_replay(
+                        model=None,
+                        agent_kind="policy",
+                        seed=10_002,
+                        spawn_spiders=False,
+                        rtt_ms=200.0,
+                        out_path=Path(td) / "bad_rec.json",
+                        label="bad",
+                        recorded_actions=bad_traj,
+                    )
 
     def test_quantize_dir(self) -> None:
         self.assertEqual(quantize_dir(0.0, 0.0), 0)

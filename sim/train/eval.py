@@ -468,10 +468,23 @@ def export_policy_replay(
     )
     if model is not None:
         model.eval()
-    rec_m = np.asarray(recorded_actions[0], dtype=np.uint8) if recorded_actions is not None else None
-    rec_v = np.asarray(recorded_actions[1], dtype=np.uint8) if recorded_actions is not None else None
-    if rec_m is not None and rec_v is not None and len(rec_m) != len(rec_v):
-        raise ValueError(f"recorded_actions length mismatch: {len(rec_m)} vs {len(rec_v)}")
+    rec_m: Optional[np.ndarray] = None
+    rec_v: Optional[np.ndarray] = None
+    if recorded_actions is not None:
+        raw_m = np.asarray(recorded_actions[0])
+        raw_v = np.asarray(recorded_actions[1])
+        if raw_m.ndim != 1 or raw_v.ndim != 1:
+            raise ValueError(f"recorded_actions must be 1D sequences, got shapes {raw_m.shape} and {raw_v.shape}")
+        if len(raw_m) == 0 or len(raw_m) != len(raw_v):
+            raise ValueError(f"recorded_actions must be non-empty equal-length sequences, got {len(raw_m)} and {len(raw_v)}")
+        if not np.issubdtype(raw_m.dtype, np.integer) or not np.issubdtype(raw_v.dtype, np.integer):
+            raise ValueError(f"recorded_actions must contain integers, got dtypes {raw_m.dtype} and {raw_v.dtype}")
+        if int(raw_m.min()) < 0 or int(raw_m.max()) >= MOVE_ACTIONS:
+            raise ValueError(f"recorded move action out of range 0..{MOVE_ACTIONS - 1}")
+        if int(raw_v.min()) < 0 or int(raw_v.max()) >= VERB_ACTIONS:
+            raise ValueError(f"recorded verb action out of range 0..{VERB_ACTIONS - 1}")
+        rec_m = raw_m.astype(np.uint8, copy=False)
+        rec_v = raw_v.astype(np.uint8, copy=False)
 
     with ArenaVecEnv(num_envs=1, num_threads=1, config=cfg, with_critic_extra=False) as env:
         obs, _, mm, vm = env.reset([seed])
@@ -537,12 +550,21 @@ def export_policy_replay(
                     if step_i % 2 == 0 or dones[0]:
                         rec.capture(int(moves[0]), int(verbs[0]), VERB_NAMES[int(verbs[0])])
                     if dones[0]:
+                        if rec_m is not None and step_i != len(rec_m) - 1:
+                            raise ValueError(
+                                f"Recorded trajectory terminated early at step {step_i + 1} of {len(rec_m)} "
+                                f"({len(rec_m) - 1 - step_i} unused trailing actions)"
+                            )
                         final_stats = done_stats[0] if done_stats else env.get_stats(0)
                         out_name = OUTCOME_NAMES[int(outcomes[0])]
                         rec.record_event("done", out_name)
                         rec.write(out_name, out_path)
                         break
                 if final_stats is None:
+                    if rec_m is not None:
+                        raise ValueError(
+                            f"Recorded trajectory of {len(rec_m)} actions did not reach terminal completion"
+                        )
                     final_stats = env.get_stats(0)
                     rec.write(OUTCOME_NAMES[final_stats["outcome"]], out_path)
             finally:
