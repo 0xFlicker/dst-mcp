@@ -67,6 +67,7 @@ from sim.train.ppo import (
     _compute_dense_with_shadow_bonus,
     _compute_hp_shaping,
     _compute_tentacle_prox_penalty,
+    _validate_hp_shaping_coefs,
     compute_update_schedule,
     train_ppo,
 )
@@ -2154,6 +2155,113 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertIsNotNone(warm_ts["bc_ref_actor_state_dict"])
             self.assertAlmostEqual(float(warm_ts["tentacle_prox_radius"]), 5.8, places=5)
             self.assertAlmostEqual(float(warm_ts["hp_heal_coef"]), 0.045, places=5)
+
+            # F-008: exact decimal 90% boundary (0.022 / 0.0198) must pass on fresh & resumed paths;
+            # values meaningfully above 90% (0.022 / 0.0199) must still fail on both.
+            self.assertEqual(_validate_hp_shaping_coefs(0.022, 0.0198), (0.022, 0.0198))
+            with self.assertRaises(ValueError):
+                _validate_hp_shaping_coefs(0.022, 0.0199)
+            train_ppo(
+                run_name="exact_90_boundary",
+                arch="mlp",
+                hidden_dim=16,
+                total_steps=4,
+                num_envs=2,
+                num_threads=1,
+                rollout_len=2,
+                ppo_epochs=1,
+                num_minibatches=1,
+                hp_loss_coef=0.022,
+                hp_heal_coef=0.0198,
+                eval_every=1,
+                eval_seeds=1,
+                out_dir=td,
+            )
+            boundary_latest = Path(td) / "exact_90_boundary" / "latest.pt"
+            train_ppo(
+                run_name="exact_90_boundary_res",
+                resume_ckpt=str(boundary_latest),
+                total_steps=8,
+                num_envs=2,
+                num_threads=1,
+                rollout_len=2,
+                ppo_epochs=1,
+                num_minibatches=1,
+                eval_every=2,
+                eval_seeds=1,
+                out_dir=td,
+            )
+            with self.assertRaises(ValueError):
+                train_ppo(
+                    run_name="over_90_boundary",
+                    arch="mlp",
+                    hidden_dim=16,
+                    total_steps=4,
+                    num_envs=2,
+                    num_threads=1,
+                    rollout_len=2,
+                    ppo_epochs=1,
+                    num_minibatches=1,
+                    hp_loss_coef=0.022,
+                    hp_heal_coef=0.0199,
+                    eval_every=1,
+                    eval_seeds=1,
+                    out_dir=td,
+                )
+
+    def test_viewer_normalizes_dropper_web_metadata(self) -> None:
+        """F-004: normalizeSimReplay -> validateNormalizedReplay -> validateArena in sim/viewer/index.html
+        must retain valid dropper_web metadata from a serialized Spiders=ON replay and reject malformed values."""
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+        viewer_path = Path(__file__).resolve().parents[1] / "viewer" / "index.html"
+        html = viewer_path.read_text(encoding="utf-8")
+        start = html.index("function normalizeSimReplay(obj, name)")
+        end = html.index("function normalizeHumanDemo(", start)
+        viewer_norm_js = (
+            "const WORLD7_ARENA = { cx: -634.0, cz: 562.1, hx: 16.5, hz: 17.5 };\n"
+            "function normalizeEventKind(k) { return String(k || ''); }\n"
+            + html[start:end]
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            rep_path = Path(td) / "spiders_on_rep.json"
+            cfg = SimConfigSpec(randomize=False, spawn_spiders=True, auto_reset=False, max_ticks=30)
+            with ArenaVecEnv(num_envs=1, num_threads=1, config=cfg, with_critic_extra=False) as env:
+                env.reset([777])
+                with ReplayRecorder(env, 0, "viewer_web_test") as rec:
+                    rec.capture(0, 0, "init")
+                    rec.write("Ongoing", rep_path)
+            raw_replay = json.loads(rep_path.read_text(encoding="utf-8"))
+            self.assertIn("dropper_web", raw_replay["arena"])
+
+            script = (
+                viewer_norm_js
+                + "\n"
+                + "const raw = JSON.parse(process.argv[1]);\n"
+                + "const norm = normalizeSimReplay(raw, 'test.json');\n"
+                + "const dw = norm.arena && norm.arena.dropper_web;\n"
+                + "if (!dw || Math.abs(dw.r - 5.0) > 1e-4) {\n"
+                + "  throw new Error('dropper_web lost during normalizeSimReplay: ' + JSON.stringify(norm.arena));\n"
+                + "}\n"
+                + "for (const bad of [{x: NaN, z: 0, r: 5}, {x: 0, z: 0, r: 0}, {x: 0, z: 0, r: 99}, [], 'bad']) {\n"
+                + "  let threw = false;\n"
+                + "  try { validateArena({...raw.arena, dropper_web: bad}); } catch (e) { threw = true; }\n"
+                + "  if (!threw) throw new Error('expected validateArena to reject ' + JSON.stringify(bad));\n"
+                + "}\n"
+                + "console.log('OK', JSON.stringify(dw));\n"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", script, json.dumps(raw_replay)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Viewer normalization test failed: {proc.stderr}\n{proc.stdout}")
 
     def test_quantize_dir(self) -> None:
         self.assertEqual(quantize_dir(0.0, 0.0), 0)

@@ -430,7 +430,11 @@ impl ArenaEnv {
         mix_u64(a.has_rammed as u64);
         mix_u64(a.walk_cycle_ticks as u64);
         mix_u64(a.melee_hit_done as u64);
-        mix_u64(((a.gore_hit_done as u64) << 8) | a.gore_hit_tick as u64);
+        mix_u64(
+            ((a.gore_hit_done as u64) << 9)
+                | ((a.gore_knockback as u64) << 8)
+                | a.gore_hit_tick as u64,
+        );
         mix_f32(&mut mix_u64, a.charge_dx);
         mix_f32(&mut mix_u64, a.charge_dz);
         mix_f32(&mut mix_u64, a.charge_start_x);
@@ -511,6 +515,8 @@ impl ArenaEnv {
             );
             mix_f32(&mut mix_u64, pl.falling_timer);
             mix_f32(&mut mix_u64, pl.settle_timer);
+            mix_f32(&mut mix_u64, pl.player_radius);
+            mix_f32(&mut mix_u64, pl.obstacle_update_timer);
             mix_f32(&mut mix_u64, pl.cooldown);
             mix_f32(&mut mix_u64, pl.break_timer);
         }
@@ -1227,7 +1233,8 @@ impl ArenaEnv {
                 let raw_z = self.player.z + uz * WILSON_MOVE_SPEED * DT;
                 let (mut nx, mut nz) = self.arena.resolve_player_pos(raw_x, raw_z);
                 // Prevent walking straight inside AG's solid center capsule (2.3u).
-                if self.ag.state != AgState::Dead {
+                // Airborne `JumpAtkLoop` uses world-only collision (`SGminotaur.lua:leap_attack`).
+                if !matches!(self.ag.state, AgState::Dead | AgState::JumpAtkLoop) {
                     let d_new = dist(nx, nz, self.ag.x, self.ag.z);
                     let d_old = dist(self.player.x, self.player.z, self.ag.x, self.ag.z);
                     if d_new < 2.3 && d_new < d_old {
@@ -1330,7 +1337,7 @@ impl ArenaEnv {
 
         // 4. Arena scheduled/falling cave-ins & obstacle timers.
         let impacts = self.arena.tick(DT);
-        self.arena.update_cavein_passthrough(self.player.x, self.player.z);
+        self.arena.update_cavein_passthrough(DT, self.player.x, self.player.z);
         for (ix, iz) in impacts {
             if !self.player.dead && dist(self.player.x, self.player.z, ix, iz) <= PILLAR_FALLING_HIT_RADIUS {
                 self.player.apply_damage(PILLAR_FALLING_RAW_DAMAGE);

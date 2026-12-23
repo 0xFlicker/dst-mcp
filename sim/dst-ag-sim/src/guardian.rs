@@ -119,6 +119,7 @@ pub struct AncientGuardian {
     pub melee_hit_done: bool,
     pub gore_hit_done: bool,
     pub gore_hit_tick: u32,
+    pub gore_knockback: bool,
     pub charge_dx: f32,
     pub charge_dz: f32,
     pub charge_start_x: f32,
@@ -170,6 +171,7 @@ impl AncientGuardian {
             melee_hit_done: false,
             gore_hit_done: false,
             gore_hit_tick: AG_GORE_RUN_HIT_TICK,
+            gore_knockback: false,
             charge_dx: 0.0,
             charge_dz: 0.0,
             charge_start_x: x,
@@ -498,15 +500,24 @@ impl AncientGuardian {
                         AgTarget::None => {}
                         AgTarget::Wilson if !wilson_dead => {
                             if pd <= AG_MELEE_HIT_RADIUS {
-                                ev.player_raw_dmg += AG_MELEE_RAW_DAMAGE;
+                                ev.player_raw_dmg += AG_CHARGE_RAW_DAMAGE;
                                 self.hits_dealt += 1;
+                                if self.gore_knockback {
+                                    ev.player_knockback = Some((
+                                        self.charge_dx * AG_CHARGE_KNOCKBACK,
+                                        self.charge_dz * AG_CHARGE_KNOCKBACK,
+                                    ));
+                                }
                             }
                         }
                         AgTarget::Wilson => {}
                         AgTarget::Spider(sid) => {
-                            if let Some(sp) = spiders.iter().find(|s| s.id == sid && s.hp > 0.0) {
+                            if let Some(sp) = spiders
+                                .iter()
+                                .find(|s| s.id == sid && s.hp > 0.0 && s.drop_rem <= 0.0)
+                            {
                                 if dist(self.x, self.z, sp.x, sp.z) <= AG_MELEE_HIT_RADIUS {
-                                    ev.spider_hits.push((sid, AG_MELEE_RAW_DAMAGE));
+                                    ev.spider_hits.push((sid, AG_CHARGE_RAW_DAMAGE));
                                     self.hits_dealt += 1;
                                 }
                             }
@@ -514,7 +525,6 @@ impl AncientGuardian {
                     }
                 }
                 if self.state_ticks >= AG_GORE_DUR_TICKS {
-                    self.atk_cd = AG_MELEE_COOLDOWN_SECS;
                     enter_state(self, AgState::Walk);
                 }
             }
@@ -626,22 +636,12 @@ impl AncientGuardian {
                         enter_state(self, AgState::HitRecoil);
                         self.atk_cd = 1.2;
                     }
-                } else if hit_target_wilson {
-                    ev.player_raw_dmg += AG_CHARGE_RAW_DAMAGE;
-                    ev.player_knockback = Some((
-                        self.charge_dx * AG_CHARGE_KNOCKBACK,
-                        self.charge_dz * AG_CHARGE_KNOCKBACK,
-                    ));
-                    self.hits_dealt += 1;
-                    self.gore_hit_done = true;
+                } else if hit_target_wilson || hit_target_spider.is_some() {
+                    // `SGminotaur.lua` `runningattack`: calls `StartAttack()` on entry and resolves
+                    // `DoAttack()` on Frame 1 (`AG_GORE_RUN_HIT_TICK`), checking live target/range there.
+                    self.gore_hit_done = false;
                     self.gore_hit_tick = AG_GORE_RUN_HIT_TICK;
-                    self.atk_cd = AG_MELEE_COOLDOWN_SECS;
-                    enter_state(self, AgState::Gore);
-                } else if let Some(sid) = hit_target_spider {
-                    ev.spider_hits.push((sid, AG_CHARGE_RAW_DAMAGE));
-                    self.hits_dealt += 1;
-                    self.gore_hit_done = true;
-                    self.gore_hit_tick = AG_GORE_RUN_HIT_TICK;
+                    self.gore_knockback = true;
                     self.atk_cd = AG_MELEE_COOLDOWN_SECS;
                     enter_state(self, AgState::Gore);
                 } else {
@@ -658,9 +658,10 @@ impl AncientGuardian {
                         || charge_dist >= AG_CHARGE_MAX_DIST
                         || self.charge_ticks >= AG_CHARGE_MAX_TICKS
                     {
+                        // `SGminotaur.lua` `run_stop`: stops charge, swings on Frame 5 without restarting `atk_cd`.
                         self.gore_hit_done = false;
                         self.gore_hit_tick = AG_GORE_STOP_HIT_TICK;
-                        self.atk_cd = AG_MELEE_COOLDOWN_SECS;
+                        self.gore_knockback = false;
                         enter_state(self, AgState::Gore);
                     }
                 }
@@ -734,7 +735,6 @@ impl AncientGuardian {
                 if self.state_ticks >= AG_LEAP_AIR_TICKS {
                     self.x = self.leap_tx;
                     self.z = self.leap_tz;
-                    self.leap_cd = AG_LEAP_COOLDOWN_SECS;
                     self.ring2_active = true;
                     self.ring2_elapsed_ticks = 0;
                     self.ring2_hit_done = false;

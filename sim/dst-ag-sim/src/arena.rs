@@ -15,7 +15,9 @@ pub struct Pillar {
     pub falling_timer: f32,
     pub settle_timer: f32,
     pub barrier: bool,            // Has tag "charge_barrier"
-    pub player_passthrough: bool, // `ruins_cavein_obstacle.lua` `ischaracterpassthrough` while settling/occupied
+    pub player_passthrough: bool, // `ruins_cavein_obstacle.lua` `ischaracterpassthrough` while settling/zero-radius
+    pub player_radius: f32,       // Progressive character collision radius (0..PILLAR_FALLEN_PHYS_RADIUS)
+    pub obstacle_update_timer: f32, // `DoPeriodicTask(0.5, OnUpdateObstacleSize)` remaining seconds
     pub cooldown: f32,            // `recentlycharged` remaining seconds
     pub breaking: bool,
     pub break_timer: f32,
@@ -34,6 +36,8 @@ impl Pillar {
             settle_timer: 0.0,
             barrier: true,
             player_passthrough: false,
+            player_radius: PILLAR_PERM_PHYS_RADIUS,
+            obstacle_update_timer: 0.0,
             cooldown: 0.0,
             breaking: false,
             break_timer: 0.0,
@@ -52,6 +56,8 @@ impl Pillar {
             settle_timer: 0.0,
             barrier: false,
             player_passthrough: true,
+            player_radius: 0.0,
+            obstacle_update_timer: 0.0,
             cooldown: 0.0,
             breaking: false,
             break_timer: 0.0,
@@ -80,8 +86,10 @@ impl Pillar {
     pub fn player_clear_radius(&self) -> f32 {
         if self.permanent {
             PILLAR_PERM_PLAYER_CLEAR
+        } else if self.player_passthrough || self.player_radius <= 0.0 {
+            0.0
         } else {
-            PILLAR_FALLEN_PLAYER_CLEAR
+            self.player_radius + WILSON_PHYSICS_RADIUS
         }
     }
 
@@ -338,10 +346,10 @@ impl Arena {
         let (mut nx, mut nz) = self.clamp(x, z);
         for _ in 0..2 {
             for p in &self.pillars {
-                if p.falling || p.breaking || p.player_passthrough {
+                let r = p.player_clear_radius();
+                if p.falling || p.breaking || r <= 0.0 {
                     continue;
                 }
-                let r = p.player_clear_radius();
                 let dx = nx - p.x;
                 let dz = nz - p.z;
                 let d2 = dx * dx + dz * dz;
@@ -402,13 +410,13 @@ impl Arena {
             best = best.min((self.min_z() - z) / uz);
         }
         for p in &self.pillars {
-            if p.falling || p.breaking || p.player_passthrough {
+            let r = p.player_clear_radius();
+            if p.falling || p.breaking || r <= 0.0 {
                 continue;
             }
             let rx = p.x - x;
             let rz = p.z - z;
             let proj = rx * ux + rz * uz;
-            let r = p.player_clear_radius();
             // Check near-surface range (`proj - r < best`) and exact half-chord exit (`proj + half > 0`)
             // so forward pillars centered past `best` still clip, while rearward off-axis pillars do not.
             if proj + r > 0.0 && proj - r < best {
@@ -518,6 +526,7 @@ impl Arena {
                 if p.settle_timer <= 0.0 {
                     p.settle_timer = 0.0;
                     p.barrier = true;
+                    p.obstacle_update_timer = 0.0;
                 }
             } else if p.breaking {
                 p.break_timer -= dt;
@@ -527,14 +536,33 @@ impl Arena {
         impacts
     }
 
-    /// Lock settled `ruins_cavein_obstacle` capsules solid to characters once Wilson clears them
-    /// (`ruins_cavein_obstacle.lua` `OnUpdateObstacleSize`: stays passthrough during the 0.5s
-    /// settle delay and while occupied, then permanently collides once cleared).
-    pub fn update_cavein_passthrough(&mut self, px: f32, pz: f32) {
+    /// Progressive character capsule sizing for settled `ruins_cavein_obstacle` rocks
+    /// (`ruins_cavein_obstacle.lua` `OnChangeToObstacle` + `DoPeriodicTask(0.5, OnUpdateObstacleSize)`):
+    /// evaluates immediately on settle completion and every 0.5 s until `player_radius` reaches
+    /// `PILLAR_FALLEN_PHYS_RADIUS` (1.0 u). Any positive clearance establishes a partial capsule
+    /// (`player_passthrough = false`) so Wilson cannot walk inward back through the rock.
+    pub fn update_cavein_passthrough(&mut self, dt: f32, px: f32, pz: f32) {
         for p in &mut self.pillars {
-            if !p.permanent && !p.falling && !p.breaking && p.barrier && p.player_passthrough {
-                if dist(px, pz, p.x, p.z) >= PILLAR_FALLEN_PLAYER_CLEAR {
-                    p.player_passthrough = false;
+            if !p.permanent
+                && !p.falling
+                && !p.breaking
+                && p.barrier
+                && p.player_radius < PILLAR_FALLEN_PHYS_RADIUS
+            {
+                if p.obstacle_update_timer <= 0.0 {
+                    let avail = (dist(px, pz, p.x, p.z) - WILSON_PHYSICS_RADIUS)
+                        .clamp(0.0, PILLAR_FALLEN_PHYS_RADIUS);
+                    if avail > 0.0 {
+                        p.player_radius = avail;
+                        p.player_passthrough = false;
+                    }
+                    if p.player_radius < PILLAR_FALLEN_PHYS_RADIUS {
+                        p.obstacle_update_timer = PILLAR_OBSTACLE_UPDATE_SECS;
+                    } else {
+                        p.obstacle_update_timer = 0.0;
+                    }
+                } else {
+                    p.obstacle_update_timer = (p.obstacle_update_timer - dt).max(0.0);
                 }
             }
         }

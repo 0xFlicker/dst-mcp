@@ -275,6 +275,7 @@ pub const PILLAR_FALLING_SECS: f32 = 1.40; // Empirical n=360 p50=1.40s (p10=1.3
 pub const PILLAR_FALLING_HIT_RADIUS: f32 = 3.00; // ruins_cavein_obstacle impact radius (observed hits 1.45..2.42u)
 pub const PILLAR_FALLING_RAW_DAMAGE: f32 = 40.0; // Empirical 8 HP armored through football helmet (n=3)
 pub const PILLAR_SETTLE_SECS: f32 = 0.50; // OnChangeToObstacle delay after _endfall
+pub const PILLAR_OBSTACLE_UPDATE_SECS: f32 = 0.50; // DoPeriodicTask(.5, OnUpdateObstacleSize)
 pub const MAX_FALLEN_PILLARS: usize = 8;
 
 /// Phase 2 leap + 2-ring GroundPound (authoritative 30 Hz tick deadlines).
@@ -559,6 +560,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, VERB_ACTIONS as u64);
     mix(&mut h, AG_MAX_HP.to_bits() as u64);
     mix(&mut h, AG_PHASE2_HP.to_bits() as u64);
+    mix(&mut h, AG_WALK_SPEED.to_bits() as u64);
     mix(&mut h, AG_CHARGE_SPEED.to_bits() as u64);
     mix(&mut h, AG_CHARGE_MAX_DIST.to_bits() as u64);
     mix(&mut h, AG_CHARGE_MAX_TICKS as u64);
@@ -580,6 +582,8 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_WALK_MOVE_START_TICK as u64);
     mix(&mut h, AG_WALK_MOVE_END_TICK as u64);
     mix(&mut h, AG_LEAP_MAX_RANGE.to_bits() as u64);
+    mix(&mut h, AG_LEAP_COOLDOWN_SECS.to_bits() as u64);
+    mix(&mut h, AG_LEAP_OVERSHOOT.to_bits() as u64);
     mix(&mut h, AG_MELEE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, AG_CHARGE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, AG_LEAP_RAW_DAMAGE.to_bits() as u64);
@@ -609,6 +613,13 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_LEAP_RING1_RADIUS.to_bits() as u64);
     mix(&mut h, AG_LEAP_RING2_RADIUS.to_bits() as u64);
     mix(&mut h, PILLAR_PERM_AG_COLLIDE.to_bits() as u64);
+    mix(&mut h, PILLAR_PERM_PHYS_RADIUS.to_bits() as u64);
+    mix(&mut h, PILLAR_PERM_PLAYER_CLEAR.to_bits() as u64);
+    mix(&mut h, PILLAR_FALLEN_PHYS_RADIUS.to_bits() as u64);
+    mix(&mut h, PILLAR_FALLEN_PLAYER_CLEAR.to_bits() as u64);
+    mix(&mut h, PILLAR_SETTLE_SECS.to_bits() as u64);
+    mix(&mut h, PILLAR_OBSTACLE_UPDATE_SECS.to_bits() as u64);
+    mix(&mut h, WILSON_PHYSICS_RADIUS.to_bits() as u64);
     mix(&mut h, PILLAR_PERM_AG_WALK_CLEAR.to_bits() as u64);
     mix(&mut h, PILLAR_FALLEN_AG_COLLIDE.to_bits() as u64);
     mix(&mut h, PILLAR_FALLING_SECS.to_bits() as u64);

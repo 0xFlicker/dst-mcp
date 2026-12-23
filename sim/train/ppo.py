@@ -170,6 +170,23 @@ def _validate_nonneg_int(name: str, value: object, hi: int = MAX_INT32) -> int:
     return iv
 
 
+def _validate_hp_shaping_coefs(
+    hp_loss_coef: object, hp_heal_coef: object, prefix: str = ""
+) -> tuple[float, float]:
+    loss = _validate_finite_float(f"{prefix}hp_loss_coef", hp_loss_coef, 0.0, MAX_SHAPING_FLOAT)
+    heal = _validate_finite_float(f"{prefix}hp_heal_coef", hp_heal_coef, 0.0, MAX_SHAPING_FLOAT)
+    max_heal = 0.9 * loss
+    if heal > 0.0 and (
+        loss <= 0.0
+        or (heal > max_heal and not math.isclose(heal, max_heal, rel_tol=1e-9, abs_tol=1e-12))
+    ):
+        raise ValueError(
+            f"{prefix}hp_heal_coef ({heal}) must be <= 0.9 * {prefix}hp_loss_coef ({max_heal}) "
+            f"so damage+heal cannot be farmed"
+        )
+    return loss, heal
+
+
 def _build_training_env_specs(
     num_envs: int,
     train_cfg: SimConfigSpec,
@@ -521,13 +538,7 @@ def train_ppo(
     exact_kit_frac = _validate_finite_float("exact_kit_frac", exact_kit_frac, 0.0, 1.0)
     tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
     tentacle_prox_radius = _validate_finite_float("tentacle_prox_radius", tentacle_prox_radius, 0.5, 25.0)
-    hp_loss_coef = _validate_finite_float("hp_loss_coef", hp_loss_coef, 0.0, MAX_SHAPING_FLOAT)
-    hp_heal_coef = _validate_finite_float("hp_heal_coef", hp_heal_coef, 0.0, MAX_SHAPING_FLOAT)
-    if hp_heal_coef > 0.0 and (hp_loss_coef <= 0.0 or hp_heal_coef > 0.9 * hp_loss_coef):
-        raise ValueError(
-            f"hp_heal_coef ({hp_heal_coef}) must be <= 0.9 * hp_loss_coef ({0.9 * hp_loss_coef}) "
-            f"so damage+heal cannot be farmed"
-        )
+    hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(hp_loss_coef, hp_heal_coef)
 
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
@@ -577,16 +588,9 @@ def train_ppo(
         tentacle_prox_radius = _validate_finite_float(
             "resumed tentacle_prox_radius", resumed_ts["tentacle_prox_radius"], 0.5, 25.0
         )
-        hp_loss_coef = _validate_finite_float(
-            "resumed hp_loss_coef", resumed_ts["hp_loss_coef"], 0.0, MAX_SHAPING_FLOAT
+        hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(
+            resumed_ts["hp_loss_coef"], resumed_ts["hp_heal_coef"], prefix="resumed "
         )
-        hp_heal_coef = _validate_finite_float(
-            "resumed hp_heal_coef", resumed_ts["hp_heal_coef"], 0.0, MAX_SHAPING_FLOAT
-        )
-        if hp_heal_coef > 0.0 and (hp_loss_coef <= 0.0 or hp_heal_coef > 0.9 * hp_loss_coef):
-            raise ValueError(
-                f"resumed hp_heal_coef ({hp_heal_coef}) must be <= 0.9 * hp_loss_coef ({0.9 * hp_loss_coef})"
-            )
         # Restore full warmup & actor schedules from the required persisted training state.
         critic_warmup_updates = _validate_nonneg_int(
             "resumed critic_warmup_updates", resumed_ts["critic_warmup_updates"], hi=MAX_INT32

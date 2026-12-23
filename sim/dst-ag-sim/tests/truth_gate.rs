@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x1313_7fd8_1cc9_68c7;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x24c4_a744_c79e_058d;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -469,7 +469,9 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env_hit.player.update_lighting(&env_hit.arena, env_hit.ag.fire_pos());
     env_hit.step_single_tick();
     assert_eq!(env_hit.ag.state, AgState::Gore, "Charge inside 3.90u must hit and enter Gore!");
-    assert!((150.0 - env_hit.player.hp - 20.0).abs() < 0.1, "Charge hit must deal 20 HP armored!");
+    assert_eq!(env_hit.player.hp, 150.0, "Running Gore damage must wait for AG_GORE_RUN_HIT_TICK (Frame 1)!");
+    env_hit.step_single_tick();
+    assert!((150.0 - env_hit.player.hp - 20.0).abs() < 0.1, "Running Gore Frame-1 strike must deal 20 HP armored!");
 
     let mut env_miss = ArenaEnv::new(cfg.clone(), 12);
     env_miss.arena.pillars.clear();
@@ -3550,13 +3552,17 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         assert_eq!(env_cd.ag.state, AgState::JumpAtkPre, "Phase 2 must allow leap at >= 4.1u even during leap_cd");
         assert!(env_cd.ag.has_rammed, "JumpAtkPre must set has_rammed = true");
 
-        // Mid-air interpolation during JumpAtkLoop
+        // Mid-air interpolation during JumpAtkLoop + F-003 airborne passthrough + F-006 leap_cd preserved on landing
         for _ in 0..AG_LEAP_LAUNCH_TICKS {
             env_cd.step_single_tick();
         }
         assert_eq!(env_cd.ag.state, AgState::JumpAtkLoop);
         let z_launch = env_cd.ag.z;
+        // F-003: Place Wilson along the flight path and walk across it while AG is airborne -> must NOT block!
+        env_cd.player.x = -634.0;
+        env_cd.player.z = z_launch - 4.0;
         for _ in 0..8 {
+            env_cd.latency.push(env_cd.tick, PolicyAction::new(1, VerbAction::None), &mut env_cd.rng); // move East
             env_cd.step_single_tick();
         }
         assert!(
@@ -3566,10 +3572,114 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
             z_launch,
             env_cd.ag.leap_tz
         );
+        let expected_east_x = -634.0 + 8.0 * WILSON_MOVE_SPEED * DT;
+        assert!(
+            (env_cd.player.x - expected_east_x).abs() < 0.05,
+            "Airborne JumpAtkLoop must not block Wilson movement (x={} vs expected {})",
+            env_cd.player.x,
+            expected_east_x
+        );
+        // Complete flight (remaining 8 ticks -> lands on tick 16); F-006: leap_cd must NOT reset to full 10s!
+        for _ in 0..8 {
+            env_cd.step_single_tick();
+        }
+        let exp_leap_cd = AG_LEAP_COOLDOWN_SECS - (AG_LEAP_AIR_TICKS as f32) * DT;
+        assert!(
+            (env_cd.ag.leap_cd - exp_leap_cd).abs() < 0.05,
+            "Leap landing must not restart leap_cd (got {}, expected ~{})",
+            env_cd.ag.leap_cd,
+            exp_leap_cd
+        );
     }
 
-    // 5. `ruins_cavein_obstacle` settle passthrough (`player_passthrough`): does NOT shove Wilson on impact
-    //    or during 0.5s settle/occupation, then locks permanently solid once Wilson clears >= 1.50u.
+    // 4b. F-001 & F-005: Running Gore schedules damage on Frame 1, respects invalidated/escaped target,
+    //     starts atk_cd ONCE on entry (NOT reset on Gore exit), and stopped Gore does not reset atk_cd.
+    {
+        // Escape before Frame-1 strike -> 0 damage
+        let mut e_esc = ArenaEnv::new(cfg.clone(), 510);
+        e_esc.shadow_pop_cd = 999.0;
+        e_esc.arena.pillars.clear();
+        e_esc.ag.x = -640.0;
+        e_esc.ag.z = 562.0;
+        e_esc.ag.state = AgState::Charge;
+        e_esc.ag.charge_dx = 1.0;
+        e_esc.ag.charge_dz = 0.0;
+        e_esc.ag.charge_ticks = 6;
+        e_esc.player.x = -640.0 + AG_CHARGE_SPEED * DT + 3.5;
+        e_esc.player.z = 562.0;
+        e_esc.step_single_tick();
+        assert_eq!(e_esc.ag.state, AgState::Gore);
+        assert_eq!(e_esc.player.hp, 150.0, "Running Gore must be pending on transition tick");
+        e_esc.player.x = -625.0; // move outside AG_MELEE_HIT_RADIUS (5.1u) before Frame-1 strike
+        e_esc.step_single_tick();
+        assert_eq!(e_esc.player.hp, 150.0, "Escaped target must take 0 dmg on Gore Frame 1");
+        assert_eq!(e_esc.ag.hits_dealt, 0);
+
+        // Stationary target takes hit on Frame 1; after 18t Gore, atk_cd has ~1.40s left (NOT 2.0s!).
+        let mut e_cd = ArenaEnv::new(cfg.clone(), 511);
+        e_cd.shadow_pop_cd = 999.0;
+        e_cd.arena.pillars.clear();
+        e_cd.ag.x = -640.0;
+        e_cd.ag.z = 562.0;
+        e_cd.ag.state = AgState::Charge;
+        e_cd.ag.charge_dx = 1.0;
+        e_cd.ag.charge_dz = 0.0;
+        e_cd.ag.charge_ticks = 6;
+        e_cd.ag.rammed_cd = 5.0;
+        e_cd.player.x = -640.0 + AG_CHARGE_SPEED * DT + 3.0;
+        e_cd.player.z = 562.0;
+        e_cd.step_single_tick(); // enters Gore, sets atk_cd = 2.0
+        assert_eq!(e_cd.ag.state, AgState::Gore);
+        assert_eq!(e_cd.player.hp, 150.0);
+        e_cd.step_single_tick(); // Gore tick 1 -> hits + knocks back!
+        assert!((150.0 - e_cd.player.hp - 20.0).abs() < 0.1);
+        assert_eq!(e_cd.ag.hits_dealt, 1);
+        // Finish remaining 17 ticks of Gore
+        for _ in 0..(AG_GORE_DUR_TICKS - 1) {
+            e_cd.step_single_tick();
+        }
+        assert_eq!(e_cd.ag.state, AgState::Walk);
+        let exp_atk_cd = AG_MELEE_COOLDOWN_SECS - (AG_GORE_DUR_TICKS as f32) * DT;
+        assert!(
+            (e_cd.ag.atk_cd - exp_atk_cd).abs() < 0.05,
+            "Gore exit must not reset atk_cd (got {}, expected ~{})",
+            e_cd.ag.atk_cd,
+            exp_atk_cd
+        );
+        // Reposition Wilson in melee range and verify Bite triggers right as 1.40s (~42t) expires!
+        e_cd.player.x = e_cd.ag.x + 3.5;
+        e_cd.player.z = e_cd.ag.z;
+        for _ in 0..44 {
+            e_cd.step_single_tick();
+            if e_cd.ag.state == AgState::Bite {
+                break;
+            }
+        }
+        assert_eq!(e_cd.ag.state, AgState::Bite, "Follow-up Bite must fire once ~1.40s remaining atk_cd elapses");
+
+        // Stopped Gore (overshoot) must not restart atk_cd (stays 0.0 if already ready)
+        let mut e_stop = ArenaEnv::new(cfg.clone(), 512);
+        e_stop.shadow_pop_cd = 999.0;
+        e_stop.arena.pillars.clear();
+        e_stop.ag.x = -634.0;
+        e_stop.ag.z = 562.0;
+        e_stop.ag.state = AgState::Charge;
+        e_stop.ag.charge_dx = 1.0;
+        e_stop.ag.charge_dz = 0.0;
+        e_stop.ag.charge_ticks = 0;
+        e_stop.ag.atk_cd = 0.0;
+        e_stop.player.x = -646.0;
+        e_stop.player.z = 562.0;
+        e_stop.step_single_tick();
+        assert_eq!(e_stop.ag.state, AgState::Gore);
+        assert_eq!(e_stop.ag.atk_cd, 0.0, "Stopped Gore (run_stop) must not restart atk_cd");
+    }
+
+    // 5. F-002: `ruins_cavein_obstacle` progressive capsule sizing (`OnUpdateObstacleSize`):
+    //    - During 0.5s settle: passthrough (0 radius), no shove.
+    //    - At settle completion with Wilson at 1.0u: establishes partial radius=0.5u (clear=1.0u),
+    //      blocking inward reversal while allowing outward movement.
+    //    - Across successive 0.5s periodic updates as Wilson moves outward: expands to full 1.0u (clear=1.50u).
     {
         let mut env = ArenaEnv::new(cfg.clone(), 508);
         env.shadow_pop_cd = 999.0;
@@ -3577,26 +3687,47 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         env.ag.stun_target_ticks = 99_999;
         let pid = env.arena.spawn_cavein(-634.0, 555.0).expect("spawn cavein");
         env.player.x = -634.0;
-        env.player.z = 555.6; // 0.6u from falling rock
+        env.player.z = 556.0; // 1.0u North of falling rock
+        // Advance through 1.40s fall (42t) + 0.25s partial settle (8t) = 50t
         for _ in 0..50 {
-            env.step_single_tick(); // impact + part of 0.5s settle
+            env.step_single_tick();
         }
         let pl = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
-        assert!(!pl.falling);
-        assert!(pl.player_passthrough, "Cave-in must stay character-passthrough while Wilson stands inside!");
-        assert!((env.player.z - 555.6).abs() < 0.05, "Settling cave-in must not shove occupied Wilson!");
-        // Advance past 0.5s settle while Wilson still inside -> barrier=true for AG, still passthrough for Wilson!
-        for _ in 0..20 {
+        assert!(!pl.falling && !pl.barrier);
+        assert!(pl.player_passthrough && pl.player_radius == 0.0);
+        assert!((env.player.z - 556.0).abs() < 0.05, "Settling cave-in must not shove occupied Wilson!");
+
+        // Advance past remaining 0.5s settle -> barrier=true AND immediate OnUpdateObstacleSize at d=1.0u -> radius=0.5u!
+        for _ in 0..10 {
             env.step_single_tick();
         }
         let pl2 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
         assert!(pl2.barrier);
-        assert!(pl2.player_passthrough);
-        // Move Wilson clear (>= 1.50u) -> locks solid and subsequently blocks re-entry!
-        env.player.z = 557.2; // 2.2u clear
-        env.step_single_tick();
+        assert!(!pl2.player_passthrough, "Partial clearance (d=1.0u) must enable partial character collision immediately!");
+        assert!((pl2.player_radius - 0.5).abs() < 0.05, "Expected partial player_radius ~0.5u, got {}", pl2.player_radius);
+        // Attempting to walk inward (< 1.0u) must be blocked by the partial capsule!
+        let (rx_in, rz_in) = env.arena.resolve_player_pos(-634.0, 555.4);
+        assert!(
+            ((rx_in + 634.0).hypot(rz_in - 555.0)) >= 1.0,
+            "Partial capsule must block inward movement below 1.0u!"
+        );
+
+        // Move Wilson outward to 1.3u -> stays partial until next 0.5s periodic tick, then expands to ~0.8u!
+        env.player.z = 556.3;
+        for _ in 0..16 {
+            env.step_single_tick();
+        }
         let pl3 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
-        assert!(!pl3.player_passthrough, "Cave-in must lock solid once Wilson clears >= 1.50u!");
+        assert!((pl3.player_radius - 0.8).abs() < 0.05, "Expected expanded radius ~0.8u, got {}", pl3.player_radius);
+
+        // Move Wilson fully clear (2.0u) -> next 0.5s update locks full PILLAR_FALLEN_PHYS_RADIUS (1.0u -> 1.50u clear)!
+        env.player.z = 557.0;
+        for _ in 0..16 {
+            env.step_single_tick();
+        }
+        let pl4 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+        assert!((pl4.player_radius - PILLAR_FALLEN_PHYS_RADIUS).abs() < 1e-4);
+        assert_eq!(pl4.obstacle_update_timer, 0.0);
         let (rx, rz) = env.arena.resolve_player_pos(-634.0, 555.6);
         assert!(
             ((rx + 634.0).hypot(rz - 555.0)) >= PILLAR_FALLEN_PLAYER_CLEAR,
@@ -3605,7 +3736,7 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
     }
 
     // 6. Replay JSON includes dropper_web metadata when spiders active + pillar `pt` field;
-    //    state_hash detects rammed_cd / has_rammed / player_passthrough mutations.
+    //    state_hash detects rammed_cd / has_rammed / gore_knockback / player_radius / obstacle_update_timer.
     {
         let mut env = ArenaEnv::new(cfg.clone(), 509);
         let mut rep = dst_ag_sim::replay::SimReplay::start("web_check", &env);
@@ -3621,7 +3752,13 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         env.ag.has_rammed = true;
         assert_ne!(env.state_hash(), h0, "state_hash must cover ag.has_rammed");
         env.ag.has_rammed = false;
-        env.arena.pillars[0].player_passthrough = true;
-        assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.player_passthrough");
+        env.ag.gore_knockback = true;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover ag.gore_knockback");
+        env.ag.gore_knockback = false;
+        env.arena.pillars[0].player_radius = 0.5;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.player_radius");
+        env.arena.pillars[0].player_radius = PILLAR_PERM_PHYS_RADIUS;
+        env.arena.pillars[0].obstacle_update_timer = 0.25;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.obstacle_update_timer");
     }
 }

@@ -421,7 +421,25 @@ function validateArena(arena) {
   if (hx < 1 || hx > 200 || hz < 1 || hz > 200) {
     throw new Error(`Arena half-extents out of bounds (${hx}x${hz}; expected 1..200)`);
   }
-  return { cx, cz, hx, hz };
+  const out = { cx, cz, hx, hz };
+  if (arena.dropper_web !== undefined && arena.dropper_web !== null) {
+    const dw = arena.dropper_web;
+    if (typeof dw !== "object" || Array.isArray(dw)) {
+      throw new Error("Arena dropper_web must be an object");
+    }
+    const { x, z, r } = dw;
+    if (![x, z, r].every((v) => typeof v === "number" && Number.isFinite(v))) {
+      throw new Error("Arena dropper_web coordinates and radius must be finite numbers");
+    }
+    if (Math.abs(x) > 1e6 || Math.abs(z) > 1e6) {
+      throw new Error(`Arena dropper_web position out of bounds (${x}, ${z})`);
+    }
+    if (r <= 0 || r > 50) {
+      throw new Error(`Arena dropper_web radius out of bounds (${r}; expected (0, 50])`);
+    }
+    out.dropper_web = { x, z, r };
+  }
+  return out;
 }
 
 function assertOptFinite(obj, key, ctx) {
