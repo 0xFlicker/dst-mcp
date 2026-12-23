@@ -536,7 +536,7 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     env.player.grass_cnt = 17;
     env.player.twigs_cnt = 9;
     env.player.skin_cnt = 3;
-    env.player.swing_cd = 0.15;
+    env.player.swing_cd = 0.10;
     env.player.flinch_rem = 0.15;
     env.player.craft_rem = 1.05;
     env.player.glow_rem = 45.0;
@@ -594,7 +594,7 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     expected[22] = 17.0 / 40.0;
     expected[23] = 9.0 / 40.0;
     expected[24] = 3.0 / 10.0;
-    expected[25] = 0.15 / 0.5;
+    expected[25] = 0.10 / 0.5;
     expected[26] = 0.15 / 0.3;
     expected[27] = 1.05 / 1.5;
     expected[28..36].copy_from_slice(&env.arena.clearance_8dir(-634.0, 562.0));
