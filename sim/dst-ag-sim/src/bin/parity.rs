@@ -21,38 +21,53 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn collect_files(dir: &Path, suffix: &str) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
+fn collect_files(dir: &Path, suffix: &str) -> Result<Vec<PathBuf>, String> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read_dir {}: {e}", dir.display())),
     };
-    let mut out: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map_or(false, |n| n.ends_with(suffix))
-        })
-        .collect();
+    let mut out = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", dir.display()))?;
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .map_or(false, |n| n.ends_with(suffix))
+        {
+            out.push(p);
+        }
+    }
     out.sort();
-    out
+    Ok(out)
 }
 
-fn check_human_demos(dir: &Path) -> (usize, f32, f32) {
-    let files = collect_files(dir, ".jsonl");
+fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
+    let files = collect_files(dir, ".jsonl")?;
     if files.is_empty() {
         println!("[human-demos] No .jsonl files found in {}", dir.display());
         println!("              Status: PENDING live human demos (record with `node scripts/play-arena.mjs`).");
-        return (0, 0.0, 0.0);
+        return Ok((0, 0.0, 0.0));
     }
 
     let mut total_snippets = 0usize;
     let mut sum_mean_err = 0.0f32;
     let mut max_err = 0.0f32;
+    let mut invalid_files = 0usize;
 
     for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy();
         match load_human_demo_jsonl(path) {
-            Ok(frames) if frames.len() >= 10 => {
-                let name = path.file_name().unwrap().to_string_lossy();
+            Ok(frames) if frames.len() >= 21 => {
+                // Reject non-monotonic timestamps before running snippet parity.
+                for w in frames.windows(2) {
+                    if !w[0].sim_t.is_finite() || !w[1].sim_t.is_finite() || w[1].sim_t < w[0].sim_t {
+                        return Err(format!(
+                            "[human-demos] {name}: non-monotonic or non-finite sim_t ({} -> {})",
+                            w[0].sim_t, w[1].sim_t
+                        ));
+                    }
+                }
                 let mut cfg = SimConfig::default();
                 cfg.latency = LatencyConfig::fixed_ms(180.0);
                 let mut file_err_sum = 0.0f32;
@@ -74,7 +89,9 @@ fn check_human_demos(dir: &Path) -> (usize, f32, f32) {
                     }
                     let mut env = ArenaEnv::new(cfg.clone(), 42);
                     let mut snip_err = 0.0f32;
-                    let mut cur_dir: Option<(f32, f32)> = None;
+                    let mut cur_move_dir: u8 = 0;
+                    // Track cumulative elapsed ticks from snippet start to avoid rounding drift bias.
+                    let mut sim_ticks_done: u64 = 0;
                     for i in start..end {
                         let fr = &frames[i];
                         let fnxt = &frames[i + 1];
@@ -82,19 +99,26 @@ fn check_human_demos(dir: &Path) -> (usize, f32, f32) {
                             match rpc.rpc.as_str() {
                                 "DirectWalking" | "DragWalking" => {
                                     if let (Some(dx), Some(dz)) = (rpc.x, rpc.z) {
-                                        cur_dir = Some((dx, dz));
+                                        cur_move_dir = PolicyAction::quantize_dir(dx, dz);
                                     }
                                 }
-                                "StopWalking" => cur_dir = None,
+                                "StopWalking" => cur_move_dir = 0,
                                 _ => {}
                             }
                         }
-                        let dt = (fnxt.sim_t - fr.sim_t).clamp(0.0, 0.25);
-                        let ticks = ((dt * TICK_RATE_HZ as f32).round() as usize).max(1);
-                        env.set_free_walk_dir(cur_dir);
-                        for _ in 0..ticks {
+                        // Enqueue commands through the exact 180 ms Lag-Comp-OFF RTT queue used in training/eval.
+                        env.latency.push(
+                            env.tick,
+                            PolicyAction::new(cur_move_dir, VerbAction::None),
+                            &mut env.rng,
+                        );
+                        let target_ticks = (((fnxt.sim_t - f0.sim_t).max(0.0) * TICK_RATE_HZ as f32).round() as u64)
+                            .max(sim_ticks_done);
+                        let delta_ticks = target_ticks - sim_ticks_done;
+                        for _ in 0..delta_ticks {
                             env.step_single_tick();
                         }
+                        sim_ticks_done = target_ticks;
                         snip_err += dist(env.player.x, env.player.z, fnxt.px, fnxt.pz);
                     }
                     let mean_snip = snip_err / ((end - start) as f32);
@@ -106,22 +130,37 @@ fn check_human_demos(dir: &Path) -> (usize, f32, f32) {
                     max_err = max_err.max(mean_snip);
                 }
 
-                println!(
-                    "[human-demos] {name}: {} frames, {file_n} snippets, mean_pos_drift={:.2}u, worst_snip={:.2}u",
-                    frames.len(),
-                    if file_n > 0 { file_err_sum / file_n as f32 } else { 0.0 },
-                    file_max
-                );
+                if file_n == 0 {
+                    invalid_files += 1;
+                    eprintln!("[human-demos] {name}: ERROR produced 0 snippets");
+                } else {
+                    println!(
+                        "[human-demos] {name}: {} frames, {file_n} snippets (180ms RTT queue), mean_pos_drift={:.2}u, worst_snip={:.2}u",
+                        frames.len(),
+                        file_err_sum / file_n as f32,
+                        file_max
+                    );
+                }
             }
             Ok(frames) => {
-                println!(
-                    "[human-demos] {}: skipped ({} frames < 10)",
-                    path.display(),
+                invalid_files += 1;
+                eprintln!(
+                    "[human-demos] {name}: ERROR insufficient frames ({} < 21 needed for 1 snippet)",
                     frames.len()
                 );
             }
-            Err(e) => eprintln!("[human-demos] ERROR {e}"),
+            Err(e) => {
+                invalid_files += 1;
+                eprintln!("[human-demos] ERROR {e}");
+            }
         }
+    }
+
+    if invalid_files > 0 && total_snippets == 0 {
+        return Err(format!("all {} human demo file(s) failed validation", files.len()));
+    }
+    if invalid_files > 0 {
+        return Err(format!("{invalid_files} human demo file(s) failed validation"));
     }
 
     let global_mean = if total_snippets > 0 {
@@ -129,14 +168,14 @@ fn check_human_demos(dir: &Path) -> (usize, f32, f32) {
     } else {
         0.0
     };
-    (total_snippets, global_mean, max_err)
+    Ok((total_snippets, global_mean, max_err))
 }
 
-fn check_heuristic_traces(dir: &Path) {
-    let files = collect_files(dir, "-trace.json");
+fn check_heuristic_traces(dir: &Path) -> Result<(), String> {
+    let files = collect_files(dir, "-trace.json")?;
     if files.is_empty() {
         println!("[traces] No *-trace.json files found in {}", dir.display());
-        return;
+        return Ok(());
     }
 
     let kit0 = StartingKit::world7_day974();
@@ -157,18 +196,25 @@ fn check_heuristic_traces(dir: &Path) {
     let mut out_of_bounds = 0usize;
     let mut pts_total = 0usize;
 
+    let mut invalid_traces = 0usize;
+    let mut valid_traces = 0usize;
+
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy();
         let tr = match load_heuristic_trace_json(path) {
             Ok(t) => t,
             Err(e) => {
+                invalid_traces += 1;
                 eprintln!("[traces] ERROR {e}");
                 continue;
             }
         };
         if tr.samples.len() < 2 {
+            invalid_traces += 1;
+            eprintln!("[traces] ERROR {name}: fewer than 2 samples ({})", tr.samples.len());
             continue;
         }
+        valid_traces += 1;
         let s0 = &tr.samples[0];
         let start_d = dist(s0.px, s0.pz, kit0.start_x, kit0.start_z);
         let init_ag_d = dist(s0.px, s0.pz, kit0.ag_x, kit0.ag_z);
@@ -278,19 +324,27 @@ fn check_heuristic_traces(dir: &Path) {
             }
         }
 
+        let trace_ag_d0 = if s0.mino_dist.is_finite() {
+            format!("{:.2}u", s0.mino_dist)
+        } else {
+            "n/a".to_string()
+        };
         println!(
-            "  {name}: dur={total_dur:.1}s, n={}, start_off={start_d:.2}u, ag_d0={init_ag_d:.2}u (trace={:.2}u), max_spd={max_obs_spd:.2}u/s, snip_err={:.2}u, san_drain={san_rate_str}, hun_end={:.0} (base_pred={expected_hun:.1})",
+            "  {name}: dur={total_dur:.1}s, n={}, start_off={start_d:.2}u, ag_d0={init_ag_d:.2}u (trace={trace_ag_d0}), max_spd={max_obs_spd:.2}u/s, snip_err={:.2}u, san_drain={san_rate_str}, hun_end={:.0} (base_pred={expected_hun:.1})",
             tr.samples.len(),
-            s0.mino_dist,
             if trace_steps > 0 { trace_err / trace_steps as f32 } else { 0.0 },
             slast.hunger,
         );
     }
 
+    if valid_traces == 0 || track_n == 0 {
+        return Err(format!("no valid heuristic trace snippets evaluated ({invalid_traces} invalid file(s))"));
+    }
+
     println!(
         "\n[parity-summary] bounds_contained={}/{pts_total}, speed<=6.9u/s={speed_ok}/{speed_total}, mean_0.8s_snip_err={:.2}u",
         pts_total - out_of_bounds,
-        if track_n > 0 { track_err_sum / track_n as f32 } else { 0.0 }
+        track_err_sum / track_n as f32
     );
     println!(
         "[parity-summary] armored_dmg_quanta [4,8,10,14,20,other] = {:?}",
@@ -315,6 +369,10 @@ fn check_heuristic_traces(dir: &Path) {
     println!(
         "[parity-summary] sim armored hit quanta: crawler={d_crawler:.1} beak={d_beak:.1} ag={d_ag:.1} cavein={d_rock:.1}"
     );
+    if invalid_traces > 0 {
+        return Err(format!("{invalid_traces} heuristic trace file(s) failed validation"));
+    }
+    Ok(())
 }
 
 fn main() {
@@ -326,12 +384,25 @@ fn main() {
         engine_fingerprint()
     );
 
-    let (demo_n, demo_mean, demo_max) = check_human_demos(&root.join(".local/human-demos"));
-    if demo_n > 0 {
-        println!(
-            "[human-demos] Aggregate: {demo_n} snippets, mean_drift={demo_mean:.2}u, max_drift={demo_max:.2}u"
-        );
+    let mut had_err = false;
+    match check_human_demos(&root.join(".local/human-demos")) {
+        Ok((demo_n, demo_mean, demo_max)) if demo_n > 0 => {
+            println!(
+                "[human-demos] Aggregate: {demo_n} snippets, mean_drift={demo_mean:.2}u, max_drift={demo_max:.2}u"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            had_err = true;
+            eprintln!("[human-demos] FAIL: {e}");
+        }
     }
-    check_heuristic_traces(&root.join(".local/guardian-fight-01"));
+    if let Err(e) = check_heuristic_traces(&root.join(".local/guardian-fight-01")) {
+        had_err = true;
+        eprintln!("[traces] FAIL: {e}");
+    }
     println!("\nNote: Live DST scripts.zip in-memory verification is pending on the Windows PC (DST is not installed on this workstation).");
+    if had_err {
+        std::process::exit(1);
+    }
 }

@@ -183,17 +183,19 @@ impl Shadow {
             );
             self.x = nx;
             self.z = nz;
+            let mut hit = None;
             if !self.atk_impact_done && dist(self.x, self.z, px, pz) <= 2.4 {
                 self.atk_impact_done = true;
-                return Some(self.kind.raw_damage());
+                hit = Some(self.kind.raw_damage());
             }
             if self.dash_rem <= 0.0 {
+                self.dash_rem = 0.0;
                 self.attacking = false;
                 self.atk_elapsed = 0.0;
                 self.atk_impact_done = false;
                 self.cooldown = self.kind.atk_cooldown();
             }
-            return None;
+            return hit;
         }
 
         if self.attacking {

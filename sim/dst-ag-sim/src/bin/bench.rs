@@ -41,7 +41,7 @@ fn run_worker(num_steps: usize, seed_base: u64) -> (usize, usize) {
     (kills, deaths)
 }
 
-fn export_replay(out_path: &PathBuf, seed: u64, rtt_ms: f32) {
+fn export_replay(out_path: &PathBuf, seed: u64, rtt_ms: f32) -> Result<(), String> {
     let mut cfg = SimConfig::default();
     cfg.latency = dst_ag_sim::config::LatencyConfig::fixed_ms(rtt_ms);
     let mut env = ArenaEnv::new(cfg, seed);
@@ -86,7 +86,8 @@ fn export_replay(out_path: &PathBuf, seed: u64, rtt_ms: f32) {
             break;
         }
     }
-    rep.write_to(out_path).expect("write replay");
+    rep.write_to(out_path)
+        .map_err(|e| format!("failed to write replay {}: {e}", out_path.display()))?;
     println!(
         "Exported replay to {} ({} frames, outcome={}, t={:.1}s, ag_hp={:.0}, wilson_hp={:.1}, col_stuns={}, leap_stuns={})",
         out_path.display(),
@@ -98,26 +99,76 @@ fn export_replay(out_path: &PathBuf, seed: u64, rtt_ms: f32) {
         env.ag.column_stuns,
         env.ag.leap_stuns
     );
+    Ok(())
+}
+
+fn parse_args(args: &[String]) -> Result<Option<(PathBuf, u64, f32)>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let mut export_path: Option<PathBuf> = None;
+    let mut seed: Option<u64> = None;
+    let mut rtt: Option<f32> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next_val = |idx: usize, flag: &str| -> Result<&str, String> {
+            let v = args
+                .get(idx + 1)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            if v.starts_with("--") {
+                return Err(format!("missing value for {flag} (got flag '{v}')"));
+            }
+            Ok(v.as_str())
+        };
+        match arg {
+            "--export-replay" => {
+                export_path = Some(PathBuf::from(next_val(i, arg)?));
+                i += 2;
+            }
+            "--seed" => {
+                let raw = next_val(i, arg)?;
+                seed = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --seed value '{raw}' (expected u64)"))?,
+                );
+                i += 2;
+            }
+            "--rtt" => {
+                let raw = next_val(i, arg)?;
+                let v = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --rtt value '{raw}' (expected finite ms in 0..=2000)"))?;
+                if !v.is_finite() || !(0.0..=2000.0).contains(&v) {
+                    return Err(format!("invalid --rtt value '{raw}' (expected finite ms in 0..=2000)"));
+                }
+                rtt = Some(v);
+                i += 2;
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+    match export_path {
+        Some(path) => Ok(Some((path, seed.unwrap_or(7), rtt.unwrap_or(180.0)))),
+        None => Err("--seed/--rtt require --export-replay <path>".to_string()),
+    }
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--export-replay") {
-        let path = PathBuf::from(args.get(pos + 1).expect("missing output path"));
-        let seed: u64 = args
-            .iter()
-            .position(|a| a == "--seed")
-            .and_then(|i| args.get(i + 1))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(7);
-        let rtt: f32 = args
-            .iter()
-            .position(|a| a == "--rtt")
-            .and_then(|i| args.get(i + 1))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(180.0);
-        export_replay(&path, seed, rtt);
-        return;
+    let args: Vec<String> = env::args().skip(1).collect();
+    match parse_args(&args) {
+        Ok(Some((path, seed, rtt))) => {
+            if let Err(e) = export_replay(&path, seed, rtt) {
+                eprintln!("bench error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("usage error: {e}\nusage: bench [--export-replay <path> [--seed <u64>] [--rtt <0..2000>]]");
+            std::process::exit(2);
+        }
     }
 
     let steps_per_thread = 100_000usize;

@@ -165,37 +165,172 @@ impl ArenaEnv {
         build_action_mask(&self.player, &self.ag, &self.shadows, &self.arena, self.done)
     }
 
-    /// Deterministic state fingerprint for scheduler/parallel/cross-arch checks.
+    /// Deterministic state fingerprint covering all transition-relevant state
+    /// (RNG words, ordered latency queue, player/AG/pillar/shadow/tentacle timers and targets).
     pub fn state_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix_u64 = |v: u64| {
             h ^= v;
             h = h.wrapping_mul(0x0100_0000_01b3);
         };
+        let mix_f32 = |mix: &mut dyn FnMut(u64), v: f32| {
+            mix(v.to_bits() as u64);
+        };
         mix_u64(self.tick);
-        mix_u64(self.player.x.to_bits() as u64);
-        mix_u64(self.player.z.to_bits() as u64);
-        mix_u64(self.player.hp.to_bits() as u64);
-        mix_u64(self.player.sanity.to_bits() as u64);
-        mix_u64(self.player.lantern_fuel.to_bits() as u64);
-        mix_u64(self.ag.x.to_bits() as u64);
-        mix_u64(self.ag.z.to_bits() as u64);
-        mix_u64(self.ag.hp.to_bits() as u64);
-        mix_u64(self.ag.state as u64);
+        mix_u64(self.done as u64);
+        mix_u64(self.terminal_paid as u64);
+        mix_u64(self.outcome as u64);
+        mix_u64(self.active_move_dir as u64);
+        mix_u64(match self.pending_shadow_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
+        for w in self.rng.state_words() {
+            mix_u64(w);
+        }
+        mix_u64(self.latency.last_deliver_tick());
+        mix_u64(self.latency.pending_len() as u64);
+        for (dtk, mv, v) in self.latency.iter_pending() {
+            mix_u64(dtk);
+            mix_u64(((mv as u64) << 8) | v as u64);
+        }
+        mix_f32(&mut mix_u64, self.shadow_spawn_cd);
+        mix_f32(&mut mix_u64, self.tentacle_ambient_cd);
+        mix_f32(&mut mix_u64, self.reward_damage_paid);
+
+        // Player state
+        let p = &self.player;
+        mix_f32(&mut mix_u64, p.x);
+        mix_f32(&mut mix_u64, p.z);
+        mix_f32(&mut mix_u64, p.vx);
+        mix_f32(&mut mix_u64, p.vz);
+        mix_f32(&mut mix_u64, p.hp);
+        mix_f32(&mut mix_u64, p.hunger);
+        mix_f32(&mut mix_u64, p.sanity);
+        mix_u64(p.move_dir as u64);
+        mix_u64(p.moving as u64);
+        mix_u64(p.dead as u64);
+        mix_u64(p.hands as u64);
+        mix_f32(&mut mix_u64, p.hambat_freshness);
+        mix_u64(p.swing_active as u64);
+        mix_f32(&mut mix_u64, p.swing_timer);
+        mix_u64(p.swing_hit_done as u64);
+        mix_u64(p.chain_armed as u64);
+        mix_f32(&mut mix_u64, p.swing_cd);
+        mix_u64(match p.swing_target {
+            None => 0,
+            Some(SwingTarget::Ag) => 1,
+            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
+        });
+        mix_u64(match p.next_swing_target {
+            None => 0,
+            Some(SwingTarget::Ag) => 1,
+            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
+        });
+        mix_f32(&mut mix_u64, p.flinch_rem);
+        mix_u64(match p.craft_kind { None => 0, Some(CraftKind::Footballhat) => 1, Some(CraftKind::Torch) => 2 });
+        mix_f32(&mut mix_u64, p.craft_rem);
+        mix_u64(match p.eat_kind { None => 0, Some(EatKind::Glowberry) => 1, Some(EatKind::Bluecap) => 2 });
+        mix_f32(&mut mix_u64, p.eat_rem);
+        mix_f32(&mut mix_u64, p.head_durability);
+        mix_u64(p.spare_hats as u64);
+        mix_u64(p.has_lantern_carried as u64);
+        mix_f32(&mut mix_u64, p.lantern_fuel);
+        mix_u64(p.ground_lantern.is_some() as u64);
+        if let Some(gl) = &p.ground_lantern {
+            mix_f32(&mut mix_u64, gl.x);
+            mix_f32(&mut mix_u64, gl.z);
+        }
+        mix_u64(p.torch_cnt as u64);
+        mix_f32(&mut mix_u64, p.torch_fuel);
+        mix_f32(&mut mix_u64, p.glow_rem);
+        mix_u64(((p.glow_cnt as u64) << 24) | ((p.blue_cnt as u64) << 16) | ((p.bulb_cnt as u64) << 8) | p.skin_cnt as u64);
+        mix_u64(((p.grass_cnt as u64) << 16) | p.twigs_cnt as u64);
+        mix_f32(&mut mix_u64, p.dark_timer);
+        mix_u64(((p.charlie_warned as u64) << 1) | p.charlie_has_struck as u64);
+
+        // AG state
+        let a = &self.ag;
+        mix_f32(&mut mix_u64, a.x);
+        mix_f32(&mut mix_u64, a.z);
+        mix_f32(&mut mix_u64, a.rot_rad);
+        mix_f32(&mut mix_u64, a.hp);
+        mix_u64(a.phase2 as u64);
+        mix_u64(a.state as u64);
+        mix_u64(a.state_ticks as u64);
+        mix_f32(&mut mix_u64, a.atk_cd);
+        mix_f32(&mut mix_u64, a.leap_cd);
+        mix_u64(a.melee_hit_done as u64);
+        mix_f32(&mut mix_u64, a.charge_dx);
+        mix_f32(&mut mix_u64, a.charge_dz);
+        mix_f32(&mut mix_u64, a.charge_dur);
+        mix_f32(&mut mix_u64, a.stun_target);
+        mix_u64(a.leap_locked as u64);
+        mix_f32(&mut mix_u64, a.leap_tx);
+        mix_f32(&mut mix_u64, a.leap_tz);
+        mix_u64(((a.ring2_active as u64) << 1) | a.ring2_hit_done as u64);
+        mix_u64(a.ring2_elapsed_ticks as u64);
+
+        // Arena pillars
+        mix_u64(self.arena.next_entity_id as u64);
+        mix_u64(self.arena.pillars.len() as u64);
+        for pl in &self.arena.pillars {
+            mix_u64(pl.id as u64);
+            mix_f32(&mut mix_u64, pl.x);
+            mix_f32(&mut mix_u64, pl.z);
+            mix_u64(((pl.falling as u64) << 2) | ((pl.barrier as u64) << 1) | pl.breaking as u64);
+            mix_f32(&mut mix_u64, pl.falling_timer);
+            mix_f32(&mut mix_u64, pl.settle_timer);
+            mix_f32(&mut mix_u64, pl.cooldown);
+            mix_f32(&mut mix_u64, pl.break_timer);
+        }
+
+        // Shadows & Tentacles
         mix_u64(self.shadows.len() as u64);
         for s in &self.shadows {
-            mix_u64(s.x.to_bits() as u64);
-            mix_u64(s.z.to_bits() as u64);
-            mix_u64(s.hp.to_bits() as u64);
+            mix_u64(s.id as u64);
+            mix_u64(s.kind as u64);
+            mix_f32(&mut mix_u64, s.x);
+            mix_f32(&mut mix_u64, s.z);
+            mix_f32(&mut mix_u64, s.hp);
+            mix_u64(((s.attacking as u64) << 2) | ((s.atk_impact_done as u64) << 1) | s.horn_windup as u64);
+            mix_f32(&mut mix_u64, s.atk_elapsed);
+            mix_f32(&mut mix_u64, s.cooldown);
+            mix_f32(&mut mix_u64, s.dash_rem);
         }
         mix_u64(self.tentacles.len() as u64);
-        mix_u64(self.arena.pillars.len() as u64);
+        for t in &self.tentacles {
+            mix_u64(t.id as u64);
+            mix_u64(t.state as u64);
+            mix_f32(&mut mix_u64, t.x);
+            mix_f32(&mut mix_u64, t.z);
+            mix_f32(&mut mix_u64, t.state_timer);
+            mix_f32(&mut mix_u64, t.lifetime);
+            mix_f32(&mut mix_u64, t.cooldown);
+        }
         h
     }
 
     /// Advance 1 policy step (10 Hz = `TICKS_PER_ACTION` = 3 simulation ticks at 30 Hz).
     pub fn step(&mut self, action: PolicyAction) -> StepResult {
         if self.done {
+            // If `step_single_tick()` reached a terminal state before `step()`, still deliver
+            // the unpaid terminal transition and reward strictly ONCE.
+            if !self.terminal_paid {
+                let prev_ag_dmg = self.ag.total_damage_taken;
+                let mut reward = (5.0 * (prev_ag_dmg / AG_MAX_HP) - self.reward_damage_paid).max(0.0);
+                self.reward_damage_paid += reward;
+                self.terminal_paid = true;
+                match self.outcome {
+                    Outcome::AgKilled => reward += 10.0,
+                    Outcome::WilsonDied | Outcome::Timeout => reward -= 10.0,
+                    Outcome::Ongoing => {}
+                }
+                return StepResult {
+                    obs: self.observe(),
+                    reward,
+                    done: true,
+                    outcome: self.outcome,
+                    mask: ActionMask::dead(),
+                };
+            }
             return StepResult {
                 obs: self.observe(),
                 reward: 0.0,
@@ -260,25 +395,11 @@ impl ArenaEnv {
         self.advance_physics_tick();
     }
 
-    /// Helper for parity replays: inject a continuous world-space movement vector directly
-    /// through the latency queue (without compass quantization).
-    pub fn set_free_walk_dir(&mut self, dir: Option<(f32, f32)>) {
-        self.player.free_dir = dir;
-        if let Some((dx, dz)) = dir {
-            if dx * dx + dz * dz >= 1e-4 {
-                self.player.moving = true;
-            } else {
-                self.player.moving = false;
-            }
-        }
-    }
-
     fn apply_action(&mut self, cmd: PolicyAction) {
         if self.player.dead {
             return;
         }
         self.active_move_dir = cmd.move_dir;
-        self.player.free_dir = None;
         self.player.last_verb = cmd.verb;
 
         // Movement cancels active craft/eat immediately, and cancels swing recovery AFTER Frame 8
@@ -304,10 +425,15 @@ impl ArenaEnv {
         } else if cmd.move_dir == 0 && cmd.verb == VerbAction::None {
             self.player.move_dir = 0;
             self.player.moving = false;
+            self.pending_shadow_target = None;
         }
 
         if cmd.verb == VerbAction::None {
             return;
+        }
+        // Any verb other than shadow attack cancels an earlier out-of-range shadow pursuit.
+        if !matches!(cmd.verb, VerbAction::AttackNearestBeak | VerbAction::AttackNearestCrawler) {
+            self.pending_shadow_target = None;
         }
         self.total_verbs_issued += 1;
 
@@ -384,7 +510,7 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EatGlowberry => {
-                if self.player.glow_cnt > 0 && !self.player.is_busy() {
+                if self.player.glow_cnt > 0 && !self.player.is_busy() && !self.player.swing_active {
                     self.player.moving = false;
                     self.player.move_dir = 0;
                     self.player.eat_kind = Some(EatKind::Glowberry);
@@ -395,7 +521,7 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EatBluecap => {
-                if self.player.blue_cnt > 0 && !self.player.is_busy() {
+                if self.player.blue_cnt > 0 && !self.player.is_busy() && !self.player.swing_active {
                     self.player.moving = false;
                     self.player.move_dir = 0;
                     self.player.eat_kind = Some(EatKind::Bluecap);
@@ -406,7 +532,7 @@ impl ArenaEnv {
                 }
             }
             VerbAction::CraftFootballhat => {
-                if self.player.can_craft_hat() && !self.player.is_busy() {
+                if self.player.can_craft_hat() && !self.player.is_busy() && !self.player.swing_active {
                     self.player.moving = false;
                     self.player.move_dir = 0;
                     self.player.craft_kind = Some(CraftKind::Footballhat);
@@ -417,7 +543,7 @@ impl ArenaEnv {
                 }
             }
             VerbAction::CraftTorch => {
-                if self.player.can_craft_torch() && !self.player.is_busy() {
+                if self.player.can_craft_torch() && !self.player.is_busy() && !self.player.swing_active {
                     self.player.moving = false;
                     self.player.move_dir = 0;
                     self.player.craft_kind = Some(CraftKind::Torch);
@@ -525,14 +651,7 @@ impl ArenaEnv {
         let prev_px = self.player.x;
         let prev_pz = self.player.z;
         if !self.player.dead && !self.player.is_busy() && !self.player.swing_active {
-            let move_vec = if let Some(fv) = self.player.free_dir {
-                let len = (fv.0 * fv.0 + fv.1 * fv.1).sqrt();
-                if len >= 1e-4 {
-                    Some((fv.0 / len, fv.1 / len))
-                } else {
-                    None
-                }
-            } else if let Some(id) = self.pending_shadow_target {
+            let move_vec = if let Some(id) = self.pending_shadow_target {
                 if let Some(s) = self.shadows.iter().find(|s| s.id == id) {
                     let sd = dist(self.player.x, self.player.z, s.x, s.z);
                     if sd <= 3.55 {

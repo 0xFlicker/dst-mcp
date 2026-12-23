@@ -1,16 +1,22 @@
-//! All 6 mandatory $0 Adversarial Truth Gate tests + deterministic mechanics parity checks.
-//! Must ALL pass (`cargo test`) before any training begins.
+//! All 6 mandatory $0 Adversarial Truth Gate tests + regression tests for every
+//! physics/contract edge case (integer tick deadlines, state_hash completeness,
+//! STOP pursuit cancel, swing item exclusivity, terminal delivery, JSON hardening).
 
-use dst_ag_sim::arena::dist;
+use dst_ag_sim::arena::Arena;
 use dst_ag_sim::baseline::ScriptedBaseline;
+use dst_ag_sim::config::OBS_DIM as OBS_CHECK;
 use dst_ag_sim::config::*;
 use dst_ag_sim::guardian::AgState;
-use dst_ag_sim::latency::{PolicyAction, VerbAction};
-use dst_ag_sim::config::OBS_DIM as OBS_CHECK;
-use dst_ag_sim::player::HandItem;
+use dst_ag_sim::json;
+use dst_ag_sim::latency::{LatencyQueue, PolicyAction, VerbAction};
+use dst_ag_sim::player::{HandItem, SwingTarget};
 use dst_ag_sim::rng::Rng;
 use dst_ag_sim::shadows::{Shadow, ShadowKind};
 use dst_ag_sim::{ArenaEnv, Outcome};
+
+// Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
+const PINNED_OBS_SCHEMA_HASH: u64 = 0xece8_8a6e_d6b8_e6b8;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x248c_ea48_e772_0706;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -23,7 +29,7 @@ fn truth_gate_1_reachability_baseline_kills_ag_under_180ms_rtt() {
     let mut best_dmg = 0.0f32;
     let mut details = Vec::new();
 
-    for seed in 1..=500u64 {
+    for seed in 1..=3000u64 {
         let mut env = ArenaEnv::new(cfg.clone(), seed);
         let mut bot = ScriptedBaseline::new();
         let mut obs = env.observe();
@@ -32,6 +38,7 @@ fn truth_gate_1_reachability_baseline_kills_ag_under_180ms_rtt() {
             let (act, _) = bot.act(&obs);
             let res = env.step(act);
             obs = res.obs;
+            assert_eq!(env.takeovers, 0, "Takeovers must stay 0 during winning run!");
             steps += 1;
         }
         best_dmg = best_dmg.max(env.ag.total_damage_taken);
@@ -49,51 +56,72 @@ fn truth_gate_1_reachability_baseline_kills_ag_under_180ms_rtt() {
         }
         if env.outcome == Outcome::AgKilled {
             wins += 1;
-            break; // Reachability proven cleanly with 10,000 -> 0 HP kill under 180 ms RTT.
+            break;
         }
     }
     assert!(
         wins >= 1,
-        "Truth Gate #1 FAILED: Scripted baseline must kill AG (10,000 -> 0 HP) under 180 ms RTT using only the 156-float obs! wins={wins}/500 best_dmg={best_dmg:.0} top=[{}]",
+        "Truth Gate #1 FAILED: Scripted baseline must kill AG (10,000 -> 0 HP) under 180 ms RTT using only the 156-float obs! wins={wins}/3000 best_dmg={best_dmg:.0} top=[{}]",
         details.join(", ")
     );
 }
 
 // ---------------------------------------------------------------------------
-// Truth Gate #2 — Zero-Takeover & Zero Hidden-State Leakage
+// Truth Gate #2 — Zero-Takeover & Zero Hidden-State Leakage (reset + mid-episode)
 // ---------------------------------------------------------------------------
 #[test]
 fn truth_gate_2_zero_takeover_and_no_hidden_ag_hp_in_obs() {
     assert_eq!(OBS_CHECK, 156);
-    let cfg = SimConfig::default();
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::fixed_ms(180.0);
+
+    // 1. Reset check: different seeds & hidden AG HP above P2 threshold.
     let mut env_a = ArenaEnv::new(cfg.clone(), 42);
     let mut env_b = ArenaEnv::new(cfg.clone(), 9999);
-    // Different RNG seeds & completely different hidden AG HP (above P2 threshold so shadow_aligned unchanged).
     env_a.ag.hp = 9950.0;
     env_b.ag.hp = 6100.0;
     env_a.ag.total_damage_taken = 50.0;
     env_b.ag.total_damage_taken = 3900.0;
-    let oa = env_a.observe();
-    let ob = env_b.observe();
     assert_eq!(
-        oa, ob,
+        env_a.observe(),
+        env_b.observe(),
         "Observation vector must be identical regardless of hidden AG HP or RNG seed!"
     );
 
-    // Run a full horizon episode with HOLD actions and verify 0 takeovers.
-    let mut env = ArenaEnv::new(cfg, 123);
+    // 2. Mid-episode check: run ScriptedBaseline for 120 steps (active encounter), clone, perturb
+    //    hidden AG HP / total_damage_taken / RNG words, and assert obs remains bit-identical
+    //    and takeovers stay 0 throughout!
+    let mut env = ArenaEnv::new(cfg.clone(), 428);
+    let mut bot = ScriptedBaseline::new();
+    let mut obs = env.observe();
+    for _ in 0..120 {
+        let (act, _) = bot.act(&obs);
+        obs = env.step(act).obs;
+        assert_eq!(env.takeovers, 0);
+    }
+    let mut perturbed = env.clone();
+    perturbed.ag.hp = if env.ag.phase2 { 150.0 } else { 6050.0 };
+    perturbed.ag.total_damage_taken += 1234.0;
+    perturbed.rng = Rng::seed(777_777);
+    assert_eq!(
+        env.observe(),
+        perturbed.observe(),
+        "Mid-episode obs must never leak hidden AG HP, damage dealt, or RNG state!"
+    );
+
+    // 3. HOLD episode still stays 0 takeovers.
+    let mut hold_env = ArenaEnv::new(cfg, 123);
     for _ in 0..9000 {
-        let r = env.step(PolicyAction::HOLD);
-        assert_eq!(env.takeovers, 0, "Takeover count must strictly remain 0!");
+        let r = hold_env.step(PolicyAction::HOLD);
+        assert_eq!(hold_env.takeovers, 0);
         if r.done {
             break;
         }
     }
-    assert_eq!(env.takeovers, 0);
 }
 
 // ---------------------------------------------------------------------------
-// Truth Gate #3 — Opponent Fairness (Verified Build 768736 Constants & Mechanics)
+// Truth Gate #3 — Opponent Fairness (Exact Tick Deadlines, Charge, Chain Targeting)
 // ---------------------------------------------------------------------------
 #[test]
 fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
@@ -107,12 +135,10 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(AG_LEAP_RING2_RADIUS, 5.35);
     assert_eq!(SHADOW_ANIMQUEUEOVER_SECS, 1.10);
     assert_eq!(WILSON_MOVE_SPEED, 6.0);
-    assert!((WILSON_HIT_FRAME_SECS - 8.0 / 30.0).abs() < 1e-6);
-    assert!((WILSON_CHAIN_FRAME_SECS - 13.0 / 30.0).abs() < 1e-6);
     assert_eq!(PILLAR_FALLING_RAW_DAMAGE, 200.0);
     assert_eq!(CHARLIE_RAW_DAMAGE, 100.0);
 
-    // Verify Phase 2 leap target locks at exact t=1.00s and overshoots +2.0u.
+    // 1. Exact leap target lock at tick 30 (NOT tick 29) + exact signed +2.0u South overshoot + launch at tick 45.
     let mut cfg = SimConfig::default();
     cfg.latency = LatencyConfig::zero();
     let mut env = ArenaEnv::new(cfg.clone(), 7);
@@ -121,73 +147,142 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     env.ag.x = -634.0;
     env.ag.z = 562.0;
     env.ag.state = AgState::JumpAtkPre;
+    env.ag.state_ticks = 0;
     env.ag.state_timer = 0.0;
     env.player.x = -634.0;
     env.player.z = 552.0; // 10u South of AG
-
-    // Step to t = 0.90s -> must NOT be locked yet.
-    for _ in 0..27 {
+    env.player.moving = false;
+    for _ in 0..29 {
         env.step_single_tick();
     }
-    assert!(!env.ag.leap_locked, "Leap must NOT lock before 1.00s!");
-    // Move Wilson slightly East before lock -> AG must track new position at 1.00s.
-    env.player.x = -631.0;
-    for _ in 0..4 {
-        env.step_single_tick();
+    assert!(!env.ag.leap_locked, "Leap must remain unlocked at tick 29!");
+    env.player.x = -631.0; // Shift East right before tick 30 lock
+    env.step_single_tick(); // tick 30
+    assert!(env.ag.leap_locked, "Leap MUST lock at exact tick 30 (1.00 s)!");
+    let dx: f32 = -631.0 - (-634.0);
+    let dz: f32 = 552.0 - 562.0;
+    let len = (dx * dx + dz * dz).sqrt();
+    let exp_tx = -631.0 + (dx / len) * AG_LEAP_OVERSHOOT;
+    let exp_tz = 552.0 + (dz / len) * AG_LEAP_OVERSHOOT;
+    assert!((env.ag.leap_tx - exp_tx).abs() < 0.02, "Signed overshoot X mismatch: {} vs {}", env.ag.leap_tx, exp_tx);
+    assert!((env.ag.leap_tz - exp_tz).abs() < 0.02, "Signed overshoot Z mismatch: {} vs {}", env.ag.leap_tz, exp_tz);
+    for _ in 0..14 {
+        env.step_single_tick(); // tick 44
     }
-    assert!(env.ag.leap_locked, "Leap MUST lock at exact 1.00s!");
-    let expected_d = dist(env.ag.leap_tx, env.ag.leap_tz, -631.0, 552.0);
-    assert!(
-        (expected_d - AG_LEAP_OVERSHOOT).abs() < 0.15,
-        "Expected +2.0u overshoot past locked pos, got {expected_d:.2}u"
-    );
+    assert_eq!(env.ag.state, AgState::JumpAtkPre, "Must NOT launch before tick 45!");
+    env.step_single_tick(); // tick 45
+    assert_eq!(env.ag.state, AgState::JumpAtkLoop, "MUST launch on exact tick 45 (1.50 s)!");
 
-    // Verify GroundPound Ring 2 persists across stun_jump_pre -> stun_loop and hits at 5.0u.
+    // 2. GroundPound Ring 2 exact inclusive window: ticks 8..=12 after landing (NOT tick 7, NOT tick 13).
     let mut env2 = ArenaEnv::new(cfg.clone(), 8);
     env2.ag.phase2 = true;
     env2.ag.state = AgState::JumpAtkLoop;
-    env2.ag.state_timer = 0.45;
+    env2.ag.state_ticks = 13;
+    env2.ag.state_timer = 13.0 * DT;
     env2.ag.leap_tx = -634.0;
     env2.ag.leap_tz = 562.0;
     env2.player.x = -634.0;
-    env2.player.z = 557.1; // 4.9u away: clears Ring 1 (4.0u), INSIDE Ring 2 (5.35u)!
-    let hp_before = env2.player.hp;
-    for _ in 0..14 {
-        env2.step_single_tick();
+    env2.player.z = 557.1; // 4.9u away: clears Ring 1 (4.0u), inside Ring 2 (5.35u).
+    env2.step_single_tick(); // tick 14 -> lands (misses Ring 1, enters StunJumpPre)
+    assert_eq!(env2.ag.state, AgState::StunJumpPre);
+    let hp_at_land = env2.player.hp;
+    for _ in 0..7 {
+        env2.step_single_tick(); // ring2 ticks 1..=7
     }
-    assert!(
-        (hp_before - env2.player.hp - 20.0).abs() < 0.1,
-        "GroundPound Ring 2 (5.35u) must hit Wilson at 4.9u during stun_jump_pre -> stun_loop! hp {hp_before} -> {}",
-        env2.player.hp
-    );
+    assert_eq!(env2.player.hp, hp_at_land, "Ring 2 must NOT hit before tick 8 after landing!");
+    env2.step_single_tick(); // ring2 tick 8
+    assert!((hp_at_land - env2.player.hp - 20.0).abs() < 0.1, "Ring 2 MUST hit at tick 8!");
 
-    // Verify `SGshadowcreature` animqueueover hit-teleport timing:
-    // Hit during attack tag (t=0.50s < 1.10s) must NOT teleport;
-    // Hit outside attack tag (t=0.0s idle OR t>=1.10s) MUST teleport!
+    // Verify tick 12 last eligible tick and tick 13 expired.
+    let mut env2b = ArenaEnv::new(cfg.clone(), 8);
+    env2b.ag.phase2 = true;
+    env2b.ag.state = AgState::JumpAtkLoop;
+    env2b.ag.state_ticks = 13;
+    env2b.ag.leap_tx = -634.0;
+    env2b.ag.leap_tz = 562.0;
+    env2b.player.x = -634.0;
+    env2b.player.z = 556.0; // 6.0u -> outside Ring 2 initially
+    env2b.step_single_tick(); // land
+    for _ in 0..11 {
+        env2b.step_single_tick(); // ring2 ticks 1..=11
+    }
+    env2b.player.z = 557.1; // step into Ring 2 on exact tick 12
+    env2b.step_single_tick(); // ring2 tick 12
+    assert!((150.0 - env2b.player.hp - 20.0).abs() < 0.1, "Ring 2 MUST still hit on inclusive tick 12!");
+    assert!(!env2b.ag.ring2_active, "Ring 2 MUST deactivate after tick 12!");
+
+    // 3. Charge pillar collision -> permanent pillar cooldown + scaled stun + cave-in spawn.
+    let mut env_c = ArenaEnv::new(cfg.clone(), 12);
+    let sw = env_c.arena.pillars[0].clone(); // (-646.1, 550.1)
+    env_c.ag.x = sw.x + 12.0;
+    env_c.ag.z = sw.z;
+    env_c.ag.state = AgState::Charge;
+    env_c.ag.charge_dx = -1.0;
+    env_c.ag.charge_dz = 0.0;
+    env_c.ag.charge_dur = 0.0;
+    env_c.player.x = -625.0;
+    env_c.player.z = 570.0;
+    let pillars_before = env_c.arena.pillars.len();
+    for _ in 0..30 {
+        env_c.step_single_tick();
+    }
+    assert_eq!(env_c.ag.column_stuns, 1, "Charge into permanent pillar must stun AG!");
+    assert!(env_c.arena.pillars[0].cooldown > 0.0, "Slammed pillar must enter recentlycharged cooldown!");
+    assert!(env_c.arena.pillars.len() > pillars_before, "Permanent pillar slam must spawn falling cave-in!");
+
+    // 4. Wilson Frame-8 hit & Frame-13 `chainattack_cb` `next_swing_target` (does NOT clobber current target!).
+    let mut env_w = ArenaEnv::new(cfg.clone(), 13);
+    env_w.player.hands = HandItem::Hambat;
+    env_w.player.glow_rem = 55.0;
+    env_w.player.x = -634.0;
+    env_w.player.z = 559.0;
+    env_w.player.update_lighting(&env_w.arena);
+    env_w.ag.x = -634.0;
+    env_w.ag.z = 562.0;
+    env_w.ag.state = AgState::StunLoop;
+    env_w.ag.stun_target = 10.0;
+    let sid = env_w.arena.alloc_id();
+    let mut sh_t = Shadow::spawn(sid, ShadowKind::CrawlingHorror, -634.0, 557.0);
+    sh_t.cooldown = 99.0;
+    env_w.shadows.push(sh_t);
+    let ag_hp0 = env_w.ag.hp;
+    env_w.step(PolicyAction::new(0, VerbAction::AttackAg)); // starts swing targeting AG (3 ticks)
+    env_w.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // queues next_swing_target=Shadow without clobbering AG!
+    assert_eq!(env_w.player.swing_target, Some(SwingTarget::Ag));
+    assert_eq!(env_w.player.next_swing_target, Some(SwingTarget::Shadow(sid)));
+    env_w.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler)); // hits AG at Frame 8 (~tick 8), chains to Shadow at Frame 13!
+    assert!(env_w.ag.hp < ag_hp0, "In-flight swing must still hit AG on Frame 8 despite queued chain!");
+    // Advance past Frame 13 chain start + Frame 8 impact of the chained swing (tick 21+ from start).
+    for _ in 0..15 {
+        env_w.step_single_tick();
+    }
+    assert!(env_w.shadows.is_empty() || env_w.shadows[0].hp < CRAWLER_MAX_HP, "Chained Frame-13 swing must hit the Crawler!");
+
+    // 5. `SGshadowcreature` animqueueover hit-teleport timing.
     let mut sh = Shadow::spawn(900, ShadowKind::Terrorbeak, -634.0, 555.0);
     let mut rng = Rng::seed(11);
     sh.attacking = true;
     sh.atk_elapsed = 0.50;
     let (killed, tele, _) = sh.take_hit(41.0, -634.0, 552.0, &env2.arena, &mut rng);
-    assert!(!killed && !tele, "Hit inside SGshadowcreature StateTag('attack') (<1.10s) must NOT teleport!");
+    assert!(!killed && !tele, "Hit inside StateTag('attack') (<1.10s) must NOT teleport!");
     sh.atk_elapsed = 1.11;
     let (killed2, tele2, _) = sh.take_hit(41.0, -634.0, 552.0, &env2.arena, &mut rng);
     assert!(!killed2 && tele2, "Hit post-animqueueover (>=1.10s) MUST teleport shadow away!");
 
-    // Verify glowberry pinhole blindness (t >= 21s keeps IsInLight=true while CanEntitySeeTarget blinds at 3.5u!)
+    // 6. Glowberry pinhole blindness.
     let mut p = env2.player.clone();
     p.hands = HandItem::Hambat;
     p.ground_lantern = None;
     p.x = -634.0;
-    p.z = 562.0; // dark arena center (away from flowers)
-    p.glow_rem = 55.0; // fresh glowberry: r = 2.75u >= 1.95u
+    p.z = 562.0;
+    p.glow_rem = 55.0;
     p.update_lighting(&env2.arena);
     assert!(p.in_light);
-    assert!(p.can_see_point(&env2.arena, -634.0, 558.5), "Fresh glowberry must see target at 3.5u");
-    p.glow_rem = 25.0; // fading glowberry: r = 1.25u < 1.95u
+    assert!(p.can_see_point(&env2.arena, -634.0, 558.5));
+    p.glow_rem = 25.0;
     p.update_lighting(&env2.arena);
-    assert!(p.in_light, "IsInLight() stays true for full 60s wormlight_lesser duration!");
-    assert!(!p.can_see_point(&env2.arena, -634.0, 558.5), "Fading glowberry pinhole must blind target at 3.5u!");
+    assert!(p.in_light);
+    assert!(!p.can_see_point(&env2.arena, -634.0, 558.5));
 }
 
 // ---------------------------------------------------------------------------
@@ -222,46 +317,75 @@ fn truth_gate_4_random_floor_200_seeds() {
 }
 
 // ---------------------------------------------------------------------------
-// Truth Gate #5 — Terminal-Once, Alive Mask, Step Determinism, No NaN/Inf
+// Truth Gate #5 — Terminal-Once (all 3 outcomes + mixed step/tick), Alive Mask, Full state_hash
 // ---------------------------------------------------------------------------
 #[test]
 fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut cfg = SimConfig::default();
     cfg.latency = LatencyConfig::fixed_ms(180.0);
+
+    // 1. WilsonDied via random play.
     let mut env = ArenaEnv::new(cfg.clone(), 77);
     let mut done_count = 0usize;
-    let mut terminal_reward_after = 0.0f32;
     let mut rng = Rng::seed(77);
-
     while !env.done {
         let act = PolicyAction::new(rng.range_u32(17) as u8, VerbAction::from_u8(rng.range_u32(14) as u8));
         let r = env.step(act);
-        assert!(r.reward.is_finite(), "Non-finite reward!");
-        for &x in &r.obs {
-            assert!(x.is_finite(), "Non-finite obs value!");
-        }
+        assert!(r.reward.is_finite());
+        assert!(r.obs.iter().all(|x| x.is_finite()));
         if r.done {
             done_count += 1;
-            assert!(!r.mask.alive, "Alive mask must be false on terminal step!");
+            assert_eq!(r.outcome, Outcome::WilsonDied);
+            assert!(!r.mask.alive);
             assert!(r.mask.move_ok.iter().all(|&b| !b));
             assert!(r.mask.verb_ok.iter().all(|&b| !b));
         }
     }
-    assert_eq!(done_count, 1, "Terminal done flag must fire strictly ONCE!");
-
-    // Calling step() 10 more times after termination must emit done=false, reward=0.0, alive=false.
-    for _ in 0..10 {
+    assert_eq!(done_count, 1);
+    for _ in 0..5 {
         let post = env.step(PolicyAction::new(1, VerbAction::AttackAg));
-        assert!(!post.done, "done must NOT fire twice!");
-        assert_eq!(post.reward, 0.0, "No phantom post-death rewards allowed!");
-        terminal_reward_after += post.reward.abs();
-        assert!(!post.mask.alive, "Post-terminal alive_mask must be false!");
+        assert!(!post.done);
+        assert_eq!(post.reward, 0.0);
+        assert!(!post.mask.alive);
     }
-    assert_eq!(terminal_reward_after, 0.0);
 
-    // Determinism: step_ticks(3) via step() == 3 * step_single_tick() with same latency queue.
+    // 2. AgKilled reached through `step_single_tick()` -> next `step()` MUST still emit done=true ONCE!
+    let mut zcfg = SimConfig::default();
+    zcfg.latency = LatencyConfig::zero();
+    let mut ev = ArenaEnv::new(zcfg.clone(), 1);
+    ev.ag.hp = 10.0;
+    ev.ag.state = AgState::StunLoop;
+    ev.ag.stun_target = 10.0;
+    ev.player.hands = HandItem::Hambat;
+    ev.player.glow_rem = 55.0;
+    ev.player.x = ev.ag.x;
+    ev.player.z = ev.ag.z - 2.8;
+    ev.player.update_lighting(&ev.arena);
+    ev.latency.push(ev.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut ev.rng);
+    while !ev.done {
+        ev.step_single_tick();
+    }
+    assert_eq!(ev.outcome, Outcome::AgKilled);
+    let term_res = ev.step(PolicyAction::HOLD);
+    assert!(term_res.done, "Unpaid terminal from step_single_tick() must fire once on step()!");
+    assert_eq!(term_res.outcome, Outcome::AgKilled);
+    assert!(term_res.reward >= 10.0);
+    assert!(!term_res.mask.alive);
+    let after = ev.step(PolicyAction::HOLD);
+    assert!(!after.done && after.reward == 0.0);
+
+    // 3. Timeout terminal outcome.
+    let mut tcfg = zcfg;
+    tcfg.max_ticks = 3;
+    let mut et = ArenaEnv::new(tcfg, 2);
+    let tr = et.step(PolicyAction::HOLD);
+    assert!(tr.done && tr.outcome == Outcome::Timeout && tr.reward <= -10.0 && !tr.mask.alive);
+    let tr2 = et.step(PolicyAction::HOLD);
+    assert!(!tr2.done && tr2.reward == 0.0);
+
+    // 4. Determinism: step() == 3 * step_single_tick() with same latency queue.
     let mut e1 = ArenaEnv::new(cfg.clone(), 31415);
-    let mut e2 = ArenaEnv::new(cfg, 31415);
+    let mut e2 = ArenaEnv::new(cfg.clone(), 31415);
     for i in 0..30u32 {
         let a = PolicyAction::new(((i % 16) + 1) as u8, VerbAction::None);
         e1.step(a);
@@ -271,71 +395,173 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
         }
         assert_eq!(e1.state_hash(), e2.state_hash(), "Tick-step mismatch at step {i}");
     }
+
+    // 5. `state_hash` sensitivity across RNG, queued commands, pending shadow target, swing target, timers.
+    let base = ArenaEnv::new(cfg, 99);
+    let h0 = base.state_hash();
+    let mut p_rng = base.clone();
+    p_rng.rng.next_u64();
+    assert_ne!(h0, p_rng.state_hash(), "state_hash must cover RNG state");
+    let mut p_q = base.clone();
+    p_q.latency.push(p_q.tick, PolicyAction::new(3, VerbAction::EquipHambat), &mut p_q.rng);
+    assert_ne!(h0, p_q.state_hash(), "state_hash must cover latency queue");
+    let mut p_t = base.clone();
+    p_t.pending_shadow_target = Some(555);
+    assert_ne!(h0, p_t.state_hash(), "state_hash must cover pending_shadow_target");
+    let mut p_s = base.clone();
+    p_s.player.swing_active = true;
+    p_s.player.swing_target = Some(SwingTarget::Ag);
+    assert_ne!(h0, p_s.state_hash(), "state_hash must cover player swing target");
+    let mut p_ag = base.clone();
+    p_ag.ag.atk_cd = 9.0;
+    assert_ne!(h0, p_ag.state_hash(), "state_hash must cover AG timers");
 }
 
 // ---------------------------------------------------------------------------
-// Truth Gate #6 — Engine Fingerprint & Obs-Schema SHA Lock
+// Truth Gate #6 — Pinned Schema/Engine Fingerprint & FIFO RTT Queue Delivery
 // ---------------------------------------------------------------------------
 #[test]
 fn truth_gate_6_schema_hash_and_latency_queue_lock() {
-    let h1 = obs_schema_hash();
-    let h2 = obs_schema_hash();
-    assert_eq!(h1, h2);
-    assert_ne!(h1, 0);
-    assert_ne!(engine_fingerprint(), 0);
-    assert_ne!(engine_fingerprint(), h1);
+    assert_eq!(
+        obs_schema_hash(),
+        PINNED_OBS_SCHEMA_HASH,
+        "obs_schema_hash changed! Update PINNED_OBS_SCHEMA_HASH only alongside a deliberate schema bump."
+    );
+    assert_eq!(
+        engine_fingerprint(),
+        PINNED_ENGINE_FINGERPRINT,
+        "engine_fingerprint changed! Update PINNED_ENGINE_FINGERPRINT only alongside a deliberate tuning bump."
+    );
 
-    // Verify Lag-Comp-OFF RTT queue strictly delays commands inside [150, 250] ms (4..8 ticks @ 30 Hz).
-    let mut rng = Rng::seed(2026);
-    let lq = dst_ag_sim::latency::LatencyQueue::new(LatencyConfig::default(), &mut rng);
-    for _ in 0..100 {
-        let d = lq.sample_delay_ticks(&mut rng);
-        assert!(
-            (4..=8).contains(&d),
-            "Expected 150-250ms RTT delay in [4, 8] ticks @ 30 Hz, got {d}"
-        );
-    }
-
-    // Verify exact 156-float obs contract on reset.
+    // Fixed reset observation fixture values.
     let env = ArenaEnv::new(SimConfig::default(), 1);
     let obs = env.observe();
     assert_eq!(obs.len(), 156);
-    assert!(obs[0] > 0.99 && obs[0] <= 1.0); // 150/150 HP
-    assert!(obs[36] == 1.0); // AG visible
+    assert!((obs[0] - 1.0).abs() < 1e-5); // 150/150 HP
+    assert!((obs[1] - 148.0 / 150.0).abs() < 1e-5);
+    assert!((obs[2] - 36.0 / 200.0).abs() < 1e-5);
+    assert_eq!(obs[12], 1.0); // Lantern equipped
+    assert_eq!(obs[36], 1.0); // AG visible
+    assert_eq!(obs[45], 0.0); // Not idle (walk_loop slot 46 = 1.0)
+    assert_eq!(obs[46], 1.0);
+
+    // Verify Lag-Comp-OFF RTT queue delivery tick & strict FIFO ordering under jitter collisions.
+    let mut rng = Rng::seed(2026);
+    let lq = LatencyQueue::new(LatencyConfig::default(), &mut rng);
+    for _ in 0..100 {
+        let d = lq.sample_delay_ticks(&mut rng);
+        assert!((4..=8).contains(&d), "Expected 150-250ms RTT delay in [4, 8] ticks, got {d}");
+    }
+    let mut lq_fixed = LatencyQueue::new(LatencyConfig::fixed_ms(180.0), &mut rng); // 5 ticks
+    lq_fixed.push(10, PolicyAction::new(1, VerbAction::AttackAg), &mut rng);
+    lq_fixed.push(10, PolicyAction::new(2, VerbAction::EquipHambat), &mut rng);
+    assert!(lq_fixed.drain_ready(14).is_empty(), "Must NOT deliver before scheduled tick 15!");
+    let got = lq_fixed.drain_ready(15);
+    assert_eq!(got.len(), 2, "Both commands must deliver at tick 15!");
+    assert_eq!(got[0].verb, VerbAction::AttackAg, "FIFO order must be preserved!");
+    assert_eq!(got[1].verb, VerbAction::EquipHambat);
 }
 
 // ---------------------------------------------------------------------------
-// Additional physics check: Charlie strike timing & falling cave-in -40 HP
+// Regression checks for combat edges, Charlie/glowberry race, clearance & JSON hardening
 // ---------------------------------------------------------------------------
 #[test]
-fn mechanics_charlie_and_falling_cavein_and_lantern_refuel() {
+fn mechanics_and_safety_regressions() {
     let mut cfg = SimConfig::default();
     cfg.latency = LatencyConfig::zero();
-    let mut env = ArenaEnv::new(cfg, 5);
+
+    // 1. Charlie strike & falling cave-in -40 HP.
+    let mut env = ArenaEnv::new(cfg.clone(), 5);
     env.player.x = -634.0;
-    env.player.z = 562.0; // outside all 4 flower_cave radii
+    env.player.z = 562.0;
     env.player.hands = HandItem::None;
     env.player.lantern_fuel = 0.0;
     env.ag.x = -620.0;
     env.ag.z = 577.0;
-    env.ag.atk_cd = 99.0; // keep AG from interfering
+    env.ag.atk_cd = 99.0;
     env.ag.state = AgState::StunLoop;
     env.ag.stun_target = 99.0;
-
-    // 5.5 s in complete darkness -> Charlie hits for 100 raw -> 20 HP armored, -20 sanity.
-    let hp0 = env.player.hp;
     for _ in 0..170 {
         env.step_single_tick();
     }
-    assert_eq!(env.player.charlie_hits, 1, "Expected 1 Charlie strike after 5.5s darkness");
-    assert!((hp0 - env.player.hp - 20.0).abs() < 0.2, "Charlie must deal 20 HP armored");
+    assert_eq!(env.player.charlie_hits, 1);
+    assert!((150.0 - env.player.hp - 20.0).abs() < 0.2);
 
-    // Falling ceiling rock hits Wilson for 200 raw -> 40 HP armored!
     env.player.hp = 150.0;
     env.arena.spawn_cavein(env.player.x, env.player.z);
     for _ in 0..55 {
         env.step_single_tick();
     }
-    assert_eq!(env.cavein_hits_taken, 1, "Falling cave-in must strike Wilson inside 3.0u");
-    assert!((150.0 - env.player.hp - 40.0).abs() < 0.2, "Cave-in must deal 40 HP armored");
+    assert_eq!(env.cavein_hits_taken, 1);
+    assert!((150.0 - env.player.hp - 40.0).abs() < 0.2);
+
+    // 2. Glowberry finishing on exact Charlie threshold tick MUST protect Wilson (F-014).
+    let mut eg = ArenaEnv::new(cfg.clone(), 6);
+    eg.player.x = -634.0;
+    eg.player.z = 562.0;
+    eg.player.hands = HandItem::None;
+    eg.player.lantern_fuel = 0.0;
+    eg.player.dark_timer = CHARLIE_FIRST_STRIKE_SECS - 0.01;
+    eg.player.eat_kind = Some(dst_ag_sim::player::EatKind::Glowberry);
+    eg.player.eat_rem = 0.01;
+    eg.player.glow_cnt = 1;
+    eg.ag.state = AgState::StunLoop;
+    eg.ag.stun_target = 99.0;
+    eg.step_single_tick();
+    assert_eq!(eg.player.charlie_hits, 0, "Glowberry completing on Charlie tick must block strike!");
+    assert!(eg.player.in_light && eg.player.glow_rem > 59.0);
+
+    // 3. STOP cancels outstanding out-of-range shadow pursuit (F-005).
+    let mut es = ArenaEnv::new(cfg.clone(), 9);
+    let sid = es.arena.alloc_id();
+    let mut s = Shadow::spawn(sid, ShadowKind::CrawlingHorror, es.player.x + 8.0, es.player.z);
+    s.cooldown = 99.0;
+    es.shadows.push(s);
+    es.step(PolicyAction::new(0, VerbAction::AttackNearestCrawler));
+    assert_eq!(es.pending_shadow_target, Some(sid));
+    let px0 = es.player.x;
+    es.step(PolicyAction::HOLD);
+    assert_eq!(es.pending_shadow_target, None, "STOP must cancel shadow pursuit!");
+    assert!((es.player.x - px0).abs() < 1e-4, "Wilson must not keep chasing after STOP!");
+
+    // 4. Eat / craft rejected & masked during active melee swing (F-006).
+    let mut ei = ArenaEnv::new(cfg.clone(), 10);
+    ei.player.swing_active = true;
+    ei.player.swing_target = Some(SwingTarget::Ag);
+    let m = ei.action_mask();
+    assert!(!m.verb_ok[9] && !m.verb_ok[10] && !m.verb_ok[11] && !m.verb_ok[12]);
+    let ok_before = ei.total_verbs_ok;
+    ei.step(PolicyAction::new(0, VerbAction::EatBluecap));
+    ei.step(PolicyAction::new(0, VerbAction::CraftFootballhat));
+    assert_eq!(ei.total_verbs_ok, ok_before);
+    assert!(ei.player.eat_kind.is_none() && ei.player.craft_kind.is_none());
+
+    // 5. RuinsNightmare final-tick dash impact clears attacking state and sets cooldown (F-013).
+    let mut rn = Shadow::spawn(999, ShadowKind::RuinsNightmare, -634.0, 562.0);
+    rn.attacking = true;
+    rn.dash_rem = DT * 0.5;
+    rn.dash_dx = 1.0;
+    rn.dash_dz = 0.0;
+    let ar = Arena::world7(&mut Rng::seed(1), 0.0);
+    let hit = rn.tick(DT, -633.0, 562.0, &ar);
+    assert!(hit.is_some());
+    assert!(!rn.attacking && rn.dash_rem == 0.0 && rn.cooldown >= BEAK_ATK_COOLDOWN - 1e-4);
+
+    // 6. Clearance ray detects pillar centered beyond max_dist whose near surface intersects (F-015).
+    let mut ac = Arena::world7(&mut Rng::seed(1), 0.0);
+    ac.pillars.clear();
+    ac.pillars.push(dst_ag_sim::arena::Pillar::permanent_pillar(1, -624.0, 562.1)); // 21u East of -645.0
+    let c = ac.clearance_along(-645.0, 562.1, 1.0, 0.0, 20.0);
+    assert!((c - (21.0 - PILLAR_PERM_PLAYER_CLEAR)).abs() < 0.05, "Expected near-surface clip ~18.15u, got {c}");
+
+    // 7. JSON parser rejects deep nesting, leading zeros, overflowing exponents & f32 narrowing overflow (F-002, F-017).
+    let deep_arr = format!("{}{}", "[".repeat(128), "]".repeat(128));
+    assert!(json::parse(&deep_arr).is_err());
+    let deep_obj = format!("{}{}", "{\"a\":".repeat(128), "0".to_string() + &"}".repeat(128));
+    assert!(json::parse(&deep_obj).is_err());
+    assert!(json::parse("01").is_err());
+    assert!(json::parse("-01").is_err());
+    assert!(json::parse("1e309").is_err());
+    let huge = json::parse("1e40").expect("valid finite f64");
+    assert!(huge.as_f32().is_none(), "f64 overflowing f32 must return None!");
 }

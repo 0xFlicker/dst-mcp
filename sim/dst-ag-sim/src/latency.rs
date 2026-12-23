@@ -184,6 +184,17 @@ impl LatencyQueue {
         self.queue.len()
     }
 
+    pub fn last_deliver_tick(&self) -> u64 {
+        self.last_deliver_tick
+    }
+
+    /// Expose ordered pending commands strictly for deterministic `state_hash()` verification.
+    pub fn iter_pending(&self) -> impl Iterator<Item = (u64, u8, u8)> + '_ {
+        self.queue
+            .iter()
+            .map(|c| (c.deliver_tick, c.action.move_dir, c.action.verb as u8))
+    }
+
     pub fn clear(&mut self) {
         self.queue.clear();
         self.last_deliver_tick = 0;

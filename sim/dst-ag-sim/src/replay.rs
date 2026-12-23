@@ -155,7 +155,7 @@ impl SimReplay {
         s.push_str(",\"leap_tz\":");
         fmt_f32(&mut s, ag.leap_tz);
         s.push_str(",\"ring2\":");
-        s.push_str(if ag.ring2_active_timer > 0.0 { "true" } else { "false" });
+        s.push_str(if ag.ring2_active { "true" } else { "false" });
         s.push_str("},\"pillars\":[");
         for (i, pl) in env.arena.pillars.iter().enumerate() {
             if i > 0 {
@@ -428,27 +428,80 @@ pub fn load_heuristic_trace_json(path: &Path) -> Result<HeuristicTrace, String> 
     let arr = val
         .get_array("samples")
         .ok_or_else(|| format!("{}: missing 'samples' array", path.display()))?;
-    let mut t0 = None;
+    let mut t0: Option<f64> = None;
+    let mut prev_t_ms: Option<f64> = None;
     let mut samples = Vec::with_capacity(arr.len());
-    for s in arr {
-        let t_ms = s.get_f64("t").unwrap_or(0.0);
+    for (idx, s) in arr.iter().enumerate() {
+        let req_f64 = |key: &str| -> Result<f64, String> {
+            let v = s
+                .get_f64(key)
+                .ok_or_else(|| format!("{}: sample[{idx}] missing numeric '{key}'", path.display()))?;
+            if !v.is_finite() {
+                return Err(format!("{}: sample[{idx}] non-finite '{key}'", path.display()));
+            }
+            Ok(v)
+        };
+        let req_f32 = |key: &str| -> Result<f32, String> {
+            let v = s
+                .get_f32(key)
+                .ok_or_else(|| format!("{}: sample[{idx}] missing finite f32 '{key}'", path.display()))?;
+            Ok(v)
+        };
+        let t_ms = req_f64("t")?;
+        if let Some(prev) = prev_t_ms {
+            if t_ms < prev {
+                return Err(format!(
+                    "{}: sample[{idx}] non-monotonic timestamp {t_ms} < {prev}",
+                    path.display()
+                ));
+            }
+        }
+        prev_t_ms = Some(t_ms);
         let base = *t0.get_or_insert(t_ms);
         let t_sec = ((t_ms - base) / 1000.0) as f32;
+        if !t_sec.is_finite() {
+            return Err(format!("{}: sample[{idx}] non-finite elapsed time", path.display()));
+        }
+        let in_light = s
+            .get_bool("in_light")
+            .ok_or_else(|| format!("{}: sample[{idx}] missing boolean 'in_light'", path.display()))?;
+        let mino_dead = s.get_bool("mino_dead").unwrap_or(false);
+        let mino_dist = if mino_dead {
+            s.get_f32("mino_dist").unwrap_or(0.0)
+        } else {
+            s.get_f32("mino_dist").unwrap_or(f32::NAN)
+        };
+        let hats = match s.get("hats") {
+            None | Some(json::Value::Null) => None,
+            Some(v) => {
+                let n = v.as_f64().ok_or_else(|| {
+                    format!("{}: sample[{idx}] invalid 'hats' value", path.display())
+                })?;
+                if !n.is_finite() || n < 0.0 || n > (u32::MAX as f64) {
+                    return Err(format!("{}: sample[{idx}] out-of-range 'hats' value", path.display()));
+                }
+                Some(n as u32)
+            }
+        };
+        let attempts = match s.get("attempts") {
+            None | Some(json::Value::Null) => 0,
+            Some(v) => v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0) as u32,
+        };
         samples.push(HeuristicSample {
             t_sec,
-            hp: s.get_f32("hp").unwrap_or(0.0),
-            hunger: s.get_f32("hunger").unwrap_or(0.0),
-            sanity: s.get_f32("sanity").unwrap_or(0.0),
-            px: s.get_f32("px").unwrap_or(0.0),
-            pz: s.get_f32("pz").unwrap_or(0.0),
-            in_light: s.get_bool("in_light").unwrap_or(true),
+            hp: req_f32("hp")?,
+            hunger: req_f32("hunger")?,
+            sanity: req_f32("sanity")?,
+            px: req_f32("px")?,
+            pz: req_f32("pz")?,
+            in_light,
             head_pct: s.get_f32("head_pct"),
-            hats: s.get_f64("hats").map(|v| v as u32),
+            hats,
             hands: s.get_str("hands").map(str::to_string),
-            mino_dist: s.get_f32("mino_dist").unwrap_or(0.0),
-            mino_dead: s.get_bool("mino_dead").unwrap_or(false),
+            mino_dist,
+            mino_dead,
             phase: s.get_str("phase").unwrap_or("unknown").to_string(),
-            attempts: s.get_f64("attempts").unwrap_or(0.0) as u32,
+            attempts,
         });
     }
     Ok(HeuristicTrace { outcome, samples })

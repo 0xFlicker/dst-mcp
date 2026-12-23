@@ -44,7 +44,6 @@ pub struct Player {
     pub sanity: f32,
 
     pub move_dir: u8, // 0 = stop, 1..=16 compass
-    pub free_dir: Option<(f32, f32)>, // Optional continuous vector used by parity replay
     pub moving: bool,
 
     // Weapon / Attack cadence
@@ -121,7 +120,6 @@ impl Player {
             hunger: kit.hunger.clamp(0.0, WILSON_MAX_HUNGER),
             sanity: kit.sanity.clamp(0.0, WILSON_MAX_SANITY),
             move_dir: 0,
-            free_dir: None,
             moving: false,
             hands,
             has_hambat: true,
@@ -400,21 +398,8 @@ impl Player {
             }
         }
 
-        // Update lighting before Charlie & sanity drain.
-        self.update_lighting(arena);
-
-        // Sanity drain: cave baseline (5.0/min) + AG inverse-square aura (live traces avg ~5.5 san/min at ~9.5u) + darkness drain.
-        let mut san_drain = WILSON_CAVE_SANITY_DRAIN_PER_SEC;
-        if ag_dist <= AG_SANITY_AURA_RADIUS {
-            let falloff = (4.0 / ag_dist.max(2.0).powi(2)).min(1.0);
-            san_drain += AG_SANITY_AURA_PER_SEC * falloff;
-        }
-        if !self.in_light {
-            san_drain += WILSON_NIGHT_SANITY_DRAIN_PER_SEC;
-        }
-        self.sanity = (self.sanity - san_drain * dt).max(0.0);
-
-        // Timers
+        // Complete timers (including eating glowberries!) BEFORE lighting & Charlie checks
+        // so a glowberry finishing on the exact Charlie strike tick illuminates and protects Wilson.
         if self.swing_cd > 0.0 {
             self.swing_cd = (self.swing_cd - dt).max(0.0);
         }
@@ -480,6 +465,20 @@ impl Player {
                 }
             }
         }
+
+        // Update lighting after light-changing actions complete, before sanity & Charlie checks.
+        self.update_lighting(arena);
+
+        // Sanity drain: cave baseline (5.0/min) + AG inverse-square aura (live traces avg ~5.5 san/min at ~9.5u) + darkness drain.
+        let mut san_drain = WILSON_CAVE_SANITY_DRAIN_PER_SEC;
+        if ag_dist <= AG_SANITY_AURA_RADIUS {
+            let falloff = (4.0 / ag_dist.max(2.0).powi(2)).min(1.0);
+            san_drain += AG_SANITY_AURA_PER_SEC * falloff;
+        }
+        if !self.in_light {
+            san_drain += WILSON_NIGHT_SANITY_DRAIN_PER_SEC;
+        }
+        self.sanity = (self.sanity - san_drain * dt).max(0.0);
 
         // Charlie darkness strike timer.
         if !self.in_light {

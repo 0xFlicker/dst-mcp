@@ -68,4 +68,10 @@ impl Rng {
     pub fn chance(&mut self, p: f32) -> bool {
         self.next_f32() < p
     }
+
+    /// Expose raw PRNG words strictly for deterministic `state_hash()` verification.
+    #[inline]
+    pub fn state_words(&self) -> [u64; 4] {
+        self.s
+    }
 }

@@ -63,10 +63,11 @@ pub fn build_action_mask(
         .ground_lantern
         .as_ref()
         .map_or(false, |gl| dist(player.x, player.z, gl.x, gl.z) <= 3.2);
-    verb_ok[9] = player.glow_cnt > 0;
-    verb_ok[10] = player.blue_cnt > 0;
-    verb_ok[11] = player.can_craft_hat();
-    verb_ok[12] = player.can_craft_torch();
+    let can_item_act = !player.is_busy() && !player.swing_active;
+    verb_ok[9] = can_item_act && player.glow_cnt > 0;
+    verb_ok[10] = can_item_act && player.blue_cnt > 0;
+    verb_ok[11] = can_item_act && player.can_craft_hat();
+    verb_ok[12] = can_item_act && player.can_craft_torch();
     let near_ground_lantern = player
         .ground_lantern
         .as_ref()

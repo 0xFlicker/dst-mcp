@@ -256,11 +256,11 @@ impl ScriptedBaseline {
                         }
                     }
                 } else if self.prev_ag_anim == 9 {
-                    self.stun_ring2_rem = 0.46;
+                    self.stun_ring2_rem = 0.40;
                 }
             }
             if ag_anim == 6 && self.prev_ag_anim == 9 {
-                self.stun_ring2_rem = 0.46;
+                self.stun_ring2_rem = 0.40;
             }
             if ag_anim == 7 || (self.prev_ag_anim == 7 && ag_anim == 1) {
                 self.dropped_in_flight = false;
@@ -706,18 +706,23 @@ impl ScriptedBaseline {
             // die at 0 helmets or with 3 unused blue caps in inventory!
             let safe_sh_stun = shadows.iter().all(|s| !s.atk || s.dist > 3.9 || s.atk_el > 0.55);
             if safe_sh_stun && self.stun_ring2_rem <= 0.0 {
-                if (hats == 0 || (hats == 1 && head_pct < 0.55)) && skin_cnt >= 1 && grass_cnt >= 3 {
-                    return (PolicyAction::new(0, VerbAction::CraftFootballhat), "craft_hat_stun_emerg");
-                }
-                if blue_cnt > 0 && (hp <= 28.0 || (hp <= 60.0 && san_now <= 2.0)) {
+                let want_hat = (hats == 0 || (hats == 1 && head_pct < 0.55)) && skin_cnt >= 1 && grass_cnt >= 3;
+                let want_cap = blue_cnt > 0 && (hp <= 28.0 || (hp <= 60.0 && san_now <= 2.0));
+                if want_hat || want_cap {
+                    if holding_swing {
+                        return (PolicyAction::HOLD, "wait_swing_stun_item");
+                    }
+                    if want_hat {
+                        return (PolicyAction::new(0, VerbAction::CraftFootballhat), "craft_hat_stun_emerg");
+                    }
                     return (PolicyAction::new(0, VerbAction::EatBluecap), "eat_bluecap_stun");
                 }
             }
-            // Right after `evade_shadow_stun` makes a shadow whiff (`d` is ~4.4..5.2u at 0.53..0.85s!),
-            // immediately punish via `pending_shadow_target` auto-approach so we actually kill Crawlers!
+            // Wait strictly past the Crawler/Beak impact (0.50s) and before the animqueueover deadline
+            // (1.10s - 0.18s RTT - 0.267s swing = 0.65s cutoff) so hits land without teleport or trade.
             if holding_hambat && self.shadow_atk_cd <= 0.0 && ag_dist <= 6.2 {
                 if let Some(sh) = shadows.iter().find(|s| {
-                    s.can_hit && s.dist <= 5.4 && s.atk && s.atk_el >= 0.53 && s.atk_el <= 0.85
+                    s.can_hit && s.dist <= 5.4 && s.atk && s.atk_el >= 0.50 && s.atk_el <= 0.66
                 }) {
                     self.shadow_atk_cd = 0.35;
                     self.shadow_swing_hold = 0.44;
@@ -817,7 +822,15 @@ impl ScriptedBaseline {
                 let d = steer_ex(-sh.rx, -sh.rz, if ag_dist >= 6.8 { 0.2 } else { 2.0 }, 0.0);
                 return (PolicyAction::new(d, VerbAction::None), "evade_shadow");
             }
-            if sh.atk && sh.atk_el >= 0.53 && sh.atk_el <= 0.88 && sh.dist <= 5.5 && sh.can_hit && safe_vs_ag && can_swing_sh && self.shadow_atk_cd <= 0.0 {
+            if sh.atk
+                && sh.atk_el >= 0.50
+                && sh.atk_el <= 0.66
+                && sh.dist <= 5.5
+                && sh.can_hit
+                && safe_vs_ag
+                && can_swing_sh
+                && self.shadow_atk_cd <= 0.0
+            {
                 if !stationary_lit && holding_lantern && !lan_ground && !self.dropped_in_flight && self.drop_lantern_cd <= 0.0 && sh.dist <= 3.6 {
                     self.dropped_in_flight = true;
                     self.drop_lantern_cd = 0.5;
@@ -858,7 +871,10 @@ impl ScriptedBaseline {
             {
                 return (PolicyAction::new(0, VerbAction::EatBluecap), "eat_bluecap_emerg");
             }
-            if ag_p2 && glow_cnt > 0 && glow_rem <= 5.0 && (san_now >= 42.0 || lantern_pct < 0.08) {
+            if ag_p2 && glow_cnt > 0 && glow_rem <= 5.0 && (san_now <= 5.0 || san_now >= 42.0 || lantern_pct < 0.08) {
+                if holding_swing {
+                    return (PolicyAction::HOLD, "wait_swing_glow");
+                }
                 return (PolicyAction::new(0, VerbAction::EatGlowberry), "eat_glowberry");
             }
             if (hats == 0 || (hats <= 1 && head_pct < 0.60)) && skin_cnt >= 1 && grass_cnt >= 3 && sh_safe_craft {

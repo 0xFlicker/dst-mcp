@@ -360,42 +360,114 @@ function el(tag, cls, text) {
 function fmt(v, d = 1) { return (typeof v === "number" && Number.isFinite(v)) ? v.toFixed(d) : "—"; }
 
 function normalizeSimReplay(obj, name) {
-  const frames = (obj.frames || []).map((f) => ({
-    sim_t: f.sim_t ?? 0,
-    p: f.p || {},
-    ag: f.ag || null,
-    pillars: f.pillars || [],
-    shadows: f.shadows || [],
-    tentacles: f.tentacles || [],
-    lights: f.lights || [],
-    rpcs: f.rpcs || [],
+  const rawFrames = Array.isArray(obj.frames) ? obj.frames : [];
+  if (!rawFrames.length) throw new Error("Replay JSON contains no frames");
+  const frames = rawFrames.map((f, idx) => {
+    if (!f || typeof f !== "object" || !f.p || typeof f.p !== "object") {
+      throw new Error(`Invalid frame[${idx}]: missing player object`);
+    }
+    const ag = f.ag;
+    if (ag !== null && ag !== undefined && typeof ag !== "object") {
+      throw new Error(`Invalid frame[${idx}]: ag must be object or null`);
+    }
+    return {
+      sim_t: f.sim_t,
+      p: f.p,
+      ag: ag ? { ...ag, anim: typeof ag.anim === "string" ? ag.anim : "" } : null,
+      pillars: Array.isArray(f.pillars) ? f.pillars : [],
+      shadows: Array.isArray(f.shadows) ? f.shadows : [],
+      tentacles: Array.isArray(f.tentacles) ? f.tentacles : [],
+      lights: Array.isArray(f.lights) ? f.lights : [],
+      rpcs: Array.isArray(f.rpcs) ? f.rpcs : [],
+    };
+  });
+  const events = (Array.isArray(obj.events) ? obj.events : []).map((e) => ({
+    sim_t: Number.isFinite(e?.sim_t) ? e.sim_t : 0,
+    kind: normalizeEventKind(e?.kind, e?.detail),
+    rawKind: typeof e?.kind === "string" ? e.kind : "",
+    detail: typeof e?.detail === "string" ? e.detail : "",
   }));
-  const events = (obj.events || []).map((e) => ({
-    sim_t: e.sim_t ?? 0,
-    kind: normalizeEventKind(e.kind, e.detail),
-    rawKind: e.kind || "",
-    detail: e.detail || "",
-  }));
-  // Add pillar stun markers from anim events for quick scrubbing.
-  for (const e of obj.events || []) {
-    if (e.kind === "ag_anim" && (e.detail === "stun_pre" || e.detail === "stun_jump_pre")) {
-      events.push({ sim_t: e.sim_t ?? 0, kind: "stun", rawKind: "stun", detail: e.detail });
+  for (const e of Array.isArray(obj.events) ? obj.events : []) {
+    if (e?.kind === "ag_anim" && (e.detail === "stun_pre" || e.detail === "stun_jump_pre") && Number.isFinite(e.sim_t)) {
+      events.push({ sim_t: e.sim_t, kind: "stun", rawKind: "stun", detail: e.detail });
     }
   }
-  return {
+  return validateNormalizedReplay({
     format: "dst_ag_sim_replay",
     formatLabel: "Rust Sim Replay",
     name,
-    outcome: obj.outcome || "unknown",
+    outcome: typeof obj.outcome === "string" ? obj.outcome : "unknown",
     seed: obj.seed,
     rttMs: obj.rtt_mean_ms,
-    fingerprint: obj.engine_fingerprint || "",
-    obsHash: obj.obs_schema_hash || "",
+    fingerprint: typeof obj.engine_fingerprint === "string" ? obj.engine_fingerprint : "",
+    obsHash: typeof obj.obs_schema_hash === "string" ? obj.obs_schema_hash : "",
     arena: obj.arena || WORLD7_ARENA,
     frames,
     events,
-    duration: frames.length ? frames[frames.length - 1].sim_t : 0,
-  };
+    duration: frames[frames.length - 1].sim_t,
+  });
+}
+
+function validateArena(arena) {
+  if (!arena || typeof arena !== "object") throw new Error("Invalid arena metadata");
+  const { cx, cz, hx, hz } = arena;
+  if (![cx, cz, hx, hz].every((v) => typeof v === "number" && Number.isFinite(v))) {
+    throw new Error("Arena dimensions must be finite numbers");
+  }
+  if (hx < 1 || hx > 200 || hz < 1 || hz > 200) {
+    throw new Error(`Arena half-extents out of bounds (${hx}x${hz}; expected 1..200)`);
+  }
+  return { cx, cz, hx, hz };
+}
+
+function validateNormalizedReplay(data) {
+  data.arena = validateArena(data.arena);
+  if (!Array.isArray(data.frames) || !data.frames.length) {
+    throw new Error("Replay must contain at least 1 frame");
+  }
+  let prevT = -Infinity;
+  for (let i = 0; i < data.frames.length; i++) {
+    const f = data.frames[i];
+    if (typeof f.sim_t !== "number" || !Number.isFinite(f.sim_t) || f.sim_t < prevT) {
+      throw new Error(`Invalid or non-monotonic sim_t at frame[${i}]`);
+    }
+    prevT = f.sim_t;
+    if (!f.p || typeof f.p.x !== "number" || !Number.isFinite(f.p.x) || typeof f.p.z !== "number" || !Number.isFinite(f.p.z)) {
+      throw new Error(`Invalid player coordinates at frame[${i}]`);
+    }
+    if (f.p.vis_r !== undefined && (typeof f.p.vis_r !== "number" || !Number.isFinite(f.p.vis_r) || f.p.vis_r < 0)) {
+      throw new Error(`Invalid player vis_r at frame[${i}]`);
+    }
+    if (f.ag) {
+      if (typeof f.ag.x !== "number" || !Number.isFinite(f.ag.x) || typeof f.ag.z !== "number" || !Number.isFinite(f.ag.z)) {
+        throw new Error(`Invalid AG coordinates at frame[${i}]`);
+      }
+      if (typeof f.ag.anim !== "string") f.ag.anim = "";
+    }
+    for (const l of f.lights) {
+      if (!l || !Number.isFinite(l.x) || !Number.isFinite(l.z) || (l.r !== undefined && (!Number.isFinite(l.r) || l.r < 0))) {
+        throw new Error(`Invalid light entry at frame[${i}]`);
+      }
+    }
+    for (const pl of f.pillars) {
+      if (!pl || !Number.isFinite(pl.x) || !Number.isFinite(pl.z)) {
+        throw new Error(`Invalid pillar entry at frame[${i}]`);
+      }
+      if (pl.anim !== undefined && typeof pl.anim !== "string") pl.anim = "";
+    }
+    for (const sh of f.shadows) {
+      if (!sh || !Number.isFinite(sh.x) || !Number.isFinite(sh.z)) {
+        throw new Error(`Invalid shadow entry at frame[${i}]`);
+      }
+    }
+    for (const tn of f.tentacles) {
+      if (!tn || !Number.isFinite(tn.x) || !Number.isFinite(tn.z)) {
+        throw new Error(`Invalid tentacle entry at frame[${i}]`);
+      }
+    }
+  }
+  data.duration = data.frames[data.frames.length - 1].sim_t;
+  return data;
 }
 
 function normalizeHumanDemo(text, name) {
@@ -451,23 +523,25 @@ function normalizeHumanDemo(text, name) {
         phase: (obj.rpcs && obj.rpcs.length) ? obj.rpcs.map((r) => r.rpc).join(",") : (p.anim || ""),
       },
       ag: ag ? {
-        x: ag.x, z: ag.z, rot: ag.rot ?? 0, hp: ag.hp,
-        anim: ag.anim || "", frame: ag.frame ?? 0, p2: !!ag.p2, dead: !!ag.dead,
+        // Normalize native DST Transform:GetRotation() (forward = +cos, -sin) into viewer (+cos, +sin) convention.
+        x: ag.x, z: ag.z, rot: typeof ag.rot === "number" && Number.isFinite(ag.rot) ? -ag.rot : 0, hp: ag.hp,
+        anim: typeof ag.anim === "string" ? ag.anim : "", frame: ag.frame ?? 0, p2: !!ag.p2, dead: !!ag.dead,
         leap_locked: !!ag.leap_locked, leap_tx: ag.leap_tx, leap_tz: ag.leap_tz,
       } : null,
-      pillars: (obj.pillars || []).length ? obj.pillars : [],
-      shadows: obj.shadows || [],
-      tentacles: obj.tentacles || [],
-      lights: obj.lights || [],
-      rpcs: obj.rpcs || [],
+      pillars: Array.isArray(obj.pillars) ? obj.pillars : [],
+      shadows: Array.isArray(obj.shadows) ? obj.shadows : [],
+      tentacles: Array.isArray(obj.tentacles) ? obj.tentacles : [],
+      lights: Array.isArray(obj.lights) ? obj.lights : [],
+      rpcs: Array.isArray(obj.rpcs) ? obj.rpcs : [],
     });
   }
   if (!frames.length) throw new Error("No valid .jsonl demo frames found");
   const arena = Number.isFinite(minX) ? {
     cx: (minX + maxX) * 0.5, cz: (minZ + maxZ) * 0.5,
-    hx: Math.max(16.5, (maxX - minX) * 0.5 + 3), hz: Math.max(16.5, (maxZ - minZ) * 0.5 + 3),
+    hx: clamp(Math.max(16.5, (maxX - minX) * 0.5 + 3), 1, 200),
+    hz: clamp(Math.max(16.5, (maxZ - minZ) * 0.5 + 3), 1, 200),
   } : WORLD7_ARENA;
-  return {
+  return validateNormalizedReplay({
     format: "human_demo_jsonl",
     formatLabel: "Human Demo (.jsonl)",
     name,
@@ -476,7 +550,7 @@ function normalizeHumanDemo(text, name) {
     frames,
     events,
     duration: frames[frames.length - 1].sim_t,
-  };
+  });
 }
 
 function normalizeHeuristicTrace(obj, name) {
@@ -512,16 +586,16 @@ function normalizeHeuristicTrace(obj, name) {
     };
   });
   events.push({ sim_t: frames[frames.length - 1].sim_t, kind: "done", rawKind: "done", detail: obj.outcome || "done" });
-  return {
+  return validateNormalizedReplay({
     format: "heuristic_trace",
     formatLabel: "Live Trace (*-trace.json)",
     name,
-    outcome: obj.outcome || "unknown",
+    outcome: typeof obj.outcome === "string" ? obj.outcome : "unknown",
     arena: WORLD7_ARENA,
     frames,
     events,
     duration: frames[frames.length - 1].sim_t,
-  };
+  });
 }
 
 function normalizeEventKind(kind, detail) {
@@ -587,11 +661,24 @@ class ReplayPane {
 
     this.data = null;
     this.idx = 0;
+    this.playTime = 0;
+    this.loadGen = 0;
+    this.abortCtrl = null;
+    this.renderError = null;
     this.cam = { cx: WORLD7_ARENA.cx, cz: WORLD7_ARENA.cz, pxPerUnit: 14 };
+    this.camCustomized = false;
     this.drag = null;
 
     this.bindEvents();
     this.resize();
+    if (typeof ResizeObserver === "function") {
+      this.ro = new ResizeObserver(() => {
+        this.resize();
+        if (!this.camCustomized) this.fitCamera();
+        this.renderSafe();
+      });
+      this.ro.observe(this.canvas.parentElement);
+    }
   }
 
   bindEvents() {
@@ -617,12 +704,14 @@ class ReplayPane {
       this.setIndex(i, true);
     });
     this.resetCamBtn.addEventListener("click", () => {
+      this.camCustomized = false;
       this.fitCamera();
       if (state.opts.linkCam) syncCameraFrom(this);
       renderAll();
     });
     this.canvas.addEventListener("wheel", (ev) => {
       ev.preventDefault();
+      this.camCustomized = true;
       const factor = ev.deltaY < 0 ? 1.14 : 1 / 1.14;
       this.cam.pxPerUnit = clamp(this.cam.pxPerUnit * factor, 4, 65);
       if (state.opts.linkCam) syncCameraFrom(this);
@@ -634,6 +723,7 @@ class ReplayPane {
     });
     this.canvas.addEventListener("pointermove", (ev) => {
       if (!this.drag) return;
+      this.camCustomized = true;
       const dx = ev.clientX - this.drag.x;
       const dy = ev.clientY - this.drag.y;
       this.cam.cx = this.drag.cx - dx / this.cam.pxPerUnit;
@@ -645,29 +735,49 @@ class ReplayPane {
     this.canvas.addEventListener("pointercancel", () => { this.drag = null; });
   }
 
+  beginLoad() {
+    this.loadGen += 1;
+    if (this.abortCtrl) {
+      this.abortCtrl.abort();
+      this.abortCtrl = null;
+    }
+    return this.loadGen;
+  }
+
   async loadFile(file) {
+    const gen = this.beginLoad();
     try {
       const text = await file.text();
+      if (gen !== this.loadGen) return;
       this.loadParsed(parseReplayText(text, file.name));
     } catch (err) {
+      if (gen !== this.loadGen) return;
       setStatus(`Failed to load ${file.name}: ${err.message}`);
     }
   }
 
   async loadUrl(url, label) {
+    const gen = this.beginLoad();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: ctrl.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
+      if (gen !== this.loadGen) return;
       this.loadParsed(parseReplayText(text, label));
       setStatus(`Loaded ${label}`);
     } catch (err) {
+      if (gen !== this.loadGen || (err && err.name === "AbortError")) return;
       setStatus(`Could not fetch ${url} (${err.message}). Drag-and-drop the file onto this pane instead.`);
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   loadParsed(data) {
     this.data = data;
+    this.renderError = null;
     this.idx = 0;
     this.hint.style.display = "none";
     this.chip.style.display = "block";
@@ -686,11 +796,23 @@ class ReplayPane {
       : `${data.frames.length} frames · ${fmt(data.duration, 1)}s` + (data.fingerprint ? ` · fp:${data.fingerprint.slice(0, 8)}` : "");
 
     this.buildMarkers();
-    this.fitCamera();
+    this.resize();
+    this.camCustomized = false;
+    const other = this.side === "L" ? state.panes.R : state.panes.L;
+    if (state.opts.linkCam && other && other.data) {
+      this.cam.cx = other.cam.cx;
+      this.cam.cz = other.cam.cz;
+      this.cam.pxPerUnit = other.cam.pxPerUnit;
+    } else {
+      this.fitCamera();
+    }
     if (state.opts.sync) {
-      state.syncTime = Math.min(state.syncTime, data.duration);
-      this.idx = findFrameIndexByTime(data, state.syncTime);
+      // Keep shared elapsed time intact and clamp only this pane's frame lookup independently.
+      this.idx = findFrameIndexByTime(data, clamp(state.syncTime, 0, data.duration));
+      this.playTime = data.frames[this.idx].sim_t;
       this.scrub.value = String(this.idx);
+    } else {
+      this.playTime = 0;
     }
     this.updateHud();
     renderAll();
@@ -754,12 +876,14 @@ class ReplayPane {
   setIndex(i, fromUser = false) {
     if (!this.data || !this.data.frames.length) return;
     this.idx = clamp(i, 0, this.data.frames.length - 1);
+    this.playTime = this.data.frames[this.idx].sim_t;
     this.scrub.value = String(this.idx);
     if (fromUser && state.opts.sync) {
-      state.syncTime = this.data.frames[this.idx].sim_t;
+      state.syncTime = this.playTime;
       for (const p of Object.values(state.panes)) {
         if (p !== this && p.data) {
-          p.idx = findFrameIndexByTime(p.data, state.syncTime);
+          p.idx = findFrameIndexByTime(p.data, clamp(state.syncTime, 0, p.data.duration));
+          p.playTime = p.data.frames[p.idx].sim_t;
           p.scrub.value = String(p.idx);
           p.updateHud();
         }
@@ -821,6 +945,22 @@ class ReplayPane {
     if (ag && ag.anim) pushKV("ag:", `${ag.anim}#${ag.frame ?? 0}`);
   }
 
+  renderSafe() {
+    try {
+      this.render();
+      this.renderError = null;
+    } catch (err) {
+      this.renderError = err ? err.message : String(err);
+      const ctx = this.ctx;
+      ctx.fillStyle = "#1a1012";
+      ctx.fillRect(0, 0, this.viewW || 300, this.viewH || 200);
+      ctx.fillStyle = "#ff8580";
+      ctx.font = "12px ui-monospace, monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(`Render error (${this.side}): ${this.renderError}`, 12, 24);
+    }
+  }
+
   render() {
     const ctx = this.ctx;
     const w = this.viewW, h = this.viewH;
@@ -832,7 +972,7 @@ class ReplayPane {
     const ppu = this.cam.pxPerUnit;
     const a = this.data.arena || WORLD7_ARENA;
 
-    // 1. Stone island grid
+    // 1. Stone island grid — restricted to visible viewport bounds with hard tile cap.
     const [x0, y0] = this.toScreen(a.cx - a.hx, a.cz + a.hz);
     const [x1, y1] = this.toScreen(a.cx + a.hx, a.cz - a.hz);
     ctx.fillStyle = "#17191f";
@@ -840,19 +980,27 @@ class ReplayPane {
 
     const tile = 4;
     ctx.lineWidth = 1;
-    const gxMin = Math.floor((a.cx - a.hx) / tile) * tile;
-    const gxMax = Math.ceil((a.cx + a.hx) / tile) * tile;
-    const gzMin = Math.floor((a.cz - a.hz) / tile) * tile;
-    const gzMax = Math.ceil((a.cz + a.hz) / tile) * tile;
-    for (let gx = gxMin; gx < gxMax; gx += tile) {
-      for (let gz = gzMin; gz < gzMax; gz += tile) {
-        const ix = Math.round(gx / tile), iz = Math.round(gz / tile);
-        ctx.fillStyle = ((ix + iz) & 1) === 0 ? "#20232b" : "#1a1d24";
-        const lx = Math.max(gx, a.cx - a.hx), rx = Math.min(gx + tile, a.cx + a.hx);
-        const bz = Math.max(gz, a.cz - a.hz), tz = Math.min(gz + tile, a.cz + a.hz);
-        if (rx <= lx || tz <= bz) continue;
-        const [sx, sy] = this.toScreen(lx, tz);
-        ctx.fillRect(sx, sy, (rx - lx) * ppu + 0.5, (tz - bz) * ppu + 0.5);
+    const visMinX = this.cam.cx - w / (2 * ppu) - tile;
+    const visMaxX = this.cam.cx + w / (2 * ppu) + tile;
+    const visMinZ = this.cam.cz - h / (2 * ppu) - tile;
+    const visMaxZ = this.cam.cz + h / (2 * ppu) + tile;
+    const gxMin = Math.floor(Math.max(a.cx - a.hx, visMinX) / tile) * tile;
+    const gxMax = Math.ceil(Math.min(a.cx + a.hx, visMaxX) / tile) * tile;
+    const gzMin = Math.floor(Math.max(a.cz - a.hz, visMinZ) / tile) * tile;
+    const gzMax = Math.ceil(Math.min(a.cz + a.hz, visMaxZ) / tile) * tile;
+    const cols = Math.max(0, Math.ceil((gxMax - gxMin) / tile));
+    const rows = Math.max(0, Math.ceil((gzMax - gzMin) / tile));
+    if (cols * rows <= 10000) {
+      for (let gx = gxMin; gx < gxMax; gx += tile) {
+        for (let gz = gzMin; gz < gzMax; gz += tile) {
+          const ix = Math.round(gx / tile), iz = Math.round(gz / tile);
+          ctx.fillStyle = ((ix + iz) & 1) === 0 ? "#20232b" : "#1a1d24";
+          const lx = Math.max(gx, a.cx - a.hx), rx = Math.min(gx + tile, a.cx + a.hx);
+          const bz = Math.max(gz, a.cz - a.hz), tz = Math.min(gz + tile, a.cz + a.hz);
+          if (rx <= lx || tz <= bz) continue;
+          const [sx, sy] = this.toScreen(lx, tz);
+          ctx.fillRect(sx, sy, (rx - lx) * ppu + 0.5, (tz - bz) * ppu + 0.5);
+        }
       }
     }
     ctx.strokeStyle = "#484237";
@@ -1120,13 +1268,14 @@ function syncCameraFrom(src) {
       p.cam.cx = src.cam.cx;
       p.cam.cz = src.cam.cz;
       p.cam.pxPerUnit = src.cam.pxPerUnit;
+      p.camCustomized = src.camCustomized;
     }
   }
 }
 
 function renderAll() {
-  state.panes.L.render();
-  state.panes.R.render();
+  state.panes.L.renderSafe();
+  state.panes.R.renderSafe();
 }
 
 function updateDelta() {
@@ -1182,20 +1331,40 @@ function loop(ts) {
   state.lastTs = ts;
   if (state.playing) {
     const L = state.panes.L, R = state.panes.R;
-    const maxDur = Math.max(L.data ? L.data.duration : 0, R.data ? R.data.duration : 0);
-    if (maxDur > 0) {
-      state.syncTime += dtWall * state.speed;
-      if (state.syncTime >= maxDur) {
-        state.syncTime = maxDur;
+    if (state.opts.sync) {
+      const maxDur = Math.max(L.data ? L.data.duration : 0, R.data ? R.data.duration : 0);
+      if (maxDur > 0) {
+        state.syncTime += dtWall * state.speed;
+        if (state.syncTime >= maxDur) {
+          state.syncTime = maxDur;
+          state.playing = false;
+          document.getElementById("btnPlay").textContent = "Play";
+        }
+        for (const p of [L, R]) {
+          if (!p.data) continue;
+          p.playTime = clamp(state.syncTime, 0, p.data.duration);
+          p.idx = findFrameIndexByTime(p.data, p.playTime);
+          p.scrub.value = String(p.idx);
+          p.updateHud();
+        }
+        renderAll();
+        updateDelta();
+      }
+    } else {
+      let anyActive = false;
+      for (const p of [L, R]) {
+        if (!p.data || p.data.duration <= 0) continue;
+        if (p.playTime < p.data.duration) {
+          p.playTime = Math.min(p.data.duration, p.playTime + dtWall * state.speed);
+          if (p.playTime < p.data.duration) anyActive = true;
+          p.idx = findFrameIndexByTime(p.data, p.playTime);
+          p.scrub.value = String(p.idx);
+          p.updateHud();
+        }
+      }
+      if (!anyActive && (L.data || R.data)) {
         state.playing = false;
         document.getElementById("btnPlay").textContent = "Play";
-      }
-      if (state.opts.sync) {
-        if (L.data) { L.idx = findFrameIndexByTime(L.data, state.syncTime); L.scrub.value = String(L.idx); L.updateHud(); }
-        if (R.data) { R.idx = findFrameIndexByTime(R.data, state.syncTime); R.scrub.value = String(R.idx); R.updateHud(); }
-      } else {
-        if (L.data) L.setIndex(findFrameIndexByTime(L.data, Math.min(state.syncTime, L.data.duration)), false);
-        if (R.data) R.setIndex(findFrameIndexByTime(R.data, Math.min(state.syncTime, R.data.duration)), false);
       }
       renderAll();
       updateDelta();
@@ -1210,7 +1379,27 @@ window.addEventListener("DOMContentLoaded", () => {
 
   const bindToggle = (id, key) => {
     const cb = document.getElementById(id);
-    cb.addEventListener("change", () => { state.opts[key] = cb.checked; renderAll(); });
+    cb.addEventListener("change", () => {
+      state.opts[key] = cb.checked;
+      if (key === "sync" && cb.checked) {
+        const anchor = state.panes.L.data ? state.panes.L : state.panes.R;
+        if (anchor && anchor.data) {
+          state.syncTime = anchor.playTime;
+          for (const p of [state.panes.L, state.panes.R]) {
+            if (!p.data) continue;
+            p.idx = findFrameIndexByTime(p.data, clamp(state.syncTime, 0, p.data.duration));
+            p.playTime = p.data.frames[p.idx].sim_t;
+            p.scrub.value = String(p.idx);
+            p.updateHud();
+          }
+          updateDelta();
+        }
+      } else if (key === "linkCam" && cb.checked) {
+        const anchor = state.panes.L.data ? state.panes.L : state.panes.R;
+        if (anchor) syncCameraFrom(anchor);
+      }
+      renderAll();
+    });
   };
   bindToggle("optSync", "sync");
   bindToggle("optLinkCam", "linkCam");

@@ -21,7 +21,12 @@ impl Value {
         }
     }
     pub fn as_f32(&self) -> Option<f32> {
-        self.as_f64().map(|n| n as f32)
+        let n = self.as_f64()?;
+        if !n.is_finite() {
+            return None;
+        }
+        let f = n as f32;
+        if f.is_finite() { Some(f) } else { None }
     }
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -81,9 +86,12 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -221,13 +229,20 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let mut digits = 0usize;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
-            digits += 1;
-        }
-        if digits == 0 {
-            return self.err("expected digit");
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return self.err("leading zero in number");
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+            }
+            _ => return self.err("expected digit"),
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
@@ -256,16 +271,34 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| ParseError { pos: start, msg: "bad utf8 in number".into() })?;
-        s.parse::<f64>()
-            .map_err(|_| ParseError { pos: start, msg: format!("invalid number '{s}'") })
+        let n = s
+            .parse::<f64>()
+            .map_err(|_| ParseError { pos: start, msg: format!("invalid number '{s}'") })?;
+        if !n.is_finite() {
+            return Err(ParseError {
+                pos: start,
+                msg: format!("non-finite number '{s}'"),
+            });
+        }
+        Ok(n)
+    }
+
+    fn enter_container(&mut self) -> Result<(), ParseError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return self.err(format!("JSON nesting exceeds max depth {MAX_JSON_DEPTH}"));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn parse_array(&mut self) -> Result<Value, ParseError> {
+        self.enter_container()?;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Value::Array(items));
         }
         loop {
@@ -275,6 +308,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Value::Array(items));
                 }
                 _ => return self.err("expected ',' or ']'"),
@@ -283,11 +317,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Value, ParseError> {
+        self.enter_container()?;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Value::Object(map));
         }
         loop {
@@ -305,6 +341,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Value::Object(map));
                 }
                 _ => return self.err("expected ',' or '}'"),
@@ -317,6 +354,7 @@ pub fn parse(input: &str) -> Result<Value, ParseError> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_value()?;
     p.skip_ws();

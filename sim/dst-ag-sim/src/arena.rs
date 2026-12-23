@@ -288,8 +288,10 @@ impl Arena {
             let rx = p.x - x;
             let rz = p.z - z;
             let proj = rx * ux + rz * uz;
-            if proj > 0.0 && proj < best {
-                let r = p.player_clear_radius();
+            let r = p.player_clear_radius();
+            // Check near-surface range (`proj - r < best`) so pillars centered past `best`
+            // (e.g., center at 21u with radius 2.85u on a 20u ray) still clip the clearance ray.
+            if proj + r > 0.0 && proj - r < best {
                 let perp2 = (rx * rx + rz * rz) - proj * proj;
                 if perp2 < r * r {
                     let hit = (proj - (r * r - perp2).sqrt()).max(0.0);
