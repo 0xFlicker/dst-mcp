@@ -1,0 +1,1269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DST Ancient Guardian — Side-by-Side Replay Verifier</title>
+<style>
+  :root {
+    --bg: #0c0d11;
+    --panel: #15171d;
+    --panel-2: #1c1f27;
+    --border: #2f333f;
+    --stone-a: #20232b;
+    --stone-b: #1a1d24;
+    --text: #e7dfd1;
+    --muted: #989284;
+    --brass: #c99d4e;
+    --brass-dim: #735a2d;
+    --hp: #d94d48;
+    --hun: #e09f3e;
+    --san: #7aa7e0;
+    --ok: #5bc28c;
+    --warn: #f0b44c;
+    --shadow: #a178ff;
+    --glow: #4dd4b0;
+    --tent: #8e2438;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    overflow: hidden;
+  }
+  body { display: flex; flex-direction: column; }
+
+  header {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 8px 14px;
+    background: linear-gradient(180deg, #1b1d24 0%, #13151a 100%);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex; align-items: baseline; gap: 8px; margin-right: 6px;
+  }
+  .brand h1 {
+    margin: 0; font-size: 14px; letter-spacing: 0.04em;
+    color: var(--brass); text-transform: uppercase;
+  }
+  .brand span { font-size: 11px; color: var(--muted); }
+  .pill-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .toggle {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 5px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border);
+    font-size: 11px; color: var(--text); user-select: none;
+  }
+  .toggle input { margin: 0; accent-color: var(--brass); }
+  .btn {
+    padding: 4px 10px; border-radius: 5px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border);
+    color: var(--text); font-size: 11px;
+  }
+  .btn:hover { border-color: var(--brass); color: #fff; }
+  .btn.primary { background: #3b2f19; border-color: var(--brass-dim); color: #f6ddb0; }
+  .btn.primary:hover { border-color: var(--brass); }
+  select.ctrl {
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 3px 6px; font-size: 11px;
+  }
+  #deltaStrip {
+    margin-left: auto; display: flex; gap: 10px; align-items: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; color: var(--muted);
+    background: #101217; border: 1px solid var(--border);
+    padding: 3px 9px; border-radius: 5px;
+  }
+  #deltaStrip strong { color: var(--brass); font-weight: 600; }
+
+  main {
+    flex: 1; min-height: 0;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+    padding: 8px;
+  }
+  .pane {
+    display: flex; flex-direction: column; min-height: 0; min-width: 0;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; position: relative;
+  }
+  .pane.drag-over { border-color: var(--brass); box-shadow: inset 0 0 0 2px var(--brass); }
+  .pane-top {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 10px; background: var(--panel-2);
+    border-bottom: 1px solid var(--border);
+  }
+  .pane-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--brass);
+  }
+  .badge {
+    font-size: 10px; padding: 1px 6px; border-radius: 4px;
+    background: #0f1116; border: 1px solid var(--border); color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .badge.ok { color: var(--ok); border-color: #2c6248; }
+  .badge.bad { color: var(--hp); border-color: #6b2b29; }
+  .badge.warn { color: var(--warn); border-color: #6d5220; }
+  .pane-actions { margin-left: auto; display: flex; gap: 5px; align-items: center; }
+  .file-label {
+    padding: 3px 8px; border-radius: 4px; cursor: pointer;
+    background: #272219; border: 1px solid var(--brass-dim);
+    color: #f3ddb4; font-size: 11px;
+  }
+  .file-label:hover { border-color: var(--brass); }
+  .file-label input { display: none; }
+
+  .canvas-wrap {
+    flex: 1; min-height: 160px; position: relative; overflow: hidden;
+    background: var(--bg);
+  }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .drop-hint {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px;
+    pointer-events: none; color: var(--muted); text-align: center; padding: 16px;
+  }
+  .drop-hint .big { font-size: 13px; color: var(--text); font-weight: 600; }
+  .drop-hint code {
+    background: #171920; border: 1px solid var(--border);
+    padding: 1px 5px; border-radius: 4px; font-size: 11px; color: #d6c5a3;
+  }
+  .legend-chip {
+    position: absolute; top: 8px; left: 8px; pointer-events: none;
+    background: rgba(12, 13, 17, 0.80); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 8px; font-size: 10px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    max-width: calc(100% - 16px);
+  }
+
+  .hud {
+    padding: 7px 10px; background: #12141a;
+    border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 5px;
+    font-size: 11px;
+  }
+  .bars { display: grid; grid-template-columns: 1fr 1fr 1fr 1.15fr; gap: 8px; }
+  .bar-box { display: flex; flex-direction: column; gap: 2px; }
+  .bar-lbl {
+    display: flex; justify-content: space-between;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px;
+    color: var(--muted);
+  }
+  .bar-lbl b { color: var(--text); font-weight: 600; }
+  .bar-track {
+    height: 7px; border-radius: 4px; background: #232630;
+    position: relative; overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 4px; transition: width 40ms linear; }
+  .bar-tick {
+    position: absolute; top: 0; bottom: 0; width: 1.5px;
+    background: rgba(255, 255, 255, 0.55);
+  }
+  .meta-row {
+    display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px; color: var(--muted);
+  }
+  .meta-row span b { color: var(--text); font-weight: 600; }
+  .scrubber-box {
+    display: flex; align-items: center; gap: 6px;
+  }
+  .timeline {
+    flex: 1; position: relative; height: 22px; display: flex; align-items: center;
+  }
+  .timeline input[type="range"] {
+    width: 100%; margin: 0; accent-color: var(--brass); position: relative; z-index: 2;
+    background: transparent;
+  }
+  .markers {
+    position: absolute; left: 6px; right: 6px; top: 0; bottom: 0; pointer-events: none; z-index: 1;
+  }
+  .marker {
+    position: absolute; top: 2px; width: 4px; height: 18px;
+    margin-left: -2px; border-radius: 2px; pointer-events: auto; cursor: pointer;
+    opacity: 0.78;
+  }
+  .marker:hover { opacity: 1; transform: scaleX(1.6); }
+  .marker.phase2 { background: #a178ff; }
+  .marker.wilson_hit { background: #e04843; }
+  .marker.stun { background: #f4b740; }
+  .marker.done { background: #5bc28c; }
+  .time-lbl {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px; color: var(--text); min-width: 96px; text-align: right;
+  }
+
+  footer {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 7px 14px; background: #13151a;
+    border-top: 1px solid var(--border);
+  }
+  .kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px; color: var(--muted);
+    background: #1b1e26; border: 1px solid var(--border);
+    border-radius: 3px; padding: 1px 4px;
+  }
+  #globalStatus {
+    margin-left: auto; font-size: 11px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>DST AG Replay Verifier</h1>
+    <span>Zero-dep side-by-side parity comparator</span>
+  </div>
+  <div class="pill-group">
+    <label class="toggle"><input id="optSync" type="checkbox" checked>Sync time</label>
+    <label class="toggle"><input id="optLinkCam" type="checkbox" checked>Link camera</label>
+    <label class="toggle"><input id="optLight" type="checkbox" checked>Lights</label>
+    <label class="toggle"><input id="optTelegraph" type="checkbox" checked>Telegraphs</label>
+    <label class="toggle"><input id="optShadowArc" type="checkbox" checked>Shadow 1.1s arc</label>
+    <label class="toggle"><input id="optTrail" type="checkbox" checked>Trails</label>
+  </div>
+  <div id="deltaStrip">Load both panes to compare <strong>Δ</strong></div>
+</header>
+
+<main>
+  <section class="pane" id="paneL">
+    <div class="pane-top">
+      <span class="pane-title">Left</span>
+      <span class="badge" id="badgeL">empty</span>
+      <span class="badge" id="metaL" style="display:none"></span>
+      <div class="pane-actions">
+        <button class="btn" id="sampleL" title="Fetch ../../.local/guardian-fight-01/200-trace.json (requires HTTP server)">Load #200 trace</button>
+        <button class="btn" id="resetCamL">Fit</button>
+        <label class="file-label">Open file<input type="file" id="fileL" accept=".json,.jsonl,.txt"></label>
+      </div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="canvasL"></canvas>
+      <div class="legend-chip" id="chipL" style="display:none"></div>
+      <div class="drop-hint" id="hintL">
+        <div class="big">Drop a replay, human demo, or live trace</div>
+        <div>Supports <code>.jsonl</code> human demos, <code>*-trace.json</code> live traces, and <code>dst_ag_sim_replay</code> <code>.json</code></div>
+      </div>
+    </div>
+    <div class="hud">
+      <div class="bars" id="barsL"></div>
+      <div class="meta-row" id="infoL"><span>Waiting for file…</span></div>
+      <div class="scrubber-box">
+        <div class="timeline">
+          <div class="markers" id="markersL"></div>
+          <input type="range" id="scrubL" min="0" max="0" value="0" step="1">
+        </div>
+        <span class="time-lbl" id="timeL">0.0s / 0.0s</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="pane" id="paneR">
+    <div class="pane-top">
+      <span class="pane-title">Right</span>
+      <span class="badge" id="badgeR">empty</span>
+      <span class="badge" id="metaR" style="display:none"></span>
+      <div class="pane-actions">
+        <button class="btn" id="sampleR" title="Fetch ../../.local/sim-rollout-baseline.json (requires HTTP server)">Load sim baseline</button>
+        <button class="btn" id="resetCamR">Fit</button>
+        <label class="file-label">Open file<input type="file" id="fileR" accept=".json,.jsonl,.txt"></label>
+      </div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="canvasR"></canvas>
+      <div class="legend-chip" id="chipR" style="display:none"></div>
+      <div class="drop-hint" id="hintR">
+        <div class="big">Drop a replay, human demo, or live trace</div>
+        <div>Supports <code>.jsonl</code> human demos, <code>*-trace.json</code> live traces, and <code>dst_ag_sim_replay</code> <code>.json</code></div>
+      </div>
+    </div>
+    <div class="hud">
+      <div class="bars" id="barsR"></div>
+      <div class="meta-row" id="infoR"><span>Waiting for file…</span></div>
+      <div class="scrubber-box">
+        <div class="timeline">
+          <div class="markers" id="markersR"></div>
+          <input type="range" id="scrubR" min="0" max="0" value="0" step="1">
+        </div>
+        <span class="time-lbl" id="timeR">0.0s / 0.0s</span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <button class="btn primary" id="btnPlay">Play</button>
+  <button class="btn" id="btnStepBack">← Step</button>
+  <button class="btn" id="btnStepFwd">Step →</button>
+  <select class="ctrl" id="selSpeed" aria-label="Playback speed">
+    <option value="0.5">0.5×</option>
+    <option value="1" selected>1×</option>
+    <option value="2">2×</option>
+    <option value="4">4×</option>
+    <option value="8">8×</option>
+    <option value="16">16×</option>
+  </select>
+  <button class="btn" id="btnStart">Reset t=0</button>
+  <span class="kbd">Space</span> play/pause
+  <span class="kbd">←</span>/<span class="kbd">→</span> step (<span class="kbd">Shift</span> ×10)
+  <span class="kbd">Wheel</span> zoom · <span class="kbd">Drag</span> pan
+  <span id="globalStatus">Ready — drop files or click Load buttons</span>
+</footer>
+
+<script>
+"use strict";
+
+// World 7 reference layout matching `sim/dst-ag-sim/src/config.rs`.
+const WORLD7_ARENA = { cx: -634.0, cz: 562.1, hx: 16.5, hz: 17.5 };
+const WORLD7_PILLARS = [
+  { id: "p_sw", prefab: "pillar_ruins", x: -646.1, z: 550.1, y: 0, barrier: true, anim: "idle1" },
+  { id: "p_se", prefab: "pillar_ruins", x: -622.0, z: 550.1, y: 0, barrier: true, anim: "idle1" },
+  { id: "p_nw", prefab: "pillar_ruins", x: -646.1, z: 574.1, y: 0, barrier: true, anim: "idle1" },
+  { id: "p_ne", prefab: "pillar_ruins", x: -622.1, z: 574.1, y: 0, barrier: true, anim: "idle1" },
+];
+const WORLD7_FLOWERS = [
+  { id: "f1", prefab: "flower_cave", x: -648.5, z: 558.0, r: 3.8 },
+  { id: "f2", prefab: "flower_cave", x: -619.5, z: 566.5, r: 3.8 },
+  { id: "f3", prefab: "flower_cave", x: -634.0, z: 547.0, r: 3.5 },
+  { id: "f4", prefab: "flower_cave", x: -634.0, z: 576.8, r: 3.5 },
+];
+
+const state = {
+  playing: false,
+  speed: 1,
+  lastTs: 0,
+  syncTime: 0,
+  panes: {},
+  opts: {
+    sync: true,
+    linkCam: true,
+    light: true,
+    telegraph: true,
+    shadowArc: true,
+    trail: true,
+  },
+};
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = String(text);
+  return n;
+}
+function fmt(v, d = 1) { return (typeof v === "number" && Number.isFinite(v)) ? v.toFixed(d) : "—"; }
+
+function normalizeSimReplay(obj, name) {
+  const frames = (obj.frames || []).map((f) => ({
+    sim_t: f.sim_t ?? 0,
+    p: f.p || {},
+    ag: f.ag || null,
+    pillars: f.pillars || [],
+    shadows: f.shadows || [],
+    tentacles: f.tentacles || [],
+    lights: f.lights || [],
+    rpcs: f.rpcs || [],
+  }));
+  const events = (obj.events || []).map((e) => ({
+    sim_t: e.sim_t ?? 0,
+    kind: normalizeEventKind(e.kind, e.detail),
+    rawKind: e.kind || "",
+    detail: e.detail || "",
+  }));
+  // Add pillar stun markers from anim events for quick scrubbing.
+  for (const e of obj.events || []) {
+    if (e.kind === "ag_anim" && (e.detail === "stun_pre" || e.detail === "stun_jump_pre")) {
+      events.push({ sim_t: e.sim_t ?? 0, kind: "stun", rawKind: "stun", detail: e.detail });
+    }
+  }
+  return {
+    format: "dst_ag_sim_replay",
+    formatLabel: "Rust Sim Replay",
+    name,
+    outcome: obj.outcome || "unknown",
+    seed: obj.seed,
+    rttMs: obj.rtt_mean_ms,
+    fingerprint: obj.engine_fingerprint || "",
+    obsHash: obj.obs_schema_hash || "",
+    arena: obj.arena || WORLD7_ARENA,
+    frames,
+    events,
+    duration: frames.length ? frames[frames.length - 1].sim_t : 0,
+  };
+}
+
+function normalizeHumanDemo(text, name) {
+  const lines = text.split(/\r?\n/);
+  const frames = [];
+  const events = [];
+  let t0 = null;
+  let prevHp = null;
+  let prevP2 = false;
+  let prevAgAnim = "";
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    if (!obj || !obj.p || typeof obj.p.x !== "number" || typeof obj.p.z !== "number") continue;
+    const rawT = typeof obj.sim_t === "number" ? obj.sim_t : (typeof obj.t === "number" ? obj.t : frames.length * 0.05);
+    if (t0 === null) t0 = rawT;
+    const sim_t = Math.max(0, rawT - t0);
+    const p = obj.p;
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
+    const ag = obj.ag || null;
+    if (ag && typeof ag.hp === "number" && ag.hp <= 6000 && !prevP2) {
+      prevP2 = true;
+      events.push({ sim_t, kind: "phase2", rawKind: "phase2", detail: "Phase 2" });
+    } else if (ag && ag.p2 && !prevP2) {
+      prevP2 = true;
+      events.push({ sim_t, kind: "phase2", rawKind: "phase2", detail: "Phase 2" });
+    }
+    if (ag && ag.anim && ag.anim !== prevAgAnim) {
+      if (ag.anim === "stun_pre" || ag.anim === "stun_jump_pre") {
+        events.push({ sim_t, kind: "stun", rawKind: "stun", detail: ag.anim });
+      }
+      prevAgAnim = ag.anim;
+    }
+    if (typeof p.hp === "number" && prevHp !== null && p.hp + 0.5 < prevHp) {
+      events.push({ sim_t, kind: "wilson_hit", rawKind: "wilson_hit", detail: `-${(prevHp - p.hp).toFixed(1)} HP` });
+    }
+    if (typeof p.hp === "number") prevHp = p.hp;
+
+    frames.push({
+      sim_t,
+      p: {
+        x: p.x, z: p.z, hp: p.hp ?? 0, hun: p.hun ?? 0, san: p.san ?? 0,
+        lit: p.lit ?? true, lval: p.lval ?? 1, vis_r: p.vis_r ?? (p.lit ? 4.5 : 0),
+        glow_rem: p.glow_rem ?? 0,
+        hands: p.hands ?? null, hambat_pct: p.hambat_pct, lantern_pct: p.lantern_pct,
+        head: p.head, head_pct: p.head_pct, hats: p.hats,
+        anim: p.anim || "", frame: p.frame ?? 0,
+        phase: (obj.rpcs && obj.rpcs.length) ? obj.rpcs.map((r) => r.rpc).join(",") : (p.anim || ""),
+      },
+      ag: ag ? {
+        x: ag.x, z: ag.z, rot: ag.rot ?? 0, hp: ag.hp,
+        anim: ag.anim || "", frame: ag.frame ?? 0, p2: !!ag.p2, dead: !!ag.dead,
+        leap_locked: !!ag.leap_locked, leap_tx: ag.leap_tx, leap_tz: ag.leap_tz,
+      } : null,
+      pillars: (obj.pillars || []).length ? obj.pillars : [],
+      shadows: obj.shadows || [],
+      tentacles: obj.tentacles || [],
+      lights: obj.lights || [],
+      rpcs: obj.rpcs || [],
+    });
+  }
+  if (!frames.length) throw new Error("No valid .jsonl demo frames found");
+  const arena = Number.isFinite(minX) ? {
+    cx: (minX + maxX) * 0.5, cz: (minZ + maxZ) * 0.5,
+    hx: Math.max(16.5, (maxX - minX) * 0.5 + 3), hz: Math.max(16.5, (maxZ - minZ) * 0.5 + 3),
+  } : WORLD7_ARENA;
+  return {
+    format: "human_demo_jsonl",
+    formatLabel: "Human Demo (.jsonl)",
+    name,
+    outcome: frames[frames.length - 1].ag?.dead ? "AgKilled" : (frames[frames.length - 1].p.hp <= 0 ? "WilsonDied" : "recorded"),
+    arena,
+    frames,
+    events,
+    duration: frames[frames.length - 1].sim_t,
+  };
+}
+
+function normalizeHeuristicTrace(obj, name) {
+  const arr = obj.samples || [];
+  if (!arr.length) throw new Error("Trace JSON missing samples[]");
+  const t0 = arr[0].t ?? 0;
+  let prevHp = null;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  const events = [];
+  const frames = arr.map((s) => {
+    const sim_t = Math.max(0, ((s.t ?? t0) - t0) / 1000);
+    minX = Math.min(minX, s.px); maxX = Math.max(maxX, s.px);
+    minZ = Math.min(minZ, s.pz); maxZ = Math.max(maxZ, s.pz);
+    if (prevHp !== null && typeof s.hp === "number" && s.hp + 0.5 < prevHp) {
+      events.push({ sim_t, kind: "wilson_hit", rawKind: "wilson_hit", detail: `-${(prevHp - s.hp).toFixed(0)} HP (${s.phase || ""})` });
+    }
+    prevHp = s.hp;
+    return {
+      sim_t,
+      p: {
+        x: s.px, z: s.pz, hp: s.hp ?? 0, hun: s.hunger ?? 0, san: s.sanity ?? 0,
+        lit: !!s.in_light, lval: s.in_light ? 0.85 : 0, vis_r: s.in_light ? 4.5 : 0,
+        hands: s.hands ?? null, head: s.head ?? null, head_pct: s.head_pct,
+        hats: s.hats, phase: s.phase || "", anim: s.phase || "",
+        mino_dist: s.mino_dist, mino_dead: !!s.mino_dead, attempts: s.attempts,
+      },
+      ag: null,
+      pillars: WORLD7_PILLARS,
+      shadows: [],
+      tentacles: [],
+      lights: WORLD7_FLOWERS,
+      rpcs: [],
+    };
+  });
+  events.push({ sim_t: frames[frames.length - 1].sim_t, kind: "done", rawKind: "done", detail: obj.outcome || "done" });
+  return {
+    format: "heuristic_trace",
+    formatLabel: "Live Trace (*-trace.json)",
+    name,
+    outcome: obj.outcome || "unknown",
+    arena: WORLD7_ARENA,
+    frames,
+    events,
+    duration: frames[frames.length - 1].sim_t,
+  };
+}
+
+function normalizeEventKind(kind, detail) {
+  if (kind === "phase2") return "phase2";
+  if (kind === "wilson_hit") return "wilson_hit";
+  if (kind === "done") return "done";
+  if (kind === "ag_anim" && (detail === "stun_pre" || detail === "stun_jump_pre")) return "stun";
+  return "other";
+}
+
+function parseReplayText(text, name) {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error("File is empty");
+  if (name.endsWith(".jsonl") || (!trimmed.startsWith("{") && trimmed.includes("\n"))) {
+    return normalizeHumanDemo(trimmed, name);
+  }
+  let obj;
+  try {
+    obj = JSON.parse(trimmed);
+  } catch {
+    return normalizeHumanDemo(trimmed, name);
+  }
+  if (obj.format === "dst_ag_sim_replay" && Array.isArray(obj.frames)) {
+    return normalizeSimReplay(obj, name);
+  }
+  if (Array.isArray(obj.samples)) {
+    return normalizeHeuristicTrace(obj, name);
+  }
+  if (obj.p && typeof obj.p.x === "number") {
+    return normalizeHumanDemo(trimmed, name);
+  }
+  throw new Error("Unrecognized format (expected dst_ag_sim_replay, *-trace.json, or .jsonl demo)");
+}
+
+function findFrameIndexByTime(data, t) {
+  const fs = data.frames;
+  if (!fs.length) return 0;
+  let lo = 0, hi = fs.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (fs[mid].sim_t <= t) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
+class ReplayPane {
+  constructor(side) {
+    this.side = side;
+    this.root = document.getElementById("pane" + side);
+    this.canvas = document.getElementById("canvas" + side);
+    this.ctx = this.canvas.getContext("2d");
+    this.badge = document.getElementById("badge" + side);
+    this.meta = document.getElementById("meta" + side);
+    this.hint = document.getElementById("hint" + side);
+    this.chip = document.getElementById("chip" + side);
+    this.bars = document.getElementById("bars" + side);
+    this.info = document.getElementById("info" + side);
+    this.markers = document.getElementById("markers" + side);
+    this.scrub = document.getElementById("scrub" + side);
+    this.timeLbl = document.getElementById("time" + side);
+    this.fileInput = document.getElementById("file" + side);
+    this.resetCamBtn = document.getElementById("resetCam" + side);
+
+    this.data = null;
+    this.idx = 0;
+    this.cam = { cx: WORLD7_ARENA.cx, cz: WORLD7_ARENA.cz, pxPerUnit: 14 };
+    this.drag = null;
+
+    this.bindEvents();
+    this.resize();
+  }
+
+  bindEvents() {
+    this.fileInput.addEventListener("change", (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (f) this.loadFile(f);
+      this.fileInput.value = "";
+    });
+    this.root.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      this.root.classList.add("drag-over");
+    });
+    this.root.addEventListener("dragleave", () => this.root.classList.remove("drag-over"));
+    this.root.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      this.root.classList.remove("drag-over");
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) this.loadFile(f);
+    });
+    this.scrub.addEventListener("input", () => {
+      if (!this.data) return;
+      const i = Number(this.scrub.value);
+      this.setIndex(i, true);
+    });
+    this.resetCamBtn.addEventListener("click", () => {
+      this.fitCamera();
+      if (state.opts.linkCam) syncCameraFrom(this);
+      renderAll();
+    });
+    this.canvas.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const factor = ev.deltaY < 0 ? 1.14 : 1 / 1.14;
+      this.cam.pxPerUnit = clamp(this.cam.pxPerUnit * factor, 4, 65);
+      if (state.opts.linkCam) syncCameraFrom(this);
+      renderAll();
+    }, { passive: false });
+    this.canvas.addEventListener("pointerdown", (ev) => {
+      this.drag = { x: ev.clientX, y: ev.clientY, cx: this.cam.cx, cz: this.cam.cz };
+      this.canvas.setPointerCapture(ev.pointerId);
+    });
+    this.canvas.addEventListener("pointermove", (ev) => {
+      if (!this.drag) return;
+      const dx = ev.clientX - this.drag.x;
+      const dy = ev.clientY - this.drag.y;
+      this.cam.cx = this.drag.cx - dx / this.cam.pxPerUnit;
+      this.cam.cz = this.drag.cz + dy / this.cam.pxPerUnit;
+      if (state.opts.linkCam) syncCameraFrom(this);
+      renderAll();
+    });
+    this.canvas.addEventListener("pointerup", () => { this.drag = null; });
+    this.canvas.addEventListener("pointercancel", () => { this.drag = null; });
+  }
+
+  async loadFile(file) {
+    try {
+      const text = await file.text();
+      this.loadParsed(parseReplayText(text, file.name));
+    } catch (err) {
+      setStatus(`Failed to load ${file.name}: ${err.message}`);
+    }
+  }
+
+  async loadUrl(url, label) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      this.loadParsed(parseReplayText(text, label));
+      setStatus(`Loaded ${label}`);
+    } catch (err) {
+      setStatus(`Could not fetch ${url} (${err.message}). Drag-and-drop the file onto this pane instead.`);
+    }
+  }
+
+  loadParsed(data) {
+    this.data = data;
+    this.idx = 0;
+    this.hint.style.display = "none";
+    this.chip.style.display = "block";
+    this.scrub.max = String(Math.max(0, data.frames.length - 1));
+    this.scrub.value = "0";
+    this.badge.textContent = `${data.formatLabel} · ${data.name}`;
+    this.badge.title = data.fingerprint ? `engine_fp=${data.fingerprint} obs_hash=${data.obsHash}` : data.name;
+    this.meta.style.display = "inline-block";
+    const out = data.outcome || "unknown";
+    this.meta.textContent = data.rttMs !== undefined
+      ? `${out} · seed=${data.seed} · RTT=${fmt(data.rttMs, 0)}ms`
+      : out;
+    this.meta.className = "badge " + (out === "AgKilled" ? "ok" : (out === "WilsonDied" || out === "wilson_died" ? "bad" : "warn"));
+    this.chip.textContent = data.format === "heuristic_trace"
+      ? "Live trace omits AG/shadow coords — dashed ring = mino_dist around Wilson; pillars = World 7 reference"
+      : `${data.frames.length} frames · ${fmt(data.duration, 1)}s` + (data.fingerprint ? ` · fp:${data.fingerprint.slice(0, 8)}` : "");
+
+    this.buildMarkers();
+    this.fitCamera();
+    if (state.opts.sync) {
+      state.syncTime = Math.min(state.syncTime, data.duration);
+      this.idx = findFrameIndexByTime(data, state.syncTime);
+      this.scrub.value = String(this.idx);
+    }
+    this.updateHud();
+    renderAll();
+    updateDelta();
+  }
+
+  buildMarkers() {
+    this.markers.textContent = "";
+    if (!this.data || this.data.duration <= 0) return;
+    const seen = new Set();
+    for (const ev of this.data.events) {
+      if (ev.kind === "other") continue;
+      const bucket = `${ev.kind}:${Math.round(ev.sim_t * 2)}`;
+      if (seen.has(bucket)) continue;
+      seen.add(bucket);
+      const pct = clamp((ev.sim_t / this.data.duration) * 100, 0, 100);
+      const m = el("div", `marker ${ev.kind}`);
+      m.style.left = pct.toFixed(2) + "%";
+      m.title = `${fmt(ev.sim_t, 1)}s — ${ev.rawKind}: ${ev.detail}`;
+      m.addEventListener("click", () => {
+        const i = findFrameIndexByTime(this.data, ev.sim_t);
+        this.setIndex(i, true);
+      });
+      this.markers.appendChild(m);
+    }
+  }
+
+  fitCamera() {
+    const a = (this.data && this.data.arena) ? this.data.arena : WORLD7_ARENA;
+    this.cam.cx = a.cx;
+    this.cam.cz = a.cz;
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(200, rect.width);
+    const h = Math.max(200, rect.height);
+    const sx = (w - 36) / (a.hx * 2 + 4);
+    const sz = (h - 36) / (a.hz * 2 + 4);
+    this.cam.pxPerUnit = clamp(Math.min(sx, sz), 4, 60);
+  }
+
+  resize() {
+    const rect = this.canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(10, Math.floor(rect.width));
+    const h = Math.max(10, Math.floor(rect.height));
+    if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
+      this.canvas.width = Math.floor(w * dpr);
+      this.canvas.height = Math.floor(h * dpr);
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    this.viewW = w;
+    this.viewH = h;
+  }
+
+  toScreen(wx, wz) {
+    return [
+      this.viewW * 0.5 + (wx - this.cam.cx) * this.cam.pxPerUnit,
+      this.viewH * 0.5 - (wz - this.cam.cz) * this.cam.pxPerUnit,
+    ];
+  }
+
+  setIndex(i, fromUser = false) {
+    if (!this.data || !this.data.frames.length) return;
+    this.idx = clamp(i, 0, this.data.frames.length - 1);
+    this.scrub.value = String(this.idx);
+    if (fromUser && state.opts.sync) {
+      state.syncTime = this.data.frames[this.idx].sim_t;
+      for (const p of Object.values(state.panes)) {
+        if (p !== this && p.data) {
+          p.idx = findFrameIndexByTime(p.data, state.syncTime);
+          p.scrub.value = String(p.idx);
+          p.updateHud();
+        }
+      }
+    }
+    this.updateHud();
+    renderAll();
+    updateDelta();
+  }
+
+  currentFrame() {
+    if (!this.data || !this.data.frames.length) return null;
+    return this.data.frames[this.idx];
+  }
+
+  updateHud() {
+    const f = this.currentFrame();
+    if (!f) return;
+    this.timeLbl.textContent = `${fmt(f.sim_t, 1)}s / ${fmt(this.data.duration, 1)}s`;
+    const p = f.p || {};
+    const ag = f.ag;
+    const hp = p.hp ?? 0;
+    const hun = p.hun ?? 0;
+    const san = p.san ?? 0;
+    const agHp = (ag && typeof ag.hp === "number") ? ag.hp : null;
+
+    this.bars.textContent = "";
+    this.bars.appendChild(makeBar("HP", `${fmt(hp, 0)}/150`, clamp(hp / 150, 0, 1), "var(--hp)"));
+    this.bars.appendChild(makeBar("HUN", `${fmt(hun, 0)}/150`, clamp(hun / 150, 0, 1), "var(--hun)"));
+    this.bars.appendChild(makeBar("SAN", `${fmt(san, 0)}/200`, clamp(san / 200, 0, 1), "var(--san)", 0.15));
+    if (agHp !== null) {
+      this.bars.appendChild(makeBar("AG", `${fmt(agHp, 0)}/10k`, clamp(agHp / 10000, 0, 1), ag.p2 ? "#b46bff" : "#d94d48", 0.60));
+    } else if (typeof p.mino_dist === "number") {
+      this.bars.appendChild(makeBar("AG dist", p.mino_dead ? "DEAD" : `${fmt(p.mino_dist, 1)}u`, p.mino_dead ? 0 : clamp(p.mino_dist / 25, 0, 1), "#a98249"));
+    } else {
+      this.bars.appendChild(makeBar("AG", ag ? (ag.p2 ? "P2" : "P1") : "—", 0, "#555"));
+    }
+
+    this.info.textContent = "";
+    const pushKV = (k, v) => {
+      const s = el("span");
+      s.textContent = k + " ";
+      s.appendChild(el("b", "", v));
+      this.info.appendChild(s);
+    };
+    pushKV("hands:", p.hands || "none");
+    if (typeof p.hambat_pct === "number") pushKV("bat:", `${fmt(p.hambat_pct * 100, 0)}%`);
+    if (typeof p.lantern_pct === "number") pushKV("lan:", `${fmt(p.lantern_pct * 100, 0)}%`);
+    if (typeof p.head_pct === "number") pushKV("hat:", `${fmt(p.head_pct * 100, 0)}%${p.hats !== undefined ? `×${p.hats}` : ""}`);
+    if (p.bulb_cnt !== undefined) pushKV("bulbs:", p.bulb_cnt);
+    if (p.blue_cnt !== undefined) pushKV("blue:", p.blue_cnt);
+    if (p.glow_cnt !== undefined) pushKV("glow:", p.glow_cnt);
+    if (p.skin_cnt !== undefined) pushKV("skin:", `${p.skin_cnt}/g${p.grass_cnt ?? 0}`);
+    pushKV("lit:", p.lit ? "YES" : "DARK");
+    if (p.glow_rem > 0) pushKV("berry:", `${fmt(p.glow_rem, 0)}s`);
+    pushKV("sh:", f.shadows.length);
+    if (f.tentacles.length) pushKV("tnt:", f.tentacles.length);
+    pushKV("state:", p.phase || p.anim || "—");
+    if (ag && ag.anim) pushKV("ag:", `${ag.anim}#${ag.frame ?? 0}`);
+  }
+
+  render() {
+    const ctx = this.ctx;
+    const w = this.viewW, h = this.viewH;
+    ctx.fillStyle = "#0b0c10";
+    ctx.fillRect(0, 0, w, h);
+    if (!this.data) return;
+    const f = this.currentFrame();
+    if (!f) return;
+    const ppu = this.cam.pxPerUnit;
+    const a = this.data.arena || WORLD7_ARENA;
+
+    // 1. Stone island grid
+    const [x0, y0] = this.toScreen(a.cx - a.hx, a.cz + a.hz);
+    const [x1, y1] = this.toScreen(a.cx + a.hx, a.cz - a.hz);
+    ctx.fillStyle = "#17191f";
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+
+    const tile = 4;
+    ctx.lineWidth = 1;
+    const gxMin = Math.floor((a.cx - a.hx) / tile) * tile;
+    const gxMax = Math.ceil((a.cx + a.hx) / tile) * tile;
+    const gzMin = Math.floor((a.cz - a.hz) / tile) * tile;
+    const gzMax = Math.ceil((a.cz + a.hz) / tile) * tile;
+    for (let gx = gxMin; gx < gxMax; gx += tile) {
+      for (let gz = gzMin; gz < gzMax; gz += tile) {
+        const ix = Math.round(gx / tile), iz = Math.round(gz / tile);
+        ctx.fillStyle = ((ix + iz) & 1) === 0 ? "#20232b" : "#1a1d24";
+        const lx = Math.max(gx, a.cx - a.hx), rx = Math.min(gx + tile, a.cx + a.hx);
+        const bz = Math.max(gz, a.cz - a.hz), tz = Math.min(gz + tile, a.cz + a.hz);
+        if (rx <= lx || tz <= bz) continue;
+        const [sx, sy] = this.toScreen(lx, tz);
+        ctx.fillRect(sx, sy, (rx - lx) * ppu + 0.5, (tz - bz) * ppu + 0.5);
+      }
+    }
+    ctx.strokeStyle = "#484237";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+
+    // 2. Ambient / ground lights
+    if (state.opts.light) {
+      for (const l of f.lights || []) {
+        const [lx, ly] = this.toScreen(l.x, l.z);
+        const lr = (l.r || 3.5) * ppu;
+        const grad = ctx.createRadialGradient(lx, ly, lr * 0.1, lx, ly, lr);
+        if (l.prefab === "lantern") {
+          grad.addColorStop(0, "rgba(244,183,64,0.34)");
+          grad.addColorStop(1, "rgba(244,183,64,0)");
+        } else {
+          grad.addColorStop(0, "rgba(124,210,192,0.22)");
+          grad.addColorStop(1, "rgba(124,210,192,0)");
+        }
+        ctx.fillStyle = grad;
+        ctx.beginPath(); ctx.arc(lx, ly, lr, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = l.prefab === "lantern" ? "#f4b740" : "#7ad2c0";
+        ctx.beginPath(); ctx.arc(lx, ly, Math.max(2.5, 0.25 * ppu), 0, Math.PI * 2); ctx.fill();
+      }
+      // Player carried light / glowberry pinhole
+      const p = f.p;
+      if (p && p.vis_r > 0 && (p.hands === "lantern" || p.hands === "torch" || p.glow_rem > 0)) {
+        const [px, py] = this.toScreen(p.x, p.z);
+        const vr = p.vis_r * ppu;
+        const g = ctx.createRadialGradient(px, py, vr * 0.1, px, py, vr);
+        if (p.hands === "lantern" || p.hands === "torch") {
+          g.addColorStop(0, "rgba(244,183,64,0.28)");
+          g.addColorStop(1, "rgba(244,183,64,0)");
+        } else {
+          g.addColorStop(0, "rgba(77,212,176,0.34)");
+          g.addColorStop(1, "rgba(77,212,176,0)");
+        }
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(px, py, vr, 0, Math.PI * 2); ctx.fill();
+        if (p.glow_rem > 0) {
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = p.vis_r < 1.95 ? "#ff6b6b" : "#4dd4b0";
+          ctx.lineWidth = 1.2;
+          ctx.beginPath(); ctx.arc(px, py, 1.95 * ppu, 0, Math.PI * 2); ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
+    // 3. Trajectory trails (last 45 frames)
+    if (state.opts.trail && this.idx > 0) {
+      const start = Math.max(0, this.idx - 45);
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = "rgba(110, 198, 255, 0.50)";
+      ctx.beginPath();
+      for (let i = start; i <= this.idx; i++) {
+        const fp = this.data.frames[i].p;
+        if (!fp) continue;
+        const [tx, ty] = this.toScreen(fp.x, fp.z);
+        if (i === start) ctx.moveTo(tx, ty); else ctx.lineTo(tx, ty);
+      }
+      ctx.stroke();
+
+      if (f.ag) {
+        ctx.strokeStyle = "rgba(224, 72, 67, 0.45)";
+        ctx.beginPath();
+        let started = false;
+        for (let i = start; i <= this.idx; i++) {
+          const fa = this.data.frames[i].ag;
+          if (!fa) continue;
+          const [tx, ty] = this.toScreen(fa.x, fa.z);
+          if (!started) { ctx.moveTo(tx, ty); started = true; } else ctx.lineTo(tx, ty);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // 4. Live-trace distance ring around Wilson when AG coords are unavailable
+    if (!f.ag && f.p && typeof f.p.mino_dist === "number" && !f.p.mino_dead) {
+      const [px, py] = this.toScreen(f.p.x, f.p.z);
+      ctx.setLineDash([5, 5]);
+      ctx.strokeStyle = "rgba(224, 120, 90, 0.50)";
+      ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.arc(px, py, f.p.mino_dist * ppu, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // 5. Tentacles / blood puddles
+    for (const t of f.tentacles || []) {
+      const [tx, ty] = this.toScreen(t.x, t.z);
+      const isPuddle = t.prefab === "minotaur_blood_big";
+      if (state.opts.telegraph && !isPuddle) {
+        ctx.strokeStyle = t.atk ? "rgba(255,70,85,0.8)" : "rgba(180,60,80,0.40)";
+        ctx.lineWidth = t.atk ? 2 : 1;
+        ctx.beginPath(); ctx.arc(tx, ty, 4.5 * ppu, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.fillStyle = isPuddle ? "rgba(120, 24, 38, 0.65)" : (t.atk ? "#e03a5a" : "#8e2438");
+      ctx.beginPath(); ctx.arc(tx, ty, (isPuddle ? 1.2 : 0.75) * ppu, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 6. Pillars & falling cave-ins
+    for (const pl of f.pillars || []) {
+      const [sx, sy] = this.toScreen(pl.x, pl.z);
+      const isPerm = pl.prefab === "pillar_ruins";
+      const falling = (pl.y ?? 0) > 0.3 || String(pl.anim || "").startsWith("fall");
+      if (falling) {
+        ctx.fillStyle = "rgba(255, 80, 50, 0.20)";
+        ctx.strokeStyle = "#ff5b3b";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(sx, sy, 3.0 * ppu, 0, Math.PI * 2); ctx.stroke();
+        ctx.fill();
+        const dropFrac = clamp(1 - (pl.y ?? 0) / 35, 0.15, 1);
+        ctx.fillStyle = "#c98b55";
+        ctx.beginPath(); ctx.arc(sx, sy, 0.9 * dropFrac * ppu, 0, Math.PI * 2); ctx.fill();
+      } else {
+        const r = (isPerm ? 2.35 : 1.0) * ppu;
+        ctx.fillStyle = isPerm ? (pl.cd > 0 ? "#4a433d" : "#6b655c") : "#534e47";
+        ctx.strokeStyle = pl.barrier ? (pl.cd > 0 ? "#c99d4e" : "#b8ab92") : "#444";
+        ctx.lineWidth = isPerm ? 2 : 1.4;
+        ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        if (isPerm && pl.cd > 0) {
+          ctx.fillStyle = "#f0b44c";
+          ctx.font = `bold ${Math.max(9, Math.round(ppu * 0.65))}px ui-monospace, monospace`;
+          ctx.textAlign = "center"; ctx.textBaseline = "middle";
+          ctx.fillText(Math.ceil(pl.cd) + "s", sx, sy);
+        }
+      }
+    }
+
+    // 7. AG telegraphs (charge lane, locked leap target, Ring 1 4.0u & Ring 2 5.35u)
+    const ag = f.ag;
+    if (ag && !ag.dead) {
+      const [ax, ay] = this.toScreen(ag.x, ag.z);
+      const rad = (ag.rot ?? 0) * Math.PI / 180;
+      if (state.opts.telegraph) {
+        if (ag.anim === "paw_loop" || ag.anim === "atk") {
+          const len = ag.anim === "atk" ? 18 : 14;
+          const dx = Math.cos(rad), dz = Math.sin(rad);
+          const nx = -dz, nz = dx;
+          const hw = 4.1;
+          ctx.fillStyle = ag.anim === "atk" ? "rgba(224,72,67,0.22)" : "rgba(244,183,64,0.13)";
+          ctx.strokeStyle = ag.anim === "atk" ? "rgba(224,72,67,0.75)" : "rgba(244,183,64,0.55)";
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          const c1 = this.toScreen(ag.x + nx * hw, ag.z + nz * hw);
+          const c2 = this.toScreen(ag.x + dx * len + nx * hw, ag.z + dz * len + nz * hw);
+          const c3 = this.toScreen(ag.x + dx * len - nx * hw, ag.z + dz * len - nz * hw);
+          const c4 = this.toScreen(ag.x - nx * hw, ag.z - nz * hw);
+          ctx.moveTo(c1[0], c1[1]); ctx.lineTo(c2[0], c2[1]);
+          ctx.lineTo(c3[0], c3[1]); ctx.lineTo(c4[0], c4[1]); ctx.closePath();
+          ctx.fill(); ctx.stroke();
+        }
+        if (ag.leap_locked && typeof ag.leap_tx === "number") {
+          const [lx, ly] = this.toScreen(ag.leap_tx, ag.leap_tz);
+          ctx.strokeStyle = "#b46bff";
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath(); ctx.arc(lx, ly, 4.0 * ppu, 0, Math.PI * 2); ctx.stroke();
+          ctx.strokeStyle = "rgba(180,107,255,0.55)";
+          ctx.beginPath(); ctx.arc(lx, ly, 5.35 * ppu, 0, Math.PI * 2); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath(); ctx.moveTo(lx - 6, ly); ctx.lineTo(lx + 6, ly);
+          ctx.moveTo(lx, ly - 6); ctx.lineTo(lx, ly + 6); ctx.stroke();
+        }
+        if (ag.ring2) {
+          ctx.fillStyle = "rgba(180,107,255,0.18)";
+          ctx.strokeStyle = "#d3a1ff";
+          ctx.lineWidth = 2.4;
+          ctx.beginPath(); ctx.arc(ax, ay, 5.35 * ppu, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        }
+      }
+
+      // AG body
+      const agR = 2.2 * ppu;
+      ctx.fillStyle = ag.anim.startsWith("stun") ? "#c99d4e" : (ag.p2 ? "#6935a8" : "#9c3631");
+      ctx.strokeStyle = ag.atk ? "#ff685f" : (ag.p2 ? "#d0a4ff" : "#e8a59e");
+      ctx.lineWidth = ag.anim.startsWith("stun") ? 3 : 2;
+      ctx.beginPath(); ctx.arc(ax, ay, agR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      // Heading horn indicator
+      ctx.strokeStyle = "#f4e6cf";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax + Math.cos(rad) * (agR + 5), ay - Math.sin(rad) * (agR + 5));
+      ctx.stroke();
+      ctx.fillStyle = "#fff";
+      ctx.font = `bold ${Math.max(9, Math.round(ppu * 0.62))}px ui-monospace, monospace`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(ag.anim.startsWith("stun") ? "STUN" : (ag.p2 ? "AG2" : "AG"), ax, ay);
+    }
+
+    // 8. Shadows (`crawlinghorror`, `terrorbeak`, `ruinsnightmare`) + 1.10s `animqueueover` arc
+    for (const sh of f.shadows || []) {
+      const [sx, sy] = this.toScreen(sh.x, sh.z);
+      const isBeak = sh.prefab === "terrorbeak" || sh.prefab === "ruinsnightmare";
+      const r = (isBeak ? 0.95 : 0.78) * ppu;
+      ctx.fillStyle = isBeak ? "#5c257a" : "#2f2447";
+      ctx.strokeStyle = sh.atk ? "#ff68b4" : "#a178ff";
+      ctx.lineWidth = sh.atk ? 2.2 : 1.4;
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (state.opts.shadowArc && sh.atk) {
+        const elap = sh.atk_el ?? ((sh.frame ?? 0) / 30);
+        const frac = clamp(elap / 1.10, 0, 1);
+        ctx.strokeStyle = elap < 0.533 ? "#ff5b5b" : "#4dd4b0";
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 4, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
+        ctx.stroke();
+        // Impact tick at 0.533 / 1.10
+        const impAng = -Math.PI / 2 + Math.PI * 2 * (0.533 / 1.10);
+        ctx.strokeStyle = "#fff";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(sx + Math.cos(impAng) * (r + 1), sy + Math.sin(impAng) * (r + 1));
+        ctx.lineTo(sx + Math.cos(impAng) * (r + 7), sy + Math.sin(impAng) * (r + 7));
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#efe2ff";
+      ctx.font = `bold ${Math.max(8, Math.round(ppu * 0.48))}px ui-monospace, monospace`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(isBeak ? "B" : "C", sx, sy);
+    }
+
+    // 9. Wilson
+    if (f.p) {
+      const [px, py] = this.toScreen(f.p.x, f.p.z);
+      const pr = Math.max(5, 0.55 * ppu);
+      ctx.fillStyle = f.p.hp <= 0 ? "#555" : (f.p.lit ? "#63b7ff" : "#3a506b");
+      ctx.strokeStyle = f.p.atk ? "#ffe066" : (f.p.busy ? "#ff6b6b" : "#eaf6ff");
+      ctx.lineWidth = f.p.atk ? 2.6 : 1.8;
+      ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (!f.p.lit) {
+        ctx.fillStyle = "#ff5b5b";
+        ctx.font = "bold 10px ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("DARK", px, py - pr - 7);
+      }
+    }
+  }
+}
+
+function makeBar(label, valText, frac, color, tickFrac) {
+  const box = el("div", "bar-box");
+  const lbl = el("div", "bar-lbl");
+  lbl.appendChild(el("span", "", label));
+  lbl.appendChild(el("b", "", valText));
+  const track = el("div", "bar-track");
+  const fill = el("div", "bar-fill");
+  fill.style.width = `${Math.round(clamp(frac, 0, 1) * 100)}%`;
+  fill.style.background = color;
+  track.appendChild(fill);
+  if (typeof tickFrac === "number") {
+    const tk = el("div", "bar-tick");
+    tk.style.left = `${tickFrac * 100}%`;
+    track.appendChild(tk);
+  }
+  box.appendChild(lbl);
+  box.appendChild(track);
+  return box;
+}
+
+function syncCameraFrom(src) {
+  for (const p of Object.values(state.panes)) {
+    if (p !== src) {
+      p.cam.cx = src.cam.cx;
+      p.cam.cz = src.cam.cz;
+      p.cam.pxPerUnit = src.cam.pxPerUnit;
+    }
+  }
+}
+
+function renderAll() {
+  state.panes.L.render();
+  state.panes.R.render();
+}
+
+function updateDelta() {
+  const strip = document.getElementById("deltaStrip");
+  const fL = state.panes.L.currentFrame();
+  const fR = state.panes.R.currentFrame();
+  if (!fL || !fR) {
+    strip.textContent = "Load both panes to compare Δ";
+    return;
+  }
+  const dt = fR.sim_t - fL.sim_t;
+  const dhp = (fR.p.hp ?? 0) - (fL.p.hp ?? 0);
+  const dsan = (fR.p.san ?? 0) - (fL.p.san ?? 0);
+  const dpos = Math.hypot((fR.p.x ?? 0) - (fL.p.x ?? 0), (fR.p.z ?? 0) - (fL.p.z ?? 0));
+  const agL = fL.ag ? Math.hypot(fL.ag.x - fL.p.x, fL.ag.z - fL.p.z) : fL.p.mino_dist;
+  const agR = fR.ag ? Math.hypot(fR.ag.x - fR.p.x, fR.ag.z - fR.p.z) : fR.p.mino_dist;
+  const dag = (typeof agL === "number" && typeof agR === "number") ? (agR - agL) : null;
+  strip.textContent = "";
+  const add = (k, v) => {
+    strip.appendChild(el("span", "", k + " "));
+    strip.appendChild(el("strong", "", v));
+  };
+  add("Δt", `${dt >= 0 ? "+" : ""}${dt.toFixed(1)}s`);
+  add("ΔHP", `${dhp >= 0 ? "+" : ""}${dhp.toFixed(0)}`);
+  add("ΔSan", `${dsan >= 0 ? "+" : ""}${dsan.toFixed(0)}`);
+  add("ΔPos", `${dpos.toFixed(2)}u`);
+  if (dag !== null) add("ΔAGd", `${dag >= 0 ? "+" : ""}${dag.toFixed(1)}u`);
+}
+
+function setStatus(msg) {
+  document.getElementById("globalStatus").textContent = msg;
+}
+
+function stepPanes(delta) {
+  const L = state.panes.L, R = state.panes.R;
+  if (state.opts.sync && L.data && R.data) {
+    const dt = delta * 0.2;
+    state.syncTime = clamp(state.syncTime + dt, 0, Math.max(L.data.duration, R.data.duration));
+    L.idx = findFrameIndexByTime(L.data, state.syncTime);
+    R.idx = findFrameIndexByTime(R.data, state.syncTime);
+    L.scrub.value = String(L.idx);
+    R.scrub.value = String(R.idx);
+    L.updateHud(); R.updateHud(); renderAll(); updateDelta();
+    return;
+  }
+  if (L.data) L.setIndex(L.idx + delta, false);
+  if (R.data) R.setIndex(R.idx + delta, false);
+}
+
+function loop(ts) {
+  if (!state.lastTs) state.lastTs = ts;
+  const dtWall = Math.min(0.1, (ts - state.lastTs) / 1000);
+  state.lastTs = ts;
+  if (state.playing) {
+    const L = state.panes.L, R = state.panes.R;
+    const maxDur = Math.max(L.data ? L.data.duration : 0, R.data ? R.data.duration : 0);
+    if (maxDur > 0) {
+      state.syncTime += dtWall * state.speed;
+      if (state.syncTime >= maxDur) {
+        state.syncTime = maxDur;
+        state.playing = false;
+        document.getElementById("btnPlay").textContent = "Play";
+      }
+      if (state.opts.sync) {
+        if (L.data) { L.idx = findFrameIndexByTime(L.data, state.syncTime); L.scrub.value = String(L.idx); L.updateHud(); }
+        if (R.data) { R.idx = findFrameIndexByTime(R.data, state.syncTime); R.scrub.value = String(R.idx); R.updateHud(); }
+      } else {
+        if (L.data) L.setIndex(findFrameIndexByTime(L.data, Math.min(state.syncTime, L.data.duration)), false);
+        if (R.data) R.setIndex(findFrameIndexByTime(R.data, Math.min(state.syncTime, R.data.duration)), false);
+      }
+      renderAll();
+      updateDelta();
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+window.addEventListener("DOMContentLoaded", () => {
+  state.panes.L = new ReplayPane("L");
+  state.panes.R = new ReplayPane("R");
+
+  const bindToggle = (id, key) => {
+    const cb = document.getElementById(id);
+    cb.addEventListener("change", () => { state.opts[key] = cb.checked; renderAll(); });
+  };
+  bindToggle("optSync", "sync");
+  bindToggle("optLinkCam", "linkCam");
+  bindToggle("optLight", "light");
+  bindToggle("optTelegraph", "telegraph");
+  bindToggle("optShadowArc", "shadowArc");
+  bindToggle("optTrail", "trail");
+
+  document.getElementById("sampleL").addEventListener("click", () => {
+    state.panes.L.loadUrl("../../.local/guardian-fight-01/200-trace.json", "200-trace.json");
+  });
+  document.getElementById("sampleR").addEventListener("click", () => {
+    state.panes.R.loadUrl("../../.local/sim-rollout-baseline.json", "sim-rollout-baseline.json");
+  });
+
+  const btnPlay = document.getElementById("btnPlay");
+  btnPlay.addEventListener("click", () => {
+    state.playing = !state.playing;
+    btnPlay.textContent = state.playing ? "Pause" : "Play";
+  });
+  document.getElementById("btnStepBack").addEventListener("click", () => stepPanes(-1));
+  document.getElementById("btnStepFwd").addEventListener("click", () => stepPanes(1));
+  document.getElementById("selSpeed").addEventListener("change", (ev) => {
+    state.speed = Number(ev.target.value) || 1;
+  });
+  document.getElementById("btnStart").addEventListener("click", () => {
+    state.playing = false; btnPlay.textContent = "Play";
+    state.syncTime = 0;
+    if (state.panes.L.data) state.panes.L.setIndex(0, false);
+    if (state.panes.R.data) state.panes.R.setIndex(0, false);
+    updateDelta();
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
+    if (ev.code === "Space") {
+      ev.preventDefault(); btnPlay.click();
+    } else if (ev.code === "ArrowRight") {
+      ev.preventDefault(); stepPanes(ev.shiftKey ? 10 : 1);
+    } else if (ev.code === "ArrowLeft") {
+      ev.preventDefault(); stepPanes(ev.shiftKey ? -10 : -1);
+    }
+  });
+  window.addEventListener("resize", () => {
+    state.panes.L.resize();
+    state.panes.R.resize();
+    renderAll();
+  });
+
+  // Expose tiny inspection hook for automated verification.
+  window.__dstViewer = { state };
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>

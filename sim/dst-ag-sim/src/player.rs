@@ -1,0 +1,519 @@
+//! Wilson physics, melee cadence (Frame 8 hit / Frame 13 chainattack_cb),
+//! hit flinch, armor absorption/wear, light sources, glowberry pinhole visibility,
+//! crafting, eating, and Charlie darkness strikes.
+
+use crate::arena::{dist, Arena, GroundLantern};
+use crate::config::*;
+use crate::latency::VerbAction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandItem {
+    None,
+    Hambat,
+    Lantern,
+    Torch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwingTarget {
+    Ag,
+    Shadow(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CraftKind {
+    Footballhat,
+    Torch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EatKind {
+    Glowberry,
+    Bluecap,
+}
+
+#[derive(Clone, Debug)]
+pub struct Player {
+    pub x: f32,
+    pub z: f32,
+    pub vx: f32,
+    pub vz: f32,
+    pub rot_rad: f32,
+    pub hp: f32,
+    pub hunger: f32,
+    pub sanity: f32,
+
+    pub move_dir: u8, // 0 = stop, 1..=16 compass
+    pub free_dir: Option<(f32, f32)>, // Optional continuous vector used by parity replay
+    pub moving: bool,
+
+    // Weapon / Attack cadence
+    pub hands: HandItem,
+    pub has_hambat: bool,
+    pub hambat_freshness: f32, // 0.0..=1.0
+    pub swing_active: bool,
+    pub swing_timer: f32,
+    pub swing_hit_done: bool,
+    pub swing_target: Option<SwingTarget>,
+    pub chain_armed: bool,
+    pub next_swing_target: Option<SwingTarget>,
+    pub swing_cd: f32, // Cooldown before next swing can start
+
+    // Stagger / busy windows
+    pub flinch_rem: f32,
+    pub craft_kind: Option<CraftKind>,
+    pub craft_rem: f32,
+    pub eat_kind: Option<EatKind>,
+    pub eat_rem: f32,
+
+    // Armor (Football Helmets: 80% absorb, 315 durability).
+    // Note: Because the 14-verb action space has no separate EQUIP_HELMET verb,
+    // a broken helmet automatically equips the next spare helmet if carried
+    // (zero-downside bookkeeping matching GAME_ONTOLOGY.md).
+    pub head_durability: f32,
+    pub spare_hats: u32,
+
+    // Light inventory & state
+    pub has_lantern_carried: bool,
+    pub lantern_fuel: f32, // 0..=468 s
+    pub ground_lantern: Option<GroundLantern>,
+    pub torch_cnt: u32,
+    pub torch_fuel: f32, // current active torch fuel 0..=75 s
+    pub glow_rem: f32,   // active wormlight_lesser remaining 0..=60 s
+
+    // Consumables & crafting mats
+    pub glow_cnt: u32,
+    pub blue_cnt: u32,
+    pub bulb_cnt: u32,
+    pub grass_cnt: u32,
+    pub twigs_cnt: u32,
+    pub skin_cnt: u32,
+
+    // Computed lighting & Charlie
+    pub in_light: bool,
+    pub light_val: f32, // 0..=1 normalized light intensity at Wilson
+    pub vis_radius: f32, // effective CanEntitySeeTarget radius centered on Wilson
+    pub dark_timer: f32,
+    pub charlie_warned: bool,
+    pub charlie_has_struck: bool,
+    pub charlie_hits: u32,
+    pub dark_ticks: u32,
+
+    pub last_verb: VerbAction,
+    pub dead: bool,
+}
+
+impl Player {
+    pub fn from_kit(kit: &StartingKit) -> Self {
+        let lantern_fuel = (kit.lantern_pct.clamp(0.0, 1.0)) * LANTERN_FULL_SECS;
+        let hands = if kit.start_with_lantern_equipped && lantern_fuel > 0.0 {
+            HandItem::Lantern
+        } else {
+            HandItem::Hambat
+        };
+        Self {
+            x: kit.start_x,
+            z: kit.start_z,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            hp: kit.hp.clamp(1.0, WILSON_MAX_HP),
+            hunger: kit.hunger.clamp(0.0, WILSON_MAX_HUNGER),
+            sanity: kit.sanity.clamp(0.0, WILSON_MAX_SANITY),
+            move_dir: 0,
+            free_dir: None,
+            moving: false,
+            hands,
+            has_hambat: true,
+            hambat_freshness: kit.hambat_freshness.clamp(0.01, 1.0),
+            swing_active: false,
+            swing_timer: 0.0,
+            swing_hit_done: false,
+            swing_target: None,
+            chain_armed: false,
+            next_swing_target: None,
+            swing_cd: 0.0,
+            flinch_rem: 0.0,
+            craft_kind: None,
+            craft_rem: 0.0,
+            eat_kind: None,
+            eat_rem: 0.0,
+            head_durability: kit.head_pct.clamp(0.0, 1.0) * FOOTBALLHAT_DURABILITY,
+            spare_hats: kit.spare_hats,
+            has_lantern_carried: true,
+            lantern_fuel,
+            ground_lantern: None,
+            torch_cnt: kit.torch_cnt,
+            torch_fuel: if kit.torch_cnt > 0 {
+                kit.torch_pct.clamp(0.01, 1.0) * TORCH_FULL_SECS
+            } else {
+                0.0
+            },
+            glow_rem: 0.0,
+            glow_cnt: kit.glow_cnt,
+            blue_cnt: kit.blue_cnt,
+            bulb_cnt: kit.bulb_cnt,
+            grass_cnt: kit.grass_cnt,
+            twigs_cnt: kit.twigs_cnt,
+            skin_cnt: kit.skin_cnt,
+            in_light: true,
+            light_val: 1.0,
+            vis_radius: LANTERN_MAX_RADIUS,
+            dark_timer: 0.0,
+            charlie_warned: false,
+            charlie_has_struck: false,
+            charlie_hits: 0,
+            dark_ticks: 0,
+            last_verb: VerbAction::None,
+            dead: false,
+        }
+    }
+
+    #[inline]
+    pub fn is_busy(&self) -> bool {
+        self.flinch_rem > 0.0 || self.craft_kind.is_some() || self.eat_kind.is_some()
+    }
+
+    #[inline]
+    pub fn head_pct(&self) -> f32 {
+        (self.head_durability / FOOTBALLHAT_DURABILITY).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn total_hats(&self) -> u32 {
+        self.spare_hats + if self.head_durability > 0.0 { 1 } else { 0 }
+    }
+
+    #[inline]
+    pub fn lantern_pct(&self) -> f32 {
+        (self.lantern_fuel / LANTERN_FULL_SECS).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn lantern_radius(&self) -> f32 {
+        let pct = self.lantern_pct();
+        if pct <= 0.0 {
+            0.0
+        } else {
+            LANTERN_MIN_RADIUS + (LANTERN_MAX_RADIUS - LANTERN_MIN_RADIUS) * pct
+        }
+    }
+
+    #[inline]
+    pub fn glow_radius(&self) -> f32 {
+        if self.glow_rem <= 0.0 {
+            0.0
+        } else {
+            GLOWBERRY_MAX_RADIUS * (self.glow_rem / GLOWBERRY_DURATION_SECS).clamp(0.0, 1.0)
+        }
+    }
+
+    #[inline]
+    pub fn weapon_damage(&self) -> f32 {
+        match self.hands {
+            HandItem::Hambat if self.has_hambat => {
+                HAMBAT_BASE_DAMAGE * (HAMBAT_MIN_MULT + (1.0 - HAMBAT_MIN_MULT) * self.hambat_freshness)
+            }
+            HandItem::Lantern => LANTERN_DAMAGE,
+            HandItem::Torch => TORCH_DAMAGE,
+            _ => UNARMED_DAMAGE,
+        }
+    }
+
+    pub fn anim_name(&self) -> &'static str {
+        if self.dead {
+            "death"
+        } else if self.flinch_rem > 0.0 {
+            "hit"
+        } else if self.eat_kind.is_some() {
+            "quick_eat"
+        } else if self.craft_kind.is_some() {
+            "build_loop"
+        } else if self.swing_active {
+            if self.swing_timer < 4.0 / 30.0 {
+                "atk_pre"
+            } else {
+                "atk"
+            }
+        } else if self.moving {
+            "run_loop"
+        } else {
+            "idle_loop"
+        }
+    }
+
+    pub fn anim_frame(&self) -> u32 {
+        if self.swing_active {
+            (self.swing_timer * 30.0) as u32
+        } else {
+            0
+        }
+    }
+
+    /// Exact DST `CanEntitySeeTarget` approximation for light/darkness combat rules.
+    /// `wormlight_lesser` keeps `IsInLight()` true for 60s, but shrinks linearly so at
+    /// `t >= 21s` (`r < 1.95u`) targets outside that pinhole vanish unless inside an
+    /// ambient flower or ground lantern light!
+    pub fn can_see_point(&self, arena: &Arena, tx: f32, tz: f32) -> bool {
+        if self.hands == HandItem::Lantern && self.lantern_fuel > 0.0 {
+            return dist(self.x, self.z, tx, tz) <= self.lantern_radius() + 10.0;
+        }
+        if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
+            return dist(self.x, self.z, tx, tz) <= TORCH_LIGHT_RADIUS + 8.0;
+        }
+        // Pinhole check: fresh glowberry (r >= 1.95u) grants full combat vision.
+        if self.glow_radius() >= 1.95 {
+            return true;
+        }
+        // Otherwise target itself must sit in a stationary/ambient light source.
+        if let Some(gl) = &self.ground_lantern {
+            if self.lantern_fuel > 0.0 && dist(tx, tz, gl.x, gl.z) <= self.lantern_radius() + 0.5 {
+                return true;
+            }
+        }
+        if arena.max_ambient_light_at(tx, tz) > 0.25 {
+            return true;
+        }
+        // Inside the fading glowberry's tiny remaining radius only.
+        self.glow_radius() > 0.2 && dist(self.x, self.z, tx, tz) <= self.glow_radius()
+    }
+
+    /// Apply raw incoming damage through Football Helmet (80% absorb, 315 durability).
+    /// Triggers hit-flinch (0.233s) and cancels active movement/crafting/eating.
+    /// Returns actual HP lost.
+    pub fn apply_damage(&mut self, raw_dmg: f32) -> f32 {
+        if self.dead || raw_dmg <= 0.0 {
+            return 0.0;
+        }
+        let hp_dmg = if self.head_durability > 0.0 {
+            let absorbed = raw_dmg * FOOTBALLHAT_ABSORB;
+            self.head_durability -= absorbed;
+            if self.head_durability <= 0.0 {
+                if self.spare_hats > 0 {
+                    self.spare_hats -= 1;
+                    self.head_durability = FOOTBALLHAT_DURABILITY;
+                } else {
+                    self.head_durability = 0.0;
+                }
+            }
+            raw_dmg * (1.0 - FOOTBALLHAT_ABSORB)
+        } else {
+            raw_dmg
+        };
+        self.hp = (self.hp - hp_dmg).max(0.0);
+        // Hit flinch interrupts current action/craft/eat/swing!
+        self.flinch_rem = WILSON_FLINCH_SECS;
+        self.craft_kind = None;
+        self.craft_rem = 0.0;
+        self.eat_kind = None;
+        self.eat_rem = 0.0;
+        self.swing_active = false;
+        self.chain_armed = false;
+        self.swing_target = None;
+        self.next_swing_target = None;
+        if self.hp <= 0.0 {
+            self.dead = true;
+            self.moving = false;
+            self.vx = 0.0;
+            self.vz = 0.0;
+        }
+        hp_dmg
+    }
+
+    pub fn update_lighting(&mut self, arena: &Arena) {
+        let mut max_r = 0.0f32;
+        let mut lit = false;
+        if self.hands == HandItem::Lantern && self.lantern_fuel > 0.0 {
+            let r = self.lantern_radius();
+            max_r = max_r.max(r);
+            lit = true;
+        }
+        if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
+            max_r = max_r.max(TORCH_LIGHT_RADIUS);
+            lit = true;
+        }
+        if self.glow_rem > 0.0 {
+            let gr = self.glow_radius();
+            max_r = max_r.max(gr);
+            // `IsInLight()` stays true for the entire 60 s even at a 0.4 u pinhole.
+            lit = true;
+        }
+        if let Some(gl) = &self.ground_lantern {
+            if self.lantern_fuel > 0.0 {
+                let d = dist(self.x, self.z, gl.x, gl.z);
+                let lr = self.lantern_radius();
+                if d <= lr {
+                    max_r = max_r.max(lr - d);
+                    lit = true;
+                }
+            }
+        }
+        let amb = arena.max_ambient_light_at(self.x, self.z);
+        if amb > 0.0 {
+            max_r = max_r.max(amb);
+            lit = true;
+        }
+        self.in_light = lit;
+        self.vis_radius = max_r;
+        self.light_val = (max_r / LANTERN_MAX_RADIUS).clamp(0.0, 1.0);
+    }
+
+    /// Tick fuel, spoilage, hunger, sanity, Charlie, and busy/craft/eat timers.
+    /// Returns true if Charlie struck this tick.
+    pub fn tick_survival(&mut self, dt: f32, arena: &Arena, ag_dist: f32) -> bool {
+        if self.dead {
+            return false;
+        }
+        // Ham Bat spoilage
+        if self.has_hambat {
+            self.hambat_freshness = (self.hambat_freshness - dt / HAMBAT_SPOIL_SECS).max(0.0);
+        }
+        // Lantern fuel burns while carried equipped OR lit on the ground.
+        if (self.hands == HandItem::Lantern && self.has_lantern_carried) || self.ground_lantern.is_some() {
+            if self.lantern_fuel > 0.0 {
+                self.lantern_fuel = (self.lantern_fuel - dt).max(0.0);
+            }
+        }
+        // Torch fuel burns while equipped.
+        if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
+            self.torch_fuel = (self.torch_fuel - dt).max(0.0);
+            if self.torch_fuel <= 0.0 {
+                self.torch_cnt = self.torch_cnt.saturating_sub(1);
+                if self.torch_cnt > 0 {
+                    self.torch_fuel = TORCH_FULL_SECS;
+                } else {
+                    self.hands = HandItem::None;
+                }
+            }
+        }
+        if self.glow_rem > 0.0 {
+            self.glow_rem = (self.glow_rem - dt).max(0.0);
+        }
+
+        // Hunger drain (75/day); starving deals 1.25 HP/s.
+        self.hunger = (self.hunger - WILSON_HUNGER_DRAIN_PER_SEC * dt).max(0.0);
+        if self.hunger <= 0.0 {
+            self.hp = (self.hp - 1.25 * dt).max(0.0);
+            if self.hp <= 0.0 {
+                self.dead = true;
+                return false;
+            }
+        }
+
+        // Update lighting before Charlie & sanity drain.
+        self.update_lighting(arena);
+
+        // Sanity drain: cave baseline (5.0/min) + AG inverse-square aura (live traces avg ~5.5 san/min at ~9.5u) + darkness drain.
+        let mut san_drain = WILSON_CAVE_SANITY_DRAIN_PER_SEC;
+        if ag_dist <= AG_SANITY_AURA_RADIUS {
+            let falloff = (4.0 / ag_dist.max(2.0).powi(2)).min(1.0);
+            san_drain += AG_SANITY_AURA_PER_SEC * falloff;
+        }
+        if !self.in_light {
+            san_drain += WILSON_NIGHT_SANITY_DRAIN_PER_SEC;
+        }
+        self.sanity = (self.sanity - san_drain * dt).max(0.0);
+
+        // Timers
+        if self.swing_cd > 0.0 {
+            self.swing_cd = (self.swing_cd - dt).max(0.0);
+        }
+        if self.flinch_rem > 0.0 {
+            self.flinch_rem = (self.flinch_rem - dt).max(0.0);
+        }
+        if let Some(kind) = self.craft_kind {
+            self.craft_rem -= dt;
+            if self.craft_rem <= 0.0 {
+                self.craft_kind = None;
+                self.craft_rem = 0.0;
+                match kind {
+                    CraftKind::Footballhat => {
+                        if self.skin_cnt >= FOOTBALLHAT_RECIPE_PIGSKIN
+                            && self.grass_cnt >= FOOTBALLHAT_RECIPE_GRASS
+                        {
+                            self.skin_cnt -= FOOTBALLHAT_RECIPE_PIGSKIN;
+                            self.grass_cnt -= FOOTBALLHAT_RECIPE_GRASS;
+                            if self.head_durability <= 0.0 {
+                                self.head_durability = FOOTBALLHAT_DURABILITY;
+                            } else {
+                                self.spare_hats += 1;
+                            }
+                        }
+                    }
+                    CraftKind::Torch => {
+                        if self.grass_cnt >= TORCH_RECIPE_GRASS
+                            && self.twigs_cnt >= TORCH_RECIPE_TWIGS
+                        {
+                            self.grass_cnt -= TORCH_RECIPE_GRASS;
+                            self.twigs_cnt -= TORCH_RECIPE_TWIGS;
+                            if self.torch_cnt == 0 {
+                                self.torch_fuel = TORCH_FULL_SECS;
+                            }
+                            self.torch_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(kind) = self.eat_kind {
+            self.eat_rem -= dt;
+            if self.eat_rem <= 0.0 {
+                self.eat_kind = None;
+                self.eat_rem = 0.0;
+                match kind {
+                    EatKind::Glowberry => {
+                        if self.glow_cnt > 0 {
+                            self.glow_cnt -= 1;
+                            self.glow_rem = GLOWBERRY_DURATION_SECS;
+                            self.sanity = (self.sanity + GLOWBERRY_SANITY_DELTA).max(0.0);
+                            self.hunger = (self.hunger + GLOWBERRY_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                        }
+                    }
+                    EatKind::Bluecap => {
+                        if self.blue_cnt > 0 {
+                            self.blue_cnt -= 1;
+                            self.hp = (self.hp + BLUECAP_HP_DELTA).min(WILSON_MAX_HP);
+                            self.sanity = (self.sanity + BLUECAP_SANITY_DELTA).max(0.0);
+                            self.hunger = (self.hunger + BLUECAP_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Charlie darkness strike timer.
+        if !self.in_light {
+            self.dark_ticks += 1;
+            self.dark_timer += dt;
+            if !self.charlie_warned && self.dark_timer >= CHARLIE_WARN_SECS {
+                self.charlie_warned = true;
+            }
+            let threshold = if self.charlie_has_struck {
+                CHARLIE_REPEAT_STRIKE_SECS
+            } else {
+                CHARLIE_FIRST_STRIKE_SECS
+            };
+            if self.dark_timer >= threshold {
+                self.dark_timer = 0.0;
+                self.charlie_has_struck = true;
+                self.charlie_hits += 1;
+                self.sanity = (self.sanity + CHARLIE_SANITY_DELTA).max(0.0);
+                self.apply_damage(CHARLIE_RAW_DAMAGE);
+                return true;
+            }
+        } else {
+            self.dark_timer = 0.0;
+            self.charlie_warned = false;
+            self.charlie_has_struck = false;
+        }
+        false
+    }
+
+    pub fn can_craft_hat(&self) -> bool {
+        self.skin_cnt >= FOOTBALLHAT_RECIPE_PIGSKIN && self.grass_cnt >= FOOTBALLHAT_RECIPE_GRASS
+    }
+
+    pub fn can_craft_torch(&self) -> bool {
+        self.grass_cnt >= TORCH_RECIPE_GRASS && self.twigs_cnt >= TORCH_RECIPE_TWIGS
+    }
+}
