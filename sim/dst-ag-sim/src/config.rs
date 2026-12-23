@@ -3,9 +3,15 @@
 //!
 //! Provenance note: Every numeric constant below was cross-checked against
 //! repository-verified build 768736 citations in `GAME_ONTOLOGY.md`,
-//! `docs/HANDOFF.md`, `docs/RUST_SIM_PLAN.md`, `mod/scripts/dst_mcp/combat.lua`,
-//! and `test/guardian-combat.test.mjs`, plus real live traces in
-//! `.local/guardian-fight-01/*-trace.json`. No Klei source code is copied here.
+//! `docs/HANDOFF.md`, `docs/RUST_SIM_PLAN.md`, `mod/modmain.lua`,
+//! `mod/scripts/dst_mcp/combat.lua`, and `test/guardian-combat.test.mjs`,
+//! plus live traces in `.local/guardian-fight-01/*-trace.json` and 6 human
+//! demos (`.local/human-demos/run-01..06.jsonl`, ~43.8k frames).
+//! No Klei source code is copied here.
+//! Pending Windows `scripts.zip` in-memory verification: `spider_dropper` AI,
+//! torch ignition/burn on AG, `spear` backup weapon, `flower_cave` exact
+//! `IsInLight` threshold/dimming, `taunt`/`gore` trigger rates, and exact
+//! `minotaur` walk/charge/melee reach constants.
 
 pub const ENGINE_NAME: &str = "dst-ag-sim";
 pub const ENGINE_VERSION: &str = "0.1.0";
@@ -37,9 +43,9 @@ pub const WILSON_MAX_SANITY: f32 = 200.0;
 pub const WILSON_MOVE_SPEED: f32 = 6.0;
 pub const WILSON_PHYSICS_RADIUS: f32 = 0.5;
 pub const WILSON_BASE_ATTACK_RANGE: f32 = 1.0; // Unarmed/hambat + target physics radius (AG 2.2 -> 3.2-4.0u effective)
-pub const WILSON_MIN_ATTACK_PERIOD: f32 = 0.433_333_34; // Frame 13 @ 30 Hz (chainattack_cb)
+pub const WILSON_MIN_ATTACK_PERIOD: f32 = 14.0 / 30.0; // Empirical p50=0.47s (n=753, run-01..06)
 pub const WILSON_HIT_FRAME_SECS: f32 = 8.0 / 30.0; // Frame 8 impact (~0.267 s)
-pub const WILSON_CHAIN_FRAME_SECS: f32 = 13.0 / 30.0; // Frame 13 chain window (~0.433 s)
+pub const WILSON_CHAIN_FRAME_SECS: f32 = 14.0 / 30.0; // Frame 14 chain window (~0.467 s, empirical p50=0.47s)
 pub const WILSON_FLINCH_SECS: f32 = 7.0 / 30.0; // ~0.233 s hit-flinch window
 pub const WILSON_HUNGER_DRAIN_PER_SEC: f32 = 75.0 / 480.0; // 75 hunger / 480 s day
 pub const WILSON_CAVE_SANITY_DRAIN_PER_SEC: f32 = 40.0 / 480.0; // ~40 sanity / day in lit cave (before auras)
@@ -91,33 +97,44 @@ pub const CHARLIE_RAW_DAMAGE: f32 = 100.0;
 pub const CHARLIE_SANITY_DELTA: f32 = -20.0;
 
 // ---------------------------------------------------------------------------
-// Nominal Day 9.74 World 7 Arena & Starting Kit
+// Nominal Day 9.74 World 7 Arena & Starting Kit (empirical run-01..06 extrema)
 // ---------------------------------------------------------------------------
-pub const ARENA_CENTER_X: f32 = -634.0;
-pub const ARENA_CENTER_Z: f32 = 562.1;
-pub const ARENA_HALF_X: f32 = 16.5; // [-650.5, -617.5]
-pub const ARENA_HALF_Z: f32 = 16.5; // [ 545.6,  578.6] (with slight south-west entry margin in traces)
+pub const ARENA_CENTER_X: f32 = -632.6;
+pub const ARENA_CENTER_Z: f32 = 562.7;
+pub const ARENA_HALF_X: f32 = 24.0; // [-656.6, -608.6] (observed [-656.55, -608.63])
+pub const ARENA_HALF_Z: f32 = 23.8; // [ 538.9,  586.5] (observed [ 538.89,  586.43])
+/// Center & radius of the pillar/AG fight floor where ceiling cave-ins fall
+/// (observed x=[-653.61, -614.26], z=[542.62, 581.88], r max=19.94u around (-634, 562.1)).
+pub const CAVEIN_CENTER_X: f32 = -634.0;
+pub const CAVEIN_CENTER_Z: f32 = 562.1;
+pub const CAVEIN_SPAWN_RADIUS: f32 = 20.0;
 
-/// 4 permanent `pillar_ruins` extracted from World 7 traces / guardian-combat.test.mjs.
+/// 4 permanent `pillar_ruins` extracted from World 7 human demos (run-01..06).
 pub const WORLD7_PILLARS: [(f32, f32); 4] = [
-    (-646.1, 550.1), // SW
-    (-622.0, 550.1), // SE
-    (-646.1, 574.1), // NW
-    (-622.1, 574.1), // NE
+    (-646.07, 550.06), // SW
+    (-622.00, 550.06), // SE
+    (-646.07, 574.06), // NW
+    (-622.07, 574.06), // NE
 ];
 
-/// Representative ambient `flower_cave` clusters around the Labyrinth arena perimeter.
-/// (World 7 `-trace.json` omits exact flower coordinates; these sit realistically near
-/// the arena walls outside the main charge lane and can be overwritten by `.jsonl` demos.)
-pub const WORLD7_FLOWERS: [(f32, f32, f32); 4] = [
-    (-648.5, 558.0, 3.8),
-    (-619.5, 566.5, 3.8),
-    (-634.0, 547.0, 3.5),
-    (-634.0, 576.8, 3.5),
+/// 10 arena-interior `flower_cave*` lights from World 7 human demos (run-01..06).
+/// Radii use `mod/modmain.lua:627` visible-radius conversion: `max(0, raw_r * 0.75 - 0.5)`
+/// (`raw=11.58` single -> `8.19u`; `raw=17.38` double/triple -> `12.54u`).
+pub const WORLD7_FLOWERS: [(f32, f32, f32); 10] = [
+    (-635.43, 549.81, 8.19),  // flower_cave
+    (-635.85, 550.02, 8.19),  // flower_cave
+    (-634.79, 549.99, 8.19),  // flower_cave
+    (-643.96, 553.98, 8.19),  // flower_cave
+    (-643.50, 555.52, 8.19),  // flower_cave
+    (-640.05, 569.37, 8.19),  // flower_cave
+    (-647.50, 573.62, 8.19),  // flower_cave
+    (-625.80, 566.34, 12.54), // flower_cave_double
+    (-631.27, 573.79, 12.54), // flower_cave_triple
+    (-623.82, 575.33, 12.54), // flower_cave_triple
 ];
 
-pub const WILSON_WORLD7_START_X: f32 = -641.53;
-pub const WILSON_WORLD7_START_Z: f32 = 545.62;
+pub const WILSON_WORLD7_START_X: f32 = -636.00;
+pub const WILSON_WORLD7_START_Z: f32 = 543.95;
 pub const AG_WORLD7_START_X: f32 = -634.0;
 pub const AG_WORLD7_START_Z: f32 = 562.0;
 
@@ -132,38 +149,38 @@ pub const AG_PHYSICS_RADIUS: f32 = 2.2;
 pub const AG_MELEE_TRIGGER_DIST: f32 = 4.6;
 pub const AG_MELEE_HIT_RADIUS: f32 = 5.1;
 pub const AG_MELEE_HIT_TICKS: u32 = 16; // Frame 16 @ 30 Hz (0.533 s)
-pub const AG_MELEE_DUR_TICKS: u32 = 26; // 0.867 s
+pub const AG_MELEE_DUR_TICKS: u32 = 32; // Empirical p50=1.06s, p90=1.07s (n=69)
 pub const AG_MELEE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 pub const AG_MELEE_COOLDOWN_SECS: f32 = 1.6;
 pub const AG_SANITY_AURA_PER_SEC: f32 = 10.0 / 60.0; // Base close-range aura (1/dist^2 falloff matches live ~5.5 san/min at 9-10u!)
 pub const AG_SANITY_AURA_RADIUS: f32 = 12.0;
 
-pub const AG_PAW_LOOP_TICKS: u32 = 44; // 1.467 s telegraph @ 30 Hz
+pub const AG_PAW_LOOP_TICKS: u32 = 44; // 6t atk_pre (0.20s) + 38t paw_loop (1.27s) = 44t (1.467s)
 pub const AG_CHARGE_MIN_TRIGGER_DIST: f32 = 6.8;
 pub const AG_CHARGE_MAX_DUR_SECS: f32 = 1.45;
-pub const AG_CHARGE_HIT_RADIUS: f32 = 4.1; // AG 2.2 + reach margin
+pub const AG_CHARGE_HIT_RADIUS: f32 = 3.90; // Empirical max=3.88u (n=9, run-01..06; pending scripts.zip)
 pub const AG_CHARGE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 pub const AG_CHARGE_KNOCKBACK: f32 = 2.5;
 pub const AG_CHARGE_STUN_MIN_DUR: f32 = 0.30; // Charge <0.30s -> short hit recoil instead of full stun
 pub const AG_STUN_SCALE: f32 = 6.0;
 pub const AG_STUN_MIN_SECS: f32 = 1.5;
-pub const AG_STUN_MAX_SECS: f32 = 6.0;
-pub const AG_STUN_PRE_TICKS: u32 = 6; // 0.20 s @ 30 Hz
-pub const AG_STUN_PST_TICKS: u32 = 41; // 1.367 s @ 30 Hz (tags={"busy"} through Frame 38)
-pub const AG_HIT_RECOIL_SECS: f32 = 0.55;
+pub const AG_STUN_PRE_TICKS: u32 = 16; // Empirical p50=0.54s (n=198)
+pub const AG_STUN_JUMP_PRE_TICKS: u32 = 14; // Empirical p50=0.46s, p90=0.47s (n=26)
+pub const AG_STUN_PST_TICKS: u32 = 74; // Empirical p50=2.47s, p90=2.47s (n=220)
+pub const AG_HIT_RECOIL_SECS: f32 = 0.40; // Empirical p50=0.40s (n=74)
 
 pub const AG_PILLAR_PERM_COOLDOWN: f32 = 20.0; // quake_on_charge recentlycharged
 pub const AG_PILLAR_FALLEN_COOLDOWN: f32 = 3.0; // fallen obstacle shatters on hit
 pub const PILLAR_PERM_PHYS_RADIUS: f32 = 2.35;
 pub const PILLAR_PERM_PLAYER_CLEAR: f32 = PILLAR_PERM_PHYS_RADIUS + WILSON_PHYSICS_RADIUS; // 2.85 u
-pub const PILLAR_PERM_AG_COLLIDE: f32 = 3.60; // conservative live-parity collision (theoretical 4.10-4.55 u)
-pub const PILLAR_PERM_AG_WALK_CLEAR: f32 = 4.10;
+pub const PILLAR_PERM_AG_COLLIDE: f32 = 4.15; // Empirical n=92 min=4.08, p10=4.13, p50=4.31
+pub const PILLAR_PERM_AG_WALK_CLEAR: f32 = 4.15;
 pub const PILLAR_FALLEN_PHYS_RADIUS: f32 = 1.00;
 pub const PILLAR_FALLEN_PLAYER_CLEAR: f32 = PILLAR_FALLEN_PHYS_RADIUS + WILSON_PHYSICS_RADIUS; // 1.50 u
-pub const PILLAR_FALLEN_AG_COLLIDE: f32 = 2.75;
-pub const PILLAR_FALLING_SECS: f32 = 1.60; // fall1..4 drop duration before impact
-pub const PILLAR_FALLING_HIT_RADIUS: f32 = 3.00; // ruins_cavein_obstacle impact radius
-pub const PILLAR_FALLING_RAW_DAMAGE: f32 = 200.0; // 40 HP through football helmet!
+pub const PILLAR_FALLEN_AG_COLLIDE: f32 = 2.80; // Empirical n=151 min=2.69, p10=2.76, p50=2.94
+pub const PILLAR_FALLING_SECS: f32 = 1.40; // Empirical n=360 p50=1.40s (p10=1.33s)
+pub const PILLAR_FALLING_HIT_RADIUS: f32 = 3.00; // ruins_cavein_obstacle impact radius (observed hits 1.45..2.42u)
+pub const PILLAR_FALLING_RAW_DAMAGE: f32 = 40.0; // Empirical 8 HP armored through football helmet (n=3)
 pub const PILLAR_SETTLE_SECS: f32 = 0.50; // OnChangeToObstacle delay after _endfall
 pub const MAX_FALLEN_PILLARS: usize = 8;
 
@@ -172,25 +189,31 @@ pub const AG_LEAP_MIN_DIST: f32 = 6.5;
 pub const AG_LEAP_MAX_DIST: f32 = 13.5;
 pub const AG_LEAP_LOCK_TICKS: u32 = 30; // Exact 1.00 s SGminotaur target lock tick
 pub const AG_LEAP_LAUNCH_TICKS: u32 = 45; // Exact 1.50 s launch tick
-pub const AG_LEAP_AIR_TICKS: u32 = 14; // 14/30 = 0.467 s airborne
+pub const AG_LEAP_AIR_TICKS: u32 = 16; // Empirical p50=0.53s, p90=0.54s (n=39)
+pub const AG_JUMP_ATK_PST_TICKS: u32 = 22; // Empirical p50=0.74s, p90=0.74s (n=13)
 pub const AG_LEAP_OVERSHOOT: f32 = 2.00; // +2.0 u past locked target position
 pub const AG_LEAP_RING1_RADIUS: f32 = 4.00;
 pub const AG_LEAP_RING2_RADIUS: f32 = 5.35; // r=3.0 + ringWidth=1.65 + player=0.5 (plus margin)
 pub const AG_LEAP_RING2_START_TICK: u32 = 8; // ceil(0.25 * 30) = 8 ticks after landing
 pub const AG_LEAP_RING2_END_TICK: u32 = 12; // round(0.40 * 30) = 12 ticks after landing
-pub const AG_LEAP_LAND_STUN_SECS: f32 = 3.60; // Self-stun when leap misses Wilson
+pub const AG_LEAP_LAND_STUN_SECS: f32 = 3.60; // Total stun (stun_jump_pre 14t + stun_loop 3.13s; n=26 min=3.60 p50=3.60)
 pub const AG_LEAP_COOLDOWN_SECS: f32 = 10.0;
 pub const AG_LEAP_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 
-/// Phase 2 bigshadowtentacle hazard.
-pub const TENTACLE_BLOOD_DELAY_SECS: f32 = 2.25; // minotaur_blood_big -> breach_pre
-pub const TENTACLE_BREACH_PRE_SECS: f32 = 0.70;
-pub const TENTACLE_HIT_RANGE: f32 = 4.50; // CalcHitRangeSq
+/// Phase 2 bigshadowtentacle hazard (empirical run-01..06, pending scripts.zip).
+pub const TENTACLE_BLOOD_DELAY_SECS: f32 = 0.67; // Empirical n=166 p50=0.67s
+pub const TENTACLE_BREACH_PRE_SECS: f32 = 0.67; // Empirical n=166 p50=0.67s
+pub const TENTACLE_HIT_RANGE: f32 = 4.50; // Empirical max atk_loop hit dist=4.36u (n=22)
 pub const TENTACLE_RETARGET_RANGE: f32 = 4.00;
 pub const TENTACLE_ATK_WINDUP_SECS: f32 = 0.45;
+pub const TENTACLE_DOUBLE_STRIKE_TICKS: u32 = 10; // Exact 10t (0.333s) gap between same-tentacle 12 HP hits
 pub const TENTACLE_ATK_COOLDOWN_SECS: f32 = 1.25;
-pub const TENTACLE_RAW_DAMAGE: f32 = 34.0; // ~6.8 HP armored (shadow tentacle whip)
-pub const TENTACLE_LIFETIME_SECS: f32 = 22.0;
+pub const TENTACLE_RAW_DAMAGE: f32 = 60.0; // Empirical 12 HP armored through football helmet (n=22)
+pub const TENTACLE_LIFETIME_SECS: f32 = 31.1; // Empirical n=165 p50=31.13s, p90=31.20s
+pub const TENTACLE_SPAWN_MIN_CD: f32 = 5.0; // Observed Phase 2 burst gap p50=6.20s, mean=7.90s
+pub const TENTACLE_SPAWN_MAX_CD: f32 = 10.5;
+pub const TENTACLE_SPAWN_MIN_R: f32 = 3.8; // Observed spawn dist from AG p10=3.99, p50=4.00, p90=4.44
+pub const TENTACLE_SPAWN_MAX_R: f32 = 4.4;
 pub const MAX_TENTACLES: usize = 6;
 
 // ---------------------------------------------------------------------------
@@ -220,10 +243,13 @@ pub const RUINS_NIGHTMARE_DASH_SPEED: f32 = 20.0;
 pub const SHADOW_ATK_RANGE: f32 = 3.0; // trigger reach (Crawler 3.0u vs player +0.5u reach advantage)
 pub const SHADOW_ATK_HIT_REACH: f32 = 3.5;
 pub const SHADOW_ATK_IMPACT_SECS: f32 = 16.0 / 30.0; // Frame 16 (0.533 s)
-/// `SGshadowcreature`: State "attack" keeps `StateTag("attack")` until `animqueueover` (~1.10 s),
-/// suppressing hit-teleport! Hits landing outside that tag (e.g., pre-hit or post-`animqueueover`)
-/// teleport the shadow away (10–14 u).
-pub const SHADOW_ANIMQUEUEOVER_SECS: f32 = 1.10;
+/// `SGshadowcreature`: State "attack" keeps `StateTag("attack")` until `animqueueover`,
+/// suppressing hit-teleport! Hits landing outside that tag (pre-hit or post-`animqueueover`)
+/// teleport the shadow away (8–14 u). Empirical run-01..06 durations:
+/// Crawler p50=0.87s (26t, n=158), Terrorbeak p50=0.73s (22t, n=127).
+pub const CRAWLER_ATK_DUR_SECS: f32 = 26.0 / 30.0;
+pub const BEAK_ATK_DUR_SECS: f32 = 22.0 / 30.0;
+pub const SHADOW_ANIMQUEUEOVER_SECS: f32 = 1.10; // RuinsNightmare / fallback (pending live/scripts.zip)
 pub const SHADOW_TELEPORT_MIN_DIST: f32 = 8.0;
 pub const SHADOW_TELEPORT_MAX_DIST: f32 = 14.0;
 pub const MAX_SHADOWS: usize = 6;
@@ -279,8 +305,8 @@ impl StartingKit {
             glow_cnt: 2,
             blue_cnt: 3,
             bulb_cnt: 18,
-            grass_cnt: 10,
-            twigs_cnt: 10,
+            grass_cnt: 36, // run-06 frame-0 kit (matches 19 torches + 6 helmets crafted)
+            twigs_cnt: 19,
             skin_cnt: 7,
             start_x: WILSON_WORLD7_START_X,
             start_z: WILSON_WORLD7_START_Z,
@@ -408,15 +434,31 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_MELEE_HIT_TICKS as u64);
     mix(&mut h, AG_MELEE_DUR_TICKS as u64);
     mix(&mut h, AG_STUN_PRE_TICKS as u64);
+    mix(&mut h, AG_STUN_JUMP_PRE_TICKS as u64);
     mix(&mut h, AG_STUN_PST_TICKS as u64);
     mix(&mut h, AG_LEAP_LOCK_TICKS as u64);
     mix(&mut h, AG_LEAP_LAUNCH_TICKS as u64);
     mix(&mut h, AG_LEAP_AIR_TICKS as u64);
+    mix(&mut h, AG_JUMP_ATK_PST_TICKS as u64);
     mix(&mut h, AG_LEAP_RING2_START_TICK as u64);
     mix(&mut h, AG_LEAP_RING2_END_TICK as u64);
     mix(&mut h, AG_LEAP_RING1_RADIUS.to_bits() as u64);
     mix(&mut h, AG_LEAP_RING2_RADIUS.to_bits() as u64);
+    mix(&mut h, PILLAR_PERM_AG_COLLIDE.to_bits() as u64);
+    mix(&mut h, PILLAR_FALLEN_AG_COLLIDE.to_bits() as u64);
+    mix(&mut h, PILLAR_FALLING_SECS.to_bits() as u64);
+    mix(&mut h, PILLAR_FALLING_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, TENTACLE_BLOOD_DELAY_SECS.to_bits() as u64);
+    mix(&mut h, TENTACLE_BREACH_PRE_SECS.to_bits() as u64);
+    mix(&mut h, TENTACLE_DOUBLE_STRIKE_TICKS as u64);
+    mix(&mut h, TENTACLE_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, TENTACLE_LIFETIME_SECS.to_bits() as u64);
+    mix(&mut h, CRAWLER_ATK_DUR_SECS.to_bits() as u64);
+    mix(&mut h, BEAK_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, SHADOW_ANIMQUEUEOVER_SECS.to_bits() as u64);
     mix(&mut h, WILSON_MOVE_SPEED.to_bits() as u64);
+    mix(&mut h, WILSON_CHAIN_FRAME_SECS.to_bits() as u64);
+    mix(&mut h, ARENA_HALF_X.to_bits() as u64);
+    mix(&mut h, ARENA_HALF_Z.to_bits() as u64);
     h
 }

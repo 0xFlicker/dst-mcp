@@ -22,6 +22,7 @@ pub enum AgState {
     StunPst,
     JumpAtkPre,
     JumpAtkLoop,
+    JumpAtkPst,
     Dead,
 }
 
@@ -40,6 +41,7 @@ impl AgState {
             Self::StunPst => "stun_pst",
             Self::JumpAtkPre => "jump_atk_pre",
             Self::JumpAtkLoop => "jump_atk_loop",
+            Self::JumpAtkPst => "jump_atk_pst",
             Self::Dead => "death",
         }
     }
@@ -54,7 +56,7 @@ impl AgState {
             Self::Bite => 4,
             Self::StunPre | Self::StunJumpPre => 5,
             Self::StunLoop => 6,
-            Self::StunPst => 7,
+            Self::StunPst | Self::JumpAtkPst => 7,
             Self::JumpAtkPre => 8,
             Self::JumpAtkLoop => 9,
             Self::Dead => 10,
@@ -78,7 +80,6 @@ pub struct AgTickEvents {
     pub leap_landed: bool,
     pub leap_hit_player: bool,
     pub entered_phase2: bool,
-    pub spawn_tentacle_at: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +103,7 @@ pub struct AncientGuardian {
     pub charge_dz: f32,
     pub charge_dur: f32,
     pub stun_target: f32,
+    pub stun_elapsed: f32,
 
     // Phase 2 Leap + 2-ring GroundPound (exact integer tick deadlines avoid f32 accumulation drift).
     pub leap_locked: bool,
@@ -138,6 +140,7 @@ impl AncientGuardian {
             charge_dz: 0.0,
             charge_dur: 0.0,
             stun_target: 0.0,
+            stun_elapsed: 0.0,
             leap_locked: false,
             leap_tx: x,
             leap_tz: z,
@@ -292,7 +295,7 @@ impl AncientGuardian {
                 self.x = nx;
                 self.z = nz;
 
-                // Check pillar collision (`pillar_ruins` 3.6 u / `ruins_cavein_obstacle` 2.75 u).
+                // Check pillar collision (`pillar_ruins` 4.15 u / `ruins_cavein_obstacle` 2.80 u).
                 let hit_pillar = arena.pillars.iter().find(|p| {
                     p.barrier
                         && !p.falling
@@ -305,14 +308,18 @@ impl AncientGuardian {
                     arena.shatter_pillar(pid);
                     ev.pillar_slammed = true;
                     if is_perm {
-                        // Permanent pillar quake spawns falling ceiling debris near Wilson / arena.
-                        let rock_x = px + rng.range_f32(-2.2, 2.2);
-                        let rock_z = pz + rng.range_f32(-2.2, 2.2);
+                        // Permanent pillar quake spawns ceiling debris uniformly across the fight floor
+                        // (empirical run-01..06: r <= 20u from (-634.0, 562.1), p50=13.4u, p90=18.75u).
+                        let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                        let r = rng.range_f32(0.0, 1.0).sqrt() * CAVEIN_SPAWN_RADIUS;
+                        let rock_x = CAVEIN_CENTER_X + ang.cos() * r;
+                        let rock_z = CAVEIN_CENTER_Z + ang.sin() * r;
                         arena.spawn_cavein(rock_x, rock_z);
                     }
                     if self.charge_dur >= AG_CHARGE_STUN_MIN_DUR {
-                        self.stun_target = (self.charge_dur * AG_STUN_SCALE)
-                            .clamp(AG_STUN_MIN_SECS, AG_STUN_MAX_SECS);
+                        // Linear total stun from StunPre entry (no 6.0 s cap; empirical max 7.60s).
+                        self.stun_target = (self.charge_dur * AG_STUN_SCALE).max(AG_STUN_MIN_SECS);
+                        self.stun_elapsed = 0.0;
                         enter_state(self, AgState::StunPre);
                         self.column_stuns += 1;
                     } else {
@@ -339,17 +346,20 @@ impl AncientGuardian {
                 }
             }
             AgState::StunPre => {
+                self.stun_elapsed += dt;
                 if self.state_ticks >= AG_STUN_PRE_TICKS {
                     enter_state(self, AgState::StunLoop);
                 }
             }
             AgState::StunJumpPre => {
-                if self.state_ticks >= AG_STUN_PRE_TICKS {
+                self.stun_elapsed += dt;
+                if self.state_ticks >= AG_STUN_JUMP_PRE_TICKS {
                     enter_state(self, AgState::StunLoop);
                 }
             }
             AgState::StunLoop => {
-                if self.state_timer >= self.stun_target {
+                self.stun_elapsed += dt;
+                if self.stun_elapsed >= self.stun_target {
                     enter_state(self, AgState::StunPst);
                 }
             }
@@ -388,12 +398,8 @@ impl AncientGuardian {
                     self.ring2_elapsed_ticks = 0;
                     self.ring2_hit_done = false;
                     ev.leap_landed = true;
-                    // Phase 2 landings spawn a `minotaur_blood_big` -> `bigshadowtentacle` hazard nearby.
-                    let off_ang = rng.range_f32(0.0, std::f32::consts::TAU);
-                    let off_r = rng.range_f32(1.5, 4.0);
-                    let (tx, tz) = arena.clamp(self.x + off_ang.cos() * off_r, self.z + off_ang.sin() * off_r);
-                    ev.spawn_tentacle_at = Some((tx, tz));
-
+                    // Phase 2 `minotaur_blood_big` puddles spawn continuously on a timer around AG
+                    // (see `lib.rs` step 6), not unconditionally on every leap landing.
                     if dist(self.x, self.z, px, pz) <= AG_LEAP_RING1_RADIUS {
                         ev.leap_hit_player = true;
                         self.ring2_hit_done = true; // Do not double-hit the same leap across Ring 1 + Ring 2
@@ -401,14 +407,20 @@ impl AncientGuardian {
                         self.hits_dealt += 1;
                         let d = dist(self.x, self.z, px, pz).max(0.1);
                         ev.player_knockback = Some(((px - self.x) / d * 2.0, (pz - self.z) / d * 2.0));
-                        enter_state(self, AgState::Walk);
-                        self.atk_cd = 1.2;
+                        enter_state(self, AgState::JumpAtkPst);
                     } else {
                         self.stun_target = AG_LEAP_LAND_STUN_SECS;
+                        self.stun_elapsed = 0.0;
                         enter_state(self, AgState::StunJumpPre);
                         self.leap_stuns += 1;
                     }
                     self.leap_locked = false;
+                }
+            }
+            AgState::JumpAtkPst => {
+                if self.state_ticks >= AG_JUMP_ATK_PST_TICKS {
+                    enter_state(self, AgState::Walk);
+                    self.atk_cd = 1.2;
                 }
             }
             AgState::Dead => {}

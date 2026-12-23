@@ -159,8 +159,7 @@ impl Arena {
             center_x: ARENA_CENTER_X,
             center_z: ARENA_CENTER_Z,
             half_x: ARENA_HALF_X,
-            // Live World 7 traces span z=[545.38, 579.52] around center_z=562.1.
-            half_z: 17.5,
+            half_z: ARENA_HALF_Z,
             pillars,
             flowers,
             next_entity_id: 300,

@@ -61,6 +61,14 @@ impl ShadowKind {
             Self::RuinsNightmare => BEAK_ATK_COOLDOWN,
         }
     }
+
+    pub fn animqueueover_secs(self) -> f32 {
+        match self {
+            Self::CrawlingHorror => CRAWLER_ATK_DUR_SECS,
+            Self::Terrorbeak => BEAK_ATK_DUR_SECS,
+            Self::RuinsNightmare => SHADOW_ANIMQUEUEOVER_SECS,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -144,9 +152,9 @@ impl Shadow {
             return (true, false, self.kind.sanity_gain());
         }
         // Exact `SGshadowcreature` rule: hit teleports EXCEPT while `StateTag("attack")`
-        // is held until `animqueueover` (1.10 s)!
+        // is held until `animqueueover` (Crawler 0.87 s, Terrorbeak 0.73 s, RuinsNightmare 1.10 s).
         let suppressed_by_attack_tag =
-            self.attacking && self.atk_elapsed < SHADOW_ANIMQUEUEOVER_SECS;
+            self.attacking && self.atk_elapsed < self.kind.animqueueover_secs();
         if !suppressed_by_attack_tag {
             self.teleport_away(px, pz, arena, rng);
             return (false, true, 0.0);
@@ -218,7 +226,7 @@ impl Shadow {
                     hit = Some(self.kind.raw_damage());
                 }
             }
-            if self.atk_elapsed >= SHADOW_ANIMQUEUEOVER_SECS {
+            if self.atk_elapsed >= self.kind.animqueueover_secs() {
                 self.attacking = false;
                 self.atk_elapsed = 0.0;
                 self.atk_impact_done = false;
@@ -261,10 +269,11 @@ impl Shadow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TentacleState {
-    BloodPuddle, // `minotaur_blood_big`, ~2.25 s before emerging
-    BreachPre,   // `breach_pre`, ~0.70 s
+    BloodPuddle, // `minotaur_blood_big`, ~0.67 s before emerging
+    BreachPre,   // `breach_pre`, ~0.67 s
     Active,      // idle / retargeting at 4.0 u
     AtkPre,      // winding up whip (0.45 s)
+    AtkLoop,     // `atk_loop` double-strike window (2 hits, 0.33 s apart)
     Despawn,     // `atk_pst` / `breach_pst`
 }
 
@@ -275,8 +284,10 @@ pub struct Tentacle {
     pub z: f32,
     pub state: TentacleState,
     pub state_timer: f32,
+    pub state_ticks: u32,
     pub lifetime: f32,
     pub cooldown: f32,
+    pub hits_left: u8,
 }
 
 impl Tentacle {
@@ -287,8 +298,10 @@ impl Tentacle {
             z,
             state: TentacleState::BloodPuddle,
             state_timer: TENTACLE_BLOOD_DELAY_SECS,
+            state_ticks: 0,
             lifetime: TENTACLE_LIFETIME_SECS,
             cooldown: 0.0,
+            hits_left: 0,
         }
     }
 
@@ -306,12 +319,13 @@ impl Tentacle {
             TentacleState::BreachPre => "breach_pre",
             TentacleState::Active => "idle_loop",
             TentacleState::AtkPre => "atk_pre",
+            TentacleState::AtkLoop => "atk_loop",
             TentacleState::Despawn => "breach_pst",
         }
     }
 
     pub fn is_attacking(&self) -> bool {
-        self.state == TentacleState::AtkPre
+        matches!(self.state, TentacleState::AtkPre | TentacleState::AtkLoop)
     }
 
     /// Tick tentacle lifecycle. Returns `Some(raw_damage)` if whip strikes Wilson.
@@ -321,6 +335,7 @@ impl Tentacle {
         if self.lifetime <= 0.0 && self.state != TentacleState::Despawn {
             self.state = TentacleState::Despawn;
             self.state_timer = 0.45;
+            self.hits_left = 0;
         }
         match self.state {
             TentacleState::BloodPuddle => {
@@ -349,11 +364,27 @@ impl Tentacle {
             TentacleState::AtkPre => {
                 self.state_timer -= dt;
                 if self.state_timer <= 0.0 {
-                    self.state = TentacleState::Active;
-                    self.cooldown = TENTACLE_ATK_COOLDOWN_SECS;
+                    self.state = TentacleState::AtkLoop;
+                    self.state_ticks = 0;
+                    self.hits_left = 1;
                     if dist(self.x, self.z, px, pz) <= TENTACLE_HIT_RANGE {
                         return Some(TENTACLE_RAW_DAMAGE);
                     }
+                }
+                None
+            }
+            TentacleState::AtkLoop => {
+                self.state_ticks = self.state_ticks.saturating_add(1);
+                if self.state_ticks >= TENTACLE_DOUBLE_STRIKE_TICKS {
+                    let dmg = if self.hits_left > 0 && dist(self.x, self.z, px, pz) <= TENTACLE_HIT_RANGE {
+                        Some(TENTACLE_RAW_DAMAGE)
+                    } else {
+                        None
+                    };
+                    self.hits_left = 0;
+                    self.state = TentacleState::Active;
+                    self.cooldown = TENTACLE_ATK_COOLDOWN_SECS;
+                    return dmg;
                 }
                 None
             }

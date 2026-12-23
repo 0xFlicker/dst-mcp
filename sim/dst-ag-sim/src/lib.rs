@@ -109,7 +109,7 @@ impl ArenaEnv {
             terminal_paid: false,
             outcome: Outcome::Ongoing,
             shadow_spawn_cd: 3.0,
-            tentacle_ambient_cd: 8.0,
+            tentacle_ambient_cd: TENTACLE_SPAWN_MIN_CD,
             ag_hits_landed: 0,
             shadow_kills: 0,
             shadow_hits_taken: 0,
@@ -134,9 +134,9 @@ impl ArenaEnv {
             kit.head_pct = rng.range_f32(0.40, 1.00);
             kit.lantern_pct = rng.range_f32(0.40, 1.00);
             let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-            let r = rng.range_f32(13.0, 18.0);
-            kit.start_x = (ARENA_CENTER_X + ang.cos() * r).clamp(ARENA_CENTER_X - 15.0, ARENA_CENTER_X + 15.0);
-            kit.start_z = (ARENA_CENTER_Z + ang.sin() * r).clamp(ARENA_CENTER_Z - 15.0, ARENA_CENTER_Z + 15.0);
+            let r = rng.range_f32(13.0, 19.0);
+            kit.start_x = (CAVEIN_CENTER_X + ang.cos() * r).clamp(ARENA_CENTER_X - (ARENA_HALF_X - 2.0), ARENA_CENTER_X + (ARENA_HALF_X - 2.0));
+            kit.start_z = (CAVEIN_CENTER_Z + ang.sin() * r).clamp(ARENA_CENTER_Z - (ARENA_HALF_Z - 2.0), ARENA_CENTER_Z + (ARENA_HALF_Z - 2.0));
         }
         kit
     }
@@ -276,6 +276,7 @@ impl ArenaEnv {
         mix_f32(&mut mix_u64, a.charge_dz);
         mix_f32(&mut mix_u64, a.charge_dur);
         mix_f32(&mut mix_u64, a.stun_target);
+        mix_f32(&mut mix_u64, a.stun_elapsed);
         mix_u64(a.leap_locked as u64);
         mix_f32(&mut mix_u64, a.leap_tx);
         mix_f32(&mut mix_u64, a.leap_tz);
@@ -331,8 +332,10 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, t.x);
             mix_f32(&mut mix_u64, t.z);
             mix_f32(&mut mix_u64, t.state_timer);
+            mix_u64(t.state_ticks as u64);
             mix_f32(&mut mix_u64, t.lifetime);
             mix_f32(&mut mix_u64, t.cooldown);
+            mix_u64(t.hits_left as u64);
         }
         h
     }
@@ -781,21 +784,17 @@ impl ArenaEnv {
             self.player.x = nx;
             self.player.z = nz;
         }
-        if let Some((tx, tz)) = ag_ev.spawn_tentacle_at {
-            if self.tentacles.len() < MAX_TENTACLES {
-                let tid = self.arena.alloc_id();
-                self.tentacles.push(Tentacle::spawn_blood_puddle(tid, tx, tz));
-            }
-        }
 
-        // 6. Phase 2 periodic `bigshadowtentacle` spawns (blood puddles drop near AG, not teleported underfoot on Wilson!).
-        if self.ag.phase2 && self.ag.state != AgState::Dead && self.ag.state != AgState::StunLoop {
+        // 6. Phase 2 continuous `bigshadowtentacle` spawns (also fires during stun_loop!).
+        // Empirical run-01..06: burst gap p50=6.20s/mean=7.90s, spawn dist from AG p10=3.99/p50=4.00/p90=4.44.
+        if self.ag.phase2 && self.ag.state != AgState::Dead {
             self.tentacle_ambient_cd -= DT;
             if self.tentacle_ambient_cd <= 0.0 {
-                self.tentacle_ambient_cd = self.rng.range_f32(12.0, 18.0);
+                self.tentacle_ambient_cd =
+                    self.rng.range_f32(TENTACLE_SPAWN_MIN_CD, TENTACLE_SPAWN_MAX_CD);
                 if self.tentacles.len() < MAX_TENTACLES {
                     let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
-                    let r = self.rng.range_f32(2.5, 7.0);
+                    let r = self.rng.range_f32(TENTACLE_SPAWN_MIN_R, TENTACLE_SPAWN_MAX_R);
                     let (tx, tz) = self.arena.clamp(
                         self.ag.x + ang.cos() * r,
                         self.ag.z + ang.sin() * r,
