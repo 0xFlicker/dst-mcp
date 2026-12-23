@@ -232,9 +232,16 @@ impl Arena {
                 let dz = nz - p.z;
                 let d2 = dx * dx + dz * dz;
                 if d2 < r * r {
-                    let d = d2.sqrt().max(0.001);
-                    nx = p.x + (dx / d) * (r + 0.01);
-                    nz = p.z + (dz / d) * (r + 0.01);
+                    let (ux, uz) = if d2 > 1e-12 {
+                        let d = d2.sqrt();
+                        (dx / d, dz / d)
+                    } else if p.x > self.center_x {
+                        (-1.0, 0.0)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    nx = p.x + ux * (r + 0.01);
+                    nz = p.z + uz * (r + 0.01);
                 }
             }
             let c = self.clamp(nx, nz);

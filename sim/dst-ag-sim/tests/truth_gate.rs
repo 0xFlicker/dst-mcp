@@ -1092,7 +1092,7 @@ fn mechanics_and_safety_regressions() {
     assert!(dst_ag_sim::replay::load_heuristic_trace_json(&p_ok).is_ok());
     let _ = std::fs::remove_file(&p_ok);
 
-    // 10. Randomized training spawns (incl. seed 63) never overlap arena walls or permanent pillars (F-033).
+    // 10. Randomized training spawns (incl. seed 63 & exact-center seeds) never overlap arena walls or permanent pillars (F-033).
     let rcfg = SimConfig::randomized_training();
     for seed in 0..200u64 {
         let renv = ArenaEnv::new(rcfg.clone(), seed);
@@ -1102,6 +1102,23 @@ fn mechanics_and_safety_regressions() {
                 let d = dst_ag_sim::arena::dist(renv.player.x, renv.player.z, pl.x, pl.z);
                 assert!(d >= PILLAR_PERM_PLAYER_CLEAR, "seed {seed} spawned inside pillar clearance ({d:.3} < {PILLAR_PERM_PLAYER_CLEAR})!");
             }
+        }
+    }
+    // Exact pillar-center resolution must push outward to >= PILLAR_PERM_PLAYER_CLEAR.
+    let exact_ar = Arena::world7(&mut Rng::seed(1), 0.0);
+    for pl in exact_ar.pillars.iter().filter(|p| p.permanent) {
+        let (rx, rz) = exact_ar.resolve_player_pos(pl.x, pl.z);
+        let d = dst_ag_sim::arena::dist(rx, rz, pl.x, pl.z);
+        assert!(d >= PILLAR_PERM_PLAYER_CLEAR, "exact-center resolution failed on pillar {}: {d:.4}", pl.id);
+    }
+    for (jitter, seed) in [(1.2852416_f32, 9_993_074u64), (2.1934052_f32, 1_607_730u64)] {
+        let mut ecfg = SimConfig::randomized_training();
+        ecfg.pillar_jitter = jitter;
+        let renv = ArenaEnv::new(ecfg, seed);
+        assert!(renv.arena.is_passable(renv.player.x, renv.player.z), "seed {seed} out of bounds!");
+        for pl in renv.arena.pillars.iter().filter(|p| p.permanent) {
+            let d = dst_ag_sim::arena::dist(renv.player.x, renv.player.z, pl.x, pl.z);
+            assert!(d >= PILLAR_PERM_PLAYER_CLEAR, "seed {seed} (jitter={jitter}) overlapped pillar ({d:.4})!");
         }
     }
 }
