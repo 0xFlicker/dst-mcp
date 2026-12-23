@@ -17,6 +17,10 @@ work/
 # Rust build artifacts
 sim/dst-ag-sim/target/
 
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
 # Local OBS captures, audio and generated reel files
 *.mkv
 *.mp4

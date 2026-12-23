@@ -44,7 +44,7 @@ pub const WILSON_MAX_HUNGER: f32 = 150.0;
 pub const WILSON_MAX_SANITY: f32 = 200.0;
 pub const WILSON_MOVE_SPEED: f32 = 6.0;
 pub const WILSON_PHYSICS_RADIUS: f32 = 0.5;
-pub const WILSON_BASE_ATTACK_RANGE: f32 = 1.0; // Unarmed/hambat + target physics radius (AG 2.2 -> 3.2-4.0u effective)
+pub const WILSON_BASE_ATTACK_RANGE: f32 = 2.0; // TUNING.DEFAULT_ATTACK_RANGE = 2 (tuning.lua + player_common.lua; AG 2.2 -> 4.20u)
 pub const WILSON_MIN_ATTACK_PERIOD: f32 = 14.0 / 30.0; // Empirical p50=0.47s (n=753, run-01..06)
 pub const WILSON_HIT_FRAME_SECS: f32 = 8.0 / 30.0; // Frame 8 impact (~0.267 s)
 pub const WILSON_CHAIN_FRAME_SECS: f32 = 14.0 / 30.0; // Frame 14 chain window (~0.467 s, empirical p50=0.47s)
@@ -651,6 +651,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, BEAK_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, SHADOW_ANIMQUEUEOVER_SECS.to_bits() as u64);
     mix(&mut h, WILSON_MOVE_SPEED.to_bits() as u64);
+    mix(&mut h, WILSON_BASE_ATTACK_RANGE.to_bits() as u64);
     mix(&mut h, WILSON_CHAIN_FRAME_SECS.to_bits() as u64);
     mix(&mut h, WILSON_CAVE_SANITY_DRAIN_PER_SEC.to_bits() as u64);
     mix(&mut h, WILSON_NIGHT_SANITY_DRAIN_PER_SEC.to_bits() as u64);

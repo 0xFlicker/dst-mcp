@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x1325_35e4_a0a0_677f;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x15a9_bb6d_e64b_8fdd;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -2963,4 +2963,232 @@ fn codex_round2_edge_case_regressions() {
             r_ord
         );
     }
+}
+
+#[test]
+fn ffi_vec_env_determinism_safety_and_schema_lock() {
+    use dst_ag_sim::ffi::*;
+
+    assert_eq!(dst_sim_abi_version(), FFI_ABI_VERSION);
+    assert_eq!(dst_sim_obs_dim(), OBS_DIM as u32);
+    assert_eq!(dst_sim_critic_extra_dim(), CRITIC_EXTRA_DIM as u32);
+    assert_eq!(dst_sim_move_actions(), MOVE_ACTIONS as u32);
+    assert_eq!(dst_sim_verb_actions(), VERB_ACTIONS as u32);
+    assert_eq!(dst_sim_obs_schema_hash(), PINNED_OBS_SCHEMA_HASH);
+    assert_eq!(dst_sim_engine_fingerprint(), PINNED_ENGINE_FINGERPRINT);
+
+    // Invalid create / null safety checks.
+    unsafe {
+        assert!(dst_vec_env_create(0, 1, std::ptr::null()).is_null());
+        let mut bad_cfg = CSimConfig::default();
+        bad_cfg.dense_reward_scale = -0.5;
+        assert!(dst_vec_env_create(4, 1, &bad_cfg).is_null());
+        assert_eq!(
+            dst_vec_env_reset(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            -1
+        );
+        dst_vec_env_destroy(std::ptr::null_mut());
+        dst_baseline_destroy(std::ptr::null_mut());
+        dst_replay_destroy(std::ptr::null_mut());
+    }
+
+    // Parallel (4 threads) vs sequential (1 thread) bit-identical determinism across 150 steps + auto-resets!
+    let n = 16usize;
+    let mut cfg = CSimConfig::default();
+    cfg.randomize = 1;
+    cfg.auto_reset = 1;
+    cfg.max_ticks = 90; // Force multiple deterministic auto-resets inside 150 steps
+    cfg.dense_reward_scale = 0.5;
+
+    let seeds: Vec<u64> = (0..n).map(|i| 10_000 + i as u64).collect();
+    let mut obs1 = vec![0.0f32; n * OBS_DIM];
+    let mut obs4 = vec![0.0f32; n * OBS_DIM];
+    let mut c1 = vec![0.0f32; n * CRITIC_EXTRA_DIM];
+    let mut c4 = vec![0.0f32; n * CRITIC_EXTRA_DIM];
+    let mut mm1 = vec![0u8; n * MOVE_ACTIONS];
+    let mut mm4 = vec![0u8; n * MOVE_ACTIONS];
+    let mut vm1 = vec![0u8; n * VERB_ACTIONS];
+    let mut vm4 = vec![0u8; n * VERB_ACTIONS];
+    let mut r1 = vec![0.0f32; n];
+    let mut r4 = vec![0.0f32; n];
+    let mut d1 = vec![0u8; n];
+    let mut d4 = vec![0u8; n];
+    let mut o1 = vec![0u8; n];
+    let mut o4 = vec![0u8; n];
+    let mut st1 = vec![CEpisodeStats::default(); n];
+    let mut st4 = vec![CEpisodeStats::default(); n];
+
+    unsafe {
+        let ve1 = dst_vec_env_create(n as u32, 1, &cfg);
+        let ve4 = dst_vec_env_create(n as u32, 4, &cfg);
+        assert!(!ve1.is_null() && !ve4.is_null());
+
+        assert_eq!(
+            dst_vec_env_reset(
+                ve1,
+                seeds.as_ptr(),
+                obs1.as_mut_ptr(),
+                c1.as_mut_ptr(),
+                mm1.as_mut_ptr(),
+                vm1.as_mut_ptr()
+            ),
+            0
+        );
+        assert_eq!(
+            dst_vec_env_reset(
+                ve4,
+                seeds.as_ptr(),
+                obs4.as_mut_ptr(),
+                c4.as_mut_ptr(),
+                mm4.as_mut_ptr(),
+                vm4.as_mut_ptr()
+            ),
+            0
+        );
+        assert_eq!(obs1, obs4);
+        assert_eq!(c1, c4);
+        assert_eq!(mm1, mm4);
+        assert_eq!(vm1, vm4);
+
+        let mut rng = Rng::seed(2026);
+        let mut finished_total = 0usize;
+        for _ in 0..150 {
+            let moves: Vec<u8> = (0..n).map(|_| rng.range_u32(MOVE_ACTIONS as u32) as u8).collect();
+            let verbs: Vec<u8> = (0..n).map(|_| rng.range_u32(VERB_ACTIONS as u32) as u8).collect();
+            assert_eq!(
+                dst_vec_env_step(
+                    ve1,
+                    moves.as_ptr(),
+                    verbs.as_ptr(),
+                    obs1.as_mut_ptr(),
+                    c1.as_mut_ptr(),
+                    r1.as_mut_ptr(),
+                    d1.as_mut_ptr(),
+                    o1.as_mut_ptr(),
+                    mm1.as_mut_ptr(),
+                    vm1.as_mut_ptr(),
+                    st1.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(
+                dst_vec_env_step(
+                    ve4,
+                    moves.as_ptr(),
+                    verbs.as_ptr(),
+                    obs4.as_mut_ptr(),
+                    c4.as_mut_ptr(),
+                    r4.as_mut_ptr(),
+                    d4.as_mut_ptr(),
+                    o4.as_mut_ptr(),
+                    mm4.as_mut_ptr(),
+                    vm4.as_mut_ptr(),
+                    st4.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(obs1, obs4, "1-thread vs 4-thread obs diverged!");
+            assert_eq!(c1, c4, "1-thread vs 4-thread critic_extra diverged!");
+            assert_eq!(r1, r4, "1-thread vs 4-thread reward diverged!");
+            assert_eq!(d1, d4, "1-thread vs 4-thread done diverged!");
+            assert_eq!(o1, o4, "1-thread vs 4-thread outcome diverged!");
+            assert_eq!(mm1, mm4);
+            assert_eq!(vm1, vm4);
+            for i in 0..n {
+                assert_eq!(st1[i].finished, st4[i].finished);
+                if st1[i].finished != 0 {
+                    finished_total += 1;
+                    assert_eq!(st1[i].outcome, st4[i].outcome);
+                    assert_eq!(st1[i].seed, st4[i].seed);
+                    assert_eq!(st1[i].takeovers, 0);
+                    assert_eq!(st1[i].episode_return.to_bits(), st4[i].episode_return.to_bits());
+                }
+            }
+        }
+        assert!(finished_total >= n * 3, "Expected multiple auto-resets, got {finished_total}");
+
+        // Baseline FFI handle smoke test.
+        let bot = dst_baseline_create();
+        assert!(!bot.is_null());
+        let mut mv = 0u8;
+        let mut vb = 0u8;
+        assert_eq!(dst_baseline_act(bot, obs1.as_ptr(), &mut mv, &mut vb), 0);
+        assert!((mv as usize) < MOVE_ACTIONS && (vb as usize) < VERB_ACTIONS);
+        assert_eq!(dst_baseline_reset(bot), 0);
+        dst_baseline_destroy(bot);
+
+        // Replay FFI handle smoke test.
+        let lbl = b"ffi_smoke";
+        let rep = dst_replay_create(ve1, 0, lbl.as_ptr(), lbl.len());
+        assert!(!rep.is_null());
+        assert_eq!(dst_replay_capture(rep, ve1, 0, mv, vb, std::ptr::null(), 0), 0);
+        dst_replay_destroy(rep);
+
+        dst_vec_env_destroy(ve1);
+        dst_vec_env_destroy(ve4);
+    }
+}
+
+#[test]
+fn pending_ag_pursuit_and_build768736_attack_range() {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::zero();
+    cfg.spawn_spiders = false;
+    let mut env = ArenaEnv::new(cfg, 42);
+    env.arena.pillars.clear();
+    env.player.hands = HandItem::Hambat;
+    env.player.glow_rem = 55.0;
+    env.player.x = -634.0;
+    env.player.z = 554.0; // 8.0u South of AG (-634, 562)
+    env.player.update_lighting(&env.arena, None);
+    env.ag.x = -634.0;
+    env.ag.z = 562.0;
+    env.ag.state = AgState::StunLoop;
+    env.ag.stun_target_ticks = 600;
+
+    // 1. Out-of-range AttackAg begins pending pursuit & state_hash reflects it.
+    let h0 = env.state_hash();
+    let mut h_probe = env.clone();
+    h_probe.pending_ag_target = true;
+    assert_ne!(h0, h_probe.state_hash(), "state_hash must cover pending_ag_target");
+
+    env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+    env.step_single_tick();
+    assert!(env.pending_ag_target, "AttackAg at 8.0u must initiate pending AG pursuit!");
+    assert!(env.player.z > 554.0, "Wilson must walk toward AG while pending_ag_target is active!");
+
+    // 2. STOP cancels pending AG pursuit cleanly.
+    env.latency.push(env.tick, PolicyAction::HOLD, &mut env.rng);
+    env.step_single_tick();
+    assert!(!env.pending_ag_target, "STOP must cancel pending_ag_target!");
+
+    // 3. Re-issue AttackAg -> approaches to exact 4.20u (2.0 + 2.2) and lands a Ham Bat hit!
+    let ag_hp0 = env.ag.hp;
+    env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+    for _ in 0..45 {
+        env.step_single_tick();
+    }
+    assert!(env.ag.hp < ag_hp0, "Pending AG pursuit must auto-walk into 4.20u range and hit AG!");
+    assert!(!env.pending_ag_target);
+
+    // 4. Darkness cancels pending AG pursuit without walking blind.
+    env.arena.flowers.clear();
+    env.player.x = -634.0;
+    env.player.z = 552.0;
+    env.player.glow_rem = 55.0;
+    env.player.update_lighting(&env.arena, None);
+    env.latency.push(env.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut env.rng);
+    env.step_single_tick();
+    assert!(env.pending_ag_target);
+    env.player.glow_rem = 0.0;
+    env.player.update_lighting(&env.arena, None);
+    env.step_single_tick();
+    assert!(!env.pending_ag_target, "Loss of visibility must cancel pending_ag_target!");
 }

@@ -1,0 +1,943 @@
+"""Parse `.local/human-demos/run-*.jsonl` into exact 196-float `obs.rs` tensors
+and 10 Hz `(move_17, verb_18, verb_mask_18, weight)` Behavior Cloning sequences.
+
+Key fidelity alignments verified against `sim/dst-ag-sim/src/{obs,config,arena}.rs`
+and `.local/human-demos/run-01..10.jsonl`:
+- Monotonic `sim_t` segment splitting (handles `run-03.jsonl`'s 2 games & short reload tails).
+- DST `Transform:GetRotation()` sign flip: `rot_rad = -math.radians(rot_deg)`.
+- Ambient `flower_cave*` visible radius conversion: `max(0, raw_r * 0.75 - 0.5)`.
+- Ground tossed torches tracked from `RightClick(TOSS)` (150s Wilson torch skill) & cleared on `PICKUP torch`.
+- Non-winning segments trim the final 8.0s fatal mistake tail & trailing AFK/give-up window.
+- Winning segment (`run-06.jsonl`) trims cleanly after `minotaurchest` `RUMMAGE` (no post-win loot play).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from . import (
+    EXPECTED_ENGINE_FINGERPRINT,
+    EXPECTED_OBS_SCHEMA_HASH,
+    MOVE_ACTIONS,
+    OBS_DIM,
+    VERB_ACTIONS,
+    VERB_NAMES,
+)
+
+# Arena geometry constants matching sim/dst-ag-sim/src/config.rs
+ARENA_CENTER_X = -632.6
+ARENA_CENTER_Z = 562.7
+ARENA_HALF_X = 24.0
+ARENA_HALF_Z = 23.8
+ARENA_MIN_X = ARENA_CENTER_X - ARENA_HALF_X
+ARENA_MAX_X = ARENA_CENTER_X + ARENA_HALF_X
+ARENA_MIN_Z = ARENA_CENTER_Z - ARENA_HALF_Z
+ARENA_MAX_Z = ARENA_CENTER_Z + ARENA_HALF_Z
+PILLAR_PERM_PLAYER_CLEAR = 2.85
+PILLAR_FALLEN_PLAYER_CLEAR = 1.50
+ENTITY_OBS_RANGE = 30.0
+AG_OBS_RANGE = 48.0
+DROPPERWEB_X = -619.5
+DROPPERWEB_Z = 541.5
+CHEST_INTERACT_RANGE = 2.8
+CHEST_TENTACLE_CLEAR_RADIUS = 4.0
+
+# AG animation -> exact `AgState::anim_onehot_index()` (11 slots)
+AG_ANIM_MAP = {
+    "idle": 0,
+    "walk_loop": 1,
+    "hit": 1,
+    "paw_loop": 2,
+    "atk": 3,
+    "bite": 4,
+    "gore": 4,
+    "atk_pre": 4,
+    "stun_pre": 5,
+    "stun_jump_pre": 5,
+    "stun_loop": 6,
+    "stun_hit": 6,
+    "stun_pst": 7,
+    "jump_atk_pst": 7,
+    "taunt": 7,
+    "jump_atk_pre": 8,
+    "jump_atk_loop": 9,
+    "death": 10,
+}
+
+# Verb indices matching VerbAction enum
+V_NONE = 0
+V_ATTACK_AG = 1
+V_ATTACK_BEAK = 2
+V_ATTACK_CRAWLER = 3
+V_EQUIP_HAMBAT = 4
+V_EQUIP_LANTERN = 5
+V_EQUIP_TORCH = 6
+V_DROP_LANTERN = 7
+V_PICKUP_LANTERN = 8
+V_EAT_GLOWBERRY = 9
+V_EAT_BLUECAP = 10
+V_CRAFT_HAT = 11
+V_CRAFT_TORCH = 12
+V_REFUEL_LANTERN = 13
+V_TOSS_TORCH = 14
+V_PICKUP_TORCH = 15
+V_ATTACK_SPIDER = 16
+V_OPEN_CHEST = 17
+
+# Priority when multiple RPCs fall inside one 100ms policy bin (higher wins)
+VERB_PRIORITY = {
+    V_NONE: 0,
+    V_EQUIP_HAMBAT: 2,
+    V_EQUIP_LANTERN: 3,
+    V_EQUIP_TORCH: 3,
+    V_ATTACK_AG: 4,
+    V_ATTACK_CRAWLER: 5,
+    V_ATTACK_BEAK: 6,
+    V_ATTACK_SPIDER: 5,
+    V_DROP_LANTERN: 7,
+    V_PICKUP_LANTERN: 7,
+    V_PICKUP_TORCH: 7,
+    V_REFUEL_LANTERN: 8,
+    V_TOSS_TORCH: 8,
+    V_CRAFT_TORCH: 8,
+    V_CRAFT_HAT: 9,
+    V_EAT_GLOWBERRY: 9,
+    V_EAT_BLUECAP: 9,
+    V_OPEN_CHEST: 10,
+}
+
+
+def quantize_dir(dx: float, dz: float) -> int:
+    if dx * dx + dz * dz < 1e-4:
+        return 0
+    ang = math.atan2(dz, dx)
+    if ang < 0.0:
+        ang += math.tau
+    b = int(round(ang / (math.tau / 16.0))) % 16
+    return b + 1
+
+
+def _clearance_8dir(px: float, pz: float, solid_pillars: list[tuple[float, float, float]]) -> list[float]:
+    out = []
+    for i in range(8):
+        ang = i * (math.pi * 0.25)
+        ux = math.cos(ang)
+        uz = math.sin(ang)
+        best = 20.0
+        if ux > 1e-4:
+            best = min(best, (ARENA_MAX_X - px) / ux)
+        elif ux < -1e-4:
+            best = min(best, (ARENA_MIN_X - px) / ux)
+        if uz > 1e-4:
+            best = min(best, (ARENA_MAX_Z - pz) / uz)
+        elif uz < -1e-4:
+            best = min(best, (ARENA_MIN_Z - pz) / uz)
+        for plx, plz, r in solid_pillars:
+            rx = plx - px
+            rz = plz - pz
+            proj = rx * ux + rz * uz
+            if proj + r > 0.0 and proj - r < best:
+                perp2 = (rx * rx + rz * rz) - proj * proj
+                if perp2 < r * r:
+                    half = math.sqrt(r * r - perp2)
+                    if proj + half > 0.0:
+                        hit = max(0.0, proj - half)
+                        if hit < best:
+                            best = hit
+        out.append(max(0.0, min(20.0, best)) / 20.0)
+    return out
+
+
+def _map_rpc_to_verb(rpc: dict, px: float, pz: float) -> tuple[int, Optional[int]]:
+    """Map one DST demo RPC dict to `(verb_id, optional_override_move_dir)`."""
+    name = rpc.get("rpc")
+    act = rpc.get("action")
+    tgt = rpc.get("target") or {}
+    tgt_prefab = tgt.get("prefab") if isinstance(tgt, dict) else None
+    item = rpc.get("item") or {}
+    item_prefab = item.get("prefab") if isinstance(item, dict) else None
+    recipe = rpc.get("recipe")
+
+    if name == "AttackButton":
+        if tgt_prefab == "minotaur":
+            return V_ATTACK_AG, None
+        if tgt_prefab in ("terrorbeak", "ruinsnightmare"):
+            return V_ATTACK_BEAK, None
+        if tgt_prefab == "crawlinghorror":
+            return V_ATTACK_CRAWLER, None
+        if tgt_prefab == "spider_dropper":
+            return V_ATTACK_SPIDER, None
+        return V_NONE, None
+
+    if name == "UseItemFromInvTile":
+        if act == "EQUIP":
+            if item_prefab == "hambat":
+                return V_EQUIP_HAMBAT, None
+            if item_prefab == "lantern":
+                return V_EQUIP_LANTERN, None
+            if item_prefab == "torch":
+                return V_EQUIP_TORCH, None
+        elif act == "EAT":
+            if item_prefab == "wormlight_lesser":
+                return V_EAT_GLOWBERRY, None
+            if item_prefab == "blue_cap":
+                return V_EAT_BLUECAP, None
+        elif act == "ADDFUEL" and item_prefab == "lantern":
+            return V_REFUEL_LANTERN, None
+        return V_NONE, None
+
+    if name == "DropItemFromInvTile":
+        if item_prefab == "lantern":
+            return V_DROP_LANTERN, None
+        return V_NONE, None
+
+    if name == "MakeRecipeFromMenu":
+        if recipe == "footballhat":
+            return V_CRAFT_HAT, None
+        if recipe == "torch":
+            return V_CRAFT_TORCH, None
+        return V_NONE, None
+
+    if name == "RightClick" and act == "TOSS":
+        tx = rpc.get("x")
+        tz = rpc.get("z")
+        mv = quantize_dir(float(tx) - px, float(tz) - pz) if (tx is not None and tz is not None) else None
+        return V_TOSS_TORCH, mv
+
+    if name in ("ActionButton", "LeftClick") and act == "PICKUP":
+        if tgt_prefab == "lantern":
+            return V_PICKUP_LANTERN, None
+        if tgt_prefab == "torch":
+            return V_PICKUP_TORCH, None
+        return V_NONE, None
+
+    if name == "LeftClick" and act == "RUMMAGE" and tgt_prefab == "minotaurchest":
+        return V_OPEN_CHEST, None
+
+    return V_NONE, None
+
+
+def _split_monotonic_segments(frames: list[dict]) -> list[list[dict]]:
+    segs: list[list[dict]] = []
+    start = 0
+    for i, fr in enumerate(frames):
+        st = fr.get("sim_t")
+        if st is None:
+            continue
+        if i > start and float(st) < float(frames[i - 1]["sim_t"]):
+            segs.append(frames[start:i])
+            start = i
+    if start < len(frames):
+        segs.append(frames[start:])
+    return [s for s in segs if len(s) >= 21]
+
+
+@dataclass
+class HumanBCDataset:
+    obs: np.ndarray          # float32 [N, 196]
+    move_targets: np.ndarray # int64   [N]
+    verb_targets: np.ndarray # int64   [N]  (-100 when target violates legal mask)
+    verb_masks: np.ndarray   # uint8   [N, 18]
+    weights: np.ndarray      # float32 [N]
+    seg_ids: np.ndarray      # int32   [N]
+    seg_is_win: np.ndarray   # uint8   [N]
+    meta: dict
+
+
+def _build_segment_transitions(
+    seg: list[dict],
+    seg_id: int,
+    file_name: str,
+    death_trim_secs: float = 8.0,
+) -> tuple[list[np.ndarray], list[int], list[int], list[np.ndarray], list[float], bool]:
+    # Detect win (AG dead + chest opened or AG dead) and end cutoff
+    win_cutoff_idx = None
+    death_idx = None
+    ag_died = False
+    for idx, fr in enumerate(seg):
+        ag = fr.get("ag") or {}
+        if ag.get("dead"):
+            ag_died = True
+        p = fr.get("p") or {}
+        if p.get("hp", 1.0) <= 0.0 or fr.get("lc") == "ghost":
+            if death_idx is None:
+                death_idx = idx
+        for r in fr.get("rpcs") or []:
+            tgt = r.get("target") or {}
+            if r.get("rpc") == "LeftClick" and r.get("action") == "RUMMAGE" and tgt.get("prefab") == "minotaurchest":
+                win_cutoff_idx = min(len(seg) - 1, idx + 4)
+                break
+        if win_cutoff_idx is not None:
+            break
+
+    is_win = ag_died and (death_idx is None or (win_cutoff_idx is not None and win_cutoff_idx < death_idx))
+    if is_win and win_cutoff_idx is not None:
+        end_idx = win_cutoff_idx + 1
+    elif death_idx is not None:
+        death_t = float(seg[death_idx]["sim_t"])
+        end_idx = death_idx
+        while end_idx > 0 and (death_t - float(seg[end_idx - 1]["sim_t"])) < death_trim_secs:
+            end_idx -= 1
+    else:
+        # Also trim trailing idle give-up (e.g., standing still > 4s with no movement/attack before segment end)
+        end_idx = len(seg)
+        last_active = end_idx - 1
+        while last_active > 0:
+            p = seg[last_active].get("p") or {}
+            if p.get("mv") or p.get("atk") or (seg[last_active].get("rpcs") or []):
+                break
+            last_active -= 1
+        if (float(seg[-1]["sim_t"]) - float(seg[last_active]["sim_t"])) > 4.0:
+            end_idx = last_active + 1
+
+    if end_idx < 10:
+        return [], [], [], [], [], is_win
+
+    # Trim leading AFK startup frames before the human's first movement or RPC
+    start_idx = 0
+    while start_idx + 10 < end_idx:
+        p0 = seg[start_idx].get("p") or {}
+        if p0.get("mv") or p0.get("atk") or (seg[start_idx].get("rpcs") or []):
+            break
+        start_idx += 1
+    seg = seg[start_idx:end_idx]
+    end_idx = len(seg)
+    if end_idx < 10:
+        return [], [], [], [], [], is_win
+
+    # Running state reconstructed along the full segment (at 20 Hz) before binning at 10 Hz
+    cur_move_dir = 0
+    glow_rem = 0.0
+    ground_torches: list[dict] = []  # {"x", "z", "rem", "land_t"}
+    prev_px, prev_pz, prev_t = None, None, None
+    prev_ag_x, prev_ag_z = None, None
+    prev_ag_anim = ""
+    ag_anim_start_t = float(seg[0]["sim_t"])
+    leap_locked = False
+    leap_tx, leap_tz = 0.0, 0.0
+    shadow_atk_start: dict[str, float] = {}
+    last_player_atk_t = -99.0
+
+    # First pass: bin into 10 Hz (0.10s) decision windows
+    obs_list: list[np.ndarray] = []
+    move_list: list[int] = []
+    verb_list: list[int] = []
+    mask_list: list[np.ndarray] = []
+    weight_list: list[float] = []
+
+    bin_start_t = float(seg[0]["sim_t"])
+    bin_obs: Optional[np.ndarray] = None
+    bin_mask: Optional[np.ndarray] = None
+    bin_move: int = 0
+    bin_verb: int = V_NONE
+    bin_verb_prio: int = -1
+    bin_p2: bool = False
+    held_atk_verb: int = V_NONE
+    held_atk_until_t: float = -99.0
+
+    def flush_bin() -> None:
+        if bin_obs is None or bin_mask is None:
+            return
+        v_tgt = bin_verb
+        if v_tgt != V_NONE and bin_mask[v_tgt] == 0:
+            # Target wasn't legal under sim's strict mask (e.g. RTT lag / misclick) -> ignore verb loss
+            v_tgt = -100
+        obs_list.append(bin_obs)
+        move_list.append(bin_move)
+        verb_list.append(v_tgt)
+        mask_list.append(bin_mask)
+        w = 3.0 if is_win else 1.0
+        if bin_p2:
+            w *= 1.35
+        weight_list.append(w)
+
+    for idx in range(end_idx):
+        fr = seg[idx]
+        t = float(fr["sim_t"])
+        dt = max(0.0, t - prev_t) if prev_t is not None else 0.05
+        p = fr.get("p") or {}
+        px = float(p.get("x", ARENA_CENTER_X))
+        pz = float(p.get("z", ARENA_CENTER_Z))
+        ag = fr.get("ag") or {}
+
+        # Advance tracked glowberry & tossed torch timers
+        if glow_rem > 0.0:
+            glow_rem = max(0.0, glow_rem - dt)
+        for gt in ground_torches:
+            gt["rem"] -= dt
+        ground_torches = [gt for gt in ground_torches if gt["rem"] > 0.0]
+
+        # Track velocities
+        if prev_px is not None and dt > 1e-3:
+            pvx = max(-6.0, min(6.0, (px - prev_px) / dt))
+            pvz = max(-6.0, min(6.0, (pz - prev_pz) / dt))
+        else:
+            pvx, pvz = 0.0, 0.0
+
+        ag_x = float(ag["x"]) if ag.get("x") is not None else None
+        ag_z = float(ag["z"]) if ag.get("z") is not None else None
+        if ag_x is not None and prev_ag_x is not None and dt > 1e-3:
+            ag_vx = max(-18.0, min(18.0, (ag_x - prev_ag_x) / dt))
+            ag_vz = max(-18.0, min(18.0, (ag_z - prev_ag_z) / dt))
+        else:
+            ag_vx, ag_vz = 0.0, 0.0
+
+        # Track AG anim elapsed & Phase 2 leap lock at 1.00s
+        ag_anim = str(ag.get("anim") or "")
+        if ag_anim != prev_ag_anim:
+            ag_anim_start_t = t
+            if ag_anim != "jump_atk_loop":
+                leap_locked = False
+            prev_ag_anim = ag_anim
+        ag_el = max(0.0, t - ag_anim_start_t)
+        if ag_anim == "jump_atk_pre" and ag_el >= 1.00 and not leap_locked and ag_x is not None and ag_z is not None:
+            leap_locked = True
+            dx_l = px - ag_x
+            dz_l = pz - ag_z
+            dl = max(0.1, math.hypot(dx_l, dz_l))
+            leap_tx = max(ARENA_MIN_X, min(ARENA_MAX_X, px + (dx_l / dl) * 2.0))
+            leap_tz = max(ARENA_MIN_Z, min(ARENA_MAX_Z, pz + (dz_l / dl) * 2.0))
+        elif ag_anim not in ("jump_atk_pre", "jump_atk_loop"):
+            leap_locked = False
+
+        if p.get("atk"):
+            last_player_atk_t = t
+
+        # Build exact 196-float obs vector matching sim/dst-ag-sim/src/obs.rs
+        obs = np.zeros((OBS_DIM,), dtype=np.float32)
+
+        hp = float(p.get("hp", 150.0))
+        hun = float(p.get("hun", 148.0))
+        san = float(p.get("san", 36.0))
+        hands = p.get("hands")
+        p_anim = str(p.get("anim") or "")
+        p_busy = bool(p.get("busy", False))
+        p_atk = bool(p.get("atk", False))
+        p_mv = bool(p.get("mv", False))
+        p_lit = bool(p.get("lit", True))
+        p_lval = min(1.0, max(0.0, float(p.get("lval", 1.0 if p_lit else 0.0))))
+        hambat_pct = float(p.get("hambat_pct", 0.387))
+        lantern_pct = float(p.get("lantern_pct", 0.0))
+        head_pct = float(p.get("head_pct", 0.0) or 0.0)
+        hats = int(p.get("hats", 0) or 0)
+        torch_cnt = int(p.get("torch_cnt", 0) or 0)
+        glow_cnt = int(p.get("glow_cnt", 0) or 0)
+        blue_cnt = int(p.get("blue_cnt", 0) or 0)
+        bulb_cnt = int(p.get("bulb_cnt", 0) or 0)
+        grass_cnt = int(p.get("grass_cnt", 0) or 0)
+        twigs_cnt = int(p.get("twigs_cnt", 0) or 0)
+        skin_cnt = int(p.get("skin_cnt", 0) or 0)
+
+        # Solid pillars for clearance_8dir + obs
+        pillars_raw = fr.get("pillars") or []
+        solid_pillars: list[tuple[float, float, float]] = []
+        p_entries: list[tuple[int, float, dict]] = []
+        for pl in pillars_raw:
+            plx = float(pl.get("x", 0.0))
+            plz = float(pl.get("z", 0.0))
+            ply = float(pl.get("y", 0.0) or 0.0)
+            pref = str(pl.get("prefab") or "")
+            perm = pref == "pillar_ruins"
+            falling = ply > 0.3 or str(pl.get("anim") or "").startswith("fall")
+            breaking = str(pl.get("anim") or "").startswith("break")
+            if breaking:
+                continue
+            if not falling:
+                solid_pillars.append((plx, plz, PILLAR_PERM_PLAYER_CLEAR if perm else PILLAR_FALLEN_PLAYER_CLEAR))
+            d_pl = math.hypot(plx - px, plz - pz)
+            p_entries.append((0 if falling else 1, d_pl, pl))
+
+        obs[0] = hp / 150.0
+        obs[1] = hun / 150.0
+        obs[2] = san / 200.0
+        obs[3] = pvx / 6.0
+        obs[4] = pvz / 6.0
+        obs[5] = 1.0 if p_mv else 0.0
+        obs[6] = 1.0 if p_busy else 0.0
+        obs[7] = 1.0 if p_atk else 0.0
+        obs[8] = 1.0 if p_lit else 0.0
+        obs[9] = p_lval
+        obs[10] = glow_rem / 60.0
+        obs[11] = 1.0 if hands == "hambat" else 0.0
+        obs[12] = 1.0 if hands == "lantern" else 0.0
+        obs[13] = 1.0 if hands == "torch" else 0.0
+        obs[14] = hambat_pct
+        obs[15] = lantern_pct
+        obs[16] = head_pct
+        obs[17] = hats / 4.0
+        obs[18] = torch_cnt / 3.0
+        obs[19] = glow_cnt / 3.0
+        obs[20] = blue_cnt / 5.0
+        obs[21] = bulb_cnt / 20.0
+        obs[22] = grass_cnt / 40.0
+        obs[23] = twigs_cnt / 40.0
+        obs[24] = skin_cnt / 10.0
+        obs[25] = max(0.0, min(1.0, (0.47 - (t - last_player_atk_t)) / 0.5)) if not p_atk else 0.0
+        obs[26] = 0.5 if p_anim == "hit" else 0.0
+        obs[27] = 0.5 if p_anim == "build_loop" else 0.0
+        obs[28:36] = _clearance_8dir(px, pz, solid_pillars)
+
+        # 2. AG (36..59)
+        ag_dead = bool(ag.get("dead", False))
+        ag_p2 = bool(ag.get("p2", False))
+        ag_visible = False
+        if ag_x is not None and ag_z is not None:
+            gd = math.hypot(ag_x - px, ag_z - pz)
+            if gd <= AG_OBS_RANGE:
+                ag_visible = True
+                ag_rot_rad = -math.radians(float(ag.get("rot", 0.0) or 0.0))
+                obs[36] = 1.0
+                obs[37] = (ag_x - px) / 25.0
+                obs[38] = (ag_z - pz) / 25.0
+                obs[39] = gd / 25.0
+                obs[40] = math.cos(ag_rot_rad)
+                obs[41] = math.sin(ag_rot_rad)
+                obs[42] = ag_vx / 18.0
+                obs[43] = ag_vz / 18.0
+                obs[44] = 1.0 if ag_p2 else 0.0
+                oh = 10 if ag_dead else AG_ANIM_MAP.get(ag_anim, 0)
+                obs[45 + oh] = 1.0
+                obs[56] = min(2.0, ag_el / 10.0)
+                if leap_locked and not ag_dead:
+                    obs[57] = (leap_tx - px) / 25.0
+                    obs[58] = (leap_tz - pz) / 25.0
+
+        # 3. Pillars K=6 * 6 (59..95)
+        p_entries.sort(key=lambda item: (item[0], item[1]))
+        for slot, (_, _, pl) in enumerate(p_entries[:6]):
+            base = 59 + slot * 6
+            plx = float(pl.get("x", 0.0))
+            plz = float(pl.get("z", 0.0))
+            ply = float(pl.get("y", 0.0) or 0.0)
+            perm = str(pl.get("prefab") or "") == "pillar_ruins"
+            falling = ply > 0.3 or str(pl.get("anim") or "").startswith("fall")
+            obs[base] = 1.0
+            obs[base + 1] = (plx - px) / 25.0
+            obs[base + 2] = (plz - pz) / 25.0
+            obs[base + 3] = 1.0 if perm else 0.0
+            obs[base + 4] = 1.0 if falling else 0.0
+            obs[base + 5] = 1.0 if bool(pl.get("barrier", perm and not falling)) else 0.0
+
+        # 4. Shadows (95..131) & 8. Spiders (172..190) from `shadows` list
+        raw_shadows = fr.get("shadows") or []
+        sh_entries: list[tuple[float, dict]] = []
+        sp_entries: list[tuple[float, dict]] = []
+        alive_sh_ids = set()
+        for ent in raw_shadows:
+            pref = str(ent.get("prefab") or "")
+            ex = float(ent.get("x", 0.0))
+            ez = float(ent.get("z", 0.0))
+            d_e = math.hypot(ex - px, ez - pz)
+            if d_e > ENTITY_OBS_RANGE:
+                continue
+            if pref == "spider_dropper":
+                sp_entries.append((d_e, ent))
+            elif pref in ("crawlinghorror", "terrorbeak", "ruinsnightmare"):
+                eid = str(ent.get("id") or "")
+                alive_sh_ids.add(eid)
+                if ent.get("atk"):
+                    if eid not in shadow_atk_start:
+                        shadow_atk_start[eid] = t
+                else:
+                    shadow_atk_start.pop(eid, None)
+                sh_entries.append((d_e, ent))
+        for k in list(shadow_atk_start.keys()):
+            if k not in alive_sh_ids:
+                shadow_atk_start.pop(k, None)
+
+        sh_entries.sort(key=lambda item: item[0])
+        has_beak = False
+        has_crawler = False
+        for slot, (sd, sh) in enumerate(sh_entries[:4]):
+            base = 95 + slot * 9
+            pref = str(sh.get("prefab") or "")
+            sx = float(sh.get("x", 0.0))
+            sz = float(sh.get("z", 0.0))
+            is_beak = pref == "terrorbeak"
+            is_ruins = pref == "ruinsnightmare"
+            is_atk = bool(sh.get("atk", False))
+            eid = str(sh.get("id") or "")
+            atk_el = (t - shadow_atk_start[eid]) if (is_atk and eid in shadow_atk_start) else 0.0
+            can_hit = bool(sh.get("can_hit", True))
+            if can_hit:
+                if is_beak or is_ruins:
+                    has_beak = True
+                else:
+                    has_crawler = True
+            obs[base] = 1.0
+            obs[base + 1] = (sx - px) / 25.0
+            obs[base + 2] = (sz - pz) / 25.0
+            obs[base + 3] = 1.0 if is_beak else 0.0
+            obs[base + 4] = 1.0 if is_ruins else 0.0
+            obs[base + 5] = 1.0 if is_atk else 0.0
+            obs[base + 6] = min(2.0, atk_el / 2.0)
+            obs[base + 7] = 1.0 if can_hit else 0.0
+            obs[base + 8] = sd / 25.0
+
+        # 5. Tentacles K=4 * 4 (131..147)
+        raw_tents = fr.get("tentacles") or []
+        t_entries = []
+        for tn in raw_tents:
+            if str(tn.get("anim") or "") == "breach_pst":
+                continue
+            tx = float(tn.get("x", 0.0))
+            tz = float(tn.get("z", 0.0))
+            t_entries.append((math.hypot(tx - px, tz - pz), tn))
+        t_entries.sort(key=lambda item: item[0])
+        for slot, (_, tn) in enumerate(t_entries[:4]):
+            base = 131 + slot * 4
+            tx = float(tn.get("x", 0.0))
+            tz = float(tn.get("z", 0.0))
+            t_atk = bool(tn.get("atk", False)) or str(tn.get("prefab") or "") == "bigshadowtentacle"
+            obs[base] = 1.0
+            obs[base + 1] = (tx - px) / 25.0
+            obs[base + 2] = (tz - pz) / 25.0
+            obs[base + 3] = 1.0 if t_atk else 0.0
+
+        # 6. Lights (147..156): dropped lantern + nearest 2 lit flower_cave*
+        raw_lights = fr.get("lights") or []
+        ground_lantern_pos = None
+        fl_entries: list[tuple[float, float, float, float]] = []
+        for lt in raw_lights:
+            pref = str(lt.get("prefab") or "")
+            lx = float(lt.get("x", 0.0))
+            lz = float(lt.get("z", 0.0))
+            if pref == "lantern":
+                ground_lantern_pos = (lx, lz)
+            elif pref.startswith("flower_cave"):
+                raw_r = float(lt.get("r", 0.0) or 0.0)
+                vis_r = max(0.0, raw_r * 0.75 - 0.5)
+                if vis_r > 0.5:
+                    fl_entries.append((math.hypot(lx - px, lz - pz), lx, lz, vis_r))
+        if ground_lantern_pos is not None:
+            obs[147] = 1.0
+            obs[148] = (ground_lantern_pos[0] - px) / 25.0
+            obs[149] = (ground_lantern_pos[1] - pz) / 25.0
+        fl_entries.sort(key=lambda item: item[0])
+        for slot, (_, fx, fz, frad) in enumerate(fl_entries[:2]):
+            base = 150 + slot * 3
+            obs[base] = (fx - px) / 25.0
+            obs[base + 1] = (fz - pz) / 25.0
+            obs[base + 2] = frad / 10.0
+
+        # 7. Ground torches K=4 * 4 (156..172)
+        gt_sorted = sorted(ground_torches, key=lambda g: math.hypot(g["x"] - px, g["z"] - pz))
+        has_near_torch = False
+        for slot, gt in enumerate(gt_sorted[:4]):
+            base = 156 + slot * 4
+            landed = t >= gt["land_t"]
+            if landed and math.hypot(gt["x"] - px, gt["z"] - pz) <= 3.2:
+                has_near_torch = True
+            obs[base] = 1.0
+            obs[base + 1] = (gt["x"] - px) / 25.0
+            obs[base + 2] = (gt["z"] - pz) / 25.0
+            obs[base + 3] = 1.0 if landed else 0.0
+
+        # 8. Spiders K=3 * 6 (172..190)
+        sp_entries.sort(key=lambda item: item[0])
+        has_spider = False
+        for slot, (sd, sp) in enumerate(sp_entries[:3]):
+            base = 172 + slot * 6
+            sx = float(sp.get("x", 0.0))
+            sz = float(sp.get("z", 0.0))
+            s_rot = -math.radians(float(sp.get("rot", 0.0) or 0.0))
+            fdot = ((px - sx) * math.cos(s_rot) + (pz - sz) * math.sin(s_rot)) / sd if sd > 1e-4 else 0.0
+            can_hit = bool(sp.get("can_hit", True))
+            if can_hit:
+                has_spider = True
+            obs[base] = 1.0
+            obs[base + 1] = (sx - px) / 25.0
+            obs[base + 2] = (sz - pz) / 25.0
+            obs[base + 3] = 1.0 if bool(sp.get("atk", False)) else 0.0
+            obs[base + 4] = max(-1.0, min(1.0, fdot))
+            obs[base + 5] = 1.0 if can_hit else 0.0
+
+        # 9. Arena obj (190..196): minotaurchest + dropperweb
+        chest_pos = None
+        for lt in fr.get("loot") or []:
+            if lt.get("prefab") == "minotaurchest":
+                chest_pos = (float(lt.get("x", 0.0)), float(lt.get("z", 0.0)))
+                break
+        chest_clear = False
+        if chest_pos is not None:
+            cx, cz = chest_pos
+            chest_clear = not any(
+                math.hypot(float(tn.get("x", 0.0)) - cx, float(tn.get("z", 0.0)) - cz) <= CHEST_TENTACLE_CLEAR_RADIUS
+                for _, tn in t_entries
+            )
+            obs[190] = 1.0
+            obs[191] = (cx - px) / 25.0
+            obs[192] = (cz - pz) / 25.0
+            obs[193] = 1.0 if chest_clear else 0.0
+        obs[194] = 1.0
+        obs[195] = min(2.0, math.hypot(DROPPERWEB_X - px, DROPPERWEB_Z - pz) / 25.0)
+
+        # Compute legal verb_mask (18) matching obs.rs::build_action_mask
+        vmask = np.zeros((VERB_ACTIONS,), dtype=np.uint8)
+        vmask[V_NONE] = 1
+        can_attack = not p_busy
+        vmask[V_ATTACK_AG] = 1 if (can_attack and ag_visible and not ag_dead and p_lit) else 0
+        vmask[V_ATTACK_BEAK] = 1 if (can_attack and has_beak) else 0
+        vmask[V_ATTACK_CRAWLER] = 1 if (can_attack and has_crawler) else 0
+        vmask[V_EQUIP_HAMBAT] = 1 if (hands != "hambat" and hambat_pct > 0.0) else 0
+        has_carried_lantern = ground_lantern_pos is None and lantern_pct > 0.0
+        vmask[V_EQUIP_LANTERN] = 1 if (has_carried_lantern and hands != "lantern") else 0
+        vmask[V_EQUIP_TORCH] = 1 if (torch_cnt > 0 and hands != "torch") else 0
+        vmask[V_DROP_LANTERN] = 1 if (ground_lantern_pos is None and lantern_pct >= 0.0) else 0
+        near_gl = (
+            ground_lantern_pos is not None
+            and math.hypot(ground_lantern_pos[0] - px, ground_lantern_pos[1] - pz) <= 3.2
+        )
+        vmask[V_PICKUP_LANTERN] = 1 if near_gl else 0
+        can_item = (not p_busy) and (not p_atk)
+        vmask[V_EAT_GLOWBERRY] = 1 if (can_item and glow_cnt > 0) else 0
+        vmask[V_EAT_BLUECAP] = 1 if (can_item and blue_cnt > 0) else 0
+        vmask[V_CRAFT_HAT] = 1 if (can_item and skin_cnt >= 1 and grass_cnt >= 3) else 0
+        vmask[V_CRAFT_TORCH] = 1 if (can_item and grass_cnt >= 2 and twigs_cnt >= 2) else 0
+        vmask[V_REFUEL_LANTERN] = 1 if (can_item and bulb_cnt > 0 and lantern_pct < 0.995 and (ground_lantern_pos is None or near_gl)) else 0
+        vmask[V_TOSS_TORCH] = 1 if (can_item and torch_cnt > 0) else 0
+        vmask[V_PICKUP_TORCH] = 1 if (can_item and has_near_torch) else 0
+        vmask[V_ATTACK_SPIDER] = 1 if (can_attack and has_spider) else 0
+        vmask[V_OPEN_CHEST] = (
+            1
+            if (
+                can_item
+                and chest_clear
+                and chest_pos is not None
+                and math.hypot(chest_pos[0] - px, chest_pos[1] - pz) <= CHEST_INTERACT_RANGE
+            )
+            else 0
+        )
+
+        # Start new 10 Hz bin if elapsed >= 0.095s
+        if bin_obs is not None and (t - bin_start_t) >= 0.095:
+            flush_bin()
+            bin_obs = None
+            bin_mask = None
+            bin_verb = V_NONE
+            bin_verb_prio = -1
+            bin_start_t = t
+
+        if bin_obs is None:
+            bin_obs = obs
+            bin_mask = vmask
+            bin_move = cur_move_dir
+            bin_p2 = ag_p2
+            # Mirror holding F (`chainattack_cb`): while player keeps attacking continuously after an
+            # AttackButton RPC, carry that attack verb across the held swing burst (cancelled on movement).
+            if (
+                held_atk_verb != V_NONE
+                and (p_atk or t <= held_atk_until_t)
+                and cur_move_dir == 0
+                and vmask[held_atk_verb] == 1
+            ):
+                bin_verb = held_atk_verb
+                bin_verb_prio = VERB_PRIORITY.get(held_atk_verb, 1)
+            elif not p_atk and t > held_atk_until_t:
+                held_atk_verb = V_NONE
+
+        # Process RPCs on this frame (updating movement state, verb label, and tracked light timers)
+        for rpc in fr.get("rpcs") or []:
+            rname = rpc.get("rpc")
+            if rname in ("DirectWalking", "DragWalking"):
+                rx, rz = rpc.get("x"), rpc.get("z")
+                if rx is not None and rz is not None:
+                    cur_move_dir = quantize_dir(float(rx), float(rz))
+                    bin_move = cur_move_dir
+                    held_atk_verb = V_NONE
+            elif rname in ("StopWalking", "StopAllControls"):
+                cur_move_dir = 0
+                bin_move = 0
+                held_atk_verb = V_NONE
+
+            v_id, mv_override = _map_rpc_to_verb(rpc, px, pz)
+            if v_id != V_NONE:
+                pr = VERB_PRIORITY.get(v_id, 1)
+                if pr >= bin_verb_prio:
+                    bin_verb = v_id
+                    bin_verb_prio = pr
+                    if mv_override is not None:
+                        bin_move = mv_override
+                if v_id in (V_ATTACK_AG, V_ATTACK_BEAK, V_ATTACK_CRAWLER, V_ATTACK_SPIDER):
+                    held_atk_verb = v_id
+                    held_atk_until_t = t + 0.65
+                else:
+                    held_atk_verb = V_NONE
+                # Update tracked timers for subsequent frames
+                if v_id == V_EAT_GLOWBERRY:
+                    glow_rem = 60.0
+                elif v_id == V_TOSS_TORCH:
+                    tx = float(rpc.get("x", px))
+                    tz = float(rpc.get("z", pz))
+                    ground_torches.append({"x": tx, "z": tz, "rem": 150.0, "land_t": t + 0.55})
+                elif v_id == V_PICKUP_TORCH and ground_torches:
+                    best_i = min(
+                        range(len(ground_torches)),
+                        key=lambda gi: math.hypot(ground_torches[gi]["x"] - px, ground_torches[gi]["z"] - pz),
+                    )
+                    ground_torches.pop(best_i)
+
+        prev_px, prev_pz, prev_t = px, pz, t
+        if ag_x is not None and ag_z is not None:
+            prev_ag_x, prev_ag_z = ag_x, ag_z
+
+    flush_bin()
+    return obs_list, move_list, verb_list, mask_list, weight_list, is_win
+
+
+def _demos_fingerprint(files: list[Path]) -> str:
+    h = hashlib.sha256()
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v3".encode())
+    for p in files:
+        st = p.stat()
+        h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return h.hexdigest()[:16]
+
+
+def load_human_bc_dataset(
+    demos_dir: Path | str = Path(".local/human-demos"),
+    cache_path: Optional[Path | str] = Path(".local/train/human_demos_v2.npz"),
+    force_rebuild: bool = False,
+) -> HumanBCDataset:
+    demos_dir = Path(demos_dir)
+    files = sorted(demos_dir.glob("run-*.jsonl"))
+    if not files:
+        raise FileNotFoundError(f"No run-*.jsonl human demo files found in {demos_dir}")
+    fp = _demos_fingerprint(files)
+
+    if cache_path is not None and not force_rebuild:
+        cp = Path(cache_path)
+        if cp.is_file():
+            data = np.load(cp, allow_pickle=False)
+            meta = json.loads(str(data["meta_json"]))
+            if (
+                meta.get("fingerprint") == fp
+                and meta.get("obs_schema_hash") == EXPECTED_OBS_SCHEMA_HASH
+                and meta.get("engine_fingerprint") == EXPECTED_ENGINE_FINGERPRINT
+            ):
+                return HumanBCDataset(
+                    obs=data["obs"],
+                    move_targets=data["move_targets"],
+                    verb_targets=data["verb_targets"],
+                    verb_masks=data["verb_masks"],
+                    weights=data["weights"],
+                    seg_ids=data["seg_ids"],
+                    seg_is_win=data["seg_is_win"],
+                    meta=meta,
+                )
+
+    all_obs: list[np.ndarray] = []
+    all_moves: list[int] = []
+    all_verbs: list[int] = []
+    all_masks: list[np.ndarray] = []
+    all_weights: list[float] = []
+    all_seg_ids: list[int] = []
+    all_seg_wins: list[int] = []
+    seg_summary: list[dict] = []
+    seg_counter = 0
+
+    for path in files:
+        frames: list[dict] = []
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                frames.append(json.loads(s))
+        segs = _split_monotonic_segments(frames)
+        for seg_idx, seg in enumerate(segs):
+            o_l, m_l, v_l, mk_l, w_l, is_win = _build_segment_transitions(seg, seg_counter, path.name)
+            if not o_l:
+                continue
+            n_s = len(o_l)
+            all_obs.extend(o_l)
+            all_moves.extend(m_l)
+            all_verbs.extend(v_l)
+            all_masks.extend(mk_l)
+            all_weights.extend(w_l)
+            all_seg_ids.extend([seg_counter] * n_s)
+            all_seg_wins.extend([1 if is_win else 0] * n_s)
+            seg_summary.append(
+                {
+                    "seg_id": seg_counter,
+                    "file": path.name,
+                    "sub_seg": seg_idx,
+                    "steps": n_s,
+                    "is_win": is_win,
+                    "non_none_verbs": sum(1 for v in v_l if v > 0),
+                    "masked_ignored": sum(1 for v in v_l if v < 0),
+                }
+            )
+            seg_counter += 1
+
+    obs_arr = np.asarray(all_obs, dtype=np.float32)
+    move_arr = np.asarray(all_moves, dtype=np.int64)
+    verb_arr = np.asarray(all_verbs, dtype=np.int64)
+    mask_arr = np.asarray(all_masks, dtype=np.uint8)
+    weight_arr = np.asarray(all_weights, dtype=np.float32)
+    seg_id_arr = np.asarray(all_seg_ids, dtype=np.int32)
+    seg_win_arr = np.asarray(all_seg_wins, dtype=np.uint8)
+
+    if not np.all(np.isfinite(obs_arr)):
+        raise RuntimeError("Non-finite value produced while parsing human demos!")
+
+    verb_counts = {
+        VERB_NAMES[v]: int(np.sum(verb_arr == v)) for v in range(VERB_ACTIONS)
+    }
+    meta = {
+        "fingerprint": fp,
+        "obs_schema_hash": EXPECTED_OBS_SCHEMA_HASH,
+        "engine_fingerprint": EXPECTED_ENGINE_FINGERPRINT,
+        "num_files": len(files),
+        "num_segments": seg_counter,
+        "num_steps": int(obs_arr.shape[0]),
+        "ignored_verb_steps": int(np.sum(verb_arr < 0)),
+        "verb_counts": verb_counts,
+        "segments": seg_summary,
+    }
+
+    if cache_path is not None:
+        cp = Path(cache_path)
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            cp,
+            obs=obs_arr,
+            move_targets=move_arr,
+            verb_targets=verb_arr,
+            verb_masks=mask_arr,
+            weights=weight_arr,
+            seg_ids=seg_id_arr,
+            seg_is_win=seg_win_arr,
+            meta_json=np.array(json.dumps(meta)),
+        )
+
+    return HumanBCDataset(
+        obs=obs_arr,
+        move_targets=move_arr,
+        verb_targets=verb_arr,
+        verb_masks=mask_arr,
+        weights=weight_arr,
+        seg_ids=seg_id_arr,
+        seg_is_win=seg_win_arr,
+        meta=meta,
+    )
+
+
+if __name__ == "__main__":
+    ds = load_human_bc_dataset(force_rebuild=True)
+    print(f"Parsed {ds.meta['num_steps']} 10Hz steps across {ds.meta['num_segments']} segments ({ds.meta['num_files']} files)")
+    print(f"Ignored out-of-mask verb labels: {ds.meta['ignored_verb_steps']}")
+    print("Verb counts:")
+    for k, v in ds.meta["verb_counts"].items():
+        if v > 0:
+            print(f"  {k:24s}: {v}")
+    print("Segments:")
+    for s in ds.meta["segments"]:
+        print(f"  seg {s['seg_id']:2d} | {s['file']:12s}#{s['sub_seg']} | steps={s['steps']:4d} | win={str(s['is_win']):5s} | verbs={s['non_none_verbs']:3d} | ignored={s['masked_ignored']:2d}")

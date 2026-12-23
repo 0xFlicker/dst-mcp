@@ -1,0 +1,595 @@
+"""Zero-copy ctypes bridge to the Rust `libdst_ag_sim` cdylib vectorized arena simulator."""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence
+
+import numpy as np
+
+from . import (
+    CRITIC_EXTRA_DIM,
+    EXPECTED_ENGINE_FINGERPRINT,
+    EXPECTED_OBS_SCHEMA_HASH,
+    FFI_ABI_VERSION,
+    MOVE_ACTIONS,
+    OBS_DIM,
+    VERB_ACTIONS,
+)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _default_lib_path() -> Path:
+    if sys.platform == "darwin":
+        name = "libdst_ag_sim.dylib"
+    elif sys.platform.startswith("win"):
+        name = "dst_ag_sim.dll"
+    else:
+        name = "libdst_ag_sim.so"
+    return _repo_root() / "sim" / "dst-ag-sim" / "target" / "release" / name
+
+
+class CSimConfig(ctypes.Structure):
+    _fields_ = [
+        ("randomize", ctypes.c_uint8),
+        ("spawn_ruins_nightmare", ctypes.c_uint8),
+        ("torch_skill", ctypes.c_uint8),
+        ("spawn_spiders", ctypes.c_uint8),
+        ("require_chest_open", ctypes.c_uint8),
+        ("auto_reset", ctypes.c_uint8),
+        ("_pad", ctypes.c_uint8 * 2),
+        ("max_ticks", ctypes.c_uint32),
+        ("pillar_jitter", ctypes.c_float),
+        ("rtt_mean_ms", ctypes.c_float),
+        ("rtt_jitter_ms", ctypes.c_float),
+        ("rtt_min_ms", ctypes.c_float),
+        ("rtt_max_ms", ctypes.c_float),
+        ("dense_reward_scale", ctypes.c_float),
+    ]
+
+
+class CEpisodeStats(ctypes.Structure):
+    _fields_ = [
+        ("finished", ctypes.c_uint8),
+        ("outcome", ctypes.c_uint8),
+        ("entered_phase2", ctypes.c_uint8),
+        ("spiders_enabled", ctypes.c_uint8),
+        ("sim_secs", ctypes.c_float),
+        ("episode_return", ctypes.c_float),
+        ("ag_damage", ctypes.c_float),
+        ("ag_hp_end", ctypes.c_float),
+        ("wilson_hp_end", ctypes.c_float),
+        ("wilson_san_end", ctypes.c_float),
+        ("lantern_pct_end", ctypes.c_float),
+        ("ag_hits_landed", ctypes.c_uint32),
+        ("column_stuns", ctypes.c_uint32),
+        ("leap_stuns", ctypes.c_uint32),
+        ("shadow_kills", ctypes.c_uint32),
+        ("spider_kills", ctypes.c_uint32),
+        ("ag_hits_taken", ctypes.c_uint32),
+        ("shadow_hits_taken", ctypes.c_uint32),
+        ("spider_hits_taken", ctypes.c_uint32),
+        ("cavein_hits_taken", ctypes.c_uint32),
+        ("tentacle_hits_taken", ctypes.c_uint32),
+        ("charlie_hits", ctypes.c_uint32),
+        ("verbs_issued", ctypes.c_uint32),
+        ("verbs_ok", ctypes.c_uint32),
+        ("takeovers", ctypes.c_uint32),
+        ("hats_left", ctypes.c_uint32),
+        ("bulbs_left", ctypes.c_uint32),
+        ("torches_left", ctypes.c_uint32),
+        ("glows_left", ctypes.c_uint32),
+        ("blues_left", ctypes.c_uint32),
+        ("grass_left", ctypes.c_uint32),
+        ("twigs_left", ctypes.c_uint32),
+        ("skins_left", ctypes.c_uint32),
+        ("seed", ctypes.c_uint64),
+    ]
+
+
+@dataclass
+class SimConfigSpec:
+    randomize: bool = False
+    spawn_ruins_nightmare: bool = False
+    torch_skill: bool = True
+    spawn_spiders: bool = True
+    require_chest_open: bool = True
+    auto_reset: bool = True
+    max_ticks: int = 0
+    pillar_jitter: float = -1.0
+    rtt_mean_ms: float = -1.0
+    rtt_jitter_ms: float = -1.0
+    rtt_min_ms: float = -1.0
+    rtt_max_ms: float = -1.0
+    dense_reward_scale: float = 1.0
+
+    def to_c(self) -> CSimConfig:
+        return CSimConfig(
+            randomize=1 if self.randomize else 0,
+            spawn_ruins_nightmare=1 if self.spawn_ruins_nightmare else 0,
+            torch_skill=1 if self.torch_skill else 0,
+            spawn_spiders=1 if self.spawn_spiders else 0,
+            require_chest_open=1 if self.require_chest_open else 0,
+            auto_reset=1 if self.auto_reset else 0,
+            _pad=(ctypes.c_uint8 * 2)(0, 0),
+            max_ticks=int(self.max_ticks),
+            pillar_jitter=float(self.pillar_jitter),
+            rtt_mean_ms=float(self.rtt_mean_ms),
+            rtt_jitter_ms=float(self.rtt_jitter_ms),
+            rtt_min_ms=float(self.rtt_min_ms),
+            rtt_max_ms=float(self.rtt_max_ms),
+            dense_reward_scale=float(self.dense_reward_scale),
+        )
+
+
+_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
+
+
+def load_sim_lib(lib_path: Optional[Path] = None) -> ctypes.CDLL:
+    path = Path(lib_path) if lib_path is not None else _default_lib_path()
+    path = path.resolve()
+    if path in _LIB_CACHE:
+        return _LIB_CACHE[path]
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Compiled Rust simulator library not found at {path}. "
+            "Build it with: cargo build --release --manifest-path sim/dst-ag-sim/Cargo.toml"
+        )
+    lib = ctypes.CDLL(str(path))
+
+    # Schema & ABI lock symbols
+    lib.dst_sim_abi_version.restype = ctypes.c_uint32
+    lib.dst_sim_obs_dim.restype = ctypes.c_uint32
+    lib.dst_sim_critic_extra_dim.restype = ctypes.c_uint32
+    lib.dst_sim_move_actions.restype = ctypes.c_uint32
+    lib.dst_sim_verb_actions.restype = ctypes.c_uint32
+    lib.dst_sim_obs_schema_hash.restype = ctypes.c_uint64
+    lib.dst_sim_engine_fingerprint.restype = ctypes.c_uint64
+
+    abi = lib.dst_sim_abi_version()
+    obs_dim = lib.dst_sim_obs_dim()
+    c_dim = lib.dst_sim_critic_extra_dim()
+    m_act = lib.dst_sim_move_actions()
+    v_act = lib.dst_sim_verb_actions()
+    obs_hash = lib.dst_sim_obs_schema_hash()
+    eng_fp = lib.dst_sim_engine_fingerprint()
+
+    if abi != FFI_ABI_VERSION:
+        raise RuntimeError(f"dst-ag-sim ABI mismatch: lib={abi} expected={FFI_ABI_VERSION}")
+    if (obs_dim, c_dim, m_act, v_act) != (OBS_DIM, CRITIC_EXTRA_DIM, MOVE_ACTIONS, VERB_ACTIONS):
+        raise RuntimeError(
+            f"dst-ag-sim dim mismatch: lib=({obs_dim},{c_dim},{m_act},{v_act}) "
+            f"expected=({OBS_DIM},{CRITIC_EXTRA_DIM},{MOVE_ACTIONS},{VERB_ACTIONS})"
+        )
+    if obs_hash != EXPECTED_OBS_SCHEMA_HASH or eng_fp != EXPECTED_ENGINE_FINGERPRINT:
+        raise RuntimeError(
+            f"Truth Gate #6 SHA lock mismatch! "
+            f"lib=(obs_schema={obs_hash:016x}, fingerprint={eng_fp:016x}) vs "
+            f"expected=(obs_schema={EXPECTED_OBS_SCHEMA_HASH:016x}, fingerprint={EXPECTED_ENGINE_FINGERPRINT:016x}). "
+            "Rebuild libdst_ag_sim or update pinned hashes intentionally."
+        )
+
+    # VecEnv signatures
+    lib.dst_vec_env_create.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(CSimConfig)]
+    lib.dst_vec_env_create.restype = ctypes.c_void_p
+
+    lib.dst_vec_env_destroy.argtypes = [ctypes.c_void_p]
+    lib.dst_vec_env_destroy.restype = None
+
+    lib.dst_vec_env_set_dense_reward_scale.argtypes = [ctypes.c_void_p, ctypes.c_float]
+    lib.dst_vec_env_set_dense_reward_scale.restype = ctypes.c_int32
+
+    lib.dst_vec_env_reset.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.dst_vec_env_reset.restype = ctypes.c_int32
+
+    lib.dst_vec_env_step.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(CEpisodeStats),
+    ]
+    lib.dst_vec_env_step.restype = ctypes.c_int32
+
+    lib.dst_vec_env_get_stats.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(CEpisodeStats)]
+    lib.dst_vec_env_get_stats.restype = ctypes.c_int32
+
+    # Scripted baseline signatures
+    lib.dst_baseline_create.argtypes = []
+    lib.dst_baseline_create.restype = ctypes.c_void_p
+    lib.dst_baseline_destroy.argtypes = [ctypes.c_void_p]
+    lib.dst_baseline_destroy.restype = None
+    lib.dst_baseline_reset.argtypes = [ctypes.c_void_p]
+    lib.dst_baseline_reset.restype = ctypes.c_int32
+    lib.dst_baseline_act.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.dst_baseline_act.restype = ctypes.c_int32
+
+    # Replay recorder signatures
+    lib.dst_replay_create.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
+    lib.dst_replay_create.restype = ctypes.c_void_p
+    lib.dst_replay_destroy.argtypes = [ctypes.c_void_p]
+    lib.dst_replay_destroy.restype = None
+    lib.dst_replay_capture.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.dst_replay_capture.restype = ctypes.c_int32
+    lib.dst_replay_record_event.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.dst_replay_record_event.restype = ctypes.c_int32
+    lib.dst_replay_write.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.dst_replay_write.restype = ctypes.c_int32
+
+    _LIB_CACHE[path] = lib
+    return lib
+
+
+def episode_stats_to_dict(st: CEpisodeStats) -> dict:
+    return {
+        "finished": bool(st.finished),
+        "outcome": int(st.outcome),
+        "entered_phase2": bool(st.entered_phase2),
+        "spiders_enabled": bool(st.spiders_enabled),
+        "sim_secs": float(st.sim_secs),
+        "episode_return": float(st.episode_return),
+        "ag_damage": float(st.ag_damage),
+        "ag_hp_end": float(st.ag_hp_end),
+        "wilson_hp_end": float(st.wilson_hp_end),
+        "wilson_san_end": float(st.wilson_san_end),
+        "lantern_pct_end": float(st.lantern_pct_end),
+        "ag_hits_landed": int(st.ag_hits_landed),
+        "column_stuns": int(st.column_stuns),
+        "leap_stuns": int(st.leap_stuns),
+        "shadow_kills": int(st.shadow_kills),
+        "spider_kills": int(st.spider_kills),
+        "ag_hits_taken": int(st.ag_hits_taken),
+        "shadow_hits_taken": int(st.shadow_hits_taken),
+        "spider_hits_taken": int(st.spider_hits_taken),
+        "cavein_hits_taken": int(st.cavein_hits_taken),
+        "tentacle_hits_taken": int(st.tentacle_hits_taken),
+        "charlie_hits": int(st.charlie_hits),
+        "verbs_issued": int(st.verbs_issued),
+        "verbs_ok": int(st.verbs_ok),
+        "takeovers": int(st.takeovers),
+        "hats_left": int(st.hats_left),
+        "bulbs_left": int(st.bulbs_left),
+        "torches_left": int(st.torches_left),
+        "glows_left": int(st.glows_left),
+        "blues_left": int(st.blues_left),
+        "grass_left": int(st.grass_left),
+        "twigs_left": int(st.twigs_left),
+        "skins_left": int(st.skins_left),
+        "seed": int(st.seed),
+    }
+
+
+class ArenaVecEnv:
+    """High-throughput vectorized Rust Ancient Guardian arena environment."""
+
+    def __init__(
+        self,
+        num_envs: int,
+        num_threads: int = 8,
+        config: Optional[SimConfigSpec] = None,
+        with_critic_extra: bool = True,
+        lib_path: Optional[Path] = None,
+    ) -> None:
+        self.lib = load_sim_lib(lib_path)
+        self.num_envs = int(num_envs)
+        self.num_threads = int(num_threads)
+        self.config = config if config is not None else SimConfigSpec()
+        self.with_critic_extra = bool(with_critic_extra)
+
+        c_cfg = self.config.to_c()
+        self._handle = self.lib.dst_vec_env_create(
+            ctypes.c_uint32(self.num_envs),
+            ctypes.c_uint32(self.num_threads),
+            ctypes.byref(c_cfg),
+        )
+        if not self._handle:
+            raise RuntimeError(f"dst_vec_env_create failed for num_envs={num_envs}, cfg={self.config}")
+
+        # Pre-allocated contiguous zero-copy buffers
+        self.obs = np.zeros((self.num_envs, OBS_DIM), dtype=np.float32)
+        self.critic_extra = (
+            np.zeros((self.num_envs, CRITIC_EXTRA_DIM), dtype=np.float32)
+            if self.with_critic_extra
+            else None
+        )
+        self.move_mask = np.zeros((self.num_envs, MOVE_ACTIONS), dtype=np.uint8)
+        self.verb_mask = np.zeros((self.num_envs, VERB_ACTIONS), dtype=np.uint8)
+        self.rewards = np.zeros((self.num_envs,), dtype=np.float32)
+        self.dones = np.zeros((self.num_envs,), dtype=np.uint8)
+        self.outcomes = np.zeros((self.num_envs,), dtype=np.uint8)
+        self._stats_buf = (CEpisodeStats * self.num_envs)()
+        self._seeds_buf = np.zeros((self.num_envs,), dtype=np.uint64)
+        self._move_in = np.zeros((self.num_envs,), dtype=np.uint8)
+        self._verb_in = np.zeros((self.num_envs,), dtype=np.uint8)
+
+    def _critic_ptr(self):
+        if self.critic_extra is None:
+            return ctypes.POINTER(ctypes.c_float)()
+        return self.critic_extra.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+    def set_dense_reward_scale(self, scale: float) -> None:
+        if not self._handle:
+            raise RuntimeError("ArenaVecEnv is closed")
+        rc = self.lib.dst_vec_env_set_dense_reward_scale(self._handle, ctypes.c_float(scale))
+        if rc != 0:
+            raise RuntimeError(f"dst_vec_env_set_dense_reward_scale({scale}) failed: rc={rc}")
+
+    def reset(self, seeds: Sequence[int] | np.ndarray) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray]:
+        if not self._handle:
+            raise RuntimeError("ArenaVecEnv is closed")
+        arr = np.asarray(seeds, dtype=np.uint64)
+        if arr.shape != (self.num_envs,):
+            raise ValueError(f"Expected {self.num_envs} seeds, got shape {arr.shape}")
+        np.copyto(self._seeds_buf, arr)
+        rc = self.lib.dst_vec_env_reset(
+            self._handle,
+            self._seeds_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._critic_ptr(),
+            self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"dst_vec_env_reset failed: rc={rc}")
+        return self.obs, self.critic_extra, self.move_mask, self.verb_mask
+
+    def step(
+        self,
+        moves: np.ndarray | Sequence[int],
+        verbs: np.ndarray | Sequence[int],
+        collect_stats: bool = True,
+    ) -> tuple[
+        np.ndarray,
+        Optional[np.ndarray],
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        list[dict],
+    ]:
+        if not self._handle:
+            raise RuntimeError("ArenaVecEnv is closed")
+        m_arr = np.asarray(moves, dtype=np.uint8)
+        v_arr = np.asarray(verbs, dtype=np.uint8)
+        if m_arr.shape != (self.num_envs,) or v_arr.shape != (self.num_envs,):
+            raise ValueError(f"Action shapes must be ({self.num_envs},), got {m_arr.shape}, {v_arr.shape}")
+        np.copyto(self._move_in, m_arr)
+        np.copyto(self._verb_in, v_arr)
+
+        stats_ptr = self._stats_buf if collect_stats else ctypes.POINTER(CEpisodeStats)()
+        rc = self.lib.dst_vec_env_step(
+            self._handle,
+            self._move_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._verb_in.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._critic_ptr(),
+            self.rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self.dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.outcomes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.move_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.verb_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            stats_ptr,
+        )
+        if rc != 0:
+            raise RuntimeError(f"dst_vec_env_step failed: rc={rc}")
+
+        finished_stats: list[dict] = []
+        if collect_stats and np.any(self.dones):
+            done_indices = np.nonzero(self.dones)[0]
+            for idx in done_indices:
+                st = self._stats_buf[int(idx)]
+                if st.finished:
+                    d = episode_stats_to_dict(st)
+                    d["env_idx"] = int(idx)
+                    finished_stats.append(d)
+
+        return (
+            self.obs,
+            self.critic_extra,
+            self.rewards,
+            self.dones,
+            self.outcomes,
+            self.move_mask,
+            self.verb_mask,
+            finished_stats,
+        )
+
+    def get_stats(self, env_idx: int) -> dict:
+        if not self._handle:
+            raise RuntimeError("ArenaVecEnv is closed")
+        st = CEpisodeStats()
+        rc = self.lib.dst_vec_env_get_stats(self._handle, ctypes.c_uint32(env_idx), ctypes.byref(st))
+        if rc != 0:
+            raise RuntimeError(f"dst_vec_env_get_stats({env_idx}) failed: rc={rc}")
+        return episode_stats_to_dict(st)
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self.lib.dst_vec_env_destroy(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "ArenaVecEnv":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class ScriptedBaselineBatch:
+    """Batch of stateful Rust ScriptedBaseline agents for Behavior Runner comparison."""
+
+    def __init__(self, num_envs: int, lib_path: Optional[Path] = None) -> None:
+        self.lib = load_sim_lib(lib_path)
+        self.num_envs = int(num_envs)
+        self._handles = [self.lib.dst_baseline_create() for _ in range(self.num_envs)]
+        if any(not h for h in self._handles):
+            self.close()
+            raise RuntimeError("dst_baseline_create failed")
+
+    def reset_env(self, idx: int) -> None:
+        rc = self.lib.dst_baseline_reset(self._handles[idx])
+        if rc != 0:
+            raise RuntimeError(f"dst_baseline_reset failed: rc={rc}")
+
+    def act_batch(self, obs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        obs_c = np.ascontiguousarray(obs, dtype=np.float32)
+        moves = np.zeros((self.num_envs,), dtype=np.uint8)
+        verbs = np.zeros((self.num_envs,), dtype=np.uint8)
+        mv = ctypes.c_uint8(0)
+        vb = ctypes.c_uint8(0)
+        for i in range(self.num_envs):
+            row_ptr = obs_c[i].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            rc = self.lib.dst_baseline_act(self._handles[i], row_ptr, ctypes.byref(mv), ctypes.byref(vb))
+            if rc != 0:
+                raise RuntimeError(f"dst_baseline_act failed at {i}: rc={rc}")
+            moves[i] = mv.value
+            verbs[i] = vb.value
+        return moves, verbs
+
+    def close(self) -> None:
+        for h in getattr(self, "_handles", []):
+            if h:
+                self.lib.dst_baseline_destroy(h)
+        self._handles = []
+
+    def __enter__(self) -> "ScriptedBaselineBatch":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class ReplayRecorder:
+    """Records a live episode from `ArenaVecEnv` into the exact `SimReplay` JSON format for `sim/viewer/index.html`."""
+
+    def __init__(self, vec_env: ArenaVecEnv, env_idx: int, label: str) -> None:
+        self.vec_env = vec_env
+        self.env_idx = int(env_idx)
+        self.lib = vec_env.lib
+        b_label = label.encode("utf-8")
+        self._handle = self.lib.dst_replay_create(
+            vec_env._handle,
+            ctypes.c_uint32(self.env_idx),
+            b_label,
+            ctypes.c_size_t(len(b_label)),
+        )
+        if not self._handle:
+            raise RuntimeError(f"dst_replay_create failed for env_idx={env_idx}")
+
+    def capture(self, move_dir: int, verb: int, note: str = "") -> None:
+        b_note = note.encode("utf-8")
+        rc = self.lib.dst_replay_capture(
+            self._handle,
+            self.vec_env._handle,
+            ctypes.c_uint32(self.env_idx),
+            ctypes.c_uint8(move_dir),
+            ctypes.c_uint8(verb),
+            b_note,
+            ctypes.c_size_t(len(b_note)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"dst_replay_capture failed: rc={rc}")
+
+    def record_event(self, kind: str, detail: str) -> None:
+        bk = kind.encode("utf-8")
+        bd = detail.encode("utf-8")
+        rc = self.lib.dst_replay_record_event(
+            self._handle,
+            self.vec_env._handle,
+            ctypes.c_uint32(self.env_idx),
+            bk,
+            ctypes.c_size_t(len(bk)),
+            bd,
+            ctypes.c_size_t(len(bd)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"dst_replay_record_event failed: rc={rc}")
+
+    def write(self, outcome: str, path: Path | str) -> None:
+        bo = outcome.encode("utf-8")
+        bp = str(path).encode("utf-8")
+        rc = self.lib.dst_replay_write(
+            self._handle,
+            bo,
+            ctypes.c_size_t(len(bo)),
+            bp,
+            ctypes.c_size_t(len(bp)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"dst_replay_write({path}) failed: rc={rc}")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self.lib.dst_replay_destroy(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "ReplayRecorder":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

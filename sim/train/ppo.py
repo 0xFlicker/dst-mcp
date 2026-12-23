@@ -1,0 +1,614 @@
+"""Vectorized CTDE Omni-Critic PPO trainer for `dst-ag-sim`.
+
+Supports BOTH:
+- **BC-kickstarted PPO** (`--init-bc <ckpt.pt>`): critic-only warmup + brief decaying
+  Forward-KL tether (`kl -> 0`) + surgical logit unburying -> untethered outcome RL.
+- **From-scratch PPO** (`--from-scratch`): orthogonal init, `kl = 0`, direct outcome RL.
+
+Actor strictly observes the 196-float client-visible obs vector; training-only
+Omni-Critic additionally observes the 16-float privileged `critic_extra` state.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import time
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from . import (
+    CRITIC_EXTRA_DIM,
+    MOVE_ACTIONS,
+    OBS_DIM,
+    OUTCOME_NAMES,
+    TRAIN_SEED_BASE,
+    VERB_ACTIONS,
+)
+from .env import ArenaVecEnv, SimConfigSpec
+from .eval import export_policy_replay, run_behavior_runner
+from .model import ActorCritic, load_checkpoint, masked_logits, save_checkpoint
+
+
+def _compute_gae(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    dones: torch.Tensor,
+    last_values: torch.Tensor,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute Generalized Advantage Estimation over `[T, N]` tensors."""
+    T, N = rewards.shape
+    advantages = torch.zeros((T, N), dtype=torch.float32, device=rewards.device)
+    last_gae = torch.zeros((N,), dtype=torch.float32, device=rewards.device)
+    for t in reversed(range(T)):
+        next_nonterminal = 1.0 - dones[t]
+        next_val = last_values if t == T - 1 else values[t + 1]
+        delta = rewards[t] + gamma * next_val * next_nonterminal - values[t]
+        last_gae = delta + gamma * gae_lambda * next_nonterminal * last_gae
+        advantages[t] = last_gae
+    returns = advantages + values
+    return advantages, returns
+
+
+def train_ppo(
+    run_name: str,
+    init_bc: Optional[str] = None,
+    init_ckpt: Optional[str] = None,
+    arch: str = "gru",
+    hidden_dim: int = 256,
+    total_steps: int = 20_000_000,
+    num_envs: int = 256,
+    num_threads: int = 8,
+    rollout_len: int = 128,
+    ppo_epochs: int = 4,
+    num_minibatches: int = 8,
+    lr: float = 3e-4,
+    lr_end: float = 5e-5,
+    gamma: float = 0.998,
+    gae_lambda: float = 0.95,
+    clip_coef: float = 0.2,
+    vf_coef: float = 0.5,
+    ent_move_coef: float = 0.006,
+    ent_verb_coef: float = 0.004,
+    ent_end_mult: float = 0.35,
+    max_grad_norm: float = 0.5,
+    critic_warmup_updates: int = 12,
+    kl_init_coef: float = 0.02,
+    kl_decay_frac: float = 0.12,
+    step_penalty: float = 0.0015,
+    hp_loss_coef: float = 0.025,
+    dmg_scale: float = 2.5,
+    dmg_scale_end: float = 0.5,
+    adaptive_anneal_win: float = 0.40,
+    win_bonus: float = 20.0,
+    death_pen: float = -5.0,
+    timeout_pen: float = -6.0,
+    ag_kill_bonus: float = 3.0,
+    unbury_bias: float = -2.0,
+    eval_every: int = 40,
+    eval_seeds: int = 25,
+    seed: int = 101,
+    out_dir: Path | str = Path(".local/train/ppo"),
+    device_str: str = "cpu",
+    torch_threads: int = 8,
+    spawn_ruins_nightmare: bool = False,
+) -> Path:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    if device_str == "cpu" and torch_threads > 0:
+        torch.set_num_threads(torch_threads)
+    device = torch.device(device_str)
+
+    run_dir = Path(out_dir) / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = run_dir / "metrics.jsonl"
+
+    bc_ref_actor = None
+    if init_ckpt:
+        model, ckpt_meta = load_checkpoint(init_ckpt, device=device, load_critic=True)
+        arch = model.arch
+        hidden_dim = model.hidden_dim
+        critic_warmup_updates = 0
+        kl_init_coef = 0.0
+        print(f"[PPO:{run_name}] Resumed checkpoint {init_ckpt} (arch={arch}, hidden={hidden_dim})")
+    elif init_bc:
+        model, bc_meta = load_checkpoint(init_bc, device=device, load_critic=False)
+        arch = model.arch
+        hidden_dim = model.hidden_dim
+        unburied = model.actor.unbury_verb_biases(min_bias=unbury_bias)
+        print(
+            f"[PPO:{run_name}] Loaded BC init {init_bc} (arch={arch}, hidden={hidden_dim}, "
+            f"unburied_verb_biases={unburied})"
+        )
+        if kl_init_coef > 0.0:
+            bc_ref_actor = copy.deepcopy(model.actor).to(device)
+            bc_ref_actor.eval()
+            for p in bc_ref_actor.parameters():
+                p.requires_grad_(False)
+    else:
+        model = ActorCritic(hidden_dim=hidden_dim, arch=arch).to(device)
+        critic_warmup_updates = 0
+        kl_init_coef = 0.0
+        print(f"[PPO:{run_name}] Scratch init (arch={arch}, hidden={hidden_dim})")
+
+    batch_steps = num_envs * rollout_len
+    num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
+    assert num_envs % num_minibatches == 0, f"num_envs ({num_envs}) must be divisible by num_minibatches ({num_minibatches})"
+    envs_per_mb = num_envs // num_minibatches
+
+    actor_opt = torch.optim.Adam(model.actor.parameters(), lr=lr, eps=1e-5)
+    critic_opt = torch.optim.Adam(model.critic.parameters(), lr=lr * 1.5, eps=1e-5)
+
+    train_cfg = SimConfigSpec(
+        randomize=True,
+        spawn_ruins_nightmare=spawn_ruins_nightmare,
+        torch_skill=True,
+        spawn_spiders=True,  # Under randomize=True, Rust samples 50/50 spiders ON/OFF per episode
+        require_chest_open=True,
+        auto_reset=True,
+        dense_reward_scale=1.0,  # Keep raw Rust dense deltas intact; scale cleanly in train_rew below
+    )
+
+    # Pre-allocate rollout tensors on device
+    b_obs = torch.zeros((rollout_len, num_envs, OBS_DIM), dtype=torch.float32, device=device)
+    b_extra = torch.zeros((rollout_len, num_envs, CRITIC_EXTRA_DIM), dtype=torch.float32, device=device)
+    b_mm = torch.zeros((rollout_len, num_envs, MOVE_ACTIONS), dtype=torch.uint8, device=device)
+    b_vm = torch.zeros((rollout_len, num_envs, VERB_ACTIONS), dtype=torch.uint8, device=device)
+    b_mact = torch.zeros((rollout_len, num_envs), dtype=torch.int64, device=device)
+    b_vact = torch.zeros((rollout_len, num_envs), dtype=torch.int64, device=device)
+    b_logp = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
+    b_val = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
+    b_rew = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
+    b_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
+    b_prev_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
+
+    best_score = (-1.0, -1.0, -1.0)  # (win_rate, ag_kill_rate, mean_ag_dmg)
+    best_ckpt = run_dir / "best.pt"
+    latest_ckpt = run_dir / "latest.pt"
+
+    recent_eps: list[dict] = []
+    t_start = time.perf_counter()
+    global_steps = 0
+
+    with ArenaVecEnv(
+        num_envs=num_envs,
+        num_threads=num_threads,
+        config=train_cfg,
+        with_critic_extra=True,
+    ) as env:
+        init_seeds = np.arange(
+            TRAIN_SEED_BASE + seed * 10_000,
+            TRAIN_SEED_BASE + seed * 10_000 + num_envs,
+            dtype=np.uint64,
+        )
+        obs_np, extra_np, mm_np, vm_np = env.reset(init_seeds)
+        assert extra_np is not None
+
+        h_actor = model.actor.init_hidden(num_envs, device)
+        h_critic = model.critic.init_hidden(num_envs, device)
+        h_ref = bc_ref_actor.init_hidden(num_envs, device) if bc_ref_actor is not None else None
+        prev_done = torch.zeros((num_envs,), dtype=torch.float32, device=device)
+        prev_ag_dead = np.zeros((num_envs,), dtype=bool)
+        cur_dmg_scale = float(dmg_scale)
+        anneal_unlocked = False
+
+        # Light episode-phase stagger (0..120 steps across envs) so parallel envs desync naturally
+        stagger_rng = np.random.default_rng(seed + 777)
+        for s_i in range(60):
+            active_m = (np.arange(num_envs) % 60) > s_i
+            mv_s = np.where(active_m, stagger_rng.integers(0, MOVE_ACTIONS, size=num_envs), 0).astype(np.uint8)
+            vb_s = np.zeros((num_envs,), dtype=np.uint8)
+            obs_np, extra_np, _, d_s, _, mm_np, vm_np, _ = env.step(mv_s, vb_s, collect_stats=False)
+            assert extra_np is not None
+        prev_hp = (obs_np[:, 0] * 150.0).astype(np.float32).copy()
+
+        print(
+            f"[PPO:{run_name}] Starting {num_updates} updates ({num_updates * batch_steps:,} env-steps, "
+            f"N={num_envs}, T={rollout_len}, threads={num_threads}, torch_threads={torch.get_num_threads()})"
+        )
+
+        for upd in range(1, num_updates + 1):
+            frac = (upd - 1) / max(1, num_updates - 1)
+            cur_lr = lr + (lr_end - lr) * frac
+            for pg in actor_opt.param_groups:
+                pg["lr"] = cur_lr
+            for pg in critic_opt.param_groups:
+                pg["lr"] = cur_lr * 1.5
+
+            # Adaptive outcome annealing: keep full AG damage signal until policy enters the winning basin
+            # (val_win_rate >= adaptive_anneal_win), then gently shift focus toward pure ChestOpened outcome.
+            if anneal_unlocked:
+                cur_dmg_scale = max(dmg_scale_end, cur_dmg_scale * 0.992)
+
+            ent_mult = 1.0 + (ent_end_mult - 1.0) * frac
+            cur_ent_m = ent_move_coef * ent_mult
+            cur_ent_v = ent_verb_coef * ent_mult
+            cur_kl = (
+                kl_init_coef * max(0.0, 1.0 - frac / max(1e-6, kl_decay_frac))
+                if (bc_ref_actor is not None and kl_init_coef > 0.0)
+                else 0.0
+            )
+            in_critic_warmup = upd <= critic_warmup_updates
+
+            init_ha = h_actor.detach().clone() if h_actor is not None else None
+            init_hc = h_critic.detach().clone() if h_critic is not None else None
+            init_href = h_ref.detach().clone() if (h_ref is not None and cur_kl > 0.0) else None
+
+            t_roll0 = time.perf_counter()
+            model.eval()
+            for t in range(rollout_len):
+                obs_t = torch.from_numpy(obs_np).to(device)
+                extra_t = torch.from_numpy(extra_np).to(device)
+                mm_t = torch.from_numpy(mm_np).to(device)
+                vm_t = torch.from_numpy(vm_np).to(device)
+
+                if h_actor is not None:
+                    reset_m = (1.0 - prev_done).view(1, num_envs, 1)
+                    h_actor = h_actor * reset_m
+                    h_critic = h_critic * reset_m
+                    if h_ref is not None and cur_kl > 0.0:
+                        h_ref = h_ref * reset_m
+
+                b_obs[t] = obs_t
+                b_extra[t] = extra_t
+                b_mm[t] = mm_t
+                b_vm[t] = vm_t
+                b_prev_done[t] = prev_done
+
+                m_act, v_act, logp, val, h_actor, h_critic = model.rollout_step(
+                    obs_t, extra_t, mm_t, vm_t, h_actor, h_critic
+                )
+                if bc_ref_actor is not None and h_ref is not None and cur_kl > 0.0:
+                    with torch.no_grad():
+                        _, _, h_ref = bc_ref_actor.forward_step(obs_t, h_ref)
+                b_mact[t] = m_act
+                b_vact[t] = v_act
+                b_logp[t] = logp
+                b_val[t] = val
+
+                obs_np, extra_np, rew_np, done_np, out_np, mm_np, vm_np, done_stats = env.step(
+                    m_act.cpu().numpy().astype(np.uint8),
+                    v_act.cpu().numpy().astype(np.uint8),
+                    collect_stats=True,
+                )
+                assert extra_np is not None
+
+                # Exact algebraic decomposition of Rust step reward (preserves engine fingerprint & Truth Gate):
+                # rew_np = -0.0005 + dense_rust + term_rust, where dense_rust = 5*dmg_delta/10000 + 0.05*sh_kills.
+                is_done = done_np != 0
+                is_win = is_done & ((out_np == 1) | (out_np == 2))
+                is_timeout = is_done & (out_np == 4)
+                is_death = is_done & (out_np == 3)
+                term_rust = np.where(is_done, np.where(is_win, 10.0, -10.0), 0.0).astype(np.float32)
+                dense_rust = np.maximum(0.0, rew_np - term_rust + 0.0005).astype(np.float32)
+
+                # Non-farmable HP-loss discipline: penalize only HP lost (never reward healing).
+                cur_hp = (obs_np[:, 0] * 150.0).astype(np.float32)
+                hp_lost = np.where(
+                    is_death,
+                    prev_hp,
+                    np.where(is_done, 0.0, np.maximum(0.0, prev_hp - cur_hp)),
+                ).astype(np.float32)
+                prev_hp = cur_hp.copy()
+
+                # One-time HWM milestone when AG dies (bridges 3s chest-spawn window before +win_bonus).
+                ag_dead_now = (~is_done) & (extra_np[:, 1] > 0.5)
+                kill_bonus = np.where(ag_dead_now & (~prev_ag_dead), ag_kill_bonus, 0.0).astype(np.float32)
+                prev_ag_dead = np.where(is_done, False, prev_ag_dead | ag_dead_now)
+
+                term_train = np.where(
+                    is_win,
+                    win_bonus,
+                    np.where(is_timeout, timeout_pen, np.where(is_death, death_pen, 0.0)),
+                ).astype(np.float32)
+                train_rew = (
+                    -step_penalty
+                    - hp_loss_coef * hp_lost
+                    + cur_dmg_scale * dense_rust
+                    + kill_bonus
+                    + term_train
+                ).astype(np.float32)
+
+                b_rew[t] = torch.from_numpy(train_rew).to(device)
+                done_f = torch.from_numpy(done_np.astype(np.float32)).to(device)
+                b_done[t] = done_f
+                prev_done = done_f
+                if done_stats:
+                    recent_eps.extend(done_stats)
+                    if len(recent_eps) > 400:
+                        recent_eps = recent_eps[-400:]
+
+            global_steps += batch_steps
+            t_roll = time.perf_counter() - t_roll0
+
+            # Bootstrap final value
+            with torch.no_grad():
+                obs_last = torch.from_numpy(obs_np).to(device)
+                extra_last = torch.from_numpy(extra_np).to(device)
+                hc_boot = h_critic
+                if hc_boot is not None:
+                    hc_boot = hc_boot * (1.0 - prev_done).view(1, num_envs, 1)
+                last_val, _ = model.critic.forward_step(obs_last, extra_last, hc_boot)
+                advantages, returns = _compute_gae(b_rew, b_val, b_done, last_val, gamma, gae_lambda)
+
+            # PPO Update
+            t_upd0 = time.perf_counter()
+            model.train()
+            pg_losses = []
+            vf_losses = []
+            ent_ms = []
+            ent_vs = []
+            kls_approx = []
+            bc_kls = []
+
+            for _ in range(ppo_epochs):
+                env_perm = torch.randperm(num_envs, device=device)
+                for mb in range(num_minibatches):
+                    idx = env_perm[mb * envs_per_mb : (mb + 1) * envs_per_mb]
+                    mb_obs = b_obs[:, idx]
+                    mb_extra = b_extra[:, idx]
+                    mb_pd = b_prev_done[:, idx]
+                    mb_mm = b_mm[:, idx]
+                    mb_vm = b_vm[:, idx]
+                    mb_mact = b_mact[:, idx]
+                    mb_vact = b_vact[:, idx]
+                    mb_old_logp = b_logp[:, idx]
+                    mb_old_val = b_val[:, idx]
+                    mb_adv = advantages[:, idx]
+                    mb_ret = returns[:, idx]
+                    mb_ha = init_ha[:, idx].contiguous() if init_ha is not None else None
+                    mb_hc = init_hc[:, idx].contiguous() if init_hc is not None else None
+                    mb_href = init_href[:, idx].contiguous() if init_href is not None else None
+
+                    if in_critic_warmup:
+                        new_val, _ = model.critic.forward_sequence(mb_obs, mb_extra, mb_pd, mb_hc)
+                        vf_loss = F.smooth_l1_loss(new_val, mb_ret, beta=2.0)
+                        critic_opt.zero_grad(set_to_none=True)
+                        vf_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(model.critic.parameters(), max_grad_norm)
+                        critic_opt.step()
+                        vf_losses.append(float(vf_loss.item()))
+                        continue
+
+                    new_logp, ent_m, ent_v, new_val, m_lp_all, v_lp_all = model.evaluate_sequences(
+                        mb_obs, mb_extra, mb_pd, mb_mm, mb_vm, mb_mact, mb_vact, mb_ha, mb_hc
+                    )
+                    log_ratio = new_logp - mb_old_logp
+                    ratio = log_ratio.exp()
+                    with torch.no_grad():
+                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
+
+                    adv_norm = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                    pg1 = -adv_norm * ratio
+                    pg2 = -adv_norm * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+                    pg_loss = torch.max(pg1, pg2).mean()
+
+                    # Huber value loss for stability under +/-10 terminal rewards
+                    v_clipped = mb_old_val + torch.clamp(new_val - mb_old_val, -clip_coef * 5.0, clip_coef * 5.0)
+                    vf_loss_unclipped = F.smooth_l1_loss(new_val, mb_ret, beta=2.0, reduction="none")
+                    vf_loss_clipped = F.smooth_l1_loss(v_clipped, mb_ret, beta=2.0, reduction="none")
+                    vf_loss = torch.max(vf_loss_unclipped, vf_loss_clipped).mean()
+
+                    # Do not force random movement entropy while Wilson is busy crafting/eating/flinching
+                    # (`obs[..., 6] > 0.5`), otherwise stochastic move exploration aborts 1.1s crafts / 0.85s eats!
+                    not_busy = (mb_obs[..., 6] < 0.5).to(dtype=ent_m.dtype)
+                    ent_m_mean = (ent_m * not_busy).sum() / not_busy.sum().clamp_min(1.0)
+                    ent_v_mean = ent_v.mean()
+                    actor_loss = pg_loss - cur_ent_m * ent_m_mean - cur_ent_v * ent_v_mean
+
+                    bc_kl_val = 0.0
+                    if cur_kl > 0.0 and bc_ref_actor is not None:
+                        with torch.no_grad():
+                            ref_m, ref_v, _ = bc_ref_actor.forward_sequence(mb_obs, mb_pd, mb_href)
+                            ref_m_lp = F.log_softmax(masked_logits(ref_m, mb_mm), dim=-1)
+                            ref_v_lp = F.log_softmax(masked_logits(ref_v, mb_vm), dim=-1)
+                        # Forward KL: KL(pi_new || pi_bc) on legal actions
+                        kl_m = (m_lp_all.exp() * (m_lp_all - ref_m_lp)).sum(dim=-1).mean()
+                        kl_v = (v_lp_all.exp() * (v_lp_all - ref_v_lp)).sum(dim=-1).mean()
+                        bc_kl = kl_m + kl_v
+                        actor_loss = actor_loss + cur_kl * bc_kl
+                        bc_kl_val = float(bc_kl.item())
+
+                    actor_opt.zero_grad(set_to_none=True)
+                    critic_opt.zero_grad(set_to_none=True)
+                    (actor_loss + vf_coef * vf_loss).backward()
+                    torch.nn.utils.clip_grad_norm_(model.actor.parameters(), max_grad_norm)
+                    torch.nn.utils.clip_grad_norm_(model.critic.parameters(), max_grad_norm)
+                    actor_opt.step()
+                    critic_opt.step()
+
+                    pg_losses.append(float(pg_loss.item()))
+                    vf_losses.append(float(vf_loss.item()))
+                    ent_ms.append(float(ent_m_mean.item()))
+                    ent_vs.append(float(ent_v_mean.item()))
+                    kls_approx.append(float(approx_kl.item()))
+                    bc_kls.append(bc_kl_val)
+
+            t_upd = time.perf_counter() - t_upd0
+            total_dt = time.perf_counter() - t_start
+            sps = global_steps / max(1e-6, total_dt)
+            upd_sps = batch_steps / max(1e-6, t_roll + t_upd)
+
+            if upd == 1 or upd % 5 == 0 or upd == num_updates:
+                tr_n = len(recent_eps)
+                tr_win = 100.0 * sum(1 for e in recent_eps if e["outcome"] == 2) / max(1, tr_n)
+                tr_kill = 100.0 * sum(1 for e in recent_eps if e["ag_hp_end"] <= 0.0 or e["outcome"] in (1, 2)) / max(1, tr_n)
+                tr_p2 = 100.0 * sum(1 for e in recent_eps if e["entered_phase2"]) / max(1, tr_n)
+                tr_dmg = float(np.mean([e["ag_damage"] for e in recent_eps])) if tr_n else 0.0
+                tr_ret = float(np.mean([e["episode_return"] for e in recent_eps])) if tr_n else 0.0
+                tr_sec = float(np.mean([e["sim_secs"] for e in recent_eps])) if tr_n else 0.0
+                print(
+                    f"[{run_name}] upd {upd:4d}/{num_updates} | steps={global_steps:9,d} | "
+                    f"sps={upd_sps:7,.0f} (roll={t_roll:.2f}s upd={t_upd:.2f}s) | "
+                    f"tr_win={tr_win:4.1f}% kill={tr_kill:4.1f}% p2={tr_p2:4.1f}% dmg={tr_dmg:5.0f} ret={tr_ret:+5.2f} t={tr_sec:5.1f}s | "
+                    f"vf={np.mean(vf_losses):.3f} entM={np.mean(ent_ms) if ent_ms else 0:.2f} "
+                    f"entV={np.mean(ent_vs) if ent_vs else 0:.2f} kl={np.mean(kls_approx) if kls_approx else 0:.4f}"
+                    + (" [CRITIC_WARMUP]" if in_critic_warmup else "")
+                )
+
+            if upd % eval_every == 0 or upd == num_updates:
+                rep = run_behavior_runner(
+                    label=f"{run_name}@upd{upd}",
+                    agent_kind="policy",
+                    model=model,
+                    device=device,
+                    split="val",
+                    rtt_ms=200.0,
+                    deterministic=True,
+                    max_seeds_per_queue=eval_seeds,
+                    print_tables=True,
+                )
+                ov = rep["overall"]
+                if ov["takeover_rate"] > 0.0:
+                    raise RuntimeError(f"Truth Gate violation: takeover_rate={ov['takeover_rate']} > 0!")
+                if ov["win_rate"] >= adaptive_anneal_win and not anneal_unlocked:
+                    anneal_unlocked = True
+                    print(
+                        f"  >>> [{run_name}] Win rate {ov['win_rate']*100:.1f}% >= {adaptive_anneal_win*100:.0f}%: "
+                        f"unlocking adaptive dense annealing ({cur_dmg_scale:.2f} -> {dmg_scale_end:.2f})"
+                    )
+                score = (ov["win_rate"], ov["ag_kill_rate"], ov["mean_ag_dmg"])
+                meta = {
+                    "run_name": run_name,
+                    "init_bc": init_bc,
+                    "init_ckpt": init_ckpt,
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "elapsed_sec": round(total_dt, 1),
+                    "mean_sps": round(sps, 1),
+                    "dmg_scale": round(cur_dmg_scale, 3),
+                    "kl_coef": round(cur_kl, 4),
+                    "val_overall": ov,
+                    "val_queues": rep["queues"],
+                    "buried_verbs": rep["buried_verbs"],
+                }
+                save_checkpoint(latest_ckpt, model, metadata=meta)
+                if score > best_score:
+                    best_score = score
+                    save_checkpoint(best_ckpt, model, metadata=meta)
+                    print(
+                        f"  >>> NEW BEST [{run_name}] Win={ov['win_rate']*100:.1f}% "
+                        f"Kill={ov['ag_kill_rate']*100:.1f}% Dmg={ov['mean_ag_dmg']:.0f} -> {best_ckpt}"
+                    )
+                with metrics_path.open("a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(meta) + "\n")
+
+    # Export replays from best checkpoint (1 Spiders=ON seed + 1 Spiders=OFF seed)
+    best_model, _ = load_checkpoint(best_ckpt, device=device, load_critic=False)
+    rep_dir = Path(out_dir).parent / "replays"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    for tag, sd, sp_on in [("spiders_on", 10_000, True), ("spiders_off", 20_000, False)]:
+        rp = rep_dir / f"{run_name}_{tag}_seed{sd}.json"
+        st = export_policy_replay(
+            model=best_model,
+            agent_kind="policy",
+            seed=sd,
+            spawn_spiders=sp_on,
+            rtt_ms=200.0,
+            out_path=rp,
+            label=f"{run_name}_{tag}_seed{sd}",
+            device=device,
+            deterministic=True,
+        )
+        print(
+            f"[PPO:{run_name}] Replay {rp} -> {OUTCOME_NAMES[st['outcome']]} "
+            f"(t={st['sim_secs']:.1f}s, ag_dmg={st['ag_damage']:.0f}, hp={st['wilson_hp_end']:.1f})"
+        )
+    return best_ckpt
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Vectorized CTDE PPO trainer for dst-ag-sim")
+    parser.add_argument("--run-name", required=True)
+    parser.add_argument("--init-bc", type=str, default=None)
+    parser.add_argument("--init-ckpt", type=str, default=None)
+    parser.add_argument("--arch", default="gru", choices=["mlp", "gru"])
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--total-steps", type=int, default=20_000_000)
+    parser.add_argument("--num-envs", type=int, default=256)
+    parser.add_argument("--num-threads", type=int, default=8)
+    parser.add_argument("--rollout-len", type=int, default=128)
+    parser.add_argument("--ppo-epochs", type=int, default=4)
+    parser.add_argument("--num-minibatches", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr-end", type=float, default=5e-5)
+    parser.add_argument("--gamma", type=float, default=0.998)
+    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--clip-coef", type=float, default=0.2)
+    parser.add_argument("--vf-coef", type=float, default=0.5)
+    parser.add_argument("--ent-move-coef", type=float, default=0.006)
+    parser.add_argument("--ent-verb-coef", type=float, default=0.004)
+    parser.add_argument("--ent-end-mult", type=float, default=0.35)
+    parser.add_argument("--critic-warmup", type=int, default=12)
+    parser.add_argument("--kl-init", type=float, default=0.02)
+    parser.add_argument("--kl-decay-frac", type=float, default=0.12)
+    parser.add_argument("--step-penalty", type=float, default=0.0015)
+    parser.add_argument("--hp-loss-coef", type=float, default=0.025)
+    parser.add_argument("--dmg-scale", type=float, default=2.5)
+    parser.add_argument("--dmg-scale-end", type=float, default=0.5)
+    parser.add_argument("--adaptive-anneal-win", type=float, default=0.40)
+    parser.add_argument("--win-bonus", type=float, default=20.0)
+    parser.add_argument("--death-pen", type=float, default=-5.0)
+    parser.add_argument("--timeout-pen", type=float, default=-6.0)
+    parser.add_argument("--ag-kill-bonus", type=float, default=3.0)
+    parser.add_argument("--eval-every", type=int, default=40)
+    parser.add_argument("--eval-seeds", type=int, default=25)
+    parser.add_argument("--seed", type=int, default=101)
+    parser.add_argument("--out-dir", type=str, default=".local/train/ppo")
+    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--torch-threads", type=int, default=8)
+    parser.add_argument("--ruins-nightmare", action="store_true")
+    args = parser.parse_args()
+
+    train_ppo(
+        run_name=args.run_name,
+        init_bc=args.init_bc,
+        init_ckpt=args.init_ckpt,
+        arch=args.arch,
+        hidden_dim=args.hidden_dim,
+        total_steps=args.total_steps,
+        num_envs=args.num_envs,
+        num_threads=args.num_threads,
+        rollout_len=args.rollout_len,
+        ppo_epochs=args.ppo_epochs,
+        num_minibatches=args.num_minibatches,
+        lr=args.lr,
+        lr_end=args.lr_end,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
+        clip_coef=args.clip_coef,
+        vf_coef=args.vf_coef,
+        ent_move_coef=args.ent_move_coef,
+        ent_verb_coef=args.ent_verb_coef,
+        ent_end_mult=args.ent_end_mult,
+        critic_warmup_updates=args.critic_warmup,
+        kl_init_coef=args.kl_init,
+        kl_decay_frac=args.kl_decay_frac,
+        step_penalty=args.step_penalty,
+        hp_loss_coef=args.hp_loss_coef,
+        dmg_scale=args.dmg_scale,
+        dmg_scale_end=args.dmg_scale_end,
+        adaptive_anneal_win=args.adaptive_anneal_win,
+        win_bonus=args.win_bonus,
+        death_pen=args.death_pen,
+        timeout_pen=args.timeout_pen,
+        ag_kill_bonus=args.ag_kill_bonus,
+        eval_every=args.eval_every,
+        eval_seeds=args.eval_seeds,
+        seed=args.seed,
+        out_dir=args.out_dir,
+        device_str=args.device,
+        torch_threads=args.torch_threads,
+        spawn_ruins_nightmare=args.ruins_nightmare,
+    )
+
+
+if __name__ == "__main__":
+    main()

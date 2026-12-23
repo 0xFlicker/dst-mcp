@@ -10,6 +10,7 @@
 pub mod arena;
 pub mod baseline;
 pub mod config;
+pub mod ffi;
 pub mod guardian;
 pub mod json;
 pub mod latency;
@@ -96,6 +97,7 @@ pub struct ArenaEnv {
     pub tentacle_hits_taken: u32,
     pub total_verbs_issued: u32,
     pub total_verbs_ok: u32,
+    pub pending_ag_target: bool,
     pub pending_shadow_target: Option<u32>,
     pub pending_spider_target: Option<u32>,
     pub takeovers: u32, // Strictly 0 (no bot takeover or AFK kick ever exists)
@@ -164,6 +166,7 @@ impl ArenaEnv {
             tentacle_hits_taken: 0,
             total_verbs_issued: 0,
             total_verbs_ok: 0,
+            pending_ag_target: false,
             pending_shadow_target: None,
             pending_spider_target: None,
             takeovers: 0,
@@ -268,6 +271,7 @@ impl ArenaEnv {
         mix_u64(self.terminal_paid as u64);
         mix_u64(self.outcome as u64);
         mix_u64(self.active_move_dir as u64);
+        mix_u64(self.pending_ag_target as u64);
         mix_u64(match self.pending_shadow_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
         mix_u64(match self.pending_spider_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
         match self.chest_spawn_tick {
@@ -664,11 +668,13 @@ impl ArenaEnv {
             }
             self.player.move_dir = cmd.move_dir;
             self.player.moving = true;
+            self.pending_ag_target = false;
             self.pending_shadow_target = None;
             self.pending_spider_target = None;
         } else if cmd.move_dir == 0 && cmd.verb == VerbAction::None {
             self.player.move_dir = 0;
             self.player.moving = false;
+            self.pending_ag_target = false;
             self.pending_shadow_target = None;
             self.pending_spider_target = None;
         }
@@ -676,7 +682,10 @@ impl ArenaEnv {
         if cmd.verb == VerbAction::None {
             return;
         }
-        // Any verb other than shadow/spider attack cancels an earlier out-of-range pursuit.
+        // Any verb other than its matching attack cancels an earlier out-of-range pursuit.
+        if cmd.verb != VerbAction::AttackAg {
+            self.pending_ag_target = false;
+        }
         if !matches!(cmd.verb, VerbAction::AttackNearestBeak | VerbAction::AttackNearestCrawler) {
             self.pending_shadow_target = None;
         }
@@ -959,7 +968,7 @@ impl ArenaEnv {
                 (
                     self.ag.x,
                     self.ag.z,
-                    WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS + 0.65,
+                    WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS,
                     AG_OBS_RANGE,
                 )
             }
@@ -969,7 +978,7 @@ impl ArenaEnv {
             },
             SwingTarget::Spider(id) => {
                 match self.spiders.iter().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
-                    Some(s) => (s.x, s.z, WILSON_BASE_ATTACK_RANGE + 2.5, ENTITY_OBS_RANGE),
+                    Some(s) => (s.x, s.z, WILSON_BASE_ATTACK_RANGE + 1.5, ENTITY_OBS_RANGE),
                     None => return false,
                 }
             }
@@ -991,14 +1000,19 @@ impl ArenaEnv {
             return false;
         }
         if d > range {
-            // Mirror DST RPC.LeftClick(ATTACK): approach if shadow/spider is just outside swing reach.
+            // Mirror DST RPC.AttackButton / LeftClick(ATTACK): BufferedAction(ATTACK) walks Wilson
+            // into melee range (`GoToEntity`) for AG, shadows, and spiders alike.
+            self.pending_ag_target = false;
+            self.pending_shadow_target = None;
+            self.pending_spider_target = None;
             match target {
+                SwingTarget::Ag => self.pending_ag_target = true,
                 SwingTarget::Shadow(id) => self.pending_shadow_target = Some(id),
                 SwingTarget::Spider(id) => self.pending_spider_target = Some(id),
-                SwingTarget::Ag => {}
             }
             return true;
         }
+        self.pending_ag_target = false;
         self.pending_shadow_target = None;
         self.pending_spider_target = None;
         // Mirror combat.lua SetTarget + StartAttack: preserve last_combat_target when combat_target is empty;
@@ -1120,7 +1134,23 @@ impl ArenaEnv {
         let prev_pz = self.player.z;
         if !self.player.dead && !self.player.is_busy() && !self.player.swing_active {
             let ag_fire = self.ag.fire_pos();
-            let move_vec = if let Some(id) = self.pending_shadow_target {
+            let move_vec = if self.pending_ag_target {
+                let gd = dist(self.player.x, self.player.z, self.ag.x, self.ag.z);
+                if self.ag.state == AgState::Dead
+                    || gd > AG_OBS_RANGE
+                    || !self.player.can_see_point(&self.arena, ag_fire, self.ag.x, self.ag.z)
+                {
+                    self.pending_ag_target = false;
+                    self.player.moving = false;
+                    None
+                } else if gd <= WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS {
+                    self.pending_ag_target = false;
+                    let _ = self.issue_attack_target(SwingTarget::Ag);
+                    None
+                } else {
+                    Some(((self.ag.x - self.player.x) / gd, (self.ag.z - self.player.z) / gd))
+                }
+            } else if let Some(id) = self.pending_shadow_target {
                 if let Some(s) = self.shadows.iter().find(|s| s.id == id) {
                     let sd = dist(self.player.x, self.player.z, s.x, s.z);
                     // F-024: Revalidate observation radius & lighting before pursuing a retained target!
@@ -1147,7 +1177,7 @@ impl ArenaEnv {
                         self.pending_spider_target = None;
                         self.player.moving = false;
                         None
-                    } else if sd <= WILSON_BASE_ATTACK_RANGE + 2.5 {
+                    } else if sd <= WILSON_BASE_ATTACK_RANGE + 1.5 {
                         self.pending_spider_target = None;
                         let _ = self.issue_attack_target(SwingTarget::Spider(id));
                         None
@@ -1623,7 +1653,7 @@ impl ArenaEnv {
                     return;
                 }
                 let d = dist(self.player.x, self.player.z, self.ag.x, self.ag.z);
-                if d <= WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS + 0.65
+                if d <= WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS
                     && self.player.can_see_point(&self.arena, self.ag.fire_pos(), self.ag.x, self.ag.z)
                 {
                     let (killed, _p2) = self.ag.take_damage(dmg);
@@ -1683,7 +1713,7 @@ impl ArenaEnv {
                 let mut killed = false;
                 if let Some(sp) = self.spiders.iter_mut().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
                     let d = dist(self.player.x, self.player.z, sp.x, sp.z);
-                    if d <= WILSON_BASE_ATTACK_RANGE + 2.5
+                    if d <= WILSON_BASE_ATTACK_RANGE + 1.5
                         && self.player.can_see_point(&self.arena, self.ag.fire_pos(), sp.x, sp.z)
                     {
                         hit_pos = Some((sp.x, sp.z));

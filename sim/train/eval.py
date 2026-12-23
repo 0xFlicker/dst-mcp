@@ -1,0 +1,478 @@
+"""4-Table Behavior Runner evaluator & HTML5 viewer replay exporter for dst-ag-sim.
+
+Evaluates Random, Rust ScriptedBaseline, or PyTorch checkpoints strictly on held-out
+disjoint Day 9.74 World 7 queues (stratified across Spiders ON and Spiders OFF at 200ms RTT).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence
+
+import numpy as np
+import torch
+
+from . import (
+    EXPECTED_ENGINE_FINGERPRINT,
+    EXPECTED_OBS_SCHEMA_HASH,
+    MOVE_ACTIONS,
+    OUTCOME_NAMES,
+    TEST_SEEDS_SPIDERS_OFF,
+    TEST_SEEDS_SPIDERS_ON,
+    VAL_SEEDS_SPIDERS_OFF,
+    VAL_SEEDS_SPIDERS_ON,
+    VERB_ACTIONS,
+    VERB_NAMES,
+)
+from .env import ArenaVecEnv, ReplayRecorder, ScriptedBaselineBatch, SimConfigSpec
+from .model import ActorCritic, load_checkpoint
+
+
+@dataclass
+class QueueReport:
+    name: str
+    episodes: list[dict]
+    verb_counts: np.ndarray
+    logit_sum: np.ndarray
+    logit_min: np.ndarray
+    logit_steps: int
+
+
+def _run_queue(
+    queue_name: str,
+    seeds: Sequence[int],
+    spawn_spiders: bool,
+    rtt_ms: float,
+    agent_kind: str,
+    model: Optional[ActorCritic],
+    device: torch.device,
+    deterministic: bool = True,
+    num_threads: int = 8,
+) -> QueueReport:
+    n = len(seeds)
+    cfg = SimConfigSpec(
+        randomize=False,
+        spawn_spiders=spawn_spiders,
+        require_chest_open=True,
+        auto_reset=False,
+        rtt_mean_ms=rtt_ms,
+        rtt_jitter_ms=0.0,
+        rtt_min_ms=rtt_ms,
+        rtt_max_ms=rtt_ms,
+    )
+    verb_counts = np.zeros((VERB_ACTIONS,), dtype=np.int64)
+    logit_sum = np.zeros((VERB_ACTIONS,), dtype=np.float64)
+    logit_min = np.full((VERB_ACTIONS,), np.inf, dtype=np.float64)
+    logit_steps = 0
+
+    with ArenaVecEnv(num_envs=n, num_threads=min(num_threads, n), config=cfg, with_critic_extra=False) as env:
+        obs, _, mm, vm = env.reset(seeds)
+        alive = np.ones((n,), dtype=bool)
+        episodes: list[Optional[dict]] = [None] * n
+
+        rng = np.random.default_rng(12345 + (1 if spawn_spiders else 0))
+        baseline = ScriptedBaselineBatch(n) if agent_kind == "baseline" else None
+        h_actor = model.actor.init_hidden(n, device) if (model is not None) else None
+
+        try:
+            max_steps = 9050
+            for _ in range(max_steps):
+                if not np.any(alive):
+                    break
+                if agent_kind == "random":
+                    moves = rng.integers(0, MOVE_ACTIONS, size=(n,), dtype=np.uint8)
+                    verbs = np.zeros((n,), dtype=np.uint8)
+                    for i in np.nonzero(alive)[0]:
+                        legal = np.nonzero(vm[i])[0]
+                        verbs[i] = int(rng.choice(legal)) if len(legal) > 0 else 0
+                elif agent_kind == "baseline":
+                    assert baseline is not None
+                    moves, verbs = baseline.act_batch(obs)
+                else:
+                    assert model is not None
+                    obs_t = torch.from_numpy(obs).to(device)
+                    mm_t = torch.from_numpy(mm).to(device)
+                    vm_t = torch.from_numpy(vm).to(device)
+                    m_t, v_t, h_actor, raw_v_logits = model.act_inference(
+                        obs_t, mm_t, vm_t, h_actor, deterministic=deterministic
+                    )
+                    moves = m_t.cpu().numpy().astype(np.uint8)
+                    verbs = v_t.cpu().numpy().astype(np.uint8)
+                    alive_idx = np.nonzero(alive)[0]
+                    if len(alive_idx) > 0:
+                        lv = raw_v_logits.cpu().numpy()[alive_idx]
+                        logit_sum += lv.sum(axis=0, dtype=np.float64)
+                        logit_min = np.minimum(logit_min, lv.min(axis=0))
+                        logit_steps += len(alive_idx)
+
+                alive_idx = np.nonzero(alive)[0]
+                for v in verbs[alive_idx]:
+                    verb_counts[int(v)] += 1
+
+                obs, _, _, dones, _, mm, vm, done_stats = env.step(moves, verbs, collect_stats=True)
+                if done_stats:
+                    for st in done_stats:
+                        i = st["env_idx"]
+                        if alive[i]:
+                            episodes[i] = st
+                            alive[i] = False
+        finally:
+            if baseline is not None:
+                baseline.close()
+
+        # Defensive fallback for any unfinished slot
+        for i in range(n):
+            if episodes[i] is None:
+                episodes[i] = env.get_stats(i)
+
+    return QueueReport(
+        name=queue_name,
+        episodes=[e for e in episodes if e is not None],
+        verb_counts=verb_counts,
+        logit_sum=logit_sum,
+        logit_min=logit_min,
+        logit_steps=logit_steps,
+    )
+
+
+def summarize_queue(q: QueueReport) -> dict:
+    eps = q.episodes
+    n = max(1, len(eps))
+    wins = sum(1 for e in eps if e["outcome"] == 2)  # ChestOpened
+    ag_kills = sum(1 for e in eps if e["ag_hp_end"] <= 0.0 or e["outcome"] in (1, 2))
+    p2 = sum(1 for e in eps if e["entered_phase2"])
+    deaths = sum(1 for e in eps if e["outcome"] == 3)
+    timeouts = sum(1 for e in eps if e["outcome"] == 4)
+    verbs_issued = sum(e["verbs_issued"] for e in eps)
+    verbs_ok = sum(e["verbs_ok"] for e in eps)
+    takeovers = sum(e["takeovers"] for e in eps)
+
+    return {
+        "queue": q.name,
+        "n": len(eps),
+        "win_rate": wins / n,
+        "ag_kill_rate": ag_kills / n,
+        "phase2_rate": p2 / n,
+        "death_rate": deaths / n,
+        "timeout_rate": timeouts / n,
+        "action_ok_rate": (verbs_ok / verbs_issued) if verbs_issued > 0 else 1.0,
+        "takeover_rate": takeovers / n,
+        "mean_return": float(np.mean([e["episode_return"] for e in eps])),
+        "mean_ag_dmg": float(np.mean([e["ag_damage"] for e in eps])),
+        "max_ag_dmg": float(np.max([e["ag_damage"] for e in eps])),
+        "mean_sim_secs": float(np.mean([e["sim_secs"] for e in eps])),
+        "mean_col_stuns": float(np.mean([e["column_stuns"] for e in eps])),
+        "mean_leap_stuns": float(np.mean([e["leap_stuns"] for e in eps])),
+        "mean_shadow_kills": float(np.mean([e["shadow_kills"] for e in eps])),
+        "mean_spider_kills": float(np.mean([e["spider_kills"] for e in eps])),
+        "hits_taken": {
+            "ag": float(np.mean([e["ag_hits_taken"] for e in eps])),
+            "shadow": float(np.mean([e["shadow_hits_taken"] for e in eps])),
+            "spider": float(np.mean([e["spider_hits_taken"] for e in eps])),
+            "cavein": float(np.mean([e["cavein_hits_taken"] for e in eps])),
+            "tentacle": float(np.mean([e["tentacle_hits_taken"] for e in eps])),
+            "charlie": float(np.mean([e["charlie_hits"] for e in eps])),
+        },
+        "resources_left": {
+            "hats": float(np.mean([e["hats_left"] for e in eps])),
+            "lantern_pct": float(np.mean([e["lantern_pct_end"] for e in eps])),
+            "bulbs": float(np.mean([e["bulbs_left"] for e in eps])),
+            "torches": float(np.mean([e["torches_left"] for e in eps])),
+            "glows": float(np.mean([e["glows_left"] for e in eps])),
+            "blues": float(np.mean([e["blues_left"] for e in eps])),
+            "grass": float(np.mean([e["grass_left"] for e in eps])),
+            "skins": float(np.mean([e["skins_left"] for e in eps])),
+        },
+    }
+
+
+def run_behavior_runner(
+    label: str,
+    agent_kind: str,
+    model: Optional[ActorCritic] = None,
+    device: torch.device = torch.device("cpu"),
+    split: str = "val",
+    rtt_ms: float = 200.0,
+    deterministic: bool = True,
+    max_seeds_per_queue: Optional[int] = None,
+    print_tables: bool = True,
+) -> dict:
+    """Run the full 4-table Behavior Runner across both stratified Day 9.74 queues."""
+    if split == "val":
+        s_on, s_off = VAL_SEEDS_SPIDERS_ON, VAL_SEEDS_SPIDERS_OFF
+    elif split == "test":
+        s_on, s_off = TEST_SEEDS_SPIDERS_ON, TEST_SEEDS_SPIDERS_OFF
+    else:
+        raise ValueError(f"Unknown split={split!r}; expected 'val' or 'test'")
+    if max_seeds_per_queue is not None:
+        s_on = s_on[:max_seeds_per_queue]
+        s_off = s_off[:max_seeds_per_queue]
+
+    if model is not None:
+        model.eval()
+
+    q_on = _run_queue(
+        f"Day9.74 Spiders=ON  @{rtt_ms:.0f}ms",
+        s_on,
+        True,
+        rtt_ms,
+        agent_kind,
+        model,
+        device,
+        deterministic=deterministic,
+    )
+    q_off = _run_queue(
+        f"Day9.74 Spiders=OFF @{rtt_ms:.0f}ms",
+        s_off,
+        False,
+        rtt_ms,
+        agent_kind,
+        model,
+        device,
+        deterministic=deterministic,
+    )
+
+    all_eps = q_on.episodes + q_off.episodes
+    total_vcounts = q_on.verb_counts + q_off.verb_counts
+    total_lsteps = q_on.logit_steps + q_off.logit_steps
+    mean_logits = (
+        (q_on.logit_sum + q_off.logit_sum) / max(1, total_lsteps)
+        if total_lsteps > 0
+        else None
+    )
+    min_logits = np.minimum(q_on.logit_min, q_off.logit_min) if total_lsteps > 0 else None
+
+    sum_on = summarize_queue(q_on)
+    sum_off = summarize_queue(q_off)
+    sum_all = summarize_queue(
+        QueueReport("OVERALL", all_eps, total_vcounts, q_on.logit_sum + q_off.logit_sum, np.minimum(q_on.logit_min, q_off.logit_min), total_lsteps)
+    )
+
+    total_steps = int(total_vcounts.sum())
+    verb_census = []
+    buried_verbs = []
+    for v in range(VERB_ACTIONS):
+        pct = 100.0 * float(total_vcounts[v]) / max(1, total_steps)
+        ml = float(mean_logits[v]) if mean_logits is not None else None
+        mn = float(min_logits[v]) if min_logits is not None else None
+        buried = bool(total_vcounts[v] == 0 and ml is not None and ml < -12.0)
+        if buried:
+            buried_verbs.append(VERB_NAMES[v])
+        verb_census.append(
+            {
+                "verb": VERB_NAMES[v],
+                "count": int(total_vcounts[v]),
+                "pct": pct,
+                "mean_logit": ml,
+                "min_logit": mn,
+                "buried": buried,
+            }
+        )
+
+    report = {
+        "label": label,
+        "split": split,
+        "rtt_ms": rtt_ms,
+        "deterministic": deterministic,
+        "obs_schema_hash": f"{EXPECTED_OBS_SCHEMA_HASH:016x}",
+        "engine_fingerprint": f"{EXPECTED_ENGINE_FINGERPRINT:016x}",
+        "overall": sum_all,
+        "queues": [sum_on, sum_off],
+        "verb_census": verb_census,
+        "buried_verbs": buried_verbs,
+    }
+
+    if print_tables:
+        print(f"\n================ Behavior Runner: {label} ({split}, {rtt_ms:.0f}ms RTT) ================")
+        print(f"Schema lock: obs={report['obs_schema_hash']} | fp={report['engine_fingerprint']}")
+        print("\n[Table 1] Execution & Invariant Health")
+        print(
+            f"  episodes={sum_all['n']} | action_ok={sum_all['action_ok_rate']*100:.1f}% | "
+            f"takeover_rate={sum_all['takeover_rate']*100:.2f}% | timeout={sum_all['timeout_rate']*100:.1f}% | "
+            f"mean_t={sum_all['mean_sim_secs']:.1f}s | charlie_hits/ep={sum_all['hits_taken']['charlie']:.2f}"
+        )
+        ht = sum_all["hits_taken"]
+        rl = sum_all["resources_left"]
+        print("\n[Table 2] Damage Sources & End-of-Episode Supplies")
+        print(
+            f"  hits_taken/ep: ag={ht['ag']:.2f} shadow={ht['shadow']:.2f} spider={ht['spider']:.2f} "
+            f"cavein={ht['cavein']:.2f} tentacle={ht['tentacle']:.2f} charlie={ht['charlie']:.2f}"
+        )
+        print(
+            f"  supplies_left: hats={rl['hats']:.2f} lantern={rl['lantern_pct']*100:.0f}% bulbs={rl['bulbs']:.1f} "
+            f"torches={rl['torches']:.2f} glows={rl['glows']:.2f} blues={rl['blues']:.2f} "
+            f"grass={rl['grass']:.1f} skins={rl['skins']:.1f}"
+        )
+        print("\n[Table 3] Milestone Attainment & Verb/Logit Census")
+        print(
+            f"  ChestOpened={sum_all['win_rate']*100:.1f}% | AgKilled={sum_all['ag_kill_rate']*100:.1f}% | "
+            f"Phase2={sum_all['phase2_rate']*100:.1f}% | mean_AG_dmg={sum_all['mean_ag_dmg']:.0f}/10000 "
+            f"(max={sum_all['max_ag_dmg']:.0f}) | col_stuns={sum_all['mean_col_stuns']:.1f} | "
+            f"leap_stuns={sum_all['mean_leap_stuns']:.1f} | sh_kills={sum_all['mean_shadow_kills']:.1f}"
+        )
+        top_verbs = sorted(verb_census, key=lambda x: x["count"], reverse=True)
+        used_str = ", ".join(
+            f"{v['verb']}:{v['pct']:.1f}%"
+            + (f"(L={v['mean_logit']:.1f})" if v["mean_logit"] is not None else "")
+            for v in top_verbs
+            if v["count"] > 0
+        )
+        zero_verbs = [v["verb"] for v in verb_census if v["count"] == 0]
+        print(f"  active_verbs: {used_str}")
+        if zero_verbs:
+            print(f"  zero_use_verbs: {', '.join(zero_verbs)}")
+        if buried_verbs:
+            print(f"  WARNING buried verbs (logit < -12): {', '.join(buried_verbs)}")
+        print("\n[Table 4] Stratified Per-Queue Scorecard")
+        for qs in (sum_on, sum_off, sum_all):
+            print(
+                f"  {qs['queue']:29s} | n={qs['n']:3d} | Win={qs['win_rate']*100:5.1f}% | "
+                f"Kill={qs['ag_kill_rate']*100:5.1f}% | P2={qs['phase2_rate']*100:5.1f}% | "
+                f"Dmg={qs['mean_ag_dmg']:6.0f} | Ret={qs['mean_return']:+6.2f} | t={qs['mean_sim_secs']:5.1f}s"
+            )
+    return report
+
+
+def export_policy_replay(
+    model: Optional[ActorCritic],
+    agent_kind: str,
+    seed: int,
+    spawn_spiders: bool,
+    rtt_ms: float,
+    out_path: Path | str,
+    label: str,
+    device: torch.device = torch.device("cpu"),
+    deterministic: bool = True,
+) -> dict:
+    """Run 1 deterministic episode and write a `sim/viewer/index.html`-compatible replay JSON."""
+    cfg = SimConfigSpec(
+        randomize=False,
+        spawn_spiders=spawn_spiders,
+        require_chest_open=True,
+        auto_reset=False,
+        rtt_mean_ms=rtt_ms,
+        rtt_jitter_ms=0.0,
+        rtt_min_ms=rtt_ms,
+        rtt_max_ms=rtt_ms,
+    )
+    if model is not None:
+        model.eval()
+    with ArenaVecEnv(num_envs=1, num_threads=1, config=cfg, with_critic_extra=False) as env:
+        obs, _, mm, vm = env.reset([seed])
+        baseline = ScriptedBaselineBatch(1) if agent_kind == "baseline" else None
+        h_actor = model.actor.init_hidden(1, device) if model is not None else None
+        rng = np.random.default_rng(seed)
+
+        with ReplayRecorder(env, 0, label) as rec:
+            rec.capture(0, 0, "start")
+            prev_hp = 150.0
+            prev_p2 = False
+            final_stats = None
+            try:
+                for step_i in range(9050):
+                    if agent_kind == "baseline":
+                        assert baseline is not None
+                        moves, verbs = baseline.act_batch(obs)
+                    elif agent_kind == "random":
+                        legal = np.nonzero(vm[0])[0]
+                        moves = np.array([rng.integers(0, MOVE_ACTIONS)], dtype=np.uint8)
+                        verbs = np.array([int(rng.choice(legal)) if len(legal) else 0], dtype=np.uint8)
+                    else:
+                        assert model is not None
+                        obs_t = torch.from_numpy(obs).to(device)
+                        mm_t = torch.from_numpy(mm).to(device)
+                        vm_t = torch.from_numpy(vm).to(device)
+                        m_t, v_t, h_actor, _ = model.act_inference(
+                            obs_t, mm_t, vm_t, h_actor, deterministic=deterministic
+                        )
+                        moves = m_t.cpu().numpy().astype(np.uint8)
+                        verbs = v_t.cpu().numpy().astype(np.uint8)
+
+                    obs, _, _, dones, outcomes, mm, vm, done_stats = env.step(moves, verbs, collect_stats=True)
+                    hp_now = float(obs[0, 0] * 150.0)
+                    p2_now = bool(obs[0, 44] > 0.5)
+                    if p2_now and not prev_p2:
+                        prev_p2 = True
+                        rec.record_event("phase2", "AG <= 6000 HP")
+                    if hp_now + 0.5 < prev_hp:
+                        rec.record_event("wilson_hit", f"-{prev_hp - hp_now:.1f} HP -> {hp_now:.1f}")
+                    prev_hp = hp_now
+
+                    if step_i % 2 == 0 or dones[0]:
+                        rec.capture(int(moves[0]), int(verbs[0]), VERB_NAMES[int(verbs[0])])
+                    if dones[0]:
+                        final_stats = done_stats[0] if done_stats else env.get_stats(0)
+                        out_name = OUTCOME_NAMES[int(outcomes[0])]
+                        rec.record_event("done", out_name)
+                        rec.write(out_name, out_path)
+                        break
+                if final_stats is None:
+                    final_stats = env.get_stats(0)
+                    rec.write(OUTCOME_NAMES[final_stats["outcome"]], out_path)
+            finally:
+                if baseline is not None:
+                    baseline.close()
+    return final_stats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Behavior Runner evaluation for dst-ag-sim")
+    parser.add_argument("--agent", required=True, help="'random', 'baseline', or path to checkpoint .pt")
+    parser.add_argument("--split", default="val", choices=["val", "test"])
+    parser.add_argument("--rtt", type=float, default=200.0)
+    parser.add_argument("--max-seeds", type=int, default=None)
+    parser.add_argument("--stochastic", action="store_true")
+    parser.add_argument("--export-replay", type=str, default=None)
+    parser.add_argument("--replay-seed", type=int, default=10_000)
+    parser.add_argument("--replay-spiders", type=int, default=1)
+    parser.add_argument("--save-json", type=str, default=None)
+    args = parser.parse_args()
+
+    device = torch.device("cpu")
+    model = None
+    if args.agent in ("random", "baseline"):
+        kind = args.agent
+        label = args.agent
+    else:
+        kind = "policy"
+        model, meta = load_checkpoint(args.agent, device=device, load_critic=False)
+        label = Path(args.agent).name
+
+    rep = run_behavior_runner(
+        label=label,
+        agent_kind=kind,
+        model=model,
+        device=device,
+        split=args.split,
+        rtt_ms=args.rtt,
+        deterministic=not args.stochastic,
+        max_seeds_per_queue=args.max_seeds,
+        print_tables=True,
+    )
+    if args.save_json:
+        p = Path(args.save_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    if args.export_replay:
+        st = export_policy_replay(
+            model=model,
+            agent_kind=kind,
+            seed=args.replay_seed,
+            spawn_spiders=bool(args.replay_spiders),
+            rtt_ms=args.rtt,
+            out_path=args.export_replay,
+            label=f"{label}_seed_{args.replay_seed}",
+            device=device,
+            deterministic=not args.stochastic,
+        )
+        print(
+            f"Exported replay to {args.export_replay} | outcome={OUTCOME_NAMES[st['outcome']]} "
+            f"t={st['sim_secs']:.1f}s ag_dmg={st['ag_damage']:.0f} hp={st['wilson_hp_end']:.1f}"
+        )
+
+
+if __name__ == "__main__":
+    main()
