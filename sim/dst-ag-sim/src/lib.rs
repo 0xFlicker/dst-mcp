@@ -63,7 +63,9 @@ pub struct ArenaEnv {
     pub terminal_paid: bool,
     pub outcome: Outcome,
 
-    // Shadow spawning cooldowns (shadowcreaturespawner.lua) & AG tentacle check ticks (minotaur.lua: 0.2s).
+    // Shadow population & spawn timers (shadowcreaturespawner.lua) & AG tentacle check ticks (minotaur.lua: 0.2s).
+    pub shadow_target_pop: usize,
+    pub shadow_pop_cd: f32,
     pub shadow_spawn_cd: f32,
     pub tentacle_check_ticks: u32,
 
@@ -114,7 +116,9 @@ impl ArenaEnv {
             done: false,
             terminal_paid: false,
             outcome: Outcome::Ongoing,
-            shadow_spawn_cd: 3.0,
+            shadow_target_pop: 0,
+            shadow_pop_cd: SHADOW_POP_CHANGE_MIN,
+            shadow_spawn_cd: SHADOW_SPAWN_INTERVAL_MIN,
             tentacle_check_ticks: 0,
             ag_hits_landed: 0,
             shadow_kills: 0,
@@ -206,6 +210,8 @@ impl ArenaEnv {
         mix_u64(self.config.max_ticks as u64);
         mix_u64(((self.config.randomize as u64) << 1) | self.config.spawn_ruins_nightmare as u64);
         mix_f32(&mut mix_u64, self.config.pillar_jitter);
+        mix_u64(self.shadow_target_pop as u64);
+        mix_f32(&mut mix_u64, self.shadow_pop_cd);
         mix_f32(&mut mix_u64, self.shadow_spawn_cd);
         mix_u64(self.tentacle_check_ticks as u64);
         mix_f32(&mut mix_u64, self.reward_damage_paid);
@@ -219,6 +225,7 @@ impl ArenaEnv {
         mix_f32(&mut mix_u64, p.hp);
         mix_f32(&mut mix_u64, p.hunger);
         mix_f32(&mut mix_u64, p.sanity);
+        mix_u64(p.insane as u64);
         mix_u64(p.move_dir as u64);
         mix_u64(p.moving as u64);
         mix_u64(p.dead as u64);
@@ -306,6 +313,12 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, fl.z);
             mix_f32(&mut mix_u64, fl.radius);
         }
+        mix_u64(self.arena.pending_caveins.len() as u64);
+        for &(delay, cx, cz) in &self.arena.pending_caveins {
+            mix_f32(&mut mix_u64, delay);
+            mix_f32(&mut mix_u64, cx);
+            mix_f32(&mut mix_u64, cz);
+        }
         mix_u64(self.arena.next_entity_id as u64);
         mix_u64(self.arena.pillars.len() as u64);
         for pl in &self.arena.pillars {
@@ -334,6 +347,7 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, s.dash_dx);
             mix_f32(&mut mix_u64, s.dash_dz);
             mix_f32(&mut mix_u64, s.rot_rad);
+            mix_u64(s.provoked as u64);
         }
         mix_u64(self.tentacles.len() as u64);
         for t in &self.tentacles {
@@ -740,12 +754,16 @@ impl ArenaEnv {
         self.player.vx = (self.player.x - prev_px) / DT;
         self.player.vz = (self.player.z - prev_pz) / DT;
 
-        // 2. Player melee swing resolution (Frame 8 hit / Frame 13 chainattack_cb).
+        // 2. Player melee swing resolution (Frame 8 hit / Frame 14 chainattack_cb).
         if !self.player.dead && self.player.swing_active {
             self.player.swing_timer += DT;
             if !self.player.swing_hit_done && self.player.swing_timer >= WILSON_HIT_FRAME_SECS {
                 self.player.swing_hit_done = true;
                 self.resolve_player_hit();
+                if self.done {
+                    self.player.update_lighting(&self.arena, self.ag.fire_pos());
+                    return;
+                }
             }
             if self.player.swing_timer >= WILSON_CHAIN_FRAME_SECS {
                 if self.player.chain_armed {
@@ -775,7 +793,7 @@ impl ArenaEnv {
                 }
             }
         }
-        if self.player.sanity <= WILSON_MAX_SANITY * 0.15 {
+        if self.player.insane {
             for s in &self.shadows {
                 let d = dist(self.player.x, self.player.z, s.x, s.z);
                 if d <= 15.0 {
@@ -784,8 +802,14 @@ impl ArenaEnv {
             }
         }
         self.player.tick_survival(DT, &self.arena, self.ag.fire_pos(), extra_san_drain, &mut self.rng);
+        if self.player.dead {
+            self.done = true;
+            self.outcome = Outcome::WilsonDied;
+            self.player.update_lighting(&self.arena, self.ag.fire_pos());
+            return;
+        }
 
-        // 4. Arena falling cave-ins & obstacle timers.
+        // 4. Arena scheduled/falling cave-ins & obstacle timers.
         let impacts = self.arena.tick(DT);
         for (ix, iz) in impacts {
             if !self.player.dead && dist(self.player.x, self.player.z, ix, iz) <= PILLAR_FALLING_HIT_RADIUS {
@@ -793,9 +817,21 @@ impl ArenaEnv {
                 self.cavein_hits_taken += 1;
             }
         }
+        if self.player.dead {
+            self.done = true;
+            self.outcome = Outcome::WilsonDied;
+            self.player.update_lighting(&self.arena, self.ag.fire_pos());
+            return;
+        }
 
-        // 5. Ancient Guardian tick.
+        // 5. Ancient Guardian tick (fire DPS can kill AG here).
         let ag_ev = self.ag.tick(DT, self.player.x, self.player.z, &mut self.arena, &mut self.rng);
+        if self.ag.state == AgState::Dead {
+            self.done = true;
+            self.outcome = Outcome::AgKilled;
+            self.player.update_lighting(&self.arena, self.ag.fire_pos());
+            return;
+        }
         if ag_ev.player_raw_dmg > 0.0 && !self.player.dead {
             self.player.apply_damage(ag_ev.player_raw_dmg);
             self.ag_hits_taken += 1;
@@ -805,6 +841,12 @@ impl ArenaEnv {
             self.player.x = nx;
             self.player.z = nz;
         }
+        if self.player.dead {
+            self.done = true;
+            self.outcome = Outcome::WilsonDied;
+            self.player.update_lighting(&self.arena, self.ag.fire_pos());
+            return;
+        }
 
         // 6. Phase 2 `minotaur.lua` `checkfortentacledrop`: every 0.2 s (6t),
         //    chance = Remap(hp_pct, 0, 0.6, 0.05, 0.01); SpawnBigBloodDrop checks < 5 within 5u, radius = 4u.
@@ -813,7 +855,8 @@ impl ArenaEnv {
             if self.tentacle_check_ticks >= TENTACLE_CHECK_TICKS {
                 self.tentacle_check_ticks = 0;
                 let hp_pct = (self.ag.hp / AG_MAX_HP).clamp(0.0, 0.6);
-                let chance = 0.05 + (hp_pct / 0.6) * (0.01 - 0.05);
+                let chance = TENTACLE_SPAWN_CHANCE_MAX
+                    + (hp_pct / 0.6) * (TENTACLE_SPAWN_CHANCE_MIN - TENTACLE_SPAWN_CHANCE_MAX);
                 if self.rng.chance(chance) {
                     let local_cnt = self
                         .tentacles
@@ -847,14 +890,44 @@ impl ArenaEnv {
             }
         }
         self.tentacles.retain(|t| !t.expired());
+        if self.player.dead {
+            self.done = true;
+            self.outcome = Outcome::WilsonDied;
+            self.player.update_lighting(&self.arena, self.ag.fire_pos());
+            return;
+        }
 
-        // 8. Sanity nightmare spawns (`shadowcreaturespawner.lua` + `tuning.lua`):
-        //    san <= 50% (100) -> maxpop = 1 (CrawlingHorror); san <= 10% (20) -> maxpop = 2 (50% Terrorbeak).
-        self.shadow_spawn_cd -= DT;
+        // 8. Sanity nightmare population & spawn (`shadowcreaturespawner.lua` + `tuning.lua`).
         let san_pct = self.player.sanity / WILSON_MAX_SANITY;
-        if !self.player.dead && san_pct <= SHADOW_SPAWN_PCT_LOW && self.shadow_spawn_cd <= 0.0 {
-            let max_desired = if san_pct <= SHADOW_SPAWN_PCT_HIGH { 2 } else { 1 };
-            if self.shadows.len() < max_desired && self.shadows.len() < MAX_SHADOWS {
+        let (maxpop, inc_ch, dec_ch) = if san_pct > SHADOW_SPAWN_PCT_LOW {
+            (0usize, 0.0f32, 0.0f32)
+        } else if san_pct > SHADOW_SPAWN_PCT_HIGH {
+            (1usize, SHADOW_POP_INC_LOW, SHADOW_POP_DEC_LOW)
+        } else {
+            (2usize, SHADOW_POP_INC_HIGH, SHADOW_POP_DEC_HIGH)
+        };
+        if self.shadow_target_pop > maxpop {
+            self.shadow_target_pop = maxpop;
+        }
+        self.shadow_pop_cd -= DT;
+        if self.shadow_pop_cd <= 0.0 {
+            self.shadow_pop_cd = self.rng.range_f32(SHADOW_POP_CHANGE_MIN, SHADOW_POP_CHANGE_MAX);
+            if inc_ch > 0.0 && self.shadow_target_pop < maxpop && self.rng.chance(inc_ch) {
+                self.shadow_target_pop += 1;
+            } else if dec_ch > 0.0 && self.shadow_target_pop > 0 && self.rng.chance(dec_ch) {
+                self.shadow_target_pop -= 1;
+            }
+        }
+        while self.shadows.len() > self.shadow_target_pop {
+            if let Some(pos) = self.shadows.iter().rposition(|s| !s.provoked && !s.attacking) {
+                self.shadows.remove(pos);
+            } else {
+                break;
+            }
+        }
+        if !self.player.dead && self.shadows.len() < self.shadow_target_pop && self.shadows.len() < MAX_SHADOWS {
+            self.shadow_spawn_cd -= DT;
+            if self.shadow_spawn_cd <= 0.0 {
                 let kind = if self.config.spawn_ruins_nightmare && self.ag.phase2 && self.rng.chance(0.25) {
                     ShadowKind::RuinsNightmare
                 } else if san_pct < SHADOW_SPAWN_PCT_HIGH && self.rng.chance(0.5) {
@@ -871,20 +944,25 @@ impl ArenaEnv {
                 let sid = self.arena.alloc_id();
                 self.shadows.push(Shadow::spawn(sid, kind, sx, sz));
                 self.shadow_spawn_cd = self.rng.range_f32(SHADOW_SPAWN_INTERVAL_MIN, SHADOW_SPAWN_INTERVAL_MAX);
-            } else {
-                self.shadow_spawn_cd = 5.0;
             }
+        } else {
+            self.shadow_spawn_cd = self.shadow_spawn_cd.max(SHADOW_SPAWN_INTERVAL_MIN);
         }
 
-        // 9. Shadows tick.
+        // 9. Shadows tick (only insane Wilson or provoked shadows engage).
+        let is_insane = self.player.insane;
         for s in &mut self.shadows {
-            if let Some(raw_dmg) = s.tick(DT, self.player.x, self.player.z, &self.arena) {
+            let can_aggro = is_insane || s.provoked;
+            if let Some(raw_dmg) = s.tick(DT, self.player.x, self.player.z, &self.arena, can_aggro) {
                 if !self.player.dead {
                     self.player.apply_damage(raw_dmg);
                     self.shadow_hits_taken += 1;
                 }
             }
         }
+
+        // Refresh derived lighting so obs/replay always agree with post-tick AG fire & player position.
+        self.player.update_lighting(&self.arena, self.ag.fire_pos());
 
         // 10. Terminal checks.
         if self.ag.state == AgState::Dead {
@@ -946,10 +1024,12 @@ impl ArenaEnv {
                         }
                     }
                 }
-                if let Some(idx) = killed_idx {
+                if killed_idx.is_some() {
+                    let idx = killed_idx.unwrap();
                     self.shadows.remove(idx);
                     self.shadow_kills += 1;
                     self.player.sanity = (self.player.sanity + san_gain).min(WILSON_MAX_SANITY);
+                    self.player.sync_insanity();
                 }
             }
         }

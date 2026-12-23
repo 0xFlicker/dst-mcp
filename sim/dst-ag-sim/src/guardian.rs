@@ -165,13 +165,12 @@ impl AncientGuardian {
     }
 
     pub fn ignite(&mut self) {
-        if self.state == AgState::Dead {
+        // burnable.lua: already-burning entities do not restart their burn timer.
+        if self.state == AgState::Dead || self.burn_rem > 0.0 {
             return;
         }
-        if self.burn_rem <= 0.0 {
-            self.burn_delay = AG_BURN_DELAY_SECS;
-        }
         self.burn_rem = AG_BURN_SECS;
+        self.burn_delay = AG_BURN_DELAY_SECS;
     }
 
     #[inline]
@@ -347,16 +346,28 @@ impl AncientGuardian {
                     arena.shatter_pillar(pid);
                     ev.pillar_slammed = true;
                     if is_perm {
-                        // minotaur.lua startobstacledrop: 3..4 falling rocks uniformly by area
-                        // within r <= 20u of (-634.0, 562.1).
+                        // minotaur.lua startobstacledrop: 3..4 falling rocks with bounded retries (8)
+                        // and independent 0.3..2.3s delays within r <= 20u of (-634.0, 562.1).
                         let count = CAVEIN_MIN_PER_SLAM
                             + rng.range_u32(CAVEIN_MAX_PER_SLAM - CAVEIN_MIN_PER_SLAM + 1);
                         for _ in 0..count {
-                            let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-                            let r = rng.range_f32(0.0, 1.0).sqrt() * CAVEIN_SPAWN_RADIUS;
-                            let rock_x = CAVEIN_CENTER_X + ang.cos() * r;
-                            let rock_z = CAVEIN_CENTER_Z + ang.sin() * r;
-                            arena.spawn_cavein(rock_x, rock_z);
+                            let mut chosen = None;
+                            for _ in 0..CAVEIN_SAMPLE_RETRIES {
+                                let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                                let r = rng.range_f32(0.0, 1.0).sqrt() * CAVEIN_SPAWN_RADIUS;
+                                let rock_x = CAVEIN_CENTER_X + ang.cos() * r;
+                                let rock_z = CAVEIN_CENTER_Z + ang.sin() * r;
+                                if arena.is_passable(rock_x, rock_z)
+                                    && !arena.pillars.iter().any(|p| p.permanent && dist(rock_x, rock_z, p.x, p.z) < 4.0)
+                                {
+                                    chosen = Some((rock_x, rock_z));
+                                    break;
+                                }
+                            }
+                            if let Some((rx, rz)) = chosen {
+                                let delay = rng.range_f32(CAVEIN_DELAY_MIN_SECS, CAVEIN_DELAY_MAX_SECS);
+                                arena.schedule_cavein(delay, rx, rz);
+                            }
                         }
                     }
                     if self.charge_ticks >= AG_CHARGE_STUN_MIN_TICKS {

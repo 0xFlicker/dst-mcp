@@ -90,6 +90,8 @@ pub struct Shadow {
     pub dash_rem: f32,
     pub dash_dx: f32,
     pub dash_dz: f32,
+    /// True once Wilson attacks this shadow (retaliation bypasses insanity gate).
+    pub provoked: bool,
 }
 
 impl Shadow {
@@ -110,6 +112,7 @@ impl Shadow {
             dash_rem: 0.0,
             dash_dx: 0.0,
             dash_dz: 0.0,
+            provoked: false,
         }
     }
 
@@ -148,6 +151,7 @@ impl Shadow {
         rng: &mut Rng,
     ) -> (bool, bool, f32) {
         self.hp -= dmg;
+        self.provoked = true;
         if self.hp <= 0.0 {
             return (true, false, self.kind.sanity_gain());
         }
@@ -178,10 +182,15 @@ impl Shadow {
     }
 
     /// Advance shadow AI for one 30 Hz tick.
+    /// `can_aggro`: true when Wilson is insane (hysteresis 30/35) OR this shadow was provoked.
     /// Returns `Some(raw_damage)` if the shadow landed a strike on Wilson this tick.
-    pub fn tick(&mut self, dt: f32, px: f32, pz: f32, arena: &Arena) -> Option<f32> {
+    pub fn tick(&mut self, dt: f32, px: f32, pz: f32, arena: &Arena, can_aggro: bool) -> Option<f32> {
         self.cooldown = (self.cooldown - dt).max(0.0);
         let d = dist(self.x, self.z, px, pz);
+        if !can_aggro && !self.attacking && self.dash_rem <= 0.0 {
+            // Neutral shadow creatures spawned between 30..100 sanity wait peacefully until Wilson turns insane or attacks them.
+            return None;
+        }
 
         if self.dash_rem > 0.0 {
             self.dash_rem -= dt;
@@ -327,12 +336,20 @@ impl Tentacle {
     }
 
     /// Tick tentacle lifecycle. Returns `Some(raw_damage)` if whip strikes Wilson.
+    /// Per `bigshadowtentacle.lua`: the 30s `testremove` timer starts when emerging into `Active`
+    /// and defers removal by re-scheduling 30s if busy (attacking).
     pub fn tick(&mut self, dt: f32, px: f32, pz: f32) -> Option<f32> {
-        self.lifetime -= dt;
         self.cooldown = (self.cooldown - dt).max(0.0);
-        if self.lifetime <= 0.0 && self.state != TentacleState::Despawn {
-            self.state = TentacleState::Despawn;
-            self.state_timer = 0.45;
+        if !matches!(self.state, TentacleState::BloodPuddle | TentacleState::BreachPre | TentacleState::Despawn) {
+            self.lifetime -= dt;
+            if self.lifetime <= 0.0 {
+                if self.state == TentacleState::Active {
+                    self.state = TentacleState::Despawn;
+                    self.state_timer = 0.45;
+                } else {
+                    self.lifetime = TENTACLE_LIFETIME_SECS;
+                }
+            }
         }
         match self.state {
             TentacleState::BloodPuddle => {

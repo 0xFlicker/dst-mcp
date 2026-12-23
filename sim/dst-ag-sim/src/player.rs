@@ -43,6 +43,8 @@ pub struct Player {
     pub hp: f32,
     pub hunger: f32,
     pub sanity: f32,
+    /// `sanity.lua` hysteresis: becomes true <= 30 (15%), clears >= 35 (17.5%).
+    pub insane: bool,
 
     pub move_dir: u8, // 0 = stop, 1..=16 compass
     pub moving: bool,
@@ -121,6 +123,7 @@ impl Player {
             hp: kit.hp.clamp(1.0, WILSON_MAX_HP),
             hunger: kit.hunger.clamp(0.0, WILSON_MAX_HUNGER),
             sanity: kit.sanity.clamp(0.0, WILSON_MAX_SANITY),
+            insane: kit.sanity.clamp(0.0, WILSON_MAX_SANITY) <= WILSON_MAX_SANITY * SANITY_BECOME_INSANE_PCT,
             move_dir: 0,
             moving: false,
             hands,
@@ -251,10 +254,20 @@ impl Player {
         }
     }
 
+    #[inline]
+    pub fn sync_insanity(&mut self) {
+        let pct = self.sanity / WILSON_MAX_SANITY;
+        if !self.insane && pct <= SANITY_BECOME_INSANE_PCT {
+            self.insane = true;
+        } else if self.insane && pct >= SANITY_BECOME_SANE_PCT {
+            self.insane = false;
+        }
+    }
+
     /// Exact DST `CanEntitySeeTarget` approximation for light/darkness combat rules.
     /// `wormlight_lesser` keeps `IsInLight()` true for 60s, but shrinks linearly so at
     /// `t >= 21s` (`r < 1.95u`) targets outside that pinhole vanish unless inside an
-    /// ambient flower or ground lantern light!
+    /// ambient flower, burning AG, or ground lantern light!
     pub fn can_see_point(
         &self,
         arena: &Arena,
@@ -262,11 +275,17 @@ impl Player {
         tx: f32,
         tz: f32,
     ) -> bool {
-        if self.hands == HandItem::Lantern && self.lantern_fuel > 0.0 {
-            return dist(self.x, self.z, tx, tz) <= self.lantern_radius() + 10.0;
+        if self.hands == HandItem::Lantern
+            && self.lantern_fuel > 0.0
+            && dist(self.x, self.z, tx, tz) <= self.lantern_radius() + 10.0
+        {
+            return true;
         }
-        if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
-            return dist(self.x, self.z, tx, tz) <= TORCH_LIGHT_RADIUS + 8.0;
+        if self.hands == HandItem::Torch
+            && self.torch_fuel > 0.0
+            && dist(self.x, self.z, tx, tz) <= TORCH_LIGHT_RADIUS + 8.0
+        {
+            return true;
         }
         // Pinhole check: fresh glowberry (r >= 1.95u) grants full combat vision.
         if self.glow_radius() >= 1.95 {
@@ -479,6 +498,7 @@ impl Player {
                             self.glow_cnt -= 1;
                             self.glow_rem = GLOWBERRY_DURATION_SECS;
                             self.sanity = (self.sanity + GLOWBERRY_SANITY_DELTA).max(0.0);
+                            self.sync_insanity();
                             self.hunger = (self.hunger + GLOWBERRY_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
                         }
                     }
@@ -487,6 +507,7 @@ impl Player {
                             self.blue_cnt -= 1;
                             self.hp = (self.hp + BLUECAP_HP_DELTA).min(WILSON_MAX_HP);
                             self.sanity = (self.sanity + BLUECAP_SANITY_DELTA).max(0.0);
+                            self.sync_insanity();
                             self.hunger = (self.hunger + BLUECAP_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
                         }
                     }
@@ -497,13 +518,16 @@ impl Player {
         // Update lighting after light-changing actions complete, before sanity & Charlie checks.
         self.update_lighting(arena, ag_fire);
 
-        // Sanity drain: cave baseline (SANITY_NIGHT_LIGHT = -5/min) + tentacle/shadow auras + darkness (-50/min).
+        // Sanity drain: mutually exclusive lit-cave (5/min) vs darkness (50/min) rate + independent auras.
         // `minotaur.lua` has no `sanityaura` component.
-        let mut san_drain = WILSON_CAVE_SANITY_DRAIN_PER_SEC + extra_sanity_drain_per_sec;
-        if !self.in_light {
-            san_drain += WILSON_NIGHT_SANITY_DRAIN_PER_SEC;
-        }
+        let base_san_drain = if self.in_light {
+            WILSON_CAVE_SANITY_DRAIN_PER_SEC
+        } else {
+            WILSON_NIGHT_SANITY_DRAIN_PER_SEC
+        };
+        let san_drain = base_san_drain + extra_sanity_drain_per_sec;
         self.sanity = (self.sanity - san_drain * dt).max(0.0);
+        self.sync_insanity();
 
         // Charlie darkness strike timer (components/grue.lua: first 5..10s, repeat 5..11s).
         if !self.in_light {
@@ -526,6 +550,7 @@ impl Player {
                 self.charlie_hits += 1;
                 self.charlie_target = rng.range_f32(CHARLIE_REPEAT_MIN_SECS, CHARLIE_REPEAT_MAX_SECS);
                 self.sanity = (self.sanity + CHARLIE_SANITY_DELTA).max(0.0);
+                self.sync_insanity();
                 self.apply_damage(CHARLIE_RAW_DAMAGE);
                 return true;
             }

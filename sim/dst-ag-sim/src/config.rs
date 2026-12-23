@@ -211,6 +211,9 @@ pub const AG_LEAP_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 
 pub const CAVEIN_MIN_PER_SLAM: u32 = 3; // minotaur.lua startobstacledrop math.random(3, 4)
 pub const CAVEIN_MAX_PER_SLAM: u32 = 4;
+pub const CAVEIN_DELAY_MIN_SECS: f32 = 0.3; // DoTaskInTime(0.3 + math.random() * 2)
+pub const CAVEIN_DELAY_MAX_SECS: f32 = 2.3;
+pub const CAVEIN_SAMPLE_RETRIES: u32 = 8;
 
 /// Phase 2 bigshadowtentacle hazard (prefabs/bigshadowtentacle.lua + SGbigshadowtentacle.lua + minotaur.lua).
 pub const TENTACLE_BLOOD_DELAY_SECS: f32 = 21.0 / 30.0; // minotaur_blood_big DoTaskInTime(21*FRAMES) = 0.70s
@@ -223,18 +226,28 @@ pub const TENTACLE_HIT1_TICK: u32 = 7; // SGbigshadowtentacle Frame 7
 pub const TENTACLE_HIT2_TICK: u32 = 17; // SGbigshadowtentacle Frame 17 (+10t = 0.333s)
 pub const TENTACLE_ATK_LOOP_TICKS: u32 = 28; // animqueueover loop check (~0.93s)
 pub const TENTACLE_RAW_DAMAGE: f32 = 60.0; // BIG_TENTACLE_DAMAGE = 60 (12 HP armored)
-pub const TENTACLE_LIFETIME_SECS: f32 = 30.0; // DoTaskInTime(30, testremove)
+pub const TENTACLE_LIFETIME_SECS: f32 = 30.0; // DoTaskInTime(30, testremove) after emerging
 pub const TENTACLE_CHECK_TICKS: u32 = 6; // minotaur.lua DoPeriodicTask(0.2, checkfortentacledrop)
+pub const TENTACLE_SPAWN_CHANCE_MAX: f32 = 0.05; // Remap(hp_pct, 0, 0.6, 0.05, 0.01)
+pub const TENTACLE_SPAWN_CHANCE_MIN: f32 = 0.01;
 pub const TENTACLE_LOCAL_CAP: usize = 5; // SpawnBigBloodDrop: < 5 within 5u of AG
 pub const TENTACLE_LOCAL_CAP_RADIUS: f32 = 5.0;
 pub const TENTACLE_SPAWN_R: f32 = 4.0; // Exact radius = 4 from AG
 pub const MAX_TENTACLES: usize = 6;
 
 // ---------------------------------------------------------------------------
-// Sanity Nightmare Creatures (`shadowcreaturespawner.lua` + `SGshadowcreature.lua`)
+// Sanity Nightmare Creatures (`shadowcreaturespawner.lua` + `SGshadowcreature.lua` + `sanity.lua`)
 // ---------------------------------------------------------------------------
-pub const SHADOW_SPAWN_PCT_LOW: f32 = 0.50; // <= 100 / 200 sanity -> MAXPOP = 1 (CrawlingHorror)
-pub const SHADOW_SPAWN_PCT_HIGH: f32 = 0.10; // <= 20 / 200 sanity -> MAXPOP = 2 (50% Terrorbeak)
+pub const SANITY_BECOME_INSANE_PCT: f32 = 30.0 / 200.0; // SANITY_BECOME_INSANE_THRESH = 0.15
+pub const SANITY_BECOME_SANE_PCT: f32 = 35.0 / 200.0; // SANITY_BECOME_SANE_THRESH = 0.175
+pub const SHADOW_SPAWN_PCT_LOW: f32 = 0.50; // <= 100 / 200 sanity -> MAXPOP = 1
+pub const SHADOW_SPAWN_PCT_HIGH: f32 = 0.10; // <= 20 / 200 sanity -> MAXPOP = 2 (50% Terrorbeak < 0.10)
+pub const SHADOW_POP_CHANGE_MIN: f32 = 10.0; // SANITYMONSTERS_POP_CHANGE_INTERVAL = 10
+pub const SHADOW_POP_CHANGE_MAX: f32 = 20.0; // + SANITYMONSTERS_POP_CHANGE_VARIANCE = 10
+pub const SHADOW_POP_INC_LOW: f32 = 0.1; // SANITYMONSTERS_CHANCES[1]
+pub const SHADOW_POP_DEC_LOW: f32 = 0.3;
+pub const SHADOW_POP_INC_HIGH: f32 = 0.3; // SANITYMONSTERS_CHANCES[2]
+pub const SHADOW_POP_DEC_HIGH: f32 = 0.2;
 pub const SHADOW_SPAWN_INTERVAL_MIN: f32 = 5.0; // SANITYMONSTERS_SPAWN_INTERVAL = 5
 pub const SHADOW_SPAWN_INTERVAL_MAX: f32 = 15.0; // + SANITYMONSTERS_SPAWN_VARIANCE = 10
 pub const CRAWLER_MAX_HP: f32 = 300.0;
@@ -483,6 +496,9 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, CAVEIN_SPAWN_RADIUS.to_bits() as u64);
     mix(&mut h, CAVEIN_MIN_PER_SLAM as u64);
     mix(&mut h, CAVEIN_MAX_PER_SLAM as u64);
+    mix(&mut h, CAVEIN_DELAY_MIN_SECS.to_bits() as u64);
+    mix(&mut h, CAVEIN_DELAY_MAX_SECS.to_bits() as u64);
+    mix(&mut h, CAVEIN_SAMPLE_RETRIES as u64);
     mix(&mut h, TENTACLE_BLOOD_DELAY_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_BREACH_PRE_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_HIT_RANGE.to_bits() as u64);
@@ -495,11 +511,21 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, TENTACLE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, TENTACLE_LIFETIME_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_CHECK_TICKS as u64);
+    mix(&mut h, TENTACLE_SPAWN_CHANCE_MAX.to_bits() as u64);
+    mix(&mut h, TENTACLE_SPAWN_CHANCE_MIN.to_bits() as u64);
     mix(&mut h, TENTACLE_LOCAL_CAP as u64);
     mix(&mut h, TENTACLE_LOCAL_CAP_RADIUS.to_bits() as u64);
     mix(&mut h, TENTACLE_SPAWN_R.to_bits() as u64);
+    mix(&mut h, SANITY_BECOME_INSANE_PCT.to_bits() as u64);
+    mix(&mut h, SANITY_BECOME_SANE_PCT.to_bits() as u64);
     mix(&mut h, SHADOW_SPAWN_PCT_LOW.to_bits() as u64);
     mix(&mut h, SHADOW_SPAWN_PCT_HIGH.to_bits() as u64);
+    mix(&mut h, SHADOW_POP_CHANGE_MIN.to_bits() as u64);
+    mix(&mut h, SHADOW_POP_CHANGE_MAX.to_bits() as u64);
+    mix(&mut h, SHADOW_POP_INC_LOW.to_bits() as u64);
+    mix(&mut h, SHADOW_POP_DEC_LOW.to_bits() as u64);
+    mix(&mut h, SHADOW_POP_INC_HIGH.to_bits() as u64);
+    mix(&mut h, SHADOW_POP_DEC_HIGH.to_bits() as u64);
     mix(&mut h, SHADOW_SPAWN_INTERVAL_MIN.to_bits() as u64);
     mix(&mut h, SHADOW_SPAWN_INTERVAL_MAX.to_bits() as u64);
     mix(&mut h, RUINS_NIGHTMARE_MAX_HP.to_bits() as u64);
@@ -509,6 +535,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, SHADOW_ANIMQUEUEOVER_SECS.to_bits() as u64);
     mix(&mut h, WILSON_MOVE_SPEED.to_bits() as u64);
     mix(&mut h, WILSON_CHAIN_FRAME_SECS.to_bits() as u64);
+    mix(&mut h, WILSON_CAVE_SANITY_DRAIN_PER_SEC.to_bits() as u64);
     mix(&mut h, WILSON_NIGHT_SANITY_DRAIN_PER_SEC.to_bits() as u64);
     mix(&mut h, SANITYAURA_MED_PER_SEC.to_bits() as u64);
     mix(&mut h, SANITYAURA_LARGE_PER_SEC.to_bits() as u64);
@@ -520,6 +547,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, CHARLIE_REPEAT_MIN_SECS.to_bits() as u64);
     mix(&mut h, CHARLIE_REPEAT_MAX_SECS.to_bits() as u64);
     mix(&mut h, CHARLIE_RAW_DAMAGE.to_bits() as u64);
+    mix(&mut h, CHARLIE_SANITY_DELTA.to_bits() as u64);
     mix(&mut h, ARENA_CENTER_X.to_bits() as u64);
     mix(&mut h, ARENA_CENTER_Z.to_bits() as u64);
     mix(&mut h, ARENA_HALF_X.to_bits() as u64);

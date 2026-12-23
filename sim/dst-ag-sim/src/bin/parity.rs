@@ -342,15 +342,19 @@ fn check_heuristic_traces(dir: &Path) -> Result<bool, String> {
         hun_err_sum += hun_residual;
         hun_n += 1;
 
-        // Initial sanity drain rate parity (until first gain or blue_cap drop).
+        // Initial lit-cave baseline sanity drain (ends strictly BEFORE any gain or threshold crossing; diagnostic only).
         let mut san_rate_str = String::from("n/a");
-        for smp in &tr.samples[1..] {
-            if smp.sanity > s0.sanity || smp.sanity <= 20.0 {
-                let sdt = (smp.t_sec - s0.t_sec).max(1.0);
-                let live_spm = (s0.sanity - smp.sanity) / sdt * 60.0;
-                // Compare against sim lit-cave drain (SANITY_NIGHT_LIGHT = 5.0/min; minotaur has no sanityaura).
-                let sim_spm = WILSON_CAVE_SANITY_DRAIN_PER_SEC * 60.0;
-                san_rate_str = format!("{live_spm:.1} vs sim {sim_spm:.1}/m");
+        for i in 1..tr.samples.len() {
+            let prev = &tr.samples[i - 1];
+            let smp = &tr.samples[i];
+            if smp.sanity > prev.sanity || smp.sanity <= 20.0 {
+                if i >= 2 {
+                    let clean = &tr.samples[i - 1];
+                    let sdt = (clean.t_sec - s0.t_sec).max(1.0);
+                    let live_spm = (s0.sanity - clean.sanity) / sdt * 60.0;
+                    let sim_spm = WILSON_CAVE_SANITY_DRAIN_PER_SEC * 60.0;
+                    san_rate_str = format!("{live_spm:.1} vs lit_base {sim_spm:.1}/m");
+                }
                 break;
             }
         }

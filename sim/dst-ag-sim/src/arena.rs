@@ -112,6 +112,7 @@ pub struct Arena {
     pub half_x: f32,
     pub half_z: f32,
     pub pillars: Vec<Pillar>,
+    pub pending_caveins: Vec<(f32, f32, f32)>, // (delay_rem, x, z) staggered 0.3..2.3s drops
     pub flowers: Vec<FlowerLight>,
     pub next_entity_id: u32,
 }
@@ -161,6 +162,7 @@ impl Arena {
             half_x: ARENA_HALF_X,
             half_z: ARENA_HALF_Z,
             pillars,
+            pending_caveins: Vec::new(),
             flowers,
             next_entity_id: 300,
         }
@@ -348,9 +350,28 @@ impl Arena {
         None
     }
 
-    /// Advance falling cave-in debris, obstacle settle timers, pillar cooldowns, and shatter timers.
+    /// Queue a staggered falling cave-in (0.3..2.3s delay before spawn_cavein).
+    pub fn schedule_cavein(&mut self, delay: f32, x: f32, z: f32) {
+        let (cx, cz) = self.clamp(x, z);
+        self.pending_caveins.push((delay.max(0.0), cx, cz));
+    }
+
+    /// Advance scheduled/falling cave-in debris, obstacle settle timers, pillar cooldowns, and shatter timers.
     /// Returns list of `(x, z)` coordinates where a falling ceiling rock impacted this tick.
     pub fn tick(&mut self, dt: f32) -> Vec<(f32, f32)> {
+        let mut ready = Vec::new();
+        self.pending_caveins.retain_mut(|(delay, x, z)| {
+            *delay -= dt;
+            if *delay <= 0.0 {
+                ready.push((*x, *z));
+                false
+            } else {
+                true
+            }
+        });
+        for (rx, rz) in ready {
+            self.spawn_cavein(rx, rz);
+        }
         let mut impacts = Vec::new();
         for p in &mut self.pillars {
             if p.cooldown > 0.0 {
