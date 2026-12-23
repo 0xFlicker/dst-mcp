@@ -1963,6 +1963,33 @@ class TestSimTrainPipeline(unittest.TestCase):
             [(n, c.randomize, c.spawn_spiders, c.auto_reset) for n, c in specs_all],
             [(3, False, True, True), (3, False, False, True)],
         )
+        # F-005: _allocate_pool_threads and _MixedArenaVecEnv must enforce ArenaVecEnv's exact [0, MAX_VEC_ENVS] thread bounds
+        from sim.train.env import MAX_VEC_ENVS
+
+        self.assertEqual(_allocate_pool_threads(specs_half, 0), [0, 0, 0])
+        for bad_threads in [-1, MAX_VEC_ENVS + 1, True, 1.5]:
+            with self.assertRaises(ValueError):
+                _allocate_pool_threads(specs_half, bad_threads)
+            with self.assertRaises(ValueError):
+                _MixedArenaVecEnv(specs_half, num_threads=bad_threads)
+        with self.assertRaises(ValueError):
+            _allocate_pool_threads([], 4)
+        with tempfile.TemporaryDirectory() as td_thr:
+            for bad_threads in [-1, MAX_VEC_ENVS + 1]:
+                with self.assertRaises(ValueError):
+                    train_ppo(
+                        run_name="bad_mixed_threads",
+                        total_steps=4,
+                        num_envs=4,
+                        num_threads=bad_threads,
+                        exact_kit_frac=0.5,
+                        rollout_len=2,
+                        ppo_epochs=1,
+                        num_minibatches=1,
+                        eval_every=1,
+                        eval_seeds=1,
+                        out_dir=td_thr,
+                    )
 
         # 4) F-001: reject invalid, bool, non-finite, float32-overflowing, and int32-overflowing shaping args
         #    on both fresh runs AND resumed checkpoints!

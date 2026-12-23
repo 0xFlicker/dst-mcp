@@ -32,7 +32,7 @@ from . import (
     TRAIN_SEED_BASE,
     VERB_ACTIONS,
 )
-from .env import ArenaVecEnv, SimConfigSpec
+from .env import ArenaVecEnv, MAX_VEC_ENVS, SimConfigSpec, _validate_int_range
 from .eval import export_policy_replay, run_behavior_runner
 from .model import (
     ActorCritic,
@@ -228,22 +228,26 @@ def _build_training_env_specs(
 
 def _allocate_pool_threads(specs: list[tuple[int, SimConfigSpec]], total_threads: int) -> list[int]:
     """Allocate a total worker-thread budget across sub-pools proportionally to env count."""
-    if total_threads <= 0:
+    if not specs:
+        raise ValueError("_allocate_pool_threads requires at least one pool")
+    pool_counts = [_validate_int_range("pool_num_envs", n, 1, MAX_VEC_ENVS) for n, _ in specs]
+    total_threads = _validate_int_range("num_threads", total_threads, 0, MAX_VEC_ENVS)
+    if total_threads == 0:
         return [0 for _ in specs]
     if len(specs) == 1:
         return [total_threads]
     if total_threads <= len(specs):
         return [1 for _ in specs]
-    total_envs = sum(n for n, _ in specs)
+    total_envs = sum(pool_counts)
     alloc = [1 for _ in specs]
     remaining = total_threads - len(specs)
     # Distribute remaining threads proportionally by pool size, largest remainder first.
-    raw_extra = [remaining * n / total_envs for n, _ in specs]
+    raw_extra = [remaining * n / total_envs for n in pool_counts]
     floors = [int(math.floor(x)) for x in raw_extra]
     for i, f in enumerate(floors):
         alloc[i] += f
     leftover = remaining - sum(floors)
-    order = sorted(range(len(specs)), key=lambda i: (raw_extra[i] - floors[i], specs[i][0]), reverse=True)
+    order = sorted(range(len(specs)), key=lambda i: (raw_extra[i] - floors[i], pool_counts[i]), reverse=True)
     for i in order[:leftover]:
         alloc[i] += 1
     return alloc
@@ -314,9 +318,9 @@ class _MixedArenaVecEnv:
         self._specs = [(n, cfg) for n, cfg in specs if n > 0]
         if not self._specs:
             raise ValueError("_MixedArenaVecEnv requires at least one non-empty pool")
-        self.num_envs = sum(n for n, _ in self._specs)
-        self._num_threads = num_threads
-        self.pool_threads = _allocate_pool_threads(self._specs, num_threads)
+        self.num_envs = _validate_int_range("num_envs", sum(n for n, _ in self._specs), 1, MAX_VEC_ENVS)
+        self._num_threads = _validate_int_range("num_threads", num_threads, 0, MAX_VEC_ENVS)
+        self.pool_threads = _allocate_pool_threads(self._specs, self._num_threads)
         self._stack = contextlib.ExitStack()
         self._pools: list[tuple[int, int, ArenaVecEnv]] = []
 
