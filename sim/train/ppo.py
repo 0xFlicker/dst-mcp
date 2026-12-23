@@ -12,11 +12,13 @@ Omni-Critic additionally observes the 16-float privileged `critic_extra` state.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
+import math
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -142,6 +144,179 @@ def _compute_gae(
     return advantages, returns
 
 
+def _validate_finite_float(name: str, value: object, lo: float, hi: Optional[float] = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite number >= {lo}, got {value!r}")
+    fv = float(value)
+    if not math.isfinite(fv) or fv < lo or (hi is not None and fv > hi):
+        bound = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+        raise ValueError(f"{name} must be finite and {bound}, got {value!r}")
+    return fv
+
+
+def _validate_nonneg_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+    iv = int(value)
+    if iv < 0:
+        raise ValueError(f"{name} must be >= 0, got {iv}")
+    return iv
+
+
+def _compute_dense_with_shadow_bonus(
+    dense_rust: np.ndarray,
+    prev_ag_hp_frac: np.ndarray,
+    cur_ag_hp_frac: np.ndarray,
+    is_done: np.ndarray,
+    done_stats: list[dict],
+    ep_sh_kills: np.ndarray,
+    cur_dmg_scale: float,
+    shadow_kill_bonus: float,
+    shadow_kill_cap: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract per-step shadow kills via training-only AG HP delta (and done_stats on terminal)
+    and apply a strictly per-episode capped shadow-kill bonus without double-counting Rust's +0.05."""
+    ag_dmg_r = np.where(
+        is_done, 0.0, 5.0 * np.maximum(0.0, prev_ag_hp_frac - cur_ag_hp_frac)
+    ).astype(np.float32)
+    sh_r_est = np.where(is_done, 0.0, np.maximum(0.0, dense_rust - ag_dmg_r))
+    sh_k_delta = np.where((~is_done) & (sh_r_est >= 0.025), np.rint(sh_r_est / 0.05), 0).astype(np.int32)
+    if done_stats:
+        for s in done_stats:
+            ei = int(s["env_idx"])
+            sh_k_delta[ei] = max(0, int(s["shadow_kills"]) - int(ep_sh_kills[ei]))
+    if shadow_kill_bonus > 0.0:
+        ag_dense_rust = np.maximum(0.0, dense_rust - 0.05 * sh_k_delta.astype(np.float32))
+        rem_cap = np.maximum(0, shadow_kill_cap - ep_sh_kills)
+        paid_sh = np.minimum(sh_k_delta, rem_cap)
+        sh_bonus = (paid_sh.astype(np.float32) * float(shadow_kill_bonus)).astype(np.float32)
+        dense_term = (cur_dmg_scale * ag_dense_rust + sh_bonus).astype(np.float32)
+    else:
+        dense_term = (cur_dmg_scale * dense_rust).astype(np.float32)
+    next_ep_sh_kills = np.where(is_done, 0, ep_sh_kills + sh_k_delta).astype(np.int32)
+    return dense_term, next_ep_sh_kills
+
+
+def _compute_tentacle_prox_penalty(
+    obs_np: np.ndarray,
+    is_done: np.ndarray,
+    tentacle_prox_pen: float,
+    radius: float = 5.2,
+) -> np.ndarray:
+    """Non-farmable tentacle danger-zone shaping from client-visible obs[131:147]:
+    returns penalty >= 0.0 (zero anywhere at/outside `radius` or on terminal auto-reset steps)."""
+    num_envs = obs_np.shape[0]
+    if tentacle_prox_pen <= 0.0:
+        return np.zeros((num_envs,), dtype=np.float32)
+    t_slots = obs_np[:, 131:147].reshape(num_envs, 4, 4)
+    t_pres = t_slots[:, :, 0] > 0.5
+    t_dist = np.hypot(t_slots[:, :, 1], t_slots[:, :, 2]) * 25.0
+    t_dist = np.where(t_pres, t_dist, 99.0)
+    min_td = t_dist.min(axis=1)
+    return np.where(
+        (~is_done) & (min_td < radius),
+        float(tentacle_prox_pen) * ((radius - min_td) / radius),
+        0.0,
+    ).astype(np.float32)
+
+
+class _MixedArenaVecEnv:
+    """Combines multiple `ArenaVecEnv` pools (e.g. domain-randomized + exact Day 9.74 kit)
+    behind the exact same `reset`/`step` interface without modifying the Rust simulator."""
+
+    def __init__(self, specs: list[tuple[int, SimConfigSpec]], num_threads: int) -> None:
+        self._specs = [(n, cfg) for n, cfg in specs if n > 0]
+        if not self._specs:
+            raise ValueError("_MixedArenaVecEnv requires at least one non-empty pool")
+        self.num_envs = sum(n for n, _ in self._specs)
+        self._num_threads = num_threads
+        self._stack = contextlib.ExitStack()
+        self._pools: list[tuple[int, int, ArenaVecEnv]] = []
+
+    def __enter__(self) -> "_MixedArenaVecEnv":
+        offset = 0
+        try:
+            for count, cfg in self._specs:
+                env = self._stack.enter_context(
+                    ArenaVecEnv(
+                        num_envs=count,
+                        num_threads=self._num_threads,
+                        config=cfg,
+                        with_critic_extra=True,
+                    )
+                )
+                self._pools.append((offset, offset + count, env))
+                offset += count
+        except Exception:
+            self._pools.clear()
+            self._stack.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._pools.clear()
+        self._stack.close()
+
+    def reset(self, seeds: Sequence[int] | np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not self._pools:
+            raise RuntimeError("_MixedArenaVecEnv is not open")
+        arr = np.asarray(seeds, dtype=np.uint64)
+        if arr.shape != (self.num_envs,):
+            raise ValueError(f"Expected {self.num_envs} seeds, got shape {arr.shape}")
+        obs_l, ext_l, mm_l, vm_l = [], [], [], []
+        for s, e, env in self._pools:
+            o, ex, mm, vm = env.reset(arr[s:e])
+            assert ex is not None
+            obs_l.append(o)
+            ext_l.append(ex)
+            mm_l.append(mm)
+            vm_l.append(vm)
+        return (
+            np.concatenate(obs_l, axis=0),
+            np.concatenate(ext_l, axis=0),
+            np.concatenate(mm_l, axis=0),
+            np.concatenate(vm_l, axis=0),
+        )
+
+    def step(
+        self,
+        moves: np.ndarray | Sequence[int],
+        verbs: np.ndarray | Sequence[int],
+        collect_stats: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict]]:
+        if not self._pools:
+            raise RuntimeError("_MixedArenaVecEnv is not open")
+        m_arr = np.asarray(moves, dtype=np.uint8)
+        v_arr = np.asarray(verbs, dtype=np.uint8)
+        if m_arr.shape != (self.num_envs,) or v_arr.shape != (self.num_envs,):
+            raise ValueError(f"Action shapes must be ({self.num_envs},), got {m_arr.shape}, {v_arr.shape}")
+        obs_l, ext_l, rew_l, done_l, out_l, mm_l, vm_l = [], [], [], [], [], [], []
+        stats_all: list[dict] = []
+        for s, e, env in self._pools:
+            o, ex, r, d, oc, mm, vm, st = env.step(m_arr[s:e], v_arr[s:e], collect_stats=collect_stats)
+            assert ex is not None
+            obs_l.append(o)
+            ext_l.append(ex)
+            rew_l.append(r)
+            done_l.append(d)
+            out_l.append(oc)
+            mm_l.append(mm)
+            vm_l.append(vm)
+            for item in st:
+                item["env_idx"] = int(item["env_idx"]) + s
+                stats_all.append(item)
+        return (
+            np.concatenate(obs_l, axis=0),
+            np.concatenate(ext_l, axis=0),
+            np.concatenate(rew_l, axis=0),
+            np.concatenate(done_l, axis=0),
+            np.concatenate(out_l, axis=0),
+            np.concatenate(mm_l, axis=0),
+            np.concatenate(vm_l, axis=0),
+            stats_all,
+        )
+
+
 def train_ppo(
     run_name: str,
     init_bc: Optional[str] = None,
@@ -178,6 +353,10 @@ def train_ppo(
     death_pen: float = -5.0,
     timeout_pen: float = -6.0,
     ag_kill_bonus: float = 3.0,
+    shadow_kill_bonus: float = 0.0,
+    shadow_kill_cap: int = 6,
+    exact_kit_frac: float = 0.0,
+    tentacle_prox_pen: float = 0.0,
     unbury_bias: float = -2.0,
     eval_every: int = 40,
     eval_seeds: int = 25,
@@ -216,6 +395,10 @@ def train_ppo(
             f"Actor minibatch must have at least 2 samples for finite advantage normalization "
             f"(got rollout_len={rollout_len} * envs_per_mb={envs_per_mb} = {rollout_len * envs_per_mb})"
         )
+    shadow_kill_bonus = _validate_finite_float("shadow_kill_bonus", shadow_kill_bonus, 0.0)
+    shadow_kill_cap = _validate_nonneg_int("shadow_kill_cap", shadow_kill_cap)
+    exact_kit_frac = _validate_finite_float("exact_kit_frac", exact_kit_frac, 0.0, 1.0)
+    tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0)
 
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
@@ -254,6 +437,10 @@ def train_ppo(
         anneal_unlocked = bool(resumed_ts["anneal_unlocked"])
         dmg_scale_end = float(resumed_ts["dmg_scale_end"])
         adaptive_anneal_win = float(resumed_ts["adaptive_anneal_win"])
+        shadow_kill_bonus = _validate_finite_float("resumed shadow_kill_bonus", resumed_ts["shadow_kill_bonus"], 0.0)
+        shadow_kill_cap = _validate_nonneg_int("resumed shadow_kill_cap", resumed_ts["shadow_kill_cap"])
+        exact_kit_frac = _validate_finite_float("resumed exact_kit_frac", resumed_ts["exact_kit_frac"], 0.0, 1.0)
+        tentacle_prox_pen = _validate_finite_float("resumed tentacle_prox_pen", resumed_ts["tentacle_prox_pen"], 0.0)
         # Restore full warmup & actor schedules from the required persisted training state.
         critic_warmup_updates = int(resumed_ts["critic_warmup_updates"])
         allow_critic_only = bool(resumed_ts["allow_critic_only"])
@@ -374,6 +561,53 @@ def train_ppo(
         dense_reward_scale=1.0,  # Keep raw Rust dense deltas intact; scale cleanly in train_rew below
     )
 
+    n_exact = int(round(num_envs * exact_kit_frac))
+    n_rand = num_envs - n_exact
+    env_specs: list[tuple[int, SimConfigSpec]] = []
+    if n_rand > 0:
+        env_specs.append((n_rand, train_cfg))
+    if n_exact > 0:
+        n_exact_on = (n_exact + 1) // 2
+        n_exact_off = n_exact - n_exact_on
+        if n_exact_on > 0:
+            env_specs.append(
+                (
+                    n_exact_on,
+                    SimConfigSpec(
+                        randomize=False,
+                        spawn_ruins_nightmare=spawn_ruins_nightmare,
+                        torch_skill=True,
+                        spawn_spiders=True,
+                        require_chest_open=True,
+                        auto_reset=True,
+                        rtt_mean_ms=200.0,
+                        rtt_jitter_ms=25.0,
+                        rtt_min_ms=150.0,
+                        rtt_max_ms=250.0,
+                        dense_reward_scale=1.0,
+                    ),
+                )
+            )
+        if n_exact_off > 0:
+            env_specs.append(
+                (
+                    n_exact_off,
+                    SimConfigSpec(
+                        randomize=False,
+                        spawn_ruins_nightmare=spawn_ruins_nightmare,
+                        torch_skill=True,
+                        spawn_spiders=False,
+                        require_chest_open=True,
+                        auto_reset=True,
+                        rtt_mean_ms=200.0,
+                        rtt_jitter_ms=25.0,
+                        rtt_min_ms=150.0,
+                        rtt_max_ms=250.0,
+                        dense_reward_scale=1.0,
+                    ),
+                )
+            )
+
     # Pre-allocate rollout tensors on device
     b_obs = torch.zeros((rollout_len, num_envs, OBS_DIM), dtype=torch.float32, device=device)
     b_extra = torch.zeros((rollout_len, num_envs, CRITIC_EXTRA_DIM), dtype=torch.float32, device=device)
@@ -390,12 +624,17 @@ def train_ppo(
     recent_eps: list[dict] = []
     t_start = time.perf_counter()
 
-    with ArenaVecEnv(
-        num_envs=num_envs,
-        num_threads=num_threads,
-        config=train_cfg,
-        with_critic_extra=True,
-    ) as env:
+    env_cm = (
+        ArenaVecEnv(
+            num_envs=num_envs,
+            num_threads=num_threads,
+            config=train_cfg,
+            with_critic_extra=True,
+        )
+        if len(env_specs) == 1 and env_specs[0][1] is train_cfg
+        else _MixedArenaVecEnv(env_specs, num_threads=num_threads)
+    )
+    with env_cm as env:
         init_seeds = np.arange(
             TRAIN_SEED_BASE + seed * 10_000,
             TRAIN_SEED_BASE + seed * 10_000 + num_envs,
@@ -419,10 +658,14 @@ def train_ppo(
             obs_np, extra_np, _, d_s, _, mm_np, vm_np, _ = env.step(mv_s, vb_s, collect_stats=False)
             assert extra_np is not None
         prev_hp = (obs_np[:, 0] * 150.0).astype(np.float32).copy()
+        prev_ag_hp_frac = extra_np[:, 0].astype(np.float32).copy()
+        ep_sh_kills = np.zeros((num_envs,), dtype=np.int32)
 
         print(
             f"[PPO:{run_name}] Starting {num_updates} updates ({num_updates * batch_steps:,} env-steps, "
-            f"N={num_envs}, T={rollout_len}, threads={num_threads}, torch_threads={torch.get_num_threads()})"
+            f"N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, threads={num_threads}, "
+            f"torch_threads={torch.get_num_threads()}, sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, "
+            f"tent_pen={tentacle_prox_pen})"
         )
 
         for upd in range(start_update + 1, num_updates + 1):
@@ -509,6 +752,20 @@ def train_ppo(
                 term_rust = np.where(is_done, np.where(is_win, 10.0, -10.0), 0.0).astype(np.float32)
                 dense_rust = np.maximum(0.0, rew_np - term_rust + 0.0005).astype(np.float32)
 
+                cur_ag_hp_frac = extra_np[:, 0].astype(np.float32)
+                dense_term, ep_sh_kills = _compute_dense_with_shadow_bonus(
+                    dense_rust=dense_rust,
+                    prev_ag_hp_frac=prev_ag_hp_frac,
+                    cur_ag_hp_frac=cur_ag_hp_frac,
+                    is_done=is_done,
+                    done_stats=done_stats,
+                    ep_sh_kills=ep_sh_kills,
+                    cur_dmg_scale=cur_dmg_scale,
+                    shadow_kill_bonus=shadow_kill_bonus,
+                    shadow_kill_cap=shadow_kill_cap,
+                )
+                prev_ag_hp_frac = cur_ag_hp_frac.copy()
+
                 # Non-farmable HP-loss discipline: penalize only HP lost (never reward healing).
                 cur_hp = (obs_np[:, 0] * 150.0).astype(np.float32)
                 hp_lost = np.where(
@@ -523,6 +780,11 @@ def train_ppo(
                 kill_bonus = np.where(ag_dead_now & (~prev_ag_dead), ag_kill_bonus, 0.0).astype(np.float32)
                 prev_ag_dead = np.where(is_done, False, prev_ag_dead | ag_dead_now)
 
+                # Non-farmable tentacle danger-zone shaping (pure client-visible obs[131:147]):
+                # penalizes lingering inside 5.2u of any tentacle so Wilson avoids 60-dmg flinch-locks
+                # before the 0.45s AtkPre + 200ms RTT window closes. Strictly <= 0 (zero penalty >= 5.2u).
+                t_pen = _compute_tentacle_prox_penalty(obs_np, is_done, tentacle_prox_pen)
+
                 term_train = np.where(
                     is_win,
                     win_bonus,
@@ -531,7 +793,8 @@ def train_ppo(
                 train_rew = (
                     -step_penalty
                     - hp_loss_coef * hp_lost
-                    + cur_dmg_scale * dense_rust
+                    - t_pen
+                    + dense_term
                     + kill_bonus
                     + term_train
                 ).astype(np.float32)
@@ -725,6 +988,10 @@ def train_ppo(
                     "anneal_unlocked": anneal_unlocked,
                     "dmg_scale_end": dmg_scale_end,
                     "adaptive_anneal_win": adaptive_anneal_win,
+                    "shadow_kill_bonus": shadow_kill_bonus,
+                    "shadow_kill_cap": shadow_kill_cap,
+                    "exact_kit_frac": exact_kit_frac,
+                    "tentacle_prox_pen": tentacle_prox_pen,
                     "critic_warmup_updates": critic_warmup_updates,
                     "allow_critic_only": allow_critic_only,
                     "kl_init_coef": kl_init_coef,
@@ -775,6 +1042,10 @@ def train_ppo(
                     "anneal_unlocked": anneal_unlocked,
                     "dmg_scale_end": dmg_scale_end,
                     "adaptive_anneal_win": adaptive_anneal_win,
+                    "shadow_kill_bonus": shadow_kill_bonus,
+                    "shadow_kill_cap": shadow_kill_cap,
+                    "exact_kit_frac": exact_kit_frac,
+                    "tentacle_prox_pen": tentacle_prox_pen,
                     "critic_warmup_updates": critic_warmup_updates,
                     "allow_critic_only": allow_critic_only,
                     "kl_init_coef": kl_init_coef,
@@ -852,6 +1123,10 @@ def main() -> None:
     parser.add_argument("--death-pen", type=float, default=-5.0)
     parser.add_argument("--timeout-pen", type=float, default=-6.0)
     parser.add_argument("--ag-kill-bonus", type=float, default=3.0)
+    parser.add_argument("--shadow-kill-bonus", type=float, default=0.0)
+    parser.add_argument("--shadow-kill-cap", type=int, default=6)
+    parser.add_argument("--exact-kit-frac", type=float, default=0.0)
+    parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-seeds", type=int, default=25)
     parser.add_argument("--seed", type=int, default=101)
@@ -896,6 +1171,10 @@ def main() -> None:
         death_pen=args.death_pen,
         timeout_pen=args.timeout_pen,
         ag_kill_bonus=args.ag_kill_bonus,
+        shadow_kill_bonus=args.shadow_kill_bonus,
+        shadow_kill_cap=args.shadow_kill_cap,
+        exact_kit_frac=args.exact_kit_frac,
+        tentacle_prox_pen=args.tentacle_prox_pen,
         eval_every=args.eval_every,
         eval_seeds=args.eval_seeds,
         seed=args.seed,

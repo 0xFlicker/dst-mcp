@@ -58,7 +58,13 @@ from sim.train.model import (
     masked_logits,
     save_checkpoint,
 )
-from sim.train.ppo import compute_update_schedule, train_ppo
+from sim.train.ppo import (
+    _MixedArenaVecEnv,
+    _compute_dense_with_shadow_bonus,
+    _compute_tentacle_prox_penalty,
+    compute_update_schedule,
+    train_ppo,
+)
 
 
 def _make_demo_frame(
@@ -1304,6 +1310,10 @@ class TestSimTrainPipeline(unittest.TestCase):
                     "anneal_unlocked": True,
                     "dmg_scale_end": 0.1,
                     "adaptive_anneal_win": 0.35,
+                    "shadow_kill_bonus": 0.75,
+                    "shadow_kill_cap": 6,
+                    "exact_kit_frac": 0.5,
+                    "tentacle_prox_pen": 0.04,
                     "critic_warmup_updates": 0,
                     "allow_critic_only": False,
                     "kl_init_coef": 0.0,
@@ -1357,6 +1367,10 @@ class TestSimTrainPipeline(unittest.TestCase):
             assert resumed_ts_after is not None
             self.assertAlmostEqual(float(resumed_ts_after["dmg_scale_end"]), 0.1, places=6)
             self.assertAlmostEqual(float(resumed_ts_after["adaptive_anneal_win"]), 0.35, places=6)
+            self.assertAlmostEqual(float(resumed_ts_after["shadow_kill_bonus"]), 0.75, places=6)
+            self.assertEqual(int(resumed_ts_after["shadow_kill_cap"]), 6)
+            self.assertAlmostEqual(float(resumed_ts_after["exact_kit_frac"]), 0.5, places=6)
+            self.assertAlmostEqual(float(resumed_ts_after["tentacle_prox_pen"]), 0.04, places=6)
             self.assertTrue(bool(resumed_ts_after["anneal_unlocked"]))
             self.assertAlmostEqual(float(resumed_ts_after["cur_dmg_scale"]), 0.2 * 0.992, places=6)
 
@@ -1835,6 +1849,119 @@ class TestSimTrainPipeline(unittest.TestCase):
                         out_path=Path(td) / "bad_rec.json",
                         label="bad",
                         recorded_actions=bad_traj,
+                    )
+
+    def test_ppo_shaping_helpers_validation_and_mixed_env(self) -> None:
+        # 1) Exact shadow-kill extraction + per-episode cap + episode reset + simultaneous AG damage
+        # Env 0: simultaneous AG dmg (0.02 -> 0.10 rust) + 1 shadow kill (+0.05 rust) with cap=2, ep_sh_kills=1 -> pays 1 * 0.80
+        # Env 1: 1 shadow kill (+0.05 rust) when already at cap=2 -> pays 0.00 (non-farmable!)
+        # Env 2: terminal step with done_stats reporting 2 total kills (ep_sh_kills=1 -> delta=1) -> pays 1 * 0.80 and resets ep_sh_kills to 0
+        dense_rust = np.array([0.15, 0.05, 0.05], dtype=np.float32)
+        prev_ag = np.array([0.80, 0.80, 0.50], dtype=np.float32)
+        cur_ag = np.array([0.78, 0.80, 1.00], dtype=np.float32)
+        is_done = np.array([False, False, True], dtype=bool)
+        done_stats = [{"env_idx": 2, "shadow_kills": 2}]
+        ep_sh = np.array([1, 2, 1], dtype=np.int32)
+        dense_out, next_ep_sh = _compute_dense_with_shadow_bonus(
+            dense_rust=dense_rust,
+            prev_ag_hp_frac=prev_ag,
+            cur_ag_hp_frac=cur_ag,
+            is_done=is_done,
+            done_stats=done_stats,
+            ep_sh_kills=ep_sh,
+            cur_dmg_scale=2.0,
+            shadow_kill_bonus=0.80,
+            shadow_kill_cap=2,
+        )
+        # Env 0: 2.0 * 0.10 + 0.80 = 1.00; Env 1: 0.0 (capped); Env 2: 0.80 (ag_dense_rust=0 + 1*0.80)
+        self.assertAlmostEqual(float(dense_out[0]), 1.00, places=5)
+        self.assertAlmostEqual(float(dense_out[1]), 0.00, places=5)
+        self.assertAlmostEqual(float(dense_out[2]), 0.80, places=5)
+        self.assertEqual(next_ep_sh.tolist(), [2, 3, 0])
+
+        # When shadow_kill_bonus == 0.0, preserves raw cur_dmg_scale * dense_rust identically.
+        raw_out, _ = _compute_dense_with_shadow_bonus(
+            dense_rust=dense_rust,
+            prev_ag_hp_frac=prev_ag,
+            cur_ag_hp_frac=cur_ag,
+            is_done=is_done,
+            done_stats=done_stats,
+            ep_sh_kills=ep_sh,
+            cur_dmg_scale=2.0,
+            shadow_kill_bonus=0.0,
+            shadow_kill_cap=2,
+        )
+        np.testing.assert_allclose(raw_out, 2.0 * dense_rust, atol=1e-6)
+
+        # 2) Tentacle proximity penalty: strictly >= 0 inside 5.2u, 0 outside 5.2u, 0 on terminal steps.
+        obs_t = np.zeros((4, OBS_DIM), dtype=np.float32)
+        obs_t[0, 131] = 1.0
+        obs_t[0, 132] = 2.6 / 25.0  # dist=2.6u -> half of 0.20 = 0.10
+        obs_t[1, 131] = 1.0
+        obs_t[1, 132] = 5.2 / 25.0  # exactly 5.2u -> 0.0
+        obs_t[2, 131] = 1.0
+        obs_t[2, 132] = 1.0 / 25.0  # terminal step -> 0.0
+        # env 3 has no tentacle -> 0.0
+        t_pen = _compute_tentacle_prox_penalty(
+            obs_t, np.array([False, False, True, False], dtype=bool), tentacle_prox_pen=0.20
+        )
+        self.assertAlmostEqual(float(t_pen[0]), 0.10, places=5)
+        self.assertEqual(float(t_pen[1]), 0.0)
+        self.assertEqual(float(t_pen[2]), 0.0)
+        self.assertEqual(float(t_pen[3]), 0.0)
+
+        # 3) _MixedArenaVecEnv lifecycle, shape checks, and env_idx offsetting across pools
+        cfg_a = SimConfigSpec(randomize=False, spawn_spiders=True, auto_reset=False, max_ticks=1)
+        cfg_b = SimConfigSpec(randomize=False, spawn_spiders=False, auto_reset=False, max_ticks=1)
+        mixed = _MixedArenaVecEnv([(2, cfg_a), (1, cfg_b)], num_threads=1)
+        with self.assertRaises(RuntimeError):
+            mixed.reset([1, 2, 3])
+        with mixed as env:
+            with self.assertRaises(ValueError):
+                env.reset([1, 2])
+            o, ex, mm, vm = env.reset([10, 11, 12])
+            self.assertEqual(o.shape, (3, OBS_DIM))
+            self.assertEqual(ex.shape, (3, CRITIC_EXTRA_DIM))
+            with self.assertRaises(ValueError):
+                env.step([0, 0], [0, 0])
+            _, _, _, d, _, _, _, st = env.step([0, 0, 0], [0, 0, 0], collect_stats=True)
+            self.assertEqual(d.tolist(), [1, 1, 1])
+            self.assertEqual(sorted(s["env_idx"] for s in st), [0, 1, 2])
+            by_idx = {s["env_idx"]: s for s in st}
+            self.assertTrue(by_idx[0]["spiders_enabled"])
+            self.assertTrue(by_idx[1]["spiders_enabled"])
+            self.assertFalse(by_idx[2]["spiders_enabled"])
+        with self.assertRaises(RuntimeError):
+            mixed.step([0, 0, 0], [0, 0, 0])
+
+        # 4) Reject invalid/bool/non-finite shaping & mixed-kit args up front
+        with tempfile.TemporaryDirectory() as td:
+            for kwargs in [
+                {"shadow_kill_bonus": -0.1},
+                {"shadow_kill_bonus": float("nan")},
+                {"shadow_kill_bonus": True},
+                {"shadow_kill_cap": -1},
+                {"shadow_kill_cap": True},
+                {"exact_kit_frac": -0.1},
+                {"exact_kit_frac": 1.1},
+                {"exact_kit_frac": True},
+                {"tentacle_prox_pen": -0.05},
+                {"tentacle_prox_pen": float("inf")},
+                {"tentacle_prox_pen": False},
+            ]:
+                with self.assertRaises(ValueError):
+                    train_ppo(
+                        run_name="bad_shaping",
+                        total_steps=4,
+                        num_envs=2,
+                        num_threads=1,
+                        rollout_len=2,
+                        ppo_epochs=1,
+                        num_minibatches=1,
+                        eval_every=1,
+                        eval_seeds=1,
+                        out_dir=td,
+                        **kwargs,
                     )
 
     def test_quantize_dir(self) -> None:
