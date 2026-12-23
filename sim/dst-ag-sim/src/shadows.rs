@@ -269,11 +269,11 @@ impl Shadow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TentacleState {
-    BloodPuddle, // `minotaur_blood_big`, ~0.67 s before emerging
-    BreachPre,   // `breach_pre`, ~0.67 s
+    BloodPuddle, // `minotaur_blood_big`, 21t (0.70s) before emerging
+    BreachPre,   // `breach_pre`, ~0.67s
     Active,      // idle / retargeting at 4.0 u
     AtkPre,      // winding up whip (0.45 s)
-    AtkLoop,     // `atk_loop` double-strike window (2 hits, 0.33 s apart)
+    AtkLoop,     // `atk_loop` double-strike (SGbigshadowtentacle Frame 7 & Frame 17; loops inside 6.0u)
     Despawn,     // `atk_pst` / `breach_pst`
 }
 
@@ -287,7 +287,6 @@ pub struct Tentacle {
     pub state_ticks: u32,
     pub lifetime: f32,
     pub cooldown: f32,
-    pub hits_left: u8,
 }
 
 impl Tentacle {
@@ -301,7 +300,6 @@ impl Tentacle {
             state_ticks: 0,
             lifetime: TENTACLE_LIFETIME_SECS,
             cooldown: 0.0,
-            hits_left: 0,
         }
     }
 
@@ -335,7 +333,6 @@ impl Tentacle {
         if self.lifetime <= 0.0 && self.state != TentacleState::Despawn {
             self.state = TentacleState::Despawn;
             self.state_timer = 0.45;
-            self.hits_left = 0;
         }
         match self.state {
             TentacleState::BloodPuddle => {
@@ -366,27 +363,29 @@ impl Tentacle {
                 if self.state_timer <= 0.0 {
                     self.state = TentacleState::AtkLoop;
                     self.state_ticks = 0;
-                    self.hits_left = 1;
-                    if dist(self.x, self.z, px, pz) <= TENTACLE_HIT_RANGE {
-                        return Some(TENTACLE_RAW_DAMAGE);
-                    }
                 }
                 None
             }
             TentacleState::AtkLoop => {
                 self.state_ticks = self.state_ticks.saturating_add(1);
-                if self.state_ticks >= TENTACLE_DOUBLE_STRIKE_TICKS {
-                    let dmg = if self.hits_left > 0 && dist(self.x, self.z, px, pz) <= TENTACLE_HIT_RANGE {
-                        Some(TENTACLE_RAW_DAMAGE)
+                let hit = if (self.state_ticks == TENTACLE_HIT1_TICK
+                    || self.state_ticks == TENTACLE_HIT2_TICK)
+                    && dist(self.x, self.z, px, pz) <= TENTACLE_HIT_RANGE
+                {
+                    Some(TENTACLE_RAW_DAMAGE)
+                } else {
+                    None
+                };
+                if self.state_ticks >= TENTACLE_ATK_LOOP_TICKS {
+                    // SGbigshadowtentacle: loops straight back into attack while target <= 6.0u.
+                    if dist(self.x, self.z, px, pz) <= TENTACLE_STOPATTACK_RANGE {
+                        self.state_ticks = 0;
                     } else {
-                        None
-                    };
-                    self.hits_left = 0;
-                    self.state = TentacleState::Active;
-                    self.cooldown = TENTACLE_ATK_COOLDOWN_SECS;
-                    return dmg;
+                        self.state = TentacleState::Active;
+                        self.cooldown = 0.0;
+                    }
                 }
-                None
+                hit
             }
             TentacleState::Despawn => {
                 self.state_timer -= dt;

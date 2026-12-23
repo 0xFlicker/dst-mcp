@@ -1,17 +1,20 @@
 //! Clean-room DST build 768736 tuning constants, Day 9.74 World 7 kit,
 //! domain randomization config, and immutable schema/engine fingerprinting.
 //!
-//! Provenance note: Every numeric constant below was cross-checked against
-//! repository-verified build 768736 citations in `GAME_ONTOLOGY.md`,
-//! `docs/HANDOFF.md`, `docs/RUST_SIM_PLAN.md`, `mod/modmain.lua`,
-//! `mod/scripts/dst_mcp/combat.lua`, and `test/guardian-combat.test.mjs`,
-//! plus live traces in `.local/guardian-fight-01/*-trace.json` and 6 human
-//! demos (`.local/human-demos/run-01..06.jsonl`, ~43.8k frames).
-//! No Klei source code is copied here.
-//! Pending Windows `scripts.zip` in-memory verification: `spider_dropper` AI,
-//! torch ignition/burn on AG, `spear` backup weapon, `flower_cave` exact
-//! `IsInLight` threshold/dimming, `taunt`/`gore` trigger rates, and exact
-//! `minotaur` walk/charge/melee reach constants.
+//! Provenance note: Constants below were verified in memory against the local
+//! DST build 768736 `scripts.zip` (`tuning.lua`, `prefabs/minotaur.lua`,
+//! `stategraphs/SGminotaur.lua`, `brains/minotaurbrain.lua`,
+//! `prefabs/bigshadowtentacle.lua`, `stategraphs/SGbigshadowtentacle.lua`,
+//! `prefabs/ruins_cavein_obstacle.lua`, `prefabs/mininglantern.lua`,
+//! `prefabs/flower_cave.lua`, `prefabs/torch.lua`, `prefabs/torchfire_common.lua`,
+//! `prefabs/fire.lua`, `standardcomponents.lua`, `components/grue.lua`,
+//! `components/shadowcreaturespawner.lua`, `stategraphs/SGshadowcreature.lua`,
+//! `prefabs/shadowcreature.lua`, `components/health.lua`) plus empirical
+//! `.local/human-demos/run-01..06.jsonl` (~43.8k frames) and `mod/modmain.lua`.
+//! No Klei source code is copied into this repository.
+//! Deferred (would expand obs/verb schema; pending operator confirmation):
+//! `spider_dropper` (HP 400, dmg 20, range 6/3, period 4..6s, aggros only if hit
+//! by monster), `TOSS` ground-torch verb, and `spear` backup weapon (34 dmg, 150 uses).
 
 pub const ENGINE_NAME: &str = "dst-ag-sim";
 pub const ENGINE_VERSION: &str = "0.1.0";
@@ -48,8 +51,10 @@ pub const WILSON_HIT_FRAME_SECS: f32 = 8.0 / 30.0; // Frame 8 impact (~0.267 s)
 pub const WILSON_CHAIN_FRAME_SECS: f32 = 14.0 / 30.0; // Frame 14 chain window (~0.467 s, empirical p50=0.47s)
 pub const WILSON_FLINCH_SECS: f32 = 7.0 / 30.0; // ~0.233 s hit-flinch window
 pub const WILSON_HUNGER_DRAIN_PER_SEC: f32 = 75.0 / 480.0; // 75 hunger / 480 s day
-pub const WILSON_CAVE_SANITY_DRAIN_PER_SEC: f32 = 40.0 / 480.0; // ~40 sanity / day in lit cave (before auras)
-pub const WILSON_NIGHT_SANITY_DRAIN_PER_SEC: f32 = 5.0 / 60.0; // Darkness drain (~5/min)
+pub const WILSON_CAVE_SANITY_DRAIN_PER_SEC: f32 = 100.0 / (60.0 * 20.0); // SANITY_NIGHT_LIGHT = -5.0/min (tuning.lua)
+pub const WILSON_NIGHT_SANITY_DRAIN_PER_SEC: f32 = 100.0 / (60.0 * 2.0); // SANITY_NIGHT_DARK = -50.0/min (tuning.lua)
+pub const SANITYAURA_MED_PER_SEC: f32 = 100.0 / (30.0 * 5.0); // -40/min (bigshadowtentacle.lua)
+pub const SANITYAURA_LARGE_PER_SEC: f32 = 100.0 / (30.0 * 2.0); // -100/min (shadowcreature.lua when crazy)
 
 pub const HAMBAT_BASE_DAMAGE: f32 = 59.5;
 pub const HAMBAT_SPOIL_SECS: f32 = 10.0 * 480.0; // 10 days = 4800 s
@@ -67,14 +72,14 @@ pub const FOOTBALLHAT_RECIPE_GRASS: u32 = 3; // Actually 1 rope = 3 cutgrass
 pub const TORCH_CRAFT_SECS: f32 = 1.25;
 pub const TORCH_RECIPE_GRASS: u32 = 2;
 pub const TORCH_RECIPE_TWIGS: u32 = 2;
-pub const TORCH_FULL_SECS: f32 = 75.0;
-pub const TORCH_LIGHT_RADIUS: f32 = 3.0; // Handheld fire radius (~2-3u core)
+pub const TORCH_FULL_SECS: f32 = 75.0; // TORCH_FUEL = night_time * 1.25 (tuning.lua)
+pub const TORCH_LIGHT_RADIUS: f32 = 2.0; // TORCH_RADIUS[1] base un-skilled Wilson (tuning.lua)
 
-pub const LANTERN_FULL_SECS: f32 = 468.0; // Full dry lamp = 468 s
+pub const LANTERN_FULL_SECS: f32 = 468.0; // LANTERN_LIGHTTIME = (night + dusk) * 2.6 = 468 s
 pub const LANTERN_BULB_REFUEL_SECS: f32 = 90.0; // Each lightbulb adds up to 90 s
-pub const LANTERN_MAX_RADIUS: f32 = 5.5;
-pub const LANTERN_MIN_RADIUS: f32 = 2.0;
-pub const LANTERN_HALF_COMBAT_RADIUS: f32 = 4.2;
+pub const LANTERN_MAX_RADIUS: f32 = 5.0; // Lerp(3, 5, fuel_pct) (mininglantern.lua)
+pub const LANTERN_MIN_RADIUS: f32 = 3.0;
+pub const LANTERN_HALF_COMBAT_RADIUS: f32 = 4.0;
 
 pub const GLOWBERRY_DURATION_SECS: f32 = 60.0;
 pub const GLOWBERRY_MAX_RADIUS: f32 = 3.0;
@@ -88,13 +93,14 @@ pub const BLUECAP_SANITY_DELTA: f32 = -15.0;
 pub const BLUECAP_HUNGER_DELTA: f32 = 12.5;
 pub const BLUECAP_EAT_SECS: f32 = 0.85;
 
-/// Charlie (grue) darkness attack timing & damage.
-/// First warning hiss ~3.0 s, strike ~5.5-8.0 s in pitch darkness, repeat ~5.0 s.
-pub const CHARLIE_WARN_SECS: f32 = 2.8;
-pub const CHARLIE_FIRST_STRIKE_SECS: f32 = 5.5;
-pub const CHARLIE_REPEAT_STRIKE_SECS: f32 = 4.8;
-pub const CHARLIE_RAW_DAMAGE: f32 = 100.0;
-pub const CHARLIE_SANITY_DELTA: f32 = -20.0;
+/// Charlie (grue) darkness attack timing & damage (components/grue.lua + tuning.lua).
+/// First strike: 5..10s, repeat: 5..11s; warning at 0.4..0.8 * nextHitTime.
+pub const CHARLIE_FIRST_MIN_SECS: f32 = 5.0;
+pub const CHARLIE_FIRST_MAX_SECS: f32 = 10.0;
+pub const CHARLIE_REPEAT_MIN_SECS: f32 = 5.0;
+pub const CHARLIE_REPEAT_MAX_SECS: f32 = 11.0;
+pub const CHARLIE_RAW_DAMAGE: f32 = 100.05; // GRUEDAMAGE = 150 * 0.667 (tuning.lua)
+pub const CHARLIE_SANITY_DELTA: f32 = -20.0; // -SANITY_MEDLARGE
 
 // ---------------------------------------------------------------------------
 // Nominal Day 9.74 World 7 Arena & Starting Kit (empirical run-01..06 extrema)
@@ -151,11 +157,13 @@ pub const AG_MELEE_HIT_RADIUS: f32 = 5.1;
 pub const AG_MELEE_HIT_TICKS: u32 = 16; // Frame 16 @ 30 Hz (0.533 s)
 pub const AG_MELEE_DUR_TICKS: u32 = 32; // Empirical p50=1.06s, p90=1.07s (n=69)
 pub const AG_MELEE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
-pub const AG_MELEE_COOLDOWN_SECS: f32 = 1.6;
-pub const AG_SANITY_AURA_PER_SEC: f32 = 10.0 / 60.0; // Base close-range aura (1/dist^2 falloff matches live ~5.5 san/min at 9-10u!)
-pub const AG_SANITY_AURA_RADIUS: f32 = 12.0;
+pub const AG_MELEE_COOLDOWN_SECS: f32 = 2.0; // MINOTAUR_ATTACK_PERIOD = 2 (tuning.lua)
+pub const AG_BURN_SECS: f32 = 10.0; // MakeLargeBurnableCharacter burntime = 10 (standardcomponents.lua)
+pub const AG_BURN_DELAY_SECS: f32 = 1.0; // health.fire_timestart = 1 (components/health.lua)
+pub const AG_BURN_DPS: f32 = 7.75; // MakeLargePropagator heatoutput = 6..9.5 midpoint
+pub const AG_BURN_LIGHT_RADIUS: f32 = 4.0; // FXLevel 3 fire radius = 4 (prefabs/fire.lua)
 
-pub const AG_PAW_LOOP_TICKS: u32 = 44; // 6t atk_pre (0.20s) + 38t paw_loop (1.27s) = 44t (1.467s)
+pub const AG_PAW_LOOP_TICKS: u32 = 45; // SGminotaur run_start SetTimeout(1.5) = 45t
 pub const AG_CHARGE_MIN_TRIGGER_DIST: f32 = 6.8;
 pub const AG_CHARGE_MAX_TICKS: u32 = 44; // ~1.467s max unobstructed charge
 pub const AG_CHARGE_HIT_RADIUS: f32 = 3.90; // Empirical max=3.88u (n=9, run-01..06; pending scripts.zip)
@@ -191,6 +199,7 @@ pub const AG_LEAP_LOCK_TICKS: u32 = 30; // Exact 1.00 s SGminotaur target lock t
 pub const AG_LEAP_LAUNCH_TICKS: u32 = 45; // Exact 1.50 s launch tick
 pub const AG_LEAP_AIR_TICKS: u32 = 16; // Empirical p50=0.53s, p90=0.54s (n=39)
 pub const AG_JUMP_ATK_PST_TICKS: u32 = 22; // Empirical p50=0.74s, p90=0.74s (n=13)
+pub const AG_TAUNT_TICKS: u32 = 40; // SGminotaur leap_attack_pst -> taunt (empirical p50=1.33s, n=87)
 pub const AG_LEAP_OVERSHOOT: f32 = 2.00; // +2.0 u past locked target position
 pub const AG_LEAP_RING1_RADIUS: f32 = 4.00;
 pub const AG_LEAP_RING2_RADIUS: f32 = 5.35; // r=3.0 + ringWidth=1.65 + player=0.5 (plus margin)
@@ -200,27 +209,34 @@ pub const AG_LEAP_LAND_STUN_TICKS: u32 = 108; // Exact 3.60 s total stun (14t st
 pub const AG_LEAP_COOLDOWN_SECS: f32 = 10.0;
 pub const AG_LEAP_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 
-/// Phase 2 bigshadowtentacle hazard (empirical run-01..06, pending scripts.zip).
-pub const TENTACLE_BLOOD_DELAY_SECS: f32 = 0.67; // Empirical n=166 p50=0.67s
+pub const CAVEIN_MIN_PER_SLAM: u32 = 3; // minotaur.lua startobstacledrop math.random(3, 4)
+pub const CAVEIN_MAX_PER_SLAM: u32 = 4;
+
+/// Phase 2 bigshadowtentacle hazard (prefabs/bigshadowtentacle.lua + SGbigshadowtentacle.lua + minotaur.lua).
+pub const TENTACLE_BLOOD_DELAY_SECS: f32 = 21.0 / 30.0; // minotaur_blood_big DoTaskInTime(21*FRAMES) = 0.70s
 pub const TENTACLE_BREACH_PRE_SECS: f32 = 0.67; // Empirical n=166 p50=0.67s
-pub const TENTACLE_HIT_RANGE: f32 = 4.50; // Empirical max atk_loop hit dist=4.36u (n=22)
-pub const TENTACLE_RETARGET_RANGE: f32 = 4.00;
+pub const TENTACLE_HIT_RANGE: f32 = 4.50; // TENTACLE_ATTACK_DIST=4.0 + target radius 0.5 (empirical max=4.36u)
+pub const TENTACLE_RETARGET_RANGE: f32 = 4.00; // TENTACLE_ATTACK_DIST = 4
+pub const TENTACLE_STOPATTACK_RANGE: f32 = 6.00; // TENTACLE_STOPATTACK_DIST = 6 (loops attack while inside)
 pub const TENTACLE_ATK_WINDUP_SECS: f32 = 0.45;
-pub const TENTACLE_DOUBLE_STRIKE_TICKS: u32 = 10; // Exact 10t (0.333s) gap between same-tentacle 12 HP hits
-pub const TENTACLE_ATK_COOLDOWN_SECS: f32 = 1.25;
-pub const TENTACLE_RAW_DAMAGE: f32 = 60.0; // Empirical 12 HP armored through football helmet (n=22)
-pub const TENTACLE_LIFETIME_SECS: f32 = 31.1; // Empirical n=165 p50=31.13s, p90=31.20s
-pub const TENTACLE_SPAWN_MIN_CD: f32 = 5.0; // Observed Phase 2 burst gap p50=6.20s, mean=7.90s
-pub const TENTACLE_SPAWN_MAX_CD: f32 = 10.5;
-pub const TENTACLE_SPAWN_MIN_R: f32 = 3.8; // Observed spawn dist from AG p10=3.99, p50=4.00, p90=4.44
-pub const TENTACLE_SPAWN_MAX_R: f32 = 4.4;
+pub const TENTACLE_HIT1_TICK: u32 = 7; // SGbigshadowtentacle Frame 7
+pub const TENTACLE_HIT2_TICK: u32 = 17; // SGbigshadowtentacle Frame 17 (+10t = 0.333s)
+pub const TENTACLE_ATK_LOOP_TICKS: u32 = 28; // animqueueover loop check (~0.93s)
+pub const TENTACLE_RAW_DAMAGE: f32 = 60.0; // BIG_TENTACLE_DAMAGE = 60 (12 HP armored)
+pub const TENTACLE_LIFETIME_SECS: f32 = 30.0; // DoTaskInTime(30, testremove)
+pub const TENTACLE_CHECK_TICKS: u32 = 6; // minotaur.lua DoPeriodicTask(0.2, checkfortentacledrop)
+pub const TENTACLE_LOCAL_CAP: usize = 5; // SpawnBigBloodDrop: < 5 within 5u of AG
+pub const TENTACLE_LOCAL_CAP_RADIUS: f32 = 5.0;
+pub const TENTACLE_SPAWN_R: f32 = 4.0; // Exact radius = 4 from AG
 pub const MAX_TENTACLES: usize = 6;
 
 // ---------------------------------------------------------------------------
-// Sanity Nightmare Creatures (`SGshadowcreature` & `SGruinsnightmare`)
+// Sanity Nightmare Creatures (`shadowcreaturespawner.lua` + `SGshadowcreature.lua`)
 // ---------------------------------------------------------------------------
-pub const SHADOW_SPAWN_SANITY_PCT: f32 = 0.15; // <= 30 / 200 sanity
-pub const SHADOW_SPAWN_SANITY_VAL: f32 = WILSON_MAX_SANITY * SHADOW_SPAWN_SANITY_PCT; // 30.0
+pub const SHADOW_SPAWN_PCT_LOW: f32 = 0.50; // <= 100 / 200 sanity -> MAXPOP = 1 (CrawlingHorror)
+pub const SHADOW_SPAWN_PCT_HIGH: f32 = 0.10; // <= 20 / 200 sanity -> MAXPOP = 2 (50% Terrorbeak)
+pub const SHADOW_SPAWN_INTERVAL_MIN: f32 = 5.0; // SANITYMONSTERS_SPAWN_INTERVAL = 5
+pub const SHADOW_SPAWN_INTERVAL_MAX: f32 = 15.0; // + SANITYMONSTERS_SPAWN_VARIANCE = 10
 pub const CRAWLER_MAX_HP: f32 = 300.0;
 pub const CRAWLER_SPEED: f32 = 3.0;
 pub const CRAWLER_RAW_DAMAGE: f32 = 20.0; // 4 HP armored
@@ -233,8 +249,8 @@ pub const BEAK_RAW_DAMAGE: f32 = 50.0; // 10 HP armored
 pub const BEAK_SANITY_GAIN: f32 = 33.0;
 pub const BEAK_ATK_COOLDOWN: f32 = 1.50;
 
-pub const RUINS_NIGHTMARE_MAX_HP: f32 = 1000.0;
-pub const RUINS_NIGHTMARE_SPEED: f32 = 4.5;
+pub const RUINS_NIGHTMARE_MAX_HP: f32 = 850.0; // RUINSNIGHTMARE_HEALTH = 850 (tuning.lua)
+pub const RUINS_NIGHTMARE_SPEED: f32 = 5.0; // RUINSNIGHTMARE_SPEED = 5 (tuning.lua)
 pub const RUINS_NIGHTMARE_RAW_DAMAGE: f32 = 50.0; // 10 HP armored
 pub const RUINS_NIGHTMARE_SANITY_GAIN: f32 = 33.0;
 pub const RUINS_NIGHTMARE_HORN_TRIGGER_SECS: f32 = 20.0 / 30.0; // atk_walk_pre Frame 20 (~0.667-0.86s)
@@ -434,9 +450,14 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_CHARGE_STUN_MIN_TICKS as u64);
     mix(&mut h, AG_STUN_MULT_TICKS as u64);
     mix(&mut h, AG_STUN_MIN_TICKS as u64);
+    mix(&mut h, AG_BURN_SECS.to_bits() as u64);
+    mix(&mut h, AG_BURN_DELAY_SECS.to_bits() as u64);
+    mix(&mut h, AG_BURN_DPS.to_bits() as u64);
+    mix(&mut h, AG_BURN_LIGHT_RADIUS.to_bits() as u64);
     mix(&mut h, AG_PAW_LOOP_TICKS as u64);
     mix(&mut h, AG_MELEE_HIT_TICKS as u64);
     mix(&mut h, AG_MELEE_DUR_TICKS as u64);
+    mix(&mut h, AG_MELEE_COOLDOWN_SECS.to_bits() as u64);
     mix(&mut h, AG_STUN_PRE_TICKS as u64);
     mix(&mut h, AG_STUN_JUMP_PRE_TICKS as u64);
     mix(&mut h, AG_STUN_PST_TICKS as u64);
@@ -445,6 +466,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_LEAP_LAUNCH_TICKS as u64);
     mix(&mut h, AG_LEAP_AIR_TICKS as u64);
     mix(&mut h, AG_JUMP_ATK_PST_TICKS as u64);
+    mix(&mut h, AG_TAUNT_TICKS as u64);
     mix(&mut h, AG_LEAP_LAND_STUN_TICKS as u64);
     mix(&mut h, AG_LEAP_RING2_START_TICK as u64);
     mix(&mut h, AG_LEAP_RING2_END_TICK as u64);
@@ -459,24 +481,45 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, CAVEIN_CENTER_X.to_bits() as u64);
     mix(&mut h, CAVEIN_CENTER_Z.to_bits() as u64);
     mix(&mut h, CAVEIN_SPAWN_RADIUS.to_bits() as u64);
+    mix(&mut h, CAVEIN_MIN_PER_SLAM as u64);
+    mix(&mut h, CAVEIN_MAX_PER_SLAM as u64);
     mix(&mut h, TENTACLE_BLOOD_DELAY_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_BREACH_PRE_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_HIT_RANGE.to_bits() as u64);
     mix(&mut h, TENTACLE_RETARGET_RANGE.to_bits() as u64);
+    mix(&mut h, TENTACLE_STOPATTACK_RANGE.to_bits() as u64);
     mix(&mut h, TENTACLE_ATK_WINDUP_SECS.to_bits() as u64);
-    mix(&mut h, TENTACLE_DOUBLE_STRIKE_TICKS as u64);
-    mix(&mut h, TENTACLE_ATK_COOLDOWN_SECS.to_bits() as u64);
+    mix(&mut h, TENTACLE_HIT1_TICK as u64);
+    mix(&mut h, TENTACLE_HIT2_TICK as u64);
+    mix(&mut h, TENTACLE_ATK_LOOP_TICKS as u64);
     mix(&mut h, TENTACLE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, TENTACLE_LIFETIME_SECS.to_bits() as u64);
-    mix(&mut h, TENTACLE_SPAWN_MIN_CD.to_bits() as u64);
-    mix(&mut h, TENTACLE_SPAWN_MAX_CD.to_bits() as u64);
-    mix(&mut h, TENTACLE_SPAWN_MIN_R.to_bits() as u64);
-    mix(&mut h, TENTACLE_SPAWN_MAX_R.to_bits() as u64);
+    mix(&mut h, TENTACLE_CHECK_TICKS as u64);
+    mix(&mut h, TENTACLE_LOCAL_CAP as u64);
+    mix(&mut h, TENTACLE_LOCAL_CAP_RADIUS.to_bits() as u64);
+    mix(&mut h, TENTACLE_SPAWN_R.to_bits() as u64);
+    mix(&mut h, SHADOW_SPAWN_PCT_LOW.to_bits() as u64);
+    mix(&mut h, SHADOW_SPAWN_PCT_HIGH.to_bits() as u64);
+    mix(&mut h, SHADOW_SPAWN_INTERVAL_MIN.to_bits() as u64);
+    mix(&mut h, SHADOW_SPAWN_INTERVAL_MAX.to_bits() as u64);
+    mix(&mut h, RUINS_NIGHTMARE_MAX_HP.to_bits() as u64);
+    mix(&mut h, RUINS_NIGHTMARE_SPEED.to_bits() as u64);
     mix(&mut h, CRAWLER_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, BEAK_ATK_DUR_SECS.to_bits() as u64);
     mix(&mut h, SHADOW_ANIMQUEUEOVER_SECS.to_bits() as u64);
     mix(&mut h, WILSON_MOVE_SPEED.to_bits() as u64);
     mix(&mut h, WILSON_CHAIN_FRAME_SECS.to_bits() as u64);
+    mix(&mut h, WILSON_NIGHT_SANITY_DRAIN_PER_SEC.to_bits() as u64);
+    mix(&mut h, SANITYAURA_MED_PER_SEC.to_bits() as u64);
+    mix(&mut h, SANITYAURA_LARGE_PER_SEC.to_bits() as u64);
+    mix(&mut h, LANTERN_MIN_RADIUS.to_bits() as u64);
+    mix(&mut h, LANTERN_MAX_RADIUS.to_bits() as u64);
+    mix(&mut h, TORCH_LIGHT_RADIUS.to_bits() as u64);
+    mix(&mut h, CHARLIE_FIRST_MIN_SECS.to_bits() as u64);
+    mix(&mut h, CHARLIE_FIRST_MAX_SECS.to_bits() as u64);
+    mix(&mut h, CHARLIE_REPEAT_MIN_SECS.to_bits() as u64);
+    mix(&mut h, CHARLIE_REPEAT_MAX_SECS.to_bits() as u64);
+    mix(&mut h, CHARLIE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, ARENA_CENTER_X.to_bits() as u64);
     mix(&mut h, ARENA_CENTER_Z.to_bits() as u64);
     mix(&mut h, ARENA_HALF_X.to_bits() as u64);

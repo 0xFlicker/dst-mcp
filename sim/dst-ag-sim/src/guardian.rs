@@ -23,6 +23,7 @@ pub enum AgState {
     JumpAtkPre,
     JumpAtkLoop,
     JumpAtkPst,
+    Taunt,
     Dead,
 }
 
@@ -42,6 +43,7 @@ impl AgState {
             Self::JumpAtkPre => "jump_atk_pre",
             Self::JumpAtkLoop => "jump_atk_loop",
             Self::JumpAtkPst => "jump_atk_pst",
+            Self::Taunt => "taunt",
             Self::Dead => "death",
         }
     }
@@ -56,7 +58,7 @@ impl AgState {
             Self::Bite => 4,
             Self::StunPre | Self::StunJumpPre => 5,
             Self::StunLoop => 6,
-            Self::StunPst | Self::JumpAtkPst => 7,
+            Self::StunPst | Self::JumpAtkPst | Self::Taunt => 7,
             Self::JumpAtkPre => 8,
             Self::JumpAtkLoop => 9,
             Self::Dead => 10,
@@ -104,6 +106,8 @@ pub struct AncientGuardian {
     pub charge_ticks: u32,
     pub stun_target_ticks: u32,
     pub stun_total_ticks: u32,
+    pub burn_rem: f32,
+    pub burn_delay: f32,
 
     // Phase 2 Leap + 2-ring GroundPound (exact integer tick deadlines avoid f32 accumulation drift).
     pub leap_locked: bool,
@@ -141,6 +145,8 @@ impl AncientGuardian {
             charge_ticks: 0,
             stun_target_ticks: 0,
             stun_total_ticks: 0,
+            burn_rem: 0.0,
+            burn_delay: 0.0,
             leap_locked: false,
             leap_tx: x,
             leap_tz: z,
@@ -156,6 +162,25 @@ impl AncientGuardian {
 
     pub fn anim_frame(&self) -> u32 {
         (self.state_timer * 30.0) as u32
+    }
+
+    pub fn ignite(&mut self) {
+        if self.state == AgState::Dead {
+            return;
+        }
+        if self.burn_rem <= 0.0 {
+            self.burn_delay = AG_BURN_DELAY_SECS;
+        }
+        self.burn_rem = AG_BURN_SECS;
+    }
+
+    #[inline]
+    pub fn fire_pos(&self) -> Option<(f32, f32)> {
+        if self.burn_rem > 0.0 && self.state != AgState::Dead {
+            Some((self.x, self.z))
+        } else {
+            None
+        }
     }
 
     pub fn take_damage(&mut self, dmg: f32) -> (bool, bool) {
@@ -201,6 +226,20 @@ impl AncientGuardian {
         self.state_timer = (self.state_ticks as f32) * DT;
         self.atk_cd = (self.atk_cd - dt).max(0.0);
         self.leap_cd = (self.leap_cd - dt).max(0.0);
+        if self.burn_rem > 0.0 {
+            self.burn_rem = (self.burn_rem - dt).max(0.0);
+            if self.burn_delay > 0.0 {
+                self.burn_delay = (self.burn_delay - dt).max(0.0);
+            } else {
+                let (killed, p2) = self.take_damage(AG_BURN_DPS * dt);
+                if p2 {
+                    ev.entered_phase2 = true;
+                }
+                if killed {
+                    return ev;
+                }
+            }
+        }
         let prev_x = self.x;
         let prev_z = self.z;
         let gd = dist(self.x, self.z, px, pz);
@@ -308,13 +347,17 @@ impl AncientGuardian {
                     arena.shatter_pillar(pid);
                     ev.pillar_slammed = true;
                     if is_perm {
-                        // Permanent pillar quake spawns ceiling debris uniformly across the fight floor
-                        // (empirical run-01..06: r <= 20u from (-634.0, 562.1), p50=13.4u, p90=18.75u).
-                        let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-                        let r = rng.range_f32(0.0, 1.0).sqrt() * CAVEIN_SPAWN_RADIUS;
-                        let rock_x = CAVEIN_CENTER_X + ang.cos() * r;
-                        let rock_z = CAVEIN_CENTER_Z + ang.sin() * r;
-                        arena.spawn_cavein(rock_x, rock_z);
+                        // minotaur.lua startobstacledrop: 3..4 falling rocks uniformly by area
+                        // within r <= 20u of (-634.0, 562.1).
+                        let count = CAVEIN_MIN_PER_SLAM
+                            + rng.range_u32(CAVEIN_MAX_PER_SLAM - CAVEIN_MIN_PER_SLAM + 1);
+                        for _ in 0..count {
+                            let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                            let r = rng.range_f32(0.0, 1.0).sqrt() * CAVEIN_SPAWN_RADIUS;
+                            let rock_x = CAVEIN_CENTER_X + ang.cos() * r;
+                            let rock_z = CAVEIN_CENTER_Z + ang.sin() * r;
+                            arena.spawn_cavein(rock_x, rock_z);
+                        }
                     }
                     if self.charge_ticks >= AG_CHARGE_STUN_MIN_TICKS {
                         // Exact integer tick total stun from StunPre entry (no 6.0 s cap; empirical max 7.60s).
@@ -422,6 +465,12 @@ impl AncientGuardian {
             }
             AgState::JumpAtkPst => {
                 if self.state_ticks >= AG_JUMP_ATK_PST_TICKS {
+                    // SGminotaur leap_attack_pst transitions into taunt on animover.
+                    enter_state(self, AgState::Taunt);
+                }
+            }
+            AgState::Taunt => {
+                if self.state_ticks >= AG_TAUNT_TICKS {
                     enter_state(self, AgState::Walk);
                     self.atk_cd = 1.2;
                 }

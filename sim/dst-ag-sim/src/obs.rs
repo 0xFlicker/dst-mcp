@@ -46,13 +46,14 @@ pub fn build_action_mask(
     let mut verb_ok = [false; VERB_ACTIONS];
     verb_ok[0] = true; // NONE
     verb_ok[1] = ag.state != AgState::Dead && dist(player.x, player.z, ag.x, ag.z) <= 48.0;
+    let ag_fire = ag.fire_pos();
     verb_ok[2] = shadows.iter().any(|s| {
         matches!(s.kind, ShadowKind::Terrorbeak | ShadowKind::RuinsNightmare)
-            && player.can_see_point(arena, s.x, s.z)
+            && player.can_see_point(arena, ag_fire, s.x, s.z)
     });
     verb_ok[3] = shadows
         .iter()
-        .any(|s| s.kind == ShadowKind::CrawlingHorror && player.can_see_point(arena, s.x, s.z));
+        .any(|s| s.kind == ShadowKind::CrawlingHorror && player.can_see_point(arena, ag_fire, s.x, s.z));
     verb_ok[4] = player.has_hambat && player.hands != HandItem::Hambat;
     verb_ok[5] = player.has_lantern_carried
         && player.lantern_fuel > 0.0
@@ -175,6 +176,7 @@ pub fn build_obs(
     }
 
     // 4. Shadows K=4 * 9 (36 floats: indices 95..131) — sorted nearest first.
+    let ag_fire = ag.fire_pos();
     let mut s_idx: Vec<(f32, usize)> = shadows
         .iter()
         .enumerate()
@@ -192,7 +194,7 @@ pub fn build_obs(
         out[base + 4] = if s.kind == ShadowKind::RuinsNightmare { 1.0 } else { 0.0 };
         out[base + 5] = if s.attacking { 1.0 } else { 0.0 };
         out[base + 6] = (s.atk_elapsed / 2.0).clamp(0.0, 2.0);
-        out[base + 7] = if player.can_see_point(arena, s.x, s.z) { 1.0 } else { 0.0 };
+        out[base + 7] = if player.can_see_point(arena, ag_fire, s.x, s.z) { 1.0 } else { 0.0 };
         out[base + 8] = sd / 25.0;
     }
 

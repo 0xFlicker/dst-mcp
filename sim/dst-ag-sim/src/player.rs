@@ -5,6 +5,7 @@
 use crate::arena::{dist, Arena, GroundLantern};
 use crate::config::*;
 use crate::latency::VerbAction;
+use crate::rng::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandItem {
@@ -93,6 +94,7 @@ pub struct Player {
     pub light_val: f32, // 0..=1 normalized light intensity at Wilson
     pub vis_radius: f32, // effective CanEntitySeeTarget radius centered on Wilson
     pub dark_timer: f32,
+    pub charlie_target: f32,
     pub charlie_warned: bool,
     pub charlie_has_struck: bool,
     pub charlie_hits: u32,
@@ -158,6 +160,7 @@ impl Player {
             light_val: 1.0,
             vis_radius: LANTERN_MAX_RADIUS,
             dark_timer: 0.0,
+            charlie_target: CHARLIE_FIRST_MIN_SECS,
             charlie_warned: false,
             charlie_has_struck: false,
             charlie_hits: 0,
@@ -252,7 +255,13 @@ impl Player {
     /// `wormlight_lesser` keeps `IsInLight()` true for 60s, but shrinks linearly so at
     /// `t >= 21s` (`r < 1.95u`) targets outside that pinhole vanish unless inside an
     /// ambient flower or ground lantern light!
-    pub fn can_see_point(&self, arena: &Arena, tx: f32, tz: f32) -> bool {
+    pub fn can_see_point(
+        &self,
+        arena: &Arena,
+        ag_fire: Option<(f32, f32)>,
+        tx: f32,
+        tz: f32,
+    ) -> bool {
         if self.hands == HandItem::Lantern && self.lantern_fuel > 0.0 {
             return dist(self.x, self.z, tx, tz) <= self.lantern_radius() + 10.0;
         }
@@ -263,7 +272,12 @@ impl Player {
         if self.glow_radius() >= 1.95 {
             return true;
         }
-        // Otherwise target itself must sit in a stationary/ambient light source.
+        // Otherwise target itself must sit in a stationary/ambient or burning-AG light source.
+        if let Some((fx, fz)) = ag_fire {
+            if dist(tx, tz, fx, fz) <= AG_BURN_LIGHT_RADIUS + 0.5 {
+                return true;
+            }
+        }
         if let Some(gl) = &self.ground_lantern {
             if self.lantern_fuel > 0.0 && dist(tx, tz, gl.x, gl.z) <= self.lantern_radius() + 0.5 {
                 return true;
@@ -318,7 +332,7 @@ impl Player {
         hp_dmg
     }
 
-    pub fn update_lighting(&mut self, arena: &Arena) {
+    pub fn update_lighting(&mut self, arena: &Arena, ag_fire: Option<(f32, f32)>) {
         let mut max_r = 0.0f32;
         let mut lit = false;
         if self.hands == HandItem::Lantern && self.lantern_fuel > 0.0 {
@@ -335,6 +349,13 @@ impl Player {
             max_r = max_r.max(gr);
             // `IsInLight()` stays true for the entire 60 s even at a 0.4 u pinhole.
             lit = true;
+        }
+        if let Some((fx, fz)) = ag_fire {
+            let d = dist(self.x, self.z, fx, fz);
+            if d <= AG_BURN_LIGHT_RADIUS {
+                max_r = max_r.max(AG_BURN_LIGHT_RADIUS - d);
+                lit = true;
+            }
         }
         if let Some(gl) = &self.ground_lantern {
             if self.lantern_fuel > 0.0 {
@@ -358,7 +379,14 @@ impl Player {
 
     /// Tick fuel, spoilage, hunger, sanity, Charlie, and busy/craft/eat timers.
     /// Returns true if Charlie struck this tick.
-    pub fn tick_survival(&mut self, dt: f32, arena: &Arena, ag_dist: f32) -> bool {
+    pub fn tick_survival(
+        &mut self,
+        dt: f32,
+        arena: &Arena,
+        ag_fire: Option<(f32, f32)>,
+        extra_sanity_drain_per_sec: f32,
+        rng: &mut Rng,
+    ) -> bool {
         if self.dead {
             return false;
         }
@@ -467,40 +495,42 @@ impl Player {
         }
 
         // Update lighting after light-changing actions complete, before sanity & Charlie checks.
-        self.update_lighting(arena);
+        self.update_lighting(arena, ag_fire);
 
-        // Sanity drain: cave baseline (5.0/min) + AG inverse-square aura (live traces avg ~5.5 san/min at ~9.5u) + darkness drain.
-        let mut san_drain = WILSON_CAVE_SANITY_DRAIN_PER_SEC;
-        if ag_dist <= AG_SANITY_AURA_RADIUS {
-            let falloff = (4.0 / ag_dist.max(2.0).powi(2)).min(1.0);
-            san_drain += AG_SANITY_AURA_PER_SEC * falloff;
-        }
+        // Sanity drain: cave baseline (SANITY_NIGHT_LIGHT = -5/min) + tentacle/shadow auras + darkness (-50/min).
+        // `minotaur.lua` has no `sanityaura` component.
+        let mut san_drain = WILSON_CAVE_SANITY_DRAIN_PER_SEC + extra_sanity_drain_per_sec;
         if !self.in_light {
             san_drain += WILSON_NIGHT_SANITY_DRAIN_PER_SEC;
         }
         self.sanity = (self.sanity - san_drain * dt).max(0.0);
 
-        // Charlie darkness strike timer.
+        // Charlie darkness strike timer (components/grue.lua: first 5..10s, repeat 5..11s).
         if !self.in_light {
+            if self.dark_ticks == 0 {
+                self.charlie_target = if self.charlie_has_struck {
+                    rng.range_f32(CHARLIE_REPEAT_MIN_SECS, CHARLIE_REPEAT_MAX_SECS)
+                } else {
+                    rng.range_f32(CHARLIE_FIRST_MIN_SECS, CHARLIE_FIRST_MAX_SECS)
+                };
+            }
             self.dark_ticks += 1;
             self.dark_timer += dt;
-            if !self.charlie_warned && self.dark_timer >= CHARLIE_WARN_SECS {
+            if !self.charlie_warned && self.dark_timer >= self.charlie_target * 0.6 {
                 self.charlie_warned = true;
             }
-            let threshold = if self.charlie_has_struck {
-                CHARLIE_REPEAT_STRIKE_SECS
-            } else {
-                CHARLIE_FIRST_STRIKE_SECS
-            };
-            if self.dark_timer >= threshold {
+            if self.dark_timer >= self.charlie_target {
                 self.dark_timer = 0.0;
                 self.charlie_has_struck = true;
+                self.charlie_warned = false;
                 self.charlie_hits += 1;
+                self.charlie_target = rng.range_f32(CHARLIE_REPEAT_MIN_SECS, CHARLIE_REPEAT_MAX_SECS);
                 self.sanity = (self.sanity + CHARLIE_SANITY_DELTA).max(0.0);
                 self.apply_damage(CHARLIE_RAW_DAMAGE);
                 return true;
             }
         } else {
+            self.dark_ticks = 0;
             self.dark_timer = 0.0;
             self.charlie_warned = false;
             self.charlie_has_struck = false;

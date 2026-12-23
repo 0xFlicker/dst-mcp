@@ -63,9 +63,9 @@ pub struct ArenaEnv {
     pub terminal_paid: bool,
     pub outcome: Outcome,
 
-    // Shadow spawning cooldowns (matches sanity <= 30 / 200 rule).
+    // Shadow spawning cooldowns (shadowcreaturespawner.lua) & AG tentacle check ticks (minotaur.lua: 0.2s).
     pub shadow_spawn_cd: f32,
-    pub tentacle_ambient_cd: f32,
+    pub tentacle_check_ticks: u32,
 
     // Telemetry / truth-gate counters
     pub ag_hits_landed: u32,
@@ -96,8 +96,8 @@ impl ArenaEnv {
             player.x = px;
             player.z = pz;
         }
-        player.update_lighting(&arena);
         let ag = AncientGuardian::spawn(kit.ag_x, kit.ag_z);
+        player.update_lighting(&arena, ag.fire_pos());
         let latency = LatencyQueue::new(config.latency.clone(), &mut rng);
 
         Self {
@@ -115,7 +115,7 @@ impl ArenaEnv {
             terminal_paid: false,
             outcome: Outcome::Ongoing,
             shadow_spawn_cd: 3.0,
-            tentacle_ambient_cd: TENTACLE_SPAWN_MIN_CD,
+            tentacle_check_ticks: 0,
             ag_hits_landed: 0,
             shadow_kills: 0,
             shadow_hits_taken: 0,
@@ -207,7 +207,7 @@ impl ArenaEnv {
         mix_u64(((self.config.randomize as u64) << 1) | self.config.spawn_ruins_nightmare as u64);
         mix_f32(&mut mix_u64, self.config.pillar_jitter);
         mix_f32(&mut mix_u64, self.shadow_spawn_cd);
-        mix_f32(&mut mix_u64, self.tentacle_ambient_cd);
+        mix_u64(self.tentacle_check_ticks as u64);
         mix_f32(&mut mix_u64, self.reward_damage_paid);
 
         // Player state
@@ -263,7 +263,9 @@ impl ArenaEnv {
         mix_u64(p.skin_cnt as u64);
         mix_u64(p.grass_cnt as u64);
         mix_u64(p.twigs_cnt as u64);
+        mix_u64(p.dark_ticks as u64);
         mix_f32(&mut mix_u64, p.dark_timer);
+        mix_f32(&mut mix_u64, p.charlie_target);
         mix_u64(((p.charlie_warned as u64) << 1) | p.charlie_has_struck as u64);
 
         // AG state
@@ -283,6 +285,8 @@ impl ArenaEnv {
         mix_u64(a.charge_ticks as u64);
         mix_u64(a.stun_target_ticks as u64);
         mix_u64(a.stun_total_ticks as u64);
+        mix_f32(&mut mix_u64, a.burn_rem);
+        mix_f32(&mut mix_u64, a.burn_delay);
         mix_u64(a.leap_locked as u64);
         mix_f32(&mut mix_u64, a.leap_tx);
         mix_f32(&mut mix_u64, a.leap_tz);
@@ -341,7 +345,6 @@ impl ArenaEnv {
             mix_u64(t.state_ticks as u64);
             mix_f32(&mut mix_u64, t.lifetime);
             mix_f32(&mut mix_u64, t.cooldown);
-            mix_u64(t.hits_left as u64);
         }
         h
     }
@@ -622,7 +625,7 @@ impl ArenaEnv {
             if is_beak != want_beak {
                 continue;
             }
-            if !self.player.can_see_point(&self.arena, s.x, s.z) {
+            if !self.player.can_see_point(&self.arena, self.ag.fire_pos(), s.x, s.z) {
                 continue;
             }
             let d = dist(self.player.x, self.player.z, s.x, s.z);
@@ -649,7 +652,7 @@ impl ArenaEnv {
                 None => return false,
             },
         };
-        if !self.player.can_see_point(&self.arena, tx, tz) {
+        if !self.player.can_see_point(&self.arena, self.ag.fire_pos(), tx, tz) {
             return false;
         }
         // Native server-side `chainattack_cb`: issuing AttackButton while already swinging
@@ -762,13 +765,25 @@ impl ArenaEnv {
             }
         }
 
-        // 3. Survival / lighting / Charlie tick.
-        let ag_d_san = if self.ag.state != AgState::Dead {
-            dist(self.player.x, self.player.z, self.ag.x, self.ag.z)
-        } else {
-            f32::INFINITY
-        };
-        self.player.tick_survival(DT, &self.arena, ag_d_san);
+        // 3. Survival / lighting / Charlie tick (with bigshadowtentacle & shadowcreature sanity auras).
+        let mut extra_san_drain = 0.0f32;
+        for t in &self.tentacles {
+            if t.state != shadows::TentacleState::BloodPuddle && t.state != shadows::TentacleState::Despawn {
+                let d = dist(self.player.x, self.player.z, t.x, t.z);
+                if d <= 12.0 {
+                    extra_san_drain += SANITYAURA_MED_PER_SEC * (1.0 / d.max(1.0).powi(2)).min(1.0);
+                }
+            }
+        }
+        if self.player.sanity <= WILSON_MAX_SANITY * 0.15 {
+            for s in &self.shadows {
+                let d = dist(self.player.x, self.player.z, s.x, s.z);
+                if d <= 15.0 {
+                    extra_san_drain += SANITYAURA_LARGE_PER_SEC * (1.0 / d.max(1.0).powi(2)).min(1.0);
+                }
+            }
+        }
+        self.player.tick_survival(DT, &self.arena, self.ag.fire_pos(), extra_san_drain, &mut self.rng);
 
         // 4. Arena falling cave-ins & obstacle timers.
         let impacts = self.arena.tick(DT);
@@ -791,22 +806,33 @@ impl ArenaEnv {
             self.player.z = nz;
         }
 
-        // 6. Phase 2 continuous `bigshadowtentacle` spawns (also fires during stun_loop!).
-        // Empirical run-01..06: burst gap p50=6.20s/mean=7.90s, spawn dist from AG p10=3.99/p50=4.00/p90=4.44.
+        // 6. Phase 2 `minotaur.lua` `checkfortentacledrop`: every 0.2 s (6t),
+        //    chance = Remap(hp_pct, 0, 0.6, 0.05, 0.01); SpawnBigBloodDrop checks < 5 within 5u, radius = 4u.
         if self.ag.phase2 && self.ag.state != AgState::Dead {
-            self.tentacle_ambient_cd -= DT;
-            if self.tentacle_ambient_cd <= 0.0 {
-                self.tentacle_ambient_cd =
-                    self.rng.range_f32(TENTACLE_SPAWN_MIN_CD, TENTACLE_SPAWN_MAX_CD);
-                if self.tentacles.len() < MAX_TENTACLES {
-                    let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
-                    let r = self.rng.range_f32(TENTACLE_SPAWN_MIN_R, TENTACLE_SPAWN_MAX_R);
-                    let (tx, tz) = self.arena.clamp(
-                        self.ag.x + ang.cos() * r,
-                        self.ag.z + ang.sin() * r,
-                    );
-                    let tid = self.arena.alloc_id();
-                    self.tentacles.push(Tentacle::spawn_blood_puddle(tid, tx, tz));
+            self.tentacle_check_ticks = self.tentacle_check_ticks.saturating_add(1);
+            if self.tentacle_check_ticks >= TENTACLE_CHECK_TICKS {
+                self.tentacle_check_ticks = 0;
+                let hp_pct = (self.ag.hp / AG_MAX_HP).clamp(0.0, 0.6);
+                let chance = 0.05 + (hp_pct / 0.6) * (0.01 - 0.05);
+                if self.rng.chance(chance) {
+                    let local_cnt = self
+                        .tentacles
+                        .iter()
+                        .filter(|t| {
+                            t.state != shadows::TentacleState::BloodPuddle
+                                && t.state != shadows::TentacleState::Despawn
+                                && dist(t.x, t.z, self.ag.x, self.ag.z) <= TENTACLE_LOCAL_CAP_RADIUS
+                        })
+                        .count();
+                    if local_cnt < TENTACLE_LOCAL_CAP && self.tentacles.len() < MAX_TENTACLES {
+                        let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
+                        let (tx, tz) = self.arena.clamp(
+                            self.ag.x + ang.cos() * TENTACLE_SPAWN_R,
+                            self.ag.z + ang.sin() * TENTACLE_SPAWN_R,
+                        );
+                        let tid = self.arena.alloc_id();
+                        self.tentacles.push(Tentacle::spawn_blood_puddle(tid, tx, tz));
+                    }
                 }
             }
         }
@@ -822,29 +848,31 @@ impl ArenaEnv {
         }
         self.tentacles.retain(|t| !t.expired());
 
-        // 8. Sanity nightmare spawns (<= 15% = 30 / 200 sanity).
+        // 8. Sanity nightmare spawns (`shadowcreaturespawner.lua` + `tuning.lua`):
+        //    san <= 50% (100) -> maxpop = 1 (CrawlingHorror); san <= 10% (20) -> maxpop = 2 (50% Terrorbeak).
         self.shadow_spawn_cd -= DT;
-        if !self.player.dead && self.player.sanity <= SHADOW_SPAWN_SANITY_VAL && self.shadow_spawn_cd <= 0.0 {
-            let max_desired = if self.player.sanity <= 12.0 { 3 } else if self.player.sanity <= 22.0 { 2 } else { 1 };
+        let san_pct = self.player.sanity / WILSON_MAX_SANITY;
+        if !self.player.dead && san_pct <= SHADOW_SPAWN_PCT_LOW && self.shadow_spawn_cd <= 0.0 {
+            let max_desired = if san_pct <= SHADOW_SPAWN_PCT_HIGH { 2 } else { 1 };
             if self.shadows.len() < max_desired && self.shadows.len() < MAX_SHADOWS {
                 let kind = if self.config.spawn_ruins_nightmare && self.ag.phase2 && self.rng.chance(0.25) {
                     ShadowKind::RuinsNightmare
-                } else if self.player.sanity <= 15.0 && self.rng.chance(0.55) {
+                } else if san_pct < SHADOW_SPAWN_PCT_HIGH && self.rng.chance(0.5) {
                     ShadowKind::Terrorbeak
                 } else {
                     ShadowKind::CrawlingHorror
                 };
                 let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
-                let r = self.rng.range_f32(9.0, 14.0);
+                let r = self.rng.range_f32(9.0, 15.0);
                 let (sx, sz) = self.arena.clamp(
                     self.player.x + ang.cos() * r,
                     self.player.z + ang.sin() * r,
                 );
                 let sid = self.arena.alloc_id();
                 self.shadows.push(Shadow::spawn(sid, kind, sx, sz));
-                self.shadow_spawn_cd = if self.player.sanity <= 10.0 { 8.0 } else { 13.0 };
+                self.shadow_spawn_cd = self.rng.range_f32(SHADOW_SPAWN_INTERVAL_MIN, SHADOW_SPAWN_INTERVAL_MAX);
             } else {
-                self.shadow_spawn_cd = 4.0;
+                self.shadow_spawn_cd = 5.0;
             }
         }
 
@@ -883,9 +911,13 @@ impl ArenaEnv {
                 }
                 let d = dist(self.player.x, self.player.z, self.ag.x, self.ag.z);
                 if d <= WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS + 0.65
-                    && self.player.can_see_point(&self.arena, self.ag.x, self.ag.z)
+                    && self.player.can_see_point(&self.arena, self.ag.fire_pos(), self.ag.x, self.ag.z)
                 {
                     let (killed, _p2) = self.ag.take_damage(dmg);
+                    if !killed && self.player.hands == HandItem::Torch && self.player.torch_fuel > 0.0 {
+                        // TORCH_ATTACK_IGNITE_PERCENT = 1.0 (torch.lua + tuning.lua)
+                        self.ag.ignite();
+                    }
                     self.ag_hits_landed += 1;
                     if killed {
                         self.done = true;
@@ -904,7 +936,7 @@ impl ArenaEnv {
                 {
                     let d = dist(self.player.x, self.player.z, s.x, s.z);
                     if d <= SHADOW_ATK_HIT_REACH + 0.9
-                        && self.player.can_see_point(&self.arena, s.x, s.z)
+                        && self.player.can_see_point(&self.arena, self.ag.fire_pos(), s.x, s.z)
                     {
                         let (killed, _tele, sg) =
                             s.take_hit(dmg, self.player.x, self.player.z, &self.arena, &mut self.rng);

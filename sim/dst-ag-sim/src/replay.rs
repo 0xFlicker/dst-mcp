@@ -191,7 +191,7 @@ impl SimReplay {
                 sh.attacking
             );
             fmt_f32(&mut s, sh.atk_elapsed);
-            let _ = write!(s, ",\"can_hit\":{}}}", p.can_see_point(&env.arena, sh.x, sh.z));
+            let _ = write!(s, ",\"can_hit\":{}}}", p.can_see_point(&env.arena, ag.fire_pos(), sh.x, sh.z));
         }
         s.push_str("],\"tentacles\":[");
         for (i, tn) in env.tentacles.iter().enumerate() {

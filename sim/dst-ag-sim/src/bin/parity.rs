@@ -348,10 +348,8 @@ fn check_heuristic_traces(dir: &Path) -> Result<bool, String> {
             if smp.sanity > s0.sanity || smp.sanity <= 20.0 {
                 let sdt = (smp.t_sec - s0.t_sec).max(1.0);
                 let live_spm = (s0.sanity - smp.sanity) / sdt * 60.0;
-                // Compare against sim lit-cave + AG inverse-square aura at nominal 9.5u spacing.
-                let sim_spm = (WILSON_CAVE_SANITY_DRAIN_PER_SEC
-                    + AG_SANITY_AURA_PER_SEC * (4.0 / 9.5f32.powi(2)).min(1.0))
-                    * 60.0;
+                // Compare against sim lit-cave drain (SANITY_NIGHT_LIGHT = 5.0/min; minotaur has no sanityaura).
+                let sim_spm = WILSON_CAVE_SANITY_DRAIN_PER_SEC * 60.0;
                 san_rate_str = format!("{live_spm:.1} vs sim {sim_spm:.1}/m");
                 break;
             }
@@ -447,7 +445,7 @@ fn main() {
             if traces_evaluated { "evaluated" } else { "pending" }
         );
     }
-    println!("\nNote: Live DST scripts.zip in-memory verification is pending on the Windows PC (DST is not installed on this workstation).");
+    println!("\nNote: Core build 768736 constants were verified in memory against local .local/scripts.zip (spider_dropper, TOSS ground-torch verb, and spear remain deferred).");
     if had_err {
         std::process::exit(1);
     }
