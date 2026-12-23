@@ -499,6 +499,9 @@ function validateNormalizedReplay(data) {
       if (!pl || typeof pl.x !== "number" || !Number.isFinite(pl.x) || typeof pl.z !== "number" || !Number.isFinite(pl.z)) {
         throw new Error(`Invalid pillar entry at ${ctx}`);
       }
+      if (pl.r !== undefined && pl.r !== null && (typeof pl.r !== "number" || !Number.isFinite(pl.r) || pl.r < 0)) {
+        throw new Error(`Invalid pillar radius at ${ctx}`);
+      }
       if (pl.anim !== undefined && typeof pl.anim !== "string") pl.anim = "";
     }
     for (const sh of f.shadows) {
@@ -1226,18 +1229,40 @@ class ReplayPane {
         ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
         ctx.setLineDash([]);
       } else {
-        const r = (isPerm ? 2.35 : 1.0) * ppu;
-        const settling = !isPerm && (!pl.barrier || pl.pt);
-        ctx.fillStyle = isPerm
-          ? (pl.cd > 0 ? "#4a433d" : "#6b655c")
-          : (settling ? "rgba(83, 78, 71, 0.45)" : "#534e47");
-        ctx.strokeStyle = isPerm
-          ? (pl.cd > 0 ? "#c99d4e" : "#b8ab92")
-          : (settling ? "rgba(184, 171, 146, 0.55)" : "#b8ab92");
-        ctx.lineWidth = isPerm ? 2 : 1.4;
-        if (settling) ctx.setLineDash([3, 3]);
-        ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        if (settling) ctx.setLineDash([]);
+        const defaultR = isPerm ? 2.35 : 1.0;
+        const hasR = typeof pl.r === "number" && Number.isFinite(pl.r);
+        const passthrough = !isPerm && (!pl.barrier || pl.pt === true || (hasR && pl.r <= 0));
+        const partial = !isPerm && !passthrough && hasR && pl.r > 0 && pl.r < 0.99;
+        const fullR = defaultR * ppu;
+        if (passthrough) {
+          ctx.fillStyle = "rgba(83, 78, 71, 0.35)";
+          ctx.strokeStyle = "rgba(184, 171, 146, 0.55)";
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.arc(sx, sy, fullR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (partial) {
+          ctx.fillStyle = "rgba(83, 78, 71, 0.20)";
+          ctx.strokeStyle = "rgba(184, 171, 146, 0.40)";
+          ctx.lineWidth = 1.0;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.arc(sx, sy, fullR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          ctx.setLineDash([]);
+          const partR = Math.max(2, pl.r * ppu);
+          ctx.fillStyle = "rgba(105, 92, 74, 0.78)";
+          ctx.strokeStyle = "#e0b05c";
+          ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.arc(sx, sy, partR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        } else {
+          ctx.fillStyle = isPerm
+            ? (pl.cd > 0 ? "#4a433d" : "#6b655c")
+            : "#534e47";
+          ctx.strokeStyle = isPerm
+            ? (pl.cd > 0 ? "#c99d4e" : "#b8ab92")
+            : "#b8ab92";
+          ctx.lineWidth = isPerm ? 2 : 1.4;
+          ctx.beginPath(); ctx.arc(sx, sy, fullR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        }
         if (isPerm && pl.cd > 0) {
           ctx.fillStyle = "#f0b44c";
           ctx.font = `bold ${Math.max(9, Math.round(ppu * 0.65))}px ui-monospace, monospace`;

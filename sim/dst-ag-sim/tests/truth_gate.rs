@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x24c4_a744_c79e_058d;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0xd0ee_f169_9518_eb90;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -3646,16 +3646,40 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
             e_cd.ag.atk_cd,
             exp_atk_cd
         );
-        // Reposition Wilson in melee range and verify Bite triggers right as 1.40s (~42t) expires!
+        // Reposition Wilson in melee range and verify F-010 exact 42nd tick Bite (60 ticks after Gore entry)!
         e_cd.player.x = e_cd.ag.x + 3.5;
         e_cd.player.z = e_cd.ag.z;
-        for _ in 0..44 {
+        for _ in 0..41 {
             e_cd.step_single_tick();
-            if e_cd.ag.state == AgState::Bite {
-                break;
-            }
+            assert_eq!(e_cd.ag.state, AgState::Walk, "Bite must not fire before exact 60th tick of atk_cd");
         }
-        assert_eq!(e_cd.ag.state, AgState::Bite, "Follow-up Bite must fire once ~1.40s remaining atk_cd elapses");
+        assert!(e_cd.ag.atk_cd > 0.0, "atk_cd must still be positive on tick 59");
+        e_cd.step_single_tick(); // Exact 42nd tick after Gore exit (= 60th tick since Gore entry)
+        assert_eq!(e_cd.ag.atk_cd, 0.0, "atk_cd must expire cleanly on exact tick 60");
+        assert_eq!(e_cd.ag.state, AgState::Bite, "Follow-up Bite must fire on exact 42nd tick after Gore exit");
+
+        // F-010: Exact 90th-tick expiration of 3.0s rammed_cd
+        let mut e_ram = ArenaEnv::new(cfg.clone(), 513);
+        e_ram.shadow_pop_cd = 999.0;
+        e_ram.arena.pillars.clear();
+        e_ram.ag.x = -634.0;
+        e_ram.ag.z = 562.0;
+        e_ram.ag.state = AgState::Walk;
+        e_ram.ag.rammed_cd = AG_RAMMED_COOLDOWN_SECS;
+        e_ram.ag.atk_cd = 99.0;
+        e_ram.ag.has_rammed = false;
+        for _ in 0..89 {
+            e_ram.player.x = e_ram.ag.x + 6.0;
+            e_ram.player.z = e_ram.ag.z;
+            e_ram.step_single_tick();
+            assert_eq!(e_ram.ag.state, AgState::Walk, "PawLoop must not start before exact 90th tick of rammed_cd");
+        }
+        assert!(e_ram.ag.rammed_cd > 0.0, "rammed_cd must still be positive on tick 89");
+        e_ram.player.x = e_ram.ag.x + 6.0;
+        e_ram.player.z = e_ram.ag.z;
+        e_ram.step_single_tick(); // Exact 90th tick
+        assert_eq!(e_ram.ag.rammed_cd, 0.0, "rammed_cd must expire cleanly on exact tick 90");
+        assert_eq!(e_ram.ag.state, AgState::PawLoop, "PawLoop must start on exact 90th tick of rammed_cd");
 
         // Stopped Gore (overshoot) must not restart atk_cd (stays 0.0 if already ready)
         let mut e_stop = ArenaEnv::new(cfg.clone(), 512);
@@ -3675,11 +3699,13 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         assert_eq!(e_stop.ag.atk_cd, 0.0, "Stopped Gore (run_stop) must not restart atk_cd");
     }
 
-    // 5. F-002: `ruins_cavein_obstacle` progressive capsule sizing (`OnUpdateObstacleSize`):
-    //    - During 0.5s settle: passthrough (0 radius), no shove.
-    //    - At settle completion with Wilson at 1.0u: establishes partial radius=0.5u (clear=1.0u),
-    //      blocking inward reversal while allowing outward movement.
-    //    - Across successive 0.5s periodic updates as Wilson moves outward: expands to full 1.0u (clear=1.50u).
+    // 5. F-002, F-009 & F-012: `ruins_cavein_obstacle` exact 15-tick settle + progressive capsule sizing
+    //    (`OnUpdateObstacleSize`) and replay zero/partial/full state fidelity:
+    //    - During exact 15-tick (0.5s) settle: passthrough (0 radius), no shove.
+    //    - At settle completion (t0) with Wilson at 1.0u: establishes partial radius=0.5u (clear=1.0u),
+    //      blocking inward reversal while replay emits `pt:false, r:0.5`.
+    //    - Resizes on EXACT ticks t0+15 and t0+30 (not +14, not +29, not +17!).
+    //    - Zero-radius settled cave-in (Wilson centered on rock) emits `barrier:true, pt:true, r:0`.
     {
         let mut env = ArenaEnv::new(cfg.clone(), 508);
         env.shadow_pop_cd = 999.0;
@@ -3688,62 +3714,136 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         let pid = env.arena.spawn_cavein(-634.0, 555.0).expect("spawn cavein");
         env.player.x = -634.0;
         env.player.z = 556.0; // 1.0u North of falling rock
-        // Advance through 1.40s fall (42t) + 0.25s partial settle (8t) = 50t
-        for _ in 0..50 {
+        // Advance tick-by-tick until the rock impacts ground (falling -> false).
+        for _ in 0..60 {
+            env.step_single_tick();
+            if !env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present").falling {
+                break;
+            }
+        }
+        {
+            let pl = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+            assert!(!pl.falling && !pl.barrier);
+            assert!(pl.player_passthrough && pl.player_radius == 0.0);
+            assert_eq!(pl.settle_ticks, PILLAR_SETTLE_TICKS);
+            assert!((env.player.z - 556.0).abs() < 0.05, "Impacted cave-in must not shove occupied Wilson!");
+        }
+        // Advance 14 ticks of settle -> still settling (barrier=false, passthrough=true, r=0.0).
+        for _ in 0..(PILLAR_SETTLE_TICKS - 1) {
             env.step_single_tick();
         }
-        let pl = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
-        assert!(!pl.falling && !pl.barrier);
-        assert!(pl.player_passthrough && pl.player_radius == 0.0);
-        assert!((env.player.z - 556.0).abs() < 0.05, "Settling cave-in must not shove occupied Wilson!");
-
-        // Advance past remaining 0.5s settle -> barrier=true AND immediate OnUpdateObstacleSize at d=1.0u -> radius=0.5u!
-        for _ in 0..10 {
-            env.step_single_tick();
+        {
+            let pl = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+            assert!(!pl.barrier && pl.player_passthrough && pl.player_radius == 0.0 && pl.settle_ticks == 1);
+            assert!((env.player.z - 556.0).abs() < 0.05, "Settling cave-in must not shove occupied Wilson!");
         }
-        let pl2 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
-        assert!(pl2.barrier);
-        assert!(!pl2.player_passthrough, "Partial clearance (d=1.0u) must enable partial character collision immediately!");
-        assert!((pl2.player_radius - 0.5).abs() < 0.05, "Expected partial player_radius ~0.5u, got {}", pl2.player_radius);
-        // Attempting to walk inward (< 1.0u) must be blocked by the partial capsule!
-        let (rx_in, rz_in) = env.arena.resolve_player_pos(-634.0, 555.4);
-        assert!(
-            ((rx_in + 634.0).hypot(rz_in - 555.0)) >= 1.0,
-            "Partial capsule must block inward movement below 1.0u!"
-        );
 
-        // Move Wilson outward to 1.3u -> stays partial until next 0.5s periodic tick, then expands to ~0.8u!
+        // Exact 15th tick of settle (t0): barrier=true AND immediate OnUpdateObstacleSize at d=1.0u -> radius=0.5u!
+        env.step_single_tick();
+        {
+            let pl2 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+            assert!(pl2.barrier);
+            assert!(!pl2.player_passthrough, "Partial clearance (d=1.0u) must enable partial character collision immediately!");
+            assert!((pl2.player_radius - 0.5).abs() < 1e-4, "Expected partial player_radius 0.5u, got {}", pl2.player_radius);
+            assert_eq!(pl2.obstacle_update_ticks, PILLAR_OBSTACLE_UPDATE_TICKS);
+            // Attempting to walk inward (< 1.0u) must be blocked by the partial capsule!
+            let (rx_in, rz_in) = env.arena.resolve_player_pos(-634.0, 555.4);
+            assert!(
+                ((rx_in + 634.0).hypot(rz_in - 555.0)) >= 1.0,
+                "Partial capsule must block inward movement below 1.0u!"
+            );
+            // F-012: Replay partial state emits pt:false and r:0.5!
+            let mut rep_part = dst_ag_sim::replay::SimReplay::start("partial_rock", &env);
+            rep_part.capture_frame(&env, 0, VerbAction::None, "");
+            let jp = rep_part.to_json();
+            assert!(
+                jp.contains("\"prefab\":\"ruins_cavein_obstacle\"")
+                    && jp.contains("\"barrier\":true,\"pt\":false,\"r\":0.50,"),
+                "Partial cave-in replay must emit barrier:true, pt:false, r:0.50 (got {jp})"
+            );
+        }
+
+        // Move Wilson outward to 1.3u -> stays at 0.5u at t0+14, then expands to 0.8u on EXACT tick t0+15!
         env.player.z = 556.3;
-        for _ in 0..16 {
+        for _ in 0..14 {
             env.step_single_tick();
         }
-        let pl3 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
-        assert!((pl3.player_radius - 0.8).abs() < 0.05, "Expected expanded radius ~0.8u, got {}", pl3.player_radius);
+        {
+            let pl_t14 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+            assert!((pl_t14.player_radius - 0.5).abs() < 1e-4, "Must NOT resize at tick +14 (got {})", pl_t14.player_radius);
+            assert_eq!(pl_t14.obstacle_update_ticks, 1);
+        }
+        env.step_single_tick(); // Exact tick t0+15
+        {
+            let pl_t15 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+            assert!((pl_t15.player_radius - 0.8).abs() < 1e-4, "Must resize to 0.8u on exact tick +15 (got {})", pl_t15.player_radius);
+            assert_eq!(pl_t15.obstacle_update_ticks, PILLAR_OBSTACLE_UPDATE_TICKS);
+        }
 
-        // Move Wilson fully clear (2.0u) -> next 0.5s update locks full PILLAR_FALLEN_PHYS_RADIUS (1.0u -> 1.50u clear)!
+        // Move Wilson fully clear (2.0u) -> stays at 0.8u at t0+29, then locks full 1.0u on EXACT tick t0+30!
         env.player.z = 557.0;
-        for _ in 0..16 {
+        for _ in 0..14 {
             env.step_single_tick();
         }
-        let pl4 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
-        assert!((pl4.player_radius - PILLAR_FALLEN_PHYS_RADIUS).abs() < 1e-4);
-        assert_eq!(pl4.obstacle_update_timer, 0.0);
-        let (rx, rz) = env.arena.resolve_player_pos(-634.0, 555.6);
+        {
+            let pl_t29 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+            assert!((pl_t29.player_radius - 0.8).abs() < 1e-4, "Must NOT resize at tick +29 (got {})", pl_t29.player_radius);
+            assert_eq!(pl_t29.obstacle_update_ticks, 1);
+        }
+        env.step_single_tick(); // Exact tick t0+30
+        {
+            let pl_t30 = env.arena.pillars.iter().find(|p| p.id == pid).expect("rock present");
+            assert!((pl_t30.player_radius - PILLAR_FALLEN_PHYS_RADIUS).abs() < 1e-4);
+            assert_eq!(pl_t30.obstacle_update_ticks, 0);
+            let (rx, rz) = env.arena.resolve_player_pos(-634.0, 555.6);
+            assert!(
+                ((rx + 634.0).hypot(rz - 555.0)) >= PILLAR_FALLEN_PLAYER_CLEAR,
+                "Locked cave-in must block Wilson at >= 1.50u!"
+            );
+            // F-012: Replay full state emits barrier:true, pt:false, r:1
+            let mut rep_full = dst_ag_sim::replay::SimReplay::start("full_rock", &env);
+            rep_full.capture_frame(&env, 0, VerbAction::None, "");
+            let jf = rep_full.to_json();
+            assert!(
+                jf.contains("\"barrier\":true,\"pt\":false,\"r\":1.00,"),
+                "Full cave-in replay must emit barrier:true, pt:false, r:1.00 (got {jf})"
+            );
+        }
+
+        // F-012: Zero-radius settled cave-in (Wilson centered on rock -> avail=0) emits barrier:true, pt:true, r:0!
+        let mut env_zero = ArenaEnv::new(cfg.clone(), 514);
+        env_zero.shadow_pop_cd = 999.0;
+        env_zero.ag.state = AgState::StunLoop;
+        env_zero.ag.stun_target_ticks = 99_999;
+        let pid0 = env_zero.arena.spawn_cavein(-634.0, 555.0).expect("spawn centered cavein");
+        env_zero.player.x = -634.0;
+        env_zero.player.z = 555.0; // d = 0.0u -> avail = 0.0
+        for _ in 0..70 {
+            env_zero.step_single_tick();
+            if env_zero.arena.pillars.iter().find(|p| p.id == pid0).expect("rock present").barrier {
+                break;
+            }
+        }
+        let pl0 = env_zero.arena.pillars.iter().find(|p| p.id == pid0).expect("rock present");
+        assert!(pl0.barrier && pl0.player_passthrough && pl0.player_radius == 0.0);
+        let mut rep_zero = dst_ag_sim::replay::SimReplay::start("zero_rock", &env_zero);
+        rep_zero.capture_frame(&env_zero, 0, VerbAction::None, "");
+        let jz = rep_zero.to_json();
         assert!(
-            ((rx + 634.0).hypot(rz - 555.0)) >= PILLAR_FALLEN_PLAYER_CLEAR,
-            "Locked cave-in must block Wilson at >= 1.50u!"
+            jz.contains("\"barrier\":true,\"pt\":true,\"r\":0.00,"),
+            "Zero-radius passthrough cave-in replay must emit barrier:true, pt:true, r:0.00 (got {jz})"
         );
     }
 
-    // 6. Replay JSON includes dropper_web metadata when spiders active + pillar `pt` field;
-    //    state_hash detects rammed_cd / has_rammed / gore_knockback / player_radius / obstacle_update_timer.
+    // 6. Replay JSON includes dropper_web metadata when spiders active + pillar `pt` & `r` fields;
+    //    state_hash detects rammed_cd / has_rammed / gore_knockback / player_radius / settle_ticks / obstacle_update_ticks.
     {
         let mut env = ArenaEnv::new(cfg.clone(), 509);
         let mut rep = dst_ag_sim::replay::SimReplay::start("web_check", &env);
         rep.capture_frame(&env, 0, VerbAction::None, "");
         let j = rep.to_json();
         assert!(j.contains("\"dropper_web\":{\"x\":"), "Spiders=ON replay must include dropper_web arena metadata");
-        assert!(j.contains("\"pt\":false"), "Replay pillar JSON must include pt passthrough flag");
+        assert!(j.contains("\"pt\":false,\"r\":2.35,"), "Replay permanent pillar JSON must include pt:false and r:2.35");
 
         let h0 = env.state_hash();
         env.ag.rammed_cd = 1.5;
@@ -3758,7 +3858,10 @@ fn ag_build768736_brain_gore_leap_and_cavein_passthrough_regressions() {
         env.arena.pillars[0].player_radius = 0.5;
         assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.player_radius");
         env.arena.pillars[0].player_radius = PILLAR_PERM_PHYS_RADIUS;
-        env.arena.pillars[0].obstacle_update_timer = 0.25;
-        assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.obstacle_update_timer");
+        env.arena.pillars[0].settle_ticks = 7;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.settle_ticks");
+        env.arena.pillars[0].settle_ticks = 0;
+        env.arena.pillars[0].obstacle_update_ticks = 7;
+        assert_ne!(env.state_hash(), h0, "state_hash must cover pillar.obstacle_update_ticks");
     }
 }

@@ -178,15 +178,15 @@ impl SimReplay {
             fmt_f32(&mut s, pl.y);
             s.push_str(",\"z\":");
             fmt_f32(&mut s, pl.z);
-            let is_partial_or_pt = pl.player_passthrough
-                || (!pl.permanent && pl.player_radius < crate::config::PILLAR_FALLEN_PHYS_RADIUS);
             let _ = write!(
                 s,
-                ",\"anim\":\"{}\",\"barrier\":{},\"pt\":{},\"cd\":",
+                ",\"anim\":\"{}\",\"barrier\":{},\"pt\":{},\"r\":",
                 pl.anim_name(),
                 pl.barrier,
-                is_partial_or_pt
+                pl.player_passthrough
             );
+            fmt_f32(&mut s, pl.player_radius);
+            s.push_str(",\"cd\":");
             fmt_f32(&mut s, pl.cooldown);
             s.push('}');
         }

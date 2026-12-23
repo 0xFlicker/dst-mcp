@@ -13,11 +13,11 @@ pub struct Pillar {
     pub permanent: bool,
     pub falling: bool,
     pub falling_timer: f32,
-    pub settle_timer: f32,
+    pub settle_ticks: u32,
     pub barrier: bool,            // Has tag "charge_barrier"
     pub player_passthrough: bool, // `ruins_cavein_obstacle.lua` `ischaracterpassthrough` while settling/zero-radius
     pub player_radius: f32,       // Progressive character collision radius (0..PILLAR_FALLEN_PHYS_RADIUS)
-    pub obstacle_update_timer: f32, // `DoPeriodicTask(0.5, OnUpdateObstacleSize)` remaining seconds
+    pub obstacle_update_ticks: u32, // `DoPeriodicTask(0.5, OnUpdateObstacleSize)` remaining 30 Hz ticks
     pub cooldown: f32,            // `recentlycharged` remaining seconds
     pub breaking: bool,
     pub break_timer: f32,
@@ -33,11 +33,11 @@ impl Pillar {
             permanent: true,
             falling: false,
             falling_timer: 0.0,
-            settle_timer: 0.0,
+            settle_ticks: 0,
             barrier: true,
             player_passthrough: false,
             player_radius: PILLAR_PERM_PHYS_RADIUS,
-            obstacle_update_timer: 0.0,
+            obstacle_update_ticks: 0,
             cooldown: 0.0,
             breaking: false,
             break_timer: 0.0,
@@ -53,11 +53,11 @@ impl Pillar {
             permanent: false,
             falling: true,
             falling_timer: PILLAR_FALLING_SECS,
-            settle_timer: 0.0,
+            settle_ticks: 0,
             barrier: false,
             player_passthrough: true,
             player_radius: 0.0,
-            obstacle_update_timer: 0.0,
+            obstacle_update_ticks: 0,
             cooldown: 0.0,
             breaking: false,
             break_timer: 0.0,
@@ -518,15 +518,14 @@ impl Arena {
                     p.falling = false;
                     p.falling_timer = 0.0;
                     p.y = 0.0;
-                    p.settle_timer = PILLAR_SETTLE_SECS;
+                    p.settle_ticks = PILLAR_SETTLE_TICKS;
                     impacts.push((p.x, p.z));
                 }
             } else if !p.permanent && !p.breaking && !p.barrier {
-                p.settle_timer -= dt;
-                if p.settle_timer <= 0.0 {
-                    p.settle_timer = 0.0;
+                p.settle_ticks = p.settle_ticks.saturating_sub(1);
+                if p.settle_ticks == 0 {
                     p.barrier = true;
-                    p.obstacle_update_timer = 0.0;
+                    p.obstacle_update_ticks = 0;
                 }
             } else if p.breaking {
                 p.break_timer -= dt;
@@ -538,10 +537,11 @@ impl Arena {
 
     /// Progressive character capsule sizing for settled `ruins_cavein_obstacle` rocks
     /// (`ruins_cavein_obstacle.lua` `OnChangeToObstacle` + `DoPeriodicTask(0.5, OnUpdateObstacleSize)`):
-    /// evaluates immediately on settle completion and every 0.5 s until `player_radius` reaches
-    /// `PILLAR_FALLEN_PHYS_RADIUS` (1.0 u). Any positive clearance establishes a partial capsule
-    /// (`player_passthrough = false`) so Wilson cannot walk inward back through the rock.
-    pub fn update_cavein_passthrough(&mut self, dt: f32, px: f32, pz: f32) {
+    /// evaluates immediately on settle completion (`obstacle_update_ticks == 0`) and every exact
+    /// 15 ticks (0.5 s @ 30 Hz) until `player_radius` reaches `PILLAR_FALLEN_PHYS_RADIUS` (1.0 u).
+    /// Any positive clearance establishes a partial capsule (`player_passthrough = false`) so
+    /// Wilson cannot walk inward back through the rock.
+    pub fn update_cavein_passthrough(&mut self, px: f32, pz: f32) {
         for p in &mut self.pillars {
             if !p.permanent
                 && !p.falling
@@ -549,21 +549,23 @@ impl Arena {
                 && p.barrier
                 && p.player_radius < PILLAR_FALLEN_PHYS_RADIUS
             {
-                if p.obstacle_update_timer <= 0.0 {
-                    let avail = (dist(px, pz, p.x, p.z) - WILSON_PHYSICS_RADIUS)
-                        .clamp(0.0, PILLAR_FALLEN_PHYS_RADIUS);
-                    if avail > 0.0 {
-                        p.player_radius = avail;
-                        p.player_passthrough = false;
+                if p.obstacle_update_ticks > 0 {
+                    p.obstacle_update_ticks -= 1;
+                    if p.obstacle_update_ticks > 0 {
+                        continue;
                     }
-                    if p.player_radius < PILLAR_FALLEN_PHYS_RADIUS {
-                        p.obstacle_update_timer = PILLAR_OBSTACLE_UPDATE_SECS;
-                    } else {
-                        p.obstacle_update_timer = 0.0;
-                    }
-                } else {
-                    p.obstacle_update_timer = (p.obstacle_update_timer - dt).max(0.0);
                 }
+                let avail = (dist(px, pz, p.x, p.z) - WILSON_PHYSICS_RADIUS)
+                    .clamp(0.0, PILLAR_FALLEN_PHYS_RADIUS);
+                if avail > 0.0 {
+                    p.player_radius = avail;
+                    p.player_passthrough = false;
+                }
+                p.obstacle_update_ticks = if p.player_radius < PILLAR_FALLEN_PHYS_RADIUS {
+                    PILLAR_OBSTACLE_UPDATE_TICKS
+                } else {
+                    0
+                };
             }
         }
     }

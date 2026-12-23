@@ -25,7 +25,9 @@ pub const DST_TARGET_BUILD: &str = "768736";
 /// - rev 3: build 768736 minotaurbrain (`ChaseAndRam`, `rammed` 3s cooldown, `hasrammed` close-bite,
 ///   `closetopillar`, `shouldjumpattack` 0..15u + pillar-between + cooldown rule, `gore` finisher,
 ///   stutter-step walk, mid-air leap interpolation) + `ruins_cavein_obstacle` settle passthrough.
-pub const SIM_SEMANTICS_REV: u32 = 3;
+/// - rev 4: exact 15-tick `ruins_cavein_obstacle` settle & periodic `OnUpdateObstacleSize`
+///   cadence plus tick-exact AG cooldown expiration (`atk_cd`, `rammed_cd`, `leap_cd`).
+pub const SIM_SEMANTICS_REV: u32 = 4;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -274,8 +276,8 @@ pub const PILLAR_FALLEN_AG_COLLIDE: f32 = 2.80; // Empirical n=151 min=2.69, p10
 pub const PILLAR_FALLING_SECS: f32 = 1.40; // Empirical n=360 p50=1.40s (p10=1.33s)
 pub const PILLAR_FALLING_HIT_RADIUS: f32 = 3.00; // ruins_cavein_obstacle impact radius (observed hits 1.45..2.42u)
 pub const PILLAR_FALLING_RAW_DAMAGE: f32 = 40.0; // Empirical 8 HP armored through football helmet (n=3)
-pub const PILLAR_SETTLE_SECS: f32 = 0.50; // OnChangeToObstacle delay after _endfall
-pub const PILLAR_OBSTACLE_UPDATE_SECS: f32 = 0.50; // DoPeriodicTask(.5, OnUpdateObstacleSize)
+pub const PILLAR_SETTLE_TICKS: u32 = 15; // Exact 0.50 s @ 30 Hz (OnChangeToObstacle delay after _endfall)
+pub const PILLAR_OBSTACLE_UPDATE_TICKS: u32 = 15; // Exact 0.50 s @ 30 Hz (DoPeriodicTask(.5, OnUpdateObstacleSize))
 pub const MAX_FALLEN_PILLARS: usize = 8;
 
 /// Phase 2 leap + 2-ring GroundPound (authoritative 30 Hz tick deadlines).
@@ -617,8 +619,8 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, PILLAR_PERM_PLAYER_CLEAR.to_bits() as u64);
     mix(&mut h, PILLAR_FALLEN_PHYS_RADIUS.to_bits() as u64);
     mix(&mut h, PILLAR_FALLEN_PLAYER_CLEAR.to_bits() as u64);
-    mix(&mut h, PILLAR_SETTLE_SECS.to_bits() as u64);
-    mix(&mut h, PILLAR_OBSTACLE_UPDATE_SECS.to_bits() as u64);
+    mix(&mut h, PILLAR_SETTLE_TICKS as u64);
+    mix(&mut h, PILLAR_OBSTACLE_UPDATE_TICKS as u64);
     mix(&mut h, WILSON_PHYSICS_RADIUS.to_bits() as u64);
     mix(&mut h, PILLAR_PERM_AG_WALK_CLEAR.to_bits() as u64);
     mix(&mut h, PILLAR_FALLEN_AG_COLLIDE.to_bits() as u64);

@@ -2156,11 +2156,22 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertAlmostEqual(float(warm_ts["tentacle_prox_radius"]), 5.8, places=5)
             self.assertAlmostEqual(float(warm_ts["hp_heal_coef"]), 0.045, places=5)
 
-            # F-008: exact decimal 90% boundary (0.022 / 0.0198) must pass on fresh & resumed paths;
-            # values meaningfully above 90% (0.022 / 0.0199) must still fail on both.
+            # F-008 & F-011: exact decimal 90% boundary (0.022 / 0.0198, 0.14 / 0.126, 1e-13 / 9e-14)
+            # must pass on fresh & resumed paths; values above 90% (0.022 / 0.0199) and tiny profitable
+            # healing coefficients (1e-13 / 1e-12, 1e-13 / 9.0001e-14, subnormal 1e-323 / 1e-323)
+            # must fail on BOTH fresh & resumed paths.
             self.assertEqual(_validate_hp_shaping_coefs(0.022, 0.0198), (0.022, 0.0198))
-            with self.assertRaises(ValueError):
-                _validate_hp_shaping_coefs(0.022, 0.0199)
+            self.assertEqual(_validate_hp_shaping_coefs(0.022, 0.9 * 0.022), (0.022, 0.9 * 0.022))
+            self.assertEqual(_validate_hp_shaping_coefs(0.14, 0.126), (0.14, 0.126))
+            self.assertEqual(_validate_hp_shaping_coefs(1e-13, 9e-14), (1e-13, 9e-14))
+            for bad_loss, bad_heal in [
+                (0.022, 0.0199),
+                (1e-13, 1e-12),
+                (1e-13, 9.0001e-14),
+                (1e-323, 1e-323),
+            ]:
+                with self.assertRaises(ValueError):
+                    _validate_hp_shaping_coefs(bad_loss, bad_heal)
             train_ppo(
                 run_name="exact_90_boundary",
                 arch="mlp",
@@ -2191,19 +2202,42 @@ class TestSimTrainPipeline(unittest.TestCase):
                 eval_seeds=1,
                 out_dir=td,
             )
+            for tag, bad_loss, bad_heal in [
+                ("over_90_boundary", 0.022, 0.0199),
+                ("tiny_profitable_heal", 1e-13, 1e-12),
+            ]:
+                with self.assertRaises(ValueError):
+                    train_ppo(
+                        run_name=tag,
+                        arch="mlp",
+                        hidden_dim=16,
+                        total_steps=4,
+                        num_envs=2,
+                        num_threads=1,
+                        rollout_len=2,
+                        ppo_epochs=1,
+                        num_minibatches=1,
+                        hp_loss_coef=bad_loss,
+                        hp_heal_coef=bad_heal,
+                        eval_every=1,
+                        eval_seeds=1,
+                        out_dir=td,
+                    )
+            ts_tiny = dict(base_ts)
+            ts_tiny["hp_loss_coef"] = 1e-13
+            ts_tiny["hp_heal_coef"] = 1e-12
+            tiny_ckpt = Path(td) / "bad_resume_tiny_heal.pt"
+            save_checkpoint(tiny_ckpt, m_bad, metadata={"tag": "tiny"}, training_state=ts_tiny)
             with self.assertRaises(ValueError):
                 train_ppo(
-                    run_name="over_90_boundary",
-                    arch="mlp",
-                    hidden_dim=16,
-                    total_steps=4,
+                    run_name="bad_res_tiny_heal",
+                    resume_ckpt=str(tiny_ckpt),
+                    total_steps=8,
                     num_envs=2,
                     num_threads=1,
                     rollout_len=2,
                     ppo_epochs=1,
                     num_minibatches=1,
-                    hp_loss_coef=0.022,
-                    hp_heal_coef=0.0199,
                     eval_every=1,
                     eval_seeds=1,
                     out_dir=td,
@@ -2248,10 +2282,32 @@ class TestSimTrainPipeline(unittest.TestCase):
                 + "if (!dw || Math.abs(dw.r - 5.0) > 1e-4) {\n"
                 + "  throw new Error('dropper_web lost during normalizeSimReplay: ' + JSON.stringify(norm.arena));\n"
                 + "}\n"
+                + "const pl0 = norm.frames[0].pillars[0];\n"
+                + "if (!pl0 || pl0.pt !== false || Math.abs(pl0.r - 2.35) > 1e-4) {\n"
+                + "  throw new Error('pillar pt/r lost during normalizeSimReplay: ' + JSON.stringify(pl0));\n"
+                + "}\n"
                 + "for (const bad of [{x: NaN, z: 0, r: 5}, {x: 0, z: 0, r: 0}, {x: 0, z: 0, r: 99}, [], 'bad']) {\n"
                 + "  let threw = false;\n"
                 + "  try { validateArena({...raw.arena, dropper_web: bad}); } catch (e) { threw = true; }\n"
                 + "  if (!threw) throw new Error('expected validateArena to reject ' + JSON.stringify(bad));\n"
+                + "}\n"
+                + "// F-012: partial/zero/full/legacy pillars validate cleanly; negative/non-numeric r fails.\n"
+                + "for (const okPl of [\n"
+                + "  {id:'1', prefab:'ruins_cavein_obstacle', x:-634, z:555, barrier:true, pt:true, r:0},\n"
+                + "  {id:'2', prefab:'ruins_cavein_obstacle', x:-634, z:555, barrier:true, pt:false, r:0.5},\n"
+                + "  {id:'3', prefab:'ruins_cavein_obstacle', x:-634, z:555, barrier:true, pt:false, r:1.0},\n"
+                + "  {id:'4', prefab:'ruins_cavein_obstacle', x:-634, z:555, barrier:true, pt:false},\n"
+                + "]) {\n"
+                + "  const copy = JSON.parse(JSON.stringify(raw));\n"
+                + "  copy.frames[0].pillars = [okPl];\n"
+                + "  normalizeSimReplay(copy, 'ok_pl.json');\n"
+                + "}\n"
+                + "for (const badR of [-0.1, '0.5', NaN]) {\n"
+                + "  let threw = false;\n"
+                + "  const copy = JSON.parse(JSON.stringify(raw));\n"
+                + "  copy.frames[0].pillars = [{id:'b', prefab:'ruins_cavein_obstacle', x:-634, z:555, barrier:true, pt:false, r:badR}];\n"
+                + "  try { normalizeSimReplay(copy, 'bad_r.json'); } catch (e) { threw = true; }\n"
+                + "  if (!threw) throw new Error('expected normalizeSimReplay to reject pillar r=' + badR);\n"
                 + "}\n"
                 + "console.log('OK', JSON.stringify(dw));\n"
             )

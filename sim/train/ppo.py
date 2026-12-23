@@ -173,15 +173,19 @@ def _validate_nonneg_int(name: str, value: object, hi: int = MAX_INT32) -> int:
 def _validate_hp_shaping_coefs(
     hp_loss_coef: object, hp_heal_coef: object, prefix: str = ""
 ) -> tuple[float, float]:
+    from decimal import Decimal
+
     loss = _validate_finite_float(f"{prefix}hp_loss_coef", hp_loss_coef, 0.0, MAX_SHAPING_FLOAT)
     heal = _validate_finite_float(f"{prefix}hp_heal_coef", hp_heal_coef, 0.0, MAX_SHAPING_FLOAT)
-    max_heal = 0.9 * loss
+    max_heal_dec = Decimal("0.9") * Decimal(str(loss))
+    max_heal_flt = 0.9 * loss
     if heal > 0.0 and (
         loss <= 0.0
-        or (heal > max_heal and not math.isclose(heal, max_heal, rel_tol=1e-9, abs_tol=1e-12))
+        or heal >= loss
+        or (Decimal(str(heal)) > max_heal_dec and heal > max_heal_flt)
     ):
         raise ValueError(
-            f"{prefix}hp_heal_coef ({heal}) must be <= 0.9 * {prefix}hp_loss_coef ({max_heal}) "
+            f"{prefix}hp_heal_coef ({heal}) must be <= 0.9 * {prefix}hp_loss_coef ({float(max_heal_dec)}) "
             f"so damage+heal cannot be farmed"
         )
     return loss, heal

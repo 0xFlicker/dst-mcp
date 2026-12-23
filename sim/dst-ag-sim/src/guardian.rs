@@ -309,9 +309,19 @@ impl AncientGuardian {
 
         self.state_ticks = self.state_ticks.saturating_add(1);
         self.state_timer = (self.state_ticks as f32) * DT;
-        self.atk_cd = (self.atk_cd - dt).max(0.0);
-        self.leap_cd = (self.leap_cd - dt).max(0.0);
-        self.rammed_cd = (self.rammed_cd - dt).max(0.0);
+        // Snap sub-1e-4 f32 subtraction residuals to exact 0.0 so fixed 30 Hz cooldowns
+        // (e.g. 2.0s = 60t atk_cd, 3.0s = 90t rammed_cd, 10.0s = 300t leap_cd) expire on the exact tick.
+        let dec_cd = |cd: f32| -> f32 {
+            if dt <= 0.0 {
+                cd.max(0.0)
+            } else {
+                let rem = cd - dt;
+                if rem <= 1e-4 { 0.0 } else { rem }
+            }
+        };
+        self.atk_cd = dec_cd(self.atk_cd);
+        self.leap_cd = dec_cd(self.leap_cd);
+        self.rammed_cd = dec_cd(self.rammed_cd);
         self.retarget_ticks = self.retarget_ticks.saturating_add(1);
         if self.burn_rem > 0.0 {
             self.burn_rem = (self.burn_rem - dt).max(0.0);

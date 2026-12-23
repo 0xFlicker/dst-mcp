@@ -514,9 +514,9 @@ impl ArenaEnv {
                     | pl.breaking as u64,
             );
             mix_f32(&mut mix_u64, pl.falling_timer);
-            mix_f32(&mut mix_u64, pl.settle_timer);
+            mix_u64(pl.settle_ticks as u64);
             mix_f32(&mut mix_u64, pl.player_radius);
-            mix_f32(&mut mix_u64, pl.obstacle_update_timer);
+            mix_u64(pl.obstacle_update_ticks as u64);
             mix_f32(&mut mix_u64, pl.cooldown);
             mix_f32(&mut mix_u64, pl.break_timer);
         }
@@ -1337,7 +1337,7 @@ impl ArenaEnv {
 
         // 4. Arena scheduled/falling cave-ins & obstacle timers.
         let impacts = self.arena.tick(DT);
-        self.arena.update_cavein_passthrough(DT, self.player.x, self.player.z);
+        self.arena.update_cavein_passthrough(self.player.x, self.player.z);
         for (ix, iz) in impacts {
             if !self.player.dead && dist(self.player.x, self.player.z, ix, iz) <= PILLAR_FALLING_HIT_RADIUS {
                 self.player.apply_damage(PILLAR_FALLING_RAW_DAMAGE);
