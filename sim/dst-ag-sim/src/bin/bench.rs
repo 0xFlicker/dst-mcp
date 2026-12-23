@@ -29,7 +29,7 @@ fn run_worker(num_steps: usize, seed_base: u64) -> (usize, usize) {
         obs = res.obs;
         if res.done {
             match res.outcome {
-                Outcome::AgKilled => kills += 1,
+                Outcome::AgKilled | Outcome::ChestOpened => kills += 1,
                 Outcome::WilsonDied | Outcome::Timeout => deaths += 1,
                 Outcome::Ongoing => {}
             }

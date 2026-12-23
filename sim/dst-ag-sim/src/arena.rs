@@ -91,18 +91,122 @@ impl Pillar {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FlowerLightState {
+    On = 0,
+    Recharging = 1,
+    Charged = 2,
+}
+
 #[derive(Clone, Debug)]
 pub struct FlowerLight {
     pub id: u32,
     pub x: f32,
     pub z: f32,
+    pub base_radius: f32,
     pub radius: f32,
+    pub state: FlowerLightState,
+    pub state_timer: f32,
+    pub tween_dur: f32,
+    pub tween_elapsed: f32,
+}
+
+impl FlowerLight {
+    pub fn new_lit(id: u32, x: f32, z: f32, base_radius: f32, rem_on_secs: f32) -> Self {
+        Self {
+            id,
+            x,
+            z,
+            base_radius,
+            radius: base_radius,
+            state: FlowerLightState::On,
+            state_timer: rem_on_secs,
+            tween_dur: 0.0,
+            tween_elapsed: 0.0,
+        }
+    }
+
+    pub fn turn_off(&mut self, rng: &mut Rng) {
+        let tween = FLOWER_CAVE_TWEEN_MIN
+            + rng.range_u32((FLOWER_CAVE_TWEEN_MAX - FLOWER_CAVE_TWEEN_MIN) as u32 + 1) as f32;
+        self.state = FlowerLightState::Recharging;
+        self.tween_dur = tween;
+        self.tween_elapsed = 0.0;
+        self.state_timer = FLOWER_CAVE_RECHARGE_TIME + tween;
+    }
+
+    pub fn turn_on(&mut self, rng: &mut Rng) {
+        let tween = FLOWER_CAVE_TWEEN_MIN
+            + rng.range_u32((FLOWER_CAVE_TWEEN_MAX - FLOWER_CAVE_TWEEN_MIN) as u32 + 1) as f32;
+        self.state = FlowerLightState::On;
+        self.tween_dur = tween;
+        self.tween_elapsed = 0.0;
+        self.radius = 0.0;
+        self.state_timer =
+            FLOWER_CAVE_LIGHT_TIME + tween + rng.range_f32(0.0, FLOWER_CAVE_LIGHT_JITTER);
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct GroundLantern {
     pub x: f32,
     pub z: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct GroundTorch {
+    pub id: u32,
+    pub x: f32,
+    pub z: f32,
+    pub start_x: f32,
+    pub start_z: f32,
+    pub target_x: f32,
+    pub target_z: f32,
+    pub flight_rem: f32,
+    pub flight_dur: f32,
+    pub fuel: f32,
+    pub fuel_rate_mult: f32,
+    pub radius: f32,
+}
+
+impl GroundTorch {
+    #[inline]
+    pub fn is_landed(&self) -> bool {
+        self.flight_rem <= 0.0
+    }
+
+    #[inline]
+    pub fn fuel_pct(&self) -> f32 {
+        (self.fuel / TORCH_FULL_SECS).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DropperWeb {
+    pub active: bool,
+    pub x: f32,
+    pub z: f32,
+    pub children_inside: u8,
+    pub max_children: u8,
+    pub regen_timer: f32,
+    pub trigger_cd: f32,
+}
+
+impl DropperWeb {
+    pub fn world7(rng: &mut Rng, active: bool) -> Self {
+        let max_children = DROPPERWEB_MIN_CHILDREN
+            + rng.range_u32((DROPPERWEB_MAX_CHILDREN - DROPPERWEB_MIN_CHILDREN) as u32 + 1) as u8;
+        Self {
+            active,
+            x: DROPPERWEB_X,
+            z: DROPPERWEB_Z,
+            children_inside: if active { max_children } else { 0 },
+            max_children,
+            regen_timer: DROPPERWEB_REGEN_SECS,
+            trigger_cd: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -114,11 +218,17 @@ pub struct Arena {
     pub pillars: Vec<Pillar>,
     pub pending_caveins: Vec<(f32, f32, f32)>, // (delay_rem, x, z) staggered 0.3..2.3s drops
     pub flowers: Vec<FlowerLight>,
+    pub ground_torches: Vec<GroundTorch>,
+    pub dropper_web: DropperWeb,
     pub next_entity_id: u32,
 }
 
 impl Arena {
     pub fn world7(rng: &mut Rng, pillar_jitter: f32) -> Self {
+        Self::world7_configured(rng, pillar_jitter, false)
+    }
+
+    pub fn world7_configured(rng: &mut Rng, pillar_jitter: f32, spawn_spiders: bool) -> Self {
         let mut pillars = Vec::with_capacity(4 + MAX_FALLEN_PILLARS);
         let mut id = 101u32;
         for &(px, pz) in &WORLD7_PILLARS {
@@ -148,14 +258,12 @@ impl Arena {
             } else {
                 0.0
             };
-            flowers.push(FlowerLight {
-                id: fid,
-                x: fx + jx,
-                z: fz + jz,
-                radius: fr,
-            });
+            // Stagger initial ON countdown (55..105s, matching run-06 first dark waves at 67..114s).
+            let rem_on = rng.range_f32(55.0, 105.0);
+            flowers.push(FlowerLight::new_lit(fid, fx + jx, fz + jz, fr, rem_on));
             fid += 1;
         }
+        let dropper_web = DropperWeb::world7(rng, spawn_spiders);
         Self {
             center_x: ARENA_CENTER_X,
             center_z: ARENA_CENTER_Z,
@@ -164,6 +272,8 @@ impl Arena {
             pillars,
             pending_caveins: Vec::new(),
             flowers,
+            ground_torches: Vec::with_capacity(MAX_GROUND_TORCHES),
+            dropper_web,
             next_entity_id: 300,
         }
     }
@@ -428,13 +538,195 @@ impl Arena {
         }
     }
 
+    /// Launch a lit tossed torch (`torch.lua`: OnThrown -> IgniteTossed -> OnHit).
+    pub fn spawn_ground_torch(
+        &mut self,
+        start_x: f32,
+        start_z: f32,
+        target_x: f32,
+        target_z: f32,
+        fuel: f32,
+        fuel_rate_mult: f32,
+        radius: f32,
+    ) -> u32 {
+        if self.ground_torches.len() >= MAX_GROUND_TORCHES {
+            self.ground_torches.remove(0);
+        }
+        let (tx, tz) = self.clamp(target_x, target_z);
+        let d = dist(start_x, start_z, tx, tz);
+        let flight_dur = (d / TORCH_TOSS_SPEED).max(DT);
+        let id = self.alloc_id();
+        self.ground_torches.push(GroundTorch {
+            id,
+            x: start_x,
+            z: start_z,
+            start_x,
+            start_z,
+            target_x: tx,
+            target_z: tz,
+            flight_rem: flight_dur,
+            flight_dur,
+            fuel: fuel.max(DT),
+            fuel_rate_mult: fuel_rate_mult.max(0.05),
+            radius,
+        });
+        id
+    }
+
+    pub fn tick_ground_torches(&mut self, dt: f32) {
+        for gt in &mut self.ground_torches {
+            if gt.flight_rem > 0.0 {
+                gt.flight_rem = (gt.flight_rem - dt).max(0.0);
+                if gt.flight_rem <= 0.0 {
+                    gt.x = gt.target_x;
+                    gt.z = gt.target_z;
+                } else {
+                    let frac = (1.0 - gt.flight_rem / gt.flight_dur.max(1e-4)).clamp(0.0, 1.0);
+                    gt.x = gt.start_x + (gt.target_x - gt.start_x) * frac;
+                    gt.z = gt.start_z + (gt.target_z - gt.start_z) * frac;
+                }
+            }
+            gt.fuel = (gt.fuel - dt * gt.fuel_rate_mult).max(0.0);
+        }
+        self.ground_torches.retain(|gt| gt.fuel > 0.0);
+    }
+
+    /// Pick up the nearest landed lit ground torch within `max_dist`, returning its remaining fuel.
+    pub fn pickup_nearest_torch(&mut self, px: f32, pz: f32, max_dist: f32) -> Option<f32> {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, gt) in self.ground_torches.iter().enumerate() {
+            if !gt.is_landed() || gt.fuel <= 0.0 {
+                continue;
+            }
+            let d = dist(px, pz, gt.x, gt.z);
+            if d <= max_dist && best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, i));
+            }
+        }
+        best.map(|(_, idx)| self.ground_torches.remove(idx).fuel)
+    }
+
+    /// Advance `flower_cave*` light cycles (`flower_cave.lua`):
+    /// ON (90 + tween + 0..10s) -> RECHARGING (110 + tween dark) -> CHARGED (turns ON when lit).
+    /// `external_lights`: `(x, z, radius)` circles from Wilson/lantern/AG fire; active ground torches
+    /// and currently-lit neighboring flowers are included automatically.
+    pub fn tick_flowers(&mut self, dt: f32, external_lights: &[(f32, f32, f32)], rng: &mut Rng) {
+        let lit_flowers: Vec<(u32, f32, f32, f32)> = self
+            .flowers
+            .iter()
+            .filter(|f| f.radius > 0.5)
+            .map(|f| (f.id, f.x, f.z, f.radius))
+            .collect();
+        let torches: Vec<(f32, f32, f32)> = self
+            .ground_torches
+            .iter()
+            .filter(|t| t.fuel > 0.0)
+            .map(|t| (t.x, t.z, t.radius))
+            .collect();
+
+        let is_lit = |fid: u32, fx: f32, fz: f32| -> bool {
+            for &(lx, lz, lr) in external_lights {
+                if lr > 0.0 && dist(fx, fz, lx, lz) <= lr {
+                    return true;
+                }
+            }
+            for &(tx, tz, tr) in &torches {
+                if tr > 0.0 && dist(fx, fz, tx, tz) <= tr {
+                    return true;
+                }
+            }
+            for &(oid, ox, oz, orad) in &lit_flowers {
+                if oid != fid && dist(fx, fz, ox, oz) <= orad {
+                    return true;
+                }
+            }
+            false
+        };
+
+        for fl in &mut self.flowers {
+            match fl.state {
+                FlowerLightState::On => {
+                    if fl.tween_dur > 0.0 {
+                        fl.tween_elapsed = (fl.tween_elapsed + dt).min(fl.tween_dur);
+                        let k = (fl.tween_elapsed / fl.tween_dur).clamp(0.0, 1.0);
+                        if k < 0.5 {
+                            let p = k * 2.0;
+                            fl.radius = fl.base_radius * FLOWER_CAVE_FLARE_MULT * p;
+                        } else {
+                            let p = (k - 0.5) * 2.0;
+                            fl.radius =
+                                fl.base_radius * (p + FLOWER_CAVE_FLARE_MULT * (1.0 - p));
+                        }
+                        if fl.tween_elapsed >= fl.tween_dur {
+                            fl.tween_dur = 0.0;
+                            fl.tween_elapsed = 0.0;
+                            fl.radius = fl.base_radius;
+                        }
+                    } else {
+                        fl.radius = fl.base_radius;
+                    }
+                    fl.state_timer -= dt;
+                    if fl.state_timer <= 0.0 {
+                        fl.turn_off(rng);
+                    }
+                }
+                FlowerLightState::Recharging => {
+                    if fl.tween_dur > 0.0 {
+                        fl.tween_elapsed = (fl.tween_elapsed + dt).min(fl.tween_dur);
+                        let k = (fl.tween_elapsed / fl.tween_dur).clamp(0.0, 1.0);
+                        fl.radius = fl.base_radius * (1.0 - k);
+                        if fl.tween_elapsed >= fl.tween_dur {
+                            fl.tween_dur = 0.0;
+                            fl.tween_elapsed = 0.0;
+                            fl.radius = 0.0;
+                        }
+                    } else {
+                        fl.radius = 0.0;
+                    }
+                    fl.state_timer -= dt;
+                    if fl.state_timer <= 0.0 {
+                        fl.state = FlowerLightState::Charged;
+                        fl.state_timer = 0.0;
+                        fl.tween_dur = 0.0;
+                        fl.tween_elapsed = 0.0;
+                        fl.radius = 0.0;
+                        if is_lit(fl.id, fl.x, fl.z) {
+                            fl.turn_on(rng);
+                        }
+                    }
+                }
+                FlowerLightState::Charged => {
+                    fl.radius = 0.0;
+                    if is_lit(fl.id, fl.x, fl.z) {
+                        fl.turn_on(rng);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn max_ambient_light_at(&self, x: f32, z: f32) -> f32 {
         let mut best = 0.0f32;
         for f in &self.flowers {
+            if f.radius <= 0.0 {
+                continue;
+            }
             let d = dist(x, z, f.x, f.z);
             if d <= f.radius {
                 // Remaining radius coverage margin (matches light falloff).
                 let cov = (f.radius - d).max(0.0);
+                if cov > best {
+                    best = cov;
+                }
+            }
+        }
+        for gt in &self.ground_torches {
+            if gt.fuel <= 0.0 {
+                continue;
+            }
+            let d = dist(x, z, gt.x, gt.z);
+            if d <= gt.radius {
+                let cov = (gt.radius - d).max(0.0);
                 if cov > best {
                     best = cov;
                 }

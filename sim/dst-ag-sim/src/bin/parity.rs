@@ -521,7 +521,7 @@ fn main() {
             if traces_evaluated { "evaluated" } else { "pending" }
         );
     }
-    println!("\nNote: Core build 768736 constants were verified in memory against local .local/scripts.zip (spider_dropper, TOSS ground-torch verb, and spear remain deferred).");
+    println!("\nNote: Core build 768736 constants (incl. flower_cave* cycling, Wilson torch skills/TOSS, ADDFUEL doshortaction, optional spider_dropper/dropperweb, and minotaurchest) were verified in memory against local .local/scripts.zip (spear omitted by operator request).");
     if had_err {
         std::process::exit(1);
     }

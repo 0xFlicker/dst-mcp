@@ -4,7 +4,7 @@
 //! - `ArenaEnv::new(config)` / `reset(seed)`
 //! - `step(action)` (10 Hz = 3 ticks of 30 Hz simulation with Lag-Comp-OFF RTT queue)
 //! - `step_single_tick()` (30 Hz exact discrete tick for parity/determinism checks)
-//! - `observe()` -> `[f32; 156]` (camera-invariant client-visible features)
+//! - `observe()` -> `[f32; 196]` (camera-invariant client-visible features)
 //! - `action_mask()` -> `ActionMask` (`alive == false` when done)
 
 pub mod arena;
@@ -18,22 +18,32 @@ pub mod player;
 pub mod replay;
 pub mod rng;
 pub mod shadows;
+pub mod spiders;
 
 use arena::{dist, Arena, GroundLantern};
 use config::*;
-use guardian::{AgState, AncientGuardian};
+use guardian::{AgState, AgTarget, AncientGuardian};
 use latency::{LatencyQueue, PolicyAction, VerbAction};
 use obs::{build_action_mask, build_obs, ActionMask};
-use player::{CraftKind, EatKind, HandItem, Player, SwingTarget};
+use player::{CraftKind, EatKind, HandItem, Player, ShortActionKind, SwingTarget};
 use rng::Rng;
-use shadows::{Shadow, ShadowKind, Tentacle};
+use shadows::{Shadow, ShadowKind, Tentacle, TentacleState};
+use spiders::{Spider, SpiderTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ongoing,
     AgKilled,
+    ChestOpened,
     WilsonDied,
     Timeout,
+}
+
+impl Outcome {
+    #[inline]
+    pub fn is_win(self) -> bool {
+        matches!(self, Self::AgKilled | Self::ChestOpened)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -56,12 +66,18 @@ pub struct ArenaEnv {
     pub ag: AncientGuardian,
     pub shadows: Vec<Shadow>,
     pub tentacles: Vec<Tentacle>,
+    pub spiders: Vec<Spider>,
     pub latency: LatencyQueue,
 
     pub tick: u64,
     pub done: bool,
     pub terminal_paid: bool,
     pub outcome: Outcome,
+
+    // Post-AG-kill `minotaurchest` objective (`minotaur.lua:686` 3.0s spawn timer).
+    pub chest_spawn_rem: Option<f32>,
+    pub chest_pos: Option<(f32, f32)>,
+    pub chest_opened: bool,
 
     // Shadow population & spawn task (shadowcreaturespawner.lua) & AG tentacle check ticks (minotaur.lua: 0.2s).
     pub shadow_target_pop: usize,
@@ -73,12 +89,15 @@ pub struct ArenaEnv {
     pub ag_hits_landed: u32,
     pub shadow_kills: u32,
     pub shadow_hits_taken: u32,
+    pub spider_kills: u32,
+    pub spider_hits_taken: u32,
     pub ag_hits_taken: u32,
     pub cavein_hits_taken: u32,
     pub tentacle_hits_taken: u32,
     pub total_verbs_issued: u32,
     pub total_verbs_ok: u32,
     pub pending_shadow_target: Option<u32>,
+    pub pending_spider_target: Option<u32>,
     pub takeovers: u32, // Strictly 0 (no bot takeover or AFK kick ever exists)
     pub reward_damage_paid: f32,
 
@@ -90,8 +109,18 @@ impl ArenaEnv {
     pub fn new(config: SimConfig, seed: u64) -> Self {
         let mut rng = Rng::seed(seed);
         let kit = Self::sample_kit(&config, &mut rng);
-        let arena = Arena::world7(&mut rng, if config.randomize { config.pillar_jitter } else { 0.0 });
+        let effective_spiders = if config.randomize && config.spawn_spiders {
+            rng.chance(0.5)
+        } else {
+            config.spawn_spiders
+        };
+        let arena = Arena::world7_configured(
+            &mut rng,
+            if config.randomize { config.pillar_jitter } else { 0.0 },
+            effective_spiders,
+        );
         let mut player = Player::from_kit(&kit);
+        player.torch_skill = config.torch_skill;
         if config.randomize {
             // Ensure randomized spawn positions never overlap jittered pillars or walls.
             let (px, pz) = arena.resolve_player_pos(player.x, player.z);
@@ -111,11 +140,15 @@ impl ArenaEnv {
             ag,
             shadows: Vec::with_capacity(MAX_SHADOWS),
             tentacles: Vec::with_capacity(MAX_TENTACLES),
+            spiders: Vec::with_capacity(MAX_SPIDERS),
             latency,
             tick: 0,
             done: false,
             terminal_paid: false,
             outcome: Outcome::Ongoing,
+            chest_spawn_rem: None,
+            chest_pos: None,
+            chest_opened: false,
             shadow_target_pop: 0,
             // Native shadowcreaturespawner evaluates population immediately; spawntask starts on target change.
             shadow_pop_cd: 0.0,
@@ -124,12 +157,15 @@ impl ArenaEnv {
             ag_hits_landed: 0,
             shadow_kills: 0,
             shadow_hits_taken: 0,
+            spider_kills: 0,
+            spider_hits_taken: 0,
             ag_hits_taken: 0,
             cavein_hits_taken: 0,
             tentacle_hits_taken: 0,
             total_verbs_issued: 0,
             total_verbs_ok: 0,
             pending_shadow_target: None,
+            pending_spider_target: None,
             takeovers: 0,
             reward_damage_paid: 0.0,
             active_move_dir: 0,
@@ -162,18 +198,58 @@ impl ArenaEnv {
         (self.tick as f32) * DT
     }
 
+    /// True once `minotaurchest` has spawned and no non-despawning tentacle sits within 4.0u of it.
+    pub fn chest_clear_of_tentacles(&self) -> bool {
+        let Some((cx, cz)) = self.chest_pos else {
+            return false;
+        };
+        !self.tentacles.iter().any(|t| {
+            t.state != TentacleState::Despawn
+                && dist(t.x, t.z, cx, cz) <= CHEST_TENTACLE_CLEAR_RADIUS
+        })
+    }
+
     pub fn observe(&self) -> [f32; OBS_DIM] {
         let mut out = [0.0f32; OBS_DIM];
-        build_obs(&self.player, &self.ag, &self.arena, &self.shadows, &self.tentacles, &mut out);
+        build_obs(
+            &self.player,
+            &self.ag,
+            &self.arena,
+            &self.shadows,
+            &self.tentacles,
+            &self.spiders,
+            self.chest_pos,
+            self.chest_clear_of_tentacles(),
+            &mut out,
+        );
         out
     }
 
     pub fn observe_into(&self, out: &mut [f32; OBS_DIM]) {
-        build_obs(&self.player, &self.ag, &self.arena, &self.shadows, &self.tentacles, out);
+        build_obs(
+            &self.player,
+            &self.ag,
+            &self.arena,
+            &self.shadows,
+            &self.tentacles,
+            &self.spiders,
+            self.chest_pos,
+            self.chest_clear_of_tentacles(),
+            out,
+        );
     }
 
     pub fn action_mask(&self) -> ActionMask {
-        build_action_mask(&self.player, &self.ag, &self.shadows, &self.arena, self.done)
+        build_action_mask(
+            &self.player,
+            &self.ag,
+            &self.shadows,
+            &self.spiders,
+            &self.arena,
+            self.chest_pos,
+            self.chest_clear_of_tentacles(),
+            self.done,
+        )
     }
 
     /// Deterministic state fingerprint covering all transition-relevant state
@@ -193,6 +269,23 @@ impl ArenaEnv {
         mix_u64(self.outcome as u64);
         mix_u64(self.active_move_dir as u64);
         mix_u64(match self.pending_shadow_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
+        mix_u64(match self.pending_spider_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
+        match self.chest_spawn_rem {
+            Some(rem) => {
+                mix_u64(1);
+                mix_f32(&mut mix_u64, rem);
+            }
+            None => mix_u64(0),
+        }
+        match self.chest_pos {
+            Some((cx, cz)) => {
+                mix_u64(1);
+                mix_f32(&mut mix_u64, cx);
+                mix_f32(&mut mix_u64, cz);
+            }
+            None => mix_u64(0),
+        }
+        mix_u64(self.chest_opened as u64);
         for w in self.rng.state_words() {
             mix_u64(w);
         }
@@ -209,7 +302,13 @@ impl ArenaEnv {
             mix_u64(((mv as u64) << 8) | v as u64);
         }
         mix_u64(self.config.max_ticks as u64);
-        mix_u64(((self.config.randomize as u64) << 1) | self.config.spawn_ruins_nightmare as u64);
+        mix_u64(
+            ((self.config.randomize as u64) << 4)
+                | ((self.config.spawn_ruins_nightmare as u64) << 3)
+                | ((self.config.torch_skill as u64) << 2)
+                | ((self.config.spawn_spiders as u64) << 1)
+                | (self.config.require_chest_open as u64),
+        );
         mix_f32(&mut mix_u64, self.config.pillar_jitter);
         mix_u64(self.shadow_target_pop as u64);
         mix_f32(&mut mix_u64, self.shadow_pop_cd);
@@ -244,32 +343,36 @@ impl ArenaEnv {
         mix_u64(p.swing_hit_done as u64);
         mix_u64(p.chain_armed as u64);
         mix_f32(&mut mix_u64, p.swing_cd);
-        mix_u64(match p.swing_target {
-            None => 0,
-            Some(SwingTarget::Ag) => 1,
-            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
-        });
-        mix_u64(match p.next_swing_target {
-            None => 0,
-            Some(SwingTarget::Ag) => 1,
-            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
-        });
-        mix_u64(match p.combat_target {
-            None => 0,
-            Some(SwingTarget::Ag) => 1,
-            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
-        });
-        mix_u64(match p.last_combat_target {
-            None => 0,
-            Some(SwingTarget::Ag) => 1,
-            Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
-        });
+        let mix_target = |mix: &mut dyn FnMut(u64), t: Option<SwingTarget>| {
+            mix(match t {
+                None => 0,
+                Some(SwingTarget::Ag) => 1,
+                Some(SwingTarget::Shadow(id)) => 2 | ((id as u64) << 8),
+                Some(SwingTarget::Spider(id)) => 3 | ((id as u64) << 8),
+            });
+        };
+        mix_target(&mut mix_u64, p.swing_target);
+        mix_target(&mut mix_u64, p.next_swing_target);
+        mix_target(&mut mix_u64, p.combat_target);
+        mix_target(&mut mix_u64, p.last_combat_target);
         mix_f32(&mut mix_u64, p.last_start_attack_rem);
         mix_f32(&mut mix_u64, p.flinch_rem);
         mix_u64(match p.craft_kind { None => 0, Some(CraftKind::Footballhat) => 1, Some(CraftKind::Torch) => 2 });
         mix_f32(&mut mix_u64, p.craft_rem);
         mix_u64(match p.eat_kind { None => 0, Some(EatKind::Glowberry) => 1, Some(EatKind::Bluecap) => 2 });
         mix_f32(&mut mix_u64, p.eat_rem);
+        match p.short_action {
+            None => mix_u64(0),
+            Some(ShortActionKind::RefuelLantern) => mix_u64(1),
+            Some(ShortActionKind::TossTorch { target_x, target_z }) => {
+                mix_u64(2);
+                mix_f32(&mut mix_u64, target_x);
+                mix_f32(&mut mix_u64, target_z);
+            }
+            Some(ShortActionKind::OpenChest) => mix_u64(3),
+        }
+        mix_u64(p.short_action_ticks as u64);
+        mix_u64(p.torch_skill as u64);
         mix_f32(&mut mix_u64, p.head_durability);
         mix_u64(p.spare_hats as u64);
         mix_u64(p.has_lantern_carried as u64);
@@ -302,12 +405,21 @@ impl ArenaEnv {
         mix_u64(a.phase2 as u64);
         mix_u64(a.state as u64);
         mix_u64(a.state_ticks as u64);
+        mix_u64(match a.target {
+            AgTarget::Wilson => 0,
+            AgTarget::Spider(id) => 1 | ((id as u64) << 8),
+        });
+        mix_f32(&mut mix_u64, a.retarget_cd);
         mix_f32(&mut mix_u64, a.atk_cd);
         mix_f32(&mut mix_u64, a.leap_cd);
         mix_u64(a.melee_hit_done as u64);
         mix_f32(&mut mix_u64, a.charge_dx);
         mix_f32(&mut mix_u64, a.charge_dz);
         mix_u64(a.charge_ticks as u64);
+        mix_u64(a.charge_hit_spiders.len() as u64);
+        for &sid in &a.charge_hit_spiders {
+            mix_u64(sid as u64);
+        }
         mix_u64(a.stun_target_ticks as u64);
         mix_u64(a.stun_total_ticks as u64);
         mix_f32(&mut mix_u64, a.burn_rem);
@@ -317,9 +429,13 @@ impl ArenaEnv {
         mix_f32(&mut mix_u64, a.leap_tz);
         mix_u64(((a.ring2_active as u64) << 1) | a.ring2_hit_done as u64);
         mix_u64(a.ring2_elapsed_ticks as u64);
+        mix_u64(a.ring2_hit_spiders.len() as u64);
+        for &sid in &a.ring2_hit_spiders {
+            mix_u64(sid as u64);
+        }
         mix_f32(&mut mix_u64, a.total_damage_taken);
 
-        // Arena bounds, flowers & pillars
+        // Arena bounds, flowers, ground torches, dropperweb & pillars
         mix_f32(&mut mix_u64, self.arena.center_x);
         mix_f32(&mut mix_u64, self.arena.center_z);
         mix_f32(&mut mix_u64, self.arena.half_x);
@@ -329,8 +445,31 @@ impl ArenaEnv {
             mix_u64(fl.id as u64);
             mix_f32(&mut mix_u64, fl.x);
             mix_f32(&mut mix_u64, fl.z);
+            mix_f32(&mut mix_u64, fl.base_radius);
             mix_f32(&mut mix_u64, fl.radius);
+            mix_u64(fl.state as u64);
+            mix_f32(&mut mix_u64, fl.state_timer);
+            mix_f32(&mut mix_u64, fl.tween_dur);
+            mix_f32(&mut mix_u64, fl.tween_elapsed);
         }
+        mix_u64(self.arena.ground_torches.len() as u64);
+        for gt in &self.arena.ground_torches {
+            mix_u64(gt.id as u64);
+            mix_f32(&mut mix_u64, gt.x);
+            mix_f32(&mut mix_u64, gt.z);
+            mix_f32(&mut mix_u64, gt.target_x);
+            mix_f32(&mut mix_u64, gt.target_z);
+            mix_f32(&mut mix_u64, gt.flight_rem);
+            mix_f32(&mut mix_u64, gt.fuel);
+            mix_f32(&mut mix_u64, gt.fuel_rate_mult);
+            mix_f32(&mut mix_u64, gt.radius);
+        }
+        let dw = &self.arena.dropper_web;
+        mix_u64(((dw.active as u64) << 16) | ((dw.children_inside as u64) << 8) | dw.max_children as u64);
+        mix_f32(&mut mix_u64, dw.x);
+        mix_f32(&mut mix_u64, dw.z);
+        mix_f32(&mut mix_u64, dw.regen_timer);
+        mix_f32(&mut mix_u64, dw.trigger_cd);
         mix_u64(self.arena.pending_caveins.len() as u64);
         for &(delay, cx, cz) in &self.arena.pending_caveins {
             mix_f32(&mut mix_u64, delay);
@@ -380,6 +519,21 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, t.lifetime);
             mix_f32(&mut mix_u64, t.cooldown);
         }
+        mix_u64(self.spiders.len() as u64);
+        for sp in &self.spiders {
+            mix_u64(sp.id as u64);
+            mix_f32(&mut mix_u64, sp.x);
+            mix_f32(&mut mix_u64, sp.z);
+            mix_f32(&mut mix_u64, sp.rot_rad);
+            mix_f32(&mut mix_u64, sp.hp);
+            mix_u64(sp.target as u64);
+            mix_f32(&mut mix_u64, sp.drop_rem);
+            mix_u64(((sp.attacking as u64) << 2) | ((sp.is_leap as u64) << 1) | sp.hit_done as u64);
+            mix_u64(sp.atk_ticks as u64);
+            mix_f32(&mut mix_u64, sp.leap_dx);
+            mix_f32(&mut mix_u64, sp.leap_dz);
+            mix_f32(&mut mix_u64, sp.cooldown);
+        }
         h
     }
 
@@ -394,7 +548,7 @@ impl ArenaEnv {
                 self.reward_damage_paid += reward;
                 self.terminal_paid = true;
                 match self.outcome {
-                    Outcome::AgKilled => reward += 10.0,
+                    Outcome::AgKilled | Outcome::ChestOpened => reward += 10.0,
                     Outcome::WilsonDied | Outcome::Timeout => reward -= 10.0,
                     Outcome::Ongoing => {}
                 }
@@ -441,7 +595,7 @@ impl ArenaEnv {
             self.terminal_paid = true;
             emit_done = true;
             match self.outcome {
-                Outcome::AgKilled => reward += 10.0,
+                Outcome::AgKilled | Outcome::ChestOpened => reward += 10.0,
                 Outcome::WilsonDied | Outcome::Timeout => reward -= 10.0,
                 Outcome::Ongoing => {}
             }
@@ -488,24 +642,33 @@ impl ArenaEnv {
                 self.player.eat_kind = None;
                 self.player.eat_rem = 0.0;
             }
+            if self.player.short_action.is_some() && cmd.verb == VerbAction::None {
+                self.player.short_action = None;
+                self.player.short_action_ticks = 0;
+            }
             if self.player.swing_active && cmd.verb == VerbAction::None {
                 self.player.exit_swing();
             }
             self.player.move_dir = cmd.move_dir;
             self.player.moving = true;
             self.pending_shadow_target = None;
+            self.pending_spider_target = None;
         } else if cmd.move_dir == 0 && cmd.verb == VerbAction::None {
             self.player.move_dir = 0;
             self.player.moving = false;
             self.pending_shadow_target = None;
+            self.pending_spider_target = None;
         }
 
         if cmd.verb == VerbAction::None {
             return;
         }
-        // Any verb other than shadow attack cancels an earlier out-of-range shadow pursuit.
+        // Any verb other than shadow/spider attack cancels an earlier out-of-range pursuit.
         if !matches!(cmd.verb, VerbAction::AttackNearestBeak | VerbAction::AttackNearestCrawler) {
             self.pending_shadow_target = None;
+        }
+        if cmd.verb != VerbAction::AttackNearestSpider {
+            self.pending_spider_target = None;
         }
         self.total_verbs_issued += 1;
 
@@ -631,13 +794,76 @@ impl ArenaEnv {
                     .ground_lantern
                     .as_ref()
                     .map_or(false, |gl| dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2);
-                if self.player.bulb_cnt > 0
+                if !self.player.is_busy()
+                    && !self.player.swing_active
+                    && self.player.bulb_cnt > 0
                     && self.player.lantern_fuel < LANTERN_FULL_SECS - 1.0
                     && (self.player.has_lantern_carried || near_gl)
                 {
-                    self.player.bulb_cnt -= 1;
-                    self.player.lantern_fuel =
-                        (self.player.lantern_fuel + LANTERN_BULB_REFUEL_SECS).min(LANTERN_FULL_SECS);
+                    self.player.moving = false;
+                    self.player.move_dir = 0;
+                    self.player.short_action = Some(ShortActionKind::RefuelLantern);
+                    self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
+                    true
+                } else {
+                    false
+                }
+            }
+            VerbAction::TossTorch => {
+                if !self.player.is_busy()
+                    && !self.player.swing_active
+                    && self.player.torch_skill
+                    && self.player.torch_cnt > 0
+                {
+                    let (ux, uz, d) = if let Some((mx, mz)) = PolicyAction::move_vec(cmd.move_dir) {
+                        (mx, mz, TORCH_TOSS_MOVE_DIST)
+                    } else {
+                        (self.player.rot_rad.cos(), self.player.rot_rad.sin(), TORCH_TOSS_STAND_DIST)
+                    };
+                    let (tx, tz) = self.arena.clamp(self.player.x + ux * d, self.player.z + uz * d);
+                    self.player.moving = false;
+                    self.player.move_dir = 0;
+                    self.player.rot_rad = uz.atan2(ux);
+                    self.player.short_action = Some(ShortActionKind::TossTorch {
+                        target_x: tx,
+                        target_z: tz,
+                    });
+                    self.player.short_action_ticks = TORCH_TOSS_CAST_TICKS;
+                    true
+                } else {
+                    false
+                }
+            }
+            VerbAction::PickupTorch => {
+                if let Some(fuel) = self.arena.pickup_nearest_torch(self.player.x, self.player.z, 3.2) {
+                    if self.player.torch_cnt == 0 {
+                        self.player.torch_fuel = fuel;
+                    }
+                    self.player.torch_cnt += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            VerbAction::AttackNearestSpider => {
+                match self.find_nearest_spider() {
+                    Some(id) => self.issue_attack_target(SwingTarget::Spider(id)),
+                    None => false,
+                }
+            }
+            VerbAction::OpenChest => {
+                if !self.player.is_busy()
+                    && !self.player.swing_active
+                    && self.chest_clear_of_tentacles()
+                    && self.chest_pos.map_or(false, |(cx, cz)| {
+                        dist(self.player.x, self.player.z, cx, cz) <= CHEST_INTERACT_RANGE
+                            && self.player.can_see_point(&self.arena, self.ag.fire_pos(), cx, cz)
+                    })
+                {
+                    self.player.moving = false;
+                    self.player.move_dir = 0;
+                    self.player.short_action = Some(ShortActionKind::OpenChest);
+                    self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
                     true
                 } else {
                     false
@@ -667,6 +893,23 @@ impl ArenaEnv {
         best.map(|(_, id)| id)
     }
 
+    fn find_nearest_spider(&self) -> Option<u32> {
+        let mut best: Option<(f32, u32)> = None;
+        for sp in &self.spiders {
+            if sp.hp <= 0.0 || sp.drop_rem > 0.0 {
+                continue;
+            }
+            if !self.player.can_see_point(&self.arena, self.ag.fire_pos(), sp.x, sp.z) {
+                continue;
+            }
+            let d = dist(self.player.x, self.player.z, sp.x, sp.z);
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, sp.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
     fn issue_attack_target(&mut self, target: SwingTarget) -> bool {
         if self.player.is_busy() {
             return false;
@@ -680,6 +923,10 @@ impl ArenaEnv {
             }
             SwingTarget::Shadow(id) => match self.shadows.iter().find(|s| s.id == id) {
                 Some(s) => (s.x, s.z, SHADOW_ATK_HIT_REACH + 0.9),
+                None => return false,
+            },
+            SwingTarget::Spider(id) => match self.spiders.iter().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
+                Some(s) => (s.x, s.z, WILSON_BASE_ATTACK_RANGE + 2.5),
                 None => return false,
             },
         };
@@ -699,13 +946,16 @@ impl ArenaEnv {
         }
         let d = dist(self.player.x, self.player.z, tx, tz);
         if d > range {
-            // Mirror DST RPC.LeftClick(ATTACK): approach if shadow is just outside swing reach.
-            if let SwingTarget::Shadow(id) = target {
-                self.pending_shadow_target = Some(id);
+            // Mirror DST RPC.LeftClick(ATTACK): approach if shadow/spider is just outside swing reach.
+            match target {
+                SwingTarget::Shadow(id) => self.pending_shadow_target = Some(id),
+                SwingTarget::Spider(id) => self.pending_spider_target = Some(id),
+                SwingTarget::Ag => {}
             }
             return true;
         }
         self.pending_shadow_target = None;
+        self.pending_spider_target = None;
         // Mirror combat.lua SetTarget + StartAttack: preserve last_combat_target when combat_target is empty;
         // retain only already-engaged shadows in Shadow::tick, never provoke a neutral shadow before impact.
         if let Some(prev) = self.player.combat_target.replace(target) {
@@ -724,8 +974,92 @@ impl ArenaEnv {
         true
     }
 
+    fn on_ag_died(&mut self) {
+        if self.config.require_chest_open {
+            if self.chest_spawn_rem.is_none() && self.chest_pos.is_none() {
+                self.chest_spawn_rem = Some(CHEST_SPAWN_DELAY_SECS);
+            }
+        } else {
+            self.done = true;
+            self.outcome = Outcome::AgKilled;
+        }
+    }
+
     fn advance_physics_tick(&mut self) {
         self.tick += 1;
+
+        // 0. Active ground torches & Wilson short actions (ADDFUEL, TOSS, OpenChest).
+        //    Completed before survival/lighting so tossing a torch or refueling on a Charlie tick saves Wilson!
+        self.arena.tick_ground_torches(DT);
+        if !self.player.dead {
+            if let Some(done_act) = self.player.tick_short_action() {
+                match done_act {
+                    ShortActionKind::RefuelLantern => {
+                        let near_gl = self.player.ground_lantern.as_ref().map_or(false, |gl| {
+                            dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2
+                        });
+                        if self.player.bulb_cnt > 0
+                            && self.player.lantern_fuel < LANTERN_FULL_SECS - 1.0
+                            && (self.player.has_lantern_carried || near_gl)
+                        {
+                            self.player.bulb_cnt -= 1;
+                            self.player.lantern_fuel = (self.player.lantern_fuel
+                                + LANTERN_BULB_REFUEL_SECS)
+                                .min(LANTERN_FULL_SECS);
+                        }
+                    }
+                    ShortActionKind::TossTorch { target_x, target_z } => {
+                        if self.player.torch_skill && self.player.torch_cnt > 0 {
+                            let fuel = if self.player.torch_fuel > 0.0 {
+                                self.player.torch_fuel
+                            } else {
+                                TORCH_FULL_SECS
+                            };
+                            self.player.torch_cnt -= 1;
+                            self.player.torch_fuel = if self.player.torch_cnt > 0 {
+                                TORCH_FULL_SECS
+                            } else {
+                                0.0
+                            };
+                            if self.player.hands == HandItem::Torch {
+                                self.player.hands = HandItem::None;
+                            }
+                            let rate = self.player.torch_fuel_rate_mult();
+                            let rad = self.player.torch_light_radius();
+                            self.arena.spawn_ground_torch(
+                                self.player.x,
+                                self.player.z,
+                                target_x,
+                                target_z,
+                                fuel,
+                                rate,
+                                rad,
+                            );
+                        }
+                    }
+                    ShortActionKind::OpenChest => {
+                        if !self.chest_opened
+                            && self.chest_clear_of_tentacles()
+                            && self.chest_pos.map_or(false, |(cx, cz)| {
+                                dist(self.player.x, self.player.z, cx, cz) <= CHEST_INTERACT_RANGE
+                                    && self.player.can_see_point(
+                                        &self.arena,
+                                        self.ag.fire_pos(),
+                                        cx,
+                                        cz,
+                                    )
+                            })
+                        {
+                            self.chest_opened = true;
+                            self.done = true;
+                            self.outcome = Outcome::ChestOpened;
+                            self.player.update_lighting(&self.arena, self.ag.fire_pos());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
 
         // 1. Player movement (6.0 u/s) if not busy/flinching/swinging.
         let prev_px = self.player.x;
@@ -743,6 +1077,20 @@ impl ArenaEnv {
                     }
                 } else {
                     self.pending_shadow_target = None;
+                    None
+                }
+            } else if let Some(id) = self.pending_spider_target {
+                if let Some(sp) = self.spiders.iter().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
+                    let sd = dist(self.player.x, self.player.z, sp.x, sp.z);
+                    if sd <= WILSON_BASE_ATTACK_RANGE + 2.5 {
+                        self.pending_spider_target = None;
+                        let _ = self.issue_attack_target(SwingTarget::Spider(id));
+                        None
+                    } else {
+                        Some(((sp.x - self.player.x) / sd, (sp.z - self.player.z) / sd))
+                    }
+                } else {
+                    self.pending_spider_target = None;
                     None
                 }
             } else if self.player.moving {
@@ -804,11 +1152,42 @@ impl ArenaEnv {
             }
         }
 
-        // 3. Survival / lighting / Charlie tick (with bigshadowtentacle & shadowcreature sanity auras).
+        // 2.5. Advance `flower_cave*` light cycles (`flower_cave.lua`: 90s ON / 110s RECHARGING / CHARGED).
+        let mut ext_lights: Vec<(f32, f32, f32)> = Vec::with_capacity(5);
+        if !self.player.dead {
+            if self.player.hands == HandItem::Lantern && self.player.lantern_fuel > 0.0 {
+                ext_lights.push((self.player.x, self.player.z, self.player.lantern_radius()));
+            }
+            if self.player.hands == HandItem::Torch && self.player.torch_fuel > 0.0 {
+                ext_lights.push((self.player.x, self.player.z, self.player.torch_light_radius()));
+            }
+            if self.player.glow_rem > 0.0 {
+                ext_lights.push((self.player.x, self.player.z, self.player.glow_radius()));
+            }
+        }
+        if let Some(gl) = &self.player.ground_lantern {
+            if self.player.lantern_fuel > 0.0 {
+                ext_lights.push((gl.x, gl.z, self.player.lantern_radius()));
+            }
+        }
+        if let Some((fx, fz)) = self.ag.fire_pos() {
+            ext_lights.push((fx, fz, AG_BURN_LIGHT_RADIUS));
+        }
+        self.arena.tick_flowers(DT, &ext_lights, &mut self.rng);
+
+        // 3. Survival / lighting / Charlie tick (with tentacle, spider_dropper & shadowcreature sanity auras).
         let mut extra_san_drain = 0.0f32;
         for t in &self.tentacles {
             if t.state != shadows::TentacleState::BloodPuddle && t.state != shadows::TentacleState::Despawn {
                 let d = dist(self.player.x, self.player.z, t.x, t.z);
+                if d <= 12.0 {
+                    extra_san_drain += SANITYAURA_MED_PER_SEC * (1.0 / d.max(1.0).powi(2)).min(1.0);
+                }
+            }
+        }
+        for sp in &self.spiders {
+            if sp.hp > 0.0 && sp.drop_rem <= 0.0 {
+                let d = dist(self.player.x, self.player.z, sp.x, sp.z);
                 if d <= 12.0 {
                     extra_san_drain += SANITYAURA_MED_PER_SEC * (1.0 / d.max(1.0).powi(2)).min(1.0);
                 }
@@ -845,13 +1224,37 @@ impl ArenaEnv {
             return;
         }
 
-        // 5. Ancient Guardian tick (fire DPS can kill AG here).
-        let ag_ev = self.ag.tick(DT, self.player.x, self.player.z, &mut self.arena, &mut self.rng);
-        if self.ag.state == AgState::Dead {
-            self.done = true;
-            self.outcome = Outcome::AgKilled;
-            self.player.update_lighting(&self.arena, self.ag.fire_pos());
-            return;
+        // 5. Ancient Guardian tick (fire DPS can kill AG here; multi-target cross-aggro with spiders).
+        let ag_was_alive = self.ag.state != AgState::Dead;
+        let ag_ev = self.ag.tick_with_spiders(
+            DT,
+            self.player.x,
+            self.player.z,
+            &self.spiders,
+            &mut self.arena,
+            &mut self.rng,
+        );
+        if ag_was_alive && self.ag.state == AgState::Dead {
+            self.on_ag_died();
+            if self.done {
+                self.player.update_lighting(&self.arena, self.ag.fire_pos());
+                return;
+            }
+        }
+        if !ag_ev.spider_hits.is_empty() {
+            let mut share_pts: Vec<(f32, f32)> = Vec::new();
+            for (sid, raw_dmg) in ag_ev.spider_hits {
+                if let Some(sp) = self.spiders.iter_mut().find(|s| s.id == sid && s.hp > 0.0) {
+                    let sx = sp.x;
+                    let sz = sp.z;
+                    let _ = sp.take_damage(raw_dmg, SpiderTarget::Ag);
+                    share_pts.push((sx, sz));
+                }
+            }
+            for (sx, sz) in share_pts {
+                spiders::share_target(&mut self.spiders, sx, sz, SpiderTarget::Ag);
+            }
+            self.spiders.retain(|s| s.hp > 0.0);
         }
         if ag_ev.player_raw_dmg > 0.0 && !self.player.dead {
             self.player.apply_damage(ag_ev.player_raw_dmg);
@@ -867,6 +1270,17 @@ impl ArenaEnv {
             self.outcome = Outcome::WilsonDied;
             self.player.update_lighting(&self.arena, self.ag.fire_pos());
             return;
+        }
+
+        // 5.5. Post-AG-kill `minotaurchest` spawn delay (3.0s, minotaur.lua:686).
+        if self.ag.state == AgState::Dead && self.config.require_chest_open {
+            if let Some(rem) = self.chest_spawn_rem.as_mut() {
+                *rem -= DT;
+                if *rem <= 0.0 {
+                    self.chest_spawn_rem = None;
+                    self.chest_pos = Some((self.ag.x, self.ag.z));
+                }
+            }
         }
 
         // 6. Phase 2 `minotaur.lua` `checkfortentacledrop`: every 0.2 s (6t),
@@ -911,6 +1325,96 @@ impl ArenaEnv {
             }
         }
         self.tentacles.retain(|t| !t.expired());
+        if self.player.dead {
+            self.done = true;
+            self.outcome = Outcome::WilsonDied;
+            self.player.update_lighting(&self.arena, self.ag.fire_pos());
+            return;
+        }
+
+        // 7.5. Optional `dropperweb` trigger & `spider_dropper` ticks (`dropperweb.lua` + `spider.lua`).
+        if self.arena.dropper_web.active {
+            if self.arena.dropper_web.trigger_cd > 0.0 {
+                self.arena.dropper_web.trigger_cd = (self.arena.dropper_web.trigger_cd - DT).max(0.0);
+            }
+            let total_web_spiders = self.spiders.len() + self.arena.dropper_web.children_inside as usize;
+            if self.arena.dropper_web.children_inside < self.arena.dropper_web.max_children
+                && total_web_spiders < self.arena.dropper_web.max_children as usize
+            {
+                self.arena.dropper_web.regen_timer -= DT;
+                if self.arena.dropper_web.regen_timer <= 0.0 {
+                    self.arena.dropper_web.children_inside += 1;
+                    self.arena.dropper_web.regen_timer = DROPPERWEB_REGEN_SECS;
+                }
+            }
+            if self.arena.dropper_web.trigger_cd <= 0.0
+                && self.arena.dropper_web.children_inside > 0
+                && self.spiders.len() < MAX_SPIDERS
+            {
+                let wx = self.arena.dropper_web.x;
+                let wz = self.arena.dropper_web.z;
+                let wilson_on_web = !self.player.dead && dist(self.player.x, self.player.z, wx, wz) <= DROPPERWEB_CREEP_RADIUS;
+                let ag_on_web = self.ag.state != AgState::Dead && dist(self.ag.x, self.ag.z, wx, wz) <= DROPPERWEB_CREEP_RADIUS;
+                if wilson_on_web || ag_on_web {
+                    let to_release = (self.arena.dropper_web.children_inside.min(2) as usize)
+                        .min(MAX_SPIDERS - self.spiders.len());
+                    let init_tgt = if wilson_on_web {
+                        SpiderTarget::Wilson
+                    } else {
+                        SpiderTarget::None
+                    };
+                    for _ in 0..to_release {
+                        let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
+                        let r = self.rng.range_f32(0.5, 3.0);
+                        let (sx, sz) = self.arena.resolve_player_pos(wx + ang.cos() * r, wz + ang.sin() * r);
+                        let sid = self.arena.alloc_id();
+                        self.spiders.push(Spider::spawn(sid, sx, sz, init_tgt));
+                        self.arena.dropper_web.children_inside -= 1;
+                    }
+                    self.arena.dropper_web.trigger_cd = DROPPERWEB_TRIGGER_COOLDOWN;
+                }
+            }
+        }
+        let px_sp = self.player.x;
+        let pz_sp = self.player.z;
+        let wilson_dead_sp = self.player.dead;
+        let ag_x_sp = self.ag.x;
+        let ag_z_sp = self.ag.z;
+        let ag_dead_sp = self.ag.state == AgState::Dead;
+        let mut ag_hits_from_spiders: Vec<(u32, f32)> = Vec::new();
+        for sp in &mut self.spiders {
+            let sev = sp.tick(
+                DT,
+                px_sp,
+                pz_sp,
+                wilson_dead_sp,
+                ag_x_sp,
+                ag_z_sp,
+                ag_dead_sp,
+                &self.arena,
+                &mut self.rng,
+            );
+            if sev.dmg_wilson > 0.0 && !self.player.dead {
+                self.player.apply_damage(sev.dmg_wilson);
+                self.spider_hits_taken += 1;
+            }
+            if sev.dmg_ag > 0.0 {
+                ag_hits_from_spiders.push((sp.id, sev.dmg_ag));
+            }
+        }
+        for (sid, dmg) in ag_hits_from_spiders {
+            if self.ag.state != AgState::Dead {
+                let (killed, _) = self.ag.take_damage(dmg);
+                self.ag.target = AgTarget::Spider(sid);
+                if killed {
+                    self.on_ag_died();
+                    if self.done {
+                        self.player.update_lighting(&self.arena, self.ag.fire_pos());
+                        return;
+                    }
+                }
+            }
+        }
         if self.player.dead {
             self.done = true;
             self.outcome = Outcome::WilsonDied;
@@ -1024,9 +1528,12 @@ impl ArenaEnv {
         self.player.update_lighting(&self.arena, self.ag.fire_pos());
 
         // 10. Terminal checks.
-        if self.ag.state == AgState::Dead {
+        if self.ag.state == AgState::Dead && !self.config.require_chest_open {
             self.done = true;
             self.outcome = Outcome::AgKilled;
+        } else if self.chest_opened {
+            self.done = true;
+            self.outcome = Outcome::ChestOpened;
         } else if self.player.dead {
             self.done = true;
             self.outcome = Outcome::WilsonDied;
@@ -1051,14 +1558,14 @@ impl ArenaEnv {
                     && self.player.can_see_point(&self.arena, self.ag.fire_pos(), self.ag.x, self.ag.z)
                 {
                     let (killed, _p2) = self.ag.take_damage(dmg);
+                    self.ag.target = AgTarget::Wilson;
                     if !killed && self.player.hands == HandItem::Torch && self.player.torch_fuel > 0.0 {
                         // TORCH_ATTACK_IGNITE_PERCENT = 1.0 (torch.lua + tuning.lua)
                         self.ag.ignite();
                     }
                     self.ag_hits_landed += 1;
                     if killed {
-                        self.done = true;
-                        self.outcome = Outcome::AgKilled;
+                        self.on_ag_died();
                     }
                 }
             }
@@ -1099,6 +1606,26 @@ impl ArenaEnv {
                         }
                     } else {
                         self.shadow_spawn_cd = None;
+                    }
+                }
+            }
+            SwingTarget::Spider(id) => {
+                let mut hit_pos = None;
+                let mut killed = false;
+                if let Some(sp) = self.spiders.iter_mut().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
+                    let d = dist(self.player.x, self.player.z, sp.x, sp.z);
+                    if d <= WILSON_BASE_ATTACK_RANGE + 2.5
+                        && self.player.can_see_point(&self.arena, self.ag.fire_pos(), sp.x, sp.z)
+                    {
+                        hit_pos = Some((sp.x, sp.z));
+                        killed = sp.take_damage(dmg, SpiderTarget::Wilson);
+                    }
+                }
+                if let Some((sx, sz)) = hit_pos {
+                    spiders::share_target(&mut self.spiders, sx, sz, SpiderTarget::Wilson);
+                    if killed {
+                        self.spiders.retain(|s| s.hp > 0.0);
+                        self.spider_kills += 1;
                     }
                 }
             }

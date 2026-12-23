@@ -19,6 +19,14 @@ pub enum HandItem {
 pub enum SwingTarget {
     Ag,
     Shadow(u32),
+    Spider(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShortActionKind {
+    RefuelLantern,
+    TossTorch { target_x: f32, target_z: f32 },
+    OpenChest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +80,10 @@ pub struct Player {
     pub craft_rem: f32,
     pub eat_kind: Option<EatKind>,
     pub eat_rem: f32,
+    pub short_action: Option<ShortActionKind>,
+    pub short_action_ticks: u32,
+    /// Wilson Torch skill tree enabled (`wilson_torch_3` 0.5x fuel, `wilson_torch_6` radius 5, `wilson_torch_7` TOSS).
+    pub torch_skill: bool,
 
     // Armor (Football Helmets: 80% absorb, 315 durability).
     // Note: Because the 14-verb action space has no separate EQUIP_HELMET verb,
@@ -149,6 +161,9 @@ impl Player {
             craft_rem: 0.0,
             eat_kind: None,
             eat_rem: 0.0,
+            short_action: None,
+            short_action_ticks: 0,
+            torch_skill: true,
             head_durability: kit.head_pct.clamp(0.0, 1.0) * FOOTBALLHAT_DURABILITY,
             spare_hats: kit.spare_hats,
             has_lantern_carried: true,
@@ -183,7 +198,41 @@ impl Player {
 
     #[inline]
     pub fn is_busy(&self) -> bool {
-        self.flinch_rem > 0.0 || self.craft_kind.is_some() || self.eat_kind.is_some()
+        self.flinch_rem > 0.0
+            || self.craft_kind.is_some()
+            || self.eat_kind.is_some()
+            || self.short_action.is_some()
+    }
+
+    #[inline]
+    pub fn torch_fuel_rate_mult(&self) -> f32 {
+        if self.torch_skill {
+            WILSON_TORCH_FUEL_MULT
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub fn torch_light_radius(&self) -> f32 {
+        if self.torch_skill {
+            TORCH_SKILL_LIGHT_RADIUS
+        } else {
+            TORCH_LIGHT_RADIUS
+        }
+    }
+
+    /// Advance active `doshortaction` / `throw_keep_equip` integer tick counter,
+    /// returning the completed kind on exact target frame (Frame 6 / Frame 7).
+    pub fn tick_short_action(&mut self) -> Option<ShortActionKind> {
+        let kind = self.short_action?;
+        self.short_action_ticks = self.short_action_ticks.saturating_sub(1);
+        if self.short_action_ticks == 0 {
+            self.short_action = None;
+            Some(kind)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -241,6 +290,11 @@ impl Player {
             "quick_eat"
         } else if self.craft_kind.is_some() {
             "build_loop"
+        } else if let Some(sa) = self.short_action {
+            match sa {
+                ShortActionKind::TossTorch { .. } => "throw",
+                ShortActionKind::RefuelLantern | ShortActionKind::OpenChest => "doshortaction",
+            }
         } else if self.swing_active {
             if self.swing_timer < 4.0 / 30.0 {
                 "atk_pre"
@@ -291,7 +345,7 @@ impl Player {
         }
         if self.hands == HandItem::Torch
             && self.torch_fuel > 0.0
-            && dist(self.x, self.z, tx, tz) <= TORCH_LIGHT_RADIUS + 8.0
+            && dist(self.x, self.z, tx, tz) <= self.torch_light_radius() + 8.0
         {
             return true;
         }
@@ -346,6 +400,8 @@ impl Player {
         self.craft_rem = 0.0;
         self.eat_kind = None;
         self.eat_rem = 0.0;
+        self.short_action = None;
+        self.short_action_ticks = 0;
         self.exit_swing();
         if self.hp <= 0.0 {
             self.dead = true;
@@ -365,7 +421,7 @@ impl Player {
             lit = true;
         }
         if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
-            max_r = max_r.max(TORCH_LIGHT_RADIUS);
+            max_r = max_r.max(self.torch_light_radius());
             lit = true;
         }
         if self.glow_rem > 0.0 {
@@ -426,7 +482,7 @@ impl Player {
         }
         // Torch fuel burns while equipped.
         if self.hands == HandItem::Torch && self.torch_fuel > 0.0 {
-            self.torch_fuel = (self.torch_fuel - dt).max(0.0);
+            self.torch_fuel = (self.torch_fuel - dt * self.torch_fuel_rate_mult()).max(0.0);
             if self.torch_fuel <= 0.0 {
                 self.torch_cnt = self.torch_cnt.saturating_sub(1);
                 if self.torch_cnt > 0 {

@@ -2,21 +2,22 @@
 //! physics/contract edge case (integer tick deadlines, state_hash completeness,
 //! STOP pursuit cancel, swing item exclusivity, terminal delivery, JSON hardening).
 
-use dst_ag_sim::arena::Arena;
+use dst_ag_sim::arena::{Arena, FlowerLight, FlowerLightState};
 use dst_ag_sim::baseline::ScriptedBaseline;
 use dst_ag_sim::config::OBS_DIM as OBS_CHECK;
 use dst_ag_sim::config::*;
-use dst_ag_sim::guardian::AgState;
+use dst_ag_sim::guardian::{AgState, AgTarget};
 use dst_ag_sim::json;
 use dst_ag_sim::latency::{LatencyQueue, PolicyAction, VerbAction};
-use dst_ag_sim::player::{HandItem, SwingTarget};
+use dst_ag_sim::player::{HandItem, ShortActionKind, SwingTarget};
 use dst_ag_sim::rng::Rng;
-use dst_ag_sim::shadows::{Shadow, ShadowKind};
+use dst_ag_sim::shadows::{Shadow, ShadowKind, Tentacle, TentacleState};
+use dst_ag_sim::spiders::{Spider, SpiderTarget};
 use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
-const PINNED_OBS_SCHEMA_HASH: u64 = 0xece8_8a6e_d6b8_e6b8;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x9761_f20e_7526_16a4;
+const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x4a27_e3f6_2567_f87d;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -42,7 +43,7 @@ fn truth_gate_1_reachability_baseline_kills_ag_under_180ms_rtt() {
             steps += 1;
         }
         best_dmg = best_dmg.max(env.ag.total_damage_taken);
-        if env.ag.total_damage_taken >= 5000.0 || env.outcome == Outcome::AgKilled {
+        if env.ag.total_damage_taken >= 5000.0 || env.outcome.is_win() {
             details.push(format!(
                 "seed={seed}:{:?}(t={:.0}s,hp={:.0},ag_hp={:.0},cs={},ls={},shk={})",
                 env.outcome,
@@ -54,14 +55,14 @@ fn truth_gate_1_reachability_baseline_kills_ag_under_180ms_rtt() {
                 env.shadow_kills
             ));
         }
-        if env.outcome == Outcome::AgKilled {
+        if env.outcome.is_win() {
             wins += 1;
             break;
         }
     }
     assert!(
         wins >= 1,
-        "Truth Gate #1 FAILED: Scripted baseline must kill AG (10,000 -> 0 HP) under 180 ms RTT using only the 156-float obs! wins={wins}/3000 best_dmg={best_dmg:.0} top=[{}]",
+        "Truth Gate #1 FAILED: Scripted baseline must kill AG & open chest under 180 ms RTT using only the {OBS_DIM}-float obs! wins={wins}/3000 best_dmg={best_dmg:.0} top=[{}]",
         details.join(", ")
     );
 }
@@ -71,21 +72,40 @@ fn truth_gate_1_reachability_baseline_kills_ag_under_180ms_rtt() {
 // ---------------------------------------------------------------------------
 #[test]
 fn truth_gate_2_zero_takeover_and_no_hidden_ag_hp_in_obs() {
-    assert_eq!(OBS_CHECK, 156);
+    assert_eq!(OBS_CHECK, 196);
+    assert_eq!(VERB_ACTIONS, 18);
     let mut cfg = SimConfig::default();
     cfg.latency = LatencyConfig::fixed_ms(180.0);
 
-    // 1. Reset check: different seeds & hidden AG HP above P2 threshold.
+    // 1. Reset check: different seeds, hidden AG HP/target, hidden flower timer, hidden spider HP/target, hidden web count & ground torch fuel.
     let mut env_a = ArenaEnv::new(cfg.clone(), 42);
     let mut env_b = ArenaEnv::new(cfg.clone(), 9999);
     env_a.ag.hp = 9950.0;
     env_b.ag.hp = 6100.0;
     env_a.ag.total_damage_taken = 50.0;
     env_b.ag.total_damage_taken = 3900.0;
+    env_a.ag.target = AgTarget::Wilson;
+    env_b.ag.target = AgTarget::Spider(9001);
+    env_a.arena.flowers[0].state_timer = 12.0;
+    env_b.arena.flowers[0].state_timer = 88.0;
+    env_a.arena.dropper_web.children_inside = 1;
+    env_b.arena.dropper_web.children_inside = 3;
+    let _ = env_a.arena.spawn_ground_torch(-632.0, 562.0, -632.0, 562.0, 12.0, 0.5, 5.0);
+    let _ = env_b.arena.spawn_ground_torch(-632.0, 562.0, -632.0, 562.0, 72.0, 0.5, 5.0);
+    env_a.arena.ground_torches[0].flight_rem = 0.0;
+    env_b.arena.ground_torches[0].flight_rem = 0.0;
+    let mut sp_a = Spider::spawn(9001, -630.0, 560.0, SpiderTarget::Wilson);
+    sp_a.drop_rem = 0.0;
+    sp_a.hp = 390.0;
+    let mut sp_b = sp_a.clone();
+    sp_b.hp = 5.0;
+    sp_b.target = SpiderTarget::Ag;
+    env_a.spiders.push(sp_a);
+    env_b.spiders.push(sp_b);
     assert_eq!(
         env_a.observe(),
         env_b.observe(),
-        "Observation vector must be identical regardless of hidden AG HP or RNG seed!"
+        "Observation vector must be identical regardless of hidden AG/spider HP or target, ground torch fuel, flower timer, web count, or RNG!"
     );
 
     // 2. Mid-episode check: run ScriptedBaseline for 120 steps (active encounter), clone, perturb
@@ -507,7 +527,7 @@ fn truth_gate_4_random_floor_200_seeds() {
             let v = VerbAction::from_u8(rng.range_u32(VERB_ACTIONS as u32) as u8);
             env.step(PolicyAction::new(mv, v));
         }
-        if env.outcome == Outcome::AgKilled {
+        if env.outcome.is_win() {
             kills += 1;
         }
         death_times.push(env.sim_time());
@@ -557,6 +577,7 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     // 2. AgKilled reached through `step_single_tick()` -> next `step()` MUST still emit done=true ONCE!
     let mut zcfg = SimConfig::default();
     zcfg.latency = LatencyConfig::zero();
+    zcfg.require_chest_open = false;
     let mut ev = ArenaEnv::new(zcfg.clone(), 1);
     ev.ag.hp = 10.0;
     ev.ag.state = AgState::StunLoop;
@@ -720,6 +741,40 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut p_perm = base.clone();
     p_perm.arena.pillars[0].permanent = false;
     assert_ne!(h0, p_perm.state_hash(), "state_hash must cover pillar.permanent");
+    let mut p_fls = base.clone();
+    p_fls.arena.flowers[0].state = FlowerLightState::Charged;
+    assert_ne!(h0, p_fls.state_hash(), "state_hash must cover flower state");
+    let mut p_flt = base.clone();
+    p_flt.arena.flowers[0].state_timer += 1.0;
+    assert_ne!(h0, p_flt.state_hash(), "state_hash must cover flower state_timer");
+    let mut p_gt = base.clone();
+    p_gt.arena.spawn_ground_torch(-634.0, 562.0, -630.0, 562.0, 60.0, 0.5, 5.0);
+    assert_ne!(h0, p_gt.state_hash(), "state_hash must cover ground_torches");
+    let mut p_dw = base.clone();
+    p_dw.arena.dropper_web.children_inside = p_dw.arena.dropper_web.children_inside.wrapping_add(1);
+    assert_ne!(h0, p_dw.state_hash(), "state_hash must cover dropper_web");
+    let mut p_sp = base.clone();
+    p_sp.spiders.push(Spider::spawn(911, -630.0, 560.0, SpiderTarget::Wilson));
+    let h_sp = p_sp.state_hash();
+    assert_ne!(h0, h_sp, "state_hash must cover spiders");
+    p_sp.spiders[0].is_leap = true;
+    assert_ne!(h_sp, p_sp.state_hash(), "state_hash must cover spider.is_leap");
+    let mut p_agt = base.clone();
+    p_agt.ag.target = AgTarget::Spider(911);
+    assert_ne!(h0, p_agt.state_hash(), "state_hash must cover ag.target");
+    let mut p_ch = base.clone();
+    p_ch.chest_spawn_rem = Some(2.5);
+    assert_ne!(h0, p_ch.state_hash(), "state_hash must cover chest_spawn_rem");
+    let mut p_cp = base.clone();
+    p_cp.chest_pos = Some((-634.0, 562.0));
+    assert_ne!(h0, p_cp.state_hash(), "state_hash must cover chest_pos");
+    let mut p_sa = base.clone();
+    p_sa.player.short_action = Some(ShortActionKind::RefuelLantern);
+    p_sa.player.short_action_ticks = 3;
+    assert_ne!(h0, p_sa.state_hash(), "state_hash must cover player.short_action");
+    let mut p_ts = base.clone();
+    p_ts.player.torch_skill = !p_ts.player.torch_skill;
+    assert_ne!(h0, p_ts.state_hash(), "state_hash must cover player.torch_skill");
 }
 
 // ---------------------------------------------------------------------------
@@ -738,7 +793,7 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
         "engine_fingerprint changed! Update PINNED_ENGINE_FINGERPRINT only alongside a deliberate tuning bump."
     );
 
-    // Complete 156-slot deterministic observation fixture with distinguishable values across ALL 6 groups (F-009).
+    // Complete 196-slot deterministic observation fixture with distinguishable values across ALL 9 groups (F-009).
     let mut env = ArenaEnv::new(SimConfig::default(), 1);
     env.player.x = -634.0;
     env.player.z = 562.0;
@@ -781,8 +836,20 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     env.arena.pillars.clear();
     env.arena.pillars.push(dst_ag_sim::arena::Pillar::permanent_pillar(1, -630.0, 560.0));
     env.arena.flowers.clear();
-    env.arena.flowers.push(dst_ag_sim::arena::FlowerLight { id: 10, x: -638.0, z: 562.0, radius: 4.0 });
-    env.arena.flowers.push(dst_ag_sim::arena::FlowerLight { id: 11, x: -634.0, z: 567.0, radius: 6.0 });
+    env.arena.flowers.push(FlowerLight::new_lit(10, -638.0, 562.0, 4.0, 90.0));
+    env.arena.flowers.push(FlowerLight::new_lit(11, -634.0, 567.0, 6.0, 90.0));
+    env.arena.ground_torches.clear();
+    let tid_gt = env.arena.spawn_ground_torch(-631.0, 562.0, -631.0, 562.0, 37.5, 0.5, 5.0);
+    let _ = tid_gt;
+    env.arena.ground_torches[0].flight_rem = 0.0;
+    env.arena.ground_torches[0].x = -631.0;
+    env.arena.ground_torches[0].z = 562.0;
+    let sp1_id = env.arena.alloc_id();
+    let mut sp1 = Spider::spawn(sp1_id, -630.0, 565.0, SpiderTarget::Ag);
+    sp1.drop_rem = 0.0;
+    sp1.attacking = true;
+    env.spiders.push(sp1);
+    env.chest_pos = Some((-632.0, 566.0));
     let s1 = env.arena.alloc_id();
     let mut sh1 = Shadow::spawn(s1, ShadowKind::Terrorbeak, -631.0, 562.0);
     sh1.attacking = true;
@@ -792,10 +859,10 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     let sh2 = Shadow::spawn(s2, ShadowKind::RuinsNightmare, -634.0, 556.0);
     env.shadows.push(sh2);
     let t1 = env.arena.alloc_id();
-    env.tentacles.push(dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(t1, -634.0, 565.0));
+    env.tentacles.push(Tentacle::spawn_blood_puddle(t1, -634.0, 565.0));
 
     let obs = env.observe();
-    let mut expected = [0.0f32; 156];
+    let mut expected = [0.0f32; 196];
     expected[0] = 120.0 / 150.0;
     expected[1] = 105.0 / 150.0;
     expected[2] = 64.0 / 200.0;
@@ -865,7 +932,26 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     expected[152] = 4.0 / 10.0;
     expected[154] = 5.0 / 25.0;
     expected[155] = 6.0 / 10.0;
-    for i in 0..156 {
+    // Group 7: Ground torches [156..172] (torch at (+3, 0), landed = 1.0)
+    expected[156] = 1.0;
+    expected[157] = 3.0 / 25.0;
+    expected[159] = 1.0;
+    // Group 8: Spiders [172..190] (spider at (+4, +3), rot=0 -> fdot to Wilson=(-4,-3)/5=-0.8, attacking=1, visible=1)
+    expected[172] = 1.0;
+    expected[173] = 4.0 / 25.0;
+    expected[174] = 3.0 / 25.0;
+    expected[175] = 1.0;
+    expected[176] = -0.8;
+    expected[177] = 1.0;
+    // Group 9: Chest + DropperWeb [190..196]
+    // Chest at (+2, +4), tentacle blood puddle at (0, +3) -> dist sqrt(4+1)=2.24 <= 4.0 -> chest_clear=0.0
+    expected[190] = 1.0;
+    expected[191] = 2.0 / 25.0;
+    expected[192] = 4.0 / 25.0;
+    expected[193] = 0.0;
+    expected[194] = 1.0;
+    expected[195] = (dst_ag_sim::arena::dist(-634.0, 562.0, DROPPERWEB_X, DROPPERWEB_Z) / 25.0).clamp(0.0, 2.0);
+    for i in 0..196 {
         assert!(
             (obs[i] - expected[i]).abs() < 1e-5,
             "obs[{i}] mismatch: got {}, expected {}",
@@ -1220,7 +1306,9 @@ fn mechanics_and_safety_regressions() {
     assert!(res_death.done && res_death.outcome == Outcome::WilsonDied, "Same-tick earlier cave-in death MUST take priority over later lethal burn!");
     assert!(res_death.reward <= -10.0);
 
-    let mut eb_win = ArenaEnv::new(cfg.clone(), 20);
+    let mut win_cfg = cfg.clone();
+    win_cfg.require_chest_open = false;
+    let mut eb_win = ArenaEnv::new(win_cfg, 20);
     eb_win.ag.hp = 0.1;
     eb_win.ag.burn_rem = 5.0;
     eb_win.ag.burn_delay = 0.0;
@@ -1784,4 +1872,283 @@ fn mechanics_and_safety_regressions() {
             assert!(d >= PILLAR_PERM_PLAYER_CLEAR, "seed {seed} (jitter={jitter}) overlapped pillar ({d:.4})!");
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 2 Mechanics — flower_cave* cycling, Wilson TOSS torch + skills,
+// doshortaction ADDFUEL, optional spider_dropper distraction, and minotaurchest
+// ---------------------------------------------------------------------------
+#[test]
+fn phase2_mechanics_flowers_torch_toss_spiders_refuel_chest() {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::zero();
+    cfg.spawn_spiders = false;
+
+    // 1. flower_cave* cycling: ON -> Recharging (110s dark) -> Charged (stays dark) -> woken by light!
+    let mut ef = ArenaEnv::new(cfg.clone(), 101);
+    ef.shadow_pop_cd = 999.0;
+    ef.ag.state = AgState::StunLoop;
+    ef.ag.stun_target_ticks = 999_999;
+    ef.ag.x = -650.0;
+    ef.ag.z = 580.0;
+    ef.arena.flowers.clear();
+    ef.arena.flowers.push(FlowerLight::new_lit(201, -634.0, 562.0, 8.19, 1.0));
+    // Place Wilson far from the flower so it stays dark after recharging.
+    ef.player.x = -612.0;
+    ef.player.z = 582.0;
+    ef.player.hands = HandItem::Hambat;
+    ef.player.lantern_fuel = 0.0;
+    ef.player.glow_rem = 60.0;
+    for _ in 0..330 {
+        ef.player.glow_rem = 60.0;
+        ef.step_single_tick();
+    }
+    assert_eq!(ef.arena.flowers[0].state, FlowerLightState::Recharging);
+    assert_eq!(ef.arena.flowers[0].radius, 0.0, "Recharging flower must go completely dark after tween!");
+    for _ in 0..3600 {
+        ef.player.glow_rem = 60.0;
+        ef.player.hunger = 140.0;
+        ef.step_single_tick();
+    }
+    assert_eq!(ef.arena.flowers[0].state, FlowerLightState::Charged, "Flower must finish 110s recharge into Charged!");
+    assert_eq!(ef.arena.flowers[0].radius, 0.0, "Charged flower must stay dark until illuminated!");
+    // Bring a lit torch next to the Charged flower -> wakes immediately to On and ramps up!
+    ef.player.x = -634.0;
+    ef.player.z = 562.0;
+    ef.player.hands = HandItem::Torch;
+    ef.player.torch_cnt = 1;
+    ef.player.torch_fuel = TORCH_FULL_SECS;
+    ef.step_single_tick();
+    assert_eq!(ef.arena.flowers[0].state, FlowerLightState::On, "Illuminating Charged flower must wake it to On!");
+    for _ in 0..120 {
+        ef.step_single_tick();
+    }
+    assert!(ef.arena.flowers[0].radius > 2.0, "Woken flower must ramp radius back up!");
+
+    // 2. Wilson Torch Skill (0.5x fuel, radius 5.0) + TOSS ground torch + PickupTorch.
+    let mut et_skill = ArenaEnv::new(cfg.clone(), 102);
+    let mut no_skill_cfg = cfg.clone();
+    no_skill_cfg.torch_skill = false;
+    let mut et_base = ArenaEnv::new(no_skill_cfg, 102);
+    for e in [&mut et_skill, &mut et_base] {
+        e.shadow_pop_cd = 999.0;
+        e.arena.flowers.clear();
+        e.ag.state = AgState::StunLoop;
+        e.ag.stun_target_ticks = 99_999;
+        e.player.hands = HandItem::Torch;
+        e.player.torch_cnt = 1;
+        e.player.torch_fuel = TORCH_FULL_SECS;
+        e.player.update_lighting(&e.arena, None);
+    }
+    assert_eq!(et_skill.player.torch_light_radius(), TORCH_SKILL_LIGHT_RADIUS);
+    assert_eq!(et_base.player.torch_light_radius(), TORCH_LIGHT_RADIUS);
+    for _ in 0..300 {
+        et_skill.step_single_tick();
+        et_base.step_single_tick();
+    }
+    let spent_skill = TORCH_FULL_SECS - et_skill.player.torch_fuel;
+    let spent_base = TORCH_FULL_SECS - et_base.player.torch_fuel;
+    assert!(
+        (spent_skill - 5.0).abs() < 0.15 && (spent_base - 10.0).abs() < 0.15,
+        "Torch skill 0.5x fuel rate mismatch: skill={spent_skill}, base={spent_base}"
+    );
+    assert!(!et_base.action_mask().verb_ok[14], "Un-skilled Wilson must NOT have TossTorch!");
+
+    // TossTorch while holding Hambat keeps Hambat equipped (throw_keep_equip), lights Wilson, and can be picked up only after landing.
+    let mut et = ArenaEnv::new(cfg.clone(), 103);
+    et.shadow_pop_cd = 999.0;
+    et.arena.flowers.clear();
+    et.ag.state = AgState::StunLoop;
+    et.ag.stun_target_ticks = 99_999;
+    et.player.x = -634.0;
+    et.player.z = 562.0;
+    et.player.hands = HandItem::Hambat;
+    et.player.lantern_fuel = 0.0;
+    et.player.torch_cnt = 2;
+    et.player.torch_fuel = 60.0;
+    et.player.update_lighting(&et.arena, None);
+    assert!(!et.player.in_light);
+    assert!(et.action_mask().verb_ok[14]);
+    et.step(PolicyAction::new(1, VerbAction::TossTorch)); // East 4.0u, 3 ticks (< 7t cast)
+    assert!(et.player.is_busy(), "TossTorch must be busy during 7-frame throw_keep_equip!");
+    assert!(et.arena.ground_torches.is_empty(), "Torch must not spawn before Frame 7 release!");
+    for _ in 0..3 {
+        et.step_single_tick(); // tick 6: still not released
+    }
+    assert!(et.arena.ground_torches.is_empty(), "Torch must NOT release at tick 6!");
+    et.step_single_tick(); // exact tick 7: releases!
+    assert_eq!(et.player.hands, HandItem::Hambat, "throw_keep_equip must preserve Hambat!");
+    assert_eq!(et.player.torch_cnt, 1);
+    assert_eq!(et.arena.ground_torches.len(), 1);
+    assert!(!et.arena.ground_torches[0].is_landed(), "Just-tossed torch must spin in air briefly!");
+    assert!(!et.action_mask().verb_ok[15], "In-flight torch cannot be picked up yet!");
+    assert!(et.player.in_light, "Lit tossed torch must illuminate Wilson!");
+    for _ in 0..15 {
+        et.step_single_tick(); // lands at x = -630.0 (4.0u East)
+    }
+    assert!(et.arena.ground_torches[0].is_landed());
+    assert!((et.arena.ground_torches[0].x - (-630.0)).abs() < 0.05);
+    et.player.x = -631.5;
+    assert!(et.action_mask().verb_ok[15]);
+    et.step(PolicyAction::new(0, VerbAction::PickupTorch));
+    assert!(et.arena.ground_torches.is_empty());
+    assert_eq!(et.player.torch_cnt, 2);
+
+    // 3. ADDFUEL (RefuelLantern) doshortaction: 6 frames busy, +90s fuel, cancelable by move.
+    let mut er = ArenaEnv::new(cfg.clone(), 104);
+    er.shadow_pop_cd = 999.0;
+    er.ag.state = AgState::StunLoop;
+    er.ag.stun_target_ticks = 99_999;
+    er.player.lantern_fuel = 200.0;
+    er.player.bulb_cnt = 5;
+    er.step(PolicyAction::new(0, VerbAction::RefuelLantern)); // 3 ticks (< 6t)
+    assert!(er.player.is_busy() && er.player.bulb_cnt == 5, "RefuelLantern must wait 6 frames before consuming bulb!");
+    er.step(PolicyAction::new(1, VerbAction::None)); // move cancels before Frame 6
+    assert!(!er.player.is_busy() && er.player.bulb_cnt == 5, "Move cancel must abort RefuelLantern without consuming bulb!");
+    er.step(PolicyAction::new(0, VerbAction::RefuelLantern)); // 3 ticks
+    for _ in 0..2 {
+        er.step_single_tick(); // tick 5: still busy
+    }
+    assert!(er.player.is_busy() && er.player.bulb_cnt == 5, "RefuelLantern must NOT finish at tick 5!");
+    er.step_single_tick(); // exact tick 6: completes!
+    assert_eq!(er.player.bulb_cnt, 4);
+    assert!(er.player.lantern_fuel >= 289.0 && er.player.lantern_fuel <= 290.1, "Expected ~290s lantern fuel, got {}", er.player.lantern_fuel);
+
+    // 4. Optional spider_dropper + dropperweb + AG cross-aggro distraction.
+    let mut saw_web_on = false;
+    let mut saw_web_off = false;
+    for s in 1..=40u64 {
+        let e = ArenaEnv::new(SimConfig::randomized_training(), s);
+        if e.arena.dropper_web.active { saw_web_on = true; } else { saw_web_off = true; }
+    }
+    assert!(saw_web_on && saw_web_off, "Randomized training must train both with and without spiders!");
+
+    let mut sp_cfg = cfg.clone();
+    sp_cfg.spawn_spiders = true;
+    let mut esp = ArenaEnv::new(sp_cfg, 105);
+    esp.shadow_pop_cd = 999.0;
+    esp.ag.state = AgState::StunLoop;
+    esp.ag.stun_target_ticks = 99_999;
+    esp.player.x = DROPPERWEB_X;
+    esp.player.z = DROPPERWEB_Z;
+    esp.step_single_tick();
+    assert_eq!(esp.spiders.len(), 2, "Stepping on dropperweb creep must release 2 spider_droppers!");
+    esp.player.x = -645.0;
+    esp.player.z = 575.0;
+    for sp in &mut esp.spiders {
+        sp.drop_rem = 0.0;
+        sp.target = SpiderTarget::None;
+        sp.x = -624.0;
+        sp.z = 556.0;
+    }
+    esp.ag.x = -626.0;
+    esp.ag.z = 556.0;
+    esp.ag.state = AgState::Walk;
+    esp.ag.retarget_cd = 0.0;
+    esp.ag.atk_cd = 0.0;
+    let sid0 = esp.spiders[0].id;
+    let ag_hp_before = esp.ag.hp;
+    for _ in 0..120 {
+        esp.step_single_tick();
+    }
+    assert_eq!(esp.ag.target, AgTarget::Spider(sid0), "AG must retarget closer spider_dropper!");
+    assert!(esp.spiders.iter().all(|s| s.target == SpiderTarget::Ag), "Hit spider must retaliate and ShareTarget(AG)!");
+    assert!(esp.ag.hp < ag_hp_before, "Close melee retaliating spider must hit AG for distraction damage!");
+
+    // Verify mid-range (5.0u >= SPIDER_DROPPER_MELEE_RANGE) spider leap stops at AG's solid capsule and hits at Frame 19!
+    let mut esp_leap = ArenaEnv::new(cfg.clone(), 107);
+    esp_leap.shadow_pop_cd = 999.0;
+    esp_leap.ag.state = AgState::StunLoop;
+    esp_leap.ag.stun_target_ticks = 99_999;
+    esp_leap.ag.x = -634.0;
+    esp_leap.ag.z = 562.0;
+    esp_leap.player.x = -650.0;
+    esp_leap.player.z = 580.0;
+    let mut lsp = Spider::spawn(920, -629.0, 562.0, SpiderTarget::Ag); // 5.0u East of AG
+    lsp.drop_rem = 0.0;
+    lsp.cooldown = 0.0;
+    esp_leap.spiders.push(lsp);
+    let ag_hp_leap0 = esp_leap.ag.hp;
+    esp_leap.step_single_tick();
+    assert!(esp_leap.spiders[0].attacking && esp_leap.spiders[0].is_leap, "5.0u attack must use warrior_attack leap!");
+    for _ in 0..20 {
+        esp_leap.step_single_tick();
+    }
+    assert!(
+        esp_leap.ag.hp <= ag_hp_leap0 - SPIDER_DROPPER_DAMAGE + 0.01,
+        "Leaping spider must collide with AG solid capsule and deal 20 dmg at Frame 19!"
+    );
+    assert!(
+        dst_ag_sim::arena::dist(esp_leap.spiders[0].x, esp_leap.spiders[0].z, esp_leap.ag.x, esp_leap.ag.z)
+            >= AG_PHYSICS_RADIUS + SPIDER_DROPPER_PHYSICS_RADIUS - 0.05,
+        "Leaping spider must not ghost through AG solid capsule!"
+    );
+
+    // Verify Wilson AttackNearestSpider kills a low-HP spider and increments spider_kills.
+    esp_leap.player.x = esp_leap.spiders[0].x - 1.5;
+    esp_leap.player.z = esp_leap.spiders[0].z;
+    esp_leap.player.hands = HandItem::Hambat;
+    esp_leap.player.glow_rem = 55.0;
+    esp_leap.player.update_lighting(&esp_leap.arena, None);
+    esp_leap.spiders[0].hp = 20.0;
+    assert!(esp_leap.action_mask().verb_ok[16]);
+    esp_leap.step(PolicyAction::new(0, VerbAction::AttackNearestSpider));
+    for _ in 0..8 {
+        esp_leap.step_single_tick();
+    }
+    assert_eq!(esp_leap.spider_kills, 1);
+    assert!(esp_leap.spiders.is_empty());
+
+    // 5. Post-AG-kill minotaurchest objective (3.0s spawn, blocked by nearby tentacle, opens when clear!).
+    let mut ech_cfg = cfg.clone();
+    ech_cfg.require_chest_open = true;
+    let mut ech = ArenaEnv::new(ech_cfg, 106);
+    ech.shadow_pop_cd = 999.0;
+    ech.ag.hp = 10.0;
+    ech.ag.state = AgState::StunLoop;
+    ech.ag.stun_target_ticks = 999;
+    ech.player.hands = HandItem::Hambat;
+    ech.player.glow_rem = 55.0;
+    ech.player.x = ech.ag.x;
+    ech.player.z = ech.ag.z - 2.2;
+    ech.player.update_lighting(&ech.arena, None);
+    ech.step(PolicyAction::new(0, VerbAction::AttackAg));
+    for _ in 0..8 {
+        ech.step_single_tick();
+    }
+    assert_eq!(ech.ag.state, AgState::Dead);
+    assert!(!ech.done, "With require_chest_open=true, episode must continue after AG dies!");
+    assert!(ech.chest_spawn_rem.is_some() && ech.chest_pos.is_none());
+    let tid_ch = ech.arena.alloc_id();
+    let mut tn_ch = Tentacle::spawn_blood_puddle(tid_ch, ech.ag.x + 1.5, ech.ag.z);
+    tn_ch.state = TentacleState::Active;
+    tn_ch.lifetime = 30.0;
+    ech.tentacles.push(tn_ch);
+    ech.player.x = ech.ag.x - 8.0;
+    for _ in 0..95 {
+        ech.step_single_tick();
+    }
+    assert_eq!(ech.chest_pos, Some((ech.ag.x, ech.ag.z)), "Chest must spawn 3.0s after AG dies!");
+    assert!(!ech.chest_clear_of_tentacles(), "Tentacle within 4.0u of chest must block OpenChest!");
+    ech.player.x = ech.ag.x - 1.5;
+    ech.player.z = ech.ag.z;
+    assert_eq!(ech.observe()[193], 0.0, "obs[193] must report chest NOT clear!");
+    assert!(!ech.action_mask().verb_ok[17], "OpenChest must be masked while tentacle is within 4.0u!");
+    ech.tentacles[0].lifetime = DT * 0.5;
+    ech.player.x = ech.ag.x - 8.0;
+    for _ in 0..25 {
+        ech.step_single_tick();
+    }
+    assert!(ech.tentacles.is_empty() && ech.chest_clear_of_tentacles());
+    ech.player.x = ech.ag.x - 1.5;
+    ech.player.z = ech.ag.z;
+    assert_eq!(ech.observe()[193], 1.0);
+    assert!(ech.action_mask().verb_ok[17], "OpenChest must unlock once chest tentacles clear!");
+    let r1 = ech.step(PolicyAction::new(0, VerbAction::OpenChest));
+    assert!(!r1.done, "OpenChest takes 6 frames (2 policy steps)!");
+    let r2 = ech.step(PolicyAction::HOLD);
+    assert!(r2.done && r2.outcome == Outcome::ChestOpened && r2.reward >= 9.99, "Expected ChestOpened win bonus, got {:?}", r2);
+    let r3 = ech.step(PolicyAction::HOLD);
+    assert!(!r3.done && r3.reward == 0.0, "Terminal ChestOpened must fire strictly ONCE!");
 }

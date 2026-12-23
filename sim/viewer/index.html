@@ -378,6 +378,7 @@ function normalizeSimReplay(obj, name) {
       shadows: Array.isArray(f.shadows) ? f.shadows : [],
       tentacles: Array.isArray(f.tentacles) ? f.tentacles : [],
       lights: Array.isArray(f.lights) ? f.lights : [],
+      chest: f.chest && typeof f.chest === "object" ? f.chest : null,
       rpcs: Array.isArray(f.rpcs) ? f.rpcs : [],
     };
   });
@@ -490,6 +491,11 @@ function validateNormalizedReplay(data) {
     for (const tn of f.tentacles) {
       if (!tn || typeof tn.x !== "number" || !Number.isFinite(tn.x) || typeof tn.z !== "number" || !Number.isFinite(tn.z)) {
         throw new Error(`Invalid tentacle entry at ${ctx}`);
+      }
+    }
+    if (f.chest) {
+      if (typeof f.chest.x !== "number" || !Number.isFinite(f.chest.x) || typeof f.chest.z !== "number" || !Number.isFinite(f.chest.z)) {
+        throw new Error(`Invalid chest coordinates at ${ctx}`);
       }
     }
   }
@@ -1056,13 +1062,16 @@ class ReplayPane {
         if (l.prefab === "lantern") {
           grad.addColorStop(0, "rgba(244,183,64,0.34)");
           grad.addColorStop(1, "rgba(244,183,64,0)");
+        } else if (l.prefab === "torch") {
+          grad.addColorStop(0, "rgba(255,138,61,0.34)");
+          grad.addColorStop(1, "rgba(255,138,61,0)");
         } else {
           grad.addColorStop(0, "rgba(124,210,192,0.22)");
           grad.addColorStop(1, "rgba(124,210,192,0)");
         }
         ctx.fillStyle = grad;
         ctx.beginPath(); ctx.arc(lx, ly, lr, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = l.prefab === "lantern" ? "#f4b740" : "#7ad2c0";
+        ctx.fillStyle = l.prefab === "lantern" ? "#f4b740" : (l.prefab === "torch" ? "#ff8a3d" : "#7ad2c0");
         ctx.beginPath(); ctx.arc(lx, ly, Math.max(2.5, 0.25 * ppu), 0, Math.PI * 2); ctx.fill();
       }
       // Player carried light / glowberry pinhole
@@ -1232,16 +1241,17 @@ class ReplayPane {
       ctx.fillText(ag.anim.startsWith("stun") ? "STUN" : (ag.p2 ? "AG2" : "AG"), ax, ay);
     }
 
-    // 8. Shadows (`crawlinghorror`, `terrorbeak`, `ruinsnightmare`) + 1.10s `animqueueover` arc
+    // 8. Shadows (`crawlinghorror`, `terrorbeak`, `ruinsnightmare`) & `spider_dropper`
     for (const sh of f.shadows || []) {
       const [sx, sy] = this.toScreen(sh.x, sh.z);
+      const isSpider = sh.prefab === "spider_dropper";
       const isBeak = sh.prefab === "terrorbeak" || sh.prefab === "ruinsnightmare";
-      const r = (isBeak ? 0.95 : 0.78) * ppu;
-      ctx.fillStyle = isBeak ? "#5c257a" : "#2f2447";
-      ctx.strokeStyle = sh.atk ? "#ff68b4" : "#a178ff";
+      const r = (isBeak ? 0.95 : (isSpider ? 0.82 : 0.78)) * ppu;
+      ctx.fillStyle = isSpider ? "#e8e8f0" : (isBeak ? "#5c257a" : "#2f2447");
+      ctx.strokeStyle = isSpider ? (sh.atk ? "#ff6b6b" : "#f4b740") : (sh.atk ? "#ff68b4" : "#a178ff");
       ctx.lineWidth = sh.atk ? 2.2 : 1.4;
       ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      if (state.opts.shadowArc && sh.atk) {
+      if (!isSpider && state.opts.shadowArc && sh.atk) {
         const elap = sh.atk_el ?? ((sh.frame ?? 0) / 30);
         const frac = clamp(elap / 1.10, 0, 1);
         ctx.strokeStyle = elap < 0.533 ? "#ff5b5b" : "#4dd4b0";
@@ -1258,10 +1268,25 @@ class ReplayPane {
         ctx.lineTo(sx + Math.cos(impAng) * (r + 7), sy + Math.sin(impAng) * (r + 7));
         ctx.stroke();
       }
-      ctx.fillStyle = "#efe2ff";
+      ctx.fillStyle = isSpider ? "#1a1a24" : "#efe2ff";
       ctx.font = `bold ${Math.max(8, Math.round(ppu * 0.48))}px ui-monospace, monospace`;
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(isBeak ? "B" : "C", sx, sy);
+      ctx.fillText(isSpider ? "S" : (isBeak ? "B" : "C"), sx, sy);
+    }
+
+    // 8b. Post-AG-kill minotaurchest
+    if (f.chest && Number.isFinite(f.chest.x) && Number.isFinite(f.chest.z)) {
+      const [cx, cy] = this.toScreen(f.chest.x, f.chest.z);
+      const sz = Math.max(8, 0.9 * ppu);
+      ctx.fillStyle = f.chest.opened ? "#4dd4b0" : "#d4a029";
+      ctx.strokeStyle = f.chest.clear ? "#fff3b0" : "#ff5b5b";
+      ctx.lineWidth = 2;
+      ctx.fillRect(cx - sz / 2, cy - sz / 2, sz, sz);
+      ctx.strokeRect(cx - sz / 2, cy - sz / 2, sz, sz);
+      ctx.fillStyle = "#1b1408";
+      ctx.font = `bold ${Math.max(7, Math.round(ppu * 0.42))}px ui-monospace, monospace`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("CH", cx, cy);
     }
 
     // 9. Wilson

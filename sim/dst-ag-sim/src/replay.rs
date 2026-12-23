@@ -193,6 +193,32 @@ impl SimReplay {
             fmt_f32(&mut s, sh.atk_elapsed);
             let _ = write!(s, ",\"can_hit\":{}}}", p.can_see_point(&env.arena, ag.fire_pos(), sh.x, sh.z));
         }
+        // Emit living spider_dropper mobs alongside shadows (matching live demo JSONL format)
+        // so the HTML5 replay viewer renders them seamlessly.
+        let mut sh_len = env.shadows.len();
+        for sp in &env.spiders {
+            if sp.hp <= 0.0 {
+                continue;
+            }
+            if sh_len > 0 {
+                s.push(',');
+            }
+            sh_len += 1;
+            let _ = write!(s, "{{\"id\":\"{}\",\"prefab\":\"spider_dropper\",\"x\":", sp.id);
+            fmt_f32(&mut s, sp.x);
+            s.push_str(",\"z\":");
+            fmt_f32(&mut s, sp.z);
+            s.push_str(",\"hp\":");
+            fmt_f32(&mut s, sp.hp);
+            let _ = write!(
+                s,
+                ",\"anim\":\"{}\",\"frame\":{},\"atk\":{},\"can_hit\":{}}}",
+                sp.anim_name(),
+                sp.atk_ticks,
+                sp.attacking,
+                sp.drop_rem <= 0.0 && p.can_see_point(&env.arena, ag.fire_pos(), sp.x, sp.z)
+            );
+        }
         s.push_str("],\"tentacles\":[");
         for (i, tn) in env.tentacles.iter().enumerate() {
             if i > 0 {
@@ -218,7 +244,26 @@ impl SimReplay {
                 first_l = false;
             }
         }
+        for gt in &env.arena.ground_torches {
+            if gt.fuel <= 0.0 {
+                continue;
+            }
+            if !first_l {
+                s.push(',');
+            }
+            first_l = false;
+            let _ = write!(s, "{{\"id\":\"{}\",\"prefab\":\"torch\",\"x\":", gt.id);
+            fmt_f32(&mut s, gt.x);
+            s.push_str(",\"z\":");
+            fmt_f32(&mut s, gt.z);
+            s.push_str(",\"r\":");
+            fmt_f32(&mut s, gt.radius);
+            s.push('}');
+        }
         for fl in &env.arena.flowers {
+            if fl.radius <= 0.05 {
+                continue;
+            }
             if !first_l {
                 s.push(',');
             }
@@ -231,7 +276,15 @@ impl SimReplay {
             fmt_f32(&mut s, fl.radius);
             s.push('}');
         }
-        s.push_str("]}");
+        s.push_str("]");
+        if let Some((cx, cz)) = env.chest_pos {
+            s.push_str(",\"chest\":{\"x\":");
+            fmt_f32(&mut s, cx);
+            s.push_str(",\"z\":");
+            fmt_f32(&mut s, cz);
+            let _ = write!(s, ",\"clear\":{},\"opened\":{}}}", env.chest_clear_of_tentacles(), env.chest_opened);
+        }
+        s.push('}');
         self.frames.push(s);
     }
 

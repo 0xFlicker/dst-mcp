@@ -1,20 +1,26 @@
-//! Camera-invariant ego-centric 156-float observation builder and legal action mask.
-//! Strictly limited to client-visible state (never reads hidden AG HP or RNG).
+//! Camera-invariant ego-centric 196-float observation builder and legal action mask.
+//! Strictly limited to client-visible state (never reads hidden AG HP, spider HP, web counts, or RNG).
 
 use crate::arena::{dist, Arena};
-use crate::config::{LANTERN_FULL_SECS, MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS};
+use crate::config::{
+    CHEST_INTERACT_RANGE, LANTERN_FULL_SECS, MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS,
+};
 use crate::guardian::{AgState, AncientGuardian};
 use crate::player::{HandItem, Player};
 use crate::shadows::{Shadow, ShadowKind, Tentacle, TentacleState};
+use crate::spiders::Spider;
 
-// Section offsets (sum = 156).
+// Section offsets (sum = 196).
 pub const OFF_WILSON: usize = 0; // 36 floats
 pub const OFF_AG: usize = 36; // 23 floats
 pub const OFF_PILLARS: usize = 59; // 6 * 6 = 36 floats
 pub const OFF_SHADOWS: usize = 95; // 4 * 9 = 36 floats
 pub const OFF_TENTACLES: usize = 131; // 4 * 4 = 16 floats
 pub const OFF_LIGHTS: usize = 147; // 3 + 2 * 3 = 9 floats
-const _: () = assert!(OFF_LIGHTS + 9 == OBS_DIM);
+pub const OFF_TORCHES: usize = 156; // 4 * 4 = 16 floats
+pub const OFF_SPIDERS: usize = 172; // 3 * 6 = 18 floats
+pub const OFF_ARENA_OBJ: usize = 190; // 6 floats (chest + dropperweb)
+const _: () = assert!(OFF_ARENA_OBJ + 6 == OBS_DIM);
 
 #[derive(Clone, Debug)]
 pub struct ActionMask {
@@ -33,11 +39,15 @@ impl ActionMask {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_action_mask(
     player: &Player,
     ag: &AncientGuardian,
     shadows: &[Shadow],
+    spiders: &[Spider],
     arena: &Arena,
+    chest_pos: Option<(f32, f32)>,
+    chest_clear: bool,
     done: bool,
 ) -> ActionMask {
     if done || player.dead {
@@ -73,9 +83,23 @@ pub fn build_action_mask(
         .ground_lantern
         .as_ref()
         .map_or(false, |gl| dist(player.x, player.z, gl.x, gl.z) <= 3.2);
-    verb_ok[13] = player.bulb_cnt > 0
+    verb_ok[13] = can_item_act
+        && player.bulb_cnt > 0
         && player.lantern_fuel < LANTERN_FULL_SECS - 1.0
         && (player.has_lantern_carried || near_ground_lantern);
+    verb_ok[14] = can_item_act && player.torch_skill && player.torch_cnt > 0;
+    verb_ok[15] = arena.ground_torches.iter().any(|gt| {
+        gt.is_landed() && gt.fuel > 0.0 && dist(player.x, player.z, gt.x, gt.z) <= 3.2
+    });
+    verb_ok[16] = spiders
+        .iter()
+        .any(|sp| sp.hp > 0.0 && sp.drop_rem <= 0.0 && player.can_see_point(arena, ag_fire, sp.x, sp.z));
+    verb_ok[17] = can_item_act
+        && chest_clear
+        && chest_pos.map_or(false, |(cx, cz)| {
+            dist(player.x, player.z, cx, cz) <= CHEST_INTERACT_RANGE
+                && player.can_see_point(arena, ag_fire, cx, cz)
+        });
 
     ActionMask {
         alive: true,
@@ -84,14 +108,19 @@ pub fn build_action_mask(
     }
 }
 
-/// Build the exact 156-float ego-centric, camera-invariant observation vector.
-/// IMPORTANT: Never reads `ag.hp`, `ag.total_damage_taken`, `rng`, or server-only state.
+/// Build the exact 196-float ego-centric, camera-invariant observation vector.
+/// IMPORTANT: Never reads `ag.hp`, `ag.total_damage_taken`, `spider.hp`, `children_inside`,
+/// `flower.state_timer`, `rng`, or server-only state.
+#[allow(clippy::too_many_arguments)]
 pub fn build_obs(
     player: &Player,
     ag: &AncientGuardian,
     arena: &Arena,
     shadows: &[Shadow],
     tentacles: &[Tentacle],
+    spiders: &[Spider],
+    chest_pos: Option<(f32, f32)>,
+    chest_clear: bool,
     out: &mut [f32; OBS_DIM],
 ) {
     out.fill(0.0);
@@ -239,5 +268,63 @@ pub fn build_obs(
         out[base] = (f.x - px) / 25.0;
         out[base + 1] = (f.z - pz) / 25.0;
         out[base + 2] = f.radius / 10.0;
+    }
+
+    // 7. Ground torches K=4 * 4 (16 floats: indices 156..172) — sorted nearest first.
+    let mut gt_idx: Vec<(f32, usize)> = arena
+        .ground_torches
+        .iter()
+        .enumerate()
+        .filter(|(_, gt)| gt.fuel > 0.0)
+        .map(|(i, gt)| (dist(px, pz, gt.x, gt.z), i))
+        .collect();
+    gt_idx.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, &(_, i)) in gt_idx.iter().take(4).enumerate() {
+        let gt = &arena.ground_torches[i];
+        let base = OFF_TORCHES + slot * 4;
+        out[base] = 1.0;
+        out[base + 1] = (gt.x - px) / 25.0;
+        out[base + 2] = (gt.z - pz) / 25.0;
+        out[base + 3] = if gt.is_landed() { 1.0 } else { 0.0 };
+    }
+
+    // 8. Spiders K=3 * 6 (18 floats: indices 172..190) — sorted nearest first (<= 30u).
+    let mut sp_idx: Vec<(f32, usize)> = spiders
+        .iter()
+        .enumerate()
+        .filter(|(_, sp)| sp.hp > 0.0)
+        .map(|(i, sp)| (dist(px, pz, sp.x, sp.z), i))
+        .filter(|(d, _)| *d <= 30.0)
+        .collect();
+    sp_idx.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, &(sd, i)) in sp_idx.iter().take(3).enumerate() {
+        let sp = &spiders[i];
+        let base = OFF_SPIDERS + slot * 6;
+        out[base] = 1.0;
+        out[base + 1] = (sp.x - px) / 25.0;
+        out[base + 2] = (sp.z - pz) / 25.0;
+        out[base + 3] = if sp.attacking { 1.0 } else { 0.0 };
+        out[base + 4] = if sd > 1e-4 {
+            (((px - sp.x) * sp.rot_rad.cos() + (pz - sp.z) * sp.rot_rad.sin()) / sd).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        out[base + 5] = if sp.drop_rem <= 0.0 && player.can_see_point(arena, ag_fire, sp.x, sp.z) {
+            1.0
+        } else {
+            0.0
+        };
+    }
+
+    // 9. Post-kill minotaurchest + visible dropperweb creep (6 floats: indices 190..196).
+    if let Some((cx, cz)) = chest_pos {
+        out[OFF_ARENA_OBJ] = 1.0;
+        out[OFF_ARENA_OBJ + 1] = (cx - px) / 25.0;
+        out[OFF_ARENA_OBJ + 2] = (cz - pz) / 25.0;
+        out[OFF_ARENA_OBJ + 3] = if chest_clear { 1.0 } else { 0.0 };
+    }
+    if arena.dropper_web.active {
+        out[OFF_ARENA_OBJ + 4] = 1.0;
+        out[OFF_ARENA_OBJ + 5] = (dist(px, pz, arena.dropper_web.x, arena.dropper_web.z) / 25.0).clamp(0.0, 2.0);
     }
 }

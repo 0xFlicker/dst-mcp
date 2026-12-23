@@ -24,6 +24,10 @@ pub enum VerbAction {
     CraftFootballhat = 11,
     CraftTorch = 12,
     RefuelLantern = 13,
+    TossTorch = 14,
+    PickupTorch = 15,
+    AttackNearestSpider = 16,
+    OpenChest = 17,
 }
 
 impl VerbAction {
@@ -42,6 +46,10 @@ impl VerbAction {
             11 => Self::CraftFootballhat,
             12 => Self::CraftTorch,
             13 => Self::RefuelLantern,
+            14 => Self::TossTorch,
+            15 => Self::PickupTorch,
+            16 => Self::AttackNearestSpider,
+            17 => Self::OpenChest,
             _ => Self::None,
         }
     }
@@ -62,6 +70,10 @@ impl VerbAction {
             Self::CraftFootballhat => "CRAFT_FOOTBALLHAT",
             Self::CraftTorch => "CRAFT_TORCH",
             Self::RefuelLantern => "REFUEL_LANTERN",
+            Self::TossTorch => "TOSS_TORCH",
+            Self::PickupTorch => "PICKUP_TORCH",
+            Self::AttackNearestSpider => "ATTACK_NEAREST_SPIDER",
+            Self::OpenChest => "OPEN_CHEST",
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Clean scripted baseline policy consuming **STRICTLY** the 156-float client-visible
+//! Clean scripted baseline policy consuming **STRICTLY** the 196-float client-visible
 //! observation vector `[f32; OBS_DIM]` (zero hidden AG HP, zero RNG peeking, zero server
 //! shortcuts).
 //!
@@ -16,7 +16,7 @@
 
 use crate::config::{ACTION_DT, OBS_DIM};
 use crate::latency::{PolicyAction, VerbAction};
-use crate::obs::{OFF_AG, OFF_LIGHTS, OFF_PILLARS, OFF_SHADOWS, OFF_TENTACLES};
+use crate::obs::{OFF_AG, OFF_ARENA_OBJ, OFF_LIGHTS, OFF_PILLARS, OFF_SHADOWS, OFF_SPIDERS, OFF_TENTACLES};
 
 #[derive(Clone, Copy)]
 struct PilObs {
@@ -534,6 +534,41 @@ impl ScriptedBaseline {
             return (PolicyAction::new(steer(f1_rx, f1_rz, 1.8), VerbAction::None), "run_to_flower");
         }
 
+        // 3. Post-AG-kill minotaurchest objective: stay clear of tentacles/shadows/spiders until clear, then open chest!
+        if ag_anim == 10 {
+            let chest_ex = obs[OFF_ARENA_OBJ] > 0.5;
+            let chest_rx = obs[OFF_ARENA_OBJ + 1] * 25.0;
+            let chest_rz = obs[OFF_ARENA_OBJ + 2] * 25.0;
+            let chest_clear = obs[OFF_ARENA_OBJ + 3] > 0.5;
+            let chest_d = (chest_rx * chest_rx + chest_rz * chest_rz).sqrt();
+            for &(trx, trz, td) in &tentacles {
+                if td < 6.8 {
+                    return (PolicyAction::new(steer(-trx, -trz, 0.0), VerbAction::None), "clear_chest_tentacles");
+                }
+            }
+            if let Some(sh) = shadows.iter().find(|s| s.atk && s.dist <= 4.1 && s.atk_el <= 0.56) {
+                return (PolicyAction::new(steer(-sh.rx, -sh.rz, 0.0), VerbAction::None), "evade_chest_shadow");
+            }
+            for s in 0..3 {
+                let b = OFF_SPIDERS + s * 6;
+                if obs[b] > 0.5 && obs[b + 3] > 0.5 {
+                    let srx = obs[b + 1] * 25.0;
+                    let srz = obs[b + 2] * 25.0;
+                    let sd = (srx * srx + srz * srz).sqrt();
+                    if sd <= 5.2 {
+                        return (PolicyAction::new(steer(-srx, -srz, 0.0), VerbAction::None), "evade_chest_spider");
+                    }
+                }
+            }
+            if chest_ex && chest_clear {
+                if chest_d <= 2.4 {
+                    return (PolicyAction::new(0, VerbAction::OpenChest), "open_chest");
+                }
+                return (PolicyAction::new(steer(chest_rx, chest_rz, 0.0), VerbAction::None), "approach_chest");
+            }
+            return (PolicyAction::HOLD, "wait_chest");
+        }
+
         // 4. Phase 2 Leap -> hold/kite shadows before exact 1.00s lock, then sprint pure perpendicular
         //    so Ring 1 (4.0u) AND Ring 2 (5.35u) both miss cleanly and award a 3.6s stun!
         if leap_pre {
@@ -685,12 +720,9 @@ impl ScriptedBaseline {
             }
         }
 
-        // 9. Instant zero-stop lantern refuel whenever <= 45%.
-        if bulb_cnt > 0 && lantern_pct <= 0.45 && !lan_ground && !self.dropped_in_flight {
-            return (
-                PolicyAction::new(if ag_dist < 8.5 { steer(-ag_ux, -ag_uz, 2.0) } else { 0 }, VerbAction::RefuelLantern),
-                "refuel_lantern",
-            );
+        // 9. Refuel lantern when safe (doshortaction = 6 frames busy).
+        if bulb_cnt > 0 && lantern_pct <= 0.45 && !lan_ground && !self.dropped_in_flight && ag_dist >= 8.5 {
+            return (PolicyAction::new(0, VerbAction::RefuelLantern), "refuel_lantern");
         }
 
         // 10. STUNNED AG -> maximize Frame-13 Ham Bat DPS!

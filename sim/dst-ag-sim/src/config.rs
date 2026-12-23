@@ -9,15 +9,14 @@
 //! `prefabs/flower_cave.lua`, `prefabs/torch.lua`, `prefabs/torchfire_common.lua`,
 //! `prefabs/fire.lua`, `standardcomponents.lua`, `components/grue.lua`,
 //! `components/shadowcreaturespawner.lua`, `stategraphs/SGshadowcreature.lua`,
-//! `prefabs/shadowcreature.lua`, `components/health.lua`) plus empirical
-//! `.local/human-demos/run-01..06.jsonl` (~43.8k frames) and `mod/modmain.lua`.
+//! `prefabs/shadowcreature.lua`, `components/health.lua`, `prefabs/spider.lua`,
+//! `stategraphs/SGspider.lua`, `prefabs/dropperweb.lua`, `prefabs/lightbulb.lua`,
+//! `stategraphs/SGwilson.lua`, `actions.lua`) plus empirical
+//! `.local/human-demos/run-01..10.jsonl` (~67.7k frames) and `mod/modmain.lua`.
 //! No Klei source code is copied into this repository.
-//! Deferred (would expand obs/verb schema; pending operator confirmation):
-//! `spider_dropper` (HP 400, dmg 20, range 6/3, period 4..6s, aggros only if hit
-//! by monster), `TOSS` ground-torch verb, and `spear` backup weapon (34 dmg, 150 uses).
 
 pub const ENGINE_NAME: &str = "dst-ag-sim";
-pub const ENGINE_VERSION: &str = "0.1.0";
+pub const ENGINE_VERSION: &str = "0.2.0";
 pub const DST_TARGET_BUILD: &str = "768736";
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
@@ -29,9 +28,9 @@ pub const TICKS_PER_ACTION: u32 = 3;
 pub const ACTION_DT: f32 = (TICKS_PER_ACTION as f32) * DT;
 
 /// Fixed ego-centric camera-invariant observation vector size.
-pub const OBS_DIM: usize = 156;
+pub const OBS_DIM: usize = 196;
 pub const MOVE_ACTIONS: usize = 17; // 0 = STOP/HOLD, 1..16 = 16 compass directions
-pub const VERB_ACTIONS: usize = 14; // 0..13 discrete action head
+pub const VERB_ACTIONS: usize = 18; // 0..17 discrete action head
 
 /// Default episode timeout (900 simulated seconds = 27,000 ticks = 9,000 policy steps).
 pub const MAX_EPISODE_SECS: f32 = 900.0;
@@ -74,6 +73,16 @@ pub const TORCH_RECIPE_GRASS: u32 = 2;
 pub const TORCH_RECIPE_TWIGS: u32 = 2;
 pub const TORCH_FULL_SECS: f32 = 75.0; // TORCH_FUEL = night_time * 1.25 (tuning.lua)
 pub const TORCH_LIGHT_RADIUS: f32 = 2.0; // TORCH_RADIUS[1] base un-skilled Wilson (tuning.lua)
+pub const WILSON_TORCH_FUEL_MULT: f32 = 0.50; // SKILLS.WILSON_TORCH_3 -> 150 s effective torch life
+pub const TORCH_SKILL_LIGHT_RADIUS: f32 = 5.0; // TORCH_RADIUS[4] = WILSON_TORCH_6 (tuning.lua)
+pub const TORCH_TOSS_CAST_TICKS: u32 = 7; // SGwilson throw_keep_equip Frame 7 release
+pub const TORCH_TOSS_CAST_SECS: f32 = (TORCH_TOSS_CAST_TICKS as f32) / 30.0;
+pub const TORCH_TOSS_MOVE_DIST: f32 = 4.0; // Empirical p50=4.01u in run-01..10 (max 8.0u)
+pub const TORCH_TOSS_STAND_DIST: f32 = 1.5; // Feet toss when standing still
+pub const TORCH_TOSS_SPEED: f32 = 15.0; // torch.lua complexprojectile horizontal speed
+pub const MAX_GROUND_TORCHES: usize = 4;
+pub const WILSON_SHORT_ACTION_TICKS: u32 = 6; // SGwilson doshortaction Frame 6 (ADDFUEL, OpenChest)
+pub const WILSON_SHORT_ACTION_SECS: f32 = (WILSON_SHORT_ACTION_TICKS as f32) / 30.0;
 
 pub const LANTERN_FULL_SECS: f32 = 468.0; // LANTERN_LIGHTTIME = (night + dusk) * 2.6 = 468 s
 pub const LANTERN_BULB_REFUEL_SECS: f32 = 90.0; // Each lightbulb adds up to 90 s
@@ -139,6 +148,50 @@ pub const WORLD7_FLOWERS: [(f32, f32, f32); 10] = [
     (-623.82, 575.33, 12.54), // flower_cave_triple
 ];
 
+/// `flower_cave.lua` + `tuning.lua`: 90s (+ 4..8s tween + 0..10s jitter) ON,
+/// then 110s (+ 4..8s tween) RECHARGING dark, then CHARGED waiting for light.
+pub const FLOWER_CAVE_LIGHT_TIME: f32 = 90.0;
+pub const FLOWER_CAVE_LIGHT_JITTER: f32 = 10.0;
+pub const FLOWER_CAVE_RECHARGE_TIME: f32 = 110.0;
+pub const FLOWER_CAVE_TWEEN_MIN: f32 = 4.0;
+pub const FLOWER_CAVE_TWEEN_MAX: f32 = 8.0;
+pub const FLOWER_CAVE_FLARE_MULT: f32 = 1.33;
+
+/// World 7 SE ceiling `dropperweb` + `spider_dropper` (prefabs/dropperweb.lua, spider.lua, SGspider.lua).
+pub const DROPPERWEB_X: f32 = -619.5;
+pub const DROPPERWEB_Z: f32 = 541.5;
+pub const DROPPERWEB_CREEP_RADIUS: f32 = 5.0; // dropperweb.lua GroundCreepEntity:SetRadius(5)
+pub const DROPPERWEB_MIN_CHILDREN: u8 = 2;
+pub const DROPPERWEB_MAX_CHILDREN: u8 = 3;
+pub const DROPPERWEB_REGEN_SECS: f32 = 120.0; // total_day_time / 4
+pub const DROPPERWEB_TRIGGER_COOLDOWN: f32 = 10.0;
+pub const SPIDER_DROPPER_MAX_HP: f32 = 400.0;
+pub const SPIDER_DROPPER_DAMAGE: f32 = 20.0;
+pub const SPIDER_DROPPER_WALK_SPEED: f32 = 4.0;
+pub const SPIDER_DROPPER_RUN_SPEED: f32 = 5.0;
+pub const SPIDER_DROPPER_ATK_PERIOD_MIN: f32 = 4.0;
+pub const SPIDER_DROPPER_ATK_PERIOD_MAX: f32 = 6.0;
+pub const SPIDER_DROPPER_ATK_RANGE: f32 = 6.0;
+pub const SPIDER_DROPPER_HIT_RANGE: f32 = 3.0;
+pub const SPIDER_DROPPER_MELEE_RANGE: f32 = 3.0; // TUNING.SPIDER_WARRIOR_MELEE_RANGE (SGspider IsNear)
+pub const SPIDER_DROPPER_PHYSICS_RADIUS: f32 = 0.5; // MakeCharacterPhysics(inst, 10, .5)
+pub const SPIDER_DROPPER_TARGET_DIST: f32 = 10.0;
+pub const SPIDER_DROPPER_LEAP_SPEED: f32 = 20.0; // SGspider warrior_attack Frame 8..20
+pub const SPIDER_DROPPER_LEAP_START_TICK: u32 = 8;
+pub const SPIDER_DROPPER_IMPACT_TICK: u32 = 19;
+pub const SPIDER_DROPPER_LEAP_END_TICK: u32 = 20;
+pub const SPIDER_DROPPER_ATK_DUR_TICKS: u32 = 40; // leap + taunt recovery
+pub const SPIDER_DROPPER_MELEE_IMPACT_TICK: u32 = 25; // SGspider attack TimeEvent(25*FRAMES)
+pub const SPIDER_DROPPER_MELEE_DUR_TICKS: u32 = 35; // SGspider attack animover
+pub const SPIDER_DROPPER_DROP_SECS: f32 = 0.60; // dropper_enter
+pub const SPIDER_SHARE_TARGET_DIST: f32 = 30.0;
+pub const MAX_SPIDERS: usize = 3;
+
+/// Post-AG-kill `minotaurchest` objective (minotaur.lua: DoTaskInTime(3, dospawnchest)).
+pub const CHEST_SPAWN_DELAY_SECS: f32 = 3.0;
+pub const CHEST_INTERACT_RANGE: f32 = 2.8;
+pub const CHEST_TENTACLE_CLEAR_RADIUS: f32 = 4.0;
+
 pub const WILSON_WORLD7_START_X: f32 = -636.00;
 pub const WILSON_WORLD7_START_Z: f32 = 543.95;
 pub const AG_WORLD7_START_X: f32 = -634.0;
@@ -152,6 +205,8 @@ pub const AG_PHASE2_HP: f32 = 6_000.0; // <= 60% transitions to shadow_aligned P
 pub const AG_WALK_SPEED: f32 = 5.0;
 pub const AG_CHARGE_SPEED: f32 = 17.0;
 pub const AG_PHYSICS_RADIUS: f32 = 2.2;
+pub const AG_TARGET_DIST: f32 = 25.0; // MINOTAUR_TARGET_DIST = 25 (tuning.lua)
+pub const AG_RETARGET_SECS: f32 = 3.0; // minotaur.lua SetRetargetFunction(3, Retarget)
 pub const AG_MELEE_TRIGGER_DIST: f32 = 4.6;
 pub const AG_MELEE_HIT_RADIUS: f32 = 5.1;
 pub const AG_MELEE_HIT_TICKS: u32 = 16; // Frame 16 @ 30 Hz (0.533 s)
@@ -395,6 +450,13 @@ pub struct SimConfig {
     pub randomize: bool,
     pub pillar_jitter: f32,
     pub spawn_ruins_nightmare: bool,
+    /// Enable Wilson's Torch skill tree (wilson_torch_3 0.5x fuel, wilson_torch_6 radius 5, wilson_torch_7 TOSS).
+    pub torch_skill: bool,
+    /// Enable World 7 SE ceiling `dropperweb` (`spider_dropper` distraction mobs).
+    /// Under `randomize == true`, sampled 50% on/off per episode so policies handle both.
+    pub spawn_spiders: bool,
+    /// Require surviving the 3s chest spawn and opening `minotaurchest` with tentacles cleared after AG kill.
+    pub require_chest_open: bool,
     pub max_ticks: u32,
 }
 
@@ -406,6 +468,9 @@ impl Default for SimConfig {
             randomize: false,
             pillar_jitter: 0.0,
             spawn_ruins_nightmare: false,
+            torch_skill: true,
+            spawn_spiders: true,
+            require_chest_open: true,
             max_ticks: MAX_EPISODE_TICKS,
         }
     }
@@ -430,13 +495,16 @@ impl SimConfig {
 /// Deterministic FNV-1a 64-bit hash of the observation schema & critical tuning constants.
 /// Used for Truth Gate #6 (train/eval schema lock).
 pub const OBS_SCHEMA_SPEC: &str = concat!(
-    "obs_v1:156:",
+    "obs_v2:196:",
     "wilson[36]=hp,hun,san,vx,vz,mv,busy,atk,in_light,lval,glow_rem,h_bat,h_lan,h_tor,bat_pct,lan_pct,head_pct,hats,torches,glows,blues,bulbs,grass,twigs,skins,swing_cd,flinch_rem,craft_rem,clear8;",
     "ag[23]=vis,rx,rz,dist,fcos,fsin,vx,vz,p2,anim11,aelap,lrx,lrz;",
     "pillars[6x6]=ex,rx,rz,perm,fall,bar;",
     "shadows[4x9]=ex,rx,rz,beak,ruins,atk,aelap,can_hit,dist;",
     "tentacles[4x4]=ex,rx,rz,atk;",
-    "lights[9]=lex,lrx,lrz,f1rx,f1rz,f1r,f2rx,f2rz,f2r;"
+    "lights[9]=lex,lrx,lrz,f1rx,f1rz,f1r,f2rx,f2rz,f2r;",
+    "torches[4x4]=ex,rx,rz,landed;",
+    "spiders[3x6]=ex,rx,rz,atk,fdot,can_hit;",
+    "arena_obj[6]=chest_ex,chest_rx,chest_rz,chest_clear,web_ex,web_dist;"
 );
 
 pub fn obs_schema_hash() -> u64 {
@@ -580,6 +648,55 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, LANTERN_MIN_RADIUS.to_bits() as u64);
     mix(&mut h, LANTERN_MAX_RADIUS.to_bits() as u64);
     mix(&mut h, TORCH_LIGHT_RADIUS.to_bits() as u64);
+    mix(&mut h, WILSON_TORCH_FUEL_MULT.to_bits() as u64);
+    mix(&mut h, TORCH_SKILL_LIGHT_RADIUS.to_bits() as u64);
+    mix(&mut h, TORCH_TOSS_CAST_TICKS as u64);
+    mix(&mut h, TORCH_TOSS_CAST_SECS.to_bits() as u64);
+    mix(&mut h, TORCH_TOSS_MOVE_DIST.to_bits() as u64);
+    mix(&mut h, TORCH_TOSS_STAND_DIST.to_bits() as u64);
+    mix(&mut h, TORCH_TOSS_SPEED.to_bits() as u64);
+    mix(&mut h, MAX_GROUND_TORCHES as u64);
+    mix(&mut h, WILSON_SHORT_ACTION_TICKS as u64);
+    mix(&mut h, WILSON_SHORT_ACTION_SECS.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_LIGHT_TIME.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_LIGHT_JITTER.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_RECHARGE_TIME.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_TWEEN_MIN.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_TWEEN_MAX.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_FLARE_MULT.to_bits() as u64);
+    mix(&mut h, DROPPERWEB_X.to_bits() as u64);
+    mix(&mut h, DROPPERWEB_Z.to_bits() as u64);
+    mix(&mut h, DROPPERWEB_CREEP_RADIUS.to_bits() as u64);
+    mix(&mut h, DROPPERWEB_MIN_CHILDREN as u64);
+    mix(&mut h, DROPPERWEB_MAX_CHILDREN as u64);
+    mix(&mut h, DROPPERWEB_REGEN_SECS.to_bits() as u64);
+    mix(&mut h, DROPPERWEB_TRIGGER_COOLDOWN.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_MAX_HP.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_DAMAGE.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_WALK_SPEED.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_RUN_SPEED.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_ATK_PERIOD_MIN.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_ATK_PERIOD_MAX.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_ATK_RANGE.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_HIT_RANGE.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_MELEE_RANGE.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_PHYSICS_RADIUS.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_TARGET_DIST.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_LEAP_SPEED.to_bits() as u64);
+    mix(&mut h, SPIDER_DROPPER_LEAP_START_TICK as u64);
+    mix(&mut h, SPIDER_DROPPER_IMPACT_TICK as u64);
+    mix(&mut h, SPIDER_DROPPER_LEAP_END_TICK as u64);
+    mix(&mut h, SPIDER_DROPPER_ATK_DUR_TICKS as u64);
+    mix(&mut h, SPIDER_DROPPER_MELEE_IMPACT_TICK as u64);
+    mix(&mut h, SPIDER_DROPPER_MELEE_DUR_TICKS as u64);
+    mix(&mut h, SPIDER_DROPPER_DROP_SECS.to_bits() as u64);
+    mix(&mut h, SPIDER_SHARE_TARGET_DIST.to_bits() as u64);
+    mix(&mut h, MAX_SPIDERS as u64);
+    mix(&mut h, AG_TARGET_DIST.to_bits() as u64);
+    mix(&mut h, AG_RETARGET_SECS.to_bits() as u64);
+    mix(&mut h, CHEST_SPAWN_DELAY_SECS.to_bits() as u64);
+    mix(&mut h, CHEST_INTERACT_RANGE.to_bits() as u64);
+    mix(&mut h, CHEST_TENTACLE_CLEAR_RADIUS.to_bits() as u64);
     mix(&mut h, CHARLIE_FIRST_MIN_SECS.to_bits() as u64);
     mix(&mut h, CHARLIE_FIRST_MAX_SECS.to_bits() as u64);
     mix(&mut h, CHARLIE_REPEAT_MIN_SECS.to_bits() as u64);
