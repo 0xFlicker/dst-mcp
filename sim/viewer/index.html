@@ -805,7 +805,7 @@ class ReplayPane {
       ev.preventDefault();
       this.camCustomized = true;
       const factor = ev.deltaY < 0 ? 1.14 : 1 / 1.14;
-      this.cam.pxPerUnit = clamp(this.cam.pxPerUnit * factor, 4, 65);
+      this.cam.pxPerUnit = clamp(this.cam.pxPerUnit * factor, 0.5, 65);
       if (state.opts.linkCam) syncCameraFrom(this);
       renderAll();
     }, { passive: false });
@@ -938,11 +938,13 @@ class ReplayPane {
     this.cam.cx = a.cx;
     this.cam.cz = a.cz;
     const rect = this.canvas.getBoundingClientRect();
-    const w = Math.max(200, rect.width);
-    const h = Math.max(200, rect.height);
-    const sx = (w - 36) / (a.hx * 2 + 4);
-    const sz = (h - 36) / (a.hz * 2 + 4);
-    this.cam.pxPerUnit = clamp(Math.min(sx, sz), 4, 60);
+    const w = Math.max(10, Math.floor(rect.width || this.viewW || 10));
+    const h = Math.max(10, Math.floor(rect.height || this.viewH || 10));
+    const padX = Math.min(36, w * 0.16);
+    const padY = Math.min(36, h * 0.16);
+    const sx = Math.max(1, w - padX) / (a.hx * 2 + 4);
+    const sz = Math.max(1, h - padY) / (a.hz * 2 + 4);
+    this.cam.pxPerUnit = clamp(Math.min(sx, sz), 0.5, 60);
   }
 
   resize() {

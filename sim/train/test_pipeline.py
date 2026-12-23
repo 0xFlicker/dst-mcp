@@ -2402,6 +2402,36 @@ if (fixedMetaDesktopH < 45 || metaDecls.get('overflow-y') !== 'auto' || metaDecl
 const metaNarrowDecls = mediaRuleDecls(css, 900, '.meta-row');
 const fixedMetaNarrowH = parsePx(metaNarrowDecls.get('height'));
 if (fixedMetaNarrowH < 64) throw new Error('Narrow .meta-row must reserve 4-line fixed height >= 64px');
+function parseGapX(decls, fallback = 0) {
+  const g = decls.get('column-gap') || decls.get('gap');
+  if (!g) return fallback;
+  const parts = g.trim().split(/\s+/);
+  return parsePx(parts.length >= 2 ? parts[1] : parts[0]);
+}
+function parsePadX(decls) {
+  const p = decls.get('padding');
+  if (!p) return 0;
+  const parts = p.trim().split(/\s+/).map(parsePx);
+  if (parts.length === 1) return parts[0] * 2;
+  if (parts.length === 2 || parts.length === 3) return parts[1] * 2;
+  return (parts[1] || 0) + (parts[3] || 0);
+}
+function parseFrCols(decls) {
+  const cols = decls.get('grid-template-columns');
+  if (!cols) throw new Error('Missing grid-template-columns declaration');
+  return cols.trim().split(/\s+/).map((tok) => {
+    const m = tok.match(/^(\d+(?:\.\d+)?)fr$/);
+    if (!m) throw new Error('Expected fr track in grid-template-columns, got ' + tok);
+    return Number(m[1]);
+  });
+}
+
+const mainDecls = ruleDecls(css, 'main');
+const mainPadX = parsePadX(mainDecls);
+const mainGapX = parseGapX(mainDecls, 0);
+const mainCols = parseFrCols(mainDecls).length;
+const hudPadX = parsePadX(hudDecls);
+const barsBaseDecls = ruleDecls(css, '.bars');
 const barsNarrowDecls = mediaRuleDecls(css, 720, '.bars');
 if (barsNarrowDecls.get('grid-template-columns') !== '1fr 1fr') {
   throw new Error('Narrow .bars must switch to 2-column grid at <= 720px to avoid value truncation');
@@ -2418,14 +2448,20 @@ const paneDecls = ruleDecls(css, '.pane');
 if (paneDecls.get('overflow-y') !== 'auto') {
   throw new Error('.pane must set overflow-y:auto so short displays never clip metadata or scrubber controls');
 }
+// Derive responsive bar widths strictly from parsed CSS declarations (gap, padding, fr tracks; F-012).
 for (const vw of [320, 440, 441, 560, 720, 721, 1280]) {
-  const barsInnerW = vw / 2 - 34;
-  const cols = vw <= 440 ? 1 : (vw <= 720 ? 2 : 4);
-  const stdBarW = cols === 1 ? barsInnerW : (cols === 2 ? (barsInnerW - 8) / 2 : (barsInnerW - 24) / 4.15);
-  const agBarW = cols === 4 ? stdBarW * 1.15 : stdBarW;
+  const paneW = (vw - mainPadX - mainGapX * (mainCols - 1)) / mainCols;
+  const barsInnerW = paneW - 2 - hudPadX; // 2px pane border + parsed .hud horizontal padding
+  const activeDecls = vw <= 440 ? barsTinyDecls : (vw <= 720 ? barsNarrowDecls : barsBaseDecls);
+  const frs = parseFrCols(activeDecls);
+  const gapX = parseGapX(activeDecls, parseGapX(barsBaseDecls, 0));
+  const avail = barsInnerW - gapX * (frs.length - 1);
+  const totalFr = frs.reduce((a, b) => a + b, 0);
+  const stdBarW = avail * (frs[0] / totalFr);
+  const agBarW = avail * (frs[frs.length - 1] / totalFr);
   // Longest standard label 'HUN 150/150' ~64px, heuristic trace 'AG dist 12.3u' ~76px (10px mono + 4px gap).
   if (stdBarW < 68 || agBarW < 80) {
-    throw new Error(`Bar width too narrow at vw=${vw}px (cols=${cols}): std=${stdBarW.toFixed(1)}px ag=${agBarW.toFixed(1)}px`);
+    throw new Error(`Bar width too narrow at vw=${vw}px (cols=${frs.length}, gap=${gapX}px): std=${stdBarW.toFixed(1)}px ag=${agBarW.toFixed(1)}px`);
   }
 }
 const barLblDecls = ruleDecls(css, '.bar-lbl');
@@ -2567,54 +2603,92 @@ const framesR = framesL.map((f) => ({
 mod.state.panes.L.loadParsed(mod.normalizeSimReplay({ format: 'dst_ag_sim_replay', arena: { cx: -632.6, cz: 562.7, hx: 24, hz: 23.8 }, frames: framesL, events: [] }, 'L.json'));
 mod.state.panes.R.loadParsed(mod.normalizeSimReplay({ format: 'dst_ag_sim_replay', arena: { cx: -632.6, cz: 562.7, hx: 24, hz: 23.8 }, frames: framesR, events: [] }, 'R.json'));
 
-// Exercise controlled resize + playback independently under BOTH linkCam=true and linkCam=false,
-// asserting BOTH canvases (L and R) resize to their backing dimensions on viewport transitions and
-// remain completely stable across all charge/stun/recovery frames (F-003).
-for (const linkCam of [true, false]) {
-  mod.state.opts.linkCam = linkCam;
-  for (const viewportW of [1280, 768]) {
-    const firedOnResize = simulateLayoutReflow(viewportW);
-    if (firedOnResize !== 2) {
-      throw new Error(`Expected ResizeObserver to run for both panes on viewport=${viewportW}px (linkCam=${linkCam}), got ${firedOnResize}`);
-    }
-    const dpr = window.devicePixelRatio || 1;
-    for (const side of ['L', 'R']) {
-      const cv = byId['canvas' + side];
-      const expW = Math.round(cv._rectW * dpr);
-      const expH = Math.round(cv._rectH * dpr);
-      if (cv.width !== expW || cv.height !== expH) {
-        throw new Error(`canvas${side} failed to resize on viewport=${viewportW}px (linkCam=${linkCam}): got ${cv.width}x${cv.height}, expected ${expW}x${expH}`);
+// Exercise controlled resize + playback independently across DPR 1, 1.25 (fractional!), and 2
+// under BOTH linkCam=true and linkCam=false, asserting BOTH backing canvases match the viewer's
+// exact flooring policy before capturing stability baselines (F-003).
+for (const dpr of [1, 1.25, 2]) {
+  window.devicePixelRatio = dpr;
+  for (const linkCam of [true, false]) {
+    mod.state.opts.linkCam = linkCam;
+    for (const viewportW of [1280, 768]) {
+      const firedOnResize = simulateLayoutReflow(viewportW);
+      if (firedOnResize !== 2) {
+        throw new Error(`Expected ResizeObserver to run for both panes on viewport=${viewportW}px (dpr=${dpr}, linkCam=${linkCam}), got ${firedOnResize}`);
       }
-    }
-    const camL0 = { ...mod.state.panes.L.cam };
-    const camR0 = { ...mod.state.panes.R.cam };
-    const dims0 = [byId.canvasL.width, byId.canvasL.height, byId.canvasR.width, byId.canvasR.height];
-    for (let i = 0; i < framesL.length; i++) {
-      mod.state.panes.L.setIndex(i, false);
-      mod.state.panes.R.setIndex(i, false);
-      const firedMidPlay = simulateLayoutReflow(viewportW);
-      const dims = [byId.canvasL.width, byId.canvasL.height, byId.canvasR.width, byId.canvasR.height];
-      if (firedMidPlay !== 0 ||
-          JSON.stringify(mod.state.panes.L.cam) !== JSON.stringify(camL0) ||
-          JSON.stringify(mod.state.panes.R.cam) !== JSON.stringify(camR0) ||
-          JSON.stringify(dims) !== JSON.stringify(dims0)) {
-        throw new Error(`Camera or canvas jumped at frame ${i} (vw=${viewportW}, linkCam=${linkCam})`);
+      for (const side of ['L', 'R']) {
+        const cv = byId['canvas' + side];
+        const cssW = Math.max(10, Math.floor(cv._rectW));
+        const cssH = Math.max(10, Math.floor(cv._rectH));
+        const expW = Math.floor(cssW * dpr);
+        const expH = Math.floor(cssH * dpr);
+        if (cv.width !== expW || cv.height !== expH) {
+          throw new Error(`canvas${side} failed DPR=${dpr} resize on viewport=${viewportW}px (linkCam=${linkCam}): got ${cv.width}x${cv.height}, expected ${expW}x${expH}`);
+        }
       }
-      const items = byId.deltaStrip.children.map((c) => c.textContent);
-      if (items.length !== 5 || !items[0].startsWith('Δt ') || !items[4].startsWith('ΔAGd ')) {
-        throw new Error('Grouped deltaStrip items malformed: ' + JSON.stringify(items));
-      }
-      const totalDeltaChars = items.reduce((a, s) => a + s.length, 0);
-      const estPx = totalDeltaChars * 6.6 + (items.length - 1) * 8;
-      if (estPx > fixedDeltaW - 20) {
-        throw new Error(`deltaStrip content (${estPx.toFixed(1)}px) exceeds ${fixedDeltaW - 20}px box: ${items.join(' | ')}`);
-      }
-      const infoTxt = byId.infoL.textContent;
-      if (!infoTxt.includes('ag: ' + framesL[i].ag.anim + '#')) {
-        throw new Error('Missing ag anim in HUD: ' + infoTxt);
+      const camL0 = { ...mod.state.panes.L.cam };
+      const camR0 = { ...mod.state.panes.R.cam };
+      const dims0 = [byId.canvasL.width, byId.canvasL.height, byId.canvasR.width, byId.canvasR.height];
+      for (let i = 0; i < framesL.length; i++) {
+        mod.state.panes.L.setIndex(i, false);
+        mod.state.panes.R.setIndex(i, false);
+        const firedMidPlay = simulateLayoutReflow(viewportW);
+        const dims = [byId.canvasL.width, byId.canvasL.height, byId.canvasR.width, byId.canvasR.height];
+        if (firedMidPlay !== 0 ||
+            JSON.stringify(mod.state.panes.L.cam) !== JSON.stringify(camL0) ||
+            JSON.stringify(mod.state.panes.R.cam) !== JSON.stringify(camR0) ||
+            JSON.stringify(dims) !== JSON.stringify(dims0)) {
+          throw new Error(`Camera or canvas jumped at frame ${i} (vw=${viewportW}, dpr=${dpr}, linkCam=${linkCam})`);
+        }
+        const items = byId.deltaStrip.children.map((c) => c.textContent);
+        if (items.length !== 5 || !items[0].startsWith('Δt ') || !items[4].startsWith('ΔAGd ')) {
+          throw new Error('Grouped deltaStrip items malformed: ' + JSON.stringify(items));
+        }
+        const totalDeltaChars = items.reduce((a, s) => a + s.length, 0);
+        const estPx = totalDeltaChars * 6.6 + (items.length - 1) * 8;
+        if (estPx > fixedDeltaW - 20) {
+          throw new Error(`deltaStrip content (${estPx.toFixed(1)}px) exceeds ${fixedDeltaW - 20}px box: ${items.join(' | ')}`);
+        }
+        const infoTxt = byId.infoL.textContent;
+        if (!infoTxt.includes('ag: ' + framesL[i].ag.anim + '#')) {
+          throw new Error('Missing ag anim in HUD: ' + infoTxt);
+        }
       }
     }
   }
+}
+window.devicePixelRatio = 1;
+
+// 2b. Narrow 146x100 canvas Fit + manual zoom-out regression (F-011): all four World 7 arena
+//     corners must project strictly inside [0, 146] x [0, 100], and wheel zoom-out must reach <= fit scale.
+{
+  const cvL = byId.canvasL;
+  cvL._rectW = 146;
+  cvL._rectH = 100;
+  mod.state.panes.L.camCustomized = false;
+  mod.state.panes.L.resize();
+  mod.state.panes.L.fitCamera();
+  const fitScale = mod.state.panes.L.cam.pxPerUnit;
+  const arena = mod.state.panes.L.data.arena;
+  for (const [wx, wz] of [
+    [arena.cx - arena.hx, arena.cz - arena.hz],
+    [arena.cx + arena.hx, arena.cz - arena.hz],
+    [arena.cx - arena.hx, arena.cz + arena.hz],
+    [arena.cx + arena.hx, arena.cz + arena.hz],
+  ]) {
+    const [sx, sy] = mod.state.panes.L.toScreen(wx, wz);
+    if (!(sx >= 0 && sx <= 146 && sy >= 0 && sy <= 100)) {
+      throw new Error(`Narrow 146x100 fitCamera clipped arena corner (${wx},${wz}) -> (${sx.toFixed(2)},${sy.toFixed(2)}) at scale=${fitScale}`);
+    }
+  }
+  // Zoom in manually, then zoom back out via wheel listener and verify scale recovers <= fitScale.
+  mod.state.panes.L.cam.pxPerUnit = 12;
+  for (let k = 0; k < 25; k++) {
+    cvL.listeners.wheel({ deltaY: 120, preventDefault() {} });
+  }
+  if (mod.state.panes.L.cam.pxPerUnit > fitScale) {
+    throw new Error(`Manual wheel zoom-out cannot recover narrow fit scale: got ${mod.state.panes.L.cam.pxPerUnit} > ${fitScale}`);
+  }
+  mod.state.panes.L.camCustomized = false;
 }
 
 // Sanity-check the detector itself: removing the fixed meta-row height MUST trigger a layout jump!
