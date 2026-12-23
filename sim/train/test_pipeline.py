@@ -2767,6 +2767,227 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
         self.assertEqual(proc.returncode, 0, f"Viewer layout/recovery test failed: {proc.stderr}\n{proc.stdout}")
         self.assertIn("VIEWER_LAYOUT_AND_REC_OK", proc.stdout)
 
+    def test_hybrid_device_resolution_sync_and_accelerator_ppo(self) -> None:
+        from sim.train.model import ActorNet
+        from sim.train.ppo import _resolve_devices, _sync_module_weights
+
+        # 1. CPU device resolution & fail-fast validation.
+        self.assertEqual(_resolve_devices("cpu", "auto"), (torch.device("cpu"), torch.device("cpu")))
+        self.assertEqual(_resolve_devices("cpu", "cpu"), (torch.device("cpu"), torch.device("cpu")))
+        self.assertEqual(_resolve_devices("cpu", "train"), (torch.device("cpu"), torch.device("cpu")))
+        with self.assertRaises(ValueError):
+            _resolve_devices("", "auto")
+        with self.assertRaises(ValueError):
+            _resolve_devices("meta", "auto")
+        with self.assertRaises(ValueError):
+            _resolve_devices("cpu", "gpu")
+        if not torch.cuda.is_available():
+            with self.assertRaises(RuntimeError):
+                _resolve_devices("cuda", "auto")
+        if not torch.backends.mps.is_available():
+            with self.assertRaises(RuntimeError):
+                _resolve_devices("mps", "auto")
+
+        # 2. _sync_module_weights copies both parameters and buffers cleanly.
+        class _ModWithBuf(torch.nn.Module):
+            def __init__(self, val: float) -> None:
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 2)
+                with torch.no_grad():
+                    self.lin.weight.fill_(val)
+                    self.lin.bias.fill_(val * 0.5)
+                self.register_buffer("scale", torch.tensor([val, -val], dtype=torch.float32))
+
+        src_m, dst_m = _ModWithBuf(3.25), _ModWithBuf(-1.0)
+        _sync_module_weights(src_m, dst_m)
+        self.assertTrue(torch.equal(src_m.lin.weight, dst_m.lin.weight))
+        self.assertTrue(torch.equal(src_m.lin.bias, dst_m.lin.bias))
+        self.assertTrue(torch.equal(src_m.scale, dst_m.scale))
+        _sync_module_weights(src_m, src_m)  # aliased no-op
+
+        # 3. Auto device resolution matches available accelerator.
+        auto_dev, auto_roll = _resolve_devices("auto", "auto")
+        if torch.cuda.is_available():
+            accel = "cuda"
+        elif torch.backends.mps.is_available():
+            accel = "mps"
+        else:
+            accel = None
+        if accel is None:
+            self.assertEqual((auto_dev, auto_roll), (torch.device("cpu"), torch.device("cpu")))
+            return
+
+        self.assertEqual(auto_dev.type, accel)
+        self.assertEqual(auto_roll, torch.device("cpu"))
+        self.assertEqual(_resolve_devices(accel, "train"), (torch.device(accel), torch.device(accel)))
+        if accel == "mps":
+            with self.assertRaises(RuntimeError):
+                _resolve_devices("mps:1", "auto")
+
+        def _assert_all_cpu(obj: object) -> None:
+            if isinstance(obj, torch.Tensor):
+                self.assertEqual(obj.device.type, "cpu", f"Expected CPU tensor in saved checkpoint, got {obj.device}")
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    _assert_all_cpu(v)
+            elif isinstance(obj, (list, tuple)):
+                for v in obj:
+                    _assert_all_cpu(v)
+
+        # 4. Live end-to-end hybrid accelerator PPO (MLP + GRU w/ BC KL) + cross-device --resume (CPU <-> accel)
+        #    and pure on-device rollout ("train").
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 4a. MLP hybrid train on accelerator (with critic warmup), verify portable CPU checkpoint, then resume on CPU.
+            mlp_ckpt = train_ppo(
+                run_name="accel_mlp_hybrid",
+                arch="mlp",
+                hidden_dim=16,
+                total_steps=16,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=2,
+                ppo_epochs=2,
+                num_minibatches=2,
+                critic_warmup_updates=1,
+                eval_every=2,
+                eval_seeds=1,
+                seed=701,
+                out_dir=td_p,
+                device_str=accel,
+                rollout_device_str="auto",
+                torch_threads=2,
+            )
+            # Omit map_location so any non-CPU tensors saved into the file surface immediately.
+            raw_mlp = torch.load(td_p / "accel_mlp_hybrid" / "latest.pt", weights_only=True)
+            _assert_all_cpu(raw_mlp)
+            self.assertTrue(mlp_ckpt.is_file())
+
+            # Resume accelerator checkpoint on CPU for update 3.
+            train_ppo(
+                run_name="accel_mlp_res_cpu",
+                resume_ckpt=str(td_p / "accel_mlp_hybrid" / "latest.pt"),
+                total_steps=24,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=2,
+                ppo_epochs=2,
+                num_minibatches=2,
+                eval_every=3,
+                eval_seeds=1,
+                seed=701,
+                out_dir=td_p,
+                device_str="cpu",
+                rollout_device_str="auto",
+                torch_threads=2,
+            )
+
+            # 4b. GRU on CPU (with BC KL tether) -> cross-device --resume onto hybrid accelerator!
+            bc_gru = ActorNet(hidden_dim=16, arch="gru")
+            bc_gru_p = td_p / "bc_gru.pt"
+            save_checkpoint(bc_gru_p, bc_gru, metadata={"kind": "test_bc_gru"})
+            train_ppo(
+                run_name="cpu_gru_seed",
+                init_bc=str(bc_gru_p),
+                total_steps=16,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=4,
+                ppo_epochs=1,
+                num_minibatches=2,
+                critic_warmup_updates=0,
+                kl_init_coef=0.05,
+                eval_every=1,
+                eval_seeds=1,
+                seed=702,
+                out_dir=td_p,
+                device_str="cpu",
+                rollout_device_str="auto",
+                torch_threads=2,
+                stop_after_update=1,
+            )
+            train_ppo(
+                run_name="accel_gru_res",
+                resume_ckpt=str(td_p / "cpu_gru_seed" / "latest.pt"),
+                total_steps=32,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=4,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=2,
+                eval_seeds=1,
+                seed=702,
+                out_dir=td_p,
+                device_str=accel,
+                rollout_device_str="auto",
+                torch_threads=2,
+            )
+            raw_gru = torch.load(td_p / "accel_gru_res" / "latest.pt", weights_only=True)
+            _assert_all_cpu(raw_gru)
+
+            # 4c. Pure on-device rollout ("train") smoke check.
+            train_ppo(
+                run_name="accel_mlp_pure",
+                arch="mlp",
+                hidden_dim=16,
+                total_steps=8,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=2,
+                ppo_epochs=1,
+                num_minibatches=2,
+                critic_warmup_updates=0,
+                eval_every=1,
+                eval_seeds=1,
+                seed=703,
+                out_dir=td_p,
+                device_str=accel,
+                rollout_device_str="train",
+                torch_threads=2,
+            )
+
+            # 4d. CPU vs hybrid accelerator numerical parity (same seed & rollout -> matching updated weights).
+            init_m = ActorCritic(hidden_dim=16, arch="mlp")
+            init_p = td_p / "parity_init.pt"
+            save_checkpoint(init_p, init_m, metadata={"kind": "parity_init"})
+            for run_lbl, dev_s in [("parity_cpu", "cpu"), ("parity_accel", accel)]:
+                train_ppo(
+                    run_name=run_lbl,
+                    init_ckpt=str(init_p),
+                    total_steps=16,
+                    num_envs=4,
+                    num_threads=1,
+                    rollout_len=2,
+                    ppo_epochs=2,
+                    num_minibatches=2,
+                    critic_warmup_updates=0,
+                    eval_every=2,
+                    eval_seeds=1,
+                    seed=704,
+                    out_dir=td_p,
+                    device_str=dev_s,
+                    rollout_device_str="auto",
+                    torch_threads=2,
+                )
+            m_cpu, _ = load_checkpoint(td_p / "parity_cpu" / "latest.pt", device="cpu", load_critic=True)
+            m_acc, _ = load_checkpoint(td_p / "parity_accel" / "latest.pt", device="cpu", load_critic=True)
+            max_actor_diff = max(
+                float((p1 - p2).abs().max().item())
+                for p1, p2 in zip(m_cpu.actor.parameters(), m_acc.actor.parameters())
+            )
+            max_critic_diff = max(
+                float((p1 - p2).abs().max().item())
+                for p1, p2 in zip(m_cpu.critic.parameters(), m_acc.critic.parameters())
+            )
+            moved_from_init = max(
+                float((p1 - p2).abs().max().item())
+                for p1, p2 in zip(init_m.actor.parameters(), m_acc.actor.parameters())
+            )
+            self.assertGreater(moved_from_init, 1e-6, "Hybrid accelerator PPO must actually update actor weights")
+            self.assertLess(max_actor_diff, 5e-3, f"CPU vs {accel} actor parity diverged: {max_actor_diff}")
+            self.assertLess(max_critic_diff, 5e-3, f"CPU vs {accel} critic parity diverged: {max_critic_diff}")
+
     def test_quantize_dir(self) -> None:
         self.assertEqual(quantize_dir(0.0, 0.0), 0)
         self.assertEqual(quantize_dir(1.0, 0.0), 1)

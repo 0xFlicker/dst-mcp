@@ -368,6 +368,18 @@ class ActorCritic(nn.Module):
         return m_lp + v_lp, ent_move, ent_verb, values, m_logp_all, v_logp_all
 
 
+def _move_tensors_to_cpu(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _move_tensors_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_move_tensors_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors_to_cpu(v) for v in obj)
+    return obj
+
+
 def save_checkpoint(
     path: Path | str,
     model: ActorCritic | ActorNet,
@@ -377,12 +389,12 @@ def save_checkpoint(
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(model, ActorCritic):
-        actor_sd = model.actor.state_dict()
-        critic_sd = model.critic.state_dict()
+        actor_sd = _move_tensors_to_cpu(model.actor.state_dict())
+        critic_sd = _move_tensors_to_cpu(model.critic.state_dict())
         arch = model.arch
         hidden_dim = model.hidden_dim
     else:
-        actor_sd = model.state_dict()
+        actor_sd = _move_tensors_to_cpu(model.state_dict())
         critic_sd = None
         arch = model.arch
         hidden_dim = model.hidden_dim
@@ -400,7 +412,7 @@ def save_checkpoint(
         "metadata": metadata or {},
     }
     if training_state is not None:
-        payload["training_state"] = training_state
+        payload["training_state"] = _move_tensors_to_cpu(training_state)
     tmp = p.with_suffix(p.suffix + ".tmp")
     torch.save(payload, tmp)
     tmp.replace(p)
@@ -411,7 +423,7 @@ def load_checkpoint(
     device: torch.device | str = "cpu",
     load_critic: bool = True,
 ) -> tuple[ActorCritic, dict[str, Any]]:
-    ckpt = torch.load(Path(path), map_location=device, weights_only=True)
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
     if ckpt.get("obs_schema_hash") != EXPECTED_OBS_SCHEMA_HASH:
         raise RuntimeError(
             f"Checkpoint {path} obs_schema_hash mismatch: "
@@ -425,11 +437,11 @@ def load_checkpoint(
     model = ActorCritic(
         hidden_dim=int(ckpt["hidden_dim"]),
         arch=str(ckpt["arch"]),
-    ).to(device)
+    )
     model.actor.load_state_dict(ckpt["actor_state_dict"])
     if load_critic and ckpt.get("critic_state_dict") is not None:
         model.critic.load_state_dict(ckpt["critic_state_dict"])
-    return model, dict(ckpt.get("metadata") or {})
+    return model.to(device), dict(ckpt.get("metadata") or {})
 
 
 REQUIRED_RESUME_KEYS = (
@@ -467,7 +479,7 @@ def load_checkpoint_with_training_state(
     device: torch.device | str = "cpu",
     require_full: bool = False,
 ) -> tuple[ActorCritic, dict[str, Any], Optional[dict[str, Any]]]:
-    ckpt = torch.load(Path(path), map_location=device, weights_only=True)
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
     if ckpt.get("obs_schema_hash") != EXPECTED_OBS_SCHEMA_HASH:
         raise RuntimeError(
             f"Checkpoint {path} obs_schema_hash mismatch: "
@@ -495,8 +507,8 @@ def load_checkpoint_with_training_state(
     model = ActorCritic(
         hidden_dim=int(ckpt["hidden_dim"]),
         arch=str(ckpt["arch"]),
-    ).to(device)
+    )
     model.actor.load_state_dict(ckpt["actor_state_dict"])
     if has_critic:
         model.critic.load_state_dict(ckpt["critic_state_dict"])
-    return model, dict(ckpt.get("metadata") or {}), (dict(ts) if isinstance(ts, dict) else None)
+    return model.to(device), dict(ckpt.get("metadata") or {}), (dict(ts) if isinstance(ts, dict) else None)

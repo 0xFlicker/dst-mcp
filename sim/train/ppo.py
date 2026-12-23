@@ -104,6 +104,78 @@ def compute_update_schedule(
     }
 
 
+def _resolve_devices(
+    device_str: str = "cpu", rollout_device_str: str = "auto"
+) -> tuple[torch.device, torch.device]:
+    """Resolve `(train_device, rollout_device)` with fail-fast accelerator validation.
+
+    - `device_str="auto"` picks `"cuda"` if available, else `"mps"` if available, else `"cpu"`.
+    - `rollout_device_str="auto"` defaults to `"cpu"` when training on an accelerator (`mps`/`cuda`)
+      to eliminate per-step host/device sync overhead during Rust rollouts, transferring each
+      collected rollout batch once per PPO update. Pass `"train"` to keep rollouts on `train_device`.
+    """
+    dev_s = str(device_str).strip()
+    if not dev_s:
+        raise ValueError("device must be non-empty ('auto', 'cpu', 'mps', or 'cuda')")
+    if dev_s == "auto":
+        if torch.cuda.is_available():
+            train_device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            train_device = torch.device("mps")
+        else:
+            train_device = torch.device("cpu")
+    else:
+        try:
+            train_device = torch.device(dev_s)
+        except RuntimeError as exc:
+            raise ValueError(f"Invalid training device '{dev_s}': {exc}") from exc
+        if train_device.type == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError(f"Requested device '{dev_s}' but CUDA is not available")
+            if train_device.index is not None and (
+                train_device.index < 0 or train_device.index >= torch.cuda.device_count()
+            ):
+                raise RuntimeError(
+                    f"Requested device '{dev_s}' out of range (cuda device count={torch.cuda.device_count()})"
+                )
+        elif train_device.type == "mps":
+            if not torch.backends.mps.is_available():
+                raise RuntimeError(f"Requested device '{dev_s}' but Apple MPS is not available")
+            if train_device.index not in (None, 0):
+                raise RuntimeError(f"Requested device '{dev_s}' out of range (only mps:0 is supported)")
+        elif train_device.type != "cpu":
+            raise ValueError(f"Unsupported training device '{dev_s}'; expected 'auto', 'cpu', 'mps', or 'cuda'")
+
+    r_s = str(rollout_device_str).strip()
+    if r_s == "auto":
+        rollout_device = torch.device("cpu") if train_device.type != "cpu" else train_device
+    elif r_s == "cpu":
+        rollout_device = torch.device("cpu")
+    elif r_s == "train":
+        rollout_device = train_device
+    else:
+        raise ValueError(f"Unsupported rollout_device '{r_s}'; expected 'auto', 'cpu', or 'train'")
+    return train_device, rollout_device
+
+
+def _synchronize_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+@torch.no_grad()
+def _sync_module_weights(src: torch.nn.Module, dst: torch.nn.Module) -> None:
+    """Copy parameters and buffers from `src` to `dst` in-place (no-op when aliased)."""
+    if src is dst:
+        return
+    for dst_p, src_p in zip(dst.parameters(), src.parameters()):
+        dst_p.copy_(src_p.detach().to(device=dst_p.device))
+    for dst_b, src_b in zip(dst.buffers(), src.buffers()):
+        dst_b.copy_(src_b.detach().to(device=dst_b.device))
+
+
 def _score_from_meta(meta: Optional[dict]) -> Optional[tuple[float, float, float]]:
     if not isinstance(meta, dict):
         return None
@@ -505,6 +577,7 @@ def train_ppo(
     seed: int = 101,
     out_dir: Path | str = Path(".local/train/ppo"),
     device_str: str = "cpu",
+    rollout_device_str: str = "auto",
     torch_threads: int = 8,
     spawn_ruins_nightmare: bool = False,
     stop_after_update: Optional[int] = None,
@@ -515,9 +588,10 @@ def train_ppo(
 
     torch.manual_seed(seed)
     np.random.seed(seed)
-    if device_str == "cpu" and torch_threads > 0:
+    device, rollout_device = _resolve_devices(device_str, rollout_device_str)
+    if (device.type == "cpu" or rollout_device.type == "cpu") and torch_threads > 0:
         torch.set_num_threads(torch_threads)
-    device = torch.device(device_str)
+    hybrid_rollout = rollout_device != device
 
     run_dir = Path(out_dir) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -556,7 +630,7 @@ def train_ppo(
     best_score = (-1.0, -1.0, -1.0)  # (win_rate, ag_kill_rate, mean_ag_dmg)
 
     # Preserve any pre-existing superior best.pt in run_dir so warm-starts or resumes cannot clobber it.
-    existing_best = _read_existing_best_score(best_ckpt, device)
+    existing_best = _read_existing_best_score(best_ckpt, torch.device("cpu"))
     if existing_best is not None:
         best_score = existing_best
 
@@ -750,18 +824,39 @@ def train_ppo(
     n_exact = sum(n for n, cfg in env_specs if not cfg.randomize)
     n_rand = num_envs - n_exact
 
-    # Pre-allocate rollout tensors on device
-    b_obs = torch.zeros((rollout_len, num_envs, OBS_DIM), dtype=torch.float32, device=device)
-    b_extra = torch.zeros((rollout_len, num_envs, CRITIC_EXTRA_DIM), dtype=torch.float32, device=device)
-    b_mm = torch.zeros((rollout_len, num_envs, MOVE_ACTIONS), dtype=torch.uint8, device=device)
-    b_vm = torch.zeros((rollout_len, num_envs, VERB_ACTIONS), dtype=torch.uint8, device=device)
-    b_mact = torch.zeros((rollout_len, num_envs), dtype=torch.int64, device=device)
-    b_vact = torch.zeros((rollout_len, num_envs), dtype=torch.int64, device=device)
-    b_logp = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
-    b_val = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
-    b_rew = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
-    b_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
-    b_prev_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=device)
+    # Hybrid CPU-rollout shadow copy eliminates per-step host/device sync stalls on MPS/CUDA.
+    if hybrid_rollout:
+        rollout_model = ActorCritic(hidden_dim=hidden_dim, arch=arch).to(rollout_device)
+        rollout_model.eval()
+        for p in rollout_model.parameters():
+            p.requires_grad_(False)
+        _sync_module_weights(model, rollout_model)
+        if bc_ref_actor is not None and arch == "gru":
+            rollout_bc_ref: Optional[ActorNet] = ActorNet(
+                obs_dim=OBS_DIM, hidden_dim=hidden_dim, arch=arch
+            ).to(rollout_device)
+            rollout_bc_ref.eval()
+            for p in rollout_bc_ref.parameters():
+                p.requires_grad_(False)
+            _sync_module_weights(bc_ref_actor, rollout_bc_ref)
+        else:
+            rollout_bc_ref = bc_ref_actor
+    else:
+        rollout_model = model
+        rollout_bc_ref = bc_ref_actor
+
+    # Pre-allocate rollout tensors on rollout_device (transferred once per update when hybrid)
+    b_obs = torch.zeros((rollout_len, num_envs, OBS_DIM), dtype=torch.float32, device=rollout_device)
+    b_extra = torch.zeros((rollout_len, num_envs, CRITIC_EXTRA_DIM), dtype=torch.float32, device=rollout_device)
+    b_mm = torch.zeros((rollout_len, num_envs, MOVE_ACTIONS), dtype=torch.uint8, device=rollout_device)
+    b_vm = torch.zeros((rollout_len, num_envs, VERB_ACTIONS), dtype=torch.uint8, device=rollout_device)
+    b_mact = torch.zeros((rollout_len, num_envs), dtype=torch.int64, device=rollout_device)
+    b_vact = torch.zeros((rollout_len, num_envs), dtype=torch.int64, device=rollout_device)
+    b_logp = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
+    b_val = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
+    b_rew = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
+    b_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
+    b_prev_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
 
     recent_eps: list[dict] = []
     t_start = time.perf_counter()
@@ -785,10 +880,10 @@ def train_ppo(
         obs_np, extra_np, mm_np, vm_np = env.reset(init_seeds)
         assert extra_np is not None
 
-        h_actor = model.actor.init_hidden(num_envs, device)
-        h_critic = model.critic.init_hidden(num_envs, device)
-        h_ref = bc_ref_actor.init_hidden(num_envs, device) if bc_ref_actor is not None else None
-        prev_done = torch.zeros((num_envs,), dtype=torch.float32, device=device)
+        h_actor = rollout_model.actor.init_hidden(num_envs, rollout_device)
+        h_critic = rollout_model.critic.init_hidden(num_envs, rollout_device)
+        h_ref = rollout_bc_ref.init_hidden(num_envs, rollout_device) if rollout_bc_ref is not None else None
+        prev_done = torch.zeros((num_envs,), dtype=torch.float32, device=rollout_device)
         prev_ag_dead = np.zeros((num_envs,), dtype=bool)
 
         # Light episode-phase stagger (0..120 steps across envs) so parallel envs desync naturally
@@ -808,10 +903,12 @@ def train_ppo(
             if isinstance(env, _MixedArenaVecEnv)
             else str(num_threads)
         )
+        dev_desc = f"{device} (rollout={rollout_device})" if hybrid_rollout else str(device)
         print(
             f"[PPO:{run_name}] Starting {num_updates} updates ({num_updates * batch_steps:,} env-steps, "
-            f"N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, threads={threads_desc}, "
-            f"torch_threads={torch.get_num_threads()}, sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, "
+            f"device={dev_desc}, N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, "
+            f"threads={threads_desc}, torch_threads={torch.get_num_threads()}, "
+            f"sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, "
             f"tent_pen={tentacle_prox_pen}@{tentacle_prox_radius:.1f}u, hp={hp_loss_coef}/{hp_heal_coef})"
         )
 
@@ -846,18 +943,18 @@ def train_ppo(
             if anneal_unlocked:
                 cur_dmg_scale = max(dmg_scale_end, cur_dmg_scale * 0.992)
 
-            track_ref = bc_ref_actor is not None and h_ref is not None and (cur_kl > 0.0 or (in_critic_warmup and kl_init_coef > 0.0))
+            track_ref = rollout_bc_ref is not None and h_ref is not None and (cur_kl > 0.0 or (in_critic_warmup and kl_init_coef > 0.0))
             init_ha = h_actor.detach().clone() if h_actor is not None else None
             init_hc = h_critic.detach().clone() if h_critic is not None else None
             init_href = h_ref.detach().clone() if (h_ref is not None and cur_kl > 0.0) else None
 
             t_roll0 = time.perf_counter()
-            model.eval()
+            rollout_model.eval()
             for t in range(rollout_len):
-                obs_t = torch.from_numpy(obs_np).to(device)
-                extra_t = torch.from_numpy(extra_np).to(device)
-                mm_t = torch.from_numpy(mm_np).to(device)
-                vm_t = torch.from_numpy(vm_np).to(device)
+                obs_t = torch.from_numpy(obs_np).to(rollout_device)
+                extra_t = torch.from_numpy(extra_np).to(rollout_device)
+                mm_t = torch.from_numpy(mm_np).to(rollout_device)
+                vm_t = torch.from_numpy(vm_np).to(rollout_device)
 
                 if h_actor is not None:
                     reset_m = (1.0 - prev_done).view(1, num_envs, 1)
@@ -872,20 +969,23 @@ def train_ppo(
                 b_vm[t] = vm_t
                 b_prev_done[t] = prev_done
 
-                m_act, v_act, logp, val, h_actor, h_critic = model.rollout_step(
+                m_act, v_act, logp, val, h_actor, h_critic = rollout_model.rollout_step(
                     obs_t, extra_t, mm_t, vm_t, h_actor, h_critic
                 )
                 if track_ref:
+                    assert rollout_bc_ref is not None
                     with torch.no_grad():
-                        _, _, h_ref = bc_ref_actor.forward_step(obs_t, h_ref)
+                        _, _, h_ref = rollout_bc_ref.forward_step(obs_t, h_ref)
                 b_mact[t] = m_act
                 b_vact[t] = v_act
                 b_logp[t] = logp
                 b_val[t] = val
 
+                m_act_np = (m_act if rollout_device.type == "cpu" else m_act.cpu()).numpy().astype(np.uint8)
+                v_act_np = (v_act if rollout_device.type == "cpu" else v_act.cpu()).numpy().astype(np.uint8)
                 obs_np, extra_np, rew_np, done_np, out_np, mm_np, vm_np, done_stats = env.step(
-                    m_act.cpu().numpy().astype(np.uint8),
-                    v_act.cpu().numpy().astype(np.uint8),
+                    m_act_np,
+                    v_act_np,
                     collect_stats=True,
                 )
                 assert extra_np is not None
@@ -951,8 +1051,8 @@ def train_ppo(
                     + term_train
                 ).astype(np.float32)
 
-                b_rew[t] = torch.from_numpy(train_rew).to(device)
-                done_f = torch.from_numpy(done_np.astype(np.float32)).to(device)
+                b_rew[t] = torch.from_numpy(train_rew).to(rollout_device)
+                done_f = torch.from_numpy(done_np.astype(np.float32)).to(rollout_device)
                 b_done[t] = done_f
                 prev_done = done_f
                 if done_stats:
@@ -961,20 +1061,43 @@ def train_ppo(
                         recent_eps = recent_eps[-400:]
 
             global_steps += batch_steps
+            _synchronize_device(rollout_device)
             t_roll = time.perf_counter() - t_roll0
 
-            # Bootstrap final value
+            # Bootstrap final value & GAE on rollout_device
             with torch.no_grad():
-                obs_last = torch.from_numpy(obs_np).to(device)
-                extra_last = torch.from_numpy(extra_np).to(device)
+                obs_last = torch.from_numpy(obs_np).to(rollout_device)
+                extra_last = torch.from_numpy(extra_np).to(rollout_device)
                 hc_boot = h_critic
                 if hc_boot is not None:
                     hc_boot = hc_boot * (1.0 - prev_done).view(1, num_envs, 1)
-                last_val, _ = model.critic.forward_step(obs_last, extra_last, hc_boot)
+                last_val, _ = rollout_model.critic.forward_step(obs_last, extra_last, hc_boot)
                 advantages, returns = _compute_gae(b_rew, b_val, b_done, last_val, gamma, gae_lambda)
 
-            # PPO Update
+            # PPO Update on train device (single batch transfer when hybrid)
             t_upd0 = time.perf_counter()
+            if hybrid_rollout:
+                nb = device.type == "cuda"
+                u_obs = b_obs.to(device, non_blocking=nb)
+                u_extra = b_extra.to(device, non_blocking=nb)
+                u_pd = b_prev_done.to(device, non_blocking=nb)
+                u_mm = b_mm.to(device, non_blocking=nb)
+                u_vm = b_vm.to(device, non_blocking=nb)
+                u_mact = b_mact.to(device, non_blocking=nb)
+                u_vact = b_vact.to(device, non_blocking=nb)
+                u_logp = b_logp.to(device, non_blocking=nb)
+                u_val = b_val.to(device, non_blocking=nb)
+                u_adv = advantages.to(device, non_blocking=nb)
+                u_ret = returns.to(device, non_blocking=nb)
+                u_ha = init_ha.to(device, non_blocking=nb) if init_ha is not None else None
+                u_hc = init_hc.to(device, non_blocking=nb) if init_hc is not None else None
+                u_href = init_href.to(device, non_blocking=nb) if init_href is not None else None
+            else:
+                u_obs, u_extra, u_pd = b_obs, b_extra, b_prev_done
+                u_mm, u_vm, u_mact, u_vact = b_mm, b_vm, b_mact, b_vact
+                u_logp, u_val, u_adv, u_ret = b_logp, b_val, advantages, returns
+                u_ha, u_hc, u_href = init_ha, init_hc, init_href
+
             model.train()
             pg_losses = []
             vf_losses = []
@@ -984,23 +1107,23 @@ def train_ppo(
             bc_kls = []
 
             for _ in range(ppo_epochs):
-                env_perm = torch.randperm(num_envs, device=device)
+                env_perm = torch.randperm(num_envs, device="cpu").to(device)
                 for mb in range(num_minibatches):
                     idx = env_perm[mb * envs_per_mb : (mb + 1) * envs_per_mb]
-                    mb_obs = b_obs[:, idx]
-                    mb_extra = b_extra[:, idx]
-                    mb_pd = b_prev_done[:, idx]
-                    mb_mm = b_mm[:, idx]
-                    mb_vm = b_vm[:, idx]
-                    mb_mact = b_mact[:, idx]
-                    mb_vact = b_vact[:, idx]
-                    mb_old_logp = b_logp[:, idx]
-                    mb_old_val = b_val[:, idx]
-                    mb_adv = advantages[:, idx]
-                    mb_ret = returns[:, idx]
-                    mb_ha = init_ha[:, idx].contiguous() if init_ha is not None else None
-                    mb_hc = init_hc[:, idx].contiguous() if init_hc is not None else None
-                    mb_href = init_href[:, idx].contiguous() if init_href is not None else None
+                    mb_obs = u_obs[:, idx]
+                    mb_extra = u_extra[:, idx]
+                    mb_pd = u_pd[:, idx]
+                    mb_mm = u_mm[:, idx]
+                    mb_vm = u_vm[:, idx]
+                    mb_mact = u_mact[:, idx]
+                    mb_vact = u_vact[:, idx]
+                    mb_old_logp = u_logp[:, idx]
+                    mb_old_val = u_val[:, idx]
+                    mb_adv = u_adv[:, idx]
+                    mb_ret = u_ret[:, idx]
+                    mb_ha = u_ha[:, idx].contiguous() if u_ha is not None else None
+                    mb_hc = u_hc[:, idx].contiguous() if u_hc is not None else None
+                    mb_href = u_href[:, idx].contiguous() if u_href is not None else None
 
                     if in_critic_warmup:
                         new_val, _ = model.critic.forward_sequence(mb_obs, mb_extra, mb_pd, mb_hc)
@@ -1066,6 +1189,8 @@ def train_ppo(
                     kls_approx.append(float(approx_kl.item()))
                     bc_kls.append(bc_kl_val)
 
+            _sync_module_weights(model, rollout_model)
+            _synchronize_device(device)
             t_upd = time.perf_counter() - t_upd0
             total_dt = time.perf_counter() - t_start
             sps = global_steps / max(1e-6, total_dt)
@@ -1094,8 +1219,8 @@ def train_ppo(
                 rep = run_behavior_runner(
                     label=f"{run_name}@upd{upd}",
                     agent_kind="policy",
-                    model=model,
-                    device=device,
+                    model=rollout_model,
+                    device=rollout_device,
                     split="val",
                     rtt_ms=200.0,
                     deterministic=True,
@@ -1222,7 +1347,7 @@ def train_ppo(
 
     # Export replays from best checkpoint (or latest if resumed into a fresh dir without a new best)
     selected_ckpt = best_ckpt if best_ckpt.is_file() else latest_ckpt
-    best_model, _ = load_checkpoint(selected_ckpt, device=device, load_critic=False)
+    best_model, _ = load_checkpoint(selected_ckpt, device=rollout_device, load_critic=False)
     rep_dir = run_dir / "replays"
     rep_dir.mkdir(parents=True, exist_ok=True)
     for tag, sd, sp_on in [("spiders_on", 10_000, True), ("spiders_off", 20_000, False)]:
@@ -1235,7 +1360,7 @@ def train_ppo(
             rtt_ms=200.0,
             out_path=rp,
             label=f"{run_name}_{tag}_seed{sd}",
-            device=device,
+            device=rollout_device,
             deterministic=True,
         )
         print(
@@ -1291,7 +1416,14 @@ def main() -> None:
     parser.add_argument("--eval-seeds", type=int, default=25)
     parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--out-dir", type=str, default=".local/train/ppo")
-    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--device", type=str, default="cpu", help="Training device: cpu, mps, cuda, or auto")
+    parser.add_argument(
+        "--rollout-device",
+        type=str,
+        default="auto",
+        choices=["auto", "cpu", "train"],
+        help="Rollout/eval device: auto (cpu when training on mps/cuda), cpu, or train",
+    )
     parser.add_argument("--torch-threads", type=int, default=8)
     parser.add_argument("--ruins-nightmare", action="store_true")
     args = parser.parse_args()
@@ -1342,6 +1474,7 @@ def main() -> None:
         seed=args.seed,
         out_dir=args.out_dir,
         device_str=args.device,
+        rollout_device_str=args.rollout_device,
         torch_threads=args.torch_threads,
         spawn_ruins_nightmare=args.ruins_nightmare,
     )
