@@ -673,8 +673,9 @@ def train_ppo(
                     + (" [CRITIC_WARMUP]" if in_critic_warmup else "")
                 )
 
+            run_eval = upd % eval_every == 0 or upd == num_updates
             should_stop = stop_after_update is not None and upd >= stop_after_update
-            if upd % eval_every == 0 or upd == num_updates or should_stop:
+            if run_eval:
                 rep = run_behavior_runner(
                     label=f"{run_name}@upd{upd}",
                     agent_kind="policy",
@@ -748,6 +749,47 @@ def train_ppo(
                     mf.write(json.dumps(meta) + "\n")
                 if should_stop:
                     break
+            elif should_stop:
+                # Off-cycle interruption: persist exact training state without running validation
+                # or altering validation-gated state (`anneal_unlocked`, `best_score`).
+                stop_meta = {
+                    "run_name": run_name,
+                    "init_bc": init_bc,
+                    "init_ckpt": init_ckpt,
+                    "resume_ckpt": resume_ckpt,
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "elapsed_sec": round(total_dt, 1),
+                    "mean_sps": round(sps, 1),
+                    "dmg_scale": round(cur_dmg_scale, 3),
+                    "kl_coef": round(cur_kl, 4),
+                    "interrupted_off_cycle": True,
+                }
+                t_state = {
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "num_envs": num_envs,
+                    "rollout_len": rollout_len,
+                    "best_score": list(best_score),
+                    "cur_dmg_scale": cur_dmg_scale,
+                    "anneal_unlocked": anneal_unlocked,
+                    "dmg_scale_end": dmg_scale_end,
+                    "adaptive_anneal_win": adaptive_anneal_win,
+                    "critic_warmup_updates": critic_warmup_updates,
+                    "allow_critic_only": allow_critic_only,
+                    "kl_init_coef": kl_init_coef,
+                    "kl_decay_frac": kl_decay_frac,
+                    "lr": lr,
+                    "lr_end": lr_end,
+                    "ent_move_coef": ent_move_coef,
+                    "ent_verb_coef": ent_verb_coef,
+                    "ent_end_mult": ent_end_mult,
+                    "actor_opt": actor_opt.state_dict(),
+                    "critic_opt": critic_opt.state_dict(),
+                    "bc_ref_actor_state_dict": bc_ref_actor.state_dict() if bc_ref_actor is not None else None,
+                }
+                save_checkpoint(latest_ckpt, model, metadata=stop_meta, training_state=t_state)
+                break
 
     # Export replays from best checkpoint (or latest if resumed into a fresh dir without a new best)
     selected_ckpt = best_ckpt if best_ckpt.is_file() else latest_ckpt

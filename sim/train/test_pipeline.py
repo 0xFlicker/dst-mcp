@@ -318,6 +318,29 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertEqual(mm.shape, (2, MOVE_ACTIONS))
             self.assertEqual(vm.shape, (2, VERB_ACTIONS))
 
+        # F-028: same-size reshaping of a public `dones` view (or its `.base` ndarray) must NEVER corrupt episode attribution!
+        with ArenaVecEnv(2, num_threads=1, config=SimConfigSpec(auto_reset=False, max_ticks=1)) as env2:
+            env2.reset([11, 12])
+            pub_dones = env2.dones
+            pub_dones.resize((1, 2), refcheck=False)
+            if isinstance(pub_dones.base, np.ndarray):
+                pub_dones.base.resize((1, 2), refcheck=False)
+            _, _, _, d_out, _, _, _, finished = env2.step([0, 0], [0, 0], collect_stats=True)
+            self.assertEqual(d_out.shape, (2,))
+            self.assertEqual([s["env_idx"] for s in finished], [0, 1])
+
+        # F-029: uint32 wrap-around and negative/out-of-range counts and indices must be rejected!
+        for bad_n in (0, -1, 65_537, 2**32 + 1, True):
+            with self.assertRaises(ValueError):
+                ArenaVecEnv(bad_n, num_threads=1)
+        with ArenaVecEnv(2, num_threads=1, config=SimConfigSpec(auto_reset=False)) as env3:
+            env3.reset([1, 2])
+            for bad_idx in (-1, 2, 2**32, True):
+                with self.assertRaises(IndexError):
+                    env3.get_stats(bad_idx)
+                with self.assertRaises(IndexError):
+                    ReplayRecorder(env3, bad_idx, "bad")
+
     def test_gru_reset_parity_and_mask_safety(self) -> None:
         torch.manual_seed(0)
         model = ActorCritic(hidden_dim=64, arch="gru")
@@ -861,6 +884,76 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertEqual(float(ds_ab.obs[-1, 156]), 0.0)
             self.assertEqual(int(ds_ab.verb_masks[-1, V_PICKUP_TORCH]), 0)
 
+            # 7) F-012 (reopened): two identified ground torches A (z=564, id="tA") & B (z=567, id="tB")
+            #    with player at z=565.4; picking up farther torch B by target ID MUST remove B and leave ONLY A!
+            two_dir = Path(td) / "two_torches"
+            two_dir.mkdir()
+            two_frames: list[dict] = []
+            for i in range(44):
+                t = i * 0.05
+                rpcs = []
+                busy = False
+                tc = 3
+                lights: list[dict] = []
+                if i == 0:
+                    rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 564.0}]
+                    busy = True
+                elif i == 2:
+                    busy = True
+                    tc = 2
+                    lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
+                elif i == 6:
+                    rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 567.0}]
+                    busy = True
+                    tc = 2
+                    lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
+                elif i == 8:
+                    busy = True
+                    tc = 1
+                    lights = [
+                        {"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0},
+                        {"id": "tB", "prefab": "torch", "x": -633.0, "z": 567.0, "r": 5.0},
+                    ]
+                elif 9 <= i <= 19:
+                    tc = 1
+                    lights = [
+                        {"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0},
+                        {"id": "tB", "prefab": "torch", "x": -633.0, "z": 567.0, "r": 5.0},
+                    ]
+                elif i == 20:
+                    # Target farther torch B (1.6u away vs A 1.4u away) by ID with coordinate-free ActionButton!
+                    rpcs = [{"rpc": "ActionButton", "action": "PICKUP", "target": {"id": "tB", "prefab": "torch"}}]
+                    tc = 1
+                    lights = [
+                        {"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0},
+                        {"id": "tB", "prefab": "torch", "x": -633.0, "z": 567.0, "r": 5.0},
+                    ]
+                elif 21 <= i <= 23:
+                    tc = 1
+                    lights = [
+                        {"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0},
+                        {"id": "tB", "prefab": "torch", "x": -633.0, "z": 567.0, "r": 5.0},
+                    ]
+                else:
+                    # Confirmed pickup of B: torch_cnt 1->2 and only tA remains in recorded lights!
+                    tc = 2
+                    lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
+                fr = _make_demo_frame(
+                    t, px=-633.0, pz=565.4, mv=(i == 0), hands="hambat", lantern_pct=0.0,
+                    lights=lights, rpcs=rpcs, source="human", run_id="two-torches",
+                )
+                fr["p"]["busy"] = busy
+                fr["p"]["torch_cnt"] = tc
+                two_frames.append(fr)
+            (two_dir / "two.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in two_frames) + "\n", encoding="utf-8"
+            )
+            ds_two = load_human_bc_dataset(demos_dir=two_dir, cache_path=None, force_rebuild=True)
+            # Only torch A (z=564 -> dz = -1.4 / 25.0) should remain: slot 0 present, slot 1 empty!
+            self.assertEqual(float(ds_two.obs[-1, 156]), 1.0)
+            self.assertAlmostEqual(float(ds_two.obs[-1, 158]), (564.0 - 565.4) / 25.0, places=4)
+            self.assertEqual(float(ds_two.obs[-1, 160]), 0.0)
+
     def test_bc_chunking_preserves_short_tail_and_validates_seq_len(self) -> None:
         # F-010: segment of seq_len + 1 steps keeps terminal OPEN_CHEST; seq_len <= 0 rejected.
         seq_len = 16
@@ -1255,6 +1348,48 @@ class TestSimTrainPipeline(unittest.TestCase):
             u5_mid = next(m for m in mid_lines if m["update"] == 5)
             self.assertAlmostEqual(u4_mid["kl_coef"], 0.0375, places=4)
             self.assertAlmostEqual(u5_mid["kl_coef"], 0.025, places=4)
+
+            # F-027: stopping OFF-CYCLE (stop_after_update=1 with eval_every=4, adaptive_anneal_win=0.0)
+            # must NOT run validation or unlock annealing early!
+            train_ppo(
+                run_name="r_offcycle",
+                arch="mlp",
+                hidden_dim=16,
+                total_steps=128,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                dmg_scale=2.5,
+                adaptive_anneal_win=0.0,  # Would unlock immediately IF validation ran at stop_after_update=1!
+                eval_every=4,
+                eval_seeds=1,
+                out_dir=out_dir,
+                stop_after_update=1,
+            )
+            off_latest = out_dir / "r_offcycle" / "latest.pt"
+            _, off_meta, off_ts = load_checkpoint_with_training_state(off_latest, require_full=True)
+            assert off_ts is not None
+            self.assertTrue(off_meta.get("interrupted_off_cycle"))
+            self.assertFalse(bool(off_ts["anneal_unlocked"]))
+            self.assertAlmostEqual(float(off_ts["cur_dmg_scale"]), 2.5, places=6)
+            # Resume to update 2 (final update): cur_dmg_scale stays 2.5 during update 2 because annealing wasn't unlocked at upd 1!
+            train_ppo(
+                run_name="r_offcycle",
+                resume_ckpt=str(off_latest),
+                total_steps=128,
+                num_envs=4,
+                num_threads=1,
+                rollout_len=16,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=4,
+                eval_seeds=1,
+                out_dir=out_dir,
+            )
+            _, final_off_meta, _ = load_checkpoint_with_training_state(off_latest, require_full=True)
+            self.assertAlmostEqual(float(final_off_meta["dmg_scale"]), 2.5, places=3)
 
             # Same check for weights-only init_ckpt reusing the same run_dir
             train_ppo(

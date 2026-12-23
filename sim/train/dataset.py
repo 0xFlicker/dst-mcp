@@ -767,8 +767,23 @@ def _build_segment_transitions(
                     ambient_lights.append((lx, lz, vis_r))
             elif pref == "torch":
                 rad = raw_r if raw_r > 0.0 else TORCH_SKILL_LIGHT_RADIUS
-                recorded_torches.append({"x": lx, "z": lz, "r": rad, "landed": True})
+                tid = str(lt["id"]) if lt.get("id") is not None else None
+                recorded_torches.append({"id": tid, "x": lx, "z": lz, "r": rad, "landed": True})
                 ambient_lights.append((lx, lz, rad))
+                # Bind observed entity IDs onto matching inferred ground torches so ID-targeted
+                # coordinate-free pickups remove the exact collected torch when multiple are nearby.
+                if tid is not None and not any(gt.get("id") == tid for gt in ground_torches):
+                    unnamed = [
+                        (math.hypot(gt["x"] - lx, gt["z"] - lz), gi)
+                        for gi, gt in enumerate(ground_torches)
+                        if gt.get("id") is None
+                    ]
+                    if unnamed:
+                        best_d, best_gi = min(unnamed, key=lambda item: item[0])
+                        if best_d <= 2.5:
+                            ground_torches[best_gi]["id"] = tid
+                            ground_torches[best_gi]["x"] = lx
+                            ground_torches[best_gi]["z"] = lz
             elif raw_r > 0.0:
                 ambient_lights.append((lx, lz, raw_r))
         if ground_lantern_pos is not None:
@@ -788,7 +803,15 @@ def _build_segment_transitions(
         for gt in ground_torches:
             if gt["rem"] <= 0.0:
                 continue
-            if any(math.hypot(rt["x"] - gt["x"], rt["z"] - gt["z"]) <= 2.5 for rt in recorded_torches):
+            gt_id = gt.get("id")
+            if any(
+                (gt_id is not None and rt.get("id") == gt_id)
+                or (
+                    (gt_id is None or rt.get("id") is None)
+                    and math.hypot(rt["x"] - gt["x"], rt["z"] - gt["z"]) <= 2.5
+                )
+                for rt in recorded_torches
+            ):
                 continue
             combined_torches.append(
                 {
@@ -1067,7 +1090,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v7".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v8".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())

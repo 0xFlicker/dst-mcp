@@ -330,6 +330,18 @@ def episode_stats_to_dict(st: CEpisodeStats) -> dict:
     }
 
 
+MAX_VEC_ENVS = 65_536
+
+
+def _validate_int_range(name: str, value: object, lo: int, hi: int, exc_cls=ValueError) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise exc_cls(f"{name} must be an integer in [{lo}, {hi}], got {value!r}")
+    iv = int(value)
+    if iv < lo or iv > hi:
+        raise exc_cls(f"{name} must be in [{lo}, {hi}], got {iv}")
+    return iv
+
+
 class ArenaVecEnv:
     """High-throughput vectorized Rust Ancient Guardian arena environment."""
 
@@ -343,9 +355,9 @@ class ArenaVecEnv:
     ) -> None:
         self._lock = threading.RLock()
         self._handle = None
+        self.num_envs = _validate_int_range("num_envs", num_envs, 1, MAX_VEC_ENVS)
+        self.num_threads = _validate_int_range("num_threads", num_threads, 0, MAX_VEC_ENVS)
         self.lib = load_sim_lib(lib_path)
-        self.num_envs = int(num_envs)
-        self.num_threads = int(num_threads)
         self.config = config if config is not None else SimConfigSpec()
         self.with_critic_extra = bool(with_critic_extra)
 
@@ -404,33 +416,41 @@ class ArenaVecEnv:
             ctypes.c_uint8, (self.num_envs,), np.uint8
         )
 
+    def _fresh_view(self, raw: ctypes.Array, shape: tuple[int, ...], dtype) -> np.ndarray:
+        # Construct a fresh non-owning ndarray directly from the ctypes buffer so mutating the
+        # returned array OR its `.base` with a same-size `.resize(..., refcheck=False)` cannot
+        # touch the environment's private canonical views.
+        return np.frombuffer(raw, dtype=dtype).reshape(shape)
+
     @property
     def obs(self) -> np.ndarray:
-        return self._obs_view
+        return self._fresh_view(self._obs_raw, (self.num_envs, OBS_DIM), np.float32)
 
     @property
     def critic_extra(self) -> Optional[np.ndarray]:
-        return self._critic_extra_view
+        if self._critic_extra_raw is None:
+            return None
+        return self._fresh_view(self._critic_extra_raw, (self.num_envs, CRITIC_EXTRA_DIM), np.float32)
 
     @property
     def move_mask(self) -> np.ndarray:
-        return self._move_mask_view
+        return self._fresh_view(self._move_mask_raw, (self.num_envs, MOVE_ACTIONS), np.uint8)
 
     @property
     def verb_mask(self) -> np.ndarray:
-        return self._verb_mask_view
+        return self._fresh_view(self._verb_mask_raw, (self.num_envs, VERB_ACTIONS), np.uint8)
 
     @property
     def rewards(self) -> np.ndarray:
-        return self._rewards_view
+        return self._fresh_view(self._rewards_raw, (self.num_envs,), np.float32)
 
     @property
     def dones(self) -> np.ndarray:
-        return self._dones_view
+        return self._fresh_view(self._dones_raw, (self.num_envs,), np.uint8)
 
     @property
     def outcomes(self) -> np.ndarray:
-        return self._outcomes_view
+        return self._fresh_view(self._outcomes_raw, (self.num_envs,), np.uint8)
 
     def _critic_ptr(self):
         if self._critic_extra_raw is None:
@@ -476,7 +496,12 @@ class ArenaVecEnv:
             )
             if rc != 0:
                 raise RuntimeError(f"dst_vec_env_reset failed: rc={rc}")
-            return self._obs_view, self._critic_extra_view, self._move_mask_view, self._verb_mask_view
+            return (
+                self.obs,
+                self.critic_extra,
+                self.move_mask,
+                self.verb_mask,
+            )
 
     def step(
         self,
@@ -532,24 +557,25 @@ class ArenaVecEnv:
                         finished_stats.append(d)
 
             return (
-                self._obs_view,
-                self._critic_extra_view,
-                self._rewards_view,
-                self._dones_view,
-                self._outcomes_view,
-                self._move_mask_view,
-                self._verb_mask_view,
+                self.obs,
+                self.critic_extra,
+                self.rewards,
+                self.dones,
+                self.outcomes,
+                self.move_mask,
+                self.verb_mask,
                 finished_stats,
             )
 
     def get_stats(self, env_idx: int) -> dict:
+        idx = _validate_int_range("env_idx", env_idx, 0, self.num_envs - 1, exc_cls=IndexError)
         with self._lock:
             if not self._handle:
                 raise RuntimeError("ArenaVecEnv is closed")
             st = CEpisodeStats()
-            rc = self.lib.dst_vec_env_get_stats(self._handle, ctypes.c_uint32(env_idx), ctypes.byref(st))
+            rc = self.lib.dst_vec_env_get_stats(self._handle, ctypes.c_uint32(idx), ctypes.byref(st))
             if rc != 0:
-                raise RuntimeError(f"dst_vec_env_get_stats({env_idx}) failed: rc={rc}")
+                raise RuntimeError(f"dst_vec_env_get_stats({idx}) failed: rc={rc}")
             return episode_stats_to_dict(st)
 
     def close(self) -> None:
@@ -593,10 +619,8 @@ class ScriptedBaselineBatch:
     def __init__(self, num_envs: int, lib_path: Optional[Path] = None) -> None:
         self._lock = threading.RLock()
         self._handles: list = []
+        self.num_envs = _validate_int_range("num_envs", num_envs, 0, MAX_VEC_ENVS)
         self.lib = load_sim_lib(lib_path)
-        self.num_envs = int(num_envs)
-        if self.num_envs < 0:
-            raise ValueError(f"num_envs must be non-negative, got {num_envs}")
         handles = [self.lib.dst_baseline_create() for _ in range(self.num_envs)]
         if any(not h for h in handles):
             for h in handles:
@@ -684,7 +708,7 @@ class ReplayRecorder:
         self._lock = threading.RLock()
         self._handle = None
         self.vec_env = vec_env
-        self.env_idx = int(env_idx)
+        self.env_idx = _validate_int_range("env_idx", env_idx, 0, vec_env.num_envs - 1, exc_cls=IndexError)
         self.lib = vec_env.lib
         b_label = label.encode("utf-8")
         with self._lock, self.vec_env._lock:
