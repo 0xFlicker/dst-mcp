@@ -2797,6 +2797,40 @@ fn codex_round2_edge_case_regressions() {
     }
     assert_eq!(e_bl.outcome, Outcome::ChestOpened, "Baseline must equip carried torch when lantern is 12u away on ground!");
 
+    // F-027: Equipped empty (0-fuel) carried lantern + usable torch at dark chest -> baseline switches to torch and opens chest!
+    let mut e_bl_empty = ArenaEnv::new(cfg.clone(), 309);
+    e_bl_empty.config.require_chest_open = true;
+    e_bl_empty.shadow_pop_cd = 999.0;
+    e_bl_empty.arena.flowers.clear();
+    e_bl_empty.arena.flowers.push(FlowerLight::new_lit(503, -640.0, 562.0, 6.2, 90.0));
+    e_bl_empty.ag.state = AgState::Dead;
+    e_bl_empty.ag.hp = 0.0;
+    e_bl_empty.ag.x = -632.0;
+    e_bl_empty.ag.z = 562.0;
+    e_bl_empty.chest_pos = Some((-632.0, 562.0));
+    e_bl_empty.player.x = -634.0;
+    e_bl_empty.player.z = 562.0;
+    e_bl_empty.player.hands = HandItem::Lantern;
+    e_bl_empty.player.has_lantern_carried = true;
+    e_bl_empty.player.ground_lantern = None;
+    e_bl_empty.player.lantern_fuel = 0.0;
+    e_bl_empty.player.bulb_cnt = 0;
+    e_bl_empty.player.set_torches(1, 60.0);
+    e_bl_empty.player.glow_rem = 0.0;
+    e_bl_empty.player.update_lighting(&e_bl_empty.arena, None);
+    assert!(e_bl_empty.player.in_light);
+    assert!(!e_bl_empty.player.can_see_point(&e_bl_empty.arena, None, -632.0, 562.0));
+    let mut bot_empty = ScriptedBaseline::new();
+    let mut obs_empty = e_bl_empty.observe();
+    for _ in 0..40 {
+        let (act, _) = bot_empty.act(&obs_empty);
+        obs_empty = e_bl_empty.step(act).obs;
+        if e_bl_empty.done {
+            break;
+        }
+    }
+    assert_eq!(e_bl_empty.outcome, Outcome::ChestOpened, "Baseline must switch from empty lantern to carried torch at dark chest!");
+
     // F-023: Guardian beyond 48u must produce identical obs & action_mask regardless of lighting (fresh glow OR stationary flower),
     // and AttackAg must be rejected by both mask and execution!
     for &use_glow in &[true, false] {
