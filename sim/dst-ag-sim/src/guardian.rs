@@ -576,35 +576,30 @@ impl AncientGuardian {
                 let (mut cand_x, mut cand_z) = arena.clamp(raw_x, raw_z);
                 let hit_wall = (cand_x - raw_x).abs() > 0.01 || (cand_z - raw_z).abs() > 0.01;
 
-                // Check ready barrier pillars (`pillar_ruins` 4.15 u / `ruins_cavein_obstacle` 2.80 u).
-                // Cooldown pillars (`cooldown > 0.0`) remain solid `COLLISION.OBSTACLES` that AG
-                // slides around tangentially without stunning (`minotaur.lua` `recentlycharged`).
-                let find_ready_pillar = |x: f32, z: f32, arena: &Arena| {
-                    arena
-                        .pillars
-                        .iter()
-                        .find(|p| {
-                            p.barrier
-                                && !p.falling
-                                && !p.breaking
-                                && p.cooldown <= 0.0
-                                && dist(x, z, p.x, p.z) <= p.ag_collide_radius()
-                        })
-                        .map(|p| (p.id, p.permanent, p.x, p.z, p.ag_collide_radius()))
-                };
-
-                let mut hit_pillar = find_ready_pillar(cand_x, cand_z, arena);
-                if hit_pillar.is_none() {
-                    let (sx, sz) = arena.resolve_ag_cooldown_pillars(
-                        cand_x,
-                        cand_z,
-                        self.charge_dx,
-                        self.charge_dz,
-                    );
-                    cand_x = sx;
-                    cand_z = sz;
-                    hit_pillar = find_ready_pillar(cand_x, cand_z, arena);
-                }
+                // Resolve solid cooldown pillars first (`minotaur.lua`: `recentlycharged` skips
+                // stun/quake callbacks, NOT `COLLISION.OBSTACLES`), then check ready barrier
+                // pillars (`pillar_ruins` 4.15 u / `ruins_cavein_obstacle` 2.80 u) at the resolved
+                // position so simultaneous cooldown-pillar + ready-rock contact never leaves AG
+                // embedded inside a solid cooldown pillar.
+                let (sx, sz) = arena.resolve_ag_cooldown_pillars(
+                    cand_x,
+                    cand_z,
+                    self.charge_dx,
+                    self.charge_dz,
+                );
+                cand_x = sx;
+                cand_z = sz;
+                let hit_pillar = arena
+                    .pillars
+                    .iter()
+                    .find(|p| {
+                        p.barrier
+                            && !p.falling
+                            && !p.breaking
+                            && p.cooldown <= 0.0
+                            && dist(cand_x, cand_z, p.x, p.z) <= p.ag_collide_radius()
+                    })
+                    .map(|p| (p.id, p.permanent, p.x, p.z, p.ag_collide_radius()));
                 if let Some((_, true, plx, plz, rad)) = hit_pillar {
                     // Project onto the solid permanent pillar surface so AG never stops sunk inside it.
                     let dx = cand_x - plx;

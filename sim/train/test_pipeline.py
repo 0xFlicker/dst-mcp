@@ -2315,6 +2315,7 @@ class TestSimTrainPipeline(unittest.TestCase):
                 [node_bin, "-e", script, json.dumps(raw_replay)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"Viewer normalization test failed: {proc.stderr}\n{proc.stdout}")
@@ -2534,13 +2535,23 @@ mod.state.panes.L.loadParsed(mod.normalizeSimReplay({ format: 'dst_ag_sim_replay
 mod.state.panes.R.loadParsed(mod.normalizeSimReplay({ format: 'dst_ag_sim_replay', arena: { cx: -632.6, cz: 562.7, hx: 24, hz: 23.8 }, frames: framesR, events: [] }, 'R.json'));
 
 // Exercise controlled resize + playback independently under BOTH linkCam=true and linkCam=false,
-// asserting BOTH canvases (L and R) remain completely stable across all charge/stun/recovery frames.
+// asserting BOTH canvases (L and R) resize to their backing dimensions on viewport transitions and
+// remain completely stable across all charge/stun/recovery frames (F-003).
 for (const linkCam of [true, false]) {
   mod.state.opts.linkCam = linkCam;
   for (const viewportW of [1280, 768]) {
     const firedOnResize = simulateLayoutReflow(viewportW);
-    if (firedOnResize === 0 && viewportW === 768) {
-      throw new Error(`Expected ResizeObserver to run on viewport transition to ${viewportW}px (linkCam=${linkCam})`);
+    if (firedOnResize !== 2) {
+      throw new Error(`Expected ResizeObserver to run for both panes on viewport=${viewportW}px (linkCam=${linkCam}), got ${firedOnResize}`);
+    }
+    const dpr = window.devicePixelRatio || 1;
+    for (const side of ['L', 'R']) {
+      const cv = byId['canvas' + side];
+      const expW = Math.round(cv._rectW * dpr);
+      const expH = Math.round(cv._rectH * dpr);
+      if (cv.width !== expW || cv.height !== expH) {
+        throw new Error(`canvas${side} failed to resize on viewport=${viewportW}px (linkCam=${linkCam}): got ${cv.width}x${cv.height}, expected ${expW}x${expH}`);
+      }
     }
     const camL0 = { ...mod.state.panes.L.cam };
     const camR0 = { ...mod.state.panes.R.cam };
@@ -2612,7 +2623,7 @@ for (const [idx, expectedSweep] of [[6, 0], [7, Math.PI], [8, Math.PI * 2]]) {
   const progArc = out.stroked.find((o) => o.style === '#ffd180' && o.dash.length === 0 && o.arcs.length === 1 && Math.abs(o.arcs[0].s + Math.PI / 2) < 1e-3);
   if (!progArc) throw new Error(`Expected stroked solid #ffd180 recovery progress arc at frame ${idx}`);
   const sweep = progArc.arcs[0].e - progArc.arcs[0].s;
-  if (Math.abs(sweep - expectedSweep) > 0.05) {
+  if (!Number.isFinite(sweep) || Math.abs(sweep - expectedSweep) > 0.05) {
     throw new Error(`Unexpected recovery arc sweep at frame ${idx}: got ${sweep}, expected ${expectedSweep}`);
   }
   recSweeps.push(sweep);
@@ -2632,8 +2643,9 @@ const rawHuman = [
 mod.state.panes.L.loadParsed(mod.normalizeHumanDemo(rawHuman, 'human.jsonl'));
 const humanRec = inspectRender(0, 'REC');
 const humanProg = humanRec.stroked.find((o) => o.style === '#ffd180' && o.dash.length === 0 && o.arcs.length === 1 && Math.abs(o.arcs[0].s + Math.PI / 2) < 1e-3);
-if (!humanProg || Math.abs(humanProg.arcs[0].e - humanProg.arcs[0].s) > 1e-6) {
-  throw new Error('Human demo with omitted ag.frame must safely render 0-radian recovery arc');
+const humanSweep = humanProg ? (humanProg.arcs[0].e - humanProg.arcs[0].s) : NaN;
+if (!Number.isFinite(humanSweep) || Math.abs(humanSweep) > 1e-6) {
+  throw new Error(`Human demo with omitted ag.frame must safely render 0-radian recovery arc (got ${humanSweep})`);
 }
 console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(','));
 """
@@ -2642,6 +2654,7 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
             input=node_script,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Viewer layout/recovery test failed: {proc.stderr}\n{proc.stdout}")

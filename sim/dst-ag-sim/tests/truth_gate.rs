@@ -3986,15 +3986,18 @@ fn ag_charge_cooldown_pillar_sliding_and_run_cap_regressions() {
         assert_eq!(env.ag.column_stuns, 0);
     }
 
-    // 3. Sliding around a cooldown permanent pillar into an adjacent ready cave-in pillar must
-    //    still trigger the ready pillar collision, shattering it and stunning AG.
+    // 3. F-008: Sliding around a cooldown permanent pillar into an adjacent ready cave-in pillar
+    //    must trigger the ready collision on exact tick 7 (where the unslid raw candidate is still
+    //    outside 2.80u while the cooldown-slid position enters <= 2.80u), preserving solid clearance.
     {
         let mut env = ArenaEnv::new(cfg.clone(), 603);
         env.shadow_pop_cd = 999.0;
         env.arena.pillars.truncate(1);
         env.arena.pillars[0].cooldown = 20.0;
         let sw = env.arena.pillars[0].clone();
-        let mut rock = dst_ag_sim::arena::Pillar::falling_cavein(777, sw.x - 1.5, sw.z + 5.6);
+        let rock_x = sw.x - 1.5;
+        let rock_z = sw.z + 5.4;
+        let mut rock = dst_ag_sim::arena::Pillar::falling_cavein(777, rock_x, rock_z);
         rock.falling = false;
         rock.falling_timer = 0.0;
         rock.y = 0.0;
@@ -4013,14 +4016,32 @@ fn ag_charge_cooldown_pillar_sliding_and_run_cap_regressions() {
         env.player.x = sw.x + 18.0;
         env.player.z = sw.z + 1.8;
 
-        for _ in 0..25 {
+        for tk in 1..=6 {
             env.step_single_tick();
-            if env.ag.state == AgState::StunPre {
-                break;
-            }
+            assert_eq!(
+                env.ag.state,
+                AgState::Charge,
+                "Expected no premature rock hit before exact tick 7 (hit at tick {tk})"
+            );
+            assert!(
+                dst_ag_sim::arena::dist(env.ag.x, env.ag.z, sw.x, sw.z) >= PILLAR_PERM_AG_COLLIDE - 1e-4,
+                "AG must stay outside cooldown pillar during slide (tick {tk})"
+            );
         }
-        assert_eq!(env.ag.state, AgState::StunPre, "Sliding around a cooldown pillar into a ready rock must stun AG");
+        let raw_t7_x = env.ag.x + AG_CHARGE_SPEED * DT;
+        let raw_t7_z = env.ag.z;
+        let raw_rock_d = dst_ag_sim::arena::dist(raw_t7_x, raw_t7_z, rock_x, rock_z);
+        assert!(
+            raw_rock_d > PILLAR_FALLEN_AG_COLLIDE,
+            "Tick-7 raw candidate must be outside rock radius so slide causes collision (raw_d={raw_rock_d})"
+        );
+        env.step_single_tick(); // Exact tick 7: slide pushes AG into rock!
+        assert_eq!(env.ag.state, AgState::StunPre, "Post-slide rock contact must stun AG on exact tick 7");
         assert_eq!(env.ag.column_stuns, 1);
+        assert!(
+            dst_ag_sim::arena::dist(env.ag.x, env.ag.z, sw.x, sw.z) >= PILLAR_PERM_AG_COLLIDE - 1e-4,
+            "Final stun position must stay outside solid cooldown pillar!"
+        );
         assert!(
             env.arena.pillars.iter().find(|p| p.id == 777).map_or(true, |p| p.breaking),
             "Collided ready cave-in rock must shatter"
@@ -4088,5 +4109,69 @@ fn ag_charge_cooldown_pillar_sliding_and_run_cap_regressions() {
         env.step_single_tick();
         assert_eq!(env.ag.state, AgState::Charge, "Spider-targeted running Gore must be gated by atk_cd <= 0.0");
         assert_eq!(env.spiders[0].hp, SPIDER_DROPPER_MAX_HP);
+    }
+
+    // 7. F-007: Simultaneous raw contact with a solid cooldown permanent pillar and a legal ready
+    //    cave-in rock resolves solid cooldown contact first, never leaving AG embedded in the pillar.
+    {
+        let mut env = ArenaEnv::new(cfg.clone(), 607);
+        env.shadow_pop_cd = 999.0;
+        env.arena.pillars.truncate(1);
+        env.arena.pillars[0].cooldown = 20.0;
+        let sw = env.arena.pillars[0].clone();
+        let rock_x = sw.x + 2.5;
+        let rock_z = sw.z + 3.2; // 4.06u >= 4.0u legal cave-in clearance
+        assert!(dst_ag_sim::arena::dist(rock_x, rock_z, sw.x, sw.z) >= CAVEIN_PILLAR_CLEARANCE);
+        let mut rock = dst_ag_sim::arena::Pillar::falling_cavein(778, rock_x, rock_z);
+        rock.falling = false;
+        rock.falling_timer = 0.0;
+        rock.y = 0.0;
+        rock.barrier = true;
+        rock.player_passthrough = false;
+        rock.player_radius = PILLAR_FALLEN_PHYS_RADIUS;
+        env.arena.pillars.push(rock);
+
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        env.ag.x = sw.x + 4.2;
+        env.ag.z = sw.z + 0.35;
+        env.ag.state = AgState::Charge;
+        env.ag.atk_cd = 0.0;
+        env.ag.charge_dx = -inv_sqrt2;
+        env.ag.charge_dz = inv_sqrt2;
+        env.ag.charge_ticks = 12;
+        env.player.x = sw.x - 10.0;
+        env.player.z = sw.z + 15.0;
+
+        // Confirm raw endpoint would penetrate BOTH cooldown pillar (< 4.15u) and ready rock (<= 2.80u).
+        let raw_x = env.ag.x + env.ag.charge_dx * AG_CHARGE_SPEED * DT;
+        let raw_z = env.ag.z + env.ag.charge_dz * AG_CHARGE_SPEED * DT;
+        assert!(dst_ag_sim::arena::dist(raw_x, raw_z, sw.x, sw.z) < PILLAR_PERM_AG_COLLIDE);
+        assert!(dst_ag_sim::arena::dist(raw_x, raw_z, rock_x, rock_z) <= PILLAR_FALLEN_AG_COLLIDE);
+
+        // Tick 1: resolving the solid cooldown pillar surface pushes AG outside the rock's radius ->
+        // AG slides cleanly without phantom-shattering the rock or embedding inside the pillar!
+        env.step_single_tick();
+        assert_eq!(env.ag.state, AgState::Charge, "Cooldown surface resolution must prevent phantom rock clip");
+        assert!(
+            dst_ag_sim::arena::dist(env.ag.x, env.ag.z, sw.x, sw.z) >= PILLAR_PERM_AG_COLLIDE - 1e-4,
+            "AG must remain strictly outside the solid cooldown pillar on tick 1!"
+        );
+        assert!(!env.arena.pillars.iter().find(|p| p.id == 778).unwrap().breaking);
+
+        // Continuing along the slide reaches genuine solid contact with the rock while staying
+        // outside the cooldown pillar on every tick and in the final stunned position.
+        let mut stunned = false;
+        for _ in 0..10 {
+            env.step_single_tick();
+            assert!(
+                dst_ag_sim::arena::dist(env.ag.x, env.ag.z, sw.x, sw.z) >= PILLAR_PERM_AG_COLLIDE - 1e-4,
+                "AG must never penetrate the solid cooldown pillar!"
+            );
+            if env.ag.state == AgState::StunPre {
+                stunned = true;
+                break;
+            }
+        }
+        assert!(stunned, "AG should eventually collide with the adjacent ready rock along the solid surface");
     }
 }
