@@ -70,8 +70,11 @@
     padding: 3px 6px; font-size: 11px;
   }
   #deltaStrip {
-    margin-left: auto; display: flex; gap: 10px; align-items: center;
+    margin-left: auto; display: flex; gap: 8px; align-items: center;
+    justify-content: flex-end; width: 360px; max-width: 100%; flex-shrink: 0;
+    white-space: nowrap; overflow: hidden;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
     font-size: 11px; color: var(--muted);
     background: #101217; border: 1px solid var(--border);
     padding: 3px 9px; border-radius: 5px;
@@ -144,14 +147,15 @@
     padding: 7px 10px; background: #12141a;
     border-top: 1px solid var(--border);
     display: flex; flex-direction: column; gap: 5px;
-    font-size: 11px;
+    font-size: 11px; flex-shrink: 0;
   }
   .bars { display: grid; grid-template-columns: 1fr 1fr 1fr 1.15fr; gap: 8px; }
-  .bar-box { display: flex; flex-direction: column; gap: 2px; }
+  .bar-box { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .bar-lbl {
-    display: flex; justify-content: space-between;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px;
-    color: var(--muted);
+    display: flex; justify-content: space-between; gap: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums; font-size: 10px;
+    color: var(--muted); white-space: nowrap; overflow: hidden;
   }
   .bar-lbl b { color: var(--text); font-weight: 600; }
   .bar-track {
@@ -164,10 +168,14 @@
     background: rgba(255, 255, 255, 0.55);
   }
   .meta-row {
-    display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center;
+    display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: flex-start;
+    align-content: flex-start;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10.5px; color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px; line-height: 15px; color: var(--muted);
+    height: 49px; overflow: hidden; flex-shrink: 0;
   }
+  .meta-row span { white-space: nowrap; }
   .meta-row span b { color: var(--text); font-weight: 600; }
   .scrubber-box {
     display: flex; align-items: center; gap: 6px;
@@ -194,6 +202,7 @@
   .marker.done { background: #5bc28c; }
   .time-lbl {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
     font-size: 10.5px; color: var(--text); min-width: 96px; text-align: right;
   }
 
