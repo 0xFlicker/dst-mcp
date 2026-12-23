@@ -59,14 +59,21 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
         let name = path.file_name().unwrap().to_string_lossy();
         match load_human_demo_jsonl(path) {
             Ok(frames) if frames.len() >= 21 => {
-                // Reject non-monotonic timestamps before running snippet parity.
+                // Reject non-monotonic timestamps before running snippet parity, but still report remaining files.
+                let mut ts_err = None;
                 for w in frames.windows(2) {
                     if !w[0].sim_t.is_finite() || !w[1].sim_t.is_finite() || w[1].sim_t < w[0].sim_t {
-                        return Err(format!(
+                        ts_err = Some(format!(
                             "[human-demos] {name}: non-monotonic or non-finite sim_t ({} -> {})",
                             w[0].sim_t, w[1].sim_t
                         ));
+                        break;
                     }
+                }
+                if let Some(msg) = ts_err {
+                    invalid_files += 1;
+                    eprintln!("{msg}");
+                    continue;
                 }
                 let mut cfg = SimConfig::default();
                 cfg.latency = LatencyConfig::fixed_ms(180.0);
@@ -75,9 +82,18 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
                 let mut file_n = 0usize;
 
                 // Evaluate 5-second non-overlapping snippets (100 frames at ~20 Hz).
+                const MAX_FRAME_GAP_SECS: f32 = 5.0;
+                const MAX_SNIPPET_SECS: f32 = 30.0;
                 for start in (0..frames.len().saturating_sub(20)).step_by(100) {
                     let end = (start + 100).min(frames.len() - 1);
                     let f0 = &frames[start];
+                    let f_end = &frames[end];
+                    let snip_dur = f_end.sim_t - f0.sim_t;
+                    if !snip_dur.is_finite() || snip_dur <= 0.0 || snip_dur > MAX_SNIPPET_SECS {
+                        return Err(format!(
+                            "[human-demos] {name}: invalid snippet duration {snip_dur}s (expected 0 < dur <= {MAX_SNIPPET_SECS}s)"
+                        ));
+                    }
                     cfg.kit.start_x = f0.px;
                     cfg.kit.start_z = f0.pz;
                     cfg.kit.hp = f0.hp.max(1.0);
@@ -92,9 +108,16 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
                     let mut cur_move_dir: u8 = 0;
                     // Track cumulative elapsed ticks from snippet start to avoid rounding drift bias.
                     let mut sim_ticks_done: u64 = 0;
+                    let max_snip_ticks = (MAX_SNIPPET_SECS * TICK_RATE_HZ as f32).ceil() as u64;
                     for i in start..end {
                         let fr = &frames[i];
                         let fnxt = &frames[i + 1];
+                        let gap = fnxt.sim_t - fr.sim_t;
+                        if !gap.is_finite() || gap < 0.0 || gap > MAX_FRAME_GAP_SECS {
+                            return Err(format!(
+                                "[human-demos] {name}: invalid frame gap {gap}s at frame {i} (expected 0..={MAX_FRAME_GAP_SECS}s)"
+                            ));
+                        }
                         for rpc in &fr.rpcs {
                             match rpc.rpc.as_str() {
                                 "DirectWalking" | "DragWalking" => {
@@ -113,13 +136,22 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
                             &mut env.rng,
                         );
                         let target_ticks = (((fnxt.sim_t - f0.sim_t).max(0.0) * TICK_RATE_HZ as f32).round() as u64)
-                            .max(sim_ticks_done);
+                            .max(sim_ticks_done)
+                            .min(max_snip_ticks);
                         let delta_ticks = target_ticks - sim_ticks_done;
                         for _ in 0..delta_ticks {
+                            if env.done {
+                                break;
+                            }
                             env.step_single_tick();
                         }
                         sim_ticks_done = target_ticks;
                         snip_err += dist(env.player.x, env.player.z, fnxt.px, fnxt.pz);
+                    }
+                    if sim_ticks_done == 0 {
+                        return Err(format!(
+                            "[human-demos] {name}: snippet [{start}..{end}] advanced 0 simulation ticks"
+                        ));
                     }
                     let mean_snip = snip_err / ((end - start) as f32);
                     file_err_sum += mean_snip;
@@ -171,11 +203,12 @@ fn check_human_demos(dir: &Path) -> Result<(usize, f32, f32), String> {
     Ok((total_snippets, global_mean, max_err))
 }
 
-fn check_heuristic_traces(dir: &Path) -> Result<(), String> {
+fn check_heuristic_traces(dir: &Path) -> Result<bool, String> {
     let files = collect_files(dir, "-trace.json")?;
     if files.is_empty() {
         println!("[traces] No *-trace.json files found in {}", dir.display());
-        return Ok(());
+        println!("         Status: PENDING live heuristic traces.");
+        return Ok(false);
     }
 
     let kit0 = StartingKit::world7_day974();
@@ -372,7 +405,7 @@ fn check_heuristic_traces(dir: &Path) -> Result<(), String> {
     if invalid_traces > 0 {
         return Err(format!("{invalid_traces} heuristic trace file(s) failed validation"));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn main() {
@@ -385,8 +418,10 @@ fn main() {
     );
 
     let mut had_err = false;
+    let mut demo_evaluated = false;
     match check_human_demos(&root.join(".local/human-demos")) {
         Ok((demo_n, demo_mean, demo_max)) if demo_n > 0 => {
+            demo_evaluated = true;
             println!(
                 "[human-demos] Aggregate: {demo_n} snippets, mean_drift={demo_mean:.2}u, max_drift={demo_max:.2}u"
             );
@@ -397,9 +432,20 @@ fn main() {
             eprintln!("[human-demos] FAIL: {e}");
         }
     }
-    if let Err(e) = check_heuristic_traces(&root.join(".local/guardian-fight-01")) {
-        had_err = true;
-        eprintln!("[traces] FAIL: {e}");
+    let traces_evaluated = match check_heuristic_traces(&root.join(".local/guardian-fight-01")) {
+        Ok(ran) => ran,
+        Err(e) => {
+            had_err = true;
+            eprintln!("[traces] FAIL: {e}");
+            false
+        }
+    };
+    if !had_err && (!demo_evaluated || !traces_evaluated) {
+        println!(
+            "[status] PARTIAL/PENDING (human_demos={}, heuristic_traces={})",
+            if demo_evaluated { "evaluated" } else { "pending" },
+            if traces_evaluated { "evaluated" } else { "pending" }
+        );
     }
     println!("\nNote: Live DST scripts.zip in-memory verification is pending on the Windows PC (DST is not installed on this workstation).");
     if had_err {

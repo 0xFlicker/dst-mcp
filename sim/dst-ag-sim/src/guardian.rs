@@ -107,7 +107,6 @@ pub struct AncientGuardian {
     pub leap_locked: bool,
     pub leap_tx: f32,
     pub leap_tz: f32,
-    pub ring2_active_timer: f32,
     pub ring2_elapsed_ticks: u32,
     pub ring2_active: bool,
     pub ring2_hit_done: bool,
@@ -142,7 +141,6 @@ impl AncientGuardian {
             leap_locked: false,
             leap_tx: x,
             leap_tz: z,
-            ring2_active_timer: 0.0,
             ring2_elapsed_ticks: 0,
             ring2_active: false,
             ring2_hit_done: false,
@@ -204,23 +202,22 @@ impl AncientGuardian {
         let prev_z = self.z;
         let gd = dist(self.x, self.z, px, pz);
 
-        // Persistent GroundPound Ring 2 (inclusive ticks 8..=12 after landing @ 30 Hz = 0.267..0.400 s).
+        // Persistent GroundPound Ring 2 (inclusive ticks AG_LEAP_RING2_START_TICK..=AG_LEAP_RING2_END_TICK).
         if self.ring2_active {
-            const RING2_START_TICK: u32 = 8; // ceil(0.25 * 30) = 8 ticks
-            const RING2_END_TICK: u32 = 12; // round(0.40 * 30) = 12 ticks
             self.ring2_elapsed_ticks = self.ring2_elapsed_ticks.saturating_add(1);
             let t = self.ring2_elapsed_ticks;
-            self.ring2_active_timer = (RING2_END_TICK.saturating_sub(t) as f32) * DT;
-            if !self.ring2_hit_done && (RING2_START_TICK..=RING2_END_TICK).contains(&t) && gd <= AG_LEAP_RING2_RADIUS {
+            if !self.ring2_hit_done
+                && (AG_LEAP_RING2_START_TICK..=AG_LEAP_RING2_END_TICK).contains(&t)
+                && gd <= AG_LEAP_RING2_RADIUS
+            {
                 self.ring2_hit_done = true;
                 ev.player_raw_dmg += AG_LEAP_RAW_DAMAGE;
                 self.hits_dealt += 1;
                 let l = gd.max(0.1);
                 ev.player_knockback = Some(((px - self.x) / l * 1.5, (pz - self.z) / l * 1.5));
             }
-            if t >= RING2_END_TICK {
+            if t >= AG_LEAP_RING2_END_TICK {
                 self.ring2_active = false;
-                self.ring2_active_timer = 0.0;
             }
         }
 
@@ -260,14 +257,14 @@ impl AncientGuardian {
                 }
             }
             AgState::Bite => {
-                if !self.melee_hit_done && self.state_ticks >= 16 {
+                if !self.melee_hit_done && self.state_ticks >= AG_MELEE_HIT_TICKS {
                     self.melee_hit_done = true;
                     if gd <= AG_MELEE_HIT_RADIUS {
                         ev.player_raw_dmg += AG_MELEE_RAW_DAMAGE;
                         self.hits_dealt += 1;
                     }
                 }
-                if self.state_ticks >= 26 {
+                if self.state_ticks >= AG_MELEE_DUR_TICKS {
                     enter_state(self, AgState::Walk);
                     self.atk_cd = AG_MELEE_COOLDOWN_SECS;
                 }
@@ -275,7 +272,7 @@ impl AncientGuardian {
             AgState::PawLoop => {
                 // Tracks heading during paw_loop before committing straight-line charge.
                 self.rot_rad = (pz - self.z).atan2(px - self.x);
-                if self.state_ticks >= 44 {
+                if self.state_ticks >= AG_PAW_LOOP_TICKS {
                     let l = gd.max(0.1);
                     self.charge_dx = (px - self.x) / l;
                     self.charge_dz = (pz - self.z) / l;
@@ -342,12 +339,12 @@ impl AncientGuardian {
                 }
             }
             AgState::StunPre => {
-                if self.state_ticks >= 6 {
+                if self.state_ticks >= AG_STUN_PRE_TICKS {
                     enter_state(self, AgState::StunLoop);
                 }
             }
             AgState::StunJumpPre => {
-                if self.state_ticks >= 6 {
+                if self.state_ticks >= AG_STUN_PRE_TICKS {
                     enter_state(self, AgState::StunLoop);
                 }
             }
@@ -357,18 +354,15 @@ impl AncientGuardian {
                 }
             }
             AgState::StunPst => {
-                if self.state_ticks >= 41 {
+                if self.state_ticks >= AG_STUN_PST_TICKS {
                     enter_state(self, AgState::Walk);
                     self.atk_cd = 0.6;
                 }
             }
             AgState::JumpAtkPre => {
-                // Exact integer tick deadlines: lock at tick 30 (1.00 s), launch at tick 45 (1.50 s).
-                const LEAP_LOCK_TICK: u32 = 30;
-                const LEAP_LAUNCH_TICK: u32 = 45;
                 if !self.leap_locked {
                     self.rot_rad = (pz - self.z).atan2(px - self.x);
-                    if self.state_ticks >= LEAP_LOCK_TICK {
+                    if self.state_ticks >= AG_LEAP_LOCK_TICKS {
                         self.leap_locked = true;
                         let l = gd.max(0.1);
                         let ux = (px - self.x) / l;
@@ -381,20 +375,17 @@ impl AncientGuardian {
                         self.leap_tz = ltz;
                     }
                 }
-                if self.state_ticks >= LEAP_LAUNCH_TICK {
+                if self.state_ticks >= AG_LEAP_LAUNCH_TICKS {
                     enter_state(self, AgState::JumpAtkLoop);
                 }
             }
             AgState::JumpAtkLoop => {
-                // Exact integer tick deadline: land at tick 14 (14/30 = 0.467 s).
-                const LEAP_AIR_TICKS: u32 = 14;
-                if self.state_ticks >= LEAP_AIR_TICKS {
+                if self.state_ticks >= AG_LEAP_AIR_TICKS {
                     self.x = self.leap_tx;
                     self.z = self.leap_tz;
                     self.leap_cd = AG_LEAP_COOLDOWN_SECS;
                     self.ring2_active = true;
                     self.ring2_elapsed_ticks = 0;
-                    self.ring2_active_timer = 12.0 * DT;
                     self.ring2_hit_done = false;
                     ev.leap_landed = true;
                     // Phase 2 landings spawn a `minotaur_blood_big` -> `bigshadowtentacle` hazard nearby.

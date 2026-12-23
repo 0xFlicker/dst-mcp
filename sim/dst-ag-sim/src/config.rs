@@ -131,14 +131,14 @@ pub const AG_CHARGE_SPEED: f32 = 17.0;
 pub const AG_PHYSICS_RADIUS: f32 = 2.2;
 pub const AG_MELEE_TRIGGER_DIST: f32 = 4.6;
 pub const AG_MELEE_HIT_RADIUS: f32 = 5.1;
-pub const AG_MELEE_HIT_SECS: f32 = 16.0 / 30.0; // 0.533 s
-pub const AG_MELEE_DUR_SECS: f32 = 0.85;
+pub const AG_MELEE_HIT_TICKS: u32 = 16; // Frame 16 @ 30 Hz (0.533 s)
+pub const AG_MELEE_DUR_TICKS: u32 = 26; // 0.867 s
 pub const AG_MELEE_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 pub const AG_MELEE_COOLDOWN_SECS: f32 = 1.6;
 pub const AG_SANITY_AURA_PER_SEC: f32 = 10.0 / 60.0; // Base close-range aura (1/dist^2 falloff matches live ~5.5 san/min at 9-10u!)
 pub const AG_SANITY_AURA_RADIUS: f32 = 12.0;
 
-pub const AG_PAW_LOOP_SECS: f32 = 1.45; // 1.3-1.5 s telegraph
+pub const AG_PAW_LOOP_TICKS: u32 = 44; // 1.467 s telegraph @ 30 Hz
 pub const AG_CHARGE_MIN_TRIGGER_DIST: f32 = 6.8;
 pub const AG_CHARGE_MAX_DUR_SECS: f32 = 1.45;
 pub const AG_CHARGE_HIT_RADIUS: f32 = 4.1; // AG 2.2 + reach margin
@@ -148,8 +148,8 @@ pub const AG_CHARGE_STUN_MIN_DUR: f32 = 0.30; // Charge <0.30s -> short hit reco
 pub const AG_STUN_SCALE: f32 = 6.0;
 pub const AG_STUN_MIN_SECS: f32 = 1.5;
 pub const AG_STUN_MAX_SECS: f32 = 6.0;
-pub const AG_STUN_PRE_SECS: f32 = 0.20;
-pub const AG_STUN_PST_SECS: f32 = 1.35; // tags={"busy"} through Frame 38
+pub const AG_STUN_PRE_TICKS: u32 = 6; // 0.20 s @ 30 Hz
+pub const AG_STUN_PST_TICKS: u32 = 41; // 1.367 s @ 30 Hz (tags={"busy"} through Frame 38)
 pub const AG_HIT_RECOIL_SECS: f32 = 0.55;
 
 pub const AG_PILLAR_PERM_COOLDOWN: f32 = 20.0; // quake_on_charge recentlycharged
@@ -167,17 +167,17 @@ pub const PILLAR_FALLING_RAW_DAMAGE: f32 = 200.0; // 40 HP through football helm
 pub const PILLAR_SETTLE_SECS: f32 = 0.50; // OnChangeToObstacle delay after _endfall
 pub const MAX_FALLEN_PILLARS: usize = 8;
 
-/// Phase 2 leap + 2-ring GroundPound.
+/// Phase 2 leap + 2-ring GroundPound (authoritative 30 Hz tick deadlines).
 pub const AG_LEAP_MIN_DIST: f32 = 6.5;
 pub const AG_LEAP_MAX_DIST: f32 = 13.5;
-pub const AG_LEAP_LOCK_SECS: f32 = 1.00; // Exact SGminotaur target lock timestamp
-pub const AG_LEAP_LAUNCH_SECS: f32 = 1.50;
-pub const AG_LEAP_AIR_SECS: f32 = 0.47; // Total impact at 1.97 s
+pub const AG_LEAP_LOCK_TICKS: u32 = 30; // Exact 1.00 s SGminotaur target lock tick
+pub const AG_LEAP_LAUNCH_TICKS: u32 = 45; // Exact 1.50 s launch tick
+pub const AG_LEAP_AIR_TICKS: u32 = 14; // 14/30 = 0.467 s airborne
 pub const AG_LEAP_OVERSHOOT: f32 = 2.00; // +2.0 u past locked target position
 pub const AG_LEAP_RING1_RADIUS: f32 = 4.00;
 pub const AG_LEAP_RING2_RADIUS: f32 = 5.35; // r=3.0 + ringWidth=1.65 + player=0.5 (plus margin)
-pub const AG_LEAP_RING2_DELAY_SECS: f32 = 0.25; // 0.20-0.40 s after landing across stun_jump_pre -> stun_loop
-pub const AG_LEAP_RING2_END_SECS: f32 = 0.40;
+pub const AG_LEAP_RING2_START_TICK: u32 = 8; // ceil(0.25 * 30) = 8 ticks after landing
+pub const AG_LEAP_RING2_END_TICK: u32 = 12; // round(0.40 * 30) = 12 ticks after landing
 pub const AG_LEAP_LAND_STUN_SECS: f32 = 3.60; // Self-stun when leap misses Wilson
 pub const AG_LEAP_COOLDOWN_SECS: f32 = 10.0;
 pub const AG_LEAP_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
@@ -403,7 +403,17 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_MAX_HP.to_bits() as u64);
     mix(&mut h, AG_PHASE2_HP.to_bits() as u64);
     mix(&mut h, AG_CHARGE_SPEED.to_bits() as u64);
-    mix(&mut h, AG_LEAP_LOCK_SECS.to_bits() as u64);
+    mix(&mut h, AG_CHARGE_HIT_RADIUS.to_bits() as u64);
+    mix(&mut h, AG_PAW_LOOP_TICKS as u64);
+    mix(&mut h, AG_MELEE_HIT_TICKS as u64);
+    mix(&mut h, AG_MELEE_DUR_TICKS as u64);
+    mix(&mut h, AG_STUN_PRE_TICKS as u64);
+    mix(&mut h, AG_STUN_PST_TICKS as u64);
+    mix(&mut h, AG_LEAP_LOCK_TICKS as u64);
+    mix(&mut h, AG_LEAP_LAUNCH_TICKS as u64);
+    mix(&mut h, AG_LEAP_AIR_TICKS as u64);
+    mix(&mut h, AG_LEAP_RING2_START_TICK as u64);
+    mix(&mut h, AG_LEAP_RING2_END_TICK as u64);
     mix(&mut h, AG_LEAP_RING1_RADIUS.to_bits() as u64);
     mix(&mut h, AG_LEAP_RING2_RADIUS.to_bits() as u64);
     mix(&mut h, SHADOW_ANIMQUEUEOVER_SECS.to_bits() as u64);

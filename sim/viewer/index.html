@@ -414,10 +414,27 @@ function validateArena(arena) {
   if (![cx, cz, hx, hz].every((v) => typeof v === "number" && Number.isFinite(v))) {
     throw new Error("Arena dimensions must be finite numbers");
   }
+  if (Math.abs(cx) > 1e6 || Math.abs(cz) > 1e6) {
+    throw new Error(`Arena center out of bounds (${cx}, ${cz}; expected |c| <= 1e6)`);
+  }
   if (hx < 1 || hx > 200 || hz < 1 || hz > 200) {
     throw new Error(`Arena half-extents out of bounds (${hx}x${hz}; expected 1..200)`);
   }
   return { cx, cz, hx, hz };
+}
+
+function assertOptFinite(obj, key, ctx) {
+  const v = obj[key];
+  if (v !== undefined && v !== null && (typeof v !== "number" || !Number.isFinite(v))) {
+    throw new Error(`Invalid numeric field '${key}' at ${ctx}`);
+  }
+}
+
+function assertOptString(obj, key, ctx) {
+  const v = obj[key];
+  if (v !== undefined && v !== null && typeof v !== "string") {
+    throw new Error(`Invalid string field '${key}' at ${ctx}`);
+  }
 }
 
 function validateNormalizedReplay(data) {
@@ -428,41 +445,51 @@ function validateNormalizedReplay(data) {
   let prevT = -Infinity;
   for (let i = 0; i < data.frames.length; i++) {
     const f = data.frames[i];
+    const ctx = `frame[${i}]`;
     if (typeof f.sim_t !== "number" || !Number.isFinite(f.sim_t) || f.sim_t < prevT) {
-      throw new Error(`Invalid or non-monotonic sim_t at frame[${i}]`);
+      throw new Error(`Invalid or non-monotonic sim_t at ${ctx}`);
     }
     prevT = f.sim_t;
     if (!f.p || typeof f.p.x !== "number" || !Number.isFinite(f.p.x) || typeof f.p.z !== "number" || !Number.isFinite(f.p.z)) {
-      throw new Error(`Invalid player coordinates at frame[${i}]`);
+      throw new Error(`Invalid player coordinates at ${ctx}`);
+    }
+    for (const k of ["hp", "hun", "san", "hambat_pct", "lantern_pct", "head_pct", "glow_rem", "mino_dist", "bulb_cnt", "blue_cnt", "glow_cnt", "skin_cnt", "grass_cnt", "hats"]) {
+      assertOptFinite(f.p, k, `${ctx}.p`);
+    }
+    for (const k of ["hands", "phase", "anim"]) {
+      assertOptString(f.p, k, `${ctx}.p`);
     }
     if (f.p.vis_r !== undefined && (typeof f.p.vis_r !== "number" || !Number.isFinite(f.p.vis_r) || f.p.vis_r < 0)) {
-      throw new Error(`Invalid player vis_r at frame[${i}]`);
+      throw new Error(`Invalid player vis_r at ${ctx}`);
     }
     if (f.ag) {
       if (typeof f.ag.x !== "number" || !Number.isFinite(f.ag.x) || typeof f.ag.z !== "number" || !Number.isFinite(f.ag.z)) {
-        throw new Error(`Invalid AG coordinates at frame[${i}]`);
+        throw new Error(`Invalid AG coordinates at ${ctx}`);
+      }
+      for (const k of ["hp", "rot", "frame", "leap_tx", "leap_tz"]) {
+        assertOptFinite(f.ag, k, `${ctx}.ag`);
       }
       if (typeof f.ag.anim !== "string") f.ag.anim = "";
     }
     for (const l of f.lights) {
-      if (!l || !Number.isFinite(l.x) || !Number.isFinite(l.z) || (l.r !== undefined && (!Number.isFinite(l.r) || l.r < 0))) {
-        throw new Error(`Invalid light entry at frame[${i}]`);
+      if (!l || typeof l.x !== "number" || !Number.isFinite(l.x) || typeof l.z !== "number" || !Number.isFinite(l.z) || (l.r !== undefined && (typeof l.r !== "number" || !Number.isFinite(l.r) || l.r < 0))) {
+        throw new Error(`Invalid light entry at ${ctx}`);
       }
     }
     for (const pl of f.pillars) {
-      if (!pl || !Number.isFinite(pl.x) || !Number.isFinite(pl.z)) {
-        throw new Error(`Invalid pillar entry at frame[${i}]`);
+      if (!pl || typeof pl.x !== "number" || !Number.isFinite(pl.x) || typeof pl.z !== "number" || !Number.isFinite(pl.z)) {
+        throw new Error(`Invalid pillar entry at ${ctx}`);
       }
       if (pl.anim !== undefined && typeof pl.anim !== "string") pl.anim = "";
     }
     for (const sh of f.shadows) {
-      if (!sh || !Number.isFinite(sh.x) || !Number.isFinite(sh.z)) {
-        throw new Error(`Invalid shadow entry at frame[${i}]`);
+      if (!sh || typeof sh.x !== "number" || !Number.isFinite(sh.x) || typeof sh.z !== "number" || !Number.isFinite(sh.z)) {
+        throw new Error(`Invalid shadow entry at ${ctx}`);
       }
     }
     for (const tn of f.tentacles) {
-      if (!tn || !Number.isFinite(tn.x) || !Number.isFinite(tn.z)) {
-        throw new Error(`Invalid tentacle entry at frame[${i}]`);
+      if (!tn || typeof tn.x !== "number" || !Number.isFinite(tn.x) || typeof tn.z !== "number" || !Number.isFinite(tn.z)) {
+        throw new Error(`Invalid tentacle entry at ${ctx}`);
       }
     }
   }
@@ -674,8 +701,18 @@ class ReplayPane {
     if (typeof ResizeObserver === "function") {
       this.ro = new ResizeObserver(() => {
         this.resize();
-        if (!this.camCustomized) this.fitCamera();
-        this.renderSafe();
+        const other = this.side === "L" ? state.panes.R : state.panes.L;
+        if (state.opts.linkCam && other && other.data) {
+          if (!this.camCustomized && !other.camCustomized) {
+            const anchor = state.panes.L.data ? state.panes.L : state.panes.R;
+            anchor.fitCamera();
+            syncCameraFrom(anchor);
+          }
+          renderAll();
+        } else {
+          if (!this.camCustomized) this.fitCamera();
+          this.renderSafe();
+        }
       });
       this.ro.observe(this.canvas.parentElement);
     }
@@ -803,6 +840,7 @@ class ReplayPane {
       this.cam.cx = other.cam.cx;
       this.cam.cz = other.cam.cz;
       this.cam.pxPerUnit = other.cam.pxPerUnit;
+      this.camCustomized = other.camCustomized;
     } else {
       this.fitCamera();
     }
@@ -984,20 +1022,22 @@ class ReplayPane {
     const visMaxX = this.cam.cx + w / (2 * ppu) + tile;
     const visMinZ = this.cam.cz - h / (2 * ppu) - tile;
     const visMaxZ = this.cam.cz + h / (2 * ppu) + tile;
-    const gxMin = Math.floor(Math.max(a.cx - a.hx, visMinX) / tile) * tile;
-    const gxMax = Math.ceil(Math.min(a.cx + a.hx, visMaxX) / tile) * tile;
-    const gzMin = Math.floor(Math.max(a.cz - a.hz, visMinZ) / tile) * tile;
-    const gzMax = Math.ceil(Math.min(a.cz + a.hz, visMaxZ) / tile) * tile;
-    const cols = Math.max(0, Math.ceil((gxMax - gxMin) / tile));
-    const rows = Math.max(0, Math.ceil((gzMax - gzMin) / tile));
-    if (cols * rows <= 10000) {
-      for (let gx = gxMin; gx < gxMax; gx += tile) {
-        for (let gz = gzMin; gz < gzMax; gz += tile) {
-          const ix = Math.round(gx / tile), iz = Math.round(gz / tile);
-          ctx.fillStyle = ((ix + iz) & 1) === 0 ? "#20232b" : "#1a1d24";
-          const lx = Math.max(gx, a.cx - a.hx), rx = Math.min(gx + tile, a.cx + a.hx);
+    const colMin = Math.floor(Math.max(a.cx - a.hx, visMinX) / tile);
+    const colMax = Math.ceil(Math.min(a.cx + a.hx, visMaxX) / tile);
+    const rowMin = Math.floor(Math.max(a.cz - a.hz, visMinZ) / tile);
+    const rowMax = Math.ceil(Math.min(a.cz + a.hz, visMaxZ) / tile);
+    const cols = Math.max(0, colMax - colMin);
+    const rows = Math.max(0, rowMax - rowMin);
+    if (cols > 0 && rows > 0 && cols * rows <= 10000) {
+      for (let ix = colMin; ix < colMax; ix++) {
+        const gx = ix * tile;
+        const lx = Math.max(gx, a.cx - a.hx), rx = Math.min(gx + tile, a.cx + a.hx);
+        if (rx <= lx) continue;
+        for (let iz = rowMin; iz < rowMax; iz++) {
+          const gz = iz * tile;
           const bz = Math.max(gz, a.cz - a.hz), tz = Math.min(gz + tile, a.cz + a.hz);
-          if (rx <= lx || tz <= bz) continue;
+          if (tz <= bz) continue;
+          ctx.fillStyle = ((ix + iz) & 1) === 0 ? "#20232b" : "#1a1d24";
           const [sx, sy] = this.toScreen(lx, tz);
           ctx.fillRect(sx, sy, (rx - lx) * ppu + 0.5, (tz - bz) * ppu + 0.5);
         }
@@ -1309,16 +1349,36 @@ function setStatus(msg) {
   document.getElementById("globalStatus").textContent = msg;
 }
 
+function seekPaneToTime(p, targetTime) {
+  if (!p || !p.data || !p.data.frames.length) return;
+  const t = clamp(targetTime, 0, p.data.duration);
+  p.playTime = t;
+  p.idx = findFrameIndexByTime(p.data, t);
+  p.scrub.value = String(p.idx);
+  try {
+    p.updateHud();
+  } catch (err) {
+    setStatus(`HUD error (${p.side}): ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
 function stepPanes(delta) {
   const L = state.panes.L, R = state.panes.R;
-  if (state.opts.sync && L.data && R.data) {
-    const dt = delta * 0.2;
-    state.syncTime = clamp(state.syncTime + dt, 0, Math.max(L.data.duration, R.data.duration));
-    L.idx = findFrameIndexByTime(L.data, state.syncTime);
-    R.idx = findFrameIndexByTime(R.data, state.syncTime);
-    L.scrub.value = String(L.idx);
-    R.scrub.value = String(R.idx);
-    L.updateHud(); R.updateHud(); renderAll(); updateDelta();
+  if (state.opts.sync) {
+    const loaded = [L, R].filter((p) => p.data);
+    if (!loaded.length) return;
+    const maxDur = Math.max(...loaded.map((p) => p.data.duration));
+    if (loaded.length === 1) {
+      const only = loaded[0];
+      const nextIdx = clamp(only.idx + delta, 0, only.data.frames.length - 1);
+      state.syncTime = only.data.frames[nextIdx].sim_t;
+      seekPaneToTime(only, state.syncTime);
+    } else {
+      state.syncTime = clamp(state.syncTime + delta * 0.2, 0, maxDur);
+      for (const p of loaded) seekPaneToTime(p, state.syncTime);
+    }
+    renderAll();
+    updateDelta();
     return;
   }
   if (L.data) L.setIndex(L.idx + delta, false);
@@ -1326,51 +1386,50 @@ function stepPanes(delta) {
 }
 
 function loop(ts) {
-  if (!state.lastTs) state.lastTs = ts;
-  const dtWall = Math.min(0.1, (ts - state.lastTs) / 1000);
-  state.lastTs = ts;
-  if (state.playing) {
-    const L = state.panes.L, R = state.panes.R;
-    if (state.opts.sync) {
-      const maxDur = Math.max(L.data ? L.data.duration : 0, R.data ? R.data.duration : 0);
-      if (maxDur > 0) {
-        state.syncTime += dtWall * state.speed;
-        if (state.syncTime >= maxDur) {
-          state.syncTime = maxDur;
+  try {
+    if (!state.lastTs) state.lastTs = ts;
+    const dtWall = Math.min(0.1, (ts - state.lastTs) / 1000);
+    state.lastTs = ts;
+    if (state.playing) {
+      const L = state.panes.L, R = state.panes.R;
+      if (state.opts.sync) {
+        const maxDur = Math.max(L.data ? L.data.duration : 0, R.data ? R.data.duration : 0);
+        if (maxDur > 0) {
+          state.syncTime += dtWall * state.speed;
+          if (state.syncTime >= maxDur) {
+            state.syncTime = maxDur;
+            state.playing = false;
+            document.getElementById("btnPlay").textContent = "Play";
+          }
+          for (const p of [L, R]) {
+            if (p.data) seekPaneToTime(p, state.syncTime);
+          }
+          renderAll();
+          updateDelta();
+        }
+      } else {
+        let anyActive = false;
+        for (const p of [L, R]) {
+          if (!p.data || p.data.duration <= 0) continue;
+          if (p.playTime < p.data.duration) {
+            const nextT = Math.min(p.data.duration, p.playTime + dtWall * state.speed);
+            if (nextT < p.data.duration) anyActive = true;
+            seekPaneToTime(p, nextT);
+          }
+        }
+        if (!anyActive && (L.data || R.data)) {
           state.playing = false;
           document.getElementById("btnPlay").textContent = "Play";
-        }
-        for (const p of [L, R]) {
-          if (!p.data) continue;
-          p.playTime = clamp(state.syncTime, 0, p.data.duration);
-          p.idx = findFrameIndexByTime(p.data, p.playTime);
-          p.scrub.value = String(p.idx);
-          p.updateHud();
         }
         renderAll();
         updateDelta();
       }
-    } else {
-      let anyActive = false;
-      for (const p of [L, R]) {
-        if (!p.data || p.data.duration <= 0) continue;
-        if (p.playTime < p.data.duration) {
-          p.playTime = Math.min(p.data.duration, p.playTime + dtWall * state.speed);
-          if (p.playTime < p.data.duration) anyActive = true;
-          p.idx = findFrameIndexByTime(p.data, p.playTime);
-          p.scrub.value = String(p.idx);
-          p.updateHud();
-        }
-      }
-      if (!anyActive && (L.data || R.data)) {
-        state.playing = false;
-        document.getElementById("btnPlay").textContent = "Play";
-      }
-      renderAll();
-      updateDelta();
     }
+  } catch (err) {
+    setStatus(`Playback error: ${err && err.message ? err.message : String(err)}`);
+  } finally {
+    requestAnimationFrame(loop);
   }
-  requestAnimationFrame(loop);
 }
 
 window.addEventListener("DOMContentLoaded", () => {

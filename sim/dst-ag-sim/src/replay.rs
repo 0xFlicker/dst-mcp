@@ -342,7 +342,10 @@ pub fn load_human_demo_jsonl(path: &Path) -> Result<Vec<DemoFrame>, String> {
             Some(p) => p,
             None => continue,
         };
-        let sim_t = val.get_f32("sim_t").or_else(|| val.get_f32("t")).unwrap_or(0.0);
+        let sim_t = val
+            .get_f32("sim_t")
+            .or_else(|| val.get_f32("t"))
+            .ok_or_else(|| format!("{}:{}: missing finite 'sim_t'/'t'", path.display(), ln + 1))?;
         let px = match p.get_f32("x") {
             Some(v) => v,
             None => continue,
@@ -465,28 +468,36 @@ pub fn load_heuristic_trace_json(path: &Path) -> Result<HeuristicTrace, String> 
         let in_light = s
             .get_bool("in_light")
             .ok_or_else(|| format!("{}: sample[{idx}] missing boolean 'in_light'", path.display()))?;
-        let mino_dead = s.get_bool("mino_dead").unwrap_or(false);
+        let mino_dead = match s.get("mino_dead") {
+            None | Some(json::Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                format!("{}: sample[{idx}] invalid boolean 'mino_dead'", path.display())
+            })?,
+        };
         let mino_dist = if mino_dead {
             s.get_f32("mino_dist").unwrap_or(0.0)
         } else {
             s.get_f32("mino_dist").unwrap_or(f32::NAN)
         };
-        let hats = match s.get("hats") {
-            None | Some(json::Value::Null) => None,
-            Some(v) => {
-                let n = v.as_f64().ok_or_else(|| {
-                    format!("{}: sample[{idx}] invalid 'hats' value", path.display())
-                })?;
-                if !n.is_finite() || n < 0.0 || n > (u32::MAX as f64) {
-                    return Err(format!("{}: sample[{idx}] out-of-range 'hats' value", path.display()));
+        let parse_opt_u32 = |key: &str| -> Result<Option<u32>, String> {
+            match s.get(key) {
+                None | Some(json::Value::Null) => Ok(None),
+                Some(v) => {
+                    let n = v.as_f64().ok_or_else(|| {
+                        format!("{}: sample[{idx}] invalid '{key}' value", path.display())
+                    })?;
+                    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > (u32::MAX as f64) {
+                        return Err(format!(
+                            "{}: sample[{idx}] non-integral or out-of-range '{key}' value ({n})",
+                            path.display()
+                        ));
+                    }
+                    Ok(Some(n as u32))
                 }
-                Some(n as u32)
             }
         };
-        let attempts = match s.get("attempts") {
-            None | Some(json::Value::Null) => 0,
-            Some(v) => v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0) as u32,
-        };
+        let hats = parse_opt_u32("hats")?;
+        let attempts = parse_opt_u32("attempts")?.unwrap_or(0);
         samples.push(HeuristicSample {
             t_sec,
             hp: req_f32("hp")?,

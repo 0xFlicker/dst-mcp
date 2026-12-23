@@ -16,7 +16,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0xece8_8a6e_d6b8_e6b8;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x248c_ea48_e772_0706;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x37c0_dcf4_226d_1307;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -129,7 +129,17 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(AG_PHASE2_HP, 6_000.0);
     assert_eq!(AG_WALK_SPEED, 5.0);
     assert_eq!(AG_CHARGE_SPEED, 17.0);
-    assert_eq!(AG_LEAP_LOCK_SECS, 1.00);
+    assert_eq!(AG_CHARGE_HIT_RADIUS, 4.10);
+    assert_eq!(AG_PAW_LOOP_TICKS, 44);
+    assert_eq!(AG_MELEE_HIT_TICKS, 16);
+    assert_eq!(AG_MELEE_DUR_TICKS, 26);
+    assert_eq!(AG_STUN_PRE_TICKS, 6);
+    assert_eq!(AG_STUN_PST_TICKS, 41);
+    assert_eq!(AG_LEAP_LOCK_TICKS, 30);
+    assert_eq!(AG_LEAP_LAUNCH_TICKS, 45);
+    assert_eq!(AG_LEAP_AIR_TICKS, 14);
+    assert_eq!(AG_LEAP_RING2_START_TICK, 8);
+    assert_eq!(AG_LEAP_RING2_END_TICK, 12);
     assert_eq!(AG_LEAP_OVERSHOOT, 2.00);
     assert_eq!(AG_LEAP_RING1_RADIUS, 4.00);
     assert_eq!(AG_LEAP_RING2_RADIUS, 5.35);
@@ -229,6 +239,39 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(env_c.ag.column_stuns, 1, "Charge into permanent pillar must stun AG!");
     assert!(env_c.arena.pillars[0].cooldown > 0.0, "Slammed pillar must enter recentlycharged cooldown!");
     assert!(env_c.arena.pillars.len() > pillars_before, "Permanent pillar slam must spawn falling cave-in!");
+
+    // 3b. Unobstructed charge hit radius boundary: immediately inside (4.05u) vs outside (4.20u) of 4.1u (F-019).
+    let mut env_hit = ArenaEnv::new(cfg.clone(), 12);
+    env_hit.arena.pillars.clear();
+    env_hit.ag.x = -640.0;
+    env_hit.ag.z = 562.0;
+    env_hit.ag.state = AgState::Charge;
+    env_hit.ag.charge_dx = 1.0;
+    env_hit.ag.charge_dz = 0.0;
+    env_hit.ag.charge_dur = 0.2;
+    env_hit.player.x = -640.0 + AG_CHARGE_SPEED * DT + 4.05; // exact post-tick dist 4.05 <= 4.10
+    env_hit.player.z = 562.0;
+    env_hit.player.glow_rem = 55.0;
+    env_hit.player.update_lighting(&env_hit.arena);
+    env_hit.step_single_tick();
+    assert_eq!(env_hit.ag.state, AgState::Walk, "Charge inside 4.1u must hit and end charge!");
+    assert!((150.0 - env_hit.player.hp - 20.0).abs() < 0.1, "Charge hit must deal 20 HP armored!");
+
+    let mut env_miss = ArenaEnv::new(cfg.clone(), 12);
+    env_miss.arena.pillars.clear();
+    env_miss.ag.x = -640.0;
+    env_miss.ag.z = 562.0;
+    env_miss.ag.state = AgState::Charge;
+    env_miss.ag.charge_dx = 1.0;
+    env_miss.ag.charge_dz = 0.0;
+    env_miss.ag.charge_dur = 0.2;
+    env_miss.player.x = -640.0 + AG_CHARGE_SPEED * DT + 4.20; // exact post-tick dist 4.20 > 4.10
+    env_miss.player.z = 562.0;
+    env_miss.player.glow_rem = 55.0;
+    env_miss.player.update_lighting(&env_miss.arena);
+    env_miss.step_single_tick();
+    assert_eq!(env_miss.ag.state, AgState::Charge, "Charge outside 4.1u must NOT hit Wilson!");
+    assert_eq!(env_miss.player.hp, 150.0);
 
     // 4. Wilson Frame-8 hit & Frame-13 `chainattack_cb` `next_swing_target` (does NOT clobber current target!).
     let mut env_w = ArenaEnv::new(cfg.clone(), 13);
@@ -415,6 +458,24 @@ fn truth_gate_5_terminal_once_alive_mask_and_determinism() {
     let mut p_ag = base.clone();
     p_ag.ag.atk_cd = 9.0;
     assert_ne!(h0, p_ag.state_hash(), "state_hash must cover AG timers");
+    let mut p_dmg = base.clone();
+    p_dmg.ag.total_damage_taken = 42.0;
+    assert_ne!(h0, p_dmg.state_hash(), "state_hash must cover AG total_damage_taken");
+    let mut p_dash = base.clone();
+    let mut ds = Shadow::spawn(77, ShadowKind::RuinsNightmare, -634.0, 562.0);
+    ds.dash_rem = 0.2;
+    ds.dash_dx = 1.0;
+    ds.dash_dz = 0.0;
+    p_dash.shadows.push(ds);
+    let h_dash_pos = p_dash.state_hash();
+    p_dash.shadows[0].dash_dx = -1.0;
+    assert_ne!(h_dash_pos, p_dash.state_hash(), "state_hash must cover shadow dash_dx/dash_dz");
+    let mut p_cfg = base.clone();
+    p_cfg.config.max_ticks += 30;
+    assert_ne!(h0, p_cfg.state_hash(), "state_hash must cover SimConfig.max_ticks");
+    let mut p_lat = base.clone();
+    p_lat.latency = LatencyQueue::new(LatencyConfig::fixed_ms(220.0), &mut p_lat.rng.clone());
+    assert_ne!(h0, p_lat.state_hash(), "state_hash must cover latency config / episode mean");
 }
 
 // ---------------------------------------------------------------------------
@@ -433,33 +494,97 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
         "engine_fingerprint changed! Update PINNED_ENGINE_FINGERPRINT only alongside a deliberate tuning bump."
     );
 
-    // Fixed reset observation fixture values.
-    let env = ArenaEnv::new(SimConfig::default(), 1);
+    // Populated deterministic observation fixture covering ALL 6 feature groups (F-009).
+    let mut env = ArenaEnv::new(SimConfig::default(), 1);
+    env.player.x = -634.0;
+    env.player.z = 562.0;
+    env.player.hands = HandItem::Hambat;
+    env.player.glow_rem = 45.0;
+    env.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -632.0, z: 562.0 });
+    env.player.update_lighting(&env.arena);
+    env.ag.x = -624.0;
+    env.ag.z = 562.0;
+    env.ag.phase2 = true;
+    env.ag.state = AgState::JumpAtkPre;
+    env.ag.leap_locked = true;
+    env.ag.leap_tx = -630.0;
+    env.ag.leap_tz = 564.0;
+    let sid = env.arena.alloc_id();
+    let mut s_fix = Shadow::spawn(sid, ShadowKind::Terrorbeak, -631.0, 562.0);
+    s_fix.attacking = true;
+    s_fix.atk_elapsed = 0.6;
+    env.shadows.push(s_fix);
+    let tid = env.arena.alloc_id();
+    env.tentacles.push(dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(tid, -634.0, 565.0));
     let obs = env.observe();
     assert_eq!(obs.len(), 156);
-    assert!((obs[0] - 1.0).abs() < 1e-5); // 150/150 HP
+    // Group 1: Wilson [0..36]
+    assert!((obs[0] - 1.0).abs() < 1e-5);
     assert!((obs[1] - 148.0 / 150.0).abs() < 1e-5);
     assert!((obs[2] - 36.0 / 200.0).abs() < 1e-5);
-    assert_eq!(obs[12], 1.0); // Lantern equipped
+    assert_eq!(obs[11], 1.0); // Hambat equipped
+    assert_eq!(obs[12], 0.0); // Lantern dropped
+    assert!((obs[10] - 0.75).abs() < 1e-5); // glow_rem 45/60
+    assert!(obs[28] > 0.0 && obs[30] > 0.0); // clearance_8dir populated
+    // Group 2: AG [36..59]
     assert_eq!(obs[36], 1.0); // AG visible
-    assert_eq!(obs[45], 0.0); // Not idle (walk_loop slot 46 = 1.0)
-    assert_eq!(obs[46], 1.0);
+    assert!((obs[37] - 10.0 / 25.0).abs() < 1e-5); // ag.rx
+    assert_eq!(obs[44], 1.0); // phase2
+    assert_eq!(obs[45 + 8], 1.0); // JumpAtkPre onehot
+    assert!((obs[57] - 4.0 / 25.0).abs() < 1e-5); // leap_tx rel
+    assert!((obs[58] - 2.0 / 25.0).abs() < 1e-5); // leap_tz rel
+    // Group 3: Pillars [59..95]
+    assert_eq!(obs[59], 1.0); // pillar 0 present
+    assert_eq!(obs[62], 1.0); // permanent
+    assert_eq!(obs[64], 1.0); // barrier
+    // Group 4: Shadows [95..131]
+    assert_eq!(obs[95], 1.0); // shadow 0 present
+    assert!((obs[96] - 3.0 / 25.0).abs() < 1e-5); // shadow rx
+    assert_eq!(obs[98], 1.0); // Terrorbeak flag
+    assert_eq!(obs[100], 1.0); // attacking
+    assert!((obs[101] - 0.3).abs() < 1e-5); // atk_elapsed 0.6/2.0
+    assert_eq!(obs[102], 1.0); // can_hit / visible
+    // Group 5: Tentacles [131..147]
+    assert_eq!(obs[131], 1.0); // tentacle 0 present
+    assert!((obs[133] - 3.0 / 25.0).abs() < 1e-5); // tentacle rz
+    // Group 6: Lights [147..156]
+    assert_eq!(obs[147], 1.0); // dropped lantern present
+    assert!((obs[148] - 2.0 / 25.0).abs() < 1e-5); // lantern rx
+    assert!(obs[152] > 0.05); // flower 1 radius populated
 
-    // Verify Lag-Comp-OFF RTT queue delivery tick & strict FIFO ordering under jitter collisions.
+    // Verify Lag-Comp-OFF RTT queue delivery tick & strict FIFO ordering under jitter inversions.
     let mut rng = Rng::seed(2026);
-    let lq = LatencyQueue::new(LatencyConfig::default(), &mut rng);
+    let mut lq_jit = LatencyQueue::new(LatencyConfig::default(), &mut rng);
     for _ in 0..100 {
-        let d = lq.sample_delay_ticks(&mut rng);
+        let d = lq_jit.sample_delay_ticks(&mut rng);
         assert!((4..=8).contains(&d), "Expected 150-250ms RTT delay in [4, 8] ticks, got {d}");
     }
-    let mut lq_fixed = LatencyQueue::new(LatencyConfig::fixed_ms(180.0), &mut rng); // 5 ticks
-    lq_fixed.push(10, PolicyAction::new(1, VerbAction::AttackAg), &mut rng);
-    lq_fixed.push(10, PolicyAction::new(2, VerbAction::EquipHambat), &mut rng);
-    assert!(lq_fixed.drain_ready(14).is_empty(), "Must NOT deliver before scheduled tick 15!");
-    let got = lq_fixed.drain_ready(15);
-    assert_eq!(got.len(), 2, "Both commands must deliver at tick 15!");
-    assert_eq!(got[0].verb, VerbAction::AttackAg, "FIFO order must be preserved!");
-    assert_eq!(got[1].verb, VerbAction::EquipHambat);
+    // Find an RNG seed where delay(1st) > delay(2nd) so last_deliver_tick clamping is actually exercised.
+    let mut found_inversion = false;
+    for s in 1..200u64 {
+        let mut r_probe = Rng::seed(s);
+        let q_probe = LatencyQueue::new(LatencyConfig::default(), &mut r_probe);
+        let d1 = q_probe.sample_delay_ticks(&mut r_probe);
+        let d2 = q_probe.sample_delay_ticks(&mut r_probe);
+        if d1 > d2 {
+            let mut r_run = Rng::seed(s);
+            lq_jit = LatencyQueue::new(LatencyConfig::default(), &mut r_run);
+            lq_jit.push(10, PolicyAction::new(1, VerbAction::AttackAg), &mut r_run);
+            lq_jit.push(10, PolicyAction::new(2, VerbAction::EquipHambat), &mut r_run);
+            let pending: Vec<_> = lq_jit.iter_pending().collect();
+            assert_eq!(pending.len(), 2);
+            assert_eq!(pending[0].0, 10 + d1);
+            assert_eq!(pending[1].0, 10 + d1, "Jitter inversion must clamp 2nd deadline to 1st!");
+            assert!(lq_jit.drain_ready(10 + d1 - 1).is_empty());
+            let got = lq_jit.drain_ready(10 + d1);
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0].verb, VerbAction::AttackAg);
+            assert_eq!(got[1].verb, VerbAction::EquipHambat);
+            found_inversion = true;
+            break;
+        }
+    }
+    assert!(found_inversion, "Expected to exercise jitter inversion FIFO clamping!");
 }
 
 // ---------------------------------------------------------------------------
@@ -547,12 +672,16 @@ fn mechanics_and_safety_regressions() {
     assert!(hit.is_some());
     assert!(!rn.attacking && rn.dash_rem == 0.0 && rn.cooldown >= BEAK_ATK_COOLDOWN - 1e-4);
 
-    // 6. Clearance ray detects pillar centered beyond max_dist whose near surface intersects (F-015).
+    // 6. Clearance ray detects forward pillar centered beyond max_dist (F-015) and ignores rearward off-axis pillar (F-026).
     let mut ac = Arena::world7(&mut Rng::seed(1), 0.0);
     ac.pillars.clear();
     ac.pillars.push(dst_ag_sim::arena::Pillar::permanent_pillar(1, -624.0, 562.1)); // 21u East of -645.0
     let c = ac.clearance_along(-645.0, 562.1, 1.0, 0.0, 20.0);
     assert!((c - (21.0 - PILLAR_PERM_PLAYER_CLEAR)).abs() < 0.05, "Expected near-surface clip ~18.15u, got {c}");
+    ac.pillars.clear();
+    ac.pillars.push(dst_ag_sim::arena::Pillar::permanent_pillar(2, -636.0, 564.1)); // offset (-2.0, +2.1) behind (-634.0, 562.0)
+    let c_rear = ac.clearance_along(-634.0, 562.0, 1.0, 0.0, 15.0);
+    assert!(c_rear > 14.0, "Rearward off-axis pillar must NOT block forward clearance (got {c_rear})");
 
     // 7. JSON parser rejects deep nesting, leading zeros, overflowing exponents & f32 narrowing overflow (F-002, F-017).
     let deep_arr = format!("{}{}", "[".repeat(128), "]".repeat(128));
@@ -564,4 +693,65 @@ fn mechanics_and_safety_regressions() {
     assert!(json::parse("1e309").is_err());
     let huge = json::parse("1e40").expect("valid finite f64");
     assert!(huge.as_f32().is_none(), "f64 overflowing f32 must return None!");
+
+    // 8. Baseline out-of-range shadow punish (5.0u) pursues and hits instead of cancelling with HOLD (F-027).
+    let mut bcfg = SimConfig::default();
+    bcfg.latency = LatencyConfig::fixed_ms(180.0);
+    let mut eb = ArenaEnv::new(bcfg, 33);
+    eb.arena.pillars.clear();
+    eb.player.x = -634.0;
+    eb.player.z = 562.0;
+    eb.player.hands = HandItem::Hambat;
+    eb.player.glow_rem = 55.0;
+    eb.player.update_lighting(&eb.arena);
+    eb.ag.x = -648.0;
+    eb.ag.z = 576.0;
+    eb.ag.state = AgState::Walk;
+    eb.ag.atk_cd = 99.0;
+    let bsid = eb.arena.alloc_id();
+    let mut bs = Shadow::spawn(bsid, ShadowKind::CrawlingHorror, -629.0, 562.0); // 5.0u East
+    bs.attacking = true;
+    bs.atk_elapsed = 0.55;
+    bs.atk_impact_done = true;
+    eb.shadows.push(bs);
+    let mut bbot = ScriptedBaseline::new();
+    let mut hit_shadow = false;
+    let mut bobs = eb.observe();
+    for _ in 0..18 {
+        let (act, _why) = bbot.act(&bobs);
+        // Freeze shadow at 5.0u so test exercises pursuit-to-hit cleanly.
+        if !eb.shadows.is_empty() {
+            eb.shadows[0].x = -629.0;
+            eb.shadows[0].z = 562.0;
+            eb.shadows[0].attacking = true;
+            eb.shadows[0].atk_elapsed = 0.55;
+            eb.shadows[0].atk_impact_done = true;
+        }
+        bobs = eb.step(act).obs;
+        if eb.shadows.is_empty() || eb.shadows[0].hp < CRAWLER_MAX_HP {
+            hit_shadow = true;
+            break;
+        }
+    }
+    assert!(hit_shadow, "Baseline must pursue and hit a 5.0u shadow instead of cancelling with HOLD!");
+
+    // 9. Heuristic trace loader rejects fractional/invalid counters and non-bool mino_dead (F-018).
+    let tmp_dir = std::env::temp_dir();
+    let write_tmp = |name: &str, body: &str| {
+        let p = tmp_dir.join(format!("dst_ag_sim_test_{name}_{}.json", std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let p_frac = write_tmp("hats_frac", r#"{"samples":[{"t":0,"hp":100,"hunger":100,"sanity":50,"px":0,"pz":0,"in_light":true,"hats":1.9}]}"#);
+    assert!(dst_ag_sim::replay::load_heuristic_trace_json(&p_frac).is_err());
+    let _ = std::fs::remove_file(&p_frac);
+    let p_att = write_tmp("att_bad", r#"{"samples":[{"t":0,"hp":100,"hunger":100,"sanity":50,"px":0,"pz":0,"in_light":true,"attempts":"bad"}]}"#);
+    assert!(dst_ag_sim::replay::load_heuristic_trace_json(&p_att).is_err());
+    let _ = std::fs::remove_file(&p_att);
+    let p_md = write_tmp("md_bad", r#"{"samples":[{"t":0,"hp":100,"hunger":100,"sanity":50,"px":0,"pz":0,"in_light":true,"mino_dead":"no"}]}"#);
+    assert!(dst_ag_sim::replay::load_heuristic_trace_json(&p_md).is_err());
+    let _ = std::fs::remove_file(&p_md);
+    let p_ok = write_tmp("opt_ok", r#"{"samples":[{"t":0,"hp":100,"hunger":100,"sanity":50,"px":0,"pz":0,"in_light":true}]}"#);
+    assert!(dst_ag_sim::replay::load_heuristic_trace_json(&p_ok).is_ok());
+    let _ = std::fs::remove_file(&p_ok);
 }

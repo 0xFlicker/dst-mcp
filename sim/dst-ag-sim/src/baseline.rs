@@ -50,6 +50,8 @@ pub struct ScriptedBaseline {
     drop_lantern_cd: f32,
     shadow_atk_cd: f32,
     shadow_swing_hold: f32,
+    shadow_pursue_rem: f32,
+    shadow_pursue_beak: bool,
     dropped_in_flight: bool,
     last_ag_dir: (f32, f32),
     /// Client-side position anchored to observed permanent `pillar_ruins` (zero drift).
@@ -121,6 +123,7 @@ impl ScriptedBaseline {
         self.drop_lantern_cd = (self.drop_lantern_cd - ACTION_DT).max(0.0);
         self.shadow_atk_cd = (self.shadow_atk_cd - ACTION_DT).max(0.0);
         self.shadow_swing_hold = (self.shadow_swing_hold - ACTION_DT).max(0.0);
+        self.shadow_pursue_rem = (self.shadow_pursue_rem - ACTION_DT).max(0.0);
         self.pillar_cds.retain(|&(_, _, until)| until > self.elapsed_t);
 
         let holding_swing = obs[7] > 0.5;
@@ -739,13 +742,13 @@ impl ScriptedBaseline {
                 && !lan_ground
                 && !self.dropped_in_flight
                 && self.drop_lantern_cd <= 0.0;
-            if ag_dist > 3.55 {
-                if want_drop && ag_dist <= 4.35 {
+            if ag_dist > 3.80 {
+                if want_drop && ag_dist <= 5.4 {
                     self.dropped_in_flight = true;
                     self.drop_lantern_cd = 0.5;
                     return (PolicyAction::new(steer(ag_rx, ag_rz, 0.0), VerbAction::DropLantern), "drop_lantern_closing");
                 }
-                if !holding_hambat && (stationary_lit || self.dropped_in_flight) && ag_dist <= 4.35 {
+                if !holding_hambat && (stationary_lit || self.dropped_in_flight) && ag_dist <= 4.9 {
                     return (PolicyAction::new(steer(ag_rx, ag_rz, 0.0), VerbAction::EquipHambat), "equip_bat_closing");
                 }
                 if !holding_lantern && !stationary_lit && !lan_ground && !self.dropped_in_flight && lantern_pct > 0.01 {
@@ -796,7 +799,24 @@ impl ScriptedBaseline {
             return (PolicyAction::new(0, VerbAction::AttackAg), "punish_stun");
         }
 
-        // 11. Finish in-flight shadow punish swing (outside paw/charge/leap/stun).
+        // 11. Finish in-flight shadow punish swing (or continue explicit pursuit until swing starts;
+        //     never emit HOLD while pursuing an out-of-range shadow or STOP cancels pending_shadow_target).
+        if self.shadow_pursue_rem > 0.0 {
+            if holding_swing {
+                self.shadow_pursue_rem = 0.0;
+                self.shadow_swing_hold = 0.45;
+                return (PolicyAction::HOLD, "finish_shadow_swing");
+            }
+            if ag_dist >= 9.5 && !lan_ground {
+                let v = if self.shadow_pursue_beak {
+                    VerbAction::AttackNearestBeak
+                } else {
+                    VerbAction::AttackNearestCrawler
+                };
+                return (PolicyAction::new(0, v), "pursue_shadow_window");
+            }
+            self.shadow_pursue_rem = 0.0;
+        }
         if self.shadow_swing_hold > 0.0 {
             return (PolicyAction::HOLD, "finish_shadow_swing");
         }
@@ -840,14 +860,22 @@ impl ScriptedBaseline {
                     return (PolicyAction::new(0, VerbAction::EquipHambat), "equip_bat_sh");
                 }
                 if holding_hambat {
-                    self.shadow_atk_cd = 0.65;
-                    self.shadow_swing_hold = 0.45;
                     let v = if sh.beak {
                         VerbAction::AttackNearestBeak
                     } else {
                         VerbAction::AttackNearestCrawler
                     };
-                    return (PolicyAction::new(0, v), "punish_shadow_window");
+                    self.shadow_atk_cd = 0.65;
+                    if sh.dist <= 4.35 {
+                        self.shadow_swing_hold = 0.45;
+                        self.shadow_pursue_rem = 0.0;
+                        return (PolicyAction::new(0, v), "punish_shadow_window");
+                    }
+                    // Out-of-range target (4.35..=5.5u): keep explicit pursuit alive until swing starts.
+                    self.shadow_swing_hold = 0.0;
+                    self.shadow_pursue_rem = 0.55;
+                    self.shadow_pursue_beak = sh.beak;
+                    return (PolicyAction::new(0, v), "pursue_shadow_window");
                 }
             }
             // Never walk into a Crawler's face just to stop and get smacked (`approach_bait_sh` / `bait_shadow_swing`)!

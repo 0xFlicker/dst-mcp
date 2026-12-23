@@ -186,11 +186,20 @@ impl ArenaEnv {
             mix_u64(w);
         }
         mix_u64(self.latency.last_deliver_tick());
+        mix_f32(&mut mix_u64, self.latency.episode_mean_ms());
+        let lcfg = self.latency.config();
+        mix_f32(&mut mix_u64, lcfg.mean_ms);
+        mix_f32(&mut mix_u64, lcfg.jitter_ms);
+        mix_f32(&mut mix_u64, lcfg.min_ms);
+        mix_f32(&mut mix_u64, lcfg.max_ms);
         mix_u64(self.latency.pending_len() as u64);
         for (dtk, mv, v) in self.latency.iter_pending() {
             mix_u64(dtk);
             mix_u64(((mv as u64) << 8) | v as u64);
         }
+        mix_u64(self.config.max_ticks as u64);
+        mix_u64(((self.config.randomize as u64) << 1) | self.config.spawn_ruins_nightmare as u64);
+        mix_f32(&mut mix_u64, self.config.pillar_jitter);
         mix_f32(&mut mix_u64, self.shadow_spawn_cd);
         mix_f32(&mut mix_u64, self.tentacle_ambient_cd);
         mix_f32(&mut mix_u64, self.reward_damage_paid);
@@ -267,6 +276,7 @@ impl ArenaEnv {
         mix_f32(&mut mix_u64, a.leap_tz);
         mix_u64(((a.ring2_active as u64) << 1) | a.ring2_hit_done as u64);
         mix_u64(a.ring2_elapsed_ticks as u64);
+        mix_f32(&mut mix_u64, a.total_damage_taken);
 
         // Arena pillars
         mix_u64(self.arena.next_entity_id as u64);
@@ -294,6 +304,9 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, s.atk_elapsed);
             mix_f32(&mut mix_u64, s.cooldown);
             mix_f32(&mut mix_u64, s.dash_rem);
+            mix_f32(&mut mix_u64, s.dash_dx);
+            mix_f32(&mut mix_u64, s.dash_dz);
+            mix_f32(&mut mix_u64, s.rot_rad);
         }
         mix_u64(self.tentacles.len() as u64);
         for t in &self.tentacles {

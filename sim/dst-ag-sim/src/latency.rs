@@ -143,6 +143,10 @@ impl LatencyQueue {
         self.episode_mean_ms
     }
 
+    pub fn config(&self) -> &LatencyConfig {
+        &self.cfg
+    }
+
     pub fn sample_delay_ticks(&self, rng: &mut Rng) -> u64 {
         let ms = if self.cfg.jitter_ms > 0.0 {
             (self.episode_mean_ms + rng.range_f32(-self.cfg.jitter_ms, self.cfg.jitter_ms))
