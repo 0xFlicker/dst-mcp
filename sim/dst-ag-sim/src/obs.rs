@@ -3,10 +3,11 @@
 
 use crate::arena::{dist, Arena};
 use crate::config::{
-    CHEST_INTERACT_RANGE, ENTITY_OBS_RANGE, LANTERN_FULL_SECS, MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS,
+    AG_OBS_RANGE, CHEST_INTERACT_RANGE, ENTITY_OBS_RANGE, LANTERN_FULL_SECS, MOVE_ACTIONS, OBS_DIM,
+    VERB_ACTIONS,
 };
 use crate::guardian::{AgState, AncientGuardian};
-use crate::player::{HandItem, Player};
+use crate::player::{HandItem, Player, ShortActionKind};
 use crate::shadows::{Shadow, ShadowKind, Tentacle, TentacleState};
 use crate::spiders::Spider;
 
@@ -57,10 +58,11 @@ pub fn build_action_mask(
     verb_ok[0] = true; // NONE
     let ag_fire = ag.fire_pos();
     // Share exact attack eligibility with `lib.rs::issue_attack_target` (busy check, cooldown or active chaining,
-    // client visibility, and shared `ENTITY_OBS_RANGE` for shadows/spiders).
+    // client visibility, and shared `AG_OBS_RANGE` / `ENTITY_OBS_RANGE`).
     let can_attack = !player.is_busy() && (player.swing_active || player.swing_cd <= 0.0);
     verb_ok[1] = can_attack
         && ag.state != AgState::Dead
+        && dist(player.x, player.z, ag.x, ag.z) <= AG_OBS_RANGE
         && player.can_see_point(arena, ag_fire, ag.x, ag.z);
     verb_ok[2] = can_attack
         && shadows.iter().any(|s| {
@@ -74,16 +76,21 @@ pub fn build_action_mask(
                 && dist(player.x, player.z, s.x, s.z) <= ENTITY_OBS_RANGE
                 && player.can_see_point(arena, ag_fire, s.x, s.z)
         });
-    verb_ok[4] = player.has_hambat && player.hands != HandItem::Hambat;
-    verb_ok[5] = player.has_lantern_carried
+    // F-011: Equipment/lantern changes are rejected during `throw_keep_equip` (`TossTorch`) so they
+    // cannot cancel throw recovery early.
+    let in_toss = matches!(player.short_action, Some(ShortActionKind::TossTorch { .. }));
+    verb_ok[4] = !in_toss && player.has_hambat && player.hands != HandItem::Hambat;
+    verb_ok[5] = !in_toss
+        && player.has_lantern_carried
         && player.lantern_fuel > 0.0
         && player.hands != HandItem::Lantern;
-    verb_ok[6] = player.torch_cnt() > 0 && player.hands != HandItem::Torch;
-    verb_ok[7] = player.has_lantern_carried && player.ground_lantern.is_none();
-    verb_ok[8] = player
-        .ground_lantern
-        .as_ref()
-        .map_or(false, |gl| dist(player.x, player.z, gl.x, gl.z) <= 3.2);
+    verb_ok[6] = !in_toss && player.torch_cnt() > 0 && player.hands != HandItem::Torch;
+    verb_ok[7] = !in_toss && player.has_lantern_carried && player.ground_lantern.is_none();
+    verb_ok[8] = !in_toss
+        && player
+            .ground_lantern
+            .as_ref()
+            .map_or(false, |gl| dist(player.x, player.z, gl.x, gl.z) <= 3.2);
     let can_item_act = !player.is_busy() && !player.swing_active;
     verb_ok[9] = can_item_act && player.glow_cnt > 0;
     verb_ok[10] = can_item_act && player.blue_cnt > 0;
@@ -173,7 +180,7 @@ pub fn build_obs(
 
     // 2. Ancient Guardian (23 floats: indices 36..59)
     let gd = dist(px, pz, ag.x, ag.z);
-    let ag_visible = gd <= 48.0;
+    let ag_visible = gd <= AG_OBS_RANGE;
     if ag_visible {
         out[OFF_AG] = 1.0;
         out[OFF_AG + 1] = (ag.x - px) / 25.0;

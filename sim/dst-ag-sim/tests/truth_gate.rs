@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x250b_1a98_6d75_9001;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x1325_35e4_a0a0_677f;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -2663,7 +2663,7 @@ fn codex_round1_fidelity_and_privacy_regressions() {
     assert_eq!(e_bl.outcome, Outcome::ChestOpened, "Baseline must light dark chest with carried lantern and open it!");
 
     // F-019: AG dead + Wilson dies before chest -> ag.state == Dead (1 kill) and outcome == WilsonDied (0 wins)!
-    let mut e_kw = ArenaEnv::new(cfg, 211);
+    let mut e_kw = ArenaEnv::new(cfg.clone(), 211);
     e_kw.config.require_chest_open = true;
     e_kw.ag.state = AgState::Dead;
     e_kw.ag.hp = 0.0;
@@ -2672,4 +2672,261 @@ fn codex_round1_fidelity_and_privacy_regressions() {
     let r_kw = e_kw.step(PolicyAction::HOLD);
     assert!(r_kw.done && r_kw.outcome == Outcome::WilsonDied && !r_kw.outcome.is_win());
     assert_eq!(e_kw.ag.state, AgState::Dead);
+}
+
+// ---------------------------------------------------------------------------
+// Codex Round 2 Regressions (F-008, F-011, F-018, F-023, F-024, F-025, F-026)
+// ---------------------------------------------------------------------------
+#[test]
+fn codex_round2_edge_case_regressions() {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::zero();
+    cfg.spawn_spiders = false;
+
+    // F-008 (reopened): Near-empty tossed torch (0.11s @ 0.5x rate -> ~0.01s left at Frame 7) must NOT gain fuel to DT;
+    // it must extinguish on its Frame-7 release tick!
+    let mut e_ne = ArenaEnv::new(cfg.clone(), 301);
+    e_ne.shadow_pop_cd = 999.0;
+    e_ne.arena.flowers.clear();
+    e_ne.ag.state = AgState::StunLoop;
+    e_ne.ag.stun_target_ticks = 99_999;
+    e_ne.player.hands = HandItem::Hambat;
+    e_ne.player.set_torches(1, 0.11);
+    e_ne.step(PolicyAction::new(1, VerbAction::TossTorch)); // 3 ticks (0.05s burned -> 0.06s left)
+    for _ in 0..3 {
+        e_ne.step_single_tick(); // ticks 4..6 (0.05s more burned -> ~0.01s left)
+    }
+    assert!(e_ne.arena.ground_torches.is_empty());
+    assert!(e_ne.player.active_torch_fuel() > 0.0 && e_ne.player.active_torch_fuel() < 0.015);
+    e_ne.step_single_tick(); // tick 7: releases ~0.01s torch, tick_ground_torches burns 0.01667s -> extinguishes immediately!
+    assert!(
+        e_ne.arena.ground_torches.is_empty(),
+        "Near-empty ~0.01s torch must extinguish on release tick instead of being bumped to DT!"
+    );
+    assert_eq!(e_ne.player.torch_cnt(), 0);
+    assert_eq!(e_ne.player.hands, HandItem::Hambat);
+
+    // F-025: Torch expiring during TossTorch windup cancels throw, restores prior equipment, and leaves spare untouched!
+    for &(start_hands, expect_hands) in &[(HandItem::Hambat, HandItem::Hambat), (HandItem::Torch, HandItem::None)] {
+        let mut e_exp = ArenaEnv::new(cfg.clone(), 302);
+        e_exp.shadow_pop_cd = 999.0;
+        e_exp.arena.flowers.clear();
+        e_exp.ag.state = AgState::StunLoop;
+        e_exp.ag.stun_target_ticks = 99_999;
+        e_exp.player.hands = start_hands;
+        e_exp.player.torch_fuels = vec![0.05, TORCH_FULL_SECS];
+        e_exp.step(PolicyAction::new(1, VerbAction::TossTorch)); // 3 ticks -> 0.05s active torch burns out on tick 3!
+        for _ in 0..10 {
+            e_exp.step_single_tick();
+        }
+        assert!(e_exp.arena.ground_torches.is_empty(), "Expiring windup torch must NOT throw spare!");
+        assert!(!e_exp.player.is_busy(), "Throw must cancel cleanly when active torch expires!");
+        assert_eq!(e_exp.player.hands, expect_hands);
+        assert_eq!(e_exp.player.torch_fuels.len(), 1);
+        assert!(
+            (e_exp.player.torch_fuels[0] - TORCH_FULL_SECS).abs() < 1e-4,
+            "Spare full torch must remain completely untouched: got {}",
+            e_exp.player.torch_fuels[0]
+        );
+    }
+
+    // F-011 (reopened): Equipment commands (EquipLantern/Hambat/Torch/DropLantern/PickupLantern) + movement
+    // during Frames 8..13 recovery are rejected by both mask and apply_action and cannot unlock movement early!
+    let mut e_rec = ArenaEnv::new(cfg.clone(), 303);
+    e_rec.shadow_pop_cd = 999.0;
+    e_rec.arena.flowers.clear();
+    e_rec.ag.state = AgState::StunLoop;
+    e_rec.ag.stun_target_ticks = 99_999;
+    e_rec.player.hands = HandItem::Hambat;
+    e_rec.player.lantern_fuel = 300.0;
+    e_rec.player.set_torches(2, TORCH_FULL_SECS);
+    e_rec.step(PolicyAction::new(1, VerbAction::TossTorch)); // ticks 1..3
+    let m_windup = e_rec.action_mask();
+    assert!(!m_windup.verb_ok[4] && !m_windup.verb_ok[5] && !m_windup.verb_ok[6] && !m_windup.verb_ok[7] && !m_windup.verb_ok[8]);
+    for _ in 0..4 {
+        e_rec.step_single_tick(); // ticks 4..7 -> Frame 7 releases & restores Hambat, enters recovery!
+    }
+    assert_eq!(e_rec.player.hands, HandItem::Hambat);
+    assert!(e_rec.player.is_busy());
+    let x_f7 = e_rec.player.x;
+    for tk in 8..=13u32 {
+        let m_rec = e_rec.action_mask();
+        assert!(!m_rec.verb_ok[4] && !m_rec.verb_ok[5] && !m_rec.verb_ok[6] && !m_rec.verb_ok[7] && !m_rec.verb_ok[8], "Mask must reject equipment verbs at recovery frame {tk}!");
+        let v_before = e_rec.total_verbs_ok;
+        e_rec.latency.push(e_rec.tick, PolicyAction::new(1, VerbAction::EquipLantern), &mut e_rec.rng);
+        e_rec.step_single_tick();
+        assert_eq!(e_rec.total_verbs_ok, v_before, "EquipLantern must be rejected at recovery frame {tk}!");
+        assert_eq!(e_rec.player.hands, HandItem::Hambat, "Hands must not change during recovery frame {tk}!");
+        assert_eq!(e_rec.player.x, x_f7, "Movement must remain blocked during recovery frame {tk}!");
+        assert!(e_rec.player.is_busy());
+    }
+    e_rec.step_single_tick(); // Frame 14 completes recovery
+    assert!(!e_rec.player.is_busy());
+    assert!(e_rec.action_mask().verb_ok[5], "EquipLantern must unlock after Frame 14!");
+
+    // F-018 (reopened): Distant ground lantern (12u behind Wilson) + carried torch -> baseline equips torch and opens dark chest!
+    let mut e_bl = ArenaEnv::new(cfg.clone(), 304);
+    e_bl.config.require_chest_open = true;
+    e_bl.shadow_pop_cd = 999.0;
+    e_bl.arena.flowers.clear();
+    e_bl.arena.flowers.push(FlowerLight::new_lit(502, -640.0, 562.0, 6.2, 90.0)); // lights Wilson at -634.0, NOT chest at -632.0!
+    e_bl.ag.state = AgState::Dead;
+    e_bl.ag.hp = 0.0;
+    e_bl.ag.x = -632.0;
+    e_bl.ag.z = 562.0;
+    e_bl.chest_pos = Some((-632.0, 562.0));
+    e_bl.player.x = -634.0;
+    e_bl.player.z = 562.0;
+    e_bl.player.hands = HandItem::Hambat;
+    e_bl.player.has_lantern_carried = false;
+    e_bl.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -646.0, z: 562.0 }); // 12u West
+    e_bl.player.lantern_fuel = 300.0;
+    e_bl.player.set_torches(1, 60.0);
+    e_bl.player.glow_rem = 0.0;
+    e_bl.player.update_lighting(&e_bl.arena, None);
+    assert!(e_bl.player.in_light);
+    assert!(!e_bl.player.can_see_point(&e_bl.arena, None, -632.0, 562.0));
+    let mut bot = ScriptedBaseline::new();
+    let mut obs = e_bl.observe();
+    for _ in 0..40 {
+        let (act, _) = bot.act(&obs);
+        obs = e_bl.step(act).obs;
+        if e_bl.done {
+            break;
+        }
+    }
+    assert_eq!(e_bl.outcome, Outcome::ChestOpened, "Baseline must equip carried torch when lantern is 12u away on ground!");
+
+    // F-023: Guardian beyond 48u must produce identical obs & action_mask regardless of lighting (fresh glow OR stationary flower),
+    // and AttackAg must be rejected by both mask and execution!
+    for &use_glow in &[true, false] {
+        let mut ag_dark = ArenaEnv::new(cfg.clone(), 305);
+        ag_dark.arena.flowers.clear();
+        ag_dark.player.x = -650.0;
+        ag_dark.player.z = 562.0;
+        ag_dark.player.hands = HandItem::Hambat;
+        ag_dark.player.lantern_fuel = 0.0;
+        ag_dark.player.glow_rem = if use_glow { 58.0 } else { 0.0 };
+        ag_dark.ag.x = -601.0; // 49.0u East (> AG_OBS_RANGE = 48.0)
+        ag_dark.ag.z = 562.0;
+        ag_dark.player.update_lighting(&ag_dark.arena, None);
+
+        let mut ag_lit = ag_dark.clone();
+        ag_lit.arena.flowers.push(FlowerLight::new_lit(505, -601.0, 562.0, 8.0, 90.0)); // lights distant AG
+        ag_lit.player.update_lighting(&ag_lit.arena, None);
+
+        assert_eq!(ag_dark.observe()[36], 0.0, "AG at 49u must not appear in obs!");
+        assert_eq!(ag_lit.observe()[36], 0.0);
+        assert!(!ag_dark.action_mask().verb_ok[1], "AttackAg must be masked at 49u (glow={use_glow})!");
+        assert!(!ag_lit.action_mask().verb_ok[1], "Lit AG at 49u must not leak via AttackAg mask (glow={use_glow})!");
+        let ok_before = ag_lit.total_verbs_ok;
+        ag_lit.step(PolicyAction::new(0, VerbAction::AttackAg));
+        assert_eq!(ag_lit.total_verbs_ok, ok_before, "Out-of-range AttackAg at 49u must be rejected by execution!");
+    }
+
+    // F-024: Pending shadow/spider pursuits AND chained attacks revalidate 30u radius and illumination!
+    // (a) Pending pursuit cancels when target exits 30u radius OR goes dark.
+    for &exit_by_range in &[true, false] {
+        let mut e_p = ArenaEnv::new(cfg.clone(), 306);
+        e_p.shadow_pop_cd = 999.0;
+        e_p.arena.flowers.clear();
+        e_p.ag.state = AgState::StunLoop;
+        e_p.ag.stun_target_ticks = 99_999;
+        e_p.ag.x = -650.0;
+        e_p.ag.z = 580.0;
+        e_p.player.x = -645.0;
+        e_p.player.z = 562.0;
+        e_p.player.hands = HandItem::Lantern;
+        e_p.player.lantern_fuel = LANTERN_FULL_SECS;
+        e_p.player.update_lighting(&e_p.arena, None);
+        let mut sp = Spider::spawn_with_period(850, -635.0, 562.0, SpiderTarget::None, 5.0); // 10u away, visible
+        sp.drop_rem = 0.0;
+        e_p.spiders.push(sp);
+        e_p.step(PolicyAction::new(0, VerbAction::AttackNearestSpider));
+        assert_eq!(e_p.pending_spider_target, Some(850), "Should begin pending pursuit on visible spider");
+        if exit_by_range {
+            e_p.spiders[0].x = e_p.player.x + 31.0;
+            e_p.player.glow_rem = 58.0; // even with fresh glow, >30u must cancel!
+        } else {
+            e_p.player.hands = HandItem::Hambat;
+            e_p.player.lantern_fuel = 0.0;
+            e_p.player.glow_rem = 0.0;
+        }
+        e_p.player.update_lighting(&e_p.arena, None);
+        let x0 = e_p.player.x;
+        e_p.step_single_tick();
+        assert_eq!(e_p.pending_spider_target, None, "Pending spider pursuit must clear on visibility/range loss (range={exit_by_range})!");
+        assert_eq!(e_p.player.x, x0, "Wilson must NOT move toward hidden/out-of-range spider!");
+    }
+    // (b) Chained attack (Frame 14 callback) does NOT re-start swing or pursuit if stored target left 30u or went dark!
+    let mut e_ch = ArenaEnv::new(cfg.clone(), 307);
+    e_ch.shadow_pop_cd = 999.0;
+    e_ch.arena.flowers.clear();
+    e_ch.ag.state = AgState::StunLoop;
+    e_ch.ag.stun_target_ticks = 99_999;
+    e_ch.ag.x = -650.0;
+    e_ch.ag.z = 580.0;
+    e_ch.player.x = -645.0;
+    e_ch.player.z = 562.0;
+    e_ch.player.glow_rem = 58.0;
+    e_ch.player.update_lighting(&e_ch.arena, None);
+    let mut sh = Shadow::spawn(851, ShadowKind::CrawlingHorror, -643.5, 562.0);
+    sh.hp = 300.0;
+    e_ch.shadows.push(sh);
+    e_ch.player.swing_active = true;
+    e_ch.player.swing_hit_done = true;
+    e_ch.player.swing_timer = WILSON_CHAIN_FRAME_SECS - DT * 0.5;
+    e_ch.player.swing_target = Some(SwingTarget::Shadow(851));
+    e_ch.player.chain_armed = true;
+    e_ch.player.next_swing_target = Some(SwingTarget::Shadow(851));
+    // Teleport shadow outside 30u before Frame 14 fires!
+    e_ch.shadows[0].x = e_ch.player.x + 31.0;
+    e_ch.step_single_tick();
+    assert!(!e_ch.player.swing_active, "Chained attack must NOT start swing on >30u shadow!");
+    assert_eq!(e_ch.pending_shadow_target, None, "Chained attack must NOT initiate pursuit on >30u shadow!");
+
+    // F-026: Deferred kill-only victory — burn kill (step 5) + same-tick lethal spider impact (step 7.5) -> WilsonDied!
+    // Also verify melee kill (step 2) + same-tick lethal spider impact (step 7.5) -> WilsonDied!
+    for &melee_kill in &[false, true] {
+        let mut e_ord = ArenaEnv::new(cfg.clone(), 308);
+        e_ord.config.require_chest_open = false;
+        e_ord.shadow_pop_cd = 999.0;
+        e_ord.player.hp = 1.0;
+        e_ord.player.head_durability = 0.0;
+        e_ord.player.spare_hats = 0;
+        e_ord.player.x = -634.0;
+        e_ord.player.z = 559.5;
+        e_ord.player.hands = HandItem::Hambat;
+        e_ord.player.glow_rem = 55.0;
+        e_ord.player.update_lighting(&e_ord.arena, None);
+        e_ord.ag.x = -634.0;
+        e_ord.ag.z = 562.0;
+        e_ord.ag.state = AgState::StunLoop;
+        e_ord.ag.stun_target_ticks = 999;
+        if melee_kill {
+            e_ord.ag.hp = 10.0;
+            e_ord.player.swing_active = true;
+            e_ord.player.swing_hit_done = false;
+            e_ord.player.swing_target = Some(SwingTarget::Ag);
+            e_ord.player.swing_timer = WILSON_HIT_FRAME_SECS - DT * 0.5;
+        } else {
+            e_ord.ag.hp = 0.1;
+            e_ord.ag.burn_rem = 5.0;
+            e_ord.ag.burn_delay = 0.0;
+        }
+        let mut sp_kill = Spider::spawn_with_period(860, -634.0, 558.0, SpiderTarget::Wilson, 5.0);
+        sp_kill.drop_rem = 0.0;
+        sp_kill.attacking = true;
+        sp_kill.is_leap = false;
+        sp_kill.atk_target = SpiderTarget::Wilson;
+        sp_kill.atk_ticks = SPIDER_DROPPER_MELEE_IMPACT_TICK - 1;
+        e_ord.spiders.push(sp_kill);
+        let r_ord = e_ord.step(PolicyAction::HOLD);
+        assert_eq!(e_ord.ag.state, AgState::Dead, "AG must die on this tick (melee={melee_kill})");
+        assert!(
+            r_ord.done && r_ord.outcome == Outcome::WilsonDied && r_ord.reward < 0.0,
+            "Same-tick later spider death MUST beat earlier AG kill (melee={melee_kill}), got {:?}",
+            r_ord
+        );
+    }
 }

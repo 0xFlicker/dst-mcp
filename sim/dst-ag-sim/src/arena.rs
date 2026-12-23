@@ -592,6 +592,9 @@ impl Arena {
         let vx = fdir_x * hspeed;
         let vz = fdir_z * hspeed;
         let vy = angle.sin() * speed;
+        if fuel <= 0.0 {
+            return 0;
+        }
         let id = self.alloc_id();
         self.ground_torches.push(GroundTorch {
             id,
@@ -602,7 +605,7 @@ impl Arena {
             vy,
             vz,
             landed: false,
-            fuel: fuel.max(DT),
+            fuel,
             fuel_rate_mult: fuel_rate_mult.max(0.05),
             radius,
         });

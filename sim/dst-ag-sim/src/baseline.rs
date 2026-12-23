@@ -562,9 +562,9 @@ impl ScriptedBaseline {
             }
             if chest_ex && chest_clear {
                 // Ensure the chest itself is illuminated (Wilson may stand on the edge of a flower light
-                // while a dark chest rejects OpenChest).
-                if !holding_lantern && !holding_torch && !lan_ground && !self.dropped_in_flight {
-                    if lantern_pct > 0.02 {
+                // while a dark chest rejects OpenChest). Allow carried torch even if lantern is on ground (F-018).
+                if !holding_lantern && !holding_torch {
+                    if !lan_ground && !self.dropped_in_flight && lantern_pct > 0.02 {
                         return (PolicyAction::new(steer(chest_rx, chest_rz, 0.0), VerbAction::EquipLantern), "light_chest_lantern");
                     }
                     if torch_cnt > 0 {

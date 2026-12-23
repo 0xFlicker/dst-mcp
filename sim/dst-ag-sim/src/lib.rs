@@ -703,11 +703,9 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EquipHambat => {
-                if self.player.has_hambat {
-                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
-                        self.player.short_action = None;
-                        self.player.short_action_ticks = 0;
-                    }
+                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                    && self.player.has_hambat
+                {
                     self.player.hands = HandItem::Hambat;
                     true
                 } else {
@@ -715,11 +713,10 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EquipLantern => {
-                if self.player.has_lantern_carried && self.player.lantern_fuel > 0.0 {
-                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
-                        self.player.short_action = None;
-                        self.player.short_action_ticks = 0;
-                    }
+                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                    && self.player.has_lantern_carried
+                    && self.player.lantern_fuel > 0.0
+                {
                     self.player.hands = HandItem::Lantern;
                     true
                 } else {
@@ -727,11 +724,9 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EquipTorch => {
-                if self.player.torch_cnt() > 0 {
-                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
-                        self.player.short_action = None;
-                        self.player.short_action_ticks = 0;
-                    }
+                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                    && self.player.torch_cnt() > 0
+                {
                     self.player.hands = HandItem::Torch;
                     true
                 } else {
@@ -739,10 +734,10 @@ impl ArenaEnv {
                 }
             }
             VerbAction::DropLantern => {
-                if self.player.has_lantern_carried && self.player.ground_lantern.is_none() {
-                    if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
-                        self.player.cancel_short_action();
-                    }
+                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                    && self.player.has_lantern_carried
+                    && self.player.ground_lantern.is_none()
+                {
                     self.player.has_lantern_carried = false;
                     self.player.ground_lantern = Some(GroundLantern {
                         x: self.player.x,
@@ -757,7 +752,9 @@ impl ArenaEnv {
                 }
             }
             VerbAction::PickupLantern => {
-                if let Some(gl) = &self.player.ground_lantern {
+                if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
+                    false
+                } else if let Some(gl) = &self.player.ground_lantern {
                     if dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2 {
                         self.player.ground_lantern = None;
                         self.player.has_lantern_carried = true;
@@ -954,23 +951,32 @@ impl ArenaEnv {
         if self.player.is_busy() {
             return false;
         }
-        let (tx, tz, range) = match target {
+        let (tx, tz, range, max_obs_range) = match target {
             SwingTarget::Ag => {
                 if self.ag.state == AgState::Dead {
                     return false;
                 }
-                (self.ag.x, self.ag.z, WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS + 0.65)
+                (
+                    self.ag.x,
+                    self.ag.z,
+                    WILSON_BASE_ATTACK_RANGE + AG_PHYSICS_RADIUS + 0.65,
+                    AG_OBS_RANGE,
+                )
             }
             SwingTarget::Shadow(id) => match self.shadows.iter().find(|s| s.id == id) {
-                Some(s) => (s.x, s.z, SHADOW_ATK_HIT_REACH + 0.9),
+                Some(s) => (s.x, s.z, SHADOW_ATK_HIT_REACH + 0.9, ENTITY_OBS_RANGE),
                 None => return false,
             },
-            SwingTarget::Spider(id) => match self.spiders.iter().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
-                Some(s) => (s.x, s.z, WILSON_BASE_ATTACK_RANGE + 2.5),
-                None => return false,
-            },
+            SwingTarget::Spider(id) => {
+                match self.spiders.iter().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
+                    Some(s) => (s.x, s.z, WILSON_BASE_ATTACK_RANGE + 2.5, ENTITY_OBS_RANGE),
+                    None => return false,
+                }
+            }
         };
-        if !self.player.can_see_point(&self.arena, self.ag.fire_pos(), tx, tz) {
+        let d = dist(self.player.x, self.player.z, tx, tz);
+        // Share exact observation range & visibility bounds across direct AND chained attacks (F-023, F-024).
+        if d > max_obs_range || !self.player.can_see_point(&self.arena, self.ag.fire_pos(), tx, tz) {
             return false;
         }
         // Native server-side `chainattack_cb`: issuing AttackButton while already swinging
@@ -984,7 +990,6 @@ impl ArenaEnv {
         if self.player.swing_cd > 0.0 {
             return false;
         }
-        let d = dist(self.player.x, self.player.z, tx, tz);
         if d > range {
             // Mirror DST RPC.LeftClick(ATTACK): approach if shadow/spider is just outside swing reach.
             match target {
@@ -1014,17 +1019,15 @@ impl ArenaEnv {
         true
     }
 
+    /// Record Guardian death immediately (scheduling chest spawn if configured), while deferring
+    /// kill-only victory finalization to end-of-tick step 10 so all same-tick damage phases on
+    /// Wilson resolve first and `WilsonDied` always takes precedence over `AgKilled` (F-026).
     fn on_ag_died(&mut self) {
         if self.player.dead {
             return;
         }
-        if self.config.require_chest_open {
-            if self.chest_spawn_tick.is_none() && self.chest_pos.is_none() {
-                self.chest_spawn_tick = Some(self.tick + CHEST_SPAWN_DELAY_TICKS as u64);
-            }
-        } else {
-            self.done = true;
-            self.outcome = Outcome::AgKilled;
+        if self.config.require_chest_open && self.chest_spawn_tick.is_none() && self.chest_pos.is_none() {
+            self.chest_spawn_tick = Some(self.tick + CHEST_SPAWN_DELAY_TICKS as u64);
         }
     }
 
@@ -1103,10 +1106,6 @@ impl ArenaEnv {
                             })
                         {
                             self.chest_opened = true;
-                            self.done = true;
-                            self.outcome = Outcome::ChestOpened;
-                            self.player.update_lighting(&self.arena, self.ag.fire_pos());
-                            return;
                         }
                     }
                 }
@@ -1120,10 +1119,16 @@ impl ArenaEnv {
         let prev_px = self.player.x;
         let prev_pz = self.player.z;
         if !self.player.dead && !self.player.is_busy() && !self.player.swing_active {
+            let ag_fire = self.ag.fire_pos();
             let move_vec = if let Some(id) = self.pending_shadow_target {
                 if let Some(s) = self.shadows.iter().find(|s| s.id == id) {
                     let sd = dist(self.player.x, self.player.z, s.x, s.z);
-                    if sd <= 3.55 {
+                    // F-024: Revalidate observation radius & lighting before pursuing a retained target!
+                    if sd > ENTITY_OBS_RANGE || !self.player.can_see_point(&self.arena, ag_fire, s.x, s.z) {
+                        self.pending_shadow_target = None;
+                        self.player.moving = false;
+                        None
+                    } else if sd <= 3.55 {
                         self.pending_shadow_target = None;
                         let _ = self.issue_attack_target(SwingTarget::Shadow(id));
                         None
@@ -1137,7 +1142,12 @@ impl ArenaEnv {
             } else if let Some(id) = self.pending_spider_target {
                 if let Some(sp) = self.spiders.iter().find(|s| s.id == id && s.hp > 0.0 && s.drop_rem <= 0.0) {
                     let sd = dist(self.player.x, self.player.z, sp.x, sp.z);
-                    if sd <= WILSON_BASE_ATTACK_RANGE + 2.5 {
+                    // F-024: Revalidate observation radius & lighting before pursuing a retained target!
+                    if sd > ENTITY_OBS_RANGE || !self.player.can_see_point(&self.arena, ag_fire, sp.x, sp.z) {
+                        self.pending_spider_target = None;
+                        self.player.moving = false;
+                        None
+                    } else if sd <= WILSON_BASE_ATTACK_RANGE + 2.5 {
                         self.pending_spider_target = None;
                         let _ = self.issue_attack_target(SwingTarget::Spider(id));
                         None
@@ -1188,10 +1198,6 @@ impl ArenaEnv {
             if !self.player.swing_hit_done && self.player.swing_timer >= WILSON_HIT_FRAME_SECS {
                 self.player.swing_hit_done = true;
                 self.resolve_player_hit();
-                if self.done {
-                    self.player.update_lighting(&self.arena, self.ag.fire_pos());
-                    return;
-                }
             }
             if self.player.swing_timer >= WILSON_CHAIN_FRAME_SECS {
                 if self.player.chain_armed {
@@ -1292,10 +1298,6 @@ impl ArenaEnv {
         );
         if ag_was_alive && self.ag.state == AgState::Dead {
             self.on_ag_died();
-            if self.done {
-                self.player.update_lighting(&self.arena, self.ag.fire_pos());
-                return;
-            }
         }
         if !ag_ev.spider_hits.is_empty() {
             let mut share_pts: Vec<(u32, f32, f32)> = Vec::new();
@@ -1476,10 +1478,6 @@ impl ArenaEnv {
         }
         if ag_killed_by_spider {
             self.on_ag_died();
-            if self.done {
-                self.player.update_lighting(&self.arena, self.ag.fire_pos());
-                return;
-            }
         }
 
         // 8. Sanity nightmare population & spawn (`shadowcreaturespawner.lua` + `tuning.lua`).

@@ -573,7 +573,22 @@ impl Player {
                 *f0 = (*f0 - dt * rate).max(0.0);
                 if *f0 <= 0.0 {
                     self.torch_fuels.remove(0);
-                    if self.torch_fuels.is_empty() {
+                    // F-025: If the active torch expires during TossTorch windup (before Frame 7),
+                    // cancel the throw and restore valid prior equipment without substituting a spare.
+                    if let Some(ShortActionKind::TossTorch {
+                        prev_hands,
+                        released: false,
+                        ..
+                    }) = self.short_action
+                    {
+                        self.short_action = None;
+                        self.short_action_ticks = 0;
+                        self.hands = if prev_hands == HandItem::Torch {
+                            HandItem::None
+                        } else {
+                            prev_hands
+                        };
+                    } else if self.torch_fuels.is_empty() {
                         self.hands = HandItem::None;
                     }
                 }

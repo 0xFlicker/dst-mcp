@@ -88,6 +88,7 @@ pub const TORCH_TOSS_LAUNCH_OFFSET_Y: f32 = 1.0; // torch.lua:325 LAUNCH_OFFSET
 pub const TORCH_TOSS_LAND_Y: f32 = 0.05; // complexprojectile.lua:207
 pub const MAX_GROUND_TORCHES: usize = 4; // Obs serialization slot cap (sim allows arbitrary active torches)
 pub const ENTITY_OBS_RANGE: f32 = 30.0; // Shared observation & targeting radius for shadows/spiders
+pub const AG_OBS_RANGE: f32 = 48.0; // Shared observation, action-mask & targeting radius for AG
 pub const WILSON_SHORT_ACTION_TICKS: u32 = 6; // SGwilson doshortaction Frame 6 (ADDFUEL, PickupTorch, OpenChest)
 pub const WILSON_SHORT_ACTION_SECS: f32 = (WILSON_SHORT_ACTION_TICKS as f32) / 30.0;
 
@@ -672,6 +673,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, TORCH_TOSS_LAND_Y.to_bits() as u64);
     mix(&mut h, MAX_GROUND_TORCHES as u64);
     mix(&mut h, ENTITY_OBS_RANGE.to_bits() as u64);
+    mix(&mut h, AG_OBS_RANGE.to_bits() as u64);
     mix(&mut h, WILSON_SHORT_ACTION_TICKS as u64);
     mix(&mut h, WILSON_SHORT_ACTION_SECS.to_bits() as u64);
     mix(&mut h, FLOWER_CAVE_LIGHT_TIME.to_bits() as u64);
