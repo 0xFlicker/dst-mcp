@@ -536,9 +536,9 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     env.player.grass_cnt = 17;
     env.player.twigs_cnt = 9;
     env.player.skin_cnt = 3;
-    env.player.swing_cd = 0.25;
+    env.player.swing_cd = 0.15;
     env.player.flinch_rem = 0.15;
-    env.player.craft_rem = 0.75;
+    env.player.craft_rem = 1.05;
     env.player.glow_rem = 45.0;
     env.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -632.0, z: 562.0 });
     env.player.update_lighting(&env.arena);
@@ -594,9 +594,9 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     expected[22] = 17.0 / 40.0;
     expected[23] = 9.0 / 40.0;
     expected[24] = 3.0 / 10.0;
-    expected[25] = 0.25 / 0.5;
+    expected[25] = 0.15 / 0.5;
     expected[26] = 0.15 / 0.3;
-    expected[27] = 0.75 / 1.5;
+    expected[27] = 1.05 / 1.5;
     expected[28..36].copy_from_slice(&env.arena.clearance_8dir(-634.0, 562.0));
     // Group 2: AG [36..59]
     expected[36] = 1.0;
@@ -648,6 +648,13 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
             expected[i]
         );
     }
+    // Check mutually exclusive equipment flags (Lantern = 12, Torch = 13).
+    env.player.hands = HandItem::Lantern;
+    let obs_lan = env.observe();
+    assert_eq!((obs_lan[11], obs_lan[12], obs_lan[13]), (0.0, 1.0, 0.0));
+    env.player.hands = HandItem::Torch;
+    let obs_tor = env.observe();
+    assert_eq!((obs_tor[11], obs_tor[12], obs_tor[13]), (0.0, 0.0, 1.0));
 
     // Verify Lag-Comp-OFF RTT queue delivery tick (fixed 180 ms -> tick 15) & jitter inversion FIFO clamping.
     let mut rng = Rng::seed(2026);
@@ -840,6 +847,49 @@ fn mechanics_and_safety_regressions() {
         }
     }
     assert!(hit_shadow, "Baseline must pursue and hit a 5.0u shadow instead of cancelling with HOLD!");
+
+    // 8b. Entering lantern pickup range (3.3u toward 5.5u recovering shadow) must NOT interrupt pursuit at 180 ms RTT (F-027).
+    let mut bcfg2 = SimConfig::default();
+    bcfg2.latency = LatencyConfig::fixed_ms(180.0);
+    let mut eb2 = ArenaEnv::new(bcfg2, 34);
+    eb2.arena.pillars.clear();
+    eb2.arena.flowers.clear();
+    eb2.player.x = -634.0;
+    eb2.player.z = 562.0;
+    eb2.player.hands = HandItem::Hambat;
+    eb2.player.has_lantern_carried = false;
+    eb2.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -630.7, z: 562.0 }); // 3.3u East
+    eb2.player.update_lighting(&eb2.arena);
+    eb2.ag.x = -648.0;
+    eb2.ag.z = 576.0;
+    eb2.ag.state = AgState::Walk;
+    eb2.ag.atk_cd = 99.0;
+    let bsid2 = eb2.arena.alloc_id();
+    let mut bs2 = Shadow::spawn(bsid2, ShadowKind::CrawlingHorror, -628.5, 562.0); // 5.5u East
+    bs2.attacking = true;
+    bs2.atk_elapsed = 0.55;
+    bs2.atk_impact_done = true;
+    eb2.shadows.push(bs2);
+    let mut bbot2 = ScriptedBaseline::new();
+    let mut hit_shadow2 = false;
+    let mut bobs2 = eb2.observe();
+    for _ in 0..18 {
+        let (act, why) = bbot2.act(&bobs2);
+        assert_ne!(why, "pickup_lantern_free", "Opportunistic pickup must NOT interrupt active shadow pursuit!");
+        if !eb2.shadows.is_empty() {
+            eb2.shadows[0].x = -628.5;
+            eb2.shadows[0].z = 562.0;
+            eb2.shadows[0].attacking = true;
+            eb2.shadows[0].atk_elapsed = 0.55;
+            eb2.shadows[0].atk_impact_done = true;
+        }
+        bobs2 = eb2.step(act).obs;
+        if eb2.shadows.is_empty() || eb2.shadows[0].hp < CRAWLER_MAX_HP {
+            hit_shadow2 = true;
+            break;
+        }
+    }
+    assert!(hit_shadow2, "Baseline must complete 5.5u shadow pursuit across a dropped lantern at 180 ms RTT!");
 
     // 9. Heuristic trace loader rejects fractional/invalid counters and non-bool mino_dead (F-018).
     let tmp_dir = std::env::temp_dir();

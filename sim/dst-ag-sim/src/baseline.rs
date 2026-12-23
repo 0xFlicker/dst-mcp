@@ -456,8 +456,36 @@ impl ScriptedBaseline {
         let leap_pre = ag_anim == 8;
         let leap_air = ag_anim == 9;
 
-        // 0. Always grab a dropped lantern instantly whenever passing within pickup reach (free & zero-busy!).
-        if lan_ground && lan_dist <= 3.15 && !stunned && self.pick_lantern_cd <= 0.0 && !self.dropped_in_flight {
+        // Pillar cover check against AG (shared by pickup deferral, pursuit, and combat gates).
+        let blocking_pillar = if ag_vis {
+            pillars.iter().find(|p| {
+                if !p.barrier || p.falling {
+                    return false;
+                }
+                let rx = p.rx - ag_rx;
+                let rz = p.rz - ag_rz;
+                let proj = rx * (-ag_ux) + rz * (-ag_uz);
+                let perp = (rx * ag_uz + rz * (-ag_ux)).abs();
+                let pw = if p.perm { 1.85 } else { 1.40 };
+                proj > 1.2 && proj < ag_dist - 0.5 && perp < pw
+            })
+        } else {
+            None
+        };
+        let is_behind_ready = blocking_pillar.map_or(false, is_pillar_ready);
+
+        // 0. Always grab a dropped lantern instantly whenever passing within pickup reach (free & zero-busy!),
+        //    except defer opportunistic pickup while actively pursuing a shadow under safe lighting.
+        let defer_pickup_for_shadow = (self.shadow_pursue_rem > 0.0 || self.shadow_swing_hold > 0.0)
+            && in_light
+            && (ag_dist >= 8.0 || (is_behind_ready && ag_dist >= 6.0));
+        if lan_ground
+            && lan_dist <= 3.15
+            && !stunned
+            && !defer_pickup_for_shadow
+            && self.pick_lantern_cd <= 0.0
+            && !self.dropped_in_flight
+        {
             let mov = if !in_light {
                 steer(lan_rx, lan_rz, 1.8)
             } else if charge && self.charge_dodge_dir != 0 {
@@ -505,24 +533,6 @@ impl ScriptedBaseline {
             }
             return (PolicyAction::new(steer(f1_rx, f1_rz, 1.8), VerbAction::None), "run_to_flower");
         }
-
-        // 3. Pillar cover check against AG.
-        let blocking_pillar = if ag_vis {
-            pillars.iter().find(|p| {
-                if !p.barrier || p.falling {
-                    return false;
-                }
-                let rx = p.rx - ag_rx;
-                let rz = p.rz - ag_rz;
-                let proj = rx * (-ag_ux) + rz * (-ag_uz);
-                let perp = (rx * ag_uz + rz * (-ag_ux)).abs();
-                let pw = if p.perm { 1.85 } else { 1.40 };
-                proj > 1.2 && proj < ag_dist - 0.5 && perp < pw
-            })
-        } else {
-            None
-        };
-        let is_behind_ready = blocking_pillar.map_or(false, is_pillar_ready);
 
         // 4. Phase 2 Leap -> hold/kite shadows before exact 1.00s lock, then sprint pure perpendicular
         //    so Ring 1 (4.0u) AND Ring 2 (5.35u) both miss cleanly and award a 3.6s stun!
@@ -875,7 +885,7 @@ impl ScriptedBaseline {
                     }
                     // Out-of-range target (4.35..=5.5u): keep explicit pursuit alive until swing starts.
                     self.shadow_swing_hold = 0.0;
-                    self.shadow_pursue_rem = 0.55;
+                    self.shadow_pursue_rem = 0.75;
                     self.shadow_pursue_beak = sh.beak;
                     return (PolicyAction::new(0, v), "pursue_shadow_window");
                 }
