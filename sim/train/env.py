@@ -36,6 +36,19 @@ def _default_lib_path() -> Path:
     return _repo_root() / "sim" / "dst-ag-sim" / "target" / "release" / name
 
 
+MAX_VEC_ENVS = 65_536
+MAX_UINT32 = (1 << 32) - 1
+
+
+def _validate_int_range(name: str, value: object, lo: int, hi: int, exc_cls=ValueError) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise exc_cls(f"{name} must be an integer in [{lo}, {hi}], got {value!r}")
+    iv = int(value)
+    if iv < lo or iv > hi:
+        raise exc_cls(f"{name} must be in [{lo}, {hi}], got {iv}")
+    return iv
+
+
 class CSimConfig(ctypes.Structure):
     _fields_ = [
         ("randomize", ctypes.c_uint8),
@@ -111,6 +124,7 @@ class SimConfigSpec:
     dense_reward_scale: float = 1.0
 
     def to_c(self) -> CSimConfig:
+        max_ticks = _validate_int_range("max_ticks", self.max_ticks, 0, MAX_UINT32)
         return CSimConfig(
             randomize=1 if self.randomize else 0,
             spawn_ruins_nightmare=1 if self.spawn_ruins_nightmare else 0,
@@ -119,7 +133,7 @@ class SimConfigSpec:
             require_chest_open=1 if self.require_chest_open else 0,
             auto_reset=1 if self.auto_reset else 0,
             _pad=(ctypes.c_uint8 * 2)(0, 0),
-            max_ticks=int(self.max_ticks),
+            max_ticks=max_ticks,
             pillar_jitter=float(self.pillar_jitter),
             rtt_mean_ms=float(self.rtt_mean_ms),
             rtt_jitter_ms=float(self.rtt_jitter_ms),
@@ -328,18 +342,6 @@ def episode_stats_to_dict(st: CEpisodeStats) -> dict:
         "skins_left": int(st.skins_left),
         "seed": int(st.seed),
     }
-
-
-MAX_VEC_ENVS = 65_536
-
-
-def _validate_int_range(name: str, value: object, lo: int, hi: int, exc_cls=ValueError) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise exc_cls(f"{name} must be an integer in [{lo}, {hi}], got {value!r}")
-    iv = int(value)
-    if iv < lo or iv > hi:
-        raise exc_cls(f"{name} must be in [{lo}, {hi}], got {iv}")
-    return iv
 
 
 class ArenaVecEnv:
@@ -633,9 +635,8 @@ class ScriptedBaselineBatch:
         with self._lock:
             if not self._handles:
                 raise RuntimeError("ScriptedBaselineBatch is closed")
-            if idx < 0 or idx >= len(self._handles):
-                raise IndexError(f"env index {idx} out of range for batch of {len(self._handles)}")
-            rc = self.lib.dst_baseline_reset(self._handles[idx])
+            v_idx = _validate_int_range("idx", idx, 0, len(self._handles) - 1, exc_cls=IndexError)
+            rc = self.lib.dst_baseline_reset(self._handles[v_idx])
             if rc != 0:
                 raise RuntimeError(f"dst_baseline_reset failed: rc={rc}")
 
@@ -724,6 +725,8 @@ class ReplayRecorder:
                 raise RuntimeError(f"dst_replay_create failed for env_idx={env_idx}")
 
     def capture(self, move_dir: int, verb: int, note: str = "") -> None:
+        mv = _validate_int_range("move_dir", move_dir, 0, MOVE_ACTIONS - 1)
+        vb = _validate_int_range("verb", verb, 0, VERB_ACTIONS - 1)
         b_note = note.encode("utf-8")
         with self._lock, self.vec_env._lock:
             if not self._handle:
@@ -734,8 +737,8 @@ class ReplayRecorder:
                 self._handle,
                 self.vec_env._handle,
                 ctypes.c_uint32(self.env_idx),
-                ctypes.c_uint8(move_dir),
-                ctypes.c_uint8(verb),
+                ctypes.c_uint8(mv),
+                ctypes.c_uint8(vb),
                 b_note,
                 ctypes.c_size_t(len(b_note)),
             )

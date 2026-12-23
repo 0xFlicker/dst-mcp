@@ -395,12 +395,12 @@ def _build_segment_transitions(
     walk_dest_set_t = -99.0
     glow_rem = 0.0
     pending_glow_eat_until_t = -99.0
-    pending_toss: Optional[tuple[float, float, float]] = None  # (tx, tz, expire_t)
+    pending_toss: Optional[tuple[float, float, float, frozenset[str]]] = None  # (tx, tz, expire_t, excluded_ids)
     pending_pickup_torch: Optional[tuple[Optional[float], Optional[float], Optional[str], float]] = None  # (tx, tz, tgt_id, expire_t)
     pending_craft_torch_until_t = -99.0
     prev_glow_cnt: Optional[int] = None
     prev_torch_cnt: Optional[int] = None
-    ground_torches: list[dict] = []  # confirmed tossed torches: {"x", "z", "rem", "land_t"}
+    ground_torches: list[dict] = []  # confirmed tossed torches: {"x", "z", "rem", "land_t", "excluded_ids"}
     prev_px, prev_pz, prev_t = None, None, None
     prev_ag_x, prev_ag_z = None, None
     prev_ag_anim = ""
@@ -545,8 +545,16 @@ def _build_segment_transitions(
                 # busy in throw recovery (Frames 7..14). Fuel expiration during windup cancels `short_action`
                 # (`p_busy=False`), and flinch sets `p_anim="hit"` — neither places a ground torch.
                 if p_busy and p_anim != "hit":
-                    tx_p, tz_p, _ = pending_toss
-                    ground_torches.append({"x": tx_p, "z": tz_p, "rem": 150.0, "land_t": t + 0.35})
+                    tx_p, tz_p, _, excl_ids = pending_toss
+                    ground_torches.append(
+                        {
+                            "x": tx_p,
+                            "z": tz_p,
+                            "rem": 150.0,
+                            "land_t": t + 0.35,
+                            "excluded_ids": excl_ids,
+                        }
+                    )
                 pending_toss = None
         elif pending_toss is not None and t > pending_toss[2]:
             pending_toss = None
@@ -568,12 +576,31 @@ def _build_segment_transitions(
                             matched_i = gi
                             break
                 if matched_i is None:
-                    best_i = min(
-                        range(len(ground_torches)),
-                        key=lambda gi: math.hypot(ground_torches[gi]["x"] - search_x, ground_torches[gi]["z"] - search_z),
-                    )
-                    if math.hypot(ground_torches[best_i]["x"] - search_x, ground_torches[best_i]["z"] - search_z) <= 4.5:
-                        matched_i = best_i
+                    # When a pickup supplies a target ID that doesn't match any inferred torch,
+                    # only unnamed inferred entries (that did not exclude that ID as preexisting)
+                    # are eligible for proximity fallback — never remove a different known ID.
+                    candidates = [
+                        gi
+                        for gi, gt in enumerate(ground_torches)
+                        if ptgt_id is None
+                        or (gt.get("id") is None and ptgt_id not in gt.get("excluded_ids", ()))
+                    ]
+                    if candidates:
+                        best_i = min(
+                            candidates,
+                            key=lambda gi: math.hypot(
+                                ground_torches[gi]["x"] - search_x,
+                                ground_torches[gi]["z"] - search_z,
+                            ),
+                        )
+                        if (
+                            math.hypot(
+                                ground_torches[best_i]["x"] - search_x,
+                                ground_torches[best_i]["z"] - search_z,
+                            )
+                            <= 4.5
+                        ):
+                            matched_i = best_i
                 if matched_i is not None:
                     ground_torches.pop(matched_i)
                 pending_pickup_torch = None
@@ -770,22 +797,46 @@ def _build_segment_transitions(
                 tid = str(lt["id"]) if lt.get("id") is not None else None
                 recorded_torches.append({"id": tid, "x": lx, "z": lz, "r": rad, "landed": True})
                 ambient_lights.append((lx, lz, rad))
-                # Bind observed entity IDs onto matching inferred ground torches so ID-targeted
-                # coordinate-free pickups remove the exact collected torch when multiple are nearby.
-                if tid is not None and not any(gt.get("id") == tid for gt in ground_torches):
-                    unnamed = [
-                        (math.hypot(gt["x"] - lx, gt["z"] - lz), gi)
-                        for gi, gt in enumerate(ground_torches)
-                        if gt.get("id") is None
-                    ]
-                    if unnamed:
-                        best_d, best_gi = min(unnamed, key=lambda item: item[0])
-                        if best_d <= 2.5:
-                            ground_torches[best_gi]["id"] = tid
-                            ground_torches[best_gi]["x"] = lx
-                            ground_torches[best_gi]["z"] = lz
             elif raw_r > 0.0:
                 ambient_lights.append((lx, lz, raw_r))
+
+        # Bind observed torch entity IDs onto inferred ground torches globally (independent of
+        # `raw_lights` ordering): preserve existing ID bindings first, then greedily assign
+        # remaining (distance, id, slot) pairs so exact matches always win over nearby torches.
+        recorded_by_id = {rt["id"]: rt for rt in recorded_torches if rt.get("id") is not None}
+        bound_ids: set[str] = set()
+        for gt in ground_torches:
+            gt_id = gt.get("id")
+            if gt_id is not None:
+                bound_ids.add(gt_id)
+                matched_rt = recorded_by_id.get(gt_id)
+                if matched_rt is not None:
+                    gt["x"] = matched_rt["x"]
+                    gt["z"] = matched_rt["z"]
+        bind_candidates: list[tuple[float, str, int, float, float]] = []
+        for rt in recorded_torches:
+            tid = rt.get("id")
+            if tid is None or tid in bound_ids:
+                continue
+            lx, lz = rt["x"], rt["z"]
+            for gi, gt in enumerate(ground_torches):
+                if gt.get("id") is not None or tid in gt.get("excluded_ids", ()):
+                    continue
+                d_gt = math.hypot(gt["x"] - lx, gt["z"] - lz)
+                if d_gt <= 2.5:
+                    bind_candidates.append((d_gt, tid, gi, lx, lz))
+        bind_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        used_tids: set[str] = set()
+        used_gis: set[int] = set()
+        for _, tid, gi, lx, lz in bind_candidates:
+            if tid in used_tids or gi in used_gis:
+                continue
+            used_tids.add(tid)
+            used_gis.add(gi)
+            ground_torches[gi]["id"] = tid
+            ground_torches[gi]["x"] = lx
+            ground_torches[gi]["z"] = lz
+
         if ground_lantern_pos is not None:
             obs[147] = 1.0
             obs[148] = (ground_lantern_pos[0] - px) / 25.0
@@ -804,10 +855,12 @@ def _build_segment_transitions(
             if gt["rem"] <= 0.0:
                 continue
             gt_id = gt.get("id")
+            gt_excl = gt.get("excluded_ids", ())
             if any(
                 (gt_id is not None and rt.get("id") == gt_id)
                 or (
                     (gt_id is None or rt.get("id") is None)
+                    and rt.get("id") not in gt_excl
                     and math.hypot(rt["x"] - gt["x"], rt["z"] - gt["z"]) <= 2.5
                 )
                 for rt in recorded_torches
@@ -1066,7 +1119,8 @@ def _build_segment_transitions(
                 elif v_id == V_TOSS_TORCH:
                     tx = float(rpc.get("x", px))
                     tz = float(rpc.get("z", pz))
-                    pending_toss = (tx, tz, t + 1.2)
+                    excl_ids = frozenset(rt["id"] for rt in recorded_torches if rt.get("id") is not None)
+                    pending_toss = (tx, tz, t + 1.2, excl_ids)
                 elif v_id == V_PICKUP_TORCH:
                     tx = float(rpc["x"]) if rpc.get("x") is not None else None
                     tz = float(rpc["z"]) if rpc.get("z") is not None else None
@@ -1090,7 +1144,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v8".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v9".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())

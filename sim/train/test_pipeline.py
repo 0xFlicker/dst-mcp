@@ -329,10 +329,29 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertEqual(d_out.shape, (2,))
             self.assertEqual([s["env_idx"] for s in finished], [0, 1])
 
-        # F-029: uint32 wrap-around and negative/out-of-range counts and indices must be rejected!
+        # F-029 & F-032: uint32 wrap-around and negative/out-of-range/non-int counts, indices,
+        # and max_ticks must be rejected before native conversion!
         for bad_n in (0, -1, 65_537, 2**32 + 1, True):
             with self.assertRaises(ValueError):
                 ArenaVecEnv(bad_n, num_threads=1)
+        for bad_threads in (-1, 65_537, 2**32 + 1, True):
+            with self.assertRaises(ValueError):
+                ArenaVecEnv(1, num_threads=bad_threads)
+        for bad_base in (-1, 65_537, 2**32 + 1, True):
+            with self.assertRaises(ValueError):
+                ScriptedBaselineBatch(bad_base)
+        with ScriptedBaselineBatch(2) as bot_chk:
+            for bad_bidx in (-1, 2, 2**32, True):
+                with self.assertRaises(IndexError):
+                    bot_chk.reset_env(bad_bidx)
+        # F-032: SimConfigSpec.max_ticks accepts 0 (preset sentinel) and 2**32 - 1, rejects negatives/overflow/bools/floats.
+        self.assertEqual(SimConfigSpec(max_ticks=0).to_c().max_ticks, 0)
+        self.assertEqual(SimConfigSpec(max_ticks=(1 << 32) - 1).to_c().max_ticks, (1 << 32) - 1)
+        for bad_ticks in (-1, 2**32, 2**32 + 1, True, False, 1.5, "10", None):
+            with self.assertRaises(ValueError):
+                SimConfigSpec(max_ticks=bad_ticks).to_c()  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ArenaVecEnv(1, num_threads=1, config=SimConfigSpec(max_ticks=2**32))
         with ArenaVecEnv(2, num_threads=1, config=SimConfigSpec(auto_reset=False)) as env3:
             env3.reset([1, 2])
             for bad_idx in (-1, 2, 2**32, True):
@@ -340,6 +359,13 @@ class TestSimTrainPipeline(unittest.TestCase):
                     env3.get_stats(bad_idx)
                 with self.assertRaises(IndexError):
                     ReplayRecorder(env3, bad_idx, "bad")
+            with ReplayRecorder(env3, 0, "bounds_check") as rec_chk:
+                for bad_mv in (-1, MOVE_ACTIONS, 256, True):
+                    with self.assertRaises(ValueError):
+                        rec_chk.capture(bad_mv, 0, "")
+                for bad_vb in (-1, VERB_ACTIONS, 256, True):
+                    with self.assertRaises(ValueError):
+                        rec_chk.capture(0, bad_vb, "")
 
     def test_gru_reset_parity_and_mask_safety(self) -> None:
         torch.manual_seed(0)
@@ -884,8 +910,9 @@ class TestSimTrainPipeline(unittest.TestCase):
             self.assertEqual(float(ds_ab.obs[-1, 156]), 0.0)
             self.assertEqual(int(ds_ab.verb_masks[-1, V_PICKUP_TORCH]), 0)
 
-            # 7) F-012 (reopened): two identified ground torches A (z=564, id="tA") & B (z=567, id="tB")
-            #    with player at z=565.4; picking up farther torch B by target ID MUST remove B and leave ONLY A!
+            # 7) F-012 / F-031: two genuinely inferred ground torches A (z=564, id="tA") & B (z=567, id="tB")
+            #    with player at z=565.4; picking up farther torch B by target ID MUST remove B and leave ONLY A
+            #    (verified both while recorded lights show tA AND after recorded lights disappear).
             two_dir = Path(td) / "two_torches"
             two_dir.mkdir()
             two_frames: list[dict] = []
@@ -898,12 +925,23 @@ class TestSimTrainPipeline(unittest.TestCase):
                 if i == 0:
                     rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 564.0}]
                     busy = True
+                    tc = 3
+                elif i == 1:
+                    busy = True
+                    tc = 3
                 elif i == 2:
                     busy = True
                     tc = 2
                     lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
+                elif 3 <= i <= 5:
+                    tc = 2
+                    lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
                 elif i == 6:
                     rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 567.0}]
+                    busy = True
+                    tc = 2
+                    lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
+                elif i == 7:
                     busy = True
                     tc = 2
                     lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
@@ -934,10 +972,14 @@ class TestSimTrainPipeline(unittest.TestCase):
                         {"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0},
                         {"id": "tB", "prefab": "torch", "x": -633.0, "z": 567.0, "r": 5.0},
                     ]
-                else:
+                elif 24 <= i <= 29:
                     # Confirmed pickup of B: torch_cnt 1->2 and only tA remains in recorded lights!
                     tc = 2
                     lights = [{"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}]
+                else:
+                    # Recorded lights clear (i >= 30): surviving inferred torch MUST be ONLY A!
+                    tc = 2
+                    lights = []
                 fr = _make_demo_frame(
                     t, px=-633.0, pz=565.4, mv=(i == 0), hands="hambat", lantern_pct=0.0,
                     lights=lights, rpcs=rpcs, source="human", run_id="two-torches",
@@ -949,10 +991,135 @@ class TestSimTrainPipeline(unittest.TestCase):
                 "\n".join(json.dumps(f) for f in two_frames) + "\n", encoding="utf-8"
             )
             ds_two = load_human_bc_dataset(demos_dir=two_dir, cache_path=None, force_rebuild=True)
-            # Only torch A (z=564 -> dz = -1.4 / 25.0) should remain: slot 0 present, slot 1 empty!
+            # While tA is still in recorded lights (bin around i=28 -> idx 14), slot 1 MUST already be empty!
+            self.assertEqual(float(ds_two.obs[14, 156]), 1.0)
+            self.assertAlmostEqual(float(ds_two.obs[14, 158]), (564.0 - 565.4) / 25.0, places=4)
+            self.assertEqual(float(ds_two.obs[14, 160]), 0.0)
+            # After recorded lights clear, ONLY inferred torch A (z=564 -> dz = -1.4 / 25.0) survives!
             self.assertEqual(float(ds_two.obs[-1, 156]), 1.0)
             self.assertAlmostEqual(float(ds_two.obs[-1, 158]), (564.0 - 565.4) / 25.0, places=4)
             self.assertEqual(float(ds_two.obs[-1, 160]), 0.0)
+
+            # 8) F-012 (mixed-origin): preexisting torch B (id="tB", z=566.0) + tossed inferred torch A
+            #    (id="tA", z=564.0). Picking up preexisting tB MUST NOT remove inferred tA via distance fallback!
+            mixed_dir = Path(td) / "mixed_torches"
+            mixed_dir.mkdir()
+            mixed_frames: list[dict] = []
+            lt_a = {"id": "tA", "prefab": "torch", "x": -633.0, "z": 564.0, "r": 5.0}
+            lt_b = {"id": "tB", "prefab": "torch", "x": -633.0, "z": 566.0, "r": 5.0}
+            for i in range(36):
+                t = i * 0.05
+                rpcs = []
+                busy = False
+                tc = 2
+                lights = [lt_b]
+                if i == 0:
+                    rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 564.0}]
+                    busy = True
+                elif i == 1:
+                    busy = True
+                elif i == 2:
+                    busy = True
+                    tc = 1
+                    lights = [lt_b, lt_a]
+                elif 3 <= i <= 11:
+                    tc = 1
+                    lights = [lt_b, lt_a]
+                elif i == 12:
+                    rpcs = [{"rpc": "ActionButton", "action": "PICKUP", "target": {"id": "tB", "prefab": "torch"}}]
+                    tc = 1
+                    lights = [lt_b, lt_a]
+                elif 13 <= i <= 15:
+                    tc = 1
+                    lights = [lt_b, lt_a]
+                elif 16 <= i <= 21:
+                    # Confirmed pickup of preexisting tB -> only tA remains
+                    tc = 2
+                    lights = [lt_a]
+                else:
+                    # Recorded lights disappear -> inferred tA MUST survive!
+                    tc = 2
+                    lights = []
+                fr = _make_demo_frame(
+                    t, px=-633.0, pz=565.4, mv=(i == 0), hands="hambat", lantern_pct=0.0,
+                    lights=lights, rpcs=rpcs, source="human", run_id="mixed-torches",
+                )
+                fr["p"]["busy"] = busy
+                fr["p"]["torch_cnt"] = tc
+                mixed_frames.append(fr)
+            (mixed_dir / "mixed.jsonl").write_text(
+                "\n".join(json.dumps(f) for f in mixed_frames) + "\n", encoding="utf-8"
+            )
+            ds_mixed = load_human_bc_dataset(demos_dir=mixed_dir, cache_path=None, force_rebuild=True)
+            self.assertEqual(float(ds_mixed.obs[-1, 156]), 1.0)
+            self.assertAlmostEqual(float(ds_mixed.obs[-1, 158]), (564.0 - 565.4) / 25.0, places=4)
+            self.assertEqual(float(ds_mixed.obs[-1, 160]), 0.0)
+
+            # 9) F-030 (order-independent torch binding): preexisting A (z=565) and newly tossed B (z=567)
+            #    are only 2.0u apart (<= 2.5u). Whether raw lights are ordered [A, B] or [B, A], exact
+            #    match B must bind to the tossed torch (dz = (567.0 - 565.4) / 25.0 = +0.064, NOT -0.016),
+            #    and picking up preexisting A afterwards must leave B intact.
+            lt_ord_a = {"id": "tA", "prefab": "torch", "x": -633.0, "z": 565.0, "r": 5.0}
+            lt_ord_b = {"id": "tB", "prefab": "torch", "x": -633.0, "z": 567.0, "r": 5.0}
+            order_results: list[tuple[float, float, float]] = []
+            for ord_name, pair in (("ab", [lt_ord_a, lt_ord_b]), ("ba", [lt_ord_b, lt_ord_a])):
+                ord_dir = Path(td) / f"ord_{ord_name}"
+                ord_dir.mkdir()
+                ord_frames: list[dict] = []
+                for i in range(36):
+                    t = i * 0.05
+                    rpcs = []
+                    busy = False
+                    tc = 2
+                    lights = []
+                    if i == 0:
+                        rpcs = [{"rpc": "RightClick", "action": "TOSS", "x": -633.0, "z": 567.0}]
+                        busy = True
+                    elif i == 1:
+                        busy = True
+                    elif i == 2:
+                        # Both lights appear together on confirmation frame (hardest order-sensitivity case)
+                        busy = True
+                        tc = 1
+                        lights = list(pair)
+                    elif 3 <= i <= 11:
+                        tc = 1
+                        lights = list(pair)
+                    elif i == 12:
+                        rpcs = [{"rpc": "ActionButton", "action": "PICKUP", "target": {"id": "tA", "prefab": "torch"}}]
+                        tc = 1
+                        lights = list(pair)
+                    elif 13 <= i <= 15:
+                        tc = 1
+                        lights = list(pair)
+                    elif 16 <= i <= 21:
+                        tc = 2
+                        lights = [lt_ord_b]
+                    else:
+                        tc = 2
+                        lights = []
+                    fr = _make_demo_frame(
+                        t, px=-633.0, pz=565.4, mv=(i == 0), hands="hambat", lantern_pct=0.0,
+                        lights=lights, rpcs=rpcs, source="human", run_id=f"ord-{ord_name}",
+                    )
+                    fr["p"]["busy"] = busy
+                    fr["p"]["torch_cnt"] = tc
+                    ord_frames.append(fr)
+                (ord_dir / f"ord_{ord_name}.jsonl").write_text(
+                    "\n".join(json.dumps(f) for f in ord_frames) + "\n", encoding="utf-8"
+                )
+                ds_ord = load_human_bc_dataset(demos_dir=ord_dir, cache_path=None, force_rebuild=True)
+                order_results.append(
+                    (
+                        float(ds_ord.obs[-1, 156]),
+                        float(ds_ord.obs[-1, 158]),
+                        float(ds_ord.obs[-1, 160]),
+                    )
+                )
+            self.assertEqual(order_results[0], order_results[1])
+            self.assertEqual(order_results[0][0], 1.0)
+            self.assertAlmostEqual(order_results[0][1], (567.0 - 565.4) / 25.0, places=4)
+            self.assertEqual(order_results[0][2], 0.0)
 
     def test_bc_chunking_preserves_short_tail_and_validates_seq_len(self) -> None:
         # F-010: segment of seq_len + 1 steps keeps terminal OPEN_CHEST; seq_len <= 0 rejected.
@@ -1373,6 +1540,8 @@ class TestSimTrainPipeline(unittest.TestCase):
             assert off_ts is not None
             self.assertTrue(off_meta.get("interrupted_off_cycle"))
             self.assertFalse(bool(off_ts["anneal_unlocked"]))
+            self.assertEqual(off_ts["best_score"], [-1.0, -1.0, -1.0])
+            self.assertFalse((out_dir / "r_offcycle" / "best.pt").exists())
             self.assertAlmostEqual(float(off_ts["cur_dmg_scale"]), 2.5, places=6)
             # Resume to update 2 (final update): cur_dmg_scale stays 2.5 during update 2 because annealing wasn't unlocked at upd 1!
             train_ppo(
