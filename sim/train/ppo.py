@@ -913,6 +913,9 @@ def train_ppo(
     b_rew = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
     b_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
     b_prev_done = torch.zeros((rollout_len, num_envs), dtype=torch.float32, device=rollout_device)
+    b_rew_np = np.zeros((rollout_len, num_envs), dtype=np.float32)
+    b_done_np = np.zeros((rollout_len, num_envs), dtype=np.float32)
+    b_prev_done_np = np.zeros((rollout_len, num_envs), dtype=np.float32)
 
     recent_eps: list[dict] = []
     t_start = time.perf_counter()
@@ -939,7 +942,8 @@ def train_ppo(
         h_actor = rollout_model.actor.init_hidden(num_envs, rollout_device)
         h_critic = rollout_model.critic.init_hidden(num_envs, rollout_device)
         h_ref = rollout_bc_ref.init_hidden(num_envs, rollout_device) if rollout_bc_ref is not None else None
-        prev_done = torch.zeros((num_envs,), dtype=torch.float32, device=rollout_device)
+        prev_done_np = np.zeros((num_envs,), dtype=np.float32)
+        prev_done_any = False
         prev_ag_dead = np.zeros((num_envs,), dtype=bool)
 
         # Light episode-phase stagger (0..120 steps across envs) so parallel envs desync naturally
@@ -1015,8 +1019,9 @@ def train_ppo(
                 mm_t = torch.from_numpy(mm_np).to(rollout_device)
                 vm_t = torch.from_numpy(vm_np).to(rollout_device)
 
-                if h_actor is not None:
-                    reset_m = (1.0 - prev_done).view(1, num_envs, 1)
+                b_prev_done_np[t] = prev_done_np
+                if h_actor is not None and prev_done_any:
+                    reset_m = (1.0 - torch.from_numpy(prev_done_np).to(rollout_device)).view(1, num_envs, 1)
                     h_actor = h_actor * reset_m
                     h_critic = h_critic * reset_m
                     if track_ref:
@@ -1026,7 +1031,6 @@ def train_ppo(
                 b_extra[t] = extra_t
                 b_mm[t] = mm_t
                 b_vm[t] = vm_t
-                b_prev_done[t] = prev_done
 
                 m_act, v_act, logp, val, h_actor, h_critic = rollout_model.rollout_step(
                     obs_t, extra_t, mm_t, vm_t, h_actor, h_critic
@@ -1040,8 +1044,13 @@ def train_ppo(
                 b_logp[t] = logp
                 b_val[t] = val
 
-                m_act_np = (m_act if rollout_device.type == "cpu" else m_act.cpu()).numpy().astype(np.uint8)
-                v_act_np = (v_act if rollout_device.type == "cpu" else v_act.cpu()).numpy().astype(np.uint8)
+                # Pack (move, verb) into one uint8 GPU->CPU transfer to halve per-step PCIe syncs.
+                if rollout_device.type == "cpu":
+                    m_act_np = m_act.numpy().astype(np.uint8)
+                    v_act_np = v_act.numpy().astype(np.uint8)
+                else:
+                    acts_cpu = torch.stack((m_act, v_act), dim=0).to(dtype=torch.uint8).cpu().numpy()
+                    m_act_np, v_act_np = acts_cpu[0], acts_cpu[1]
                 obs_np, extra_np, rew_np, done_np, out_np, mm_np, vm_np, done_stats = env.step(
                     m_act_np,
                     v_act_np,
@@ -1126,14 +1135,20 @@ def train_ppo(
                     + term_train
                 ).astype(np.float32)
 
-                b_rew[t] = torch.from_numpy(train_rew).to(rollout_device)
-                done_f = torch.from_numpy(done_np.astype(np.float32)).to(rollout_device)
-                b_done[t] = done_f
-                prev_done = done_f
+                b_rew_np[t] = train_rew
+                done_f_np = is_done.astype(np.float32)
+                b_done_np[t] = done_f_np
+                prev_done_np = done_f_np
+                prev_done_any = bool(is_done.any())
                 if done_stats:
                     recent_eps.extend(done_stats)
                     if len(recent_eps) > 400:
                         recent_eps = recent_eps[-400:]
+
+            # Bulk-copy staged rewards/done flags once per rollout instead of 512 tiny per-step H2D copies.
+            b_rew.copy_(torch.from_numpy(b_rew_np))
+            b_done.copy_(torch.from_numpy(b_done_np))
+            b_prev_done.copy_(torch.from_numpy(b_prev_done_np))
 
             global_steps += batch_steps
             _synchronize_device(rollout_device)
@@ -1144,8 +1159,8 @@ def train_ppo(
                 obs_last = torch.from_numpy(obs_np).to(rollout_device)
                 extra_last = torch.from_numpy(extra_np).to(rollout_device)
                 hc_boot = h_critic
-                if hc_boot is not None:
-                    hc_boot = hc_boot * (1.0 - prev_done).view(1, num_envs, 1)
+                if hc_boot is not None and prev_done_any:
+                    hc_boot = hc_boot * (1.0 - torch.from_numpy(prev_done_np).to(rollout_device)).view(1, num_envs, 1)
                 last_val, _ = rollout_model.critic.forward_step(obs_last, extra_last, hc_boot)
                 advantages, returns = _compute_gae(b_rew, b_val, b_done, last_val, gamma, gae_lambda)
 
@@ -1174,12 +1189,12 @@ def train_ppo(
                 u_ha, u_hc, u_href = init_ha, init_hc, init_href
 
             model.train()
-            pg_losses = []
-            vf_losses = []
-            ent_ms = []
-            ent_vs = []
-            kls_approx = []
-            bc_kls = []
+            # Accumulate minibatch scalar logs on-device to eliminate per-minibatch GPU->CPU .item() stalls.
+            vf_sum = torch.zeros((), dtype=torch.float32, device=device)
+            ent_m_sum = torch.zeros((), dtype=torch.float32, device=device)
+            ent_v_sum = torch.zeros((), dtype=torch.float32, device=device)
+            kl_sum = torch.zeros((), dtype=torch.float32, device=device)
+            vf_cnt = ent_cnt = kl_cnt = 0
             actor_kl_stopped = False
 
             for _ in range(ppo_epochs):
@@ -1208,7 +1223,8 @@ def train_ppo(
                         vf_loss.backward()
                         torch.nn.utils.clip_grad_norm_(model.critic.parameters(), max_grad_norm)
                         critic_opt.step()
-                        vf_losses.append(float(vf_loss.item()))
+                        vf_sum += vf_loss.detach()
+                        vf_cnt += 1
                         continue
 
                     if actor_kl_stopped:
@@ -1223,7 +1239,8 @@ def train_ppo(
                             (vf_coef * vf_loss).backward()
                             torch.nn.utils.clip_grad_norm_(model.critic.parameters(), max_grad_norm)
                             critic_opt.step()
-                        vf_losses.append(float(vf_loss.item()))
+                        vf_sum += vf_loss.detach()
+                        vf_cnt += 1
                         continue
 
                     new_logp, ent_m, ent_v, new_val, m_lp_all, v_lp_all = model.evaluate_sequences(
@@ -1236,7 +1253,8 @@ def train_ppo(
 
                     if target_kl > 0.0 and float(approx_kl.item()) > 1.5 * target_kl:
                         actor_kl_stopped = True
-                        kls_approx.append(float(approx_kl.item()))
+                        kl_sum += approx_kl.detach()
+                        kl_cnt += 1
                         v_clipped = mb_old_val + torch.clamp(new_val - mb_old_val, -clip_coef * 5.0, clip_coef * 5.0)
                         vf_loss = torch.max(
                             F.smooth_l1_loss(new_val, mb_ret, beta=2.0, reduction="none"),
@@ -1247,7 +1265,8 @@ def train_ppo(
                             (vf_coef * vf_loss).backward()
                             torch.nn.utils.clip_grad_norm_(model.critic.parameters(), max_grad_norm)
                             critic_opt.step()
-                        vf_losses.append(float(vf_loss.item()))
+                        vf_sum += vf_loss.detach()
+                        vf_cnt += 1
                         continue
 
                     adv_norm = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
@@ -1268,7 +1287,6 @@ def train_ppo(
                     ent_v_mean = ent_v.mean()
                     actor_loss = pg_loss - cur_ent_m * ent_m_mean - cur_ent_v * ent_v_mean
 
-                    bc_kl_val = 0.0
                     if cur_kl > 0.0 and bc_ref_actor is not None:
                         with torch.no_grad():
                             ref_m, ref_v, _ = bc_ref_actor.forward_sequence(mb_obs, mb_pd, mb_href)
@@ -1279,7 +1297,6 @@ def train_ppo(
                         kl_v = (v_lp_all.exp() * (v_lp_all - ref_v_lp)).sum(dim=-1).mean()
                         bc_kl = kl_m + kl_v
                         actor_loss = actor_loss + cur_kl * bc_kl
-                        bc_kl_val = float(bc_kl.item())
 
                     actor_opt.zero_grad(set_to_none=True)
                     critic_opt.zero_grad(set_to_none=True)
@@ -1289,12 +1306,13 @@ def train_ppo(
                     actor_opt.step()
                     critic_opt.step()
 
-                    pg_losses.append(float(pg_loss.item()))
-                    vf_losses.append(float(vf_loss.item()))
-                    ent_ms.append(float(ent_m_mean.item()))
-                    ent_vs.append(float(ent_v_mean.item()))
-                    kls_approx.append(float(approx_kl.item()))
-                    bc_kls.append(bc_kl_val)
+                    vf_sum += vf_loss.detach()
+                    ent_m_sum += ent_m_mean.detach()
+                    ent_v_sum += ent_v_mean.detach()
+                    kl_sum += approx_kl.detach()
+                    vf_cnt += 1
+                    ent_cnt += 1
+                    kl_cnt += 1
 
             _sync_module_weights(model, rollout_model)
             _synchronize_device(device)
@@ -1311,12 +1329,16 @@ def train_ppo(
                 tr_dmg = float(np.mean([e["ag_damage"] for e in recent_eps])) if tr_n else 0.0
                 tr_ret = float(np.mean([e["episode_return"] for e in recent_eps])) if tr_n else 0.0
                 tr_sec = float(np.mean([e["sim_secs"] for e in recent_eps])) if tr_n else 0.0
+                vf_mean = float(vf_sum.item()) / max(1, vf_cnt)
+                ent_m_val = float(ent_m_sum.item()) / ent_cnt if ent_cnt else 0.0
+                ent_v_val = float(ent_v_sum.item()) / ent_cnt if ent_cnt else 0.0
+                kl_val = float(kl_sum.item()) / kl_cnt if kl_cnt else 0.0
                 print(
                     f"[{run_name}] upd {upd:4d}/{num_updates} | steps={global_steps:9,d} | "
                     f"sps={upd_sps:7,.0f} (roll={t_roll:.2f}s upd={t_upd:.2f}s) | "
                     f"tr_win={tr_win:4.1f}% kill={tr_kill:4.1f}% p2={tr_p2:4.1f}% dmg={tr_dmg:5.0f} ret={tr_ret:+5.2f} t={tr_sec:5.1f}s | "
-                    f"vf={np.mean(vf_losses):.3f} entM={np.mean(ent_ms) if ent_ms else 0:.2f} "
-                    f"entV={np.mean(ent_vs) if ent_vs else 0:.2f} kl={np.mean(kls_approx) if kls_approx else 0:.4f}"
+                    f"vf={vf_mean:.3f} entM={ent_m_val:.2f} "
+                    f"entV={ent_v_val:.2f} kl={kl_val:.4f}"
                     + (" [CRITIC_WARMUP]" if in_critic_warmup else "")
                 )
 

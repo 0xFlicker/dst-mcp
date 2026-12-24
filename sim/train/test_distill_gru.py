@@ -302,6 +302,83 @@ class DistillGruTests(unittest.TestCase):
         np.testing.assert_allclose(rew, [0.80, 0.0, 0.0, 0.0], atol=1e-6)
         np.testing.assert_array_equal(cnt, [1, 0, 0, 3])
 
+    def test_ppo_cuda_on_device_rollout_packed_actions_and_staged_buffers(self) -> None:
+        from unittest import mock
+        import torch
+        from sim.train import ppo as ppo_mod
+        from sim.train.env import ArenaVecEnv
+        from sim.train.model import ActorCritic
+        from sim.train.ppo import train_ppo
+
+        if not torch.cuda.is_available():
+            return
+        orig_step = ArenaVecEnv.step
+        orig_gae = ppo_mod._compute_gae
+        orig_eval_seq = ActorCritic.evaluate_sequences
+        rollout_calls = {"n": 0}
+        gae_seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+        pd_t3_max: list[float] = []
+
+        def _spy_step(self_env, move_acts, verb_acts, collect_stats=False):
+            out = orig_step(self_env, move_acts, verb_acts, collect_stats=collect_stats)
+            if collect_stats:
+                idx = rollout_calls["n"]
+                rollout_calls["n"] += 1
+                if idx == 2:
+                    obs_np, extra_np, rew_np, done_np, out_np, mm_np, vm_np, done_stats = out
+                    rew_np = rew_np.copy()
+                    done_np = done_np.copy()
+                    out_np = out_np.copy()
+                    done_np[0] = 1
+                    out_np[0] = 3  # WilsonDied
+                    rew_np[0] = -10.0005
+                    return obs_np, extra_np, rew_np, done_np, out_np, mm_np, vm_np, done_stats
+            return out
+
+        def _spy_gae(rew, val, done, last_val, gamma, gae_lambda):
+            gae_seen.append((rew.detach().cpu().clone(), done.detach().cpu().clone()))
+            return orig_gae(rew, val, done, last_val, gamma, gae_lambda)
+
+        def _spy_eval_seq(self_ac, obs_seq, extra_seq, prev_dones_seq, *args, **kwargs):
+            pd_t3_max.append(float(prev_dones_seq[3].max().item()))
+            return orig_eval_seq(self_ac, obs_seq, extra_seq, prev_dones_seq, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(ArenaVecEnv, "step", _spy_step),
+                mock.patch.object(ppo_mod, "_compute_gae", _spy_gae),
+                mock.patch.object(ActorCritic, "evaluate_sequences", _spy_eval_seq),
+            ):
+                ckpt = train_ppo(
+                    run_name="cuda_packed_unit",
+                    arch="gru",
+                    hidden_dim=32,
+                    total_steps=64,
+                    num_envs=8,
+                    num_threads=2,
+                    rollout_len=8,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds=1,
+                    out_dir=Path(tmp),
+                    device_str="cuda",
+                    rollout_device_str="train",
+                )
+            self.assertEqual(len(gae_seen), 1)
+            rew_buf, done_buf = gae_seen[0]
+            self.assertLess(float(rew_buf[2, 0].item()), -1.0, "staged death reward was not copied to b_rew")
+            self.assertEqual(float(done_buf[2, 0].item()), 1.0, "staged done flag was not copied to b_done")
+            self.assertGreater(max(pd_t3_max), 0.5, "staged prev_done reset flag at t+1 did not reach evaluate_sequences")
+            self.assertTrue(ckpt.is_file())
+            raw = torch.load(ckpt, map_location="cpu", weights_only=True)
+            for k, t in raw["actor_state_dict"].items():
+                self.assertEqual(t.dtype, torch.float32, f"actor param {k} must stay fp32")
+                self.assertTrue(bool(torch.isfinite(t).all()), f"actor param {k} has non-finite values")
+            for k, t in raw["critic_state_dict"].items():
+                self.assertEqual(t.dtype, torch.float32, f"critic param {k} must stay fp32")
+                self.assertTrue(bool(torch.isfinite(t).all()), f"critic param {k} has non-finite values")
+
 
 if __name__ == "__main__":
     unittest.main()
