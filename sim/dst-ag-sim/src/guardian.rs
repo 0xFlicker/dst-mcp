@@ -765,6 +765,8 @@ impl AncientGuardian {
                                 arena.schedule_cavein(delay, rx, rz);
                             }
                         }
+                        // minotaur.lua:209: permanent pillar slams also fire ms_miniquake.
+                        arena.schedule_miniquake_debris(self.x, self.z, rng);
                     }
                     if self.charge_ticks >= AG_CHARGE_STUN_MIN_TICKS {
                         // Exact integer tick total stun from StunPre entry (no 6.0 s cap; empirical max 7.60s).
@@ -834,8 +836,20 @@ impl AncientGuardian {
             }
             AgState::StunPst => {
                 if self.state_ticks >= AG_STUN_PST_TICKS {
-                    enter_state(self, AgState::Walk);
                     self.atk_cd = 0.6;
+                    // minotaur.lua:481-484 + minotaurbrain.lua:70-102: ChaseAndRam becomes
+                    // RUNNING during stun_pst while shouldjumpattack is blocked by "busy",
+                    // so idle immediately preempts into PawLoop when ram-eligible.
+                    let preempt_ram = target_pos.is_some()
+                        && !(self.has_rammed && gd <= AG_HASRAMMED_MELEE_DIST)
+                        && self.rammed_cd <= 0.0
+                        && !self.close_to_pillar(arena);
+                    if preempt_ram {
+                        self.rot_rad = (tz - self.z).atan2(tx - self.x);
+                        enter_state(self, AgState::PawLoop);
+                    } else {
+                        enter_state(self, AgState::Walk);
+                    }
                 }
             }
             AgState::JumpAtkPre => {

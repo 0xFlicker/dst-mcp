@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0xc093_da0b_6745_e156;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x3fed_4b00_9aab_fcd7;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -5088,4 +5088,106 @@ fn truth_gate_23_flower_cave_fire_burnout_and_empty_hand_craft() {
     }
     assert_eq!(e_craft.player.hands, HandItem::Torch, "CraftTorch into empty HANDS must auto-equip");
     assert_eq!(e_craft.player.torch_cnt(), tc0 + 1);
+}
+
+#[test]
+fn truth_gate_24_rev10_stun_pst_ram_and_miniquake_debris() {
+    // 1. Phase 2 StunPst exit: when ram-eligible (not close to pillar, rammed_cd <= 0, not
+    //    blocked by has_rammed melee range), Klei's ChaseAndRam preempts shouldjumpattack ->
+    //    transitions directly into PawLoop rather than JumpAtkPre (0/204 in run-01..10.jsonl).
+    let mut e = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        1001,
+    );
+    e.shadow_pop_cd = 999.0;
+    e.ag.phase2 = true;
+    e.ag.hp = 5000.0;
+    e.ag.x = -634.0;
+    e.ag.z = 562.0;
+    e.ag.state = AgState::StunPst;
+    e.ag.state_ticks = AG_STUN_PST_TICKS - 1;
+    e.ag.rammed_cd = 0.0;
+    e.ag.leap_cd = 0.0;
+    e.ag.has_rammed = false;
+    e.player.x = -634.0;
+    e.player.z = 552.0; // 10u away, clear line of sight (would leap if Walk ran first!)
+    e.step_single_tick();
+    assert_eq!(
+        e.ag.state,
+        AgState::PawLoop,
+        "Phase 2 StunPst exit with ram available must preempt directly into PawLoop, not JumpAtkPre"
+    );
+
+    // 2. When AG IS close to a pillar or rammed_cd > 0, StunPst exits to Walk so JumpAtkPre still fires!
+    let mut e_leap = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        1002,
+    );
+    e_leap.shadow_pop_cd = 999.0;
+    e_leap.ag.phase2 = true;
+    e_leap.ag.hp = 5000.0;
+    e_leap.ag.x = -634.0;
+    e_leap.ag.z = 562.0;
+    e_leap.ag.state = AgState::StunPst;
+    e_leap.ag.state_ticks = AG_STUN_PST_TICKS - 1;
+    e_leap.ag.rammed_cd = 2.0;
+    e_leap.ag.leap_cd = 0.0;
+    e_leap.ag.has_rammed = false;
+    e_leap.player.x = -634.0;
+    e_leap.player.z = 552.0;
+    e_leap.step_single_tick();
+    assert_eq!(e_leap.ag.state, AgState::Walk);
+    e_leap.step_single_tick();
+    assert_eq!(
+        e_leap.ag.state,
+        AgState::JumpAtkPre,
+        "Phase 2 leap must still trigger normally from Walk when ram is unavailable"
+    );
+
+    // 3. Permanent pillar slam schedules 20 ms_miniquake falling debris (quaker.lua: 20 raw = 4 HP armored within 2.0u).
+    let mut e_mq = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        1003,
+    );
+    e_mq.shadow_pop_cd = 999.0;
+    // Place Wilson right at (-634, 562) and manually trigger a deterministic miniquake impact at his feet.
+    e_mq.player.x = -634.0;
+    e_mq.player.z = 562.0;
+    e_mq.ag.x = -655.0;
+    e_mq.ag.state = AgState::StunLoop;
+    e_mq.ag.stun_target_ticks = 900;
+    e_mq.arena.pending_miniquake.push((0.02, -633.0, 562.0)); // 1.0u <= 2.0u -> hits Wilson!
+    e_mq.arena.pending_miniquake.push((0.02, -631.5, 562.0)); // 2.5u > 2.0u -> misses Wilson!
+    let hp0 = e_mq.player.hp;
+    let hits0 = e_mq.cavein_hits_taken;
+    e_mq.step_single_tick();
+    assert!(
+        (hp0 - e_mq.player.hp - 4.0).abs() < 0.05,
+        "ms_miniquake debris within 2.0u must deal 20 raw (4.0 HP armored), got hp {} -> {}",
+        hp0,
+        e_mq.player.hp
+    );
+    assert_eq!(e_mq.cavein_hits_taken, hits0 + 1);
+
+    // Verify permanent pillar slam itself schedules ~20 miniquake debris items.
+    let mut rng = Rng::seed(1004);
+    e_mq.arena.pending_miniquake.clear();
+    e_mq.arena.schedule_miniquake_debris(-634.0, 562.0, &mut rng);
+    assert_eq!(
+        e_mq.arena.pending_miniquake.len(),
+        MINIQUAKE_DEBRIS_COUNT as usize,
+        "ms_miniquake must schedule 20 falling debris items"
+    );
 }

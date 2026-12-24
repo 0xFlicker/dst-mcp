@@ -541,7 +541,9 @@ def _compute_discipline_penalties(
         for slot in range(4):
             gt_cnt += (pre_obs[:, 156 + slot * 4] > 0.5).astype(np.float32)
         over_torch = (v_act == 12) & ((pre_obs[:, 18] * 3.0 + gt_cnt) >= 0.9)
-        pen += np.where(over_hat | over_torch, float(overcraft_pen), 0.0).astype(np.float32)
+        # 1 lightbulb adds +19.2% lantern fuel (90s / 468s); refueling at >= 90% wastes most of the bulb.
+        over_refuel = (v_act == 13) & (pre_obs[:, 15] >= 0.90)
+        pen += np.where(over_hat | over_torch | over_refuel, float(overcraft_pen), 0.0).astype(np.float32)
     return pen
 
 

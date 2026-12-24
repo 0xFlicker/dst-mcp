@@ -534,6 +534,12 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, cx);
             mix_f32(&mut mix_u64, cz);
         }
+        mix_u64(self.arena.pending_miniquake.len() as u64);
+        for &(rem, mx, mz) in &self.arena.pending_miniquake {
+            mix_f32(&mut mix_u64, rem);
+            mix_f32(&mut mix_u64, mx);
+            mix_f32(&mut mix_u64, mz);
+        }
         mix_u64(self.arena.next_entity_id as u64);
         mix_u64(self.arena.pillars.len() as u64);
         for pl in &self.arena.pillars {
@@ -1593,8 +1599,9 @@ impl ArenaEnv {
         }
         self.spiders.retain(|sp| sp.hp > 0.0);
 
-        // 4. Arena scheduled/falling cave-ins & obstacle timers.
+        // 4. Arena scheduled/falling cave-ins, ms_miniquake debris & obstacle timers.
         let impacts = self.arena.tick(DT);
+        let mq_impacts = self.arena.tick_miniquake(DT);
         self.arena.update_cavein_passthrough(self.player.x, self.player.z);
         for (ix, iz) in impacts {
             if !self.player.dead && dist(self.player.x, self.player.z, ix, iz) <= PILLAR_FALLING_HIT_RADIUS {
@@ -1602,6 +1609,18 @@ impl ArenaEnv {
                 self.cavein_hits_taken += 1;
             }
         }
+        for (mx, mz) in mq_impacts {
+            if !self.player.dead && dist(self.player.x, self.player.z, mx, mz) <= MINIQUAKE_HIT_RADIUS {
+                self.player.apply_damage(MINIQUAKE_RAW_DAMAGE);
+                self.cavein_hits_taken += 1;
+            }
+            for sp in &mut self.spiders {
+                if sp.hp > 0.0 && sp.drop_rem <= 0.0 && dist(sp.x, sp.z, mx, mz) <= MINIQUAKE_HIT_RADIUS {
+                    sp.hp = (sp.hp - MINIQUAKE_RAW_DAMAGE).max(0.0);
+                }
+            }
+        }
+        self.spiders.retain(|sp| sp.hp > 0.0);
         if self.player.dead {
             self.done = true;
             self.outcome = Outcome::WilsonDied;

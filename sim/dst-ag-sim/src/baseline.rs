@@ -960,7 +960,7 @@ impl ScriptedBaseline {
             let safe_sh_stun = shadows.iter().all(|s| !s.atk || s.dist > 3.9 || s.atk_el > 0.55);
             if safe_sh_stun && self.stun_ring2_rem <= 0.0 {
                 let want_hat = (hats == 0 || (hats == 1 && head_pct < 0.55)) && skin_cnt >= 1 && grass_cnt >= 3;
-                let want_cap = blue_cnt > 0 && (hp <= 28.0 || (hp <= 60.0 && san_now <= 2.0));
+                let want_cap = blue_cnt > 0 && (hp <= 42.0 || (hp <= 95.0 && san_now <= 8.0));
                 if want_hat || want_cap {
                     if holding_swing {
                         return (PolicyAction::HOLD, "wait_swing_stun_item");
@@ -1152,9 +1152,9 @@ impl ScriptedBaseline {
         if !lan_ground && !self.dropped_in_flight && (!ag_vis || ag_dist >= 8.0 || is_behind_ready) {
             let safe_blue_san = san_now <= 5.0 || san_now >= 46.0;
             if blue_cnt > 0
-                && ((sh_safe_eat && (hp <= 28.0 || (hp <= 85.0 && safe_blue_san)))
-                    || (sh_no_beak_eat && san_now <= 2.0 && hp <= 60.0)
-                    || (sh_no_beak_eat && hp <= 25.0))
+                && ((sh_safe_eat && (hp <= 42.0 || (hp <= 95.0 && (safe_blue_san || san_now <= 8.0))))
+                    || (sh_no_beak_eat && san_now <= 8.0 && hp <= 85.0)
+                    || (sh_no_beak_eat && hp <= 38.0))
             {
                 return (PolicyAction::new(0, VerbAction::EatBluecap), "eat_bluecap_emerg");
             }

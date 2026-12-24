@@ -45,7 +45,12 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   ignition/spread/permanent burnout from burning AG (`minotaur.lua` `MakeLargePropagator`),
 ///   plus vanilla empty-hand `CraftTorch` auto-equip, verified against Live Trial #8
 ///   (`rl-gru256-v8-trial-01.jsonl`).
-pub const SIM_SEMANTICS_REV: u32 = 9;
+/// - rev 10: mirror Klei `minotaur.lua:209,481-484` + `minotaurbrain.lua:70-102` + `quaker.lua`:
+///   (a) `ChaseAndRam` arms during `stun_pst` and preempts `shouldjumpattack` on `stun_pst` exit
+///   when ram-eligible (`0/204` leaps straight out of `stun_pst` in `run-01..10.jsonl`, `0/13` in
+///   Trial #11); (b) permanent pillar slams trigger `ms_miniquake` (`20` falling debris over `2.5s`
+///   within `20u` linear radius, `1.40s` fall, `2.0u` impact radius, `20` raw dmg + flinch).
+pub const SIM_SEMANTICS_REV: u32 = 10;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -348,6 +353,12 @@ pub const AG_LEAP_RAW_DAMAGE: f32 = 100.0; // 20 HP armored
 
 pub const CAVEIN_MIN_PER_SLAM: u32 = 3; // minotaur.lua startobstacledrop math.random(3, 4)
 pub const CAVEIN_MAX_PER_SLAM: u32 = 4;
+pub const MINIQUAKE_DEBRIS_COUNT: u32 = 20; // minotaur.lua:209 ms_miniquake num = 20
+pub const MINIQUAKE_DURATION_SECS: f32 = 2.5; // minotaur.lua:209 duration = 2.5
+pub const MINIQUAKE_RADIUS: f32 = 20.0; // minotaur.lua:209 rad = 20 (quaker.lua:386 linear math.random()*rad)
+pub const MINIQUAKE_FALL_SECS: f32 = 1.40; // quaker.lua:364 y=35->0.2 (empirical Trial #11: 1.33..1.47s)
+pub const MINIQUAKE_HIT_RADIUS: f32 = 2.0; // quaker.lua:230 FindEntities(x, 0, z, 2)
+pub const MINIQUAKE_RAW_DAMAGE: f32 = 20.0; // quaker.lua:240 GetAttacked(debris, 20) -> 4 HP armored
 pub const CAVEIN_DELAY_MIN_SECS: f32 = 0.3; // DoTaskInTime(0.3 + math.random() * 2)
 pub const CAVEIN_DELAY_MAX_SECS: f32 = 2.3;
 pub const CAVEIN_SAMPLE_RETRIES: u32 = 8;

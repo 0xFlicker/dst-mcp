@@ -1,5 +1,54 @@
 # Fresh-context handoff: DST MCP
 
+## `SIM_SEMANTICS_REV = 10` Klei Parity (`ms_miniquake` + `stun_pst` Preemption) & Live Trial #13 Record (`~6,240` Est. Dmg, `311s` Live Phase 2 · December 24, 2026)
+
+**After pushing `rev 9` (`gru256_v9_ppo_r7/best.pt`) to `34.0%` Val / `26.0%` Locked Test Win and running Live Trial #12, we fixed the two biggest remaining Klei Phase 2 sim-to-real gaps in `SIM_SEMANTICS_REV = 10` (`engine_fingerprint = 0x3fed_4b00_9aab_fcd7`), fixed over-refueling (`>= 0.90` `over_refuel`), trained `gru256_v10_ppo_r2` (`14.0%` Locked Test Win / `20.0%` Spiders=ON), and set all-time live RL records in Live Trial #13 (`rl-gru256-v10-trial-01.jsonl`) on real Windows Steam DST build 768736 (adapter `0.19.66`, Lag Comp OFF, `mod/scripts/dst_mcp/combat.lua` completely untouched at `SHA-256 = 53f0e02f5675beea...`):**
+1. **Live Trial #13 (`gru256_v10_ppo_r2/latest.pt`) achieved the fastest live RL Phase 2 entry (`t = 243.53s`), survived `311.0s` inside live Phase 2, dodged all `4/4` live `jump_atk`s for `0` damage, landed `156` completed swings near AG (`155/156 = 99.4%` Ham Bat, `~6,240` est. direct damage), used only `3` `ADDFUEL` RPCs across `9m 15s` (`15` lightbulbs left, down from `18` refuels in Trial #11), took `0` tentacle hits, `0` Charlie hits, `0` Torch swings, and `0` bare-head deaths (`6` clean helmet crafts).**
+2. **Death autopsy (`wilson_died` at `552.67s`, `0` live RL kills yet across Trials #1–#13):** Wilson lost `-80 HP` to `4` AG Gore hits (`0` in the last `240s`), `-24 HP` to `6` `ms_miniquake` debris hits, `-20 HP` to `2` Terrorbeak hits, and `-29 HP` to `8` Crawling Horror hits — while spending **`303.9s` at `HP <= 60` (`239.7s` at `HP <= 35`) carrying `3` completely unused `blue_cap`s (`+60 HP`)** and `1` unused `glowberry`.
+
+### Current Verified State (`main`, local-only ahead of `origin/main`)
+
+- **Code & Locks:** `SIM_SEMANTICS_REV = 10`, `engine_fingerprint = 0x3fed_4b00_9aab_fcd7`, `obs_schema_hash = 0x1450_6574_103c_945d` (unchanged). Adapter **`0.19.66`** installed locally (`mod/modmain.lua` SHA-256 `9b0b083feb832bc3951c7811eb7bcac98d6bf0d1b2945dcbbfdd0c5842537044`; `mod/scripts/dst_mcp/combat.lua` untouched at `53f0e02f5675beea...`). All DST client, dedicated server, bridge, policy server, and training processes cleanly stopped.
+- **`SIM_SEMANTICS_REV = 10` Parity & Training Changes:**
+  - [sim/dst-ag-sim/src/config.rs](../sim/dst-ag-sim/src/config.rs), [sim/dst-ag-sim/src/arena.rs](../sim/dst-ag-sim/src/arena.rs), [sim/dst-ag-sim/src/guardian.rs](../sim/dst-ag-sim/src/guardian.rs), [sim/dst-ag-sim/src/lib.rs](../sim/dst-ag-sim/src/lib.rs):
+    - Exact Klei `ms_miniquake` debris on permanent pillar slams (`minotaur.lua:209`, `quaker.lua:230-240,386,632-641`): `20` falling debris over `2.5s`, linear `U(0,1) * 20u` radius with 12-ray fan validation, `1.40s` fall, `2.0u` impact radius, `20` raw damage (`-4 HP` armored + flinch, tracked in `cavein_hits_taken` and `state_hash()`).
+    - Exact Klei `stun_pst` `ChaseAndRam` preemption (`minotaur.lua:481-484`, `minotaurbrain.lua:70-102`): `AgState::StunPst` transitions directly into `AgState::PawLoop` when ram-eligible instead of leaping immediately out of `stun_pst` (`0/204` leaps straight out of `stun_pst` in `run-01..10.jsonl`).
+  - [sim/dst-ag-sim/src/baseline.rs](../sim/dst-ag-sim/src/baseline.rs): Widened `ScriptedBaseline`'s client-visible low-HP `EatBluecap` threshold (`hp <= 42` or `hp <= 95 && san <= 8`) to cover `ms_miniquake` debris tax.
+  - [sim/dst-ag-sim/tests/truth_gate.rs](../sim/dst-ag-sim/tests/truth_gate.rs) & [sim/train/__init__.py](../sim/train/__init__.py): Pinned `0x3fed_4b00_9aab_fcd7` and added `truth_gate_24_rev10_stun_pst_ram_and_miniquake_debris`.
+  - [sim/train/ppo.py](../sim/train/ppo.py) & [sim/train/test_distill_gru.py](../sim/train/test_distill_gru.py): Added `over_refuel` check (`REFUEL_LANTERN` when `lantern_pct >= 0.90`) inside `overcraft_pen` (live-verified in Trial #13: `18 -> 3` `ADDFUEL` RPCs, `15` bulbs left).
+- **Automated Verification:** **24/24 Rust release tests passed** (`cargo build --release && cargo test --release`), **37/37 Python + CUDA tests passed** (`25.5s`, `torch 2.14.1+cu126`, RTX 3070), Node + installed-game Lua unchanged since `0de65e1` (**732 passed, 0 failed, 2 expected Windows symlink skips**).
+- **Local Untracked Artifacts (`.local/`, gitignored):**
+  - Best `rev 9` checkpoint: `.local/train/ppo/gru256_v9_ppo_r7/best.pt` (`34.0%` Val / `26.0%` Locked Test Win)
+  - Best `rev 10` checkpoints: `.local/train/ppo/gru256_v10_ppo_r2/best.pt` (`11.0%` Val / `14.0%` Test Win) & `latest.pt` (`10.0%` Val / `14.0%` Test Win, `20.0%` ON Test Win, `ag=3.21`, `0.00` Charlie — used for Live Trial #13)
+  - Live Trial #12 trace: `.local/human-demos/rl-gru256-v9-trial-04.jsonl` (`6,320` frames, `421.3s`, `r7/best.pt`)
+  - Live Trial #13 trace: `.local/human-demos/rl-gru256-v10-trial-01.jsonl` (`8,319` frames, `554.5s`, `v10_r2/latest.pt`)
+  - Immutable arena checkpoint: `.local/guardian-fight-checkpoint/dst-dev` (Day 9.74 World 7)
+
+### `rev 9` Final Peak & `rev 10` Training Ledger (`n=100` Day 9.74 @ 200ms RTT, `0.00%` takeover)
+
+| Run | Rev | Split | Steps | Upd | Win / Kill | Spiders ON / OFF Win | P2 | Mean AG Dmg | Hits (`ag / sh / tn / cv / ch`) | Supplies Left (`hats / bulbs / bl`) | Notes |
+|---|---|---|---:|---:|---:|---|---:|---:|---|---|---|
+| `gru256_v9_ppo_r7` (`best.pt`) | `rev 9` | Val (`n=100`) | `160.4M` | `306` | `34.0% / 39.0%` | `26% / 42%` | `99.0%` | `8,298` | `3.15 / 5.42 / 2.53 / 0.00 / 0.00` | `1.70 / 2.0 / 3.00` | Peak `rev 9`; `+0.47` return on Spiders=OFF. |
+| `gru256_v9_ppo_r7` (`best.pt`) | `rev 9` | Test (`n=100`) | `160.4M` | `306` | `26.0% / 28.0%` | `20% / 32%` | `99.0%` | `8,256` | `3.30 / 6.08 / 2.66 / 0.00 / 0.01` | `1.41 / 2.0 / 3.00` | Used for Live Trial #12. |
+| `gru256_v10_ppo_r2` (`best.pt`) | `rev 10` | Val (`n=100`) | `160.4M` | `180` | `11.0% / 12.0%` | `12% / 10%` | `99.0%` | `7,421` | `3.46 / 6.26 / 2.13 / 5.45 / 0.00` | `2.45 / 16.5 / 3.00` | Full actor+critic warm-start from `r7/best.pt`; `over_refuel >= 0.90`. |
+| `gru256_v10_ppo_r2` (`best.pt`) | `rev 10` | Test (`n=100`) | `160.4M` | `180` | `14.0% / 15.0%` | `16% / 12%` | `98.0%` | `7,547` | `3.41 / 6.18 / 1.77 / 5.62 / 0.01` | `2.54 / 16.4 / 3.00` | Strong unseen-seed transfer under `rev 10` `ms_miniquake` tax. |
+| **`gru256_v10_ppo_r2` (`latest.pt`)** | **`rev 10`** | **Test (`n=100`)** | **`160.4M`** | **`306`** | **`14.0% / 15.0%`** | **`20% / 10%`** | **`99.0%`** | **`7,610`** | **`3.21 / 6.15 / 1.98 / 5.51 / 0.00`** | **`2.27 / 16.5 / 3.00`** | **Used for Live Trial #13; `0.00` Charlie, `16.5` bulbs left, `0.9%` `DROP_LANTERN`, `3.00` unused `blue_cap`s.** |
+
+### Live Trials #12–#13 Autopsy (Real Windows Steam Build 768736, Adapter `0.19.66`, Lag Comp OFF, `combat.lua` DISARMED)
+
+- **Live Trial #12 (`.local/human-demos/rl-gru256-v9-trial-04.jsonl`, `gru256_v9_ppo_r7/best.pt`, commit `88f91fa`, adapter `0.19.66`):**
+  - `421.3s`, `6,320` frames, `1,725` RPCs, `3,652` policy steps, outcome `wilson_died`, dedicated server saved & exited cleanly.
+  - `6× DROP_LANTERN` / `6× PICKUP_LANTERN` (`100%` recovery), `0` AG hits for `366.5s` straight (`2` total), `3` live shadow kills (`San 0 -> 15 -> 33 -> 66`), `104` completed swings near AG (`103/104` Ham Bat, `~4,160` est. direct dmg), `0/186` Torch swings, `0` Charlie hits, flowers preserved. Lost `-44 HP` (`11 × -4 HP`) largely to `ms_miniquake` debris, motivating `SIM_SEMANTICS_REV = 10`.
+- **Live Trial #13 (`.local/human-demos/rl-gru256-v10-trial-01.jsonl`, `gru256_v10_ppo_r2/latest.pt`, `rev 10` `0x3fed_4b00_9aab_fcd7`, adapter `0.19.66`):**
+  - `554.5s` (`9m 15s`), `8,319` frames, `2,324` RPCs, `4,808` policy steps, outcome `wilson_died` at `t = 552.67s`, dedicated server saved & exited cleanly.
+  - **All-time live RL records:** Entered live Phase 2 at **`t = 243.53s` (`4m 04s`)**, survived **`311.0s`** inside Phase 2, dodged all **`4/4` live `jump_atk`s** for `0` damage, landed **`156` completed swings near AG (`155/156 = 99.4%` Ham Bat, `~6,240` est. direct dmg)** across `36` column stuns + `4` jump stuns (`83` AG `stun_hit`s + `19` `hit`s), used only **`3` `ADDFUEL` RPCs** (`15` bulbs left, `94%` lantern), `3× DROP_LANTERN` / `3× PICKUP_LANTERN`, `0` Torch swings, `0` overflow torches, `0` tentacle hits, `0` Charlie hits, `3` live shadow kills, and `6` clean `footballhat` crafts (`0` bare-head deaths).
+
+### Key Next Steps
+1. **Unlock Emergency `blue_cap` Healing (`+60 HP`) & Phase 2 DPS in `gru256_v10_ppo_r3`:**
+   - Under `rev 10`'s unavoidable `~20–24 HP` `ms_miniquake` tax, `v10_r2` leaves `3.00/3.00` `blue_cap`s (`+60 HP`) untouched in both sim and Live Trial #13 (`303.9s` spent at `HP <= 60`). Adding safe, strictly non-farmable low-HP emergency `blue_cap` shaping (only when `hp <= 55` & `san <= 15`, or critical `hp <= 35`, capped at `3`/ep, keeping `hp_heal_coef = 0.0`) + pushing Phase 2 damage & crawler clearing targets **`30%+` `rev 10` Win Rate** and the **first live RL Ancient Guardian kill** in Live Trial #14.
+
+---
+
 ## `rev 9` `GRU-256` Breakthrough (`1% -> 20.0%` Val / `16.0%` Test Win Rate) & Live Trials #10–#11 (First Live RL Phase 2 Entries · December 24, 2026)
 
 **Both goals achieved end-to-end on native Windows Steam DST build 768736 (adapter `0.19.66`, Lag Comp OFF, `mod/scripts/dst_mcp/combat.lua` completely untouched at `SHA-256 = 53f0e02f5675beea...`):**

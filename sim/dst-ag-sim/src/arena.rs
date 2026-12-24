@@ -271,6 +271,7 @@ pub struct Arena {
     pub half_z: f32,
     pub pillars: Vec<Pillar>,
     pub pending_caveins: Vec<(f32, f32, f32)>, // (delay_rem, x, z) staggered 0.3..2.3s drops
+    pub pending_miniquake: Vec<(f32, f32, f32)>, // (impact_rem, x, z) ms_miniquake quaker debris
     pub flowers: Vec<FlowerLight>,
     pub ground_torches: Vec<GroundTorch>,
     pub dropper_web: DropperWeb,
@@ -325,6 +326,7 @@ impl Arena {
             half_z: ARENA_HALF_Z,
             pillars,
             pending_caveins: Vec::new(),
+            pending_miniquake: Vec::new(),
             flowers,
             ground_torches: Vec::with_capacity(MAX_GROUND_TORCHES),
             dropper_web,
@@ -572,6 +574,46 @@ impl Arena {
         }
         self.pending_caveins.push((delay.max(0.0), cx, cz));
         true
+    }
+
+    /// Schedule Klei `ms_miniquake` (`minotaur.lua:209`, `quaker.lua:384-396,632-641`):
+    /// `20` debris items over `2.5s` around `(center_x, center_z)` with linear `U(0, 1) * 20u`
+    /// radius and 12-ray fan validation (`FindValidPositionByFan`).
+    pub fn schedule_miniquake_debris(&mut self, center_x: f32, center_z: f32, rng: &mut Rng) {
+        let step_dt = MINIQUAKE_DURATION_SECS / (MINIQUAKE_DEBRIS_COUNT as f32);
+        for k in 0..MINIQUAKE_DEBRIS_COUNT {
+            let base_theta = rng.range_f32(0.0, std::f32::consts::TAU);
+            let r = rng.range_f32(0.0, 1.0) * MINIQUAKE_RADIUS;
+            let mut chosen = None;
+            for attempt in 0..12u32 {
+                let theta = base_theta + (attempt as f32) * (std::f32::consts::TAU / 12.0);
+                let x = center_x + theta.cos() * r;
+                let z = center_z + theta.sin() * r;
+                if self.is_passable(x, z) {
+                    chosen = Some((x, z));
+                    break;
+                }
+            }
+            if let Some((mx, mz)) = chosen {
+                let impact_rem = (k as f32) * step_dt + MINIQUAKE_FALL_SECS;
+                self.pending_miniquake.push((impact_rem, mx, mz));
+            }
+        }
+    }
+
+    /// Advance `ms_miniquake` debris impact timers; returns `(x, z)` coordinates that hit ground this tick.
+    pub fn tick_miniquake(&mut self, dt: f32) -> Vec<(f32, f32)> {
+        let mut impacts = Vec::new();
+        self.pending_miniquake.retain_mut(|(rem, x, z)| {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                impacts.push((*x, *z));
+                false
+            } else {
+                true
+            }
+        });
+        impacts
     }
 
     /// Advance scheduled/falling cave-in debris, obstacle settle timers, pillar cooldowns, and shatter timers.
