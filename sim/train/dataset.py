@@ -61,10 +61,10 @@ AG_ANIM_MAP = {
     "walk_loop": 1,
     "hit": 1,
     "paw_loop": 2,
+    "atk_pre": 2,
     "atk": 3,
     "bite": 4,
     "gore": 4,
-    "atk_pre": 4,
     "stun_pre": 5,
     "stun_jump_pre": 5,
     "stun_loop": 6,
@@ -1355,7 +1355,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v12".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v13".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())

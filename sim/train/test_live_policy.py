@@ -602,6 +602,13 @@ class LivePolicyTests(unittest.TestCase):
         self.assertEqual(float(r2.obs[193]), 1.0, "Chest must report clear once real tentacle enters atk_pst")
         self.assertEqual(int(r2.verb_mask[17]), 1, "OPEN_CHEST must unmask once real tentacle despawns")
 
+        # 4. AG `atk_pre` (0.20s start of every ram windup before `paw_loop`) maps to PawLoop (slot 2 -> obs[47])
+        f3 = _sample_frame(sim_t=16.0)
+        f3["ag"]["anim"] = "atk_pre"
+        r3 = tr.extract_frame(f3)
+        self.assertEqual(float(r3.obs[47]), 1.0, "AG atk_pre must map to PawLoop (obs[47]) for +200ms dodge warning")
+        self.assertEqual(float(r3.obs[49]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
