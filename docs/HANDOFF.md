@@ -1,5 +1,55 @@
 # Fresh-context handoff: DST MCP
 
+## `rev 9` `GRU-256` Breakthrough (`1% -> 20.0%` Val / `16.0%` Test Win Rate) & Live Trials #10–#11 (First Live RL Phase 2 Entries · December 24, 2026)
+
+**Both goals achieved end-to-end on native Windows Steam DST build 768736 (adapter `0.19.66`, Lag Comp OFF, `mod/scripts/dst_mcp/combat.lua` completely untouched at `SHA-256 = 53f0e02f5675beea...`):**
+1. **Live Trial #10 (`rl-gru256-v9-trial-02.jsonl`, clean commit `9245a94`, `r3/best.pt`) live-verified the mid-craft mask fix (`7` clean `footballhat` inventory gains, `0` bare-head deaths) and reached live Phase 2 for the first time (`580.3s` total, tentacles at `468.1s`, `jump_atk_pre` at `524.1s`, `112/112 = 100%` Ham Bat completed swings near AG).**
+2. **After fixing a `light_in_light_pen` thrashing bug ([sim/train/ppo.py](../sim/train/ppo.py)), adding clean `rev 9` DAgger teacher filtering ([sim/train/distill_gru.py](../sim/train/distill_gru.py)), restoring `--hp-heal-coef 0.0`, and unburying `CRAFT_FOOTBALLHAT`, `gru256_v9_ppo_r6/best.pt` jumped `20×` to `20.0%` Val Win / `20.0%` Kill (`99.0%` P2, `7,831` mean dmg, `0.00` Charlie, `0.0%` timeout, `0.0%` Torch-AG) and `16.0%` Locked Test Win (`100.0%` P2, `7,747` mean dmg).**
+3. **Live Trial #11 (`rl-gru256-v9-trial-03.jsonl`, `r6/best.pt`) entered live Phase 2 in just `263.4s` (`3m 25s` faster than Trial #10), survived `163.1s` inside live Phase 2, landed `120` completed swings near AG (`119/120 = 99.2%` Ham Bat, `~4,800` est. direct dmg), and crafted replacement helmets cleanly on demand (`hats: 1 -> 2` twice without hoarding) with `0` Torch swings, all flowers preserved, and `0` Charlie hits.**
+
+### Current Verified State (`main`, clean working tree, local-only ahead of `origin/main`)
+
+- **Code & Locks:** `SIM_SEMANTICS_REV = 9`, `engine_fingerprint = 0xc093_da0b_6745_e156`, `obs_schema_hash = 0x1450_6574_103c_945d` (unchanged). Adapter **`0.19.66`** installed locally (`mod/modmain.lua` SHA-256 `9b0b083feb832bc3951c7811eb7bcac98d6bf0d1b2945dcbbfdd0c5842537044`; `mod/scripts/dst_mcp/combat.lua` untouched at `53f0e02f5675beea...`). All DST client, dedicated server, bridge, policy server, and training processes cleanly stopped.
+- **Training Fixes Landed:**
+  - [sim/train/ppo.py](../sim/train/ppo.py): Fixed `_compute_discipline_penalties` (`light_in_light_pen`) to exempt light-release/deployment verbs (`EQUIP_HAMBAT=4`, `DROP_LANTERN=7`, `TOSS_TORCH=14`) and approaching a dark stunned AG (`StunPre=50/StunLoop=51/StunPst=52`) from inside a lit flower, eliminating `EQUIP_HAMBAT <-> EQUIP_LANTERN` dark-stun thrashing.
+  - [sim/train/distill_gru.py](../sim/train/distill_gru.py): Added `--clean-rev9-teacher` (`_clean_rev9_teacher_verb_probs`) to strip Torch-AG (`ATTACK_AG` -> `EQUIP_HAMBAT`) and Torch-overcraft (`CRAFT_TORCH` when already holding/having a ground torch) during on-policy DAgger from prior-rev teachers like `b768v6_r5_mps/best.pt`.
+- **Automated Verification:** **37/37 Python + CUDA tests passed** (`25.9s`, `torch 2.14.1+cu126`, RTX 3070), **23/23 Rust release tests passed** (`df0442f`, Rust unchanged), Node + installed-game Lua unchanged since `0de65e1` (**732 passed, 0 failed, 2 expected Windows symlink skips**).
+- **Local Untracked Artifacts (`.local/`, gitignored):**
+  - Best `rev 9` checkpoint: `.local/train/ppo/gru256_v9_ppo_r6/best.pt` (`upd 306`, `20.0%` Val / `16.0%` Locked Test Win)
+  - Clean `rev 9` DAgger init: `.local/train/distill/gru256_v9_from_r5_clean/dagger_gru_256_unburied.pt`
+  - Live Trial #10 trace: `.local/human-demos/rl-gru256-v9-trial-02.jsonl` (`8,707` frames, `580.3s`, `r3/best.pt`, commit `9245a94`)
+  - Live Trial #11 trace: `.local/human-demos/rl-gru256-v9-trial-03.jsonl` (`6,398` frames, `426.5s`, `r6/best.pt`, `9245a94` + training-only edits)
+  - Immutable arena checkpoint: `.local/guardian-fight-checkpoint/dst-dev` (Day 9.74 World 7)
+
+### `rev 9` RTX 3070 CUDA Training Push (`n=100` Day 9.74 @ 200ms RTT, `0.00%` takeover)
+
+| Run (`rev 9` `0xc093_da0b_6745_e156`) | Split | Steps | Upd | Win / Kill | Spiders ON / OFF Win | P2 | Mean AG Dmg | Hits (`ag / sh / tn / ch`) | Supplies Left (`hats / tor / gl / bl`) | Notes |
+|---|---|---:|---:|---:|---|---:|---:|---|---|---|
+| `gru256_v9_from_r5_clean` (DAgger) | Val (`n=50`) | `3.9M` | `60` | `0.0% / 0.0%` | `0% / 0%` | `50.0%` | `4,048` | `5.68 / 6.12 / 0.82 / 0.06` | `5.30 / 0.92 / 1.20 / 2.80` | Clean DAgger from `b768v6_r5_mps`; `DROP_LANTERN=1.1%` (`L=-2.8`), `0` buried verbs. |
+| `gru256_v9_ppo_r4` (`best.pt`) | Val (`n=100`) | `160.4M` | `306` | `2.0% / 3.0%` | `0% / 4%` | `96.0%` | `6,286` | `4.78 / 5.03 / 2.25 / 0.04` | `0.95 / 1.00 / 0.76 / 3.00` | `--hp-heal-coef 0.0` + fixed `light_in_light_pen`; `5/5` dark-stun lantern drops on `seed10000` (`34%` bare-head deaths). |
+| `gru256_v9_ppo_r5` (`best.pt`) | Val (`n=100`) | `160.4M` | `300` | `11.0% / 11.0%` | `16% / 6%` | `98.0%` | `7,348` | `3.96 / 5.10 / 3.38 / 0.03` | `0.50 / 1.00 / 1.14 / 3.00` | `11×` Win jump despite `69.3%` bare-head deaths (`CRAFT_FOOTBALLHAT` `p99=-3.27`). |
+| **`gru256_v9_ppo_r6` (`best.pt`)** | **Val (`n=100`)** | **`160.4M`** | **`306`** | **`20.0% / 20.0%`** | **`18% / 22%`** | **`99.0%`** | **`7,831`** | **`3.40 / 6.09 / 3.61 / 0.00`** | **`1.18 / 1.00 / 1.08 / 3.00`** | **Unburied `CRAFT_FOOTBALLHAT` (`+2.70`) + `hat_bonus=0.65×3` + `tent_pen=0.04@5.2u`; `0.00` Charlie, `0%` timeout, `0%` Torch-AG, `DROP_LANTERN=0.8%`.** |
+| **`gru256_v9_ppo_r6` (`best.pt`)** | **Locked Test (`n=100`)** | **`160.4M`** | **`306`** | **`16.0% / 16.0%`** | **`12% / 20%`** | **`100.0%`** | **`7,747`** | **`3.52 / 6.71 / 2.95 / 0.02`** | **`1.31 / 1.00 / 0.81 / 3.00`** | **Clean generalization to 100 completely unseen seeds (`100%` Phase 2, `100%` chest-open conversion after kill).** |
+
+### Live Trials #10–#11 Autopsy (Real Windows Steam Build 768736, Adapter `0.19.66`, Lag Comp OFF, `combat.lua` DISARMED)
+
+- **Live Trial #10 (`.local/human-demos/rl-gru256-v9-trial-02.jsonl`, clean commit `9245a94`, `gru256_v9_ppo_r3/best.pt`):**
+  - `580.3s` (`9m 40s`), `8,707` frames, `1,765` RPCs, `5,043` policy steps (`~4–9ms` CUDA latency), outcome `wilson_died` (**0 live RL kills yet** across Trials #1–#11). Dedicated server saved & exited cleanly.
+  - **Live-verified `9245a94` mid-craft mask fix:** Crafted `7` Football Helmets cleanly into inventory (`hats: 1 -> 8`, auto-equipped fresh `100%` helmet on break at `t = 572.3s`, `0` bare-head deaths).
+  - **First live RL Phase 2 entry:** First `bigshadowtentacle` at `t = 468.13s`, `jump_atk_pre` at `t = 524.12s` (`112s` in Phase 2); `0/166` Torch swings (`ag_burn_frames = 0`), `155/166` (`93.4%`) Ham Bat swings, `112/112` (`100%`) completed swings near AG (`<= 5.2u`), `0` overflow torches, `0` Charlie hits, `2` live Terrorbeak kills (`San 0 -> 33 -> 64`), arena flowers preserved (`r = 11.58` at `t = 559s`).
+- **Live Trial #11 (`.local/human-demos/rl-gru256-v9-trial-03.jsonl`, `gru256_v9_ppo_r6/best.pt`, `9245a94` + training-only `ppo.py`/`distill_gru.py` edits; live runtime code identical to `9245a94`):**
+  - `426.5s` (`7m 07s`), `6,398` frames, `1,597` RPCs, `3,670` policy steps, outcome `wilson_died` (`0` live RL kills yet). Dedicated server saved & exited cleanly.
+  - **Fastest live Phase 2 entry & highest live RL damage:** Reached live Phase 2 at **`t = 263.39s`** (`3m 25s` faster than Trial #10) and survived **`163.1s` (`1,865` frames)** inside Phase 2. Landed **`120` completed swings near AG (`119/120 = 99.2%` Ham Bat, `~4,800` est. direct dmg)** across `29` column stuns (`78` AG `stun_hit`s), `0/153` Torch swings (`ag_burn_frames = 0`), `0` overflow torches (`max_torches = 1`), all visible arena flowers preserved (`r = 11.58` at `t = 426.5s`), `0` Charlie hits, `2× DROP_LANTERN` / `2× PICKUP_LANTERN`, `13.7%` aborted swings (`<0.27s`), and clean on-demand helmet crafting (`hats: 1 -> 2` at `t = 125.06s` and `393.07s` at `5 HP`, dying armored with `2` helmets after surviving `200+` seconds at `<= 22 HP`).
+
+### Key Next Steps
+1. **Push `rev 9` Win Rate from `20%` -> `40%+` (`gru256_v9_ppo_r7`):**
+   - `r6/best.pt` hits `100%` Phase 2 and `7,747–7,831` mean dmg with `ag=3.40`, `charlie=0.00`, `0%` Torch-AG, and `DROP_LANTERN=0.8%`. Its remaining HP drains are `shadow=6.1–6.7/ep`, `tentacle=3.0–3.6/ep`, and `~1.0–1.3` hats left (still occasional bare-head deaths in 10k-dmg marathons), plus `TOSS_TORCH` cooled back to `0.0%` and `bulbs_left=1.8–2.3`.
+   - Next push: resume/warm-start from `gru256_v9_ppo_r6/best.pt` with `--lr 6e-5 -> 1e-5`, `--tentacle-prox-pen 0.055`, `--shadow-kill-bonus 0.18 --shadow-kill-cap 5`, `--hat-craft-bonus 0.70 --hat-craft-cap 3`, `--hp-loss-coef 0.030 --hp-heal-coef 0.0`, and gentle `TOSS_TORCH` unburying to cut `shadow` (`6.1 -> 3.5`) and `tentacle` (`3.6 -> 1.8`) while preserving `r6`'s `DROP_LANTERN` + fast Phase 2 tempo.
+2. **Continue Live Trials Toward First Live RL Ancient Guardian Kill:**
+   - Run Live Trial #12 on `r7/best.pt` via `node scripts/run-rl-arena.mjs --ckpt .local/train/ppo/gru256_v9_ppo_r7/best.pt --label rl-gru256-v9-trial-04 --device cuda --no-obs` and compare `rl-gru256-v9-trial-03.jsonl` side-by-side in `sim/viewer/index.html` to check why live AG damage per stun (`~4.1` swings/stun in Trial #11) still trails sim (`~6–8` swings/stun) during Phase 2.
+
+---
+
 ## `rev 9` `GRU-256` Training Push, Live Trial #9 (`100%` AG Ham Bat, All `10` Flowers Saved) & Mid-Craft Mask Fix (December 24, 2026)
 
 **Live Trial #9 (`rl-gru256-v9-trial-01.jsonl`) verified `rev 9` discipline live on real Steam DST build 768736 (clean commit `df0442f`, adapter `0.19.66`, Lag Comp OFF, `mod/scripts/dst_mcp/combat.lua` completely untouched at `SHA-256 = 53f0e02f5675beea...`): Wilson switched from Trial #8's `63.5%` Torch swings to `0/144` Torch swings (`ag_burn_frames = 0`), `137/144` (`95.1%`) Ham Bat swings (`85/85 = 100%` of completed swings near AG), preserved all `10` arena `flower_cave` lights (`fl_lit = 10` at `t=285s`), crafted `0` overflow torches (`max_torches = 1`), killed `4` live Shadows, and dropped/recovered his lantern cleanly (`6×`/`5×`) with `0` Charlie hits and `12.5%` aborted swings (`<0.27s`).**

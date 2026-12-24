@@ -506,9 +506,12 @@ def _compute_discipline_penalties(
             in_gt |= (pre_obs[:, base] > 0.5) & (pre_obs[:, base + 3] > 0.5) & (gt_d <= 2.2)
         in_stat_light = in_f1 | in_f2 | in_gt
         # Without fresh glowberry, Player::can_see_point checks illumination AT the target.
-        # Exempt active swings (`obs[7] > 0.5`) so holding `NONE` while a dark-target swing
-        # resolves is never penalized, along with non-AG attacks and dark-AG attacks.
+        # Exempt active swings (`obs[7] > 0.5`), corrective/deployment light verbs
+        # (`EQUIP_HAMBAT=4`, `DROP_LANTERN=7`, `TOSS_TORCH=14`), non-AG attacks, dark-AG
+        # attacks, and approaching a dark stunned AG (`StunPre=50/StunLoop=51/StunPst=52`)
+        # so Wilson can keep light while closing in to deploy stationary light without thrashing.
         is_swinging = pre_obs[:, 7] > 0.5
+        is_light_release = (v_act == 4) | (v_act == 7) | (v_act == 14)
         is_non_ag_atk = (v_act == 2) | (v_act == 3) | (v_act == 16)
         ag_vis = pre_obs[:, 36] > 0.5
         ag_x, ag_z = pre_obs[:, 37] * 25.0, pre_obs[:, 38] * 25.0
@@ -522,8 +525,15 @@ def _compute_discipline_penalties(
             ag_in_stat |= ag_vis & (pre_obs[:, base] > 0.5) & (pre_obs[:, base + 3] > 0.5) & (
                 np.hypot(ag_x - gtx, ag_z - gtz) <= 4.5
             )
-        stat_target_ok = (~is_swinging) & (~is_non_ag_atk) & ((v_act != 1) | ag_in_stat)
-        in_ext_light = fresh_glow | (in_stat_light & stat_target_ok)
+        ag_stunned = (pre_obs[:, 50] > 0.5) | (pre_obs[:, 51] > 0.5) | (pre_obs[:, 52] > 0.5)
+        dark_ag_stun = ag_vis & ag_stunned & (~ag_in_stat)
+        stat_target_ok = (
+            (~is_swinging)
+            & (~is_non_ag_atk)
+            & (~dark_ag_stun)
+            & ((v_act != 1) | ag_in_stat)
+        )
+        in_ext_light = (~is_light_release) & (fresh_glow | (in_stat_light & stat_target_ok))
         pen += np.where(holding_light & in_ext_light, float(light_in_light_pen), 0.0).astype(np.float32)
     if overcraft_pen > 0.0:
         over_hat = (v_act == 11) & (pre_obs[:, 17] * 4.0 >= 2.9)

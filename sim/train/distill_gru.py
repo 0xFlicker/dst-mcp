@@ -541,6 +541,47 @@ def _load_distill_teacher(
     return teacher
 
 
+def _clean_rev9_teacher_verb_probs(
+    obs_t: torch.Tensor,
+    vm_t: torch.Tensor,
+    t_vp: torch.Tensor,
+) -> torch.Tensor:
+    """Filter rev-9-incompatible teacher habits out of soft verb distributions.
+
+    1. Never teach `ATTACK_AG` (verb 1) while holding a torch (`obs[:, 13] > 0.5`);
+       redirect removed mass to `EQUIP_HAMBAT` (verb 4) when legal, else renormalize.
+    2. Never teach `CRAFT_TORCH` (verb 12) when already carrying or having an active
+       ground torch (`obs[:, 18]*3 + sum(ground_torches) >= 0.9`); renormalize legal verbs.
+    """
+    vp = t_vp.clone()
+    vm_b = vm_t.to(dtype=torch.bool)
+    holding_torch = obs_t[:, 13] > 0.5
+    if bool(holding_torch.any()):
+        removed_atk = torch.where(holding_torch, vp[:, 1], torch.zeros_like(vp[:, 1]))
+        vp[:, 1] = torch.where(holding_torch, torch.zeros_like(vp[:, 1]), vp[:, 1])
+        can_bat = holding_torch & vm_b[:, 4]
+        vp[:, 4] = torch.where(can_bat, vp[:, 4] + removed_atk, vp[:, 4])
+
+    gt_cnt = (
+        (obs_t[:, 156] > 0.5).to(dtype=obs_t.dtype)
+        + (obs_t[:, 160] > 0.5).to(dtype=obs_t.dtype)
+        + (obs_t[:, 164] > 0.5).to(dtype=obs_t.dtype)
+        + (obs_t[:, 168] > 0.5).to(dtype=obs_t.dtype)
+    )
+    has_torch = (obs_t[:, 18] * 3.0 + gt_cnt) >= 0.9
+    if bool(has_torch.any()):
+        vp[:, 12] = torch.where(has_torch, torch.zeros_like(vp[:, 12]), vp[:, 12])
+
+    vp = torch.where(vm_b, vp, torch.zeros_like(vp))
+    row_sum = vp.sum(dim=-1, keepdim=True)
+    empty = row_sum.squeeze(-1) <= 1e-8
+    if bool(empty.any()):
+        vp[empty] = 0.0
+        vp[empty, 0] = 1.0
+        row_sum = vp.sum(dim=-1, keepdim=True)
+    return vp / row_sum
+
+
 def dagger_distill_to_gru(
     teacher_ckpt: Path | str,
     *,
@@ -555,6 +596,7 @@ def dagger_distill_to_gru(
     lr: float = 8e-4,
     teacher_beta_frac: float = 0.25,
     allow_prior_rev_teacher: bool = False,
+    clean_rev9_teacher: bool = False,
     device_str: str = "cuda",
     seed: int = 42,
     out_dir: Path | str = Path(".local/train/distill/gru256_v7_dagger"),
@@ -662,6 +704,8 @@ def dagger_distill_to_gru(
                     b_pd[t] = prev_done
 
                     t_mp, t_vp, h_tea, _ = teacher.act_probs(obs_t, mm_t, vm_t, h_tea)
+                    if clean_rev9_teacher:
+                        t_vp = _clean_rev9_teacher_verb_probs(obs_t, vm_t, t_vp)
                     s_mp, s_vp, h_stu, _ = student.act_probs(obs_t, mm_t, vm_t, h_stu)
                     b_tmp[t] = t_mp
                     b_tvp[t] = t_vp
@@ -812,6 +856,7 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=60)
     parser.add_argument("--rollout-len", type=int, default=128)
     parser.add_argument("--allow-prior-rev-teacher", action="store_true", help="Allow teacher from prior sim rev (same obs_schema_hash)")
+    parser.add_argument("--clean-rev9-teacher", action="store_true", help="Filter torch-AG and torch-overcraft from teacher labels during DAgger")
     args = parser.parse_args()
 
     if args.dagger:
@@ -827,6 +872,7 @@ def main() -> None:
             rollout_len=args.rollout_len,
             lr=args.lr,
             allow_prior_rev_teacher=args.allow_prior_rev_teacher,
+            clean_rev9_teacher=args.clean_rev9_teacher,
             device_str=args.device,
             seed=args.seed,
             out_dir=args.out_dir,

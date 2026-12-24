@@ -467,6 +467,60 @@ class DistillGruTests(unittest.TestCase):
         pen3 = _compute_discipline_penalties(obs3, v3, light_in_light_pen=0.004)
         np.testing.assert_allclose(pen3, [0.0, 0.004, 0.0, 0.004, 0.0, 0.004, 0.0], atol=1e-6)
 
+        # Light-release verbs (EQUIP_HAMBAT=4, DROP_LANTERN=7, TOSS_TORCH=14) and approaching a
+        # dark stunned AG (StunLoop=obs[51]) from inside a flower must never be penalized;
+        # holding lantern inside a flower when stunned AG is ALSO lit is still penalized.
+        obs4 = np.zeros((5, OBS_DIM), dtype=np.float32)
+        v4 = np.array([4, 7, 14, 0, 0], dtype=np.uint8)
+        for i in range(3):
+            obs4[i, 12] = 1.0
+            obs4[i, 10] = 0.80  # fresh glowberry
+        # Env 3: Wilson in flower, stunned AG in darkness 12u away -> 0 penalty
+        obs4[3, 12] = 1.0
+        obs4[3, 150] = 2.0 / 25.0
+        obs4[3, 152] = 8.0 / 10.0
+        obs4[3, 36] = 1.0
+        obs4[3, 37] = 14.0 / 25.0
+        obs4[3, 51] = 1.0  # StunLoop
+        # Env 4: Wilson in flower, stunned AG ALSO in flower 3u away -> penalized
+        obs4[4, 12] = 1.0
+        obs4[4, 150] = 2.0 / 25.0
+        obs4[4, 152] = 8.0 / 10.0
+        obs4[4, 36] = 1.0
+        obs4[4, 37] = 5.0 / 25.0
+        obs4[4, 51] = 1.0  # StunLoop
+        pen4 = _compute_discipline_penalties(obs4, v4, light_in_light_pen=0.004)
+        np.testing.assert_allclose(pen4, [0.0, 0.0, 0.0, 0.0, 0.004], atol=1e-6)
+
+    def test_clean_rev9_teacher_verb_probs_blocks_torch_ag_and_overcraft(self) -> None:
+        import torch
+        from sim.train import OBS_DIM, VERB_ACTIONS
+        from sim.train.distill_gru import _clean_rev9_teacher_verb_probs
+
+        obs = torch.zeros((3, OBS_DIM), dtype=torch.float32)
+        vm = torch.ones((3, VERB_ACTIONS), dtype=torch.uint8)
+        vp = torch.zeros((3, VERB_ACTIONS), dtype=torch.float32)
+
+        # Row 0: holding torch, teacher puts 0.7 on ATTACK_AG (1) and 0.3 on NONE (0) -> redirected to EQUIP_HAMBAT (4)
+        obs[0, 13] = 1.0
+        vp[0, 1] = 0.7
+        vp[0, 0] = 0.3
+        # Row 1: already has 1 carried torch, teacher puts 1.0 on CRAFT_TORCH (12) -> falls back to NONE (0)
+        obs[1, 18] = 1.0 / 3.0
+        vp[1, 12] = 1.0
+        # Row 2: 0 carried + 0 ground torches, teacher puts 0.8 on CRAFT_TORCH (12), 0.2 on NONE (0) -> preserved!
+        vp[2, 12] = 0.8
+        vp[2, 0] = 0.2
+
+        cleaned = _clean_rev9_teacher_verb_probs(obs, vm, vp)
+        self.assertAlmostEqual(float(cleaned[0, 1].item()), 0.0, places=6)
+        self.assertAlmostEqual(float(cleaned[0, 4].item()), 0.7, places=6)
+        self.assertAlmostEqual(float(cleaned[0, 0].item()), 0.3, places=6)
+        self.assertAlmostEqual(float(cleaned[1, 12].item()), 0.0, places=6)
+        self.assertAlmostEqual(float(cleaned[1, 0].item()), 1.0, places=6)
+        self.assertAlmostEqual(float(cleaned[2, 12].item()), 0.8, places=6)
+        self.assertTrue(torch.allclose(cleaned.sum(dim=-1), torch.ones(3), atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()
