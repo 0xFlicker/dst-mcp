@@ -602,32 +602,10 @@ def _compute_discipline_penalties(
         over_refuel = (v_act == 13) & (pre_obs[:, 15] >= 0.90)
         pen += np.where(over_hat | over_torch | over_refuel, float(overcraft_pen), 0.0).astype(np.float32)
     if weak_ag_pen > 0.0:
-        # 1) Attacking AG while holding lantern or empty-handed (instead of dropping lantern / equipping hambat)
+        # Penalize attacking AG while holding lantern or empty-handed (instead of dropping
+        # lantern / equipping hambat); torch-on-AG is handled separately by `torch_ag_pen`.
         weak_ag = (v_act == 1) & (pre_obs[:, 11] < 0.5) & (pre_obs[:, 13] < 0.5)
-        # 2) Unequipping carried light into EQUIP_HAMBAT (4) in pitch darkness (no glowberry, lit flower,
-        #    landed ground torch, or nearby ground lantern) -> stops dark lantern<->hambat thrashing!
-        holding_light_w = (pre_obs[:, 12] > 0.5) | (pre_obs[:, 13] > 0.5)
-        fresh_glow_w = pre_obs[:, 10] >= 0.25
-        f1d_w = np.hypot(pre_obs[:, 150] * 25.0, pre_obs[:, 151] * 25.0)
-        f1r_w = pre_obs[:, 152] * 10.0
-        f2d_w = np.hypot(pre_obs[:, 153] * 25.0, pre_obs[:, 154] * 25.0)
-        f2r_w = pre_obs[:, 155] * 10.0
-        gl_d_w = np.hypot(pre_obs[:, 148] * 25.0, pre_obs[:, 149] * 25.0)
-        near_gl_w = (pre_obs[:, 147] > 0.5) & (gl_d_w <= 4.5)
-        in_gt_w = np.zeros((n,), dtype=bool)
-        for slot in range(4):
-            base = 156 + slot * 4
-            gt_d = np.hypot(pre_obs[:, base + 1] * 25.0, pre_obs[:, base + 2] * 25.0)
-            in_gt_w |= (pre_obs[:, base] > 0.5) & (pre_obs[:, base + 3] > 0.5) & (gt_d <= 4.5)
-        has_ext_light_w = (
-            fresh_glow_w
-            | near_gl_w
-            | in_gt_w
-            | ((f1r_w > 1.0) & (f1d_w <= f1r_w + 0.5))
-            | ((f2r_w > 1.0) & (f2d_w <= f2r_w + 0.5))
-        )
-        dark_hambat_swap = (v_act == 4) & holding_light_w & (~has_ext_light_w)
-        pen += np.where(weak_ag | dark_hambat_swap, float(weak_ag_pen), 0.0).astype(np.float32)
+        pen += np.where(weak_ag, float(weak_ag_pen), 0.0).astype(np.float32)
     return pen
 
 
