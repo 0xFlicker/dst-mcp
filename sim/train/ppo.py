@@ -463,6 +463,62 @@ def _compute_hat_craft_bonus(
     return bonus, next_cnt
 
 
+def _validate_bluecap_heal_bonus(
+    bluecap_heal_bonus: object,
+    hp_loss_coef: float,
+    hp_heal_coef: float,
+    prefix: str = "",
+) -> float:
+    from decimal import Decimal
+
+    bonus = _validate_finite_float(f"{prefix}bluecap_heal_bonus", bluecap_heal_bonus, 0.0, MAX_SHAPING_FLOAT)
+    if bonus > 0.0:
+        max_total_dec = Decimal("0.9") * Decimal("20") * Decimal(str(hp_loss_coef))
+        cur_total_dec = Decimal(str(bonus)) + Decimal("20") * Decimal(str(hp_heal_coef))
+        max_total_flt = 0.9 * 20.0 * hp_loss_coef
+        cur_total_flt = bonus + 20.0 * hp_heal_coef
+        if hp_loss_coef <= 0.0 or (cur_total_dec > max_total_dec and cur_total_flt > max_total_flt):
+            raise ValueError(
+                f"{prefix}bluecap_heal_bonus ({bonus}) + 20*hp_heal_coef ({20.0 * hp_heal_coef}) "
+                f"must be <= 0.9 * 20 * {prefix}hp_loss_coef ({float(max_total_dec):.4f}) "
+                f"so damage+bluecap heal cannot be farmed"
+            )
+    return bonus
+
+
+def _compute_bluecap_heal_bonus(
+    prev_hp: np.ndarray,
+    cur_hp: np.ndarray,
+    prev_san: np.ndarray,
+    prev_blues: np.ndarray,
+    cur_blues: np.ndarray,
+    is_done: np.ndarray,
+    ep_blue_heals: np.ndarray,
+    bluecap_heal_bonus: float,
+    bluecap_heal_cap: int = 3,
+    low_hp_thresh: float = 60.0,
+    low_san_hp_thresh: float = 85.0,
+    low_san_thresh: float = 20.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Non-farmable low-HP emergency raw blue_cap credit bridge (`obs[0]*150` hp, `obs[2]*200` san, `obs[20]*5` blues).
+
+    Pays `bluecap_heal_bonus` ONLY when Wilson genuinely consumes a blue_cap (`cur_blues < prev_blues - 0.5`)
+    and heals HP (`cur_hp > prev_hp + 5.0`) while critically hurt (`prev_hp <= 60`) or already near-insane
+    and hurt (`prev_hp <= 85` and `prev_san <= 20`). Never rewards early Phase 1 high-HP sanity-crashing eats,
+    never fires on terminal/auto-reset steps, and enforces `bluecap_heal_cap` per episode.
+    """
+    ate_blue = (~is_done) & (cur_blues < prev_blues - 0.5) & (cur_hp > prev_hp + 5.0)
+    needed = ate_blue & ((prev_hp <= low_hp_thresh) | ((prev_hp <= low_san_hp_thresh) & (prev_san <= low_san_thresh)))
+    if bluecap_heal_bonus > 0.0 and bluecap_heal_cap > 0:
+        eligible = needed & (ep_blue_heals < bluecap_heal_cap)
+        bonus = np.where(eligible, float(bluecap_heal_bonus), 0.0).astype(np.float32)
+        next_cnt = np.where(is_done, 0, ep_blue_heals + eligible.astype(np.int32)).astype(np.int32)
+    else:
+        bonus = np.zeros_like(prev_hp, dtype=np.float32)
+        next_cnt = np.where(is_done, 0, ep_blue_heals).astype(np.int32)
+    return bonus, next_cnt
+
+
 def _compute_discipline_penalties(
     pre_obs: np.ndarray,
     v_act: np.ndarray,
@@ -689,6 +745,8 @@ def train_ppo(
     shadow_kill_cap: int = 6,
     hat_craft_bonus: float = 0.0,
     hat_craft_cap: int = 3,
+    bluecap_heal_bonus: float = 0.0,
+    bluecap_heal_cap: int = 3,
     exact_kit_frac: float = 0.0,
     spider_frac: float = 0.5,
     tentacle_prox_pen: float = 0.0,
@@ -749,6 +807,8 @@ def train_ppo(
     light_in_light_pen = _validate_finite_float("light_in_light_pen", light_in_light_pen, 0.0, MAX_SHAPING_FLOAT)
     overcraft_pen = _validate_finite_float("overcraft_pen", overcraft_pen, 0.0, MAX_SHAPING_FLOAT)
     hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(hp_loss_coef, hp_heal_coef)
+    bluecap_heal_bonus = _validate_bluecap_heal_bonus(bluecap_heal_bonus, hp_loss_coef, hp_heal_coef)
+    bluecap_heal_cap = _validate_nonneg_int("bluecap_heal_cap", bluecap_heal_cap, hi=MAX_INT32)
 
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
@@ -819,6 +879,12 @@ def train_ppo(
         )
         hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(
             resumed_ts["hp_loss_coef"], resumed_ts["hp_heal_coef"], prefix="resumed "
+        )
+        bluecap_heal_bonus = _validate_bluecap_heal_bonus(
+            resumed_ts.get("bluecap_heal_bonus", 0.0), hp_loss_coef, hp_heal_coef, prefix="resumed "
+        )
+        bluecap_heal_cap = _validate_nonneg_int(
+            "resumed bluecap_heal_cap", resumed_ts.get("bluecap_heal_cap", 3), hi=MAX_INT32
         )
         # Restore full warmup & actor schedules from the required persisted training state.
         critic_warmup_updates = _validate_nonneg_int(
@@ -1054,11 +1120,14 @@ def train_ppo(
             obs_np, extra_np, _, d_s, _, mm_np, vm_np, _ = env.step(mv_s, vb_s, collect_stats=False)
             assert extra_np is not None
         prev_hp = (obs_np[:, 0] * 150.0).astype(np.float32).copy()
+        prev_san = (obs_np[:, 2] * 200.0).astype(np.float32).copy()
+        prev_blues = (obs_np[:, 20] * 5.0).astype(np.float32).copy()
         prev_hats = (obs_np[:, 17] * 4.0).astype(np.float32).copy()
         prev_skins = (obs_np[:, 24] * 10.0).astype(np.float32).copy()
         prev_ag_hp_frac = extra_np[:, 0].astype(np.float32).copy()
         ep_sh_kills = np.zeros((num_envs,), dtype=np.int32)
         ep_hat_crafts = np.zeros((num_envs,), dtype=np.int32)
+        ep_blue_heals = np.zeros((num_envs,), dtype=np.int32)
 
         threads_desc = (
             f"{sum(env.pool_threads)} ({env.pool_threads})"
@@ -1071,6 +1140,7 @@ def train_ppo(
             f"device={dev_desc}, N={num_envs} [rand={n_rand}, exact9.74={n_exact}], T={rollout_len}, "
             f"threads={threads_desc}, torch_threads={torch.get_num_threads()}, "
             f"sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, hat_bonus={hat_craft_bonus}x{hat_craft_cap}, "
+            f"blue_bonus={bluecap_heal_bonus}x{bluecap_heal_cap}, "
             f"tent_pen={tentacle_prox_pen}@{tentacle_prox_radius:.1f}u, hp={hp_loss_coef}/{hp_heal_coef})"
         )
 
@@ -1194,6 +1264,8 @@ def train_ppo(
 
                 # Non-farmable HP discipline (penalize HP lost; optionally return <=0.9x on real bluecap heals).
                 cur_hp = (obs_np[:, 0] * 150.0).astype(np.float32)
+                cur_san = (obs_np[:, 2] * 200.0).astype(np.float32)
+                cur_blues = (obs_np[:, 20] * 5.0).astype(np.float32)
                 _, _, hp_rew = _compute_hp_shaping(
                     prev_hp=prev_hp,
                     cur_hp=cur_hp,
@@ -1202,7 +1274,20 @@ def train_ppo(
                     hp_loss_coef=hp_loss_coef,
                     hp_heal_coef=hp_heal_coef,
                 )
+                blue_rew, ep_blue_heals = _compute_bluecap_heal_bonus(
+                    prev_hp=prev_hp,
+                    cur_hp=cur_hp,
+                    prev_san=prev_san,
+                    prev_blues=prev_blues,
+                    cur_blues=cur_blues,
+                    is_done=is_done,
+                    ep_blue_heals=ep_blue_heals,
+                    bluecap_heal_bonus=bluecap_heal_bonus,
+                    bluecap_heal_cap=bluecap_heal_cap,
+                )
                 prev_hp = cur_hp.copy()
+                prev_san = cur_san.copy()
+                prev_blues = cur_blues.copy()
 
                 cur_hats = (obs_np[:, 17] * 4.0).astype(np.float32)
                 cur_skins = (obs_np[:, 24] * 10.0).astype(np.float32)
@@ -1242,6 +1327,7 @@ def train_ppo(
                 train_rew = (
                     -step_penalty
                     + hp_rew
+                    + blue_rew
                     + hat_rew
                     - t_pen
                     - disc_pen
@@ -1513,6 +1599,8 @@ def train_ppo(
                     "shadow_kill_cap": shadow_kill_cap,
                     "hat_craft_bonus": hat_craft_bonus,
                     "hat_craft_cap": hat_craft_cap,
+                    "bluecap_heal_bonus": bluecap_heal_bonus,
+                    "bluecap_heal_cap": bluecap_heal_cap,
                     "exact_kit_frac": exact_kit_frac,
                     "spider_frac": spider_frac,
                     "target_kl": target_kl,
@@ -1577,6 +1665,8 @@ def train_ppo(
                     "shadow_kill_cap": shadow_kill_cap,
                     "hat_craft_bonus": hat_craft_bonus,
                     "hat_craft_cap": hat_craft_cap,
+                    "bluecap_heal_bonus": bluecap_heal_bonus,
+                    "bluecap_heal_cap": bluecap_heal_cap,
                     "exact_kit_frac": exact_kit_frac,
                     "spider_frac": spider_frac,
                     "target_kl": target_kl,
@@ -1670,6 +1760,8 @@ def main() -> None:
     parser.add_argument("--shadow-kill-cap", type=int, default=6)
     parser.add_argument("--hat-craft-bonus", type=float, default=0.0)
     parser.add_argument("--hat-craft-cap", type=int, default=3)
+    parser.add_argument("--bluecap-heal-bonus", type=float, default=0.0)
+    parser.add_argument("--bluecap-heal-cap", type=int, default=3)
     parser.add_argument("--exact-kit-frac", type=float, default=0.0)
     parser.add_argument("--spider-frac", type=float, default=0.5, help="Fraction of exact Day 9.74 envs with Spiders=ON (default 0.5)")
     parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
@@ -1734,6 +1826,8 @@ def main() -> None:
         shadow_kill_cap=args.shadow_kill_cap,
         hat_craft_bonus=args.hat_craft_bonus,
         hat_craft_cap=args.hat_craft_cap,
+        bluecap_heal_bonus=args.bluecap_heal_bonus,
+        bluecap_heal_cap=args.bluecap_heal_cap,
         exact_kit_frac=args.exact_kit_frac,
         spider_frac=args.spider_frac,
         tentacle_prox_pen=args.tentacle_prox_pen,

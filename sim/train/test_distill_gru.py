@@ -524,6 +524,36 @@ class DistillGruTests(unittest.TestCase):
         self.assertAlmostEqual(float(cleaned[2, 12].item()), 0.8, places=6)
         self.assertTrue(torch.allclose(cleaned.sum(dim=-1), torch.ones(3), atol=1e-6))
 
+    def test_compute_bluecap_heal_bonus_is_non_farmable_and_gated(self) -> None:
+        from sim.train.ppo import _compute_bluecap_heal_bonus, _validate_bluecap_heal_bonus
+
+        # Non-farmability guard: bonus + 20*hp_heal_coef must stay <= 0.9 * 20 * hp_loss_coef
+        self.assertAlmostEqual(_validate_bluecap_heal_bonus(0.50, 0.032, 0.0), 0.50)
+        with self.assertRaises(ValueError):
+            _validate_bluecap_heal_bonus(0.60, 0.032, 0.0)  # 0.60 > 0.576
+        with self.assertRaises(ValueError):
+            _validate_bluecap_heal_bonus(0.20, 0.0, 0.0)
+
+        # Env 0: high HP (110) + sane (80) eats bluecap -> 0 bonus (don't crash sanity in P1!)
+        # Env 1: critical HP (45) + sane (60) eats bluecap -> +0.50 bonus
+        # Env 2: hurt HP (78) + insane (12) eats bluecap -> +0.50 bonus
+        # Env 3: critical HP (40) already at cap (3) -> 0 bonus
+        # Env 4: terminal auto-reset (is_done=True) -> 0 bonus & resets counter to 0
+        # Env 5: HP increased without consuming bluecap -> 0 bonus
+        prev_hp = np.array([110.0, 45.0, 78.0, 40.0, 40.0, 40.0], dtype=np.float32)
+        cur_hp = np.array([130.0, 65.0, 98.0, 60.0, 150.0, 60.0], dtype=np.float32)
+        prev_san = np.array([80.0, 60.0, 12.0, 10.0, 10.0, 10.0], dtype=np.float32)
+        prev_blues = np.array([3.0, 3.0, 2.0, 1.0, 2.0, 3.0], dtype=np.float32)
+        cur_blues = np.array([2.0, 2.0, 1.0, 0.0, 3.0, 3.0], dtype=np.float32)
+        is_done = np.array([False, False, False, False, True, False], dtype=bool)
+        ep_cnt = np.array([0, 1, 2, 3, 2, 0], dtype=np.int32)
+        bonus, next_cnt = _compute_bluecap_heal_bonus(
+            prev_hp, cur_hp, prev_san, prev_blues, cur_blues, is_done, ep_cnt,
+            bluecap_heal_bonus=0.50, bluecap_heal_cap=3,
+        )
+        np.testing.assert_allclose(bonus, [0.0, 0.50, 0.50, 0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_array_equal(next_cnt, [0, 2, 3, 3, 0, 0])
+
 
 if __name__ == "__main__":
     unittest.main()
