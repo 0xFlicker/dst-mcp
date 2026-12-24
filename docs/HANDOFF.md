@@ -1,6 +1,6 @@
 # Fresh-context handoff: DST MCP
 
-## `SIM_SEMANTICS_REV = 11` Live 8-Ray Ground Clearance, Procedural Arena Domain Randomization & Live Trial #16 (`0.19.67` Verified · December 24, 2026)
+## `SIM_SEMANTICS_REV = 11` Live 8-Ray Ground Clearance, Procedural Ruins Generalization & Live Trials #16–#17 (`0.19.67` Verified · December 24, 2026)
 
 **After `gru256_v10_ppo_r5` set a new `rev 10` Locked Test damage record (`14.0%` Win / `18.0%` Spiders=ON / `7,801` dmg / `100%` P2 / `0.0%` timeout), we fixed the real sim-to-real arena-edge bug that caused Trial #15's 18s south-cliff stall and generalized arena geometry across arbitrary Ruins worlds via `SIM_SEMANTICS_REV = 11` (`engine_fingerprint = 0xdb51_2b78_7812_6e14`, zero change to the 196-float `obs_schema_hash = 0x1450_6574_103c_945d`) + adapter `0.19.67` (Lag Comp OFF, `mod/scripts/dst_mcp/combat.lua` completely untouched at `SHA-256 = 53f0e02f5675beea...`):**
 1. **Live 8-ray ground + obstacle clearance (`mod/modmain.lua` `0.19.67` + `sim/train/dataset.py`):** Emits client-visible `p.clr8` from `TheWorld.Map:IsPassableAtPoint(x, 0, z, false, true)` (0.5u march + 2-step binary refinement to 0.125u) intersected with nearby solid obstacles (`pillar_ruins`, settled `ruins_cavein_obstacle`, `wall_ruins*`, `gravestone`, `ruins_statue_*`, `ruins_rubble_*`, `ancient_altar*`, boulders/walls) using the `proj > 0` escape-hemisphere invariant so brushing a pillar never zeroes escape rays. Populates `obs[28:36]` directly from live `p.clr8` with tapered World 7 fallback only for legacy demos lacking `clr8`.
@@ -10,11 +10,13 @@
 ### Current Verified State (`main`, local-only ahead of `origin/main`)
 
 - **Code & Locks:** `SIM_SEMANTICS_REV = 11`, `engine_fingerprint = 0xdb51_2b78_7812_6e14`, `obs_schema_hash = 0x1450_6574_103c_945d` (unchanged). Adapter **`0.19.67`** installed locally (`mod/modmain.lua` SHA-256 `7133d9d082a92c6d2ee590c2accc4afaebd7731e35860f4a4452c911a810ed7f`; `mod/scripts/dst_mcp/combat.lua` untouched at `53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55`). All DST client, dedicated server, bridge, policy server, and training processes cleanly stopped.
-- **Automated Verification (`rev 11` + `0.19.67`):** **25/25 Rust release tests passed** (`truth_gate_1`..`truth_gate_25` + FFI/parity/lib), **40/40 Python + CUDA tests passed** (`25.7s`, `torch 2.14.1+cu126`, RTX 3070), **732 Node + installed-game Lua tests passed** (`0` failed, `2` expected Windows symlink skips; `demo-record.test.mjs` `6/6` including pillar-hug `proj > 0` regression). Note: live verification of the `proj > 0` pillar-hug fix and `rev 11`-trained checkpoints is pending Live Trial #17.
+- **Automated Verification (`rev 11` + `0.19.67`, commit `2baaaae`):** **25/25 Rust release tests passed** (`truth_gate_1`..`truth_gate_25` + FFI/parity/lib), **40/40 Python + CUDA tests passed** (`25.7s`, `torch 2.14.1+cu126`, RTX 3070), **732 Node + installed-game Lua tests passed** (`0` failed, `2` expected Windows symlink skips; `demo-record.test.mjs` `6/6` including pillar-hug `proj > 0` regression). **Live Trial #17 verified adapter `0.19.67`'s `proj > 0` pillar-hug fix live (`0/4,259` all-zero `p.clr8` frames, `574/586` pillar-hug frames `<2.85u` preserved open escape rays, `max_wall_stall = 0.20s`).**
 - **Local Untracked Artifacts (`.local/`, gitignored):**
+  - Best `rev 11` checkpoint: `.local/train/ppo/gru256_v11_ppo_r1/best.pt` (`upd 270`: Tapered World 7 `10.0%` Val / `10.0%` Test Win / `12.0%` Test Kill / `99%` P2 / `0.00` Charlie / `0%` timeout; Procedural arbitrary Ruins islands `Proc-OFF 63% P2` [`3.15×`] / `4,390` dmg [`2.50×`] / `2%` Win, `Proc-ON 35% P2` [`5.8×`])
   - Best `rev 10` checkpoint (warm-start source for `rev 11`): `.local/train/ppo/gru256_v10_ppo_r5/best.pt` (`13.0%` Val / `14.0%` Locked Test / `18.0%` ON Test / `7,801` Test dmg / `100%` P2 / `0%` timeout / `0.01` Charlie / `entM=0.76`)
   - Best `rev 9` checkpoint: `.local/train/ppo/gru256_v9_ppo_r7/best.pt` (`34.0%` Val / `26.0%` Locked Test Win)
   - Live Trial #16 trace: `.local/human-demos/rl-gru256-v10-trial-04.jsonl` (`7,362` frames, `490.6s`, `v10_r5/best.pt`, `0.19.67` pre-`proj>0` fix)
+  - Live Trial #17 trace: `.local/human-demos/rl-gru256-v11-trial-01.jsonl` (`4,259` frames, `283.9s`, `gru256_v11_ppo_r1/best.pt`, commit `2baaaae`, `0.19.67` `proj > 0` live-verified)
   - Immutable arena checkpoint: `.local/guardian-fight-checkpoint/dst-dev` (Day 9.74 World 7)
 
 ---
@@ -56,8 +58,11 @@
 | **`gru256_v10_ppo_r4` (`best.pt`)** | **`rev 10`** | **Test (`n=100`)** | **`160.4M`** | **`60`** | **`11.0% / 12.0%`** | **`8% / 14%`** | **`99.0%`** | **`7,494`** | **`3.27 / 8.00 / 3.63 / 5.53 / 0.04`** | **`1.65 / 17.1 / 1.08`** | **Used for Live Trial #15 (`latest.pt`: `11% / 12%`, `ag=3.10`).** |
 | **`gru256_v10_ppo_r5` (`best.pt`)** | **`rev 10`** | **Val (`n=100`)** | **`160.4M`** | **`306`** | **`13.0% / 15.0%`** | **`8% / 18%`** | **`100.0%`** | **`7,788`** | **`3.23 / 6.29 / 1.83 / 4.74 / 0.01`** | **`1.28 / 17.6 / 2.60`** | **Branched from tight-`entM` `v10_r2/latest.pt`; `0.0%` timeout, `entM=0.76`.** |
 | **`gru256_v10_ppo_r5` (`best.pt`)** | **`rev 10`** | **Test (`n=100`)** | **`160.4M`** | **`306`** | **`14.0% / 15.0%`** | **`18% / 10%`** | **`100.0%`** | **`7,801`** | **`3.24 / 6.22 / 2.08 / 4.54 / 0.01`** | **`1.27 / 17.5 / 2.64`** | **New `rev 10` Locked Test dmg record (`7,944` OFF); used for Live Trial #16 (`0.19.67`).** |
+| `v10_r5/best` (zero-shot) | `rev 11` | Val (`n=100`) | `0` | `0` | `12.0% / 12.0%` | `16% / 8%` | `100.0%` | `7,416` | `3.85 / 6.31 / 1.73 / 5.26 / 0.01` | `1.19 / 17.8 / 2.76` | Zero-shot tapered World 7; Proc-OFF zero-shot was `0%` Win / `20%` P2 / `1,759` dmg. |
+| **`gru256_v11_ppo_r1` (`best.pt`)** | **`rev 11`** | **Val (`n=100`)** | **`160.4M`** | **`270`** | **`10.0% / 11.0%`** | **`12% / 8%`** | **`99.0%`** | **`7,592`** | **`3.59 / 8.00 / 2.40 / 5.63 / 0.03`** | **`1.70 / 17.0 / 1.85`** | **50% procedural arbitrary Ruins + 50% tapered W7 (`--wall-push-pen 0.008`); `sh_kills=3.8`.** |
+| **`gru256_v11_ppo_r1` (`best.pt`)** | **`rev 11`** | **Test (`n=100`)** | **`160.4M`** | **`270`** | **`10.0% / 12.0%`** | **`8% / 12%`** | **`99.0%`** | **`7,301`** | **`3.32 / 7.03 / 3.43 / 5.02 / 0.00`** | **`1.43 / 17.3 / 1.97`** | **`0.0%` timeout, `0.00` Charlie; Proc-OFF jumped `20% -> 63%` P2 (`4,390` dmg, `2%` Win); Proc-ON `6% -> 35%` P2.** |
 
-### Live Trials #12–#16 Autopsy (Real Windows Steam Build 768736, Lag Comp OFF, `combat.lua` DISARMED)
+### Live Trials #12–#17 Autopsy (Real Windows Steam Build 768736, Lag Comp OFF, `combat.lua` DISARMED)
 
 - **Live Trial #12 (`.local/human-demos/rl-gru256-v9-trial-04.jsonl`, `gru256_v9_ppo_r7/best.pt`, commit `88f91fa`, adapter `0.19.66`):**
   - `421.3s`, `6,320` frames, `1,725` RPCs, `3,652` policy steps, outcome `wilson_died`, dedicated server saved & exited cleanly.
@@ -74,12 +79,15 @@
 - **Live Trial #16 (`.local/human-demos/rl-gru256-v10-trial-04.jsonl`, `gru256_v10_ppo_r5/best.pt`, `rev 10` `0x3fed_4b00_9aab_fcd7`, adapter `0.19.67` pre-`proj>0` fix):**
   - `490.6s` (`8m 11s`), `7,362` frames (`7,362/7,362` with live `p.clr8`), `2,136` RPCs, `4,274` policy steps, outcome `wilson_died` (**0 live RL kills yet** across Trials #1–#16), dedicated server saved & exited cleanly.
   - Entered live Phase 2 at `t = 281.7s` (`33` stuns, `209s` in P2), `96/97` (`99.0%`) Ham Bat swings near AG, `0` Torch swings, `8× DROP_LANTERN / 8× PICKUP_LANTERN` (`100%` recovery), `0` Charlie hits, **`max_wall_stall = 0.33s`** (eliminating Trial #15's `18.0s` cliff stall). Live audit caught `771` all-zero `p.clr8` frames when brushing `pillar_ruins` at `2.73u < 2.85u` -> immediately fixed via `proj > 0` escape-hemisphere ray-circle intersection across Lua/Python/Rust and reinstalled (`0.19.67`).
+- **Live Trial #17 (`.local/human-demos/rl-gru256-v11-trial-01.jsonl`, `gru256_v11_ppo_r1/best.pt`, `rev 11` `0xdb51_2b78_7812_6e14`, commit `2baaaae`, adapter `0.19.67` `proj > 0`):**
+  - `283.9s`, `4,259` frames (`4,259/4,259` live `p.clr8`), `1,090` RPCs, `2,443` policy steps (`3–15ms` CUDA), outcome `wilson_died` at `t = 281.9s` (**0 live RL kills yet** across Trials #1–#17), dedicated server saved & exited cleanly, Steam DST closed.
+  - **Live-verified `0.19.67` `proj > 0` pillar-hug fix & zero cliff-stalling:** **`0/4,259` all-zero `p.clr8` frames** (down from `771` in Trial #16), `574/586` (`98.0%`) pillar-hug frames (`<2.85u`) preserved open escape rays `> 0.2`, **`max_wall_stall = 0.20s`**. Clean `9× DROP_LANTERN / 9× PICKUP_LANTERN` (`100%` recovery), `0` Torch swings (`57/59 = 96.6%` Ham Bat near AG, `17` stuns, `64` AG hit anims), `1` Terrorbeak kill (`San 0 -> 33`), `2/3` emergency `blue_cap`s + `2/2` `glowberry`s eaten, `18/18` lightbulbs preserved (`62%` lantern), `0` Charlie hits.
+  - **Surfaced `r2` fix:** `CRAFT_FOOTBALLHAT` stayed cool (`L = -2.6`, `0` crafts in Trial #17) so after `4` early Gore hits + `6` Terrorbeak hits broke both starting helmets, Wilson died bare-headed at `24 HP`.
 
 ### Key Next Steps
-1. **Warm-Start & Train `gru256_v11_ppo_r1` on `SIM_SEMANTICS_REV = 11` (`160M` steps on RTX 3070 CUDA):**
-   - Full actor+critic warm-start from `gru256_v10_ppo_r5/best.pt` (`exact_kit_frac=0.50` -> 50% procedural arbitrary Ruins islands + 50% exact tapered World 7) with `--wall-push-pen 0.008`, tight `--ent-move-coef 0.0012`, and emergency `--bluecap-heal-bonus 0.50` to generalize across arbitrary Ruins geometries and push past `20%+` `rev 11` Win Rate.
-2. **Live Trial #17 (`0.19.67` `proj > 0` Verified + First `rev 11` Policy Live Benchmark):**
-   - Run `node scripts/run-rl-arena.mjs --ckpt .local/train/ppo/gru256_v11_ppo_r1/best.pt --label rl-gru256-v11-trial-01 --device cuda --max-secs 1200 --no-obs`, audit live `p.clr8` (`0` all-zero pillar-hug frames, `0` cliff stalls), and push for the **first live RL Ancient Guardian kill**.
+1. **Train `gru256_v11_ppo_r2` on `SIM_SEMANTICS_REV = 11` (`160M` steps from `gru256_v11_ppo_r1/best.pt`):**
+   - Keep the 50% procedural arbitrary Ruins + 50% tapered World 7 mix and `--wall-push-pen 0.008`, restore crisp on-demand helmet crafting (`--hat-craft-bonus 0.65 --hat-craft-cap 3`, unbury `CRAFT_FOOTBALLHAT` if needed), and push `rev 11` Tapered World 7 Win Rate from `10% -> 20%+` and Procedural P2 from `63% -> 85%+`.
+2. **Live Trial #18:** Benchmark `gru256_v11_ppo_r2/best.pt` on real Steam DST toward the **first live RL Ancient Guardian kill**.
 
 ---
 
