@@ -1108,21 +1108,24 @@ class ReplayPane {
     if (state.opts.light) {
       for (const l of f.lights || []) {
         const [lx, ly] = this.toScreen(l.x, l.z);
-        const lr = (l.r || 3.5) * ppu;
-        const grad = ctx.createRadialGradient(lx, ly, lr * 0.1, lx, ly, lr);
-        if (l.prefab === "lantern") {
-          grad.addColorStop(0, "rgba(244,183,64,0.34)");
-          grad.addColorStop(1, "rgba(244,183,64,0)");
-        } else if (l.prefab === "torch") {
-          grad.addColorStop(0, "rgba(255,138,61,0.34)");
-          grad.addColorStop(1, "rgba(255,138,61,0)");
-        } else {
-          grad.addColorStop(0, "rgba(124,210,192,0.22)");
-          grad.addColorStop(1, "rgba(124,210,192,0)");
+        const rawR = (l.r === undefined || l.r === null) ? 3.5 : l.r;
+        if (rawR > 0) {
+          const lr = rawR * ppu;
+          const grad = ctx.createRadialGradient(lx, ly, lr * 0.1, lx, ly, lr);
+          if (l.prefab === "lantern") {
+            grad.addColorStop(0, "rgba(244,183,64,0.34)");
+            grad.addColorStop(1, "rgba(244,183,64,0)");
+          } else if (l.prefab === "torch") {
+            grad.addColorStop(0, "rgba(255,138,61,0.34)");
+            grad.addColorStop(1, "rgba(255,138,61,0)");
+          } else {
+            grad.addColorStop(0, "rgba(124,210,192,0.22)");
+            grad.addColorStop(1, "rgba(124,210,192,0)");
+          }
+          ctx.fillStyle = grad;
+          ctx.beginPath(); ctx.arc(lx, ly, lr, 0, Math.PI * 2); ctx.fill();
         }
-        ctx.fillStyle = grad;
-        ctx.beginPath(); ctx.arc(lx, ly, lr, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = l.prefab === "lantern" ? "#f4b740" : (l.prefab === "torch" ? "#ff8a3d" : "#7ad2c0");
+        ctx.fillStyle = l.prefab === "lantern" ? (rawR > 0 ? "#f4b740" : "#6c6458") : (l.prefab === "torch" ? "#ff8a3d" : "#7ad2c0");
         ctx.beginPath(); ctx.arc(lx, ly, Math.max(2.5, 0.25 * ppu), 0, Math.PI * 2); ctx.fill();
       }
       // Player carried light / glowberry pinhole

@@ -268,6 +268,7 @@ def _build_training_env_specs(
     train_cfg: SimConfigSpec,
     exact_kit_frac: float,
     spawn_ruins_nightmare: bool,
+    spider_frac: float = 0.5,
 ) -> list[tuple[int, SimConfigSpec]]:
     """Partition `num_envs` between domain-randomized and exact Day 9.74 (Spiders ON/OFF) pools."""
     n_exact = int(round(num_envs * exact_kit_frac))
@@ -276,7 +277,10 @@ def _build_training_env_specs(
     if n_rand > 0:
         env_specs.append((n_rand, train_cfg))
     if n_exact > 0:
-        n_exact_on = (n_exact + 1) // 2
+        if abs(spider_frac - 0.5) < 1e-9:
+            n_exact_on = (n_exact + 1) // 2
+        else:
+            n_exact_on = max(0, min(n_exact, int(round(n_exact * spider_frac))))
         n_exact_off = n_exact - n_exact_on
         if n_exact_on > 0:
             env_specs.append(
@@ -577,6 +581,7 @@ def train_ppo(
     gamma: float = 0.998,
     gae_lambda: float = 0.95,
     clip_coef: float = 0.2,
+    target_kl: float = 0.0,
     vf_coef: float = 0.5,
     ent_move_coef: float = 0.006,
     ent_verb_coef: float = 0.004,
@@ -601,6 +606,7 @@ def train_ppo(
     hat_craft_bonus: float = 0.0,
     hat_craft_cap: int = 3,
     exact_kit_frac: float = 0.0,
+    spider_frac: float = 0.5,
     tentacle_prox_pen: float = 0.0,
     tentacle_prox_radius: float = 5.2,
     unbury_bias: float = -2.0,
@@ -647,7 +653,9 @@ def train_ppo(
     shadow_kill_cap = _validate_nonneg_int("shadow_kill_cap", shadow_kill_cap, hi=MAX_INT32)
     hat_craft_bonus = _validate_finite_float("hat_craft_bonus", hat_craft_bonus, 0.0, MAX_SHAPING_FLOAT)
     hat_craft_cap = _validate_nonneg_int("hat_craft_cap", hat_craft_cap, hi=MAX_INT32)
+    target_kl = _validate_finite_float("target_kl", target_kl, 0.0, MAX_SHAPING_FLOAT)
     exact_kit_frac = _validate_finite_float("exact_kit_frac", exact_kit_frac, 0.0, 1.0)
+    spider_frac = _validate_finite_float("spider_frac", spider_frac, 0.0, 1.0)
     tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
     tentacle_prox_radius = _validate_finite_float("tentacle_prox_radius", tentacle_prox_radius, 0.5, 25.0)
     hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(hp_loss_coef, hp_heal_coef)
@@ -698,6 +706,12 @@ def train_ppo(
         )
         hat_craft_cap = _validate_nonneg_int("resumed hat_craft_cap", resumed_ts.get("hat_craft_cap", 3), hi=MAX_INT32)
         exact_kit_frac = _validate_finite_float("resumed exact_kit_frac", resumed_ts["exact_kit_frac"], 0.0, 1.0)
+        spider_frac = _validate_finite_float(
+            "resumed spider_frac", resumed_ts.get("spider_frac", spider_frac), 0.0, 1.0
+        )
+        target_kl = _validate_finite_float(
+            "resumed target_kl", resumed_ts.get("target_kl", target_kl), 0.0, MAX_SHAPING_FLOAT
+        )
         tentacle_prox_pen = _validate_finite_float(
             "resumed tentacle_prox_pen", resumed_ts["tentacle_prox_pen"], 0.0, MAX_SHAPING_FLOAT
         )
@@ -859,6 +873,7 @@ def train_ppo(
         train_cfg=train_cfg,
         exact_kit_frac=exact_kit_frac,
         spawn_ruins_nightmare=spawn_ruins_nightmare,
+        spider_frac=spider_frac,
     )
     n_exact = sum(n for n, cfg in env_specs if not cfg.randomize)
     n_rand = num_envs - n_exact
@@ -1165,6 +1180,7 @@ def train_ppo(
             ent_vs = []
             kls_approx = []
             bc_kls = []
+            actor_kl_stopped = False
 
             for _ in range(ppo_epochs):
                 env_perm = torch.randperm(num_envs, device="cpu").to(device)
@@ -1195,6 +1211,21 @@ def train_ppo(
                         vf_losses.append(float(vf_loss.item()))
                         continue
 
+                    if actor_kl_stopped:
+                        new_val, _ = model.critic.forward_sequence(mb_obs, mb_extra, mb_pd, mb_hc)
+                        v_clipped = mb_old_val + torch.clamp(new_val - mb_old_val, -clip_coef * 5.0, clip_coef * 5.0)
+                        vf_loss = torch.max(
+                            F.smooth_l1_loss(new_val, mb_ret, beta=2.0, reduction="none"),
+                            F.smooth_l1_loss(v_clipped, mb_ret, beta=2.0, reduction="none"),
+                        ).mean()
+                        if vf_coef > 0.0:
+                            critic_opt.zero_grad(set_to_none=True)
+                            (vf_coef * vf_loss).backward()
+                            torch.nn.utils.clip_grad_norm_(model.critic.parameters(), max_grad_norm)
+                            critic_opt.step()
+                        vf_losses.append(float(vf_loss.item()))
+                        continue
+
                     new_logp, ent_m, ent_v, new_val, m_lp_all, v_lp_all = model.evaluate_sequences(
                         mb_obs, mb_extra, mb_pd, mb_mm, mb_vm, mb_mact, mb_vact, mb_ha, mb_hc
                     )
@@ -1202,6 +1233,22 @@ def train_ppo(
                     ratio = log_ratio.exp()
                     with torch.no_grad():
                         approx_kl = ((ratio - 1.0) - log_ratio).mean()
+
+                    if target_kl > 0.0 and float(approx_kl.item()) > 1.5 * target_kl:
+                        actor_kl_stopped = True
+                        kls_approx.append(float(approx_kl.item()))
+                        v_clipped = mb_old_val + torch.clamp(new_val - mb_old_val, -clip_coef * 5.0, clip_coef * 5.0)
+                        vf_loss = torch.max(
+                            F.smooth_l1_loss(new_val, mb_ret, beta=2.0, reduction="none"),
+                            F.smooth_l1_loss(v_clipped, mb_ret, beta=2.0, reduction="none"),
+                        ).mean()
+                        if vf_coef > 0.0:
+                            critic_opt.zero_grad(set_to_none=True)
+                            (vf_coef * vf_loss).backward()
+                            torch.nn.utils.clip_grad_norm_(model.critic.parameters(), max_grad_norm)
+                            critic_opt.step()
+                        vf_losses.append(float(vf_loss.item()))
+                        continue
 
                     adv_norm = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
                     pg1 = -adv_norm * ratio
@@ -1330,6 +1377,8 @@ def train_ppo(
                     "hat_craft_bonus": hat_craft_bonus,
                     "hat_craft_cap": hat_craft_cap,
                     "exact_kit_frac": exact_kit_frac,
+                    "spider_frac": spider_frac,
+                    "target_kl": target_kl,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
                     "hp_loss_coef": hp_loss_coef,
@@ -1389,6 +1438,8 @@ def train_ppo(
                     "hat_craft_bonus": hat_craft_bonus,
                     "hat_craft_cap": hat_craft_cap,
                     "exact_kit_frac": exact_kit_frac,
+                    "spider_frac": spider_frac,
+                    "target_kl": target_kl,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
                     "hp_loss_coef": hp_loss_coef,
@@ -1453,6 +1504,7 @@ def main() -> None:
     parser.add_argument("--gamma", type=float, default=0.998)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--clip-coef", type=float, default=0.2)
+    parser.add_argument("--target-kl", type=float, default=0.0, help="Early-stop actor minibatches when approx_kl > 1.5*target_kl (0=disabled)")
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--ent-move-coef", type=float, default=0.006)
     parser.add_argument("--ent-verb-coef", type=float, default=0.004)
@@ -1476,6 +1528,7 @@ def main() -> None:
     parser.add_argument("--hat-craft-bonus", type=float, default=0.0)
     parser.add_argument("--hat-craft-cap", type=int, default=3)
     parser.add_argument("--exact-kit-frac", type=float, default=0.0)
+    parser.add_argument("--spider-frac", type=float, default=0.5, help="Fraction of exact Day 9.74 envs with Spiders=ON (default 0.5)")
     parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
     parser.add_argument("--tentacle-prox-radius", type=float, default=5.2)
     parser.add_argument("--eval-every", type=int, default=40)
@@ -1512,6 +1565,7 @@ def main() -> None:
         gamma=args.gamma,
         gae_lambda=args.gae_lambda,
         clip_coef=args.clip_coef,
+        target_kl=args.target_kl,
         vf_coef=args.vf_coef,
         ent_move_coef=args.ent_move_coef,
         ent_verb_coef=args.ent_verb_coef,
@@ -1535,6 +1589,7 @@ def main() -> None:
         hat_craft_bonus=args.hat_craft_bonus,
         hat_craft_cap=args.hat_craft_cap,
         exact_kit_frac=args.exact_kit_frac,
+        spider_frac=args.spider_frac,
         tentacle_prox_pen=args.tentacle_prox_pen,
         tentacle_prox_radius=args.tentacle_prox_radius,
         eval_every=args.eval_every,

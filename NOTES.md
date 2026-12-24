@@ -1280,3 +1280,10 @@ untouched at SHA-256 `53f0e02f5675beea...`).
   **21/21 Rust**, **32/32 Python+CUDA**, and **732 passed / 0 failed / 2 Windows
   symlink skips** in `npm test` (`372.3s`). All local DST/server/bridge/policy
   processes stopped cleanly.
+
+## Trial #7 Autopsy, `rev 8` Swing-Cancel Parity & Adapter `0.19.66` (2026-12-24)
+
+* **Live Trial #7 (`rl-gru256-h2-trial-01.jsonl`, `gru256_v7_horizon_r2/best.pt`, adapter `0.19.65`, Lag Comp OFF, `combat.lua` untouched):** `375.6s`, `5,635` frames, `1,793` RPCs, `24` P1 stuns, `156` swings (`117` hambat, `38` torch, `1` bare), outcome `wilson_died` (**0 live RL kills yet** across Trials #1–#7). Surfaced that **`42/156` (`26.9%`) swings aborted `<0.27s` (pre-Frame-8)** via `rev 7`'s mid-swing hand-swap exploit.
+* **Simulator `rev 8` (`0xbc80_eef1_c133_a49e`) + Adapter `0.19.66` (`mod/modmain.lua` SHA-256 `9b0b083feb832bc3...`, `combat.lua` untouched):** Enforced Klei `SGwilson` mid-swing cancellation + 6-tick `doshortaction` for `DropLantern`/`PickupLantern`, child `lanternlight` radius reading & `>= 1.5%` ground-refuel burn margin (`GroundLantern.lit`), monotonic request-ID stale-HTTP filtering, and matching `dataset.py`/`viewer` updates (`truth_gate_22`). Live verification of `0.19.66` pending next live run.
+* **Honest `rev 8` `GRU-256` baseline (`gru256_v8_dagger_ppo_r2/best.pt`, `160.2M` steps on RTX 3070, `n=100` Val @ 200ms RTT):** `2.0%` AG Kill (`4.0%` Spiders=OFF) / `94.0%` Phase 2 (`98.0%` Spiders=ON) / `6,092` mean AG dmg (`max = 10,001`) / `2.03` AG hits / `0.12` Charlie hits / `0.00%` takeover.
+* **Verification:** Rust release **22/22**, Python+CUDA **34/34**, Node+Lua `npm test` **732 passed, 0 failed, 2 Windows symlink skips**.

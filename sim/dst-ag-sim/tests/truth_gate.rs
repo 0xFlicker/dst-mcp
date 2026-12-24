@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x740b_494f_2ede_c74d;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0xbc80_eef1_c133_a49e;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -937,7 +937,7 @@ fn truth_gate_6_schema_hash_and_latency_queue_lock() {
     env.player.flinch_rem = 0.15;
     env.player.craft_rem = 1.05;
     env.player.glow_rem = 45.0;
-    env.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -632.0, z: 562.0 });
+    env.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -632.0, z: 562.0, lit: true });
     env.player.update_lighting(&env.arena, env.ag.fire_pos());
     env.ag.x = -624.0;
     env.ag.z = 562.0;
@@ -1905,7 +1905,7 @@ fn mechanics_and_safety_regressions() {
     eb2.player.z = 562.0;
     eb2.player.hands = HandItem::Hambat;
     eb2.player.has_lantern_carried = false;
-    eb2.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -630.7, z: 562.0 }); // 3.3u East
+    eb2.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -630.7, z: 562.0, lit: true }); // 3.3u East
     eb2.player.update_lighting(&eb2.arena, eb2.ag.fire_pos());
     eb2.ag.x = -648.0;
     eb2.ag.z = 576.0;
@@ -2822,7 +2822,7 @@ fn codex_round2_edge_case_regressions() {
     e_bl.player.z = 562.0;
     e_bl.player.hands = HandItem::Hambat;
     e_bl.player.has_lantern_carried = false;
-    e_bl.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -646.0, z: 562.0 }); // 12u West
+    e_bl.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -646.0, z: 562.0, lit: true }); // 12u West
     e_bl.player.lantern_fuel = 300.0;
     e_bl.player.set_torches(1, 60.0);
     e_bl.player.glow_rem = 0.0;
@@ -4253,4 +4253,464 @@ fn truth_gate_21_burning_ag_fire_proximity_damage() {
         env.player.hp < hp_before_safe - 0.05,
         "Re-entering fire after 0.5s in + 0.8s out must take damage immediately (elapsed 1.3s > 1.0s warmup)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Truth Gate #22 — Klei SGwilson Swing Cancel & Drop/Pickup doshortaction (rev 8, Live Trial #7)
+// ---------------------------------------------------------------------------
+#[test]
+fn truth_gate_22_rev8_swing_cancel_and_doshortaction() {
+    let mut cfg = SimConfig::default();
+    cfg.latency = LatencyConfig::zero();
+    cfg.spawn_spiders = false;
+
+    // 1. Mid-swing EquipHambat (with move==0 OR move>0) cancels active Torch swing before Frame 8 -> 0 AG dmg!
+    for mv in [0u8, 1u8] {
+        let mut env = ArenaEnv::new(cfg.clone(), 801 + mv as u64);
+        env.shadow_pop_cd = 999.0;
+        env.ag.state = AgState::StunLoop;
+        env.ag.stun_target_ticks = 600;
+        env.ag.x = -634.0;
+        env.ag.z = 562.0;
+        env.player.x = -634.0;
+        env.player.z = 562.0 - 3.8; // inside 4.20u AG melee range
+        env.player.hands = HandItem::Torch;
+        let ag_hp0 = env.ag.hp;
+        env.step(PolicyAction::new(0, VerbAction::AttackAg)); // ticks 1..3 (before Frame 8 hit)
+        assert!(env.player.swing_active && !env.player.swing_hit_done);
+        assert!(env.player.last_start_attack_rem > 4.0);
+        // Mid-swing swap to Hambat (exploit caught in Live Trial #7): must cancel swing cleanly!
+        env.step(PolicyAction::new(mv, VerbAction::EquipHambat));
+        assert!(!env.player.swing_active, "EquipHambat (mv={mv}) must cancel active swing (SGwilson equip event)!");
+        assert_eq!(env.player.hands, HandItem::Hambat);
+        assert_eq!(env.player.last_start_attack_rem, 0.0, "Pre-impact equip cancel must clear last_start_attack_rem");
+        for _ in 0..10 {
+            env.step_single_tick();
+        }
+        assert!(
+            (env.ag.hp - ag_hp0).abs() < 1e-4,
+            "Mid-swing EquipHambat (mv={mv}) must deal ZERO phantom damage to AG (lost {:.1})",
+            ag_hp0 - env.ag.hp
+        );
+    }
+
+    // 2. Mid-swing DropLantern & PickupLantern cancel active swing and run 6-tick doshortaction!
+    let mut ed = ArenaEnv::new(cfg.clone(), 805);
+    ed.shadow_pop_cd = 999.0;
+    ed.ag.state = AgState::StunLoop;
+    ed.ag.stun_target_ticks = 600;
+    ed.ag.x = -634.0;
+    ed.ag.z = 562.0;
+    ed.player.x = -634.0;
+    ed.player.z = 562.0 - 3.8;
+    ed.player.hands = HandItem::Torch;
+    let ag_hp0 = ed.ag.hp;
+    let h_idle = ed.state_hash();
+    ed.step(PolicyAction::new(0, VerbAction::AttackAg)); // 3 ticks into windup
+    assert!(ed.player.swing_active && !ed.player.swing_hit_done);
+
+    // Issue DropLantern mid-swing -> immediately cancels swing, stops movement, waits 6 ticks!
+    ed.latency.push(ed.tick, PolicyAction::new(1, VerbAction::DropLantern), &mut ed.rng);
+    ed.step_single_tick(); // tick 1 of 6
+    assert!(!ed.player.swing_active, "DropLantern must cancel active swing!");
+    assert!(ed.player.is_busy(), "DropLantern must enter 6-tick doshortaction!");
+    assert!(ed.player.ground_lantern.is_none(), "Lantern must not drop before Frame 6!");
+    assert_eq!(ed.player.anim_name(), "doshortaction");
+    let h_drop = ed.state_hash();
+    assert_ne!(h_drop, h_idle, "state_hash must cover ShortActionKind::DropLantern");
+    // While busy in DropLantern, EquipHambat/DropLantern/PickupLantern are masked & rejected!
+    let m_busy = ed.action_mask();
+    assert!(!m_busy.verb_ok[4] && !m_busy.verb_ok[5] && !m_busy.verb_ok[6] && !m_busy.verb_ok[7] && !m_busy.verb_ok[8]);
+    let v_ok_before = ed.total_verbs_ok;
+    let px_drop = ed.player.x;
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::EquipHambat), &mut ed.rng);
+    ed.step_single_tick(); // tick 2 of 6
+    assert_eq!(ed.total_verbs_ok, v_ok_before, "EquipHambat must be rejected while busy in DropLantern!");
+    assert_eq!(ed.player.hands, HandItem::Torch);
+    // A targeted AttackAg paired with move>0 arriving while busy in DropLantern must NOT queue
+    // directional walking after Frame 6 (live modmain.lua sends StopWalking + LeftClick, never DirectWalking).
+    ed.latency.push(ed.tick, PolicyAction::new(1, VerbAction::AttackAg), &mut ed.rng);
+    ed.step_single_tick(); // tick 3 of 6
+    assert_eq!(ed.total_verbs_ok, v_ok_before, "AttackAg must be rejected while busy in DropLantern!");
+    for _ in 0..4 {
+        ed.step_single_tick(); // ticks 4..6 complete drop + tick 7 verifies Wilson stayed stationary!
+    }
+    assert!(!ed.player.is_busy());
+    assert!(ed.player.ground_lantern.is_some() && !ed.player.has_lantern_carried);
+    assert_eq!(ed.player.x, px_drop, "Rejected (move>0, AttackAg) during DropLantern must not start walking after Frame 6");
+    assert!((ed.ag.hp - ag_hp0).abs() < 1e-4, "Cancelled swing must deal zero AG damage");
+
+    // PickupLantern at >1.2u clears stale move_dir and walks into native interact reach first
+    // (cancellable by explicit move/flinch), then enters 6-tick doshortaction once <=1.2u!
+    let gl0 = ed.player.ground_lantern.clone().unwrap();
+    ed.player.x = gl0.x + 2.4; // 2.4u away (> 1.2u interact reach, <= 3.2u selection radius)
+    ed.player.move_dir = 1;
+    ed.player.moving = true;
+    let h_pre_approach = ed.state_hash();
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::PickupLantern), &mut ed.rng);
+    ed.step_single_tick();
+    assert!(
+        ed.pending_ground_action == Some(dst_ag_sim::PendingGroundAction::PickupLantern) && !ed.player.is_busy(),
+        "Distant PickupLantern (2.4u) must walk into reach before doshortaction"
+    );
+    assert_eq!(ed.player.move_dir, 0, "Starting distant PickupLantern must clear stale directional walk");
+    assert_ne!(ed.state_hash(), h_pre_approach, "state_hash must cover pending_ground_action");
+    assert!(ed.player.x < gl0.x + 2.4, "Wilson must approach the ground lantern during pending_ground_action");
+    // Cancel mid-approach with explicit movement!
+    ed.latency.push(ed.tick, PolicyAction::new(1, VerbAction::None), &mut ed.rng);
+    ed.step_single_tick();
+    assert!(ed.pending_ground_action.is_none() && ed.player.ground_lantern.is_some(), "Explicit move must cancel distant PickupLantern approach");
+
+    // Ground RefuelLantern at 2.4u walks into native 1.15u reach and survives (0, None) HOLD (matching modmain.lua)!
+    ed.player.x = gl0.x + 2.4;
+    ed.player.z = gl0.z;
+    ed.player.lantern_fuel = 100.0;
+    ed.player.bulb_cnt = 2;
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::RefuelLantern), &mut ed.rng);
+    ed.step_single_tick();
+    assert_eq!(ed.pending_ground_action, Some(dst_ag_sim::PendingGroundAction::RefuelLantern));
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::None), &mut ed.rng);
+    for _ in 0..16 {
+        ed.step_single_tick();
+    }
+    assert!(
+        ed.player.lantern_fuel > 150.0 && ed.player.bulb_cnt == 1,
+        "Ground RefuelLantern approach must survive HOLD and add fuel once within 1.15u (fuel={}, bulbs={})",
+        ed.player.lantern_fuel,
+        ed.player.bulb_cnt
+    );
+
+    // Blocked PickupLantern behind an obstacle detects zero progress and clears pending_ground_action!
+    let perm = ed.arena.pillars.iter().find(|p| p.permanent && p.barrier).unwrap().clone();
+    ed.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: perm.x - 1.35, z: perm.z, lit: true });
+    ed.player.x = perm.x + 1.35;
+    ed.player.z = perm.z;
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::PickupLantern), &mut ed.rng);
+    for _ in 0..8 {
+        ed.step_single_tick();
+    }
+    assert!(ed.pending_ground_action.is_none(), "Obstacle-blocked PickupLantern must detect stall and clear pending_ground_action");
+    ed.player.ground_lantern = Some(gl0.clone());
+
+    // Now trigger PickupLantern within native 1.2u reach -> enters 6-tick doshortaction!
+    ed.player.x = gl0.x;
+    ed.player.z = gl0.z;
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::PickupLantern), &mut ed.rng);
+    ed.step_single_tick(); // tick 1 of 6
+    assert!(ed.player.is_busy() && ed.player.ground_lantern.is_some());
+    let h_pick = ed.state_hash();
+    assert_ne!(h_pick, h_drop, "state_hash must distinguish PickupLantern from DropLantern");
+    // DirectWalking (move > 0) before Frame 6 clears the buffered pickup (matching Klei server DoDirectWalking)
+    // while keeping Wilson busy in doshortaction until Frame 6 and rejecting EquipHambat!
+    let px_pre_cancel = ed.player.x;
+    ed.latency.push(ed.tick, PolicyAction::new(1, VerbAction::EquipHambat), &mut ed.rng);
+    ed.step_single_tick(); // tick 2 of 6
+    assert!(ed.player.is_busy(), "Wilson must remain busy through Frame 6 after DirectWalking clears buffered pickup");
+    assert_eq!(ed.player.x, px_pre_cancel, "Wilson must not move early before Frame 6 after cancelling pickup");
+    assert_eq!(ed.player.hands, HandItem::Torch, "EquipHambat must still be rejected when busy at arrival");
+    assert_ne!(ed.state_hash(), h_pick, "state_hash must distinguish Cancelled from PickupLantern");
+    for _ in 0..4 {
+        ed.step_single_tick(); // ticks 3..6 finish busy without picking up lantern!
+    }
+    assert!(!ed.player.is_busy() && ed.player.ground_lantern.is_some() && !ed.player.has_lantern_carried, "Cancelled PickupLantern must NOT award lantern at Frame 6");
+    // Re-trigger PickupLantern with move==0: busy rejects (0, EquipHambat) and completes pickup at Frame 6!
+    ed.player.x = gl0.x;
+    ed.player.z = gl0.z;
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::PickupLantern), &mut ed.rng);
+    ed.step_single_tick(); // tick 1 of 6
+    assert!(ed.player.is_busy() && ed.player.ground_lantern.is_some());
+    ed.latency.push(ed.tick, PolicyAction::new(0, VerbAction::EquipHambat), &mut ed.rng);
+    ed.step_single_tick(); // tick 2 of 6
+    assert!(ed.player.is_busy() && ed.player.ground_lantern.is_some(), "Zero-move EquipHambat must not cancel PickupLantern");
+    assert_eq!(ed.player.hands, HandItem::Torch, "EquipHambat must be rejected while busy in PickupLantern");
+    for _ in 0..4 {
+        ed.step_single_tick(); // ticks 3..6 -> Frame 6 picks up lantern!
+    }
+    assert!(!ed.player.is_busy());
+    assert!(ed.player.ground_lantern.is_none() && ed.player.has_lantern_carried);
+
+    // 3. Stale delayed (move>0, DropLantern/PickupLantern) arriving during crafting or eating must NOT
+    //    cancel the active craft/eat before checking `is_busy()`; delayed (move>0, EquipHambat) cancels
+    //    craft via movement but MUST still reject the equip against busy_at_arrival (matching modmain.lua).
+    let mut ec = ArenaEnv::new(cfg, 806);
+    ec.shadow_pop_cd = 999.0;
+    ec.ag.state = AgState::StunLoop;
+    ec.ag.stun_target_ticks = 600;
+    ec.player.hands = HandItem::Torch;
+    ec.step(PolicyAction::new(0, VerbAction::CraftFootballhat));
+    assert!(ec.player.craft_kind.is_some() && ec.player.is_busy());
+    let ok_before = ec.total_verbs_ok;
+    ec.latency.push(ec.tick, PolicyAction::new(1, VerbAction::DropLantern), &mut ec.rng);
+    ec.step_single_tick();
+    assert_eq!(ec.total_verbs_ok, ok_before, "DropLantern must be rejected while crafting");
+    assert!(ec.player.craft_kind.is_some(), "Delayed (move>0, DropLantern) must not cancel active craft!");
+    assert!(ec.player.has_lantern_carried && ec.player.ground_lantern.is_none());
+
+    ec.latency.push(ec.tick, PolicyAction::new(1, VerbAction::EquipHambat), &mut ec.rng);
+    ec.step_single_tick();
+    assert_eq!(ec.total_verbs_ok, ok_before, "EquipHambat arriving while busy crafting must be rejected");
+    assert_eq!(ec.player.hands, HandItem::Torch, "Delayed (move>0, EquipHambat) must not swap hands when busy at arrival");
+
+    // 4. Rejected non-locomoting item verb (e.g. EatBluecap with 0 caps) must NOT cancel an active swing,
+    //    and rejected out-of-range PickupLantern must NOT stop active movement!
+    let mut er = ArenaEnv::new(SimConfig { latency: LatencyConfig::zero(), spawn_spiders: false, ..SimConfig::default() }, 807);
+    er.shadow_pop_cd = 999.0;
+    er.ag.state = AgState::StunLoop;
+    er.ag.stun_target_ticks = 600;
+    er.ag.x = -634.0;
+    er.ag.z = 562.0;
+    er.player.x = -634.0;
+    er.player.z = 562.0 - 3.8;
+    er.player.hands = HandItem::Hambat;
+    er.player.blue_cnt = 0;
+    er.step(PolicyAction::new(0, VerbAction::AttackAg));
+    assert!(er.player.swing_active && !er.player.swing_hit_done);
+    er.latency.push(er.tick, PolicyAction::new(1, VerbAction::EatBluecap), &mut er.rng);
+    er.step_single_tick();
+    assert!(er.player.swing_active, "Rejected (move>0, EatBluecap) must not cancel an active swing");
+
+    er.player.exit_swing();
+    er.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -650.0, z: 562.0, lit: true }); // out of 3.2u range
+    er.player.has_lantern_carried = false;
+    er.step(PolicyAction::new(1, VerbAction::None));
+    assert!(er.player.moving && er.player.move_dir == 1);
+    er.latency.push(er.tick, PolicyAction::new(0, VerbAction::PickupLantern), &mut er.rng);
+    er.step_single_tick();
+    assert!(er.player.moving && er.player.move_dir == 1, "Rejected out-of-range PickupLantern must preserve active movement");
+    er.latency.push(er.tick, PolicyAction::new(0, VerbAction::EatBluecap), &mut er.rng);
+    er.step_single_tick();
+    assert!(er.player.moving && er.player.move_dir == 1, "Rejected (0, EatBluecap) with 0 caps must preserve active movement");
+
+    // 5. A delayed AttackAg arriving while Wilson is flinching must NOT erase a queued dodge direction!
+    er.player.apply_damage(10.0);
+    assert!(er.player.flinch_rem > 0.0 && er.player.is_busy());
+    er.latency.push(er.tick, PolicyAction::new(1, VerbAction::None), &mut er.rng);
+    er.step_single_tick();
+    assert_eq!(er.player.move_dir, 1, "Dodge queued during flinch must be stored in move_dir");
+    er.latency.push(er.tick, PolicyAction::new(0, VerbAction::AttackAg), &mut er.rng);
+    er.step_single_tick();
+    assert_eq!(er.player.move_dir, 1, "Rejected AttackAg while flinching must preserve queued dodge move_dir");
+    let px_flinch = er.player.x;
+    for _ in 0..10 {
+        er.step_single_tick();
+    }
+    assert!(er.player.x > px_flinch + 0.1, "Wilson must resume queued dodge after flinch ends (x {} -> {})", px_flinch, er.player.x);
+
+    // 6. Extinguished ground lantern parity (matching live modmain.lua + dataset.py):
+    //    cannot be refueled blindly on the ground (`verb_ok[13] == false`, action rejected without
+    //    spending a bulb) even while visible under another light; must be picked up first (`verb_ok[8]`),
+    //    after which carried refuel succeeds cleanly. Meanwhile an unlit ground lantern with residual
+    //    fuel emits NO light once other lights fade, and ScriptedBaseline must never mistake a
+    //    non-burning AG for a light source!
+    let mut eu = ArenaEnv::new(SimConfig { latency: LatencyConfig::zero(), spawn_spiders: false, ..SimConfig::default() }, 808);
+    eu.shadow_pop_cd = 999.0;
+    eu.arena.flowers.clear();
+    eu.ag.state = AgState::StunLoop;
+    eu.ag.stun_target_ticks = 600;
+    eu.ag.x = -650.0;
+    eu.ag.z = 562.0;
+    eu.player.x = -634.0;
+    eu.player.z = 562.0;
+    eu.player.has_lantern_carried = false;
+    eu.player.hands = HandItem::Hambat;
+    eu.player.lantern_fuel = 0.0;
+    eu.player.bulb_cnt = 2;
+    eu.player.glow_rem = 55.0; // provides temporary vision of the extinguished ground lantern
+    eu.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -634.0, z: 562.0, lit: false });
+    eu.player.update_lighting(&eu.arena, None);
+    let m_unlit_vis = eu.action_mask();
+    assert!(m_unlit_vis.verb_ok[8], "Visible extinguished ground lantern must allow PickupLantern");
+    assert!(!m_unlit_vis.verb_ok[13], "Extinguished ground lantern must mask RefuelLantern (pick up first to verify fuel)");
+    eu.latency.push(eu.tick, PolicyAction::new(0, VerbAction::RefuelLantern), &mut eu.rng);
+    for _ in 0..7 {
+        eu.step_single_tick();
+    }
+    assert_eq!(eu.player.bulb_cnt, 2, "RefuelLantern on an unlit ground lantern must be rejected without spending a bulb");
+    assert_eq!(eu.player.lantern_fuel, 0.0);
+
+    // Verify carried refuel succeeds once picked up (even from 0 fuel), while dropping a lit lantern
+    // that runs dry keeps `gl.lit == false`.
+    let mut eu_pick = eu.clone();
+    eu_pick.latency.push(eu_pick.tick, PolicyAction::new(0, VerbAction::PickupLantern), &mut eu_pick.rng);
+    for _ in 0..7 {
+        eu_pick.step_single_tick();
+    }
+    assert!(eu_pick.player.has_lantern_carried && eu_pick.player.ground_lantern.is_none());
+    assert!(eu_pick.action_mask().verb_ok[13], "Carried empty lantern must allow RefuelLantern");
+    eu_pick.latency.push(eu_pick.tick, PolicyAction::new(0, VerbAction::RefuelLantern), &mut eu_pick.rng);
+    for _ in 0..7 {
+        eu_pick.step_single_tick();
+    }
+    assert!(eu_pick.player.lantern_fuel >= 89.0 && eu_pick.player.bulb_cnt == 1, "Carried refuel must add fuel cleanly");
+
+    // Once other lights fade, an unlit ground lantern (even if `lantern_fuel > 0` from a prior state)
+    // emits NO light and masks PICKUP/REFUEL!
+    eu.player.lantern_fuel = 90.0;
+    eu.player.glow_rem = 0.0;
+    eu.player.update_lighting(&eu.arena, None);
+    assert!(!eu.player.in_light, "Unlit ground lantern must NOT illuminate Wilson");
+    let m_dark = eu.action_mask();
+    assert!(!m_dark.verb_ok[8] && !m_dark.verb_ok[13], "Unlit ground lantern in darkness must mask PICKUP and REFUEL");
+    // ScriptedBaseline must equip its backup torch rather than stalling on illegal PickupLantern!
+    let mut bl_unlit = dst_ag_sim::baseline::ScriptedBaseline::new();
+    let (bl_act, bl_tag) = bl_unlit.act(&eu.observe());
+    assert_eq!(bl_act.verb, VerbAction::EquipTorch, "Baseline must fall back to torch for fueled-but-unlit ground lantern in darkness (tag={})", bl_tag);
+
+    // Even when Wilson stands inside flower light (`in_light == true`) with a non-burning AG beside an
+    // extinguished ground lantern outside the flower's radius (invisible), ScriptedBaseline must NEVER
+    // treat the non-burning AG as a light source or detour/attempt pickup on the dark lantern!
+    eu.arena.flowers.push(dst_ag_sim::arena::FlowerLight::new_lit(901, -638.0, 562.0, 4.5, 90.0));
+    eu.player.x = -634.2; // 3.8u from flower (<4.5u -> in_light=true)
+    eu.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -632.0, z: 562.0, lit: false }); // 6.0u from flower (dark!)
+    eu.ag.x = -632.5;
+    eu.ag.z = 562.0;
+    eu.ag.burn_rem = 0.0;
+    eu.player.update_lighting(&eu.arena, None);
+    assert!(eu.player.in_light && !eu.player.can_see_point(&eu.arena, None, -632.0, 562.0));
+    let mut bl_fl = dst_ag_sim::baseline::ScriptedBaseline::new();
+    let (a0, tag0) = bl_fl.act(&eu.observe());
+    assert!(
+        a0.verb != VerbAction::PickupLantern && tag0 != "detour_lantern",
+        "Baseline must NOT treat a non-burning AG as lighting an extinguished lantern (verb={:?}, tag={})",
+        a0.verb,
+        tag0
+    );
+    let mut late_pickups = 0usize;
+    for step_i in 0..16 {
+        let (a, tag) = bl_fl.act(&eu.observe());
+        if step_i >= 7 && (a.verb == VerbAction::PickupLantern || tag == "detour_lantern") {
+            late_pickups += 1;
+        }
+        eu.step(a);
+    }
+    assert_eq!(late_pickups, 0, "Baseline must back off retrying/detouring on an invisible fueled ground lantern outside flower light");
+
+    // Conversely, once Wilson ignites AG with a torch and retreats into flower light 6u from the
+    // burning AG while an extinguished lantern lies 2u toward AG (inside AG firelight, outside the
+    // flower's radius), ScriptedBaseline MUST still recognize AG firelight and recover the lantern!
+    let mut e_fire = ArenaEnv::new(SimConfig { latency: LatencyConfig::zero(), spawn_spiders: false, ..SimConfig::default() }, 809);
+    e_fire.shadow_pop_cd = 999.0;
+    e_fire.arena.flowers.clear();
+    e_fire.arena.flowers.push(dst_ag_sim::arena::FlowerLight::new_lit(902, -641.0, 562.0, 4.5, 90.0));
+    e_fire.ag.state = AgState::StunLoop;
+    e_fire.ag.stun_target_ticks = 600;
+    e_fire.ag.x = -632.0;
+    e_fire.ag.z = 562.0;
+    e_fire.player.x = -635.5;
+    e_fire.player.z = 562.0;
+    e_fire.player.hands = HandItem::Torch;
+    e_fire.player.has_lantern_carried = false;
+    e_fire.player.lantern_fuel = 90.0;
+    e_fire.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -636.0, z: 562.0, lit: false });
+    e_fire.player.update_lighting(&e_fire.arena, None);
+    let mut bl_fire = dst_ag_sim::baseline::ScriptedBaseline::new();
+    // Land a torch swing on AG to ignite it (`ag.burn_rem = 10s`), letting baseline observe the torch swing.
+    e_fire.step(PolicyAction::new(0, VerbAction::AttackAg));
+    let _ = bl_fire.act(&e_fire.observe());
+    for _ in 0..4 {
+        e_fire.step(PolicyAction::new(0, VerbAction::None));
+        let _ = bl_fire.act(&e_fire.observe());
+    }
+    assert!(e_fire.ag.burn_rem > 5.0, "Torch swing must ignite AG");
+    // Now move Wilson into flower light 7u west of burning AG, holding hambat, with extinguished lantern 3u toward AG (4u from AG).
+    e_fire.ag.state = AgState::Idle;
+    e_fire.ag.x = -631.0;
+    e_fire.player.x = -638.0; // 3.0u from flower (-641, r=4.5) -> Wilson lit by flower; 7.0u from AG (-631)
+    e_fire.player.hands = HandItem::Hambat;
+    e_fire.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -635.0, z: 562.0, lit: false }); // 6.0u from flower (outside!), 4.0u from burning AG (visible!), 3.0u from Wilson
+    e_fire.player.update_lighting(&e_fire.arena, e_fire.ag.fire_pos());
+    assert!(e_fire.player.in_light && e_fire.player.can_see_point(&e_fire.arena, e_fire.ag.fire_pos(), -635.0, 562.0));
+    let (a_fire, tag_fire) = bl_fire.act(&e_fire.observe());
+    assert_eq!(
+        a_fire.verb,
+        VerbAction::PickupLantern,
+        "Baseline must recover an extinguished lantern lit by a burning AG even when Wilson stands in flower light (tag={})",
+        tag_fire
+    );
+
+    // 7. Nearly-empty ground lantern (<1.5% / 7.02s) masks RefuelLantern (pick up first!), and if a
+    //    lantern's fuel still runs out mid-approach it aborts without spending a bulb!
+    let mut e_mid = ArenaEnv::new(SimConfig { latency: LatencyConfig::zero(), spawn_spiders: false, ..SimConfig::default() }, 810);
+    e_mid.shadow_pop_cd = 999.0;
+    e_mid.ag.state = AgState::StunLoop;
+    e_mid.ag.stun_target_ticks = 600;
+    e_mid.ag.x = -650.0;
+    e_mid.ag.z = 562.0;
+    e_mid.player.x = -636.5;
+    e_mid.player.z = 562.0;
+    e_mid.player.has_lantern_carried = false;
+    e_mid.player.hands = HandItem::Hambat;
+    e_mid.player.bulb_cnt = 2;
+    e_mid.player.lantern_fuel = 4.0; // < LANTERN_GROUND_REFUEL_MIN_SECS (7.02s)
+    e_mid.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -634.0, z: 562.0, lit: true });
+    e_mid.player.update_lighting(&e_mid.arena, None);
+    assert!(e_mid.action_mask().verb_ok[8], "Nearly-empty lit ground lantern must allow PickupLantern");
+    assert!(!e_mid.action_mask().verb_ok[13], "Nearly-empty ground lantern (<7.02s) must mask RefuelLantern");
+    e_mid.latency.push(e_mid.tick, PolicyAction::new(0, VerbAction::RefuelLantern), &mut e_mid.rng);
+    e_mid.step_single_tick();
+    assert_eq!(e_mid.player.bulb_cnt, 2, "RefuelLantern must be rejected below 1.5% burn margin");
+    // Now start from above 1.5%, then drop remaining fuel mid-approach -> cancels without spending a bulb.
+    e_mid.player.lantern_fuel = 10.0;
+    e_mid.latency.push(e_mid.tick, PolicyAction::new(0, VerbAction::RefuelLantern), &mut e_mid.rng);
+    e_mid.step_single_tick();
+    e_mid.player.lantern_fuel = 0.05;
+    for _ in 0..20 {
+        e_mid.step_single_tick();
+    }
+    assert_eq!(e_mid.player.bulb_cnt, 2, "Refuel approach must cancel without spending a bulb if the ground lantern burns out mid-walk");
+    assert!(!e_mid.player.ground_lantern.as_ref().unwrap().lit);
+
+    // 8. Darkness emergency pickup must NOT preempt an imminent AG charge dodge!
+    let mut e_dark_dodge = ArenaEnv::new(SimConfig { latency: LatencyConfig::zero(), spawn_spiders: false, ..SimConfig::default() }, 811);
+    e_dark_dodge.shadow_pop_cd = 999.0;
+    e_dark_dodge.arena.flowers.clear();
+    e_dark_dodge.arena.flowers.push(dst_ag_sim::arena::FlowerLight::new_lit(903, -631.5, 562.0, 3.0, 90.0));
+    e_dark_dodge.player.x = -636.0; // 4.5u from flower -> !in_light
+    e_dark_dodge.player.z = 562.0;
+    e_dark_dodge.player.has_lantern_carried = false;
+    e_dark_dodge.player.hands = HandItem::Hambat;
+    e_dark_dodge.player.set_torches(0, 0.0);
+    e_dark_dodge.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -633.5, z: 562.0, lit: false }); // 2.0u from flower (visible!), 2.5u from Wilson
+    e_dark_dodge.ag.x = -636.0;
+    e_dark_dodge.ag.z = 570.0;
+    e_dark_dodge.ag.state = AgState::Charge; // imminent charge!
+    e_dark_dodge.ag.rot_rad = -std::f32::consts::FRAC_PI_2; // facing directly toward Wilson (-z)
+    e_dark_dodge.player.update_lighting(&e_dark_dodge.arena, None);
+    assert!(!e_dark_dodge.player.in_light && e_dark_dodge.player.can_see_point(&e_dark_dodge.arena, None, -633.5, 562.0));
+    let mut bl_dd = dst_ag_sim::baseline::ScriptedBaseline::new();
+    let (a_dd, tag_dd) = bl_dd.act(&e_dark_dodge.observe());
+    assert_ne!(a_dd.verb, VerbAction::PickupLantern, "Darkness pickup must not preempt imminent charge dodge (tag={})", tag_dd);
+    assert_ne!(a_dd.move_dir, 0, "Wilson must actively dodge imminent charge even in darkness (tag={})", tag_dd);
+
+    // 9. In darkness with no torch/glowberry and no flower, an extinguished lantern lit by a ground
+    //    torch just outside 3.2u pickup range must be approached (`run_to_lantern`) rather than
+    //    walking toward a nonexistent flower!
+    let mut e_dark_lan = ArenaEnv::new(SimConfig { latency: LatencyConfig::zero(), spawn_spiders: false, ..SimConfig::default() }, 812);
+    e_dark_lan.shadow_pop_cd = 999.0;
+    e_dark_lan.arena.flowers.clear();
+    e_dark_lan.ag.x = -655.0;
+    e_dark_lan.ag.z = 562.0;
+    e_dark_lan.ag.state = AgState::Idle;
+    e_dark_lan.player.x = -636.0;
+    e_dark_lan.player.z = 562.0;
+    e_dark_lan.player.has_lantern_carried = false;
+    e_dark_lan.player.hands = HandItem::Hambat;
+    e_dark_lan.player.set_torches(0, 0.0);
+    e_dark_lan.player.glow_cnt = 0;
+    e_dark_lan.player.bulb_cnt = 2;
+    e_dark_lan.player.lantern_fuel = 0.0;
+    e_dark_lan.player.ground_lantern = Some(dst_ag_sim::arena::GroundLantern { x: -632.0, z: 562.0, lit: false }); // 4.0u east
+    e_dark_lan.arena.spawn_ground_torch(-630.5, 562.0, -630.5, 562.0, 50.0, 1.0, TORCH_SKILL_LIGHT_RADIUS);
+    if let Some(gt) = e_dark_lan.arena.ground_torches.last_mut() {
+        gt.x = -630.5;
+        gt.z = 562.0;
+        gt.y = 0.0;
+    }
+    e_dark_lan.player.update_lighting(&e_dark_lan.arena, None);
+    assert!(!e_dark_lan.player.in_light && e_dark_lan.player.can_see_point(&e_dark_lan.arena, None, -632.0, 562.0));
+    let mut bl_dl = dst_ag_sim::baseline::ScriptedBaseline::new();
+    let (a_dl, tag_dl) = bl_dl.act(&e_dark_lan.observe());
+    assert_eq!(tag_dl, "run_to_lantern", "Baseline must approach visible recoverable lantern in darkness");
+    let (dx_dl, _) = PolicyAction::move_vec(a_dl.move_dir).expect("must move toward lantern");
+    assert!(dx_dl > 0.5, "Baseline must move east toward the lit lantern (dx={})", dx_dl);
 }

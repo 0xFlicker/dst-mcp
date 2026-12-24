@@ -168,8 +168,7 @@ def _can_see_point(
     lantern_pct: float,
     torch_cnt: int,
     glow_rem: float,
-    ground_lantern_pos: Optional[tuple[float, float]],
-    ground_lantern_r: float,
+    ground_lantern_lights: list[tuple[float, float, float]],
     ag_fire_pos: Optional[tuple[float, float]],
     ambient_lights: list[tuple[float, float, float]],
     tx: float,
@@ -194,9 +193,8 @@ def _can_see_point(
         return True
     if ag_fire_pos is not None and math.hypot(tx - ag_fire_pos[0], tz - ag_fire_pos[1]) <= AG_BURN_LIGHT_RADIUS + 0.5:
         return True
-    if ground_lantern_pos is not None:
-        gl_rad = lantern_r if lantern_pct > 0.0 else ground_lantern_r
-        if gl_rad > 0.0 and math.hypot(tx - ground_lantern_pos[0], tz - ground_lantern_pos[1]) <= gl_rad + 0.5:
+    for glx, glz, glr in ground_lantern_lights:
+        if glr > 0.0 and math.hypot(tx - glx, tz - glz) <= glr + 0.5:
             return True
     best_amb = 0.0
     for lx, lz, lr in ambient_lights:
@@ -248,9 +246,26 @@ def _map_rpc_to_verb(rpc: dict, px: float, pz: float) -> tuple[int, Optional[int
                 return V_EAT_GLOWBERRY, None
             if item_prefab == "blue_cap":
                 return V_EAT_BLUECAP, None
-        elif act == "ADDFUEL" and item_prefab == "lantern":
+        elif act in ("ADDFUEL", "ADDWETFUEL") and item_prefab == "lantern":
             return V_REFUEL_LANTERN, None
         return V_NONE, None
+
+    if name == "ControllerUseItemOnItemFromInvTile" and act in ("ADDFUEL", "ADDWETFUEL"):
+        args = rpc.get("args")
+        c_tgt = args[1] if (isinstance(args, list) and len(args) > 1 and isinstance(args[1], dict)) else None
+        if (c_tgt and c_tgt.get("prefab") == "lantern") or tgt_prefab == "lantern" or item_prefab == "lantern":
+            return V_REFUEL_LANTERN, None
+        return V_NONE, None
+
+    if name == "ControllerUseItemOnSceneFromInvTile" and act in ("ADDFUEL", "ADDWETFUEL"):
+        args = rpc.get("args")
+        c_tgt = args[2] if (isinstance(args, list) and len(args) > 2 and isinstance(args[2], dict)) else None
+        if (c_tgt and c_tgt.get("prefab") == "lantern") or tgt_prefab == "lantern":
+            return V_REFUEL_LANTERN, None
+        return V_NONE, None
+
+    if name == "LeftClick" and act in ("ADDFUEL", "ADDWETFUEL") and tgt_prefab == "lantern":
+        return V_REFUEL_LANTERN, None
 
     if name == "DropItemFromInvTile":
         if item_prefab == "lantern":
@@ -673,8 +688,8 @@ class FrameObsTracker:
 
         # 6. Lights (147..156): dropped lantern + nearest 2 lit flower_cave* + recorded ground torches
         raw_lights = fr.get("lights") or []
-        ground_lantern_pos = None
-        ground_lantern_r = 0.0
+        lantern_entries: list[tuple[float, float, float, float, bool, Optional[bool], tuple[int, int, str]]] = []
+        ground_lantern_lights: list[tuple[float, float, float]] = []
         fl_entries: list[tuple[float, float, float, float]] = []
         recorded_torches: list[dict] = []
         ambient_lights: list[tuple[float, float, float]] = []
@@ -684,8 +699,23 @@ class FrameObsTracker:
             lz = float(lt.get("z", 0.0))
             raw_r = float(lt.get("r", 0.0) or 0.0)
             if pref == "lantern":
-                ground_lantern_pos = (lx, lz)
-                ground_lantern_r = raw_r
+                r_explicit = lt.get("r") is not None
+                raw_vis = lt.get("vis")
+                vis_opt = bool(raw_vis) if raw_vis is not None else None
+                raw_id = str(lt.get("id") or "")
+                id_key = (0, int(raw_id), raw_id) if raw_id.isdigit() else (1, 0, raw_id)
+                lantern_entries.append((math.hypot(lx - px, lz - pz), lx, lz, raw_r, r_explicit, vis_opt, id_key))
+                eff_r = (
+                    raw_r
+                    if r_explicit
+                    else (
+                        LANTERN_MIN_RADIUS + (LANTERN_MAX_RADIUS - LANTERN_MIN_RADIUS) * lantern_pct
+                        if lantern_pct > 0.0
+                        else raw_r
+                    )
+                )
+                if eff_r > 0.0:
+                    ground_lantern_lights.append((lx, lz, eff_r))
             elif pref.startswith("flower_cave"):
                 vis_r = max(0.0, raw_r * 0.75 - 0.5)
                 if vis_r > 0.5:
@@ -700,6 +730,7 @@ class FrameObsTracker:
                 ambient_lights.append((lx, lz, rad))
             elif raw_r > 0.0:
                 ambient_lights.append((lx, lz, raw_r))
+        lantern_entries.sort(key=lambda item: (round(item[0], 6), item[6]))
 
         recorded_by_id = {rt["id"]: rt for rt in recorded_torches if rt.get("id") is not None}
         bound_ids: set[str] = set()
@@ -735,10 +766,8 @@ class FrameObsTracker:
             self.ground_torches[gi]["x"] = lx
             self.ground_torches[gi]["z"] = lz
 
-        if ground_lantern_pos is not None:
-            obs[147] = 1.0
-            obs[148] = (ground_lantern_pos[0] - px) / 25.0
-            obs[149] = (ground_lantern_pos[1] - pz) / 25.0
+        # Ground lantern slot obs[147..150] is populated below once visibility is computed so it matches
+        # the nearest visible lantern targeted by the executor (falling back to nearest if none visible).
         fl_entries.sort(key=lambda item: item[0])
         for slot, (_, fx, fz, frad) in enumerate(fl_entries[:2]):
             base = 150 + slot * 3
@@ -828,13 +857,34 @@ class FrameObsTracker:
                 lantern_pct=lantern_pct,
                 torch_cnt=torch_cnt,
                 glow_rem=self.glow_rem,
-                ground_lantern_pos=ground_lantern_pos,
-                ground_lantern_r=ground_lantern_r,
+                ground_lantern_lights=ground_lantern_lights,
                 ag_fire_pos=ag_fire_pos,
                 ambient_lights=ambient_lights,
                 tx=tx,
                 tz=tz,
             )
+
+        visible_lanterns = [
+            e for e in lantern_entries if (e[5] if e[5] is not None else can_see(e[1], e[2]))
+        ]
+        rec_lantern_id = str(p.get("lantern_id")) if p.get("lantern_id") is not None else None
+        primary_lantern = None
+        if rec_lantern_id is not None:
+            for e in visible_lanterns:
+                if e[6][2] == rec_lantern_id:
+                    primary_lantern = e
+                    break
+            if primary_lantern is None and not visible_lanterns:
+                for e in lantern_entries:
+                    if e[6][2] == rec_lantern_id:
+                        primary_lantern = e
+                        break
+        if primary_lantern is None:
+            primary_lantern = visible_lanterns[0] if visible_lanterns else (lantern_entries[0] if lantern_entries else None)
+        if primary_lantern is not None:
+            obs[147] = 1.0
+            obs[148] = (primary_lantern[1] - px) / 25.0
+            obs[149] = (primary_lantern[2] - pz) / 25.0
 
         unrecorded_light_present = bool(p_lit and not can_see(px, pz))
 
@@ -866,22 +916,38 @@ class FrameObsTracker:
         )
         vmask[V_ATTACK_BEAK] = 1 if (can_attack and has_vis_beak) else 0
         vmask[V_ATTACK_CRAWLER] = 1 if (can_attack and has_vis_crawler) else 0
-        vmask[V_EQUIP_HAMBAT] = 1 if (hands != "hambat" and hambat_pct > 0.0) else 0
-        has_carried_lantern = (ground_lantern_pos is None) and (raw_lp is not None or hands == "lantern")
-        vmask[V_EQUIP_LANTERN] = 1 if (has_carried_lantern and lantern_pct > 0.0 and hands != "lantern") else 0
-        vmask[V_EQUIP_TORCH] = 1 if (torch_cnt > 0 and hands != "torch") else 0
-        vmask[V_DROP_LANTERN] = 1 if has_carried_lantern else 0
-        near_gl = (
-            ground_lantern_pos is not None
-            and math.hypot(ground_lantern_pos[0] - px, ground_lantern_pos[1] - pz) <= 3.2
+        can_inv = not p_busy
+        vmask[V_EQUIP_HAMBAT] = 1 if (can_inv and hands != "hambat" and hambat_pct > 0.0) else 0
+        raw_has_lan = p.get("has_lantern")
+        has_carried_lantern = (
+            bool(raw_has_lan)
+            if raw_has_lan is not None
+            else ((not lantern_entries) and (raw_lp is not None or hands == "lantern"))
         )
-        vmask[V_PICKUP_LANTERN] = 1 if near_gl else 0
+        vmask[V_EQUIP_LANTERN] = 1 if (can_inv and has_carried_lantern and lantern_pct > 0.0 and hands != "lantern") else 0
+        vmask[V_EQUIP_TORCH] = 1 if (can_inv and torch_cnt > 0 and hands != "torch") else 0
+        vmask[V_DROP_LANTERN] = 1 if (can_inv and has_carried_lantern) else 0
+        near_gl = any(d <= 3.2 for d, _, _, _, _, _, _ in visible_lanterns)
+        near_lit_gl_needs_fuel = False
+        if primary_lantern is not None and primary_lantern in visible_lanterns and primary_lantern[0] <= 3.2:
+            if primary_lantern[4]:  # explicit child lanternlight radius from mod
+                gl_r = primary_lantern[3]
+                gl_pct = (gl_r - 3.0) / 2.0
+                near_lit_gl_needs_fuel = gl_r > 0.5 and 0.015 <= gl_pct < 0.995
+            else:
+                near_lit_gl_needs_fuel = 0.015 <= lantern_pct < 0.995
+        carried_needs_fuel = has_carried_lantern and lantern_pct < 0.995
+        vmask[V_PICKUP_LANTERN] = 1 if (can_inv and near_gl) else 0
         can_item = (not p_busy) and (not p_atk)
         vmask[V_EAT_GLOWBERRY] = 1 if (can_item and glow_cnt > 0) else 0
         vmask[V_EAT_BLUECAP] = 1 if (can_item and blue_cnt > 0) else 0
         vmask[V_CRAFT_HAT] = 1 if (can_item and skin_cnt >= 1 and (rope_cnt >= 1 or grass_cnt >= 3)) else 0
         vmask[V_CRAFT_TORCH] = 1 if (can_item and grass_cnt >= 2 and twigs_cnt >= 2) else 0
-        vmask[V_REFUEL_LANTERN] = 1 if (can_item and bulb_cnt > 0 and lantern_pct < 0.995 and (has_carried_lantern or near_gl)) else 0
+        vmask[V_REFUEL_LANTERN] = (
+            1
+            if (can_item and bulb_cnt > 0 and (carried_needs_fuel or near_lit_gl_needs_fuel))
+            else 0
+        )
         vmask[V_TOSS_TORCH] = 1 if (can_item and torch_cnt > 0) else 0
         vmask[V_PICKUP_TORCH] = 1 if (can_item and has_near_torch) else 0
         vmask[V_ATTACK_SPIDER] = 1 if (can_attack and has_vis_spider) else 0

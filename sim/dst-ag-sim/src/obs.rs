@@ -3,11 +3,11 @@
 
 use crate::arena::{dist, Arena};
 use crate::config::{
-    AG_OBS_RANGE, CHEST_INTERACT_RANGE, ENTITY_OBS_RANGE, LANTERN_FULL_SECS, MOVE_ACTIONS, OBS_DIM,
-    VERB_ACTIONS,
+    AG_OBS_RANGE, CHEST_INTERACT_RANGE, ENTITY_OBS_RANGE, LANTERN_FULL_SECS,
+    LANTERN_GROUND_REFUEL_MIN_SECS, MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS,
 };
 use crate::guardian::{AgState, AncientGuardian};
-use crate::player::{HandItem, Player, ShortActionKind};
+use crate::player::{HandItem, Player};
 use crate::shadows::{Shadow, ShadowKind, Tentacle, TentacleState};
 use crate::spiders::Spider;
 
@@ -76,34 +76,40 @@ pub fn build_action_mask(
                 && dist(player.x, player.z, s.x, s.z) <= ENTITY_OBS_RANGE
                 && player.can_see_point(arena, ag_fire, s.x, s.z)
         });
-    // F-011: Equipment/lantern changes are rejected during `throw_keep_equip` (`TossTorch`) so they
-    // cannot cancel throw recovery early.
-    let in_toss = matches!(player.short_action, Some(ShortActionKind::TossTorch { .. }));
-    verb_ok[4] = !in_toss && player.has_hambat && player.hands != HandItem::Hambat;
-    verb_ok[5] = !in_toss
+    // Klei `inventory.lua` (`UseItemFromInvTile`, `DropItemFromInvTile`) and `SGwilson.lua`
+    // (`ACTIONS.PICKUP`) require `!sg:HasStateTag("busy")` (covers flinch, craft, eat, short
+    // actions, and `TossTorch` Frames 1..14). Note `"attack"` is NOT `"busy"`, so these remain
+    // legal mid-swing and cancel an active swing via `exit_swing()`.
+    let can_inv_act = !player.is_busy();
+    verb_ok[4] = can_inv_act && player.has_hambat && player.hands != HandItem::Hambat;
+    verb_ok[5] = can_inv_act
         && player.has_lantern_carried
         && player.lantern_fuel > 0.0
         && player.hands != HandItem::Lantern;
-    verb_ok[6] = !in_toss && player.torch_cnt() > 0 && player.hands != HandItem::Torch;
-    verb_ok[7] = !in_toss && player.has_lantern_carried && player.ground_lantern.is_none();
-    verb_ok[8] = !in_toss
-        && player
-            .ground_lantern
-            .as_ref()
-            .map_or(false, |gl| dist(player.x, player.z, gl.x, gl.z) <= 3.2);
+    verb_ok[6] = can_inv_act && player.torch_cnt() > 0 && player.hands != HandItem::Torch;
+    verb_ok[7] = can_inv_act && player.has_lantern_carried && player.ground_lantern.is_none();
+    let near_ground_lantern = player.ground_lantern.as_ref().map_or(false, |gl| {
+        dist(player.x, player.z, gl.x, gl.z) <= 3.2 && player.can_see_point(arena, ag_fire, gl.x, gl.z)
+    });
+    // Match live executor + dataset.py: ground refueling requires a lit ground lantern with >= 1.5%
+    // remaining fuel (`LANTERN_GROUND_REFUEL_MIN_SECS = 7.02s`, `r >= 3.03`) so it cannot burn out
+    // mid-approach or mid-doshortaction; below 1.5%, pick up the lantern first and refuel in inventory.
+    let near_lit_ground_lantern = player.ground_lantern.as_ref().map_or(false, |gl| {
+        gl.lit
+            && player.lantern_fuel >= LANTERN_GROUND_REFUEL_MIN_SECS
+            && dist(player.x, player.z, gl.x, gl.z) <= 3.2
+            && player.can_see_point(arena, ag_fire, gl.x, gl.z)
+    });
+    verb_ok[8] = can_inv_act && near_ground_lantern;
     let can_item_act = !player.is_busy() && !player.swing_active;
     verb_ok[9] = can_item_act && player.glow_cnt > 0;
     verb_ok[10] = can_item_act && player.blue_cnt > 0;
     verb_ok[11] = can_item_act && player.can_craft_hat();
     verb_ok[12] = can_item_act && player.can_craft_torch();
-    let near_ground_lantern = player
-        .ground_lantern
-        .as_ref()
-        .map_or(false, |gl| dist(player.x, player.z, gl.x, gl.z) <= 3.2);
     verb_ok[13] = can_item_act
         && player.bulb_cnt > 0
         && player.lantern_fuel < LANTERN_FULL_SECS - 1.0
-        && (player.has_lantern_carried || near_ground_lantern);
+        && (player.has_lantern_carried || near_lit_ground_lantern);
     verb_ok[14] = can_item_act && player.torch_skill && player.torch_cnt() > 0;
     verb_ok[15] = can_item_act && arena.has_landed_torch_within(player.x, player.z, 3.2);
     verb_ok[16] = can_attack

@@ -211,6 +211,77 @@ class DistillGruTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _load_distill_teacher(p, torch.device("cpu"), allow_prior_rev_teacher=True)
 
+    def test_ppo_spider_frac_and_target_kl_guards(self) -> None:
+        from sim.train.env import SimConfigSpec
+        from sim.train.ppo import _build_training_env_specs, train_ppo
+
+        specs = _build_training_env_specs(
+            num_envs=100,
+            train_cfg=SimConfigSpec(randomize=True),
+            exact_kit_frac=0.80,
+            spawn_ruins_nightmare=False,
+            spider_frac=0.75,
+        )
+        # 20 rand + 60 exact Spiders=ON + 20 exact Spiders=OFF
+        self.assertEqual([(n, c.randomize, c.spawn_spiders) for n, c in specs], [
+            (20, True, True),
+            (60, False, True),
+            (20, False, False),
+        ])
+        # Verify target_kl runs cleanly, persists spider_frac/target_kl across resume, and respects vf_coef=0
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = train_ppo(
+                run_name="kl_guard_unit",
+                arch="gru",
+                hidden_dim=16,
+                total_steps=32,
+                num_envs=4,
+                num_threads=2,
+                rollout_len=4,
+                ppo_epochs=2,
+                num_minibatches=2,
+                target_kl=1e-6,
+                spider_frac=0.75,
+                exact_kit_frac=1.0,
+                vf_coef=0.0,
+                eval_every=2,
+                eval_seeds=1,
+                stop_after_update=1,
+                out_dir=Path(tmp),
+                device_str="cpu",
+            )
+            self.assertTrue(ckpt.is_file())
+            latest = Path(tmp) / "kl_guard_unit" / "latest.pt"
+            raw = torch.load(latest, map_location="cpu", weights_only=True)
+            ts = raw["training_state"]
+            self.assertAlmostEqual(float(ts["spider_frac"]), 0.75, places=6)
+            self.assertAlmostEqual(float(ts["target_kl"]), 1e-6, places=9)
+            critic_before = {k: v.clone() for k, v in raw["critic_state_dict"].items()}
+
+            resumed = train_ppo(
+                run_name="kl_guard_unit_res",
+                resume_ckpt=str(latest),
+                total_steps=32,
+                num_envs=4,
+                num_threads=2,
+                rollout_len=4,
+                ppo_epochs=2,
+                num_minibatches=2,
+                vf_coef=0.0,
+                eval_every=2,
+                eval_seeds=1,
+                out_dir=Path(tmp),
+                device_str="cpu",
+            )
+            self.assertTrue(resumed.is_file())
+            raw2 = torch.load(Path(tmp) / "kl_guard_unit_res" / "latest.pt", map_location="cpu", weights_only=True)
+            self.assertAlmostEqual(float(raw2["training_state"]["spider_frac"]), 0.75, places=6)
+            self.assertAlmostEqual(float(raw2["training_state"]["target_kl"]), 1e-6, places=9)
+            for k, v0 in critic_before.items():
+                self.assertTrue(torch.equal(v0, raw2["critic_state_dict"][k]), f"critic param {k} changed under vf_coef=0")
+
     def test_compute_hat_craft_bonus_is_non_farmable_and_capped(self) -> None:
         from sim.train.ppo import _compute_hat_craft_bonus
 

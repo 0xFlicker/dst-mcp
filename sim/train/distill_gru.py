@@ -574,7 +574,10 @@ def dagger_distill_to_gru(
 
     teacher = _load_distill_teacher(teacher_ckpt, device=device, allow_prior_rev_teacher=allow_prior_rev_teacher)
     student = ActorCritic(hidden_dim=hidden_dim, arch=arch).to(device)
-    if teacher.hidden_dim == hidden_dim:
+    if teacher.arch == arch and teacher.hidden_dim == hidden_dim:
+        student.actor.load_state_dict(teacher.actor.state_dict())
+        print(f"[dagger] Warm-started full student.actor from matching teacher ({teacher.arch}-{teacher.hidden_dim})", flush=True)
+    elif teacher.hidden_dim == hidden_dim:
         student.actor.enc.load_state_dict(teacher.actor.enc.state_dict())
         print(f"[dagger] Warm-started student.actor.enc from teacher ({teacher.arch}-{teacher.hidden_dim})", flush=True)
 

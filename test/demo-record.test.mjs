@@ -430,24 +430,55 @@ local sent_rpcs = {}
 local postinit = nil
 local function noop() end
 
-local spare_hat = {GUID = 401, prefab = "footballhat", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {percentused = {value = function() return 100 end}}}}}
+local spare_hat = {GUID = 401, prefab = "footballhat", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {percentused = {value = function() return 100 end}, perish = {value = function() return 63 end}}}}}
+local spare_hat2 = {GUID = 410, prefab = "footballhat", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {percentused = {value = function() return 100 end}, perish = {value = function() return 63 end}}}}}
 local hambat_item = {GUID = 402, prefab = "hambat", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {perish = {value = function() return 40 end}}}}}
 local torch_item = {GUID = 403, prefab = "torch", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {percentused = {value = function() return 80 end}}}}}
 local grass_item = {GUID = 404, prefab = "cutgrass", IsValid = function() return true end, HasTag = function() return false end, replica = {stackable = {StackSize = function() return 6 end}}}
 local skin_item = {GUID = 405, prefab = "pigskin", IsValid = function() return true end, HasTag = function() return false end, replica = {stackable = {StackSize = function() return 2 end}}}
 local rope_item = {GUID = 406, prefab = "rope", IsValid = function() return true end, HasTag = function() return false end, replica = {stackable = {StackSize = function() return 1 end}}}
-local bulb_item = {GUID = 407, prefab = "lightbulb", IsValid = function() return true end, HasTag = function() return false end, replica = {stackable = {StackSize = function() return 5 end}}}
-local blue_item = {GUID = 408, prefab = "blue_cap", IsValid = function() return true end, HasTag = function() return false end, replica = {stackable = {StackSize = function() return 3 end}}}
+local bulb_count = 7
+local bulb_wet = false
+local spoiled_count = 0
+local blue_count = 3
+local bulb_item = {GUID = 407, prefab = "lightbulb", IsValid = function() return bulb_count > 0 end, HasTag = function(_, tag) return tag == "wet" and bulb_wet end, GetIsWet = function() return bulb_wet end, replica = {stackable = {StackSize = function() return bulb_count end}}}
+local spoiled_item = {GUID = 409, prefab = "spoiled_food", IsValid = function() return spoiled_count > 0 end, HasTag = function() return false end, replica = {stackable = {StackSize = function() return spoiled_count end}}}
+local blue_item = {GUID = 408, prefab = "blue_cap", IsValid = function() return blue_count > 0 end, HasTag = function(_, tag) return tag == "fresh" end, replica = {stackable = {StackSize = function() return blue_count end}}}
 
 local cur_hands = hambat_item
 local cur_head = nil
 local cur_active = nil
+local carry_lantern = false
+local carried_lantern_pct = 80
+local carried_lantern = {GUID = 114, prefab = "lantern", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {percentused = {value = function() return carried_lantern_pct end}}}}}
+local has_spare_hat2 = true
 local has_rope = false
 local is_moving = false
+local is_busy = false
 
 local ground_lantern_rad = 3.4
 local ag_ent = {GUID = 3001, prefab = "minotaur", IsValid = function() return true end, HasTag = function(_, tag) return tag == "fire" end, Transform = {GetWorldPosition = function() return -630, 0, 544 end, GetRotation = function() return 180 end}}
-local ground_lantern = {GUID = 3005, prefab = "lantern", IsValid = function() return true end, HasTag = function() return false end, Transform = {GetWorldPosition = function() return -635, 0, 544 end}, Light = {GetCalculatedRadius = function() return ground_lantern_rad end}}
+-- Mirror native DST mininglantern.lua: the ground lantern itself has NO .Light component;
+-- its light lives on a child 'lanternlight' entity whose entity:GetParent() == ground_lantern.
+local ground_lantern = {GUID = 3005, prefab = "lantern", IsValid = function() return true end, HasTag = function() return false end, Transform = {GetWorldPosition = function() return -635, 0, 544 end}}
+local ground_lantern_light = {
+    GUID = 3008, prefab = "lanternlight",
+    IsValid = function() return ground_lantern_rad > 0 end,
+    HasTag = function(_, tag) return tag == "FX" end,
+    entity = {GetParent = function() return ground_lantern end},
+    Transform = {GetWorldPosition = function() return -635, 0, 544 end},
+    Light = {IsEnabled = function() return ground_lantern_rad > 0 end, GetRadius = function() return ground_lantern_rad end},
+}
+local far_full_lantern_enabled = false
+local far_full_lantern = {GUID = 3009, prefab = "lantern", IsValid = function() return far_full_lantern_enabled end, HasTag = function() return false end, Transform = {GetWorldPosition = function() return -630, 0, 544 end}}
+local far_full_lantern_light = {
+    GUID = 3010, prefab = "lanternlight",
+    IsValid = function() return far_full_lantern_enabled end,
+    HasTag = function(_, tag) return tag == "FX" end,
+    entity = {GetParent = function() return far_full_lantern end},
+    Transform = {GetWorldPosition = function() return -630, 0, 544 end},
+    Light = {IsEnabled = function() return far_full_lantern_enabled end, GetRadius = function() return 5.0 end},
+}
 local ground_torch = {GUID = 3006, prefab = "torch", IsValid = function() return true end, HasTag = function(_, tag) return tag == "fire" end, Transform = {GetWorldPosition = function() return -634.5, 0, 544 end}}
 local chest_ent = {GUID = 3007, prefab = "minotaurchest", IsValid = function() return true end, HasTag = function() return false end, Transform = {GetWorldPosition = function() return -635.2, 0, 544 end}}
 
@@ -460,7 +491,7 @@ local player_ent = {
     Transform = {GetWorldPosition = function() return -636, 0, 544 end, GetRotation = function() return 0 end},
     AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
     GetDisplayName = function() return "Wilson" end,
-    components = {playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop}},
+    components = {playercontroller = {IsBusy = function() return is_busy end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop}},
     replica = {
         health = {GetCurrent = function() return 120 end, Max = function() return 150 end},
         hunger = {GetCurrent = function() return 140 end, Max = function() return 150 end},
@@ -480,8 +511,13 @@ local player_ent = {
                 return eq
             end,
             GetItems = function()
-                local items = {spare_hat, torch_item, grass_item, skin_item, bulb_item, blue_item}
+                local items = {spare_hat, torch_item, grass_item, skin_item}
+                if has_spare_hat2 then items[#items + 1] = spare_hat2 end
+                if blue_count > 0 then items[#items + 1] = blue_item end
+                if bulb_count > 0 then items[#items + 1] = bulb_item end
+                if spoiled_count > 0 then items[#items + 1] = spoiled_item end
                 if cur_hands ~= hambat_item then items[#items + 1] = hambat_item end
+                if carry_lantern and cur_hands ~= carried_lantern then items[#items + 1] = carried_lantern end
                 if has_rope then items[#items + 1] = rope_item end
                 return items
             end,
@@ -511,6 +547,7 @@ local G = {
     ACTIONS = {
         WALKTO = {code = 11}, ATTACK = {code = 12}, EAT = {code = 13}, EQUIP = {code = 14},
         PICKUP = {code = 15}, ADDFUEL = {code = 16}, TOSS = {code = 17}, RUMMAGE = {code = 18},
+        ADDWETFUEL = {code = 19},
     },
     AllRecipes = {
         rope = {rpc_id = 41}, footballhat = {rpc_id = 42}, torch = {rpc_id = 43},
@@ -540,7 +577,15 @@ local G = {
         end,
     },
     TheSim = {
-        FindEntities = function() return {player_ent, ag_ent, ground_lantern, ground_torch, chest_ent} end,
+        FindEntities = function()
+            local list = {player_ent, ag_ent, ground_lantern, ground_torch, chest_ent}
+            if ground_lantern_rad > 0 then list[#list + 1] = ground_lantern_light end
+            if far_full_lantern_enabled then
+                list[#list + 1] = far_full_lantern
+                list[#list + 1] = far_full_lantern_light
+            end
+            return list
+        end,
         QueryServer = function(_, url, cb, method, payload)
             assert(method == "POST")
             if url == "http://127.0.0.1:8766/exchange" then
@@ -582,9 +627,35 @@ scripted_responses = {
     {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 11}, -- CRAFT_FOOTBALLHAT (hat once rope=1)
     {ok = true, active = true, move = 1, move_dx = 1.0, move_dz = 0.0, verb = 14}, -- TOSS_TORCH step 1 (equip torch)
     {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 0},  -- TOSS_TORCH step 2 (throws once torch in hands)
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 6},  -- Pipelined EQUIP_TORCH while busy -> must preserve restore_hands!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 7},  -- DROP_LANTERN while idle & hambat pending -> drops lantern & DEFERS hambat restore!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 0},  -- After drop completes -> deferred restore_hands equips hambat!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 0},  -- Still empty hands after 0.30s -> retries restore_hands until replicated!
     {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- REFUEL_LANTERN (ground lantern)
     {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 17}, -- OPEN_CHEST
     {ok = true, active = true, move = 1, move_dx = 0.0, move_dz = 1.0, verb = 1},  -- Cursor overflow -> ReturnActiveItem + move
+    {ok = true, active = true, move = 1, move_dx = 1.0, move_dz = 0.0, verb = 14}, -- TOSS_TORCH #2 step 1 (equip torch)
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 0},  -- TOSS_TORCH #2 step 2 (throws torch, arms restore_hands)
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 6},  -- Explicit EQUIP_TORCH supersedes restore_hands!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Extinguished ground lantern (r=0) -> MUST NOT spend bulbs blindly on the ground!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Nearly-empty ground lantern (r=3.01, <1.5% burn margin) -> MUST NOT risk mid-refuel burnout!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Lit ground lantern wet-bulb refuel (r=3.4) -> dispatches ADDWETFUEL (19)!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 1},  -- Pipelined ATTACK_AG while busy mid-refuel must NOT clobber refuel pursuit!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Queued refuel after rejected busy attack must STILL be deduplicated!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Lit radius rises (3.4 -> 3.8) -> verified completion clears pursuit cleanly!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Consecutive lit ground refuel (dry bulb) dispatches ADDFUEL (16) without 1.0s stall backoff!
+    {ok = true, active = true, move = 1, move_dx = 1.0, move_dz = 0.0, verb = 0},  -- Movement takeover supersedes ground refuel walk
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- New verb=13 before superseded refuel settles must NOT overwrite pending_refuel!
+    {ok = true, active = true, move = 1, move_dx = 1.0, move_dz = 0.0, verb = 14}, -- TOSS_TORCH #3 step 1 (equip torch, prev=hambat)
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 0},  -- TOSS_TORCH #3 step 2 (throws torch, arms restore_hands=hambat)
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 4},  -- Explicit EQUIP_HAMBAT while restore_hands=hambat -> sends 1 EQUIP & KEEPS attack gate!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 1},  -- Pipelined ATTACK_AG before hambat replicates -> MUST remain gated (no bare attack)!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Carried lantern refuel #1 (pct0=80)
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Bulb spoils while carried pct stays 80 -> MUST stay pending & deduplicated!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Carried pct rises (80 -> 99) -> verified completion!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- After verified carried refuel, next verb=13 at 96% dispatches carried refuel #2!
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 0},  -- Carried refuel #2 confirms (96 -> 100)
+    {ok = true, active = true, move = 0, move_dx = 0.0, move_dz = 0.0, verb = 13}, -- Full carried lantern (100%) beside a lit ground lantern (r=3.4) falls through to ground refuel!
 }
 
 -- Tick 1: bare head -> auto-equip footballhat + DirectWalking(1, 0)
@@ -606,8 +677,32 @@ clock = clock + 0.7; rl_task()
 clock = clock + 0.1; rl_task()
 cur_hands = torch_item
 
--- Tick 6: hands == torch -> immediately throws torch via RightClick(TOSS)
+-- Tick 6: hands == torch -> immediately throws torch via RightClick(TOSS) & schedules restore_hands
 clock = clock + 0.1; rl_task()
+cur_hands = nil; is_busy = true
+
+-- Tick 6a (while busy recovering): pipelined verb=6 cannot execute and must NOT discard restore_hands!
+clock = clock + 0.1; rl_task()
+is_busy = false
+
+-- Tick 6a2 (idle, verb=7 DROP_LANTERN): drops lantern and DEFERS (does not discard!) pending hambat restore!
+carry_lantern = true
+local rpcs_before_drop = #sent_rpcs
+clock = clock + 0.2; rl_task()
+assert(sent_rpcs[#sent_rpcs].code == 8 and sent_rpcs[#sent_rpcs].a1 == "lantern", "DROP_LANTERN must dispatch DropItemFromInvTile")
+for i = rpcs_before_drop + 1, #sent_rpcs do
+    assert(not (sent_rpcs[i].code == 7 and sent_rpcs[i].a2 == "hambat"), "hambat restore must defer until drop finishes")
+end
+carry_lantern = false
+
+-- Tick 6b (0.30s after drop, idle): deferred restore_hands now emits EQUIP hambat and stays armed until replicated!
+clock = clock + 0.3; rl_task()
+assert(sent_rpcs[#sent_rpcs].code == 7 and sent_rpcs[#sent_rpcs].a1 == 14 and sent_rpcs[#sent_rpcs].a2 == "hambat", "Deferred restore_hands must equip hambat after DROP_LANTERN")
+
+-- Tick 6c (0.30s later, hands still nil): restore_hands retries until replicated slot updates!
+local rpcs_before_retry = #sent_rpcs
+clock = clock + 0.3; rl_task()
+assert(#sent_rpcs > rpcs_before_retry and sent_rpcs[#sent_rpcs].code == 7 and sent_rpcs[#sent_rpcs].a2 == "hambat", "restore_hands must retry until replicated hand slot confirms")
 cur_hands = hambat_item
 
 -- Tick 7: REFUEL_LANTERN on ground lantern -> ControllerUseItemOnSceneFromInvTile(ADDFUEL, lightbulb, lantern)
@@ -621,6 +716,112 @@ clock = clock + 0.1; rl_task()
 cur_active = torch_item
 clock = clock + 0.1; rl_task()
 cur_active = nil
+
+-- Tick 10-12: Second TOSS_TORCH arms restore_hands (hambat), then explicit verb=6 (EQUIP_TORCH) supersedes it
+-- so ZERO competing EQUIP hambat RPC fires on Tick 12!
+clock = clock + 0.6; rl_task()
+cur_hands = torch_item
+clock = clock + 0.1; rl_task()
+cur_hands = nil
+local rpcs_before_override = #sent_rpcs
+clock = clock + 0.3; rl_task()
+for i = rpcs_before_override + 1, #sent_rpcs do
+    local r = sent_rpcs[i]
+    assert(not (r.code == 7 and r.a1 == 14 and r.a2 == "hambat"), "Explicit EQUIP_TORCH must supersede post-toss hambat restore")
+end
+assert(sent_rpcs[#sent_rpcs].code == 7 and sent_rpcs[#sent_rpcs].a1 == 14 and sent_rpcs[#sent_rpcs].a2 == "torch", "Explicit EQUIP_TORCH must execute")
+
+-- Tick 13: Extinguished ground lantern (r=0, no child lanternlight):
+-- MUST refuse blind ground refuel (must pick up first to inspect replicated fuel), and a farther full
+-- lantern must NOT override the nearer unlit lantern's lantern_pct=0 / r=0!
+ground_lantern_rad = 0
+far_full_lantern_enabled = true
+bulb_wet = true
+local rpcs_before_unlit = #sent_rpcs
+clock = clock + 0.5; rl_task()
+assert(#sent_rpcs == rpcs_before_unlit, "Extinguished ground lantern (r=0) must NOT dispatch blind ground refuel RPC")
+local req_unlit = jsonenv.decode(rl_requests[#rl_requests])
+assert(req_unlit.p.lantern_pct == 0, "Extinguished ground lantern must honestly report lantern_pct=0 (not fabricated fuel or farther lantern 1.0)")
+local gl_entry_unlit = nil
+for _, l in ipairs(req_unlit.lights or {}) do if l.prefab == "lantern" and l.id == "3005" then gl_entry_unlit = l end end
+assert(gl_entry_unlit and gl_entry_unlit.r == 0, "Extinguished ground lantern must report r=0 (unlit)")
+far_full_lantern_enabled = false
+-- Nearly-empty lit ground lantern (r=3.01, 0.5% < 1.5% burn margin) must also refuse ground refuel!
+ground_lantern_rad = 3.01
+clock = clock + 0.2; rl_task()
+assert(#sent_rpcs == rpcs_before_unlit, "Nearly-empty ground lantern (<1.5% burn margin) must NOT dispatch ground refuel RPC")
+
+-- Tick 14-16: LIT ground lantern (r=3.4) with wet lightbulb dispatches ADDWETFUEL (19), preserves
+-- pursuit across busy attack rejections, and confirms immediately when child lanternlight radius rises!
+ground_lantern_rad = 3.4
+clock = clock + 0.2; rl_task()
+assert(sent_rpcs[#sent_rpcs].code == 10 and sent_rpcs[#sent_rpcs].a1 == 19 and sent_rpcs[#sent_rpcs].a3 == "lantern", "Lit ground lantern wet-bulb refuel must dispatch ADDWETFUEL (19)")
+bulb_wet = false
+local rpcs_after_lit_refuel = #sent_rpcs
+-- While busy mid-refuel #2, a pipelined ATTACK_AG must be ignored AND preserve refuel pursuit so a
+-- subsequent queued verb=13 cannot overlap a second bulb even after the 0.25s dispatch cooldown!
+is_busy = true
+clock = clock + 0.30; rl_task()
+assert(#sent_rpcs == rpcs_after_lit_refuel, "Pipelined ATTACK_AG while busy mid-refuel must not dispatch or stop")
+is_busy = false
+clock = clock + 0.10; rl_task()
+assert(#sent_rpcs == rpcs_after_lit_refuel, "Preserved refuel pursuit must still block overlapping verb=13 after busy attack rejection")
+-- Child lanternlight radius rises (3.4 -> 3.8): verified completion clears pursuit cleanly with NO stall StopWalking!
+ground_lantern_rad = 3.8
+clock = clock + 0.10; rl_task()
+assert(#sent_rpcs == rpcs_after_lit_refuel, "Verified lit ground refuel must clear pursuit cleanly with zero stall StopWalking/WALKTO")
+-- Consecutive lit ground refuel dispatches cleanly after 0.20s (past 0.15s anti-dup, well before 1.0s backoff)!
+clock = clock + 0.20; rl_task()
+assert(#sent_rpcs == rpcs_after_lit_refuel + 1 and sent_rpcs[#sent_rpcs].code == 10 and sent_rpcs[#sent_rpcs].a1 == 16, "Second lit ground refuel must dispatch cleanly after verified completion")
+-- Movement takeover arrives BEFORE server radius rises; a new verb=13 before settlement must NOT overwrite pending_refuel!
+clock = clock + 0.10; rl_task()
+local rpcs_after_move_takeover = #sent_rpcs
+clock = clock + 0.10; rl_task()
+assert(#sent_rpcs == rpcs_after_move_takeover, "New verb=13 before superseded refuel settles must not overwrite pending_refuel or send duplicate RPC")
+ground_lantern_rad = 4.2
+
+-- Tick 17-20: Explicit EQUIP_HAMBAT while post-toss restore_hands=hambat is pending sends ONE equip
+-- and KEEPS the attack gate armed until replicated hands confirms hambat!
+cur_hands = hambat_item
+clock = clock + 0.20; rl_task()
+cur_hands = torch_item
+clock = clock + 0.10; rl_task()
+cur_hands = nil
+local rpcs_before_same_equip = #sent_rpcs
+clock = clock + 0.30; rl_task()
+assert(#sent_rpcs == rpcs_before_same_equip + 1 and sent_rpcs[#sent_rpcs].code == 7 and sent_rpcs[#sent_rpcs].a1 == 14 and sent_rpcs[#sent_rpcs].a2 == "hambat", "Explicit EQUIP_HAMBAT during hambat restore must send exactly one EQUIP RPC")
+-- Next tick: hands is STILL nil (in-flight or rejected during recovery); pipelined ATTACK_AG must stay gated!
+local rpcs_before_gated_atk = #sent_rpcs
+clock = clock + 0.10; rl_task()
+assert(#sent_rpcs == rpcs_before_gated_atk, "Pipelined ATTACK_AG before hambat replicates must stay gated after explicit EQUIP_HAMBAT")
+
+-- Tick 21-24: Carried lantern refuel requires replicated percentused rise (NEVER confirms from spoiled bulb!),
+-- and confirms immediately once percentused rises!
+cur_hands = hambat_item
+carry_lantern = true
+carried_lantern_pct = 80
+bulb_count = 3
+clock = clock + 0.40; rl_task()
+local rpcs_after_carried_refuel = #sent_rpcs
+assert(sent_rpcs[#sent_rpcs].code == 9 and sent_rpcs[#sent_rpcs].a1 == 16, "Carried lantern refuel must dispatch ControllerUseItemOnItemFromInvTile(ADDFUEL)")
+-- A bulb disappears/spoils while carried percentused stays 80 -> MUST remain pending & deduplicated!
+bulb_count = bulb_count - 1
+spoiled_count = spoiled_count + 1
+clock = clock + 0.30; rl_task()
+assert(#sent_rpcs == rpcs_after_carried_refuel, "Carried lantern refuel must NOT confirm from spoiled bulb while percentused stays flat")
+-- Server replicates percentused 80 -> 96 -> verified completion!
+carried_lantern_pct = 96
+clock = clock + 0.10; rl_task()
+assert(#sent_rpcs == rpcs_after_carried_refuel, "Verified carried refuel clears receipt cleanly")
+clock = clock + 0.20; rl_task()
+assert(#sent_rpcs == rpcs_after_carried_refuel + 1 and sent_rpcs[#sent_rpcs].code == 9 and sent_rpcs[#sent_rpcs].a1 == 16, "Next carried refuel dispatches cleanly after verified completion")
+-- Carried lantern reaches 100% (full) -> confirms carried refuel #2, then next tick beside a lit ground lantern (r=3.4) falls through to ground refuel!
+carried_lantern_pct = 100
+ground_lantern_rad = 3.4
+clock = clock + 0.10; rl_task()
+clock = clock + 0.20; rl_task()
+assert(sent_rpcs[#sent_rpcs].code == 10 and sent_rpcs[#sent_rpcs].a1 == 16 and sent_rpcs[#sent_rpcs].a3 == "lantern", "Full carried lantern must fall through to refuel nearby lit ground lantern")
+carry_lantern = false
 
 -- Disable RL policy -> cancels task cleanly.
 do_exchange({active = false, url = "http://127.0.0.1:8767/act", hz = 10})
@@ -659,9 +860,10 @@ TEST_RL_RPCS = jsonenv.encode_compliant(sent_rpcs)
     // 3. CRAFT_FOOTBALLHAT two-step: rope (41) then footballhat (42)
     assert.ok(rpcs.some(r => r.code === 6 && r.a1 === 41), 'must craft rope first when rope_cnt == 0');
     assert.ok(rpcs.some(r => r.code === 6 && r.a1 === 42), 'must craft footballhat when rope_cnt >= 1');
-    // 4. TOSS_TORCH two-step: equip torch then RightClick(TOSS=17)
+    // 4. TOSS_TORCH two-step: equip torch, RightClick(TOSS=17), then auto-restore hambat once hands clear
     assert.ok(rpcs.some(r => r.code === 7 && r.a1 === 14 && r.a2 === 'torch'), 'must equip torch before tossing');
     assert.ok(rpcs.some(r => r.code === 4 && r.a1 === 17 && r.a2 === -632 && r.a3 === 544), 'must RightClick TOSS 4u along move dir');
+    assert.ok(rpcs.some(r => r.code === 7 && r.a1 === 14 && r.a2 === 'hambat'), 'must auto-restore hambat after 2-step TOSS_TORCH');
     // 5. REFUEL_LANTERN ground lantern -> ControllerUseItemOnSceneFromInvTile(ADDFUEL=16, lightbulb, lantern)
     assert.ok(rpcs.some(r => r.code === 10 && r.a1 === 16 && r.a2 === 'lightbulb' && r.a3 === 'lantern'), 'must refuel ground lantern');
     // 6. OPEN_CHEST -> LeftClick(RUMMAGE=18, minotaurchest)
@@ -675,12 +877,14 @@ TEST_RL_RPCS = jsonenv.encode_compliant(sent_rpcs)
     lua.lua_rawgeti(state, -1, 1);
     const req1 = JSON.parse(to_jsstring(lua.lua_tolstring(state, -1)));
     lua.lua_pop(state, 1);
-    lua.lua_rawgeti(state, -1, 8);
+    lua.lua_rawgeti(state, -1, 12);
     const req8 = JSON.parse(to_jsstring(lua.lua_tolstring(state, -1)));
     assert.equal(req1.p.rope_cnt, 0);
     assert.equal(req1.ag.burning, true);
-    assert.ok(req1.p.lantern_pct <= 0.25, 'initial ground lantern estimate should reflect r=3.4 (~0.20)');
-    assert.ok(req8.p.lantern_pct >= 0.9, 'ground lantern fuel estimate must refresh after refueling raises visible radius');
+    assert.ok(req1.p.lantern_pct <= 0.25 && req1.p.lantern_pct >= 0.15, 'initial ground lantern estimate must read child lanternlight r=3.4 (~0.20)');
+    assert.ok(req1.lights.some(l => l.prefab === 'lantern' && l.r >= 3.35 && l.r <= 3.45 && l.vis === true), 'recorded ground lantern must expose child lanternlight radius and native vis');
+    assert.ok(req8.p.lantern_pct >= 0.9, 'ground lantern fuel estimate must refresh after refueling raises child lanternlight radius');
+    assert.ok(req8.lights.some(l => l.prefab === 'lantern' && l.r >= 4.85), 'refueled ground lantern must report updated child lanternlight radius');
     assert.ok(req1.lights.some(l => l.prefab === 'torch' && l.landed === true), 'must report burning ground torch');
   } finally {
     lua.lua_close(state);
@@ -716,7 +920,33 @@ local tick, rl_task, exchange_cb, exchange_body
 local pending_rl_cbs = {}
 local sent_rpcs = {}
 local is_moving = false
+local is_busy = false
 local postinit = nil
+local hambat_item = {GUID = 4001, prefab = "hambat", IsValid = function() return true end, HasTag = function() return false end, GetDisplayName = function() return "Ham Bat" end}
+local torch_item = {GUID = 4002, prefab = "torch", IsValid = function() return true end, HasTag = function() return false end, GetDisplayName = function() return "Torch" end}
+local blue_item = {GUID = 4004, prefab = "blue_cap", IsValid = function() return true end, HasTag = function() return false end, GetDisplayName = function() return "Blue Cap" end}
+local bulb_item = {GUID = 4005, prefab = "lightbulb", IsValid = function() return true end, HasTag = function() return false end, GetDisplayName = function() return "Light Bulb" end}
+local ground_lantern_limbo = false
+local ground_lantern = {
+    GUID = 4003, prefab = "lantern",
+    IsValid = function() return true end,
+    HasTag = function(_, tag) return tag == "INLIMBO" and ground_lantern_limbo end,
+    entity = {IsVisible = function() return true end},
+    GetDisplayName = function() return "Lantern" end,
+    GetPhysicsRadius = function() return 0 end,
+    Transform = {GetWorldPosition = function() return -635, 0, 544 end},
+}
+local ground_lantern_light_r = 3.4
+local ground_lantern_light = {
+    GUID = 4006, prefab = "lanternlight",
+    IsValid = function() return not ground_lantern_limbo and ground_lantern_light_r > 0 end,
+    HasTag = function(_, tag) return tag == "FX" end,
+    entity = {IsVisible = function() return true end, GetParent = function() return ground_lantern end},
+    Transform = {GetWorldPosition = function() return -635, 0, 544 end},
+    Light = {IsEnabled = function() return not ground_lantern_limbo and ground_lantern_light_r > 0 end, GetRadius = function() return ground_lantern_light_r end},
+}
+local equipped_hands = nil
+local inv_items = {hambat_item, torch_item, blue_item, bulb_item}
 
 local player_ent = {
     GUID = 1001, prefab = "wilson",
@@ -737,16 +967,16 @@ local player_ent = {
         combat = {CanTarget = function() return true end},
         builder = {IsBusy = function() return false end},
         inventory = {
-            GetItems = function() return {} end,
-            GetEquips = function() return {} end,
-            GetEquippedItem = function() return nil end,
+            GetItems = function() return inv_items end,
+            GetEquips = function() return equipped_hands and {hands = equipped_hands} or {} end,
+            GetEquippedItem = function(_, slot) return slot == "hands" and equipped_hands or nil end,
             GetActiveItem = function() return nil end,
             GetOverflowContainer = function() return nil end,
             IsFull = function() return false end,
             GetNumSlots = function() return 15 end,
         },
     },
-    components = {playercontroller = {IsEnabled = function() return true end, IsBusy = function() return false end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop}},
+    components = {playercontroller = {IsEnabled = function() return true end, IsBusy = function() return is_busy end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop}},
 }
 local ag_ent = {
     GUID = 3001, prefab = "minotaur",
@@ -776,8 +1006,8 @@ local G = {
     EQUIPSLOTS = {HANDS = "hands", HEAD = "head", BODY = "body"},
     CONTROL_MOVE_UP = 1, CONTROL_ATTACK = 31, CONTROL_PRIMARY = 29, CONTROL_MAP = 35,
     MOUSEBUTTON_LEFT = 1000, MOUSEBUTTON_RIGHT = 1001, KEY_1 = 49,
-    RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, AttackButton = 5, StopControl = 11},
-    ACTIONS = {WALKTO = {code = 11}, ATTACK = {code = 12}},
+    RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4, AttackButton = 5, UseItemFromInvTile = 7, ControllerUseItemOnSceneFromInvTile = 10, StopControl = 11},
+    ACTIONS = {WALKTO = {code = 11}, ATTACK = {code = 12}, EQUIP = {code = 13}, PICKUP = {code = 14}, TOSS = {code = 15}, EAT = {code = 16}, ADDFUEL = {code = 17}},
     SendRPCToServer = function(code, a1, a2)
         sent_rpcs[#sent_rpcs + 1] = {code = code, a1 = a1, a2 = a2}
         return true
@@ -801,7 +1031,7 @@ local G = {
         end,
     },
     TheSim = {
-        FindEntities = function() return {player_ent, ag_ent} end,
+        FindEntities = function() return ground_lantern_limbo and {player_ent, ag_ent, ground_lantern} or {player_ent, ag_ent, ground_lantern, ground_lantern_light} end,
         QueryServer = function(_, url, cb, method, payload)
             if url == "http://127.0.0.1:8766/exchange" then
                 exchange_cb, exchange_body = cb, payload
@@ -908,6 +1138,154 @@ fresh_cb(jsonenv.encode_compliant({ok = true, active = true, move = 1, move_dx =
 local count_before_superseded = #sent_rpcs
 superseded_cb("", false, 500)
 assert(#sent_rpcs == count_before_superseded, "Superseded failure callback must not touch fresh movement")
+
+-- 9. Post-toss restore_hands clears completed ground pickup and restores hambat BEFORE attacking AG!
+equipped_hands = hambat_item
+ground_lantern_limbo = false
+is_moving = false
+is_busy = false
+clock = clock + 0.1; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 14}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 7 and sent_rpcs[#sent_rpcs].a1 == 13 and sent_rpcs[#sent_rpcs].a2 == torch_item, "2-step TOSS_TORCH must equip torch first")
+-- Server equips torch -> next tick executes RightClick(TOSS) and arms restore_hands=hambat
+equipped_hands = torch_item
+clock = clock + 0.1; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 4 and sent_rpcs[#sent_rpcs].a1 == 15, "2-step TOSS_TORCH must send RightClick(TOSS)")
+-- Server empties hands; policy picks up ground lantern (verb=8) right after toss
+equipped_hands = nil
+clock = clock + 0.1; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 8}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 3 and sent_rpcs[#sent_rpcs].a1 == 14, "PICKUP_LANTERN must send LeftClick(PICKUP)")
+-- While STILL walking to ground lantern (not yet INLIMBO, even past restore_hands.after!),
+-- an attack verb gated by restore_hands must NOT send EQUIP (which cancels pickup) OR ATTACK,
+-- and must keep pursuit tracked even if the RPC takes >300ms to replicate!
+is_moving = false
+clock = clock + 0.35; rl_task()
+local count_before_gated_walk = #sent_rpcs
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 1}), true, 200)
+for i = count_before_gated_walk + 1, #sent_rpcs do
+    assert(not (sent_rpcs[i].code == 7 and sent_rpcs[i].a1 == 13), "Gated attack while ground pickup is pending must not send EQUIP and cancel pickup")
+    assert(not (sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 12), "Gated attack while ground pickup is pending must not send bare-handed ATTACK")
+end
+-- Trigger manual takeover right now and verify StopWalking + WALKTO cancels the still-tracked ground walk!
+local count_before_mt_pickup = #sent_rpcs
+G.TheInput:OnRawKey(G.KEY_1, true)
+local mt_pickup_stop, mt_pickup_walkto = false, false
+for i = count_before_mt_pickup + 1, #sent_rpcs do
+    if sent_rpcs[i].code == 2 then mt_pickup_stop = true end
+    if sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 11 then mt_pickup_walkto = true end
+end
+assert(mt_pickup_stop and mt_pickup_walkto, "Manual takeover after gated attack must still cancel active ground pickup walk")
+
+-- Re-arm activation C and verify completed ground pickup restores hambat BEFORE dispatching ATTACK_AG!
+do_exchange({active = false, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = nil})
+do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-C"})
+equipped_hands = hambat_item
+ground_lantern_limbo = false
+is_moving = false
+is_busy = false
+clock = clock + 0.6; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 14}), true, 200)
+equipped_hands = torch_item
+clock = clock + 0.1; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}), true, 200)
+equipped_hands = nil
+clock = clock + 0.1; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 8}), true, 200)
+-- Lantern pickup completes (entity enters INLIMBO, player idle); next tick policy requests ATTACK_AG (verb=1)
+ground_lantern_limbo = true
+is_moving = false
+is_busy = false
+clock = clock + 0.25; rl_task()
+local count_before_restore = #sent_rpcs
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 1}), true, 200)
+local restored_hambat, bare_attack = false, false
+for i = count_before_restore + 1, #sent_rpcs do
+    if sent_rpcs[i].code == 7 and sent_rpcs[i].a1 == 13 and sent_rpcs[i].a2 == hambat_item then restored_hambat = true end
+    if sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 12 then bare_attack = true end
+end
+assert(restored_hambat and not bare_attack, "Completed ground pickup must restore hambat before dispatching ATTACK_AG")
+-- Once replicated hands confirms hambat, ATTACK_AG dispatches cleanly!
+equipped_hands = hambat_item
+clock = clock + 0.1; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 1}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 3 and sent_rpcs[#sent_rpcs].a1 == 12, "ATTACK_AG must dispatch once hambat is confirmed in HANDS")
+
+-- 10. Item-action hold orders stale vs fresh moves by request ID (even within the SAME static tick!):
+-- suppresses a pipelined pre-dispatch move captured at the same clock as dispatch, while allowing a
+-- fresh post-dispatch dodge captured immediately after dispatch!
+clock = clock + 0.5; rl_task()
+local cb_eat_req = table.remove(pending_rl_cbs, 1)
+rl_task() -- captured at the EXACT same clock tick before eat dispatches!
+local cb_stale_move = table.remove(pending_rl_cbs, 1)
+cb_eat_req(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 10}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 7 and sent_rpcs[#sent_rpcs].a1 == 16, "EAT_BLUECAP must dispatch UseItemFromInvTile(EAT)")
+local count_after_eat = #sent_rpcs
+-- Stale pre-dispatch move (same clock tick, req_id <= move_hold_req_id) must be suppressed!
+cb_stale_move(jsonenv.encode_compliant({ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 0}), true, 200)
+assert(#sent_rpcs == count_after_eat, "Same-tick pre-dispatch movement must not interrupt fresh EAT_BLUECAP")
+-- Fresh post-dispatch dodge (captured AFTER dispatch, still within 300ms hold) MUST execute!
+rl_task()
+local cb_fresh_dodge = table.remove(pending_rl_cbs, 1)
+cb_fresh_dodge(jsonenv.encode_compliant({ok = true, active = true, move = 5, move_dx = 0, move_dz = 1, verb = 0}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 1 and sent_rpcs[#sent_rpcs].a1 == 0 and sent_rpcs[#sent_rpcs].a2 == 1, "Fresh post-dispatch dodge must execute immediately during item-action hold")
+
+-- 11. Replacing an active activation (act-C -> act-D without disabling first) during a ground refuel
+-- cancels the old refuel walk AND retires pending_refuel so act-D can immediately refuel; also verify
+-- that if a ground lantern extinguishes mid-approach (r -> 0), the executor cancels the refuel walk
+-- immediately instead of waiting for timeout!
+ground_lantern_limbo = false
+clock = clock + 0.5; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 13}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 10 and sent_rpcs[#sent_rpcs].a1 == 17, "Ground refuel under act-C must dispatch ControllerUseItemOnSceneFromInvTile(ADDFUEL)")
+local count_before_replace = #sent_rpcs
+do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-D"})
+local rep_stop, rep_walkto = false, false
+for i = count_before_replace + 1, #sent_rpcs do
+    if sent_rpcs[i].code == 2 then rep_stop = true end
+    if sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 11 then rep_walkto = true end
+end
+assert(rep_stop and rep_walkto, "Replacing an active activation during ground refuel must cancel the old walk")
+clock = clock + 0.1; rl_task()
+local cb_gl_refuel = table.remove(pending_rl_cbs, 1)
+rl_task() -- pipelined pre-dispatch move/equip/attack-fallback captured before ground refuel dispatches!
+local cb_gl_stale_equip = table.remove(pending_rl_cbs, 1)
+cb_gl_refuel(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 13}), true, 200)
+assert(sent_rpcs[#sent_rpcs].code == 10 and sent_rpcs[#sent_rpcs].a1 == 17, "New activation act-D must not be blocked by act-C's retired pending_refuel")
+local count_after_gl_refuel = #sent_rpcs
+-- Stale pre-dispatch EQUIP_TORCH (verb=6) arriving 450ms later (past 300ms, still within 1s limit)
+-- must STILL be rejected by request-ID cutoff and NOT cancel ground refuel pursuit!
+clock = clock + 0.45
+cb_gl_stale_equip(jsonenv.encode_compliant({ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 6}), true, 200)
+assert(#sent_rpcs == count_after_gl_refuel, "Delayed (>300ms) pre-dispatch EQUIP must not interrupt fresh ground refuel")
+-- Also verify a stale pre-dispatch attack with missing target (verb=2) preserves ground refuel pursuit
+-- so a subsequent ordinary HOLD (move=0, verb=0) does not cancel the refuel walk!
+do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-E"})
+clock = clock + 0.1; rl_task()
+local cb_gl_refuel2 = table.remove(pending_rl_cbs, 1)
+rl_task()
+local cb_gl_stale_atk_miss = table.remove(pending_rl_cbs, 1)
+cb_gl_refuel2(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 13}), true, 200)
+local count_after_gl_refuel2 = #sent_rpcs
+cb_gl_stale_atk_miss(jsonenv.encode_compliant({ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 2}), true, 200)
+assert(#sent_rpcs == count_after_gl_refuel2, "Stale pre-dispatch missing-target attack must not cancel fresh ground refuel")
+clock = clock + 0.05; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}), true, 200)
+assert(#sent_rpcs == count_after_gl_refuel2, "Ordinary HOLD after ignored stale attack fallback must preserve ground refuel walk")
+-- Now extinguish the ground lantern mid-refuel (r=0): next tick MUST immediately cancel the walk
+-- and allow PICKUP_LANTERN without waiting 2.5s!
+ground_lantern_light_r = 0
+local count_before_ext = #sent_rpcs
+clock = clock + 0.1; rl_task()
+table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 8}), true, 200)
+local ext_stop, ext_walkto, ext_pickup = false, false, false
+for i = count_before_ext + 1, #sent_rpcs do
+    if sent_rpcs[i].code == 2 then ext_stop = true end
+    if sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 11 then ext_walkto = true end
+    if sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 14 then ext_pickup = true end
+end
+assert(ext_stop and ext_walkto and ext_pickup, "Ground lantern extinguishing mid-refuel must immediately cancel refuel walk and allow PICKUP_LANTERN")
 `;
 
   const state = lauxlib.luaL_newstate();
@@ -964,7 +1342,7 @@ test('run-rl-arena helpers verify policy identity, arena session, shutdown save,
     connected: true,
     lifecycle: 'in_game',
     observation: {
-      adapter: { version: '0.19.65', capabilities: ['demo_record', 'rl_policy'] },
+      adapter: { version: '0.19.66', capabilities: ['demo_record', 'rl_policy'] },
       world: { id: 'caves-w7', shard: 'caves' },
       connection: { host: '127.0.0.1', port: 11000 },
       player: { prefab: 'wilson', controls_enabled: true, health: { current: 150 }, movement_prediction: false },

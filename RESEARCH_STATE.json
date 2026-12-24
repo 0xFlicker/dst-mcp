@@ -2,7 +2,7 @@
   "mode": "paused",
   "loop": "guardian_rl_sim_to_real",
   "platform": "Windows Steam 768736",
-  "adapter": "0.19.65",
+  "adapter": "0.19.66",
   "target": "autonomously defeat Ancient Guardian (10,000 HP) and collect treasure from immutable Day 9.74 World 7 checkpoint with Lag Compensation OFF",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05", "rush-06", "rush-07"],
   "validation": ["rush-08"],
@@ -41,7 +41,9 @@
     "0.19.62_modmain": "b1793e13e165310cd6792d3f17d2228f3a485adb00e9a991c8959b9e314ceefc",
     "0.19.62_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
     "0.19.65_modmain": "040ea525c4c819c1eb48ad92dd5da7931c1e02e5f0dc195c2d8f287c91bbde49",
-    "0.19.65_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55"
+    "0.19.65_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
+    "0.19.66_modmain": "9b0b083feb832bc3951c7811eb7bcac98d6bf0d1b2945dcbbfdd0c5842537044",
+    "0.19.66_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -181,13 +183,24 @@
     ]
   },
   "rl_sim_to_real": {
-    "sim_semantics_rev": 7,
-    "engine_fingerprint": "0x740b494f2edec74d",
+    "sim_semantics_rev": 8,
+    "engine_fingerprint": "0xbc80eef1c133a49e",
     "obs_schema_hash": "0x14506574103c945d",
-    "installed_adapter": "0.19.65",
-    "live_verified_adapter": "0.19.64",
+    "installed_adapter": "0.19.66",
+    "live_verified_adapter": "0.19.65",
     "combat_lua_untouched": true,
     "lag_compensation": "OFF",
+    "best_rev8_gru256_sim_val_100": {
+      "run": "gru256_v8_dagger_ppo_r2",
+      "update": 611,
+      "win_rate": 0.0,
+      "ag_kill_rate": 0.02,
+      "phase2_rate": 0.94,
+      "mean_ag_dmg": 6092,
+      "max_ag_dmg": 10001,
+      "spiders_on_p2_rate": 0.98,
+      "spiders_off_kill_rate": 0.04
+    },
     "best_rev7_gru256_sim_val_100": {
       "run": "gru256_v7_dagger_r2",
       "update": 320,
@@ -199,8 +212,19 @@
       "spiders_off_win_rate": 0.30,
       "spiders_off_kill_rate": 0.36
     },
-    "live_trials_completed": 6,
+    "live_trials_completed": 7,
     "live_rl_kills": 0,
+    "latest_live_trial": {
+      "trace": ".local/human-demos/rl-gru256-h2-trial-01.jsonl",
+      "model": "gru256_v7_horizon_r2/best.pt",
+      "adapter": "0.19.65",
+      "duration_s": 375.6,
+      "frames": 5635,
+      "rpcs": 1793,
+      "p1_stuns": 24,
+      "swings": 156,
+      "aborted_swings_lt_0_27s": 42
+    },
     "longest_live_trial": {
       "trace": ".local/human-demos/rl-gru256-trial-02.jsonl",
       "model": "gru256_v7_polish/best.pt",
@@ -213,11 +237,11 @@
       "charlie_hits": 0
     },
     "tests": {
-      "rust_release": "21/21 passed",
-      "python_cuda_rtx3070": "32/32 passed",
+      "rust_release": "22/22 passed",
+      "python_cuda_rtx3070": "34/34 passed",
       "npm_test": "732 passed, 0 failed, 2 Windows symlink skips"
     },
-    "pending_live_verification": "adapter 0.19.65 safety hardening (manual takeover revocation, generation-guarded callbacks, inference-outage release, container opened detection)"
+    "pending_live_verification": "adapter 0.19.66 + rev 8 GRU-256 checkpoint live trial"
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

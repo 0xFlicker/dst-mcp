@@ -14,9 +14,12 @@
 //!    inside the `SGshadowcreature` `animqueueover` 0.54–1.10s window so they do not teleport),
 //!    suppressing Terrorbeak spawns and keeping blue caps strictly for HP emergencies.
 
-use crate::config::{ACTION_DT, OBS_DIM};
+use crate::config::{
+    ACTION_DT, AG_BURN_LIGHT_RADIUS, AG_BURN_SECS, GLOWBERRY_DURATION_SECS, GLOWBERRY_MAX_RADIUS,
+    LANTERN_MAX_RADIUS, LANTERN_MIN_RADIUS, OBS_DIM, TORCH_SKILL_LIGHT_RADIUS,
+};
 use crate::latency::{PolicyAction, VerbAction};
-use crate::obs::{OFF_AG, OFF_ARENA_OBJ, OFF_LIGHTS, OFF_PILLARS, OFF_SHADOWS, OFF_SPIDERS, OFF_TENTACLES};
+use crate::obs::{OFF_AG, OFF_ARENA_OBJ, OFF_LIGHTS, OFF_PILLARS, OFF_SHADOWS, OFF_SPIDERS, OFF_TENTACLES, OFF_TORCHES};
 
 #[derive(Clone, Copy)]
 struct PilObs {
@@ -47,6 +50,15 @@ pub struct ScriptedBaseline {
     stun_ring2_rem: f32,
     elapsed_t: f32,
     pick_lantern_cd: f32,
+    pick_approach_active: bool,
+    pick_stall_t: f32,
+    pick_detour_rem: f32,
+    ground_lantern_extinguished: bool,
+    ag_burn_until: f32,
+    pick_sent_wait: f32,
+    pick_saw_response: bool,
+    pick_sent_dist: f32,
+    pick_unconfirmed_cd: f32,
     drop_lantern_cd: f32,
     shadow_atk_cd: f32,
     shadow_swing_hold: f32,
@@ -120,6 +132,7 @@ impl ScriptedBaseline {
         self.elapsed_t += ACTION_DT;
         self.stun_ring2_rem = (self.stun_ring2_rem - ACTION_DT).max(0.0);
         self.pick_lantern_cd = (self.pick_lantern_cd - ACTION_DT).max(0.0);
+        self.pick_detour_rem = (self.pick_detour_rem - ACTION_DT).max(0.0);
         self.drop_lantern_cd = (self.drop_lantern_cd - ACTION_DT).max(0.0);
         self.shadow_atk_cd = (self.shadow_atk_cd - ACTION_DT).max(0.0);
         self.shadow_swing_hold = (self.shadow_swing_hold - ACTION_DT).max(0.0);
@@ -172,15 +185,124 @@ impl ScriptedBaseline {
         } else {
             999.0
         };
-        if lan_ground {
+        if lan_ground || self.drop_lantern_cd <= 0.0 {
             self.dropped_in_flight = false;
         }
         let f1_rx = obs[OFF_LIGHTS + 3] * 25.0;
         let f1_rz = obs[OFF_LIGHTS + 4] * 25.0;
         let f1_r = obs[OFF_LIGHTS + 5] * 10.0;
         let f1_dist = (f1_rx * f1_rx + f1_rz * f1_rz).sqrt();
+        let f2_rx = obs[OFF_LIGHTS + 6] * 25.0;
+        let f2_rz = obs[OFF_LIGHTS + 7] * 25.0;
+        let f2_r = obs[OFF_LIGHTS + 8] * 10.0;
         let ambient_flower_lit = f1_r >= 2.2 && f1_dist <= (f1_r - 0.6).max(1.2);
-        let near_ground_lantern_lit = lan_ground && lantern_pct > 0.01 && lan_dist <= 3.6;
+        // An extinguished ground lantern refueled under another light stays off (`gl.lit == false`)
+        // even with `lantern_pct > 0`. Track depletion, dark-at-feet, or rejected pickup attempts so
+        // we never infer light from fuel alone (even when Wilson stands inside a nearby flower's light).
+        let expected_lan_r = LANTERN_MIN_RADIUS + (LANTERN_MAX_RADIUS - LANTERN_MIN_RADIUS) * lantern_pct;
+        if !lan_ground {
+            self.ground_lantern_extinguished = false;
+            self.pick_sent_wait = 0.0;
+            self.pick_saw_response = false;
+            self.pick_unconfirmed_cd = 0.0;
+        } else {
+            if lantern_pct <= 0.0001 || (!in_light && lan_dist <= expected_lan_r) {
+                self.ground_lantern_extinguished = true;
+            }
+            self.pick_unconfirmed_cd = (self.pick_unconfirmed_cd - ACTION_DT).max(0.0);
+            if self.pick_sent_wait > 0.0 {
+                if obs[5] > 0.5 || obs[6] > 0.5 || lan_dist < self.pick_sent_dist - 0.15 {
+                    self.pick_saw_response = true;
+                    self.pick_unconfirmed_cd = 0.0;
+                }
+                self.pick_sent_wait = (self.pick_sent_wait - ACTION_DT).max(0.0);
+                if self.pick_sent_wait <= 0.0 && !self.pick_saw_response {
+                    // Treat an unconfirmed pickup timeout as temporary backoff (not permanent
+                    // extinction) so a burning lantern under high RTT is never abandoned, and reset
+                    // approach stall tracking so the next attempt measures its own progress.
+                    self.pick_unconfirmed_cd = 1.5;
+                    self.pick_approach_active = false;
+                    self.pick_stall_t = 0.0;
+                }
+            }
+        }
+        let ground_lantern_lit = lan_ground && lantern_pct > 0.0001 && !self.ground_lantern_extinguished;
+        let near_ground_lantern_lit = ground_lantern_lit && lan_dist <= 3.6;
+        let lan_f1_dist = ((lan_rx - f1_rx).powi(2) + (lan_rz - f1_rz).powi(2)).sqrt();
+        let lan_f2_dist = ((lan_rx - f2_rx).powi(2) + (lan_rz - f2_rz).powi(2)).sqrt();
+        let glow_r = if glow_rem > 0.0 {
+            GLOWBERRY_MAX_RADIUS * (glow_rem / GLOWBERRY_DURATION_SECS).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let lan_torch_lit = (0..4).any(|slot| {
+            let b = OFF_TORCHES + slot * 4;
+            obs[b] > 0.5
+                && (lan_rx - obs[b + 1] * 25.0).hypot(lan_rz - obs[b + 2] * 25.0)
+                    <= TORCH_SKILL_LIGHT_RADIUS - 0.25
+        });
+        let point_other_lit = |tx: f32, tz: f32| -> bool {
+            let dp = tx.hypot(tz);
+            (holding_lantern && lantern_pct > 0.0001 && dp <= expected_lan_r + 10.0)
+                || (holding_torch && dp <= TORCH_SKILL_LIGHT_RADIUS + 8.0)
+                || glow_r >= 1.95
+                || (glow_r > 0.2 && dp <= glow_r)
+                || (ground_lantern_lit && (tx - lan_rx).hypot(tz - lan_rz) <= expected_lan_r + 0.5)
+                || (f1_r > 0.25 && (tx - f1_rx).hypot(tz - f1_rz) <= f1_r)
+                || (f2_r > 0.25 && (tx - f2_rx).hypot(tz - f2_rz) <= f2_r)
+                || (0..4).any(|slot| {
+                    let b = OFF_TORCHES + slot * 4;
+                    obs[b] > 0.5
+                        && (tx - obs[b + 1] * 25.0).hypot(tz - obs[b + 2] * 25.0)
+                            <= TORCH_SKILL_LIGHT_RADIUS + 0.5
+                })
+        };
+        // Track Guardian fire strictly from client-visible cues: torch-swing ignition (`AG_BURN_SECS`),
+        // direct firelight on Wilson or an otherwise-dark shadow/spider near AG, and immediate clear on
+        // AG death or darkness inside AG's fire radius. This works even when another light covers Wilson.
+        if !ag_vis || ag_anim == 10 || (ag_dist <= AG_BURN_LIGHT_RADIUS - 0.5 && !in_light) {
+            self.ag_burn_until = 0.0;
+        } else {
+            if holding_torch && holding_swing && ag_dist <= 5.5 && self.ag_burn_until <= self.elapsed_t {
+                self.ag_burn_until = self.elapsed_t + AG_BURN_SECS;
+            }
+            let wilson_ag_fire_lit =
+                in_light && ag_dist <= AG_BURN_LIGHT_RADIUS + 0.5 && !point_other_lit(0.0, 0.0);
+            let mob_ag_fire_lit = (0..4).any(|i| {
+                let b = OFF_SHADOWS + i * 9;
+                if obs[b] <= 0.5 || obs[b + 7] <= 0.5 {
+                    return false;
+                }
+                let sx = obs[b + 1] * 25.0;
+                let sz = obs[b + 2] * 25.0;
+                (sx - ag_rx).hypot(sz - ag_rz) <= AG_BURN_LIGHT_RADIUS + 0.5 && !point_other_lit(sx, sz)
+            }) || (0..3).any(|i| {
+                let b = OFF_SPIDERS + i * 6;
+                if obs[b] <= 0.5 || obs[b + 5] <= 0.5 {
+                    return false;
+                }
+                let sx = obs[b + 1] * 25.0;
+                let sz = obs[b + 2] * 25.0;
+                (sx - ag_rx).hypot(sz - ag_rz) <= AG_BURN_LIGHT_RADIUS + 0.5 && !point_other_lit(sx, sz)
+            });
+            if wilson_ag_fire_lit || mob_ag_fire_lit {
+                self.ag_burn_until = self.ag_burn_until.max(self.elapsed_t + 0.5);
+            }
+        }
+        let lan_ag_lit = ag_vis
+            && ag_anim != 10
+            && self.ag_burn_until > self.elapsed_t
+            && (lan_rx - ag_rx).hypot(lan_rz - ag_rz) <= AG_BURN_LIGHT_RADIUS + 0.5;
+        let lan_visible = lan_ground
+            && (ground_lantern_lit
+                || (holding_torch && lan_dist <= TORCH_SKILL_LIGHT_RADIUS + 8.0)
+                || glow_r >= 1.95
+                || (glow_r > 0.2 && lan_dist <= glow_r)
+                || (f1_r > 0.25 && lan_f1_dist <= f1_r - 0.25)
+                || (f2_r > 0.25 && lan_f2_dist <= f2_r - 0.25)
+                || lan_torch_lit
+                || lan_ag_lit);
+        let lan_pickup_ready = lan_visible && self.pick_unconfirmed_cd <= 0.0;
         let fresh_glow = glow_rem >= 22.0;
         let stationary_lit = ambient_flower_lit || near_ground_lantern_lit || fresh_glow;
 
@@ -474,31 +596,6 @@ impl ScriptedBaseline {
         };
         let is_behind_ready = blocking_pillar.map_or(false, is_pillar_ready);
 
-        // 0. Always grab a dropped lantern instantly whenever passing within pickup reach (free & zero-busy!),
-        //    except defer opportunistic pickup while actively pursuing a shadow under safe lighting.
-        let defer_pickup_for_shadow = (self.shadow_pursue_rem > 0.0 || self.shadow_swing_hold > 0.0)
-            && in_light
-            && (ag_dist >= 8.0 || (is_behind_ready && ag_dist >= 6.0));
-        if lan_ground
-            && lan_dist <= 3.15
-            && !stunned
-            && !defer_pickup_for_shadow
-            && self.pick_lantern_cd <= 0.0
-            && !self.dropped_in_flight
-        {
-            let mov = if !in_light {
-                steer(lan_rx, lan_rz, 1.8)
-            } else if charge && self.charge_dodge_dir != 0 {
-                self.charge_dodge_dir
-            } else if ag_vis && ag_dist < 6.8 {
-                steer(-ag_ux, -ag_uz, 2.0)
-            } else {
-                0
-            };
-            self.pick_lantern_cd = 0.25;
-            return (PolicyAction::new(mov, VerbAction::PickupLantern), "pickup_lantern_free");
-        }
-
         // 1. Falling ceiling cave-in rock -> hard evade immediately.
         for p in &pillars {
             if p.falling && (p.rx * p.rx + p.rz * p.rz).sqrt() < 4.4 {
@@ -508,30 +605,127 @@ impl ScriptedBaseline {
             }
         }
 
-        // 2. Darkness emergency -> restore light AND steer back to ground lantern if one exists!
+        // 1b. Opportunistic ground lantern pickup ONLY when safe (under rev 8, PickupLantern stops
+        //     directional movement for a 6-tick doshortaction or walks toward the lantern from 1.2..3.2u,
+        //     so never interrupt active AG/shadow/tentacle evasion!).
+        let defer_pickup_for_shadow = (self.shadow_pursue_rem > 0.0 || self.shadow_swing_hold > 0.0)
+            && in_light
+            && (ag_dist >= 8.0 || (is_behind_ready && ag_dist >= 6.0));
+        let spider_danger = (0..3).any(|s| {
+            let b = OFF_SPIDERS + s * 6;
+            obs[b] > 0.5 && obs[b + 3] > 0.5 && (obs[b + 1] * 25.0).hypot(obs[b + 2] * 25.0) <= 5.2
+        });
+        let no_imminent_attack = !charge
+            && !melee
+            && !paw
+            && !leap_pre
+            && !leap_air
+            && !(ag_vis && !stunned && !stun_pst && ag_dist < 6.8 && !is_behind_ready)
+            && !shadows.iter().any(|s| s.atk && s.dist <= 4.1 && s.atk_el <= 0.56)
+            && !tentacles.iter().any(|&(_, _, td)| td < 5.6)
+            && !spider_danger;
+        let safe_for_free_pickup = in_light && no_imminent_attack;
+        if !lan_ground || lan_dist <= 1.15 {
+            self.pick_approach_active = false;
+            self.pick_stall_t = 0.0;
+            self.pick_detour_rem = 0.0;
+        }
+        let speed_norm = obs[3].hypot(obs[4]);
+        let mut try_pickup_or_detour = |label: &'static str| -> (PolicyAction, &'static str) {
+            if lan_dist > 1.15 {
+                if self.pick_detour_rem > 0.0 {
+                    let tx = lan_rz * cur_orbit_sign + lan_rx * 0.35;
+                    let tz = -lan_rx * cur_orbit_sign + lan_rz * 0.35;
+                    return (PolicyAction::new(steer(tx, tz, 0.2), VerbAction::None), "detour_lantern");
+                }
+                if !self.pick_approach_active {
+                    self.pick_approach_active = true;
+                    self.pick_stall_t = 0.0;
+                } else if speed_norm < 0.08 {
+                    self.pick_stall_t += ACTION_DT;
+                    // Allow >= 0.60s (> 250ms RTT arrival + sustained zero-displacement) before detouring.
+                    if self.pick_stall_t >= 0.60 {
+                        self.pick_stall_t = 0.0;
+                        self.pick_approach_active = false;
+                        self.pick_sent_wait = 0.0;
+                        self.pick_detour_rem = 0.50;
+                        let tx = lan_rz * cur_orbit_sign + lan_rx * 0.35;
+                        let tz = -lan_rx * cur_orbit_sign + lan_rz * 0.35;
+                        return (PolicyAction::new(steer(tx, tz, 0.2), VerbAction::None), "detour_lantern");
+                    }
+                } else {
+                    self.pick_stall_t = 0.0;
+                }
+                if self.pick_sent_wait <= 0.0 {
+                    // Strictly exceed the 0.60s stall-detour threshold so a blocked approach detours
+                    // around obstacles instead of timing out and resetting `pick_stall_t` first.
+                    self.pick_sent_wait = 0.70;
+                    self.pick_saw_response = false;
+                    self.pick_sent_dist = lan_dist;
+                }
+                return (PolicyAction::new(0, VerbAction::PickupLantern), label);
+            }
+            if self.pick_lantern_cd <= 0.0 {
+                self.pick_lantern_cd = 0.55;
+                if self.pick_sent_wait <= 0.0 {
+                    self.pick_sent_wait = 0.70;
+                    self.pick_saw_response = false;
+                    self.pick_sent_dist = lan_dist;
+                }
+                return (PolicyAction::new(0, VerbAction::PickupLantern), label);
+            }
+            (PolicyAction::HOLD, "wait_pickup_lantern")
+        };
+        if lan_pickup_ready
+            && lan_dist <= 3.15
+            && !stunned
+            && safe_for_free_pickup
+            && !defer_pickup_for_shadow
+            && !self.dropped_in_flight
+        {
+            return try_pickup_or_detour("pickup_lantern_free");
+        }
+
+        // 2. Darkness emergency -> restore light without letting stationary pickups preempt dodges!
         if !in_light {
             self.shadow_swing_hold = 0.0;
-            if lan_ground && lan_dist <= 3.2 {
-                return (PolicyAction::new(0, VerbAction::PickupLantern), "pickup_lantern_dark");
+            if lan_pickup_ready && lan_dist <= 3.2 && no_imminent_attack {
+                return try_pickup_or_detour("pickup_lantern_dark");
             }
             if !lan_ground && !self.dropped_in_flight && !holding_lantern && lantern_pct > 0.01 {
                 return (PolicyAction::new(steer(-ag_ux, -ag_uz, 2.0), VerbAction::EquipLantern), "emerg_lantern");
             }
-            if lan_ground {
-                let v = if !holding_torch && torch_cnt > 0 && lan_dist > 3.6 {
-                    VerbAction::EquipTorch
-                } else {
-                    VerbAction::None
-                };
-                return (PolicyAction::new(steer(lan_rx, lan_rz, 1.8), v), "run_to_lantern");
-            }
             if !holding_torch && torch_cnt > 0 {
-                return (PolicyAction::new(steer(-ag_ux, -ag_uz, 2.0), VerbAction::EquipTorch), "emerg_torch");
+                let dir = if ground_lantern_lit {
+                    steer(lan_rx, lan_rz, 1.8)
+                } else {
+                    steer(-ag_ux, -ag_uz, 2.0)
+                };
+                return (PolicyAction::new(dir, VerbAction::EquipTorch), "emerg_torch");
             }
-            if !holding_torch && glow_cnt > 0 {
-                return (PolicyAction::new(0, VerbAction::EatGlowberry), "emerg_glow");
+            if no_imminent_attack {
+                if ground_lantern_lit {
+                    return (PolicyAction::new(steer(lan_rx, lan_rz, 1.8), VerbAction::None), "run_to_lantern");
+                }
+                if !holding_torch && glow_cnt > 0 {
+                    return (PolicyAction::new(0, VerbAction::EatGlowberry), "emerg_glow");
+                }
+                if lan_pickup_ready && (lantern_pct > 0.01 || bulb_cnt > 0) {
+                    return (PolicyAction::new(steer(lan_rx, lan_rz, 1.8), VerbAction::None), "run_to_lantern");
+                }
+                if let Some((tx, tz)) = (0..4)
+                    .filter_map(|slot| {
+                        let b = OFF_TORCHES + slot * 4;
+                        (obs[b] > 0.5).then_some((obs[b + 1] * 25.0, obs[b + 2] * 25.0))
+                    })
+                    .min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))
+                {
+                    if f1_r <= 0.25 || tx.hypot(tz) < f1_dist {
+                        return (PolicyAction::new(steer(tx, tz, 1.8), VerbAction::None), "run_to_torch");
+                    }
+                }
+                return (PolicyAction::new(steer(f1_rx, f1_rz, 1.8), VerbAction::None), "run_to_flower");
             }
-            return (PolicyAction::new(steer(f1_rx, f1_rz, 1.8), VerbAction::None), "run_to_flower");
         }
 
         // 3. Post-AG-kill minotaurchest objective: stay clear of tentacles/shadows/spiders until clear, then open chest!
@@ -793,18 +987,16 @@ impl ScriptedBaseline {
                     return (PolicyAction::new(0, v), "swat_shadow_stun");
                 }
             }
+            if self.dropped_in_flight && self.drop_lantern_cd > 0.10 {
+                return (PolicyAction::HOLD, "wait_drop_lantern");
+            }
             let want_drop = !stationary_lit
                 && holding_lantern
                 && !lan_ground
                 && !self.dropped_in_flight
                 && self.drop_lantern_cd <= 0.0;
             if ag_dist > 3.80 {
-                if want_drop && ag_dist <= 5.4 {
-                    self.dropped_in_flight = true;
-                    self.drop_lantern_cd = 0.5;
-                    return (PolicyAction::new(steer(ag_rx, ag_rz, 0.0), VerbAction::DropLantern), "drop_lantern_closing");
-                }
-                if !holding_hambat && (stationary_lit || self.dropped_in_flight) && ag_dist <= 4.9 {
+                if !holding_hambat && stationary_lit && ag_dist <= 4.9 {
                     return (PolicyAction::new(steer(ag_rx, ag_rz, 0.0), VerbAction::EquipHambat), "equip_bat_closing");
                 }
                 if !holding_lantern && !stationary_lit && !lan_ground && !self.dropped_in_flight && lantern_pct > 0.01 {
@@ -834,7 +1026,7 @@ impl ScriptedBaseline {
                 self.drop_lantern_cd = 0.5;
                 return (PolicyAction::new(0, VerbAction::DropLantern), "drop_lantern_stun");
             }
-            if !holding_hambat && (stationary_lit || self.dropped_in_flight) {
+            if !holding_hambat && stationary_lit {
                 return (PolicyAction::new(0, VerbAction::EquipHambat), "equip_bat_stun");
             }
             // Also swat non-attacking Crawlers inside reach when standing on stunned AG (+41 dmg & 4s peace).
@@ -857,7 +1049,7 @@ impl ScriptedBaseline {
 
         // Shared safety & lighting gate used identically when starting AND continuing out-of-range shadow pursuit.
         let safe_vs_ag_sh = ag_dist >= 8.0 || (is_behind_ready && ag_dist >= 6.0);
-        let can_swing_sh_now = stationary_lit || self.dropped_in_flight || ag_dist >= 9.5;
+        let can_swing_sh_now = stationary_lit || ag_dist >= 9.5;
 
         // 11. Finish in-flight shadow punish swing (or continue explicit pursuit until swing starts;
         //     never emit HOLD while pursuing an out-of-range shadow or STOP cancels pending_shadow_target).
@@ -881,25 +1073,34 @@ impl ScriptedBaseline {
             return (PolicyAction::HOLD, "finish_shadow_swing");
         }
 
+        // 11b. Imminent shadow strike evasion preempts lantern recovery under rev 8 (pickup is no longer instant).
+        if let Some(sh) = shadows.iter().find(|s| s.atk && s.atk_el <= 0.52 && s.dist <= 4.15) {
+            let d = steer_ex(-sh.rx, -sh.rz, if ag_dist >= 6.8 { 0.2 } else { 2.0 }, 0.0);
+            return (PolicyAction::new(d, VerbAction::None), "evade_shadow");
+        }
+
+        // Wait for any in-flight lantern drop (stun or shadow-punish window) to land before orbiting
+        // or repositioning, since DirectWalking before frame 6 cancels doshortaction under rev 8.
+        if self.dropped_in_flight && self.drop_lantern_cd > 0.10 {
+            return (PolicyAction::HOLD, "wait_drop_lantern");
+        }
+
         // 12. Recover dropped lantern cleanly before drifting into darkness or away on `stun_pst`.
         let actively_kiting_sh = lan_ground
             && lan_dist <= 3.6
             && ag_dist >= 10.5
             && shadows.iter().any(|s| s.dist <= 8.5);
-        if lan_ground && !actively_kiting_sh && (stun_pst || ag_dist >= 5.2 || lan_dist <= 3.15) {
-            if lan_dist <= 3.15 && self.pick_lantern_cd <= 0.0 {
-                self.pick_lantern_cd = 0.25;
-                return (PolicyAction::new(0, VerbAction::PickupLantern), "pickup_lantern");
+        if lan_pickup_ready && !spider_danger && !actively_kiting_sh && (stun_pst || ag_dist >= 5.2) {
+            if lan_dist <= 3.15 && no_imminent_attack {
+                return try_pickup_or_detour("pickup_lantern");
             }
-            return (PolicyAction::new(steer(lan_rx, lan_rz, 0.2), VerbAction::None), "return_to_lantern");
+            if lan_dist > 3.15 {
+                return (PolicyAction::new(steer(lan_rx, lan_rz, 0.2), VerbAction::None), "return_to_lantern");
+            }
         }
 
         // 12b. Proactive clean shadow-kite & kill!
         if let Some(sh) = shadows.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) {
-            if sh.atk && sh.atk_el <= 0.52 && sh.dist <= 4.15 {
-                let d = steer_ex(-sh.rx, -sh.rz, if ag_dist >= 6.8 { 0.2 } else { 2.0 }, 0.0);
-                return (PolicyAction::new(d, VerbAction::None), "evade_shadow");
-            }
             if sh.atk
                 && sh.atk_el >= 0.50
                 && sh.atk_el <= 0.66
@@ -914,7 +1115,7 @@ impl ScriptedBaseline {
                     self.drop_lantern_cd = 0.5;
                     return (PolicyAction::new(0, VerbAction::DropLantern), "drop_lantern_shadow");
                 }
-                if !holding_hambat && (stationary_lit || self.dropped_in_flight) {
+                if !holding_hambat && stationary_lit {
                     return (PolicyAction::new(0, VerbAction::EquipHambat), "equip_bat_sh");
                 }
                 if holding_hambat {

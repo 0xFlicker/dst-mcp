@@ -163,6 +163,7 @@ impl FlowerLight {
 pub struct GroundLantern {
     pub x: f32,
     pub z: f32,
+    pub lit: bool,
 }
 
 #[derive(Clone, Debug)]

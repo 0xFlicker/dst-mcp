@@ -251,16 +251,14 @@ impl SimReplay {
         s.push_str("],\"lights\":[");
         let mut first_l = true;
         if let Some(gl) = &p.ground_lantern {
-            if p.lantern_fuel > 0.0 {
-                s.push_str("{\"id\":\"lantern\",\"prefab\":\"lantern\",\"x\":");
-                fmt_f32(&mut s, gl.x);
-                s.push_str(",\"z\":");
-                fmt_f32(&mut s, gl.z);
-                s.push_str(",\"r\":");
-                fmt_f32(&mut s, p.lantern_radius());
-                s.push('}');
-                first_l = false;
-            }
+            s.push_str("{\"id\":\"lantern\",\"prefab\":\"lantern\",\"x\":");
+            fmt_f32(&mut s, gl.x);
+            s.push_str(",\"z\":");
+            fmt_f32(&mut s, gl.z);
+            s.push_str(",\"r\":");
+            fmt_f32(&mut s, if gl.lit && p.lantern_fuel > 0.0 { p.lantern_radius() } else { 0.0 });
+            s.push('}');
+            first_l = false;
         }
         for gt in &env.arena.ground_torches {
             if gt.fuel <= 0.0 {

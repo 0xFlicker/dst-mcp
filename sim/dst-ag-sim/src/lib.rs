@@ -47,6 +47,12 @@ impl Outcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingGroundAction {
+    PickupLantern,
+    RefuelLantern,
+}
+
 #[derive(Clone, Debug)]
 pub struct StepResult {
     pub obs: [f32; OBS_DIM],
@@ -100,6 +106,8 @@ pub struct ArenaEnv {
     pub pending_ag_target: bool,
     pub pending_shadow_target: Option<u32>,
     pub pending_spider_target: Option<u32>,
+    pub pending_ground_action: Option<PendingGroundAction>,
+    pub pending_ground_stall_ticks: u8,
     pub takeovers: u32, // Strictly 0 (no bot takeover or AFK kick ever exists)
     pub reward_damage_paid: f32,
 
@@ -169,6 +177,8 @@ impl ArenaEnv {
             pending_ag_target: false,
             pending_shadow_target: None,
             pending_spider_target: None,
+            pending_ground_action: None,
+            pending_ground_stall_ticks: 0,
             takeovers: 0,
             reward_damage_paid: 0.0,
             active_move_dir: 0,
@@ -274,6 +284,12 @@ impl ArenaEnv {
         mix_u64(self.pending_ag_target as u64);
         mix_u64(match self.pending_shadow_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
         mix_u64(match self.pending_spider_target { Some(id) => 1u64 << 32 | id as u64, None => 0 });
+        mix_u64(match self.pending_ground_action {
+            None => 0,
+            Some(PendingGroundAction::PickupLantern) => 1,
+            Some(PendingGroundAction::RefuelLantern) => 2,
+        });
+        mix_u64(self.pending_ground_stall_ticks as u64);
         match self.chest_spawn_tick {
             Some(tk) => {
                 mix_u64(1);
@@ -381,6 +397,9 @@ impl ArenaEnv {
             }
             Some(ShortActionKind::PickupTorch) => mix_u64(3),
             Some(ShortActionKind::OpenChest) => mix_u64(4),
+            Some(ShortActionKind::DropLantern) => mix_u64(5),
+            Some(ShortActionKind::PickupLantern) => mix_u64(6),
+            Some(ShortActionKind::Cancelled) => mix_u64(7),
         }
         mix_u64(p.short_action_ticks as u64);
         mix_u64(p.torch_skill as u64);
@@ -392,6 +411,7 @@ impl ArenaEnv {
         if let Some(gl) = &p.ground_lantern {
             mix_f32(&mut mix_u64, gl.x);
             mix_f32(&mut mix_u64, gl.z);
+            mix_u64(gl.lit as u64);
         }
         mix_u64(p.torch_fuels.len() as u64);
         for &tf in &p.torch_fuels {
@@ -666,67 +686,128 @@ impl ArenaEnv {
         self.active_move_dir = cmd.move_dir;
         self.player.last_verb = cmd.verb;
 
-        // Explicit movement always cancels pending target pursuit immediately (even during hit flinch),
-        // preserving the requested direction for post-flinch recovery. Cancellation of active craft/eat/
-        // short actions/swing recovery and immediate locomotion wait until flinch ends.
-        if cmd.move_dir != 0 {
-            self.pending_ag_target = false;
-            self.pending_shadow_target = None;
-            self.pending_spider_target = None;
-            if cmd.verb == VerbAction::None {
-                self.player.chain_armed = false;
-                self.player.next_swing_target = None;
+        let busy_at_arrival = self.player.is_busy();
+        let is_attack_verb = matches!(
+            cmd.verb,
+            VerbAction::AttackAg
+                | VerbAction::AttackNearestBeak
+                | VerbAction::AttackNearestCrawler
+                | VerbAction::AttackNearestSpider
+        );
+        let has_attack_target = match cmd.verb {
+            VerbAction::AttackAg => {
+                self.ag.state != AgState::Dead
+                    && dist(self.player.x, self.player.z, self.ag.x, self.ag.z) <= AG_OBS_RANGE
+                    && self
+                        .player
+                        .can_see_point(&self.arena, self.ag.fire_pos(), self.ag.x, self.ag.z)
             }
-            self.player.move_dir = cmd.move_dir;
-            if self.player.flinch_rem <= 0.0 {
-                if self.player.craft_kind.is_some() {
-                    self.player.craft_kind = None;
-                    self.player.craft_rem = 0.0;
-                }
-                if self.player.eat_kind.is_some() {
-                    self.player.eat_kind = None;
-                    self.player.eat_rem = 0.0;
-                }
-                if matches!(
-                    self.player.short_action,
-                    Some(ShortActionKind::RefuelLantern | ShortActionKind::PickupTorch | ShortActionKind::OpenChest)
-                ) && cmd.verb == VerbAction::None
-                {
-                    self.player.short_action = None;
-                    self.player.short_action_ticks = 0;
-                }
-                if self.player.swing_active && cmd.verb == VerbAction::None {
-                    self.player.exit_swing();
-                }
-                self.player.moving = true;
-            }
-        } else {
-            // Direction 0 (STOP/HOLD) always stops directional movement even when paired with a verb
-            // (e.g. `(0, EquipHambat)`). Pure STOP (`VerbAction::None`) additionally cancels pending
-            // pursuit and any queued chain follow-up.
-            self.player.move_dir = 0;
-            self.player.moving = false;
-            if cmd.verb == VerbAction::None {
+            VerbAction::AttackNearestBeak => self.find_nearest_shadow(true).is_some(),
+            VerbAction::AttackNearestCrawler => self.find_nearest_shadow(false).is_some(),
+            VerbAction::AttackNearestSpider => self.find_nearest_spider().is_some(),
+            _ => false,
+        };
+        // Match `modmain.lua`: `None`, `Equip*`, and target-missing `Attack*` fallback dispatch
+        // `DirectWalking` / `StopWalking`; targeted `Attack*` sends `StopWalking` + `LeftClick(ATTACK)`
+        // (never `DirectWalking`, even if rejected while busy!).
+        let dispatches_move = matches!(
+            cmd.verb,
+            VerbAction::None | VerbAction::EquipHambat | VerbAction::EquipLantern | VerbAction::EquipTorch
+        ) || (is_attack_verb && !has_attack_target);
+        let is_non_locomoting_verb = !is_attack_verb && !dispatches_move;
+
+        // Non-locomoting item/craft/eat/lantern/chest verbs preserve active movement, craft/eat,
+        // swing, and target pursuit when rejected at arrival; they stop movement and clear pursuit
+        // only once their arrival-time prerequisites pass (matching `modmain.lua:rl_commit_non_loco`).
+        if dispatches_move {
+            if cmd.move_dir != 0 {
+                // Explicit movement always cancels pending target pursuit immediately (even during hit flinch),
+                // preserving the requested direction for post-flinch recovery. Cancellation of active craft/eat/
+                // short actions/swing recovery and immediate locomotion wait until flinch ends.
                 self.pending_ag_target = false;
                 self.pending_shadow_target = None;
                 self.pending_spider_target = None;
-                self.player.chain_armed = false;
-                self.player.next_swing_target = None;
+                self.pending_ground_action = None;
+                self.pending_ground_stall_ticks = 0;
+                if cmd.verb == VerbAction::None {
+                    self.player.chain_armed = false;
+                    self.player.next_swing_target = None;
+                }
+                self.player.move_dir = cmd.move_dir;
+                if self.player.flinch_rem <= 0.0 {
+                    if self.player.craft_kind.is_some() {
+                        self.player.craft_kind = None;
+                        self.player.craft_rem = 0.0;
+                    }
+                    if self.player.eat_kind.is_some() {
+                        self.player.eat_kind = None;
+                        self.player.eat_rem = 0.0;
+                    }
+                    // Klei `PlayerController:DoDirectWalking` on the server (`ismastersim == true`,
+                    // where `CanLocomote()` returns true even while `"busy"`) calls `ClearBufferedAction()`,
+                    // clearing any in-flight `doshortaction` (but NOT `TossTorch` `throw_keep_equip`)
+                    // while `SGwilson` keeps Wilson `"busy"` until Frame 6 without performing the action.
+                    if matches!(
+                        self.player.short_action,
+                        Some(
+                            ShortActionKind::RefuelLantern
+                                | ShortActionKind::PickupTorch
+                                | ShortActionKind::OpenChest
+                                | ShortActionKind::DropLantern
+                                | ShortActionKind::PickupLantern
+                        )
+                    ) {
+                        self.player.short_action = Some(ShortActionKind::Cancelled);
+                    }
+                    // Klei `SGwilson.lua:locomote`: `DirectWalking` interrupts `"attack"` (no `"busy"` tag).
+                    if self.player.swing_active {
+                        self.player.exit_swing();
+                    }
+                    self.player.moving = true;
+                }
+            } else {
+                // Direction 0 (STOP/HOLD) always stops directional movement even when paired with a verb
+                // (e.g. `(0, EquipHambat)`). Pure STOP (`VerbAction::None`) additionally cancels pending
+                // pursuit and any queued chain follow-up.
+                self.player.move_dir = 0;
+                self.player.moving = false;
+                if cmd.verb == VerbAction::None {
+                    self.pending_ag_target = false;
+                    self.pending_shadow_target = None;
+                    self.pending_spider_target = None;
+                    // Match `modmain.lua`: ordinary `(0, None)` HOLD cancels PickupLantern
+                    // approach while allowing an in-progress ground-lantern RefuelLantern walk to finish.
+                    if self.pending_ground_action == Some(PendingGroundAction::PickupLantern) {
+                        self.pending_ground_action = None;
+                        self.pending_ground_stall_ticks = 0;
+                    }
+                    self.player.chain_armed = false;
+                    self.player.next_swing_target = None;
+                }
             }
+        } else if is_attack_verb && !busy_at_arrival {
+            // Targeted attack sends `StopWalking` (never `DirectWalking`) only when accepted;
+            // a rejected attack arriving while busy never clears a queued flinch dodge or pending refuel.
+            self.player.move_dir = 0;
+            self.player.moving = false;
         }
 
         if cmd.verb == VerbAction::None {
             return;
         }
-        // Any verb other than its matching attack cancels an earlier out-of-range pursuit.
-        if cmd.verb != VerbAction::AttackAg {
-            self.pending_ag_target = false;
-        }
-        if !matches!(cmd.verb, VerbAction::AttackNearestBeak | VerbAction::AttackNearestCrawler) {
-            self.pending_shadow_target = None;
-        }
-        if cmd.verb != VerbAction::AttackNearestSpider {
-            self.pending_spider_target = None;
+        // Any locomoting/accepted attack verb other than its matching attack cancels an earlier pursuit.
+        if dispatches_move || (is_attack_verb && !busy_at_arrival) {
+            if cmd.verb != VerbAction::AttackAg {
+                self.pending_ag_target = false;
+            }
+            if !matches!(cmd.verb, VerbAction::AttackNearestBeak | VerbAction::AttackNearestCrawler) {
+                self.pending_shadow_target = None;
+            }
+            if cmd.verb != VerbAction::AttackNearestSpider {
+                self.pending_spider_target = None;
+            }
+            self.pending_ground_action = None;
+            self.pending_ground_stall_ticks = 0;
         }
         self.total_verbs_issued += 1;
 
@@ -748,9 +829,12 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EquipHambat => {
-                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                if !busy_at_arrival
                     && self.player.has_hambat
+                    && self.player.hands != HandItem::Hambat
                 {
+                    // Klei `SGwilson.lua:attack`: `EventHandler("equip"/"unequip")` exits `"attack"` immediately.
+                    self.player.exit_swing();
                     self.player.hands = HandItem::Hambat;
                     true
                 } else {
@@ -758,10 +842,12 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EquipLantern => {
-                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                if !busy_at_arrival
                     && self.player.has_lantern_carried
                     && self.player.lantern_fuel > 0.0
+                    && self.player.hands != HandItem::Lantern
                 {
+                    self.player.exit_swing();
                     self.player.hands = HandItem::Lantern;
                     true
                 } else {
@@ -769,9 +855,11 @@ impl ArenaEnv {
                 }
             }
             VerbAction::EquipTorch => {
-                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                if !busy_at_arrival
                     && self.player.torch_cnt() > 0
+                    && self.player.hands != HandItem::Torch
                 {
+                    self.player.exit_swing();
                     self.player.hands = HandItem::Torch;
                     true
                 } else {
@@ -779,34 +867,61 @@ impl ArenaEnv {
                 }
             }
             VerbAction::DropLantern => {
-                if !matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. }))
+                if !busy_at_arrival
                     && self.player.has_lantern_carried
                     && self.player.ground_lantern.is_none()
                 {
-                    self.player.has_lantern_carried = false;
-                    self.player.ground_lantern = Some(GroundLantern {
-                        x: self.player.x,
-                        z: self.player.z,
-                    });
-                    if self.player.hands == HandItem::Lantern {
-                        self.player.hands = HandItem::None;
-                    }
+                    // Klei `inventory.lua:DropItemFromInvTile` + `SGwilson.lua:ActionHandler(ACTIONS.DROP)`
+                    // enters `doshortaction` (6 ticks busy, stops movement/pursuit, cancels any active swing).
+                    self.pending_ag_target = false;
+                    self.pending_shadow_target = None;
+                    self.pending_spider_target = None;
+                    self.pending_ground_action = None;
+                    self.pending_ground_stall_ticks = 0;
+                    self.player.exit_swing();
+                    self.player.moving = false;
+                    self.player.move_dir = 0;
+                    self.player.short_action = Some(ShortActionKind::DropLantern);
+                    self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
                     true
                 } else {
                     false
                 }
             }
             VerbAction::PickupLantern => {
-                if matches!(self.player.short_action, Some(ShortActionKind::TossTorch { .. })) {
-                    false
-                } else if let Some(gl) = &self.player.ground_lantern {
-                    if dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2 {
-                        self.player.ground_lantern = None;
-                        self.player.has_lantern_carried = true;
-                        true
+                let ag_fire = self.ag.fire_pos();
+                if !busy_at_arrival
+                    && self.player.ground_lantern.as_ref().map_or(false, |gl| {
+                        dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2
+                            && self.player.can_see_point(&self.arena, ag_fire, gl.x, gl.z)
+                    })
+                {
+                    // Klei `LeftClick(PICKUP)`: stop any prior directional walk and walk into native
+                    // interact reach (<= 1.2u) before entering 6-tick busy `doshortaction`.
+                    self.pending_ag_target = false;
+                    self.pending_shadow_target = None;
+                    self.pending_spider_target = None;
+                    self.player.exit_swing();
+                    self.player.moving = false;
+                    self.player.move_dir = 0;
+                    let d_gl = self
+                        .player
+                        .ground_lantern
+                        .as_ref()
+                        .map(|gl| dist(self.player.x, self.player.z, gl.x, gl.z))
+                        .unwrap_or(99.0);
+                    if d_gl <= 1.2 {
+                        self.pending_ground_action = None;
+                        self.pending_ground_stall_ticks = 0;
+                        self.player.short_action = Some(ShortActionKind::PickupLantern);
+                        self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
                     } else {
-                        false
+                        if self.pending_ground_action != Some(PendingGroundAction::PickupLantern) {
+                            self.pending_ground_stall_ticks = 0;
+                        }
+                        self.pending_ground_action = Some(PendingGroundAction::PickupLantern);
                     }
+                    true
                 } else {
                     false
                 }
@@ -856,11 +971,19 @@ impl ArenaEnv {
                 }
             }
             VerbAction::RefuelLantern => {
-                let near_gl = self
-                    .player
-                    .ground_lantern
-                    .as_ref()
-                    .map_or(false, |gl| dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2);
+                let ag_fire = self.ag.fire_pos();
+                // Match live executor + obs.rs: ground refueling requires a lit ground lantern with
+                // >= 1.5% fuel (`LANTERN_GROUND_REFUEL_MIN_SECS = 7.02s`) so it cannot burn out
+                // during the approach or doshortaction animation.
+                let gl_vis_dist = self.player.ground_lantern.as_ref().and_then(|gl| {
+                    let d = dist(self.player.x, self.player.z, gl.x, gl.z);
+                    (gl.lit
+                        && self.player.lantern_fuel >= LANTERN_GROUND_REFUEL_MIN_SECS
+                        && d <= 3.2
+                        && self.player.can_see_point(&self.arena, ag_fire, gl.x, gl.z))
+                    .then_some(d)
+                });
+                let near_gl = gl_vis_dist.is_some();
                 if !self.player.is_busy()
                     && !self.player.swing_active
                     && self.player.bulb_cnt > 0
@@ -869,8 +992,17 @@ impl ArenaEnv {
                 {
                     self.player.moving = false;
                     self.player.move_dir = 0;
-                    self.player.short_action = Some(ShortActionKind::RefuelLantern);
-                    self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
+                    if self.player.has_lantern_carried || gl_vis_dist.unwrap_or(99.0) <= 1.15 {
+                        self.pending_ground_action = None;
+                        self.pending_ground_stall_ticks = 0;
+                        self.player.short_action = Some(ShortActionKind::RefuelLantern);
+                        self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
+                    } else {
+                        if self.pending_ground_action != Some(PendingGroundAction::RefuelLantern) {
+                            self.pending_ground_stall_ticks = 0;
+                        }
+                        self.pending_ground_action = Some(PendingGroundAction::RefuelLantern);
+                    }
                     true
                 } else {
                     false
@@ -948,6 +1080,15 @@ impl ArenaEnv {
         };
         if ok {
             self.total_verbs_ok += 1;
+            if is_non_locomoting_verb {
+                self.pending_ag_target = false;
+                self.pending_shadow_target = None;
+                self.pending_spider_target = None;
+                if !matches!(cmd.verb, VerbAction::PickupLantern | VerbAction::RefuelLantern) {
+                    self.pending_ground_action = None;
+                    self.pending_ground_stall_ticks = 0;
+                }
+            }
         }
     }
 
@@ -1092,7 +1233,7 @@ impl ArenaEnv {
                 match done_act {
                     ShortActionKind::RefuelLantern => {
                         let near_gl = self.player.ground_lantern.as_ref().map_or(false, |gl| {
-                            dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2
+                            gl.lit && dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2
                         });
                         if self.player.bulb_cnt > 0
                             && self.player.lantern_fuel < LANTERN_FULL_SECS - 1.0
@@ -1158,6 +1299,28 @@ impl ArenaEnv {
                             self.chest_opened = true;
                         }
                     }
+                    ShortActionKind::DropLantern => {
+                        if self.player.has_lantern_carried && self.player.ground_lantern.is_none() {
+                            self.player.has_lantern_carried = false;
+                            self.player.ground_lantern = Some(GroundLantern {
+                                x: self.player.x,
+                                z: self.player.z,
+                                lit: self.player.lantern_fuel > 0.0,
+                            });
+                            if self.player.hands == HandItem::Lantern {
+                                self.player.hands = HandItem::None;
+                            }
+                        }
+                    }
+                    ShortActionKind::PickupLantern => {
+                        if let Some(gl) = &self.player.ground_lantern {
+                            if dist(self.player.x, self.player.z, gl.x, gl.z) <= 3.2 {
+                                self.player.ground_lantern = None;
+                                self.player.has_lantern_carried = true;
+                            }
+                        }
+                    }
+                    ShortActionKind::Cancelled => {}
                 }
             }
         }
@@ -1166,6 +1329,11 @@ impl ArenaEnv {
         self.arena.tick_ground_torches(DT);
 
         // 1. Player movement (6.0 u/s) if not busy/flinching/swinging.
+        if self.player.flinch_rem > 0.0 && self.pending_ground_action.is_some() {
+            self.pending_ground_action = None;
+            self.pending_ground_stall_ticks = 0;
+            self.player.moving = false;
+        }
         let prev_px = self.player.x;
         let prev_pz = self.player.z;
         if !self.player.dead && !self.player.is_busy() && !self.player.swing_active {
@@ -1224,6 +1392,47 @@ impl ArenaEnv {
                     self.pending_spider_target = None;
                     None
                 }
+            } else if let Some(ga) = self.pending_ground_action {
+                let can_continue = match ga {
+                    PendingGroundAction::PickupLantern => !self.player.has_lantern_carried,
+                    PendingGroundAction::RefuelLantern => {
+                        !self.player.has_lantern_carried
+                            && self.player.bulb_cnt > 0
+                            && self.player.lantern_fuel < LANTERN_FULL_SECS - 1.0
+                            && self.player.ground_lantern.as_ref().map_or(false, |gl| gl.lit)
+                    }
+                };
+                let reach = match ga {
+                    PendingGroundAction::PickupLantern => 1.2,
+                    PendingGroundAction::RefuelLantern => 1.15,
+                };
+                if let Some(gl) = self.player.ground_lantern.clone().filter(|_| can_continue) {
+                    let gd = dist(self.player.x, self.player.z, gl.x, gl.z);
+                    if gd > 3.5 {
+                        self.pending_ground_action = None;
+                        self.pending_ground_stall_ticks = 0;
+                        self.player.moving = false;
+                        None
+                    } else if gd <= reach {
+                        self.pending_ground_action = None;
+                        self.pending_ground_stall_ticks = 0;
+                        self.player.moving = false;
+                        self.player.move_dir = 0;
+                        self.player.short_action = Some(match ga {
+                            PendingGroundAction::PickupLantern => ShortActionKind::PickupLantern,
+                            PendingGroundAction::RefuelLantern => ShortActionKind::RefuelLantern,
+                        });
+                        self.player.short_action_ticks = WILSON_SHORT_ACTION_TICKS;
+                        None
+                    } else {
+                        Some(((gl.x - self.player.x) / gd, (gl.z - self.player.z) / gd))
+                    }
+                } else {
+                    self.pending_ground_action = None;
+                    self.pending_ground_stall_ticks = 0;
+                    self.player.moving = false;
+                    None
+                }
             } else if self.player.moving || self.player.move_dir != 0 {
                 PolicyAction::move_vec(self.player.move_dir)
             } else {
@@ -1254,6 +1463,18 @@ impl ArenaEnv {
                 self.player.z = nz;
                 self.player.rot_rad = uz.atan2(ux);
                 self.player.moving = true;
+                if self.pending_ground_action.is_some() {
+                    if dist(prev_px, prev_pz, nx, nz) < 0.05 {
+                        self.pending_ground_stall_ticks = self.pending_ground_stall_ticks.saturating_add(1);
+                        if self.pending_ground_stall_ticks >= 6 {
+                            self.pending_ground_action = None;
+                            self.pending_ground_stall_ticks = 0;
+                            self.player.moving = false;
+                        }
+                    } else {
+                        self.pending_ground_stall_ticks = 0;
+                    }
+                }
             }
         }
         self.player.vx = (self.player.x - prev_px) / DT;
@@ -1294,7 +1515,7 @@ impl ArenaEnv {
             }
         }
         if let Some(gl) = &self.player.ground_lantern {
-            if self.player.lantern_fuel > 0.0 {
+            if gl.lit && self.player.lantern_fuel > 0.0 {
                 ext_lights.push((gl.x, gl.z, self.player.lantern_radius()));
             }
         }

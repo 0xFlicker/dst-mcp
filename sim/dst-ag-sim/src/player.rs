@@ -33,6 +33,11 @@ pub enum ShortActionKind {
     },
     PickupTorch,
     OpenChest,
+    DropLantern,
+    PickupLantern,
+    /// Klei server `DoDirectWalking` called `ClearBufferedAction()` during `doshortaction`
+    /// Frames 0..6: Wilson stays `"busy"` until Frame 6, then exits without performing the action.
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,7 +390,10 @@ impl Player {
                 ShortActionKind::TossTorch { .. } => "throw",
                 ShortActionKind::RefuelLantern
                 | ShortActionKind::PickupTorch
-                | ShortActionKind::OpenChest => "doshortaction",
+                | ShortActionKind::OpenChest
+                | ShortActionKind::DropLantern
+                | ShortActionKind::PickupLantern
+                | ShortActionKind::Cancelled => "doshortaction",
             }
         } else if self.swing_active {
             if self.swing_timer < 4.0 / 30.0 {
@@ -452,7 +460,7 @@ impl Player {
             }
         }
         if let Some(gl) = &self.ground_lantern {
-            if self.lantern_fuel > 0.0 && dist(tx, tz, gl.x, gl.z) <= self.lantern_radius() + 0.5 {
+            if gl.lit && self.lantern_fuel > 0.0 && dist(tx, tz, gl.x, gl.z) <= self.lantern_radius() + 0.5 {
                 return true;
             }
         }
@@ -529,7 +537,7 @@ impl Player {
             }
         }
         if let Some(gl) = &self.ground_lantern {
-            if self.lantern_fuel > 0.0 {
+            if gl.lit && self.lantern_fuel > 0.0 {
                 let d = dist(self.x, self.z, gl.x, gl.z);
                 let lr = self.lantern_radius();
                 if d <= lr {
@@ -565,10 +573,17 @@ impl Player {
         if self.has_hambat {
             self.hambat_freshness = (self.hambat_freshness - dt / HAMBAT_SPOIL_SECS).max(0.0);
         }
-        // Lantern fuel burns while carried equipped OR lit on the ground.
-        if (self.hands == HandItem::Lantern && self.has_lantern_carried) || self.ground_lantern.is_some() {
+        // Lantern fuel burns while carried equipped OR lit on the ground (`mininglantern.lua:nofuel`
+        // calls `turnoff`, and `ontakefuel` leaves an unlit ground lantern off until equipped/re-dropped).
+        let ground_lit = self.ground_lantern.as_ref().map_or(false, |gl| gl.lit);
+        if (self.hands == HandItem::Lantern && self.has_lantern_carried) || ground_lit {
             if self.lantern_fuel > 0.0 {
                 self.lantern_fuel = (self.lantern_fuel - dt).max(0.0);
+            }
+            if self.lantern_fuel <= 0.0 {
+                if let Some(gl) = &mut self.ground_lantern {
+                    gl.lit = false;
+                }
             }
         }
         // Torch fuel burns while equipped (per-torch inventory fuel conservation).

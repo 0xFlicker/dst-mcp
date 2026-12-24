@@ -1,5 +1,36 @@
 # Fresh-context handoff: DST MCP
 
+## `rev 8` Swing-Cancel / `doshortaction` Parity, Adapter `0.19.66` & Honest `rev 8` `GRU-256` Baseline (December 24, 2026)
+
+**Live Trial #7 surfaced a major sim-to-real gap (`26.9%` of swings aborted pre-Frame-8 by `rev 7`'s mid-swing hand-swap exploit). Fixed in `SIM_SEMANTICS_REV = 8` + adapter `0.19.66` with `mod/scripts/dst_mcp/combat.lua` completely untouched (`SHA-256 = 53f0e02f5675beea...`).**
+
+### Verified Code & Environment State
+
+- **Revision:** `main` above base `ac3f48f`, adapter **`0.19.66`** installed locally (`mod/modmain.lua` SHA-256 `9b0b083feb832bc3951c7811eb7bcac98d6bf0d1b2945dcbbfdd0c5842537044`; `mod/scripts/dst_mcp/combat.lua` untouched). Note: live Steam DST Trial #7 ran on `0.19.65`; live verification of `0.19.66` + honest `rev 8` `GRU-256` checkpoints is pending the next live trial.
+- **Verified `rev 8` Simulator Physics & Mask Parity ([sim/dst-ag-sim](../sim/dst-ag-sim)):**
+  - `SIM_SEMANTICS_REV = 8`, `engine_fingerprint = 0xbc80_eef1_c133_a49e`, `obs_schema_hash = 0x1450_6574_103c_945d` (unchanged).
+  - Klei `SGwilson` + `PlayerController` parity: mid-swing `Equip*` / `DirectWalking` / `DropLantern` / `PickupLantern` cancel active swings (`exit_swing()`); `DropLantern` / `PickupLantern` execute 6-tick `doshortaction` and cancel cleanly into `ShortActionKind::Cancelled` on `DirectWalking`; busy rejected targeted attacks preserve queued flinch dodge `move_dir`; `GroundLantern.lit: bool` modeled separately from fuel (`mininglantern.lua:ontakefuel`), requiring a lit ground lantern with `>= 1.5%` (`7.02s`) burn margin for ground refuels (below `1.5%`, pick up and refuel in inventory). Verified by `truth_gate_22_rev8_swing_cancel_and_doshortaction`.
+- **Adapter `0.19.66`, Dataset & Viewer Hardening:**
+  - [mod/modmain.lua](../mod/modmain.lua): Reads child `lanternlight` `Light:GetRadius()` for ground lanterns (`mininglantern.lua`), decoupled `pending_refuel` receipt verified strictly from replicated `percentused` / `lanternlight` radius (`ADDWETFUEL` for wet bulbs), monotonic `move_hold_req_id` freshness guard (drops stale pipelined HTTP replies while letting fresh post-dispatch dodges execute immediately), same-item post-toss `restore_hands` attack gating, and clean movement/refuel retirement on activation replacement.
+  - [sim/train/dataset.py](../sim/train/dataset.py): Matches `0.19.66` lantern radius/visibility/fuel masking and decodes `ControllerUseItemOnItemFromInvTile` / `ControllerUseItemOnSceneFromInvTile` + `ADDWETFUEL` refuel labels.
+  - [sim/train/ppo.py](../sim/train/ppo.py) / [sim/train/distill_gru.py](../sim/train/distill_gru.py): Persists `target_kl` & `spider_frac` on resume, preserves clipped critic loss on KL early-stop, and warm-starts full `student.actor` on matching arch/hidden_dim.
+  - [sim/viewer/index.html](../sim/viewer/index.html): Renders unlit (`r === 0`) ground lanterns dimmed with zero light halo.
+- **Full Automated Test Suites (ALL PASSING on native Windows PC + RTX 3070):**
+  - **Rust release (`cargo build --release && cargo test --release`):** **22/22 passed** (3 lib + 2 parity + 17 truth_gate).
+  - **Python + CUDA (`unittest discover -s sim/train`):** **34/34 passed** (`torch 2.14.1+cu126`, CUDA True on RTX 3070).
+  - **Node + Installed-Game Lua (`npm test`):** **732 passed, 0 failed, 2 expected Windows symlink skips** (all 31 test files including `demo-record.test.mjs` 6/6 and `mod-gameplay.lua`).
+
+### Live Trial #7 Autopsy & Honest `rev 8` `GRU-256` Training Ledger
+
+- **Live Trial #7 (`.local/human-demos/rl-gru256-h2-trial-01.jsonl`, `gru256_v7_horizon_r2/best.pt`, adapter `0.19.65`, Lag Comp OFF, `combat.lua` disarmed):**
+  - `375.6s`, `5,635` frames, `1,793` RPCs, `24` P1 stuns, `156` swings (`117` hambat, `38` torch, `1` bare-handed), outcome `wilson_died` (**0 live RL kills yet** across Trials #1–#7).
+  - Root-cause finding: **`42/156` (`26.9%`) swings aborted `<0.27s` (pre-Frame-8)** because `rev 7` allowed mid-swing `EquipHambat`/`EquipLantern` swaps without cancelling the swing -> fixed in `rev 8`.
+- **`gru256_v8_dagger_ppo_r2` (`160.2M` steps on RTX 3070, `upd 611/611`, evaluated on final `rev 8` DLL, `n=100` Day 9.74 Val @ 200ms RTT, `0.00%` takeover):**
+  - **Overall:** `0.0%` Win / **`2.0%` AG Kill** (`4.0%` Spiders=OFF, `0.0%` Spiders=ON) / **`94.0%` Phase 2** (`98.0%` Spiders=ON, `90.0%` Spiders=OFF) / **`6,092` mean AG dmg (`max = 10,001`)** / `319.8s` mean_t / `86.2%` action_ok.
+  - **Diagnostics for `r3` push:** Strong AG defense (`2.03` AG hits/ep, `16.0` col_stuns, `7.3` leap_stuns, `0.12` Charlie hits, `3.54` spare hats, `71%` lantern), bottlenecked by Phase-2 chip damage (`11.58` shadow hits, `5.30` tentacle hits, `0.0` shadow kills, `DROP_LANTERN`/`TOSS_TORCH` unused).
+
+---
+
 ## Live Sim-to-Real RL Policy Bridge, `rev 7` Fire-Damage Fix & RTX 3070 `GRU-256` Push (December 23, 2026)
 
 **Both Windows PC goals completed through live Steam DST verification and multi-pass Codex code review, with `mod/scripts/dst_mcp/combat.lua` completely untouched (`SHA-256 = 53f0e02f5675beea...`).**

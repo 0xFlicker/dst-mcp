@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.65"
+local adapter_version = "0.19.66"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -4481,6 +4481,37 @@ do
             demo_rec.flushing = false
         end, "POST", payload)
     end
+    local function is_closer_ent(d2, ent, best_d2, best_ent)
+        if best_ent == nil then return true end
+        if math.abs(d2 - best_d2) > 1e-6 then return d2 < best_d2 end
+        return (tonumber(ent.GUID) or 0) < (tonumber(best_ent.GUID) or 0)
+    end
+    local function read_light_radius(l)
+        if not l then return 0 end
+        if l.IsEnabled and not l:IsEnabled() then return 0 end
+        if l.GetRadius then return l:GetRadius() or 0 end
+        if l.GetCalculatedRadius then return l:GetCalculatedRadius() or 0 end
+        return 0
+    end
+    local function lantern_light_radius(gl, ents)
+        if not gl or not gl:IsValid() then return 0 end
+        local best = read_light_radius(gl.Light)
+        local list = ents
+        if not list and gl.Transform then
+            local gx, _, gz = gl.Transform:GetWorldPosition()
+            list = G.TheSim:FindEntities(gx, 0, gz, 1.5)
+        end
+        for _, e in ipairs(list or {}) do
+            if e and e:IsValid() and e.prefab == "lanternlight" and e.Light then
+                local par = e.entity and e.entity.GetParent and e.entity:GetParent()
+                if par == gl then
+                    local r = read_light_radius(e.Light)
+                    if r > best then best = r end
+                end
+            end
+        end
+        return best
+    end
     local function build_arena_frame(lc, rpcs, frame_seq)
         local player = G.ThePlayer
         if not player or not player:IsValid() or not player.Transform then return nil end
@@ -4491,13 +4522,16 @@ do
         local hands = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.HANDS]
         local head = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.HEAD]
         local body = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.BODY]
-        local hambat_pct, lantern_pct, hat_cnt = nil, nil, 0
+        local hambat_pct, lantern_pct, carried_lantern_id, hat_cnt = nil, nil, nil, 0
         for _, item in ipairs(inv_data.items or {}) do
             if item.prefab == "footballhat" then hat_cnt = hat_cnt + (item.count or 1)
             elseif item.prefab == "hambat" then
                 local hpct = item.perish_percent or item.percent
                 if hpct and (not hambat_pct or hpct > hambat_pct) then hambat_pct = hpct end
-            elseif item.prefab == "lantern" and (not lantern_pct or (item.percent or 0) > lantern_pct) then lantern_pct = item.percent end
+            elseif item.prefab == "lantern" and (not lantern_pct or (item.percent or 0) > lantern_pct) then
+                lantern_pct = item.percent
+                carried_lantern_id = item.item_id
+            end
         end
         local panim, pframe = detect_anim(player, player_anims)
         local ctrl = player.components and player.components.playercontroller
@@ -4516,6 +4550,7 @@ do
             head = head and head.prefab or nil, head_pct = head and r2(head.percent) or nil,
             body = body and body.prefab or nil,
             hats = hat_cnt, hambat_pct = r2(hambat_pct), lantern_pct = r2(lantern_pct),
+            has_lantern = (carried_lantern_id ~= nil) or (hands and hands.prefab == "lantern") == true,
             torch_cnt = counts.torch or 0, glow_cnt = counts.wormlight_lesser or 0,
             blue_cnt = counts.blue_cap or 0, bulb_cnt = counts.lightbulb or 0,
             grass_cnt = counts.cutgrass or 0, rope_cnt = counts.rope or 0,
@@ -4524,8 +4559,10 @@ do
         }
         local ag_rec, pillars, shadows, tentacles, lights, loot = nil, {}, {}, {}, {}, {}
         local combat_rep = player.replica and player.replica.combat
-        local ground_lantern_r = nil
-        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 48)) do
+        local vis_lan_ent, vis_lan_r, vis_lan_d2 = nil, nil, math.huge
+        local any_lan_ent, any_lan_r, any_lan_d2 = nil, nil, math.huge
+        local nearby_ents = G.TheSim:FindEntities(px, 0, pz, 48)
+        for _, ent in ipairs(nearby_ents) do
             if ent and ent:IsValid() and ent ~= player and not ent:HasTag("INLIMBO") and ent.Transform then
                 local pr = ent.prefab
                 if pr == "minotaur" then
@@ -4562,10 +4599,28 @@ do
                     }
                 elseif pr == "lantern" or pr == "torch" or pr == "flower_cave" or pr == "flower_cave_double" or pr == "flower_cave_triple" then
                     local ex, _, ez = ent.Transform:GetWorldPosition()
-                    local lr = ent.Light and ent.Light.GetCalculatedRadius and r2(ent.Light:GetCalculatedRadius()) or nil
-                    if pr == "lantern" then ground_lantern_r = lr end
+                    local lr
+                    if pr == "lantern" then
+                        local raw_lr = lantern_light_radius(ent, nearby_ents)
+                        lr = r2(raw_lr)
+                        local ld2 = (ex - px)^2 + (ez - pz)^2
+                        local seen = not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true
+                        if seen and is_closer_ent(ld2, ent, vis_lan_d2, vis_lan_ent) then
+                            vis_lan_d2 = ld2
+                            vis_lan_ent = ent
+                            vis_lan_r = raw_lr
+                        end
+                        if is_closer_ent(ld2, ent, any_lan_d2, any_lan_ent) then
+                            any_lan_d2 = ld2
+                            any_lan_ent = ent
+                            any_lan_r = raw_lr
+                        end
+                    else
+                        lr = ent.Light and ent.Light.GetCalculatedRadius and r2(ent.Light:GetCalculatedRadius()) or nil
+                    end
                     if pr == "lantern" or (pr == "torch" and (ent:HasTag("fire") or (lr and lr > 0.5))) or (lr and lr > 0.5) then
                         local rec = {id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez), r = lr}
+                        if pr == "lantern" then rec.vis = (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true) end
                         if pr == "torch" then rec.landed = not ent:HasTag("FX") end
                         lights[#lights + 1] = rec
                     end
@@ -4575,19 +4630,22 @@ do
                 end
             end
         end
+        local ground_lantern_r = vis_lan_ent ~= nil and vis_lan_r or any_lan_r
+        local ground_lantern_id = vis_lan_ent ~= nil and tostring(vis_lan_ent.GUID) or (any_lan_ent ~= nil and tostring(any_lan_ent.GUID) or nil)
         -- Mirror obs.rs:165 when lantern is dropped on the ground: keep client-visible fuel estimate
         -- (derived from its visible light radius Lerp(3,5,pct) or last carried pct decayed at 1/468 s)
         -- and refresh immediately if visible radius jumps up (e.g. after ground refueling).
         if p_rec.lantern_pct ~= nil then
+            demo_rec.last_lantern_id = carried_lantern_id
             demo_rec.last_lantern_pct = p_rec.lantern_pct
             demo_rec.last_lantern_t = now()
         elseif ground_lantern_r ~= nil then
             local est = nil
             if ground_lantern_r > 0.5 then
                 local rad_est = math.max(0.01, math.min(1, (ground_lantern_r - 3) / 2))
-                if demo_rec.last_lantern_pct and demo_rec.last_lantern_t then
+                if demo_rec.last_lantern_id == ground_lantern_id and demo_rec.last_lantern_pct and demo_rec.last_lantern_t then
                     local decayed = math.max(0.01, demo_rec.last_lantern_pct - math.max(0, now() - demo_rec.last_lantern_t) / 468)
-                    if rad_est > decayed + 0.05 then
+                    if rad_est > decayed + 0.05 or (rad_est >= 0.995 and decayed < 0.995) then
                         demo_rec.last_lantern_pct = rad_est
                         demo_rec.last_lantern_t = now()
                         est = rad_est
@@ -4595,16 +4653,21 @@ do
                         est = decayed
                     end
                 else
+                    demo_rec.last_lantern_id = ground_lantern_id
                     demo_rec.last_lantern_pct = rad_est
                     demo_rec.last_lantern_t = now()
                     est = rad_est
                 end
             else
+                est = 0
+                demo_rec.last_lantern_id = ground_lantern_id
                 demo_rec.last_lantern_pct = 0
                 demo_rec.last_lantern_t = now()
-                est = 0
             end
             p_rec.lantern_pct = r2(est)
+        end
+        if ground_lantern_id ~= nil then
+            p_rec.lantern_id = ground_lantern_id
         end
         local world = G.TheWorld
         local day = world and world.state and world.state.cycles and r2(world.state.cycles + 1 + (world.state.time or 0)) or nil
@@ -4690,13 +4753,32 @@ do
         if allow_equipped and inv.GetEquips then for _, it in pairs(inv:GetEquips() or {}) do consider(it) end end
         return best
     end
+    local function rl_mark_refuel_superseded(t)
+        local pr = rl_policy.pending_refuel
+        if pr and not pr.superseded then
+            pr.superseded = true
+            pr.deadline = math.min(pr.deadline or (t + 0.6), t + 0.6)
+        end
+    end
+    local function rl_clear_pursuit(keep_flag)
+        if rl_policy.pursuing_verb == 13 then
+            rl_mark_refuel_superseded(now())
+        end
+        if not keep_flag then rl_policy.pursuing = false end
+        rl_policy.pursuing_id = nil
+        rl_policy.pursuing_verb = nil
+        rl_policy.pursuing_target = nil
+        rl_policy.pursuing_deadline = nil
+    end
     local function rl_find_nearest(px, pz, max_r, pred)
         local best, best_d2 = nil, max_r * max_r
         for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, max_r)) do
             if ent and ent:IsValid() and not ent:HasTag("INLIMBO") and ent.Transform and pred(ent) then
                 local ex, _, ez = ent.Transform:GetWorldPosition()
                 local d2 = (ex - px)^2 + (ez - pz)^2
-                if d2 <= best_d2 then best, best_d2 = ent, d2 end
+                if d2 <= max_r * max_r and is_closer_ent(d2, ent, best_d2, best) then
+                    best, best_d2 = ent, d2
+                end
             end
         end
         return best
@@ -4706,7 +4788,7 @@ do
             G.SendRPCToServer(G.RPC.StopControl, G.CONTROL_ATTACK)
         end
     end
-    local function rl_release_movement()
+    local function rl_release_movement(clear_restore)
         local had_motion = rl_policy.last_move ~= 0 or rl_policy.pursuing or rl_policy.pending_toss ~= nil
         local was_pursuing = rl_policy.pursuing
         if had_motion and lifecycle() == "in_game" and G.SendRPCToServer and G.RPC then
@@ -4718,16 +4800,32 @@ do
                 pcall(G.SendRPCToServer, G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
             end
         end
+        if not clear_restore and rl_policy.pending_toss then
+            local prev_h = rl_policy.pending_toss.prev_hands
+            if prev_h == "hambat" or prev_h == "lantern" then
+                local t = now()
+                rl_policy.restore_hands = {prefab = prev_h, after = t, toss_confirm_by = t, attempts = 0}
+            end
+        end
         rl_policy.last_move = 0
-        rl_policy.pursuing = false
-        rl_policy.pursuing_id = nil
-        rl_policy.pursuing_verb = nil
+        rl_clear_pursuit()
         rl_policy.pending_toss = nil
+        if clear_restore then
+            rl_policy.restore_hands = nil
+        end
     end
-    local function rl_apply_move(player, px, pz, move, dx, dz)
+    local function rl_apply_move(player, px, pz, move, dx, dz, req_id)
+        -- Ignore stale pipelined movement captured before a drop/eat/craft/refuel/pickup/chest dispatch
+        -- (ordered by monotonic request ID so same-tick and >300ms delayed pre-dispatch replies cannot
+        -- cancel the action), while letting fresh post-dispatch dodges execute immediately.
+        if req_id and rl_policy.move_hold_req_id and req_id <= rl_policy.move_hold_req_id then
+            return
+        end
+        if move and move > 0 then
+            rl_policy.action_hold_until = 0
+        end
         rl_release_attack()
-        rl_policy.pursuing_id = nil
-        rl_policy.pursuing_verb = nil
+        rl_clear_pursuit(true)
         if move and move > 0 and type(dx) == "number" and type(dz) == "number" then
             if rl_policy.last_move ~= move or rl_policy.pursuing or not player:HasTag("moving") then
                 G.SendRPCToServer(G.RPC.DirectWalking, dx, dz)
@@ -4751,7 +4849,7 @@ do
         rl_policy.verb_cd[verb] = t + cd
         return true
     end
-    local function rl_execute(resp)
+    local function rl_execute(resp, req_id)
         if not rl_policy.active or type(resp) ~= "table" or resp.ok ~= true or resp.active ~= true then return end
         if lifecycle() ~= "in_game" or active or (combat and combat.encounter) then return end
         local player = G.ThePlayer
@@ -4767,6 +4865,61 @@ do
         local head = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD)
         local active_item = inv.GetActiveItem and inv:GetActiveItem()
 
+        -- Reconcile any in-flight carried or ground lantern refuel strictly from replicated lantern
+        -- evidence (percentused for carried, child lanternlight radius for lit ground). Ambiguous
+        -- lightbulb losses (e.g. spoilage or unobservable unlit ground refuels) stay pending until
+        -- the bounded deadline rather than being treated as verified fuel gains.
+        if rl_policy.pending_refuel then
+            local pr = rl_policy.pending_refuel
+            local verified = false
+            local gone = false
+            local extinguished = false
+            local ptgt = pr.target
+            if pr.kind == "carried" then
+                if not ptgt or not ptgt:IsValid() then
+                    gone = true
+                else
+                    local cl = ptgt.replica and ptgt.replica.inventoryitem and ptgt.replica.inventoryitem.classified
+                    local pct = cl and cl.percentused and cl.percentused:value()
+                    local cur_pct = (pct ~= nil and pct ~= 255) and (pct / 100) or nil
+                    verified = cur_pct ~= nil and pr.pct0 ~= nil and cur_pct > pr.pct0 + 0.005
+                end
+            else
+                if not ptgt or not ptgt:IsValid() or ptgt:HasTag("INLIMBO") then
+                    gone = true
+                else
+                    local cur_r = lantern_light_radius(ptgt)
+                    if cur_r <= 0.5 then
+                        -- Ground lantern extinguished mid-approach: cancel the refuel walk immediately
+                        -- so the policy can pick it up instead of spending a bulb on an unlit lantern.
+                        extinguished = true
+                    else
+                        verified = cur_r > (pr.r0 or 0) + 0.01
+                    end
+                end
+            end
+
+            local expired = pr.deadline and t >= pr.deadline and not busy
+            if ((verified or gone or extinguished) and not busy) or expired then
+                if verified and not busy then
+                    rl_policy.refuel_completed_req_id = rl_policy.req_id
+                    rl_policy.verb_cd[13] = math.max(rl_policy.verb_cd[13] or 0, t + 0.15)
+                elseif (extinguished or expired) and not pr.superseded and pr.kind == "ground" and rl_policy.pursuing and rl_policy.pursuing_verb == 13 then
+                    if not extinguished then
+                        rl_policy.verb_cd[13] = math.max(rl_policy.verb_cd[13] or 0, t + 1.0)
+                    end
+                    G.SendRPCToServer(G.RPC.StopWalking)
+                    if G.ACTIONS and G.ACTIONS.WALKTO then
+                        G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+                    end
+                end
+                rl_policy.pending_refuel = nil
+                if rl_policy.pursuing and rl_policy.pursuing_verb == 13 then
+                    rl_clear_pursuit()
+                end
+            end
+        end
+
         -- Crafting with a full inventory overflows onto the cursor (`active_item`) in DST, which blocks
         -- LeftClick(ATTACK) and inventory RPCs until cleared. Return (or equip bare-head helmet) immediately!
         if active_item then
@@ -4778,7 +4931,7 @@ do
                 end
                 rl_policy.active_clear_cd = t + 0.30
             end
-            rl_apply_move(player, px, pz, tonumber(resp.move) or 0, tonumber(resp.move_dx) or 0, tonumber(resp.move_dz) or 0)
+            rl_apply_move(player, px, pz, tonumber(resp.move) or 0, tonumber(resp.move_dx) or 0, tonumber(resp.move_dz) or 0, req_id)
             return
         end
 
@@ -4795,12 +4948,19 @@ do
         if rl_policy.pending_toss then
             local pt = rl_policy.pending_toss
             if t > pt.expire then
+                if (pt.prev_hands == "hambat" or pt.prev_hands == "lantern")
+                    and (not hands or hands.prefab == "torch") then
+                    rl_policy.restore_hands = {prefab = pt.prev_hands, after = t, toss_confirm_by = t, attempts = 0}
+                end
                 rl_policy.pending_toss = nil
             elseif hands and hands.prefab == "torch" and not busy and G.ACTIONS.TOSS then
                 if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
                 G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, pt.x, pt.z, nil, nil, true, 0, nil, nil, nil, false)
+                if pt.prev_hands == "hambat" or pt.prev_hands == "lantern" then
+                    rl_policy.restore_hands = {prefab = pt.prev_hands, after = t + 0.25, toss_confirm_by = t + 0.55, attempts = 0}
+                end
                 rl_policy.pending_toss = nil
-                rl_policy.pursuing = false
+                rl_clear_pursuit()
                 return
             else
                 return
@@ -4813,61 +4973,195 @@ do
         local verb = tonumber(resp.verb) or 0
         rl_policy.last_verb = verb
 
-        if verb == 0 then
-            -- Do not let a pre-action pipelined DirectWalking cancel an in-flight craft/eat/refuel during 200ms RTT.
-            if rl_policy.action_hold_until and t < rl_policy.action_hold_until then return end
-            rl_apply_move(player, px, pz, move, dx, dz)
+        -- Check whether the incoming verb will replace the post-toss restore, keep it armed as a
+        -- same-item restore attempt, or defer it (dropping a lantern does not fill HANDS, so a
+        -- pending hambat restore should defer rather than cancel).
+        local function rl_verb_dispatches_hand_change()
+            if busy or active_item then return nil end
+            if t < (rl_policy.verb_cd[verb] or 0) then return nil end
+            if verb == 4 then
+                if (not hands or hands.prefab ~= "hambat") and rl_find_inv_item(player, "hambat", false, false) ~= nil then
+                    return (rl_policy.restore_hands and rl_policy.restore_hands.prefab == "hambat") and "same" or "cancel"
+                end
+            elseif verb == 5 then
+                if (not hands or hands.prefab ~= "lantern") and rl_find_inv_item(player, "lantern", false, true) ~= nil then
+                    return (rl_policy.restore_hands and rl_policy.restore_hands.prefab == "lantern") and "same" or "cancel"
+                end
+            elseif verb == 6 then
+                if (not hands or hands.prefab ~= "torch") and rl_find_inv_item(player, "torch", false, false) ~= nil then return "cancel" end
+            elseif verb == 7 then
+                if rl_find_inv_item(player, "lantern", true, false) ~= nil then
+                    return (rl_policy.restore_hands and rl_policy.restore_hands.prefab == "lantern") and "cancel" or "defer"
+                end
+            elseif verb == 14 then
+                if (hands and hands.prefab == "torch") or rl_find_inv_item(player, "torch", false, false) ~= nil then return "defer" end
+            end
+            return nil
+        end
+
+        -- Clear completed ground pickup/rummage pursuit on concrete replicated completion evidence
+        -- on the target entity, or explicitly cancel a stalled/rejected ground action after a bounded
+        -- deadline so ownership is never dropped silently. (Ground/carried refuels reconcile above.)
+        if rl_policy.pursuing and (rl_policy.pursuing_verb == 8 or rl_policy.pursuing_verb == 15 or rl_policy.pursuing_verb == 17) then
+            local ptgt = rl_policy.pursuing_target
+            local pverb = rl_policy.pursuing_verb
+            local completed = false
+            if pverb == 8 or pverb == 15 then
+                completed = (not ptgt or not ptgt:IsValid() or ptgt:HasTag("INLIMBO"))
+            else
+                completed = (not ptgt or not ptgt:IsValid())
+                    or (ptgt.AnimState and ptgt.AnimState.IsCurrentAnimation and ptgt.AnimState:IsCurrentAnimation("open") == true)
+            end
+            local stalled = rl_policy.pursuing_deadline and t >= rl_policy.pursuing_deadline and not busy
+            if (completed and not busy) or stalled then
+                if stalled and not completed then
+                    if pverb then
+                        rl_policy.verb_cd[pverb] = math.max(rl_policy.verb_cd[pverb] or 0, t + 1.0)
+                    end
+                    G.SendRPCToServer(G.RPC.StopWalking)
+                    if G.ACTIONS and G.ACTIONS.WALKTO then
+                        G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+                    end
+                end
+                rl_clear_pursuit()
+            end
+        end
+
+        -- Mirror Klei throw_keep_equip / sim prev_hands restore after 2-step TOSS_TORCH empties HANDS;
+        -- confirm from replicated hand slot (`hands.prefab`), defer during ground pickups/refuels/swings
+        -- without burning retry budget, recover even if the torch toss was rejected/interrupted past
+        -- `toss_confirm_by`, and gate attack verbs until HANDS confirms restoration!
+        local function rl_try_restore_hands(gate_attacks)
+            if not rl_policy.restore_hands then return false end
+            local rh = rl_policy.restore_hands
+            local override_mode = rl_verb_dispatches_hand_change()
+            local is_attack_verb = gate_attacks and (verb == 1 or verb == 2 or verb == 3 or verb == 16)
+            local ground_pursuit = rl_policy.pursuing
+                and (rl_policy.pursuing_verb == 8 or rl_policy.pursuing_verb == 13 or rl_policy.pursuing_verb == 15 or rl_policy.pursuing_verb == 17)
+            local holding_action = (rl_policy.action_hold_until and t < rl_policy.action_hold_until)
+            local awaiting_restore = (not hands) or (hands.prefab == "torch")
+            local it = awaiting_restore and rl_find_inv_item(player, rh.prefab, false, rh.prefab == "lantern") or nil
+            local exhausted = (rh.attempts or 0) >= 4 and t >= (rh.retry_at or 0)
+            if exhausted or (not awaiting_restore) or override_mode == "cancel" or (awaiting_restore and not it) then
+                rl_policy.restore_hands = nil
+                return false
+            elseif override_mode == "same" then
+                -- Explicit Equip matching the pending restore target: let the verb branch below send
+                -- a single EQUIP RPC while keeping `restore_hands` armed until HANDS confirms it!
+                return false
+            elseif override_mode == "defer" or holding_action or player:HasTag("attack") then
+                rh.after = math.max(rh.after, t + 0.15)
+                return is_attack_verb and awaiting_restore
+            elseif ground_pursuit then
+                -- Defer EQUIP while walking to / completing a ground pickup/refuel (UseItemFromInvTile would
+                -- cancel the pending walk) and keep attack verbs gated until pickup/refuel & restore finish.
+                return is_attack_verb and awaiting_restore
+            else
+                local ready_for_equip = (not hands and t >= rh.after)
+                    or (hands and hands.prefab == "torch" and t >= math.max(rh.after, rh.toss_confirm_by or 0))
+                if ready_for_equip and not busy and not active_item and it and G.ACTIONS.EQUIP then
+                    if t >= (rh.retry_at or 0) then
+                        G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                        rh.attempts = (rh.attempts or 0) + 1
+                        rh.retry_at = t + 0.25
+                    end
+                end
+                -- Keep attack verbs gated until the replicated hand slot confirms restoration
+                -- so Wilson never starts a bare-handed attack chain while recovery/EQUIP is in flight.
+                -- Do NOT clear `pursuing` here because no replacement locomotion RPC was sent.
+                return is_attack_verb and awaiting_restore
+            end
+        end
+
+        -- Ignore stale pipelined HTTP replies captured BEFORE a drop/eat/craft/refuel/pickup/chest
+        -- dispatch. This restores strict synchronous FIFO observation causality across the 2-slot async
+        -- HTTP pipeline (matching dst-ag-sim's synchronous LatencyQueue); fresh post-dispatch replies
+        -- (`req_id > move_hold_req_id`) still execute immediately and can interrupt actions just like sim.
+        if req_id and rl_policy.move_hold_req_id and req_id <= rl_policy.move_hold_req_id then
             return
         end
 
-        -- Instant equip / drop verbs execute alongside movement (matching sim lib.rs:660-780).
-        if verb == 4 or verb == 5 or verb == 6 or verb == 7 then
-            rl_apply_move(player, px, pz, move, dx, dz)
-            if active_item then return end
+        if verb <= 6 or verb == 16 then
+            if rl_try_restore_hands(true) then return end
+        end
+
+        if verb == 0 then
+            -- Do not let an ordinary inference HOLD cancel an in-progress walk to refuel a ground lantern.
+            -- Stale pre-dispatch moves after drop/eat/craft/carried-refuel are filtered inside rl_apply_move
+            -- via req_id <= move_hold_req_id, while fresh post-dispatch dodges execute immediately.
+            if move == 0 and rl_policy.pursuing and rl_policy.pursuing_verb == 13 then return end
+            rl_apply_move(player, px, pz, move, dx, dz, req_id)
+            return
+        end
+
+        -- Instant equip verbs execute alongside movement (matching sim lib.rs); guard on `not busy`
+        -- so cooldown is not burned on a rejected RPC during hit-flinch or throw_keep_equip recovery.
+        if verb == 4 or verb == 5 or verb == 6 then
+            rl_apply_move(player, px, pz, move, dx, dz, req_id)
+            if active_item or busy then return end
             if verb == 4 and (not hands or hands.prefab ~= "hambat") and rl_verb_ready(4, 0.25) then
                 local it = rl_find_inv_item(player, "hambat", false, false)
-                if it and G.ACTIONS.EQUIP then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+                if it and G.ACTIONS.EQUIP then
+                    if rl_policy.restore_hands and rl_policy.restore_hands.prefab == "hambat" then
+                        rl_policy.restore_hands.attempts = (rl_policy.restore_hands.attempts or 0) + 1
+                        rl_policy.restore_hands.retry_at = t + 0.25
+                    else
+                        rl_policy.restore_hands = nil
+                    end
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                end
             elseif verb == 5 and (not hands or hands.prefab ~= "lantern") and rl_verb_ready(5, 0.25) then
                 local it = rl_find_inv_item(player, "lantern", false, true)
-                if it and G.ACTIONS.EQUIP then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+                if it and G.ACTIONS.EQUIP then
+                    if rl_policy.restore_hands and rl_policy.restore_hands.prefab == "lantern" then
+                        rl_policy.restore_hands.attempts = (rl_policy.restore_hands.attempts or 0) + 1
+                        rl_policy.restore_hands.retry_at = t + 0.25
+                    else
+                        rl_policy.restore_hands = nil
+                    end
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                end
             elseif verb == 6 and (not hands or hands.prefab ~= "torch") and rl_verb_ready(6, 0.25) then
                 local it = rl_find_inv_item(player, "torch", false, false)
-                if it and G.ACTIONS.EQUIP then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
-            elseif verb == 7 and rl_verb_ready(7, 0.35) then
-                local it = rl_find_inv_item(player, "lantern", true, false)
-                if it then G.SendRPCToServer(G.RPC.DropItemFromInvTile, it, false) end
+                if it and G.ACTIONS.EQUIP then rl_policy.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
             end
             return
         end
+
+        local function can_see(e) return not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, e) == true end
 
         -- Attack verbs (1=AG, 2=BEAK/RUINS, 3=CRAWLER, 16=SPIDER).
         if verb == 1 or verb == 2 or verb == 3 or verb == 16 then
             local combat_rep = player.replica and player.replica.combat
             local target = nil
             if verb == 1 then
-                target = rl_find_nearest(px, pz, 48, function(e) return e.prefab == "minotaur" and not e:HasTag("isdead") end)
+                target = rl_find_nearest(px, pz, 48, function(e) return e.prefab == "minotaur" and not e:HasTag("isdead") and can_see(e) end)
             elseif verb == 2 then
                 target = rl_find_nearest(px, pz, 30, function(e)
-                    return (e.prefab == "terrorbeak" or e.prefab == "ruinsnightmare") and not e:HasTag("isdead")
+                    return (e.prefab == "terrorbeak" or e.prefab == "ruinsnightmare") and not e:HasTag("isdead") and can_see(e)
                         and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(e))
                 end)
             elseif verb == 3 then
                 target = rl_find_nearest(px, pz, 30, function(e)
-                    return e.prefab == "crawlinghorror" and not e:HasTag("isdead")
+                    return e.prefab == "crawlinghorror" and not e:HasTag("isdead") and can_see(e)
                         and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(e))
                 end)
             else
                 target = rl_find_nearest(px, pz, 30, function(e)
-                    return e.prefab == "spider_dropper" and not e:HasTag("isdead")
+                    return e.prefab == "spider_dropper" and not e:HasTag("isdead") and can_see(e)
                         and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(e))
                 end)
             end
             if target then
-                if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local dist2 = (tx - px)^2 + (tz - pz)^2
                 local melee_r = (verb == 1) and 5.5 or 4.5
-                if player:HasTag("attack") and dist2 <= melee_r * melee_r then
+                local can_chain = player:HasTag("attack") and dist2 <= melee_r * melee_r
+                -- Native DST rejects new attack starts while busy (doshortaction refuel/pickup/drop,
+                -- eat, craft, flinch). Never overwrite active ground-refuel pursuit with a rejected attack!
+                if busy and not can_chain then return end
+                if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
+                if can_chain then
                     -- Mid-swing in melee range: arm server chainattack_cb with force_attack=false & isreleased=true
                     -- so CONTROL_ATTACK never sticks and never auto-targets neutral thulecite walls!
                     G.SendRPCToServer(G.RPC.AttackButton, target, false, nil, false, true)
@@ -4877,100 +5171,215 @@ do
                     G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.ATTACK.code, tx, tz, target, true, 0, true, nil, nil, false)
                     rl_policy.atk_retry = t + 0.35
                 end
+                rl_clear_pursuit()
                 rl_policy.pursuing = true
                 rl_policy.pursuing_id = target.GUID
                 rl_policy.pursuing_verb = verb
+                rl_policy.pursuing_target = target
             else
-                rl_policy.pursuing_id = nil
-                rl_policy.pursuing_verb = nil
-                rl_apply_move(player, px, pz, move, dx, dz)
+                rl_apply_move(player, px, pz, move, dx, dz, req_id)
             end
             return
         end
 
-        -- Repeating an in-flight ground pickup/rummage click while its cooldown is active must NOT
-        -- clear `pursuing`, otherwise manual takeover/watchdog loses track of the native walk!
+        -- Repeating an in-flight ground pickup/rummage click while its cooldown is active (or any
+        -- carried/ground refuel while an earlier refuel receipt is still settling, even if movement
+        -- superseded its walk) must NOT clear `pursuing` or overwrite/overlap `pending_refuel`!
+        if verb == 13 and rl_policy.pending_refuel then
+            return
+        end
         if (verb == 8 or verb == 15 or verb == 17) and rl_policy.pursuing and rl_policy.pursuing_verb == verb
             and t < (rl_policy.verb_cd[verb] or 0) then
             return
         end
 
-        -- Non-locomoting ground/item/craft/toss verbs: release attack & stop directional walking first.
-        rl_release_attack()
-        if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
-        rl_policy.pursuing = false
-        rl_policy.pursuing_id = nil
-        rl_policy.pursuing_verb = nil
+        -- Non-locomoting ground/item/craft/toss verbs: only release attack, stop directional
+        -- walking, cancel any replaced native target walk, and clear `pursuing` when a replacing
+        -- RPC is actually dispatched so a skipped or rejected verb never leaves an untracked walk.
+        local dispatched_non_loco = false
+        local function rl_commit_non_loco(keep_walk)
+            dispatched_non_loco = true
+            rl_release_attack()
+            if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
+            if not keep_walk and rl_policy.pursuing and G.ACTIONS and G.ACTIONS.WALKTO then
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+            end
+            rl_clear_pursuit()
+        end
 
-        if verb == 8 and rl_verb_ready(8, 0.35) then
-            local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" end)
+        if verb == 7 and not busy and not active_item and t >= (rl_policy.verb_cd[7] or 0) then
+            local it = rl_find_inv_item(player, "lantern", true, false)
+            if it then
+                rl_verb_ready(7, 0.35)
+                rl_commit_non_loco(false)
+                if rl_policy.restore_hands then
+                    if rl_policy.restore_hands.prefab == "lantern" then
+                        rl_policy.restore_hands = nil
+                    else
+                        rl_policy.restore_hands.after = math.max(rl_policy.restore_hands.after, t + 0.25)
+                    end
+                end
+                rl_policy.move_hold_req_id = rl_policy.req_id
+                G.SendRPCToServer(G.RPC.DropItemFromInvTile, it, false)
+            end
+        elseif verb == 8 and not busy and t >= (rl_policy.verb_cd[8] or 0) then
+            local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
             if gl and G.ACTIONS.PICKUP then
+                local same_retry = rl_policy.pursuing and rl_policy.pursuing_verb == 8 and rl_policy.pursuing_id == gl.GUID
+                local prev_deadline = same_retry and rl_policy.pursuing_deadline or nil
+                rl_verb_ready(8, 0.35)
+                rl_commit_non_loco(same_retry)
                 local ex, _, ez = gl.Transform:GetWorldPosition()
                 G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gl, true, 0, nil, nil, nil, false)
                 rl_policy.pursuing = true
+                rl_policy.pursuing_id = gl.GUID
                 rl_policy.pursuing_verb = 8
+                rl_policy.pursuing_target = gl
+                rl_policy.pursuing_deadline = prev_deadline or (t + 2.5)
+                rl_policy.move_hold_req_id = rl_policy.req_id
             end
-        elseif verb == 15 and rl_verb_ready(15, 0.35) then
-            local gt = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "torch" and not e:HasTag("FX") end)
+        elseif verb == 15 and not busy and t >= (rl_policy.verb_cd[15] or 0) then
+            local gt = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "torch" and not e:HasTag("FX") and can_see(e) end)
             if gt and G.ACTIONS.PICKUP then
+                local same_retry = rl_policy.pursuing and rl_policy.pursuing_verb == 15 and rl_policy.pursuing_id == gt.GUID
+                local prev_deadline = same_retry and rl_policy.pursuing_deadline or nil
+                rl_verb_ready(15, 0.35)
+                rl_commit_non_loco(same_retry)
                 local ex, _, ez = gt.Transform:GetWorldPosition()
                 G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gt, true, 0, nil, nil, nil, false)
                 rl_policy.pursuing = true
+                rl_policy.pursuing_id = gt.GUID
                 rl_policy.pursuing_verb = 15
+                rl_policy.pursuing_target = gt
+                rl_policy.pursuing_deadline = prev_deadline or (t + 2.5)
+                rl_policy.move_hold_req_id = rl_policy.req_id
             end
-        elseif verb == 17 and rl_verb_ready(17, 0.45) then
-            local ch = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "minotaurchest" end)
+        elseif verb == 17 and not busy and t >= (rl_policy.verb_cd[17] or 0) then
+            local ch = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "minotaurchest" and can_see(e) end)
             if ch and G.ACTIONS.RUMMAGE then
+                local same_retry = rl_policy.pursuing and rl_policy.pursuing_verb == 17 and rl_policy.pursuing_id == ch.GUID
+                local prev_deadline = same_retry and rl_policy.pursuing_deadline or nil
+                rl_verb_ready(17, 0.45)
+                rl_commit_non_loco(same_retry)
                 local ex, _, ez = ch.Transform:GetWorldPosition()
                 G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.RUMMAGE.code, ex, ez, ch, true, 0, nil, nil, nil, false)
                 rl_policy.pursuing = true
+                rl_policy.pursuing_id = ch.GUID
                 rl_policy.pursuing_verb = 17
+                rl_policy.pursuing_target = ch
+                rl_policy.pursuing_deadline = prev_deadline or (t + 2.5)
+                rl_policy.move_hold_req_id = rl_policy.req_id
             end
-        elseif verb == 9 and not active_item and rl_verb_ready(9, 0.45) then
+        elseif verb == 9 and not busy and not player:HasTag("attack") and not active_item and t >= (rl_policy.verb_cd[9] or 0) then
             local it = rl_find_inv_item(player, "wormlight_lesser", false, false)
-            if it and G.ACTIONS.EAT then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it); rl_policy.action_hold_until = t + 0.30 end
-        elseif verb == 10 and not active_item and rl_verb_ready(10, 0.45) then
+            if it and G.ACTIONS.EAT then
+                rl_verb_ready(9, 0.45)
+                rl_commit_non_loco(false)
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
+                rl_policy.move_hold_req_id = rl_policy.req_id
+                rl_policy.action_hold_until = t + 0.30
+            end
+        elseif verb == 10 and not busy and not player:HasTag("attack") and not active_item and t >= (rl_policy.verb_cd[10] or 0) then
             local it = rl_find_inv_item(player, "blue_cap", false, false)
-            if it and G.ACTIONS.EAT then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it); rl_policy.action_hold_until = t + 0.30 end
-        elseif verb == 11 and rl_verb_ready(11, 0.60) then
+            if it and G.ACTIONS.EAT then
+                rl_verb_ready(10, 0.45)
+                rl_commit_non_loco(false)
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
+                rl_policy.move_hold_req_id = rl_policy.req_id
+                rl_policy.action_hold_until = t + 0.30
+            end
+        elseif verb == 11 and not busy and not player:HasTag("attack") and t >= (rl_policy.verb_cd[11] or 0) then
             local builder = player.replica and player.replica.builder
             if builder and not (builder.IsBusy and builder:IsBusy()) and G.AllRecipes then
                 local inv_ok, inv_data = pcall(inventory)
                 local counts = (inv_ok and inv_data and inv_data.counts) or {}
                 if (counts.rope or 0) >= 1 and (counts.pigskin or 0) >= 1 and G.AllRecipes.footballhat then
+                    rl_verb_ready(11, 0.60)
+                    rl_commit_non_loco(false)
                     G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, G.AllRecipes.footballhat.rpc_id)
+                    rl_policy.move_hold_req_id = rl_policy.req_id
                     rl_policy.action_hold_until = t + 0.35
                 elseif (counts.cutgrass or 0) >= 3 and (counts.pigskin or 0) >= 1 and G.AllRecipes.rope then
+                    rl_verb_ready(11, 0.60)
+                    rl_commit_non_loco(false)
                     G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, G.AllRecipes.rope.rpc_id)
+                    rl_policy.move_hold_req_id = rl_policy.req_id
                     rl_policy.action_hold_until = t + 0.35
                 end
             end
-        elseif verb == 12 and rl_verb_ready(12, 0.60) then
+        elseif verb == 12 and not busy and not player:HasTag("attack") and t >= (rl_policy.verb_cd[12] or 0) then
             local builder = player.replica and player.replica.builder
             if builder and not (builder.IsBusy and builder:IsBusy()) and G.AllRecipes and G.AllRecipes.torch then
                 local inv_ok, inv_data = pcall(inventory)
                 local counts = (inv_ok and inv_data and inv_data.counts) or {}
                 if (counts.cutgrass or 0) >= 2 and (counts.twigs or 0) >= 2 then
+                    rl_verb_ready(12, 0.60)
+                    rl_commit_non_loco(false)
                     G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, G.AllRecipes.torch.rpc_id)
+                    rl_policy.move_hold_req_id = rl_policy.req_id
                     rl_policy.action_hold_until = t + 0.35
                 end
             end
-        elseif verb == 13 and not active_item and rl_verb_ready(13, 0.45) then
-            local bulb = rl_find_inv_item(player, "lightbulb", false, false)
-            if bulb and G.ACTIONS.ADDFUEL then
+        elseif verb == 13 and not busy and not player:HasTag("attack") and not active_item and t >= (rl_policy.verb_cd[13] or 0) then
+            local stale_refuel = req_id and rl_policy.refuel_completed_req_id and req_id <= rl_policy.refuel_completed_req_id
+            local bulb = (not stale_refuel) and rl_find_inv_item(player, "lightbulb", false, false) or nil
+            local bulb_wet = bulb and (
+                (bulb.GetIsWet and bulb:GetIsWet() == true)
+                or (bulb.HasTag and bulb:HasTag("wet") == true)
+            ) or false
+            local refuel_act = (bulb_wet and G.ACTIONS.ADDWETFUEL) or G.ACTIONS.ADDFUEL
+            if bulb and refuel_act then
                 local lamp = rl_find_inv_item(player, "lantern", true, false)
+                local lamp_pct0 = nil
+                local can_refuel_carried = false
                 if lamp and G.RPC.ControllerUseItemOnItemFromInvTile then
-                    G.SendRPCToServer(G.RPC.ControllerUseItemOnItemFromInvTile, G.ACTIONS.ADDFUEL.code, lamp, bulb)
+                    local cl = lamp.replica and lamp.replica.inventoryitem and lamp.replica.inventoryitem.classified
+                    local pct = cl and cl.percentused and cl.percentused:value()
+                    lamp_pct0 = (pct ~= nil and pct ~= 255) and (pct / 100) or nil
+                    can_refuel_carried = (lamp_pct0 == nil or lamp_pct0 < 0.995)
+                end
+                if can_refuel_carried then
+                    rl_verb_ready(13, 0.25)
+                    rl_commit_non_loco(false)
+                    rl_policy.pending_refuel = {
+                        kind = "carried",
+                        target = lamp,
+                        pct0 = lamp_pct0,
+                        deadline = t + 1.0,
+                    }
+                    G.SendRPCToServer(G.RPC.ControllerUseItemOnItemFromInvTile, refuel_act.code, lamp, bulb)
+                    rl_policy.move_hold_req_id = rl_policy.req_id
                     rl_policy.action_hold_until = t + 0.30
                 else
-                    local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" end)
+                    local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
                     if gl and G.RPC.ControllerUseItemOnSceneFromInvTile then
-                        G.SendRPCToServer(G.RPC.ControllerUseItemOnSceneFromInvTile, G.ACTIONS.ADDFUEL.code, bulb, gl)
-                        rl_policy.action_hold_until = t + 0.30
+                        local gl_r = lantern_light_radius(gl)
+                        local gl_pct = (gl_r - 3) / 2
+                        -- Only refuel a ground lantern while lit with >= 1.5% fuel (~7.0s burn time,
+                        -- r >= 3.03) so it cannot burn out mid-approach or mid-doshortaction before the
+                        -- radius receipt confirms. Below 1.5%, pick it up first and refuel in inventory.
+                        local can_refuel_gl = gl_r > 0.5 and gl_pct >= 0.015 and gl_pct < 0.995
+                        if can_refuel_gl then
+                            rl_verb_ready(13, 0.25)
+                            rl_commit_non_loco(false)
+                            G.SendRPCToServer(G.RPC.ControllerUseItemOnSceneFromInvTile, refuel_act.code, bulb, gl)
+                            rl_policy.pending_refuel = {
+                                kind = "ground",
+                                target = gl,
+                                r0 = gl_r,
+                                deadline = t + 2.5,
+                            }
+                            rl_policy.pursuing = true
+                            rl_policy.pursuing_id = gl.GUID
+                            rl_policy.pursuing_verb = 13
+                            rl_policy.pursuing_target = gl
+                            rl_policy.pursuing_deadline = t + 2.5
+                            rl_policy.move_hold_req_id = rl_policy.req_id
+                        end
                     end
                 end
             end
-        elseif verb == 14 and not active_item and rl_verb_ready(14, 0.50) then
+        elseif verb == 14 and not busy and not active_item and t >= (rl_policy.verb_cd[14] or 0) then
             local ux, uz, dist = dx, dz, 4.0
             if move <= 0 or (ux * ux + uz * uz) < 0.01 then
                 local rot_rad = -math.rad(player.Transform:GetRotation() or 0)
@@ -4985,14 +5394,30 @@ do
                 end
             end
             if hands and hands.prefab == "torch" and G.ACTIONS.TOSS then
+                rl_verb_ready(14, 0.50)
+                rl_commit_non_loco()
                 G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, tx, tz, nil, nil, true, 0, nil, nil, nil, false)
+                if rl_policy.restore_hands then
+                    rl_policy.restore_hands.after = math.max(rl_policy.restore_hands.after, t + 0.25)
+                end
             else
                 local torch_item = rl_find_inv_item(player, "torch", false, false)
                 if torch_item and G.ACTIONS.EQUIP then
+                    local prev_prefab = (hands and hands.prefab) or (rl_policy.restore_hands and rl_policy.restore_hands.prefab) or nil
+                    rl_verb_ready(14, 0.50)
+                    rl_commit_non_loco()
+                    rl_policy.restore_hands = nil
                     G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, torch_item)
-                    rl_policy.pending_toss = {x = tx, z = tz, expire = t + 0.9}
+                    rl_policy.pending_toss = {x = tx, z = tz, expire = t + 0.9, prev_hands = prev_prefab}
                 end
             end
+        end
+        if dispatched_non_loco then
+            if rl_policy.restore_hands and verb ~= 7 and verb ~= 14 then
+                rl_policy.restore_hands.after = math.max(rl_policy.restore_hands.after, t + 0.15)
+            end
+        else
+            rl_try_restore_hands(false)
         end
     end
     local function rl_tick()
@@ -5057,7 +5482,7 @@ do
                 rl_policy.last_ok_at = reply_t
             end
             rl_policy.last_applied = my_id
-            pcall(rl_execute, resp)
+            pcall(rl_execute, resp, my_id)
         end, "POST", payload)
     end
     function rl_policy.stop(reason)
@@ -5068,11 +5493,18 @@ do
         rl_policy.activation_id = nil
         rl_policy.inflight_count = 0
         rl_policy.fail_streak = 0
+        rl_policy.refuel_completed_req_id = nil
+        rl_policy.move_hold_req_id = nil
+        rl_policy.action_hold_until = 0
+        rl_policy.pending_refuel = nil
         rl_policy.rpcs = {}
         if was_active and reason ~= "disconnected" then
-            rl_release_movement()
+            rl_release_movement(true)
         else
-            rl_policy.last_move, rl_policy.pursuing, rl_policy.pursuing_id, rl_policy.pending_toss = 0, false, nil, nil
+            rl_policy.last_move = 0
+            rl_clear_pursuit()
+            rl_policy.pending_toss = nil
+            rl_policy.restore_hands = nil
         end
     end
     function rl_policy.revoke(reason)
@@ -5098,6 +5530,9 @@ do
         end
         local changed = (not rl_policy.active) or (rl_policy.url ~= cfg.url) or (rl_policy.hz ~= want_hz) or (rl_policy.activation_id ~= want_act_id)
         if changed then
+            if rl_policy.active then
+                rl_release_movement(true)
+            end
             rl_policy.gen = (rl_policy.gen or 0) + 1
             rl_policy.active = true
             rl_policy.url = cfg.url
@@ -5115,7 +5550,14 @@ do
             rl_policy.last_verb = 0
             rl_policy.pursuing = false
             rl_policy.pursuing_id = nil
+            rl_policy.pursuing_verb = nil
+            rl_policy.pursuing_target = nil
+            rl_policy.pursuing_deadline = nil
+            rl_policy.pending_refuel = nil
+            rl_policy.refuel_completed_req_id = nil
+            rl_policy.move_hold_req_id = nil
             rl_policy.pending_toss = nil
+            rl_policy.restore_hands = nil
             rl_policy.action_hold_until = 0
             rl_policy.active_clear_cd = 0
             rl_policy.verb_cd = {}

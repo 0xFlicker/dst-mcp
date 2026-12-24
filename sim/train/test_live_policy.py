@@ -174,6 +174,174 @@ class LivePolicyTests(unittest.TestCase):
         self.assertEqual(int(r_near.verb_mask[V_PICKUP_LANTERN]), 1)
         self.assertEqual(int(r_near.verb_mask[V_REFUEL_LANTERN]), 1)
 
+        # 5. Busy (flinch/eat/craft/doshortaction/toss) masks EQUIP/DROP/PICKUP (rev 8 Klei inventory.lua)
+        f_busy = _sample_frame(sim_t=1.4, hands="torch")
+        f_busy["p"]["busy"] = True
+        r_busy = tr.extract_frame(f_busy)
+        self.assertEqual(int(r_busy.verb_mask[V_EQUIP_LANTERN]), 0)
+        self.assertEqual(int(r_busy.verb_mask[V_DROP_LANTERN]), 0)
+        # Also test busy PICKUP_LANTERN with a ground lantern inside 3.2u reach!
+        f_busy_near = _sample_frame(sim_t=1.5, hands="hambat")
+        f_busy_near["p"]["busy"] = True
+        f_busy_near["p"]["lantern_pct"] = 0.5
+        f_busy_near["lights"].append({"id": "7001", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 4.0})
+        r_busy_near = tr.extract_frame(f_busy_near)
+        self.assertEqual(int(r_busy_near.verb_mask[V_PICKUP_LANTERN]), 0)
+        # Extinguished ground lantern in pitch darkness (not visible) must mask PICKUP and REFUEL!
+        f_dark_gl = _sample_frame(sim_t=1.6, hands="hambat")
+        f_dark_gl["p"]["lit"] = False
+        f_dark_gl["p"]["lantern_pct"] = 0.0
+        f_dark_gl["lights"] = [{"id": "7002", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 0.0}]
+        r_dark_gl = tr.extract_frame(f_dark_gl)
+        self.assertEqual(int(r_dark_gl.verb_mask[V_PICKUP_LANTERN]), 0)
+        self.assertEqual(int(r_dark_gl.verb_mask[V_REFUEL_LANTERN]), 0)
+        # Extinguished ground lantern refueled to full (r=0.0, lantern_pct=1.0):
+        # stays invisible in pitch darkness (does NOT emit light!), and when lit by another source
+        # allows PICKUP while masking REFUEL so policy stops spending bulbs on a full unlit lantern!
+        f_full_unlit_dark = _sample_frame(sim_t=1.75, hands="hambat")
+        f_full_unlit_dark["p"]["lit"] = False
+        f_full_unlit_dark["p"]["lantern_pct"] = 1.0
+        f_full_unlit_dark["lights"] = [{"id": "7004", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 0.0}]
+        r_full_unlit_dark = tr.extract_frame(f_full_unlit_dark)
+        self.assertEqual(int(r_full_unlit_dark.verb_mask[V_PICKUP_LANTERN]), 0)
+        self.assertEqual(int(r_full_unlit_dark.verb_mask[V_REFUEL_LANTERN]), 0)
+
+        f_full_unlit_lit = _sample_frame(sim_t=1.80, hands="hambat")
+        f_full_unlit_lit["p"]["lit"] = True
+        f_full_unlit_lit["p"]["lantern_pct"] = 1.0
+        f_full_unlit_lit["lights"] = [
+            {"id": "7004", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 0.0},
+            {"id": "7005", "prefab": "flower_cave", "x": -635.0, "z": 544.0, "r": 4.0},
+        ]
+        r_full_unlit_lit = tr.extract_frame(f_full_unlit_lit)
+        self.assertEqual(int(r_full_unlit_lit.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_full_unlit_lit.verb_mask[V_REFUEL_LANTERN]), 0)
+
+        # Multiple dropped lanterns: nearer unlit lantern is targeted for obs/masks while farther lit
+        # lantern still counts as an ambient light source keeping the nearer lantern visible!
+        # Because the nearer lantern is unlit (r=0, unverifiable ground fuel), PICKUP is legal while
+        # ground REFUEL is masked out so the policy picks it up to inspect replicated fuel first.
+        f_two_gl = _sample_frame(sim_t=1.82, hands="hambat")
+        f_two_gl["p"]["lit"] = True
+        f_two_gl["p"]["lantern_pct"] = 0.0
+        f_two_gl["lights"] = [
+            {"id": "7006", "prefab": "lantern", "x": -632.0, "z": 544.0, "r": 5.0},  # 4u away, lit
+            {"id": "7007", "prefab": "lantern", "x": -635.0, "z": 544.0, "r": 0.0},  # 1u away, empty
+        ]
+        r_two_gl = tr.extract_frame(f_two_gl)
+        self.assertAlmostEqual(float(r_two_gl.obs[148]), 1.0 / 25.0, places=5)
+        self.assertEqual(int(r_two_gl.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_two_gl.verb_mask[V_REFUEL_LANTERN]), 0)
+
+        # Multiple dropped lanterns where closer dark lantern is NOT visible (outside lit lantern's halo),
+        # while farther lit lantern IS within 3.2u reach: must select the nearest VISIBLE lantern!
+        f_vis_gl = _sample_frame(sim_t=1.83, hands="hambat")
+        f_vis_gl["p"]["lit"] = True
+        f_vis_gl["p"]["lantern_pct"] = 0.05
+        f_vis_gl["lights"] = [
+            {"id": "7008", "prefab": "lantern", "x": -637.0, "z": 544.0, "r": 0.0},  # 1u W, dark (4u from lit)
+            {"id": "7009", "prefab": "lantern", "x": -633.0, "z": 544.0, "r": 3.1},  # 3u E, lit (<=3.2u)
+        ]
+        r_vis_gl = tr.extract_frame(f_vis_gl)
+        self.assertAlmostEqual(float(r_vis_gl.obs[148]), 3.0 / 25.0, places=5)
+        self.assertEqual(int(r_vis_gl.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_vis_gl.verb_mask[V_REFUEL_LANTERN]), 1)
+
+        # Native `vis=True` from DST CanEntitySeeTarget (e.g. unrecorded campfire illuminating an
+        # extinguished ground lantern) keeps PICKUP legal while masking blind ground REFUEL!
+        f_native_vis = _sample_frame(sim_t=1.84, hands="hambat")
+        f_native_vis["p"]["lit"] = True
+        f_native_vis["p"]["lantern_pct"] = 0.0
+        f_native_vis["lights"] = [
+            {"id": "7010", "prefab": "lantern", "x": -635.0, "z": 544.0, "r": 0.0, "vis": True},
+        ]
+        r_native_vis = tr.extract_frame(f_native_vis)
+        self.assertEqual(int(r_native_vis.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_native_vis.verb_mask[V_REFUEL_LANTERN]), 0)
+
+        # Carried lantern remains legal for EQUIP/DROP/REFUEL even when an unrelated extinguished
+        # ground lantern exists elsewhere in the scan radius (`has_lantern=True`).
+        f_carried_and_ground = _sample_frame(sim_t=1.845, hands="hambat")
+        f_carried_and_ground["p"]["has_lantern"] = True
+        f_carried_and_ground["p"]["lantern_pct"] = 0.60
+        f_carried_and_ground["lights"] = [
+            {"id": "7011", "prefab": "lantern", "x": -620.0, "z": 544.0, "r": 0.0, "vis": False},
+        ]
+        r_cg = tr.extract_frame(f_carried_and_ground)
+        self.assertEqual(int(r_cg.verb_mask[V_EQUIP_LANTERN]), 1)
+        self.assertEqual(int(r_cg.verb_mask[V_DROP_LANTERN]), 1)
+        self.assertEqual(int(r_cg.verb_mask[V_REFUEL_LANTERN]), 1)
+
+        # Burning ground lantern as the ONLY light source (child lanternlight r=3.4, no flower/torch)
+        # must remain visible and legal for both PICKUP_LANTERN and REFUEL_LANTERN!
+        f_lit_gl = _sample_frame(sim_t=1.85, hands="hambat")
+        f_lit_gl["p"]["lit"] = True
+        f_lit_gl["p"]["lantern_pct"] = 0.20
+        f_lit_gl["lights"] = [{"id": "7003", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 3.4}]
+        r_lit_gl = tr.extract_frame(f_lit_gl)
+        self.assertEqual(int(r_lit_gl.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_lit_gl.verb_mask[V_REFUEL_LANTERN]), 1)
+
+        # Full ground lantern (`r=5.0`) masks REFUEL_LANTERN even if lagged `p.lantern_pct` reports 0.97!
+        f_full_gl = _sample_frame(sim_t=1.86, hands="hambat")
+        f_full_gl["p"]["lit"] = True
+        f_full_gl["p"]["lantern_pct"] = 0.97
+        f_full_gl["lights"] = [{"id": "7003", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 5.0}]
+        r_full_gl = tr.extract_frame(f_full_gl)
+        self.assertEqual(int(r_full_gl.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_full_gl.verb_mask[V_REFUEL_LANTERN]), 0)
+
+        # Nearly-empty ground lantern (`r=3.01`, <1.5% burn margin) masks REFUEL_LANTERN (pick up first!)
+        f_low_gl = _sample_frame(sim_t=1.87, hands="hambat")
+        f_low_gl["p"]["lit"] = True
+        f_low_gl["p"]["lantern_pct"] = 0.005
+        f_low_gl["lights"] = [{"id": "7003", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 3.01}]
+        r_low_gl = tr.extract_frame(f_low_gl)
+        self.assertEqual(int(r_low_gl.verb_mask[V_PICKUP_LANTERN]), 1)
+        self.assertEqual(int(r_low_gl.verb_mask[V_REFUEL_LANTERN]), 0)
+
+    def test_map_rpc_to_verb_decodes_controller_and_wet_lantern_refuels(self) -> None:
+        from sim.train.dataset import V_NONE, _map_rpc_to_verb
+
+        for act in ("ADDFUEL", "ADDWETFUEL"):
+            v, _ = _map_rpc_to_verb(
+                {
+                    "rpc": "ControllerUseItemOnItemFromInvTile",
+                    "action": act,
+                    "args": [16, {"id": "114", "prefab": "lantern"}, {"id": "407", "prefab": "lightbulb"}],
+                },
+                -636.0,
+                544.0,
+            )
+            self.assertEqual(v, V_REFUEL_LANTERN)
+            v2, _ = _map_rpc_to_verb(
+                {
+                    "rpc": "ControllerUseItemOnSceneFromInvTile",
+                    "action": act,
+                    "args": [16, {"id": "407", "prefab": "lightbulb"}, {"id": "3005", "prefab": "lantern"}],
+                },
+                -636.0,
+                544.0,
+            )
+            self.assertEqual(v2, V_REFUEL_LANTERN)
+            v3, _ = _map_rpc_to_verb(
+                {"rpc": "UseItemFromInvTile", "action": act, "item": {"id": "114", "prefab": "lantern"}},
+                -636.0,
+                544.0,
+            )
+            self.assertEqual(v3, V_REFUEL_LANTERN)
+            # Non-lantern refuel target (e.g. campfire) must stay V_NONE
+            v_other, _ = _map_rpc_to_verb(
+                {
+                    "rpc": "ControllerUseItemOnSceneFromInvTile",
+                    "action": act,
+                    "args": [16, {"id": "407", "prefab": "lightbulb"}, {"id": "9001", "prefab": "campfire"}],
+                },
+                -636.0,
+                544.0,
+            )
+            self.assertEqual(v_other, V_NONE)
+
     def test_frame_obs_tracker_matches_dataset_segment_builder(self) -> None:
         frames = [
             _sample_frame(sim_t=1.0 + i * 0.05, px=-636.0 + i * 0.1, rpcs=[{"rpc": "DirectWalking", "x": 1.0, "z": 0.0}] if i == 0 else [])

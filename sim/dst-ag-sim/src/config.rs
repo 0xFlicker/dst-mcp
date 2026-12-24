@@ -37,7 +37,11 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   (`damagerange=3.0u`, `heatoutput * pvp_damagemod = 3.875` unarmored HP/s after
 ///   `1.0s` `fire_timestart`, `1.5s` out-of-range decay), verified against `propagator.lua`,
 ///   `health.lua`, and Live Trial #4 (`rl-r5mps-trial-04.jsonl`).
-pub const SIM_SEMANTICS_REV: u32 = 7;
+/// - rev 8: enforce Klei `SGwilson.lua` / `inventory.lua` attack-cancellation & busy rules:
+///   non-attack movement, `Equip*` hand swaps (`equip`/`unequip` events), and `DropLantern` /
+///   `PickupLantern` (`doshortaction`, 6 ticks busy) all interrupt an active swing via
+///   `exit_swing()` (`CancelAttack()` before Frame 8) and require `!player.is_busy()`.
+pub const SIM_SEMANTICS_REV: u32 = 8;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -113,6 +117,7 @@ pub const WILSON_SHORT_ACTION_TICKS: u32 = 6; // SGwilson doshortaction Frame 6 
 pub const WILSON_SHORT_ACTION_SECS: f32 = (WILSON_SHORT_ACTION_TICKS as f32) / 30.0;
 
 pub const LANTERN_FULL_SECS: f32 = 468.0; // LANTERN_LIGHTTIME = (night + dusk) * 2.6 = 468 s
+pub const LANTERN_GROUND_REFUEL_MIN_SECS: f32 = 0.015 * LANTERN_FULL_SECS; // 7.02 s (> max 2.5s approach + 0.2s short action)
 pub const LANTERN_BULB_REFUEL_SECS: f32 = 90.0; // Each lightbulb adds up to 90 s
 pub const LANTERN_MAX_RADIUS: f32 = 5.0; // Lerp(3, 5, fuel_pct) (mininglantern.lua)
 pub const LANTERN_MIN_RADIUS: f32 = 3.0;
