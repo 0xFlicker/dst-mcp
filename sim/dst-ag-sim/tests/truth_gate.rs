@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0xbc80_eef1_c133_a49e;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0xc093_da0b_6745_e156;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -4202,56 +4202,83 @@ fn truth_gate_21_burning_ag_fire_proximity_damage() {
     env.player.hp = 150.0;
     let helm0 = env.player.head_durability;
 
-    // First 0.9s (27 ticks <= 1.0s fire_timestart): zero fire damage.
-    for _ in 0..27 {
+    // 0. Moving-player pulse check (`propagator.lua:StartUpdating`: initial delay `0.5 + U(0, 0.67)` = 15..=35 ticks,
+    //    subsequent period `0.5s` = 15 ticks): step 1 tick to observe rolled initial delay, stay inside <3.0u
+    //    until 1 tick before that first pulse, then retreat to 3.5u -> 0 exposure and 0 damage!
+    env.step_single_tick();
+    let rem_before_first = env.ag.fire_pulse_ticks;
+    assert!(
+        (PROPAGATOR_PULSE_TICKS - 1..=PROPAGATOR_PULSE_TICKS + 20).contains(&rem_before_first),
+        "Initial propagator delay must be 0.5..1.17s (remaining after 1 tick={rem_before_first})"
+    );
+    for _ in 0..rem_before_first.saturating_sub(1) {
         env.step_single_tick();
     }
+    env.player.z = 562.0 - 3.5; // retreat right before first pulse fires
+    env.step_single_tick();
+    assert!(!env.player.fire_taking_damage && env.player.fire_exposure_secs == 0.0);
+    assert!((env.player.hp - 150.0).abs() < 1e-4, "Passing through fire before first pulse must deal 0 dmg");
+
+    // 1. Stationary inside 2.5u across next 3 pulses (45 ticks = 3 * 15t -> 0s, 0.5s, 1.0s elapsed <= 1.0s warmup):
+    //    first pulse starts warmup, zero fire damage through elapsed == 1.0s!
+    env.player.z = 562.0 - 2.5;
+    for _ in 0..45 {
+        env.step_single_tick();
+    }
+    assert!(env.player.fire_taking_damage, "First pulse inside 3.0u must start fire warmup");
     assert!((env.player.hp - 150.0).abs() < 1e-3, "Must respect 1.0s fire_timestart warmup");
 
-    // Next 3.0s (90 ticks) standing at 2.5u from burning AG: ~11.6 HP unarmored fire damage!
+    // 2. Next 3.0s (90 ticks = 6 pulses @ 1.9375 HP each): ~11.625 HP unarmored fire damage!
     for _ in 0..90 {
         env.step_single_tick();
     }
     let dmg = 150.0 - env.player.hp;
     assert!(
-        dmg > 10.0 && dmg < 13.0,
-        "Expected ~11.6 unarmored fire dmg over 3s inside 3.0u, got {dmg:.2}"
+        dmg > 10.5 && dmg < 12.5,
+        "Expected ~11.625 unarmored fire dmg over 6 pulses (3s) inside 3.0u, got {dmg:.2}"
     );
     assert!(
         (env.player.head_durability - helm0).abs() < 1e-4,
         "Fire proximity damage must bypass football helmet armor!"
     );
 
-    // Step back to 3.5u (>= 3.0u) for 2.0s (60 ticks): zero additional damage and exposure resets.
+    // 3. Step back to 3.5u (>= 3.0u) for 0.6s (18 ticks > 0.5s FIRE_TIMEOUT): zero damage and exposure resets.
     let hp_before_safe = env.player.hp;
     env.player.z = 562.0 - 3.5;
-    for _ in 0..60 {
+    for _ in 0..18 {
         env.step_single_tick();
     }
     assert!(
         (env.player.hp - hp_before_safe).abs() < 1e-4,
         "Must take zero fire damage at >= 3.0u"
     );
-    assert_eq!(env.player.fire_exposure_secs, 0.0, "fire_exposure_secs must clear after 1.5s out of fire");
+    assert!(!env.player.fire_taking_damage && env.player.fire_exposure_secs == 0.0, "fire exposure must clear after 0.5s FIRE_TIMEOUT");
 
-    // Re-enter for 0.5s (15t), step out for 0.8s (24t < 1.5s cooldown), then re-enter:
-    // warmup clock keeps running during short retreats (Klei health.lua:DoFireDamage),
-    // so elapsed exposure is 1.3s > 1.0s and damage starts immediately on re-entry!
-    env.player.z = 562.0 - 2.5;
-    for _ in 0..15 {
+    // 4. Re-enter and catch 2 pulses (exposure=0s then 0.5s), duck out for 10 ticks (0.33s < 0.5s)
+    //    between pulses and return BEFORE the next pulse (exposure=1.0s), then 1 more pulse (1.5s > 1.0s) deals dmg!
+    //    Align right after a pulse so timing is independent of initial jitter.
+    while env.ag.fire_pulse_ticks != PROPAGATOR_PULSE_TICKS {
         env.step_single_tick();
+    }
+    env.player.z = 562.0 - 2.5;
+    for _ in 0..30 {
+        env.step_single_tick(); // catches pulse 1 (exposure=0) & pulse 2 (exposure=0.5)
     }
     assert!((env.player.hp - hp_before_safe).abs() < 1e-4, "0.5s exposure must still be inside 1.0s warmup");
     env.player.z = 562.0 - 3.5;
-    for _ in 0..24 {
-        env.step_single_tick();
+    for _ in 0..10 {
+        env.step_single_tick(); // 0.33s duck-out between pulse 2 and pulse 3
     }
-    assert!((env.player.hp - hp_before_safe).abs() < 1e-4, "Must take zero fire damage during 0.8s retreat");
+    assert!((env.player.hp - hp_before_safe).abs() < 1e-4, "Must take zero fire damage during 0.33s retreat");
     env.player.z = 562.0 - 2.5;
-    env.step_single_tick();
+    for _ in 0..20 {
+        env.step_single_tick(); // catches pulse 3 (exposure=1.0) and pulse 4 (exposure=1.5 > 1.0 -> dmg!)
+    }
     assert!(
-        env.player.hp < hp_before_safe - 0.05,
-        "Re-entering fire after 0.5s in + 0.8s out must take damage immediately (elapsed 1.3s > 1.0s warmup)"
+        env.player.hp < hp_before_safe - 1.5,
+        "Ducking out <0.5s between pulses must preserve warmup across pulses 3 & 4 (hp {} -> {})",
+        hp_before_safe,
+        env.player.hp
     );
 }
 
@@ -4713,4 +4740,352 @@ fn truth_gate_22_rev8_swing_cancel_and_doshortaction() {
     assert_eq!(tag_dl, "run_to_lantern", "Baseline must approach visible recoverable lantern in darkness");
     let (dx_dl, _) = PolicyAction::move_vec(a_dl.move_dir).expect("must move toward lantern");
     assert!(dx_dl > 0.5, "Baseline must move east toward the lit lantern (dx={})", dx_dl);
+}
+
+#[test]
+fn truth_gate_23_flower_cave_fire_burnout_and_empty_hand_craft() {
+    // 1. Burning AG (`MakeLargePropagator`, range 7u, heat 7.75/s) heats Flower A (capped at
+    //    `FLOWER_CAVE_MAX_HEAT_PER_SEC` = 3.75/s, decay 0.5/s) past `FLOWER_CAVE_FLASHPOINT` (7.5)
+    //    into a 7.5s smolder (`StartWildfire`) before igniting (`FLOWER_CAVE_BURN_SECS` = 20s).
+    //    Flower B sits 8.0u from AG (strictly outside AG's 7.0u propagation range!) and 2.5u
+    //    from Flower A (inside Flower A's 4.0u `MakeSmallPropagator` range), strictly isolating
+    //    flower-to-flower spread. Standing <2.0u from a burning flower also deals unarmored fire DPS!
+    let mut env = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        901,
+    );
+    env.shadow_pop_cd = 999.0;
+    env.arena.flowers.clear();
+    // AG at (-634, 557): Flower A at (-634, 562) (5.0u from AG), Flower B at (-634, 564.5)
+    // (7.5u from AG > 7.0u, 2.5u from Flower A < 4.0u), Flower C far away at (-650, 562).
+    env.arena.flowers.push(dst_ag_sim::arena::FlowerLight::new_lit(1, -634.0, 562.0, 8.19, 90.0));
+    env.arena.flowers.push(dst_ag_sim::arena::FlowerLight::new_lit(2, -634.0, 564.5, 8.19, 90.0));
+    env.arena.flowers.push(dst_ag_sim::arena::FlowerLight::new_lit(3, -650.0, 562.0, 8.19, 90.0));
+    env.ag.x = -634.0;
+    env.ag.z = 557.0;
+    env.ag.state = AgState::StunLoop;
+    env.ag.stun_target_ticks = 1800;
+    env.ag.ignite();
+    env.player.x = -650.0;
+    env.player.z = 562.0;
+    env.player.hands = HandItem::Hambat;
+
+    // Step until Flower A starts smoldering: cold flower absorbs its full first pulse (native default
+    // flashpoint=100 cap), then subsequent 0.5s updates reroll via outCubic (~2.58/s avg) -> 2..8s.
+    let mut first_heat_seen = 0.0f32;
+    let mut smolder_tick = None;
+    for tk in 1..=240 {
+        env.step_single_tick();
+        if first_heat_seen == 0.0 && env.arena.flowers[0].heat > 0.0 {
+            first_heat_seen = env.arena.flowers[0].heat;
+        }
+        if env.arena.flowers[0].smolder_rem > 0.0 {
+            smolder_tick = Some(tk);
+            break;
+        }
+    }
+    assert!(
+        first_heat_seen > 1.6,
+        "Cold flower must absorb full initial AG pulse (~1.9u heat at 5u) before first Update rerolls cap (got {first_heat_seen:.2})"
+    );
+    let st = smolder_tick.expect("Burning AG must push Flower A into smolder within 8s");
+    assert!(st >= 60, "Subsequent cubic heat cap must prevent <2s instant flashpoint (smoldered at tick {st})");
+    assert_eq!(
+        env.arena.flowers[0].state,
+        dst_ag_sim::arena::FlowerLightState::On,
+        "Smoldering flower must retain normal light and NOT burn/spread immediately"
+    );
+    assert_eq!(env.arena.flowers[1].heat, 0.0, "Flower B (>7u from AG) must receive zero heat from AG");
+    // Extinguish AG immediately so Flower B can ONLY be heated by Flower A once Flower A finishes smoldering!
+    env.ag.burn_rem = 0.0;
+
+    // After 3s of smolder (90 ticks < 6s minimum on 2s SmolderUpdate ticks), Flower A is still smoldering.
+    for _ in 0..90 {
+        env.step_single_tick();
+    }
+    assert!(env.arena.flowers[0].smolder_rem > 0.0);
+    assert_eq!(env.arena.flowers[0].state, dst_ag_sim::arena::FlowerLightState::On);
+    assert_eq!(env.arena.flowers[1].heat, 0.0, "Smoldering Flower A must not spread heat before Ignite()");
+
+    // Advance past remaining ~5.5s of smolder (180 ticks = 6.0s) -> Flower A ignites with ~20s burn timer
+    // while PRESERVING its own 8.19u flower light until burnout (Klei MakeMediumBurnable separate fire FX)!
+    for _ in 0..180 {
+        env.step_single_tick();
+    }
+    assert!(env.arena.flowers[0].is_burning(), "Flower A must ignite after 2s-ticked smolder");
+    assert_eq!(
+        env.arena.flowers[0].state,
+        dst_ag_sim::arena::FlowerLightState::On,
+        "Igniting a lit flower must preserve its own On light cycle until burnout"
+    );
+    assert!(
+        (env.arena.flowers[0].radius - 8.19).abs() < 0.05,
+        "Burning lit flower must keep full 8.19u light radius until burnout (got {})",
+        env.arena.flowers[0].radius
+    );
+    assert!(
+        env.arena.flowers[0].burn_rem > 16.5,
+        "Native MakeMediumBurnable burn time must be 20s (remaining={})",
+        env.arena.flowers[0].burn_rem
+    );
+
+    // Moving-player pulse check on burning Flower A: step inside <2.0u right after a pulse and
+    // leave before the next 0.5s pulse -> 0 exposure and 0 damage!
+    while env.arena.flowers[0].prop_pulse_ticks != PROPAGATOR_PULSE_TICKS {
+        env.step_single_tick();
+    }
+    let hp_move0 = env.player.hp;
+    env.player.x = -634.0;
+    env.player.z = 560.5;
+    for _ in 0..12 {
+        env.step_single_tick(); // 0.40s inside <2.0u between pulses
+    }
+    env.player.z = 559.0; // leave before the 15-tick pulse fires!
+    for _ in 0..5 {
+        env.step_single_tick();
+    }
+    assert!(!env.player.fire_taking_damage && (env.player.hp - hp_move0).abs() < 1e-4, "Moving through burning flower between 0.5s pulses must register 0 exposure/dmg");
+
+    // Stationary within 1.5u (<2.0u MakeSmallPropagator damagerange) of burning Flower A (AG extinguished):
+    // 3 warmup pulses (1.5s) + 4 damage pulses (2.0s @ 2.0 HP/pulse = 8.0 HP unarmored)!
+    env.player.x = -634.0;
+    env.player.z = 560.5;
+    let hp_before = env.player.hp;
+    let head_before = env.player.head_durability;
+    for _ in 0..105 {
+        env.step_single_tick(); // 3.5s: 3 warmup pulses + 4 damage pulses (~8 HP)
+    }
+    assert!(
+        env.player.hp < hp_before - 5.5 && env.player.hp > hp_before - 10.5,
+        "Burning flower within 2u must deal ~4 HP/s unarmored on 0.5s pulses after 1s warmup (hp {} -> {})",
+        hp_before,
+        env.player.hp
+    );
+    assert!(
+        (env.player.head_durability - head_before).abs() < 1e-4,
+        "Burning flower fire damage must bypass helmet armor"
+    );
+    // Step away 3.0u (>2.0u) for 1.0s (>0.5s FIRE_TIMEOUT) -> fire warmup resets; re-entering for 1.0s deals 0 dmg!
+    let hp_after_retreat = env.player.hp;
+    env.player.z = 559.0;
+    for _ in 0..30 {
+        env.step_single_tick();
+    }
+    assert!(!env.player.fire_taking_damage && env.player.fire_exposure_secs == 0.0, "1.0s break from burning flower must reset fire warmup");
+    env.player.z = 560.5;
+    for _ in 0..30 {
+        env.step_single_tick();
+    }
+    assert!(
+        (env.player.hp - hp_after_retreat).abs() < 1e-4,
+        "Re-entering burning flower after 1.0s break must restart 1.0s warmup with 0 immediate dmg"
+    );
+    // Move Wilson back to safety and let 45s pass so Flower A ignites Flower B and both burn out to Burnt ashes.
+    env.player.x = -650.0;
+    env.player.z = 562.0;
+    for _ in 0..1350 {
+        env.step_single_tick();
+    }
+    assert_eq!(
+        env.arena.flowers[0].state,
+        dst_ag_sim::arena::FlowerLightState::Burnt,
+        "Ignited Flower A must burn permanently to Burnt ashes"
+    );
+    assert_eq!(env.arena.flowers[0].radius, 0.0);
+    assert_eq!(
+        env.arena.flowers[1].state,
+        dst_ag_sim::arena::FlowerLightState::Burnt,
+        "Flower B (2.5u from Flower A, 7.5u from AG) must chain-ignite strictly from Flower A and burn to ashes"
+    );
+    assert_eq!(env.arena.flowers[1].radius, 0.0);
+    assert_eq!(
+        env.arena.flowers[2].state,
+        dst_ag_sim::arena::FlowerLightState::On,
+        "Distant Flower C outside fire propagation range must remain lit"
+    );
+
+    // Standing right on top of Burnt flowers with a lit lantern must NEVER recharge/relight them!
+    env.player.x = -634.0;
+    env.player.z = 562.0;
+    env.player.hands = HandItem::Lantern;
+    for _ in 0..90 {
+        env.step_single_tick();
+    }
+    assert_eq!(env.arena.flowers[0].state, dst_ag_sim::arena::FlowerLightState::Burnt);
+    assert_eq!(env.arena.flowers[0].radius, 0.0);
+
+    // 1b. FXLevel 3 flame radius (`4.0u`, fire.lua:22) when the burning flower's own light is OFF:
+    //     a Recharging burning flower still provides 4.0u ambient flame light (covers 3.5u, not 4.5u)
+    //     and wakes a neighboring Charged flower 3.5u away!
+    let mut e_dark_burn = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        904,
+    );
+    e_dark_burn.shadow_pop_cd = 999.0;
+    e_dark_burn.ag.x = -655.0;
+    e_dark_burn.ag.state = AgState::StunLoop;
+    e_dark_burn.ag.stun_target_ticks = 900;
+    e_dark_burn.player.x = -650.0;
+    e_dark_burn.player.z = 562.0;
+    e_dark_burn.player.hands = HandItem::Hambat;
+    e_dark_burn.arena.flowers.clear();
+    let mut f_burn = dst_ag_sim::arena::FlowerLight::new_lit(30, -634.0, 562.0, 8.19, 90.0);
+    f_burn.state = dst_ag_sim::arena::FlowerLightState::Recharging;
+    f_burn.state_timer = 100.0;
+    f_burn.radius = 0.0;
+    f_burn.burn_rem = 15.0;
+    e_dark_burn.arena.flowers.push(f_burn);
+    let mut f_charged = dst_ag_sim::arena::FlowerLight::new_lit(31, -630.5, 562.0, 8.19, 90.0); // 3.5u away (< 4.0u!)
+    f_charged.state = dst_ag_sim::arena::FlowerLightState::Charged;
+    f_charged.radius = 0.0;
+    e_dark_burn.arena.flowers.push(f_charged);
+    assert!(
+        e_dark_burn.arena.max_ambient_light_at(-630.5, 562.0) > 0.4,
+        "FXLevel 3 flame (r=4.0u) on dark burning flower must illuminate 3.5u away"
+    );
+    assert_eq!(
+        e_dark_burn.arena.max_ambient_light_at(-629.5, 562.0),
+        0.0,
+        "FXLevel 3 flame (r=4.0u) must not illuminate 4.5u away"
+    );
+    e_dark_burn.step_single_tick();
+    assert_eq!(
+        e_dark_burn.arena.flowers[1].state,
+        dst_ag_sim::arena::FlowerLightState::On,
+        "Dark burning flower's 4.0u FXLevel 3 flame must wake a Charged flower 3.5u away"
+    );
+
+    // 1c. Burning-flower fire pulses also damage an extinguished AG within 2.0u (`propagator.lua:219-233`),
+    //     and simultaneous heat sources stop adding heat immediately upon crossing flashpoint (`pauseheating`).
+    let mut e_ag_fire = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        905,
+    );
+    e_ag_fire.shadow_pop_cd = 999.0;
+    e_ag_fire.arena.flowers.clear();
+    let mut fb1 = dst_ag_sim::arena::FlowerLight::new_lit(40, -634.0, 562.0, 8.19, 90.0);
+    fb1.burn_rem = 15.0;
+    fb1.prop_pulse_ticks = 1; // pulses on next tick!
+    let mut fb2 = dst_ag_sim::arena::FlowerLight::new_lit(41, -634.0, 563.0, 8.19, 90.0);
+    fb2.burn_rem = 15.0;
+    fb2.prop_pulse_ticks = 1; // also pulses on next tick!
+    let mut f_tgt = dst_ag_sim::arena::FlowerLight::new_lit(42, -634.0, 562.5, 8.19, 90.0);
+    f_tgt.heat = FLOWER_CAVE_FLASHPOINT - 0.1; // 1st pulse pushes past 7.5; 2nd same-tick pulse MUST be rejected!
+    f_tgt.prop_pulse_ticks = 15;
+    e_ag_fire.arena.flowers.push(fb1);
+    e_ag_fire.arena.flowers.push(fb2);
+    e_ag_fire.arena.flowers.push(f_tgt);
+    e_ag_fire.ag.x = -634.0;
+    e_ag_fire.ag.z = 561.0; // 1.0u from fb1 (<2.0u), 2.0u from fb2 (not <2.0u)
+    e_ag_fire.ag.state = AgState::StunLoop;
+    e_ag_fire.ag.stun_target_ticks = 900;
+    e_ag_fire.ag.burn_rem = 0.0;
+    let mut sp_fire = Spider::spawn_with_period(43, -633.0, 561.0, SpiderTarget::None, 5.0); // 1.41u from fb1 (<2.0u), 2.24u from fb2 (>=2.0u)
+    sp_fire.drop_rem = 0.0;
+    let sp_hp0 = sp_fire.hp;
+    e_ag_fire.spiders.push(sp_fire);
+    let ag_hp0 = e_ag_fire.ag.hp;
+    e_ag_fire.step_single_tick();
+    assert!(e_ag_fire.arena.flowers[2].smolder_rem > 0.0, "Target flower must enter smolder on crossing flashpoint");
+    assert!(
+        e_ag_fire.arena.flowers[2].heat < FLOWER_CAVE_FLASHPOINT + 2.1,
+        "pauseheating must reject the 2nd same-tick heat pulse after crossing flashpoint (heat={:.2})",
+        e_ag_fire.arena.flowers[2].heat
+    );
+    // Step 3.5s (105 ticks) -> both AG and landed cave spider within 2.0u of fb1 take fire pulse dmg!
+    for _ in 0..105 {
+        e_ag_fire.step_single_tick();
+    }
+    assert!(
+        e_ag_fire.ag.hp < ag_hp0 - 5.5 && e_ag_fire.ag.hp > ag_hp0 - 12.5,
+        "Extinguished AG within 2.0u of a burning flower must take fire pulse damage (hp {} -> {})",
+        ag_hp0,
+        e_ag_fire.ag.hp
+    );
+    assert!(
+        e_ag_fire.spiders[0].hp < sp_hp0 - 5.5 && e_ag_fire.spiders[0].hp > sp_hp0 - 12.5,
+        "Landed cave spider within 2.0u of a burning flower must take fire pulse damage (hp {} -> {})",
+        sp_hp0,
+        e_ag_fire.spiders[0].hp
+    );
+
+    // 2. Clustered heat accelerates `Burnable:SmolderUpdate` (nearbyheat within 12u > 20 -> up to 2.2x).
+    let mut e_cluster = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        903,
+    );
+    e_cluster.shadow_pop_cd = 999.0;
+    e_cluster.ag.x = -655.0;
+    e_cluster.ag.state = AgState::StunLoop;
+    e_cluster.ag.stun_target_ticks = 900;
+    e_cluster.arena.flowers.clear();
+    // Isolated smoldering flower at (-620, 562) vs 6-flower hot cluster at (-634, 562) (nearby_heat ~ 48 > 20).
+    // Give both the same initial 2.0s SmolderUpdate phase so we strictly isolate nearby-heat acceleration.
+    let mut iso = dst_ag_sim::arena::FlowerLight::new_lit(10, -620.0, 562.0, 8.19, 90.0);
+    iso.heat = 8.0;
+    iso.smolder_rem = FLOWER_CAVE_SMOLDER_SECS;
+    iso.smolder_tick_rem = FLOWER_CAVE_SMOLDER_TICK_SECS;
+    e_cluster.arena.flowers.push(iso);
+    for idx in 0..6u32 {
+        let mut cf = dst_ag_sim::arena::FlowerLight::new_lit(20 + idx, -634.0 + (idx as f32) * 0.5, 562.0, 8.19, 90.0);
+        cf.heat = 8.0;
+        cf.smolder_rem = FLOWER_CAVE_SMOLDER_SECS;
+        cf.smolder_tick_rem = FLOWER_CAVE_SMOLDER_TICK_SECS;
+        e_cluster.arena.flowers.push(cf);
+    }
+    let mut iso_ign_tick = None;
+    let mut clus_ign_tick = None;
+    for tk in 1..=260 {
+        e_cluster.step_single_tick();
+        if iso_ign_tick.is_none() && e_cluster.arena.flowers[0].is_burning() {
+            iso_ign_tick = Some(tk);
+        }
+        if clus_ign_tick.is_none() && e_cluster.arena.flowers[1].is_burning() {
+            clus_ign_tick = Some(tk);
+        }
+    }
+    let it = iso_ign_tick.expect("Isolated smoldering flower must ignite");
+    let ct = clus_ign_tick.expect("Clustered smoldering flower must ignite");
+    assert!(
+        ct + 20 < it,
+        "Hot flower cluster must ignite significantly faster than isolated flower (cluster={ct}, isolated={it})"
+    );
+
+    // 3. Empty HANDS: vanilla DST auto-equips a newly crafted torch directly into HANDS.
+    let mut e_craft = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            ..SimConfig::default()
+        },
+        902,
+    );
+    e_craft.shadow_pop_cd = 999.0;
+    e_craft.ag.x = -655.0;
+    e_craft.ag.state = AgState::StunLoop;
+    e_craft.ag.stun_target_ticks = 900;
+    e_craft.player.hands = HandItem::None;
+    let tc0 = e_craft.player.torch_cnt();
+    e_craft.step(PolicyAction::new(0, VerbAction::CraftTorch));
+    for _ in 0..15 {
+        e_craft.step(PolicyAction::new(0, VerbAction::None));
+    }
+    assert_eq!(e_craft.player.hands, HandItem::Torch, "CraftTorch into empty HANDS must auto-equip");
+    assert_eq!(e_craft.player.torch_cnt(), tc0 + 1);
 }

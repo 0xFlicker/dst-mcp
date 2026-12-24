@@ -379,6 +379,94 @@ class DistillGruTests(unittest.TestCase):
                 self.assertEqual(t.dtype, torch.float32, f"critic param {k} must stay fp32")
                 self.assertTrue(bool(torch.isfinite(t).all()), f"critic param {k} has non-finite values")
 
+    def test_discipline_penalties_are_non_farmable_and_cover_light_torch_overcraft(self) -> None:
+        from sim.train import OBS_DIM
+        from sim.train.ppo import _compute_discipline_penalties
+
+        obs = np.zeros((5, OBS_DIM), dtype=np.float32)
+        v_act = np.zeros((5,), dtype=np.uint8)
+        # Env 0: holding torch & ATTACK_AG -> torch_ag_pen
+        obs[0, 13] = 1.0
+        v_act[0] = 1
+        # Env 1: holding lantern inside lit flower_cave (r=8.0, d=2.0 <= 6.8) -> light_in_light_pen
+        obs[1, 12] = 1.0
+        obs[1, 150] = 2.0 / 25.0
+        obs[1, 152] = 8.0 / 10.0
+        # Env 2: holding hambat inside lit flower_cave -> 0 penalty
+        obs[2, 11] = 1.0
+        obs[2, 150] = 1.0 / 25.0
+        obs[2, 152] = 8.0 / 10.0
+        # Env 3: holding torch in darkness (near flower edge d=7.5 > 8.0-1.2) & crafting 3rd hat (hats=2 -> ok) -> 0
+        obs[3, 13] = 1.0
+        obs[3, 150] = 7.5 / 25.0
+        obs[3, 152] = 8.0 / 10.0
+        obs[3, 17] = 2.0 / 4.0
+        v_act[3] = 11
+        # Env 4: crafting 4th hat (hats=3 >= 2.9) while holding hambat in fresh glow -> overcraft_pen only
+        obs[4, 11] = 1.0
+        obs[4, 10] = 0.8
+        obs[4, 17] = 3.0 / 4.0
+        v_act[4] = 11
+
+        pen = _compute_discipline_penalties(
+            obs, v_act, torch_ag_pen=0.05, light_in_light_pen=0.004, overcraft_pen=0.15
+        )
+        self.assertTrue(bool((pen >= 0.0).all()), "discipline penalties must be strictly non-negative")
+        np.testing.assert_allclose(pen, [0.05, 0.004, 0.0, 0.0, 0.15], atol=1e-6)
+
+        # Torch overcraft check: crafting when carrying >= 1 torch OR with an active ground torch
+        # (`obs[156] > 0.5`) triggers overcraft_pen; crafting with 0 carried and 0 ground torches does not.
+        obs2 = np.zeros((3, OBS_DIM), dtype=np.float32)
+        obs2[0, 18] = 0.0
+        obs2[1, 18] = 1.0 / 3.0
+        obs2[2, 18] = 0.0
+        obs2[2, 156] = 1.0  # tossed burning torch already on the ground!
+        v2 = np.array([12, 12, 12], dtype=np.uint8)
+        pen2 = _compute_discipline_penalties(obs2, v2, overcraft_pen=0.15)
+        np.testing.assert_allclose(pen2, [0.0, 0.15, 0.15], atol=1e-6)
+
+        # Ground-lantern ambiguity, glowberry combat-vision cutoff (0.65), confirmed ground torch,
+        # active swing exemption (`obs[7]=1`), and dark-target attack exemption:
+        # Env 0: holding torch next to a ground lantern (`obs[147]=1` can be dark!) -> 0 penalty.
+        # Env 1: holding lantern next to a confirmed-lit landed ground torch (`obs[156]=1, obs[159]=1`) -> light_in_light_pen.
+        # Env 2: holding lantern with fading glowberry (`obs[10]=0.60 < 0.65` pinhole!) -> 0 penalty.
+        # Env 3: holding lantern with fresh glowberry (`obs[10]=0.70 >= 0.65` full vision) -> light_in_light_pen.
+        # Env 4: Wilson in lit flower (r=8, d=2) attacking AG in darkness (12u away from flower) -> 0 penalty!
+        # Env 5: Wilson in lit flower (r=8, d=2) attacking AG ALSO inside flower (3u away) -> light_in_light_pen!
+        # Env 6: Wilson in lit flower holding NONE while `swing_active` (`obs[7]=1`) resolves -> 0 penalty!
+        obs3 = np.zeros((7, OBS_DIM), dtype=np.float32)
+        v3 = np.zeros((7,), dtype=np.uint8)
+        obs3[0, 13] = 1.0
+        obs3[0, 15] = 0.8
+        obs3[0, 147] = 1.0
+        obs3[0, 148] = 1.0 / 25.0
+        obs3[1, 12] = 1.0
+        obs3[1, 156] = 1.0
+        obs3[1, 157] = 1.5 / 25.0
+        obs3[1, 159] = 1.0
+        obs3[2, 12] = 1.0
+        obs3[2, 10] = 0.60
+        obs3[3, 12] = 1.0
+        obs3[3, 10] = 0.70
+        obs3[4, 12] = 1.0
+        obs3[4, 150] = 2.0 / 25.0
+        obs3[4, 152] = 8.0 / 10.0
+        obs3[4, 36] = 1.0
+        obs3[4, 37] = 14.0 / 25.0  # 12u from flower (outside r=8!)
+        v3[4] = 1
+        obs3[5, 12] = 1.0
+        obs3[5, 150] = 2.0 / 25.0
+        obs3[5, 152] = 8.0 / 10.0
+        obs3[5, 36] = 1.0
+        obs3[5, 37] = 5.0 / 25.0  # 3u from flower (inside r=8!)
+        v3[5] = 1
+        obs3[6, 12] = 1.0
+        obs3[6, 7] = 1.0  # swing_active
+        obs3[6, 150] = 2.0 / 25.0
+        obs3[6, 152] = 8.0 / 10.0
+        pen3 = _compute_discipline_penalties(obs3, v3, light_in_light_pen=0.004)
+        np.testing.assert_allclose(pen3, [0.0, 0.004, 0.0, 0.004, 0.0, 0.004, 0.0], atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

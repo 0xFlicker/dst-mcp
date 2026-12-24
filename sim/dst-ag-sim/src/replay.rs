@@ -277,7 +277,12 @@ impl SimReplay {
             s.push('}');
         }
         for fl in &env.arena.flowers {
-            if fl.radius <= 0.05 {
+            let eff_r = if fl.is_burning() {
+                fl.radius.max(crate::config::FLOWER_CAVE_FIRE_LIGHT_RADIUS)
+            } else {
+                fl.radius
+            };
+            if eff_r <= 0.05 {
                 continue;
             }
             if !first_l {
@@ -289,7 +294,7 @@ impl SimReplay {
             s.push_str(",\"z\":");
             fmt_f32(&mut s, fl.z);
             s.push_str(",\"r\":");
-            fmt_f32(&mut s, fl.radius);
+            fmt_f32(&mut s, eff_r);
             s.push('}');
         }
         s.push_str("]");

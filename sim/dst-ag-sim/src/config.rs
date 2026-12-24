@@ -41,7 +41,11 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   non-attack movement, `Equip*` hand swaps (`equip`/`unequip` events), and `DropLantern` /
 ///   `PickupLantern` (`doshortaction`, 6 ticks busy) all interrupt an active swing via
 ///   `exit_swing()` (`CancelAttack()` before Frame 8) and require `!player.is_busy()`.
-pub const SIM_SEMANTICS_REV: u32 = 8;
+/// - rev 9: model Klei `flower_cave.lua` `MakeMediumBurnable` + `MakeSmallPropagator` fire
+///   ignition/spread/permanent burnout from burning AG (`minotaur.lua` `MakeLargePropagator`),
+///   plus vanilla empty-hand `CraftTorch` auto-equip, verified against Live Trial #8
+///   (`rl-gru256-v8-trial-01.jsonl`).
+pub const SIM_SEMANTICS_REV: u32 = 9;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -190,6 +194,33 @@ pub const FLOWER_CAVE_TWEEN_MIN: f32 = 4.0;
 pub const FLOWER_CAVE_TWEEN_MAX: f32 = 8.0;
 pub const FLOWER_CAVE_FLARE_MULT: f32 = 1.33;
 pub const FLOWER_CAVE_FLARE_PEAK_FRAC: f32 = 0.33; // flower_cave.lua:65 k < .33 rise, .67 decay
+/// Klei `flower_cave.lua:336-337` (`MakeMediumBurnable` + `MakeSmallPropagator`),
+/// `standardcomponents.lua:178-245`, `propagator.lua:3,35,92-102,155-233`, `burnable.lua:212-288`,
+/// & `prefabs/fire.lua:22`: burning AG (`MakeLargePropagator`: range 6..8, heat 6..9.5) and
+/// burning flowers (range 3..5, heat 3..5, decay 0.5, damagerange 2.0) emit `PROPAGATOR_DT = 0.5s`
+/// pulses that heat unburnt `flower_cave` plants (capped per 0.5s update via Klei's cubic
+/// `Propagator:CalculateHeatCap`) past `flashpoint` (5..10 -> 7.5) into a `7.5s` smolder
+/// (`StartWildfire`), then ignite for `20.0s` (`MakeMediumBurnable`, FXLevel 3 flame radius `4.0u`
+/// separate from the flower's own light cycle) before turning permanently into `Burnt` ashes.
+pub const PROPAGATOR_PULSE_TICKS: u32 = 15; // Exact 0.5s @ 30 Hz (propagator.lua:3 PROPAGATOR_DT = 0.5)
+pub const PROPAGATOR_DT_SECS: f32 = (PROPAGATOR_PULSE_TICKS as f32) / 30.0;
+pub const PROPAGATOR_INIT_JITTER_SECS: f32 = 0.67; // propagator.lua:94 PROPAGATOR_DT + math.random() * 0.67
+pub const AG_FIRE_PROP_RANGE: f32 = 7.0; // MakeLargePropagator midpoint (6..8)
+pub const AG_FIRE_HEAT_OUTPUT: f32 = AG_BURN_DPS; // 7.75/s (6..9.5 midpoint)
+pub const FLOWER_CAVE_DEFAULT_INIT_FLASHPOINT: f32 = 100.0; // propagator.lua:10,27 initial cap rolled before MakeSmallPropagator
+pub const FLOWER_CAVE_FLASHPOINT: f32 = 7.5; // MakeSmallPropagator midpoint (5..10)
+pub const FLOWER_CAVE_SMOLDER_SECS: f32 = FLOWER_CAVE_FLASHPOINT; // burnable.lua:281 smoldertimeremaining = flashpoint
+pub const FLOWER_CAVE_SMOLDER_TICK_SECS: f32 = 2.0; // burnable.lua:1 SMOLDER_TICK_TIME = 2
+pub const FLOWER_CAVE_SMOLDER_HEAT_RADIUS: f32 = 12.0; // burnable.lua:216 FindEntities(x, y, z, 12)
+pub const FLOWER_CAVE_SMOLDER_HEAT_MIN: f32 = 20.0; // burnable.lua:236 Remap(nearbyheat, 20, 90, 1, 2.2)
+pub const FLOWER_CAVE_SMOLDER_HEAT_MAX: f32 = 90.0;
+pub const FLOWER_CAVE_SMOLDER_HEAT_MAX_MULT: f32 = 2.2;
+pub const FLOWER_CAVE_BURN_SECS: f32 = 20.0; // MakeMediumBurnable default time (standardcomponents.lua:181)
+pub const FLOWER_CAVE_PROP_RANGE: f32 = 4.0; // MakeSmallPropagator midpoint (3..5)
+pub const FLOWER_CAVE_HEAT_OUTPUT: f32 = 4.0; // MakeSmallPropagator midpoint (3..5)
+pub const FLOWER_CAVE_HEAT_DECAY: f32 = 0.5; // MakeSmallPropagator decayrate = 0.5 (standardcomponents.lua:207)
+pub const FLOWER_CAVE_FIRE_DAMAGE_RANGE: f32 = 2.0; // MakeSmallPropagator damagerange = 2 (standardcomponents.lua:211)
+pub const FLOWER_CAVE_FIRE_LIGHT_RADIUS: f32 = AG_BURN_LIGHT_RADIUS; // MakeMediumBurnable FXLevel 3 (fire.lua:22 radius = 4)
 
 /// World 7 SE ceiling `dropperweb` + `spider_dropper` (prefabs/dropperweb.lua, spider.lua, SGspider.lua).
 pub const DROPPERWEB_X: f32 = -619.5;
@@ -261,8 +292,8 @@ pub const AG_BURN_DPS: f32 = 7.75; // MakeLargePropagator heatoutput = 6..9.5 mi
 pub const AG_BURN_LIGHT_RADIUS: f32 = 4.0; // FXLevel 3 fire radius = 4 (prefabs/fire.lua)
 pub const AG_FIRE_DAMAGE_RANGE: f32 = 3.0; // MakeLargePropagator damagerange = 3 (standardcomponents.lua)
 pub const AG_FIRE_PLAYER_DPS: f32 = AG_BURN_DPS * 0.5; // heatoutput * PVP_DAMAGE_MOD(0.5) = 3.875 unarmored HP/s (propagator.lua)
-pub const PLAYER_FIRE_TIMESTART_SECS: f32 = 1.0; // Health.fire_timestart = 1 (components/health.lua)
-pub const PLAYER_FIRE_DECAY_SECS: f32 = 1.5; // Health:OnUpdate clears takingfiredamage after 1.5s out of fire
+pub const PLAYER_FIRE_TIMESTART_SECS: f32 = 1.0; // Health.fire_timestart = 1 (components/health.lua:81)
+pub const PLAYER_FIRE_DECAY_SECS: f32 = 0.5; // FIRE_TIMEOUT = .5 (components/health.lua:189,245)
 
 pub const AG_PAW_LOOP_TICKS: u32 = 45; // SGminotaur run_start SetTimeout(1.5) = 45t
 pub const AG_CHARGE_MAX_DIST: f32 = 25.0; // minotaurbrain.lua MAX_CHARGE_DIST = 25
@@ -752,6 +783,25 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, FLOWER_CAVE_TWEEN_MAX.to_bits() as u64);
     mix(&mut h, FLOWER_CAVE_FLARE_MULT.to_bits() as u64);
     mix(&mut h, FLOWER_CAVE_FLARE_PEAK_FRAC.to_bits() as u64);
+    mix(&mut h, PROPAGATOR_PULSE_TICKS as u64);
+    mix(&mut h, PROPAGATOR_DT_SECS.to_bits() as u64);
+    mix(&mut h, PROPAGATOR_INIT_JITTER_SECS.to_bits() as u64);
+    mix(&mut h, AG_FIRE_PROP_RANGE.to_bits() as u64);
+    mix(&mut h, AG_FIRE_HEAT_OUTPUT.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_DEFAULT_INIT_FLASHPOINT.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_FLASHPOINT.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_SMOLDER_SECS.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_SMOLDER_TICK_SECS.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_SMOLDER_HEAT_RADIUS.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_SMOLDER_HEAT_MIN.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_SMOLDER_HEAT_MAX.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_SMOLDER_HEAT_MAX_MULT.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_BURN_SECS.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_PROP_RANGE.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_HEAT_OUTPUT.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_HEAT_DECAY.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_FIRE_DAMAGE_RANGE.to_bits() as u64);
+    mix(&mut h, FLOWER_CAVE_FIRE_LIGHT_RADIUS.to_bits() as u64);
     mix(&mut h, DROPPERWEB_X.to_bits() as u64);
     mix(&mut h, DROPPERWEB_Z.to_bits() as u64);
     mix(&mut h, DROPPERWEB_CREEP_RADIUS.to_bits() as u64);

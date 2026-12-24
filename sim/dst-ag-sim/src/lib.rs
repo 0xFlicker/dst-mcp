@@ -428,6 +428,7 @@ impl ArenaEnv {
         mix_f32(&mut mix_u64, p.dark_timer);
         mix_f32(&mut mix_u64, p.charlie_target);
         mix_u64(((p.charlie_warned as u64) << 1) | p.charlie_has_struck as u64);
+        mix_u64(p.fire_taking_damage as u64);
         mix_f32(&mut mix_u64, p.fire_exposure_secs);
         mix_f32(&mut mix_u64, p.fire_cooldown_secs);
 
@@ -466,6 +467,10 @@ impl ArenaEnv {
         mix_u64(a.stun_total_ticks as u64);
         mix_f32(&mut mix_u64, a.burn_rem);
         mix_f32(&mut mix_u64, a.burn_delay);
+        mix_u64(a.fire_pulse_ticks as u64);
+        mix_u64(a.flower_fire_taking as u64);
+        mix_f32(&mut mix_u64, a.flower_fire_exposure_secs);
+        mix_f32(&mut mix_u64, a.flower_fire_cooldown_secs);
         mix_u64(a.leap_locked as u64);
         mix_f32(&mut mix_u64, a.leap_start_x);
         mix_f32(&mut mix_u64, a.leap_start_z);
@@ -495,6 +500,13 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, fl.state_timer);
             mix_f32(&mut mix_u64, fl.tween_dur);
             mix_f32(&mut mix_u64, fl.tween_elapsed);
+            mix_f32(&mut mix_u64, fl.heat);
+            mix_f32(&mut mix_u64, fl.smolder_rem);
+            mix_f32(&mut mix_u64, fl.smolder_tick_rem);
+            mix_f32(&mut mix_u64, fl.burn_rem);
+            mix_u64(fl.prop_pulse_ticks as u64);
+            mix_f32(&mut mix_u64, fl.heat_this_update);
+            mix_f32(&mut mix_u64, fl.max_heat_this_update);
         }
         mix_u64(self.arena.ground_torches.len() as u64);
         for gt in &self.arena.ground_torches {
@@ -588,6 +600,9 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, sp.leap_dx);
             mix_f32(&mut mix_u64, sp.leap_dz);
             mix_f32(&mut mix_u64, sp.cooldown);
+            mix_u64(sp.fire_taking_damage as u64);
+            mix_f32(&mut mix_u64, sp.fire_exposure_secs);
+            mix_f32(&mut mix_u64, sp.fire_cooldown_secs);
         }
         h
     }
@@ -1522,7 +1537,10 @@ impl ArenaEnv {
         if let Some((fx, fz)) = self.ag.fire_pos() {
             ext_lights.push((fx, fz, AG_BURN_LIGHT_RADIUS));
         }
-        self.arena.tick_flowers(DT, &ext_lights, &mut self.rng);
+        let ag_fire_pulse = self.ag.step_fire_pulse(&mut self.rng);
+        let flower_fire_pulses = self
+            .arena
+            .tick_flowers(DT, &ext_lights, ag_fire_pulse, &mut self.rng);
 
         // 3. Survival / lighting / Charlie tick (with tentacle, spider_dropper & shadowcreature sanity auras).
         let mut extra_san_drain = 0.0f32;
@@ -1550,13 +1568,30 @@ impl ArenaEnv {
                 }
             }
         }
-        self.player.tick_survival(DT, &self.arena, self.ag.fire_pos(), extra_san_drain, &mut self.rng);
+        self.player.tick_survival(
+            DT,
+            &self.arena,
+            self.ag.fire_pos(),
+            ag_fire_pulse,
+            &flower_fire_pulses,
+            extra_san_drain,
+            &mut self.rng,
+        );
         if self.player.dead {
             self.done = true;
             self.outcome = Outcome::WilsonDied;
             self.player.update_lighting(&self.arena, self.ag.fire_pos());
             return;
         }
+        let (ag_killed_by_flower_fire, _) =
+            self.ag.apply_flower_fire_pulses(DT, ag_fire_pulse, &flower_fire_pulses);
+        if ag_killed_by_flower_fire {
+            self.on_ag_died();
+        }
+        for sp in &mut self.spiders {
+            sp.apply_fire_pulses(DT, ag_fire_pulse, &flower_fire_pulses);
+        }
+        self.spiders.retain(|sp| sp.hp > 0.0);
 
         // 4. Arena scheduled/falling cave-ins & obstacle timers.
         let impacts = self.arena.tick(DT);

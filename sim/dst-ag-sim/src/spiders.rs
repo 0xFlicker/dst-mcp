@@ -47,6 +47,10 @@ pub struct Spider {
     pub leap_dz: f32,
     pub hit_done: bool,
     pub cooldown: f32,
+    /// `health.lua` fire proximity tracking (`fire_timestart = 1.0s`, `FIRE_TIMEOUT = 0.5s`).
+    pub fire_taking_damage: bool,
+    pub fire_exposure_secs: f32,
+    pub fire_cooldown_secs: f32,
 }
 
 fn resolve_spider_pos(
@@ -118,6 +122,9 @@ impl Spider {
             leap_dz: 0.0,
             hit_done: false,
             cooldown: 0.5,
+            fire_taking_damage: false,
+            fire_exposure_secs: 0.0,
+            fire_cooldown_secs: 0.0,
         }
     }
 
@@ -150,6 +157,49 @@ impl Spider {
             self.target = attacker;
         }
         false
+    }
+
+    /// Apply `PROPAGATOR_DT = 0.5s` fire proximity pulses from burning AG (`<3.0u`) and burning
+    /// `flower_cave` plants (`<2.0u`) to a landed spider (`propagator.lua:219-233`, `health.lua:189-254`).
+    pub fn apply_fire_pulses(
+        &mut self,
+        dt: f32,
+        ag_fire_pulse: Option<(f32, f32)>,
+        flower_fire_pulses: &[(f32, f32)],
+    ) {
+        if self.hp <= 0.0 || self.drop_rem > 0.0 {
+            return;
+        }
+        if self.fire_taking_damage {
+            self.fire_exposure_secs += dt;
+            self.fire_cooldown_secs += dt;
+        }
+        let mut pulse_dmg = 0.0f32;
+        if let Some((fx, fz)) = ag_fire_pulse {
+            if dist(self.x, self.z, fx, fz) < AG_FIRE_DAMAGE_RANGE {
+                pulse_dmg += AG_FIRE_PLAYER_DPS * PROPAGATOR_DT_SECS;
+            }
+        }
+        for &(fx, fz) in flower_fire_pulses {
+            if dist(self.x, self.z, fx, fz) < FLOWER_CAVE_FIRE_DAMAGE_RANGE {
+                pulse_dmg += FLOWER_CAVE_HEAT_OUTPUT * PROPAGATOR_DT_SECS;
+            }
+        }
+        if pulse_dmg > 0.0 {
+            if !self.fire_taking_damage || self.fire_cooldown_secs > PLAYER_FIRE_DECAY_SECS + 1e-4 {
+                self.fire_taking_damage = true;
+                self.fire_exposure_secs = 0.0;
+            }
+            self.fire_cooldown_secs = 0.0;
+            if self.fire_exposure_secs > PLAYER_FIRE_TIMESTART_SECS + 1e-4 {
+                self.hp = (self.hp - pulse_dmg).max(0.0);
+            }
+        } else if self.fire_taking_damage && self.fire_cooldown_secs > PLAYER_FIRE_DECAY_SECS + 1e-4
+        {
+            self.fire_taking_damage = false;
+            self.fire_exposure_secs = 0.0;
+            self.fire_cooldown_secs = 0.0;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

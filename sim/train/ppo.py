@@ -463,6 +463,78 @@ def _compute_hat_craft_bonus(
     return bonus, next_cnt
 
 
+def _compute_discipline_penalties(
+    pre_obs: np.ndarray,
+    v_act: np.ndarray,
+    torch_ag_pen: float = 0.0,
+    light_in_light_pen: float = 0.0,
+    overcraft_pen: float = 0.0,
+) -> np.ndarray:
+    """Strictly non-negative (`>= 0`, subtracted from reward) client-visible discipline penalties.
+
+    Computed from `pre_obs` (before `ArenaVecEnv.step` overwrites its buffer) and `v_act`:
+    1. `torch_ag_pen`: issuing `ATTACK_AG` (verb 1) while holding a torch (`obs[13] > 0.5`),
+       preventing AG ignition that burns down arena `flower_cave` lights and triggers fire DPS.
+    2. `light_in_light_pen`: holding a carried light (`lantern` `obs[12]` or `torch` `obs[13]`)
+       while already safely inside confirmed hands-free/stationary light (fresh glowberry
+       with full combat vision `obs[10] >= 0.65`, OR inside a lit `flower_cave` / landed
+       ground torch AND not attacking a dark target outside stationary light), nudging
+       Wilson to wield his Ham Bat and conserve light fuel without penalizing light needed
+       for `CanEntitySeeTarget`. Excludes `obs[147]` ground lanterns (lit state unknown).
+    3. `overcraft_pen`: issuing `CRAFT_FOOTBALLHAT` (verb 11) with `>= 3` hats (`obs[17]*4 >= 2.9`,
+       i.e. crafting a 4th+ hat) or `CRAFT_TORCH` (verb 12) with `>= 1` torch (`obs[18]*3 >= 0.9`,
+       i.e. crafting a 2nd+ torch, matching AGENTS.md's single-torch policy).
+    """
+    n = pre_obs.shape[0]
+    pen = np.zeros((n,), dtype=np.float32)
+    if torch_ag_pen > 0.0:
+        torch_ag = (pre_obs[:, 13] > 0.5) & (v_act == 1)
+        pen += np.where(torch_ag, float(torch_ag_pen), 0.0).astype(np.float32)
+    if light_in_light_pen > 0.0:
+        holding_light = (pre_obs[:, 12] > 0.5) | (pre_obs[:, 13] > 0.5)
+        fresh_glow = pre_obs[:, 10] >= 0.65
+        f1x, f1z, f1r = pre_obs[:, 150] * 25.0, pre_obs[:, 151] * 25.0, pre_obs[:, 152] * 10.0
+        f1d = np.hypot(f1x, f1z)
+        in_f1 = (f1r > 1.5) & (f1d <= f1r - 1.2)
+        f2x, f2z, f2r = pre_obs[:, 153] * 25.0, pre_obs[:, 154] * 25.0, pre_obs[:, 155] * 10.0
+        f2d = np.hypot(f2x, f2z)
+        in_f2 = (f2r > 1.5) & (f2d <= f2r - 1.2)
+        in_gt = np.zeros((n,), dtype=bool)
+        for slot in range(4):
+            base = 156 + slot * 4
+            gt_d = np.hypot(pre_obs[:, base + 1] * 25.0, pre_obs[:, base + 2] * 25.0)
+            in_gt |= (pre_obs[:, base] > 0.5) & (pre_obs[:, base + 3] > 0.5) & (gt_d <= 2.2)
+        in_stat_light = in_f1 | in_f2 | in_gt
+        # Without fresh glowberry, Player::can_see_point checks illumination AT the target.
+        # Exempt active swings (`obs[7] > 0.5`) so holding `NONE` while a dark-target swing
+        # resolves is never penalized, along with non-AG attacks and dark-AG attacks.
+        is_swinging = pre_obs[:, 7] > 0.5
+        is_non_ag_atk = (v_act == 2) | (v_act == 3) | (v_act == 16)
+        ag_vis = pre_obs[:, 36] > 0.5
+        ag_x, ag_z = pre_obs[:, 37] * 25.0, pre_obs[:, 38] * 25.0
+        ag_in_stat = ag_vis & (
+            ((f1r > 1.5) & (np.hypot(ag_x - f1x, ag_z - f1z) <= f1r - 0.5))
+            | ((f2r > 1.5) & (np.hypot(ag_x - f2x, ag_z - f2z) <= f2r - 0.5))
+        )
+        for slot in range(4):
+            base = 156 + slot * 4
+            gtx, gtz = pre_obs[:, base + 1] * 25.0, pre_obs[:, base + 2] * 25.0
+            ag_in_stat |= ag_vis & (pre_obs[:, base] > 0.5) & (pre_obs[:, base + 3] > 0.5) & (
+                np.hypot(ag_x - gtx, ag_z - gtz) <= 4.5
+            )
+        stat_target_ok = (~is_swinging) & (~is_non_ag_atk) & ((v_act != 1) | ag_in_stat)
+        in_ext_light = fresh_glow | (in_stat_light & stat_target_ok)
+        pen += np.where(holding_light & in_ext_light, float(light_in_light_pen), 0.0).astype(np.float32)
+    if overcraft_pen > 0.0:
+        over_hat = (v_act == 11) & (pre_obs[:, 17] * 4.0 >= 2.9)
+        gt_cnt = np.zeros((n,), dtype=np.float32)
+        for slot in range(4):
+            gt_cnt += (pre_obs[:, 156 + slot * 4] > 0.5).astype(np.float32)
+        over_torch = (v_act == 12) & ((pre_obs[:, 18] * 3.0 + gt_cnt) >= 0.9)
+        pen += np.where(over_hat | over_torch, float(overcraft_pen), 0.0).astype(np.float32)
+    return pen
+
+
 class _MixedArenaVecEnv:
     """Combines multiple `ArenaVecEnv` pools (e.g. domain-randomized + exact Day 9.74 kit)
     behind the exact same `reset`/`step` interface without modifying the Rust simulator."""
@@ -609,6 +681,9 @@ def train_ppo(
     spider_frac: float = 0.5,
     tentacle_prox_pen: float = 0.0,
     tentacle_prox_radius: float = 5.2,
+    torch_ag_pen: float = 0.0,
+    light_in_light_pen: float = 0.0,
+    overcraft_pen: float = 0.0,
     unbury_bias: float = -2.0,
     eval_every: int = 40,
     eval_seeds: int = 25,
@@ -658,6 +733,9 @@ def train_ppo(
     spider_frac = _validate_finite_float("spider_frac", spider_frac, 0.0, 1.0)
     tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
     tentacle_prox_radius = _validate_finite_float("tentacle_prox_radius", tentacle_prox_radius, 0.5, 25.0)
+    torch_ag_pen = _validate_finite_float("torch_ag_pen", torch_ag_pen, 0.0, MAX_SHAPING_FLOAT)
+    light_in_light_pen = _validate_finite_float("light_in_light_pen", light_in_light_pen, 0.0, MAX_SHAPING_FLOAT)
+    overcraft_pen = _validate_finite_float("overcraft_pen", overcraft_pen, 0.0, MAX_SHAPING_FLOAT)
     hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(hp_loss_coef, hp_heal_coef)
 
     batch_steps = num_envs * rollout_len
@@ -717,6 +795,15 @@ def train_ppo(
         )
         tentacle_prox_radius = _validate_finite_float(
             "resumed tentacle_prox_radius", resumed_ts["tentacle_prox_radius"], 0.5, 25.0
+        )
+        torch_ag_pen = _validate_finite_float(
+            "resumed torch_ag_pen", resumed_ts["torch_ag_pen"], 0.0, MAX_SHAPING_FLOAT
+        )
+        light_in_light_pen = _validate_finite_float(
+            "resumed light_in_light_pen", resumed_ts["light_in_light_pen"], 0.0, MAX_SHAPING_FLOAT
+        )
+        overcraft_pen = _validate_finite_float(
+            "resumed overcraft_pen", resumed_ts["overcraft_pen"], 0.0, MAX_SHAPING_FLOAT
         )
         hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(
             resumed_ts["hp_loss_coef"], resumed_ts["hp_heal_coef"], prefix="resumed "
@@ -1051,6 +1138,18 @@ def train_ppo(
                 else:
                     acts_cpu = torch.stack((m_act, v_act), dim=0).to(dtype=torch.uint8).cpu().numpy()
                     m_act_np, v_act_np = acts_cpu[0], acts_cpu[1]
+                # Compute client-visible discipline penalties on `obs_np` BEFORE `env.step` mutates it in-place.
+                disc_pen_pre = (
+                    _compute_discipline_penalties(
+                        obs_np,
+                        v_act_np,
+                        torch_ag_pen=torch_ag_pen,
+                        light_in_light_pen=light_in_light_pen,
+                        overcraft_pen=overcraft_pen,
+                    )
+                    if (torch_ag_pen > 0.0 or light_in_light_pen > 0.0 or overcraft_pen > 0.0)
+                    else None
+                )
                 obs_np, extra_np, rew_np, done_np, out_np, mm_np, vm_np, done_stats = env.step(
                     m_act_np,
                     v_act_np,
@@ -1119,6 +1218,9 @@ def train_ppo(
                 t_pen = _compute_tentacle_prox_penalty(
                     obs_np, is_done, tentacle_prox_pen, radius=tentacle_prox_radius
                 )
+                # Pre-step discipline penalties come solely from `pre_obs` and `v_act` (never auto-reset
+                # post-step state), so keep them intact on terminal transitions too.
+                disc_pen = disc_pen_pre if disc_pen_pre is not None else 0.0
 
                 term_train = np.where(
                     is_win,
@@ -1130,6 +1232,7 @@ def train_ppo(
                     + hp_rew
                     + hat_rew
                     - t_pen
+                    - disc_pen
                     + dense_term
                     + kill_bonus
                     + term_train
@@ -1403,6 +1506,9 @@ def train_ppo(
                     "target_kl": target_kl,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
+                    "torch_ag_pen": torch_ag_pen,
+                    "light_in_light_pen": light_in_light_pen,
+                    "overcraft_pen": overcraft_pen,
                     "hp_loss_coef": hp_loss_coef,
                     "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
@@ -1464,6 +1570,9 @@ def train_ppo(
                     "target_kl": target_kl,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
+                    "torch_ag_pen": torch_ag_pen,
+                    "light_in_light_pen": light_in_light_pen,
+                    "overcraft_pen": overcraft_pen,
                     "hp_loss_coef": hp_loss_coef,
                     "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
@@ -1553,6 +1662,9 @@ def main() -> None:
     parser.add_argument("--spider-frac", type=float, default=0.5, help="Fraction of exact Day 9.74 envs with Spiders=ON (default 0.5)")
     parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
     parser.add_argument("--tentacle-prox-radius", type=float, default=5.2)
+    parser.add_argument("--torch-ag-pen", type=float, default=0.0, help="Non-farmable penalty for ATTACK_AG while holding torch")
+    parser.add_argument("--light-in-light-pen", type=float, default=0.0, help="Non-farmable penalty for holding lantern/torch while already inside bright light")
+    parser.add_argument("--overcraft-pen", type=float, default=0.0, help="Non-farmable penalty for crafting a 4th+ hat (hats>=3) or 2nd+ torch (torches>=1)")
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-seeds", type=int, default=25)
     parser.add_argument("--seed", type=int, default=101)
@@ -1614,6 +1726,9 @@ def main() -> None:
         spider_frac=args.spider_frac,
         tentacle_prox_pen=args.tentacle_prox_pen,
         tentacle_prox_radius=args.tentacle_prox_radius,
+        torch_ag_pen=args.torch_ag_pen,
+        light_in_light_pen=args.light_in_light_pen,
+        overcraft_pen=args.overcraft_pen,
         eval_every=args.eval_every,
         eval_seeds=args.eval_seeds,
         seed=args.seed,

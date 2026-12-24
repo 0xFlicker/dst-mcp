@@ -129,6 +129,12 @@ pub struct AncientGuardian {
     pub stun_total_ticks: u32,
     pub burn_rem: f32,
     pub burn_delay: f32,
+    /// Countdown (30 Hz ticks) to next `PROPAGATOR_DT` (0.5s) fire propagation/damage pulse.
+    pub fire_pulse_ticks: u32,
+    /// `health.lua` external burning-flower proximity fire tracking (`fire_timestart = 1s`, `FIRE_TIMEOUT = 0.5s`).
+    pub flower_fire_taking: bool,
+    pub flower_fire_exposure_secs: f32,
+    pub flower_fire_cooldown_secs: f32,
 
     // Phase 2 Leap + 2-ring GroundPound (exact integer tick deadlines avoid f32 accumulation drift).
     pub leap_locked: bool,
@@ -181,6 +187,10 @@ impl AncientGuardian {
             stun_total_ticks: 0,
             burn_rem: 0.0,
             burn_delay: 0.0,
+            fire_pulse_ticks: 0,
+            flower_fire_taking: false,
+            flower_fire_exposure_secs: 0.0,
+            flower_fire_cooldown_secs: 0.0,
             leap_locked: false,
             leap_start_x: x,
             leap_start_z: z,
@@ -207,7 +217,37 @@ impl AncientGuardian {
             return;
         }
         self.burn_rem = AG_BURN_SECS;
-        self.burn_delay = AG_BURN_DELAY_SECS;
+        // Share `Health:DoFireDamage` warmup: if a burning flower already warmed AG past
+        // `fire_timestart`, self-burn begins without a second 1.0s delay.
+        self.burn_delay = if self.flower_fire_taking
+            && self.flower_fire_exposure_secs > PLAYER_FIRE_TIMESTART_SECS + 1e-4
+        {
+            0.0
+        } else {
+            AG_BURN_DELAY_SECS
+        };
+        // 0 triggers exact Klei `StartUpdating` initial delay (`0.5 + U(0, 0.67)`) on next step.
+        self.fire_pulse_ticks = 0;
+    }
+
+    /// Advance AG's `PROPAGATOR_DT` (0.5s / 15-tick) propagator pulse timer (`propagator.lua:94`:
+    /// initial delay `0.5 + U(0, 0.67)`, subsequent period `0.5s`); returns `Some((x, z))` on pulse ticks.
+    pub fn step_fire_pulse(&mut self, rng: &mut Rng) -> Option<(f32, f32)> {
+        if self.burn_rem <= 0.0 || self.state == AgState::Dead {
+            self.fire_pulse_ticks = 0;
+            return None;
+        }
+        if self.fire_pulse_ticks == 0 {
+            let jitter_ticks = (rng.range_f32(0.0, PROPAGATOR_INIT_JITTER_SECS) * 30.0).round() as u32;
+            self.fire_pulse_ticks = PROPAGATOR_PULSE_TICKS + jitter_ticks;
+        }
+        self.fire_pulse_ticks -= 1;
+        if self.fire_pulse_ticks == 0 {
+            self.fire_pulse_ticks = PROPAGATOR_PULSE_TICKS;
+            Some((self.x, self.z))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -217,6 +257,48 @@ impl AncientGuardian {
         } else {
             None
         }
+    }
+
+    /// Apply `PROPAGATOR_DT = 0.5s` burning-flower fire proximity damage to AG (`propagator.lua:219-233`,
+    /// `health.lua:189-254`: `damagerange = 2.0u`, `heatoutput = 4.0 HP/s`, `1.0s` warmup, `0.5s` reset).
+    /// Shares `Health:DoFireDamage` warmup/timeout timing with AG's own actual `ag_fire_pulse` so
+    /// overlapping fires start warmup on the first actual pulse rather than early at `burn_delay == 0`.
+    /// Returns `(killed, entered_phase2)`.
+    pub fn apply_flower_fire_pulses(
+        &mut self,
+        dt: f32,
+        ag_fire_pulse: Option<(f32, f32)>,
+        flower_fire_pulses: &[(f32, f32)],
+    ) -> (bool, bool) {
+        if self.state == AgState::Dead {
+            return (false, false);
+        }
+        if self.flower_fire_taking {
+            self.flower_fire_exposure_secs += dt;
+            self.flower_fire_cooldown_secs += dt;
+        }
+        let mut flower_dmg = 0.0f32;
+        for &(fx, fz) in flower_fire_pulses {
+            if dist(self.x, self.z, fx, fz) < FLOWER_CAVE_FIRE_DAMAGE_RANGE {
+                flower_dmg += FLOWER_CAVE_HEAT_OUTPUT * PROPAGATOR_DT_SECS;
+            }
+        }
+        let any_fire_pulse = flower_dmg > 0.0 || ag_fire_pulse.is_some();
+        if any_fire_pulse {
+            if !self.flower_fire_taking || self.flower_fire_cooldown_secs > PLAYER_FIRE_DECAY_SECS + 1e-4 {
+                self.flower_fire_taking = true;
+                self.flower_fire_exposure_secs = 0.0;
+            }
+            self.flower_fire_cooldown_secs = 0.0;
+            if flower_dmg > 0.0 && self.flower_fire_exposure_secs > PLAYER_FIRE_TIMESTART_SECS + 1e-4 {
+                return self.take_damage(flower_dmg);
+            }
+        } else if self.flower_fire_taking && self.flower_fire_cooldown_secs > PLAYER_FIRE_DECAY_SECS + 1e-4 {
+            self.flower_fire_taking = false;
+            self.flower_fire_exposure_secs = 0.0;
+            self.flower_fire_cooldown_secs = 0.0;
+        }
+        (false, false)
     }
 
     pub fn take_damage(&mut self, dmg: f32) -> (bool, bool) {

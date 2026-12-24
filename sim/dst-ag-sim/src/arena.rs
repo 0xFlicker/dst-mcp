@@ -108,6 +108,7 @@ pub enum FlowerLightState {
     On = 0,
     Recharging = 1,
     Charged = 2,
+    Burnt = 3,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +122,34 @@ pub struct FlowerLight {
     pub state_timer: f32,
     pub tween_dur: f32,
     pub tween_elapsed: f32,
+    pub heat: f32,
+    /// Active smolder countdown (`burnable.lua:StartWildfire`) before igniting (`burn_rem > 0`).
+    pub smolder_rem: f32,
+    /// Time remaining until the next `SMOLDER_TICK_TIME = 2.0s` `SmolderUpdate` (`burnable.lua:287`).
+    pub smolder_tick_rem: f32,
+    /// Remaining burn duration (`MakeMediumBurnable`: 20s). Orthogonal to the flower's own
+    /// `On`/`Recharging`/`Charged` light cycle until burnout turns it permanently into `Burnt`.
+    pub burn_rem: f32,
+    /// `Propagator:StartUpdating` 0.5s (15-tick) periodic task countdown (initial delay `0.5..1.17s`).
+    pub prop_pulse_ticks: u32,
+    /// Heat absorbed within the current 0.5s propagator update window (`propagator.lua:34-35`).
+    pub heat_this_update: f32,
+    /// Per-update heat cap rerolled via Klei's `outCubic` formula on each 0.5s update.
+    pub max_heat_this_update: f32,
+}
+
+#[inline]
+fn roll_propagator_heat_cap(flashpoint: f32, rng: &mut Rng) -> f32 {
+    // Klei `propagator.lua:35` + `easing.lua:76-79`:
+    // `(flashpoint / easing.outCubic(math.random(), 1, 3, 1)) * PROPAGATOR_DT`
+    let t = rng.next_f32() - 1.0;
+    let denom = 3.0 * (t * t * t + 1.0) + 1.0;
+    (flashpoint / denom) * PROPAGATOR_DT_SECS
+}
+
+#[inline]
+fn roll_propagator_init_ticks(rng: &mut Rng) -> u32 {
+    PROPAGATOR_PULSE_TICKS + (rng.range_f32(0.0, PROPAGATOR_INIT_JITTER_SECS) * 30.0).round() as u32
 }
 
 impl FlowerLight {
@@ -135,7 +164,21 @@ impl FlowerLight {
             state_timer: rem_on_secs,
             tween_dur: 0.0,
             tween_elapsed: 0.0,
+            heat: 0.0,
+            smolder_rem: 0.0,
+            smolder_tick_rem: 0.0,
+            burn_rem: 0.0,
+            prop_pulse_ticks: 0,
+            heat_this_update: 0.0,
+            // Klei `propagator.lua:10,27`: initial cap is rolled with default flashpoint=100 before
+            // `MakeSmallPropagator` lowers flashpoint to 5..10, so a cold flower absorbs its first pulse uncapped.
+            max_heat_this_update: (FLOWER_CAVE_DEFAULT_INIT_FLASHPOINT / 2.9057) * PROPAGATOR_DT_SECS,
         }
+    }
+
+    #[inline]
+    pub fn is_burning(&self) -> bool {
+        self.burn_rem > 0.0 && self.state != FlowerLightState::Burnt
     }
 
     pub fn turn_off(&mut self, rng: &mut Rng) {
@@ -755,16 +798,32 @@ impl Arena {
         best.map(|(_, idx)| self.ground_torches.remove(idx).fuel)
     }
 
-    /// Advance `flower_cave*` light cycles (`flower_cave.lua`):
-    /// ON (90 + tween + 0..10s) -> RECHARGING (110 + tween dark) -> CHARGED (turns ON when lit).
+    /// Advance `flower_cave*` light cycles (`flower_cave.lua`) and `PROPAGATOR_DT = 0.5s` fire
+    /// propagation (`propagator.lua`, `burnable.lua`).
     /// `external_lights`: `(x, z, radius)` circles from Wilson/lantern/AG fire; active ground torches
     /// and currently-lit neighboring flowers are included automatically.
-    pub fn tick_flowers(&mut self, dt: f32, external_lights: &[(f32, f32, f32)], rng: &mut Rng) {
+    /// `ag_fire_pulse`: `Some((x, z))` on ticks where burning AG's 0.5s propagator pulse fires.
+    /// Returns positions of burning flowers whose 0.5s propagator pulse fired on this tick.
+    pub fn tick_flowers(
+        &mut self,
+        dt: f32,
+        external_lights: &[(f32, f32, f32)],
+        ag_fire_pulse: Option<(f32, f32)>,
+        rng: &mut Rng,
+    ) -> Vec<(f32, f32)> {
         let lit_flowers: Vec<(u32, f32, f32, f32)> = self
             .flowers
             .iter()
-            .filter(|f| f.radius > 0.5)
-            .map(|f| (f.id, f.x, f.z, f.radius))
+            .filter_map(|f| {
+                let r = if f.state == FlowerLightState::Burnt {
+                    0.0
+                } else if f.is_burning() {
+                    f.radius.max(FLOWER_CAVE_FIRE_LIGHT_RADIUS)
+                } else {
+                    f.radius
+                };
+                (r > 0.5).then_some((f.id, f.x, f.z, r))
+            })
             .collect();
         let torches: Vec<(f32, f32, f32)> = self
             .ground_torches
@@ -772,6 +831,51 @@ impl Arena {
             .filter(|t| t.fuel > 0.0)
             .map(|t| (t.x, t.z, t.radius))
             .collect();
+
+        // Pass A: Snapshot retained heat for `Burnable:SmolderUpdate` (12u) and advance each
+        // active flower's 0.5s `Propagator:OnUpdate` pulse (heat decay, cubic cap reroll, spread).
+        let mut heat_sources: Vec<(Option<u32>, f32, f32, f32, f32)> = Vec::new();
+        let mut burning_flower_pulses: Vec<(f32, f32)> = Vec::new();
+        if let Some((fx, fz)) = ag_fire_pulse {
+            heat_sources.push((None, fx, fz, AG_FIRE_PROP_RANGE, AG_FIRE_HEAT_OUTPUT));
+        }
+        let mut flower_heats: Vec<(f32, f32, f32)> = Vec::new();
+        for fl in &mut self.flowers {
+            if fl.state == FlowerLightState::Burnt {
+                fl.prop_pulse_ticks = 0;
+                continue;
+            }
+            if fl.heat > 0.0 {
+                flower_heats.push((fl.x, fl.z, fl.heat));
+            }
+            if fl.heat > 0.0 || fl.is_burning() {
+                if fl.prop_pulse_ticks == 0 {
+                    fl.prop_pulse_ticks = roll_propagator_init_ticks(rng);
+                }
+                fl.prop_pulse_ticks -= 1;
+                if fl.prop_pulse_ticks == 0 {
+                    fl.prop_pulse_ticks = PROPAGATOR_PULSE_TICKS;
+                    fl.heat_this_update = 0.0;
+                    fl.max_heat_this_update = roll_propagator_heat_cap(FLOWER_CAVE_FLASHPOINT, rng);
+                    if fl.heat > 0.0 {
+                        fl.heat = (fl.heat - FLOWER_CAVE_HEAT_DECAY * PROPAGATOR_DT_SECS).max(0.0);
+                    }
+                    if fl.is_burning() {
+                        heat_sources.push((
+                            Some(fl.id),
+                            fl.x,
+                            fl.z,
+                            FLOWER_CAVE_PROP_RANGE,
+                            FLOWER_CAVE_HEAT_OUTPUT,
+                        ));
+                        burning_flower_pulses.push((fl.x, fl.z));
+                    }
+                }
+            } else {
+                fl.prop_pulse_ticks = 0;
+                fl.heat_this_update = 0.0;
+            }
+        }
 
         let is_lit = |fid: u32, fx: f32, fz: f32| -> bool {
             for &(lx, lz, lr) in external_lights {
@@ -792,7 +896,88 @@ impl Arena {
             false
         };
 
+        // Pass B: Apply pulsing heat sources, smolder/burn countdowns, and orthogonal light cycles.
         for fl in &mut self.flowers {
+            if fl.state == FlowerLightState::Burnt {
+                fl.radius = 0.0;
+                continue;
+            }
+
+            // Orthogonal fire lifecycle (`propagator.lua`, `burnable.lua:SmolderUpdate`/`Ignite`):
+            // flower retains its own light & recharge cycle while smoldering and burning until burnout.
+            if fl.burn_rem > 0.0 {
+                fl.burn_rem -= dt;
+                if fl.burn_rem <= 0.0 {
+                    fl.state = FlowerLightState::Burnt;
+                    fl.burn_rem = 0.0;
+                    fl.smolder_rem = 0.0;
+                    fl.smolder_tick_rem = 0.0;
+                    fl.prop_pulse_ticks = 0;
+                    fl.heat_this_update = 0.0;
+                    fl.state_timer = 0.0;
+                    fl.tween_dur = 0.0;
+                    fl.tween_elapsed = 0.0;
+                    fl.radius = 0.0;
+                    fl.heat = 0.0;
+                    continue;
+                }
+            } else if fl.smolder_rem > 0.0 {
+                // `Burnable:StartWildfire` runs `SmolderUpdate` periodically every `SMOLDER_TICK_TIME = 2.0s`
+                // after a random `0..2.0s` initial phase (`burnable.lua:212-288`).
+                fl.smolder_tick_rem -= dt;
+                if fl.smolder_tick_rem <= 0.0 {
+                    fl.smolder_tick_rem += FLOWER_CAVE_SMOLDER_TICK_SECS;
+                    let r12_sq = FLOWER_CAVE_SMOLDER_HEAT_RADIUS * FLOWER_CAVE_SMOLDER_HEAT_RADIUS;
+                    let mut nearby_heat = 0.0f32;
+                    for &(hx, hz, hval) in &flower_heats {
+                        if dist_sq(fl.x, fl.z, hx, hz) <= r12_sq {
+                            nearby_heat += hval;
+                        }
+                    }
+                    let t = ((nearby_heat - FLOWER_CAVE_SMOLDER_HEAT_MIN)
+                        / (FLOWER_CAVE_SMOLDER_HEAT_MAX - FLOWER_CAVE_SMOLDER_HEAT_MIN))
+                        .clamp(0.0, 1.0);
+                    let heatmod = 1.0 + t * (FLOWER_CAVE_SMOLDER_HEAT_MAX_MULT - 1.0);
+                    fl.smolder_rem -= FLOWER_CAVE_SMOLDER_TICK_SECS * heatmod;
+                    if fl.smolder_rem <= 0.0 {
+                        fl.smolder_rem = 0.0;
+                        fl.smolder_tick_rem = 0.0;
+                        fl.burn_rem = FLOWER_CAVE_BURN_SECS;
+                        if fl.prop_pulse_ticks == 0 {
+                            fl.prop_pulse_ticks = roll_propagator_init_ticks(rng);
+                        }
+                    }
+                }
+            } else if !heat_sources.is_empty() {
+                for &(src_id, sx, sz, range, output) in &heat_sources {
+                    if src_id == Some(fl.id) {
+                        continue;
+                    }
+                    let r_sq = range * range;
+                    let dsq = dist_sq(fl.x, fl.z, sx, sz);
+                    if dsq <= r_sq {
+                        let pct = (1.0 - dsq / r_sq).max(0.1);
+                        let amount = output * pct * PROPAGATOR_DT_SECS;
+                        let cap_rem = (fl.max_heat_this_update - fl.heat_this_update).max(0.0);
+                        let added = amount.min(cap_rem);
+                        if added > 0.0 {
+                            fl.heat_this_update += added;
+                            fl.heat += added;
+                            if fl.prop_pulse_ticks == 0 {
+                                fl.prop_pulse_ticks = roll_propagator_init_ticks(rng);
+                            }
+                            if fl.heat > FLOWER_CAVE_FLASHPOINT {
+                                // `Propagator:AddHeat` sets `pauseheating = true` immediately on crossing
+                                // flashpoint, rejecting any remaining heat pulses on the same tick.
+                                fl.smolder_rem = FLOWER_CAVE_SMOLDER_SECS;
+                                fl.smolder_tick_rem = rng.range_f32(0.0, FLOWER_CAVE_SMOLDER_TICK_SECS);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             match fl.state {
                 FlowerLightState::On => {
                     if fl.tween_dur > 0.0 {
@@ -850,20 +1035,31 @@ impl Arena {
                         fl.turn_on(rng);
                     }
                 }
+                FlowerLightState::Burnt => {
+                    fl.radius = 0.0;
+                }
             }
         }
+        burning_flower_pulses
     }
 
     pub fn max_ambient_light_at(&self, x: f32, z: f32) -> f32 {
         let mut best = 0.0f32;
         for f in &self.flowers {
-            if f.radius <= 0.0 {
+            if f.state == FlowerLightState::Burnt {
                 continue;
             }
             let d = dist(x, z, f.x, f.z);
-            if d <= f.radius {
+            if f.radius > 0.0 && d <= f.radius {
                 // Remaining radius coverage margin (matches light falloff).
                 let cov = (f.radius - d).max(0.0);
+                if cov > best {
+                    best = cov;
+                }
+            }
+            // Separate `MakeMediumBurnable` flame FX light while burning.
+            if f.is_burning() && d <= FLOWER_CAVE_FIRE_LIGHT_RADIUS {
+                let cov = (FLOWER_CAVE_FIRE_LIGHT_RADIUS - d).max(0.0);
                 if cov > best {
                     best = cov;
                 }

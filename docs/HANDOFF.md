@@ -1,5 +1,35 @@
 # Fresh-context handoff: DST MCP
 
+## Live Trial #8 (`0.19.66` Verified), `rev 9` Klei Fire Parity & RTX 3070 PPO Speedup (December 24, 2026)
+
+**Adapter `0.19.66` live-verified in Steam DST Trial #8 (`aborted swings <0.27s` cut in half: `26.9% -> 13.5%`, `r=4.87` child `lanternlight`, clean `DROP_LANTERN -> EQUIP_HAMBAT -> PICKUP_LANTERN`, `0` Charlie hits). Trial #8 also surfaced a live fire-spread gap: torch-ignited AG burned down all 10 arena `flower_cave` lights (`10 -> 3 @ 60s -> 0 @ 200s`), and Wilson over-crafted overflow torches. Fixed in `SIM_SEMANTICS_REV = 9` + non-farmable PPO discipline shaping with `mod/scripts/dst_mcp/combat.lua` completely untouched (`SHA-256 = 53f0e02f5675beea...`).**
+
+### Verified Code & Environment State
+
+- **Revision:** `main` above `8c7a2d0` (RTX 3070 pure-FP32 PCIe/sync PPO speedup: `167k–212k SPS` at `N=2048, T=256, ppo_epochs=2, mb=8`, `3.39 GB` VRAM), adapter **`0.19.66`** installed and live-verified (`mod/modmain.lua` SHA-256 `9b0b083feb832bc3951c7811eb7bcac98d6bf0d1b2945dcbbfdd0c5842537044`; `mod/scripts/dst_mcp/combat.lua` untouched). Note: live verification of `rev 9`-trained checkpoints is pending Live Trial #9.
+- **Verified `rev 9` Simulator Physics Parity ([sim/dst-ag-sim](../sim/dst-ag-sim)):**
+  - `SIM_SEMANTICS_REV = 9`, `engine_fingerprint = 0xc093_da0b_6745_e156`, `obs_schema_hash = 0x1450_6574_103c_945d` (unchanged).
+  - Exact Klei `flower_cave` flammability & fire lifecycle (`flower_cave.lua:336-337`, `standardcomponents.lua:178-245`, `propagator.lua:3,35,92-102,155-233`, `burnable.lua:212-288`, `fire.lua:22`, `health.lua:81,189,245`): burning AG (`range 7.0u`, `7.75/s`) and burning flowers (`range 4.0u`, `4.0/s`) emit `PROPAGATOR_DT = 0.5s` pulses that heat nearby unburnt flowers (decay `0.5/s`, rerolled `outCubic` heat cap) past `flashpoint 7.5` into a `7.5s` smolder (`StartWildfire`, accelerated up to `2.2×` by retained nearby heat within `12u`), then ignite for `20.0s` (`MakeMediumBurnable`) **preserving the flower's own `On`/`Recharging`/`Charged` light cycle alongside a separate `4.0u` FXLevel-3 flame** (verified against Live Trial #8 flower `101508` holding `r=11.58` until abrupt burnout at `34.07s`) before turning permanently into `Burnt` ashes (`radius = 0`).
+  - Burning AG (`<3.0u`) and burning `flower_cave` (`<2.0u`) proximity fire damage fires on `0.5s` propagator pulses (`1.9375 HP` / `2.0 HP` unarmored per pulse) after `1.0s` `fire_timestart`, with exact Klei `FIRE_TIMEOUT = 0.5s` (`PLAYER_FIRE_DECAY_SECS = 0.5`) out-of-fire warmup reset.
+  - Vanilla empty-hand `CraftTorch` auto-equips into `HANDS`. Verified by `truth_gate_21` and `truth_gate_23_flower_cave_fire_burnout_and_empty_hand_craft`.
+- **Clean Non-Farmable PPO Discipline Shaping ([sim/train/ppo.py](../sim/train/ppo.py)):**
+  - Opt-in strictly non-negative penalties (subtracted from reward, default `0.0`, computed strictly from client-visible `pre_obs` before in-place `env.step`, persisted in `REQUIRED_RESUME_KEYS`): `--torch-ag-pen` (`ATTACK_AG` while holding torch), `--light-in-light-pen` (holding lantern/torch inside confirmed hands-free/stationary light: fresh combat-vision glowberry `obs[10] >= 0.65`, or lit `flower_cave`/landed ground torch when not mid-swing or attacking a dark target outside stationary light; excludes unconfirmed ground lanterns), and `--overcraft-pen` (`CRAFT_FOOTBALLHAT` at `>= 3` hats or `CRAFT_TORCH` with `>= 1` carried or ground torch, matching AGENTS.md's single-torch policy).
+- **Full Automated Test Suites (ALL PASSING on native Windows PC + RTX 3070):**
+  - **Rust release (`cargo build --release && cargo test --release`):** **23/23 passed** (3 lib + 2 parity + 18 truth_gate).
+  - **Python + CUDA (`unittest discover -s sim/train`):** **36/36 passed** (`torch 2.14.1+cu126`, CUDA True on RTX 3070).
+  - **Node + Installed-Game Lua (`npm test`):** unchanged since `0de65e1` (zero JS/Lua edits): **732 passed, 0 failed, 2 expected Windows symlink skips**.
+
+### Live Trial #8 & `rev 8` `GRU-256` Training Ledger
+
+- **Best `rev 8` `GRU-256` (`gru256_v8_horizon_r4/best.pt`, `upd 60`, `n=100` Day 9.74 Val @ 200ms RTT, `0.00%` takeover):**
+  - **`4.0%` Win / `4.0%` Kill** (`4%` Spiders=ON + `4%` Spiders=OFF) / **`97.0%` Phase 2** / **`6,522` mean AG dmg** / `3.37` AG hits / `0.08` Charlie / `4.0` sh_kills / `82.8%` action_ok / **18/18 active verbs** (`blues_left 2.99 -> 0.24`, `glows_left 1.48 -> 0.18`). Prior `r3/best.pt`: `4.0% Win / 5.0% Kill` (`6%/8%` Spiders=OFF) / `96% P2` / `6,449` dmg.
+- **Live Trial #8 (`.local/human-demos/rl-gru256-v8-trial-01.jsonl`, `gru256_v8_horizon_r4/best.pt`, adapter `0.19.66`, Lag Comp OFF, `combat.lua` disarmed):**
+  - `338.4s`, `5,077` frames, `1,517` RPCs, `2,957` policy steps (`~4.4ms` CUDA latency), `24` P1 stuns, `0` Charlie hits, `0` bridge/adapter errors, outcome `wilson_died` (**0 live RL kills yet** across Trials #1–#8).
+  - **Verified `0.19.66` & `rev 8` parity live:** aborted swings `<0.27s` dropped `26.9% -> 13.5%` (`21/156`); dropped ground lantern reported exact child `lanternlight` radius (`r=4.87`); clean `DROP_LANTERN -> EQUIP_HAMBAT -> PICKUP_LANTERN`, `EAT_BLUECAP`, `EAT_GLOWBERRY`, `CRAFT_FOOTBALLHAT`, and Crawler kill (`San 11 -> 26`).
+  - **Surfaced `rev 9` gaps:** Wilson swung Torch `99/156` (`63.5%`) vs Ham Bat `57/156` (`36.5%`), igniting AG -> burning AG wiped out arena `flower_cave` lights (`10 -> 3 @ 60s -> 0 @ 200s`, blocking Phase 2 across `24` stuns) and crafted `4` overflow torches onto the ground (`grass 36 -> 18`, `twigs 19 -> 1`).
+
+---
+
 ## `rev 8` Swing-Cancel / `doshortaction` Parity, Adapter `0.19.66` & Honest `rev 8` `GRU-256` Baseline (December 24, 2026)
 
 **Live Trial #7 surfaced a major sim-to-real gap (`26.9%` of swings aborted pre-Frame-8 by `rev 7`'s mid-swing hand-swap exploit). Fixed in `SIM_SEMANTICS_REV = 8` + adapter `0.19.66` with `mod/scripts/dst_mcp/combat.lua` completely untouched (`SHA-256 = 53f0e02f5675beea...`).**

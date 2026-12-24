@@ -183,23 +183,22 @@
     ]
   },
   "rl_sim_to_real": {
-    "sim_semantics_rev": 8,
-    "engine_fingerprint": "0xbc80eef1c133a49e",
+    "sim_semantics_rev": 9,
+    "engine_fingerprint": "0xc093da0b6745e156",
     "obs_schema_hash": "0x14506574103c945d",
     "installed_adapter": "0.19.66",
-    "live_verified_adapter": "0.19.65",
+    "live_verified_adapter": "0.19.66",
     "combat_lua_untouched": true,
     "lag_compensation": "OFF",
     "best_rev8_gru256_sim_val_100": {
-      "run": "gru256_v8_dagger_ppo_r2",
-      "update": 611,
-      "win_rate": 0.0,
-      "ag_kill_rate": 0.02,
-      "phase2_rate": 0.94,
-      "mean_ag_dmg": 6092,
-      "max_ag_dmg": 10001,
-      "spiders_on_p2_rate": 0.98,
-      "spiders_off_kill_rate": 0.04
+      "run": "gru256_v8_horizon_r4",
+      "update": 60,
+      "win_rate": 0.04,
+      "ag_kill_rate": 0.04,
+      "phase2_rate": 0.97,
+      "mean_ag_dmg": 6522,
+      "spiders_on_win_rate": 0.04,
+      "spiders_off_win_rate": 0.04
     },
     "best_rev7_gru256_sim_val_100": {
       "run": "gru256_v7_dagger_r2",
@@ -212,18 +211,23 @@
       "spiders_off_win_rate": 0.30,
       "spiders_off_kill_rate": 0.36
     },
-    "live_trials_completed": 7,
+    "live_trials_completed": 8,
     "live_rl_kills": 0,
     "latest_live_trial": {
-      "trace": ".local/human-demos/rl-gru256-h2-trial-01.jsonl",
-      "model": "gru256_v7_horizon_r2/best.pt",
-      "adapter": "0.19.65",
-      "duration_s": 375.6,
-      "frames": 5635,
-      "rpcs": 1793,
+      "trace": ".local/human-demos/rl-gru256-v8-trial-01.jsonl",
+      "model": "gru256_v8_horizon_r4/best.pt",
+      "adapter": "0.19.66",
+      "duration_s": 338.4,
+      "frames": 5077,
+      "rpcs": 1517,
       "p1_stuns": 24,
       "swings": 156,
-      "aborted_swings_lt_0_27s": 42
+      "aborted_swings_lt_0_27s": 21,
+      "torch_swings": 99,
+      "hambat_swings": 57,
+      "flowers_lit_start": 10,
+      "flowers_lit_200s": 0,
+      "charlie_hits": 0
     },
     "longest_live_trial": {
       "trace": ".local/human-demos/rl-gru256-trial-02.jsonl",
@@ -237,11 +241,11 @@
       "charlie_hits": 0
     },
     "tests": {
-      "rust_release": "22/22 passed",
-      "python_cuda_rtx3070": "34/34 passed",
-      "npm_test": "732 passed, 0 failed, 2 Windows symlink skips"
+      "rust_release": "23/23 passed",
+      "python_cuda_rtx3070": "36/36 passed",
+      "npm_test": "732 passed, 0 failed, 2 Windows symlink skips (unchanged since 0de65e1)"
     },
-    "pending_live_verification": "adapter 0.19.66 + rev 8 GRU-256 checkpoint live trial"
+    "pending_live_verification": "rev 9 GRU-256 checkpoint live trial #9 on adapter 0.19.66"
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

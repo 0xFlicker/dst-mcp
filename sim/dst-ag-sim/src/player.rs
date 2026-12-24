@@ -129,7 +129,8 @@ pub struct Player {
     pub charlie_has_struck: bool,
     pub charlie_hits: u32,
     pub dark_ticks: u32,
-    /// `health.lua` fire proximity tracking (`fire_timestart = 1.0s`, `1.5s` reset delay).
+    /// `health.lua` fire proximity tracking (`fire_timestart = 1.0s`, `FIRE_TIMEOUT = 0.5s`).
+    pub fire_taking_damage: bool,
     pub fire_exposure_secs: f32,
     pub fire_cooldown_secs: f32,
 
@@ -207,6 +208,7 @@ impl Player {
             charlie_has_struck: false,
             charlie_hits: 0,
             dark_ticks: 0,
+            fire_taking_damage: false,
             fire_exposure_secs: 0.0,
             fire_cooldown_secs: 0.0,
             last_verb: VerbAction::None,
@@ -563,6 +565,8 @@ impl Player {
         dt: f32,
         arena: &Arena,
         ag_fire: Option<(f32, f32)>,
+        ag_fire_pulse: Option<(f32, f32)>,
+        flower_fire_pulses: &[(f32, f32)],
         extra_sanity_drain_per_sec: f32,
         rng: &mut Rng,
     ) -> bool {
@@ -630,28 +634,45 @@ impl Player {
             }
         }
 
-        // Burning-AG fire proximity damage (`propagator.lua` + `health.lua:DoFireDamage`):
-        // Unarmored fire DPS (3.875 HP/s) when standing < 3.0u from burning AG after 1.0s warmup.
-        let in_ag_fire = match ag_fire {
-            Some((fx, fz)) => dist(self.x, self.z, fx, fz) < AG_FIRE_DAMAGE_RANGE,
-            None => false,
-        };
-        if in_ag_fire {
+        // Fire proximity damage (`propagator.lua:3,92-102,219-233` + `health.lua:189-254`):
+        // Propagators emit `PROPAGATOR_DT = 0.5s` pulses; each pulse inside `damagerange`
+        // (`3.0u` AG -> `1.9375 HP`, `2.0u` flower -> `2.0 HP`) invokes `Health:DoFireDamage`.
+        // First pulse starts `takingfiredamage` (`fire_exposure_secs = 0.0`); pulses after
+        // `fire_timestart` (`> 1.0s`) deal unarmored fire damage; `Health:OnUpdate` clears
+        // exposure strictly after `FIRE_TIMEOUT` (`> 0.5s`) without a pulse.
+        if self.fire_taking_damage {
             self.fire_exposure_secs += dt;
-            self.fire_cooldown_secs = PLAYER_FIRE_DECAY_SECS;
-            if self.fire_exposure_secs > PLAYER_FIRE_TIMESTART_SECS {
-                self.hp = (self.hp - AG_FIRE_PLAYER_DPS * dt).max(0.0);
+            self.fire_cooldown_secs += dt;
+        }
+        let mut pulse_dmg = 0.0f32;
+        if let Some((fx, fz)) = ag_fire_pulse {
+            if dist(self.x, self.z, fx, fz) < AG_FIRE_DAMAGE_RANGE {
+                pulse_dmg += AG_FIRE_PLAYER_DPS * PROPAGATOR_DT_SECS;
+            }
+        }
+        for &(fx, fz) in flower_fire_pulses {
+            if dist(self.x, self.z, fx, fz) < FLOWER_CAVE_FIRE_DAMAGE_RANGE {
+                pulse_dmg += FLOWER_CAVE_HEAT_OUTPUT * PROPAGATOR_DT_SECS;
+            }
+        }
+        if pulse_dmg > 0.0 {
+            if !self.fire_taking_damage || self.fire_cooldown_secs > PLAYER_FIRE_DECAY_SECS + 1e-4 {
+                self.fire_taking_damage = true;
+                self.fire_exposure_secs = 0.0;
+            }
+            self.fire_cooldown_secs = 0.0;
+            if self.fire_exposure_secs > PLAYER_FIRE_TIMESTART_SECS + 1e-4 {
+                self.hp = (self.hp - pulse_dmg).max(0.0);
                 if self.hp <= 0.0 {
                     self.dead = true;
                     return false;
                 }
             }
-        } else if self.fire_cooldown_secs > 0.0 {
-            self.fire_exposure_secs += dt;
-            self.fire_cooldown_secs = (self.fire_cooldown_secs - dt).max(0.0);
-            if self.fire_cooldown_secs <= 0.0 {
-                self.fire_exposure_secs = 0.0;
-            }
+        } else if self.fire_taking_damage && self.fire_cooldown_secs > PLAYER_FIRE_DECAY_SECS + 1e-4
+        {
+            self.fire_taking_damage = false;
+            self.fire_exposure_secs = 0.0;
+            self.fire_cooldown_secs = 0.0;
         }
 
         // Complete timers (including eating glowberries!) BEFORE lighting & Charlie checks
@@ -690,7 +711,13 @@ impl Player {
                         {
                             self.grass_cnt -= TORCH_RECIPE_GRASS;
                             self.twigs_cnt -= TORCH_RECIPE_TWIGS;
-                            self.torch_fuels.push(TORCH_FULL_SECS);
+                            if self.hands == HandItem::None {
+                                // Vanilla DST auto-equips a crafted torch into empty HANDS.
+                                self.torch_fuels.insert(0, TORCH_FULL_SECS);
+                                self.hands = HandItem::Torch;
+                            } else {
+                                self.torch_fuels.push(TORCH_FULL_SECS);
+                            }
                         }
                     }
                 }
