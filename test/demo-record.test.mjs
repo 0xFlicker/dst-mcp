@@ -1031,11 +1031,16 @@ local G = {
         end,
     },
     TheSim = {
-        FindEntities = function() return ground_lantern_limbo and {player_ent, ag_ent, ground_lantern} or {player_ent, ag_ent, ground_lantern, ground_lantern_light} end,
+        FindEntities = function()
+            local list = ground_lantern_limbo and {player_ent, ag_ent, ground_lantern} or {player_ent, ag_ent, ground_lantern, ground_lantern_light}
+            for _, ex in ipairs(extra_scene_ents or {}) do list[#list + 1] = ex end
+            return list
+        end,
         QueryServer = function(_, url, cb, method, payload)
             if url == "http://127.0.0.1:8766/exchange" then
                 exchange_cb, exchange_body = cb, payload
             elseif url == "http://127.0.0.1:8767/act" then
+                last_rl_payload = payload
                 pending_rl_cbs[#pending_rl_cbs + 1] = cb
             end
         end,
@@ -1286,6 +1291,65 @@ for i = count_before_ext + 1, #sent_rpcs do
     if sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 14 then ext_pickup = true end
 end
 assert(ext_stop and ext_walkto and ext_pickup, "Ground lantern extinguishing mid-refuel must immediately cancel refuel walk and allow PICKUP_LANTERN")
+
+-- 12. Live 8-ray ground + solid obstacle clearance (p.clr8, adapter 0.19.67):
+-- Reproduces Trial #15's south-cliff geometry (cliff right to the West of Wilson) plus solid
+-- pillar_ruins (North), wall_ruins (East), and falling ruins_cavein_obstacle (South, must NOT clip).
+local px0, _, pz0 = player_ent.Transform:GetWorldPosition()
+G.TheWorld.Map.IsPassableAtPoint = function(_, x, _, z)
+    return x >= px0 - 0.1 and z >= pz0 - 14.0
+end
+extra_scene_ents = {
+    {
+        GUID = 9001, prefab = "pillar_ruins",
+        IsValid = function() return true end,
+        HasTag = function(_, t) return t == "charge_barrier" end,
+        Transform = {GetWorldPosition = function() return px0, 0, pz0 + 10.0 end},
+        AnimState = {IsCurrentAnimation = function(_, a) return a == "idle1" end},
+    },
+    {
+        GUID = 9002, prefab = "wall_ruins",
+        IsValid = function() return true end,
+        HasTag = function(_, t) return t == "wall" end,
+        GetPhysicsRadius = function() return 0.5 end,
+        Transform = {GetWorldPosition = function() return px0 + 6.0, 0, pz0 end},
+    },
+    {
+        GUID = 9003, prefab = "ruins_cavein_obstacle",
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        GetPhysicsRadius = function() return 1.0 end,
+        Transform = {GetWorldPosition = function() return px0, 12.0, pz0 - 4.0 end}, -- airborne falling!
+        AnimState = {IsCurrentAnimation = function(_, a) return a == "fall2" end},
+    },
+}
+clock = clock + 0.1; rl_task()
+local clr_frame = jsonenv.decode(last_rl_payload)
+assert(type(clr_frame.p.clr8) == "table" and #clr_frame.p.clr8 == 8, "p.clr8 must emit 8 clearance floats")
+-- Ray 1 (+X East): wall_ruins at +6.0 with r=0.5+0.5=1.0 -> hit at 5.0u = 0.25
+assert(math.abs(clr_frame.p.clr8[1] - 0.25) < 0.02, "East ray must clip wall_ruins at 5.0u, got " .. tostring(clr_frame.p.clr8[1]))
+-- Ray 3 (+Z North): pillar_ruins at +10.0 with r=2.85 -> hit at 7.15u = 0.3575
+assert(math.abs(clr_frame.p.clr8[3] - 0.358) < 0.02, "North ray must clip pillar_ruins at 7.15u, got " .. tostring(clr_frame.p.clr8[3]))
+-- Ray 5 (-X West): impassable cliff right at px0 - 0.1 -> ~0.0 (NOT hardcoded 0.90!)
+assert(clr_frame.p.clr8[5] <= 0.02, "West ray must detect immediate cliff wall, got " .. tostring(clr_frame.p.clr8[5]))
+-- Ray 7 (-Z South): falling airborne cave-in at -4.0 ignored -> hits south cliff at 14.0u = 0.70
+assert(math.abs(clr_frame.p.clr8[7] - 0.70) < 0.02, "South ray must ignore airborne cave-in and hit cliff at 14.0u, got " .. tostring(clr_frame.p.clr8[7]))
+-- Hugging a pillar slightly inside nominal radius (2.73u < 2.85u) must clip rays TOWARD the pillar
+-- while keeping rays pointing AWAY from the pillar open (never all-zero [0,0,0,0,0,0,0,0]!).
+extra_scene_ents = {
+    {
+        GUID = 9004, prefab = "pillar_ruins",
+        IsValid = function() return true end,
+        HasTag = function(_, t) return t == "charge_barrier" end,
+        Transform = {GetWorldPosition = function() return px0, 0, pz0 + 2.73 end},
+        AnimState = {IsCurrentAnimation = function(_, a) return a == "idle1" end},
+    },
+}
+clock = clock + 0.1; rl_task()
+local hug_frame = jsonenv.decode(last_rl_payload)
+assert(hug_frame.p.clr8[3] == 0, "Ray pointing straight into hugged pillar (North) must be 0, got " .. tostring(hug_frame.p.clr8[3]))
+assert(hug_frame.p.clr8[1] > 0.9, "Perpendicular East ray next to hugged pillar must stay open, got " .. tostring(hug_frame.p.clr8[1]))
+assert(math.abs(hug_frame.p.clr8[7] - 0.70) < 0.02, "Escape South ray away from hugged pillar must stay open (0.70), got " .. tostring(hug_frame.p.clr8[7]))
 `;
 
   const state = lauxlib.luaL_newstate();
@@ -1342,7 +1406,7 @@ test('run-rl-arena helpers verify policy identity, arena session, shutdown save,
     connected: true,
     lifecycle: 'in_game',
     observation: {
-      adapter: { version: '0.19.66', capabilities: ['demo_record', 'rl_policy'] },
+      adapter: { version: '0.19.67', capabilities: ['demo_record', 'rl_policy'] },
       world: { id: 'caves-w7', shard: 'caves' },
       connection: { host: '127.0.0.1', port: 11000 },
       player: { prefab: 'wilson', controls_enabled: true, health: { current: 150 }, movement_prediction: false },

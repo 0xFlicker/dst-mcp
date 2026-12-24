@@ -554,6 +554,25 @@ class DistillGruTests(unittest.TestCase):
         np.testing.assert_allclose(bonus, [0.0, 0.50, 0.50, 0.0, 0.0, 0.0], atol=1e-6)
         np.testing.assert_array_equal(next_cnt, [0, 2, 3, 3, 0, 0])
 
+    def test_compute_wall_push_penalty_is_non_farmable_and_gated(self) -> None:
+        from sim.train.ppo import _compute_wall_push_penalty
+
+        # Env 0: pushing move=9, v=0, !busy/!swing/!flinch, post speed=0.0 -> penalized!
+        # Env 1: pushing move=9, v=0, normal speed=0.95 -> 0 penalty
+        # Env 2: move=0 (standing still intentionally) -> 0 penalty
+        # Env 3: move=9 while busy (crafting/eating) -> 0 penalty
+        # Env 4: move=9 with v=1 (ATTACK_AG) -> 0 penalty
+        # Env 5: terminal step (is_done=True) -> 0 penalty
+        pre = np.zeros((6, OBS_DIM), dtype=np.float32)
+        post = np.zeros((6, OBS_DIM), dtype=np.float32)
+        post[1, 3] = 0.95
+        pre[3, 6] = 1.0  # busy
+        m = np.array([9, 9, 0, 9, 9, 9], dtype=np.uint8)
+        v = np.array([0, 0, 0, 0, 1, 0], dtype=np.uint8)
+        done = np.array([False, False, False, False, False, True], dtype=bool)
+        pen = _compute_wall_push_penalty(pre, post, m, v, done, wall_push_pen=0.008)
+        np.testing.assert_allclose(pen, [0.008, 0.0, 0.0, 0.0, 0.0, 0.0], atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

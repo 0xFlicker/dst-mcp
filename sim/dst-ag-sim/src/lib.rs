@@ -124,18 +124,17 @@ impl ArenaEnv {
         } else {
             config.spawn_spiders
         };
-        let arena = Arena::world7_configured(
-            &mut rng,
-            if config.randomize { config.pillar_jitter } else { 0.0 },
-            effective_spiders,
-        );
+        let arena = if config.randomize {
+            Arena::procedural_randomized(&mut rng, config.pillar_jitter, effective_spiders)
+        } else {
+            Arena::world7_configured(&mut rng, 0.0, effective_spiders)
+        };
         let mut player = Player::from_kit(&kit);
         player.torch_skill = config.torch_skill;
         if config.randomize {
-            // Ensure randomized spawn positions never overlap jittered pillars or walls.
-            let (px, pz) = arena.resolve_player_pos(player.x, player.z);
-            player.x = px;
-            player.z = pz;
+            // Spawn Wilson at the procedural arena's randomized connector entry side.
+            player.x = arena.spawn_x;
+            player.z = arena.spawn_z;
         }
         let ag = AncientGuardian::spawn(kit.ag_x, kit.ag_z);
         player.update_lighting(&arena, ag.fire_pos());
@@ -484,11 +483,23 @@ impl ArenaEnv {
         }
         mix_f32(&mut mix_u64, a.total_damage_taken);
 
-        // Arena bounds, flowers, ground torches, dropperweb & pillars
+        // Arena bounds, passable footprint, perimeter blockers, flowers, ground torches, dropperweb & pillars
         mix_f32(&mut mix_u64, self.arena.center_x);
         mix_f32(&mut mix_u64, self.arena.center_z);
         mix_f32(&mut mix_u64, self.arena.half_x);
         mix_f32(&mut mix_u64, self.arena.half_z);
+        mix_u64(self.arena.world7_exact_bounds as u64);
+        mix_f32(&mut mix_u64, self.arena.grid_origin_x);
+        mix_f32(&mut mix_u64, self.arena.grid_origin_z);
+        for &row in &self.arena.passable_grid {
+            mix_u64(row);
+        }
+        mix_u64(self.arena.blockers.len() as u64);
+        for &(bx, bz, br) in &self.arena.blockers {
+            mix_f32(&mut mix_u64, bx);
+            mix_f32(&mut mix_u64, bz);
+            mix_f32(&mut mix_u64, br);
+        }
         mix_u64(self.arena.flowers.len() as u64);
         for fl in &self.arena.flowers {
             mix_u64(fl.id as u64);
@@ -1463,7 +1474,7 @@ impl ArenaEnv {
             if let Some((ux, uz)) = move_vec {
                 let raw_x = self.player.x + ux * WILSON_MOVE_SPEED * DT;
                 let raw_z = self.player.z + uz * WILSON_MOVE_SPEED * DT;
-                let (mut nx, mut nz) = self.arena.resolve_player_pos(raw_x, raw_z);
+                let (mut nx, mut nz) = self.arena.resolve_player_move(prev_px, prev_pz, raw_x, raw_z);
                 // Prevent walking straight inside AG's solid center capsule (2.3u).
                 // Airborne `JumpAtkLoop` uses world-only collision (`SGminotaur.lua:leap_attack`).
                 if !matches!(self.ag.state, AgState::Dead | AgState::JumpAtkLoop) {

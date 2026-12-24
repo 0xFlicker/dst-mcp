@@ -603,6 +603,36 @@ def _compute_discipline_penalties(
     return pen
 
 
+def _compute_wall_push_penalty(
+    pre_obs: np.ndarray,
+    post_obs: np.ndarray,
+    m_act: np.ndarray,
+    v_act: np.ndarray,
+    is_done: np.ndarray,
+    wall_push_pen: float = 0.0,
+) -> np.ndarray:
+    """Strictly non-negative anti-stall penalty when Wilson actively pushes into a cliff/wall/blocker.
+
+    Fires ONLY on non-terminal steps when `m_act != 0` and `v_act == 0` while Wilson is NOT busy
+    (`pre_obs[6] < 0.5`), NOT swinging (`pre_obs[7] < 0.5`), and NOT flinching (`pre_obs[26] < 0.05`),
+    yet post-step velocity magnitude `hypot(obs[3], obs[4])` is `< 0.12` (`< 0.72 u/s` vs `6.0 u/s`).
+    """
+    n = pre_obs.shape[0]
+    if wall_push_pen <= 0.0:
+        return np.zeros((n,), dtype=np.float32)
+    free_move = (
+        (~is_done)
+        & (m_act != 0)
+        & (v_act == 0)
+        & (pre_obs[:, 6] < 0.5)
+        & (pre_obs[:, 7] < 0.5)
+        & (pre_obs[:, 26] < 0.05)
+    )
+    speed_norm = np.hypot(post_obs[:, 3], post_obs[:, 4])
+    stalled = free_move & (speed_norm < 0.12)
+    return np.where(stalled, float(wall_push_pen), 0.0).astype(np.float32)
+
+
 class _MixedArenaVecEnv:
     """Combines multiple `ArenaVecEnv` pools (e.g. domain-randomized + exact Day 9.74 kit)
     behind the exact same `reset`/`step` interface without modifying the Rust simulator."""
@@ -754,6 +784,7 @@ def train_ppo(
     torch_ag_pen: float = 0.0,
     light_in_light_pen: float = 0.0,
     overcraft_pen: float = 0.0,
+    wall_push_pen: float = 0.0,
     unbury_bias: float = -2.0,
     eval_every: int = 40,
     eval_seeds: int = 25,
@@ -806,6 +837,7 @@ def train_ppo(
     torch_ag_pen = _validate_finite_float("torch_ag_pen", torch_ag_pen, 0.0, MAX_SHAPING_FLOAT)
     light_in_light_pen = _validate_finite_float("light_in_light_pen", light_in_light_pen, 0.0, MAX_SHAPING_FLOAT)
     overcraft_pen = _validate_finite_float("overcraft_pen", overcraft_pen, 0.0, MAX_SHAPING_FLOAT)
+    wall_push_pen = _validate_finite_float("wall_push_pen", wall_push_pen, 0.0, MAX_SHAPING_FLOAT)
     hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(hp_loss_coef, hp_heal_coef)
     bluecap_heal_bonus = _validate_bluecap_heal_bonus(bluecap_heal_bonus, hp_loss_coef, hp_heal_coef)
     bluecap_heal_cap = _validate_nonneg_int("bluecap_heal_cap", bluecap_heal_cap, hi=MAX_INT32)
@@ -876,6 +908,9 @@ def train_ppo(
         )
         overcraft_pen = _validate_finite_float(
             "resumed overcraft_pen", resumed_ts["overcraft_pen"], 0.0, MAX_SHAPING_FLOAT
+        )
+        wall_push_pen = _validate_finite_float(
+            "resumed wall_push_pen", resumed_ts.get("wall_push_pen", 0.0), 0.0, MAX_SHAPING_FLOAT
         )
         hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(
             resumed_ts["hp_loss_coef"], resumed_ts["hp_heal_coef"], prefix="resumed "
@@ -1221,6 +1256,7 @@ def train_ppo(
                     acts_cpu = torch.stack((m_act, v_act), dim=0).to(dtype=torch.uint8).cpu().numpy()
                     m_act_np, v_act_np = acts_cpu[0], acts_cpu[1]
                 # Compute client-visible discipline penalties on `obs_np` BEFORE `env.step` mutates it in-place.
+                pre_obs_wall = obs_np[:, [6, 7, 26]].copy() if wall_push_pen > 0.0 else None
                 disc_pen_pre = (
                     _compute_discipline_penalties(
                         obs_np,
@@ -1318,6 +1354,22 @@ def train_ppo(
                 # Pre-step discipline penalties come solely from `pre_obs` and `v_act` (never auto-reset
                 # post-step state), so keep them intact on terminal transitions too.
                 disc_pen = disc_pen_pre if disc_pen_pre is not None else 0.0
+                if wall_push_pen > 0.0 and pre_obs_wall is not None:
+                    free_move = (
+                        (~is_done)
+                        & (m_act_np != 0)
+                        & (v_act_np == 0)
+                        & (pre_obs_wall[:, 0] < 0.5)
+                        & (pre_obs_wall[:, 1] < 0.5)
+                        & (pre_obs_wall[:, 2] < 0.05)
+                    )
+                    wall_pen = np.where(
+                        free_move & (np.hypot(obs_np[:, 3], obs_np[:, 4]) < 0.12),
+                        float(wall_push_pen),
+                        0.0,
+                    ).astype(np.float32)
+                else:
+                    wall_pen = 0.0
 
                 term_train = np.where(
                     is_win,
@@ -1331,6 +1383,7 @@ def train_ppo(
                     + hat_rew
                     - t_pen
                     - disc_pen
+                    - wall_pen
                     + dense_term
                     + kill_bonus
                     + term_train
@@ -1609,6 +1662,7 @@ def train_ppo(
                     "torch_ag_pen": torch_ag_pen,
                     "light_in_light_pen": light_in_light_pen,
                     "overcraft_pen": overcraft_pen,
+                    "wall_push_pen": wall_push_pen,
                     "hp_loss_coef": hp_loss_coef,
                     "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
@@ -1675,6 +1729,7 @@ def train_ppo(
                     "torch_ag_pen": torch_ag_pen,
                     "light_in_light_pen": light_in_light_pen,
                     "overcraft_pen": overcraft_pen,
+                    "wall_push_pen": wall_push_pen,
                     "hp_loss_coef": hp_loss_coef,
                     "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
@@ -1769,6 +1824,7 @@ def main() -> None:
     parser.add_argument("--torch-ag-pen", type=float, default=0.0, help="Non-farmable penalty for ATTACK_AG while holding torch")
     parser.add_argument("--light-in-light-pen", type=float, default=0.0, help="Non-farmable penalty for holding lantern/torch while already inside bright light")
     parser.add_argument("--overcraft-pen", type=float, default=0.0, help="Non-farmable penalty for crafting a 4th+ hat (hats>=3) or 2nd+ torch (torches>=1)")
+    parser.add_argument("--wall-push-pen", type=float, default=0.0, help="Non-farmable anti-stall penalty when pushing move!=0 with ~0 speed into a wall/cliff")
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-seeds", type=int, default=25)
     parser.add_argument("--seed", type=int, default=101)
@@ -1835,6 +1891,7 @@ def main() -> None:
         torch_ag_pen=args.torch_ag_pen,
         light_in_light_pen=args.light_in_light_pen,
         overcraft_pen=args.overcraft_pen,
+        wall_push_pen=args.wall_push_pen,
         eval_every=args.eval_every,
         eval_seeds=args.eval_seeds,
         seed=args.seed,

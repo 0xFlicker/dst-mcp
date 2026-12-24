@@ -1152,8 +1152,8 @@ impl ScriptedBaseline {
         if !lan_ground && !self.dropped_in_flight && (!ag_vis || ag_dist >= 8.0 || is_behind_ready) {
             let safe_blue_san = san_now <= 5.0 || san_now >= 46.0;
             if blue_cnt > 0
-                && ((sh_safe_eat && (hp <= 42.0 || (hp <= 95.0 && (safe_blue_san || san_now <= 8.0))))
-                    || (sh_no_beak_eat && san_now <= 8.0 && hp <= 85.0)
+                && ((sh_safe_eat && (hp <= 42.0 || (hp <= 115.0 && (safe_blue_san || san_now <= 12.0))))
+                    || (sh_no_beak_eat && san_now <= 12.0 && hp <= 105.0)
                     || (sh_no_beak_eat && hp <= 38.0))
             {
                 return (PolicyAction::new(0, VerbAction::EatBluecap), "eat_bluecap_emerg");

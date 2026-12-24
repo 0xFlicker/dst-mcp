@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x3fed_4b00_9aab_fcd7;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0xdb51_2b78_7812_6e14;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -5189,5 +5189,120 @@ fn truth_gate_24_rev10_stun_pst_ram_and_miniquake_debris() {
         e_mq.arena.pending_miniquake.len(),
         MINIQUAKE_DEBRIS_COUNT as usize,
         "ms_miniquake must schedule 20 falling debris items"
+    );
+}
+
+#[test]
+fn truth_gate_25_rev11_tapered_world7_and_procedural_arenas() {
+    // 1. Deterministic Day 9.74 World 7 tapered footprint reproduces Trial #15's south-notch cliff
+    //    at (-638.5, 539.2): West ray (idx 4) is blocked (~0.0), East ray (idx 0) is open (>0.75),
+    //    and walking West stops cleanly at x >= -638.5 instead of sliding through fake rectangle floor.
+    let mut e = ArenaEnv::new(
+        SimConfig {
+            latency: LatencyConfig::zero(),
+            spawn_spiders: false,
+            randomize: false,
+            ..SimConfig::default()
+        },
+        1101,
+    );
+    assert!(e.arena.is_passable(-638.5, 539.2));
+    assert!(!e.arena.is_passable(-639.0, 539.2));
+    let clr = e.arena.clearance_8dir(-638.5, 539.2);
+    assert!(
+        clr[4] <= 0.02,
+        "West clearance at World 7 south-notch (-638.5, 539.2) must be ~0, got {}",
+        clr[4]
+    );
+    assert!(
+        clr[0] > 0.75,
+        "East clearance at (-638.5, 539.2) must remain open, got {}",
+        clr[0]
+    );
+    e.shadow_pop_cd = 999.0;
+    e.player.x = -638.5;
+    e.player.z = 539.2;
+    e.ag.x = -620.0;
+    e.ag.z = 574.0;
+    e.ag.state = AgState::StunLoop;
+    e.ag.stun_target_ticks = 900;
+    e.step(PolicyAction::new(9, VerbAction::None)); // move=9 = pure West (-X)
+    assert!(
+        e.player.x >= -638.51,
+        "Wilson must stop at World 7 south-notch cliff, got x={}",
+        e.player.x
+    );
+    assert!(
+        e.player.vx.hypot(e.player.vz) < 0.2,
+        "Pushing straight into West cliff must yield ~0 velocity"
+    );
+
+    // 2. Procedural randomized arenas vary island geometry, flower counts (3..=10), entry sides,
+    //    tight cliffs behind pillars, and solid perimeter blockers reflected in clearance_8dir!
+    let mut saw_sparse_flowers = false;
+    let mut saw_blockers = false;
+    let mut saw_tight_pillar_cliff = false;
+    let mut entry_quadrants = [false; 4];
+    for s in 2000u64..2060 {
+        let env = ArenaEnv::new(
+            SimConfig {
+                latency: LatencyConfig::zero(),
+                randomize: true,
+                ..SimConfig::default()
+            },
+            s,
+        );
+        assert!(env.arena.is_passable(env.player.x, env.player.z));
+        assert!(
+            (3..=10).contains(&env.arena.flowers.len()),
+            "Procedural flower count must be in 3..=10, got {}",
+            env.arena.flowers.len()
+        );
+        if env.arena.flowers.len() <= 5 {
+            saw_sparse_flowers = true;
+        }
+        if !env.arena.blockers.is_empty() {
+            saw_blockers = true;
+            // Verify blocker clips clearance_8dir ray aimed straight at it!
+            let (bx, bz, br) = env.arena.blockers[0];
+            let test_x = bx - (br + WILSON_PHYSICS_RADIUS + 3.0);
+            if env.arena.is_passable(test_x, bz) {
+                let d_east = env.arena.clearance_along(test_x, bz, 1.0, 0.0, 20.0);
+                assert!(
+                    d_east <= 3.15,
+                    "East ray must clip perimeter blocker at <=3.15u, got {}",
+                    d_east
+                );
+            }
+        }
+        for p in env.arena.pillars.iter().filter(|p| p.permanent) {
+            let odx = p.x - env.arena.center_x;
+            let odz = p.z - env.arena.center_z;
+            let olen = odx.hypot(odz).max(1.0);
+            let behind_x = p.x + (odx / olen) * 3.5;
+            let behind_z = p.z + (odz / olen) * 3.5;
+            if !env.arena.is_passable(behind_x, behind_z) {
+                saw_tight_pillar_cliff = true;
+            }
+        }
+        let dx = env.player.x - env.arena.center_x;
+        let dz = env.player.z - env.arena.center_z;
+        if dz < -8.0 {
+            entry_quadrants[0] = true;
+        } else if dz > 8.0 {
+            entry_quadrants[1] = true;
+        } else if dx < -8.0 {
+            entry_quadrants[2] = true;
+        } else if dx > 8.0 {
+            entry_quadrants[3] = true;
+        }
+    }
+    assert!(saw_sparse_flowers, "Procedural generator must produce sparse/dark flower arenas");
+    assert!(saw_blockers, "Procedural generator must produce solid perimeter blockers");
+    assert!(saw_tight_pillar_cliff, "Procedural generator must produce tight cliffs behind pillars");
+    assert!(
+        entry_quadrants.iter().all(|&q| q),
+        "Procedural generator must randomize connector entry across all 4 cardinal sides: {:?}",
+        entry_quadrants
     );
 }

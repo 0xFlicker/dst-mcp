@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.66"
+local adapter_version = "0.19.67"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -4512,6 +4512,54 @@ do
         end
         return best
     end
+    local function compute_clr8(px, pz, solid_obs)
+        local map = G.TheWorld and G.TheWorld.Map
+        local can_map = map and map.IsPassableAtPoint
+        local out = {}
+        local pi4 = math.pi * 0.25
+        for i = 0, 7 do
+            local ang = i * pi4
+            local ux, uz = math.cos(ang), math.sin(ang)
+            local best = 20.0
+            if can_map then
+                for step = 1, 40 do
+                    local d = step * 0.5
+                    local passable = map:IsPassableAtPoint(px + ux * d, 0, pz + uz * d, false, true)
+                    if not passable then
+                        -- 2-step binary refinement inside [d - 0.5, d] -> 0.125u precision.
+                        local lo, hi = d - 0.5, d
+                        for _ = 1, 2 do
+                            local mid = (lo + hi) * 0.5
+                            if map:IsPassableAtPoint(px + ux * mid, 0, pz + uz * mid, false, true) then
+                                lo = mid
+                            else
+                                hi = mid
+                            end
+                        end
+                        best = lo
+                        break
+                    end
+                end
+            end
+            for _, ob in ipairs(solid_obs) do
+                local rx, rz, r = ob[1] - px, ob[2] - pz, ob[3]
+                local proj = rx * ux + rz * uz
+                -- Require proj > 0 so rays pointing AWAY from a brushed/hugged obstacle stay open!
+                if proj > 0 and proj - r < best then
+                    local perp2 = (rx * rx + rz * rz) - proj * proj
+                    if perp2 < r * r then
+                        local half = math.sqrt(r * r - perp2)
+                        local hit = proj - half
+                        if hit < 0 then hit = 0 end
+                        if hit < best then best = hit end
+                    end
+                end
+            end
+            if best < 0 then best = 0 elseif best > 20 then best = 20 end
+            out[i + 1] = math.floor((best / 20.0) * 1000 + 0.5) / 1000
+        end
+        return out
+    end
     local function build_arena_frame(lc, rpcs, frame_seq)
         local player = G.ThePlayer
         if not player or not player:IsValid() or not player.Transform then return nil end
@@ -4557,7 +4605,7 @@ do
             twigs_cnt = counts.twigs or 0, skin_cnt = counts.pigskin or 0,
             phase = combat and combat.encounter and combat.encounter.phase or nil,
         }
-        local ag_rec, pillars, shadows, tentacles, lights, loot = nil, {}, {}, {}, {}, {}
+        local ag_rec, pillars, shadows, tentacles, lights, loot, solid_obs = nil, {}, {}, {}, {}, {}, {}
         local combat_rep = player.replica and player.replica.combat
         local vis_lan_ent, vis_lan_r, vis_lan_d2 = nil, nil, math.huge
         local any_lan_ent, any_lan_r, any_lan_d2 = nil, nil, math.huge
@@ -4582,6 +4630,15 @@ do
                         id = tostring(ent.GUID), prefab = pr, x = r2(ex), y = r2(ey), z = r2(ez),
                         anim = an, barrier = ent:HasTag("charge_barrier") == true,
                     }
+                    if (ex - px)^2 + (ez - pz)^2 <= 576 then
+                        if pr == "pillar_ruins" then
+                            local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(2.35) or 2.35
+                            solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5}
+                        elseif not (ey and ey > 0.3) and an ~= "break_big" and (not an or an:sub(1, 4) ~= "fall") then
+                            local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(1.0) or 1.0
+                            if rad > 0.05 then solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5} end
+                        end
+                    end
                 elseif shadow_prefabs[pr] and not ent:HasTag("isdead") then
                     local ex, _, ez = ent.Transform:GetWorldPosition()
                     local an, af = detect_anim(ent, mob_anims)
@@ -4627,6 +4684,25 @@ do
                 elseif loot_prefabs[pr] then
                     local ex, _, ez = ent.Transform:GetWorldPosition()
                     loot[#loot + 1] = {id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez)}
+                elseif not ent:HasTag("player") and not ent:HasTag("FX") and not ent:HasTag("shadowcreature")
+                    and not ent:HasTag("monster") and not ent:HasTag("character") and not ent:HasTag("inventoryitem")
+                    and (ent:HasTag("wall") or ent:HasTag("blocker") or ent:HasTag("statue") or ent:HasTag("boulder")
+                        or ent:HasTag("gravestone") or pr == "wall_ruins" or pr == "wall_ruins_2" or pr == "gravestone"
+                        or pr == "sacred_chest" or (pr and (pr:sub(1, 13) == "ruins_statue_" or pr:sub(1, 13) == "ruins_rubble_" or pr:sub(1, 13) == "ancient_altar"))) then
+                    local ex, _, ez = ent.Transform:GetWorldPosition()
+                    if (ex - px)^2 + (ez - pz)^2 <= 576 then
+                        local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(0) or 0
+                        if rad <= 0.05 then
+                            if ent:HasTag("wall") or pr == "wall_ruins" or pr == "wall_ruins_2" or pr == "gravestone" then
+                                rad = 0.5
+                            elseif ent:HasTag("statue") or ent:HasTag("boulder") or (pr and (pr:sub(1, 13) == "ruins_statue_" or pr:sub(1, 13) == "ruins_rubble_" or pr:sub(1, 13) == "ancient_altar")) then
+                                rad = 0.75
+                            end
+                        end
+                        if rad > 0.05 and rad <= 4.0 then
+                            solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5}
+                        end
+                    end
                 end
             end
         end
@@ -4669,6 +4745,7 @@ do
         if ground_lantern_id ~= nil then
             p_rec.lantern_id = ground_lantern_id
         end
+        p_rec.clr8 = compute_clr8(px, pz, solid_obs)
         local world = G.TheWorld
         local day = world and world.state and world.state.cycles and r2(world.state.cycles + 1 + (world.state.time or 0)) or nil
         return {

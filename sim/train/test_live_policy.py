@@ -536,6 +536,26 @@ class LivePolicyTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_live_clr8_passthrough_and_tapered_world7_fallback(self) -> None:
+        tr = FrameObsTracker()
+        # 1. Live `p.clr8` from adapter 0.19.67 populates obs[28:36] directly (arbitrary Ruins world!)
+        fr_live = _sample_frame(sim_t=1.0)
+        fr_live["p"]["x"] = 1234.5  # Completely outside World 7 coordinates!
+        fr_live["p"]["z"] = -987.2
+        fr_live["p"]["clr8"] = [0.25, 0.5, 0.75, 1.0, 0.0, 0.125, 0.625, 0.875]
+        r_live = tr.extract_frame(fr_live)
+        np.testing.assert_allclose(r_live.obs[28:36], fr_live["p"]["clr8"], atol=1e-6)
+
+        # 2. Malformed `p.clr8` falls back safely to tapered World 7 footprint;
+        # Trial #15's south-cliff spot (-638.5, 539.2) MUST report West ray (obs[32]) ~ 0.0 (not 0.90!)
+        fr_legacy = _sample_frame(sim_t=2.0)
+        fr_legacy["p"]["x"] = -638.5
+        fr_legacy["p"]["z"] = 539.2
+        fr_legacy["p"].pop("clr8", None)
+        r_leg = tr.extract_frame(fr_legacy)
+        self.assertLessEqual(float(r_leg.obs[32]), 0.02, "West ray at (-638.5, 539.2) must see south-notch cliff")
+        self.assertGreater(float(r_leg.obs[28]), 0.75, "East ray at (-638.5, 539.2) must remain open")
+
 
 if __name__ == "__main__":
     unittest.main()

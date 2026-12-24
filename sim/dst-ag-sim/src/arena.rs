@@ -269,6 +269,17 @@ pub struct Arena {
     pub center_z: f32,
     pub half_x: f32,
     pub half_z: f32,
+    /// When true, `is_passable` uses the continuous empirical Day 9.74 World 7 tapered footprint;
+    /// when false (procedural `randomize=true` arenas), uses the 64x64 1.0u `passable_grid`.
+    pub world7_exact_bounds: bool,
+    pub grid_origin_x: f32,
+    pub grid_origin_z: f32,
+    pub passable_grid: [u64; PASSABLE_GRID_DIM],
+    /// Small static solid perimeter blockers `(x, z, radius)` (ruins walls, gravestones, statues, rubble).
+    pub blockers: Vec<(f32, f32, f32)>,
+    /// Verified passable Wilson spawn coordinate for this arena layout.
+    pub spawn_x: f32,
+    pub spawn_z: f32,
     pub pillars: Vec<Pillar>,
     pub pending_caveins: Vec<(f32, f32, f32)>, // (delay_rem, x, z) staggered 0.3..2.3s drops
     pub pending_miniquake: Vec<(f32, f32, f32)>, // (impact_rem, x, z) ms_miniquake quaker debris
@@ -318,12 +329,31 @@ impl Arena {
             flowers.push(FlowerLight::new_lit(fid, fx + jx, fz + jz, fr, rem_on));
             fid += 1;
         }
+        let mut passable_grid = [0u64; PASSABLE_GRID_DIM];
+        for (iz, row) in passable_grid.iter_mut().enumerate() {
+            let cz = WORLD7_GRID_ORIGIN_Z + (iz as f32) + 0.5;
+            let mut bits = 0u64;
+            for ix in 0..PASSABLE_GRID_DIM {
+                let cx = WORLD7_GRID_ORIGIN_X + (ix as f32) + 0.5;
+                if world7_point_passable(cx, cz) {
+                    bits |= 1u64 << ix;
+                }
+            }
+            *row = bits;
+        }
         let dropper_web = DropperWeb::world7(rng, spawn_spiders);
         Self {
             center_x: ARENA_CENTER_X,
             center_z: ARENA_CENTER_Z,
             half_x: ARENA_HALF_X,
             half_z: ARENA_HALF_Z,
+            world7_exact_bounds: true,
+            grid_origin_x: WORLD7_GRID_ORIGIN_X,
+            grid_origin_z: WORLD7_GRID_ORIGIN_Z,
+            passable_grid,
+            blockers: Vec::new(),
+            spawn_x: WILSON_WORLD7_START_X,
+            spawn_z: WILSON_WORLD7_START_Z,
             pillars,
             pending_caveins: Vec::new(),
             pending_miniquake: Vec::new(),
@@ -332,6 +362,266 @@ impl Arena {
             dropper_web,
             next_entity_id: 300,
         }
+    }
+
+    /// Procedural Ruins labyrinth island for `randomize = true`:
+    /// keeps the 4 permanent pillars + central 24x24u brick core, while randomizing tapered/notched
+    /// void cliffs (including cliffs tight behind 1-2 pillars), variable `flower_cave` counts &
+    /// placements (including sparse/dark arenas), randomized connector entry side, and small solid
+    /// perimeter blockers (ruins walls / gravestones / statues / rubble).
+    pub fn procedural_randomized(rng: &mut Rng, pillar_jitter: f32, spawn_spiders: bool) -> Self {
+        let cx = ARENA_CENTER_X;
+        let cz = ARENA_CENTER_Z;
+        let ox = WORLD7_GRID_ORIGIN_X;
+        let oz = WORLD7_GRID_ORIGIN_Z;
+
+        // 1. 4 permanent pillars around the central brick core with optional jitter.
+        let mut pillars = Vec::with_capacity(4 + MAX_FALLEN_PILLARS);
+        let mut id = 101u32;
+        for &(px, pz) in &WORLD7_PILLARS {
+            let jx = if pillar_jitter > 0.0 {
+                rng.range_f32(-pillar_jitter, pillar_jitter)
+            } else {
+                0.0
+            };
+            let jz = if pillar_jitter > 0.0 {
+                rng.range_f32(-pillar_jitter, pillar_jitter)
+            } else {
+                0.0
+            };
+            pillars.push(Pillar::permanent_pillar(id, px + jx, pz + jz));
+            id += 1;
+        }
+
+        // 2. Base tapered superellipse island + guaranteed 24x24u central brick core.
+        let rx = rng.range_f32(19.5, 28.0);
+        let rz = rng.range_f32(19.5, 28.0);
+        let exp_p = rng.range_f32(2.2, 4.4);
+        let mut grid = [0u64; PASSABLE_GRID_DIM];
+        let set_cell = |g: &mut [u64; PASSABLE_GRID_DIM], ix: i32, iz: i32, val: bool| {
+            if (0..PASSABLE_GRID_DIM as i32).contains(&ix) && (0..PASSABLE_GRID_DIM as i32).contains(&iz) {
+                if val {
+                    g[iz as usize] |= 1u64 << (ix as u32);
+                } else {
+                    g[iz as usize] &= !(1u64 << (ix as u32));
+                }
+            }
+        };
+        let in_core = |x: f32, z: f32| -> bool { (x - cx).abs() <= 12.2 && (z - cz).abs() <= 12.2 };
+
+        for iz in 0..PASSABLE_GRID_DIM {
+            let wz = oz + (iz as f32) + 0.5;
+            for ix in 0..PASSABLE_GRID_DIM {
+                let wx = ox + (ix as f32) + 0.5;
+                let nx = ((wx - cx).abs() / rx).powf(exp_p);
+                let nz = ((wz - cz).abs() / rz).powf(exp_p);
+                if (nx + nz) <= 1.0 || in_core(wx, wz) {
+                    set_cell(&mut grid, ix as i32, iz as i32, true);
+                }
+            }
+        }
+
+        // 3. Carve 1..3 randomized perimeter void notches (never cutting the central brick core).
+        let n_notches = 1 + rng.range_u32(3);
+        for _ in 0..n_notches {
+            let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+            let nr = rng.range_f32(17.5, 26.5);
+            let ncx = cx + ang.cos() * nr;
+            let ncz = cz + ang.sin() * nr;
+            let nrad = rng.range_f32(4.0, 8.5);
+            for iz in 0..PASSABLE_GRID_DIM {
+                let wz = oz + (iz as f32) + 0.5;
+                for ix in 0..PASSABLE_GRID_DIM {
+                    let wx = ox + (ix as f32) + 0.5;
+                    if !in_core(wx, wz) && dist_sq(wx, wz, ncx, ncz) <= nrad * nrad {
+                        set_cell(&mut grid, ix as i32, iz as i32, false);
+                    }
+                }
+            }
+        }
+
+        // 4. With 45% probability, carve a tight cliff directly behind 1-2 permanent pillars so
+        //    Wilson cannot walk behind them and must kite/bait on the open inner side.
+        if rng.chance(0.45) {
+            let n_tight = 1 + rng.range_u32(2) as usize;
+            let first_p = rng.range_u32(4) as usize;
+            for k in 0..n_tight {
+                let pi = (first_p + k * (1 + rng.range_u32(2) as usize)) % 4;
+                let p = &pillars[pi];
+                let odx = p.x - cx;
+                let odz = p.z - cz;
+                let olen = odx.hypot(odz).max(1.0);
+                let ux = odx / olen;
+                let uz = odz / olen;
+                // Carve outside a half-plane just behind this pillar's outer face (+1.4..2.6u past center,
+                // i.e. within PILLAR_PERM_PLAYER_CLEAR=2.85u so Wilson cannot squeeze behind it!).
+                let margin = rng.range_f32(1.4, 2.5);
+                let clip_proj = olen + margin;
+                for iz in 0..PASSABLE_GRID_DIM {
+                    let wz = oz + (iz as f32) + 0.5;
+                    for ix in 0..PASSABLE_GRID_DIM {
+                        let wx = ox + (ix as f32) + 0.5;
+                        let dx = wx - cx;
+                        let dz = wz - cz;
+                        let proj = dx * ux + dz * uz;
+                        let perp = (dx * (-uz) + dz * ux).abs();
+                        if !in_core(wx, wz) && proj > clip_proj && perp < 11.0 {
+                            set_cell(&mut grid, ix as i32, iz as i32, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Add a randomized connector entry tongue on a random cardinal side (S/N/W/E)
+        //    and spawn Wilson near the entry tongue facing AG across the core.
+        let entry_side = rng.range_u32(4);
+        let tongue_half_w = rng.range_f32(3.5, 5.5);
+        let tongue_len = rng.range_f32(17.5, 23.0);
+        let (edir_x, edir_z) = match entry_side {
+            0 => (0.0f32, -1.0f32), // South (like World 7)
+            1 => (0.0, 1.0),        // North
+            2 => (-1.0, 0.0),       // West
+            _ => (1.0, 0.0),        // East
+        };
+        let offset_perp = rng.range_f32(-3.5, 3.5);
+        for iz in 0..PASSABLE_GRID_DIM {
+            let wz = oz + (iz as f32) + 0.5;
+            for ix in 0..PASSABLE_GRID_DIM {
+                let wx = ox + (ix as f32) + 0.5;
+                let dx = wx - cx;
+                let dz = wz - cz;
+                let along = dx * edir_x + dz * edir_z;
+                let perp = (dx * (-edir_z) + dz * edir_x - offset_perp).abs();
+                if along >= 10.0 && along <= tongue_len && perp <= tongue_half_w {
+                    set_cell(&mut grid, ix as i32, iz as i32, true);
+                }
+            }
+        }
+
+        // Guarantee each permanent pillar base sits on passable ground (never floating in void).
+        for p in &pillars {
+            let ix0 = (p.x - ox).floor() as i32;
+            let iz0 = (p.z - oz).floor() as i32;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    set_cell(&mut grid, ix0 + dx, iz0 + dz, true);
+                }
+            }
+        }
+
+        let is_grid_passable = |g: &[u64; PASSABLE_GRID_DIM], x: f32, z: f32| -> bool {
+            let ix = (x - ox).floor() as i32;
+            let iz = (z - oz).floor() as i32;
+            if (0..PASSABLE_GRID_DIM as i32).contains(&ix) && (0..PASSABLE_GRID_DIM as i32).contains(&iz) {
+                (g[iz as usize] >> (ix as u32)) & 1 != 0
+            } else {
+                false
+            }
+        };
+
+        // Pick Wilson spawn along the entry tongue (14..19u from center, clear of pillars).
+        let spawn_along = rng.range_f32(14.5, (tongue_len - 1.5).max(15.0));
+        let raw_sx = cx + edir_x * spawn_along - edir_z * offset_perp;
+        let raw_sz = cz + edir_z * spawn_along + edir_x * offset_perp;
+
+        // 6. Variable flower_cave count (3..10, including sparse/dark arenas) & randomized positions.
+        let n_flowers = (3 + rng.range_u32(8)) as usize;
+        let mut flowers = Vec::with_capacity(n_flowers);
+        let mut fid = 201u32;
+        for _ in 0..n_flowers {
+            for _attempt in 0..24 {
+                let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                let fr = rng.range_f32(3.0, 19.5);
+                let fx = cx + ang.cos() * fr;
+                let fz = cz + ang.sin() * fr;
+                if !is_grid_passable(&grid, fx, fz) {
+                    continue;
+                }
+                if pillars.iter().any(|p| dist(fx, fz, p.x, p.z) < 2.6) {
+                    continue;
+                }
+                let base_r = if rng.chance(0.30) { 12.54 } else { 8.19 };
+                let rem_on = rng.range_f32(30.0, 105.0);
+                let mut fl = FlowerLight::new_lit(fid, fx, fz, base_r, rem_on);
+                // In sparse arenas (<=5 flowers), occasionally start a flower already recharging dark.
+                if n_flowers <= 5 && rng.chance(0.25) {
+                    fl.state = FlowerLightState::Recharging;
+                    fl.radius = 0.0;
+                    fl.state_timer = rng.range_f32(30.0, 95.0);
+                }
+                flowers.push(fl);
+                fid += 1;
+                break;
+            }
+        }
+
+        // 7. Occasional small solid perimeter blockers (0..6: ruins walls, gravestones, statues, rubble).
+        let n_blockers = rng.range_u32(7) as usize;
+        let mut blockers = Vec::with_capacity(n_blockers);
+        for _ in 0..n_blockers {
+            for _attempt in 0..20 {
+                let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                let br_dist = rng.range_f32(13.5, 22.5);
+                let bx = cx + ang.cos() * br_dist;
+                let bz = cz + ang.sin() * br_dist;
+                if !is_grid_passable(&grid, bx, bz) {
+                    continue;
+                }
+                if pillars.iter().any(|p| dist(bx, bz, p.x, p.z) < 4.5) {
+                    continue;
+                }
+                if dist(bx, bz, AG_WORLD7_START_X, AG_WORLD7_START_Z) < 8.0
+                    || dist(bx, bz, raw_sx, raw_sz) < 4.0
+                {
+                    continue;
+                }
+                let brad = rng.range_f32(0.5, 1.1);
+                blockers.push((bx, bz, brad));
+                break;
+            }
+        }
+
+        // 8. DropperWeb on a passable perimeter spot (default SE corner when passable).
+        let mut dropper_web = DropperWeb::world7(rng, spawn_spiders);
+        if !is_grid_passable(&grid, dropper_web.x, dropper_web.z) {
+            for _ in 0..20 {
+                let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                let r = rng.range_f32(14.0, 20.0);
+                let wx = cx + ang.cos() * r;
+                let wz = cz + ang.sin() * r;
+                if is_grid_passable(&grid, wx, wz) && dist(wx, wz, raw_sx, raw_sz) > 6.0 {
+                    dropper_web.x = wx;
+                    dropper_web.z = wz;
+                    break;
+                }
+            }
+        }
+
+        let mut arena = Self {
+            center_x: cx,
+            center_z: cz,
+            half_x: rx,
+            half_z: rz,
+            world7_exact_bounds: false,
+            grid_origin_x: ox,
+            grid_origin_z: oz,
+            passable_grid: grid,
+            blockers,
+            spawn_x: raw_sx,
+            spawn_z: raw_sz,
+            pillars,
+            pending_caveins: Vec::new(),
+            pending_miniquake: Vec::new(),
+            flowers,
+            ground_torches: Vec::with_capacity(MAX_GROUND_TORCHES),
+            dropper_web,
+            next_entity_id: 300,
+        };
+        let (sx, sz) = arena.resolve_player_pos(raw_sx, raw_sz);
+        arena.spawn_x = sx;
+        arena.spawn_z = sz;
+        arena
     }
 
     pub fn alloc_id(&mut self) -> u32 {
@@ -359,15 +649,72 @@ impl Arena {
 
     #[inline]
     pub fn is_passable(&self, x: f32, z: f32) -> bool {
-        x >= self.min_x() && x <= self.max_x() && z >= self.min_z() && z <= self.max_z()
+        if self.world7_exact_bounds {
+            return world7_point_passable(x, z);
+        }
+        let ix = (x - self.grid_origin_x).floor() as i32;
+        let iz = (z - self.grid_origin_z).floor() as i32;
+        if (0..PASSABLE_GRID_DIM as i32).contains(&ix) && (0..PASSABLE_GRID_DIM as i32).contains(&iz) {
+            (self.passable_grid[iz as usize] >> (ix as u32)) & 1 != 0
+        } else {
+            false
+        }
     }
 
-    #[inline]
     pub fn clamp(&self, x: f32, z: f32) -> (f32, f32) {
+        if self.is_passable(x, z) {
+            return (x, z);
+        }
+        if self.world7_exact_bounds {
+            let cz = z.clamp(538.5, 595.5);
+            if let Some((lo_x, hi_x)) = world7_x_bounds(cz) {
+                return (x.clamp(lo_x, hi_x), cz);
+            }
+        }
+        // Nearest passable point search around (x, z), falling back to binary pull toward arena center.
+        for &r in &[0.5f32, 1.0, 1.5, 2.5, 4.0] {
+            for k in 0..16u32 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 16.0);
+                let cx = x + ang.cos() * r;
+                let cz = z + ang.sin() * r;
+                if self.is_passable(cx, cz) {
+                    return (cx, cz);
+                }
+            }
+        }
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            let mx = self.center_x + (x - self.center_x) * mid;
+            let mz = self.center_z + (z - self.center_z) * mid;
+            if self.is_passable(mx, mz) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
         (
-            x.clamp(self.min_x(), self.max_x()),
-            z.clamp(self.min_z(), self.max_z()),
+            self.center_x + (x - self.center_x) * lo,
+            self.center_z + (z - self.center_z) * lo,
         )
+    }
+
+    /// Resolve a player walking step from passable `(prev_x, prev_z)` toward `(raw_x, raw_z)` with
+    /// smooth axis-aligned cliff sliding (stops cleanly when pushing perpendicular into a cliff edge).
+    pub fn resolve_player_move(&self, prev_x: f32, prev_z: f32, raw_x: f32, raw_z: f32) -> (f32, f32) {
+        let (cx, cz) = if self.is_passable(raw_x, raw_z) {
+            (raw_x, raw_z)
+        } else if self.is_passable(raw_x, prev_z) {
+            (raw_x, prev_z)
+        } else if self.is_passable(prev_x, raw_z) {
+            (prev_x, raw_z)
+        } else if self.is_passable(prev_x, prev_z) {
+            (prev_x, prev_z)
+        } else {
+            self.clamp(raw_x, raw_z)
+        };
+        self.resolve_player_pos(cx, cz)
     }
 
     pub fn spawn_cavein(&mut self, x: f32, z: f32) -> Option<u32> {
@@ -387,7 +734,7 @@ impl Arena {
         Some(id)
     }
 
-    /// Resolve 2D circular capsule collision against all solid pillars (slides tangentially).
+    /// Resolve 2D circular capsule collision against all solid pillars & perimeter blockers.
     pub fn resolve_player_pos(&self, x: f32, z: f32) -> (f32, f32) {
         let (mut nx, mut nz) = self.clamp(x, z);
         for _ in 0..2 {
@@ -410,6 +757,24 @@ impl Arena {
                     };
                     nx = p.x + ux * (r + 0.01);
                     nz = p.z + uz * (r + 0.01);
+                }
+            }
+            for &(bx, bz, br) in &self.blockers {
+                let r = br + WILSON_PHYSICS_RADIUS;
+                let dx = nx - bx;
+                let dz = nz - bz;
+                let d2 = dx * dx + dz * dz;
+                if d2 < r * r {
+                    let (ux, uz) = if d2 > 1e-12 {
+                        let d = d2.sqrt();
+                        (dx / d, dz / d)
+                    } else if bx > self.center_x {
+                        (-1.0, 0.0)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    nx = bx + ux * (r + 0.01);
+                    nz = bz + uz * (r + 0.01);
                 }
             }
             let c = self.clamp(nx, nz);
@@ -437,6 +802,17 @@ impl Arena {
                 let d = d2.sqrt().max(0.001);
                 nx = p.x + (dx / d) * (r + 0.01);
                 nz = p.z + (dz / d) * (r + 0.01);
+            }
+        }
+        for &(bx, bz, br) in &self.blockers {
+            let r = br + AG_PHYSICS_RADIUS;
+            let dx = nx - bx;
+            let dz = nz - bz;
+            let d2 = dx * dx + dz * dz;
+            if d2 < r * r {
+                let d = d2.sqrt().max(0.001);
+                nx = bx + (dx / d) * (r + 0.01);
+                nz = bz + (dz / d) * (r + 0.01);
             }
         }
         self.clamp(nx, nz)
@@ -487,18 +863,27 @@ impl Arena {
         (nx, nz)
     }
 
-    /// Distance from `(x, z)` along unit vector `(ux, uz)` until island edge or solid pillar.
+    /// Distance from `(x, z)` along unit vector `(ux, uz)` until void cliff, solid pillar, or blocker.
+    /// Uses 0.5u ground raymarching + 2-step binary refinement (0.125u), matching live Lua `compute_clr8`.
     pub fn clearance_along(&self, x: f32, z: f32, ux: f32, uz: f32, max_dist: f32) -> f32 {
         let mut best = max_dist;
-        if ux > 1e-4 {
-            best = best.min((self.max_x() - x) / ux);
-        } else if ux < -1e-4 {
-            best = best.min((self.min_x() - x) / ux);
-        }
-        if uz > 1e-4 {
-            best = best.min((self.max_z() - z) / uz);
-        } else if uz < -1e-4 {
-            best = best.min((self.min_z() - z) / uz);
+        let max_steps = (max_dist / 0.5).ceil() as u32;
+        for step in 1..=max_steps {
+            let d = ((step as f32) * 0.5).min(max_dist);
+            if !self.is_passable(x + ux * d, z + uz * d) {
+                let mut lo = ((step - 1) as f32) * 0.5;
+                let mut hi = d;
+                for _ in 0..2 {
+                    let mid = 0.5 * (lo + hi);
+                    if self.is_passable(x + ux * mid, z + uz * mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                best = best.min(lo);
+                break;
+            }
         }
         for p in &self.pillars {
             let r = p.player_clear_radius();
@@ -508,16 +893,26 @@ impl Arena {
             let rx = p.x - x;
             let rz = p.z - z;
             let proj = rx * ux + rz * uz;
-            // Check near-surface range (`proj - r < best`) and exact half-chord exit (`proj + half > 0`)
-            // so forward pillars centered past `best` still clip, while rearward off-axis pillars do not.
-            if proj + r > 0.0 && proj - r < best {
+            if proj > 0.0 && proj - r < best {
                 let perp2 = (rx * rx + rz * rz) - proj * proj;
                 if perp2 < r * r {
                     let half = (r * r - perp2).sqrt();
-                    if proj + half > 0.0 {
-                        let hit = (proj - half).max(0.0);
-                        best = best.min(hit);
-                    }
+                    let hit = (proj - half).max(0.0);
+                    best = best.min(hit);
+                }
+            }
+        }
+        for &(bx, bz, br) in &self.blockers {
+            let r = br + WILSON_PHYSICS_RADIUS;
+            let rx = bx - x;
+            let rz = bz - z;
+            let proj = rx * ux + rz * uz;
+            if proj > 0.0 && proj - r < best {
+                let perp2 = (rx * rx + rz * rz) - proj * proj;
+                if perp2 < r * r {
+                    let half = (r * r - perp2).sqrt();
+                    let hit = (proj - half).max(0.0);
+                    best = best.min(hit);
                 }
             }
         }

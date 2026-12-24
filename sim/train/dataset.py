@@ -130,6 +130,27 @@ def quantize_dir(dx: float, dz: float) -> int:
     return b + 1
 
 
+def _world7_passable(x: float, z: float) -> bool:
+    """Empirical Day 9.74 World 7 tapered Labyrinth island footprint (285k real frames).
+    Used ONLY as fallback for legacy recorded demos lacking live `p.clr8` rays.
+    """
+    if z < 538.5 or z > 595.5:
+        return False
+    if z < 541.5:
+        return -638.5 <= x <= -621.2
+    if z < 552.0:
+        return -654.5 <= x <= -613.5
+    if z < 556.0:
+        return -658.0 <= x <= -609.5
+    if z < 580.0:
+        return -662.5 <= x <= -607.6
+    if z < 586.0:
+        return -654.5 <= x <= -609.5
+    if z < 591.0:
+        return -653.5 <= x <= -614.5
+    return -644.5 <= x <= -621.2
+
+
 def _clearance_8dir(px: float, pz: float, solid_pillars: list[tuple[float, float, float]]) -> list[float]:
     out = []
     for i in range(8):
@@ -137,27 +158,45 @@ def _clearance_8dir(px: float, pz: float, solid_pillars: list[tuple[float, float
         ux = math.cos(ang)
         uz = math.sin(ang)
         best = 20.0
-        if ux > 1e-4:
-            best = min(best, (ARENA_MAX_X - px) / ux)
-        elif ux < -1e-4:
-            best = min(best, (ARENA_MIN_X - px) / ux)
-        if uz > 1e-4:
-            best = min(best, (ARENA_MAX_Z - pz) / uz)
-        elif uz < -1e-4:
-            best = min(best, (ARENA_MIN_Z - pz) / uz)
+        for step in range(1, 41):
+            d = step * 0.5
+            if not _world7_passable(px + ux * d, pz + uz * d):
+                lo, hi = d - 0.5, d
+                for _ in range(2):
+                    mid = 0.5 * (lo + hi)
+                    if _world7_passable(px + ux * mid, pz + uz * mid):
+                        lo = mid
+                    else:
+                        hi = mid
+                best = lo
+                break
         for plx, plz, r in solid_pillars:
             rx = plx - px
             rz = plz - pz
             proj = rx * ux + rz * uz
-            if proj + r > 0.0 and proj - r < best:
+            if proj > 0.0 and proj - r < best:
                 perp2 = (rx * rx + rz * rz) - proj * proj
                 if perp2 < r * r:
                     half = math.sqrt(r * r - perp2)
-                    if proj + half > 0.0:
-                        hit = max(0.0, proj - half)
-                        if hit < best:
-                            best = hit
+                    hit = max(0.0, proj - half)
+                    if hit < best:
+                        best = hit
         out.append(max(0.0, min(20.0, best)) / 20.0)
+    return out
+
+
+def _extract_live_clr8(p: dict) -> Optional[list[float]]:
+    raw = p.get("clr8")
+    if not isinstance(raw, (list, tuple)) or len(raw) != 8:
+        return None
+    out: list[float] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        fv = float(v)
+        if not math.isfinite(fv):
+            return None
+        out.append(max(0.0, min(1.0, fv)))
     return out
 
 
@@ -587,7 +626,8 @@ class FrameObsTracker:
         obs[25] = 0.0
         obs[26] = 0.5 if p_anim == "hit" else 0.0
         obs[27] = 0.5 if p_anim in ("build_pre", "build_loop") else 0.0
-        obs[28:36] = _clearance_8dir(px, pz, solid_pillars)
+        live_clr8 = _extract_live_clr8(p)
+        obs[28:36] = live_clr8 if live_clr8 is not None else _clearance_8dir(px, pz, solid_pillars)
 
         # 2. AG (36..59)
         ag_dead = bool(ag.get("dead", False))
@@ -1290,7 +1330,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v10".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v11".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())

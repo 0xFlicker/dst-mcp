@@ -50,7 +50,12 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   when ram-eligible (`0/204` leaps straight out of `stun_pst` in `run-01..10.jsonl`, `0/13` in
 ///   Trial #11); (b) permanent pillar slams trigger `ms_miniquake` (`20` falling debris over `2.5s`
 ///   within `20u` linear radius, `1.40s` fall, `2.0u` impact radius, `20` raw dmg + flinch).
-pub const SIM_SEMANTICS_REV: u32 = 10;
+/// - rev 11: replace flat `48x47.6u` arena box with exact empirical Day 9.74 World 7 tapered
+///   passable footprint (including the `z in [538.5, 541.5)` south notch at `x=-638.5`), plus
+///   procedural Ruins island randomization under `randomize=true` (tapered/notched void edges,
+///   tight cliffs behind 1-2 pillars, variable flower_cave counts/placements, randomized entry
+///   connector side, and solid perimeter blockers reflected in collision & `clearance_8dir`).
+pub const SIM_SEMANTICS_REV: u32 = 11;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -158,8 +163,43 @@ pub const CHARLIE_SANITY_DELTA: f32 = -20.0; // -SANITY_MEDLARGE
 // ---------------------------------------------------------------------------
 pub const ARENA_CENTER_X: f32 = -632.6;
 pub const ARENA_CENTER_Z: f32 = 562.7;
-pub const ARENA_HALF_X: f32 = 24.0; // [-656.6, -608.6] (observed [-656.55, -608.63])
-pub const ARENA_HALF_Z: f32 = 23.8; // [ 538.9,  586.5] (observed [ 538.89,  586.43])
+pub const ARENA_HALF_X: f32 = 24.0; // Legacy nominal half-extent for replay framing
+pub const ARENA_HALF_Z: f32 = 23.8;
+/// 64x64 1.0u passability bitgrid covering `[origin, origin + 64)` in X and Z (512 bytes/env).
+pub const PASSABLE_GRID_DIM: usize = 64;
+pub const WORLD7_GRID_ORIGIN_X: f32 = -666.0;
+pub const WORLD7_GRID_ORIGIN_Z: f32 = 534.0;
+
+/// Exact empirical Day 9.74 World 7 X-bounds `[min_x, max_x]` for a given `z` (285k real frames).
+#[inline]
+pub fn world7_x_bounds(z: f32) -> Option<(f32, f32)> {
+    if !(538.5..=595.5).contains(&z) {
+        return None;
+    }
+    if z < 541.5 {
+        Some((-638.5, -621.2))
+    } else if z < 552.0 {
+        Some((-654.5, -613.5))
+    } else if z < 556.0 {
+        Some((-658.0, -609.5))
+    } else if z < 580.0 {
+        Some((-662.5, -607.6))
+    } else if z < 586.0 {
+        Some((-654.5, -609.5))
+    } else if z < 591.0 {
+        Some((-653.5, -614.5))
+    } else {
+        Some((-644.5, -621.2))
+    }
+}
+
+#[inline]
+pub fn world7_point_passable(x: f32, z: f32) -> bool {
+    match world7_x_bounds(z) {
+        Some((min_x, max_x)) => x >= min_x && x <= max_x,
+        None => false,
+    }
+}
 /// Center & radius of the pillar/AG fight floor where ceiling cave-ins fall
 /// (observed x=[-653.61, -614.26], z=[542.62, 581.88], r max=19.94u around (-634, 562.1)).
 pub const CAVEIN_CENTER_X: f32 = -634.0;
