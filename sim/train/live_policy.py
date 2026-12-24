@@ -39,6 +39,7 @@ from .dataset import (
     V_TOSS_TORCH,
     FrameObsTracker,
     _map_rpc_to_verb,
+    is_valid_torch_toss_confirm,
 )
 from .model import ActorCritic, load_checkpoint
 
@@ -304,8 +305,7 @@ class LivePolicyEngine:
                 prev_torch_before is not None
                 and cur_torch < prev_torch_before
                 and len(self.tracker.ground_torches) == n_ground_torches_before
-                and bool(p_raw.get("busy", False))
-                and str(p_raw.get("anim") or "") != "hit"
+                and is_valid_torch_toss_confirm(bool(p_raw.get("busy", False)), str(p_raw.get("anim") or ""))
             ):
                 self.last_unconfirmed_torch_drop = (t_cur, res.px, res.pz)
             elif len(self.tracker.ground_torches) > n_ground_torches_before:

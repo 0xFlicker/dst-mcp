@@ -190,6 +190,18 @@
     "live_verified_adapter": "0.19.66",
     "combat_lua_untouched": true,
     "lag_compensation": "OFF",
+    "best_rev9_gru256_sim_val_100": {
+      "run": "gru256_v9_ppo_r3",
+      "best_update": 90,
+      "win_rate": 0.01,
+      "ag_kill_rate": 0.01,
+      "phase2_rate": 0.78,
+      "mean_ag_dmg": 5113,
+      "max_ag_dmg": 10000,
+      "latest_update_306_phase2_rate": 0.91,
+      "latest_update_306_mean_ag_dmg": 5381,
+      "latest_update_306_ag_hits": 3.68
+    },
     "best_rev8_gru256_sim_val_100": {
       "run": "gru256_v8_horizon_r4",
       "update": 60,
@@ -211,22 +223,28 @@
       "spiders_off_win_rate": 0.30,
       "spiders_off_kill_rate": 0.36
     },
-    "live_trials_completed": 8,
+    "live_trials_completed": 9,
     "live_rl_kills": 0,
     "latest_live_trial": {
-      "trace": ".local/human-demos/rl-gru256-v8-trial-01.jsonl",
-      "model": "gru256_v8_horizon_r4/best.pt",
+      "trace": ".local/human-demos/rl-gru256-v9-trial-01.jsonl",
+      "commit": "df0442f",
+      "local_changes": false,
+      "model": "gru256_v9_ppo_r3/best.pt",
       "adapter": "0.19.66",
-      "duration_s": 338.4,
-      "frames": 5077,
-      "rpcs": 1517,
-      "p1_stuns": 24,
-      "swings": 156,
-      "aborted_swings_lt_0_27s": 21,
-      "torch_swings": 99,
-      "hambat_swings": 57,
+      "duration_s": 290.7,
+      "frames": 4362,
+      "rpcs": 1248,
+      "swings": 144,
+      "aborted_swings_lt_0_27s": 18,
+      "torch_swings": 0,
+      "hambat_swings": 137,
+      "ag_burn_frames": 0,
       "flowers_lit_start": 10,
-      "flowers_lit_200s": 0,
+      "flowers_lit_285s": 10,
+      "max_torches": 1,
+      "shadow_kills": 4,
+      "drop_lantern_verbs": 6,
+      "pickup_lantern_verbs": 5,
       "charlie_hits": 0
     },
     "longest_live_trial": {
@@ -245,7 +263,7 @@
       "python_cuda_rtx3070": "36/36 passed",
       "npm_test": "732 passed, 0 failed, 2 Windows symlink skips (unchanged since 0de65e1)"
     },
-    "pending_live_verification": "rev 9 GRU-256 checkpoint live trial #9 on adapter 0.19.66"
+    "pending_live_verification": "dataset.py mid-craft build_pre/build_loop busy mask fix (Live Trial #10)"
   },
   "cloud_spend_usd": 0,
   "active_jobs": [],

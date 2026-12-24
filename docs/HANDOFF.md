@@ -1,5 +1,32 @@
 # Fresh-context handoff: DST MCP
 
+## `rev 9` `GRU-256` Training Push, Live Trial #9 (`100%` AG Ham Bat, All `10` Flowers Saved) & Mid-Craft Mask Fix (December 24, 2026)
+
+**Live Trial #9 (`rl-gru256-v9-trial-01.jsonl`) verified `rev 9` discipline live on real Steam DST build 768736 (adapter `0.19.66`, Lag Comp OFF, `mod/scripts/dst_mcp/combat.lua` completely untouched at `SHA-256 = 53f0e02f5675beea...`): Wilson switched from Trial #8's `63.5%` Torch swings to `0/144` Torch swings (`ag_burn_frames = 0`), `137/144` (`95.1%`) Ham Bat swings (`85/85 = 100%` of completed swings near AG), preserved all `10` arena `flower_cave` lights (`fl_lit = 10` at `t=285s`), crafted `0` overflow torches (`max_torches = 1`), killed `4` live Shadows, and dropped/recovered his lantern cleanly (`6×`/`5×`) with `0` Charlie hits and `12.5%` aborted swings (`<0.27s`).**
+
+### `rev 9` RTX 3070 CUDA Training Ledger (`n=100` Day 9.74 Val @ 200ms RTT, `0.00%` takeover)
+
+| Run (`rev 9` `0xc093_da0b_6745_e156`) | Steps | Eval Upd | Win / Kill | P2 | Mean AG Dmg (`max`) | AG Hits | Charlie | Supplies Left (`hats / tor / gl / bl`) | Notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `gru256_v9_from_h4` (`rev 8` `h4` on `rev 9`) | `0.4M` DAgger | `12` | `1.0% / 1.0%` | `87.0%` | `5,732` (`10,001`) | `3.12` | `0.15` | `3.24 / 6.11 / 0.32 / 1.61` | Reproduces Trial #8 flower burnout + `6.11` torch hoarding in `rev 9`. |
+| `gru256_v9_ppo_r1` (stopped early) | `31.5M` | `60` | `0.0% / 0.0%` | `44.0%` | `3,669` (`6,851`) | `4.32` | `0.10` | `0.07 / 0.33 / 0.01 / 0.07` | Cured torch-AG (`0/111`, `93.7%` Ham Bat), but `--overcraft-pen 0.18` + `--hat-craft-bonus 0.0` buried `CRAFT_FOOTBALLHAT` (`skins = 7.0`). |
+| `gru256_v9_ppo_r2` (`best.pt`) | `160.4M` | `300` | `0.0% / 0.0%` | `84.0%` (`94%` ON) | `5,251` (`9,704`) | `5.04` | `0.05` | `1.89 / 0.20 / 0.02 / 0.18` | `173/173` (`100%`) Ham Bat on `seed10000`, all `10` flowers preserved `8.5m`, `TOSS_TORCH` active (`21.6s`), `0%` timeout. |
+| **`gru256_v9_ppo_r3` (`best.pt`)** | **`160.4M`** | **`90`** | **`1.0% / 1.0%`** (`2%` ON) | **`78.0%`** | **`5,113` (`10,000`)** | **`4.12`** | **`0.11`** | **`2.07 / 0.40 / 0.02 / 0.02`** | **First clean `rev 9` `ChestOpened` Win; active `DROP_LANTERN` (`17.8s`) + `TOSS_TORCH` (`30.8s`), `0` torch-AG hits; used for Live Trial #9.** |
+| `gru256_v9_ppo_r3` (`latest.pt`) | `160.4M` | `306` | `0.0% / 0.0%` | `91.0%` (`96%` OFF) | `5,381` (`8,438`) | `3.68` | `0.13` | `2.10 / 0.70 / 0.01 / 0.03` | Peak `upd 270`: `94%` P2 / `5,597` dmg; `upd 300`: `0.00` Charlie / `max 9,389`; `CRAFT_TORCH = 0.0%`. |
+
+### Live Trial #9 Autopsy & Mid-Craft Mask Parity Fix
+
+- **Live Trial #9 (`.local/human-demos/rl-gru256-v9-trial-01.jsonl`, clean commit `df0442f`, zero local changes, `gru256_v9_ppo_r3/best.pt`, adapter `0.19.66`, Lag Comp OFF, `combat.lua` disarmed):**
+  - `290.7s`, `4,362` frames, `1,248` RPCs, `2,536` policy steps (`~4–9ms` CUDA latency), `0` Charlie hits, outcome `wilson_died` (**0 live RL kills yet** across Trials #1–#9). Dedicated Master + Caves server saved & exited cleanly.
+  - **Verified `rev 9` discipline live:** `0/144` Torch swings (`ag_burn_frames = 0`), `137/144` (`95.1%`) Ham Bat swings (`85/85 = 100%` of completed swings `<= 5.2u` from AG, `~3,870` est. direct dmg — ~3 swings shy of Phase 2), all `10` `flower_cave` lights preserved (`fl_lit = 10` at `t = 220s, 260s, 285s`), `0` `CRAFT_TORCH` (`max_torches = 1`, `twigs = 19` untouched), `4` live Shadow kills (`San 0->33`, `32->47`, `7->22`, `12->27`), `6×` `DROP_LANTERN` (`max_r = 5.00`) + `5×` `PICKUP_LANTERN`, and aborted swings `<0.27s` down to `12.5%` (`18/144`).
+  - **Surfaced live bug -> fixed in [sim/train/dataset.py](../sim/train/dataset.py):** Wilson crafted `rope` cleanly at `238.86s`, then started `MakeRecipeFromMenu(footballhat)` `3×` (`241.13s`, `242.07s`, `278.94s`) and cancelled all 3 mid-`build_loop` (one `0.08s` before completion!) because Klei's `SGwilson.lua` clears the `"busy"` tag after Frame 6 of `dolongaction`, causing `dataset.py`'s `p_busy` to flip `False` and unmask `REFUEL_LANTERN` / `ATTACK_AG` mid-craft. Fixed `FrameObsTracker` to keep `p_busy = True` (`obs[6] = 1.0`, `obs[27] = 0.5`, non-NONE verbs masked) across live-emitted `build_pre`/`build_loop` and bumped `_demos_fingerprint` cache version to `v10` (covered in [sim/train/test_live_policy.py](../sim/train/test_live_policy.py); live verification of this fix pending Trial #10).
+
+### Key Next Steps
+1. **Live Trial #10 (`dataset.py` mid-craft fix verified):** Re-run live on `gru256_v9_ppo_r3/best.pt` (or an improved `rev 9` checkpoint) to confirm `footballhat` crafts finish cleanly without bare-head deaths and push cleanly into live Phase 2.
+2. **Unlock Higher `rev 9` Win Rate (`1% -> 20%+`):** Both `r2` and `r3` preserved all 10 flowers and hit `100%` Ham Bat, but `DROP_LANTERN` (`L=-5.1`) and `TOSS_TORCH` (`L=-4.6`) still cool down during long PPO runs, causing `~110s` flower-recharge windows to stretch fights to `450–500s` (`shadow` hits `~10.5/ep`). Next training iteration should keep `DROP_LANTERN`/`TOSS_TORCH` unburied or add a light-aware dark-window curriculum so Wilson maintains high Ham Bat DPS even while flowers recharge.
+
+---
+
 ## Live Trial #8 (`0.19.66` Verified), `rev 9` Klei Fire Parity & RTX 3070 PPO Speedup (December 24, 2026)
 
 **Adapter `0.19.66` live-verified in Steam DST Trial #8 (`aborted swings <0.27s` cut in half: `26.9% -> 13.5%`, `r=4.87` child `lanternlight`, clean `DROP_LANTERN -> EQUIP_HAMBAT -> PICKUP_LANTERN`, `0` Charlie hits). Trial #8 also surfaced a live fire-spread gap: torch-ignited AG burned down all 10 arena `flower_cave` lights (`10 -> 3 @ 60s -> 0 @ 200s`), and Wilson over-crafted overflow torches. Fixed in `SIM_SEMANTICS_REV = 9` + non-farmable PPO discipline shaping with `mod/scripts/dst_mcp/combat.lua` completely untouched (`SHA-256 = 53f0e02f5675beea...`).**

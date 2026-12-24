@@ -345,6 +345,12 @@ class FrameObsResult:
     recorded_torches: list[dict]
 
 
+def is_valid_torch_toss_confirm(raw_busy: bool, p_anim: str) -> bool:
+    """Shared torch-toss confirmation predicate for in-order `FrameObsTracker` and out-of-order
+    `LivePolicyEngine` RPC arrival: requires native `busy` and excludes flinch/craft/eat anims."""
+    return bool(raw_busy) and p_anim not in ("hit", "build_pre", "build_loop", "quick_eat")
+
+
 class FrameObsTracker:
     """Stateful single-source-of-truth 20 Hz / 10 Hz frame -> `(obs_196, move_mask_17, verb_mask_18)` converter.
 
@@ -437,7 +443,15 @@ class FrameObsTracker:
         san = float(p.get("san", 36.0) if p.get("san") is not None else 36.0)
         hands = p.get("hands")
         p_anim = str(p.get("anim") or "")
-        p_busy = bool(p.get("busy", False))
+        raw_busy = bool(p.get("busy", False))
+        # Klei `SGwilson.lua` clears the `"busy"` tag after Frame 6 of `dolongaction`
+        # (`build_pre` -> `build_loop`), whereas `player.rs:is_busy()` remains true across
+        # the full craft duration. Keep `p_busy` true across live-emitted `build_pre` and
+        # `build_loop` so `obs[6]`, `obs[27]`, and `verb_mask` prevent mid-craft verb
+        # interruptions (Live Trial #9), without masking post-consumption `quick_eat`
+        # recovery frames. `move_mask` intentionally remains all-1 (matching `obs.rs` and
+        # `lib.rs:753-757`) so deliberate `DirectWalking` dodges can still abort a craft.
+        p_busy = raw_busy or (p_anim in ("build_pre", "build_loop"))
         p_atk = bool(p.get("atk", False))
         p_mv = bool(p.get("mv", False))
         p_lit = bool(p.get("lit", True))
@@ -467,7 +481,7 @@ class FrameObsTracker:
 
         if self.prev_torch_cnt is not None and torch_cnt < self.prev_torch_cnt:
             if self.pending_toss is not None and t <= self.pending_toss[2]:
-                if p_busy and p_anim != "hit":
+                if is_valid_torch_toss_confirm(raw_busy, p_anim):
                     tx_p, tz_p, _, excl_ids = self.pending_toss
                     self.ground_torches.append(
                         {
@@ -572,7 +586,7 @@ class FrameObsTracker:
         obs[24] = skin_cnt / 10.0
         obs[25] = 0.0
         obs[26] = 0.5 if p_anim == "hit" else 0.0
-        obs[27] = 0.5 if p_anim == "build_loop" else 0.0
+        obs[27] = 0.5 if p_anim in ("build_pre", "build_loop") else 0.0
         obs[28:36] = _clearance_8dir(px, pz, solid_pillars)
 
         # 2. AG (36..59)
@@ -1276,7 +1290,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v9".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v10".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())

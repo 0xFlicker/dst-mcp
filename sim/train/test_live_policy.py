@@ -17,6 +17,7 @@ import torch
 from sim.train import MOVE_ACTIONS, OBS_DIM, VERB_ACTIONS
 from sim.train.dataset import (
     FrameObsTracker,
+    V_ATTACK_AG,
     V_CRAFT_HAT,
     V_DROP_LANTERN,
     V_EQUIP_LANTERN,
@@ -187,6 +188,38 @@ class LivePolicyTests(unittest.TestCase):
         f_busy_near["lights"].append({"id": "7001", "prefab": "lantern", "x": -634.5, "z": 544.0, "r": 4.0})
         r_busy_near = tr.extract_frame(f_busy_near)
         self.assertEqual(int(r_busy_near.verb_mask[V_PICKUP_LANTERN]), 0)
+        # 5b. Live Trial #9 regression: DST clears `p.busy` after Frame 6 of `build_pre`/`build_loop`,
+        #     but `FrameObsTracker` must keep `obs[6]=1`, `obs[27]>0`, and non-NONE verbs masked so
+        #     the policy does not interrupt an in-flight `footballhat` craft with ATTACK/REFUEL/EQUIP,
+        #     while keeping `move_mask` all-1 (matching `obs.rs`/`lib.rs` deliberate dodge-cancel parity).
+        def _near_ag_frame(sim_t: float, anim: str) -> dict:
+            fr = _sample_frame(sim_t=sim_t, hands="hambat")
+            fr["p"]["busy"] = False
+            fr["p"]["anim"] = anim
+            fr["ag"]["x"] = fr["p"]["x"] + 4.0
+            fr["ag"]["dist"] = 4.0
+            return fr
+
+        # Non-vacuous baseline: idle with AG at 4u inside flower light keeps ATTACK/REFUEL/EQUIP legal.
+        r_idle = tr.extract_frame(_near_ag_frame(1.54, "idle_loop"))
+        self.assertEqual(float(r_idle.obs[6]), 0.0)
+        self.assertEqual(int(r_idle.verb_mask[V_ATTACK_AG]), 1)
+        self.assertEqual(int(r_idle.verb_mask[V_REFUEL_LANTERN]), 1)
+        self.assertEqual(int(r_idle.verb_mask[V_EQUIP_LANTERN]), 1)
+
+        for idx, craft_anim in enumerate(("build_pre", "build_loop")):
+            r_craft = tr.extract_frame(_near_ag_frame(1.55 + idx * 0.005, craft_anim))
+            self.assertEqual(float(r_craft.obs[6]), 1.0, f"{craft_anim} must report obs[6]=1.0")
+            self.assertGreater(float(r_craft.obs[27]), 0.0, f"{craft_anim} must report craft_rem obs[27]>0")
+            self.assertTrue(bool(np.all(r_craft.move_mask == 1)), f"{craft_anim} must preserve dodge-cancel move_mask")
+            self.assertEqual(int(r_craft.verb_mask[V_ATTACK_AG]), 0)
+            self.assertEqual(int(r_craft.verb_mask[V_REFUEL_LANTERN]), 0)
+            self.assertEqual(int(r_craft.verb_mask[V_EQUIP_LANTERN]), 0)
+        # Post-consumption `quick_eat` tail (`busy=False`) must NOT mask legal equips/attacks.
+        r_eat_tail = tr.extract_frame(_near_ag_frame(1.56, "quick_eat"))
+        self.assertEqual(float(r_eat_tail.obs[6]), 0.0)
+        self.assertEqual(int(r_eat_tail.verb_mask[V_ATTACK_AG]), 1)
+        self.assertEqual(int(r_eat_tail.verb_mask[V_EQUIP_LANTERN]), 1)
         # Extinguished ground lantern in pitch darkness (not visible) must mask PICKUP and REFUEL!
         f_dark_gl = _sample_frame(sim_t=1.6, hands="hambat")
         f_dark_gl["p"]["lit"] = False
