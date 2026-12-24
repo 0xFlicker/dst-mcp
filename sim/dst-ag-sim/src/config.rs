@@ -55,7 +55,12 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   procedural Ruins island randomization under `randomize=true` (tapered/notched void edges,
 ///   tight cliffs behind 1-2 pillars, variable flower_cave counts/placements, randomized entry
 ///   connector side, and solid perimeter blockers reflected in collision & `clearance_8dir`).
-pub const SIM_SEMANTICS_REV: u32 = 11;
+/// - rev 12: exact Klei `SGbigshadowtentacle.lua` bait-despawn timing (`atk_pre` 0.95s,
+///   `atk_loop + atk_idle` 120 ticks / 4.00s with hits at Frame 7 & Frame 17 and attack tag
+///   removed at Frame 18, transitioning to `attack_post` `atk_pst` 2.10s -> `Remove()` when
+///   Wilson steps outside `6.0u` instead of returning to 30s `Active`), enabling safe tentacle
+///   baiting to clear Phase 2 tentacles ~4x faster (`~7.1s` vs `31.2s`).
+pub const SIM_SEMANTICS_REV: u32 = 12;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -410,10 +415,11 @@ pub const TENTACLE_BREACH_PRE_SECS: f32 = 0.67; // Empirical n=166 p50=0.67s
 pub const TENTACLE_HIT_RANGE: f32 = 4.50; // TENTACLE_ATTACK_DIST=4.0 + target radius 0.5 (empirical max=4.36u)
 pub const TENTACLE_RETARGET_RANGE: f32 = 4.00; // TENTACLE_ATTACK_DIST = 4
 pub const TENTACLE_STOPATTACK_RANGE: f32 = 6.00; // TENTACLE_STOPATTACK_DIST = 6 (loops attack while inside)
-pub const TENTACLE_ATK_WINDUP_SECS: f32 = 0.45;
+pub const TENTACLE_ATK_WINDUP_SECS: f32 = 0.95; // SGbigshadowtentacle atk_pre (~0.93-1.00s empirical; 20*FRAMES cue)
 pub const TENTACLE_HIT1_TICK: u32 = 7; // SGbigshadowtentacle Frame 7
 pub const TENTACLE_HIT2_TICK: u32 = 17; // SGbigshadowtentacle Frame 17 (+10t = 0.333s)
-pub const TENTACLE_ATK_LOOP_TICKS: u32 = 28; // animqueueover loop check (~0.93s)
+pub const TENTACLE_ATK_LOOP_TICKS: u32 = 120; // SGbigshadowtentacle atk_loop + atk_idle animqueueover (4.00s empirical)
+pub const TENTACLE_ATK_PST_SECS: f32 = 2.10; // SGbigshadowtentacle attack_post atk_pst -> Remove() (2.08-2.13s empirical)
 pub const TENTACLE_RAW_DAMAGE: f32 = 60.0; // BIG_TENTACLE_DAMAGE = 60 (12 HP armored)
 pub const TENTACLE_LIFETIME_SECS: f32 = 30.0; // DoTaskInTime(30, testremove) after emerging
 pub const TENTACLE_CHECK_TICKS: u32 = 6; // minotaur.lua DoPeriodicTask(0.2, checkfortentacledrop)
@@ -751,6 +757,7 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, TENTACLE_HIT1_TICK as u64);
     mix(&mut h, TENTACLE_HIT2_TICK as u64);
     mix(&mut h, TENTACLE_ATK_LOOP_TICKS as u64);
+    mix(&mut h, TENTACLE_ATK_PST_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, TENTACLE_LIFETIME_SECS.to_bits() as u64);
     mix(&mut h, TENTACLE_CHECK_TICKS as u64);

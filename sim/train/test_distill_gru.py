@@ -573,6 +573,26 @@ class DistillGruTests(unittest.TestCase):
         pen = _compute_wall_push_penalty(pre, post, m, v, done, wall_push_pen=0.008)
         np.testing.assert_allclose(pen, [0.008, 0.0, 0.0, 0.0, 0.0, 0.0], atol=1e-6)
 
+    def test_compute_weak_ag_and_dark_swap_penalties(self) -> None:
+        from sim.train.ppo import _compute_discipline_penalties
+
+        obs = np.zeros((6, OBS_DIM), dtype=np.float32)
+        v = np.array([1, 1, 1, 4, 4, 4], dtype=np.uint8)
+        # Row 0: ATTACK_AG holding lantern (obs[12]=1) -> penalized
+        obs[0, 12] = 1.0
+        # Row 1: ATTACK_AG empty-handed (obs[11..13]=0) -> penalized
+        # Row 2: ATTACK_AG holding hambat (obs[11]=1) -> 0
+        obs[2, 11] = 1.0
+        # Row 3: EQUIP_HAMBAT while holding lantern in darkness -> penalized
+        obs[3, 12] = 1.0
+        # Row 4: EQUIP_HAMBAT empty-handed right after DROP_LANTERN (obs[147]=1 at 0u) -> 0
+        obs[4, 147] = 1.0
+        # Row 5: EQUIP_HAMBAT while holding lantern inside lit flower_cave -> 0
+        obs[5, 12] = 1.0
+        obs[5, 152] = 0.8  # r=8u at d=0
+        pen = _compute_discipline_penalties(obs, v, weak_ag_pen=0.025)
+        np.testing.assert_allclose(pen, [0.025, 0.025, 0.0, 0.025, 0.0, 0.0], atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

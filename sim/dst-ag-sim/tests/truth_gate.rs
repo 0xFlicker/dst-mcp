@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0xdb51_2b78_7812_6e14;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x1d52_1470_6eb6_f0bc;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -251,7 +251,9 @@ fn truth_gate_3_opponent_fairness_and_mechanics_parity() {
     assert_eq!(TENTACLE_LIFETIME_SECS, 30.0);
     assert_eq!(TENTACLE_HIT1_TICK, 7);
     assert_eq!(TENTACLE_HIT2_TICK, 17);
-    assert_eq!(TENTACLE_ATK_LOOP_TICKS, 28);
+    assert_eq!(TENTACLE_ATK_WINDUP_SECS, 0.95);
+    assert_eq!(TENTACLE_ATK_LOOP_TICKS, 120);
+    assert_eq!(TENTACLE_ATK_PST_SECS, 2.10);
     assert_eq!(TENTACLE_STOPATTACK_RANGE, 6.0);
     assert_eq!(TENTACLE_CHECK_TICKS, 6);
     assert_eq!(CRAWLER_ATK_DUR_SECS, 26.0 / 30.0);
@@ -1197,7 +1199,7 @@ fn mechanics_and_safety_regressions() {
     assert_eq!(env.cavein_hits_taken, 1);
     assert!((150.0 - env.player.hp - 8.0).abs() < 0.2);
 
-    // 1b. Tentacle double-strike cadence (21t blood, 0.67s breach, 0.45s windup -> AtkLoop hits Frame 7 & Frame 17 = 10t apart).
+    // 1b. Tentacle double-strike cadence (21t blood, 0.67s breach, 0.95s windup -> AtkLoop hits Frame 7 & Frame 17 = 10t apart).
     let mut et = ArenaEnv::new(cfg.clone(), 5);
     et.player.x = -634.0;
     et.player.z = 562.0;
@@ -1209,7 +1211,7 @@ fn mechanics_and_safety_regressions() {
     et.tentacles.push(dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(tid, -634.0, 564.0));
     let mut hits = Vec::new();
     let mut last_hp = et.player.hp;
-    for tk in 1..=80u32 {
+    for tk in 1..=105u32 {
         et.step_single_tick();
         if et.player.hp < last_hp - 0.1 {
             hits.push((tk, last_hp - et.player.hp));
@@ -5304,5 +5306,55 @@ fn truth_gate_25_rev11_tapered_world7_and_procedural_arenas() {
         entry_quadrants.iter().all(|&q| q),
         "Procedural generator must randomize connector entry across all 4 cardinal sides: {:?}",
         entry_quadrants
+    );
+}
+
+#[test]
+fn truth_gate_26_rev12_tentacle_bait_despawn() {
+    // Verify exact Klei SGbigshadowtentacle.lua bait-despawn timing:
+    // 1. Unbaited Active tentacle stays alive for ~30s (still Active after 25s).
+    let mut t_idle = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(1, 0.0, 0.0);
+    t_idle.state = dst_ag_sim::shadows::TentacleState::Active;
+    for _ in 0..(25 * 30) {
+        assert_eq!(t_idle.tick(DT, 10.0, 0.0), None);
+    }
+    assert_eq!(
+        t_idle.state,
+        dst_ag_sim::shadows::TentacleState::Active,
+        "Unbaited tentacle must remain Active at 25s"
+    );
+
+    // 2. Baiting Active tentacle at 3.8u triggers AtkPre (0.95s), then stepping out to 7.0u
+    // takes 0 damage and despawns via attack_post (atk_pst 2.10s) in ~7.1s total!
+    let mut t_bait = dst_ag_sim::shadows::Tentacle::spawn_blood_puddle(2, 0.0, 0.0);
+    t_bait.state = dst_ag_sim::shadows::TentacleState::Active;
+    assert_eq!(t_bait.tick(DT, 3.8, 0.0), None);
+    assert_eq!(
+        t_bait.state,
+        dst_ag_sim::shadows::TentacleState::AtkPre,
+        "Dipping inside 4.0u must trigger AtkPre"
+    );
+    let mut despawn_tick = None;
+    let mut expired_tick = None;
+    for tk in 1..=250u32 {
+        // Wilson immediately steps out past 6.0u after baiting -> 0 damage taken!
+        assert_eq!(t_bait.tick(DT, 7.0, 0.0), None, "Stepping past 6.0u after bait must take 0 damage!");
+        if despawn_tick.is_none() && t_bait.state == dst_ag_sim::shadows::TentacleState::Despawn {
+            despawn_tick = Some(tk);
+        }
+        if expired_tick.is_none() && t_bait.expired() {
+            expired_tick = Some(tk);
+            break;
+        }
+    }
+    let dt_enter = despawn_tick.expect("Baited tentacle must enter Despawn (atk_pst) after atk_loop+atk_idle!");
+    let dt_exp = expired_tick.expect("Baited tentacle must expire cleanly within ~7.1s!");
+    assert!(
+        (140..=160).contains(&dt_enter),
+        "atk_pre (0.95s) + atk_loop/idle (4.00s) -> Despawn must occur near tick 149 (~4.95s), got {dt_enter}"
+    );
+    assert!(
+        (205..=225).contains(&dt_exp),
+        "Full baited despawn (incl. 2.10s atk_pst) must finish near tick 212 (~7.05s), got {dt_exp}"
     );
 }

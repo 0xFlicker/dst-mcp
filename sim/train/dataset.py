@@ -420,6 +420,7 @@ class FrameObsTracker:
         self.leap_tx: float = 0.0
         self.leap_tz: float = 0.0
         self.shadow_atk_start: dict[str, float] = {}
+        self.blood_first_seen: dict[str, float] = {}
 
     def extract_frame(self, fr: dict) -> FrameObsResult:
         """Convert one `demo_rec` arena frame into `(obs_196, move_mask_17, verb_mask_18)`.
@@ -721,14 +722,38 @@ class FrameObsTracker:
             obs[base + 8] = sd / 25.0
 
         # 5. Tentacles K=4 * 4 (131..147)
+        # Klei `minotaur_blood_big` spawns ONE `bigshadowtentacle` at 21t (0.70s) and can linger
+        # on the ground for 400-500s afterward as a harmless visual decal (Live Trial #18).
+        # Filter out despawning anims (`breach_pst`, `atk_pst`) and stale/already-emerged
+        # `minotaur_blood_big` decals so they never flood `obs[131..147]` or lock `chest_clear`!
         raw_tents = fr.get("tentacles") or []
+        active_tent_coords: list[tuple[float, float]] = []
+        for tn in raw_tents:
+            if str(tn.get("anim") or "") in ("breach_pst", "atk_pst"):
+                continue
+            if str(tn.get("prefab") or "") != "minotaur_blood_big":
+                active_tent_coords.append((float(tn.get("x", 0.0)), float(tn.get("z", 0.0))))
+
+        seen_blood_ids: set[str] = set()
         t_entries = []
         for tn in raw_tents:
-            if str(tn.get("anim") or "") == "breach_pst":
+            if str(tn.get("anim") or "") in ("breach_pst", "atk_pst"):
                 continue
             tx = float(tn.get("x", 0.0))
             tz = float(tn.get("z", 0.0))
+            pref = str(tn.get("prefab") or "")
+            if pref == "minotaur_blood_big":
+                tid = str(tn.get("id") or f"{tx:.1f},{tz:.1f}")
+                seen_blood_ids.add(tid)
+                first_t = self.blood_first_seen.setdefault(tid, t)
+                if (t - first_t) > 1.2:
+                    continue
+                if any(math.hypot(tx - ax, tz - az) <= 1.5 for ax, az in active_tent_coords):
+                    continue
             t_entries.append((math.hypot(tx - px, tz - pz), tn))
+        for k in list(self.blood_first_seen.keys()):
+            if k not in seen_blood_ids:
+                self.blood_first_seen.pop(k, None)
         t_entries.sort(key=lambda item: item[0])
         for slot, (_, tn) in enumerate(t_entries[:4]):
             base = 131 + slot * 4
@@ -1330,7 +1355,7 @@ def _build_segment_transitions(
 
 def _demos_fingerprint(files: list[Path]) -> str:
     h = hashlib.sha256()
-    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v11".encode())
+    h.update(f"{EXPECTED_OBS_SCHEMA_HASH:016x}:{EXPECTED_ENGINE_FINGERPRINT:016x}:v12".encode())
     for p in files:
         st = p.stat()
         h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())

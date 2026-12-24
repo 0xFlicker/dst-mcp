@@ -525,6 +525,7 @@ def _compute_discipline_penalties(
     torch_ag_pen: float = 0.0,
     light_in_light_pen: float = 0.0,
     overcraft_pen: float = 0.0,
+    weak_ag_pen: float = 0.0,
 ) -> np.ndarray:
     """Strictly non-negative (`>= 0`, subtracted from reward) client-visible discipline penalties.
 
@@ -600,6 +601,33 @@ def _compute_discipline_penalties(
         # 1 lightbulb adds +19.2% lantern fuel (90s / 468s); refueling at >= 90% wastes most of the bulb.
         over_refuel = (v_act == 13) & (pre_obs[:, 15] >= 0.90)
         pen += np.where(over_hat | over_torch | over_refuel, float(overcraft_pen), 0.0).astype(np.float32)
+    if weak_ag_pen > 0.0:
+        # 1) Attacking AG while holding lantern or empty-handed (instead of dropping lantern / equipping hambat)
+        weak_ag = (v_act == 1) & (pre_obs[:, 11] < 0.5) & (pre_obs[:, 13] < 0.5)
+        # 2) Unequipping carried light into EQUIP_HAMBAT (4) in pitch darkness (no glowberry, lit flower,
+        #    landed ground torch, or nearby ground lantern) -> stops dark lantern<->hambat thrashing!
+        holding_light_w = (pre_obs[:, 12] > 0.5) | (pre_obs[:, 13] > 0.5)
+        fresh_glow_w = pre_obs[:, 10] >= 0.25
+        f1d_w = np.hypot(pre_obs[:, 150] * 25.0, pre_obs[:, 151] * 25.0)
+        f1r_w = pre_obs[:, 152] * 10.0
+        f2d_w = np.hypot(pre_obs[:, 153] * 25.0, pre_obs[:, 154] * 25.0)
+        f2r_w = pre_obs[:, 155] * 10.0
+        gl_d_w = np.hypot(pre_obs[:, 148] * 25.0, pre_obs[:, 149] * 25.0)
+        near_gl_w = (pre_obs[:, 147] > 0.5) & (gl_d_w <= 4.5)
+        in_gt_w = np.zeros((n,), dtype=bool)
+        for slot in range(4):
+            base = 156 + slot * 4
+            gt_d = np.hypot(pre_obs[:, base + 1] * 25.0, pre_obs[:, base + 2] * 25.0)
+            in_gt_w |= (pre_obs[:, base] > 0.5) & (pre_obs[:, base + 3] > 0.5) & (gt_d <= 4.5)
+        has_ext_light_w = (
+            fresh_glow_w
+            | near_gl_w
+            | in_gt_w
+            | ((f1r_w > 1.0) & (f1d_w <= f1r_w + 0.5))
+            | ((f2r_w > 1.0) & (f2d_w <= f2r_w + 0.5))
+        )
+        dark_hambat_swap = (v_act == 4) & holding_light_w & (~has_ext_light_w)
+        pen += np.where(weak_ag | dark_hambat_swap, float(weak_ag_pen), 0.0).astype(np.float32)
     return pen
 
 
@@ -785,6 +813,7 @@ def train_ppo(
     light_in_light_pen: float = 0.0,
     overcraft_pen: float = 0.0,
     wall_push_pen: float = 0.0,
+    weak_ag_pen: float = 0.0,
     unbury_bias: float = -2.0,
     eval_every: int = 40,
     eval_seeds: int = 25,
@@ -838,6 +867,7 @@ def train_ppo(
     light_in_light_pen = _validate_finite_float("light_in_light_pen", light_in_light_pen, 0.0, MAX_SHAPING_FLOAT)
     overcraft_pen = _validate_finite_float("overcraft_pen", overcraft_pen, 0.0, MAX_SHAPING_FLOAT)
     wall_push_pen = _validate_finite_float("wall_push_pen", wall_push_pen, 0.0, MAX_SHAPING_FLOAT)
+    weak_ag_pen = _validate_finite_float("weak_ag_pen", weak_ag_pen, 0.0, MAX_SHAPING_FLOAT)
     hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(hp_loss_coef, hp_heal_coef)
     bluecap_heal_bonus = _validate_bluecap_heal_bonus(bluecap_heal_bonus, hp_loss_coef, hp_heal_coef)
     bluecap_heal_cap = _validate_nonneg_int("bluecap_heal_cap", bluecap_heal_cap, hi=MAX_INT32)
@@ -911,6 +941,9 @@ def train_ppo(
         )
         wall_push_pen = _validate_finite_float(
             "resumed wall_push_pen", resumed_ts.get("wall_push_pen", 0.0), 0.0, MAX_SHAPING_FLOAT
+        )
+        weak_ag_pen = _validate_finite_float(
+            "resumed weak_ag_pen", resumed_ts.get("weak_ag_pen", 0.0), 0.0, MAX_SHAPING_FLOAT
         )
         hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(
             resumed_ts["hp_loss_coef"], resumed_ts["hp_heal_coef"], prefix="resumed "
@@ -1264,8 +1297,9 @@ def train_ppo(
                         torch_ag_pen=torch_ag_pen,
                         light_in_light_pen=light_in_light_pen,
                         overcraft_pen=overcraft_pen,
+                        weak_ag_pen=weak_ag_pen,
                     )
-                    if (torch_ag_pen > 0.0 or light_in_light_pen > 0.0 or overcraft_pen > 0.0)
+                    if (torch_ag_pen > 0.0 or light_in_light_pen > 0.0 or overcraft_pen > 0.0 or weak_ag_pen > 0.0)
                     else None
                 )
                 obs_np, extra_np, rew_np, done_np, out_np, mm_np, vm_np, done_stats = env.step(
@@ -1663,6 +1697,7 @@ def train_ppo(
                     "light_in_light_pen": light_in_light_pen,
                     "overcraft_pen": overcraft_pen,
                     "wall_push_pen": wall_push_pen,
+                    "weak_ag_pen": weak_ag_pen,
                     "hp_loss_coef": hp_loss_coef,
                     "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
@@ -1730,6 +1765,7 @@ def train_ppo(
                     "light_in_light_pen": light_in_light_pen,
                     "overcraft_pen": overcraft_pen,
                     "wall_push_pen": wall_push_pen,
+                    "weak_ag_pen": weak_ag_pen,
                     "hp_loss_coef": hp_loss_coef,
                     "hp_heal_coef": hp_heal_coef,
                     "critic_warmup_updates": critic_warmup_updates,
@@ -1825,6 +1861,7 @@ def main() -> None:
     parser.add_argument("--light-in-light-pen", type=float, default=0.0, help="Non-farmable penalty for holding lantern/torch while already inside bright light")
     parser.add_argument("--overcraft-pen", type=float, default=0.0, help="Non-farmable penalty for crafting a 4th+ hat (hats>=3) or 2nd+ torch (torches>=1)")
     parser.add_argument("--wall-push-pen", type=float, default=0.0, help="Non-farmable anti-stall penalty when pushing move!=0 with ~0 speed into a wall/cliff")
+    parser.add_argument("--weak-ag-pen", type=float, default=0.0, help="Non-farmable penalty for swinging lantern/bare-hands at AG or unequipping light into hambat in darkness")
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-seeds", type=int, default=25)
     parser.add_argument("--seed", type=int, default=101)
@@ -1892,6 +1929,7 @@ def main() -> None:
         light_in_light_pen=args.light_in_light_pen,
         overcraft_pen=args.overcraft_pen,
         wall_push_pen=args.wall_push_pen,
+        weak_ag_pen=args.weak_ag_pen,
         eval_every=args.eval_every,
         eval_seeds=args.eval_seeds,
         seed=args.seed,

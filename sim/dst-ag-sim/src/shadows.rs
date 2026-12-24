@@ -389,7 +389,8 @@ impl Tentacle {
     }
 
     pub fn is_attacking(&self) -> bool {
-        matches!(self.state, TentacleState::AtkPre | TentacleState::AtkLoop)
+        matches!(self.state, TentacleState::AtkPre)
+            || (self.state == TentacleState::AtkLoop && self.state_ticks < 18)
     }
 
     /// Tick tentacle lifecycle. Returns `Some(raw_damage)` if whip strikes Wilson.
@@ -451,12 +452,14 @@ impl Tentacle {
                     None
                 };
                 if self.state_ticks >= TENTACLE_ATK_LOOP_TICKS {
-                    // SGbigshadowtentacle: loops straight back into attack while target <= 6.0u.
+                    // SGbigshadowtentacle.lua:100-115: loops straight back into `attack` while
+                    // target stays within `TENTACLE_STOPATTACK_DIST` (6.0u); once Wilson steps
+                    // outside 6.0u, enters `attack_post` (`atk_pst`, 2.10s) and `Remove()`s!
                     if dist(self.x, self.z, px, pz) <= TENTACLE_STOPATTACK_RANGE {
                         self.state_ticks = 0;
                     } else {
-                        self.state = TentacleState::Active;
-                        self.cooldown = 0.0;
+                        self.state = TentacleState::Despawn;
+                        self.state_timer = TENTACLE_ATK_PST_SECS;
                     }
                 }
                 hit

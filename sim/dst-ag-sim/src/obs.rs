@@ -266,7 +266,10 @@ pub fn build_obs(
         out[base] = 1.0;
         out[base + 1] = (t.x - px) / 25.0;
         out[base + 2] = (t.z - pz) / 25.0;
-        out[base + 3] = if t.is_attacking() || t.state == TentacleState::Active {
+        out[base + 3] = if matches!(
+            t.state,
+            TentacleState::Active | TentacleState::AtkPre | TentacleState::AtkLoop
+        ) {
             1.0
         } else {
             0.0

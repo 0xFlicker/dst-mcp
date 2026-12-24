@@ -556,6 +556,52 @@ class LivePolicyTests(unittest.TestCase):
         self.assertLessEqual(float(r_leg.obs[32]), 0.02, "West ray at (-638.5, 539.2) must see south-notch cliff")
         self.assertGreater(float(r_leg.obs[28]), 0.75, "East ray at (-638.5, 539.2) must remain open")
 
+    def test_stale_blood_puddles_and_atk_pst_tentacles_are_filtered_and_do_not_block_chest(self) -> None:
+        tr = FrameObsTracker()
+        chest = [{"id": "c1", "prefab": "minotaurchest", "x": -634.0, "z": 562.0}]
+
+        # 1. Fresh minotaur_blood_big at t=10.0s IS visible (obs[131]=1, atk=0) and blocks chest_clear
+        f0 = _sample_frame(sim_t=10.0)
+        f0["p"]["x"], f0["p"]["z"] = -634.0, 563.5
+        f0["ag"]["dead"] = True
+        f0["loot"] = chest
+        f0["tentacles"] = [{"id": "b1", "prefab": "minotaur_blood_big", "x": -633.5, "z": 562.0, "atk": False}]
+        r0 = tr.extract_frame(f0)
+        self.assertEqual(float(r0.obs[131]), 1.0)
+        self.assertEqual(float(r0.obs[134]), 0.0)
+        self.assertEqual(float(r0.obs[193]), 0.0, "Fresh blood puddle near chest blocks chest_clear")
+        self.assertEqual(int(r0.verb_mask[17]), 0)
+
+        # 2. Once a real bigshadowtentacle emerges at the same spot (t=10.7s), blood puddle is deduplicated
+        f1 = _sample_frame(sim_t=10.7)
+        f1["p"]["x"], f1["p"]["z"] = -634.0, 563.5
+        f1["ag"]["dead"] = True
+        f1["loot"] = chest
+        f1["tentacles"] = [
+            {"id": "b1", "prefab": "minotaur_blood_big", "x": -633.5, "z": 562.0, "atk": False},
+            {"id": "t1", "prefab": "bigshadowtentacle", "x": -633.5, "z": 562.0, "anim": "atk_pre", "atk": True},
+        ]
+        r1 = tr.extract_frame(f1)
+        self.assertEqual(float(r1.obs[131]), 1.0)
+        self.assertEqual(float(r1.obs[134]), 1.0)
+        self.assertEqual(float(r1.obs[135]), 0.0, "Blood puddle under emerged tentacle must not occupy slot 2")
+
+        # 3. After t > 11.2s (stale blood decal) + baited tentacle enters atk_pst -> BOTH filtered & chest unlocks!
+        f2 = _sample_frame(sim_t=15.0)
+        f2["p"]["x"], f2["p"]["z"] = -634.0, 563.5
+        f2["p"]["hands"] = "lantern"
+        f2["p"]["lantern_pct"] = 0.8
+        f2["ag"]["dead"] = True
+        f2["loot"] = chest
+        f2["tentacles"] = [
+            {"id": "b1", "prefab": "minotaur_blood_big", "x": -633.5, "z": 562.0, "atk": False},
+            {"id": "t1", "prefab": "bigshadowtentacle", "x": -633.5, "z": 562.0, "anim": "atk_pst", "atk": False},
+        ]
+        r2 = tr.extract_frame(f2)
+        self.assertEqual(float(r2.obs[131]), 0.0, "Stale blood decal and atk_pst tentacle must be filtered out")
+        self.assertEqual(float(r2.obs[193]), 1.0, "Chest must report clear once real tentacle enters atk_pst")
+        self.assertEqual(int(r2.verb_mask[17]), 1, "OPEN_CHEST must unmask once real tentacle despawns")
+
 
 if __name__ == "__main__":
     unittest.main()
