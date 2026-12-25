@@ -43,9 +43,51 @@ npm run map:download
 
 Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Existing checkpoints matching the expected SHA-256 are skipped; differing existing files (such as locally trained models) are preserved unless `--force` is passed. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
 
-Alternatively, **copy** `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` manually, or **generate & train locally** from the installed DST dedicated server binary (CUDA on Windows PC or MPS on Apple Silicon):
+Alternatively, **copy** `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` manually, or **train / evaluate locally** (CUDA on Windows PC or MPS on Apple Silicon).
+
+#### Provisioning the 10,000-Map Dataset (`.local/map_dataset/`)
+
+For training (`npm run map:train`) or held-out evaluation (`npm run map:eval`), you can either download the published 10,000-map dataset from Hugging Face ([`0xflicker/dst-mcp-map-dataset`](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset), tag `map-dataset-v1`, `taxonomy_hash = 3ad1b680272899b5`) or regenerate it locally with `npm run map:generate`. Each `.npz` file stores purely numeric worldgen tensors (`tiles`, bitpacked `roads_packed`/`biomes_packed`, `poi_coords`, `spawn_tiles`) — no Klei source, credentials, or personal saves.
+
+**Download & verify in Windows PowerShell (built-in `curl.exe` + `tar.exe`, no Hugging Face CLI required):**
 
 ```powershell
+$dest = ".local\map_dataset"
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+$base = "https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset/resolve/map-dataset-v1"
+foreach ($f in @("splits.json", "surface.tar", "caves.tar")) {
+  curl.exe -fL "$base/$f" -o (Join-Path $dest $f)
+  if ($LASTEXITCODE -ne 0) { throw "Download failed for $f" }
+}
+
+@{
+  "splits.json" = "20167f9815ac9b9d209c77ae1a0c017b7b2de44d7d1d098882c7fb3800ed1765"
+  "surface.tar" = "68125f84440118a1c839bf5803ee25621be1a7d5787a521733a97b15d2b590ca"
+  "caves.tar"   = "a5f11721c640b67c5266e17e023c4c4036771aefe4267fec7eac1639b14f0efd"
+}.GetEnumerator() | ForEach-Object {
+  $actual = (Get-FileHash (Join-Path $dest $_.Key) -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actual -ne $_.Value) { throw "SHA-256 mismatch for $($_.Key): got $actual" }
+}
+
+tar -xf "$dest\surface.tar" -C $dest; if ($LASTEXITCODE -ne 0) { throw "Extract failed for surface.tar" }
+tar -xf "$dest\caves.tar"   -C $dest; if ($LASTEXITCODE -ne 0) { throw "Extract failed for caves.tar" }
+Remove-Item "$dest\surface.tar", "$dest\caves.tar"
+```
+
+**Or with the Hugging Face CLI (`hf`, macOS/Linux/Windows):**
+
+```sh
+hf download 0xflicker/dst-mcp-map-dataset --repo-type dataset --revision map-dataset-v1 --include "*.tar" --include "splits.json" --local-dir .local/map_dataset
+tar -xf .local/map_dataset/surface.tar -C .local/map_dataset
+tar -xf .local/map_dataset/caves.tar -C .local/map_dataset
+rm .local/map_dataset/surface.tar .local/map_dataset/caves.tar
+```
+
+**Or generate from scratch locally and train / evaluate:**
+
+```powershell
+# Skip this step if you downloaded .local/map_dataset/ above
 # Generate 5,000 Overworld + 5,000 Caves maps offline (set DST_GAME_DIR if Steam is on another drive)
 npm run map:generate -- --shard both --count 5000 --workers 12
 

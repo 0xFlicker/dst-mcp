@@ -39,7 +39,7 @@
 ### What Was Delivered & Verified
 
 1. **10,000-Map Offline Dataset & 30-Epoch MPS Checkpoints (`map_model/`):**
-   - Generated `5,000` Overworld + `5,000` Caves default survival worlds offline via `dontstarve_dedicated_server_nullrenderer` (`0` failures), filtered `44` rare `>512` worldgen outliers (`10` surface, `34` caves) into deterministic shard-independent 90/5/5 splits (`surface`: `4,490 / 250 / 250`; `caves`: `4,470 / 248 / 248`), padded cleanly to `PAD_SIZE = 512` (`FORMAT_VERSION = 2`, `TAXONOMY_HASH = 3ad1b680272899b5`) using exact DST `GetTileCoordsAtPoint` alignment (`0` impassable POIs).
+   - Generated `5,000` Overworld + `5,000` Caves default survival worlds offline via `dontstarve_dedicated_server_nullrenderer` (`0` failures), filtered `44` rare `>512` worldgen outliers (`10` surface, `34` caves) into deterministic shard-independent 90/5/5 splits (`surface`: `4,490 / 250 / 250`; `caves`: `4,470 / 248 / 248`), padded cleanly to `PAD_SIZE = 512` (`FORMAT_VERSION = 2`, `TAXONOMY_HASH = 3ad1b680272899b5`) using exact DST `GetTileCoordsAtPoint` alignment (`0` impassable POIs). Published publicly as SHA-256-verified POSIX tarballs (`surface.tar`, `caves.tar`, `splits.json`, `manifest.json`) at [`0xflicker/dst-mcp-map-dataset`](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset) (tag `map-dataset-v1`; see [`docs/MAP_UNET.md`](MAP_UNET.md#provisioning-the-10000-map-dataset-localmap_dataset) for Windows PowerShell and `hf` sync commands).
    - Trained two 9.76M-param `MapUNet` checkpoints for 30 epochs each on Apple MPS (`bf16`, GPU-side `PoiTargetSmoother`, zero overfitting):
      - **Overworld (`.local/map_model/surface_unet.pt`, ep 29):** `val_loss = 0.5274`, test `fog_mIoU = 0.224` (`0.236` @ 0.35); 100-map test peak localization (`top-1` / `top-3` tiles): `evergreen 1.7t/0.6t`, `twigs 3.3t/1.6t`, `grass 8.5t/3.4t`, `gold_rock 15.5t/6.0t`, `pighouse 26.5t/14.6t`, `glommer 99.7t/75.4t`, `pigking 101.8t/79.0t`, `dragonfly 116.3t/91.7t`, `oasis 126.3t/98.3t`.
      - **Caves (`.local/map_model/caves_unet.pt`, ep 30):** `val_loss = 0.5711`, test `fog_mIoU = 0.140` (`0.148` @ 0.35); 100-map test peak localization: `lightbulb 5.1t/2.0t`, `lichen 9.6t/4.7t`, `glowberry 16.5t/7.3t`, `ancient_altar 59.7t/42.9t`, `ancient_guardian 122.6t/100.6t`.
@@ -78,8 +78,9 @@
      ```powershell
      npm run map:download
      ```
-   - Or generate & train locally on PC CUDA:
+   - Or sync the published 10,000-map dataset ([`0xflicker/dst-mcp-map-dataset`](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset), tag `map-dataset-v1`; see [`docs/MAP_UNET.md`](MAP_UNET.md#provisioning-the-10000-map-dataset-localmap_dataset)) into `.local/map_dataset/` (or regenerate locally) to train/evaluate on PC CUDA:
      ```powershell
+     # Skip map:generate if .local/map_dataset/ was downloaded from Hugging Face
      npm run map:generate -- --shard both --count 5000 --workers 12
      npm run map:train -- --shard surface --epochs 30 --batch-size 8 --workers 4
      npm run map:train -- --shard caves --epochs 30 --batch-size 8 --workers 4
