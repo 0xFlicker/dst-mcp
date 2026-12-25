@@ -137,6 +137,27 @@ def fast_masked_sample(
     return act, lp
 
 
+def compute_move_causal_mask(obs: torch.Tensor, verb_act: torch.Tensor) -> torch.Tensor:
+    """Return float mask (`1.0` / `0.0`) identifying steps where `move_dir` is physically executed.
+
+    Matches `sim/dst-combat-sim/src/{lib,latency}.rs` & `mod/modmain.lua` (`CX-P1`):
+    - `move_dir` executes when `verb == 0 (NONE)`, `verb` is a `0t` instant equip/detach
+      (`1..=8, 10..=11`), OR `verb == 14 (V_TOSS_TORCH)` where `move_dir` aims the throw
+      (`0` = 1.5u along facing, `1..=16` = 4.0u along compass vector) — NOT `ATTACK_SLOT_0..15`
+      (`24..=39`) or other non-aimed item/craft verbs (`9, 12..=13, 15..=23`).
+    - Blocked while movement-locked (flinching `obs[10]`, electrocuted/frozen `obs[57]`, or non-craft busy
+      `obs[8] && !obs[11]`; emergency dodges during `build_pre`/`build_loop` `obs[11]` remain causal!).
+    """
+    v = verb_act.long()
+    is_move_verb = (v == 0) | ((v >= 1) & (v <= 8)) | (v == 10) | (v == 11) | (v == 14)
+    not_locked = (
+        ((obs[..., SELF_OFFSET + 8] < 0.5) | (obs[..., SELF_OFFSET + 11] > 0.5))
+        & (obs[..., SELF_OFFSET + 10] < 0.5)
+        & (obs[..., SELF_OFFSET + 57] < 0.5)
+    )
+    return (is_move_verb & not_locked).to(dtype=torch.float32)
+
+
 def fast_masked_eval(
     logits: torch.Tensor,
     actions: torch.Tensor,
@@ -600,11 +621,13 @@ class CombatActorCritic(nn.Module):
         verb_mask: torch.Tensor,
         hidden: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """CUDA-Graph-safe training rollout step: `(move_act, verb_act, logp, value, next_h)`."""
+        """CUDA-Graph-safe training rollout step returning causal joint logp:
+        `(move_act, verb_act, causal_logp, value, next_h)`."""
         m_logits, v_logits, val, next_h = self.forward_step(obs, hidden)
         m_act, m_lp = fast_masked_sample(m_logits, move_mask, deterministic=False)
         v_act, v_lp = fast_masked_sample(v_logits, verb_mask, deterministic=False)
-        return m_act, v_act, m_lp + v_lp, val, next_h
+        m_causal = compute_move_causal_mask(obs, v_act)
+        return m_act, v_act, v_lp + m_causal * m_lp, val, next_h
 
     def evaluate_sequences(
         self,
@@ -616,12 +639,13 @@ class CombatActorCritic(nn.Module):
         verb_act_seq: torch.Tensor,
         init_h: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate `[T, B, ...]` BPTT chunks for PPO update.
-        Returns `(logp, ent_move, ent_verb, values, move_logits, verb_logits)`."""
+        """Evaluate `[T, B, ...]` BPTT chunks for PPO update using exact causal move factorization.
+        Returns `(causal_logp, causal_ent_move, ent_verb, values, move_logits, verb_logits)`."""
         m_logits, v_logits, values, _ = self.forward_sequence(obs_seq, prev_dones_seq, init_h)
         m_lp, ent_move, _ = fast_masked_eval(m_logits, move_act_seq, move_mask_seq)
         v_lp, ent_verb, _ = fast_masked_eval(v_logits, verb_act_seq, verb_mask_seq)
-        return m_lp + v_lp, ent_move, ent_verb, values, m_logits, v_logits
+        m_causal = compute_move_causal_mask(obs_seq, verb_act_seq)
+        return v_lp + m_causal * m_lp, ent_move * m_causal, ent_verb, values, m_logits, v_logits
 
     @torch.no_grad()
     def unbury_verb_biases(self, min_bias: float = -1.5) -> int:
@@ -750,7 +774,14 @@ class CUDAGraphRolloutRunner:
         self._mm = torch.ones((self.num_envs, MOVE_ACTIONS), dtype=torch.uint8, device=dev)
         self._vm = torch.ones((self.num_envs, VERB_ACTIONS), dtype=torch.uint8, device=dev)
         self._h = self.model.init_hidden(self.num_envs, dev)
+        self._param_ptrs: tuple[int, ...] = ()
+        self._capture()
 
+    def _current_param_ptrs(self) -> tuple[int, ...]:
+        return tuple(p.data_ptr() for p in self.model.parameters())
+
+    def _capture(self) -> None:
+        dev = self.device
         was_training = self.model.training
         self.model.eval()
         try:
@@ -767,8 +798,16 @@ class CUDAGraphRolloutRunner:
                     self.model.rollout_step(self._obs, self._mm, self._vm, self._h)
                 )
             torch.cuda.synchronize(dev)
+            self._param_ptrs = self._current_param_ptrs()
         finally:
             self.model.train(was_training)
+
+    def ensure_valid(self) -> bool:
+        """Recapture graph automatically if any parameter tensor (e.g. cuDNN GRU flat weights) relocated."""
+        if self._current_param_ptrs() != self._param_ptrs:
+            self._capture()
+            return True
+        return False
 
     @torch.no_grad()
     def step(
@@ -845,6 +884,7 @@ def _validate_checkpoint_header(
     path: Path | str,
     expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
+    allow_engine_fingerprint_mismatch: bool = False,
 ) -> None:
     if ckpt.get("obs_schema_version") != OBS_SCHEMA_VERSION:
         raise RuntimeError(
@@ -866,7 +906,7 @@ def _validate_checkpoint_header(
             f"Checkpoint {path} obs_schema_hash mismatch: "
             f"{ckpt.get('obs_schema_hash')} != 0x{int(expected_obs_schema_hash):016x}"
         )
-    if ckpt.get("engine_fingerprint") != int(expected_engine_fingerprint):
+    if (not allow_engine_fingerprint_mismatch) and ckpt.get("engine_fingerprint") != int(expected_engine_fingerprint):
         raise RuntimeError(
             f"Checkpoint {path} engine_fingerprint mismatch: "
             f"{ckpt.get('engine_fingerprint')} != 0x{int(expected_engine_fingerprint):016x}"
@@ -879,6 +919,7 @@ def load_checkpoint(
     *,
     expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
+    allow_engine_fingerprint_mismatch: bool = False,
 ) -> tuple[CombatActorCritic, dict[str, Any]]:
     ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
     _validate_checkpoint_header(
@@ -886,11 +927,14 @@ def load_checkpoint(
         path,
         expected_obs_schema_hash=expected_obs_schema_hash,
         expected_engine_fingerprint=expected_engine_fingerprint,
+        allow_engine_fingerprint_mismatch=allow_engine_fingerprint_mismatch,
     )
     cfg = dict(ckpt["model_config"])
     model = CombatActorCritic(**cfg)
     model.load_state_dict(ckpt["state_dict"])
-    return model.to(device), dict(ckpt.get("metadata") or {})
+    meta = dict(ckpt.get("metadata") or {})
+    meta.setdefault("loaded_engine_fingerprint", ckpt.get("engine_fingerprint"))
+    return model.to(device), meta
 
 
 def load_checkpoint_with_training_state(

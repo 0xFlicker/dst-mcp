@@ -14,7 +14,7 @@ use dst_combat_sim::ffi::{
 };
 use dst_combat_sim::json;
 use dst_combat_sim::latency::{PolicyAction, VerbAction};
-use dst_combat_sim::mobs::{Mob, MobState, MobTarget};
+use dst_combat_sim::mobs::{apply_share_target, Mob, MobState, MobTarget};
 use dst_combat_sim::player::WeaponKind;
 use dst_combat_sim::replay::SimReplay;
 use dst_combat_sim::rng::Rng;
@@ -106,6 +106,7 @@ fn truth_gate_1b_bishop_reticle_and_18f_lingering_electric_blast() {
     env.mobs[0].z = 0.0;
     env.mobs[0].target = MobTarget::Player;
     env.mobs[0].atk_cd = 0.0;
+    env.mobs[0].battlecry_cd = 99.0; // Isolate cast/blast timing without initial taunt delay
 
     // Step until bishop spawns reticle at F6
     let mut saw_reticle = false;
@@ -177,7 +178,7 @@ fn truth_gate_1b_shadows_sanity_vs_fissure_and_ruinsnightmare_pincers() {
         env.mobs[0].hp = 10.0; // 1 hit kill
         env.mobs[0].target = MobTarget::Player;
         let _ = env.observe();
-        env.player.start_swing(env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
+        env.player.start_swing(env.tick, env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
         for _ in 0..10 {
             env.step_single_tick();
         }
@@ -196,7 +197,8 @@ fn truth_gate_1b_shadows_sanity_vs_fissure_and_ruinsnightmare_pincers() {
     env_prot.mobs[0].x = env_prot.player.x + 2.0;
     env_prot.mobs[0].z = env_prot.player.z;
     env_prot.mobs[0].atk_cd = 0.0;
-    env_prot.player.start_swing(env_prot.mobs[0].id, env_prot.mobs[0].x, env_prot.mobs[0].z);
+    env_prot.mobs[0].battlecry_cd = 99.0; // Enter Windup directly to test mid-attack protection
+    env_prot.player.start_swing(env_prot.tick, env_prot.mobs[0].id, env_prot.mobs[0].x, env_prot.mobs[0].z);
     for _ in 0..10 {
         env_prot.step_single_tick();
     }
@@ -207,14 +209,32 @@ fn truth_gate_1b_shadows_sanity_vs_fissure_and_ruinsnightmare_pincers() {
         let mut env = CombatEnv::new(Arc::clone(&bank), cfg.clone(), seed);
         env.mobs[0].x = env.player.x + 2.0;
         env.mobs[0].z = env.player.z;
-        env.mobs[0].atk_cd = 2.0; // On cooldown -> stays Idle/Walk when F8 swing lands!
+        env.mobs[0].set_atk_cd(2.0); // On cooldown -> stays Idle/Walk when F8 swing lands!
+        env.mobs[0].battlecry_cd = 99.0;
         env.mobs[0].state = MobState::Idle;
-        env.player.start_swing(env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
+        env.player.start_swing(env.tick, env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
         for _ in 0..10 {
             env.step_single_tick();
         }
-        if env.mobs[0].state == MobState::HornPincerHidden && env.hazards.horn_pincers.len() == 2 {
+        // P1-1 (`SGruinsnightmare.lua:301-325`): 14f visible `HornPincerDisappear` FIRST, then F14 spawns pincers & hides!
+        if env.mobs[0].state == MobState::HornPincerDisappear {
+            assert!(!env.mobs[0].is_invisible_tag, "During 14f disappear, Ruinsnightmare stays visible (untargetable via noattack)!");
+            assert!(env.mobs[0].is_noattack_tag);
+            assert_eq!(env.hazards.horn_pincers.len(), 0, "Pincers must NOT spawn before F14 disappear animover!");
+            // Move Wilson during F0..F13 -> pincers MUST anchor at Wilson's F14 position!
+            env.player.x += 2.5;
+            let f14_px = env.player.x;
+            for _ in 0..15 {
+                env.step_single_tick();
+            }
+            assert_eq!(env.mobs[0].state, MobState::HornPincerHidden);
             assert!(env.mobs[0].is_invisible_tag, "Ruinsnightmare must be invisible during horn pincers!");
+            assert_eq!(env.hazards.horn_pincers.len(), 2, "2 horn pincers MUST spawn at F14!");
+            let mid_x = 0.5 * (env.hazards.horn_pincers[0].x + env.hazards.horn_pincers[1].x);
+            assert!(
+                (mid_x - f14_px).abs() < 1.5,
+                "Pincers must anchor on Wilson's F14 position ({f14_px:.2}), got midpoint {mid_x:.2}"
+            );
             pincer_triggered = true;
             break;
         }
@@ -242,11 +262,14 @@ fn truth_gate_1b_elemental_hounds_fire_and_double_ice_freeze() {
     env.mobs[fh_idx].z = 0.0;
     env.mobs[fh_idx].hp = 10.0;
     let fh_id = env.mobs[fh_idx].id;
-    env.player.start_swing(fh_id, 1.5, 0.0);
+    env.player.start_swing(env.tick, fh_id, 1.5, 0.0);
     for _ in 0..10 {
         env.step_single_tick();
     }
     assert_eq!(env.hazards.fires.len(), 3, "Firehound death MUST spawn 3x houndfire!");
+    // Step clear of firehound's 3 fires (`propagator.lua:205` heat within 6u melts coldness!)
+    env.player.x = 12.0;
+    env.player.z = 0.0;
 
     // Kill 2 icehounds within 4.0u inside 3s -> Wilson MUST freeze solid!
     let ih_ids: Vec<u32> = env
@@ -262,8 +285,9 @@ fn truth_gate_1b_elemental_hounds_fire_and_double_ice_freeze() {
         env.mobs[idx].z = env.player.z;
         env.mobs[idx].hp = 10.0;
         env.player.swing_cd = 0.0;
+        env.player.attack_ready_tick = 0;
         env.player.flinch_ticks = 0;
-        env.player.start_swing(ih_id, env.mobs[idx].x, env.mobs[idx].z);
+        env.player.start_swing(env.tick, ih_id, env.mobs[idx].x, env.mobs[idx].z);
         for _ in 0..10 {
             env.step_single_tick();
         }
@@ -293,7 +317,7 @@ fn truth_gate_1b_slurtle_95_dr_burn_blast_and_panflute_immunity_matrix() {
         let hp_before = env.mobs[0].hp;
         env.player.hands = WeaponKind::Spear; // 34.0 raw -> 5% = 1.7 dmg in shell!
         env.player.spear_uses = 100.0;
-        env.player.start_swing(env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
+        env.player.start_swing(env.tick, env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
         for _ in 0..10 {
             env.step_single_tick();
         }
@@ -309,7 +333,8 @@ fn truth_gate_1b_slurtle_95_dr_burn_blast_and_panflute_immunity_matrix() {
         env.player.body_durability = 0.0;
         env.player.hp = 150.0;
         env.player.swing_cd = 0.0;
-        env.player.start_swing(env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
+        env.player.attack_ready_tick = 0;
+        env.player.start_swing(env.tick, env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
         for _ in 0..260 {
             env.step_single_tick();
         }
@@ -336,7 +361,7 @@ fn truth_gate_1b_slurtle_95_dr_burn_blast_and_panflute_immunity_matrix() {
 
     // 3. Nightmare monkeys & werepigs ARE Pan Flute susceptible -> 20s deep sleep at F30!
     cfg.scenario_id = Some(53); // monkey_pack_panflute
-    let mut env_mk = CombatEnv::new(bank, cfg, 1);
+    let mut env_mk = CombatEnv::new(Arc::clone(&bank), cfg, 1);
     for m in &mut env_mk.mobs {
         m.x = env_mk.player.x + 8.0;
         m.z = env_mk.player.z;
@@ -351,6 +376,105 @@ fn truth_gate_1b_slurtle_95_dr_burn_blast_and_panflute_immunity_matrix() {
         env_mk.mobs.iter().all(|m| m.is_sleeping_tag),
         "Pan Flute MUST sleep nightmare monkeys within 15u at F30!"
     );
+
+    // 4. Group aggro early wake-up (`SIM_SEMANTICS_REV = 4`, `sleeper.lua:7-11, 310-321`):
+    //    Hitting one Pan-Fluted nightmare monkey triggers `ShareTarget(30u)` on sleeping packmates ->
+    //    sets `target = Player` -> cancels 20s Pan Flute delay -> caps `sleep_rem_secs` to `3.5..4.5 s`!
+    env_mk.mobs[0].x = env_mk.player.x + 1.5;
+    env_mk.mobs[0].z = env_mk.player.z;
+    for m in &env_mk.mobs {
+        assert!(m.sleep_rem_secs > 15.0, "Freshly Pan-Fluted monkey should start with ~20s sleep");
+    }
+    let _ = env_mk.mobs[0].take_hit(
+        50.0, true, false, false, env_mk.player.x, env_mk.player.z, 1.0,
+        &env_mk.arena, &mut env_mk.hazards, &mut env_mk.rng,
+    );
+    apply_share_target(&mut env_mk.mobs, 0, 30.0, 16, &mut env_mk.rng);
+    for m in &env_mk.mobs[1..] {
+        assert!(m.is_sleeping_tag, "Packmate stays briefly asleep until next wake test tick");
+        assert!(m.targeting_player(), "ShareTarget MUST set target=Player on sleeping packmate!");
+        assert!(
+            m.sleep_rem_secs >= 3.4 && m.sleep_rem_secs <= 4.55,
+            "ShareTarget MUST cancel 20s Pan Flute delay to 3.5..4.5s wake delay, got {:.2}s",
+            m.sleep_rem_secs
+        );
+    }
+    // Step 5.5s (165 ticks): ALL sleeping packmates MUST wake up early (< 20s) and stay aggroed!
+    for _ in 0..165 {
+        env_mk.step_single_tick();
+    }
+    for m in &env_mk.mobs[1..] {
+        assert!(!m.is_sleeping_tag, "Sleeping packmate MUST wake within 3.5..4.5s + SleepPst after ShareTarget!");
+        assert!(m.targeting_player(), "Early-woken packmate MUST immediately chase Wilson!");
+    }
+
+    // 5. CX-04 (`hound.lua:168-172,586`): Sleeping hounds wake IMMEDIATELY (`SleepPst`, `27f`) on `ShareTarget`!
+    let mut cfg_hd = SimConfig::default();
+    cfg_hd.scenario_id = Some(51); // hound_pack_elemental
+    cfg_hd.arena_index = Some(0);
+    cfg_hd.latency = LatencyConfig::zero();
+    let mut env_hd = CombatEnv::new(Arc::clone(&bank), cfg_hd, 11);
+    for m in &mut env_hd.mobs {
+        m.x = env_hd.player.x + 6.0;
+        m.z = env_hd.player.z;
+        assert!(m.apply_panflute(&mut env_hd.hazards));
+    }
+    apply_share_target(&mut env_hd.mobs, 0, 30.0, 5, &mut env_hd.rng);
+    for m in &env_hd.mobs[1..] {
+        assert!(m.targeting_player());
+        assert_eq!(
+            m.state,
+            MobState::SleepPst,
+            "CX-04: Sleeping hounds MUST wake IMMEDIATELY into SleepPst (27f) on newcombattarget!"
+        );
+        assert_eq!(m.state_dur_ticks, 27);
+        assert_eq!(m.sleep_rem_secs, 0.0);
+    }
+
+    // 6. `PLAY_PANFLUTE` during non-busy `"attack"` (`SGwilson.lua:9288`): legal in mask, cancels swing cleanly!
+    let mut cfg_pf = SimConfig::default();
+    cfg_pf.scenario_id = Some(53);
+    cfg_pf.arena_index = Some(0);
+    cfg_pf.latency = LatencyConfig::zero();
+    let mut env_pf = CombatEnv::new(Arc::clone(&bank), cfg_pf, 12);
+    env_pf.mobs[0].x = env_pf.player.x + 2.0;
+    env_pf.mobs[0].z = env_pf.player.z;
+    let hp_before_cancel = env_pf.mobs[0].hp;
+    env_pf.player.start_swing(env_pf.tick, env_pf.mobs[0].id, env_pf.mobs[0].x, env_pf.mobs[0].z);
+    env_pf.step_single_tick(); // F1 of swing (pre-F8!)
+    assert!(env_pf.player.swing_active && !env_pf.player.is_busy());
+    let _ = env_pf.observe();
+    assert!(
+        env_pf.action_mask().verb_ok[VerbAction::PlayPanflute as usize],
+        "PLAY_PANFLUTE MUST be legal during non-busy melee attack (`SGwilson.lua:9288`)!"
+    );
+    env_pf.step(PolicyAction::new(0, VerbAction::PlayPanflute));
+    assert!(!env_pf.player.swing_active, "PLAY_PANFLUTE MUST cleanly cancel active melee swing!");
+    assert!(env_pf.player.panflute_ticks > 0, "PLAY_PANFLUTE MUST enter 52t channel immediately!");
+    assert_eq!(env_pf.mobs[0].hp, hp_before_cancel, "Pre-F8 Pan Flute cancel deals 0 melee damage!");
+
+    // 7. Pan Flute cancels active Bishop reticle & respects `has_nosleep_tag()` (invisible mobs)!
+    let mut cfg_bi = SimConfig::default();
+    cfg_bi.scenario_id = Some(SpeciesId::Bishop as u32);
+    cfg_bi.arena_index = Some(0);
+    cfg_bi.latency = LatencyConfig::zero();
+    let mut env_bi = CombatEnv::new(bank, cfg_bi, 13);
+    env_bi.mobs[0].x = env_bi.player.x + 6.0;
+    env_bi.mobs[0].z = env_bi.player.z;
+    env_bi.mobs[0].battlecry_cd = 99.0;
+    env_bi.mobs[0].atk_cd = 0.0;
+    for _ in 0..10 {
+        env_bi.step_single_tick();
+    }
+    assert!(!env_bi.hazards.bishop_reticles.is_empty(), "Bishop reticle active mid-cast");
+    assert!(env_bi.mobs[0].apply_panflute(&mut env_bi.hazards));
+    assert!(
+        env_bi.hazards.bishop_reticles.iter().all(|r| !r.alive),
+        "Sleeping a casting Bishop MUST cancel its active reticle!"
+    );
+    env_bi.mobs[0].is_invisible_tag = true;
+    assert!(env_bi.mobs[0].has_nosleep_tag());
+    assert!(!env_bi.mobs[0].apply_panflute(&mut env_bi.hazards));
 }
 
 #[test]
@@ -364,7 +488,8 @@ fn truth_gate_1b_slurper_head_attach_0t_detach_and_frog_steal() {
     env.arena.needs_light = false; // Lit room so helmet stays visible after detaching slurper!
     env.mobs[0].x = env.player.x + 12.0; // Keep ambient slurper clear while testing detach+pickup
     env.player.head_durability = 250.0;
-    env.player.attach_slurper(180.0, &mut env.hazards);
+    let sid = env.mobs[0].id;
+    env.player.attach_slurper(sid, 180.0, 1.5, &mut env.hazards);
     assert!(env.player.slurper_on_head);
     assert_eq!(env.player.head_durability, 0.0, "Helmet must be knocked off!");
     assert_eq!(env.hazards.dropped_gear.len(), 1, "Helmet must appear as DROPPED_GEAR!");
@@ -474,7 +599,7 @@ fn truth_gate_1b_beefalo_herd_split_bunnyman_meat_worm_and_kit_rules() {
     env.mobs[0].z = 0.0;
     env.mobs[1].x = 6.0;
     env.mobs[1].z = 0.0;
-    env.player.start_swing(env.mobs[0].id, 2.0, 0.0);
+    env.player.start_swing(env.tick, env.mobs[0].id, 2.0, 0.0);
     for _ in 0..10 {
         env.step_single_tick();
     }
@@ -541,7 +666,7 @@ fn truth_gate_1b_beefalo_herd_split_bunnyman_meat_worm_and_kit_rules() {
     env_b.step_single_tick();
     assert_eq!(env_b.mobs[0].state, MobState::Hit, "Bunnyman `hit` `{{busy}}` must NOT be cancelled by doattack!");
 
-    // 6. Worm underground `"invisible"` -> untargetable; emerged `attack` `{attack, nohit}` unflinchable!
+    // 6. Worm underground `"invisible"` -> untargetable (`"dirt_move"` when chasing); emerged `attack` `{attack, nohit}` unflinchable!
     cfg.scenario_id = Some(SpeciesId::Worm as u32);
     cfg.arena_index = Some(0);
     let mut env_wm = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 3);
@@ -549,6 +674,8 @@ fn truth_gate_1b_beefalo_herd_split_bunnyman_meat_worm_and_kit_rules() {
     assert!(!env_wm.mobs[0].can_be_targeted(&env_wm.player));
     let _ = env_wm.observe();
     assert!(!env_wm.action_mask().verb_ok[UTILITY_VERBS], "Burrowed worm must NOT be attackable!");
+    env_wm.mobs[0].state = MobState::BurrowMove;
+    assert_eq!(env_wm.mobs[0].raw_anim_name(), "dirt_move");
     env_wm.mobs[0].enter_state(MobState::Attack, 64);
     assert!(!env_wm.mobs[0].is_busy_tag, "Worm `attack` has NO busy tag (`{{attack, nohit}}`)!");
     assert!(env_wm.mobs[0].is_attack_tag);
@@ -557,6 +684,35 @@ fn truth_gate_1b_beefalo_herd_split_bunnyman_meat_worm_and_kit_rules() {
         &env_wm.arena, &mut env_wm.hazards, &mut env_wm.rng,
     );
     assert_eq!(env_wm.mobs[0].state, MobState::Attack, "Worm `attack` (`nohit`) must be unflinchable!");
+
+    // 6b. Tallbird exact F14 drop of `attack` & `busy` tags (`10f` Windup + local `F4` Attack = total F14)!
+    cfg.scenario_id = Some(SpeciesId::Tallbird as u32);
+    cfg.arena_index = Some(0);
+    let mut env_tb = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 4);
+    env_tb.player.x = 0.0;
+    env_tb.player.z = 0.0;
+    env_tb.mobs[0].x = 2.0;
+    env_tb.mobs[0].z = 0.0;
+    env_tb.mobs[0].atk_cd = 0.0;
+    env_tb.mobs[0].enter_state(MobState::Windup, 10);
+    for _ in 0..10 {
+        env_tb.step_single_tick();
+    }
+    assert_eq!(env_tb.mobs[0].state, MobState::Attack, "Tallbird enters Attack after 10f Windup");
+    assert!(env_tb.mobs[0].is_attack_tag && env_tb.mobs[0].is_busy_tag, "Tallbird keeps attack/busy at total F10");
+    // Advance 3 ticks (total F13): still tagged!
+    for _ in 0..3 {
+        env_tb.step_single_tick();
+    }
+    assert!(env_tb.mobs[0].is_attack_tag && env_tb.mobs[0].is_busy_tag, "Tallbird keeps attack/busy at total F13");
+    // Advance 1 tick (total F14 = local F4): MUST drop BOTH attack and busy tags!
+    env_tb.step_single_tick();
+    assert!(
+        !env_tb.mobs[0].is_attack_tag && !env_tb.mobs[0].is_busy_tag,
+        "Tallbird MUST drop attack & busy tags at total F14 (local F4), got atk={} busy={}",
+        env_tb.mobs[0].is_attack_tag,
+        env_tb.mobs[0].is_busy_tag
+    );
 
     // 7. Glowberry `< 1.95u` pinhole blinds `CanEntitySeeTarget` while keeping `IsInLight() == true`!
     env_wm.arena.needs_light = true;
@@ -603,6 +759,706 @@ fn truth_gate_1b_beefalo_herd_split_bunnyman_meat_worm_and_kit_rules() {
     assert!(escaped_any, "Baseline must achieve Outcome::Escaped cleanly!");
 }
 
+#[test]
+fn truth_gate_1b_battlecry_taunt_worm_knight_tallbird_parity() {
+    let bank = test_bank();
+    let mut cfg = SimConfig::default();
+    cfg.arena_index = Some(0);
+    cfg.latency = LatencyConfig::zero();
+
+    // 1. Depth Worm (`worm`):
+    //    (a) Initial aggro pops out into `taunt` (`62f` = `2.07s`, visible & targetable, NOT invisible!)
+    //    (b) Hitting during `F0..19` flinches into `hit` (`43f` = `1.43s`) -> submerges back to `BurrowIdle`!
+    //    (c) Hitting during `F20..61` deals damage without flinching (`nohit`) -> submerges at F62!
+    //    (d) Post-bite `BattleCry`: ~4t after F25 `DoAttack` (`F29`) when `battlecry_cd <= 0`, pops straight into `taunt` (`62f`)!
+    cfg.scenario_id = Some(SpeciesId::Worm as u32);
+    let mut ew = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1);
+    ew.arena.needs_light = false;
+    ew.player.x = 0.0;
+    ew.player.z = 0.0;
+    ew.mobs[0].x = 8.0;
+    ew.mobs[0].z = 0.0;
+    ew.mobs[0].target = MobTarget::Player;
+    assert!(ew.mobs[0].is_invisible_tag, "Worm starts underground invisible");
+    ew.step_single_tick();
+    assert_eq!(ew.mobs[0].state, MobState::Taunt, "Worm initial ChaseAndAttack MUST pop up into Taunt (62f)!");
+    assert_eq!(ew.mobs[0].state_dur_ticks, 62);
+    assert!(!ew.mobs[0].is_invisible_tag && ew.mobs[0].can_be_targeted(&ew.player), "Taunting worm MUST be targetable!");
+    assert!(!ew.mobs[0].is_busy_tag, "Worm taunt `{{taunting}}` has NO busy tag!");
+    assert!(ew.mobs[0].battlecry_cd >= BATTLECRY_MIN_SECS && ew.mobs[0].battlecry_cd <= BATTLECRY_MAX_SECS);
+    // Hit during F0..19 -> MUST flinch into `Hit` (`43f`)!
+    let _ = ew.mobs[0].take_hit(
+        50.0, true, false, false, 0.0, 0.0, 1.0, &ew.arena, &mut ew.hazards, &mut ew.rng,
+    );
+    assert_eq!(ew.mobs[0].state, MobState::Hit, "Hitting worm during taunt F0..19 MUST flinch into 43f Hit!");
+    assert_eq!(ew.mobs[0].state_dur_ticks, 43);
+    assert!(!ew.mobs[0].is_invisible_tag, "Worm Hit (43f) stays emerged & targetable!");
+    for _ in 0..43 {
+        ew.step_single_tick();
+    }
+    assert_eq!(ew.mobs[0].state, MobState::BurrowIdle, "Worm MUST submerge back to BurrowIdle after 43f Hit!");
+    assert!(ew.mobs[0].is_invisible_tag);
+
+    // CX-07 (`combat.lua:829-843`): Verify Worm NEVER fires an automatic F29 post-bite taunt
+    // (holds `"attack"` tag all 64f -> `TryAttack()` returns `true` before checking cooldown!),
+    // and verify Worm initial Taunt F20..61 super-armor (`nohit`)!
+    let mut ew2 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 2);
+    ew2.arena.needs_light = false;
+    ew2.player.x = 0.0;
+    ew2.player.z = 0.0;
+    ew2.mobs[0].x = 2.0;
+    ew2.mobs[0].z = 0.0;
+    ew2.mobs[0].target = MobTarget::Player;
+    ew2.mobs[0].chase_active = true;
+    ew2.mobs[0].chase_timer_armed = true;
+    ew2.mobs[0].battlecry_cd = 0.0;
+    ew2.mobs[0].enter_state(MobState::Attack, 64);
+    ew2.mobs[0].set_atk_cd(4.0);
+    // Advance 35 ticks (past F25 bite AND past old F29!): Worm MUST remain in `Attack`, NOT Taunt!
+    for _ in 0..35 {
+        ew2.step_single_tick();
+    }
+    assert_eq!(ew2.mobs[0].state, MobState::Attack, "CX-07: Worm MUST NOT pop into F29 post-bite taunt while holding `attack` tag!");
+    // Advance remaining 29 ticks -> submerges cleanly to BurrowIdle at F64!
+    for _ in 0..29 {
+        ew2.step_single_tick();
+    }
+    assert_eq!(ew2.mobs[0].state, MobState::BurrowIdle, "Worm MUST submerge back to BurrowIdle after full 64f Attack!");
+
+    // Verify F20..61 taunt super-armor (`nohit`) on initial Taunt!
+    let mut ew3 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 22);
+    ew3.arena.needs_light = false;
+    ew3.player.x = 0.0;
+    ew3.player.z = 0.0;
+    ew3.mobs[0].x = 8.0;
+    ew3.mobs[0].z = 0.0;
+    ew3.mobs[0].target = MobTarget::Player;
+    ew3.step_single_tick();
+    assert_eq!(ew3.mobs[0].state, MobState::Taunt);
+    for _ in 0..21 {
+        ew3.step_single_tick();
+    }
+    let hp_before = ew3.mobs[0].hp;
+    let _ = ew3.mobs[0].take_hit(
+        50.0, true, false, false, 0.0, 0.0, 1.0, &ew3.arena, &mut ew3.hazards, &mut ew3.rng,
+    );
+    assert_eq!(ew3.mobs[0].state, MobState::Taunt, "Worm taunt F20..61 MUST carry `nohit` super-armor!");
+    assert!(ew3.mobs[0].hp < hp_before);
+
+    // 2. Knight / KnightNightmare: 54f Taunt is super-armor F0..29, `caninterrupt` F30 (`CX-13`), busy off F48!
+    cfg.scenario_id = Some(SpeciesId::KnightNightmare as u32);
+    let mut ek = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 3);
+    ek.arena.needs_light = false;
+    ek.player.x = 0.0;
+    ek.player.z = 0.0;
+    ek.mobs[0].x = 7.0;
+    ek.mobs[0].z = 0.0;
+    ek.mobs[0].target = MobTarget::Player;
+    ek.step_single_tick();
+    assert_eq!(ek.mobs[0].state, MobState::Taunt, "Knight initial ChaseAndAttack MUST enter 54f Taunt!");
+    assert_eq!(ek.mobs[0].state_dur_ticks, 54);
+    assert!(ek.mobs[0].is_busy_tag, "Knight taunt carries `busy` F0..47");
+    let _ = ek.mobs[0].take_hit(
+        50.0, true, false, false, 0.0, 0.0, 1.0, &ek.arena, &mut ek.hazards, &mut ek.rng,
+    );
+    assert_eq!(ek.mobs[0].state, MobState::Taunt, "Hitting taunting Knight at F0..29 must NOT cancel taunt!");
+    // Advance to F30 (`caninterrupt`) -> hitting MUST flinch Knight into Hit!
+    for _ in 0..30 {
+        ek.step_single_tick();
+    }
+    let _ = ek.mobs[0].take_hit(
+        50.0, true, false, false, 0.0, 0.0, 1.0, &ek.arena, &mut ek.hazards, &mut ek.rng,
+    );
+    assert_eq!(ek.mobs[0].state, MobState::Hit, "CX-13: Knight taunt adds `caninterrupt` at F30!");
+    // Simulate post-attack cooldown dodge -> `chase_active` resets -> when `atk_cd` & `battlecry_cd` clear, re-taunts!
+    ek.mobs[0].enter_state(MobState::Idle, 0);
+    ek.mobs[0].set_atk_cd(1.0);
+    ek.step_single_tick();
+    assert!(!ek.mobs[0].chase_active, "Knight on cooldown MUST exit WhileNode(ShouldAttack)!");
+    ek.mobs[0].set_atk_cd(0.0);
+    ek.mobs[0].battlecry_cd = 0.0;
+    ek.mobs[0].x = 7.0;
+    ek.step_single_tick();
+    assert_eq!(ek.mobs[0].state, MobState::Taunt, "Knight re-entering ShouldAttack with battlecry_cd==0 MUST taunt again!");
+
+    // 3. Tallbird: post-F14 busy+attack drop allows F16 post-attack BattleCry -> 64f walk-locked Taunt!
+    cfg.scenario_id = Some(SpeciesId::Tallbird as u32);
+    let mut et = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 4);
+    et.player.x = 0.0;
+    et.player.z = 0.0;
+    et.mobs[0].x = 2.0;
+    et.mobs[0].z = 0.0;
+    et.mobs[0].target = MobTarget::Player;
+    et.mobs[0].chase_active = true;
+    et.mobs[0].chase_timer_armed = true;
+    et.mobs[0].battlecry_cd = 0.0;
+    et.mobs[0].enter_state(MobState::Windup, 10);
+    et.mobs[0].set_atk_cd(2.0);
+    // 10f Windup + 2f Attack (F12 DoAttack) + 4t brain visit (F16 >= F14 attack+busy drop!)
+    for _ in 0..17 {
+        et.step_single_tick();
+        if et.mobs[0].state == MobState::Taunt {
+            break;
+        }
+    }
+    assert_eq!(et.mobs[0].state, MobState::Taunt, "Tallbird MUST transition into 64f Taunt post-F14!");
+    assert_eq!(et.mobs[0].state_dur_ticks, 64);
+
+    // 4. Bishop: `taunt` (`42f`, `{busy, caninterrupt}`) IS flinch-cancellable on melee hit!
+    cfg.scenario_id = Some(SpeciesId::Bishop as u32);
+    let mut eb = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 5);
+    eb.player.x = 0.0;
+    eb.player.z = 0.0;
+    eb.mobs[0].x = 7.0;
+    eb.mobs[0].z = 0.0;
+    eb.mobs[0].target = MobTarget::Player;
+    eb.step_single_tick();
+    assert_eq!(eb.mobs[0].state, MobState::Taunt);
+    assert_eq!(eb.mobs[0].state_dur_ticks, 42);
+    let _ = eb.mobs[0].take_hit(
+        50.0, true, false, false, 0.0, 0.0, 1.0, &eb.arena, &mut eb.hazards, &mut eb.rng,
+    );
+    assert_eq!(eb.mobs[0].state, MobState::Hit, "Bishop taunt carries `caninterrupt` -> MUST flinch on hit!");
+
+    // 4b. P1-6 (`chaseandram.lua:129`, `rook.zip`): Rook `ChaseAndRam` triggers 40f Taunt (`caninterrupt` F32)!
+    cfg.scenario_id = Some(SpeciesId::Rook as u32);
+    let mut er = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 55);
+    er.player.x = 0.0;
+    er.player.z = 0.0;
+    er.mobs[0].x = 7.0;
+    er.mobs[0].z = 0.0;
+    er.mobs[0].target = MobTarget::Player;
+    er.mobs[0].battlecry_cd = 0.0;
+    er.step_single_tick();
+    assert_eq!(er.mobs[0].state, MobState::Taunt, "Rook ChaseAndRam MUST enter 40f BattleCry Taunt!");
+    assert_eq!(er.mobs[0].state_dur_ticks, 40);
+
+    // 5. Talkers / no-taunt species NEVER enter Taunt via ChaseAndAttack BattleCry!
+    for &sp in &[
+        SpeciesId::Beefalo,
+        SpeciesId::Werepig,
+        SpeciesId::Frankenpig,
+        SpeciesId::Bunnyman,
+        SpeciesId::Frog,
+    ] {
+        cfg.scenario_id = Some(sp as u32);
+        let mut ex = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 6);
+        ex.player.x = 0.0;
+        ex.player.z = 0.0;
+        ex.mobs[0].x = 7.0;
+        ex.mobs[0].z = 0.0;
+        ex.mobs[0].target = MobTarget::Player;
+        ex.mobs[0].battlecry_cd = 0.0;
+        ex.step_single_tick();
+        assert_ne!(
+            ex.mobs[0].state,
+            MobState::Taunt,
+            "{} MUST NOT enter Taunt via ChaseAndAttack BattleCry!",
+            sp.name()
+        );
+    }
+}
+
+#[test]
+fn truth_gate_1b_rev4_parity_audit_fixes() {
+    let bank = test_bank();
+    let mut cfg = SimConfig::default();
+    cfg.arena_index = Some(0);
+    cfg.latency = LatencyConfig::zero();
+
+    // P0-1: `rays_16[i][2]` (`light_cov`) == 1.0 when holding lit torch/lantern in dark cave!
+    cfg.scenario_id = Some(58); // dark_lantern_fight (`needs_light = true`, holding Lantern!)
+    let mut el = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1);
+    el.arena.needs_light = true;
+    el.arena.extra_lights.clear();
+    el.player.hands = WeaponKind::Lantern;
+    el.player.lantern_fuel = 200.0;
+    let obs_lit = el.observe();
+    for i in 0..NUM_RAYS {
+        assert_eq!(
+            obs_lit[OFF_RAYS + i * RAY_FEAT_DIM + 2],
+            1.0,
+            "P0-1: Holding lit lantern MUST emit rays_16[{i}].light_cov == 1.0!"
+        );
+    }
+    // Switching to Hambat (no ground light) -> light_cov drops to 0.0!
+    el.player.hands = WeaponKind::Hambat;
+    let obs_dark = el.observe();
+    assert_eq!(obs_dark[OFF_RAYS + 2], 0.0, "Unlit player in dark cave must have light_cov == 0.0");
+
+    // P0-3: `BishopTargetFx` emits `is_active_or_landed == 0.0` (telegraph), `BishopBlastFx` emits `1.0`!
+    cfg.scenario_id = Some(SpeciesId::Bishop as u32);
+    let mut ebi = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 2);
+    ebi.player.x = 0.0;
+    ebi.player.z = 0.0;
+    ebi.mobs[0].x = 7.0;
+    ebi.mobs[0].z = 0.0;
+    ebi.mobs[0].target = MobTarget::Player;
+    ebi.mobs[0].battlecry_cd = 99.0;
+    ebi.mobs[0].atk_cd = 0.0;
+    // Advance to F8 -> reticle visible (telegraph `is_active_or_landed == 0.0`)!
+    for _ in 0..8 {
+        ebi.step_single_tick();
+    }
+    let obs_ret = ebi.observe();
+    let mut found_ret = false;
+    for k in 0..MAX_HAZARDS {
+        let b = OFF_HAZARDS + k * HAZARD_FEAT_DIM;
+        if obs_ret[b] > 0.5 && (obs_ret[b + 1] as u8) == (HazardKind::BishopTargetFx as u8) {
+            assert_eq!(obs_ret[b + 11], 0.0, "P0-3: BishopTargetFx telegraph MUST have haz[11] == 0.0!");
+            found_ret = true;
+        }
+    }
+    assert!(found_ret, "Bishop reticle must be present in obs at F8");
+
+    // P1-3: Bishop locks tracking at F25 (moving player during F26..F30 does NOT move reticle)!
+    for _ in 0..17 {
+        ebi.step_single_tick(); // total F25
+    }
+    let locked_x = ebi.mobs[0].bishop_locked_x;
+    let locked_z = ebi.mobs[0].bishop_locked_z;
+    ebi.player.x = -5.0;
+    ebi.player.z = 4.0;
+    for _ in 0..4 {
+        ebi.step_single_tick(); // F26..F29
+    }
+    assert!(
+        (ebi.mobs[0].bishop_locked_x - locked_x).abs() < 1e-4
+            && (ebi.mobs[0].bishop_locked_z - locked_z).abs() < 1e-4,
+        "P1-3: Bishop reticle MUST lock by F25!"
+    );
+
+    // P0-4: `CRAFT_TORCH` (`dolongaction`) F0..3 is move-locked; F4..29 allows walk-cancel!
+    cfg.scenario_id = Some(0);
+    let mut ecr = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 3);
+    ecr.player.grass_cnt = 4;
+    ecr.player.twigs_cnt = 4;
+    ecr.player.torch_fuels.clear();
+    ecr.mobs[0].x = 20.0;
+    let _ = ecr.observe();
+    ecr.step(PolicyAction::new(0, VerbAction::CraftTorch)); // ticks 1..3 (F0..3!)
+    assert!(ecr.player.craft_kind.is_some());
+    assert!(ecr.player.is_move_locked(), "P0-4: dolongaction MUST stay move-locked during F0..3!");
+    let px0 = ecr.player.x;
+    // Try move-cancel on tick 3 (< F4) -> MUST NOT cancel or move!
+    ecr.latency.push(ecr.tick, PolicyAction::new(1, VerbAction::None), &mut ecr.rng);
+    ecr.step_single_tick(); // tick 4 (now craft_ticks == 26 -> busy clears at end of F4)
+    assert!(ecr.player.craft_kind.is_some(), "P0-4: Moving on F3 MUST NOT cancel craft before F4!");
+    assert!((ecr.player.x - px0).abs() < 1e-4);
+    // Now at F4 (`craft_ticks <= 26`): move-cancel succeeds!
+    assert!(!ecr.player.is_move_locked(), "P0-4: dolongaction clears move-lock at F4!");
+    ecr.step(PolicyAction::new(1, VerbAction::None));
+    assert!(ecr.player.craft_kind.is_none(), "P0-4: Moving on F4+ MUST cancel craft cleanly!");
+
+    // P1-2: Surface Clockwork OOC regen NEVER runs mid-combat (`target == Player`), DOES run after 6s `target == None`!
+    cfg.scenario_id = Some(SpeciesId::Knight as u32);
+    let mut ekn = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 4);
+    ekn.mobs[0].hp = 500.0;
+    ekn.mobs[0].target = MobTarget::Player;
+    ekn.mobs[0].x = 18.0; // Inside Knight MAX_CHASE_DIST (20u) so it stays in combat!
+    ekn.mobs[0].battlecry_cd = 99.0;
+    for _ in 0..240 {
+        ekn.step_single_tick(); // 8s in combat (< 10s chase timeout)
+    }
+    assert_eq!(ekn.mobs[0].hp, 500.0, "P1-2: Surface Knight must NOT regen while target == Player!");
+    ekn.mobs[0].x = 25.0; // Outside passive aggro (10u) so Knight stays OOC
+    ekn.mobs[0].z = 0.0;
+    ekn.mobs[0].target = MobTarget::None;
+    for _ in 0..240 {
+        ekn.step_single_tick(); // 8s OOC (6s delay + 2s regen -> +10 HP)
+    }
+    assert!(ekn.mobs[0].hp > 505.0, "P1-2: Surface Knight MUST regen +5 HP/s after 6s OOC!");
+
+    // P1-7: Knight respects `0.75s` hit recovery even when ready & idle (no infinite stunlock)!
+    ekn.mobs[0].atk_cd = 0.0;
+    ekn.mobs[0].enter_state(MobState::Idle, 0);
+    let _ = ekn.mobs[0].take_hit(
+        20.0, true, false, false, 0.0, 0.0, 1.0, &ekn.arena, &mut ekn.hazards, &mut ekn.rng,
+    );
+    assert_eq!(ekn.mobs[0].state, MobState::Hit);
+    ekn.mobs[0].enter_state(MobState::Idle, 0); // immediately idle while hit_recovery_rem > 0
+    let _ = ekn.mobs[0].take_hit(
+        20.0, true, false, false, 0.0, 0.0, 1.0, &ekn.arena, &mut ekn.hazards, &mut ekn.rng,
+    );
+    assert_eq!(ekn.mobs[0].state, MobState::Idle, "P1-7: Knight must NOT skip 0.75s hit recovery when ready & idle!");
+
+    // P1-4: Frankenpig resets 3.0s `0.8 u/s` slow-walk after taking a hit or attacking!
+    cfg.scenario_id = Some(SpeciesId::Frankenpig as u32);
+    let mut efp = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 5);
+    efp.mobs[0].franken_walk_secs = 4.0;
+    efp.mobs[0].franken_run_speed = 9.0;
+    efp.mobs[0].enter_state(MobState::Hit, 14);
+    assert_eq!(efp.mobs[0].franken_walk_secs, 0.0, "P1-4: Frankenpig MUST reset 3s slow-walk on Hit!");
+    assert!((efp.mobs[0].franken_run_speed - 0.8).abs() < 1e-4);
+
+    // P1-8: Coldness decays `-1` per `3.0s` (1 icehound `+2` persists `6.0s`!) & freeze lasts `180t` (`6.0s`)!
+    cfg.scenario_id = Some(0);
+    let mut efr = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 6);
+    efr.mobs[0].x = 25.0;
+    efr.player.add_coldness(2.0);
+    for _ in 0..95 {
+        efr.step_single_tick(); // 3.17s -> decayed once from 2 -> 1!
+    }
+    assert!((efr.player.coldness - 1.0).abs() < 1e-3, "P1-8: Coldness must decay -1 at 3.0s (got {})", efr.player.coldness);
+    for _ in 0..95 {
+        efr.step_single_tick(); // 6.33s -> decayed second time 1 -> 0!
+    }
+    assert_eq!(efr.player.coldness, 0.0, "P1-8: Coldness reaches 0 after 6.0s");
+    efr.player.add_coldness(4.0);
+    assert_eq!(efr.player.frozen_ticks, 180, "P1-8: Unassisted freeze MUST last 180t (6.0s FROZEN+THAWING)!");
+
+    // P1-9, P1-10, P1-11, P1-14: Lantern `13t` swing, Electrocute `20t`, Charlie `24t`, Hound `-40/min` aura!
+    efr.player.frozen_ticks = 0;
+    efr.player.hands = WeaponKind::Lantern;
+    efr.player.start_swing(efr.tick, efr.mobs[0].id, 1.0, 0.0);
+    assert_eq!(efr.player.swing_total_ticks, 13, "P1-9: Lantern swing MUST be 13t armed cadence!");
+    efr.player.hands = WeaponKind::None;
+    efr.player.start_swing(efr.tick, efr.mobs[0].id, 1.0, 0.0);
+    assert_eq!(efr.player.swing_total_ticks, 24, "Unarmed None punch stays 24t!");
+
+    efr.player.electrocute_ticks = 0;
+    efr.player.apply_damage(40.0, true, false);
+    assert_eq!(efr.player.electrocute_ticks, 20, "P1-10: Wilson electrocute MUST be 20t (0.667s)!");
+
+    assert!(SpeciesId::Hound.spec().sanity_aura_per_sec > 0.6, "P1-14: Hound MUST have -40/min sanity aura!");
+    assert!(SpeciesId::Firehound.spec().sanity_aura_per_sec > 0.6);
+    assert!(SpeciesId::Icehound.spec().sanity_aura_per_sec > 0.6);
+
+    // Charlie `hit_darkness` `24t` flinch (P1-11)!
+    efr.arena.needs_light = true;
+    efr.arena.extra_lights.clear();
+    efr.player.hands = WeaponKind::Axe;
+    efr.player.has_lantern_carried = false;
+    efr.player.glow_rem = 0.0;
+    efr.player.hp = 150.0;
+    efr.player.body_durability = ARMOR_DURABILITY;
+    efr.player.flinch_ticks = 0;
+    efr.player.electrocute_ticks = 0;
+    efr.player.dark_ticks = 1;
+    efr.player.dark_timer = 9.98;
+    efr.player.charlie_target = 10.0;
+    let mut struck = false;
+    for _ in 0..5 {
+        efr.step_single_tick();
+        if efr.player.charlie_hits > 0 {
+            struck = true;
+            assert!(
+                efr.player.flinch_ticks >= 23,
+                "P1-11: Charlie `hit_darkness` MUST apply 24t flinch, got {}",
+                efr.player.flinch_ticks
+            );
+            break;
+        }
+    }
+    assert!(struck, "Charlie must strike in darkness");
+}
+
+#[test]
+fn truth_gate_1b_codex_rev4_parity_regressions() {
+    let bank = test_bank();
+    let mut cfg = SimConfig::default();
+    cfg.arena_index = Some(0);
+    cfg.latency = LatencyConfig::zero();
+
+    // CX-01: Single attack intent is consumed on `start_swing()` (NO infinite auto-loop!)
+    // AND pre-impact stationary weapon swap clears `pending_attack_guid` (NO unsolicited swing!).
+    cfg.scenario_id = Some(SpeciesId::Beefalo as u32);
+    let mut e1 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 101);
+    e1.player.x = 0.0;
+    e1.player.z = 0.0;
+    e1.player.hands = WeaponKind::Axe;
+    e1.player.axe_uses = AXE_USES;
+    e1.player.spear_uses = SPEAR_USES;
+    e1.mobs[0].x = 1.8;
+    e1.mobs[0].z = 0.0;
+    e1.mobs[0].set_atk_cd(99.0);
+    let _ = e1.observe();
+    // Issue ONE attack action at step 0, then HOLD for 30 ticks (10 steps) -> MUST hit ONCE, not auto-loop!
+    e1.step(PolicyAction::new(0, VerbAction::AttackSlot0));
+    assert_eq!(e1.pending_attack_guid, 0, "CX-01: pending_attack_guid MUST be consumed on start_swing!");
+    for _ in 0..10 {
+        e1.step(PolicyAction::HOLD);
+    }
+    assert_eq!(e1.hits_landed, 1, "CX-01: Single attack RPC must NOT auto-loop multiple swings (got {})!", e1.hits_landed);
+    // Pre-impact weapon swap cancels swing & clears any queued continuation -> 0 unsolicited swings!
+    let _ = e1.observe();
+    e1.step(PolicyAction::new(0, VerbAction::AttackSlot0)); // F1..F3
+    e1.step(PolicyAction::new(0, VerbAction::EquipSpear));  // stationary swap at F4 cancels swing
+    for _ in 0..8 {
+        e1.step(PolicyAction::HOLD);
+    }
+    assert_eq!(e1.hits_landed, 1, "CX-01: Stationary weapon swap must NOT fire an unsolicited swing!");
+    assert!(!e1.player.swing_active);
+
+    // CX-02: Attached slurper MUST NOT award +3.50 damage reward or trigger EngageTarget victory,
+    // and DETACH_HEAD MUST preserve exact slurper HP & saved attack cooldown!
+    cfg.scenario_id = Some(SpeciesId::Slurper as u32);
+    cfg.goal_mode_override = Some(GoalMode::EngageTarget as u8);
+    let mut e2 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 102);
+    e2.arena.needs_light = false;
+    e2.player.x = 0.0;
+    e2.player.z = 0.0;
+    e2.mobs[0].is_goal_target = true;
+    e2.mobs[0].x = 1.0;
+    e2.mobs[0].z = 0.0;
+    e2.mobs[0].hp = 200.0;
+    e2.mobs[0].set_atk_cd(3.5);
+    e2.mobs[0].enter_state(MobState::SlurperHeadslurp, 24);
+    e2.mobs[0].state_ticks = 22;
+    let res_attach = e2.step(PolicyAction::HOLD); // F24 headslurp attaches!
+    assert!(e2.player.slurper_on_head, "Slurper must attach at F24 < 2.0u");
+    assert!(!e2.done, "CX-02: Slurper attaching to head MUST NOT trigger EngageTarget victory!");
+    assert!(
+        res_attach.reward <= 0.0,
+        "CX-02: Getting head-slurped MUST yield <= 0 reward (NOT +3.50!), got {:.3}",
+        res_attach.reward
+    );
+    let _ = e2.observe();
+    e2.step(PolicyAction::new(0, VerbAction::DetachHead));
+    assert!(!e2.player.slurper_on_head);
+    assert!(e2.mobs[0].alive() && (e2.mobs[0].hp - 200.0).abs() < 1e-3);
+    assert!(
+        e2.mobs[0].atk_cd > 2.5,
+        "CX-02: Detaching slurper MUST preserve its saved cooldown (~3.5s, got {:.2}s)!",
+        e2.mobs[0].atk_cd
+    );
+    cfg.goal_mode_override = None;
+
+    // CX-03: `take_hit()` on Beefalo MUST NOT reset `chase_timer`!
+    cfg.scenario_id = Some(SpeciesId::Beefalo as u32);
+    let mut e3 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 103);
+    e3.player.x = 0.0;
+    e3.player.z = 0.0;
+    e3.mobs[0].x = 15.0;
+    e3.mobs[0].z = 0.0;
+    e3.mobs[0].target = MobTarget::Player;
+    e3.mobs[0].chase_active = true;
+    e3.mobs[0].chase_timer_armed = true;
+    e3.mobs[0].chase_timer = 5.5;
+    let _ = e3.mobs[0].take_hit_at(
+        e3.tick, 20.0, true, false, false, 0.0, 0.0, 1.0,
+        &e3.arena, &mut e3.hazards, &mut e3.rng,
+    );
+    assert!(
+        (e3.mobs[0].chase_timer - 5.5).abs() < 1e-4,
+        "CX-03: take_hit() MUST NOT reset beefalo chase_timer (got {:.2})!",
+        e3.mobs[0].chase_timer
+    );
+
+    // CX-04b: Hound successful outgoing bite (`onattackother`) shares target to sleeping packmates & wakes them immediately!
+    cfg.scenario_id = Some(51); // hound_pack_elemental
+    let mut e4 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 104);
+    e4.player.x = 0.0;
+    e4.player.z = 0.0;
+    e4.mobs[0].x = 1.5;
+    e4.mobs[0].z = 0.0;
+    e4.mobs[0].target = MobTarget::Player;
+    e4.mobs[0].enter_state(MobState::Attack, 9);
+    e4.mobs[0].state_ticks = 1; // impact at tick 2!
+    for m in &mut e4.mobs[1..] {
+        m.x = 8.0;
+        m.z = 0.0;
+        assert!(m.apply_panflute(&mut e4.hazards));
+    }
+    e4.step_single_tick();
+    assert_eq!(
+        e4.mobs[1].state,
+        MobState::SleepPst,
+        "CX-04b: Hound bite `onattackother` MUST ShareTarget and wake sleeping packmates IMMEDIATELY!"
+    );
+
+    // CX-05: Charging Rook hitting Wilson sweeps simultaneous collateral Spider on the SAME tick (no early return!)
+    cfg.scenario_id = Some(SpeciesId::Rook as u32);
+    let mut e5 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 105);
+    e5.player.x = 3.0;
+    e5.player.z = 0.0;
+    e5.player.hp = 150.0;
+    e5.player.body_durability = ARMOR_DURABILITY;
+    let mut sp = Mob::spawn(9501, SpeciesId::Spider, 3.0, 0.2, false, false, &mut e5.rng);
+    sp.hp = 100.0;
+    e5.mobs.push(sp);
+    e5.mobs[0].x = 1.0;
+    e5.mobs[0].z = 0.0;
+    e5.mobs[0].rot_rad = 0.0;
+    e5.mobs[0].enter_state(MobState::RookCharge, 40);
+    for _ in 0..8 {
+        e5.step_single_tick();
+    }
+    assert!(e5.player.hp < 150.0, "Rook must hit Wilson");
+    assert_eq!(
+        e5.mobs[1].hp, 10.0,
+        "CX-05: Rook hitting Wilson MUST still sweep simultaneous collateral spider (100->10)!"
+    );
+
+    // CX-06: Ordinary shadow (`Terrorbeak`) `TeleportDisappear` & `TeleportAppear` lack `"noattack"`!
+    cfg.scenario_id = Some(SpeciesId::Terrorbeak as u32);
+    let mut e6 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 106);
+    e6.player.sanity = 10.0;
+    e6.player.insane = true;
+    e6.mobs[0].target = MobTarget::Player;
+    e6.mobs[0].enter_state(MobState::TeleportDisappear, 13);
+    assert!(!e6.mobs[0].is_noattack_tag, "CX-06: Ordinary shadow disappear MUST NOT carry noattack!");
+    assert!(e6.mobs[0].can_be_targeted(&e6.player));
+    e6.mobs[0].enter_state(MobState::TeleportAppear, 15);
+    assert!(!e6.mobs[0].is_noattack_tag, "CX-06: Ordinary shadow appear MUST NOT carry noattack!");
+    assert!(e6.mobs[0].can_be_targeted(&e6.player));
+
+    // CX-08: Ruinsnightmare horns collide at horn-to-fixed-center `d² < 3.0` (`1.732u`) BEFORE dealing damage!
+    cfg.scenario_id = Some(SpeciesId::RuinsNightmare as u32);
+    let mut e8 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 108);
+    e8.player.x = 0.0;
+    e8.player.z = 0.0;
+    e8.player.hp = 150.0;
+    e8.mobs[0].x = 20.0;
+    e8.mobs[0].z = 20.0;
+    e8.hazards.spawn_ruinsnightmare_pincers(e8.mobs[0].id, 0.0, 0.0, &mut e8.rng);
+    assert_eq!(e8.hazards.horn_pincers.len(), 2);
+    // Move horn 0 to `1.5u` from fixed center (`d² = 2.25 < 3.0`) while Wilson stands at center `(0,0)`!
+    let dx0 = -e8.hazards.horn_pincers[0].dir_x;
+    let dz0 = -e8.hazards.horn_pincers[0].dir_z;
+    e8.hazards.horn_pincers[0].x = dx0 * 1.5;
+    e8.hazards.horn_pincers[0].z = dz0 * 1.5;
+    e8.step_single_tick();
+    assert_eq!(
+        e8.player.hp, 150.0,
+        "CX-08: Horn within d²<3 (1.732u) of fixed center MUST clash & remove partner BEFORE damage!"
+    );
+    assert_eq!(e8.hazards.horn_pincers.len(), 1, "CX-08: Partner horn MUST be removed on center clash!");
+    assert!(e8.hazards.horn_pincers[0].clashing);
+
+    // CX-09: Houndfire requires `> 1.0s` continuous exposure before HP dmg AND scales `0.67x` (`2.01u`) in Spring!
+    cfg.scenario_id = Some(0);
+    let mut e9 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 109);
+    e9.mobs[0].x = 25.0;
+    e9.player.x = 0.0;
+    e9.player.z = 0.0;
+    e9.player.hp = 150.0;
+    e9.hazards.fires.push(dst_combat_sim::hazards::HoundFire {
+        id: 77777,
+        x: 0.5,
+        z: 0.0,
+        dps: 10.0,
+        rem_secs: 10.0,
+        age_secs: 0.0,
+        pulse_ticks: 1,
+        alive: true,
+    });
+    // First 30 ticks (<= 1.0s exposure): `taking_fire_dmg` turns on, but HP MUST remain 150.0!
+    for _ in 0..30 {
+        e9.step_single_tick();
+    }
+    assert!(e9.player.taking_fire_dmg);
+    assert_eq!(e9.player.hp, 150.0, "CX-09: Houndfire MUST deal 0 HP dmg during <= 1.0s exposure gate!");
+    // Next 20 ticks (> 1.0s exposure): HP damage MUST now land!
+    for _ in 0..20 {
+        e9.step_single_tick();
+    }
+    assert!(e9.player.hp < 150.0, "CX-09: Houndfire MUST deal damage after > 1.0s continuous exposure!");
+    // Spring 0.67x (`2.01u`): fire at `2.4u` does NOT damage Wilson in Spring!
+    let mut cfg_sp = cfg.clone();
+    cfg_sp.spring_combat_mod = 1.33;
+    let mut e9s = CombatEnv::new(Arc::clone(&bank), cfg_sp, 110);
+    e9s.mobs[0].x = 25.0;
+    e9s.player.x = 0.0;
+    e9s.player.z = 0.0;
+    e9s.player.hp = 150.0;
+    e9s.hazards.fires.push(dst_combat_sim::hazards::HoundFire {
+        id: 77778,
+        x: 2.4,
+        z: 0.0,
+        dps: 10.0,
+        rem_secs: 10.0,
+        age_secs: 0.0,
+        pulse_ticks: 1,
+        alive: true,
+    });
+    for _ in 0..75 {
+        e9s.step_single_tick();
+    }
+    assert_eq!(e9s.player.hp, 150.0, "CX-09: Spring 0.67x fire radius (2.01u) must NOT hit Wilson at 2.4u!");
+
+    // CX-10: Frog theft preserves Pierogi identity; armor swap preserves partial durability; backpack not destroyed!
+    let mut e10 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 111);
+    e10.mobs[0].x = 25.0;
+    e10.player.spare_hats = 0;
+    e10.player.spare_hat_durs.clear();
+    e10.player.spare_armorwood = 0;
+    e10.player.spare_armorwood_durs.clear();
+    e10.player.trailmix_cnt = 0;
+    e10.player.perogies_cnt = 2;
+    e10.player.grass_cnt = 0;
+    assert!(e10.player.steal_one_item(1.0, 0.0, &mut e10.hazards));
+    assert_eq!(e10.player.perogies_cnt, 1);
+    let item = e10.hazards.dropped_gear.pop().unwrap().item;
+    assert_eq!(item, dst_combat_sim::hazards::GearItem::Perogies, "CX-10a: Stolen Pierogi MUST stay Perogies!");
+    e10.player.pickup_gear_item(item, &mut e10.hazards);
+    assert_eq!(e10.player.perogies_cnt, 2);
+    assert_eq!(e10.player.grass_cnt, 0, "CX-10a: Picking up stolen Pierogi must NOT turn into cut grass!");
+    // Armor durability conservation
+    e10.player.head_durability = 50.0;
+    e10.player.push_spare_hat(180.0);
+    let _ = e10.observe();
+    e10.step(PolicyAction::new(0, VerbAction::EquipFootballhat));
+    assert!((e10.player.head_durability - 180.0).abs() < 1e-3, "CX-10b: Helmet swap MUST equip exact 180.0 spare dur!");
+    assert_eq!(e10.player.spare_hat_durs.len(), 1);
+    assert!((e10.player.spare_hat_durs[0] - 50.0).abs() < 1e-3, "CX-10b: Old 50.0 helmet MUST be preserved in spares!");
+    // Backpack preservation while wearing body armor
+    e10.player.body_durability = 200.0;
+    e10.player.wearing_backpack = false;
+    e10.player.pickup_gear_item(dst_combat_sim::hazards::GearItem::Backpack, &mut e10.hazards);
+    assert!(e10.player.wearing_backpack, "CX-10c: Picking up Backpack while wearing armor MUST equip Backpack!");
+    assert_eq!(e10.player.body_durability, 0.0);
+    assert!(
+        e10.player.spare_armorwood_durs.iter().any(|&d| (d - 200.0).abs() < 1e-3),
+        "CX-10c: Displaced body armor must be preserved in spare inventory!"
+    );
+
+    // CX-11, CX-12, CX-14, CX-15, CX-16, CX-23:
+    // - Lethal hit still returns ShareTarget; Pigman shares & kites 5..8u
+    // - Frog & Worm non-burnable; Spider flammability 0.33; Monkey creep-immune & 20.5u throw reach
+    // - Sane Wilson cannot target idle unengaged fissure nightmare; no cross-family shadow sharing!
+    assert!(!SpeciesId::Frog.spec().burnable, "CX-16: Ordinary frog must NOT be burnable!");
+    assert!(!SpeciesId::Worm.spec().burnable, "CX-16: Ordinary worm must NOT be burnable!");
+    assert!((SpeciesId::Spider.spec().flammability - 0.33).abs() < 1e-3);
+    assert!(SpeciesId::MonkeyNormal.ignores_web_creep(), "CX-15c: Monkey must ignore spiderweb creep!");
+    assert!(SpeciesId::MonkeyNightmare.ignores_web_creep());
+    assert!((SpeciesId::MonkeyNormal.spec().attack_range - 20.0).abs() < 1e-3, "CX-15a: Monkey throw range 20.0 (+0.5 = 20.5u)!");
+
+    cfg.scenario_id = Some(SpeciesId::Pigman as u32);
+    let mut e11 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 112);
+    e11.mobs[0].hp = 10.0; // lethal one-shot!
+    let mut ally = Mob::spawn(9601, SpeciesId::Pigman, e11.mobs[0].x + 5.0, e11.mobs[0].z, false, false, &mut e11.rng);
+    ally.target = MobTarget::None;
+    e11.mobs.push(ally);
+    let (_, died, share) = e11.mobs[0].take_hit_at(
+        e11.tick, 50.0, true, false, false, e11.player.x, e11.player.z, 1.0,
+        &e11.arena, &mut e11.hazards, &mut e11.rng,
+    );
+    assert!(died && share.is_some(), "CX-11: Lethal hit MUST still return ShareTarget for Pigman!");
+    let (sr, sm) = share.unwrap();
+    apply_share_target(&mut e11.mobs, 0, sr, sm, &mut e11.rng);
+    assert!(e11.mobs[1].targeting_player(), "CX-11: Pigman ally MUST aggro on lethal hit ShareTarget!");
+
+    // CX-23a & CX-23c: Fissure nightmare untargetable when sane & idle; sanity shadow does NOT share with fissure shadow!
+    cfg.scenario_id = Some(SpeciesId::CrawlingNightmare as u32);
+    let mut e23 = CombatEnv::new(Arc::clone(&bank), cfg, 113);
+    e23.player.sanity = 180.0;
+    e23.player.insane = false;
+    e23.mobs[0].target = MobTarget::None;
+    assert!(
+        !e23.mobs[0].can_be_targeted(&e23.player),
+        "CX-23a: Sane Wilson must NOT pre-attack idle unengaged fissure nightmare!"
+    );
+    let mut sh_san = Mob::spawn(9701, SpeciesId::CrawlingHorror, e23.mobs[0].x + 3.0, e23.mobs[0].z, true, false, &mut e23.rng);
+    sh_san.target = MobTarget::Player;
+    e23.mobs.push(sh_san);
+    apply_share_target(&mut e23.mobs, 1, 30.0, 1, &mut e23.rng);
+    assert!(
+        !e23.mobs[0].targeting_player(),
+        "CX-23c: Sanity shadow MUST NOT ShareTarget across family to fissure nightmare!"
+    );
+}
+
 // ===========================================================================
 // Truth Gate #2 — Lag-Comp-OFF RTT Queue & Cancel Parity
 // ===========================================================================
@@ -630,7 +1486,101 @@ fn truth_gate_2_lag_comp_off_rtt_cancel_and_craft_busy_parity() {
     }
     assert_eq!(env.mobs[0].hp, hp0, "Moving during F0..7 MUST abort swing with 0 damage!");
 
+    // 1b. Exact Build `768999` melee cooldown & animation-cancel parity (`SIM_SEMANTICS_REV = 2`):
+    //     - Chained AttackButton stays 13t armed / 24t unarmed
+    //     - F8 -> walk/equip cancel -> re-attack is blocked at < 12t and fires right at F12 (0.40s) for BOTH armed & unarmed
+    //     - Pre-F8 cancel refunds swing_cd = 0 with 0 damage
+    cfg.scenario_id = Some(SpeciesId::Beefalo as u32); // 1000 HP neutral punching bag (won't die during test)
+    cfg.arena_index = Some(0);
+    cfg.latency = LatencyConfig::zero();
+    for &armed in &[true, false] {
+        // (a) Chained AttackButton cadence: 13t armed / 24t unarmed
+        let mut e_chain = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 420);
+        e_chain.player.x = 0.0;
+        e_chain.player.z = 0.0;
+        e_chain.player.hands = if armed { WeaponKind::Axe } else { WeaponKind::None };
+        e_chain.player.axe_uses = AXE_USES;
+        e_chain.mobs[0].x = 1.8;
+        e_chain.mobs[0].z = 0.0;
+        e_chain.mobs[0].set_atk_cd(99.0);
+        e_chain.player.start_swing(e_chain.tick, e_chain.mobs[0].id, 1.8, 0.0);
+        e_chain.player.chain_armed = true;
+        e_chain.player.next_swing_target_guid = e_chain.mobs[0].id;
+        let expected_chain_t = if armed { WILSON_ARMED_SWING_TICKS } else { WILSON_UNARMED_SWING_TICKS };
+        for t in 1..=expected_chain_t {
+            e_chain.step_single_tick();
+            if t < expected_chain_t {
+                assert_eq!(e_chain.player.swing_ticks, t, "Chained swing (armed={armed}) should stay on first swing at tick {t}");
+            } else {
+                // At `expected_chain_t`, chain fires new swing (`swing_ticks == 0`, `swing_active == true`)!
+                assert!(e_chain.player.swing_active && e_chain.player.swing_ticks == 0,
+                    "Chained AttackButton (armed={armed}) MUST restart at exact tick {expected_chain_t}, got active={} ticks={}",
+                    e_chain.player.swing_active, e_chain.player.swing_ticks);
+            }
+        }
+
+        // (b)+(c) F8 -> walk/equip cancel -> re-attack blocked < 12t, fires right at F12 (0.40s)!
+        let mut e_can = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 421);
+        e_can.player.x = 0.0;
+        e_can.player.z = 0.0;
+        e_can.player.hands = if armed { WeaponKind::Axe } else { WeaponKind::None };
+        e_can.player.axe_uses = AXE_USES;
+        e_can.player.spear_uses = SPEAR_USES;
+        e_can.mobs[0].x = 1.8;
+        e_can.mobs[0].z = 0.0;
+        e_can.mobs[0].set_atk_cd(99.0);
+        let hp_start = e_can.mobs[0].hp;
+        e_can.player.start_swing(e_can.tick, e_can.mobs[0].id, 1.8, 0.0);
+        // Advance 8 ticks -> F8 hit lands!
+        for _ in 0..8 {
+            e_can.step_single_tick();
+        }
+        assert!(e_can.mobs[0].hp < hp_start, "F8 hit (armed={armed}) MUST land!");
+        assert!(e_can.player.swing_active && e_can.player.swing_hit_done);
+        // Cancel remaining swing animation (walk cancel for armed, equip cancel for unarmed)
+        e_can.player.exit_swing();
+        assert!(!e_can.player.swing_active);
+        assert!(e_can.player.swing_cd > 0.0, "Post-F8 cancel MUST NOT refund swing_cd!");
+        // Ticks 9, 10, 11: re-attack MUST stay blocked (`swing_cd > 0`)!
+        for t in 9..=11 {
+            assert!(e_can.player.swing_cd > 0.0, "Re-attack at tick {t} (<12t, armed={armed}) MUST be blocked!");
+            e_can.step_single_tick();
+        }
+        // Tick 11 just finished -> 11 ticks elapsed, STILL blocked at start of tick 12 (Wait: 8+3=11 ticks elapsed)!
+        assert!(e_can.player.swing_cd > 0.0, "After 11 ticks (armed={armed}), swing_cd must still be > 0!");
+        // 12th tick finishes -> EXACT F12 (0.40s)!
+        e_can.step_single_tick();
+        assert_eq!(e_can.player.swing_cd, 0.0, "At exact F12 (0.40s, armed={armed}), swing_cd MUST reach 0.0!");
+        // Re-attack immediately succeeds at F12!
+        let _ = e_can.observe();
+        let gid = e_can.mobs[0].id;
+        e_can.latency.push(e_can.tick, PolicyAction { move_dir: 0, verb: VerbAction::AttackSlot0, target_guid: gid }, &mut e_can.rng);
+        e_can.step_single_tick();
+        assert!(e_can.player.swing_active && e_can.player.swing_ticks == 1,
+            "Re-attack right at F12 (armed={armed}) MUST start new swing immediately!");
+
+        // (d) Pre-F8 cancel refunds `swing_cd == 0.0` with 0 damage!
+        let mut e_pre = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 422);
+        e_pre.player.x = 0.0;
+        e_pre.player.z = 0.0;
+        e_pre.player.hands = if armed { WeaponKind::Axe } else { WeaponKind::None };
+        e_pre.player.axe_uses = AXE_USES;
+        e_pre.mobs[0].x = 1.8;
+        e_pre.mobs[0].z = 0.0;
+        e_pre.mobs[0].set_atk_cd(99.0);
+        let hp_pre = e_pre.mobs[0].hp;
+        e_pre.player.start_swing(e_pre.tick, e_pre.mobs[0].id, 1.8, 0.0);
+        for _ in 0..4 {
+            e_pre.step_single_tick();
+        }
+        e_pre.player.exit_swing();
+        assert_eq!(e_pre.player.swing_cd, 0.0, "Pre-F8 cancel (armed={armed}) MUST refund swing_cd == 0.0!");
+        assert_eq!(e_pre.mobs[0].hp, hp_pre, "Pre-F8 cancel (armed={armed}) MUST deal 0 damage!");
+    }
+
     // 2. Crafting `30t` (`build_pre`/`build_loop`) masks verbs until done while move_mask remains open!
+    cfg.scenario_id = Some(0);
+    cfg.arena_index = Some(0);
     cfg.latency = LatencyConfig::zero();
     let mut env_c = CombatEnv::new(bank, cfg, 43);
     env_c.player.grass_cnt = 6;
@@ -703,6 +1653,10 @@ fn truth_gate_4_zero_hidden_state_leak_and_proj_gt_zero_rays() {
             m.runcancels = 2;
             m.chase_timer += 4.5;
             m.hit_recovery_rem += 1.2;
+            m.battlecry_cd += 6.3;
+            m.chase_active = !m.chase_active;
+            m.need_rearm_chase_bc = !m.need_rearm_chase_bc;
+            m.sleeper_testperiod = 7.77;
         }
     }
     env_b.player.swing_cd = 0.99;
@@ -729,7 +1683,7 @@ fn truth_gate_4_zero_hidden_state_leak_and_proj_gt_zero_rays() {
     let obs_p: ObstacleRec = arena.obstacles()[0];
     let px = obs_p.x + obs_p.radius + WILSON_PHYSICS_RADIUS + 0.01; // Right on East face!
     let pz = obs_p.z;
-    let rays = arena.compute_rays16(px, pz, 0.0, &[]);
+    let rays = arena.compute_rays16(px, pz, 0.0, false, &[]);
     // Ray 8 points West (into pillar -> ~0.0); Ray 0 points East (away from pillar -> MUST stay wide open > 0.5!)
     assert!(rays[8][0] < 0.05, "Ray into brushed pillar should be ~0, got {}", rays[8][0]);
     assert!(rays[0][0] > 0.50, "Escape ray away from brushed pillar MUST stay open (`proj > 0`), got {}", rays[0][0]);
@@ -987,7 +1941,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
             for &idx in &[0usize, exp_arenas - 1] {
                 let a = ArenaState::new(Arc::clone(&arc_bank), idx, false);
                 let sp = a.spawns()[0];
-                let rays = a.compute_rays16(sp.x, sp.z, 0.0, &[]);
+                let rays = a.compute_rays16(sp.x, sp.z, 0.0, false, &[]);
                 for r in &rays {
                     for &v in r {
                         assert!(v.is_finite() && (0.0..=1.0).contains(&v));

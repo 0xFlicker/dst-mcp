@@ -65,11 +65,11 @@ MAX_BODY_BYTES = 512 * 1024
 
 
 def move_dir_to_vec(move_dir: int) -> tuple[float, float]:
-    """Convert discrete `move_17` (`0=STOP`, `1..=16=compass`) to `(dx, dz)` with `dx^2+dz^2 < 1.01`."""
+    """Convert discrete `move_17` (`0=STOP`, `1..=16=compass`) to full-precision `(dx, dz)` unit vector."""
     if move_dir <= 0 or move_dir >= MOVE_ACTIONS:
         return 0.0, 0.0
     ang = (move_dir - 1) * (math.tau / 16.0)
-    return round(math.cos(ang), 4), round(math.sin(ang), 4)
+    return math.cos(ang), math.sin(ang)
 
 
 class CombatLivePolicyEngine:
@@ -115,6 +115,8 @@ class CombatLivePolicyEngine:
         self.episode_steps: int = 0
         self.total_steps: int = 0
         self.last_session: Optional[str] = None
+        self.last_combat_gen: Optional[str] = None
+        self.last_seq: Optional[int] = None
         self.last_sim_t: Optional[float] = None
         self.last_px: float = 0.0
         self.last_pz: float = 0.0
@@ -162,6 +164,8 @@ class CombatLivePolicyEngine:
             self.episode_id += 1
         self.episode_steps = 0
         self.last_session = None
+        self.last_combat_gen = None
+        self.last_seq = None
         self.last_sim_t = None
         self.last_px = 0.0
         self.last_pz = 0.0
@@ -335,46 +339,73 @@ class CombatLivePolicyEngine:
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
                 }
 
+            raw_sv = frame.get("schema_version")
+            if raw_sv is None:
+                raw_sv = frame.get("obs_schema_version")
+            if raw_sv is not None and str(raw_sv) != OBS_SCHEMA_VERSION:
+                raise ValueError(
+                    f"Unsupported schema_version {raw_sv!r}; expected {OBS_SCHEMA_VERSION!r}"
+                )
+
             sess = frame.get("session")
             sess_s = str(sess) if sess is not None else None
+            raw_gen = frame.get("combat_gen")
+            if raw_gen is None:
+                raw_gen = frame.get("encounter_id")
+            gen_s = str(raw_gen) if raw_gen is not None else None
+            raw_seq = frame.get("seq")
+            seq_i = int(raw_seq) if raw_seq is not None and not isinstance(raw_seq, bool) else None
             sim_t_raw = frame.get("sim_t")
             sim_t = float(sim_t_raw) if sim_t_raw is not None else None
+
+            def _stale_response(*, ingest_rpcs: bool) -> dict[str, Any]:
+                if ingest_rpcs:
+                    stale_rpcs = frame.get("rpcs") or []
+                    if stale_rpcs:
+                        p_stale = frame.get("p") or {}
+                        raw_sx = p_stale.get("x")
+                        raw_sz = p_stale.get("z")
+                        sx = float(self.last_px if raw_sx is None else raw_sx)
+                        sz = float(self.last_pz if raw_sz is None else raw_sz)
+                        t_stale = sim_t if sim_t is not None else (self.last_sim_t or 0.0)
+                        self.tracker.observe_rpcs(stale_rpcs, t_stale, sx, sz)
+                mdx, mdz = move_dir_to_vec(self.last_move)
+                return {
+                    "ok": True,
+                    "active": False,
+                    "stale": True,
+                    "episode_id": self.episode_id,
+                    "step": self.episode_steps,
+                    "move": self.last_move,
+                    "move_dx": mdx,
+                    "move_dz": mdz,
+                    "verb": 0,
+                    "verb_name": VERB_NAMES[0],
+                    "target_id": None,
+                    "mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
+                    "handoff_ready": False,
+                    "handoff_reason": None,
+                    "handoff_outcome": None,
+                    "legal_verbs": [0],
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                }
 
             need_reset = False
             if sess_s is not None and self.last_session is not None and sess_s != self.last_session:
                 need_reset = True
-            elif sim_t is not None and self.last_sim_t is not None:
-                if sim_t < self.last_sim_t - 1.0:
-                    need_reset = True
-                elif sim_t < self.last_sim_t - 1e-4:
-                    # Drop minor (< 1 s) out-of-order pipelined frame without wiping GRU state,
-                    # still ingesting its batched RPCs cleanly.
-                    stale_rpcs = frame.get("rpcs") or []
-                    if stale_rpcs:
-                        p_stale = frame.get("p") or {}
-                        sx = float(p_stale.get("x", self.last_px) or self.last_px)
-                        sz = float(p_stale.get("z", self.last_pz) or self.last_pz)
-                        self.tracker.observe_rpcs(stale_rpcs, sim_t, sx, sz)
-                    mdx, mdz = move_dir_to_vec(self.last_move)
-                    return {
-                        "ok": True,
-                        "active": False,
-                        "stale": True,
-                        "episode_id": self.episode_id,
-                        "step": self.episode_steps,
-                        "move": self.last_move,
-                        "move_dx": mdx,
-                        "move_dz": mdz,
-                        "verb": 0,
-                        "verb_name": VERB_NAMES[0],
-                        "target_id": None,
-                        "mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
-                        "handoff_ready": False,
-                        "handoff_reason": None,
-                        "handoff_outcome": None,
-                        "legal_verbs": [0],
-                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-                    }
+            elif gen_s is not None and (
+                (self.last_combat_gen is not None and gen_s != self.last_combat_gen)
+                or (self.last_combat_gen is None and self.episode_steps > 0)
+            ):
+                need_reset = True
+            elif sim_t is not None and self.last_sim_t is not None and sim_t < self.last_sim_t - 1.0:
+                need_reset = True
+            elif seq_i is not None and self.last_seq is not None and seq_i <= self.last_seq:
+                # Reject duplicate (`==`) or out-of-order (`<`) seq without mutating GRU hidden state
+                return _stale_response(ingest_rpcs=(seq_i < self.last_seq))
+            elif sim_t is not None and self.last_sim_t is not None and sim_t < self.last_sim_t - 1e-4:
+                # Drop minor (< 1 s) out-of-order pipelined frame without wiping GRU state
+                return _stale_response(ingest_rpcs=True)
             if need_reset:
                 self._reset_locked(bump_episode=True)
 
@@ -422,6 +453,8 @@ class CombatLivePolicyEngine:
                     target_id = res.slot_guids[slot_k]
 
             self.last_session = sess_s
+            self.last_combat_gen = gen_s
+            self.last_seq = seq_i
             self.last_sim_t = sim_t
             self.last_px = res.px
             self.last_pz = res.pz

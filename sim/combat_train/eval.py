@@ -43,6 +43,23 @@ from .model import (
 )
 
 
+# Scenario IDs excluded from combat training & eval (`24 = s1_monkey_normal`: ordinary
+# splumonkeys are non-hostile bystanders Wilson should never hunt; `monkey_normal` remains in
+# the 40-species observation taxonomy strictly as an ignored neutral, while `monkey_nightmare`
+# stays in Stage 1/2/3).
+EXCLUDED_SCENARIO_IDS: frozenset[int] = frozenset({24})
+
+# Exact canonical scenario IDs per evaluation tier (matches `sim/dst-combat-sim/src/scenarios.rs`)
+TIER_SCENARIO_IDS: dict[str, tuple[int, ...]] = {
+    "singles": tuple(i for i in range(0, 40) if i not in EXCLUDED_SCENARIO_IDS),
+    "groups": (40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58),
+    "herds": (43, 44, 52),
+    "waves": (60, 61, 62, 63, 64),
+    "ruins": (42, 50, 53, 54, 55, 65, 66),
+    "escape": (59, 67),
+}
+
+
 @dataclass
 class TierEvalResult:
     tier: str
@@ -88,8 +105,19 @@ def _sample_categorical(probs_row: np.ndarray, rng: np.random.Generator) -> int:
     return min(idx, len(p) - 1)
 
 
-def _tier_sim_config(tier: str, split: str, rtt_ms: float) -> CombatSimConfig:
+def _tier_sim_config(
+    tier: str,
+    split: str,
+    rtt_ms: float,
+    scenario_id: Optional[int] = None,
+) -> CombatSimConfig:
     stage = 1 if tier == "singles" else (2 if tier in ("groups", "herds", "escape") else 3)
+    tier_sids = TIER_SCENARIO_IDS.get(tier, ())
+    weights = (
+        {str(sid): 1.0 for sid in tier_sids}
+        if (scenario_id is None and tier_sids)
+        else None
+    )
     return CombatSimConfig(
         stage=stage,
         split=split,
@@ -99,8 +127,9 @@ def _tier_sim_config(tier: str, split: str, rtt_ms: float) -> CombatSimConfig:
         rtt_jitter_ms=0.0,
         rtt_min_ms=rtt_ms,
         rtt_max_ms=rtt_ms,
-        heal_allowed=(tier not in ("singles", "groups", "herds")),
-        scenario_filter=tier,
+        scenario_id=scenario_id,
+        scenario_filter=None if (scenario_id is not None or weights is not None) else tier,
+        scenario_weights=weights,
     )
 
 
@@ -118,10 +147,22 @@ def _run_tier_env(
     action_seed: int = 12345,
     max_steps: int = 1850,
     use_bf16: bool = False,
+    balanced: bool = False,
 ) -> TierEvalResult:
-    n = len(seeds)
-    cfg = _tier_sim_config(tier, split, rtt_ms)
     tier_idx = EVAL_TIER_NAMES.index(tier)
+    sids = TIER_SCENARIO_IDS.get(tier, ())
+
+    # Build balanced scenario chunks: every scenario in `TIER_SCENARIO_IDS[tier]` gets exact equal count!
+    chunks: list[tuple[Optional[int], list[int]]] = []
+    if balanced and sids and len(seeds) >= len(sids):
+        k_per = max(1, len(seeds) // len(sids))
+        for si, sid in enumerate(sids):
+            chunk_seeds = list(seeds[si * k_per : (si + 1) * k_per])
+            chunks.append((sid, chunk_seeds))
+        batch_n = k_per
+    else:
+        chunks.append((None, list(seeds)))
+        batch_n = len(seeds)
 
     verb_counts = np.zeros((VERB_ACTIONS,), dtype=np.int64)
     verb_legal_counts = np.zeros((VERB_ACTIONS,), dtype=np.int64)
@@ -130,142 +171,149 @@ def _run_tier_env(
     logit_gap_sum = np.zeros((VERB_ACTIONS,), dtype=np.float64)
     logit_steps = 0
 
-    episodes: list[Optional[dict[str, Any]]] = [None] * n
+    all_episodes: list[dict[str, Any]] = []
     failing_seeds: list[dict[str, Any]] = []
-    ep_rngs = [_episode_rng(action_seed, int(sd), tier_idx) for sd in seeds]
 
-    with env_factory(cfg, n) as env:
-        obs, mm, vm = env.reset(seeds)
-        alive = np.ones((n,), dtype=bool)
-        hidden = model.init_hidden(n, device) if model is not None else None
+    init_cfg = _tier_sim_config(tier, split, rtt_ms, scenario_id=chunks[0][0])
+    with env_factory(init_cfg, batch_n) as env:
         cuda_runner = (
-            CUDAGraphInferenceRunner(model, batch_size=n, deterministic=True, use_bf16=use_bf16)
+            CUDAGraphInferenceRunner(model, batch_size=batch_n, deterministic=True, use_bf16=use_bf16)
             if (model is not None and device.type == "cuda" and deterministic)
             else None
         )
 
-        for _ in range(max_steps):
-            if not np.any(alive):
-                break
-            alive_idx = np.nonzero(alive)[0]
-            verb_legal_counts += (vm[alive_idx] > 0).sum(axis=0, dtype=np.int64)
+        for sid, chunk_seeds in chunks:
+            n = len(chunk_seeds)
+            if sid is not None and hasattr(env, "set_config"):
+                env.set_config(_tier_sim_config(tier, split, rtt_ms, scenario_id=sid))
+            obs, mm, vm = env.reset(chunk_seeds)
+            alive = np.ones((n,), dtype=bool)
+            episodes: list[Optional[dict[str, Any]]] = [None] * n
+            ep_rngs = [_episode_rng(action_seed, int(sd), tier_idx) for sd in chunk_seeds]
+            hidden = model.init_hidden(n, device) if model is not None else None
 
-            if agent_kind == "random":
-                moves = np.zeros((n,), dtype=np.uint8)
-                verbs = np.zeros((n,), dtype=np.uint8)
-                for i in alive_idx:
-                    legal_m = np.nonzero(mm[i])[0]
-                    legal_v = np.nonzero(vm[i])[0]
-                    moves[i] = int(ep_rngs[i].choice(legal_m)) if len(legal_m) else 0
-                    verbs[i] = int(ep_rngs[i].choice(legal_v)) if len(legal_v) else 0
-            elif agent_kind == "baseline":
-                moves, verbs = env.baseline_act()
-            else:
-                assert model is not None
-                obs_t = torch.from_numpy(obs).to(device, non_blocking=True)
-                mm_t = torch.from_numpy(mm).to(device, non_blocking=True)
-                vm_t = torch.from_numpy(vm).to(device, non_blocking=True)
-                if cuda_runner is not None:
-                    m_t, v_t, hidden, raw_v_logits, _ = cuda_runner.step(obs_t, mm_t, vm_t, hidden)
-                    moves = m_t.cpu().numpy().astype(np.uint8)
-                    verbs = v_t.cpu().numpy().astype(np.uint8)
+            for _ in range(max_steps):
+                if not np.any(alive):
+                    break
+                alive_idx = np.nonzero(alive)[0]
+                verb_legal_counts += (vm[alive_idx] > 0).sum(axis=0, dtype=np.int64)
+
+                if agent_kind == "random":
+                    moves = np.zeros((n,), dtype=np.uint8)
+                    verbs = np.zeros((n,), dtype=np.uint8)
+                    for i in alive_idx:
+                        legal_m = np.nonzero(mm[i])[0]
+                        legal_v = np.nonzero(vm[i])[0]
+                        moves[i] = int(ep_rngs[i].choice(legal_m)) if len(legal_m) else 0
+                        verbs[i] = int(ep_rngs[i].choice(legal_v)) if len(legal_v) else 0
+                elif agent_kind == "baseline":
+                    moves, verbs = env.baseline_act()
                 else:
-                    with make_autocast(device, use_bf16):
-                        if deterministic:
-                            m_t, v_t, hidden, raw_v_logits, _ = model.act_inference(
-                                obs_t, mm_t, vm_t, hidden, deterministic=True
+                    assert model is not None
+                    obs_t = torch.from_numpy(obs).to(device, non_blocking=True)
+                    mm_t = torch.from_numpy(mm).to(device, non_blocking=True)
+                    vm_t = torch.from_numpy(vm).to(device, non_blocking=True)
+                    if cuda_runner is not None:
+                        m_t, v_t, hidden, raw_v_logits, _ = cuda_runner.step(obs_t, mm_t, vm_t, hidden)
+                        moves = m_t.cpu().numpy().astype(np.uint8)
+                        verbs = v_t.cpu().numpy().astype(np.uint8)
+                    else:
+                        with make_autocast(device, use_bf16):
+                            if deterministic:
+                                m_t, v_t, hidden, raw_v_logits, _ = model.act_inference(
+                                    obs_t, mm_t, vm_t, hidden, deterministic=True
+                                )
+                                moves = m_t.cpu().numpy().astype(np.uint8)
+                                verbs = v_t.cpu().numpy().astype(np.uint8)
+                            else:
+                                mp_t, vp_t, hidden, raw_v_logits, _ = model.act_probs(
+                                    obs_t, mm_t, vm_t, hidden
+                                )
+                                mp_np = mp_t.cpu().numpy()
+                                vp_np = vp_t.cpu().numpy()
+                                moves = np.zeros((n,), dtype=np.uint8)
+                                verbs = np.zeros((n,), dtype=np.uint8)
+                                for i in alive_idx:
+                                    moves[i] = _sample_categorical(mp_np[i], ep_rngs[i])
+                                    verbs[i] = _sample_categorical(vp_np[i], ep_rngs[i])
+
+                    lv = raw_v_logits.float().cpu().numpy()[alive_idx]
+                    vm_alive = vm[alive_idx] > 0
+                    masked_lv = np.where(vm_alive, lv, -1e9)
+                    top_legal = masked_lv.max(axis=1, keepdims=True)
+                    gaps = lv - top_legal
+                    logit_sum += lv.sum(axis=0, dtype=np.float64)
+                    logit_min = np.minimum(logit_min, lv.min(axis=0))
+                    logit_gap_sum += np.where(vm_alive, gaps, 0.0).sum(axis=0, dtype=np.float64)
+                    logit_steps += len(alive_idx)
+
+                for i in alive_idx:
+                    verb_counts[int(verbs[i])] += 1
+
+                obs, mm, vm, _, dones, infos = env.step(moves, verbs, collect_infos=True)
+                for info in infos:
+                    i = int(info.get("env_idx", 0))
+                    if alive[i]:
+                        rec = dict(info)
+                        rec["seed"] = int(chunk_seeds[i])
+                        rec["tier"] = tier
+                        episodes[i] = rec
+                        alive[i] = False
+                        succeeded = bool(rec.get("won")) or bool(rec.get("escaped"))
+                        if not succeeded:
+                            failing_seeds.append(
+                                {
+                                    "tier": tier,
+                                    "seed": int(chunk_seeds[i]),
+                                    "scenario_id": int(rec.get("scenario_id", sid or 0)),
+                                    "arena_id": int(rec.get("arena_id", 0)),
+                                    "died": bool(rec.get("died", False)),
+                                    "timed_out": bool(rec.get("timed_out", False)),
+                                    "hits_taken": int(rec.get("hits_taken", 0)),
+                                    "hp_end": float(rec.get("hp_end", 0.0)),
+                                }
                             )
-                            moves = m_t.cpu().numpy().astype(np.uint8)
-                            verbs = v_t.cpu().numpy().astype(np.uint8)
-                        else:
-                            mp_t, vp_t, hidden, raw_v_logits, _ = model.act_probs(
-                                obs_t, mm_t, vm_t, hidden
-                            )
-                            mp_np = mp_t.cpu().numpy()
-                            vp_np = vp_t.cpu().numpy()
-                            moves = np.zeros((n,), dtype=np.uint8)
-                            verbs = np.zeros((n,), dtype=np.uint8)
-                            for i in alive_idx:
-                                moves[i] = _sample_categorical(mp_np[i], ep_rngs[i])
-                                verbs[i] = _sample_categorical(vp_np[i], ep_rngs[i])
 
-                lv = raw_v_logits.float().cpu().numpy()[alive_idx]
-                vm_alive = vm[alive_idx] > 0
-                masked_lv = np.where(vm_alive, lv, -1e9)
-                top_legal = masked_lv.max(axis=1, keepdims=True)
-                gaps = lv - top_legal
-                logit_sum += lv.sum(axis=0, dtype=np.float64)
-                logit_min = np.minimum(logit_min, lv.min(axis=0))
-                logit_gap_sum += np.where(vm_alive, gaps, 0.0).sum(axis=0, dtype=np.float64)
-                logit_steps += len(alive_idx)
-
-            for i in alive_idx:
-                verb_counts[int(verbs[i])] += 1
-
-            obs, mm, vm, _, dones, infos = env.step(moves, verbs, collect_infos=True)
-            for info in infos:
-                i = int(info.get("env_idx", 0))
-                if alive[i]:
-                    rec = dict(info)
-                    rec["seed"] = int(seeds[i])
-                    rec["tier"] = tier
-                    episodes[i] = rec
-                    alive[i] = False
-                    succeeded = bool(rec.get("won")) or bool(rec.get("escaped"))
-                    if not succeeded:
-                        failing_seeds.append(
-                            {
-                                "tier": tier,
-                                "seed": int(seeds[i]),
-                                "scenario_id": int(rec.get("scenario_id", 0)),
-                                "arena_id": int(rec.get("arena_id", 0)),
-                                "died": bool(rec.get("died", False)),
-                                "timed_out": bool(rec.get("timed_out", False)),
-                                "hits_taken": int(rec.get("hits_taken", 0)),
-                                "hp_end": float(rec.get("hp_end", 0.0)),
-                            }
-                        )
-
-        # Fill any unfinished slot cleanly as timeout
-        for i in range(n):
-            if episodes[i] is None:
-                episodes[i] = {
-                    "env_idx": i,
-                    "seed": int(seeds[i]),
-                    "tier": tier,
-                    "won": False,
-                    "died": False,
-                    "escaped": False,
-                    "timed_out": True,
-                    "hits_taken": 0,
-                    "hits_landed": 0,
-                    "kills": 0,
-                    "mobs_remaining": 1,
-                    "hp_end": 150.0,
-                    "dmg_taken": 0.0,
-                    "armor_lost": 0.0,
-                    "steps": max_steps,
-                    "scenario_id": 0,
-                    "arena_id": 0,
-                    "illegal_action_attempts": 0,
-                    "flags": 0,
-                }
-                failing_seeds.append(
-                    {
+            for i in range(n):
+                if episodes[i] is None:
+                    episodes[i] = {
+                        "env_idx": i,
+                        "seed": int(chunk_seeds[i]),
                         "tier": tier,
-                        "seed": int(seeds[i]),
-                        "scenario_id": 0,
-                        "arena_id": 0,
+                        "won": False,
                         "died": False,
+                        "escaped": False,
                         "timed_out": True,
                         "hits_taken": 0,
+                        "hits_landed": 0,
+                        "kills": 0,
+                        "mobs_remaining": 1,
                         "hp_end": 150.0,
+                        "dmg_taken": 0.0,
+                        "armor_lost": 0.0,
+                        "steps": max_steps,
+                        "scenario_id": int(sid or 0),
+                        "arena_id": 0,
+                        "illegal_action_attempts": 0,
+                        "flags": 0,
                     }
-                )
+                    failing_seeds.append(
+                        {
+                            "tier": tier,
+                            "seed": int(chunk_seeds[i]),
+                            "scenario_id": int(sid or 0),
+                            "arena_id": 0,
+                            "died": False,
+                            "timed_out": True,
+                            "hits_taken": 0,
+                            "hp_end": 150.0,
+                        }
+                    )
+            all_episodes.extend(e for e in episodes if e is not None)
 
     return TierEvalResult(
         tier=tier,
-        episodes=[e for e in episodes if e is not None],
+        episodes=all_episodes,
         verb_counts=verb_counts,
         verb_legal_counts=verb_legal_counts,
         logit_sum=logit_sum,
@@ -322,8 +370,15 @@ def summarize_by_key(episodes: Sequence[dict[str, Any]], key: str) -> dict[str, 
     groups: dict[str, list[dict[str, Any]]] = {}
     for e in episodes:
         raw_val = e.get(key)
-        if key == "species_id" and isinstance(raw_val, int) and 0 <= raw_val < len(SPECIES_NAMES):
-            label = SPECIES_NAMES[raw_val]
+        if key == "species_id":
+            if raw_val is None:
+                continue
+            if int(e.get("scenario_id", -1)) == 39:
+                label = "s1_engage_target_bystanders"
+            elif isinstance(raw_val, int) and 0 <= raw_val < len(SPECIES_NAMES):
+                label = SPECIES_NAMES[raw_val]
+            else:
+                label = str(raw_val)
         else:
             label = str(raw_val if raw_val is not None else "unknown")
         groups.setdefault(label, []).append(e)
@@ -425,7 +480,8 @@ def export_failing_replays(
     for item in list(failing_seeds)[:max_replays]:
         tier = str(item["tier"])
         sd = int(item["seed"])
-        cfg = _tier_sim_config(tier, split, rtt_ms)
+        sid = item.get("scenario_id")
+        cfg = _tier_sim_config(tier, split, rtt_ms, scenario_id=(int(sid) if sid is not None else None))
         cfg.record_replay = True
         replay_path = out_p / f"fail_{split}_{tier}_seed_{sd}.json"
         try:
@@ -479,13 +535,20 @@ def evaluate_policy(
     env_factory: Optional[Callable[[CombatSimConfig, int], Any]] = None,
     replay_out_dir: Optional[Path | str] = None,
     max_failing_replays: int = 8,
+    balanced: Optional[bool] = None,
 ) -> dict[str, Any]:
-    """Run stratified evaluation across all requested tiers and build complete structured report."""
+    """Run stratified evaluation across all requested tiers and build complete structured report.
+
+    When `balanced=True` (default for real Rust DLL runs), evaluates exact equal counts across
+    every scenario ID in `TIER_SCENARIO_IDS[tier]` (e.g. `4` seeds x all `40` Stage 1 scenarios = `160` eps).
+    """
     dev = torch.device(device)
     use_bf16 = configure_torch_fast(dev)
     if model is not None:
-        model = model.to(dev)
+        if next(model.parameters()).device != dev:
+            model = model.to(dev)
         model.eval()
+    use_balanced = (env_factory is None) if balanced is None else bool(balanced)
 
     if env_factory is None:
         def _default_factory(cfg: CombatSimConfig, n: int) -> CombatVecEnv:
@@ -514,6 +577,7 @@ def evaluate_policy(
             deterministic=deterministic,
             action_seed=action_seed,
             use_bf16=use_bf16,
+            balanced=use_balanced,
         )
         tier_results.append(res)
 

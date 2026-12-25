@@ -290,6 +290,7 @@ RAW_ANIM_TO_UNIFIED: dict[str, int] = {
     # 5: HIT_FLINCH
     "hit": ANIM_HIT_FLINCH,
     "hit_out": ANIM_HIT_FLINCH,
+    "stun_pre": ANIM_HIT_FLINCH,
     "stun_loop": ANIM_HIT_FLINCH,
     "stun_hit": ANIM_HIT_FLINCH,
     "stun_pst": ANIM_HIT_FLINCH,
@@ -348,7 +349,7 @@ HAZARD_PREFAB_TABLE: dict[str, tuple[int, float, bool, bool, bool]] = {
     "nightmarefissure": (HAZ_NIGHTMARE_FISSURE, 5.0, False, True, False),
     "nightmarelight": (HAZ_NIGHTMARE_FISSURE, 6.0, False, True, False),
     "spiderden": (HAZ_SPIDERWEB_ZONE, 5.0, False, False, True),
-    "spiderden_2": (HAZ_SPIDERWEB_ZONE, 7.0, False, False, True),
+    "spiderden_2": (HAZ_SPIDERWEB_ZONE, 9.0, False, False, True),
     "spiderden_3": (HAZ_SPIDERWEB_ZONE, 9.0, False, False, True),
     "spiderhole": (HAZ_SPIDERWEB_ZONE, 5.0, False, False, False),
     "dropperweb": (HAZ_SPIDERWEB_ZONE, 2.5, False, False, False),
@@ -442,6 +443,11 @@ def is_panflute_susceptible(species_id: int, ent: Optional[dict[str, Any]] = Non
         tags = _tag_set(ent)
         if bool(ent.get("vampire_bunny")) or ("vampire_bunny" in tags):
             return False
+        if species_id in (
+            SPECIES_NAME_TO_ID["bunnyman"],
+            SPECIES_NAME_TO_ID["bunnyman_beardlord"],
+        ) and (bool(ent.get("monster")) or ("monster" in tags)):
+            return False
         if species_id == SPECIES_NAME_TO_ID["unknown_other"]:
             if ent.get("sleeper") is False:
                 return False
@@ -471,8 +477,12 @@ def map_unified_anim(
     hiding = bool(e.get("hiding")) or ("hiding" in tags) or bool(e.get("shell")) or ("shell" in tags)
     sleeping = bool(e.get("sleeping")) or ("sleeping" in tags)
 
-    # Priority 1: underground burrow or shadow vanish override
-    if (invisible and a != "atk_pre") or (species_id == SPECIES_NAME_TO_ID["mole"] and noattack):
+    is_stun_anim = a in ("stun_pre", "stun_loop", "stun_hit", "stun_pst", "shock_to_stun") or a.startswith("stun")
+
+    # Priority 1: underground burrow or shadow vanish override (stunned mole on surface stays HIT_FLINCH!)
+    if (invisible and a != "atk_pre") or (
+        species_id == SPECIES_NAME_TO_ID["mole"] and noattack and not is_stun_anim
+    ):
         return ANIM_BURROW_OR_TELEPORT
 
     # Priority 2: explicit 0% DR exit states must NOT alias with armored SHELL_HIDE
@@ -559,10 +569,15 @@ def count_heal_items(items: Sequence[dict[str, Any]] | dict[str, int]) -> tuple[
         if p in EXCLUDED_HEAL_PREFABS:
             continue
         # Exclude spoiled foods (< 20% freshness -> 0 HP!) if freshness is provided
-        fresh = it.get("fresh", it.get("perish"))
+        fresh = it.get("fresh")
+        if fresh is None:
+            fresh = it.get("perish")
+        if fresh is None:
+            fresh = it.get("perish_percent")
         if fresh is not None and float(fresh) < 0.20:
             continue
-        n = max(0, int(it.get("count", it.get("stacksize", 1)) or 0))
+        raw_cnt = it.get("count") if it.get("count") is not None else it.get("stacksize")
+        n = max(0, int(1 if raw_cnt is None else raw_cnt))
         if p in QUICK_HEAL_PREFABS:
             q_cnt += n
         elif p in SLOW_HEAL_PREFABS:
@@ -591,7 +606,8 @@ def classify_hazard(ent: dict[str, Any]) -> tuple[int, float, bool, bool, bool]:
     """Classify a hazard/light/drop/obstacle dict -> `(kind_id, radius, is_damaging, is_light, is_destructible)`."""
     if ent.get("kind_id") is not None:
         kid = max(0, min(17, int(ent["kind_id"])))
-        r = float(ent.get("r", ent.get("radius", 1.5)) or 1.5)
+        raw_r = ent.get("r") if ent.get("r") is not None else ent.get("radius")
+        r = float(1.5 if raw_r is None else raw_r)
         dmg = bool(ent.get("is_damaging", kid <= 7))
         lgt = bool(ent.get("is_light_source", kid in (6, 8, 10, 11, 12)))
         dst = bool(ent.get("is_destructible", kid == HAZ_DESTRUCTIBLE_OBSTACLE))
@@ -600,10 +616,12 @@ def classify_hazard(ent: dict[str, Any]) -> tuple[int, float, bool, bool, bool]:
     pref = str(ent.get("prefab") or "").strip().lower()
     if pref in HAZARD_PREFAB_TABLE:
         kid, def_r, dmg, lgt, dst = HAZARD_PREFAB_TABLE[pref]
-        raw_r = ent.get("r", ent.get("radius"))
+        raw_r = ent.get("r") if ent.get("r") is not None else ent.get("radius")
         r = float(raw_r) if raw_r is not None else def_r
         if pref.startswith("flower_cave") and raw_r is not None:
             r = max(0.0, float(raw_r) * 0.75 - 0.5)
+        if ent.get("is_damaging") is not None:
+            dmg = bool(ent["is_damaging"])
         if ent.get("is_destructible") is not None:
             dst = bool(ent["is_destructible"])
         if ent.get("is_light_source") is not None:
@@ -727,7 +745,7 @@ def compute_rays_16(
                 n_samples = 8
                 lit_cnt = 0
                 for s in range(n_samples):
-                    d = span * (s + 0.5) / n_samples
+                    d = span * (s + 1) / float(n_samples)
                     sx, sz = px + ux * d, pz + uz * d
                     if any(math.hypot(sx - lx, sz - lz) <= lr for lx, lz, lr in lights):
                         lit_cnt += 1
@@ -892,8 +910,10 @@ class CombatFrameObsTracker:
                 self.pending_glow_eat_until_t = t + 1.5
                 self.pending_glow_is_full = pref == "wormlight"
             elif v_id == V_TOSS_TORCH:
-                tx = float(rpc.get("x", px) or px)
-                tz = float(rpc.get("z", pz) or pz)
+                raw_tx = rpc.get("x")
+                raw_tz = rpc.get("z")
+                tx = float(px if raw_tx is None else raw_tx)
+                tz = float(pz if raw_tz is None else raw_tz)
                 self.pending_toss = (tx, tz, t + 1.2, bool(torch_skill))
             elif v_id == V_PICKUP_TORCH:
                 self.pending_pickup_torch_until_t = t + 2.5
@@ -947,9 +967,19 @@ class CombatFrameObsTracker:
         # Klei SGwilson clears "busy" at F4 of dolongaction; mask build_pre/build_loop as busy!
         p_busy = raw_busy or p_crafting
         p_attacking = bool(p.get("attacking", p.get("atk", False)))
-        p_electrocuted = bool(p.get("electrocuted", False)) or p_anim in ("shock", "shock_to_stun")
-        p_frozen = bool(p.get("frozen", False)) or p_anim == "frozen"
-        p_flinching = bool(p.get("flinching", p_anim == "hit")) or p_electrocuted or p_frozen
+        p_electrocuted = bool(p.get("electrocuted", False)) or p_anim in (
+            "shock",
+            "shock_pst",
+            "shock_to_stun",
+            "electrocute",
+        )
+        p_frozen = bool(p.get("frozen", False)) or p_anim in ("frozen", "frozen_loop_pst")
+        p_flinching = (
+            bool(p.get("flinching", False))
+            or p_anim in ("hit", "hit_darkness")
+            or p_electrocuted
+            or p_frozen
+        )
 
         if p_attacking:
             self.swing_elapsed = (self.swing_elapsed + dt) if self.prev_attacking else 0.0
@@ -1019,17 +1049,20 @@ class CombatFrameObsTracker:
         has_spear = bool(_get_inv("has_spear", False)) or hands == "spear"
         has_axe = bool(_get_inv("has_axe", _get_inv("has_axe_any", False))) or (hands in AXE_PREFABS)
         has_pickaxe = bool(_get_inv("has_pickaxe", _get_inv("has_pickaxe_any", False))) or (hands in PICKAXE_PREFABS)
+        has_hammer = bool(_get_inv("has_hammer", False)) or hands == "hammer"
 
         eq_wpn_dmg = weapon_damage(hands, hands_pct if hands == "hambat" else 1.0)
         eq_wpn_pct = 1.0 if hands is None else max(0.0, min(1.0, hands_pct))
 
-        best_melee_dmg = eq_wpn_dmg if hands not in (None, "lantern") else 10.0
+        best_melee_dmg = eq_wpn_dmg if hands not in (None, "lantern", "torch") else 10.0
         if has_hambat:
             best_melee_dmg = max(best_melee_dmg, weapon_damage("hambat", hambat_fresh))
         if has_spear:
             best_melee_dmg = max(best_melee_dmg, 34.0)
         if has_axe or has_pickaxe:
             best_melee_dmg = max(best_melee_dmg, 27.2)
+        if has_hammer:
+            best_melee_dmg = max(best_melee_dmg, 17.0)
 
         has_lantern_carried = bool(_get_inv("has_lantern", _get_inv("has_lantern_carried", False))) or hands == "lantern"
         lantern_pct = float(_get_inv("lantern_pct", 0.0) or 0.0)
@@ -1117,20 +1150,21 @@ class CombatFrameObsTracker:
         target_id_set = {str(tid) for tid in raw_targets if tid is not None}
 
         flee_dx, flee_dz, has_flee = 0.0, 0.0, False
-        if goal.get("flee_dx") is not None and goal.get("flee_dz") is not None:
-            fx, fz = float(goal["flee_dx"]), float(goal["flee_dz"])
-            fn = math.hypot(fx, fz)
-            if fn > 1e-4:
-                flee_dx, flee_dz, has_flee = fx / fn, fz / fn, True
-        elif goal.get("flee_bearing") is not None:
-            fb = goal["flee_bearing"]
-            if isinstance(fb, dict) and fb.get("x") is not None and fb.get("z") is not None:
-                fx, fz = float(fb["x"]), float(fb["z"])
+        if goal.get("has_flee_bearing") is not False:
+            if goal.get("flee_dx") is not None and goal.get("flee_dz") is not None:
+                fx, fz = float(goal["flee_dx"]), float(goal["flee_dz"])
                 fn = math.hypot(fx, fz)
                 if fn > 1e-4:
                     flee_dx, flee_dz, has_flee = fx / fn, fz / fn, True
-            elif isinstance(fb, (int, float)) and not isinstance(fb, bool):
-                flee_dx, flee_dz, has_flee = math.cos(float(fb)), math.sin(float(fb)), True
+            elif goal.get("flee_bearing") is not None:
+                fb = goal["flee_bearing"]
+                if isinstance(fb, dict) and fb.get("x") is not None and fb.get("z") is not None:
+                    fx, fz = float(fb["x"]), float(fb["z"])
+                    fn = math.hypot(fx, fz)
+                    if fn > 1e-4:
+                        flee_dx, flee_dz, has_flee = fx / fn, fz / fn, True
+                elif isinstance(fb, (int, float)) and not isinstance(fb, bool):
+                    flee_dx, flee_dz, has_flee = math.cos(float(fb)), math.sin(float(fb)), True
 
         heal_allowed = bool(goal.get("heal_allowed", goal.get("allow_heal", True)))
         allow_panflute = bool(goal.get("allow_panflute", True))
@@ -1191,7 +1225,8 @@ class CombatFrameObsTracker:
             else:
                 fdot = 1.0
 
-            phys_r = float(m.get("phys_r", 0.5) or 0.5)
+            raw_pr = m.get("phys_r")
+            phys_r = float(0.5 if raw_pr is None else raw_pr)
             tags = _tag_set(m)
             is_goal_tgt = guid in target_id_set
             targeting = bool(m.get("targeting", m.get("targeting_player", False)))
@@ -1221,13 +1256,21 @@ class CombatFrameObsTracker:
             if m.get("state_elapsed") is not None:
                 state_elapsed = max(0.0, float(m["state_elapsed"]))
 
+            is_scary = bool(m.get("scarytoprey")) or ("scarytoprey" in tags)
+            is_shell = bool(m.get("shell")) or ("shell" in tags)
             is_variant = bool(
                 m.get("variant")
                 or m.get("is_variant_special")
-                or ("scarytoprey" in tags)
-                or ("shell" in tags)
-                or bool(m.get("shell"))
-                or sp_id in (8, 20, 27, 29, 31)
+                or (sp_id in (SPECIES_NAME_TO_ID["slurtle"], SPECIES_NAME_TO_ID["snurtle"]) and is_shell)
+                or (sp_id == SPECIES_NAME_TO_ID["bee"] and is_scary)
+                or (sp_id == SPECIES_NAME_TO_ID["beefalo"] and (is_scary or hostile))
+                or sp_id in (
+                    SPECIES_NAME_TO_ID["frankenpig"],
+                    SPECIES_NAME_TO_ID["bunnyman_beardlord"],
+                    SPECIES_NAME_TO_ID["knight_nightmare"],
+                    SPECIES_NAME_TO_ID["bishop_nightmare"],
+                    SPECIES_NAME_TO_ID["rook_nightmare"],
+                )
                 or pref == "mermguard"
             )
             in_melee = dist <= (WILSON_BASE_MELEE_RANGE + phys_r + 0.1)
@@ -1261,44 +1304,6 @@ class CombatFrameObsTracker:
                 }
             )
 
-            # Client-derived ROOK_CHARGE_LANE hazard (docs/COMBAT_ONTOLOGY.md §4.1)
-            if sp_id in (30, 31) and u_anim in (ANIM_WINDUP, ANIM_ATTACK_ACTIVE):
-                derived_hazards.append(
-                    {
-                        "id": f"rook_lane_{guid}",
-                        "kind_id": HAZ_ROOK_CHARGE_LANE,
-                        "x": mx + 6.0 * fcos,
-                        "z": mz + 6.0 * fsin,
-                        "vx": 16.0 * fcos,
-                        "vz": 16.0 * fsin,
-                        "r": 2.5,
-                        "is_damaging": True,
-                        "is_light_source": False,
-                        "is_active_or_landed": u_anim == ANIM_ATTACK_ACTIVE,
-                        "can_see": can_see,
-                        "is_destructible": False,
-                    }
-                )
-
-            # Client-derived burning slurtle/snurtle 8s 300-dmg explosion hazard
-            if sp_id in (21, 22) and is_burning:
-                derived_hazards.append(
-                    {
-                        "id": f"burn_shell_{guid}",
-                        "kind_id": HAZ_HOUNDFIRE_OR_FIRE,
-                        "x": mx,
-                        "z": mz,
-                        "vx": mvx,
-                        "vz": mvz,
-                        "r": 3.0,
-                        "is_damaging": True,
-                        "is_light_source": True,
-                        "is_active_or_landed": True,
-                        "can_see": can_see,
-                        "is_destructible": False,
-                    }
-                )
-
         # Detect disappeared nearby icehounds (e.g., died between snapshots)
         for old_gid, (ix, iz) in self.prev_icehounds.items():
             if old_gid not in cur_icehounds and math.hypot(ix - px, iz - pz) <= 4.0:
@@ -1322,6 +1327,44 @@ class CombatFrameObsTracker:
             )
         )
         top_mobs = mob_records[:MAX_MOBS]
+
+        # CX-26: derive ROOK_CHARGE_LANE & burning slurtle hazards strictly over admitted top_mobs[:16]
+        for m in top_mobs:
+            sp_id = m["species_id"]
+            if sp_id in (30, 31) and m["u_anim"] in (ANIM_WINDUP, ANIM_ATTACK_ACTIVE):
+                derived_hazards.append(
+                    {
+                        "id": f"rook_lane_{m['guid']}",
+                        "kind_id": HAZ_ROOK_CHARGE_LANE,
+                        "x": m["x"] + 6.0 * m["fcos"],
+                        "z": m["z"] + 6.0 * m["fsin"],
+                        "vx": 16.0 * m["fcos"],
+                        "vz": 16.0 * m["fsin"],
+                        "r": 2.5,
+                        "is_damaging": True,
+                        "is_light_source": False,
+                        "is_active_or_landed": m["u_anim"] == ANIM_ATTACK_ACTIVE,
+                        "can_see": m["can_see"],
+                        "is_destructible": False,
+                    }
+                )
+            if sp_id in (21, 22) and m["is_burning"]:
+                derived_hazards.append(
+                    {
+                        "id": f"burn_shell_{m['guid']}",
+                        "kind_id": HAZ_HOUNDFIRE_OR_FIRE,
+                        "x": m["x"],
+                        "z": m["z"],
+                        "vx": m["vx"],
+                        "vz": m["vz"],
+                        "r": 3.0,
+                        "is_damaging": True,
+                        "is_light_source": True,
+                        "is_active_or_landed": True,
+                        "can_see": m["can_see"],
+                        "is_destructible": False,
+                    }
+                )
 
         # Icehound cold chill flag
         coldness = float(p.get("coldness", 0.0) or 0.0)
@@ -1390,7 +1433,17 @@ class CombatFrameObsTracker:
                 age_secs = max(0.0, float(h["age_secs"]))
 
             can_see_h = bool(h.get("can_see", h.get("vis", True)))
-            is_active = bool(h.get("is_active_or_landed", h.get("landed", h.get("lit", True))))
+            default_active = kid not in (HAZ_BISHOP_TARGET_FX, HAZ_FALLING_DEBRIS)
+            if "is_active_or_landed" in h and h["is_active_or_landed"] is not None:
+                is_active = bool(h["is_active_or_landed"])
+            elif "active" in h and h["active"] is not None:
+                is_active = bool(h["active"])
+            elif "landed" in h and h["landed"] is not None:
+                is_active = bool(h["landed"])
+            elif "lit" in h and h["lit"] is not None:
+                is_active = bool(h["lit"])
+            else:
+                is_active = default_active
             if kid == HAZ_DROPPED_LANTERN:
                 has_ground_lantern_any = True
                 is_lgt = is_active and rad > 0.2
@@ -1493,9 +1546,9 @@ class CombatFrameObsTracker:
         obs = np.zeros((OBS_DIM,), dtype=np.float32)
 
         # Block 1: self_state[60] (offsets 0..60)
-        obs[SELF_OFFSET + 0] = hp / WILSON_MAX_HP
-        obs[SELF_OFFSET + 1] = hun / WILSON_MAX_HUNGER
-        obs[SELF_OFFSET + 2] = san / WILSON_MAX_SANITY
+        obs[SELF_OFFSET + 0] = max(0.0, min(1.0, hp / WILSON_MAX_HP))
+        obs[SELF_OFFSET + 1] = max(0.0, min(1.0, hun / WILSON_MAX_HUNGER))
+        obs[SELF_OFFSET + 2] = max(0.0, min(1.0, san / WILSON_MAX_SANITY))
         obs[SELF_OFFSET + 3] = max(-1.0, min(1.0, pvx / 8.0))
         obs[SELF_OFFSET + 4] = max(-1.0, min(1.0, pvz / 8.0))
         obs[SELF_OFFSET + 5] = math.cos(p_rot_rad)
@@ -1514,27 +1567,27 @@ class CombatFrameObsTracker:
         obs[SELF_OFFSET + 18] = max(0.0, min(1.0, self.dark_elapsed / 10.0))
         obs[SELF_OFFSET + 19] = 1.0 if taking_fire_dmg else 0.0
         obs[SELF_OFFSET + 20 + hands_category_index(hands)] = 1.0
-        obs[SELF_OFFSET + 28] = eq_wpn_dmg / 60.0
+        obs[SELF_OFFSET + 28] = max(0.0, min(2.0, eq_wpn_dmg / 60.0))
         obs[SELF_OFFSET + 29] = eq_wpn_pct
         obs[SELF_OFFSET + 30] = max(0.0, min(1.0, head_pct))
         obs[SELF_OFFSET + 31] = max(0.0, min(1.0, body_pct))
         obs[SELF_OFFSET + 32] = 1.0 if slurper_on_head else 0.0
         obs[SELF_OFFSET + 33] = 1.0 if wearing_backpack else 0.0
-        obs[SELF_OFFSET + 34] = best_melee_dmg / 60.0
+        obs[SELF_OFFSET + 34] = max(0.0, min(2.0, best_melee_dmg / 60.0))
         obs[SELF_OFFSET + 35] = max(0.0, min(1.0, hambat_fresh)) if has_hambat else 0.0
         obs[SELF_OFFSET + 36] = 1.0 if has_spear else 0.0
         obs[SELF_OFFSET + 37] = 1.0 if has_axe else 0.0
         obs[SELF_OFFSET + 38] = 1.0 if has_pickaxe else 0.0
         obs[SELF_OFFSET + 39] = 1.0 if has_lantern_carried else 0.0
         obs[SELF_OFFSET + 40] = max(0.0, min(1.0, lantern_pct))
-        obs[SELF_OFFSET + 41] = torch_cnt / 4.0
-        obs[SELF_OFFSET + 42] = spare_hats / 4.0
-        obs[SELF_OFFSET + 43] = spare_armorwood / 4.0
-        obs[SELF_OFFSET + 44] = panflute_uses / 10.0
-        obs[SELF_OFFSET + 45] = quick_heal_cnt / 10.0
-        obs[SELF_OFFSET + 46] = slow_heal_cnt / 10.0
-        obs[SELF_OFFSET + 47] = glow_cnt / 4.0
-        obs[SELF_OFFSET + 48] = bulb_cnt / 20.0
+        obs[SELF_OFFSET + 41] = max(0.0, min(2.0, torch_cnt / 4.0))
+        obs[SELF_OFFSET + 42] = max(0.0, min(2.0, spare_hats / 4.0))
+        obs[SELF_OFFSET + 43] = max(0.0, min(2.0, spare_armorwood / 4.0))
+        obs[SELF_OFFSET + 44] = max(0.0, min(1.0, panflute_uses / 10.0))
+        obs[SELF_OFFSET + 45] = max(0.0, min(2.0, quick_heal_cnt / 10.0))
+        obs[SELF_OFFSET + 46] = max(0.0, min(2.0, slow_heal_cnt / 10.0))
+        obs[SELF_OFFSET + 47] = max(0.0, min(2.0, glow_cnt / 4.0))
+        obs[SELF_OFFSET + 48] = max(0.0, min(2.0, bulb_cnt / 20.0))
         obs[SELF_OFFSET + 49] = 1.0 if can_craft_torch else 0.0
         obs[SELF_OFFSET + 50] = 1.0 if can_craft_hat else 0.0
         obs[SELF_OFFSET + 51] = 1.0 if can_craft_armorwood else 0.0
@@ -1599,7 +1652,7 @@ class CombatFrameObsTracker:
             obs[b + 4] = h["dist"] / 25.0
             obs[b + 5] = max(-1.0, min(1.0, h["vx"] / 30.0))
             obs[b + 6] = max(-1.0, min(1.0, h["vz"] / 30.0))
-            obs[b + 7] = h["r"] / 10.0
+            obs[b + 7] = max(0.0, min(2.0, h["r"] / 10.0))
             obs[b + 8] = 1.0 if h["is_damaging"] else 0.0
             obs[b + 9] = 1.0 if h["is_light_source"] else 0.0
             obs[b + 10] = 1.0 if h["is_interactable"] else 0.0
@@ -1614,13 +1667,23 @@ class CombatFrameObsTracker:
         if live_rays is not None:
             rays = live_rays
         else:
-            holding_lit = (hands == "lantern" and lantern_pct > 0.0) or (hands == "torch" and torch_cnt > 0)
+            holding_lit = (hands == "lantern" and lantern_pct > 0.0) or (
+                hands == "torch" and torch_cnt > 0 and hands_pct > 0.0
+            )
+            ray_lights = list(lights_for_rays)
+            if not holding_lit:
+                if slurper_on_head:
+                    ray_lights.append((px, pz, 3.0))
+                if self.glow_rem > 0.0:
+                    glow_r = GLOWBERRY_MAX_RADIUS * max(0.0, min(1.0, self.glow_rem / GLOWBERRY_DURATION_SECS))
+                    if glow_r > 0.0:
+                        ray_lights.append((px, pz, glow_r))
             rays = compute_rays_16(
                 px,
                 pz,
                 solid_obstacles=solid_obstacles_for_rays,
                 web_zones=web_zones_for_rays,
-                lights=lights_for_rays,
+                lights=ray_lights,
                 on_web_now=on_web,
                 always_lit=(not needs_light) or holding_lit,
             )
@@ -1689,12 +1752,14 @@ class CombatFrameObsTracker:
                 vmask[V_EAT_HEAL_MEAT] = 1
 
             # Pan Flute: MUST check explicit species susceptibility (`frankenpig` excluded!)
-            if can_item and allow_panflute and panflute_uses > 0:
+            # Build 768999 SGwilson.lua:9288,10801: `attack` state lacks `"busy"`, so PLAY_PANFLUTE cancels swing (`can_inst`).
+            # CX-26: evaluate over admitted visible mob slots (`top_mobs[:16]`).
+            if can_inst and allow_panflute and panflute_uses > 0:
                 has_sleepable_mob = any(
                     (not m["is_sleeping"])
                     and m["dist"] <= PANFLUTE_RANGE
                     and is_panflute_susceptible(m["species_id"], m["ent"])
-                    for m in mob_records
+                    for m in top_mobs
                 )
                 if has_sleepable_mob:
                     vmask[V_PLAY_PANFLUTE] = 1

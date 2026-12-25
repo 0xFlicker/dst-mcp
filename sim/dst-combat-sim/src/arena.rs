@@ -658,6 +658,8 @@ pub struct ArenaState {
     pub nightmare_wild: bool,
     /// Total obstacles destroyed this episode (for Truth Gate / metrics).
     pub obstacles_shattered: u32,
+    /// CX-05 (`prefabs/rook.lua:77-93`): 2-frame deferred workable shatter `(obs_idx, rem_ticks)`.
+    pub pending_shatters: Vec<(usize, u8)>,
 }
 
 impl ArenaState {
@@ -672,6 +674,25 @@ impl ArenaState {
             night_start_tick: None,
             nightmare_wild: false,
             obstacles_shattered: 0,
+            pending_shatters: Vec::new(),
+        }
+    }
+
+    pub fn tick_pending_shatters(&mut self) {
+        if self.pending_shatters.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.pending_shatters.len() {
+            if self.pending_shatters[i].1 > 0 {
+                self.pending_shatters[i].1 -= 1;
+            }
+            if self.pending_shatters[i].1 == 0 {
+                let (obs_idx, _) = self.pending_shatters.swap_remove(i);
+                self.destroy_obstacle(obs_idx);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -884,7 +905,8 @@ impl ArenaState {
         (nx, nz)
     }
 
-    /// Rook charge collision against obstacles: shatters `OBS_FLAG_DESTRUCTIBLE` when moving fast,
+    /// Rook charge collision against obstacles: queues 2-frame deferred shatter on `OBS_FLAG_DESTRUCTIBLE`
+    /// when `speed^2 >= 42` (`>= ROOK_DESTROY_MIN_SPEED`) with exact `o.radius + rook_r` (`CX-05`: no `+0.25u` padding!),
     /// and returns `true` if the Rook slammed into a non-destructible `OBS_FLAG_CHARGE_BARRIER`!
     pub fn rook_charge_obstacles(&mut self, rx: f32, rz: f32, rook_r: f32, speed: f32) -> bool {
         let mut hit_barrier = false;
@@ -898,12 +920,14 @@ impl ArenaState {
             if (o.flags & OBS_FLAG_NON_SOLID) != 0 {
                 continue;
             }
-            let rr = o.radius + rook_r + 0.25;
+            let rr = o.radius + rook_r;
             if dist_sq(rx, rz, o.x, o.z) <= rr * rr {
                 if (o.flags & OBS_FLAG_DESTRUCTIBLE) != 0
-                    && speed >= crate::config::ROOK_DESTROY_MIN_SPEED
+                    && speed * speed >= 42.0
                 {
-                    self.destroy_obstacle(i);
+                    if !self.pending_shatters.iter().any(|&(idx, _)| idx == i) {
+                        self.pending_shatters.push((i, 2));
+                    }
                 } else if (o.flags & OBS_FLAG_CHARGE_BARRIER) != 0 {
                     hit_barrier = true;
                 }
@@ -921,12 +945,15 @@ impl ArenaState {
         px: f32,
         pz: f32,
         player_lit_r: f32,
+        holding_lit_hand: bool,
         dynamic_lights: &[(f32, f32, f32)],
     ) -> [[f32; 4]; NUM_RAYS] {
         let mut out = [[0.0f32; 4]; NUM_RAYS];
         let obs = self.obstacles();
         let start_on_web = self.is_on_web(px, pz);
-        let full_day_light = !self.needs_light || player_lit_r >= RAY_LIGHT_DIST;
+        // P0-1 exact 1:1 parity with `dataset.py:1624` and `mod/modmain.lua:5982`:
+        // holding a lit hand light (torch or lantern) guarantees light everywhere (`light_cov = 1.0`).
+        let full_day_light = !self.needs_light || holding_lit_hand || player_lit_r >= RAY_LIGHT_DIST;
 
         for (i, &(dx, dz)) in COMPASS_16.iter().enumerate() {
             // 1. Ground passability ray march (`0.5u` step + 2-step binary refine to `0.125u`).

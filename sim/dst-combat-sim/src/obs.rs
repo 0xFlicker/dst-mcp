@@ -369,6 +369,11 @@ pub fn build_obs(
             ProjectileKind::SpitterSpit => HazardKind::SpitterSpit,
             ProjectileKind::MonkeyPoop => HazardKind::MonkeyPoop,
         };
+        // CX-26: spitter spit visible age starts at 0.0 on reveal (never leaks 2.5f hidden flight!)
+        let vis_age = match pr.kind {
+            ProjectileKind::SpitterSpit => (pr.age_secs - 2.5 * DT).max(0.0),
+            ProjectileKind::MonkeyPoop => pr.age_secs,
+        };
         push_haz(HazardCandidate {
             tier: kind.priority_tier(),
             dist: d,
@@ -383,7 +388,7 @@ pub fn build_obs(
             is_light_source: false,
             is_interactable: false,
             is_active_or_landed: true,
-            age_secs: pr.age_secs,
+            age_secs: vis_age,
             can_see: true,
             is_destructible: false,
         });
@@ -438,7 +443,7 @@ pub fn build_obs(
             is_damaging: true,
             is_light_source: false,
             is_interactable: false,
-            is_active_or_landed: true,
+            is_active_or_landed: false, // P0-3: telegraph (`0.0`), matching `modmain.lua:5792` & `dataset.py:1393`!
             age_secs: br.age_secs,
             can_see: true,
             is_destructible: false,
@@ -471,8 +476,9 @@ pub fn build_obs(
             is_destructible: false,
         });
     }
-    // Tier 0: Client-derived `ROOK_CHARGE_LANE` from any visible rook in `WINDUP` (`paw_loop`) or `ATTACK_ACTIVE` (`atk`)!
-    for m in mobs {
+    // Tier 0: Client-derived `ROOK_CHARGE_LANE` strictly from ADMITTED visible rooks (`CX-26`!)
+    for slot in 0..meta.slot_count {
+        let m = &mobs[meta.slot_mob_idx[slot] as usize];
         if !m.alive() || !matches!(m.species, SpeciesId::Rook | SpeciesId::RookNightmare) {
             continue;
         }
@@ -524,7 +530,7 @@ pub fn build_obs(
                 is_damaging: true,
                 is_light_source: false,
                 is_interactable: false,
-                is_active_or_landed: true,
+                is_active_or_landed: false, // P0-3: unlanded warning shadow (`0.0`), matching `modmain.lua:5800`!
                 age_secs: fd.age_secs,
                 can_see: true,
                 is_destructible: false,
@@ -787,7 +793,15 @@ pub fn build_obs(
     // =========================================================================
     // Block 5: `rays_16[16][4]` (Offsets `776..840`)
     // =========================================================================
-    let rays16 = arena.compute_rays16(px, pz, player.personal_light_radius(), dyn_lights);
+    let holding_lit_hand = (player.hands == WeaponKind::Lantern && player.lantern_fuel > 0.0)
+        || (player.hands == WeaponKind::Torch && player.active_torch_fuel() > 0.0);
+    let rays16 = arena.compute_rays16(
+        px,
+        pz,
+        player.personal_light_radius(),
+        holding_lit_hand,
+        dyn_lights,
+    );
     meta.rays16 = rays16;
     for i in 0..NUM_RAYS {
         let base = OFF_RAYS + i * RAY_FEAT_DIM;
@@ -888,13 +902,18 @@ pub fn build_action_mask(
     verb_ok[19] = item_ok && goal.heal_allowed && player.hp < 148.0 && player.slow_heal_cnt() > 0;
 
     // 20: PLAY_PANFLUTE — MUST check explicit species immunity table (excludes `frankenpig`!)
-    let has_susceptible_awake = mobs.iter().any(|m| {
+    // Exact `SGwilson.lua:9288`: `"attack"` lacks `"busy"`, so `PLAY_PANFLUTE` is legal while
+    // `swing_active` (`not_busy`, canceling the swing cleanly via `exit_swing()`).
+    // CX-26: evaluate over admitted visible mob slots (`meta.slot_mob_idx[0..slot_count]`).
+    let has_susceptible_awake = (0..meta.slot_count).any(|slot| {
+        let m = &mobs[meta.slot_mob_idx[slot] as usize];
         m.alive()
             && !m.is_sleeping_tag
+            && !m.has_nosleep_tag()
             && !m.species.is_panflute_immune()
             && dist(player.x, player.z, m.x, m.z) <= PANFLUTE_RANGE
     });
-    verb_ok[20] = item_ok && goal.allow_panflute && player.panflute_uses > 0 && has_susceptible_awake;
+    verb_ok[20] = not_busy && goal.allow_panflute && player.panflute_uses > 0 && has_susceptible_awake;
 
     // 21..=23: In-combat crafting
     verb_ok[21] = item_ok && goal.allow_incombat_craft && player.can_craft_torch();

@@ -750,7 +750,7 @@ pub fn build_scenario(
             goal.max_ticks = 45 * TICK_RATE_HZ;
             let ((px, pz), _) = pick_player_and_mob_spots(&arena, 1, 5.0, 10.0, rng);
             // Pick the longest open compass ray as the valid escape exit bearing!
-            let rays = arena.compute_rays16(px, pz, 12.0, &[]);
+            let rays = arena.compute_rays16(px, pz, 12.0, true, &[]);
             let mut best_i = 0usize;
             let mut best_clr = -1.0f32;
             for (i, r) in rays.iter().enumerate() {
@@ -935,7 +935,7 @@ pub fn build_scenario(
             goal.has_flee_bearing = true;
             goal.max_ticks = 45 * TICK_RATE_HZ;
             let ((px, pz), _) = pick_player_and_mob_spots(&arena, 1, 5.0, 10.0, rng);
-            let rays = arena.compute_rays16(px, pz, 12.0, &[]);
+            let rays = arena.compute_rays16(px, pz, 12.0, true, &[]);
             let mut best_i = 0usize;
             let mut best_clr = -1.0f32;
             for (i, r) in rays.iter().enumerate() {

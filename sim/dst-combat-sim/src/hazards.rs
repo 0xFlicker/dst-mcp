@@ -38,9 +38,12 @@ pub struct Projectile {
 #[derive(Clone, Debug)]
 pub struct HornPincer {
     pub id: u32,
+    pub pair_id: u32,
     pub owner_id: u32,
     pub x: f32,
     pub z: f32,
+    pub collision_x: f32,
+    pub collision_z: f32,
     pub dir_x: f32,
     pub dir_z: f32,
     pub speed: f32,
@@ -48,7 +51,7 @@ pub struct HornPincer {
     pub age_secs: f32,
     pub damage: f32,
     pub hit_player: bool,
-    pub post_ticks: u32, // 20f `horn_atk_pst` after meeting partner
+    pub post_ticks: u32, // 20f `horn_atk_pst` after reaching fixed center (`d² < 3.0`)
     pub clashing: bool,
     pub alive: bool,
 }
@@ -73,9 +76,9 @@ pub struct BishopBlast {
     pub z: f32,
     pub age_secs: f32,
     pub active_ticks: u32, // Lingers active for `BISHOP_BLAST_ACTIVE_TICKS = 18` frames!
-    pub total_ticks: u32,  // Visual fade (`25f` crackle_hit)
+    pub total_ticks: u32,  // Visual fade (`27f` crackle_hit, `CX-17`)
     pub hit_player: bool,
-    pub hit_mobs: [u32; 8],
+    pub hit_mobs: [u32; 32], // CX-17: 32-slot zero-alloc ledger (covers all mobs in any pack!)
     pub hit_mob_cnt: usize,
     pub alive: bool,
 }
@@ -139,7 +142,9 @@ pub enum GearItem {
     Armorwood { durability: f32 },
     Backpack,
     Weapon { kind: WeaponKind, uses_or_fresh: f32 },
-    StolenSupply { is_quick_heal: bool },
+    Trailmix,
+    Perogies,
+    CutGrass,
 }
 
 #[derive(Clone, Debug)]
@@ -204,7 +209,8 @@ impl HazardWorld {
             vz: (dz / d) * SPITTER_SPIT_SPEED,
             hitdist: SPITTER_SPIT_HITDIST,
             damage: 20.0,
-            max_range: 28.0,
+            // CX-21 (`spider_web_spit.lua:65-72`): normal spit sets NO max range (only stuck/overshoot)!
+            max_range: f32::INFINITY,
             hidden_rem: 2.5 * DT,
             age_secs: 0.0,
             stuck_secs: 0.0,
@@ -239,21 +245,26 @@ impl HazardWorld {
         });
     }
 
-    /// Spawn two opposite `ruinsnightmare_horn_attack` pincers `10u` from target along a 45°-quantized axis.
+    /// Spawn two opposite `ruinsnightmare_horn_attack` pincers `10u` from fixed center `(tx, tz)`
+    /// along a 45°-quantized axis (`CX-08`: each stores `collision_x/z` & partner `pair_id`).
     pub fn spawn_ruinsnightmare_pincers(&mut self, owner_id: u32, tx: f32, tz: f32, rng: &mut Rng) {
         let axis_idx = rng.range_u32(4); // 0, 45, 90, 135 degrees
         let ang = (axis_idx as f32) * std::f32::consts::FRAC_PI_4;
         let ca = ang.cos();
         let sa = ang.sin();
-        for &sign in &[1.0f32, -1.0f32] {
+        let id_a = self.alloc_id();
+        let id_b = self.alloc_id();
+        for &(sign, my_id, other_id) in &[(1.0f32, id_a, id_b), (-1.0f32, id_b, id_a)] {
             let sx = tx + ca * HORN_PINCER_SPAWN_DIST * sign;
             let sz = tz + sa * HORN_PINCER_SPAWN_DIST * sign;
-            let id = self.alloc_id();
             self.horn_pincers.push(HornPincer {
-                id,
+                id: my_id,
+                pair_id: other_id,
                 owner_id,
                 x: sx,
                 z: sz,
+                collision_x: tx,
+                collision_z: tz,
                 dir_x: -ca * sign,
                 dir_z: -sa * sign,
                 speed: 5.5,
@@ -310,20 +321,22 @@ impl HazardWorld {
             z,
             age_secs: 0.0,
             active_ticks: BISHOP_BLAST_ACTIVE_TICKS,
-            total_ticks: 25,
+            total_ticks: 27,
             hit_player: false,
-            hit_mobs: [0; 8],
+            hit_mobs: [0; 32],
             hit_mob_cnt: 0,
             alive: true,
         });
     }
 
     /// Spawn `3x houndfire` on `firehound` death (`6..12s`, `3.0u`, `6.0..9.5 DPS` each).
+    /// CX-09 (`propagator.lua:94`): first pulse arrives at `0.5 + U(0, 0.67) s` (`15..35t`), then every `0.5 s` (`15t`).
     pub fn spawn_firehound_fires(&mut self, cx: f32, cz: f32, rng: &mut Rng) {
         for _ in 0..FIREHOUND_FIRE_COUNT {
             let ang = rng.range_f32(0.0, std::f32::consts::TAU);
             let r = rng.range_f32(0.3, 1.4);
             let id = self.alloc_id();
+            let first_pulse = ((0.5 + rng.range_f32(0.0, 0.67)) * (TICK_RATE_HZ as f32)).round() as u32;
             self.fires.push(HoundFire {
                 id,
                 x: cx + ang.cos() * r,
@@ -331,7 +344,7 @@ impl HazardWorld {
                 dps: rng.range_f32(6.0, 9.5),
                 rem_secs: rng.range_f32(6.0, 12.0),
                 age_secs: 0.0,
-                pulse_ticks: 1 + rng.range_u32(15),
+                pulse_ticks: first_pulse.max(15),
                 alive: true,
             });
         }
@@ -416,6 +429,34 @@ impl HazardWorld {
             .any(|gt| gt.landed && gt.fuel > 0.0 && dist_sq(x, z, gt.x, gt.z) <= r2)
     }
 
+    pub fn nearest_landed_torch(&self, x: f32, z: f32, max_d: f32) -> Option<(u32, f32, f32)> {
+        let mut best: Option<(u32, f32, f32)> = None;
+        let mut best_d2 = max_d * max_d;
+        for gt in &self.ground_torches {
+            if !gt.landed || gt.fuel <= 0.0 {
+                continue;
+            }
+            let d2 = dist_sq(x, z, gt.x, gt.z);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best = Some((gt.id, gt.x, gt.z));
+            }
+        }
+        best
+    }
+
+    pub fn take_landed_torch_by_id(&mut self, id: u32, x: f32, z: f32, max_d: f32) -> Option<f32> {
+        let r2 = max_d * max_d;
+        if let Some(i) = self
+            .ground_torches
+            .iter()
+            .position(|gt| gt.id == id && gt.landed && gt.fuel > 0.0 && dist_sq(x, z, gt.x, gt.z) <= r2)
+        {
+            return Some(self.ground_torches.remove(i).fuel);
+        }
+        None
+    }
+
     pub fn take_nearest_landed_torch(&mut self, x: f32, z: f32, max_d: f32) -> Option<f32> {
         let mut best_i = None;
         let mut best_d2 = max_d * max_d;
@@ -437,6 +478,31 @@ impl HazardWorld {
         self.dropped_gear
             .iter()
             .any(|g| dist_sq(x, z, g.x, g.z) <= r2)
+    }
+
+    pub fn nearest_gear(&self, x: f32, z: f32, max_d: f32) -> Option<(u32, f32, f32)> {
+        let mut best: Option<(u32, f32, f32)> = None;
+        let mut best_d2 = max_d * max_d;
+        for g in &self.dropped_gear {
+            let d2 = dist_sq(x, z, g.x, g.z);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best = Some((g.id, g.x, g.z));
+            }
+        }
+        best
+    }
+
+    pub fn take_gear_by_id(&mut self, id: u32, x: f32, z: f32, max_d: f32) -> Option<GearItem> {
+        let r2 = max_d * max_d;
+        if let Some(i) = self
+            .dropped_gear
+            .iter()
+            .position(|g| g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
+        {
+            return Some(self.dropped_gear.remove(i).item);
+        }
+        None
     }
 
     pub fn take_nearest_gear(&mut self, x: f32, z: f32, max_d: f32) -> Option<GearItem> {

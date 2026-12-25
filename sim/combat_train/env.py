@@ -164,9 +164,10 @@ class CombatSimConfig:
     rtt_min_ms: float = 120.0
     rtt_max_ms: float = 260.0
     max_steps: int = 1800
-    heal_allowed: bool = True
-    allow_panflute: bool = True
-    allow_incombat_craft: bool = True
+    heal_allowed: Optional[bool] = None
+    allow_panflute: Optional[bool] = None
+    allow_incombat_craft: Optional[bool] = None
+    scenario_id: Optional[int] = None
     scenario_filter: Optional[str] = None
     species_filter: Optional[int] = None
     goal_mode_override: Optional[int] = None

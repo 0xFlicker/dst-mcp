@@ -44,9 +44,11 @@ impl WeaponKind {
         }
     }
 
+    /// P1-9 (`SGwilson.lua:10942`, `mininglantern.lua:247`): `lantern` carries `"light"` tag ->
+    /// `13t` swing cadence (`atk_pre`+`atk`), NOT `24t` unarmed `punch`! Only `None` uses `24t`.
     #[inline]
     pub fn is_armed_melee(self) -> bool {
-        !matches!(self, Self::None | Self::Lantern)
+        !matches!(self, Self::None)
     }
 
     pub fn prefab(self) -> Option<&'static str> {
@@ -92,8 +94,12 @@ pub enum ShortActionKind {
         prev_hands: WeaponKind,
         released: bool,
     },
-    PickupTorch,
-    PickupGroundGear,
+    PickupTorch {
+        target_id: u32,
+    },
+    PickupGroundGear {
+        target_id: u32,
+    },
     /// Klei `DoDirectWalking` called `ClearBufferedAction()` during `doshortaction` F0..5.
     Cancelled,
 }
@@ -246,19 +252,24 @@ pub struct Player {
 
     pub swing_active: bool,
     pub swing_ticks: u32,
-    pub swing_total_ticks: u32, // 13 armed / 24 unarmed-or-lantern
+    pub swing_total_ticks: u32, // 13 armed / 24 unarmed
     pub swing_hit_done: bool,
     pub swing_target_guid: u32,
     pub chain_armed: bool,
     pub next_swing_target_guid: u32,
     pub swing_cd: f32,
+    /// Exact integer tick deadline (`cur_tick + 12`) eliminating same-tick `-1t` loss & `f32` drift (`CX-25a`).
+    pub attack_ready_tick: u64,
     pub last_combat_target_guid: u32,
     pub last_start_attack_rem: f32,
+    pub last_start_attack_tick: u64,
 
     // Busy / Stun / Action timers (30 Hz ticks)
     pub flinch_ticks: u32,
-    pub electrocute_ticks: u32, // 24t (0.8s)
-    pub frozen_ticks: u32,      // 90t (3.0s)
+    pub electrocute_ticks: u32, // 20t (0.667s)
+    pub electrocute_immune_until_tick: u64, // CX-22: prevents instant re-trigger during noelectrocute
+    pub last_stun_tick: u64, // CX-22: `PLAYERSTUNLOCK.RARELY` (1.5s = 45t) for bees
+    pub frozen_ticks: u32,      // 180t (6.0s)
     pub craft_kind: Option<CraftKind>,
     pub craft_ticks: u32, // 30t dolongaction
     pub eat_kind: Option<EatKind>,
@@ -269,14 +280,18 @@ pub struct Player {
     pub panflute_ticks: u32, // 1..=52 (F30 pulse, F52 busy clear)
     pub panflute_pulsed: bool,
 
-    // Armor & Head Slurper
+    // Armor & Head Slurper (`CX-10`: spare durabilities preserved; `CX-02`: slurper identity & CD preserved!)
     pub head_durability: f32,
     pub spare_hats: u32,
+    pub spare_hat_durs: Vec<f32>,
     pub body_durability: f32,
     pub spare_armorwood: u32,
+    pub spare_armorwood_durs: Vec<f32>,
     pub wearing_backpack: bool,
     pub slurper_on_head: bool,
+    pub slurper_mob_id: u32,
     pub slurper_hp: f32,
+    pub slurper_saved_cd: f32,
     pub slurper_drain_ticks: u32,
 
     // Light inventory & state
@@ -321,6 +336,10 @@ pub struct Player {
     pub taking_fire_dmg: bool,
     pub fire_exposure_secs: f32,
     pub fire_cooldown_secs: f32,
+    pub fire_start_tick: u64,
+    pub last_fire_tick: u64,
+    pub fire_dmg_in_window: f32,
+    pub fire_cap_reset_tick: u64,
 
     // Metrics
     pub total_dmg_taken: f32,
@@ -385,10 +404,14 @@ impl Player {
             chain_armed: false,
             next_swing_target_guid: 0,
             swing_cd: 0.0,
+            attack_ready_tick: 0,
             last_combat_target_guid: 0,
             last_start_attack_rem: 0.0,
+            last_start_attack_tick: 0,
             flinch_ticks: 0,
             electrocute_ticks: 0,
+            electrocute_immune_until_tick: 0,
+            last_stun_tick: 0,
             frozen_ticks: 0,
             craft_kind: None,
             craft_ticks: 0,
@@ -401,11 +424,15 @@ impl Player {
             panflute_pulsed: false,
             head_durability: kit.head_pct.clamp(0.0, 1.0) * ARMOR_DURABILITY,
             spare_hats: kit.spare_hats,
+            spare_hat_durs: vec![ARMOR_DURABILITY; kit.spare_hats as usize],
             body_durability: body_dur,
             spare_armorwood: kit.spare_armorwood,
+            spare_armorwood_durs: vec![ARMOR_DURABILITY; kit.spare_armorwood as usize],
             wearing_backpack: kit.wearing_backpack && body_dur <= 0.0,
             slurper_on_head: false,
+            slurper_mob_id: 0,
             slurper_hp: 200.0,
+            slurper_saved_cd: 0.0,
             slurper_drain_ticks: 0,
             has_lantern_carried: kit.has_lantern_carried,
             lantern_fuel: kit.lantern_pct.clamp(0.0, 1.0) * LANTERN_FULL_SECS,
@@ -444,6 +471,10 @@ impl Player {
             taking_fire_dmg: false,
             fire_exposure_secs: 0.0,
             fire_cooldown_secs: 0.0,
+            fire_start_tick: 0,
+            last_fire_tick: 0,
+            fire_dmg_in_window: 0.0,
+            fire_cap_reset_tick: 0,
             total_dmg_taken: 0.0,
             total_armor_lost: 0.0,
             hits_taken: 0,
@@ -465,9 +496,10 @@ impl Player {
             || self.panflute_ticks > 0
     }
 
-    /// True if Wilson is locked from moving (`flinch`, `electrocuted`, `frozen`, `eat`, `panflute`, `short_action`).
-    /// NOTE: `craft_kind` (`build_pre`/`build_loop`) clears server `"busy"` at F4, so movement IS
-    /// allowed during craft (canceling the craft cleanly for emergency dodges!).
+    /// True if Wilson is locked from moving (`flinch`, `electrocuted`, `frozen`, `eat`, `panflute`,
+    /// `short_action`, or `dolongaction` F0..3 `"busy"` before F4 busy-clear!).
+    /// P0-4 (`SGwilson.lua:8364-8398`): `dolongaction` removes `"busy"` at `4 * FRAMES` (F4), so
+    /// F0..3 (`craft_ticks > CRAFT_TICKS - 4`) root Wilson and walk-cancel works ONLY on F4..29!
     #[inline]
     pub fn is_move_locked(&self) -> bool {
         self.flinch_ticks > 0
@@ -476,6 +508,7 @@ impl Player {
             || self.eat_kind.is_some()
             || self.panflute_ticks > 0
             || self.short_action.is_some()
+            || (self.craft_kind.is_some() && self.craft_ticks > (CRAFT_TICKS - 4))
     }
 
     #[inline]
@@ -740,10 +773,69 @@ impl Player {
         false
     }
 
+    /// Synchronize `spare_hats` & `spare_armorwood` counts with their exact durability bags (`CX-10`).
+    #[inline]
+    pub fn sync_spare_armor_counts(&mut self) {
+        self.spare_hats = self.spare_hat_durs.len() as u32;
+        self.spare_armorwood = self.spare_armorwood_durs.len() as u32;
+    }
+
+    /// Push a spare hat with its exact durability and adjust free slots (`CX-10`).
+    pub fn push_spare_hat(&mut self, dur: f32) {
+        self.spare_hat_durs.push(dur.clamp(0.01, ARMOR_DURABILITY));
+        self.spare_hats = self.spare_hat_durs.len() as u32;
+        self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+    }
+
+    /// Pop the highest-durability spare hat (`CX-10`).
+    pub fn pop_best_spare_hat(&mut self) -> Option<f32> {
+        if self.spare_hat_durs.is_empty() && self.spare_hats > 0 {
+            self.spare_hat_durs = vec![ARMOR_DURABILITY; self.spare_hats as usize];
+        }
+        let (idx, _) = self
+            .spare_hat_durs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))?;
+        let d = self.spare_hat_durs.swap_remove(idx);
+        self.spare_hats = self.spare_hat_durs.len() as u32;
+        self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+        Some(d)
+    }
+
+    /// Push a spare armorwood with its exact durability and adjust free slots (`CX-10`).
+    pub fn push_spare_armorwood(&mut self, dur: f32) {
+        self.spare_armorwood_durs.push(dur.clamp(0.01, ARMOR_DURABILITY));
+        self.spare_armorwood = self.spare_armorwood_durs.len() as u32;
+        self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+    }
+
+    /// Pop the highest-durability spare armorwood (`CX-10`).
+    pub fn pop_best_spare_armorwood(&mut self) -> Option<f32> {
+        if self.spare_armorwood_durs.is_empty() && self.spare_armorwood > 0 {
+            self.spare_armorwood_durs = vec![ARMOR_DURABILITY; self.spare_armorwood as usize];
+        }
+        let (idx, _) = self
+            .spare_armorwood_durs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))?;
+        let d = self.spare_armorwood_durs.swap_remove(idx);
+        self.spare_armorwood = self.spare_armorwood_durs.len() as u32;
+        self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+        Some(d)
+    }
+
+    #[inline]
+    pub fn can_attack_now(&self, cur_tick: u64) -> bool {
+        cur_tick >= self.attack_ready_tick && self.swing_cd <= 0.0
+    }
+
     /// Exit active swing (Frame 0..7 invokes `CancelAttack` -> refunds `swing_cd = 0.0`).
     pub fn exit_swing(&mut self) {
         if self.swing_active && !self.swing_hit_done {
             self.swing_cd = 0.0;
+            self.attack_ready_tick = 0;
         }
         self.swing_active = false;
         self.swing_ticks = 0;
@@ -753,7 +845,7 @@ impl Player {
         self.next_swing_target_guid = 0;
     }
 
-    pub fn start_swing(&mut self, target_guid: u32, tx: f32, tz: f32) {
+    pub fn start_swing(&mut self, cur_tick: u64, target_guid: u32, tx: f32, tz: f32) {
         let total_ticks = if self.hands.is_armed_melee() {
             WILSON_ARMED_SWING_TICKS
         } else {
@@ -774,9 +866,11 @@ impl Player {
         self.swing_target_guid = target_guid;
         self.chain_armed = false;
         self.next_swing_target_guid = 0;
-        self.swing_cd = (total_ticks as f32) * DT;
+        self.swing_cd = WILSON_ATTACK_PERIOD; // Exact Build 768999 `0.40s` (12t) minattackperiod for all swings!
+        self.attack_ready_tick = cur_tick + WILSON_ATTACK_PERIOD_TICKS as u64;
         self.last_combat_target_guid = target_guid;
         self.last_start_attack_rem = 5.0;
+        self.last_start_attack_tick = cur_tick;
     }
 
     pub fn cancel_short_action(&mut self) {
@@ -806,9 +900,22 @@ impl Player {
 
     /// Apply raw incoming damage with exact Build `768999` multi-armor `max=80%` HP absorption
     /// and `50/50` durability split (`components/inventory.lua:408-499`).
-    /// - `is_electric`: multiplies raw by `1.5 + 1.0 * wetness` (`60` dry / `100` wet) and applies `24t` stun.
+    /// - `is_electric`: multiplies raw by `1.5 + 1.0 * wetness` (`60` dry / `100` wet) and applies `20t` stun.
     /// - `bypass_armor`: fire proximity damage (`100%` unarmored HP loss, no flinch).
     pub fn apply_damage(&mut self, raw_dmg: f32, is_electric: bool, bypass_armor: bool) -> f32 {
+        self.apply_damage_ext(u64::MAX / 2, raw_dmg, is_electric, bypass_armor, false)
+    }
+
+    /// Extended damage intake supporting `PLAYERSTUNLOCK.RARELY` (`CX-22`: bees suppress repeat flinch
+    /// for `1.5 s = 45t`) and electrocution F0..3 `noelectrocute` re-trigger suppression.
+    pub fn apply_damage_ext(
+        &mut self,
+        cur_tick: u64,
+        raw_dmg: f32,
+        is_electric: bool,
+        bypass_armor: bool,
+        stunlock_rarely: bool,
+    ) -> f32 {
         if self.dead || raw_dmg <= 0.0 {
             return 0.0;
         }
@@ -859,12 +966,29 @@ impl Player {
             if was_frozen {
                 self.frozen_ticks = 0;
                 self.flinch_ticks = WILSON_FROZEN_FLINCH_TICKS;
+                self.last_stun_tick = cur_tick;
+                self.interrupt_actions();
             } else if is_electric {
-                self.electrocute_ticks = WILSON_ELECTROCUTE_TICKS;
+                // CX-22 (`SGwilson.lua:3467-3507`): suppress immediate re-electrocute during F0..3/noelectrocute
+                let in_noelec = self.electrocute_ticks > (WILSON_ELECTROCUTE_TICKS - 4)
+                    || cur_tick < self.electrocute_immune_until_tick;
+                if !in_noelec {
+                    self.electrocute_ticks = WILSON_ELECTROCUTE_TICKS;
+                    self.electrocute_immune_until_tick = cur_tick.saturating_add(24);
+                    self.last_stun_tick = cur_tick;
+                    self.interrupt_actions();
+                }
             } else {
-                self.flinch_ticks = self.flinch_ticks.max(WILSON_FLINCH_TICKS);
+                // CX-22 (`SGwilson.lua:1934-1976`): `PLAYERSTUNLOCK.RARELY` suppresses flinch within 1.5s (`45t`)
+                let suppressed = stunlock_rarely
+                    && self.last_stun_tick > 0
+                    && cur_tick < self.last_stun_tick.saturating_add(WILSON_STUNLOCK_RARELY_TICKS as u64);
+                if !suppressed {
+                    self.flinch_ticks = self.flinch_ticks.max(WILSON_FLINCH_TICKS);
+                    self.last_stun_tick = cur_tick;
+                    self.interrupt_actions();
+                }
             }
-            self.interrupt_actions();
         }
 
         if self.hp <= 0.0 {
@@ -874,6 +998,37 @@ impl Player {
             self.vz = 0.0;
         }
         hp_dmg
+    }
+
+    /// CX-09 (`health.lua:189-239`): exact fire damage intake with `> 1.0 s` continuous exposure gate,
+    /// `0.5 s` timeout, and `120 DPS` rolling 1-second cap!
+    pub fn apply_fire_pulse(&mut self, cur_tick: u64, raw_amt: f32) -> f32 {
+        if self.dead || raw_amt <= 0.0 {
+            return 0.0;
+        }
+        if !self.taking_fire_dmg {
+            self.taking_fire_dmg = true;
+            self.fire_start_tick = cur_tick;
+            self.fire_exposure_secs = 0.0;
+        }
+        self.last_fire_tick = cur_tick;
+        self.fire_cooldown_secs = 0.0;
+        let elapsed_secs = (cur_tick.saturating_sub(self.fire_start_tick) as f32) * DT;
+        self.fire_exposure_secs = elapsed_secs;
+        // Strict `> FIRE_TIMESTART_SECS` (`> 1.0 s`) before HP damage begins!
+        if elapsed_secs <= FIRE_TIMESTART_SECS {
+            return 0.0;
+        }
+        if cur_tick >= self.fire_cap_reset_tick {
+            self.fire_dmg_in_window = 0.0;
+            self.fire_cap_reset_tick = cur_tick.saturating_add(TICK_RATE_HZ as u64);
+        }
+        let capped = raw_amt.min((MAX_FIRE_DPS - self.fire_dmg_in_window).max(0.0));
+        if capped <= 0.0 {
+            return 0.0;
+        }
+        self.fire_dmg_in_window += capped;
+        self.apply_damage_ext(cur_tick, capped, false, true, false)
     }
 
     /// Apply monkey poop hit (`0 HP`, `-10 sanity`, `6t` flinch cancelling actions).
@@ -889,15 +1044,18 @@ impl Player {
     }
 
     /// Apply coldness (e.g. `+2` from `icehound` death within `4.0u`). Freezes at `>= 4.0`.
+    /// P1-8 (`freezable.lua:15-19`): coldness decays `-1` per `3.0s` (`+2` persists `6.0s`!).
     pub fn add_coldness(&mut self, amt: f32) {
         if self.dead {
             return;
         }
         self.coldness += amt;
         self.cold_wearoff_rem = WILSON_COLDNESS_WEAROFF_SECS;
-        self.chill_rem = WILSON_COLDNESS_WEAROFF_SECS;
+        self.chill_rem = self.coldness.ceil() * WILSON_COLDNESS_WEAROFF_SECS;
         if self.coldness >= WILSON_FREEZE_RESIST {
             self.coldness = 0.0;
+            self.cold_wearoff_rem = 0.0;
+            self.chill_rem = 0.0;
             self.frozen_ticks = WILSON_FREEZE_DURATION_TICKS;
             self.moving = false;
             self.vx = 0.0;
@@ -907,8 +1065,14 @@ impl Player {
     }
 
     /// Slurper `headslurp` attach: knocks off worn helmet onto ground as `DROPPED_GEAR`
-    /// and attaches slurper into `EQUIPSLOTS.HEAD`.
-    pub fn attach_slurper(&mut self, slurper_hp: f32, hazards: &mut HazardWorld) {
+    /// and attaches slurper into `EQUIPSLOTS.HEAD` while preserving its exact ID, HP, and CD (`CX-02`).
+    pub fn attach_slurper(
+        &mut self,
+        mob_id: u32,
+        slurper_hp: f32,
+        saved_cd: f32,
+        hazards: &mut HazardWorld,
+    ) {
         if self.slurper_on_head {
             return;
         }
@@ -918,93 +1082,127 @@ impl Player {
             hazards.spawn_dropped_gear(self.x, self.z, GearItem::Footballhat { durability: dur });
         }
         self.slurper_on_head = true;
+        self.slurper_mob_id = mob_id;
         self.slurper_hp = slurper_hp;
+        self.slurper_saved_cd = saved_cd;
         self.slurper_drain_ticks = SLURPER_HUNGER_DRAIN_INTERVAL_TICKS;
     }
 
-    /// Frog `StealItem`: drops 1 non-equipped main-inventory item onto ground as `DROPPED_GEAR`.
+    /// Frog `StealItem`: drops 1 non-equipped main-inventory item onto ground as `DROPPED_GEAR`
+    /// while preserving exact item identity & durability (`CX-10` — never turns Pierogi into grass!).
     pub fn steal_one_item(&mut self, fx: f32, fz: f32, hazards: &mut HazardWorld) -> bool {
         let dx = fx - self.x;
         let dz = fz - self.z;
         let d = dx.hypot(dz).max(1e-4);
         let gx = self.x + (dx / d) * 0.9;
         let gz = self.z + (dz / d) * 0.9;
-        if self.spare_hats > 0 {
-            self.spare_hats -= 1;
-            hazards.spawn_dropped_gear(gx, gz, GearItem::Footballhat { durability: ARMOR_DURABILITY });
+        if let Some(dur) = self.pop_best_spare_hat() {
+            hazards.spawn_dropped_gear(gx, gz, GearItem::Footballhat { durability: dur });
             return true;
         }
-        if self.spare_armorwood > 0 {
-            self.spare_armorwood -= 1;
-            hazards.spawn_dropped_gear(gx, gz, GearItem::Armorwood { durability: ARMOR_DURABILITY });
+        if let Some(dur) = self.pop_best_spare_armorwood() {
+            hazards.spawn_dropped_gear(gx, gz, GearItem::Armorwood { durability: dur });
             return true;
         }
         if self.trailmix_cnt > 0 {
             self.trailmix_cnt -= 1;
-            hazards.spawn_dropped_gear(gx, gz, GearItem::StolenSupply { is_quick_heal: true });
+            if self.trailmix_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_dropped_gear(gx, gz, GearItem::Trailmix);
             return true;
         }
         if self.perogies_cnt > 0 {
             self.perogies_cnt -= 1;
-            hazards.spawn_dropped_gear(gx, gz, GearItem::StolenSupply { is_quick_heal: false });
+            if self.perogies_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_dropped_gear(gx, gz, GearItem::Perogies);
             return true;
         }
         if self.spear_uses > 0.0 && self.hands != WeaponKind::Spear {
             let u = self.spear_uses;
             self.spear_uses = 0.0;
+            self.inv_free_slots = (self.inv_free_slots + 1).min(15);
             hazards.spawn_dropped_gear(gx, gz, GearItem::Weapon { kind: WeaponKind::Spear, uses_or_fresh: u });
             return true;
         }
         if self.grass_cnt > 0 {
             self.grass_cnt -= 1;
-            hazards.spawn_dropped_gear(gx, gz, GearItem::StolenSupply { is_quick_heal: false });
+            if self.grass_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_dropped_gear(gx, gz, GearItem::CutGrass);
             return true;
         }
         false
     }
 
-    pub fn pickup_gear_item(&mut self, item: GearItem) {
+    /// Pick up a ground gear item with full conservation of durability, item identity, and backpack (`CX-10`).
+    pub fn pickup_gear_item(&mut self, item: GearItem, hazards: &mut HazardWorld) {
         match item {
             GearItem::Footballhat { durability } => {
                 if !self.slurper_on_head && self.head_durability <= 0.0 {
                     self.head_durability = durability;
                 } else {
-                    self.spare_hats += 1;
+                    self.push_spare_hat(durability);
                 }
             }
             GearItem::Armorwood { durability } => {
                 if self.body_durability <= 0.0 && !self.wearing_backpack {
                     self.body_durability = durability;
                 } else {
-                    self.spare_armorwood += 1;
+                    self.push_spare_armorwood(durability);
                 }
             }
             GearItem::Backpack => {
-                if self.body_durability <= 0.0 {
-                    self.wearing_backpack = true;
-                }
-            }
-            GearItem::Weapon { kind, uses_or_fresh } => match kind {
-                WeaponKind::Spear => self.spear_uses = uses_or_fresh,
-                WeaponKind::Axe => {
-                    if self.axe_uses <= 0.0 {
-                        self.axe_uses = uses_or_fresh;
+                // CX-10c: NEVER destroy a picked-up backpack when wearing body armor — swap worn armor into inventory/ground!
+                if self.body_durability > 0.0 {
+                    let prev_dur = self.body_durability;
+                    self.body_durability = 0.0;
+                    if self.inv_free_slots > 0 {
+                        self.push_spare_armorwood(prev_dur);
                     } else {
-                        self.spare_axes = self.spare_axes.saturating_add(1);
+                        hazards.spawn_dropped_gear(self.x, self.z, GearItem::Armorwood { durability: prev_dur });
                     }
                 }
-                WeaponKind::Hambat => {
-                    self.has_hambat = true;
-                    self.hambat_freshness = uses_or_fresh;
+                self.wearing_backpack = true;
+            }
+            GearItem::Weapon { kind, uses_or_fresh } => {
+                self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+                match kind {
+                    WeaponKind::Spear => self.spear_uses = uses_or_fresh,
+                    WeaponKind::Axe => {
+                        if self.axe_uses <= 0.0 {
+                            self.axe_uses = uses_or_fresh;
+                        } else {
+                            self.spare_axes = self.spare_axes.saturating_add(1);
+                        }
+                    }
+                    WeaponKind::Hambat => {
+                        self.has_hambat = true;
+                        self.hambat_freshness = uses_or_fresh;
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            GearItem::StolenSupply { is_quick_heal } => {
-                if is_quick_heal {
-                    self.trailmix_cnt += 1;
-                } else {
-                    self.grass_cnt += 1;
+            }
+            GearItem::Trailmix => {
+                if self.trailmix_cnt == 0 {
+                    self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
                 }
+                self.trailmix_cnt += 1;
+            }
+            GearItem::Perogies => {
+                if self.perogies_cnt == 0 {
+                    self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+                }
+                self.perogies_cnt += 1;
+            }
+            GearItem::CutGrass => {
+                if self.grass_cnt == 0 {
+                    self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+                }
+                self.grass_cnt += 1;
             }
         }
     }
@@ -1027,7 +1225,8 @@ impl Player {
         r
     }
 
-    /// Exact Build `768999` `CanEntitySeePoint` including the `wormlight_lesser` `< 1.95u` pinhole trap!
+    /// Exact Build `768999` `CanEntitySeePoint` including the `wormlight_lesser` `< 1.95u` pinhole trap
+    /// and P2-8 symmetric emitter vision reach for held vs. ground lanterns/torches (`simutil.lua:545`).
     pub fn can_see_point(
         &self,
         arena: &ArenaState,
@@ -1041,17 +1240,17 @@ impl Player {
         }
         if self.hands == WeaponKind::Lantern
             && self.lantern_fuel > 0.0
-            && dist(self.x, self.z, tx, tz) <= self.lantern_radius() + 10.0
+            && dist(self.x, self.z, tx, tz) <= self.lantern_radius() * 2.2
         {
             return true;
         }
         if self.hands == WeaponKind::Torch
             && self.active_torch_fuel() > 0.0
-            && dist(self.x, self.z, tx, tz) <= self.torch_light_radius() + 8.0
+            && dist(self.x, self.z, tx, tz) <= self.torch_light_radius() * 2.0
         {
             return true;
         }
-        if self.slurper_on_head && dist(self.x, self.z, tx, tz) <= 3.0 + 4.0 {
+        if self.slurper_on_head && dist(self.x, self.z, tx, tz) <= 6.0 {
             return true;
         }
         // `wormlight_lesser` pinhole rule: `r >= 1.95u` grants combat targeting, `< 1.95u` blinds
@@ -1061,7 +1260,15 @@ impl Player {
             return true;
         }
         if let Some(gl) = &self.ground_lantern {
-            if gl.lit && self.lantern_fuel > 0.0 && dist(tx, tz, gl.x, gl.z) <= self.lantern_radius() + 0.5 {
+            if gl.lit
+                && self.lantern_fuel > 0.0
+                && dist(tx, tz, gl.x, gl.z) <= self.lantern_radius() * 2.2
+            {
+                return true;
+            }
+        }
+        for gt in &hazards.ground_torches {
+            if gt.fuel > 0.0 && dist(tx, tz, gt.x, gt.z) <= gt.radius * 2.0 {
                 return true;
             }
         }
@@ -1072,7 +1279,7 @@ impl Player {
             return true;
         }
         for &(lx, lz, lr) in burning_mob_lights {
-            if dist(tx, tz, lx, lz) <= lr + 0.5 {
+            if dist(tx, tz, lx, lz) <= lr * 1.8 {
                 return true;
             }
         }
@@ -1173,21 +1380,28 @@ impl Player {
     }
 
     /// Tick survival systems (fuel, hunger, sanity, coldness wearoff, Charlie, craft/eat/panflute).
-    /// Returns `(charlie_struck, panflute_pulsed_now)`.
+    /// Returns `(charlie_hp_dmg, panflute_pulsed_now)` (`CX-22b`: exact resolved Charlie damage!).
     pub fn tick_survival(
         &mut self,
+        cur_tick: u64,
         arena: &ArenaState,
         hazards: &HazardWorld,
         burning_mob_lights: &[(f32, f32, f32)],
         extra_sanity_drain_ps: f32,
         rng: &mut Rng,
-    ) -> (bool, bool) {
+    ) -> (f32, bool) {
         if self.dead {
-            return (false, false);
+            return (0.0, false);
         }
-        // Ham bat spoilage
+        // Ham bat spoilage (`CX-25d`: expires to rot when freshness <= 0.0!)
         if self.has_hambat {
             self.hambat_freshness = (self.hambat_freshness - DT / HAMBAT_SPOIL_SECS).max(0.0);
+            if self.hambat_freshness <= 0.0 {
+                self.has_hambat = false;
+                if self.hands == WeaponKind::Hambat {
+                    self.hands = WeaponKind::None;
+                }
+            }
         }
         // Lantern fuel
         let ground_lit = self.ground_lantern.as_ref().map_or(false, |gl| gl.lit);
@@ -1251,25 +1465,26 @@ impl Player {
             self.hp = (self.hp - WILSON_STARVE_DPS * DT).max(0.0);
             if self.hp <= 0.0 {
                 self.dead = true;
-                return (false, false);
+                return (0.0, false);
             }
         }
 
-        // Coldness wear-off (3.0s)
+        // Coldness wear-off: P1-8 (`freezable.lua:15-19`) decrements `-1` per `3.0s` (so `+2` persists `6.0s`!)
         if self.cold_wearoff_rem > 0.0 {
             self.cold_wearoff_rem = (self.cold_wearoff_rem - DT).max(0.0);
-            if self.cold_wearoff_rem <= 0.0 {
-                self.coldness = 0.0;
+            if self.cold_wearoff_rem <= 0.0 && self.coldness > 0.0 {
+                self.coldness = (self.coldness - 1.0).max(0.0);
+                if self.coldness > 0.0 {
+                    self.cold_wearoff_rem = WILSON_COLDNESS_WEAROFF_SECS;
+                }
             }
         }
         if self.chill_rem > 0.0 {
             self.chill_rem = (self.chill_rem - DT).max(0.0);
         }
 
-        // Timers
-        if self.swing_cd > 0.0 {
-            self.swing_cd = (self.swing_cd - DT).max(0.0);
-        }
+        // Timers (`CX-25a`: exact integer tick attack deadline!)
+        self.swing_cd = (self.attack_ready_tick.saturating_sub(cur_tick) as f32) * DT;
         if self.last_start_attack_rem > 0.0 {
             self.last_start_attack_rem = (self.last_start_attack_rem - DT).max(0.0);
         }
@@ -1316,7 +1531,7 @@ impl Player {
                             if self.head_durability <= 0.0 && !self.slurper_on_head {
                                 self.head_durability = ARMOR_DURABILITY;
                             } else {
-                                self.spare_hats += 1;
+                                self.push_spare_hat(ARMOR_DURABILITY);
                             }
                         }
                     }
@@ -1327,7 +1542,7 @@ impl Player {
                             if self.body_durability <= 0.0 && !self.wearing_backpack {
                                 self.body_durability = ARMOR_DURABILITY;
                             } else {
-                                self.spare_armorwood += 1;
+                                self.push_spare_armorwood(ARMOR_DURABILITY);
                             }
                         }
                     }
@@ -1450,7 +1665,7 @@ impl Player {
         }
 
         // Charlie darkness strike (`U(5, 10)s` first, `U(5, 11)s` repeat)
-        let mut charlie_struck = false;
+        let mut charlie_hp_dmg = 0.0f32;
         if !self.in_light {
             if self.dark_ticks == 0 {
                 self.charlie_target = if self.charlie_has_struck {
@@ -1468,8 +1683,11 @@ impl Player {
                 self.charlie_target = rng.range_f32(CHARLIE_REPEAT_MIN_SECS, CHARLIE_REPEAT_MAX_SECS);
                 self.sanity = (self.sanity + CHARLIE_SANITY_DELTA).max(0.0);
                 self.sync_insanity();
-                self.apply_damage(CHARLIE_RAW_DAMAGE, false, false);
-                charlie_struck = true;
+                charlie_hp_dmg = self.apply_damage_ext(cur_tick, CHARLIE_RAW_DAMAGE, false, false, false);
+                // P1-11 (`SGwilson.lua:12868`): `hit_darkness` stuns for `24t` (`0.800s`), NOT `6t`!
+                if !self.dead {
+                    self.flinch_ticks = self.flinch_ticks.max(WILSON_CHARLIE_FLINCH_TICKS);
+                }
             }
         } else {
             self.dark_ticks = 0;
@@ -1477,6 +1695,6 @@ impl Player {
             self.charlie_has_struck = false;
         }
 
-        (charlie_struck, panflute_pulsed_now)
+        (charlie_hp_dmg, panflute_pulsed_now)
     }
 }

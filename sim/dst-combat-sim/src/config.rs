@@ -9,7 +9,7 @@ pub const ENGINE_VERSION: &str = "0.1.0";
 pub const OBS_SCHEMA_VERSION: &str = "combat_v1";
 pub const DST_TARGET_BUILD: &str = "768999";
 /// Monotonic simulator transition-semantics revision mixed into `ENGINE_FINGERPRINT`.
-pub const SIM_SEMANTICS_REV: u32 = 1;
+pub const SIM_SEMANTICS_REV: u32 = 4;
 
 // ---------------------------------------------------------------------------
 // Frozen `combat_v1` tensor & action dimensions
@@ -384,6 +384,7 @@ impl SpeciesId {
     pub const fn ignores_web_creep(self) -> bool {
         self.is_spider()
             || self.is_shadow()
+            || self.is_monkey()
             || matches!(
                 self,
                 Self::Bee | Self::Killerbee | Self::Bat | Self::Butterfly | Self::Mole | Self::Worm | Self::Slurper
@@ -413,6 +414,18 @@ pub struct SpeciesSpec {
     pub phys_radius: f32,
     pub default_hostile: bool,
     pub burnable: bool,
+    /// Torch ignite probability (`0.33` for spiders per `TUNING.SPIDER_FLAMMABILITY`, `1.0` for ordinary burnables, `0.0` non-burnable).
+    pub flammability: f32,
+    /// Burn duration in seconds (`6.0` small, `8.0` medium / slurtle fuse, `10.0` large).
+    pub burn_duration_secs: f32,
+    /// Passive retarget scan interval in seconds (`1/2/3s` per Build `768999` prefabs).
+    pub retarget_period: f32,
+    /// `ChaseAndAttack` / `ChaseAndRam` max chase duration in seconds.
+    pub max_chase_time: f32,
+    /// `ChaseAndAttack` give-up distance in units (`0.0` = no distance cap).
+    pub max_chase_dist: f32,
+    /// Whether Spring `1.33x` scales `max_chase_time` / `max_chase_dist`.
+    pub spring_scales_chase: bool,
     /// Sanity aura drain per second (`positive` = drains sanity).
     pub sanity_aura_per_sec: f32,
     /// Sanity restored on kill (`+15` crawlinghorror, `+33` terrorbeak, `0` nightmarecreature!).
@@ -435,7 +448,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Spider, name: "spider", prefab: "spider",
         max_hp: 100.0, damage: 20.0, attack_period: 3.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 3.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_SMALL_PS,
+        default_hostile: true, burnable: true, flammability: 0.33, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 8.0, max_chase_dist: 0.0, spring_scales_chase: true,
+        sanity_aura_per_sec: SANITYAURA_SMALL_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
     // 1: spider_warrior
@@ -443,7 +458,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::SpiderWarrior, name: "spider_warrior", prefab: "spider_warrior",
         max_hp: 400.0, damage: 20.0, attack_period: 5.0, attack_range: 6.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_MED_PS,
+        default_hostile: true, burnable: true, flammability: 0.33, burn_duration_secs: 8.0,
+        retarget_period: 2.0, max_chase_time: 8.0, max_chase_dist: 0.0, spring_scales_chase: true,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
     // 2: spider_hider
@@ -451,7 +468,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::SpiderHider, name: "spider_hider", prefab: "spider_hider",
         max_hp: 225.0, damage: 20.0, attack_period: 3.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 3.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_MED_PS,
+        default_hostile: true, burnable: true, flammability: 0.33, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 8.0, max_chase_dist: 0.0, spring_scales_chase: true,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
     // 3: spider_spitter
@@ -459,7 +478,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::SpiderSpitter, name: "spider_spitter", prefab: "spider_spitter",
         max_hp: 350.0, damage: 20.0, attack_period: 6.0, attack_range: 5.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_MED_PS,
+        default_hostile: true, burnable: true, flammability: 0.33, burn_duration_secs: 8.0,
+        retarget_period: 2.0, max_chase_time: 8.0, max_chase_dist: 0.0, spring_scales_chase: true,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
     // 4: spider_dropper
@@ -467,7 +488,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::SpiderDropper, name: "spider_dropper", prefab: "spider_dropper",
         max_hp: 400.0, damage: 20.0, attack_period: 5.0, attack_range: 6.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_MED_PS,
+        default_hostile: true, burnable: true, flammability: 0.33, burn_duration_secs: 8.0,
+        retarget_period: 2.0, max_chase_time: 8.0, max_chase_dist: 0.0, spring_scales_chase: true,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
     // 5: tallbird
@@ -475,7 +498,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Tallbird, name: "tallbird", prefab: "tallbird",
         max_hp: 800.0, damage: 50.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 7.0, run_speed: 7.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 10.0,
+        retarget_period: 3.0, max_chase_time: 20.0, max_chase_dist: 0.0, spring_scales_chase: true,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
     // 6: beefalo
@@ -483,7 +508,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Beefalo, name: "beefalo", prefab: "beefalo",
         max_hp: 1000.0, damage: 34.0, attack_period: 4.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 1.0, run_speed: 7.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 10.0,
+        retarget_period: 1.0, max_chase_time: 6.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 1000.0 / (480.0 * 3.0), ooc_regen: false, sleep_res: 3,
     },
     // 7: werepig
@@ -491,7 +518,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Werepig, name: "werepig", prefab: "pigman",
         max_hp: 525.0, damage: 40.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 180.0, walk_speed: 3.0, run_speed: 7.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_LARGE_PS,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 10.0, max_chase_dist: 30.0, spring_scales_chase: true,
+        sanity_aura_per_sec: SANITYAURA_LARGE_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
     // 8: frankenpig (Hallowed Nights)
@@ -499,7 +528,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Frankenpig, name: "frankenpig", prefab: "pigman",
         max_hp: 600.0, damage: 40.0, attack_period: 2.0, attack_range: 2.5, hit_range: 3.0,
         hit_arc_deg: 180.0, walk_speed: 0.8, run_speed: 9.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_LARGE_PS,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 30.0, max_chase_dist: 30.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_LARGE_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 2.5, ooc_regen: false, sleep_res: u8::MAX,
     },
     // 9: pigman
@@ -507,31 +538,39 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Pigman, name: "pigman", prefab: "pigman",
         max_hp: 250.0, damage: 33.0, attack_period: 3.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 180.0, walk_speed: 3.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 10.0, max_chase_dist: 30.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
-    // 10: hound
+    // 10: hound (`hound.lua:553` -40/min sanity aura)
     SpeciesSpec {
         id: SpeciesId::Hound, name: "hound", prefab: "hound",
         max_hp: 150.0, damage: 20.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 10.0, run_speed: 10.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 100.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
-    // 11: firehound
+    // 11: firehound (`hound.lua:553` -40/min sanity aura)
     SpeciesSpec {
         id: SpeciesId::Firehound, name: "firehound", prefab: "firehound",
         max_hp: 100.0, damage: 30.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 10.0, run_speed: 10.0, phys_radius: 0.5,
-        default_hostile: true, burnable: false, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 100.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
-    // 12: icehound
+    // 12: icehound (`hound.lua:553` -40/min sanity aura)
     SpeciesSpec {
         id: SpeciesId::Icehound, name: "icehound", prefab: "icehound",
         max_hp: 100.0, damage: 30.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 10.0, run_speed: 10.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 100.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
     // 13: merm
@@ -539,7 +578,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Merm, name: "merm", prefab: "merm",
         max_hp: 500.0, damage: 30.0, attack_period: 3.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 180.0, walk_speed: 3.0, run_speed: 8.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 10.0, max_chase_dist: 20.0, spring_scales_chase: true,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 500.0 / (480.0 * 2.0), ooc_regen: false, sleep_res: 1,
     },
     // 14: bee
@@ -547,7 +588,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Bee, name: "bee", prefab: "bee",
         max_hp: 100.0, damage: 10.0, attack_period: 2.0, attack_range: 0.6, hit_range: 0.6,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 4.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 6.0,
+        retarget_period: 2.0, max_chase_time: 8.0, max_chase_dist: 15.0, spring_scales_chase: true,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 1,
     },
     // 15: killerbee
@@ -555,15 +598,19 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Killerbee, name: "killerbee", prefab: "killerbee",
         max_hp: 100.0, damage: 10.0, attack_period: 2.0, attack_range: 0.6, hit_range: 0.6,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 4.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 6.0,
+        retarget_period: 2.0, max_chase_time: 10.0, max_chase_dist: 25.0, spring_scales_chase: true,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 1,
     },
-    // 16: frog
+    // 16: frog (CX-16: ordinary frog is NOT burnable per `frog.lua:156-208`)
     SpeciesSpec {
         id: SpeciesId::Frog, name: "frog", prefab: "frog",
         max_hp: 100.0, damage: 10.0, attack_period: 1.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 8.0, phys_radius: 0.3,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 8.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 1,
     },
     // 17: butterfly
@@ -571,7 +618,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Butterfly, name: "butterfly", prefab: "butterfly",
         max_hp: 1.0, damage: 0.0, attack_period: 99.0, attack_range: 0.0, hit_range: 0.0,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 4.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 6.0,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
     // 18: mole
@@ -579,7 +628,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Mole, name: "mole", prefab: "mole",
         max_hp: 30.0, damage: 0.0, attack_period: 99.0, attack_range: 0.0, hit_range: 0.0,
         hit_arc_deg: 360.0, walk_speed: 2.75, run_speed: 2.75, phys_radius: 0.5,
-        default_hostile: false, burnable: false, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 1,
     },
     // 19: bunnyman
@@ -587,7 +638,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Bunnyman, name: "bunnyman", prefab: "bunnyman",
         max_hp: 200.0, damage: 40.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 180.0, walk_speed: 3.0, run_speed: 6.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 10.0, max_chase_dist: 30.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 200.0 / 120.0, ooc_regen: false, sleep_res: 2,
     },
     // 20: bunnyman_beardlord (identical combat stats to bunnyman + -40/min sanity aura)
@@ -595,7 +648,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::BunnymanBeardlord, name: "bunnyman_beardlord", prefab: "bunnyman",
         max_hp: 200.0, damage: 40.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 180.0, walk_speed: 3.0, run_speed: 6.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: SANITYAURA_MED_PS,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 10.0, max_chase_dist: 30.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_MED_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 200.0 / 120.0, ooc_regen: false, sleep_res: 2,
     },
     // 21: slurtle
@@ -603,31 +658,39 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Slurtle, name: "slurtle", prefab: "slurtle",
         max_hp: 1200.0, damage: 25.0, attack_period: 4.0, attack_range: 2.5, hit_range: 2.5,
         hit_arc_deg: 120.0, walk_speed: 3.0, run_speed: 3.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: SLURTLE_EXPLODE_FUSE_SECS,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 40.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
-    // 22: snurtle
+    // 22: snurtle (0 unconfigured damage)
     SpeciesSpec {
         id: SpeciesId::Snurtle, name: "snurtle", prefab: "snurtle",
-        max_hp: 200.0, damage: 5.0, attack_period: 99.0, attack_range: 2.5, hit_range: 2.5,
+        max_hp: 200.0, damage: 0.0, attack_period: 99.0, attack_range: 2.5, hit_range: 2.5,
         hit_arc_deg: 120.0, walk_speed: 4.0, run_speed: 4.0, phys_radius: 0.5,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: SLURTLE_EXPLODE_FUSE_SECS,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 40.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
-    // 23: worm
+    // 23: worm (CX-16: ordinary worm is NOT burnable per `worm.lua:317-365`)
     SpeciesSpec {
         id: SpeciesId::Worm, name: "worm", prefab: "worm",
         max_hp: 900.0, damage: 75.0, attack_period: 4.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 4.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_SMALL_PS,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 2.0, max_chase_time: 20.0, max_chase_dist: 50.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_SMALL_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
-    // 24: monkey_normal
+    // 24: monkey_normal (CX-15: thrower adds 17 weapon range to 3 combat range -> 20.0 + 0.5 Wilson r = 20.5u!)
     SpeciesSpec {
         id: SpeciesId::MonkeyNormal, name: "monkey_normal", prefab: "monkey",
-        max_hp: 125.0, damage: 20.0, attack_period: 2.0, attack_range: 17.0, hit_range: 3.0,
+        max_hp: 125.0, damage: 20.0, attack_period: 2.0, attack_range: 20.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 7.0, run_speed: 7.0, phys_radius: 0.25,
-        default_hostile: false, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 60.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 1,
     },
     // 25: monkey_nightmare
@@ -635,7 +698,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::MonkeyNightmare, name: "monkey_nightmare", prefab: "monkey",
         max_hp: 125.0, damage: 20.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 7.0, run_speed: 7.0, phys_radius: 0.25,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 60.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 1,
     },
     // 26: knight (surface, +5/s OOC regen)
@@ -643,7 +708,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Knight, name: "knight", prefab: "knight",
         max_hp: 900.0, damage: 40.0, attack_period: 2.0, attack_range: 2.5, hit_range: 2.75,
         hit_arc_deg: 360.0, walk_speed: 5.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 10.0, max_chase_dist: 20.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 5.0, ooc_regen: true, sleep_res: 3,
     },
     // 27: knight_nightmare (no regen)
@@ -651,7 +718,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::KnightNightmare, name: "knight_nightmare", prefab: "knight_nightmare",
         max_hp: 900.0, damage: 40.0, attack_period: 2.0, attack_range: 2.5, hit_range: 2.75,
         hit_arc_deg: 360.0, walk_speed: 5.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 10.0, max_chase_dist: 20.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
     // 28: bishop (surface, +5/s OOC regen)
@@ -659,7 +728,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Bishop, name: "bishop", prefab: "bishop",
         max_hp: 900.0, damage: 40.0, attack_period: 4.0, attack_range: 8.0, hit_range: 2.0,
         hit_arc_deg: 360.0, walk_speed: 5.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 40.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 5.0, ooc_regen: true, sleep_res: 3,
     },
     // 29: bishop_nightmare (no regen)
@@ -667,7 +738,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::BishopNightmare, name: "bishop_nightmare", prefab: "bishop_nightmare",
         max_hp: 900.0, damage: 40.0, attack_period: 4.0, attack_range: 8.0, hit_range: 2.0,
         hit_arc_deg: 360.0, walk_speed: 5.0, run_speed: 5.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 40.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
     // 30: rook (surface, +5/s OOC regen)
@@ -675,7 +748,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Rook, name: "rook", prefab: "rook",
         max_hp: 900.0, damage: 45.0, attack_period: 2.0, attack_range: 12.0, hit_range: 2.0,
         hit_arc_deg: 150.0, walk_speed: 5.0, run_speed: 16.0, phys_radius: 1.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 10.0,
+        retarget_period: 3.0, max_chase_time: 5.0, max_chase_dist: 25.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 5.0, ooc_regen: true, sleep_res: 3,
     },
     // 31: rook_nightmare (no regen)
@@ -683,7 +758,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::RookNightmare, name: "rook_nightmare", prefab: "rook_nightmare",
         max_hp: 900.0, damage: 45.0, attack_period: 2.0, attack_range: 12.0, hit_range: 2.0,
         hit_arc_deg: 150.0, walk_speed: 5.0, run_speed: 16.0, phys_radius: 1.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 10.0,
+        retarget_period: 3.0, max_chase_time: 5.0, max_chase_dist: 25.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
     // 32: crawlinghorror (+15 sanity on kill)
@@ -691,7 +768,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::CrawlingHorror, name: "crawlinghorror", prefab: "crawlinghorror",
         max_hp: 300.0, damage: 20.0, attack_period: 2.5, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 3.0, run_speed: 3.0, phys_radius: 1.5,
-        default_hostile: true, burnable: false, sanity_aura_per_sec: SANITYAURA_LARGE_PS,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 100.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_LARGE_PS,
         kill_sanity_reward: 15.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
     // 33: crawlingnightmare (0 sanity on kill!)
@@ -699,7 +778,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::CrawlingNightmare, name: "crawlingnightmare", prefab: "crawlingnightmare",
         max_hp: 300.0, damage: 20.0, attack_period: 2.5, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 3.0, run_speed: 3.0, phys_radius: 1.5,
-        default_hostile: true, burnable: false, sanity_aura_per_sec: SANITYAURA_LARGE_PS,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 40.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_LARGE_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
     // 34: terrorbeak (+33 sanity on kill)
@@ -707,7 +788,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Terrorbeak, name: "terrorbeak", prefab: "terrorbeak",
         max_hp: 400.0, damage: 50.0, attack_period: 1.5, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 7.0, run_speed: 7.0, phys_radius: 1.5,
-        default_hostile: true, burnable: false, sanity_aura_per_sec: SANITYAURA_LARGE_PS,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 100.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_LARGE_PS,
         kill_sanity_reward: 33.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
     // 35: nightmarebeak (0 sanity on kill!)
@@ -715,7 +798,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Nightmarebeak, name: "nightmarebeak", prefab: "nightmarebeak",
         max_hp: 400.0, damage: 50.0, attack_period: 1.5, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 7.0, run_speed: 7.0, phys_radius: 1.5,
-        default_hostile: true, burnable: false, sanity_aura_per_sec: SANITYAURA_LARGE_PS,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 40.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_LARGE_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
     // 36: ruinsnightmare (850 HP, 3.5u reach, 2.0 phys_r, 0 sanity on kill!)
@@ -723,7 +808,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::RuinsNightmare, name: "ruinsnightmare", prefab: "ruinsnightmare",
         max_hp: 850.0, damage: 50.0, attack_period: 1.5, attack_range: 3.5, hit_range: 3.5,
         hit_arc_deg: 360.0, walk_speed: 5.0, run_speed: 5.0, phys_radius: 2.0,
-        default_hostile: true, burnable: false, sanity_aura_per_sec: SANITYAURA_LARGE_PS,
+        default_hostile: true, burnable: false, flammability: 0.0, burn_duration_secs: 0.0,
+        retarget_period: 3.0, max_chase_time: 40.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_LARGE_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: u8::MAX,
     },
     // 37: bat
@@ -731,7 +818,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Bat, name: "bat", prefab: "bat",
         max_hp: 50.0, damage: 20.0, attack_period: 1.0, attack_range: 1.5, hit_range: 1.0,
         hit_arc_deg: 180.0, walk_speed: 8.0, run_speed: 8.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_SMALL_PS,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 40.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_SMALL_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
     },
     // 38: slurper
@@ -739,7 +828,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::Slurper, name: "slurper", prefab: "slurper",
         max_hp: 200.0, damage: 30.0, attack_period: 5.0, attack_range: 8.0, hit_range: 8.0,
         hit_arc_deg: 360.0, walk_speed: 9.0, run_speed: 9.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: SANITYAURA_SMALL_PS,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 60.0, max_chase_dist: 100.0, spring_scales_chase: false,
+        sanity_aura_per_sec: SANITYAURA_SMALL_PS,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 1,
     },
     // 39: unknown_other
@@ -747,7 +838,9 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         id: SpeciesId::UnknownOther, name: "unknown_other", prefab: "unknown_other",
         max_hp: 150.0, damage: 20.0, attack_period: 2.5, attack_range: 3.0, hit_range: 3.0,
         hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 4.0, phys_radius: 0.5,
-        default_hostile: true, burnable: true, sanity_aura_per_sec: 0.0,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 60.0, max_chase_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
 ];
@@ -764,14 +857,18 @@ pub const WILSON_WEB_MULT: f32 = 0.6; // 3.6 u/s (overrides road!)
 pub const WILSON_PHYSICS_RADIUS: f32 = 0.5;
 pub const WILSON_BASE_ATTACK_RANGE: f32 = 2.0; // + target phys_radius
 pub const WILSON_HIT_TICK: u32 = 8; // F8 impact (0.267s)
-pub const WILSON_ARMED_SWING_TICKS: u32 = 13; // F13 cooldown & chainattack_cb (0.433s)
-pub const WILSON_UNARMED_SWING_TICKS: u32 = 24; // F24 slow punch (0.800s)
+pub const WILSON_ATTACK_PERIOD: f32 = 0.4; // 12t minattackperiod (`tuning.lua:43`, `components/combat.lua:126-140`)
+pub const WILSON_ATTACK_PERIOD_TICKS: u32 = 12; // Exact 12t integer deadline (`CX-25`)
+pub const WILSON_STUNLOCK_RARELY_TICKS: u32 = 45; // 1.5s `PLAYERSTUNLOCK.RARELY` (`bee`/`killerbee`, `CX-22`)
+pub const WILSON_ARMED_SWING_TICKS: u32 = 13; // F13 `chainattack_cb` (0.433s)
+pub const WILSON_UNARMED_SWING_TICKS: u32 = 24; // F24 slow punch `chainattack_cb` (0.800s)
 pub const WILSON_FLINCH_TICKS: u32 = 6; // F6 hit flinch
+pub const WILSON_CHARLIE_FLINCH_TICKS: u32 = 24; // `SGwilson.lua:12868` `hit_darkness` 24f (0.800s)
 pub const WILSON_FROZEN_FLINCH_TICKS: u32 = 10;
-pub const WILSON_ELECTROCUTE_TICKS: u32 = 24; // 0.800s electrocute stun
+pub const WILSON_ELECTROCUTE_TICKS: u32 = 20; // `SGwilson.lua:3473` `shock` 16f + 4f = 20f (0.667s)
 pub const WILSON_FREEZE_RESIST: f32 = 4.0;
-pub const WILSON_COLDNESS_WEAROFF_SECS: f32 = 3.0;
-pub const WILSON_FREEZE_DURATION_TICKS: u32 = 90; // 3.0s solid freeze
+pub const WILSON_COLDNESS_WEAROFF_SECS: f32 = 3.0; // `-1` coldness per 3.0s (`freezable.lua:15-19`)
+pub const WILSON_FREEZE_DURATION_TICKS: u32 = 180; // `6.0s` = `3s` FROZEN + `3s` THAWING (`freezable.lua:10-14,305-312`)
 pub const WILSON_HUNGER_DRAIN_PER_SEC: f32 = 75.0 / 480.0;
 pub const WILSON_STARVE_DPS: f32 = 1.25;
 pub const WILSON_LIT_SANITY_DRAIN_PS: f32 = 100.0 / (60.0 * 20.0); // -5/min
@@ -836,6 +933,9 @@ pub const PANFLUTE_RANGE: f32 = 15.0;
 pub const PANFLUTE_SLEEP_SECS: f32 = 20.0;
 pub const PANFLUTE_PULSE_TICKS: u32 = 30; // F30 AoE sleep
 pub const PANFLUTE_BUSY_TICKS: u32 = 52; // F52 busy clear
+pub const SLEEPER_DEFAULT_TEST_PERIOD: f32 = 4.0; // `sleeper.lua:17` -> 3.5..4.5s wake on ShareTarget
+pub const SLEEPER_HOUND_TEST_MIN: f32 = 4.0; // `GetRandomWithVariance(6, 2)` -> 4..8s (+[-0.5,+0.5])
+pub const SLEEPER_HOUND_TEST_MAX: f32 = 8.0;
 pub const INTERACT_RANGE: f32 = 3.5;
 
 // Special Mob Mechanic Constants (15 Non-Negotiable Rules)
@@ -865,6 +965,10 @@ pub const HORN_PINCER_FWD_OFFSET: f32 = 0.4;
 pub const HORN_PINCER_DMG: f32 = 50.0;
 pub const FIREHOUND_FIRE_COUNT: usize = 3;
 pub const FIREHOUND_FIRE_RADIUS: f32 = 3.0;
+pub const FIRE_TIMESTART_SECS: f32 = 1.0; // `health.lua:213`: >1.0s continuous exposure before HP dmg (`CX-09`)
+pub const FIRE_TIMEOUT_SECS: f32 = 0.5; // `health.lua:189`: resets after >0.5s away
+pub const MAX_FIRE_DPS: f32 = 120.0; // `tuning.lua:2345`: 120 DPS cap
+pub const SPRING_FIRE_RANGE_MOD: f32 = 0.67; // `propagator.lua:184,189`: 0.67x fire radius in Spring
 pub const ICEHOUND_BLAST_RADIUS: f32 = 4.0;
 pub const ICEHOUND_COLDNESS_ADD: f32 = 2.0;
 pub const SLURTLE_SHELL_DR: f32 = 0.95; // Hardcoded for BOTH slurtle & snurtle!
@@ -874,8 +978,10 @@ pub const SLURTLE_EXPLODE_RADIUS: f32 = 3.0;
 pub const SPIDER_HIDER_SHELL_DR: f32 = 0.75;
 pub const BEEFALO_CHASE_TIME: f32 = 6.0;
 pub const BEEFALO_SHARE_RANGE: f32 = 30.0;
+pub const BATTLECRY_MIN_SECS: f32 = 5.0; // `combat.lua`: 5.0 + rand(0..3)s
+pub const BATTLECRY_MAX_SECS: f32 = 8.0;
 pub const BUNNYMAN_MEAT_AGGRO_DIST: f32 = 8.0;
-pub const BUNNYMAN_FLEE_HP_FRAC: f32 = 1.0 / 3.0;
+pub const BUNNYMAN_FLEE_HP_FRAC: f32 = 0.333; // `tuning.lua:2383` exact 0.333 (`66.6 HP`, `CX-14`)
 pub const SLURPER_HUNGER_DRAIN_INTERVAL_TICKS: u32 = 60; // 2.0s
 pub const SLURPER_HUNGER_DRAIN_AMT: f32 = 3.0;
 
@@ -1195,8 +1301,12 @@ pub const fn compute_engine_fingerprint() -> u64 {
     h = fnv1a_u64(h, WILSON_ROAD_MULT.to_bits() as u64);
     h = fnv1a_u64(h, WILSON_WEB_MULT.to_bits() as u64);
     h = fnv1a_u64(h, WILSON_HIT_TICK as u64);
+    h = fnv1a_u64(h, WILSON_ATTACK_PERIOD.to_bits() as u64);
     h = fnv1a_u64(h, WILSON_ARMED_SWING_TICKS as u64);
     h = fnv1a_u64(h, WILSON_UNARMED_SWING_TICKS as u64);
+    h = fnv1a_u64(h, WILSON_ELECTROCUTE_TICKS as u64);
+    h = fnv1a_u64(h, WILSON_FREEZE_DURATION_TICKS as u64);
+    h = fnv1a_u64(h, WILSON_CHARLIE_FLINCH_TICKS as u64);
     h = fnv1a_u64(h, ARMOR_ABSORB.to_bits() as u64);
     h = fnv1a_u64(h, ARMOR_DURABILITY.to_bits() as u64);
     h = fnv1a_u64(h, PANFLUTE_RANGE.to_bits() as u64);
@@ -1218,9 +1328,18 @@ pub const fn compute_engine_fingerprint() -> u64 {
         h = fnv1a_u64(h, sp.walk_speed.to_bits() as u64);
         h = fnv1a_u64(h, sp.run_speed.to_bits() as u64);
         h = fnv1a_u64(h, sp.phys_radius.to_bits() as u64);
+        h = fnv1a_u64(h, sp.burnable as u64);
+        h = fnv1a_u64(h, sp.flammability.to_bits() as u64);
+        h = fnv1a_u64(h, sp.burn_duration_secs.to_bits() as u64);
+        h = fnv1a_u64(h, sp.retarget_period.to_bits() as u64);
+        h = fnv1a_u64(h, sp.max_chase_time.to_bits() as u64);
+        h = fnv1a_u64(h, sp.max_chase_dist.to_bits() as u64);
         h = fnv1a_u64(h, sp.sleep_res as u64);
         i += 1;
     }
+    h = fnv1a_u64(h, WILSON_STUNLOCK_RARELY_TICKS as u64);
+    h = fnv1a_u64(h, FIRE_TIMESTART_SECS.to_bits() as u64);
+    h = fnv1a_u64(h, SPRING_FIRE_RANGE_MOD.to_bits() as u64);
     h
 }
 

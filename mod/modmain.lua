@@ -1354,6 +1354,7 @@ local function observe()
             if werepig then record.werepig = true end
             -- The native pigman replica uses this tag for its Halloween display name.
             if entity.prefab == "pigman" and entity:HasTag("monster") then record.frankenpig = true end
+            if entity:HasTag("nightmare") then record.nightmare_corrupted = true end
             local combat = entity.replica and entity.replica.combat
             local targeting_player = combat and combat.GetTarget and combat:GetTarget() == player or false
             record.targeting_player, record.attacking = targeting_player, entity:HasTag("attack")
@@ -4299,7 +4300,8 @@ local function execute(command)
             if target:HasTag("player") or target:HasTag("noattack") then
                 error("The target is unavailable for this expedition")
             end
-            local allowed_species = combat_species[target.prefab] or (use_combat_rl and combat_rl_species[target.prefab])
+            local allowed_species = combat_species[target.prefab]
+                or (use_combat_rl and combat_rl_species[target.prefab] and (target.prefab ~= "monkey" or target:HasTag("nightmare")))
             if not allowed_species and catalog.disposition(target.prefab, target.GUID, target:HasTag("epic")) ~= "hostile" then
                 error("Mark this observed creature hostile before generic combat")
             end
@@ -5735,7 +5737,7 @@ do
         return math.floor(v * 1000 + 0.5) / 1000
     end
     local combat_player_anims = {
-        "run_loop", "run_pre", "run_pst", "idle_loop", "atk", "atk_pre", "punch", "hit",
+        "run_loop", "run_pre", "run_pst", "idle_loop", "atk", "atk_pre", "punch", "hit", "hit_darkness",
         "shock", "shock_pst", "electrocute", "frozen", "frozen_loop_pst",
         "quick_eat", "eat", "pickup", "doshortaction", "build_pre", "build_loop", "build_pst",
         "flute", "throw", "death", "ghost_idle",
@@ -5752,7 +5754,7 @@ do
         -- SHELL_HIDE
         "hide_loop", "hit_shield", "hide",
         -- HIT_FLINCH
-        "hit_out", "stun_loop", "stun_hit", "stun_pst", "shock_to_stun", "stunned_pre", "stunned_loop", "stunned_pst", "hit",
+        "hit_out", "stun_pre", "stun_loop", "stun_hit", "stun_pst", "shock_to_stun", "stunned_pre", "stunned_loop", "stunned_pst", "hit",
         -- SLEEP
         "sleep_pre", "sleep_loop", "sleep_pst",
         -- BURROW_OR_TELEPORT
@@ -5802,7 +5804,7 @@ do
         fire = {tier = 1, r = 3.0, damaging = true, light = true, active = true},
     }
     local combat_fissures = {fissure = true, fissure_lower = true, nightmarefissure = true, nightmarelight = true}
-    local combat_web_zones = {spiderden = 5.0, spiderden_2 = 7.0, spiderden_3 = 9.0, spiderhole = 5.0, dropperweb = 2.5}
+    local combat_web_zones = {spiderden = 5.0, spiderden_2 = 9.0, spiderden_3 = 9.0, spiderhole = 5.0, dropperweb = 2.5}
     local combat_ambient_lights = {
         campfire = true, firepit = true, pigtorch = true,
         flower_cave = true, flower_cave_double = true, flower_cave_triple = true,
@@ -5881,12 +5883,18 @@ do
         return best
     end
 
+    local function combat_is_inv_item(e)
+        if not e then return false end
+        if e.replica and e.replica.inventoryitem ~= nil then return true end
+        return e.HasTag and (e:HasTag("_inventoryitem") or e:HasTag("inventoryitem")) == true or false
+    end
+
     local function combat_is_meat_item(item)
         if not item or not item:IsValid() then return false end
         if item.prefab == "hambat" then return false end
-        if item.HasTag and item:HasTag("smallcreature") then return false end
+        if item.HasTag and (item:HasTag("smallcreature") or item:HasTag("hidesmeats")) then return false end
         if combat_meat_prefabs[item.prefab] then return true end
-        return item.HasTag and item:HasTag("meat") == true or false
+        return item.HasTag and (item:HasTag("edible_MEAT") == true or item:HasTag("meat") == true) or false
     end
 
     local function combat_can_craft_recipe(builder, name, counts, need_rope_total, other_prefab, other_need)
@@ -5902,9 +5910,7 @@ do
             end
         end
         if builder and builder.KnowsRecipe then
-            if builder:KnowsRecipe(name) then return true end
-            if builder.CanBuild and builder:CanBuild(name) then return true end
-            return false
+            return builder:KnowsRecipe(name) == true
         end
         return true
     end
@@ -6117,10 +6123,19 @@ do
             end
             local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
             if ov and ov.GetItems then
-                for _, it in pairs(ov:GetItems() or {}) do scan_item(it, false) end
+                local ov_hides = ov.inst and ov.inst.HasTag and ov.inst:HasTag("hidesmeats") == true
+                for _, it in pairs(ov:GetItems() or {}) do
+                    local prev_meat = carrying_meat
+                    scan_item(it, false)
+                    if ov_hides then carrying_meat = prev_meat end
+                end
             end
             if inv.GetEquips then
                 for _, it in pairs(inv:GetEquips() or {}) do scan_item(it, true) end
+            end
+            local active_cur = inv.GetActiveItem and inv:GetActiveItem()
+            if active_cur and active_cur:IsValid() and combat_is_meat_item(active_cur) then
+                carrying_meat = true
             end
         end
         -- Fallback count check from inv_data.items (for test harnesses with simplified inventory mocks).
@@ -6166,8 +6181,12 @@ do
         local hun_cur = hunger_rep and hunger_rep.GetCurrent and hunger_rep:GetCurrent() or nil
         local san_cur = sanity_rep and sanity_rep.GetCurrent and sanity_rep:GetCurrent() or nil
         local san_pct = sanity_rep and sanity_rep.GetPercent and sanity_rep:GetPercent() or (san_cur and (san_cur / 200) or nil)
+        -- CX-M1: DST moisture_replica only exposes IsWet(); numeric moisture lives on player entity (player_common.lua:234-250).
         local wet_pct = 0
-        if moisture_rep then
+        if player.GetMoisture and player.GetMaxMoisture then
+            local mx = player:GetMaxMoisture() or 100
+            wet_pct = mx > 0 and ((player:GetMoisture() or 0) / mx) or 0
+        elseif moisture_rep then
             if moisture_rep.GetMoisturePercent then wet_pct = moisture_rep:GetMoisturePercent() or 0
             elseif moisture_rep.GetMoisture and moisture_rep.GetMaxMoisture then
                 local mx = moisture_rep:GetMaxMoisture() or 100
@@ -6218,6 +6237,17 @@ do
             or (body_ent and combat_item_pct(body_ent))
             or 0
 
+        -- Build 768999 freezable.lua:15-19: coldness decays -1 every 3.0s (not full wipe at 3.0s).
+        if (combat_rl.coldness or 0) > 0 and combat_rl.cold_next_decay and t >= combat_rl.cold_next_decay then
+            local steps = math.floor((t - combat_rl.cold_next_decay) / 3.0) + 1
+            combat_rl.coldness = math.max(0, (combat_rl.coldness or 0) - steps)
+            if combat_rl.coldness > 0 then
+                combat_rl.cold_next_decay = combat_rl.cold_next_decay + steps * 3.0
+            else
+                combat_rl.cold_next_decay = nil
+            end
+        end
+
         -- Scan nearby entities: capture mobs (cap 16 within 30u), whitelisted FX/hazards/lights/drops/obstacles (cap 12).
         local combat_rep = player.replica and player.replica.combat
         local raw_mobs, raw_hazards, solid_obs = {}, {}, {}
@@ -6250,7 +6280,7 @@ do
 
                 -- 1) Whitelisted projectile / AoE FX / fires MUST be checked BEFORE generic HasTag("FX") skip!
                 local fx_spec = combat_fx_hazards[pr]
-                if fx_spec and d2 <= 900 then
+                if fx_spec and d2 <= 1024 then
                     local hvx, hvz = update_ent_vel(combat_rl.vel_cache, "h:" .. id_str, ex, ez, t)
                     local active_flag = fx_spec.active
                     if pr == "cavein_boulder" and (not ey or ey <= 0.3) then active_flag = false end
@@ -6265,7 +6295,7 @@ do
                             can_see = can_see_ent,
                         },
                     }
-                elseif pr == "lantern" and d2 <= 900 then
+                elseif pr == "lantern" and d2 <= 1024 then
                     local raw_lr = lantern_light_radius(ent, nearby_ents)
                     if can_see_ent and is_closer_ent(d2, ent, vis_lan_d2, vis_lan_ent) then
                         vis_lan_d2, vis_lan_ent, vis_lan_r = d2, ent, raw_lr
@@ -6284,7 +6314,7 @@ do
                             can_see = can_see_ent, vis = can_see_ent,
                         },
                     }
-                elseif pr == "torch" and d2 <= 900 then
+                elseif pr == "torch" and d2 <= 1024 then
                     local raw_lr = read_light_radius(ent.Light)
                     local landed = not ent:HasTag("FX") and not ent:HasTag("activeprojectile")
                     local lit_torch = ent:HasTag("fire") or raw_lr > 0.5
@@ -6304,7 +6334,7 @@ do
                             },
                         }
                     end
-                elseif combat_fissures[pr] and d2 <= 900 then
+                elseif combat_fissures[pr] and d2 <= 1024 then
                     local raw_lr = read_light_radius(ent.Light)
                     raw_hazards[#raw_hazards + 1] = {
                         tier = 1, d2 = d2, guid_num = guid_num,
@@ -6316,7 +6346,11 @@ do
                             can_see = can_see_ent,
                         },
                     }
-                elseif combat_web_zones[pr] and d2 <= 900 then
+                    if pr == "nightmarelight" and d2 <= 600.25 then
+                        local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(1.0) or 1.0
+                        if rad > 0.05 then solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5} end
+                    end
+                elseif combat_web_zones[pr] and d2 <= 1024 then
                     local web_destructible = (pr:sub(1, 9) == "spiderden")
                     raw_hazards[#raw_hazards + 1] = {
                         tier = 3, d2 = d2, guid_num = guid_num,
@@ -6327,13 +6361,13 @@ do
                             is_destructible = web_destructible, destructible = web_destructible, can_see = can_see_ent,
                         },
                     }
-                    if d2 <= 400 and pr ~= "dropperweb" then
+                    if d2 <= 600.25 and pr ~= "dropperweb" then
                         local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(0.75) or 0.75
                         if rad > 0.05 then solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5} end
                     end
-                elseif combat_ambient_lights[pr] and d2 <= 324 then -- 18u rev 12 cap
+                elseif combat_ambient_lights[pr] and d2 <= 600.25 then
                     local raw_lr = read_light_radius(ent.Light)
-                    if raw_lr > 0.5 or pr == "lava_pond" then
+                    if d2 <= 324 and (raw_lr > 0.5 or pr == "lava_pond") then
                         raw_hazards[#raw_hazards + 1] = {
                             tier = 3, d2 = d2, guid_num = guid_num,
                             rec = {
@@ -6344,11 +6378,12 @@ do
                             },
                         }
                     end
-                    if pr == "lava_pond" and d2 <= 400 then
-                        local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(2.0) or 2.0
-                        solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5}
+                    if pr == "lava_pond" or pr == "campfire" or pr == "firepit" or pr == "pigtorch" or pr:sub(1, 9) == "mushtree_" then
+                        local def_r = (pr == "lava_pond") and 2.0 or (pr:sub(1, 9) == "mushtree_" and 0.5 or 0.4)
+                        local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(def_r) or def_r
+                        if rad > 0.05 then solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5} end
                     end
-                elseif combat_gear_prefabs[pr] and d2 <= 256 then
+                elseif combat_gear_prefabs[pr] and d2 <= 1024 then
                     if d2 <= 144 then
                         dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
                     end
@@ -6374,30 +6409,30 @@ do
                             if combat_rl.tracked_mobs[id_str] then
                                 record_kill(id_str, pr, is_franken)
                             end
-                            -- Build 768999: icehound death applies +2 coldness within 4.0u (3.0s wear-off).
+                            -- Build 768999 freezable.lua:15-19: icehound death applies +2 coldness within 4.0u (-1 every 3.0s = 6.0s total).
                             if pr == "icehound" and d2 <= 16.0 and not combat_rl.icehound_deaths[id_str] then
                                 combat_rl.icehound_deaths[id_str] = true
-                                local base_cold = (t < (combat_rl.cold_until or 0)) and (combat_rl.coldness or 0) or 0
-                                combat_rl.coldness = math.min(4, base_cold + 2)
-                                combat_rl.cold_until = t + 3.0
+                                combat_rl.coldness = math.min(4, (combat_rl.coldness or 0) + 2)
+                                combat_rl.cold_next_decay = t + 3.0
                             end
                         else
                             local is_goal = combat_rl.target_set[id_str] == true
-                            local max_d2 = is_goal and 1024 or 900 -- 30u cap (32u for explicit goal target)
-                            if d2 <= max_d2 then
+                            if d2 <= 1024 then -- 32u unified scan cap (CX-M6)
                                 seen_live_mobs[id_str] = true
                                 local targeting = (mob_combat and mob_combat.GetTarget and mob_combat:GetTarget() == player) == true
                                 local is_werepig = ((pr == "pigman" or pr == "pigguard") and ent:HasTag("werepig") == true)
                                 local is_nightmare = (ent:HasTag("nightmare") == true)
                                 local is_monster = (ent:HasTag("monster") == true)
+                                local is_vampire_bunny = (pr == "bunnyman" and is_monster)
                                 local is_beardlord = (pr == "bunnyman" and (ent:HasTag("beardlord") == true or (san_pct ~= nil and san_pct <= 0.40)))
                                 local is_shell = (ent:HasTag("shell") == true)
                                 local is_scary = (ent:HasTag("scarytoprey") == true)
-                                local is_hostile = ent:HasTag("hostile") == true
+                                local is_normal_monkey = (pr == "monkey" and not is_nightmare)
+                                local is_hostile = (not is_normal_monkey) and (ent:HasTag("hostile") == true)
                                 if is_hostile and is_sanity_shadow(pr) and ent.HostileToPlayerTest then
                                     is_hostile = ent:HostileToPlayerTest(player) == true
                                 end
-                                if targeting or is_werepig or is_franken or (pr == "monkey" and is_nightmare) or combat_aggressive_prefabs[pr] then
+                                if not is_normal_monkey and (targeting or is_werepig or is_franken or (pr == "monkey" and is_nightmare) or combat_aggressive_prefabs[pr]) then
                                     is_hostile = true
                                 end
                                 local an, af = detect_anim(ent, combat_mob_anims)
@@ -6413,18 +6448,23 @@ do
                                 local mob_on_web = (creep and creep.OnCreep and creep:OnCreep(ex, 0, ez) == true) or false
                                 local can_hit = can_see_ent and not is_noatk and not is_invis
                                     and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(ent) == true)
-                                -- Exact Rust mobs.rs:233 is_variant_special parity (5 special variants).
+                                -- Exact Rust mobs.rs (lines 246, 455, 1411, 1417) is_variant_special parity.
                                 local is_variant = is_franken or is_beardlord
                                     or pr == "knight_nightmare" or pr == "bishop_nightmare" or pr == "rook_nightmare"
+                                    or ((pr == "slurtle" or pr == "snurtle") and is_shell)
+                                    or (pr == "bee" and is_scary)
+                                    or (pr == "beefalo" and (is_scary or ent:HasTag("hostile") == true))
 
+                                local prev_tr = combat_rl.tracked_mobs[id_str]
                                 combat_rl.tracked_mobs[id_str] = {
                                     prefab = pr, x = ex, z = ez, last_seen = t,
                                     frankenpig = is_franken, targeting = targeting, hostile = is_hostile,
-                                    was_attacked = (combat_rl.tracked_mobs[id_str] and combat_rl.tracked_mobs[id_str].was_attacked) or is_goal or targeting,
+                                    was_attacked = (prev_tr and prev_tr.was_attacked == true) or false,
+                                    saw_death = (prev_tr and prev_tr.saw_death == true) or (an == "death"),
                                 }
                                 raw_mobs[#raw_mobs + 1] = {
                                     p0 = is_goal and 0 or 1,
-                                    p1 = (targeting or is_atk) and 0 or 1,
+                                    p1 = ((not is_normal_monkey) and (targeting or is_atk)) and 0 or 1,
                                     p2 = is_hostile and 0 or 1,
                                     d2 = d2, guid_num = guid_num,
                                     rec = {
@@ -6436,14 +6476,15 @@ do
                                         invisible = is_invis, hiding = is_hiding, burning = is_burning,
                                         can_see = can_see_ent, can_hit = can_hit, on_web = mob_on_web,
                                         monster = is_monster, nightmare = is_nightmare, werepig = is_werepig,
-                                        beardlord = is_beardlord, shell = is_shell, scarytoprey = is_scary,
+                                        beardlord = is_beardlord, vampire_bunny = is_vampire_bunny,
+                                        shell = is_shell, scarytoprey = is_scary,
                                         variant = is_variant,
                                     },
                                 }
                             end
                         end
-                    elseif not ent:HasTag("inventoryitem") and d2 <= 400 then
-                        -- General obstacles for both clr16 (<= 20u) and Tier 4 hazard tokens (<= 14u).
+                    elseif not combat_is_inv_item(ent) and d2 <= 600.25 then
+                        -- General obstacles for both clr16 (<= 24.5u = 20u + 4.5u max_r) and Tier 4 hazard tokens (<= 14u).
                         local is_pond = combat_water_ponds[pr] == true
                         local is_perm = combat_permanent_barriers[pr] == true
                         local is_obs = is_pond or is_perm or ent:HasTag("wall") or ent:HasTag("blocker")
@@ -6478,8 +6519,8 @@ do
                                 end
                             end
                         end
-                    elseif ent:HasTag("inventoryitem") and d2 <= 144 and combat_rl.frog_seen_at and (t - combat_rl.frog_seen_at) <= 6.0 then
-                        -- Capture frog-stolen inventory items within 12u as Tier 2 DROPPED_GEAR.
+                    elseif combat_is_inv_item(ent) and d2 <= 144 and combat_rl.frog_seen_at and (t - combat_rl.frog_seen_at) <= 6.0 then
+                        -- Capture frog-stolen inventory items within 12u as Tier 2 DROPPED_GEAR (CX-M5).
                         dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
                         raw_hazards[#raw_hazards + 1] = {
                             tier = 2, d2 = d2, guid_num = guid_num,
@@ -6496,15 +6537,15 @@ do
             end
         end
 
-        -- Check tracked mobs that vanished from nearby_ents (e.g. despawned corpse or slain shadow).
+        -- CX-M3: Only credit kill on observed death (`isdead` or observed `death` anim), never raw vanish/head-latch/despawn!
         for id_str, tr in pairs(combat_rl.tracked_mobs) do
             if not seen_live_mobs[id_str] then
                 local ent = G.Ents[tonumber(id_str)]
-                if not ent or not ent:IsValid() or ent:HasTag("isdead") then
-                    local md2 = (tr.x - px)^2 + (tr.z - pz)^2
-                    if tr.was_attacked and md2 <= 400 then
-                        record_kill(id_str, tr.prefab, tr.frankenpig)
-                    end
+                local observed_dead = (ent and ent:IsValid() and ent:HasTag("isdead") == true) or (tr.saw_death == true)
+                if observed_dead then
+                    record_kill(id_str, tr.prefab, tr.frankenpig)
+                    combat_rl.tracked_mobs[id_str] = nil
+                elseif not ent or not ent:IsValid() then
                     combat_rl.tracked_mobs[id_str] = nil
                 end
             elseif tr.prefab == "frog" then
@@ -6569,8 +6610,11 @@ do
         combat_rl.ground_torch_ids = ground_torches
         combat_rl.dropped_gear = dropped_gear
 
-        local cold_val = is_frozen and 4 or ((t < (combat_rl.cold_until or 0)) and (combat_rl.coldness or 0) or 0)
-        if cold_val == 0 then combat_rl.coldness = 0 end
+        if is_frozen then
+            combat_rl.coldness = 0
+            combat_rl.cold_next_decay = nil
+        end
+        local cold_val = is_frozen and 4 or (combat_rl.coldness or 0)
 
         local ws = world_state() or {}
         local w_shard = ws.shard or ((world and world.HasTag and world:HasTag("cave")) and "caves" or "surface")
@@ -6592,7 +6636,7 @@ do
             wetness = r2(wet_pct),
             busy = is_busy, moving = is_moving, mv = is_moving,
             attacking = is_attacking, atk = is_attacking,
-            crafting = crafting_now, flinching = (panim == "hit"),
+            crafting = crafting_now, flinching = (panim == "hit" or panim == "hit_darkness"),
             electrocuted = is_electrocuted, frozen = is_frozen,
             coldness = r2(cold_val), in_cold_chill = cold_val > 0,
             in_light = is_in_light, lit = is_in_light,
@@ -6631,7 +6675,7 @@ do
 
         return {
             schema_version = "combat_v1",
-            session = session, t = G.walltime(), sim_t = r2(t), seq = frame_seq, lc = lc,
+            session = session, combat_gen = combat_rl.gen or 0, t = G.walltime(), sim_t = r2(t), seq = frame_seq, lc = lc,
             world = {
                 shard = w_shard, phase = w_phase, full_moon = w_full_moon,
                 nightmare_phase = ws.nightmare_phase, day = ws.day, season = ws.season,
@@ -6838,10 +6882,19 @@ do
             return true
         end
         if not frame then return false end
+        -- CX-M3: Never declare encounter cleared/escaped while a slurper is latched on Wilson's head!
+        if frame.p and (frame.p.head_slurper == true or frame.p.slurper_head == true) then
+            combat_rl.clear_since = nil
+            return false
+        end
         local mobs = frame.mobs or {}
         local mode = combat_rl.mode or "defend_only"
         local px, pz = frame.p.x or 0, frame.p.z or 0
         local cleared, outcome, reason = false, "cleared", "threats_cleared"
+
+        local function is_normal_monkey_rec(m)
+            return m.prefab == "monkey" and m.nightmare ~= true
+        end
 
         if mode == "engage_target" then
             local target_alive, close_pursuer = false, false
@@ -6849,7 +6902,7 @@ do
                 if not m.dead then
                     if combat_rl.target_set[m.id] then target_alive = true end
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
-                    if (m.targeting or m.atk) and d2 <= 144 then close_pursuer = true end
+                    if not is_normal_monkey_rec(m) and (m.targeting or m.atk) and d2 <= 144 then close_pursuer = true end
                 end
             end
             if not target_alive and not close_pursuer then
@@ -6858,7 +6911,7 @@ do
         elseif mode == "clear_hostiles" then
             local any_hostile = false
             for _, m in ipairs(mobs) do
-                if not m.dead and (m.hostile or m.targeting) then
+                if not m.dead and not is_normal_monkey_rec(m) and (m.hostile or m.targeting) then
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
                     if d2 <= 400 then any_hostile = true; break end
                 end
@@ -6869,7 +6922,7 @@ do
         elseif mode == "defend_only" then
             local any_threat = false
             for _, m in ipairs(mobs) do
-                if not m.dead and not m.sleeping then
+                if not m.dead and not m.sleeping and not is_normal_monkey_rec(m) then
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
                     if (m.targeting and d2 <= 256) or ((m.hostile and m.atk) and d2 <= 100) then
                         any_threat = true; break
@@ -6882,7 +6935,7 @@ do
         elseif mode == "evade_and_escape" then
             local pursuing_or_close = false
             for _, m in ipairs(mobs) do
-                if not m.dead and not m.sleeping then
+                if not m.dead and not m.sleeping and not is_normal_monkey_rec(m) then
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
                     if (m.targeting and d2 <= 400) or (m.hostile and d2 <= 196) then
                         pursuing_or_close = true; break
@@ -7124,14 +7177,17 @@ do
             local slot_idx = verb - 23 -- 1..16
             local tid = (type(resp.target_id) == "string" or type(resp.target_id) == "number") and tostring(resp.target_id) or combat_rl.last_slot_guids[slot_idx]
             local target = tid and G.Ents[tonumber(tid)] or nil
+            local normal_monkey_bystander = target and target.prefab == "monkey"
+                and not target:HasTag("nightmare") and not combat_rl.target_set[tostring(target.GUID)]
             if target and target:IsValid() and target.Transform and target.prefab ~= "minotaur"
+                and not normal_monkey_bystander
                 and not target:HasTag("INLIMBO") and not target:HasTag("isdead") and not target:HasTag("noattack")
                 and not target:HasTag("invisible") and can_see(target) then
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local dist2 = (tx - px)^2 + (tz - pz)^2
                 local pr = target.prefab
                 local phys_r = (target.GetPhysicsRadius and target:GetPhysicsRadius(0.5)) or 0.5
-                local melee_r = 2.0 + phys_r + 0.5
+                local melee_r = 2.0 + phys_r
                 local can_chain = player:HasTag("attack") and dist2 <= melee_r * melee_r
                 if busy and not can_chain then return end
                 local is_neutral = combat_neutral_force[pr]
@@ -7142,7 +7198,8 @@ do
                 if can_chain then
                     G.SendRPCToServer(G.RPC.AttackButton, target, force_atk, nil, false, true)
                 elseif combat_rl.pursuing_id ~= target.GUID or not player:HasTag("moving") or t >= (combat_rl.atk_retry or 0) then
-                    G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.ATTACK.code, tx, tz, target, true, force_atk and 2 or 0, not force_atk, nil, nil, false)
+                    -- CX-M2: Pass noforce=true always (keeping controlmods=2 for neutral targets) so playercontroller approaches instead of swinging in place!
+                    G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.ATTACK.code, tx, tz, target, true, force_atk and 2 or 0, true, nil, nil, false)
                     combat_rl.atk_retry = t + 0.35
                 end
                 if combat_rl.tracked_mobs[tostring(target.GUID)] then
@@ -7176,7 +7233,7 @@ do
 
         if verb == 9 and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[9] or 0) then
             local gear = rl_find_nearest(px, pz, 3.5, function(e)
-                return (combat_gear_prefabs[e.prefab] or (e:HasTag("inventoryitem") and e.prefab ~= "lantern" and e.prefab ~= "torch"))
+                return (combat_gear_prefabs[e.prefab] or (combat_is_inv_item(e) and e.prefab ~= "lantern" and e.prefab ~= "torch"))
                     and can_see(e)
             end)
             if gear and G.ACTIONS.PICKUP then
@@ -7277,19 +7334,21 @@ do
                     combat_rl.move_hold_req_id = combat_rl.req_id
                     combat_rl.action_hold_until = t + 0.30
                 else
-                    local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
+                    local gl = rl_find_nearest(px, pz, 3.5, function(e)
+                        if e.prefab ~= "lantern" or not can_see(e) then return false end
+                        local r = lantern_light_radius(e)
+                        local pct = (r - 3) / 2
+                        return r > 0.5 and pct >= 0.015 and pct < 0.995
+                    end)
                     if gl and G.RPC.ControllerUseItemOnSceneFromInvTile then
                         local gl_r = lantern_light_radius(gl)
-                        local gl_pct = (gl_r - 3) / 2
-                        if gl_r > 0.5 and gl_pct >= 0.015 and gl_pct < 0.995 then
-                            crl_verb_ready(16, 0.25)
-                            crl_commit_non_loco(false)
-                            G.SendRPCToServer(G.RPC.ControllerUseItemOnSceneFromInvTile, refuel_act.code, bulb, gl)
-                            combat_rl.pending_refuel = {kind = "ground", target = gl, r0 = gl_r, deadline = t + 2.5}
-                            combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gl.GUID, 16, gl
-                            combat_rl.pursuing_deadline = t + 2.5
-                            combat_rl.move_hold_req_id = combat_rl.req_id
-                        end
+                        crl_verb_ready(16, 0.25)
+                        crl_commit_non_loco(false)
+                        G.SendRPCToServer(G.RPC.ControllerUseItemOnSceneFromInvTile, refuel_act.code, bulb, gl)
+                        combat_rl.pending_refuel = {kind = "ground", target = gl, r0 = gl_r, deadline = t + 2.5}
+                        combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gl.GUID, 16, gl
+                        combat_rl.pursuing_deadline = t + 2.5
+                        combat_rl.move_hold_req_id = combat_rl.req_id
                     end
                 end
             end
@@ -7321,7 +7380,7 @@ do
                 combat_rl.move_hold_req_id = combat_rl.req_id
                 combat_rl.action_hold_until = t + 0.45
             end
-        elseif verb == 20 and combat_rl.allow_panflute and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[20] or 0) then
+        elseif verb == 20 and combat_rl.allow_panflute and not busy and not active_item and t >= (combat_rl.verb_cd[20] or 0) then
             local it = combat_find_inv_best(player, {panflute = 1}, false, 0.05)
             if it and G.ACTIONS.PLAY then
                 crl_verb_ready(20, 1.2)
@@ -7531,6 +7590,7 @@ do
         for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 10.5)) do
             if ent and ent:IsValid() and ent ~= player and ent.Transform and ent.prefab ~= "minotaur"
                 and ent.prefab ~= "butterfly" and ent.prefab ~= "mole"
+                and (ent.prefab ~= "monkey" or ent:HasTag("nightmare"))
                 and not ent:HasTag("INLIMBO") and not ent:HasTag("player") and not ent:HasTag("isdead")
                 and not ent:HasTag("invisible") and not ent:HasTag("sleeping") then
                 local mc = ent.replica and ent.replica.combat

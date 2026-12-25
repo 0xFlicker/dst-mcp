@@ -29,6 +29,7 @@ pub enum MobState {
     Lure,
     TeleportDisappear,
     TeleportAppear,
+    HornPincerDisappear,
     HornPincerHidden,
     RookPawLoop,
     RookCharge,
@@ -80,8 +81,12 @@ pub struct Mob {
     pub atk_hit_done: bool,
     pub atk_period: f32,
     pub atk_cd: f32,
+    /// Exact integer tick attack cooldown (`CX-25a`: zero `f32` `1/30` `+1t` drift!).
+    pub atk_cd_ticks: u32,
     pub target: MobTarget,
     pub chase_timer: f32,
+    /// `CX-03`: tracks `ChaseAndAttack.startruntime != nil` (invalidated ONLY on outgoing hit/miss, NEVER `take_hit`!).
+    pub chase_timer_armed: bool,
     pub hit_recovery_rem: f32,
     pub hitreact_count: u32,
     pub retarget_ticks: u32,
@@ -94,19 +99,34 @@ pub struct Mob {
     pub rook_charge_ticks: u32,
     pub rook_hit_player_cd: f32,
     pub rook_hit_mobs_mask: u32, // per-charge debounce bitmask across mob indices
+    pub rook_hit_target: bool,   // CX-05: restarts CD on exit without halting before collateral sweep
     pub bishop_reticle_id: u32,
     pub bishop_locked_x: f32,
     pub bishop_locked_z: f32,
+    pub bishop_tracking_speed: f32,
     pub franken_walk_secs: f32,
     pub franken_run_speed: f32,
     pub poop_ammo: u8,
-    pub poop_regen_secs: f32,
     pub sleep_rem_secs: f32,
+    pub sleeper_testperiod: f32,
     pub burn_rem_secs: f32,
     pub ooc_secs: f32,
+    pub regen_accum_ticks: u32, // CX-14 / P1-2: discrete regen cadence for bunnyman & surface chess
+    pub panic_fleeing: bool,    // CX-14: bunnyman 6u->30u panic hysteresis
     pub battlecry_cd: f32,
+    pub chase_active: bool,
+    /// CX-07 (`combat.lua:829-843`, `chaseandattack.lua:96-117`): re-arms `startruntime` + `BattleCry`
+    /// ONLY on a `0.125s` (`4t`) brain visit where `!is_attack_tag && atk_cd_ticks > 0`!
+    pub need_rearm_chase_bc: bool,
+    pub bt_visit_ticks: u8,
+    pub buffered_doattack: bool, // CX-25f: buffers `doattack` during hit states (knight/bishop/rook/bat)
     pub shadow_deaggro_rem: f32,
     pub shadow_provoked_rem: f32,
+    pub sane_since_tick: u64,        // CX-23b: overlapping sanity-shadow deaggro window
+    pub last_was_attacked_tick: u64, // CX-23b: overlapping +6s provoked window
+    pub coldness: f32,               // CX-22c: icehound AoE freeze on nearby freezable mobs
+    pub cold_wearoff_rem: f32,
+    pub frozen_ticks: u32,
     pub horn_reappear_rem: f32,
     pub frog_hop_tick: u32,
     pub butterfly_hover_ticks: u32,
@@ -140,7 +160,7 @@ pub struct MobTickEvents {
     pub slurtle_explosions: Vec<(f32, f32)>,
     pub firehound_deaths: Vec<(f32, f32)>,
     pub icehound_deaths: Vec<(f32, f32)>,
-    pub frog_steal_pos: Option<(f32, f32)>,
+    pub frog_steal_pos: Vec<(f32, f32)>,
     pub slurper_attach_idx: Option<usize>,
     pub sanity_gain: f32,
     pub kills: u16,
@@ -197,11 +217,13 @@ impl Mob {
             atk_hit_done: false,
             atk_period,
             atk_cd: 0.0,
+            atk_cd_ticks: 0,
             target: if pre_aggro { MobTarget::Player } else { MobTarget::None },
             chase_timer: 0.0,
+            chase_timer_armed: false,
             hit_recovery_rem: 0.0,
             hitreact_count: 0,
-            retarget_ticks: rng.range_u32(30),
+            retarget_ticks: rng.range_u32(((sp.retarget_period * (TICK_RATE_HZ as f32)).round() as u32).max(1)),
             walk_cycle_tick: 0,
             shell_dmg_taken: 0.0,
             shell_timer: 0.0,
@@ -209,19 +231,39 @@ impl Mob {
             rook_charge_ticks: 0,
             rook_hit_player_cd: 0.0,
             rook_hit_mobs_mask: 0,
+            rook_hit_target: false,
             bishop_reticle_id: 0,
             bishop_locked_x: x,
             bishop_locked_z: z,
+            bishop_tracking_speed: 0.50,
             franken_walk_secs: 0.0,
             franken_run_speed: 0.8,
             poop_ammo: 3,
-            poop_regen_secs: 35.0,
             sleep_rem_secs: 0.0,
+            sleeper_testperiod: if matches!(
+                species,
+                SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound | SpeciesId::Tallbird
+            ) {
+                rng.range_f32(SLEEPER_HOUND_TEST_MIN, SLEEPER_HOUND_TEST_MAX)
+            } else {
+                SLEEPER_DEFAULT_TEST_PERIOD
+            },
             burn_rem_secs: 0.0,
             ooc_secs: 0.0,
-            battlecry_cd: rng.range_f32(0.0, 2.0),
+            regen_accum_ticks: 0,
+            panic_fleeing: false,
+            battlecry_cd: 0.0, // `combat.lua:28`: nextbattlecrytime = nil (fires immediately on first ChaseAndAttack!)
+            chase_active: false,
+            need_rearm_chase_bc: false,
+            bt_visit_ticks: 4,
+            buffered_doattack: false,
             shadow_deaggro_rem: 0.0,
             shadow_provoked_rem: 0.0,
+            sane_since_tick: 0,
+            last_was_attacked_tick: 0,
+            coldness: 0.0,
+            cold_wearoff_rem: 0.0,
+            frozen_ticks: 0,
             horn_reappear_rem: 0.0,
             frog_hop_tick: 0,
             butterfly_hover_ticks: 44,
@@ -270,14 +312,63 @@ impl Mob {
         self.target == MobTarget::Player
     }
 
-    /// Client-visible `CanTarget` check (`replica.combat:CanTarget` + `HostileToPlayerTest`).
+    #[inline]
+    pub fn set_atk_cd(&mut self, secs: f32) {
+        let ticks = (secs.max(0.0) * (TICK_RATE_HZ as f32)).round() as u32;
+        self.atk_cd_ticks = ticks;
+        self.atk_cd = (ticks as f32) * DT;
+    }
+
+    #[inline]
+    pub fn in_atk_cd(&self) -> bool {
+        self.atk_cd_ticks > 0 || self.atk_cd > 1e-4
+    }
+
+    /// CX-22c: Apply coldness (e.g. `+2` from nearby `icehound` death) to freezable mobs.
+    pub fn add_coldness(&mut self, amt: f32) {
+        if !self.alive()
+            || self.species.is_shadow()
+            || matches!(self.species, SpeciesId::Icehound | SpeciesId::Worm | SpeciesId::Butterfly)
+        {
+            return;
+        }
+        self.coldness += amt;
+        self.cold_wearoff_rem = WILSON_COLDNESS_WEAROFF_SECS;
+        let resist = match self.species {
+            SpeciesId::Beefalo
+            | SpeciesId::Knight
+            | SpeciesId::KnightNightmare
+            | SpeciesId::Bishop
+            | SpeciesId::BishopNightmare
+            | SpeciesId::Rook
+            | SpeciesId::RookNightmare => 4.0,
+            SpeciesId::Spider
+            | SpeciesId::Bee
+            | SpeciesId::Killerbee
+            | SpeciesId::Frog
+            | SpeciesId::Bat
+            | SpeciesId::Mole => 1.0,
+            _ => 2.0,
+        };
+        if self.coldness >= resist {
+            self.coldness = 0.0;
+            self.cold_wearoff_rem = 0.0;
+            self.frozen_ticks = WILSON_FREEZE_DURATION_TICKS;
+            self.vx = 0.0;
+            self.vz = 0.0;
+            self.enter_state(MobState::Idle, 0);
+        }
+    }
+
+    /// Client-visible `CanTarget` check (`combat_replica.lua:457-492`).
     #[inline]
     pub fn can_be_targeted(&self, player: &Player) -> bool {
         if !self.alive() || self.is_invisible_tag || self.is_noattack_tag {
             return false;
         }
-        // Sanity shadows cannot be targeted by sane players unless actively targeting the player!
-        if self.species.is_sanity_shadow() && !player.insane && !self.targeting_player() {
+        // CX-23a (`combat_replica.lua:465-489`): sane Wilson cannot pre-attack ANY unengaged
+        // `shadowcreature` OR `nightmarecreature` unless it is actively targeting Wilson!
+        if self.species.is_shadow() && !player.insane && !self.targeting_player() {
             return false;
         }
         true
@@ -336,11 +427,11 @@ impl Mob {
             MobState::BurrowIdle => {
                 if self.species == SpeciesId::Mole { "idle_under" } else { "mound_idle" }
             }
-            MobState::BurrowMove => "walk_loop",
+            MobState::BurrowMove => "dirt_move",
             MobState::Lure => "lure",
             MobState::TeleportDisappear => "disappear",
             MobState::TeleportAppear => "appear",
-            MobState::HornPincerHidden => "disappear",
+            MobState::HornPincerDisappear | MobState::HornPincerHidden => "disappear",
             MobState::RookPawLoop => {
                 if self.state_ticks < 7 { "atk_pre" } else { "paw_loop" }
             }
@@ -368,18 +459,21 @@ impl Mob {
             self.state,
             MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure | MobState::HornPincerHidden
         ) && self.species != SpeciesId::Mole;
+        // CX-06 (`SGshadowcreature.lua:160-217`): ordinary shadow `disappear` (`hit`) & `appear`
+        // do NOT carry `"noattack"`! Only Mole underground/stunned and Ruinsnightmare's horn-pincer
+        // disappear/hidden phase are untargetable!
         self.is_noattack_tag = (self.species == SpeciesId::Mole
             && matches!(self.state, MobState::BurrowIdle | MobState::BurrowMove | MobState::MoleStunned))
             || matches!(
                 self.state,
-                MobState::TeleportDisappear | MobState::TeleportAppear | MobState::HornPincerHidden
+                MobState::HornPincerDisappear | MobState::HornPincerHidden
             );
 
         // Exact Build `768999` replicated `attack` & `busy` tag drop windows!
         self.is_attack_tag = match self.state {
             MobState::Windup | MobState::Attack | MobState::RookCharge | MobState::SlurperHeadslurp | MobState::SlurperMiss => {
-                if self.species == SpeciesId::Tallbird && self.state == MobState::Attack && self.state_ticks >= 14 {
-                    false // Tallbird drops attack & busy at F14!
+                if self.species == SpeciesId::Tallbird && self.state == MobState::Attack && self.state_ticks >= 4 {
+                    false // Tallbird: 10f Windup + 4f Attack = total F14 drop of attack & busy tags!
                 } else if self.species.is_bunnyman() && self.state == MobState::Attack && self.state_ticks >= 13 {
                     false // Bunnyman drops attack & busy at F13!
                 } else if self.species == SpeciesId::Pigman && self.state == MobState::Attack && self.state_ticks >= 13 {
@@ -388,53 +482,66 @@ impl Mob {
                     true
                 }
             }
+            // CX-17c (`SGbishop.lua:386`): `atk2_pst` (`AttackRecover`) retains `"attack"` tag!
+            MobState::AttackRecover => matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare),
             _ => false,
         };
 
-        self.is_busy_tag = match self.state {
-            MobState::Idle | MobState::Walk | MobState::Run | MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure => false,
-            MobState::Taunt => self.species != SpeciesId::Tallbird, // Tallbird taunt `{canrotate}` ONLY!
-            MobState::Attack => {
-                if self.species == SpeciesId::Worm {
-                    false // Worm attack is `{attack, nohit}` ONLY (NO busy tag!)
-                } else if self.species == SpeciesId::Tallbird && self.state_ticks >= 14 {
-                    false
-                } else if (self.species.is_bunnyman() || self.species == SpeciesId::Pigman) && self.state_ticks >= 13 {
-                    false
-                } else if matches!(self.species, SpeciesId::Bee | SpeciesId::Killerbee | SpeciesId::Frog) {
-                    false
-                } else {
-                    true
+        self.is_busy_tag = if self.frozen_ticks > 0 {
+            true
+        } else {
+            match self.state {
+                MobState::Idle | MobState::Walk | MobState::Run | MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure => false,
+                // Tallbird `{canrotate}`, Worm `{taunting}`, Slurtle `{}` lack `"busy"` during taunt!
+                // CX-13 (`SGknight.lua:198`): Knight clears `"busy"` at F48; CX-17c (`SGbishop.lua`): Bishop clears at F39!
+                MobState::Taunt => match self.species {
+                    SpeciesId::Tallbird | SpeciesId::Worm | SpeciesId::Slurtle => false,
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => self.state_ticks < 48,
+                    SpeciesId::Bishop | SpeciesId::BishopNightmare => self.state_ticks < 39,
+                    _ => true,
+                },
+                MobState::Attack => {
+                    if self.species == SpeciesId::Worm {
+                        false // Worm attack is `{attack, nohit}` ONLY (NO busy tag!)
+                    } else if self.species == SpeciesId::Tallbird && self.state_ticks >= 4 {
+                        false
+                    } else if (self.species.is_bunnyman() || self.species == SpeciesId::Pigman) && self.state_ticks >= 13 {
+                        false
+                    } else if matches!(self.species, SpeciesId::Bee | SpeciesId::Killerbee | SpeciesId::Frog) {
+                        false
+                    } else {
+                        true
+                    }
                 }
-            }
-            MobState::Hit => {
-                match self.species {
-                    // Tagless `hit` (no busy): spider_warrior, spider_spitter, spider_dropper, tallbird, beefalo
-                    SpeciesId::SpiderWarrior
-                    | SpeciesId::SpiderSpitter
-                    | SpeciesId::SpiderDropper
-                    | SpeciesId::Tallbird
-                    | SpeciesId::Beefalo => false,
-                    // Rook hit clears busy at F7 (11f total)
-                    SpeciesId::Rook | SpeciesId::RookNightmare => self.state_ticks < ROOK_HIT_BUSY_CLEAR_TICK,
-                    // Bishop hit clears busy at F8 (17f total)
-                    SpeciesId::Bishop | SpeciesId::BishopNightmare => self.state_ticks < 8,
-                    // Knight hit clears busy at F11 (17f total)
-                    SpeciesId::Knight | SpeciesId::KnightNightmare => self.state_ticks < 11,
-                    // Bat hit clears busy at F10 (12f total)
-                    SpeciesId::Bat => self.state_ticks < 10,
-                    _ => true, // spider, hider, bunnyman, werepig, frankenpig, hound, merm, frog, slurtle, monkey, slurper, mole
+                MobState::Hit => {
+                    match self.species {
+                        // Tagless `hit` (no busy): spider_warrior, spider_spitter, spider_dropper, tallbird, beefalo
+                        SpeciesId::SpiderWarrior
+                        | SpeciesId::SpiderSpitter
+                        | SpeciesId::SpiderDropper
+                        | SpeciesId::Tallbird
+                        | SpeciesId::Beefalo => false,
+                        // Rook hit clears busy at F7 (11f total)
+                        SpeciesId::Rook | SpeciesId::RookNightmare => self.state_ticks < ROOK_HIT_BUSY_CLEAR_TICK,
+                        // Bishop hit clears busy at F8 (17f total)
+                        SpeciesId::Bishop | SpeciesId::BishopNightmare => self.state_ticks < 8,
+                        // Knight hit clears busy at F11 (17f total)
+                        SpeciesId::Knight | SpeciesId::KnightNightmare => self.state_ticks < 11,
+                        // Bat hit clears busy at F10 (12f total)
+                        SpeciesId::Bat => self.state_ticks < 10,
+                        _ => true, // spider, hider, bunnyman, werepig, frankenpig, hound, merm, frog, slurtle, monkey, slurper, mole
+                    }
                 }
-            }
-            MobState::AttackRecover => {
-                if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
-                    self.state_ticks < 14
-                } else {
-                    true
+                MobState::AttackRecover => {
+                    if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
+                        self.state_ticks < 14
+                    } else {
+                        true
+                    }
                 }
+                MobState::RookSkid => self.state_ticks < 12,
+                _ => true,
             }
-            MobState::RookSkid => self.state_ticks < 12,
-            _ => true,
         };
 
         // Slurtle/snurtle `is_variant_special` reflects replicated `HasTag("shell")` while hiding!
@@ -447,7 +554,10 @@ impl Mob {
             || (self.species == SpeciesId::Mole && self.is_noattack_tag && self.state != MobState::MoleStunned)
             || matches!(
                 self.state,
-                MobState::TeleportDisappear | MobState::TeleportAppear | MobState::HornPincerHidden
+                MobState::TeleportDisappear
+                    | MobState::TeleportAppear
+                    | MobState::HornPincerDisappear
+                    | MobState::HornPincerHidden
             )
         {
             UnifiedAnim::BurrowOrTeleport
@@ -475,6 +585,7 @@ impl Mob {
                 MobState::MolePeek | MobState::Dead => UnifiedAnim::Other,
                 MobState::TeleportDisappear
                 | MobState::TeleportAppear
+                | MobState::HornPincerDisappear
                 | MobState::HornPincerHidden => UnifiedAnim::BurrowOrTeleport,
             }
         };
@@ -487,25 +598,95 @@ impl Mob {
         }
     }
 
+    /// P2-3: Unified `anim.bin`-verified `sleep_pst` duration across all wake paths.
+    #[inline]
+    fn sleep_pst_ticks(species: SpeciesId) -> u32 {
+        match species {
+            SpeciesId::Tallbird => 46,
+            SpeciesId::Bee | SpeciesId::Killerbee => 37,
+            SpeciesId::Beefalo => 33,
+            SpeciesId::Werepig
+            | SpeciesId::Pigman
+            | SpeciesId::Merm
+            | SpeciesId::Bunnyman
+            | SpeciesId::BunnymanBeardlord => 32,
+            SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 27,
+            SpeciesId::Slurper => 26,
+            SpeciesId::Spider
+            | SpeciesId::SpiderWarrior
+            | SpeciesId::SpiderHider
+            | SpeciesId::SpiderSpitter
+            | SpeciesId::SpiderDropper
+            | SpeciesId::Knight
+            | SpeciesId::KnightNightmare
+            | SpeciesId::Bishop
+            | SpeciesId::BishopNightmare => 25,
+            SpeciesId::Mole => 23,
+            SpeciesId::Rook | SpeciesId::RookNightmare => 21,
+            SpeciesId::Bat => 20,
+            SpeciesId::Frog => 15,
+            SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare => 14,
+            _ => 25,
+        }
+    }
+
     pub fn enter_state(&mut self, next: MobState, dur_ticks: u32) {
+        // P1-4 (`SGpig.lua:426-536`): Frankenpig stores `hn_walk_t0` in `sg.statemem`, so exiting
+        // walk/run into attack, hit, idle, or sleep resets its 3.0s `0.8 u/s` slow-walk!
+        if self.species == SpeciesId::Frankenpig
+            && matches!(
+                next,
+                MobState::Windup
+                    | MobState::Attack
+                    | MobState::Hit
+                    | MobState::Idle
+                    | MobState::SleepPre
+                    | MobState::Sleeping
+                    | MobState::SleepPst
+            )
+        {
+            self.franken_walk_secs = 0.0;
+            self.franken_run_speed = 0.8;
+        }
         self.state = next;
         self.state_ticks = 0;
         self.state_dur_ticks = dur_ticks;
         self.atk_hit_done = false;
+        self.buffered_doattack = false;
         self.sync_client_tags(false);
     }
 
-    /// Apply Pan Flute `+10` sleepiness (respecting explicit immunity set!).
-    /// Returns `true` if the mob entered `20.0 s` deep sleep.
-    pub fn apply_panflute(&mut self) -> bool {
-        if !self.alive() || self.species.is_panflute_immune() {
+    /// True if this mob is in a Build `768999` `"nosleep"` / invisible / non-sleepable state
+    /// (`sleeper.lua:280` `entity:IsVisible()` + `SG*.lua` `"nosleep"` state tag audit).
+    #[inline]
+    pub fn has_nosleep_tag(&self) -> bool {
+        !self.alive() || self.is_invisible_tag
+    }
+
+    /// Apply Pan Flute `+10` sleepiness (respecting explicit immunity set & `"nosleep"`/`IsVisible()`!).
+    /// Returns `true` if the mob entered or refreshed `20.0 s` deep sleep.
+    pub fn apply_panflute(&mut self, hazards: &mut HazardWorld) -> bool {
+        if self.has_nosleep_tag() || self.species.is_panflute_immune() {
             return false;
         }
-        // Mole surfaces from underground when put to sleep by Pan Flute!
+        if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
+            hazards.cancel_reticles_for_owner(self.id);
+        }
+        let was_asleep = matches!(self.state, MobState::SleepPre | MobState::Sleeping);
+        // `sleeper.lua:289-306`: clears target, stops locomotor, refreshes 20s wake test;
+        // only pushes `gotosleep` -> `SleepPre` when transitioning from awake!
         self.target = MobTarget::None;
+        self.chase_active = false;
+        self.chase_timer_armed = false;
+        self.need_rearm_chase_bc = false;
         self.vx = 0.0;
         self.vz = 0.0;
         self.sleep_rem_secs = PANFLUTE_SLEEP_SECS;
+        if was_asleep {
+            return true;
+        }
+        // CX-24: Mole adds 28f surfacing ONLY when currently burrowed!
+        let mole_burrowed = matches!(self.state, MobState::BurrowIdle | MobState::BurrowMove);
         let pre_ticks = match self.species {
             SpeciesId::Spider
             | SpeciesId::SpiderWarrior
@@ -523,7 +704,7 @@ impl Mob {
             SpeciesId::Bat => 30,
             SpeciesId::Slurper => 7,
             SpeciesId::Frog => 16,
-            SpeciesId::Mole => 28 + 24, // surfaces (`enter` 28f + `sleep_pre` 24f)
+            SpeciesId::Mole => if mole_burrowed { 28 + 24 } else { 24 },
             _ => 20,
         };
         self.enter_state(MobState::SleepPre, pre_ticks);
@@ -546,8 +727,44 @@ impl Mob {
         hazards: &mut HazardWorld,
         rng: &mut Rng,
     ) -> (f32, bool, Option<(f32, usize)>) {
+        self.take_hit_at(
+            0,
+            raw_dmg,
+            from_player,
+            is_torch_ignite,
+            is_hammer,
+            attacker_x,
+            attacker_z,
+            spring_mod,
+            _arena,
+            hazards,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_hit_at(
+        &mut self,
+        cur_tick: u64,
+        raw_dmg: f32,
+        from_player: bool,
+        is_torch_ignite: bool,
+        is_hammer: bool,
+        attacker_x: f32,
+        attacker_z: f32,
+        spring_mod: f32,
+        _arena: &ArenaState,
+        hazards: &mut HazardWorld,
+        rng: &mut Rng,
+    ) -> (f32, bool, Option<(f32, usize)>) {
         if !self.alive() || self.is_invisible_tag || self.is_noattack_tag {
             return (0.0, false, None);
+        }
+
+        // Hit breaks ice freeze immediately (`freezable.lua`)
+        if self.frozen_ticks > 0 {
+            self.frozen_ticks = 0;
+            self.coldness = 0.0;
         }
 
         // Shell damage reduction (`spider_hider` 75%, `slurtle`/`snurtle` hardcoded 95%!)
@@ -564,12 +781,15 @@ impl Mob {
         self.hp = (self.hp - dmg).max(0.0);
         self.ooc_secs = 0.0;
 
-        // Torch 100% ignite on burnable mobs (triggers 8s 300-dmg fuse on slurtle/snurtle!)
-        if is_torch_ignite && self.species.spec().burnable && self.burn_rem_secs <= 0.0 {
-            self.burn_rem_secs = match self.species {
-                SpeciesId::Slurtle | SpeciesId::Snurtle => SLURTLE_EXPLODE_FUSE_SECS,
-                _ => 6.0,
-            };
+        // CX-16 (`torch.lua:205-208`, `spider.lua:657`, `standardcomponents.lua:254-281`):
+        // Torch ignition rolls against per-species flammability (`0.33` spiders) with size-exact duration (`6/8/10s`)!
+        let sp = self.species.spec();
+        if is_torch_ignite
+            && sp.burnable
+            && self.burn_rem_secs <= 0.0
+            && (sp.flammability >= 1.0 || rng.chance(sp.flammability))
+        {
+            self.burn_rem_secs = sp.burn_duration_secs;
             if matches!(self.species, SpeciesId::Slurtle | SpeciesId::Snurtle | SpeciesId::SpiderHider) {
                 self.shell_timer = if self.species == SpeciesId::SpiderHider { 3.0 } else { 2.0 };
                 if self.state != MobState::ShellHide {
@@ -578,39 +798,17 @@ impl Mob {
             }
         }
 
-        // Reset shell timer if struck while hiding!
+        // Reset shell timer if struck while hiding! CX-20d: accumulate shell dmg during `ShellEmerge` too!
         if self.state == MobState::ShellHide {
             self.shell_timer = if self.species == SpeciesId::SpiderHider { 3.0 } else { 2.0 };
-        } else if self.state != MobState::ShellEmerge {
+        } else {
             self.shell_dmg_taken += dmg;
         }
 
-        // Cancel bishop reticle if killed
-        if self.hp <= 0.0 {
-            if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
-                hazards.cancel_reticles_for_owner(self.id);
-            }
-            self.target = MobTarget::None;
-            self.vx = 0.0;
-            self.vz = 0.0;
-            self.enter_state(MobState::Dead, 30);
-            return (dmg, true, None);
-        }
-
-        // Aggro & ShareTarget (strictly on `attacked`!)
+        // CX-11 (`combat.lua:678-688`, `pigman.lua:195-229`): compute `ShareTarget` BEFORE lethal return
+        // so one-shot kills still alert allies, and include `Pigman (30S, 5)`!
         let mut share_req: Option<(f32, usize)> = None;
         if from_player {
-            if self.species != SpeciesId::Snurtle
-                && self.species != SpeciesId::Butterfly
-                && self.species != SpeciesId::Mole
-            {
-                self.target = MobTarget::Player;
-                self.chase_timer = 0.0;
-            }
-            if self.species.is_sanity_shadow() {
-                self.shadow_provoked_rem = 6.0;
-                self.shadow_deaggro_rem = 0.0;
-            }
             share_req = match self.species {
                 SpeciesId::Spider
                 | SpeciesId::SpiderWarrior
@@ -618,7 +816,7 @@ impl Mob {
                 | SpeciesId::SpiderSpitter
                 | SpeciesId::SpiderDropper => Some((30.0 * spring_mod, 10)),
                 SpeciesId::Beefalo => Some((BEEFALO_SHARE_RANGE * spring_mod, 5)),
-                SpeciesId::Werepig => Some((30.0 * spring_mod, 5)),
+                SpeciesId::Werepig | SpeciesId::Pigman => Some((30.0 * spring_mod, 5)),
                 SpeciesId::Frankenpig => None, // Frankenpig does NOT share target!
                 SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => {
                     Some((30.0 * spring_mod, 5))
@@ -646,18 +844,34 @@ impl Mob {
             };
         }
 
-        // Mole hammer stun vs regular hit
-        if self.species == SpeciesId::Mole {
-            if is_hammer {
-                let dur = (rng.range_f32(4.0, 8.0) * 30.0) as u32;
-                self.enter_state(MobState::MoleStunned, dur);
-            } else if !self.is_busy_tag {
-                self.enter_state(MobState::Hit, 19);
+        // Cancel bishop reticle if killed (still returns `share_req` per CX-11!)
+        if self.hp <= 0.0 {
+            if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
+                hazards.cancel_reticles_for_owner(self.id);
             }
-            return (dmg, false, share_req);
+            self.target = MobTarget::None;
+            self.vx = 0.0;
+            self.vz = 0.0;
+            self.enter_state(MobState::Dead, 30);
+            return (dmg, true, share_req);
         }
 
-        // Wake from sleep on hit!
+        // Aggro assignment on `attacked` — CX-03 (`chaseandattack.lua:30-34`): NEVER reset `chase_timer` here!
+        if from_player {
+            if self.species != SpeciesId::Snurtle
+                && self.species != SpeciesId::Butterfly
+                && self.species != SpeciesId::Mole
+            {
+                self.target = MobTarget::Player;
+            }
+            if self.species.is_sanity_shadow() {
+                self.shadow_provoked_rem = 6.0;
+                self.shadow_deaggro_rem = 0.0;
+                self.last_was_attacked_tick = cur_tick;
+            }
+        }
+
+        // CX-24b: Wake from sleep BEFORE Mole's hit branch so damaged sleeping moles wake up cleanly!
         let was_sleeping = matches!(self.state, MobState::SleepPre | MobState::Sleeping);
         if was_sleeping {
             self.sleep_rem_secs = 0.0;
@@ -676,21 +890,22 @@ impl Mob {
                     | SpeciesId::Bee
                     | SpeciesId::Killerbee
             );
-            if !direct_hit_wake {
-                let wake_ticks = match self.species {
-                    SpeciesId::Tallbird => 46,
-                    SpeciesId::Werepig | SpeciesId::Pigman | SpeciesId::Merm | SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => 32,
-                    SpeciesId::Knight | SpeciesId::KnightNightmare | SpeciesId::Bishop | SpeciesId::BishopNightmare => 25,
-                    SpeciesId::Rook | SpeciesId::RookNightmare => 21,
-                    SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare => 14,
-                    SpeciesId::Bat => 20,
-                    SpeciesId::Slurper => 26,
-                    SpeciesId::Frog => 15,
-                    _ => 20,
-                };
+            if !direct_hit_wake && !(self.species == SpeciesId::Mole && is_hammer) {
+                let wake_ticks = Self::sleep_pst_ticks(self.species);
                 self.enter_state(MobState::SleepPst, wake_ticks);
                 return (dmg, false, share_req);
             }
+        }
+
+        // Mole hammer stun vs regular hit
+        if self.species == SpeciesId::Mole {
+            if is_hammer {
+                let dur = (rng.range_f32(4.0, 8.0) * 30.0) as u32;
+                self.enter_state(MobState::MoleStunned, dur);
+            } else if !self.is_busy_tag {
+                self.enter_state(MobState::Hit, 19);
+            }
+            return (dmg, false, share_req);
         }
 
         // Shadow teleport / Ruinsnightmare 75% double-horn pincer counterattack!
@@ -702,20 +917,19 @@ impl Mob {
                     | MobState::Hit
                     | MobState::TeleportDisappear
                     | MobState::TeleportAppear
+                    | MobState::HornPincerDisappear
                     | MobState::HornPincerHidden
             );
             if !in_protected {
+                let _ = (attacker_x, attacker_z);
+                self.vx = 0.0;
+                self.vz = 0.0;
                 if self.species == SpeciesId::RuinsNightmare && rng.chance(0.75) {
-                    // 75% double-horn pincer counterattack (`invisible` until 1s after clash!)
-                    hazards.spawn_ruinsnightmare_pincers(self.id, attacker_x, attacker_z, rng);
-                    self.horn_reappear_rem = 3.5; // fallback timeout if pincers somehow never clash
-                    self.vx = 0.0;
-                    self.vz = 0.0;
-                    self.enter_state(MobState::HornPincerHidden, 9999);
+                    // P1-1 (`SGruinsnightmare.lua:301-325`): plays 14f `disappear` visible/untargetable
+                    // FIRST, then at F14 `animover` teleports, spawns pincers at F14 player pos, and hides!
+                    self.enter_state(MobState::HornPincerDisappear, 14);
                     return (dmg, false, share_req);
                 } else {
-                    self.vx = 0.0;
-                    self.vz = 0.0;
                     let d_ticks = if self.species == SpeciesId::RuinsNightmare { 14 } else { 13 };
                     self.enter_state(MobState::TeleportDisappear, d_ticks);
                     return (dmg, false, share_req);
@@ -769,9 +983,11 @@ impl Mob {
     }
 
     fn check_can_flinch(&self) -> bool {
+        // CX-20b: `SpiderDropper` `enter` (`DropperEnter`) carries `"busy"` ONLY (NOT attack/moving),
+        // so it IS flinch-interruptible!
         if matches!(
             self.state,
-            MobState::ShellHide | MobState::ShellEmerge | MobState::Dead | MobState::DropperEnter
+            MobState::ShellHide | MobState::ShellEmerge | MobState::Dead
         ) {
             return false;
         }
@@ -781,7 +997,7 @@ impl Mob {
                 true
             }
             // Spider Warrior / Spitter / Dropper: super-armor during attack AND moving!
-            // Taunt has `{busy}` ONLY (NOT attack/moving), so hitting during taunt cancels taunt into tagless `hit`!
+            // Taunt & DropperEnter have `{busy}` ONLY (NOT attack/moving), so hitting cancels into tagless `hit`!
             SpeciesId::SpiderWarrior | SpeciesId::SpiderSpitter | SpeciesId::SpiderDropper => {
                 !matches!(
                     self.state,
@@ -796,65 +1012,71 @@ impl Mob {
             SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => {
                 !matches!(self.state, MobState::Windup | MobState::Attack)
             }
-            // Rook: `runcancels < 3` allows canceling paw_loop / charge; melee `max_hitreacts = inf`
+            // Rook: `runcancels < 3` allows canceling paw_loop / charge; `taunt` `caninterrupt` F32+; melee `max_hitreacts = inf`
             SpeciesId::Rook | SpeciesId::RookNightmare => match self.state {
                 MobState::RookPawLoop | MobState::RookCharge => self.runcancels < ROOK_MAX_RUN_CANCELS,
                 MobState::RookCollide => self.state_ticks >= 12,
                 MobState::RookSkid => true,
+                MobState::Taunt => self.state_ticks >= 32,
                 _ => !self.is_busy_tag,
             },
-            // Bishop: melee `max_hitreacts = inf` whenever not busy (or atk2_pst F12+)
+            // Bishop: melee `max_hitreacts = inf` whenever not busy, in `taunt` (`caninterrupt`), or `atk2_pst` F12+
             SpeciesId::Bishop | SpeciesId::BishopNightmare => {
-                !self.is_busy_tag || (self.state == MobState::AttackRecover && self.state_ticks >= 12)
+                !self.is_busy_tag
+                    || self.state == MobState::Taunt
+                    || (self.state == MobState::AttackRecover && self.state_ticks >= 12)
             }
             // Tallbird: super-armor during attack F0..13; drops busy/attack at F14 (flinchable F14..30!), taunt flinchable!
             SpeciesId::Tallbird => {
                 if self.is_busy_tag {
                     return false;
                 }
-                self.hit_recovery_rem <= 0.0 || (self.atk_cd > 0.0 && self.state == MobState::Idle)
+                self.hit_recovery_rem <= 0.0 || (self.in_atk_cd() && self.state == MobState::Idle)
             }
-            // Werepig / Frankenpig / Bunnyman / Merm: max 2 stunlocks within 0.75s, super-armor in attack/busy
+            // Werepig / Frankenpig: max 2 stunlocks within 0.75s; P1-5 (`SGwerepig.lua:196`, `SGpig.lua:594`)
+            // local `Attack` state `caninterrupt` starts at local F11 (`11+11=22` frankenpig / `15+11=26` werepig)!
             SpeciesId::Werepig | SpeciesId::Frankenpig => {
                 let can_int = self.state == MobState::AttackRecover
-                    || (self.state == MobState::Attack
-                        && self.state_ticks >= if self.species == SpeciesId::Frankenpig { 22 } else { 26 });
+                    || (self.state == MobState::Attack && self.state_ticks >= 11);
                 if self.is_busy_tag && !can_int {
                     return false;
                 }
                 self.hit_recovery_rem <= 0.0
                     || self.hitreact_count < 2
-                    || (self.atk_cd > 0.0 && self.state == MobState::Idle)
+                    || (self.in_atk_cd() && self.state == MobState::Idle)
             }
+            // CX-25f: evaluate hit-recovery budget cleanly before busy on pig/merm/bunnyman
             SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord | SpeciesId::Pigman | SpeciesId::Merm => {
-                if self.is_busy_tag {
+                let recovery_ok = self.hit_recovery_rem <= 0.0
+                    || self.hitreact_count < 2
+                    || (self.in_atk_cd() && self.state == MobState::Idle);
+                if !recovery_ok {
+                    return false;
+                }
+                !self.is_busy_tag
+            }
+            // Knight: P1-7 (`SGknight.lua:4-9`, `knightbrain.lua:68-80`) always respects `0.75s` / `2.0s`
+            // hit recovery; CX-13 (`SGknight.lua:194-196`): 54f `taunt` adds `"caninterrupt"` at F30!
+            SpeciesId::Knight | SpeciesId::KnightNightmare => {
+                let can_int_taunt = self.state == MobState::Taunt && self.state_ticks >= 30;
+                if self.is_busy_tag && !can_int_taunt {
                     return false;
                 }
                 self.hit_recovery_rem <= 0.0
-                    || self.hitreact_count < 2
-                    || (self.atk_cd > 0.0 && self.state == MobState::Idle)
-            }
-            // Knight: 2.0s hit recovery while dodging (`atk_cd > 0`), 0.75s otherwise
-            SpeciesId::Knight | SpeciesId::KnightNightmare => {
-                if self.is_busy_tag {
-                    return false;
-                }
-                let dodging = self.atk_cd > 0.0;
-                self.hit_recovery_rem <= 0.0 || (!dodging && self.state == MobState::Idle)
             }
             // Frog / Slurtle / Snurtle / Monkey / Bat / Slurper / Unknown: standard 0.75s, max 1
             _ => {
                 if self.is_busy_tag || matches!(self.state, MobState::Windup | MobState::Attack) {
                     return false;
                 }
-                self.hit_recovery_rem <= 0.0 || (self.atk_cd > 0.0 && self.state == MobState::Idle)
+                self.hit_recovery_rem <= 0.0 || (self.in_atk_cd() && self.state == MobState::Idle)
             }
         }
     }
 
     fn update_hit_recovery(&mut self) {
         let base_delay = if matches!(self.species, SpeciesId::Knight | SpeciesId::KnightNightmare)
-            && self.atk_cd > 0.0
+            && self.in_atk_cd()
         {
             2.0
         } else {
@@ -894,6 +1116,7 @@ impl Mob {
     #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
+        cur_tick: u64,
         my_idx: usize,
         player: &mut Player,
         arena: &mut ArenaState,
@@ -914,8 +1137,11 @@ impl Mob {
 
         let sp = self.species.spec();
 
-        // Cooldowns & regen
-        if self.atk_cd > 0.0 {
+        // CX-25a: Exact integer-tick attack cooldown (syncs `atk_cd` seamlessly with external writes)
+        if self.atk_cd_ticks > 0 {
+            self.atk_cd_ticks -= 1;
+            self.atk_cd = (self.atk_cd_ticks as f32) * DT;
+        } else if self.atk_cd > 0.0 {
             self.atk_cd = (self.atk_cd - DT).max(0.0);
         }
         if self.hit_recovery_rem > 0.0 {
@@ -933,18 +1159,42 @@ impl Mob {
         if self.shadow_provoked_rem > 0.0 {
             self.shadow_provoked_rem = (self.shadow_provoked_rem - DT).max(0.0);
         }
-        self.ooc_secs += DT;
-        if sp.regen_per_sec > 0.0 && (!sp.ooc_regen || self.ooc_secs >= 6.0) {
-            self.hp = (self.hp + sp.regen_per_sec * DT).min(self.max_hp);
-        }
-        // Monkey poop ammo regen (max 3, every 35s)
-        if self.species == SpeciesId::MonkeyNormal && self.poop_ammo < 3 {
-            self.poop_regen_secs -= DT;
-            if self.poop_regen_secs <= 0.0 {
-                self.poop_ammo += 1;
-                self.poop_regen_secs = 35.0;
+        // CX-22c: Coldness wear-off & freeze timer on freezable mobs
+        if self.cold_wearoff_rem > 0.0 {
+            self.cold_wearoff_rem = (self.cold_wearoff_rem - DT).max(0.0);
+            if self.cold_wearoff_rem <= 0.0 && self.coldness > 0.0 {
+                self.coldness = (self.coldness - 1.0).max(0.0);
+                if self.coldness > 0.0 {
+                    self.cold_wearoff_rem = WILSON_COLDNESS_WEAROFF_SECS;
+                }
             }
         }
+        if self.frozen_ticks > 0 {
+            self.frozen_ticks -= 1;
+            self.vx = 0.0;
+            self.vz = 0.0;
+            self.sync_client_tags(true);
+            return;
+        }
+        // P1-2 (`clockwork_common.lua:293-332`): OOC regen ONLY runs when `target == None` for >= 6.0s!
+        if self.target != MobTarget::None {
+            self.ooc_secs = 0.0;
+        } else {
+            self.ooc_secs += DT;
+        }
+        if sp.regen_per_sec > 0.0 {
+            if self.species.is_bunnyman() {
+                // CX-14: Bunnyman discrete `8.333 HP / 5.0 s` (`150t`) regen pulse
+                self.regen_accum_ticks += 1;
+                if self.regen_accum_ticks >= 150 {
+                    self.regen_accum_ticks = 0;
+                    self.hp = (self.hp + (200.0 / 24.0)).min(self.max_hp);
+                }
+            } else if !sp.ooc_regen || (self.target == MobTarget::None && self.ooc_secs >= 6.0) {
+                self.hp = (self.hp + sp.regen_per_sec * DT).min(self.max_hp);
+            }
+        }
+        // CX-15b: Normal monkeys do NOT auto-refill poop ammo every 35s!
 
         // Burning & Slurtle/Snurtle 8s 300-dmg blast!
         if self.burn_rem_secs > 0.0 {
@@ -967,7 +1217,6 @@ impl Mob {
                     } else if self.species == SpeciesId::Icehound {
                         events.icehound_deaths.push((self.x, self.z));
                     }
-                    events.sanity_gain += sp.kill_sanity_reward;
                     events.kills += 1;
                     self.enter_state(MobState::Dead, 30);
                     return;
@@ -985,7 +1234,14 @@ impl Mob {
                 self.retarget_ticks -= 1;
             }
             if self.retarget_ticks == 0 {
-                self.retarget_ticks = 30; // 1.0s check
+                // CX-18b: exact per-species `SetRetargetFunction` period (`1/2/3s`, ±0.5s on Worm)
+                let base_t = sp.retarget_period;
+                let next_s = if self.species == SpeciesId::Worm {
+                    (base_t + rng.range_f32(-0.5, 0.5)).max(0.5)
+                } else {
+                    base_t
+                };
+                self.retarget_ticks = ((next_s * (TICK_RATE_HZ as f32)).round() as u32).max(1);
                 if self.target == MobTarget::None {
                     if self.should_passive_aggro(player, d_player, spring_mod) {
                         self.target = MobTarget::Player;
@@ -996,55 +1252,96 @@ impl Mob {
                         } else if self.species == SpeciesId::Werepig {
                             events.share_aggro_from.push((my_idx, 30.0 * spring_mod, 5));
                         }
-                        // Tallbird hostility warmup `taunt` (64f) on fresh aggro
-                        if self.species == SpeciesId::Tallbird
-                            && self.battlecry_cd <= 0.0
-                            && self.state == MobState::Idle
-                        {
-                            self.battlecry_cd = rng.range_f32(5.0, 8.0);
-                            self.face_point(player.x, player.z);
-                            self.enter_state(MobState::Taunt, 64);
-                        }
                     }
                 }
             }
 
-            // Sanity shadow deaggro when Wilson becomes sane (`2.5s`, unless provoked `6s` or attacked `5s`)
+            // CX-23b (`shadowcreature.lua:124-138`): sanity shadow deaggro timers OVERLAP (do NOT stack!)
+            // Keep target while: insane || sane_since + 2.5s >= t || last_attacked + 6.0s >= t || (recent && last_swing + 5.0s >= t)
             if self.species.is_sanity_shadow() && self.target == MobTarget::Player {
-                let recently_swung =
-                    player.last_combat_target_guid == self.id && player.last_start_attack_rem > 0.0;
-                if !player.insane && self.shadow_provoked_rem <= 0.0 && !recently_swung {
-                    self.shadow_deaggro_rem += DT;
-                    if self.shadow_deaggro_rem >= 2.5 {
+                if player.insane {
+                    self.sane_since_tick = cur_tick;
+                    self.shadow_deaggro_rem = 0.0;
+                } else {
+                    if self.sane_since_tick == 0 {
+                        self.sane_since_tick = cur_tick;
+                    }
+                    let sane_grace = cur_tick <= self.sane_since_tick.saturating_add(75); // 2.5s
+                    let provoked = self.last_was_attacked_tick > 0
+                        && cur_tick <= self.last_was_attacked_tick.saturating_add(180); // 6.0s
+                    let recently_swung = player.last_combat_target_guid == self.id
+                        && player.last_start_attack_tick > 0
+                        && cur_tick <= player.last_start_attack_tick.saturating_add(150); // 5.0s
+                    if !sane_grace && !provoked && !recently_swung {
                         self.target = MobTarget::None;
+                        self.sane_since_tick = 0;
                         self.shadow_deaggro_rem = 0.0;
                     }
-                } else {
-                    self.shadow_deaggro_rem = 0.0;
                 }
             }
         } else if player.dead {
             self.target = MobTarget::None;
+            self.chase_active = false;
+            self.chase_timer_armed = false;
+            self.need_rearm_chase_bc = false;
+        }
+
+        // CX-03 & P1-13 (`chaseandattack.lua:47,96-115`): `GetTime() - startruntime` advances continuously
+        // ONLY while `startruntime != nil` (`chase_timer_armed`), which invalidates ONLY on outgoing hit/miss!
+        if self.target == MobTarget::Player && !player.dead && self.chase_active && self.chase_timer_armed {
+            self.chase_timer += DT;
+        }
+
+        // CX-07 (`combat.lua:829-843`, `chaseandattack.lua:96-117`):
+        // `ChaseAndAttack:Visit()` ticks every `0.125s` (`4t`). `Combat:TryAttack()` checks
+        // `HasStateTag("attack")` BEFORE cooldown -> returns `true` throughout Worm's full 64f bite!
+        // Therefore `startruntime` re-arm + `BattleCry()` ONLY fires when `!self.is_attack_tag && in_atk_cd()`!
+        // (For Tallbird, `is_attack_tag` & `is_busy_tag` drop at F14, so Tallbird DOES fire post-F14 taunt!)
+        if self.target == MobTarget::Player && !player.dead && self.chase_active && self.need_rearm_chase_bc {
+            if self.bt_visit_ticks > 0 {
+                self.bt_visit_ticks -= 1;
+            }
+            if self.bt_visit_ticks == 0 {
+                self.bt_visit_ticks = 4;
+                if !self.is_attack_tag && self.in_atk_cd() {
+                    self.need_rearm_chase_bc = false;
+                    self.chase_timer = 0.0;
+                    self.chase_timer_armed = true;
+                    self.try_battle_cry(player, rng);
+                }
+            }
         }
 
         // Advance active state machine!
         self.state_ticks += 1;
         match self.state {
             MobState::SleepPre => {
+                // `DoPeriodicTask` timer counts down immediately once `GoToSleep` / `StartTesting` runs!
+                self.sleep_rem_secs = (self.sleep_rem_secs - DT).max(0.0);
                 if self.state_ticks >= self.state_dur_ticks {
-                    self.enter_state(MobState::Sleeping, 99999);
+                    if self.sleep_rem_secs <= 0.0 {
+                        if self.should_wake_test(arena) {
+                            self.enter_state(MobState::SleepPst, Self::sleep_pst_ticks(self.species));
+                        } else {
+                            self.sleep_rem_secs =
+                                (self.sleeper_testperiod + rng.range_f32(-0.5, 0.5)).max(0.1);
+                            self.enter_state(MobState::Sleeping, 99999);
+                        }
+                    } else {
+                        self.enter_state(MobState::Sleeping, 99999);
+                    }
                 }
             }
             MobState::Sleeping => {
                 self.sleep_rem_secs = (self.sleep_rem_secs - DT).max(0.0);
                 if self.sleep_rem_secs <= 0.0 {
-                    let wake_t = match self.species {
-                        SpeciesId::Tallbird => 46,
-                        SpeciesId::Werepig | SpeciesId::Pigman | SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord | SpeciesId::Merm => 32,
-                        SpeciesId::Rook | SpeciesId::RookNightmare => 21,
-                        _ => 25,
-                    };
-                    self.enter_state(MobState::SleepPst, wake_t);
+                    // CX-24a (`sleeper.lua:310-321`): `20s` schedules a wake TEST; if predicate fails, reschedule!
+                    if self.should_wake_test(arena) {
+                        self.enter_state(MobState::SleepPst, Self::sleep_pst_ticks(self.species));
+                    } else {
+                        self.sleep_rem_secs =
+                            (self.sleeper_testperiod + rng.range_f32(-0.5, 0.5)).max(0.1);
+                    }
                 }
             }
             MobState::SleepPst => {
@@ -1073,12 +1370,22 @@ impl Mob {
             }
             MobState::TeleportDisappear => {
                 if self.state_ticks >= self.state_dur_ticks {
-                    // Teleport 8..14u to a random passable spot around player
-                    for _ in 0..8 {
-                        let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-                        let r = rng.range_f32(8.0, 14.0);
-                        let tx = (player.x + ang.cos() * r).clamp(-28.0, 28.0);
-                        let tz = (player.z + ang.sin() * r).clamp(-28.0, 28.0);
+                    // P1-12 (`SGshadowcreature.lua:171-179`, `SGruinsnightmare.lua:97-112`):
+                    // anchor teleport around SELF (`self.x, self.z`), NOT player!
+                    let (x0, z0) = (self.x, self.z);
+                    for k in 0..10 {
+                        let (tx, tz) = if self.species == SpeciesId::RuinsNightmare {
+                            let sx = if rng.chance(0.5) { 1.0 } else { -1.0 };
+                            let sz = if rng.chance(0.5) { 1.0 } else { -1.0 };
+                            let off_x = ((10 - k).max(1) as f32 + rng.range_f32(0.0, 5.0)) * sx;
+                            let off_z = ((10 - k).max(1) as f32 + rng.range_f32(0.0, 5.0)) * sz;
+                            ((x0 + off_x).clamp(-28.0, 28.0), (z0 + off_z).clamp(-28.0, 28.0))
+                        } else {
+                            (
+                                (x0 + rng.range_f32(-10.0, 10.0)).clamp(-28.0, 28.0),
+                                (z0 + rng.range_f32(-10.0, 10.0)).clamp(-28.0, 28.0),
+                            )
+                        };
                         if arena.is_passable(tx, tz) {
                             self.x = tx;
                             self.z = tz;
@@ -1098,8 +1405,31 @@ impl Mob {
                     self.enter_state(MobState::Idle, 0);
                 }
             }
+            MobState::HornPincerDisappear => {
+                // P1-1 (`SGruinsnightmare.lua:301-325`): 14f visible `disappear` completes -> teleport
+                // around SELF, spawn double horn pincers at current `(player.x, player.z)`, and hide!
+                if self.state_ticks >= self.state_dur_ticks {
+                    let (x0, z0) = (self.x, self.z);
+                    for k in 0..10 {
+                        let sx = if rng.chance(0.5) { 1.0 } else { -1.0 };
+                        let sz = if rng.chance(0.5) { 1.0 } else { -1.0 };
+                        let off_x = ((10 - k).max(1) as f32 + rng.range_f32(0.0, 5.0)) * sx;
+                        let off_z = ((10 - k).max(1) as f32 + rng.range_f32(0.0, 5.0)) * sz;
+                        let tx = (x0 + off_x).clamp(-28.0, 28.0);
+                        let tz = (z0 + off_z).clamp(-28.0, 28.0);
+                        if arena.is_passable(tx, tz) {
+                            self.x = tx;
+                            self.z = tz;
+                            break;
+                        }
+                    }
+                    hazards.spawn_ruinsnightmare_pincers(self.id, player.x, player.z, rng);
+                    self.horn_reappear_rem = 3.5;
+                    self.enter_state(MobState::HornPincerHidden, 9999);
+                }
+            }
             MobState::HornPincerHidden => {
-                // Reappears `1.0s` after pincers clash (signaled by `horn_reappear_rem` countdown).
+                // Reappears `1.0s` after pincers clash (already teleported at F14 `disappear` animover!).
                 let has_active_pincers = hazards
                     .horn_pincers
                     .iter()
@@ -1110,40 +1440,59 @@ impl Mob {
                     }
                     self.horn_reappear_rem -= DT;
                     if self.horn_reappear_rem <= 0.0 {
-                        for _ in 0..8 {
-                            let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-                            let r = rng.range_f32(7.0, 12.0);
-                            let tx = (player.x + ang.cos() * r).clamp(-28.0, 28.0);
-                            let tz = (player.z + ang.sin() * r).clamp(-28.0, 28.0);
-                            if arena.is_passable(tx, tz) {
-                                self.x = tx;
-                                self.z = tz;
-                                break;
-                            }
-                        }
                         self.enter_state(MobState::TeleportAppear, 15);
                     }
                 }
             }
             MobState::Taunt => {
-                // Tallbird `taunt` (`{canrotate}` ONLY): blocks walking, but instant `doattack` if Wilson enters `3.5u`!
-                if self.species == SpeciesId::Tallbird
+                // Non-busy `taunt` states (`tallbird`, `worm`, `slurtle`) + CX-13 Knight F48 + CX-17 Bishop F39
+                let knight_ready = matches!(self.species, SpeciesId::Knight | SpeciesId::KnightNightmare)
+                    && self.state_ticks >= 48;
+                let bishop_ready = matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare)
+                    && self.state_ticks >= 39;
+                if (matches!(self.species, SpeciesId::Tallbird | SpeciesId::Worm | SpeciesId::Slurtle)
+                    || knight_ready
+                    || bishop_ready)
                     && self.target == MobTarget::Player
-                    && self.atk_cd <= 0.0
-                    && d_player <= sp.attack_range + WILSON_PHYSICS_RADIUS
+                    && !self.in_atk_cd()
+                    && self.in_attack_trigger_range(d_player)
                 {
                     self.start_attack(player, hazards);
+                } else if (knight_ready || bishop_ready) && self.target == MobTarget::Player {
+                    self.enter_state(MobState::Idle, 0);
                 } else if self.state_ticks >= self.state_dur_ticks {
                     // Wild hounds: 1/3 chance to chain another 39f taunt!
                     if self.species.is_hound() && rng.chance(1.0 / 3.0) {
                         self.enter_state(MobState::Taunt, 39);
+                    } else if self.species == SpeciesId::Worm {
+                        self.enter_state(MobState::BurrowIdle, 0);
                     } else {
                         self.enter_state(MobState::Idle, 0);
                     }
                 }
             }
             MobState::Hit => {
+                // CX-25f: Clockworks (`knight` F11, `bishop` F8, `rook` F7) & `bat` (F10) buffer `doattack`
+                // while `"busy"` in `hit` and execute immediately on busy-clear!
+                let wants_attack = self.target == MobTarget::Player
+                    && !self.in_atk_cd()
+                    && self.in_attack_trigger_range(d_player);
+                if wants_attack
+                    && matches!(
+                        self.species,
+                        SpeciesId::Knight
+                            | SpeciesId::KnightNightmare
+                            | SpeciesId::Bishop
+                            | SpeciesId::BishopNightmare
+                            | SpeciesId::Rook
+                            | SpeciesId::RookNightmare
+                            | SpeciesId::Bat
+                    )
+                {
+                    self.buffered_doattack = true;
+                }
                 // Check which species allow `doattack` to cancel `hit` immediately when CD ends!
+                // CX-20e: `slurtle`/`snurtle`/`slurper` hit states permit `doattack` cancellation (`commonstates.lua:351-358`).
                 let can_attack_cancel_hit = matches!(
                     self.species,
                     SpeciesId::SpiderWarrior
@@ -1155,6 +1504,9 @@ impl Mob {
                         | SpeciesId::Firehound
                         | SpeciesId::Icehound
                         | SpeciesId::Merm
+                        | SpeciesId::Slurtle
+                        | SpeciesId::Snurtle
+                        | SpeciesId::Slurper
                 ) || (matches!(self.species, SpeciesId::Rook | SpeciesId::RookNightmare)
                     && self.state_ticks >= ROOK_HIT_BUSY_CLEAR_TICK)
                     || (matches!(self.species, SpeciesId::Knight | SpeciesId::KnightNightmare)
@@ -1162,13 +1514,8 @@ impl Mob {
                     || (matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare)
                         && self.state_ticks >= 8)
                     || (self.species == SpeciesId::Bat && self.state_ticks >= 10);
-                // NOTE: `bunnyman`/`bunnyman_beardlord`, `werepig`, `frankenpig`, `spider`, `spider_hider`,
-                // `bee`/`killerbee`, `frog` CANNOT cancel `hit` with `doattack`!
-                if can_attack_cancel_hit
-                    && self.target == MobTarget::Player
-                    && self.atk_cd <= 0.0
-                    && self.in_attack_trigger_range(d_player)
-                {
+                if can_attack_cancel_hit && (wants_attack || (self.buffered_doattack && self.target == MobTarget::Player && !self.in_atk_cd())) {
+                    self.buffered_doattack = false;
                     self.start_attack(player, hazards);
                 } else if matches!(
                     self.species,
@@ -1179,14 +1526,18 @@ impl Mob {
                     // Tagless `hit` `{}` allows immediate locomote resume on next BT visit (~0.125s = 4t)!
                     self.enter_state(MobState::Idle, 0);
                 } else if self.state_ticks >= self.state_dur_ticks {
-                    self.enter_state(MobState::Idle, 0);
+                    if self.species == SpeciesId::Worm {
+                        self.enter_state(MobState::BurrowIdle, 0);
+                    } else {
+                        self.enter_state(MobState::Idle, 0);
+                    }
                 }
             }
             MobState::Windup => {
                 self.tick_windup(player, arena, hazards, rng);
             }
             MobState::Attack => {
-                self.tick_attack(my_idx, player, arena, hazards, rng, events);
+                self.tick_attack(cur_tick, my_idx, player, arena, hazards, spring_mod, rng, events);
             }
             MobState::AttackRecover => {
                 // Bishop `atk2_pst` F1 detonates `bishop_charge2_fx`!
@@ -1195,10 +1546,19 @@ impl Mob {
                     && !self.atk_hit_done
                 {
                     self.atk_hit_done = true;
+                    self.chase_timer_armed = false;
+                    self.need_rearm_chase_bc = true;
+                    self.bt_visit_ticks = 4;
                     hazards.cancel_reticles_for_owner(self.id);
                     hazards.spawn_bishop_blast(self.id, self.bishop_locked_x, self.bishop_locked_z);
                 }
-                if self.state_ticks >= self.state_dur_ticks {
+                // P2-2 (`SGbishop.lua:423-425`): Bishop `atk2_pst` clears `"busy"` at F14!
+                let done_t = if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
+                    14
+                } else {
+                    self.state_dur_ticks
+                };
+                if self.state_ticks >= done_t {
                     if self.species == SpeciesId::Werepig && self.target == MobTarget::None {
                         self.enter_state(MobState::Taunt, 82); // howl
                     } else {
@@ -1214,6 +1574,7 @@ impl Mob {
                 if self.state_ticks >= ROOK_PAW_TIMEOUT_TICKS {
                     self.rook_charge_ticks = 0;
                     self.rook_hit_mobs_mask = 0;
+                    self.rook_hit_target = false;
                     self.enter_state(MobState::RookCharge, 90);
                 }
             }
@@ -1232,38 +1593,41 @@ impl Mob {
                     self.z = nz;
                 }
 
-                // `DoRamAOE`: `2.0 + r_target` (`2.5u` vs Wilson), front `±75°` cone!
-                let dp = dist(self.x, self.z, player.x, player.z);
-                if self.rook_hit_player_cd <= 0.0 && dp <= 2.0 + WILSON_PHYSICS_RADIUS {
-                    let ang_to_p = (player.z - self.z).atan2(player.x - self.x);
-                    if angle_diff_abs(self.rot_rad, ang_to_p) <= 75.0_f32.to_radians() {
-                        self.rook_hit_player_cd = 3.0;
-                        self.atk_cd = sp.attack_period;
-                        player.apply_damage(ROOK_PLAYER_DAMAGE, false, false);
-                        self.runcancels = 0;
-                        self.enter_state(MobState::RookCollide, 18);
-                        self.vx = 0.0;
-                        self.vz = 0.0;
-                        self.sync_client_tags(true);
-                        return;
-                    }
+                // CX-05 (`SGrook.lua:92-127,250-285`): `DoRamAOE` sweeps Wilson AND all collateral
+                // victims in the SAME pass (strict `< 2.0 + r_target`, strict `< 75°` cone with coincident pass)
+                // and does NOT unconditionally halt/return upon hitting Wilson!
+                let dx_p = player.x - self.x;
+                let dz_p = player.z - self.z;
+                let dp_sq = dx_p * dx_p + dz_p * dz_p;
+                let dp = dp_sq.sqrt();
+                let r_p = 2.0 + WILSON_PHYSICS_RADIUS;
+                let coincident_p = dp_sq < 1e-8;
+                let in_ram_cone = coincident_p
+                    || (dp_sq < r_p * r_p
+                        && angle_diff_abs(self.rot_rad, dz_p.atan2(dx_p)) < 75.0_f32.to_radians());
+                if !player.dead && self.rook_hit_player_cd <= 0.0 && in_ram_cone {
+                    self.rook_hit_player_cd = 3.0;
+                    self.rook_hit_target = true;
+                    player.apply_damage_ext(cur_tick, ROOK_PLAYER_DAMAGE, false, false, false);
                 }
-                // Collateral `90 dmg` to non-chess mobs!
+                // Collateral `90 dmg` sweep against non-chess mobs on EVERY charge tick (incl. Wilson hit tick!)
                 events
                     .rook_ram_mob_hits
                     .push((my_idx, self.x, self.z, dir_x, dir_z));
 
                 // Abort charge if hit barrier/cliff, max dist (`25u` = ~47t), or target offset >60° at >=10u
-                let ang_to_p = (player.z - self.z).atan2(player.x - self.x);
+                let ang_to_p = dz_p.atan2(dx_p);
                 let overshot =
                     dp >= 10.0 && angle_diff_abs(self.rot_rad, ang_to_p) > 60.0_f32.to_radians();
                 if hit_barrier || hit_cliff {
-                    self.atk_cd = sp.attack_period;
+                    self.set_atk_cd(sp.attack_period);
                     self.runcancels = 0;
+                    self.rook_hit_target = false;
                     self.enter_state(MobState::RookCollide, 18);
                 } else if overshot || self.rook_charge_ticks >= 48 {
-                    self.atk_cd = sp.attack_period;
+                    self.set_atk_cd(sp.attack_period);
                     self.runcancels = 0;
+                    self.rook_hit_target = false;
                     self.enter_state(MobState::RookSkid, 18);
                 }
             }
@@ -1287,13 +1651,14 @@ impl Mob {
                     self.x = rx;
                     self.z = rz;
                 }
-                if self.state_ticks >= self.state_dur_ticks {
+                // P2-2 (`SGrook.lua:317-325`): Rook `run_stop` (`atk_skid`) clears `"busy"` & adds `"idle"` at F12!
+                if self.state_ticks >= 12 {
                     self.enter_state(MobState::Idle, 0);
                 }
             }
             MobState::SlurperHeadslurp => {
-                // `headslurp` 24f: F8..23 `8 u/s` lunge; F24 if `<= 2.0u` raw -> drops helmet & attaches!
-                if (8..=23).contains(&self.state_ticks) {
+                // P2-1 (`SGslurper.lua:107-124`): F8..22 (15t) `8 u/s` lunge; F24 strict `< 2.0u` (`CX-20a`) -> attaches!
+                if (8..23).contains(&self.state_ticks) {
                     let nx = self.x + self.rot_rad.cos() * 8.0 * DT;
                     let nz = self.z + self.rot_rad.sin() * 8.0 * DT;
                     let (rx, rz) = arena.resolve_move(self.x, self.z, nx, nz, self.phys_radius(), false);
@@ -1301,7 +1666,7 @@ impl Mob {
                     self.z = rz;
                 }
                 if self.state_ticks >= 24 {
-                    if !player.dead && !player.slurper_on_head && dist(self.x, self.z, player.x, player.z) <= 2.0 {
+                    if !player.dead && !player.slurper_on_head && dist(self.x, self.z, player.x, player.z) < 2.0 {
                         events.slurper_attach_idx = Some(my_idx);
                         self.absorbed_on_head = true;
                         self.vx = 0.0;
@@ -1329,10 +1694,10 @@ impl Mob {
                 }
             }
             MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure => {
-                self.tick_underground(player, arena, hazards, rng);
+                self.tick_underground(player, arena, hazards, spring_mod, rng);
             }
             MobState::Idle | MobState::Walk | MobState::Run => {
-                self.tick_brain_locomote(player, arena, hazards, bat_flock_size, rng);
+                self.tick_brain_locomote(player, arena, hazards, spring_mod, bat_flock_size, rng);
             }
             MobState::Dead => {}
         }
@@ -1340,6 +1705,23 @@ impl Mob {
         self.vx = (self.x - prev_x) / DT;
         self.vz = (self.z - prev_z) / DT;
         self.sync_client_tags(true);
+    }
+
+    /// CX-24a (`sleeper.lua:75-158`): wake-test predicate evaluated after the 20s initial delay
+    /// and periodically thereafter (`sleeper_testperiod + U(-0.5, +0.5)`).
+    #[inline]
+    fn should_wake_test(&self, arena: &ArenaState) -> bool {
+        if self.target == MobTarget::Player {
+            return true;
+        }
+        let nocturnal = self.species.is_spider()
+            || self.species.is_bunnyman()
+            || matches!(self.species, SpeciesId::Bat | SpeciesId::Slurper);
+        if nocturnal {
+            arena.needs_light
+        } else {
+            !arena.needs_light
+        }
     }
 
     fn should_passive_aggro(&self, player: &Player, d_player: f32, spring_mod: f32) -> bool {
@@ -1356,7 +1738,8 @@ impl Mob {
             SpeciesId::Pigman => false,
             SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => d_player <= 20.0,
             SpeciesId::Merm => d_player <= 10.0 * spring_mod,
-            SpeciesId::Bee => self.is_variant_special && d_player <= 4.0, // Spring angry bee
+            // CX-25e (`bee.lua:126-135`): Spring bees aggro whenever `spring_mod > 1.0`!
+            SpeciesId::Bee => (self.is_variant_special || spring_mod > 1.0) && d_player <= 4.0 * spring_mod,
             SpeciesId::Killerbee => d_player <= 8.0 * spring_mod,
             SpeciesId::Frog => d_player <= 4.0,
             SpeciesId::Butterfly | SpeciesId::Mole | SpeciesId::Slurtle | SpeciesId::Snurtle => false,
@@ -1384,10 +1767,12 @@ impl Mob {
     fn in_attack_trigger_range(&self, d_player: f32) -> bool {
         let sp = self.species.spec();
         match self.species {
-            SpeciesId::Rook | SpeciesId::RookNightmare => d_player <= 12.0 && d_player >= 2.0,
-            SpeciesId::MonkeyNormal => {
-                d_player <= 3.162 || (self.poop_ammo > 0 && d_player <= 17.0)
-            }
+            // P1-6 (`chaseandram.lua:109-147`, `SGrook.lua:22-34`): Rook starts `run_start` at any
+            // chase distance (and quick-attacks at `<= 2.5u`) — no `< 2.0u` or `> 12.0u` gate!
+            SpeciesId::Rook | SpeciesId::RookNightmare => true,
+            // CX-15a,b (`monkey.lua:80-85,456-461`, `monkeybrain.lua:301-308`): normal monkey ONLY attacks
+            // Wilson when `poop_ammo > 0`, with thrower reach `20.0 + 0.5 = 20.5u`!
+            SpeciesId::MonkeyNormal => self.poop_ammo > 0 && d_player <= 20.0 + WILSON_PHYSICS_RADIUS,
             _ => d_player <= sp.attack_range + WILSON_PHYSICS_RADIUS,
         }
     }
@@ -1411,39 +1796,53 @@ impl Mob {
 
         match self.species {
             SpeciesId::Rook | SpeciesId::RookNightmare => {
-                if self.runcancels >= ROOK_MAX_RUN_CANCELS {
-                    // 4th charge skips paw_loop straight into charge!
+                // P1-6 (`SGrook.lua:22-34`): close target (`<= 2.5u`) or `runcancels >= 3` skips paw_loop!
+                if self.runcancels >= ROOK_MAX_RUN_CANCELS || d <= 2.5 {
                     self.rook_charge_ticks = 0;
                     self.rook_hit_mobs_mask = 0;
+                    self.rook_hit_target = false;
                     self.enter_state(MobState::RookCharge, 90);
                 } else {
                     self.enter_state(MobState::RookPawLoop, ROOK_PAW_TIMEOUT_TICKS);
                 }
             }
             SpeciesId::Bishop | SpeciesId::BishopNightmare => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::BishopCast;
                 self.bishop_reticle_id = 0;
-                self.bishop_locked_x = player.x;
-                self.bishop_locked_z = player.z;
+                // P1-3 (`SGbishop.lua:56-83, 286-382`): initialize `trackingspeed = 0.50` at F0!
+                self.bishop_tracking_speed = 0.50;
+                let dx = player.x - self.x;
+                let dz = player.z - self.z;
+                let dist_p = dx.hypot(dz);
+                let cd = dist_p.clamp(3.0, 12.0);
+                if dist_p > 1e-4 {
+                    self.bishop_locked_x = self.x + (dx / dist_p) * cd;
+                    self.bishop_locked_z = self.z + (dz / dist_p) * cd;
+                } else {
+                    self.bishop_locked_x = self.x + 3.0;
+                    self.bishop_locked_z = self.z;
+                }
                 self.enter_state(MobState::Windup, BISHOP_CAST_TICKS);
             }
             SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => {
-                self.atk_cd = self.atk_period;
-                if d <= 3.0 {
-                    // Raw `<= 3.0u`: stationary melee `atk` 43f (F25)
+                self.set_atk_cd(self.atk_period);
+                // CX-20a (`entityscript.lua:1439-1440`): raw `IsNear(target, 3)` is strict `< 3.0`!
+                if d < 3.0 {
+                    // Raw `< 3.0u`: stationary melee `atk` 43f (F25)
                     self.atk_mode = AttackMode::Melee;
                     self.enter_state(MobState::Attack, 43);
                 } else {
-                    // `> 3.0u`: leap `warrior_atk` 29f (20 u/s F8..20, F19 impact) -> taunt 31f
+                    // `>= 3.0u`: leap `warrior_atk` 29f (20 u/s F8..20, F19 impact) -> taunt 31f
                     self.atk_mode = AttackMode::WarriorLeap;
                     self.enter_state(MobState::Attack, 29);
                 }
             }
             SpeciesId::SpiderSpitter => {
-                if d <= 2.0 {
-                    // Raw `<= 2.0u`: melee `atk` 43f (F25) — starts 5..7s cooldown
-                    self.atk_cd = self.atk_period;
+                // CX-20a: raw `IsNear(target, 2)` is strict `< 2.0`!
+                if d < 2.0 {
+                    // Raw `< 2.0u`: melee `atk` 43f (F25) — starts 5..7s cooldown
+                    self.set_atk_cd(self.atk_period);
                     self.atk_mode = AttackMode::Melee;
                     self.enter_state(MobState::Attack, 43);
                 } else {
@@ -1453,8 +1852,9 @@ impl Mob {
                 }
             }
             SpeciesId::MonkeyNormal => {
-                if d <= 3.162 {
-                    self.atk_cd = sp.attack_period;
+                // CX-15a (`SGmonkey.lua:30-35`): melee-vs-throw split at `d² <= 10.0` (`3.16228u`)!
+                if d * d <= 10.0 {
+                    self.set_atk_cd(sp.attack_period);
                     self.atk_mode = AttackMode::Melee;
                     self.enter_state(MobState::Attack, 34);
                 } else if self.poop_ammo > 0 {
@@ -1464,55 +1864,55 @@ impl Mob {
                 }
             }
             SpeciesId::Werepig => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // `were_atk_pre` 15f -> `were_atk` 7f + `were_atk_pst` 10f = 32f (impact F16!)
                 self.enter_state(MobState::Windup, 15);
             }
             SpeciesId::Frankenpig => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // Skips 4f of `were_atk_pre`: 11f windup -> 17f atk+pst = 28f (impact F12!)
                 self.enter_state(MobState::Windup, 11);
             }
             SpeciesId::Tallbird => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // `atk_pre` 10f + `atk` 21f = 31f (impact F12, drop tags F14!)
                 self.enter_state(MobState::Windup, 10);
             }
             SpeciesId::Beefalo => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // `atk_pre` 5f + `atk` 21f = 26f (impact F15!)
                 self.enter_state(MobState::Windup, 5);
             }
             SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // `atk_pre` 14f + `atk` 9f = 23f (impact F16!)
                 self.enter_state(MobState::Windup, 14);
             }
             SpeciesId::Frog => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // `atk_pre` 17f + `atk` 28f = 45f (impact F25!)
                 self.enter_state(MobState::Windup, 17);
             }
             SpeciesId::CrawlingHorror | SpeciesId::CrawlingNightmare => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // `atk_pre` 9f + `atk` 17f = 26f (impact F16!)
                 self.enter_state(MobState::Windup, 9);
             }
             SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // `atk_pre` 6f + `atk` 16f = 22f (impact F16!)
                 self.enter_state(MobState::Windup, 6);
             }
             SpeciesId::RuinsNightmare => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 if was_moving {
                     // Moving `atk_walk_pre` 10f + `atk` 16f = 26f (impact F20!)
                     self.atk_mode = AttackMode::MovingMelee;
@@ -1524,14 +1924,14 @@ impl Mob {
                 }
             }
             SpeciesId::Worm => {
-                self.atk_cd = sp.attack_period;
+                self.set_atk_cd(sp.attack_period);
                 self.atk_mode = AttackMode::Melee;
                 // Emerged `attack` 64f (`{attack, nohit}`, F25 impact, 39f punish!)
                 self.enter_state(MobState::Attack, 64);
             }
             _ => {
                 let _ = hazards;
-                self.atk_cd = self.atk_period;
+                self.set_atk_cd(self.atk_period);
                 self.atk_mode = AttackMode::Melee;
                 let dur = match self.species {
                     SpeciesId::Spider | SpeciesId::SpiderHider => 43,
@@ -1540,7 +1940,8 @@ impl Mob {
                     SpeciesId::Bee | SpeciesId::Killerbee => 27,
                     SpeciesId::Slurtle | SpeciesId::Snurtle => 25,
                     SpeciesId::MonkeyNightmare => 34,
-                    SpeciesId::Knight | SpeciesId::KnightNightmare => 30,
+                    // P2-2 (`SGknight.lua:313-315`): Knight clears `"busy"` at F28 (2f early)!
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => 28,
                     SpeciesId::Bat => 21,
                     SpeciesId::Slurper => 37,
                     _ => 30,
@@ -1557,50 +1958,60 @@ impl Mob {
         hazards: &mut HazardWorld,
         _rng: &mut Rng,
     ) {
-        // Bishop tracking reticle (`bishop_targeting_fx` spawned F6, tracks with decaying gain, detonates F31!)
+        // P1-3 (`SGbishop.lua:56-83, 286-382`): tracking runs F1..F25 (`0.50 -> 0.02`, `-0.02/tick`),
+        // locking at F25 (5 full locked frames before F30->F31 blast!). Visual `bishop_targeting_fx`
+        // spawns at F6 at the live `(bishop_locked_x, bishop_locked_z)` and mirrors it through F30.
         if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
+            if self.bishop_tracking_speed > 0.02 && !player.dead {
+                // CX-17 (`SGbishop.lua:65-83`): clamp candidate target to `[3, 12]`, lerp,
+                // test `DiffAngle(dira, dir_lerped) < 90°`, then re-clamp `[3, 12]` post-lerp!
+                let cur_ang = (self.bishop_locked_z - self.z).atan2(self.bishop_locked_x - self.x);
+                let pdx = player.x - self.x;
+                let pdz = player.z - self.z;
+                let pd = pdx.hypot(pdz);
+                let (tx1, tz1) = if pd > 1e-4 {
+                    let cd0 = pd.clamp(3.0, 12.0);
+                    (self.x + (pdx / pd) * cd0, self.z + (pdz / pd) * cd0)
+                } else {
+                    (self.bishop_locked_x, self.bishop_locked_z)
+                };
+                let alpha = self.bishop_tracking_speed.clamp(0.0, 1.0);
+                let lx = self.bishop_locked_x + (tx1 - self.bishop_locked_x) * alpha;
+                let lz = self.bishop_locked_z + (tz1 - self.bishop_locked_z) * alpha;
+                let dx = lx - self.x;
+                let dz = lz - self.z;
+                let d = dx.hypot(dz);
+                if d > 1e-4 && angle_diff_abs(cur_ang, dz.atan2(dx)) < std::f32::consts::FRAC_PI_2 {
+                    let cd = d.clamp(3.0, 12.0);
+                    self.bishop_locked_x = self.x + (dx / d) * cd;
+                    self.bishop_locked_z = self.z + (dz / d) * cd;
+                    self.rot_rad = dz.atan2(dx);
+                }
+                self.bishop_tracking_speed = (self.bishop_tracking_speed - 0.02).max(0.02);
+            }
             if self.state_ticks == BISHOP_RETICLE_SPAWN_TICK {
                 let rem = BISHOP_CAST_TICKS.saturating_sub(BISHOP_RETICLE_SPAWN_TICK) + 1;
                 let rid = hazards.spawn_bishop_reticle(
                     self.id,
                     self.x,
                     self.z,
-                    player.x,
-                    player.z,
+                    self.bishop_locked_x,
+                    self.bishop_locked_z,
                     rem,
                 );
                 self.bishop_reticle_id = rid;
             }
-            // Update reticle tracking (`trackingspeed = 0.50 -> 0.02`, `-0.02/tick`, abort if angle >= 90°)
             if let Some(ret) = hazards
                 .bishop_reticles
                 .iter_mut()
                 .find(|r| r.id == self.bishop_reticle_id && r.alive)
             {
-                if ret.tracking_speed > 0.02 && !player.dead {
-                    let cur_ang = (ret.z - self.z).atan2(ret.x - self.x);
-                    let tgt_ang = (player.z - self.z).atan2(player.x - self.x);
-                    if angle_diff_abs(cur_ang, tgt_ang) < std::f32::consts::FRAC_PI_2 {
-                        let dx = player.x - self.x;
-                        let dz = player.z - self.z;
-                        let d = dx.hypot(dz);
-                        let cd = d.clamp(3.0, 12.0);
-                        let (goal_x, goal_z) = if d > 1e-4 {
-                            (self.x + (dx / d) * cd, self.z + (dz / d) * cd)
-                        } else {
-                            (ret.x, ret.z)
-                        };
-                        let alpha = ret.tracking_speed.clamp(0.0, 1.0);
-                        ret.x += (goal_x - ret.x) * alpha;
-                        ret.z += (goal_z - ret.z) * alpha;
-                    }
-                    ret.tracking_speed = (ret.tracking_speed - 0.02).max(0.02);
-                }
-                self.bishop_locked_x = ret.x;
-                self.bishop_locked_z = ret.z;
+                ret.x = self.bishop_locked_x;
+                ret.z = self.bishop_locked_z;
+                ret.tracking_speed = self.bishop_tracking_speed;
             }
             if self.state_ticks >= BISHOP_CAST_TICKS {
-                self.enter_state(MobState::AttackRecover, 19); // `atk2_pst` 19f (F1 blast!)
+                self.enter_state(MobState::AttackRecover, 19); // `atk2_pst` (F1 blast, F14 busy clear!)
             }
             return;
         }
@@ -1630,21 +2041,25 @@ impl Mob {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tick_attack(
         &mut self,
-        _my_idx: usize,
+        cur_tick: u64,
+        my_idx: usize,
         player: &mut Player,
         arena: &ArenaState,
         hazards: &mut HazardWorld,
+        spring_mod: f32,
         rng: &mut Rng,
         events: &mut MobTickEvents,
     ) {
         let sp = self.species.spec();
 
-        // Special lunge velocities during Attack state!
+        // Special lunge velocities during Attack state! (P1-5 & P2-1 exact Build 768999 tick windows)
         match self.atk_mode {
             AttackMode::WarriorLeap => {
-                if (8..=20).contains(&self.state_ticks) {
+                // P2-1 (`SGspider.lua:358-361`): F8..19 = 12t at `20 u/s`
+                if (8..20).contains(&self.state_ticks) {
                     let nx = self.x + self.rot_rad.cos() * 20.0 * DT;
                     let nz = self.z + self.rot_rad.sin() * 20.0 * DT;
                     let (rx, rz) = arena.resolve_move(self.x, self.z, nx, nz, self.phys_radius(), false);
@@ -1659,7 +2074,14 @@ impl Mob {
                 }
                 if self.state_ticks == 21 && !self.atk_hit_done {
                     self.atk_hit_done = true;
-                    hazards.spawn_spitter_spit(self.id, self.x, self.z, player.x, player.z);
+                    // CX-21b (`spider.lua:413-435`): F21 checks `3 + 9 + 0.5 = 12.5u` weapon range;
+                    // fires miss event (invalidating chase startruntime) if out of range!
+                    if !player.dead && dist(self.x, self.z, player.x, player.z) <= 12.5 {
+                        hazards.spawn_spitter_spit(self.id, self.x, self.z, player.x, player.z);
+                    }
+                    self.chase_timer_armed = false;
+                    self.need_rearm_chase_bc = true;
+                    self.bt_visit_ticks = 4;
                 }
                 if self.state_ticks >= self.state_dur_ticks {
                     self.enter_state(MobState::Taunt, 31); // 33 + 31 = 64f!
@@ -1673,6 +2095,9 @@ impl Mob {
                         self.poop_ammo -= 1;
                         hazards.spawn_monkey_poop(self.id, self.x, self.z, player.x, player.z);
                     }
+                    self.chase_timer_armed = false;
+                    self.need_rearm_chase_bc = true;
+                    self.bt_visit_ticks = 4;
                 }
                 if self.state_ticks >= self.state_dur_ticks {
                     self.enter_state(MobState::Idle, 0);
@@ -1680,14 +2105,14 @@ impl Mob {
                 return;
             }
             _ => {
-                // Werepig & Frankenpig burst lunge `8 -> 4 -> 2 -> 1 -> 0.5`!
+                // P1-5 (`SGwerepig.lua:175-196`, `SGpig.lua:574-594`): `8 u/s` runs for 2 ticks before decay!
                 if matches!(self.species, SpeciesId::Werepig | SpeciesId::Frankenpig) {
                     let spd = match self.state_ticks {
-                        1 => 8.0,
-                        2 => 4.0,
-                        3 => 2.0,
-                        4 => 1.0,
-                        5 => 0.5,
+                        1..=2 => 8.0,
+                        3 => 4.0,
+                        4 => 2.0,
+                        5 => 1.0,
+                        6 => 0.5,
                         _ => 0.0,
                     };
                     if spd > 0.0 {
@@ -1698,13 +2123,13 @@ impl Mob {
                         self.z = rz;
                     }
                 } else if self.species == SpeciesId::Bat {
-                    // Bat swoop: F0..4 1.5, F5..9 6.0, F10 2.0, F11 1.0, F12 0.5
+                    // P2-1 (`SGbat.lua:910-917`): `state_ticks` starts at 1 -> 5t at 1.5, 5t at 6.0, then 2/1/0.5
                     let spd = match self.state_ticks {
-                        0..=4 => 1.5,
-                        5..=9 => 6.0,
-                        10 => 2.0,
-                        11 => 1.0,
-                        12 => 0.5,
+                        1..=5 => 1.5,
+                        6..=10 => 6.0,
+                        11 => 2.0,
+                        12 => 1.0,
+                        13 => 0.5,
                         _ => 0.0,
                     };
                     if spd > 0.0 {
@@ -1715,8 +2140,8 @@ impl Mob {
                         self.z = rz;
                     }
                 } else if self.species == SpeciesId::Slurper {
-                    // Slurper F20..30 `20 u/s` roll!
-                    if (20..=30).contains(&self.state_ticks) {
+                    // P2-1 (`SGslurper.lua:107-115`): F20..29 = 10t at `20 u/s` roll!
+                    if (20..30).contains(&self.state_ticks) {
                         let nx = self.x + self.rot_rad.cos() * 20.0 * DT;
                         let nz = self.z + self.rot_rad.sin() * 20.0 * DT;
                         let (rx, rz) = arena.resolve_move(self.x, self.z, nx, nz, self.phys_radius(), false);
@@ -1759,35 +2184,46 @@ impl Mob {
 
         if self.state_ticks == impact_tick && !self.atk_hit_done {
             self.atk_hit_done = true;
-            // `ChaseAndAttack` resets `chase_timer = 0` on BOTH `onattackother` AND `onmissother`!
-            // (The exact engine law behind Beefalo herd splitting!)
+            // CX-03 & CX-07 (`chaseandattack.lua:30-34,96-117`): outgoing hit/miss invalidates
+            // `startruntime = nil` (`chase_timer_armed = false`); re-arms + calls `BattleCry()`
+            // ONLY on a future `4t` brain visit where `!is_attack_tag && in_atk_cd()`!
             self.chase_timer = 0.0;
+            self.chase_timer_armed = false;
+            self.need_rearm_chase_bc = true;
+            self.bt_visit_ticks = 4;
 
-            let dp = dist(self.x, self.z, player.x, player.z);
-            let max_hit_dist = if self.species == SpeciesId::Slurper {
-                2.0 // Raw `<= 2.0u` without target phys_r!
+            let dx_p = player.x - self.x;
+            let dz_p = player.z - self.z;
+            let dp = dx_p.hypot(dz_p);
+            let hit_dist_ok = if self.species == SpeciesId::Slurper {
+                dp < 2.0 // CX-20a: strict `< 2.0u` raw `IsNear`!
             } else {
-                sp.hit_range + WILSON_PHYSICS_RADIUS
+                dp <= sp.hit_range + WILSON_PHYSICS_RADIUS
             };
-            let arc_ok = if sp.hit_arc_deg < 359.0 {
-                let ang_to_p = (player.z - self.z).atan2(player.x - self.x);
+            // CX-20a: coincident `(0, 0)` always passes `HitArc` without angular rejection!
+            let arc_ok = if sp.hit_arc_deg < 359.0 && dp >= 1e-5 {
+                let ang_to_p = dz_p.atan2(dx_p);
                 angle_diff_abs(self.rot_rad, ang_to_p) <= (sp.hit_arc_deg * 0.5).to_radians()
             } else {
                 true
             };
-            if !player.dead && dp <= max_hit_dist && arc_ok {
-                player.apply_damage(sp.damage, false, false);
+            if !player.dead && hit_dist_ok && arc_ok {
+                let stunlock_rarely = matches!(self.species, SpeciesId::Bee | SpeciesId::Killerbee);
+                player.apply_damage_ext(cur_tick, sp.damage, false, false, stunlock_rarely);
+                // CX-04b (`hound.lua:253-260,606`): hounds share target on successful outgoing bite too!
+                if self.species.is_hound() {
+                    events.share_aggro_from.push((my_idx, 30.0 * spring_mod, 5));
+                }
                 if self.species == SpeciesId::Frog {
-                    events.frog_steal_pos = Some((self.x, self.z));
+                    events.frog_steal_pos.push((self.x, self.z));
                 }
                 if self.species == SpeciesId::Bat {
                     // Bat flock drops target after landing a hit
                     self.team_attack_cd = 3.0;
                 }
             }
-            // Slurper unconditionally chains into `headslurp` at F30 if player can wear hats!
+            // CX-20c (`SGslurper.lua:98-131`): Slurper chains into `headslurp` WITHOUT re-facing player!
             if self.species == SpeciesId::Slurper && !player.dead && !player.slurper_on_head {
-                self.face_point(player.x, player.z);
                 self.enter_state(MobState::SlurperHeadslurp, 24);
                 return;
             }
@@ -1854,7 +2290,14 @@ impl Mob {
         }
     }
 
-    fn tick_underground(&mut self, player: &Player, arena: &ArenaState, hazards: &mut HazardWorld, rng: &mut Rng) {
+    fn tick_underground(
+        &mut self,
+        player: &Player,
+        arena: &ArenaState,
+        hazards: &mut HazardWorld,
+        spring_mod: f32,
+        rng: &mut Rng,
+    ) {
         if self.species == SpeciesId::Mole {
             if self.mole_peek_cd > 0.0 {
                 self.mole_peek_cd -= DT;
@@ -1877,15 +2320,37 @@ impl Mob {
             return;
         }
 
-        // Depthworm (`worm`) underground chase (`4.0 u/s` continuous, `"invisible"`, emerges into `attack` 64f!)
+        // Depthworm (`worm`) underground chase (`4.0 u/s` continuous, `"invisible"`, emerges into `taunt` 62f or `attack` 64f!)
+        let sp = self.species.spec();
         let d = dist(self.x, self.z, player.x, player.z);
         if self.target == MobTarget::Player && !player.dead {
-            self.chase_timer += DT;
-            if self.atk_cd <= 0.0 && d <= 3.0 + WILSON_PHYSICS_RADIUS {
+            if !self.chase_active {
+                self.chase_active = true;
+                self.chase_timer = 0.0;
+                self.chase_timer_armed = true;
+                if self.try_battle_cry(player, rng) {
+                    return;
+                }
+            }
+            // CX-18 & P2-4 (`wormbrain.lua:105`): `TUNING.WORM_CHASE_TIME = 20.0s`, `MAX_CHASE_DIST = 50.0u`
+            let eff_time = if sp.spring_scales_chase { sp.max_chase_time * spring_mod } else { sp.max_chase_time };
+            let eff_dist = if sp.spring_scales_chase { sp.max_chase_dist * spring_mod } else { sp.max_chase_dist };
+            if (self.chase_timer_armed && self.chase_timer > eff_time)
+                || (eff_dist > 0.0 && d >= eff_dist)
+            {
+                self.target = MobTarget::None;
+                self.chase_active = false;
+                self.chase_timer_armed = false;
+                self.need_rearm_chase_bc = false;
+                self.chase_timer = 0.0;
+                self.state = MobState::BurrowIdle;
+                return;
+            }
+            if !self.in_atk_cd() && d <= 3.0 + WILSON_PHYSICS_RADIUS {
                 self.start_attack(player, hazards);
                 return;
             }
-            if d > self.phys_radius() + WILSON_PHYSICS_RADIUS {
+            if d > self.phys_radius() + WILSON_PHYSICS_RADIUS + 0.1 {
                 self.face_point(player.x, player.z);
                 let nx = self.x + self.rot_rad.cos() * 4.0 * DT;
                 let nz = self.z + self.rot_rad.sin() * 4.0 * DT;
@@ -1897,8 +2362,76 @@ impl Mob {
                 self.state = MobState::BurrowIdle;
             }
         } else {
+            self.chase_active = false;
+            self.chase_timer_armed = false;
+            self.need_rearm_chase_bc = false;
             self.state = MobState::BurrowIdle;
         }
+    }
+
+    /// Exact Build `768999` `ChaseAndAttack` / `ChaseAndRam` `BattleCry() -> taunt` frame table (`anim.bin` verified).
+    /// Returns `None` for talkers (`pigman`/`werepig`/`frankenpig`/`merm`/`bunnyman`), no-taunt species
+    /// (`beefalo`/`frog`), and passive mobs.
+    #[inline]
+    fn battlecry_taunt_ticks(species: SpeciesId) -> Option<u32> {
+        match species {
+            SpeciesId::Spider
+            | SpeciesId::SpiderWarrior
+            | SpeciesId::SpiderHider
+            | SpeciesId::SpiderSpitter
+            | SpeciesId::SpiderDropper => Some(31),
+            SpeciesId::Tallbird => Some(64),
+            SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => Some(39),
+            SpeciesId::Bee | SpeciesId::Killerbee => Some(3),
+            SpeciesId::Slurtle => Some(47),
+            SpeciesId::Worm => Some(62),
+            SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare => Some(41),
+            SpeciesId::Knight | SpeciesId::KnightNightmare => Some(54),
+            SpeciesId::Bishop | SpeciesId::BishopNightmare => Some(42),
+            // P1-6 (`chaseandram.lua:129`, `rook.zip`): Rook `ChaseAndRam` calls `BattleCry()` -> `40f` taunt!
+            SpeciesId::Rook | SpeciesId::RookNightmare => Some(40),
+            SpeciesId::CrawlingHorror | SpeciesId::CrawlingNightmare => Some(59),
+            SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak => Some(40),
+            SpeciesId::RuinsNightmare => Some(46),
+            SpeciesId::Bat => Some(48),
+            SpeciesId::Slurper => Some(53),
+            _ => None,
+        }
+    }
+
+    /// Exact `Combat:BattleCry()` (`combat.lua:539-564`): when `battlecry_cd <= 0`, resets cooldown to
+    /// `5.0..8.0 s` and transitions non-talker `taunt` species into `MobState::Taunt` if `!is_busy_tag`.
+    fn try_battle_cry(&mut self, player: &Player, rng: &mut Rng) -> bool {
+        if self.battlecry_cd > 0.0 {
+            return false;
+        }
+        self.battlecry_cd = rng.range_f32(BATTLECRY_MIN_SECS, BATTLECRY_MAX_SECS);
+        if let Some(taunt_ticks) = Self::battlecry_taunt_ticks(self.species) {
+            if !self.is_busy_tag
+                && self.alive()
+                && !matches!(
+                    self.state,
+                    MobState::Taunt
+                        | MobState::SleepPre
+                        | MobState::Sleeping
+                        | MobState::SleepPst
+                        | MobState::Dead
+                        | MobState::DropperEnter
+                        | MobState::ShellHide
+                        | MobState::ShellEmerge
+                        | MobState::TeleportDisappear
+                        | MobState::TeleportAppear
+                        | MobState::HornPincerHidden
+                )
+            {
+                self.vx = 0.0;
+                self.vz = 0.0;
+                self.face_point(player.x, player.z);
+                self.enter_state(MobState::Taunt, taunt_ticks);
+                return true;
+            }
+        }
+        false
     }
 
     fn tick_brain_locomote(
@@ -1906,6 +2439,7 @@ impl Mob {
         player: &Player,
         arena: &ArenaState,
         hazards: &mut HazardWorld,
+        spring_mod: f32,
         bat_flock_size: usize,
         rng: &mut Rng,
     ) {
@@ -1950,59 +2484,66 @@ impl Mob {
             return;
         }
 
+        // CX-14b (`bunnymanbrain.lua:176-179`): Low-HP (`< 0.333`) panic scans threats within `6u` and
+        // runs to `30u`, INDEPENDENT of `10s` chase timer and even if not currently targeting!
+        if self.species.is_bunnyman() && !player.dead && (self.hp / self.max_hp) < BUNNYMAN_FLEE_HP_FRAC {
+            if d < 6.0 {
+                self.panic_fleeing = true;
+            }
+            if self.panic_fleeing && d < 30.0 {
+                self.chase_active = false;
+                self.chase_timer_armed = false;
+                let spd = self.stutter_speed(sp.run_speed, false);
+                self.move_away_from(player.x, player.z, spd, arena);
+                return;
+            }
+            if d >= 30.0 {
+                self.panic_fleeing = false;
+            }
+        } else {
+            self.panic_fleeing = false;
+        }
+
         if self.target != MobTarget::Player || player.dead {
+            self.chase_active = false;
+            self.chase_timer_armed = false;
+            self.need_rearm_chase_bc = false;
             self.state = MobState::Idle;
             self.franken_walk_secs = 0.0;
             self.franken_run_speed = 0.8;
             return;
         }
 
-        // Chase timeout check (`beefalo`: EXACT `6.0 s`, reset on hit & miss!)
-        self.chase_timer += DT;
-        let max_chase_time = match self.species {
-            SpeciesId::Beefalo => BEEFALO_CHASE_TIME,
-            SpeciesId::Spider
-            | SpeciesId::SpiderWarrior
-            | SpeciesId::SpiderHider
-            | SpeciesId::SpiderSpitter
-            | SpeciesId::SpiderDropper
-            | SpeciesId::Frog
-            | SpeciesId::Bee => 8.0,
-            SpeciesId::Tallbird => 20.0,
-            SpeciesId::Werepig
-            | SpeciesId::Bunnyman
-            | SpeciesId::BunnymanBeardlord
-            | SpeciesId::Merm
-            | SpeciesId::Killerbee
-            | SpeciesId::Knight
-            | SpeciesId::KnightNightmare => 10.0,
-            SpeciesId::Frankenpig => 30.0,
-            SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 100.0,
-            _ => 60.0,
+        // CX-03 & CX-18 (`chaseandattack.lua:109-115`): strict `>` chase timeout + `>=` distance give-up
+        // with exact selective Spring `1.33x` scaling!
+        let eff_chase_time = if sp.spring_scales_chase {
+            sp.max_chase_time * spring_mod
+        } else {
+            sp.max_chase_time
         };
-        if self.chase_timer >= max_chase_time {
+        let eff_chase_dist = if sp.spring_scales_chase {
+            sp.max_chase_dist * spring_mod
+        } else {
+            sp.max_chase_dist
+        };
+        if (self.chase_timer_armed && self.chase_timer > eff_chase_time)
+            || (eff_chase_dist > 0.0 && d >= eff_chase_dist)
+        {
             self.target = MobTarget::None;
+            self.chase_active = false;
+            self.chase_timer_armed = false;
+            self.need_rearm_chase_bc = false;
             self.chase_timer = 0.0;
             self.state = MobState::Idle;
             return;
         }
 
-        // Bunnyman `< 33.3%` HP flee until `30u`!
-        if self.species.is_bunnyman() && (self.hp / self.max_hp) < BUNNYMAN_FLEE_HP_FRAC {
-            if d < 30.0 {
-                let spd = self.stutter_speed(sp.run_speed, false);
-                self.move_away_from(player.x, player.z, spd, arena);
-            } else {
-                self.state = MobState::Idle;
-            }
-            return;
-        }
-
-        // Cooldown kite / RunAway species (`knight`, `rook`, `merm`, `bee`, `killerbee`, `monkey_normal`)
-        if self.atk_cd > 0.0 {
+        // Cooldown kite / RunAway species (`knight`, `rook`, `pigman` CX-12, `merm`, `bee`, `killerbee`)
+        if self.in_atk_cd() {
             let kite_bounds: Option<(f32, f32, bool)> = match self.species {
                 SpeciesId::Knight | SpeciesId::KnightNightmare => Some((5.0, 8.0, true)),
                 SpeciesId::Rook | SpeciesId::RookNightmare => Some((5.0, 8.0, true)),
+                SpeciesId::Pigman => Some((5.0, 8.0, false)), // CX-12 (`pigbrain.lua:25-26,404-412`)
                 SpeciesId::Merm => Some((5.0, 8.0, false)),
                 SpeciesId::Bee => Some((6.0, 10.0, true)),
                 SpeciesId::Killerbee => Some((3.0, 6.0, true)),
@@ -2010,23 +2551,63 @@ impl Mob {
             };
             if let Some((min_d, max_d, use_walk)) = kite_bounds {
                 if d < max_d && (d < min_d || matches!(self.state, MobState::Walk | MobState::Run)) {
+                    self.chase_active = false;
+                    self.chase_timer_armed = false;
                     let raw_spd = if use_walk { sp.walk_speed } else { sp.run_speed };
                     let spd = self.stutter_speed(raw_spd, use_walk);
                     self.move_away_from(player.x, player.z, spd, arena);
                     return;
                 }
             }
+            // `WhileNode(!InCooldown, ChaseAndAttack / RamAttack)` brains exit while on cooldown
+            // (`FaceEntity` in place once past `RunAway` dist) and re-enter when `atk_cd <= 0`!
+            if matches!(
+                self.species,
+                SpeciesId::Knight
+                    | SpeciesId::KnightNightmare
+                    | SpeciesId::Rook
+                    | SpeciesId::RookNightmare
+                    | SpeciesId::Pigman
+                    | SpeciesId::Bee
+                    | SpeciesId::Killerbee
+                    | SpeciesId::Merm
+            ) {
+                self.chase_active = false;
+                self.chase_timer_armed = false;
+                self.face_point(player.x, player.z);
+                self.state = MobState::Idle;
+                return;
+            }
         }
 
-        // Ordinary monkey RunAway (`7..15u`) when player gets close
-        if self.species == SpeciesId::MonkeyNormal && d < 7.0 && self.poop_ammo > 0 {
-            self.move_away_from(player.x, player.z, sp.walk_speed, arena);
-            return;
+        // CX-15b (`monkeybrain.lua:298-335`): Ordinary monkey runs away `7..15u` when player gets close
+        // AND when out of poop ammo (`poop_ammo == 0`) NEVER melees Wilson (flees `7..15u` or leashes/faces)!
+        if self.species == SpeciesId::MonkeyNormal {
+            if d < 15.0 && (d < 7.0 || matches!(self.state, MobState::Run)) {
+                self.chase_active = false;
+                self.chase_timer_armed = false;
+                self.move_away_from(player.x, player.z, sp.walk_speed, arena);
+                return;
+            }
+            if self.poop_ammo == 0 {
+                self.chase_active = false;
+                self.chase_timer_armed = false;
+                if d > 15.0 {
+                    self.move_toward(player.x, player.z, sp.walk_speed, arena, false);
+                    self.state = MobState::Walk;
+                } else {
+                    self.face_point(player.x, player.z);
+                    self.state = MobState::Idle;
+                }
+                return;
+            }
         }
 
         // Bat `TeamLeader` `5u` orbit when `>= 3` bats!
         if self.species == SpeciesId::Bat && bat_flock_size >= 3 {
             if self.team_attack_cd > 0.0 {
+                self.chase_active = false;
+                self.chase_timer_armed = false;
                 self.team_attack_cd -= DT;
                 self.team_orbit_ang = (self.team_orbit_ang + 1.2 * DT) % std::f32::consts::TAU;
                 let gx = player.x + self.team_orbit_ang.cos() * 5.0;
@@ -2036,8 +2617,18 @@ impl Mob {
             }
         }
 
+        // `ChaseAndAttack` / `ChaseAndRam` `READY -> RUNNING` entry calls `BattleCry()` immediately!
+        if !self.chase_active {
+            self.chase_active = true;
+            self.chase_timer = 0.0;
+            self.chase_timer_armed = true;
+            if self.try_battle_cry(player, rng) {
+                return;
+            }
+        }
+
         // Attack trigger check!
-        if self.atk_cd <= 0.0 && self.in_attack_trigger_range(d) {
+        if !self.in_atk_cd() && self.in_attack_trigger_range(d) {
             self.start_attack(player, hazards);
             return;
         }
@@ -2061,8 +2652,15 @@ impl Mob {
             return;
         }
 
-        // Standard pursuit toward contact (`self_r + target_r`)
-        let stop_d = self.phys_radius() + WILSON_PHYSICS_RADIUS;
+        // CX-19b (`chaseandattack.lua:85-94`, `bishopbrain.lua:62`):
+        // Walking `ChaseAndAttack` (`Bishop*`) stops at `CalcAttackRangeSq` (`attack_range + target_r = 8.5u`);
+        // running `ChaseAndAttack` stops at `r_a + r_t + 0.1`!
+        let walk_chase_brain = matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare);
+        let stop_d = if walk_chase_brain {
+            sp.attack_range + WILSON_PHYSICS_RADIUS
+        } else {
+            self.phys_radius() + WILSON_PHYSICS_RADIUS + 0.1
+        };
         if d > stop_d {
             let use_walk = matches!(
                 self.species,
@@ -2077,6 +2675,7 @@ impl Mob {
             self.move_toward(player.x, player.z, spd, arena, self.species.is_ghost_physics());
             self.state = if use_walk { MobState::Walk } else { MobState::Run };
         } else {
+            self.face_point(player.x, player.z);
             self.state = MobState::Idle;
         }
         let _ = rng;
@@ -2085,7 +2684,7 @@ impl Mob {
     /// Exact Build `768999` frame-gated stutter-step locomotion speeds!
     fn stutter_speed(&mut self, raw_speed: f32, is_walk: bool) -> f32 {
         match self.species {
-            // All 6 Clockworks: active F7..18 of `20f` `walk_loop` -> `3.00 u/s` effective
+            // All 6 Clockworks: explicit F0 stop, active F7..18 of `20f` `walk_loop` -> `3.00 u/s` effective
             SpeciesId::Knight
             | SpeciesId::KnightNightmare
             | SpeciesId::Bishop
@@ -2096,19 +2695,21 @@ impl Mob {
                 self.walk_cycle_tick += 1;
                 if (7..=18).contains(&f) { raw_speed } else { 0.0 }
             }
-            // Bunnyman: walk F4..12/15 (`1.60 u/s`), run F4..8/10 (`2.40 u/s`)
+            // CX-14a (`SGbunnyman.lua:537-563`, `commonstates.lua:615,715`):
+            // `AddWalkStates`/`AddRunStates` enter moving at F0, reassert F4, stop F12/F8 ->
+            // active F0..11/15 (`2.40 u/s` walk) and F0..7/10 (`4.80 u/s` run)!
             SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => {
                 if is_walk {
                     let f = self.walk_cycle_tick % 15;
                     self.walk_cycle_tick += 1;
-                    if (4..12).contains(&f) { raw_speed } else { 0.0 }
+                    if f < 12 { raw_speed } else { 0.0 }
                 } else {
                     let f = self.walk_cycle_tick % 10;
                     self.walk_cycle_tick += 1;
-                    if (4..8).contains(&f) { raw_speed } else { 0.0 }
+                    if f < 8 { raw_speed } else { 0.0 }
                 }
             }
-            // Slurtle / Snurtle: active F13..21 of `21f` (`1.14` / `1.52 u/s`)
+            // Slurtle / Snurtle: explicit F0 stop, active F13..21 of `21f` (`1.14` / `1.52 u/s`)
             SpeciesId::Slurtle | SpeciesId::Snurtle => {
                 let f = self.walk_cycle_tick % 21;
                 self.walk_cycle_tick += 1;
@@ -2166,7 +2767,20 @@ impl Mob {
 }
 
 /// Apply `ShareTarget` from an aggroed/hit mob to same-faction allies within `radius` (capped at `max_allies`).
-pub fn apply_share_target(mobs: &mut [Mob], src_idx: usize, radius: f32, max_allies: usize) {
+///
+/// Exact Build `768999`:
+/// - `CX-04` (`hound.lua:168-172,586`): sleeping hounds (`hound`/`firehound`/`icehound`) wake **IMMEDIATELY**
+///   on `newcombattarget` (`sleeper:WakeUp()` -> `SleepPst` `27f`)!
+/// - `CX-24a` (`sleeper.lua:7-11,310-321`): other pack mobs restart wake test scheduling (`testperiod + U(-0.5, +0.5)`).
+/// - `CX-23c` (`shadowcreature.lua:161`, `nightmarecreature.lua:53`): NO cross-family sharing between sanity & fissure shadows!
+/// - `CX-11c` (`pigman.lua:174-179`): `Werepig` cascades `ShareTarget` on `newcombattarget`!
+pub fn apply_share_target(
+    mobs: &mut [Mob],
+    src_idx: usize,
+    radius: f32,
+    max_allies: usize,
+    rng: &mut Rng,
+) {
     if src_idx >= mobs.len() {
         return;
     }
@@ -2175,8 +2789,9 @@ pub fn apply_share_target(mobs: &mut [Mob], src_idx: usize, radius: f32, max_all
     let src_sp = mobs[src_idx].species;
     let r2 = radius * radius;
     let mut shared = 0usize;
+    let mut werepig_cascades: Vec<usize> = Vec::new();
     for (i, m) in mobs.iter_mut().enumerate() {
-        if i == src_idx || !m.alive() || m.target == MobTarget::Player || m.is_sleeping_tag {
+        if i == src_idx || !m.alive() || m.target == MobTarget::Player {
             continue;
         }
         let same_faction = (src_sp.is_spider() && m.species.is_spider())
@@ -2184,7 +2799,8 @@ pub fn apply_share_target(mobs: &mut [Mob], src_idx: usize, radius: f32, max_all
             || (src_sp.is_chess() && m.species.is_chess())
             || (src_sp.is_bunnyman() && m.species.is_bunnyman() && (m.hp / m.max_hp) >= BUNNYMAN_FLEE_HP_FRAC)
             || (src_sp.is_monkey() && m.species.is_monkey())
-            || (src_sp.is_shadow() && m.species.is_shadow())
+            || (src_sp.is_sanity_shadow() && m.species.is_sanity_shadow())
+            || (src_sp.is_fissure_shadow() && m.species.is_fissure_shadow())
             || (matches!(src_sp, SpeciesId::Bee | SpeciesId::Killerbee)
                 && matches!(m.species, SpeciesId::Bee | SpeciesId::Killerbee))
             || (matches!(src_sp, SpeciesId::Slurtle | SpeciesId::Snurtle)
@@ -2193,9 +2809,46 @@ pub fn apply_share_target(mobs: &mut [Mob], src_idx: usize, radius: f32, max_all
         if same_faction && dist_sq(sx, sz, m.x, m.z) <= r2 {
             m.target = MobTarget::Player;
             m.chase_timer = 0.0;
+            if matches!(m.state, MobState::SleepPre | MobState::Sleeping) {
+                if m.species.is_hound() {
+                    // CX-04 (`hound.lua:168-172,586`): `OnNewTarget` -> IMMEDIATE `sleeper:WakeUp()`!
+                    m.sleep_rem_secs = 0.0;
+                    m.enter_state(MobState::SleepPst, Mob::sleep_pst_ticks(m.species));
+                } else {
+                    // CX-24a (`sleeper.lua:310-321`): `newcombattarget` restarts test scheduling!
+                    let wake_delay = (m.sleeper_testperiod + rng.range_f32(-0.5, 0.5)).max(0.1);
+                    m.sleep_rem_secs = wake_delay;
+                }
+            }
+            if m.species == SpeciesId::Werepig {
+                werepig_cascades.push(i);
+            }
             shared += 1;
             if shared >= max_allies {
                 break;
+            }
+        }
+    }
+    // CX-11c: Werepig `newcombattarget` cascade (bounded to 1 hop to avoid redundant scans)
+    for w_idx in werepig_cascades {
+        let wx = mobs[w_idx].x;
+        let wz = mobs[w_idx].z;
+        let mut c = 0usize;
+        for (j, m) in mobs.iter_mut().enumerate() {
+            if j == w_idx || !m.alive() || m.species != SpeciesId::Werepig || m.target == MobTarget::Player {
+                continue;
+            }
+            if dist_sq(wx, wz, m.x, m.z) <= r2 {
+                m.target = MobTarget::Player;
+                m.chase_timer = 0.0;
+                if matches!(m.state, MobState::SleepPre | MobState::Sleeping) {
+                    let wake_delay = (m.sleeper_testperiod + rng.range_f32(-0.5, 0.5)).max(0.1);
+                    m.sleep_rem_secs = wake_delay;
+                }
+                c += 1;
+                if c >= max_allies {
+                    break;
+                }
             }
         }
     }

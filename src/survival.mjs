@@ -60,6 +60,9 @@ export const rlManageableMobs = new Set([
   'crawlinghorror', 'crawlingnightmare', 'terrorbeak', 'nightmarebeak', 'ruinsnightmare',
   'bat', 'slurper',
 ]);
+const isOrdinaryMonkey = entity => entity?.prefab === 'monkey'
+  && entity.nightmare_corrupted !== true && entity.nightmare !== true;
+const isRlManageableMob = entity => rlManageableMobs.has(entity?.prefab) && !isOrdinaryMonkey(entity);
 const useRlCombat = memory => memory?.combat_backend === 'rl';
 const maxVisited = 512;
 const foodReserveHunger = 75;
@@ -445,7 +448,7 @@ export function immediateThreat(observation, memory) {
     if (target.prefab === 'minotaur') return false;
     const override = memory?.mob_policy?.targets?.[String(target.target_id)] ?? memory?.mob_policy?.prefabs?.[target.prefab];
     if (override === 'ignore' || override === 'safe') return false;
-    const allowed = rl ? rlManageableMobs.has(target.prefab) : manageableMobs.has(target.prefab);
+    const allowed = rl ? isRlManageableMob(target) : manageableMobs.has(target.prefab);
     return allowed && (target.targeting_player === true || distance(target, observation.player) <= 6);
   });
 }
@@ -455,7 +458,7 @@ function danger(observation, { retreat = false, hunt = false, combatTarget, cave
   if (observation.lifecycle === 'ghost' || (Number.isFinite(health?.current) && health.current <= 0)) return 'The player must be alive.';
   if (retreat || observation.local_control?.passage) return null;
   const threat = actionableThreats(observation).find(entity => !isIdleFrog(entity) && !passageMobs.has(entity.prefab) && !manageableMobs.has(entity.prefab)
-    && !(rlCombat && rlManageableMobs.has(entity.prefab))
+    && !(rlCombat && isRlManageableMob(entity))
     && !(caveScout && isRuinsThreat(entity)) && (combatTarget == null || String(entity.target_id) !== String(combatTarget))
     && !(hunt && meatPrey.has(entity.prefab))
     && Number.isFinite(entity.distance) && entity.distance <= 8);
@@ -1200,8 +1203,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     // When RL combat backend is active, hand off general tactical combat (light, armor,
     // weapons, healing, Pan Flute, kiting) directly to combat_rl on 127.0.0.1:8769.
     // Ancient Guardian (minotaur) stays on its separate specialist server (port 8767).
-    if (rlCombat && target.prefab !== 'minotaur' && !['butterfly', 'mole'].includes(target.prefab)) {
-      const engaging = actionableThreats(observation).filter(t => t.prefab !== 'minotaur' && validPoint(t)
+    if (rlCombat && target.prefab !== 'minotaur' && !['butterfly', 'mole'].includes(target.prefab) && !isOrdinaryMonkey(target)) {
+      const engaging = actionableThreats(observation).filter(t => t.prefab !== 'minotaur' && !isOrdinaryMonkey(t) && validPoint(t)
         && distance(observation.player, t) <= 16 && (t.targeting_player === true || t.attacking === true));
       const mode = engaging.length > 1 ? 'clear_hostiles'
         : (opponent && String(opponent.target_id) === targetId && goal.type !== 'hunt') ? 'defend_only'
@@ -1312,7 +1315,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (detours.length) return command('move_to', { x: detours[0].x, z: detours[0].z },
       `Go around observed ${threat.prefab} to continue the resource goal.`, { ...extra, detour: true });
     if (isIdleFrog(threat) && goal.type === 'travel') return waiting('Keep the waypoint while waiting for a clear flank around the frog.');
-    if (rlCombat && rlManageableMobs.has(threat.prefab) && threat.prefab !== 'minotaur' && threat.attackable === true) {
+    if (rlCombat && isRlManageableMob(threat) && threat.prefab !== 'minotaur' && threat.attackable === true) {
       const override = memory.mob_policy?.targets?.[String(threat.target_id)] ?? memory.mob_policy?.prefabs?.[threat.prefab];
       if (override !== 'ignore' && override !== 'safe') {
         return engage(threat, `Clear the observed ${threat.prefab} blocking the required resource route via RL combat, then resume the goal.`);

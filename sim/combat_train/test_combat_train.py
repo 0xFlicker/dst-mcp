@@ -48,15 +48,18 @@ from sim.combat_train import (
     GOAL_DEFEND_ONLY,
     GOAL_ENGAGE_TARGET,
     GOAL_EVADE_AND_ESCAPE,
+    GOAL_OFFSET,
     HAZARD_FEAT_DIM,
     HAZARD_OFFSET,
     HAZ_BISHOP_BLAST_FX,
     HAZ_BISHOP_TARGET_FX,
     HAZ_DESTRUCTIBLE_OBSTACLE,
     HAZ_DROPPED_GEAR,
+    HAZ_FALLING_DEBRIS,
     HAZ_HOUNDFIRE_OR_FIRE,
     HAZ_PERMANENT_BARRIER,
     HAZ_ROOK_CHARGE_LANE,
+    HAZ_SPIDERWEB_ZONE,
     HAZ_WATER_OR_POND,
     MAX_HAZARDS,
     MAX_MOBS,
@@ -71,14 +74,18 @@ from sim.combat_train import (
     SELF_OFFSET,
     SPECIES_NAME_TO_ID,
     UTILITY_VERBS,
+    V_CRAFT_TORCH,
     V_DETACH_HEAD,
+    V_DROP_LANTERN,
     V_EAT_HEAL_MEAT,
     V_EAT_HEAL_QUICK,
     V_EQUIP_ARMORWOOD,
     V_EQUIP_FOOTBALLHAT,
     V_NONE,
     V_PICKUP_GROUND_GEAR,
+    V_PICKUP_LANTERN,
     V_PLAY_PANFLUTE,
+    V_TOSS_TORCH,
     VERB_ACTIONS,
     attack_slot_verb,
 )
@@ -103,22 +110,28 @@ from sim.combat_train.env import (
 )
 from sim.combat_train.model import (
     CUDAGraphInferenceRunner,
+    CUDAGraphRolloutRunner,
     CombatActorCritic,
+    compute_move_causal_mask,
     configure_torch_fast,
     fast_masked_eval,
     fast_masked_sample,
     load_checkpoint,
     load_checkpoint_with_training_state,
+    make_adam_fast,
     make_autocast,
     masked_logits,
     save_checkpoint,
 )
 from sim.combat_train.ppo import (
+    CAVE_LIGHT_CYCLE_VERBS,
+    STAGE2_UNBURY_VERBS,
     CombatRewardConfig,
     CurriculumScheduler,
     compute_combat_shaping,
     compute_gae_gpu,
     train_ppo,
+    unbury_utility_verbs,
 )
 from sim.combat_train.serve import (
     CombatLivePolicyEngine,
@@ -365,21 +378,26 @@ class TestCombatModel(unittest.TestCase):
                 load_checkpoint(ckpt_p, expected_engine_fingerprint=EXPECTED_ENGINE_FINGERPRINT ^ 1)
 
     def test_inference_latency_cpu_and_cuda(self) -> None:
-        # CPU single-step latency (< 4.0 ms target)
-        model_cpu = CombatActorCritic(hidden_dim=256, use_gru=True).eval()
-        obs_cpu = _make_synthetic_obs(1, seed=101)
-        mm_cpu = torch.ones((1, MOVE_ACTIONS), dtype=torch.uint8)
-        vm_cpu = torch.ones((1, VERB_ACTIONS), dtype=torch.uint8)
-        h_cpu = model_cpu.init_hidden(1, torch.device("cpu"))
-        for _ in range(15):
-            _, _, h_cpu, _, _ = model_cpu.act_inference(obs_cpu, mm_cpu, vm_cpu, h_cpu)
-        times_cpu = []
-        for _ in range(60):
-            t0 = time.perf_counter()
-            _, _, h_cpu, _, _ = model_cpu.act_inference(obs_cpu, mm_cpu, vm_cpu, h_cpu)
-            times_cpu.append((time.perf_counter() - t0) * 1000.0)
-        cpu_med = float(np.median(times_cpu))
-        self.assertLess(cpu_med, 4.0, f"CPU median inference latency {cpu_med:.3f} ms >= 4.0 ms")
+        # CPU single-step latency (< 4.0 ms target; 1-thread avoids OpenMP barrier overhead on B=1)
+        prev_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            model_cpu = CombatActorCritic(hidden_dim=256, use_gru=True).eval()
+            obs_cpu = _make_synthetic_obs(1, seed=101)
+            mm_cpu = torch.ones((1, MOVE_ACTIONS), dtype=torch.uint8)
+            vm_cpu = torch.ones((1, VERB_ACTIONS), dtype=torch.uint8)
+            h_cpu = model_cpu.init_hidden(1, torch.device("cpu"))
+            for _ in range(15):
+                _, _, h_cpu, _, _ = model_cpu.act_inference(obs_cpu, mm_cpu, vm_cpu, h_cpu)
+            times_cpu = []
+            for _ in range(60):
+                t0 = time.perf_counter()
+                _, _, h_cpu, _, _ = model_cpu.act_inference(obs_cpu, mm_cpu, vm_cpu, h_cpu)
+                times_cpu.append((time.perf_counter() - t0) * 1000.0)
+            cpu_med = float(np.median(times_cpu))
+            self.assertLess(cpu_med, 4.0, f"CPU median inference latency {cpu_med:.3f} ms >= 4.0 ms")
+        finally:
+            torch.set_num_threads(prev_threads)
 
         # CUDA single-step latency on RTX 3070 (< 2.0 ms target via CUDAGraphInferenceRunner)
         if torch.cuda.is_available():
@@ -413,6 +431,55 @@ class TestCombatModel(unittest.TestCase):
                 times_gpu.append((time.perf_counter() - t0) * 1000.0)
             gpu_med = float(np.median(times_gpu))
             self.assertLess(gpu_med, 2.0, f"CUDA median inference latency {gpu_med:.3f} ms >= 2.0 ms")
+
+    def test_cudagraph_rollout_pointer_stability_across_eval_and_opt(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        dev = torch.device("cuda")
+        use_bf16 = configure_torch_fast(dev)
+        m = CombatActorCritic(hidden_dim=256, use_gru=True).to(dev)
+        opt = make_adam_fast(m.parameters(), lr=1e-2, device=dev)
+        rg = CUDAGraphRolloutRunner(m, num_envs=8, use_bf16=use_bf16)
+
+        obs = _make_synthetic_obs(8, seed=13).to(dev)
+        mm = torch.ones((8, MOVE_ACTIONS), dtype=torch.uint8, device=dev)
+        vm = torch.ones((8, VERB_ACTIONS), dtype=torch.uint8, device=dev)
+        h = m.init_hidden(8, dev)
+
+        # Force GRU flat-weight pointer relocation via `.to(dev)` + optimizer step
+        m.to(dev)
+        self.assertTrue(rg.ensure_valid())
+        m.train()
+        with make_autocast(dev, use_bf16):
+            nlp, _, _, nv, _, _ = m.evaluate_sequences(
+                obs.unsqueeze(0),
+                torch.zeros((1, 8), device=dev),
+                mm.unsqueeze(0),
+                vm.unsqueeze(0),
+                torch.zeros((1, 8), dtype=torch.long, device=dev),
+                torch.zeros((1, 8), dtype=torch.long, device=dev),
+                h,
+            )
+            loss = -nlp.mean() + nv.pow(2).mean()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+
+        # Replaying rollout graph MUST match evaluate_sequences bit-for-bit after opt.step!
+        m.eval()
+        rg.ensure_valid()
+        ma, va, lp_g, _, _ = rg.step(obs, mm, vm, h)
+        with torch.no_grad(), make_autocast(dev, use_bf16):
+            lp_e, _, _, _, _, _ = m.evaluate_sequences(
+                obs.unsqueeze(0),
+                torch.zeros((1, 8), device=dev),
+                mm.unsqueeze(0),
+                vm.unsqueeze(0),
+                ma.unsqueeze(0),
+                va.unsqueeze(0),
+                h,
+            )
+        self.assertLess(float((lp_g - lp_e[0]).abs().max().item()), 1e-3)
 
 
 class TestCombatFrameObsTracker(unittest.TestCase):
@@ -710,6 +777,189 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         self.assertTrue(np.array_equal(r1.obs, r2.obs))
         self.assertTrue(np.array_equal(r1.verb_mask, r2.verb_mask))
 
+    def test_parity_audit_p0_p1_p2_fixes(self) -> None:
+        # P0-1: Night/cave rays_16 light_cov == 1.0 when holding lit hand light, < 1.0 when relying on ground lantern
+        tracker = CombatFrameObsTracker()
+        fr_hand = self._base_frame(
+            sim_t=1.0,
+            world={"shard": "caves", "phase": "night", "full_moon": False},
+        )
+        fr_hand["p"]["hands"] = "lantern"
+        fr_hand["p"]["hands_pct"] = 0.6
+        fr_hand["p"]["inv"]["has_lantern"] = True
+        fr_hand["p"]["inv"]["lantern_pct"] = 0.6
+        res_hand = tracker.extract_frame(fr_hand)
+        rays_hand = res_hand.obs[RAY_OFFSET:].reshape(16, 4)
+        self.assertTrue(np.allclose(rays_hand[:, 2], 1.0), "Holding lit lantern must give light_cov=1.0 across 16 rays")
+
+        fr_ground = self._base_frame(
+            sim_t=1.1,
+            world={"shard": "caves", "phase": "night", "full_moon": False},
+            hazards=[{"id": "gl1", "prefab": "lantern", "x": 0.0, "z": 0.0, "r": 4.0, "lit": True}],
+        )
+        fr_ground["p"]["hands"] = "spear"
+        res_ground = tracker.extract_frame(fr_ground)
+        rays_ground = res_ground.obs[RAY_OFFSET:].reshape(16, 4)
+        # 4.0u ground lantern centered at player lights 4/8 samples (`1u, 2u, 3u, 4u` <= 4.0u -> 0.5)
+        self.assertTrue(np.allclose(rays_ground[:, 2], 0.5, atol=1e-5))
+
+        # P0-2: PLAY_PANFLUTE allowed while p_attacking=True (swing cancel), blocked when p_busy=True
+        fr_pf = self._base_frame(
+            sim_t=1.2,
+            mobs=[{"id": "w1", "prefab": "pigman", "werepig": True, "x": 4.0, "z": 0.0, "hostile": True}],
+        )
+        fr_pf["p"]["atk"] = True
+        fr_pf["p"]["busy"] = False
+        res_pf_atk = tracker.extract_frame(fr_pf)
+        self.assertEqual(int(res_pf_atk.verb_mask[V_PLAY_PANFLUTE]), 1)
+        fr_pf["p"]["busy"] = True
+        res_pf_busy = tracker.extract_frame(fr_pf)
+        self.assertEqual(int(res_pf_busy.verb_mask[V_PLAY_PANFLUTE]), 0)
+
+        # P0-3: Telegraph hazards (bishop_targeting_fx, warningshadow) default is_active_or_landed=0.0; blast FX=1.0
+        fr_haz = self._base_frame(
+            sim_t=1.3,
+            hazards=[
+                {"id": "bt1", "prefab": "bishop_targeting_fx", "x": 2.0, "z": 0.0, "r": 2.5},
+                {"id": "ws1", "prefab": "warningshadow", "x": 3.0, "z": 0.0, "r": 2.0},
+                {"id": "bb1", "prefab": "bishop_charge2_fx", "x": 4.0, "z": 0.0, "r": 2.5},
+            ],
+        )
+        res_haz = tracker.extract_frame(fr_haz)
+        active_by_kind = {}
+        for k in range(MAX_HAZARDS):
+            off = HAZARD_OFFSET + k * HAZARD_FEAT_DIM
+            if res_haz.obs[off] > 0.5:
+                active_by_kind[int(round(float(res_haz.obs[off + 1])))] = float(res_haz.obs[off + 11])
+        self.assertEqual(active_by_kind[HAZ_BISHOP_TARGET_FX], 0.0)
+        self.assertEqual(active_by_kind[HAZ_FALLING_DEBRIS], 0.0)
+        self.assertEqual(active_by_kind[HAZ_BISHOP_BLAST_FX], 1.0)
+
+        # P1-15: scarytoprey does NOT flag spiders/werepigs; DOES flag spring bee & mating beefalo; hit_darkness & frozen_loop_pst
+        fr_var = self._base_frame(
+            sim_t=1.4,
+            mobs=[
+                {"id": "1", "prefab": "spider", "x": 2.0, "z": 0.0, "hostile": True, "tags": ["scarytoprey"]},
+                {"id": "2", "prefab": "bee", "x": 3.0, "z": 0.0, "hostile": True, "tags": ["scarytoprey"]},
+                {"id": "3", "prefab": "beefalo", "x": 4.0, "z": 0.0, "hostile": True, "tags": ["scarytoprey"]},
+                {"id": "4", "prefab": "beefalo", "x": 5.0, "z": 0.0, "hostile": False},
+            ],
+        )
+        fr_var["p"]["anim"] = "hit_darkness"
+        fr_var["p"]["flinching"] = False
+        res_var = tracker.extract_frame(fr_var)
+        self.assertEqual(float(res_var.obs[SELF_OFFSET + 10]), 1.0, "hit_darkness must set flinching=1.0")
+        var_by_guid = {}
+        for k, g in enumerate(res_var.slot_guids):
+            if g is not None:
+                var_by_guid[g] = float(res_var.obs[MOB_OFFSET + k * MOB_FEAT_DIM + 30])
+        self.assertEqual(var_by_guid["1"], 0.0, "Spider with scarytoprey tag must NOT set is_variant_special")
+        self.assertEqual(var_by_guid["2"], 1.0, "Spring bee with scarytoprey must set is_variant_special=1.0")
+        self.assertEqual(var_by_guid["3"], 1.0, "Mating/hostile beefalo must set is_variant_special=1.0")
+        self.assertEqual(var_by_guid["4"], 0.0, "Calm beefalo must keep is_variant_special=0.0")
+
+        fr_thaw = self._base_frame(sim_t=1.5)
+        fr_thaw["p"]["anim"] = "frozen_loop_pst"
+        fr_thaw["p"]["frozen"] = False
+        res_thaw = tracker.extract_frame(fr_thaw)
+        self.assertEqual(float(res_thaw.obs[SELF_OFFSET + 10]), 1.0, "frozen_loop_pst must set flinching=1.0")
+        self.assertEqual(float(res_thaw.obs[SELF_OFFSET + 57]), 1.0, "frozen_loop_pst must set electrocuted_or_frozen=1.0")
+
+        # P2-7: Inventory counts & hazard radius strictly clamped to [0, 2] / [0, 1] matching Rust obs.rs
+        fr_big = self._base_frame(
+            sim_t=1.6,
+            hazards=[{"id": "big1", "prefab": "fire", "x": 3.0, "z": 0.0, "r": 35.0}],
+        )
+        fr_big["p"]["hp"] = 200.0
+        fr_big["p"]["inv"].update(
+            {
+                "torch_cnt": 20,
+                "spare_hats": 12,
+                "spare_armorwood": 12,
+                "panflute_uses": 25,
+                "quick_heal_cnt": 40,
+                "slow_heal_cnt": 40,
+                "glow_cnt": 20,
+                "bulb_cnt": 100,
+            }
+        )
+        res_big = tracker.extract_frame(fr_big)
+        self.assertEqual(float(res_big.obs[SELF_OFFSET + 0]), 1.0)
+        for off in (41, 42, 43, 45, 46, 47, 48):
+            self.assertEqual(float(res_big.obs[SELF_OFFSET + off]), 2.0, f"self[{off}] must clamp to 2.0")
+        self.assertEqual(float(res_big.obs[SELF_OFFSET + 44]), 1.0, "panflute_uses/10 must clamp to 1.0")
+        self.assertEqual(float(res_big.obs[HAZARD_OFFSET + 7]), 2.0, "haz_r/10 must clamp to 2.0")
+
+        # CX-P3 & CX-M6a: 0.0 RPC coords, best_melee_dmg (hammer yes, torch no), perish_percent,
+        # stunned mole vs burrowed mole, stun_pre, spiderden_2=9u, has_flee_bearing=False, is_damaging override, vampire_bunny
+        t_cx = CombatFrameObsTracker()
+        t_cx.observe_rpcs(
+            [{"rpc": "RightClick", "action": "TOSS", "x": 0.0, "z": 0.0}],
+            t=2.0,
+            px=10.0,
+            pz=-5.0,
+            torch_skill=True,
+        )
+        self.assertIsNotNone(t_cx.pending_toss)
+        assert t_cx.pending_toss is not None
+        self.assertEqual((t_cx.pending_toss[0], t_cx.pending_toss[1]), (0.0, 0.0))
+
+        q_p, s_p = count_heal_items(
+            [
+                {"prefab": "blue_cap", "count": 3, "perish_percent": 0.15},  # spoiled -> excluded!
+                {"prefab": "perogies", "count": 2, "perish_percent": 0.80},
+            ]
+        )
+        self.assertEqual((q_p, s_p), (0, 2))
+
+        self.assertEqual(
+            map_unified_anim("stun_loop", SPECIES_NAME_TO_ID["mole"], {"noattack": True}),
+            ANIM_HIT_FLINCH,
+        )
+        self.assertEqual(
+            map_unified_anim("stun_pre", SPECIES_NAME_TO_ID["rook"], {}),
+            ANIM_HIT_FLINCH,
+        )
+        self.assertEqual(
+            map_unified_anim("idle_under", SPECIES_NAME_TO_ID["mole"], {"noattack": True}),
+            ANIM_BURROW_OR_TELEPORT,
+        )
+
+        fr_cx = self._base_frame(
+            sim_t=2.1,
+            mobs=[{"id": "vb1", "prefab": "bunnyman", "monster": True, "x": 4.0, "z": 0.0, "hostile": True}],
+            hazards=[
+                {"id": "sd2", "prefab": "spiderden_2", "x": 5.0, "z": 0.0},
+                {"id": "hf0", "prefab": "houndfire", "x": 6.0, "z": 0.0, "is_damaging": False},
+            ],
+        )
+        fr_cx["goal"]["flee_dx"] = 1.0
+        fr_cx["goal"]["flee_dz"] = 0.0
+        fr_cx["goal"]["has_flee_bearing"] = False
+        fr_cx["p"]["hands"] = "torch"
+        fr_cx["p"]["inv"] = {"has_spear": False, "has_axe": False, "torch_cnt": 1, "panflute_uses": 5}
+        res_cx = t_cx.extract_frame(fr_cx)
+        self.assertEqual(int(res_cx.verb_mask[V_PLAY_PANFLUTE]), 0, "vampire_bunny (bunnyman+monster) is Pan Flute immune")
+        self.assertAlmostEqual(float(res_cx.obs[SELF_OFFSET + 34]), 10.0 / 60.0, places=5, msg="torch excluded from best_melee_dmg")
+        self.assertEqual(float(res_cx.obs[GOAL_OFFSET + 6]), 0.0, "has_flee_bearing=False must zero flee flag")
+
+        # Hammer contributes 17.0 to best_melee_dmg
+        fr_cx["p"]["inv"]["has_hammer"] = True
+        res_cx2 = t_cx.extract_frame(fr_cx)
+        self.assertAlmostEqual(float(res_cx2.obs[SELF_OFFSET + 34]), 17.0 / 60.0, places=5)
+
+        # spiderden_2 radius == 9.0u & houndfire per-record is_damaging=False respected
+        haz_by_r_dmg = {}
+        for k in range(MAX_HAZARDS):
+            off = HAZARD_OFFSET + k * HAZARD_FEAT_DIM
+            if res_cx.obs[off] > 0.5:
+                haz_by_r_dmg[int(round(float(res_cx.obs[off + 1])))] = (
+                    float(res_cx.obs[off + 7]),
+                    float(res_cx.obs[off + 8]),
+                )
+        self.assertAlmostEqual(haz_by_r_dmg[HAZ_HOUNDFIRE_OR_FIRE][1], 0.0, places=5)
+        self.assertAlmostEqual(haz_by_r_dmg[HAZ_SPIDERWEB_ZONE][0], 9.0 / 10.0, places=5)
+
 
 class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
     def test_anti_reward_hacking_validation_and_gpu_gae(self) -> None:
@@ -730,19 +980,275 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertTrue(torch.all(torch.isfinite(adv)))
         self.assertTrue(torch.allclose(ret, adv + vals))
 
+    def test_causal_move_masking_and_low_hit_shaping(self) -> None:
+        obs = torch.zeros((7, OBS_DIM), dtype=torch.float32)
+        # 0: NONE + !busy -> causal (1)
+        # 1: EQUIP_HAMBAT (1) + !busy -> causal (1)
+        # 2: ATTACK_SLOT_0 (24) + !busy -> non-causal (0)
+        # 3: DROP_LANTERN (12) + !busy -> non-causal (0)
+        # 4: NONE + busy (non-craft) -> non-causal (0)
+        # 5: NONE + busy + crafting (build_loop dodge abort) -> causal (1)
+        # 6: V_TOSS_TORCH (14) + !busy -> causal (1, move aims toss direction! CX-P1)
+        obs[4, SELF_OFFSET + 8] = 1.0
+        obs[5, SELF_OFFSET + 8] = 1.0
+        obs[5, SELF_OFFSET + 11] = 1.0
+        verbs = torch.tensor([0, 1, 24, 12, 0, 0, V_TOSS_TORCH], dtype=torch.long)
+        cm = compute_move_causal_mask(obs, verbs)
+        self.assertEqual(cm.tolist(), [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0])
+
+        # Verify evaluate_sequences drops m_lp/ent_move on non-causal ATTACK steps
+        model = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1).eval()
+        o_seq = obs.unsqueeze(0)
+        pd_seq = torch.zeros((1, 7), dtype=torch.float32)
+        mm_seq = torch.ones((1, 7, MOVE_ACTIONS), dtype=torch.uint8)
+        vm_seq = torch.ones((1, 7, VERB_ACTIONS), dtype=torch.uint8)
+        ma1 = torch.tensor([[1, 2, 3, 4, 5, 6, 7]], dtype=torch.long)
+        ma2 = torch.tensor([[1, 2, 9, 10, 11, 6, 7]], dtype=torch.long)  # differs ONLY on non-causal indices 2,3,4
+        va = verbs.unsqueeze(0)
+        with torch.no_grad():
+            lp1, em1, _, _, _, _ = model.evaluate_sequences(o_seq, pd_seq, mm_seq, vm_seq, ma1, va, None)
+            lp2, em2, _, _, _, _ = model.evaluate_sequences(o_seq, pd_seq, mm_seq, vm_seq, ma2, va, None)
+        self.assertTrue(torch.allclose(lp1, lp2, atol=1e-6))
+        self.assertEqual(float(em1[0, 2].item()), 0.0)
+        self.assertEqual(float(em1[0, 3].item()), 0.0)
+        self.assertEqual(float(em1[0, 4].item()), 0.0)
+        self.assertGreater(float(em1[0, 0].item()), 0.0)
+        self.assertGreater(float(em1[0, 5].item()), 0.0)
+        self.assertGreater(float(em1[0, 6].item()), 0.0)
+
+        # Verify low-hit reward shaping penalizes hits/armor and rewards 0h (+14) > 1h (+8) > 2h (+3) > 3h (0)
+        rcfg = CombatRewardConfig()
+        rcfg.validate()
+        pre = np.zeros((5, OBS_DIM), dtype=np.float32)
+        post = np.zeros((5, OBS_DIM), dtype=np.float32)
+        pre[:, SELF_OFFSET + 0] = 1.0
+        post[:, SELF_OFFSET + 0] = 1.0
+        post[4, SELF_OFFSET + 0] = 140.0 / 150.0  # -10 HP hit
+        pre[4, SELF_OFFSET + 30] = 1.0
+        post[4, SELF_OFFSET + 30] = 275.0 / 315.0  # -40 armor dur
+        r_out = compute_combat_shaping(
+            pre,
+            post,
+            np.zeros(5, dtype=np.uint8),
+            np.zeros(5, dtype=np.uint8),
+            np.zeros(5, dtype=np.float32),
+            np.array([1, 1, 1, 1, 0], dtype=np.uint8),
+            [
+                {"env_idx": 0, "won": True, "hits_taken": 0},
+                {"env_idx": 1, "won": True, "hits_taken": 1},
+                {"env_idx": 2, "won": True, "hits_taken": 2},
+                {"env_idx": 3, "won": True, "hits_taken": 3},
+            ],
+            rcfg,
+        )
+        self.assertAlmostEqual(float(r_out[0] - r_out[3]), 14.0, places=4)
+        self.assertAlmostEqual(float(r_out[1] - r_out[3]), 8.0, places=4)
+        self.assertAlmostEqual(float(r_out[2] - r_out[3]), 3.0, places=4)
+        self.assertAlmostEqual(
+            float(r_out[4]),
+            -(rcfg.step_penalty + 10.0 * rcfg.hp_loss_coef + 40.0 * rcfg.armor_loss_coef + rcfg.hit_taken_pen),
+            places=3,
+        )
+
+    def test_stall_light_weapon_shaping_and_unbury_verbs(self) -> None:
+        rcfg = CombatRewardConfig()
+        rcfg.validate()
+        pre = np.zeros((7, OBS_DIM), dtype=np.float32)
+        post = np.zeros((7, OBS_DIM), dtype=np.float32)
+        pre[:, SELF_OFFSET + 0] = 1.0
+        post[:, SELF_OFFSET + 0] = 1.0
+
+        # Env 0: stalled against pillar (visible hostile mob at 5.0u, speed=0.1 u/s, not busy/atk/flinch) -> -stall_pen
+        pre[0, MOB_OFFSET + 0] = 1.0
+        pre[0, MOB_OFFSET + 4] = 5.0 / 25.0
+        pre[0, MOB_OFFSET + 13] = 1.0
+        pre[0, MOB_OFFSET + 15] = 1.0
+        post[0, SELF_OFFSET + 3] = 0.1 / 8.0
+
+        # Env 1: same visible mob at 5.0u, moving freely at 4.0 u/s -> NO stall penalty
+        pre[1] = pre[0]
+        post[1, SELF_OFFSET + 3] = 4.0 / 8.0
+
+        # Env 2: attacking with lantern while lit & holding hambat in inv -> -light_weapon_atk_pen
+        pre[2, SELF_OFFSET + 14] = 1.0       # in_light
+        pre[2, SELF_OFFSET + 20 + 5] = 1.0   # holding lantern
+        pre[2, SELF_OFFSET + 35] = 0.8       # hambat in inv
+        post[2, SELF_OFFSET + 3] = 4.0 / 8.0
+
+        # Env 3: attacking with hambat while lit -> NO light-weapon penalty
+        pre[3, SELF_OFFSET + 14] = 1.0
+        pre[3, SELF_OFFSET + 20 + 1] = 1.0   # holding hambat
+        pre[3, SELF_OFFSET + 35] = 0.8
+        post[3, SELF_OFFSET + 3] = 4.0 / 8.0
+
+        # Env 4: UNEQUIP_HANDS while holding axe & lit -> -unequip_melee_pen
+        pre[4, SELF_OFFSET + 14] = 1.0
+        pre[4, SELF_OFFSET + 20 + 3] = 1.0   # holding axe
+        pre[4, SELF_OFFSET + 28] = 27.2 / 60.0
+        post[4, SELF_OFFSET + 3] = 4.0 / 8.0
+
+        # Env 5: redundant downgrade swap hambat -> axe -> -redundant_swap_pen
+        pre[5, SELF_OFFSET + 14] = 1.0
+        pre[5, SELF_OFFSET + 20 + 1] = 1.0   # holding hambat
+        pre[5, SELF_OFFSET + 28] = 53.55 / 60.0
+        pre[5, SELF_OFFSET + 35] = 0.8
+        post[5, SELF_OFFSET + 3] = 4.0 / 8.0
+
+        # Env 6: real upgrade swap axe -> hambat -> NO penalty
+        pre[6, SELF_OFFSET + 14] = 1.0
+        pre[6, SELF_OFFSET + 20 + 3] = 1.0   # holding axe
+        pre[6, SELF_OFFSET + 28] = 27.2 / 60.0
+        pre[6, SELF_OFFSET + 35] = 0.8
+        post[6, SELF_OFFSET + 3] = 4.0 / 8.0
+
+        verbs = np.array(
+            [0, 0, ATTACK_SLOT_OFFSET, ATTACK_SLOT_OFFSET, 5, 3, 1],
+            dtype=np.uint8,
+        )
+        rew = compute_combat_shaping(
+            pre,
+            post,
+            np.zeros(7, dtype=np.uint8),
+            verbs,
+            np.zeros(7, dtype=np.float32),
+            np.zeros(7, dtype=np.uint8),
+            [],
+            rcfg,
+        )
+        self.assertAlmostEqual(float(rew[0] - rew[1]), -rcfg.stall_pen, places=5)
+        self.assertAlmostEqual(float(rew[2] - rew[3]), -rcfg.light_weapon_atk_pen, places=5)
+        self.assertAlmostEqual(float(rew[4] - rew[3]), -rcfg.unequip_melee_pen, places=5)
+        self.assertAlmostEqual(float(rew[5] - rew[6]), -rcfg.redundant_swap_pen, places=5)
+        self.assertAlmostEqual(float(rew[6] - rew[3]), 0.0, places=5)
+
+        # Stage 2 anti-exploit shaping guards (daylight torch spam, craft-cancel loop, lantern drop/pickup jitter)
+        pre2 = np.zeros((7, OBS_DIM), dtype=np.float32)
+        post2 = np.zeros((7, OBS_DIM), dtype=np.float32)
+        pre2[:, SELF_OFFSET + 0] = 1.0
+        post2[:, SELF_OFFSET + 0] = 1.0
+        # 0: CRAFT_TORCH in daylight (needs_light=0, in_light=1, torch_cnt=0) -> -overcraft_pen
+        pre2[0, SELF_OFFSET + 14] = 1.0
+        # 1: CRAFT_TORCH in dark cave (needs_light=1, torch_cnt=0) -> NO penalty
+        pre2[1, SELF_OFFSET + 17] = 1.0
+        # 2: TOSS_TORCH in daylight -> -overcraft_pen
+        pre2[2, SELF_OFFSET + 14] = 1.0
+        # 3: Voluntary craft cancel (pre_crafting=1 -> post_crafting=0, no item gain) -> -craft_cancel_pen
+        pre2[3, SELF_OFFSET + 11] = 1.0
+        # 4: Completed craft (pre_crafting=1 -> post_crafting=0, torch_cnt +1) -> NO penalty
+        pre2[4, SELF_OFFSET + 11] = 1.0
+        post2[4, SELF_OFFSET + 41] = 0.25
+        # 5: DROP_LANTERN at night -> -lantern_toggle_pen
+        pre2[5, SELF_OFFSET + 17] = 1.0
+        # 6: DROP_LANTERN in daylight -> -2 * lantern_toggle_pen
+        pre2[6, SELF_OFFSET + 14] = 1.0
+
+        verbs2 = np.array(
+            [V_CRAFT_TORCH, V_CRAFT_TORCH, V_TOSS_TORCH, V_NONE, V_NONE, V_DROP_LANTERN, V_DROP_LANTERN],
+            dtype=np.uint8,
+        )
+        rew2 = compute_combat_shaping(
+            pre2,
+            post2,
+            np.zeros(7, dtype=np.uint8),
+            verbs2,
+            np.zeros(7, dtype=np.float32),
+            np.zeros(7, dtype=np.uint8),
+            [],
+            rcfg,
+        )
+        self.assertAlmostEqual(float(rew2[0] - rew2[1]), -rcfg.overcraft_pen, places=5)
+        self.assertAlmostEqual(float(rew2[2] - rew2[1]), -rcfg.overcraft_pen, places=5)
+        self.assertAlmostEqual(float(rew2[3] - rew2[4]), -rcfg.craft_cancel_pen, places=5)
+        self.assertAlmostEqual(float(rew2[5] - rew2[1]), -rcfg.lantern_toggle_pen, places=5)
+        self.assertAlmostEqual(float(rew2[6] - rew2[1]), -2.0 * rcfg.lantern_toggle_pen, places=5)
+
+        # Cross-engine warm-start allows engine_fingerprint mismatch ONLY when opt-in & obs_schema_hash matches
+        with tempfile.TemporaryDirectory() as td:
+            ck_old = Path(td) / "old_rev.pt"
+            m_tmp = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1)
+            save_checkpoint(ck_old, m_tmp, engine_fingerprint=EXPECTED_ENGINE_FINGERPRINT ^ 0x1234)
+            with self.assertRaises(RuntimeError):
+                load_checkpoint(ck_old, device="cpu")
+            m_loaded, meta_loaded = load_checkpoint(
+                ck_old, device="cpu", allow_engine_fingerprint_mismatch=True
+            )
+            self.assertEqual(meta_loaded["loaded_engine_fingerprint"], EXPECTED_ENGINE_FINGERPRINT ^ 0x1234)
+            self.assertEqual(m_loaded.hidden_dim, 256)
+            # obs_schema_hash mismatch MUST STILL fail even with allow_engine_fingerprint_mismatch=True!
+            ck_bad_obs = Path(td) / "bad_obs.pt"
+            save_checkpoint(ck_bad_obs, m_tmp, obs_schema_hash=EXPECTED_OBS_SCHEMA_HASH ^ 0xFF)
+            with self.assertRaises(RuntimeError):
+                load_checkpoint(ck_bad_obs, device="cpu", allow_engine_fingerprint_mismatch=True)
+
+        # Surgical logit unburying clamps bias < -4.0 up to -1.5 and unburies all Stage 2 utility verbs
+        m = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1)
+        with torch.no_grad():
+            m.utility_verb_head.bias[5] = -6.0
+            m.utility_verb_head.weight[12].fill_(2.0)
+            m.utility_verb_head.bias[12] = -0.2
+            m.utility_verb_head.bias[20] = -5.5  # PLAY_PANFLUTE
+            m.ptr_bias.fill_(-5.0)
+        info = unbury_utility_verbs(m)
+        self.assertIn("UNEQUIP_HANDS", info["clamped_biases"])
+        self.assertIn("PLAY_PANFLUTE", info["clamped_biases"])
+        self.assertTrue(info["ptr_bias_clamped"])
+        self.assertAlmostEqual(float(m.utility_verb_head.bias[5].item()), -1.5, places=5)
+        self.assertAlmostEqual(float(m.ptr_bias.item()), -1.5, places=5)
+        for v in CAVE_LIGHT_CYCLE_VERBS:
+            self.assertGreaterEqual(float(m.utility_verb_head.bias[v].item()), 0.5 - 1e-6)
+        for v in STAGE2_UNBURY_VERBS:
+            self.assertGreaterEqual(float(m.utility_verb_head.bias[v].item()), 0.0 - 1e-6)
+        self.assertAlmostEqual(float(m.utility_verb_head.weight[12].mean().item()), 1.0, places=5)
+
+        # Verify eval.py labels scenario_id == 39 as `s1_engage_target_bystanders` (not `unknown_other`)
+        from sim.combat_train.eval import summarize_by_key
+
+        by_sp = summarize_by_key(
+            [
+                {"scenario_id": 39, "species_id": 39, "won": True, "hits_taken": 1},
+                {"scenario_id": 40, "won": True, "hits_taken": 2},
+                {"scenario_id": 5, "species_id": 5, "won": True, "hits_taken": 0},
+            ],
+            "species_id",
+        )
+        self.assertIn("s1_engage_target_bystanders", by_sp)
+        self.assertNotIn("unknown_other", by_sp)
+        self.assertNotIn("unknown", by_sp)
+        self.assertIn("tallbird", by_sp)
+
     def test_curriculum_scheduler_and_ppo_smoke(self) -> None:
+        from sim.combat_train.eval import TIER_SCENARIO_IDS
+
         sched = CurriculumScheduler(mode="auto")
         self.assertEqual(sched.current_stage, 1)
+        # All 39 active Stage 1 scenarios must remain present (`24 = s1_monkey_normal` excluded)
+        self.assertEqual(len(sched.scenario_weights), 39)
+        self.assertNotIn("24", sched.scenario_weights)
+        self.assertNotIn(24, TIER_SCENARIO_IDS["singles"])
+        for w in sched.scenario_weights.values():
+            self.assertGreaterEqual(w, 0.5)
+            self.assertLessEqual(w, 2.5)
+
+        # Rolling training episodes smoothly boost hard scenarios without ever dropping unseen ones
+        sched.observe_train_episodes(
+            [{"scenario_id": 0, "won": True, "hits_taken": 0}] * 30
+            + [{"scenario_id": 26, "won": False, "hits_taken": 10}] * 30
+        )
+        self.assertEqual(len(sched.scenario_weights), 39)
+        self.assertGreater(sched.scenario_weights["26"], sched.scenario_weights["0"])
+        self.assertGreaterEqual(min(sched.scenario_weights.values()), 0.5)
+        self.assertLessEqual(max(sched.scenario_weights.values()), 2.5)
+
         changed, st = sched.update_from_val_report(
             {
                 "tiers": {"singles": {"win_rate": 0.94, "avg_hits_taken": 0.8}},
                 "buried_verbs": [],
-                "by_scenario": {"0": {"win_rate": 0.95}, "1": {"win_rate": 0.50}},
             }
         )
         self.assertTrue(changed)
         self.assertEqual(st, 2)
-        self.assertGreater(sched.scenario_weights["1"], sched.scenario_weights["0"])
+        self.assertEqual(len(sched.scenario_weights), 59)
+        self.assertNotIn("24", sched.scenario_weights)
 
         changed2, st2 = sched.update_from_val_report(
             {
@@ -755,6 +1261,8 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         )
         self.assertTrue(changed2)
         self.assertEqual(st2, 3)
+        self.assertEqual(len(sched.scenario_weights), 67)
+        self.assertNotIn("24", sched.scenario_weights)
 
         # End-to-end PPO + eval + Behavior Runner + resume smoke on mock env
         with tempfile.TemporaryDirectory() as td:
@@ -938,6 +1446,35 @@ class TestServeHTTP(unittest.TestCase):
             st, rst = _req("POST", "/reset", body={})
             self.assertEqual(st, 200)
             self.assertGreater(rst["episode_id"], act["episode_id"])
+
+            # 7. CX-P2 & CX-P3g: combat_gen reset, seq deduplication, strict schema_version, full-precision compass vec
+            dx2, dz2 = move_dir_to_vec(2)
+            self.assertLess(abs(dx2 * dx2 + dz2 * dz2 - 1.0), 1e-12)
+
+            st, bad_sv = _req("POST", "/act", body={**frame, "schema_version": "combat_v0"})
+            self.assertEqual(st, 400)
+            self.assertIn("schema_version", bad_sv.get("error", ""))
+
+            st, g1 = _req("POST", "/act", body={**frame, "schema_version": "combat_v1", "combat_gen": 1, "seq": 10, "sim_t": 60.0})
+            self.assertEqual(st, 200)
+            self.assertEqual(g1["step"], 1)
+            # Duplicate seq=10 -> stale without advancing step!
+            st, g1_dup = _req("POST", "/act", body={**frame, "combat_gen": 1, "seq": 10, "sim_t": 60.1})
+            self.assertEqual(st, 200)
+            self.assertTrue(g1_dup.get("stale"))
+            self.assertEqual(g1_dup["episode_id"], g1["episode_id"])
+            self.assertEqual(g1_dup["step"], 1)
+            # Out-of-order seq=9 -> stale without advancing step!
+            st, g1_old = _req("POST", "/act", body={**frame, "combat_gen": 1, "seq": 9, "sim_t": 60.2})
+            self.assertEqual(st, 200)
+            self.assertTrue(g1_old.get("stale"))
+            self.assertEqual(g1_old["step"], 1)
+            # New encounter combat_gen=2 in same session -> resets GRU/tracker & bumps episode_id!
+            st, g2 = _req("POST", "/act", body={**frame, "combat_gen": 2, "seq": 1, "sim_t": 60.3})
+            self.assertEqual(st, 200)
+            self.assertFalse(g2.get("stale", False))
+            self.assertGreater(g2["episode_id"], g1["episode_id"])
+            self.assertEqual(g2["step"], 1)
         finally:
             server.shutdown()
             server.server_close()

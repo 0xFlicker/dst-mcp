@@ -43,11 +43,27 @@ from . import (
     V_CRAFT_ARMORWOOD,
     V_CRAFT_FOOTBALLHAT,
     V_CRAFT_TORCH,
+    V_DROP_LANTERN,
+    V_EAT_HEAL_MEAT,
+    V_EAT_HEAL_QUICK,
+    V_EQUIP_ARMORWOOD,
     V_EQUIP_AXE,
+    V_EQUIP_FOOTBALLHAT,
     V_EQUIP_HAMBAT,
+    V_EQUIP_LANTERN,
     V_EQUIP_PICKAXE,
     V_EQUIP_SPEAR,
+    V_EQUIP_TORCH,
+    V_PICKUP_GROUND_GEAR,
+    V_PICKUP_LANTERN,
+    V_PICKUP_TORCH,
+    V_PLAY_PANFLUTE,
+    V_REFUEL_LANTERN,
+    V_TOSS_TORCH,
+    V_UNEQUIP_HANDS,
+    UTILITY_VERBS,
     VERB_ACTIONS,
+    VERB_NAMES,
     WILSON_MAX_HP,
 )
 from .behavior_runner import run_behavior_runner
@@ -55,6 +71,7 @@ from .env import CombatSimConfig, CombatVecEnv
 from .model import (
     CUDAGraphRolloutRunner,
     CombatActorCritic,
+    compute_move_causal_mask,
     configure_torch_fast,
     forward_kl_masked,
     load_checkpoint,
@@ -102,27 +119,134 @@ def compute_gae_gpu(
 class CombatRewardConfig:
     win_bonus: float = 12.0
     escape_bonus: float = 10.0
-    death_pen: float = -10.0
-    timeout_pen: float = -6.0
-    low_hit_win_bonus: float = 3.0       # Full bonus for 0-hit win, decays linearly to 0 at >=3 hits
+    death_pen: float = -5.0              # Combined with Rust -10.0 = -15.0 (fighting & dying > timeout cowardice!)
+    timeout_pen: float = -25.0           # Combined with Rust -5.0 = -30.0 (stalling NEVER beats fighting!)
+    low_hit_win_bonus: float = 14.0      # Discrete tier: 0h -> +14, 1h -> +8, 2h -> +3, >=3h -> 0
     step_penalty: float = 0.002
-    hp_loss_coef: float = 0.030          # Per HP lost (non-farmable)
+    hp_loss_coef: float = 0.045          # Per HP lost (non-farmable; -0.45 per 10-HP armored hit)
     hp_heal_coef: float = 0.0            # MUST satisfy <= 0.9 * hp_loss_coef
+    armor_loss_coef: float = 0.01        # Per armor durability lost on hit (-0.40 per 40-dur hit)
+    hit_taken_pen: float = 0.60          # Per combat hit detected (-1.45 total per tallbird hit)
+    stall_pen: float = 0.02              # Client-visible anti-stall penalty on pillar/cliff dead-stops
+    light_weapon_atk_pen: float = 0.08   # Client-visible penalty for attacking with lantern/torch/fists when lit & melee weapon in inv
+    unequip_melee_pen: float = 0.03      # Client-visible penalty for UNEQUIP_HANDS while holding a real melee weapon & lit
+    redundant_swap_pen: float = 0.01     # Client-visible penalty for redundant/downgrading melee weapon swaps
     unprovoked_attack_pen: float = 0.05  # Attacking non-hostile bystander in DEFEND_ONLY
     torch_slurtle_pen: float = 0.20      # Igniting slurtle/snurtle (300 dmg explosion!)
     dark_unequip_pen: float = 0.08       # Unequipping only light source in dark cave/night
-    overcraft_pen: float = 0.05          # Hoarding >= 3 hats or >= 2 torches
+    overcraft_pen: float = 0.05          # Hoarding >= 3 hats / >= 2 torches, or crafting/tossing torch in daylight
+    craft_cancel_pen: float = 0.05       # Aborting an in-progress craft voluntarily with zero item gain
+    lantern_toggle_pen: float = 0.015    # Tiny friction against rapid DROP_LANTERN <-> PICKUP_LANTERN oscillation
     escape_progress_coef: float = 0.02   # Bounded escape bearing progress in EVADE_AND_ESCAPE
-    rust_reward_weight: float = 1.0      # Weight on simulator's own step reward (damage/kill deltas)
+    rust_reward_weight: float = 1.0      # Balanced with kiting/low-hit shaping (prevents face-tank dominance)
 
     def validate(self) -> None:
         if self.hp_loss_coef < 0.0 or self.hp_heal_coef < 0.0:
             raise ValueError("hp_loss_coef and hp_heal_coef must be >= 0")
+        if self.armor_loss_coef < 0.0 or self.hit_taken_pen < 0.0:
+            raise ValueError("armor_loss_coef and hit_taken_pen must be >= 0")
+        if self.stall_pen < 0.0 or self.light_weapon_atk_pen < 0.0:
+            raise ValueError("stall_pen and light_weapon_atk_pen must be >= 0")
+        if self.unequip_melee_pen < 0.0 or self.redundant_swap_pen < 0.0:
+            raise ValueError("unequip_melee_pen and redundant_swap_pen must be >= 0")
+        if self.craft_cancel_pen < 0.0 or self.lantern_toggle_pen < 0.0:
+            raise ValueError("craft_cancel_pen and lantern_toggle_pen must be >= 0")
         if self.hp_heal_coef > 0.0 and self.hp_heal_coef > 0.9 * self.hp_loss_coef + 1e-12:
             raise ValueError(
                 f"Anti-reward-hacking guard violated: hp_heal_coef ({self.hp_heal_coef}) "
                 f"must be <= 0.9 * hp_loss_coef ({0.9 * self.hp_loss_coef:.6f})"
             )
+
+
+def _low_hit_tier_bonus(hits: int, max_bonus: float) -> float:
+    """Sharp discrete low-hit bonus: 0h -> 1.0x (+14), 1h -> 8/14x (+8), 2h -> 3/14x (+3), >=3h -> 0."""
+    if hits <= 0:
+        return float(max_bonus)
+    if hits == 1:
+        return float(max_bonus) * (8.0 / 14.0)
+    if hits == 2:
+        return float(max_bonus) * (3.0 / 14.0)
+    return 0.0
+
+
+CAVE_LIGHT_CYCLE_VERBS: tuple[int, ...] = (
+    V_DROP_LANTERN,
+    V_PICKUP_LANTERN,
+    V_PICKUP_TORCH,
+    V_REFUEL_LANTERN,
+    V_CRAFT_TORCH,
+)
+
+STAGE2_UNBURY_VERBS: tuple[int, ...] = (
+    V_EQUIP_HAMBAT,
+    V_EQUIP_SPEAR,
+    V_EQUIP_AXE,
+    V_EQUIP_FOOTBALLHAT,
+    V_EQUIP_ARMORWOOD,
+    V_PICKUP_GROUND_GEAR,
+    V_EQUIP_LANTERN,
+    V_EQUIP_TORCH,
+    V_DROP_LANTERN,
+    V_PICKUP_LANTERN,
+    V_PICKUP_TORCH,
+    V_REFUEL_LANTERN,
+    V_EAT_HEAL_QUICK,
+    V_EAT_HEAL_MEAT,
+    V_PLAY_PANFLUTE,
+    V_CRAFT_TORCH,
+    V_CRAFT_FOOTBALLHAT,
+    V_CRAFT_ARMORWOOD,
+)
+
+
+@torch.no_grad()
+def unbury_utility_verbs(
+    model: CombatActorCritic,
+    *,
+    bias_floor: float = -4.0,
+    bias_target: float = -1.5,
+    weight_damp: float = 0.5,
+    light_cycle_bias_floor: float = 0.5,
+    stage2_bias_floor: float = 0.0,
+) -> dict[str, Any]:
+    """Surgical logit unburying on warm-start (Stage 1 -> Stage 2/3 safe).
+
+    1. Clamps any utility verb bias `< bias_floor` (`-4.0`) up to `bias_target` (`-1.5`).
+    2. Gently damps extreme weight rows (`* 0.5`) across all Stage 2 utility verbs (weapons,
+       armor swaps, gear pickup, cave light cycle, heals, Pan Flute, in-combat craft) and lifts
+       their bias floor (`>= 0.5` for cave light cycle, `>= 0.0` for remaining Stage 2 verbs) so
+       every dormant capability re-enters exploration cleanly without wiping positive firing states.
+    3. Ensures shared pointer head (`ptr_bias`, permutation-equivariant across all slots `0..15`)
+       is not deeply buried (`>= -1.5`).
+    """
+    bias = model.utility_verb_head.bias
+    weight = model.utility_verb_head.weight
+    clamped_biases: list[str] = []
+    unburied_stage2: list[str] = []
+
+    for v in range(UTILITY_VERBS):
+        if float(bias[v].item()) < bias_floor:
+            bias[v].fill_(bias_target)
+            clamped_biases.append(VERB_NAMES[v])
+
+    light_set = set(CAVE_LIGHT_CYCLE_VERBS)
+    for v in STAGE2_UNBURY_VERBS:
+        weight[v].mul_(float(weight_damp))
+        floor_v = float(light_cycle_bias_floor if v in light_set else stage2_bias_floor)
+        if float(bias[v].item()) < floor_v:
+            bias[v].fill_(floor_v)
+        unburied_stage2.append(VERB_NAMES[v])
+
+    ptr_clamped = False
+    if float(model.ptr_bias.item()) < bias_target:
+        model.ptr_bias.fill_(float(bias_target))
+        ptr_clamped = True
+
+    return {
+        "clamped_biases": clamped_biases,
+        "unburied_stage2": unburied_stage2,
+        "ptr_bias_clamped": ptr_clamped,
+    }
 
 
 def compute_combat_shaping(
@@ -140,19 +264,36 @@ def compute_combat_shaping(
     is_done = dones != 0
     rew = cfg.rust_reward_weight * rust_rew.astype(np.float32) - float(cfg.step_penalty)
 
-    # 1. Non-farmable HP delta discipline (never grants heal reward on terminal auto-reset)
+    # 1. Non-farmable HP, armor durability, & per-hit discipline (never fires on terminal auto-reset)
     pre_hp = pre_obs[:, SELF_OFFSET + 0] * WILSON_MAX_HP
     post_hp = post_obs[:, SELF_OFFSET + 0] * WILSON_MAX_HP
     hp_lost = np.where(is_done, 0.0, np.maximum(0.0, pre_hp - post_hp))
     hp_gained = np.where(is_done, 0.0, np.maximum(0.0, post_hp - pre_hp))
     rew += (cfg.hp_heal_coef * hp_gained - cfg.hp_loss_coef * hp_lost).astype(np.float32)
 
-    # 2. Torch-on-slurtle / snurtle safety guard & selective-target guard (purely from pre_obs + verbs)
+    # Detect actual combat hits strictly from client-visible HP drops (>= 1.5 HP excludes starvation 0.125/step)
+    hit_detected = (~is_done) & (hp_lost >= 1.5)
+    if cfg.hit_taken_pen > 0.0:
+        rew -= np.where(hit_detected, cfg.hit_taken_pen, 0.0).astype(np.float32)
+    if cfg.armor_loss_coef > 0.0:
+        # Only count armor durability drop on hit steps so intentional armor swaps/unequips never incur penalty
+        pre_head_dur = pre_obs[:, SELF_OFFSET + 30] * 315.0
+        post_head_dur = post_obs[:, SELF_OFFSET + 30] * 315.0
+        pre_body_dur = pre_obs[:, SELF_OFFSET + 31] * 315.0
+        post_body_dur = post_obs[:, SELF_OFFSET + 31] * 315.0
+        armor_drop = np.where(
+            hit_detected,
+            np.maximum(0.0, pre_head_dur - post_head_dur) + np.maximum(0.0, pre_body_dur - post_body_dur),
+            0.0,
+        )
+        rew -= (cfg.armor_loss_coef * armor_drop).astype(np.float32)
+
+    # 2. Torch-on-slurtle / snurtle safety, light-weapon discipline & selective-target guard (purely client-visible)
+    mobs_pre = pre_obs[:, MOB_OFFSET : MOB_OFFSET + MAX_MOBS * MOB_FEAT_DIM].reshape(N, MAX_MOBS, MOB_FEAT_DIM)
     is_atk = verbs >= ATTACK_SLOT_OFFSET
     if np.any(is_atk):
         slot_k = np.clip(verbs - ATTACK_SLOT_OFFSET, 0, MAX_MOBS - 1)
         env_arange = np.arange(N)
-        mobs_pre = pre_obs[:, MOB_OFFSET : MOB_OFFSET + MAX_MOBS * MOB_FEAT_DIM].reshape(N, MAX_MOBS, MOB_FEAT_DIM)
         tgt_sp = np.rint(mobs_pre[env_arange, slot_k, 1]).astype(np.int32)
         tgt_is_goal = mobs_pre[env_arange, slot_k, 11] > 0.5
         tgt_targeting = mobs_pre[env_arange, slot_k, 12] > 0.5
@@ -163,10 +304,84 @@ def compute_combat_shaping(
             bad_ignite = is_atk & holding_torch & ((tgt_sp == 21) | (tgt_sp == 22))
             rew -= np.where(bad_ignite, cfg.torch_slurtle_pen, 0.0).astype(np.float32)
 
+        if cfg.light_weapon_atk_pen > 0.0:
+            holding_weak_or_light = (
+                (pre_obs[:, SELF_OFFSET + 20 + 0] > 0.5)
+                | (pre_obs[:, SELF_OFFSET + 20 + 5] > 0.5)
+                | holding_torch
+            )
+            has_real_melee = (
+                (pre_obs[:, SELF_OFFSET + 35] > 0.0)
+                | (pre_obs[:, SELF_OFFSET + 36] > 0.5)
+                | (pre_obs[:, SELF_OFFSET + 37] > 0.5)
+                | (pre_obs[:, SELF_OFFSET + 38] > 0.5)
+            )
+            is_lit = pre_obs[:, SELF_OFFSET + 14] > 0.5
+            bad_light_atk = is_atk & holding_weak_or_light & has_real_melee & is_lit
+            rew -= np.where(bad_light_atk, cfg.light_weapon_atk_pen, 0.0).astype(np.float32)
+
         in_defend = pre_obs[:, GOAL_OFFSET + GOAL_DEFEND_ONLY] > 0.5
         if cfg.unprovoked_attack_pen > 0.0:
             unprovoked = is_atk & in_defend & (~tgt_is_goal) & (~tgt_targeting) & (~tgt_hostile)
             rew -= np.where(unprovoked, cfg.unprovoked_attack_pen, 0.0).astype(np.float32)
+
+    # 2b. Client-visible anti-stall penalty (breaks concave pillar/edge dead-stops)
+    if cfg.stall_pen > 0.0:
+        can_move_now = (
+            (~is_done)
+            & (pre_obs[:, SELF_OFFSET + 8] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 9] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 10] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 57] < 0.5)
+            & (post_obs[:, SELF_OFFSET + 8] < 0.5)
+            & (post_obs[:, SELF_OFFSET + 9] < 0.5)
+        )
+        if np.any(can_move_now):
+            active_vis = (
+                (mobs_pre[:, :, 0] > 0.5)
+                & (mobs_pre[:, :, 15] > 0.5)
+                & (
+                    (mobs_pre[:, :, 11] > 0.5)
+                    | (mobs_pre[:, :, 12] > 0.5)
+                    | (mobs_pre[:, :, 13] > 0.5)
+                )
+            )
+            has_vis_mob = np.any(active_vis, axis=1)
+            vis_dists = np.where(active_vis, mobs_pre[:, :, 4] * 25.0, np.inf)
+            nearest_vis_dist = np.min(vis_dists, axis=1)
+            post_speed = np.hypot(post_obs[:, SELF_OFFSET + 3], post_obs[:, SELF_OFFSET + 4]) * 8.0
+            stalled = can_move_now & has_vis_mob & (nearest_vis_dist > 3.0) & (post_speed < 0.6)
+            rew -= np.where(stalled, cfg.stall_pen, 0.0).astype(np.float32)
+
+    # 2c. Client-visible weapon-unequip & redundant-swap chatter guards
+    holding_real_melee = (
+        (pre_obs[:, SELF_OFFSET + 20 + 1] > 0.5)
+        | (pre_obs[:, SELF_OFFSET + 20 + 2] > 0.5)
+        | (pre_obs[:, SELF_OFFSET + 20 + 3] > 0.5)
+        | (pre_obs[:, SELF_OFFSET + 20 + 4] > 0.5)
+    )
+    if cfg.unequip_melee_pen > 0.0:
+        is_lit = pre_obs[:, SELF_OFFSET + 14] > 0.5
+        bad_unequip = (verbs == V_UNEQUIP_HANDS) & holding_real_melee & is_lit
+        rew -= np.where(bad_unequip, cfg.unequip_melee_pen, 0.0).astype(np.float32)
+
+    if cfg.redundant_swap_pen > 0.0:
+        equip_melee = (
+            (verbs == V_EQUIP_HAMBAT)
+            | (verbs == V_EQUIP_SPEAR)
+            | (verbs == V_EQUIP_AXE)
+            | (verbs == V_EQUIP_PICKAXE)
+        )
+        if np.any(holding_real_melee & equip_melee):
+            eq_dmg = pre_obs[:, SELF_OFFSET + 28] * 60.0
+            hambat_dmg = 59.5 * (0.5 + 0.5 * pre_obs[:, SELF_OFFSET + 35])
+            tgt_dmg = np.where(
+                verbs == V_EQUIP_HAMBAT,
+                hambat_dmg,
+                np.where(verbs == V_EQUIP_SPEAR, 34.0, 27.2),
+            )
+            redundant_swap = holding_real_melee & equip_melee & (tgt_dmg <= eq_dmg + 0.5)
+            rew -= np.where(redundant_swap, cfg.redundant_swap_pen, 0.0).astype(np.float32)
 
     # 3. Dark unequip discipline (switching from lantern/torch to weapon when dark & needs_light)
     if cfg.dark_unequip_pen > 0.0:
@@ -182,12 +397,43 @@ def compute_combat_shaping(
         went_dark = (~is_done) & (post_obs[:, SELF_OFFSET + 14] < 0.5)
         rew -= np.where(holding_light & needs_light & glow_low & switching_wpn & went_dark, cfg.dark_unequip_pen, 0.0).astype(np.float32)
 
-    # 4. Overcraft discipline (hoarding >= 3 hats or >= 2 torches)
+    # 4. Overcraft & daylight torch-spam discipline (hoarding >= 3 hats / >= 2 torches, or crafting/tossing torch in daylight)
     if cfg.overcraft_pen > 0.0:
-        over_torch = (verbs == V_CRAFT_TORCH) & (pre_obs[:, SELF_OFFSET + 41] * 4.0 >= 1.5)
+        in_daylight = (pre_obs[:, SELF_OFFSET + 17] < 0.5) & (pre_obs[:, SELF_OFFSET + 14] > 0.5)
+        over_torch = (verbs == V_CRAFT_TORCH) & ((pre_obs[:, SELF_OFFSET + 41] * 4.0 >= 1.5) | in_daylight)
+        day_toss_torch = (verbs == V_TOSS_TORCH) & in_daylight
         over_hat = (verbs == V_CRAFT_FOOTBALLHAT) & (pre_obs[:, SELF_OFFSET + 42] * 4.0 >= 2.5)
         over_armor = (verbs == V_CRAFT_ARMORWOOD) & (pre_obs[:, SELF_OFFSET + 43] * 4.0 >= 2.5)
-        rew -= np.where(over_torch | over_hat | over_armor, cfg.overcraft_pen, 0.0).astype(np.float32)
+        rew -= np.where(over_torch | day_toss_torch | over_hat | over_armor, cfg.overcraft_pen, 0.0).astype(np.float32)
+
+    # 4b. Anti-craft-cancel-loop guard (voluntary walk-cancel of in-progress craft with zero item gain)
+    if cfg.craft_cancel_pen > 0.0:
+        pre_crafting = pre_obs[:, SELF_OFFSET + 11] > 0.5
+        post_crafting = post_obs[:, SELF_OFFSET + 11] > 0.5
+        post_flinch = (post_obs[:, SELF_OFFSET + 10] > 0.5) | (post_obs[:, SELF_OFFSET + 57] > 0.5)
+        item_gained = (
+            (post_obs[:, SELF_OFFSET + 41] > pre_obs[:, SELF_OFFSET + 41] + 0.05)
+            | (post_obs[:, SELF_OFFSET + 42] > pre_obs[:, SELF_OFFSET + 42] + 0.05)
+            | (post_obs[:, SELF_OFFSET + 43] > pre_obs[:, SELF_OFFSET + 43] + 0.05)
+            | (post_obs[:, SELF_OFFSET + 30] > pre_obs[:, SELF_OFFSET + 30] + 0.1)
+            | (post_obs[:, SELF_OFFSET + 31] > pre_obs[:, SELF_OFFSET + 31] + 0.1)
+        )
+        craft_aborted = (
+            (~is_done) & pre_crafting & (~post_crafting) & (~hit_detected) & (~post_flinch) & (~item_gained)
+        )
+        rew -= np.where(craft_aborted, cfg.craft_cancel_pen, 0.0).astype(np.float32)
+
+    # 4c. Anti-lantern-toggle friction (destroys 140x DROP<->PICKUP oscillation without deterring 1-2x real placements)
+    if cfg.lantern_toggle_pen > 0.0:
+        is_drop_lan = verbs == V_DROP_LANTERN
+        is_pick_lan = verbs == V_PICKUP_LANTERN
+        needs_light = pre_obs[:, SELF_OFFSET + 17] > 0.5
+        lan_pen = np.where(
+            is_drop_lan & (~needs_light),
+            2.0 * cfg.lantern_toggle_pen,
+            np.where(is_drop_lan | is_pick_lan, cfg.lantern_toggle_pen, 0.0),
+        )
+        rew -= lan_pen.astype(np.float32)
 
     # 5. Clean escape progress along explicit flee bearing in EVADE_AND_ESCAPE
     if cfg.escape_progress_coef > 0.0:
@@ -200,19 +446,17 @@ def compute_combat_shaping(
             align = np.clip(vx * fdx + vz * fdz, -1.0, 1.0)
             rew += np.where(in_escape, cfg.escape_progress_coef * align, 0.0).astype(np.float32)
 
-    # 6. Outcome-dominant terminal reward & low-hit quality bonus
+    # 6. Outcome-dominant terminal reward & sharp low-hit quality bonus
     for info in done_infos:
         ei = int(info.get("env_idx", 0))
         if not (0 <= ei < N):
             continue
         if info.get("won"):
             hits = int(info.get("hits_taken", 0))
-            clean_mult = max(0.0, 1.0 - hits / 3.0)
-            rew[ei] += float(cfg.win_bonus + cfg.low_hit_win_bonus * clean_mult)
+            rew[ei] += float(cfg.win_bonus + _low_hit_tier_bonus(hits, cfg.low_hit_win_bonus))
         elif info.get("escaped"):
             hits = int(info.get("hits_taken", 0))
-            clean_mult = max(0.0, 1.0 - hits / 3.0)
-            rew[ei] += float(cfg.escape_bonus + cfg.low_hit_win_bonus * 0.5 * clean_mult)
+            rew[ei] += float(cfg.escape_bonus + 0.5 * _low_hit_tier_bonus(hits, cfg.low_hit_win_bonus))
         elif info.get("died"):
             rew[ei] += float(cfg.death_pen)
         elif info.get("timed_out"):
@@ -226,12 +470,31 @@ def compute_combat_shaping(
 # ---------------------------------------------------------------------------
 
 
+EXCLUDED_SCENARIO_IDS: frozenset[int] = frozenset({24})  # `s1_monkey_normal`: ordinary splumonkeys are never hunted
+
+STAGE_SCENARIO_RANGES: dict[int, tuple[int, int]] = {
+    1: (0, 40),   # Stage 1 singles (39 active: all fightable species + bystander engage_target; excl. s1_monkey_normal)
+    2: (0, 60),   # Stage 1 + 20 Stage 2 groups/herds/escape
+    3: (0, 68),   # All active scenarios (Stage 1 + Stage 2 + Stage 3 waves/ruins)
+}
+
+
 @dataclass
 class CurriculumScheduler:
-    """Manages `--stage 1|2|3|auto` progression + PFSP hard-slice scenario weighting."""
+    """Manages `--stage 1|2|3|auto` progression + smooth rolling-train PFSP across ALL stage scenarios.
+
+    Tracks per-scenario rolling EMAs of win rate and clean low-hit rate (`hits <= 1`) across EVERY
+    scenario ID in the active stage, never zeroing unseen scenarios and capping weights strictly to
+    `[min_weight, max_weight]` (`[0.5, 2.5]`) to prevent distribution shocks or species forgetting.
+    """
 
     mode: str = "auto"  # "1", "2", "3", or "auto"
     current_stage: int = 1
+    ema_alpha: float = 0.05
+    min_weight: float = 0.5
+    max_weight: float = 2.5
+    ema_win: dict[int, float] = field(default_factory=dict)
+    ema_clean: dict[int, float] = field(default_factory=dict)
     scenario_weights: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -239,23 +502,86 @@ class CurriculumScheduler:
             self.current_stage = int(self.mode)
         elif self.mode != "auto":
             raise ValueError(f"stage mode must be '1', '2', '3', or 'auto', got {self.mode!r}")
+        self._ensure_stage_scenarios()
+        self._recompute_weights()
+
+    def _active_scenario_ids(self) -> list[int]:
+        lo, hi = STAGE_SCENARIO_RANGES.get(self.current_stage, (0, 40))
+        return [sid for sid in range(lo, hi) if sid not in EXCLUDED_SCENARIO_IDS]
+
+    def _ensure_stage_scenarios(self) -> None:
+        for sid in self._active_scenario_ids():
+            self.ema_win.setdefault(sid, 0.5)
+            self.ema_clean.setdefault(sid, 0.25)
+
+    def _recompute_weights(self) -> None:
+        self._ensure_stage_scenarios()
+        active_ids = self._active_scenario_ids()
+        raw: dict[int, float] = {}
+        span = self.max_weight - self.min_weight
+        for sid in active_ids:
+            w_rate = max(0.0, min(1.0, float(self.ema_win.get(sid, 0.5))))
+            c_rate = max(0.0, min(1.0, float(self.ema_clean.get(sid, 0.25))))
+            # Combine win deficit (65%) and low-hit deficit (35%) smoothly in [min_weight, max_weight]
+            difficulty = 0.65 * (1.0 - w_rate) + 0.35 * (1.0 - c_rate)
+            raw[sid] = self.min_weight + span * (difficulty ** 2)
+
+        # Preserve stage-mix proportions in Stage 2 (30/70) and Stage 3 (30/35/35) while keeping all weights positive
+        if self.current_stage == 2:
+            s1_sum = sum(raw[i] for i in active_ids if i < 40)
+            s2_sum = sum(raw[i] for i in active_ids if 40 <= i < 60)
+            if s1_sum > 0 and s2_sum > 0:
+                scale1 = 0.30 / s1_sum
+                scale2 = 0.70 / s2_sum
+                raw = {i: (raw[i] * (scale1 if i < 40 else scale2)) for i in active_ids}
+        elif self.current_stage == 3:
+            s1_sum = sum(raw[i] for i in active_ids if i < 40)
+            s2_sum = sum(raw[i] for i in active_ids if 40 <= i < 60)
+            s3_sum = sum(raw[i] for i in active_ids if i >= 60)
+            if s1_sum > 0 and s2_sum > 0 and s3_sum > 0:
+                raw = {
+                    i: raw[i] * ((0.30 / s1_sum) if i < 40 else ((0.35 / s2_sum) if i < 60 else (0.35 / s3_sum)))
+                    for i in active_ids
+                }
+
+        # Re-normalize average weight to ~1.0 (in Stage 1 strictly within [min_weight, max_weight])
+        if self.current_stage == 1:
+            self.scenario_weights = {
+                str(sid): round(max(self.min_weight, min(self.max_weight, raw[sid])), 4)
+                for sid in active_ids
+            }
+        else:
+            mean_w = sum(raw.values()) / max(1, len(raw))
+            self.scenario_weights = {
+                str(sid): round(max(1e-4, raw[sid] / max(1e-9, mean_w)), 4)
+                for sid in active_ids
+            }
+
+    def observe_train_episodes(self, done_infos: list[dict[str, Any]]) -> None:
+        """Update per-scenario rolling EMAs from completed training episodes (zero starvation)."""
+        if not done_infos:
+            return
+        a = float(self.ema_alpha)
+        active_set = set(self._active_scenario_ids())
+        changed = False
+        for info in done_infos:
+            sid = int(info.get("scenario_id", -1))
+            if sid not in active_set:
+                continue
+            won = 1.0 if (info.get("won") or info.get("escaped")) else 0.0
+            clean = 1.0 if (won > 0.5 and int(info.get("hits_taken", 99)) <= 1) else 0.0
+            self.ema_win[sid] = (1.0 - a) * self.ema_win.get(sid, 0.5) + a * won
+            self.ema_clean[sid] = (1.0 - a) * self.ema_clean.get(sid, 0.25) + a * clean
+            changed = True
+        if changed:
+            self._recompute_weights()
 
     def update_from_val_report(self, val_report: dict[str, Any]) -> tuple[bool, int]:
-        """Advance stage (when mode=='auto') and refresh PFSP weights from Val eval.
+        """Advance stage (when mode=='auto') from Val eval; PFSP weights stay smoothly driven by rolling EMAs.
         Returns `(stage_changed, current_stage)`."""
         tiers = val_report.get("tiers") or {}
         buried = val_report.get("buried_verbs") or []
         old_stage = self.current_stage
-
-        # Update PFSP weights: scenarios/species below target bar get boosted sampling weight
-        by_sc = val_report.get("by_scenario") or {}
-        if by_sc:
-            weights: dict[str, float] = {}
-            for sc_id, st in by_sc.items():
-                wr = float(st.get("win_rate", 0.0))
-                # PFSP hard-slice exponent: (1 - win_rate)^2 + 0.15 floor
-                weights[str(sc_id)] = round(max(0.15, (1.0 - wr) ** 2 + 0.15), 4)
-            self.scenario_weights = weights
 
         if self.mode == "auto":
             s1 = tiers.get("singles")
@@ -271,9 +597,12 @@ class CurriculumScheduler:
                 ):
                     self.current_stage = 3
 
+        if self.current_stage != old_stage:
+            self._recompute_weights()
         return self.current_stage != old_stage, self.current_stage
 
     def make_sim_config(self) -> CombatSimConfig:
+        self._recompute_weights()
         return CombatSimConfig(
             stage=self.current_stage,
             split="train",
@@ -307,25 +636,28 @@ def train_ppo(
     bptt_len: int = 64,
     ppo_epochs: int = 4,
     num_minibatches: int = 4,
-    lr: float = 3e-4,
-    lr_end: float = 5e-5,
+    lr: float = 2.5e-4,
+    lr_end: float = 3e-5,
     gamma: float = 0.995,
     gae_lambda: float = 0.95,
     clip_coef: float = 0.2,
-    vf_coef: float = 0.5,
-    ent_move_coef: float = 0.008,
-    ent_verb_coef: float = 0.006,
-    ent_end_mult: float = 0.35,
+    vf_coef: float = 0.25,
+    ent_move_coef: float = 0.004,
+    ent_verb_coef: float = 0.005,
+    ent_end_mult: float = 0.20,
     kl_init_coef: float = 0.0,
     kl_decay_frac: float = 0.20,
     max_grad_norm: float = 0.5,
-    target_kl: float = 0.03,
-    eval_every: int = 25,
-    eval_seeds_per_tier: int = 16,
+    target_kl: float = 0.015,
+    pfsp_sync_every: int = 10,
+    pfsp_max_weight: float = 2.5,
+    eval_every: int = 50,
+    eval_seeds_per_tier: int = 80,
     seed: int = 42,
     out_dir: Path | str = Path(".local/combat_train"),
     init_ckpt: Optional[Path | str] = None,
     resume_ckpt: Optional[Path | str] = None,
+    unbury_verbs: bool = False,
     device_str: str = "auto",
     reward_cfg: Optional[CombatRewardConfig] = None,
     lib_path: Optional[Path | str] = None,
@@ -357,7 +689,7 @@ def train_ppo(
     latest_ckpt = run_dir / "latest.pt"
     metrics_path = run_dir / "metrics.jsonl"
 
-    curriculum = CurriculumScheduler(mode=str(stage))
+    curriculum = CurriculumScheduler(mode=str(stage), max_weight=float(pfsp_max_weight))
     ref_model: Optional[CombatActorCritic] = None
     start_update = 0
     global_steps = 0
@@ -369,12 +701,33 @@ def train_ppo(
         start_update = int(ts.get("update", 0))
         global_steps = int(ts.get("global_steps", 0))
         curriculum.current_stage = int(ts.get("stage", curriculum.current_stage))
-        curriculum.scenario_weights = dict(ts.get("scenario_weights") or {})
+        if isinstance(ts.get("ema_win"), dict):
+            curriculum.ema_win = {int(k): float(v) for k, v in ts["ema_win"].items()}
+        if isinstance(ts.get("ema_clean"), dict):
+            curriculum.ema_clean = {int(k): float(v) for k, v in ts["ema_clean"].items()}
+        curriculum._recompute_weights()
         saved_best = ts.get("best_score")
         if isinstance(saved_best, (list, tuple)) and len(saved_best) == 2:
             best_score = (float(saved_best[0]), float(saved_best[1]))
     elif init_ckpt is not None:
-        model, _ = load_checkpoint(init_ckpt, device=device)
+        model, init_meta = load_checkpoint(
+            init_ckpt,
+            device=device,
+            allow_engine_fingerprint_mismatch=True,
+        )
+        loaded_fp = init_meta.get("loaded_engine_fingerprint")
+        from . import EXPECTED_ENGINE_FINGERPRINT
+
+        if loaded_fp is not None and int(loaded_fp) != int(EXPECTED_ENGINE_FINGERPRINT):
+            print(
+                f"[PPO:{run_name}] Warm-starting weights across engine revision: "
+                f"0x{int(loaded_fp):016x} -> 0x{int(EXPECTED_ENGINE_FINGERPRINT):016x} "
+                f"(obs_schema_hash verified; saved checkpoints will stamp new fingerprint)",
+                flush=True,
+            )
+        if unbury_verbs:
+            ub_info = unbury_utility_verbs(model)
+            print(f"[PPO:{run_name}] Surgical logit unburying applied: {ub_info}", flush=True)
         if kl_init_coef > 0.0:
             ref_model = copy.deepcopy(model).to(device)
             ref_model.eval()
@@ -455,6 +808,8 @@ def train_ppo(
             # --- 1. Rollout collection ---
             t_roll0 = time.perf_counter()
             model.eval()
+            if rollout_graph is not None:
+                rollout_graph.ensure_valid()
             ep_wins = 0
             ep_done_cnt = 0
             ep_hits_sum = 0.0
@@ -508,6 +863,8 @@ def train_ppo(
                     if info.get("won") or info.get("escaped"):
                         ep_wins += 1
                     ep_hits_sum += float(info.get("hits_taken", 0))
+                if done_infos:
+                    curriculum.observe_train_episodes(done_infos)
 
             # Bootstrap final value on GPU
             with torch.no_grad():
@@ -551,9 +908,11 @@ def train_ppo(
                         h0_ch = b_h_init[ch, :, e_idx, :] if b_h_init is not None else None
 
                         adv_norm = (adv_ch - adv_ch.mean()) / (adv_ch.std().clamp(min=1e-6))
+                        m_causal = compute_move_causal_mask(o_ch, va_ch)
+                        causal_denom = m_causal.sum().clamp(min=1.0)
 
                         with make_autocast(device, use_bf16):
-                            new_lp, ent_m, ent_v, new_val, m_log, v_log = model.evaluate_sequences(
+                            new_lp, ent_m_masked, ent_v, new_val, m_log, v_log = model.evaluate_sequences(
                                 o_ch, pd_ch, mm_ch, vm_ch, ma_ch, va_ch, h0_ch
                             )
                             log_ratio = (new_lp - old_lp_ch).clamp(-20.0, 20.0)
@@ -567,15 +926,24 @@ def train_ppo(
                             v_clipped = old_val_ch + (new_val - old_val_ch).clamp(-clip_coef, clip_coef)
                             vf_loss = 0.5 * torch.max((new_val - ret_ch) ** 2, (v_clipped - ret_ch) ** 2).mean()
 
-                            ent_loss = -(cur_ent_m * ent_m.mean() + cur_ent_v * ent_v.mean())
+                            # Causal mean entropy for move_head (averaged strictly over move-dispatch steps!)
+                            ent_m_mean = ent_m_masked.sum() / causal_denom
+                            ent_v_mean = ent_v.mean()
+                            ent_loss = -(cur_ent_m * ent_m_mean + cur_ent_v * ent_v_mean)
                             loss = pg_loss + vf_coef * vf_loss + ent_loss
 
                             if cur_kl > 0.0 and ref_model is not None:
                                 with torch.no_grad():
                                     ref_m, ref_v, _, _ = ref_model.forward_sequence(o_ch, pd_ch, h0_ch)
-                                kl_m = forward_kl_masked(ref_m, m_log, mm_ch).mean()
+                                kl_m = (forward_kl_masked(ref_m, m_log, mm_ch) * m_causal).sum() / causal_denom
                                 kl_v = forward_kl_masked(ref_v, v_log, vm_ch).mean()
                                 loss = loss + cur_kl * (kl_m + kl_v)
+
+                        kl_val = float(approx_kl.item())
+                        if target_kl > 0.0 and kl_val > 2.0 * target_kl:
+                            early_stop = True
+                            approx_kls.append(kl_val)
+                            break
 
                         optimizer.zero_grad(set_to_none=True)
                         loss.backward()
@@ -584,13 +952,20 @@ def train_ppo(
 
                         pg_losses.append(float(pg_loss.item()))
                         vf_losses.append(float(vf_loss.item()))
-                        ent_ms.append(float(ent_m.mean().item()))
-                        ent_vs.append(float(ent_v.mean().item()))
-                        approx_kls.append(float(approx_kl.item()))
-
+                        ent_ms.append(float(ent_m_mean.item()))
+                        ent_vs.append(float(ent_v_mean.item()))
+                        approx_kls.append(kl_val)
+                    if early_stop:
+                        break
+                if early_stop:
+                    break
                 if target_kl > 0.0 and approx_kls and float(np.mean(approx_kls[-num_minibatches * num_chunks :])) > target_kl:
                     early_stop = True
                     break
+
+            # Smoothly sync rolling-train PFSP weights onto the env pool every `pfsp_sync_every` updates
+            if pfsp_sync_every > 0 and upd % pfsp_sync_every == 0 and hasattr(env, "set_config"):
+                env.set_config(curriculum.make_sim_config())
 
             t_upd = time.perf_counter() - t_upd0
             global_steps += batch_steps
@@ -605,11 +980,11 @@ def train_ppo(
                 "rollout_s": round(t_roll, 3),
                 "update_s": round(t_upd, 3),
                 "lr": cur_lr,
-                "pg_loss": round(float(np.mean(pg_losses)), 5),
-                "vf_loss": round(float(np.mean(vf_losses)), 5),
-                "ent_move": round(float(np.mean(ent_ms)), 4),
-                "ent_verb": round(float(np.mean(ent_vs)), 4),
-                "approx_kl": round(float(np.mean(approx_kls)), 5),
+                "pg_loss": round(float(np.mean(pg_losses)), 5) if pg_losses else 0.0,
+                "vf_loss": round(float(np.mean(vf_losses)), 5) if vf_losses else 0.0,
+                "ent_move": round(float(np.mean(ent_ms)), 4) if ent_ms else 0.0,
+                "ent_verb": round(float(np.mean(ent_vs)), 4) if ent_vs else 0.0,
+                "approx_kl": round(float(np.mean(approx_kls)), 5) if approx_kls else 0.0,
                 "early_stop": early_stop,
                 "train_ep_done": ep_done_cnt,
                 "train_win_rate": round(ep_wins / max(1, ep_done_cnt), 4) if ep_done_cnt > 0 else None,
@@ -645,6 +1020,13 @@ def train_ppo(
                 }
                 log_rec["val_win_rate"] = round(float(ov["win_rate"]), 4)
                 log_rec["val_avg_hits"] = round(float(ov["avg_hits_taken"]), 3)
+                log_rec["val_tiers"] = {
+                    tn: {
+                        "win_rate": round(float(ts["win_rate"]), 4),
+                        "avg_hits": round(float(ts["avg_hits_taken"]), 3),
+                    }
+                    for tn, ts in (val_rep.get("tiers") or {}).items()
+                }
 
                 stage_changed, new_stage = curriculum.update_from_val_report(val_rep)
                 if stage_changed:
@@ -673,6 +1055,8 @@ def train_ppo(
                 "update": upd,
                 "global_steps": global_steps,
                 "stage": curriculum.current_stage,
+                "ema_win": {str(k): v for k, v in curriculum.ema_win.items()},
+                "ema_clean": {str(k): v for k, v in curriculum.ema_clean.items()},
                 "scenario_weights": curriculum.scenario_weights,
                 "best_score": list(best_score),
                 "optimizer": optimizer.state_dict(),
@@ -725,14 +1109,20 @@ def main() -> None:
     parser.add_argument("--bptt-len", type=int, default=64)
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--num-minibatches", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--lr-end", type=float, default=5e-5)
-    parser.add_argument("--eval-every", type=int, default=25)
-    parser.add_argument("--eval-seeds", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=2.5e-4)
+    parser.add_argument("--lr-end", type=float, default=3e-5)
+    parser.add_argument("--vf-coef", type=float, default=0.25)
+    parser.add_argument("--ent-move", type=float, default=0.004)
+    parser.add_argument("--ent-verb", type=float, default=0.005)
+    parser.add_argument("--target-kl", type=float, default=0.015)
+    parser.add_argument("--pfsp-max-weight", type=float, default=2.5)
+    parser.add_argument("--eval-every", type=int, default=50)
+    parser.add_argument("--eval-seeds", type=int, default=80)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-dir", type=Path, default=Path(".local/combat_train"))
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--unbury-verbs", action="store_true")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -752,12 +1142,18 @@ def main() -> None:
         num_minibatches=args.num_minibatches,
         lr=args.lr,
         lr_end=args.lr_end,
+        vf_coef=args.vf_coef,
+        ent_move_coef=args.ent_move,
+        ent_verb_coef=args.ent_verb,
+        target_kl=args.target_kl,
+        pfsp_max_weight=args.pfsp_max_weight,
         eval_every=args.eval_every,
         eval_seeds_per_tier=args.eval_seeds,
         seed=args.seed,
         out_dir=args.out_dir,
         init_ckpt=args.init_ckpt,
         resume_ckpt=args.resume,
+        unbury_verbs=args.unbury_verbs,
         device_str=args.device,
     )
     print(f"[PPO:{args.run_name}] Finished. Best checkpoint: {out}", flush=True)
