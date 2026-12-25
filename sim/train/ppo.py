@@ -602,10 +602,12 @@ def _compute_discipline_penalties(
         over_refuel = (v_act == 13) & (pre_obs[:, 15] >= 0.90)
         pen += np.where(over_hat | over_torch | over_refuel, float(overcraft_pen), 0.0).astype(np.float32)
     if weak_ag_pen > 0.0:
-        # Penalize attacking AG while holding lantern or empty-handed (instead of dropping
-        # lantern / equipping hambat); torch-on-AG is handled separately by `torch_ag_pen`.
-        weak_ag = (v_act == 1) & (pre_obs[:, 11] < 0.5) & (pre_obs[:, 13] < 0.5)
-        pen += np.where(weak_ag, float(weak_ag_pen), 0.0).astype(np.float32)
+        # Penalize melee attacking AG or mobs (1=AG, 2=BEAK, 3=CRAWLER, 16=SPIDER) while holding
+        # lantern or empty-handed instead of dropping lantern / tossing torch & equipping hambat;
+        # torch-on-AG is handled separately by `torch_ag_pen`.
+        is_melee_atk = (v_act == 1) | (v_act == 2) | (v_act == 3) | (v_act == 16)
+        weak_melee = is_melee_atk & (pre_obs[:, 11] < 0.5) & (pre_obs[:, 13] < 0.5)
+        pen += np.where(weak_melee, float(weak_ag_pen), 0.0).astype(np.float32)
     return pen
 
 

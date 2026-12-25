@@ -576,19 +576,21 @@ class DistillGruTests(unittest.TestCase):
     def test_compute_weak_ag_and_dark_swap_penalties(self) -> None:
         from sim.train.ppo import _compute_discipline_penalties
 
-        obs = np.zeros((5, OBS_DIM), dtype=np.float32)
-        v = np.array([1, 1, 1, 1, 4], dtype=np.uint8)
+        obs = np.zeros((6, OBS_DIM), dtype=np.float32)
+        v = np.array([1, 1, 1, 3, 2, 4], dtype=np.uint8)
         # Row 0: ATTACK_AG holding lantern (obs[12]=1) -> penalized
         obs[0, 12] = 1.0
         # Row 1: ATTACK_AG empty-handed (obs[11..13]=0) -> penalized
         # Row 2: ATTACK_AG holding hambat (obs[11]=1) -> 0
         obs[2, 11] = 1.0
-        # Row 3: ATTACK_AG holding torch (obs[13]=1) -> 0 here (handled by torch_ag_pen)
-        obs[3, 13] = 1.0
-        # Row 4: EQUIP_HAMBAT while holding lantern -> 0 (must not suppress lantern usage!)
-        obs[4, 12] = 1.0
+        # Row 3: ATTACK_NEAREST_CRAWLER (3) holding lantern -> penalized (use hambat!)
+        obs[3, 12] = 1.0
+        # Row 4: ATTACK_NEAREST_BEAK (2) holding hambat -> 0
+        obs[4, 11] = 1.0
+        # Row 5: EQUIP_HAMBAT while holding lantern -> 0 (must not suppress lantern usage!)
+        obs[5, 12] = 1.0
         pen = _compute_discipline_penalties(obs, v, weak_ag_pen=0.025)
-        np.testing.assert_allclose(pen, [0.025, 0.025, 0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(pen, [0.025, 0.025, 0.0, 0.025, 0.0, 0.0], atol=1e-6)
 
 
 if __name__ == "__main__":
