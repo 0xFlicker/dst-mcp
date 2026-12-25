@@ -47,7 +47,7 @@ const FIND_POI_SPECS = {
     poi_grass: { channel: 'poi_grass', prefabs: ['grass'], aliases: ['grass', 'cutgrass'] },
     poi_gold_rock: { channel: 'poi_gold_rock', prefabs: ['rock2'], aliases: ['gold', 'goldnugget', 'gold_rock', 'gold_rocks', 'gold rock', 'gold rocks', 'rock2'] },
     poi_boulder_rock: { channel: 'poi_boulder_rock', prefabs: ['rock1', 'rock_flintless', 'rock_flintless_med', 'rock_moon'], aliases: ['rocks', 'flint', 'nitre', 'boulder'] },
-    poi_twigs: { channel: 'poi_twigs', prefabs: ['sapling', 'sapling_moon', 'twiggytree'], aliases: ['twigs', 'sapling', 'twiggy'] },
+    poi_twigs: { channel: 'poi_twigs', prefabs: ['sapling', 'twiggytree'], aliases: ['twigs', 'sapling', 'twiggy'] },
     poi_berrybush: { channel: 'poi_berrybush', prefabs: ['berrybush', 'berrybush2', 'berrybush_juicy'], aliases: ['berries', 'berry', 'berrybush'] },
     biome_swamp: { channel: 'biome_swamp', prefabs: ['merm'], terrainTypes: ['MARSH'], aliases: ['swamp', 'marsh'] },
     poi_beefalo: { channel: 'poi_beefalo', prefabs: ['beefalo'], aliases: ['beefalo', 'meat'] },
