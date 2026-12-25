@@ -416,6 +416,68 @@ def _compute_tentacle_prox_penalty(
     return np.where(~is_done, max_pen, 0.0).astype(np.float32)
 
 
+def _compute_shadow_atk_prox_penalty(
+    obs_np: np.ndarray,
+    is_done: np.ndarray,
+    shadow_atk_prox_pen: float,
+    radius: float = 4.1,
+    beak_mult: float = 1.5,
+) -> np.ndarray:
+    """Non-farmable, strictly client-visible shadow windup dodge penalty (`obs[95:131]`).
+
+    Fires ONLY during a shadow's pre-impact windup (`s.attacking` and `atk_el < 0.533s`,
+    i.e. `obs[b+6] < 0.27`) when Wilson is inside `radius` (`4.1u` = `3.5u` hit reach + RTT
+    buffer). Drops to 0 immediately after impact (`>= 0.533s`) so Wilson steps out to make the
+    shadow whiff and steps right back in to counter-attack during recovery. Strictly `>= 0`
+    (subtracted from reward).
+    """
+    num_envs = obs_np.shape[0]
+    if shadow_atk_prox_pen <= 0.0:
+        return np.zeros((num_envs,), dtype=np.float32)
+    s_slots = obs_np[:, 95:131].reshape(num_envs, 4, 9)
+    s_pres = s_slots[:, :, 0] > 0.5
+    s_beak = s_slots[:, :, 3] > 0.5
+    s_atk = s_slots[:, :, 5] > 0.5
+    s_windup = s_pres & s_atk & (s_slots[:, :, 6] < 0.27)
+    s_dist = np.where(s_windup, s_slots[:, :, 8] * 25.0, 99.0)
+    slot_w = np.where(s_beak, float(beak_mult), 1.0)
+    slot_pen = np.where(
+        s_dist < radius,
+        float(shadow_atk_prox_pen) * ((radius - s_dist) / radius) * slot_w,
+        0.0,
+    )
+    max_pen = slot_pen.max(axis=1)
+    return np.where(~is_done, max_pen, 0.0).astype(np.float32)
+
+
+def _compute_cavein_prox_penalty(
+    obs_np: np.ndarray,
+    is_done: np.ndarray,
+    cavein_prox_pen: float,
+    radius: float = 3.5,
+) -> np.ndarray:
+    """Non-farmable, strictly client-visible falling cave-in dodge penalty (`obs[59:95]`).
+
+    Penalizes lingering within `radius` (`3.5u` = `3.0u` `PILLAR_FALLING_HIT_RADIUS` + RTT
+    buffer) of any `falling` `ruins_cavein_obstacle` (`obs[b+4] > 0.5`). Strictly `>= 0`
+    (subtracted from reward).
+    """
+    num_envs = obs_np.shape[0]
+    if cavein_prox_pen <= 0.0:
+        return np.zeros((num_envs,), dtype=np.float32)
+    p_slots = obs_np[:, 59:95].reshape(num_envs, 6, 6)
+    p_fall = (p_slots[:, :, 0] > 0.5) & (p_slots[:, :, 4] > 0.5)
+    p_dist = np.hypot(p_slots[:, :, 1], p_slots[:, :, 2]) * 25.0
+    p_dist = np.where(p_fall, p_dist, 99.0)
+    slot_pen = np.where(
+        p_dist < radius,
+        float(cavein_prox_pen) * ((radius - p_dist) / radius),
+        0.0,
+    )
+    max_pen = slot_pen.max(axis=1)
+    return np.where(~is_done, max_pen, 0.0).astype(np.float32)
+
+
 def _compute_stun_close_bonus(
     obs_np: np.ndarray,
     prev_ag_stun: np.ndarray,
@@ -851,6 +913,10 @@ def train_ppo(
     tentacle_prox_pen: float = 0.0,
     tentacle_prox_radius: float = 5.2,
     tentacle_unemerged_mult: float = 1.0,
+    shadow_atk_prox_pen: float = 0.0,
+    shadow_atk_prox_radius: float = 4.1,
+    cavein_prox_pen: float = 0.0,
+    cavein_prox_radius: float = 3.5,
     stun_close_bonus: float = 0.0,
     stun_close_cap: int = 35,
     torch_ag_pen: float = 0.0,
@@ -909,6 +975,10 @@ def train_ppo(
     tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
     tentacle_prox_radius = _validate_finite_float("tentacle_prox_radius", tentacle_prox_radius, 0.5, 25.0)
     tentacle_unemerged_mult = _validate_finite_float("tentacle_unemerged_mult", tentacle_unemerged_mult, 0.0, 1.0)
+    shadow_atk_prox_pen = _validate_finite_float("shadow_atk_prox_pen", shadow_atk_prox_pen, 0.0, MAX_SHAPING_FLOAT)
+    shadow_atk_prox_radius = _validate_finite_float("shadow_atk_prox_radius", shadow_atk_prox_radius, 0.5, 25.0)
+    cavein_prox_pen = _validate_finite_float("cavein_prox_pen", cavein_prox_pen, 0.0, MAX_SHAPING_FLOAT)
+    cavein_prox_radius = _validate_finite_float("cavein_prox_radius", cavein_prox_radius, 0.5, 25.0)
     stun_close_bonus = _validate_finite_float("stun_close_bonus", stun_close_bonus, 0.0, MAX_SHAPING_FLOAT)
     stun_close_cap = _validate_nonneg_int("stun_close_cap", stun_close_cap, hi=MAX_INT32)
     torch_ag_pen = _validate_finite_float("torch_ag_pen", torch_ag_pen, 0.0, MAX_SHAPING_FLOAT)
@@ -981,6 +1051,18 @@ def train_ppo(
         )
         tentacle_unemerged_mult = _validate_finite_float(
             "resumed tentacle_unemerged_mult", resumed_ts.get("tentacle_unemerged_mult", 1.0), 0.0, 1.0
+        )
+        shadow_atk_prox_pen = _validate_finite_float(
+            "resumed shadow_atk_prox_pen", resumed_ts.get("shadow_atk_prox_pen", shadow_atk_prox_pen), 0.0, MAX_SHAPING_FLOAT
+        )
+        shadow_atk_prox_radius = _validate_finite_float(
+            "resumed shadow_atk_prox_radius", resumed_ts.get("shadow_atk_prox_radius", shadow_atk_prox_radius), 0.5, 25.0
+        )
+        cavein_prox_pen = _validate_finite_float(
+            "resumed cavein_prox_pen", resumed_ts.get("cavein_prox_pen", cavein_prox_pen), 0.0, MAX_SHAPING_FLOAT
+        )
+        cavein_prox_radius = _validate_finite_float(
+            "resumed cavein_prox_radius", resumed_ts.get("cavein_prox_radius", cavein_prox_radius), 0.5, 25.0
         )
         stun_close_bonus = _validate_finite_float(
             "resumed stun_close_bonus", resumed_ts.get("stun_close_bonus", 0.0), 0.0, MAX_SHAPING_FLOAT
@@ -1273,6 +1355,8 @@ def train_ppo(
             f"sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, hat_bonus={hat_craft_bonus}x{hat_craft_cap}, "
             f"blue_bonus={bluecap_heal_bonus}x{bluecap_heal_cap}, "
             f"tent_pen={tentacle_prox_pen}@{tentacle_prox_radius:.1f}u(unem={tentacle_unemerged_mult}), "
+            f"sh_atk_pen={shadow_atk_prox_pen}@{shadow_atk_prox_radius:.1f}u, "
+            f"ci_pen={cavein_prox_pen}@{cavein_prox_radius:.1f}u, "
             f"stun_close={stun_close_bonus}x{stun_close_cap}, hp={hp_loss_coef}/{hp_heal_coef})"
         )
 
@@ -1460,6 +1544,18 @@ def train_ppo(
                     radius=tentacle_prox_radius,
                     unemerged_mult=tentacle_unemerged_mult,
                 )
+                sh_atk_pen = _compute_shadow_atk_prox_penalty(
+                    obs_np,
+                    is_done,
+                    shadow_atk_prox_pen,
+                    radius=shadow_atk_prox_radius,
+                )
+                ci_pen = _compute_cavein_prox_penalty(
+                    obs_np,
+                    is_done,
+                    cavein_prox_pen,
+                    radius=cavein_prox_radius,
+                )
                 stun_rew, prev_ag_stun, ep_stun_bonuses = _compute_stun_close_bonus(
                     obs_np=obs_np,
                     prev_ag_stun=prev_ag_stun,
@@ -1500,6 +1596,8 @@ def train_ppo(
                     + hat_rew
                     + stun_rew
                     - t_pen
+                    - sh_atk_pen
+                    - ci_pen
                     - disc_pen
                     - wall_pen
                     + dense_term
@@ -1778,6 +1876,10 @@ def train_ppo(
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
                     "tentacle_unemerged_mult": tentacle_unemerged_mult,
+                    "shadow_atk_prox_pen": shadow_atk_prox_pen,
+                    "shadow_atk_prox_radius": shadow_atk_prox_radius,
+                    "cavein_prox_pen": cavein_prox_pen,
+                    "cavein_prox_radius": cavein_prox_radius,
                     "stun_close_bonus": stun_close_bonus,
                     "stun_close_cap": stun_close_cap,
                     "torch_ag_pen": torch_ag_pen,
@@ -1850,6 +1952,10 @@ def train_ppo(
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
                     "tentacle_unemerged_mult": tentacle_unemerged_mult,
+                    "shadow_atk_prox_pen": shadow_atk_prox_pen,
+                    "shadow_atk_prox_radius": shadow_atk_prox_radius,
+                    "cavein_prox_pen": cavein_prox_pen,
+                    "cavein_prox_radius": cavein_prox_radius,
                     "stun_close_bonus": stun_close_bonus,
                     "stun_close_cap": stun_close_cap,
                     "torch_ag_pen": torch_ag_pen,
@@ -1950,6 +2056,10 @@ def main() -> None:
     parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
     parser.add_argument("--tentacle-prox-radius", type=float, default=5.2)
     parser.add_argument("--tentacle-unemerged-mult", type=float, default=1.0, help="Multiplier on tentacle_prox_pen for unemerged Blood/Breach decals (default 1.0)")
+    parser.add_argument("--shadow-atk-prox-pen", type=float, default=0.0, help="Non-farmable penalty for lingering inside a shadow's pre-impact windup strike zone")
+    parser.add_argument("--shadow-atk-prox-radius", type=float, default=4.1)
+    parser.add_argument("--cavein-prox-pen", type=float, default=0.0, help="Non-farmable penalty for lingering under a falling ruins_cavein_obstacle")
+    parser.add_argument("--cavein-prox-radius", type=float, default=3.5)
     parser.add_argument("--stun-close-bonus", type=float, default=0.0, help="One-time-per-stun proximity bonus when AG enters StunPre/StunLoop close to Wilson")
     parser.add_argument("--stun-close-cap", type=int, default=35, help="Per-episode cap on stun_close_bonus payouts")
     parser.add_argument("--torch-ag-pen", type=float, default=0.0, help="Non-farmable penalty for ATTACK_AG while holding torch")
@@ -2022,6 +2132,10 @@ def main() -> None:
         tentacle_prox_pen=args.tentacle_prox_pen,
         tentacle_prox_radius=args.tentacle_prox_radius,
         tentacle_unemerged_mult=args.tentacle_unemerged_mult,
+        shadow_atk_prox_pen=args.shadow_atk_prox_pen,
+        shadow_atk_prox_radius=args.shadow_atk_prox_radius,
+        cavein_prox_pen=args.cavein_prox_pen,
+        cavein_prox_radius=args.cavein_prox_radius,
         stun_close_bonus=args.stun_close_bonus,
         stun_close_cap=args.stun_close_cap,
         torch_ag_pen=args.torch_ag_pen,
