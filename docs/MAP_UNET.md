@@ -41,7 +41,7 @@ Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.wat
 npm run map:download
 ```
 
-Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
+Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Existing checkpoints matching the expected SHA-256 are skipped; differing existing files (such as locally trained models) are preserved unless `--force` is passed. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
 
 Alternatively, **copy** `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` manually, or **generate & train locally** from the installed DST dedicated server binary (CUDA on Windows PC or MPS on Apple Silicon):
 

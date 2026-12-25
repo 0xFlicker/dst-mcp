@@ -37,7 +37,7 @@ async function startServer(handler) {
   };
 }
 
-test('parseDownloadArgs validates flags, defaults, and rejects unsafe repo/revision values', () => {
+test('parseDownloadArgs validates flags, defaults, slash-containing revisions, and rejects unsafe values', () => {
   const def = parseDownloadArgs([], {});
   assert.equal(def.shard, 'both');
   assert.equal(def.repo, DEFAULT_HF_REPO);
@@ -57,12 +57,17 @@ test('parseDownloadArgs validates flags, defaults, and rejects unsafe repo/revis
   const help = parseDownloadArgs(['--help'], {});
   assert.equal(help.help, true);
 
+  // Inline assignment still permits intentional dash-prefixed directory names
+  const inlineDash = parseDownloadArgs(['--out-dir=-custom'], {});
+  assert.equal(path.basename(inlineDash.outDir), '-custom');
+
   assert.throws(() => parseDownloadArgs(['--shard', 'ocean'], {}), UsageError);
   assert.throws(() => parseDownloadArgs(['--repo', '../evil'], {}), UsageError);
   assert.throws(() => parseDownloadArgs(['--repo', 'a/b/c'], {}), UsageError);
   assert.throws(() => parseDownloadArgs(['--revision', '../main'], {}), UsageError);
   assert.throws(() => parseDownloadArgs(['--out-dir'], {}), UsageError);
   assert.throws(() => parseDownloadArgs(['--out-dir', '--force'], {}), UsageError);
+  assert.throws(() => parseDownloadArgs(['--out-dir', '-h'], {}), UsageError);
   assert.throws(() => parseDownloadArgs(['--bogus'], {}), UsageError);
 
   const url = buildResolveUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'map-unet-v1', 'map_unet/surface_unet.pt');
@@ -70,15 +75,28 @@ test('parseDownloadArgs validates flags, defaults, and rejects unsafe repo/revis
     url.toString(),
     'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt',
   );
+  // Slash-containing revisions MUST be percent-encoded as a single Hugging Face path segment (F-003)
+  const branchUrl = buildResolveUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'v2/rc1', 'map_unet/surface_unet.pt');
+  assert.equal(
+    branchUrl.toString(),
+    'https://huggingface.co/0xflicker/dst-mcp-models/resolve/v2%2Frc1/map_unet/surface_unet.pt',
+  );
+  const prUrl = buildResolveUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'refs/pr/2', 'map_unet/caves_unet.pt');
+  assert.equal(
+    prUrl.toString(),
+    'https://huggingface.co/0xflicker/dst-mcp-models/resolve/refs%2Fpr%2F2/map_unet/caves_unet.pt',
+  );
   assert.throws(
     () => buildResolveUrl('http://huggingface.co', '0xflicker/dst-mcp-models', 'map-unet-v1', 'map_unet/surface_unet.pt'),
     /disallowed URL scheme/,
   );
-  assert.equal(PINNED_MAP_UNET_RELEASE.files.surface.sha256.length, 64);
-  assert.equal(PINNED_MAP_UNET_RELEASE.files.caves.sha256.length, 64);
+  assert.throws(
+    () => buildResolveUrl('https://user:pass@huggingface.co', '0xflicker/dst-mcp-models', 'map-unet-v1', 'map_unet/surface_unet.pt'),
+    /embedded credentials/,
+  );
 });
 
-test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin redirects, strips auth off-origin, and skips verified cache', async () => {
+test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin redirects, strips auth off-origin, and preserves differing local models without --force', async () => {
   const surfaceBytes = Buffer.from('FAKE_SURFACE_CHECKPOINT_PAYLOAD_V1');
   const cavesBytes = Buffer.from('FAKE_CAVES_CHECKPOINT_PAYLOAD_V1');
   const manifest = {
@@ -125,7 +143,6 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
   const hub = await startServer((req, res) => {
     hubAuthHeaders.push(req.headers.authorization ?? null);
     if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/manifest.json') {
-      // Relative redirect like Hugging Face /api/resolve-cache/...
       res.writeHead(307, { Location: '/api/resolve-cache/manifest.json' });
       res.end();
       return;
@@ -137,7 +154,6 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
       return;
     }
     if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt') {
-      // Cross-origin redirect to CDN server (different port => different origin)
       res.writeHead(302, { Location: `${cdn.baseUrl}/cdn/surface.pt?sig=redacted` });
       res.end();
       return;
@@ -153,28 +169,25 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-'));
   try {
-    const logs = [];
     const first = await downloadMapCheckpoints({
       shard: 'both',
       outDir: tmpDir,
       baseUrl: hub.baseUrl,
       allowHttpLoopback: true,
       env: { HF_TOKEN: 'hf_test_secret_token' },
-      log: msg => logs.push(msg),
+      log: () => {},
     });
     assert.equal(first.length, 2);
     assert.equal(first[0].status, 'downloaded');
     assert.equal(first[1].status, 'downloaded');
     assert.equal(downloadHits, 2);
-    // Auth header MUST be sent to hub origin and STRIPPED on cross-origin CDN redirect
     assert.ok(hubAuthHeaders.every(h => h === 'Bearer hf_test_secret_token'));
     assert.deepEqual(cdnAuthHeaders, [null, null]);
 
-    // Verify downloaded files match exact contents and no temp files remain
-    const surfaceOnDisk = await sha256File(path.join(tmpDir, 'surface_unet.pt'));
-    const cavesOnDisk = await sha256File(path.join(tmpDir, 'caves_unet.pt'));
-    assert.equal(surfaceOnDisk.sha256, manifest.files.surface.sha256);
-    assert.equal(cavesOnDisk.sha256, manifest.files.caves.sha256);
+    const surfacePath = path.join(tmpDir, 'surface_unet.pt');
+    const cavesPath = path.join(tmpDir, 'caves_unet.pt');
+    assert.equal((await sha256File(surfacePath)).sha256, manifest.files.surface.sha256);
+    assert.equal((await sha256File(cavesPath)).sha256, manifest.files.caves.sha256);
     assert.deepEqual(fs.readdirSync(tmpDir).sort(), ['caves_unet.pt', 'surface_unet.pt']);
 
     // Second run without --force skips re-downloading already verified checkpoints
@@ -190,7 +203,42 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     assert.equal(second[1].status, 'up_to_date');
     assert.equal(downloadHits, 2);
 
-    // --force re-downloads and atomically replaces existing file
+    // Existing differing file (size mismatch) MUST be preserved unless --force is supplied (F-001)
+    const customSizeModel = Buffer.from('LOCALLY_TRAINED_MODEL_DIFFERENT_SIZE');
+    fs.writeFileSync(surfacePath, customSizeModel);
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: tmpDir,
+        baseUrl: hub.baseUrl,
+        allowHttpLoopback: true,
+        env: {},
+        log: () => {},
+      }),
+      /Refusing to overwrite.*size mismatch.*--force/,
+    );
+    assert.deepEqual(fs.readFileSync(surfacePath), customSizeModel);
+    assert.equal(downloadHits, 2);
+
+    // Existing differing file (same size, different digest) MUST also be preserved unless --force (F-001)
+    const customSameSizeModel = Buffer.from('LOCALLY_TRAINED_SAME_LENGTH_V99999');
+    assert.equal(customSameSizeModel.length, surfaceBytes.length);
+    fs.writeFileSync(surfacePath, customSameSizeModel);
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: tmpDir,
+        baseUrl: hub.baseUrl,
+        allowHttpLoopback: true,
+        env: {},
+        log: () => {},
+      }),
+      /Refusing to overwrite.*digest mismatch.*--force/,
+    );
+    assert.deepEqual(fs.readFileSync(surfacePath), customSameSizeModel);
+    assert.equal(downloadHits, 2);
+
+    // Explicit --force replaces the differing checkpoint atomically
     const forced = await downloadMapCheckpoints({
       shard: 'surface',
       outDir: tmpDir,
@@ -202,6 +250,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     });
     assert.equal(forced[0].status, 'downloaded');
     assert.equal(downloadHits, 3);
+    assert.equal((await sha256File(surfacePath)).sha256, manifest.files.surface.sha256);
   } finally {
     await hub.close();
     await cdn.close();
@@ -209,7 +258,74 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
   }
 });
 
-test('downloadMapCheckpoints rejects SHA-256 mismatch, symlink targets, and cleans up temp files', async () => {
+test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on default release without fetching manifest', async () => {
+  const seenUrls = [];
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-pinned-'));
+  try {
+    // 1. Default release hits pinned checkpoint URL directly (never requests manifest.json)
+    //    and rejects wrong Content-Length against pinned byte size (F-005).
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: tmpDir,
+        fetchImpl: async url => {
+          seenUrls.push(url);
+          return new Response(new Uint8Array(16), {
+            status: 200,
+            headers: { 'content-length': '16' },
+          });
+        },
+        env: {},
+        log: () => {},
+      }),
+      new RegExp(`Size mismatch.*expected ${PINNED_MAP_UNET_RELEASE.files.surface.bytes}`),
+    );
+    assert.deepEqual(seenUrls, [
+      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt',
+    ]);
+
+    // 2. Exact pinned byte size with wrong content fails against pinned SHA-256 without manifest fetch
+    seenUrls.length = 0;
+    const expectedBytes = PINNED_MAP_UNET_RELEASE.files.caves.bytes;
+    const chunk = Buffer.alloc(1024 * 1024);
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'caves',
+        outDir: tmpDir,
+        fetchImpl: async url => {
+          seenUrls.push(url);
+          let remaining = expectedBytes;
+          const body = new ReadableStream({
+            pull(controller) {
+              if (remaining <= 0) {
+                controller.close();
+                return;
+              }
+              const n = Math.min(remaining, chunk.byteLength);
+              remaining -= n;
+              controller.enqueue(n === chunk.byteLength ? chunk : chunk.subarray(0, n));
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { 'content-length': String(expectedBytes) },
+          });
+        },
+        env: {},
+        log: () => {},
+      }),
+      new RegExp(`SHA-256 mismatch.*expected ${PINNED_MAP_UNET_RELEASE.files.caves.sha256}`),
+    );
+    assert.deepEqual(seenUrls, [
+      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt',
+    ]);
+    assert.deepEqual(fs.readdirSync(tmpDir), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('downloadMapCheckpoints rejects SHA-256 mismatch, file/directory symlinks & junctions, and cleans up temp files', async () => {
   const goodBytes = Buffer.from('EXPECTED_BYTES_1234');
   const tamperedBytes = Buffer.from('TAMPERED_BYTES_1234');
   assert.equal(goodBytes.length, tamperedBytes.length);
@@ -253,7 +369,36 @@ test('downloadMapCheckpoints rejects SHA-256 mismatch, symlink targets, and clea
     );
     assert.deepEqual(fs.readdirSync(tmpDir), []);
 
-    // 2. Existing symlink at target destination is rejected without following it
+    // 2. Output-directory symlink (POSIX) or junction (Windows) is rejected on both outDir and ancestors (F-004)
+    const outsideDir = path.join(tmpDir, 'outside');
+    fs.mkdirSync(outsideDir);
+    const linkedDir = path.join(tmpDir, 'linked_dir');
+    fs.symlinkSync(outsideDir, linkedDir, process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: linkedDir,
+        baseUrl: hub.baseUrl,
+        allowHttpLoopback: true,
+        env: {},
+        log: () => {},
+      }),
+      /symbolic link or junction/,
+    );
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: path.join(linkedDir, 'nested'),
+        baseUrl: hub.baseUrl,
+        allowHttpLoopback: true,
+        env: {},
+        log: () => {},
+      }),
+      /symbolic link or junction/,
+    );
+    assert.deepEqual(fs.readdirSync(outsideDir), []);
+
+    // 3. Existing symlink at final target filename is rejected without following it
     if (process.platform !== 'win32') {
       const victim = path.join(tmpDir, 'victim.txt');
       fs.writeFileSync(victim, 'DO_NOT_TOUCH');
@@ -273,11 +418,11 @@ test('downloadMapCheckpoints rejects SHA-256 mismatch, symlink targets, and clea
     }
   } finally {
     await hub.close();
-    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('downloadMapCheckpoints enforces redirect limits, redacts query strings on errors, and aborts stalled streams', async () => {
+test('downloadMapCheckpoints redacts credentials & signed URLs on all error paths, enforces redirect limits, and aborts stalled streams', async () => {
   const payload = Buffer.from('VALID_16_BYTE_OK');
   const manifest = {
     schema_version: 1,
@@ -315,10 +460,14 @@ test('downloadMapCheckpoints enforces redirect limits, redacts query strings on 
       res.end();
       return;
     }
+    if (mode === 'userinfo-redirect') {
+      res.writeHead(302, { Location: 'https://secretuser:secretpass@cdn.hf.co/obj?Signature=SIGNED_QUERY' });
+      res.end();
+      return;
+    }
     if (mode === 'stall') {
       res.writeHead(200, { 'Content-Length': String(payload.length) });
       res.write(payload.subarray(0, 4));
-      // Leave socket open without ending to trigger idle timeout
       return;
     }
     res.writeHead(404);
@@ -327,6 +476,70 @@ test('downloadMapCheckpoints enforces redirect limits, redacts query strings on 
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-edge-'));
   try {
+    // 1. Invalid bearer token with newline MUST be rejected without echoing the token (F-002)
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: tmpDir,
+        baseUrl: hub.baseUrl,
+        allowHttpLoopback: true,
+        env: { HF_TOKEN: 'hf_SUPER_SECRET_TOKEN\r\nX-Injected: 1' },
+        log: () => {},
+      }),
+      err => {
+        assert.match(err.message, /Invalid HF_TOKEN/);
+        assert.ok(!err.message.includes('hf_SUPER_SECRET_TOKEN'), 'must never leak token in error');
+        return true;
+      },
+    );
+
+    // 2. Redirect containing URL userinfo + signed query fails with constant error (F-002)
+    mode = 'userinfo-redirect';
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: tmpDir,
+        baseUrl: hub.baseUrl,
+        allowHttpLoopback: true,
+        env: {},
+        log: () => {},
+      }),
+      err => {
+        assert.match(err.message, /embedded credentials/);
+        assert.ok(!err.message.includes('secretuser'));
+        assert.ok(!err.message.includes('secretpass'));
+        assert.ok(!err.message.includes('SIGNED_QUERY'));
+        return true;
+      },
+    );
+
+    // 3. Raw fetch transport error containing signed query string MUST be sanitized (F-002)
+    await assert.rejects(
+      () => downloadMapCheckpoints({
+        shard: 'surface',
+        outDir: tmpDir,
+        fetchImpl: async url => {
+          if (url.includes('huggingface.co')) {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://us.aws.cdn.hf.co/blob/abc?Signature=RAW_FETCH_SECRET' },
+            });
+          }
+          const e = new TypeError(`fetch failed for ${url}`);
+          e.cause = { code: 'ECONNRESET' };
+          throw e;
+        },
+        env: {},
+        log: () => {},
+      }),
+      err => {
+        assert.match(err.message, /Network error \(ECONNRESET\)/);
+        assert.ok(!err.message.includes('RAW_FETCH_SECRET'), 'must sanitize raw transport errors');
+        return true;
+      },
+    );
+
+    // 4. Redirect loop limit
     mode = 'loop';
     await assert.rejects(
       () => downloadMapCheckpoints({
@@ -340,6 +553,7 @@ test('downloadMapCheckpoints enforces redirect limits, redacts query strings on 
       /Too many redirects/,
     );
 
+    // 5. HTTP 403 on signed URL redacts query string
     mode = 'signed-403';
     await assert.rejects(
       () => downloadMapCheckpoints({
@@ -357,6 +571,7 @@ test('downloadMapCheckpoints enforces redirect limits, redacts query strings on 
       },
     );
 
+    // 6. Stalled body stream aborts cleanly via idle timeout and cleans up temp file
     mode = 'stall';
     await assert.rejects(
       () => downloadMapCheckpoints({

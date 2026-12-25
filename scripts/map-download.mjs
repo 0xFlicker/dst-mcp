@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { localRoot } from './paths.mjs';
+import { pathToFileURL } from 'node:url';
+import { localRoot, projectRoot } from './paths.mjs';
 
 export const DEFAULT_HF_REPO = '0xflicker/dst-mcp-models';
 export const DEFAULT_HF_REVISION = 'map-unet-v1';
@@ -39,6 +40,8 @@ const SAFE_REPO_SEGMENT = /^[A-Za-z0-9._-]+$/;
 const SAFE_REV_SEGMENT = /^[A-Za-z0-9._-]+$/;
 const SAFE_REMOTE_PATH = /^map_unet\/[A-Za-z0-9._-]+$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const SAFE_TOKEN_CHARS = /^[\x21-\x7e]+$/;
+const DARWIN_SYSTEM_LINKS = new Set(['/var', '/tmp', '/etc']);
 
 export class UsageError extends Error {
   constructor(message) {
@@ -95,11 +98,27 @@ function validateRemotePath(remotePath) {
   return remotePath;
 }
 
+function validateAuthToken(rawToken) {
+  if (rawToken == null || rawToken === '') return '';
+  if (typeof rawToken !== 'string') {
+    throw new Error('Invalid HF_TOKEN: expected string');
+  }
+  const trimmed = rawToken.trim();
+  if (!trimmed) return '';
+  if (!SAFE_TOKEN_CHARS.test(trimmed)) {
+    throw new Error('Invalid HF_TOKEN: token contains disallowed whitespace or control characters');
+  }
+  return trimmed;
+}
+
 function isLoopbackHost(hostname) {
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
 }
 
 function assertAllowedUrl(url, { allowHttpLoopback = false } = {}) {
+  if (url.username || url.password) {
+    throw new Error('Refusing URL containing embedded credentials');
+  }
   if (url.protocol === 'https:') return;
   if (allowHttpLoopback && url.protocol === 'http:' && isLoopbackHost(url.hostname)) return;
   throw new Error(`Refusing disallowed URL scheme/host: ${url.protocol}//${url.host}`);
@@ -109,6 +128,11 @@ function sanitizeUrlForError(url) {
   return `${url.origin}${url.pathname}`;
 }
 
+function safeErrorCode(err) {
+  const code = err?.cause?.code || err?.code || err?.name;
+  return typeof code === 'string' && /^[A-Za-z0-9_.-]+$/.test(code) ? code : 'TransportError';
+}
+
 export function buildResolveUrl(baseUrl, repo, revision, remotePath, { allowHttpLoopback = false } = {}) {
   const validRepo = validateRepoId(repo);
   const validRev = validateRevision(revision);
@@ -116,7 +140,9 @@ export function buildResolveUrl(baseUrl, repo, revision, remotePath, { allowHttp
   const base = new URL(baseUrl);
   assertAllowedUrl(base, { allowHttpLoopback });
   const encodedRepo = validRepo.split('/').map(encodeURIComponent).join('/');
-  const encodedRev = validRev.split('/').map(encodeURIComponent).join('/');
+  // Hugging Face Hub expects the full revision (including slash-containing branches
+  // such as `v2/rc1` or `refs/pr/2`) as a single percent-encoded path segment.
+  const encodedRev = encodeURIComponent(validRev);
   const encodedPath = validPath.split('/').map(encodeURIComponent).join('/');
   return new URL(`/${encodedRepo}/resolve/${encodedRev}/${encodedPath}`, base.origin);
 }
@@ -152,7 +178,7 @@ export function parseDownloadArgs(argv = [], env = process.env) {
       if (inlineVal !== null) return inlineVal;
       if (i + 1 >= argv.length) throw new UsageError(`Missing value for ${flag}`);
       const next = argv[i + 1];
-      if (next.startsWith('--')) throw new UsageError(`Missing value for ${flag}`);
+      if (next === '-h' || next.startsWith('--')) throw new UsageError(`Missing value for ${flag}`);
       i += 1;
       return next;
     };
@@ -185,15 +211,78 @@ export function formatUsage() {
     '',
     'Downloads verified MapUNet Overworld & Caves checkpoints from Hugging Face Hub',
     'into .local/map_model/ with SHA-256 integrity checking and atomic file writes.',
+    'Existing files matching the expected SHA-256 are skipped; differing existing',
+    'checkpoints (such as locally trained models) are preserved unless --force is set.',
     '',
     'Options:',
     '  --shard <surface|caves|both>  Shards to download (default: both)',
     '  --out-dir <path>              Target directory (default: .local/map_model)',
     `  --repo <owner/name>           Hugging Face model repo (default: ${DEFAULT_HF_REPO})`,
     `  --revision <ref>              Git tag, branch, or commit SHA (default: ${DEFAULT_HF_REVISION})`,
-    '  --force                       Re-download even if existing file matches SHA-256',
+    '  --force                       Overwrite existing checkpoints even if contents differ',
     '  -h, --help                    Show this help text',
   ].join('\n');
+}
+
+function isWithinDir(targetPath, baseDir) {
+  const rel = path.relative(baseDir, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function isDarwinSystemRootLink(curPath) {
+  if (process.platform !== 'darwin' || !DARWIN_SYSTEM_LINKS.has(curPath)) return false;
+  try {
+    const linkTarget = await fs.promises.readlink(curPath);
+    return linkTarget === `private${curPath}` || linkTarget === `/private${curPath}`;
+  } catch {
+    return false;
+  }
+}
+
+export async function assertSafeOutputDir(outDir, { managedRoot = projectRoot } = {}) {
+  const resolvedOut = path.resolve(outDir);
+  const resolvedManaged = path.resolve(managedRoot);
+  const resolvedTmp = path.resolve(os.tmpdir());
+
+  let baseRoot;
+  if (isWithinDir(resolvedOut, resolvedManaged)) {
+    baseRoot = resolvedManaged;
+  } else if (isWithinDir(resolvedOut, resolvedTmp)) {
+    baseRoot = resolvedTmp;
+  } else {
+    baseRoot = path.parse(resolvedOut).root;
+  }
+
+  const rel = path.relative(baseRoot, resolvedOut);
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = baseRoot;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = await fs.promises.lstat(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') break;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      if (await isDarwinSystemRootLink(cur)) continue;
+      throw new Error(`Refusing to use symbolic link or junction in output directory path: ${cur}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Output directory path component is not a directory: ${cur}`);
+    }
+  }
+
+  await fs.promises.mkdir(resolvedOut, { recursive: true });
+  const finalStat = await fs.promises.lstat(resolvedOut);
+  if (finalStat.isSymbolicLink()) {
+    throw new Error(`Refusing to use symbolic link or junction as output directory: ${resolvedOut}`);
+  }
+  if (!finalStat.isDirectory()) {
+    throw new Error(`Output directory is not a directory: ${resolvedOut}`);
+  }
+  return resolvedOut;
 }
 
 function shouldSendAuthHeader(url, initialUrl, { token, allowHttpLoopback = false } = {}) {
@@ -218,6 +307,7 @@ export async function fetchWithSafeRedirects(
     allowHttpLoopback = false,
   } = {},
 ) {
+  const validToken = validateAuthToken(token);
   const startUrl = initialUrl instanceof URL ? initialUrl : new URL(initialUrl);
   assertAllowedUrl(startUrl, { allowHttpLoopback });
 
@@ -225,12 +315,16 @@ export async function fetchWithSafeRedirects(
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     assertAllowedUrl(currentUrl, { allowHttpLoopback });
     const headers = { 'User-Agent': 'dst-mcp-map-download/1.0' };
-    if (shouldSendAuthHeader(currentUrl, startUrl, { token, allowHttpLoopback })) {
-      headers.Authorization = `Bearer ${token}`;
+    if (shouldSendAuthHeader(currentUrl, startUrl, { token: validToken, allowHttpLoopback })) {
+      headers.Authorization = `Bearer ${validToken}`;
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
     let res;
     try {
       res = await fetchImpl(currentUrl.toString(), {
@@ -239,6 +333,11 @@ export async function fetchWithSafeRedirects(
         redirect: 'manual',
         signal: controller.signal,
       });
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`Request timed out after ${timeoutMs}ms fetching ${sanitizeUrlForError(currentUrl)}`);
+      }
+      throw new Error(`Network error (${safeErrorCode(err)}) fetching ${sanitizeUrlForError(currentUrl)}`);
     } finally {
       clearTimeout(timer);
     }
@@ -252,7 +351,11 @@ export async function fetchWithSafeRedirects(
       if (hop === maxRedirects) {
         throw new Error(`Too many redirects (>${maxRedirects}) fetching ${sanitizeUrlForError(startUrl)}`);
       }
-      currentUrl = new URL(loc, currentUrl);
+      try {
+        currentUrl = new URL(loc, currentUrl);
+      } catch {
+        throw new Error(`Invalid redirect Location header at ${sanitizeUrlForError(currentUrl)}`);
+      }
       continue;
     }
 
@@ -265,7 +368,7 @@ export async function fetchWithSafeRedirects(
   throw new Error(`Too many redirects (>${maxRedirects}) fetching ${sanitizeUrlForError(startUrl)}`);
 }
 
-async function readChunkWithTimeout(reader, controller, timeoutMs) {
+async function readChunkWithTimeout(reader, controller, timeoutMs, sanitizedUrl) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
@@ -275,9 +378,9 @@ async function readChunkWithTimeout(reader, controller, timeoutMs) {
     return await reader.read();
   } catch (err) {
     if (timedOut) {
-      throw new Error(`Download stalled for ${timeoutMs}ms`);
+      throw new Error(`Download stalled for ${timeoutMs}ms while reading ${sanitizedUrl}`);
     }
-    throw err;
+    throw new Error(`Stream error (${safeErrorCode(err)}) while reading ${sanitizedUrl}`);
   } finally {
     clearTimeout(timer);
   }
@@ -312,12 +415,13 @@ export async function fetchManifestFiles({
   allowHttpLoopback = false,
 }) {
   const manifestUrl = buildResolveUrl(baseUrl, repo, revision, 'map_unet/manifest.json', { allowHttpLoopback });
-  const { response, controller } = await fetchWithSafeRedirects(manifestUrl, {
+  const { response, finalUrl, controller } = await fetchWithSafeRedirects(manifestUrl, {
     fetchImpl,
     token,
     timeoutMs,
     allowHttpLoopback,
   });
+  const sanitized = sanitizeUrlForError(finalUrl);
   const clRaw = response.headers.get('content-length');
   if (clRaw !== null) {
     const cl = Number(clRaw);
@@ -328,7 +432,7 @@ export async function fetchManifestFiles({
     }
   }
   if (!response.body) {
-    throw new Error(`Empty response body fetching ${sanitizeUrlForError(manifestUrl)}`);
+    throw new Error(`Empty response body fetching ${sanitized}`);
   }
 
   const reader = response.body.getReader();
@@ -336,7 +440,7 @@ export async function fetchManifestFiles({
   let total = 0;
   try {
     while (true) {
-      const { done, value } = await readChunkWithTimeout(reader, controller, timeoutMs);
+      const { done, value } = await readChunkWithTimeout(reader, controller, timeoutMs, sanitized);
       if (done) break;
       const buf = Buffer.from(value);
       total += buf.byteLength;
@@ -403,9 +507,10 @@ export async function downloadVerifiedCheckpoint({
   timeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   allowHttpLoopback = false,
   log = console.log,
+  warn = console.warn,
 }) {
-  await fs.promises.mkdir(outDir, { recursive: true });
-  const destPath = path.join(outDir, spec.filename);
+  const safeOutDir = await assertSafeOutputDir(outDir);
+  const destPath = path.join(safeOutDir, spec.filename);
 
   let existingStat = null;
   try {
@@ -420,23 +525,32 @@ export async function downloadVerifiedCheckpoint({
     if (!existingStat.isFile()) {
       throw new Error(`Target path exists and is not a regular file: ${destPath}`);
     }
-    if (!force && existingStat.size === spec.bytes) {
-      const existing = await sha256File(destPath);
-      if (existing.sha256 === spec.sha256 && existing.bytes === spec.bytes) {
-        log(`[map:download] ${spec.filename} already verified (${spec.bytes} bytes, sha256=${spec.sha256.slice(0, 12)}...)`);
-        return { shard, status: 'up_to_date', path: destPath, bytes: spec.bytes, sha256: spec.sha256 };
+    if (!force) {
+      if (existingStat.size === spec.bytes) {
+        const existing = await sha256File(destPath);
+        if (existing.sha256 === spec.sha256 && existing.bytes === spec.bytes) {
+          log(`[map:download] ${spec.filename} already verified (${spec.bytes} bytes, sha256=${spec.sha256.slice(0, 12)}...)`);
+          return { shard, status: 'up_to_date', path: destPath, bytes: spec.bytes, sha256: spec.sha256 };
+        }
+        throw new Error(
+          `Refusing to overwrite existing ${destPath}: digest mismatch (local sha256=${existing.sha256.slice(0, 12)}..., expected ${spec.sha256.slice(0, 12)}...). Pass --force to replace or --out-dir to download elsewhere.`,
+        );
       }
+      throw new Error(
+        `Refusing to overwrite existing ${destPath}: size mismatch (local ${existingStat.size} bytes, expected ${spec.bytes} bytes). Pass --force to replace or --out-dir to download elsewhere.`,
+      );
     }
   }
 
   const url = buildResolveUrl(baseUrl, repo, revision, spec.remotePath, { allowHttpLoopback });
   log(`[map:download] Fetching ${spec.filename} (${(spec.bytes / (1024 * 1024)).toFixed(1)} MiB) from ${repo}@${revision}...`);
-  const { response, controller } = await fetchWithSafeRedirects(url, {
+  const { response, finalUrl, controller } = await fetchWithSafeRedirects(url, {
     fetchImpl,
     token,
     timeoutMs,
     allowHttpLoopback,
   });
+  const sanitized = sanitizeUrlForError(finalUrl);
 
   const contentEncoding = (response.headers.get('content-encoding') || '').trim().toLowerCase();
   const contentLengthRaw = response.headers.get('content-length');
@@ -457,17 +571,19 @@ export async function downloadVerifiedCheckpoint({
     throw new Error(`Empty response body downloading ${spec.filename}`);
   }
 
-  const tmpPath = path.join(outDir, `.${spec.filename}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const tmpPath = path.join(safeOutDir, `.${spec.filename}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
   const hash = crypto.createHash('sha256');
   const reader = response.body.getReader();
   let fh = null;
+  let tmpCreated = false;
   let committed = false;
   let received = 0;
 
   try {
     fh = await fs.promises.open(tmpPath, 'wx');
+    tmpCreated = true;
     while (true) {
-      const { done, value } = await readChunkWithTimeout(reader, controller, timeoutMs);
+      const { done, value } = await readChunkWithTimeout(reader, controller, timeoutMs, sanitized);
       if (done) break;
       const chunk = Buffer.from(value);
       received += chunk.byteLength;
@@ -504,8 +620,10 @@ export async function downloadVerifiedCheckpoint({
     if (fh !== null) {
       await fh.close().catch(() => {});
     }
-    if (!committed) {
-      await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+    if (tmpCreated && !committed) {
+      await fs.promises.rm(tmpPath, { force: true }).catch(rmErr => {
+        warn(`[map:download] Warning: failed to remove temporary file ${tmpPath}: ${safeErrorCode(rmErr)}`);
+      });
     }
   }
 }
@@ -522,14 +640,14 @@ export async function downloadMapCheckpoints({
   timeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   allowHttpLoopback = false,
   log = console.log,
+  warn = console.warn,
 } = {}) {
   const validShard = validateShard(shard);
   const validRepo = validateRepoId(repo);
   const validRev = validateRevision(revision);
   const shards = validShard === 'both' ? ['surface', 'caves'] : [validShard];
-  const token = (typeof env?.HF_TOKEN === 'string' && env.HF_TOKEN.trim())
-    || (typeof env?.HUGGING_FACE_HUB_TOKEN === 'string' && env.HUGGING_FACE_HUB_TOKEN.trim())
-    || '';
+  const rawToken = env?.HF_TOKEN || env?.HUGGING_FACE_HUB_TOKEN || '';
+  const token = validateAuthToken(rawToken);
 
   const usePinned = (
     validRepo === PINNED_MAP_UNET_RELEASE.repo
@@ -564,6 +682,7 @@ export async function downloadMapCheckpoints({
       timeoutMs,
       allowHttpLoopback,
       log,
+      warn,
     });
     results.push(res);
   }
