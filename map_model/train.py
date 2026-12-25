@@ -285,16 +285,106 @@ def load_checkpoint(
     return model, ckpt
 
 
+def _positive_int(raw: str) -> int:
+    val = int(raw)
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1 (got {val})")
+    return val
+
+
+def _non_negative_int(raw: str) -> int:
+    val = int(raw)
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0 (got {val})")
+    return val
+
+
+def _positive_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and > 0 (got {raw!r})")
+    return val
+
+
+def _configure_cuda_device(device: torch.device) -> None:
+    """Select active CUDA device only when an explicit GPU index is provided."""
+    if device.type == "cuda" and device.index is not None:
+        torch.cuda.set_device(device)
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _sanitize_history_row(row: Dict[str, object]) -> Dict[str, object]:
+    """Convert nonfinite optional float metrics (e.g. NaN mIoU on empty fog) to None for strict JSON."""
+    return {
+        k: (None if isinstance(v, float) and not math.isfinite(v) else v)
+        for k, v in row.items()
+    }
+
+
+def _resolve_history_path(out_dir: Path, shard: str, resume: Optional[Path], start_epoch: int) -> Path:
+    """Return a non-destructive history file path, validating any existing history on resume."""
+    base_hist = out_dir / f"{shard}_history.json"
+    if resume is None or not (base_hist.exists() or base_hist.is_symlink()):
+        return base_hist
+    try:
+        raw = base_hist.read_text(encoding="utf-8")
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Existing history file {base_hist} could not be read or parsed as JSON ({exc}). "
+            "Fix or move it before resuming."
+        ) from exc
+    if not isinstance(parsed, list):
+        raise ValueError(
+            f"Existing history file {base_hist} must contain a JSON list (got {type(parsed).__name__}). "
+            "Fix or move it before resuming."
+        )
+    # Preserve prior history intact to avoid duplicate epochs / ambiguous lineage on resume
+    seq = 1
+    while True:
+        cand = out_dir / f"{shard}_history_resume_ep{start_epoch}_{seq}.json"
+        if not (cand.exists() or cand.is_symlink()):
+            return cand
+        seq += 1
+
+
+def make_lr_lambda(total_epochs: int, warmup_epochs: int = 0, min_ratio: float = 0.05):
+    """Linear warmup from 0.1x -> 1.0x followed by cosine decay to min_ratio."""
+    total = max(1, int(total_epochs))
+    warmup = max(0, min(int(warmup_epochs), total - 1))
+
+    def _lr_factor(epoch_idx: int) -> float:
+        if warmup > 0 and epoch_idx < warmup:
+            return 0.1 + 0.9 * (epoch_idx / warmup)
+        if total <= warmup + 1:
+            return 1.0
+        progress = min(1.0, max(0.0, (epoch_idx - warmup) / (total - warmup - 1)))
+        return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
+
+    return _lr_factor
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     arm_parent_exit_watchdog()
     parser = argparse.ArgumentParser(description="Train 1:1 tile DST MapUNet.")
     parser.add_argument("--shard", choices=("surface", "caves"), required=True)
     parser.add_argument("--dataset-dir", type=Path, default=DEFAULT_DATASET_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_MODEL_DIR)
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=1.5e-3)
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--resume", type=Path, default=None, help="Existing .pt checkpoint to warm-start/resume from.")
+    parser.add_argument("--epochs", type=_positive_int, default=30)
+    parser.add_argument("--batch-size", type=_positive_int, default=8)
+    parser.add_argument(
+        "--grad-accum",
+        type=_positive_int,
+        default=1,
+        help="Micro-batches per optimizer step (effective batch size = batch_size * grad_accum).",
+    )
+    parser.add_argument("--lr", type=_positive_float, default=1.5e-3)
+    parser.add_argument("--warmup-epochs", type=_non_negative_int, default=0)
+    parser.add_argument("--workers", type=_non_negative_int, default=4)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-bf16", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Fast 2-epoch smoke run.")
@@ -325,7 +415,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.batch_size = min(args.batch_size, 4)
 
     device = select_device(args.device)
-    use_bf16 = (not args.no_bf16) and device.type in ("mps", "cuda")
+    _configure_cuda_device(device)
+    use_bf16 = (not args.no_bf16) and supports_bf16(device)
     spec = get_shard_spec(args.shard)
 
     train_ds = DSTMapDataset(train_paths, args.shard, augment=True, poi_obs_dropout=0.25)
@@ -350,33 +441,74 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     smoother = PoiTargetSmoother(spec.poi_sigmas).to(device)
-    model = MapUNet(
-        cont_channels=train_ds.cont_channels,
-        num_biomes=len(spec.biomes),
-        num_pois=len(spec.pois),
-    ).to(device)
+    start_epoch = 0
+    best_val = float("inf")
+    if args.resume is not None:
+        model, prev_ckpt = load_checkpoint(args.resume, device=device, expected_shard=args.shard)
+        start_epoch = int(prev_ckpt.get("epoch", 0))
+        hist_path = _resolve_history_path(out_dir, args.shard, args.resume, start_epoch)
+        init_val = evaluate_fog_metrics(model, val_loader, device, args.shard, smoother, use_bf16=use_bf16)
+        init_val_loss = init_val["val_loss"]
+        if not math.isfinite(init_val_loss):
+            raise RuntimeError(
+                f"Resumed checkpoint {args.resume} (epoch={start_epoch}) produced nonfinite baseline "
+                f"validation loss ({init_val_loss}); aborting to preserve existing checkpoint and history."
+            )
+        best_val = float(init_val_loss)
+        init_peaks = " ".join(
+            f"{k.replace('peak_dist_poi_', '')}={v:.1f}t"
+            for k, v in init_val.items()
+            if k.startswith("peak_dist_")
+        )
+        print(
+            f"[{args.shard}] Resumed from {args.resume} (epoch={start_epoch}) | "
+            f"baseline val={best_val:.4f} fog_mIoU={init_val['fog_biome_miou']:.3f} {init_peaks}",
+            flush=True,
+        )
+    else:
+        model = MapUNet(
+            cont_channels=train_ds.cont_channels,
+            num_biomes=len(spec.biomes),
+            num_pois=len(spec.pois),
+        ).to(device)
+        hist_path = _resolve_history_path(out_dir, args.shard, None, start_epoch)
+    eff_bs = args.batch_size * args.grad_accum
     print(
         f"[{args.shard}] MapUNet params={count_parameters(model):,} | "
         f"device={device} bf16={use_bf16} | train={len(train_ds)} val={len(val_ds)} | "
-        f"epochs={args.epochs} bs={args.batch_size}",
+        f"epochs={args.epochs} (start={start_epoch}) bs={args.batch_size}x{args.grad_accum} (eff={eff_bs}) "
+        f"lr={args.lr:.2e} warmup={args.warmup_epochs} history={hist_path.name}",
         flush=True,
     )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1), eta_min=args.lr * 0.05)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lr_lambda=make_lr_lambda(args.epochs, args.warmup_epochs, min_ratio=0.05)
+    )
 
-    best_val = float("inf")
     saved_any = False
+    saw_finite_val = False
     ckpt_path = out_dir / f"{args.shard}_unet.pt"
-    history: List[Dict[str, float]] = []
+    history: List[Dict[str, object]] = []
 
-    for epoch in range(1, args.epochs + 1):
+    num_batches = len(train_loader)
+    if num_batches == 0:
+        raise ValueError(f"Train DataLoader produced 0 batches (train={len(train_ds)}, bs={args.batch_size}).")
+
+    for run_ep in range(1, args.epochs + 1):
+        global_epoch = start_epoch + run_ep
+        lr_used = float(optimizer.param_groups[0]["lr"])
         t0 = time.monotonic()
         model.train()
         running = {"total": 0.0, "biome_bce": 0.0, "biome_dice": 0.0, "poi_focal": 0.0}
         n_steps = 0
+        window_steps = 1
 
-        for batch in train_loader:
+        for b_idx, batch in enumerate(train_loader):
+            if b_idx % args.grad_accum == 0:
+                optimizer.zero_grad(set_to_none=True)
+                window_steps = min(args.grad_accum, num_batches - b_idx)
+
             tv = batch["tile_vocab"].to(device)
             cf = batch["cont_feats"].to(device)
             bt = batch["biome_target"].to(device)
@@ -384,7 +516,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vm = batch["valid_mask"].to(device)
             rm = batch["revealed_mask"].to(device)
 
-            optimizer.zero_grad(set_to_none=True)
             if use_bf16:
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                     b_logits, p_logits = model(tv, cf)
@@ -394,13 +525,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 loss, parts = compute_loss(b_logits, p_logits, bt, pt, vm, rm)
 
             if not torch.isfinite(loss):
-                raise RuntimeError(f"Nonfinite training loss encountered at epoch {epoch}: {loss.item()}")
-            loss.backward()
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            if not torch.isfinite(grad_norm):
                 optimizer.zero_grad(set_to_none=True)
-                raise RuntimeError(f"Nonfinite gradient norm encountered at epoch {epoch}: {grad_norm.item()}")
-            optimizer.step()
+                raise RuntimeError(f"Nonfinite training loss encountered at epoch {global_epoch}: {loss.item()}")
+            (loss / window_steps).backward()
+
+            is_window_end = ((b_idx + 1) % args.grad_accum == 0) or ((b_idx + 1) == num_batches)
+            if is_window_end:
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                if not torch.isfinite(grad_norm):
+                    optimizer.zero_grad(set_to_none=True)
+                    raise RuntimeError(f"Nonfinite gradient norm encountered at epoch {global_epoch}: {grad_norm.item()}")
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
             for k, v in parts.items():
                 running[k] += v
@@ -411,32 +547,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         val_metrics = evaluate_fog_metrics(model, val_loader, device, args.shard, smoother, use_bf16=use_bf16)
         dt = time.monotonic() - t0
 
-        row = {"epoch": epoch, "lr": float(scheduler.get_last_lr()[0]), "sec": round(dt, 1), **train_avg, **val_metrics}
-        history.append(row)
         peak_summary = " ".join(
             f"{k.replace('peak_dist_poi_', '')}={v:.1f}t"
             for k, v in val_metrics.items()
             if k.startswith("peak_dist_")
         )
         print(
-            f"[{args.shard}] ep {epoch:02d}/{args.epochs} ({dt:.1f}s) "
-            f"train={train_avg['total']:.4f} val={val_metrics['val_loss']:.4f} "
+            f"[{args.shard}] ep {global_epoch:02d} ({run_ep:02d}/{args.epochs}, {dt:.1f}s) "
+            f"lr={lr_used:.2e} train={train_avg['total']:.4f} val={val_metrics['val_loss']:.4f} "
             f"fog_mIoU={val_metrics['fog_biome_miou']:.3f} {peak_summary}",
             flush=True,
         )
 
         val_loss = val_metrics["val_loss"]
-        if math.isfinite(val_loss) and val_loss < best_val:
+        if not math.isfinite(val_loss):
+            raise RuntimeError(f"Nonfinite validation loss encountered at epoch {global_epoch}: {val_loss}")
+        saw_finite_val = True
+        if val_loss < best_val:
             best_val = val_loss
-            save_checkpoint(ckpt_path, model, args.shard, epoch, val_metrics)
+            save_checkpoint(ckpt_path, model, args.shard, global_epoch, val_metrics)
             saved_any = True
 
-    if not saved_any:
+        row: Dict[str, object] = _sanitize_history_row(
+            {"epoch": global_epoch, "lr": lr_used, "sec": round(dt, 1), **train_avg, **val_metrics}
+        )
+        if args.resume is not None:
+            row["resumed_from"] = str(args.resume)
+            row["resumed_epoch"] = start_epoch
+        history.append(row)
+        # Persist strict JSON every epoch so long runs can be monitored live
+        hist_payload = json.dumps(history, indent=2, allow_nan=False) + "\n"
+        hist_path.parent.mkdir(parents=True, exist_ok=True)
+        hist_tmp = hist_path.with_suffix(".tmp.json")
+        hist_tmp.write_text(hist_payload, encoding="utf-8")
+        hist_tmp.replace(hist_path)
+
+    if not saw_finite_val or (args.resume is None and not saved_any):
         raise RuntimeError(f"Training completed without producing a finite validation checkpoint for {args.shard!r}.")
-    hist_path = out_dir / f"{args.shard}_history.json"
-    hist_path.parent.mkdir(parents=True, exist_ok=True)
-    hist_path.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
-    print(f"[{args.shard}] Best val_loss={best_val:.4f} saved to {ckpt_path}")
+    if saved_any:
+        print(f"[{args.shard}] Best val_loss={best_val:.4f} saved to {ckpt_path}")
+    else:
+        print(f"[{args.shard}] Finished without beating resumed best val_loss={best_val:.4f} (kept prior checkpoint).")
     return 0
 
 

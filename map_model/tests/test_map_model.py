@@ -47,7 +47,7 @@ from map_model.frontier_planner import (
     reconstruct_path,
     render_prediction_preview,
 )
-from map_model.parse_save import _parse_entities
+from map_model.parse_save import ParsedMap, _parse_entities, save_parsed_map
 from map_model.serve import MAX_FRONTIERS, MAX_TARGETS, MapPredictionEngine, make_handler
 from map_model.taxonomy import (
     CAVES_BIOMES,
@@ -55,12 +55,22 @@ from map_model.taxonomy import (
     PAD_SIZE,
     SURFACE_BIOMES,
     SURFACE_POIS,
+    TAXONOMY_HASH,
     get_shard_spec,
     resolve_target_alias,
     tile_to_world,
     world_to_tile,
 )
-from map_model.train import load_checkpoint, save_checkpoint
+from map_model.train import (
+    _configure_cuda_device,
+    compute_loss,
+    load_checkpoint,
+    main as train_main,
+    make_lr_lambda,
+    save_checkpoint,
+    select_device,
+    supports_bf16 as train_supports_bf16,
+)
 from map_model.unet import MapUNet
 
 
@@ -195,6 +205,328 @@ class TestMapModel(unittest.TestCase):
             save_checkpoint(bad_ckpt, bad_model, "surface", 1, {"val_loss": 1.0})
             with self.assertRaisesRegex(ValueError, "model_config dimensions mismatch"):
                 load_checkpoint(bad_ckpt, device="cpu", expected_shard="surface")
+
+        # Verify warmup + cosine LR schedule helper (train.py)
+        fn = make_lr_lambda(total_epochs=40, warmup_epochs=2, min_ratio=0.05)
+        self.assertAlmostEqual(fn(0), 0.10, places=6)
+        self.assertAlmostEqual(fn(1), 0.55, places=6)
+        self.assertAlmostEqual(fn(2), 1.00, places=6)
+        self.assertAlmostEqual(fn(39), 0.05, places=6)
+        fn_nowarm = make_lr_lambda(total_epochs=10, warmup_epochs=0, min_ratio=0.05)
+        self.assertAlmostEqual(fn_nowarm(0), 1.00, places=6)
+        self.assertAlmostEqual(fn_nowarm(9), 0.05, places=6)
+
+        # CUDA device configuration must NOT call torch.cuda.set_device on indexless auto/'cuda' (F-001)
+        with mock.patch("torch.backends.mps.is_available", return_value=False), mock.patch(
+            "torch.cuda.is_available", return_value=True
+        ):
+            auto_cuda = select_device("auto")
+            explicit_cuda = select_device("cuda")
+            indexed_cuda = select_device("cuda:1")
+        self.assertEqual(auto_cuda, torch.device("cuda"))
+        self.assertIsNone(auto_cuda.index)
+        self.assertEqual(explicit_cuda, torch.device("cuda"))
+        self.assertIsNone(explicit_cuda.index)
+        self.assertEqual(indexed_cuda, torch.device("cuda:1"))
+        self.assertEqual(indexed_cuda.index, 1)
+
+        # Real PyTorch call (no mock on set_device) proves indexless auto/'cuda' never raises ValueError
+        _configure_cuda_device(torch.device("cpu"))
+        _configure_cuda_device(auto_cuda)
+        _configure_cuda_device(explicit_cuda)
+
+        set_dev_calls: list[torch.device] = []
+        with mock.patch("torch.cuda.set_device", side_effect=lambda d: set_dev_calls.append(d)):
+            _configure_cuda_device(torch.device("cpu"))
+            _configure_cuda_device(auto_cuda)
+            _configure_cuda_device(explicit_cuda)
+            _configure_cuda_device(indexed_cuda)
+        self.assertEqual(set_dev_calls, [torch.device("cuda:1")])
+
+        # Verify supports_bf16 handles auto-selected CUDA, 'cuda', and 'cuda:1' cleanly
+        seen_cuda_devs: list[torch.device] = []
+
+        @contextlib.contextmanager
+        def _fake_train_cuda_ctx(dev):
+            seen_cuda_devs.append(dev)
+            yield
+
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+            "torch.cuda.device", side_effect=_fake_train_cuda_ctx
+        ), mock.patch("torch.cuda.is_bf16_supported", return_value=True):
+            self.assertTrue(train_supports_bf16(auto_cuda))
+            self.assertTrue(train_supports_bf16(explicit_cuda))
+            self.assertTrue(train_supports_bf16(indexed_cuda))
+        self.assertEqual(seen_cuda_devs, [auto_cuda, explicit_cuda, indexed_cuda])
+
+        # CLI argument validation rejects non-positive grad-accum / lr / epochs
+        for bad_args in (
+            ["--shard", "caves", "--grad-accum", "0"],
+            ["--shard", "caves", "--lr", "0"],
+            ["--shard", "caves", "--epochs", "0"],
+            ["--shard", "caves", "--warmup-epochs", "-1"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                train_main(bad_args)
+
+        # End-to-end CPU check of --grad-accum (exact step count & partial-window scaling),
+        # --resume (improved & unimproved checkpoint preservation), in-place history preservation,
+        # and malformed/non-list history rejection (F-002, F-003, F-004).
+        spec_c = get_shard_spec("caves")
+        with tempfile.TemporaryDirectory() as td:
+            ds_dir = Path(td) / "ds"
+            out_dir = Path(td) / "out"
+            caves_dir = ds_dir / "caves"
+            caves_dir.mkdir(parents=True)
+            names = []
+            for idx in range(5):
+                pm = ParsedMap(
+                    shard="caves",
+                    width=64,
+                    height=64,
+                    tiles=np.full((64, 64), 13, dtype=np.uint16),
+                    roads=np.zeros((64, 64), dtype=np.uint8),
+                    biomes=np.zeros((len(spec_c.biomes), 64, 64), dtype=np.uint8),
+                    poi_coords=np.array([[0, 32, 32]], dtype=np.int16),
+                    spawn_tiles=np.array([[32, 32]], dtype=np.int16),
+                )
+                pm.biomes[0, 16:48, 16:48] = 1
+                fname = f"map_{idx:05d}.npz"
+                save_parsed_map(pm, caves_dir / fname)
+                names.append(fname)
+            (ds_dir / "splits.json").write_text(
+                json.dumps({
+                    "taxonomy_hash": TAXONOMY_HASH,
+                    "caves": {"train": names[:3], "val": names[3:4], "test": names[4:]},
+                }),
+                encoding="utf-8",
+            )
+            orig_unet = MapUNet
+
+            def _tiny_unet(**kw):
+                kw["channels"] = (8, 8, 8, 8, 8)
+                kw["bottleneck_layers"] = 1
+                return orig_unet(**kw)
+
+            # 1. Verify exact 2 optimizer steps and partial-window [2, 1] gradient scaling on 3 micro-batches
+            step_calls: list[int] = []
+            orig_step = torch.optim.AdamW.step
+            orig_compute_loss = compute_loss
+            backward_scales: list[float] = []
+            raw_losses: list[float] = []
+
+            def _tracked_step(opt, *a, **k):
+                step_calls.append(1)
+                return orig_step(opt, *a, **k)
+
+            def _tracked_loss(*a, **k):
+                loss, parts = orig_compute_loss(*a, **k)
+                raw_losses.append(float(loss.detach().item()))
+                return loss, parts
+
+            orig_backward = torch.Tensor.backward
+
+            def _tracked_backward(self_t, *a, **k):
+                if raw_losses:
+                    backward_scales.append(float(self_t.detach().item()) / max(raw_losses[-1], 1e-12))
+                return orig_backward(self_t, *a, **k)
+
+            with mock.patch("map_model.train.MapUNet", side_effect=_tiny_unet), mock.patch(
+                "map_model.train.PAD_SIZE", 64
+            ), mock.patch("map_model.fog_sim.PAD_SIZE", 64):
+                with mock.patch.object(torch.optim.AdamW, "step", _tracked_step), mock.patch(
+                    "map_model.train.compute_loss", side_effect=_tracked_loss
+                ), mock.patch.object(torch.Tensor, "backward", _tracked_backward), contextlib.redirect_stdout(
+                    io.StringIO()
+                ):
+                    rc1 = train_main([
+                        "--shard", "caves",
+                        "--dataset-dir", str(ds_dir),
+                        "--out-dir", str(out_dir),
+                        "--epochs", "1",
+                        "--batch-size", "1",
+                        "--grad-accum", "2",  # 3 micro-batches -> windows of [2, 1]
+                        "--workers", "0",
+                        "--device", "cpu",
+                        "--no-bf16",
+                    ])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(len(step_calls), 2, "3 micro-batches with grad-accum=2 must perform 2 optimizer steps")
+                self.assertEqual(len(backward_scales), 3)
+                self.assertAlmostEqual(backward_scales[0], 0.5, places=5)
+                self.assertAlmostEqual(backward_scales[1], 0.5, places=5)
+                self.assertAlmostEqual(backward_scales[2], 1.0, places=5)
+
+                ckpt_file = out_dir / "caves_unet.pt"
+                self.assertTrue(ckpt_file.is_file())
+
+                # 2. In-place resume where prior best ckpt (epoch 7) predates final history row (epoch 10):
+                #    unimproved val_loss MUST preserve prior checkpoint AND preserve prior history untouched (F-002, F-004).
+                loaded_m, _ = load_checkpoint(ckpt_file, device="cpu", expected_shard="caves")
+                save_checkpoint(ckpt_file, loaded_m, "caves", 7, {"val_loss": 0.50, "fog_biome_miou": 0.12})
+                ep7_bytes = ckpt_file.read_bytes()
+                prior_hist_payload = json.dumps([{"epoch": e, "val_loss": 0.55} for e in range(1, 11)]) + "\n"
+                (out_dir / "caves_history.json").write_text(prior_hist_payload, encoding="utf-8")
+
+                unimproved_vals = iter([
+                    {"val_loss": 0.50, "fog_biome_miou": 0.12},  # baseline
+                    {"val_loss": 0.65, "fog_biome_miou": 0.11},  # epoch 8 (worse -> do NOT overwrite ckpt)
+                ])
+                with mock.patch(
+                    "map_model.train.evaluate_fog_metrics", side_effect=lambda *a, **k: next(unimproved_vals)
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    rc_unimp = train_main([
+                        "--shard", "caves",
+                        "--dataset-dir", str(ds_dir),
+                        "--out-dir", str(out_dir),
+                        "--resume", str(ckpt_file),
+                        "--epochs", "1",
+                        "--batch-size", "1",
+                        "--grad-accum", "2",
+                        "--warmup-epochs", "1",
+                        "--workers", "0",
+                        "--device", "cpu",
+                        "--no-bf16",
+                    ])
+                self.assertEqual(rc_unimp, 0)
+                self.assertEqual(ckpt_file.read_bytes(), ep7_bytes, "unimproved resume must keep prior best checkpoint")
+                self.assertEqual((out_dir / "caves_history.json").read_text(encoding="utf-8"), prior_hist_payload)
+                resume_hist_path = out_dir / "caves_history_resume_ep7_1.json"
+                self.assertTrue(resume_hist_path.is_file())
+                resume_hist = json.loads(resume_hist_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(resume_hist), 1)
+                self.assertEqual(resume_hist[0]["epoch"], 8)
+                self.assertEqual(resume_hist[0]["resumed_epoch"], 7)
+
+                # 3. Improved resume updates checkpoint to epoch 8 and creates next non-colliding history file
+                improved_vals = iter([
+                    {"val_loss": 0.50, "fog_biome_miou": 0.12},  # baseline
+                    {"val_loss": 0.42, "fog_biome_miou": 0.15},  # epoch 8 (better -> overwrite ckpt)
+                ])
+                with mock.patch(
+                    "map_model.train.evaluate_fog_metrics", side_effect=lambda *a, **k: next(improved_vals)
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    rc_imp = train_main([
+                        "--shard", "caves",
+                        "--dataset-dir", str(ds_dir),
+                        "--out-dir", str(out_dir),
+                        "--resume", str(ckpt_file),
+                        "--epochs", "1",
+                        "--batch-size", "1",
+                        "--grad-accum", "2",
+                        "--workers", "0",
+                        "--device", "cpu",
+                        "--no-bf16",
+                    ])
+                self.assertEqual(rc_imp, 0)
+                _, updated_ckpt = load_checkpoint(ckpt_file, device="cpu", expected_shard="caves")
+                self.assertEqual(updated_ckpt["epoch"], 8)
+                self.assertTrue((out_dir / "caves_history_resume_ep7_2.json").is_file())
+
+                # 4. Malformed JSON, non-standard NaN JSON, and non-list history files MUST raise actionable ValueError (F-003)
+                for idx_bad, bad_content in enumerate((
+                    "{not valid json",
+                    json.dumps({"not": "a list"}),
+                    '[{"epoch": 1, "val_loss": NaN}]',
+                )):
+                    bad_dir = Path(td) / f"bad_{idx_bad}"
+                    bad_dir.mkdir()
+                    bad_hist = bad_dir / "caves_history.json"
+                    bad_hist.write_text(bad_content, encoding="utf-8")
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(ValueError, "caves_history.json"):
+                            train_main([
+                                "--shard", "caves",
+                                "--dataset-dir", str(ds_dir),
+                                "--out-dir", str(bad_dir),
+                                "--resume", str(ckpt_file),
+                                "--epochs", "1",
+                                "--batch-size", "1",
+                                "--workers", "0",
+                                "--device", "cpu",
+                                "--no-bf16",
+                            ])
+                    self.assertEqual(bad_hist.read_text(encoding="utf-8"), bad_content)
+
+                # 5. Fresh run with nonfinite validation loss on epoch 1 MUST fail without overwriting prior history (F-005)
+                for idx_nf, bad_val in enumerate((float("nan"), float("inf"), float("-inf"))):
+                    nf_dir = Path(td) / f"nonfinite_val_{idx_nf}"
+                    nf_dir.mkdir()
+                    nf_hist = nf_dir / "caves_history.json"
+                    nf_hist.write_text(prior_hist_payload, encoding="utf-8")
+                    with mock.patch(
+                        "map_model.train.evaluate_fog_metrics",
+                        return_value={"val_loss": bad_val, "fog_biome_miou": float("nan")},
+                    ), contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(RuntimeError, "Nonfinite validation loss"):
+                            train_main([
+                                "--shard", "caves",
+                                "--dataset-dir", str(ds_dir),
+                                "--out-dir", str(nf_dir),
+                                "--epochs", "1",
+                                "--batch-size", "1",
+                                "--workers", "0",
+                                "--device", "cpu",
+                                "--no-bf16",
+                            ])
+                    self.assertEqual(nf_hist.read_text(encoding="utf-8"), prior_hist_payload)
+                    self.assertFalse((nf_dir / "caves_history.tmp.json").exists())
+
+                # 6. Unavailable secondary metric (NaN fog_biome_miou) with finite val_loss serializes as strict JSON null (F-005)
+                null_dir = Path(td) / "nan_miou"
+                with mock.patch(
+                    "map_model.train.evaluate_fog_metrics",
+                    return_value={"val_loss": 0.48, "fog_biome_miou": float("nan")},
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    rc_null = train_main([
+                        "--shard", "caves",
+                        "--dataset-dir", str(ds_dir),
+                        "--out-dir", str(null_dir),
+                        "--epochs", "1",
+                        "--batch-size", "1",
+                        "--workers", "0",
+                        "--device", "cpu",
+                        "--no-bf16",
+                    ])
+                self.assertEqual(rc_null, 0)
+                strict_rows = json.loads(
+                    (null_dir / "caves_history.json").read_text(encoding="utf-8"),
+                    parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-strict JSON: {c}")),
+                )
+                self.assertEqual(len(strict_rows), 1)
+                self.assertIsNone(strict_rows[0]["fog_biome_miou"])
+
+                # 7. Nonfinite resume baseline (NaN / +inf / -inf) MUST abort before training and preserve ckpt + history (F-006)
+                for idx_bl, bad_base in enumerate((float("nan"), float("inf"), float("-inf"))):
+                    bl_dir = Path(td) / f"bad_baseline_{idx_bl}"
+                    bl_dir.mkdir()
+                    bl_ckpt = bl_dir / "caves_unet.pt"
+                    bl_ckpt.write_bytes(ep7_bytes)
+                    bl_hist = bl_dir / "caves_history.json"
+                    bl_hist.write_text(prior_hist_payload, encoding="utf-8")
+                    bl_steps: list[int] = []
+                    with mock.patch(
+                        "map_model.train.evaluate_fog_metrics",
+                        return_value={"val_loss": bad_base, "fog_biome_miou": 0.12},
+                    ), mock.patch.object(
+                        torch.optim.AdamW, "step", lambda opt, *a, **k: bl_steps.append(1)
+                    ), contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(RuntimeError, "nonfinite baseline"):
+                            train_main([
+                                "--shard", "caves",
+                                "--dataset-dir", str(ds_dir),
+                                "--out-dir", str(bl_dir),
+                                "--resume", str(bl_ckpt),
+                                "--epochs", "1",
+                                "--batch-size", "1",
+                                "--workers", "0",
+                                "--device", "cpu",
+                                "--no-bf16",
+                            ])
+                    self.assertEqual(bl_steps, [], "training must not execute any optimizer step on nonfinite baseline")
+                    self.assertEqual(bl_ckpt.read_bytes(), ep7_bytes)
+                    self.assertEqual(bl_hist.read_text(encoding="utf-8"), prior_hist_payload)
+                    self.assertEqual(list(bl_dir.glob("caves_history_resume_*.json")), [])
 
     def test_geodesic_sealed_wall_and_partial_detour(self) -> None:
         h, w = 80, 80
