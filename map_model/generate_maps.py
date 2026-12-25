@@ -21,15 +21,25 @@ import os
 import queue
 import random
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
-from ._lifecycle import arm_parent_exit_watchdog
+from ._lifecycle import (
+    arm_parent_exit_watchdog,
+    is_shutting_down,
+    poll_child_process,
+    register_child_process,
+    request_shutdown,
+    stop_child_process,
+    terminate_registered_children,
+)
 from .parse_save import is_valid_map_file, parse_save_file, save_parsed_map
 from .taxonomy import PAD_SIZE, TAXONOMY_HASH, get_shard_spec
 
@@ -104,6 +114,8 @@ def generate_one_map(
     timeout_sec: float = 90.0,
 ) -> Tuple[bool, float, str]:
     """Generate a single DST map in an isolated temp dir, parse to `.npz`, and clean up."""
+    if is_shutting_down():
+        return False, 0.0, "shutdown requested"
     spec = get_shard_spec(shard)
     tmp_root = Path(tempfile.mkdtemp(prefix=f"_tmp_{spec.shard}_", dir=str(tmp_parent)))
     t0 = time.monotonic()
@@ -163,18 +175,22 @@ def generate_one_map(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
         )
+        register_child_process(proc)
 
         saved_file: Optional[Path] = None
         pattern = str(shard_dir / "save" / "session" / "*" / "000000*.meta")
         while time.monotonic() - t0 < timeout_sec:
+            if is_shutting_down():
+                break
             metas = glob.glob(pattern)
             if metas:
                 cand = Path(metas[0][:-5])
                 if cand.is_file() and cand.stat().st_size > 100_000:
                     saved_file = cand
                     break
-            if proc.poll() is not None:
+            if poll_child_process(proc) is not None:
                 metas = glob.glob(pattern)
                 if metas:
                     cand = Path(metas[0][:-5])
@@ -183,13 +199,9 @@ def generate_one_map(
                 break
             time.sleep(0.15)
 
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        stop_child_process(proc, graceful_timeout=0.0 if is_shutting_down() else 5.0)
+        if is_shutting_down():
+            return False, time.monotonic() - t0, "shutdown requested"
 
         if saved_file is None:
             return False, time.monotonic() - t0, "worldgen did not produce a save file"
@@ -202,9 +214,8 @@ def generate_one_map(
     except Exception as exc:
         return False, time.monotonic() - t0, f"error: {exc}"
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        if proc is not None:
+            stop_child_process(proc, graceful_timeout=0.0)
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
@@ -289,6 +300,8 @@ def generate_shard(
     failed = 0
 
     def _run_idx(idx: int) -> Tuple[int, bool, float, str]:
+        if is_shutting_down():
+            return idx, False, 0.0, "shutdown requested"
         slot = slot_pool.get()
         try:
             port = 11002 + slot
@@ -296,6 +309,8 @@ def generate_shard(
             dt = 0.0
             info = ""
             for _ in range(3):
+                if is_shutting_down():
+                    return idx, False, dt, "shutdown requested"
                 ok, dt, info = generate_one_map(dst_bin, out_path, dataset_dir, shard, port)
                 if ok:
                     return idx, True, dt, info
@@ -303,7 +318,8 @@ def generate_shard(
         finally:
             slot_pool.put(slot)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = [pool.submit(_run_idx, idx) for idx in todo]
         for fut in concurrent.futures.as_completed(futures):
             idx, ok, dt, info = fut.result()
@@ -322,44 +338,66 @@ def generate_shard(
                     f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
                     flush=True,
                 )
+    except BaseException:
+        request_shutdown()
+        terminate_registered_children()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
     return failed
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     arm_parent_exit_watchdog()
-    parser = argparse.ArgumentParser(description="Generate DST Overworld & Caves map dataset.")
-    parser.add_argument("--shard", choices=("surface", "caves", "both"), default="both")
-    parser.add_argument("--count", type=int, default=5000, help="Maps per shard.")
-    parser.add_argument("--workers", type=int, default=12, help="Parallel DST worldgen workers.")
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_DATASET_DIR)
-    parser.add_argument("--smoke", action="store_true", help="Generate 20 maps per shard for smoke verification.")
-    args = parser.parse_args(argv)
+    prev_handlers: Dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _raise_term(signum: int, _frame: object) -> None:
+            raise SystemExit(128 + signum)
 
-    count = 20 if args.smoke else args.count
-    if count < 3:
-        print(f"--count must be at least 3 (got {count}).", file=sys.stderr)
-        return 1
-    workers = min(args.workers, count)
-    dst_bin = resolve_dst_server_bin()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _raise_term)
     try:
-        with _host_port_lock():
-            total_failed = 0
-            shards = ("surface", "caves") if args.shard == "both" else (args.shard,)
-            for shard in shards:
-                total_failed += generate_shard(dst_bin, args.out_dir, shard, count, workers)
+        parser = argparse.ArgumentParser(description="Generate DST Overworld & Caves map dataset.")
+        parser.add_argument("--shard", choices=("surface", "caves", "both"), default="both")
+        parser.add_argument("--count", type=int, default=5000, help="Maps per shard.")
+        parser.add_argument("--workers", type=int, default=12, help="Parallel DST worldgen workers.")
+        parser.add_argument("--out-dir", type=Path, default=DEFAULT_DATASET_DIR)
+        parser.add_argument("--smoke", action="store_true", help="Generate 20 maps per shard for smoke verification.")
+        args = parser.parse_args(argv)
 
-            if total_failed > 0:
-                print(f"Generation incomplete: {total_failed} map(s) failed after retries.", file=sys.stderr)
-                return 1
+        count = 20 if args.smoke else args.count
+        if count < 3:
+            print(f"--count must be at least 3 (got {count}).", file=sys.stderr)
+            return 1
+        workers = min(args.workers, count)
+        dst_bin = resolve_dst_server_bin()
+        args.out_dir.mkdir(parents=True, exist_ok=True)
 
-            splits_path = write_splits(args.out_dir, required_shards=shards)
-            print(f"Wrote splits manifest to {splits_path}")
-            return 0
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
+        try:
+            with _host_port_lock():
+                total_failed = 0
+                shards = ("surface", "caves") if args.shard == "both" else (args.shard,)
+                for shard in shards:
+                    total_failed += generate_shard(dst_bin, args.out_dir, shard, count, workers)
+
+                if total_failed > 0:
+                    print(f"Generation incomplete: {total_failed} map(s) failed after retries.", file=sys.stderr)
+                    return 1
+
+                splits_path = write_splits(args.out_dir, required_shards=shards)
+                print(f"Wrote splits manifest to {splits_path}")
+                return 0
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    finally:
+        terminate_registered_children()
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

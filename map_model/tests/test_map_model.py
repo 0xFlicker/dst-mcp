@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import io
 import json
 import math
+import os
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,7 +22,14 @@ from unittest import mock
 import numpy as np
 import torch
 
-from map_model._lifecycle import arm_parent_exit_watchdog
+from map_model._lifecycle import (
+    _JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    _reset_shutdown_state,
+    arm_parent_exit_watchdog,
+    register_child_process,
+    request_shutdown,
+    stop_child_process,
+)
 from map_model.eval_travel import _build_arg_parser, _supports_bf16
 from map_model.generate_maps import resolve_dst_server_bin
 
@@ -472,18 +484,183 @@ class TestMapModel(unittest.TestCase):
         # Windows launcher-exit watchdog interrupts and forces exit when parent handle signals (F-501)
         events = []
         done = threading.Event()
-        with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": "999999"}, clear=False):
-            t = arm_parent_exit_watchdog(
-                grace_sec=0.0,
-                _wait_fn=lambda pid: (events.append(("wait", pid)) or True),
-                _interrupt_fn=lambda: events.append(("interrupt",)),
-                _force_exit_fn=lambda code: (events.append(("exit", code)), done.set()),
+        try:
+            with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": "999999"}, clear=False):
+                t = arm_parent_exit_watchdog(
+                    grace_sec=0.0,
+                    _wait_fn=lambda pid: (events.append(("wait", pid)) or True),
+                    _interrupt_fn=lambda: events.append(("interrupt",)),
+                    _force_exit_fn=lambda code: (events.append(("exit", code)), done.set()),
+                )
+                self.assertIsNotNone(t)
+                self.assertTrue(done.wait(timeout=2.0))
+            self.assertEqual(events, [("wait", 999999), ("interrupt",), ("exit", 1)])
+            with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": ""}, clear=False):
+                self.assertIsNone(arm_parent_exit_watchdog(_wait_fn=lambda _pid: True))
+        finally:
+            _reset_shutdown_state()
+
+    def test_watchdog_forced_exit_terminates_threaded_grandchild(self) -> None:
+        # Verify Win32 Job Object struct matches exact Win32 ABI size (144B x64 / 112B x86)
+        expected_job_size = 144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112
+        self.assertEqual(ctypes.sizeof(_JOBOBJECT_EXTENDED_LIMIT_INFORMATION), expected_job_size)
+
+        # Registering a new child once shutdown is active must immediately kill & reap it
+        dummy = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(15)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+        )
+        try:
+            request_shutdown()
+            with self.assertRaisesRegex(RuntimeError, "shutdown"):
+                register_child_process(dummy)
+            self.assertIsNotNone(dummy.poll(), "child spawned during shutdown must be terminated immediately")
+        finally:
+            stop_child_process(dummy, graceful_timeout=0.0)
+            _reset_shutdown_state()
+
+        # Reproduce forced watchdog os._exit(1) while generate_one_map runs in a ThreadPoolExecutor:
+        # the spawned dummy grandchild must be terminated instead of orphaned (F-511).
+        repo_root = Path(__file__).resolve().parents[2]
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+
+        conns: list[socket.socket] = []
+        worker: subprocess.Popen | None = None
+        gc_pid: int | None = None
+
+        worker_code = r"""
+import concurrent.futures, os, socket, subprocess, sys, tempfile
+from pathlib import Path
+import map_model.generate_maps as gm
+from map_model._lifecycle import arm_parent_exit_watchdog
+
+port = int(sys.argv[1])
+wsock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+wsock.sendall(b"WORKER_READY\n")
+
+gc_code = "\n".join([
+    "import os, socket, sys",
+    "s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5.0)",
+    "s.sendall(('GRANDCHILD_PID:' + str(os.getpid()) + chr(10)).encode())",
+    "s.settimeout(20.0)",
+    "try:",
+    "    s.recv(1)",
+    "except OSError:",
+    "    pass",
+    "s.close()",
+])
+
+orig_popen = gm.subprocess.Popen
+def _fake_popen(_cmd, **_kwargs):
+    return orig_popen(
+        [sys.executable, "-c", gc_code, str(port)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=(os.name != "nt"),
+    )
+
+gm.subprocess.Popen = _fake_popen
+# Force generate_one_map to stay active inside ThreadPoolExecutor so the watchdog's
+# grace timer expires and triggers the real os._exit(1) path.
+gm.is_shutting_down = lambda: False
+
+os.environ["DST_MAP_LAUNCHER_PID"] = "999999"
+arm_parent_exit_watchdog(
+    grace_sec=0.05,
+    _wait_fn=lambda _pid: bool(wsock.recv(16)),
+)
+
+with tempfile.TemporaryDirectory() as td:
+    td_path = Path(td)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(
+            gm.generate_one_map,
+            Path(sys.executable),
+            td_path / "out.npz",
+            td_path,
+            "surface",
+            11002,
+            30.0,
+        )
+        fut.result()
+"""
+
+        def _read_line(conn: socket.socket) -> str:
+            buf = b""
+            while b"\n" not in buf:
+                chunk = conn.recv(256)
+                if not chunk:
+                    break
+                buf += chunk
+            return buf.decode("utf-8", errors="replace").splitlines()[0].strip() if buf else ""
+
+        try:
+            worker = subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(port)],
+                cwd=str(repo_root),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-            self.assertIsNotNone(t)
-            self.assertTrue(done.wait(timeout=2.0))
-        self.assertEqual(events, [("wait", 999999), ("interrupt",), ("exit", 1)])
-        with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": ""}, clear=False):
-            self.assertIsNone(arm_parent_exit_watchdog(_wait_fn=lambda _pid: True))
+            worker_conn: socket.socket | None = None
+            gc_conn: socket.socket | None = None
+            for _ in range(2):
+                c, _ = srv.accept()
+                c.settimeout(5.0)
+                conns.append(c)
+                line = _read_line(c)
+                if line == "WORKER_READY":
+                    worker_conn = c
+                elif line.startswith("GRANDCHILD_PID:"):
+                    gc_pid = int(line.split(":", 1)[1])
+                    gc_conn = c
+                else:
+                    self.fail(f"Unexpected control line: {line!r}")
+
+            self.assertIsNotNone(worker_conn)
+            self.assertIsNotNone(gc_conn)
+            self.assertIsNotNone(gc_pid)
+            assert worker_conn is not None and gc_conn is not None and gc_pid is not None
+
+            # Trigger simulated parent-launcher exit -> watchdog must kill grandchild and os._exit(1)
+            worker_conn.sendall(b"EXIT\n")
+            rc = worker.wait(timeout=5.0)
+            self.assertEqual(rc, 1, f"expected watchdog os._exit(1), got {rc}")
+
+            # Grandchild's owned TCP socket must close promptly once terminated
+            gc_conn.settimeout(3.0)
+            eof = gc_conn.recv(1)
+            self.assertEqual(eof, b"", "dummy grandchild must terminate when watchdog forces worker exit")
+            if os.name != "nt":
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gc_pid, 0)
+        finally:
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+            if worker is not None:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait(timeout=2.0)
+                if worker.stdout:
+                    worker.stdout.close()
+                if worker.stderr:
+                    worker.stderr.close()
 
     def test_serve_bounds_reject_oversized_collections(self) -> None:
         with tempfile.TemporaryDirectory() as td:

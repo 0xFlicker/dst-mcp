@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_POI_WATCH, RevealedTileMap, MapPredictorClient, lookupFrontierBonus, resolveFindPoiSpec, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
@@ -426,6 +429,95 @@ test('map-python launcher propagates exit codes and forwards launcher terminatio
     proc.once('error', err => { clearTimeout(timer); reject(err); });
     proc.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
   });
+  const waitWithTimeout = (promise, timeoutMs, label) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`)), timeoutMs);
+    promise.then(
+      val => { clearTimeout(timer); resolve(val); },
+      err => { clearTimeout(timer); reject(err); },
+    );
+  });
+  const waitForPidDead = async (pid, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if (err?.code === 'ESRCH') return true;
+      }
+      await new Promise(r => setTimeout(r, 40));
+    }
+    return false;
+  };
+  const createControlServer = async () => {
+    const sockets = new Set();
+    const records = new Map();
+    const waiters = new Map();
+    const srv = net.createServer(sock => {
+      sockets.add(sock);
+      const closed = new Promise(resolve => sock.once('close', () => {
+        sockets.delete(sock);
+        resolve();
+      }));
+      let buf = '';
+      sock.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).replace(/\r$/, '');
+          buf = buf.slice(nl + 1);
+          const m = line.match(/^([A-Z_]+):([1-9]\d*)$/);
+          if (!m) continue;
+          const tag = m[1];
+          const pid = Number(m[2]);
+          if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+          const rec = { tag, pid, sock, closed };
+          records.set(tag, rec);
+          const w = waiters.get(tag);
+          if (w) {
+            waiters.delete(tag);
+            w(rec);
+          }
+        }
+      });
+    });
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', resolve);
+    });
+    const { port } = srv.address();
+    return {
+      port,
+      waitForRecord(tag, proc, stderrRef, timeoutMs = 5000) {
+        if (records.has(tag)) return Promise.resolve(records.get(tag));
+        return new Promise((resolve, reject) => {
+          const onExit = (code, signal) => {
+            cleanup();
+            reject(new Error(`Launcher exited early (code=${code}, signal=${signal}) before ${tag}; stderr=${stderrRef.text}`));
+          };
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${tag}; stderr=${stderrRef.text}`));
+          }, timeoutMs);
+          const cleanup = () => {
+            clearTimeout(timer);
+            waiters.delete(tag);
+            proc.off('exit', onExit);
+          };
+          waiters.set(tag, rec => {
+            cleanup();
+            resolve(rec);
+          });
+          proc.once('exit', onExit);
+        });
+      },
+      async closeAll() {
+        for (const s of sockets) {
+          try { s.destroy(); } catch {}
+        }
+        await new Promise(resolve => srv.close(() => resolve()));
+      },
+    };
+  };
 
   // 1. Ordinary non-zero exit code propagation (all platforms)
   const pCode = spawn(process.execPath, [launcher, '-e', 'process.exit(17)'], {
@@ -438,103 +530,176 @@ test('map-python launcher propagates exit codes and forwards launcher terminatio
   // 2. POSIX SIGTERM signal forwarding to child process (Windows TerminateProcess is non-catchable;
   // Windows orphan cleanup is enforced by map_model._lifecycle.arm_parent_exit_watchdog)
   if (process.platform !== 'win32') {
+    const ctl = await createControlServer();
+    const stderrRef = { text: '' };
+    const childScript = [
+      'const net = require("node:net");',
+      'const sock = net.connect(Number(process.env.TEST_CONTROL_PORT), "127.0.0.1", () => {',
+      '  sock.write("PID:" + process.pid + "\\n");',
+      '});',
+      'sock.on("end", () => process.exit(0));',
+      'sock.on("close", () => process.exit(0));',
+      'sock.on("error", () => process.exit(0));',
+      'setTimeout(() => process.exit(0), 15000);',
+    ].join(' ');
     const p = spawn(
       process.execPath,
-      [launcher, '-e', 'console.log("PID:" + process.pid); setInterval(() => {}, 1000);'],
-      { env: { ...process.env, DST_MAP_PYTHON: process.execPath }, stdio: ['ignore', 'pipe', 'pipe'] },
+      [launcher, '-e', childScript],
+      {
+        env: { ...process.env, DST_MAP_PYTHON: process.execPath, TEST_CONTROL_PORT: String(ctl.port) },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      },
     );
-    let childPid = null;
+    p.stderr.on('data', d => { stderrRef.text += d.toString('utf8'); });
     try {
-      childPid = await new Promise((resolve, reject) => {
-        let out = '';
-        const timer = setTimeout(() => reject(new Error(`Timed out waiting for child PID; got: ${out}`)), 5000);
-        p.stdout.on('data', chunk => {
-          out += chunk.toString();
-          const m = out.match(/PID:(\d+)/);
-          if (m) {
-            clearTimeout(timer);
-            resolve(Number(m[1]));
-          }
-        });
-        p.once('exit', code => {
-          clearTimeout(timer);
-          reject(new Error(`Launcher exited early (${code}) before printing child PID`));
-        });
-      });
+      const childRec = await ctl.waitForRecord('PID', p, stderrRef, 5000);
+      assert.ok(
+        childRec.pid !== process.pid && childRec.pid !== p.pid,
+        `expected distinct child PID, got ${childRec.pid}`,
+      );
 
       const termDone = waitExit(p, 5000);
       p.kill('SIGTERM');
       const res = await termDone;
       assert.ok(res.signal === 'SIGTERM' || res.code !== 0, `expected SIGTERM exit, got ${JSON.stringify(res)}`);
-      let alive = true;
-      try {
-        process.kill(childPid, 0);
-      } catch (err) {
-        if (err?.code === 'ESRCH') alive = false;
-      }
-      assert.equal(alive, false, `child process ${childPid} must not remain alive after launcher SIGTERM`);
+      await waitWithTimeout(childRec.closed, 2000, 'child control socket close after launcher SIGTERM');
+      const dead = await waitForPidDead(childRec.pid, 1500);
+      assert.equal(dead, true, `child process ${childRec.pid} must not remain alive after launcher SIGTERM`);
     } finally {
       if (p.exitCode === null && p.signalCode === null) {
         try { p.kill('SIGKILL'); } catch {}
       }
-      if (childPid != null) {
-        try { process.kill(childPid, 'SIGKILL'); } catch {}
-      }
+      // Closing the owned control socket triggers clean child exit if still alive (no raw-PID SIGKILL)
+      await ctl.closeAll();
     }
   } else {
-    // 3. Windows forced launcher termination triggers Python parent-exit watchdog
+    // 3. Windows forced launcher termination triggers Python parent-exit watchdog and grandchild cleanup
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const py = resolveMapPython();
-    const probe = spawn(py, ['-c', 'import map_model._lifecycle'], { cwd: repoRoot, stdio: 'ignore' });
-    const probeRes = await waitExit(probe, 5000).catch(() => ({ code: 1 }));
-    if (probeRes.code !== 0) {
-      t.diagnostic('Skipping Windows parent-exit watchdog subprocess check: Python interpreter unavailable');
+    const probe = spawn(py, ['-c', 'import sys; print("PY_OK")'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+    let probeOut = '';
+    let probeErr = '';
+    probe.stdout.on('data', d => { probeOut += d.toString('utf8'); });
+    probe.stderr.on('data', d => { probeErr += d.toString('utf8'); });
+    let probeRes;
+    try {
+      probeRes = await waitExit(probe, 5000);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        t.skip(`Skipping Windows parent-exit watchdog test: Python interpreter (${py}) not found`);
+        return;
+      }
+      throw err;
+    } finally {
+      if (probe.exitCode === null && probe.signalCode === null) {
+        try { probe.kill(); } catch {}
+      }
+    }
+    if (probeRes.code === 9009 || /Python was not found/i.test(probeErr)) {
+      t.skip(`Skipping Windows parent-exit watchdog test: Python interpreter (${py}) unavailable`);
       return;
     }
+    assert.equal(
+      probeRes.code,
+      0,
+      `Python interpreter probe failed unexpectedly (code=${probeRes.code}, stderr=${probeErr})`,
+    );
+    assert.ok(probeOut.includes('PY_OK'), `Python interpreter probe produced unexpected stdout: ${probeOut}`);
+
+    const ctl = await createControlServer();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-wd-'));
+    const markerFile = path.join(tmpDir, 'marker.txt');
+    const workerFile = path.join(tmpDir, 'worker.py');
+    const stderrRef = { text: '' };
+    const winWorkerScript = [
+      'import os, socket, subprocess, sys, threading, time',
+      'sys.path.insert(0, os.getcwd())',
+      'from map_model._lifecycle import arm_parent_exit_watchdog, register_child_process, stop_child_process',
+      'port = int(os.environ["TEST_CONTROL_PORT"])',
+      'marker = os.environ["TEST_MARKER_FILE"]',
+      'wsock = socket.create_connection(("127.0.0.1", port), timeout=5.0)',
+      'gc_code = "\\n".join([',
+      '    "import os, socket, sys",',
+      '    "s = socket.create_connection((\'127.0.0.1\', int(sys.argv[1])), timeout=5.0)",',
+      '    "s.sendall((\'GRANDCHILD_PID:\' + str(os.getpid()) + chr(10)).encode())",',
+      '    "s.settimeout(20.0)",',
+      '    "try:",',
+      '    "    s.recv(1)",',
+      '    "except OSError:",',
+      '    "    pass",',
+      '    "s.close()",',
+      '])',
+      'gc = None',
+      'def _on_ctl_close():',
+      '    try:',
+      '        wsock.recv(1)',
+      '    except OSError:',
+      '        pass',
+      '    if gc is not None:',
+      '        stop_child_process(gc, graceful_timeout=0.0)',
+      '    os._exit(0)',
+      'try:',
+      '    arm_parent_exit_watchdog(grace_sec=0.4)',
+      '    gc = subprocess.Popen([sys.executable, "-c", gc_code, str(port)], stdin=subprocess.DEVNULL)',
+      '    register_child_process(gc)',
+      '    threading.Thread(target=_on_ctl_close, daemon=True).start()',
+      '    wsock.sendall(("WORKER_PID:" + str(os.getpid()) + chr(10)).encode())',
+      '    deadline = time.monotonic() + 20.0',
+      '    while time.monotonic() < deadline:',
+      '        time.sleep(0.05)',
+      'except KeyboardInterrupt:',
+      '    with open(marker, "w", encoding="utf-8") as fh:',
+      '        fh.write("WATCHDOG_INTERRUPTED\\n")',
+      '        fh.flush()',
+      '    end = time.monotonic() + 5.0',
+      '    while time.monotonic() < end:',
+      '        time.sleep(0.05)',
+    ].join('\n');
+    fs.writeFileSync(workerFile, winWorkerScript, 'utf8');
     const p = spawn(
       process.execPath,
-      [launcher, '-c', 'import os, time; from map_model._lifecycle import arm_parent_exit_watchdog; arm_parent_exit_watchdog(grace_sec=0.1); print(f"PID:{os.getpid()}", flush=True); time.sleep(30)'],
-      { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] },
+      [launcher, workerFile],
+      {
+        env: { ...process.env, TEST_CONTROL_PORT: String(ctl.port), TEST_MARKER_FILE: markerFile },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      },
     );
-    let childPid = null;
+    p.stderr.on('data', d => { stderrRef.text += d.toString('utf8'); });
     try {
-      childPid = await new Promise((resolve, reject) => {
-        let out = '';
-        const timer = setTimeout(() => reject(new Error(`Timed out waiting for child PID; got: ${out}`)), 5000);
-        p.stdout.on('data', chunk => {
-          out += chunk.toString();
-          const m = out.match(/PID:(\d+)/);
-          if (m) {
-            clearTimeout(timer);
-            resolve(Number(m[1]));
-          }
-        });
-        p.once('exit', code => {
-          clearTimeout(timer);
-          reject(new Error(`Launcher exited early (${code}) before printing child PID`));
-        });
-      });
+      const [workerRec, gcRec] = await Promise.all([
+        ctl.waitForRecord('WORKER_PID', p, stderrRef, 5000),
+        ctl.waitForRecord('GRANDCHILD_PID', p, stderrRef, 5000),
+      ]);
+      assert.ok(workerRec.pid !== process.pid && workerRec.pid !== p.pid);
+      assert.ok(gcRec.pid !== process.pid && gcRec.pid !== p.pid && gcRec.pid !== workerRec.pid);
+
       const termDone = waitExit(p, 5000);
       p.kill();
       await termDone;
-      const deadline = Date.now() + 3000;
-      let alive = true;
-      while (Date.now() < deadline) {
-        try {
-          process.kill(childPid, 0);
-          await new Promise(r => setTimeout(r, 50));
-        } catch (err) {
-          if (err?.code === 'ESRCH') { alive = false; break; }
-        }
-      }
-      assert.equal(alive, false, `Windows Python child ${childPid} must exit after launcher termination`);
+
+      await waitWithTimeout(workerRec.closed, 4000, 'Windows Python worker socket close after launcher termination');
+      await waitWithTimeout(gcRec.closed, 4000, 'Windows dummy grandchild socket close after watchdog forced exit');
+      assert.equal(
+        fs.existsSync(markerFile) ? fs.readFileSync(markerFile, 'utf8').trim() : '',
+        'WATCHDOG_INTERRUPTED',
+        'worker exit must be driven by arm_parent_exit_watchdog interrupt rather than external process termination',
+      );
+      assert.equal(
+        await waitForPidDead(workerRec.pid, 2000),
+        true,
+        `Windows Python worker ${workerRec.pid} must exit after launcher termination`,
+      );
+      assert.equal(
+        await waitForPidDead(gcRec.pid, 2000),
+        true,
+        `Windows dummy grandchild ${gcRec.pid} must not survive watchdog forced exit`,
+      );
     } finally {
       if (p.exitCode === null && p.signalCode === null) {
         try { p.kill(); } catch {}
       }
-      if (childPid != null) {
-        try { process.kill(childPid, 'SIGKILL'); } catch {}
-      }
+      await ctl.closeAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 });
