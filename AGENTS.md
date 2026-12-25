@@ -92,6 +92,7 @@ This repository is **intentionally public**. The project controls a real Don't S
 ## Repository map
 
 - `mod/`: client-only Lua adapter. Polls localhost and uses DST's native lobby, replicas, action picker, locomotor, and RPCs.
+- `map_model/`: offline DST worldgen dataset generator, 1:1 tile Overworld & Caves MapUNets, geodesic expected-travel-time frontier ranker, and loopback PyTorch inference server (`127.0.0.1:8768`). See `docs/MAP_UNET.md`.
 - `src/bridge.mjs`: one active command, lifecycle/session tracking, stale-session rejection, completion and timeout state.
 - `src/server.mjs`: Streamable HTTP MCP endpoint and game exchange endpoint, both loopback-only on port 8766.
 - `scripts/call.mjs`: real MCP SDK client for inspection and command calls.

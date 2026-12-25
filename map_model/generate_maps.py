@@ -63,14 +63,23 @@ DEFAULT_DATASET_DIR = Path(__file__).resolve().parent.parent / ".local" / "map_d
 
 def resolve_dst_server_bin() -> Path:
     env_dir = os.environ.get("DST_GAME_DIR")
+    rel_candidates = (
+        "dontstarve_steam.app/Contents/MacOS/dontstarve_dedicated_server_nullrenderer",
+        "bin64/dontstarve_dedicated_server_nullrenderer_x64.exe",
+        "bin/dontstarve_dedicated_server_nullrenderer.exe",
+        "bin/dontstarve_dedicated_server_nullrenderer",
+    )
     if env_dir:
         base = Path(env_dir)
-        for rel in (
-            "dontstarve_steam.app/Contents/MacOS/dontstarve_dedicated_server_nullrenderer",
-            "bin64/dontstarve_dedicated_server_nullrenderer_x64.exe",
-            "bin/dontstarve_dedicated_server_nullrenderer",
-        ):
+        for rel in rel_candidates:
             cand = base / rel
+            if cand.is_file():
+                return cand
+    if os.name == "nt":
+        prog_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        win_base = prog_x86 / "Steam" / "steamapps" / "common" / "Don't Starve Together"
+        for rel in rel_candidates[1:]:
+            cand = win_base / rel
             if cand.is_file():
                 return cand
     if DEFAULT_DST_MAC.is_file():

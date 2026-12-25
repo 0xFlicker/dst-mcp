@@ -1,0 +1,134 @@
+# 1:1 Tile MapUNet: Biome & POI Prediction
+
+Predicts unrevealed biomes, landmarks, and resource locations for both **Overworld (`surface`)** and **Caves (`caves`)** strictly from Wilson's client-revealed fog-of-war minimap and witnessed POIs, then ranks reachable fog frontiers to minimize expected travel time.
+
+No hidden server state is ever exposed to the client or model.
+
+## Architecture & Taxonomy
+
+- **Two shard-specific 1:1 tile UNets** ([`map_model/unet.py`](../map_model/unet.py)): 9.76M-parameter 5-stage Residual UNet (`GroupNorm` + `SiLU`, learned tile vocabulary embedding, 2-layer 2D Transformer global-attention bottleneck, dual biome and POI heads).
+- **Exact native tile alignment (`PAD_SIZE = 512`, `TAXONOMY_HASH = 3ad1b680272899b5`):** Uses DST's native `GetTileCoordsAtPoint` transform (`floor(x/4 + 0.5 + W/2)`) with zero resampling or cropping across odd (`425`..`511`) and even (`454`..`512`) map grids.
+- **Overworld (`surface`) — 43 targets (17 biomes + 26 POIs):** Includes `biome_pig_king`, `poi_pigking`, `poi_pighouse`, `poi_pigtorch`, `poi_grass`, `poi_gold_rock` (`rock2` only), `poi_boulder_rock`, `poi_twigs` (incl. `twiggytree`), `poi_berrybush`, `poi_reeds`, `poi_beefalo`, `poi_spiderden`, `poi_tallbirdnest`, `poi_beehive`, `poi_walrus_camp`, `poi_cave_entrance`, `poi_wormhole`, `poi_clockworks`, `poi_moonbase`, `poi_glommer`, `poi_dragonfly`, `poi_oasis`, `poi_cactus`, `poi_gravestone`, `poi_resurrectionstone`, and all major biomes.
+- **Caves (`caves`) — 38 targets (18 biomes + 20 POIs):** Includes `poi_lightbulb`, `biome_mud`, `poi_glowberry`, `biome_ruins_all`, `biome_labyrinth`, `poi_ancient_altar`, `poi_ancient_guardian`, `poi_lichen`, `poi_cave_banana`, `poi_cave_exit`, `poi_tentacle_pillar`, `poi_monkeybarrel`, `poi_dropperweb`, `poi_rabbithouse`, `poi_spiderhole`, `poi_slurtlehole`, `poi_stalagmite`, `poi_mushtree`, `poi_ruins_clockworks`, `poi_nightmarelight`, `poi_toadstool`, `poi_archive_poi`, and `poi_cave_resources`.
+- **Expected-travel-time frontier optimizer** ([`map_model/frontier_planner.py`](../map_model/frontier_planner.py)): Exact 1:1 8-connected geodesic Dijkstra over revealed passable tiles (no corner-cutting, `1.3×` road speed bonus), median fog-floor subtraction (keeping sparse boundary fog blocks eligible), mean+max 4×4 pooling, peak sharpening, and inverse squared total travel cost (`walk + 1.8·d_fog + 12`).
+
+## Setup & Running (Windows PC and macOS)
+
+Trained checkpoints and generated maps stay in ignored `.local/`. `npm run map:*` uses `scripts/map-python.mjs` to auto-select `.local/venv/Scripts/python.exe` (Windows) or `.local/venv/bin/python` (macOS/Linux), or `DST_MAP_PYTHON` if set.
+
+### 1. Reinstall Client Mod `0.19.68` (required for `poi_watch`)
+
+Quit DST, then run:
+
+```powershell
+npm ci
+npm run install:mod
+```
+
+Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.watched_pois` / `observation.poi_watch` bridge sync without touching `combat.lua`.
+
+### 2. Provision Checkpoints (`.local/map_model/`)
+
+Either **copy** the pre-trained checkpoints (`~37 MB` each) into `.local/map_model/`:
+
+- `.local/map_model/surface_unet.pt`
+- `.local/map_model/caves_unet.pt`
+
+Or **generate & train locally** from the installed DST dedicated server binary (CUDA on Windows PC or MPS on Apple Silicon; requires `torch` and `numpy` in `.local/venv`):
+
+```powershell
+# Generate 5,000 Overworld + 5,000 Caves maps offline (set DST_GAME_DIR if Steam is on another drive)
+npm run map:generate -- --shard both --count 5000 --workers 12
+
+# Train both 1:1 tile UNets (30 epochs each; auto-selects CUDA/MPS/CPU and BF16 when supported)
+npm run map:train -- --shard surface --epochs 30 --batch-size 8 --workers 4
+npm run map:train -- --shard caves --epochs 30 --batch-size 8 --workers 4
+
+# Optional: benchmark on 50 held-out test maps
+npm run map:eval -- --shard surface --maps 50
+npm run map:eval -- --shard caves --maps 50
+```
+
+### 3. Start the Loopback Inference Server Alongside the Bridge
+
+```powershell
+# Terminal A — MapUNet loopback server (127.0.0.1:8768, warms up & syncs GPU kernels on boot)
+npm run map:serve
+
+# Terminal B — DST MCP bridge (127.0.0.1:8766)
+npm start
+
+# Terminal C — Isolated dedicated server
+npm run start:game-server
+```
+
+Verify readiness at `http://127.0.0.1:8768/health` (confirms `loaded_shards: ["caves", "surface"]`, device, and `taxonomy_hash`). If `map:serve` is stopped or offline, `dst-mcp` falls back cleanly to heuristic exploration without failing tasks.
+
+## Using the MCP Tools in a Live Game Run
+
+### `dst_predict_map`
+
+Queries the loopback UNet server using Wilson's uncapped client-revealed tile map (`RevealedTileMap`) and witnessed POIs (`structures`, `targets`, and `watched_pois`). Supports natural aliases, linked opposite shards (after witnessing a sinkhole/stair crossing), and optional diagnostic PNG heatmaps (`.local/map_model/previews/`).
+
+```json
+{
+  "targets": ["pig king biome", "pig houses", "gold rocks", "glommer"],
+  "top_k": 3,
+  "render_png": false
+}
+```
+
+Caves example:
+
+```json
+{
+  "targets": ["light bulbs", "mud biome", "glowberries", "the ruins", "ancient pseudo science station", "the ancient guardian"],
+  "top_k": 3
+}
+```
+
+Returns per-target `max_fog_prob`, top-K NMS `peaks` in unrevealed fog (`x`, `z`, `probability`), and `ranked_frontiers` ordered by minimum expected travel time (`x`, `z`, `score`, `walk_dist_world`, `est_total_dist_world`, `target_peak_world`).
+
+### `dst_watch_pois`
+
+Inspects or updates the client mod's dynamic `poi_watch` list (cap 64 prefabs) at runtime without editing or reinstalling Lua. Watched entities are emitted separately under `observation.watched_pois` (never mixed into combat `threats` or resource `targets`), ingested into `dst_predict_map` as `witnessed_pois`, and matched by `find_poi`.
+
+- **Default Overworld watch set:** `statueglommer`, `moonbase`, `oasislake`, `dragonfly_spawner`, `lava_pond`, `walrus_camp`, `beequeenhive`, `chester_eyebone`, `terrariumchest`, `pigtorch`, `beehive`, `wasphive`, `mermhouse`, `houndmound`, `catcoonden`, `reeds`, `sapling_moon`, `sculpture_rook`, `sculpture_bishop`, `sculpture_knight`.
+- **Default Caves watch set:** `tentacle_pillar`, `tentacle_pillar_atrium`, `toadstool_cap`, `archive_orchestrina_main`, `archive_moon_statue`, `archive_switch`, `ruins_statue_head`, `ruins_statue_mage`, `rabbithouse`, `spiderhole`, `slurtlehole`, `mushtree_moon`, `reeds`.
+
+```json
+{"mode": "get"}
+{"mode": "add", "prefabs": ["mandrake_planted", "stagehand"]}
+{"mode": "remove", "prefabs": ["reeds"]}
+{"mode": "reset"}
+```
+
+### `find_poi` Goal & Automatic Exploration Steering
+
+Delegate a targeted search via `dst_plan` or `dst_task_start`:
+
+```json
+{"goal": {"type": "find_poi", "target": "pig_king"}}
+{"goal": {"type": "find_poi", "target": "glommer"}}
+{"goal": {"type": "find_poi", "target": "ancient_altar"}}
+{"goal": {"type": "find_poi", "target": "chester_eyebone"}}
+```
+
+- Works with every built-in shard biome/POI alias **and** any custom prefab added via `dst_watch_pois` (wait-synchronized with Lua's echoed `observation.poi_watch`).
+- Active `find_poi` prefabs are prioritized at the front of the 64-entry watch list so they are never truncated.
+- Ordinary `gather`, `scout`, and `hunt` goals also receive non-blocking need-scoped MapUNet frontier bonuses inside `src/survival.mjs` (`explore()`), while urgent food/light/combat safety detours remain unaffected by unrelated predictions.
+
+## Held-Out Benchmark Summary (30-Epoch MPS Checkpoints)
+
+Trained on `4,490` Overworld + `4,470` Caves maps (`4,990` / `4,966` valid `<=512` maps after filtering 44 worldgen outliers). Evaluated strictly on unseen held-out test maps (`100` maps for fog localization, `50` maps per shard for strict revealed-only 120-step travel-time benchmark):
+
+| Shard | Target POI | Test Peak Dist (`top-1` / `top-3`) | 50-Map Find Rate (Baseline → UNet) | Paired Travel Saved |
+| :--- | :--- | :---: | :---: | :---: |
+| Overworld | `poi_pigking` | `101.8t` / `79.0t` | `7/50` (14%) → **`32/50` (64%, 4.6×)** | — (baseline only found 7 nearby spawns) |
+| Overworld | `poi_oasis` | `126.3t` / `98.3t` | `8/50` (16%) → **`28/50` (56%, 3.5×)** | **`+50.7%`** (`832t → 410t`) |
+| Overworld | `poi_pighouse` | `26.5t` / `14.6t` | `40/50` (80%) → **`50/50` (100%)** | **`+47.0%`** (`303t → 160t`) |
+| Overworld | `poi_gold_rock` | `15.5t` / `6.0t` | `48/50` (96%) → **`50/50` (100%)** | **`+30.1%`** (`292t → 204t`) |
+| Caves | `poi_ancient_altar` | `59.7t` / `42.9t` | `0/50` (0%) → **`23/50` (46%)** | — (baseline 0/50) |
+| Caves | `poi_ancient_guardian` | `122.6t` / `100.6t` | `0/50` (0%) → **`2/50` (4%)** | — (baseline 0/50 in 120 steps) |
+| Caves | `poi_glowberry` | `16.5t` / `7.3t` | `29/50` (58%) → **`35/50` (70%)** | **`+72.3%`** (`637t → 176t`) |
+| Caves | `poi_lightbulb` | `5.1t` / `2.0t` | `50/50` (100%) → **`50/50` (100%)** | **`+92.3%`** (`0.8t → 0.1t`) |

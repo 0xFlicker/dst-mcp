@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createSurvivalMemory, planSurvival } from '../src/survival.mjs';
 import { createNavigation, observeNavigation } from '../src/navigation.mjs';
+import { resolveMapPython } from '../scripts/map-python.mjs';
 
 test('RevealedTileMap tracks uncapped revealed tiles and detects odd/even tile parity', () => {
   const map = new RevealedTileMap();
@@ -394,4 +395,23 @@ test('dst_watch_pois MCP tool manages dynamic poi_watch defaults, overrides, exc
     await client.close();
     await server.close();
   }
+});
+
+test('resolveMapPython selects platform-native venv interpreter or explicit override', () => {
+  assert.equal(
+    resolveMapPython({ root: 'C:\\repo', platform: 'win32', env: {}, exists: p => p.endsWith('Scripts\\python.exe') }),
+    'C:\\repo\\.local\\venv\\Scripts\\python.exe',
+  );
+  assert.equal(
+    resolveMapPython({ root: '/repo', platform: 'darwin', env: {}, exists: p => p.endsWith('bin/python') }),
+    '/repo/.local/venv/bin/python',
+  );
+  assert.equal(
+    resolveMapPython({ root: 'C:\\repo', platform: 'win32', env: { DST_MAP_PYTHON: 'C:\\py\\python.exe' }, exists: () => false }),
+    'C:\\py\\python.exe',
+  );
+  assert.equal(
+    resolveMapPython({ root: 'C:\\repo', platform: 'win32', env: {}, exists: () => false }),
+    'python',
+  );
 });
