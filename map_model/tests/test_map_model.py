@@ -867,14 +867,14 @@ with tempfile.TemporaryDirectory() as td:
                 os.kill(os.getpid(), signal.SIGINT)
 
         def _make_cleanup_entry_tracer(target_exc_type: type[BaseException], sent_flag: list[bool]):
-            """Inject a real SIGINT on the exact cleanup-entry trace event BEFORE latch/request_shutdown."""
+            """Inject a real SIGINT on the exact first cleanup line in generate_shard BEFORE latch/request_shutdown."""
             armed = [False]
 
             def _trace(frame, event, arg):
                 if sent_flag:
                     return None
                 name = frame.f_code.co_name
-                if name == "_managed_shard_pool":
+                if name == "generate_shard":
                     if event == "exception" and isinstance(arg[1], target_exc_type):
                         armed[0] = True
                     elif armed[0] and event == "line":

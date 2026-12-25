@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ._lifecycle import (
     arm_parent_exit_watchdog,
@@ -268,99 +268,6 @@ def write_splits(
     return out
 
 
-@contextlib.contextmanager
-def _managed_shard_pool(pool: concurrent.futures.ThreadPoolExecutor) -> Iterator[Callable[[], None]]:
-    """Manage one-shot signal handling and guaranteed pool draining across all exits.
-
-    Signals arriving during `pool.submit()` are latched until `begin_wait()` so
-    `ThreadPoolExecutor._adjust_thread_count()` cannot be torn between `t.start()`
-    and `self._threads.add(t)`. Because `_handler` latches `interrupted = True`
-    before raising (allowing at most one signal-driven raise across the entire
-    context), the nested `try / finally` guarantees that even if an ordinary
-    exception (e.g., `BrokenPipeError`) unwinds and a FIRST termination signal
-    arrives at inner-`finally` entry before `interrupted` is latched, the outer
-    `finally` executes with `interrupted` already latched and drains all active
-    workers before restoring signal handlers or releasing `_host_port_lock()`.
-    """
-    saved_handlers: Dict[int, object] = {}
-    state: Dict[str, object] = {
-        "submitting": True,
-        "interrupted": False,
-        "first_sig": None,
-        "drained": False,
-    }
-    completed_cleanly = False
-
-    if threading.current_thread() is threading.main_thread():
-        def _handler(signum: int, _frame: object) -> None:
-            if state["interrupted"]:
-                return None
-            if state["submitting"]:
-                if state["first_sig"] is None:
-                    state["first_sig"] = signum
-                return None
-            state["interrupted"] = True
-            if signum == signal.SIGINT:
-                raise KeyboardInterrupt()
-            raise SystemExit(128 + signum)
-
-        for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
-            sig = getattr(signal, sig_name, None)
-            if sig is None:
-                continue
-            prev = signal.getsignal(sig)
-            if prev == signal.SIG_IGN:
-                continue
-            saved_handlers[sig] = prev
-            signal.signal(sig, _handler)
-
-    def _begin_wait() -> None:
-        if state["first_sig"] is not None:
-            state["interrupted"] = True
-            state["submitting"] = False
-            sig = int(state["first_sig"])
-            if sig == signal.SIGINT:
-                raise KeyboardInterrupt()
-            raise SystemExit(128 + sig)
-        state["submitting"] = False
-        if state["first_sig"] is not None and not state["interrupted"]:
-            state["interrupted"] = True
-            sig = int(state["first_sig"])
-            if sig == signal.SIGINT:
-                raise KeyboardInterrupt()
-            raise SystemExit(128 + sig)
-
-    def _drain_until_done() -> None:
-        state["interrupted"] = True
-        request_shutdown()
-        while True:
-            try:
-                terminate_registered_children()
-                pool.shutdown(wait=True, cancel_futures=True)
-                state["drained"] = True
-                return
-            except (KeyboardInterrupt, SystemExit):
-                state["interrupted"] = True
-                continue
-
-    try:
-        try:
-            yield _begin_wait
-            completed_cleanly = True
-        finally:
-            if completed_cleanly:
-                state["interrupted"] = True
-                pool.shutdown(wait=True)
-                state["drained"] = True
-            else:
-                _drain_until_done()
-    finally:
-        if not state["drained"]:
-            _drain_until_done()
-        for sig, handler in saved_handlers.items():
-            signal.signal(sig, handler)
-
-
 def generate_shard(
     dst_bin: Path,
     dataset_dir: Path,
@@ -415,27 +322,107 @@ def generate_shard(
         finally:
             slot_pool.put(slot)
 
+    # Manage one-shot signal handling and guaranteed pool draining directly in
+    # this function frame (no contextlib.__exit__ forwarding boundary). Because
+    # `_handler` latches `interrupted = True` before raising (at most one
+    # signal-driven raise across the entire lifecycle), the nested `try/finally`
+    # guarantees that even an ordinary exception followed by a first SIGINT on
+    # the very first bytecode of inner `finally` still completes `_drain_until_done()`
+    # inside outer `finally` before restoring handlers or releasing `_host_port_lock()`.
+    saved_handlers: Dict[int, object] = {}
+    sig_state: Dict[str, object] = {
+        "submitting": True,
+        "interrupted": False,
+        "first_sig": None,
+        "drained": False,
+    }
+    completed_cleanly = False
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-    with _managed_shard_pool(pool) as begin_wait:
-        futures = [pool.submit(_run_idx, idx) for idx in todo]
-        begin_wait()
-        for fut in concurrent.futures.as_completed(futures):
-            idx, ok, dt, info = fut.result()
-            if ok:
-                completed += 1
+
+    def _drain_until_done() -> None:
+        sig_state["interrupted"] = True
+        request_shutdown()
+        while True:
+            try:
+                terminate_registered_children()
+                pool.shutdown(wait=True, cancel_futures=True)
+                sig_state["drained"] = True
+                return
+            except (KeyboardInterrupt, SystemExit):
+                sig_state["interrupted"] = True
+                continue
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            def _handler(signum: int, _frame: object) -> None:
+                if sig_state["interrupted"]:
+                    return None
+                if sig_state["submitting"]:
+                    if sig_state["first_sig"] is None:
+                        sig_state["first_sig"] = signum
+                    return None
+                sig_state["interrupted"] = True
+                if signum == signal.SIGINT:
+                    raise KeyboardInterrupt()
+                raise SystemExit(128 + signum)
+
+            for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                prev = signal.getsignal(sig)
+                if prev == signal.SIG_IGN:
+                    continue
+                saved_handlers[sig] = prev
+                signal.signal(sig, _handler)
+
+        try:
+            futures = [pool.submit(_run_idx, idx) for idx in todo]
+            if sig_state["first_sig"] is not None:
+                sig_state["interrupted"] = True
+                sig_state["submitting"] = False
+                first_sig = int(sig_state["first_sig"])
+                if first_sig == signal.SIGINT:
+                    raise KeyboardInterrupt()
+                raise SystemExit(128 + first_sig)
+            sig_state["submitting"] = False
+            if sig_state["first_sig"] is not None and not sig_state["interrupted"]:
+                sig_state["interrupted"] = True
+                first_sig = int(sig_state["first_sig"])
+                if first_sig == signal.SIGINT:
+                    raise KeyboardInterrupt()
+                raise SystemExit(128 + first_sig)
+
+            for fut in concurrent.futures.as_completed(futures):
+                idx, ok, dt, info = fut.result()
+                if ok:
+                    completed += 1
+                else:
+                    failed += 1
+                    print(f"[{shard}] FAILED map_{idx:05d}: {info}", file=sys.stderr)
+                done = completed + failed
+                if done % max(1, min(25, len(todo) // 10 or 1)) == 0 or done == len(todo):
+                    elapsed = time.monotonic() - t_start
+                    rate = done / max(elapsed, 1e-3)
+                    eta = (len(todo) - done) / max(rate, 1e-3)
+                    print(
+                        f"[{shard}] {already + completed}/{count} ok "
+                        f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
+                        flush=True,
+                    )
+            completed_cleanly = True
+        finally:
+            if completed_cleanly:
+                sig_state["interrupted"] = True
+                pool.shutdown(wait=True)
+                sig_state["drained"] = True
             else:
-                failed += 1
-                print(f"[{shard}] FAILED map_{idx:05d}: {info}", file=sys.stderr)
-            done = completed + failed
-            if done % max(1, min(25, len(todo) // 10 or 1)) == 0 or done == len(todo):
-                elapsed = time.monotonic() - t_start
-                rate = done / max(elapsed, 1e-3)
-                eta = (len(todo) - done) / max(rate, 1e-3)
-                print(
-                    f"[{shard}] {already + completed}/{count} ok "
-                    f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
-                    flush=True,
-                )
+                _drain_until_done()
+    finally:
+        if not sig_state["drained"]:
+            _drain_until_done()
+        for sig, handler in saved_handlers.items():
+            signal.signal(sig, handler)
     return failed
 
 
