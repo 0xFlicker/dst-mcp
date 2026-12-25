@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.67"
+local adapter_version = "0.19.68"
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -4621,6 +4621,7 @@ do
                         anim = an, frame = af, p2 = ent:HasTag("shadow_aligned") == true,
                         atk = ent:HasTag("attack") == true, dead = ent:HasTag("isdead") == true,
                         burning = ent:HasTag("fire") == true,
+                        can_see = (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true),
                         dist = r2(math.sqrt((gx - px)^2 + (gz - pz)^2)),
                     }
                 elseif pr == "pillar_ruins" or pr == "ruins_cavein_obstacle" then
@@ -4646,6 +4647,7 @@ do
                         id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez), rot = r2(ent.Transform:GetRotation()),
                         anim = an, frame = af, atk = ent:HasTag("attack") == true,
                         can_hit = combat_rep and combat_rep.CanTarget and combat_rep:CanTarget(ent) == true or false,
+                        can_see = (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true),
                     }
                 elseif tentacle_prefabs[pr] then
                     local ex, _, ez = ent.Transform:GetWorldPosition()

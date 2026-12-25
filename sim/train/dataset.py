@@ -967,30 +967,42 @@ class FrameObsTracker:
 
         unrecorded_light_present = bool(p_lit and not can_see(px, pz))
 
-        # Compute legal verb_mask (18) matching obs.rs::build_action_mask target-point visibility rules
+        # Compute legal verb_mask (18) matching obs.rs::build_action_mask target-point visibility rules.
+        # Prefer native client `CanEntitySeeTarget` booleans emitted by adapter >= 0.19.68 when present
+        # so live attack legality matches mod/modmain.lua dispatch bit-for-bit at light boundaries.
         vmask = np.zeros((VERB_ACTIONS,), dtype=np.uint8)
         vmask[V_NONE] = 1
         can_attack = not p_busy
+        ag_seen = (
+            bool(ag["can_see"])
+            if (isinstance(ag, dict) and ag.get("can_see") is not None)
+            else (ag_x is not None and ag_z is not None and can_see(ag_x, ag_z))
+        )
         vmask[V_ATTACK_AG] = (
             1
-            if (can_attack and ag_visible and not ag_dead and ag_x is not None and ag_z is not None and can_see(ag_x, ag_z))
+            if (can_attack and ag_visible and not ag_dead and ag_seen)
             else 0
         )
+        def _ent_seen(ent: dict) -> bool:
+            if ent.get("can_see") is not None:
+                return bool(ent["can_see"])
+            return can_see(float(ent.get("x", 0.0)), float(ent.get("z", 0.0)))
+
         has_vis_beak = any(
             str(sh.get("prefab") or "") in ("terrorbeak", "ruinsnightmare")
             and bool(sh.get("can_hit", True))
-            and can_see(float(sh.get("x", 0.0)), float(sh.get("z", 0.0)))
+            and _ent_seen(sh)
             for _, sh in sh_entries
         )
         has_vis_crawler = any(
             str(sh.get("prefab") or "") == "crawlinghorror"
             and bool(sh.get("can_hit", True))
-            and can_see(float(sh.get("x", 0.0)), float(sh.get("z", 0.0)))
+            and _ent_seen(sh)
             for _, sh in sh_entries
         )
         has_vis_spider = any(
             bool(sp.get("can_hit", True))
-            and can_see(float(sp.get("x", 0.0)), float(sp.get("z", 0.0)))
+            and _ent_seen(sp)
             for _, sp in sp_entries
         )
         vmask[V_ATTACK_BEAK] = 1 if (can_attack and has_vis_beak) else 0

@@ -609,6 +609,18 @@ class LivePolicyTests(unittest.TestCase):
         self.assertEqual(float(r3.obs[47]), 1.0, "AG atk_pre must map to PawLoop (obs[47]) for +200ms dodge warning")
         self.assertEqual(float(r3.obs[49]), 0.0)
 
+        # 5. Native client `can_see=False` overrides geometric flower light radius on AG and shadows (adapter >= 0.19.68)
+        f4 = _sample_frame(sim_t=17.0)
+        f4["ag"]["can_see"] = False
+        f4["shadows"] = [
+            {"id": "s1", "prefab": "terrorbeak", "x": -634.0, "z": 562.0, "atk": False, "can_hit": True, "can_see": False},
+            {"id": "s2", "prefab": "crawlinghorror", "x": -634.0, "z": 562.0, "atk": False, "can_hit": True, "can_see": True},
+        ]
+        r4 = tr.extract_frame(f4)
+        self.assertEqual(int(r4.verb_mask[1]), 0, "ag.can_see=False must mask V_ATTACK_AG even near flower_cave edge")
+        self.assertEqual(int(r4.verb_mask[2]), 0, "beak.can_see=False must mask V_ATTACK_BEAK")
+        self.assertEqual(int(r4.verb_mask[3]), 1, "crawler.can_see=True must allow V_ATTACK_CRAWLER")
+
 
 if __name__ == "__main__":
     unittest.main()
