@@ -34,7 +34,10 @@ def _supports_bf16(device: torch.device) -> bool:
         return bool(mps_backend is not None and mps_backend.is_available())
     if device.type == "cuda":
         fn = getattr(torch.cuda, "is_bf16_supported", None)
-        return bool(torch.cuda.is_available() and callable(fn) and fn())
+        if not (torch.cuda.is_available() and callable(fn)):
+            return False
+        with torch.cuda.device(device):
+            return bool(fn())
     return False
 
 
@@ -139,7 +142,15 @@ def _simulate_episode(
             with torch.no_grad():
                 tv_t = torch.from_numpy(tv_pad).unsqueeze(0).to(device)
                 cf_t = torch.from_numpy(cf_pad).unsqueeze(0).to(device)
-                if _supports_bf16(device):
+                use_bf16 = _supports_bf16(device)
+                if device.type == "cuda":
+                    with torch.cuda.device(device):
+                        if use_bf16:
+                            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                                _, p_logits = model(tv_t, cf_t)
+                        else:
+                            _, p_logits = model(tv_t, cf_t)
+                elif use_bf16:
                     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                         _, p_logits = model(tv_t, cf_t)
                 else:

@@ -338,14 +338,25 @@ class TestMapModel(unittest.TestCase):
             self.assertTrue(_supports_bf16(torch.device("mps")))
         with mock.patch("torch.backends.mps.is_available", return_value=False):
             self.assertFalse(_supports_bf16(torch.device("mps")))
+
+        # Heterogeneous multi-GPU check: cuda:0 supports BF16, cuda:1 does not
+        active_idx = [0]
+
+        @contextlib.contextmanager
+        def _fake_cuda_device(dev):
+            prev = active_idx[0]
+            active_idx[0] = dev.index if isinstance(dev, torch.device) and dev.index is not None else 0
+            try:
+                yield
+            finally:
+                active_idx[0] = prev
+
         with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
-            "torch.cuda.is_bf16_supported", return_value=False
-        ):
-            self.assertFalse(_supports_bf16(torch.device("cuda")))
-        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
-            "torch.cuda.is_bf16_supported", return_value=True
-        ):
-            self.assertTrue(_supports_bf16(torch.device("cuda")))
+            "torch.cuda.device", side_effect=_fake_cuda_device
+        ), mock.patch("torch.cuda.is_bf16_supported", side_effect=lambda: active_idx[0] == 0):
+            self.assertTrue(_supports_bf16(torch.device("cuda:0")))
+            self.assertFalse(_supports_bf16(torch.device("cuda:1")))
+            self.assertEqual(active_idx[0], 0)
 
         # Negative and zero --max-steps / --maps must be rejected by CLI parser (F-204)
         parser = _build_arg_parser()
