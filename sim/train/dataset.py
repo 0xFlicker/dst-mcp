@@ -458,10 +458,19 @@ class FrameObsTracker:
         else:
             ag_vx, ag_vz = 0.0, 0.0
 
-        # Track AG anim elapsed & Phase 2 leap lock at 1.00s
+        # Track AG anim elapsed & Phase 2 leap lock at 1.00s.
+        # In DST, hitting a stunned AG flips `stun_loop` <-> `stun_hit` on every melee hit,
+        # and ram windup splits `atk_pre` (0.20s) -> `paw_loop`. Keep `ag_anim_start_t`
+        # continuous within those unified SIM states so `obs[56]` (`state_timer / 10`) climbs
+        # monotonically instead of resetting to 0 every 0.43s swing during a stun!
         ag_anim = str(ag.get("anim") or "")
+        same_unified_state = (
+            (ag_anim in ("stun_loop", "stun_hit") and self.prev_ag_anim in ("stun_loop", "stun_hit"))
+            or (ag_anim in ("atk_pre", "paw_loop") and self.prev_ag_anim in ("atk_pre", "paw_loop"))
+        )
         if ag_anim != self.prev_ag_anim:
-            self.ag_anim_start_t = t
+            if not same_unified_state:
+                self.ag_anim_start_t = t
             if ag_anim != "jump_atk_loop":
                 self.leap_locked = False
             self.prev_ag_anim = ag_anim

@@ -649,6 +649,24 @@ class LivePolicyTests(unittest.TestCase):
         r6_near = tr.extract_frame(f6)
         self.assertGreater(float(r6_near.obs[152]), 0.8, "In-arena 8.2u flower_cave populates fl0 cleanly")
 
+        # 8. AG stun_loop <-> stun_hit (and atk_pre -> paw_loop) must not reset obs[56] state_timer
+        f7a = _sample_frame(sim_t=30.0)
+        f7a["ag"]["anim"] = "stun_loop"
+        r7a = tr.extract_frame(f7a)
+        self.assertAlmostEqual(float(r7a.obs[56]), 0.0, places=4)
+        f7b = _sample_frame(sim_t=32.5)
+        f7b["ag"]["anim"] = "stun_hit"
+        r7b = tr.extract_frame(f7b)
+        self.assertAlmostEqual(float(r7b.obs[56]), 0.25, places=4, msg="stun_hit must preserve stun_loop timer")
+        f7c = _sample_frame(sim_t=35.0)
+        f7c["ag"]["anim"] = "stun_loop"
+        r7c = tr.extract_frame(f7c)
+        self.assertAlmostEqual(float(r7c.obs[56]), 0.50, places=4, msg="returning to stun_loop must keep climbing")
+        f7d = _sample_frame(sim_t=35.5)
+        f7d["ag"]["anim"] = "stun_pst"
+        r7d = tr.extract_frame(f7d)
+        self.assertAlmostEqual(float(r7d.obs[56]), 0.0, places=4, msg="stun_pst must reset state_timer")
+
 
 if __name__ == "__main__":
     unittest.main()
