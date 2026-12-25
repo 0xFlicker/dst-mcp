@@ -389,10 +389,15 @@ def _compute_tentacle_prox_penalty(
     is_done: np.ndarray,
     tentacle_prox_pen: float,
     radius: float = 5.2,
+    unemerged_mult: float = 1.0,
 ) -> np.ndarray:
     """Non-farmable tentacle danger-zone shaping from client-visible obs[131:147]:
-    returns penalty >= 0.0 (zero anywhere at/outside `radius` or on terminal auto-reset steps)."""
+    returns penalty >= 0.0 (zero anywhere at/outside `radius` or on terminal auto-reset steps).
+    `obs[131:147]` slots are `[pres, rx, rz, emerged]` (`emerged=1` for Active/AtkPre/AtkLoop,
+    `0` for Blood/Breach); `unemerged_mult` scales unemerged decals so Wilson isn't scared off
+    stunned AG by fresh blood drops while still respecting emerged tentacles."""
     radius = _validate_finite_float("tentacle_prox_radius", radius, 0.5, 25.0)
+    unemerged_mult = _validate_finite_float("tentacle_unemerged_mult", unemerged_mult, 0.0, 1.0)
     num_envs = obs_np.shape[0]
     if tentacle_prox_pen <= 0.0:
         return np.zeros((num_envs,), dtype=np.float32)
@@ -400,12 +405,44 @@ def _compute_tentacle_prox_penalty(
     t_pres = t_slots[:, :, 0] > 0.5
     t_dist = np.hypot(t_slots[:, :, 1], t_slots[:, :, 2]) * 25.0
     t_dist = np.where(t_pres, t_dist, 99.0)
-    min_td = t_dist.min(axis=1)
-    return np.where(
-        (~is_done) & (min_td < radius),
-        float(tentacle_prox_pen) * ((radius - min_td) / radius),
+    t_emerged = t_slots[:, :, 3] > 0.5
+    slot_w = np.where(t_emerged, 1.0, float(unemerged_mult))
+    slot_pen = np.where(
+        t_dist < radius,
+        float(tentacle_prox_pen) * ((radius - t_dist) / radius) * slot_w,
         0.0,
-    ).astype(np.float32)
+    )
+    max_pen = slot_pen.max(axis=1)
+    return np.where(~is_done, max_pen, 0.0).astype(np.float32)
+
+
+def _compute_stun_close_bonus(
+    obs_np: np.ndarray,
+    prev_ag_stun: np.ndarray,
+    is_done: np.ndarray,
+    ep_stun_bonuses: np.ndarray,
+    stun_close_bonus: float,
+    stun_close_cap: int = 35,
+    ideal_dist: float = 5.0,
+    max_dist: float = 14.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Non-farmable, strictly client-visible one-time-per-stun proximity bonus from `obs[36:59]`.
+    Fires once when AG transitions into StunPre/StunLoop (`obs[50]` or `obs[51]`), rewarding
+    staying close (`<= ideal_dist` -> full bonus, `>= max_dist` -> 0) so Wilson immediately
+    punishes pillar stuns with full melee combos instead of running 15-22u away."""
+    cur_stun = (obs_np[:, 36] > 0.5) & ((obs_np[:, 50] > 0.5) | (obs_np[:, 51] > 0.5))
+    onset = (~is_done) & cur_stun & (~prev_ag_stun)
+    if stun_close_bonus > 0.0 and stun_close_cap > 0:
+        ag_dist = obs_np[:, 39] * 25.0
+        closeness = np.clip((float(max_dist) - ag_dist) / max(1e-6, float(max_dist - ideal_dist)), 0.0, 1.0)
+        eligible = onset & (ep_stun_bonuses < stun_close_cap) & (closeness > 0.0)
+        bonus = np.where(eligible, float(stun_close_bonus) * closeness, 0.0).astype(np.float32)
+        next_cnt = np.where(is_done, 0, ep_stun_bonuses + eligible.astype(np.int32)).astype(np.int32)
+    else:
+        bonus = np.zeros((obs_np.shape[0],), dtype=np.float32)
+        next_cnt = np.where(is_done, 0, ep_stun_bonuses).astype(np.int32)
+    next_stun = np.where(is_done, False, cur_stun)
+    return bonus, next_stun, next_cnt
 
 
 def _compute_hp_shaping(
@@ -789,6 +826,9 @@ def train_ppo(
     spider_frac: float = 0.5,
     tentacle_prox_pen: float = 0.0,
     tentacle_prox_radius: float = 5.2,
+    tentacle_unemerged_mult: float = 1.0,
+    stun_close_bonus: float = 0.0,
+    stun_close_cap: int = 35,
     torch_ag_pen: float = 0.0,
     light_in_light_pen: float = 0.0,
     overcraft_pen: float = 0.0,
@@ -843,6 +883,9 @@ def train_ppo(
     spider_frac = _validate_finite_float("spider_frac", spider_frac, 0.0, 1.0)
     tentacle_prox_pen = _validate_finite_float("tentacle_prox_pen", tentacle_prox_pen, 0.0, MAX_SHAPING_FLOAT)
     tentacle_prox_radius = _validate_finite_float("tentacle_prox_radius", tentacle_prox_radius, 0.5, 25.0)
+    tentacle_unemerged_mult = _validate_finite_float("tentacle_unemerged_mult", tentacle_unemerged_mult, 0.0, 1.0)
+    stun_close_bonus = _validate_finite_float("stun_close_bonus", stun_close_bonus, 0.0, MAX_SHAPING_FLOAT)
+    stun_close_cap = _validate_nonneg_int("stun_close_cap", stun_close_cap, hi=MAX_INT32)
     torch_ag_pen = _validate_finite_float("torch_ag_pen", torch_ag_pen, 0.0, MAX_SHAPING_FLOAT)
     light_in_light_pen = _validate_finite_float("light_in_light_pen", light_in_light_pen, 0.0, MAX_SHAPING_FLOAT)
     overcraft_pen = _validate_finite_float("overcraft_pen", overcraft_pen, 0.0, MAX_SHAPING_FLOAT)
@@ -909,6 +952,15 @@ def train_ppo(
         )
         tentacle_prox_radius = _validate_finite_float(
             "resumed tentacle_prox_radius", resumed_ts["tentacle_prox_radius"], 0.5, 25.0
+        )
+        tentacle_unemerged_mult = _validate_finite_float(
+            "resumed tentacle_unemerged_mult", resumed_ts.get("tentacle_unemerged_mult", 1.0), 0.0, 1.0
+        )
+        stun_close_bonus = _validate_finite_float(
+            "resumed stun_close_bonus", resumed_ts.get("stun_close_bonus", 0.0), 0.0, MAX_SHAPING_FLOAT
+        )
+        stun_close_cap = _validate_nonneg_int(
+            "resumed stun_close_cap", resumed_ts.get("stun_close_cap", 35), hi=MAX_INT32
         )
         torch_ag_pen = _validate_finite_float(
             "resumed torch_ag_pen", resumed_ts["torch_ag_pen"], 0.0, MAX_SHAPING_FLOAT
@@ -1176,6 +1228,8 @@ def train_ppo(
         ep_sh_kills = np.zeros((num_envs,), dtype=np.int32)
         ep_hat_crafts = np.zeros((num_envs,), dtype=np.int32)
         ep_blue_heals = np.zeros((num_envs,), dtype=np.int32)
+        ep_stun_bonuses = np.zeros((num_envs,), dtype=np.int32)
+        prev_ag_stun = ((obs_np[:, 36] > 0.5) & ((obs_np[:, 50] > 0.5) | (obs_np[:, 51] > 0.5))).copy()
 
         threads_desc = (
             f"{sum(env.pool_threads)} ({env.pool_threads})"
@@ -1189,7 +1243,8 @@ def train_ppo(
             f"threads={threads_desc}, torch_threads={torch.get_num_threads()}, "
             f"sh_bonus={shadow_kill_bonus}x{shadow_kill_cap}, hat_bonus={hat_craft_bonus}x{hat_craft_cap}, "
             f"blue_bonus={bluecap_heal_bonus}x{bluecap_heal_cap}, "
-            f"tent_pen={tentacle_prox_pen}@{tentacle_prox_radius:.1f}u, hp={hp_loss_coef}/{hp_heal_coef})"
+            f"tent_pen={tentacle_prox_pen}@{tentacle_prox_radius:.1f}u(unem={tentacle_unemerged_mult}), "
+            f"stun_close={stun_close_bonus}x{stun_close_cap}, hp={hp_loss_coef}/{hp_heal_coef})"
         )
 
         for upd in range(start_update + 1, num_updates + 1):
@@ -1363,7 +1418,19 @@ def train_ppo(
                 # penalizes lingering inside `tentacle_prox_radius` of any tentacle so Wilson avoids
                 # 60-dmg flinch-locks before the 0.45s AtkPre + 200ms RTT window closes. Strictly <= 0.
                 t_pen = _compute_tentacle_prox_penalty(
-                    obs_np, is_done, tentacle_prox_pen, radius=tentacle_prox_radius
+                    obs_np,
+                    is_done,
+                    tentacle_prox_pen,
+                    radius=tentacle_prox_radius,
+                    unemerged_mult=tentacle_unemerged_mult,
+                )
+                stun_rew, prev_ag_stun, ep_stun_bonuses = _compute_stun_close_bonus(
+                    obs_np=obs_np,
+                    prev_ag_stun=prev_ag_stun,
+                    is_done=is_done,
+                    ep_stun_bonuses=ep_stun_bonuses,
+                    stun_close_bonus=stun_close_bonus,
+                    stun_close_cap=stun_close_cap,
                 )
                 # Pre-step discipline penalties come solely from `pre_obs` and `v_act` (never auto-reset
                 # post-step state), so keep them intact on terminal transitions too.
@@ -1395,6 +1462,7 @@ def train_ppo(
                     + hp_rew
                     + blue_rew
                     + hat_rew
+                    + stun_rew
                     - t_pen
                     - disc_pen
                     - wall_pen
@@ -1673,6 +1741,9 @@ def train_ppo(
                     "target_kl": target_kl,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
+                    "tentacle_unemerged_mult": tentacle_unemerged_mult,
+                    "stun_close_bonus": stun_close_bonus,
+                    "stun_close_cap": stun_close_cap,
                     "torch_ag_pen": torch_ag_pen,
                     "light_in_light_pen": light_in_light_pen,
                     "overcraft_pen": overcraft_pen,
@@ -1741,6 +1812,9 @@ def train_ppo(
                     "target_kl": target_kl,
                     "tentacle_prox_pen": tentacle_prox_pen,
                     "tentacle_prox_radius": tentacle_prox_radius,
+                    "tentacle_unemerged_mult": tentacle_unemerged_mult,
+                    "stun_close_bonus": stun_close_bonus,
+                    "stun_close_cap": stun_close_cap,
                     "torch_ag_pen": torch_ag_pen,
                     "light_in_light_pen": light_in_light_pen,
                     "overcraft_pen": overcraft_pen,
@@ -1837,6 +1911,9 @@ def main() -> None:
     parser.add_argument("--spider-frac", type=float, default=0.5, help="Fraction of exact Day 9.74 envs with Spiders=ON (default 0.5)")
     parser.add_argument("--tentacle-prox-pen", type=float, default=0.0)
     parser.add_argument("--tentacle-prox-radius", type=float, default=5.2)
+    parser.add_argument("--tentacle-unemerged-mult", type=float, default=1.0, help="Multiplier on tentacle_prox_pen for unemerged Blood/Breach decals (default 1.0)")
+    parser.add_argument("--stun-close-bonus", type=float, default=0.0, help="One-time-per-stun proximity bonus when AG enters StunPre/StunLoop close to Wilson")
+    parser.add_argument("--stun-close-cap", type=int, default=35, help="Per-episode cap on stun_close_bonus payouts")
     parser.add_argument("--torch-ag-pen", type=float, default=0.0, help="Non-farmable penalty for ATTACK_AG while holding torch")
     parser.add_argument("--light-in-light-pen", type=float, default=0.0, help="Non-farmable penalty for holding lantern/torch while already inside bright light")
     parser.add_argument("--overcraft-pen", type=float, default=0.0, help="Non-farmable penalty for crafting a 4th+ hat (hats>=3) or 2nd+ torch (torches>=1)")
@@ -1905,6 +1982,9 @@ def main() -> None:
         spider_frac=args.spider_frac,
         tentacle_prox_pen=args.tentacle_prox_pen,
         tentacle_prox_radius=args.tentacle_prox_radius,
+        tentacle_unemerged_mult=args.tentacle_unemerged_mult,
+        stun_close_bonus=args.stun_close_bonus,
+        stun_close_cap=args.stun_close_cap,
         torch_ag_pen=args.torch_ag_pen,
         light_in_light_pen=args.light_in_light_pen,
         overcraft_pen=args.overcraft_pen,

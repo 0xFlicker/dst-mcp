@@ -3269,6 +3269,58 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
         self.assertEqual(quantize_dir(-1.0, 0.0), 9)
         self.assertEqual(quantize_dir(0.0, -1.0), 13)
 
+    def test_stun_close_bonus_and_tentacle_unemerged_mult(self) -> None:
+        from sim.train.ppo import _compute_stun_close_bonus, _compute_tentacle_prox_penalty
+
+        # 1. Stun-close bonus: one-time onset, distance scaling, cap, and done reset.
+        obs = np.zeros((3, OBS_DIM), dtype=np.float32)
+        obs[:, 36] = 1.0  # AG visible
+        obs[:, 50] = 1.0  # StunPre
+        obs[0, 39] = 4.0 / 25.0   # <= 5u -> full 1.0x
+        obs[1, 39] = 9.5 / 25.0   # midpoint of [5, 14] -> 0.5x
+        obs[2, 39] = 16.0 / 25.0  # >= 14u -> 0.0x
+        prev_stun = np.array([False, False, False], dtype=bool)
+        is_done = np.array([False, False, False], dtype=bool)
+        ep_cnt = np.array([0, 0, 0], dtype=np.int32)
+
+        rew, next_stun, next_cnt = _compute_stun_close_bonus(
+            obs, prev_stun, is_done, ep_cnt, stun_close_bonus=0.60, stun_close_cap=1
+        )
+        np.testing.assert_allclose(rew, [0.60, 0.30, 0.0], atol=1e-5)
+        np.testing.assert_array_equal(next_stun, [True, True, True])
+        np.testing.assert_array_equal(next_cnt, [1, 1, 0])
+
+        # Consecutive stun step must not double-pay.
+        rew2, _, next_cnt2 = _compute_stun_close_bonus(
+            obs, next_stun, is_done, next_cnt, stun_close_bonus=0.60, stun_close_cap=1
+        )
+        np.testing.assert_allclose(rew2, [0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_array_equal(next_cnt2, [1, 1, 0])
+
+        # Cap=1 blocks a second stun in the same episode; done resets counter & state.
+        rew3, _, next_cnt3 = _compute_stun_close_bonus(
+            obs, np.array([False, False, False]), is_done, next_cnt2, stun_close_bonus=0.60, stun_close_cap=1
+        )
+        np.testing.assert_allclose(rew3, [0.0, 0.0, 0.0], atol=1e-6)
+        rew4, next_stun4, next_cnt4 = _compute_stun_close_bonus(
+            obs, np.array([False, False, False]), np.array([True, True, True]), next_cnt3, stun_close_bonus=0.60, stun_close_cap=1
+        )
+        np.testing.assert_allclose(rew4, [0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_array_equal(next_stun4, [False, False, False])
+        np.testing.assert_array_equal(next_cnt4, [0, 0, 0])
+
+        # 2. Tentacle unemerged_mult scales Blood/Breach (emerged=0) separately from Active/Atk (emerged=1).
+        tobs = np.zeros((2, OBS_DIM), dtype=np.float32)
+        # Env 0: unemerged decal at 2.5u
+        tobs[0, 131:135] = [1.0, 2.5 / 25.0, 0.0, 0.0]
+        # Env 1: emerged tentacle at 2.5u
+        tobs[1, 131:135] = [1.0, 2.5 / 25.0, 0.0, 1.0]
+        done2 = np.array([False, False], dtype=bool)
+        p_default = _compute_tentacle_prox_penalty(tobs, done2, 0.10, radius=5.0, unemerged_mult=1.0)
+        p_scaled = _compute_tentacle_prox_penalty(tobs, done2, 0.10, radius=5.0, unemerged_mult=0.2)
+        np.testing.assert_allclose(p_default, [0.05, 0.05], atol=1e-5)
+        np.testing.assert_allclose(p_scaled, [0.01, 0.05], atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
