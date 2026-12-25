@@ -12,6 +12,7 @@ import {
   PINNED_MAP_UNET_RELEASE,
   UsageError,
   assertSafeOutputDir,
+  buildConfigUrl,
   buildResolveUrl,
   downloadMapCheckpoints,
   parseDownloadArgs,
@@ -95,6 +96,20 @@ test('parseDownloadArgs validates flags, defaults, slash-containing revisions, a
     () => buildResolveUrl('https://user:pass@huggingface.co', '0xflicker/dst-mcp-models', 'map-unet-v1', 'map_unet/surface_unet.pt'),
     /embedded credentials/,
   );
+
+  // buildConfigUrl targets root config.json with identical single-segment revision encoding & URL validation
+  assert.equal(
+    buildConfigUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'main').toString(),
+    'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json',
+  );
+  assert.equal(
+    buildConfigUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'v2/rc1').toString(),
+    'https://huggingface.co/0xflicker/dst-mcp-models/resolve/v2%2Frc1/config.json',
+  );
+  assert.throws(
+    () => buildConfigUrl('http://huggingface.co', '0xflicker/dst-mcp-models', 'main'),
+    /disallowed URL scheme/,
+  );
 });
 
 test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin redirects, strips auth off-origin, and preserves differing local models without --force', async () => {
@@ -121,6 +136,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
   const cdnAuthHeaders = [];
   const hubAuthHeaders = [];
   let downloadHits = 0;
+  let configHeadHits = 0;
 
   const cdn = await startServer((req, res) => {
     cdnAuthHeaders.push(req.headers.authorization ?? null);
@@ -135,6 +151,12 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
       downloadHits += 1;
       res.writeHead(200, { 'Content-Length': String(cavesBytes.length) });
       res.end(cavesBytes);
+      return;
+    }
+    if (req.method === 'HEAD' && pathname === '/cdn/config.json') {
+      configHeadHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '2' });
+      res.end();
       return;
     }
     res.writeHead(404);
@@ -164,6 +186,11 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
       res.end();
       return;
     }
+    if (req.method === 'HEAD' && req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v1/config.json') {
+      res.writeHead(307, { Location: `${cdn.baseUrl}/cdn/config.json` });
+      res.end();
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -182,8 +209,9 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     assert.equal(first[0].status, 'downloaded');
     assert.equal(first[1].status, 'downloaded');
     assert.equal(downloadHits, 2);
+    assert.equal(configHeadHits, 1, 'downloading both shards must send exactly one HEAD config.json');
     assert.ok(hubAuthHeaders.every(h => h === 'Bearer hf_test_secret_token'));
-    assert.deepEqual(cdnAuthHeaders, [null, null]);
+    assert.deepEqual(cdnAuthHeaders, [null, null, null]);
 
     const surfacePath = path.join(tmpDir, 'surface_unet.pt');
     const cavesPath = path.join(tmpDir, 'caves_unet.pt');
@@ -191,7 +219,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     assert.equal((await sha256File(cavesPath)).sha256, manifest.files.caves.sha256);
     assert.deepEqual(fs.readdirSync(tmpDir).sort(), ['caves_unet.pt', 'surface_unet.pt']);
 
-    // Second run without --force skips re-downloading already verified checkpoints
+    // Second run without --force skips re-downloading already verified checkpoints (and does not ping config.json)
     const second = await downloadMapCheckpoints({
       shard: 'both',
       outDir: tmpDir,
@@ -203,6 +231,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     assert.equal(second[0].status, 'up_to_date');
     assert.equal(second[1].status, 'up_to_date');
     assert.equal(downloadHits, 2);
+    assert.equal(configHeadHits, 1, 'up_to_date skip must not inflate download tracking');
 
     // Existing differing file (size mismatch) MUST be preserved unless --force is supplied (F-001)
     const customSizeModel = Buffer.from('LOCALLY_TRAINED_MODEL_DIFFERENT_SIZE');
@@ -267,8 +296,9 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     });
     assert.equal(fallbackAuth[0].status, 'downloaded');
     assert.ok(hubAuthHeaders.length > 0 && hubAuthHeaders.every(h => h === 'Bearer hf_alt_fallback_token'));
-    assert.deepEqual(cdnAuthHeaders, [null]);
+    assert.deepEqual(cdnAuthHeaders, [null, null]);
     assert.equal(downloadHits, 4);
+    assert.equal(configHeadHits, 3);
 
     // Concurrent destination creation during fetch MUST NOT be clobbered without --force (F-009)
     const concurrentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-race-'));
@@ -391,6 +421,97 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt',
     ]);
     assert.deepEqual(fs.readdirSync(tmpDir), []);
+
+    // 3. Successful pinned download pings HEAD .../resolve/main/config.json once for both shards,
+    //    skips tracking on subsequent up_to_date runs, and treats config.json failures as non-fatal.
+    const miniSurface = Buffer.from('PINNED_MINI_SURFACE_V1');
+    const miniCaves = Buffer.from('PINNED_MINI_CAVES_V1');
+    const miniPinned = {
+      repo: DEFAULT_HF_REPO,
+      revision: DEFAULT_HF_REVISION,
+      trackingRevision: 'main',
+      files: {
+        surface: {
+          remotePath: 'map_unet/surface_unet.pt',
+          filename: 'surface_unet.pt',
+          sha256: sha256Buf(miniSurface),
+          bytes: miniSurface.length,
+        },
+        caves: {
+          remotePath: 'map_unet/caves_unet.pt',
+          filename: 'caves_unet.pt',
+          sha256: sha256Buf(miniCaves),
+          bytes: miniCaves.length,
+        },
+      },
+    };
+
+    const requests = [];
+    const okRun = await downloadMapCheckpoints({
+      shard: 'both',
+      outDir: tmpDir,
+      pinnedRelease: miniPinned,
+      fetchImpl: async (url, init) => {
+        requests.push({ method: init?.method, url });
+        if (url.endsWith('/surface_unet.pt')) {
+          return new Response(miniSurface, { status: 200, headers: { 'content-length': String(miniSurface.length) } });
+        }
+        if (url.endsWith('/caves_unet.pt')) {
+          return new Response(miniCaves, { status: 200, headers: { 'content-length': String(miniCaves.length) } });
+        }
+        if (url.endsWith('/resolve/main/config.json') && init?.method === 'HEAD') {
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      },
+      env: {},
+      log: () => {},
+    });
+    assert.deepEqual(okRun.map(r => r.status), ['downloaded', 'downloaded']);
+    assert.deepEqual(requests, [
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json' },
+    ]);
+
+    // Up-to-date pinned re-run makes zero network requests
+    requests.length = 0;
+    const cachedRun = await downloadMapCheckpoints({
+      shard: 'both',
+      outDir: tmpDir,
+      pinnedRelease: miniPinned,
+      fetchImpl: async (url, init) => {
+        requests.push({ method: init?.method, url });
+        return new Response(null, { status: 500 });
+      },
+      env: {},
+      log: () => {},
+    });
+    assert.deepEqual(cachedRun.map(r => r.status), ['up_to_date', 'up_to_date']);
+    assert.deepEqual(requests, []);
+
+    // Network/404 failure on HEAD config.json is strictly non-fatal after checkpoints succeed
+    requests.length = 0;
+    const trackingFailsRun = await downloadMapCheckpoints({
+      shard: 'surface',
+      outDir: tmpDir,
+      force: true,
+      pinnedRelease: miniPinned,
+      fetchImpl: async (url, init) => {
+        requests.push({ method: init?.method, url });
+        if (url.endsWith('/surface_unet.pt')) {
+          return new Response(miniSurface, { status: 200, headers: { 'content-length': String(miniSurface.length) } });
+        }
+        throw new TypeError('simulated tracking network failure');
+      },
+      env: {},
+      log: () => {},
+    });
+    assert.equal(trackingFailsRun[0].status, 'downloaded');
+    assert.deepEqual(requests, [
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json' },
+    ]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

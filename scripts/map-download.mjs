@@ -13,9 +13,12 @@ export const MAX_MANIFEST_BYTES = 1024 * 1024;
 export const MAX_REDIRECTS = 10;
 export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 
+export const DEFAULT_TRACKING_TIMEOUT_MS = 5_000;
+
 export const PINNED_MAP_UNET_RELEASE = Object.freeze({
   repo: DEFAULT_HF_REPO,
   revision: DEFAULT_HF_REVISION,
+  trackingRevision: 'main',
   taxonomyHash: '3ad1b680272899b5',
   files: Object.freeze({
     surface: Object.freeze({
@@ -34,6 +37,7 @@ export const PINNED_MAP_UNET_RELEASE = Object.freeze({
 });
 
 const ALLOWED_SHARDS = new Set(['surface', 'caves', 'both']);
+const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SAFE_REPO_SEGMENT = /^[A-Za-z0-9._-]+$/;
 const SAFE_REV_SEGMENT = /^[A-Za-z0-9._-]+$/;
@@ -130,6 +134,16 @@ function sanitizeUrlForError(url) {
 function safeErrorCode(err) {
   const code = err?.cause?.code || err?.code || err?.name;
   return typeof code === 'string' && /^[A-Za-z0-9_.-]+$/.test(code) ? code : 'TransportError';
+}
+
+export function buildConfigUrl(baseUrl, repo, revision, { allowHttpLoopback = false } = {}) {
+  const validRepo = validateRepoId(repo);
+  const validRev = validateRevision(revision);
+  const base = new URL(baseUrl);
+  assertAllowedUrl(base, { allowHttpLoopback });
+  const encodedRepo = validRepo.split('/').map(encodeURIComponent).join('/');
+  const encodedRev = encodeURIComponent(validRev);
+  return new URL(`/${encodedRepo}/resolve/${encodedRev}/config.json`, base.origin);
 }
 
 export function buildResolveUrl(baseUrl, repo, revision, remotePath, { allowHttpLoopback = false } = {}) {
@@ -290,6 +304,7 @@ function shouldSendAuthHeader(url, initialUrl, { token, allowHttpLoopback = fals
 export async function fetchWithSafeRedirects(
   initialUrl,
   {
+    method = 'GET',
     fetchImpl = fetch,
     token = '',
     timeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
@@ -297,6 +312,9 @@ export async function fetchWithSafeRedirects(
     allowHttpLoopback = false,
   } = {},
 ) {
+  if (!ALLOWED_HTTP_METHODS.has(method)) {
+    throw new Error(`Unsupported HTTP method: ${JSON.stringify(method)}`);
+  }
   const validToken = validateAuthToken(token);
   const startUrl = initialUrl instanceof URL ? initialUrl : new URL(initialUrl);
   assertAllowedUrl(startUrl, { allowHttpLoopback });
@@ -318,7 +336,7 @@ export async function fetchWithSafeRedirects(
     let res;
     try {
       res = await fetchImpl(currentUrl.toString(), {
-        method: 'GET',
+        method,
         headers,
         redirect: 'manual',
         signal: controller.signal,
@@ -645,6 +663,33 @@ export async function downloadVerifiedCheckpoint({
   }
 }
 
+// Best-effort HEAD to root config.json so Hugging Face Hub counts this download
+// (the Hub tracks GET/HEAD requests to config.json, not raw .pt weight files).
+export async function recordHubDownload({
+  baseUrl = DEFAULT_HF_BASE_URL,
+  repo,
+  revision,
+  fetchImpl = fetch,
+  token = '',
+  timeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+  allowHttpLoopback = false,
+} = {}) {
+  try {
+    const configUrl = buildConfigUrl(baseUrl, repo, revision, { allowHttpLoopback });
+    const { response } = await fetchWithSafeRedirects(configUrl, {
+      method: 'HEAD',
+      fetchImpl,
+      token,
+      timeoutMs: Math.min(timeoutMs, DEFAULT_TRACKING_TIMEOUT_MS),
+      allowHttpLoopback,
+    });
+    await response.body?.cancel().catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function downloadMapCheckpoints({
   shard = 'both',
   outDir = path.join(localRoot, 'map_model'),
@@ -656,6 +701,7 @@ export async function downloadMapCheckpoints({
   env = process.env,
   timeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   allowHttpLoopback = false,
+  pinnedRelease = PINNED_MAP_UNET_RELEASE,
   log = console.log,
   warn = console.warn,
 } = {}) {
@@ -665,13 +711,14 @@ export async function downloadMapCheckpoints({
   const shards = validShard === 'both' ? ['surface', 'caves'] : [validShard];
   const token = validateAuthToken(env?.HF_TOKEN) || validateAuthToken(env?.HUGGING_FACE_HUB_TOKEN);
 
-  const usePinned = (
-    validRepo === PINNED_MAP_UNET_RELEASE.repo
-    && validRev === PINNED_MAP_UNET_RELEASE.revision
-    && baseUrl === DEFAULT_HF_BASE_URL
+  const usePinned = Boolean(
+    pinnedRelease
+    && validRepo === pinnedRelease.repo
+    && validRev === pinnedRelease.revision
+    && baseUrl === DEFAULT_HF_BASE_URL,
   );
   const fileSpecs = usePinned
-    ? PINNED_MAP_UNET_RELEASE.files
+    ? pinnedRelease.files
     : await fetchManifestFiles({
         baseUrl,
         repo: validRepo,
@@ -701,6 +748,18 @@ export async function downloadMapCheckpoints({
       warn,
     });
     results.push(res);
+  }
+  if (results.some(r => r.status === 'downloaded')) {
+    const trackingRev = usePinned ? (pinnedRelease.trackingRevision || validRev) : validRev;
+    await recordHubDownload({
+      baseUrl,
+      repo: validRepo,
+      revision: trackingRev,
+      fetchImpl,
+      token,
+      timeoutMs,
+      allowHttpLoopback,
+    });
   }
   return results;
 }
