@@ -1,5 +1,5 @@
 import { belowStandingLimit, collectionOrders, mushroomProducts, orderedSource, rememberedSource, shoppingCost } from './orders.mjs';
-import { lookupFrontierBonus } from './map-predictor.mjs';
+import { lookupFrontierBonus, resolveFindPoiSpec } from './map-predictor.mjs';
 import { bulbYield, forageNearStairs, caveScouts, caveScoutSighting, caveSearchInterest, witnessedStairs } from './cave-forage.mjs';
 import { recipeBatch } from './recipe-batch.mjs';
 import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } from './station-route.mjs';
@@ -1703,10 +1703,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
       };
       return ((preferences[wanted] ?? preferences[need])?.[terrain] ?? 0) + (candidate.road === true ? 6 : 0);
     };
+    const activeMapPrediction = memory.map_prediction && (
+      memory.map_prediction.need === wanted || memory.map_prediction.need === need
+      || memory.map_prediction.target === wanted || memory.map_prediction.target === need
+    ) ? (memory.map_prediction.prediction ?? memory.map_prediction) : null;
     const rank = (candidate, discovery, cost) => {
       const searchedCount = searched.filter(entry => entry.sector === searchSector(candidate)).reduce((sum, entry) => sum + entry.visits, 0);
       const novelty = discovery ? 32 : visited.length ? Math.min(16, ...visited.map(previous => distance(candidate, previous))) : 12;
-      const modelBonus = discovery ? lookupFrontierBonus(memory.map_prediction, candidate) : 0;
+      const modelBonus = discovery ? lookupFrontierBonus(activeMapPrediction, candidate) : 0;
       return terrainInterest(candidate) + novelty + modelBonus - searchedCount * 18 - cost / 8;
     };
     for (const candidate of frontiers) {
@@ -2985,12 +2989,23 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (surveyed >= goal.regions) return { status: 'succeeded', reason: `Wilson has walked through ${surveyed} distinct surface regions.` };
     goalPlan = () => explore(`Explore fresh surface ground (${surveyed} of ${goal.regions} regions walked).`);
   } else if (goal.type === 'find_poi') {
-    if (typeof goal.target !== 'string' || !goal.target.trim()) return blocked('find_poi requires a target biome or POI name.');
-    const norm = goal.target.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    const seen = [...list(observation.structures), ...list(observation.targets), ...list(observation.mobs)].find(e =>
-      validPoint(e) && typeof e.prefab === 'string' && (e.prefab === norm || norm.endsWith(e.prefab) || e.prefab.includes(norm.replace(/^poi_/, ''))));
-    if (seen) return { status: 'succeeded', reason: `Observed ${seen.prefab} at (${Math.round(seen.x)}, ${Math.round(seen.z)}).` };
-    goalPlan = () => explore(`Search for ${goal.target} using MapUNet fog-of-war predictions.`, [{ prefab: goal.target, amount: 1 }]);
+    const spec = resolveFindPoiSpec(observation.world?.shard, goal.target);
+    if (!spec) return blocked(`Unsupported find_poi target ${JSON.stringify(goal.target)} for shard ${observation.world?.shard ?? 'unknown'}.`);
+    const seenEntity = spec.prefabs?.length
+      ? [...list(observation.structures), ...list(observation.targets), ...list(observation.mobs)]
+          .find(e => validPoint(e) && spec.prefabs.includes(e.prefab))
+      : null;
+    if (seenEntity) {
+      return { status: 'succeeded', reason: `Observed ${seenEntity.prefab} at (${Math.round(seenEntity.x)}, ${Math.round(seenEntity.z)}).` };
+    }
+    const seenTerrain = spec.terrainTypes?.length
+      ? [observation.terrain, ...list(observation.map_samples)]
+          .find(s => validPoint(s) && s.passable !== false && spec.terrainTypes.includes(s.terrain_type))
+      : null;
+    if (seenTerrain) {
+      return { status: 'succeeded', reason: `Observed ${spec.channel} terrain (${seenTerrain.terrain_type}) at (${Math.round(seenTerrain.x)}, ${Math.round(seenTerrain.z)}).` };
+    }
+    goalPlan = () => explore(`Search for ${spec.channel} using MapUNet fog-of-war predictions.`, [{ prefab: spec.channel, amount: 1 }]);
   } else if (goal.type === 'provision') {
     const carried = carriedFoodHunger(observation);
     if (carried >= goal.hunger) return { status: 'succeeded', reason: `Carried food supplies ${Math.floor(carried)} hunger.` };

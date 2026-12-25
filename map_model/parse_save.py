@@ -33,12 +33,10 @@ from .taxonomy import (
 
 # Precompiled regexes for DST's deterministic Lua serializer format
 _RE_ENT_BLOCK = re.compile(
-    r'tablefunctions\["ents_([^"]+)_fn"\] = function\(\)\s*return \{(.*?)\}\s*end',
+    r'tablefunctions\["ents_([^"]+)_fn"\] = function\(\)\s*return \{',
     re.S,
 )
-_RE_XZ_PAIR = re.compile(
-    r'(?:\bx=([-\d.eE+]+)[^}]*?\bz=([-\d.eE+]+)|\bz=([-\d.eE+]+)[^}]*?\bx=([-\d.eE+]+))'
-)
+_RE_TOP_FIELD = re.compile(r'(?:^|[,{\s])([xz])=([-\d.eE+]+)')
 _RE_MAP_FN = re.compile(
     r'tablefunctions\["map_fn"\] = function\(\)\s*return \{(.*)\}\s*end\s*savedata\["map"\]',
     re.S,
@@ -115,9 +113,10 @@ def _rasterize_polygon_into(
     if x1 < x0 or y1 < y0:
         return
 
-    # Sample tile centers (tx + 0.5, ty + 0.5)
-    gx = np.arange(x0, x1 + 1, dtype=np.float64) + 0.5
-    gy = np.arange(y0, y1 + 1, dtype=np.float64) + 0.5
+    # Sample exact DST tile centers: tile (tx, ty) has world center ((tx - W/2)*4, (ty - H/2)*4),
+    # which corresponds to continuous tile coordinate (tx, ty) when px = wx/4 + W/2.
+    gx = np.arange(x0, x1 + 1, dtype=np.float64)
+    gy = np.arange(y0, y1 + 1, dtype=np.float64)
     xx, yy = np.meshgrid(gx, gy)  # [h_box, w_box]
 
     inside = np.zeros(xx.shape, dtype=bool)
@@ -256,6 +255,36 @@ def _parse_tiles(map_body: str) -> Tuple[int, int, np.ndarray]:
     return width, height, tiles
 
 
+def _strip_nested_braces(record: str) -> str:
+    """Remove nested `{...}` subtables from a single entity record so only top-level fields remain."""
+    out: List[str] = []
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in record:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            if depth == 0:
+                out.append(ch)
+        else:
+            if ch == '"':
+                in_str = True
+                if depth == 0:
+                    out.append(ch)
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                out.append(ch)
+    return "".join(out)
+
+
 def _parse_entities(
     text: str, width: int, height: int, spec: ShardSpec
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -269,12 +298,25 @@ def _parse_entities(
         is_spawn = prefab in spawn_set
         if poi_idx is None and not is_spawn:
             continue
-        body = m.group(2)
-        for pm in _RE_XZ_PAIR.finditer(body):
-            if pm.group(1) is not None:
-                wx, wz = float(pm.group(1)), float(pm.group(2))
-            else:
-                wz, wx = float(pm.group(3)), float(pm.group(4))
+        body, _ = _extract_balanced_braces(text, m.end() - 1)
+        idx = 0
+        n = len(body)
+        while idx < n:
+            brace = body.find("{", idx)
+            if brace == -1:
+                break
+            rec, end_idx = _extract_balanced_braces(body, brace)
+            idx = end_idx + 1
+            top = _strip_nested_braces(rec)
+            wx: Optional[float] = None
+            wz: Optional[float] = None
+            for fm in _RE_TOP_FIELD.finditer(top):
+                if fm.group(1) == "x":
+                    wx = float(fm.group(2))
+                elif fm.group(1) == "z":
+                    wz = float(fm.group(2))
+            if wx is None or wz is None:
+                continue
             tx, ty = world_to_tile(wx, wz, width, height)
             if 0 <= tx < width and 0 <= ty < height:
                 if poi_idx is not None:
@@ -354,10 +396,35 @@ def save_parsed_map(parsed: ParsedMap, out_path: str | Path) -> Path:
     return out
 
 
-def load_parsed_map(npz_path: str | Path) -> ParsedMap:
-    """Load a compressed `.npz` map back into a `ParsedMap`."""
+def is_valid_map_file(npz_path: str | Path, expected_shard: str) -> bool:
+    """Return True iff `.npz` exists, matches expected shard, and matches current TAXONOMY_HASH."""
+    p = Path(npz_path)
+    if not p.is_file():
+        return False
+    try:
+        with np.load(p, allow_pickle=False) as d:
+            return (
+                str(d["shard"]) == expected_shard
+                and str(d["taxonomy_hash"]) == TAXONOMY_HASH
+            )
+    except Exception:
+        return False
+
+
+def load_parsed_map(npz_path: str | Path, expected_shard: Optional[str] = None) -> ParsedMap:
+    """Load a compressed `.npz` map back into a `ParsedMap`, verifying taxonomy fingerprint."""
     with np.load(npz_path, allow_pickle=False) as d:
+        stored_hash = str(d["taxonomy_hash"]) if "taxonomy_hash" in d else ""
+        if stored_hash != TAXONOMY_HASH:
+            raise ValueError(
+                f"Map file {npz_path} has taxonomy_hash={stored_hash!r}, expected {TAXONOMY_HASH!r}. "
+                "Regenerate the dataset with `npm run map:generate`."
+            )
         shard = str(d["shard"])
+        if expected_shard is not None and shard != expected_shard:
+            raise ValueError(
+                f"Map file {npz_path} is for shard {shard!r}, expected {expected_shard!r}."
+            )
         width = int(d["width"])
         height = int(d["height"])
         tiles = d["tiles"]

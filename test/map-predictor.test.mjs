@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RevealedTileMap, MapPredictorClient, lookupFrontierBonus, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
+import { RevealedTileMap, MapPredictorClient, lookupFrontierBonus, resolveFindPoiSpec, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
 import { createSurvivalMemory, planSurvival } from '../src/survival.mjs';
 import { createNavigation, observeNavigation } from '../src/navigation.mjs';
 
-test('RevealedTileMap tracks uncapped revealed tiles strictly from client observations', () => {
+test('RevealedTileMap tracks uncapped revealed tiles and detects odd/even tile parity', () => {
   const map = new RevealedTileMap();
   const worldKey = JSON.stringify(['w1', 'surface']);
   const samples = [];
@@ -15,21 +15,28 @@ test('RevealedTileMap tracks uncapped revealed tiles strictly from client observ
   }
   map.observe(worldKey, {
     lifecycle: 'in_game',
+    terrain: { x: 2, z: 2, tile: 6, passable: true, tile_center: { x: 2, z: 2 } },
     map_samples: samples,
     structures: [{ prefab: 'pighouse', x: 12, z: -8 }],
     targets: [{ prefab: 'rock2', x: -16, z: 24 }],
   });
   assert.equal(map.size(worldKey), 2500, 'should retain >2048 tiles without capping');
   const exported = map.exportForWorld(worldKey);
+  assert.equal(exported.width, 511);
   assert.equal(exported.revealed_tiles.length, 2500);
   assert.equal(exported.witnessed_pois.length, 2);
 });
 
-test('targetForGoal maps surface and caves goals/resources to canonical channels', () => {
-  assert.equal(targetForGoal('surface', { type: 'find_poi', target: 'pig_king' }), 'pig_king');
-  assert.equal(targetForGoal('surface', { type: 'gather', product: 'goldnugget', count: 4 }), 'poi_gold_rock');
-  assert.equal(targetForGoal('caves', { type: 'labyrinth' }), 'poi_ancient_guardian');
-  assert.equal(targetForGoal('caves', { type: 'scout', prefab: 'lichen' }), 'poi_lichen');
+test('targetForGoal and resolveFindPoiSpec validate shard-specific aliases and reject invalid targets', () => {
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'pig_king' }), { target: 'poi_pigking', need: 'pig_king' });
+  assert.deepEqual(targetForGoal('surface', { type: 'gather', product: 'goldnugget', count: 4 }), { target: 'poi_gold_rock', need: 'goldnugget' });
+  assert.equal(targetForGoal('caves', { type: 'labyrinth' }), null, 'labyrinth uses labyrinthStep and should not request unused predictions');
+  assert.deepEqual(targetForGoal('caves', { type: 'scout', prefab: 'lichen' }), { target: 'poi_lichen', need: 'lichen' });
+  assert.equal(resolveFindPoiSpec('surface', 'poi_'), null);
+  assert.equal(resolveFindPoiSpec('surface', 'ancient_guardian'), null);
+  assert.equal(resolveFindPoiSpec('caves', 'ancient_guardian')?.channel, 'poi_ancient_guardian');
+  assert.deepEqual(worldToTile(0, 0, 425, 425), [213, 213]);
+  assert.deepEqual(worldToTile(0, 0, 454, 454), [227, 227]);
 });
 
 test('lookupFrontierBonus boosts predicted travel-optimal frontiers', () => {
@@ -47,37 +54,40 @@ test('lookupFrontierBonus boosts predicted travel-optimal frontiers', () => {
   assert.equal(lookupFrontierBonus(null, { x: 100, z: 0 }), 0);
 });
 
-test('MapPredictorClient forwards revealed map payload and handles offline gracefully', async () => {
-  let received = null;
-  const fakeFetch = async (url, opts) => {
-    received = { url, body: JSON.parse(opts.body) };
-    return {
-      ok: true,
-      async json() {
-        return {
-          shard: 'surface',
-          predictions: { poi_pigking: { channel: 'poi_pigking', max_fog_prob: 0.72, peaks: [{ x: 200, z: -120, probability: 0.72 }], ranked_frontiers: [{ x: 20, z: 0, score: 0.9 }] } },
-        };
-      },
-    };
-  };
-  const client = new MapPredictorClient({ baseUrl: 'http://127.0.0.1:8768', fetchImpl: fakeFetch });
+test('MapPredictorClient handles offline errors, changed frontiers, and out-of-order responses', async () => {
+  let clock = 1000;
+  const resolvers = [];
+  const fakeFetch = (_url, _opts) => new Promise((resolve, reject) => resolvers.push({ resolve, reject }));
+  const client = new MapPredictorClient({ baseUrl: 'http://127.0.0.1:8768', fetchImpl: fakeFetch, now: () => clock });
   const worldKey = JSON.stringify(['w2', 'surface']);
-  client.observe(worldKey, { lifecycle: 'in_game', terrain: { x: 0, z: 0, tile: 6, passable: true } });
-  const res = await client.predict({
-    worldKey,
-    shard: 'surface',
-    player: { x: 0, z: 0 },
-    frontiers: [{ x: 20, z: 0, heading_x: 1, heading_z: 0 }],
-    targets: ['poi_pigking'],
-  });
-  assert.equal(received.url, 'http://127.0.0.1:8768/predict');
-  assert.equal(received.body.revealed_tiles.length, 1);
-  assert.deepEqual(worldToTile(0, 0), [212, 212]);
-  assert.equal(res.predictions.poi_pigking.peaks[0].x, 200);
+  const tiles = Array.from({ length: 12 }, (_, i) => ({ x: i * 4, z: 0, tile: 6, passable: true }));
+  client.observe(worldKey, { lifecycle: 'in_game', map_samples: tiles });
+
+  const fA = [{ x: 20, z: 0 }];
+  const fB = [{ x: -20, z: 0 }];
+  client.refreshAsync({ worldKey, shard: 'surface', player: { x: 0, z: 0 }, frontiers: fA, target: 'poi_pigking' });
+  client.refreshAsync({ worldKey, shard: 'surface', player: { x: 0, z: 0 }, frontiers: fB, target: 'poi_pigking' });
+  assert.equal(resolvers.length, 2);
+
+  // Resolve newer request #2 FIRST, then older request #1 — #1 must be discarded!
+  resolvers[1].resolve({ ok: true, async json() { return { predictions: { poi_pigking: { max_fog_prob: 0.9, ranked_frontiers: [{ x: -20, z: 0, score: 1.0 }] } } }; } });
+  await new Promise(r => setImmediate(r));
+  resolvers[0].resolve({ ok: true, async json() { return { predictions: { poi_pigking: { max_fog_prob: 0.1, ranked_frontiers: [{ x: 20, z: 0, score: 1.0 }] } } }; } });
+  await new Promise(r => setImmediate(r));
+
+  const cachedB = client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers: fB });
+  assert.equal(cachedB?.ranked_frontiers[0].x, -20, 'newer response must win over out-of-order older response');
+  assert.equal(client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers: fA }), null, 'changed frontiers invalidate cache');
+
+  // Offline failure must clear stale cache
+  clock += 20_000;
+  client.refreshAsync({ worldKey, shard: 'surface', player: { x: 0, z: 0 }, frontiers: fB, target: 'poi_pigking' });
+  resolvers[2].reject(new Error('ECONNREFUSED'));
+  await new Promise(r => setImmediate(r));
+  assert.equal(client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers: fB }), null);
 });
 
-test('survival planner steers find_poi toward UNet-ranked frontier and succeeds when observed', () => {
+test('survival planner steers find_poi accurately, rejects invalid targets, and ignores unrelated predictions during food detours', () => {
   const baseObs = {
     lifecycle: 'in_game',
     world: { id: 'w3', shard: 'surface', day: 1, time: 0.2, phase: 'day', time_to_night: 300 },
@@ -98,23 +108,49 @@ test('survival planner steers find_poi toward UNet-ranked frontier and succeeds 
     lights: [],
   };
   const nav = observeNavigation(createNavigation(), baseObs);
-  const goal = { type: 'find_poi', target: 'pigking' };
+  const goal = { type: 'find_poi', target: 'pig_king' };
   const memory = {
     ...createSurvivalMemory(baseObs, goal, nav),
     map_prediction: {
-      max_fog_prob: 0.85,
-      ranked_frontiers: [
-        { x: -20, z: 0, score: 1.0 },
-        { x: 20, z: 0, score: 0.05 },
-      ],
+      target: 'poi_pigking',
+      need: 'pig_king',
+      prediction: {
+        max_fog_prob: 0.85,
+        ranked_frontiers: [
+          { x: -20, z: 0, score: 1.0 },
+          { x: 20, z: 0, score: 0.05 },
+        ],
+      },
     },
   };
   const plan = planSurvival(baseObs, goal, memory);
   assert.equal(plan.command?.verb, 'move_to');
   assert.equal(plan.command?.args?.x, -20, 'should pick UNet-preferred frontier at x=-20');
 
-  // Once pigking is observed, find_poi succeeds immediately
+  // Advertised alias `pig_king` succeeds on exact `pigking` prefab
   const doneObs = { ...baseObs, structures: [{ target_id: '99', prefab: 'pigking', x: -30, z: 4 }] };
-  const donePlan = planSurvival(doneObs, goal, memory);
-  assert.equal(donePlan.status, 'succeeded');
+  assert.equal(planSurvival(doneObs, goal, memory).status, 'succeeded');
+
+  // Invalid target `poi_` must be blocked even when arbitrary structures are visible
+  assert.equal(planSurvival(doneObs, { type: 'find_poi', target: 'poi_' }, memory).status, 'blocked');
+
+  // Biome target succeeds on matching revealed terrain
+  const biomeObs = { ...baseObs, terrain: { x: 0, z: 0, tile: 30, terrain_type: 'DECIDUOUS', terrain_class: 'forest', passable: true } };
+  assert.equal(planSurvival(biomeObs, { type: 'find_poi', target: 'pig_king_biome' }, memory).status, 'succeeded');
+
+  // Competing food deficit must NOT be steered by an unrelated pig_king prediction
+  const hungryObs = {
+    ...baseObs,
+    player: { ...baseObs.player, hunger: { current: 25, max: 150 } },
+    inventory: { free_slots: 10, counts: { torch: 1 }, items: [{ item_id: '1', prefab: 'torch', count: 1, equipslot: 'hands', fuel_percent: 0.9 }], equipped: {} },
+    fog_frontiers: [
+      { x: 20, z: 0, tile: 6, terrain_type: 'GRASS', terrain_class: 'grassland', passable: true, approach_x: 20, approach_z: 0 },
+      { x: -20, z: 0, tile: 3, terrain_type: 'ROCKY', terrain_class: 'rocky', passable: true, approach_x: -20, approach_z: 0 },
+    ],
+  };
+  const hungryNav = observeNavigation(createNavigation(), hungryObs);
+  const hungryMem = { ...memory, navigation: hungryNav };
+  const foodPlan = planSurvival(hungryObs, goal, hungryMem);
+  assert.equal(foodPlan.safety, 'food');
+  assert.equal(foodPlan.command?.args?.x, 20, 'food detour must pick grassland (+20) over rocky (-20) despite pig_king prediction');
 });

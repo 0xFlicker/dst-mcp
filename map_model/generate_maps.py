@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import glob
 import json
 import os
@@ -22,11 +23,12 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from .parse_save import parse_save_file, save_parsed_map
+from .parse_save import is_valid_map_file, parse_save_file, save_parsed_map
 from .taxonomy import TAXONOMY_HASH, get_shard_spec
 
 DEFAULT_DST_MAC = Path.home() / (
@@ -60,73 +62,74 @@ def resolve_dst_server_bin() -> Path:
 def generate_one_map(
     dst_bin: Path,
     out_path: Path,
-    tmp_root: Path,
+    tmp_parent: Path,
     shard: str,
     port: int,
     timeout_sec: float = 90.0,
 ) -> Tuple[bool, float, str]:
-    """Generate a single DST map, parse it to `.npz`, and remove the temp cluster."""
+    """Generate a single DST map in an isolated temp dir, parse to `.npz`, and clean up."""
     spec = get_shard_spec(shard)
-    shutil.rmtree(tmp_root, ignore_errors=True)
-    cluster_dir = tmp_root / "dst-gen" / "MapGen"
-    shard_dir = cluster_dir / "Master"
-    shard_dir.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"_tmp_{spec.shard}_", dir=str(tmp_parent)))
+    t0 = time.monotonic()
+    proc: Optional[subprocess.Popen] = None
+    try:
+        cluster_dir = tmp_root / "dst-gen" / "MapGen"
+        shard_dir = cluster_dir / "Master"
+        shard_dir.mkdir(parents=True, exist_ok=True)
 
-    (cluster_dir / "cluster.ini").write_text(
-        "[GAMEPLAY]\n"
-        "game_mode = survival\n"
-        "max_players = 1\n"
-        "pvp = false\n"
-        "[NETWORK]\n"
-        "cluster_name = MapGen\n"
-        "offline_cluster = true\n"
-        "lan_only_cluster = true\n"
-        "[SHARD]\n"
-        "shard_enabled = false\n"
-        "[MISC]\n"
-        "console_enabled = true\n",
-        encoding="utf-8",
-    )
-    (cluster_dir / "cluster_token.txt").write_text("offline_dummy_token\n", encoding="utf-8")
-    (shard_dir / "server.ini").write_text(
-        f"[NETWORK]\nserver_port = {port}\n"
-        f"[SHARD]\nis_master = true\n"
-        f"[STEAM]\nmaster_server_port = {27100 + (port % 4000)}\n"
-        f"authentication_port = {31100 + (port % 4000)}\n",
-        encoding="utf-8",
-    )
-    if spec.shard == "caves":
-        (shard_dir / "worldgenoverride.lua").write_text(
-            'return {\n    override_enabled = true,\n    preset = "DST_CAVE",\n}\n',
+        (cluster_dir / "cluster.ini").write_text(
+            "[GAMEPLAY]\n"
+            "game_mode = survival\n"
+            "max_players = 1\n"
+            "pvp = false\n"
+            "[NETWORK]\n"
+            "cluster_name = MapGen\n"
+            "offline_cluster = true\n"
+            "lan_only_cluster = true\n"
+            "[SHARD]\n"
+            "shard_enabled = false\n"
+            "[MISC]\n"
+            "console_enabled = true\n",
             encoding="utf-8",
         )
+        (cluster_dir / "cluster_token.txt").write_text("offline_dummy_token\n", encoding="utf-8")
+        (shard_dir / "server.ini").write_text(
+            f"[NETWORK]\nserver_port = {port}\n"
+            f"[SHARD]\nis_master = true\n"
+            f"[STEAM]\nmaster_server_port = {27100 + (port % 4000)}\n"
+            f"authentication_port = {31100 + (port % 4000)}\n",
+            encoding="utf-8",
+        )
+        if spec.shard == "caves":
+            (shard_dir / "worldgenoverride.lua").write_text(
+                'return {\n    override_enabled = true,\n    preset = "DST_CAVE",\n}\n',
+                encoding="utf-8",
+            )
 
-    t0 = time.monotonic()
-    proc = subprocess.Popen(
-        [
-            str(dst_bin),
-            "-persistent_storage_root",
-            str(tmp_root),
-            "-conf_dir",
-            "dst-gen",
-            "-cluster",
-            "MapGen",
-            "-shard",
-            "Master",
-            "-bind_ip",
-            "127.0.0.1",
-            "-port",
-            str(port),
-            "-skip_update_server_mods",
-        ],
-        cwd=str(dst_bin.parent),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+        proc = subprocess.Popen(
+            [
+                str(dst_bin),
+                "-persistent_storage_root",
+                str(tmp_root),
+                "-conf_dir",
+                "dst-gen",
+                "-cluster",
+                "MapGen",
+                "-shard",
+                "Master",
+                "-bind_ip",
+                "127.0.0.1",
+                "-port",
+                str(port),
+                "-skip_update_server_mods",
+            ],
+            cwd=str(dst_bin.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
-    saved_file: Optional[Path] = None
-    try:
+        saved_file: Optional[Path] = None
         pattern = str(shard_dir / "save" / "session" / "*" / "000000*.meta")
         while time.monotonic() - t0 < timeout_sec:
             metas = glob.glob(pattern)
@@ -136,7 +139,6 @@ def generate_one_map(
                     saved_file = cand
                     break
             if proc.poll() is not None:
-                # Check once more in case it wrote right before exiting
                 metas = glob.glob(pattern)
                 if metas:
                     cand = Path(metas[0][:-5])
@@ -144,7 +146,7 @@ def generate_one_map(
                         saved_file = cand
                 break
             time.sleep(0.15)
-    finally:
+
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -153,38 +155,48 @@ def generate_one_map(
                 proc.kill()
                 proc.wait()
 
-    if saved_file is None:
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        return False, time.monotonic() - t0, "worldgen did not produce a save file"
+        if saved_file is None:
+            return False, time.monotonic() - t0, "worldgen did not produce a save file"
 
-    try:
         parsed = parse_save_file(saved_file, shard=spec.shard)
         save_parsed_map(parsed, out_path)
+        return True, time.monotonic() - t0, f"{parsed.width}x{parsed.height} pois={len(parsed.poi_coords)}"
     except Exception as exc:
+        return False, time.monotonic() - t0, f"error: {exc}"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
         shutil.rmtree(tmp_root, ignore_errors=True)
-        return False, time.monotonic() - t0, f"parse error: {exc}"
-
-    shutil.rmtree(tmp_root, ignore_errors=True)
-    return True, time.monotonic() - t0, f"{parsed.width}x{parsed.height} pois={len(parsed.poi_coords)}"
 
 
 def write_splits(dataset_dir: Path, seed: int = 1337) -> Path:
-    """Create deterministic 90/5/5 train/val/test split manifests for available shards."""
-    splits: Dict[str, Dict[str, List[str]]] = {"taxonomy_hash": TAXONOMY_HASH}  # type: ignore[assignment]
+    """Create deterministic 90/5/5 train/val/test split manifests for valid shards."""
+    splits: Dict[str, object] = {"taxonomy_hash": TAXONOMY_HASH}
     rng = random.Random(seed)
     for shard in ("surface", "caves"):
         shard_dir = dataset_dir / shard
         if not shard_dir.is_dir():
             continue
-        files = sorted(p.name for p in shard_dir.glob("map_*.npz"))
+        files = sorted(
+            p.name
+            for p in shard_dir.glob("map_*.npz")
+            if is_valid_map_file(p, shard)
+        )
         if not files:
             continue
+        if len(files) < 3:
+            raise ValueError(
+                f"Shard {shard!r} has only {len(files)} valid maps; at least 3 required for train/val/test splits."
+            )
         shuffled = list(files)
         rng.shuffle(shuffled)
         n = len(shuffled)
-        n_val = max(1, int(round(n * 0.05))) if n >= 10 else max(1, n // 5)
-        n_test = max(1, int(round(n * 0.05))) if n >= 10 else max(1, n // 5)
-        n_train = max(1, n - n_val - n_test)
+        n_val = max(1, int(round(n * 0.05))) if n >= 10 else 1
+        n_test = max(1, int(round(n * 0.05))) if n >= 10 else 1
+        n_train = n - n_val - n_test
+        if n_train < 1 or n_val < 1 or n_test < 1:
+            raise ValueError(f"Invalid split cardinalities for {shard!r}: n={n}")
         splits[shard] = {
             "train": sorted(shuffled[:n_train]),
             "val": sorted(shuffled[n_train : n_train + n_val]),
@@ -201,19 +213,18 @@ def generate_shard(
     shard: str,
     count: int,
     workers: int,
-    base_port: int,
-) -> None:
+) -> int:
     shard_dir = dataset_dir / shard
     shard_dir.mkdir(parents=True, exist_ok=True)
     todo = [
         idx
         for idx in range(count)
-        if not (shard_dir / f"map_{idx:05d}.npz").is_file()
+        if not is_valid_map_file(shard_dir / f"map_{idx:05d}.npz", shard)
     ]
     already = count - len(todo)
     if not todo:
-        print(f"[{shard}] All {count} maps already exist in {shard_dir}.")
-        return
+        print(f"[{shard}] All {count} valid maps already exist in {shard_dir}.")
+        return 0
 
     # LAN-only DST servers strictly require server_port in [10998, 11018].
     # Cap workers to 16 so ports [11002..11017] stay unique and avoid 10999/11000.
@@ -223,7 +234,7 @@ def generate_shard(
         slot_pool.put(s)
 
     print(
-        f"[{shard}] Generating {len(todo)} maps ({already} already present) "
+        f"[{shard}] Generating {len(todo)} maps ({already} already valid) "
         f"with {workers} parallel workers..."
     )
     t_start = time.monotonic()
@@ -234,12 +245,11 @@ def generate_shard(
         slot = slot_pool.get()
         try:
             port = 11002 + slot
-            tmp_root = dataset_dir / f"_tmp_{shard}_{idx:05d}"
             out_path = shard_dir / f"map_{idx:05d}.npz"
             dt = 0.0
             info = ""
             for _ in range(3):
-                ok, dt, info = generate_one_map(dst_bin, out_path, tmp_root, shard, port)
+                ok, dt, info = generate_one_map(dst_bin, out_path, dataset_dir, shard, port)
                 if ok:
                     return idx, True, dt, info
             return idx, False, dt, info
@@ -265,6 +275,7 @@ def generate_shard(
                     f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
                     flush=True,
                 )
+    return failed
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -281,13 +292,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dst_bin = resolve_dst_server_bin()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    shards = ("surface", "caves") if args.shard == "both" else (args.shard,)
-    for i, shard in enumerate(shards):
-        generate_shard(dst_bin, args.out_dir, shard, count, workers, base_port=12000 + i * 5000)
+    lock_path = args.out_dir / ".generate.lock"
+    with open(lock_path, "w", encoding="utf-8") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Another map generator already holds {lock_path}.", file=sys.stderr)
+            return 1
 
-    splits_path = write_splits(args.out_dir)
-    print(f"Wrote splits manifest to {splits_path}")
-    return 0
+        total_failed = 0
+        shards = ("surface", "caves") if args.shard == "both" else (args.shard,)
+        for shard in shards:
+            total_failed += generate_shard(dst_bin, args.out_dir, shard, count, workers)
+
+        if total_failed > 0:
+            print(f"Generation incomplete: {total_failed} map(s) failed after retries.", file=sys.stderr)
+            return 1
+
+        splits_path = write_splits(args.out_dir)
+        print(f"Wrote splits manifest to {splits_path}")
+        return 0
 
 
 if __name__ == "__main__":

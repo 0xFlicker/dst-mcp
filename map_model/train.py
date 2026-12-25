@@ -149,7 +149,8 @@ def evaluate_fog_metrics(
         tv = batch["tile_vocab"].to(device)
         cf = batch["cont_feats"].to(device)
         bt = batch["biome_target"].to(device)
-        pt = smoother(batch["poi_target"].to(device))
+        pt_raw = batch["poi_target"].to(device)
+        pt = smoother(pt_raw)
         vm = batch["valid_mask"].to(device)
         rm = batch["revealed_mask"].to(device)
 
@@ -170,12 +171,13 @@ def evaluate_fog_metrics(
             union_b[bi] += float((p_m | t_m).sum())
 
         p_prob = torch.sigmoid(p_logits.float()).cpu().numpy()
-        p_true = pt.cpu().numpy()
+        # Use raw binary POI coordinates (never Gaussian halos) for localization error
+        p_true_raw = pt_raw.cpu().numpy()
         bsz = p_prob.shape[0]
         for pname, pidx in key_poi_indices.items():
             for b in range(bsz):
                 fog_b = fog[b]
-                true_mask = (p_true[b, pidx] >= 0.9) & fog_b
+                true_mask = (p_true_raw[b, pidx] > 0.5) & fog_b
                 if not np.any(true_mask):
                     continue
                 ty_arr, tx_arr = np.nonzero(true_mask)
@@ -222,14 +224,36 @@ def save_checkpoint(
 
 
 def load_checkpoint(
-    path: str | Path, device: torch.device | str = "cpu"
+    path: str | Path,
+    device: torch.device | str = "cpu",
+    expected_shard: Optional[str] = None,
 ) -> Tuple[MapUNet, Dict[str, object]]:
-    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Invalid checkpoint payload in {path}.")
     if ckpt.get("taxonomy_hash") != TAXONOMY_HASH:
         raise ValueError(
             f"Checkpoint taxonomy_hash {ckpt.get('taxonomy_hash')!r} != current {TAXONOMY_HASH!r}"
         )
+    if int(ckpt.get("pad_size", -1)) != PAD_SIZE:
+        raise ValueError(
+            f"Checkpoint pad_size {ckpt.get('pad_size')!r} != current {PAD_SIZE!r}"
+        )
+    shard = str(ckpt.get("shard", ""))
+    spec = get_shard_spec(shard)
+    if expected_shard is not None and spec.shard != expected_shard:
+        raise ValueError(
+            f"Checkpoint {path} is for shard {spec.shard!r}, expected {expected_shard!r}."
+        )
+    if tuple(ckpt.get("biomes", ())) != spec.biomes or tuple(ckpt.get("pois", ())) != spec.pois:
+        raise ValueError(f"Checkpoint {path} channel ordering does not match {spec.shard!r} taxonomy.")
     cfg = ckpt["model_config"]
+    if (
+        int(cfg["num_biomes"]) != len(spec.biomes)
+        or int(cfg["num_pois"]) != len(spec.pois)
+        or int(cfg["cont_channels"]) != 6 + len(spec.pois)
+    ):
+        raise ValueError(f"Checkpoint {path} model_config channel counts mismatch {spec.shard!r}.")
     model = MapUNet(
         cont_channels=int(cfg["cont_channels"]),
         num_biomes=int(cfg["num_biomes"]),
@@ -263,12 +287,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not splits_file.is_file():
         raise FileNotFoundError(f"Missing {splits_file}. Run map_model.generate_maps first.")
     splits = json.loads(splits_file.read_text(encoding="utf-8"))
+    if splits.get("taxonomy_hash") != TAXONOMY_HASH:
+        raise ValueError(
+            f"Splits manifest taxonomy_hash {splits.get('taxonomy_hash')!r} != current {TAXONOMY_HASH!r}. "
+            "Regenerate dataset with `npm run map:generate`."
+        )
     if args.shard not in splits:
         raise ValueError(f"Shard {args.shard!r} not found in {splits_file}")
 
     shard_dir = args.dataset_dir / args.shard
     train_paths = [shard_dir / name for name in splits[args.shard]["train"]]
     val_paths = [shard_dir / name for name in splits[args.shard]["val"]]
+    if not train_paths or not val_paths:
+        raise ValueError(f"Empty train ({len(train_paths)}) or val ({len(val_paths)}) split for {args.shard!r}.")
+    out_dir = args.out_dir / "smoke" if args.smoke else args.out_dir
     if args.smoke:
         train_paths = train_paths[:16]
         val_paths = val_paths[:4]
@@ -317,7 +349,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1), eta_min=args.lr * 0.05)
 
     best_val = float("inf")
-    ckpt_path = args.out_dir / f"{args.shard}_unet.pt"
+    saved_any = False
+    ckpt_path = out_dir / f"{args.shard}_unet.pt"
     history: List[Dict[str, float]] = []
 
     for epoch in range(1, args.epochs + 1):
@@ -343,8 +376,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 b_logits, p_logits = model(tv, cf)
                 loss, parts = compute_loss(b_logits, p_logits, bt, pt, vm, rm)
 
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Nonfinite training loss encountered at epoch {epoch}: {loss.item()}")
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            if not torch.isfinite(grad_norm):
+                optimizer.zero_grad(set_to_none=True)
+                raise RuntimeError(f"Nonfinite gradient norm encountered at epoch {epoch}: {grad_norm.item()}")
             optimizer.step()
 
             for k, v in parts.items():
@@ -370,11 +408,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flush=True,
         )
 
-        if val_metrics["val_loss"] < best_val:
-            best_val = val_metrics["val_loss"]
+        val_loss = val_metrics["val_loss"]
+        if math.isfinite(val_loss) and val_loss < best_val:
+            best_val = val_loss
             save_checkpoint(ckpt_path, model, args.shard, epoch, val_metrics)
+            saved_any = True
 
-    hist_path = args.out_dir / f"{args.shard}_history.json"
+    if not saved_any:
+        raise RuntimeError(f"Training completed without producing a finite validation checkpoint for {args.shard!r}.")
+    hist_path = out_dir / f"{args.shard}_history.json"
     hist_path.parent.mkdir(parents=True, exist_ok=True)
     hist_path.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
     print(f"[{args.shard}] Best val_loss={best_val:.4f} saved to {ckpt_path}")

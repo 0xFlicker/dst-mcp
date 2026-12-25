@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,7 +48,16 @@ from .taxonomy import (
 from .train import DEFAULT_MODEL_DIR, load_checkpoint, select_device
 
 MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MB max payload for full revealed tile map
+MAX_REVEALED_TILES = PAD_SIZE * PAD_SIZE
+MAX_WITNESSED_POIS = 50_000
+MAX_FRONTIERS = 512
+MAX_TARGETS = 16
+REQUEST_TIMEOUT_SEC = 5.0
 DEFAULT_PREVIEW_DIR = DEFAULT_MODEL_DIR / "previews"
+
+
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
 class MapPredictionEngine:
@@ -63,6 +73,7 @@ class MapPredictionEngine:
         self.models: Dict[str, torch.nn.Module] = {}
         self.metadata: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._admit = threading.BoundedSemaphore(2)
         self.requests = 0
         self.total_ms = 0.0
         self.reload()
@@ -74,7 +85,9 @@ class MapPredictionEngine:
             for shard in ("surface", "caves"):
                 ckpt_path = self.model_dir / f"{shard}_unet.pt"
                 if ckpt_path.is_file():
-                    model, ckpt = load_checkpoint(ckpt_path, device=self.device)
+                    model, ckpt = load_checkpoint(
+                        ckpt_path, device=self.device, expected_shard=shard
+                    )
                     self.models[shard] = model
                     self.metadata[shard] = {
                         "path": str(ckpt_path),
@@ -97,6 +110,16 @@ class MapPredictionEngine:
 
     @torch.no_grad()
     def predict(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Request body must be a JSON object.")
+        if not self._admit.acquire(timeout=2.0):
+            raise RuntimeError("Inference server busy; retry shortly.")
+        try:
+            return self._predict_admitted(payload)
+        finally:
+            self._admit.release()
+
+    def _predict_admitted(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.monotonic()
         shard = get_shard_spec(str(payload.get("shard", "surface"))).shard
         if shard not in self.models:
@@ -106,10 +129,23 @@ class MapPredictionEngine:
             )
 
         spec = get_shard_spec(shard)
-        width = int(payload.get("width", NATIVE_SIZE))
-        height = int(payload.get("height", NATIVE_SIZE))
+        width = int(payload.get("width", PAD_SIZE))
+        height = int(payload.get("height", PAD_SIZE))
         if width <= 0 or height <= 0 or width > PAD_SIZE or height > PAD_SIZE:
             raise ValueError(f"Unsupported map dimensions {width}x{height} (max {PAD_SIZE}).")
+
+        raw_tiles = payload.get("revealed_tiles", ())
+        raw_pois = payload.get("witnessed_pois", ())
+        frontiers = payload.get("frontiers") or []
+        if not isinstance(raw_tiles, list) or len(raw_tiles) > MAX_REVEALED_TILES:
+            raise ValueError(f"revealed_tiles must be a list of at most {MAX_REVEALED_TILES} entries.")
+        if not isinstance(raw_pois, list) or len(raw_pois) > MAX_WITNESSED_POIS:
+            raise ValueError(f"witnessed_pois must be a list of at most {MAX_WITNESSED_POIS} entries.")
+        if not isinstance(frontiers, list) or len(frontiers) > MAX_FRONTIERS:
+            raise ValueError(f"frontiers must be a list of at most {MAX_FRONTIERS} entries.")
+        for f in frontiers:
+            if not isinstance(f, dict) or not (_is_finite_num(f.get("x")) and _is_finite_num(f.get("z"))):
+                raise ValueError("Every frontier must contain finite x and z coordinates.")
 
         # Rasterize client-revealed tiles strictly (0 everywhere unrevealed)
         tile_vocab = np.zeros((height, width), dtype=np.int64)
@@ -117,18 +153,23 @@ class MapPredictionEngine:
         roads = np.zeros((height, width), dtype=np.uint8)
         revealed = np.zeros((height, width), dtype=np.uint8)
 
-        for entry in payload.get("revealed_tiles", ()):
-            # Accepts either compact [tx, tz, tile_id, passable, road] or dict {x, z, tile, passable, road}
+        for entry in raw_tiles:
             if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                if not (_is_finite_num(entry[0]) and _is_finite_num(entry[1])):
+                    continue
                 tx, ty = int(entry[0]), int(entry[1])
                 tid = int(entry[2]) if entry[2] is not None else 0
                 is_pass = bool(entry[3]) if len(entry) > 3 and entry[3] is not None else is_tile_passable(tid)
                 is_road = bool(entry[4]) if len(entry) > 4 and entry[4] is not None else (tid == 2)
             elif isinstance(entry, dict):
                 if "tile_x" in entry and "tile_y" in entry:
+                    if not (_is_finite_num(entry["tile_x"]) and _is_finite_num(entry["tile_y"])):
+                        continue
                     tx, ty = int(entry["tile_x"]), int(entry["tile_y"])
-                else:
+                elif _is_finite_num(entry.get("x")) and _is_finite_num(entry.get("z")):
                     tx, ty = world_to_tile(float(entry["x"]), float(entry["z"]), width, height)
+                else:
+                    continue
                 tid = int(entry.get("tile") or 0)
                 is_pass = bool(entry["passable"]) if "passable" in entry else is_tile_passable(tid)
                 is_road = bool(entry.get("road")) or (tid == 2)
@@ -142,37 +183,41 @@ class MapPredictionEngine:
                 if is_road:
                     roads[ty, tx] = 1
 
-        # Rasterize witnessed entities/POIs strictly inside revealed tiles
+        # Rasterize witnessed entities/POIs strictly inside revealed tiles (zero fog leakage)
         witnessed_pois = np.zeros((len(spec.pois), height, width), dtype=np.float32)
         spawn_yx: Optional[Tuple[int, int]] = None
         spawn_prefabs = set(spec.spawn_prefabs)
-        for item in payload.get("witnessed_pois", ()):
+        for item in raw_pois:
             if isinstance(item, dict):
                 prefab = str(item.get("prefab", ""))
                 if "tile_x" in item and "tile_y" in item:
+                    if not (_is_finite_num(item["tile_x"]) and _is_finite_num(item["tile_y"])):
+                        continue
                     tx, ty = int(item["tile_x"]), int(item["tile_y"])
-                else:
+                elif _is_finite_num(item.get("x")) and _is_finite_num(item.get("z")):
                     tx, ty = world_to_tile(float(item["x"]), float(item["z"]), width, height)
+                else:
+                    continue
             elif isinstance(item, (list, tuple)) and len(item) >= 3:
+                if not (_is_finite_num(item[0]) and _is_finite_num(item[1])):
+                    continue
                 tx, ty, prefab = int(item[0]), int(item[1]), str(item[2])
             else:
                 continue
-            if 0 <= tx < width and 0 <= ty < height:
+            if 0 <= tx < width and 0 <= ty < height and revealed[ty, tx]:
                 poi_idx = spec.prefab_to_poi_idx.get(prefab)
-                if poi_idx is not None and revealed[ty, tx]:
+                if poi_idx is not None:
                     witnessed_pois[poi_idx, ty, tx] = 1.0
                 if prefab in spawn_prefabs and spawn_yx is None:
                     spawn_yx = (ty, tx)
 
         player = payload.get("player")
-        player_yx: Tuple[int, int]
-        if isinstance(player, dict) and "x" in player and "z" in player:
+        player_yx: Optional[Tuple[int, int]] = None
+        if isinstance(player, dict) and _is_finite_num(player.get("x")) and _is_finite_num(player.get("z")):
             ptx, pty = world_to_tile(float(player["x"]), float(player["z"]), width, height)
-            player_yx = (min(max(0, pty), height - 1), min(max(0, ptx), width - 1))
-        else:
-            player_yx = spawn_yx or (height // 2, width // 2)
-
-        if spawn_yx is None:
+            if 0 <= ptx < width and 0 <= pty < height:
+                player_yx = (pty, ptx)
+        if spawn_yx is None and player_yx is not None and revealed[player_yx[0], player_yx[1]]:
             spawn_yx = player_yx
 
         # Build zero-leakage 1:1 padded input tensors
@@ -187,7 +232,7 @@ class MapPredictionEngine:
             pad_size=PAD_SIZE,
         )
 
-        # Resolve requested targets (default to headline POIs/biomes for the shard)
+        # Resolve and deduplicate requested targets (bounded to MAX_TARGETS)
         raw_targets = payload.get("targets")
         if not raw_targets:
             raw_targets = (
@@ -195,6 +240,8 @@ class MapPredictionEngine:
                 if shard == "surface"
                 else ["biome_mud", "poi_lightbulb", "poi_glowberry", "biome_ruins_all", "poi_ancient_altar", "poi_ancient_guardian"]
             )
+        if not isinstance(raw_targets, list) or len(raw_targets) > MAX_TARGETS:
+            raise ValueError(f"targets must be a list of 1..{MAX_TARGETS} target names.")
         resolved_targets: List[Tuple[str, str]] = []
         for q in raw_targets:
             canon = resolve_target_alias(shard, str(q))
@@ -223,21 +270,24 @@ class MapPredictionEngine:
         p_probs = p_probs_pad[:, py : py + height, px : px + width]
 
         fog_mask = (1 - revealed).astype(np.float32)
-        frontiers = payload.get("frontiers") or []
         geodesic = (
             compute_geodesic_distance(passable, roads, player_yx)
-            if frontiers
-            else np.zeros((height, width), dtype=np.float32)
+            if (frontiers and player_yx is not None)
+            else None
         )
 
         biome_idx_map = {name: i for i, name in enumerate(spec.biomes)}
         poi_idx_map = {name: i for i, name in enumerate(spec.pois)}
 
         predictions: Dict[str, Any] = {}
+        canon_cache: Dict[str, Dict[str, Any]] = {}
         preview_png: Optional[str] = None
         top_k = max(1, min(10, int(payload.get("top_k", 5))))
 
         for query_label, canon in resolved_targets:
+            if canon in canon_cache:
+                predictions[query_label] = canon_cache[canon]
+                continue
             if canon in biome_idx_map:
                 prob_map = b_probs[biome_idx_map[canon]]
                 kind = "biome"
@@ -246,19 +296,27 @@ class MapPredictionEngine:
                 kind = "poi"
 
             peaks = extract_top_peaks(prob_map, fog_mask, width=width, height=height, top_k=top_k)
-            ranked = rank_frontiers_for_target(
-                prob_map, fog_mask, geodesic, player_yx, frontiers, width=width, height=height
+            ranked = (
+                rank_frontiers_for_target(
+                    prob_map, fog_mask, geodesic, player_yx, frontiers, width=width, height=height
+                )
+                if (geodesic is not None and player_yx is not None)
+                else []
             )
-            predictions[query_label] = {
+            entry = {
                 "channel": canon,
                 "kind": kind,
                 "max_fog_prob": round(float((prob_map * fog_mask).max()), 4),
                 "peaks": peaks,
                 "ranked_frontiers": ranked[:12],
             }
+            canon_cache[canon] = entry
+            predictions[query_label] = entry
             if payload.get("render_png") and preview_png is None:
                 out_file = DEFAULT_PREVIEW_DIR / f"{shard}_{canon}_{int(time.time())}.png"
-                render_prediction_preview(revealed, passable, prob_map, player_yx, peaks, out_file)
+                render_prediction_preview(
+                    revealed, passable, prob_map, player_yx or (height // 2, width // 2), peaks, out_file
+                )
                 preview_png = str(out_file)
 
         dt_ms = (time.monotonic() - t0) * 1000.0
@@ -281,6 +339,8 @@ def make_handler(engine: MapPredictionEngine, port: int):
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost"}
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_SEC
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 

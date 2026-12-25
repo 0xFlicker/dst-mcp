@@ -281,14 +281,24 @@ def build_input_tensors(
     road_masked = (roads > 0).astype(np.float32) * rev_f
     poi_masked = (witnessed_pois > 0).astype(np.float32) * rev_f[None, :, :]
 
-    # Spawn & player spatial anchor channels (normalized Gaussian blobs)
+    # Spawn & player spatial anchor channels — strictly gated on revealed tiles (zero leakage)
     spawn_ch = np.zeros((h, w), dtype=np.float32)
-    if spawn_yx is not None and 0 <= spawn_yx[0] < h and 0 <= spawn_yx[1] < w:
+    if (
+        spawn_yx is not None
+        and 0 <= spawn_yx[0] < h
+        and 0 <= spawn_yx[1] < w
+        and rev[spawn_yx[0], spawn_yx[1]] > 0
+    ):
         spawn_ch[spawn_yx[0], spawn_yx[1]] = 1.0
         spawn_ch = _blur_poi_channel(spawn_ch, 4.0)
 
     player_ch = np.zeros((h, w), dtype=np.float32)
-    if player_yx is not None and 0 <= player_yx[0] < h and 0 <= player_yx[1] < w:
+    if (
+        player_yx is not None
+        and 0 <= player_yx[0] < h
+        and 0 <= player_yx[1] < w
+        and rev[player_yx[0], player_yx[1]] > 0
+    ):
         player_ch[player_yx[0], player_yx[1]] = 1.0
         player_ch = _blur_poi_channel(player_ch, 4.0)
 
@@ -353,8 +363,10 @@ class DSTMapDataset(Dataset):
             if self.fixed_seed is not None
             else np.random.default_rng()
         )
-        m: ParsedMap = load_parsed_map(self.paths[idx])
+        m: ParsedMap = load_parsed_map(self.paths[idx], expected_shard=self.spec.shard)
         h, w = m.height, m.width
+        if h > self.pad_size or w > self.pad_size:
+            raise ValueError(f"Map {self.paths[idx]} is {w}x{h}, exceeding PAD_SIZE={self.pad_size}.")
 
         tiles_clamped = np.minimum(m.tiles, _MAX_TILE_ID - 1)
         tile_vocab = _TILE_TO_VOCAB_LUT[tiles_clamped]

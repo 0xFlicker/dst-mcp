@@ -14,10 +14,12 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
-# Native DST default world dimensions are 425x425; 448 = 14 * 32 gives 1:1 tile
-# resolution divisible by 32 for a 5-stage UNet.
+# Native DST default world dimensions range from 425x425 up to ~477x477 (caves);
+# 512 = 16 * 32 accommodates all default Overworld & Caves maps at exact 1:1 tile
+# resolution with zero cropping and divisibility by 32 for a 5-stage UNet.
 NATIVE_SIZE = 425
-PAD_SIZE = 448
+PAD_SIZE = 512
+FORMAT_VERSION = 2
 TILE_SIZE_WORLD = 4.0
 
 # ---------------------------------------------------------------------------
@@ -111,9 +113,13 @@ def is_tile_passable(tile_id: int) -> bool:
 def world_to_tile(
     x: float, z: float, width: int = NATIVE_SIZE, height: int = NATIVE_SIZE
 ) -> Tuple[int, int]:
-    """Convert DST world (x, z) coordinates to native tile (tx, ty) indices."""
-    tx = int(math.floor(x / TILE_SIZE_WORLD + width / 2.0))
-    ty = int(math.floor(z / TILE_SIZE_WORLD + height / 2.0))
+    """Convert DST world (x, z) coordinates to native tile (tx, ty) indices.
+
+    Matches DST's exact native GetTileCoordsAtPoint convention for both odd and
+    even map widths/heights: tile (tx, ty) is centered at ((tx - W/2)*4, (ty - H/2)*4).
+    """
+    tx = int(math.floor(x / TILE_SIZE_WORLD + 0.5 + width / 2.0))
+    ty = int(math.floor(z / TILE_SIZE_WORLD + 0.5 + height / 2.0))
     return tx, ty
 
 
@@ -121,8 +127,8 @@ def tile_to_world(
     tx: float, ty: float, width: int = NATIVE_SIZE, height: int = NATIVE_SIZE
 ) -> Tuple[float, float]:
     """Convert native tile (tx, ty) center to DST world (x, z) coordinates."""
-    x = (tx + 0.5 - width / 2.0) * TILE_SIZE_WORLD
-    z = (ty + 0.5 - height / 2.0) * TILE_SIZE_WORLD
+    x = (tx - width / 2.0) * TILE_SIZE_WORLD
+    z = (ty - height / 2.0) * TILE_SIZE_WORLD
     return x, z
 
 
@@ -539,11 +545,12 @@ def resolve_target_alias(shard: str, query: str) -> Optional[str]:
 
 def compute_taxonomy_hash() -> str:
     payload = {
+        "format_version": FORMAT_VERSION,
         "pad_size": PAD_SIZE,
         "known_world_tiles": list(KNOWN_WORLD_TILES),
-        "surface_biomes": list(SURFACE_BIOMES),
+        "surface_biome_tasks": {k: list(v) for k, v in SURFACE_BIOME_TASKS.items()},
         "surface_pois": [(n, list(p), s) for n, p, s in SURFACE_POI_DEFS],
-        "caves_biomes": list(CAVES_BIOMES),
+        "caves_biome_tasks": {k: list(v) for k, v in CAVES_BIOME_TASKS.items()},
         "caves_pois": [(n, list(p), s) for n, p, s in CAVES_POI_DEFS],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]

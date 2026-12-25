@@ -132,17 +132,24 @@ export function createMcp(bridge) {
     if (!chosenShard || !['surface', 'caves'].includes(chosenShard)) {
       throw new Error('No active surface or caves world is observed yet.');
     }
+    let player = state.observation?.player;
     if (shard && activeShard !== shard) {
-      const keys = new Set((navigation.cave_links ?? []).map(link => link[shard].world_key));
+      const links = (navigation.cave_links ?? []).filter(link => link?.[shard]?.world_key);
+      const keys = new Set(links.map(link => link[shard].world_key));
       if (keys.size !== 1) throw new Error('No single linked map for this shard has been witnessed from the current world.');
       [worldKey] = keys;
       navigation = bridge.navigationStore.get(worldKey);
       if (!navigation) throw new Error('The linked shard map is no longer in local memory.');
+      // Use a witnessed position on the linked shard (never the active shard's player coordinates)
+      const linkedOrigin = links[0]?.[shard] ?? navigation.nodes?.at(-1) ?? null;
+      player = linkedOrigin && Number.isFinite(linkedOrigin.x) && Number.isFinite(linkedOrigin.z)
+        ? { x: linkedOrigin.x, z: linkedOrigin.z }
+        : undefined;
     }
     return await bridge.tasks.mapPredictor.predict({
       worldKey,
       shard: chosenShard,
-      player: state.observation?.player,
+      player,
       frontiers: navigation.frontiers ?? [],
       targets,
       topK: top_k,

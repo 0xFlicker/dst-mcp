@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 from .fog_sim import _TILE_PASSABLE_LUT, _TILE_TO_VOCAB_LUT, _stamp_disk, build_input_tensors
-from .frontier_planner import compute_geodesic_distance, rank_frontiers_for_target
+from .frontier_planner import compute_geodesic_distance, rank_frontiers_for_target, reconstruct_path
 from .parse_save import load_parsed_map
 from .taxonomy import PAD_SIZE, get_shard_spec, pad_offset, tile_to_world
 from .train import DEFAULT_DATASET_DIR, DEFAULT_MODEL_DIR, load_checkpoint, select_device
@@ -55,26 +55,31 @@ def _simulate_episode(
     *,
     max_steps: int = 120,
     reveal_radius: int = 8,
-) -> Tuple[bool, float]:
+) -> Tuple[Optional[bool], float]:
+    """Simulate strict fog-of-war exploration using ONLY revealed terrain for routing.
+
+    Returns `(None, 0.0)` if the map lacks the target POI, `(True, walk_tiles)` on
+    discovery, or `(False, walk_tiles)` if exhausted/unreachable.
+    """
     spec = get_shard_spec(m.shard)
     poi_idx = spec.pois.index(target_poi)
     h, w = m.height, m.width
     tiles_c = np.minimum(m.tiles, 511)
     tile_vocab = _TILE_TO_VOCAB_LUT[tiles_c]
-    passable = _TILE_PASSABLE_LUT[tiles_c]
+    true_passable = _TILE_PASSABLE_LUT[tiles_c]
 
     poi_raw = np.zeros((len(spec.pois), h, w), dtype=np.float32)
     if len(m.poi_coords) > 0:
         poi_raw[m.poi_coords[:, 0], m.poi_coords[:, 1], m.poi_coords[:, 2]] = 1.0
     target_mask = poi_raw[poi_idx] > 0
     if not np.any(target_mask):
-        return False, 0.0
+        return None, 0.0
 
     # Start at first spawn anchor
     if len(m.spawn_tiles) > 0:
         sy, sx = int(m.spawn_tiles[0, 0]), int(m.spawn_tiles[0, 1])
     else:
-        ys, xs = np.nonzero(passable)
+        ys, xs = np.nonzero(true_passable)
         sy, sx = int(ys[0]), int(xs[0])
 
     cy, cx = sy, sx
@@ -88,46 +93,57 @@ def _simulate_episode(
         if np.any(target_mask & (revealed > 0)):
             return True, total_walk
 
-        frontiers = _extract_fog_frontiers(revealed, passable, stride=10)
+        # Policy sees ONLY revealed passable tiles and revealed roads (zero hidden map info!)
+        rev_passable = true_passable & revealed
+        rev_roads = m.roads & revealed
+        frontiers = _extract_fog_frontiers(revealed, rev_passable, stride=10)
         if not frontiers:
             break
 
-        geodesic = compute_geodesic_distance(passable, m.roads, (cy, cx))
+        geodesic, prev = compute_geodesic_distance(
+            rev_passable, rev_roads, (cy, cx), return_prev=True
+        )
+        reachable_frontiers = [
+            f for f in frontiers if math.isfinite(float(geodesic[f["ty"], f["tx"]]))
+        ]
+        if not reachable_frontiers:
+            break
 
         if model is not None:
             tv_pad, cf_pad = build_input_tensors(
-                tile_vocab, passable, m.roads, revealed, poi_raw, (sy, sx), (cy, cx), PAD_SIZE
+                tile_vocab, true_passable, m.roads, revealed, poi_raw, (sy, sx), (cy, cx), PAD_SIZE
             )
             with torch.no_grad():
                 tv_t = torch.from_numpy(tv_pad).unsqueeze(0).to(device)
                 cf_t = torch.from_numpy(cf_pad).unsqueeze(0).to(device)
                 _, p_logits = model(tv_t, cf_t)
-                prob_map = torch.sigmoid(p_logits.float())[0, poi_idx, py_off : py_off + h, px_off : px_off + w].cpu().numpy()
+                prob_map = torch.sigmoid(p_logits.float())[
+                    0, poi_idx, py_off : py_off + h, px_off : px_off + w
+                ].cpu().numpy()
             ranked = rank_frontiers_for_target(
-                prob_map, (1 - revealed).astype(np.float32), geodesic, (cy, cx), frontiers, width=w, height=h
+                prob_map, (1 - revealed).astype(np.float32), geodesic, (cy, cx), reachable_frontiers, width=w, height=h
             )
-            chosen = frontiers[ranked[0]["index"]]
+            if not ranked:
+                break
+            chosen = reachable_frontiers[ranked[0]["index"]]
         else:
-            # Baseline: nearest reachable frontier (greedy BFS / Euclidean)
-            frontiers.sort(
-                key=lambda f: float(geodesic[f["ty"], f["tx"]])
-                if math.isfinite(float(geodesic[f["ty"], f["tx"]]))
-                else math.hypot(f["ty"] - cy, f["tx"] - cx) * 1.35
-            )
-            chosen = frontiers[0]
+            reachable_frontiers.sort(key=lambda f: float(geodesic[f["ty"], f["tx"]]))
+            chosen = reachable_frontiers[0]
 
         ny, nx = int(chosen["ty"]), int(chosen["tx"])
-        step_d = float(geodesic[ny, nx])
-        if not math.isfinite(step_d):
-            step_d = math.hypot(ny - cy, nx - cx)
-        total_walk += max(step_d, 1.0)
-        # Stamp reveal along straight hop segments so travel reveals along the way
-        steps_along = max(1, int(math.hypot(ny - cy, nx - cx) // 5))
-        for s in range(1, steps_along + 1):
-            iy = int(round(cy + (ny - cy) * s / steps_along))
-            ix = int(round(cx + (nx - cx) * s / steps_along))
-            _stamp_disk(revealed, iy, ix, reveal_radius)
-        cy, cx = ny, nx
+        path = reconstruct_path(prev, (cy, cx), (ny, nx))
+        if len(path) < 2:
+            break
+        # Walk along the actual reconstructed walkable path, revealing as we go
+        for (py_step, px_step), (qy_step, qx_step) in zip(path, path[1:]):
+            step_len = math.hypot(qy_step - py_step, qx_step - px_step)
+            if rev_roads[qy_step, qx_step]:
+                step_len /= 1.3
+            total_walk += step_len
+            cy, cx = qy_step, qx_step
+            _stamp_disk(revealed, cy, cx, reveal_radius)
+            if np.any(target_mask & (revealed > 0)):
+                return True, total_walk
 
     return bool(np.any(target_mask & (revealed > 0))), total_walk
 
@@ -144,7 +160,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))
     test_files = [args.dataset_dir / args.shard / f for f in splits[args.shard]["test"][: args.maps]]
     device = select_device(args.device)
-    model, _ = load_checkpoint(args.model_dir / f"{args.shard}_unet.pt", device=device)
+    model, _ = load_checkpoint(
+        args.model_dir / f"{args.shard}_unet.pt", device=device, expected_shard=args.shard
+    )
 
     targets = (
         ("poi_pigking", "poi_pighouse", "poi_gold_rock", "poi_oasis")
@@ -154,26 +172,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(f"=== Travel-Time Benchmark ({args.shard}, {len(test_files)} held-out maps) ===")
     for poi in targets:
-        base_dists: List[float] = []
-        unet_dists: List[float] = []
+        paired_base: List[float] = []
+        paired_unet: List[float] = []
+        eligible = 0
         base_ok = 0
         unet_ok = 0
         for fp in test_files:
-            m = load_parsed_map(fp)
+            m = load_parsed_map(fp, expected_shard=args.shard)
             ok_b, d_b = _simulate_episode(m, poi, None, device)
             ok_u, d_u = _simulate_episode(m, poi, model, device)
+            if ok_b is None or ok_u is None:
+                continue
+            eligible += 1
             if ok_b:
                 base_ok += 1
-                base_dists.append(d_b)
             if ok_u:
                 unet_ok += 1
-                unet_dists.append(d_u)
-        mb = float(np.mean(base_dists)) if base_dists else float("nan")
-        mu = float(np.mean(unet_dists)) if unet_dists else float("nan")
+            if ok_b and ok_u:
+                paired_base.append(d_b)
+                paired_unet.append(d_u)
+        mb = float(np.mean(paired_base)) if paired_base else float("nan")
+        mu = float(np.mean(paired_unet)) if paired_unet else float("nan")
         saving = (1.0 - mu / mb) * 100.0 if (mb > 0 and math.isfinite(mu)) else 0.0
         print(
-            f"  {poi:22s} | baseline={mb:6.1f}t ({base_ok}/{len(test_files)}) "
-            f"| UNet={mu:6.1f}t ({unet_ok}/{len(test_files)}) | travel saved: {saving:+.1f}%"
+            f"  {poi:22s} | eligible={eligible:2d} | paired={len(paired_base):2d} "
+            f"| base={mb:6.1f}t ({base_ok}/{eligible}) "
+            f"| UNet={mu:6.1f}t ({unet_ok}/{eligible}) | paired saved: {saving:+.1f}%"
         )
     return 0
 

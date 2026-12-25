@@ -151,18 +151,24 @@ export class SurvivalTasks {
     const job = this.active;
     if (!job) return;
     const shard = b.observation?.world?.shard;
-    const predTarget = targetForGoal(shard, job.goal);
-    if (predTarget && this.navigationKey) {
+    const predSpec = targetForGoal(shard, job.goal);
+    if (predSpec && this.navigationKey) {
       this.mapPredictor.refreshAsync({
         worldKey: this.navigationKey,
         shard,
         player: b.observation?.player,
         frontiers: this.navigation.frontiers,
-        target: predTarget,
+        target: predSpec.target,
       });
     }
-    const mapPrediction = predTarget && this.navigationKey ? this.mapPredictor.getCached(this.navigationKey, predTarget) : null;
-    job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock(), ...(mapPrediction ? { map_prediction: mapPrediction } : {}) };
+    const cachedPred = predSpec && this.navigationKey
+      ? this.mapPredictor.getCached(this.navigationKey, predSpec.target, {
+          player: b.observation?.player,
+          frontiers: this.navigation.frontiers,
+        })
+      : null;
+    const mapPrediction = cachedPred ? { target: predSpec.target, need: predSpec.need, prediction: cachedPred } : null;
+    job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock(), map_prediction: mapPrediction };
     if (job.session === b.session && b.lifecycle === 'in_game' && !b.observation.observation_failed
       && job.goal.type === 'craft' && Array.isArray(b.observation.recipe_watch) && !b.observation.recipes?.[job.goal.recipe]
       && !b.observation.recipe_watch.includes(job.goal.recipe)) return;

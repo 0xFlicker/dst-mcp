@@ -1,7 +1,8 @@
-"""Unit tests for map_model taxonomy, fog-of-war zero-leakage, UNet, and frontier planner."""
+"""Unit tests for map_model taxonomy, parser, fog-of-war, UNet, server, and frontier planner."""
 
 from __future__ import annotations
 
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,18 +15,23 @@ from map_model.frontier_planner import (
     compute_geodesic_distance,
     extract_top_peaks,
     rank_frontiers_for_target,
+    reconstruct_path,
     render_prediction_preview,
 )
+from map_model.parse_save import _parse_entities
+from map_model.serve import MAX_FRONTIERS, MAX_TARGETS, MapPredictionEngine
 from map_model.taxonomy import (
     CAVES_BIOMES,
     CAVES_POIS,
     PAD_SIZE,
     SURFACE_BIOMES,
     SURFACE_POIS,
+    get_shard_spec,
     resolve_target_alias,
     tile_to_world,
     world_to_tile,
 )
+from map_model.train import load_checkpoint, save_checkpoint
 from map_model.unet import MapUNet
 
 
@@ -47,15 +53,42 @@ class TestMapModel(unittest.TestCase):
         self.assertEqual(len(SURFACE_POIS), 26)
         self.assertEqual(len(CAVES_BIOMES), 18)
         self.assertEqual(len(CAVES_POIS), 20)
+        self.assertEqual(PAD_SIZE, 512)
 
-    def test_world_tile_roundtrip(self) -> None:
-        tx, ty = world_to_tile(560.0, -672.0, 425, 425)
-        self.assertEqual((tx, ty), (352, 44))
-        wx, wz = tile_to_world(tx, ty, 425, 425)
-        self.assertAlmostEqual(wx, 560.0, delta=2.5)
-        self.assertAlmostEqual(wz, -672.0, delta=2.5)
+    def test_world_tile_roundtrip_odd_and_even(self) -> None:
+        for dim in (425, 453, 454, 477, 511, 512):
+            for tx in (0, 1, dim // 2, dim - 2, dim - 1):
+                wx, wz = tile_to_world(tx, tx, dim, dim)
+                rx, ry = world_to_tile(wx, wz, dim, dim)
+                self.assertEqual((rx, ry), (tx, tx), f"dim={dim} tx={tx}")
+                # Boundary jitter within +/-1.99 world units stays in the same tile
+                self.assertEqual(world_to_tile(wx + 1.9, wz - 1.9, dim, dim), (tx, tx))
 
-    def test_fog_of_war_zero_leakage(self) -> None:
+    def test_nested_entity_parsing_wormholes_and_tentacle_pillars(self) -> None:
+        lua_surface = '''
+        tablefunctions["ents_wormhole_fn"] = function()
+        return {
+          {x=120.5,data={teleporter={target=42,nested={x=999,z=999}}},z=-64.0},
+          {z=40.0,data={id=1},x=-80.0}
+        }
+        end
+        '''
+        pois, _ = _parse_entities(lua_surface, 425, 425, get_shard_spec("surface"))
+        self.assertEqual(len(pois), 2, "must extract wormholes despite nested data={...} between x and z")
+        expected_1 = world_to_tile(120.5, -64.0, 425, 425)
+        self.assertEqual((int(pois[0, 2]), int(pois[0, 1])), expected_1)
+
+        lua_caves = '''
+        tablefunctions["ents_tentacle_pillar_fn"] = function()
+        return {
+          {x=-200.0,data={teleporter={target=7}},z=140.0}
+        }
+        end
+        '''
+        c_pois, _ = _parse_entities(lua_caves, 454, 454, get_shard_spec("caves"))
+        self.assertEqual(len(c_pois), 1)
+
+    def test_fog_of_war_zero_leakage_including_spawn(self) -> None:
         h, w = 64, 64
         tile_vocab = np.full((h, w), 7, dtype=np.int64)
         passable = np.ones((h, w), dtype=np.uint8)
@@ -64,17 +97,24 @@ class TestMapModel(unittest.TestCase):
         revealed = np.zeros((h, w), dtype=np.uint8)
         revealed[20:30, 20:30] = 1
 
-        tv_pad, cf_pad = build_input_tensors(
-            tile_vocab, passable, roads, revealed, witnessed, (25, 25), (25, 25), pad_size=64
+        # Pass an UNREVEALED spawn coordinate (55, 55) — must produce identical tensors to None
+        tv_a, cf_a = build_input_tensors(
+            tile_vocab, passable, roads, revealed, witnessed, (55, 55), (25, 25), pad_size=64
         )
+        tv_b, cf_b = build_input_tensors(
+            tile_vocab, passable, roads, revealed, witnessed, None, (25, 25), pad_size=64
+        )
+        np.testing.assert_array_equal(tv_a, tv_b)
+        np.testing.assert_array_equal(cf_a, cf_b)
+
         fog = revealed == 0
-        # Every unrevealed tile must be strictly zero in tile_vocab, passable, impassable, road, and witnessed_pois
-        self.assertEqual(int(tv_pad[fog].sum()), 0)
-        self.assertEqual(float(cf_pad[0][fog].sum()), 0.0)  # revealed
-        self.assertEqual(float(cf_pad[1][fog].sum()), 0.0)  # passable
-        self.assertEqual(float(cf_pad[2][fog].sum()), 0.0)  # impassable
-        self.assertEqual(float(cf_pad[3][fog].sum()), 0.0)  # road
-        self.assertEqual(float(cf_pad[6:][:, fog].sum()), 0.0)  # witnessed POIs
+        self.assertEqual(int(tv_a[fog].sum()), 0)
+        self.assertEqual(float(cf_a[0][fog].sum()), 0.0)
+        self.assertEqual(float(cf_a[1][fog].sum()), 0.0)
+        self.assertEqual(float(cf_a[2][fog].sum()), 0.0)
+        self.assertEqual(float(cf_a[3][fog].sum()), 0.0)
+        self.assertEqual(float(cf_a[4].sum()), 0.0)  # unrevealed spawn must be strictly 0
+        self.assertEqual(float(cf_a[6:][:, fog].sum()), 0.0)
 
     def test_simulate_fog_of_war_bounds(self) -> None:
         passable = np.zeros((100, 100), dtype=np.uint8)
@@ -89,7 +129,7 @@ class TestMapModel(unittest.TestCase):
         self.assertGreater(int(rev.sum()), 100)
         self.assertEqual(int(rev[player_yx[0], player_yx[1]]), 1)
 
-    def test_unet_1to1_forward_shape(self) -> None:
+    def test_unet_1to1_forward_shape_and_checkpoint_shard_validation(self) -> None:
         model = MapUNet(
             cont_channels=6 + len(SURFACE_POIS),
             num_biomes=len(SURFACE_BIOMES),
@@ -104,26 +144,50 @@ class TestMapModel(unittest.TestCase):
         self.assertEqual(tuple(b_logits.shape), (1, len(SURFACE_BIOMES), PAD_SIZE, PAD_SIZE))
         self.assertEqual(tuple(p_logits.shape), (1, len(SURFACE_POIS), PAD_SIZE, PAD_SIZE))
 
-    def test_geodesic_and_frontier_ranking(self) -> None:
-        h, w = 100, 100
-        passable = np.ones((h, w), dtype=np.uint8)
-        # Impassable wall splitting left and right except at y=90
-        passable[:85, 50] = 0
-        roads = np.zeros((h, w), dtype=np.uint8)
-        geodesic = compute_geodesic_distance(passable, roads, (20, 20))
-        # Direct point on same side is closer than point across wall
-        self.assertLess(float(geodesic[20, 40]), float(geodesic[20, 60]))
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "surface_unet.pt"
+            save_checkpoint(ckpt, model, "surface", 1, {"val_loss": 1.0})
+            loaded, _ = load_checkpoint(ckpt, device="cpu", expected_shard="surface")
+            self.assertIsInstance(loaded, MapUNet)
+            with self.assertRaises(ValueError):
+                load_checkpoint(ckpt, device="cpu", expected_shard="caves")
 
-        # Target hotspot near (20, 80) -> frontier near (20, 75) should beat (80, 10)
+    def test_geodesic_sealed_wall_and_partial_detour(self) -> None:
+        h, w = 80, 80
+        roads = np.zeros((h, w), dtype=np.uint8)
+
+        # 1. Fully sealed 1-tile wall at x=40 -> x=60 must be strictly unreachable (inf)
+        sealed = np.ones((h, w), dtype=np.uint8)
+        sealed[:, 40] = 0
+        dist_sealed = compute_geodesic_distance(sealed, roads, (20, 20))
+        self.assertTrue(math.isinf(float(dist_sealed[20, 60])), "sealed 1-tile wall must block routing")
+
+        # 2. Partial wall leaving an opening at y=70..79 -> detour distance must be > 100 tiles
+        partial = np.ones((h, w), dtype=np.uint8)
+        partial[:70, 40] = 0
+        dist_partial, prev = compute_geodesic_distance(partial, roads, (20, 20), return_prev=True)
+        self.assertGreater(float(dist_partial[20, 60]), 95.0, "must detour around partial wall")
+        path = reconstruct_path(prev, (20, 20), (20, 60))
+        self.assertGreater(len(path), 80)
+        self.assertTrue(all(partial[y, x] == 1 for y, x in path))
+
+        # 3. Unreachable frontier across sealed wall must be excluded from ranking
         prob = np.zeros((h, w), dtype=np.float32)
-        prob[16:25, 76:85] = 0.9
+        prob[16:25, 56:65] = 0.9
         fog = np.ones((h, w), dtype=np.float32)
-        f1x, f1z = tile_to_world(10, 80, w, h)
-        f2x, f2z = tile_to_world(70, 20, w, h)
+        f_reach_x, f_reach_z = tile_to_world(30, 20, w, h)
+        f_block_x, f_block_z = tile_to_world(60, 20, w, h)
         ranked = rank_frontiers_for_target(
-            prob, fog, geodesic, (20, 20), [{"x": f1x, "z": f1z}, {"x": f2x, "z": f2z}], width=w, height=h
+            prob,
+            fog,
+            dist_sealed,
+            (20, 20),
+            [{"x": f_reach_x, "z": f_reach_z}, {"x": f_block_x, "z": f_block_z}],
+            width=w,
+            height=h,
         )
-        self.assertEqual(ranked[0]["index"], 1)
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0]["index"], 0)
 
         peaks = extract_top_peaks(prob, fog, width=w, height=h, top_k=2)
         self.assertEqual(len(peaks), 1)
@@ -131,10 +195,26 @@ class TestMapModel(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             png = render_prediction_preview(
-                1 - fog.astype(np.uint8), passable, prob, (20, 20), peaks, Path(td) / "preview.png"
+                1 - fog.astype(np.uint8), partial, prob, (20, 20), peaks, Path(td) / "preview.png"
             )
             self.assertTrue(png.is_file())
             self.assertTrue(png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_serve_bounds_reject_oversized_collections(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            model = MapUNet(
+                cont_channels=6 + len(SURFACE_POIS),
+                num_biomes=len(SURFACE_BIOMES),
+                num_pois=len(SURFACE_POIS),
+                channels=(8, 16, 32, 48, 64),
+                bottleneck_layers=1,
+            )
+            save_checkpoint(Path(td) / "surface_unet.pt", model, "surface", 1, {"val_loss": 1.0})
+            eng = MapPredictionEngine(model_dir=Path(td), device="cpu")
+            with self.assertRaises(ValueError):
+                eng.predict({"shard": "surface", "frontiers": [{"x": 0, "z": 0}] * (MAX_FRONTIERS + 1)})
+            with self.assertRaises(ValueError):
+                eng.predict({"shard": "surface", "targets": ["grass"] * (MAX_TARGETS + 1)})
 
 
 if __name__ == "__main__":

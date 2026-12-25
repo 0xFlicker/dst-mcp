@@ -28,43 +28,37 @@ def compute_geodesic_distance(
     roads: np.ndarray,
     start_yx: Tuple[int, int],
     max_dist: float = 600.0,
-) -> np.ndarray:
-    """2D 8-connected Dijkstra over revealed passable tiles (road speed bonus 1.3x).
+    return_prev: bool = False,
+):
+    """Exact 1:1 8-connected Dijkstra over revealed passable tiles (road bonus 1.3x).
 
-    Runs on a 2x downsampled grid for <4ms latency while preserving narrow
-    bridges and cave corridors via max-pooling passability.
+    Preserves 1-tile barriers and forbids diagonal corner-cutting across blocked
+    orthogonal neighbors.
     """
     h, w = passable.shape
-    ds = 2
-    hs = (h + ds - 1) // ds
-    ws = (w + ds - 1) // ds
+    p_grid = (passable > 0)
+    r_grid = (roads > 0)
+    sy = min(max(0, int(start_yx[0])), h - 1)
+    sx = min(max(0, int(start_yx[1])), w - 1)
 
-    # Pad to even dimensions and max-pool passability/roads so 1-tile bridges stay connected
-    p_pad = np.zeros((hs * ds, ws * ds), dtype=np.uint8)
-    r_pad = np.zeros((hs * ds, ws * ds), dtype=np.uint8)
-    p_pad[:h, :w] = passable
-    r_pad[:h, :w] = roads
-    p_ds = p_pad.reshape(hs, ds, ws, ds).max(axis=(1, 3))
-    r_ds = r_pad.reshape(hs, ds, ws, ds).max(axis=(1, 3))
+    dist = np.full((h, w), np.inf, dtype=np.float32)
+    prev = np.full((h, w), -1, dtype=np.int32) if return_prev else None
+    if not p_grid[sy, sx]:
+        return (dist, prev) if return_prev else dist
 
-    sy = min(max(0, start_yx[0] // ds), hs - 1)
-    sx = min(max(0, start_yx[1] // ds), ws - 1)
-    p_ds[sy, sx] = 1  # player's current cell is always walkable
-
-    dist = np.full((hs, ws), np.inf, dtype=np.float32)
     dist[sy, sx] = 0.0
     heap: List[Tuple[float, int, int]] = [(0.0, sy, sx)]
 
     # 8-connected neighbor offsets & step lengths in native tile units
     nbrs = (
-        (-1, 0, 1.0 * ds),
-        (1, 0, 1.0 * ds),
-        (0, -1, 1.0 * ds),
-        (0, 1, 1.0 * ds),
-        (-1, -1, 1.4142 * ds),
-        (-1, 1, 1.4142 * ds),
-        (1, -1, 1.4142 * ds),
-        (1, 1, 1.4142 * ds),
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, 1.4142135),
+        (-1, 1, 1.4142135),
+        (1, -1, 1.4142135),
+        (1, 1, 1.4142135),
     )
 
     while heap:
@@ -73,15 +67,43 @@ def compute_geodesic_distance(
             continue
         for dy, dx, base_cost in nbrs:
             ny, nx = y + dy, x + dx
-            if 0 <= ny < hs and 0 <= nx < ws and p_ds[ny, nx]:
-                step_cost = base_cost / 1.3 if r_ds[ny, nx] else base_cost
-                nd = d + step_cost
-                if nd < dist[ny, nx]:
-                    dist[ny, nx] = nd
-                    heapq.heappush(heap, (nd, ny, nx))
+            if not (0 <= ny < h and 0 <= nx < w) or not p_grid[ny, nx]:
+                continue
+            # Prevent diagonal corner-cutting across 1-tile walls/voids
+            if dy != 0 and dx != 0 and not (p_grid[y + dy, x] and p_grid[y, x + dx]):
+                continue
+            step_cost = base_cost / 1.3 if r_grid[ny, nx] else base_cost
+            nd = d + step_cost
+            if nd < dist[ny, nx]:
+                dist[ny, nx] = nd
+                if prev is not None:
+                    prev[ny, nx] = y * w + x
+                heapq.heappush(heap, (nd, ny, nx))
 
-    # Upsample back to native (h, w)
-    return np.repeat(np.repeat(dist, ds, axis=0), ds, axis=1)[:h, :w]
+    return (dist, prev) if return_prev else dist
+
+
+def reconstruct_path(
+    prev: np.ndarray, start_yx: Tuple[int, int], goal_yx: Tuple[int, int]
+) -> List[Tuple[int, int]]:
+    """Reconstruct a walkable tile path from `start_yx` to `goal_yx` using `prev`."""
+    h, w = prev.shape
+    gy, gx = goal_yx
+    sy, sx = start_yx
+    path: List[Tuple[int, int]] = []
+    cur_y, cur_x = gy, gx
+    steps = 0
+    limit = h * w
+    while (cur_y, cur_x) != (sy, sx):
+        path.append((cur_y, cur_x))
+        p_idx = int(prev[cur_y, cur_x])
+        if p_idx < 0 or steps > limit:
+            return []
+        cur_y, cur_x = divmod(p_idx, w)
+        steps += 1
+    path.append((sy, sx))
+    path.reverse()
+    return path
 
 
 def extract_top_peaks(
@@ -178,10 +200,11 @@ def rank_frontiers_for_target(
         ftx_c = min(max(0, ftx), w - 1)
         fty_c = min(max(0, fty), h - 1)
 
-        # Walkable geodesic distance from Wilson to frontier (fallback to 1.35x Euclidean if unreachable on coarse grid)
+        # Strictly require walkable geodesic reachability on revealed terrain
         d_geo = float(geodesic_dist[fty_c, ftx_c])
-        d_euc = math.hypot(ftx_c - px, fty_c - py)
-        walk_tiles = d_geo if math.isfinite(d_geo) else max(d_euc * 1.35, 1.0)
+        if not math.isfinite(d_geo):
+            continue
+        walk_tiles = max(d_geo, 0.5)
 
         if len(cell_w) > 0:
             dy = cell_y - fty_c

@@ -8,74 +8,129 @@
  * Gracefully returns `null` when the local prediction server is offline.
  */
 
-const NATIVE_SIZE = 425;
+const MAX_GRID_SIZE = 512;
+const DEFAULT_ODD_GRID = 511; // exact tile alignment for odd DST maps (425, 453, 477)
+const DEFAULT_EVEN_GRID = 512; // exact tile alignment for even DST maps (454, 512)
 const TILE_SIZE = 4;
 const DEFAULT_URL = 'http://127.0.0.1:8768';
 const DEFAULT_TIMEOUT_MS = 450;
+const CACHE_TTL_MS = 15_000;
 
 const validPoint = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
 
-export function worldToTile(x, z, width = NATIVE_SIZE, height = NATIVE_SIZE) {
+/**
+ * Native DST world-to-tile conversion matching `GetTileCoordsAtPoint` for both
+ * odd and even map sizes: tile `(tx, ty)` has world center `((tx - W/2)*4, (ty - H/2)*4)`.
+ */
+export function worldToTile(x, z, width = DEFAULT_ODD_GRID, height = DEFAULT_ODD_GRID) {
   return [
-    Math.floor(x / TILE_SIZE + width / 2),
-    Math.floor(z / TILE_SIZE + height / 2),
+    Math.floor(x / TILE_SIZE + 0.5 + width / 2),
+    Math.floor(z / TILE_SIZE + 0.5 + height / 2),
   ];
 }
 
-// Map dst-mcp resource/goal names to canonical MapUNet channel names per shard.
-const NEED_TO_TARGET = {
+function detectGridSize(terrain) {
+  const cx = terrain?.tile_center?.x;
+  if (!Number.isFinite(cx)) return null;
+  const mod = Math.abs(Math.round(cx)) % 4;
+  return mod === 2 ? DEFAULT_ODD_GRID : DEFAULT_EVEN_GRID;
+}
+
+// Explicit shard-scoped `find_poi` taxonomy: exact witnessed prefabs & terrain
+// completion criteria so aliases never mismatch or succeed on unrelated entities.
+const FIND_POI_SPECS = {
   surface: {
-    goldnugget: 'poi_gold_rock',
-    nitre: 'poi_boulder_rock',
-    rocks: 'poi_boulder_rock',
-    flint: 'poi_boulder_rock',
-    cutgrass: 'poi_grass',
-    twigs: 'poi_twigs',
-    berries: 'poi_berrybush',
-    reeds: 'poi_reeds',
-    pigskin: 'poi_pighouse',
-    livinglog: 'biome_forest',
-    meat: 'poi_beefalo',
-    silk: 'poi_spiderden',
-    spider: 'poi_spiderden',
-    cave_entrance: 'poi_cave_entrance',
-    gears: 'poi_clockworks',
+    poi_pigking: { channel: 'poi_pigking', prefabs: ['pigking'], aliases: ['pig_king', 'pig king', 'pigking'] },
+    biome_pig_king: { channel: 'biome_pig_king', prefabs: ['pigking', 'statueglommer'], terrainTypes: ['DECIDUOUS'], aliases: ['pig_king_biome', 'pig king biome'] },
+    poi_pighouse: { channel: 'poi_pighouse', prefabs: ['pighouse'], aliases: ['pighouse', 'pig_house', 'pig_houses', 'pig houses', 'pigskin'] },
+    poi_pigtorch: { channel: 'poi_pigtorch', prefabs: ['pigtorch'], aliases: ['pigtorch', 'pig_torch', 'pig torch'] },
+    poi_grass: { channel: 'poi_grass', prefabs: ['grass'], aliases: ['grass', 'cutgrass'] },
+    poi_gold_rock: { channel: 'poi_gold_rock', prefabs: ['rock2'], aliases: ['gold', 'goldnugget', 'gold_rock', 'gold_rocks', 'gold rock', 'gold rocks', 'rock2'] },
+    poi_boulder_rock: { channel: 'poi_boulder_rock', prefabs: ['rock1', 'rock_flintless', 'rock_flintless_med', 'rock_moon'], aliases: ['rocks', 'flint', 'nitre', 'boulder'] },
+    poi_twigs: { channel: 'poi_twigs', prefabs: ['sapling', 'sapling_moon', 'twiggytree'], aliases: ['twigs', 'sapling', 'twiggy'] },
+    poi_berrybush: { channel: 'poi_berrybush', prefabs: ['berrybush', 'berrybush2', 'berrybush_juicy'], aliases: ['berries', 'berry', 'berrybush'] },
+    poi_reeds: { channel: 'poi_reeds', prefabs: ['reeds'], aliases: ['reeds'] },
+    biome_swamp: { channel: 'biome_swamp', prefabs: ['reeds', 'mermhouse'], terrainTypes: ['MARSH'], aliases: ['swamp', 'marsh'] },
+    poi_beefalo: { channel: 'poi_beefalo', prefabs: ['beefalo'], aliases: ['beefalo', 'meat'] },
+    biome_savanna: { channel: 'biome_savanna', prefabs: ['beefalo'], terrainTypes: ['SAVANNA'], aliases: ['savanna'] },
+    poi_spiderden: { channel: 'poi_spiderden', prefabs: ['spiderden'], aliases: ['spider', 'spiders', 'silk', 'spiderden'] },
+    poi_tallbirdnest: { channel: 'poi_tallbirdnest', prefabs: ['tallbirdnest'], aliases: ['tallbird', 'tallbirdnest'] },
+    poi_beehive: { channel: 'poi_beehive', prefabs: ['beehive', 'wasphive'], aliases: ['bees', 'beehive'] },
+    poi_walrus_camp: { channel: 'poi_walrus_camp', prefabs: ['walrus_camp'], aliases: ['walrus', 'mactusk', 'walrus_camp'] },
+    poi_cave_entrance: { channel: 'poi_cave_entrance', prefabs: ['cave_entrance', 'cave_entrance_open'], aliases: ['sinkhole', 'cave_entrance'] },
+    poi_wormhole: { channel: 'poi_wormhole', prefabs: ['wormhole'], aliases: ['wormhole'] },
+    poi_clockworks: { channel: 'poi_clockworks', prefabs: ['bishop', 'knight', 'rook', 'sculpture_rook', 'sculpture_bishop', 'sculpture_knight'], aliases: ['clockworks', 'gears'] },
+    poi_moonbase: { channel: 'poi_moonbase', prefabs: ['moonbase'], aliases: ['moonstone', 'moonbase'] },
+    poi_glommer: { channel: 'poi_glommer', prefabs: ['statueglommer'], aliases: ['glommer', 'statueglommer'] },
+    poi_dragonfly: { channel: 'poi_dragonfly', prefabs: ['dragonfly_spawner', 'lava_pond'], aliases: ['dragonfly', 'dragonfly_spawner'] },
+    poi_oasis: { channel: 'poi_oasis', prefabs: ['oasislake'], aliases: ['oasis', 'oasislake'] },
+    poi_cactus: { channel: 'poi_cactus', prefabs: ['cactus', 'oasis_cactus'], aliases: ['cactus'] },
+    poi_gravestone: { channel: 'poi_gravestone', prefabs: ['gravestone', 'mound'], aliases: ['gravestone'] },
+    poi_resurrectionstone: { channel: 'poi_resurrectionstone', prefabs: ['resurrectionstone'], aliases: ['touchstone', 'resurrectionstone'] },
+    biome_forest: { channel: 'biome_forest', prefabs: [], terrainTypes: ['FOREST'], aliases: ['forest', 'livinglog'] },
   },
   caves: {
-    lightbulb: 'poi_lightbulb',
-    glowberry: 'poi_glowberry',
-    wormlight: 'poi_glowberry',
-    lichen: 'poi_lichen',
-    monkeybarrel: 'poi_monkeybarrel',
-    dropperweb: 'poi_dropperweb',
-    labyrinth: 'poi_ancient_guardian',
-    ancient_altar: 'poi_ancient_altar',
-    ancient_guardian: 'poi_ancient_guardian',
-    ruins: 'biome_ruins_all',
-    mud: 'biome_mud',
-    cave_exit: 'poi_cave_exit',
-    goldnugget: 'poi_stalagmite',
-    rocks: 'poi_stalagmite',
-    flint: 'poi_stalagmite',
-    gears: 'poi_ruins_clockworks',
+    poi_lightbulb: { channel: 'poi_lightbulb', prefabs: ['flower_cave', 'flower_cave_double', 'flower_cave_triple'], aliases: ['light_bulbs', 'light bulbs', 'light_bulb', 'light bulb', 'lightbulb', 'lightbulbs', 'light bubls', 'flower_cave'] },
+    biome_mud: { channel: 'biome_mud', prefabs: [], terrainTypes: ['MUD'], aliases: ['mud', 'mud_biome', 'mud biome'] },
+    poi_glowberry: { channel: 'poi_glowberry', prefabs: ['wormlight_plant'], aliases: ['glowberries', 'glowberry', 'wormlight', 'wormlight_plant'] },
+    biome_ruins_all: { channel: 'biome_ruins_all', prefabs: ['ancient_altar', 'ancient_altar_broken', 'nightmarelight'], terrainTypes: ['TILES', 'TILES_GLOW', 'TRIM', 'TRIM_GLOW', 'BRICK', 'BRICK_GLOW'], aliases: ['ruins', 'the_ruins', 'the ruins'] },
+    biome_labyrinth: { channel: 'biome_labyrinth', prefabs: ['minotaur'], terrainTypes: ['BRICK', 'BRICK_GLOW'], aliases: ['labyrinth'] },
+    poi_ancient_altar: { channel: 'poi_ancient_altar', prefabs: ['ancient_altar', 'ancient_altar_broken'], aliases: ['ancient_altar', 'altar', 'pseudoscience', 'ancient_pseudo_science_station', 'ancient pseudo science station', 'ancient_pseudoscience_station', 'ancient psuedo sciene station'] },
+    poi_ancient_guardian: { channel: 'poi_ancient_guardian', prefabs: ['minotaur', 'minotaurchest'], aliases: ['ancient_guardian', 'ancient guardian', 'the_ancient_guardian', 'the ancient guardian', 'guardian', 'minotaur'] },
+    poi_lichen: { channel: 'poi_lichen', prefabs: ['lichen'], aliases: ['lichen'] },
+    poi_cave_banana: { channel: 'poi_cave_banana', prefabs: ['cave_banana_tree'], aliases: ['banana', 'cave_banana', 'cave_banana_tree'] },
+    poi_cave_exit: { channel: 'poi_cave_exit', prefabs: ['cave_exit'], aliases: ['stairs', 'cave_exit'] },
+    poi_tentacle_pillar: { channel: 'poi_tentacle_pillar', prefabs: ['tentacle_pillar', 'tentacle_pillar_atrium'], aliases: ['tentacle', 'tentacle_pillar'] },
+    poi_monkeybarrel: { channel: 'poi_monkeybarrel', prefabs: ['monkeybarrel'], aliases: ['monkey', 'monkeybarrel'] },
+    poi_dropperweb: { channel: 'poi_dropperweb', prefabs: ['dropperweb'], aliases: ['dropperweb'] },
+    poi_rabbithouse: { channel: 'poi_rabbithouse', prefabs: ['rabbithouse'], aliases: ['bunnyman', 'rabbithouse'] },
+    poi_spiderhole: { channel: 'poi_spiderhole', prefabs: ['spiderhole'], aliases: ['spiderhole'] },
+    poi_slurtlehole: { channel: 'poi_slurtlehole', prefabs: ['slurtlehole'], aliases: ['slurtle', 'slurtlehole'] },
+    poi_stalagmite: { channel: 'poi_stalagmite', prefabs: ['stalagmite', 'stalagmite_tall', 'stalagmite_med', 'stalagmite_low'], aliases: ['stalagmite', 'goldnugget', 'rocks', 'flint'] },
+    poi_mushtree: { channel: 'poi_mushtree', prefabs: ['mushtree_tall', 'mushtree_medium', 'mushtree_small', 'mushtree_moon'], aliases: ['mushtree'] },
+    poi_ruins_clockworks: { channel: 'poi_ruins_clockworks', prefabs: ['bishop_nightmare', 'knight_nightmare', 'rook_nightmare'], aliases: ['clockworks', 'gears'] },
+    poi_nightmarelight: { channel: 'poi_nightmarelight', prefabs: ['nightmarelight', 'nightmarefissure'], aliases: ['nightmare', 'nightmarelight'] },
+    poi_toadstool: { channel: 'poi_toadstool', prefabs: ['toadstool_cap'], aliases: ['toadstool', 'toadstool_cap'] },
   },
 };
 
+export function resolveFindPoiSpec(shard, query) {
+  if (!shard || !Object.hasOwn(FIND_POI_SPECS, shard) || typeof query !== 'string') return null;
+  const raw = query.trim().toLowerCase();
+  if (!raw) return null;
+  const specs = FIND_POI_SPECS[shard];
+  if (Object.hasOwn(specs, raw)) return specs[raw];
+  const normSpace = raw.replace(/[-_]+/g, ' ').trim();
+  const normUnder = normSpace.replace(/\s+/g, '_');
+  for (const spec of Object.values(specs)) {
+    if (spec.channel === normUnder) return spec;
+    if (spec.aliases.includes(raw) || spec.aliases.includes(normSpace) || spec.aliases.includes(normUnder)) {
+      return spec;
+    }
+  }
+  return null;
+}
+
 export function targetForGoal(shard, goal, fallbackNeed) {
   if (!shard || !['surface', 'caves'].includes(shard)) return null;
-  if (goal?.type === 'find_poi' && typeof goal.target === 'string' && goal.target.trim()) {
-    return goal.target.trim();
+  if (goal?.type === 'find_poi' && typeof goal.target === 'string') {
+    const spec = resolveFindPoiSpec(shard, goal.target);
+    return spec ? { target: spec.channel, need: goal.target.trim() } : null;
   }
-  if (goal?.type === 'labyrinth' && shard === 'caves') return 'poi_ancient_guardian';
   if (goal?.type === 'scout' && typeof goal.prefab === 'string') {
-    return NEED_TO_TARGET[shard][goal.prefab] ?? goal.prefab;
+    const spec = resolveFindPoiSpec(shard, goal.prefab);
+    return spec ? { target: spec.channel, need: goal.prefab } : null;
   }
   if (goal?.type === 'gather' && typeof goal.product === 'string') {
-    return NEED_TO_TARGET[shard][goal.product] ?? null;
+    const spec = resolveFindPoiSpec(shard, goal.product);
+    return spec ? { target: spec.channel, need: goal.product } : null;
   }
-  if (goal?.type === 'hunt' && shard === 'surface') return 'poi_beefalo';
+  if (goal?.type === 'hunt' && shard === 'surface') {
+    return { target: 'poi_beefalo', need: 'meat' };
+  }
   if (typeof fallbackNeed === 'string') {
-    return NEED_TO_TARGET[shard][fallbackNeed] ?? null;
+    const spec = resolveFindPoiSpec(shard, fallbackNeed);
+    return spec ? { target: spec.channel, need: fallbackNeed } : null;
   }
   return null;
 }
@@ -89,7 +144,7 @@ export class RevealedTileMap {
   _world(worldKey) {
     let w = this.worlds.get(worldKey);
     if (!w) {
-      w = { tiles: new Map(), pois: new Map() };
+      w = { gridSize: DEFAULT_ODD_GRID, tiles: new Map(), pois: new Map() };
       this.worlds.set(worldKey, w);
       while (this.worlds.size > 8) this.worlds.delete(this.worlds.keys().next().value);
     }
@@ -99,10 +154,14 @@ export class RevealedTileMap {
   observe(worldKey, observation, navigation) {
     if (!worldKey || !observation || observation.lifecycle !== 'in_game' || observation.observation_failed) return;
     const w = this._world(worldKey);
+    const detected = detectGridSize(observation.terrain);
+    if (detected && w.tiles.size === 0) w.gridSize = detected;
+    const gs = w.gridSize;
+
     const addSample = sample => {
       if (!validPoint(sample)) return;
-      const [tx, ty] = worldToTile(sample.x, sample.z);
-      if (tx < 0 || tx >= NATIVE_SIZE || ty < 0 || ty >= NATIVE_SIZE) return;
+      const [tx, ty] = worldToTile(sample.x, sample.z, gs, gs);
+      if (tx < 0 || tx >= gs || ty < 0 || ty >= gs) return;
       const key = `${tx}:${ty}`;
       const tile = Number.isInteger(sample.tile) ? sample.tile : 0;
       const passable = typeof sample.passable === 'boolean' ? (sample.passable ? 1 : 0) : null;
@@ -117,8 +176,8 @@ export class RevealedTileMap {
 
     const addPoi = item => {
       if (!validPoint(item) || typeof item.prefab !== 'string' || !item.prefab) return;
-      const [tx, ty] = worldToTile(item.x, item.z);
-      if (tx < 0 || tx >= NATIVE_SIZE || ty < 0 || ty >= NATIVE_SIZE) return;
+      const [tx, ty] = worldToTile(item.x, item.z, gs, gs);
+      if (tx < 0 || tx >= gs || ty < 0 || ty >= gs) return;
       w.pois.set(`${item.prefab}:${tx}:${ty}`, [tx, ty, item.prefab]);
     };
     if (Array.isArray(observation.structures)) observation.structures.forEach(addPoi);
@@ -129,8 +188,10 @@ export class RevealedTileMap {
 
   exportForWorld(worldKey) {
     const w = this.worlds.get(worldKey);
-    if (!w) return { revealed_tiles: [], witnessed_pois: [] };
+    if (!w) return { width: DEFAULT_ODD_GRID, height: DEFAULT_ODD_GRID, revealed_tiles: [], witnessed_pois: [] };
     return {
+      width: Math.min(w.gridSize, MAX_GRID_SIZE),
+      height: Math.min(w.gridSize, MAX_GRID_SIZE),
       revealed_tiles: [...w.tiles.values()],
       witnessed_pois: [...w.pois.values()],
     };
@@ -138,6 +199,10 @@ export class RevealedTileMap {
 
   size(worldKey) {
     return this.worlds.get(worldKey)?.tiles.size ?? 0;
+  }
+
+  poiSize(worldKey) {
+    return this.worlds.get(worldKey)?.pois.size ?? 0;
   }
 }
 
@@ -165,40 +230,62 @@ export function lookupFrontierBonus(prediction, candidate) {
   return 56 * relative * confidence;
 }
 
+function frontierFingerprint(frontiers) {
+  if (!Array.isArray(frontiers) || !frontiers.length) return '0';
+  const sample = frontiers.slice(0, 12).map(f => `${Math.round(f.x / 4)},${Math.round(f.z / 4)}`).join(';');
+  return `${frontiers.length}:${sample}`;
+}
+
 export class MapPredictorClient {
-  constructor({ baseUrl = process.env.DST_MAP_PREDICTOR_URL ?? DEFAULT_URL, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch } = {}) {
+  constructor({ baseUrl = process.env.DST_MAP_PREDICTOR_URL ?? DEFAULT_URL, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch, now = () => Date.now() } = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
+    this.now = now;
     this.tileMap = new RevealedTileMap();
     this.cache = new Map();
-    this.inflight = new Set();
-    this.lastFailureAt = 0;
+    this.seqBySlot = new Map();
+    this.inflightKey = new Map();
+    this.lastFailureAt = -Infinity;
   }
 
   observe(worldKey, observation, navigation) {
     this.tileMap.observe(worldKey, observation, navigation);
   }
 
-  _cacheKey(worldKey, target, player, tileCount) {
+  _cacheKey(worldKey, target, player, frontiers) {
     const px = Math.floor((player?.x ?? 0) / 16);
     const pz = Math.floor((player?.z ?? 0) / 16);
-    const bucket = Math.floor(tileCount / 32);
-    return `${worldKey}|${target}|${px}:${pz}|${bucket}`;
+    const tileBucket = Math.floor(this.tileMap.size(worldKey) / 16);
+    const poiBucket = this.tileMap.poiSize(worldKey);
+    return `${worldKey}|${target}|${px}:${pz}|${tileBucket}|${poiBucket}|${frontierFingerprint(frontiers)}`;
   }
 
-  getCached(worldKey, target) {
-    return this.cache.get(`${worldKey}|${target}`)?.prediction ?? null;
+  getCached(worldKey, target, { player, frontiers, maxAgeMs = CACHE_TTL_MS } = {}) {
+    const slot = `${worldKey}|${target}`;
+    const entry = this.cache.get(slot);
+    if (!entry) return null;
+    if (this.now() - entry.at > maxAgeMs) {
+      this.cache.delete(slot);
+      return null;
+    }
+    if (player && frontiers) {
+      const expected = this._cacheKey(worldKey, target, player, frontiers);
+      if (entry.key !== expected) return null;
+    }
+    return entry.prediction;
   }
 
   async predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false }) {
     const exported = this.tileMap.exportForWorld(worldKey);
     const body = {
       shard,
-      player: validPoint(player) ? { x: player.x, z: player.z } : undefined,
+      width: exported.width,
+      height: exported.height,
+      ...(validPoint(player) ? { player: { x: player.x, z: player.z } } : {}),
       revealed_tiles: exported.revealed_tiles,
       witnessed_pois: exported.witnessed_pois,
-      frontiers: frontiers.map(f => ({
+      frontiers: frontiers.slice(0, 512).map(f => ({
         x: f.x,
         z: f.z,
         ...(Number.isFinite(f.heading_x) ? { heading_x: f.heading_x } : {}),
@@ -230,24 +317,36 @@ export class MapPredictorClient {
   /** Non-blocking background refresh used by SurvivalTasks.update(). */
   refreshAsync({ worldKey, shard, player, frontiers, target }) {
     if (!worldKey || !shard || !target || !validPoint(player) || !frontiers?.length) return;
-    // Back off 10s when the local Python server is offline so gameplay stays zero-overhead.
-    if (Date.now() - this.lastFailureAt < 10_000) return;
-    const tileCount = this.tileMap.size(worldKey);
-    if (tileCount < 8) return;
-    const ck = this._cacheKey(worldKey, target, player, tileCount);
-    const latest = this.cache.get(`${worldKey}|${target}`);
-    if (latest?.key === ck || this.inflight.has(ck)) return;
-    this.inflight.add(ck);
+    if (this.now() - this.lastFailureAt < 10_000) return;
+    if (this.tileMap.size(worldKey) < 8) return;
+    const slot = `${worldKey}|${target}`;
+    const ck = this._cacheKey(worldKey, target, player, frontiers);
+    const latest = this.cache.get(slot);
+    if (latest?.key === ck && this.now() - latest.at <= CACHE_TTL_MS) return;
+    if (this.inflightKey.get(slot) === ck) return;
+
+    const seq = (this.seqBySlot.get(slot) ?? 0) + 1;
+    this.seqBySlot.set(slot, seq);
+    this.inflightKey.set(slot, ck);
+
     void this.predict({ worldKey, shard, player, frontiers, targets: [target], topK: 3 })
       .then(result => {
+        // Discard out-of-order responses superseded by a newer request
+        if (this.seqBySlot.get(slot) !== seq) return;
         const pred = result?.predictions?.[target];
-        if (pred) this.cache.set(`${worldKey}|${target}`, { key: ck, prediction: pred, at: Date.now() });
+        if (pred) {
+          this.cache.set(slot, { key: ck, prediction: pred, at: this.now() });
+        } else {
+          this.cache.delete(slot);
+        }
       })
       .catch(() => {
-        this.lastFailureAt = Date.now();
+        if (this.seqBySlot.get(slot) !== seq) return;
+        this.cache.delete(slot);
+        this.lastFailureAt = this.now();
       })
       .finally(() => {
-        this.inflight.delete(ck);
+        if (this.inflightKey.get(slot) === ck) this.inflightKey.delete(slot);
       });
   }
 }
