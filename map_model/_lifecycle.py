@@ -22,7 +22,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
 _CHILD_PROCS_LOCK = threading.Lock()
 _CHILD_PROCS: Dict[subprocess.Popen, threading.Lock] = {}
@@ -67,41 +67,62 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
-def _ensure_win32_process_job() -> bool:
+def _win_error(code: int, message: str) -> OSError:
+    """Construct a WinError on Windows or a compatible OSError carrying `winerror`."""
+    if hasattr(ctypes, "WinError"):
+        return ctypes.WinError(code, message)
+    err = OSError(None, f"{message} (winerror={code})")
+    err.winerror = code  # type: ignore[attr-defined]
+    return err
+
+
+def ensure_win32_process_job(
+    *,
+    _kernel32: Any = None,
+    _get_last_error: Optional[Callable[[], int]] = None,
+) -> int:
     """Attach the current process to a kill-on-close Win32 Job Object once.
 
     Any child or grandchild spawned by this worker inherits job membership and
     is terminated atomically by the Windows kernel when this process exits.
+    Raises an actionable WinError/OSError (preserving the original Win32 error
+    code before closing handles) if creation, configuration, or assignment fails.
     """
     global _WIN32_PROCESS_JOB
-    if os.name != "nt":
-        return False
+    if _kernel32 is None and os.name != "nt":
+        return 0
     with _WIN32_JOB_LOCK:
-        if _WIN32_PROCESS_JOB is not None:
-            return True
+        if _kernel32 is None and _WIN32_PROCESS_JOB is not None:
+            return _WIN32_PROCESS_JOB
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-        kernel32.SetInformationJobObject.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        kernel32.SetInformationJobObject.restype = ctypes.c_int
-        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
-        kernel32.GetCurrentProcess.argtypes = []
-        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32 = _kernel32
+        if kernel32 is None:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+            kernel32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            kernel32.SetInformationJobObject.restype = ctypes.c_int
+            kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+        get_err = _get_last_error or ctypes.get_last_error
 
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
-            return False
+            err = int(get_err())
+            raise _win_error(err, "Failed to create Windows kill-on-close Job Object (CreateJobObjectW)")
+
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         ok_set = kernel32.SetInformationJobObject(
@@ -111,14 +132,26 @@ def _ensure_win32_process_job() -> bool:
             ctypes.sizeof(info),
         )
         if not ok_set:
+            err = int(get_err())
             kernel32.CloseHandle(job)
-            return False
+            raise _win_error(
+                err,
+                "Failed to configure Windows kill-on-close Job Object (SetInformationJobObject)",
+            )
+
         ok_assign = kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
         if not ok_assign:
+            err = int(get_err())
             kernel32.CloseHandle(job)
-            return False
-        _WIN32_PROCESS_JOB = int(job)
-        return True
+            raise _win_error(
+                err,
+                "Failed to assign worker to Windows kill-on-close Job Object (AssignProcessToJobObject)",
+            )
+
+        job_int = int(job)
+        if _kernel32 is None:
+            _WIN32_PROCESS_JOB = job_int
+        return job_int
 
 
 def is_shutting_down() -> bool:
@@ -159,6 +192,30 @@ def _kill_and_reap_locked(proc: subprocess.Popen) -> None:
         proc.wait(timeout=2.0)
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def spawn_child_process(
+    cmd: Sequence[str],
+    *,
+    _popen: Optional[Callable[..., subprocess.Popen]] = None,
+    **kwargs: Any,
+) -> subprocess.Popen:
+    """Atomically verify Windows Job Object attachment, check shutdown, spawn, and register.
+
+    Holding `_CHILD_PROCS_LOCK` across `Popen` + registration eliminates the
+    spawn-to-registration gap so concurrent shutdown/watchdog teardown cannot
+    miss an in-flight child launch.
+    """
+    if os.name == "nt":
+        ensure_win32_process_job()
+    popen_fn = _popen or subprocess.Popen
+    proc_lock = threading.Lock()
+    with _CHILD_PROCS_LOCK:
+        if _SHUTTING_DOWN.is_set():
+            raise RuntimeError("Process shutdown in progress")
+        proc = popen_fn(cmd, **kwargs)
+        _CHILD_PROCS[proc] = proc_lock
+        return proc
 
 
 def register_child_process(proc: subprocess.Popen) -> None:
@@ -281,7 +338,7 @@ def arm_parent_exit_watchdog(
     if _wait_fn is None and os.name != "nt":
         return None
     if _wait_fn is None and os.name == "nt":
-        _ensure_win32_process_job()
+        ensure_win32_process_job()
     raw = (os.environ.get(env_var) or "").strip()
     if not raw:
         return None

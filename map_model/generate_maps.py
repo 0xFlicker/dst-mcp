@@ -33,10 +33,11 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ._lifecycle import (
     arm_parent_exit_watchdog,
+    ensure_win32_process_job,
     is_shutting_down,
     poll_child_process,
-    register_child_process,
     request_shutdown,
+    spawn_child_process,
     stop_child_process,
     terminate_registered_children,
 )
@@ -154,7 +155,7 @@ def generate_one_map(
                 encoding="utf-8",
             )
 
-        proc = subprocess.Popen(
+        proc = spawn_child_process(
             [
                 str(dst_bin),
                 "-persistent_storage_root",
@@ -176,8 +177,8 @@ def generate_one_map(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=(os.name != "nt"),
+            _popen=subprocess.Popen,
         )
-        register_child_process(proc)
 
         saved_file: Optional[Path] = None
         pattern = str(shard_dir / "save" / "session" / "*" / "000000*.meta")
@@ -207,6 +208,8 @@ def generate_one_map(
             return False, time.monotonic() - t0, "worldgen did not produce a save file"
 
         parsed = parse_save_file(saved_file, shard=spec.shard)
+        if is_shutting_down():
+            return False, time.monotonic() - t0, "shutdown requested"
         if parsed.width > PAD_SIZE or parsed.height > PAD_SIZE:
             return False, time.monotonic() - t0, f"oversized worldgen outlier {parsed.width}x{parsed.height} > {PAD_SIZE}"
         save_parsed_map(parsed, out_path)
@@ -272,6 +275,7 @@ def generate_shard(
     count: int,
     workers: int,
 ) -> int:
+    ensure_win32_process_job()
     shard_dir = dataset_dir / shard
     shard_dir.mkdir(parents=True, exist_ok=True)
     todo = [
@@ -341,7 +345,10 @@ def generate_shard(
     except BaseException:
         request_shutdown()
         terminate_registered_children()
-        pool.shutdown(wait=False, cancel_futures=True)
+        # Cancel pending work and wait for already-running workers (e.g., mid-write)
+        # to finish before unwinding `_host_port_lock()`. Watchdog `os._exit(1)` still
+        # provides a bounded forced-exit backstop if a worker deadlocks.
+        pool.shutdown(wait=True, cancel_futures=True)
         raise
     else:
         pool.shutdown(wait=True)

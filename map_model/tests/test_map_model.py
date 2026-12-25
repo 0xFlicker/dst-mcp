@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -26,12 +27,15 @@ from map_model._lifecycle import (
     _JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     _reset_shutdown_state,
     arm_parent_exit_watchdog,
+    ensure_win32_process_job,
+    is_shutting_down,
     register_child_process,
     request_shutdown,
+    spawn_child_process,
     stop_child_process,
 )
 from map_model.eval_travel import _build_arg_parser, _supports_bf16
-from map_model.generate_maps import resolve_dst_server_bin
+from map_model.generate_maps import _host_port_lock, generate_shard, resolve_dst_server_bin
 
 from map_model.fog_sim import build_input_tensors, simulate_fog_of_war
 from map_model.frontier_planner import (
@@ -505,6 +509,108 @@ class TestMapModel(unittest.TestCase):
         expected_job_size = 144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112
         self.assertEqual(ctypes.sizeof(_JOBOBJECT_EXTENDED_LIMIT_INFORMATION), expected_job_size)
 
+        # Verify ensure_win32_process_job preserves original Win32 error codes BEFORE CloseHandle
+        # and prevents descendant launch when job attachment fails (F-511).
+        for fail_step, expected_err in (
+            ("create", 8),
+            ("set", 87),
+            ("assign", 5),
+        ):
+            state = {"last_error": 0, "closed": []}
+
+            class _FakeKernel32:
+                def CreateJobObjectW(self, _attr, _name):
+                    if fail_step == "create":
+                        state["last_error"] = expected_err
+                        return 0
+                    return 0x1234
+
+                def SetInformationJobObject(self, _job, _cls, _info, _size):
+                    if fail_step == "set":
+                        state["last_error"] = expected_err
+                        return 0
+                    return 1
+
+                def GetCurrentProcess(self):
+                    return 0xFFFF
+
+                def AssignProcessToJobObject(self, _job, _proc):
+                    if fail_step == "assign":
+                        state["last_error"] = expected_err
+                        return 0
+                    return 1
+
+                def CloseHandle(self, handle):
+                    state["closed"].append(handle)
+                    # Simulate Win32 CloseHandle overwriting thread-local LastError with 0
+                    state["last_error"] = 0
+                    return 1
+
+            with self.assertRaises(OSError) as cm:
+                ensure_win32_process_job(
+                    _kernel32=_FakeKernel32(),
+                    _get_last_error=lambda: state["last_error"],
+                )
+            self.assertEqual(getattr(cm.exception, "winerror", None), expected_err)
+            if fail_step == "create":
+                self.assertEqual(state["closed"], [])
+            else:
+                self.assertEqual(state["closed"], [0x1234])
+
+        # Failed Win32 job attachment must block descendant spawning before Popen runs
+        popen_called = []
+        with mock.patch("map_model._lifecycle.os.name", "nt"), mock.patch(
+            "map_model._lifecycle.ensure_win32_process_job",
+            side_effect=OSError("job attach failed"),
+        ):
+            with self.assertRaisesRegex(OSError, "job attach failed"):
+                spawn_child_process(
+                    [sys.executable, "-c", "pass"],
+                    _popen=lambda *a, **k: popen_called.append((a, k)),
+                )
+        self.assertEqual(popen_called, [])
+
+        # Termination arriving during the spawn-to-registration interval must still capture,
+        # kill, and reap the in-flight child before forced exit (F-511).
+        in_popen = threading.Event()
+        exit_done = threading.Event()
+        spawned: list[subprocess.Popen] = []
+        alive_at_force_exit: list[bool] = []
+        try:
+            def _slow_popen(cmd, **kw):
+                proc = subprocess.Popen(cmd, **kw)
+                spawned.append(proc)
+                in_popen.set()
+                time.sleep(0.08)
+                return proc
+
+            with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": "999999"}, clear=False):
+                wd = arm_parent_exit_watchdog(
+                    grace_sec=0.0,
+                    _wait_fn=lambda _pid: in_popen.wait(timeout=3.0),
+                    _interrupt_fn=lambda: None,
+                    _force_exit_fn=lambda _code: (
+                        alive_at_force_exit.append(spawned[0].poll() is None if spawned else True),
+                        exit_done.set(),
+                    ),
+                )
+                self.assertIsNotNone(wd)
+                proc = spawn_child_process(
+                    [sys.executable, "-c", "import time; time.sleep(20)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=(os.name != "nt"),
+                    _popen=_slow_popen,
+                )
+                self.assertTrue(exit_done.wait(timeout=3.0))
+                self.assertEqual(alive_at_force_exit, [False])
+                self.assertIsNotNone(proc.poll())
+        finally:
+            for p in spawned:
+                stop_child_process(p, graceful_timeout=0.0)
+            _reset_shutdown_state()
+
         # Registering a new child once shutdown is active must immediately kill & reap it
         dummy = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(15)"],
@@ -544,6 +650,7 @@ from map_model._lifecycle import arm_parent_exit_watchdog
 
 port = int(sys.argv[1])
 wsock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+wsock.settimeout(None)
 wsock.sendall(b"WORKER_READY\n")
 
 gc_code = "\n".join([
@@ -661,6 +768,68 @@ with tempfile.TemporaryDirectory() as td:
                     worker.stdout.close()
                 if worker.stderr:
                     worker.stderr.close()
+
+    def test_interrupted_generate_shard_holds_host_lock_until_workers_finish(self) -> None:
+        # Interruption must wait for active workers (e.g., mid-NPZ write) before releasing
+        # `_host_port_lock()`, preventing a restarted generator from colliding on `.tmp.npz` (F-514).
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        test_port = probe.getsockname()[1]
+        probe.close()
+
+        write_started = threading.Event()
+        allow_write_finish = threading.Event()
+        caught: list[BaseException] = []
+        calls: list[Path] = []
+
+        def _fake_generate_one_map(dst_bin, out_path, tmp_parent, shard, port, timeout_sec=90.0):
+            # Simulate a worker that already reached save_parsed_map() before interruption
+            calls.append(out_path)
+            write_started.set()
+            allow_write_finish.wait(timeout=5.0)
+            return True, 0.01, "ok"
+
+        def _interrupting_as_completed(_futures):
+            self.assertTrue(write_started.wait(timeout=5.0))
+            raise KeyboardInterrupt()
+
+        def _run_gen(td: Path) -> None:
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), _host_port_lock(test_port):
+                    generate_shard(Path(sys.executable), td, "surface", count=3, workers=1)
+            except BaseException as exc:
+                caught.append(exc)
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map), mock.patch(
+                    "map_model.generate_maps.concurrent.futures.as_completed",
+                    side_effect=_interrupting_as_completed,
+                ):
+                    t = threading.Thread(target=_run_gen, args=(Path(td),), daemon=True)
+                    t.start()
+                    self.assertTrue(write_started.wait(timeout=5.0))
+                    # Wait until generate_shard's except handler has requested shutdown
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and not is_shutting_down():
+                        time.sleep(0.01)
+                    self.assertTrue(is_shutting_down(), "interrupted generate_shard must request shutdown")
+                    self.assertTrue(t.is_alive(), "generate_shard must wait for active worker before returning")
+                    with self.assertRaisesRegex(RuntimeError, "host port-coordination lock"):
+                        with _host_port_lock(test_port):
+                            pass
+                    allow_write_finish.set()
+                    t.join(timeout=5.0)
+                    self.assertFalse(t.is_alive(), "generate_shard must unwind once active worker finishes")
+                    self.assertEqual(len(caught), 1)
+                    self.assertIsInstance(caught[0], KeyboardInterrupt)
+                    self.assertEqual(len(calls), 1, "queued futures must be cancelled on interruption")
+                    # Host lock must now be cleanly released
+                    with _host_port_lock(test_port):
+                        pass
+        finally:
+            allow_write_finish.set()
+            _reset_shutdown_state()
 
     def test_serve_bounds_reject_oversized_collections(self) -> None:
         with tempfile.TemporaryDirectory() as td:
