@@ -43,6 +43,7 @@ ARENA_MAX_Z = ARENA_CENTER_Z + ARENA_HALF_Z
 PILLAR_PERM_PLAYER_CLEAR = 2.85
 PILLAR_FALLEN_PLAYER_CLEAR = 1.50
 ENTITY_OBS_RANGE = 30.0
+FLOWER_OBS_RANGE = 18.0
 AG_OBS_RANGE = 48.0
 DROPPERWEB_X = -619.5
 DROPPERWEB_Z = 541.5
@@ -801,8 +802,9 @@ class FrameObsTracker:
                     ground_lantern_lights.append((lx, lz, eff_r))
             elif pref.startswith("flower_cave"):
                 vis_r = max(0.0, raw_r * 0.75 - 0.5)
-                if vis_r > 0.5:
-                    fl_entries.append((math.hypot(lx - px, lz - pz), lx, lz, vis_r))
+                d_fl = math.hypot(lx - px, lz - pz)
+                if vis_r > 0.5 and d_fl <= FLOWER_OBS_RANGE:
+                    fl_entries.append((d_fl, lx, lz, vis_r))
                 if vis_r > 0.0:
                     ambient_lights.append((lx, lz, vis_r))
             elif pref == "torch":

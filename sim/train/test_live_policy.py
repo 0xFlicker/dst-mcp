@@ -635,6 +635,20 @@ class LivePolicyTests(unittest.TestCase):
         self.assertEqual(float(r5.obs[59 + 6 + 4]), 0.0)
         self.assertEqual(float(r5.obs[59 + 6 + 5]), 1.0, "Settled permanent pillar keeps barrier=1")
 
+        # 7. Distant off-island corridor flower_cave (> 18u) must not populate obs[150..156] during dark windows
+        f6 = _sample_frame(sim_t=19.0)
+        f6["p"]["x"], f6["p"]["z"] = -643.5, 576.8
+        f6["lights"] = [
+            {"id": "far1", "prefab": "flower_cave", "x": -648.1, "z": 595.6, "r": 11.58},
+            {"id": "far2", "prefab": "flower_cave", "x": -640.2, "z": 608.8, "r": 11.58},
+        ]
+        r6 = tr.extract_frame(f6)
+        self.assertEqual(float(r6.obs[152]), 0.0, "Off-arena 19.4u flower_cave must not leak into fl0 radius")
+        self.assertEqual(float(r6.obs[155]), 0.0, "Off-arena 32.2u flower_cave must not leak into fl1 radius")
+        f6["lights"].append({"id": "near1", "prefab": "flower_cave", "x": -640.0, "z": 569.4, "r": 11.58})
+        r6_near = tr.extract_frame(f6)
+        self.assertGreater(float(r6_near.obs[152]), 0.8, "In-arena 8.2u flower_cave populates fl0 cleanly")
+
 
 if __name__ == "__main__":
     unittest.main()
