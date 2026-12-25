@@ -24,6 +24,7 @@ import numpy as np
 from .taxonomy import (
     OCEAN_COASTAL_TILES,
     OCEAN_DEEP_TILES,
+    PAD_SIZE,
     TAXONOMY_HASH,
     ShardSpec,
     get_shard_spec,
@@ -406,8 +407,10 @@ def save_parsed_map(parsed: ParsedMap, out_path: str | Path) -> Path:
     return out
 
 
-def is_valid_map_file(npz_path: str | Path, expected_shard: str) -> bool:
-    """Return True iff `.npz` exists, matches expected shard, and matches current TAXONOMY_HASH."""
+def is_valid_map_file(
+    npz_path: str | Path, expected_shard: str, max_dim: int = PAD_SIZE
+) -> bool:
+    """Return True iff `.npz` exists, matches shard & TAXONOMY_HASH, and fits within `max_dim`."""
     p = Path(npz_path)
     if not p.is_file():
         return False
@@ -416,6 +419,8 @@ def is_valid_map_file(npz_path: str | Path, expected_shard: str) -> bool:
             return (
                 str(d["shard"]) == expected_shard
                 and str(d["taxonomy_hash"]) == TAXONOMY_HASH
+                and int(d["width"]) <= max_dim
+                and int(d["height"]) <= max_dim
             )
     except Exception:
         return False

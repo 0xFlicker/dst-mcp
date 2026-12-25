@@ -51,7 +51,7 @@ const goal = z.discriminatedUnion('type', [...shoppingGoals,
     .refine(g => (g.x === undefined) === (g.z === undefined), 'Provide both coordinates or neither.')
     .describe('Scout connected brick branches for the Guardian. Provide x and z together to reach a specific revealed lane or narrow connector instead. Check light and footing on each step.'),
   z.object({ type: z.literal('find_poi'), target: z.string().trim().min(1).max(64)
-    .describe('Biome or POI alias to locate using the 1:1 UNet map predictor (e.g. pig_king, pig_king_biome, pighouse, gold_rocks, light_bulbs, mud_biome, glowberries, the_ruins, ancient_altar, ancient_guardian).') }),
+    .describe('Biome/POI alias (e.g. pig_king, pig_king_biome, glommer, moonbase, oasis, dragonfly, pighouse, gold_rocks, light_bulbs, mud_biome, glowberries, the_ruins, ancient_altar, ancient_guardian) or any prefab added via dst_watch_pois (e.g. chester_eyebone).') }),
 ]);
 
 function output(value, isError = false) {
@@ -88,7 +88,7 @@ export function createMcp(bridge) {
     note: z.string().trim().min(1).max(1000).describe('What happened and what the operator should review.'),
     native_map: z.boolean().optional().describe('Also capture a native map overlay when stationary, safe and in light. The base incident is kept if the map is interrupted.'),
   }, ({ note, native_map }) => captureIncident(bridge, note, { nativeMap: native_map }));
-  register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
+  register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, dynamically watched POIs (watched_pois + active poi_watch list configured via dst_watch_pois), revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
   register('dst_mob_catalog', 'Page through installed Scrapbook creatures, giants and witnessed variants. Live entries include current native affordances.', {
     query: z.string().max(128).optional(), offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(64).default(32),
   }, args => bridge.readRecipes({ ...args, catalog: 'mobs' }));
@@ -118,7 +118,18 @@ export function createMcp(bridge) {
         && (!shard || shard === 'caves') && Array.isArray(state.observation.medallion_markers) ? state.observation.medallion_markers : [],
       station_surveys: station_surveys ?? [], coverage, searched, destinations };
   });
-  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map using the 1:1 tile MapUNet server (127.0.0.1:8768). Returns top predicted POI clusters in fog and fog frontiers ranked to minimize expected travel time.', {
+  register('dst_watch_pois', 'Inspect or dynamically update the client mod poi_watch prefab list (reported in dst_observe under watched_pois, ingested by dst_predict_map as witnessed_pois, and matched by find_poi) without editing or reinstalling the Lua mod. Default shard sets already watch high-signal landmarks not covered by static structures/targets — Overworld: statueglommer, moonbase, oasislake, dragonfly_spawner, lava_pond, walrus_camp, beequeenhive, chester_eyebone, terrariumchest, pigtorch, beehive, wasphive, mermhouse, houndmound, catcoonden, reeds, sapling_moon, sculpture_*; Caves: tentacle_pillar*, toadstool_cap, archive_*, ruins_statue_*, rabbithouse, spiderhole, slurtlehole, mushtree_moon, reeds. Call with mode="get" (default when prefabs omitted) to inspect current defaults and active watches, or add/remove/replace/reset any DST prefab IDs.', {
+    mode: z.enum(['get', 'add', 'remove', 'replace', 'reset']).optional()
+      .describe('Operation on the dynamic watch list. Defaults to "get" when prefabs is omitted, or "add" when prefabs is provided.'),
+    prefabs: z.array(z.string().regex(/^[a-z0-9_]{1,128}$/)).max(64).optional()
+      .describe('DST prefab IDs to add, remove, or replace (e.g. ["statueglommer", "chester_eyebone"]).'),
+    shard: z.enum(['surface', 'caves']).optional()
+      .describe('Optional shard to inspect defaults for when disconnected or inspecting the opposite shard.'),
+  }, ({ mode, prefabs, shard }) => {
+    const resolvedMode = mode ?? (prefabs?.length ? 'add' : 'get');
+    return bridge.updatePoiWatch({ mode: resolvedMode, prefabs: prefabs ?? [], shard });
+  });
+  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map (including witnessed structures, targets, and dynamic watched_pois configured via dst_watch_pois) using the 1:1 tile MapUNet server (127.0.0.1:8768). Returns top predicted POI clusters in fog and fog frontiers ranked to minimize expected travel time.', {
     targets: z.array(z.string().trim().min(1).max(64)).min(1).max(16).optional()
       .describe('Biome/POI names or aliases (e.g. ["pig king biome", "pig houses", "gold rocks"] on surface or ["light bulbs", "mud biome", "glowberries", "the ruins", "ancient pseudo science station", "ancient guardian"] in caves). Defaults to headline targets for the shard.'),
     shard: z.enum(['surface', 'caves']).optional(),
@@ -284,7 +295,10 @@ export function createMcp(bridge) {
       const fresh = bridge.snapshot().observation;
       view = { ...fresh, recipes: { ...page.recipes, ...fresh.recipes } };
     }
-    const memory = createSurvivalMemory(view, goal, bridge.tasks.navigation, orders);
+    const memory = {
+      ...createSurvivalMemory(view, goal, bridge.tasks.navigation, orders),
+      poi_watch: bridge.activePoiWatch(view.world?.shard),
+    };
     const plan = planSurvival(view, goal, memory);
     const destination = plan.command?.verb === 'move_to' ? plan.command.args
       : view.targets?.find(t => String(t.target_id) === plan.command?.args.target_id);

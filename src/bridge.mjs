@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { SurvivalTasks } from './tasks.mjs';
 import { PlaySessions } from './play.mjs';
 import { recordEdgeLanding, observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
+import { DEFAULT_POI_WATCH, resolveFindPoiSpec } from './map-predictor.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const gameplay = new Set(['move_to', 'follow_cave_edge', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'cook_meat', 'cook_green_cap', 'cook_blue_cap', 'refuel_lantern', 'feed_beefalo', 'play_pan_flute', 'loot_container']);
@@ -36,6 +37,7 @@ export class GameBridge {
     this.viewerCameraEnabled = true;
     this.demoRecord = { active: false, run_id: null, source: 'human', hz: 20 };
     this.rlPolicy = { active: false, url: 'http://127.0.0.1:8767/act', hz: 10, session: null, activation_id: null };
+    this.poiWatch = { added: new Set(), removed: new Set(), replaced: null };
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
   }
@@ -63,6 +65,70 @@ export class GameBridge {
       clearTimeout(timer);
       this.recipeQueries.delete(id);
     }
+  }
+
+  activePoiWatch(shard = this.observation?.world?.shard) {
+    const defaults = shard && Object.hasOwn(DEFAULT_POI_WATCH, shard) ? DEFAULT_POI_WATCH[shard] : [];
+    const base = this.poiWatch.replaced ? [...this.poiWatch.replaced] : [...defaults];
+    const combined = new Set(base.filter(p => !this.poiWatch.removed.has(p)));
+    for (const p of this.poiWatch.added) combined.add(p);
+    // Automatically include prefabs needed by an active find_poi task
+    const activeGoal = this.tasks.active?.goal;
+    if (activeGoal?.type === 'find_poi' && typeof activeGoal.target === 'string') {
+      const spec = resolveFindPoiSpec(shard, activeGoal.target, [...combined]);
+      if (spec?.prefabs) for (const p of spec.prefabs) combined.add(p);
+    }
+    return [...combined].slice(0, 64);
+  }
+
+  updatePoiWatch({ mode = 'get', prefabs = [], shard } = {}) {
+    const clean = [];
+    for (const p of prefabs) {
+      if (typeof p !== 'string' || !/^[a-z0-9_]{1,128}$/.test(p)) {
+        throw new Error(`Invalid DST prefab ID for poi_watch: ${JSON.stringify(p)}`);
+      }
+      if (!clean.includes(p)) clean.push(p);
+    }
+    if (mode === 'replace') {
+      if (clean.length > 64) throw new Error('poi_watch supports at most 64 prefabs.');
+      this.poiWatch.replaced = new Set(clean);
+      this.poiWatch.added.clear();
+      this.poiWatch.removed.clear();
+    } else if (mode === 'add') {
+      for (const p of clean) {
+        this.poiWatch.removed.delete(p);
+        if (this.poiWatch.replaced) this.poiWatch.replaced.add(p);
+        else this.poiWatch.added.add(p);
+      }
+    } else if (mode === 'remove') {
+      for (const p of clean) {
+        this.poiWatch.added.delete(p);
+        if (this.poiWatch.replaced) this.poiWatch.replaced.delete(p);
+        else this.poiWatch.removed.add(p);
+      }
+    } else if (mode === 'reset') {
+      this.poiWatch.replaced = null;
+      this.poiWatch.added.clear();
+      this.poiWatch.removed.clear();
+    } else if (mode !== 'get') {
+      throw new Error(`Unsupported poi_watch mode: ${mode}`);
+    }
+    const chosenShard = shard ?? this.observation?.world?.shard ?? null;
+    const activeWatch = this.activePoiWatch(chosenShard);
+    return {
+      shard: chosenShard,
+      defaults: chosenShard && Object.hasOwn(DEFAULT_POI_WATCH, chosenShard)
+        ? [...DEFAULT_POI_WATCH[chosenShard]]
+        : { surface: [...DEFAULT_POI_WATCH.surface], caves: [...DEFAULT_POI_WATCH.caves] },
+      custom_replaced: this.poiWatch.replaced ? [...this.poiWatch.replaced] : null,
+      custom_added: [...this.poiWatch.added],
+      custom_removed: [...this.poiWatch.removed],
+      active_watch: activeWatch,
+      observed_poi_watch: Array.isArray(this.observation?.poi_watch) ? this.observation.poi_watch : [],
+      adapter_supports_poi_watch: Array.isArray(this.observation?.adapter?.capabilities)
+        ? this.observation.adapter.capabilities.includes('poi_watch')
+        : null,
+    };
   }
 
   localEncounter() {
@@ -670,6 +736,7 @@ export class GameBridge {
         : { active: false, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
       ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
         ? { map_capture_id: mapCapture.id } : {}),
-      recipe_watch: [...new Set(tracked)], recipe_query: query?.request };
+      recipe_watch: [...new Set(tracked)], recipe_query: query?.request,
+      poi_watch: this.activePoiWatch() };
   }
 }

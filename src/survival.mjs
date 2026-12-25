@@ -2989,10 +2989,16 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (surveyed >= goal.regions) return { status: 'succeeded', reason: `Wilson has walked through ${surveyed} distinct surface regions.` };
     goalPlan = () => explore(`Explore fresh surface ground (${surveyed} of ${goal.regions} regions walked).`);
   } else if (goal.type === 'find_poi') {
-    const spec = resolveFindPoiSpec(observation.world?.shard, goal.target);
-    if (!spec) return blocked(`Unsupported find_poi target ${JSON.stringify(goal.target)} for shard ${observation.world?.shard ?? 'unknown'}.`);
+    const watchedList = Array.isArray(observation.poi_watch) ? observation.poi_watch
+      : Array.isArray(memory.poi_watch) ? memory.poi_watch : [];
+    const spec = resolveFindPoiSpec(observation.world?.shard, goal.target, watchedList);
+    if (!spec) return blocked(`Unsupported find_poi target ${JSON.stringify(goal.target)} for shard ${observation.world?.shard ?? 'unknown'}. Call dst_watch_pois to add custom prefabs dynamically.`);
+    if (spec.requiresWatch && Array.isArray(observation.adapter?.capabilities)
+      && !observation.adapter.capabilities.includes('poi_watch')) {
+      return blocked(`Target ${goal.target} requires mod adapter poi_watch support (>= 0.19.68). Run npm run install:mod and restart DST.`);
+    }
     const seenEntity = spec.prefabs?.length
-      ? [...list(observation.structures), ...list(observation.targets), ...list(observation.mobs)]
+      ? [...list(observation.structures), ...list(observation.targets), ...list(observation.mobs), ...list(observation.watched_pois)]
           .find(e => validPoint(e) && spec.prefabs.includes(e.prefab))
       : null;
     if (seenEntity) {
@@ -3005,7 +3011,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (seenTerrain) {
       return { status: 'succeeded', reason: `Observed ${spec.channel} terrain (${seenTerrain.terrain_type}) at (${Math.round(seenTerrain.x)}, ${Math.round(seenTerrain.z)}).` };
     }
-    goalPlan = () => explore(`Search for ${spec.channel} using MapUNet fog-of-war predictions.`, [{ prefab: spec.channel, amount: 1 }]);
+    const searchLabel = spec.channel ?? spec.prefabs[0];
+    goalPlan = () => explore(`Search for ${searchLabel} using MapUNet fog-of-war predictions.`, [{ prefab: searchLabel, amount: 1 }]);
   } else if (goal.type === 'provision') {
     const carried = carriedFoodHunger(observation);
     if (carried >= goal.hunger) return { status: 'succeeded', reason: `Carried food supplies ${Math.floor(carried)} hunger.` };

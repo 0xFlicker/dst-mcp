@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RevealedTileMap, MapPredictorClient, lookupFrontierBonus, resolveFindPoiSpec, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
+import { DEFAULT_POI_WATCH, RevealedTileMap, MapPredictorClient, lookupFrontierBonus, resolveFindPoiSpec, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
+import { GameBridge } from '../src/bridge.mjs';
+import { createMcp } from '../src/tools.mjs';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createSurvivalMemory, planSurvival } from '../src/survival.mjs';
 import { createNavigation, observeNavigation } from '../src/navigation.mjs';
 
@@ -164,11 +168,29 @@ test('survival planner steers find_poi accurately, rejects invalid targets, and 
   // Invalid target `poi_` must be blocked even when arbitrary structures are visible
   assert.equal(planSurvival(doneObs, { type: 'find_poi', target: 'poi_' }, memory).status, 'blocked');
 
-  // Ambiguous DECIDUOUS turf alone must NOT complete pig_king_biome (requires witnessed pigking)
+  // Ambiguous DECIDUOUS turf alone must NOT complete pig_king_biome (requires witnessed pigking or statueglommer)
   const decObs = { ...baseObs, terrain: { x: 0, z: 0, tile: 30, terrain_type: 'DECIDUOUS', terrain_class: 'forest', passable: true } };
   assert.notEqual(planSurvival(decObs, { type: 'find_poi', target: 'pig_king_biome' }, memory).status, 'succeeded');
   const pkObs = { ...decObs, structures: [{ target_id: '77', prefab: 'pigking', x: 8, z: 4 }] };
   assert.equal(planSurvival(pkObs, { type: 'find_poi', target: 'pig_king_biome' }, memory).status, 'succeeded');
+
+  // Dynamic watched_pois completes glommer and custom watched prefabs (e.g. chester_eyebone)
+  const glommerObs = {
+    ...baseObs,
+    adapter: { version: '0.19.68', capabilities: ['poi_watch'] },
+    poi_watch: ['statueglommer', 'chester_eyebone'],
+    watched_pois: [{ target_id: '88', prefab: 'statueglommer', x: 10, z: -6, distance: 11.6, map_visible: true }],
+  };
+  assert.equal(planSurvival(glommerObs, { type: 'find_poi', target: 'glommer' }, memory).status, 'succeeded');
+  assert.equal(planSurvival(glommerObs, { type: 'find_poi', target: 'pig_king_biome' }, memory).status, 'succeeded');
+  const chesterObs = { ...glommerObs, watched_pois: [{ target_id: '89', prefab: 'chester_eyebone', x: 4, z: 2, distance: 4.5, map_visible: true }] };
+  assert.equal(planSurvival(chesterObs, { type: 'find_poi', target: 'chester_eyebone' }, memory).status, 'succeeded');
+
+  // Stale mod adapter without poi_watch capability blocks watch-only targets cleanly
+  const staleAdapterObs = { ...baseObs, adapter: { version: '0.19.67', capabilities: ['observed_map'] } };
+  const stalePlan = planSurvival(staleAdapterObs, { type: 'find_poi', target: 'glommer' }, memory);
+  assert.equal(stalePlan.status, 'blocked');
+  assert.match(stalePlan.reason, /poi_watch/);
 
   // Unambiguous swamp biome still succeeds on MARSH terrain
   const swampObs = { ...baseObs, terrain: { x: 0, z: 0, tile: 8, terrain_type: 'MARSH', terrain_class: 'marsh', passable: true } };
@@ -189,4 +211,57 @@ test('survival planner steers find_poi accurately, rejects invalid targets, and 
   const foodPlan = planSurvival(hungryObs, goal, hungryMem);
   assert.equal(foodPlan.safety, 'food');
   assert.equal(foodPlan.command?.args?.x, 20, 'food detour must pick grassland (+20) over rocky (-20) despite pig_king prediction');
+});
+
+test('dst_watch_pois MCP tool manages dynamic poi_watch defaults, overrides, exchange payload, and RevealedTileMap ingestion', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    // 1. Inspect defaults before connecting
+    const initial = await client.callTool({ name: 'dst_watch_pois', arguments: { shard: 'surface' } });
+    assert.ok(!initial.isError);
+    assert.ok(initial.structuredContent.defaults.includes('statueglommer'));
+    assert.deepEqual(initial.structuredContent.active_watch, [...DEFAULT_POI_WATCH.surface]);
+
+    // 2. Add custom prefab & remove a default
+    const added = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'add', prefabs: ['chester_eyebone', 'mandrake_planted'], shard: 'surface' } });
+    assert.ok(added.structuredContent.active_watch.includes('mandrake_planted'));
+    const removed = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'remove', prefabs: ['reeds'], shard: 'surface' } });
+    assert.ok(!removed.structuredContent.active_watch.includes('reeds'));
+
+    // 3. Bridge exchange pushes active poi_watch to Lua mod and ingests returned watched_pois
+    const reply = bridge.exchange({
+      session: 's-poi',
+      seq: 1,
+      lifecycle: 'in_game',
+      observation: {
+        lifecycle: 'in_game',
+        world: { id: 'w-poi', shard: 'surface', day: 1, time: 0.1, phase: 'day' },
+        player: { x: 0, z: 0 },
+        terrain: { x: 0, z: 0, tile: 6, passable: true, tile_center: { x: 2, z: 2 } },
+        watched_pois: [{ target_id: '501', prefab: 'statueglommer', x: 12, z: -8, distance: 14.4, map_visible: true }],
+        poi_watch: ['statueglommer', 'mandrake_planted'],
+      },
+      results: [],
+    });
+    assert.ok(Array.isArray(reply.poi_watch));
+    assert.ok(reply.poi_watch.includes('statueglommer'));
+    assert.ok(reply.poi_watch.includes('mandrake_planted'));
+    assert.ok(!reply.poi_watch.includes('reeds'));
+    const exported = bridge.tasks.mapPredictor.tileMap.exportForWorld(JSON.stringify(['w-poi', 'surface']));
+    assert.ok(exported.witnessed_pois.some(([, , prefab]) => prefab === 'statueglommer'));
+
+    // 4. Replace & reset
+    const replaced = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'replace', prefabs: ['statueglommer'] } });
+    assert.deepEqual(replaced.structuredContent.active_watch, ['statueglommer']);
+    const reset = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'reset' } });
+    assert.deepEqual(reset.structuredContent.active_watch, [...DEFAULT_POI_WATCH.surface]);
+  } finally {
+    await client.close();
+    await server.close();
+  }
 });

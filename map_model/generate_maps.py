@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .parse_save import is_valid_map_file, parse_save_file, save_parsed_map
-from .taxonomy import TAXONOMY_HASH, get_shard_spec
+from .taxonomy import PAD_SIZE, TAXONOMY_HASH, get_shard_spec
 
 
 @contextlib.contextmanager
@@ -181,6 +181,8 @@ def generate_one_map(
             return False, time.monotonic() - t0, "worldgen did not produce a save file"
 
         parsed = parse_save_file(saved_file, shard=spec.shard)
+        if parsed.width > PAD_SIZE or parsed.height > PAD_SIZE:
+            return False, time.monotonic() - t0, f"oversized worldgen outlier {parsed.width}x{parsed.height} > {PAD_SIZE}"
         save_parsed_map(parsed, out_path)
         return True, time.monotonic() - t0, f"{parsed.width}x{parsed.height} pois={len(parsed.poi_coords)}"
     except Exception as exc:

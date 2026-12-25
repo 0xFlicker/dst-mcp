@@ -36,27 +36,78 @@ function detectGridSize(terrain) {
   return mod === 2 ? DEFAULT_ODD_GRID : DEFAULT_EVEN_GRID;
 }
 
+// Default dynamic `poi_watch` lists sent to the client Lua mod (`mod/modmain.lua`)
+// per shard. Covers high-signal UNet POIs and rare landmarks not already emitted
+// unconditionally by the mod's static `structure_names` / `site_landmarks` tables.
+export const DEFAULT_POI_WATCH = Object.freeze({
+  surface: Object.freeze([
+    'statueglommer',
+    'moonbase',
+    'oasislake',
+    'dragonfly_spawner',
+    'lava_pond',
+    'walrus_camp',
+    'beequeenhive',
+    'chester_eyebone',
+    'terrariumchest',
+    'pigtorch',
+    'beehive',
+    'wasphive',
+    'mermhouse',
+    'houndmound',
+    'catcoonden',
+    'reeds',
+    'sapling_moon',
+    'sculpture_rook',
+    'sculpture_bishop',
+    'sculpture_knight',
+  ]),
+  caves: Object.freeze([
+    'tentacle_pillar',
+    'tentacle_pillar_atrium',
+    'toadstool_cap',
+    'archive_orchestrina_main',
+    'archive_moon_statue',
+    'archive_switch',
+    'ruins_statue_head',
+    'ruins_statue_mage',
+    'rabbithouse',
+    'spiderhole',
+    'slurtlehole',
+    'mushtree_moon',
+    'reeds',
+  ]),
+});
+
 // Explicit shard-scoped `find_poi` taxonomy: exact witnessed prefabs & terrain
-// completion criteria so aliases never mismatch or succeed on unrelated entities.
+// completion criteria. Prefabs marked `requiresWatch: true` rely on dynamic
+// `poi_watch` -> `observation.watched_pois` in mod adapter >= 0.19.68.
 const FIND_POI_SPECS = {
   surface: {
     poi_pigking: { channel: 'poi_pigking', prefabs: ['pigking'], aliases: ['pig_king', 'pig king', 'pigking'] },
-    // Require distinctive client-observed Pig King landmark (never generic DECIDUOUS)
-    biome_pig_king: { channel: 'biome_pig_king', prefabs: ['pigking'], aliases: ['pig_king_biome', 'pig king biome'] },
+    biome_pig_king: { channel: 'biome_pig_king', prefabs: ['pigking', 'statueglommer'], aliases: ['pig_king_biome', 'pig king biome'] },
     poi_pighouse: { channel: 'poi_pighouse', prefabs: ['pighouse'], aliases: ['pighouse', 'pig_house', 'pig_houses', 'pig houses', 'pigskin'] },
+    poi_pigtorch: { channel: 'poi_pigtorch', prefabs: ['pigtorch'], requiresWatch: true, aliases: ['pigtorch', 'pig_torch', 'pig torch'] },
     poi_grass: { channel: 'poi_grass', prefabs: ['grass'], aliases: ['grass', 'cutgrass'] },
     poi_gold_rock: { channel: 'poi_gold_rock', prefabs: ['rock2'], aliases: ['gold', 'goldnugget', 'gold_rock', 'gold_rocks', 'gold rock', 'gold rocks', 'rock2'] },
     poi_boulder_rock: { channel: 'poi_boulder_rock', prefabs: ['rock1', 'rock_flintless', 'rock_flintless_med', 'rock_moon'], aliases: ['rocks', 'flint', 'nitre', 'boulder'] },
-    poi_twigs: { channel: 'poi_twigs', prefabs: ['sapling', 'twiggytree'], aliases: ['twigs', 'sapling', 'twiggy'] },
+    poi_twigs: { channel: 'poi_twigs', prefabs: ['sapling', 'sapling_moon', 'twiggytree'], aliases: ['twigs', 'sapling', 'twiggy'] },
     poi_berrybush: { channel: 'poi_berrybush', prefabs: ['berrybush', 'berrybush2', 'berrybush_juicy'], aliases: ['berries', 'berry', 'berrybush'] },
-    biome_swamp: { channel: 'biome_swamp', prefabs: ['merm'], terrainTypes: ['MARSH'], aliases: ['swamp', 'marsh'] },
+    poi_reeds: { channel: 'poi_reeds', prefabs: ['reeds'], requiresWatch: true, aliases: ['reeds'] },
+    biome_swamp: { channel: 'biome_swamp', prefabs: ['reeds', 'mermhouse', 'merm'], terrainTypes: ['MARSH'], aliases: ['swamp', 'marsh'] },
     poi_beefalo: { channel: 'poi_beefalo', prefabs: ['beefalo'], aliases: ['beefalo', 'meat'] },
     biome_savanna: { channel: 'biome_savanna', prefabs: ['beefalo'], terrainTypes: ['SAVANNA'], aliases: ['savanna'] },
     poi_spiderden: { channel: 'poi_spiderden', prefabs: ['spiderden'], aliases: ['spider', 'spiders', 'silk', 'spiderden'] },
     poi_tallbirdnest: { channel: 'poi_tallbirdnest', prefabs: ['tallbirdnest'], aliases: ['tallbird', 'tallbirdnest'] },
+    poi_beehive: { channel: 'poi_beehive', prefabs: ['beehive', 'wasphive'], requiresWatch: true, aliases: ['bees', 'beehive'] },
+    poi_walrus_camp: { channel: 'poi_walrus_camp', prefabs: ['walrus_camp'], requiresWatch: true, aliases: ['walrus', 'mactusk', 'walrus_camp'] },
     poi_cave_entrance: { channel: 'poi_cave_entrance', prefabs: ['cave_entrance', 'cave_entrance_open'], aliases: ['sinkhole', 'cave_entrance'] },
     poi_wormhole: { channel: 'poi_wormhole', prefabs: ['wormhole'], aliases: ['wormhole'] },
-    poi_clockworks: { channel: 'poi_clockworks', prefabs: ['bishop', 'knight', 'rook'], aliases: ['clockworks', 'gears'] },
+    poi_clockworks: { channel: 'poi_clockworks', prefabs: ['bishop', 'knight', 'rook', 'sculpture_rook', 'sculpture_bishop', 'sculpture_knight'], aliases: ['clockworks', 'gears'] },
+    poi_moonbase: { channel: 'poi_moonbase', prefabs: ['moonbase'], requiresWatch: true, aliases: ['moonstone', 'moonbase'] },
+    poi_glommer: { channel: 'poi_glommer', prefabs: ['statueglommer'], requiresWatch: true, aliases: ['glommer', 'statueglommer'] },
+    poi_dragonfly: { channel: 'poi_dragonfly', prefabs: ['dragonfly_spawner', 'lava_pond'], requiresWatch: true, aliases: ['dragonfly', 'dragonfly_spawner'] },
+    poi_oasis: { channel: 'poi_oasis', prefabs: ['oasislake'], requiresWatch: true, aliases: ['oasis', 'oasislake'] },
     poi_cactus: { channel: 'poi_cactus', prefabs: ['cactus', 'oasis_cactus'], aliases: ['cactus'] },
     poi_gravestone: { channel: 'poi_gravestone', prefabs: ['gravestone', 'mound'], aliases: ['gravestone'] },
     poi_resurrectionstone: { channel: 'poi_resurrectionstone', prefabs: ['resurrectionstone'], aliases: ['touchstone', 'resurrectionstone'] },
@@ -73,16 +124,22 @@ const FIND_POI_SPECS = {
     poi_lichen: { channel: 'poi_lichen', prefabs: ['lichen'], aliases: ['lichen'] },
     poi_cave_banana: { channel: 'poi_cave_banana', prefabs: ['cave_banana_tree'], aliases: ['banana', 'cave_banana', 'cave_banana_tree'] },
     poi_cave_exit: { channel: 'poi_cave_exit', prefabs: ['cave_exit'], aliases: ['stairs', 'cave_exit'] },
+    poi_tentacle_pillar: { channel: 'poi_tentacle_pillar', prefabs: ['tentacle_pillar', 'tentacle_pillar_atrium'], requiresWatch: true, aliases: ['tentacle', 'tentacle_pillar'] },
     poi_monkeybarrel: { channel: 'poi_monkeybarrel', prefabs: ['monkeybarrel'], aliases: ['monkey', 'monkeybarrel'] },
     poi_dropperweb: { channel: 'poi_dropperweb', prefabs: ['dropperweb'], aliases: ['dropperweb'] },
+    poi_rabbithouse: { channel: 'poi_rabbithouse', prefabs: ['rabbithouse'], requiresWatch: true, aliases: ['bunnyman', 'rabbithouse'] },
+    poi_spiderhole: { channel: 'poi_spiderhole', prefabs: ['spiderhole'], requiresWatch: true, aliases: ['spiderhole'] },
+    poi_slurtlehole: { channel: 'poi_slurtlehole', prefabs: ['slurtlehole'], requiresWatch: true, aliases: ['slurtle', 'slurtlehole'] },
     poi_stalagmite: { channel: 'poi_stalagmite', prefabs: ['stalagmite', 'stalagmite_tall', 'stalagmite_med', 'stalagmite_low'], aliases: ['stalagmite', 'goldnugget', 'rocks', 'flint'] },
-    poi_mushtree: { channel: 'poi_mushtree', prefabs: ['mushtree_tall', 'mushtree_medium', 'mushtree_small'], aliases: ['mushtree'] },
-    poi_ruins_clockworks: { channel: 'poi_ruins_clockworks', prefabs: ['bishop_nightmare', 'knight_nightmare', 'rook_nightmare'], aliases: ['clockworks', 'gears'] },
+    poi_mushtree: { channel: 'poi_mushtree', prefabs: ['mushtree_tall', 'mushtree_medium', 'mushtree_small', 'mushtree_moon'], aliases: ['mushtree'] },
+    poi_ruins_clockworks: { channel: 'poi_ruins_clockworks', prefabs: ['bishop_nightmare', 'knight_nightmare', 'rook_nightmare', 'ruins_statue_head', 'ruins_statue_mage'], aliases: ['clockworks', 'gears'] },
     poi_nightmarelight: { channel: 'poi_nightmarelight', prefabs: ['nightmarelight', 'nightmarefissure'], aliases: ['nightmare', 'nightmarelight'] },
+    poi_toadstool: { channel: 'poi_toadstool', prefabs: ['toadstool_cap'], requiresWatch: true, aliases: ['toadstool', 'toadstool_cap'] },
+    poi_archive_poi: { channel: 'poi_archive_poi', prefabs: ['archive_orchestrina_main', 'archive_moon_statue', 'archive_switch'], requiresWatch: true, aliases: ['archive', 'archive_poi', 'orchestrina'] },
   },
 };
 
-export function resolveFindPoiSpec(shard, query) {
+export function resolveFindPoiSpec(shard, query, watchedPrefabs = null) {
   if (!shard || !Object.hasOwn(FIND_POI_SPECS, shard) || typeof query !== 'string') return null;
   const raw = query.trim().toLowerCase();
   if (!raw) return null;
@@ -96,6 +153,10 @@ export function resolveFindPoiSpec(shard, query) {
       return spec;
     }
   }
+  // Support arbitrary dynamically watched prefabs (e.g. chester_eyebone, terrariumchest)
+  if (Array.isArray(watchedPrefabs) && /^[a-z0-9_]{1,128}$/.test(raw) && watchedPrefabs.includes(raw)) {
+    return { channel: null, prefabs: [raw], requiresWatch: true, customPrefab: true };
+  }
   return null;
 }
 
@@ -103,7 +164,7 @@ export function targetForGoal(shard, goal, fallbackNeed) {
   if (!shard || !['surface', 'caves'].includes(shard)) return null;
   if (goal?.type === 'find_poi' && typeof goal.target === 'string') {
     const spec = resolveFindPoiSpec(shard, goal.target);
-    return spec ? { target: spec.channel, need: goal.target.trim() } : null;
+    return spec?.channel ? { target: spec.channel, need: goal.target.trim() } : null;
   }
   if (goal?.type === 'scout' && typeof goal.prefab === 'string') {
     const spec = resolveFindPoiSpec(shard, goal.prefab);
@@ -219,6 +280,7 @@ export class RevealedTileMap {
     };
     if (Array.isArray(observation.structures)) observation.structures.forEach(addPoi);
     if (Array.isArray(observation.targets)) observation.targets.forEach(addPoi);
+    if (Array.isArray(observation.watched_pois)) observation.watched_pois.forEach(addPoi);
     if (Array.isArray(navigation?.structures)) navigation.structures.forEach(addPoi);
     if (Array.isArray(navigation?.resources)) navigation.resources.forEach(addPoi);
     if (changed) w.revision += 1;
