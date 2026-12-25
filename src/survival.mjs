@@ -3001,8 +3001,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (spec.requiresWatch && adapterSupportsWatch === false) {
       return blocked(`Target ${goal.target} requires mod adapter poi_watch support (>= 0.19.68). Run npm run install:mod and restart DST.`);
     }
-    if (spec.requiresWatch && observedWatch !== null && spec.prefabs?.length
-      && spec.prefabs.some(p => !observedWatch.includes(p))) {
+    if (spec.requiresWatch && (adapterSupportsWatch === true || observedWatch !== null) && spec.prefabs?.length
+      && spec.prefabs.some(p => !(observedWatch ?? []).includes(p))) {
       return waiting(`Waiting for client mod to acknowledge updated poi_watch for ${goal.target}.`);
     }
     const seenEntity = spec.prefabs?.length

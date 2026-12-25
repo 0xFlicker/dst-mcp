@@ -147,7 +147,7 @@ export function resolveFindPoiSpec(shard, query, watchedPrefabs = null, explicit
   // If the user explicitly watched a concrete prefab ID (e.g. "meat"), honor the exact
   // prefab unless an existing spec already owns that exact prefab in its prefabs list.
   if (Array.isArray(explicitCustomPrefabs) && /^[a-z0-9_]{1,128}$/.test(raw) && explicitCustomPrefabs.includes(raw)) {
-    const ownedSpec = Object.values(specs).find(s => s.prefabs?.includes(raw));
+    const ownedSpec = Object.values(specs).find(s => s.channel?.startsWith('poi_') && s.prefabs?.includes(raw));
     if (ownedSpec) return ownedSpec;
     return { channel: null, prefabs: [raw], requiresWatch: true, customPrefab: true };
   }

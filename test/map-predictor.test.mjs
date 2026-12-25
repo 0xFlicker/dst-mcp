@@ -279,14 +279,17 @@ test('dst_watch_pois MCP tool manages dynamic poi_watch defaults, overrides, exc
     const reset = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'reset' } });
     assert.deepEqual(reset.structuredContent.active_watch, [...DEFAULT_POI_WATCH.surface]);
 
-    // Explicitly watched prefab "meat" resolves to exact prefab "meat", not poi_beefalo alias
+    // Explicitly watched prefabs resolve to exact poi_* channel (never broader biome_*) or custom prefab
     const meatAdded = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'add', prefabs: ['meat'] } });
     assert.ok(!meatAdded.isError);
     const meatSpec = resolveFindPoiSpec('surface', 'meat', bridge.activePoiWatch('surface'), bridge.explicitCustomPoiWatch());
     assert.deepEqual(meatSpec?.prefabs, ['meat']);
     assert.equal(meatSpec?.customPrefab, true);
+    assert.equal(resolveFindPoiSpec('surface', 'statueglommer', ['statueglommer'], ['statueglommer'])?.channel, 'poi_glommer');
+    assert.equal(resolveFindPoiSpec('caves', 'ancient_altar', ['ancient_altar'], ['ancient_altar'])?.channel, 'poi_ancient_altar');
+    assert.equal(resolveFindPoiSpec('caves', 'minotaur', ['minotaur'], ['minotaur'])?.channel, 'poi_ancient_guardian');
 
-    // Delayed Lua ack: custom prefab in memory.poi_watch but not yet in observation.poi_watch waits cleanly instead of failing
+    // Delayed Lua ack (both stale array and omitted poi_watch field) waits cleanly instead of failing or moving
     const delayedObs = {
       lifecycle: 'in_game',
       world: { id: 'w-delay', shard: 'surface', day: 1, time: 0.2, phase: 'day', time_to_night: 300 },
@@ -300,11 +303,17 @@ test('dst_watch_pois MCP tool manages dynamic poi_watch defaults, overrides, exc
     const delayMem = {
       ...createSurvivalMemory(delayedObs, { type: 'find_poi', target: 'mandrake_planted' }, observeNavigation(createNavigation(), delayedObs)),
       poi_watch: ['statueglommer', 'mandrake_planted'],
-      poi_watch_custom: ['mandrake_planted'],
+      poi_watch_custom: ['mandrake_planted', 'statueglommer'],
     };
     const waitingPlan = planSurvival(delayedObs, { type: 'find_poi', target: 'mandrake_planted' }, delayMem);
     assert.equal(waitingPlan.status, 'waiting');
     assert.match(waitingPlan.reason, /acknowledge updated poi_watch/);
+    const omittedWatchObs = { ...delayedObs };
+    delete omittedWatchObs.poi_watch;
+    assert.equal(planSurvival(omittedWatchObs, { type: 'find_poi', target: 'mandrake_planted' }, delayMem).status, 'waiting');
+    // Visible pigking must NOT falsely complete an explicit statueglommer search
+    const pigkingOnlyObs = { ...delayedObs, structures: [{ target_id: '77', prefab: 'pigking', x: 8, z: 4 }] };
+    assert.notEqual(planSurvival(pigkingOnlyObs, { type: 'find_poi', target: 'statueglommer' }, delayMem).status, 'succeeded');
     const ackedObs = { ...delayedObs, poi_watch: ['statueglommer', 'mandrake_planted'] };
     const activePlan = planSurvival(ackedObs, { type: 'find_poi', target: 'mandrake_planted' }, delayMem);
     assert.equal(activePlan.command?.verb, 'move_to');
