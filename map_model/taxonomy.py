@@ -1,9 +1,10 @@
 """Canonical DST tile vocabulary, biome/POI taxonomies, and coordinate helpers.
 
 Both Overworld (`surface`) and Caves (`caves`) default survival worlds are
-generated at 425x425 native tiles (4 world units per tile) and center-padded
-to 448x448 (14 * 32) for 1:1 tile-resolution UNet inference with zero
-resampling loss.
+generated at native tile dimensions (~425x425 up to ~477x477 tiles, 4 world
+units per tile) and center-padded to 512x512 (`PAD_SIZE = 16 * 32`) for 1:1
+tile-resolution UNet inference with zero resampling loss (rare >512 worldgen
+outliers are filtered during dataset generation).
 """
 
 from __future__ import annotations
@@ -14,9 +15,10 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
-# Native DST default world dimensions range from 425x425 up to ~477x477 (caves);
-# 512 = 16 * 32 accommodates all default Overworld & Caves maps at exact 1:1 tile
-# resolution with zero cropping and divisibility by 32 for a 5-stage UNet.
+# Native DST default world dimensions typically range from 425x425 up to ~477x477;
+# 512 = 16 * 32 accommodates standard Overworld & Caves maps at exact 1:1 tile
+# resolution with zero cropping and divisibility by 32 for a 5-stage UNet
+# (rare >512 worldgen outliers are filtered during dataset generation).
 NATIVE_SIZE = 425
 PAD_SIZE = 512
 FORMAT_VERSION = 2

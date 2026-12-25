@@ -847,26 +847,108 @@ with tempfile.TemporaryDirectory() as td:
         test_port = probe.getsockname()[1]
         probe.close()
 
-        write_started = threading.Event()
-        allow_write_finish = threading.Event()
-        calls: list[Path] = []
-        probe_errors: list[str] = []
-        cleanup_entry_sigint_sent: list[bool] = []
+        def _run_triple_interrupt(use_interrupt_main: bool, pre_delay_sec: float = 0.0) -> None:
+            _reset_shutdown_state()
+            write_started = threading.Event()
+            wake_main = threading.Event()
+            allow_write_finish = threading.Event()
+            calls: list[Path] = []
+            probe_errors: list[str] = []
+            cleanup_entry_sigint_sent: list[bool] = []
 
-        def _fake_generate_one_map(dst_bin, out_path, tmp_parent, shard, port, timeout_sec=90.0):
-            # Simulate a worker that already reached save_parsed_map() before interruption
-            calls.append(out_path)
-            write_started.set()
-            allow_write_finish.wait(timeout=5.0)
-            return True, 0.01, "ok"
+            def _fake_generate_one_map(dst_bin, out_path, tmp_parent, shard, port, timeout_sec=90.0):
+                calls.append(out_path)
+                if out_path.name == "map_00000.npz":
+                    # Controlled wake-up worker so `_thread.interrupt_main()` on Windows
+                    # deterministically wakes `as_completed()` even after its C wait begins (F-901).
+                    wake_main.wait(timeout=5.0)
+                    return True, 0.01, "ok"
+                # Simulate an active worker that already reached save_parsed_map() before interruption
+                write_started.set()
+                allow_write_finish.wait(timeout=5.0)
+                return True, 0.01, "ok"
 
-        def _deliver_sigint() -> None:
+            def _deliver_sigint() -> None:
+                if use_interrupt_main:
+                    _thread.interrupt_main()
+                else:
+                    os.kill(os.getpid(), signal.SIGINT)
+
+            def _driver() -> None:
+                try:
+                    if not write_started.wait(timeout=5.0):
+                        probe_errors.append("worker never entered write phase")
+                        return
+                    if pre_delay_sec > 0.0:
+                        time.sleep(pre_delay_sec)
+                    # First interruption on the main thread (plus controlled wake-up for interrupt_main)
+                    _deliver_sigint()
+                    if use_interrupt_main:
+                        wake_main.set()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and not is_shutting_down():
+                        time.sleep(0.01)
+                    if not is_shutting_down():
+                        probe_errors.append("interrupted generate_shard did not request shutdown")
+                        return
+                    # Host lock must remain held after first interruption + cleanup-entry SIGINT
+                    try:
+                        with _host_port_lock(test_port):
+                            probe_errors.append("host lock released prematurely after cleanup-entry SIGINT")
+                            return
+                    except RuntimeError:
+                        pass
+                    # Deliver a THIRD SIGINT while pool.shutdown(wait=True) is draining
+                    _deliver_sigint()
+                    time.sleep(0.08)
+                    try:
+                        with _host_port_lock(test_port):
+                            probe_errors.append("host lock released prematurely after drain-phase SIGINT")
+                            return
+                    except RuntimeError:
+                        pass
+                finally:
+                    wake_main.set()
+                    allow_write_finish.set()
+
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map):
+                        driver_t = threading.Thread(target=_driver, daemon=True)
+                        driver_t.start()
+                        sys.settrace(_make_cleanup_entry_tracer(KeyboardInterrupt, cleanup_entry_sigint_sent, _deliver_sigint))
+                        try:
+                            with self.assertRaises(KeyboardInterrupt):
+                                with contextlib.redirect_stdout(io.StringIO()), _host_port_lock(test_port):
+                                    generate_shard(Path(sys.executable), Path(td), "surface", count=4, workers=2)
+                        finally:
+                            sys.settrace(None)
+                        driver_t.join(timeout=5.0)
+                        self.assertFalse(driver_t.is_alive())
+                        self.assertEqual(cleanup_entry_sigint_sent, [True])
+                        self.assertEqual(probe_errors, [])
+                        self.assertNotIn(
+                            "map_00003.npz",
+                            [p.name for p in calls],
+                            "queued futures must be cancelled on interruption",
+                        )
+                        with _host_port_lock(test_port):
+                            pass
+            finally:
+                wake_main.set()
+                allow_write_finish.set()
+
+        def _deliver_platform_sigint() -> None:
             if os.name == "nt":
                 _thread.interrupt_main()
             else:
                 os.kill(os.getpid(), signal.SIGINT)
 
-        def _make_cleanup_entry_tracer(target_exc_type: type[BaseException], sent_flag: list[bool]):
+        def _make_cleanup_entry_tracer(
+            target_exc_type: type[BaseException],
+            sent_flag: list[bool],
+            deliver_fn=_deliver_platform_sigint,
+        ):
             """Inject a real SIGINT on the exact first cleanup line in generate_shard BEFORE latch/request_shutdown."""
             armed = [False]
 
@@ -880,67 +962,20 @@ with tempfile.TemporaryDirectory() as td:
                     elif armed[0] and event == "line":
                         sent_flag.append(True)
                         sys.settrace(None)
-                        _deliver_sigint()
+                        deliver_fn()
                         return None
                 return _trace
 
             return _trace
 
-        def _driver() -> None:
-            try:
-                if not write_started.wait(timeout=5.0):
-                    probe_errors.append("worker never entered write phase")
-                    return
-                # First interruption on the main thread
-                _deliver_sigint()
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline and not is_shutting_down():
-                    time.sleep(0.01)
-                if not is_shutting_down():
-                    probe_errors.append("interrupted generate_shard did not request shutdown")
-                    return
-                # Host lock must remain held after first interruption + cleanup-entry SIGINT
-                try:
-                    with _host_port_lock(test_port):
-                        probe_errors.append("host lock released prematurely after cleanup-entry SIGINT")
-                        return
-                except RuntimeError:
-                    pass
-                # Deliver a THIRD SIGINT while pool.shutdown(wait=True) is draining
-                _deliver_sigint()
-                time.sleep(0.08)
-                try:
-                    with _host_port_lock(test_port):
-                        probe_errors.append("host lock released prematurely after drain-phase SIGINT")
-                        return
-                except RuntimeError:
-                    pass
-            finally:
-                allow_write_finish.set()
-
         prev_sigint = signal.getsignal(signal.SIGINT) if os.name != "nt" else None
         try:
             if os.name != "nt":
                 signal.signal(signal.SIGINT, signal.default_int_handler)
-            with tempfile.TemporaryDirectory() as td:
-                # 1. SIGINT #1 -> SIGINT #2 injected at exact cleanup-entry line before latch -> SIGINT #3 mid-drain (F-514, F-702)
-                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map):
-                    driver_t = threading.Thread(target=_driver, daemon=True)
-                    driver_t.start()
-                    sys.settrace(_make_cleanup_entry_tracer(KeyboardInterrupt, cleanup_entry_sigint_sent))
-                    try:
-                        with self.assertRaises(KeyboardInterrupt):
-                            with contextlib.redirect_stdout(io.StringIO()), _host_port_lock(test_port):
-                                generate_shard(Path(sys.executable), Path(td), "surface", count=3, workers=1)
-                    finally:
-                        sys.settrace(None)
-                    driver_t.join(timeout=5.0)
-                    self.assertFalse(driver_t.is_alive())
-                    self.assertEqual(cleanup_entry_sigint_sent, [True])
-                    self.assertEqual(probe_errors, [])
-                    self.assertEqual(len(calls), 1, "queued futures must be cancelled on interruption")
-                    with _host_port_lock(test_port):
-                        pass
+                # 1a. POSIX os.kill(SIGINT) path (F-514, F-702)
+                _run_triple_interrupt(use_interrupt_main=False)
+            # 1b. Windows `_thread.interrupt_main()` path with 50ms pre-delivery delay (F-901)
+            _run_triple_interrupt(use_interrupt_main=True, pre_delay_sec=0.05)
 
             # 2. Ordinary exception (BrokenPipeError) + FIRST SIGINT injected at inner-finally entry
             # BEFORE state["interrupted"] is latched must STILL drain active workers before releasing host lock (F-701).
@@ -1007,7 +1042,6 @@ with tempfile.TemporaryDirectory() as td:
                 finally:
                     bp_allow_finish.set()
         finally:
-            allow_write_finish.set()
             if os.name != "nt" and prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
             _reset_shutdown_state()

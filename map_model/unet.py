@@ -1,9 +1,9 @@
 """1:1 tile-resolution Multi-Scale Residual UNet with Global Bottleneck Attention.
 
-Designed for 448x448 (14 * 32) DST maps on Apple Silicon MPS:
+Designed for 512x512 (16 * 32) DST maps on Apple Silicon MPS / CUDA:
   - Learned tile embedding (padding_idx=0 guarantees fog tiles map to zero)
   - 5-stage residual encoder/decoder with GroupNorm + SiLU
-  - 2-layer Transformer self-attention at the 14x14 bottleneck (196 tokens)
+  - 2-layer Transformer self-attention at the 16x16 bottleneck (256 tokens)
     so unrevealed fog tiles reason globally over the entire revealed map layout
   - Dual prediction heads for exact biome masks and POI/resource heatmaps
 """
@@ -46,7 +46,7 @@ class ResBlock(nn.Module):
 
 
 class BottleneckTransformer(nn.Module):
-    """2D self-attention over the 14x14 bottleneck feature map."""
+    """2D self-attention over the 16x16 bottleneck feature map."""
 
     def __init__(self, dim: int, num_heads: int = 8, num_layers: int = 2) -> None:
         super().__init__()
@@ -121,7 +121,7 @@ class MapUNet(nn.Module):
         self.tile_emb = nn.Embedding(tile_vocab_size, tile_embed_dim, padding_idx=0)
         in_ch = cont_channels + tile_embed_dim
 
-        # Encoder (448 -> 224 -> 112 -> 56 -> 28 -> 14)
+        # Encoder (512 -> 256 -> 128 -> 64 -> 32 -> 16)
         self.enc1 = ResBlock(in_ch, c1)
         self.down1 = nn.Conv2d(c1, c1, kernel_size=2, stride=2)
         self.enc2 = ResBlock(c1, c2)
@@ -133,12 +133,12 @@ class MapUNet(nn.Module):
         self.enc5 = ResBlock(c4, c5)
         self.down5 = nn.Conv2d(c5, c5, kernel_size=2, stride=2)
 
-        # Global bottleneck at 14x14
+        # Global bottleneck at 16x16
         self.bot_conv1 = ResBlock(c5, c5)
         self.bot_attn = BottleneckTransformer(c5, num_heads=8, num_layers=bottleneck_layers)
         self.bot_conv2 = ResBlock(c5, c5)
 
-        # Decoder (14 -> 28 -> 56 -> 112 -> 224 -> 448)
+        # Decoder (16 -> 32 -> 64 -> 128 -> 256 -> 512)
         self.dec5 = ResBlock(c5 + c5, c5)
         self.dec4 = ResBlock(c5 + c4, c4)
         self.dec3 = ResBlock(c4 + c3, c3)

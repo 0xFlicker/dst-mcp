@@ -2,7 +2,7 @@
 
 Simulates realistic DST player exploration trajectories (coastline/void hugging,
 road following, branching random walks, and occasional wormhole/tentacle jumps)
-strictly starting from spawn/sinkhole anchors, then builds zero-leakage 448x448
+strictly starting from spawn/sinkhole anchors, then builds zero-leakage 512x512
 1:1 tile input & target tensors.
 """
 
