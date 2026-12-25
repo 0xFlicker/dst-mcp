@@ -47,7 +47,7 @@ from map_model.frontier_planner import (
     reconstruct_path,
     render_prediction_preview,
 )
-from map_model.parse_save import _parse_entities
+from map_model.parse_save import ParsedMap, _parse_entities, save_parsed_map
 from map_model.serve import MAX_FRONTIERS, MAX_TARGETS, MapPredictionEngine, make_handler
 from map_model.taxonomy import (
     CAVES_BIOMES,
@@ -55,12 +55,13 @@ from map_model.taxonomy import (
     PAD_SIZE,
     SURFACE_BIOMES,
     SURFACE_POIS,
+    TAXONOMY_HASH,
     get_shard_spec,
     resolve_target_alias,
     tile_to_world,
     world_to_tile,
 )
-from map_model.train import load_checkpoint, save_checkpoint
+from map_model.train import load_checkpoint, main as train_main, make_lr_lambda, save_checkpoint
 from map_model.unet import MapUNet
 
 
@@ -195,6 +196,101 @@ class TestMapModel(unittest.TestCase):
             save_checkpoint(bad_ckpt, bad_model, "surface", 1, {"val_loss": 1.0})
             with self.assertRaisesRegex(ValueError, "model_config dimensions mismatch"):
                 load_checkpoint(bad_ckpt, device="cpu", expected_shard="surface")
+
+        # Verify warmup + cosine LR schedule helper (train.py)
+        fn = make_lr_lambda(total_epochs=40, warmup_epochs=2, min_ratio=0.05)
+        self.assertAlmostEqual(fn(0), 0.10, places=6)
+        self.assertAlmostEqual(fn(1), 0.55, places=6)
+        self.assertAlmostEqual(fn(2), 1.00, places=6)
+        self.assertAlmostEqual(fn(39), 0.05, places=6)
+        fn_nowarm = make_lr_lambda(total_epochs=10, warmup_epochs=0, min_ratio=0.05)
+        self.assertAlmostEqual(fn_nowarm(0), 1.00, places=6)
+        self.assertAlmostEqual(fn_nowarm(9), 0.05, places=6)
+
+        # CLI argument validation rejects non-positive grad-accum / lr / epochs
+        for bad_args in (
+            ["--shard", "caves", "--grad-accum", "0"],
+            ["--shard", "caves", "--lr", "0"],
+            ["--shard", "caves", "--epochs", "0"],
+            ["--shard", "caves", "--warmup-epochs", "-1"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                train_main(bad_args)
+
+        # End-to-end CPU check of --grad-accum (with partial final window) + --resume + history persistence
+        spec_c = get_shard_spec("caves")
+        with tempfile.TemporaryDirectory() as td:
+            ds_dir = Path(td) / "ds"
+            out_dir = Path(td) / "out"
+            caves_dir = ds_dir / "caves"
+            caves_dir.mkdir(parents=True)
+            names = []
+            for idx in range(5):
+                pm = ParsedMap(
+                    shard="caves",
+                    width=64,
+                    height=64,
+                    tiles=np.full((64, 64), 13, dtype=np.uint16),
+                    roads=np.zeros((64, 64), dtype=np.uint8),
+                    biomes=np.zeros((len(spec_c.biomes), 64, 64), dtype=np.uint8),
+                    poi_coords=np.array([[0, 32, 32]], dtype=np.int16),
+                    spawn_tiles=np.array([[32, 32]], dtype=np.int16),
+                )
+                pm.biomes[0, 16:48, 16:48] = 1
+                fname = f"map_{idx:05d}.npz"
+                save_parsed_map(pm, caves_dir / fname)
+                names.append(fname)
+            (ds_dir / "splits.json").write_text(
+                json.dumps({
+                    "taxonomy_hash": TAXONOMY_HASH,
+                    "caves": {"train": names[:3], "val": names[3:4], "test": names[4:]},
+                }),
+                encoding="utf-8",
+            )
+            # Tiny UNet + 64x64 pad size for fast CPU test
+            orig_unet = MapUNet
+
+            def _tiny_unet(**kw):
+                kw["channels"] = (8, 8, 8, 8, 8)
+                kw["bottleneck_layers"] = 1
+                return orig_unet(**kw)
+
+            with mock.patch("map_model.train.MapUNet", side_effect=_tiny_unet), mock.patch(
+                "map_model.train.PAD_SIZE", 64
+            ), mock.patch("map_model.fog_sim.PAD_SIZE", 64), contextlib.redirect_stdout(io.StringIO()):
+                rc1 = train_main([
+                    "--shard", "caves",
+                    "--dataset-dir", str(ds_dir),
+                    "--out-dir", str(out_dir),
+                    "--epochs", "1",
+                    "--batch-size", "1",
+                    "--grad-accum", "2",  # 3 train maps -> windows of [2, 1] (exercises partial window)
+                    "--workers", "0",
+                    "--device", "cpu",
+                    "--no-bf16",
+                ])
+                self.assertEqual(rc1, 0)
+                ckpt_file = out_dir / "caves_unet.pt"
+                self.assertTrue(ckpt_file.is_file())
+                # Resume into a separate output dir; epoch counter increments to 2
+                out_v2 = Path(td) / "out_v2"
+                rc2 = train_main([
+                    "--shard", "caves",
+                    "--dataset-dir", str(ds_dir),
+                    "--out-dir", str(out_v2),
+                    "--resume", str(ckpt_file),
+                    "--epochs", "1",
+                    "--batch-size", "1",
+                    "--grad-accum", "2",
+                    "--warmup-epochs", "1",
+                    "--workers", "0",
+                    "--device", "cpu",
+                    "--no-bf16",
+                ])
+                self.assertEqual(rc2, 0)
+                hist2 = json.loads((out_v2 / "caves_history.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(hist2), 1)
+                self.assertEqual(hist2[0]["epoch"], 2)
 
     def test_geodesic_sealed_wall_and_partial_detour(self) -> None:
         h, w = 80, 80
