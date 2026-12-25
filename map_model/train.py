@@ -306,6 +306,39 @@ def _positive_float(raw: str) -> float:
     return val
 
 
+def _configure_cuda_device(device: torch.device) -> None:
+    """Select active CUDA device only when an explicit GPU index is provided."""
+    if device.type == "cuda" and device.index is not None:
+        torch.cuda.set_device(device)
+
+
+def _resolve_history_path(out_dir: Path, shard: str, resume: Optional[Path], start_epoch: int) -> Path:
+    """Return a non-destructive history file path, validating any existing history on resume."""
+    base_hist = out_dir / f"{shard}_history.json"
+    if resume is None or not (base_hist.exists() or base_hist.is_symlink()):
+        return base_hist
+    try:
+        raw = base_hist.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Existing history file {base_hist} could not be read or parsed as JSON ({exc}). "
+            "Fix or move it before resuming."
+        ) from exc
+    if not isinstance(parsed, list):
+        raise ValueError(
+            f"Existing history file {base_hist} must contain a JSON list (got {type(parsed).__name__}). "
+            "Fix or move it before resuming."
+        )
+    # Preserve prior history intact to avoid duplicate epochs / ambiguous lineage on resume
+    seq = 1
+    while True:
+        cand = out_dir / f"{shard}_history_resume_ep{start_epoch}_{seq}.json"
+        if not (cand.exists() or cand.is_symlink()):
+            return cand
+        seq += 1
+
+
 def make_lr_lambda(total_epochs: int, warmup_epochs: int = 0, min_ratio: float = 0.05):
     """Linear warmup from 0.1x -> 1.0x followed by cosine decay to min_ratio."""
     total = max(1, int(total_epochs))
@@ -370,8 +403,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.batch_size = min(args.batch_size, 4)
 
     device = select_device(args.device)
-    if device.type == "cuda":
-        torch.cuda.set_device(device)
+    _configure_cuda_device(device)
     use_bf16 = (not args.no_bf16) and supports_bf16(device)
     spec = get_shard_spec(args.shard)
 
@@ -402,6 +434,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.resume is not None:
         model, prev_ckpt = load_checkpoint(args.resume, device=device, expected_shard=args.shard)
         start_epoch = int(prev_ckpt.get("epoch", 0))
+        hist_path = _resolve_history_path(out_dir, args.shard, args.resume, start_epoch)
         init_val = evaluate_fog_metrics(model, val_loader, device, args.shard, smoother, use_bf16=use_bf16)
         if math.isfinite(init_val["val_loss"]):
             best_val = float(init_val["val_loss"])
@@ -421,12 +454,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             num_biomes=len(spec.biomes),
             num_pois=len(spec.pois),
         ).to(device)
+        hist_path = _resolve_history_path(out_dir, args.shard, None, start_epoch)
     eff_bs = args.batch_size * args.grad_accum
     print(
         f"[{args.shard}] MapUNet params={count_parameters(model):,} | "
         f"device={device} bf16={use_bf16} | train={len(train_ds)} val={len(val_ds)} | "
         f"epochs={args.epochs} (start={start_epoch}) bs={args.batch_size}x{args.grad_accum} (eff={eff_bs}) "
-        f"lr={args.lr:.2e} warmup={args.warmup_epochs}",
+        f"lr={args.lr:.2e} warmup={args.warmup_epochs} history={hist_path.name}",
         flush=True,
     )
 
@@ -438,15 +472,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     saved_any = False
     saw_finite_val = False
     ckpt_path = out_dir / f"{args.shard}_unet.pt"
-    hist_path = out_dir / f"{args.shard}_history.json"
-    history: List[Dict[str, float]] = []
-    if args.resume is not None and hist_path.is_file():
-        try:
-            prev_hist = json.loads(hist_path.read_text(encoding="utf-8"))
-            if isinstance(prev_hist, list):
-                history = prev_hist
-        except (OSError, ValueError):
-            history = []
+    history: List[Dict[str, object]] = []
 
     num_batches = len(train_loader)
     if num_batches == 0:
@@ -504,7 +530,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         val_metrics = evaluate_fog_metrics(model, val_loader, device, args.shard, smoother, use_bf16=use_bf16)
         dt = time.monotonic() - t0
 
-        row = {"epoch": global_epoch, "lr": lr_used, "sec": round(dt, 1), **train_avg, **val_metrics}
+        row: Dict[str, object] = {"epoch": global_epoch, "lr": lr_used, "sec": round(dt, 1), **train_avg, **val_metrics}
+        if args.resume is not None:
+            row["resumed_from"] = str(args.resume)
+            row["resumed_epoch"] = start_epoch
         history.append(row)
         peak_summary = " ".join(
             f"{k.replace('peak_dist_poi_', '')}={v:.1f}t"
