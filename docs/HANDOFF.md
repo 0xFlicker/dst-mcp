@@ -28,7 +28,7 @@
 - **Python `map_model` tests (`map_model/tests/test_map_model.py`):** **9/9 passed** (taxonomy aliases, odd/even tile roundtrip, nested/quoted entity parsing, zero-leakage fog + unrevealed spawn, checkpoint shard/vocab validation, sealed-wall & sparse-fog frontier ranking, NaN rejection, heterogeneous CUDA BF16 & warmup sync, HTTP `/predict` bounds & `@torch.no_grad()`).
 - **Node + installed-game Lua tests (`npm test`):** **743 passed, 0 failed** (including `test/map-predictor.test.mjs`, `test/tools.test.mjs`, `test/mod.test.mjs` with `poi_watch` Lua sandbox checks, `resolveMapPython` Windows/macOS fixtures, and `map-python.mjs` SIGTERM forwarding / exit-code propagation).
 - **Loopback `map:serve` + MCP E2E (Apple MPS):** Loaded both trained checkpoints (`surface` ep 29, `caves` ep 30), verified `/health`, `dst_watch_pois`, `dst_predict_map` (with ranked frontiers + `render_png: true`), and `dst_plan` (`find_poi`) at **83 ms** Overworld (6,348 tiles, 4 targets) / **72 ms** Caves (6,354 tiles, 6 targets).
-- **Pre-Delivery Codex Code Reviews (`gpt-6.3-astra`, medium reasoning):** 5 review cycles across the full implementation (`767bfdb` → final push commit), all reaching **`verdict: "pass"`** with **0 open P0–P2 findings**.
+- **Pre-Delivery Codex Code Reviews (`gpt-6.3-astra`, medium reasoning):** 4 completed review cycles across `767bfdb..82ce186` (core ML pipeline & MCP integration, dynamic `poi_watch`, expected-travel-time frontier ranker, and `map:serve` warmup/timeout), all reaching **`verdict: "pass"`** with **0 open P0–P2 findings**; final pre-push review covers the Windows launcher, `DST_GAME_DIR` guard, and handoff docs.
 - **Live Steam Client + Dedicated Server Verification:** **Pending on Windows PC** (see checklist below).
 
 ### Next Steps on Windows PC (Live Verification & Gameplay Run)
@@ -40,7 +40,8 @@
    npm run install:mod
    npm test
    ```
-2. **Provision `.local/map_model/` checkpoints** (gitignored):
+2. **Verify Python dependencies & provision `.local/map_model/` checkpoints** (gitignored; see [`docs/MAP_UNET.md`](MAP_UNET.md#1-python-environment--dependencies-required-for-both-inference-and-training)):
+   - Ensure `.local/venv` (or `DST_MAP_PYTHON`) has `torch` and `numpy` installed (required for both `npm run map:serve` inference and local training).
    - Copy `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` (`~37 MB` each) from the Mac, **or** generate & train locally on PC CUDA:
      ```powershell
      npm run map:generate -- --shard both --count 5000 --workers 12

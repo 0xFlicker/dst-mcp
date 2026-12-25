@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
+from ._lifecycle import arm_parent_exit_watchdog
 from .parse_save import is_valid_map_file, parse_save_file, save_parsed_map
 from .taxonomy import PAD_SIZE, TAXONOMY_HASH, get_shard_spec
 
@@ -325,6 +326,7 @@ def generate_shard(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    arm_parent_exit_watchdog()
     parser = argparse.ArgumentParser(description="Generate DST Overworld & Caves map dataset.")
     parser.add_argument("--shard", choices=("surface", "caves", "both"), default="both")
     parser.add_argument("--count", type=int, default=5000, help="Maps per shard.")

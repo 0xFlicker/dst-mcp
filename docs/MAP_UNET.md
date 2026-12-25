@@ -16,7 +16,11 @@ No hidden server state is ever exposed to the client or model.
 
 Trained checkpoints and generated maps stay in ignored `.local/`. `npm run map:*` uses `scripts/map-python.mjs` to auto-select `.local/venv/Scripts/python.exe` (Windows) or `.local/venv/bin/python` (macOS/Linux), or `DST_MAP_PYTHON` if set.
 
-### 1. Reinstall Client Mod `0.19.68` (required for `poi_watch`)
+### 1. Python Environment & Dependencies (required for both inference and training)
+
+Both serving pre-trained checkpoints (`npm run map:serve`) and training locally require Python 3.10+ with `torch` and `numpy` installed in `.local/venv` (or an interpreter selected via `DST_MAP_PYTHON`). On Windows PC with an NVIDIA GPU, reuse the existing `.local/venv` configured for CUDA PyTorch or install `torch` + `numpy` into `.local/venv`.
+
+### 2. Reinstall Client Mod `0.19.68` (required for `poi_watch`)
 
 Quit DST, then run:
 
@@ -27,14 +31,14 @@ npm run install:mod
 
 Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.watched_pois` / `observation.poi_watch` bridge sync without touching `combat.lua`.
 
-### 2. Provision Checkpoints (`.local/map_model/`)
+### 3. Provision Checkpoints (`.local/map_model/`)
 
 Either **copy** the pre-trained checkpoints (`~37 MB` each) into `.local/map_model/`:
 
 - `.local/map_model/surface_unet.pt`
 - `.local/map_model/caves_unet.pt`
 
-Or **generate & train locally** from the installed DST dedicated server binary (CUDA on Windows PC or MPS on Apple Silicon; requires `torch` and `numpy` in `.local/venv`):
+Or **generate & train locally** from the installed DST dedicated server binary (CUDA on Windows PC or MPS on Apple Silicon):
 
 ```powershell
 # Generate 5,000 Overworld + 5,000 Caves maps offline (set DST_GAME_DIR if Steam is on another drive)
@@ -49,7 +53,7 @@ npm run map:eval -- --shard surface --maps 50
 npm run map:eval -- --shard caves --maps 50
 ```
 
-### 3. Start the Loopback Inference Server Alongside the Bridge
+### 4. Start the Loopback Inference Server Alongside the Bridge
 
 ```powershell
 # Terminal A — MapUNet loopback server (127.0.0.1:8768, warms up & syncs GPU kernels on boot)

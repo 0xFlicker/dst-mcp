@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from ._lifecycle import arm_parent_exit_watchdog
 from .fog_sim import _TILE_PASSABLE_LUT, _TILE_TO_VOCAB_LUT, _stamp_disk, build_input_tensors
 from .frontier_planner import compute_geodesic_distance, rank_frontiers_for_target, reconstruct_path
 from .parse_save import load_parsed_map
@@ -191,6 +192,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    arm_parent_exit_watchdog()
     args = _build_arg_parser().parse_args(argv)
 
     splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))

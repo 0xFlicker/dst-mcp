@@ -29,7 +29,11 @@ if (isMain) {
     process.exit(2);
   }
   const py = resolveMapPython();
-  const child = spawn(py, args, { cwd: projectRoot, stdio: 'inherit' });
+  const child = spawn(py, args, {
+    cwd: projectRoot,
+    stdio: 'inherit',
+    env: { ...process.env, DST_MAP_LAUNCHER_PID: String(process.pid) },
+  });
   const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
   const forward = sig => {
     if (child.exitCode === null && child.signalCode === null) {

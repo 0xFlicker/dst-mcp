@@ -21,6 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from ._lifecycle import arm_parent_exit_watchdog
 from .fog_sim import DSTMapDataset
 from .taxonomy import PAD_SIZE, TAXONOMY_HASH, TILE_VOCAB_SIZE, get_shard_spec
 from .unet import MapUNet, count_parameters
@@ -285,6 +286,7 @@ def load_checkpoint(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    arm_parent_exit_watchdog()
     parser = argparse.ArgumentParser(description="Train 1:1 tile DST MapUNet.")
     parser.add_argument("--shard", choices=("surface", "caves"), required=True)
     parser.add_argument("--dataset-dir", type=Path, default=DEFAULT_DATASET_DIR)

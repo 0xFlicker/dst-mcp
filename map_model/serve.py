@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from ._lifecycle import arm_parent_exit_watchdog
 from .fog_sim import build_input_tensors
 from .frontier_planner import (
     compute_geodesic_distance,
@@ -434,6 +435,7 @@ def make_handler(engine: MapPredictionEngine, port: int):
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    arm_parent_exit_watchdog()
     parser = argparse.ArgumentParser(description="Loopback DST MapUNet inference server.")
     parser.add_argument("--port", type=int, default=8768)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)

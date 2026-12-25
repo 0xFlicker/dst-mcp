@@ -17,6 +17,7 @@ from unittest import mock
 import numpy as np
 import torch
 
+from map_model._lifecycle import arm_parent_exit_watchdog
 from map_model.eval_travel import _build_arg_parser, _supports_bf16
 from map_model.generate_maps import resolve_dst_server_bin
 
@@ -467,6 +468,22 @@ class TestMapModel(unittest.TestCase):
                 "os.environ", {"DST_GAME_DIR": ""}, clear=False
             ), mock.patch("map_model.generate_maps.os.name", "posix"):
                 self.assertEqual(resolve_dst_server_bin(), fake_default)
+
+        # Windows launcher-exit watchdog interrupts and forces exit when parent handle signals (F-501)
+        events = []
+        done = threading.Event()
+        with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": "999999"}, clear=False):
+            t = arm_parent_exit_watchdog(
+                grace_sec=0.0,
+                _wait_fn=lambda pid: (events.append(("wait", pid)) or True),
+                _interrupt_fn=lambda: events.append(("interrupt",)),
+                _force_exit_fn=lambda code: (events.append(("exit", code)), done.set()),
+            )
+            self.assertIsNotNone(t)
+            self.assertTrue(done.wait(timeout=2.0))
+        self.assertEqual(events, [("wait", 999999), ("interrupt",), ("exit", 1)])
+        with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": ""}, clear=False):
+            self.assertIsNone(arm_parent_exit_watchdog(_wait_fn=lambda _pid: True))
 
     def test_serve_bounds_reject_oversized_collections(self) -> None:
         with tempfile.TemporaryDirectory() as td:

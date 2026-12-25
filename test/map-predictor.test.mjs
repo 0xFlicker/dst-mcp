@@ -419,54 +419,122 @@ test('resolveMapPython selects platform-native venv interpreter or explicit over
   );
 });
 
-test('map-python launcher forwards SIGTERM to child process and propagates exit codes', async () => {
+test('map-python launcher propagates exit codes and forwards launcher termination cleanly', async t => {
   const launcher = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../scripts/map-python.mjs');
-  // 1. Ordinary non-zero exit code propagation
-  const codeExit = await new Promise((resolve, reject) => {
-    const p = spawn(process.execPath, [launcher, '-e', 'process.exit(17)'], {
-      env: { ...process.env, DST_MAP_PYTHON: process.execPath },
-      stdio: 'ignore',
-    });
-    p.once('error', reject);
-    p.once('exit', (code, signal) => resolve({ code, signal }));
+  const waitExit = (proc, timeoutMs = 5000) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for process exit`)), timeoutMs);
+    proc.once('error', err => { clearTimeout(timer); reject(err); });
+    proc.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
   });
+
+  // 1. Ordinary non-zero exit code propagation (all platforms)
+  const pCode = spawn(process.execPath, [launcher, '-e', 'process.exit(17)'], {
+    env: { ...process.env, DST_MAP_PYTHON: process.execPath },
+    stdio: 'ignore',
+  });
+  const codeExit = await waitExit(pCode);
   assert.equal(codeExit.code, 17);
 
-  // 2. SIGTERM sent to launcher terminates child cleanly without orphaning it
-  const p = spawn(
-    process.execPath,
-    [launcher, '-e', 'console.log("PID:" + process.pid); setInterval(() => {}, 1000);'],
-    { env: { ...process.env, DST_MAP_PYTHON: process.execPath }, stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-  const childPid = await new Promise((resolve, reject) => {
-    let out = '';
-    const timer = setTimeout(() => reject(new Error(`Timed out waiting for child PID; got: ${out}`)), 5000);
-    p.stdout.on('data', chunk => {
-      out += chunk.toString();
-      const m = out.match(/PID:(\d+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolve(Number(m[1]));
-      }
-    });
-    p.once('exit', code => {
-      clearTimeout(timer);
-      reject(new Error(`Launcher exited early (${code}) before printing child PID`));
-    });
-  });
+  // 2. POSIX SIGTERM signal forwarding to child process (Windows TerminateProcess is non-catchable;
+  // Windows orphan cleanup is enforced by map_model._lifecycle.arm_parent_exit_watchdog)
+  if (process.platform !== 'win32') {
+    const p = spawn(
+      process.execPath,
+      [launcher, '-e', 'console.log("PID:" + process.pid); setInterval(() => {}, 1000);'],
+      { env: { ...process.env, DST_MAP_PYTHON: process.execPath }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let childPid = null;
+    try {
+      childPid = await new Promise((resolve, reject) => {
+        let out = '';
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for child PID; got: ${out}`)), 5000);
+        p.stdout.on('data', chunk => {
+          out += chunk.toString();
+          const m = out.match(/PID:(\d+)/);
+          if (m) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+        p.once('exit', code => {
+          clearTimeout(timer);
+          reject(new Error(`Launcher exited early (${code}) before printing child PID`));
+        });
+      });
 
-  const termDone = new Promise(resolve => p.once('exit', (code, signal) => resolve({ code, signal })));
-  p.kill('SIGTERM');
-  const res = await termDone;
-  assert.ok(res.signal === 'SIGTERM' || res.code !== 0, `expected SIGTERM exit, got ${JSON.stringify(res)}`);
-  let alive = true;
-  try {
-    process.kill(childPid, 0);
-  } catch (err) {
-    if (err?.code === 'ESRCH') alive = false;
+      const termDone = waitExit(p, 5000);
+      p.kill('SIGTERM');
+      const res = await termDone;
+      assert.ok(res.signal === 'SIGTERM' || res.code !== 0, `expected SIGTERM exit, got ${JSON.stringify(res)}`);
+      let alive = true;
+      try {
+        process.kill(childPid, 0);
+      } catch (err) {
+        if (err?.code === 'ESRCH') alive = false;
+      }
+      assert.equal(alive, false, `child process ${childPid} must not remain alive after launcher SIGTERM`);
+    } finally {
+      if (p.exitCode === null && p.signalCode === null) {
+        try { p.kill('SIGKILL'); } catch {}
+      }
+      if (childPid != null) {
+        try { process.kill(childPid, 'SIGKILL'); } catch {}
+      }
+    }
+  } else {
+    // 3. Windows forced launcher termination triggers Python parent-exit watchdog
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const py = resolveMapPython();
+    const probe = spawn(py, ['-c', 'import map_model._lifecycle'], { cwd: repoRoot, stdio: 'ignore' });
+    const probeRes = await waitExit(probe, 5000).catch(() => ({ code: 1 }));
+    if (probeRes.code !== 0) {
+      t.diagnostic('Skipping Windows parent-exit watchdog subprocess check: Python interpreter unavailable');
+      return;
+    }
+    const p = spawn(
+      process.execPath,
+      [launcher, '-c', 'import os, time; from map_model._lifecycle import arm_parent_exit_watchdog; arm_parent_exit_watchdog(grace_sec=0.1); print(f"PID:{os.getpid()}", flush=True); time.sleep(30)'],
+      { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let childPid = null;
+    try {
+      childPid = await new Promise((resolve, reject) => {
+        let out = '';
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for child PID; got: ${out}`)), 5000);
+        p.stdout.on('data', chunk => {
+          out += chunk.toString();
+          const m = out.match(/PID:(\d+)/);
+          if (m) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+        p.once('exit', code => {
+          clearTimeout(timer);
+          reject(new Error(`Launcher exited early (${code}) before printing child PID`));
+        });
+      });
+      const termDone = waitExit(p, 5000);
+      p.kill();
+      await termDone;
+      const deadline = Date.now() + 3000;
+      let alive = true;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(childPid, 0);
+          await new Promise(r => setTimeout(r, 50));
+        } catch (err) {
+          if (err?.code === 'ESRCH') { alive = false; break; }
+        }
+      }
+      assert.equal(alive, false, `Windows Python child ${childPid} must exit after launcher termination`);
+    } finally {
+      if (p.exitCode === null && p.signalCode === null) {
+        try { p.kill(); } catch {}
+      }
+      if (childPid != null) {
+        try { process.kill(childPid, 'SIGKILL'); } catch {}
+      }
+    }
   }
-  if (alive) {
-    try { process.kill(childPid, 'SIGKILL'); } catch {}
-  }
-  assert.equal(alive, false, `child process ${childPid} must not remain alive after launcher SIGTERM`);
 });
