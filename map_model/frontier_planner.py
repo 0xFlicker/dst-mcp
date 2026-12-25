@@ -159,38 +159,72 @@ def rank_frontiers_for_target(
     *,
     width: int = NATIVE_SIZE,
     height: int = NATIVE_SIZE,
-    decay_tiles: float = 65.0,
+    gamma: float = 3.0,
+    beta: float = 1.8,
+    top_q: float = 0.30,
+    soft_dist: float = 12.0,
 ) -> List[Dict[str, Any]]:
     """Rank fog frontiers to minimize expected travel time to a predicted target.
 
-    Uses 4x4 coarse-pooled fog probability mass so scoring hundreds of frontiers
-    takes <3ms while accurately valuing nearby high-probability unrevealed regions.
+    Subtracts the uniform fog background floor (median fog probability) and
+    sharpens elevated peaks before scoring each reachable frontier by expected
+    inverse squared total travel cost (`walk + beta * d_fog + soft_dist`).
+    This prevents large low-probability fog expanses from drowning out distant
+    singleton or biome peaks while keeping per-request scoring under ~3ms.
     """
     if not frontiers:
         return []
 
     h, w = prob_map.shape
-    fog_prob = (prob_map * fog_mask).astype(np.float32)
+    fog_f = np.clip(fog_mask.astype(np.float32), 0.0, 1.0)
+    fog_prob = np.clip(prob_map.astype(np.float32), 0.0, 1.0) * fog_f
 
-    # Pool 4x4 blocks to speed up kernel evaluation over all fog cells
+    # Pool 4x4 blocks using a mean+max blend so sharp singleton peaks are not diluted 16x
     stride = 4
     hs = (h + stride - 1) // stride
     ws = (w + stride - 1) // stride
     padded = np.zeros((hs * stride, ws * stride), dtype=np.float32)
     padded[:h, :w] = fog_prob
-    pooled = padded.reshape(hs, stride, ws, stride).mean(axis=(1, 3))
+    reshaped = padded.reshape(hs, stride, ws, stride)
+    pooled = 0.5 * reshaped.mean(axis=(1, 3)) + 0.5 * reshaped.max(axis=(1, 3))
 
-    # Keep only informative coarse fog cells (top active mass)
-    thresh = max(0.01, float(pooled.max()) * 0.08)
-    cy_idx, cx_idx = np.nonzero(pooled >= thresh)
-    if len(cy_idx) == 0:
-        cy_idx, cx_idx = np.nonzero(pooled > 0)
+    fog_pad = np.zeros((hs * stride, ws * stride), dtype=np.float32)
+    fog_pad[:h, :w] = fog_f
+    fog_blocks = fog_pad.reshape(hs, stride, ws, stride)
+    pooled_fog = fog_blocks.mean(axis=(1, 3)) > 0.25
+    if not np.any(pooled_fog):
+        pooled_fog = fog_blocks.max(axis=(1, 3)) > 0.0
 
-    cell_y = (cy_idx.astype(np.float32) + 0.5) * stride
-    cell_x = (cx_idx.astype(np.float32) + 0.5) * stride
-    cell_w = pooled[cy_idx, cx_idx].astype(np.float32)
+    valid_vals = pooled[pooled_fog]
+    cell_y = np.empty(0, dtype=np.float32)
+    cell_x = np.empty(0, dtype=np.float32)
+    cell_w = np.empty(0, dtype=np.float32)
+    cell_p = np.empty(0, dtype=np.float32)
 
-    py, px = player_yx
+    if valid_vals.size > 0:
+        p_max = float(valid_vals.max())
+        if p_max > 0.0:
+            p_bg = float(np.median(valid_vals))
+            excess = np.maximum(0.0, pooled - p_bg) * pooled_fog
+            exc_max = float(excess.max())
+            if exc_max <= 1e-6:
+                # Uniform non-zero fog fallback
+                excess = pooled * pooled_fog
+                exc_max = p_max
+
+            thresh = exc_max * top_q
+            cy_idx, cx_idx = np.nonzero(excess >= thresh)
+            if len(cy_idx) == 0:
+                cy_idx, cx_idx = np.nonzero(excess > 0.0)
+            if len(cy_idx) > 0:
+                cell_y = (cy_idx.astype(np.float32) + 0.5) * stride
+                cell_x = (cx_idx.astype(np.float32) + 0.5) * stride
+                cell_p = pooled[cy_idx, cx_idx].astype(np.float32)
+                raw_w = np.power(excess[cy_idx, cx_idx] / exc_max, gamma)
+                w_sum = float(raw_w.sum())
+                if w_sum > 0.0:
+                    cell_w = (raw_w / w_sum).astype(np.float32)
+
     ranked: List[Dict[str, Any]] = []
 
     for idx, f in enumerate(frontiers):
@@ -218,28 +252,31 @@ def rank_frontiers_for_target(
             if hx is not None and hz is not None and math.hypot(float(hx), float(hz)) > 0.1:
                 h_norm = math.hypot(float(hx), float(hz))
                 cos_sim = (dx * (float(hx) / h_norm) + dy * (float(hz) / h_norm)) / d_fog
-                dir_weight = 0.65 + 0.35 * np.clip(cos_sim, -1.0, 1.0)
+                dir_weight = 0.75 + 0.25 * np.clip(cos_sim, -1.0, 1.0)
             else:
                 dir_weight = 1.0
 
-            spatial_value = cell_w * np.exp(-d_fog / decay_tiles) * dir_weight
-            info_gain = float(spatial_value.sum())
+            # Expected inverse squared total travel cost: rewards moving directly
+            # toward elevated target peaks over cheap dead-end steps
+            total_cost = walk_tiles + beta * d_fog + soft_dist
+            inv_cost_sq = (100.0 / total_cost) ** 2
+            contrib = cell_w * dir_weight * inv_cost_sq
+            score = float(contrib.sum())
+            info_gain = float((cell_p * cell_w * dir_weight).sum())
 
-            # Expected remaining distance to the most likely target cell from this frontier
-            best_c = int(np.argmax(spatial_value))
+            best_c = int(np.argmax(contrib))
             best_ty = float(cell_y[best_c])
             best_tx = float(cell_x[best_c])
-            best_prob = float(cell_w[best_c])
+            best_prob = float(cell_p[best_c])
             est_fog_tiles = float(d_fog[best_c])
             best_wx, best_wz = tile_to_world(best_tx, best_ty, width, height)
         else:
+            score = 0.0
             info_gain = 0.0
             best_prob = 0.0
             est_fog_tiles = 100.0
             best_wx, best_wz = fx_w, fz_w
 
-        # Minimize total expected travel time: reward high info gain per unit travel cost
-        score = info_gain / (walk_tiles + 18.0)
         ranked.append(
             {
                 "index": idx,

@@ -116,7 +116,11 @@ def _simulate_episode(
             with torch.no_grad():
                 tv_t = torch.from_numpy(tv_pad).unsqueeze(0).to(device)
                 cf_t = torch.from_numpy(cf_pad).unsqueeze(0).to(device)
-                _, p_logits = model(tv_t, cf_t)
+                if device.type in ("mps", "cuda"):
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+                        _, p_logits = model(tv_t, cf_t)
+                else:
+                    _, p_logits = model(tv_t, cf_t)
                 prob_map = torch.sigmoid(p_logits.float())[
                     0, poi_idx, py_off : py_off + h, px_off : px_off + w
                 ].cpu().numpy()
@@ -154,6 +158,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dataset-dir", type=Path, default=DEFAULT_DATASET_DIR)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--maps", type=int, default=30)
+    parser.add_argument("--max-steps", type=int, default=120)
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args(argv)
 
@@ -179,8 +184,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         unet_ok = 0
         for fp in test_files:
             m = load_parsed_map(fp, expected_shard=args.shard)
-            ok_b, d_b = _simulate_episode(m, poi, None, device)
-            ok_u, d_u = _simulate_episode(m, poi, model, device)
+            ok_b, d_b = _simulate_episode(m, poi, None, device, max_steps=args.max_steps)
+            ok_u, d_u = _simulate_episode(m, poi, model, device, max_steps=args.max_steps)
             if ok_b is None or ok_u is None:
                 continue
             eligible += 1

@@ -221,6 +221,43 @@ class TestMapModel(unittest.TestCase):
         )
         self.assertEqual(ranked_oob, [])
 
+        # 6. Uniform fog floor (e.g. 0.08 across map) must NOT drown out a distant elevated peak (0.28)
+        bg_h, bg_w = 240, 240
+        bg_pass = np.ones((bg_h, bg_w), dtype=np.uint8)
+        bg_dist = compute_geodesic_distance(bg_pass, np.zeros_like(bg_pass), (120, 120))
+        bg_fog = np.ones((bg_h, bg_w), dtype=np.float32)
+        bg_fog[110:130, 110:130] = 0.0
+        bg_prob = np.full((bg_h, bg_w), 0.08, dtype=np.float32)
+        bg_prob[115:125, 220:230] = 0.28  # distant peak to the east
+        # Frontier east (toward distant peak, slightly further walk) vs west (closer walk, huge empty fog)
+        fe_x, fe_z = tile_to_world(142, 120, bg_w, bg_h)
+        fw_x, fw_z = tile_to_world(108, 120, bg_w, bg_h)
+        ranked_bg = rank_frontiers_for_target(
+            bg_prob,
+            bg_fog,
+            bg_dist,
+            (120, 120),
+            [{"x": fw_x, "z": fw_z}, {"x": fe_x, "z": fe_z}],
+            width=bg_w,
+            height=bg_h,
+        )
+        self.assertEqual(len(ranked_bg), 2)
+        self.assertEqual(ranked_bg[0]["index"], 1, "frontier toward distant peak must beat closer empty-fog frontier")
+        self.assertGreater(ranked_bg[0]["score"], ranked_bg[1]["score"] * 1.3)
+
+        # 7. Zero-probability fog map produces zero scores cleanly without NaN
+        ranked_zero = rank_frontiers_for_target(
+            np.zeros((h, w), dtype=np.float32),
+            fog,
+            dist_sealed,
+            (20, 20),
+            [{"x": f_reach_x, "z": f_reach_z}],
+            width=w,
+            height=h,
+        )
+        self.assertEqual(len(ranked_zero), 1)
+        self.assertEqual(ranked_zero[0]["score"], 0.0)
+
         peaks = extract_top_peaks(prob, fog, width=w, height=h, top_k=2)
         self.assertEqual(len(peaks), 1)
         self.assertGreater(peaks[0]["probability"], 0.85)
