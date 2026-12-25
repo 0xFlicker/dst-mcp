@@ -40,6 +40,15 @@ test('RevealedTileMap tracks uncapped revealed tiles and detects odd/even tile p
   assert.equal(evenExport.width, 512);
   const evenXs = evenExport.revealed_tiles.map(t => t[0]).sort((a, b) => a - b);
   assert.deepEqual(evenXs, [256, 257], 'pre-parity samples must not collide before even parity is locked');
+
+  // Pre-parity A->B->A recency must be preserved when both coordinates flush to tile 256
+  const recKey = JSON.stringify(['w_recency', 'caves']);
+  map.observe(recKey, { lifecycle: 'in_game', map_samples: [{ x: 0, z: 0, tile: 17, passable: true }] });
+  map.observe(recKey, { lifecycle: 'in_game', map_samples: [{ x: 1, z: 0, tile: 17, passable: false }] });
+  map.observe(recKey, { lifecycle: 'in_game', map_samples: [{ x: 0, z: 0, tile: 17, passable: true }] });
+  map.observe(recKey, { lifecycle: 'in_game', terrain: { x: 20, z: 0, tile: 17, passable: true, tile_center: { x: 20, z: 0 } } });
+  const tile256 = map.exportForWorld(recKey).revealed_tiles.find(t => t[0] === 256 && t[1] === 256);
+  assert.equal(tile256?.[3], 1, 'latest observation (passable=true) must win on A->B->A flush');
 });
 
 test('targetForGoal and resolveFindPoiSpec validate shard-specific aliases and reject invalid targets', () => {

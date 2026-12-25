@@ -44,23 +44,22 @@ const FIND_POI_SPECS = {
     // Require distinctive client-observed Pig King landmark (never generic DECIDUOUS)
     biome_pig_king: { channel: 'biome_pig_king', prefabs: ['pigking'], aliases: ['pig_king_biome', 'pig king biome'] },
     poi_pighouse: { channel: 'poi_pighouse', prefabs: ['pighouse'], aliases: ['pighouse', 'pig_house', 'pig_houses', 'pig houses', 'pigskin'] },
-    poi_pigtorch: { channel: 'poi_pigtorch', prefabs: ['pigtorch'], aliases: ['pigtorch', 'pig_torch', 'pig torch'] },
     poi_grass: { channel: 'poi_grass', prefabs: ['grass'], aliases: ['grass', 'cutgrass'] },
     poi_gold_rock: { channel: 'poi_gold_rock', prefabs: ['rock2'], aliases: ['gold', 'goldnugget', 'gold_rock', 'gold_rocks', 'gold rock', 'gold rocks', 'rock2'] },
     poi_boulder_rock: { channel: 'poi_boulder_rock', prefabs: ['rock1', 'rock_flintless', 'rock_flintless_med', 'rock_moon'], aliases: ['rocks', 'flint', 'nitre', 'boulder'] },
     poi_twigs: { channel: 'poi_twigs', prefabs: ['sapling', 'sapling_moon', 'twiggytree'], aliases: ['twigs', 'sapling', 'twiggy'] },
     poi_berrybush: { channel: 'poi_berrybush', prefabs: ['berrybush', 'berrybush2', 'berrybush_juicy'], aliases: ['berries', 'berry', 'berrybush'] },
-    biome_swamp: { channel: 'biome_swamp', prefabs: ['mermhouse'], terrainTypes: ['MARSH'], aliases: ['swamp', 'marsh'] },
+    biome_swamp: { channel: 'biome_swamp', prefabs: ['merm'], terrainTypes: ['MARSH'], aliases: ['swamp', 'marsh'] },
     poi_beefalo: { channel: 'poi_beefalo', prefabs: ['beefalo'], aliases: ['beefalo', 'meat'] },
     biome_savanna: { channel: 'biome_savanna', prefabs: ['beefalo'], terrainTypes: ['SAVANNA'], aliases: ['savanna'] },
     poi_spiderden: { channel: 'poi_spiderden', prefabs: ['spiderden'], aliases: ['spider', 'spiders', 'silk', 'spiderden'] },
     poi_tallbirdnest: { channel: 'poi_tallbirdnest', prefabs: ['tallbirdnest'], aliases: ['tallbird', 'tallbirdnest'] },
-    poi_beehive: { channel: 'poi_beehive', prefabs: ['beehive', 'wasphive'], aliases: ['bees', 'beehive'] },
     poi_cave_entrance: { channel: 'poi_cave_entrance', prefabs: ['cave_entrance', 'cave_entrance_open'], aliases: ['sinkhole', 'cave_entrance'] },
     poi_wormhole: { channel: 'poi_wormhole', prefabs: ['wormhole'], aliases: ['wormhole'] },
     poi_clockworks: { channel: 'poi_clockworks', prefabs: ['bishop', 'knight', 'rook'], aliases: ['clockworks', 'gears'] },
     poi_cactus: { channel: 'poi_cactus', prefabs: ['cactus', 'oasis_cactus'], aliases: ['cactus'] },
     poi_gravestone: { channel: 'poi_gravestone', prefabs: ['gravestone', 'mound'], aliases: ['gravestone'] },
+    poi_resurrectionstone: { channel: 'poi_resurrectionstone', prefabs: ['resurrectionstone'], aliases: ['touchstone', 'resurrectionstone'] },
     biome_forest: { channel: 'biome_forest', prefabs: [], terrainTypes: ['FOREST'], aliases: ['forest', 'livinglog'] },
   },
   caves: {
@@ -74,17 +73,12 @@ const FIND_POI_SPECS = {
     poi_lichen: { channel: 'poi_lichen', prefabs: ['lichen'], aliases: ['lichen'] },
     poi_cave_banana: { channel: 'poi_cave_banana', prefabs: ['cave_banana_tree'], aliases: ['banana', 'cave_banana', 'cave_banana_tree'] },
     poi_cave_exit: { channel: 'poi_cave_exit', prefabs: ['cave_exit'], aliases: ['stairs', 'cave_exit'] },
-    poi_tentacle_pillar: { channel: 'poi_tentacle_pillar', prefabs: ['tentacle_pillar', 'tentacle_pillar_atrium'], aliases: ['tentacle', 'tentacle_pillar'] },
     poi_monkeybarrel: { channel: 'poi_monkeybarrel', prefabs: ['monkeybarrel'], aliases: ['monkey', 'monkeybarrel'] },
     poi_dropperweb: { channel: 'poi_dropperweb', prefabs: ['dropperweb'], aliases: ['dropperweb'] },
-    poi_rabbithouse: { channel: 'poi_rabbithouse', prefabs: ['rabbithouse'], aliases: ['bunnyman', 'rabbithouse'] },
-    poi_spiderhole: { channel: 'poi_spiderhole', prefabs: ['spiderhole'], aliases: ['spiderhole'] },
-    poi_slurtlehole: { channel: 'poi_slurtlehole', prefabs: ['slurtlehole'], aliases: ['slurtle', 'slurtlehole'] },
     poi_stalagmite: { channel: 'poi_stalagmite', prefabs: ['stalagmite', 'stalagmite_tall', 'stalagmite_med', 'stalagmite_low'], aliases: ['stalagmite', 'goldnugget', 'rocks', 'flint'] },
-    poi_mushtree: { channel: 'poi_mushtree', prefabs: ['mushtree_tall', 'mushtree_medium', 'mushtree_small', 'mushtree_moon'], aliases: ['mushtree'] },
+    poi_mushtree: { channel: 'poi_mushtree', prefabs: ['mushtree_tall', 'mushtree_medium', 'mushtree_small'], aliases: ['mushtree'] },
     poi_ruins_clockworks: { channel: 'poi_ruins_clockworks', prefabs: ['bishop_nightmare', 'knight_nightmare', 'rook_nightmare'], aliases: ['clockworks', 'gears'] },
     poi_nightmarelight: { channel: 'poi_nightmarelight', prefabs: ['nightmarelight', 'nightmarefissure'], aliases: ['nightmare', 'nightmarelight'] },
-    poi_toadstool: { channel: 'poi_toadstool', prefabs: ['toadstool_cap'], aliases: ['toadstool', 'toadstool_cap'] },
   },
 };
 
@@ -182,8 +176,10 @@ export class RevealedTileMap {
       if (!w.parityLocked) {
         const rawKey = `${sample.x}:${sample.z}`;
         const prev = w.pendingTiles.get(rawKey);
+        // Always refresh insertion order so A->B->A preserves latest recency on flush/export
+        w.pendingTiles.delete(rawKey);
+        w.pendingTiles.set(rawKey, { x: sample.x, z: sample.z, tile, passable, road });
         if (!prev || prev.tile !== tile || prev.passable !== passable || prev.road !== road) {
-          w.pendingTiles.set(rawKey, { x: sample.x, z: sample.z, tile, passable, road });
           changed = true;
         }
         return;
