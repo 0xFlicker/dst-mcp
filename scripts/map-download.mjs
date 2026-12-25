@@ -565,13 +565,12 @@ export async function downloadVerifiedCheckpoint({
   const hash = crypto.createHash('sha256');
   const reader = response.body.getReader();
   let fh = null;
-  let tmpCreated = false;
-  let committed = false;
+  let tmpNeedsUnlink = false;
   let received = 0;
 
   try {
     fh = await fs.promises.open(tmpPath, 'wx');
-    tmpCreated = true;
+    tmpNeedsUnlink = true;
     while (true) {
       const { done, value } = await readChunkWithTimeout(reader, controller, timeoutMs, sanitized);
       if (done) break;
@@ -598,8 +597,36 @@ export async function downloadVerifiedCheckpoint({
     }
     await fh.close();
     fh = null;
-    await fs.promises.rename(tmpPath, destPath);
-    committed = true;
+
+    if (force) {
+      await fs.promises.rename(tmpPath, destPath);
+      tmpNeedsUnlink = false;
+    } else {
+      // Atomic no-replace publish: never clobber a checkpoint created concurrently
+      // (e.g. by local training) while the download was in flight (F-009).
+      try {
+        await fs.promises.link(tmpPath, destPath);
+      } catch (linkErr) {
+        if (linkErr?.code === 'EEXIST') {
+          let concurrentStat = null;
+          try {
+            concurrentStat = await fs.promises.lstat(destPath);
+          } catch {}
+          if (concurrentStat && !concurrentStat.isSymbolicLink() && concurrentStat.isFile() && concurrentStat.size === spec.bytes) {
+            const concurrent = await sha256File(destPath);
+            if (concurrent.sha256 === spec.sha256 && concurrent.bytes === spec.bytes) {
+              log(`[map:download] ${spec.filename} already verified (${spec.bytes} bytes, sha256=${spec.sha256.slice(0, 12)}...)`);
+              return { shard, status: 'up_to_date', path: destPath, bytes: spec.bytes, sha256: spec.sha256 };
+            }
+          }
+          throw new Error(
+            `Refusing to overwrite ${destPath} created during download. Pass --force to replace or --out-dir to download elsewhere.`,
+          );
+        }
+        throw linkErr;
+      }
+    }
+
     log(`[map:download] Verified ${spec.filename} (${received} bytes, sha256=${digest.slice(0, 12)}...) -> ${destPath}`);
     return { shard, status: 'downloaded', path: destPath, bytes: received, sha256: digest };
   } catch (err) {
@@ -610,7 +637,7 @@ export async function downloadVerifiedCheckpoint({
     if (fh !== null) {
       await fh.close().catch(() => {});
     }
-    if (tmpCreated && !committed) {
+    if (tmpNeedsUnlink) {
       await fs.promises.rm(tmpPath, { force: true }).catch(rmErr => {
         warn(`[map:download] Warning: failed to remove temporary file ${tmpPath}: ${safeErrorCode(rmErr)}`);
       });

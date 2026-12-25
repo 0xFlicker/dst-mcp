@@ -269,6 +269,59 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     assert.ok(hubAuthHeaders.length > 0 && hubAuthHeaders.every(h => h === 'Bearer hf_alt_fallback_token'));
     assert.deepEqual(cdnAuthHeaders, [null]);
     assert.equal(downloadHits, 4);
+
+    // Concurrent destination creation during fetch MUST NOT be clobbered without --force (F-009)
+    const concurrentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-race-'));
+    try {
+      const raceDest = path.join(concurrentDir, 'surface_unet.pt');
+      const localTrainedBytes = Buffer.from('CONCURRENTLY_TRAINED_CHECKPOINT_DO_NOT_OVERWRITE');
+      await assert.rejects(
+        () => downloadMapCheckpoints({
+          shard: 'surface',
+          outDir: concurrentDir,
+          baseUrl: hub.baseUrl,
+          allowHttpLoopback: true,
+          fetchImpl: async (url, init) => {
+            if (url.includes('surface')) {
+              fs.writeFileSync(raceDest, localTrainedBytes);
+            }
+            return fetch(url, init);
+          },
+          env: {},
+          log: () => {},
+        }),
+        /Refusing to overwrite.*created during download.*--force/,
+      );
+      assert.deepEqual(fs.readFileSync(raceDest), localTrainedBytes);
+      assert.deepEqual(fs.readdirSync(concurrentDir), ['surface_unet.pt']);
+
+      // Concurrent creation of an IDENTICAL verified file resolves cleanly as up_to_date without leaving temp files
+      const sameDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-race-same-'));
+      try {
+        const sameDest = path.join(sameDir, 'surface_unet.pt');
+        const raceSame = await downloadMapCheckpoints({
+          shard: 'surface',
+          outDir: sameDir,
+          baseUrl: hub.baseUrl,
+          allowHttpLoopback: true,
+          fetchImpl: async (url, init) => {
+            if (url.includes('surface') && !fs.existsSync(sameDest)) {
+              fs.writeFileSync(sameDest, surfaceBytes);
+            }
+            return fetch(url, init);
+          },
+          env: {},
+          log: () => {},
+        });
+        assert.equal(raceSame[0].status, 'up_to_date');
+        assert.deepEqual(fs.readFileSync(sameDest), surfaceBytes);
+        assert.deepEqual(fs.readdirSync(sameDir), ['surface_unet.pt']);
+      } finally {
+        fs.rmSync(sameDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(concurrentDir, { recursive: true, force: true });
+    }
   } finally {
     await hub.close();
     await cdn.close();
@@ -414,17 +467,20 @@ test('downloadMapCheckpoints rejects SHA-256 mismatch, file/directory symlinks &
       }),
       /symbolic link or junction/,
     );
-    // Even if TMPDIR itself points to a symlinked root, assertSafeOutputDir still inspects from filesystem root (F-004)
-    const prevTmp = process.env.TMPDIR;
+    // Even if the OS temp-root env var (TEMP on Windows, TMPDIR on POSIX) points to a symlink/junction,
+    // assertSafeOutputDir still inspects from filesystem root (F-004, F-010)
+    const tmpVar = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
+    const prevTmp = process.env[tmpVar];
     try {
-      process.env.TMPDIR = linkedDir;
+      process.env[tmpVar] = linkedDir;
+      assert.equal(path.resolve(os.tmpdir()), path.resolve(linkedDir));
       await assert.rejects(
         () => assertSafeOutputDir(path.join(linkedDir, 'nested')),
         /symbolic link or junction/,
       );
     } finally {
-      if (prevTmp === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = prevTmp;
+      if (prevTmp === undefined) delete process.env[tmpVar];
+      else process.env[tmpVar] = prevTmp;
     }
     assert.deepEqual(fs.readdirSync(outsideDir), []);
 
