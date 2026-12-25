@@ -308,6 +308,7 @@ export async function fetchWithSafeRedirects(
     fetchImpl = fetch,
     token = '',
     timeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+    totalTimeoutMs = null,
     maxRedirects = MAX_REDIRECTS,
     allowHttpLoopback = false,
   } = {},
@@ -319,9 +320,19 @@ export async function fetchWithSafeRedirects(
   const startUrl = initialUrl instanceof URL ? initialUrl : new URL(initialUrl);
   assertAllowedUrl(startUrl, { allowHttpLoopback });
 
+  const deadline = totalTimeoutMs !== null ? performance.now() + totalTimeoutMs : null;
   let currentUrl = startUrl;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     assertAllowedUrl(currentUrl, { allowHttpLoopback });
+    let hopTimeoutMs = timeoutMs;
+    if (deadline !== null) {
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) {
+        throw new Error(`Request timed out after ${totalTimeoutMs}ms fetching ${sanitizeUrlForError(currentUrl)}`);
+      }
+      hopTimeoutMs = Math.min(hopTimeoutMs, remainingMs);
+    }
+
     const headers = { 'User-Agent': 'dst-mcp-map-download/1.0' };
     if (shouldSendAuthHeader(currentUrl, startUrl, { token: validToken, allowHttpLoopback })) {
       headers.Authorization = `Bearer ${validToken}`;
@@ -331,8 +342,8 @@ export async function fetchWithSafeRedirects(
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      controller.abort(new Error(`Request timed out after ${hopTimeoutMs}ms`));
+    }, hopTimeoutMs);
     let res;
     try {
       res = await fetchImpl(currentUrl.toString(), {
@@ -343,7 +354,8 @@ export async function fetchWithSafeRedirects(
       });
     } catch (err) {
       if (timedOut) {
-        throw new Error(`Request timed out after ${timeoutMs}ms fetching ${sanitizeUrlForError(currentUrl)}`);
+        const reportedMs = deadline !== null ? totalTimeoutMs : timeoutMs;
+        throw new Error(`Request timed out after ${reportedMs}ms fetching ${sanitizeUrlForError(currentUrl)}`);
       }
       throw new Error(`Network error (${safeErrorCode(err)}) fetching ${sanitizeUrlForError(currentUrl)}`);
     } finally {
@@ -676,11 +688,13 @@ export async function recordHubDownload({
 } = {}) {
   try {
     const configUrl = buildConfigUrl(baseUrl, repo, revision, { allowHttpLoopback });
+    const trackingTimeoutMs = Math.min(timeoutMs, DEFAULT_TRACKING_TIMEOUT_MS);
     const { response } = await fetchWithSafeRedirects(configUrl, {
       method: 'HEAD',
       fetchImpl,
       token,
-      timeoutMs: Math.min(timeoutMs, DEFAULT_TRACKING_TIMEOUT_MS),
+      timeoutMs: trackingTimeoutMs,
+      totalTimeoutMs: trackingTimeoutMs,
       allowHttpLoopback,
     });
     await response.body?.cancel().catch(() => {});

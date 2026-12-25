@@ -16,6 +16,7 @@ import {
   buildResolveUrl,
   downloadMapCheckpoints,
   parseDownloadArgs,
+  recordHubDownload,
   sha256File,
 } from '../scripts/map-download.mjs';
 
@@ -422,14 +423,13 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     ]);
     assert.deepEqual(fs.readdirSync(tmpDir), []);
 
-    // 3. Successful pinned download pings HEAD .../resolve/main/config.json once for both shards,
-    //    skips tracking on subsequent up_to_date runs, and treats config.json failures as non-fatal.
+    // 3. Successful pinned download uses production PINNED_MAP_UNET_RELEASE metadata (including trackingRevision)
+    //    to ping HEAD .../resolve/main/config.json once for both shards, skips tracking on up_to_date runs,
+    //    tracks mixed cached+downloaded runs, and treats both HTTP 404 and transport failures as non-fatal (F-002, F-003).
     const miniSurface = Buffer.from('PINNED_MINI_SURFACE_V1');
     const miniCaves = Buffer.from('PINNED_MINI_CAVES_V1');
     const miniPinned = {
-      repo: DEFAULT_HF_REPO,
-      revision: DEFAULT_HF_REVISION,
-      trackingRevision: 'main',
+      ...PINNED_MAP_UNET_RELEASE,
       files: {
         surface: {
           remotePath: 'map_unet/surface_unet.pt',
@@ -490,7 +490,34 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     assert.deepEqual(cachedRun.map(r => r.status), ['up_to_date', 'up_to_date']);
     assert.deepEqual(requests, []);
 
-    // Network/404 failure on HEAD config.json is strictly non-fatal after checkpoints succeed
+    // Mixed cached (surface up_to_date) + downloaded (caves missing) still triggers HEAD config.json once
+    // and succeeds even when HEAD returns HTTP 404 (F-003)
+    fs.unlinkSync(path.join(tmpDir, 'caves_unet.pt'));
+    requests.length = 0;
+    const mixed404Run = await downloadMapCheckpoints({
+      shard: 'both',
+      outDir: tmpDir,
+      pinnedRelease: miniPinned,
+      fetchImpl: async (url, init) => {
+        requests.push({ method: init?.method, url });
+        if (url.endsWith('/caves_unet.pt')) {
+          return new Response(miniCaves, { status: 200, headers: { 'content-length': String(miniCaves.length) } });
+        }
+        if (url.endsWith('/resolve/main/config.json') && init?.method === 'HEAD') {
+          return new Response('not found', { status: 404 });
+        }
+        return new Response(null, { status: 500 });
+      },
+      env: {},
+      log: () => {},
+    });
+    assert.deepEqual(mixed404Run.map(r => r.status), ['up_to_date', 'downloaded']);
+    assert.deepEqual(requests, [
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json' },
+    ]);
+
+    // Transport exception on HEAD config.json is strictly non-fatal after checkpoints succeed
     requests.length = 0;
     const trackingFailsRun = await downloadMapCheckpoints({
       shard: 'surface',
@@ -512,6 +539,36 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt' },
       { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json' },
     ]);
+
+    // 4. Tracking redirect chain enforces a single total deadline rather than resetting per hop (F-001)
+    let slowHops = 0;
+    const t0 = performance.now();
+    const slowTracked = await recordHubDownload({
+      repo: DEFAULT_HF_REPO,
+      revision: 'main',
+      timeoutMs: 120,
+      fetchImpl: async (_url, init) => {
+        slowHops += 1;
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 65);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(init.signal.reason || new Error('aborted'));
+          }, { once: true });
+        });
+        if (slowHops >= 4) {
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: `https://huggingface.co/hop/${slowHops}` },
+        });
+      },
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(slowTracked, false, 'redirect chain exceeding total tracking deadline must abort');
+    assert.ok(slowHops <= 3, `expected <=3 hops before 120ms deadline, got ${slowHops}`);
+    assert.ok(elapsedMs < 350, `expected bounded total tracking time, got ${elapsedMs.toFixed(1)}ms`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
