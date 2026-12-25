@@ -548,10 +548,11 @@ def compute_taxonomy_hash() -> str:
         "format_version": FORMAT_VERSION,
         "pad_size": PAD_SIZE,
         "known_world_tiles": list(KNOWN_WORLD_TILES),
-        "surface_biome_tasks": {k: list(v) for k, v in SURFACE_BIOME_TASKS.items()},
-        "surface_pois": [(n, list(p), s) for n, p, s in SURFACE_POI_DEFS],
-        "caves_biome_tasks": {k: list(v) for k, v in CAVES_BIOME_TASKS.items()},
-        "caves_pois": [(n, list(p), s) for n, p, s in CAVES_POI_DEFS],
+        # Ordered lists preserve exact biome channel index order under sort_keys=True
+        "surface_biome_tasks": [[k, list(v)] for k, v in SURFACE_BIOME_TASKS.items()],
+        "surface_pois": [[n, list(p), s] for n, p, s in SURFACE_POI_DEFS],
+        "caves_biome_tasks": [[k, list(v)] for k, v in CAVES_BIOME_TASKS.items()],
+        "caves_pois": [[n, list(p), s] for n, p, s in CAVES_POI_DEFS],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 

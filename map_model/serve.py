@@ -134,8 +134,8 @@ class MapPredictionEngine:
         if width <= 0 or height <= 0 or width > PAD_SIZE or height > PAD_SIZE:
             raise ValueError(f"Unsupported map dimensions {width}x{height} (max {PAD_SIZE}).")
 
-        raw_tiles = payload.get("revealed_tiles", ())
-        raw_pois = payload.get("witnessed_pois", ())
+        raw_tiles = payload.get("revealed_tiles", [])
+        raw_pois = payload.get("witnessed_pois", [])
         frontiers = payload.get("frontiers") or []
         if not isinstance(raw_tiles, list) or len(raw_tiles) > MAX_REVEALED_TILES:
             raise ValueError(f"revealed_tiles must be a list of at most {MAX_REVEALED_TILES} entries.")
@@ -146,6 +146,10 @@ class MapPredictionEngine:
         for f in frontiers:
             if not isinstance(f, dict) or not (_is_finite_num(f.get("x")) and _is_finite_num(f.get("z"))):
                 raise ValueError("Every frontier must contain finite x and z coordinates.")
+            if "heading_x" in f and f["heading_x"] is not None and not _is_finite_num(f["heading_x"]):
+                raise ValueError("Frontier heading_x must be finite.")
+            if "heading_z" in f and f["heading_z"] is not None and not _is_finite_num(f["heading_z"]):
+                raise ValueError("Frontier heading_z must be finite.")
 
         # Rasterize client-revealed tiles strictly (0 everywhere unrevealed)
         tile_vocab = np.zeros((height, width), dtype=np.int64)
@@ -384,13 +388,19 @@ def make_handler(engine: MapPredictionEngine, port: int):
             if length <= 0 or length > MAX_BODY_BYTES:
                 self._send_json(413, {"error": f"Payload size must be 1..{MAX_BODY_BYTES} bytes."})
                 return
-            raw = self.rfile.read(length)
+            # Acquire concurrency slot BEFORE allocating request body and decoding JSON
+            if not engine._admit.acquire(timeout=1.0):
+                self._send_json(503, {"error": "Inference server busy; retry shortly."})
+                return
             try:
+                raw = self.rfile.read(length)
                 payload = json.loads(raw.decode("utf-8"))
-                result = engine.predict(payload)
+                result = engine._predict_admitted(payload)
                 self._send_json(200, result)
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
+            finally:
+                engine._admit.release()
 
     return Handler
 

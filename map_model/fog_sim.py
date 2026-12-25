@@ -187,11 +187,7 @@ def simulate_fog_of_war(
 def _pad_2d(arr: np.ndarray, pad_size: int = PAD_SIZE, value: int = 0) -> np.ndarray:
     h, w = arr.shape
     if h > pad_size or w > pad_size:
-        # Center-crop fallback if an unusual map exceeds pad_size
-        y0 = max(0, (h - pad_size) // 2)
-        x0 = max(0, (w - pad_size) // 2)
-        arr = arr[y0 : y0 + pad_size, x0 : x0 + pad_size]
-        h, w = arr.shape
+        raise ValueError(f"Array shape {h}x{w} exceeds pad_size={pad_size}.")
     py = pad_offset(h, pad_size)
     px = pad_offset(w, pad_size)
     out = np.full((pad_size, pad_size), value, dtype=arr.dtype)
@@ -202,10 +198,7 @@ def _pad_2d(arr: np.ndarray, pad_size: int = PAD_SIZE, value: int = 0) -> np.nda
 def _pad_3d(arr: np.ndarray, pad_size: int = PAD_SIZE, value: int = 0) -> np.ndarray:
     c, h, w = arr.shape
     if h > pad_size or w > pad_size:
-        y0 = max(0, (h - pad_size) // 2)
-        x0 = max(0, (w - pad_size) // 2)
-        arr = arr[:, y0 : y0 + pad_size, x0 : x0 + pad_size]
-        h, w = arr.shape[1], arr.shape[2]
+        raise ValueError(f"Array shape {h}x{w} exceeds pad_size={pad_size}.")
     py = pad_offset(h, pad_size)
     px = pad_offset(w, pad_size)
     out = np.full((c, pad_size, pad_size), value, dtype=arr.dtype)

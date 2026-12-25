@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .fog_sim import DSTMapDataset
-from .taxonomy import PAD_SIZE, TAXONOMY_HASH, get_shard_spec
+from .taxonomy import PAD_SIZE, TAXONOMY_HASH, TILE_VOCAB_SIZE, get_shard_spec
 from .unet import MapUNet, count_parameters
 
 DEFAULT_DATASET_DIR = Path(__file__).resolve().parent.parent / ".local" / "map_dataset"
@@ -252,8 +252,9 @@ def load_checkpoint(
         int(cfg["num_biomes"]) != len(spec.biomes)
         or int(cfg["num_pois"]) != len(spec.pois)
         or int(cfg["cont_channels"]) != 6 + len(spec.pois)
+        or int(cfg["tile_vocab_size"]) != TILE_VOCAB_SIZE
     ):
-        raise ValueError(f"Checkpoint {path} model_config channel counts mismatch {spec.shard!r}.")
+        raise ValueError(f"Checkpoint {path} model_config dimensions mismatch {spec.shard!r}.")
     model = MapUNet(
         cont_channels=int(cfg["cont_channels"]),
         num_biomes=int(cfg["num_biomes"]),

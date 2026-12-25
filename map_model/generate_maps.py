@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import fcntl
+import contextlib
 import glob
 import json
 import os
@@ -26,10 +26,41 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .parse_save import is_valid_map_file, parse_save_file, save_parsed_map
 from .taxonomy import TAXONOMY_HASH, get_shard_spec
+
+
+@contextlib.contextmanager
+def _host_port_lock() -> Iterator[None]:
+    """Cross-platform host-wide exclusive lock protecting shared LAN ports [11002..11017]."""
+    lock_path = Path(tempfile.gettempdir()) / "dst_mcp_mapgen_ports.lock"
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError(f"Another map generator already holds {lock_path}.") from exc
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"Another map generator already holds {lock_path}.") from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 DEFAULT_DST_MAC = Path.home() / (
     "Library/Application Support/Steam/steamapps/common/"
@@ -170,25 +201,34 @@ def generate_one_map(
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
-def write_splits(dataset_dir: Path, seed: int = 1337) -> Path:
-    """Create deterministic 90/5/5 train/val/test split manifests for valid shards."""
+def write_splits(
+    dataset_dir: Path,
+    seed: int = 1337,
+    required_shards: Sequence[str] = (),
+) -> Path:
+    """Create shard-independent deterministic 90/5/5 train/val/test split manifests."""
     splits: Dict[str, object] = {"taxonomy_hash": TAXONOMY_HASH}
-    rng = random.Random(seed)
     for shard in ("surface", "caves"):
         shard_dir = dataset_dir / shard
-        if not shard_dir.is_dir():
-            continue
-        files = sorted(
-            p.name
-            for p in shard_dir.glob("map_*.npz")
-            if is_valid_map_file(p, shard)
+        files = (
+            sorted(
+                p.name
+                for p in shard_dir.glob("map_*.npz")
+                if is_valid_map_file(p, shard)
+            )
+            if shard_dir.is_dir()
+            else []
         )
         if not files:
+            if shard in required_shards:
+                raise ValueError(f"Required shard {shard!r} has no valid maps in {shard_dir}.")
             continue
         if len(files) < 3:
             raise ValueError(
                 f"Shard {shard!r} has only {len(files)} valid maps; at least 3 required for train/val/test splits."
             )
+        # Shard-independent RNG so adding maps to one shard never shifts another shard's holdout
+        rng = random.Random(f"{seed}:{shard}")
         shuffled = list(files)
         rng.shuffle(shuffled)
         n = len(shuffled)
@@ -288,30 +328,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     count = 20 if args.smoke else args.count
+    if count < 3:
+        print(f"--count must be at least 3 (got {count}).", file=sys.stderr)
+        return 1
     workers = min(args.workers, count)
     dst_bin = resolve_dst_server_bin()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    lock_path = args.out_dir / ".generate.lock"
-    with open(lock_path, "w", encoding="utf-8") as lock_fh:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"Another map generator already holds {lock_path}.", file=sys.stderr)
-            return 1
+    try:
+        with _host_port_lock():
+            total_failed = 0
+            shards = ("surface", "caves") if args.shard == "both" else (args.shard,)
+            for shard in shards:
+                total_failed += generate_shard(dst_bin, args.out_dir, shard, count, workers)
 
-        total_failed = 0
-        shards = ("surface", "caves") if args.shard == "both" else (args.shard,)
-        for shard in shards:
-            total_failed += generate_shard(dst_bin, args.out_dir, shard, count, workers)
+            if total_failed > 0:
+                print(f"Generation incomplete: {total_failed} map(s) failed after retries.", file=sys.stderr)
+                return 1
 
-        if total_failed > 0:
-            print(f"Generation incomplete: {total_failed} map(s) failed after retries.", file=sys.stderr)
-            return 1
-
-        splits_path = write_splits(args.out_dir)
-        print(f"Wrote splits manifest to {splits_path}")
-        return 0
+            splits_path = write_splits(args.out_dir, required_shards=shards)
+            print(f"Wrote splits manifest to {splits_path}")
+            return 0
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

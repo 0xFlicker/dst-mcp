@@ -256,7 +256,7 @@ def _parse_tiles(map_body: str) -> Tuple[int, int, np.ndarray]:
 
 
 def _strip_nested_braces(record: str) -> str:
-    """Remove nested `{...}` subtables from a single entity record so only top-level fields remain."""
+    """Remove nested `{...}` subtables and quoted string contents from an entity record."""
     out: List[str] = []
     depth = 0
     in_str = False
@@ -269,13 +269,9 @@ def _strip_nested_braces(record: str) -> str:
                 esc = True
             elif ch == '"':
                 in_str = False
-            if depth == 0:
-                out.append(ch)
         else:
             if ch == '"':
                 in_str = True
-                if depth == 0:
-                    out.append(ch)
             elif ch == "{":
                 depth += 1
             elif ch == "}":
@@ -345,11 +341,25 @@ def parse_save_file(save_path: str | Path, shard: Optional[str] = None) -> Parse
         raise ValueError(f"Could not locate map_fn in save file: {save_path}")
     map_body = m_map.group(1)
 
-    if shard is None:
-        m_prefab = _RE_PREFAB.search(map_body)
-        if not m_prefab:
-            raise ValueError("Could not determine shard prefab from map_fn.")
-        shard = "caves" if m_prefab.group(1) == "cave" else "surface"
+    m_prefab = _RE_PREFAB.search(map_body)
+    if not m_prefab:
+        raise ValueError("Could not determine shard prefab from map_fn.")
+    prefab_name = m_prefab.group(1)
+    if prefab_name == "cave":
+        detected_shard = "caves"
+    elif prefab_name == "forest":
+        detected_shard = "surface"
+    else:
+        raise ValueError(f"Unsupported DST world prefab {prefab_name!r} in {save_path}")
+
+    if shard is not None:
+        expected = get_shard_spec(shard).shard
+        if expected != detected_shard:
+            raise ValueError(
+                f"Save file {save_path} has prefab {prefab_name!r} ({detected_shard}), "
+                f"which disagrees with requested shard {expected!r}."
+            )
+    shard = detected_shard
 
     spec = get_shard_spec(shard)
     width, height, tiles = _parse_tiles(map_body)

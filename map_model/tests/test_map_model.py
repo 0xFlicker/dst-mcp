@@ -69,14 +69,16 @@ class TestMapModel(unittest.TestCase):
         tablefunctions["ents_wormhole_fn"] = function()
         return {
           {x=120.5,data={teleporter={target=42,nested={x=999,z=999}}},z=-64.0},
-          {z=40.0,data={id=1},x=-80.0}
+          {z=40.0,data={id=1},label="fake x=80,z=80",x=-80.0}
         }
         end
         '''
         pois, _ = _parse_entities(lua_surface, 425, 425, get_shard_spec("surface"))
-        self.assertEqual(len(pois), 2, "must extract wormholes despite nested data={...} between x and z")
+        self.assertEqual(len(pois), 2, "must extract wormholes despite nested data={...} and quoted coords")
         expected_1 = world_to_tile(120.5, -64.0, 425, 425)
+        expected_2 = world_to_tile(-80.0, 40.0, 425, 425)
         self.assertEqual((int(pois[0, 2]), int(pois[0, 1])), expected_1)
+        self.assertEqual((int(pois[1, 2]), int(pois[1, 1])), expected_2)
 
         lua_caves = '''
         tablefunctions["ents_tentacle_pillar_fn"] = function()
@@ -151,6 +153,19 @@ class TestMapModel(unittest.TestCase):
             self.assertIsInstance(loaded, MapUNet)
             with self.assertRaises(ValueError):
                 load_checkpoint(ckpt, device="cpu", expected_shard="caves")
+            # Incompatible tile_vocab_size must be rejected
+            bad_model = MapUNet(
+                cont_channels=6 + len(SURFACE_POIS),
+                num_biomes=len(SURFACE_BIOMES),
+                num_pois=len(SURFACE_POIS),
+                tile_vocab_size=8,
+                channels=(8, 16, 32, 48, 64),
+                bottleneck_layers=1,
+            )
+            bad_ckpt = Path(td) / "bad_vocab.pt"
+            save_checkpoint(bad_ckpt, bad_model, "surface", 1, {"val_loss": 1.0})
+            with self.assertRaisesRegex(ValueError, "model_config dimensions mismatch"):
+                load_checkpoint(bad_ckpt, device="cpu", expected_shard="surface")
 
     def test_geodesic_sealed_wall_and_partial_detour(self) -> None:
         h, w = 80, 80
@@ -189,6 +204,19 @@ class TestMapModel(unittest.TestCase):
         self.assertEqual(len(ranked), 1)
         self.assertEqual(ranked[0]["index"], 0)
 
+        # 4. Long >600-tile U-shaped corridor must remain reachable (no 600-tile cutoff)
+        u_pass = np.ones((3, 360), dtype=np.uint8)
+        u_pass[1, :359] = 0
+        u_dist = compute_geodesic_distance(u_pass, np.zeros_like(u_pass), (0, 0))
+        self.assertTrue(math.isfinite(float(u_dist[2, 0])), "long reachable U-corridor must not be cut off")
+        self.assertGreater(float(u_dist[2, 0]), 700.0)
+
+        # 5. Out-of-bounds frontier must be rejected rather than clamped onto edge
+        ranked_oob = rank_frontiers_for_target(
+            prob, fog, dist_sealed, (20, 20), [{"x": 99999.0, "z": 99999.0}], width=w, height=h
+        )
+        self.assertEqual(ranked_oob, [])
+
         peaks = extract_top_peaks(prob, fog, width=w, height=h, top_k=2)
         self.assertEqual(len(peaks), 1)
         self.assertGreater(peaks[0]["probability"], 0.85)
@@ -211,10 +239,29 @@ class TestMapModel(unittest.TestCase):
             )
             save_checkpoint(Path(td) / "surface_unet.pt", model, "surface", 1, {"val_loss": 1.0})
             eng = MapPredictionEngine(model_dir=Path(td), device="cpu")
-            with self.assertRaises(ValueError):
-                eng.predict({"shard": "surface", "frontiers": [{"x": 0, "z": 0}] * (MAX_FRONTIERS + 1)})
-            with self.assertRaises(ValueError):
-                eng.predict({"shard": "surface", "targets": ["grass"] * (MAX_TARGETS + 1)})
+            with self.assertRaisesRegex(ValueError, "frontiers must be a list"):
+                eng.predict({
+                    "shard": "surface",
+                    "revealed_tiles": [],
+                    "witnessed_pois": [],
+                    "frontiers": [{"x": 0, "z": 0}] * (MAX_FRONTIERS + 1),
+                })
+            with self.assertRaisesRegex(ValueError, "targets must be a list"):
+                eng.predict({
+                    "shard": "surface",
+                    "revealed_tiles": [],
+                    "witnessed_pois": [],
+                    "targets": ["grass"] * (MAX_TARGETS + 1),
+                })
+            # Boundary-value valid request succeeds
+            ok = eng.predict({
+                "shard": "surface",
+                "revealed_tiles": [[256, 256, 6, 1, 0]],
+                "witnessed_pois": [],
+                "frontiers": [{"x": 0, "z": 0, "heading_x": 1.0, "heading_z": 0.0}],
+                "targets": ["grass"],
+            })
+            self.assertIn("grass", ok["predictions"])
 
 
 if __name__ == "__main__":

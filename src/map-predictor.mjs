@@ -41,7 +41,8 @@ function detectGridSize(terrain) {
 const FIND_POI_SPECS = {
   surface: {
     poi_pigking: { channel: 'poi_pigking', prefabs: ['pigking'], aliases: ['pig_king', 'pig king', 'pigking'] },
-    biome_pig_king: { channel: 'biome_pig_king', prefabs: ['pigking', 'statueglommer'], terrainTypes: ['DECIDUOUS'], aliases: ['pig_king_biome', 'pig king biome'] },
+    // Require distinctive Pig King biome landmarks (never generic DECIDUOUS, which also occurs in For a nice walk)
+    biome_pig_king: { channel: 'biome_pig_king', prefabs: ['pigking', 'statueglommer'], aliases: ['pig_king_biome', 'pig king biome'] },
     poi_pighouse: { channel: 'poi_pighouse', prefabs: ['pighouse'], aliases: ['pighouse', 'pig_house', 'pig_houses', 'pig houses', 'pigskin'] },
     poi_pigtorch: { channel: 'poi_pigtorch', prefabs: ['pigtorch'], aliases: ['pigtorch', 'pig_torch', 'pig torch'] },
     poi_grass: { channel: 'poi_grass', prefabs: ['grass'], aliases: ['grass', 'cutgrass'] },
@@ -56,17 +57,11 @@ const FIND_POI_SPECS = {
     poi_spiderden: { channel: 'poi_spiderden', prefabs: ['spiderden'], aliases: ['spider', 'spiders', 'silk', 'spiderden'] },
     poi_tallbirdnest: { channel: 'poi_tallbirdnest', prefabs: ['tallbirdnest'], aliases: ['tallbird', 'tallbirdnest'] },
     poi_beehive: { channel: 'poi_beehive', prefabs: ['beehive', 'wasphive'], aliases: ['bees', 'beehive'] },
-    poi_walrus_camp: { channel: 'poi_walrus_camp', prefabs: ['walrus_camp'], aliases: ['walrus', 'mactusk', 'walrus_camp'] },
     poi_cave_entrance: { channel: 'poi_cave_entrance', prefabs: ['cave_entrance', 'cave_entrance_open'], aliases: ['sinkhole', 'cave_entrance'] },
     poi_wormhole: { channel: 'poi_wormhole', prefabs: ['wormhole'], aliases: ['wormhole'] },
-    poi_clockworks: { channel: 'poi_clockworks', prefabs: ['bishop', 'knight', 'rook', 'sculpture_rook', 'sculpture_bishop', 'sculpture_knight'], aliases: ['clockworks', 'gears'] },
-    poi_moonbase: { channel: 'poi_moonbase', prefabs: ['moonbase'], aliases: ['moonstone', 'moonbase'] },
-    poi_glommer: { channel: 'poi_glommer', prefabs: ['statueglommer'], aliases: ['glommer', 'statueglommer'] },
-    poi_dragonfly: { channel: 'poi_dragonfly', prefabs: ['dragonfly_spawner', 'lava_pond'], aliases: ['dragonfly', 'dragonfly_spawner'] },
-    poi_oasis: { channel: 'poi_oasis', prefabs: ['oasislake'], aliases: ['oasis', 'oasislake'] },
+    poi_clockworks: { channel: 'poi_clockworks', prefabs: ['bishop', 'knight', 'rook'], aliases: ['clockworks', 'gears'] },
     poi_cactus: { channel: 'poi_cactus', prefabs: ['cactus', 'oasis_cactus'], aliases: ['cactus'] },
     poi_gravestone: { channel: 'poi_gravestone', prefabs: ['gravestone', 'mound'], aliases: ['gravestone'] },
-    poi_resurrectionstone: { channel: 'poi_resurrectionstone', prefabs: ['resurrectionstone'], aliases: ['touchstone', 'resurrectionstone'] },
     biome_forest: { channel: 'biome_forest', prefabs: [], terrainTypes: ['FOREST'], aliases: ['forest', 'livinglog'] },
   },
   caves: {
@@ -144,19 +139,42 @@ export class RevealedTileMap {
   _world(worldKey) {
     let w = this.worlds.get(worldKey);
     if (!w) {
-      w = { gridSize: DEFAULT_ODD_GRID, tiles: new Map(), pois: new Map() };
+      w = { gridSize: DEFAULT_ODD_GRID, parityLocked: false, revision: 0, tiles: new Map(), pois: new Map() };
       this.worlds.set(worldKey, w);
       while (this.worlds.size > 8) this.worlds.delete(this.worlds.keys().next().value);
     }
     return w;
   }
 
+  _reindexWorld(w, newGridSize) {
+    const nextTiles = new Map();
+    for (const rec of w.tiles.values()) {
+      const [tx, ty] = worldToTile(rec.x, rec.z, newGridSize, newGridSize);
+      if (tx < 0 || tx >= newGridSize || ty < 0 || ty >= newGridSize) continue;
+      nextTiles.set(`${tx}:${ty}`, { ...rec, tx, ty });
+    }
+    const nextPois = new Map();
+    for (const rec of w.pois.values()) {
+      const [tx, ty] = worldToTile(rec.x, rec.z, newGridSize, newGridSize);
+      if (tx < 0 || tx >= newGridSize || ty < 0 || ty >= newGridSize) continue;
+      nextPois.set(`${rec.prefab}:${tx}:${ty}`, { ...rec, tx, ty });
+    }
+    w.gridSize = newGridSize;
+    w.tiles = nextTiles;
+    w.pois = nextPois;
+    w.revision += 1;
+  }
+
   observe(worldKey, observation, navigation) {
     if (!worldKey || !observation || observation.lifecycle !== 'in_game' || observation.observation_failed) return;
     const w = this._world(worldKey);
     const detected = detectGridSize(observation.terrain);
-    if (detected && w.tiles.size === 0) w.gridSize = detected;
+    if (detected && !w.parityLocked) {
+      w.parityLocked = true;
+      if (detected !== w.gridSize) this._reindexWorld(w, detected);
+    }
     const gs = w.gridSize;
+    let changed = false;
 
     const addSample = sample => {
       if (!validPoint(sample)) return;
@@ -166,7 +184,11 @@ export class RevealedTileMap {
       const tile = Number.isInteger(sample.tile) ? sample.tile : 0;
       const passable = typeof sample.passable === 'boolean' ? (sample.passable ? 1 : 0) : null;
       const road = sample.road === true ? 1 : 0;
-      w.tiles.set(key, [tx, ty, tile, passable, road]);
+      const prev = w.tiles.get(key);
+      if (!prev || prev.tile !== tile || prev.passable !== passable || prev.road !== road) {
+        w.tiles.set(key, { x: sample.x, z: sample.z, tx, ty, tile, passable, road });
+        changed = true;
+      }
     };
     if (Array.isArray(observation.map_samples)) observation.map_samples.forEach(addSample);
     if (observation.terrain) addSample(observation.terrain);
@@ -178,12 +200,17 @@ export class RevealedTileMap {
       if (!validPoint(item) || typeof item.prefab !== 'string' || !item.prefab) return;
       const [tx, ty] = worldToTile(item.x, item.z, gs, gs);
       if (tx < 0 || tx >= gs || ty < 0 || ty >= gs) return;
-      w.pois.set(`${item.prefab}:${tx}:${ty}`, [tx, ty, item.prefab]);
+      const key = `${item.prefab}:${tx}:${ty}`;
+      if (!w.pois.has(key)) {
+        w.pois.set(key, { x: item.x, z: item.z, tx, ty, prefab: item.prefab });
+        changed = true;
+      }
     };
     if (Array.isArray(observation.structures)) observation.structures.forEach(addPoi);
     if (Array.isArray(observation.targets)) observation.targets.forEach(addPoi);
     if (Array.isArray(navigation?.structures)) navigation.structures.forEach(addPoi);
     if (Array.isArray(navigation?.resources)) navigation.resources.forEach(addPoi);
+    if (changed) w.revision += 1;
   }
 
   exportForWorld(worldKey) {
@@ -192,8 +219,8 @@ export class RevealedTileMap {
     return {
       width: Math.min(w.gridSize, MAX_GRID_SIZE),
       height: Math.min(w.gridSize, MAX_GRID_SIZE),
-      revealed_tiles: [...w.tiles.values()],
-      witnessed_pois: [...w.pois.values()],
+      revealed_tiles: [...w.tiles.values()].map(r => [r.tx, r.ty, r.tile, r.passable, r.road]),
+      witnessed_pois: [...w.pois.values()].map(r => [r.tx, r.ty, r.prefab]),
     };
   }
 
@@ -201,8 +228,12 @@ export class RevealedTileMap {
     return this.worlds.get(worldKey)?.tiles.size ?? 0;
   }
 
-  poiSize(worldKey) {
-    return this.worlds.get(worldKey)?.pois.size ?? 0;
+  revision(worldKey) {
+    return this.worlds.get(worldKey)?.revision ?? 0;
+  }
+
+  gridSize(worldKey) {
+    return this.worlds.get(worldKey)?.gridSize ?? DEFAULT_ODD_GRID;
   }
 }
 
@@ -232,8 +263,14 @@ export function lookupFrontierBonus(prediction, candidate) {
 
 function frontierFingerprint(frontiers) {
   if (!Array.isArray(frontiers) || !frontiers.length) return '0';
-  const sample = frontiers.slice(0, 12).map(f => `${Math.round(f.x / 4)},${Math.round(f.z / 4)}`).join(';');
-  return `${frontiers.length}:${sample}`;
+  return frontiers
+    .slice(0, 512)
+    .map(f => {
+      const hx = Number.isFinite(f.heading_x) ? Math.round(f.heading_x * 100) : '';
+      const hz = Number.isFinite(f.heading_z) ? Math.round(f.heading_z * 100) : '';
+      return `${Math.round(f.x * 10)},${Math.round(f.z * 10)},${hx},${hz}`;
+    })
+    .join(';');
 }
 
 export class MapPredictorClient {
@@ -254,11 +291,10 @@ export class MapPredictorClient {
   }
 
   _cacheKey(worldKey, target, player, frontiers) {
-    const px = Math.floor((player?.x ?? 0) / 16);
-    const pz = Math.floor((player?.z ?? 0) / 16);
-    const tileBucket = Math.floor(this.tileMap.size(worldKey) / 16);
-    const poiBucket = this.tileMap.poiSize(worldKey);
-    return `${worldKey}|${target}|${px}:${pz}|${tileBucket}|${poiBucket}|${frontierFingerprint(frontiers)}`;
+    const gs = this.tileMap.gridSize(worldKey);
+    const [ptx, pty] = validPoint(player) ? worldToTile(player.x, player.z, gs, gs) : [-1, -1];
+    const rev = this.tileMap.revision(worldKey);
+    return `${worldKey}|${target}|${ptx}:${pty}|r${rev}|${frontierFingerprint(frontiers)}`;
   }
 
   getCached(worldKey, target, { player, frontiers, maxAgeMs = CACHE_TTL_MS } = {}) {
@@ -346,7 +382,9 @@ export class MapPredictorClient {
         this.lastFailureAt = this.now();
       })
       .finally(() => {
-        if (this.inflightKey.get(slot) === ck) this.inflightKey.delete(slot);
+        if (this.seqBySlot.get(slot) === seq && this.inflightKey.get(slot) === ck) {
+          this.inflightKey.delete(slot);
+        }
       });
   }
 }

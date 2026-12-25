@@ -25,6 +25,14 @@ test('RevealedTileMap tracks uncapped revealed tiles and detects odd/even tile p
   assert.equal(exported.width, 511);
   assert.equal(exported.revealed_tiles.length, 2500);
   assert.equal(exported.witnessed_pois.length, 2);
+
+  // Late even tile_center parity detection must reindex earlier samples to 512
+  const evenKey = JSON.stringify(['w_even', 'caves']);
+  map.observe(evenKey, { lifecycle: 'in_game', map_samples: [{ x: 0, z: 0, tile: 17, passable: true }] });
+  map.observe(evenKey, { lifecycle: 'in_game', terrain: { x: 0, z: 0, tile: 17, passable: true, tile_center: { x: 0, z: 0 } } });
+  const evenExport = map.exportForWorld(evenKey);
+  assert.equal(evenExport.width, 512);
+  assert.deepEqual(evenExport.revealed_tiles[0].slice(0, 2), [256, 256]);
 });
 
 test('targetForGoal and resolveFindPoiSpec validate shard-specific aliases and reject invalid targets', () => {
@@ -78,6 +86,14 @@ test('MapPredictorClient handles offline errors, changed frontiers, and out-of-o
   const cachedB = client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers: fB });
   assert.equal(cachedB?.ranked_frontiers[0].x, -20, 'newer response must win over out-of-order older response');
   assert.equal(client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers: fA }), null, 'changed frontiers invalidate cache');
+
+  // Changing frontier #13 must invalidate cache key too (all frontiers fingerprinted)
+  const many1 = Array.from({ length: 14 }, (_, i) => ({ x: i * 8, z: 0 }));
+  const many2 = many1.map((f, i) => (i === 13 ? { x: 300, z: 0 } : f));
+  assert.notEqual(
+    client._cacheKey(worldKey, 'poi_pigking', { x: 0, z: 0 }, many1),
+    client._cacheKey(worldKey, 'poi_pigking', { x: 0, z: 0 }, many2),
+  );
 
   // Offline failure must clear stale cache
   clock += 20_000;
@@ -134,9 +150,15 @@ test('survival planner steers find_poi accurately, rejects invalid targets, and 
   // Invalid target `poi_` must be blocked even when arbitrary structures are visible
   assert.equal(planSurvival(doneObs, { type: 'find_poi', target: 'poi_' }, memory).status, 'blocked');
 
-  // Biome target succeeds on matching revealed terrain
-  const biomeObs = { ...baseObs, terrain: { x: 0, z: 0, tile: 30, terrain_type: 'DECIDUOUS', terrain_class: 'forest', passable: true } };
-  assert.equal(planSurvival(biomeObs, { type: 'find_poi', target: 'pig_king_biome' }, memory).status, 'succeeded');
+  // Ambiguous DECIDUOUS turf alone must NOT complete pig_king_biome (requires pigking or statueglommer)
+  const decObs = { ...baseObs, terrain: { x: 0, z: 0, tile: 30, terrain_type: 'DECIDUOUS', terrain_class: 'forest', passable: true } };
+  assert.notEqual(planSurvival(decObs, { type: 'find_poi', target: 'pig_king_biome' }, memory).status, 'succeeded');
+  const glommerObs = { ...decObs, structures: [{ target_id: '77', prefab: 'statueglommer', x: 8, z: 4 }] };
+  assert.equal(planSurvival(glommerObs, { type: 'find_poi', target: 'pig_king_biome' }, memory).status, 'succeeded');
+
+  // Unambiguous swamp biome still succeeds on MARSH terrain
+  const swampObs = { ...baseObs, terrain: { x: 0, z: 0, tile: 8, terrain_type: 'MARSH', terrain_class: 'marsh', passable: true } };
+  assert.equal(planSurvival(swampObs, { type: 'find_poi', target: 'swamp' }, memory).status, 'succeeded');
 
   // Competing food deficit must NOT be steered by an unrelated pig_king prediction
   const hungryObs = {

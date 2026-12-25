@@ -27,7 +27,7 @@ def compute_geodesic_distance(
     passable: np.ndarray,
     roads: np.ndarray,
     start_yx: Tuple[int, int],
-    max_dist: float = 600.0,
+    max_dist: Optional[float] = None,
     return_prev: bool = False,
 ):
     """Exact 1:1 8-connected Dijkstra over revealed passable tiles (road bonus 1.3x).
@@ -63,7 +63,7 @@ def compute_geodesic_distance(
 
     while heap:
         d, y, x = heapq.heappop(heap)
-        if d > dist[y, x] or d > max_dist:
+        if d > dist[y, x] or (max_dist is not None and d > max_dist):
             continue
         for dy, dx, base_cost in nbrs:
             ny, nx = y + dy, x + dx
@@ -197,8 +197,9 @@ def rank_frontiers_for_target(
         fx_w = float(f.get("x", 0.0))
         fz_w = float(f.get("z", 0.0))
         ftx, fty = world_to_tile(fx_w, fz_w, width, height)
-        ftx_c = min(max(0, ftx), w - 1)
-        fty_c = min(max(0, fty), h - 1)
+        if not (0 <= ftx < w and 0 <= fty < h):
+            continue
+        ftx_c, fty_c = ftx, fty
 
         # Strictly require walkable geodesic reachability on revealed terrain
         d_geo = float(geodesic_dist[fty_c, ftx_c])

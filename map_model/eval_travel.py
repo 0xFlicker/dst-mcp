@@ -193,11 +193,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 paired_unet.append(d_u)
         mb = float(np.mean(paired_base)) if paired_base else float("nan")
         mu = float(np.mean(paired_unet)) if paired_unet else float("nan")
-        saving = (1.0 - mu / mb) * 100.0 if (mb > 0 and math.isfinite(mu)) else 0.0
+        saving_str = (
+            f"{(1.0 - mu / mb) * 100.0:+.1f}%"
+            if (paired_base and math.isfinite(mb) and mb > 0 and math.isfinite(mu))
+            else "N/A"
+        )
         print(
             f"  {poi:22s} | eligible={eligible:2d} | paired={len(paired_base):2d} "
             f"| base={mb:6.1f}t ({base_ok}/{eligible}) "
-            f"| UNet={mu:6.1f}t ({unet_ok}/{eligible}) | paired saved: {saving:+.1f}%"
+            f"| UNet={mu:6.1f}t ({unet_ok}/{eligible}) | paired saved: {saving_str}"
         )
     return 0
 
