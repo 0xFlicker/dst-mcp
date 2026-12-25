@@ -139,11 +139,18 @@ const FIND_POI_SPECS = {
   },
 };
 
-export function resolveFindPoiSpec(shard, query, watchedPrefabs = null) {
+export function resolveFindPoiSpec(shard, query, watchedPrefabs = null, explicitCustomPrefabs = null) {
   if (!shard || !Object.hasOwn(FIND_POI_SPECS, shard) || typeof query !== 'string') return null;
   const raw = query.trim().toLowerCase();
   if (!raw) return null;
   const specs = FIND_POI_SPECS[shard];
+  // If the user explicitly watched a concrete prefab ID (e.g. "meat"), honor the exact
+  // prefab unless an existing spec already owns that exact prefab in its prefabs list.
+  if (Array.isArray(explicitCustomPrefabs) && /^[a-z0-9_]{1,128}$/.test(raw) && explicitCustomPrefabs.includes(raw)) {
+    const ownedSpec = Object.values(specs).find(s => s.prefabs?.includes(raw));
+    if (ownedSpec) return ownedSpec;
+    return { channel: null, prefabs: [raw], requiresWatch: true, customPrefab: true };
+  }
   if (Object.hasOwn(specs, raw)) return specs[raw];
   const normSpace = raw.replace(/[-_]+/g, ' ').trim();
   const normUnder = normSpace.replace(/\s+/g, '_');
@@ -160,10 +167,10 @@ export function resolveFindPoiSpec(shard, query, watchedPrefabs = null) {
   return null;
 }
 
-export function targetForGoal(shard, goal, fallbackNeed) {
+export function targetForGoal(shard, goal, fallbackNeed, explicitCustomPrefabs = null) {
   if (!shard || !['surface', 'caves'].includes(shard)) return null;
   if (goal?.type === 'find_poi' && typeof goal.target === 'string') {
-    const spec = resolveFindPoiSpec(shard, goal.target);
+    const spec = resolveFindPoiSpec(shard, goal.target, null, explicitCustomPrefabs);
     return spec?.channel ? { target: spec.channel, need: goal.target.trim() } : null;
   }
   if (goal?.type === 'scout' && typeof goal.prefab === 'string') {

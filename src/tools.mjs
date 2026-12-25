@@ -50,7 +50,7 @@ const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('labyrinth'), x: coordinate.optional(), z: coordinate.optional() })
     .refine(g => (g.x === undefined) === (g.z === undefined), 'Provide both coordinates or neither.')
     .describe('Scout connected brick branches for the Guardian. Provide x and z together to reach a specific revealed lane or narrow connector instead. Check light and footing on each step.'),
-  z.object({ type: z.literal('find_poi'), target: z.string().trim().min(1).max(64)
+  z.object({ type: z.literal('find_poi'), target: z.string().trim().min(1).max(128)
     .describe('Biome/POI alias (e.g. pig_king, pig_king_biome, glommer, moonbase, oasis, dragonfly, pighouse, gold_rocks, light_bulbs, mud_biome, glowberries, the_ruins, ancient_altar, ancient_guardian) or any prefab added via dst_watch_pois (e.g. chester_eyebone).') }),
 ]);
 
@@ -298,6 +298,7 @@ export function createMcp(bridge) {
     const memory = {
       ...createSurvivalMemory(view, goal, bridge.tasks.navigation, orders),
       poi_watch: bridge.activePoiWatch(view.world?.shard),
+      poi_watch_custom: bridge.explicitCustomPoiWatch(),
     };
     const plan = planSurvival(view, goal, memory);
     const destination = plan.command?.verb === 'move_to' ? plan.command.args

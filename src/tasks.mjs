@@ -151,7 +151,8 @@ export class SurvivalTasks {
     const job = this.active;
     if (!job) return;
     const shard = b.observation?.world?.shard;
-    const predSpec = targetForGoal(shard, job.goal);
+    const poiWatchCustom = typeof b.explicitCustomPoiWatch === 'function' ? b.explicitCustomPoiWatch() : [];
+    const predSpec = targetForGoal(shard, job.goal, undefined, poiWatchCustom);
     if (predSpec && this.navigationKey) {
       this.mapPredictor.refreshAsync({
         worldKey: this.navigationKey,
@@ -169,7 +170,7 @@ export class SurvivalTasks {
       : null;
     const mapPrediction = cachedPred ? { target: predSpec.target, need: predSpec.need, prediction: cachedPred } : null;
     const poiWatch = typeof b.activePoiWatch === 'function' ? b.activePoiWatch(shard) : [];
-    job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock(), map_prediction: mapPrediction, poi_watch: poiWatch };
+    job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock(), map_prediction: mapPrediction, poi_watch: poiWatch, poi_watch_custom: poiWatchCustom };
     if (job.session === b.session && b.lifecycle === 'in_game' && !b.observation.observation_failed
       && job.goal.type === 'craft' && Array.isArray(b.observation.recipe_watch) && !b.observation.recipes?.[job.goal.recipe]
       && !b.observation.recipe_watch.includes(job.goal.recipe)) return;

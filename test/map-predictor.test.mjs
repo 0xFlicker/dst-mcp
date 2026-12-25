@@ -255,11 +255,71 @@ test('dst_watch_pois MCP tool manages dynamic poi_watch defaults, overrides, exc
     const exported = bridge.tasks.mapPredictor.tileMap.exportForWorld(JSON.stringify(['w-poi', 'surface']));
     assert.ok(exported.witnessed_pois.some(([, , prefab]) => prefab === 'statueglommer'));
 
-    // 4. Replace & reset
+    // 4. Replace & reset + atomic capacity validation + active-goal priority + explicit custom alias precedence + 128-char boundary
     const replaced = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'replace', prefabs: ['statueglommer'] } });
     assert.deepEqual(replaced.structuredContent.active_watch, ['statueglommer']);
+
+    // Atomic capacity validation: adding beyond 64 must fail without mutating state
+    const full64 = Array.from({ length: 64 }, (_, i) => `custom_poi_${i}`);
+    const rep64 = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'replace', prefabs: full64 } });
+    assert.ok(!rep64.isError);
+    assert.equal(rep64.structuredContent.active_watch.length, 64);
+    const overCap = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'add', prefabs: ['one_too_many'] } });
+    assert.equal(overCap.isError, true);
+    assert.match(overCap.structuredContent.error, /capacity exceeded/);
+
+    // Active find_poi goal prefabs are prioritized ahead of background watches so they are never truncated
+    bridge.tasks.active = { goal: { type: 'find_poi', target: 'moonbase' } };
+    const activeWithGoal = bridge.activePoiWatch('surface');
+    assert.equal(activeWithGoal.length, 64);
+    assert.equal(activeWithGoal[0], 'moonbase');
+    bridge.tasks.active = null;
+
+    // Reset restores defaults
     const reset = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'reset' } });
     assert.deepEqual(reset.structuredContent.active_watch, [...DEFAULT_POI_WATCH.surface]);
+
+    // Explicitly watched prefab "meat" resolves to exact prefab "meat", not poi_beefalo alias
+    const meatAdded = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'add', prefabs: ['meat'] } });
+    assert.ok(!meatAdded.isError);
+    const meatSpec = resolveFindPoiSpec('surface', 'meat', bridge.activePoiWatch('surface'), bridge.explicitCustomPoiWatch());
+    assert.deepEqual(meatSpec?.prefabs, ['meat']);
+    assert.equal(meatSpec?.customPrefab, true);
+
+    // Delayed Lua ack: custom prefab in memory.poi_watch but not yet in observation.poi_watch waits cleanly instead of failing
+    const delayedObs = {
+      lifecycle: 'in_game',
+      world: { id: 'w-delay', shard: 'surface', day: 1, time: 0.2, phase: 'day', time_to_night: 300 },
+      player: { x: 0, z: 0, busy: false, in_light: true, health: { current: 150, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 } },
+      inventory: { free_slots: 10, counts: { torch: 1, berries: 6 }, items: [{ item_id: '1', prefab: 'torch', count: 1, equipslot: 'hands', fuel_percent: 0.9 }, { item_id: '2', prefab: 'berries', count: 6, can_eat: true, hunger: 12.5 }], equipped: {} },
+      adapter: { version: '0.19.68', capabilities: ['poi_watch'] },
+      poi_watch: ['statueglommer'], // does not include mandrake_planted yet
+      watched_pois: [],
+      fog_frontiers: [{ x: 20, z: 0, tile: 6, terrain_type: 'GRASS', terrain_class: 'grassland', passable: true, approach_x: 20, approach_z: 0 }],
+    };
+    const delayMem = {
+      ...createSurvivalMemory(delayedObs, { type: 'find_poi', target: 'mandrake_planted' }, observeNavigation(createNavigation(), delayedObs)),
+      poi_watch: ['statueglommer', 'mandrake_planted'],
+      poi_watch_custom: ['mandrake_planted'],
+    };
+    const waitingPlan = planSurvival(delayedObs, { type: 'find_poi', target: 'mandrake_planted' }, delayMem);
+    assert.equal(waitingPlan.status, 'waiting');
+    assert.match(waitingPlan.reason, /acknowledge updated poi_watch/);
+    const ackedObs = { ...delayedObs, poi_watch: ['statueglommer', 'mandrake_planted'] };
+    const activePlan = planSurvival(ackedObs, { type: 'find_poi', target: 'mandrake_planted' }, delayMem);
+    assert.equal(activePlan.command?.verb, 'move_to');
+
+    // 128-character prefab ID is accepted by both dst_watch_pois and find_poi MCP schema (129 rejected)
+    const id128 = 'a'.repeat(128);
+    const id129 = 'a'.repeat(129);
+    await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'reset' } });
+    const w128 = await client.callTool({ name: 'dst_watch_pois', arguments: { mode: 'add', prefabs: [id128] } });
+    assert.ok(!w128.isError);
+    const plan128 = await client.callTool({ name: 'dst_plan', arguments: { goal: { type: 'find_poi', target: id128 } } });
+    assert.ok(!(plan128.content?.[0]?.text ?? '').includes('too_big'));
+    const plan129 = await client.callTool({ name: 'dst_plan', arguments: { goal: { type: 'find_poi', target: id129 } } });
+    assert.equal(plan129.isError, true);
+    assert.match(plan129.content?.[0]?.text ?? '', /<=128|too_big|Too big|Input validation error/i);
   } finally {
     await client.close();
     await server.close();

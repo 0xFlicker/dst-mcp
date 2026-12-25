@@ -67,18 +67,29 @@ export class GameBridge {
     }
   }
 
-  activePoiWatch(shard = this.observation?.world?.shard) {
+  explicitCustomPoiWatch() {
+    return this.poiWatch.replaced ? [...this.poiWatch.replaced] : [...this.poiWatch.added];
+  }
+
+  _configuredPoiWatch(shard, state = this.poiWatch) {
     const defaults = shard && Object.hasOwn(DEFAULT_POI_WATCH, shard) ? DEFAULT_POI_WATCH[shard] : [];
-    const base = this.poiWatch.replaced ? [...this.poiWatch.replaced] : [...defaults];
-    const combined = new Set(base.filter(p => !this.poiWatch.removed.has(p)));
-    for (const p of this.poiWatch.added) combined.add(p);
-    // Automatically include prefabs needed by an active find_poi task
+    const base = state.replaced ? [...state.replaced] : [...defaults];
+    const combined = new Set(base.filter(p => !state.removed.has(p)));
+    for (const p of state.added) combined.add(p);
+    return [...combined];
+  }
+
+  activePoiWatch(shard = this.observation?.world?.shard) {
+    const configured = this._configuredPoiWatch(shard);
+    const prioritized = new Set();
+    // Prioritize prefabs required by an active find_poi task so they are never evicted by the 64-entry cap
     const activeGoal = this.tasks.active?.goal;
     if (activeGoal?.type === 'find_poi' && typeof activeGoal.target === 'string') {
-      const spec = resolveFindPoiSpec(shard, activeGoal.target, [...combined]);
-      if (spec?.prefabs) for (const p of spec.prefabs) combined.add(p);
+      const spec = resolveFindPoiSpec(shard, activeGoal.target, configured, this.explicitCustomPoiWatch());
+      if (spec?.prefabs) for (const p of spec.prefabs) prioritized.add(p);
     }
-    return [...combined].slice(0, 64);
+    for (const p of configured) prioritized.add(p);
+    return [...prioritized].slice(0, 64);
   }
 
   updatePoiWatch({ mode = 'get', prefabs = [], shard } = {}) {
@@ -89,29 +100,43 @@ export class GameBridge {
       }
       if (!clean.includes(p)) clean.push(p);
     }
+    // Apply mutations to a candidate state first and enforce the 64-entry cap atomically
+    const next = {
+      added: new Set(this.poiWatch.added),
+      removed: new Set(this.poiWatch.removed),
+      replaced: this.poiWatch.replaced ? new Set(this.poiWatch.replaced) : null,
+    };
     if (mode === 'replace') {
-      if (clean.length > 64) throw new Error('poi_watch supports at most 64 prefabs.');
-      this.poiWatch.replaced = new Set(clean);
-      this.poiWatch.added.clear();
-      this.poiWatch.removed.clear();
+      next.replaced = new Set(clean);
+      next.added.clear();
+      next.removed.clear();
     } else if (mode === 'add') {
       for (const p of clean) {
-        this.poiWatch.removed.delete(p);
-        if (this.poiWatch.replaced) this.poiWatch.replaced.add(p);
-        else this.poiWatch.added.add(p);
+        next.removed.delete(p);
+        if (next.replaced) next.replaced.add(p);
+        else next.added.add(p);
       }
     } else if (mode === 'remove') {
       for (const p of clean) {
-        this.poiWatch.added.delete(p);
-        if (this.poiWatch.replaced) this.poiWatch.replaced.delete(p);
-        else this.poiWatch.removed.add(p);
+        next.added.delete(p);
+        if (next.replaced) next.replaced.delete(p);
+        else next.removed.add(p);
       }
     } else if (mode === 'reset') {
-      this.poiWatch.replaced = null;
-      this.poiWatch.added.clear();
-      this.poiWatch.removed.clear();
+      next.replaced = null;
+      next.added.clear();
+      next.removed.clear();
     } else if (mode !== 'get') {
       throw new Error(`Unsupported poi_watch mode: ${mode}`);
+    }
+    if (mode !== 'get') {
+      for (const checkShard of ['surface', 'caves']) {
+        const count = this._configuredPoiWatch(checkShard, next).length;
+        if (count > 64) {
+          throw new Error(`poi_watch capacity exceeded (${count}/64 on ${checkShard}); remove entries or use mode="replace" before adding more.`);
+        }
+      }
+      this.poiWatch = next;
     }
     const chosenShard = shard ?? this.observation?.world?.shard ?? null;
     const activeWatch = this.activePoiWatch(chosenShard);

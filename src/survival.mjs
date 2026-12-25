@@ -2989,13 +2989,21 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (surveyed >= goal.regions) return { status: 'succeeded', reason: `Wilson has walked through ${surveyed} distinct surface regions.` };
     goalPlan = () => explore(`Explore fresh surface ground (${surveyed} of ${goal.regions} regions walked).`);
   } else if (goal.type === 'find_poi') {
-    const watchedList = Array.isArray(observation.poi_watch) ? observation.poi_watch
-      : Array.isArray(memory.poi_watch) ? memory.poi_watch : [];
-    const spec = resolveFindPoiSpec(observation.world?.shard, goal.target, watchedList);
+    const configuredWatch = Array.isArray(memory.poi_watch) ? memory.poi_watch : [];
+    const observedWatch = Array.isArray(observation.poi_watch) ? observation.poi_watch : null;
+    const watchedList = [...new Set([...configuredWatch, ...(observedWatch ?? [])])];
+    const explicitCustom = Array.isArray(memory.poi_watch_custom) ? memory.poi_watch_custom : [];
+    const spec = resolveFindPoiSpec(observation.world?.shard, goal.target, watchedList, explicitCustom);
     if (!spec) return blocked(`Unsupported find_poi target ${JSON.stringify(goal.target)} for shard ${observation.world?.shard ?? 'unknown'}. Call dst_watch_pois to add custom prefabs dynamically.`);
-    if (spec.requiresWatch && Array.isArray(observation.adapter?.capabilities)
-      && !observation.adapter.capabilities.includes('poi_watch')) {
+    const adapterSupportsWatch = Array.isArray(observation.adapter?.capabilities)
+      ? observation.adapter.capabilities.includes('poi_watch')
+      : null;
+    if (spec.requiresWatch && adapterSupportsWatch === false) {
       return blocked(`Target ${goal.target} requires mod adapter poi_watch support (>= 0.19.68). Run npm run install:mod and restart DST.`);
+    }
+    if (spec.requiresWatch && observedWatch !== null && spec.prefabs?.length
+      && spec.prefabs.some(p => !observedWatch.includes(p))) {
+      return waiting(`Waiting for client mod to acknowledge updated poi_watch for ${goal.target}.`);
     }
     const seenEntity = spec.prefabs?.length
       ? [...list(observation.structures), ...list(observation.targets), ...list(observation.mobs), ...list(observation.watched_pois)]
