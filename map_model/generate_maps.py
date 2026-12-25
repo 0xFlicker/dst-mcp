@@ -269,18 +269,27 @@ def write_splits(
 
 
 @contextlib.contextmanager
-def _single_shot_termination_signals() -> Iterator[Tuple[Callable[[], None], Callable[[], None]]]:
-    """Install one-shot SIGINT/SIGTERM/SIGHUP handlers across pool submission and drain.
+def _managed_shard_pool(pool: concurrent.futures.ThreadPoolExecutor) -> Iterator[Callable[[], None]]:
+    """Manage one-shot signal handling and guaranteed pool draining across all exits.
 
     Signals arriving during `pool.submit()` are latched until `begin_wait()` so
     `ThreadPoolExecutor._adjust_thread_count()` cannot be torn between `t.start()`
-    and `self._threads.add(t)`. Once the first interruption fires, `interrupted` is
-    latched BEFORE raising so any subsequent termination signal — including one
-    arriving at `except:` entry before `request_shutdown()` — is suppressed until
-    all active workers finish draining.
+    and `self._threads.add(t)`. Because `_handler` latches `interrupted = True`
+    before raising (allowing at most one signal-driven raise across the entire
+    context), the nested `try / finally` guarantees that even if an ordinary
+    exception (e.g., `BrokenPipeError`) unwinds and a FIRST termination signal
+    arrives at inner-`finally` entry before `interrupted` is latched, the outer
+    `finally` executes with `interrupted` already latched and drains all active
+    workers before restoring signal handlers or releasing `_host_port_lock()`.
     """
     saved_handlers: Dict[int, object] = {}
-    state: Dict[str, object] = {"submitting": True, "interrupted": False, "first_sig": None}
+    state: Dict[str, object] = {
+        "submitting": True,
+        "interrupted": False,
+        "first_sig": None,
+        "drained": False,
+    }
+    completed_cleanly = False
 
     if threading.current_thread() is threading.main_thread():
         def _handler(signum: int, _frame: object) -> None:
@@ -321,12 +330,33 @@ def _single_shot_termination_signals() -> Iterator[Tuple[Callable[[], None], Cal
                 raise KeyboardInterrupt()
             raise SystemExit(128 + sig)
 
-    def _latch_interrupted() -> None:
+    def _drain_until_done() -> None:
         state["interrupted"] = True
+        request_shutdown()
+        while True:
+            try:
+                terminate_registered_children()
+                pool.shutdown(wait=True, cancel_futures=True)
+                state["drained"] = True
+                return
+            except (KeyboardInterrupt, SystemExit):
+                state["interrupted"] = True
+                continue
 
     try:
-        yield _begin_wait, _latch_interrupted
+        try:
+            yield _begin_wait
+            completed_cleanly = True
+        finally:
+            if completed_cleanly:
+                state["interrupted"] = True
+                pool.shutdown(wait=True)
+                state["drained"] = True
+            else:
+                _drain_until_done()
     finally:
+        if not state["drained"]:
+            _drain_until_done()
         for sig, handler in saved_handlers.items():
             signal.signal(sig, handler)
 
@@ -386,44 +416,26 @@ def generate_shard(
             slot_pool.put(slot)
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-    with _single_shot_termination_signals() as (begin_wait, latch_interrupted):
-        try:
-            futures = [pool.submit(_run_idx, idx) for idx in todo]
-            begin_wait()
-            for fut in concurrent.futures.as_completed(futures):
-                idx, ok, dt, info = fut.result()
-                if ok:
-                    completed += 1
-                else:
-                    failed += 1
-                    print(f"[{shard}] FAILED map_{idx:05d}: {info}", file=sys.stderr)
-                done = completed + failed
-                if done % max(1, min(25, len(todo) // 10 or 1)) == 0 or done == len(todo):
-                    elapsed = time.monotonic() - t_start
-                    rate = done / max(elapsed, 1e-3)
-                    eta = (len(todo) - done) / max(rate, 1e-3)
-                    print(
-                        f"[{shard}] {already + completed}/{count} ok "
-                        f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
-                        flush=True,
-                    )
-        except BaseException:
-            # Suppress any repeat termination signals while cancelling queued
-            # futures and waiting for active workers (e.g., mid-write) to finish
-            # before unwinding `_host_port_lock()`. Watchdog `os._exit(1)` still
-            # provides a bounded forced-exit backstop.
-            latch_interrupted()
-            request_shutdown()
-            while True:
-                try:
-                    terminate_registered_children()
-                    pool.shutdown(wait=True, cancel_futures=True)
-                    break
-                except (KeyboardInterrupt, SystemExit):
-                    continue
-            raise
-        else:
-            pool.shutdown(wait=True)
+    with _managed_shard_pool(pool) as begin_wait:
+        futures = [pool.submit(_run_idx, idx) for idx in todo]
+        begin_wait()
+        for fut in concurrent.futures.as_completed(futures):
+            idx, ok, dt, info = fut.result()
+            if ok:
+                completed += 1
+            else:
+                failed += 1
+                print(f"[{shard}] FAILED map_{idx:05d}: {info}", file=sys.stderr)
+            done = completed + failed
+            if done % max(1, min(25, len(todo) // 10 or 1)) == 0 or done == len(todo):
+                elapsed = time.monotonic() - t_start
+                rate = done / max(elapsed, 1e-3)
+                eta = (len(todo) - done) / max(rate, 1e-3)
+                print(
+                    f"[{shard}] {already + completed}/{count} ok "
+                    f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
+                    flush=True,
+                )
     return failed
 
 

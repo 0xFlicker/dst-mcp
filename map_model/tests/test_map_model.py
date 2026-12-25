@@ -866,12 +866,25 @@ with tempfile.TemporaryDirectory() as td:
             else:
                 os.kill(os.getpid(), signal.SIGINT)
 
-        def _request_shutdown_with_cleanup_entry_sigint() -> None:
-            # Deliver a SECOND real SIGINT at cleanup entry BEFORE request_shutdown() runs (F-514)
-            if not cleanup_entry_sigint_sent:
-                cleanup_entry_sigint_sent.append(True)
-                _deliver_sigint()
-            request_shutdown()
+        def _make_cleanup_entry_tracer(target_exc_type: type[BaseException], sent_flag: list[bool]):
+            """Inject a real SIGINT on the exact cleanup-entry trace event BEFORE latch/request_shutdown."""
+            armed = [False]
+
+            def _trace(frame, event, arg):
+                if sent_flag:
+                    return None
+                name = frame.f_code.co_name
+                if name == "_managed_shard_pool":
+                    if event == "exception" and isinstance(arg[1], target_exc_type):
+                        armed[0] = True
+                    elif armed[0] and event == "line":
+                        sent_flag.append(True)
+                        sys.settrace(None)
+                        _deliver_sigint()
+                        return None
+                return _trace
+
+            return _trace
 
         def _driver() -> None:
             try:
@@ -910,23 +923,89 @@ with tempfile.TemporaryDirectory() as td:
             if os.name != "nt":
                 signal.signal(signal.SIGINT, signal.default_int_handler)
             with tempfile.TemporaryDirectory() as td:
-                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map), mock.patch(
-                    "map_model.generate_maps.request_shutdown",
-                    side_effect=_request_shutdown_with_cleanup_entry_sigint,
-                ):
+                # 1. SIGINT #1 -> SIGINT #2 injected at exact cleanup-entry line before latch -> SIGINT #3 mid-drain (F-514, F-702)
+                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map):
                     driver_t = threading.Thread(target=_driver, daemon=True)
                     driver_t.start()
-                    with self.assertRaises(KeyboardInterrupt):
-                        with contextlib.redirect_stdout(io.StringIO()), _host_port_lock(test_port):
-                            generate_shard(Path(sys.executable), Path(td), "surface", count=3, workers=1)
+                    sys.settrace(_make_cleanup_entry_tracer(KeyboardInterrupt, cleanup_entry_sigint_sent))
+                    try:
+                        with self.assertRaises(KeyboardInterrupt):
+                            with contextlib.redirect_stdout(io.StringIO()), _host_port_lock(test_port):
+                                generate_shard(Path(sys.executable), Path(td), "surface", count=3, workers=1)
+                    finally:
+                        sys.settrace(None)
                     driver_t.join(timeout=5.0)
                     self.assertFalse(driver_t.is_alive())
                     self.assertEqual(cleanup_entry_sigint_sent, [True])
                     self.assertEqual(probe_errors, [])
                     self.assertEqual(len(calls), 1, "queued futures must be cancelled on interruption")
-                    # Host lock must now be cleanly released once active worker finished
                     with _host_port_lock(test_port):
                         pass
+
+            # 2. Ordinary exception (BrokenPipeError) + FIRST SIGINT injected at inner-finally entry
+            # BEFORE state["interrupted"] is latched must STILL drain active workers before releasing host lock (F-701).
+            _reset_shutdown_state()
+            bp_write_started = threading.Event()
+            bp_allow_finish = threading.Event()
+            bp_worker_exited = threading.Event()
+            bp_sigint_sent: list[bool] = []
+            bp_errors: list[str] = []
+
+            def _bp_generate_one_map(dst_bin, out_path, tmp_parent, shard, port, timeout_sec=90.0):
+                if out_path.name == "map_00000.npz":
+                    return True, 0.01, "ok"
+                bp_write_started.set()
+                bp_allow_finish.wait(timeout=5.0)
+                bp_worker_exited.set()
+                return True, 0.01, "ok"
+
+            class _BrokenPipeStdout(io.StringIO):
+                def write(self, s: str) -> int:
+                    if "1/2 ok" in s:
+                        bp_write_started.wait(timeout=5.0)
+                        raise BrokenPipeError("broken stdout pipe")
+                    return super().write(s)
+
+            def _bp_verifier() -> None:
+                try:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and not (bp_sigint_sent and is_shutting_down()):
+                        time.sleep(0.01)
+                    if not bp_sigint_sent or not is_shutting_down():
+                        bp_errors.append(
+                            f"cleanup did not run after BrokenPipeError+SIGINT (sent={bp_sigint_sent}, shut={is_shutting_down()})"
+                        )
+                        return
+                    try:
+                        with _host_port_lock(test_port):
+                            bp_errors.append("host lock released while active worker still paused after BrokenPipeError+SIGINT")
+                            return
+                    except RuntimeError:
+                        pass
+                finally:
+                    bp_allow_finish.set()
+
+            with tempfile.TemporaryDirectory() as td2:
+                try:
+                    with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_bp_generate_one_map):
+                        ver_t = threading.Thread(target=_bp_verifier, daemon=True)
+                        ver_t.start()
+                        sys.settrace(_make_cleanup_entry_tracer(BrokenPipeError, bp_sigint_sent))
+                        try:
+                            with self.assertRaises(KeyboardInterrupt):
+                                with contextlib.redirect_stdout(_BrokenPipeStdout()), _host_port_lock(test_port):
+                                    generate_shard(Path(sys.executable), Path(td2), "surface", count=2, workers=2)
+                        finally:
+                            sys.settrace(None)
+                        ver_t.join(timeout=5.0)
+                        self.assertFalse(ver_t.is_alive())
+                        self.assertEqual(bp_sigint_sent, [True])
+                        self.assertTrue(bp_worker_exited.is_set(), "paused worker must have finished BEFORE host lock released")
+                        self.assertEqual(bp_errors, [])
+                        with _host_port_lock(test_port):
+                            pass
+                finally:
+                    bp_allow_finish.set()
         finally:
             allow_write_finish.set()
             if os.name != "nt" and prev_sigint is not None:
