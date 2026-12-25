@@ -21,6 +21,7 @@ import os
 import queue
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,34 +34,24 @@ from .taxonomy import TAXONOMY_HASH, get_shard_spec
 
 
 @contextlib.contextmanager
-def _host_port_lock() -> Iterator[None]:
-    """Cross-platform host-wide exclusive lock protecting shared LAN ports [11002..11017]."""
-    lock_path = Path(tempfile.gettempdir()) / "dst_mcp_mapgen_ports.lock"
-    with open(lock_path, "a+", encoding="utf-8") as fh:
-        if os.name == "nt":
-            import msvcrt
-
-            try:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise RuntimeError(f"Another map generator already holds {lock_path}.") from exc
-            try:
-                yield
-            finally:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError(f"Another map generator already holds {lock_path}.") from exc
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+def _host_port_lock(coord_port: int = 11018) -> Iterator[None]:
+    """Cross-platform, TMPDIR-independent host-wide lock via exclusive loopback socket."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # On Windows, SO_EXCLUSIVEADDRUSE prevents shared port rebinding
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", coord_port))
+        sock.listen(1)
+    except OSError as exc:
+        sock.close()
+        raise RuntimeError(
+            f"Another map generator already holds host port-coordination lock 127.0.0.1:{coord_port}."
+        ) from exc
+    try:
+        yield
+    finally:
+        sock.close()
 
 DEFAULT_DST_MAC = Path.home() / (
     "Library/Application Support/Steam/steamapps/common/"

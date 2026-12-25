@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import tempfile
+import threading
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +23,7 @@ from map_model.frontier_planner import (
     render_prediction_preview,
 )
 from map_model.parse_save import _parse_entities
-from map_model.serve import MAX_FRONTIERS, MAX_TARGETS, MapPredictionEngine
+from map_model.serve import MAX_FRONTIERS, MAX_TARGETS, MapPredictionEngine, make_handler
 from map_model.taxonomy import (
     CAVES_BIOMES,
     CAVES_POIS,
@@ -253,15 +257,34 @@ class TestMapModel(unittest.TestCase):
                     "witnessed_pois": [],
                     "targets": ["grass"] * (MAX_TARGETS + 1),
                 })
-            # Boundary-value valid request succeeds
-            ok = eng.predict({
-                "shard": "surface",
-                "revealed_tiles": [[256, 256, 6, 1, 0]],
-                "witnessed_pois": [],
-                "frontiers": [{"x": 0, "z": 0, "heading_x": 1.0, "heading_z": 0.0}],
-                "targets": ["grass"],
-            })
-            self.assertIn("grass", ok["predictions"])
+            # Boundary-value valid request succeeds via real HTTP handler (verifies @torch.no_grad)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, 0))
+            port = server.server_address[1]
+            # Rebind handler with exact chosen port for Host header check
+            server.RequestHandlerClass = make_handler(eng, port)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                body = json.dumps({
+                    "shard": "surface",
+                    "revealed_tiles": [[256, 256, 6, 1, 0]],
+                    "witnessed_pois": [],
+                    "frontiers": [{"x": 0, "z": 0, "heading_x": 1.0, "heading_z": 0.0}],
+                    "targets": ["grass"],
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/predict",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("grass", parsed["predictions"])
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

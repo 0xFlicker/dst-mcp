@@ -108,10 +108,7 @@ class MapPredictionEngine:
             "avg_ms": round(self.total_ms / max(self.requests, 1), 2),
         }
 
-    @torch.no_grad()
     def predict(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        if not isinstance(payload, dict):
-            raise ValueError("Request body must be a JSON object.")
         if not self._admit.acquire(timeout=2.0):
             raise RuntimeError("Inference server busy; retry shortly.")
         try:
@@ -119,7 +116,10 @@ class MapPredictionEngine:
         finally:
             self._admit.release()
 
+    @torch.no_grad()
     def _predict_admitted(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Request body must be a JSON object.")
         t0 = time.monotonic()
         shard = get_shard_spec(str(payload.get("shard", "surface"))).shard
         if shard not in self.models:
