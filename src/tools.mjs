@@ -50,6 +50,8 @@ const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('labyrinth'), x: coordinate.optional(), z: coordinate.optional() })
     .refine(g => (g.x === undefined) === (g.z === undefined), 'Provide both coordinates or neither.')
     .describe('Scout connected brick branches for the Guardian. Provide x and z together to reach a specific revealed lane or narrow connector instead. Check light and footing on each step.'),
+  z.object({ type: z.literal('find_poi'), target: z.string().trim().min(1).max(64)
+    .describe('Biome or POI alias to locate using the 1:1 UNet map predictor (e.g. pig_king, pig_king_biome, pighouse, gold_rocks, light_bulbs, mud_biome, glowberries, the_ruins, ancient_altar, ancient_guardian).') }),
 ]);
 
 function output(value, isError = false) {
@@ -115,6 +117,37 @@ export function createMcp(bridge) {
       medallion_markers: state.connected && state.lifecycle === 'in_game' && state.observation?.world?.shard === 'caves'
         && (!shard || shard === 'caves') && Array.isArray(state.observation.medallion_markers) ? state.observation.medallion_markers : [],
       station_surveys: station_surveys ?? [], coverage, searched, destinations };
+  });
+  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map using the 1:1 tile MapUNet server (127.0.0.1:8768). Returns top predicted POI clusters in fog and fog frontiers ranked to minimize expected travel time.', {
+    targets: z.array(z.string().trim().min(1).max(64)).min(1).max(16).optional()
+      .describe('Biome/POI names or aliases (e.g. ["pig king biome", "pig houses", "gold rocks"] on surface or ["light bulbs", "mud biome", "glowberries", "the ruins", "ancient pseudo science station", "ancient guardian"] in caves). Defaults to headline targets for the shard.'),
+    shard: z.enum(['surface', 'caves']).optional(),
+    top_k: z.number().int().min(1).max(10).default(5),
+    render_png: z.boolean().default(false).describe('Save a diagnostic heatmap PNG to .local/map_model/previews/.'),
+  }, async ({ targets, shard, top_k, render_png }) => {
+    const state = bridge.snapshot();
+    let worldKey = bridge.tasks.navigationKey, navigation = bridge.tasks.navigation;
+    const activeShard = worldKey ? JSON.parse(worldKey)[1] : state.observation?.world?.shard;
+    const chosenShard = shard ?? activeShard;
+    if (!chosenShard || !['surface', 'caves'].includes(chosenShard)) {
+      throw new Error('No active surface or caves world is observed yet.');
+    }
+    if (shard && activeShard !== shard) {
+      const keys = new Set((navigation.cave_links ?? []).map(link => link[shard].world_key));
+      if (keys.size !== 1) throw new Error('No single linked map for this shard has been witnessed from the current world.');
+      [worldKey] = keys;
+      navigation = bridge.navigationStore.get(worldKey);
+      if (!navigation) throw new Error('The linked shard map is no longer in local memory.');
+    }
+    return await bridge.tasks.mapPredictor.predict({
+      worldKey,
+      shard: chosenShard,
+      player: state.observation?.player,
+      frontiers: navigation.frontiers ?? [],
+      targets,
+      topK: top_k,
+      renderPng: render_png,
+    });
   });
   register('dst_viewer_map', 'Occasional viewer map views start enabled during peaceful, lit travel. Toggle them without interrupting the walk. dst_observe reports the setting and client display state.', {
     enabled: z.boolean(),

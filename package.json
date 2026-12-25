@@ -12,7 +12,11 @@
     "setup:game-server": "node scripts/server-setup.mjs",
     "start:game-server": "node scripts/server-start.mjs",
     "combat:trial": "node scripts/combat-trial.mjs",
-    "call": "node scripts/call.mjs"
+    "call": "node scripts/call.mjs",
+    "map:generate": ".local/venv/bin/python -m map_model.generate_maps",
+    "map:train": ".local/venv/bin/python -m map_model.train",
+    "map:serve": ".local/venv/bin/python -m map_model.serve",
+    "map:eval": ".local/venv/bin/python -m map_model.eval_travel"
   },
   "engines": {
     "node": ">=22"

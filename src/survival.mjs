@@ -1,4 +1,5 @@
 import { belowStandingLimit, collectionOrders, mushroomProducts, orderedSource, rememberedSource, shoppingCost } from './orders.mjs';
+import { lookupFrontierBonus } from './map-predictor.mjs';
 import { bulbYield, forageNearStairs, caveScouts, caveScoutSighting, caveSearchInterest, witnessedStairs } from './cave-forage.mjs';
 import { recipeBatch } from './recipe-batch.mjs';
 import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } from './station-route.mjs';
@@ -988,7 +989,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt', caveScout: isCaveScout(goal) && observation.world?.shard === 'caves' });
   if (dangerReason) return blocked(dangerReason);
   if (observation.player.busy) return waiting('Waiting for the native action animation to finish.');
-  if (!goal || !['gather', 'provision', 'craft', 'science_and_backpack', 'survive', 'travel', 'labyrinth', 'explore', 'scout', 'retreat', 'recover', 'hunt', 'forage_near_stairs', 'prepare_cave_entry'].includes(goal.type)) return blocked('Unknown survival goal.');
+  if (!goal || !['gather', 'provision', 'craft', 'science_and_backpack', 'survive', 'travel', 'labyrinth', 'explore', 'find_poi', 'scout', 'retreat', 'recover', 'hunt', 'forage_near_stairs', 'prepare_cave_entry'].includes(goal.type)) return blocked('Unknown survival goal.');
   const caveScout = isCaveScout(goal);
   if (caveScout) {
     if (observation.world?.shard !== 'caves') return blocked('Start this search in the caves.');
@@ -1705,7 +1706,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const rank = (candidate, discovery, cost) => {
       const searchedCount = searched.filter(entry => entry.sector === searchSector(candidate)).reduce((sum, entry) => sum + entry.visits, 0);
       const novelty = discovery ? 32 : visited.length ? Math.min(16, ...visited.map(previous => distance(candidate, previous))) : 12;
-      return terrainInterest(candidate) + novelty - searchedCount * 18 - cost / 8;
+      const modelBonus = discovery ? lookupFrontierBonus(memory.map_prediction, candidate) : 0;
+      return terrainInterest(candidate) + novelty + modelBonus - searchedCount * 18 - cost / 8;
     };
     for (const candidate of frontiers) {
       candidates.push({ route: () => frontierPlan(candidate), score: rank(candidate, true, distance(candidate, origin)) });
@@ -2982,6 +2984,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const surveyed = list(memory.navigation?.surveyed).length;
     if (surveyed >= goal.regions) return { status: 'succeeded', reason: `Wilson has walked through ${surveyed} distinct surface regions.` };
     goalPlan = () => explore(`Explore fresh surface ground (${surveyed} of ${goal.regions} regions walked).`);
+  } else if (goal.type === 'find_poi') {
+    if (typeof goal.target !== 'string' || !goal.target.trim()) return blocked('find_poi requires a target biome or POI name.');
+    const norm = goal.target.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const seen = [...list(observation.structures), ...list(observation.targets), ...list(observation.mobs)].find(e =>
+      validPoint(e) && typeof e.prefab === 'string' && (e.prefab === norm || norm.endsWith(e.prefab) || e.prefab.includes(norm.replace(/^poi_/, ''))));
+    if (seen) return { status: 'succeeded', reason: `Observed ${seen.prefab} at (${Math.round(seen.x)}, ${Math.round(seen.z)}).` };
+    goalPlan = () => explore(`Search for ${goal.target} using MapUNet fog-of-war predictions.`, [{ prefab: goal.target, amount: 1 }]);
   } else if (goal.type === 'provision') {
     const carried = carriedFoodHunger(observation);
     if (carried >= goal.hunger) return { status: 'succeeded', reason: `Carried food supplies ${Math.floor(carried)} hunger.` };
