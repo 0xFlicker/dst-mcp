@@ -614,12 +614,26 @@ class LivePolicyTests(unittest.TestCase):
         f4["ag"]["can_see"] = False
         f4["shadows"] = [
             {"id": "s1", "prefab": "terrorbeak", "x": -634.0, "z": 562.0, "atk": False, "can_hit": True, "can_see": False},
-            {"id": "s2", "prefab": "crawlinghorror", "x": -634.0, "z": 562.0, "atk": False, "can_hit": True, "can_see": True},
+            {"id": "s2", "prefab": "crawlinghorror", "x": -633.0, "z": 562.0, "atk": False, "can_hit": True, "can_see": True},
         ]
         r4 = tr.extract_frame(f4)
         self.assertEqual(int(r4.verb_mask[1]), 0, "ag.can_see=False must mask V_ATTACK_AG even near flower_cave edge")
         self.assertEqual(int(r4.verb_mask[2]), 0, "beak.can_see=False must mask V_ATTACK_BEAK")
         self.assertEqual(int(r4.verb_mask[3]), 1, "crawler.can_see=True must allow V_ATTACK_CRAWLER")
+        self.assertEqual(float(r4.obs[95 + 7]), 0.0, "shadow obs can_see slot must reflect native can_see=False")
+        self.assertEqual(float(r4.obs[95 + 9 + 7]), 1.0, "shadow obs can_see slot must reflect native can_see=True")
+
+        # 6. Falling ruins_cavein_obstacle (y > 0.3 / anim=fall*) must report barrier=0.0 matching arena.rs
+        f5 = _sample_frame(sim_t=18.0)
+        f5["pillars"] = [
+            {"id": "c1", "prefab": "ruins_cavein_obstacle", "x": -635.0, "z": 545.0, "y": 14.0, "anim": "fall1", "barrier": True},
+            {"id": "p1", "prefab": "pillar_ruins", "x": -646.0, "z": 550.0, "y": 0.0, "barrier": True},
+        ]
+        r5 = tr.extract_frame(f5)
+        self.assertEqual(float(r5.obs[59 + 4]), 1.0, "Falling cave-in must sort into slot 0 with falling=1")
+        self.assertEqual(float(r5.obs[59 + 5]), 0.0, "Falling cave-in must emit barrier=0 (matching arena.rs)")
+        self.assertEqual(float(r5.obs[59 + 6 + 4]), 0.0)
+        self.assertEqual(float(r5.obs[59 + 6 + 5]), 1.0, "Settled permanent pillar keeps barrier=1")
 
 
 if __name__ == "__main__":

@@ -670,7 +670,7 @@ class FrameObsTracker:
             obs[base + 2] = (plz - pz) / 25.0
             obs[base + 3] = 1.0 if perm else 0.0
             obs[base + 4] = 1.0 if falling else 0.0
-            obs[base + 5] = 1.0 if bool(pl.get("barrier", perm and not falling)) else 0.0
+            obs[base + 5] = 1.0 if (not falling and bool(pl.get("barrier", perm))) else 0.0
 
         # 4. Shadows (95..131) & 8. Spiders (172..190) from `shadows` list
         raw_shadows = fr.get("shadows") or []
@@ -710,7 +710,11 @@ class FrameObsTracker:
             is_atk = bool(sh.get("atk", False))
             eid = str(sh.get("id") or "")
             atk_el = (t - self.shadow_atk_start[eid]) if (is_atk and eid in self.shadow_atk_start) else 0.0
-            can_hit = bool(sh.get("can_hit", True))
+            sh_can_see = sh.get("can_see")
+            if isinstance(sh_can_see, bool):
+                can_hit = sh_can_see and bool(sh.get("can_hit", True))
+            else:
+                can_hit = bool(sh.get("can_hit", True))
             obs[base] = 1.0
             obs[base + 1] = (sx - px) / 25.0
             obs[base + 2] = (sz - pz) / 25.0
