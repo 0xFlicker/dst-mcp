@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_POI_WATCH, RevealedTileMap, MapPredictorClient, lookupFrontierBonus, resolveFindPoiSpec, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
 import { GameBridge } from '../src/bridge.mjs';
 import { createMcp } from '../src/tools.mjs';
@@ -414,4 +417,56 @@ test('resolveMapPython selects platform-native venv interpreter or explicit over
     resolveMapPython({ root: 'C:\\repo', platform: 'win32', env: {}, exists: () => false }),
     'python',
   );
+});
+
+test('map-python launcher forwards SIGTERM to child process and propagates exit codes', async () => {
+  const launcher = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../scripts/map-python.mjs');
+  // 1. Ordinary non-zero exit code propagation
+  const codeExit = await new Promise((resolve, reject) => {
+    const p = spawn(process.execPath, [launcher, '-e', 'process.exit(17)'], {
+      env: { ...process.env, DST_MAP_PYTHON: process.execPath },
+      stdio: 'ignore',
+    });
+    p.once('error', reject);
+    p.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  assert.equal(codeExit.code, 17);
+
+  // 2. SIGTERM sent to launcher terminates child cleanly without orphaning it
+  const p = spawn(
+    process.execPath,
+    [launcher, '-e', 'console.log("PID:" + process.pid); setInterval(() => {}, 1000);'],
+    { env: { ...process.env, DST_MAP_PYTHON: process.execPath }, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const childPid = await new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for child PID; got: ${out}`)), 5000);
+    p.stdout.on('data', chunk => {
+      out += chunk.toString();
+      const m = out.match(/PID:(\d+)/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(Number(m[1]));
+      }
+    });
+    p.once('exit', code => {
+      clearTimeout(timer);
+      reject(new Error(`Launcher exited early (${code}) before printing child PID`));
+    });
+  });
+
+  const termDone = new Promise(resolve => p.once('exit', (code, signal) => resolve({ code, signal })));
+  p.kill('SIGTERM');
+  const res = await termDone;
+  assert.ok(res.signal === 'SIGTERM' || res.code !== 0, `expected SIGTERM exit, got ${JSON.stringify(res)}`);
+  let alive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') alive = false;
+  }
+  if (alive) {
+    try { process.kill(childPid, 'SIGKILL'); } catch {}
+  }
+  assert.equal(alive, false, `child process ${childPid} must not remain alive after launcher SIGTERM`);
 });

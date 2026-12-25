@@ -62,7 +62,7 @@ DEFAULT_DATASET_DIR = Path(__file__).resolve().parent.parent / ".local" / "map_d
 
 
 def resolve_dst_server_bin() -> Path:
-    env_dir = os.environ.get("DST_GAME_DIR")
+    env_dir = (os.environ.get("DST_GAME_DIR") or "").strip()
     rel_candidates = (
         "dontstarve_steam.app/Contents/MacOS/dontstarve_dedicated_server_nullrenderer",
         "bin64/dontstarve_dedicated_server_nullrenderer_x64.exe",
@@ -75,6 +75,10 @@ def resolve_dst_server_bin() -> Path:
             cand = base / rel
             if cand.is_file():
                 return cand
+        raise FileNotFoundError(
+            f"DST_GAME_DIR={env_dir!r} does not contain a supported "
+            "dontstarve_dedicated_server_nullrenderer binary."
+        )
     if os.name == "nt":
         prog_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
         win_base = prog_x86 / "Steam" / "steamapps" / "common" / "Don't Starve Together"

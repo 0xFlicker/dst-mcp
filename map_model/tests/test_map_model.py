@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from map_model.eval_travel import _build_arg_parser, _supports_bf16
+from map_model.generate_maps import resolve_dst_server_bin
 
 from map_model.fog_sim import build_input_tensors, simulate_fog_of_war
 from map_model.frontier_planner import (
@@ -449,6 +450,23 @@ class TestMapModel(unittest.TestCase):
         ):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parser.parse_args(bad)
+
+        # Invalid explicit DST_GAME_DIR must fail fast instead of falling back to default Steam (F-502)
+        with tempfile.TemporaryDirectory() as td:
+            fake_default = Path(td) / "default_dst_bin"
+            fake_default.write_bytes(b"bin")
+            empty_override = Path(td) / "invalid_override"
+            empty_override.mkdir()
+            with mock.patch("map_model.generate_maps.DEFAULT_DST_MAC", fake_default), mock.patch.dict(
+                "os.environ", {"DST_GAME_DIR": str(empty_override)}, clear=False
+            ):
+                with self.assertRaisesRegex(FileNotFoundError, "DST_GAME_DIR"):
+                    resolve_dst_server_bin()
+            # Unset override falls back cleanly to default binary
+            with mock.patch("map_model.generate_maps.DEFAULT_DST_MAC", fake_default), mock.patch.dict(
+                "os.environ", {"DST_GAME_DIR": ""}, clear=False
+            ), mock.patch("map_model.generate_maps.os.name", "posix"):
+                self.assertEqual(resolve_dst_server_bin(), fake_default)
 
     def test_serve_bounds_reject_oversized_collections(self) -> None:
         with tempfile.TemporaryDirectory() as td:

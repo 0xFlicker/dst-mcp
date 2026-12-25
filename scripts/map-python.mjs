@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join, posix, win32 } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectRoot } from './paths.mjs';
 
@@ -29,13 +29,28 @@ if (isMain) {
     process.exit(2);
   }
   const py = resolveMapPython();
-  const res = spawnSync(py, args, { cwd: projectRoot, stdio: 'inherit' });
-  if (res.error) {
-    console.error(`Failed to launch ${py}: ${res.error.message}`);
+  const child = spawn(py, args, { cwd: projectRoot, stdio: 'inherit' });
+  const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  const forward = sig => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill(sig); } catch {}
+    }
+  };
+  const cleanup = () => {
+    for (const sig of signals) process.off(sig, forward);
+  };
+  for (const sig of signals) process.on(sig, forward);
+  child.once('error', err => {
+    cleanup();
+    console.error(`Failed to launch ${py}: ${err.message}`);
     process.exit(1);
-  }
-  if (res.signal) {
-    process.kill(process.pid, res.signal);
-  }
-  process.exit(res.status ?? 1);
+  });
+  child.once('exit', (code, signal) => {
+    cleanup();
+    if (signal) {
+      process.kill(process.pid, signal);
+      return;
+    }
+    process.exit(code ?? 1);
+  });
 }

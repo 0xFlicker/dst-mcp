@@ -133,7 +133,7 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, watched POIs, active command |
 | `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
 | `dst_predict_map` | Predict unrevealed biomes and POIs from Wilson's client-revealed fog-of-war map via the loopback 1:1 MapUNet server (`127.0.0.1:8768`), returning fog peaks and travel-time-ranked frontiers. See [docs/MAP_UNET.md](docs/MAP_UNET.md). |
-| `dst_watch_pois` | Inspect or dynamically update the client mod's `poi_watch` prefab list (cap 64) at runtime (`get`/`add`/`remove`/`replace`/`reset`) without editing Lua. Reported in `dst_observe.watched_pois`, fed to `dst_predict_map`, and matched by `find_poi`. |
+| `dst_watch_pois` | Inspect or dynamically update the client mod's `poi_watch` prefab list (cap 64) at runtime (`get`/`add`/`remove`/`replace`/`reset`) without editing Lua. Reported in `dst_observe.observation.watched_pois`, fed to `dst_predict_map`, and matched by `find_poi`. |
 | `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults on. |
 | `dst_viewer_camera` | Set `enabled` to follow Wilson's walking direction with native 45° camera turns. Defaults on. |
 | `dst_demo_record` | Toggle passive 20 Hz arena state + native client RPC recording to `.local/human-demos/<run_id>.jsonl` without interfering with manual controls. See [docs/PLAY_ARENA.md](docs/PLAY_ARENA.md). |
@@ -175,9 +175,9 @@ Each comparison below runs on an **unseen held-out test map**, synchronized by r
 
 ![Caves Ancient Pseudoscience Station — Baseline vs MapUNet](docs/media/map-unet-ancient-altar.gif)
 
-On 50 held-out test maps per shard (strict revealed-only fog-of-war, 120-step budget):
-- **Overworld:** Pig King discovery **`64%` vs `14%`** (`4.6×`), Oasis **`56%` vs `16%`** (`+50.7%` faster), Pig Houses **`100%` (`+47.0%` faster)**, Gold Rocks **`100%` (`+30.1%` faster)**.
-- **Caves:** Ancient Pseudoscience Station **`46%` vs `0%`**, Glowberries **`70%` vs `58%` (`+72.3%` faster)**, Light Bulbs **`+92.3%` faster**.
+On 50 held-out test maps per shard (strict revealed-only fog-of-war, 120-step budget; percentages report reduced mean road-adjusted travel distance on paired episodes where both policies succeeded):
+- **Overworld:** Pig King discovery **`64%` vs `14%`** (`4.6×`), Oasis **`56%` vs `16%`** (`3.5×`, **`-50.7%`** paired travel distance), Pig Houses **`100%` vs `80%`** (**`-47.0%`** paired travel distance), Gold Rocks **`100%` vs `96%`** (**`-30.1%`** paired travel distance).
+- **Caves:** Ancient Pseudoscience Station **`46%` vs `0%`**, Glowberries **`70%` vs `58%`** (**`-72.3%`** paired travel distance), Light Bulbs **`100%`** (**`-92.3%`** paired travel distance).
 
 Start the loopback inference server (`127.0.0.1:8768`) alongside the bridge (`npm start`):
 
