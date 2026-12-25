@@ -11,6 +11,7 @@ import {
   DEFAULT_HF_REVISION,
   PINNED_MAP_UNET_RELEASE,
   UsageError,
+  assertSafeOutputDir,
   buildResolveUrl,
   downloadMapCheckpoints,
   parseDownloadArgs,
@@ -251,6 +252,23 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     assert.equal(forced[0].status, 'downloaded');
     assert.equal(downloadHits, 3);
     assert.equal((await sha256File(surfacePath)).sha256, manifest.files.surface.sha256);
+
+    // Whitespace-only HF_TOKEN falls back to valid HUGGING_FACE_HUB_TOKEN (F-008)
+    hubAuthHeaders.length = 0;
+    cdnAuthHeaders.length = 0;
+    const fallbackAuth = await downloadMapCheckpoints({
+      shard: 'surface',
+      outDir: tmpDir,
+      baseUrl: hub.baseUrl,
+      allowHttpLoopback: true,
+      force: true,
+      env: { HF_TOKEN: '   ', HUGGING_FACE_HUB_TOKEN: 'hf_alt_fallback_token' },
+      log: () => {},
+    });
+    assert.equal(fallbackAuth[0].status, 'downloaded');
+    assert.ok(hubAuthHeaders.length > 0 && hubAuthHeaders.every(h => h === 'Bearer hf_alt_fallback_token'));
+    assert.deepEqual(cdnAuthHeaders, [null]);
+    assert.equal(downloadHits, 4);
   } finally {
     await hub.close();
     await cdn.close();
@@ -396,6 +414,18 @@ test('downloadMapCheckpoints rejects SHA-256 mismatch, file/directory symlinks &
       }),
       /symbolic link or junction/,
     );
+    // Even if TMPDIR itself points to a symlinked root, assertSafeOutputDir still inspects from filesystem root (F-004)
+    const prevTmp = process.env.TMPDIR;
+    try {
+      process.env.TMPDIR = linkedDir;
+      await assert.rejects(
+        () => assertSafeOutputDir(path.join(linkedDir, 'nested')),
+        /symbolic link or junction/,
+      );
+    } finally {
+      if (prevTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmp;
+    }
     assert.deepEqual(fs.readdirSync(outsideDir), []);
 
     // 3. Existing symlink at final target filename is rejected without following it

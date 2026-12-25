@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { localRoot, projectRoot } from './paths.mjs';
@@ -242,46 +241,37 @@ async function isDarwinSystemRootLink(curPath) {
 export async function assertSafeOutputDir(outDir, { managedRoot = projectRoot } = {}) {
   const resolvedOut = path.resolve(outDir);
   const resolvedManaged = path.resolve(managedRoot);
-  const resolvedTmp = path.resolve(os.tmpdir());
-
-  let baseRoot;
-  if (isWithinDir(resolvedOut, resolvedManaged)) {
-    baseRoot = resolvedManaged;
-  } else if (isWithinDir(resolvedOut, resolvedTmp)) {
-    baseRoot = resolvedTmp;
-  } else {
-    baseRoot = path.parse(resolvedOut).root;
-  }
+  const baseRoot = isWithinDir(resolvedOut, resolvedManaged)
+    ? resolvedManaged
+    : path.parse(resolvedOut).root;
 
   const rel = path.relative(baseRoot, resolvedOut);
   const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
-  let cur = baseRoot;
-  for (const seg of segments) {
-    cur = path.join(cur, seg);
-    let st;
-    try {
-      st = await fs.promises.lstat(cur);
-    } catch (err) {
-      if (err?.code === 'ENOENT') break;
-      throw err;
-    }
-    if (st.isSymbolicLink()) {
-      if (await isDarwinSystemRootLink(cur)) continue;
-      throw new Error(`Refusing to use symbolic link or junction in output directory path: ${cur}`);
-    }
-    if (!st.isDirectory()) {
-      throw new Error(`Output directory path component is not a directory: ${cur}`);
-    }
-  }
 
+  const verifyComponents = async ({ requireExists }) => {
+    let cur = baseRoot;
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      let st;
+      try {
+        st = await fs.promises.lstat(cur);
+      } catch (err) {
+        if (!requireExists && err?.code === 'ENOENT') break;
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        if (await isDarwinSystemRootLink(cur)) continue;
+        throw new Error(`Refusing to use symbolic link or junction in output directory path: ${cur}`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`Output directory path component is not a directory: ${cur}`);
+      }
+    }
+  };
+
+  await verifyComponents({ requireExists: false });
   await fs.promises.mkdir(resolvedOut, { recursive: true });
-  const finalStat = await fs.promises.lstat(resolvedOut);
-  if (finalStat.isSymbolicLink()) {
-    throw new Error(`Refusing to use symbolic link or junction as output directory: ${resolvedOut}`);
-  }
-  if (!finalStat.isDirectory()) {
-    throw new Error(`Output directory is not a directory: ${resolvedOut}`);
-  }
+  await verifyComponents({ requireExists: true });
   return resolvedOut;
 }
 
@@ -646,8 +636,7 @@ export async function downloadMapCheckpoints({
   const validRepo = validateRepoId(repo);
   const validRev = validateRevision(revision);
   const shards = validShard === 'both' ? ['surface', 'caves'] : [validShard];
-  const rawToken = env?.HF_TOKEN || env?.HUGGING_FACE_HUB_TOKEN || '';
-  const token = validateAuthToken(rawToken);
+  const token = validateAuthToken(env?.HF_TOKEN) || validateAuthToken(env?.HUGGING_FACE_HUB_TOKEN);
 
   const usePinned = (
     validRepo === PINNED_MAP_UNET_RELEASE.repo
