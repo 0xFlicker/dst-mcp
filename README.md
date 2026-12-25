@@ -12,7 +12,7 @@ The November 15 Mac iteration adds automatic startup, continuous survival betwee
 
 For a fresh coding-agent context, start with [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md). The handoff includes the movement issue, operator preferences, and next acceptance sequence.
 
-For the current [Guardian rush](#guardian-rush-and-local-replay), use the [opening orders](config/guardian-opening.json). The [day eight plan](docs/DAY8-SURVIVAL-PLAN.md) describes the earlier Mac experiment. For manual Ancient Guardian arena play and 20 Hz demo recording, see [docs/PLAY_ARENA.md](docs/PLAY_ARENA.md). For the next-stage clean-room Rust simulator and local training plan, see [docs/RUST_SIM_PLAN.md](docs/RUST_SIM_PLAN.md).
+For the current [Guardian rush](#guardian-rush-and-local-replay), use the [opening orders](config/guardian-opening.json). The [day eight plan](docs/DAY8-SURVIVAL-PLAN.md) describes the earlier Mac experiment. For manual Ancient Guardian arena play and 20 Hz demo recording, see [docs/PLAY_ARENA.md](docs/PLAY_ARENA.md). For the next-stage clean-room Rust simulator and local training plan, see [docs/RUST_SIM_PLAN.md](docs/RUST_SIM_PLAN.md). For 1:1 tile fog-of-war biome & POI prediction (`dst_predict_map`, `dst_watch_pois`, `find_poi`), see [docs/MAP_UNET.md](docs/MAP_UNET.md).
 
 ## Windows quick start
 
@@ -130,8 +130,10 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 
 | Tool | Purpose |
 | --- | --- |
-| `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, active command |
+| `dst_observe` | Connection, observation age, lifecycle, player vitals/inventory, nearby resources, watched POIs, active command |
 | `dst_map` | World-bound witnessed routes, revealed terrain/roads, resource hints, fog edges and search destinations |
+| `dst_predict_map` | Predict unrevealed biomes and POIs from Wilson's client-revealed fog-of-war map via the loopback 1:1 MapUNet server (`127.0.0.1:8768`), returning fog peaks and travel-time-ranked frontiers. See [docs/MAP_UNET.md](docs/MAP_UNET.md). |
+| `dst_watch_pois` | Inspect or dynamically update the client mod's `poi_watch` prefab list (cap 64) at runtime (`get`/`add`/`remove`/`replace`/`reset`) without editing Lua. Reported in `dst_observe.observation.watched_pois` and matched by `find_poi` for observed sightings; prefabs in the trained taxonomy also feed `dst_predict_map` as `witnessed_pois` (learned fog prediction remains limited to the model taxonomy). |
 | `dst_viewer_map` | Set `enabled` to show or hide occasional four-second views of the revealed map during peaceful travel. Defaults on. |
 | `dst_viewer_camera` | Set `enabled` to follow Wilson's walking direction with native 45° camera turns. Defaults on. |
 | `dst_demo_record` | Toggle passive 20 Hz arena state + native client RPC recording to `.local/human-demos/<run_id>.jsonl` without interfering with manual controls. See [docs/PLAY_ARENA.md](docs/PLAY_ARENA.md). |
@@ -157,11 +159,33 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_cook_blue_cap` | Cook one carried blue cap at a nearby lit fire. Verify the cooked cap before choosing it for sanity recovery. |
 | `dst_recipes` | Search the survivor's native crafting library by ID or product. Read costs, technology, prototype requirements and current availability. |
 | `dst_plan` | Preview a survival goal and its next action or blocker |
-| `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, scouting, cave foraging, retreat, or health recovery |
+| `dst_task_start` | Delegate gathering, crafting, science/backpack, survival, guarded travel, scouting, cave foraging, targeted `find_poi` search, retreat, or health recovery |
 | `dst_task_status` | Inspect goal progress and recent action evidence |
 | `dst_play_start` / `dst_play_status` | Arm startup, continuous survival, and autumn milestone progression; inspect outcomes |
 | `dst_stop` | Disarm automatic play, cancel its task/action, and stop controls |
 | `dst_action_status` | Read or wait for the command's result |
+
+## Biome & POI Prediction (MapUNet)
+
+Two 1:1 native-tile Residual UNets (`surface`: 43 biome/POI targets; `caves`: 38 biome/POI targets, trained on ~10,000 offline DST worlds) predict hidden biomes and landmarks strictly from Wilson's revealed minimap and witnessed POIs, then rank reachable fog frontiers using 1:1 geodesic Dijkstra + peak-sharpened expected travel cost.
+
+Each comparison below runs on an **unseen held-out test map**, synchronized by real tiles walked (`Baseline` nearest-frontier search on the left vs. live `MapUNet` fog heatmap + travel-time-guided search on the right):
+
+![Overworld Pig King — Baseline vs MapUNet](docs/media/map-unet-pigking.gif)
+
+![Caves Ancient Pseudoscience Station — Baseline vs MapUNet](docs/media/map-unet-ancient-altar.gif)
+
+On 50 held-out test maps per shard (strict revealed-only fog-of-war, 120-step budget; percentages report reduced mean road-adjusted travel distance on paired episodes where both policies succeeded):
+- **Overworld:** Pig King discovery **`64%` vs `14%`** (`4.6×`), Oasis **`56%` vs `16%`** (`3.5×`, **`-50.7%`** paired travel distance), Pig Houses **`100%` vs `80%`** (**`-47.0%`** paired travel distance), Gold Rocks **`100%` vs `96%`** (**`-30.1%`** paired travel distance).
+- **Caves:** Ancient Pseudoscience Station **`46%` vs `0%`**, Glowberries **`70%` vs `58%`** (**`-72.3%`** paired travel distance), Light Bulbs **`100%`** (**`-92.3%`** paired travel distance).
+
+Start the loopback inference server (`127.0.0.1:8768`) alongside the bridge (`npm start`):
+
+```sh
+npm run map:serve
+```
+
+See [docs/MAP_UNET.md](docs/MAP_UNET.md) for dataset generation (`npm run map:generate`), training (`npm run map:train`), evaluation (`npm run map:eval`), `dst_predict_map` / `dst_watch_pois` / `find_poi` usage, and Windows PC setup.
 
 Crafting works with the menu closed. Call `dst_recipes` with
 `{"query":"transmute"}` to see Wilson's eligible conversions, or with

@@ -19,7 +19,8 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.68"
+local adapter_version = "0.19.69"
+local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
@@ -1138,8 +1139,8 @@ local function observe()
         connection = migration_connection(),
         inventory = inventory(),
         targets = {},
-        structures = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
+        structures = {}, watched_pois = {}, poi_watch = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         rl_policy = {
@@ -1240,6 +1241,7 @@ local function observe()
     end
     state.recipes = recipes()
     state.recipe_watch = catalog.watch
+    state.poi_watch = poi_watch.list
     if catalog.query and catalog.query.catalog ~= "mobs" then
         local ok, page = pcall(catalog.page, catalog.query)
         state.recipe_page = ok and page or {id = catalog.query.id, error = tostring(page)}
@@ -1300,6 +1302,14 @@ local function observe()
                     record.opened = true
                 end
                 state.structures[#state.structures + 1] = record
+            end
+            if poi_watch.set[entity.prefab] then
+                local map_visible = player.CanSeePointOnMiniMap ~= nil and player.player_classified ~= nil
+                    and player:CanSeePointOnMiniMap(tx, 0, tz)
+                state.watched_pois[#state.watched_pois + 1] = {
+                    target_id = record.target_id, prefab = entity.prefab, x = tx, z = tz,
+                    distance = record.distance, map_visible = map_visible,
+                }
             end
             -- The ordinary and guard prefabs keep their identities across
             -- transformation. The native werepig tag changes with the form.
@@ -5730,6 +5740,17 @@ local function exchange()
         last_ack = now()
         catalog.query = response.recipe_query
         catalog.watch = response.recipe_watch or {}
+        if type(response.poi_watch) == "table" then
+            local watch_list, watch_set = {}, {}
+            for _, prefab in ipairs(response.poi_watch) do
+                if type(prefab) == "string" and prefab ~= "" and not watch_set[prefab] then
+                    watch_set[prefab] = true
+                    watch_list[#watch_list + 1] = prefab
+                    if #watch_list >= 64 then break end
+                end
+            end
+            poi_watch.list, poi_watch.set = watch_list, watch_set
+        end
         viewer.permitted = response.viewer_map_enabled == true
         viewer.capture_request = response.map_capture_id
         if viewer.capture_view and viewer.capture_view.id ~= viewer.capture_request then viewer.close("capture_ended") end

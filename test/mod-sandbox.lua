@@ -280,6 +280,45 @@ exchange({id = "missing-cookpot", verb = "cook_meatballs", args = {target_id = "
 request = exchange(nil)
 assert(request.results[1].status == "failed" and request.results[1].error:find("visible intact crock pot", 1, true))
 
+-- Dynamic poi_watch emits only visible watched prefabs into observation.watched_pois
+-- without adding them to observation.structures, and echoes observation.poi_watch.
+do
+    local saved_see = G.CanEntitySeeTarget
+    local saved_dist = G.ThePlayer.GetDistanceSqToInst
+    G.CanEntitySeeTarget = function() return true end
+    G.ThePlayer.GetDistanceSqToInst = function(_, target)
+        local tx, _, tz = target.Transform:GetWorldPosition()
+        return tx * tx + tz * tz
+    end
+    local glommer_ent = {
+        GUID = 9901, prefab = "statueglommer",
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        Transform = {GetWorldPosition = function() return 10, 0, -4 end},
+        entity = {IsVisible = function() return true end},
+    }
+    local hidden_ent = {
+        GUID = 9902, prefab = "moonbase",
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        Transform = {GetWorldPosition = function() return 18, 0, 6 end},
+        entity = {IsVisible = function() return false end},
+    }
+    G.TheSim.FindEntities = function() return {glommer_ent, hidden_ent} end
+    exchange(nil, {poi_watch = {"statueglommer", "moonbase"}})
+    local watched = exchange(nil)
+    assert(type(watched.observation.poi_watch) == "table" and #watched.observation.poi_watch == 2)
+    assert(#watched.observation.watched_pois == 1, "Only visible watched POIs should be emitted")
+    assert(watched.observation.watched_pois[1].prefab == "statueglommer")
+    assert(#watched.observation.structures == 0, "Dynamic poi_watch must stay isolated from structures")
+    exchange(nil, {poi_watch = {}})
+    local cleared = exchange(nil)
+    assert(#cleared.observation.watched_pois == 0 and #cleared.observation.poi_watch == 0)
+    G.TheSim.FindEntities = function() return {} end
+    G.CanEntitySeeTarget = saved_see
+    G.ThePlayer.GetDistanceSqToInst = saved_dist
+end
+
 -- JavaScript validates every emitted byte string with the real JSON.parse,
 -- catching the game's nonstandard json.encode even if its own decoder accepts it.
 TEST_PAYLOADS = payloads

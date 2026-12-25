@@ -1,5 +1,110 @@
 # Fresh-context handoff: DST MCP
 
+## Merged Main (`0.19.69`): MapUNet PC Toys Ready + `SIM_SEMANTICS_REV = 12` Ancient Guardian RL Pause State (December 25, 2026)
+
+**Merged `origin/main` (`5d4f3fe`, 1:1 tile `MapUNet` + `poi_watch`) with our local Windows PC `SIM_SEMANTICS_REV = 12` Ancient Guardian RL branch (`39a923b..454e8a5`), combining both `0.19.68` mod features (`poi_watch` + native `CanEntitySeeTarget` `can_see` on AG/shadows) cleanly into adapter `0.19.69` (`mod/modmain.lua` SHA-256 `88F133C11F96250575B9B5B4E934C62ACAB45BA212265F576E0CB75B3258C36A`, installed locally; `mod/scripts/dst_mcp/combat.lua` completely untouched at `53F0E02F5675BEEA7AC773AAA0F0BCBED9520FA81F3DD93DC06783B3ED5F8D55`). Operator requested pausing the AG RL campaign here to switch focus to the new `MapUNet` / `poi_watch` exploration tools on Windows PC.**
+
+### `SIM_SEMANTICS_REV = 12` Ancient Guardian RL Summary & Pause State
+
+- **Sim & Obs Parity Fixes Landed (zero change to 196-float `obs_schema_hash = 0x1450_6574_103c_945d`, `engine_fingerprint = 0x1d52_1470_6eb6_f0bc`):**
+  1. **Native client `can_see` (`04bffea`, `3dc044a`):** Adapter emits `CanEntitySeeTarget(player, ent)` on AG and shadows; [sim/train/dataset.py](../sim/train/dataset.py) mirrors `obs.rs` for both `verb_mask` and shadow `obs[95+9k+7]` (`can_see`) and forces `barrier = 0.0` on falling `ruins_cavein_obstacle`s.
+  2. **Off-arena corridor `flower_cave` dark-thrashing fix (`816bc3d`):** Bounded `fl_entries` (`obs[150..156]`) to `FLOWER_OBS_RANGE = 18.0u` (preserving full `ambient_lights` for visibility fallback), eliminating OOD north-corridor flowers (`19–32u`) that triggered `178` dark-window `EQUIP_HAMBAT` swaps in Trial #46 -> cut live hand swaps **`5–7×`** (`178 → 14–54`) and unlocked `10–20×` clean `DROP_LANTERN` / `PICKUP_LANTERN` cycles per live fight.
+  3. **Monotonic AG `obs[56]` stun/windup timer (`16af764`):** Real DST flips `ag.anim` between `stun_loop ↔ stun_hit` on every melee hit (`253` bogus resets in Trial #53) and splits `atk_pre → paw_loop`. Keeping `ag_anim_start_t` continuous within unified sim states cut counterfactual late-stun (`>= 4.0s`) `ATTACK_AG` overstay `-17.6%` (`97.3% → 79.7%`) and lowered live AG hits (`1` in Trial #59, `3` in `11m 33s` Trial #61).
+  4. **PPO shaping (`39a923b`, `8650f84`, `454e8a5`):** Added `--stun-close-bonus`, `--tentacle-unemerged-mult`, `--dark-unequip-pen`, tightened over-refuel threshold to `78%`, and added strictly client-visible non-farmable `--shadow-atk-prox-pen` (pre-impact windup `< 0.533s` only) and `--cavein-prox-pen` in [sim/train/ppo.py](../sim/train/ppo.py).
+- **Top Local `rev 12` Checkpoints (`.local/train/ppo/`, gitignored; all evaluated deterministically on Day 9.74 World 7):**
+  - **`gru256_v12_ppo_r11/best.pt` (`upd 150`) — All-time Locked Test record (`n=200`, 200ms RTT):** **`42.5%` Overall Win / `46.0%` Kill (`47.0%` Spiders=ON Win / `50.0%` ON Kill, `38%` OFF Win / `42%` OFF Kill)**, `97.0%` P2, `8,679` mean dmg, **`Ret = +0.58` (`+1.51` ON — first positive Locked Test return)**, `ag = 3.23`, `tentacle = 1.78`, `charlie = 0.01`, `spider = 0.01`. Local `80ms` RTT World 7 (`N=64`): **`46.9%` Kill**, `100%` P2, `8,762` dmg, `ag = 3.00`.
+  - **`gru256_v12_ppo_r13/best.pt` (`upd 50`) — All-time Val record (`n=100`, 200ms RTT):** **`45.0%` Win / `51.0%` Kill (`48%` ON Win / `56%` ON Kill)**, `8,974` dmg, `Ret = +1.02`, `0.00` Charlie. Locked Test (`n=200`): `39.5%` Win / `43.0%` Kill, **new low `ag = 2.90`**, `0.00` Charlie. Local `80ms` RTT (`N=64`): **`46.9%` Kill**, **all-time high `8,906` dmg**, **all-time low `tentacle = 1.58`**.
+  - **`gru256_v12_ppo_r10/best.pt` (`upd 175`) — Fastest live DPS:** Locked Test `36%` ON Win / `38%` ON Kill (`437s` mean); local `80ms` RTT `34.4%` Kill (`8,597` dmg, `447s`).
+  - **`gru256_v12_ppo_r14/best.pt` (`upd 125`) — Lowest `80ms` AG hits + zero over-refuel:** Val `40.0%` Win / `41.0%` Kill (`44%` ON Win, `100%` chest conversion, `bulbs_left = 16.0`); Locked Test `35.5%` Win / `39.5%` Kill; `80ms` RTT `39.1%` Kill, **`ag = 2.73`**, `0.00` Charlie.
+  - **`GRU-512` DAgger (`gru512_v12_dagger_r11_360/dagger_gru_512.pt`, `360` rounds / `2.95M` steps):** Reached `41.0%` Val / `34.0%` Test Win before RL; PPO fine-tuning (`r1`/`r2`) stayed passive live (`Trial #50`).
+  - **`ScriptedBaseline` (`baseline.rs`) Locked Test (`n=200` on `rev 12`):** `0.0%` Win / `0.0%` Kill, `39.0%` P2, `3,555` dmg.
+- **Live Steam DST Milestones Through Trial #62 (Real Windows Steam Build 768736, Lag Comp OFF, `combat.lua` DISARMED — 0 live RL kills yet, all outcomes `wilson_died`):**
+  - **Best live damage:** Trial #51 (`rl-gru256-v12-trial-31.jsonl`, `r10` + `816bc3d`): **`239` Ham Bat swings (`~9,373 / 10,000` dmg — ~6% AG HP left)**, `578s`, `11× DROP_LANTERN / 13× PICKUP_LANTERN`, `0` tentacle hits in final 5 min.
+  - **Fastest live Phase 2:** Trial #53 (`trial-33`, `r10` + `816bc3d`): **`p2 = 130.6s` (`2m 10s`, `150 HP` untouched through `01:35`)**, `~8,594` dmg, `20× DROP_LANTERN / 18× PICKUP_LANTERN`.
+  - **Longest live survival:** Trial #61 (`trial-41`, `r10` + `16af764`): **`693.8s` (`11m 33s`)**, `ag = 3`, `tent = 2`, `20× DROP_LANTERN / 23× PICKUP_LANTERN`, `1× REFUEL_LANTERN`, `~7,216` dmg.
+  - **Final trial before pause:** Trial #62 (`trial-42`, `r11` + `16af764`): `594.3s`, `p2 = 279.6s`, `198` AG swings (`~7,863` dmg), `1` tentacle hit, `1` cave-in hit, `68 HP` at `08:46`.
+  - **Exact remaining sim-to-real finding for any future AG RL resumption:** In live World 7, AG spawns in `idle → taunt` for `~3.0s` before aggroing (once Wilson walks within `~14u`), whereas `guardian.rs` spawns AG already aggroed in `Walk` (`paw_loop` at `t = 0.03s`). Walking straight north during `idle/taunt` puts Wilson `~8.6u` from AG when `atk_pre → paw_loop` starts, causing a recurring `-20 HP` opening `gore` at `t = 5.1–6.8s` (~75% of live trials). Modeling AG's `idle → taunt` spawn wake-up in `guardian.rs` (`rev 13`) would eliminate that opening tax immediately.
+- **Clean Runtime & Automated Verification State (Merged `main`, adapter `0.19.69` installed):**
+  - Steam DST, dedicated server, MCP bridge, policy server, and all GPU training processes cleanly stopped; `.local/` untouched and gitignored.
+  - Fixed two real Windows-only test issues from `origin/main`'s `MapUNet` watchdog suite: `WinError 10054` (`ConnectionResetError`) on Job Object socket teardown in [map_model/tests/test_map_model.py](../map_model/tests/test_map_model.py) and libuv Job Object pre-emption / `ECONNRESET` handling in [test/map-predictor.test.mjs](../test/map-predictor.test.mjs) (split into launcher-kill orphan check + independent sibling `arm_parent_exit_watchdog` `WATCHDOG_INTERRUPTED` proof).
+  - **Tests verified on native Windows PC (RTX 3070 CUDA):** **741/741 Node + installed-game Lua passed** (`0` failed, `2` expected Windows symlink skips; full `npm test` `740/741` + `9/9` `test/map-predictor.test.mjs` after fix), **`11/11` `map_model` Python tests passed**, **`44/44` `sim/train` Python + CUDA tests passed**.
+  - **Ready to play with the new `MapUNet` + `poi_watch` toys on Windows PC** (see checklist directly below; note installed adapter is now `0.19.69`, superseding `0.19.68` with both `poi_watch` and native `can_see`).
+
+---
+
+## 1:1 Tile MapUNet Biome & POI Prediction, Dynamic `poi_watch` (`0.19.68` → merged `0.19.69`) & PC Live-Verification Handoff (December 25, 2026)
+
+**Implemented and trained the full offline dataset generator, 1:1 native-tile Residual UNets for both Overworld (`surface`, 43 targets) and Caves (`caves`, 38 targets), expected-travel-time frontier ranker, loopback PyTorch inference server (`127.0.0.1:8768`), dynamic client mod `poi_watch` (`0.19.68`), and `dst-mcp` engine integration (`dst_predict_map`, `dst_watch_pois`, `find_poi`, and automatic need-scoped frontier scoring in `src/survival.mjs`). Live Steam client + dedicated server gameplay verification is moving to the Windows PC where DST runs faster.**
+
+### What Was Delivered & Verified
+
+1. **10,000-Map Offline Dataset & 30-Epoch MPS Checkpoints (`map_model/`):**
+   - Generated `5,000` Overworld + `5,000` Caves default survival worlds offline via `dontstarve_dedicated_server_nullrenderer` (`0` failures), filtered `44` rare `>512` worldgen outliers (`10` surface, `34` caves) into deterministic shard-independent 90/5/5 splits (`surface`: `4,490 / 250 / 250`; `caves`: `4,470 / 248 / 248`), padded cleanly to `PAD_SIZE = 512` (`FORMAT_VERSION = 2`, `TAXONOMY_HASH = 3ad1b680272899b5`) using exact DST `GetTileCoordsAtPoint` alignment (`0` impassable POIs).
+   - Trained two 9.76M-param `MapUNet` checkpoints for 30 epochs each on Apple MPS (`bf16`, GPU-side `PoiTargetSmoother`, zero overfitting):
+     - **Overworld (`.local/map_model/surface_unet.pt`, ep 29):** `val_loss = 0.5274`, test `fog_mIoU = 0.224` (`0.236` @ 0.35); 100-map test peak localization (`top-1` / `top-3` tiles): `evergreen 1.7t/0.6t`, `twigs 3.3t/1.6t`, `grass 8.5t/3.4t`, `gold_rock 15.5t/6.0t`, `pighouse 26.5t/14.6t`, `glommer 99.7t/75.4t`, `pigking 101.8t/79.0t`, `dragonfly 116.3t/91.7t`, `oasis 126.3t/98.3t`.
+     - **Caves (`.local/map_model/caves_unet.pt`, ep 30):** `val_loss = 0.5711`, test `fog_mIoU = 0.140` (`0.148` @ 0.35); 100-map test peak localization: `lightbulb 5.1t/2.0t`, `lichen 9.6t/4.7t`, `glowberry 16.5t/7.3t`, `ancient_altar 59.7t/42.9t`, `ancient_guardian 122.6t/100.6t`.
+2. **Expected-Travel-Time Frontier Ranker & 50-Map Held-Out Test Benchmarks (`map_model/frontier_planner.py`, `eval_travel.py`):**
+   - Exact 1:1 8-connected geodesic Dijkstra (no corner-cutting, `1.3×` road speed bonus) paired with median fog-floor subtraction (keeping sparse boundary fog blocks eligible), mean+max 4×4 pooling, peak sharpening (`γ=3.0`, `top_q=0.30`), and inverse squared total travel cost (`walk + 1.8·d_fog + 12`).
+   - Strict revealed-only 50-map held-out test benchmarks (120-step budget; travel reductions report mean road-adjusted travel distance on paired episodes where both policies succeeded):
+     - **Overworld:** `poi_pigking` **`32/50` (64%) vs `7/50` (14%, 4.6×)**; `poi_oasis` **`28/50` vs `8/50` (3.5×, `-50.7%` paired travel)**; `poi_pighouse` **`50/50` vs `40/50` (`-47.0%` paired travel)**; `poi_gold_rock` **`50/50` vs `48/50` (`-30.1%` paired travel)**.
+     - **Caves:** `poi_ancient_altar` **`23/50` (46%) vs `0/50`**; `poi_ancient_guardian` **`2/50` vs `0/50`**; `poi_glowberry` **`35/50` vs `29/50` (`-72.3%` paired travel)**; `poi_lightbulb` **`50/50` (`-92.3%` paired travel)**.
+3. **Dynamic `poi_watch` (`0.19.68`), Cross-Platform `map:*` Launcher & MCP Integration:**
+   - Adapter **`0.19.68`** (`mod/modmain.lua` SHA-256 `f856db9042742165ced2180c39ae3c93b1f68b481ba8f772c7e999ffe4237a62`; `mod/scripts/dst_mcp/combat.lua` completely untouched at `53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55`): adds `"poi_watch"` capability, runtime-synced `poi_watch` list (cap 64), isolated `observation.watched_pois`, and echoed `observation.poi_watch`.
+   - `map_model/serve.py`: loopback-only `127.0.0.1:8768`, Host/Origin checks, pre-body `BoundedSemaphore(2)` admission, device-scoped `supports_bf16` + `torch.cuda.device`, and synchronized MPS/CUDA startup warmup.
+   - `scripts/map-python.mjs` + `package.json`: cross-platform Python venv launcher (`npm run map:serve|generate|train|eval`) supporting Windows `.local/venv/Scripts/python.exe`, macOS/Linux `.local/venv/bin/python`, and `DST_MAP_PYTHON`.
+   - `src/map-predictor.mjs`, `src/bridge.mjs`, `src/survival.mjs`, `src/tasks.mjs`, `src/tools.mjs`: added `dst_predict_map`, `dst_watch_pois`, `find_poi` goal (`poi_*` over `biome_*` precedence, custom watched prefabs, delayed Lua ack wait), need-scoped frontier bonus in `explore()`, `2500 ms` loopback client timeout, and graceful offline fallback.
+   - Documentation & compact README examples: added [`docs/MAP_UNET.md`](MAP_UNET.md), updated [`README.md`](../README.md) with compact Pig King (`494 KB`) & Ancient Pseudoscience Station (`807 KB`) animated GIFs under `docs/media/`.
+
+### Automated & Loopback Verification State (Live Steam Gameplay Pending on PC)
+
+- **Python `map_model` tests (`map_model/tests/test_map_model.py`):** **11/11 passed** (taxonomy aliases, odd/even tile roundtrip, nested/quoted entity parsing, zero-leakage fog + unrevealed spawn, checkpoint shard/vocab validation, sealed-wall & sparse-fog frontier ranking, NaN rejection, heterogeneous CUDA BF16 & warmup sync, Win32 Job Object failure/forced-exit grandchild teardown, interrupted host-lock retention, and HTTP `/predict` bounds & `@torch.no_grad()`).
+- **Node + installed-game Lua tests (`npm test`):** **743 passed, 0 failed** (including `test/map-predictor.test.mjs`, `test/tools.test.mjs`, `test/mod.test.mjs` with `poi_watch` Lua sandbox checks, `resolveMapPython` Windows/macOS fixtures, and `map-python.mjs` SIGTERM forwarding / exit-code propagation).
+- **Loopback `map:serve` + MCP E2E (Apple MPS):** Loaded both trained checkpoints (`surface` ep 29, `caves` ep 30), verified `/health`, `dst_watch_pois`, `dst_predict_map` (with ranked frontiers + `render_png: true`), and `dst_plan` (`find_poi`) at **83 ms** Overworld (6,348 tiles, 4 targets) / **72 ms** Caves (6,354 tiles, 6 targets).
+- **Pre-Delivery Codex Code Reviews (`gpt-6.3-astra`, medium reasoning):** 4 completed review cycles across `767bfdb..82ce186` (core ML pipeline & MCP integration, dynamic `poi_watch`, expected-travel-time frontier ranker, and `map:serve` warmup/timeout), all reaching **`verdict: "pass"`** with **0 open P0–P2 findings**; final pre-push review covers the Windows launcher, `DST_GAME_DIR` guard, and handoff docs.
+- **Live Steam Client + Dedicated Server Verification:** **Pending on Windows PC** (see checklist below).
+
+### Next Steps on Windows PC (Live Verification & Gameplay Run)
+
+1. **Pull & reinstall adapter `0.19.68`** (with DST closed, keep **Lag Compensation OFF**):
+   ```powershell
+   git pull origin main
+   npm ci
+   npm run install:mod
+   npm test
+   ```
+2. **Verify Python dependencies & provision `.local/map_model/` checkpoints** (gitignored; see [`docs/MAP_UNET.md`](MAP_UNET.md#1-python-environment--dependencies-required-for-both-inference-and-training)):
+   - Ensure `.local/venv` (or `DST_MAP_PYTHON`) has `torch` and `numpy` installed (required for both `npm run map:serve` inference and local training).
+   - Copy `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` (`~37 MB` each) from the Mac, **or** generate & train locally on PC CUDA:
+     ```powershell
+     npm run map:generate -- --shard both --count 5000 --workers 12
+     npm run map:train -- --shard surface --epochs 30 --batch-size 8 --workers 4
+     npm run map:train -- --shard caves --epochs 30 --batch-size 8 --workers 4
+     ```
+3. **Provision or select an owned paired Caves cluster & start services:**
+   - Testing both Overworld and Caves requires either an existing owned caves-enabled cluster or a fresh ignored `DST_STORAGE_ROOT` initialized with `--caves` (see [`README.md#a-fresh-world-with-caves`](../README.md#a-fresh-world-with-caves); copy the cluster token into that cluster without overwriting existing saves):
+     ```powershell
+     # Fresh paired world example (use the same DST_STORAGE_ROOT for setup and launch)
+     $env:DST_STORAGE_ROOT = "$PWD\.local\map-unet-live"
+     npm run setup:game-server -- --caves
+     ```
+   - Launch the inference server, bridge, and dedicated server in three terminals:
+     ```powershell
+     # Terminal A (auto-selects CUDA on PC; warms up & syncs on startup)
+     npm run map:serve
+     # Terminal B
+     npm start
+     # Terminal C (with the same DST_STORAGE_ROOT if using a dedicated paired cluster)
+     npm run start:game-server
+     ```
+   Confirm `http://127.0.0.1:8768/health` reports `loaded_shards: ["caves", "surface"]` on `cuda`.
+4. **Live acceptance checks on real Steam DST (`docs/MAP_UNET.md`):**
+   - Confirm `dst_observe` reports `observation.adapter.version === "0.19.68"`, `observation.adapter.capabilities` includes `"poi_watch"`, and `observation.poi_watch` echoes the active shard watch list.
+   - Verify a non-default prefab such as `stagehand` is absent from `observation.poi_watch`, call `dst_watch_pois` with `{"mode": "add", "prefabs": ["stagehand"]}`, confirm `observation.poi_watch` echoes `"stagehand"`, and verify `observation.watched_pois` reports witnessed watched landmarks without polluting `observation.targets` or `observation.threats`.
+   - Call `dst_predict_map` on both Overworld (`["pig king biome", "pig houses", "gold rocks"]`) and Caves (after opening a sinkhole and descending via `dst_cave_travel`: `["light bulbs", "mud biome", "glowberries", "the ruins", "ancient pseudo science station", "the ancient guardian"]`), verifying non-empty `ranked_frontiers` and `peaks`.
+   - Run a live `dst_task_start` with `{"goal": {"type": "find_poi", "target": "gold_rocks"}}` (and `"pig_king"` / `"ancient_altar"`), confirming UNet frontier steering completes on a real witnessed sighting, then save and stop the isolated server cleanly.
+
+---
+
 ## `SIM_SEMANTICS_REV = 11` Live 8-Ray Ground Clearance, Procedural Ruins Generalization & Live Trials #16–#17 (`0.19.67` Verified · December 24, 2026)
 
 **After `gru256_v10_ppo_r5` set a new `rev 10` Locked Test damage record (`14.0%` Win / `18.0%` Spiders=ON / `7,801` dmg / `100%` P2 / `0.0%` timeout), we fixed the real sim-to-real arena-edge bug that caused Trial #15's 18s south-cliff stall and generalized arena geometry across arbitrary Ruins worlds via `SIM_SEMANTICS_REV = 11` (`engine_fingerprint = 0xdb51_2b78_7812_6e14`, zero change to the 196-float `obs_schema_hash = 0x1450_6574_103c_945d`) + adapter `0.19.67` (Lag Comp OFF, `mod/scripts/dst_mcp/combat.lua` completely untouched at `SHA-256 = 53f0e02f5675beea...`):**

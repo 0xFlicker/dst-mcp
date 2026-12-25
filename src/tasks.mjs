@@ -3,6 +3,7 @@ import { caveScoutSighting } from './cave-forage.mjs';
 import { guardianOnApproach } from './labyrinth.mjs';
 import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, isIdleFrog } from './navigation.mjs';
+import { MapPredictorClient, targetForGoal } from './map-predictor.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 
@@ -17,6 +18,7 @@ export class SurvivalTasks {
     this.navigationSession = null;
     this.navigationKey = null;
     this.observedAt = null;
+    this.mapPredictor = new MapPredictorClient();
   }
 
   public(job) {
@@ -121,7 +123,10 @@ export class SurvivalTasks {
     }
     this.observedAt = b.clock();
     this.navigation = observeNavigation(this.navigation, b.observation);
-    if (key) b.navigationStore.set(key, snapshotNavigation(this.navigation));
+    if (key) {
+      b.navigationStore.set(key, snapshotNavigation(this.navigation));
+      this.mapPredictor.observe(key, b.observation, this.navigation);
+    }
 
     const job = this.active;
     const observation = b.observation;
@@ -145,7 +150,27 @@ export class SurvivalTasks {
     const b = this.bridge;
     const job = this.active;
     if (!job) return;
-    job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock() };
+    const shard = b.observation?.world?.shard;
+    const poiWatchCustom = typeof b.explicitCustomPoiWatch === 'function' ? b.explicitCustomPoiWatch() : [];
+    const predSpec = targetForGoal(shard, job.goal, undefined, poiWatchCustom);
+    if (predSpec && this.navigationKey) {
+      this.mapPredictor.refreshAsync({
+        worldKey: this.navigationKey,
+        shard,
+        player: b.observation?.player,
+        frontiers: this.navigation.frontiers,
+        target: predSpec.target,
+      });
+    }
+    const cachedPred = predSpec && this.navigationKey
+      ? this.mapPredictor.getCached(this.navigationKey, predSpec.target, {
+          player: b.observation?.player,
+          frontiers: this.navigation.frontiers,
+        })
+      : null;
+    const mapPrediction = cachedPred ? { target: predSpec.target, need: predSpec.need, prediction: cachedPred } : null;
+    const poiWatch = typeof b.activePoiWatch === 'function' ? b.activePoiWatch(shard) : [];
+    job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock(), map_prediction: mapPrediction, poi_watch: poiWatch, poi_watch_custom: poiWatchCustom };
     if (job.session === b.session && b.lifecycle === 'in_game' && !b.observation.observation_failed
       && job.goal.type === 'craft' && Array.isArray(b.observation.recipe_watch) && !b.observation.recipes?.[job.goal.recipe]
       && !b.observation.recipe_watch.includes(job.goal.recipe)) return;

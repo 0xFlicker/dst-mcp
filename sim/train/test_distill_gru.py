@@ -601,6 +601,45 @@ class DistillGruTests(unittest.TestCase):
         pen = _compute_discipline_penalties(obs, v, weak_ag_pen=0.025)
         np.testing.assert_allclose(pen, [0.025, 0.025, 0.0, 0.025, 0.0, 0.0], atol=1e-6)
 
+    def test_compute_shadow_atk_and_cavein_prox_penalties(self) -> None:
+        from sim.train.ppo import _compute_cavein_prox_penalty, _compute_shadow_atk_prox_penalty
+
+        obs = np.zeros((3, OBS_DIM), dtype=np.float32)
+        done = np.array([False, False, True], dtype=bool)
+        # Env 0: Terrorbeak in pre-impact windup (atk=1, aelap=0.2s -> 0.10 < 0.27) at 2.0u -> fires with 1.5x mult
+        obs[0, 95] = 1.0
+        obs[0, 95 + 3] = 1.0
+        obs[0, 95 + 5] = 1.0
+        obs[0, 95 + 6] = 0.10
+        obs[0, 95 + 8] = 2.0 / 25.0
+        # Env 1: Crawler post-impact recovery (aelap=0.6s -> 0.30 >= 0.27) at 2.0u -> 0.0 (allows counter-hit!)
+        obs[1, 95] = 1.0
+        obs[1, 95 + 5] = 1.0
+        obs[1, 95 + 6] = 0.30
+        obs[1, 95 + 8] = 2.0 / 25.0
+        # Env 2: done -> 0.0
+        obs[2, 95] = 1.0
+        obs[2, 95 + 3] = 1.0
+        obs[2, 95 + 5] = 1.0
+        obs[2, 95 + 6] = 0.05
+        obs[2, 95 + 8] = 1.0 / 25.0
+        p_sh = _compute_shadow_atk_prox_penalty(obs, done, 0.20, radius=4.1)
+        self.assertGreater(float(p_sh[0]), 0.14)
+        self.assertEqual(float(p_sh[1]), 0.0)
+        self.assertEqual(float(p_sh[2]), 0.0)
+
+        # Cavein: Env 0 falling at 1.75u (half of 3.5u -> 0.10); Env 1 settled (falling=0) at 1.0u -> 0.0
+        obs[0, 59] = 1.0
+        obs[0, 60] = 1.75 / 25.0
+        obs[0, 63] = 1.0
+        obs[1, 59] = 1.0
+        obs[1, 60] = 1.0 / 25.0
+        obs[1, 63] = 0.0
+        p_ci = _compute_cavein_prox_penalty(obs, done, 0.20, radius=3.5)
+        self.assertAlmostEqual(float(p_ci[0]), 0.10, places=5)
+        self.assertEqual(float(p_ci[1]), 0.0)
+        self.assertEqual(float(p_ci[2]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
