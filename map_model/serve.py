@@ -45,7 +45,7 @@ from .taxonomy import (
     tile_id_to_vocab,
     world_to_tile,
 )
-from .train import DEFAULT_MODEL_DIR, load_checkpoint, select_device
+from .train import DEFAULT_MODEL_DIR, load_checkpoint, select_device, supports_bf16
 
 MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MB max payload for full revealed tile map
 MAX_REVEALED_TILES = PAD_SIZE * PAD_SIZE
@@ -78,6 +78,32 @@ class MapPredictionEngine:
         self.total_ms = 0.0
         self.reload()
 
+    @torch.no_grad()
+    def _forward_model(
+        self, model: torch.nn.Module, tv_t: torch.Tensor, cf_t: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        use_bf16 = supports_bf16(self.device)
+        if self.device.type == "cuda":
+            with torch.cuda.device(self.device):
+                if use_bf16:
+                    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        return model(tv_t, cf_t)
+                return model(tv_t, cf_t)
+        if use_bf16:
+            with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+                return model(tv_t, cf_t)
+        return model(tv_t, cf_t)
+
+    @torch.no_grad()
+    def _warmup_model(self, model: torch.nn.Module) -> None:
+        """Pre-compile accelerator kernels on MPS/CUDA so the first live /predict is fast."""
+        if self.device.type not in ("mps", "cuda"):
+            return
+        cont_ch = int(model.config["cont_channels"])
+        tv = torch.zeros((1, PAD_SIZE, PAD_SIZE), dtype=torch.long, device=self.device)
+        cf = torch.zeros((1, cont_ch, PAD_SIZE, PAD_SIZE), dtype=torch.float32, device=self.device)
+        self._forward_model(model, tv, cf)
+
     def reload(self) -> None:
         with self._lock:
             self.models.clear()
@@ -95,6 +121,7 @@ class MapPredictionEngine:
                         "metrics": ckpt.get("metrics", {}),
                         "taxonomy_hash": ckpt.get("taxonomy_hash"),
                     }
+                    self._warmup_model(model)
 
     def health(self) -> Dict[str, Any]:
         return {
@@ -258,12 +285,7 @@ class MapPredictionEngine:
             model = self.models[shard]
             tv_t = torch.from_numpy(tv_pad).unsqueeze(0).to(self.device)
             cf_t = torch.from_numpy(cont_pad).unsqueeze(0).to(self.device)
-            use_bf16 = self.device.type in ("mps", "cuda")
-            if use_bf16:
-                with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16):
-                    b_logits, p_logits = model(tv_t, cf_t)
-            else:
-                b_logits, p_logits = model(tv_t, cf_t)
+            b_logits, p_logits = self._forward_model(model, tv_t, cf_t)
             b_probs_pad = torch.sigmoid(b_logits.float())[0].cpu().numpy()
             p_probs_pad = torch.sigmoid(p_logits.float())[0].cpu().numpy()
 

@@ -358,6 +358,30 @@ class TestMapModel(unittest.TestCase):
             self.assertFalse(_supports_bf16(torch.device("cuda:1")))
             self.assertEqual(active_idx[0], 0)
 
+        # Reverse heterogeneous multi-GPU check: BF16 supported only on cuda:1; verify forward-pass scoping
+        observed = []
+
+        @contextlib.contextmanager
+        def _fake_autocast(device_type, dtype):
+            observed.append(("autocast", device_type, dtype, active_idx[0]))
+            yield
+
+        class _DummyModel:
+            def __call__(self, tv, cf):
+                observed.append(("forward", active_idx[0]))
+                return tv, cf
+
+        eng = object.__new__(MapPredictionEngine)
+        eng.device = torch.device("cuda:1")
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+            "torch.cuda.device", side_effect=_fake_cuda_device
+        ), mock.patch("torch.cuda.is_bf16_supported", side_effect=lambda: active_idx[0] == 1), mock.patch(
+            "torch.amp.autocast", side_effect=_fake_autocast
+        ):
+            eng._forward_model(_DummyModel(), torch.zeros(1), torch.zeros(1))
+            self.assertEqual(active_idx[0], 0)
+        self.assertEqual(observed, [("autocast", "cuda", torch.bfloat16, 1), ("forward", 1)])
+
         # Negative and zero --max-steps / --maps must be rejected by CLI parser (F-204)
         parser = _build_arg_parser()
         ok_args = parser.parse_args(["--shard", "surface", "--maps", "5", "--max-steps", "1"])

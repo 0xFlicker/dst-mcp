@@ -39,6 +39,20 @@ def select_device(requested: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def supports_bf16(device: torch.device) -> bool:
+    """Return True only when the selected accelerator supports BF16 autocast."""
+    if device.type == "mps":
+        mps_backend = getattr(torch.backends, "mps", None)
+        return bool(mps_backend is not None and mps_backend.is_available())
+    if device.type == "cuda":
+        fn = getattr(torch.cuda, "is_bf16_supported", None)
+        if not (torch.cuda.is_available() and callable(fn)):
+            return False
+        with torch.cuda.device(device):
+            return bool(fn())
+    return False
+
+
 class PoiTargetSmoother(nn.Module):
     """Fast GPU/MPS separable Gaussian dilation for sparse POI target channels."""
 

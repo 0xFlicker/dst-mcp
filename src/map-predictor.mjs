@@ -13,7 +13,7 @@ const DEFAULT_ODD_GRID = 511; // exact tile alignment for odd DST maps (425, 453
 const DEFAULT_EVEN_GRID = 512; // exact tile alignment for even DST maps (454, 512)
 const TILE_SIZE = 4;
 const DEFAULT_URL = 'http://127.0.0.1:8768';
-const DEFAULT_TIMEOUT_MS = 450;
+const DEFAULT_TIMEOUT_MS = 2500;
 const CACHE_TTL_MS = 15_000;
 
 const validPoint = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);

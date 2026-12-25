@@ -24,21 +24,9 @@ from .fog_sim import _TILE_PASSABLE_LUT, _TILE_TO_VOCAB_LUT, _stamp_disk, build_
 from .frontier_planner import compute_geodesic_distance, rank_frontiers_for_target, reconstruct_path
 from .parse_save import load_parsed_map
 from .taxonomy import PAD_SIZE, get_shard_spec, pad_offset, tile_to_world
-from .train import DEFAULT_DATASET_DIR, DEFAULT_MODEL_DIR, load_checkpoint, select_device
+from .train import DEFAULT_DATASET_DIR, DEFAULT_MODEL_DIR, load_checkpoint, select_device, supports_bf16
 
-
-def _supports_bf16(device: torch.device) -> bool:
-    """Return True only when the selected accelerator supports BF16 autocast."""
-    if device.type == "mps":
-        mps_backend = getattr(torch.backends, "mps", None)
-        return bool(mps_backend is not None and mps_backend.is_available())
-    if device.type == "cuda":
-        fn = getattr(torch.cuda, "is_bf16_supported", None)
-        if not (torch.cuda.is_available() and callable(fn)):
-            return False
-        with torch.cuda.device(device):
-            return bool(fn())
-    return False
+_supports_bf16 = supports_bf16
 
 
 def _positive_int(raw: str) -> int:
