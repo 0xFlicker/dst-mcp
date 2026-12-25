@@ -96,13 +96,19 @@ class MapPredictionEngine:
 
     @torch.no_grad()
     def _warmup_model(self, model: torch.nn.Module) -> None:
-        """Pre-compile accelerator kernels on MPS/CUDA so the first live /predict is fast."""
+        """Pre-compile accelerator kernels on MPS/CUDA and synchronize before serving."""
         if self.device.type not in ("mps", "cuda"):
             return
         cont_ch = int(model.config["cont_channels"])
         tv = torch.zeros((1, PAD_SIZE, PAD_SIZE), dtype=torch.long, device=self.device)
         cf = torch.zeros((1, cont_ch, PAD_SIZE, PAD_SIZE), dtype=torch.float32, device=self.device)
         self._forward_model(model, tv, cf)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        elif self.device.type == "mps":
+            mps_mod = getattr(torch, "mps", None)
+            if mps_mod is not None and hasattr(mps_mod, "synchronize"):
+                mps_mod.synchronize()
 
     def reload(self) -> None:
         with self._lock:

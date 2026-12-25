@@ -358,17 +358,31 @@ class TestMapModel(unittest.TestCase):
             self.assertFalse(_supports_bf16(torch.device("cuda:1")))
             self.assertEqual(active_idx[0], 0)
 
-        # Reverse heterogeneous multi-GPU check: BF16 supported only on cuda:1; verify forward-pass scoping
+        # Reverse heterogeneous multi-GPU check: BF16 supported only on cuda:1; verify autocast
+        # stays active during forward, unsupported GPU stays FP32, and exceptions restore device (F-402)
         observed = []
+        autocast_active = [False]
 
         @contextlib.contextmanager
         def _fake_autocast(device_type, dtype):
-            observed.append(("autocast", device_type, dtype, active_idx[0]))
-            yield
+            autocast_active[0] = True
+            observed.append(("autocast_enter", device_type, dtype, active_idx[0]))
+            try:
+                yield
+            finally:
+                autocast_active[0] = False
+                observed.append(("autocast_exit", active_idx[0]))
 
         class _DummyModel:
+            config = {"cont_channels": 8}
+
+            def __init__(self, fail: bool = False) -> None:
+                self.fail = fail
+
             def __call__(self, tv, cf):
-                observed.append(("forward", active_idx[0]))
+                observed.append(("forward", active_idx[0], autocast_active[0]))
+                if self.fail:
+                    raise RuntimeError("boom")
                 return tv, cf
 
         eng = object.__new__(MapPredictionEngine)
@@ -380,7 +394,48 @@ class TestMapModel(unittest.TestCase):
         ):
             eng._forward_model(_DummyModel(), torch.zeros(1), torch.zeros(1))
             self.assertEqual(active_idx[0], 0)
-        self.assertEqual(observed, [("autocast", "cuda", torch.bfloat16, 1), ("forward", 1)])
+            self.assertFalse(autocast_active[0])
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                eng._forward_model(_DummyModel(fail=True), torch.zeros(1), torch.zeros(1))
+            self.assertEqual(active_idx[0], 0)
+            self.assertFalse(autocast_active[0])
+        self.assertEqual(
+            observed[:3],
+            [("autocast_enter", "cuda", torch.bfloat16, 1), ("forward", 1, True), ("autocast_exit", 1)],
+        )
+
+        # Unsupported selected CUDA GPU skips autocast while staying scoped to cuda:1
+        observed.clear()
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+            "torch.cuda.device", side_effect=_fake_cuda_device
+        ), mock.patch("torch.cuda.is_bf16_supported", return_value=False), mock.patch(
+            "torch.amp.autocast", side_effect=_fake_autocast
+        ):
+            eng._forward_model(_DummyModel(), torch.zeros(1), torch.zeros(1))
+            self.assertEqual(active_idx[0], 0)
+        self.assertEqual(observed, [("forward", 1, False)])
+
+        # Warmup synchronizes accelerator before returning and propagates sync errors (F-401)
+        synced = []
+        with mock.patch.object(eng, "_forward_model", return_value=(None, None)), mock.patch(
+            "torch.zeros", return_value=None
+        ), mock.patch("torch.cuda.synchronize", side_effect=lambda d: synced.append(d)):
+            eng._warmup_model(_DummyModel())
+        self.assertEqual(synced, [torch.device("cuda:1")])
+        with mock.patch.object(eng, "_forward_model", return_value=(None, None)), mock.patch(
+            "torch.zeros", return_value=None
+        ), mock.patch("torch.cuda.synchronize", side_effect=RuntimeError("async cuda failure")):
+            with self.assertRaisesRegex(RuntimeError, "async cuda failure"):
+                eng._warmup_model(_DummyModel())
+
+        eng_mps = object.__new__(MapPredictionEngine)
+        eng_mps.device = torch.device("mps")
+        mps_synced = []
+        with mock.patch.object(eng_mps, "_forward_model", return_value=(None, None)), mock.patch(
+            "torch.zeros", return_value=None
+        ), mock.patch("torch.mps.synchronize", side_effect=lambda: mps_synced.append("mps")):
+            eng_mps._warmup_model(_DummyModel())
+        self.assertEqual(mps_synced, ["mps"])
 
         # Negative and zero --max-steps / --maps must be rejected by CLI parser (F-204)
         parser = _build_arg_parser()

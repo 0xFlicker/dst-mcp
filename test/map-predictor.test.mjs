@@ -121,6 +121,67 @@ test('MapPredictorClient handles offline errors, changed frontiers, and out-of-o
   assert.equal(client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers: fB }), null);
 });
 
+test('MapPredictorClient default 2500ms timeout tolerates 600ms responses and aborts stalled requests', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let clock = 1000;
+  let mode = 'slow_ok';
+  const abortAwareFetch = (_url, opts) => new Promise((resolve, reject) => {
+    const onAbort = () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+    if (opts?.signal?.aborted) return onAbort();
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+    if (mode === 'slow_ok') {
+      setTimeout(() => {
+        opts?.signal?.removeEventListener('abort', onAbort);
+        resolve({
+          ok: true,
+          async json() {
+            return { predictions: { poi_pigking: { max_fog_prob: 0.7, ranked_frontiers: [{ x: 20, z: 0, score: 1.0 }] } } };
+          },
+        });
+      }, 600);
+    }
+  });
+
+  const client = new MapPredictorClient({ baseUrl: 'http://127.0.0.1:8768', fetchImpl: abortAwareFetch, now: () => clock });
+  const worldKey = JSON.stringify(['w_timeout', 'surface']);
+  const tiles = Array.from({ length: 12 }, (_, i) => ({ x: i * 4, z: 0, tile: 6, passable: true }));
+  client.observe(worldKey, { lifecycle: 'in_game', map_samples: tiles });
+  const frontiers = [{ x: 20, z: 0 }];
+
+  // 1. 600ms response succeeds cleanly under the 2500ms default timeout (would fail under old 450ms)
+  const slowPromise = client.predict({ worldKey, shard: 'surface', player: { x: 0, z: 0 }, frontiers, targets: ['poi_pigking'] });
+  t.mock.timers.tick(600);
+  const slowRes = await slowPromise;
+  assert.equal(slowRes.predictions.poi_pigking.max_fog_prob, 0.7);
+
+  // 2. Non-blocking refreshAsync caches a 600ms response, then clears cache when a later refresh stalls past 2500ms
+  client.refreshAsync({ worldKey, shard: 'surface', player: { x: 0, z: 0 }, frontiers, target: 'poi_pigking' });
+  t.mock.timers.tick(600);
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers })?.max_fog_prob, 0.7);
+
+  mode = 'stall';
+  clock += 20_000;
+  const stallPromise = client.predict({ worldKey, shard: 'surface', player: { x: 0, z: 0 }, frontiers, targets: ['poi_pigking'] });
+  t.mock.timers.tick(2499);
+  let settledEarly = false;
+  stallPromise.then(() => { settledEarly = true; }, () => { settledEarly = true; });
+  await Promise.resolve();
+  assert.equal(settledEarly, false, 'must not abort before 2500ms deadline');
+  t.mock.timers.tick(1);
+  await assert.rejects(stallPromise, { name: 'AbortError' });
+
+  clock += 20_000;
+  client.refreshAsync({ worldKey, shard: 'surface', player: { x: 0, z: 0 }, frontiers, target: 'poi_pigking' });
+  t.mock.timers.tick(2500);
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(client.getCached(worldKey, 'poi_pigking', { player: { x: 0, z: 0 }, frontiers }), null);
+});
+
 test('survival planner steers find_poi accurately, rejects invalid targets, and ignores unrelated predictions during food detours', () => {
   const baseObs = {
     lifecycle: 'in_game',
