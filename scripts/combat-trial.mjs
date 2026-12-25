@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import { localRoot, projectRoot } from './paths.mjs';
 import { setupServer } from './server-setup.mjs';
 import { captureTrialBaseline, startGameServer, verifyTrialManifest } from './server-controller.mjs';
-import { isClockwork, isSanityShadow, passageScenarios, scenarios } from './server-operations.mjs';
+import { isClockwork, isEvadeScenario, isSanityShadow, passageScenarios, scenarios, trialArmors, trialWeapons } from './server-operations.mjs';
 import { provisionScenarios } from './provision-fixtures.mjs';
 import { isBeefaloPair, ObservedBeefaloPair, scoreHerdSplit } from './beefalo-pair.mjs';
 import { computeRuntimeBuild, runtimeFiles } from '../src/runtime-build.mjs';
@@ -61,28 +61,38 @@ export function selectObservedTarget(observation, scenario) {
   const candidates = [...(observation.mobs ?? []), ...(observation.targets ?? []), ...(observation.threats ?? [])]
     .filter(target => wanted.includes(target.prefab) && target.attackable === true && target.dead !== true
       && (scenario !== 'frankenpig_house' || isFrankenPig(target))
+      && (scenario !== 'werepig' || target.werepig === true)
       && target.target_id != null && Number.isFinite(target.distance) && target.distance <= 35);
-  const bishopFirst = wanted.includes('bishop') && wanted.some(prefab => prefab !== 'bishop');
-  candidates.sort((a, b) => (bishopFirst ? Number(b.prefab === 'bishop') - Number(a.prefab === 'bishop') : 0)
+  const bishopFirst = (wanted.includes('bishop') || wanted.includes('bishop_nightmare'))
+    && wanted.some(prefab => prefab !== 'bishop' && prefab !== 'bishop_nightmare');
+  candidates.sort((a, b) => (bishopFirst ? Number(b.prefab === 'bishop' || b.prefab === 'bishop_nightmare') - Number(a.prefab === 'bishop' || a.prefab === 'bishop_nightmare') : 0)
     || a.distance - b.distance);
   return candidates[0] ?? null;
 }
 
-export function verifyLoadout(observation, baseline) {
+export function verifyLoadout(observation, baseline, { weapon = 'axe', armor = 'armorwood' } = {}) {
   const player = observation.player;
   if (observation.lifecycle !== 'in_game' || player?.prefab !== 'wilson' || !Number.isFinite(player?.health?.current) || !(player?.health?.current > 0)) throw new Error('Trial requires the same living Wilson, not a new lobby or ghost.');
   if (player.movement_prediction !== false) throw new Error('Lag Compensation must be OFF for this trial.');
   if (!player.controls_enabled) throw new Error('Close blocking menus before the trial.');
   const equipped = observation.inventory?.equipped;
-  if (equipped?.hands?.prefab !== 'axe' || equipped?.body?.prefab !== 'armorwood') throw new Error('Observed axe and log suit must be equipped.');
-  if (![equipped.hands.percent, equipped.body.percent].every(value => Number.isFinite(value) && value > 0 && value <= 1)) throw new Error('Trial equipment durability must be observed and nonzero.');
+  const armorSlot = armor === 'footballhat' ? equipped?.head : equipped?.body;
+  if (equipped?.hands?.prefab !== weapon || armorSlot?.prefab !== armor) {
+    throw new Error(weapon === 'axe' && armor === 'armorwood'
+      ? 'Observed axe and log suit must be equipped.'
+      : `Observed ${weapon} and ${armor} must be equipped.`);
+  }
+  const weaponPct = equipped.hands.perish_percent ?? equipped.hands.percent;
+  const armorPct = armorSlot.percent;
+  if (![weaponPct, armorPct].every(value => Number.isFinite(value) && value > 0 && value <= 1)) throw new Error('Trial equipment durability must be observed and nonzero.');
+  const expectedWeaponPct = baseline?.weapon_pct ?? baseline?.axe;
   if (baseline && (player.health.current !== baseline.health
-    || Math.abs(equipped.hands.percent - baseline.axe) > 0.01 || Math.abs(equipped.body.percent - baseline.armor) > 0.01)) {
+    || Math.abs(weaponPct - expectedWeaponPct) > 0.01 || Math.abs(armorPct - baseline.armor) > 0.01)) {
     throw new Error('Restored health/equipment differs from the prepared baseline.');
   }
   if (Number.isFinite(baseline?.day) && (observation.world?.day !== baseline.day || observation.world?.phase !== baseline.phase)) throw new Error('Restored world clock differs from the prepared baseline.');
   if (Number.isFinite(baseline?.x) && Number.isFinite(baseline?.z) && Math.hypot(player.x - baseline.x, player.z - baseline.z) > 1) throw new Error('Restored survivor position differs from the prepared baseline.');
-  return { health: player.health.current, axe: equipped.hands.percent, armor: equipped.body.percent,
+  return { health: player.health.current, axe: weaponPct, weapon, weapon_pct: weaponPct, armor: armorPct, armor_prefab: armor,
     hunger: player.hunger?.current, sanity: player.sanity?.current, day: observation.world?.day,
     phase: observation.world?.phase, x: player.x, z: player.z };
 }
@@ -108,18 +118,36 @@ export function houseTrialCommand(observation, demolished) {
   return { name: 'dst_attack', args: { target_id: String(target.target_id) } };
 }
 
-export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair }) {
+export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair, armor = 'armorwood', rlReceipt = null }) {
   const wanted = scenarios[scenario].length, maxHits = wanted > 1 ? 2 : 1;
   const health = final?.player?.health?.current ?? null;
+  const armorSlot = armor === 'footballhat' ? final?.inventory?.equipped?.head : final?.inventory?.equipped?.body;
+  const nativeCleared = !final?.local_control?.encounter?.active && !final?.combat_rl?.active;
+  if (isEvadeScenario(scenario)) {
+    const escaped = Boolean(server && !timedOut && !server.player_dead && health > 0 && nativeCleared
+      && (rlReceipt?.outcome === 'escaped'
+        || rlReceipt?.handoff_reason === 'pursuit_dropped'
+        || rlReceipt?.handoff_reason === 'escaped_pursuit'));
+    const lowDamage = escaped && armorSlot?.prefab === armor && Number.isFinite(server.hits) && server.hits <= maxHits && server.healing === 0;
+    return {
+      outcome: lowDamage ? 'low_damage_win' : timedOut ? 'timeout'
+        : server?.player_dead || health === 0 ? 'death' : escaped ? 'win' : server ? 'failed' : 'unscored',
+      victory: escaped, hits: server?.hits ?? null, damage: server?.damage ?? null, healing: server?.healing ?? null,
+      hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null,
+      client_confirmed_kills: 0, axe_offense: server?.axe_offense ?? null,
+      required_kills: 0, health, armor: armorSlot?.percent ?? null,
+      axe: final?.inventory?.equipped?.hands?.percent ?? null, elapsed: server?.elapsed ?? null,
+    };
+  }
   const killed = actionResults.filter(action => action.status === 'succeeded' && action.result?.killed === true);
   // Client and server GUIDs belong to different namespaces. Independently
   // require the right client-observed species and Wilson's fixture kills.
-  const receipts = [...killed.flatMap(action => action.result.confirmed_kills ?? []), ...observedDeaths];
+  const rlKills = rlReceipt?.confirmed_kills ?? rlReceipt?.kills_observed ?? [];
+  const receipts = [...killed.flatMap(action => action.result.confirmed_kills ?? []), ...rlKills, ...observedDeaths];
   const confirmed = new Map(receipts.filter(target => target.target_id != null && (scenario !== 'frankenpig_house' || isFrankenPig(target)))
     .map(target => [String(target.target_id), target.prefab]));
   const needed = scenarios[scenario].reduce((counts, prefab) => ({ ...counts, [prefab]: (counts[prefab] ?? 0) + 1 }), {});
   const clientKills = Object.entries(needed).reduce((count, [prefab, amount]) => count + Math.min(amount, [...confirmed.values()].filter(value => value === prefab).length), 0);
-  const nativeCleared = !final?.local_control?.encounter?.active;
   const house = server?.house;
   const houseComplete = scenario !== 'frankenpig_house' || (house?.form === 'frankenpig' && house.released === true
     && house.hammer_hits > 0 && house.house_loot?.pigskin >= 2 && house.resident_loot?.pigskin >= 1
@@ -136,7 +164,7 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const victory = Boolean(server && !timedOut && !server.player_dead && health > 0 && server.kills === wanted
     && server.player_kills + rookKills === wanted);
   const confirmedWin = victory && clean && (!herd || herd.complete) && houseComplete && clientKills >= wanted && nativeCleared;
-  const lowDamage = confirmedWin && final?.inventory?.equipped?.body?.prefab === 'armorwood'
+  const lowDamage = confirmedWin && armorSlot?.prefab === armor
     && Number.isFinite(server.hits) && server.hits <= maxHits && server.healing === 0;
   const armoredTank = confirmedWin && scenarios[scenario].includes('rook') && clockwork?.hits_on_wilson?.rook > 0
     && server.hits > maxHits && server.healing === 0;
@@ -146,7 +174,7 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
     victory, hits: server?.hits ?? null, damage: server?.damage ?? null, healing: server?.healing ?? null,
     hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null,
     client_confirmed_kills: clientKills, axe_offense: server?.axe_offense ?? null,
-    ...(herd && { herd }), ...(shadow && { shadow }), ...(clockwork && { clockwork }), required_kills: wanted, health, armor: final?.inventory?.equipped?.body?.percent ?? null,
+    ...(herd && { herd }), ...(shadow && { shadow }), ...(clockwork && { clockwork }), required_kills: wanted, health, armor: armorSlot?.percent ?? null,
     axe: final?.inventory?.equipped?.hands?.percent ?? null, elapsed: server?.elapsed ?? null };
 }
 
@@ -160,6 +188,10 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
   if (local?.revoked_status === 'cancelled' && ownerIds.includes(local.revoked_owner_id)) return {
     kind: 'control_cancelled', source: 'native_revocation', owner_id: local.revoked_owner_id,
     reason: local.revoked_reason ?? 'Native control ownership was revoked.' };
+  const combatRl = state?.observation?.combat_rl;
+  if (combatRl?.revoked_activation_id && ownerIds.includes(combatRl.revoked_activation_id)) return {
+    kind: 'control_cancelled', source: 'combat_rl_revocation', owner_id: combatRl.revoked_activation_id,
+    reason: combatRl.revoked_reason ?? 'Manual input revoked combat_rl ownership.' };
   const owner = local?.owner_id ?? state?.autonomy?.owner_id;
   const otherOwner = owner && !ownerIds.includes(owner);
   const otherAction = state?.active_action && !ownerIds.includes(state.active_action) && !(owner && ownerIds.includes(owner));
@@ -173,10 +205,10 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
   return null;
 }
 
-export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false, recovery, weapon, recording, variantIndex = 0 }) {
+export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false, recovery, weapon, armor = 'armorwood', backend = 'legacy', policyPort = 8769, recording, variantIndex = 0 }) {
   let consecutive = 0, seriesBuild = null, lastResult = null;
   for (let i = 0; i < attempts; i += 1) {
-    const result = await trial.attempt(scenario, i + variantIndex, { recovery, weapon, recording }); lastResult = result;
+    const result = await trial.attempt(scenario, i + variantIndex, { recovery, weapon, armor, backend, policyPort, recording }); lastResult = result;
     if (seriesBuild !== result.build.sha256) { consecutive = 0; seriesBuild = result.build.sha256; }
     consecutive = result.outcome === 'low_damage_win' ? consecutive + 1 : 0;
     // A takeover/disconnect ends this authorization. Shutdown may preserve the
@@ -467,9 +499,12 @@ export class CombatTrial {
     }
     return result;
   }
-  async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : 180_000, recovery, weapon = 'axe', recording } = {}) {
+  async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : 180_000, recovery, weapon = 'axe', armor = 'armorwood', backend = 'legacy', policyPort = 8769, recording } = {}) {
     this.requireUninterrupted();
     if (!Object.hasOwn(scenarios, scenario)) throw new Error('Unknown combat scenario.');
+    if (!['legacy', 'rl'].includes(backend)) throw new Error('Combat backend must be legacy or rl.');
+    if (!trialWeapons.includes(weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
+    if (!trialArmors.includes(armor)) throw new Error('Trial armor must be armorwood or footballhat.');
     const before = await this.observe(); verifyLoadout(before.observation, this.manifest.baseline.player);
     await verifyRuntimeBuild(before);
     const variant = variants[index % variants.length], roundId = randomUUID();
@@ -478,7 +513,7 @@ export class CombatTrial {
     const build = await buildIdentity();
     const recordingStatus = () => recording ? this.call('dst_record_status').catch(error => ({ error: error.message })) : null;
     const recordingStart = await recordingStatus();
-    const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false;
+    const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false, rlReceipt = null, rlActivationId = null;
     const originalSeq = Math.max(0, ...combatTrace(before.observation).map(row => row.seq));
     const pair = isBeefaloPair(scenario) ? new ObservedBeefaloPair(originalSeq) : null;
     const visibleDeaths = new Map();
@@ -487,13 +522,14 @@ export class CombatTrial {
     const priorCorpses = new Set((before.observation.mobs ?? []).filter(m => m.dead).map(m => String(m.target_id)));
     let houseFinishedAt, missingSince;
     this.roundSession = before.session; this.roundOwnerIds = ownerIds;
-    this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant });
-    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant, backend, weapon, armor });
+    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     // Returned fixture identities and evaluator state never choose the actor's target.
     try {
       if (recording && (!recordingStart.outputActive || recordingStart.outputPaused)) throw new Error('Start an active DST OBS recording before the combat trial.');
       await this.server.request({ op: 'trial_spawn', run_id: this.manifest.run_id, round_id: roundId, scenario, ...variant,
-        ...(recovery ? { comparison_weapon: weapon } : {}) });
+        ...(recovery ? { comparison_weapon: weapon } : weapon !== 'axe' ? { weapon } : {}),
+        ...(armor !== 'armorwood' ? { armor } : {}) });
       fixtureReady = true;
       let lastPhase = '';
       while (Date.now() - started < timeoutMs) {
@@ -508,6 +544,50 @@ export class CombatTrial {
         }
         if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Usable client telemetry was lost during the scored trial.');
         if (state.observation.player?.movement_prediction !== false) throw Error('Lag Compensation changed during the trial.');
+        if (backend === 'rl' && scenario !== 'frankenpig_house') {
+          if (pair) pair.observe(state.observation, combatTrace(state.observation));
+          const crl = state.observation.combat_rl;
+          for (const mob of state.observation.mobs ?? []) {
+            if (mob.dead && mob.target_id != null && prefabs.includes(mob.prefab) && !priorCorpses.has(String(mob.target_id))) {
+              visibleDeaths.set(String(mob.target_id), { target_id: mob.target_id, prefab: mob.prefab });
+            }
+          }
+          if (rlActivationId) {
+            const receipt = crl?.last_receipt;
+            if (receipt && receipt.activation_id === rlActivationId) {
+              rlReceipt = receipt;
+              for (const k of receipt.confirmed_kills ?? receipt.kills_observed ?? []) {
+                if (k?.target_id != null) visibleDeaths.set(String(k.target_id), k);
+              }
+              break;
+            }
+            const phase = crl?.active ? `combat_rl:${crl.mode ?? 'active'}` : 'combat_rl:pending';
+            if (phase !== lastPhase) { this.onProgress({ stage: 'combat', round_id: roundId, phase, health: state.observation.player.health.current }); lastPhase = phase; }
+          } else {
+            const equipOk = state.observation.inventory?.equipped?.hands?.prefab === weapon
+              && (armor === 'footballhat' ? state.observation.inventory?.equipped?.head?.prefab === 'footballhat'
+                : state.observation.inventory?.equipped?.body?.prefab === 'armorwood');
+            if (!equipOk) {
+              if (Date.now() - started > 5000) throw new Error(`Requested trial loadout (${weapon}/${armor}) did not replicate.`);
+              await sleep(100); continue;
+            }
+            const observedTargets = [...(state.observation.mobs ?? []), ...(state.observation.targets ?? [])]
+              .filter(t => prefabs.includes(t.prefab) && t.dead !== true && t.target_id != null && Number.isFinite(t.distance) && t.distance <= 35);
+            if (!observedTargets.length) {
+              if (Date.now() - started > 5000) throw new Error('Spawned fixture did not become visible for combat_rl.');
+              await sleep(100); continue;
+            }
+            const targetIds = [...new Set(observedTargets.map(t => String(t.target_id)))].slice(0, 16);
+            const modeArgs = isEvadeScenario(scenario)
+              ? { active: true, mode: 'evade_and_escape', flee_bearing: (variant.bearing + 180) % 360, allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session }
+              : { active: true, mode: targetIds.length === 1 ? 'engage_target' : 'clear_hostiles', target_ids: targetIds, allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session };
+            const armed = await this.call('dst_combat_mode', modeArgs);
+            rlActivationId = armed.activation_id;
+            if (rlActivationId) ownerIds.push(rlActivationId);
+          }
+          await sleep(100);
+          continue;
+        }
         if (pair) pair.observe(state.observation, combatTrace(state.observation));
         if (scenario === 'frankenpig_house' || shadowOrClockwork) {
           for (const row of combatTrace(state.observation)) {
@@ -607,6 +687,9 @@ export class CombatTrial {
       failure = error.message;
       if (error.code === 'mcp_transport_error') this.interrupt({ kind: 'transport_failure', source: 'mcp_transport', reason: error.message });
     }
+    if (rlActivationId && !this.interruption) {
+      await this.call('dst_combat_mode', { active: false, combat_backend: 'legacy' }).catch(() => {});
+    }
     if (action) {
       try {
         const last = await this.call('dst_action_status', { id: action.id });
@@ -645,9 +728,9 @@ export class CombatTrial {
     failure ??= this.interruption?.reason ?? null;
     const pairEvidence = pair?.evidence();
     const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...visibleDeaths.values()];
-    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence });
+    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence, armor, rlReceipt });
     if (failure && passedTrial(score.outcome)) score.outcome = 'failed';
-    const result = { round_id: roundId, scenario, variant, recovery, weapon, recording_start: recordingStart,
+    const result = { round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, combat_rl_receipt: rlReceipt, recording_start: recordingStart,
       recording_end: await recordingStatus(), started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
       ...score, outcome: this.interruption ? 'interrupted' : score.outcome, interruption: this.interruption,
       failure, fixture_ready: fixtureReady, build, adapter: before.observation.adapter?.version, lag_compensation_off: before.observation.player.movement_prediction === false, actions, observed_deaths: observedDeaths, evaluator: evaluated,
@@ -673,7 +756,9 @@ async function main() {
     'run-id': { type: 'string' }, 'token-from': { type: 'string' }, storage: { type: 'string' },
     scenario: { type: 'string', default: 'spider' }, attempts: { type: 'string', default: '5' },
     bearing: { type: 'string', default: '0' }, distance: { type: 'string', default: '18' },
-    recovery: { type: 'string' }, weapon: { type: 'string', default: 'axe' }, 'variant-index': { type: 'string', default: '0' },
+    recovery: { type: 'string' }, weapon: { type: 'string', default: 'axe' }, armor: { type: 'string', default: 'armorwood' },
+    backend: { type: 'string', default: 'legacy' }, 'policy-port': { type: 'string', default: '8769' },
+    'variant-index': { type: 'string', default: '0' },
     recording: { type: 'boolean', default: false },
     arena: { type: 'boolean', default: false },
     'continue-after-failure': { type: 'boolean', default: false },
@@ -691,7 +776,11 @@ async function main() {
   const variantIndex = Number(values['variant-index']);
   if (!Number.isInteger(variantIndex) || variantIndex < 0 || variantIndex >= variants.length) throw new Error('Choose a variant index from 0 through 4.');
   if (values.recovery && (operation !== 'run' || !['natural', 'step', 'swap', 'matched'].includes(values.recovery))) throw new Error('Choose natural, step, swap or matched recovery for a combat run.');
-  if ((!values.recovery && values.weapon !== 'axe') || !['axe', 'spear', 'hambat'].includes(values.weapon)) throw new Error('Choose axe, spear or ham bat for the recovery comparison.');
+  if (!trialWeapons.includes(values.weapon)) throw new Error('Choose axe, spear or hambat for --weapon.');
+  if (!trialArmors.includes(values.armor)) throw new Error('Choose armorwood or footballhat for --armor.');
+  if (!['legacy', 'rl'].includes(values.backend)) throw new Error('Choose legacy or rl for --backend.');
+  const policyPort = Number(values['policy-port']);
+  if (!Number.isInteger(policyPort) || policyPort < 1024 || policyPort > 65535) throw new Error('Choose a valid loopback port (1024–65535) for --policy-port.');
   const distance = Number(values.distance), bearing = Number(values.bearing);
   if (operation === 'passage') {
     if (!Object.hasOwn(passageScenarios, values.scenario)) throw new Error('Choose a supported passage scenario.');
@@ -717,7 +806,7 @@ async function main() {
     await trial.prepare({ arena: values.arena });
     if (operation === 'run') {
       const options = { scenario: values.scenario, attempts, continueAfterFailure: values['continue-after-failure'],
-        recovery: values.recovery, weapon: values.weapon, recording: values.recording, variantIndex };
+        recovery: values.recovery, weapon: values.weapon, armor: values.armor, backend: values.backend, policyPort, recording: values.recording, variantIndex };
       if (values.recovery === 'matched') {
         const comparisons = await runRecoveryComparison(trial, options);
         if (comparisons.some(result => result.failed || result.interruption)) process.exitCode = 2;

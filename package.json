@@ -12,6 +12,7 @@
     "setup:game-server": "node scripts/server-setup.mjs",
     "start:game-server": "node scripts/server-start.mjs",
     "combat:trial": "node scripts/combat-trial.mjs",
+    "combat:serve": "node scripts/map-python.mjs -m sim.combat_train.serve",
     "call": "node scripts/call.mjs",
     "map:download": "node scripts/map-download.mjs",
     "map:generate": "node scripts/map-python.mjs -m map_model.generate_maps",

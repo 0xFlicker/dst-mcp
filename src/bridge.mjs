@@ -37,6 +37,28 @@ export class GameBridge {
     this.viewerCameraEnabled = true;
     this.demoRecord = { active: false, run_id: null, source: 'human', hz: 20 };
     this.rlPolicy = { active: false, url: 'http://127.0.0.1:8767/act', hz: 10, session: null, activation_id: null };
+    this.combatMode = {
+      active: false,
+      backend: 'legacy',
+      ambush_armed: false,
+      mode: 'defend_only',
+      target_ids: [],
+      flee_dx: 0,
+      flee_dz: 0,
+      has_flee_bearing: false,
+      allow_heal: true,
+      allow_craft: true,
+      allow_panflute: true,
+      preserve_backpack: true,
+      timeout_seconds: 180,
+      url: 'http://127.0.0.1:8769/act',
+      port: 8769,
+      hz: 10,
+      session: null,
+      activation_id: null,
+    };
+    this.lastCombatRlReceipt = null;
+    this.processedCombatRlReceiptSeq = 0;
     this.poiWatch = { added: new Set(), removed: new Set(), replaced: null };
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
@@ -161,8 +183,16 @@ export class GameBridge {
     return encounter?.active === true ? encounter : null;
   }
 
+  combatRlEncounter() {
+    const rl = this.observation.combat_rl;
+    if (!rl) return null;
+    if (rl.encounter?.active === true) return rl.encounter;
+    return rl.active === true ? rl : null;
+  }
+
   localSuspended() {
-    return Boolean(this.localEncounter() || this.observation.local_control?.passage?.defense_owns_movement || this.observation.local_control?.paused === true
+    return Boolean(this.localEncounter() || this.combatRlEncounter()
+      || this.observation.local_control?.passage?.defense_owns_movement || this.observation.local_control?.paused === true
       || this.lifecycle === 'in_game' && this.observation.screen === 'MapScreen');
   }
 
@@ -271,6 +301,154 @@ export class GameBridge {
     return { ...this.rlPolicy };
   }
 
+  combatModePayload() {
+    const activeForSession = this.combatMode.active && this.combatMode.session === this.session;
+    return {
+      ...this.combatMode,
+      active: activeForSession,
+      session: activeForSession ? this.combatMode.session : null,
+      activation_id: activeForSession ? this.combatMode.activation_id : null,
+    };
+  }
+
+  disarmCombatMode(reason = null, { clearAmbush = false } = {}) {
+    const changed = this.combatMode.active || this.combatMode.session !== null || this.combatMode.activation_id !== null
+      || (clearAmbush && this.combatMode.ambush_armed);
+    if (!changed) return;
+    this.combatMode = {
+      ...this.combatMode,
+      active: false,
+      session: null,
+      activation_id: null,
+      ...(clearAmbush ? { ambush_armed: false } : {}),
+    };
+    this.trace({ event: 'combat_mode', combat_mode: this.combatMode, ...(reason ? { reason } : {}) });
+  }
+
+  setCombatMode({
+    active,
+    mode,
+    target_ids,
+    flee_bearing,
+    allow_heal,
+    allow_craft,
+    allow_panflute,
+    preserve_backpack,
+    timeout_seconds,
+    combat_backend,
+    ambush_armed,
+    port,
+    hz,
+    expected_session,
+  } = {}) {
+    const cleanPort = Math.round(port ?? this.combatMode.port ?? 8769);
+    if (!Number.isInteger(cleanPort) || cleanPort < 1024 || cleanPort > 65535) {
+      throw new Error('Combat RL port must be an integer between 1024 and 65535.');
+    }
+    const cleanHz = Math.min(20, Math.max(5, Math.round(hz ?? this.combatMode.hz ?? 10)));
+    const url = `http://127.0.0.1:${cleanPort}/act`;
+    const resolvedBackend = combat_backend ?? (active ? 'rl' : this.combatMode.backend);
+    if (!['rl', 'legacy'].includes(resolvedBackend)) {
+      throw new Error(`Unsupported combat_backend: ${resolvedBackend}`);
+    }
+    const resolvedMode = mode ?? this.combatMode.mode ?? 'defend_only';
+    if (!['engage_target', 'clear_hostiles', 'defend_only', 'evade_and_escape'].includes(resolvedMode)) {
+      throw new Error(`Unsupported combat mode: ${resolvedMode}`);
+    }
+    let flee_dx = 0;
+    let flee_dz = 0;
+    let has_flee_bearing = false;
+    if (typeof flee_bearing === 'number' && Number.isFinite(flee_bearing)) {
+      const rad = (flee_bearing * Math.PI) / 180;
+      flee_dx = Math.cos(rad);
+      flee_dz = Math.sin(rad);
+      has_flee_bearing = true;
+    } else if (flee_bearing && typeof flee_bearing === 'object'
+      && Number.isFinite(flee_bearing.x) && Number.isFinite(flee_bearing.z)) {
+      const norm = Math.hypot(flee_bearing.x, flee_bearing.z);
+      if (norm > 1e-6) {
+        flee_dx = flee_bearing.x / norm;
+        flee_dz = flee_bearing.z / norm;
+        has_flee_bearing = true;
+      }
+    }
+    const cleanTargets = Array.isArray(target_ids) ? [...new Set(target_ids.map(String))].slice(0, 16) : [];
+    if (active) {
+      if (resolvedBackend !== 'rl') {
+        throw new Error('Activating dst_combat_mode requires combat_backend="rl".');
+      }
+      const state = this.snapshot();
+      if (expected_session && expected_session !== this.session) {
+        throw new Error('The client session changed before arming combat_rl.');
+      }
+      if (!state.connected || !this.session || state.lifecycle !== 'in_game'
+        || this.observation.observation_failed || this.observation.player?.health?.current === 0) {
+        throw new Error('Arming combat_rl requires a connected, living in-game session.');
+      }
+      if (this.observation.player?.movement_prediction === true) {
+        throw new Error('Arming combat_rl requires Lag Compensation (movement_prediction) OFF.');
+      }
+      if (this.rlPolicy.active) {
+        throw new Error('Specialist AG rl_policy is active; disarm it before arming general combat_rl.');
+      }
+      if (this.pendingStop || this.foreignOwner() || this.localEncounter()) {
+        throw new Error('Another stop or legacy local defense owns the client; wait for clearance before arming combat_rl.');
+      }
+      if (resolvedMode === 'engage_target' && cleanTargets.length === 0) {
+        throw new Error('engage_target mode requires at least one observed target_id.');
+      }
+      const hasMinotaur = cleanTargets.some(id =>
+        (this.observation.mobs ?? []).some(m => String(m.target_id) === id && m.prefab === 'minotaur'));
+      if (hasMinotaur) {
+        throw new Error('Ancient Guardian (minotaur) stays on dedicated specialist dst_rl_policy (port 8767), not general combat_rl.');
+      }
+      this.combatMode = {
+        active: true,
+        backend: 'rl',
+        ambush_armed: ambush_armed ?? true,
+        mode: resolvedMode,
+        target_ids: cleanTargets,
+        flee_dx,
+        flee_dz,
+        has_flee_bearing,
+        allow_heal: allow_heal ?? this.combatMode.allow_heal ?? true,
+        allow_craft: allow_craft ?? this.combatMode.allow_craft ?? true,
+        allow_panflute: allow_panflute ?? this.combatMode.allow_panflute ?? true,
+        preserve_backpack: preserve_backpack ?? this.combatMode.preserve_backpack ?? true,
+        timeout_seconds: timeout_seconds ?? this.combatMode.timeout_seconds ?? 180,
+        url,
+        port: cleanPort,
+        hz: cleanHz,
+        session: this.session,
+        activation_id: randomUUID(),
+      };
+    } else {
+      this.combatMode = {
+        ...this.combatMode,
+        active: false,
+        backend: resolvedBackend,
+        ambush_armed: resolvedBackend === 'rl' ? (ambush_armed ?? this.combatMode.ambush_armed) : false,
+        mode: mode ?? this.combatMode.mode,
+        target_ids: target_ids !== undefined ? cleanTargets : [],
+        flee_dx: flee_bearing !== undefined ? flee_dx : 0,
+        flee_dz: flee_bearing !== undefined ? flee_dz : 0,
+        has_flee_bearing: flee_bearing !== undefined ? has_flee_bearing : false,
+        allow_heal: allow_heal ?? this.combatMode.allow_heal,
+        allow_craft: allow_craft ?? this.combatMode.allow_craft,
+        allow_panflute: allow_panflute ?? this.combatMode.allow_panflute,
+        preserve_backpack: preserve_backpack ?? this.combatMode.preserve_backpack,
+        timeout_seconds: timeout_seconds ?? this.combatMode.timeout_seconds,
+        url,
+        port: cleanPort,
+        hz: cleanHz,
+        session: null,
+        activation_id: null,
+      };
+    }
+    this.trace({ event: 'combat_mode', combat_mode: this.combatMode });
+    return this.combatModePayload();
+  }
+
   viewerTravelAllowed() {
     const task = this.tasks.active;
     const plan = task?.plan;
@@ -327,9 +505,12 @@ export class GameBridge {
       rl_policy: this.rlPolicy.active && this.rlPolicy.session === this.session
         ? this.rlPolicy
         : { active: false, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
+      combat_mode: this.combatModePayload(),
+      combat_rl: this.observation.combat_rl ?? null,
+      last_combat_rl_receipt: this.lastCombatRlReceipt,
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
-        : this.observation.local_control?.paused ? 'paused' : this.localEncounter() ? 'defending' : this.ownerId() ? 'active' : 'idle' },
+        : this.observation.local_control?.paused ? 'paused' : (this.localEncounter() || this.combatRlEncounter()) ? 'defending' : this.ownerId() ? 'active' : 'idle' },
       active_action: this.active?.id ?? null,
       active_task: this.tasks.active ? this.tasks.public(this.tasks.active) : null,
       active_play: this.play.active ? this.play.public(this.play.active) : null,
@@ -433,6 +614,7 @@ export class GameBridge {
     }
     if (this.tasks.active && verb !== 'stop' && this.tasks.active.id !== taskId) throw new Error('A survival task is active. Use dst_stop before taking manual control.');
     if (this.rlPolicy.active && verb !== 'stop') throw new Error('RL policy is active. Disarm it or use dst_stop before issuing another command.');
+    if (this.combatMode.active && verb !== 'stop' && !taskId && !playId) throw new Error('Combat RL mode is active. Disarm it or use dst_stop before issuing another command.');
     if (this.pendingStop && verb !== 'stop') throw new Error('Waiting for the game to acknowledge a stop.');
     if (this.active && verb !== 'stop') throw new Error(`Action ${this.active.id} is still ${this.active.status}. Wait or stop it first.`);
     let departure, expectedArrival;
@@ -460,6 +642,7 @@ export class GameBridge {
       this.play.cancel();
       this.tasks.cancel();
       this.disarmRlPolicy('stop_requested');
+      this.disarmCombatMode('stop_requested', { clearAmbush: true });
       this.pendingStop = null;
       this.disengage = null;
       if (this.active) this.finish(this.active, 'cancelled', undefined, 'Cancelled by stop request.');
@@ -467,8 +650,30 @@ export class GameBridge {
     const id = randomUUID();
     const isMinotaurAttack = verb === 'attack'
       && Boolean(this.observation.mobs?.some(m => String(m.target_id) === String(args.target_id) && m.prefab === 'minotaur'));
+    let resolvedArgs = args;
+    if (verb === 'attack') {
+      const requestedBackend = args.backend ?? 'auto';
+      if (requestedBackend === 'rl' && isMinotaurAttack) {
+        throw new Error('Ancient Guardian (minotaur) stays on dedicated specialist dst_rl_policy (port 8767), not general combat_rl.');
+      }
+      const useRl = !isMinotaurAttack && (requestedBackend === 'rl' || (requestedBackend === 'auto' && this.combatMode.backend === 'rl'));
+      if (useRl) {
+        if (this.observation.player?.movement_prediction === true) {
+          throw new Error('Combat RL attack requires Lag Compensation (movement_prediction) OFF.');
+        }
+        resolvedArgs = {
+          ...args,
+          backend: 'rl',
+          port: args.port ?? this.combatMode.port ?? 8769,
+          hz: this.combatMode.hz ?? 10,
+          allow_heal: args.allow_heal ?? this.combatMode.allow_heal ?? true,
+          allow_craft: args.allow_craft ?? this.combatMode.allow_craft ?? true,
+          allow_panflute: args.allow_panflute ?? this.combatMode.allow_panflute ?? true,
+        };
+      }
+    }
     const job = {
-      id, verb, args, status: 'queued', ...(verb === 'follow_cave_edge' ? { world_key: worldNavigationKey(this.observation.world) } : {}),
+      id, verb, args: resolvedArgs, status: 'queued', ...(verb === 'follow_cave_edge' ? { world_key: worldNavigationKey(this.observation.world) } : {}),
       owner_id: gameplay.has(verb) ? playId ?? this.tasks.active?.playId ?? taskId ?? id : null,
       created_at: this.clock(), deadline: this.clock() + (verb === 'attack' ? (isMinotaurAttack ? 970000 : 185000) : verb === 'cook_meatballs' ? 150000
         : verb === 'move_to' ? 95000 : (verb === 'join' || verb === 'cave_travel') ? 90000 : 45000),
@@ -517,12 +722,39 @@ export class GameBridge {
     this.queueStop(job.owner_id, job.id);
   }
 
-  reconcileLocal(previousSeen, previousControl, results) {
+  reconcileLocal(previousSeen, previousControl, results, previousCombatRl = null) {
     const local = this.observation.local_control;
+    const combatRl = this.observation.combat_rl;
     const owner = this.ownerId();
+    const combatRlRevoked = combatRl?.revoked_activation_id != null
+      && (this.combatMode.active && combatRl.revoked_activation_id === this.combatMode.activation_id
+        || (this.combatMode.ambush_armed && combatRl.revoked_reason));
+    if (combatRlRevoked) {
+      const reason = combatRl.revoked_reason ?? 'Manual gameplay input took control from combat_rl.';
+      this.disarmCombatMode(reason, { clearAmbush: true });
+      if (this.tasks.active && this.tasks.active.memory?.combat_backend === 'rl') {
+        this.tasks.finish(this.tasks.active, 'cancelled', reason);
+      }
+      if (this.play.active && this.play.active.orders?.combat_backend === 'rl') {
+        this.play.finish(this.play.active, 'cancelled', reason);
+      }
+    }
+    const receipt = combatRl?.last_receipt;
+    if (receipt && Number.isInteger(receipt.receipt_seq) && receipt.receipt_seq > this.processedCombatRlReceiptSeq) {
+      this.processedCombatRlReceiptSeq = receipt.receipt_seq;
+      this.lastCombatRlReceipt = receipt;
+      this.trace({ event: 'combat_rl_handoff', receipt });
+      if (this.combatMode.active && (!receipt.activation_id || receipt.activation_id === this.combatMode.activation_id)) {
+        this.disarmCombatMode(receipt.handoff_reason ?? receipt.outcome ?? 'handoff');
+      }
+      if (typeof this.tasks.ingestCombatRlReceipt === 'function') {
+        this.tasks.ingestCombatRlReceipt(receipt);
+      }
+    }
     const revoked = local?.revoked_owner_id;
     if (revoked && [owner, this.active?.owner_id, this.pendingStop?.owner_id, this.guardOwner].includes(revoked)) {
       this.guardOwner = null;
+      this.disarmCombatMode('owner_revoked', { clearAmbush: true });
       const failed = local.revoked_status === 'failed';
       const status = failed ? 'failed' : 'cancelled';
       const reason = local.revoked_reason ?? 'Native manual takeover revoked automatic control.';
@@ -541,21 +773,26 @@ export class GameBridge {
     }
     if (this.guardOwner && owner !== this.guardOwner && local?.owner_id === owner) this.guardOwner = null;
     // Work deadlines measure work time, not time spent in locally owned defense
-    // or a map screen. Pause across detached gaps too: native defense may have
-    // already ended and resumed the work before this returning packet. Native
-    // work deadlines still enforce the actual action budget.
+    // (legacy or combat_rl) or a map screen. Pause across detached gaps too:
+    // native defense may have already ended and resumed the work before this
+    // returning packet. Native work deadlines still enforce the actual budget.
+    const combatRlActive = Boolean(this.combatRlEncounter());
+    const prevCombatRlActive = Boolean(previousCombatRl?.active || previousCombatRl?.encounter?.active);
     const job = this.active;
-    if (job && job.verb !== 'cave_travel' && job.owner_id && local?.owner_id === job.owner_id
-      && (local.paused || previousControl?.paused
-        || job.verb !== 'attack' && (this.localEncounter() || previousControl?.encounter?.active
-          || this.clock() - previousSeen >= 5000))) {
+    if (job && job.verb !== 'cave_travel' && job.owner_id
+      && ((local?.owner_id === job.owner_id
+        && (local.paused || previousControl?.paused
+          || job.verb !== 'attack' && (this.localEncounter() || previousControl?.encounter?.active
+            || this.clock() - previousSeen >= 5000)))
+        || (job.verb !== 'attack' && (combatRlActive || prevCombatRlActive)))) {
       job.deadline += Math.max(0, this.clock() - previousSeen);
     }
     const task = this.tasks.active;
     if (task?.deadline !== null && task?.deadline !== undefined
-      && (task.playId ?? task.id) === local?.owner_id
-      && (local.paused || previousControl?.paused
-        || task.child && [local.suspended_command_id, previousControl?.suspended_command_id].includes(task.child))) {
+      && ((task.playId ?? task.id) === local?.owner_id
+        && (local.paused || previousControl?.paused
+          || task.child && [local.suspended_command_id, previousControl?.suspended_command_id].includes(task.child))
+        || combatRlActive || prevCombatRlActive)) {
       task.deadline += Math.max(0, this.clock() - previousSeen);
     }
   }
@@ -617,10 +854,12 @@ export class GameBridge {
     // Reject stale sessions/sequences before touching ownership, deadlines or
     // cancellation. Fresh local encounter state must precede expiry decisions.
     if (this.retired.has(data.session)) throw new Error('Stale client session');
-    let previousSeen = this.lastSeen, previousControl = this.observation.local_control;
+    let previousSeen = this.lastSeen, previousControl = this.observation.local_control, previousCombatRl = this.observation.combat_rl;
     if (this.session !== data.session) {
       this.guardOwner = null;
       this.disarmRlPolicy('session_changed');
+      this.disarmCombatMode('session_changed', { clearAmbush: true });
+      this.processedCombatRlReceiptSeq = 0;
       for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
       this.recipeQueries.clear();
       this.play.sessionChanged(data.session, data.lifecycle);
@@ -641,6 +880,7 @@ export class GameBridge {
       this.sequence = -1;
       previousSeen = this.clock();
       previousControl = null;
+      previousCombatRl = null;
       this.trace({ event: 'session', session: data.session });
     }
     if (data.seq <= this.sequence) return { ack_seq: data.seq, command: null, control: this.control(),
@@ -653,6 +893,7 @@ export class GameBridge {
     if (this.lifecycle !== 'in_game' || observation.observation_failed || observation.player?.health?.current === 0) {
       this.guardOwner = null;
       this.disarmRlPolicy('lifecycle_or_observation_changed');
+      this.disarmCombatMode('lifecycle_or_observation_changed', { clearAmbush: true });
     }
     if (this.rlPolicy.active && (this.rlPolicy.session !== this.session
       || (this.rlPolicy.activation_id && observation.rl_policy?.revoked_activation_id === this.rlPolicy.activation_id))) {
@@ -666,7 +907,7 @@ export class GameBridge {
       else query.resolve({ connected: true, age_ms: 0, total: page.total, offset: page.offset, next_offset: page.next_offset ?? null,
         recipes: Array.isArray(page.recipes) ? {} : page.recipes });
     }
-    this.reconcileLocal(previousSeen, previousControl, data.results);
+    this.reconcileLocal(previousSeen, previousControl, data.results, previousCombatRl);
     for (const result of data.results) {
       const job = this.actions.get(result.id);
       if (!job || terminal.has(job.status)) continue;
@@ -759,6 +1000,7 @@ export class GameBridge {
       rl_policy: this.rlPolicy.active && this.rlPolicy.session === this.session
         ? this.rlPolicy
         : { active: false, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
+      combat_mode: this.combatModePayload(),
       ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
         ? { map_capture_id: mapCapture.id } : {}),
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request,

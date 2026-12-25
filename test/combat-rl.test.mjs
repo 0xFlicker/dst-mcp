@@ -1,0 +1,1128 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { unzipSync } from 'fflate';
+import fengari from 'fengari';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { GameBridge } from '../src/bridge.mjs';
+import { createMcp } from '../src/tools.mjs';
+import { createSurvivalMemory, planSurvival, rlManageableMobs } from '../src/survival.mjs';
+import { computeRuntimeBuild } from '../src/runtime-build.mjs';
+import { gameContents } from '../scripts/paths.mjs';
+import { scenarios, validateOperation, operationLua, isEvadeScenario } from '../scripts/server-operations.mjs';
+import { CombatTrial, scoreAttempt, selectObservedTarget, verifyLoadout } from '../scripts/combat-trial.mjs';
+
+const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
+const project = fileURLToPath(new URL('../', import.meta.url));
+
+function loadInstalledJson(t) {
+  if (!['darwin', 'win32'].includes(process.platform) && !process.env.DST_GAME_DIR) {
+    t.skip('Local integration requires installed DST; set DST_GAME_DIR to its Steam installation directory');
+    return null;
+  }
+  const contents = ['darwin', 'win32'].includes(process.platform)
+    ? gameContents()
+    : process.env.DST_GAME_DIR;
+  const archive = join(contents, 'data/databundles/scripts.zip');
+  if (!existsSync(archive)) {
+    assert.equal(process.env.DST_GAME_DIR, undefined, `Missing DST scripts.zip: ${archive}`);
+    t.skip('Local integration requires installed DST; set DST_GAME_DIR to its Steam installation directory');
+    return null;
+  }
+  const entries = unzipSync(readFileSync(archive), {
+    filter: entry => entry.name === 'scripts/json.lua',
+  });
+  return Buffer.from(entries['scripts/json.lua']).toString('utf8');
+}
+
+function runLuaSandbox(jsonSource, script) {
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  lua.lua_pushstring(L, to_luastring(jsonSource));
+  lua.lua_setglobal(L, to_luastring('DST_JSON_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/modmain.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('MODMAIN_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('COMBAT_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('COOKING_SOURCE'));
+
+  const status = lauxlib.luaL_dostring(L, to_luastring(script));
+  const err = status === 0 ? '' : to_jsstring(lua.lua_tostring(L, -1));
+  assert.equal(status, 0, err);
+  lua.lua_getglobal(L, to_luastring('TEST_RESULT'));
+  const raw = lua.lua_isstring(L, -1) ? to_jsstring(lua.lua_tostring(L, -1)) : '{}';
+  return JSON.parse(raw);
+}
+
+test('modmain build_combat_frame emits full combat_v1 schema with FX hazards, 40-species tags, clr16 proj>0, and blue_cap_cooked exclusion', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const luaScript = `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 50.0, 200.0
+local postinit = nil
+local exchange_tick, crl_task = nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local crl_frames = {}
+local function noop() end
+
+local function make_item(guid, prefab, pct, stack, tags)
+    local tset = {}
+    for _, tg in ipairs(tags or {}) do tset[tg] = true end
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return true end,
+        HasTag = function(_, tg) return tset[tg] == true end,
+        GetDisplayName = function() return prefab end,
+        replica = {
+            inventoryitem = {classified = {
+                percentused = {value = function() return math.floor((pct or 1) * 100 + 0.5) end},
+            }},
+            stackable = stack and {StackSize = function() return stack end, MaxSize = function() return 40 end} or nil,
+        },
+    }
+end
+
+local it_hambat = make_item(201, "hambat", 0.80)
+local it_spear = make_item(202, "spear", 0.90)
+local it_gaxe = make_item(203, "goldenaxe", 1.0)
+local it_pick = make_item(204, "pickaxe", 0.50)
+local it_hat_eq = make_item(205, "footballhat", 0.70)
+local it_hat_sp = make_item(206, "footballhat", 1.0)
+local it_suit_sp = make_item(207, "armorwood", 0.95)
+local it_pack = make_item(208, "backpack", 1.0)
+local it_lantern = make_item(209, "lantern", 0.65)
+local it_torch = make_item(210, "torch", 0.85)
+local it_glow = make_item(211, "wormlight_lesser", 0.90, 2)
+local it_bulb = make_item(212, "lightbulb", 1.0, 6)
+local it_blue_raw = make_item(213, "blue_cap", 0.90, 2)
+local it_blue_cooked = make_item(214, "blue_cap_cooked", 0.90, 5) -- TRAP: must NOT count as quick_heal!
+local it_pierogi = make_item(215, "perogies", 0.90, 3) -- MEAT heal + triggers carrying_meat!
+local it_flute = make_item(216, "panflute", 0.80)
+local it_grass = make_item(217, "cutgrass", 1.0, 6)
+local it_twigs = make_item(218, "twigs", 1.0, 4)
+local it_skin = make_item(219, "pigskin", 1.0, 2)
+local it_log = make_item(220, "log", 1.0, 10)
+local it_rope = make_item(221, "rope", 1.0, 2)
+
+local cur_anim = "run_loop"
+local px, pz = 0.0, 0.0
+local player_ent = {
+    GUID = 1001, prefab = "wilson",
+    IsValid = function() return true end,
+    HasTag = function(_, tg) return tg == "moving" end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetDistanceSqToInst = function(_, other)
+        local ox, _, oz = other.Transform:GetWorldPosition()
+        return (ox - px)^2 + (oz - pz)^2
+    end,
+    GetPhysicsRadius = function() return 0.5 end,
+    IsInLight = function() return true end,
+    LightWatcher = {GetLightValue = function() return 0.82 end},
+    Transform = {GetWorldPosition = function() return px, 0, pz end, GetRotation = function() return 90 end},
+    AnimState = {
+        IsCurrentAnimation = function(_, name) return name == cur_anim end,
+        GetCurrentAnimationFrame = function() return 6 end,
+    },
+    GetDisplayName = function() return "Wilson" end,
+    components = {
+        playercontroller = {
+            IsBusy = function() return false end,
+            IsEnabled = function() return true end,
+            ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop,
+        },
+        skilltreeupdater = {
+            IsActivated = function(_, sk) return sk == "wilson_torch_7" end,
+            GetActivatedSkills = function() return {wilson_torch_7 = true} end,
+        },
+    },
+    replica = {
+        health = {GetCurrent = function() return 132.0 end, Max = function() return 150.0 end, GetPercent = function() return 0.88 end, IsTakingFireDamage = function() return false end},
+        hunger = {GetCurrent = function() return 105.0 end, Max = function() return 150.0 end, GetPercent = function() return 0.70 end},
+        sanity = {GetCurrent = function() return 70.0 end, Max = function() return 200.0 end, GetPercent = function() return 0.35 end}, -- <= 40% triggers beardlord!
+        moisture = {GetMoisturePercent = function() return 0.45 end},
+        combat = {CanTarget = function(_, ent) return not ent:HasTag("noattack") and not ent:HasTag("invisible") end},
+        builder = {KnowsRecipe = function() return true end, CanBuild = function() return true end, CanLearn = function() return true end, IsBuildBuffered = function() return false end, HasIngredients = function() return true end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {
+            GetNumSlots = function() return 15 end,
+            IsFull = function() return false end,
+            GetActiveItem = function() return nil end,
+            GetEquips = function() return {hands = it_hambat, head = it_hat_eq, body = it_pack} end,
+            GetEquippedItem = function(_, slot)
+                if slot == "hands" then return it_hambat
+                elseif slot == "head" then return it_hat_eq
+                elseif slot == "body" then return it_pack end
+                return nil
+            end,
+            GetItems = function()
+                return {it_spear, it_gaxe, it_pick, it_hat_sp, it_suit_sp, it_lantern, it_torch, it_glow, it_bulb, it_blue_raw, it_blue_cooked, it_pierogi, it_flute, it_grass, it_twigs, it_skin, it_log, it_rope}
+            end,
+        },
+    },
+}
+
+local function make_ent(guid, prefab, x, z, opts)
+    opts = opts or {}
+    local tags = {}
+    for _, tg in ipairs(opts.tags or {}) do tags[tg] = true end
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return opts.valid ~= false end,
+        HasTag = function(_, tg) return tags[tg] == true end,
+        GetDisplayName = function() return prefab end,
+        entity = {IsVisible = function() return true end},
+        Transform = {GetWorldPosition = function() return x, opts.y or 0, z end, GetRotation = function() return opts.rot or 0 end},
+        GetPhysicsRadius = function(_, def) return opts.phys_r or def or 0.5 end,
+        AnimState = {
+            IsCurrentAnimation = function(_, name) return name == opts.anim end,
+            GetCurrentAnimationFrame = function() return opts.frame or 0 end,
+        },
+        Light = opts.light_r and {IsEnabled = function() return true end, GetRadius = function() return opts.light_r end, GetCalculatedRadius = function() return opts.light_r end} or nil,
+        replica = opts.combat and {combat = {GetTarget = function() return opts.target end}} or {},
+        _tags = tags,
+    }
+end
+
+local e_franken = make_ent(3001, "pigman", 5, 0, {tags = {"monster", "hostile"}, combat = true, target = player_ent, anim = "were_atk_pre", frame = 7})
+local e_monkey_nm = make_ent(3002, "monkey", -4, 3, {tags = {"nightmare", "hostile"}, combat = true, target = player_ent, anim = "atk", frame = 9, phys_r = 0.25})
+local e_bunny = make_ent(3003, "bunnyman", 6, 4, {tags = {"character"}, combat = true, anim = "walk_loop", frame = 5})
+local e_rook = make_ent(3004, "rook_nightmare", 10, 0, {tags = {"chess", "hostile", "monster"}, combat = true, target = player_ent, anim = "paw_loop", frame = 12, rot = 180, phys_r = 1.5})
+local e_worm = make_ent(3005, "worm", -7, -2, {tags = {"invisible", "hostile", "monster"}, combat = true, anim = "mound_idle", frame = 3})
+local e_slurtle = make_ent(3006, "slurtle", 8, -4, {tags = {"hiding", "shell", "monster"}, combat = true, anim = "hide_loop", frame = 4})
+local e_icehound = make_ent(3007, "icehound", 2, 1, {tags = {"hostile", "monster"}, combat = true, target = player_ent, anim = "atk", frame = 10})
+local e_werepig = make_ent(3010, "pigman", 9, -2, {tags = {"werepig", "hostile"}, combat = true, anim = "were_idle_loop", frame = 2})
+local e_mermguard = make_ent(3011, "mermguard", 11, -3, {tags = {"hostile", "monster"}, combat = true, anim = "idle_loop", frame = 1})
+local e_ag = make_ent(3008, "minotaur", 3, 0, {tags = {"hostile", "monster"}, combat = true, target = player_ent}) -- MUST be excluded from combat_rl!
+local e_far = make_ent(3009, "spider", 32.5, 0, {tags = {"hostile", "monster"}, combat = true}) -- > 30u non-goal MUST be excluded!
+
+-- Whitelisted FX hazards WITH HasTag("FX")!
+local h_b_tgt = make_ent(4001, "bishop_targeting_fx", 1.5, 0.5, {tags = {"FX"}})
+local h_b_blast = make_ent(4002, "bishop_charge2_fx", 2.0, 0.5, {tags = {"FX"}})
+local h_horn = make_ent(4003, "ruinsnightmare_horn_attack", -3.0, 1.0, {tags = {"FX"}})
+local h_spit = make_ent(4004, "spitter_spit", 4.0, 2.0, {tags = {"FX"}})
+local h_poop = make_ent(4005, "monkeyprojectile", -2.0, 2.0, {tags = {"FX"}})
+local h_fire = make_ent(4006, "houndfire", 3.5, -2.5, {tags = {"FX", "fire"}, light_r = 3.0})
+local h_den = make_ent(4007, "spiderden", 9.0, 6.0, {tags = {"structure"}})
+local h_dropperweb = make_ent(4010, "dropperweb", 4.5, -4.5, {tags = {"structure"}})
+local h_hat_drop = make_ent(4008, "footballhat", 1.0, -1.0, {tags = {"inventoryitem"}})
+-- Pillar brushed directly to the East (+x) at dist 2.7 < rad+0.5 (2.85): East ray blocked, West ray MUST stay open (proj > 0)!
+local o_pillar = make_ent(4009, "pillar_ruins", 2.7, 0.0, {tags = {"blocker"}, phys_r = 2.35})
+
+local world_ents = {player_ent, e_franken, e_monkey_nm, e_bunny, e_rook, e_worm, e_slurtle, e_icehound, e_werepig, e_mermguard, e_ag, e_far,
+    h_b_tgt, h_b_blast, h_horn, h_spit, h_poop, h_fire, h_den, h_dropperweb, h_hat_drop, o_pillar}
+local ents_by_guid = {}
+for _, e in ipairs(world_ents) do ents_by_guid[e.GUID] = e end
+
+local G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
+    math = math, table = table, tostring = tostring, type = type, json = jsonenv,
+    require = function(name)
+        if name == "screens/redux/scrapbookdata" then return {} end
+        return function() return {SetHAnchor = noop, SetVAnchor = noop, SetScaleMode = noop, SetPosition = noop, SetClickable = noop, SetString = noop, SetColour = noop} end
+    end,
+    GetStaticTime = function() return clock end,
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() return real_clock end,
+    Vector3 = function(x, y, z) return {x = x, y = y, z = z} end,
+    BufferedAction = function(doer, target, action, invobject, pos) return {doer = doer, target = target, action = action, invobject = invobject, pos = pos} end,
+    EQUIPSLOTS = {HANDS = "hands", HEAD = "head", BODY = "body"},
+    RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4, AttackButton = 5, UseItemFromInvTile = 6, DropItemFromInvTile = 7, MakeRecipeFromMenu = 8, StopControl = 9, EquipActiveItem = 10, ReturnActiveItem = 11},
+    ACTIONS = {WALKTO = {code = 1}, ATTACK = {code = 2}, EQUIP = {code = 3}, UNEQUIP = {code = 4}, PICKUP = {code = 5}, EAT = {code = 6}, PLAY = {code = 7}, TOSS = {code = 8}, ADDFUEL = {code = 9}, ADDWETFUEL = {code = 10}},
+    AllRecipes = {torch = {name = "torch", product = "torch", ingredients = {}, rpc_id = 101}, rope = {name = "rope", product = "rope", ingredients = {}, rpc_id = 102}, footballhat = {name = "footballhat", product = "footballhat", ingredients = {}, rpc_id = 103}, armorwood = {name = "armorwood", product = "armorwood", ingredients = {}, rpc_id = 104}},
+    CanPrototypeRecipe = function() return true end, RoundBiasedUp = math.ceil,
+    TUNING = {SPEAR_DAMAGE = 34, HAMBAT_DAMAGE = 59.5, HAMBAT_MIN_DAMAGE_MODIFIER = 0.5, CALORIES_TINY = 9.375, CALORIES_SMALL = 12.5, CALORIES_MED = 25, HEALING_TINY = 1, HEALING_SMALL = 3, HEALING_MEDSMALL = 8, HEALING_MED = 20, HEALING_LARGE = 40, SANITY_TINY = 5, SANITY_SMALL = 10, SANITY_MED = 15, PERISH_FAST = 2880, PERISH_MED = 4800, PERISH_TWO_DAY = 960, PERISH_SUPERSLOW = 19200},
+    Ents = ents_by_guid,
+    ThePlayer = player_ent,
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
+    TheInput = {OnControl = noop, OnMouseButton = noop, OnRawKey = noop},
+    RoadManager = {IsOnRoad = function(_, x, y, z) return x < -1.5 and math.abs(z) < 0.5 end},
+    TheWorld = {
+        HasTag = function(_, tg) return tg == "cave" end,
+        state = {cycles = 4, time = 0.5, phase = "night", isfullmoon = false, season = "autumn", nightmarephase = "wild"},
+        Map = {IsPassableAtPoint = function(_, x, y, z) return x > -12 and x < 18 and z > -18 and z < 18 end},
+        GroundCreep = {OnCreep = function(_, x, y, z) return z > 4.5 and math.abs(x) < 2.0 end},
+    },
+    TheSim = {
+        FindEntities = function(_, cx, cy, cz, r)
+            local out = {}
+            for _, e in ipairs(world_ents) do
+                local ex, _, ez = e.Transform:GetWorldPosition()
+                if (ex - cx)^2 + (ez - cz)^2 <= r * r then out[#out + 1] = e end
+            end
+            return out
+        end,
+        GetLightAtPoint = function(_, x, y, z) return 1.0 end,
+        QueryServer = function(_, url, cb, method, body)
+            if url:find(":8766/exchange") then
+                last_exchange_obs = jsonenv.decode(body)
+                exchange_cb = cb
+            elseif url:find(":8769/act") then
+                crl_frames[#crl_frames + 1] = jsonenv.decode(body)
+                cb(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}), true, 200)
+            end
+        end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    SendRPCToServer = noop,
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            local handle = {Cancel = function() end}
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif math.abs(period - 0.1) < 0.01 and crl_task == nil and last_exchange_obs ~= nil then crl_task = fn end
+            return handle
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+
+local modenv
+modenv = {
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        assert(load(src, "@" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+-- Trigger one exchange and arm combat_rl via combat_mode sync.
+exchange_tick()
+assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
+assert(last_exchange_obs.observation.adapter.version == "0.20.0", "Expected adapter version 0.20.0")
+local has_cap = false
+for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
+    if c == "combat_rl" then has_cap = true end
+end
+assert(has_cap, "Expected combat_rl capability")
+
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {
+        active = true, backend = "rl", mode = "engage_target",
+        target_ids = {"3001"}, allow_heal = true, allow_craft = true, allow_panflute = true,
+        url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "act-1",
+    },
+}), true, 200)
+assert(crl_task ~= nil, "Expected 10Hz combat_rl periodic task")
+
+-- Frame 1: capture initial snapshot.
+crl_task()
+-- Advance 0.1s, kill icehound within 4u, move Wilson slightly to test finite-diff velocity & coldness.
+clock = clock + 0.1
+px = 0.5
+e_icehound._tags.isdead = true
+cur_anim = "build_loop" -- Test crafting busy mask!
+crl_task()
+
+TEST_RESULT = jsonenv.encode_compliant({
+    adapter_version = last_exchange_obs.observation.adapter.version,
+    frame1 = crl_frames[1],
+    frame2 = crl_frames[2],
+})
+`;
+
+  const out = runLuaSandbox(jsonSource, luaScript);
+  assert.equal(out.adapter_version, '0.20.0');
+  const f1 = out.frame1;
+  const f2 = out.frame2;
+  assert.equal(f1.schema_version, 'combat_v1');
+  assert.equal(f1.goal.mode, 'engage_target');
+  assert.deepEqual(f1.goal.target_ids, ['3001']);
+
+  // Player state checks
+  assert.equal(f1.p.hp, 132);
+  assert.equal(f1.p.max_hp, 150);
+  assert.equal(f1.p.wetness, 0.45);
+  assert.equal(f1.p.carrying_meat, true); // pierogi
+  assert.equal(f1.p.head_slurper, false);
+  assert.equal(f1.p.wearing_backpack, true);
+  assert.equal(f1.p.body_pct, 0, 'body_pct must emit 0 when wearing backpack (Rust obs.rs parity)');
+  assert.ok(Math.abs(f1.p.head_pct - 0.7) < 1e-6, 'head_pct must report footballhat durability');
+  assert.equal(f1.p.inv.quick_heal_cnt, 2); // ONLY 2 raw blue_cap; 5 blue_cap_cooked strictly EXCLUDED!
+  assert.equal(f1.p.inv.meat_heal_cnt, 3); // 3 perogies
+  assert.equal(f1.p.inv.panflute_uses, 8);
+  assert.equal(f1.p.inv.can_craft_torch, true);
+  assert.equal(f1.p.inv.can_craft_footballhat, true);
+  assert.equal(f1.p.inv.can_craft_armorwood, true);
+  assert.equal(f1.p.inv.has_hambat, true);
+  assert.equal(f1.p.inv.has_spear, true);
+  assert.equal(f1.p.inv.best_axe, 'goldenaxe');
+  assert.equal(f1.p.inv.spare_hats, 1);
+  assert.equal(f1.p.inv.spare_armorwood, 1);
+
+  // clr16 escape-hemisphere & multi-channel checks
+  assert.equal(f1.p.clr16.length, 16);
+  // Ray 1 (index 0, angle 0 = +x East) points into hugged pillar at (2.7, 0) rad 2.85 -> 0 clearance
+  assert.equal(f1.p.clr16[0][0], 0);
+  // Ray 9 (index 8, angle pi = -x West) points AWAY from hugged pillar -> MUST remain open (> 0.5) AND detects road ahead!
+  assert.ok(f1.p.clr16[8][0] > 0.5, `West escape ray must stay open (proj > 0), got ${f1.p.clr16[8][0]}`);
+  assert.equal(f1.p.clr16[8][3], 1, 'West ray must detect road_ahead');
+  // Ray 5 (index 4, angle pi/2 = +z North) hits spiderweb creep at z=5
+  assert.ok(f1.p.clr16[4][1] <= 0.3, `North ray must detect web clearance, got ${f1.p.clr16[4][1]}`);
+
+  // Mobs: minotaur and >30u spider excluded; frankenpig/nightmare/beardlord/shell/invisible tags present!
+  const mobById = Object.fromEntries(f1.mobs.map(m => [m.id, m]));
+  assert.equal(mobById['3008'], undefined, 'minotaur must be excluded from combat_rl');
+  assert.equal(mobById['3009'], undefined, '>30u non-goal spider must be excluded');
+  assert.equal(f1.mobs[0].id, '3001', 'Goal target frankenpig must sort into slot 0');
+  assert.equal(mobById['3001'].monster, true);
+  assert.equal(mobById['3001'].variant, true, 'frankenpig must set variant=true');
+  assert.equal(mobById['3002'].nightmare, true);
+  assert.equal(mobById['3002'].variant, false, 'monkey_nightmare must set variant=false (Rust mobs.rs parity)');
+  assert.equal(mobById['3003'].beardlord, true); // sanity 35% <= 40%
+  assert.equal(mobById['3003'].variant, true, 'beardlord must set variant=true');
+  assert.equal(mobById['3004'].prefab, 'rook_nightmare');
+  assert.equal(mobById['3004'].variant, true, 'rook_nightmare must set variant=true');
+  assert.equal(mobById['3004'].anim, 'paw_loop');
+  assert.equal(mobById['3004'].rot, 180);
+  assert.equal(mobById['3005'].invisible, true);
+  assert.equal(mobById['3006'].hiding, true);
+  assert.equal(mobById['3006'].shell, true);
+  assert.equal(mobById['3006'].variant, false, 'slurtle must set variant=false (Rust mobs.rs parity)');
+  assert.equal(mobById['3010'].werepig, true);
+  assert.equal(mobById['3010'].variant, false, 'werepig must set variant=false (Rust mobs.rs parity)');
+  assert.equal(mobById['3011'].variant, false, 'mermguard must set variant=false (Rust mobs.rs parity)');
+
+  // Hazards: whitelisted FX + fire + dropped gear + web zones (cap 12; ROOK_CHARGE_LANE derived by dataset.py/viewer)!
+  assert.ok(f1.hazards.length <= 12);
+  const hazByPrefab = Object.fromEntries(f1.hazards.map(h => [h.prefab, h]));
+  for (const required of ['bishop_targeting_fx', 'bishop_charge2_fx', 'ruinsnightmare_horn_attack', 'spitter_spit', 'monkeyprojectile', 'houndfire', 'footballhat', 'dropperweb']) {
+    assert.ok(hazByPrefab[required], `Missing required combat_v1 hazard: ${required}`);
+  }
+  assert.equal(hazByPrefab.bishop_charge2_fx.is_light_source, true, 'bishop_charge2_fx must emit is_light_source=true');
+  assert.equal(hazByPrefab.dropperweb.r, 2.5, 'dropperweb must emit r=2.5');
+  assert.equal(hazByPrefab.dropperweb.is_destructible, false, 'dropperweb must emit is_destructible=false');
+  assert.equal(hazByPrefab.dropperweb.destructible, false, 'dropperweb must emit destructible=false');
+  assert.equal(hazByPrefab.footballhat.is_dropped_gear, true);
+  assert.equal(hazByPrefab.footballhat.dropped_gear, true);
+
+  // Frame 2: finite-diff velocity, build_loop busy mask, and icehound death +2 coldness!
+  assert.ok(f2.p.vx > 4.0, `Expected positive finite-diff vx, got ${f2.p.vx}`);
+  assert.equal(f2.p.busy, true, 'build_loop must set p.busy=true');
+  assert.equal(f2.p.crafting, true);
+  assert.equal(f2.p.coldness, 2, 'Icehound death within 4u must add +2 coldness');
+});
+
+test('modmain combat_rl dispatches all 40 verbs, handles manual takeover, and runs thin ambush trigger with handoff receipt', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const luaScript = `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 100.0, 500.0
+local postinit, exchange_tick, watchdog_tick, crl_task = nil, nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local sent_rpcs = {}
+local sent_frames = {}
+local next_resp_queue = {}
+local function noop() end
+
+local function make_item(guid, prefab, pct)
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        GetDisplayName = function() return prefab end,
+        replica = {inventoryitem = {classified = {percentused = {value = function() return math.floor((pct or 1) * 100) end}}}},
+    }
+end
+
+local it_hambat = make_item(201, "hambat", 0.9)
+local it_spear = make_item(202, "spear", 0.9)
+local it_axe = make_item(203, "axe", 0.9)
+local it_pick = make_item(204, "pickaxe", 0.9)
+local it_hat = make_item(205, "footballhat", 0.9)
+local it_suit = make_item(206, "armorwood", 0.9)
+local it_pack = make_item(207, "backpack", 1.0)
+local it_slurper_head = make_item(208, "slurper", 1.0)
+local it_lantern = make_item(209, "lantern", 0.5)
+local it_torch = make_item(210, "torch", 0.8)
+local it_bulb = make_item(211, "lightbulb", 1.0)
+local it_glow = make_item(212, "wormlight_lesser", 0.9)
+local it_blue_cooked = make_item(213, "blue_cap_cooked", 1.0) -- MUST BE SKIPPED by verb 18!
+local it_trailmix = make_item(214, "trailmix", 0.9)
+local it_pierogi = make_item(215, "perogies", 0.9)
+local it_baconeggs = make_item(222, "baconeggs", 0.9)
+local it_flute = make_item(216, "panflute", 0.8)
+local it_grass = make_item(217, "cutgrass", 1.0)
+local it_twigs = make_item(218, "twigs", 1.0)
+local it_skin = make_item(219, "pigskin", 1.0)
+local it_log = make_item(220, "log", 1.0)
+local it_rope = make_item(221, "rope", 1.0)
+it_grass.replica.stackable = {StackSize = function() return 6 end}
+it_twigs.replica.stackable = {StackSize = function() return 4 end}
+it_log.replica.stackable = {StackSize = function() return 10 end}
+it_rope.replica.stackable = {StackSize = function() return 2 end}
+
+local eq_hands, eq_head, eq_body = it_axe, it_slurper_head, it_pack
+local player_attacking = false
+local player_hp = 120
+
+local player_ent = {
+    GUID = 1001, prefab = "wilson",
+    IsValid = function() return true end,
+    HasTag = function(_, tg) return (tg == "attack" and player_attacking) or false end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetDistanceSqToInst = function(_, other)
+        local ox, _, oz = other.Transform:GetWorldPosition()
+        return ox * ox + oz * oz
+    end,
+    GetPhysicsRadius = function() return 0.5 end,
+    IsInLight = function() return true end,
+    LightWatcher = {GetLightValue = function() return 0.9 end},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    GetDisplayName = function() return "Wilson" end,
+    components = {
+        playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop},
+        skilltreeupdater = {IsActivated = function(_, sk) return sk == "wilson_torch_7" end, GetActivatedSkills = function() return {wilson_torch_7 = true} end},
+    },
+    replica = {
+        health = {GetCurrent = function() return player_hp end, Max = function() return 150 end, GetPercent = function() return player_hp / 150 end},
+        hunger = {GetCurrent = function() return 100 end, Max = function() return 150 end, GetPercent = function() return 0.67 end},
+        sanity = {GetCurrent = function() return 120 end, Max = function() return 200 end, GetPercent = function() return 0.6 end},
+        combat = {CanTarget = function() return true end},
+        builder = {KnowsRecipe = function() return true end, CanBuild = function() return true end, CanLearn = function() return true end, IsBuildBuffered = function() return false end, HasIngredients = function() return true end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {
+            GetNumSlots = function() return 15 end, IsFull = function() return false end, GetActiveItem = function() return nil end,
+            GetEquips = function() return {hands = eq_hands, head = eq_head, body = eq_body} end,
+            GetEquippedItem = function(_, slot)
+                if slot == "hands" then return eq_hands elseif slot == "head" then return eq_head elseif slot == "body" then return eq_body end
+            end,
+            GetItems = function()
+                return {it_hambat, it_spear, it_axe, it_pick, it_hat, it_suit, it_lantern, it_torch, it_bulb, it_glow, it_blue_cooked, it_trailmix, it_pierogi, it_baconeggs, it_flute, it_grass, it_twigs, it_skin, it_log, it_rope}
+            end,
+        },
+    },
+}
+
+local spider_dead = false
+local spider_ent = {
+    GUID = 5001, prefab = "spider",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Spider" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg)
+        if tg == "isdead" then return spider_dead end
+        return tg == "hostile" or tg == "monster" or tg == "attack"
+    end,
+    Transform = {GetWorldPosition = function() return 2.0, 0, 0 end, GetRotation = function() return 180 end},
+    GetPhysicsRadius = function() return 0.5 end,
+    AnimState = {IsCurrentAnimation = function(_, n) return n == "atk" end, GetCurrentAnimationFrame = function() return 10 end},
+    replica = {combat = {GetTarget = function() return player_ent end}},
+}
+local beefalo_ent = {
+    GUID = 5002, prefab = "beefalo",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Beefalo" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "animal" end,
+    Transform = {GetWorldPosition = function() return 4.0, 0, 0 end, GetRotation = function() return 180 end},
+    GetPhysicsRadius = function() return 0.5 end,
+    AnimState = {IsCurrentAnimation = function(_, n) return n == "idle_loop" end, GetCurrentAnimationFrame = function() return 1 end},
+    replica = {combat = {GetTarget = function() return nil end}},
+}
+local ground_hat = {
+    GUID = 6001, prefab = "footballhat",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Football Helmet" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "inventoryitem" end,
+    Transform = {GetWorldPosition = function() return 1.5, 0, 0 end},
+}
+local ground_lantern = {
+    GUID = 6002, prefab = "lantern",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Lantern" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function() return false end,
+    Transform = {GetWorldPosition = function() return 1.2, 0, 0 end},
+    Light = {IsEnabled = function() return true end, GetRadius = function() return 4.0 end, GetCalculatedRadius = function() return 4.0 end},
+}
+local ground_torch = {
+    GUID = 6003, prefab = "torch",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Torch" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "fire" end,
+    Transform = {GetWorldPosition = function() return 1.8, 0, 0 end},
+    Light = {IsEnabled = function() return true end, GetRadius = function() return 2.0 end, GetCalculatedRadius = function() return 2.0 end},
+}
+local world_ents = {player_ent, spider_ent, beefalo_ent, ground_hat, ground_lantern, ground_torch}
+local ents_by_guid = {}
+for _, e in ipairs(world_ents) do ents_by_guid[e.GUID] = e end
+
+local rpc_names = {
+    [1] = "DirectWalking", [2] = "StopWalking", [3] = "LeftClick", [4] = "RightClick",
+    [5] = "AttackButton", [6] = "UseItemFromInvTile", [7] = "DropItemFromInvTile",
+    [8] = "MakeRecipeFromMenu", [9] = "StopControl", [10] = "EquipActiveItem",
+    [11] = "ReturnActiveItem", [12] = "ControllerUseItemOnItemFromInvTile", [13] = "ControllerUseItemOnSceneFromInvTile",
+}
+local action_names = {[1]="WALKTO",[2]="ATTACK",[3]="EQUIP",[4]="UNEQUIP",[5]="PICKUP",[6]="EAT",[7]="PLAY",[8]="TOSS",[9]="ADDFUEL",[10]="ADDWETFUEL"}
+local recipe_names = {[101]="torch",[102]="rope",[103]="footballhat",[104]="armorwood"}
+
+local input_obj = {OnControl = noop, OnMouseButton = noop, OnRawKey = noop}
+
+local G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
+    math = math, table = table, tostring = tostring, type = type, json = jsonenv,
+    require = function(name)
+        if name == "screens/redux/scrapbookdata" then return {} end
+        return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end
+    end,
+    GetStaticTime = function() return clock end,
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() return real_clock end,
+    Vector3 = function(x, y, z) return {x = x, y = y, z = z} end,
+    BufferedAction = function(doer, target, action, invobject, pos) return {doer = doer, target = target, action = action, invobject = invobject, pos = pos} end,
+    EQUIPSLOTS = {HANDS = "hands", HEAD = "head", BODY = "body"},
+    CONTROL_MOVE_UP = 99, CONTROL_ATTACK = 100, MOUSEBUTTON_LEFT = 1000,
+    RPC = {
+        DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4, AttackButton = 5,
+        UseItemFromInvTile = 6, DropItemFromInvTile = 7, MakeRecipeFromMenu = 8, StopControl = 9,
+        EquipActiveItem = 10, ReturnActiveItem = 11,
+        ControllerUseItemOnItemFromInvTile = 12, ControllerUseItemOnSceneFromInvTile = 13,
+    },
+    ACTIONS = {WALKTO={code=1},ATTACK={code=2},EQUIP={code=3},UNEQUIP={code=4},PICKUP={code=5},EAT={code=6},PLAY={code=7},TOSS={code=8},ADDFUEL={code=9},ADDWETFUEL={code=10}},
+    AllRecipes = {torch={name="torch",product="torch",ingredients={},rpc_id=101},rope={name="rope",product="rope",ingredients={},rpc_id=102},footballhat={name="footballhat",product="footballhat",ingredients={},rpc_id=103},armorwood={name="armorwood",product="armorwood",ingredients={},rpc_id=104}},
+    CanPrototypeRecipe = function() return true end, RoundBiasedUp = math.ceil,
+    Ents = ents_by_guid, ThePlayer = player_ent,
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
+    TheInput = input_obj,
+    TheWorld = {
+        HasTag = function() return false end,
+        state = {cycles = 1, time = 0.2, phase = "day", season = "autumn"},
+        Map = {IsPassableAtPoint = function() return true end},
+    },
+    TheSim = {
+        FindEntities = function(_, cx, cy, cz, r)
+            local out = {}
+            for _, e in ipairs(world_ents) do
+                local ex, _, ez = e.Transform:GetWorldPosition()
+                if (ex - cx)^2 + (ez - cz)^2 <= r * r then out[#out + 1] = e end
+            end
+            return out
+        end,
+        QueryServer = function(_, url, cb, method, body)
+            if url:find(":8766/exchange") then
+                last_exchange_obs = jsonenv.decode(body)
+                exchange_cb = cb
+            elseif url:find(":8769/act") then
+                sent_frames[#sent_frames + 1] = jsonenv.decode(body)
+                local r = table.remove(next_resp_queue, 1) or {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+                cb(jsonenv.encode_compliant(r), true, 200)
+            end
+        end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    SendRPCToServer = function(code, a1, a2, a3, a4, a5, a6, a7)
+        local rec = {rpc = rpc_names[code] or tostring(code)}
+        if rec.rpc == "UseItemFromInvTile" then
+            rec.action = action_names[a1] or a1
+            rec.item = a2 and a2.prefab or nil
+        elseif rec.rpc == "DropItemFromInvTile" then
+            rec.item = a1 and a1.prefab or nil
+        elseif rec.rpc == "MakeRecipeFromMenu" then
+            rec.recipe = recipe_names[a1] or a1
+        elseif rec.rpc == "LeftClick" then
+            rec.action = action_names[a1] or a1
+            rec.target = a4 and a4.prefab or nil
+            rec.controlmods = a6
+        elseif rec.rpc == "RightClick" then
+            rec.action = action_names[a1] or a1
+        elseif rec.rpc == "AttackButton" then
+            rec.target = a1 and a1.prefab or nil
+            rec.force = a2 == true
+        elseif rec.rpc == "ControllerUseItemOnItemFromInvTile" then
+            rec.action = action_names[a1] or a1
+            rec.target = a2 and a2.prefab or nil
+            rec.fuel = a3 and a3.prefab or nil
+        elseif rec.rpc == "DirectWalking" then
+            rec.dx, rec.dz = a1, a2
+        end
+        sent_rpcs[#sent_rpcs + 1] = rec
+    end,
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            local handle = {Cancel = function() end}
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif math.abs(period - 0.1) < 0.01 then
+                if watchdog_tick == nil then watchdog_tick = fn else crl_task = fn end
+            end
+            return handle
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+
+local modenv
+modenv = {
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        assert(load(src, "@" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+-- 1) Arm combat_rl explicitly and exercise key verbs across the 40-verb space.
+exchange_tick()
+assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {
+        active = true, backend = "rl", mode = "clear_hostiles",
+        allow_heal = true, allow_craft = true, allow_panflute = true,
+        url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "verbs-act",
+    },
+}), true, 200)
+
+local verb_steps = {
+    {ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 8}, -- DETACH_HEAD slurper (instant UNEQUIP!)
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 7}, -- EQUIP_ARMORWOOD (displaces backpack!)
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 1}, -- EQUIP_HAMBAT
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 18}, -- EAT_HEAL_QUICK -> trailmix (NOT blue_cap_cooked!)
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 19}, -- EAT_HEAL_MEAT -> perogies
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 20}, -- PLAY_PANFLUTE
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 21}, -- CRAFT_TORCH
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 22}, -- CRAFT_FOOTBALLHAT
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 23}, -- CRAFT_ARMORWOOD
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 16}, -- REFUEL_LANTERN
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 12}, -- DROP_LANTERN
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 13}, -- PICKUP_LANTERN
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 15}, -- PICKUP_TORCH
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 9}, -- PICKUP_GROUND_GEAR
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 24, target_id = "5001"}, -- ATTACK spider (hostile, controlmods=0)
+    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 25, target_id = "5002"}, -- ATTACK beefalo (neutral, controlmods=2!)
+}
+for _, step in ipairs(verb_steps) do
+    next_resp_queue[#next_resp_queue + 1] = step
+    clock = clock + 1.5
+    crl_task()
+end
+-- Chain AttackButton while attacking in melee range:
+player_attacking = true
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 24, target_id = "5001"}
+clock = clock + 1.5
+crl_task()
+player_attacking = false
+
+-- 2) Test manual takeover revokes combat_rl cleanly!
+input_obj:OnControl(G.CONTROL_MOVE_UP, true)
+exchange_tick()
+local revoked_snap = last_exchange_obs.observation.combat_rl
+
+-- 3) Re-arm backend="rl" with ambush_armed=true (active=false), then simulate MCP idle -> ambush trigger -> spider kill -> handoff receipt!
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {
+        active = false, backend = "rl", ambush_armed = true,
+        url = "http://127.0.0.1:8769/act", hz = 10,
+    },
+}), true, 200)
+-- Bridge is now idle; watchdog detects attacking spider targeting Wilson within 10u!
+clock = clock + 0.5
+watchdog_tick()
+exchange_tick()
+assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+local ambush_snap = last_exchange_obs.observation.combat_rl
+assert(ambush_snap.active == true and ambush_snap.ambush_triggered == true and ambush_snap.mode == "defend_only",
+    "Expected ambush trigger to engage defend_only locally")
+
+-- Simulate taking 20 damage and killing the spider -> automatic handoff receipt after 0.4s clear!
+player_hp = 100
+crl_task()
+spider_dead = true
+clock = clock + 0.2
+crl_task()
+clock = clock + 0.5
+crl_task()
+exchange_tick()
+local handoff_snap = last_exchange_obs.observation.combat_rl
+
+-- 4) Test server handoff_ready without explicit handoff_outcome maps player_dead -> death/failed,
+--    time_budget_expired -> timeout/failed, and start_for_job honors mode + multi-target target_ids!
+spider_dead = false
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", owner_id = "job-dead-1", intent = "run"},
+    command = {
+        id = "job-dead-1", owner_id = "job-dead-1", verb = "attack",
+        args = {target_id = "5001", backend = "rl", mode = "clear_hostiles", target_ids = {"5001", "5002"}, port = 8769, hz = 10},
+    },
+}), true, 200)
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "player_dead", move = 0, verb = 0}
+clock = clock + 0.5
+crl_task()
+local dead_job_frame = sent_frames[#sent_frames]
+exchange_tick()
+local dead_job_results = last_exchange_obs.results
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- Also verify time_budget_expired (without handoff_outcome) -> timeout/failed!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", owner_id = "job-to-1", intent = "run"},
+    command = {
+        id = "job-to-1", owner_id = "job-to-1", verb = "attack",
+        args = {target_id = "5001", backend = "rl", port = 8769, hz = 10},
+    },
+}), true, 200)
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "time_budget_expired", move = 0, verb = 0}
+clock = clock + 0.5
+crl_task()
+exchange_tick()
+local timeout_job_results = last_exchange_obs.results
+
+TEST_RESULT = jsonenv.encode_compliant({
+    first_frame = sent_frames[1],
+    rpcs = sent_rpcs,
+    revoked = revoked_snap,
+    ambush = ambush_snap,
+    handoff = handoff_snap,
+    dead_job_frame = dead_job_frame,
+    dead_job_results = dead_job_results,
+    timeout_job_results = timeout_job_results,
+})
+`;
+
+  const out = runLuaSandbox(jsonSource, luaScript);
+  assert.equal(out.first_frame.p.head_slurper, true);
+  assert.equal(out.first_frame.p.head_pct, 0, 'head_pct must emit 0 when slurper is latched on head');
+  assert.equal(out.first_frame.p.wearing_backpack, true);
+  assert.equal(out.first_frame.p.body_pct, 0, 'body_pct must emit 0 when backpack is worn');
+  assert.equal(out.first_frame.p.carrying_meat, true);
+  const rpcs = out.rpcs;
+  assert.ok(rpcs.some(r => r.rpc === 'UseItemFromInvTile' && r.action === 'UNEQUIP' && r.item === 'slurper'), 'DETACH_HEAD must send instant UNEQUIP on slurper');
+  assert.ok(rpcs.some(r => r.rpc === 'UseItemFromInvTile' && r.action === 'EQUIP' && r.item === 'armorwood'), 'EQUIP_ARMORWOOD must equip log suit');
+  assert.ok(rpcs.some(r => r.rpc === 'UseItemFromInvTile' && r.action === 'EQUIP' && r.item === 'hambat'), 'EQUIP_HAMBAT must equip hambat');
+  assert.ok(rpcs.some(r => r.rpc === 'UseItemFromInvTile' && r.action === 'EAT' && r.item === 'trailmix'), 'EAT_HEAL_QUICK must pick trailmix and NEVER blue_cap_cooked');
+  assert.ok(!rpcs.some(r => r.rpc === 'UseItemFromInvTile' && r.action === 'EAT' && r.item === 'blue_cap_cooked'), 'blue_cap_cooked must NEVER be eaten as HP heal');
+  assert.ok(rpcs.some(r => r.rpc === 'UseItemFromInvTile' && r.action === 'EAT' && r.item === 'perogies'), 'EAT_HEAL_MEAT must eat perogies');
+  assert.ok(rpcs.some(r => r.rpc === 'UseItemFromInvTile' && r.action === 'PLAY' && r.item === 'panflute'), 'PLAY_PANFLUTE must play panflute');
+  assert.ok(rpcs.some(r => r.rpc === 'MakeRecipeFromMenu' && r.recipe === 'torch'), 'CRAFT_TORCH must build torch');
+  assert.ok(rpcs.some(r => r.rpc === 'MakeRecipeFromMenu' && r.recipe === 'footballhat'), 'CRAFT_FOOTBALLHAT must build footballhat');
+  assert.ok(rpcs.some(r => r.rpc === 'MakeRecipeFromMenu' && r.recipe === 'armorwood'), 'CRAFT_ARMORWOOD must build armorwood');
+  assert.ok(rpcs.some(r => r.rpc === 'ControllerUseItemOnItemFromInvTile' && r.action === 'ADDFUEL' && r.target === 'lantern'), 'REFUEL_LANTERN must refuel carried lantern');
+  assert.ok(rpcs.some(r => r.rpc === 'DropItemFromInvTile' && r.item === 'lantern'), 'DROP_LANTERN must drop lantern');
+  assert.ok(rpcs.some(r => r.rpc === 'LeftClick' && r.action === 'PICKUP' && r.target === 'lantern'), 'PICKUP_LANTERN must pickup lantern');
+  assert.ok(rpcs.some(r => r.rpc === 'LeftClick' && r.action === 'PICKUP' && r.target === 'torch'), 'PICKUP_TORCH must pickup torch');
+  assert.ok(rpcs.some(r => r.rpc === 'LeftClick' && r.action === 'PICKUP' && r.target === 'footballhat'), 'PICKUP_GROUND_GEAR must pickup dropped gear');
+  assert.ok(rpcs.some(r => r.rpc === 'LeftClick' && r.action === 'ATTACK' && r.target === 'spider' && r.controlmods === 0), 'Hostile pointer ATTACK uses controlmods=0');
+  assert.ok(rpcs.some(r => r.rpc === 'LeftClick' && r.action === 'ATTACK' && r.target === 'beefalo' && r.controlmods === 2), 'Neutral pointer ATTACK uses controlmods=2');
+  assert.ok(rpcs.some(r => r.rpc === 'AttackButton' && r.target === 'spider'), 'Mid-swing pointer ATTACK chains via AttackButton');
+
+  // Manual takeover verification
+  assert.equal(out.revoked.active, false);
+  assert.equal(out.revoked.revoked_activation_id, 'verbs-act');
+  assert.equal(out.revoked.last_receipt.displaced_backpack_id, '207');
+
+  // Ambush + handoff receipt verification
+  assert.equal(out.handoff.active, false);
+  assert.equal(out.handoff.last_receipt.ambush_triggered, true);
+  assert.equal(out.handoff.last_receipt.handoff_reason, 'threats_cleared');
+  assert.equal(out.handoff.last_receipt.damage_taken, 20);
+  assert.ok(out.handoff.last_receipt.kills_observed.some(k => k.target_id === '5001' && k.prefab === 'spider'));
+  assert.ok(out.handoff.last_receipt.dropped_gear.some(g => g.target_id === '6001' && g.prefab === 'footballhat'));
+  assert.ok(out.handoff.last_receipt.dropped_light.some(l => l.target_id === '6002' && l.prefab === 'lantern'));
+
+  // start_for_job mode + multi-target forwarding & fatal/timeout handoff_reason -> failed mapping!
+  assert.equal(out.dead_job_frame.goal.mode, 'clear_hostiles');
+  assert.deepEqual(out.dead_job_frame.goal.target_ids, ['5001', '5002']);
+  const deadRes = out.dead_job_results.find(r => r.id === 'job-dead-1');
+  assert.equal(deadRes.status, 'failed', 'player_dead handoff_reason must finish RL attack job as failed');
+  assert.equal(deadRes.result.outcome, 'death');
+  const toRes = out.timeout_job_results.find(r => r.id === 'job-to-1');
+  assert.equal(toRes.status, 'failed', 'time_budget_expired handoff_reason must finish RL attack job as failed');
+  assert.equal(toRes.result.outcome, 'timeout');
+});
+
+test('MCP dst_combat_mode, dst_attack routing, bridge deadline pause, and post-handoff survival recovery', async () => {
+  let now = 10_000;
+  const bridge = new GameBridge({ clock: () => now });
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'test-combat-rl', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  try {
+    const livingObs = {
+      lifecycle: 'in_game',
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150, percent: 1 }, hunger: { current: 120, percent: 0.8 }, sanity: { current: 180, percent: 0.9 }, controls_enabled: true, movement_prediction: false, in_light: true, busy: false, moving: false },
+      world: { day: 1, phase: 'day', shard: 'surface', server_name: 'dev', seed: '1' },
+      inventory: { counts: { axe: 1, armorwood: 1, twigs: 2, cutgrass: 2, torch: 1 }, items: [{ item_id: '10', prefab: 'axe', percent: 1 }, { item_id: '11', prefab: 'torch', percent: 1 }], equipped: { hands: { item_id: '10', prefab: 'axe', percent: 1 } }, free_slots: 10 },
+      mobs: [
+        { target_id: '701', prefab: 'spider', x: 5, z: 0, distance: 5, attackable: true, hostile: true, targeting_player: true },
+        { target_id: '999', prefab: 'minotaur', x: 10, z: 0, distance: 10, attackable: true, hostile: true },
+      ],
+      threats: [{ target_id: '701', prefab: 'spider', x: 5, z: 0, distance: 5, attackable: true, hostile: true, targeting_player: true }],
+      targets: [],
+      structures: [],
+      lights: [],
+      exploration_points: [{ x: -10, z: 0, passable: true }],
+      recipes: {},
+    };
+    bridge.exchange({ session: 's1', seq: 1, lifecycle: 'in_game', observation: livingObs, results: [] });
+
+    // Rejects engage_target without target_ids and rejects minotaur!
+    assert.equal((await client.callTool({ name: 'dst_combat_mode', arguments: { active: true, mode: 'engage_target' } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_combat_mode', arguments: { active: true, mode: 'engage_target', target_ids: ['999'] } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_attack', arguments: { target_id: '999', backend: 'rl' } })).isError, true);
+
+    // Arms evade_and_escape cleanly with flee_bearing normalization!
+    const evade = await client.callTool({ name: 'dst_combat_mode', arguments: { active: true, mode: 'evade_and_escape', flee_bearing: 90, port: 8769, hz: 10, expected_session: 's1' } });
+    assert.equal(evade.isError, undefined);
+    assert.equal(evade.structuredContent.active, true);
+    assert.equal(evade.structuredContent.backend, 'rl');
+    assert.equal(evade.structuredContent.has_flee_bearing, true);
+    assert.ok(Math.abs(evade.structuredContent.flee_dz - 1) < 1e-6);
+
+    const ex1 = bridge.exchange({ session: 's1', seq: 2, lifecycle: 'in_game', observation: livingObs, results: [] });
+    assert.equal(ex1.combat_mode.active, true);
+    assert.equal(ex1.combat_mode.mode, 'evade_and_escape');
+
+    // Disarm active while keeping backend="rl" + ambush_armed=true for task execution.
+    await client.callTool({ name: 'dst_combat_mode', arguments: { active: false, combat_backend: 'rl', ambush_armed: true } });
+
+    // Start a gather task with a 30s deadline, then pause deadline across a 10s combat_rl encounter + ingest handoff receipt!
+    const startedTask = await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'gather', product: 'twigs', count: 10 }, timeout_seconds: 30, combat_backend: 'rl' } });
+    assert.equal(startedTask.isError, undefined);
+    const initialDeadline = bridge.tasks.active.deadline;
+
+    now += 8_000;
+    bridge.exchange({
+      session: 's1', seq: 3, lifecycle: 'in_game',
+      observation: { ...livingObs, combat_rl: { active: true, mode: 'defend_only', ambush_triggered: true, encounter: { active: true } } },
+      results: [],
+    });
+    assert.equal(bridge.tasks.active.deadline, initialDeadline + 8_000, 'Task deadline must pause during active combat_rl encounter');
+
+    // Deliver handoff receipt with dropped helmet, lantern, and displaced backpack -> survival planner immediately recovers dropped gear!
+    now += 2_000;
+    const clearObs = {
+      ...livingObs,
+      mobs: [], threats: [],
+      targets: [
+        { target_id: '801', prefab: 'footballhat', product: 'footballhat', action: 'PICKUP', x: 1, z: 0, distance: 1, approach: { reachable: true } },
+        { target_id: '802', prefab: 'backpack', product: 'backpack', action: 'PICKUP', x: 1, z: 1, distance: 1.4, approach: { reachable: true } },
+      ],
+      combat_rl: {
+        active: false,
+        encounter: { active: false },
+        last_receipt: {
+          receipt_seq: 1, outcome: 'cleared', handoff_reason: 'threats_cleared',
+          kills_observed: [{ target_id: '701', prefab: 'spider' }],
+          damage_taken: 10,
+          displaced_backpack_id: '802',
+          ground_lantern_id: '803',
+          dropped_gear: [{ target_id: '801', prefab: 'footballhat', x: 1, z: 0 }],
+        },
+      },
+    };
+    bridge.exchange({ session: 's1', seq: 4, lifecycle: 'in_game', observation: clearObs, results: [] });
+    assert.equal(bridge.lastCombatRlReceipt.receipt_seq, 1);
+    assert.equal(bridge.tasks.active.memory.parked_backpack.target_id, '802');
+    assert.ok(bridge.tasks.active.memory.placed_lights.some(l => l.target_id === '803'));
+    assert.equal(bridge.active.verb, 'harvest', 'Planner must immediately recover dropped gear after combat_rl handoff');
+    assert.equal(bridge.active.args.target_id, '801');
+
+    // Survival planner RL routing check for newly covered cave mob (bunnyman):
+    assert.ok(rlManageableMobs.has('bunnyman') && !rlManageableMobs.has('minotaur'));
+    const bunnyObs = {
+      ...clearObs,
+      threats: [{ target_id: '901', prefab: 'bunnyman', x: 4, z: 0, distance: 4, attackable: true, hostile: true, targeting_player: true }],
+      targets: [],
+    };
+    const mem = createSurvivalMemory(bunnyObs, { type: 'gather', product: 'twigs', count: 10 }, bridge.tasks.navigation, { combat_backend: 'rl' });
+    const rlPlan = planSurvival(bunnyObs, { type: 'gather', product: 'twigs', count: 10 }, mem);
+    assert.equal(rlPlan.command?.verb, 'attack');
+    assert.equal(rlPlan.command?.args.backend, 'rl');
+    assert.equal(rlPlan.combat_mode?.mode, 'defend_only');
+
+    // Verify tasks.mjs forwards multi-target clear_hostiles mode & target_ids onto attack command args!
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    const stopId = bridge.active.id;
+    const multiBunnyObs = {
+      ...clearObs,
+      threats: [
+        { target_id: '901', prefab: 'bunnyman', x: 4, z: 0, distance: 4, attackable: true, hostile: true, targeting_player: true },
+        { target_id: '902', prefab: 'spider', x: 5, z: 1, distance: 5.1, attackable: true, hostile: true, targeting_player: true },
+      ],
+      mobs: [
+        { target_id: '901', prefab: 'bunnyman', x: 4, z: 0, distance: 4, attackable: true, hostile: true, targeting_player: true },
+        { target_id: '902', prefab: 'spider', x: 5, z: 1, distance: 5.1, attackable: true, hostile: true, targeting_player: true },
+      ],
+      targets: [],
+    };
+    bridge.exchange({
+      session: 's1', seq: 5, lifecycle: 'in_game', observation: multiBunnyObs,
+      results: [{ id: stopId, status: 'succeeded', result: { stopped: true } }],
+    });
+    await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'gather', product: 'twigs', count: 10 }, timeout_seconds: 30, combat_backend: 'rl' } });
+    const ex6 = bridge.exchange({ session: 's1', seq: 6, lifecycle: 'in_game', observation: multiBunnyObs, results: [] });
+    assert.equal(bridge.active.verb, 'attack');
+    assert.equal(bridge.active.args.backend, 'rl');
+    assert.equal(bridge.active.args.mode, 'clear_hostiles');
+    assert.deepEqual(bridge.active.args.target_ids, ['901', '902']);
+    assert.equal(ex6.command.args.mode, 'clear_hostiles');
+    assert.deepEqual(ex6.command.args.target_ids, ['901', '902']);
+
+    // dst_stop disarms combat_rl cleanly.
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    assert.equal(bridge.combatMode.active, false);
+    assert.equal(bridge.combatMode.ambush_armed, false);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor, and --backend rl execution', async () => {
+  const newScenarios = [
+    'spider_hider', 'spider_spitter', 'spider_dropper', 'cave_spiders',
+    'bunnyman', 'bunnyman_pair', 'slurtle', 'worm', 'worm_wave',
+    'monkey_nightmare', 'monkey_pack', 'hound', 'hound_wave', 'firehound', 'icehound',
+    'slurper', 'bat', 'merm', 'frog', 'bee_group', 'werepig', 'evade_ruins',
+  ];
+  for (const name of newScenarios) {
+    assert.ok(Object.hasOwn(scenarios, name), `Missing scenario: ${name}`);
+    const req = {
+      id: `spawn-${name}`, op: 'trial_spawn', run_id: 'r1', round_id: 'rd1',
+      scenario: name, distance: 14, bearing: 90, weapon: 'hambat', armor: 'footballhat',
+    };
+    const q = validateOperation(req, { trial: true });
+    assert.ok(q.prefabs.length >= 1);
+    const luaCode = operationLua(req, { trial: true });
+    assert.ok(luaCode.includes(name));
+  }
+  assert.equal(isEvadeScenario('evade_ruins'), true);
+
+  // Selectable weapon/armor in verifyLoadout & scoreAttempt
+  const hatObs = {
+    lifecycle: 'in_game',
+    player: { prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+    inventory: { equipped: { hands: { prefab: 'spear', percent: 0.9 }, head: { prefab: 'footballhat', percent: 0.85 } } },
+    local_control: { encounter: { active: false } },
+    combat_rl: { active: false },
+  };
+  const base = verifyLoadout(hatObs, null, { weapon: 'spear', armor: 'footballhat' });
+  assert.equal(base.weapon, 'spear');
+  assert.equal(base.armor_prefab, 'footballhat');
+
+  // Target selection for werepig requires werepig=true tag!
+  assert.equal(selectObservedTarget({ mobs: [{ target_id: '1', prefab: 'pigman', attackable: true, distance: 5 }] }, 'werepig'), null);
+  assert.equal(selectObservedTarget({ mobs: [{ target_id: '2', prefab: 'pigman', werepig: true, attackable: true, distance: 5 }] }, 'werepig').target_id, '2');
+
+  // Scoring evade_ruins escape win with footballhat (both pursuit_dropped and serve.py's escaped_pursuit)!
+  const evadeScore = scoreAttempt({
+    scenario: 'evade_ruins',
+    server: { kills: 0, player_kills: 0, hits: 1, damage: 10, healing: 0, player_dead: false },
+    final: hatObs,
+    actionResults: [],
+    timedOut: false,
+    armor: 'footballhat',
+    rlReceipt: { outcome: 'escaped', handoff_reason: 'pursuit_dropped' },
+  });
+  assert.equal(evadeScore.outcome, 'low_damage_win');
+  assert.equal(evadeScore.victory, true);
+  const evadeScoreServe = scoreAttempt({
+    scenario: 'evade_ruins',
+    server: { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false },
+    final: hatObs,
+    actionResults: [],
+    timedOut: false,
+    armor: 'footballhat',
+    rlReceipt: { outcome: 'policy_handoff', handoff_reason: 'escaped_pursuit' },
+  });
+  assert.equal(evadeScoreServe.outcome, 'low_damage_win');
+  assert.equal(evadeScoreServe.victory, true);
+
+  // CombatTrial.attempt with backend="rl" arms dst_combat_mode on port 8769 and scores handoff receipt!
+  const root = await mkdtemp(join(tmpdir(), 'dst-combat-rl-trial-'));
+  try {
+    const adapter = /local adapter_version = "([^"]+)"/.exec(readFileSync(join(project, 'mod/modmain.lua'), 'utf8'))[1];
+    const baseObs = {
+      lifecycle: 'in_game',
+      adapter: { version: adapter },
+      world: { day: 1, phase: 'day' },
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } } },
+      local_control: { encounter: { active: false } },
+      combat_rl: { active: false },
+      mobs: [{ target_id: '42', prefab: 'hound', attackable: true, distance: 12 }],
+    };
+    const finalObs = {
+      ...baseObs,
+      mobs: [{ target_id: '42', prefab: 'hound', dead: true, distance: 4 }],
+      combat_rl: {
+        active: false,
+        last_receipt: { activation_id: 'rl-act-1', outcome: 'cleared', handoff_reason: 'targets_eliminated', kills_observed: [{ target_id: '42', prefab: 'hound' }], damage_taken: 0 },
+      },
+    };
+    const runtimeBuild = await computeRuntimeBuild();
+    const obsQueue = [baseObs, baseObs, finalObs];
+    const server = new EventEmitter();
+    server.request = async ({ op }) => {
+      if (op === 'trial_score') return { kills: 1, player_kills: 1, hits: 0, damage: 0, healing: 0, player_dead: false, elapsed: 4.2 };
+      return {};
+    };
+    const toolCalls = [];
+    const client = {
+      callTool: async ({ name, arguments: args }) => {
+        toolCalls.push({ name, args });
+        if (name === 'dst_observe') {
+          const obs = obsQueue.shift() ?? finalObs;
+          return { isError: false, structuredContent: { connected: true, session: 's1', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_combat_mode') {
+          return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'rl-act-1' : null, port: args.port ?? 8769 } };
+        }
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const trial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'rl-run', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server, client, onProgress: () => {},
+    });
+    const res = await trial.attempt('hound', 0, { backend: 'rl', policyPort: 8769 });
+    assert.equal(res.outcome, 'low_damage_win');
+    assert.equal(res.backend, 'rl');
+    assert.equal(res.policy_port, 8769);
+    const armCall = toolCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
+    assert.ok(armCall, 'Expected dst_combat_mode activation call');
+    assert.equal(armCall.args.port, 8769);
+    assert.deepEqual(armCall.args.target_ids, ['42']);
+    assert.equal(armCall.args.allow_heal, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

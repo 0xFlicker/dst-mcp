@@ -1,0 +1,578 @@
+"""Loopback-only HTTP live RL policy server (`combat_v1`, `http://127.0.0.1:8769`).
+
+Reuses the exact client-visible `CombatFrameObsTracker` (`sim/combat_train/dataset.py`)
+and `CombatActorCritic` (`sim/combat_train/model.py`), strictly enforcing:
+- Loopback-only bind (`127.0.0.1`)
+- Host header validation (`127.0.0.1:<port>` or `localhost:<port>`)
+- Browser `Origin` rejection (`403`)
+- `obs_schema_hash` & `engine_fingerprint` lock on checkpoint load
+- Monotonic `sim_t` / `< 1 s` out-of-order pipelined frame tolerance (without resetting GRU)
+- Pointer target resolution: `verb >= 24` -> exact `target_id = slot_guids[verb - 24]`
+- Structured encounter completion / handoff signaling (`handoff_ready`, `handoff_reason`)
+
+Endpoints:
+- `GET  /health` -> schema metadata, loaded checkpoint SHA-256, latency & verb stats
+- `POST /reset`  -> clear `CombatFrameObsTracker` and GRU hidden state
+- `POST /act`    -> consume live `combat_rl` JSON frame and return action + handoff decision
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import torch
+
+from . import (
+    ATTACK_SLOT_OFFSET,
+    DEFAULT_SERVE_HOST,
+    DEFAULT_SERVE_PORT,
+    EXPECTED_ENGINE_FINGERPRINT,
+    EXPECTED_OBS_SCHEMA_HASH,
+    GOAL_CLEAR_HOSTILES,
+    GOAL_DEFEND_ONLY,
+    GOAL_ENGAGE_TARGET,
+    GOAL_EVADE_AND_ESCAPE,
+    GOAL_MODE_NAMES,
+    MOVE_ACTIONS,
+    NUM_HAZARD_KINDS,
+    NUM_SPECIES,
+    NUM_UNIFIED_ANIMS,
+    OBS_DIM,
+    OBS_SCHEMA_VERSION,
+    SELF_OFFSET,
+    VERB_ACTIONS,
+    VERB_NAMES,
+)
+from .dataset import CombatFrameObsTracker
+from .model import (
+    CUDAGraphInferenceRunner,
+    CombatActorCritic,
+    configure_torch_fast,
+    load_checkpoint,
+    make_autocast,
+)
+
+MAX_BODY_BYTES = 512 * 1024
+
+
+def move_dir_to_vec(move_dir: int) -> tuple[float, float]:
+    """Convert discrete `move_17` (`0=STOP`, `1..=16=compass`) to `(dx, dz)` with `dx^2+dz^2 < 1.01`."""
+    if move_dir <= 0 or move_dir >= MOVE_ACTIONS:
+        return 0.0, 0.0
+    ang = (move_dir - 1) * (math.tau / 16.0)
+    return round(math.cos(ang), 4), round(math.sin(ang), 4)
+
+
+class CombatLivePolicyEngine:
+    """Thread-safe stateful `combat_v1` policy engine for 10 Hz live DST client frames."""
+
+    def __init__(
+        self,
+        model: CombatActorCritic,
+        *,
+        ckpt_path: Optional[Path | str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        device: torch.device | str = "cpu",
+        deterministic: bool = True,
+        handoff_clear_frames: int = 4,
+    ) -> None:
+        self.device = self._resolve_device(str(device))
+        self.use_bf16 = configure_torch_fast(self.device)
+        self.model = model.to(self.device)
+        self.model.eval()
+        self.ckpt_path = str(ckpt_path) if ckpt_path is not None else "<in-memory>"
+        self.ckpt_resolved = str(Path(ckpt_path).resolve()) if ckpt_path is not None else None
+        self.ckpt_sha256: Optional[str] = None
+        if ckpt_path is not None and Path(ckpt_path).is_file():
+            self.ckpt_sha256 = hashlib.sha256(Path(ckpt_path).read_bytes()).hexdigest()
+        self.metadata = dict(metadata or {})
+        self.deterministic = bool(deterministic)
+        self.handoff_clear_frames = max(1, int(handoff_clear_frames))
+        self._cuda_runner: Optional[CUDAGraphInferenceRunner] = (
+            CUDAGraphInferenceRunner(
+                self.model,
+                batch_size=1,
+                deterministic=self.deterministic,
+                use_bf16=False,  # FP32+TF32 graph has zero extra cast ops on B=1 (~0.4ms on RTX 3070)
+            )
+            if self.device.type == "cuda"
+            else None
+        )
+
+        self._lock = threading.Lock()
+        self.tracker = CombatFrameObsTracker()
+        self.hidden: Optional[torch.Tensor] = None
+        self.episode_id: int = 0
+        self.episode_steps: int = 0
+        self.total_steps: int = 0
+        self.last_session: Optional[str] = None
+        self.last_sim_t: Optional[float] = None
+        self.last_px: float = 0.0
+        self.last_pz: float = 0.0
+        self.last_move: int = 0
+        self.last_verb: int = 0
+        self.last_target_id: Optional[str] = None
+        self.last_mode_id: int = GOAL_ENGAGE_TARGET
+        self.last_latency_ms: float = 0.0
+        self.clear_streak: int = 0
+        self.verb_counts: list[int] = [0] * VERB_ACTIONS
+
+        self._reset_locked(bump_episode=False)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        ckpt_path: Path | str,
+        *,
+        device: str = "auto",
+        deterministic: bool = True,
+    ) -> "CombatLivePolicyEngine":
+        dev = cls._resolve_device(device)
+        model, meta = load_checkpoint(ckpt_path, device=dev)
+        return cls(
+            model,
+            ckpt_path=ckpt_path,
+            metadata=meta,
+            device=dev,
+            deterministic=deterministic,
+        )
+
+    @staticmethod
+    def _resolve_device(device_str: str) -> torch.device:
+        s = str(device_str).strip()
+        if s == "auto":
+            if torch.cuda.is_available():
+                return torch.device("cuda")
+            return torch.device("cpu")
+        return torch.device(s)
+
+    def _reset_locked(self, *, bump_episode: bool) -> None:
+        self.tracker.reset()
+        self.hidden = self.model.init_hidden(1, self.device)
+        if bump_episode:
+            self.episode_id += 1
+        self.episode_steps = 0
+        self.last_session = None
+        self.last_sim_t = None
+        self.last_px = 0.0
+        self.last_pz = 0.0
+        self.last_move = 0
+        self.last_verb = 0
+        self.last_target_id = None
+        self.last_mode_id = GOAL_ENGAGE_TARGET
+        self.clear_streak = 0
+
+    def reset(self) -> dict[str, Any]:
+        with self._lock:
+            self._reset_locked(bump_episode=True)
+            return {"ok": True, "episode_id": self.episode_id}
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "obs_schema_version": OBS_SCHEMA_VERSION,
+                "ckpt": self.ckpt_path,
+                "ckpt_resolved": self.ckpt_resolved,
+                "ckpt_sha256": self.ckpt_sha256,
+                "arch": self.model.arch,
+                "hidden_dim": self.model.hidden_dim,
+                "device": str(self.device),
+                "deterministic": self.deterministic,
+                "obs_dim": OBS_DIM,
+                "move_actions": MOVE_ACTIONS,
+                "verb_actions": VERB_ACTIONS,
+                "num_species": NUM_SPECIES,
+                "num_hazard_kinds": NUM_HAZARD_KINDS,
+                "num_unified_anims": NUM_UNIFIED_ANIMS,
+                "obs_schema_hash": f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}",
+                "engine_fingerprint": f"0x{EXPECTED_ENGINE_FINGERPRINT:016x}",
+                "episode_id": self.episode_id,
+                "episode_steps": self.episode_steps,
+                "total_steps": self.total_steps,
+                "last_move": self.last_move,
+                "last_verb": self.last_verb,
+                "last_verb_name": VERB_NAMES[self.last_verb],
+                "last_target_id": self.last_target_id,
+                "last_mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
+                "last_latency_ms": round(self.last_latency_ms, 3),
+                "verb_counts": {VERB_NAMES[i]: c for i, c in enumerate(self.verb_counts) if c > 0},
+            }
+
+    def _evaluate_handoff(
+        self,
+        frame: dict[str, Any],
+        mode_id: int,
+        obs: np.ndarray,
+    ) -> tuple[bool, Optional[str], Optional[str]]:
+        """Evaluate client-visible encounter completion / handoff state with flicker hysteresis.
+        Returns `(handoff_ready, handoff_reason, handoff_outcome)` where `handoff_outcome` is one of
+        `"death"`, `"timeout"`, `"escaped"`, `"cleared"`, `"cancelled"`, or `None`."""
+        goal = frame.get("goal") or {}
+        p = frame.get("p") or {}
+        hp = float(p.get("hp", 150.0) if p.get("hp") is not None else 150.0)
+        if hp <= 0.0:
+            self.clear_streak = 0
+            return True, "player_dead", "death"
+
+        raw_budget = goal.get("time_budget_rem")
+        if raw_budget is not None and float(raw_budget) <= 0.0:
+            self.clear_streak = 0
+            return True, "time_budget_expired", "timeout"
+
+        # Never hand off while a slurper is still latched onto Wilson's head!
+        slurper_on_head = obs[SELF_OFFSET + 32] > 0.5
+        if slurper_on_head:
+            self.clear_streak = 0
+            return False, None, None
+
+        px = float(p.get("x", 0.0) or 0.0)
+        pz = float(p.get("z", 0.0) or 0.0)
+        raw_mobs = [
+            m
+            for m in (frame.get("mobs") or [])
+            if isinstance(m, dict) and not bool(m.get("dead", False)) and str(m.get("prefab") or "").lower() != "minotaur"
+        ]
+        target_ids = {str(tid) for tid in (goal.get("target_ids") or []) if tid is not None}
+
+        condition_clear = False
+        reason = None
+        outcome = None
+        if mode_id == GOAL_ENGAGE_TARGET:
+            if target_ids:
+                targets_alive = any(str(m.get("id")) in target_ids for m in raw_mobs)
+                immediate_threat = any(
+                    (bool(m.get("targeting", m.get("targeting_player", False))) or bool(m.get("hostile", False)))
+                    and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 12.0
+                    for m in raw_mobs
+                )
+                if (not targets_alive) and (not immediate_threat):
+                    condition_clear = True
+                    reason = "targets_cleared"
+                    outcome = "cleared"
+        elif mode_id == GOAL_CLEAR_HOSTILES:
+            any_hostile = any(
+                (bool(m.get("targeting", m.get("targeting_player", False))) or bool(m.get("hostile", False)))
+                and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 20.0
+                for m in raw_mobs
+            )
+            if not any_hostile:
+                condition_clear = True
+                reason = "hostiles_cleared"
+                outcome = "cleared"
+        elif mode_id == GOAL_DEFEND_ONLY:
+            any_threat = any(
+                bool(m.get("targeting", m.get("targeting_player", False)))
+                or (
+                    bool(m.get("hostile", False))
+                    and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 10.0
+                )
+                for m in raw_mobs
+            )
+            if not any_threat:
+                condition_clear = True
+                reason = "threat_cleared"
+                outcome = "cleared"
+        elif mode_id == GOAL_EVADE_AND_ESCAPE:
+            any_pursuer = any(
+                bool(m.get("targeting", m.get("targeting_player", False)))
+                or (
+                    bool(m.get("hostile", False))
+                    and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 22.0
+                )
+                for m in raw_mobs
+            )
+            if not any_pursuer:
+                condition_clear = True
+                reason = "escaped_pursuit"
+                outcome = "escaped"
+
+        if condition_clear:
+            self.clear_streak += 1
+            if self.clear_streak >= self.handoff_clear_frames:
+                return True, reason, outcome
+        else:
+            self.clear_streak = 0
+        return False, None, None
+
+    @torch.no_grad()
+    def step(self, frame: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(frame, dict):
+            raise ValueError("frame payload must be a JSON object")
+
+        t0 = time.perf_counter()
+        with self._lock:
+            lc = str(frame.get("lc") or "in_game")
+            if lc != "in_game":
+                if self.episode_steps > 0 or self.last_session is not None:
+                    self._reset_locked(bump_episode=True)
+                lc_outcome = "death" if lc == "ghost" else "cancelled"
+                return {
+                    "ok": True,
+                    "active": False,
+                    "episode_id": self.episode_id,
+                    "step": 0,
+                    "move": 0,
+                    "move_dx": 0.0,
+                    "move_dz": 0.0,
+                    "verb": 0,
+                    "verb_name": VERB_NAMES[0],
+                    "target_id": None,
+                    "mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
+                    "handoff_ready": True,
+                    "handoff_reason": f"lifecycle={lc}",
+                    "handoff_outcome": lc_outcome,
+                    "legal_verbs": [0],
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                }
+
+            sess = frame.get("session")
+            sess_s = str(sess) if sess is not None else None
+            sim_t_raw = frame.get("sim_t")
+            sim_t = float(sim_t_raw) if sim_t_raw is not None else None
+
+            need_reset = False
+            if sess_s is not None and self.last_session is not None and sess_s != self.last_session:
+                need_reset = True
+            elif sim_t is not None and self.last_sim_t is not None:
+                if sim_t < self.last_sim_t - 1.0:
+                    need_reset = True
+                elif sim_t < self.last_sim_t - 1e-4:
+                    # Drop minor (< 1 s) out-of-order pipelined frame without wiping GRU state,
+                    # still ingesting its batched RPCs cleanly.
+                    stale_rpcs = frame.get("rpcs") or []
+                    if stale_rpcs:
+                        p_stale = frame.get("p") or {}
+                        sx = float(p_stale.get("x", self.last_px) or self.last_px)
+                        sz = float(p_stale.get("z", self.last_pz) or self.last_pz)
+                        self.tracker.observe_rpcs(stale_rpcs, sim_t, sx, sz)
+                    mdx, mdz = move_dir_to_vec(self.last_move)
+                    return {
+                        "ok": True,
+                        "active": False,
+                        "stale": True,
+                        "episode_id": self.episode_id,
+                        "step": self.episode_steps,
+                        "move": self.last_move,
+                        "move_dx": mdx,
+                        "move_dz": mdz,
+                        "verb": 0,
+                        "verb_name": VERB_NAMES[0],
+                        "target_id": None,
+                        "mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
+                        "handoff_ready": False,
+                        "handoff_reason": None,
+                        "handoff_outcome": None,
+                        "legal_verbs": [0],
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                    }
+            if need_reset:
+                self._reset_locked(bump_episode=True)
+
+            # Register RPCs emitted before this snapshot so inventory deltas confirm immediately
+            t_cur = sim_t if sim_t is not None else 0.0
+            p_raw = frame.get("p") or {}
+            inv_raw = p_raw.get("inv") if isinstance(p_raw.get("inv"), dict) else {}
+            torch_skill = bool(inv_raw.get("torch_skill", p_raw.get("has_torch_toss", True)))
+            self.tracker.observe_rpcs(
+                frame.get("rpcs") or [],
+                t_cur,
+                self.last_px,
+                self.last_pz,
+                torch_skill=torch_skill,
+            )
+
+            res = self.tracker.extract_frame(frame)
+            if not np.all(np.isfinite(res.obs)):
+                raise ValueError("Non-finite observation produced from live combat frame")
+
+            handoff_ready, handoff_reason, handoff_outcome = self._evaluate_handoff(frame, res.mode_id, res.obs)
+
+            obs_t = torch.from_numpy(res.obs).unsqueeze(0).to(self.device)
+            mm_t = torch.from_numpy(res.move_mask).unsqueeze(0).to(self.device)
+            vm_t = torch.from_numpy(res.verb_mask).unsqueeze(0).to(self.device)
+
+            if self._cuda_runner is not None:
+                m_act, v_act, next_h, _, _ = self._cuda_runner.step(obs_t, mm_t, vm_t, self.hidden)
+            else:
+                with make_autocast(self.device, self.use_bf16):
+                    m_act, v_act, next_h, _, _ = self.model.act_inference(
+                        obs_t, mm_t, vm_t, self.hidden, deterministic=self.deterministic
+                    )
+            self.hidden = next_h
+
+            move = int(m_act.item())
+            verb = int(v_act.item())
+            if handoff_reason == "player_dead":
+                move, verb = 0, 0
+            move_dx, move_dz = move_dir_to_vec(move)
+            target_id: Optional[str] = None
+            if verb >= ATTACK_SLOT_OFFSET:
+                slot_k = verb - ATTACK_SLOT_OFFSET
+                if 0 <= slot_k < len(res.slot_guids):
+                    target_id = res.slot_guids[slot_k]
+
+            self.last_session = sess_s
+            self.last_sim_t = sim_t
+            self.last_px = res.px
+            self.last_pz = res.pz
+            self.last_move = move
+            self.last_verb = verb
+            self.last_target_id = target_id
+            self.last_mode_id = res.mode_id
+            self.episode_steps += 1
+            self.total_steps += 1
+            self.verb_counts[verb] += 1
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            self.last_latency_ms = lat_ms
+
+            legal_verbs = [int(i) for i in range(VERB_ACTIONS) if res.verb_mask[i] != 0]
+            return {
+                "ok": True,
+                "active": handoff_reason != "player_dead",
+                "episode_id": self.episode_id,
+                "step": self.episode_steps,
+                "move": move,
+                "move_dx": move_dx,
+                "move_dz": move_dz,
+                "verb": verb,
+                "verb_name": VERB_NAMES[verb],
+                "target_id": target_id,
+                "mode": GOAL_MODE_NAMES[res.mode_id].lower(),
+                "handoff_ready": handoff_ready,
+                "handoff_reason": handoff_reason,
+                "handoff_outcome": handoff_outcome,
+                "legal_verbs": legal_verbs,
+                "latency_ms": round(lat_ms, 3),
+            }
+
+
+def create_combat_http_server(
+    engine: CombatLivePolicyEngine,
+    *,
+    host: str = DEFAULT_SERVE_HOST,
+    port: int = DEFAULT_SERVE_PORT,
+) -> ThreadingHTTPServer:
+    if host != "127.0.0.1":
+        raise ValueError(f"Combat policy server must bind strictly to 127.0.0.1, got {host!r}")
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _allowed_host(self) -> bool:
+            if self.headers.get("Origin"):
+                return False
+            actual_port = self.server.server_address[1]
+            hdr = (self.headers.get("Host") or "").strip().lower()
+            return hdr in (f"127.0.0.1:{actual_port}", f"localhost:{actual_port}")
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if not self._allowed_host():
+                self._send_json(403, {"error": "Only local, non-browser clients are allowed."})
+                return
+            if self.path == "/health":
+                self._send_json(200, engine.health())
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self) -> None:
+            if not self._allowed_host():
+                self._send_json(403, {"error": "Only local, non-browser clients are allowed."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            if length < 0 or length > MAX_BODY_BYTES:
+                self._send_json(413, {"error": f"Payload exceeds {MAX_BODY_BYTES} bytes"})
+                return
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            if self.path == "/reset":
+                self._send_json(200, engine.reset())
+                return
+            if self.path == "/act":
+                try:
+                    resp = engine.step(body)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, resp)
+                return
+            self._send_json(404, {"error": "Not found"})
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Loopback live RL combat policy server (`combat_v1`, 127.0.0.1:8769)")
+    parser.add_argument("--ckpt", type=Path, default=None, help="Path to trained CombatActorCritic checkpoint (.pt)")
+    parser.add_argument("--random-init", action="store_true", help="Serve an untrained random-init model (smoke test only)")
+    parser.add_argument("--port", type=int, default=DEFAULT_SERVE_PORT, help="Loopback TCP port (default 8769)")
+    parser.add_argument("--device", type=str, default="auto", help="Inference device: auto, cpu, cuda (default auto)")
+    parser.add_argument("--stochastic", action="store_true", help="Sample from masked policy distribution instead of argmax")
+    args = parser.parse_args()
+
+    if args.ckpt is not None:
+        engine = CombatLivePolicyEngine.from_checkpoint(
+            args.ckpt,
+            device=args.device,
+            deterministic=not args.stochastic,
+        )
+    elif args.random_init:
+        dev = CombatLivePolicyEngine._resolve_device(args.device)
+        engine = CombatLivePolicyEngine(
+            CombatActorCritic().to(dev),
+            ckpt_path=None,
+            device=dev,
+            deterministic=not args.stochastic,
+        )
+    else:
+        raise SystemExit("Provide --ckpt <path.pt> (or --random-init for smoke tests)")
+
+    server = create_combat_http_server(engine, host=DEFAULT_SERVE_HOST, port=args.port)
+    info = engine.health()
+    print(
+        f"[combat:serve] Ready at http://{DEFAULT_SERVE_HOST}:{args.port}/act | "
+        f"schema={info['obs_schema_version']} ckpt={info['ckpt']} arch={info['arch']} "
+        f"hidden={info['hidden_dim']} device={info['device']} det={info['deterministic']}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        print("[combat:serve] Stopped cleanly.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

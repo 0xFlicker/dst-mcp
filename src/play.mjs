@@ -133,6 +133,7 @@ function playMemory(job, memory) {
     pending_crafts: job.milestones.filter(m => m.status !== 'succeeded' && m.goal.type === 'craft').map(m => m.goal),
     mole_bait: memory?.mole_bait, bait_attempt: memory?.bait_attempt, short_hunts: memory?.short_hunts,
     placed_lights: list(memory?.placed_lights),
+    dropped_gear: list(memory?.dropped_gear),
     hammer_drops: list(memory?.hammer_drops),
     station_salvage: memory?.station_salvage ?? null,
     parked_backpack: memory?.parked_backpack ?? null,
@@ -173,13 +174,18 @@ export class PlaySessions {
     if (!['frontend', 'character_select', 'in_game'].includes(state.lifecycle)) throw new Error('Arm play from the authenticated menu, character selection, or a living world.');
     if (b.foreignOwner() || b.localSuspended()) throw new Error('The client still owns an encounter; wait for clearance or use dst_stop.');
     if (b.rlPolicy?.active) throw new Error('RL policy is active. Disarm it or use dst_stop before arming automatic play.');
+    if (b.combatMode?.active) throw new Error('Combat RL mode is active. Disarm it or use dst_stop before arming automatic play.');
     if (this.active || b.tasks.active || b.active || b.pendingStop) throw new Error('Another play session, task, action, or stop is active. Use dst_stop before taking over.');
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     b.validateMobTargets(orders.mob_policy);
     const requested = shopping_list?.map((goal, index) => ({ id: `${index + 1}_${goal.recipe ?? goal.product ?? goal.type}`, goal })) ?? autumnMilestones;
-    const supplies = collectionOrders(requested.some(m => m.goal.recipe === 'researchlab2')
-      ? { ...orders, sources: { pighouse: true, ...orders.sources }, standing_orders: { log: 4, ...orders.standing_orders } }
-      : orders);
+    const combatBackend = orders.combat_backend ?? (b.combatMode?.backend === 'rl' ? 'rl' : undefined);
+    const supplies = {
+      ...collectionOrders(requested.some(m => m.goal.recipe === 'researchlab2')
+        ? { ...orders, sources: { pighouse: true, ...orders.sources }, standing_orders: { log: 4, ...orders.standing_orders } }
+        : orders),
+      ...(combatBackend ? { combat_backend: combatBackend } : {}),
+    };
     const job = { id: randomUUID(), orders: supplies, status: 'running', phase: 'starting', reason: 'Opening objective armed; waiting for fresh client state.',
       created_at: b.clock(), startupDeadline: b.clock() + 90000, until_day: until_day ?? null,
       host, port, password, originSession: b.session, boundSession: state.lifecycle === 'frontend' ? null : b.session,
@@ -295,6 +301,9 @@ export class PlaySessions {
       job.phase = 'playing';
       job.readyAt = b.clock();
       job.password = undefined;
+      if (job.orders?.combat_backend === 'rl' && b.combatMode) {
+        b.combatMode = { ...b.combatMode, backend: 'rl', ambush_armed: true };
+      }
     }
     if (o.player?.controls_enabled !== true || o.player?.busy) return;
     const child = job.child && b.tasks.jobs.get(job.child);

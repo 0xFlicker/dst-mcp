@@ -16,6 +16,7 @@ work/
 
 # Rust build artifacts
 sim/dst-ag-sim/target/
+sim/dst-combat-sim/target/
 
 # Python bytecode caches
 __pycache__/

@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.19.69"
+local adapter_version = "0.20.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -27,6 +27,23 @@ local viewer = {permitted = false, count = 0}
 local travel_camera = {permitted = false, turns = 0}
 local demo_rec = {active = false, run_id = nil, source = "human", hz = 20, seq = 0, buffer = {}, rpcs = {}, ghost_frames = 0}
 local rl_policy = {active = false, url = "http://127.0.0.1:8767/act", hz = 10, rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0, activation_id = nil, revoked_activation_id = nil, revoked_reason = nil, last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0, pursuing = false, verb_cd = {}}
+local combat_rl = {
+    active = false, backend = "legacy", ambush_armed = false,
+    url = "http://127.0.0.1:8769/act", hz = 10, mode = "defend_only",
+    target_ids = {}, target_set = {}, flee_dx = 0, flee_dz = 0, has_flee_bearing = false,
+    allow_heal = true, allow_craft = true, allow_panflute = true, preserve_backpack = true,
+    timeout_seconds = 180, started_at = 0, activation_id = nil,
+    revoked_activation_id = nil, revoked_reason = nil, owner_id = nil,
+    ambush_triggered = false, encounter_active = false, job_id = nil, suspended_command_id = nil,
+    rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0,
+    last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0,
+    pursuing = false, verb_cd = {}, vel_cache = {}, player_vel = {},
+    cold_until = 0, coldness = 0, icehound_deaths = {}, tracked_mobs = {},
+    kills_observed = {}, kills_set = {}, last_slot_guids = {},
+    health_before = nil, damage_taken = 0, last_hp = nil,
+    displaced_backpack_id = nil, ground_lantern_id = nil, ground_torch_ids = {},
+    last_receipt = nil, receipt_seq = 0, clear_since = nil,
+}
 local cave_light = {}
 local field_station = nil
 local cooking
@@ -46,6 +63,8 @@ G.OnNetworkDisconnect = function(...)
     travel_camera.permitted, travel_camera.run = false, nil
     viewer.close("disconnected")
     if rl_policy.stop then pcall(rl_policy.stop, "disconnected") end
+    if combat_rl.stop then pcall(combat_rl.stop, "disconnected") end
+    combat_rl.ambush_armed = false
     if demo_rec.flush then pcall(demo_rec.flush, true) end
     return on_network_disconnect(...)
 end
@@ -109,6 +128,19 @@ local combat_species = {mole = true, butterfly = true, spider = true, spider_war
     crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
     knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
     minotaur = true}
+-- Full 40-species general RL combat roster (excludes minotaur, which stays on specialist port 8767).
+local combat_rl_species = {
+    spider = true, spider_warrior = true, spider_hider = true, spider_spitter = true, spider_dropper = true,
+    tallbird = true, beefalo = true, pigman = true, pigguard = true,
+    hound = true, firehound = true, icehound = true,
+    merm = true, mermguard = true, bee = true, killerbee = true,
+    frog = true, butterfly = true, mole = true,
+    bunnyman = true, slurtle = true, snurtle = true, worm = true,
+    monkey = true,
+    knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
+    crawlinghorror = true, crawlingnightmare = true, terrorbeak = true, nightmarebeak = true, ruinsnightmare = true,
+    bat = true, slurper = true, catcoon = true,
+}
 local function is_sanity_shadow(prefab) return prefab == "crawlinghorror" or prefab == "terrorbeak" end
 local weapons = {hammer = 1, pickaxe = 2, goldenpickaxe = 2, axe = 3, goldenaxe = 3, spear = 4, hambat = 5}
 local function weapon_damage(prefab, freshness)
@@ -201,7 +233,7 @@ function transport.update_marker()
         transport.marker = marker
     end
     local connected = transport.connected()
-    local status = connected and "DST MCP: connected" or combat and combat.encounter
+    local status = connected and "DST MCP: connected" or ((combat and combat.encounter) or combat_rl.active)
         and "DST MCP: waiting (local defense)" or "DST MCP: waiting for bridge"
     if status == transport.marker_status then return end
     transport.marker:SetString(status)
@@ -1140,7 +1172,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, watched_pois = {}, poi_watch = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "combat_rl", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         rl_policy = {
@@ -1148,6 +1180,11 @@ local function observe()
             activation_id = rl_policy.activation_id,
             revoked_activation_id = rl_policy.revoked_activation_id,
             revoked_reason = rl_policy.revoked_reason,
+        },
+        combat_rl = combat_rl.snapshot and combat_rl.snapshot() or {
+            active = combat_rl.active == true,
+            backend = combat_rl.backend,
+            ambush_armed = combat_rl.ambush_armed == true,
         },
         last_error = last_error,
         available_characters = {"wilson"},
@@ -2000,6 +2037,7 @@ local function repeat_safety(job)
     local health = player.replica.health
     if health and health.IsTakingFireDamage and health:IsTakingFireDamage() then return "Safety interruption: fire damage" end
     if health and health:GetCurrent() <= 0 then return "Player has no health; controls released" end
+    if job.backend == "rl" then return end
     if job.prefab ~= "minotaur" and player.IsInLight and not player:IsInLight() then
         return "Safety interruption: darkness; equip light before continuing"
     end
@@ -2151,6 +2189,7 @@ end
 local function sync_combat_loop()
     if not combat_loop or not combat then return end
     local needed = combat.owner_id ~= nil or combat.armed or combat.encounter ~= nil
+        or (combat_rl.backend == "rl" and (combat_rl.active or combat_rl.ambush_armed))
     if needed and not combat_attached then
         combat_loop:AddOnUpdateFn(combat_update)
         combat_attached = true
@@ -3170,9 +3209,15 @@ combat = new_combat({
 })
 combat_update = function()
     local ok, reason = pcall(function()
-        combat:update()
+        if combat_rl.backend == "rl" and combat_rl.active then return end
+        if combat_rl.backend == "rl" and combat_rl.ambush_armed and not (combat and combat.encounter) then
+            if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
+            if combat_rl.active then return end
+        else
+            combat:update()
+        end
         local pending = resume_after_combat
-        if not pending or combat.encounter or combat.floor_escape or combat.paused or emergency_light then return end
+        if not pending or combat.encounter or combat.floor_escape or combat.paused or emergency_light or combat_rl.active then return end
         if not active then resume_after_combat = nil; return end
         local player, t = G.ThePlayer, now()
         if t >= pending.deadline then error("Suspended work could not restore its original tool") end
@@ -3238,11 +3283,12 @@ local function install_manual_takeover()
             travel_camera.manual_walk, travel_camera.manual_until, travel_camera.run = active and active.id, now()+5, nil
         end
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
-        if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active) then
+        if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
             for _,name in ipairs(controls) do
                 if G[name] and control == G[name] then
                     if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual gameplay input took control") end
                     if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual gameplay input took control") end
+                    if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual gameplay input took control") end
                     break
                 end
             end
@@ -3251,18 +3297,20 @@ local function install_manual_takeover()
     end
     input.OnMouseButton = function(this,button,down,...)
         if down and not inspecting_map() and not (button == G.MOUSEBUTTON_LEFT and over_map_button()) and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
-            and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active) then
+            and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
             if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual mouse input took control") end
             if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual mouse input took control") end
+            if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual mouse input took control") end
         end
         return on_mouse(this,button,down,...)
     end
     input.OnRawKey = function(this,key,down,...)
-        if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active) then
+        if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
             for _,name in ipairs({"KEY_1","KEY_2","KEY_3","KEY_4","KEY_5","KEY_6","KEY_7","KEY_8","KEY_9","KEY_0"}) do
                 if G[name] and key == G[name] then
                     if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual inventory input took control") end
                     if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual inventory input took control") end
+                    if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual inventory input took control") end
                     break
                 end
             end
@@ -3363,7 +3411,7 @@ local function update_gifts()
 end
 
 local function update_action()
-    if combat.encounter or combat.lantern_hit or combat.floor_escape or combat.paused or resume_after_combat or not active then return end
+    if combat.encounter or combat.lantern_hit or combat.floor_escape or combat.paused or resume_after_combat or combat_rl.active or not active then return end
     local route = combat.route
     if route and route.id == active.id and (route.leg or route.maneuver == "blocked") then
         if route.stalled or now() >= active.deadline then
@@ -3853,7 +3901,7 @@ local function execute(command)
     if type(command) ~= "table" or type(command.id) ~= "string" then error("Malformed bridge command") end
     if seen[command.id] then return end
     -- The bridge repeats deferred commands after the encounter clears.
-    if command.verb ~= "stop" and (combat.encounter or combat.lantern_hit or combat.floor_escape or emergency_light)
+    if command.verb ~= "stop" and (combat.encounter or combat.lantern_hit or combat.floor_escape or emergency_light or combat_rl.active)
         and combat:allows(command.owner_id) then
         if combat.encounter and not active and command.verb=="move_to" and command.args and not command.args.avoid_webs then
             local x,z=command.args.x,command.args.z
@@ -3872,7 +3920,9 @@ local function execute(command)
                 return
             end
             if active and active.id == args.action_id then
-                if not combat.encounter and not combat.floor_escape then stop_player() end
+                if combat_rl.active and combat_rl.job_id == active.id and combat_rl.stop then
+                    pcall(combat_rl.stop, "interrupted_by_planner")
+                elseif not combat.encounter and not combat.floor_escape then stop_player() end
                 resume_after_combat = nil
                 finish(active.id, "cancelled", nil, "Interrupted by the survival planner")
             end
@@ -3884,6 +3934,8 @@ local function execute(command)
             return
         end
         combat:cancel("Stopped by agent", "cancelled", false)
+        if combat_rl.stop then pcall(combat_rl.stop, "stopped_by_agent") end
+        combat_rl.ambush_armed = false
         emergency_light = nil
         finish(command.id, "succeeded", {stopped = true})
         return
@@ -4240,11 +4292,15 @@ local function execute(command)
             kind, yields = "HAMMER", {"goldnugget", "log", "rocks"}
         end
         local health = player.replica.health
+        local use_combat_rl = command.verb == "attack"
+            and (args.backend == "rl" or (args.backend ~= "legacy" and combat_rl.backend == "rl"))
+            and target.prefab ~= "minotaur" and target.prefab ~= "butterfly"
         if command.verb == "attack" then
             if target:HasTag("player") or target:HasTag("noattack") then
                 error("The target is unavailable for this expedition")
             end
-            if not combat_species[target.prefab] and catalog.disposition(target.prefab, target.GUID, target:HasTag("epic")) ~= "hostile" then
+            local allowed_species = combat_species[target.prefab] or (use_combat_rl and combat_rl_species[target.prefab])
+            if not allowed_species and catalog.disposition(target.prefab, target.GUID, target:HasTag("epic")) ~= "hostile" then
                 error("Mark this observed creature hostile before generic combat")
             end
             if is_sanity_shadow(target.prefab) and not target:HostileToPlayerTest(player)
@@ -4256,7 +4312,7 @@ local function execute(command)
             local hands = inventory().equipped.hands
             local mole = target.prefab == "mole" and (not hands or hands.prefab == "lantern")
             local guardian = target.prefab == "minotaur"
-            if not mole and not guardian and (not hands or not weapons[hands.prefab] or target.prefab == "mole" and hands.prefab == "hammer") then
+            if not use_combat_rl and not mole and not guardian and (not hands or not weapons[hands.prefab] or target.prefab == "mole" and hands.prefab == "hammer") then
                 error("Equip an axe, pickaxe, spear, hammer, or hambat before combat")
             end
             kind, yields = "ATTACK", {}
@@ -4266,7 +4322,7 @@ local function execute(command)
         elseif args.action and args.action ~= kind then error("Observed work action changed; inspect the target again") end
         local x, _, z = target.Transform:GetWorldPosition()
         if command.verb == "work" then require_resource_approach(player, x, z, target, args.pack_station) end
-        local job = {id = command.id, verb = command.verb, target_id = target.GUID, prefab = target.prefab,
+        local job = {id = command.id, verb = command.verb, backend = use_combat_rl and "rl" or nil, target_id = target.GUID, prefab = target.prefab,
             kind = kind, products = yields, pack_station = args.pack_station, x = x, z = z, loot_before = visible_loot(x, z, yields),
             health_before = health and health:GetCurrent(), next_attempt = now(),
             deadline = now() + (command.verb == "attack" and (target.prefab == "minotaur" and 960 or 180) or 40)}
@@ -4284,12 +4340,21 @@ local function execute(command)
         end
         local unsafe = repeat_safety(job)
         if unsafe then error(unsafe) end
-        local action, right = action_for(target, kind)
-        if not action then error("Native " .. kind .. " action unavailable; equip the required tool") end
+        local action, right
+        if not use_combat_rl then
+            action, right = action_for(target, kind)
+            if not action then error("Native " .. kind .. " action unavailable; equip the required tool") end
+        end
         active = job
         if command.verb == "attack" and target.prefab == "butterfly" then
             job.deadline = now() + 5
             hunt_butterfly(job, target, action)
+        elseif command.verb == "attack" and use_combat_rl then
+            if combat_rl.start_for_job then
+                combat_rl.start_for_job(job, target, args)
+            else
+                error("combat_rl runtime is not initialized")
+            end
         elseif command.verb == "attack" then
             if args.short_hunt or not combat_species[target.prefab] then
                 job.short_hunt = true
@@ -4383,7 +4448,7 @@ do
         return nil
     end
     local function on_rpc(code, a1, a2, a3, a4, a5, a6)
-        if not demo_rec.active and not rl_policy.active then return end
+        if not demo_rec.active and not rl_policy.active and not combat_rl.active then return end
         local name = (demo_rec.rpc_names and demo_rec.rpc_names[code]) or tostring(code)
         if name == "SetMovementPredictionEnabled" or name == "DoWidgetButtonAction" then return end
         local ev = {t = G.walltime(), sim_t = r2(now()), rpc = name}
@@ -4459,6 +4524,7 @@ do
         end
         if demo_rec.active and #demo_rec.rpcs < 64 then demo_rec.rpcs[#demo_rec.rpcs + 1] = ev end
         if rl_policy.active and #rl_policy.rpcs < 64 then rl_policy.rpcs[#rl_policy.rpcs + 1] = ev end
+        if combat_rl.active and #combat_rl.rpcs < 64 then combat_rl.rpcs[#combat_rl.rpcs + 1] = ev end
     end
     local function install_rpc_hook()
         if demo_rec.wrapped_fn and G.SendRPCToServer == demo_rec.wrapped_fn then return end
@@ -4466,7 +4532,7 @@ do
         if type(orig) ~= "function" then return end
         refresh_maps()
         local function wrapped(code, ...)
-            if demo_rec.active or rl_policy.active then pcall(on_rpc, code, ...) end
+            if demo_rec.active or rl_policy.active or combat_rl.active then pcall(on_rpc, code, ...) end
             return orig(code, ...)
         end
         demo_rec.wrapped_fn = wrapped
@@ -5660,6 +5726,2018 @@ do
             end
         end
     end
+
+    -- General DST RL Combat Module (`combat_v1`, 10 Hz on http://127.0.0.1:8769/act).
+    -- Wrapped in an IIFE so it gets its own fresh 200-local Lua 5.1 stack frame.
+    (function()
+    local function r3(v)
+        if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return nil end
+        return math.floor(v * 1000 + 0.5) / 1000
+    end
+    local combat_player_anims = {
+        "run_loop", "run_pre", "run_pst", "idle_loop", "atk", "atk_pre", "punch", "hit",
+        "shock", "shock_pst", "electrocute", "frozen", "frozen_loop_pst",
+        "quick_eat", "eat", "pickup", "doshortaction", "build_pre", "build_loop", "build_pst",
+        "flute", "throw", "death", "ghost_idle",
+    }
+    local combat_mob_anims = {
+        -- WINDUP
+        "atk_walk_pre", "atk_pre", "were_atk_pre", "atk2_pre", "atk2_loop", "paw_loop",
+        -- ATTACK_ACTIVE
+        "warrior_atk", "were_atk", "headslurp", "spit", "throw", "atk",
+        -- RECOVERY
+        "were_atk_pst", "halloween_atk_pst", "atk_pst", "atk2_pst", "atk_collide", "atk_skid",
+        "headslurpmiss", "taunt", "howl", "burp", "eat", "unhide", "emerge", "enter",
+        "transform_pig_were", "transform_were_pig", "mating_taunt1", "mating_taunt2", "bellow",
+        -- SHELL_HIDE
+        "hide_loop", "hit_shield", "hide",
+        -- HIT_FLINCH
+        "hit_out", "stun_loop", "stun_hit", "stun_pst", "shock_to_stun", "stunned_pre", "stunned_loop", "stunned_pst", "hit",
+        -- SLEEP
+        "sleep_pre", "sleep_loop", "sleep_pst",
+        -- BURROW_OR_TELEPORT
+        "mound_out", "mound_idle", "mound", "lure_enter", "lure_exit", "idle_under", "disappear", "appear", "exit",
+        -- MOVE
+        "run_pre", "run_loop", "run_pst", "run2_pst", "walk_pre", "walk_loop", "walk_pst",
+        "were_run_pre", "were_run_loop", "were_run_pst", "were_walk_pre", "were_walk_loop", "were_walk_pst",
+        "halloween_run_pre", "halloween_walk_pre", "halloween_walk_loop", "halloween_walk_pst",
+        "jump_pre", "jump", "jump_pst", "fly_loop", "flight_cycle", "roll_pre", "roll_loop", "roll_pst",
+        -- IDLE & OTHER
+        "idle_angry", "were_idle_loop", "halloween_idle_loop", "idle_flight_loop", "idle_loop", "idle",
+        "pollinate", "land", "take_off", "death", "action", "peek", "make_molehill", "ruinsrespawn",
+    }
+    -- Quick-heal vs meat-heal preference tables (blue_cap_cooked is -3 HP and MUST be excluded!).
+    local combat_quick_heals = {trailmix = 4, butterflymuffin = 3, blue_cap = 2, butterflywings = 1}
+    local combat_meat_heals = {perogies = 3, meat_dried = 2, smallmeat_dried = 1}
+    local combat_glow_foods = {wormlight_lesser = 2, wormlight = 1}
+    local combat_meat_prefabs = {
+        meat = true, cookedmeat = true, meat_dried = true,
+        smallmeat = true, cookedsmallmeat = true, smallmeat_dried = true,
+        monstermeat = true, cookedmonstermeat = true, monstermeat_dried = true,
+        perogies = true, meatballs = true, bonestew = true, baconeggs = true,
+        honeynuggets = true, honeyham = true, turkeydinner = true, frogglebunwich = true,
+        kabobs = true, surfnturf = true,
+        drumstick = true, drumstick_cooked = true, batwing = true, batwing_cooked = true,
+        froglegs = true, froglegs_cooked = true,
+        bird_egg = true, bird_egg_cooked = true, egg = true, egg_cooked = true,
+        tallbirdegg = true, tallbirdegg_cooked = true, tallbirdegg_cracked = true,
+        fish = true, fish_cooked = true, pondfish = true, pondeel = true, eel = true, eel_cooked = true,
+        fishmeat = true, fishmeat_cooked = true, fishmeat_small = true, fishmeat_small_cooked = true,
+        barnacle = true, barnacle_cooked = true, trunk_summer = true, trunk_winter = true, trunk_cooked = true,
+        plantmeat = true, plantmeat_cooked = true, humanmeat = true, humanmeat_cooked = true, humanmeat_dried = true,
+    }
+    local combat_fx_hazards = {
+        bishop_targeting_fx = {tier = 0, r = 2.5, damaging = true, active = false},
+        bishop_charge2_fx = {tier = 0, r = 2.5, damaging = true, light = true, active = true},
+        ruinsnightmare_horn_attack = {tier = 0, r = 1.75, damaging = true, active = true},
+        spider_web_spit = {tier = 0, r = 1.5, damaging = true, active = true},
+        spider_web_spit_acidinfused = {tier = 0, r = 1.5, damaging = true, active = true},
+        spitter_spit = {tier = 0, r = 1.5, damaging = true, active = true},
+        spider_spitter_projectile = {tier = 0, r = 1.5, damaging = true, active = true},
+        monkeyprojectile = {tier = 0, r = 2.0, damaging = true, active = true},
+        warningshadow = {tier = 0, r = 2.0, damaging = true, active = false},
+        cavein_debris = {tier = 0, r = 2.0, damaging = true, active = true},
+        cavein_boulder = {tier = 0, r = 2.0, damaging = true, active = true},
+        houndfire = {tier = 1, r = 3.0, damaging = true, light = true, active = true},
+        fire = {tier = 1, r = 3.0, damaging = true, light = true, active = true},
+    }
+    local combat_fissures = {fissure = true, fissure_lower = true, nightmarefissure = true, nightmarelight = true}
+    local combat_web_zones = {spiderden = 5.0, spiderden_2 = 7.0, spiderden_3 = 9.0, spiderhole = 5.0, dropperweb = 2.5}
+    local combat_ambient_lights = {
+        campfire = true, firepit = true, pigtorch = true,
+        flower_cave = true, flower_cave_double = true, flower_cave_triple = true,
+        mushtree_tall = true, mushtree_medium = true, mushtree_small = true,
+        wormlight_plant = true, cavelight = true, cavelight_small = true, cavelight_tiny = true,
+        lava_pond = true,
+    }
+    local combat_gear_prefabs = {
+        footballhat = true, armorwood = true, backpack = true, piggyback = true, krampus_sack = true, icepack = true,
+        hambat = true, spear = true, axe = true, goldenaxe = true, pickaxe = true, goldenpickaxe = true,
+        hammer = true, panflute = true,
+    }
+    local combat_permanent_barriers = {
+        pillar_ruins = true, pillar_cave = true, pillar_cave_rock = true, pillar_cave_flintless = true,
+        pillar_atrium = true, tentacle_pillar = true, tentacle_pillar_hole = true,
+        pigking = true, ancient_altar = true, ancient_altar_broken = true, sacred_chest = true,
+    }
+    local combat_water_ponds = {
+        pond = true, pond_mos = true, pond_cave = true, lava_pond = true, oasislake = true,
+        grotto_pool_big = true, grotto_pool_small = true,
+    }
+    local combat_aggressive_prefabs = {
+        spider = true, spider_warrior = true, spider_hider = true, spider_spitter = true, spider_dropper = true,
+        tallbird = true, hound = true, firehound = true, icehound = true,
+        merm = true, mermguard = true, killerbee = true, worm = true, bat = true, slurper = true,
+        knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
+        crawlingnightmare = true, nightmarebeak = true, ruinsnightmare = true,
+    }
+    local combat_neutral_force = {
+        beefalo = true, bunnyman = true, butterfly = true, mole = true, frog = true,
+        snurtle = true, slurtle = true, catcoon = true, bee = true,
+    }
+    local combat_weapon_restore = {
+        hambat = true, spear = true, axe = true, goldenaxe = true, pickaxe = true, goldenpickaxe = true, lantern = true,
+    }
+
+    local function combat_item_pct(item)
+        if not item or not item:IsValid() then return 1.0 end
+        local cl = item.replica and item.replica.inventoryitem and item.replica.inventoryitem.classified
+        if not cl then return 1.0 end
+        if cl.perish and cl.perish.value then
+            local v = cl.perish:value()
+            if v and v ~= 63 then return v / 62 end
+        end
+        if cl.percentused and cl.percentused.value then
+            local v = cl.percentused:value()
+            if v and v ~= 255 then return v / 100 end
+        end
+        return 1.0
+    end
+
+    local function combat_item_stack(item)
+        local st = item and item.replica and item.replica.stackable
+        return (st and st.StackSize and st:StackSize()) or 1
+    end
+
+    local function combat_find_inv_best(player, prefabs_rank, allow_equipped, need_pct_min)
+        local inv = player.replica and player.replica.inventory
+        if not inv then return nil end
+        local best, best_rank, best_pct = nil, -1, -1
+        local min_p = need_pct_min or 0
+        local function consider(item)
+            if not item or not item:IsValid() then return end
+            local rk = prefabs_rank[item.prefab]
+            if not rk then return end
+            local pct = combat_item_pct(item)
+            if min_p > 0 and pct < min_p then return end
+            if rk > best_rank or (rk == best_rank and pct > best_pct) then
+                best, best_rank, best_pct = item, rk, pct
+            end
+        end
+        if inv.GetItems then for _, it in pairs(inv:GetItems() or {}) do consider(it) end end
+        local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
+        if ov and ov.GetItems then for _, it in pairs(ov:GetItems() or {}) do consider(it) end end
+        if allow_equipped and inv.GetEquips then for _, it in pairs(inv:GetEquips() or {}) do consider(it) end end
+        return best
+    end
+
+    local function combat_is_meat_item(item)
+        if not item or not item:IsValid() then return false end
+        if item.prefab == "hambat" then return false end
+        if item.HasTag and item:HasTag("smallcreature") then return false end
+        if combat_meat_prefabs[item.prefab] then return true end
+        return item.HasTag and item:HasTag("meat") == true or false
+    end
+
+    local function combat_can_craft_recipe(builder, name, counts, need_rope_total, other_prefab, other_need)
+        if not G.AllRecipes or not G.AllRecipes[name] then return false end
+        if other_prefab and (counts[other_prefab] or 0) < (other_need or 0) then return false end
+        local rope_have = counts.rope or 0
+        local grass_have = counts.cutgrass or 0
+        if need_rope_total > 0 then
+            local deficit = need_rope_total - rope_have
+            if deficit > 0 then
+                if grass_have < deficit * 3 then return false end
+                if builder and builder.KnowsRecipe and not builder:KnowsRecipe("rope") then return false end
+            end
+        end
+        if builder and builder.KnowsRecipe then
+            if builder:KnowsRecipe(name) then return true end
+            if builder.CanBuild and builder:CanBuild(name) then return true end
+            return false
+        end
+        return true
+    end
+
+    -- 16-ray multi-channel clearance sensor aligned 1:1 with move_17 dirs 1..16.
+    -- Channel 1: ground_obs_clr / 20 (strict proj > 0 escape hemisphere).
+    -- Channel 2: web_clr / 20. Channel 3: light_cov [0,1]. Channel 4: road_ahead (0/1).
+    local function compute_rays16(player, px, pz, solid_obs, needs_light_flag, holding_lit_hand_light)
+        local world = G.TheWorld
+        local map = world and world.Map
+        local can_map = map and map.IsPassableAtPoint
+        local creep = world and world.GroundCreep
+        local can_creep = creep and creep.OnCreep
+        local road_mgr = G.RoadManager
+        local can_road = road_mgr and road_mgr.IsOnRoad
+        local can_light = G.TheSim and G.TheSim.GetLightAtPoint
+        local on_web_now = can_creep and creep:OnCreep(px, 0, pz) == true or false
+        local out = {}
+        local pi8 = math.pi * 0.125
+        for i = 0, 15 do
+            local ang = i * pi8
+            local ux, uz = math.cos(ang), math.sin(ang)
+            local best = 20.0
+            if can_map then
+                for step = 1, 40 do
+                    local d = step * 0.5
+                    local passable = map:IsPassableAtPoint(px + ux * d, 0, pz + uz * d, false, true)
+                    if not passable then
+                        local lo, hi = d - 0.5, d
+                        for _ = 1, 2 do
+                            local mid = (lo + hi) * 0.5
+                            if map:IsPassableAtPoint(px + ux * mid, 0, pz + uz * mid, false, true) then
+                                lo = mid
+                            else
+                                hi = mid
+                            end
+                        end
+                        best = lo
+                        break
+                    end
+                end
+            end
+            for _, ob in ipairs(solid_obs) do
+                local rx, rz, r = ob[1] - px, ob[2] - pz, ob[3]
+                local proj = rx * ux + rz * uz
+                -- Escape-hemisphere invariant: proj > 1e-6 keeps backward and exact-tangent rays open!
+                if proj > 1e-6 and proj - r < best then
+                    local perp2 = (rx * rx + rz * rz) - proj * proj
+                    if perp2 < r * r then
+                        local half = math.sqrt(r * r - perp2)
+                        local hit = proj - half
+                        if hit < 0 then hit = 0 end
+                        if hit < best then best = hit end
+                    end
+                end
+            end
+            if best < 0 then best = 0 elseif best > 20 then best = 20 end
+
+            local web_clr = 20.0
+            if on_web_now then
+                web_clr = 0.0
+            elseif can_creep then
+                local wmax = math.floor(best)
+                for step = 1, wmax do
+                    if creep:OnCreep(px + ux * step, 0, pz + uz * step) then
+                        web_clr = step
+                        break
+                    end
+                end
+            end
+
+            local light_cov = 1.0
+            if needs_light_flag and not holding_lit_hand_light and can_light then
+                local lmax = math.min(8.0, best)
+                if lmax <= 0.1 then
+                    light_cov = (G.TheSim:GetLightAtPoint(px, 0, pz) or 0) > 0 and 1.0 or 0.0
+                else
+                    local lit_n = 0
+                    for k = 1, 8 do
+                        local d = lmax * (k / 8.0)
+                        if (G.TheSim:GetLightAtPoint(px + ux * d, 0, pz + uz * d) or 0) > 0 then
+                            lit_n = lit_n + 1
+                        end
+                    end
+                    light_cov = lit_n / 8.0
+                end
+            end
+
+            local road_ahead = 0
+            if can_road and best >= 1.0 then
+                local rmax = math.min(6, math.floor(best))
+                for step = 1, rmax do
+                    if road_mgr:IsOnRoad(px + ux * step, 0, pz + uz * step) then
+                        road_ahead = 1
+                        break
+                    end
+                end
+            end
+
+            out[i + 1] = {
+                r3(best / 20.0),
+                r3(web_clr / 20.0),
+                r3(light_cov),
+                road_ahead,
+            }
+        end
+        return out
+    end
+
+    local function update_ent_vel(cache, key, x, z, t)
+        local prev = cache[key]
+        local vx, vz = 0, 0
+        if prev and prev.t and t > prev.t then
+            local dt = t - prev.t
+            if dt >= 0.02 and dt <= 1.0 then
+                vx = (x - prev.x) / dt
+                vz = (z - prev.z) / dt
+            end
+        end
+        cache[key] = {x = x, z = z, t = t, vx = vx, vz = vz}
+        return vx, vz
+    end
+
+    local function build_combat_frame(lc, rpcs, frame_seq)
+        local player = G.ThePlayer
+        if not player or not player:IsValid() or not player.Transform then return nil end
+        local t = now()
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local pvx, pvz = update_ent_vel(combat_rl.player_vel, "self", px, pz, t)
+
+        local inv = player.replica and player.replica.inventory
+        local inv_ok, inv_data = pcall(inventory)
+        inv_data = (inv_ok and type(inv_data) == "table") and inv_data or {}
+        local counts = inv_data.counts or {}
+        local eq_tbl = inv_data.equipped or {}
+        local hands = eq_tbl[G.EQUIPSLOTS.HANDS]
+        local head = eq_tbl[G.EQUIPSLOTS.HEAD]
+        local body = eq_tbl[G.EQUIPSLOTS.BODY]
+        local hands_ent = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        local head_ent = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD)
+        local body_ent = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.BODY)
+
+        local hambat_pct, hambat_cnt = nil, 0
+        local spear_pct, spear_cnt = nil, 0
+        local axe_cnt, best_axe = 0, nil
+        local pickaxe_cnt, best_pickaxe = 0, nil
+        local hammer_cnt = 0
+        local spare_hats, hat_cnt = 0, 0
+        local spare_armorwood, armorwood_cnt = 0, 0
+        local lantern_pct, carried_lantern_id, has_lantern_carried = nil, nil, false
+        local torch_cnt, glow_cnt, bulb_cnt = 0, 0, 0
+        local quick_heal_cnt, meat_heal_cnt, panflute_uses = 0, 0, 0
+        local carrying_meat = false
+
+        local function scan_item(item, is_equipped)
+            if not item or not item:IsValid() then return end
+            local pr = item.prefab
+            local pct = combat_item_pct(item)
+            local st = combat_item_stack(item)
+            if combat_is_meat_item(item) then carrying_meat = true end
+            if pr == "hambat" then
+                hambat_cnt = hambat_cnt + st
+                if not hambat_pct or pct > hambat_pct then hambat_pct = pct end
+            elseif pr == "spear" then
+                spear_cnt = spear_cnt + st
+                if not spear_pct or pct > spear_pct then spear_pct = pct end
+            elseif pr == "goldenaxe" or pr == "axe" then
+                axe_cnt = axe_cnt + st
+                if pr == "goldenaxe" or not best_axe then best_axe = pr end
+            elseif pr == "goldenpickaxe" or pr == "pickaxe" then
+                pickaxe_cnt = pickaxe_cnt + st
+                if pr == "goldenpickaxe" or not best_pickaxe then best_pickaxe = pr end
+            elseif pr == "hammer" then
+                hammer_cnt = hammer_cnt + st
+            elseif pr == "footballhat" then
+                hat_cnt = hat_cnt + st
+                if not is_equipped and pct > 0 then spare_hats = spare_hats + st end
+            elseif pr == "armorwood" then
+                armorwood_cnt = armorwood_cnt + st
+                if not is_equipped and pct > 0 then spare_armorwood = spare_armorwood + st end
+            elseif pr == "lantern" then
+                has_lantern_carried = true
+                if not lantern_pct or pct > lantern_pct then
+                    lantern_pct = pct
+                    carried_lantern_id = tostring(item.GUID)
+                end
+            elseif pr == "torch" then
+                if pct > 0 then torch_cnt = torch_cnt + st end
+            elseif combat_glow_foods[pr] then
+                if pct >= 0.20 then glow_cnt = glow_cnt + st end
+            elseif pr == "lightbulb" then
+                bulb_cnt = bulb_cnt + st
+            elseif combat_quick_heals[pr] then
+                -- blue_cap_cooked is NOT in combat_quick_heals; spoiled (<0.20) yields 0 HP.
+                if pct >= 0.20 then quick_heal_cnt = quick_heal_cnt + st end
+            elseif combat_meat_heals[pr] then
+                if pct >= 0.20 then meat_heal_cnt = meat_heal_cnt + st end
+            elseif pr == "panflute" then
+                panflute_uses = panflute_uses + math.floor(pct * 10 + 0.5)
+            end
+        end
+
+        local main_used = 0
+        if inv then
+            if inv.GetItems then
+                for _, it in pairs(inv:GetItems() or {}) do
+                    if it and it:IsValid() then main_used = main_used + 1 end
+                    scan_item(it, false)
+                end
+            end
+            local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
+            if ov and ov.GetItems then
+                for _, it in pairs(ov:GetItems() or {}) do scan_item(it, false) end
+            end
+            if inv.GetEquips then
+                for _, it in pairs(inv:GetEquips() or {}) do scan_item(it, true) end
+            end
+        end
+        -- Fallback count check from inv_data.items (for test harnesses with simplified inventory mocks).
+        if not inv or not inv.GetItems then
+            for _, item in ipairs(inv_data.items or {}) do
+                local pr = item.prefab
+                local st = item.count or 1
+                local pct = item.perish_percent or item.percent or 1.0
+                if combat_meat_prefabs[pr] then carrying_meat = true end
+                if pr == "hambat" then hambat_cnt = hambat_cnt + st; hambat_pct = math.max(hambat_pct or 0, pct)
+                elseif pr == "spear" then spear_cnt = spear_cnt + st; spear_pct = math.max(spear_pct or 0, pct)
+                elseif pr == "goldenaxe" or pr == "axe" then axe_cnt = axe_cnt + st; if pr == "goldenaxe" or not best_axe then best_axe = pr end
+                elseif pr == "goldenpickaxe" or pr == "pickaxe" then pickaxe_cnt = pickaxe_cnt + st; if pr == "goldenpickaxe" or not best_pickaxe then best_pickaxe = pr end
+                elseif pr == "footballhat" then hat_cnt = hat_cnt + st; spare_hats = spare_hats + st
+                elseif pr == "armorwood" then armorwood_cnt = armorwood_cnt + st; spare_armorwood = spare_armorwood + st
+                elseif pr == "lantern" then has_lantern_carried = true; lantern_pct = math.max(lantern_pct or 0, pct); carried_lantern_id = item.item_id
+                elseif pr == "torch" then torch_cnt = torch_cnt + st
+                elseif combat_glow_foods[pr] and pct >= 0.20 then glow_cnt = glow_cnt + st
+                elseif pr == "lightbulb" then bulb_cnt = bulb_cnt + st
+                elseif combat_quick_heals[pr] and pct >= 0.20 then quick_heal_cnt = quick_heal_cnt + st
+                elseif combat_meat_heals[pr] and pct >= 0.20 then meat_heal_cnt = meat_heal_cnt + st
+                elseif pr == "panflute" then panflute_uses = panflute_uses + math.floor(pct * 10 + 0.5) end
+            end
+        end
+
+        local num_slots = (inv and inv.GetNumSlots and inv:GetNumSlots()) or 15
+        local free_slots = math.max(0, num_slots - main_used)
+        if inv and inv.IsFull and inv:IsFull() then free_slots = 0 end
+
+        local builder = player.replica and player.replica.builder
+        local can_craft_torch = combat_can_craft_recipe(builder, "torch", counts, 0, "twigs", 2) and (counts.cutgrass or 0) >= 2
+        local can_craft_hat = combat_can_craft_recipe(builder, "footballhat", counts, 1, "pigskin", 1)
+        local can_craft_armorwood = combat_can_craft_recipe(builder, "armorwood", counts, 2, "log", 8)
+        local skills = player.components and player.components.skilltreeupdater
+        local has_torch_toss = skills and skills.IsActivated and skills:IsActivated("wilson_torch_7") == true or false
+
+        local health_rep = player.replica and player.replica.health
+        local hunger_rep = player.replica and player.replica.hunger
+        local sanity_rep = player.replica and player.replica.sanity
+        local moisture_rep = player.replica and player.replica.moisture
+        local hp_cur = health_rep and health_rep.GetCurrent and health_rep:GetCurrent() or nil
+        local hp_max = (health_rep and health_rep.Max and health_rep:Max()) or 150
+        local hun_cur = hunger_rep and hunger_rep.GetCurrent and hunger_rep:GetCurrent() or nil
+        local san_cur = sanity_rep and sanity_rep.GetCurrent and sanity_rep:GetCurrent() or nil
+        local san_pct = sanity_rep and sanity_rep.GetPercent and sanity_rep:GetPercent() or (san_cur and (san_cur / 200) or nil)
+        local wet_pct = 0
+        if moisture_rep then
+            if moisture_rep.GetMoisturePercent then wet_pct = moisture_rep:GetMoisturePercent() or 0
+            elseif moisture_rep.GetMoisture and moisture_rep.GetMaxMoisture then
+                local mx = moisture_rep:GetMaxMoisture() or 100
+                wet_pct = mx > 0 and ((moisture_rep:GetMoisture() or 0) / mx) or 0
+            end
+        end
+        if wet_pct < 0 then wet_pct = 0 elseif wet_pct > 1 then wet_pct = 1 end
+
+        if hp_cur ~= nil then
+            if combat_rl.health_before == nil then combat_rl.health_before = hp_cur end
+            if combat_rl.last_hp ~= nil and hp_cur < combat_rl.last_hp then
+                combat_rl.damage_taken = (combat_rl.damage_taken or 0) + (combat_rl.last_hp - hp_cur)
+            end
+            combat_rl.last_hp = hp_cur
+        end
+
+        local panim, pframe = detect_anim(player, combat_player_anims)
+        local ctrl = player.components and player.components.playercontroller
+        local crafting_now = (panim == "build_pre" or panim == "build_loop")
+        local ctrl_busy = (ctrl and ctrl.IsBusy and ctrl:IsBusy() == true) or false
+        local is_busy = ctrl_busy or crafting_now
+        local is_moving = player:HasTag("moving") == true
+        local is_attacking = player:HasTag("attack") == true
+        local is_electrocuted = (panim == "shock" or panim == "shock_pst" or panim == "electrocute" or player:HasTag("electrocute") == true)
+        local is_frozen = (player:HasTag("frozen") == true or panim == "frozen" or panim == "frozen_loop_pst")
+        local is_in_light = (not player.IsInLight) or player:IsInLight() == true
+        local lval = player.LightWatcher and player.LightWatcher.GetLightValue and player.LightWatcher:GetLightValue() or (is_in_light and 1.0 or 0.0)
+        local is_fire_dmg = (health_rep and health_rep.IsTakingFireDamage and health_rep:IsTakingFireDamage() == true) or false
+        local world = G.TheWorld
+        local creep = world and world.GroundCreep
+        local is_on_web = (creep and creep.OnCreep and creep:OnCreep(px, 0, pz) == true) or false
+        local is_on_road = (G.RoadManager and G.RoadManager.IsOnRoad and G.RoadManager:IsOnRoad(px, 0, pz) == true) or false
+
+        local hands_prefab = (hands and hands.prefab) or (hands_ent and hands_ent.prefab) or nil
+        local hands_pct = (hands and (hands.perish_percent or hands.percent)) or (hands_ent and combat_item_pct(hands_ent)) or nil
+        local head_prefab = (head and head.prefab) or (head_ent and head_ent.prefab) or nil
+        local body_prefab = (body and body.prefab) or (body_ent and body_ent.prefab) or nil
+        local head_slurper = (head_prefab == "slurper" or head_prefab == "bat_boss" or head_prefab == "bat_boss_shadow")
+        local wearing_backpack = (body_prefab == "backpack" or body_prefab == "piggyback" or body_prefab == "krampus_sack" or body_prefab == "icepack" or body_prefab == "seedpouch" or body_prefab == "spicepack")
+        -- Emit exact 0.0 armor durability when head holds a slurper (or empty) or body wears a backpack (or empty),
+        -- matching Rust obs.rs & verb_mask[V_EQUIP_ARMORWOOD] parity!
+        local head_pct = (head_slurper or not head_prefab) and 0
+            or (head and head.percent)
+            or (head_ent and combat_item_pct(head_ent))
+            or 0
+        local body_pct = (wearing_backpack or not body_prefab) and 0
+            or (body and body.percent)
+            or (body_ent and combat_item_pct(body_ent))
+            or 0
+
+        -- Scan nearby entities: capture mobs (cap 16 within 30u), whitelisted FX/hazards/lights/drops/obstacles (cap 12).
+        local combat_rep = player.replica and player.replica.combat
+        local raw_mobs, raw_hazards, solid_obs = {}, {}, {}
+        local vis_lan_ent, vis_lan_r, vis_lan_d2 = nil, nil, math.huge
+        local any_lan_ent, any_lan_r, any_lan_d2 = nil, nil, math.huge
+        local ground_torches, dropped_gear = {}, {}
+        local seen_live_mobs = {}
+        local nearby_ents = G.TheSim:FindEntities(px, 0, pz, 34)
+
+        local function record_kill(id_str, prefab, is_franken)
+            if not combat_rl.kills_set[id_str] then
+                combat_rl.kills_set[id_str] = true
+                combat_rl.kills_observed[#combat_rl.kills_observed + 1] = {
+                    target_id = id_str,
+                    prefab = prefab,
+                    frankenpig = is_franken == true and true or nil,
+                }
+            end
+        end
+
+        for _, ent in ipairs(nearby_ents) do
+            if ent and ent:IsValid() and ent ~= player and not ent:HasTag("INLIMBO") and ent.Transform then
+                local pr = ent.prefab
+                local ex, ey, ez = ent.Transform:GetWorldPosition()
+                local dx, dz = ex - px, ez - pz
+                local d2 = dx * dx + dz * dz
+                local id_str = tostring(ent.GUID)
+                local guid_num = tonumber(ent.GUID) or 0
+                local can_see_ent = (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true)
+
+                -- 1) Whitelisted projectile / AoE FX / fires MUST be checked BEFORE generic HasTag("FX") skip!
+                local fx_spec = combat_fx_hazards[pr]
+                if fx_spec and d2 <= 900 then
+                    local hvx, hvz = update_ent_vel(combat_rl.vel_cache, "h:" .. id_str, ex, ez, t)
+                    local active_flag = fx_spec.active
+                    if pr == "cavein_boulder" and (not ey or ey <= 0.3) then active_flag = false end
+                    raw_hazards[#raw_hazards + 1] = {
+                        tier = fx_spec.tier, d2 = d2, guid_num = guid_num,
+                        rec = {
+                            id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                            vx = r2(hvx), vz = r2(hvz), r = fx_spec.r,
+                            is_damaging = fx_spec.damaging == true,
+                            is_light_source = fx_spec.light == true,
+                            is_active_or_landed = active_flag == true,
+                            can_see = can_see_ent,
+                        },
+                    }
+                elseif pr == "lantern" and d2 <= 900 then
+                    local raw_lr = lantern_light_radius(ent, nearby_ents)
+                    if can_see_ent and is_closer_ent(d2, ent, vis_lan_d2, vis_lan_ent) then
+                        vis_lan_d2, vis_lan_ent, vis_lan_r = d2, ent, raw_lr
+                    end
+                    if is_closer_ent(d2, ent, any_lan_d2, any_lan_ent) then
+                        any_lan_d2, any_lan_ent, any_lan_r = d2, ent, raw_lr
+                    end
+                    raw_hazards[#raw_hazards + 1] = {
+                        tier = 2, d2 = d2, guid_num = guid_num,
+                        rec = {
+                            id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                            r = r2(raw_lr), is_damaging = false,
+                            is_light_source = raw_lr > 0.5,
+                            is_active_or_landed = raw_lr > 0.5,
+                            is_interactable = (d2 <= 12.25 and can_see_ent),
+                            can_see = can_see_ent, vis = can_see_ent,
+                        },
+                    }
+                elseif pr == "torch" and d2 <= 900 then
+                    local raw_lr = read_light_radius(ent.Light)
+                    local landed = not ent:HasTag("FX") and not ent:HasTag("activeprojectile")
+                    local lit_torch = ent:HasTag("fire") or raw_lr > 0.5
+                    if landed and lit_torch then
+                        ground_torches[#ground_torches + 1] = {target_id = id_str, prefab = "torch", x = r2(ex), z = r2(ez)}
+                    end
+                    if lit_torch or landed then
+                        raw_hazards[#raw_hazards + 1] = {
+                            tier = 2, d2 = d2, guid_num = guid_num,
+                            rec = {
+                                id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                                r = r2(raw_lr > 0 and raw_lr or 2.0), is_damaging = false,
+                                is_light_source = lit_torch,
+                                is_active_or_landed = landed,
+                                is_interactable = (landed and d2 <= 12.25 and can_see_ent),
+                                can_see = can_see_ent, landed = landed,
+                            },
+                        }
+                    end
+                elseif combat_fissures[pr] and d2 <= 900 then
+                    local raw_lr = read_light_radius(ent.Light)
+                    raw_hazards[#raw_hazards + 1] = {
+                        tier = 1, d2 = d2, guid_num = guid_num,
+                        rec = {
+                            id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                            r = 5.5, is_damaging = false,
+                            is_light_source = raw_lr > 0.5,
+                            is_active_or_landed = raw_lr > 0.5,
+                            can_see = can_see_ent,
+                        },
+                    }
+                elseif combat_web_zones[pr] and d2 <= 900 then
+                    local web_destructible = (pr:sub(1, 9) == "spiderden")
+                    raw_hazards[#raw_hazards + 1] = {
+                        tier = 3, d2 = d2, guid_num = guid_num,
+                        rec = {
+                            id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                            r = combat_web_zones[pr], is_damaging = false,
+                            is_light_source = false, is_active_or_landed = true,
+                            is_destructible = web_destructible, destructible = web_destructible, can_see = can_see_ent,
+                        },
+                    }
+                    if d2 <= 400 and pr ~= "dropperweb" then
+                        local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(0.75) or 0.75
+                        if rad > 0.05 then solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5} end
+                    end
+                elseif combat_ambient_lights[pr] and d2 <= 324 then -- 18u rev 12 cap
+                    local raw_lr = read_light_radius(ent.Light)
+                    if raw_lr > 0.5 or pr == "lava_pond" then
+                        raw_hazards[#raw_hazards + 1] = {
+                            tier = 3, d2 = d2, guid_num = guid_num,
+                            rec = {
+                                id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                                r = r2(raw_lr > 0 and raw_lr or 3.0), is_damaging = pr == "lava_pond",
+                                is_light_source = raw_lr > 0.5, is_active_or_landed = true,
+                                can_see = can_see_ent,
+                            },
+                        }
+                    end
+                    if pr == "lava_pond" and d2 <= 400 then
+                        local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(2.0) or 2.0
+                        solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5}
+                    end
+                elseif combat_gear_prefabs[pr] and d2 <= 256 then
+                    if d2 <= 144 then
+                        dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
+                    end
+                    raw_hazards[#raw_hazards + 1] = {
+                        tier = 2, d2 = d2, guid_num = guid_num,
+                        rec = {
+                            id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                            r = 0.5, is_damaging = false, is_light_source = false,
+                            is_active_or_landed = true,
+                            is_interactable = (d2 <= 12.25 and can_see_ent),
+                            dropped_gear = true, is_dropped_gear = true,
+                            can_see = can_see_ent,
+                        },
+                    }
+                elseif pr ~= "minotaur" and not ent:HasTag("player") and not ent:HasTag("FX") then
+                    local mob_combat = ent.replica and ent.replica.combat
+                    local is_mob = combat_rl_species[pr]
+                        or (mob_combat ~= nil and (ent:HasTag("monster") or ent:HasTag("hostile") or ent:HasTag("animal") or ent:HasTag("character")))
+                    if is_mob then
+                        local is_dead = ent:HasTag("isdead") == true
+                        local is_franken = (pr == "pigman" and ent:HasTag("monster") == true)
+                        if is_dead then
+                            if combat_rl.tracked_mobs[id_str] then
+                                record_kill(id_str, pr, is_franken)
+                            end
+                            -- Build 768999: icehound death applies +2 coldness within 4.0u (3.0s wear-off).
+                            if pr == "icehound" and d2 <= 16.0 and not combat_rl.icehound_deaths[id_str] then
+                                combat_rl.icehound_deaths[id_str] = true
+                                local base_cold = (t < (combat_rl.cold_until or 0)) and (combat_rl.coldness or 0) or 0
+                                combat_rl.coldness = math.min(4, base_cold + 2)
+                                combat_rl.cold_until = t + 3.0
+                            end
+                        else
+                            local is_goal = combat_rl.target_set[id_str] == true
+                            local max_d2 = is_goal and 1024 or 900 -- 30u cap (32u for explicit goal target)
+                            if d2 <= max_d2 then
+                                seen_live_mobs[id_str] = true
+                                local targeting = (mob_combat and mob_combat.GetTarget and mob_combat:GetTarget() == player) == true
+                                local is_werepig = ((pr == "pigman" or pr == "pigguard") and ent:HasTag("werepig") == true)
+                                local is_nightmare = (ent:HasTag("nightmare") == true)
+                                local is_monster = (ent:HasTag("monster") == true)
+                                local is_beardlord = (pr == "bunnyman" and (ent:HasTag("beardlord") == true or (san_pct ~= nil and san_pct <= 0.40)))
+                                local is_shell = (ent:HasTag("shell") == true)
+                                local is_scary = (ent:HasTag("scarytoprey") == true)
+                                local is_hostile = ent:HasTag("hostile") == true
+                                if is_hostile and is_sanity_shadow(pr) and ent.HostileToPlayerTest then
+                                    is_hostile = ent:HostileToPlayerTest(player) == true
+                                end
+                                if targeting or is_werepig or is_franken or (pr == "monkey" and is_nightmare) or combat_aggressive_prefabs[pr] then
+                                    is_hostile = true
+                                end
+                                local an, af = detect_anim(ent, combat_mob_anims)
+                                local mvx, mvz = update_ent_vel(combat_rl.vel_cache, "m:" .. id_str, ex, ez, t)
+                                local mrot = ent.Transform:GetRotation() or 0
+                                local phys_r = (ent.GetPhysicsRadius and ent:GetPhysicsRadius(0.5)) or 0.5
+                                local is_atk = ent:HasTag("attack") == true
+                                local is_sleep = ent:HasTag("sleeping") == true
+                                local is_noatk = ent:HasTag("noattack") == true
+                                local is_invis = ent:HasTag("invisible") == true
+                                local is_hiding = (ent:HasTag("hiding") == true or is_shell)
+                                local is_burning = ent:HasTag("fire") == true
+                                local mob_on_web = (creep and creep.OnCreep and creep:OnCreep(ex, 0, ez) == true) or false
+                                local can_hit = can_see_ent and not is_noatk and not is_invis
+                                    and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(ent) == true)
+                                -- Exact Rust mobs.rs:233 is_variant_special parity (5 special variants).
+                                local is_variant = is_franken or is_beardlord
+                                    or pr == "knight_nightmare" or pr == "bishop_nightmare" or pr == "rook_nightmare"
+
+                                combat_rl.tracked_mobs[id_str] = {
+                                    prefab = pr, x = ex, z = ez, last_seen = t,
+                                    frankenpig = is_franken, targeting = targeting, hostile = is_hostile,
+                                    was_attacked = (combat_rl.tracked_mobs[id_str] and combat_rl.tracked_mobs[id_str].was_attacked) or is_goal or targeting,
+                                }
+                                raw_mobs[#raw_mobs + 1] = {
+                                    p0 = is_goal and 0 or 1,
+                                    p1 = (targeting or is_atk) and 0 or 1,
+                                    p2 = is_hostile and 0 or 1,
+                                    d2 = d2, guid_num = guid_num,
+                                    rec = {
+                                        id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                                        vx = r2(mvx), vz = r2(mvz), rot = r2(mrot), phys_r = r2(phys_r),
+                                        anim = an, anim_frame = af, frame = af,
+                                        atk = is_atk, targeting = targeting, hostile = is_hostile,
+                                        sleeping = is_sleep, dead = false, noattack = is_noatk,
+                                        invisible = is_invis, hiding = is_hiding, burning = is_burning,
+                                        can_see = can_see_ent, can_hit = can_hit, on_web = mob_on_web,
+                                        monster = is_monster, nightmare = is_nightmare, werepig = is_werepig,
+                                        beardlord = is_beardlord, shell = is_shell, scarytoprey = is_scary,
+                                        variant = is_variant,
+                                    },
+                                }
+                            end
+                        end
+                    elseif not ent:HasTag("inventoryitem") and d2 <= 400 then
+                        -- General obstacles for both clr16 (<= 20u) and Tier 4 hazard tokens (<= 14u).
+                        local is_pond = combat_water_ponds[pr] == true
+                        local is_perm = combat_permanent_barriers[pr] == true
+                        local is_obs = is_pond or is_perm or ent:HasTag("wall") or ent:HasTag("blocker")
+                            or ent:HasTag("tree") or ent:HasTag("boulder") or ent:HasTag("statue")
+                            or ent:HasTag("structure") or ent:HasTag("gravestone")
+                            or (pr and (pr:sub(1, 5) == "rock_" or pr == "rock1" or pr == "rock2"
+                                or pr:sub(1, 10) == "stalagmite" or pr:sub(1, 5) == "wall_"
+                                or pr:sub(1, 13) == "ruins_statue_" or pr:sub(1, 13) == "ruins_rubble_"))
+                        if is_obs then
+                            local rad = ent.GetPhysicsRadius and ent:GetPhysicsRadius(0) or 0
+                            if rad <= 0.05 then
+                                if is_perm then rad = (pr == "pillar_ruins") and 2.35 or 1.25
+                                elseif is_pond then rad = 2.0
+                                elseif ent:HasTag("wall") or ent:HasTag("gravestone") then rad = 0.5
+                                elseif ent:HasTag("tree") or ent:HasTag("boulder") or ent:HasTag("statue") or ent:HasTag("structure") then rad = 0.75 end
+                            end
+                            if rad > 0.05 and rad <= 4.5 then
+                                solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5}
+                                if d2 <= 196 then -- <= 14u for hazard token
+                                    raw_hazards[#raw_hazards + 1] = {
+                                        tier = 4, d2 = d2, guid_num = guid_num,
+                                        rec = {
+                                            id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                                            r = r2(rad), is_damaging = false, is_light_source = false,
+                                            is_active_or_landed = true,
+                                            is_destructible = (not is_perm and not is_pond),
+                                            destructible = (not is_perm and not is_pond),
+                                            is_water = is_pond,
+                                            can_see = can_see_ent,
+                                        },
+                                    }
+                                end
+                            end
+                        end
+                    elseif ent:HasTag("inventoryitem") and d2 <= 144 and combat_rl.frog_seen_at and (t - combat_rl.frog_seen_at) <= 6.0 then
+                        -- Capture frog-stolen inventory items within 12u as Tier 2 DROPPED_GEAR.
+                        dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
+                        raw_hazards[#raw_hazards + 1] = {
+                            tier = 2, d2 = d2, guid_num = guid_num,
+                            rec = {
+                                id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
+                                r = 0.5, is_damaging = false, is_light_source = false,
+                                is_active_or_landed = true,
+                                is_interactable = (d2 <= 12.25 and can_see_ent),
+                                dropped_gear = true, is_dropped_gear = true, can_see = can_see_ent,
+                            },
+                        }
+                    end
+                end
+            end
+        end
+
+        -- Check tracked mobs that vanished from nearby_ents (e.g. despawned corpse or slain shadow).
+        for id_str, tr in pairs(combat_rl.tracked_mobs) do
+            if not seen_live_mobs[id_str] then
+                local ent = G.Ents[tonumber(id_str)]
+                if not ent or not ent:IsValid() or ent:HasTag("isdead") then
+                    local md2 = (tr.x - px)^2 + (tr.z - pz)^2
+                    if tr.was_attacked and md2 <= 400 then
+                        record_kill(id_str, tr.prefab, tr.frankenpig)
+                    end
+                    combat_rl.tracked_mobs[id_str] = nil
+                end
+            elseif tr.prefab == "frog" then
+                combat_rl.frog_seen_at = t
+            end
+        end
+
+        -- Sort mobs deterministically and cap to 16.
+        table.sort(raw_mobs, function(a, b)
+            if a.p0 ~= b.p0 then return a.p0 < b.p0 end
+            if a.p1 ~= b.p1 then return a.p1 < b.p1 end
+            if a.p2 ~= b.p2 then return a.p2 < b.p2 end
+            if math.abs(a.d2 - b.d2) > 1e-6 then return a.d2 < b.d2 end
+            return a.guid_num < b.guid_num
+        end)
+        local mobs, slot_guids = {}, {}
+        for i = 1, math.min(16, #raw_mobs) do
+            mobs[i] = raw_mobs[i].rec
+            slot_guids[i] = raw_mobs[i].rec.id
+        end
+        combat_rl.last_slot_guids = slot_guids
+
+        -- Sort hazards by priority tier and cap to 12.
+        table.sort(raw_hazards, function(a, b)
+            if a.tier ~= b.tier then return a.tier < b.tier end
+            if math.abs(a.d2 - b.d2) > 1e-6 then return a.d2 < b.d2 end
+            return a.guid_num < b.guid_num
+        end)
+        local hazards = {}
+        for i = 1, math.min(12, #raw_hazards) do
+            hazards[i] = raw_hazards[i].rec
+        end
+
+        -- Ground lantern fuel estimate (same client-visible radius rule as build_arena_frame).
+        local ground_lantern_r = vis_lan_ent ~= nil and vis_lan_r or any_lan_r
+        local ground_lantern_id = vis_lan_ent ~= nil and tostring(vis_lan_ent.GUID) or (any_lan_ent ~= nil and tostring(any_lan_ent.GUID) or nil)
+        if lantern_pct ~= nil then
+            combat_rl.last_lantern_id = carried_lantern_id
+            combat_rl.last_lantern_pct = lantern_pct
+            combat_rl.last_lantern_t = t
+        elseif ground_lantern_r ~= nil then
+            if ground_lantern_r > 0.5 then
+                local rad_est = math.max(0.01, math.min(1, (ground_lantern_r - 3) / 2))
+                if combat_rl.last_lantern_id == ground_lantern_id and combat_rl.last_lantern_pct and combat_rl.last_lantern_t then
+                    local decayed = math.max(0.01, combat_rl.last_lantern_pct - math.max(0, t - combat_rl.last_lantern_t) / 468)
+                    if rad_est > decayed + 0.05 or (rad_est >= 0.995 and decayed < 0.995) then
+                        combat_rl.last_lantern_pct, combat_rl.last_lantern_t = rad_est, t
+                        lantern_pct = rad_est
+                    else
+                        lantern_pct = decayed
+                    end
+                else
+                    combat_rl.last_lantern_id, combat_rl.last_lantern_pct, combat_rl.last_lantern_t = ground_lantern_id, rad_est, t
+                    lantern_pct = rad_est
+                end
+            else
+                lantern_pct = 0
+                combat_rl.last_lantern_id, combat_rl.last_lantern_pct, combat_rl.last_lantern_t = ground_lantern_id, 0, t
+            end
+        end
+        if ground_lantern_id then combat_rl.ground_lantern_id = ground_lantern_id end
+        combat_rl.ground_torch_ids = ground_torches
+        combat_rl.dropped_gear = dropped_gear
+
+        local cold_val = is_frozen and 4 or ((t < (combat_rl.cold_until or 0)) and (combat_rl.coldness or 0) or 0)
+        if cold_val == 0 then combat_rl.coldness = 0 end
+
+        local ws = world_state() or {}
+        local w_shard = ws.shard or ((world and world.HasTag and world:HasTag("cave")) and "caves" or "surface")
+        local w_phase = ws.phase or "day"
+        local w_full_moon = (world and world.state and world.state.isfullmoon == true) or false
+        local needs_light_flag = (w_shard == "caves") or (w_phase == "night" and not w_full_moon)
+        local holding_lit_hand = (hands_prefab == "lantern" or hands_prefab == "torch") and ((hands_pct or 0) > 0)
+        local rays16 = compute_rays16(player, px, pz, solid_obs, needs_light_flag, holding_lit_hand)
+
+        local rem_s = combat_rl.timeout_seconds and combat_rl.started_at and combat_rl.started_at > 0
+            and math.max(0, combat_rl.timeout_seconds - (t - combat_rl.started_at)) or 180
+
+        local goal_ids = {}
+        for i, gid in ipairs(combat_rl.target_ids or {}) do goal_ids[i] = gid end
+
+        local p_rec = {
+            x = r2(px), z = r2(pz), vx = r2(pvx), vz = r2(pvz), rot = r2(player.Transform:GetRotation() or 0),
+            hp = r2(hp_cur), max_hp = r2(hp_max), hun = r2(hun_cur), san = r2(san_cur),
+            wetness = r2(wet_pct),
+            busy = is_busy, moving = is_moving, mv = is_moving,
+            attacking = is_attacking, atk = is_attacking,
+            crafting = crafting_now, flinching = (panim == "hit"),
+            electrocuted = is_electrocuted, frozen = is_frozen,
+            coldness = r2(cold_val), in_cold_chill = cold_val > 0,
+            in_light = is_in_light, lit = is_in_light,
+            light_val = r2(lval), lval = r2(lval),
+            fire_dmg = is_fire_dmg, on_road = is_on_road, on_web = is_on_web,
+            carrying_meat = carrying_meat,
+            head_slurper = head_slurper, slurper_head = head_slurper,
+            wearing_backpack = wearing_backpack,
+            anim = panim, frame = pframe,
+            hands = hands_prefab, hands_pct = r2(hands_pct),
+            body = body_prefab, body_pct = r2(body_pct),
+            head = head_prefab, head_pct = r2(head_pct),
+            inv = {
+                free_slots = free_slots,
+                has_hambat = hambat_cnt > 0, hambat_cnt = hambat_cnt, hambat_pct = r2(hambat_pct),
+                has_spear = spear_cnt > 0, spear_cnt = spear_cnt, spear_pct = r2(spear_pct),
+                has_axe = axe_cnt > 0, axe_cnt = axe_cnt, best_axe = best_axe,
+                has_pickaxe = pickaxe_cnt > 0, pickaxe_cnt = pickaxe_cnt, best_pickaxe = best_pickaxe,
+                has_hammer = hammer_cnt > 0, hammer_cnt = hammer_cnt,
+                spare_armorwood = spare_armorwood, armorwood_cnt = armorwood_cnt,
+                spare_hats = spare_hats, footballhat_cnt = hat_cnt,
+                has_lantern = has_lantern_carried, lantern_pct = r2(lantern_pct), lantern_id = ground_lantern_id,
+                bulb_cnt = bulb_cnt, torch_cnt = torch_cnt, glow_cnt = glow_cnt,
+                quick_heal_cnt = quick_heal_cnt, meat_heal_cnt = meat_heal_cnt, slow_heal_cnt = meat_heal_cnt,
+                panflute_uses = panflute_uses,
+                can_craft_torch = can_craft_torch,
+                can_craft_footballhat = can_craft_hat, can_craft_hat = can_craft_hat,
+                can_craft_armorwood = can_craft_armorwood,
+                torch_skill = has_torch_toss,
+                grass_cnt = counts.cutgrass or 0, twigs_cnt = counts.twigs or 0,
+                rope_cnt = counts.rope or 0, skin_cnt = counts.pigskin or 0, log_cnt = counts.log or 0,
+            },
+            clr16 = rays16,
+            rays16 = rays16,
+        }
+
+        return {
+            schema_version = "combat_v1",
+            session = session, t = G.walltime(), sim_t = r2(t), seq = frame_seq, lc = lc,
+            world = {
+                shard = w_shard, phase = w_phase, full_moon = w_full_moon,
+                nightmare_phase = ws.nightmare_phase, day = ws.day, season = ws.season,
+            },
+            goal = {
+                mode = combat_rl.mode or "defend_only",
+                target_ids = goal_ids,
+                flee_dx = r3(combat_rl.flee_dx or 0),
+                flee_dz = r3(combat_rl.flee_dz or 0),
+                flee_bearing = combat_rl.has_flee_bearing and {x = r3(combat_rl.flee_dx or 0), z = r3(combat_rl.flee_dz or 0)} or nil,
+                has_flee_bearing = combat_rl.has_flee_bearing == true,
+                allow_heal = combat_rl.allow_heal == true,
+                heal_allowed = combat_rl.allow_heal == true,
+                allow_craft = combat_rl.allow_craft == true,
+                allow_incombat_craft = combat_rl.allow_craft == true,
+                allow_panflute = combat_rl.allow_panflute == true,
+                preserve_backpack = combat_rl.preserve_backpack == true,
+                time_budget_rem = r2(rem_s),
+            },
+            p = p_rec,
+            mobs = mobs,
+            hazards = hazards,
+            rpcs = rpcs,
+        }
+    end
+
+    local function crl_mark_refuel_superseded(t)
+        local pr = combat_rl.pending_refuel
+        if pr and not pr.superseded then
+            pr.superseded = true
+            pr.deadline = math.min(pr.deadline or (t + 0.6), t + 0.6)
+        end
+    end
+    local function crl_clear_pursuit(keep_flag)
+        if combat_rl.pursuing_verb == 16 then crl_mark_refuel_superseded(now()) end
+        if not keep_flag then combat_rl.pursuing = false end
+        combat_rl.pursuing_id = nil
+        combat_rl.pursuing_verb = nil
+        combat_rl.pursuing_target = nil
+        combat_rl.pursuing_deadline = nil
+    end
+    local function crl_release_attack()
+        if combat_rl.pursuing and G.RPC and G.RPC.StopControl and G.CONTROL_ATTACK then
+            G.SendRPCToServer(G.RPC.StopControl, G.CONTROL_ATTACK)
+        end
+    end
+    local function crl_release_movement(clear_restore)
+        local had_motion = combat_rl.last_move ~= 0 or combat_rl.pursuing or combat_rl.pending_toss ~= nil
+        local was_pursuing = combat_rl.pursuing
+        if had_motion and lifecycle() == "in_game" and G.SendRPCToServer and G.RPC then
+            pcall(crl_release_attack)
+            pcall(G.SendRPCToServer, G.RPC.StopWalking)
+            local player = G.ThePlayer
+            if was_pursuing and player and player:IsValid() and player.Transform and G.ACTIONS and G.ACTIONS.WALKTO then
+                local px, _, pz = player.Transform:GetWorldPosition()
+                pcall(G.SendRPCToServer, G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+            end
+        end
+        if not clear_restore and combat_rl.pending_toss then
+            local prev_h = combat_rl.pending_toss.prev_hands
+            if prev_h and combat_weapon_restore[prev_h] then
+                local t = now()
+                combat_rl.restore_hands = {prefab = prev_h, after = t, toss_confirm_by = t, attempts = 0}
+            end
+        end
+        combat_rl.last_move = 0
+        crl_clear_pursuit()
+        combat_rl.pending_toss = nil
+        if clear_restore then combat_rl.restore_hands = nil end
+    end
+    local function crl_apply_move(player, px, pz, move, dx, dz, req_id)
+        if req_id and combat_rl.move_hold_req_id and req_id <= combat_rl.move_hold_req_id then return end
+        if move and move > 0 then combat_rl.action_hold_until = 0 end
+        crl_release_attack()
+        crl_clear_pursuit(true)
+        if move and move > 0 and type(dx) == "number" and type(dz) == "number" then
+            if combat_rl.last_move ~= move or combat_rl.pursuing or not player:HasTag("moving") then
+                G.SendRPCToServer(G.RPC.DirectWalking, dx, dz)
+            end
+            combat_rl.last_move = move
+            combat_rl.pursuing = false
+        else
+            if combat_rl.last_move ~= 0 or combat_rl.pursuing or player:HasTag("moving") then
+                G.SendRPCToServer(G.RPC.StopWalking)
+                if combat_rl.pursuing and G.ACTIONS and G.ACTIONS.WALKTO then
+                    G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+                end
+            end
+            combat_rl.last_move = 0
+            combat_rl.pursuing = false
+        end
+    end
+    local function crl_verb_ready(verb, cd)
+        local t = now()
+        if t < (combat_rl.verb_cd[verb] or 0) then return false end
+        combat_rl.verb_cd[verb] = t + cd
+        return true
+    end
+
+    local function crl_build_receipt(outcome, reason)
+        local player = G.ThePlayer
+        local hp_after = player and player:IsValid() and player.replica and player.replica.health
+            and player.replica.health:GetCurrent() or nil
+        local kills = {}
+        for i, k in ipairs(combat_rl.kills_observed or {}) do kills[i] = k end
+        local dropped_light = {}
+        if combat_rl.ground_lantern_id then
+            local gl = G.Ents[tonumber(combat_rl.ground_lantern_id)]
+            if gl and gl:IsValid() and not gl:HasTag("INLIMBO") and gl.Transform then
+                local gx, _, gz = gl.Transform:GetWorldPosition()
+                dropped_light[#dropped_light + 1] = {target_id = combat_rl.ground_lantern_id, prefab = "lantern", x = r2(gx), z = r2(gz)}
+            end
+        end
+        local torch_ids = {}
+        for _, gt in ipairs(combat_rl.ground_torch_ids or {}) do
+            dropped_light[#dropped_light + 1] = gt
+            torch_ids[#torch_ids + 1] = gt.target_id
+        end
+        local dropped_gear = {}
+        for i, g in ipairs(combat_rl.dropped_gear or {}) do dropped_gear[i] = g end
+        combat_rl.receipt_seq = (combat_rl.receipt_seq or 0) + 1
+        return {
+            receipt_seq = combat_rl.receipt_seq,
+            activation_id = combat_rl.activation_id,
+            mode = combat_rl.mode,
+            outcome = outcome,
+            end_reason = reason,
+            handoff_reason = reason,
+            ambush_triggered = combat_rl.ambush_triggered == true,
+            killed = #kills > 0,
+            kills_observed = kills,
+            confirmed_kills = kills,
+            health_before = combat_rl.health_before,
+            health_after = r2(hp_after),
+            damage_taken = r2(combat_rl.damage_taken or 0),
+            steps = combat_rl.step or 0,
+            dropped_light = dropped_light,
+            ground_lantern_id = (#dropped_light > 0 and dropped_light[1].prefab == "lantern") and dropped_light[1].target_id or nil,
+            ground_torch_ids = torch_ids,
+            dropped_gear = dropped_gear,
+            displaced_backpack_id = combat_rl.displaced_backpack_id,
+            suspended_command_id = combat_rl.suspended_command_id,
+        }
+    end
+
+    local function crl_outcome_from_reason(reason, explicit_outcome)
+        if type(explicit_outcome) == "string" and #explicit_outcome > 0 then
+            return explicit_outcome
+        end
+        local r = tostring(reason or "")
+        if r == "player_dead" or r == "player_died" or r == "death" or r == "lifecycle=ghost" then
+            return "death"
+        end
+        if r == "time_budget_expired" or r == "timeout" then
+            return "timeout"
+        end
+        if r == "escaped_pursuit" or r == "pursuit_dropped" or r == "escaped" then
+            return "escaped"
+        end
+        if r == "targets_cleared" or r == "targets_eliminated" or r == "hostiles_cleared"
+            or r == "threat_cleared" or r == "threats_cleared" or r == "cleared" then
+            return "cleared"
+        end
+        if r:sub(1, 10) == "lifecycle=" or r == "cancelled" or r == "manual_takeover" or r == "stopped_by_agent" then
+            return "cancelled"
+        end
+        return "policy_handoff"
+    end
+
+    local function crl_finish_encounter(outcome, reason)
+        local job_id = combat_rl.job_id
+        local suspended_id = combat_rl.suspended_command_id
+        local receipt = crl_build_receipt(outcome, reason)
+        combat_rl.last_receipt = receipt
+        combat_rl.stop(reason, true)
+        if job_id and active and active.id == job_id then
+            local ok_status = (outcome == "cleared" or outcome == "escaped" or outcome == "policy_handoff") and "succeeded"
+                or (outcome == "cancelled" and "cancelled" or "failed")
+            local err_msg = ok_status == "succeeded" and nil or (reason or outcome)
+            finish(job_id, ok_status, receipt, err_msg)
+        elseif suspended_id and active and active.id == suspended_id
+            and outcome ~= "death" and outcome ~= "timeout" and outcome ~= "cancelled" then
+            resume_after_combat = {encounter = {suspended_at = now()}, deadline = now() + 4, next_try = now()}
+            sync_combat_loop()
+        end
+    end
+
+    local function crl_check_handoff(frame, resp)
+        if not combat_rl.active then return false end
+        local t = now()
+        if resp and resp.handoff_ready == true then
+            local h_reason = resp.handoff_reason or "policy_handoff"
+            local h_outcome = crl_outcome_from_reason(h_reason, resp.handoff_outcome)
+            crl_finish_encounter(h_outcome, h_reason)
+            return true
+        end
+        local lc = lifecycle()
+        if lc == "ghost" or (frame and frame.p and frame.p.hp ~= nil and frame.p.hp <= 0) then
+            crl_finish_encounter("death", "player_died")
+            return true
+        end
+        if combat_rl.timeout_seconds and combat_rl.started_at and (t - combat_rl.started_at) >= combat_rl.timeout_seconds then
+            crl_finish_encounter("timeout", "timeout")
+            return true
+        end
+        if not frame then return false end
+        local mobs = frame.mobs or {}
+        local mode = combat_rl.mode or "defend_only"
+        local px, pz = frame.p.x or 0, frame.p.z or 0
+        local cleared, outcome, reason = false, "cleared", "threats_cleared"
+
+        if mode == "engage_target" then
+            local target_alive, close_pursuer = false, false
+            for _, m in ipairs(mobs) do
+                if not m.dead then
+                    if combat_rl.target_set[m.id] then target_alive = true end
+                    local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
+                    if (m.targeting or m.atk) and d2 <= 144 then close_pursuer = true end
+                end
+            end
+            if not target_alive and not close_pursuer then
+                cleared, outcome, reason = true, "cleared", "targets_eliminated"
+            end
+        elseif mode == "clear_hostiles" then
+            local any_hostile = false
+            for _, m in ipairs(mobs) do
+                if not m.dead and (m.hostile or m.targeting) then
+                    local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
+                    if d2 <= 400 then any_hostile = true; break end
+                end
+            end
+            if not any_hostile then
+                cleared, outcome, reason = true, "cleared", "hostiles_cleared"
+            end
+        elseif mode == "defend_only" then
+            local any_threat = false
+            for _, m in ipairs(mobs) do
+                if not m.dead and not m.sleeping then
+                    local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
+                    if (m.targeting and d2 <= 256) or ((m.hostile and m.atk) and d2 <= 100) then
+                        any_threat = true; break
+                    end
+                end
+            end
+            if not any_threat then
+                cleared, outcome, reason = true, "cleared", "threats_cleared"
+            end
+        elseif mode == "evade_and_escape" then
+            local pursuing_or_close = false
+            for _, m in ipairs(mobs) do
+                if not m.dead and not m.sleeping then
+                    local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
+                    if (m.targeting and d2 <= 400) or (m.hostile and d2 <= 196) then
+                        pursuing_or_close = true; break
+                    end
+                end
+            end
+            if not pursuing_or_close then
+                cleared, outcome, reason = true, "escaped", "pursuit_dropped"
+            end
+        end
+
+        if cleared then
+            if not combat_rl.clear_since then combat_rl.clear_since = t end
+            -- Require 0.4s continuous clearance (and 0.3s min active time) so brief shadow teleports do not drop ownership prematurely.
+            if (t - combat_rl.clear_since) >= 0.4 and (t - (combat_rl.started_at or 0)) >= 0.3 then
+                crl_finish_encounter(outcome, reason)
+                return true
+            end
+        else
+            combat_rl.clear_since = nil
+        end
+        return false
+    end
+
+    -- Execute all 40 combat_v1 verbs (0..39) + move_17 purely via native SendRPCToServer.
+    local function combat_rl_execute(resp, req_id)
+        if not combat_rl.active or type(resp) ~= "table" or resp.ok ~= true or resp.active ~= true then return end
+        if lifecycle() ~= "in_game" or rl_policy.active or (combat and combat.encounter) then return end
+        if active and active.id ~= combat_rl.job_id and active.id ~= combat_rl.suspended_command_id then return end
+        local player = G.ThePlayer
+        if not player or not player:IsValid() or not player.Transform then return end
+        local ctrl = player.components and player.components.playercontroller
+        if ctrl and ctrl.IsEnabled and not ctrl:IsEnabled() then return end
+        local inv = player.replica and player.replica.inventory
+        if not inv or not G.SendRPCToServer or not G.RPC or not G.ACTIONS then return end
+
+        local t = now()
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local panim = detect_anim(player, combat_player_anims)
+        local busy = (ctrl and ctrl.IsBusy and ctrl:IsBusy() == true) or panim == "build_pre" or panim == "build_loop"
+        local hands = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+        local head = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD)
+        local body = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.BODY)
+        local active_item = inv.GetActiveItem and inv:GetActiveItem()
+
+        -- Reconcile in-flight lantern refuel strictly from replicated evidence.
+        if combat_rl.pending_refuel then
+            local pr = combat_rl.pending_refuel
+            local verified, gone, extinguished = false, false, false
+            local ptgt = pr.target
+            if pr.kind == "carried" then
+                if not ptgt or not ptgt:IsValid() then gone = true
+                else
+                    local cur_pct = combat_item_pct(ptgt)
+                    verified = pr.pct0 ~= nil and cur_pct > pr.pct0 + 0.005
+                end
+            else
+                if not ptgt or not ptgt:IsValid() or ptgt:HasTag("INLIMBO") then gone = true
+                else
+                    local cur_r = lantern_light_radius(ptgt)
+                    if cur_r <= 0.5 then extinguished = true
+                    else verified = cur_r > (pr.r0 or 0) + 0.01 end
+                end
+            end
+            local expired = pr.deadline and t >= pr.deadline and not busy
+            if ((verified or gone or extinguished) and not busy) or expired then
+                if verified and not busy then
+                    combat_rl.refuel_completed_req_id = combat_rl.req_id
+                    combat_rl.verb_cd[16] = math.max(combat_rl.verb_cd[16] or 0, t + 0.15)
+                elseif (extinguished or expired) and not pr.superseded and pr.kind == "ground" and combat_rl.pursuing and combat_rl.pursuing_verb == 16 then
+                    if not extinguished then combat_rl.verb_cd[16] = math.max(combat_rl.verb_cd[16] or 0, t + 1.0) end
+                    G.SendRPCToServer(G.RPC.StopWalking)
+                    if G.ACTIONS.WALKTO then
+                        G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+                    end
+                end
+                combat_rl.pending_refuel = nil
+                if combat_rl.pursuing and combat_rl.pursuing_verb == 16 then crl_clear_pursuit() end
+            end
+        end
+
+        -- Auto-clear cursor overflow (`active_item`) from full-inventory crafting.
+        if active_item then
+            if t >= (combat_rl.active_clear_cd or 0) then
+                if ((not head and active_item.prefab == "footballhat") or (not body and active_item.prefab == "armorwood"))
+                    and G.RPC.EquipActiveItem then
+                    G.SendRPCToServer(G.RPC.EquipActiveItem)
+                elseif G.RPC.ReturnActiveItem then
+                    G.SendRPCToServer(G.RPC.ReturnActiveItem)
+                end
+                combat_rl.active_clear_cd = t + 0.30
+            end
+            crl_apply_move(player, px, pz, tonumber(resp.move) or 0, tonumber(resp.move_dx) or 0, tonumber(resp.move_dz) or 0, req_id)
+            return
+        end
+
+        -- Finish 2-step TOSS_TORCH once torch equips into HANDS.
+        if combat_rl.pending_toss then
+            local pt = combat_rl.pending_toss
+            if t > pt.expire then
+                if pt.prev_hands and combat_weapon_restore[pt.prev_hands] and (not hands or hands.prefab == "torch") then
+                    combat_rl.restore_hands = {prefab = pt.prev_hands, after = t, toss_confirm_by = t, attempts = 0}
+                end
+                combat_rl.pending_toss = nil
+            elseif hands and hands.prefab == "torch" and not busy and G.ACTIONS.TOSS then
+                if combat_rl.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); combat_rl.last_move = 0 end
+                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, pt.x, pt.z, nil, nil, true, 0, nil, nil, nil, false)
+                if pt.prev_hands and combat_weapon_restore[pt.prev_hands] then
+                    combat_rl.restore_hands = {prefab = pt.prev_hands, after = t + 0.25, toss_confirm_by = t + 0.55, attempts = 0}
+                end
+                combat_rl.pending_toss = nil
+                crl_clear_pursuit()
+                return
+            else
+                return
+            end
+        end
+
+        local move = tonumber(resp.move) or 0
+        local dx = tonumber(resp.move_dx) or 0
+        local dz = tonumber(resp.move_dz) or 0
+        local verb = tonumber(resp.verb) or 0
+        combat_rl.last_verb = verb
+
+        -- Clear completed ground pickup pursuit (verbs 9=GEAR, 13=LANTERN, 15=TORCH).
+        if combat_rl.pursuing and (combat_rl.pursuing_verb == 9 or combat_rl.pursuing_verb == 13 or combat_rl.pursuing_verb == 15) then
+            local ptgt = combat_rl.pursuing_target
+            local pverb = combat_rl.pursuing_verb
+            local completed = (not ptgt or not ptgt:IsValid() or ptgt:HasTag("INLIMBO"))
+            local stalled = combat_rl.pursuing_deadline and t >= combat_rl.pursuing_deadline and not busy
+            if (completed and not busy) or stalled then
+                if stalled and not completed then
+                    combat_rl.verb_cd[pverb] = math.max(combat_rl.verb_cd[pverb] or 0, t + 1.0)
+                    G.SendRPCToServer(G.RPC.StopWalking)
+                    if G.ACTIONS.WALKTO then
+                        G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+                    end
+                end
+                crl_clear_pursuit()
+            end
+        end
+
+        -- Restore previous weapon/lantern into HANDS after 2-step TOSS_TORCH; gate ATTACK until confirmed!
+        local function crl_try_restore_hands(gate_attacks)
+            if not combat_rl.restore_hands then return false end
+            local rh = combat_rl.restore_hands
+            local is_attack = gate_attacks and verb >= 24 and verb <= 39
+            local awaiting = (not hands) or (hands.prefab == "torch")
+            local it = awaiting and rl_find_inv_item(player, rh.prefab, false, rh.prefab == "lantern") or nil
+            local exhausted = (rh.attempts or 0) >= 4 and t >= (rh.retry_at or 0)
+            local overrides_hand = (verb == 1 or verb == 2 or verb == 3 or verb == 4 or verb == 5 or verb == 10 or verb == 11)
+            if exhausted or (not awaiting) or overrides_hand or (awaiting and not it) then
+                combat_rl.restore_hands = nil
+                return false
+            end
+            local ground_pursuit = combat_rl.pursuing
+                and (combat_rl.pursuing_verb == 9 or combat_rl.pursuing_verb == 13 or combat_rl.pursuing_verb == 15 or combat_rl.pursuing_verb == 16)
+            if ground_pursuit or player:HasTag("attack") or (combat_rl.action_hold_until and t < combat_rl.action_hold_until) then
+                return is_attack and awaiting
+            end
+            local ready = (not hands and t >= rh.after) or (hands and hands.prefab == "torch" and t >= math.max(rh.after, rh.toss_confirm_by or 0))
+            if ready and not busy and not active_item and it and G.ACTIONS.EQUIP and t >= (rh.retry_at or 0) then
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                rh.attempts = (rh.attempts or 0) + 1
+                rh.retry_at = t + 0.25
+            end
+            return is_attack and awaiting
+        end
+
+        -- Drop stale pre-dispatch pipelined replies.
+        if req_id and combat_rl.move_hold_req_id and req_id <= combat_rl.move_hold_req_id then return end
+
+        if verb == 0 or (verb >= 24 and verb <= 39) then
+            if crl_try_restore_hands(true) then return end
+        end
+
+        if verb == 0 then
+            if move == 0 and combat_rl.pursuing and combat_rl.pursuing_verb == 16 then return end
+            crl_apply_move(player, px, pz, move, dx, dz, req_id)
+            return
+        end
+
+        -- Instant 0-tick equip/unequip/detach verbs (1..8, 10, 11) execute alongside movement.
+        if (verb >= 1 and verb <= 8) or verb == 10 or verb == 11 then
+            crl_apply_move(player, px, pz, move, dx, dz, req_id)
+            if active_item or busy then return end
+            if verb == 1 and (not hands or hands.prefab ~= "hambat") and crl_verb_ready(1, 0.25) then
+                local it = combat_find_inv_best(player, {hambat = 1}, false, 0)
+                if it and G.ACTIONS.EQUIP then combat_rl.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 2 and (not hands or hands.prefab ~= "spear") and crl_verb_ready(2, 0.25) then
+                local it = combat_find_inv_best(player, {spear = 1}, false, 0.001)
+                if it and G.ACTIONS.EQUIP then combat_rl.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 3 and (not hands or (hands.prefab ~= "axe" and hands.prefab ~= "goldenaxe")) and crl_verb_ready(3, 0.25) then
+                local it = combat_find_inv_best(player, {goldenaxe = 2, axe = 1}, false, 0.001)
+                if it and G.ACTIONS.EQUIP then combat_rl.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 4 and (not hands or (hands.prefab ~= "pickaxe" and hands.prefab ~= "goldenpickaxe")) and crl_verb_ready(4, 0.25) then
+                local it = combat_find_inv_best(player, {goldenpickaxe = 2, pickaxe = 1}, false, 0.001)
+                if it and G.ACTIONS.EQUIP then combat_rl.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 5 and hands and crl_verb_ready(5, 0.25) then
+                if G.ACTIONS.UNEQUIP then combat_rl.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.UNEQUIP.code, hands) end
+            elseif verb == 6 and (not head or (head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow")) and crl_verb_ready(6, 0.25) then
+                local it = combat_find_inv_best(player, {footballhat = 1}, false, 0.001)
+                if it and G.ACTIONS.EQUIP then G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 7 and crl_verb_ready(7, 0.25) then
+                local it = combat_find_inv_best(player, {armorwood = 1}, false, 0.001)
+                if it and G.ACTIONS.EQUIP then
+                    if body and (body.prefab == "backpack" or body.prefab == "piggyback" or body.prefab == "krampus_sack" or body.prefab == "icepack" or body.prefab == "seedpouch" or body.prefab == "spicepack") then
+                        combat_rl.displaced_backpack_id = tostring(body.GUID)
+                    end
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                end
+            elseif verb == 8 and head and (head.prefab == "slurper" or head.prefab == "bat_boss" or head.prefab == "bat_boss_shadow") and crl_verb_ready(8, 0.25) then
+                -- Build 768999: Slurper UNEQUIP is 0-tick instant!
+                if head.prefab == "slurper" and G.ACTIONS.UNEQUIP then
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.UNEQUIP.code, head)
+                elseif G.ACTIONS.UNEQUIP then
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.UNEQUIP.code, head)
+                elseif G.RPC.DropItemFromInvTile then
+                    G.SendRPCToServer(G.RPC.DropItemFromInvTile, head, false)
+                end
+            elseif verb == 10 and (not hands or hands.prefab ~= "lantern") and crl_verb_ready(10, 0.25) then
+                local it = combat_find_inv_best(player, {lantern = 1}, false, 0.001)
+                if it and G.ACTIONS.EQUIP then combat_rl.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            elseif verb == 11 and (not hands or hands.prefab ~= "torch") and crl_verb_ready(11, 0.25) then
+                local it = combat_find_inv_best(player, {torch = 1}, false, 0.001)
+                if it and G.ACTIONS.EQUIP then combat_rl.restore_hands = nil; G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it) end
+            end
+            return
+        end
+
+        local function can_see(e) return not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, e) == true end
+
+        -- Pointer ATTACK(slot_k): verbs 24..39 -> exact GUID from resp.target_id (or cached slot GUID).
+        if verb >= 24 and verb <= 39 then
+            if combat_rl.mode == "evade_and_escape" then
+                crl_apply_move(player, px, pz, move, dx, dz, req_id)
+                return
+            end
+            local slot_idx = verb - 23 -- 1..16
+            local tid = (type(resp.target_id) == "string" or type(resp.target_id) == "number") and tostring(resp.target_id) or combat_rl.last_slot_guids[slot_idx]
+            local target = tid and G.Ents[tonumber(tid)] or nil
+            if target and target:IsValid() and target.Transform and target.prefab ~= "minotaur"
+                and not target:HasTag("INLIMBO") and not target:HasTag("isdead") and not target:HasTag("noattack")
+                and not target:HasTag("invisible") and can_see(target) then
+                local tx, _, tz = target.Transform:GetWorldPosition()
+                local dist2 = (tx - px)^2 + (tz - pz)^2
+                local pr = target.prefab
+                local phys_r = (target.GetPhysicsRadius and target:GetPhysicsRadius(0.5)) or 0.5
+                local melee_r = 2.0 + phys_r + 0.5
+                local can_chain = player:HasTag("attack") and dist2 <= melee_r * melee_r
+                if busy and not can_chain then return end
+                local is_neutral = combat_neutral_force[pr]
+                    or (pr == "pigman" and not target:HasTag("werepig") and not target:HasTag("monster"))
+                    or (pr == "monkey" and not target:HasTag("nightmare"))
+                local force_atk = is_neutral == true
+                if combat_rl.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); combat_rl.last_move = 0 end
+                if can_chain then
+                    G.SendRPCToServer(G.RPC.AttackButton, target, force_atk, nil, false, true)
+                elseif combat_rl.pursuing_id ~= target.GUID or not player:HasTag("moving") or t >= (combat_rl.atk_retry or 0) then
+                    G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.ATTACK.code, tx, tz, target, true, force_atk and 2 or 0, not force_atk, nil, nil, false)
+                    combat_rl.atk_retry = t + 0.35
+                end
+                if combat_rl.tracked_mobs[tostring(target.GUID)] then
+                    combat_rl.tracked_mobs[tostring(target.GUID)].was_attacked = true
+                end
+                crl_clear_pursuit()
+                combat_rl.pursuing = true
+                combat_rl.pursuing_id = target.GUID
+                combat_rl.pursuing_verb = verb
+                combat_rl.pursuing_target = target
+            else
+                crl_apply_move(player, px, pz, move, dx, dz, req_id)
+            end
+            return
+        end
+
+        if verb == 16 and combat_rl.pending_refuel then return end
+        if (verb == 9 or verb == 13 or verb == 15) and combat_rl.pursuing and combat_rl.pursuing_verb == verb
+            and t < (combat_rl.verb_cd[verb] or 0) then return end
+
+        local dispatched_non_loco = false
+        local function crl_commit_non_loco(keep_walk)
+            dispatched_non_loco = true
+            crl_release_attack()
+            if combat_rl.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); combat_rl.last_move = 0 end
+            if not keep_walk and combat_rl.pursuing and G.ACTIONS.WALKTO then
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.WALKTO.code, px, pz, nil, true, 0, nil, nil, nil, false)
+            end
+            crl_clear_pursuit()
+        end
+
+        if verb == 9 and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[9] or 0) then
+            local gear = rl_find_nearest(px, pz, 3.5, function(e)
+                return (combat_gear_prefabs[e.prefab] or (e:HasTag("inventoryitem") and e.prefab ~= "lantern" and e.prefab ~= "torch"))
+                    and can_see(e)
+            end)
+            if gear and G.ACTIONS.PICKUP then
+                local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 9 and combat_rl.pursuing_id == gear.GUID
+                local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
+                crl_verb_ready(9, 0.35)
+                crl_commit_non_loco(same_retry)
+                local ex, _, ez = gear.Transform:GetWorldPosition()
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gear, true, 0, nil, nil, nil, false)
+                combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gear.GUID, 9, gear
+                combat_rl.pursuing_deadline = prev_dl or (t + 2.5)
+                combat_rl.move_hold_req_id = combat_rl.req_id
+            end
+        elseif verb == 12 and not busy and not active_item and t >= (combat_rl.verb_cd[12] or 0) then
+            local it = rl_find_inv_item(player, "lantern", true, true)
+            if it then
+                crl_verb_ready(12, 0.35)
+                crl_commit_non_loco(false)
+                combat_rl.ground_lantern_id = tostring(it.GUID)
+                if combat_rl.restore_hands then
+                    if combat_rl.restore_hands.prefab == "lantern" then combat_rl.restore_hands = nil
+                    else combat_rl.restore_hands.after = math.max(combat_rl.restore_hands.after, t + 0.25) end
+                end
+                combat_rl.move_hold_req_id = combat_rl.req_id
+                G.SendRPCToServer(G.RPC.DropItemFromInvTile, it, false)
+            end
+        elseif verb == 13 and not busy and t >= (combat_rl.verb_cd[13] or 0) then
+            local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
+            if gl and G.ACTIONS.PICKUP then
+                local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 13 and combat_rl.pursuing_id == gl.GUID
+                local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
+                crl_verb_ready(13, 0.35)
+                crl_commit_non_loco(same_retry)
+                local ex, _, ez = gl.Transform:GetWorldPosition()
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gl, true, 0, nil, nil, nil, false)
+                combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gl.GUID, 13, gl
+                combat_rl.pursuing_deadline = prev_dl or (t + 2.5)
+                combat_rl.move_hold_req_id = combat_rl.req_id
+            end
+        elseif verb == 14 and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[14] or 0) then
+            local ux, uz, dist = dx, dz, 4.0
+            if move <= 0 or (ux * ux + uz * uz) < 0.01 then
+                local rot_rad = -math.rad(player.Transform:GetRotation() or 0)
+                ux, uz, dist = math.cos(rot_rad), math.sin(rot_rad), 1.5
+            end
+            local map = G.TheWorld and G.TheWorld.Map
+            local tx, tz = px + ux * dist, pz + uz * dist
+            if map and map.IsPassableAtPoint then
+                for _, scale in ipairs({1.0, 0.75, 0.5, 0.25, 0.0}) do
+                    local cx, cz = px + ux * dist * scale, pz + uz * dist * scale
+                    if map:IsPassableAtPoint(cx, 0, cz) then tx, tz = cx, cz; break end
+                end
+            end
+            if hands and hands.prefab == "torch" and G.ACTIONS.TOSS then
+                crl_verb_ready(14, 0.50)
+                crl_commit_non_loco(false)
+                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, tx, tz, nil, nil, true, 0, nil, nil, nil, false)
+                if combat_rl.restore_hands then
+                    combat_rl.restore_hands.after = math.max(combat_rl.restore_hands.after, t + 0.25)
+                end
+            else
+                local torch_item = rl_find_inv_item(player, "torch", false, true)
+                if torch_item and G.ACTIONS.EQUIP then
+                    local prev_prefab = (hands and hands.prefab) or (combat_rl.restore_hands and combat_rl.restore_hands.prefab) or nil
+                    crl_verb_ready(14, 0.50)
+                    crl_commit_non_loco(false)
+                    combat_rl.restore_hands = nil
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, torch_item)
+                    combat_rl.pending_toss = {x = tx, z = tz, expire = t + 0.9, prev_hands = prev_prefab}
+                end
+            end
+        elseif verb == 15 and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[15] or 0) then
+            local gt = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "torch" and not e:HasTag("FX") and can_see(e) end)
+            if gt and G.ACTIONS.PICKUP then
+                local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 15 and combat_rl.pursuing_id == gt.GUID
+                local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
+                crl_verb_ready(15, 0.35)
+                crl_commit_non_loco(same_retry)
+                local ex, _, ez = gt.Transform:GetWorldPosition()
+                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gt, true, 0, nil, nil, nil, false)
+                combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gt.GUID, 15, gt
+                combat_rl.pursuing_deadline = prev_dl or (t + 2.5)
+                combat_rl.move_hold_req_id = combat_rl.req_id
+            end
+        elseif verb == 16 and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[16] or 0) then
+            local stale_refuel = req_id and combat_rl.refuel_completed_req_id and req_id <= combat_rl.refuel_completed_req_id
+            local bulb = (not stale_refuel) and rl_find_inv_item(player, "lightbulb", false, false) or nil
+            local bulb_wet = bulb and ((bulb.GetIsWet and bulb:GetIsWet() == true) or (bulb.HasTag and bulb:HasTag("wet") == true)) or false
+            local refuel_act = (bulb_wet and G.ACTIONS.ADDWETFUEL) or G.ACTIONS.ADDFUEL
+            if bulb and refuel_act then
+                local lamp = rl_find_inv_item(player, "lantern", true, false)
+                local lamp_pct0 = lamp and combat_item_pct(lamp) or nil
+                if lamp and G.RPC.ControllerUseItemOnItemFromInvTile and (lamp_pct0 == nil or lamp_pct0 < 0.995) then
+                    crl_verb_ready(16, 0.25)
+                    crl_commit_non_loco(false)
+                    combat_rl.pending_refuel = {kind = "carried", target = lamp, pct0 = lamp_pct0, deadline = t + 1.0}
+                    G.SendRPCToServer(G.RPC.ControllerUseItemOnItemFromInvTile, refuel_act.code, lamp, bulb)
+                    combat_rl.move_hold_req_id = combat_rl.req_id
+                    combat_rl.action_hold_until = t + 0.30
+                else
+                    local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
+                    if gl and G.RPC.ControllerUseItemOnSceneFromInvTile then
+                        local gl_r = lantern_light_radius(gl)
+                        local gl_pct = (gl_r - 3) / 2
+                        if gl_r > 0.5 and gl_pct >= 0.015 and gl_pct < 0.995 then
+                            crl_verb_ready(16, 0.25)
+                            crl_commit_non_loco(false)
+                            G.SendRPCToServer(G.RPC.ControllerUseItemOnSceneFromInvTile, refuel_act.code, bulb, gl)
+                            combat_rl.pending_refuel = {kind = "ground", target = gl, r0 = gl_r, deadline = t + 2.5}
+                            combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gl.GUID, 16, gl
+                            combat_rl.pursuing_deadline = t + 2.5
+                            combat_rl.move_hold_req_id = combat_rl.req_id
+                        end
+                    end
+                end
+            end
+        elseif verb == 17 and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[17] or 0) then
+            local it = combat_find_inv_best(player, combat_glow_foods, false, 0.20)
+            if it and G.ACTIONS.EAT then
+                crl_verb_ready(17, 0.45)
+                crl_commit_non_loco(false)
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
+                combat_rl.move_hold_req_id = combat_rl.req_id
+                combat_rl.action_hold_until = t + 0.30
+            end
+        elseif verb == 18 and combat_rl.allow_heal and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[18] or 0) then
+            -- Strictly excludes blue_cap_cooked (-3 HP)!
+            local it = combat_find_inv_best(player, combat_quick_heals, false, 0.20)
+            if it and G.ACTIONS.EAT then
+                crl_verb_ready(18, 0.45)
+                crl_commit_non_loco(false)
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
+                combat_rl.move_hold_req_id = combat_rl.req_id
+                combat_rl.action_hold_until = t + 0.30
+            end
+        elseif verb == 19 and combat_rl.allow_heal and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[19] or 0) then
+            local it = combat_find_inv_best(player, combat_meat_heals, false, 0.20)
+            if it and G.ACTIONS.EAT then
+                crl_verb_ready(19, 0.65)
+                crl_commit_non_loco(false)
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
+                combat_rl.move_hold_req_id = combat_rl.req_id
+                combat_rl.action_hold_until = t + 0.45
+            end
+        elseif verb == 20 and combat_rl.allow_panflute and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[20] or 0) then
+            local it = combat_find_inv_best(player, {panflute = 1}, false, 0.05)
+            if it and G.ACTIONS.PLAY then
+                crl_verb_ready(20, 1.2)
+                crl_commit_non_loco(false)
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.PLAY.code, it)
+                combat_rl.move_hold_req_id = combat_rl.req_id
+                combat_rl.action_hold_until = t + 0.60
+            end
+        elseif (verb == 21 or verb == 22 or verb == 23) and combat_rl.allow_craft and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[verb] or 0) then
+            local builder = player.replica and player.replica.builder
+            if builder and not (builder.IsBusy and builder:IsBusy()) and G.AllRecipes then
+                local inv_ok, inv_data = pcall(inventory)
+                local counts = (inv_ok and inv_data and inv_data.counts) or {}
+                local rec_to_make = nil
+                if verb == 21 and (counts.cutgrass or 0) >= 2 and (counts.twigs or 0) >= 2 and G.AllRecipes.torch then
+                    rec_to_make = G.AllRecipes.torch
+                elseif verb == 22 and (counts.pigskin or 0) >= 1 then
+                    if (counts.rope or 0) >= 1 and G.AllRecipes.footballhat then rec_to_make = G.AllRecipes.footballhat
+                    elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make = G.AllRecipes.rope end
+                elseif verb == 23 and (counts.log or 0) >= 8 then
+                    if (counts.rope or 0) >= 2 and G.AllRecipes.armorwood then rec_to_make = G.AllRecipes.armorwood
+                    elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make = G.AllRecipes.rope end
+                end
+                if rec_to_make and rec_to_make.rpc_id ~= nil then
+                    crl_verb_ready(verb, 0.60)
+                    crl_commit_non_loco(false)
+                    G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, rec_to_make.rpc_id)
+                    combat_rl.move_hold_req_id = combat_rl.req_id
+                    combat_rl.action_hold_until = t + 0.35
+                end
+            end
+        end
+
+        if dispatched_non_loco then
+            if combat_rl.restore_hands and verb ~= 12 and verb ~= 14 then
+                combat_rl.restore_hands.after = math.max(combat_rl.restore_hands.after, t + 0.15)
+            end
+        else
+            crl_try_restore_hands(false)
+        end
+    end
+
+    local function combat_rl_tick()
+        if not combat_rl.active then return end
+        local lc = lifecycle()
+        if lc ~= "in_game" then
+            if lc == "ghost" then
+                crl_finish_encounter("death", "player_died")
+            else
+                combat_rl.last_move, combat_rl.pursuing, combat_rl.pending_toss = 0, false, nil
+            end
+            return
+        end
+        if rl_policy.active or (combat and combat.encounter) then return end
+        if active and active.id ~= combat_rl.job_id and active.id ~= combat_rl.suspended_command_id then return end
+        if G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
+        local t = now()
+        if (combat_rl.last_move ~= 0 or combat_rl.pursuing or combat_rl.pending_toss ~= nil)
+            and combat_rl.last_ok_at and (t - combat_rl.last_ok_at) >= 1.0 then
+            crl_release_movement()
+        end
+        if combat_rl.inflight_count >= 2 and combat_rl.inflight_at and (t - combat_rl.inflight_at) < 1.5 then return end
+        if combat_rl.inflight_at and (t - combat_rl.inflight_at) >= 1.5 then combat_rl.inflight_count = 0 end
+        local rpcs = combat_rl.rpcs
+        combat_rl.rpcs = {}
+        combat_rl.step = combat_rl.step + 1
+        local frame = build_combat_frame(lc, rpcs, combat_rl.step)
+        if not frame then return end
+        combat_rl.last_frame = frame
+        if crl_check_handoff(frame, nil) then return end
+        local ok, payload = pcall(json.encode_compliant, frame)
+        if not ok or not payload then return end
+        combat_rl.req_id = combat_rl.req_id + 1
+        local my_id = combat_rl.req_id
+        local my_gen = combat_rl.gen
+        local sent_at = t
+        combat_rl.inflight_count = combat_rl.inflight_count + 1
+        combat_rl.inflight_at = t
+        G.TheSim:QueryServer(combat_rl.url, function(body, success, status)
+            if my_gen ~= combat_rl.gen then return end
+            combat_rl.inflight_count = math.max(0, combat_rl.inflight_count - 1)
+            if not combat_rl.active or my_id <= combat_rl.last_applied then return end
+            local reply_t = now()
+            if (reply_t - sent_at) >= 1.0 then
+                combat_rl.fail_streak = (combat_rl.fail_streak or 0) + 1
+                crl_release_movement()
+                return
+            end
+            if not success or status ~= 200 then
+                combat_rl.fail_streak = (combat_rl.fail_streak or 0) + 1
+                if combat_rl.fail_streak >= 2 or (combat_rl.last_ok_at and (reply_t - combat_rl.last_ok_at) >= 0.75) then
+                    crl_release_movement()
+                end
+                return
+            end
+            local dok, resp = pcall(json.decode, body)
+            if not dok or type(resp) ~= "table" then
+                combat_rl.fail_streak = (combat_rl.fail_streak or 0) + 1
+                if combat_rl.fail_streak >= 2 or (combat_rl.last_ok_at and (reply_t - combat_rl.last_ok_at) >= 0.75) then
+                    crl_release_movement()
+                end
+                return
+            end
+            if resp.ok == true and resp.active == true then
+                combat_rl.fail_streak = 0
+                combat_rl.last_ok_at = reply_t
+            end
+            combat_rl.last_applied = my_id
+            if resp.handoff_ready == true then
+                pcall(crl_check_handoff, combat_rl.last_frame, resp)
+                return
+            end
+            pcall(combat_rl_execute, resp, my_id)
+        end, "POST", payload)
+    end
+
+    local function crl_start_loop(cfg)
+        if combat_rl.active then crl_release_movement(true) end
+        combat_rl.gen = (combat_rl.gen or 0) + 1
+        combat_rl.active = true
+        combat_rl.encounter_active = true
+        combat_rl.mode = cfg.mode or "defend_only"
+        combat_rl.target_ids = {}
+        combat_rl.target_set = {}
+        for _, tid in ipairs(cfg.target_ids or {}) do
+            local s = tostring(tid)
+            combat_rl.target_ids[#combat_rl.target_ids + 1] = s
+            combat_rl.target_set[s] = true
+        end
+        combat_rl.flee_dx = tonumber(cfg.flee_dx) or 0
+        combat_rl.flee_dz = tonumber(cfg.flee_dz) or 0
+        combat_rl.has_flee_bearing = cfg.has_flee_bearing == true
+        combat_rl.allow_heal = cfg.allow_heal ~= false
+        combat_rl.allow_craft = cfg.allow_craft ~= false
+        combat_rl.allow_panflute = cfg.allow_panflute ~= false
+        combat_rl.preserve_backpack = cfg.preserve_backpack ~= false
+        combat_rl.timeout_seconds = tonumber(cfg.timeout_seconds) or 180
+        combat_rl.url = cfg.url or combat_rl.url or "http://127.0.0.1:8769/act"
+        combat_rl.hz = math.min(20, math.max(5, tonumber(cfg.hz) or combat_rl.hz or 10))
+        combat_rl.activation_id = cfg.activation_id
+        combat_rl.ambush_triggered = cfg.ambush_triggered == true
+        combat_rl.job_id = cfg.job_id
+        combat_rl.suspended_command_id = cfg.suspended_command_id
+        combat_rl.revoked_activation_id = nil
+        combat_rl.revoked_reason = nil
+        local t = now()
+        combat_rl.started_at = t
+        combat_rl.last_ok_at = t
+        combat_rl.inflight_count = 0
+        combat_rl.req_id = 0
+        combat_rl.last_applied = 0
+        combat_rl.fail_streak = 0
+        combat_rl.step = 0
+        combat_rl.last_move = 0
+        combat_rl.last_verb = 0
+        combat_rl.pursuing = false
+        combat_rl.pursuing_id = nil
+        combat_rl.pursuing_verb = nil
+        combat_rl.pursuing_target = nil
+        combat_rl.pursuing_deadline = nil
+        combat_rl.pending_refuel = nil
+        combat_rl.refuel_completed_req_id = nil
+        combat_rl.move_hold_req_id = nil
+        combat_rl.pending_toss = nil
+        combat_rl.restore_hands = nil
+        combat_rl.action_hold_until = 0
+        combat_rl.active_clear_cd = 0
+        combat_rl.verb_cd = {}
+        combat_rl.rpcs = {}
+        combat_rl.tracked_mobs = {}
+        combat_rl.kills_observed = {}
+        combat_rl.kills_set = {}
+        combat_rl.last_slot_guids = {}
+        combat_rl.displaced_backpack_id = nil
+        combat_rl.ground_lantern_id = nil
+        combat_rl.ground_torch_ids = {}
+        combat_rl.dropped_gear = {}
+        combat_rl.clear_since = nil
+        local player = G.ThePlayer
+        local hp0 = player and player:IsValid() and player.replica and player.replica.health
+            and player.replica.health:GetCurrent() or nil
+        combat_rl.health_before = hp0
+        combat_rl.last_hp = hp0
+        combat_rl.damage_taken = 0
+        install_rpc_hook()
+        if combat_rl.task then combat_rl.task:Cancel(); combat_rl.task = nil end
+        if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
+            combat_rl.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / combat_rl.hz, function()
+                pcall(combat_rl_tick)
+            end)
+        end
+        sync_combat_loop()
+    end
+
+    -- Thin client-side ambush trigger: engages defend_only locally when armed in RL mode
+    -- and an attacking mob targets Wilson while MCP is idle or briefly disconnected.
+    function combat_rl.check_ambush()
+        if combat_rl.backend ~= "rl" or not combat_rl.ambush_armed or combat_rl.active then return false end
+        if rl_policy.active or (combat and combat.encounter) or lifecycle() ~= "in_game" then return false end
+        if combat_rl.revoked_activation_id ~= nil then return false end
+        local player = G.ThePlayer
+        if not player or not player:IsValid() or not player.Transform then return false end
+        local ctrl = player.components and player.components.playercontroller
+        if ctrl and ctrl.IsEnabled and not ctrl:IsEnabled() then return false end
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local ambush_target = nil
+        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 10.5)) do
+            if ent and ent:IsValid() and ent ~= player and ent.Transform and ent.prefab ~= "minotaur"
+                and ent.prefab ~= "butterfly" and ent.prefab ~= "mole"
+                and not ent:HasTag("INLIMBO") and not ent:HasTag("player") and not ent:HasTag("isdead")
+                and not ent:HasTag("invisible") and not ent:HasTag("sleeping") then
+                local mc = ent.replica and ent.replica.combat
+                local targeting = mc and mc.GetTarget and mc:GetTarget() == player
+                if targeting and (ent:HasTag("attack") or ent:HasTag("hostile") or combat_aggressive_prefabs[ent.prefab] or ent:HasTag("werepig") or ent:HasTag("monster")) then
+                    ambush_target = ent
+                    break
+                end
+            end
+        end
+        if not ambush_target then return false end
+        local suspended_id = nil
+        if active and active.verb ~= "attack" then
+            suspended_id = active.id
+            pcall(stop_player)
+        end
+        crl_start_loop({
+            mode = "defend_only",
+            target_ids = {},
+            allow_heal = combat_rl.allow_heal,
+            allow_craft = combat_rl.allow_craft,
+            allow_panflute = combat_rl.allow_panflute,
+            preserve_backpack = combat_rl.preserve_backpack,
+            timeout_seconds = 90,
+            url = combat_rl.url,
+            hz = combat_rl.hz,
+            activation_id = "ambush:" .. tostring((combat_rl.gen or 0) + 1),
+            ambush_triggered = true,
+            suspended_command_id = suspended_id,
+        })
+        return true
+    end
+
+    function combat_rl.start_for_job(job, target, args)
+        local port = tonumber(args and args.port) or 8769
+        local url = "http://127.0.0.1:" .. tostring(math.floor(port)) .. "/act"
+        combat_rl.backend = "rl"
+        local job_mode = (args and (args.mode == "engage_target" or args.mode == "clear_hostiles" or args.mode == "defend_only"))
+            and args.mode or "engage_target"
+        local job_targets = {}
+        if args and type(args.target_ids) == "table" and #args.target_ids > 0 then
+            for _, tid in ipairs(args.target_ids) do
+                job_targets[#job_targets + 1] = tostring(tid)
+            end
+        else
+            job_targets[1] = tostring(target.GUID)
+        end
+        crl_start_loop({
+            mode = job_mode,
+            target_ids = job_targets,
+            allow_heal = args and args.allow_heal,
+            allow_craft = args and args.allow_craft,
+            allow_panflute = args and args.allow_panflute,
+            preserve_backpack = true,
+            timeout_seconds = 180,
+            url = url,
+            hz = tonumber(args and args.hz) or combat_rl.hz or 10,
+            activation_id = "job:" .. tostring(job.id),
+            ambush_triggered = false,
+            job_id = job.id,
+        })
+    end
+
+    function combat_rl.stop(reason, keep_receipt)
+        if combat_rl.task then combat_rl.task:Cancel(); combat_rl.task = nil end
+        local was_active = combat_rl.active
+        if was_active and not keep_receipt and reason ~= "disconnected" then
+            combat_rl.last_receipt = crl_build_receipt("cancelled", reason or "stopped")
+        end
+        combat_rl.gen = (combat_rl.gen or 0) + 1
+        combat_rl.active = false
+        combat_rl.encounter_active = false
+        combat_rl.activation_id = nil
+        combat_rl.job_id = nil
+        combat_rl.suspended_command_id = nil
+        combat_rl.ambush_triggered = false
+        combat_rl.inflight_count = 0
+        combat_rl.fail_streak = 0
+        combat_rl.refuel_completed_req_id = nil
+        combat_rl.move_hold_req_id = nil
+        combat_rl.action_hold_until = 0
+        combat_rl.pending_refuel = nil
+        combat_rl.rpcs = {}
+        combat_rl.clear_since = nil
+        if was_active and reason ~= "disconnected" then
+            crl_release_movement(true)
+        else
+            combat_rl.last_move = 0
+            crl_clear_pursuit()
+            combat_rl.pending_toss = nil
+            combat_rl.restore_hands = nil
+        end
+        sync_combat_loop()
+    end
+
+    function combat_rl.revoke(reason)
+        if not combat_rl.active and not combat_rl.ambush_armed then return end
+        local act_id = combat_rl.activation_id or ("local:" .. tostring(combat_rl.gen))
+        local job_id = combat_rl.job_id
+        combat_rl.revoked_activation_id = act_id
+        combat_rl.revoked_reason = reason or "Manual gameplay input took control"
+        combat_rl.ambush_armed = false
+        if combat_rl.active then
+            combat_rl.last_receipt = crl_build_receipt("cancelled", combat_rl.revoked_reason)
+            combat_rl.stop("manual_takeover", true)
+            if job_id and active and active.id == job_id then
+                finish(job_id, "cancelled", combat_rl.last_receipt, combat_rl.revoked_reason)
+            end
+        end
+    end
+
+    function combat_rl.sync(cfg)
+        if type(cfg) ~= "table" then return end
+        if cfg.backend == "rl" or cfg.backend == "legacy" then
+            combat_rl.backend = cfg.backend
+        end
+        if type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil then
+            combat_rl.url = cfg.url
+        end
+        if tonumber(cfg.hz) then
+            combat_rl.hz = math.min(20, math.max(5, tonumber(cfg.hz)))
+        end
+        if cfg.allow_heal ~= nil then combat_rl.allow_heal = cfg.allow_heal == true end
+        if cfg.allow_craft ~= nil then combat_rl.allow_craft = cfg.allow_craft == true end
+        if cfg.allow_panflute ~= nil then combat_rl.allow_panflute = cfg.allow_panflute == true end
+        if cfg.preserve_backpack ~= nil then combat_rl.preserve_backpack = cfg.preserve_backpack == true end
+
+        local want_active = cfg.active == true and type(combat_rl.url) == "string"
+            and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
+        local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
+        if combat_rl.backend == "legacy" then
+            combat_rl.ambush_armed = false
+            if combat_rl.active or combat_rl.task then combat_rl.stop("backend_legacy") end
+            combat_rl.revoked_activation_id = nil
+            combat_rl.revoked_reason = nil
+            return
+        end
+        if not want_active then
+            -- Do not kill a locally-triggered ambush or job-owned combat_rl encounter when bridge has active=false.
+            if combat_rl.active and not combat_rl.ambush_triggered and not combat_rl.job_id then
+                combat_rl.stop("disabled")
+            end
+            if not combat_rl.active then
+                combat_rl.revoked_activation_id = nil
+                combat_rl.revoked_reason = nil
+                if cfg.ambush_armed ~= nil then
+                    combat_rl.ambush_armed = (cfg.ambush_armed == true)
+                end
+            end
+            sync_combat_loop()
+            return
+        end
+        if combat_rl.revoked_activation_id ~= nil then
+            if want_act_id == nil or want_act_id == combat_rl.revoked_activation_id then return end
+        end
+        if cfg.ambush_armed ~= nil then
+            combat_rl.ambush_armed = (cfg.ambush_armed == true)
+        end
+        local changed = (not combat_rl.active) or (combat_rl.activation_id ~= want_act_id) or (combat_rl.mode ~= (cfg.mode or "defend_only"))
+        if changed then
+            crl_start_loop({
+                mode = cfg.mode or "defend_only",
+                target_ids = cfg.target_ids,
+                flee_dx = cfg.flee_dx,
+                flee_dz = cfg.flee_dz,
+                has_flee_bearing = cfg.has_flee_bearing == true,
+                allow_heal = cfg.allow_heal,
+                allow_craft = cfg.allow_craft,
+                allow_panflute = cfg.allow_panflute,
+                preserve_backpack = cfg.preserve_backpack,
+                timeout_seconds = cfg.timeout_seconds,
+                url = combat_rl.url,
+                hz = combat_rl.hz,
+                activation_id = want_act_id,
+                ambush_triggered = false,
+            })
+        end
+    end
+
+    function combat_rl.snapshot()
+        return {
+            active = combat_rl.active == true,
+            backend = combat_rl.backend,
+            ambush_armed = combat_rl.ambush_armed == true,
+            ambush_triggered = combat_rl.ambush_triggered == true,
+            mode = combat_rl.mode,
+            activation_id = combat_rl.activation_id,
+            revoked_activation_id = combat_rl.revoked_activation_id,
+            revoked_reason = combat_rl.revoked_reason,
+            suspended_command_id = combat_rl.suspended_command_id,
+            step = combat_rl.step or 0,
+            encounter = combat_rl.active and {
+                active = true,
+                mode = combat_rl.mode,
+                ambush_triggered = combat_rl.ambush_triggered == true,
+                step = combat_rl.step or 0,
+                damage_taken = r2(combat_rl.damage_taken or 0),
+                kills_observed = combat_rl.kills_observed,
+                suspended_command_id = combat_rl.suspended_command_id,
+            } or {active = false},
+            last_receipt = combat_rl.last_receipt,
+        }
+    end
+
+    -- Expose internal combat frame builder for unit tests in sandbox if needed via combat_rl table.
+    combat_rl.build_frame = build_combat_frame
+    end)()
 end
 
 local function exchange()
@@ -5759,6 +7837,7 @@ local function exchange()
         if not travel_camera.permitted then travel_camera.run = nil end
         if response.demo_record ~= nil then pcall(demo_rec.sync, response.demo_record) end
         if response.rl_policy ~= nil then pcall(rl_policy.sync, response.rl_policy) end
+        if response.combat_mode ~= nil then pcall(combat_rl.sync, response.combat_mode) end
         combat:control(response.control)
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
@@ -5777,7 +7856,7 @@ local function exchange()
             local executed, message = pcall(execute, response.command)
             if not executed then
                 report_error(message)
-                if not combat.encounter then
+                if not combat.encounter and not combat_rl.active then
                     stop_player()
                     if active and active.id ~= response.command.id then finish(active.id, "failed", nil, tostring(message)) end
                 end
@@ -5800,7 +7879,7 @@ local function exchange()
         if generation == request_generation then performance = sample end
         if not processed then
             report_error("Bridge response handling failed: " .. tostring(message))
-            if active and not combat.encounter then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
+            if active and not combat.encounter and not combat_rl.active then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
         end
     end, "POST", payload)
     -- A long response with a short submit time means QueryServer returned
@@ -5873,7 +7952,10 @@ AddGamePostInit(function()
                 report_error("Viewer map update: " .. tostring(message))
             end
         end
-        local in_guardian = combat and combat.encounter and combat.encounter.prefab == "minotaur"
+        if combat_rl.backend == "rl" and combat_rl.ambush_armed and not combat_rl.active and combat_rl.check_ambush then
+            pcall(combat_rl.check_ambush)
+        end
+        local in_guardian = (combat and combat.encounter and combat.encounter.prefab == "minotaur") or combat_rl.active == true
         if not in_guardian and (combat.owner_id or combat.armed) and (not active or combat.encounter) and not emergency_light
             and lifecycle() == "in_game" and combat_world_phase() == "night" then
             local player = G.ThePlayer
@@ -5909,7 +7991,7 @@ AddGamePostInit(function()
         local ok, message = pcall(exchange)
         if not ok then
             report_error(message)
-            if active and not combat.encounter then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
+            if active and not combat.encounter and not combat_rl.active then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
         end
     end, 0.25)
 end)

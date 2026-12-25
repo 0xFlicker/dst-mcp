@@ -50,6 +50,17 @@ const cavePursuit = observation => observation.world?.shard === 'caves' && obser
 export const isCaveScout = goal => goal?.type === 'scout' && Object.hasOwn(caveScouts, goal.prefab);
 const provenSoloDefense = new Set(['crawlinghorror', 'terrorbeak', 'knight', 'bishop']);
 export const manageableMobs = new Set(['spider', 'spider_warrior', 'hound', 'firehound', 'icehound', 'pigman']);
+export const rlManageableMobs = new Set([
+  'spider', 'spider_warrior', 'spider_hider', 'spider_spitter', 'spider_dropper',
+  'tallbird', 'beefalo', 'pigman', 'pigguard',
+  'hound', 'firehound', 'icehound',
+  'merm', 'mermguard', 'bee', 'killerbee', 'frog', 'butterfly', 'mole', 'catcoon',
+  'bunnyman', 'slurtle', 'snurtle', 'worm', 'monkey',
+  'knight', 'knight_nightmare', 'bishop', 'bishop_nightmare', 'rook', 'rook_nightmare',
+  'crawlinghorror', 'crawlingnightmare', 'terrorbeak', 'nightmarebeak', 'ruinsnightmare',
+  'bat', 'slurper',
+]);
+const useRlCombat = memory => memory?.combat_backend === 'rl';
 const maxVisited = 512;
 const foodReserveHunger = 75;
 const preventiveFoodTrip = 32; // One native travel leg to the lookout and on to the food.
@@ -427,17 +438,24 @@ function threatReason(threat) {
   return `The direct approach passes within 10 units of observed ${threat.prefab ?? 'hostile creature'} at (${threat.x.toFixed(1)}, ${threat.z.toFixed(1)}); choose another route or clear the threat.`;
 }
 
-export function immediateThreat(observation) {
-  return actionableThreats(observation).find(target => manageableMobs.has(target.prefab) && target.attackable === true
-    && target.target_id != null && validPoint(target) && validPoint(observation.player)
-    && (target.targeting_player === true || distance(target, observation.player) <= 6));
+export function immediateThreat(observation, memory) {
+  const rl = useRlCombat(memory);
+  return actionableThreats(observation).find(target => {
+    if (target.attackable !== true || target.target_id == null || !validPoint(target) || !validPoint(observation.player)) return false;
+    if (target.prefab === 'minotaur') return false;
+    const override = memory?.mob_policy?.targets?.[String(target.target_id)] ?? memory?.mob_policy?.prefabs?.[target.prefab];
+    if (override === 'ignore' || override === 'safe') return false;
+    const allowed = rl ? rlManageableMobs.has(target.prefab) : manageableMobs.has(target.prefab);
+    return allowed && (target.targeting_player === true || distance(target, observation.player) <= 6);
+  });
 }
 
-function danger(observation, { retreat = false, hunt = false, combatTarget, caveScout = false } = {}) {
+function danger(observation, { retreat = false, hunt = false, combatTarget, caveScout = false, rlCombat = false } = {}) {
   const health = observation.player?.health;
   if (observation.lifecycle === 'ghost' || (Number.isFinite(health?.current) && health.current <= 0)) return 'The player must be alive.';
   if (retreat || observation.local_control?.passage) return null;
   const threat = actionableThreats(observation).find(entity => !isIdleFrog(entity) && !passageMobs.has(entity.prefab) && !manageableMobs.has(entity.prefab)
+    && !(rlCombat && rlManageableMobs.has(entity.prefab))
     && !(caveScout && isRuinsThreat(entity)) && (combatTarget == null || String(entity.target_id) !== String(combatTarget))
     && !(hunt && meatPrey.has(entity.prefab))
     && Number.isFinite(entity.distance) && entity.distance <= 8);
@@ -624,6 +642,7 @@ function createTravelMemory(observation, goal) {
 export function createSurvivalMemory(observation, goal, navigation, orders) {
   return {
     start_day: observation.world?.day, navigation, ...collectionOrders(orders),
+    ...(orders?.combat_backend ? { combat_backend: orders.combat_backend } : {}),
     pending_gathers: goal?.type === 'gather' ? [goal] : [],
     visited: validPoint(observation.player) ? [{ x: observation.player.x, z: observation.player.z }] : [],
     failed_targets: [], failed_moves: [], failures: {},
@@ -669,6 +688,11 @@ export function recordSurvivalResult(memory, action, observation) {
     structures: [...list(memory.structures)], exploration_steps: memory.exploration_steps ?? 0,
     placed_lights: list(memory.placed_lights).filter(torch =>
       !items(observation).some(item => String(item.item_id) === torch.target_id)),
+    ...(memory.dropped_gear ? {
+      dropped_gear: list(memory.dropped_gear).filter(gear =>
+        !items(observation).some(item => String(item.item_id) === String(gear.target_id))
+        && !(action.status === 'succeeded' && action.verb === 'harvest' && String(action.args?.target_id) === String(gear.target_id))),
+    } : {}),
     ...(memory.travel ? { travel: { ...memory.travel, waypoints: memory.travel.waypoints.map(point => ({ ...point })) } } : {}),
   };
   if (action.status === 'succeeded' && (action.verb === 'toss_torch' || action.verb === 'drop_light' && action.result?.prefab === 'lantern')
@@ -986,7 +1010,8 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (!observation.local_control?.passage && goal?.type !== 'retreat' && avoided) {
     return { ...planSurvivalStep(observation, { type: 'retreat' }, memory), emergency_escape: true };
   }
-  const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt', caveScout: isCaveScout(goal) && observation.world?.shard === 'caves' });
+  const rlCombat = useRlCombat(memory);
+  const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt', caveScout: isCaveScout(goal) && observation.world?.shard === 'caves', rlCombat });
   if (dangerReason) return blocked(dangerReason);
   if (observation.player.busy) return waiting('Waiting for the native action animation to finish.');
   if (!goal || !['gather', 'provision', 'craft', 'science_and_backpack', 'survive', 'travel', 'labyrinth', 'explore', 'find_poi', 'scout', 'retreat', 'recover', 'hunt', 'forage_near_stairs', 'prepare_cave_entry'].includes(goal.type)) return blocked('Unknown survival goal.');
@@ -1057,7 +1082,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     && workspaceLit(observation, pursuer) && observation.player.health?.current >= 60
     && equipped(observation).some(i => ['armorwood','footballhat'].includes(i.prefab) && i.percent > .35)
     && items(observation).some(i => ['axe','goldenaxe','spear','hambat'].includes(i.prefab) && i.percent !== 0);
-  const opponent = (soloDefense ? pursuer : null) ?? immediateThreat(observation)
+  const opponent = (soloDefense ? pursuer : null) ?? immediateThreat(observation, memory)
     ?? (goal.type === 'hunt' ? actionableThreats(observation).find(target => meatPrey.has(target.prefab)
       && target.targeting_player === true && target.attackable === true && validPoint(target)) : null);
   const ingredients = name => list(recipes[recipeName(name)]?.ingredients)
@@ -1172,6 +1197,23 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (canStrikeMole(observation, target)) {
       return command('attack', { target_id: targetId }, reason, { combat_target: targetId });
     }
+    // When RL combat backend is active, hand off general tactical combat (light, armor,
+    // weapons, healing, Pan Flute, kiting) directly to combat_rl on 127.0.0.1:8769.
+    // Ancient Guardian (minotaur) stays on its separate specialist server (port 8767).
+    if (rlCombat && target.prefab !== 'minotaur' && !['butterfly', 'mole'].includes(target.prefab)) {
+      const engaging = actionableThreats(observation).filter(t => t.prefab !== 'minotaur' && validPoint(t)
+        && distance(observation.player, t) <= 16 && (t.targeting_player === true || t.attacking === true));
+      const mode = engaging.length > 1 ? 'clear_hostiles'
+        : (opponent && String(opponent.target_id) === targetId && goal.type !== 'hunt') ? 'defend_only'
+        : 'engage_target';
+      const targetIds = mode === 'clear_hostiles'
+        ? [...new Set([targetId, ...engaging.map(t => String(t.target_id))])].slice(0, 16)
+        : [targetId];
+      return issue('attack', { target_id: targetId, backend: 'rl' }, reason, {
+        combat_target: targetId,
+        combat_mode: { mode, target_ids: targetIds },
+      });
+    }
     const weapons = target.prefab === 'mole' ? ['hambat','spear','axe','pickaxe'] : ['hambat','spear','axe','pickaxe','hammer'];
     const weapon = weapons.map(availableWorkTool).find(Boolean);
     if (!weapon) {
@@ -1238,6 +1280,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
       if (!torch) return blocked('Combat requires an escape, but no positive-fuel carried light is available for the night route.', extra);
       return command('equip', { item_id: String(torch.item_id) }, 'Use remaining torch fuel for the observed emergency escape.', extra);
     }
+    if (rlCombat && validPoint(observation.player) && validPoint(route)) {
+      const fdx = route.x - observation.player.x;
+      const fdz = route.z - observation.player.z;
+      const fnorm = Math.hypot(fdx, fdz);
+      if (fnorm > 1e-6) {
+        extra.combat_mode = { mode: 'evade_and_escape', flee_bearing: { x: fdx / fnorm, z: fdz / fnorm } };
+      }
+    }
     return issue('move_to', { x: route.x, z: route.z },
       `Escape the still-observed ${target.prefab} along an outward route; resume the objective after clearance.`,
       { ...extra, ...(route.retreat_route ? { retreat_route: route.retreat_route } : {}) });
@@ -1262,6 +1312,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (detours.length) return command('move_to', { x: detours[0].x, z: detours[0].z },
       `Go around observed ${threat.prefab} to continue the resource goal.`, { ...extra, detour: true });
     if (isIdleFrog(threat) && goal.type === 'travel') return waiting('Keep the waypoint while waiting for a clear flank around the frog.');
+    if (rlCombat && rlManageableMobs.has(threat.prefab) && threat.prefab !== 'minotaur' && threat.attackable === true) {
+      const override = memory.mob_policy?.targets?.[String(threat.target_id)] ?? memory.mob_policy?.prefabs?.[threat.prefab];
+      if (override !== 'ignore' && override !== 'safe') {
+        return engage(threat, `Clear the observed ${threat.prefab} blocking the required resource route via RL combat, then resume the goal.`);
+      }
+    }
     if (avoidedMobs.has(threat.prefab) || isSurfaceClockwork(observation, threat)) {
       return explore(`Avoid the observed ${threat.prefab} and find another approach.`, extra.deficits ?? []);
     }
@@ -2893,6 +2949,27 @@ function planSurvivalStep(observation, goal, memory = {}) {
       .sort((a, b) => Number(b.product === 'pigskin') - Number(a.product === 'pigskin'))[0];
     if (drop) return command('harvest', { target_id: String(drop.target_id) },
       `Collect the observed ${drop.product} from the hammer worksite.`);
+  }
+
+  if (memory.dropped_gear?.length && goal.type !== 'retreat' && !hungryForPackedFood && !opponent) {
+    const remainingGear = [];
+    for (const gear of list(memory.dropped_gear)) {
+      const gid = String(gear.target_id);
+      if (items(observation).some(item => String(item.item_id) === gid)) continue;
+      const ground = list(observation.targets).find(t => String(t.target_id) === gid && t.action === 'PICKUP');
+      if (ground && ground.approach?.reachable === true && !failedTargets.has(gid) && !routeThreat(ground)) {
+        return command('harvest', { target_id: gid }, `Recover dropped ${ground.prefab ?? gear.prefab ?? 'gear'} after combat handoff.`);
+      }
+      if (!ground && validPoint(gear) && validPoint(observation.player)
+        && distance(observation.player, gear) <= 4 && observation.player.in_light !== false) {
+        continue; // Missing on close inspection in light.
+      }
+      remainingGear.push(gear);
+    }
+    if (remainingGear.length !== list(memory.dropped_gear).length) {
+      return { ...planSurvivalStep(observation, goal, { ...memory, dropped_gear: remainingGear }),
+        dropped_gear_resolved: true, dropped_gear_remaining: remainingGear };
+    }
   }
 
   if (parked && validPoint(parked)) {

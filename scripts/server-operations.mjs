@@ -18,12 +18,34 @@ export const scenarios = Object.freeze({
   spider: ['spider'],
   spiders: ['spider', 'spider', 'spider'],
   spider_warrior: ['spider', 'spider', 'spider_warrior'],
+  spider_hider: ['spider_hider'],
+  spider_spitter: ['spider_spitter'],
+  spider_dropper: ['spider_dropper'],
+  cave_spiders: ['spider_hider', 'spider_spitter', 'spider_dropper'],
   tallbird: ['tallbird'],
   tallbird_engaged: ['tallbird'],
   beefalo: ['beefalo'],
   beefalo_pair: ['beefalo', 'beefalo'],
   beefalo_pair_dusk: ['beefalo', 'beefalo'],
   frankenpig_house: ['pigman'],
+  werepig: ['pigman'],
+  bunnyman: ['bunnyman'],
+  bunnyman_pair: ['bunnyman', 'bunnyman'],
+  slurtle: ['slurtle'],
+  worm: ['worm'],
+  worm_wave: ['worm', 'worm', 'worm'],
+  monkey_nightmare: ['monkey'],
+  monkey_pack: ['monkey', 'monkey', 'monkey'],
+  hound: ['hound'],
+  hound_wave: ['hound', 'hound', 'firehound', 'icehound'],
+  firehound: ['firehound'],
+  icehound: ['icehound'],
+  slurper: ['slurper'],
+  bat: ['bat'],
+  merm: ['merm'],
+  frog: ['frog'],
+  bee_group: ['bee', 'killerbee', 'killerbee'],
+  evade_ruins: ['bishop_nightmare', 'rook_nightmare', 'monkey', 'monkey'],
   ...Object.fromEntries(solitarySpecies.flatMap(prefab => [
     [prefab, [prefab]], [`${prefab}_pair`, [prefab, prefab]], [`${prefab}_trio`, [prefab, prefab, prefab]],
   ])),
@@ -34,7 +56,10 @@ export const scenarios = Object.freeze({
 });
 
 export const isSanityShadow = prefab => prefab === 'crawlinghorror' || prefab === 'terrorbeak';
-export const isClockwork = prefab => prefab === 'knight' || prefab === 'bishop' || prefab === 'rook';
+export const isClockwork = prefab => ['knight', 'bishop', 'rook', 'knight_nightmare', 'bishop_nightmare', 'rook_nightmare'].includes(prefab);
+export const isEvadeScenario = scenario => scenario === 'evade_ruins';
+export const trialWeapons = Object.freeze(['axe', 'spear', 'hambat']);
+export const trialArmors = Object.freeze(['armorwood', 'footballhat']);
 
 const idPattern = /^[A-Za-z0-9_-]{1,100}$/;
 export function validateOperation(input, { trial = false } = {}) {
@@ -44,10 +69,10 @@ export function validateOperation(input, { trial = false } = {}) {
   const fields = {
     status: [], snapshots: [], checkpoint: [], shutdown: [],
     rollback: ['world_id', 'snapshot_id'],
-    trial_prepare: ['run_id'], trial_resume: ['run_id'],
+    trial_prepare: ['run_id', 'weapon', 'armor'], trial_resume: ['run_id'],
     trial_place_arena: ['run_id'],
     trial_passage_kit: ['run_id', 'scenario'],
-    trial_spawn: ['run_id', 'round_id', 'scenario', 'distance', 'bearing', 'comparison_weapon'],
+    trial_spawn: ['run_id', 'round_id', 'scenario', 'distance', 'bearing', 'comparison_weapon', 'weapon', 'armor'],
     trial_score: ['run_id', 'round_id'], trial_end: ['run_id', 'round_id'],
     trial_provision_setup: ['run_id', 'round_id', 'scenario', 'bearing'],
     trial_provision_score: ['run_id', 'round_id'], trial_provision_end: ['run_id', 'round_id'],
@@ -65,9 +90,15 @@ export function validateOperation(input, { trial = false } = {}) {
   }
   if (q.op === 'trial_provision_setup' && !Object.hasOwn(provisionScenarios, q.scenario)) throw new Error('Unknown provision scenario.');
   if (q.op === 'trial_passage_kit' && !Object.hasOwn(passageScenarios, q.scenario)) throw new Error('Unknown passage scenario.');
+  if (q.op === 'trial_prepare') {
+    if (q.weapon !== undefined && !trialWeapons.includes(q.weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
+    if (q.armor !== undefined && !trialArmors.includes(q.armor)) throw new Error('Trial armor must be armorwood or footballhat.');
+  }
   if (q.op === 'trial_spawn') {
     if (!Object.hasOwn(scenarios, q.scenario) && !Object.hasOwn(passageScenarios, q.scenario)) throw new Error('Unknown combat scenario.');
     if (!Number.isFinite(q.distance) || q.distance < 10 || q.distance > 24) throw new Error('Fixture distance must be within 10–24 units.');
+    if (q.weapon !== undefined && !trialWeapons.includes(q.weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
+    if (q.armor !== undefined && !trialArmors.includes(q.armor)) throw new Error('Trial armor must be armorwood or footballhat.');
     if (q.comparison_weapon !== undefined && (!['axe', 'spear', 'hambat'].includes(q.comparison_weapon)
       || !['spider', 'spiders', 'spider_warrior', 'tallbird', 'tallbird_engaged', 'beefalo', 'beefalo_pair', 'beefalo_pair_dusk'].includes(q.scenario)
       || q.scenario.startsWith('beefalo_pair') && q.comparison_weapon !== 'axe')) throw new Error('Unsupported recovery-comparison weapon or scenario.');
@@ -169,15 +200,17 @@ assert(not rawget(_G, "_DST_MCP_TRIAL"), "Trial has already been prepared")
 local p = player()
 assert(TheWorld.state.phase == "day", "Prepare the baseline in daylight")
 settings()
-local axe = SpawnPrefab("axe")
-local armor = SpawnPrefab("armorwood")
-assert(axe and armor, "Could not create ordinary trial equipment")
-p.components.inventory:GiveItem(axe)
-p.components.inventory:Equip(axe)
+local wprefab = q.weapon or "axe"
+local aprefab = q.armor or "armorwood"
+local weapon = SpawnPrefab(wprefab)
+local armor = SpawnPrefab(aprefab)
+assert(weapon and armor, "Could not create ordinary trial equipment")
+p.components.inventory:GiveItem(weapon)
+p.components.inventory:Equip(weapon)
 p.components.inventory:GiveItem(armor)
 p.components.inventory:Equip(armor)
 rawset(_G, "_DST_MCP_TRIAL", {run_id = q.run_id})
-local value = summary(); value.loadout = {"axe", "armorwood"}; finish(true, value)
+local value = summary(); value.loadout = {wprefab, aprefab}; finish(true, value)
 `,
   trial_place_arena: `
 assert(not rawget(_G, "_DST_MCP_TRIAL"), "Arena placement requires a new, unprepared trial world")
@@ -255,7 +288,8 @@ local passage = q.scenario == "frog_pin" or q.scenario == "hound_lunge" or night
 assert(not passage or state.passage_kit == q.scenario, "Confirm the matching passage kit before spawning threats")
 assert(TheWorld.state.phase == (nightmare_passage and "night" or "day"), "Unexpected fixture start light phase")
 local shadows = q.prefabs[1] == "crawlinghorror" or q.prefabs[1] == "terrorbeak"
-local clockworks = q.prefabs[1] == "knight" or q.prefabs[1] == "bishop" or q.prefabs[1] == "rook"
+local evade = q.scenario == "evade_ruins"
+local clockworks = not evade and (q.prefabs[1] == "knight" or q.prefabs[1] == "bishop" or q.prefabs[1] == "rook")
 local px, py, pz = p.Transform:GetWorldPosition()
 local angle = q.bearing * math.pi / 180
 local cx, cz = px + math.cos(angle) * q.distance, pz + math.sin(angle) * q.distance
@@ -337,6 +371,36 @@ local function weapon_condition(item)
   return {id = tostring(item.GUID), prefab = item.prefab,
     uses = item.components.finiteuses and item.components.finiteuses:GetUses() or nil,
     freshness = item.components.perishable and item.components.perishable:GetPercent() or nil}
+end
+if q.weapon and not q.comparison_weapon then
+  local inv = p.components.inventory
+  local cur_hand = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+  if not cur_hand or cur_hand.prefab ~= q.weapon then
+    local replacement = assert(SpawnPrefab(q.weapon), "Could not create requested trial weapon")
+    inv:GiveItem(replacement)
+    inv:Equip(replacement)
+    if cur_hand and cur_hand:IsValid() then cur_hand:Remove() end
+  end
+end
+if q.armor then
+  local inv = p.components.inventory
+  local cur_body = inv:GetEquippedItem(EQUIPSLOTS.BODY)
+  local cur_head = inv:GetEquippedItem(EQUIPSLOTS.HEAD)
+  if q.armor == "footballhat" then
+    if cur_body and cur_body.prefab == "armorwood" then inv:Unequip(EQUIPSLOTS.BODY); cur_body:Remove() end
+    if not cur_head or cur_head.prefab ~= "footballhat" then
+      local hat = assert(SpawnPrefab("footballhat"), "Could not create requested football helmet")
+      inv:GiveItem(hat)
+      inv:Equip(hat)
+    end
+  elseif q.armor == "armorwood" then
+    if cur_head and cur_head.prefab == "footballhat" then inv:Unequip(EQUIPSLOTS.HEAD); cur_head:Remove() end
+    if not cur_body or cur_body.prefab ~= "armorwood" then
+      local suit = assert(SpawnPrefab("armorwood"), "Could not create requested log suit")
+      inv:GiveItem(suit)
+      inv:Equip(suit)
+    end
+  end
 end
 if q.comparison_weapon then
   local inv = p.components.inventory
@@ -566,7 +630,19 @@ for i, position in ipairs(positions) do
     if by_rook then round.clockwork.rook_kills = round.clockwork.rook_kills + 1 end
     event("mob_death", {prefab = mob.prefab, target_id = tostring(mob.GUID), by_trial_player = by_player == true, by_fixture_rook = by_rook == true})
   end)
-  if q.scenario == "tallbird_engaged" then mob.components.combat:SetTarget(p) end
+  if q.scenario == "werepig" and mob.components.werebeast then
+    mob.components.werebeast:SetWere()
+  end
+  if (q.scenario == "monkey_nightmare" or q.scenario == "monkey_pack" or q.scenario == "evade_ruins") and mob.prefab == "monkey" then
+    if mob.SetNightmareMonkey then mob:SetNightmareMonkey()
+    elseif mob.PushEvent then mob:PushEvent("ms_forcenightmarestate", {duration = 300}) end
+  end
+  if q.scenario == "tallbird_engaged" or q.scenario == "evade_ruins" or q.scenario == "worm_wave"
+    or q.scenario == "hound_wave" or q.scenario == "monkey_pack" or q.scenario == "monkey_nightmare"
+    or q.scenario == "bunnyman" or q.scenario == "bunnyman_pair" or q.scenario == "bee_group"
+    or q.scenario == "cave_spiders" then
+    if mob.components.combat then mob.components.combat:SetTarget(p) end
+  end
   if passage then
     passage_mobs[mob] = false
     if single_nightmare then
