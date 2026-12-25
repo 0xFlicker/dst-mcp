@@ -423,8 +423,12 @@ class TestMapModel(unittest.TestCase):
                 self.assertEqual(updated_ckpt["epoch"], 8)
                 self.assertTrue((out_dir / "caves_history_resume_ep7_2.json").is_file())
 
-                # 4. Malformed JSON and non-list history files MUST raise actionable ValueError without modifying file (F-003)
-                for idx_bad, bad_content in enumerate(("{not valid json", json.dumps({"not": "a list"}))):
+                # 4. Malformed JSON, non-standard NaN JSON, and non-list history files MUST raise actionable ValueError (F-003)
+                for idx_bad, bad_content in enumerate((
+                    "{not valid json",
+                    json.dumps({"not": "a list"}),
+                    '[{"epoch": 1, "val_loss": NaN}]',
+                )):
                     bad_dir = Path(td) / f"bad_{idx_bad}"
                     bad_dir.mkdir()
                     bad_hist = bad_dir / "caves_history.json"
@@ -443,6 +447,86 @@ class TestMapModel(unittest.TestCase):
                                 "--no-bf16",
                             ])
                     self.assertEqual(bad_hist.read_text(encoding="utf-8"), bad_content)
+
+                # 5. Fresh run with nonfinite validation loss on epoch 1 MUST fail without overwriting prior history (F-005)
+                for idx_nf, bad_val in enumerate((float("nan"), float("inf"), float("-inf"))):
+                    nf_dir = Path(td) / f"nonfinite_val_{idx_nf}"
+                    nf_dir.mkdir()
+                    nf_hist = nf_dir / "caves_history.json"
+                    nf_hist.write_text(prior_hist_payload, encoding="utf-8")
+                    with mock.patch(
+                        "map_model.train.evaluate_fog_metrics",
+                        return_value={"val_loss": bad_val, "fog_biome_miou": float("nan")},
+                    ), contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(RuntimeError, "Nonfinite validation loss"):
+                            train_main([
+                                "--shard", "caves",
+                                "--dataset-dir", str(ds_dir),
+                                "--out-dir", str(nf_dir),
+                                "--epochs", "1",
+                                "--batch-size", "1",
+                                "--workers", "0",
+                                "--device", "cpu",
+                                "--no-bf16",
+                            ])
+                    self.assertEqual(nf_hist.read_text(encoding="utf-8"), prior_hist_payload)
+                    self.assertFalse((nf_dir / "caves_history.tmp.json").exists())
+
+                # 6. Unavailable secondary metric (NaN fog_biome_miou) with finite val_loss serializes as strict JSON null (F-005)
+                null_dir = Path(td) / "nan_miou"
+                with mock.patch(
+                    "map_model.train.evaluate_fog_metrics",
+                    return_value={"val_loss": 0.48, "fog_biome_miou": float("nan")},
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    rc_null = train_main([
+                        "--shard", "caves",
+                        "--dataset-dir", str(ds_dir),
+                        "--out-dir", str(null_dir),
+                        "--epochs", "1",
+                        "--batch-size", "1",
+                        "--workers", "0",
+                        "--device", "cpu",
+                        "--no-bf16",
+                    ])
+                self.assertEqual(rc_null, 0)
+                strict_rows = json.loads(
+                    (null_dir / "caves_history.json").read_text(encoding="utf-8"),
+                    parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-strict JSON: {c}")),
+                )
+                self.assertEqual(len(strict_rows), 1)
+                self.assertIsNone(strict_rows[0]["fog_biome_miou"])
+
+                # 7. Nonfinite resume baseline (NaN / +inf / -inf) MUST abort before training and preserve ckpt + history (F-006)
+                for idx_bl, bad_base in enumerate((float("nan"), float("inf"), float("-inf"))):
+                    bl_dir = Path(td) / f"bad_baseline_{idx_bl}"
+                    bl_dir.mkdir()
+                    bl_ckpt = bl_dir / "caves_unet.pt"
+                    bl_ckpt.write_bytes(ep7_bytes)
+                    bl_hist = bl_dir / "caves_history.json"
+                    bl_hist.write_text(prior_hist_payload, encoding="utf-8")
+                    bl_steps: list[int] = []
+                    with mock.patch(
+                        "map_model.train.evaluate_fog_metrics",
+                        return_value={"val_loss": bad_base, "fog_biome_miou": 0.12},
+                    ), mock.patch.object(
+                        torch.optim.AdamW, "step", lambda opt, *a, **k: bl_steps.append(1)
+                    ), contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(RuntimeError, "nonfinite baseline"):
+                            train_main([
+                                "--shard", "caves",
+                                "--dataset-dir", str(ds_dir),
+                                "--out-dir", str(bl_dir),
+                                "--resume", str(bl_ckpt),
+                                "--epochs", "1",
+                                "--batch-size", "1",
+                                "--workers", "0",
+                                "--device", "cpu",
+                                "--no-bf16",
+                            ])
+                    self.assertEqual(bl_steps, [], "training must not execute any optimizer step on nonfinite baseline")
+                    self.assertEqual(bl_ckpt.read_bytes(), ep7_bytes)
+                    self.assertEqual(bl_hist.read_text(encoding="utf-8"), prior_hist_payload)
+                    self.assertEqual(list(bl_dir.glob("caves_history_resume_*.json")), [])
 
     def test_geodesic_sealed_wall_and_partial_detour(self) -> None:
         h, w = 80, 80

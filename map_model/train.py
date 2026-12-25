@@ -312,6 +312,18 @@ def _configure_cuda_device(device: torch.device) -> None:
         torch.cuda.set_device(device)
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _sanitize_history_row(row: Dict[str, object]) -> Dict[str, object]:
+    """Convert nonfinite optional float metrics (e.g. NaN mIoU on empty fog) to None for strict JSON."""
+    return {
+        k: (None if isinstance(v, float) and not math.isfinite(v) else v)
+        for k, v in row.items()
+    }
+
+
 def _resolve_history_path(out_dir: Path, shard: str, resume: Optional[Path], start_epoch: int) -> Path:
     """Return a non-destructive history file path, validating any existing history on resume."""
     base_hist = out_dir / f"{shard}_history.json"
@@ -319,7 +331,7 @@ def _resolve_history_path(out_dir: Path, shard: str, resume: Optional[Path], sta
         return base_hist
     try:
         raw = base_hist.read_text(encoding="utf-8")
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
     except (OSError, ValueError) as exc:
         raise ValueError(
             f"Existing history file {base_hist} could not be read or parsed as JSON ({exc}). "
@@ -436,8 +448,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         start_epoch = int(prev_ckpt.get("epoch", 0))
         hist_path = _resolve_history_path(out_dir, args.shard, args.resume, start_epoch)
         init_val = evaluate_fog_metrics(model, val_loader, device, args.shard, smoother, use_bf16=use_bf16)
-        if math.isfinite(init_val["val_loss"]):
-            best_val = float(init_val["val_loss"])
+        init_val_loss = init_val["val_loss"]
+        if not math.isfinite(init_val_loss):
+            raise RuntimeError(
+                f"Resumed checkpoint {args.resume} (epoch={start_epoch}) produced nonfinite baseline "
+                f"validation loss ({init_val_loss}); aborting to preserve existing checkpoint and history."
+            )
+        best_val = float(init_val_loss)
         init_peaks = " ".join(
             f"{k.replace('peak_dist_poi_', '')}={v:.1f}t"
             for k, v in init_val.items()
@@ -530,11 +547,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         val_metrics = evaluate_fog_metrics(model, val_loader, device, args.shard, smoother, use_bf16=use_bf16)
         dt = time.monotonic() - t0
 
-        row: Dict[str, object] = {"epoch": global_epoch, "lr": lr_used, "sec": round(dt, 1), **train_avg, **val_metrics}
-        if args.resume is not None:
-            row["resumed_from"] = str(args.resume)
-            row["resumed_epoch"] = start_epoch
-        history.append(row)
         peak_summary = " ".join(
             f"{k.replace('peak_dist_poi_', '')}={v:.1f}t"
             for k, v in val_metrics.items()
@@ -548,16 +560,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
         val_loss = val_metrics["val_loss"]
-        if math.isfinite(val_loss):
-            saw_finite_val = True
-            if val_loss < best_val:
-                best_val = val_loss
-                save_checkpoint(ckpt_path, model, args.shard, global_epoch, val_metrics)
-                saved_any = True
-        # Persist history every epoch so long runs can be monitored live
+        if not math.isfinite(val_loss):
+            raise RuntimeError(f"Nonfinite validation loss encountered at epoch {global_epoch}: {val_loss}")
+        saw_finite_val = True
+        if val_loss < best_val:
+            best_val = val_loss
+            save_checkpoint(ckpt_path, model, args.shard, global_epoch, val_metrics)
+            saved_any = True
+
+        row: Dict[str, object] = _sanitize_history_row(
+            {"epoch": global_epoch, "lr": lr_used, "sec": round(dt, 1), **train_avg, **val_metrics}
+        )
+        if args.resume is not None:
+            row["resumed_from"] = str(args.resume)
+            row["resumed_epoch"] = start_epoch
+        history.append(row)
+        # Persist strict JSON every epoch so long runs can be monitored live
+        hist_payload = json.dumps(history, indent=2, allow_nan=False) + "\n"
         hist_path.parent.mkdir(parents=True, exist_ok=True)
         hist_tmp = hist_path.with_suffix(".tmp.json")
-        hist_tmp.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+        hist_tmp.write_text(hist_payload, encoding="utf-8")
         hist_tmp.replace(hist_path)
 
     if not saw_finite_val or (args.resume is None and not saved_any):
