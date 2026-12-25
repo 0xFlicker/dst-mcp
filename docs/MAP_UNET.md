@@ -33,12 +33,17 @@ Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.wat
 
 ### 3. Provision Checkpoints (`.local/map_model/`)
 
-Either **copy** the pre-trained checkpoints (`~37 MB` each) into `.local/map_model/`:
+**Recommended — download the pretrained checkpoints from Hugging Face (`0xflicker/dst-mcp-models`, tag `map-unet-v1`):**
 
-- `.local/map_model/surface_unet.pt`
-- `.local/map_model/caves_unet.pt`
+```powershell
+# Downloads surface_unet.pt + caves_unet.pt (~37 MB each) into .local/map_model/
+# with SHA-256 integrity verification (Node >= 22 only, no Hugging Face CLI needed)
+npm run map:download
+```
 
-Or **generate & train locally** from the installed DST dedicated server binary (CUDA on Windows PC or MPS on Apple Silicon):
+Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
+
+Alternatively, **copy** `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` manually, or **generate & train locally** from the installed DST dedicated server binary (CUDA on Windows PC or MPS on Apple Silicon):
 
 ```powershell
 # Generate 5,000 Overworld + 5,000 Caves maps offline (set DST_GAME_DIR if Steam is on another drive)

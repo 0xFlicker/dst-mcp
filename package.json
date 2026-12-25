@@ -13,6 +13,7 @@
     "start:game-server": "node scripts/server-start.mjs",
     "combat:trial": "node scripts/combat-trial.mjs",
     "call": "node scripts/call.mjs",
+    "map:download": "node scripts/map-download.mjs",
     "map:generate": "node scripts/map-python.mjs -m map_model.generate_maps",
     "map:train": "node scripts/map-python.mjs -m map_model.train",
     "map:serve": "node scripts/map-python.mjs -m map_model.serve",

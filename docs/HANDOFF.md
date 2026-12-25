@@ -51,16 +51,16 @@
 3. **Dynamic `poi_watch` (`0.19.68`), Cross-Platform `map:*` Launcher & MCP Integration:**
    - Adapter **`0.19.68`** (`mod/modmain.lua` SHA-256 `f856db9042742165ced2180c39ae3c93b1f68b481ba8f772c7e999ffe4237a62`; `mod/scripts/dst_mcp/combat.lua` completely untouched at `53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55`): adds `"poi_watch"` capability, runtime-synced `poi_watch` list (cap 64), isolated `observation.watched_pois`, and echoed `observation.poi_watch`.
    - `map_model/serve.py`: loopback-only `127.0.0.1:8768`, Host/Origin checks, pre-body `BoundedSemaphore(2)` admission, device-scoped `supports_bf16` + `torch.cuda.device`, and synchronized MPS/CUDA startup warmup.
-   - `scripts/map-python.mjs` + `package.json`: cross-platform Python venv launcher (`npm run map:serve|generate|train|eval`) supporting Windows `.local/venv/Scripts/python.exe`, macOS/Linux `.local/venv/bin/python`, and `DST_MAP_PYTHON`.
+   - `scripts/map-python.mjs`, `scripts/map-download.mjs` + `package.json`: cross-platform Python venv launcher (`npm run map:serve|generate|train|eval`) supporting Windows `.local/venv/Scripts/python.exe`, macOS/Linux `.local/venv/bin/python`, and `DST_MAP_PYTHON`, plus `npm run map:download` pulling SHA-256-verified pretrained checkpoints from Hugging Face ([`0xflicker/dst-mcp-models`](https://huggingface.co/0xflicker/dst-mcp-models), tag `map-unet-v1`) using Node >= 22 built-ins.
    - `src/map-predictor.mjs`, `src/bridge.mjs`, `src/survival.mjs`, `src/tasks.mjs`, `src/tools.mjs`: added `dst_predict_map`, `dst_watch_pois`, `find_poi` goal (`poi_*` over `biome_*` precedence, custom watched prefabs, delayed Lua ack wait), need-scoped frontier bonus in `explore()`, `2500 ms` loopback client timeout, and graceful offline fallback.
    - Documentation & compact README examples: added [`docs/MAP_UNET.md`](MAP_UNET.md), updated [`README.md`](../README.md) with compact Pig King (`494 KB`) & Ancient Pseudoscience Station (`807 KB`) animated GIFs under `docs/media/`.
 
 ### Automated & Loopback Verification State (Live Steam Gameplay Pending on PC)
 
 - **Python `map_model` tests (`map_model/tests/test_map_model.py`):** **11/11 passed** (taxonomy aliases, odd/even tile roundtrip, nested/quoted entity parsing, zero-leakage fog + unrevealed spawn, checkpoint shard/vocab validation, sealed-wall & sparse-fog frontier ranking, NaN rejection, heterogeneous CUDA BF16 & warmup sync, Win32 Job Object failure/forced-exit grandchild teardown, interrupted host-lock retention, and HTTP `/predict` bounds & `@torch.no_grad()`).
-- **Node + installed-game Lua tests (`npm test`):** **743 passed, 0 failed** (including `test/map-predictor.test.mjs`, `test/tools.test.mjs`, `test/mod.test.mjs` with `poi_watch` Lua sandbox checks, `resolveMapPython` Windows/macOS fixtures, and `map-python.mjs` SIGTERM forwarding / exit-code propagation).
+- **Node + installed-game Lua tests (`npm test`):** **747 passed, 0 failed** (including `test/map-predictor.test.mjs`, `test/map-download.test.mjs`, `test/tools.test.mjs`, `test/mod.test.mjs` with `poi_watch` Lua sandbox checks, `resolveMapPython` Windows/macOS fixtures, `map-python.mjs` SIGTERM forwarding / exit-code propagation, and `map-download.mjs` redirect/auth/SHA-256/timeout checks).
 - **Loopback `map:serve` + MCP E2E (Apple MPS):** Loaded both trained checkpoints (`surface` ep 29, `caves` ep 30), verified `/health`, `dst_watch_pois`, `dst_predict_map` (with ranked frontiers + `render_png: true`), and `dst_plan` (`find_poi`) at **83 ms** Overworld (6,348 tiles, 4 targets) / **72 ms** Caves (6,354 tiles, 6 targets).
-- **Pre-Delivery Codex Code Reviews (`gpt-6.3-astra`, medium reasoning):** 4 completed review cycles across `767bfdb..82ce186` (core ML pipeline & MCP integration, dynamic `poi_watch`, expected-travel-time frontier ranker, and `map:serve` warmup/timeout), all reaching **`verdict: "pass"`** with **0 open P0–P2 findings**; final pre-push review covers the Windows launcher, `DST_GAME_DIR` guard, and handoff docs.
+- **Pre-Delivery Codex Code Reviews (`gpt-6.3-astra`, medium reasoning):** 5 completed review cycles across `767bfdb..5d4f3fe` (core ML pipeline & MCP integration, dynamic `poi_watch`, expected-travel-time frontier ranker, `map:serve` warmup/timeout, and Windows launcher/lifecycle/docs/hygiene), all reaching **`verdict: "pass"`** with **0 open P0–P2 findings**; followed by review of the Hugging Face `map:download` helper.
 - **Live Steam Client + Dedicated Server Verification:** **Pending on Windows PC** (see checklist below).
 
 ### Next Steps on Windows PC (Live Verification & Gameplay Run)
@@ -72,9 +72,13 @@
    npm run install:mod
    npm test
    ```
-2. **Verify Python dependencies & provision `.local/map_model/` checkpoints** (gitignored; see [`docs/MAP_UNET.md`](MAP_UNET.md#1-python-environment--dependencies-required-for-both-inference-and-training)):
+2. **Verify Python dependencies & download `.local/map_model/` checkpoints** (hosted publicly at [`0xflicker/dst-mcp-models`](https://huggingface.co/0xflicker/dst-mcp-models), tag `map-unet-v1`; see [`docs/MAP_UNET.md`](MAP_UNET.md#1-python-environment--dependencies-required-for-both-inference-and-training)):
    - Ensure `.local/venv` (or `DST_MAP_PYTHON`) has `torch` and `numpy` installed (required for both `npm run map:serve` inference and local training).
-   - Copy `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` (`~37 MB` each) from the Mac, **or** generate & train locally on PC CUDA:
+   - Pull the verified Overworld (`surface_unet.pt`) and Caves (`caves_unet.pt`) checkpoints (`~37 MB` each) directly into `.local/map_model/` with SHA-256 verification (no Hugging Face CLI required):
+     ```powershell
+     npm run map:download
+     ```
+   - Or generate & train locally on PC CUDA:
      ```powershell
      npm run map:generate -- --shard both --count 5000 --workers 12
      npm run map:train -- --shard surface --epochs 30 --batch-size 8 --workers 4
