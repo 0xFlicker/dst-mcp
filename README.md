@@ -188,6 +188,24 @@ npm run map:serve
 
 The 10,000-map Overworld & Caves training/evaluation dataset is also hosted publicly on [Hugging Face (`0xflicker/dst-mcp-map-dataset`, tag `map-dataset-v1`)](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset). See [docs/MAP_UNET.md](docs/MAP_UNET.md) for verified dataset download instructions, offline generation (`npm run map:generate`), training (`npm run map:train`), evaluation (`npm run map:eval`), `dst_predict_map` / `dst_watch_pois` / `find_poi` usage, and Windows PC setup.
 
+## Ancient Guardian Combat RL (`GRU-256`)
+
+A recurrent `GRU-256` Actor-Critic policy (`combat_rl/ancient_guardian/gru256_v12_r11.pt`, `3.97 MiB` weights-only) trained via vectorized CTDE PPO against the clean-room 30 Hz Rust Ancient Guardian arena simulator (`sim/dst-ag-sim`, `SIM_SEMANTICS_REV = 12`) under Lag Compensation OFF latency (`150–250ms` RTT), using strictly client-visible 196-float ego-centric observations (`obs_schema_hash = 0x14506574103c945d`, `engine_fingerprint = 0x1d5214706eb6f0bc`).
+
+Rendered directly from the HTML5 replay verifier (`sim/viewer/index.html`) on held-out `Spiders=ON` `seed 10015` (`200ms` RTT, `397.0s`, `74/150` HP remaining, `1` AG hit, `4` shadow kills, `ChestOpened`):
+
+![Ancient Guardian Solo Win — GRU-256 RL (r11, seed 10015)](docs/media/ag-rl-r11-win.gif)
+
+- **Held-out simulator benchmarks (`gru256_v12_r11.pt`, deterministic argmax, Day 9.74 World 7 kit):** Locked Test (`n=200`, `200ms` RTT) **`42.5%` ChestOpened / `46.0%` AG Kill** (**`47.0%` Spiders=ON Win / `50.0%` ON Kill**, `8,679` mean dmg, `Ret = +0.58`; `ScriptedBaseline` scores `0.0%`); local `80ms` RTT (`n=64`, Spiders=ON) **`46.9%` AG Kill / `100%` Phase 2 / `8,762` mean dmg**.
+- **Live Steam DST status (Windows build 768736, Lag Comp OFF, `combat.lua` disarmed):** Reliably reaches live Phase 2 with pillar-baited stuns, dark-window lantern drop/pickup cycles, 2-step helmet crafting, and zero Charlie deaths (up to `594s` / `~7,863` est. dmg on `r11`, `~9,373` est. dmg on sibling `r10`; **0 live RL Ancient Guardian kills yet**).
+
+Download from [Hugging Face (`0xflicker/dst-mcp-models`)](https://huggingface.co/0xflicker/dst-mcp-models):
+
+```sh
+hf download 0xflicker/dst-mcp-models combat_rl/ancient_guardian/gru256_v12_r11.pt --local-dir .local/hf_models
+python -m sim.train.eval --agent .local/hf_models/combat_rl/ancient_guardian/gru256_v12_r11.pt --split test --max-seeds 100
+```
+
 Crafting works with the menu closed. Call `dst_recipes` with
 `{"query":"transmute"}` to see Wilson's eligible conversions, or with
 `{"exact":"transmute_rocks"}` to check the flint cost and availability.
