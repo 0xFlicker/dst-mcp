@@ -268,6 +268,49 @@ def write_splits(
     return out
 
 
+@contextlib.contextmanager
+def _defer_termination_signals(replay: bool = False) -> Iterator[None]:
+    """Defer SIGINT/SIGTERM/SIGHUP on the main thread across atomic pool boundaries."""
+    saved_handlers: Dict[int, object] = {}
+    deferred: List[int] = []
+    if threading.current_thread() is threading.main_thread():
+        def _defer(signum: int, _frame: object) -> None:
+            deferred.append(signum)
+
+        for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            prev = signal.getsignal(sig)
+            if prev == signal.SIG_IGN:
+                continue
+            saved_handlers[sig] = prev
+            signal.signal(sig, _defer)
+    try:
+        yield
+    finally:
+        for sig, handler in saved_handlers.items():
+            signal.signal(sig, handler)
+    if replay and deferred:
+        sig = deferred[0]
+        if sig == signal.SIGINT:
+            raise KeyboardInterrupt()
+        raise SystemExit(128 + sig)
+
+
+def _drain_pool_uninterruptibly(pool: concurrent.futures.ThreadPoolExecutor) -> None:
+    """Drain active workers before releasing `_host_port_lock()`, deferring repeat signals."""
+    with _defer_termination_signals(replay=False):
+        request_shutdown()
+        while True:
+            try:
+                terminate_registered_children()
+                pool.shutdown(wait=True, cancel_futures=True)
+                break
+            except (KeyboardInterrupt, SystemExit):
+                continue
+
+
 def generate_shard(
     dst_bin: Path,
     dataset_dir: Path,
@@ -324,7 +367,11 @@ def generate_shard(
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = [pool.submit(_run_idx, idx) for idx in todo]
+        # Defer signals while submitting futures so ThreadPoolExecutor's
+        # `t.start(); self._threads.add(t)` cannot be torn by a signal before
+        # worker threads are registered for shutdown(wait=True).
+        with _defer_termination_signals(replay=True):
+            futures = [pool.submit(_run_idx, idx) for idx in todo]
         for fut in concurrent.futures.as_completed(futures):
             idx, ok, dt, info = fut.result()
             if ok:
@@ -343,12 +390,10 @@ def generate_shard(
                     flush=True,
                 )
     except BaseException:
-        request_shutdown()
-        terminate_registered_children()
-        # Cancel pending work and wait for already-running workers (e.g., mid-write)
-        # to finish before unwinding `_host_port_lock()`. Watchdog `os._exit(1)` still
-        # provides a bounded forced-exit backstop if a worker deadlocks.
-        pool.shutdown(wait=True, cancel_futures=True)
+        # Defer repeat signals while cancelling queued futures and waiting for
+        # active workers (e.g., mid-write) to finish before unwinding `_host_port_lock()`.
+        # Watchdog `os._exit(1)` still provides a bounded forced-exit backstop.
+        _drain_pool_uninterruptibly(pool)
         raise
     else:
         pool.shutdown(wait=True)

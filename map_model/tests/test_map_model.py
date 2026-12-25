@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import _thread
 import contextlib
 import ctypes
 import io
 import json
 import math
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -581,12 +583,12 @@ class TestMapModel(unittest.TestCase):
                 proc = subprocess.Popen(cmd, **kw)
                 spawned.append(proc)
                 in_popen.set()
-                time.sleep(0.08)
+                time.sleep(0.04)
                 return proc
 
             with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": "999999"}, clear=False):
                 wd = arm_parent_exit_watchdog(
-                    grace_sec=0.0,
+                    grace_sec=0.15,
                     _wait_fn=lambda _pid: in_popen.wait(timeout=3.0),
                     _interrupt_fn=lambda: None,
                     _force_exit_fn=lambda _code: (
@@ -595,19 +597,86 @@ class TestMapModel(unittest.TestCase):
                     ),
                 )
                 self.assertIsNotNone(wd)
-                proc = spawn_child_process(
-                    [sys.executable, "-c", "import time; time.sleep(20)"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=(os.name != "nt"),
-                    _popen=_slow_popen,
-                )
+                with self.assertRaisesRegex(RuntimeError, "shutdown"):
+                    spawn_child_process(
+                        [sys.executable, "-c", "import time; time.sleep(20)"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=(os.name != "nt"),
+                        _popen=_slow_popen,
+                    )
                 self.assertTrue(exit_done.wait(timeout=3.0))
                 self.assertEqual(alive_at_force_exit, [False])
-                self.assertIsNotNone(proc.poll())
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].poll())
         finally:
             for p in spawned:
+                stop_child_process(p, graceful_timeout=0.0)
+            _reset_shutdown_state()
+
+        # A permanently stalled Popen blocked beyond grace_sec must NOT block shutdown,
+        # interrupt delivery, or forced exit (F-517).
+        stall_entered = threading.Event()
+        release_stall = threading.Event()
+        stall_interrupted = threading.Event()
+        stall_forced_exit = threading.Event()
+        stalled_result: list[object] = []
+        stalled_proc: list[subprocess.Popen] = []
+        try:
+            def _stalled_popen(cmd, **kw):
+                stall_entered.set()
+                release_stall.wait(timeout=5.0)
+                p = subprocess.Popen(cmd, **kw)
+                stalled_proc.append(p)
+                return p
+
+            def _run_stalled_spawn() -> None:
+                try:
+                    spawn_child_process(
+                        [sys.executable, "-c", "import time; time.sleep(20)"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=(os.name != "nt"),
+                        _popen=_stalled_popen,
+                    )
+                except BaseException as exc:
+                    stalled_result.append(exc)
+
+            spawn_t = threading.Thread(target=_run_stalled_spawn, daemon=True)
+            spawn_t.start()
+            self.assertTrue(stall_entered.wait(timeout=3.0))
+
+            t_trigger = time.monotonic()
+            with mock.patch.dict("os.environ", {"DST_MAP_LAUNCHER_PID": "999999"}, clear=False):
+                wd = arm_parent_exit_watchdog(
+                    grace_sec=0.02,
+                    _wait_fn=lambda _pid: True,
+                    _interrupt_fn=lambda: stall_interrupted.set(),
+                    _force_exit_fn=lambda _code: stall_forced_exit.set(),
+                )
+                self.assertIsNotNone(wd)
+                self.assertTrue(stall_interrupted.wait(timeout=0.5), "interrupt must fire while Popen is stalled")
+                self.assertTrue(is_shutting_down(), "shutdown flag must flip immediately while Popen is stalled")
+                self.assertTrue(
+                    stall_forced_exit.wait(timeout=0.5),
+                    "forced exit must fire within grace window even while Popen remains blocked",
+                )
+                self.assertLess(time.monotonic() - t_trigger, 0.5)
+                self.assertTrue(spawn_t.is_alive(), "Popen was still blocked when forced exit fired")
+
+            # Releasing the stalled Popen afterwards must still immediately reap the late child
+            release_stall.set()
+            spawn_t.join(timeout=3.0)
+            self.assertFalse(spawn_t.is_alive())
+            self.assertEqual(len(stalled_result), 1)
+            self.assertIsInstance(stalled_result[0], RuntimeError)
+            if stalled_proc:
+                self.assertIsNotNone(stalled_proc[0].poll())
+        finally:
+            release_stall.set()
+            for p in stalled_proc:
                 stop_child_process(p, graceful_timeout=0.0)
             _reset_shutdown_state()
 
@@ -770,8 +839,9 @@ with tempfile.TemporaryDirectory() as td:
                     worker.stderr.close()
 
     def test_interrupted_generate_shard_holds_host_lock_until_workers_finish(self) -> None:
-        # Interruption must wait for active workers (e.g., mid-NPZ write) before releasing
-        # `_host_port_lock()`, preventing a restarted generator from colliding on `.tmp.npz` (F-514).
+        # Interruption (including a second SIGINT during cleanup, e.g., TTY + launcher
+        # forwarding) must wait for active workers (mid-NPZ write) before releasing
+        # `_host_port_lock()`, preventing restarted generators from colliding on `.tmp.npz` (F-514).
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         probe.bind(("127.0.0.1", 0))
         test_port = probe.getsockname()[1]
@@ -779,8 +849,8 @@ with tempfile.TemporaryDirectory() as td:
 
         write_started = threading.Event()
         allow_write_finish = threading.Event()
-        caught: list[BaseException] = []
         calls: list[Path] = []
+        probe_errors: list[str] = []
 
         def _fake_generate_one_map(dst_bin, out_path, tmp_parent, shard, port, timeout_sec=90.0):
             # Simulate a worker that already reached save_parsed_map() before interruption
@@ -789,46 +859,66 @@ with tempfile.TemporaryDirectory() as td:
             allow_write_finish.wait(timeout=5.0)
             return True, 0.01, "ok"
 
-        def _interrupting_as_completed(_futures):
-            self.assertTrue(write_started.wait(timeout=5.0))
-            raise KeyboardInterrupt()
+        def _deliver_sigint() -> None:
+            if os.name == "nt":
+                _thread.interrupt_main()
+            else:
+                os.kill(os.getpid(), signal.SIGINT)
 
-        def _run_gen(td: Path) -> None:
+        def _driver() -> None:
             try:
-                with contextlib.redirect_stdout(io.StringIO()), _host_port_lock(test_port):
-                    generate_shard(Path(sys.executable), td, "surface", count=3, workers=1)
-            except BaseException as exc:
-                caught.append(exc)
+                if not write_started.wait(timeout=5.0):
+                    probe_errors.append("worker never entered write phase")
+                    return
+                # First interruption on the main thread
+                _deliver_sigint()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not is_shutting_down():
+                    time.sleep(0.01)
+                if not is_shutting_down():
+                    probe_errors.append("interrupted generate_shard did not request shutdown")
+                    return
+                # Host lock must remain held after first interruption
+                try:
+                    with _host_port_lock(test_port):
+                        probe_errors.append("host lock released prematurely after first interruption")
+                        return
+                except RuntimeError:
+                    pass
+                # Deliver a SECOND SIGINT while pool.shutdown(wait=True) is draining
+                _deliver_sigint()
+                time.sleep(0.08)
+                try:
+                    with _host_port_lock(test_port):
+                        probe_errors.append("host lock released prematurely after second SIGINT")
+                        return
+                except RuntimeError:
+                    pass
+            finally:
+                allow_write_finish.set()
 
+        prev_sigint = signal.getsignal(signal.SIGINT) if os.name != "nt" else None
         try:
+            if os.name != "nt":
+                signal.signal(signal.SIGINT, signal.default_int_handler)
             with tempfile.TemporaryDirectory() as td:
-                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map), mock.patch(
-                    "map_model.generate_maps.concurrent.futures.as_completed",
-                    side_effect=_interrupting_as_completed,
-                ):
-                    t = threading.Thread(target=_run_gen, args=(Path(td),), daemon=True)
-                    t.start()
-                    self.assertTrue(write_started.wait(timeout=5.0))
-                    # Wait until generate_shard's except handler has requested shutdown
-                    deadline = time.monotonic() + 3.0
-                    while time.monotonic() < deadline and not is_shutting_down():
-                        time.sleep(0.01)
-                    self.assertTrue(is_shutting_down(), "interrupted generate_shard must request shutdown")
-                    self.assertTrue(t.is_alive(), "generate_shard must wait for active worker before returning")
-                    with self.assertRaisesRegex(RuntimeError, "host port-coordination lock"):
-                        with _host_port_lock(test_port):
-                            pass
-                    allow_write_finish.set()
-                    t.join(timeout=5.0)
-                    self.assertFalse(t.is_alive(), "generate_shard must unwind once active worker finishes")
-                    self.assertEqual(len(caught), 1)
-                    self.assertIsInstance(caught[0], KeyboardInterrupt)
+                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map):
+                    driver_t = threading.Thread(target=_driver, daemon=True)
+                    driver_t.start()
+                    with self.assertRaises(KeyboardInterrupt):
+                        with contextlib.redirect_stdout(io.StringIO()), _host_port_lock(test_port):
+                            generate_shard(Path(sys.executable), Path(td), "surface", count=3, workers=1)
+                    driver_t.join(timeout=5.0)
+                    self.assertFalse(driver_t.is_alive())
+                    self.assertEqual(probe_errors, [])
                     self.assertEqual(len(calls), 1, "queued futures must be cancelled on interruption")
-                    # Host lock must now be cleanly released
+                    # Host lock must now be cleanly released once active worker finished
                     with _host_port_lock(test_port):
                         pass
         finally:
             allow_write_finish.set()
+            if os.name != "nt" and prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
             _reset_shutdown_state()
 
     def test_serve_bounds_reject_oversized_collections(self) -> None:

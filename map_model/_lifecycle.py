@@ -26,6 +26,8 @@ from typing import Any, Callable, Dict, Optional, Sequence
 
 _CHILD_PROCS_LOCK = threading.Lock()
 _CHILD_PROCS: Dict[subprocess.Popen, threading.Lock] = {}
+_INFLIGHT_SPAWNS = 0
+_INFLIGHT_COND = threading.Condition(_CHILD_PROCS_LOCK)
 _SHUTTING_DOWN = threading.Event()
 _WIN32_JOB_LOCK = threading.Lock()
 _WIN32_PROCESS_JOB: Optional[int] = None
@@ -159,14 +161,13 @@ def is_shutting_down() -> bool:
 
 
 def request_shutdown() -> None:
-    with _CHILD_PROCS_LOCK:
-        _SHUTTING_DOWN.set()
+    """Signal shutdown lock-free so stalled spawns cannot block teardown."""
+    _SHUTTING_DOWN.set()
 
 
 def _reset_shutdown_state() -> None:
     """Test-only helper to clear the global shutdown latch between unit tests."""
-    with _CHILD_PROCS_LOCK:
-        _SHUTTING_DOWN.clear()
+    _SHUTTING_DOWN.clear()
 
 
 def _kill_and_reap_locked(proc: subprocess.Popen) -> None:
@@ -200,12 +201,14 @@ def spawn_child_process(
     _popen: Optional[Callable[..., subprocess.Popen]] = None,
     **kwargs: Any,
 ) -> subprocess.Popen:
-    """Atomically verify Windows Job Object attachment, check shutdown, spawn, and register.
+    """Require Windows Job Object attachment, spawn without holding registry lock, and register atomically.
 
-    Holding `_CHILD_PROCS_LOCK` across `Popen` + registration eliminates the
-    spawn-to-registration gap so concurrent shutdown/watchdog teardown cannot
-    miss an in-flight child launch.
+    `_CHILD_PROCS_LOCK` is held only for microsecond state updates (never across
+    `Popen` or `wait`), so a stalled child launch can never block `request_shutdown()`
+    or the watchdog's forced-exit deadline, while in-flight spawns are still tracked
+    and immediately torn down if shutdown begins before `Popen` returns.
     """
+    global _INFLIGHT_SPAWNS
     if os.name == "nt":
         ensure_win32_process_job()
     popen_fn = _popen or subprocess.Popen
@@ -213,9 +216,24 @@ def spawn_child_process(
     with _CHILD_PROCS_LOCK:
         if _SHUTTING_DOWN.is_set():
             raise RuntimeError("Process shutdown in progress")
+        _INFLIGHT_SPAWNS += 1
+    try:
         proc = popen_fn(cmd, **kwargs)
-        _CHILD_PROCS[proc] = proc_lock
+        with _CHILD_PROCS_LOCK:
+            _CHILD_PROCS[proc] = proc_lock
+            should_kill = _SHUTTING_DOWN.is_set()
+        if should_kill:
+            with proc_lock:
+                if proc.poll() is None:
+                    _kill_and_reap_locked(proc)
+                with _CHILD_PROCS_LOCK:
+                    _CHILD_PROCS.pop(proc, None)
+            raise RuntimeError("Process shutdown in progress")
         return proc
+    finally:
+        with _CHILD_PROCS_LOCK:
+            _INFLIGHT_SPAWNS -= 1
+            _INFLIGHT_COND.notify_all()
 
 
 def register_child_process(proc: subprocess.Popen) -> None:
@@ -356,14 +374,36 @@ def arm_parent_exit_watchdog(
     def _watch() -> None:
         if not wait_fn(parent_pid):
             return
+        deadline = time.monotonic() + max(0.0, grace_sec)
         request_shutdown()
         try:
             interrupt_fn()
         except Exception:
             pass
-        if grace_sec > 0:
-            time.sleep(grace_sec)
-        terminate_registered_children()
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
+        # Bound best-effort child teardown so a stalled Popen or hung proc.wait()
+        # can never prevent forced exit from firing. On Windows, the mandatory
+        # kill-on-close Job Object terminates all descendants atomically on exit.
+        inflight_wait = min(0.05, max(0.0, grace_sec))
+
+        def _teardown() -> None:
+            if inflight_wait > 0:
+                with _CHILD_PROCS_LOCK:
+                    wait_end = time.monotonic() + inflight_wait
+                    while _INFLIGHT_SPAWNS > 0:
+                        rem = wait_end - time.monotonic()
+                        if rem <= 0:
+                            break
+                        _INFLIGHT_COND.wait(timeout=rem)
+            terminate_registered_children()
+
+        teardown_thread = threading.Thread(target=_teardown, name="watchdog-teardown", daemon=True)
+        teardown_thread.start()
+        teardown_budget = min(0.5, max(0.05, grace_sec)) if grace_sec > 0 else 0.05
+        teardown_thread.join(timeout=teardown_budget)
         force_exit_fn(1)
 
     t = threading.Thread(target=_watch, name="parent-exit-watchdog", daemon=True)
