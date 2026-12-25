@@ -116,6 +116,7 @@ class CombatLivePolicyEngine:
         self.total_steps: int = 0
         self.last_session: Optional[str] = None
         self.last_combat_gen: Optional[str] = None
+        self.last_combat_gen_num: Optional[int] = None
         self.last_seq: Optional[int] = None
         self.last_sim_t: Optional[float] = None
         self.last_px: float = 0.0
@@ -165,6 +166,7 @@ class CombatLivePolicyEngine:
         self.episode_steps = 0
         self.last_session = None
         self.last_combat_gen = None
+        self.last_combat_gen_num = None
         self.last_seq = None
         self.last_sim_t = None
         self.last_px = 0.0
@@ -352,23 +354,24 @@ class CombatLivePolicyEngine:
             raw_gen = frame.get("combat_gen")
             if raw_gen is None:
                 raw_gen = frame.get("encounter_id")
-            gen_s = str(raw_gen) if raw_gen is not None else None
+            gen_s: Optional[str] = None
+            gen_num: Optional[int] = None
+            if raw_gen is not None and not isinstance(raw_gen, bool):
+                if isinstance(raw_gen, int):
+                    gen_num = raw_gen
+                    gen_s = str(raw_gen)
+                else:
+                    s_cand = str(raw_gen).strip()
+                    gen_s = s_cand
+                    if s_cand.lstrip("-").isdigit():
+                        gen_num = int(s_cand)
             raw_seq = frame.get("seq")
             seq_i = int(raw_seq) if raw_seq is not None and not isinstance(raw_seq, bool) else None
             sim_t_raw = frame.get("sim_t")
             sim_t = float(sim_t_raw) if sim_t_raw is not None else None
 
-            def _stale_response(*, ingest_rpcs: bool) -> dict[str, Any]:
-                if ingest_rpcs:
-                    stale_rpcs = frame.get("rpcs") or []
-                    if stale_rpcs:
-                        p_stale = frame.get("p") or {}
-                        raw_sx = p_stale.get("x")
-                        raw_sz = p_stale.get("z")
-                        sx = float(self.last_px if raw_sx is None else raw_sx)
-                        sz = float(self.last_pz if raw_sz is None else raw_sz)
-                        t_stale = sim_t if sim_t is not None else (self.last_sim_t or 0.0)
-                        self.tracker.observe_rpcs(stale_rpcs, t_stale, sx, sz)
+            def _stale_response() -> dict[str, Any]:
+                # CX-P2 (#103): stale / out-of-order frames MUST NEVER mutate GRU hidden state or self.tracker!
                 mdx, mdz = move_dir_to_vec(self.last_move)
                 return {
                     "ok": True,
@@ -393,6 +396,12 @@ class CombatLivePolicyEngine:
             need_reset = False
             if sess_s is not None and self.last_session is not None and sess_s != self.last_session:
                 need_reset = True
+            elif gen_num is not None and self.last_combat_gen_num is not None:
+                if gen_num < self.last_combat_gen_num:
+                    # Monotonic combat_gen guard: drop delayed lower generation without resetting GRU!
+                    return _stale_response()
+                if gen_num > self.last_combat_gen_num:
+                    need_reset = True
             elif gen_s is not None and (
                 (self.last_combat_gen is not None and gen_s != self.last_combat_gen)
                 or (self.last_combat_gen is None and self.episode_steps > 0)
@@ -400,13 +409,15 @@ class CombatLivePolicyEngine:
                 need_reset = True
             elif sim_t is not None and self.last_sim_t is not None and sim_t < self.last_sim_t - 1.0:
                 need_reset = True
-            elif seq_i is not None and self.last_seq is not None and seq_i <= self.last_seq:
-                # Reject duplicate (`==`) or out-of-order (`<`) seq without mutating GRU hidden state
-                return _stale_response(ingest_rpcs=(seq_i < self.last_seq))
-            elif sim_t is not None and self.last_sim_t is not None and sim_t < self.last_sim_t - 1e-4:
-                # Drop minor (< 1 s) out-of-order pipelined frame without wiping GRU state
-                return _stale_response(ingest_rpcs=True)
-            if need_reset:
+
+            if not need_reset:
+                if seq_i is not None and self.last_seq is not None and seq_i <= self.last_seq:
+                    # Reject duplicate (`==`) or out-of-order (`<`) seq without mutating GRU or tracker
+                    return _stale_response()
+                if sim_t is not None and self.last_sim_t is not None and sim_t < self.last_sim_t - 1e-4:
+                    # Drop minor (< 1 s) out-of-order pipelined frame without mutating GRU or tracker
+                    return _stale_response()
+            else:
                 self._reset_locked(bump_episode=True)
 
             # Register RPCs emitted before this snapshot so inventory deltas confirm immediately
@@ -454,6 +465,7 @@ class CombatLivePolicyEngine:
 
             self.last_session = sess_s
             self.last_combat_gen = gen_s
+            self.last_combat_gen_num = gen_num
             self.last_seq = seq_i
             self.last_sim_t = sim_t
             self.last_px = res.px

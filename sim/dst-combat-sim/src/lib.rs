@@ -724,12 +724,13 @@ impl CombatEnv {
                 }
             }
             VerbAction::DetachHead => {
-                // `0t` instant `UNEQUIP` ejects attached slurper live onto ground, preserving exact ID/HP/CD (`CX-02`)!
+                // `0t` instant `UNEQUIP` ejects attached slurper live onto ground, preserving exact ID/HP
+                // and real-time remaining CD from absolute `slurper_atk_ready_tick` (`CX-02` / `rev 5`)!
                 if self.player.slurper_on_head {
                     self.player.exit_swing();
                     self.player.slurper_on_head = false;
                     let shp = self.player.slurper_hp.max(1.0);
-                    let saved_cd = self.player.slurper_saved_cd;
+                    let rem_cd_ticks = self.player.slurper_atk_ready_tick.saturating_sub(self.tick) as u32;
                     let sid = self.player.slurper_mob_id;
                     if let Some(m) = self
                         .mobs
@@ -740,7 +741,8 @@ impl CombatEnv {
                         m.x = self.player.x + 0.6;
                         m.z = self.player.z;
                         m.hp = shp;
-                        m.set_atk_cd(saved_cd);
+                        m.atk_cd_ticks = rem_cd_ticks;
+                        m.atk_cd = (rem_cd_ticks as f32) * DT;
                         m.enter_state(MobState::Idle, 0);
                     } else {
                         let id = self.next_mob_id;
@@ -755,7 +757,8 @@ impl CombatEnv {
                             &mut self.rng,
                         );
                         m.hp = shp;
-                        m.set_atk_cd(saved_cd);
+                        m.atk_cd_ticks = rem_cd_ticks;
+                        m.atk_cd = (rem_cd_ticks as f32) * DT;
                         self.mobs.push(m);
                     }
                 }
@@ -1189,7 +1192,8 @@ impl CombatEnv {
                         self.player.short_action = None;
                         if self.player.has_lantern_carried && self.player.ground_lantern.is_none() {
                             self.player.has_lantern_carried = false;
-                            if self.player.hands == WeaponKind::Lantern {
+                            let was_equipped = self.player.hands == WeaponKind::Lantern;
+                            if was_equipped {
                                 self.player.hands = WeaponKind::None;
                             }
                             let lid = self.hazards.alloc_id();
@@ -1200,13 +1204,18 @@ impl CombatEnv {
                                 lit: self.player.lantern_fuel > 0.0,
                                 age_secs: 0.0,
                             });
-                            self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
+                            // Dropping an equipped hand lantern frees HANDS, not a main-inventory slot!
+                            if !was_equipped {
+                                self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
+                            }
                         }
                     }
                     ShortActionKind::PickupLantern => {
                         self.player.short_action = None;
                         if let Some(gl) = self.player.ground_lantern.take() {
-                            if dist(self.player.x, self.player.z, gl.x, gl.z) <= INTERACT_RANGE + 0.5 {
+                            if self.player.inv_free_slots > 0
+                                && dist(self.player.x, self.player.z, gl.x, gl.z) <= INTERACT_RANGE + 0.5
+                            {
                                 self.player.has_lantern_carried = true;
                                 self.player.inv_free_slots = self.player.inv_free_slots.saturating_sub(1);
                             } else {
@@ -1218,6 +1227,9 @@ impl CombatEnv {
                         self.player.short_action = None;
                         if self.player.bulb_cnt > 0 && self.player.lantern_fuel < LANTERN_FULL_SECS {
                             self.player.bulb_cnt -= 1;
+                            if self.player.bulb_cnt == 0 {
+                                self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
+                            }
                             self.player.lantern_fuel =
                                 (self.player.lantern_fuel + LANTERN_BULB_REFUEL_SECS)
                                     .min(LANTERN_FULL_SECS);
@@ -1225,35 +1237,36 @@ impl CombatEnv {
                     }
                     ShortActionKind::PickupTorch { target_id } => {
                         self.player.short_action = None;
-                        let fuel_opt = self
-                            .hazards
-                            .take_landed_torch_by_id(target_id, self.player.x, self.player.z, INTERACT_RANGE + 0.5)
-                            .or_else(|| {
-                                self.hazards.take_nearest_landed_torch(
-                                    self.player.x,
-                                    self.player.z,
-                                    INTERACT_RANGE + 0.5,
-                                )
-                            });
-                        if let Some(fuel) = fuel_opt {
-                            self.player.torch_fuels.push(fuel);
-                            self.player.inv_free_slots = self.player.inv_free_slots.saturating_sub(1);
+                        if self.player.inv_free_slots > 0 {
+                            if let Some(fuel) = self.hazards.take_landed_torch_by_id(
+                                target_id,
+                                self.player.x,
+                                self.player.z,
+                                INTERACT_RANGE + 0.5,
+                            ) {
+                                self.player.torch_fuels.push(fuel);
+                                self.player.inv_free_slots = self.player.inv_free_slots.saturating_sub(1);
+                            }
                         }
                     }
                     ShortActionKind::PickupGroundGear { target_id } => {
                         self.player.short_action = None;
-                        let item_opt = self
-                            .hazards
-                            .take_gear_by_id(target_id, self.player.x, self.player.z, INTERACT_RANGE + 0.5)
-                            .or_else(|| {
-                                self.hazards.take_nearest_gear(
+                        if let Some(peek_item) = self.hazards.peek_gear_by_id(
+                            target_id,
+                            self.player.x,
+                            self.player.z,
+                            INTERACT_RANGE + 0.5,
+                        ) {
+                            if self.player.can_pickup_gear(&peek_item) {
+                                if let Some(item) = self.hazards.take_gear_by_id(
+                                    target_id,
                                     self.player.x,
                                     self.player.z,
                                     INTERACT_RANGE + 0.5,
-                                )
-                            });
-                        if let Some(item) = item_opt {
-                            self.player.pickup_gear_item(item, &mut self.hazards);
+                                ) {
+                                    self.player.pickup_gear_item(item, &mut self.hazards);
+                                }
+                            }
                         }
                     }
                 }
@@ -1431,8 +1444,8 @@ impl CombatEnv {
         if let Some(sidx) = events.slurper_attach_idx {
             let sid = self.mobs[sidx].id;
             let shp = self.mobs[sidx].hp;
-            let scd = self.mobs[sidx].atk_cd;
-            self.player.attach_slurper(sid, shp, scd, &mut self.hazards);
+            let ready_tick = self.tick.saturating_add(self.mobs[sidx].atk_cd_ticks as u64);
+            self.player.attach_slurper(sid, shp, ready_tick, &mut self.hazards);
         }
 
         // 6b. CX-19a: Pairwise mass-weighted grounded character physics separation
@@ -1726,51 +1739,66 @@ impl CombatEnv {
         self.hazards.projectiles.retain(|p| p.alive);
 
         // 2. Ruinsnightmare Horn Pincers (cubic `5.5 -> 13.5 u/s`, `1.25+r` offset `0.4u` fwd)
-        // CX-08 (`ruinsnightmare_horn_attack.lua:55-76`): check horn-to-fixed-center `d² < 3.0` (`1.732u`)
-        // BEFORE applying damage, removing partner immediately on collision!
-        let mut partners_to_remove: Vec<u32> = Vec::new();
-        for hp in &mut self.hazards.horn_pincers {
-            if !hp.alive {
+        // CX-08 (`ruinsnightmare_horn_attack.lua:55-76`, `rev 5` §6):
+        // Step position FIRST, then check horn-to-fixed-center `d² < 3.0` (`1.732u`) BEFORE applying damage,
+        // and immediately invalidate the partner horn inside the loop so neither horn can hit after clash!
+        let n_horns = self.hazards.horn_pincers.len();
+        for i in 0..n_horns {
+            if !self.hazards.horn_pincers[i].alive {
                 continue;
             }
-            hp.age_secs += DT;
-            if hp.clashing {
-                if hp.post_ticks > 0 {
-                    hp.post_ticks -= 1;
+            self.hazards.horn_pincers[i].age_secs += DT;
+            if self.hazards.horn_pincers[i].clashing {
+                if self.hazards.horn_pincers[i].post_ticks > 0 {
+                    self.hazards.horn_pincers[i].post_ticks -= 1;
                 }
-                if hp.post_ticks == 0 {
-                    hp.alive = false;
+                if self.hazards.horn_pincers[i].post_ticks == 0 {
+                    self.hazards.horn_pincers[i].alive = false;
                 }
                 continue;
             }
-            if dist_sq(hp.x, hp.z, hp.collision_x, hp.collision_z) < 3.0 {
-                hp.clashing = true;
-                hp.post_ticks = 20;
-                partners_to_remove.push(hp.pair_id);
+            let (nx, nz, cx, cz, dir_x, dir_z, pair_id, dmg, hit_player, expired) = {
+                let hp = &mut self.hazards.horn_pincers[i];
+                hp.elapsed += DT;
+                let t = (hp.elapsed / 0.7).clamp(0.0, 1.0);
+                hp.speed = 5.5 + 8.0 * (t * t * t);
+                hp.x += hp.dir_x * hp.speed * DT;
+                hp.z += hp.dir_z * hp.speed * DT;
+                (
+                    hp.x,
+                    hp.z,
+                    hp.collision_x,
+                    hp.collision_z,
+                    hp.dir_x,
+                    hp.dir_z,
+                    hp.pair_id,
+                    hp.damage,
+                    hp.hit_player,
+                    hp.elapsed >= 2.5,
+                )
+            };
+            if dist_sq(nx, nz, cx, cz) < 3.0 {
+                self.hazards.horn_pincers[i].clashing = true;
+                self.hazards.horn_pincers[i].post_ticks = 20;
+                for j in 0..n_horns {
+                    if j != i && self.hazards.horn_pincers[j].id == pair_id {
+                        self.hazards.horn_pincers[j].alive = false;
+                    }
+                }
                 continue;
             }
-            hp.elapsed += DT;
-            let t = (hp.elapsed / 0.7).clamp(0.0, 1.0);
-            hp.speed = 5.5 + 8.0 * (t * t * t);
-            hp.x += hp.dir_x * hp.speed * DT;
-            hp.z += hp.dir_z * hp.speed * DT;
-            if !hp.hit_player && !self.player.dead {
-                let hx = hp.x + hp.dir_x * HORN_PINCER_FWD_OFFSET;
-                let hz = hp.z + hp.dir_z * HORN_PINCER_FWD_OFFSET;
+            if !hit_player && !self.player.dead {
+                let hx = nx + dir_x * HORN_PINCER_FWD_OFFSET;
+                let hz = nz + dir_z * HORN_PINCER_FWD_OFFSET;
                 if dist(hx, hz, self.player.x, self.player.z)
                     < HORN_PINCER_HITDIST + WILSON_PHYSICS_RADIUS
                 {
-                    hp.hit_player = true;
-                    self.player.apply_damage_ext(self.tick, hp.damage, false, false, false);
+                    self.hazards.horn_pincers[i].hit_player = true;
+                    self.player.apply_damage_ext(self.tick, dmg, false, false, false);
                 }
             }
-            if hp.elapsed >= 2.5 {
-                hp.alive = false;
-            }
-        }
-        for pid in partners_to_remove {
-            if let Some(p) = self.hazards.horn_pincers.iter_mut().find(|h| h.id == pid) {
-                p.alive = false;
+            if expired {
+                self.hazards.horn_pincers[i].alive = false;
             }
         }
         self.hazards.horn_pincers.retain(|p| p.alive);
@@ -1958,7 +1986,13 @@ impl CombatEnv {
                 return true;
             }
         }
-        if self.player.taking_fire_dmg && self.player.hp <= 25.0 {
+        let spring_fire_mult = if self.config.spring_combat_mod > 1.0 {
+            SPRING_FIRE_RANGE_MOD
+        } else {
+            1.0
+        };
+        let fire_dmg_r = FIREHOUND_FIRE_RADIUS * spring_fire_mult;
+        if self.hazards.fires.iter().any(|f| f.alive && dist(px, pz, f.x, f.z) < fire_dmg_r) {
             return true;
         }
         false
@@ -1974,12 +2008,17 @@ impl CombatEnv {
         let no_imminent_hazard = !self.has_imminent_lethal_hazard();
         match self.goal.mode {
             GoalMode::EngageTarget => {
-                // CX-02: attached slurper (`absorbed_on_head`) MUST NOT count as target killed!
+                // CX-02 / CX-25 (`rev 5`): attached slurper (`absorbed_on_head`) MUST NOT count as killed,
+                // AND an aggroed non-goal bystander/herd partner still actively chasing Wilson prevents premature `Won`!
                 let any_goal_alive = self
                     .mobs
                     .iter()
                     .any(|m| m.is_goal_target && (m.alive() || m.absorbed_on_head));
-                if !any_goal_alive && no_waves && no_imminent_hazard {
+                let any_targeting_bystander = self
+                    .mobs
+                    .iter()
+                    .any(|m| m.alive() && m.targeting_player());
+                if !any_goal_alive && !any_targeting_bystander && no_waves && no_imminent_hazard {
                     self.done = true;
                     self.outcome = Outcome::Won;
                     return;

@@ -1366,9 +1366,14 @@ class CombatFrameObsTracker:
                     }
                 )
 
-        # Icehound cold chill flag
+        # Icehound cold chill flag (`self[59]`: frozen also sets 1.0 matching obs.rs:219 & modmain.lua)
         coldness = float(p.get("coldness", 0.0) or 0.0)
-        in_cold_chill = bool(p.get("in_cold_chill", False)) or (coldness > 0.0) or (t <= self.cold_chill_until_t)
+        in_cold_chill = (
+            bool(p.get("in_cold_chill", False))
+            or p_frozen
+            or (coldness > 0.0)
+            or (t <= self.cold_chill_until_t)
+        )
 
         # -------------------------------------------------------------------
         # Process hazards, lights, webs, drops & obstacles (Block 4: offsets 584..776)
@@ -1776,6 +1781,10 @@ class CombatFrameObsTracker:
             if (not p_busy) and (mode_id != GOAL_EVADE_AND_ESCAPE):
                 for k, m in enumerate(top_mobs):
                     if not (m["can_attack"] and m["can_see"]):
+                        continue
+                    # Operator directive #55: ordinary splumonkeys (`monkey_normal`) are non-hostile bystanders
+                    # Wilson must not attack unless explicitly designated as a goal target (matches obs.rs & modmain.lua).
+                    if m["species_id"] == SPECIES_NAME_TO_ID["monkey_normal"] and not m["is_goal_target"]:
                         continue
                     if mode_id == GOAL_DEFEND_ONLY:
                         if not (m["targeting_player"] or m["hostile"] or m["is_goal_target"]):

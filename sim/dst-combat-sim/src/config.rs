@@ -9,7 +9,7 @@ pub const ENGINE_VERSION: &str = "0.1.0";
 pub const OBS_SCHEMA_VERSION: &str = "combat_v1";
 pub const DST_TARGET_BUILD: &str = "768999";
 /// Monotonic simulator transition-semantics revision mixed into `ENGINE_FINGERPRINT`.
-pub const SIM_SEMANTICS_REV: u32 = 4;
+pub const SIM_SEMANTICS_REV: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // Frozen `combat_v1` tensor & action dimensions

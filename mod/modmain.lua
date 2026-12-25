@@ -6866,14 +6866,11 @@ do
     local function crl_check_handoff(frame, resp)
         if not combat_rl.active then return false end
         local t = now()
-        if resp and resp.handoff_ready == true then
-            local h_reason = resp.handoff_reason or "policy_handoff"
-            local h_outcome = crl_outcome_from_reason(h_reason, resp.handoff_outcome)
-            crl_finish_encounter(h_outcome, h_reason)
-            return true
-        end
         local lc = lifecycle()
-        if lc == "ghost" or (frame and frame.p and frame.p.hp ~= nil and frame.p.hp <= 0) then
+        local player = G.ThePlayer
+        local hp_now = player and player:IsValid() and player.replica and player.replica.health
+            and player.replica.health:GetCurrent() or (frame and frame.p and frame.p.hp)
+        if lc == "ghost" or (hp_now ~= nil and hp_now <= 0) then
             crl_finish_encounter("death", "player_died")
             return true
         end
@@ -6881,9 +6878,24 @@ do
             crl_finish_encounter("timeout", "timeout")
             return true
         end
+        local inv = player and player:IsValid() and player.replica and player.replica.inventory
+        local live_head = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD)
+        local live_head_pr = live_head and live_head.prefab or nil
+        local slurper_latched = (live_head_pr == "slurper" or live_head_pr == "bat_boss" or live_head_pr == "bat_boss_shadow")
+            or (frame and frame.p and (frame.p.head_slurper == true or frame.p.slurper_head == true)) == true
+        if resp and resp.handoff_ready == true then
+            local h_reason = resp.handoff_reason or "policy_handoff"
+            local h_outcome = crl_outcome_from_reason(h_reason, resp.handoff_outcome)
+            -- CX-M3: Never let a pipelined non-fatal handoff_ready reply declare cleared/escaped while a slurper is latched!
+            if slurper_latched and h_outcome ~= "death" and h_outcome ~= "timeout" and h_outcome ~= "cancelled" then
+                combat_rl.clear_since = nil
+                return false
+            end
+            crl_finish_encounter(h_outcome, h_reason)
+            return true
+        end
         if not frame then return false end
-        -- CX-M3: Never declare encounter cleared/escaped while a slurper is latched on Wilson's head!
-        if frame.p and (frame.p.head_slurper == true or frame.p.slurper_head == true) then
+        if slurper_latched then
             combat_rl.clear_since = nil
             return false
         end
@@ -7490,8 +7502,8 @@ do
             end
             combat_rl.last_applied = my_id
             if resp.handoff_ready == true then
-                pcall(crl_check_handoff, combat_rl.last_frame, resp)
-                return
+                local ok_h, ended = pcall(crl_check_handoff, combat_rl.last_frame, resp)
+                if ok_h and ended then return end
             end
             pcall(combat_rl_execute, resp, my_id)
         end, "POST", payload)

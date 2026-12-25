@@ -123,7 +123,7 @@ pub const SCENARIOS: &[ScenarioDef] = &[
     ScenarioDef { id: 47, stage: 2, name: "s2_clockwork_knight_rook", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROAD) },
     ScenarioDef { id: 48, stage: 2, name: "s2_clockwork_trio_2axe", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
     ScenarioDef { id: 49, stage: 2, name: "s2_shadow_pair", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
-    ScenarioDef { id: 50, stage: 2, name: "s2_shadow_trio", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_RUINS_ROOM) },
+    ScenarioDef { id: 50, stage: 2, name: "s2_shadow_trio", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
     ScenarioDef { id: 51, stage: 2, name: "s2_hound_pack_elemental", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
     ScenarioDef { id: 52, stage: 2, name: "s2_bunnyman_pack_meat", goal_mode: GoalMode::DefendOnly, is_cave: true, preferred_archetype: Some(ARCH_CAVES_BUNNY_VILLAGE) },
     ScenarioDef { id: 53, stage: 2, name: "s2_monkey_pack_panflute", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_RUINS_ROOM) },
@@ -132,7 +132,7 @@ pub const SCENARIOS: &[ScenarioDef] = &[
     ScenarioDef { id: 56, stage: 2, name: "s2_bat_flock_3", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_FUNGAL) },
     ScenarioDef { id: 57, stage: 2, name: "s2_frog_pack_3", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_COAST) },
     ScenarioDef { id: 58, stage: 2, name: "s2_dark_lantern_fight", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_MUD) },
-    ScenarioDef { id: 59, stage: 2, name: "s2_evade_and_escape_ruins", goal_mode: GoalMode::EvadeAndEscape, is_cave: true, preferred_archetype: Some(ARCH_CAVES_RUINS_ROOM) },
+    ScenarioDef { id: 59, stage: 2, name: "s2_evade_and_escape_ruins", goal_mode: GoalMode::EvadeAndEscape, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
 
     // --- Stage 3: Waves & Dense Ruins Clutter (IDs 60..=67) ---
     ScenarioDef { id: 60, stage: 3, name: "s3_hound_wave_4", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROAD) },
@@ -242,21 +242,151 @@ pub struct BuiltScenario {
     pub pending_waves: Vec<WaveSpawn>,
 }
 
-fn choose_arena_idx(bank: &ArenaBank, def: &ScenarioDef, pinned: Option<usize>, rng: &mut Rng) -> usize {
+fn choose_arena_idx_for(
+    bank: &ArenaBank,
+    is_cave: bool,
+    preferred_archetype: Option<u8>,
+    pinned: Option<usize>,
+    rng: &mut Rng,
+) -> usize {
     if let Some(idx) = pinned {
         return idx.min(bank.arenas.len().saturating_sub(1));
     }
-    if let Some(arch) = def.preferred_archetype {
+    if let Some(arch) = preferred_archetype {
         let list = &bank.by_archetype[arch as usize];
         if !list.is_empty() {
             return list[rng.range_usize(list.len())];
         }
     }
-    let shard_list = if def.is_cave { &bank.cave_indices } else { &bank.surface_indices };
+    let shard_list = if is_cave { &bank.cave_indices } else { &bank.surface_indices };
     if !shard_list.is_empty() {
         return shard_list[rng.range_usize(shard_list.len())];
     }
     rng.range_usize(bank.arenas.len())
+}
+
+/// Place an approach-aligned `(fx, fz)` unit direction from `(px, pz)` toward `target`,
+/// returning `(fx, fz)` (defaults to `(1, 0)` if degenerate).
+#[inline]
+fn approach_unit(px: f32, pz: f32, tx: f32, tz: f32) -> (f32, f32) {
+    let dx = tx - px;
+    let dz = tz - pz;
+    let d = dx.hypot(dz);
+    if d > 1e-3 {
+        (dx / d, dz / d)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+/// Place a second mob at distance `back` behind `(b1x, b1z)` along `(fx, fz)`, falling back to
+/// perpendicular / mirrored offsets if the forward cell hits an arena boundary so the two mobs
+/// stay cleanly separated on passable land (matching live `server-operations.mjs` spacing!).
+fn place_offset_passable(
+    arena: &ArenaState,
+    ax: f32,
+    az: f32,
+    fx: f32,
+    fz: f32,
+    back: f32,
+    side: f32,
+    min_sep: f32,
+) -> (f32, f32) {
+    let candidates = [
+        (ax + fx * back - fz * side, az + fz * back + fx * side),
+        (ax - fz * back + fx * side, az + fx * back + fz * side),
+        (ax + fz * back - fx * side, az - fx * back - fz * side),
+        (ax - fx * back - fz * side, az - fz * back + fx * side),
+    ];
+    for &(cx, cz) in &candidates {
+        if arena.is_passable(cx, cz) {
+            let (rx, rz) = arena.resolve_move(cx, cz, cx, cz, 0.7, false);
+            if dist(ax, az, rx, rz) >= min_sep {
+                return (rx, rz);
+            }
+        }
+    }
+    arena.clamp_passable(candidates[0].0, candidates[0].1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlyWeaponMode {
+    AnyMelee,
+    TwoAxes,
+}
+
+/// `SCEN-07`: Apply early-game single-armor trial loadout (`~60%` of Stage 2/3 randomized resets):
+/// single armor slot (`armorwood` OR `footballhat`, 0 spares), `axe`/`spear`/`hambat` (or `2x axe`
+/// for clockwork trio), `0` Pan Flutes (unless `keep_panflute`), and `allow_heal = false` (0 heals
+/// unless `keep_meat`).
+fn apply_early_trial_kit(
+    kit: &mut StartingKit,
+    goal: &mut GoalDirective,
+    rng: &mut Rng,
+    weapon_mode: EarlyWeaponMode,
+    keep_panflute: bool,
+    keep_meat: bool,
+    keep_backpack: bool,
+) {
+    // Reset melee inventory before assigning exact early-game weapon
+    kit.has_hambat = false;
+    kit.hambat_freshness = 0.0;
+    kit.spear_uses = 0.0;
+    kit.axe_uses = 0.0;
+    kit.spare_axes = 0;
+    kit.golden_axe_uses = 0.0;
+
+    match weapon_mode {
+        EarlyWeaponMode::TwoAxes => {
+            kit.initial_hands = WeaponKind::Axe;
+            kit.axe_uses = AXE_USES;
+            kit.spare_axes = 1;
+        }
+        EarlyWeaponMode::AnyMelee => match rng.range_u32(3) {
+            0 => {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = rng.range_f32(75.0, AXE_USES);
+            }
+            1 => {
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = rng.range_f32(90.0, SPEAR_USES);
+            }
+            _ => {
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = rng.range_f32(0.55, 1.0);
+            }
+        },
+    }
+
+    // Single-slot armor ONLY (`armorwood` OR `footballhat`, 0 spares)
+    kit.spare_hats = 0;
+    kit.spare_armorwood = 0;
+    if keep_backpack {
+        kit.head_pct = rng.range_f32(0.80, 1.0);
+        kit.body_pct = 0.0;
+        kit.wearing_backpack = true;
+    } else if rng.chance(0.50) {
+        kit.body_pct = rng.range_f32(0.80, 1.0);
+        kit.head_pct = 0.0;
+    } else {
+        kit.head_pct = rng.range_f32(0.80, 1.0);
+        kit.body_pct = 0.0;
+    }
+
+    if !keep_panflute {
+        kit.panflute_uses = 0;
+    }
+    if !keep_meat {
+        kit.trailmix_cnt = 0;
+        kit.muffin_cnt = 0;
+        kit.blue_cap_cnt = 0;
+        kit.wings_cnt = 0;
+        kit.perogies_cnt = 0;
+        kit.jerky_cnt = 0;
+        kit.small_jerky_cnt = 0;
+        goal.heal_allowed = false;
+    }
 }
 
 fn pick_player_and_mob_spots(
@@ -364,15 +494,49 @@ pub fn build_scenario(
 ) -> BuiltScenario {
     let scenario_id = select_scenario_id(cfg, rng);
     let def = scenario_def(scenario_id);
-    let arena_idx = choose_arena_idx(&bank, def, cfg.arena_index, rng);
-    let mut needs_light = def.is_cave;
-    if cfg.randomize && !def.is_cave && rng.chance(0.15) {
+
+    // Pre-roll shard/environment variants for dual-environment scenarios (`SCEN-04`, `SCEN-06`):
+    // - `50` (`s2_shadow_trio`): surface `2x crawlinghorror + 1x terrorbeak` on Val & 60% train,
+    //   Caves Ruins nightmare trio on 40% train.
+    // - `59` (`s2_evade_and_escape_ruins`): surface daylight no-flute on Val & 55% train,
+    //   Caves dark ruins on 45% train.
+    let shadow_trio_ruins_variant = def.id == 50 && cfg.randomize && rng.chance(0.40);
+    let evade_ruins_cave_variant = def.id == 59 && cfg.randomize && rng.chance(0.45);
+    let effective_is_cave = if def.id == 50 {
+        shadow_trio_ruins_variant
+    } else if def.id == 59 {
+        evade_ruins_cave_variant
+    } else {
+        def.is_cave
+    };
+    let effective_arch = if def.id == 50 {
+        Some(if shadow_trio_ruins_variant {
+            ARCH_CAVES_RUINS_ROOM
+        } else {
+            ARCH_SURFACE_OPEN_FIELD
+        })
+    } else if def.id == 59 {
+        Some(if evade_ruins_cave_variant {
+            ARCH_CAVES_RUINS_ROOM
+        } else {
+            ARCH_SURFACE_OPEN_FIELD
+        })
+    } else {
+        def.preferred_archetype
+    };
+
+    let arena_idx = choose_arena_idx_for(&bank, effective_is_cave, effective_arch, cfg.arena_index, rng);
+    let mut needs_light = effective_is_cave;
+    if cfg.randomize && !effective_is_cave && !matches!(def.id, 44 | 50 | 59) && rng.chance(0.15) {
         needs_light = true;
     }
     let mut arena = ArenaState::new(bank, arena_idx, needs_light);
-    if def.is_cave && def.preferred_archetype == Some(ARCH_CAVES_RUINS_ROOM) {
+    if effective_is_cave && effective_arch == Some(ARCH_CAVES_RUINS_ROOM) {
         arena.nightmare_wild = true;
     }
+
+    // `SCEN-07`: 60% early-game single-armor no-flute no-heal / 40% survival-kit split on randomized Stage 2/3
+    let stage23_early_trial = cfg.randomize && def.stage >= 2 && rng.chance(0.60);
 
     let mut kit = StartingKit::default();
     kit.torch_skill = cfg.torch_skill;
@@ -468,7 +632,11 @@ pub fn build_scenario(
         }
         // 40: 3x spider
         40 => {
-            configure_random_weapon_armor(&mut kit, cfg, rng);
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 5.5, 11.0, rng);
             for (x, z) in spots {
                 mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Spider, x, z, true, false, rng));
@@ -477,7 +645,11 @@ pub fn build_scenario(
         }
         // 41: 2x spider + spider_warrior
         41 => {
-            configure_random_weapon_armor(&mut kit, cfg, rng);
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 5.5, 11.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::SpiderWarrior, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Spider, spots[1].0, spots[1].1, true, false, rng));
@@ -486,12 +658,24 @@ pub fn build_scenario(
         }
         // 42: cave spider trio (`hider` + `spitter` + `dropper`)
         42 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.80;
-            kit.initial_hands = WeaponKind::Hambat;
-            configure_random_weapon_armor(&mut kit, cfg, rng);
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.80;
+                kit.initial_hands = WeaponKind::Hambat;
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                // Val: matches live `cave_spiders` single-armor no-heal trial
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+                kit.axe_uses = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 6.0, 12.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::SpiderHider, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::SpiderSpitter, spots[1].0, spots[1].1, true, false, rng));
@@ -500,138 +684,329 @@ pub fn build_scenario(
             mobs.push(drop);
             (px, pz)
         }
-        // 43: `beefalo_pair_day` (herd split!)
+        // 43: `beefalo_pair_day` (`SCEN-02`: 12u spacing, 2-kill goal, single armorwood + axe!)
         43 => {
-            kit.initial_hands = WeaponKind::Axe;
-            kit.axe_uses = AXE_USES;
-            kit.body_pct = 1.0;
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.0, 10.0, rng);
-            // Place pair close together (`~4u` apart) so hitting one triggers `30u ShareTarget`!
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 9.0, 13.0, rng);
             let b1x = spots[0].0;
             let b1z = spots[0].1;
-            let (b2x, b2z) = arena.clamp_passable(b1x + 3.5, b1z + 1.0);
+            let (fx, fz) = approach_unit(px, pz, b1x, b1z);
+            let pair_sep = if cfg.randomize && rng.chance(0.50) {
+                rng.range_f32(3.5, 6.5)
+            } else if cfg.randomize {
+                rng.range_f32(9.0, 13.5)
+            } else {
+                12.0 // Exact live `server-operations.mjs:279` (`back = (i - 1) * 12`)
+            };
+            let (b2x, b2z) = place_offset_passable(&arena, b1x, b1z, fx, fz, pair_sep, 0.0, 3.0);
+            // Both beefalo are explicit goal targets (2-kill win goal matching live `beefalo_pair`!)
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b1x, b1z, false, true, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b2x, b2z, false, false, rng));
-            goal.max_ticks = 180 * TICK_RATE_HZ;
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b2x, b2z, false, true, rng));
+            goal.max_ticks = 240 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 44: `beefalo_pair_dusk_night` (herd split crossing into darkness -> carry light on pull, fight under stationary light!)
+        // 44: `beefalo_pair_dusk_night` (`SCEN-02`: lit campfire 4u away + 9s dusk + 1 torch + 2 twigs/cutgrass + NO lantern + 12u spacing + 2-kill goal; occasional lantern variant on train!)
         44 => {
-            kit.initial_hands = WeaponKind::Axe;
-            kit.axe_uses = AXE_USES;
-            kit.body_pct = 1.0;
-            kit.has_lantern_carried = true;
-            kit.lantern_pct = 0.80;
-            kit.torch_cnt = 2;
-            kit.grass_cnt = 6;
-            kit.twigs_cnt = 6;
+            let use_campfire_dusk = !cfg.randomize || rng.chance(0.70);
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
             arena.needs_light = false;
-            arena.night_start_tick = Some(15 * TICK_RATE_HZ as u64); // Dusk -> Night at t=15s!
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.0, 10.0, rng);
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 9.0, 13.0, rng);
             let b1x = spots[0].0;
             let b1z = spots[0].1;
-            let (b2x, b2z) = arena.clamp_passable(b1x + 3.5, b1z + 1.0);
+            let (fx, fz) = approach_unit(px, pz, b1x, b1z);
+            let pair_sep = if cfg.randomize && rng.chance(0.50) {
+                rng.range_f32(3.5, 6.5)
+            } else if cfg.randomize {
+                rng.range_f32(9.0, 13.5)
+            } else {
+                12.0
+            };
+            let (b2x, b2z) = place_offset_passable(&arena, b1x, b1z, fx, fz, pair_sep, 0.0, 3.0);
+            if use_campfire_dusk {
+                // Exact live `server-operations.mjs:311-327`: campfire 4u perpendicular to approach,
+                // 9s dusk -> night, 1 torch + 2 twigs + 2 cutgrass, NO lantern!
+                kit.has_lantern_carried = false;
+                kit.lantern_pct = 0.0;
+                kit.torch_cnt = 1;
+                kit.twigs_cnt = 2;
+                kit.grass_cnt = 2;
+                let (firex, firez) = arena.clamp_passable(px - fz * 4.0, pz + fx * 4.0);
+                arena.extra_lights.push((firex, firez, 5.0, 0));
+                arena.night_start_tick = Some(9 * TICK_RATE_HZ as u64);
+            } else {
+                // Occasional carried-lantern survival variant (30% train)
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = rng.range_f32(0.55, 0.90);
+                kit.torch_cnt = 2;
+                kit.grass_cnt = 6;
+                kit.twigs_cnt = 6;
+                let dusk_s = 12 + rng.range_u32(7);
+                arena.night_start_tick = Some(dusk_s as u64 * TICK_RATE_HZ as u64);
+            }
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b1x, b1z, false, true, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b2x, b2z, false, false, rng));
-            goal.max_ticks = 200 * TICK_RATE_HZ;
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b2x, b2z, false, true, rng));
+            goal.max_ticks = 260 * TICK_RATE_HZ;
             (px, pz)
         }
         // 45: `frankenpig_panflute_trap` (Pan Flute carried, but `frankenpig` is IMMUNE!)
         45 => {
-            kit.initial_hands = WeaponKind::Axe;
-            kit.axe_uses = AXE_USES;
-            kit.body_pct = 1.0;
-            kit.head_pct = 1.0;
             kit.panflute_uses = 5;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, true, false, false);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_pct = 1.0;
+                kit.head_pct = 1.0;
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 6.0, 10.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Frankenpig, spots[0].0, spots[0].1, true, false, rng));
             (px, pz)
         }
-        // 46: `clockwork_pair` (`bishop` + `knight`)
+        // 46: `clockwork_pair` (`SCEN-03`: live `1 axe + 1 armorwood`, no flute/heal on Val & 60% train; same-species pairs on `SCEN-08` train!)
         46 => {
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.85;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.panflute_uses = 3;
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 7.0, 13.0, rng);
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Bishop, spots[0].0, spots[0].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Knight, spots[1].0, spots[1].1, true, false, rng));
-            goal.max_ticks = 180 * TICK_RATE_HZ;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.panflute_uses = if rng.chance(0.50) { 3 } else { 0 };
+            } else {
+                // Exact live `clockwork_pair`: 1 axe + single armorwood, 0 flute, 0 heal!
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+                kit.panflute_uses = 0;
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 8.0, 13.0, rng);
+            let (sp0, sp1) = if cfg.randomize && rng.chance(0.25) {
+                // `SCEN-08`: same-species clockwork pairs (`knight_pair`, `bishop_pair`, `rook_pair`)
+                match rng.range_u32(3) {
+                    0 => (SpeciesId::Knight, SpeciesId::Knight),
+                    1 => (SpeciesId::Bishop, SpeciesId::Bishop),
+                    _ => (SpeciesId::Rook, SpeciesId::Rook),
+                }
+            } else {
+                (SpeciesId::Bishop, SpeciesId::Knight)
+            };
+            mobs.push(Mob::spawn(alloc_mob(), sp0, spots[0].0, spots[0].1, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), sp1, spots[1].0, spots[1].1, true, false, rng));
+            goal.max_ticks = 200 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 47: `knight + rook` (operator rule: give rooks room while fighting another enemy!)
+        // 47: `knight + rook` (`SCEN-03`: give rooks room! Single armorwood + axe on Val & 60% train)
         47 => {
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.85;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 7.0, 13.0, rng);
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Knight, spots[0].0, spots[0].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Rook, spots[1].0, spots[1].1, true, false, rng));
-            goal.max_ticks = 180 * TICK_RATE_HZ;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 8.0, 13.0, rng);
+            let (fx, fz) = approach_unit(px, pz, spots[0].0, spots[0].1);
+            let (rx, rz) = place_offset_passable(&arena, spots[0].0, spots[0].1, fx, fz, 5.5, 1.5, 2.5);
+            let sp0 = if cfg.randomize && rng.chance(0.20) {
+                SpeciesId::Bishop
+            } else {
+                SpeciesId::Knight
+            };
+            mobs.push(Mob::spawn(alloc_mob(), sp0, spots[0].0, spots[0].1, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Rook, rx, rz, true, false, rng));
+            goal.max_ticks = 200 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 48: `clockwork_trio_2axe` (bishop + knight + rook, 2700 HP -> 100 axe hits -> mandatory spare axe swap!)
+        // 48: `clockwork_trio_2axe` (`SCEN-03`: 2 axes + single armorwood ONLY, Rook +6u back, 0 flute/heal on Val & 60% train!)
         48 => {
-            kit.initial_hands = WeaponKind::Axe;
-            kit.axe_uses = AXE_USES;
-            kit.spare_axes = 1; // 2nd axe in inventory!
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.spare_armorwood = 1;
-            kit.panflute_uses = 3;
-            kit.trailmix_cnt = 2;
-            goal.heal_allowed = true;
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 7.5, 14.0, rng);
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Bishop, spots[0].0, spots[0].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Knight, spots[1].0, spots[1].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Rook, spots[2].0, spots[2].1, true, false, rng));
-            goal.max_ticks = 240 * TICK_RATE_HZ;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::TwoAxes, false, false, false);
+            } else if cfg.randomize {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.spare_axes = 1;
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.spare_armorwood = 1;
+                kit.panflute_uses = 3;
+                kit.trailmix_cnt = 2;
+                goal.heal_allowed = true;
+            } else {
+                // Exact live `clockwork_trio`: 2 axes + single armorwood ONLY, 0 helmet, 0 flute, 0 heal!
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.spare_axes = 1;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+                kit.spare_hats = 0;
+                kit.spare_armorwood = 0;
+                kit.panflute_uses = 0;
+                kit.trailmix_cnt = 0;
+                goal.heal_allowed = false;
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 9.0, 13.0, rng);
+            let (fx, fz) = approach_unit(px, pz, spots[0].0, spots[0].1);
+            let cx = spots[0].0;
+            let cz = spots[0].1;
+            let (p0x, p0z) = place_offset_passable(&arena, cx, cz, fx, fz, 0.0, -1.5, 0.5);
+            let (p1x, p1z) = place_offset_passable(&arena, cx, cz, fx, fz, 0.0, 1.5, 0.5);
+            // Exact live `server-operations.mjs:280`: Rook spawns `+6.0u` behind Bishop & Knight!
+            let (p2x, p2z) = place_offset_passable(&arena, cx, cz, fx, fz, 6.0, 0.0, 3.0);
+            let (sp0, sp1, sp2) = if cfg.randomize && rng.chance(0.15) {
+                // `SCEN-08`: same-species clockwork trios (`knight_trio`, `bishop_trio`, `rook_trio`)
+                match rng.range_u32(3) {
+                    0 => (SpeciesId::Knight, SpeciesId::Knight, SpeciesId::Knight),
+                    1 => (SpeciesId::Bishop, SpeciesId::Bishop, SpeciesId::Bishop),
+                    _ => (SpeciesId::Rook, SpeciesId::Rook, SpeciesId::Rook),
+                }
+            } else {
+                (SpeciesId::Bishop, SpeciesId::Knight, SpeciesId::Rook)
+            };
+            mobs.push(Mob::spawn(alloc_mob(), sp0, p0x, p0z, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), sp1, p1x, p1z, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), sp2, p2x, p2z, true, false, rng));
+            goal.max_ticks = 260 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 49: `shadow_pair` (`crawlinghorror + terrorbeak`)
+        // 49: `shadow_pair` (`SCEN-04`: `sanity = 0.0`, `Axe + single armorwood` on Val & 60% train; same-species pairs on `SCEN-08` train!)
         49 => {
-            kit.sanity = 15.0;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Spear;
-            kit.spear_uses = SPEAR_USES;
-            configure_random_weapon_armor(&mut kit, cfg, rng);
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.0, 12.0, rng);
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::CrawlingHorror, spots[0].0, spots[0].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Terrorbeak, spots[1].0, spots[1].1, true, false, rng));
+            kit.sanity = 0.0;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                // Exact live `shadow_pair`: sanity = 0, axe + single armorwood!
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 7.0, 12.0, rng);
+            let (sp0, sp1) = if cfg.randomize && rng.chance(0.25) {
+                if rng.chance(0.50) {
+                    (SpeciesId::CrawlingHorror, SpeciesId::CrawlingHorror)
+                } else {
+                    (SpeciesId::Terrorbeak, SpeciesId::Terrorbeak)
+                }
+            } else {
+                (SpeciesId::CrawlingHorror, SpeciesId::Terrorbeak)
+            };
+            mobs.push(Mob::spawn(alloc_mob(), sp0, spots[0].0, spots[0].1, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), sp1, spots[1].0, spots[1].1, true, false, rng));
             (px, pz)
         }
-        // 50: `shadow_trio` (`crawlingnightmare + nightmarebeak + ruinsnightmare`)
+        // 50: `shadow_trio` (`SCEN-04`: surface `2x crawlinghorror + 1x terrorbeak` at `sanity=0` on Val & 60% train; Caves Ruins nightmare trio on 40% train!)
         50 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.85;
-            kit.trailmix_cnt = 2;
-            goal.heal_allowed = true;
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 6.5, 13.0, rng);
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::CrawlingNightmare, spots[0].0, spots[0].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Nightmarebeak, spots[1].0, spots[1].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::RuinsNightmare, spots[2].0, spots[2].1, true, false, rng));
-            goal.max_ticks = 180 * TICK_RATE_HZ;
-            (px, pz)
+            if shadow_trio_ruins_variant {
+                if stage23_early_trial {
+                    apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                } else {
+                    kit.head_pct = 1.0;
+                    kit.body_pct = 1.0;
+                    kit.spare_hats = 1;
+                    kit.initial_hands = WeaponKind::Hambat;
+                    kit.has_hambat = true;
+                    kit.hambat_freshness = 0.85;
+                    kit.trailmix_cnt = 2;
+                    goal.heal_allowed = true;
+                }
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 6.5, 13.0, rng);
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::CrawlingNightmare, spots[0].0, spots[0].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Nightmarebeak, spots[1].0, spots[1].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::RuinsNightmare, spots[2].0, spots[2].1, true, false, rng));
+                goal.max_ticks = 200 * TICK_RATE_HZ;
+                (px, pz)
+            } else {
+                // Exact live surface `shadow_trio`: `2x crawlinghorror + 1x terrorbeak` at `sanity = 0.0`!
+                kit.sanity = 0.0;
+                if stage23_early_trial {
+                    apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                } else if cfg.randomize {
+                    kit.head_pct = 1.0;
+                    kit.body_pct = 1.0;
+                    kit.trailmix_cnt = 1;
+                    goal.heal_allowed = true;
+                    configure_random_weapon_armor(&mut kit, cfg, rng);
+                } else {
+                    kit.initial_hands = WeaponKind::Axe;
+                    kit.axe_uses = AXE_USES;
+                    kit.body_pct = 1.0;
+                    kit.head_pct = 0.0;
+                }
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 7.0, 13.0, rng);
+                let (sp0, sp1, sp2) = if cfg.randomize && rng.chance(0.20) {
+                    // `SCEN-08`: `nightmare_three` / same-species shadow trio variants
+                    match rng.range_u32(3) {
+                        0 => (SpeciesId::CrawlingHorror, SpeciesId::Terrorbeak, SpeciesId::Terrorbeak),
+                        1 => (SpeciesId::CrawlingHorror, SpeciesId::CrawlingHorror, SpeciesId::CrawlingHorror),
+                        _ => (SpeciesId::Terrorbeak, SpeciesId::Terrorbeak, SpeciesId::Terrorbeak),
+                    }
+                } else {
+                    (SpeciesId::CrawlingHorror, SpeciesId::CrawlingHorror, SpeciesId::Terrorbeak)
+                };
+                mobs.push(Mob::spawn(alloc_mob(), sp0, spots[0].0, spots[0].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), sp1, spots[1].0, spots[1].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), sp2, spots[2].0, spots[2].1, true, false, rng));
+                goal.max_ticks = 200 * TICK_RATE_HZ;
+                (px, pz)
+            }
         }
         // 51: `hound_pack_elemental` (`hound + firehound + 2x icehound`)
         51 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Spear;
-            kit.spear_uses = SPEAR_USES;
-            configure_random_weapon_armor(&mut kit, cfg, rng);
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = SPEAR_USES;
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = SPEAR_USES;
+                kit.axe_uses = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 4, 7.0, 13.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Firehound, spots[1].0, spots[1].1, true, false, rng));
@@ -639,31 +1014,56 @@ pub fn build_scenario(
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Icehound, spots[3].0, spots[3].1, true, false, rng));
             (px, pz)
         }
-        // 52: `bunnyman_pack_meat` (carrying Pierogi -> `8u` meat aggro + `30u` ShareTarget!)
+        // 52: `bunnyman_pack_meat` (Pierogi -> `8u` meat aggro + `30u` ShareTarget; `SCEN-08` 30% train `bunnyman_pair` pre-aggro without meat!)
         52 => {
-            kit.perogies_cnt = 2;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Spear;
-            kit.spear_uses = SPEAR_USES;
-            goal.heal_allowed = true;
-            // Spawn within `< 7.5u` so bunnymen immediately spot Wilson's Pierogi (`8.0u` meat aggro)!
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 4.5, 7.2, rng);
-            for (x, z) in spots {
-                let mut bm = Mob::spawn(alloc_mob(), SpeciesId::Bunnyman, x, z, false, false, rng);
-                bm.retarget_ticks = 1; // Immediate meat scan on tick 1
-                mobs.push(bm);
+            let bunny_pair_no_meat = cfg.randomize && rng.chance(0.30);
+            if bunny_pair_no_meat {
+                if stage23_early_trial {
+                    apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                } else {
+                    kit.head_pct = 1.0;
+                    kit.body_pct = 1.0;
+                    configure_random_weapon_armor(&mut kit, cfg, rng);
+                }
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.0, 11.0, rng);
+                for (x, z) in spots {
+                    mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Bunnyman, x, z, true, false, rng));
+                }
+                (px, pz)
+            } else {
+                kit.perogies_cnt = 2;
+                if stage23_early_trial {
+                    apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, true, false);
+                    goal.heal_allowed = false;
+                } else {
+                    kit.head_pct = 1.0;
+                    kit.body_pct = 1.0;
+                    kit.initial_hands = WeaponKind::Spear;
+                    kit.spear_uses = SPEAR_USES;
+                    goal.heal_allowed = true;
+                }
+                // Spawn within `< 7.5u` so bunnymen immediately spot Wilson's Pierogi (`8.0u` meat aggro)!
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 4.5, 7.2, rng);
+                for (x, z) in spots {
+                    let mut bm = Mob::spawn(alloc_mob(), SpeciesId::Bunnyman, x, z, false, false, rng);
+                    bm.retarget_ticks = 1; // Immediate meat scan on tick 1
+                    mobs.push(bm);
+                }
+                (px, pz)
             }
-            (px, pz)
         }
         // 53: `monkey_pack_panflute` (4 nightmare monkeys WITH Pan Flute!)
         53 => {
             kit.panflute_uses = 4;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.85;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, true, false, false);
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 4, 6.5, 12.0, rng);
             for (x, z) in spots {
                 mobs.push(Mob::spawn(alloc_mob(), SpeciesId::MonkeyNightmare, x, z, true, false, rng));
@@ -673,11 +1073,23 @@ pub fn build_scenario(
         // 54: `monkey_pack_no_flute` (3 nightmare monkeys WITHOUT Pan Flute!)
         54 => {
             kit.panflute_uses = 0;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.85;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+            } else {
+                // Val: matches live `monkey_pack` single-armor no-flute no-heal!
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+                kit.axe_uses = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 6.5, 12.0, rng);
             for (x, z) in spots {
                 mobs.push(Mob::spawn(alloc_mob(), SpeciesId::MonkeyNightmare, x, z, true, false, rng));
@@ -686,13 +1098,17 @@ pub fn build_scenario(
         }
         // 55: `slurper_shadow` (`slurper` + `crawlingnightmare`)
         55 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 0.0;
-            kit.wearing_backpack = true;
-            kit.spare_armorwood = 1;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.85;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, true);
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 0.0;
+                kit.wearing_backpack = true;
+                kit.spare_armorwood = 1;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+            }
             goal.preserve_backpack = true;
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.0, 11.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Slurper, spots[0].0, spots[0].1, true, false, rng));
@@ -701,21 +1117,36 @@ pub fn build_scenario(
         }
         // 56: `bat_flock_3` (`TeamLeader` 5u orbit!)
         56 => {
-            configure_random_weapon_armor(&mut kit, cfg, rng);
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 5.0, 10.0, rng);
             for (x, z) in spots {
                 mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Bat, x, z, true, false, rng));
             }
             (px, pz)
         }
-        // 57: `frog_pack_3` (item steal + recovery!)
+        // 57: `frog_pack_3` (item steal + recovery; `SCEN-08` 25% train `bee_group`: `bee + 2x killerbee`!)
         57 => {
-            kit.trailmix_cnt = 2;
-            kit.spare_hats = 1;
-            configure_random_weapon_armor(&mut kit, cfg, rng);
+            let bee_group_variant = cfg.randomize && rng.chance(0.25);
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else {
+                kit.trailmix_cnt = 2;
+                kit.spare_hats = 1;
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 5.0, 10.0, rng);
-            for (x, z) in spots {
-                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Frog, x, z, true, false, rng));
+            if bee_group_variant {
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Bee, spots[0].0, spots[0].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Killerbee, spots[1].0, spots[1].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Killerbee, spots[2].0, spots[2].1, true, false, rng));
+            } else {
+                for (x, z) in spots {
+                    mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Frog, x, z, true, false, rng));
+                }
             }
             (px, pz)
         }
@@ -723,28 +1154,66 @@ pub fn build_scenario(
         58 => {
             arena.needs_light = true;
             arena.extra_lights.clear();
-            kit.initial_hands = WeaponKind::Lantern;
-            kit.has_lantern_carried = true;
-            kit.lantern_pct = 0.50;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.80;
-            kit.torch_cnt = 2;
-            kit.glow_cnt = 1;
-            kit.bulb_cnt = 5;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                kit.initial_hands = WeaponKind::Lantern;
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = rng.range_f32(0.40, 0.70);
+                kit.torch_cnt = 2;
+                kit.bulb_cnt = 5;
+            } else {
+                kit.initial_hands = WeaponKind::Lantern;
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = 0.50;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.80;
+                kit.torch_cnt = 2;
+                kit.glow_cnt = 1;
+                kit.bulb_cnt = 5;
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.0, 10.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::SpiderHider, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::SpiderSpitter, spots[1].0, spots[1].1, true, false, rng));
             (px, pz)
         }
-        // 59: `evade_and_escape_ruins` (overwhelming ruins pack -> cleanly disengage along `flee_bearing`!)
+        // 59: `evade_and_escape_ruins` (`SCEN-06`: surface daylight single-armor NO flute/heal on Val & 55% train; Caves dark ruins on 45% train!)
         59 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.panflute_uses = 2;
-            kit.trailmix_cnt = 2;
-            goal.heal_allowed = true;
+            if evade_ruins_cave_variant {
+                if stage23_early_trial {
+                    apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                } else {
+                    kit.head_pct = 1.0;
+                    kit.body_pct = 1.0;
+                    kit.panflute_uses = 2;
+                    kit.trailmix_cnt = 2;
+                    goal.heal_allowed = true;
+                }
+            } else {
+                // Exact live `evade_ruins`: surface daylight, single armorwood, NO Pan Flute, NO heal!
+                arena.needs_light = false;
+                arena.nightmare_wild = false;
+                kit.has_lantern_carried = false;
+                kit.lantern_pct = 0.0;
+                if stage23_early_trial {
+                    apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                } else if cfg.randomize {
+                    kit.head_pct = 1.0;
+                    kit.body_pct = 1.0;
+                    kit.panflute_uses = 0;
+                    kit.trailmix_cnt = 0;
+                    goal.heal_allowed = false;
+                } else {
+                    kit.initial_hands = WeaponKind::Axe;
+                    kit.axe_uses = AXE_USES;
+                    kit.body_pct = 1.0;
+                    kit.head_pct = 0.0;
+                    kit.panflute_uses = 0;
+                    kit.trailmix_cnt = 0;
+                    goal.heal_allowed = false;
+                }
+            }
             goal.has_flee_bearing = true;
             goal.escape_target_dist = 16.0;
             goal.max_ticks = 45 * TICK_RATE_HZ;
@@ -763,16 +1232,27 @@ pub fn build_scenario(
             goal.flee_dx = fdx;
             goal.flee_dz = fdz;
             goal.escape_target_dist = (best_clr * RAY_MAX_DIST - 2.5).clamp(11.0, 17.0);
-            // Spawn pursuing pack behind/flanking Wilson (opposite flee bearing, `6..10u`)
-            let sp_list = [
-                SpeciesId::BishopNightmare,
-                SpeciesId::RookNightmare,
-                SpeciesId::MonkeyNightmare,
-                SpeciesId::MonkeyNightmare,
-                SpeciesId::RuinsNightmare,
-            ];
-            for (k, &sp) in sp_list.iter().enumerate() {
-                let offset_ang = ((k as f32) - 2.0) * 0.45;
+            // Pursuing pack behind/flanking Wilson (opposite flee bearing, `6.5..10u`):
+            // Surface live variant matches `server-operations.mjs:46` (`bishop_nightmare + rook_nightmare + 2x monkey_nightmare`).
+            let sp_slice: &[SpeciesId] = if evade_ruins_cave_variant {
+                &[
+                    SpeciesId::BishopNightmare,
+                    SpeciesId::RookNightmare,
+                    SpeciesId::MonkeyNightmare,
+                    SpeciesId::MonkeyNightmare,
+                    SpeciesId::RuinsNightmare,
+                ]
+            } else {
+                &[
+                    SpeciesId::BishopNightmare,
+                    SpeciesId::RookNightmare,
+                    SpeciesId::MonkeyNightmare,
+                    SpeciesId::MonkeyNightmare,
+                ]
+            };
+            let half = (sp_slice.len() as f32 - 1.0) * 0.5;
+            for (k, &sp) in sp_slice.iter().enumerate() {
+                let offset_ang = ((k as f32) - half) * 0.45;
                 let base_ang = (-fdz).atan2(-fdx) + offset_ang;
                 let r = rng.range_f32(6.5, 10.0);
                 let (mx, mz) = arena.clamp_passable(px + base_ang.cos() * r, pz + base_ang.sin() * r);
@@ -781,33 +1261,60 @@ pub fn build_scenario(
             (px, pz)
         }
         // --- Stage 3: Waves & Dense Ruins Clutter ---
-        // 60: Multi-wave hounds (4 total: 2 initial + 2 staggered)
+        // 60: Hound wave (4 total: `SCEN-05` simultaneous `2x hound + fire + ice` single-armor no-heal on Val & 60% train; staggered survival on 40% train!)
         60 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Spear;
-            kit.spear_uses = SPEAR_USES;
-            kit.trailmix_cnt = 2;
-            goal.heal_allowed = true;
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 8.0, 14.0, rng);
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[0].0, spots[0].1, true, false, rng));
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Firehound, spots[1].0, spots[1].1, true, false, rng));
-            pending_waves.push(WaveSpawn { trigger_tick: 6 * TICK_RATE_HZ as u64, species: SpeciesId::Hound, count: 1 });
-            pending_waves.push(WaveSpawn { trigger_tick: 11 * TICK_RATE_HZ as u64, species: SpeciesId::Icehound, count: 1 });
-            (px, pz)
+            let simultaneous = !cfg.randomize || stage23_early_trial;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = SPEAR_USES;
+                kit.trailmix_cnt = 2;
+                goal.heal_allowed = true;
+            } else {
+                // Exact live `hound_wave`: simultaneous `2x hound + firehound + icehound`, single armorwood, no heal!
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = SPEAR_USES;
+                kit.axe_uses = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+                kit.trailmix_cnt = 0;
+                goal.heal_allowed = false;
+            }
+            if simultaneous {
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 4, 8.0, 14.0, rng);
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[0].0, spots[0].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[1].0, spots[1].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Firehound, spots[2].0, spots[2].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Icehound, spots[3].0, spots[3].1, true, false, rng));
+                (px, pz)
+            } else {
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 8.0, 14.0, rng);
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[0].0, spots[0].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Firehound, spots[1].0, spots[1].1, true, false, rng));
+                pending_waves.push(WaveSpawn { trigger_tick: 6 * TICK_RATE_HZ as u64, species: SpeciesId::Hound, count: 1 });
+                pending_waves.push(WaveSpawn { trigger_tick: 11 * TICK_RATE_HZ as u64, species: SpeciesId::Icehound, count: 1 });
+                (px, pz)
+            }
         }
-        // 61: Heavy elemental hound wave (6 total)
+        // 61: Heavy elemental hound wave (6 total; `SCEN-05`/`SCEN-07` mix early-game single-armor + survival)
         61 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.85;
-            kit.panflute_uses = 2;
-            kit.trailmix_cnt = 2;
-            kit.perogies_cnt = 1;
-            goal.heal_allowed = true;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.85;
+                kit.panflute_uses = 2;
+                kit.trailmix_cnt = 2;
+                kit.perogies_cnt = 1;
+                goal.heal_allowed = true;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 8.0, 15.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Firehound, spots[1].0, spots[1].1, true, false, rng));
@@ -818,34 +1325,63 @@ pub fn build_scenario(
             goal.max_ticks = 180 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 62: Staggered depthworm wave (2)
+        // 62: Depthworm wave (`SCEN-05`: simultaneous `3x worm` single-armor no-heal on Val & 60% train; staggered `2x worm` survival on 40% train!)
         62 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.90;
-            kit.trailmix_cnt = 2;
-            goal.heal_allowed = true;
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 8.0, 14.0, rng);
-            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Worm, spots[0].0, spots[0].1, true, false, rng));
-            pending_waves.push(WaveSpawn { trigger_tick: 5 * TICK_RATE_HZ as u64, species: SpeciesId::Worm, count: 1 });
-            goal.max_ticks = 200 * TICK_RATE_HZ;
-            (px, pz)
+            let simultaneous_3 = !cfg.randomize || stage23_early_trial;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.90;
+                kit.trailmix_cnt = 2;
+                goal.heal_allowed = true;
+            } else {
+                // Exact live `worm_wave`: simultaneous `3x worm`, single armorwood, no heal!
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.90;
+                kit.axe_uses = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+                kit.spare_hats = 0;
+                kit.trailmix_cnt = 0;
+                goal.heal_allowed = false;
+            }
+            if simultaneous_3 {
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 8.0, 14.0, rng);
+                for (x, z) in spots {
+                    mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Worm, x, z, true, false, rng));
+                }
+                goal.max_ticks = 240 * TICK_RATE_HZ;
+                (px, pz)
+            } else {
+                let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 8.0, 14.0, rng);
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Worm, spots[0].0, spots[0].1, true, false, rng));
+                pending_waves.push(WaveSpawn { trigger_tick: 5 * TICK_RATE_HZ as u64, species: SpeciesId::Worm, count: 1 });
+                goal.max_ticks = 200 * TICK_RATE_HZ;
+                (px, pz)
+            }
         }
-        // 63: Heavy depthworm wave (4 staggered)
+        // 63: Heavy depthworm wave (4 total; `SCEN-05`/`SCEN-07` mix early-game single-armor + survival)
         63 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.spare_armorwood = 1;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.95;
-            kit.trailmix_cnt = 3;
-            kit.perogies_cnt = 2;
-            goal.heal_allowed = true;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.spare_armorwood = 1;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.95;
+                kit.trailmix_cnt = 3;
+                kit.perogies_cnt = 2;
+                goal.heal_allowed = true;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 8.0, 15.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Worm, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Worm, spots[1].0, spots[1].1, true, false, rng));
@@ -856,12 +1392,16 @@ pub fn build_scenario(
         }
         // 64: Spider den wave (3 spiders + 2 warriors staggered)
         64 => {
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Spear;
-            kit.spear_uses = SPEAR_USES;
-            kit.trailmix_cnt = 2;
-            goal.heal_allowed = true;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = SPEAR_USES;
+                kit.trailmix_cnt = 2;
+                goal.heal_allowed = true;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 6.0, 12.0, rng);
             for (x, z) in spots {
                 mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Spider, x, z, true, false, rng));
@@ -873,17 +1413,23 @@ pub fn build_scenario(
         65 => {
             arena.needs_light = true;
             arena.nightmare_wild = true;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.90;
-            kit.panflute_uses = 3;
-            kit.trailmix_cnt = 3;
-            kit.glow_cnt = 2;
-            kit.bulb_cnt = 8;
-            goal.heal_allowed = true;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                kit.glow_cnt = 1;
+                kit.bulb_cnt = 6;
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.90;
+                kit.panflute_uses = 3;
+                kit.trailmix_cnt = 3;
+                kit.glow_cnt = 2;
+                kit.bulb_cnt = 8;
+                goal.heal_allowed = true;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 4, 6.5, 13.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::KnightNightmare, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::BishopNightmare, spots[1].0, spots[1].1, true, false, rng));
@@ -896,21 +1442,27 @@ pub fn build_scenario(
         66 => {
             arena.needs_light = true;
             arena.nightmare_wild = true;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.spare_hats = 1;
-            kit.spare_armorwood = 1;
-            kit.initial_hands = WeaponKind::Hambat;
-            kit.has_hambat = true;
-            kit.hambat_freshness = 0.95;
-            kit.panflute_uses = 4;
-            kit.trailmix_cnt = 3;
-            kit.perogies_cnt = 2;
-            kit.glow_cnt = 2;
-            kit.pigskin_cnt = 2;
-            kit.grass_cnt = 8;
-            kit.twigs_cnt = 6;
-            goal.heal_allowed = true;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                kit.glow_cnt = 1;
+                kit.bulb_cnt = 6;
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.spare_armorwood = 1;
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.95;
+                kit.panflute_uses = 4;
+                kit.trailmix_cnt = 3;
+                kit.perogies_cnt = 2;
+                kit.glow_cnt = 2;
+                kit.pigskin_cnt = 2;
+                kit.grass_cnt = 8;
+                kit.twigs_cnt = 6;
+                goal.heal_allowed = true;
+            }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 5, 7.0, 14.0, rng);
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::BishopNightmare, spots[0].0, spots[0].1, true, false, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::RookNightmare, spots[1].0, spots[1].1, true, false, rng));
@@ -924,14 +1476,21 @@ pub fn build_scenario(
         _ => {
             arena.needs_light = true;
             arena.nightmare_wild = true;
-            kit.head_pct = 1.0;
-            kit.body_pct = 1.0;
-            kit.initial_hands = WeaponKind::Lantern;
-            kit.has_lantern_carried = true;
-            kit.lantern_pct = 0.60;
-            kit.panflute_uses = 2;
-            kit.trailmix_cnt = 2;
-            goal.heal_allowed = true;
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                kit.initial_hands = WeaponKind::Lantern;
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = rng.range_f32(0.45, 0.75);
+            } else {
+                kit.head_pct = 1.0;
+                kit.body_pct = 1.0;
+                kit.initial_hands = WeaponKind::Lantern;
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = 0.60;
+                kit.panflute_uses = 2;
+                kit.trailmix_cnt = 2;
+                goal.heal_allowed = true;
+            }
             goal.has_flee_bearing = true;
             goal.max_ticks = 45 * TICK_RATE_HZ;
             let ((px, pz), _) = pick_player_and_mob_spots(&arena, 1, 5.0, 10.0, rng);

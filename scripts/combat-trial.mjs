@@ -118,7 +118,7 @@ export function houseTrialCommand(observation, demolished) {
   return { name: 'dst_attack', args: { target_id: String(target.target_id) } };
 }
 
-export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair, armor = 'armorwood', rlReceipt = null }) {
+export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair, armor = 'armorwood', rlReceipt = null, backend = rlReceipt ? 'rl' : 'legacy' }) {
   const wanted = scenarios[scenario].length, maxHits = wanted > 1 ? 2 : 1;
   const health = final?.player?.health?.current ?? null;
   const armorSlot = armor === 'footballhat' ? final?.inventory?.equipped?.head : final?.inventory?.equipped?.body;
@@ -152,7 +152,7 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const houseComplete = scenario !== 'frankenpig_house' || (house?.form === 'frankenpig' && house.released === true
     && house.hammer_hits > 0 && house.house_loot?.pigskin >= 2 && house.resident_loot?.pigskin >= 1
     && house.resident_loot?.monstermeat >= 2 && actionResults.some(a => a.status === 'succeeded' && a.result?.action === 'HAMMER' && a.result.depleted));
-  const herd = isBeefaloPair(scenario) ? scoreHerdSplit(scenario, pair, server) : null;
+  const herd = isBeefaloPair(scenario) ? scoreHerdSplit(scenario, pair, server, { backend }) : null;
   const shadowRound = isSanityShadow(scenarios[scenario][0]);
   const shadow = server?.shadow;
   const clean = !shadowRound || (shadow?.initial_sanity === 0 && shadow.extra_shadows === 0);
@@ -552,35 +552,88 @@ export class CombatTrial {
               visibleDeaths.set(String(mob.target_id), { target_id: mob.target_id, prefab: mob.prefab });
             }
           }
+          if (action) {
+            if (terminal.has(result?.action?.status)) {
+              actions.push(result.action);
+              action = null;
+              this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds, action: result.action }));
+              if (this.interruption) break;
+            }
+            await sleep(100);
+            continue;
+          }
           if (rlActivationId) {
             const receipt = crl?.last_receipt;
             if (receipt && receipt.activation_id === rlActivationId) {
               rlReceipt = receipt;
-              for (const k of receipt.confirmed_kills ?? receipt.kills_observed ?? []) {
+              const rlKills = receipt.confirmed_kills ?? receipt.kills_observed ?? [];
+              for (const k of rlKills) {
                 if (k?.target_id != null) visibleDeaths.set(String(k.target_id), k);
+              }
+              if (pair && rlKills.length) pair.receive({ result: { confirmed_kills: rlKills } });
+              if (pair && pair.ids.length === 2 && pair.dead.size < 2 && receipt.outcome === 'cleared') {
+                // First beefalo killed after herd split (>30u from partner): reacquire the second beefalo along Wilson's trail and re-arm combat_rl!
+                rlActivationId = null;
+                await sleep(100);
+                continue;
               }
               break;
             }
             const phase = crl?.active ? `combat_rl:${crl.mode ?? 'active'}` : 'combat_rl:pending';
             if (phase !== lastPhase) { this.onProgress({ stage: 'combat', round_id: roundId, phase, health: state.observation.player.health.current }); lastPhase = phase; }
           } else {
-            const equipOk = state.observation.inventory?.equipped?.hands?.prefab === weapon
-              && (armor === 'footballhat' ? state.observation.inventory?.equipped?.head?.prefab === 'footballhat'
-                : state.observation.inventory?.equipped?.body?.prefab === 'armorwood');
-            if (!equipOk) {
-              if (Date.now() - started > 5000) throw new Error(`Requested trial loadout (${weapon}/${armor}) did not replicate.`);
+            const firstEngagement = !rlReceipt;
+            if (firstEngagement) {
+              const equipOk = state.observation.inventory?.equipped?.hands?.prefab === weapon
+                && (armor === 'footballhat' ? state.observation.inventory?.equipped?.head?.prefab === 'footballhat'
+                  : state.observation.inventory?.equipped?.body?.prefab === 'armorwood');
+              if (!equipOk) {
+                if (Date.now() - started > 5000) throw new Error(`Requested trial loadout (${weapon}/${armor}) did not replicate.`);
+                await sleep(100); continue;
+              }
+            }
+            const seenTargetMap = new Map();
+            for (const t of [...(state.observation.mobs ?? []), ...(state.observation.targets ?? [])]) {
+              if (!prefabs.includes(t.prefab) || t.dead === true || t.target_id == null) continue;
+              const tid = String(t.target_id);
+              if (priorCorpses.has(tid) || pair?.dead.has(tid)) continue;
+              if (scenario === 'werepig' && t.werepig !== true) continue;
+              if (!Number.isFinite(t.distance) || t.distance > 35) continue;
+              if (!seenTargetMap.has(tid)) seenTargetMap.set(tid, t);
+            }
+            const observedTargets = [...seenTargetMap.values()];
+            const expectedCount = firstEngagement ? prefabs.length : Math.max(1, prefabs.length - (pair?.dead.size ?? visibleDeaths.size));
+            if (pair && !firstEngagement && !observedTargets.length) {
+              if (pair.dead.size === 2) break;
+              if (state.active_action || state.autonomy?.owner_id || state.observation.local_control?.owner_id) {
+                await sleep(100); continue;
+              }
+              const next = pair.next(state.observation);
+              if (next && next.name !== 'dst_attack') {
+                this.requireUninterrupted();
+                action = await this.call(next.name, next.args);
+                ownerIds.push(action.owner_id ?? action.id);
+              }
               await sleep(100); continue;
             }
-            const observedTargets = [...(state.observation.mobs ?? []), ...(state.observation.targets ?? [])]
-              .filter(t => prefabs.includes(t.prefab) && t.dead !== true && t.target_id != null && Number.isFinite(t.distance) && t.distance <= 35);
-            if (!observedTargets.length) {
-              if (Date.now() - started > 5000) throw new Error('Spawned fixture did not become visible for combat_rl.');
+            // Wait until ALL expected fixture mobs replicate (e.g. beefalo_pair +12u, clockwork_trio rook +6u) before arming combat_rl!
+            const waitLimitMs = pair ? 10_000 : 3_000;
+            if (observedTargets.length < expectedCount && (observedTargets.length === 0 || Date.now() - started < waitLimitMs)) {
+              if (Date.now() - started > (pair ? 10_000 : 5_000)) {
+                throw new Error(pair ? 'Both initial beefalo must become visible to Wilson.' : 'Spawned fixture did not become visible for combat_rl.');
+              }
               await sleep(100); continue;
             }
-            const targetIds = [...new Set(observedTargets.map(t => String(t.target_id)))].slice(0, 16);
+            if (pair && firstEngagement && observedTargets.length < 2) {
+              if (Date.now() - started > 10_000) throw new Error('Both initial beefalo must become visible to Wilson.');
+              await sleep(100); continue;
+            }
+            const targetIds = observedTargets.map(t => String(t.target_id)).slice(0, 16);
+            const hasNeutralTarget = isBeefaloPair(scenario) || observedTargets.some(t => t.hostile !== true && t.targeting_player !== true);
+            const rlMode = (targetIds.length === 1 || hasNeutralTarget) ? 'engage_target' : 'clear_hostiles';
             const modeArgs = isEvadeScenario(scenario)
               ? { active: true, mode: 'evade_and_escape', flee_bearing: (variant.bearing + 180) % 360, allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session }
-              : { active: true, mode: targetIds.length === 1 ? 'engage_target' : 'clear_hostiles', target_ids: targetIds, allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session };
+              : { active: true, mode: rlMode, target_ids: targetIds, allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session };
             const armed = await this.call('dst_combat_mode', modeArgs);
             rlActivationId = armed.activation_id;
             if (rlActivationId) ownerIds.push(rlActivationId);
@@ -728,7 +781,7 @@ export class CombatTrial {
     failure ??= this.interruption?.reason ?? null;
     const pairEvidence = pair?.evidence();
     const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...visibleDeaths.values()];
-    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence, armor, rlReceipt });
+    const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence, armor, rlReceipt, backend });
     if (failure && passedTrial(score.outcome)) score.outcome = 'failed';
     const result = { round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, combat_rl_receipt: rlReceipt, recording_start: recordingStart,
       recording_end: await recordingStatus(), started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),

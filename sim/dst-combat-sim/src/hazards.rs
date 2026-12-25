@@ -493,6 +493,14 @@ impl HazardWorld {
         best
     }
 
+    pub fn peek_gear_by_id(&self, id: u32, x: f32, z: f32, max_d: f32) -> Option<GearItem> {
+        let r2 = max_d * max_d;
+        self.dropped_gear
+            .iter()
+            .find(|g| g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
+            .map(|g| g.item)
+    }
+
     pub fn take_gear_by_id(&mut self, id: u32, x: f32, z: f32, max_d: f32) -> Option<GearItem> {
         let r2 = max_d * max_d;
         if let Some(i) = self

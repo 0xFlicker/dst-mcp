@@ -30,7 +30,9 @@ import torch.nn.functional as F
 from . import (
     ATTACK_SLOT_OFFSET,
     EVAL_TIER_NAMES,
+    GOAL_CLEAR_HOSTILES,
     GOAL_DEFEND_ONLY,
+    GOAL_ENGAGE_TARGET,
     GOAL_EVADE_AND_ESCAPE,
     GOAL_OFFSET,
     MAX_MOBS,
@@ -54,6 +56,7 @@ from . import (
     V_EQUIP_PICKAXE,
     V_EQUIP_SPEAR,
     V_EQUIP_TORCH,
+    V_NONE,
     V_PICKUP_GROUND_GEAR,
     V_PICKUP_LANTERN,
     V_PICKUP_TORCH,
@@ -119,15 +122,16 @@ def compute_gae_gpu(
 class CombatRewardConfig:
     win_bonus: float = 12.0
     escape_bonus: float = 10.0
-    death_pen: float = -5.0              # Combined with Rust -10.0 = -15.0 (fighting & dying > timeout cowardice!)
-    timeout_pen: float = -25.0           # Combined with Rust -5.0 = -30.0 (stalling NEVER beats fighting!)
+    death_pen: float = 0.0               # Combined with Rust -10.0 + HP/hit/armor loss ~= -22 (beats 180s cowardly stall!)
+    timeout_pen: float = -35.0           # Combined with Rust -5.0 = -40.0 (stalling NEVER beats fighting!)
     low_hit_win_bonus: float = 14.0      # Discrete tier: 0h -> +14, 1h -> +8, 2h -> +3, >=3h -> 0
-    step_penalty: float = 0.002
+    step_penalty: float = 0.010          # At gamma=0.999, 1800 steps = -8.35 PV + -6.61 timeout PV = -14.96 base
     hp_loss_coef: float = 0.045          # Per HP lost (non-farmable; -0.45 per 10-HP armored hit)
     hp_heal_coef: float = 0.0            # MUST satisfy <= 0.9 * hp_loss_coef
     armor_loss_coef: float = 0.01        # Per armor durability lost on hit (-0.40 per 40-dur hit)
     hit_taken_pen: float = 0.60          # Per combat hit detected (-1.45 total per tallbird hit)
     stall_pen: float = 0.02              # Client-visible anti-stall penalty on pillar/cliff dead-stops
+    unengaged_stall_pen: float = 0.025   # Non-farmable penalty ONLY when zero mobs aggroed & refusing to approach >4u target
     light_weapon_atk_pen: float = 0.08   # Client-visible penalty for attacking with lantern/torch/fists when lit & melee weapon in inv
     unequip_melee_pen: float = 0.03      # Client-visible penalty for UNEQUIP_HANDS while holding a real melee weapon & lit
     redundant_swap_pen: float = 0.01     # Client-visible penalty for redundant/downgrading melee weapon swaps
@@ -145,8 +149,8 @@ class CombatRewardConfig:
             raise ValueError("hp_loss_coef and hp_heal_coef must be >= 0")
         if self.armor_loss_coef < 0.0 or self.hit_taken_pen < 0.0:
             raise ValueError("armor_loss_coef and hit_taken_pen must be >= 0")
-        if self.stall_pen < 0.0 or self.light_weapon_atk_pen < 0.0:
-            raise ValueError("stall_pen and light_weapon_atk_pen must be >= 0")
+        if self.stall_pen < 0.0 or self.unengaged_stall_pen < 0.0 or self.light_weapon_atk_pen < 0.0:
+            raise ValueError("stall_pen, unengaged_stall_pen, and light_weapon_atk_pen must be >= 0")
         if self.unequip_melee_pen < 0.0 or self.redundant_swap_pen < 0.0:
             raise ValueError("unequip_melee_pen and redundant_swap_pen must be >= 0")
         if self.craft_cancel_pen < 0.0 or self.lantern_toggle_pen < 0.0:
@@ -352,6 +356,47 @@ def compute_combat_shaping(
             post_speed = np.hypot(post_obs[:, SELF_OFFSET + 3], post_obs[:, SELF_OFFSET + 4]) * 8.0
             stalled = can_move_now & has_vis_mob & (nearest_vis_dist > 3.0) & (post_speed < 0.6)
             rew -= np.where(stalled, cfg.stall_pen, 0.0).astype(np.float32)
+
+    # 2b-ii. Client-visible unengaged-stall guard (#107/#108): breaks 180s circle-running on neutral/distant
+    # targets (e.g. s2_beefalo_pair_*, s2_clockwork_trio_2axe) WITHOUT interfering once ANY mob aggros!
+    if cfg.unengaged_stall_pen > 0.0:
+        in_engage_or_clear = (
+            (pre_obs[:, GOAL_OFFSET + GOAL_ENGAGE_TARGET] > 0.5)
+            | (pre_obs[:, GOAL_OFFSET + GOAL_CLEAR_HOSTILES] > 0.5)
+        )
+        can_approach = (
+            (~is_done)
+            & in_engage_or_clear
+            & (pre_obs[:, SELF_OFFSET + 14] > 0.5)  # lit (never penalizes seeking light in dark!)
+            & (pre_obs[:, SELF_OFFSET + 8] < 0.5)   # !busy
+            & (pre_obs[:, SELF_OFFSET + 9] < 0.5)   # !attacking
+            & (pre_obs[:, SELF_OFFSET + 10] < 0.5)  # !flinching
+            & (pre_obs[:, SELF_OFFSET + 57] < 0.5)  # !electrocuted/frozen
+            & (verbs == V_NONE)
+        )
+        if np.any(can_approach):
+            mob_valid = mobs_pre[:, :, 0] > 0.5
+            any_aggroed = np.any(mob_valid & (mobs_pre[:, :, 12] > 0.5), axis=1)
+            unengaged_cand = (
+                mob_valid
+                & (mobs_pre[:, :, 15] > 0.5)  # can_see
+                & ((mobs_pre[:, :, 11] > 0.5) | (mobs_pre[:, :, 13] > 0.5))  # is_goal_target or hostile
+            )
+            has_unengaged = np.any(unengaged_cand, axis=1)
+            cand_dists = np.where(unengaged_cand, mobs_pre[:, :, 4] * 25.0, np.inf)
+            nearest_idx = np.argmin(cand_dists, axis=1)
+            env_idx = np.arange(N)
+            nearest_dist = cand_dists[env_idx, nearest_idx]
+            rel_dx = mobs_pre[env_idx, nearest_idx, 2] * 25.0
+            rel_dz = mobs_pre[env_idx, nearest_idx, 3] * 25.0
+            safe_d = np.maximum(nearest_dist, 1e-4)
+            ux = rel_dx / safe_d
+            uz = rel_dz / safe_d
+            pvx = post_obs[:, SELF_OFFSET + 3] * 8.0
+            pvz = post_obs[:, SELF_OFFSET + 4] * 8.0
+            closing_speed = pvx * ux + pvz * uz
+            refusing_engage = can_approach & (~any_aggroed) & has_unengaged & (nearest_dist > 4.0) & (closing_speed < 1.5)
+            rew -= np.where(refusing_engage, cfg.unengaged_stall_pen, 0.0).astype(np.float32)
 
     # 2c. Client-visible weapon-unequip & redundant-swap chatter guards
     holding_real_melee = (
@@ -638,7 +683,7 @@ def train_ppo(
     num_minibatches: int = 4,
     lr: float = 2.5e-4,
     lr_end: float = 3e-5,
-    gamma: float = 0.995,
+    gamma: float = 0.999,
     gae_lambda: float = 0.95,
     clip_coef: float = 0.2,
     vf_coef: float = 0.25,
@@ -1111,6 +1156,7 @@ def main() -> None:
     parser.add_argument("--num-minibatches", type=int, default=4)
     parser.add_argument("--lr", type=float, default=2.5e-4)
     parser.add_argument("--lr-end", type=float, default=3e-5)
+    parser.add_argument("--gamma", type=float, default=0.999)
     parser.add_argument("--vf-coef", type=float, default=0.25)
     parser.add_argument("--ent-move", type=float, default=0.004)
     parser.add_argument("--ent-verb", type=float, default=0.005)
@@ -1142,6 +1188,7 @@ def main() -> None:
         num_minibatches=args.num_minibatches,
         lr=args.lr,
         lr_end=args.lr_end,
+        gamma=args.gamma,
         vf_coef=args.vf_coef,
         ent_move_coef=args.ent_move,
         ent_verb_coef=args.ent_verb,

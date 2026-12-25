@@ -291,7 +291,7 @@ pub struct Player {
     pub slurper_on_head: bool,
     pub slurper_mob_id: u32,
     pub slurper_hp: f32,
-    pub slurper_saved_cd: f32,
+    pub slurper_atk_ready_tick: u64,
     pub slurper_drain_ticks: u32,
 
     // Light inventory & state
@@ -432,7 +432,7 @@ impl Player {
             slurper_on_head: false,
             slurper_mob_id: 0,
             slurper_hp: 200.0,
-            slurper_saved_cd: 0.0,
+            slurper_atk_ready_tick: 0,
             slurper_drain_ticks: 0,
             has_lantern_carried: kit.has_lantern_carried,
             lantern_fuel: kit.lantern_pct.clamp(0.0, 1.0) * LANTERN_FULL_SECS,
@@ -1001,10 +1001,16 @@ impl Player {
     }
 
     /// CX-09 (`health.lua:189-239`): exact fire damage intake with `> 1.0 s` continuous exposure gate,
-    /// `0.5 s` timeout, and `120 DPS` rolling 1-second cap!
+    /// `0.5 s` timeout (checked BEFORE applying a new pulse), and `120 DPS` rolling 1-second cap!
     pub fn apply_fire_pulse(&mut self, cur_tick: u64, raw_amt: f32) -> f32 {
         if self.dead || raw_amt <= 0.0 {
             return 0.0;
+        }
+        if self.taking_fire_dmg
+            && (cur_tick.saturating_sub(self.last_fire_tick) as f32) * DT > FIRE_TIMEOUT_SECS
+        {
+            self.taking_fire_dmg = false;
+            self.fire_exposure_secs = 0.0;
         }
         if !self.taking_fire_dmg {
             self.taking_fire_dmg = true;
@@ -1065,12 +1071,13 @@ impl Player {
     }
 
     /// Slurper `headslurp` attach: knocks off worn helmet onto ground as `DROPPED_GEAR`
-    /// and attaches slurper into `EQUIPSLOTS.HEAD` while preserving its exact ID, HP, and CD (`CX-02`).
+    /// and attaches slurper into `EQUIPSLOTS.HEAD` while preserving its exact ID, HP, and
+    /// absolute attack-ready tick (`CX-02` / `rev 5`: CD ticks down in real time while latched!).
     pub fn attach_slurper(
         &mut self,
         mob_id: u32,
         slurper_hp: f32,
-        saved_cd: f32,
+        atk_ready_tick: u64,
         hazards: &mut HazardWorld,
     ) {
         if self.slurper_on_head {
@@ -1084,7 +1091,7 @@ impl Player {
         self.slurper_on_head = true;
         self.slurper_mob_id = mob_id;
         self.slurper_hp = slurper_hp;
-        self.slurper_saved_cd = saved_cd;
+        self.slurper_atk_ready_tick = atk_ready_tick;
         self.slurper_drain_ticks = SLURPER_HUNGER_DRAIN_INTERVAL_TICKS;
     }
 
@@ -1136,6 +1143,24 @@ impl Player {
             return true;
         }
         false
+    }
+
+    /// True if Wilson has an open equipment slot, matching stack, or free main-inventory slot
+    /// to pick up `item` without overflowing capacity (`rev 5` §6 pickup capacity check).
+    pub fn can_pickup_gear(&self, item: &GearItem) -> bool {
+        match item {
+            GearItem::Footballhat { .. } => {
+                (!self.slurper_on_head && self.head_durability <= 0.0) || self.inv_free_slots > 0
+            }
+            GearItem::Armorwood { .. } => {
+                (self.body_durability <= 0.0 && !self.wearing_backpack) || self.inv_free_slots > 0
+            }
+            GearItem::Backpack => true, // Equips into BODY slot (displaced armor stows or drops safely)
+            GearItem::Weapon { .. } => self.inv_free_slots > 0,
+            GearItem::Trailmix => self.trailmix_cnt > 0 || self.inv_free_slots > 0,
+            GearItem::Perogies => self.perogies_cnt > 0 || self.inv_free_slots > 0,
+            GearItem::CutGrass => self.grass_cnt > 0 || self.inv_free_slots > 0,
+        }
     }
 
     /// Pick up a ground gear item with full conservation of durability, item identity, and backpack (`CX-10`).

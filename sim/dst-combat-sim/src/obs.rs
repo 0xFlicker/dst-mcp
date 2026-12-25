@@ -216,7 +216,7 @@ pub fn build_obs(
     out[56] = player.wetness.clamp(0.0, 1.0);
     out[57] = if player.is_electrocuted_or_frozen() { 1.0 } else { 0.0 };
     out[58] = if player.carrying_meat() { 1.0 } else { 0.0 };
-    out[59] = if player.chill_rem > 0.0 { 1.0 } else { 0.0 };
+    out[59] = if player.chill_rem > 0.0 || player.frozen_ticks > 0 { 1.0 } else { 0.0 };
 
     // =========================================================================
     // Block 2: `goal_cond[12]` (Offsets `60..72`)
@@ -702,6 +702,31 @@ pub fn build_obs(
             is_destructible: false,
         });
     }
+    for (ei, &(lx, lz, lr, _lkind)) in arena.extra_lights.iter().enumerate() {
+        let d = dist(px, pz, lx, lz);
+        if d > AMBIENT_LIGHT_TOKEN_MAX_DIST {
+            continue;
+        }
+        let lit = lr > 0.1;
+        push_haz(HazardCandidate {
+            tier: HazardKind::CampfireOrAmbientLight.priority_tier(),
+            dist: d,
+            guid: 3_100_000 + ei as u32,
+            kind: HazardKind::CampfireOrAmbientLight,
+            x: lx,
+            z: lz,
+            vx: 0.0,
+            vz: 0.0,
+            radius: if lit { lr } else { 0.0 },
+            is_damaging: false,
+            is_light_source: lit,
+            is_interactable: false,
+            is_active_or_landed: lit,
+            age_secs: 0.0,
+            can_see: true,
+            is_destructible: false,
+        });
+    }
     for (wi, w) in arena.webs().iter().enumerate() {
         let d = dist(px, pz, w.x, w.z);
         if d > ENTITY_OBS_RANGE {
@@ -930,6 +955,11 @@ pub fn build_action_mask(
             let can_see = player.can_see_point(arena, hazards, burning_lights, m.x, m.z);
             let can_atk = can_see && m.can_be_targeted(player);
             if !can_atk {
+                continue;
+            }
+            // Operator directive #55: ordinary splumonkeys (`MonkeyNormal`) are non-hostile bystanders
+            // Wilson must not attack unless explicitly designated as a goal target (matches `modmain.lua:7180`).
+            if m.species == SpeciesId::MonkeyNormal && !m.is_goal_target {
                 continue;
             }
             if goal.mode == GoalMode::DefendOnly

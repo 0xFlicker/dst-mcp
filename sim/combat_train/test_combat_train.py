@@ -864,6 +864,23 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         res_thaw = tracker.extract_frame(fr_thaw)
         self.assertEqual(float(res_thaw.obs[SELF_OFFSET + 10]), 1.0, "frozen_loop_pst must set flinching=1.0")
         self.assertEqual(float(res_thaw.obs[SELF_OFFSET + 57]), 1.0, "frozen_loop_pst must set electrocuted_or_frozen=1.0")
+        self.assertEqual(float(res_thaw.obs[SELF_OFFSET + 59]), 1.0, "frozen must set self[59]=1.0 matching obs.rs/modmain")
+
+        # Operator #55: non-goal monkey_normal masked out of ATTACK_SLOT_k; explicit goal monkey_normal allowed
+        fr_mk_byst = self._base_frame(
+            sim_t=1.55,
+            mobs=[{"id": "mk1", "prefab": "monkey", "x": 3.0, "z": 0.0, "hostile": False, "can_see": True}],
+        )
+        res_mk_byst = tracker.extract_frame(fr_mk_byst)
+        self.assertEqual(res_mk_byst.slot_species[0], SPECIES_NAME_TO_ID["monkey_normal"])
+        self.assertEqual(int(res_mk_byst.verb_mask[attack_slot_verb(0)]), 0)
+        fr_mk_goal = self._base_frame(
+            sim_t=1.56,
+            mobs=[{"id": "mk1", "prefab": "monkey", "x": 3.0, "z": 0.0, "hostile": False, "can_see": True}],
+        )
+        fr_mk_goal["goal"]["target_ids"] = ["mk1"]
+        res_mk_goal = tracker.extract_frame(fr_mk_goal)
+        self.assertEqual(int(res_mk_goal.verb_mask[attack_slot_verb(0)]), 1)
 
         # P2-7: Inventory counts & hazard radius strictly clamped to [0, 2] / [0, 1] matching Rust obs.rs
         fr_big = self._base_frame(
@@ -1161,6 +1178,45 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertAlmostEqual(float(rew2[3] - rew2[4]), -rcfg.craft_cancel_pen, places=5)
         self.assertAlmostEqual(float(rew2[5] - rew2[1]), -rcfg.lantern_toggle_pen, places=5)
         self.assertAlmostEqual(float(rew2[6] - rew2[1]), -2.0 * rcfg.lantern_toggle_pen, places=5)
+
+        # #107/#108 unengaged_stall_pen: fires ONLY when ENGAGE/CLEAR, lit, zero aggroed mobs, >4u, not closing
+        pre3 = np.zeros((4, OBS_DIM), dtype=np.float32)
+        post3 = np.zeros((4, OBS_DIM), dtype=np.float32)
+        pre3[:, SELF_OFFSET + 0] = 1.0
+        post3[:, SELF_OFFSET + 0] = 1.0
+        pre3[:, SELF_OFFSET + 14] = 1.0  # in_light
+        pre3[:, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 1.0
+        # All 4 envs have a visible goal mob at +8.0u on +X
+        pre3[:, MOB_OFFSET + 0] = 1.0
+        pre3[:, MOB_OFFSET + 2] = 8.0 / 25.0
+        pre3[:, MOB_OFFSET + 4] = 8.0 / 25.0
+        pre3[:, MOB_OFFSET + 11] = 1.0  # is_goal_target
+        pre3[:, MOB_OFFSET + 15] = 1.0  # can_see
+        # 0: circling perpendicular (0, +4 u/s) with zero aggro -> -unengaged_stall_pen
+        post3[0, SELF_OFFSET + 4] = 4.0 / 8.0
+        # 1: closing directly (+4, 0 u/s) -> NO penalty
+        post3[1, SELF_OFFSET + 3] = 4.0 / 8.0
+        # 2: mob aggroed (targeting=1) & kiting away (-6, 0 u/s, 35u beefalo herd split!) -> NO penalty!
+        pre3[2, MOB_OFFSET + 12] = 1.0
+        post3[2, SELF_OFFSET + 3] = -6.0 / 8.0
+        # 3: DEFEND_ONLY mode & not closing -> NO penalty!
+        pre3[3, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 0.0
+        pre3[3, GOAL_OFFSET + GOAL_DEFEND_ONLY] = 1.0
+        post3[3, SELF_OFFSET + 4] = 4.0 / 8.0
+
+        rew3 = compute_combat_shaping(
+            pre3,
+            post3,
+            np.zeros(4, dtype=np.uint8),
+            np.zeros(4, dtype=np.uint8),
+            np.zeros(4, dtype=np.float32),
+            np.zeros(4, dtype=np.uint8),
+            [],
+            rcfg,
+        )
+        self.assertAlmostEqual(float(rew3[0] - rew3[1]), -rcfg.unengaged_stall_pen, places=5)
+        self.assertAlmostEqual(float(rew3[2] - rew3[1]), 0.0, places=5)
+        self.assertAlmostEqual(float(rew3[3] - rew3[1]), 0.0, places=5)
 
         # Cross-engine warm-start allows engine_fingerprint mismatch ONLY when opt-in & obs_schema_hash matches
         with tempfile.TemporaryDirectory() as td:
@@ -1464,17 +1520,34 @@ class TestServeHTTP(unittest.TestCase):
             self.assertTrue(g1_dup.get("stale"))
             self.assertEqual(g1_dup["episode_id"], g1["episode_id"])
             self.assertEqual(g1_dup["step"], 1)
-            # Out-of-order seq=9 -> stale without advancing step!
-            st, g1_old = _req("POST", "/act", body={**frame, "combat_gen": 1, "seq": 9, "sim_t": 60.2})
+            # Out-of-order seq=9 with RPC -> stale without advancing step OR mutating tracker!
+            st, g1_old = _req(
+                "POST",
+                "/act",
+                body={
+                    **frame,
+                    "combat_gen": 1,
+                    "seq": 9,
+                    "sim_t": 60.2,
+                    "rpcs": [{"rpc": "RightClick", "action": "TOSS", "x": 1.0, "z": 2.0}],
+                },
+            )
             self.assertEqual(st, 200)
             self.assertTrue(g1_old.get("stale"))
             self.assertEqual(g1_old["step"], 1)
+            self.assertIsNone(engine.tracker.pending_toss, "Stale seq frame must NOT mutate tracker RPC state")
             # New encounter combat_gen=2 in same session -> resets GRU/tracker & bumps episode_id!
             st, g2 = _req("POST", "/act", body={**frame, "combat_gen": 2, "seq": 1, "sim_t": 60.3})
             self.assertEqual(st, 200)
             self.assertFalse(g2.get("stale", False))
             self.assertGreater(g2["episode_id"], g1["episode_id"])
             self.assertEqual(g2["step"], 1)
+            # Delayed lower generation combat_gen=1 after combat_gen=2 -> stale without resetting GRU!
+            st, g_delayed = _req("POST", "/act", body={**frame, "combat_gen": 1, "seq": 20, "sim_t": 60.4})
+            self.assertEqual(st, 200)
+            self.assertTrue(g_delayed.get("stale"))
+            self.assertEqual(g_delayed["episode_id"], g2["episode_id"])
+            self.assertEqual(g_delayed["step"], 1)
         finally:
             server.shutdown()
             server.server_close()

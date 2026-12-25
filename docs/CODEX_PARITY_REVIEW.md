@@ -165,3 +165,29 @@ Codex independently verified and confirmed **PASS** on the following foundations
 - **Wilson Damage & Armor Arithmetic:** Base vitals (`150/150/200`), weapon damages (`hambat` linear freshness, `spear 34`, `axe/pickaxe 27.2`, `hammer/torch 17`, `unarmed/lantern 10`), `footballhat`/`armorwood` (`315`, `80%`), max-absorption + proportional durability split across head+body (`inventory.lua:433-451`), uninsulated electric scaling `1.5 + wetness`, `doshortaction` F6, `quickeat` F12, `eat` F28/F30, `play_flute` F30/F52, and `UseItemFromInvTile` `0t` instant slurper unequip RPC (`actions.lua:401,873-883`).
 - **Base Mob Stats & Pan Flute Susceptibility Table:** All 39 named concrete species' base HP, damage, primary impact frames, physics radii, `HitArc` degrees, and explicit Pan Flute immunity set (`{8, 17, 21, 22, 23, 32, 33, 34, 35, 36}` — including `frankenpig` `math.huge`) match Build `768999`. (Note: `UnknownOther` ID 39 is an observation fallback only, not a canonical species.)
 - **Ordinary Bat Bite & Slurper Drain:** Confirmed ordinary bat does **not** heal `+5 HP` on bite, and Wilson's attached slurper drains `-3 hunger / 2 s` without a separate `-5 HP` drain (which only applies to hungerless owners).
+
+
+---
+
+## 6. Post-Commit `rev 4` (`2d91749`) Verification
+
+**Verdict:** **PARTIAL PASS — Major P0/P1 Fixes Landed, 4 Remaining Blockers & Follow-Up Deltas Flagged**  
+**Method:** Independent read-only Codex (`codex-cli 0.180.0-alpha.5.1`, `gpt-6.3-astra`, `--effort medium`, `-s read-only`) verification of `git show 2d91749` against `CX-01..CX-26`, `CX-M1..CX-M7`, `CX-P1..CX-P3`, and DST Build `768999` (`scripts.zip` in memory), with top findings spot-checked directly against `2d91749`.  
+**Scorecard across 36 CX items:** **15 PASS · 18 PARTIAL · 3 FAIL** (`CX-08`, `CX-25`, `CX-M6`). Engine fingerprint independently recomputed from committed `config.rs` constants & 40 species specs: matches `0x91653F6E5913679A`.
+
+### Confirmed Fixed (`PASS`)
+`CX-01` (pending attack consumption), `CX-03` (no incoming-hit chase reset), `CX-04` (immediate hound `newcombattarget` wake + `onattackother` share), `CX-07` (no worm F29 taunt), `CX-13` (knight F30/F48 taunt), `CX-14` (bunnyman `2.40/4.80` hop & panic hysteresis & discrete regen), `CX-16` (flammability, non-burnable frog/worm, non-igniting slurtle blast), `CX-18` (per-species retarget/chase/Spring), `CX-20` (strict `<` `IsNear`, dropper flinch, slurper no re-face, `ShellEmerge` accumulation), `CX-23` (shadow targetability/overlap/family split/killer sanity), `CX-M1` (`player:GetMoisture()`), `CX-M2` (neutral approach `noforce=true`), `CX-M4` (`combat_gen`), `CX-M5` (`replica.inventoryitem`/`_inventoryitem`), `CX-M7` (secondary client cleanups).
+
+### Verified Remaining Bugs / Regressions in `2d91749` (for next DLL / Lua / Python patch)
+1. **`CX-08` [P0 — `lib.rs:1746-1775`]:** Horn pincers check `dist_sq(horn, center) < 3.0` *before* moving, then advance into `< 1.732 u` and check player damage *after* moving (tick-28 crossing from `1.91 u -> 1.46 u` still hits Wilson, and simultaneous clash removes both tokens). Move collision test *after* step (or check at same position) and immediately invalidate partner before further hits.
+2. **`CX-M3` [P0 — `modmain.lua:6869-6889`]:** Asynchronous `resp.handoff_ready == true` runs *before* the `head_slurper` guard at line `6886`, letting an in-flight pipelined reply declare clear while a slurper latches. Move death/timeout/head-slurper checks *above* `resp.handoff_ready`.
+3. **`CX-P2` [P0 — `serve.py:361-371,393-410`]:** `gen_s != last_combat_gen` allows a delayed lower generation (`8 -> 7 -> 8`) to reset active GRU state twice, and out-of-order `seq_i < last_seq` still ingests `rpcs` into `self.tracker`. Reject `gen < last_gen` monotonically and drop stale RPCs before tracker mutation.
+4. **`CX-25` [P0 — `lib.rs:1940-1985`]:** `EngageTarget` can still win while a non-goal aggroed herd partner chases Wilson, and the fire guard only triggers when already exposed at `hp <= 25`.
+5. **High-Value P1 Polish Batch:**
+   - **Overkill reward (`mobs.rs:780-781`, `lib.rs:433-438`):** Return actual HP delta `(prev_hp - self.hp)` instead of raw `dmg` so 34 dmg on a 1-HP mob does not credit 34 dense reward.
+   - **Houndfire timeout reset (`lib.rs:1904-1912`):** Expire `fire_exposure_secs` when `tick - last_fire_tick > 15` *before* applying a new pulse (currently inside `else if`, bypassed on a 16-tick pulse gap).
+   - **Frozen/chill tensor (`obs.rs:219` vs `modmain.lua:6613-6617`):** Emit `self[59] = 1.0` when `frozen_ticks > 0` in Rust (or `0.0` live) so both agree while frozen.
+   - **Simultaneous slurpers & attach cooldown (`mobs.rs:1669-1674`, `lib.rs:732-744,1431-1435`):** Reject a 2nd slurper attach when head is already occupied; store absolute `attack_ready_tick` across attachment.
+   - **Pickup & inventory (`lib.rs:1226-1256`, `player.rs:783-810`):** Remove nearest-item fallback on missing bound pickup GUID; enforce capacity check on full inventory pickup and fix dropped-equipped-lantern / last-bulb slot accounting.
+   - **Shadow & retreat edge cases:** Remove fabricated `noattack` on visible `HornPincerDisappear` and allow hit reaction on `TeleportAppear` (`mobs.rs:465-470,912-923`); separate active `RunAway` flag from chase `Run` (`mobs.rs:2553-2559`); make `monkey_normal` `d² <= 10` melee reachable (`mobs.rs:2585-2603`); fix `COMBAT_ONTOLOGY.md:62` (2 icehounds freeze within `3.0 s` before first `-1` decay, not `6.0 s`, since `2 - 1 + 2 = 3 < 4`).
+   - **Normal-monkey alignment (`CX-M6`, `modmain.lua:7180-7183`):** Deliberately preserved per `#55` operator directive; align `dataset.py:1775` / `obs.rs` mask if non-goal normal monkeys should remain unattackable across all 3 layers.

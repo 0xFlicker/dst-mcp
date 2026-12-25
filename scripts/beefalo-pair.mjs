@@ -104,10 +104,28 @@ export class ObservedBeefaloPair {
   }
 }
 
-export function scoreHerdSplit(scenario, pair, server) {
+export function scoreHerdSplit(scenario, pair, server, { backend = 'legacy' } = {}) {
   const ids = new Set(pair?.client_ids ?? []), rows = pair?.events ?? [];
   const measured = server?.herd;
   const nightTrial = scenario === 'beefalo_pair_dusk';
+  const bothDead = ids.size === 2 && [...ids].every(id => pair.client_deaths.includes(id));
+  if (backend === 'rl') {
+    const crossedNight = !nightTrial || (measured?.first_both_phase === 'dusk' && measured.dusk_seen === true
+      && measured.night_seen === true && measured.first_split_hit_phase === 'night');
+    const partnerDist = measured?.first_split_hit_partner_distance;
+    const safePhysicalSplit = partnerDist == null || (Number.isFinite(partnerDist) && partnerDist > 30);
+    const complete = bothDead && safePhysicalSplit && crossedNight
+      && measured?.both_chased === true && measured.same_herd === true
+      && measured.split_seen === true && measured.hits_after_split > 0
+      && measured.group_hits === 0 && measured.group_hits_after_split === 0;
+    return {
+      complete, backend: 'rl', client_ids: [...ids], client_deaths: pair?.client_deaths ?? [],
+      group: null, first_bait: null, bait: null, split: null, turn: null, swing: null,
+      attacks_before_turn: null, bait_to_split_s: null, split_to_swing_s: null,
+      crossed_night: nightTrial ? crossedNight : null,
+      first_split_hit_partner_distance: Number.isFinite(partnerDist) ? partnerDist : null,
+    };
+  }
   let group, firstBait, bait, split, turn, swing, attacksBeforeTurn = 0;
   for (const row of rows) {
     if (row.event === 'herd_disengage' && ids.has(row.target_id) && ids.has(row.second_id) && row.target_id !== row.second_id) {
@@ -127,7 +145,6 @@ export function scoreHerdSplit(scenario, pair, server) {
       swing = row; break;
     }
   }
-  const bothDead = ids.size === 2 && [...ids].every(id => pair.client_deaths.includes(id));
   const crossedNight = !nightTrial || (measured?.first_both_phase === 'dusk' && measured.dusk_seen === true
     && measured.night_seen === true && measured.first_split_hit_phase === 'night' && turn?.world_phase === 'night');
   const baitMatched = Boolean(bait && split && bait.target_id === split.target_id && bait.seq < split.seq);

@@ -113,6 +113,7 @@ pub struct Mob {
     pub ooc_secs: f32,
     pub regen_accum_ticks: u32, // CX-14 / P1-2: discrete regen cadence for bunnyman & surface chess
     pub panic_fleeing: bool,    // CX-14: bunnyman 6u->30u panic hysteresis
+    pub fleeing_runaway: bool,  // rev 5: active `RunAway` hysteresis flag (separate from chase `Run`)
     pub battlecry_cd: f32,
     pub chase_active: bool,
     /// CX-07 (`combat.lua:829-843`, `chaseandattack.lua:96-117`): re-arms `startruntime` + `BattleCry`
@@ -252,6 +253,7 @@ impl Mob {
             ooc_secs: 0.0,
             regen_accum_ticks: 0,
             panic_fleeing: false,
+            fleeing_runaway: false,
             battlecry_cd: 0.0, // `combat.lua:28`: nextbattlecrytime = nil (fires immediately on first ChaseAndAttack!)
             chase_active: false,
             need_rearm_chase_bc: false,
@@ -459,15 +461,13 @@ impl Mob {
             self.state,
             MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure | MobState::HornPincerHidden
         ) && self.species != SpeciesId::Mole;
-        // CX-06 (`SGshadowcreature.lua:160-217`): ordinary shadow `disappear` (`hit`) & `appear`
-        // do NOT carry `"noattack"`! Only Mole underground/stunned and Ruinsnightmare's horn-pincer
-        // disappear/hidden phase are untargetable!
+        // CX-06 (`SGshadowcreature.lua:160-217`, `SGruinsnightmare.lua:301-325`):
+        // Ordinary shadow `disappear`/`appear` and Ruinsnightmare visible `horn_attack` (`disappear`,
+        // `{"busy","hit"}`) do NOT carry `"noattack"`. Only Mole underground/stunned and
+        // Ruinsnightmare `HornPincerHidden` (`"invisible"`) are untargetable!
         self.is_noattack_tag = (self.species == SpeciesId::Mole
             && matches!(self.state, MobState::BurrowIdle | MobState::BurrowMove | MobState::MoleStunned))
-            || matches!(
-                self.state,
-                MobState::HornPincerDisappear | MobState::HornPincerHidden
-            );
+            || self.state == MobState::HornPincerHidden;
 
         // Exact Build `768999` replicated `attack` & `busy` tag drop windows!
         self.is_attack_tag = match self.state {
@@ -653,6 +653,7 @@ impl Mob {
         self.state_dur_ticks = dur_ticks;
         self.atk_hit_done = false;
         self.buffered_doattack = false;
+        self.fleeing_runaway = false;
         self.sync_client_tags(false);
     }
 
@@ -778,7 +779,9 @@ impl Mob {
             0.0
         };
         let dmg = raw_dmg * (1.0 - dr);
+        let prev_hp = self.hp;
         self.hp = (self.hp - dmg).max(0.0);
+        let actual_dmg = prev_hp - self.hp;
         self.ooc_secs = 0.0;
 
         // CX-16 (`torch.lua:205-208`, `spider.lua:657`, `standardcomponents.lua:254-281`):
@@ -844,7 +847,7 @@ impl Mob {
             };
         }
 
-        // Cancel bishop reticle if killed (still returns `share_req` per CX-11!)
+        // Cancel bishop reticle if killed (still returns `share_req` per CX-11 and clamped `actual_dmg`!)
         if self.hp <= 0.0 {
             if matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
                 hazards.cancel_reticles_for_owner(self.id);
@@ -853,7 +856,7 @@ impl Mob {
             self.vx = 0.0;
             self.vz = 0.0;
             self.enter_state(MobState::Dead, 30);
-            return (dmg, true, share_req);
+            return (actual_dmg, true, share_req);
         }
 
         // Aggro assignment on `attacked` — CX-03 (`chaseandattack.lua:30-34`): NEVER reset `chase_timer` here!
@@ -893,7 +896,7 @@ impl Mob {
             if !direct_hit_wake && !(self.species == SpeciesId::Mole && is_hammer) {
                 let wake_ticks = Self::sleep_pst_ticks(self.species);
                 self.enter_state(MobState::SleepPst, wake_ticks);
-                return (dmg, false, share_req);
+                return (actual_dmg, false, share_req);
             }
         }
 
@@ -905,10 +908,11 @@ impl Mob {
             } else if !self.is_busy_tag {
                 self.enter_state(MobState::Hit, 19);
             }
-            return (dmg, false, share_req);
+            return (actual_dmg, false, share_req);
         }
 
         // Shadow teleport / Ruinsnightmare 75% double-horn pincer counterattack!
+        // (`SGshadowcreature.lua:195-217`: `appear` carries `{"busy"}` only — hitting during `TeleportAppear` CAN react!)
         if self.species.is_shadow() {
             let in_protected = matches!(
                 self.state,
@@ -916,7 +920,6 @@ impl Mob {
                     | MobState::Attack
                     | MobState::Hit
                     | MobState::TeleportDisappear
-                    | MobState::TeleportAppear
                     | MobState::HornPincerDisappear
                     | MobState::HornPincerHidden
             );
@@ -925,17 +928,17 @@ impl Mob {
                 self.vx = 0.0;
                 self.vz = 0.0;
                 if self.species == SpeciesId::RuinsNightmare && rng.chance(0.75) {
-                    // P1-1 (`SGruinsnightmare.lua:301-325`): plays 14f `disappear` visible/untargetable
+                    // P1-1 (`SGruinsnightmare.lua:301-325`): plays 14f `disappear` visible (`{"busy","hit"}`)
                     // FIRST, then at F14 `animover` teleports, spawns pincers at F14 player pos, and hides!
                     self.enter_state(MobState::HornPincerDisappear, 14);
-                    return (dmg, false, share_req);
+                    return (actual_dmg, false, share_req);
                 } else {
                     let d_ticks = if self.species == SpeciesId::RuinsNightmare { 14 } else { 13 };
                     self.enter_state(MobState::TeleportDisappear, d_ticks);
-                    return (dmg, false, share_req);
+                    return (actual_dmg, false, share_req);
                 }
             }
-            return (dmg, false, share_req);
+            return (actual_dmg, false, share_req);
         }
 
         // Shell hide trigger check (`spider_hider > 50`, `slurtle > 150`, `snurtle > 10`)
@@ -954,7 +957,7 @@ impl Mob {
                 self.vx = 0.0;
                 self.vz = 0.0;
                 self.enter_state(MobState::ShellHide, 9999);
-                return (dmg, false, share_req);
+                return (actual_dmg, false, share_req);
             }
         }
 
@@ -979,7 +982,7 @@ impl Mob {
             self.enter_state(MobState::Hit, hit_dur);
         }
 
-        (dmg, false, share_req)
+        (actual_dmg, false, share_req)
     }
 
     fn check_can_flinch(&self) -> bool {
@@ -1666,7 +1669,12 @@ impl Mob {
                     self.z = rz;
                 }
                 if self.state_ticks >= 24 {
-                    if !player.dead && !player.slurper_on_head && dist(self.x, self.z, player.x, player.z) < 2.0 {
+                    // `rev 5` §6: reject a 2nd simultaneous slurper attach on the same tick!
+                    if !player.dead
+                        && !player.slurper_on_head
+                        && events.slurper_attach_idx.is_none()
+                        && dist(self.x, self.z, player.x, player.z) < 2.0
+                    {
                         events.slurper_attach_idx = Some(my_idx);
                         self.absorbed_on_head = true;
                         self.vx = 0.0;
@@ -2550,7 +2558,8 @@ impl Mob {
                 _ => None,
             };
             if let Some((min_d, max_d, use_walk)) = kite_bounds {
-                if d < max_d && (d < min_d || matches!(self.state, MobState::Walk | MobState::Run)) {
+                if d < max_d && (d < min_d || self.fleeing_runaway) {
+                    self.fleeing_runaway = true;
                     self.chase_active = false;
                     self.chase_timer_armed = false;
                     let raw_spd = if use_walk { sp.walk_speed } else { sp.run_speed };
@@ -2558,6 +2567,7 @@ impl Mob {
                     self.move_away_from(player.x, player.z, spd, arena);
                     return;
                 }
+                self.fleeing_runaway = false;
             }
             // `WhileNode(!InCooldown, ChaseAndAttack / RamAttack)` brains exit while on cooldown
             // (`FaceEntity` in place once past `RunAway` dist) and re-enter when `atk_cd <= 0`!
@@ -2578,17 +2588,36 @@ impl Mob {
                 self.state = MobState::Idle;
                 return;
             }
+        } else {
+            self.fleeing_runaway = false;
         }
 
-        // CX-15b (`monkeybrain.lua:298-335`): Ordinary monkey runs away `7..15u` when player gets close
-        // AND when out of poop ammo (`poop_ammo == 0`) NEVER melees Wilson (flees `7..15u` or leashes/faces)!
+        // CX-15b (`monkeybrain.lua:298-335`, `SGmonkey.lua:161`):
+        // When `MonkeyNormal` holds poop ammo and is off CD within trigger range (`<= 20.5u`),
+        // attack FIRST (so `d² <= 10` melee AND `> 10` throw are both reachable!); when out of ammo
+        // or on CD, flee `7..15u` via explicit `fleeing_runaway` hysteresis (NEVER melee at `poop_ammo == 0`)!
         if self.species == SpeciesId::MonkeyNormal {
-            if d < 15.0 && (d < 7.0 || matches!(self.state, MobState::Run)) {
+            if self.poop_ammo > 0 && !self.in_atk_cd() && self.in_attack_trigger_range(d) {
+                self.fleeing_runaway = false;
+                if !self.chase_active {
+                    self.chase_active = true;
+                    self.chase_timer = 0.0;
+                    self.chase_timer_armed = true;
+                    if self.try_battle_cry(player, rng) {
+                        return;
+                    }
+                }
+                self.start_attack(player, hazards);
+                return;
+            }
+            if d < 15.0 && (d < 7.0 || self.fleeing_runaway) {
+                self.fleeing_runaway = true;
                 self.chase_active = false;
                 self.chase_timer_armed = false;
                 self.move_away_from(player.x, player.z, sp.walk_speed, arena);
                 return;
             }
+            self.fleeing_runaway = false;
             if self.poop_ammo == 0 {
                 self.chase_active = false;
                 self.chase_timer_armed = false;

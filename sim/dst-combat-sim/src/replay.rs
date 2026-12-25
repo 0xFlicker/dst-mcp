@@ -128,10 +128,12 @@ fn serialize_arena_json(env: &CombatEnv) -> String {
         let _ = write!(s, ",\"kind\":{},\"flags\":{}}}", o.kind, o.flags);
     }
     s.push_str("],\"lights\":[");
-    for (i, l) in env.arena.lights().iter().enumerate() {
-        if i > 0 {
+    let mut light_written = 0usize;
+    for l in env.arena.lights() {
+        if light_written > 0 {
             s.push(',');
         }
+        light_written += 1;
         s.push_str("{\"x\":");
         fmt_f32(&mut s, l.x);
         s.push_str(",\"z\":");
@@ -139,6 +141,19 @@ fn serialize_arena_json(env: &CombatEnv) -> String {
         s.push_str(",\"r\":");
         fmt_f32(&mut s, l.radius);
         let _ = write!(s, ",\"kind\":{},\"flags\":{}}}", l.kind, l.flags);
+    }
+    for &(lx, lz, lr, lkind) in &env.arena.extra_lights {
+        if light_written > 0 {
+            s.push(',');
+        }
+        light_written += 1;
+        s.push_str("{\"x\":");
+        fmt_f32(&mut s, lx);
+        s.push_str(",\"z\":");
+        fmt_f32(&mut s, lz);
+        s.push_str(",\"r\":");
+        fmt_f32(&mut s, lr);
+        let _ = write!(s, ",\"kind\":{},\"flags\":0}}", lkind);
     }
     s.push_str("],\"webs\":[");
     for (i, w) in env.arena.webs().iter().enumerate() {

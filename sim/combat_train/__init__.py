@@ -93,9 +93,9 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
-# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (#94, SIM_SEMANTICS_REV=4).
+# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (#110, SIM_SEMANTICS_REV=5).
 EXPECTED_OBS_SCHEMA_HASH = 0x979C_2640_0F3B_D3F6
-EXPECTED_ENGINE_FINGERPRINT = 0x9165_3F6E_5913_679A
+EXPECTED_ENGINE_FINGERPRINT = 0x5CC4_CB54_E076_BB13
 SCHEMA_HASH_SYNCED_WITH_RUST = True
 
 # Verified `.local/combat_arenas/` DSTCA001 v1 SHA-256 locks (docs/COMBAT_ONTOLOGY.md §5.2)

@@ -844,17 +844,18 @@ assert(ambush_snap.active == true and ambush_snap.ambush_triggered == true and a
     "Expected ambush trigger to engage defend_only locally")
 
 -- Simulate taking 20 damage and killing the spider while slurper is STILL latched on head (CX-M3):
--- handoff MUST NOT declare cleared while head_slurper == true!
+-- NEITHER local clearance NOR a pipelined server resp.handoff_ready="threats_cleared" may declare cleared while head_slurper == true!
 player_hp = 100
 crl_task()
 spider_dead = true
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "threats_cleared", handoff_outcome = "cleared", move = 0, verb = 0}
 clock = clock + 0.2
 crl_task()
 clock = clock + 0.5
 crl_task()
 exchange_tick()
 local slurper_held_active = last_exchange_obs.observation.combat_rl.active
-assert(slurper_held_active == true, "CX-M3: combat_rl must NOT hand off cleared while head_slurper is latched!")
+assert(slurper_held_active == true, "CX-M3: combat_rl must NOT hand off cleared (locally or via pipelined resp.handoff_ready) while head_slurper is latched!")
 exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
 -- Detach slurper -> now after 0.4s continuous clearance, automatic handoff receipt fires cleanly!
@@ -1241,6 +1242,159 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
     assert.equal(armCall.args.port, 8769);
     assert.deepEqual(armCall.args.target_ids, ['42']);
     assert.equal(armCall.args.allow_heal, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_target on neutral pairs, and scores RL herd splits without legacy trace events', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dst-scen01-rl-'));
+  try {
+    const adapter = /local adapter_version = "([^"]+)"/.exec(readFileSync(join(project, 'mod/modmain.lua'), 'utf8'))[1];
+    const runtimeBuild = await computeRuntimeBuild();
+    const base = {
+      lifecycle: 'in_game',
+      adapter: { version: adapter },
+      world: { day: 1, phase: 'dusk' },
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } } },
+      local_control: { encounter: { active: false } },
+      combat_rl: { active: false },
+    };
+
+    // 1) beefalo_pair_dusk: Frame 1 has only 1 neutral beefalo -> MUST wait; Frame 2 has both -> arms engage_target with ['A','B']!
+    //    After RL kills both without emitting legacy combat.lua trace events, scoreHerdSplit + scoreAttempt pass low_damage_win!
+    const pairObsQueue = [
+      { ...base, mobs: [] }, // baseline check before spawn
+      { ...base, mobs: [{ target_id: 'A', prefab: 'beefalo', x: 10, z: 0, distance: 10, attackable: true, hostile: false }] }, // only 1 replicated so far -> MUST WAIT!
+      { ...base, mobs: [
+        { target_id: 'A', prefab: 'beefalo', x: 10, z: 0, distance: 10, attackable: true, hostile: false },
+        { target_id: 'B', prefab: 'beefalo', x: 22, z: 0, distance: 22, attackable: true, hostile: false },
+      ] },
+      { ...base, world: { day: 1, phase: 'night' },
+        mobs: [
+          { target_id: 'A', prefab: 'beefalo', dead: true, distance: 4 },
+          { target_id: 'B', prefab: 'beefalo', dead: true, distance: 6 },
+        ],
+        combat_rl: {
+          active: false,
+          last_receipt: {
+            activation_id: 'rl-pair-1', outcome: 'cleared', handoff_reason: 'targets_eliminated',
+            kills_observed: [{ target_id: 'A', prefab: 'beefalo' }, { target_id: 'B', prefab: 'beefalo' }],
+            damage_taken: 0,
+          },
+        },
+      },
+    ];
+    const pairServer = new EventEmitter();
+    pairServer.request = async ({ op }) => op === 'trial_score'
+      ? {
+          kills: 2, player_kills: 2, hits: 1, damage: 10, healing: 0, player_dead: false, elapsed: 28.5,
+          herd: {
+            same_herd: true, both_chased: true, split_seen: true, hits_after_split: 10,
+            group_hits: 0, group_hits_after_split: 0, first_split_hit_partner_distance: 33.4,
+            first_both_phase: 'dusk', dusk_seen: true, night_seen: true, first_split_hit_phase: 'night',
+          },
+        }
+      : {};
+    const pairCalls = [];
+    const pairClient = {
+      callTool: async ({ name, arguments: args }) => {
+        pairCalls.push({ name, args });
+        if (name === 'dst_observe') {
+          const obs = pairObsQueue.shift() ?? { ...base, world: { day: 1, phase: 'night' }, mobs: [] };
+          return { isError: false, structuredContent: { connected: true, session: 's-pair', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_combat_mode') {
+          return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'rl-pair-1' : null, port: args.port ?? 8769 } };
+        }
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const pairTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'rl-pair', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: pairServer, client: pairClient, onProgress: () => {},
+    });
+    const pairRes = await pairTrial.attempt('beefalo_pair_dusk', 0, { backend: 'rl', policyPort: 8769 });
+    const pairArm = pairCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
+    assert.ok(pairArm, 'Expected dst_combat_mode activation once both beefalo replicated');
+    assert.equal(pairArm.args.mode, 'engage_target', 'Neutral beefalo_pair MUST arm engage_target (not clear_hostiles)');
+    assert.deepEqual(pairArm.args.target_ids, ['A', 'B'], 'Must wait until both beefalo replicate before arming');
+    assert.equal(pairRes.outcome, 'low_damage_win', 'RL herd split must pass without legacy combat.lua trace events');
+    assert.equal(pairRes.herd.complete, true);
+    assert.equal(pairRes.herd.backend, 'rl');
+    assert.equal(pairRes.herd.crossed_night, true);
+
+    // Negative checks on RL herd scoring: reject group_hits > 0, partner distance <= 30u, and uncrossed night phase!
+    const rlPairEv = { client_ids: ['A', 'B'], client_deaths: ['A', 'B'], events: [] };
+    const rlFinal = { ...base, world: { day: 1, phase: 'night' } };
+    const goodHerd = {
+      same_herd: true, both_chased: true, split_seen: true, hits_after_split: 10,
+      group_hits: 0, group_hits_after_split: 0, first_split_hit_partner_distance: 32,
+      first_both_phase: 'dusk', dusk_seen: true, night_seen: true, first_split_hit_phase: 'night',
+    };
+    for (const bad of [{ group_hits: 1 }, { first_split_hit_partner_distance: 29.5 }, { first_split_hit_phase: 'dusk' }, { split_seen: false }]) {
+      const s = scoreAttempt({
+        scenario: 'beefalo_pair_dusk', backend: 'rl', final: rlFinal, actionResults: [], timedOut: false,
+        pair: rlPairEv, observedDeaths: [{ target_id: 'A', prefab: 'beefalo' }, { target_id: 'B', prefab: 'beefalo' }],
+        server: { kills: 2, player_kills: 2, hits: 0, healing: 0, player_dead: false, herd: { ...goodHerd, ...bad } },
+      });
+      assert.equal(s.outcome, 'failed', `Expected RL herd scoring failure for ${JSON.stringify(bad)}`);
+    }
+
+    // 2) clockwork_trio: Frame 1 has only 2 hostile clockworks -> MUST wait for rook (+6u); Frame 2 has all 3 -> arms clear_hostiles with all 3 IDs!
+    const cwObsQueue = [
+      { ...base, world: { day: 1, phase: 'day' }, mobs: [] },
+      { ...base, world: { day: 1, phase: 'day' }, mobs: [
+        { target_id: 'c1', prefab: 'bishop', distance: 12, attackable: true, hostile: true },
+        { target_id: 'c2', prefab: 'knight', distance: 13, attackable: true, hostile: true },
+      ] },
+      { ...base, world: { day: 1, phase: 'day' }, mobs: [
+        { target_id: 'c1', prefab: 'bishop', distance: 12, attackable: true, hostile: true },
+        { target_id: 'c2', prefab: 'knight', distance: 13, attackable: true, hostile: true },
+        { target_id: 'c3', prefab: 'rook', distance: 18, attackable: true, hostile: true },
+      ] },
+      { ...base, world: { day: 1, phase: 'day' }, mobs: [],
+        combat_rl: {
+          active: false,
+          last_receipt: {
+            activation_id: 'rl-cw-1', outcome: 'cleared', handoff_reason: 'hostiles_cleared',
+            kills_observed: [
+              { target_id: 'c1', prefab: 'bishop' }, { target_id: 'c2', prefab: 'knight' }, { target_id: 'c3', prefab: 'rook' },
+            ],
+            damage_taken: 0,
+          },
+        },
+      },
+    ];
+    const cwServer = new EventEmitter();
+    cwServer.request = async ({ op }) => op === 'trial_score'
+      ? { kills: 3, player_kills: 3, hits: 1, damage: 12, healing: 0, player_dead: false, clockwork: { rook_kills: 0, hits_on_wilson: {} } }
+      : {};
+    const cwCalls = [];
+    const cwClient = {
+      callTool: async ({ name, arguments: args }) => {
+        cwCalls.push({ name, args });
+        if (name === 'dst_observe') {
+          const obs = cwObsQueue.shift() ?? { ...base, world: { day: 1, phase: 'day' }, mobs: [] };
+          return { isError: false, structuredContent: { connected: true, session: 's-cw', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_combat_mode') {
+          return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'rl-cw-1' : null, port: args.port ?? 8769 } };
+        }
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const cwTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'rl-cw', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: cwServer, client: cwClient, onProgress: () => {},
+    });
+    const cwRes = await cwTrial.attempt('clockwork_trio', 0, { backend: 'rl', policyPort: 8769 });
+    const cwArm = cwCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
+    assert.ok(cwArm, 'Expected dst_combat_mode activation once all 3 clockworks replicated');
+    assert.equal(cwArm.args.mode, 'clear_hostiles', 'Hostile multi-mob clockwork_trio arms clear_hostiles');
+    assert.deepEqual(cwArm.args.target_ids, ['c1', 'c2', 'c3'], 'Must wait until rook (+6u) also replicates before arming');
+    assert.equal(cwRes.outcome, 'low_damage_win');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

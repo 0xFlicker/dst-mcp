@@ -218,8 +218,8 @@ fn truth_gate_1b_shadows_sanity_vs_fissure_and_ruinsnightmare_pincers() {
         }
         // P1-1 (`SGruinsnightmare.lua:301-325`): 14f visible `HornPincerDisappear` FIRST, then F14 spawns pincers & hides!
         if env.mobs[0].state == MobState::HornPincerDisappear {
-            assert!(!env.mobs[0].is_invisible_tag, "During 14f disappear, Ruinsnightmare stays visible (untargetable via noattack)!");
-            assert!(env.mobs[0].is_noattack_tag);
+            assert!(!env.mobs[0].is_invisible_tag, "During 14f disappear, Ruinsnightmare stays visible!");
+            assert!(!env.mobs[0].is_noattack_tag && env.mobs[0].is_busy_tag, "rev5 §6: HornPincerDisappear carries {{busy,hit}}, NOT noattack!");
             assert_eq!(env.hazards.horn_pincers.len(), 0, "Pincers must NOT spawn before F14 disappear animover!");
             // Move Wilson during F0..F13 -> pincers MUST anchor at Wilson's F14 position!
             env.player.x += 2.5;
@@ -228,7 +228,7 @@ fn truth_gate_1b_shadows_sanity_vs_fissure_and_ruinsnightmare_pincers() {
                 env.step_single_tick();
             }
             assert_eq!(env.mobs[0].state, MobState::HornPincerHidden);
-            assert!(env.mobs[0].is_invisible_tag, "Ruinsnightmare must be invisible during horn pincers!");
+            assert!(env.mobs[0].is_invisible_tag && env.mobs[0].is_noattack_tag, "Ruinsnightmare must be invisible & noattack during horn pincers!");
             assert_eq!(env.hazards.horn_pincers.len(), 2, "2 horn pincers MUST spawn at F14!");
             let mid_x = 0.5 * (env.hazards.horn_pincers[0].x + env.hazards.horn_pincers[1].x);
             assert!(
@@ -489,7 +489,7 @@ fn truth_gate_1b_slurper_head_attach_0t_detach_and_frog_steal() {
     env.mobs[0].x = env.player.x + 12.0; // Keep ambient slurper clear while testing detach+pickup
     env.player.head_durability = 250.0;
     let sid = env.mobs[0].id;
-    env.player.attach_slurper(sid, 180.0, 1.5, &mut env.hazards);
+    env.player.attach_slurper(sid, 180.0, env.tick + 45, &mut env.hazards);
     assert!(env.player.slurper_on_head);
     assert_eq!(env.player.head_durability, 0.0, "Helmet must be knocked off!");
     assert_eq!(env.hazards.dropped_gear.len(), 1, "Helmet must appear as DROPPED_GEAR!");
@@ -2000,4 +2000,286 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     let parsed_ffi = json::parse(&raw_ffi).expect("FFI exported replay must parse cleanly");
     assert_eq!(parsed_ffi.get_str("format"), Some("dst_combat_sim_replay"));
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn truth_gate_1b_scenario_trial_alignment() {
+    let bank = test_bank();
+    assert_eq!(SCENARIO_COUNT, 68);
+    assert_eq!(obs_schema_hash(), 0x979c26400f3bd3f6);
+    println!(
+        "REV5_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // 1. SCEN-02: `s2_beefalo_pair_day` (43) & `s2_beefalo_pair_dusk_night` (44)
+    let mut cfg = SimConfig::default();
+    cfg.arena_index = Some(0);
+    cfg.scenario_id = Some(43);
+    let e43 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1);
+    assert_eq!(e43.mobs.len(), 2);
+    assert!(e43.mobs[0].is_goal_target && e43.mobs[1].is_goal_target, "SCEN-02: both beefalo must be goal targets (2-kill win)!");
+    let sep43 = (e43.mobs[0].x - e43.mobs[1].x).hypot(e43.mobs[0].z - e43.mobs[1].z);
+    assert!(sep43 >= 9.0 && sep43 <= 14.0, "SCEN-02: live beefalo_pair spacing ~12u, got {sep43}");
+    assert!(e43.player.body_durability > 0.0 && e43.player.head_durability == 0.0);
+
+    cfg.scenario_id = Some(44);
+    let mut e44 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 2);
+    assert_eq!(e44.mobs.len(), 2);
+    assert!(e44.mobs[0].is_goal_target && e44.mobs[1].is_goal_target);
+    assert!(!e44.player.has_lantern_carried, "SCEN-02: live beefalo_pair_dusk has NO lantern!");
+    assert_eq!(e44.player.torch_cnt(), 1);
+    assert_eq!(e44.player.twigs_cnt, 2);
+    assert_eq!(e44.player.grass_cnt, 2);
+    assert_eq!(e44.arena.night_start_tick, Some(9 * TICK_RATE_HZ as u64));
+    assert_eq!(e44.arena.extra_lights.len(), 1, "SCEN-02: lit campfire must be placed in extra_lights!");
+    let (fx, fz, fr, _) = e44.arena.extra_lights[0];
+    let fd = (e44.player.x - fx).hypot(e44.player.z - fz);
+    assert!((fd - 4.0).abs() <= 1.0 && (fr - 5.0).abs() < 1e-3, "SCEN-02: campfire 4u away with r=5.0, got d={fd} r={fr}");
+    let obs44 = e44.observe();
+    let mut saw_campfire_tok = false;
+    for h in 0..MAX_HAZARDS {
+        let b = OFF_HAZARDS + h * HAZARD_FEAT_DIM;
+        if obs44[b] > 0.5 && obs44[b + 1].round() as u8 == HazardKind::CampfireOrAmbientLight as u8 {
+            saw_campfire_tok = true;
+            break;
+        }
+    }
+    assert!(saw_campfire_tok, "SCEN-02: extra_lights campfire MUST emit CampfireOrAmbientLight obs token!");
+
+    // Randomized 44 includes occasional carried-lantern variant alongside campfire dusk
+    let mut cfg_r = SimConfig::default();
+    cfg_r.randomize = true;
+    cfg_r.scenario_id = Some(44);
+    let mut saw_campfire = false;
+    let mut saw_lantern = false;
+    for s in 1..=30u64 {
+        let e = CombatEnv::new(Arc::clone(&bank), cfg_r.clone(), s);
+        if !e.arena.extra_lights.is_empty() && !e.player.has_lantern_carried {
+            saw_campfire = true;
+        }
+        if e.player.has_lantern_carried {
+            saw_lantern = true;
+        }
+    }
+    assert!(saw_campfire && saw_lantern, "SCEN-02: randomized 44 must mix campfire dusk and lantern variants!");
+
+    // 2. SCEN-03: `s2_clockwork_pair_bishop_knight` (46) & `s2_clockwork_trio_2axe` (48)
+    cfg.scenario_id = Some(46);
+    let e46 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 3);
+    assert_eq!(e46.player.hands, WeaponKind::Axe);
+    assert!(e46.player.body_durability > 0.0 && e46.player.head_durability == 0.0);
+    assert_eq!(e46.player.panflute_uses, 0);
+    assert!(!e46.goal.heal_allowed);
+
+    cfg.scenario_id = Some(48);
+    let e48 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 4);
+    assert_eq!(e48.player.hands, WeaponKind::Axe);
+    assert_eq!(e48.player.spare_axes, 1);
+    assert!(e48.player.body_durability > 0.0 && e48.player.head_durability == 0.0);
+    assert_eq!(e48.player.spare_hats, 0);
+    assert_eq!(e48.player.spare_armorwood, 0);
+    assert_eq!(e48.player.panflute_uses, 0);
+    assert!(!e48.goal.heal_allowed);
+    let d_bishop = (e48.player.x - e48.mobs[0].x).hypot(e48.player.z - e48.mobs[0].z);
+    let d_rook = (e48.player.x - e48.mobs[2].x).hypot(e48.player.z - e48.mobs[2].z);
+    assert!(d_rook >= d_bishop + 2.5, "SCEN-03: Rook must spawn +6u behind Bishop/Knight (d_b={d_bishop}, d_r={d_rook})");
+
+    // 3. SCEN-04: `s2_shadow_pair` (49) & `s2_shadow_trio` (50)
+    cfg.scenario_id = Some(49);
+    let e49 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 5);
+    assert_eq!(e49.player.sanity, 0.0);
+    assert!(e49.player.body_durability > 0.0 && e49.player.head_durability == 0.0);
+
+    cfg.scenario_id = Some(50);
+    cfg.arena_index = None;
+    let e50 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 6);
+    assert_eq!(e50.player.sanity, 0.0);
+    assert!(!e50.arena.needs_light);
+    assert_eq!(e50.mobs.iter().filter(|m| m.species == SpeciesId::CrawlingHorror).count(), 2);
+    assert_eq!(e50.mobs.iter().filter(|m| m.species == SpeciesId::Terrorbeak).count(), 1);
+    cfg_r.scenario_id = Some(50);
+    let mut saw_surf_50 = false;
+    let mut saw_ruins_50 = false;
+    for s in 1..=30u64 {
+        let e = CombatEnv::new(Arc::clone(&bank), cfg_r.clone(), s);
+        if e.mobs.iter().any(|m| m.species == SpeciesId::RuinsNightmare) {
+            saw_ruins_50 = true;
+        }
+        if e.mobs.iter().any(|m| m.species == SpeciesId::CrawlingHorror) && !e.arena.needs_light {
+            saw_surf_50 = true;
+        }
+    }
+    assert!(saw_surf_50 && saw_ruins_50, "SCEN-04: randomized 50 must mix surface shadow trio and caves ruins trio!");
+
+    // 4. SCEN-05: `s3_hound_wave_4` (60) & `s3_depthworm_wave_2` (62)
+    cfg.scenario_id = Some(60);
+    let e60 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 7);
+    assert_eq!(e60.mobs.len(), 4, "SCEN-05: Val hound_wave must spawn 4 hounds simultaneously!");
+    assert!(e60.pending_waves.is_empty());
+    assert!(e60.player.body_durability > 0.0 && e60.player.head_durability == 0.0);
+    assert!(!e60.goal.heal_allowed);
+
+    cfg.scenario_id = Some(62);
+    let e62 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 8);
+    assert_eq!(e62.mobs.len(), 3, "SCEN-05: Val worm_wave must spawn 3 worms simultaneously!");
+    assert!(e62.pending_waves.is_empty());
+    assert!(e62.player.body_durability > 0.0 && e62.player.head_durability == 0.0);
+    assert!(!e62.goal.heal_allowed);
+
+    // 5. SCEN-06: `s2_evade_and_escape_ruins` (59)
+    cfg.scenario_id = Some(59);
+    let e59 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 9);
+    assert!(!e59.arena.needs_light, "SCEN-06: Val evade_ruins must run in surface daylight!");
+    assert_eq!(e59.player.panflute_uses, 0);
+    assert!(!e59.goal.heal_allowed);
+    assert!(e59.player.body_durability > 0.0 && e59.player.head_durability == 0.0);
+    cfg_r.scenario_id = Some(59);
+    let mut saw_day_59 = false;
+    let mut saw_cave_59 = false;
+    for s in 1..=30u64 {
+        let e = CombatEnv::new(Arc::clone(&bank), cfg_r.clone(), s);
+        if e.arena.needs_light {
+            saw_cave_59 = true;
+        } else {
+            saw_day_59 = true;
+        }
+    }
+    assert!(saw_day_59 && saw_cave_59, "SCEN-06: randomized 59 must mix surface daylight and cave dark variants!");
+
+    // 6. SCEN-07: Randomized Stage 2/3 mixes ~60% early-game single-armor no-heal & ~40% survival kit!
+    let mut single_armor_cnt = 0usize;
+    let mut double_armor_cnt = 0usize;
+    for s in 1..=120u64 {
+        let mut cr = SimConfig::default();
+        cr.randomize = true;
+        cr.scenario_id = Some(46 + ((s as u32) % 20)); // Mix across Stage 2 & 3
+        let e = CombatEnv::new(Arc::clone(&bank), cr, s * 17);
+        let has_head = e.player.head_durability > 0.0;
+        let has_body = e.player.body_durability > 0.0;
+        if has_head ^ has_body {
+            single_armor_cnt += 1;
+        } else if has_head && has_body {
+            double_armor_cnt += 1;
+        }
+    }
+    assert!(
+        single_armor_cnt >= 45 && double_armor_cnt >= 20,
+        "SCEN-07: expected ~60/40 single vs double armor split, got single={single_armor_cnt} double={double_armor_cnt}"
+    );
+
+    // 7. SCEN-08: Randomized coverage for `bee_group`, `bunnyman_pair` (no meat), and same-species clockworks
+    let mut saw_bee_group = false;
+    let mut saw_bunny_no_meat = false;
+    let mut saw_same_cw = false;
+    for s in 1..=50u64 {
+        let mut c57 = SimConfig::default();
+        c57.randomize = true;
+        c57.scenario_id = Some(57);
+        let e57 = CombatEnv::new(Arc::clone(&bank), c57, s);
+        if e57.mobs.iter().any(|m| m.species == SpeciesId::Killerbee) {
+            saw_bee_group = true;
+        }
+        let mut c52 = SimConfig::default();
+        c52.randomize = true;
+        c52.scenario_id = Some(52);
+        let e52 = CombatEnv::new(Arc::clone(&bank), c52, s);
+        if !e52.player.carrying_meat() && e52.mobs.len() == 2 && e52.mobs[0].targeting_player() {
+            saw_bunny_no_meat = true;
+        }
+        let mut c46 = SimConfig::default();
+        c46.randomize = true;
+        c46.scenario_id = Some(46);
+        let e46r = CombatEnv::new(Arc::clone(&bank), c46, s);
+        if e46r.mobs[0].species == e46r.mobs[1].species {
+            saw_same_cw = true;
+        }
+    }
+    assert!(saw_bee_group && saw_bunny_no_meat && saw_same_cw, "SCEN-08 randomized coverage missing: bee={saw_bee_group} bunny={saw_bunny_no_meat} cw={saw_same_cw}");
+
+    // 8. `SIM_SEMANTICS_REV = 5` Codex §6 regressions:
+    // (a) Post-move horn pincer crossing `1.91u -> 1.46u` clashes BEFORE hitting Wilson & invalidates partner
+    let mut cfg_z = SimConfig::default();
+    cfg_z.arena_index = Some(0);
+    cfg_z.latency = LatencyConfig::zero();
+    cfg_z.scenario_id = Some(SpeciesId::RuinsNightmare as u32);
+    let mut eh = CombatEnv::new(Arc::clone(&bank), cfg_z.clone(), 501);
+    eh.player.x = 0.0;
+    eh.player.z = 0.0;
+    eh.player.hp = 150.0;
+    eh.mobs[0].x = 20.0;
+    eh.mobs[0].z = 20.0;
+    eh.hazards.spawn_ruinsnightmare_pincers(eh.mobs[0].id, 0.0, 0.0, &mut eh.rng);
+    let dx0 = -eh.hazards.horn_pincers[0].dir_x;
+    let dz0 = -eh.hazards.horn_pincers[0].dir_z;
+    eh.hazards.horn_pincers[0].elapsed = 0.7; // full 13.5 u/s = 0.45u/tick -> crosses 1.91 -> 1.46 < 1.732!
+    eh.hazards.horn_pincers[0].x = dx0 * 1.91;
+    eh.hazards.horn_pincers[0].z = dz0 * 1.91;
+    eh.hazards.horn_pincers[1].elapsed = 0.7;
+    eh.hazards.horn_pincers[1].x = -dx0 * 1.91;
+    eh.hazards.horn_pincers[1].z = -dz0 * 1.91;
+    eh.step_single_tick();
+    assert_eq!(eh.player.hp, 150.0, "rev5 CX-08: post-move crossing 1.91->1.46 MUST clash without hitting Wilson!");
+    assert_eq!(eh.hazards.horn_pincers.len(), 1, "rev5 CX-08: partner horn MUST be removed immediately on clash!");
+    assert!(eh.hazards.horn_pincers[0].clashing);
+
+    // (b) Overkill damage clamp (`prev_hp - hp`), houndfire >0.5s pulse gap reset, frozen self[59] == 1.0
+    cfg_z.scenario_id = Some(0);
+    let mut eo = CombatEnv::new(Arc::clone(&bank), cfg_z.clone(), 502);
+    eo.mobs[0].hp = 1.0;
+    let (actual_d, died, _) = eo.mobs[0].take_hit_at(
+        eo.tick, 34.0, true, false, false, eo.player.x, eo.player.z, 1.0,
+        &eo.arena, &mut eo.hazards, &mut eo.rng,
+    );
+    assert!(died && (actual_d - 1.0).abs() < 1e-4, "rev5 §6: overkill clamp must return 1.0, got {actual_d}");
+    eo.player.hp = 150.0;
+    let _ = eo.player.apply_fire_pulse(10, 5.0);
+    let _ = eo.player.apply_fire_pulse(25, 5.0); // 15t == 0.5s <= timeout
+    let d_after_gap = eo.player.apply_fire_pulse(46, 5.0); // 21t > 0.5s timeout -> MUST reset exposure!
+    assert_eq!(d_after_gap, 0.0, "rev5 §6: fire pulse after >0.5s gap MUST reset exposure gate!");
+    assert!((eo.player.fire_exposure_secs).abs() < 1e-4);
+    eo.player.chill_rem = 0.0;
+    eo.player.frozen_ticks = 90;
+    let obs_frz = eo.observe();
+    assert_eq!(obs_frz[59], 1.0, "rev5 §6: self[59] MUST be 1.0 while frozen (matching modmain.lua)!");
+
+    // (c) Non-goal `MonkeyNormal` bystander masked unattackable (`#55`), while goal `MonkeyNormal` stays attackable
+    cfg_z.scenario_id = Some(SpeciesId::MonkeyNormal as u32);
+    let mut emk = CombatEnv::new(Arc::clone(&bank), cfg_z.clone(), 503);
+    emk.arena.needs_light = false;
+    emk.mobs[0].x = emk.player.x + 3.0;
+    emk.mobs[0].z = emk.player.z;
+    let _ = emk.observe();
+    assert!(emk.action_mask().verb_ok[UTILITY_VERBS], "Goal MonkeyNormal stays attackable");
+    emk.mobs[0].is_goal_target = false;
+    let _ = emk.observe();
+    assert!(!emk.action_mask().verb_ok[UTILITY_VERBS], "rev5 #55: non-goal MonkeyNormal must be masked out!");
+
+    // (d) Shadow `HornPincerDisappear` lacks noattack; `TeleportAppear` hit triggers new teleport!
+    cfg_z.scenario_id = Some(SpeciesId::RuinsNightmare as u32);
+    let mut esh = CombatEnv::new(Arc::clone(&bank), cfg_z.clone(), 504);
+    esh.mobs[0].enter_state(MobState::HornPincerDisappear, 14);
+    assert!(!esh.mobs[0].is_noattack_tag, "rev5 §6: HornPincerDisappear carries {{busy,hit}}, NOT noattack!");
+    esh.mobs[0].enter_state(MobState::TeleportAppear, 15);
+    let _ = esh.mobs[0].take_hit_at(
+        esh.tick, 20.0, true, false, false, esh.player.x, esh.player.z, 1.0,
+        &esh.arena, &mut esh.hazards, &mut esh.rng,
+    );
+    assert!(
+        matches!(esh.mobs[0].state, MobState::TeleportDisappear | MobState::HornPincerDisappear),
+        "rev5 §6: hitting shadow during TeleportAppear MUST trigger teleport/pincer reaction!"
+    );
+
+    // (e) `EngageTarget` does NOT win while a non-goal bystander is actively targeting Wilson!
+    cfg_z.scenario_id = Some(39); // s1_engage_target_bystanders
+    let mut e39 = CombatEnv::new(Arc::clone(&bank), cfg_z, 505);
+    e39.mobs[0].hp = 0.0;
+    e39.mobs[0].enter_state(MobState::Dead, 30);
+    e39.mobs[1].target = MobTarget::Player; // Aggroed bystander chasing Wilson!
+    e39.step_single_tick();
+    assert!(!e39.done, "rev5 CX-25: EngageTarget MUST NOT win while an aggroed bystander is chasing Wilson!");
+    e39.mobs[1].target = MobTarget::None;
+    e39.step_single_tick();
+    assert!(e39.done && e39.outcome == Outcome::Won, "EngageTarget wins once goal dead and bystanders disengaged!");
 }
