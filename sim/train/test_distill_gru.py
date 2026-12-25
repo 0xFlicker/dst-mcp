@@ -416,17 +416,26 @@ class DistillGruTests(unittest.TestCase):
 
         # Torch overcraft & lantern over-refuel checks:
         # crafting when carrying >= 1 torch OR with an active ground torch (`obs[156] > 0.5`),
-        # or refueling lantern at >= 90% fuel (`obs[15] >= 0.90`), triggers overcraft_pen.
+        # or refueling lantern at >= 78% fuel (`obs[15] >= 0.78`), triggers overcraft_pen.
         obs2 = np.zeros((5, OBS_DIM), dtype=np.float32)
         obs2[0, 18] = 0.0
         obs2[1, 18] = 1.0 / 3.0
         obs2[2, 18] = 0.0
         obs2[2, 156] = 1.0  # tossed burning torch already on the ground!
-        obs2[3, 15] = 0.88  # lantern at 88% -> refuel ok
-        obs2[4, 15] = 0.95  # lantern at 95% -> wasted bulb!
+        obs2[3, 15] = 0.74  # lantern at 74% -> refuel ok
+        obs2[4, 15] = 0.82  # lantern at 82% -> clips bulb fuel!
         v2 = np.array([12, 12, 12, 13, 13], dtype=np.uint8)
         pen2 = _compute_discipline_penalties(obs2, v2, overcraft_pen=0.15)
         np.testing.assert_allclose(pen2, [0.0, 0.15, 0.15, 0.0, 0.15], atol=1e-6)
+
+        # Dark unequip check: EQUIP_HAMBAT (verb 4) while holding lantern with no external light
+        # is penalized, while DROP_LANTERN (verb 7) or EQUIP_HAMBAT inside a lit flower_cave is 0.
+        obs_du = np.zeros((3, OBS_DIM), dtype=np.float32)
+        obs_du[:, 12] = 1.0  # holding lantern
+        obs_du[2, 152] = 0.6  # Env 2 inside lit flower_cave (r=6u, d=0)
+        v_du = np.array([4, 7, 4], dtype=np.uint8)
+        pen_du = _compute_discipline_penalties(obs_du, v_du, dark_unequip_pen=0.05)
+        np.testing.assert_allclose(pen_du, [0.05, 0.0, 0.0], atol=1e-6)
 
         # Ground-lantern ambiguity, glowberry combat-vision cutoff (0.65), confirmed ground torch,
         # active swing exemption (`obs[7]=1`), and dark-target attack exemption:
