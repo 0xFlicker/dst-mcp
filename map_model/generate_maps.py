@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ._lifecycle import (
     arm_parent_exit_watchdog,
@@ -269,13 +269,31 @@ def write_splits(
 
 
 @contextlib.contextmanager
-def _defer_termination_signals(replay: bool = False) -> Iterator[None]:
-    """Defer SIGINT/SIGTERM/SIGHUP on the main thread across atomic pool boundaries."""
+def _single_shot_termination_signals() -> Iterator[Tuple[Callable[[], None], Callable[[], None]]]:
+    """Install one-shot SIGINT/SIGTERM/SIGHUP handlers across pool submission and drain.
+
+    Signals arriving during `pool.submit()` are latched until `begin_wait()` so
+    `ThreadPoolExecutor._adjust_thread_count()` cannot be torn between `t.start()`
+    and `self._threads.add(t)`. Once the first interruption fires, `interrupted` is
+    latched BEFORE raising so any subsequent termination signal — including one
+    arriving at `except:` entry before `request_shutdown()` — is suppressed until
+    all active workers finish draining.
+    """
     saved_handlers: Dict[int, object] = {}
-    deferred: List[int] = []
+    state: Dict[str, object] = {"submitting": True, "interrupted": False, "first_sig": None}
+
     if threading.current_thread() is threading.main_thread():
-        def _defer(signum: int, _frame: object) -> None:
-            deferred.append(signum)
+        def _handler(signum: int, _frame: object) -> None:
+            if state["interrupted"]:
+                return None
+            if state["submitting"]:
+                if state["first_sig"] is None:
+                    state["first_sig"] = signum
+                return None
+            state["interrupted"] = True
+            if signum == signal.SIGINT:
+                raise KeyboardInterrupt()
+            raise SystemExit(128 + signum)
 
         for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
             sig = getattr(signal, sig_name, None)
@@ -285,30 +303,32 @@ def _defer_termination_signals(replay: bool = False) -> Iterator[None]:
             if prev == signal.SIG_IGN:
                 continue
             saved_handlers[sig] = prev
-            signal.signal(sig, _defer)
+            signal.signal(sig, _handler)
+
+    def _begin_wait() -> None:
+        if state["first_sig"] is not None:
+            state["interrupted"] = True
+            state["submitting"] = False
+            sig = int(state["first_sig"])
+            if sig == signal.SIGINT:
+                raise KeyboardInterrupt()
+            raise SystemExit(128 + sig)
+        state["submitting"] = False
+        if state["first_sig"] is not None and not state["interrupted"]:
+            state["interrupted"] = True
+            sig = int(state["first_sig"])
+            if sig == signal.SIGINT:
+                raise KeyboardInterrupt()
+            raise SystemExit(128 + sig)
+
+    def _latch_interrupted() -> None:
+        state["interrupted"] = True
+
     try:
-        yield
+        yield _begin_wait, _latch_interrupted
     finally:
         for sig, handler in saved_handlers.items():
             signal.signal(sig, handler)
-    if replay and deferred:
-        sig = deferred[0]
-        if sig == signal.SIGINT:
-            raise KeyboardInterrupt()
-        raise SystemExit(128 + sig)
-
-
-def _drain_pool_uninterruptibly(pool: concurrent.futures.ThreadPoolExecutor) -> None:
-    """Drain active workers before releasing `_host_port_lock()`, deferring repeat signals."""
-    with _defer_termination_signals(replay=False):
-        request_shutdown()
-        while True:
-            try:
-                terminate_registered_children()
-                pool.shutdown(wait=True, cancel_futures=True)
-                break
-            except (KeyboardInterrupt, SystemExit):
-                continue
 
 
 def generate_shard(
@@ -366,37 +386,44 @@ def generate_shard(
             slot_pool.put(slot)
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-    try:
-        # Defer signals while submitting futures so ThreadPoolExecutor's
-        # `t.start(); self._threads.add(t)` cannot be torn by a signal before
-        # worker threads are registered for shutdown(wait=True).
-        with _defer_termination_signals(replay=True):
+    with _single_shot_termination_signals() as (begin_wait, latch_interrupted):
+        try:
             futures = [pool.submit(_run_idx, idx) for idx in todo]
-        for fut in concurrent.futures.as_completed(futures):
-            idx, ok, dt, info = fut.result()
-            if ok:
-                completed += 1
-            else:
-                failed += 1
-                print(f"[{shard}] FAILED map_{idx:05d}: {info}", file=sys.stderr)
-            done = completed + failed
-            if done % max(1, min(25, len(todo) // 10 or 1)) == 0 or done == len(todo):
-                elapsed = time.monotonic() - t_start
-                rate = done / max(elapsed, 1e-3)
-                eta = (len(todo) - done) / max(rate, 1e-3)
-                print(
-                    f"[{shard}] {already + completed}/{count} ok "
-                    f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
-                    flush=True,
-                )
-    except BaseException:
-        # Defer repeat signals while cancelling queued futures and waiting for
-        # active workers (e.g., mid-write) to finish before unwinding `_host_port_lock()`.
-        # Watchdog `os._exit(1)` still provides a bounded forced-exit backstop.
-        _drain_pool_uninterruptibly(pool)
-        raise
-    else:
-        pool.shutdown(wait=True)
+            begin_wait()
+            for fut in concurrent.futures.as_completed(futures):
+                idx, ok, dt, info = fut.result()
+                if ok:
+                    completed += 1
+                else:
+                    failed += 1
+                    print(f"[{shard}] FAILED map_{idx:05d}: {info}", file=sys.stderr)
+                done = completed + failed
+                if done % max(1, min(25, len(todo) // 10 or 1)) == 0 or done == len(todo):
+                    elapsed = time.monotonic() - t_start
+                    rate = done / max(elapsed, 1e-3)
+                    eta = (len(todo) - done) / max(rate, 1e-3)
+                    print(
+                        f"[{shard}] {already + completed}/{count} ok "
+                        f"(failed={failed}) | {rate:.2f} maps/s | ETA {eta/60:.1f} min",
+                        flush=True,
+                    )
+        except BaseException:
+            # Suppress any repeat termination signals while cancelling queued
+            # futures and waiting for active workers (e.g., mid-write) to finish
+            # before unwinding `_host_port_lock()`. Watchdog `os._exit(1)` still
+            # provides a bounded forced-exit backstop.
+            latch_interrupted()
+            request_shutdown()
+            while True:
+                try:
+                    terminate_registered_children()
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    break
+                except (KeyboardInterrupt, SystemExit):
+                    continue
+            raise
+        else:
+            pool.shutdown(wait=True)
     return failed
 
 

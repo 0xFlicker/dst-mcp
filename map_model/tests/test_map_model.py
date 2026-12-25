@@ -851,6 +851,7 @@ with tempfile.TemporaryDirectory() as td:
         allow_write_finish = threading.Event()
         calls: list[Path] = []
         probe_errors: list[str] = []
+        cleanup_entry_sigint_sent: list[bool] = []
 
         def _fake_generate_one_map(dst_bin, out_path, tmp_parent, shard, port, timeout_sec=90.0):
             # Simulate a worker that already reached save_parsed_map() before interruption
@@ -865,6 +866,13 @@ with tempfile.TemporaryDirectory() as td:
             else:
                 os.kill(os.getpid(), signal.SIGINT)
 
+        def _request_shutdown_with_cleanup_entry_sigint() -> None:
+            # Deliver a SECOND real SIGINT at cleanup entry BEFORE request_shutdown() runs (F-514)
+            if not cleanup_entry_sigint_sent:
+                cleanup_entry_sigint_sent.append(True)
+                _deliver_sigint()
+            request_shutdown()
+
         def _driver() -> None:
             try:
                 if not write_started.wait(timeout=5.0):
@@ -878,19 +886,19 @@ with tempfile.TemporaryDirectory() as td:
                 if not is_shutting_down():
                     probe_errors.append("interrupted generate_shard did not request shutdown")
                     return
-                # Host lock must remain held after first interruption
+                # Host lock must remain held after first interruption + cleanup-entry SIGINT
                 try:
                     with _host_port_lock(test_port):
-                        probe_errors.append("host lock released prematurely after first interruption")
+                        probe_errors.append("host lock released prematurely after cleanup-entry SIGINT")
                         return
                 except RuntimeError:
                     pass
-                # Deliver a SECOND SIGINT while pool.shutdown(wait=True) is draining
+                # Deliver a THIRD SIGINT while pool.shutdown(wait=True) is draining
                 _deliver_sigint()
                 time.sleep(0.08)
                 try:
                     with _host_port_lock(test_port):
-                        probe_errors.append("host lock released prematurely after second SIGINT")
+                        probe_errors.append("host lock released prematurely after drain-phase SIGINT")
                         return
                 except RuntimeError:
                     pass
@@ -902,7 +910,10 @@ with tempfile.TemporaryDirectory() as td:
             if os.name != "nt":
                 signal.signal(signal.SIGINT, signal.default_int_handler)
             with tempfile.TemporaryDirectory() as td:
-                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map):
+                with mock.patch("map_model.generate_maps.generate_one_map", side_effect=_fake_generate_one_map), mock.patch(
+                    "map_model.generate_maps.request_shutdown",
+                    side_effect=_request_shutdown_with_cleanup_entry_sigint,
+                ):
                     driver_t = threading.Thread(target=_driver, daemon=True)
                     driver_t.start()
                     with self.assertRaises(KeyboardInterrupt):
@@ -910,6 +921,7 @@ with tempfile.TemporaryDirectory() as td:
                             generate_shard(Path(sys.executable), Path(td), "surface", count=3, workers=1)
                     driver_t.join(timeout=5.0)
                     self.assertFalse(driver_t.is_alive())
+                    self.assertEqual(cleanup_entry_sigint_sent, [True])
                     self.assertEqual(probe_errors, [])
                     self.assertEqual(len(calls), 1, "queued futures must be cancelled on interruption")
                     # Host lock must now be cleanly released once active worker finished

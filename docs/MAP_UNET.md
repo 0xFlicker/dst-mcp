@@ -91,11 +91,11 @@ Caves example:
 }
 ```
 
-Returns per-target `max_fog_prob`, top-K NMS `peaks` in unrevealed fog (`x`, `z`, `probability`), and `ranked_frontiers` ordered by minimum expected travel time (`x`, `z`, `score`, `walk_dist_world`, `est_total_dist_world`, `target_peak_world`).
+Returns per-target `max_fog_prob`, top-K NMS `peaks` in unrevealed fog (`x`, `z`, `probability`), and `ranked_frontiers` ordered by descending probability-weighted inverse-square travel score (`x`, `z`, `score`, `walk_dist_world`, `est_total_dist_world`, `target_peak_world`, where `score` weighs fog probability mass against travel cost and is distinct from raw `est_total_dist_world`).
 
 ### `dst_watch_pois`
 
-Inspects or updates the client mod's dynamic `poi_watch` list (cap 64 prefabs) at runtime without editing or reinstalling Lua. Watched entities are emitted separately under `dst_observe.observation.watched_pois` (never mixed into combat `threats` or resource `targets`), ingested into `dst_predict_map` as `witnessed_pois`, and matched by `find_poi`.
+Inspects or updates the client mod's dynamic `poi_watch` list (cap 64 prefabs) at runtime without editing or reinstalling Lua. Watched entities are emitted separately under `dst_observe.observation.watched_pois` (never mixed into combat `threats` or resource `targets`), matched for observed-sighting completion by `find_poi`, and fed into `dst_predict_map` as `witnessed_pois` when the prefab belongs to the trained MapUNet taxonomy. Adding an arbitrary custom prefab outside the trained 43 Overworld / 38 Caves taxonomy enables observed sighting matching in `dst_observe` and `find_poi`, not learned fog prediction for that custom prefab.
 
 - **Default Overworld watch set:** `statueglommer`, `moonbase`, `oasislake`, `dragonfly_spawner`, `lava_pond`, `walrus_camp`, `beequeenhive`, `chester_eyebone`, `terrariumchest`, `pigtorch`, `beehive`, `wasphive`, `mermhouse`, `houndmound`, `catcoonden`, `reeds`, `sapling_moon`, `sculpture_rook`, `sculpture_bishop`, `sculpture_knight`.
 - **Default Caves watch set:** `tentacle_pillar`, `tentacle_pillar_atrium`, `toadstool_cap`, `archive_orchestrina_main`, `archive_moon_statue`, `archive_switch`, `ruins_statue_head`, `ruins_statue_mage`, `rabbithouse`, `spiderhole`, `slurtlehole`, `mushtree_moon`, `reeds`.
@@ -118,7 +118,7 @@ Delegate a targeted search via `dst_plan` or `dst_task_start`:
 {"goal": {"type": "find_poi", "target": "chester_eyebone"}}
 ```
 
-- Supports the client-observable biome/POI target subset defined in `FIND_POI_SPECS` (`src/map-predictor.mjs` — e.g. `pig_king`, `pig_king_biome`, `glommer`, `moonbase`, `oasis`, `dragonfly`, `pighouse`, `gold_rocks`, `swamp`, `light_bulbs`, `mud_biome`, `glowberries`, `the_ruins`, `labyrinth`, `ancient_altar`, `ancient_guardian`) **plus** any explicitly watched custom prefab added via `dst_watch_pois` (wait-synchronized with Lua's echoed `observation.poi_watch`). In contrast, `dst_predict_map` supports the full 43 Overworld / 38 Caves model taxonomy (including non-`find_poi` channels such as `biome_lunar_island` and `biome_atrium`).
+- Supports the client-observable biome/POI target subset defined in `FIND_POI_SPECS` (`src/map-predictor.mjs` — e.g. `pig_king`, `pig_king_biome`, `glommer`, `moonbase`, `oasis`, `dragonfly`, `pighouse`, `gold_rocks`, `swamp`, `light_bulbs`, `mud_biome`, `glowberries`, `the_ruins`, `labyrinth`, `ancient_altar`, `ancient_guardian`) **plus** any explicitly watched custom prefab added via `dst_watch_pois` (wait-synchronized with Lua's echoed `observation.poi_watch`; custom prefabs outside the trained taxonomy use observed sighting matching without learned fog predictions). In contrast, `dst_predict_map` supports learned predictions across the full 43 Overworld / 38 Caves model taxonomy (including non-`find_poi` channels such as `biome_lunar_island` and `biome_atrium`).
 - Active `find_poi` prefabs are prioritized at the front of the 64-entry watch list so they are never truncated.
 - Ordinary `gather`, `scout`, and `hunt` goals also receive non-blocking need-scoped MapUNet frontier bonuses inside `src/survival.mjs` (`explore()`), while urgent food/light/combat safety detours remain unaffected by unrelated predictions.
 
