@@ -166,12 +166,17 @@ def rank_frontiers_for_target(
 ) -> List[Dict[str, Any]]:
     """Rank fog frontiers to minimize expected travel time to a predicted target.
 
-    Subtracts the uniform fog background floor (median fog probability) and
-    sharpens elevated peaks before scoring each reachable frontier by expected
-    inverse squared total travel cost (`walk + beta * d_fog + soft_dist`).
-    This prevents large low-probability fog expanses from drowning out distant
-    singleton or biome peaks while keeping per-request scoring under ~3ms.
+    Subtracts the uniform fog background floor (median probability across dense
+    fog blocks) while keeping every block containing any unrevealed fog eligible
+    for peak scoring, then scores each reachable frontier by expected inverse
+    squared total travel cost (`walk + beta * d_fog + soft_dist`).
     """
+    if prob_map.shape != fog_mask.shape:
+        raise ValueError(f"prob_map shape {prob_map.shape} != fog_mask shape {fog_mask.shape}.")
+    if not np.all(np.isfinite(prob_map)):
+        raise ValueError("prob_map must contain only finite values.")
+    if not np.all(np.isfinite(fog_mask)):
+        raise ValueError("fog_mask must contain only finite values.")
     if not frontiers:
         return []
 
@@ -179,23 +184,27 @@ def rank_frontiers_for_target(
     fog_f = np.clip(fog_mask.astype(np.float32), 0.0, 1.0)
     fog_prob = np.clip(prob_map.astype(np.float32), 0.0, 1.0) * fog_f
 
-    # Pool 4x4 blocks using a mean+max blend so sharp singleton peaks are not diluted 16x
+    # Pool 4x4 blocks over fog tiles (mean+max blend) so partially revealed edge
+    # blocks and sharp singleton peaks are never diluted or dropped.
     stride = 4
     hs = (h + stride - 1) // stride
     ws = (w + stride - 1) // stride
     padded = np.zeros((hs * stride, ws * stride), dtype=np.float32)
     padded[:h, :w] = fog_prob
     reshaped = padded.reshape(hs, stride, ws, stride)
-    pooled = 0.5 * reshaped.mean(axis=(1, 3)) + 0.5 * reshaped.max(axis=(1, 3))
 
     fog_pad = np.zeros((hs * stride, ws * stride), dtype=np.float32)
     fog_pad[:h, :w] = fog_f
     fog_blocks = fog_pad.reshape(hs, stride, ws, stride)
-    pooled_fog = fog_blocks.mean(axis=(1, 3)) > 0.25
-    if not np.any(pooled_fog):
-        pooled_fog = fog_blocks.max(axis=(1, 3)) > 0.0
+    fog_weight_sum = fog_blocks.sum(axis=(1, 3))
+    any_fog = fog_weight_sum > 0.0
+    dense_fog = fog_blocks.mean(axis=(1, 3)) > 0.25
 
-    valid_vals = pooled[pooled_fog]
+    block_mean = np.where(any_fog, reshaped.sum(axis=(1, 3)) / np.maximum(fog_weight_sum, 1e-6), 0.0)
+    block_max = reshaped.max(axis=(1, 3))
+    pooled = np.where(any_fog, 0.5 * block_mean + 0.5 * block_max, 0.0).astype(np.float32)
+
+    valid_vals = pooled[any_fog]
     cell_y = np.empty(0, dtype=np.float32)
     cell_x = np.empty(0, dtype=np.float32)
     cell_w = np.empty(0, dtype=np.float32)
@@ -204,12 +213,13 @@ def rank_frontiers_for_target(
     if valid_vals.size > 0:
         p_max = float(valid_vals.max())
         if p_max > 0.0:
-            p_bg = float(np.median(valid_vals))
-            excess = np.maximum(0.0, pooled - p_bg) * pooled_fog
+            bg_vals = pooled[dense_fog] if np.any(dense_fog) else valid_vals
+            p_bg = float(np.median(bg_vals))
+            excess = np.maximum(0.0, pooled - p_bg) * any_fog
             exc_max = float(excess.max())
             if exc_max <= 1e-6:
                 # Uniform non-zero fog fallback
-                excess = pooled * pooled_fog
+                excess = pooled * any_fog
                 exc_max = p_max
 
             thresh = exc_max * top_q

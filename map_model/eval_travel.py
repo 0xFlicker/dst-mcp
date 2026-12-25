@@ -27,6 +27,27 @@ from .taxonomy import PAD_SIZE, get_shard_spec, pad_offset, tile_to_world
 from .train import DEFAULT_DATASET_DIR, DEFAULT_MODEL_DIR, load_checkpoint, select_device
 
 
+def _supports_bf16(device: torch.device) -> bool:
+    """Return True only when the selected accelerator supports BF16 autocast."""
+    if device.type == "mps":
+        mps_backend = getattr(torch.backends, "mps", None)
+        return bool(mps_backend is not None and mps_backend.is_available())
+    if device.type == "cuda":
+        fn = getattr(torch.cuda, "is_bf16_supported", None)
+        return bool(torch.cuda.is_available() and callable(fn) and fn())
+    return False
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return val
+
+
 def _extract_fog_frontiers(revealed: np.ndarray, passable: np.ndarray, stride: int = 8) -> List[Dict[str, float]]:
     """Sample revealed passable tiles adjacent to unrevealed fog."""
     h, w = revealed.shape
@@ -61,6 +82,8 @@ def _simulate_episode(
     Returns `(None, 0.0)` if the map lacks the target POI, `(True, walk_tiles)` on
     discovery, or `(False, walk_tiles)` if exhausted/unreachable.
     """
+    if max_steps < 1:
+        raise ValueError(f"max_steps must be >= 1, got {max_steps}.")
     spec = get_shard_spec(m.shard)
     poi_idx = spec.pois.index(target_poi)
     h, w = m.height, m.width
@@ -116,7 +139,7 @@ def _simulate_episode(
             with torch.no_grad():
                 tv_t = torch.from_numpy(tv_pad).unsqueeze(0).to(device)
                 cf_t = torch.from_numpy(cf_pad).unsqueeze(0).to(device)
-                if device.type in ("mps", "cuda"):
+                if _supports_bf16(device):
                     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                         _, p_logits = model(tv_t, cf_t)
                 else:
@@ -152,15 +175,24 @@ def _simulate_episode(
     return bool(np.any(target_mask & (revealed > 0))), total_walk
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Benchmark UNet vs baseline exploration travel distance.")
     parser.add_argument("--shard", choices=("surface", "caves"), required=True)
     parser.add_argument("--dataset-dir", type=Path, default=DEFAULT_DATASET_DIR)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
-    parser.add_argument("--maps", type=int, default=30)
-    parser.add_argument("--max-steps", type=int, default=120)
+    parser.add_argument("--maps", type=_positive_int, default=30, help="Number of held-out maps (>= 1).")
+    parser.add_argument(
+        "--max-steps",
+        type=_positive_int,
+        default=120,
+        help="Maximum frontier steps per episode (must be >= 1; 0 is rejected).",
+    )
     parser.add_argument("--device", type=str, default="auto")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
 
     splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))
     test_files = [args.dataset_dir / args.shard / f for f in splits[args.shard]["test"][: args.maps]]

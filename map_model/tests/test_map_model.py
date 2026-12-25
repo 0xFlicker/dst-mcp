@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 import tempfile
@@ -10,9 +12,12 @@ import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
+
+from map_model.eval_travel import _build_arg_parser, _supports_bf16
 
 from map_model.fog_sim import build_input_tensors, simulate_fog_of_war
 from map_model.frontier_planner import (
@@ -258,6 +263,63 @@ class TestMapModel(unittest.TestCase):
         self.assertEqual(len(ranked_zero), 1)
         self.assertEqual(ranked_zero[0]["score"], 0.0)
 
+        # 8. Sparse boundary fog block (1 fog tile at 0.95) must NOT be dropped by unrelated dense empty fog (F-201)
+        sp_h, sp_w = 16, 16
+        sp_pass = np.ones((sp_h, sp_w), dtype=np.uint8)
+        sp_dist = compute_geodesic_distance(sp_pass, np.zeros_like(sp_pass), (8, 8))
+        sp_fog = np.zeros((sp_h, sp_w), dtype=np.float32)
+        sp_fog[0:4, 0:4] = 1.0  # unrelated dense empty fog block
+        sp_fog[12, 12] = 1.0  # single isolated fog tile holding a 0.95 peak
+        sp_prob = np.zeros((sp_h, sp_w), dtype=np.float32)
+        sp_prob[12, 12] = 0.95
+        sp_near_x, sp_near_z = tile_to_world(11, 11, sp_w, sp_h)
+        sp_far_x, sp_far_z = tile_to_world(4, 4, sp_w, sp_h)
+        ranked_sp = rank_frontiers_for_target(
+            sp_prob,
+            sp_fog,
+            sp_dist,
+            (8, 8),
+            [{"x": sp_far_x, "z": sp_far_z}, {"x": sp_near_x, "z": sp_near_z}],
+            width=sp_w,
+            height=sp_h,
+        )
+        self.assertEqual(len(ranked_sp), 2)
+        self.assertEqual(ranked_sp[0]["index"], 1)
+        self.assertGreater(ranked_sp[0]["score"], 0.0)
+        self.assertGreater(ranked_sp[0]["score"], ranked_sp[1]["score"])
+
+        # 9. Uniform non-zero fog map falls back cleanly and prefers closer reachable frontier
+        uni_prob = np.full((sp_h, sp_w), 0.4, dtype=np.float32)
+        uni_fog = np.ones((sp_h, sp_w), dtype=np.float32)
+        uni_fog[6:10, 6:10] = 0.0
+        u_close_x, u_close_z = tile_to_world(9, 8, sp_w, sp_h)
+        u_far_x, u_far_z = tile_to_world(14, 14, sp_w, sp_h)
+        ranked_uni = rank_frontiers_for_target(
+            uni_prob,
+            uni_fog,
+            sp_dist,
+            (8, 8),
+            [{"x": u_far_x, "z": u_far_z}, {"x": u_close_x, "z": u_close_z}],
+            width=sp_w,
+            height=sp_h,
+        )
+        self.assertEqual(ranked_uni[0]["index"], 1)
+        self.assertGreater(ranked_uni[0]["score"], ranked_uni[1]["score"])
+
+        # 10. Non-finite prob_map or fog_mask must fail fast with ValueError (F-202)
+        nan_prob = sp_prob.copy()
+        nan_prob[0, 0] = float("nan")
+        with self.assertRaisesRegex(ValueError, "prob_map must contain only finite"):
+            rank_frontiers_for_target(
+                nan_prob, sp_fog, sp_dist, (8, 8), [{"x": sp_near_x, "z": sp_near_z}], width=sp_w, height=sp_h
+            )
+        nan_fog = sp_fog.copy()
+        nan_fog[0, 0] = float("inf")
+        with self.assertRaisesRegex(ValueError, "fog_mask must contain only finite"):
+            rank_frontiers_for_target(
+                sp_prob, nan_fog, sp_dist, (8, 8), [{"x": sp_near_x, "z": sp_near_z}], width=sp_w, height=sp_h
+            )
+
         peaks = extract_top_peaks(prob, fog, width=w, height=h, top_k=2)
         self.assertEqual(len(peaks), 1)
         self.assertGreater(peaks[0]["probability"], 0.85)
@@ -268,6 +330,35 @@ class TestMapModel(unittest.TestCase):
             )
             self.assertTrue(png.is_file())
             self.assertTrue(png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_eval_travel_bf16_capability_and_arg_validation(self) -> None:
+        # Unsupported CUDA/MPS BF16 must fall back to FP32 instead of enabling autocast (F-203)
+        self.assertFalse(_supports_bf16(torch.device("cpu")))
+        with mock.patch("torch.backends.mps.is_available", return_value=True):
+            self.assertTrue(_supports_bf16(torch.device("mps")))
+        with mock.patch("torch.backends.mps.is_available", return_value=False):
+            self.assertFalse(_supports_bf16(torch.device("mps")))
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+            "torch.cuda.is_bf16_supported", return_value=False
+        ):
+            self.assertFalse(_supports_bf16(torch.device("cuda")))
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+            "torch.cuda.is_bf16_supported", return_value=True
+        ):
+            self.assertTrue(_supports_bf16(torch.device("cuda")))
+
+        # Negative and zero --max-steps / --maps must be rejected by CLI parser (F-204)
+        parser = _build_arg_parser()
+        ok_args = parser.parse_args(["--shard", "surface", "--maps", "5", "--max-steps", "1"])
+        self.assertEqual(ok_args.maps, 5)
+        self.assertEqual(ok_args.max_steps, 1)
+        for bad in (
+            ["--shard", "surface", "--max-steps", "0"],
+            ["--shard", "surface", "--max-steps", "-5"],
+            ["--shard", "surface", "--maps", "0"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(bad)
 
     def test_serve_bounds_reject_oversized_collections(self) -> None:
         with tempfile.TemporaryDirectory() as td:
