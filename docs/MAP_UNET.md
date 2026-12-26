@@ -53,6 +53,13 @@ npm run map:download -- --force
 npm run map:download -- --out-dir .local/map_model_v2
 ```
 
+If you choose Option B, start the inference server from that directory instead of plain `npm run map:serve` (which defaults to `.local/map_model`):
+
+```powershell
+# Startup command for Option B
+npm run map:serve -- --model-dir .local/map_model_v2
+```
+
 Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Existing checkpoints matching the expected SHA-256 are skipped; differing existing files (such as earlier releases like `map-unet-v1` or locally trained models) are preserved unless `--force` is passed. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
 
 Alternatively, **copy** `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` manually, or **train / evaluate locally** (CUDA on Windows PC or MPS on Apple Silicon).
@@ -125,7 +132,7 @@ npm start
 npm run start:game-server
 ```
 
-Verify readiness at `http://127.0.0.1:8768/health` (confirms `loaded_shards: ["caves", "surface"]`, device, and `taxonomy_hash`). If `map:serve` is stopped or offline, `dst-mcp` falls back cleanly to heuristic exploration without failing tasks.
+Verify readiness at `http://127.0.0.1:8768/health` (confirms `loaded_shards: ["caves", "surface"]`, device, and `taxonomy_hash`). If you downloaded checkpoints to a separate folder (such as `.local/map_model_v2` via Option B above), start Terminal A with `npm run map:serve -- --model-dir .local/map_model_v2` instead of plain `npm run map:serve`. If `map:serve` is stopped or offline, `dst-mcp` falls back cleanly to heuristic exploration without failing tasks.
 
 ## Using the MCP Tools in a Live Game Run
 

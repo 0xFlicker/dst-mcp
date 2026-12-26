@@ -78,7 +78,7 @@
      ```powershell
      npm run map:download
      ```
-   - **Upgrading an existing `map-unet-v1` checkout (optional):** Back up any locally trained checkpoints first, then either replace `.local/map_model/` in place with `npm run map:download -- --force` or download non-destructively into a separate folder with `npm run map:download -- --out-dir .local/map_model_v2`.
+   - **Upgrading an existing `map-unet-v1` checkout (optional):** Back up any locally trained checkpoints first, then either replace `.local/map_model/` in place with `npm run map:download -- --force` or download non-destructively into a separate folder with `npm run map:download -- --out-dir .local/map_model_v2` and start Terminal A with `npm run map:serve -- --model-dir .local/map_model_v2` (plain `npm run map:serve` loads `.local/map_model`).
    - Or sync the published 10,000-map dataset ([`0xflicker/dst-mcp-map-dataset`](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset), tag `map-dataset-v1`; see [`docs/MAP_UNET.md`](MAP_UNET.md#provisioning-the-10000-map-dataset-localmap_dataset)) into `.local/map_dataset/` (or regenerate locally) to train/evaluate on PC CUDA:
      ```powershell
      # Skip map:generate if .local/map_dataset/ was downloaded from Hugging Face
@@ -102,7 +102,7 @@
      # Terminal C (with the same DST_STORAGE_ROOT if using a dedicated paired cluster)
      npm run start:game-server
      ```
-   Confirm `http://127.0.0.1:8768/health` reports `loaded_shards: ["caves", "surface"]` on `cuda`.
+   Confirm `http://127.0.0.1:8768/health` reports `loaded_shards: ["caves", "surface"]` on `cuda` (if you downloaded `map-unet-v2` into `.local/map_model_v2`, start Terminal A with `npm run map:serve -- --model-dir .local/map_model_v2` instead of plain `npm run map:serve`).
 4. **Live acceptance checks on real Steam DST (`docs/MAP_UNET.md`):**
    - Confirm `dst_observe` reports `observation.adapter.version === "0.19.68"`, `observation.adapter.capabilities` includes `"poi_watch"`, and `observation.poi_watch` echoes the active shard watch list.
    - Verify a non-default prefab such as `stagehand` is absent from `observation.poi_watch`, call `dst_watch_pois` with `{"mode": "add", "prefabs": ["stagehand"]}`, confirm `observation.poi_watch` echoes `"stagehand"`, and verify `observation.watched_pois` reports witnessed watched landmarks without polluting `observation.targets` or `observation.threats`.
