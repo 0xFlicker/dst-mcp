@@ -1,5 +1,85 @@
 # Fresh-context handoff: DST MCP
 
+## General DST RL Combat Module (`combat_v1`, `SIM_SEMANTICS_REV = 7`, Adapter `0.20.5`) — Overnight Dual-Machine Campaign & Round 1–3 Live Steam A/B Handoff (December 26, 2026)
+
+**Built, truth-gated, dual-machine converged, one-shot held-out tested, and live-verified across three rounds of real Windows Steam DST Build `768999` controlled A/B trials (`Lag Compensation OFF`) a unified Entity-Attention + GRU-384 + Pointer-Target RL combat policy (`combat_v1`, `OBS_DIM = 840`, `MOVE_ACTIONS = 17`, `VERB_ACTIONS = 40`, `<1 ms` CUDA inference) covering 40 DST species and 67 active combat scenarios (`singles`, `groups`, `herds`, `waves`, `ruins`, `escape`; `sid 24 = s1_monkey_normal` excluded). `mod/scripts/dst_mcp/combat.lua` remains 100% untouched (`SHA-256 = 53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55`) and is honestly retained pending `SIM_SEMANTICS_REV = 8` until live `clockwork_pair` wins and `low_damage_win` hit margins match or beat legacy across the full matrix.**
+
+### Exact Verified State (`main`, local-only ahead of `origin/main` — NOT Pushed)
+
+- **Key Campaign Commits:**
+  - `7f93afc`: Initial `combat_v1` ontology, Rust sim (`sim/dst-combat-sim`), Python RL stack (`sim/combat_train`), HTML5 replay viewer (`sim/combat_viewer`), and MCP/Lua integration.
+  - `2d91749`: `SIM_SEMANTICS_REV = 4` unified DST Build `768999` parity across Rust, Python, and Lua.
+  - `66ffb3a`: `SIM_SEMANTICS_REV = 5` scenario-trial alignment, Codex §6 fixes, and `gamma = 0.999`.
+  - `7864bb3` / `4dff9ad`: Stage 3 kickstart BC, upgraded `ScriptedBaseline`, wall-push/unengaged-stall shaping, and `--backend rl` wiring for `frankenpig_house`.
+  - `f08d029`: `SIM_SEMANTICS_REV = 6` parity + hazard/escape vetoes + Adapter `0.20.1`.
+  - `4f516e6` -> `7243492`: Adapter `0.20.2` Codex-verified live harness handoff, scoped disarm, escape scoring, and unconditional restore disarm.
+  - `c133f73`: 100% client-visible once-per-episode `HwmMilestoneTracker` (Beefalo herd-split `M1/M2/M3` + multi-mob clean first-kill), 2-phase KL schedule (`compute_scheduled_kl`), and `cosine_lr` in `sim/combat_train/ppo.py`.
+  - `92519fd`: Adapter `0.20.3` ambient-mob filtering, completed activation re-arm guard, and restore disarm.
+  - `61d3db4`: **`SIM_SEMANTICS_REV = 7` + Adapter `0.20.4`** bundling Round-1 live Steam parity fixes (Knight `2.0s` retroactive hit-recovery super-armor + walking `RunAway`, Tallbird `32u` & Clockwork `40u` home-leash, uniform 16-dir `flee_bearing` + live-exact `22u`/`14u`/`6u` `EvadeAndEscape`, live-trial Axe kits on `s3_hound_wave_4` / `s3_depthworm_wave_2` / `s2_shadow_pair`, `175 ± 65ms` train RTT, `houndfire` child `"fire"` FX dedup, `combat_backend="rl"` legacy suppression, and `86u` clean-arena exclusion).
+  - `e9a8cc9`: `P0-2` live `EvadeAndEscape` alignment (`active_s >= 1.0` before `clear_since` accumulation + `escaped_proj >= 6.0` in both `mod/modmain.lua` and `sim/combat_train/serve.py`).
+  - `218380c`: **Adapter `0.20.5`** (`inflight_count` cap `2 -> 4` + `resp.stale` guard in `mod/modmain.lua`, `HTTP/1.1` `Connection: keep-alive` + `TCP_NODELAY` in `sim/combat_train/serve.py`, and `ObservedBeefaloPair` post-split `GUID` rebinding in `scripts/beefalo-pair.mjs`).
+- **Frozen Schema & Engine Locks (`SIM_SEMANTICS_REV = 7`):**
+  - `OBS_SCHEMA_HASH = 0x979c26400f3bd3f6` (unchanged across `rev 6 -> rev 7`; direct cross-rev warm-start verified)
+  - `ENGINE_FINGERPRINT = 0x9b3ec38f75bd4c85` (`SIM_SEMANTICS_REV = 7`)
+  - Installed Adapter: **`0.20.5`** (`mod/modmain.lua` SHA-256 `c04fcc5d36f62358a5692864086bd8dfbecbf32573e8d16bf771834436b3524f`, installed locally; `mod/scripts/dst_mcp/combat.lua` untouched at `53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55`; **Lag Compensation OFF**).
+- **Automated Verification (`218380c`):**
+  - Rust release (`sim/dst-combat-sim`): **20/20 Truth Gate PASS** (`0` warnings, `obs=0x979c26400f3bd3f6`, `fp=0x9b3ec38f75bd4c85`).
+  - Python (`sim/combat_train/test_combat_train.py`): **23/23 PASS** against live `rev 7` `dst_combat_sim.dll` + `TestServeHTTP` `HTTP/1.1 keep-alive` verified.
+  - Node + installed-game Lua (`node --test`): **753/755 PASS** (`0` failed, `2` expected macOS skips).
+  - Runtime teardown: Dedicated server saved & stopped cleanly; Steam DST, OBS, MCP bridge, and policy server stopped with zero orphaned processes.
+
+### Simulator Convergence & One-Shot Locked Held-Out Test (`1,394`-ep Balanced 6-Tier, `185ms` RTT, `det=True`, `max_steps=None`)
+
+*All `val.bin` and `test.bin` results below are simulator evaluations (`action_ok = 100.00%`, `takeover = 0.00%`), strictly separated from live Steam DST gameplay results in the next table. Locked `test.bin` (673 unseen worlds/arenas, SHA-256 `971a96df39c5...`) was evaluated once on the final two `rev 7` champions.*
+
+| Checkpoint / Milestone | Rev | Split (`n=1,394`) | Overall Win% | Avg Hits | Singles | Groups | Herds | Waves | Ruins | Escape | Notes / Standoff Probe |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `stage3_rev6_rl_r4/best.pt` (`h256`) | `rev 6` | Val | `83.86%` | `4.96` | `94.7%` | `84.7%` | `35.9%` | `88.1%` | `86.4%` | `94.9%` | Baseline `h256` before `d128/h384` + HWM upgrade. |
+| `stage3_rev6_d384_r6_split/best.pt` | `rev 6` | Val | `87.88%` | `4.00` | `95.7%` | `81.2%` | `55.1%` | `85.6%` | `85.7%` | `100.0%` | RTX 3070 `h384` + HWM; `17/18` active verbs; used in Live Round-1. |
+| `mac_rev6_r2_converge/best.pt` | `rev 6` | Val | **`90.75%`** | **`3.39`** | `98.7%` | `89.6%` | `46.2%` | `95.0%` | `91.6%` | `99.4%` | Peak `rev 6` Val (`1,265/1,394`) before strict `rev 7` live-parity tightening. |
+| `win_rev7_d384_r1/snap_u0480.pt` (`kl=0`) | `rev 7` | Val | `84.36%` | `3.95` | `99.2%` | `92.4%` | `41.7%` | `94.4%` | `81.8%` | `52.6%` | Pure RL warm-start (RTX 3070, zero Delta-BC); `8/8` core (`27/32` 4-dir) standoff PASS; `55.6%` `clockwork_trio_2axe`, `90.6%` Axe `3x worm_wave`. |
+| `mac_rev7_d384_r1/snap_u0040.pt` | `rev 7` | Val | `87.23%` | **`3.41`** | `97.9%` | `91.7%` | **`66.7%`** | `85.6%` | `91.6%` | `62.2%` | Lowest `rev 7` hits (`1.71h` singles) + all-time `rev 7` herds (`86.5%` day); `4/8` (`15/32`) standoff. |
+| **`mac_rev7_d384_r1/best.pt`** (`u=320`) | **`rev 7`** | **Val** | **`87.52%`** | `4.04` | **`99.2%`** | **`94.4%`** | `50.6%` | `91.2%` | **`93.5%`** | `61.5%` | Peak `rev 7` Val (`1,220/1,394`); `66.7%` `clockwork_trio_2axe`, `77.3%` `ruins_cms`; used in Live Round-2 (`2/8` standoff FAIL). |
+| **`mac_rev7_d384_r1/best.pt`** (`u=320`) | **`rev 7`** | **LOCKED TEST** | **`87.23%`** | `4.10` | **`98.1%`** | `94.4%` | **`54.5%`** | `90.6%` | **`92.9%`** | **`60.9%`** | **`1,216/1,394` (`-0.29 pp` Val->Test gap — zero overfitting!)**; `100%` `hound_wave_4`. |
+| `mac_rev7_d384_r2_converge/best.pt` (`u=40`) | `rev 7` | Val | `87.02%` | `3.59` | `97.1%` | `91.7%` | `61.5%` | `85.6%` | `92.9%` | `63.5%` | 4-teacher `rev 7` BC + RL (`7.8%` TO, `PICKUP_GROUND_GEAR` unburied); `1/8` (`8/32`) standoff FAIL. |
+| **`mac_rev7_d384_r2_converge/snap_u0360.pt`** (`kl=0`) | **`rev 7`** | **Val** | `85.15%` | `3.65` | `97.6%` | `93.8%` | `33.3%` | **`95.6%`** | **`93.5%`** | `60.3%` | Pure untethered `kl=0`; **`4/4` `engage_target` (`6/8` core, `28/32` 4-dir) standoff PASS**; used in Live Round-3. |
+| **`mac_rev7_d384_r2_converge/snap_u0360.pt`** (`kl=0`) | **`rev 7`** | **LOCKED TEST** | **`84.22%`** | **`3.70`** | `97.4%` | **`95.1%`** | `35.3%` | `90.6%` | **`92.9%`** | `55.1%` | **`1,174/1,394` (`-0.93 pp` Val->Test gap!)**; `groups 3.78h`, `s2_clockwork_trio_2axe 66.7%`, `s3_depthworm_wave_2 93.8%@1.53h`. |
+
+### Live Steam DST Controlled Trial Progression (Round 1 -> Round 2 -> Round 3, Build `768999`, Lag Comp OFF)
+
+*All live trials ran on real Windows Steam DST + dedicated server via `scripts/combat-trial.mjs` (controlled trials, NOT ordinary survival acceptance). Round-2 and Round-3 ran on clean `86u` beehive/pond/den-free `.local/combat-trials/rl-ab-02` (`0/59` arena isolation errors). **47 local OBS clips** were recorded across Rounds 1–3 (`20` `r1-*.mp4` + `21` `r2-*.mp4` + `6` `r3-*.mp4`) for direct visual A/B inspection.*
+
+- **`0.20.5` Live Hardware Telemetry (`rl-ab-02/client.jsonl`):** Raising `combat_rl.inflight_count` from `2 -> 4` + upgrading `sim/combat_train/serve.py` to `HTTP/1.1` `Connection: keep-alive` + `TCP_NODELAY` locked live cadence at **`9.997 Hz`** (`0%` dropped ticks across `2,908` active obs vs `8.914 Hz` / `10.9%` dropped ticks in `0.20.4`) and cut localhost `QueryServer` latency across the entire distribution (**`p50: 137.2 -> 121.8 ms`, `p90: 221.9 -> 205.5 ms`, `p95: 237.4 -> 219.7 ms`, `max: 272.2 -> 239.9 ms`**).
+
+| Scenario (Live Steam `rl` unless noted) | Round-1 (`rev 6`, `0.20.3`, `r6_split`) | Round-2 (`rev 7` `mac_r1/best`, `0.20.4`) | Round-3 (`rev 7` `mac_r2/u0360`, `0.20.5`) | Legacy A/B Reference (`rl-ab-02`, `0.20.4`) |
+|---|---|---|---|---|
+| `spider` | `1/1` `low_damage_win` (`0h`, `13.4s`) | **`1/1` `low_damage_win` (`0h`, `5.0s`)** | — | — |
+| `worm` | `2/2` `low_damage_win` (`0h`/`0h`, `84/123s`) | **`2/2` `low_damage_win` (`0h`/`1h`, `50/47s`, ~2× faster)** | — | — |
+| `bishop` | `2/2` `low_damage_win` (`0h`/`0h`, `31/34s`) | `0/2` `180s` freeze (`d>=12u tgt=False` OOD) | **`2/2` `low_damage_win` (`0h`/`0h`, `31.1s`/`28.4s`)** | — |
+| `knight` | R1 `1/1` (`14h`, `143.5s`); R2 unscored | R1 `win` (`10h`, `58.7s`); R2 TO (`175s` freeze) | R1 **`win` (`8h`, `38.6s` fastest)**; R2 TO (`0h`, `d=16 +z`) | — |
+| `tallbird` | `1/2` kill (`5h` / `3h` TO) | `1/2` kill (`10h` death / `9h` kill) | **`2/2` kills (`9h`/`7h`, `115s`/`75s`)** | `2/2` kill (`5h`/`8h`, `36/40s`) |
+| `beefalo` | unscored (arena contamination) | `2/2` kills (`4h`/`3h`, `32/57s`) | **`2/2` kills (`5h`/`5h`, `27.1s`/`28.8s`, faster than legacy)** | `2/2` `low_damage_win` (`0h`/`0h`, `31/32s`) |
+| `frankenpig_house` | `0/2` timeout (legacy conflict) | **`2/2` kills (`7h`/`7h`, `20.6s`/`21.4s` — beats legacy!)** | — | `0/2` (`failed`/`timeout`, `0/1` kills) |
+| `monkey_nightmare` | `2/2` kill | `2/2` kill (`2h`/`2h`, `6.6s`/`6.8s`) | — | — |
+| `spiders` (`3x`) | `1/2` (`0h`, `24.9s` / premature exit) | **`2/2` `low_damage_win` (`1h`/`0h`, `11.4s`/`13.2s`)** | — | — |
+| `spider_warrior` (`3x`) | unscored | `2/2` `3/3` kills (`7h`/`8h`, `20s`) | — | `2/2` `low_damage_win` (`2h`/`1h`, `20/21s`) |
+| `shadow_pair` (`Axe`) | `0/2` death (`1/2`, `18h`) | **`2/2` full `win` (`8h`/`6h`, `41.7s`/`40.9s`)** | — | — |
+| `hound_wave` (`4x`, `Axe`) | `0/2` death (`2/4`, fire roast) | **`2/2` full `4/4` clear (`8h`/`12h`, `19.5s`/`22.8s`, `0` fire dmg!)** | — | — |
+| `worm_wave` (`3x`, `Axe`) | `0/2` death (`0/3`) | **`2/2` full `3/3` clear (`5h`/`4h`, `237s`/`133s`, fist finish!)** | — | — |
+| `clockwork_pair` | `0/2` death (`0/2`, `1/2`) | R1 `180s` freeze; R2 death (`1/2`, `75s`) | `0` freezes; killed Bishop `2/2`, death vs Knight (`11h`/`11h`) | `2/2` `low_damage_win` (`2h`/`0h`, `113/109s`) |
+| `beefalo_pair` | unscored | `2/2` clean `60–71u` splits + kill #1; GUID re-rep blocked #2 | **`2/2` full `2/2` kills (`11h`/`12h`, `92s`/`126s`) via `0.20.5` GUID rebind** | `2/2` kills (`3h` / `1h` `low_damage_win`, `79/89s`) |
+| `bunnyman_pair` | — | R1 death (`0/2`); R2 `1/2` (fleeing #2 left client replication) | — | — |
+| `evade_ruins` | R1 `low_damage_win`; R2 `-48u` TO | R1 `0h` TO (`248u` perp); **R2 `+30.3u` `low_damage_win` (`2h`, 2 Rook-FF)** | — | — |
+
+### Concrete `SIM_SEMANTICS_REV = 8` Roadmap (Prerequisites to Retire `mod/scripts/dst_mcp/combat.lua`)
+
+1. **Cure Remaining `d >= 12u tgt=False` Standoff & Clockwork Parity (`sim/dst-combat-sim/src/{scenarios,mobs}.rs`):** Widen Stage-1 spawn range from `5.5..11.0u` to **`5.5..17.0u`** with `50%` `pre_aggro=false` and randomized `EngageTarget`/`ClearHostiles` (eliminating `knight d=16 +z` standoff & `ruins_cms` `21–26u` sleeping-clockwork freeze), fix `#219` `P0-1` Clockwork `KeepTarget` to test target-to-home `>= 40u` (and passive retarget home check at `10u`/`12u`), and fix `P1-1` running Rook `RookPawLoop` exemption.
+2. **Match Measured Live End-to-End RTT (`sim/dst-combat-sim` + `sim/combat_train/ppo.py`):** Widen training RTT to **`[150, 290]ms`** (`mean ~220ms`) to span the directly measured live `122–240 ms` `QueryServer` callback + `~50 ms` server RPC delay (`~170–290 ms` total reaction delay), tightening melee dodge timing on `tallbird`, `beefalo`, `knight`, `spider_warrior`, and `clockwork_pair`.
+3. **Close Live `clockwork_pair`, `bunnyman_pair`, & `low_damage_win` Hit Margins:** Add live-exact `2x bunnyman + Axe + armorwood` scenario and `#219` `P1-2` distinct `targets_out_of_range` / `lost_target` receipt when a non-dead explicit target leaves client replication; push single-mob hits toward `<= 1.0h` and `clockwork_pair` to repeatable `2/2` low-damage wins while preserving `herds >= 70%` (`beefalo_pair_day` + `beefalo_pair_dusk_night`) during untethered RL.
+4. **Unbury Remaining Rare Survival Verbs & Clean Up PPO Edge Cases:** Restore and retain the 6 buried rare verbs (`UNEQUIP_HANDS`, `PICKUP_GROUND_GEAR`, `PICKUP_TORCH` recovery after `TOSS_TORCH`, `REFUEL_LANTERN`, `EAT_HEAL_MEAT`, `CRAFT_FOOTBALLHAT`) through untethered RL, refine `HwmMilestoneTracker` attribution (`P0-3`), and restore the frozen KL reference model on `--resume` (`P1-3`).
+
+---
+
 ## Merged Main (`0.19.69`): MapUNet PC Toys Ready + `SIM_SEMANTICS_REV = 12` Ancient Guardian RL Pause State (December 25, 2026)
 
 **Merged `origin/main` (`5d4f3fe`, 1:1 tile `MapUNet` + `poi_watch`) with our local Windows PC `SIM_SEMANTICS_REV = 12` Ancient Guardian RL branch (`39a923b..454e8a5`), combining both `0.19.68` mod features (`poi_watch` + native `CanEntitySeeTarget` `can_see` on AG/shadows) cleanly into adapter `0.19.69` (`mod/modmain.lua` SHA-256 `88F133C11F96250575B9B5B4E934C62ACAB45BA212265F576E0CB75B3258C36A`, installed locally; `mod/scripts/dst_mcp/combat.lua` completely untouched at `53F0E02F5675BEEA7AC773AAA0F0BCBED9520FA81F3DD93DC06783B3ED5F8D55`). Operator requested pausing the AG RL campaign here to switch focus to the new `MapUNet` / `poi_watch` exploration tools on Windows PC.**

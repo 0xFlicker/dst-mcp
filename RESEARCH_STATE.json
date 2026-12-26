@@ -1,9 +1,9 @@
 {
-  "mode": "paused",
-  "loop": "guardian_rl_sim_to_real",
-  "platform": "Windows Steam 768736",
-  "adapter": "0.19.66",
-  "target": "autonomously defeat Ancient Guardian (10,000 HP) and collect treasure from immutable Day 9.74 World 7 checkpoint with Lag Compensation OFF",
+  "mode": "paused_pending_rev8",
+  "loop": "general_combat_rl_sim_to_real",
+  "platform": "Windows Steam 768999",
+  "adapter": "0.20.5",
+  "target": "general 40-species DST RL combat policy (combat_v1) matching or beating legacy combat.lua with Lag Compensation OFF before retiring combat.lua",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05", "rush-06", "rush-07"],
   "validation": ["rush-08"],
   "locked_test": [],
@@ -43,7 +43,9 @@
     "0.19.65_modmain": "040ea525c4c819c1eb48ad92dd5da7931c1e02e5f0dc195c2d8f287c91bbde49",
     "0.19.65_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
     "0.19.66_modmain": "9b0b083feb832bc3951c7811eb7bcac98d6bf0d1b2945dcbbfdd0c5842537044",
-    "0.19.66_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55"
+    "0.19.66_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
+    "0.20.5_modmain": "c04fcc5d36f62358a5692864086bd8dfbecbf32573e8d16bf771834436b3524f",
+    "0.20.5_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -265,15 +267,118 @@
     },
     "pending_live_verification": "dataset.py mid-craft build_pre/build_loop busy mask fix (Live Trial #10)"
   },
+  "general_combat_rl": {
+    "schema_version": "combat_v1",
+    "sim_semantics_rev": 7,
+    "obs_schema_hash": "0x979c26400f3bd3f6",
+    "engine_fingerprint": "0x9b3ec38f75bd4c85",
+    "installed_adapter": "0.20.5",
+    "live_verified_adapter": "0.20.5",
+    "lag_compensation": "OFF",
+    "combat_lua_untouched": true,
+    "combat_lua_sha256": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
+    "combat_lua_retire_verdict": "KEEP_INTACT_PENDING_REV8",
+    "key_commits": {
+      "rev4": "2d91749",
+      "rev5": "66ffb3a",
+      "rev6_and_0_20_1": "f08d029",
+      "adapter_0_20_2_codex_live": "7243492",
+      "hwm_milestones_and_2phase_kl": "c133f73",
+      "adapter_0_20_3": "92519fd",
+      "rev7_and_0_20_4": "61d3db4",
+      "p0_2_live_evade_parity": "e9a8cc9",
+      "adapter_0_20_5": "218380c"
+    },
+    "sim_convergence_val_1394": {
+      "rev6_mac_r2_converge_best": { "win_rate": 0.9075, "wins": 1265, "n": 1394, "avg_hits": 3.385 },
+      "rev7_win_r1_snap_u0480_kl0": { "win_rate": 0.8436, "wins": 1176, "n": 1394, "avg_hits": 3.95, "standoff_core_8": 8, "standoff_4dir_32": 27 },
+      "rev7_mac_r1_snap_u0040": { "win_rate": 0.8723, "wins": 1216, "n": 1394, "avg_hits": 3.406, "herds": 0.6667 },
+      "rev7_mac_r1_best_u320": { "win_rate": 0.8752, "wins": 1220, "n": 1394, "avg_hits": 4.04, "standoff_core_8": 2, "standoff_4dir_32": 12 },
+      "rev7_mac_r2_best_u040": { "win_rate": 0.8702, "wins": 1213, "n": 1394, "avg_hits": 3.59, "standoff_core_8": 1, "standoff_4dir_32": 8 },
+      "rev7_mac_r2_snap_u0360_kl0": { "win_rate": 0.8515, "wins": 1187, "n": 1394, "avg_hits": 3.65, "waves": 0.956, "standoff_core_8": 6, "standoff_4dir_32": 28 }
+    },
+    "one_shot_locked_test_1394": {
+      "arena_bank": "test.bin",
+      "arena_bank_sha256": "971a96df39c569fd4e0f57ce176aebcee31228e921c3262baa02fc40c4585095",
+      "rev7_mac_r1_best_u320": {
+        "ckpt_sha256_prefix": "1865614a2441",
+        "win_rate": 0.8723,
+        "wins": 1216,
+        "n": 1394,
+        "avg_hits": 4.10,
+        "val_to_test_pp": -0.29,
+        "tiers": { "singles": 0.981, "groups": 0.944, "herds": 0.545, "waves": 0.906, "ruins": 0.929, "escape": 0.609 },
+        "action_ok_rate": 1.0,
+        "takeover_rate": 0.0
+      },
+      "rev7_mac_r2_snap_u0360_kl0": {
+        "ckpt_sha256_prefix": "9f12b30ad6d0",
+        "win_rate": 0.8422,
+        "wins": 1174,
+        "n": 1394,
+        "avg_hits": 3.70,
+        "val_to_test_pp": -0.93,
+        "tiers": { "singles": 0.974, "groups": 0.951, "herds": 0.353, "waves": 0.906, "ruins": 0.929, "escape": 0.551 },
+        "action_ok_rate": 1.0,
+        "takeover_rate": 0.0
+      }
+    },
+    "live_steam_controlled_trials": {
+      "arena_run_id": "rl-ab-02",
+      "arena_exclusion_radius_u": 86,
+      "isolation_errors": "0/59",
+      "obs_clips_recorded_locally": 47,
+      "adapter_0_20_5_telemetry": {
+        "active_obs": 2908,
+        "step_per_watchdog_hz": 9.997,
+        "response_ms_p50": 121.8,
+        "response_ms_p90": 205.5,
+        "response_ms_p95": 219.7,
+        "response_ms_max": 239.9
+      },
+      "verified_rl_wins_r2_r3": [
+        "spider 1/1 0h (5.0s)",
+        "worm 2/2 low_damage_win (0h/1h, 47-50s)",
+        "bishop 2/2 0h low_damage_win (28-31s, R3)",
+        "spiders 2/2 low_damage_win (1h/0h, 11-13s)",
+        "frankenpig_house 2/2 kills (21s, beating legacy 0/2)",
+        "shadow_pair 2/2 full wins (Axe, 41s)",
+        "hound_wave 2/2 4/4 clears (Axe, 0 fire dmg)",
+        "worm_wave 2/2 3/3 clears (Axe, 4-5h)",
+        "tallbird 2/2 kills (R3)",
+        "beefalo 2/2 kills (27-29s, R3)",
+        "beefalo_pair 2/2 full 2/2 kills via 0.20.5 GUID rebind (R3)",
+        "knight R1 fastest win (38.6s, 8h, R3)",
+        "evade_ruins R2 +30.3u low_damage_win (2 Rook-FF)"
+      ],
+      "open_live_gaps_for_rev8": [
+        "clockwork_pair 0/2 RL (killed Bishop 2/2, died to Knight) vs legacy 2/2 low_damage_win",
+        "knight R2 d=16 +z standoff edge case (1/32 bearing)",
+        "tallbird / beefalo / beefalo_pair / spider_warrior live hit counts above low_damage_win budgets",
+        "bunnyman_pair R2 fleeing target leaving client replication (P1-2 receipt needed)"
+      ]
+    },
+    "tests": {
+      "rust_release": "20/20 Truth Gate passed",
+      "python_combat_train_dll": "23/23 passed (including TestServeHTTP keep-alive)",
+      "node_and_lua": "753/755 passed (0 failed, 2 expected macOS skips)"
+    },
+    "rev8_next_steps": [
+      "Widen Stage-1 spawn range to 5.5..17.0u with 50% pre_aggro=false and randomized EngageTarget/ClearHostiles + fix Clockwork KeepTarget target-to-home (P0-1) & RookPawLoop (P1-1)",
+      "Widen train RTT to [150, 290]ms to cover live 122-240ms QueryServer + ~50ms RPC reaction delay",
+      "Add targets_out_of_range receipt for fleeing non-dead explicit targets leaving client replication (P1-2)",
+      "Lower live hit counts on clockwork_pair, tallbird, beefalo, beefalo_pair, and spider_warrior while retaining herds >= 70%",
+      "Restore and retain the 6 buried rare survival verbs (UNEQUIP_HANDS, PICKUP_GROUND_GEAR, PICKUP_TORCH, REFUEL_LANTERN, EAT_HEAL_MEAT, CRAFT_FOOTBALLHAT) + P0-3/P1-3 PPO fixes"
+    ]
+  },
   "cloud_spend_usd": 0,
   "active_jobs": [],
   "training_gate": {
-    "verdict": "BLOCK",
-    "reachability": "partial supervised evidence",
-    "zero_takeover": "incomplete horizon",
-    "opponent_fairness": "unverified",
-    "random_floor": "unavailable",
-    "terminal_once_and_alive_mask": "no training reward implementation",
-    "train_eval_lock": "no matched training and evaluation runs"
+    "verdict": "KEEP_COMBAT_LUA_PENDING_REV8",
+    "sim_truth_gate": "PASS (20/20 rev 7, obs=0x979c26400f3bd3f6, fp=0x9b3ec38f75bd4c85)",
+    "zero_takeover": "PASS (0.00% across 1,394-ep Val & 1,394-ep Locked Test)",
+    "legal_actions": "PASS (100.00% action_ok)",
+    "locked_test_generalization": "PASS (87.23% [-0.29pp] mac_r1/best, 84.22% [-0.93pp] mac_r2/snap_u0360)",
+    "live_steam_parity": "PARTIAL (10.0 Hz locked, major multi-mob/wave wins, pending rev 8 for clockwork_pair & low-hit margins)"
   }
 }
