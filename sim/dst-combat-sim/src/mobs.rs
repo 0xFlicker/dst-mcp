@@ -167,6 +167,7 @@ pub struct MobTickEvents {
     pub slurtle_explosions: Vec<(f32, f32)>,
     pub firehound_deaths: Vec<(f32, f32)>,
     pub icehound_deaths: Vec<(f32, f32)>,
+    pub env_deaths: Vec<(SpeciesId, f32, f32)>,
     pub frog_steal_pos: Vec<(f32, f32)>,
     pub slurper_attach_idx: Option<usize>,
     pub sanity_gain: f32,
@@ -1271,6 +1272,7 @@ impl Mob {
                 if self.burn_rem_secs <= 0.0 {
                     // BOOM! 300 dmg in 3.0u radius, kills slurtle/snurtle!
                     events.slurtle_explosions.push((self.x, self.z));
+                    events.env_deaths.push((self.species, self.x, self.z));
                     self.hp = 0.0;
                     self.enter_state(MobState::Dead, 33);
                     events.kills += 1;
@@ -1285,6 +1287,7 @@ impl Mob {
                     } else if self.species == SpeciesId::Icehound {
                         events.icehound_deaths.push((self.x, self.z));
                     }
+                    events.env_deaths.push((self.species, self.x, self.z));
                     events.kills += 1;
                     self.enter_state(MobState::Dead, 30);
                     return;
@@ -1311,7 +1314,15 @@ impl Mob {
                 };
                 self.retarget_ticks = ((next_s * (TICK_RATE_HZ as f32)).round() as u32).max(1);
                 if self.target == MobTarget::None {
-                    let inside_home_leash = if sp.home_leash_dist > 0.0 {
+                    // `rev 9`: exact `clockwork_common.lua:96` passive retarget checks
+                    // `dist(self, home) < retarget_range` (`10u` Knight / `12u` Bishop & Rook, NOT `40u`!).
+                    let inside_home_leash = if self.species.is_chess() {
+                        let retarget_r = match self.species {
+                            SpeciesId::Knight | SpeciesId::KnightNightmare => 10.0,
+                            _ => 12.0,
+                        };
+                        dist(self.x, self.z, self.home_x, self.home_z) < retarget_r
+                    } else if sp.home_leash_dist > 0.0 {
                         let eff = if sp.spring_scales_chase {
                             sp.home_leash_dist * spring_mod
                         } else {
@@ -1334,8 +1345,9 @@ impl Mob {
                 }
             }
 
-            // `rev 7` + `#219`: `KeepTarget` home-leash check (`tallbird.lua:60-72` 32u * spring_mod;
-            // `clockwork_common.lua:160-175` 40u checks BOTH self AND target distance to home, exempting RookPawLoop/RookCharge!)
+            // `rev 9`: exact `KeepTarget` home-leash rules:
+            // - `tallbird.lua:60-72`: `dist(self, home) > 32u * spring_mod`.
+            // - `clockwork_common.lua:146-154`: target-only `dist(player, home) >= 40u` (exempting Rook charge!).
             if self.target == MobTarget::Player
                 && sp.home_leash_dist > 0.0
                 && !matches!(
@@ -1354,10 +1366,12 @@ impl Mob {
                 } else {
                     sp.home_leash_dist
                 };
-                let self_out = dist(self.x, self.z, self.home_x, self.home_z) > eff_leash;
-                let target_out = self.species.is_chess()
-                    && dist(player.x, player.z, self.home_x, self.home_z) > eff_leash;
-                if self_out || target_out {
+                let dropped_by_leash = if self.species.is_chess() {
+                    dist(player.x, player.z, self.home_x, self.home_z) >= eff_leash
+                } else {
+                    dist(self.x, self.z, self.home_x, self.home_z) > eff_leash
+                };
+                if dropped_by_leash {
                     self.target = MobTarget::None;
                     self.chase_active = false;
                     self.chase_timer_armed = false;
@@ -1816,8 +1830,11 @@ impl Mob {
                 } else if self.state_ticks >= self.state_dur_ticks {
                     let lid = self.target_loot_id;
                     let _ = hazards.consume_loot_by_id(lid);
-                    if self.species == SpeciesId::Werepig {
-                        self.enter_state(MobState::Taunt, 82); // post-eat howl (`SGwerepig.lua`)
+                    // `SGwerepig.lua:349`: howl if no target OR 30% chance; else return to idle!
+                    if self.species == SpeciesId::Werepig
+                        && (self.target == MobTarget::None || rng.chance(0.30))
+                    {
+                        self.enter_state(MobState::Taunt, 82);
                     } else {
                         self.enter_state(MobState::Idle, 0);
                     }
@@ -3199,9 +3216,28 @@ pub fn spawn_death_loot(
                 emit(LootItem::SpiderGland, 1, false, rng);
             }
         }
-        SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => {
+        SpeciesId::Hound => {
+            // `hound.lua:110-114`: 100% monstermeat, 12.5% houndstooth
+            emit(LootItem::MonsterMeat, 1, false, rng);
+            if rng.chance(0.125) {
+                emit(LootItem::Houndstooth, 1, false, rng);
+            }
+        }
+        SpeciesId::Firehound => {
+            // `hound.lua:116-121`: 100% monstermeat, 100% 1x houndstooth, 20% redgem
             emit(LootItem::MonsterMeat, 1, false, rng);
             emit(LootItem::Houndstooth, 1, false, rng);
+            if rng.chance(0.20) {
+                emit(LootItem::RedGem, 1, false, rng);
+            }
+        }
+        SpeciesId::Icehound => {
+            // `hound.lua:123-129`: 100% monstermeat, 100% 2x houndstooth, 20% bluegem
+            emit(LootItem::MonsterMeat, 1, false, rng);
+            emit(LootItem::Houndstooth, 2, false, rng);
+            if rng.chance(0.20) {
+                emit(LootItem::BlueGem, 1, false, rng);
+            }
         }
         SpeciesId::Knight | SpeciesId::KnightNightmare => {
             emit(LootItem::Gears, 2, false, rng);
@@ -3224,18 +3260,31 @@ pub fn spawn_death_loot(
             emit(LootItem::MonsterMeat, 4, false, rng);
             emit(LootItem::WormLight, 1, false, rng);
         }
-        SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => {
-            if rng.chance(0.50) {
+        SpeciesId::Bunnyman => {
+            // `bunnyman.lua:313-316`: 1 random loot weighted 3:3:2 (`carrot`, `meat`, `manrabbit_tail`)
+            let r = rng.next_f32() * 8.0;
+            if r < 3.0 {
+                emit(LootItem::Carrot, 1, false, rng);
+            } else if r < 6.0 {
                 emit(LootItem::Meat, 1, true, rng);
             } else {
-                emit(LootItem::Carrot, 2, false, rng);
+                emit(LootItem::ManrabbitTail, 1, false, rng);
             }
+        }
+        SpeciesId::BunnymanBeardlord => {
+            // `bunnyman.lua:41`: 2x beardhair + 1x monstermeat
+            emit(LootItem::BeardHair, 2, false, rng);
+            emit(LootItem::MonsterMeat, 1, false, rng);
         }
         SpeciesId::Slurtle | SpeciesId::Snurtle => {
             emit(LootItem::SlurtleSlime, 2, false, rng);
         }
         SpeciesId::Slurper => {
+            // `slurper.lua:20-25`: 2x lightbulb + 50% slurper_pelt
             emit(LootItem::LightBulb, 2, false, rng);
+            if rng.chance(0.50) {
+                emit(LootItem::SlurperPelt, 1, false, rng);
+            }
         }
         SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare => {
             emit(LootItem::SmallMeat, 1, false, rng);

@@ -449,6 +449,7 @@ class CombatVecEnv:
         self._move_in_raw, self._move_in = alloc(ctypes.c_uint8, (self.num_envs,), np.uint8)
         self._verb_in_raw, self._verb_in = alloc(ctypes.c_uint8, (self.num_envs,), np.uint8)
         self._info_buf = (CStepInfo * self.num_envs)()
+        self._info_np = np.ctypeslib.as_array(self._info_buf)
 
     def _fresh_view(self, raw: ctypes.Array, shape: tuple[int, ...], dtype) -> np.ndarray:
         return np.frombuffer(raw, dtype=dtype).reshape(shape)
@@ -472,6 +473,17 @@ class CombatVecEnv:
     @property
     def dones(self) -> np.ndarray:
         return self._fresh_view(self._done_raw, (self.num_envs,), np.uint8)
+
+    def step_info_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Zero-copy cumulative episode counters `(hits_taken[N], kills[N], armor_lost[N])` from last step.
+
+        Note: Rust writes `step_info()` BEFORE `auto_reset`, so terminal steps hold final episode totals.
+        """
+        return (
+            self._info_np["hits_taken"].astype(np.int32, copy=True),
+            self._info_np["kills"].astype(np.int32, copy=True),
+            self._info_np["armor_lost"].astype(np.float32, copy=True),
+        )
 
     def set_config(self, config: CombatSimConfig) -> None:
         """Hot-update curriculum stage / scenario weights on the active pool if supported by DLL."""

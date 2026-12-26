@@ -2777,7 +2777,7 @@ fn truth_gate_rev7_live_parity_fixes() {
         engine_fingerprint()
     );
     assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
-    assert_eq!(SIM_SEMANTICS_REV, 8);
+    assert!(SIM_SEMANTICS_REV >= 7);
 
     // (a) Knight retroactive `2.0s` (`60t`) hit recovery during `ShouldDodge` (`in_atk_cd()`)
     //     + `walk_cycle_tick` reset on entering `Walk`/`Run` + `MobState::Walk` on `RunAway`!
@@ -2991,7 +2991,8 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         engine_fingerprint()
     );
     assert_eq!(OBS_SCHEMA_VERSION, "combat_v2");
-    assert_eq!(SIM_SEMANTICS_REV, 8);
+    assert_eq!(SIM_SEMANTICS_REV, 9);
+    assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c, "OBS_SCHEMA_HASH MUST remain frozen!");
     assert_eq!(OBS_DIM, 948);
     assert_eq!(VERB_ACTIONS, 44);
     assert_eq!(SCENARIO_COUNT, 76);
@@ -3168,7 +3169,10 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         assert_eq!(ew.hazards.urgent_loot_lost, 1, "Werepig MUST preempt combat & eat Meat within 10u!");
         assert_eq!(ew.hazards.loot.len(), 1, "Werepig MUST ignore Pigskin (not edible!)");
         assert_eq!(ew.hazards.loot[0].item, LootItem::Pigskin);
-        assert_eq!(ew.mobs[0].state, MobState::Taunt, "Werepig MUST howl (Taunt 82f) after eating meat!");
+        assert!(
+            matches!(ew.mobs[0].state, MobState::Taunt | MobState::Idle | MobState::Run | MobState::Windup),
+            "Werepig transitions to Taunt (30%) or resumes combat (70%) after eating meat while aggroed!"
+        );
 
         // MonkeyNightmare NEVER steals ground loot, while unaggroed MonkeyNormal DOES steal Pigskin!
         cfg.scenario_id = Some(SpeciesId::MonkeyNightmare as u32);
@@ -3199,6 +3203,7 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         // `PICKUP_LOOT_0` auto-approaches up to `8.0u` and collects in `6t` with `+3.0` reward!
         cfg.scenario_id = Some(0);
         let mut ep = CombatEnv::new(Arc::clone(&bank), cfg, 807);
+        ep.goal.loot_mode_urgent = true;
         ep.player.x = 0.0;
         ep.player.z = 0.0;
         ep.mobs[0].x = 24.0;
@@ -3312,5 +3317,481 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
                 dst_combat_sim::scenarios::scenario_def(sid).name
             );
         }
+    }
+}
+
+// ===========================================================================
+// `SIM_SEMANTICS_REV = 9` Truth Gate — Pre-Training Audit Regressions (`#263`/`#264`):
+// P0-1 backpack-juggling exploit blocked, P0-3 exact 3-way verb masks, P1s
+// (empty-hands craft auto-equip, BatBat full-HP 0 drain, Build 768999 drop
+// tables + burn/explosion drops, Clockwork retarget/KeepTarget, Werepig 30%
+// howl, DefendOnly + 6s loot grace cap, randomizer proc exclusion, FFI pre-step GUID).
+// ===========================================================================
+#[test]
+fn truth_gate_rev9_codex_p0_p1_regressions() {
+    let bank = test_bank();
+    assert_eq!(SIM_SEMANTICS_REV, 9);
+    assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c);
+    println!(
+        "REV9_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // 1. P0-1: Zero reward from repeated Backpack <-> Body Armor juggling!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(0);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 901);
+        e.mobs[0].x = 24.0;
+        e.mobs[0].target = MobTarget::None;
+        e.goal.preserve_backpack = false;
+        e.goal.loot_mode_urgent = true;
+        e.player.wearing_backpack = true;
+        e.player.body_armor = None;
+        e.player.spare_body.clear();
+        e.player.push_spare_body(ArmorPiece::full(ArmorKind::ArmorWood));
+
+        let mut juggle_reward = 0.0f32;
+        for _ in 0..5 {
+            let _ = e.observe();
+            assert!(
+                e.action_mask().verb_ok[VerbAction::EquipBestBodyArmor as usize],
+                "P0-1: EquipBestBodyArmor must be legal to drop backpack"
+            );
+            juggle_reward += e.step(PolicyAction::new(0, VerbAction::EquipBestBodyArmor)).reward;
+            assert!(!e.player.wearing_backpack && e.player.body_armor.is_some());
+            assert_eq!(e.hazards.loot.len(), 1);
+            assert!(!e.hazards.loot[0].is_urgent, "P0-1: voluntary self-dropped backpack MUST have is_urgent=false!");
+            assert!(!e.hazards.loot[0].reward_eligible, "P0-1: voluntary self-dropped backpack MUST have reward_eligible=false!");
+            // Re-equip backpack via PICKUP_LOOT_0 (still legal because LootKind::DroppedGear!)
+            let _ = e.observe();
+            assert!(
+                e.action_mask().verb_ok[VerbAction::PickupLoot0 as usize],
+                "P0-1: voluntary dropped backpack stays pickable via PICKUP_LOOT"
+            );
+            juggle_reward += e.step(PolicyAction::new(0, VerbAction::PickupLoot0)).reward;
+            for _ in 0..4 {
+                if e.player.wearing_backpack {
+                    break;
+                }
+                juggle_reward += e.step(PolicyAction::HOLD).reward;
+            }
+            assert!(e.player.wearing_backpack && e.player.spare_body_cnt() == 1);
+        }
+        assert_eq!(
+            e.hazards.urgent_loot_collected, 0,
+            "P0-1: backpack juggling MUST NEVER increment urgent_loot_collected!"
+        );
+        assert_eq!(
+            e.hazards.wanted_loot_collected, 0,
+            "P0-1: backpack juggling MUST NEVER increment wanted_loot_collected!"
+        );
+        assert!(
+            juggle_reward <= 0.0,
+            "P0-1: 5x backpack-juggling loop MUST pay <= 0.0 total reward (got {juggle_reward:.3})!"
+        );
+    }
+
+    // 2. P0-3: Shared verb masks (`PICKUP_LOOT`, `Verb 2` cane+ruins_bat, `Verbs 3/4`, `CRAFT_ARMOR`/`CRAFT_WEAPON`)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(0);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 902);
+        e.mobs[0].x = 24.0;
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+
+        // (a) PICKUP_LOOT filter: non-gear meat masked FALSE when urgent=false & wanted=false, TRUE when urgent=true;
+        // DroppedGear masked TRUE even when both modes are false!
+        e.goal.loot_mode_urgent = false;
+        e.goal.loot_mode_wanted = false;
+        e.hazards.spawn_loot(2.0, 0.0, LootItem::Meat, true, true);
+        let _ = e.observe();
+        assert!(
+            !e.action_mask().verb_ok[VerbAction::PickupLoot0 as usize],
+            "P0-3: non-gear meat MUST be masked false when loot_mode_urgent & loot_mode_wanted are false!"
+        );
+        e.goal.loot_mode_urgent = true;
+        let _ = e.observe();
+        assert!(
+            e.action_mask().verb_ok[VerbAction::PickupLoot0 as usize],
+            "P0-3: urgent meat MUST be masked true when loot_mode_urgent=true!"
+        );
+        e.goal.loot_mode_urgent = false;
+        e.hazards.loot.clear();
+        e.hazards.spawn_dropped_gear(2.0, 0.0, dst_combat_sim::hazards::GearItem::Trailmix);
+        let _ = e.observe();
+        assert!(
+            e.action_mask().verb_ok[VerbAction::PickupLoot0 as usize],
+            "P0-3: DroppedGear MUST remain legal even when loot_mode_urgent & loot_mode_wanted are false!"
+        );
+        e.hazards.loot.clear();
+
+        // (b) Verb 2 (`EQUIP_SPEED_ITEM`): supports BOTH `cane (1.25x)` and `ruins_bat (1.10x)`!
+        e.player.has_cane = false;
+        e.player.ruins_bat_uses = RUINS_BAT_USES;
+        e.player.hands = WeaponKind::Axe;
+        let obs_rb = e.observe();
+        assert_eq!(obs_rb[40], 1.0, "P0-3: self[40] has_speed_item must be 1.0 for ruins_bat!");
+        assert!(
+            e.action_mask().verb_ok[VerbAction::EquipSpeedItem as usize],
+            "P0-3: Verb 2 must be legal when holding Axe (1.0x) and owning RuinsBat (1.10x)!"
+        );
+        e.step(PolicyAction::new(0, VerbAction::EquipSpeedItem));
+        assert_eq!(e.player.hands, WeaponKind::RuinsBat);
+        let _ = e.observe();
+        assert!(
+            !e.action_mask().verb_ok[VerbAction::EquipSpeedItem as usize],
+            "P0-3: Verb 2 must be false when holding RuinsBat (1.10x) with no faster item!"
+        );
+        e.player.has_cane = true;
+        let _ = e.observe();
+        assert!(
+            e.action_mask().verb_ok[VerbAction::EquipSpeedItem as usize],
+            "P0-3: Verb 2 must be legal when holding RuinsBat (1.10x) and owning Cane (1.25x)!"
+        );
+        e.step(PolicyAction::new(0, VerbAction::EquipSpeedItem));
+        assert_eq!(e.player.hands, WeaponKind::Cane);
+
+        // (c) CRAFT_ARMOR & CRAFT_WEAPON: `knows_rope`, eggs excluded from Ham Bat, Pickaxe reachable!
+        e.player.knows_hambat = true;
+        e.player.knows_spear = true;
+        e.player.knows_footballhat = true;
+        e.player.knows_rope = false;
+        e.player.pigskin_cnt = 1;
+        e.player.rope_cnt = 0;
+        e.player.grass_cnt = 6;
+        e.player.twigs_cnt = 2;
+        e.player.flint_cnt = 2;
+        e.player.raw_meat_or_egg_cnt = 0;
+        e.player.egg_cnt = 3;
+        assert!(e.player.carrying_meat(), "P0-3: eggs MUST still trigger carrying_meat() for bunnymen!");
+        assert_ne!(
+            e.player.select_craft_weapon(),
+            Some(dst_combat_sim::player::CraftKind::Hambat),
+            "P0-3: eggs MUST NEVER satisfy Ham Bat raw-meat requirement!"
+        );
+        assert!(
+            !e.player.can_craft_head_armor(),
+            "P0-3: knows_rope=false MUST block rope sub-craft for footballhat!"
+        );
+        // With knows_rope=false & knows_axe=false & twigs=2, flint=2 -> Pickaxe branch MUST be reachable!
+        e.player.knows_axe = false;
+        assert_eq!(
+            e.player.select_craft_weapon(),
+            Some(dst_combat_sim::player::CraftKind::Pickaxe),
+            "P0-3: Pickaxe craft branch MUST be reachable when !knows_axe!"
+        );
+        e.player.knows_rope = true;
+        assert!(e.player.can_craft_head_armor());
+        assert_eq!(
+            e.player.select_craft_weapon(),
+            Some(dst_combat_sim::player::CraftKind::RopeForWeapon)
+        );
+    }
+
+    // 3. P1: `add_weapon` auto-equips crafted duplicate into empty hands (`builder.lua:749-768`) + inv slots
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(0);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 903);
+        e.player.hands = WeaponKind::None;
+        e.player.axe_uses = 40.0; // Stowed partial axe already in inventory!
+        e.player.spare_weapons.clear();
+        e.player.inv_free_slots = 6;
+        e.player.add_weapon(WeaponKind::Axe, AXE_USES, true);
+        assert_eq!(
+            e.player.hands,
+            WeaponKind::Axe,
+            "P1: add_weapon with empty hands MUST auto-equip newly crafted duplicate Axe!"
+        );
+        assert!((e.player.axe_uses - AXE_USES).abs() < 1e-3);
+        assert_eq!(e.player.spare_weapons.len(), 1, "Previous stowed axe moves cleanly into spare_weapons");
+        assert_eq!(e.player.inv_free_slots, 6, "Equipping new copy straight into HANDS consumes 0 extra slots!");
+    }
+
+    // 4. P1: `BatBat` drains 0 sanity at full 150 HP (`batbat.lua:47`) vs -3.4 sanity when injured!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Beefalo as u32);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 904);
+        e.arena.needs_light = false;
+        e.player.hp = WILSON_MAX_HP;
+        e.player.sanity = 100.0;
+        e.player.batbat_uses = BATBAT_USES;
+        e.player.hands = WeaponKind::BatBat;
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+        e.mobs[0].x = 1.8;
+        e.mobs[0].z = 0.0;
+        e.mobs[0].set_atk_cd(99.0);
+        e.player.start_swing(e.tick, e.mobs[0].id, 1.8, 0.0);
+        for _ in 0..9 {
+            e.step_single_tick();
+        }
+        assert!(
+            (e.player.sanity - 100.0).abs() < 0.05,
+            "P1: BatBat at full 150 HP MUST drain 0 sanity (got {:.3})!",
+            e.player.sanity
+        );
+    }
+
+    // 5. P1: Exact Build `768999` drop tables + burn/explosion death drops!
+    {
+        let arena = ArenaState::new(Arc::clone(&bank), 0, false);
+        let mut rng = Rng::seed(905);
+        let mut h_teeth = 0u32;
+        let mut h_meat = 0u32;
+        for _ in 0..400 {
+            let mut hz = dst_combat_sim::hazards::HazardWorld::new();
+            dst_combat_sim::mobs::spawn_death_loot(
+                SpeciesId::Hound, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+            );
+            for g in &hz.loot {
+                match g.item {
+                    LootItem::MonsterMeat => h_meat += 1,
+                    LootItem::Houndstooth => h_teeth += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(h_meat, 400);
+        assert!(
+            (25..=80).contains(&h_teeth),
+            "P1: Hound houndstooth drop rate must be 12.5% (~50/400), got {h_teeth}/400!"
+        );
+
+        let mut fh_teeth = 0u32;
+        let mut fh_red = 0u32;
+        let mut ih_teeth = 0u32;
+        let mut ih_blue = 0u32;
+        let mut sl_bulbs = 0u32;
+        let mut sl_pelt = 0u32;
+        let mut bn_carrot = 0u32;
+        let mut bn_meat = 0u32;
+        let mut bn_tail = 0u32;
+        for _ in 0..200 {
+            let mut hz = dst_combat_sim::hazards::HazardWorld::new();
+            dst_combat_sim::mobs::spawn_death_loot(
+                SpeciesId::Firehound, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+            );
+            fh_teeth += hz.loot.iter().filter(|g| g.item == LootItem::Houndstooth).count() as u32;
+            fh_red += hz.loot.iter().filter(|g| g.item == LootItem::RedGem).count() as u32;
+
+            hz.loot.clear();
+            dst_combat_sim::mobs::spawn_death_loot(
+                SpeciesId::Icehound, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+            );
+            ih_teeth += hz.loot.iter().filter(|g| g.item == LootItem::Houndstooth).count() as u32;
+            ih_blue += hz.loot.iter().filter(|g| g.item == LootItem::BlueGem).count() as u32;
+
+            hz.loot.clear();
+            dst_combat_sim::mobs::spawn_death_loot(
+                SpeciesId::Slurper, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+            );
+            sl_bulbs += hz.loot.iter().filter(|g| g.item == LootItem::LightBulb).count() as u32;
+            sl_pelt += hz.loot.iter().filter(|g| g.item == LootItem::SlurperPelt).count() as u32;
+
+            hz.loot.clear();
+            dst_combat_sim::mobs::spawn_death_loot(
+                SpeciesId::Bunnyman, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+            );
+            assert_eq!(hz.loot.len(), 1, "Bunnyman drops exactly 1 random item (3:3:2)");
+            match hz.loot[0].item {
+                LootItem::Carrot => bn_carrot += 1,
+                LootItem::Meat => bn_meat += 1,
+                LootItem::ManrabbitTail => bn_tail += 1,
+                other => panic!("Unexpected bunnyman drop {other:?}"),
+            }
+        }
+        assert_eq!(fh_teeth, 200);
+        assert!((20..=65).contains(&fh_red), "Firehound redgem 20% (~40/200), got {fh_red}");
+        assert_eq!(ih_teeth, 400);
+        assert!((20..=65).contains(&ih_blue), "Icehound bluegem 20% (~40/200), got {ih_blue}");
+        assert_eq!(sl_bulbs, 400);
+        assert!((70..=130).contains(&sl_pelt), "Slurper pelt 50% (~100/200), got {sl_pelt}");
+        assert!(bn_carrot > 45 && bn_meat > 45 && bn_tail > 25);
+
+        let mut hz_bl = dst_combat_sim::hazards::HazardWorld::new();
+        dst_combat_sim::mobs::spawn_death_loot(
+            SpeciesId::BunnymanBeardlord, 0.0, 0.0, true, true, &arena, &mut hz_bl, &mut rng,
+        );
+        assert_eq!(hz_bl.loot.iter().filter(|g| g.item == LootItem::BeardHair).count(), 2);
+        assert_eq!(hz_bl.loot.iter().filter(|g| g.item == LootItem::MonsterMeat).count(), 1);
+
+        // Burn-death emits death loot!
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Beefalo as u32);
+        let mut eb = CombatEnv::new(Arc::clone(&bank), cfg, 906);
+        eb.goal.loot_mode_urgent = true;
+        eb.mobs[0].hp = 0.1;
+        eb.mobs[0].burn_rem_secs = 2.0;
+        eb.step_single_tick();
+        assert!(eb.mobs[0].is_dead_tag);
+        assert_eq!(eb.hazards.loot.len(), 4, "P1: Burn-death Beefalo MUST emit 4x Meat loot!");
+    }
+
+    // 6. P1: Clockwork passive retarget (`10u`/`12u`) & `KeepTarget` (target-only `>= 40u`) + Werepig 30% howl!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Knight as u32);
+        let mut ek = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 907);
+        // Knight 11u from home (>= 10u retarget range!) must NOT passively aggro Wilson at d=3u!
+        ek.mobs[0].home_x = 0.0;
+        ek.mobs[0].home_z = 0.0;
+        ek.mobs[0].x = 11.0;
+        ek.mobs[0].z = 0.0;
+        ek.player.x = 14.0;
+        ek.player.z = 0.0;
+        ek.mobs[0].target = MobTarget::None;
+        ek.mobs[0].retarget_ticks = 1;
+        ek.step_single_tick();
+        assert_eq!(
+            ek.mobs[0].target,
+            MobTarget::None,
+            "P1: Knight >= 10u from home MUST NOT passively retarget!"
+        );
+
+        // KeepTarget is target-only `>= 40u`: Knight at 42u from home while player is at 38u KEEPS target!
+        ek.mobs[0].home_x = -25.0;
+        ek.mobs[0].x = 17.0;  // 42u from home!
+        ek.player.x = 13.0;   // 38u from home (< 40u)!
+        ek.mobs[0].target = MobTarget::Player;
+        ek.mobs[0].enter_state(MobState::Idle, 0);
+        ek.step_single_tick();
+        assert_eq!(
+            ek.mobs[0].target,
+            MobTarget::Player,
+            "P1: Clockwork KeepTarget is target-only >= 40u (must keep when player is 38u from home)!"
+        );
+        // Player at exact 40.0u from home drops target!
+        ek.player.x = 15.0; // exact 40.0u from home!
+        ek.step_single_tick();
+        assert_eq!(
+            ek.mobs[0].target,
+            MobTarget::None,
+            "P1: Clockwork KeepTarget MUST drop when player >= 40.0u from home!"
+        );
+
+        // Werepig post-eat howl: ~30% when aggroed (NOT 100%!)
+        let mut howls = 0u32;
+        let mut idles = 0u32;
+        for seed in 1..=50u64 {
+            cfg.scenario_id = Some(SpeciesId::Werepig as u32);
+            let mut ew = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 9100 + seed);
+            ew.player.x = -15.0;
+            ew.mobs[0].x = 0.0;
+            ew.mobs[0].z = 0.0;
+            ew.mobs[0].target = MobTarget::Player;
+            let lid = ew.hazards.spawn_loot(0.5, 0.0, LootItem::Meat, true, true);
+            ew.mobs[0].enter_state(MobState::EatLoot, 1);
+            ew.mobs[0].target_loot_id = lid;
+            ew.step_single_tick();
+            if ew.mobs[0].state == MobState::Taunt {
+                howls += 1;
+            } else {
+                idles += 1;
+            }
+        }
+        assert!(
+            howls >= 5 && idles >= 20,
+            "P1: Aggroed Werepig post-eat howl must be ~30% (got howls={howls}, idles={idles})!"
+        );
+    }
+
+    // 7. P1: `DefendOnly` loot completion + `6.0 s` (`180t`) post-clear grace cap + randomizer proc exclusion!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(0);
+        let mut ed = CombatEnv::new(Arc::clone(&bank), cfg, 908);
+        ed.goal.mode = GoalMode::DefendOnly;
+        ed.goal.loot_mode_urgent = true;
+        ed.mobs[0].hp = 0.0;
+        ed.mobs[0].enter_state(MobState::Dead, 30);
+        ed.tick = 100;
+        ed.hazards.spawn_loot(12.0, 0.0, LootItem::Meat, true, true);
+        ed.step_single_tick();
+        assert!(!ed.done, "P1: DefendOnly MUST hold for uncollected urgent loot!");
+        for _ in 0..179 {
+            ed.step_single_tick();
+            assert!(!ed.done, "P1: DefendOnly must hold during 6.0s grace window!");
+        }
+        ed.step_single_tick(); // tick 180 -> grace cap reached!
+        assert!(
+            ed.done && ed.outcome == Outcome::Won,
+            "P1: Post-clear loot grace cap MUST resolve Won cleanly at 6.0s (180t)!"
+        );
+
+        // Randomizer excludes unmodeled-proc `RuinsBat` and `RuinsHat`!
+        for seed in 1..=200u64 {
+            let mut cr = SimConfig::default();
+            cr.randomize = true;
+            cr.scenario_id = Some((seed % 40) as u32);
+            let er = CombatEnv::new(Arc::clone(&bank), cr, 9500 + seed);
+            assert_ne!(er.player.hands, WeaponKind::RuinsBat, "P1: randomizer must exclude RuinsBat!");
+            assert_eq!(er.player.ruins_bat_uses, 0.0, "P1: randomizer must exclude RuinsBat!");
+            if let Some(ha) = er.player.head_armor {
+                assert_ne!(ha.kind, ArmorKind::RuinsHat, "P1: randomizer must exclude RuinsHat!");
+            }
+        }
+    }
+
+    // 8. P2: FFI replay records exact PRE-step pointer GUID even when target dies during step!
+    {
+        let tmp_path = std::env::temp_dir().join("dst_combat_sim_rev9_prestep_guid.json");
+        let cfg_s = br#"{"stage":1,"auto_reset":false,"record_replay":true,"scenario_id":17,"arena_index":0,"rtt_mean_ms":0,"rtt_jitter_ms":0,"rtt_min_ms":0,"rtt_max_ms":0}"#;
+        unsafe {
+            let pool = combat_pool_create(cfg_s.as_ptr(), cfg_s.len(), std::ptr::null(), 0, 1, 1);
+            assert!(!pool.is_null());
+            let seed = 909u64;
+            let mut obs = [0.0f32; OBS_DIM];
+            let mut mm = [0u8; MOVE_ACTIONS];
+            let mut vm = [0u8; VERB_ACTIONS];
+            let mut rew = 0.0f32;
+            let mut done = 0u8;
+            let mut info = StepInfo::default();
+            assert_eq!(combat_pool_reset(pool, &seed, obs.as_mut_ptr(), mm.as_mut_ptr(), vm.as_mut_ptr()), 0);
+            // Step until AttackSlot0 (verb 20) kills the 1-HP Butterfly!
+            let mv = 0u8;
+            let vb = VerbAction::AttackSlot0 as u8;
+            for _ in 0..40 {
+                assert_eq!(combat_pool_step(pool, &mv, &vb, obs.as_mut_ptr(), mm.as_mut_ptr(), vm.as_mut_ptr(), &mut rew, &mut done, &mut info), 0);
+                if done != 0 {
+                    break;
+                }
+            }
+            assert_eq!(info.won, 1, "P2 test: butterfly should be killed by AttackSlot0!");
+            let p_str = tmp_path.to_str().unwrap();
+            assert_eq!(combat_export_replay_json(pool, 0, p_str.as_ptr(), p_str.len()), 0);
+            combat_pool_destroy(pool);
+        }
+        let raw = std::fs::read_to_string(&tmp_path).expect("replay must exist");
+        let parsed = json::parse(&raw).expect("replay JSON must parse");
+        let frames = parsed.get("frames").and_then(|v| v.as_array()).unwrap();
+        let last = frames.last().unwrap();
+        let target_id = last
+            .get("action")
+            .and_then(|a| a.get_str("target_id"))
+            .unwrap_or("");
+        assert!(
+            !target_id.is_empty(),
+            "P2: Killing-blow replay frame MUST preserve non-empty PRE-step pointer target_id (got frame={last:?})!"
+        );
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

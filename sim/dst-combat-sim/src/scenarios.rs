@@ -498,7 +498,9 @@ fn configure_random_weapon_armor(kit: &mut StartingKit, cfg: &SimConfig, rng: &m
     kit.golden_pickaxe_uses = 0.0;
     kit.shovel_uses = 0.0;
 
-    // Sample across full abstract DST combat weapon spectrum (including early pickaxe/axe/spear & late ruins_bat/nightsword!)
+    // Sample across abstract DST combat weapon spectrum (rev 9: exclude `RuinsBat` whose 20%
+    // shadow-tentacle proc is unmodeled, while keeping `NightSword`, `Hambat`, `TentacleSpike`,
+    // `BatBat`, `Spear`, `Axe`, `GoldenAxe`, `Pickaxe`!).
     match rng.range_u32(10) {
         0 | 1 => {
             kit.initial_hands = WeaponKind::Axe;
@@ -533,25 +535,21 @@ fn configure_random_weapon_armor(kit: &mut StartingKit, cfg: &SimConfig, rng: &m
             kit.batbat_uses = rng.range_f32(25.0, BATBAT_USES);
         }
         _ => {
-            if rng.chance(0.55) {
-                kit.initial_hands = WeaponKind::RuinsBat;
-                kit.ruins_bat_uses = rng.range_f32(60.0, RUINS_BAT_USES);
-            } else {
-                kit.initial_hands = WeaponKind::NightSword;
-                kit.nightsword_uses = rng.range_f32(35.0, NIGHTSWORD_USES);
-            }
+            kit.initial_hands = WeaponKind::NightSword;
+            kit.nightsword_uses = rng.range_f32(35.0, NIGHTSWORD_USES);
         }
     }
     if rng.chance(0.18) {
         kit.has_cane = true;
     }
 
-    // Randomize across abstract head/body armor kinds (`armorgrass`, `armorwood`, `footballhat`, `armormarble`, `slurtlehat`, `ruinshat`, `armorruins`)
+    // Randomize across abstract head/body armor kinds (rev 9: exclude `RuinsHat` whose 33%
+    // forcefield proc is unmodeled, keeping `FootballHat`, `SlurtleHat`, `ArmorGrass`,
+    // `ArmorWood`, `ArmorMarble`, `ArmorRuins`!).
     let sample_head_kind = |rng: &mut Rng| -> ArmorKind {
         match rng.range_u32(6) {
-            0..=3 => ArmorKind::FootballHat,
-            4 => ArmorKind::SlurtleHat,
-            _ => ArmorKind::RuinsHat,
+            0..=4 => ArmorKind::FootballHat,
+            _ => ArmorKind::SlurtleHat,
         }
     };
     let sample_body_kind = |rng: &mut Rng| -> ArmorKind {

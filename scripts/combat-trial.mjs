@@ -200,7 +200,9 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const craftArmorScenarios = new Set(['low_armor_craft', 'long_wave_gauntlet']);
   const anyCraftArmor = [final?.inventory?.equipped?.head, final?.inventory?.equipped?.body]
     .find(slot => slot && ['footballhat', 'armorwood', 'armorgrass', 'armormarble', 'armorruins', 'ruinshat'].includes(slot.prefab) && (slot.percent ?? 0) > 0);
-  const armorIntact = craftArmorScenarios.has(scenario) ? Boolean(armorSlot?.prefab === armor || anyCraftArmor) : armorSlot?.prefab === armor;
+  const armorIntact = craftArmorScenarios.has(scenario)
+    ? Boolean((armorSlot?.prefab === armor && (armorSlot?.percent ?? 1) > 0) || anyCraftArmor)
+    : Boolean(armorSlot?.prefab === armor && (armorSlot?.percent ?? 1) > 0);
   const nativeCleared = !final?.local_control?.encounter?.active && !final?.combat_rl?.active;
   if (isEvadeScenario(scenario)) {
     const evade = server?.evade;
@@ -246,11 +248,16 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const clockwork = clockworkRound ? server?.clockwork : null;
   const rookKills = clockwork?.rook_kills ?? 0;
   const lootHunt = scenario === 'beefalo_meat_hunt' ? server?.loot_hunt : null;
+  const requiredMeat = Math.max(1, lootHunt?.dropped?.meat ?? 4);
   const lootHuntComplete = scenario !== 'beefalo_meat_hunt'
-    || ((lootHunt?.collected?.meat ?? 0) >= 1 && (final?.inventory?.counts == null || (final.inventory.counts.meat ?? 0) >= 1));
+    || ((lootHunt?.collected?.meat ?? 0) >= requiredMeat && (final?.inventory?.counts == null || (final.inventory.counts.meat ?? 0) >= requiredMeat));
+  const lowDurWeaponComplete = scenario !== 'low_dur_weapon'
+    || (server?.crafts == null && server?.weapon_swaps == null)
+    || Object.keys(server?.crafts ?? {}).some(r => ['hambat', 'spear', 'axe', 'pickaxe'].includes(r))
+    || (server?.weapon_swaps?.length ?? 0) > 0;
   const victory = Boolean(server && !timedOut && !server.player_dead && health > 0 && server.kills === wanted
     && server.player_kills + rookKills === wanted);
-  const confirmedWin = victory && clean && (!herd || herd.complete) && houseComplete && lootHuntComplete && clientKills >= wanted && nativeCleared;
+  const confirmedWin = victory && clean && (!herd || herd.complete) && houseComplete && lootHuntComplete && lowDurWeaponComplete && clientKills >= wanted && nativeCleared;
   const lowDamage = confirmedWin && armorIntact
     && Number.isFinite(server.hits) && server.hits <= maxHits && server.healing === 0;
   const armoredTank = confirmedWin && scenarios[scenario].includes('rook') && clockwork?.hits_on_wilson?.rook > 0
@@ -807,12 +814,13 @@ export class CombatTrial {
               const eqHands = state.observation.inventory?.equipped?.hands;
               const eqBody = state.observation.inventory?.equipped?.body;
               const eqHead = state.observation.inventory?.equipped?.head;
+              const eqArmor = armor === 'footballhat' ? eqHead : eqBody;
               const expectedWeapon = scenario === 'low_dur_weapon' ? 'pickaxe' : weapon;
               const weaponOk = eqHands?.prefab === expectedWeapon
                 && (scenario !== 'low_dur_weapon' || (eqHands?.percent ?? 1) <= 0.20);
-              const armorOk = (armor === 'footballhat' ? eqHead?.prefab === 'footballhat' : eqBody?.prefab === 'armorwood')
-                && (scenario !== 'low_armor_craft' || (eqBody?.percent ?? 1) <= 0.16)
-                && (scenario !== 'long_wave_gauntlet' || (eqBody?.percent ?? 1) <= 0.45);
+              const armorOk = eqArmor?.prefab === armor
+                && (scenario !== 'low_armor_craft' || (eqArmor?.percent ?? 1) <= 0.16)
+                && (scenario !== 'long_wave_gauntlet' || (eqArmor?.percent ?? 1) <= 0.45);
               if (!weaponOk || !armorOk) {
                 if (Date.now() - started > 5000) throw new Error(`Requested trial loadout (${expectedWeapon}/${armor}) did not replicate.`);
                 await sleep(100); continue;

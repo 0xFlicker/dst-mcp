@@ -155,6 +155,8 @@ class CombatLivePolicyEngine:
         self.clear_streak: int = 0
         self.clear_since_t: Optional[float] = None
         self.loot_hold_since_t: Optional[float] = None
+        self.loot_hold_first_t: Optional[float] = None
+        self.loot_hold_pending_ids: set[str] = set()
         self.verb_counts: list[int] = [0] * VERB_ACTIONS
 
         self._reset_locked(bump_episode=False)
@@ -210,6 +212,8 @@ class CombatLivePolicyEngine:
         self.clear_streak = 0
         self.clear_since_t = None
         self.loot_hold_since_t = None
+        self.loot_hold_first_t = None
+        self.loot_hold_pending_ids = set()
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
@@ -317,6 +321,8 @@ class CombatLivePolicyEngine:
             self.clear_streak = 0
             self.clear_since_t = None
             self.loot_hold_since_t = None
+            self.loot_hold_first_t = None
+            self.loot_hold_pending_ids = set()
             return True, "player_dead", "death"
 
         raw_budget = goal.get("time_budget_rem")
@@ -324,6 +330,8 @@ class CombatLivePolicyEngine:
             self.clear_streak = 0
             self.clear_since_t = None
             self.loot_hold_since_t = None
+            self.loot_hold_first_t = None
+            self.loot_hold_pending_ids = set()
             return True, "time_budget_expired", "timeout"
 
         # Never hand off while a slurper is latched (`self_state[51]` in combat_v2!) or an imminent damaging hazard threatens Wilson!
@@ -331,7 +339,6 @@ class CombatLivePolicyEngine:
         if slurper_on_head or self._has_imminent_hazard(frame):
             self.clear_streak = 0
             self.clear_since_t = None
-            self.loot_hold_since_t = None
             return False, None, None
 
         px = float(p.get("x", 0.0) or 0.0)
@@ -435,10 +442,11 @@ class CombatLivePolicyEngine:
                     reason = "escaped_pursuit"
                     outcome = "escaped"
 
-        # combat_v2: hold handoff while reachable urgent loot or dropped gear remains (bounded 6.0s grace matching modmain.lua).
+        # combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
+        # Non-restartable 6.0s latch (hard-capped at 15.0s total) matching modmain.lua 1:1.
         if condition_clear and mode_id != GOAL_EVADE_AND_ESCAPE and res is not None:
             lmode = str(goal.get("loot_mode") or "urgent_only").strip().lower()
-            has_pending_loot = False
+            pending_ids: set[str] = set()
             for k, gid in enumerate(res.loot_guids):
                 if gid is None:
                     continue
@@ -446,7 +454,7 @@ class CombatLivePolicyEngine:
                 high_prio = (
                     (lkind == LOOT_DROPPED_GEAR)
                     or (lmode != "none" and res.loot_urgent[k])
-                    or (lmode == "wanted" and res.loot_wanted[k])
+                    or (lmode in ("wanted", "all_drops") and res.loot_wanted[k])
                 )
                 if not high_prio:
                     continue
@@ -456,20 +464,25 @@ class CombatLivePolicyEngine:
                 in_fire = obs[b + 10] > 0.5
                 inv_free = obs[SELF_OFFSET + 66] > 0.0
                 if (not in_fire) and (can_pickup_now or (dist_u <= 12.0 and inv_free)):
-                    has_pending_loot = True
-                    break
-            if has_pending_loot:
+                    pending_ids.add(gid)
+            if pending_ids:
                 now_t = sim_t if sim_t is not None else float(self.episode_steps) * 0.1
                 if self.loot_hold_since_t is None:
                     self.loot_hold_since_t = now_t
-                if (now_t - self.loot_hold_since_t) < 6.0:
+                    if self.loot_hold_first_t is None:
+                        self.loot_hold_first_t = now_t
+                    self.loot_hold_pending_ids = set(pending_ids)
+                elif pending_ids < self.loot_hold_pending_ids and (now_t - (self.loot_hold_first_t or now_t)) < 15.0:
+                    # Strictly collected one of the pending items: allow a fresh 6.0s slice within the 15.0s total cap.
+                    self.loot_hold_since_t = now_t
+                    self.loot_hold_pending_ids = set(pending_ids)
+                else:
+                    self.loot_hold_pending_ids |= pending_ids
+                total_ok = (now_t - (self.loot_hold_first_t or now_t)) < 15.0
+                if (now_t - self.loot_hold_since_t) < 6.0 and total_ok:
                     self.clear_streak = 0
                     self.clear_since_t = None
                     return False, None, None
-            else:
-                self.loot_hold_since_t = None
-        else:
-            self.loot_hold_since_t = None
 
         if condition_clear:
             self.clear_streak += 1

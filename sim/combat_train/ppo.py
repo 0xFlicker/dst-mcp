@@ -275,6 +275,8 @@ class HwmMilestoneTracker:
         hit_detected: np.ndarray,
         cfg: CombatRewardConfig,
         verbs: Optional[np.ndarray] = None,
+        step_hits_delta: Optional[np.ndarray] = None,
+        step_kills_delta: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         N = pre_obs.shape[0]
         if N != self.num_envs:
@@ -310,7 +312,10 @@ class HwmMilestoneTracker:
         if np.any(first_step):
             self.init_mob_cnt[first_step] = pre_cnt[first_step]
         self.seen_multi_beefalo |= (pre_beef_cnt >= 2) | (post_beef_cnt >= 2)
-        self.hits_taken_ep += hit_detected.astype(np.int32)
+        if step_hits_delta is not None:
+            self.hits_taken_ep += np.maximum(0, step_hits_delta.astype(np.int32))
+        else:
+            self.hits_taken_ep += hit_detected.astype(np.int32)
 
         # 1. Beefalo Herd-Split HWM milestones (only when >=2 beefalo have been observed this episode)
         beef_envs = np.flatnonzero(self.seen_multi_beefalo & (~is_done))
@@ -369,13 +374,16 @@ class HwmMilestoneTracker:
         # 2. Clean First-Kill HWM milestone on multi-mob non-escape episodes
         if cfg.clean_first_kill_bonus > 0.0:
             not_escape = pre_obs[:, GOAL_OFFSET + GOAL_EVADE_AND_ESCAPE] < 0.5
+            if step_kills_delta is not None:
+                kill_occurred = step_kills_delta.astype(np.int32) > 0
+            else:
+                kill_occurred = (post_cnt < pre_cnt) & (rust_rewards >= 0.45)
             fk_cand = (
                 (~is_done)
                 & not_escape
                 & (~self.paid_first_kill)
                 & (self.init_mob_cnt >= 2)
-                & (post_cnt < pre_cnt)
-                & (rust_rewards >= 0.45)
+                & kill_occurred
                 & (self.hits_taken_ep <= 2)
             )
             if np.any(fk_cand):
@@ -497,6 +505,20 @@ def unbury_utility_verbs(
     }
 
 
+def _infer_head_armor_max_dur(head_abs: np.ndarray) -> np.ndarray:
+    """Infer Build 768999 head armor max durability from observed absorption (`ruinshat` 840, `slurtlehat` 525, `footballhat` 315)."""
+    return np.where(head_abs >= 0.89, 840.0, np.where(head_abs >= 0.85, 525.0, 315.0)).astype(np.float32)
+
+
+def _infer_body_armor_max_dur(body_abs: np.ndarray) -> np.ndarray:
+    """Infer Build 768999 body armor max durability from observed absorption (`armormarble` 735, `armorruins` 1260, `armorgrass` 157.5, `armorwood` 315)."""
+    return np.where(
+        body_abs >= 0.94,
+        735.0,
+        np.where(body_abs >= 0.89, 1260.0, np.where((body_abs > 0.01) & (body_abs <= 0.65), 157.5, 315.0)),
+    ).astype(np.float32)
+
+
 def compute_combat_shaping(
     pre_obs: np.ndarray,
     post_obs: np.ndarray,
@@ -507,6 +529,10 @@ def compute_combat_shaping(
     done_infos: list[dict[str, Any]],
     cfg: CombatRewardConfig,
     hwm_tracker: Optional[HwmMilestoneTracker] = None,
+    step_hits_delta: Optional[np.ndarray] = None,
+    step_kills_delta: Optional[np.ndarray] = None,
+    step_armor_loss: Optional[np.ndarray] = None,
+    craft_steps_pre: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compute anti-reward-hacking outcome-dominant shaped rewards `[N]` from client-visible obs & infos."""
     N = pre_obs.shape[0]
@@ -520,21 +546,44 @@ def compute_combat_shaping(
     hp_gained = np.where(is_done, 0.0, np.maximum(0.0, post_hp - pre_hp))
     rew += (cfg.hp_heal_coef * hp_gained - cfg.hp_loss_coef * hp_lost).astype(np.float32)
 
-    # Detect actual combat hits strictly from client-visible HP drops (>= 1.5 HP excludes starvation 0.125/step)
-    hit_detected = (~is_done) & (hp_lost >= 1.5)
-    if cfg.hit_taken_pen > 0.0:
-        rew -= np.where(hit_detected, cfg.hit_taken_pen, 0.0).astype(np.float32)
+    # Actual combat hits: prefer exact per-step `info.hits_taken` delta when provided; otherwise detect
+    # HP drop >= 0.8 (catches 20-dmg 95% marble armor = 1.0 HP hits while excluding 0.125 HP starvation)
+    # OR armor durability percentage drop while keeping same armor tier.
+    pre_head_abs = pre_obs[:, SELF_OFFSET + 42]
+    post_head_abs = post_obs[:, SELF_OFFSET + 42]
+    pre_head_pct = pre_obs[:, SELF_OFFSET + 43]
+    post_head_pct = post_obs[:, SELF_OFFSET + 43]
+    pre_body_abs = pre_obs[:, SELF_OFFSET + 44]
+    post_body_abs = post_obs[:, SELF_OFFSET + 44]
+    pre_body_pct = pre_obs[:, SELF_OFFSET + 45]
+    post_body_pct = post_obs[:, SELF_OFFSET + 45]
+
+    same_head = ((pre_head_abs > 0.01) | (pre_head_pct > 0.01)) & ((np.abs(post_head_abs - pre_head_abs) < 0.02) | (post_head_pct <= 1e-4))
+    same_body = ((pre_body_abs > 0.01) | (pre_body_pct > 0.01)) & ((np.abs(post_body_abs - pre_body_abs) < 0.02) | (post_body_pct <= 1e-4))
+    head_pct_drop = np.where((~is_done) & same_head, np.maximum(0.0, pre_head_pct - post_head_pct), 0.0)
+    body_pct_drop = np.where((~is_done) & same_body, np.maximum(0.0, pre_body_pct - post_body_pct), 0.0)
+
+    if step_hits_delta is not None:
+        hits_n = np.maximum(0, step_hits_delta.astype(np.int32))
+        hit_detected = hits_n > 0
+        if cfg.hit_taken_pen > 0.0:
+            rew -= (cfg.hit_taken_pen * hits_n).astype(np.float32)
+    else:
+        hit_detected = (~is_done) & ((hp_lost >= 0.8) | (head_pct_drop > 0.005) | (body_pct_drop > 0.005))
+        if cfg.hit_taken_pen > 0.0:
+            rew -= np.where(hit_detected, cfg.hit_taken_pen, 0.0).astype(np.float32)
+
     if cfg.armor_loss_coef > 0.0:
-        # Only count armor durability drop on hit steps (`combat_v2`: head_dur=43, body_dur=45)
-        pre_head_dur = pre_obs[:, SELF_OFFSET + 43] * 315.0
-        post_head_dur = post_obs[:, SELF_OFFSET + 43] * 315.0
-        pre_body_dur = pre_obs[:, SELF_OFFSET + 45] * 315.0
-        post_body_dur = post_obs[:, SELF_OFFSET + 45] * 315.0
-        armor_drop = np.where(
-            hit_detected,
-            np.maximum(0.0, pre_head_dur - post_head_dur) + np.maximum(0.0, pre_body_dur - post_body_dur),
-            0.0,
-        )
+        if step_armor_loss is not None:
+            armor_drop = np.maximum(0.0, step_armor_loss.astype(np.float32))
+        else:
+            head_max_dur = _infer_head_armor_max_dur(pre_head_abs)
+            body_max_dur = _infer_body_armor_max_dur(pre_body_abs)
+            armor_drop = np.where(
+                hit_detected,
+                head_pct_drop * head_max_dur + body_pct_drop * body_max_dur,
+                0.0,
+            )
         rew -= (cfg.armor_loss_coef * armor_drop).astype(np.float32)
 
     # 2. Fire-weapon-on-slurtle / snurtle safety, light-weapon discipline & selective-target guard (`combat_v2`)
@@ -755,11 +804,14 @@ def compute_combat_shaping(
         in_daylight = (pre_obs[:, SELF_OFFSET + 19] < 0.5) & (pre_obs[:, SELF_OFFSET + 16] > 0.5)
         over_torch = (verbs == V_CRAFT_TORCH) & ((pre_obs[:, SELF_OFFSET + 55] * 4.0 >= 1.5) | in_daylight)
         day_toss_torch = (verbs == V_TOSS_TORCH) & in_daylight
-        over_armor = (verbs == V_CRAFT_ARMOR) & (pre_obs[:, SELF_OFFSET + 47] * 4.0 >= 2.5) & (pre_obs[:, SELF_OFFSET + 49] * 4.0 >= 2.5)
+        over_armor = (verbs == V_CRAFT_ARMOR) & (
+            (pre_obs[:, SELF_OFFSET + 47] * 4.0 >= 2.5) | (pre_obs[:, SELF_OFFSET + 49] * 4.0 >= 2.5)
+        )
         over_wpn = (verbs == V_CRAFT_WEAPON) & (pre_obs[:, SELF_OFFSET + 39] * 4.0 >= 2.5) & (pre_obs[:, SELF_OFFSET + 32] * 50.0 > 10.0)
         rew -= np.where(over_torch | day_toss_torch | over_armor | over_wpn, cfg.overcraft_pen, 0.0).astype(np.float32)
 
-    # 4b. Anti-craft-cancel-loop guard (voluntary walk-cancel of in-progress craft with zero item gain)
+    # 4b. Anti-craft-cancel-loop guard (voluntary early walk-cancel of in-progress craft; exempts completed
+    # intermediate `rope` crafts in `sid=68` which run to full 30t / >=9 policy steps or unlock gear recipes!)
     if cfg.craft_cancel_pen > 0.0:
         pre_crafting = pre_obs[:, SELF_OFFSET + 13] > 0.5
         post_crafting = post_obs[:, SELF_OFFSET + 13] > 0.5
@@ -772,9 +824,23 @@ def compute_combat_shaping(
             | (post_obs[:, SELF_OFFSET + 43] > pre_obs[:, SELF_OFFSET + 43] + 0.1)
             | (post_obs[:, SELF_OFFSET + 45] > pre_obs[:, SELF_OFFSET + 45] + 0.1)
             | (post_obs[:, SELF_OFFSET + 31] > pre_obs[:, SELF_OFFSET + 31] + 0.1)
+            | (post_obs[:, SELF_OFFSET + 63] > pre_obs[:, SELF_OFFSET + 63] + 0.5)
+            | (post_obs[:, SELF_OFFSET + 64] > pre_obs[:, SELF_OFFSET + 64] + 0.5)
+            | (post_obs[:, SELF_OFFSET + 65] > pre_obs[:, SELF_OFFSET + 65] + 0.5)
+        )
+        completed_full_craft = (
+            (craft_steps_pre >= 9)
+            if craft_steps_pre is not None
+            else np.zeros((N,), dtype=bool)
         )
         craft_aborted = (
-            (~is_done) & pre_crafting & (~post_crafting) & (~hit_detected) & (~post_flinch) & (~item_gained)
+            (~is_done)
+            & pre_crafting
+            & (~post_crafting)
+            & (~hit_detected)
+            & (~post_flinch)
+            & (~item_gained)
+            & (~completed_full_craft)
         )
         rew -= np.where(craft_aborted, cfg.craft_cancel_pen, 0.0).astype(np.float32)
 
@@ -814,7 +880,17 @@ def compute_combat_shaping(
 
     # 5b. 100% client-visible once-per-episode HWM milestones
     if hwm_tracker is not None:
-        rew += hwm_tracker.step(pre_obs, post_obs, rust_rew, dones, hit_detected, cfg, verbs=verbs)
+        rew += hwm_tracker.step(
+            pre_obs,
+            post_obs,
+            rust_rew,
+            dones,
+            hit_detected,
+            cfg,
+            verbs=verbs,
+            step_hits_delta=step_hits_delta,
+            step_kills_delta=step_kills_delta,
+        )
 
     # 6. Outcome-dominant terminal reward & sharp low-hit quality bonus
     for info in done_infos:
@@ -1081,7 +1157,9 @@ def train_ppo(
     ref_model: Optional[CombatActorCritic] = None
     start_update = 0
     global_steps = 0
-    best_score = (-1.0, -1e9)  # (val_win_rate, -val_avg_hits)
+    best_stage = curriculum.current_stage
+    best_score_by_stage: dict[int, tuple[float, float]] = {}
+    best_score = (-1.0, -1e9)  # (val_win_rate, -val_avg_hits) for `best_stage`
 
     if resume_ckpt is not None:
         model, _, ts = load_checkpoint_with_training_state(resume_ckpt, device=device, require_full=True)
@@ -1094,9 +1172,15 @@ def train_ppo(
         if isinstance(ts.get("ema_clean"), dict):
             curriculum.ema_clean = {int(k): float(v) for k, v in ts["ema_clean"].items()}
         curriculum._recompute_weights()
+        best_stage = int(ts.get("best_stage", curriculum.current_stage))
+        if isinstance(ts.get("best_score_by_stage"), dict):
+            for sk, sv in ts["best_score_by_stage"].items():
+                if isinstance(sv, (list, tuple)) and len(sv) == 2:
+                    best_score_by_stage[int(sk)] = (float(sv[0]), float(sv[1]))
         saved_best = ts.get("best_score")
         if isinstance(saved_best, (list, tuple)) and len(saved_best) == 2:
             best_score = (float(saved_best[0]), float(saved_best[1]))
+            best_score_by_stage.setdefault(best_stage, best_score)
         # #219 P1-3 fix: restore frozen KL reference policy across --resume!
         if kl_init_coef > 0.0:
             ref_model = copy.deepcopy(model).to(device)
@@ -1187,6 +1271,11 @@ def train_ppo(
         hidden = model.init_hidden(num_envs, device)
         prev_done_np = np.zeros((num_envs,), dtype=np.float32)
         hwm_tracker = HwmMilestoneTracker(num_envs)
+        prev_hits_ep = np.zeros((num_envs,), dtype=np.int32)
+        prev_kills_ep = np.zeros((num_envs,), dtype=np.int32)
+        prev_armor_lost_ep = np.zeros((num_envs,), dtype=np.float32)
+        craft_steps_ep = np.zeros((num_envs,), dtype=np.int32)
+        has_step_counters = hasattr(env, "step_info_arrays")
 
         for upd in range(start_update + 1, num_updates + 1):
             frac = (upd - 1) / max(1, num_updates - 1)
@@ -1260,10 +1349,24 @@ def train_ppo(
                 acts_cpu = torch.stack((m_act, v_act), dim=0).to(dtype=torch.uint8).cpu().numpy()
                 m_np, v_np = acts_cpu[0], acts_cpu[1]
                 pre_obs_copy = obs_np.copy()
+                craft_steps_ep = np.where(pre_obs_copy[:, SELF_OFFSET + 13] > 0.5, craft_steps_ep + 1, 0)
 
                 obs_np, mm_np, vm_np, rust_rew_np, done_np, done_infos = env.step(
                     m_np, v_np, collect_infos=True
                 )
+                step_hits_delta: Optional[np.ndarray] = None
+                step_kills_delta: Optional[np.ndarray] = None
+                step_armor_loss: Optional[np.ndarray] = None
+                if has_step_counters:
+                    cur_hits, cur_kills, cur_armor = env.step_info_arrays()
+                    step_hits_delta = np.maximum(0, cur_hits - prev_hits_ep)
+                    step_kills_delta = np.maximum(0, cur_kills - prev_kills_ep)
+                    step_armor_loss = np.maximum(0.0, cur_armor - prev_armor_lost_ep)
+                    done_mask_b = done_np != 0
+                    prev_hits_ep = np.where(done_mask_b, 0, cur_hits)
+                    prev_kills_ep = np.where(done_mask_b, 0, cur_kills)
+                    prev_armor_lost_ep = np.where(done_mask_b, 0.0, cur_armor)
+
                 shaped_rew_np = compute_combat_shaping(
                     pre_obs_copy,
                     obs_np,
@@ -1274,7 +1377,12 @@ def train_ppo(
                     done_infos,
                     rcfg,
                     hwm_tracker=hwm_tracker,
+                    step_hits_delta=step_hits_delta,
+                    step_kills_delta=step_kills_delta,
+                    step_armor_loss=step_armor_loss,
+                    craft_steps_pre=craft_steps_ep,
                 )
+                craft_steps_ep = np.where(done_np != 0, 0, craft_steps_ep)
 
                 b_rew[t] = torch.from_numpy(shaped_rew_np).to(device, non_blocking=True)
                 done_f = (done_np != 0).astype(np.float32)
@@ -1418,11 +1526,12 @@ def train_ppo(
 
             do_eval = (eval_every > 0) and (upd % eval_every == 0 or upd == num_updates or upd == stop_after_update)
             val_meta: dict[str, Any] = {}
+            eval_stage = curriculum.current_stage
             if do_eval:
                 eval_tiers = (
                     ("singles",)
-                    if curriculum.current_stage == 1
-                    else (("singles", "groups", "herds", "escape") if curriculum.current_stage == 2 else EVAL_TIER_NAMES)
+                    if eval_stage == 1
+                    else (("singles", "groups", "herds", "escape") if eval_stage == 2 else EVAL_TIER_NAMES)
                 )
                 val_rep = run_behavior_runner(
                     label=f"{run_name}@u{upd}",
@@ -1439,6 +1548,7 @@ def train_ppo(
                 ov = val_rep["overall"]
                 val_score = (float(ov["win_rate"]), -float(ov["avg_hits_taken"]))
                 val_meta = {
+                    "eval_stage": eval_stage,
                     "val_overall": ov,
                     "val_tiers": val_rep["tiers"],
                     "buried_verbs": val_rep["buried_verbs"],
@@ -1453,6 +1563,26 @@ def train_ppo(
                     for tn, ts in (val_rep.get("tiers") or {}).items()
                 }
 
+                # Scope best_score per curriculum stage and stamp `eval_stage` BEFORE advancing!
+                prev_stage_best = best_score_by_stage.get(eval_stage, (-1.0, -1e9))
+                improved_stage = val_score > prev_stage_best
+                if improved_stage:
+                    best_score_by_stage[eval_stage] = val_score
+                if eval_stage > best_stage or (eval_stage == best_stage and improved_stage):
+                    best_stage = eval_stage
+                    best_score = best_score_by_stage[eval_stage]
+                    save_checkpoint(
+                        best_ckpt,
+                        model,
+                        metadata={
+                            "run_name": run_name,
+                            "update": upd,
+                            "global_steps": global_steps,
+                            "stage": eval_stage,
+                            **val_meta,
+                        },
+                    )
+
                 stage_changed, new_stage = curriculum.update_from_val_report(val_rep)
                 if stage_changed:
                     print(
@@ -1462,20 +1592,6 @@ def train_ppo(
                 if hasattr(env, "set_config"):
                     env.set_config(curriculum.make_sim_config())
 
-                if val_score > best_score:
-                    best_score = val_score
-                    save_checkpoint(
-                        best_ckpt,
-                        model,
-                        metadata={
-                            "run_name": run_name,
-                            "update": upd,
-                            "global_steps": global_steps,
-                            "stage": curriculum.current_stage,
-                            **val_meta,
-                        },
-                    )
-
             training_state: dict[str, Any] = {
                 "update": upd,
                 "global_steps": global_steps,
@@ -1483,7 +1599,9 @@ def train_ppo(
                 "ema_win": {str(k): v for k, v in curriculum.ema_win.items()},
                 "ema_clean": {str(k): v for k, v in curriculum.ema_clean.items()},
                 "scenario_weights": curriculum.scenario_weights,
+                "best_stage": best_stage,
                 "best_score": list(best_score),
+                "best_score_by_stage": {str(k): list(v) for k, v in best_score_by_stage.items()},
                 "optimizer": optimizer.state_dict(),
             }
             if ref_model is not None:
@@ -1495,7 +1613,8 @@ def train_ppo(
                     "run_name": run_name,
                     "update": upd,
                     "global_steps": global_steps,
-                    "stage": curriculum.current_stage,
+                    "stage": eval_stage if do_eval else curriculum.current_stage,
+                    "next_stage": curriculum.current_stage,
                     **val_meta,
                 },
                 training_state=training_state,

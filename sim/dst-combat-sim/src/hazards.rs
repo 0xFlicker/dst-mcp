@@ -170,6 +170,11 @@ pub enum LootItem {
     PurpleGem,
     NightmareFuel,
     Houndstooth,
+    RedGem,
+    BlueGem,
+    ManrabbitTail,
+    BeardHair,
+    SlurperPelt,
     LightBulb,
     WormLight,
     Carrot,
@@ -251,6 +256,11 @@ impl LootItem {
             Self::PurpleGem => "purplegem",
             Self::NightmareFuel => "nightmarefuel",
             Self::Houndstooth => "houndstooth",
+            Self::RedGem => "redgem",
+            Self::BlueGem => "bluegem",
+            Self::ManrabbitTail => "manrabbit_tail",
+            Self::BeardHair => "beardhair",
+            Self::SlurperPelt => "slurper_pelt",
             Self::LightBulb => "lightbulb",
             Self::WormLight => "wormlight",
             Self::Carrot => "carrot",
@@ -276,6 +286,9 @@ pub struct GroundLoot {
     pub item: LootItem,
     pub is_urgent: bool,
     pub is_wanted: bool,
+    /// `rev 9` (`P0-1`): `false` on voluntarily self-dropped gear (e.g. backpack dropped by
+    /// `equip_best_body_armor()`) so re-equipping it NEVER pays repeatable `+3.0` urgent reward!
+    pub reward_eligible: bool,
     pub edible_by_mobs: bool,
     pub age_secs: f32,
     pub alive: bool,
@@ -532,6 +545,31 @@ impl HazardWorld {
             item: loot_item,
             is_urgent,
             is_wanted: true,
+            reward_eligible: true,
+            edible_by_mobs: edible,
+            age_secs: 0.0,
+            alive: true,
+        });
+        id
+    }
+
+    /// `rev 9` (`P0-1`): Spawn a voluntarily self-dropped gear item (e.g. `Backpack` dropped by
+    /// `equip_best_body_armor()` or displaced armor from picking up a backpack when inv is full).
+    /// Remains legal to pick up via `PICKUP_LOOT` (`LootKind::DroppedGear`), but `is_urgent = false`,
+    /// `is_wanted = false`, `reward_eligible = false` so swapping cannot farm `+3.0` loot reward!
+    pub fn spawn_voluntary_dropped_gear(&mut self, x: f32, z: f32, item: GearItem) -> u32 {
+        let loot_item = LootItem::Gear(item);
+        let edible = loot_item.is_edible_by_mobs();
+        let id = self.alloc_id();
+        self.loot.push(GroundLoot {
+            id,
+            x,
+            z,
+            kind: LootKind::DroppedGear,
+            item: loot_item,
+            is_urgent: false,
+            is_wanted: false,
+            reward_eligible: false,
             edible_by_mobs: edible,
             age_secs: 0.0,
             alive: true,
@@ -559,6 +597,7 @@ impl HazardWorld {
             item,
             is_urgent,
             is_wanted: is_wanted || is_urgent,
+            reward_eligible: true,
             edible_by_mobs: edible,
             age_secs: 0.0,
             alive: true,
@@ -697,10 +736,12 @@ impl HazardWorld {
             .position(|g| g.alive && g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
         {
             let g = self.loot.remove(i);
-            if g.is_urgent {
-                self.urgent_loot_collected = self.urgent_loot_collected.saturating_add(1);
-            } else if g.is_wanted {
-                self.wanted_loot_collected = self.wanted_loot_collected.saturating_add(1);
+            if g.reward_eligible {
+                if g.is_urgent {
+                    self.urgent_loot_collected = self.urgent_loot_collected.saturating_add(1);
+                } else if g.is_wanted {
+                    self.wanted_loot_collected = self.wanted_loot_collected.saturating_add(1);
+                }
             }
             return Some(g);
         }

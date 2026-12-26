@@ -649,6 +649,39 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         res3 = tracker.extract_frame(fr3)
         self.assertAlmostEqual(float(res3.obs[SELF_OFFSET + 35]), 20.0 / 60.0, places=4)
 
+        # P0-3 / P1 parity regressions (#264):
+        # 1) Lua `pct` key < 0.20 spoiled heals strictly excluded from verbs 14/15
+        self.assertEqual(
+            count_heal_items([{"prefab": "trailmix", "count": 2, "pct": 0.15}, {"prefab": "perogies", "count": 1, "pct": 0.19}]),
+            (0, 0),
+        )
+        # 2) Road + Web: web overrides road (0.60, NOT 1.30 * 0.60 = 0.78)
+        fr_rw = self._base_frame(sim_t=10.3)
+        fr_rw["p"]["hands"] = "axe"
+        fr_rw["p"]["body"] = "armorwood"
+        fr_rw["p"]["on_road"] = True
+        fr_rw["p"]["on_web"] = True
+        res_rw = tracker.extract_frame(fr_rw)
+        self.assertAlmostEqual(float(res_rw.obs[SELF_OFFSET + 7]), 0.60, places=4)
+        # 3) Verb 2 (EQUIP_SPEED_ITEM): supports both `ruins_bat` (1.10x) & `cane` (1.25x) strictly > cur_speed + 0.01
+        fr_spd = self._base_frame(sim_t=10.4)
+        fr_spd["p"]["hands"] = "axe"
+        fr_spd["p"]["inv"]["items"] = [{"prefab": "ruins_bat", "count": 1, "pct": 0.9}]
+        self.assertEqual(int(tracker.extract_frame(fr_spd).verb_mask[V_EQUIP_SPEED_ITEM]), 1)
+        fr_spd["p"]["hands"] = "ruins_bat"
+        fr_spd["p"]["inv"]["items"] = []
+        self.assertEqual(int(tracker.extract_frame(fr_spd).verb_mask[V_EQUIP_SPEED_ITEM]), 0)
+        fr_spd["p"]["inv"]["items"] = [{"prefab": "cane", "count": 1, "pct": 1.0}]
+        self.assertEqual(int(tracker.extract_frame(fr_spd).verb_mask[V_EQUIP_SPEED_ITEM]), 1)
+        # 4) Verbs 3/4: require best_spare.pct > cur.pct + 0.15 when same absorb & cur.pct < 0.25
+        fr_arm = self._base_frame(sim_t=10.5)
+        fr_arm["p"]["head"] = "footballhat"
+        fr_arm["p"]["head_pct"] = 0.20
+        fr_arm["p"]["inv"]["items"] = [{"prefab": "footballhat", "count": 1, "pct": 0.30}]
+        self.assertEqual(int(tracker.extract_frame(fr_arm).verb_mask[V_EQUIP_BEST_HEAD_ARMOR]), 0)
+        fr_arm["p"]["inv"]["items"] = [{"prefab": "footballhat", "count": 1, "pct": 0.50}]
+        self.assertEqual(int(tracker.extract_frame(fr_arm).verb_mask[V_EQUIP_BEST_HEAD_ARMOR]), 1)
+
     def test_frankenpig_panflute_immunity_and_susceptible_contrast(self) -> None:
         tracker = CombatFrameObsTracker()
         fr = self._base_frame(
@@ -959,19 +992,18 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         # 1: EQUIP_BEST_WEAPON (1) + !busy -> causal (1)
         # 2: ATTACK_SLOT_0 (20) + !busy -> non-causal (0)
         # 3: DROP_LANTERN (8) + !busy -> non-causal (0)
-        # 4: NONE + busy (non-craft) -> non-causal (0)
-        # 5: NONE + busy + crafting (build_loop dodge abort) -> causal (1)
+        # 4: NONE + busy (P0-2: remains causal under ~200ms RTT!) -> causal (1)
+        # 5: NONE + flinching (P0-2: remains causal under ~200ms RTT!) -> causal (1)
         # 6: V_TOSS_TORCH (10) + !busy -> causal (1)
         # 7: PICKUP_LOOT_0 (36) + !busy -> non-causal (0)
         obs[4, SELF_OFFSET + 9] = 1.0
-        obs[5, SELF_OFFSET + 9] = 1.0
-        obs[5, SELF_OFFSET + 13] = 1.0
+        obs[5, SELF_OFFSET + 12] = 1.0
         verbs = torch.tensor(
             [0, V_EQUIP_BEST_WEAPON, ATTACK_SLOT_OFFSET, V_DROP_LANTERN, 0, 0, V_TOSS_TORCH, LOOT_SLOT_OFFSET],
             dtype=torch.long,
         )
         cm = compute_move_causal_mask(obs, verbs)
-        self.assertEqual(cm.tolist(), [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0])
+        self.assertEqual(cm.tolist(), [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0])
 
         model = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1).eval()
         o_seq = obs.unsqueeze(0)
@@ -979,15 +1011,15 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         mm_seq = torch.ones((1, 8, MOVE_ACTIONS), dtype=torch.uint8)
         vm_seq = torch.ones((1, 8, VERB_ACTIONS), dtype=torch.uint8)
         ma1 = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
-        ma2 = torch.tensor([[1, 2, 9, 10, 11, 6, 7, 12]], dtype=torch.long)
+        ma2 = torch.tensor([[1, 2, 9, 10, 5, 6, 7, 12]], dtype=torch.long)
         va = verbs.unsqueeze(0)
         with torch.no_grad():
             lp1, em1, _, _, _, _ = model.evaluate_sequences(o_seq, pd_seq, mm_seq, vm_seq, ma1, va, None)
             lp2, em2, _, _, _, _ = model.evaluate_sequences(o_seq, pd_seq, mm_seq, vm_seq, ma2, va, None)
         self.assertTrue(torch.allclose(lp1, lp2, atol=1e-6))
-        for idx_nc in (2, 3, 4, 7):
+        for idx_nc in (2, 3, 7):
             self.assertEqual(float(em1[0, idx_nc].item()), 0.0)
-        for idx_c in (0, 1, 5, 6):
+        for idx_c in (0, 1, 4, 5, 6):
             self.assertGreater(float(em1[0, idx_c].item()), 0.0)
 
         rcfg = CombatRewardConfig()
@@ -1118,6 +1150,59 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         )
         self.assertAlmostEqual(float(b1[0]), rcfg.beefalo_split_m1_bonus, places=5)
         self.assertAlmostEqual(float(b1[1]), rcfg.clean_first_kill_bonus, places=5)
+
+        # #264 P1 regressions:
+        # (a) exact `step_kills_delta=0` prevents false-fire on loot pickup (+3.0) + mob exiting 32u!
+        trk2 = HwmMilestoneTracker(1)
+        b_no_kill = trk2.step(
+            o_pre[1:2],
+            o_post[1:2],
+            np.array([3.0], dtype=np.float32),
+            np.zeros(1, dtype=np.uint8),
+            np.zeros(1, dtype=bool),
+            rcfg,
+            step_kills_delta=np.array([0], dtype=np.int32),
+        )
+        self.assertEqual(float(b_no_kill[0]), 0.0)
+        # (b) 20-dmg marble hit (1.0 HP loss) detected + marble 735 max dur used (not 315)
+        pre_m = np.zeros((3, OBS_DIM), dtype=np.float32)
+        post_m = np.zeros((3, OBS_DIM), dtype=np.float32)
+        pre_m[:, SELF_OFFSET + 0] = 1.0
+        post_m[:, SELF_OFFSET + 0] = 1.0
+        post_m[0, SELF_OFFSET + 0] = 149.0 / 150.0  # 1.0 HP loss under 95% marble armor!
+        pre_m[0, SELF_OFFSET + 44] = 0.95
+        post_m[0, SELF_OFFSET + 44] = 0.95
+        pre_m[0, SELF_OFFSET + 45] = 1.0
+        post_m[0, SELF_OFFSET + 45] = (735.0 - 19.0) / 735.0
+        # (c) completed intermediate rope craft (craft_steps_pre=10 >= 9) exempt from craft_cancel_pen,
+        # while early abort (craft_steps_pre=3 < 9) IS penalized!
+        pre_m[1, SELF_OFFSET + 13] = 1.0
+        pre_m[2, SELF_OFFSET + 13] = 1.0
+        # (d) overcraft_pen fires on `|` (3 spare hats, 0 spare bodies)
+        pre_m[1, SELF_OFFSET + 47] = 3.0 / 4.0
+        rm = compute_combat_shaping(
+            pre_m,
+            post_m,
+            np.zeros(3, dtype=np.uint8),
+            np.array([0, V_CRAFT_ARMOR, 0], dtype=np.uint8),
+            np.zeros(3, dtype=np.float32),
+            np.zeros(3, dtype=np.uint8),
+            [],
+            rcfg,
+            craft_steps_pre=np.array([0, 10, 3], dtype=np.int32),
+        )
+        self.assertAlmostEqual(
+            float(rm[0]),
+            -(rcfg.step_penalty + 1.0 * rcfg.hp_loss_coef + 19.0 * rcfg.armor_loss_coef + rcfg.hit_taken_pen),
+            places=3,
+        )
+        self.assertAlmostEqual(float(rm[1]), -(rcfg.step_penalty + rcfg.overcraft_pen), places=4)
+        self.assertAlmostEqual(float(rm[2]), -(rcfg.step_penalty + rcfg.craft_cancel_pen), places=4)
+
+        # (e) eval.py default RTT config includes 200±40ms jitter ([160, 240])
+        from sim.combat_train.eval import _tier_sim_config
+        ecfg = _tier_sim_config("singles", "val", 200.0)
+        self.assertEqual((ecfg.rtt_mean_ms, ecfg.rtt_jitter_ms, ecfg.rtt_min_ms, ecfg.rtt_max_ms), (200.0, 40.0, 160.0, 240.0))
 
         # M3 requires active swing/attack verb!
         o_post2 = np.zeros((2, OBS_DIM), dtype=np.float32)
@@ -1285,6 +1370,81 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             assert ts2 is not None
             self.assertIn("ref_state_dict", ts2)
             self.assertTrue(torch.allclose(ts2["ref_state_dict"]["move_head.bias"], init_move_b))
+            self.assertIn("best_stage", ts2)
+            self.assertIn("best_score_by_stage", ts2)
+
+            # #264 P1: Stage-1 100% eval stamps stage=1 BEFORE advancing to Stage-2, and
+            # Stage-2 80% eval STILL updates best.pt (Stage-1 100% never blocks Stage-2)!
+            from unittest.mock import patch
+
+            fake_reports = [
+                {
+                    "overall": {"win_rate": 1.0, "avg_hits_taken": 0.2},
+                    "tiers": {"singles": {"win_rate": 1.0, "avg_hits_taken": 0.2}},
+                    "buried_verbs": [],
+                },
+                {
+                    "overall": {"win_rate": 0.80, "avg_hits_taken": 1.0},
+                    "tiers": {
+                        "singles": {"win_rate": 0.90, "avg_hits_taken": 0.5},
+                        "groups": {"win_rate": 0.80, "avg_hits_taken": 1.0},
+                        "herds": {"win_rate": 0.80, "avg_hits_taken": 1.0},
+                        "escape": {"win_rate": 0.80, "avg_hits_taken": 1.0},
+                    },
+                    "buried_verbs": [],
+                },
+            ]
+            rep_iter = iter(fake_reports)
+            with patch("sim.combat_train.ppo.run_behavior_runner", side_effect=lambda *a, **kw: next(rep_iter)):
+                b_stage1 = train_ppo(
+                    "smoke_stage_best",
+                    stage="auto",
+                    hidden_dim=256,
+                    d_model=64,
+                    num_attn_layers=1,
+                    total_steps=256,
+                    num_envs=8,
+                    rollout_len=16,
+                    bptt_len=8,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds_per_tier=4,
+                    out_dir=td,
+                    device_str="cpu",
+                    env_factory=lambda cfg, n: _MockCombatVecEnv(cfg, n, max_ep_steps=8),
+                    stop_after_update=1,
+                )
+                _, meta_s1 = load_checkpoint(b_stage1, device="cpu")
+                self.assertEqual(meta_s1["stage"], 1)
+                self.assertEqual(meta_s1["eval_stage"], 1)
+                _, _, ts_s1 = load_checkpoint_with_training_state(Path(td) / "smoke_stage_best" / "latest.pt", device="cpu", require_full=True)
+                assert ts_s1 is not None
+                self.assertEqual(ts_s1["stage"], 2)  # advanced AFTER stamping eval_stage=1!
+
+                b_stage2 = train_ppo(
+                    "smoke_stage_best",
+                    stage="auto",
+                    hidden_dim=256,
+                    d_model=64,
+                    num_attn_layers=1,
+                    total_steps=256,
+                    num_envs=8,
+                    rollout_len=16,
+                    bptt_len=8,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    eval_every=1,
+                    eval_seeds_per_tier=4,
+                    out_dir=td,
+                    resume_ckpt=Path(td) / "smoke_stage_best" / "latest.pt",
+                    device_str="cpu",
+                    env_factory=lambda cfg, n: _MockCombatVecEnv(cfg, n, max_ep_steps=8),
+                    stop_after_update=2,
+                )
+                _, meta_s2 = load_checkpoint(b_stage2, device="cpu")
+                self.assertEqual(meta_s2["stage"], 2)
+                self.assertAlmostEqual(meta_s2["val_overall"]["win_rate"], 0.80, places=4)
 
             model, _ = load_checkpoint(ckpt2, device="cpu")
             rep = run_behavior_runner(

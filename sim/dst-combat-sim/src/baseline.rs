@@ -1818,6 +1818,7 @@ impl ScriptedBaseline {
                 SpeciesId::Knight | SpeciesId::KnightNightmare => prio += 120,
                 SpeciesId::Rook | SpeciesId::RookNightmare => prio -= 150,
                 SpeciesId::SpiderSpitter => prio += 90,
+                SpeciesId::Spider => prio += 85,
                 SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => prio += 50,
                 _ => {}
             }

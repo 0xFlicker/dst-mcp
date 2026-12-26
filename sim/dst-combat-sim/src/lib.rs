@@ -28,7 +28,10 @@ use config::*;
 use hazards::{HazardWorld, ProjectileKind};
 use latency::{LatencyQueue, PolicyAction, VerbAction};
 use mobs::{apply_share_target, spawn_death_loot, Mob, MobState, MobTickEvents};
-use obs::{build_action_mask, build_obs, collect_burning_mob_lights, ActionMask, ObsBuildMeta};
+use obs::{
+    build_action_mask, build_obs, collect_burning_mob_lights, is_loot_pickup_allowed, ActionMask,
+    ObsBuildMeta,
+};
 use player::{CraftKind, EatKind, GroundLantern, Player, ShortActionKind, WeaponKind};
 use rng::Rng;
 use scenarios::{build_scenario, GoalDirective, WaveSpawn};
@@ -119,6 +122,8 @@ pub struct CombatEnv {
 
     pub tick: u64,
     pub step_count: u32,
+    /// `rev 9`: post-clear loot cleanup grace timer (capped at `6.0 s = 180` ticks, matching live `loot_hold_since`).
+    pub post_clear_loot_ticks: u32,
     pub done: bool,
     pub terminal_paid: bool,
     pub outcome: Outcome,
@@ -189,6 +194,7 @@ impl CombatEnv {
             latency,
             tick: 0,
             step_count: 0,
+            post_clear_loot_ticks: 0,
             done: false,
             terminal_paid: false,
             outcome: Outcome::Ongoing,
@@ -321,6 +327,7 @@ impl CombatEnv {
         };
         mix(self.tick);
         mix(self.step_count as u64);
+        mix(self.post_clear_loot_ticks as u64);
         mix(self.done as u64);
         mix(self.outcome as u64);
         mix(self.scenario_id as u64);
@@ -691,7 +698,8 @@ impl CombatEnv {
                 .hazards
                 .peek_loot_by_id(target_guid, self.player.x, self.player.z, LOOT_INTERACT_RANGE)
                 .filter(|g| {
-                    self.player.can_pickup_loot(g)
+                    is_loot_pickup_allowed(g, &self.goal)
+                        && self.player.can_pickup_loot(g)
                         && self.player.can_see_point(&self.arena, &self.hazards, burning_lights, g.x, g.z)
                 })
                 .map(|g| (g.x, g.z))
@@ -1134,7 +1142,7 @@ impl CombatEnv {
                     } => {
                         if !self.player.torch_fuels.is_empty() {
                             let fuel = self.player.torch_fuels.remove(0);
-                            if prev_hands != WeaponKind::Torch {
+                            if prev_hands != WeaponKind::Torch || !self.player.torch_fuels.is_empty() {
                                 self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
                             }
                             self.hazards.spawn_ground_torch(
@@ -1315,6 +1323,18 @@ impl CombatEnv {
         }
 
         self.kills = self.kills.saturating_add(events.kills);
+        for (sp, mx, mz) in events.env_deaths {
+            spawn_death_loot(
+                sp,
+                mx,
+                mz,
+                self.goal.loot_mode_urgent,
+                self.goal.loot_mode_wanted,
+                &self.arena,
+                &mut self.hazards,
+                &mut self.rng,
+            );
+        }
         if events.sanity_gain > 0.0 {
             self.player.sanity = (self.player.sanity + events.sanity_gain).min(WILSON_MAX_SANITY);
             self.player.sync_insanity();
@@ -1603,7 +1623,7 @@ impl CombatEnv {
         if dmg > 0.0 {
             self.hits_landed = self.hits_landed.saturating_add(1);
             self.step_player_dmg_dealt += dmg;
-            if self.player.hands == WeaponKind::BatBat {
+            if self.player.hands == WeaponKind::BatBat && self.player.hp < WILSON_MAX_HP {
                 self.player.hp = (self.player.hp + BATBAT_HEAL_ON_HIT).min(WILSON_MAX_HP);
                 self.player.sanity = (self.player.sanity - BATBAT_SANITY_COST_ON_HIT).max(0.0);
                 self.player.sync_insanity();
@@ -2120,6 +2140,7 @@ impl CombatEnv {
                     && self.player.can_pickup_loot(g)
             });
         let loot_done = urgent_loot_done && wanted_loot_done;
+        let post_clear_grace_cap = 6 * TICK_RATE_HZ;
         match self.goal.mode {
             GoalMode::EngageTarget => {
                 // CX-02 / CX-25 (`rev 5`) / `rev 6`: attached slurper (goal OR non-goal!) MUST NOT
@@ -2132,34 +2153,50 @@ impl CombatEnv {
                     .mobs
                     .iter()
                     .any(|m| m.alive() && m.targeting_player());
-                if !any_goal_alive
+                let combat_clear = !any_goal_alive
                     && !any_targeting_bystander
                     && !self.player.slurper_on_head
                     && no_waves
-                    && no_imminent_hazard
-                    && loot_done
-                {
-                    self.done = true;
-                    self.outcome = Outcome::Won;
-                    return;
+                    && no_imminent_hazard;
+                if combat_clear {
+                    if loot_done || self.post_clear_loot_ticks >= post_clear_grace_cap {
+                        self.done = true;
+                        self.outcome = Outcome::Won;
+                        return;
+                    }
+                    self.post_clear_loot_ticks = self.post_clear_loot_ticks.saturating_add(1);
+                } else {
+                    self.post_clear_loot_ticks = 0;
                 }
             }
             GoalMode::ClearHostiles => {
                 let any_alive = self.mobs.iter().any(|m| m.alive()) || self.player.slurper_on_head;
-                if !any_alive && no_waves && no_imminent_hazard && loot_done {
-                    self.done = true;
-                    self.outcome = Outcome::Won;
-                    return;
+                let combat_clear = !any_alive && no_waves && no_imminent_hazard;
+                if combat_clear {
+                    if loot_done || self.post_clear_loot_ticks >= post_clear_grace_cap {
+                        self.done = true;
+                        self.outcome = Outcome::Won;
+                        return;
+                    }
+                    self.post_clear_loot_ticks = self.post_clear_loot_ticks.saturating_add(1);
+                } else {
+                    self.post_clear_loot_ticks = 0;
                 }
             }
             GoalMode::DefendOnly => {
                 let any_threat = self.mobs.iter().any(|m| {
                     m.alive() && (m.targeting_player() || m.is_hostile_to_player(&self.player) || m.is_goal_target)
                 }) || self.player.slurper_on_head;
-                if !any_threat && no_waves && no_imminent_hazard && self.tick >= 60 {
-                    self.done = true;
-                    self.outcome = Outcome::Won;
-                    return;
+                let combat_clear = !any_threat && no_waves && no_imminent_hazard && self.tick >= 60;
+                if combat_clear {
+                    if loot_done || self.post_clear_loot_ticks >= post_clear_grace_cap {
+                        self.done = true;
+                        self.outcome = Outcome::Won;
+                        return;
+                    }
+                    self.post_clear_loot_ticks = self.post_clear_loot_ticks.saturating_add(1);
+                } else {
+                    self.post_clear_loot_ticks = 0;
                 }
             }
             GoalMode::EvadeAndEscape => {

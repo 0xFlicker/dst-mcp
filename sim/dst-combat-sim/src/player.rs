@@ -354,7 +354,10 @@ pub struct StartingKit {
     pub perogies_cnt: u32,
     pub jerky_cnt: u32,
     pub small_jerky_cnt: u32,
+    /// Raw `meat` count (usable for Ham Bat craft & triggers bunnyman aggro — NEVER eggs!).
     pub raw_meat_or_egg_cnt: u32,
+    /// Bird/tallbird egg count (`FOODTYPE.MEAT` -> triggers bunnyman aggro, NEVER crafts Ham Bat!).
+    pub egg_cnt: u32,
     // Light consumables & crafting materials
     pub glow_cnt: u32,
     pub bulb_cnt: u32,
@@ -364,6 +367,8 @@ pub struct StartingKit {
     pub logs_cnt: u32,
     pub rope_cnt: u32,
     pub pigskin_cnt: u32,
+    pub knows_rope: bool,
+    pub knows_axe: bool,
     pub knows_footballhat: bool,
     pub knows_armorwood: bool,
     pub knows_armorgrass: bool,
@@ -419,6 +424,7 @@ impl Default for StartingKit {
             jerky_cnt: 0,
             small_jerky_cnt: 0,
             raw_meat_or_egg_cnt: 0,
+            egg_cnt: 0,
             glow_cnt: 0,
             bulb_cnt: 0,
             grass_cnt: 4,
@@ -427,6 +433,8 @@ impl Default for StartingKit {
             logs_cnt: 0,
             rope_cnt: 0,
             pigskin_cnt: 0,
+            knows_rope: true,
+            knows_axe: true,
             knows_footballhat: true,
             knows_armorwood: true,
             knows_armorgrass: true,
@@ -539,6 +547,7 @@ pub struct Player {
     pub jerky_cnt: u32,
     pub small_jerky_cnt: u32,
     pub raw_meat_or_egg_cnt: u32,
+    pub egg_cnt: u32,
     pub other_meat_cnt: u32, // monstermeat / smallmeat / froglegs / batwing (triggers bunnyman meat aggro!)
     pub carrot_cnt: u32,
     pub misc_loot_cnt: u32,
@@ -550,6 +559,8 @@ pub struct Player {
     pub logs_cnt: u32,
     pub rope_cnt: u32,
     pub pigskin_cnt: u32,
+    pub knows_rope: bool,
+    pub knows_axe: bool,
     pub knows_footballhat: bool,
     pub knows_armorwood: bool,
     pub knows_armorgrass: bool,
@@ -705,6 +716,7 @@ impl Player {
             jerky_cnt: kit.jerky_cnt,
             small_jerky_cnt: kit.small_jerky_cnt,
             raw_meat_or_egg_cnt: kit.raw_meat_or_egg_cnt,
+            egg_cnt: kit.egg_cnt,
             other_meat_cnt: 0,
             carrot_cnt: 0,
             misc_loot_cnt: 0,
@@ -716,6 +728,8 @@ impl Player {
             logs_cnt: kit.logs_cnt,
             rope_cnt: kit.rope_cnt,
             pigskin_cnt: kit.pigskin_cnt,
+            knows_rope: kit.knows_rope,
+            knows_axe: kit.knows_axe,
             knows_footballhat: kit.knows_footballhat,
             knows_armorwood: kit.knows_armorwood,
             knows_armorgrass: kit.knows_armorgrass,
@@ -936,9 +950,9 @@ impl Player {
         match self.head_armor {
             None => true,
             Some(cur) => {
-                best.kind.absorb() > cur.kind.absorb() + 1e-3
-                    || (cur.pct() < 0.25
-                        && best.kind.absorb() >= cur.kind.absorb() - 1e-3
+                best.kind.absorb() > cur.kind.absorb() + 0.01
+                    || (best.kind.absorb() >= cur.kind.absorb() - 0.01
+                        && cur.pct() < 0.25
                         && best.pct() > cur.pct() + 0.15)
             }
         }
@@ -960,9 +974,9 @@ impl Player {
         match self.body_armor {
             None => true,
             Some(cur) => {
-                best.kind.absorb() > cur.kind.absorb() + 1e-3
-                    || (cur.pct() < 0.25
-                        && best.kind.absorb() >= cur.kind.absorb() - 1e-3
+                best.kind.absorb() > cur.kind.absorb() + 0.01
+                    || (best.kind.absorb() >= cur.kind.absorb() - 0.01
+                        && cur.pct() < 0.25
                         && best.pct() > cur.pct() + 0.15)
             }
         }
@@ -989,7 +1003,7 @@ impl Player {
         self.exit_swing();
         if self.wearing_backpack {
             self.wearing_backpack = false;
-            hazards.spawn_dropped_gear(self.x, self.z, GearItem::Backpack);
+            hazards.spawn_voluntary_dropped_gear(self.x, self.z, GearItem::Backpack);
         }
         if let Some(new_piece) = self.pop_best_spare_body() {
             if let Some(old_piece) = self.body_armor.replace(new_piece) {
@@ -1171,14 +1185,42 @@ impl Player {
     }
 
     #[inline]
+    pub fn has_ruins_bat_owned(&self) -> bool {
+        self.ruins_bat_uses > 0.0
+            || self
+                .spare_weapons
+                .iter()
+                .any(|&(k, u)| k == WeaponKind::RuinsBat && u > 0.0)
+    }
+
+    #[inline]
+    pub fn has_speed_item(&self) -> bool {
+        self.has_cane || self.has_ruins_bat_owned()
+    }
+
+    #[inline]
     pub fn speed_item_mult(&self) -> f32 {
         if self.has_cane {
             CANE_SPEED_MULT
-        } else if self.ruins_bat_uses > 0.0 {
+        } else if self.has_ruins_bat_owned() {
             RUINS_BAT_SPEED_MULT
         } else {
             1.0
         }
+    }
+
+    /// `rev 9` (`P0-3`): Best owned speed item (`cane 1.25x` > `ruins_bat 1.10x`) strictly faster
+    /// than current equipped hands (`walk_speed_mult > current_hands_speed_mult + 0.01`).
+    #[inline]
+    pub fn best_speed_item(&self) -> Option<(WeaponKind, f32)> {
+        let cur_mult = self.hands.speed_mult();
+        if self.has_cane && CANE_SPEED_MULT > cur_mult + 0.01 {
+            return Some((WeaponKind::Cane, CANE_SPEED_MULT));
+        }
+        if self.has_ruins_bat_owned() && RUINS_BAT_SPEED_MULT > cur_mult + 0.01 {
+            return Some((WeaponKind::RuinsBat, RUINS_BAT_SPEED_MULT));
+        }
+        None
     }
 
     #[inline]
@@ -1196,7 +1238,7 @@ impl Player {
 
     #[inline]
     pub fn can_equip_speed_item(&self) -> bool {
-        self.has_cane && self.hands != WeaponKind::Cane
+        self.best_speed_item().is_some()
     }
 
     fn set_primary_weapon_uses(&mut self, kind: WeaponKind, uses_or_fresh: f32) {
@@ -1221,7 +1263,8 @@ impl Player {
         }
     }
 
-    /// Add a newly acquired or crafted weapon to inventory (or auto-equip if `hands == None` when `auto_equip`).
+    /// Add a newly acquired or crafted weapon to inventory (or auto-equip if `hands == None` when
+    /// `auto_equip_if_empty`, matching exact `builder.lua:749-768` even when a duplicate is stowed!).
     pub fn add_weapon(&mut self, kind: WeaponKind, uses_or_fresh: f32, auto_equip_if_empty: bool) {
         if uses_or_fresh <= 0.0 {
             return;
@@ -1234,6 +1277,12 @@ impl Player {
                 } else {
                     self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
                 }
+            } else if auto_equip_if_empty && self.hands == WeaponKind::None {
+                self.hands = WeaponKind::Cane;
+                self.spare_weapons.push((WeaponKind::Cane, 1.0));
+            } else {
+                self.spare_weapons.push((WeaponKind::Cane, 1.0));
+                self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
             }
             return;
         }
@@ -1248,8 +1297,18 @@ impl Player {
             } else {
                 self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
             }
+        } else if auto_equip_if_empty && self.hands == WeaponKind::None {
+            // Empty HANDS auto-equips the newly acquired copy; already-stowed primary stays in inv (`spare_weapons`)!
+            let old_primary = if kind == WeaponKind::Hambat {
+                self.hambat_freshness
+            } else {
+                self.weapon_uses_primary(kind)
+            };
+            self.spare_weapons.push((kind, old_primary));
+            self.set_primary_weapon_uses(kind, uses_or_fresh);
+            self.hands = kind;
         } else {
-            // Already hold/own one of this kind: stow new copy cleanly!
+            // Already hold/own one of this kind and HANDS is occupied (or !auto_equip): stow new copy!
             self.spare_weapons.push((kind, uses_or_fresh));
             self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
         }
@@ -1274,8 +1333,6 @@ impl Player {
             self.set_primary_weapon_uses(skind, suses);
             if old_primary > 0.0 {
                 self.spare_weapons.push((skind, old_primary));
-            } else {
-                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
             }
             self.hands = skind;
         } else {
@@ -1288,12 +1345,22 @@ impl Player {
     }
 
     pub fn equip_speed_item(&mut self) -> bool {
-        if !self.can_equip_speed_item() {
+        let Some((kind, _)) = self.best_speed_item() else {
             return false;
-        }
+        };
         let was_empty = self.hands == WeaponKind::None;
         self.exit_swing();
-        self.hands = WeaponKind::Cane;
+        if kind == WeaponKind::RuinsBat && self.ruins_bat_uses <= 0.0 {
+            if let Some(pos) = self
+                .spare_weapons
+                .iter()
+                .position(|&(k, u)| k == WeaponKind::RuinsBat && u > 0.0)
+            {
+                let (_, uses) = self.spare_weapons.swap_remove(pos);
+                self.ruins_bat_uses = uses;
+            }
+        }
+        self.hands = kind;
         if was_empty {
             self.inv_free_slots = (self.inv_free_slots + 1).min(15);
         }
@@ -1400,13 +1467,14 @@ impl Player {
         self.perogies_cnt + self.jerky_cnt + self.small_jerky_cnt
     }
 
-    /// True if carrying ANY `FOODTYPE.MEAT` item (Pierogi, Jerky, raw meat, monstermeat, froglegs, batwing — NOT Ham Bat!).
+    /// True if carrying ANY `FOODTYPE.MEAT` item (Pierogi, Jerky, raw meat, eggs, monstermeat, froglegs, batwing — NOT Ham Bat!).
     #[inline]
     pub fn carrying_meat(&self) -> bool {
         (self.perogies_cnt
             + self.jerky_cnt
             + self.small_jerky_cnt
             + self.raw_meat_or_egg_cnt
+            + self.egg_cnt
             + self.other_meat_cnt)
             > 0
     }
@@ -1418,14 +1486,17 @@ impl Player {
 
     #[inline]
     pub fn can_craft_head_armor(&self) -> bool {
-        self.knows_footballhat && self.pigskin_cnt >= 1 && (self.rope_cnt >= 1 || self.grass_cnt >= 3)
+        self.knows_footballhat
+            && self.pigskin_cnt >= 1
+            && (self.rope_cnt >= 1 || (self.knows_rope && self.grass_cnt >= 3))
     }
 
     #[inline]
     pub fn can_craft_armorwood(&self) -> bool {
         self.knows_armorwood
             && self.logs_cnt >= 8
-            && (self.rope_cnt >= 2 || (self.rope_cnt * 3 + self.grass_cnt) >= 6)
+            && (self.rope_cnt >= 2
+                || (self.knows_rope && (self.rope_cnt * 3 + self.grass_cnt) >= 6))
     }
 
     #[inline]
@@ -1465,7 +1536,7 @@ impl Player {
     }
 
     /// Field-craftable weapon selector (`hambat > spear > axe > pickaxe`).
-    /// Strictly excludes `ruins_bat` / `nightsword` (station-locked!).
+    /// Strictly excludes `ruins_bat` / `nightsword` (station-locked!) and excludes `egg_cnt` from Ham Bat!
     pub fn select_craft_weapon(&self) -> Option<CraftKind> {
         if self.knows_hambat
             && self.pigskin_cnt >= 1
@@ -1477,7 +1548,7 @@ impl Player {
         if self.knows_spear
             && self.twigs_cnt >= 2
             && self.flint_cnt >= 1
-            && (self.rope_cnt >= 1 || self.grass_cnt >= 3)
+            && (self.rope_cnt >= 1 || (self.knows_rope && self.grass_cnt >= 3))
         {
             return Some(if self.rope_cnt >= 1 {
                 CraftKind::Spear
@@ -1485,7 +1556,7 @@ impl Player {
                 CraftKind::RopeForWeapon
             });
         }
-        if self.twigs_cnt >= 1 && self.flint_cnt >= 1 {
+        if self.knows_axe && self.twigs_cnt >= 1 && self.flint_cnt >= 1 {
             return Some(CraftKind::Axe);
         }
         if self.twigs_cnt >= 2 && self.flint_cnt >= 2 {
@@ -1504,7 +1575,8 @@ impl Player {
         match self.select_craft_weapon() {
             Some(CraftKind::Hambat) => HAMBAT_BASE_DAMAGE,
             Some(CraftKind::Spear | CraftKind::RopeForWeapon) => SPEAR_DAMAGE,
-            Some(CraftKind::Axe | CraftKind::Pickaxe) => AXE_DAMAGE,
+            Some(CraftKind::Axe) => AXE_DAMAGE,
+            Some(CraftKind::Pickaxe) => PICKAXE_DAMAGE,
             _ => 0.0,
         }
     }
@@ -1932,7 +2004,7 @@ impl Player {
                     if self.inv_free_slots > 0 {
                         self.push_spare_body(prev);
                     } else {
-                        hazards.spawn_dropped_gear(
+                        hazards.spawn_voluntary_dropped_gear(
                             self.x,
                             self.z,
                             GearItem::Armor {
@@ -2228,6 +2300,8 @@ impl Player {
                 self.has_hambat = false;
                 if self.hands == WeaponKind::Hambat {
                     self.hands = WeaponKind::None;
+                } else {
+                    self.inv_free_slots = (self.inv_free_slots + 1).min(15);
                 }
             }
         }
@@ -2266,6 +2340,9 @@ impl Player {
                         };
                     } else if self.torch_fuels.is_empty() {
                         self.hands = WeaponKind::None;
+                    } else {
+                        // Next stowed torch promoted into HANDS frees 1 inventory slot!
+                        self.inv_free_slots = (self.inv_free_slots + 1).min(15);
                     }
                 }
             } else {
@@ -2333,22 +2410,34 @@ impl Player {
             }
             if self.craft_ticks == 0 {
                 self.craft_kind = None;
+                let free_if_zero = |cnt: u32, free: &mut u32| {
+                    if cnt == 0 {
+                        *free = (*free + 1).min(15);
+                    }
+                };
                 match ck {
                     CraftKind::Torch => {
                         if self.grass_cnt >= 2 && self.twigs_cnt >= 2 {
                             self.grass_cnt -= 2;
                             self.twigs_cnt -= 2;
+                            free_if_zero(self.grass_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
                             if self.hands == WeaponKind::None {
                                 self.torch_fuels.insert(0, TORCH_FULL_SECS);
                                 self.hands = WeaponKind::Torch;
                             } else {
                                 self.torch_fuels.push(TORCH_FULL_SECS);
+                                self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
                             }
                         }
                     }
                     CraftKind::RopeForArmor | CraftKind::RopeForWeapon => {
                         if self.grass_cnt >= 3 {
                             self.grass_cnt -= 3;
+                            free_if_zero(self.grass_cnt, &mut self.inv_free_slots);
+                            if self.rope_cnt == 0 {
+                                self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+                            }
                             self.rope_cnt += 1;
                         }
                     }
@@ -2356,6 +2445,8 @@ impl Player {
                         if self.pigskin_cnt >= 1 && self.rope_cnt >= 1 {
                             self.pigskin_cnt -= 1;
                             self.rope_cnt -= 1;
+                            free_if_zero(self.pigskin_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.rope_cnt, &mut self.inv_free_slots);
                             let piece = ArmorPiece::full(ArmorKind::FootballHat);
                             if self.head_armor.is_none() && !self.slurper_on_head {
                                 self.head_armor = Some(piece);
@@ -2368,6 +2459,8 @@ impl Player {
                         if self.logs_cnt >= 8 && self.rope_cnt >= 2 {
                             self.logs_cnt -= 8;
                             self.rope_cnt -= 2;
+                            free_if_zero(self.logs_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.rope_cnt, &mut self.inv_free_slots);
                             let piece = ArmorPiece::full(ArmorKind::ArmorWood);
                             if self.body_armor.is_none() && !self.wearing_backpack {
                                 self.body_armor = Some(piece);
@@ -2380,6 +2473,8 @@ impl Player {
                         if self.grass_cnt >= 10 && self.twigs_cnt >= 2 {
                             self.grass_cnt -= 10;
                             self.twigs_cnt -= 2;
+                            free_if_zero(self.grass_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
                             let piece = ArmorPiece::full(ArmorKind::ArmorGrass);
                             if self.body_armor.is_none() && !self.wearing_backpack {
                                 self.body_armor = Some(piece);
@@ -2393,6 +2488,9 @@ impl Player {
                             self.pigskin_cnt -= 1;
                             self.twigs_cnt -= 2;
                             self.raw_meat_or_egg_cnt -= 2;
+                            free_if_zero(self.pigskin_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.raw_meat_or_egg_cnt, &mut self.inv_free_slots);
                             self.add_weapon(WeaponKind::Hambat, 1.0, true);
                         }
                     }
@@ -2401,6 +2499,9 @@ impl Player {
                             self.twigs_cnt -= 2;
                             self.rope_cnt -= 1;
                             self.flint_cnt -= 1;
+                            free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.rope_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.flint_cnt, &mut self.inv_free_slots);
                             self.add_weapon(WeaponKind::Spear, SPEAR_USES, true);
                         }
                     }
@@ -2408,6 +2509,8 @@ impl Player {
                         if self.twigs_cnt >= 1 && self.flint_cnt >= 1 {
                             self.twigs_cnt -= 1;
                             self.flint_cnt -= 1;
+                            free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.flint_cnt, &mut self.inv_free_slots);
                             self.add_weapon(WeaponKind::Axe, AXE_USES, true);
                         }
                     }
@@ -2415,6 +2518,8 @@ impl Player {
                         if self.twigs_cnt >= 2 && self.flint_cnt >= 2 {
                             self.twigs_cnt -= 2;
                             self.flint_cnt -= 2;
+                            free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
+                            free_if_zero(self.flint_cnt, &mut self.inv_free_slots);
                             self.add_weapon(WeaponKind::Pickaxe, PICKAXE_USES, true);
                         }
                     }
@@ -2439,6 +2544,9 @@ impl Player {
                     EatKind::Glowberry => {
                         if self.glow_cnt > 0 {
                             self.glow_cnt -= 1;
+                            if self.glow_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.glow_rem = GLOWBERRY_DURATION_SECS;
                             self.hp = (self.hp + 3.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 12.5).min(WILSON_MAX_HUNGER);
@@ -2449,24 +2557,36 @@ impl Player {
                     EatKind::QuickHeal => {
                         if self.trailmix_cnt > 0 {
                             self.trailmix_cnt -= 1;
+                            if self.trailmix_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.hp = (self.hp + 30.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 12.5).min(WILSON_MAX_HUNGER);
                             self.sanity = (self.sanity + 5.0).min(WILSON_MAX_SANITY);
                             self.sync_insanity();
                         } else if self.muffin_cnt > 0 {
                             self.muffin_cnt -= 1;
+                            if self.muffin_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.hp = (self.hp + 20.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 37.5).min(WILSON_MAX_HUNGER);
                             self.sanity = (self.sanity + 5.0).min(WILSON_MAX_SANITY);
                             self.sync_insanity();
                         } else if self.blue_cap_cnt > 0 {
                             self.blue_cap_cnt -= 1;
+                            if self.blue_cap_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.hp = (self.hp + 20.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 12.5).min(WILSON_MAX_HUNGER);
                             self.sanity = (self.sanity - 15.0).max(0.0);
                             self.sync_insanity();
                         } else if self.wings_cnt > 0 {
                             self.wings_cnt -= 1;
+                            if self.wings_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.hp = (self.hp + 8.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 9.375).min(WILSON_MAX_HUNGER);
                         }
@@ -2474,18 +2594,27 @@ impl Player {
                     EatKind::MeatHeal => {
                         if self.perogies_cnt > 0 {
                             self.perogies_cnt -= 1;
+                            if self.perogies_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.hp = (self.hp + 40.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 37.5).min(WILSON_MAX_HUNGER);
                             self.sanity = (self.sanity + 5.0).min(WILSON_MAX_SANITY);
                             self.sync_insanity();
                         } else if self.jerky_cnt > 0 {
                             self.jerky_cnt -= 1;
+                            if self.jerky_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.hp = (self.hp + 20.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 25.0).min(WILSON_MAX_HUNGER);
                             self.sanity = (self.sanity + 15.0).min(WILSON_MAX_SANITY);
                             self.sync_insanity();
                         } else if self.small_jerky_cnt > 0 {
                             self.small_jerky_cnt -= 1;
+                            if self.small_jerky_cnt == 0 {
+                                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                            }
                             self.hp = (self.hp + 8.0).min(WILSON_MAX_HP);
                             self.hunger = (self.hunger + 12.5).min(WILSON_MAX_HUNGER);
                             self.sanity = (self.sanity + 10.0).min(WILSON_MAX_SANITY);
@@ -2509,6 +2638,9 @@ impl Player {
                 self.panflute_pulsed = true;
                 if self.panflute_uses > 0 {
                     self.panflute_uses -= 1;
+                    if self.panflute_uses == 0 {
+                        self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+                    }
                     panflute_pulsed_now = true;
                 }
             }

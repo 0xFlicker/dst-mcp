@@ -117,6 +117,7 @@ def _tier_sim_config(
     tier: str,
     split: str,
     rtt_ms: float,
+    rtt_jitter_ms: float = 40.0,
     scenario_id: Optional[int] = None,
 ) -> CombatSimConfig:
     stage = 1 if tier == "singles" else (2 if tier in ("groups", "herds", "escape") else 3)
@@ -126,15 +127,16 @@ def _tier_sim_config(
         if (scenario_id is None and tier_sids)
         else None
     )
+    jit = max(0.0, float(rtt_jitter_ms))
     return CombatSimConfig(
         stage=stage,
         split=split,
         auto_reset=False,
         randomize=False,
         rtt_mean_ms=rtt_ms,
-        rtt_jitter_ms=0.0,
-        rtt_min_ms=rtt_ms,
-        rtt_max_ms=rtt_ms,
+        rtt_jitter_ms=jit,
+        rtt_min_ms=max(0.0, rtt_ms - jit),
+        rtt_max_ms=rtt_ms + jit,
         scenario_id=scenario_id,
         scenario_filter=None if (scenario_id is not None or weights is not None) else tier,
         scenario_weights=weights,
@@ -148,6 +150,7 @@ def _run_tier_env(
     env_factory: Callable[[CombatSimConfig, int], Any],
     split: str,
     rtt_ms: float,
+    rtt_jitter_ms: float = 40.0,
     agent_kind: str,
     model: Optional[CombatActorCritic],
     device: torch.device,
@@ -182,7 +185,7 @@ def _run_tier_env(
     all_episodes: list[dict[str, Any]] = []
     failing_seeds: list[dict[str, Any]] = []
 
-    init_cfg = _tier_sim_config(tier, split, rtt_ms, scenario_id=chunks[0][0])
+    init_cfg = _tier_sim_config(tier, split, rtt_ms, rtt_jitter_ms=rtt_jitter_ms, scenario_id=chunks[0][0])
     with env_factory(init_cfg, batch_n) as env:
         cuda_runner = (
             CUDAGraphInferenceRunner(model, batch_size=batch_n, deterministic=True, use_bf16=use_bf16)
@@ -193,7 +196,7 @@ def _run_tier_env(
         for sid, chunk_seeds in chunks:
             n = len(chunk_seeds)
             if sid is not None and hasattr(env, "set_config"):
-                env.set_config(_tier_sim_config(tier, split, rtt_ms, scenario_id=sid))
+                env.set_config(_tier_sim_config(tier, split, rtt_ms, rtt_jitter_ms=rtt_jitter_ms, scenario_id=sid))
             obs, mm, vm = env.reset(chunk_seeds)
             alive = np.ones((n,), dtype=bool)
             episodes: list[Optional[dict[str, Any]]] = [None] * n
@@ -473,6 +476,7 @@ def export_failing_replays(
     out_dir: Path | str,
     split: str,
     rtt_ms: float,
+    rtt_jitter_ms: float = 40.0,
     agent_kind: str,
     model: Optional[CombatActorCritic],
     device: torch.device,
@@ -489,7 +493,13 @@ def export_failing_replays(
         tier = str(item["tier"])
         sd = int(item["seed"])
         sid = item.get("scenario_id")
-        cfg = _tier_sim_config(tier, split, rtt_ms, scenario_id=(int(sid) if sid is not None else None))
+        cfg = _tier_sim_config(
+            tier,
+            split,
+            rtt_ms,
+            rtt_jitter_ms=rtt_jitter_ms,
+            scenario_id=(int(sid) if sid is not None else None),
+        )
         cfg.record_replay = True
         replay_path = out_p / f"fail_{split}_{tier}_seed_{sd}.json"
         try:
@@ -537,6 +547,7 @@ def evaluate_policy(
     tiers: Sequence[str] = EVAL_TIER_NAMES,
     seeds_per_tier: int = 32,
     rtt_ms: float = 200.0,
+    rtt_jitter_ms: float = 40.0,
     deterministic: bool = True,
     action_seed: int = 12345,
     num_threads: int = 8,
@@ -549,7 +560,7 @@ def evaluate_policy(
     """Run stratified evaluation across all requested tiers and build complete structured report.
 
     When `balanced=True` (default for real Rust DLL runs), evaluates exact equal counts across
-    every scenario ID in `TIER_SCENARIO_IDS[tier]` (e.g. `4` seeds x all `40` Stage 1 scenarios = `160` eps).
+    every scenario ID in `TIER_SCENARIO_IDS[tier]` (e.g. `4` seeds x all `39` Stage 1 scenarios = `156` eps).
     """
     dev = torch.device(device)
     use_bf16 = configure_torch_fast(dev)
@@ -580,6 +591,7 @@ def evaluate_policy(
             env_factory=factory,
             split=split,
             rtt_ms=rtt_ms,
+            rtt_jitter_ms=rtt_jitter_ms,
             agent_kind=agent_kind,
             model=model,
             device=dev,
@@ -653,6 +665,7 @@ def evaluate_policy(
             out_dir=replay_out_dir,
             split=split,
             rtt_ms=rtt_ms,
+            rtt_jitter_ms=rtt_jitter_ms,
             agent_kind=agent_kind,
             model=model,
             device=dev,
@@ -666,6 +679,7 @@ def evaluate_policy(
         "agent_kind": agent_kind,
         "split": split,
         "rtt_ms": float(rtt_ms),
+        "rtt_jitter_ms": float(rtt_jitter_ms),
         "deterministic": bool(deterministic),
         "action_seed": int(action_seed),
         "obs_schema_hash": f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}",
@@ -827,6 +841,7 @@ def evaluate_six_tier_balanced(
     split: str = "val",
     singles_repeats: int = 4,
     rtt_ms: float = 200.0,
+    rtt_jitter_ms: float = 40.0,
     deterministic: bool = True,
     action_seed: int = 12345,
     num_threads: int = 8,
@@ -843,10 +858,10 @@ def evaluate_six_tier_balanced(
 
     tier_counts = {
         "singles": len(TIER_SCENARIO_IDS["singles"]) * max(1, int(singles_repeats)),
-        "groups": len(TIER_SCENARIO_IDS["groups"]) * 9,    # 144
+        "groups": len(TIER_SCENARIO_IDS["groups"]) * 9,    # 207
         "herds": len(TIER_SCENARIO_IDS["herds"]) * 52,     # 156
-        "waves": len(TIER_SCENARIO_IDS["waves"]) * 32,     # 160
-        "ruins": len(TIER_SCENARIO_IDS["ruins"]) * 22,     # 154
+        "waves": len(TIER_SCENARIO_IDS["waves"]) * 32,     # 192
+        "ruins": len(TIER_SCENARIO_IDS["ruins"]) * 22,     # 176
         "escape": len(TIER_SCENARIO_IDS["escape"]) * 78,   # 156
     }
     out: dict[str, Any] = {
@@ -854,6 +869,7 @@ def evaluate_six_tier_balanced(
         "agent_kind": agent_kind,
         "split": split,
         "rtt_ms": float(rtt_ms),
+        "rtt_jitter_ms": float(rtt_jitter_ms),
         "deterministic": bool(deterministic),
         "action_seed": int(action_seed),
         "singles_repeats": int(singles_repeats),
@@ -887,6 +903,7 @@ def evaluate_six_tier_balanced(
             tiers=(tier,),
             seeds_per_tier=tier_counts[tier],
             rtt_ms=rtt_ms,
+            rtt_jitter_ms=rtt_jitter_ms,
             deterministic=deterministic,
             action_seed=action_seed,
             num_threads=num_threads,
@@ -946,6 +963,7 @@ def main() -> None:
     parser.add_argument("--seeds-per-tier", type=int, default=32)
     parser.add_argument("--singles-repeats", type=int, default=None, help="Run balanced 6-tier eval with N repeats/single (e.g. 4 or 16)")
     parser.add_argument("--rtt", type=float, default=200.0)
+    parser.add_argument("--rtt-jitter", type=float, default=40.0)
     parser.add_argument("--standoff-probe", action="store_true", help="Also run 32-case standoff probe")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--stochastic", action="store_true")
@@ -971,6 +989,7 @@ def main() -> None:
             split=args.split,
             singles_repeats=args.singles_repeats,
             rtt_ms=args.rtt,
+            rtt_jitter_ms=args.rtt_jitter,
             deterministic=not args.stochastic,
             print_tables=True,
         )
@@ -996,6 +1015,7 @@ def main() -> None:
         tiers=args.tiers,
         seeds_per_tier=args.seeds_per_tier,
         rtt_ms=args.rtt,
+        rtt_jitter_ms=args.rtt_jitter,
         deterministic=not args.stochastic,
         replay_out_dir=args.replay_dir,
     )

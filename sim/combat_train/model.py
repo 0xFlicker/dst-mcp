@@ -145,24 +145,21 @@ def fast_masked_sample(
 
 
 def compute_move_causal_mask(obs: torch.Tensor, verb_act: torch.Tensor) -> torch.Tensor:
-    """Return float mask (`1.0` / `0.0`) identifying steps where `move_dir` is physically executed (`combat_v2`).
+    """Return float mask (`1.0` / `0.0`) identifying steps where `move_dir` is physically dispatched (`combat_v2`).
 
-    Matches `sim/dst-combat-sim/src/{lib,latency}.rs` & `mod/modmain.lua` (`0.21.0`):
+    Matches `sim/dst-combat-sim/src/{lib,latency}.rs` & `mod/modmain.lua` (`0.21.1`):
     - `move_dir` executes when `verb == 0 (NONE)`, `verb` is a `0t` instant equip/detach (`1..=7`),
       OR `verb == 10 (V_TOSS_TORCH)` where `move_dir` aims the throw (`0` = 1.5u along facing,
       `1..=16` = 4.0u along compass vector) — NOT `ATTACK_SLOT_0..15` (`20..=35`), `PICKUP_LOOT_0..7`
       (`36..=43`), or timed interact/eat/craft verbs (`8..=9, 11..=19`).
-    - Blocked while movement-locked: flinching (`obs[12]`), electrocuted/frozen (`obs[23]`), or
-      non-craft busy (`obs[9] && !obs[13]`; emergency dodges during `build_pre`/`build_loop` `obs[13]` remain causal!).
+    - Under `~200ms` (`6t`) RTT, short decision-time `obs[9]` busy (`6t` `doshortaction`) or `obs[12]`
+      flinch (`8t`) often expires before the RPC arrives so `move_dir` DOES execute; therefore we
+      gate strictly on `is_move_verb` rather than dropping gradient credit on transient locks.
     """
+    _ = obs
     v = verb_act.long()
     is_move_verb = (v == 0) | ((v >= 1) & (v <= 7)) | (v == V_TOSS_TORCH)
-    not_locked = (
-        ((obs[..., SELF_OFFSET + 9] < 0.5) | (obs[..., SELF_OFFSET + 13] > 0.5))
-        & (obs[..., SELF_OFFSET + 12] < 0.5)
-        & (obs[..., SELF_OFFSET + 23] < 0.5)
-    )
-    return (is_move_verb & not_locked).to(dtype=torch.float32)
+    return is_move_verb.to(dtype=torch.float32)
 
 
 def fast_masked_eval(

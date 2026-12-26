@@ -44,9 +44,11 @@ def format_behavior_runner_report(report: dict[str, Any]) -> str:
     failures = report.get("failing_seeds") or []
     replays = report.get("exported_replays") or []
 
+    jit = float(report.get("rtt_jitter_ms", 40.0))
+    rtt_tag = f"{report['rtt_ms']:.0f}±{jit:.0f}ms RTT" if jit > 0.0 else f"{report['rtt_ms']:.0f}ms RTT"
     lines.append(
         f"\n================ Behavior Runner (combat_v2): {report['label']} "
-        f"({report['split']}, {report['rtt_ms']:.0f}ms RTT) ================"
+        f"({report['split']}, {rtt_tag}) ================"
     )
     lines.append(
         f"Schema lock: obs={report['obs_schema_hash']} | fp={report['engine_fingerprint']} | "
@@ -192,6 +194,7 @@ def run_behavior_runner(
     tiers: Sequence[str] = EVAL_TIER_NAMES,
     seeds_per_tier: int = 32,
     rtt_ms: float = 200.0,
+    rtt_jitter_ms: float = 40.0,
     deterministic: bool = True,
     replay_out_dir: Optional[Path | str] = None,
     max_failing_replays: int = 8,
@@ -208,6 +211,7 @@ def run_behavior_runner(
         tiers=tiers,
         seeds_per_tier=seeds_per_tier,
         rtt_ms=rtt_ms,
+        rtt_jitter_ms=rtt_jitter_ms,
         deterministic=deterministic,
         replay_out_dir=replay_out_dir,
         max_failing_replays=max_failing_replays,
@@ -226,6 +230,7 @@ def main() -> None:
     parser.add_argument("--tiers", nargs="+", default=list(EVAL_TIER_NAMES), choices=list(EVAL_TIER_NAMES))
     parser.add_argument("--seeds-per-tier", type=int, default=32)
     parser.add_argument("--rtt", type=float, default=200.0)
+    parser.add_argument("--rtt-jitter", type=float, default=40.0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--stochastic", action="store_true")
     parser.add_argument("--replay-dir", type=Path, default=Path(".local/combat_train/replays"))
@@ -251,6 +256,7 @@ def main() -> None:
         tiers=args.tiers,
         seeds_per_tier=args.seeds_per_tier,
         rtt_ms=args.rtt,
+        rtt_jitter_ms=args.rtt_jitter,
         deterministic=not args.stochastic,
         replay_out_dir=args.replay_dir,
         max_failing_replays=args.max_replays,

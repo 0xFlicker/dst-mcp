@@ -92,15 +92,18 @@ impl EnvSlot {
         info_dst: Option<&mut StepInfo>,
     ) -> (f32, u8) {
         let act = PolicyAction::new(move_dir, VerbAction::from_u8(verb));
+        // `rev 9` (`P2`): resolve pointer GUID against pre-step `last_obs_meta` BEFORE `step()` overwrites it!
+        let mut pre_target_guid = 0u32;
+        if let Some(sl) = act.verb.pointer_slot() {
+            pre_target_guid = self.env.last_obs_meta.slot_guids[sl];
+        } else if let Some(sl) = act.verb.loot_slot() {
+            pre_target_guid = self.env.last_obs_meta.loot_guids[sl];
+        }
         let res = self.env.step(act);
 
         if let Some(ref mut rep) = self.replay {
             let mut rec_act = act;
-            if let Some(sl) = rec_act.verb.pointer_slot() {
-                rec_act.target_guid = self.env.last_obs_meta.slot_guids[sl];
-            } else if let Some(sl) = rec_act.verb.loot_slot() {
-                rec_act.target_guid = self.env.last_obs_meta.loot_guids[sl];
-            }
+            rec_act.target_guid = pre_target_guid;
             rep.capture_frame(&self.env, rec_act, res.reward);
             if res.done {
                 rep.outcome = res.outcome.name().to_string();

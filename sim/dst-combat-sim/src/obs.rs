@@ -12,7 +12,7 @@ use crate::arena::{
     OBS_FLAG_WATER_HAZARD,
 };
 use crate::config::*;
-use crate::hazards::{HazardWorld, LootKind, ProjectileKind};
+use crate::hazards::{GroundLoot, HazardWorld, LootKind, ProjectileKind};
 use crate::mobs::{Mob, MobState};
 use crate::player::{Player, WeaponKind};
 use crate::scenarios::GoalDirective;
@@ -228,7 +228,7 @@ pub fn build_obs(
     out[37] = (best_stowed_hits.min(50.0) / 50.0).clamp(0.0, 1.0);
     out[38] = ((best_stowed_dmg - eq_dmg) / 60.0).clamp(-1.0, 1.0);
     out[39] = (player.backup_melee_count() as f32 / 4.0).clamp(0.0, 2.0);
-    out[40] = if player.has_cane { 1.0 } else { 0.0 };
+    out[40] = if player.has_speed_item() { 1.0 } else { 0.0 };
     out[41] = (player.speed_item_mult() - 1.0).clamp(0.0, 1.0);
     // `42..51`: abstract head/body armor & spares
     out[42] = player.head_absorb();
@@ -1028,13 +1028,15 @@ pub fn build_action_mask(
     }
 
     // 36..=43: Pointer `PICKUP_LOOT(slot_j)` aligned 1:1 with `loot_tokens[0..8]`!
+    // Exact `rev 9` (`P0-3`) shared rule: reachable (`can_pickup_now`) AND
+    // `(DroppedGear || (is_urgent && loot_mode_urgent) || (is_wanted && loot_mode_wanted))`.
     if item_ok {
         for slot in 0..meta.loot_count {
             let idx = meta.loot_idx[slot] as usize;
             let Some(g) = hazards.loot.get(idx) else {
                 continue;
             };
-            if !g.alive {
+            if !g.alive || !is_loot_pickup_allowed(g, goal) {
                 continue;
             }
             let d = dist(player.x, player.z, g.x, g.z);
@@ -1052,4 +1054,12 @@ pub fn build_action_mask(
         move_ok: [true; MOVE_ACTIONS],
         verb_ok,
     }
+}
+
+/// Exact `rev 9` (`P0-3`) 3-way shared `PICKUP_LOOT` eligibility filter (Rust = Python = Lua).
+#[inline]
+pub fn is_loot_pickup_allowed(g: &GroundLoot, goal: &GoalDirective) -> bool {
+    g.kind == LootKind::DroppedGear
+        || (g.is_urgent && goal.loot_mode_urgent)
+        || (g.is_wanted && goal.loot_mode_wanted)
 }

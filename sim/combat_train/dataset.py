@@ -675,6 +675,8 @@ def count_heal_items(items: Sequence[dict[str, Any]] | dict[str, int]) -> tuple[
             fresh = it.get("perish")
         if fresh is None:
             fresh = it.get("perish_percent")
+        if fresh is None:
+            fresh = it.get("pct")
         if fresh is not None and float(fresh) < 0.20:
             continue
         raw_cnt = it.get("count") if it.get("count") is not None else it.get("stacksize")
@@ -1140,13 +1142,12 @@ class CombatFrameObsTracker:
         head_dur_pct = 0.0 if head_abs <= 0.0 else max(0.0, min(1.0, head_pct))
         body_dur_pct = 0.0 if body_abs <= 0.0 else max(0.0, min(1.0, body_pct))
 
-        # Stowed weapons, speed tool, spare armors from raw_items OR legacy/0.21.0 summary fields
+        # Stowed weapons, speed tool, spare armors from raw_items OR legacy/0.21.1 summary fields
         raw_items = inv.get("items", p.get("inv_items"))
         stowed_melee: list[tuple[float, int]] = []
-        spare_heads: list[float] = []
-        spare_bodies: list[float] = []
-        inv_has_speed = False
-        inv_speed_bonus = 0.0
+        spare_heads: list[tuple[float, float]] = []
+        spare_bodies: list[tuple[float, float]] = []
+        inv_best_speed_mult = 1.0
 
         if isinstance(raw_items, list):
             for it in raw_items:
@@ -1166,15 +1167,14 @@ class CombatFrameObsTracker:
                     if irole == HANDS_ROLE_MELEE and ihits > 0:
                         for _ in range(cnt):
                             stowed_melee.append((idmg, ihits))
-                    elif irole == HANDS_ROLE_SPEED_TOOL:
-                        inv_has_speed = True
-                        inv_speed_bonus = max(inv_speed_bonus, max(0.0, ispd - 1.0))
+                    if ispd > 1.01 and ihits > 0:
+                        inv_best_speed_mult = max(inv_best_speed_mult, ispd)
                 if ip in HEAD_ARMOR_STATS and ipct > 0.0:
                     for _ in range(cnt):
-                        spare_heads.append(HEAD_ARMOR_STATS[ip][0])
+                        spare_heads.append((HEAD_ARMOR_STATS[ip][0], max(0.0, min(1.0, ipct))))
                 if ip in BODY_ARMOR_STATS and ipct > 0.0:
                     for _ in range(cnt):
-                        spare_bodies.append(BODY_ARMOR_STATS[ip][0])
+                        spare_bodies.append((BODY_ARMOR_STATS[ip][0], max(0.0, min(1.0, ipct))))
 
         # Also support legacy/summary inventory keys (hambat_pct/has_spear/has_axe/has_pickaxe/spare_hats/spare_armorwood)
         hambat_fresh = float(_get_inv("hambat_pct", _get_inv("hambat_fresh", 0.0)) or 0.0)
@@ -1208,16 +1208,31 @@ class CombatFrameObsTracker:
         else:
             backup_melee_cnt = len(stowed_melee)
 
+        if bool(_get_inv("has_cane", False)) and hands != "cane":
+            inv_best_speed_mult = max(inv_best_speed_mult, 1.25)
+        if _get_inv("speed_item_bonus") is not None:
+            raw_spd_bon = max(0.0, float(_get_inv("speed_item_bonus")))
+            if raw_spd_bon > 0.0:
+                inv_best_speed_mult = max(inv_best_speed_mult, 1.0 + raw_spd_bon)
+        elif bool(_get_inv("has_speed_item", False)) and inv_best_speed_mult <= 1.01 and w_spd <= 1.01:
+            inv_best_speed_mult = 1.25
+
         has_speed_item = (
             bool(_get_inv("has_speed_item"))
             if _get_inv("has_speed_item") is not None
-            else (inv_has_speed or bool(_get_inv("has_cane", False)) or w_role == HANDS_ROLE_SPEED_TOOL)
+            else (inv_best_speed_mult > 1.01 or w_spd > 1.01)
         )
         if _get_inv("speed_item_bonus") is not None:
-            speed_item_bonus = float(_get_inv("speed_item_bonus"))
+            speed_item_bonus = max(0.0, float(_get_inv("speed_item_bonus")))
         else:
-            speed_item_bonus = max(inv_speed_bonus, (w_spd - 1.0) if w_role == HANDS_ROLE_SPEED_TOOL else (0.25 if has_speed_item else 0.0))
+            speed_item_bonus = max(0.0, max(inv_best_speed_mult, w_spd) - 1.0)
 
+        best_head_pair = (
+            max(spare_heads, key=lambda x: x[0] * 100.0 + x[1]) if spare_heads else None
+        )
+        best_body_pair = (
+            max(spare_bodies, key=lambda x: x[0] * 100.0 + x[1]) if spare_bodies else None
+        )
         spare_head_cnt = (
             int(_get_inv("spare_head_cnt"))
             if _get_inv("spare_head_cnt") is not None
@@ -1226,7 +1241,12 @@ class CombatFrameObsTracker:
         best_spare_head_abs = (
             float(_get_inv("best_spare_head_abs"))
             if _get_inv("best_spare_head_abs") is not None
-            else (max(spare_heads) if spare_heads else (0.80 if spare_head_cnt > 0 else 0.0))
+            else (best_head_pair[0] if best_head_pair is not None else (0.80 if spare_head_cnt > 0 else 0.0))
+        )
+        best_spare_head_pct = (
+            float(_get_inv("best_spare_head_pct"))
+            if _get_inv("best_spare_head_pct") is not None
+            else (best_head_pair[1] if best_head_pair is not None else (1.0 if spare_head_cnt > 0 else 0.0))
         )
         spare_body_cnt = (
             int(_get_inv("spare_body_cnt"))
@@ -1236,20 +1256,25 @@ class CombatFrameObsTracker:
         best_spare_body_abs = (
             float(_get_inv("best_spare_body_abs"))
             if _get_inv("best_spare_body_abs") is not None
-            else (max(spare_bodies) if spare_bodies else (0.80 if spare_body_cnt > 0 else 0.0))
+            else (best_body_pair[0] if best_body_pair is not None else (0.80 if spare_body_cnt > 0 else 0.0))
+        )
+        best_spare_body_pct = (
+            float(_get_inv("best_spare_body_pct"))
+            if _get_inv("best_spare_body_pct") is not None
+            else (best_body_pair[1] if best_body_pair is not None else (1.0 if spare_body_cnt > 0 else 0.0))
         )
 
-        # Effective move_speed_mult (speed / 6.0)
+        # Effective move_speed_mult (speed / 6.0): live DST locomotor.lua:624-651 web overrides road!
         if p.get("move_speed_mult") is not None:
             move_speed_mult = float(p["move_speed_mult"])
         elif p.get("run_speed") is not None:
             move_speed_mult = float(p["run_speed"]) / WILSON_BASE_RUN_SPEED
         else:
             mult = w_spd * (1.0 if wearing_backpack else b_spd_def)
-            if on_road:
-                mult *= 1.30
             if on_web:
                 mult *= 0.60
+            elif on_road:
+                mult *= 1.30
             move_speed_mult = mult
 
         # Survival & light counts
@@ -2107,20 +2132,36 @@ class CombatFrameObsTracker:
             )
             if can_inst and has_better_or_fresh_weapon:
                 vmask[V_EQUIP_BEST_WEAPON] = 1
-            if can_inst and has_speed_item and w_role != HANDS_ROLE_SPEED_TOOL:
+            if can_inst and inv_best_speed_mult > w_spd + 0.01:
                 vmask[V_EQUIP_SPEED_ITEM] = 1
             if (
                 can_inst
                 and (not slurper_on_head)
                 and spare_head_cnt > 0
-                and (head_dur_pct <= 0.0 or best_spare_head_abs > head_abs + 0.01 or head_dur_pct < 0.25)
+                and (
+                    head_dur_pct <= 0.0
+                    or best_spare_head_abs > head_abs + 0.01
+                    or (
+                        best_spare_head_abs >= head_abs - 0.01
+                        and head_dur_pct < 0.25
+                        and best_spare_head_pct > head_dur_pct + 0.15
+                    )
+                )
             ):
                 vmask[V_EQUIP_BEST_HEAD_ARMOR] = 1
             if (
                 can_inst
                 and spare_body_cnt > 0
-                and (body_dur_pct <= 0.0 or best_spare_body_abs > body_abs + 0.01 or body_dur_pct < 0.25)
                 and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
+                and (
+                    body_dur_pct <= 0.0
+                    or best_spare_body_abs > body_abs + 0.01
+                    or (
+                        best_spare_body_abs >= body_abs - 0.01
+                        and body_dur_pct < 0.25
+                        and best_spare_body_pct > body_dur_pct + 0.15
+                    )
+                )
             ):
                 vmask[V_EQUIP_BEST_BODY_ARMOR] = 1
             if can_inst and slurper_on_head:

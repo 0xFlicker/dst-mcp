@@ -433,8 +433,8 @@ if q.scenario == "low_armor_craft" or q.scenario == "low_dur_weapon" or q.scenar
   end
   p:ListenForEvent("builditem", round.onbuilditem)
   if q.scenario == "low_armor_craft" then
-    local body_arm = inv:GetEquippedItem(EQUIPSLOTS.BODY)
-    if body_arm and body_arm.components.armor then body_arm.components.armor:SetPercent(0.12) end
+    local target_arm = inv:GetEquippedItem(q.armor == "footballhat" and EQUIPSLOTS.HEAD or EQUIPSLOTS.BODY)
+    if target_arm and target_arm.components.armor then target_arm.components.armor:SetPercent(0.12) end
     give_stack("log", 8)
     give_stack("rope", 2)
     give_stack("pigskin", 1)
@@ -459,8 +459,8 @@ if q.scenario == "low_armor_craft" or q.scenario == "low_dur_weapon" or q.scenar
     end
     p:ListenForEvent("equip", round.onweaponswap)
   elseif q.scenario == "long_wave_gauntlet" then
-    local body_arm = inv:GetEquippedItem(EQUIPSLOTS.BODY)
-    if body_arm and body_arm.components.armor then body_arm.components.armor:SetPercent(0.40) end
+    local target_arm = inv:GetEquippedItem(q.armor == "footballhat" and EQUIPSLOTS.HEAD or EQUIPSLOTS.BODY)
+    if target_arm and target_arm.components.armor then target_arm.components.armor:SetPercent(0.40) end
     give_stack("log", 8)
     give_stack("rope", 2)
     give_stack("pigskin", 1)

@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.21.0"
+local adapter_version = "0.21.1"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -46,7 +46,10 @@ local combat_rl = {
     kills_observed = {}, kills_set = {}, last_slot_guids = {},
     last_loot_guids = {}, last_loot_meta = {}, loot_first_seen = {},
     loot_collected = {}, loot_collected_set = {}, crafts_performed = {},
-    last_remaining_wanted_loot = {}, loot_hold_since = nil,
+    pending_craft = nil, pending_pickup_credits = {}, recent_vanished_loot = {},
+    last_remaining_wanted_loot = {}, loot_hold_since = nil, loot_hold_first_at = nil,
+    loot_hold_loot_n = 0, loot_hold_kills_n = 0, disengaged_activation_id = nil,
+    rtt_samples = {}, rtt_head = 0, rtt_count = 0, rtt_last_ms = nil, rtt_max_ms = nil,
     health_before = nil, damage_taken = 0, last_hp = nil,
     displaced_backpack_id = nil, ground_lantern_id = nil, ground_torch_ids = {},
     last_receipt = nil, receipt_seq = 0, clear_since = nil,
@@ -6057,12 +6060,24 @@ do
         return e.HasTag and (e:HasTag("_inventoryitem") or e:HasTag("inventoryitem")) == true or false
     end
 
+    local combat_backpack_prefabs = {
+        backpack = true, piggyback = true, krampus_sack = true, icepack = true, seedpouch = true, spicepack = true,
+    }
+    local combat_mob_edible_extra = {
+        carrot = true, cave_banana = true, honey = true, berries = true, berries_juicy = true,
+        red_cap = true, green_cap = true, blue_cap = true,
+    }
     local function combat_is_meat_item(item)
         if not item or not item:IsValid() then return false end
         if item.prefab == "hambat" then return false end
         if item.HasTag and (item:HasTag("smallcreature") or item:HasTag("hidesmeats")) then return false end
         if combat_meat_prefabs[item.prefab] then return true end
         return item.HasTag and (item:HasTag("edible_MEAT") == true or item:HasTag("meat") == true) or false
+    end
+    local function combat_is_mob_edible(item)
+        if not item or not item:IsValid() then return false end
+        if combat_mob_edible_extra[item.prefab] then return true end
+        return combat_is_meat_item(item)
     end
 
     local function combat_can_craft_recipe(builder, name, counts, need_rope_total, other_prefab, other_need)
@@ -6235,8 +6250,8 @@ do
             carrying_meat = false,
             best_inv_dmg = 0, best_inv_hits = 0, backup_melee_cnt = 0,
             has_speed_item = false, speed_item_bonus = 0,
-            spare_head_cnt = 0, best_spare_head_abs = 0,
-            spare_body_cnt = 0, best_spare_body_abs = 0,
+            spare_head_cnt = 0, best_spare_head_abs = 0, best_spare_head_pct = 0,
+            spare_body_cnt = 0, best_spare_body_abs = 0, best_spare_body_pct = 0,
             stackable_room = {},
             items = {},
         }
@@ -6248,9 +6263,13 @@ do
             local st = combat_item_stack(item)
             if combat_is_meat_item(item) then iv.carrying_meat = true end
             local stk = item.replica and item.replica.stackable
-            if not is_equipped and stk and stk.MaxSize then
-                local mx = stk:MaxSize() or 1
-                if st < mx then iv.stackable_room[pr] = true end
+            if not is_equipped and stk then
+                if stk.IsFull then
+                    if not stk:IsFull() then iv.stackable_room[pr] = true end
+                elseif stk.MaxSize then
+                    local mx = stk:MaxSize() or 1
+                    if st < mx then iv.stackable_room[pr] = true end
+                end
             end
             local wst = combat_weapon_stats[pr]
             local ast = combat_armor_stats[pr]
@@ -6280,10 +6299,14 @@ do
             if ast and not is_equipped and pct > 0.001 then
                 if ast.slot == "head" then
                     iv.spare_head_cnt = iv.spare_head_cnt + st
-                    if ast.absorb > iv.best_spare_head_abs then iv.best_spare_head_abs = ast.absorb end
+                    if ast.absorb > iv.best_spare_head_abs + 1e-6 or (math.abs(ast.absorb - iv.best_spare_head_abs) <= 1e-6 and pct > iv.best_spare_head_pct) then
+                        iv.best_spare_head_abs, iv.best_spare_head_pct = ast.absorb, pct
+                    end
                 elseif ast.slot == "body" then
                     iv.spare_body_cnt = iv.spare_body_cnt + st
-                    if ast.absorb > iv.best_spare_body_abs then iv.best_spare_body_abs = ast.absorb end
+                    if ast.absorb > iv.best_spare_body_abs + 1e-6 or (math.abs(ast.absorb - iv.best_spare_body_abs) <= 1e-6 and pct > iv.best_spare_body_pct) then
+                        iv.best_spare_body_abs, iv.best_spare_body_pct = ast.absorb, pct
+                    end
                 end
             end
             if pr == "hambat" then
@@ -6328,7 +6351,7 @@ do
             end
         end
 
-        local main_used = 0
+        local main_used, ov_free = 0, 0
         if inv then
             if inv.GetItems then
                 for _, it in pairs(inv:GetItems() or {}) do
@@ -6338,11 +6361,18 @@ do
             end
             local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
             if ov and ov.GetItems then
+                local ov_used = 0
                 local ov_hides = ov.inst and ov.inst.HasTag and ov.inst:HasTag("hidesmeats") == true
                 for _, it in pairs(ov:GetItems() or {}) do
+                    if it and it:IsValid() then ov_used = ov_used + 1 end
                     local prev_meat = iv.carrying_meat
                     scan_item(it, false)
                     if ov_hides then iv.carrying_meat = prev_meat end
+                end
+                local ov_slots = (ov.GetNumSlots and ov:GetNumSlots()) or 0
+                if ov_slots > 0 then
+                    ov_free = math.max(0, ov_slots - ov_used)
+                    if ov.IsFull and ov:IsFull() then ov_free = 0 end
                 end
             end
             if inv.GetEquips then
@@ -6400,8 +6430,9 @@ do
         end
 
         local num_slots = (inv and inv.GetNumSlots and inv:GetNumSlots()) or 15
-        local free_slots = math.max(0, num_slots - main_used)
-        if inv and inv.IsFull and inv:IsFull() then free_slots = 0 end
+        local main_free = math.max(0, num_slots - main_used)
+        if inv and inv.IsFull and inv:IsFull() then main_free = 0 end
+        local free_slots = main_free + ov_free
 
         local builder = player.replica and player.replica.builder
         local cr = {}
@@ -6409,9 +6440,8 @@ do
         cr.hat = combat_can_craft_recipe(builder, "footballhat", counts, 1, "pigskin", 1)
         cr.armorwood = combat_can_craft_recipe(builder, "armorwood", counts, 2, "log", 8)
         cr.armorgrass = combat_can_craft_recipe(builder, "armorgrass", counts, 0, "cutgrass", 10) and (counts.twigs or 0) >= 2
-        cr.armormarble = combat_can_craft_recipe(builder, "armormarble", counts, 2, "marble", 6)
         cr.head_armor = cr.hat
-        cr.body_armor = cr.armorwood or cr.armorgrass or cr.armormarble
+        cr.body_armor = cr.armorwood or cr.armorgrass
         cr.hambat = combat_can_craft_recipe(builder, "hambat", counts, 0, "pigskin", 1) and (counts.twigs or 0) >= 2 and (counts.meat or 0) >= 2
         cr.spear = combat_can_craft_recipe(builder, "spear", counts, 1, "twigs", 2) and (counts.flint or 0) >= 1
         cr.axe = combat_can_craft_recipe(builder, "axe", counts, 0, "twigs", 1) and (counts.flint or 0) >= 1
@@ -6517,9 +6547,24 @@ do
         if h_st and h_st.speed_mult then spd = spd * h_st.speed_mult end
         if b_arm and b_arm.speed_mult then spd = spd * b_arm.speed_mult end
         if body_prefab == "piggyback" then spd = spd * 0.90 end
-        if is_on_road then spd = spd * 1.30 end
-        if is_on_web then spd = spd * 0.60 end
+        -- Build 768999 locomotor.lua:624-651 & player.rs:1516-1522: web overrides road (0.60, not 1.30 * 0.60).
+        if is_on_web then spd = spd * 0.60
+        elseif is_on_road then spd = spd * 1.30 end
         eqs.move_speed_mult = r3(spd)
+
+        -- Confirm pending field craft only when replicated inventory/equipped count actually increases!
+        if combat_rl.pending_craft then
+            local pc = combat_rl.pending_craft
+            local cur_c = counts[pc.recipe] or 0
+            if cur_c > (pc.prev_count or 0) then
+                combat_rl.crafts_performed[#combat_rl.crafts_performed + 1] = {
+                    recipe = pc.recipe, step = combat_rl.step or pc.step or 0, t = r2(t - (combat_rl.started_at or t)),
+                }
+                combat_rl.pending_craft = nil
+            elseif pc.deadline and t >= pc.deadline and not crafting_now then
+                combat_rl.pending_craft = nil
+            end
+        end
 
         -- Build 768999 freezable.lua:15-19: coldness decays -1 every 3.0s (not full wipe at 3.0s).
         if (combat_rl.coldness or 0) > 0 and combat_rl.cold_next_decay and t >= combat_rl.cold_next_decay then
@@ -6671,25 +6716,15 @@ do
                         if rad > 0.05 then solid_obs[#solid_obs + 1] = {ex, ez, rad + 0.5} end
                     end
                 elseif combat_gear_prefabs[pr] and not ent:HasTag("animal") and not ent:HasTag("bird") and d2 <= 1024 then
+                    -- P0-5: Dropped gear lives EXCLUSIVELY in frame.loot (Block 5) + receipt dropped_gear, never evicting frame.hazards[12]!
                     if d2 <= 144 then
                         dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
                     end
-                    raw_hazards[#raw_hazards + 1] = {
-                        tier = 2, d2 = d2, guid_num = guid_num,
-                        rec = {
-                            id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
-                            r = 0.5, is_damaging = false, is_light_source = false,
-                            is_active_or_landed = true,
-                            is_interactable = (d2 <= 12.25 and can_see_ent),
-                            dropped_gear = true, is_dropped_gear = true,
-                            can_see = can_see_ent,
-                        },
-                    }
                     seen_loot_ids[id_str] = true
                     raw_loot[#raw_loot + 1] = {
                         tier = 0, kind = 0, d2 = d2, guid_num = guid_num,
                         id = id_str, prefab = pr, x = ex, z = ez,
-                        dropped_gear = true, urgent = false, wanted = false,
+                        dropped_gear = true, urgent = false, wanted = true,
                         edible = false, stackable = false, can_see = can_see_ent,
                     }
                 elseif pr ~= "minotaur" and not ent:HasTag("player") and not ent:HasTag("FX") then
@@ -6833,37 +6868,31 @@ do
                         and not ent:HasTag("activeprojectile") and d2 <= 1024 then
                         local frog_stolen = d2 <= 144 and combat_rl.frog_seen_at and (t - combat_rl.frog_seen_at) <= 6.0
                         if frog_stolen then
-                            -- Capture frog-stolen inventory items within 12u as Tier 2 DROPPED_GEAR (CX-M5).
+                            -- P0-5: Capture frog-stolen inventory items within 12u exclusively in frame.loot (kind=0) + receipt dropped_gear!
                             dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
-                            raw_hazards[#raw_hazards + 1] = {
-                                tier = 2, d2 = d2, guid_num = guid_num,
-                                rec = {
-                                    id = id_str, prefab = pr, x = r2(ex), z = r2(ez),
-                                    r = 0.5, is_damaging = false, is_light_source = false,
-                                    is_active_or_landed = true,
-                                    is_interactable = (d2 <= 12.25 and can_see_ent),
-                                    dropped_gear = true, is_dropped_gear = true, can_see = can_see_ent,
-                                },
-                            }
                         end
                         local lmode = combat_rl.loot_mode or "urgent_only"
-                        local is_urgent = (lmode ~= "none") and (combat_rl.want_loot_urgent_set and combat_rl.want_loot_urgent_set[pr] == true)
-                        local is_wanted = (lmode == "wanted" and combat_rl.want_loot_optional_set and combat_rl.want_loot_optional_set[pr] == true)
-                            or (lmode == "all_drops")
+                        local lm_urgent = (lmode == "urgent_only" or lmode == "wanted" or lmode == "all_drops")
+                        local lm_wanted = (lmode == "wanted" or lmode == "all_drops")
+                        local in_opt = (combat_rl.want_loot_optional_set and combat_rl.want_loot_optional_set[pr] == true) == true
+                        local is_urgent = lm_urgent and (combat_rl.want_loot_urgent_set and combat_rl.want_loot_urgent_set[pr] == true) == true
+                        local is_wanted = (frog_stolen == true) or is_urgent or (lm_wanted and in_opt) or (lmode == "all_drops")
                         local is_supply = combat_supply_prefabs[pr] == true
                         local l_tier, l_kind = nil, nil
                         if frog_stolen then l_tier, l_kind = 0, 0
                         elseif is_urgent then l_tier, l_kind = 1, 1
-                        elseif is_wanted then l_tier, l_kind = 2, 2
+                        elseif (lm_wanted and in_opt) or (lmode == "all_drops" and not is_supply) then l_tier, l_kind = 2, 2
                         elseif is_supply then l_tier, l_kind = 3, 3 end
                         if l_tier ~= nil then
                             seen_loot_ids[id_str] = true
-                            local is_stk = (ent.replica and ent.replica.stackable ~= nil) or is_supply
+                            local is_stk = (ent.replica and ent.replica.stackable ~= nil)
+                                or (ent.HasTag and ent:HasTag("stackable") == true)
+                                or is_supply
                             raw_loot[#raw_loot + 1] = {
                                 tier = l_tier, kind = l_kind, d2 = d2, guid_num = guid_num,
                                 id = id_str, prefab = pr, x = ex, z = ez,
                                 dropped_gear = frog_stolen == true, urgent = is_urgent == true, wanted = is_wanted == true,
-                                edible = combat_is_meat_item(ent) == true, stackable = is_stk == true, can_see = can_see_ent,
+                                edible = combat_is_mob_edible(ent) == true, stackable = is_stk == true, can_see = can_see_ent,
                             }
                         end
                     end
@@ -6913,24 +6942,66 @@ do
             hazards[i] = raw_hazards[i].rec
         end
 
-        -- Detect loot items picked up into inventory since the previous frame.
+        -- Detect loot items picked up into inventory since the previous frame, strictly capped by
+        -- per-prefab positive inventory count delta (never double-credit when 2 meats vanish and 1 was eaten!).
         if combat_rl.prev_inv_counts then
+            local rem_gain = {}
+            for pr, cur_c in pairs(counts) do
+                local prev_c = combat_rl.prev_inv_counts[pr] or 0
+                if cur_c > prev_c then rem_gain[pr] = cur_c - prev_c end
+            end
+            if combat_rl.pending_pickup_credits then
+                for pr, used_n in pairs(combat_rl.pending_pickup_credits) do
+                    if rem_gain[pr] then rem_gain[pr] = math.max(0, rem_gain[pr] - used_n) end
+                end
+                combat_rl.pending_pickup_credits = {}
+            end
+            local recent = combat_rl.recent_vanished_loot or {}
             for lid, meta in pairs(combat_rl.last_loot_meta or {}) do
-                if not seen_loot_ids[lid] and not combat_rl.loot_collected_set[lid] then
-                    local prev_c = combat_rl.prev_inv_counts[meta.prefab] or 0
-                    local cur_c = counts[meta.prefab] or 0
-                    if cur_c > prev_c then
-                        combat_rl.loot_collected_set[lid] = true
-                        combat_rl.loot_collected[#combat_rl.loot_collected + 1] = {
-                            target_id = lid, prefab = meta.prefab, kind = meta.kind,
-                        }
-                    end
+                if not seen_loot_ids[lid] and not combat_rl.loot_collected_set[lid] and not recent[lid] then
+                    recent[lid] = {id = lid, prefab = meta.prefab, kind = meta.kind, vanished_at = t, d2 = meta.d2 or math.huge}
                 end
             end
+            local cand = {}
+            for lid, rec in pairs(recent) do
+                if seen_loot_ids[lid] or combat_rl.loot_collected_set[lid] or (t - (rec.vanished_at or t)) > 0.5 then
+                    recent[lid] = nil
+                else
+                    cand[#cand + 1] = rec
+                end
+            end
+            local pursue_str = combat_rl.pursuing_id and tostring(combat_rl.pursuing_id) or nil
+            table.sort(cand, function(a, b)
+                local pa = (pursue_str and a.id == pursue_str) and 0 or 1
+                local pb = (pursue_str and b.id == pursue_str) and 0 or 1
+                if pa ~= pb then return pa < pb end
+                if math.abs((a.d2 or 0) - (b.d2 or 0)) > 1e-6 then return (a.d2 or 0) < (b.d2 or 0) end
+                return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+            end)
+            for _, rec in ipairs(cand) do
+                local g = rem_gain[rec.prefab] or 0
+                if g > 0 then
+                    rem_gain[rec.prefab] = g - 1
+                    combat_rl.loot_collected_set[rec.id] = true
+                    combat_rl.loot_collected[#combat_rl.loot_collected + 1] = {
+                        target_id = rec.id, prefab = rec.prefab, kind = rec.kind,
+                    }
+                    recent[rec.id] = nil
+                end
+            end
+            combat_rl.recent_vanished_loot = recent
         end
         local next_counts = {}
         for k, v in pairs(counts) do next_counts[k] = v end
         combat_rl.prev_inv_counts = next_counts
+
+        -- Prune loot_first_seen for vanished entities and stamp all visible raw_loot candidates.
+        for lid in pairs(combat_rl.loot_first_seen or {}) do
+            if not seen_loot_ids[lid] then combat_rl.loot_first_seen[lid] = nil end
+        end
+        for _, it in ipairs(raw_loot) do
+            if not combat_rl.loot_first_seen[it.id] then combat_rl.loot_first_seen[it.id] = t end
+        end
 
         -- Sort loot deterministically by (priority_tier, dist, guid) and cap to 8 (`loot[8x12]`).
         table.sort(raw_loot, function(a, b)
@@ -6941,18 +7012,22 @@ do
         local loot_arr, loot_guids, loot_meta, rem_wanted = {}, {}, {}, {}
         for i = 1, math.min(8, #raw_loot) do
             local it = raw_loot[i]
-            if not combat_rl.loot_first_seen[it.id] then combat_rl.loot_first_seen[it.id] = t end
-            local age_s = math.max(0, t - combat_rl.loot_first_seen[it.id])
+            local age_s = math.max(0, t - (combat_rl.loot_first_seen[it.id] or t))
             local contested = false
             for _, rm in ipairs(raw_mobs) do
                 local m = rm.rec
-                local md2 = (m.x - it.x)^2 + (m.z - it.z)^2
-                if md2 <= 100.0 then
-                    if m.prefab == "monkey" and m.nightmare ~= true then
+                if not m.dead and not m.sleeping then
+                    local md2 = (m.x - it.x)^2 + (m.z - it.z)^2
+                    if m.prefab == "monkey" and m.nightmare ~= true and md2 <= 100.0 then
                         contested = true; break
-                    elseif it.edible and (m.werepig == true or m.prefab == "pigman"
-                        or (m.prefab and (m.prefab:sub(1, 6) == "spider" or m.prefab:find("hound") ~= nil))) then
-                        contested = true; break
+                    elseif it.edible then
+                        local is_hound = m.prefab and m.prefab:find("hound") ~= nil
+                        if is_hound and md2 <= 900.0 then -- Build 768999: hounds contest meat within 30u!
+                            contested = true; break
+                        elseif md2 <= 100.0 and (m.werepig == true or m.prefab == "pigman"
+                            or (m.prefab and m.prefab:sub(1, 6) == "spider")) then
+                            contested = true; break
+                        end
                     end
                 end
             end
@@ -6963,7 +7038,12 @@ do
                     if ((h.x - it.x)^2 + (h.z - it.z)^2) <= 12.25 then in_fire = true; break end
                 end
             end
-            local inv_room = (free_slots > 0) or (it.stackable and (iv.stackable_room[it.prefab] == true or (counts[it.prefab] or 0) > 0))
+            local inv_room
+            if combat_backpack_prefabs[it.prefab] then
+                inv_room = (main_free > 0) or (not body_prefab)
+            else
+                inv_room = (free_slots > 0) or (it.stackable == true and iv.stackable_room[it.prefab] == true)
+            end
             local can_pickup_now = (it.d2 <= 64.0) and (it.can_see == true) and inv_room
             loot_arr[i] = {
                 id = it.id, prefab = it.prefab, x = r2(it.x), z = r2(it.z),
@@ -6973,7 +7053,7 @@ do
                 can_see = it.can_see, age_s = r2(age_s),
             }
             loot_guids[i] = it.id
-            loot_meta[it.id] = {prefab = it.prefab, kind = it.kind, dropped_gear = it.dropped_gear, urgent = it.urgent, wanted = it.wanted}
+            loot_meta[it.id] = {prefab = it.prefab, kind = it.kind, dropped_gear = it.dropped_gear, urgent = it.urgent, wanted = it.wanted, d2 = it.d2}
             if it.dropped_gear or it.urgent or it.wanted then
                 rem_wanted[#rem_wanted + 1] = {target_id = it.id, prefab = it.prefab, kind = it.kind, x = r2(it.x), z = r2(it.z)}
             end
@@ -7066,8 +7146,8 @@ do
             has_speed_item = iv.has_speed_item, speed_item_bonus = r3(iv.speed_item_bonus),
             body = body_prefab, body_pct = r2(body_pct), body_absorb = r2(eqs.body_absorb), body_dur_pct = r2(body_pct),
             head = head_prefab, head_pct = r2(head_pct), head_absorb = r2(eqs.head_absorb), head_dur_pct = r2(head_pct),
-            spare_head_cnt = iv.spare_head_cnt, best_spare_head_abs = r2(iv.best_spare_head_abs),
-            spare_body_cnt = iv.spare_body_cnt, best_spare_body_abs = r2(iv.best_spare_body_abs),
+            spare_head_cnt = iv.spare_head_cnt, best_spare_head_abs = r2(iv.best_spare_head_abs), best_spare_head_pct = r2(iv.best_spare_head_pct),
+            spare_body_cnt = iv.spare_body_cnt, best_spare_body_abs = r2(iv.best_spare_body_abs), best_spare_body_pct = r2(iv.best_spare_body_pct),
             inv = {
                 free_slots = free_slots,
                 items = iv.items,
@@ -7080,15 +7160,15 @@ do
                 has_speed_item = iv.has_speed_item, speed_item_bonus = r3(iv.speed_item_bonus),
                 spare_armorwood = iv.spare_armorwood, armorwood_cnt = iv.armorwood_cnt,
                 spare_hats = iv.spare_hats, footballhat_cnt = iv.hat_cnt,
-                spare_head_cnt = iv.spare_head_cnt, best_spare_head_abs = r2(iv.best_spare_head_abs),
-                spare_body_cnt = iv.spare_body_cnt, best_spare_body_abs = r2(iv.best_spare_body_abs),
+                spare_head_cnt = iv.spare_head_cnt, best_spare_head_abs = r2(iv.best_spare_head_abs), best_spare_head_pct = r2(iv.best_spare_head_pct),
+                spare_body_cnt = iv.spare_body_cnt, best_spare_body_abs = r2(iv.best_spare_body_abs), best_spare_body_pct = r2(iv.best_spare_body_pct),
                 has_lantern = iv.has_lantern_carried, lantern_pct = r2(iv.lantern_pct), lantern_id = ground_lantern_id,
                 bulb_cnt = iv.bulb_cnt, torch_cnt = iv.torch_cnt, glow_cnt = iv.glow_cnt,
                 quick_heal_cnt = iv.quick_heal_cnt, meat_heal_cnt = iv.meat_heal_cnt, slow_heal_cnt = iv.meat_heal_cnt,
                 panflute_uses = iv.panflute_uses,
                 can_craft_torch = cr.torch,
                 can_craft_footballhat = cr.hat, can_craft_hat = cr.hat,
-                can_craft_armorwood = cr.armorwood, can_craft_armorgrass = cr.armorgrass, can_craft_armormarble = cr.armormarble,
+                can_craft_armorwood = cr.armorwood, can_craft_armorgrass = cr.armorgrass,
                 can_craft_head_armor = cr.head_armor, can_craft_body_armor = cr.body_armor,
                 can_craft_weapon = cr.weapon, can_craft_hambat = cr.hambat, can_craft_spear = cr.spear,
                 can_craft_axe = cr.axe, can_craft_pickaxe = cr.pickaxe, best_craft_weapon_dmg = r2(cr.best_weapon_dmg),
@@ -7150,6 +7230,8 @@ do
         combat_rl.pursuing_id = nil
         combat_rl.pursuing_verb = nil
         combat_rl.pursuing_target = nil
+        combat_rl.pursuing_prefab = nil
+        combat_rl.pursuing_prev_count = nil
         combat_rl.pursuing_deadline = nil
         combat_rl.pursuing_best_d = nil
         combat_rl.pursuing_progress_at = nil
@@ -7212,6 +7294,42 @@ do
         return true
     end
 
+    local function crl_record_rtt(ms)
+        if type(ms) ~= "number" or ms < 0 then return end
+        local ms_r = r2(ms)
+        combat_rl.rtt_last_ms = ms_r
+        if not combat_rl.rtt_max_ms or ms_r > combat_rl.rtt_max_ms then
+            combat_rl.rtt_max_ms = ms_r
+        end
+        combat_rl.rtt_count = (combat_rl.rtt_count or 0) + 1
+        local idx = ((combat_rl.rtt_head or 0) % 64) + 1
+        combat_rl.rtt_head = idx
+        combat_rl.rtt_samples = combat_rl.rtt_samples or {}
+        combat_rl.rtt_samples[idx] = ms_r
+    end
+    local function crl_rtt_stats()
+        local arr = combat_rl.rtt_samples or {}
+        local n = #arr
+        if n == 0 then
+            return {samples = 0, last_ms = nil, p50_ms = nil, max_ms = nil}
+        end
+        local sorted = {}
+        for i = 1, n do sorted[i] = arr[i] end
+        table.sort(sorted)
+        local p50
+        if (n % 2) == 1 then
+            p50 = sorted[(n + 1) / 2]
+        else
+            p50 = r2((sorted[n / 2] + sorted[n / 2 + 1]) * 0.5)
+        end
+        return {
+            samples = combat_rl.rtt_count or n,
+            last_ms = combat_rl.rtt_last_ms,
+            p50_ms = p50,
+            max_ms = combat_rl.rtt_max_ms,
+        }
+    end
+
     local function crl_build_receipt(outcome, reason)
         local player = G.ThePlayer
         local hp_after = player and player:IsValid() and player.replica and player.replica.health
@@ -7263,6 +7381,7 @@ do
             crafts_performed = crafts,
             displaced_backpack_id = combat_rl.displaced_backpack_id,
             suspended_command_id = combat_rl.suspended_command_id,
+            rtt = crl_rtt_stats(),
         }
     end
 
@@ -7512,7 +7631,20 @@ do
             end
         end
 
-        -- combat_v2: hold handoff while reachable urgent loot or dropped gear remains (up to 6.0s grace).
+        -- combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
+        -- Non-restartable 6.0s loot_hold_since latch: never resets on range/mob flicker;
+        -- only refreshes on an actual new kill or confirmed loot pickup (hard capped at 15.0s total).
+        local kills_n = #(combat_rl.kills_observed or {})
+        local loot_n = #(combat_rl.loot_collected or {})
+        if combat_rl.loot_hold_since ~= nil then
+            if kills_n > (combat_rl.loot_hold_kills_n or 0) or loot_n > (combat_rl.loot_hold_loot_n or 0) then
+                combat_rl.loot_hold_kills_n = kills_n
+                combat_rl.loot_hold_loot_n = loot_n
+                if not combat_rl.loot_hold_first_at or (t - combat_rl.loot_hold_first_at) < 15.0 then
+                    combat_rl.loot_hold_since = nil
+                end
+            end
+        end
         if cleared and mode ~= "evade_and_escape" and type(frame.loot) == "table" and #frame.loot > 0 then
             local has_pending_loot = false
             local free_s = (frame.p and frame.p.inv and frame.p.inv.free_slots) or 0
@@ -7520,7 +7652,7 @@ do
             for _, it in ipairs(frame.loot) do
                 local high_prio = (it.dropped_gear == true)
                     or (lmode ~= "none" and it.urgent == true)
-                    or (lmode == "wanted" and it.wanted == true)
+                    or ((lmode == "wanted" or lmode == "all_drops") and it.wanted == true)
                 if high_prio and it.can_see == true and not it.in_fire_danger then
                     local ld2 = ((it.x or 0) - px)^2 + ((it.z or 0) - pz)^2
                     if it.can_pickup_now == true or (ld2 <= 144.0 and free_s > 0) then
@@ -7529,16 +7661,18 @@ do
                 end
             end
             if has_pending_loot then
-                if not combat_rl.loot_hold_since then combat_rl.loot_hold_since = t end
-                if (t - combat_rl.loot_hold_since) < 6.0 then
+                if not combat_rl.loot_hold_since then
+                    combat_rl.loot_hold_since = t
+                    combat_rl.loot_hold_first_at = combat_rl.loot_hold_first_at or t
+                    combat_rl.loot_hold_kills_n = kills_n
+                    combat_rl.loot_hold_loot_n = loot_n
+                end
+                local total_ok = (t - (combat_rl.loot_hold_first_at or t)) < 15.0
+                if (t - combat_rl.loot_hold_since) < 6.0 and total_ok then
                     combat_rl.clear_since = nil
                     return false
                 end
-            else
-                combat_rl.loot_hold_since = nil
             end
-        else
-            combat_rl.loot_hold_since = nil
         end
 
         local min_active_s = (mode == "evade_and_escape") and 1.0 or 0.3
@@ -7670,12 +7804,19 @@ do
             if (completed and not busy) or stalled then
                 if completed and pid_str and pv_cur and pv_cur >= 36 and pv_cur <= 43 and not combat_rl.loot_collected_set[pid_str] then
                     local meta = combat_rl.last_loot_meta and combat_rl.last_loot_meta[pid_str]
-                    combat_rl.loot_collected_set[pid_str] = true
-                    combat_rl.loot_collected[#combat_rl.loot_collected + 1] = {
-                        target_id = pid_str,
-                        prefab = (meta and meta.prefab) or (ptgt and ptgt.prefab) or "unknown",
-                        kind = meta and meta.kind or nil,
-                    }
+                    local pr_name = (meta and meta.prefab) or combat_rl.pursuing_prefab or (ptgt and ptgt.prefab)
+                    local inv_ok2, inv_d2 = pcall(inventory)
+                    local cur_cnt = (inv_ok2 and inv_d2 and inv_d2.counts and pr_name and inv_d2.counts[pr_name]) or 0
+                    if pr_name and cur_cnt > (combat_rl.pursuing_prev_count or 0) then
+                        combat_rl.loot_collected_set[pid_str] = true
+                        combat_rl.loot_collected[#combat_rl.loot_collected + 1] = {
+                            target_id = pid_str,
+                            prefab = pr_name,
+                            kind = meta and meta.kind or nil,
+                        }
+                        combat_rl.pending_pickup_credits = combat_rl.pending_pickup_credits or {}
+                        combat_rl.pending_pickup_credits[pr_name] = (combat_rl.pending_pickup_credits[pr_name] or 0) + 1
+                    end
                 end
                 if stalled and not completed then
                     combat_rl.verb_cd[pv_cur] = math.max(combat_rl.verb_cd[pv_cur] or 0, t + 1.0)
@@ -7784,36 +7925,47 @@ do
                     end
                 end
             elseif verb == 2 and crl_verb_ready(2, 0.25) then
-                -- EQUIP_SPEED_ITEM: cane (1.25x) or ruins_bat (1.10x).
+                -- P0-3 EQUIP_SPEED_ITEM: cane (1.25x) or ruins_bat (1.10x) when walk_speed_mult > current + 0.01.
                 local it, best_mult = combat_find_speed_item(player)
                 local cur_st = hands and combat_weapon_stats[hands.prefab] or nil
                 local cur_mult = (cur_st and cur_st.speed_mult) or 1.0
-                if it and best_mult > cur_mult + 1e-6 and G.ACTIONS.EQUIP then
+                if it and best_mult > cur_mult + 0.01 and G.ACTIONS.EQUIP then
                     combat_rl.restore_hands = nil
                     G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
                 end
             elseif verb == 3 and (not head or (head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow")) and crl_verb_ready(3, 0.25) then
-                -- EQUIP_BEST_HEAD_ARMOR: ruinshat/slurtlehat (0.90) > footballhat/wathgrithrhat (0.80).
+                -- P0-3 EQUIP_BEST_HEAD_ARMOR: empty slot, absorb > cur + 0.01, or (absorb >= cur - 0.01 && cur < 0.25 && best > cur + 0.15).
                 local it, best_abs, best_pct = combat_find_best_armor(player, "head")
                 if it and G.ACTIONS.EQUIP then
                     local cur_as = head and combat_armor_stats[head.prefab] or nil
                     local cur_abs = cur_as and cur_as.absorb or 0
-                    local cur_pct = head and combat_item_pct(head) or 0
-                    if (not cur_as) or best_abs > cur_abs + 1e-6 or (math.abs(best_abs - cur_abs) <= 1e-6 and best_pct > cur_pct + 0.01) then
+                    local cur_pct = (cur_as and head) and combat_item_pct(head) or 0
+                    local should_swap = (not cur_as) or cur_pct <= 0.0
+                        or (best_abs > cur_abs + 0.01)
+                        or (best_abs >= cur_abs - 0.01 and cur_pct < 0.25 and best_pct > cur_pct + 0.15)
+                    if should_swap then
                         G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
                     end
                 end
             elseif verb == 4 and crl_verb_ready(4, 0.25) then
-                -- EQUIP_BEST_BODY_ARMOR: armormarble/armorruins/armorwood/armorgrass.
+                -- P0-3 EQUIP_BEST_BODY_ARMOR: respect preserve_backpack & exact 3-way threshold.
                 local it, best_abs, best_pct = combat_find_best_armor(player, "body")
                 if it and G.ACTIONS.EQUIP then
-                    local is_pack = body and (body.prefab == "backpack" or body.prefab == "piggyback" or body.prefab == "krampus_sack" or body.prefab == "icepack" or body.prefab == "seedpouch" or body.prefab == "spicepack")
-                    local cur_as = (not is_pack and body) and combat_armor_stats[body.prefab] or nil
-                    local cur_abs = cur_as and cur_as.absorb or 0
-                    local cur_pct = (not is_pack and body) and combat_item_pct(body) or 0
-                    if is_pack or (not cur_as) or best_abs > cur_abs + 1e-6 or (math.abs(best_abs - cur_abs) <= 1e-6 and best_pct > cur_pct + 0.01) then
-                        if is_pack then combat_rl.displaced_backpack_id = tostring(body.GUID) end
-                        G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                    local is_pack = body and combat_backpack_prefabs[body.prefab] == true
+                    local head_as = (head and head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow") and combat_armor_stats[head.prefab] or nil
+                    local head_ok = (head_as ~= nil) and (combat_item_pct(head) > 0.0)
+                    local blocked_by_pack = (combat_rl.preserve_backpack == true) and is_pack and head_ok
+                    if not blocked_by_pack then
+                        local cur_as = (not is_pack and body) and combat_armor_stats[body.prefab] or nil
+                        local cur_abs = cur_as and cur_as.absorb or 0
+                        local cur_pct = (cur_as and body) and combat_item_pct(body) or 0
+                        local should_swap = is_pack or (not cur_as) or cur_pct <= 0.0
+                            or (best_abs > cur_abs + 0.01)
+                            or (best_abs >= cur_abs - 0.01 and cur_pct < 0.25 and best_pct > cur_pct + 0.15)
+                        if should_swap then
+                            if is_pack then combat_rl.displaced_backpack_id = tostring(body.GUID) end
+                            G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                        end
                     end
                 end
             elseif verb == 5 and head and (head.prefab == "slurper" or head.prefab == "bat_boss" or head.prefab == "bat_boss_shadow") and crl_verb_ready(5, 0.25) then
@@ -7907,17 +8059,31 @@ do
                 or ((type(resp.target_id) == "string" or type(resp.target_id) == "number") and tostring(resp.target_id))
                 or combat_rl.last_loot_guids[loot_idx]
             local l_ent = lid and G.Ents[tonumber(lid)] or nil
-            if l_ent and l_ent:IsValid() and l_ent.Transform and not l_ent:HasTag("INLIMBO")
+            local l_meta = lid and combat_rl.last_loot_meta and combat_rl.last_loot_meta[lid] or nil
+            local lmode = combat_rl.loot_mode or "urgent_only"
+            local lm_urgent = (lmode == "urgent_only" or lmode == "wanted" or lmode == "all_drops")
+            local lm_wanted = (lmode == "wanted" or lmode == "all_drops")
+            local loot_allowed = (l_meta == nil)
+                or (l_meta.kind == 0 or l_meta.dropped_gear == true)
+                or (l_meta.urgent == true and lm_urgent)
+                or (l_meta.wanted == true and lm_wanted)
+            if loot_allowed and l_ent and l_ent:IsValid() and l_ent.Transform and not l_ent:HasTag("INLIMBO")
                 and not l_ent:HasTag("animal") and not l_ent:HasTag("bird")
                 and can_see(l_ent) and G.ACTIONS.PICKUP then
                 local ex, _, ez = l_ent.Transform:GetWorldPosition()
                 if ((ex - px)^2 + (ez - pz)^2) <= 72.25 then -- <= 8.5u (8u pickup window + slight client drift)
                     local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == verb and combat_rl.pursuing_id == l_ent.GUID
                     local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
+                    local prev_cnt = same_retry and combat_rl.pursuing_prev_count or nil
+                    if prev_cnt == nil then
+                        local inv_ok3, inv_d3 = pcall(inventory)
+                        prev_cnt = (inv_ok3 and inv_d3 and inv_d3.counts and inv_d3.counts[l_ent.prefab]) or 0
+                    end
                     crl_verb_ready(verb, 0.35)
                     crl_commit_non_loco(same_retry)
                     G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, l_ent, true, 0, nil, nil, nil, false)
                     combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, l_ent.GUID, verb, l_ent
+                    combat_rl.pursuing_prefab, combat_rl.pursuing_prev_count = l_ent.prefab, prev_cnt
                     combat_rl.pursuing_deadline = prev_dl or (t + 2.5)
                     combat_rl.move_hold_req_id = combat_rl.req_id
                 end
@@ -8084,17 +8250,19 @@ do
                         rec_to_make, rec_name = G.AllRecipes.torch, "torch"
                     end
                 elseif verb == 18 then
+                    -- P0-3: Field-craftable footballhat > armorwood > armorgrass ONLY (exclude armormarble, recheck preserve_backpack!).
+                    local is_pack = body and combat_backpack_prefabs[body.prefab] == true
+                    local head_as = (head and head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow") and combat_armor_stats[head.prefab] or nil
+                    local head_ok = (head_as ~= nil) and (combat_item_pct(head) > 0.0)
+                    local can_body_craft = (not combat_rl.preserve_backpack) or (not is_pack) or (not head_ok)
                     if combat_can_craft_recipe(builder, "footballhat", counts, 1, "pigskin", 1) then
                         if (counts.rope or 0) >= 1 and G.AllRecipes.footballhat then rec_to_make, rec_name = G.AllRecipes.footballhat, "footballhat"
                         elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
-                    elseif combat_can_craft_recipe(builder, "armorwood", counts, 2, "log", 8) then
+                    elseif can_body_craft and combat_can_craft_recipe(builder, "armorwood", counts, 2, "log", 8) then
                         if (counts.rope or 0) >= 2 and G.AllRecipes.armorwood then rec_to_make, rec_name = G.AllRecipes.armorwood, "armorwood"
                         elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
-                    elseif combat_can_craft_recipe(builder, "armorgrass", counts, 0, "cutgrass", 10) and (counts.twigs or 0) >= 2 and G.AllRecipes.armorgrass then
+                    elseif can_body_craft and combat_can_craft_recipe(builder, "armorgrass", counts, 0, "cutgrass", 10) and (counts.twigs or 0) >= 2 and G.AllRecipes.armorgrass then
                         rec_to_make, rec_name = G.AllRecipes.armorgrass, "armorgrass"
-                    elseif combat_can_craft_recipe(builder, "armormarble", counts, 2, "marble", 6) then
-                        if (counts.rope or 0) >= 2 and G.AllRecipes.armormarble then rec_to_make, rec_name = G.AllRecipes.armormarble, "armormarble"
-                        elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
                     end
                 elseif verb == 19 then
                     if combat_can_craft_recipe(builder, "hambat", counts, 0, "pigskin", 1) and (counts.twigs or 0) >= 2 and (counts.meat or 0) >= 2 and G.AllRecipes.hambat then
@@ -8111,8 +8279,10 @@ do
                 if rec_to_make and rec_to_make.rpc_id ~= nil then
                     crl_verb_ready(verb, 0.60)
                     crl_commit_non_loco(false)
-                    combat_rl.crafts_performed[#combat_rl.crafts_performed + 1] = {
-                        recipe = rec_name, step = combat_rl.step or 0, t = r2(t - (combat_rl.started_at or t)),
+                    -- Confirm crafts_performed strictly on actual inventory gain (not pre-RPC!).
+                    combat_rl.pending_craft = {
+                        recipe = rec_name, prev_count = counts[rec_name] or 0,
+                        step = combat_rl.step or 0, started_at = t, deadline = t + 3.0,
                     }
                     G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, rec_to_make.rpc_id)
                     combat_rl.move_hold_req_id = combat_rl.req_id
@@ -8173,8 +8343,11 @@ do
         G.TheSim:QueryServer(combat_rl.url, function(body, success, status)
             if my_gen ~= combat_rl.gen then return end
             combat_rl.inflight_count = math.max(0, combat_rl.inflight_count - 1)
-            if not combat_rl.active or my_id <= combat_rl.last_applied then return end
             local reply_t = now()
+            if success and status == 200 then
+                crl_record_rtt((reply_t - sent_at) * 1000.0)
+            end
+            if not combat_rl.active or my_id <= combat_rl.last_applied then return end
             if (reply_t - sent_at) >= 1.0 then
                 combat_rl.fail_streak = (combat_rl.fail_streak or 0) + 1
                 crl_release_movement()
@@ -8237,6 +8410,7 @@ do
         combat_rl.allow_craft = cfg.allow_craft ~= false
         combat_rl.allow_panflute = cfg.allow_panflute ~= false
         combat_rl.preserve_backpack = cfg.preserve_backpack ~= false
+        combat_rl.loot_mode = "urgent_only"
         combat_rl.max_hits_abort = nil
         crl_set_loot_cfg(cfg)
         combat_rl.timeout_seconds = tonumber(cfg.timeout_seconds) or 180
@@ -8262,6 +8436,8 @@ do
         combat_rl.pursuing_id = nil
         combat_rl.pursuing_verb = nil
         combat_rl.pursuing_target = nil
+        combat_rl.pursuing_prefab = nil
+        combat_rl.pursuing_prev_count = nil
         combat_rl.pursuing_deadline = nil
         combat_rl.pending_refuel = nil
         combat_rl.refuel_completed_req_id = nil
@@ -8282,9 +8458,21 @@ do
         combat_rl.loot_collected = {}
         combat_rl.loot_collected_set = {}
         combat_rl.crafts_performed = {}
+        combat_rl.pending_craft = nil
+        combat_rl.pending_pickup_credits = {}
+        combat_rl.recent_vanished_loot = {}
         combat_rl.last_remaining_wanted_loot = {}
         combat_rl.prev_inv_counts = nil
         combat_rl.loot_hold_since = nil
+        combat_rl.loot_hold_first_at = nil
+        combat_rl.loot_hold_loot_n = 0
+        combat_rl.loot_hold_kills_n = 0
+        combat_rl.disengaged_activation_id = nil
+        combat_rl.rtt_samples = {}
+        combat_rl.rtt_head = 0
+        combat_rl.rtt_count = 0
+        combat_rl.rtt_last_ms = nil
+        combat_rl.rtt_max_ms = nil
         combat_rl.displaced_backpack_id = nil
         combat_rl.ground_lantern_id = nil
         combat_rl.ground_torch_ids = {}
@@ -8363,6 +8551,9 @@ do
             allow_craft = combat_rl.allow_craft,
             allow_panflute = combat_rl.allow_panflute,
             preserve_backpack = combat_rl.preserve_backpack,
+            loot_mode = combat_rl.loot_mode,
+            want_loot_urgent = combat_rl.want_loot_urgent,
+            want_loot_optional = combat_rl.want_loot_optional,
             timeout_seconds = 90,
             url = combat_rl.url,
             hz = combat_rl.hz,
@@ -8426,6 +8617,10 @@ do
         combat_rl.move_hold_req_id = nil
         combat_rl.action_hold_until = 0
         combat_rl.pending_refuel = nil
+        combat_rl.pending_craft = nil
+        combat_rl.disengaged_activation_id = nil
+        combat_rl.loot_hold_since = nil
+        combat_rl.loot_hold_first_at = nil
         combat_rl.rpcs = {}
         combat_rl.clear_since = nil
         combat_rl.pending_async_handoff = nil
@@ -8465,6 +8660,21 @@ do
             and combat_rl.activation_id ~= nil and combat_rl.activation_id ~= disarm_act_id then
             return
         end
+        -- P0-4: Persistent bridge polling MUST NEVER clobber flags/backend/url/hz or stop an active
+        -- job-owned (`dst_attack(backend="rl")`) or locally-triggered ambush encounter!
+        if combat_rl.active and (combat_rl.job_id ~= nil or combat_rl.ambush_triggered == true) then
+            if cfg.active ~= true and disarm_act_id ~= nil and disarm_act_id == combat_rl.activation_id then
+                combat_rl.stop("disabled")
+            end
+            return
+        end
+        -- Preserve `control.intent = "disengage"` across bridge sync polls for the same activation_id!
+        local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
+        if combat_rl.active and combat_rl.disengaged_activation_id ~= nil then
+            if cfg.active == true and (want_act_id == nil or want_act_id == combat_rl.disengaged_activation_id) then
+                return
+            end
+        end
         if cfg.backend == "rl" or cfg.backend == "legacy" then
             combat_rl.backend = cfg.backend
         end
@@ -8482,7 +8692,6 @@ do
 
         local want_active = cfg.active == true and type(combat_rl.url) == "string"
             and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
-        local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
         if combat_rl.backend == "legacy" then
             combat_rl.ambush_armed = false
             if combat_rl.active or combat_rl.task then combat_rl.stop("backend_legacy") end
@@ -8543,17 +8752,22 @@ do
     function combat_rl.apply_control(ctrl)
         if type(ctrl) ~= "table" then return end
         combat_rl.mob_policy = type(ctrl.mob_policy) == "table" and ctrl.mob_policy or nil
-        if ctrl.intent == "disengage" and combat_rl.active and combat_rl.mode ~= "evade_and_escape" then
-            combat_rl.mode = "evade_and_escape"
-            combat_rl.target_ids = {}
-            combat_rl.target_set = {}
-            combat_rl.loot_mode = "none"
-            combat_rl.clear_since = nil
-            combat_rl.loot_hold_since = nil
+        if ctrl.intent == "disengage" and combat_rl.active then
+            combat_rl.disengaged_activation_id = combat_rl.activation_id or ("local:" .. tostring(combat_rl.gen))
+            if combat_rl.mode ~= "evade_and_escape" then
+                combat_rl.mode = "evade_and_escape"
+                combat_rl.target_ids = {}
+                combat_rl.target_set = {}
+                combat_rl.loot_mode = "none"
+                combat_rl.clear_since = nil
+                combat_rl.loot_hold_since = nil
+                combat_rl.loot_hold_first_at = nil
+            end
         end
     end
 
     function combat_rl.snapshot()
+        local rtt = crl_rtt_stats()
         return {
             active = combat_rl.active == true,
             backend = combat_rl.backend,
@@ -8565,6 +8779,7 @@ do
             revoked_reason = combat_rl.revoked_reason,
             suspended_command_id = combat_rl.suspended_command_id,
             step = combat_rl.step or 0,
+            rtt = rtt,
             encounter = combat_rl.active and {
                 active = true,
                 mode = combat_rl.mode,
@@ -8573,6 +8788,7 @@ do
                 damage_taken = r2(combat_rl.damage_taken or 0),
                 kills_observed = combat_rl.kills_observed,
                 suspended_command_id = combat_rl.suspended_command_id,
+                rtt = rtt,
             } or {active = false},
             last_receipt = combat_rl.last_receipt,
         }
@@ -8682,7 +8898,9 @@ local function exchange()
         if response.rl_policy ~= nil then pcall(rl_policy.sync, response.rl_policy) end
         if response.combat_mode ~= nil then pcall(combat_rl.sync, response.combat_mode) end
         if combat_rl.apply_control then pcall(combat_rl.apply_control, response.control) end
-        combat:control(response.control)
+        if not (combat_rl.active and response.control and response.control.intent == "disengage") then
+            combat:control(response.control)
+        end
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
             local joining = pending_join
