@@ -40,7 +40,7 @@
 
 1. **10,000-Map Offline Dataset & Polished `map-unet-v2` MPS Checkpoints (`map_model/`):**
    - Generated `5,000` Overworld + `5,000` Caves default survival worlds offline via `dontstarve_dedicated_server_nullrenderer` (`0` failures), filtered `44` rare `>512` worldgen outliers (`10` surface, `34` caves) into deterministic shard-independent 90/5/5 splits (`surface`: `4,490 / 250 / 250`; `caves`: `4,470 / 248 / 248`), padded cleanly to `PAD_SIZE = 512` (`FORMAT_VERSION = 2`, `TAXONOMY_HASH = 3ad1b680272899b5`) using exact DST `GetTileCoordsAtPoint` alignment (`0` impassable POIs). Published publicly as SHA-256-verified POSIX tarballs (`surface.tar`, `caves.tar`, `splits.json`, `manifest.json`) at [`0xflicker/dst-mcp-map-dataset`](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset) (tag `map-dataset-v1`; see [`docs/MAP_UNET.md`](MAP_UNET.md#provisioning-the-10000-map-dataset-localmap_dataset) for Windows PowerShell and `hf` sync commands).
-   - Trained & polished two 9.76M-param `MapUNet` checkpoints on Apple MPS (`bf16`, GPU-side `PoiTargetSmoother`, 30 base epochs + 40 warm-cosine-restart polishing epochs with `batch_size=2 × grad_accum=4`, `lr=6e-4 → 3e-5`, zero overfitting — published as **`map-unet-v2`**):
+   - Trained & polished two 9.76M-param `MapUNet` checkpoints on Apple MPS (`bf16`, GPU-side `PoiTargetSmoother`, initial 30-epoch runs selecting Overworld `ep 29` and Caves `ep 30` followed by 40 warm-cosine-restart polishing epochs each with `batch_size=2 × grad_accum=4`, `lr=6e-4 → 3e-5`, zero overfitting — published as **`map-unet-v2`**):
      - **Overworld (`.local/map_model/surface_unet.pt`, ep 69):** `val_loss = 0.5237` (250-map test `0.5159` vs `v1` `0.5299`), test `fog_mIoU = 0.2425` (vs `v1` `0.2319`); 100-map test peak localization (`top-1` / `top-3` tiles): `pighouse 23.1t/10.0t`, `gold_rock 18.4t/8.4t`, `oasis 103.0t/76.3t`, `pigking 114.6t/88.5t`.
      - **Caves (`.local/map_model/caves_unet.pt`, ep 70):** `val_loss = 0.5682` (248-map test `0.5717` vs `v1` `0.5808`), test `fog_mIoU = 0.1389` (vs `v1` `0.1348`); 100-map test peak localization: `lightbulb 5.1t/1.7t`, `glowberry 18.5t/7.5t`, `ancient_altar 51.0t/32.1t`, `ancient_guardian 126.6t/102.2t`.
 2. **Expected-Travel-Time Frontier Ranker & 50-Map Held-Out Test Benchmarks (`map_model/frontier_planner.py`, `eval_travel.py`):**
@@ -77,6 +77,9 @@
    - Pull the verified Overworld (`surface_unet.pt`) and Caves (`caves_unet.pt`) checkpoints (`~37 MB` each) directly into `.local/map_model/` with SHA-256 verification (no Hugging Face CLI required):
      ```powershell
      npm run map:download
+     # Upgrading from map-unet-v1? Preserve any locally trained checkpoints first (or pass --out-dir <path>),
+     # then replace existing checkpoints intentionally with:
+     npm run map:download -- --force
      ```
    - Or sync the published 10,000-map dataset ([`0xflicker/dst-mcp-map-dataset`](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset), tag `map-dataset-v1`; see [`docs/MAP_UNET.md`](MAP_UNET.md#provisioning-the-10000-map-dataset-localmap_dataset)) into `.local/map_dataset/` (or regenerate locally) to train/evaluate on PC CUDA:
      ```powershell

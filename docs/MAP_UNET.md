@@ -39,6 +39,10 @@ Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.wat
 # Downloads surface_unet.pt + caves_unet.pt (~37 MB each) into .local/map_model/
 # with SHA-256 integrity verification (Node >= 22 only, no Hugging Face CLI needed)
 npm run map:download
+
+# Upgrading from map-unet-v1? Back up any locally trained checkpoints (or pass --out-dir <path>),
+# then pass --force to intentionally replace existing checkpoints with map-unet-v2:
+npm run map:download -- --force
 ```
 
 Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Existing checkpoints matching the expected SHA-256 are skipped; differing existing files (such as earlier releases like `map-unet-v1` or locally trained models) are preserved unless `--force` is passed. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
@@ -171,7 +175,7 @@ Delegate a targeted search via `dst_plan` or `dst_task_start`:
 
 ## Held-Out Benchmark Summary (`map-unet-v2`, 69/70-Epoch MPS Checkpoints)
 
-Trained on `4,490` Overworld + `4,470` Caves maps (`4,990` / `4,966` valid `<=512` maps after filtering 44 worldgen outliers): 30 base epochs + 40 warm-cosine-restart polishing epochs (`batch_size=2 × grad_accum=4`, `lr=6e-4 → 3e-5`, best checkpoints at Overworld `ep 69` and Caves `ep 70`). Evaluated strictly on unseen held-out test maps (`100` maps for fog localization, `50` maps per shard for strict revealed-only 120-step travel-time benchmark):
+Trained on `4,490` Overworld + `4,470` Caves maps (`4,990` / `4,966` valid `<=512` maps after filtering 44 worldgen outliers): initial 30-epoch runs selected best checkpoints at Overworld `epoch 29` and Caves `epoch 30`, followed by 40 warm-cosine-restart polishing epochs each (`batch_size=2 × grad_accum=4`, `lr=6e-4 → 3e-5`, best checkpoints at Overworld `ep 69` and Caves `ep 70`). Evaluated strictly on unseen held-out test maps (`100` maps for fog localization, `50` maps per shard for strict revealed-only 120-step travel-time benchmark):
 
 | Shard | Target POI | Test Peak Dist (`top-1` / `top-3`) | 50-Map Find Rate (Baseline → UNet v2) | Paired Travel Saved |
 | :--- | :--- | :---: | :---: | :---: |

@@ -186,6 +186,8 @@ npm run map:download
 npm run map:serve
 ```
 
+> Upgrading an existing `map-unet-v1` checkout? Existing checkpoints with differing digests are preserved by default — back up any locally trained checkpoints first (or pass `--out-dir <path>`), then run `npm run map:download -- --force` to replace them with `map-unet-v2`.
+
 The 10,000-map Overworld & Caves training/evaluation dataset is also hosted publicly on [Hugging Face (`0xflicker/dst-mcp-map-dataset`, tag `map-dataset-v1`)](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset). See [docs/MAP_UNET.md](docs/MAP_UNET.md) for verified dataset download instructions, offline generation (`npm run map:generate`), training (`npm run map:train`), evaluation (`npm run map:eval`), `dst_predict_map` / `dst_watch_pois` / `find_poi` usage, and Windows PC setup.
 
 ## Ancient Guardian Combat RL (`GRU-256`)

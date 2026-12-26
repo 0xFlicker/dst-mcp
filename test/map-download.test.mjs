@@ -361,6 +361,28 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
 });
 
 test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on default release without fetching manifest', async () => {
+  // 0. Independent literal regression check on shipped map-unet-v2 pins (F-001)
+  assert.deepEqual(PINNED_MAP_UNET_RELEASE, {
+    repo: '0xflicker/dst-mcp-models',
+    revision: 'map-unet-v2',
+    trackingRevision: 'map-unet-v2',
+    taxonomyHash: '3ad1b680272899b5',
+    files: {
+      surface: {
+        remotePath: 'map_unet/surface_unet.pt',
+        filename: 'surface_unet.pt',
+        sha256: '9772b3e979ea4c30c23b415b043cd9e79d53214d9803b3a27c07282261ec6d0a',
+        bytes: 39073724,
+      },
+      caves: {
+        remotePath: 'map_unet/caves_unet.pt',
+        filename: 'caves_unet.pt',
+        sha256: '9259b2d6819744829064247cdf99bd824bfcb27b70096a2a0ab31f8cf59a6ce4',
+        bytes: 39065070,
+      },
+    },
+  });
+
   const seenUrls = [];
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-pinned-'));
   try {
