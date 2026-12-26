@@ -2991,7 +2991,7 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         engine_fingerprint()
     );
     assert_eq!(OBS_SCHEMA_VERSION, "combat_v2");
-    assert_eq!(SIM_SEMANTICS_REV, 10);
+    assert_eq!(SIM_SEMANTICS_REV, 11);
     assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c, "OBS_SCHEMA_HASH MUST remain frozen!");
     assert_eq!(OBS_DIM, 948);
     assert_eq!(VERB_ACTIONS, 44);
@@ -3810,10 +3810,10 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
 #[test]
 fn truth_gate_rev10_codex_p0_p1_regressions() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 10);
+    assert_eq!(SIM_SEMANTICS_REV, 11);
     assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c);
     println!(
-        "REV10_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        "REV11_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
         engine_fingerprint()
     );
@@ -4084,6 +4084,84 @@ fn truth_gate_rev10_codex_p0_p1_regressions() {
         assert!(
             e.player.has_hambat && e.player.hambat_freshness > 0.75 && e.player.spare_weapons.is_empty(),
             "P1-8: Rotting primary Hambat MUST promote stowed spare Hambat!"
+        );
+    }
+
+    // 7. `rev 11` (`#276`):
+    //    (a) Involuntary urgent `DroppedGear` (Slurper helmet / Frog weapon) MUST block `Won` & timeout
+    //        even when `loot_mode_urgent == false`, while voluntary self-dropped Backpack stays non-blocking!
+    //    (b) `DefendOnly` clear excludes non-goal `MonkeyNormal` (matching Lua & `serve.py`)!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Slurper as u32);
+        let mut eg = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1101);
+        eg.arena.needs_light = false;
+        eg.goal.loot_mode_urgent = false; // Crucial: off by default on sid=38, 55, 57!
+        eg.goal.loot_mode_wanted = false;
+        eg.mobs[0].hp = 0.0;
+        eg.mobs[0].enter_state(MobState::Dead, 30);
+        eg.hazards.spawn_dropped_gear(
+            eg.player.x + 2.0,
+            eg.player.z,
+            dst_combat_sim::hazards::GearItem::Armor {
+                kind: ArmorKind::FootballHat,
+                durability: ARMOR_DURABILITY,
+            },
+        );
+        eg.step_single_tick();
+        assert!(
+            !eg.done,
+            "rev11: Involuntary DroppedGear (is_urgent=true) MUST hold Won even when loot_mode_urgent=false!"
+        );
+        for _ in 0..180 {
+            eg.step_single_tick();
+            if eg.done {
+                break;
+            }
+        }
+        assert!(
+            eg.done && eg.outcome == Outcome::Timeout && eg.hazards.urgent_loot_lost == 1,
+            "rev11: Abandoning involuntary DroppedGear for 6s with loot_mode_urgent=false MUST Timeout + urgent_loot_lost=1!"
+        );
+
+        // Voluntary self-dropped Backpack (`is_urgent=false`) does NOT block Won!
+        let mut eb = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1102);
+        eb.arena.needs_light = false;
+        eb.goal.loot_mode_urgent = false;
+        eb.mobs[0].hp = 0.0;
+        eb.mobs[0].enter_state(MobState::Dead, 30);
+        eb.hazards.spawn_voluntary_dropped_gear(
+            eb.player.x + 2.0,
+            eb.player.z,
+            dst_combat_sim::hazards::GearItem::Backpack,
+        );
+        eb.step_single_tick();
+        assert!(
+            eb.done && eb.outcome == Outcome::Won,
+            "rev11: Voluntary self-dropped Backpack (is_urgent=false) must NOT block Won!"
+        );
+
+        // `DefendOnly` clear excludes non-goal `MonkeyNormal` (even if targeting within 22u)!
+        cfg.scenario_id = Some(SpeciesId::MonkeyNormal as u32);
+        let mut em = CombatEnv::new(Arc::clone(&bank), cfg, 1103);
+        em.arena.needs_light = false;
+        em.goal.mode = GoalMode::DefendOnly;
+        em.tick = 100;
+        em.player.x = 0.0;
+        em.player.z = 0.0;
+        em.mobs[0].x = 8.0;
+        em.mobs[0].z = 0.0;
+        em.mobs[0].target = MobTarget::Player;
+        em.mobs[0].is_goal_target = true;
+        em.step_single_tick();
+        assert!(!em.done, "rev11: DefendOnly MUST hold for goal-target MonkeyNormal within 22u!");
+        em.mobs[0].is_goal_target = false;
+        em.step_single_tick();
+        assert!(
+            em.done && em.outcome == Outcome::Won,
+            "rev11: DefendOnly MUST exclude non-goal MonkeyNormal from blocking clear!"
         );
     }
 }

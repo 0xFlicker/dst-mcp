@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use arena::{dist, dist_sq, ArenaBank, ArenaState};
 use config::*;
-use hazards::{HazardWorld, ProjectileKind};
+use hazards::{HazardWorld, LootKind, ProjectileKind};
 use latency::{LatencyQueue, PolicyAction, VerbAction};
 use mobs::{apply_share_target, spawn_death_loot, Mob, MobState, MobTickEvents};
 use obs::{
@@ -2128,20 +2128,20 @@ impl CombatEnv {
         }
         let no_waves = self.pending_waves.is_empty();
         let no_imminent_hazard = !self.has_imminent_lethal_hazard();
-        let uncollected_urgent_cnt: u32 = if self.goal.loot_mode_urgent {
-            self.hazards
-                .loot
-                .iter()
-                .filter(|g| {
-                    g.alive
-                        && g.is_urgent
-                        && !self.hazards.is_in_fire_danger(g.x, g.z)
-                        && self.player.can_pickup_loot(g)
-                })
-                .count() as u32
-        } else {
-            0
-        };
+        // `rev 11`: Always require recovery of involuntary urgent `DroppedGear` (e.g. Slurper
+        // knocked-off helmet / Frog stolen weapon) even when `loot_mode_urgent == false`!
+        let uncollected_urgent_cnt: u32 = self
+            .hazards
+            .loot
+            .iter()
+            .filter(|g| {
+                g.alive
+                    && g.is_urgent
+                    && (self.goal.loot_mode_urgent || g.kind == LootKind::DroppedGear)
+                    && !self.hazards.is_in_fire_danger(g.x, g.z)
+                    && self.player.can_pickup_loot(g)
+            })
+            .count() as u32;
         let urgent_loot_done = uncollected_urgent_cnt == 0;
         let wanted_loot_done = !self.goal.loot_mode_wanted
             || !self.hazards.loot.iter().any(|g| {
@@ -2223,16 +2223,19 @@ impl CombatEnv {
                 }
             }
             GoalMode::DefendOnly => {
-                // `rev 10` (`P1-11`): unified 3-way `DefendOnly` clear predicate matching Lua & `serve.py`!
+                // `rev 11`: unified 3-way `DefendOnly` clear predicate matching Lua & `serve.py`
+                // (incl. non-goal `MonkeyNormal` exclusion)!
                 let any_awake_targeting = self.mobs.iter().any(|m| {
                     m.alive()
                         && !m.is_sleeping_tag
+                        && (m.species != SpeciesId::MonkeyNormal || m.is_goal_target)
                         && m.targeting_player()
                         && dist(self.player.x, self.player.z, m.x, m.z) <= 22.0
                 });
                 let any_awake_hostile = self.mobs.iter().any(|m| {
                     m.alive()
                         && !m.is_sleeping_tag
+                        && (m.species != SpeciesId::MonkeyNormal || m.is_goal_target)
                         && (m.is_hostile_to_player(&self.player) || m.is_goal_target)
                         && dist(self.player.x, self.player.z, m.x, m.z) <= 14.0
                 });

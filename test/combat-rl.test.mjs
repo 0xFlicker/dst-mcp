@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.21.2", "Expected adapter version 0.21.2")
+assert(last_exchange_obs.observation.adapter.version == "0.21.3", "Expected adapter version 0.21.3")
 local has_cap, has_v2 = false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -385,7 +385,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.21.2');
+  assert.equal(out.adapter_version, '0.21.3');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -3370,6 +3370,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(twigsFull.wanted, true, 'P1: twigs under all_drops sets wanted=true');
   assert.equal(grassPart.can_pickup_now, true, 'P1: partial stack of 10/40 cutgrass with 0 free slots MUST report can_pickup_now=true');
   assert.equal(carrotLoot.edible_by_mobs, true, 'P1: carrot must flag edible_by_mobs=true (MOB_EDIBLE_LOOT_PREFABS parity)');
+  assert.equal(carrotLoot.contested_by_mob, false, 'P1 rev11: carnivore hound/spider MUST NOT contest veggie carrot (meat_edible only)');
   assert.equal(meat1Loot.contested_by_mob, true, 'P1: hound at 25u (<= 30u) MUST contest edible meat');
   const twigsOv = out.f_loot_ov.loot.find(l => l.prefab === 'twigs');
   assert.equal(out.f_loot_ov.p.inv.free_slots, 4, 'P1: backpack overflow must contribute free_slots when main inventory is full');
@@ -3805,7 +3806,8 @@ TEST_RESULT = jsonenv.encode_compliant({
   });
   assert.equal(torchOnlySwap.outcome, 'failed', 'P2: low_dur_weapon must NOT pass on torch-only weapon swap');
 
-  // P1-4: serve.py loot_hold handles sim_t=0.0, ignores can_see=False at 5u, and does NOT restart timer on visibility flicker!
+  // P1-4 rev11: serve.py loot_hold handles sim_t=0.0, ignores can_see=False, does NOT restart on visibility flicker,
+  // ordinary weapon swap (spear->cane), or a living mob walking out of 32u scan radius!
   let pyOut = null;
   try {
     pyOut = execFileSync(process.execPath, [join(project, 'scripts/map-python.mjs'), '-c', `
@@ -3813,18 +3815,20 @@ import json
 from sim.combat_train.model import CombatActorCritic
 from sim.combat_train.serve import CombatLivePolicyEngine
 eng = CombatLivePolicyEngine(CombatActorCritic(), device='cpu', deterministic=True)
-base = {'schema_version':'combat_v2','session':'s0','combat_gen':1,'lc':'in_game','goal':{'mode':'clear_hostiles','loot_mode':'urgent_only','want_loot_urgent':['meat']},'p':{'x':0,'z':0,'hp':150,'max_hp':150,'inv':{'free_slots':5,'meat_cnt':0}},'mobs':[],'hazards':[]}
+base = {'schema_version':'combat_v2','session':'s0','combat_gen':1,'lc':'in_game','goal':{'mode':'clear_hostiles','loot_mode':'urgent_only','want_loot_urgent':['meat']},'p':{'x':0,'z':0,'hp':150,'max_hp':150,'hands':'spear','inv':{'free_slots':5,'meat_cnt':0}},'mobs':[],'hazards':[]}
 m1 = {'id':'m1','prefab':'meat','x':2,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':True,'can_see':True}
 m2 = {'id':'m2','prefab':'meat','x':3,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':True,'can_see':True}
+far_mob = {'id':'99','prefab':'beefalo','x':30,'z':0,'dead':False,'hostile':False,'targeting':False}
 # Start at sim_t = 0.0 (previously falsy in loot_hold_first_t or now_t!)
-assert not eng.step({**base,'seq':1,'sim_t':0.0,'loot':[m1, m2]})['handoff_ready']
-assert not eng.step({**base,'seq':2,'sim_t':3.0,'loot':[m1, m2]})['handoff_ready']
-# Flicker m2 away WITHOUT inventory gain (previously reset loot_hold_since_t via pending_ids < loot_hold_pending_ids!)
-assert not eng.step({**base,'seq':3,'sim_t':3.5,'loot':[m1]})['handoff_ready']
+assert not eng.step({**base,'seq':1,'sim_t':0.0,'mobs':[far_mob],'loot':[m1, m2]})['handoff_ready']
+assert not eng.step({**base,'seq':2,'sim_t':3.0,'mobs':[far_mob],'loot':[m1, m2]})['handoff_ready']
+# Flicker m2 away + swap spear->cane + far neutral mob walks out of 32u WITHOUT kill/pickup -> MUST NOT reset timer!
+p_cane = {**base['p'], 'hands': 'cane'}
+assert not eng.step({**base,'p':p_cane,'seq':3,'sim_t':3.5,'mobs':[],'loot':[m1]})['handoff_ready']
 # At 6.2s + 0.5s clear_since -> MUST hand off (timer never restarted!)
-eng.step({**base,'seq':4,'sim_t':6.2,'loot':[m1, m2]})
-r_done = eng.step({**base,'seq':5,'sim_t':6.7,'loot':[m1, m2]})
-assert r_done['handoff_ready'], f'Expected handoff after 6s without flicker reset, got {r_done}'
+eng.step({**base,'p':p_cane,'seq':4,'sim_t':6.2,'mobs':[],'loot':[m1, m2]})
+r_done = eng.step({**base,'p':p_cane,'seq':5,'sim_t':6.7,'mobs':[],'loot':[m1, m2]})
+assert r_done['handoff_ready'], f'Expected handoff after 6s without swap/walkout/flicker reset, got {r_done}'
 # Hidden item (can_see=False) at 5u MUST NOT hold handoff!
 eng2 = CombatLivePolicyEngine(CombatActorCritic(), device='cpu', deterministic=True)
 hidden = {'id':'h1','prefab':'meat','x':5,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':False,'can_see':False}
@@ -3837,4 +3841,20 @@ print(json.dumps({'ok': True}))
     if (!/No module named|python|ENOENT/i.test(String(err.stderr ?? err.message))) throw err;
   }
   if (pyOut) assert.equal(JSON.parse(pyOut.trim()).ok, true);
+
+  // P1-2 rev11: bridge.setCombatMode scoped ambush disarm omitting ambush_armed MUST default ambush_armed=false!
+  const ambBridge = new GameBridge();
+  ambBridge.exchange({
+    session: 's-amb', seq: 1, lifecycle: 'in_game',
+    observation: {
+      lifecycle: 'in_game',
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      combat_rl: { active: true, backend: 'rl', ambush_armed: true, ambush_triggered: true, activation_id: 'ambush:2' },
+    },
+    results: [],
+  });
+  ambBridge.combatMode.backend = 'rl';
+  ambBridge.combatMode.ambush_armed = true;
+  const disarmedAmb = ambBridge.setCombatMode({ active: false, combat_backend: 'rl', expected_activation_id: 'ambush:2', expected_session: 's-amb' });
+  assert.equal(disarmedAmb.ambush_armed, false, 'rev11: scoped ambush disarm omitting ambush_armed MUST default ambush_armed=false');
 });

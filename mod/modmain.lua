@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.21.2"
+local adapter_version = "0.21.3"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -6740,7 +6740,7 @@ do
                         tier = 0, kind = 0, d2 = d2, guid_num = guid_num,
                         id = id_str, prefab = pr, x = ex, z = ez,
                         dropped_gear = true, urgent = false, wanted = true,
-                        edible = false, stackable = false, can_see = can_see_ent,
+                        edible = false, meat_edible = false, stackable = false, can_see = can_see_ent,
                     }
                 elseif pr ~= "minotaur" and not ent:HasTag("player") and not ent:HasTag("FX") then
                     local mob_combat = ent.replica and ent.replica.combat
@@ -6944,7 +6944,8 @@ do
                     tier = l_tier, kind = l_kind, d2 = d2, guid_num = guid_num,
                     id = id_str, prefab = pr, x = ex, z = ez,
                     dropped_gear = frog_stolen == true, urgent = is_urgent == true, wanted = is_wanted == true,
-                    edible = combat_is_mob_edible(ent) == true, stackable = is_stk == true, can_see = can_see_ent,
+                    edible = combat_is_mob_edible(ent) == true, meat_edible = combat_is_meat_item(ent) == true,
+                    stackable = is_stk == true, can_see = can_see_ent,
                 }
             end
         end
@@ -7056,19 +7057,20 @@ do
                 if not m.dead and not m.sleeping then
                     local md2 = (m.x - it.x)^2 + (m.z - it.z)^2
                     local not_targeting = (m.targeting ~= true)
-                    -- P1-5: 3-way contested-loot parity (obs.rs = dataset.py = modmain.lua):
-                    -- monkey_normal unaggroed <=10u (incl. non-edible), werepig <=10u even while aggroed,
-                    -- hound* unaggroed <=30u, spider*/pigman unaggroed <=10u.
+                    -- P1-5 rev11: 3-way diet + contested-loot parity (obs.rs = dataset.py = modmain.lua):
+                    -- monkey_normal unaggroed <=10u (incl. non-edible), werepig <=10u even aggroed (edible),
+                    -- pigman unaggroed <=10u (edible), hound* unaggroed <=30u (meat_edible ONLY),
+                    -- spider* unaggroed <=10u (meat_edible ONLY).
                     if m.prefab == "monkey" and m.nightmare ~= true and not_targeting and md2 <= 100.0 then
                         contested = true; break
                     elseif it.edible then
                         local is_hound = m.prefab and m.prefab:find("hound") ~= nil
+                        local is_spider = m.prefab and m.prefab:sub(1, 6) == "spider"
                         if m.werepig == true and md2 <= 100.0 then
                             contested = true; break
-                        elseif is_hound and not_targeting and md2 <= 900.0 then
+                        elseif it.meat_edible and is_hound and not_targeting and md2 <= 900.0 then
                             contested = true; break
-                        elseif not_targeting and md2 <= 100.0 and (m.prefab == "pigman"
-                            or (m.prefab and m.prefab:sub(1, 6) == "spider")) then
+                        elseif not_targeting and md2 <= 100.0 and (m.prefab == "pigman" or (it.meat_edible and is_spider)) then
                             contested = true; break
                         end
                     end

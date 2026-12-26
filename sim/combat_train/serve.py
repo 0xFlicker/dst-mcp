@@ -158,7 +158,8 @@ class CombatLivePolicyEngine:
         self.loot_hold_first_t: Optional[float] = None
         self.loot_hold_prev_inv_counts: Optional[dict[str, int]] = None
         self.loot_hold_prev_eq: tuple[Optional[str], Optional[str], Optional[str]] = (None, None, None)
-        self.loot_hold_prev_alive: Optional[int] = None
+        self.loot_hold_seen_dead_ids: set[str] = set()
+        self.loot_hold_prev_kills: int = 0
         self.verb_counts: list[int] = [0] * VERB_ACTIONS
 
         self._reset_locked(bump_episode=False)
@@ -217,7 +218,8 @@ class CombatLivePolicyEngine:
         self.loot_hold_first_t = None
         self.loot_hold_prev_inv_counts = None
         self.loot_hold_prev_eq = (None, None, None)
-        self.loot_hold_prev_alive = None
+        self.loot_hold_seen_dead_ids = set()
+        self.loot_hold_prev_kills = 0
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
@@ -472,18 +474,28 @@ class CombatLivePolicyEngine:
             str(p.get("head")).lower() if p.get("head") else None,
             str(p.get("body")).lower() if p.get("body") else None,
         )
-        cur_alive = len(raw_mobs)
+        dead_ids_now = {
+            str(m.get("id"))
+            for m in (frame.get("mobs") or [])
+            if isinstance(m, dict) and bool(m.get("dead", False)) and m.get("id") is not None
+        }
+        new_dead = dead_ids_now - self.loot_hold_seen_dead_ids
+        self.loot_hold_seen_dead_ids |= dead_ids_now
+        cur_kills = max(
+            len(self.loot_hold_seen_dead_ids),
+            int(frame.get("kills_count", 0) or 0),
+        )
         confirmed_progress = False
         if self.loot_hold_prev_inv_counts is not None:
             if any(v > self.loot_hold_prev_inv_counts.get(k, 0) for k, v in cur_inv_counts.items()):
                 confirmed_progress = True
-            elif any(cur_eq[i] is not None and cur_eq[i] != self.loot_hold_prev_eq[i] for i in range(3)):
+            elif any(self.loot_hold_prev_eq[i] is None and cur_eq[i] is not None for i in range(3)):
                 confirmed_progress = True
-            elif self.loot_hold_prev_alive is not None and cur_alive < self.loot_hold_prev_alive:
+            elif bool(new_dead) or cur_kills > self.loot_hold_prev_kills:
                 confirmed_progress = True
         self.loot_hold_prev_inv_counts = cur_inv_counts
         self.loot_hold_prev_eq = cur_eq
-        self.loot_hold_prev_alive = cur_alive
+        self.loot_hold_prev_kills = cur_kills
 
         can_see_by_id: dict[str, bool] = {}
         for lt in frame.get("loot") or []:

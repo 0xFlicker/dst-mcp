@@ -477,11 +477,12 @@ export class GameBridge {
           throw new Error('A different combat_rl activation owns the client; refusing unscoped disarm.');
         }
       }
+      const defaultAmbush = expected_activation_id?.startsWith('ambush:') ? false : this.combatMode.ambush_armed;
       this.combatMode = {
         ...this.combatMode,
         active: false,
         backend: resolvedBackend,
-        ambush_armed: resolvedBackend === 'rl' ? (ambush_armed ?? this.combatMode.ambush_armed) : false,
+        ambush_armed: resolvedBackend === 'rl' ? (ambush_armed ?? defaultAmbush) : false,
         mode: mode ?? this.combatMode.mode,
         target_ids: target_ids !== undefined ? cleanTargets : [],
         flee_dx: flee_bearing !== undefined ? flee_dx : 0,

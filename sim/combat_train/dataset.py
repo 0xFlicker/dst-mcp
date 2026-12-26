@@ -1877,6 +1877,11 @@ class CombatFrameObsTracker:
                 if lt.get("edible_by_mobs") is not None
                 else (pref in MOB_EDIBLE_LOOT_PREFABS)
             )
+            meat_edible = bool(
+                lt.get("meat_edible")
+                if lt.get("meat_edible") is not None
+                else (pref in MEAT_AGGRO_PREFABS)
+            )
             if lt.get("contested_by_mob") is not None:
                 contested = bool(lt["contested_by_mob"])
             else:
@@ -1886,24 +1891,26 @@ class CombatFrameObsTracker:
                         continue
                     sp = m["species_id"]
                     md = math.hypot(m["x"] - lx, m["z"] - lz)
-                    # Build 768999 (#271) 3-way contested-loot parity:
+                    # Build 768999 (#271/#276) 3-way diet + contested-loot parity:
                     # - monkey_normal (24): unaggroed <=10u steals ANY loose item (incl. non-edible gear)
-                    # - werepig (7): edible <=10u even while aggroed/targeting
-                    # - spider* (0..4) / pigman (9): edible & unaggroed <=10u
-                    # - hound* (10..12): edible & unaggroed <=30u
+                    # - werepig (7): omnivore edible <=10u even while aggroed/targeting
+                    # - pigman (9): omnivore edible & unaggroed <=10u
+                    # - spider* (0..4): carnivore meat_edible & unaggroed <=10u
+                    # - hound* (10..12): carnivore meat_edible & unaggroed <=30u
                     # - monkey_nightmare (25): never steals
                     if sp == 24 and (not m["targeting_player"]) and md <= 10.0:
                         contested = True
                         break
-                    if not edible:
-                        continue
-                    if sp == 7 and md <= 10.0:
+                    if sp == 7 and edible and md <= 10.0:
                         contested = True
                         break
-                    if sp in (0, 1, 2, 3, 4, 9) and (not m["targeting_player"]) and md <= 10.0:
+                    if sp == 9 and edible and (not m["targeting_player"]) and md <= 10.0:
                         contested = True
                         break
-                    if sp in (10, 11, 12) and (not m["targeting_player"]) and md <= 30.0:
+                    if sp in (0, 1, 2, 3, 4) and meat_edible and (not m["targeting_player"]) and md <= 10.0:
+                        contested = True
+                        break
+                    if sp in (10, 11, 12) and meat_edible and (not m["targeting_player"]) and md <= 30.0:
                         contested = True
                         break
             if lt.get("in_fire_danger") is not None:

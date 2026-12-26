@@ -1,6 +1,6 @@
 """General DST RL Combat training, evaluation, Behavior Runner & loopback serving package (`combat_v2`).
 
-Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 10`, DST Build 768999).
+Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 11`, DST Build 768999).
 - 100% client-visible flat observation tensor (`OBS_DIM = 948` float32, 3,792 B/env):
   - `self_state[68]` (`0..68`): vitals, kinematics, speed mult, abstract weapon/armor/craftability
   - `goal_cond[16]` (`68..84`): goal mode, flee bearing, budgets, craft/loot flags
@@ -115,9 +115,9 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
-# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 10`).
+# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 11`).
 EXPECTED_OBS_SCHEMA_HASH = 0xE083E85C872FC41C
-EXPECTED_ENGINE_FINGERPRINT = 0x93BDC4569283E89A
+EXPECTED_ENGINE_FINGERPRINT = 0x6CB3FEE76282B657
 SCHEMA_HASH_SYNCED_WITH_RUST = True
 
 # Verified `.local/combat_arenas/` DSTCA001 v1 SHA-256 locks (docs/COMBAT_ONTOLOGY.md §5.2)

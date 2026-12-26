@@ -707,15 +707,28 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         self.assertEqual(float(res_auth.obs[LOOT_OFFSET + ax_i * LOOT_FEAT_DIM + 8]), 1.0)
         # Meat near targeting hound (not unaggroed!) is NOT contested by targeting hound!
         self.assertEqual(float(res_auth.obs[LOOT_OFFSET + mt_i * LOOT_FEAT_DIM + 8]), 0.0)
-        # Unaggroed hound <=30u DOES contest edible meat!
+        # Unaggroed hound <=30u contests carnivore meat, NOT veggie carrot (#276 diet parity)!
         fr_auth2 = self._base_frame(
             sim_t=10.7,
             mobs=[{"id": "h_idle", "prefab": "hound", "x": 25.0, "z": 0.0, "hostile": True, "targeting": False}],
-            loot=[{"id": "mt_idle", "prefab": "meat", "x": 3.0, "z": 0.0, "urgent": True, "wanted": True}],
+            loot=[
+                {"id": "mt_idle", "prefab": "meat", "x": 3.0, "z": 0.0, "urgent": True, "wanted": True},
+                {"id": "car1", "prefab": "carrot", "x": 4.0, "z": 0.0, "urgent": False, "wanted": True},
+            ],
         )
         res_auth2 = tracker.extract_frame(fr_auth2)
         mt2_i = res_auth2.loot_guids.index("mt_idle")
+        car_i = res_auth2.loot_guids.index("car1")
         self.assertEqual(float(res_auth2.obs[LOOT_OFFSET + mt2_i * LOOT_FEAT_DIM + 8]), 1.0)
+        self.assertEqual(float(res_auth2.obs[LOOT_OFFSET + car_i * LOOT_FEAT_DIM + 8]), 0.0)
+        # Unaggroed pigman <=10u DOES contest carrot (omnivore)!
+        fr_auth3 = self._base_frame(
+            sim_t=10.8,
+            mobs=[{"id": "pig_idle", "prefab": "pigman", "x": 8.0, "z": 0.0, "hostile": False, "targeting": False}],
+            loot=[{"id": "car2", "prefab": "carrot", "x": 4.0, "z": 0.0, "urgent": False, "wanted": True}],
+        )
+        res_auth3 = tracker.extract_frame(fr_auth3)
+        self.assertEqual(float(res_auth3.obs[LOOT_OFFSET + res_auth3.loot_guids.index("car2") * LOOT_FEAT_DIM + 8]), 1.0)
 
     def test_frankenpig_panflute_immunity_and_susceptible_contrast(self) -> None:
         tracker = CombatFrameObsTracker()
