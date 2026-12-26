@@ -240,6 +240,7 @@ MOB_EDIBLE_LOOT_PREFABS: frozenset[str] = MEAT_AGGRO_PREFABS | frozenset(
         "red_cap",
         "green_cap",
         "blue_cap",
+        "trailmix",
     }
 )
 
@@ -555,6 +556,8 @@ def is_panflute_susceptible(species_id: int, ent: Optional[dict[str, Any]] = Non
         return False
     if ent is not None:
         tags = _tag_set(ent)
+        if bool(ent.get("invisible")) or ("invisible" in tags):
+            return False
         if bool(ent.get("vampire_bunny")) or ("vampire_bunny" in tags):
             return False
         if species_id in (
@@ -1656,7 +1659,10 @@ class CombatFrameObsTracker:
 
             if kid == HAZ_DROPPED_GEAR:
                 # Route dropped gear to dedicated `loot_tokens[8]` so hazards never evict dropped gear!
-                loot_candidates_raw.append({**h, "dropped_gear": True})
+                # Strip hazard `kind_id=13` so loot classification resolves to `LOOT_DROPPED_GEAR=0`.
+                loot_item = {k: v for k, v in h.items() if k != "kind_id"}
+                loot_item["dropped_gear"] = True
+                loot_candidates_raw.append(loot_item)
                 continue
 
             if kid == HAZ_CAMPFIRE_OR_AMBIENT_LIGHT and dist > AMBIENT_LIGHT_OBS_RANGE:

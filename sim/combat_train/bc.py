@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -193,10 +194,11 @@ def collect_filtered_episodes(
     randomize: bool = True,
     rtt_mean_ms: float = 210.0,
     rtt_jitter_ms: float = 70.0,
+    ticks_per_step: int = 3,
     seed_base: int = TRAIN_SEED_MIN + 200_000,
     num_envs: int = 16,
     num_threads: int = 8,
-    max_steps: int = 2700,
+    max_steps: Optional[int] = None,
     teacher_model: Optional[CombatActorCritic] = None,
     device: torch.device = torch.device("cpu"),
     lib_path: Optional[Path | str] = None,
@@ -227,6 +229,11 @@ def collect_filtered_episodes(
     collected: list[EpisodeTrajectory] = []
     per_scen_stats: dict[str, dict[str, Any]] = {}
     batch_n = max(1, int(num_envs))
+    eff_max_steps = (
+        int(max_steps)
+        if max_steps is not None
+        else max(2700, int(math.ceil(270.0 * 30.0 / max(1, int(ticks_per_step)))))
+    )
 
     def _make_cfg(sid: int) -> CombatSimConfig:
         stage = 1 if sid < 40 else (2 if (sid < 60 or 68 <= sid <= 74) else 3)
@@ -239,6 +246,7 @@ def collect_filtered_episodes(
             rtt_jitter_ms=float(rtt_jitter_ms),
             rtt_min_ms=max(0.0, float(rtt_mean_ms - rtt_jitter_ms)),
             rtt_max_ms=float(rtt_mean_ms + rtt_jitter_ms),
+            ticks_per_step=int(ticks_per_step),
             max_steps=None,    # Honor each scenario's true time budget (45s/120s/200s/240s/260s)!
             scenario_id=int(sid),
         )
@@ -277,7 +285,7 @@ def collect_filtered_episodes(
 
                 hidden = teacher_model.init_hidden(batch_n, device) if teacher_model is not None else None
 
-                for _ in range(max_steps):
+                for _ in range(eff_max_steps):
                     if not np.any(alive):
                         break
                     if source == "baseline":
@@ -645,10 +653,15 @@ def run_kickstart_bc_pipeline(
     num_envs: int = 32,
     num_threads: int = 12,
     eval_seeds_per_tier: int = 80,
+    ticks_per_step: int = 3,
+    rtt_mean_ms: Optional[float] = None,
+    rtt_jitter_ms: Optional[float] = None,
+    eval_rtt_ms: Optional[float] = None,
+    eval_rtt_jitter_ms: Optional[float] = None,
     seed: int = 888,
     device_str: str = "auto",
 ) -> Path:
-    """Full 67-scenario train-only Kickstart BC pipeline on `train.bin` -> Post-BC Val gate."""
+    """Full 75-scenario train-only Kickstart BC pipeline on `train.bin` -> Post-BC Val gate."""
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     device = (
@@ -656,6 +669,10 @@ def run_kickstart_bc_pipeline(
         if device_str == "auto"
         else torch.device(device_str)
     )
+    eff_rtt = float(rtt_mean_ms) if rtt_mean_ms is not None else (55.0 if int(ticks_per_step) == 2 else 210.0)
+    eff_jit = float(rtt_jitter_ms) if rtt_jitter_ms is not None else (30.0 if int(ticks_per_step) == 2 else 70.0)
+    eff_eval_rtt = float(eval_rtt_ms) if eval_rtt_ms is not None else (50.0 if int(ticks_per_step) == 2 else 200.0)
+    eff_eval_jit = float(eval_rtt_jitter_ms) if eval_rtt_jitter_ms is not None else (20.0 if int(ticks_per_step) == 2 else 40.0)
     t0 = time.perf_counter()
 
     # 1. Priority singles (<=1 hit preferred, canonical + randomized on train.bin)
@@ -668,6 +685,9 @@ def run_kickstart_bc_pipeline(
         max_hits=1,
         fallback_max_hits=None,
         randomize=False,
+        rtt_mean_ms=eff_rtt,
+        rtt_jitter_ms=eff_jit,
+        ticks_per_step=int(ticks_per_step),
         seed_base=TRAIN_SEED_MIN + 50_000,
         num_envs=num_envs,
         num_threads=num_threads,
@@ -680,6 +700,9 @@ def run_kickstart_bc_pipeline(
         max_hits=1,
         fallback_max_hits=None,
         randomize=True,
+        rtt_mean_ms=eff_rtt,
+        rtt_jitter_ms=eff_jit,
+        ticks_per_step=int(ticks_per_step),
         seed_base=TRAIN_SEED_MIN + 150_000,
         num_envs=num_envs,
         num_threads=num_threads,
@@ -701,6 +724,9 @@ def run_kickstart_bc_pipeline(
         max_hits=1,
         fallback_max_hits=None,
         randomize=True,
+        rtt_mean_ms=eff_rtt,
+        rtt_jitter_ms=eff_jit,
+        ticks_per_step=int(ticks_per_step),
         seed_base=TRAIN_SEED_MIN + 260_000,
         num_envs=num_envs,
         num_threads=num_threads,
@@ -716,6 +742,9 @@ def run_kickstart_bc_pipeline(
         max_attempts_per_scenario=max(48, stage23_priority_eps * 4),
         max_hits=None,
         randomize=False,
+        rtt_mean_ms=eff_rtt,
+        rtt_jitter_ms=eff_jit,
+        ticks_per_step=int(ticks_per_step),
         seed_base=TRAIN_SEED_MIN + 380_000,
         num_envs=num_envs,
         num_threads=num_threads,
@@ -727,6 +756,9 @@ def run_kickstart_bc_pipeline(
         max_attempts_per_scenario=max(48, stage23_priority_eps * 4),
         max_hits=None,
         randomize=True,
+        rtt_mean_ms=eff_rtt,
+        rtt_jitter_ms=eff_jit,
+        ticks_per_step=int(ticks_per_step),
         seed_base=TRAIN_SEED_MIN + 500_000,
         num_envs=num_envs,
         num_threads=num_threads,
@@ -738,6 +770,9 @@ def run_kickstart_bc_pipeline(
         max_attempts_per_scenario=max(24, stage23_other_eps * 3),
         max_hits=None,
         randomize=True,
+        rtt_mean_ms=eff_rtt,
+        rtt_jitter_ms=eff_jit,
+        ticks_per_step=int(ticks_per_step),
         seed_base=TRAIN_SEED_MIN + 650_000,
         num_envs=num_envs,
         num_threads=num_threads,
@@ -772,6 +807,9 @@ def run_kickstart_bc_pipeline(
         seed=seed,
         device_str=str(device),
         metadata_extra={
+            "ticks_per_step": int(ticks_per_step),
+            "rtt_mean_ms": eff_rtt,
+            "rtt_jitter_ms": eff_jit,
             "collection": {
                 "priority_singles_canon": st_ps_c,
                 "priority_singles_rand": st_ps_r,
@@ -793,6 +831,9 @@ def run_kickstart_bc_pipeline(
             split="val",
             tiers=EVAL_TIER_NAMES,
             seeds_per_tier=eval_seeds_per_tier,
+            rtt_ms=eff_eval_rtt,
+            rtt_jitter_ms=eff_eval_jit,
+            ticks_per_step=int(ticks_per_step),
             print_tables=True,
         )
         vc_map = {int(v["verb_id"]): v for v in val_rep.get("verb_census") or []}
@@ -826,6 +867,11 @@ def main() -> None:
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--num-threads", type=int, default=12)
     parser.add_argument("--eval-seeds", type=int, default=80)
+    parser.add_argument("--ticks-per-step", type=int, default=3)
+    parser.add_argument("--rtt", type=float, default=None)
+    parser.add_argument("--rtt-jitter", type=float, default=None)
+    parser.add_argument("--eval-rtt", type=float, default=None)
+    parser.add_argument("--eval-rtt-jitter", type=float, default=None)
     parser.add_argument("--seed", type=int, default=888)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -843,6 +889,11 @@ def main() -> None:
         num_envs=args.num_envs,
         num_threads=args.num_threads,
         eval_seeds_per_tier=args.eval_seeds,
+        ticks_per_step=args.ticks_per_step,
+        rtt_mean_ms=args.rtt,
+        rtt_jitter_ms=args.rtt_jitter,
+        eval_rtt_ms=args.eval_rtt,
+        eval_rtt_jitter_ms=args.eval_rtt_jitter,
         seed=args.seed,
         device_str=args.device,
     )

@@ -33,6 +33,7 @@ pub struct SimReplay {
     pub scenario_id: u32,
     pub seed: u64,
     pub rtt_mean_ms: f32,
+    pub ticks_per_step: u32,
     pub outcome: String,
     pub arena_json: String,
     pub frames: Vec<String>,
@@ -181,6 +182,7 @@ impl SimReplay {
             scenario_id: env.scenario_id,
             seed: env.seed,
             rtt_mean_ms: env.latency.episode_mean_ms(),
+            ticks_per_step: env.config.effective_ticks_per_step(),
             outcome: "ongoing".to_string(),
             arena_json: serialize_arena_json(env),
             frames: Vec::with_capacity(256),
@@ -600,7 +602,7 @@ impl SimReplay {
         escape_str(&mut out, &self.label);
         out.push_str(",\"scenario\":");
         escape_str(&mut out, &self.scenario_name);
-        let _ = write!(out, ",\"scenario_id\":{},\"seed\":{},\"rtt_mean_ms\":", self.scenario_id, self.seed);
+        let _ = write!(out, ",\"scenario_id\":{},\"seed\":{},\"ticks_per_step\":{},\"rtt_mean_ms\":", self.scenario_id, self.seed, self.ticks_per_step);
         fmt_f32(&mut out, self.rtt_mean_ms);
         out.push_str(",\"outcome\":");
         escape_str(&mut out, &self.outcome);

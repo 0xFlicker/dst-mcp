@@ -163,6 +163,7 @@ class CombatSimConfig:
     rtt_jitter_ms: float = 70.0
     rtt_min_ms: float = 140.0
     rtt_max_ms: float = 290.0
+    ticks_per_step: int = 3  # 3 = 10 Hz (100 ms), 2 = 15 Hz (66.7 ms native Lua)
     max_steps: Optional[int] = None  # None/0 honors each scenario's true time budget (45s/120s/200s/240s/260s)
     heal_allowed: Optional[bool] = None
     allow_panflute: Optional[bool] = None
@@ -175,7 +176,9 @@ class CombatSimConfig:
     record_replay: Optional[bool] = None
 
     def to_json_bytes(self) -> bytes:
+        tps = _validate_int_range("ticks_per_step", self.ticks_per_step, 1, 6)
         d = {k: v for k, v in asdict(self).items() if v is not None}
+        d["ticks_per_step"] = tps
         return json.dumps(d, separators=(",", ":")).encode("utf-8")
 
 

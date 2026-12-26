@@ -1121,6 +1121,8 @@ pub struct SimConfig {
     pub torch_skill: bool,
     /// Maximum episode ticks (`0` = scenario default).
     pub max_ticks: u32,
+    /// Number of 30 Hz simulation ticks executed per policy action (`3` = 10 Hz default, `2` = 15 Hz native Lua).
+    pub ticks_per_step: u32,
     /// Scale factor for dense shaping reward (`1.0` default, `0.0` sparse outcome only).
     pub dense_reward_scale: f32,
     /// Auto-reset env inside vectorized pool on terminal transition.
@@ -1147,6 +1149,7 @@ impl Default for SimConfig {
             randomize: false,
             torch_skill: true,
             max_ticks: 0,
+            ticks_per_step: TICKS_PER_ACTION,
             dense_reward_scale: 1.0,
             auto_reset: true,
             record_replay: false,
@@ -1155,6 +1158,12 @@ impl Default for SimConfig {
 }
 
 impl SimConfig {
+    /// Clamped 30 Hz simulation ticks per policy step (`1..=6`; default `3`).
+    #[inline]
+    pub fn effective_ticks_per_step(&self) -> u32 {
+        self.ticks_per_step.clamp(1, 6)
+    }
+
     pub fn training(stage: u8) -> Self {
         Self {
             stage,
@@ -1250,11 +1259,23 @@ impl SimConfig {
         if let Some(b) = val.get_bool("record_replay") {
             self.record_replay = b;
         }
+        if let Some(tps_val) = val.get("ticks_per_step") {
+            if *tps_val == crate::json::Value::Null {
+                self.ticks_per_step = TICKS_PER_ACTION;
+            } else if let Some(tps) = tps_val.as_u32() {
+                if !(1..=6).contains(&tps) {
+                    return Err(format!("ticks_per_step must be in 1..=6 (got {tps})"));
+                }
+                self.ticks_per_step = tps;
+            } else {
+                return Err("ticks_per_step must be an integer in 1..=6".to_string());
+            }
+        }
         if let Some(ms_val) = val.get("max_steps") {
             if *ms_val == crate::json::Value::Null {
                 self.max_ticks = 0;
             } else if let Some(ms) = ms_val.as_u32() {
-                self.max_ticks = ms.saturating_mul(TICKS_PER_ACTION);
+                self.max_ticks = ms.saturating_mul(self.effective_ticks_per_step());
             }
         }
         if let Some(mt_val) = val.get("max_ticks") {

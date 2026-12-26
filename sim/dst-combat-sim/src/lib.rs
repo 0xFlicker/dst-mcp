@@ -154,7 +154,8 @@ pub struct CombatEnv {
 }
 
 impl CombatEnv {
-    pub fn new(bank: Arc<ArenaBank>, config: SimConfig, seed: u64) -> Self {
+    pub fn new(bank: Arc<ArenaBank>, mut config: SimConfig, seed: u64) -> Self {
+        config.ticks_per_step = config.effective_ticks_per_step();
         let mut rng = Rng::seed(seed);
         let built = build_scenario(Arc::clone(&bank), &config, &mut rng);
         let mut player = Player::from_kit(&built.kit, built.player_x, built.player_z);
@@ -327,6 +328,10 @@ impl CombatEnv {
         };
         mix(self.tick);
         mix(self.step_count as u64);
+        let tps = self.config.effective_ticks_per_step();
+        if tps != TICKS_PER_ACTION {
+            mix(tps as u64);
+        }
         mix(self.post_clear_loot_ticks as u64);
         mix(self.done as u64);
         mix(self.outcome as u64);
@@ -457,7 +462,8 @@ impl CombatEnv {
         self.latency.push(self.tick, action, &mut self.rng);
         self.step_count += 1;
 
-        for _ in 0..TICKS_PER_ACTION {
+        let tps = self.config.effective_ticks_per_step();
+        for _ in 0..tps {
             if self.done {
                 break;
             }
@@ -466,7 +472,11 @@ impl CombatEnv {
 
         // `combat_v2` anti-face-tanking convex hit penalty & loot/armor shaping (`hp_heal <= 0.9 * hp_loss`)
         let small_kiteable = self.initial_mob_count <= 2 && !self.has_waves;
-        let mut dense = -0.001f32;
+        let mut dense = if tps == TICKS_PER_ACTION {
+            -0.001f32
+        } else {
+            -0.001f32 * ((tps as f32) / (TICKS_PER_ACTION as f32))
+        };
         let dmg_dealt = self.step_player_dmg_dealt.max(0.0);
         if dmg_dealt > 0.0 && self.goal.mode != GoalMode::EvadeAndEscape {
             let cap_rem = (4.0 - self.reward_dmg_paid).max(0.0);

@@ -4165,3 +4165,338 @@ fn truth_gate_rev10_codex_p0_p1_regressions() {
         );
     }
 }
+
+// ===========================================================================
+// Native-Lua `15 Hz` (`ticks_per_step = 2`) & Low-Latency (`50±20 ms`) Support
+// ===========================================================================
+#[test]
+fn truth_gate_ticks_per_step_15hz() {
+    let bank = test_bank();
+
+    // 1. Frozen hashes remain byte-for-byte unchanged (`combat_v2` rev 11)
+    assert_eq!(obs_schema_hash(), 0xe083_e85c_872f_c41c);
+    assert_eq!(engine_fingerprint(), 0x6cb3_fee7_6282_b657);
+
+    // 2. JSON config validation (`1..=6`, `null -> 3`, fail-fast invalid, key-order-independent `max_steps`)
+    {
+        let mut cfg = SimConfig::default();
+        assert_eq!(cfg.ticks_per_step, TICKS_PER_ACTION);
+        cfg.apply_json(r#"{"max_steps": 150, "ticks_per_step": 2}"#)
+            .expect("valid ticks_per_step=2");
+        assert_eq!(cfg.ticks_per_step, 2);
+        assert_eq!(
+            cfg.max_ticks, 300,
+            "max_steps must multiply by parsed ticks_per_step regardless of JSON key order!"
+        );
+        cfg.apply_json(r#"{"ticks_per_step": null}"#)
+            .expect("null ticks_per_step resets to default 3");
+        assert_eq!(cfg.ticks_per_step, 3);
+        for bad in [
+            r#"{"ticks_per_step": 0}"#,
+            r#"{"ticks_per_step": 7}"#,
+            r#"{"ticks_per_step": -2}"#,
+            r#"{"ticks_per_step": "2"}"#,
+            r#"{"ticks_per_step": true}"#,
+        ] {
+            let mut c = SimConfig::default();
+            assert!(
+                c.apply_json(bad).is_err(),
+                "invalid ticks_per_step JSON `{bad}` MUST fail fast!"
+            );
+        }
+    }
+
+    // 3. Wall-clock physics, dense time-cost parity, and deterministic `state_hash()` (`2` vs `3` ticks/step)
+    {
+        let mut cfg2 = SimConfig::default();
+        cfg2.scenario_id = Some(17); // Passive Butterfly on open arena
+        cfg2.arena_index = Some(0);
+        cfg2.latency = LatencyConfig::zero();
+        cfg2.ticks_per_step = 2;
+
+        let mut cfg3 = cfg2.clone();
+        cfg3.ticks_per_step = 3;
+
+        let mut env2 = CombatEnv::new(Arc::clone(&bank), cfg2.clone(), 4242);
+        let mut env2_dup = CombatEnv::new(Arc::clone(&bank), cfg2, 4242);
+        let mut env3 = CombatEnv::new(Arc::clone(&bank), cfg3, 4242);
+
+        let walk_n = PolicyAction::new(5, VerbAction::None);
+        let mut r2 = 0.0f32;
+        for _ in 0..3 {
+            r2 += env2.step(walk_n).reward;
+            let _ = env2_dup.step(walk_n);
+        }
+        let mut r3 = 0.0f32;
+        for _ in 0..2 {
+            r3 += env3.step(walk_n).reward;
+        }
+        assert_eq!(env2.tick, 6, "3 steps at ticks_per_step=2 must advance 6 ticks (0.20s)");
+        assert_eq!(env3.tick, 6, "2 steps at ticks_per_step=3 must advance 6 ticks (0.20s)");
+        assert_eq!(env2.step_count, 3);
+        assert_eq!(env3.step_count, 2);
+        assert!(
+            (env2.player.x - env3.player.x).abs() < 1e-5
+                && (env2.player.z - env3.player.z).abs() < 1e-5,
+            "6-tick wall-clock movement must match between 15 Hz ({:.4},{:.4}) and 10 Hz ({:.4},{:.4})!",
+            env2.player.x, env2.player.z, env3.player.x, env3.player.z
+        );
+        assert!(
+            (r2 - r3).abs() < 1e-6 && (r2 + 0.002).abs() < 1e-6,
+            "Per-second dense time cost must match: r2={r2:.7} vs r3={r3:.7}"
+        );
+        assert_eq!(
+            env2.state_hash(),
+            env2_dup.state_hash(),
+            "ticks_per_step=2 state_hash must be strictly deterministic"
+        );
+        assert_ne!(
+            env2.state_hash(),
+            env3.state_hash(),
+            "state_hash must distinguish ticks_per_step=2 from ticks_per_step=3 at identical tick"
+        );
+    }
+
+    // 4. Wall-clock episode timeout (`max_ticks` = 45s = 1350 ticks, NEVER step count!)
+    {
+        let mut cfg2 = SimConfig::default();
+        cfg2.scenario_id = Some(17); // 45s Butterfly
+        cfg2.arena_index = Some(0);
+        cfg2.latency = LatencyConfig::zero();
+        cfg2.ticks_per_step = 2;
+
+        let mut cfg3 = cfg2.clone();
+        cfg3.ticks_per_step = 3;
+
+        let mut e2 = CombatEnv::new(Arc::clone(&bank), cfg2, 5151);
+        let mut e3 = CombatEnv::new(Arc::clone(&bank), cfg3, 5151);
+
+        while !e2.done {
+            e2.step(PolicyAction::HOLD);
+        }
+        while !e3.done {
+            e3.step(PolicyAction::HOLD);
+        }
+        let expected_ticks = e2.goal.max_ticks as u64;
+        assert!(expected_ticks >= 30 * TICK_RATE_HZ as u64 && expected_ticks % 6 == 0);
+        assert_eq!(e2.outcome, Outcome::Timeout);
+        assert_eq!(e3.outcome, Outcome::Timeout);
+        assert_eq!(e2.tick, expected_ticks, "15 Hz timeout must occur at exact scenario wall-clock max_ticks!");
+        assert_eq!(e3.tick, expected_ticks, "10 Hz timeout must occur at identical wall-clock max_ticks!");
+        assert_eq!(e2.step_count as u64, expected_ticks / 2, "15 Hz step_count = max_ticks / 2");
+        assert_eq!(e3.step_count as u64, expected_ticks / 3, "10 Hz step_count = max_ticks / 3");
+    }
+
+    // 5. Latency queue @ 15 Hz (`50±20 ms`, `[30, 70]`) delivers FIFO within `1..=2` ticks
+    {
+        let mut rng = Rng::seed(777);
+        let lat_cfg = LatencyConfig {
+            mean_ms: 50.0,
+            jitter_ms: 20.0,
+            min_ms: 30.0,
+            max_ms: 70.0,
+        };
+        let mut q = dst_combat_sim::latency::LatencyQueue::new(lat_cfg, &mut rng);
+        let mut delivered = Vec::new();
+        for step in 0..30u64 {
+            let t0 = step * 2;
+            let mv = ((step % 16) + 1) as u8;
+            q.push(t0, PolicyAction::new(mv, VerbAction::None), &mut rng);
+            assert!(q.pending_len() <= 3, "15 Hz low-RTT queue must never back up");
+            for dt in 0..2 {
+                while let Some(cmd) = q.pop_ready(t0 + dt) {
+                    delivered.push((t0 + dt, cmd.move_dir));
+                }
+            }
+        }
+        for t in 60..66u64 {
+            while let Some(cmd) = q.pop_ready(t) {
+                delivered.push((t, cmd.move_dir));
+            }
+        }
+        assert_eq!(delivered.len(), 30, "All 30 pushed 15 Hz commands must deliver cleanly");
+        for (i, &(dtick, mv)) in delivered.iter().enumerate() {
+            assert_eq!(mv, ((i % 16) + 1) as u8, "FIFO ordering broken at idx {i}");
+            let sent = (i as u64) * 2;
+            assert!(
+                dtick >= sent + 1 && dtick <= sent + 4,
+                "50±20ms RTT delivery delay out of bounds: sent={sent}, delivered={dtick}"
+            );
+        }
+    }
+
+    // 6. `ScriptedBaseline` sanity @ `15 Hz` (`ticks_per_step = 2`, `50±20 ms` RTT) across 1v1 & Herd-Split
+    {
+        let rtt_15hz = LatencyConfig {
+            mean_ms: 50.0,
+            jitter_ms: 20.0,
+            min_ms: 30.0,
+            max_ms: 70.0,
+        };
+        let cases: &[(u32, &str, u16)] = &[
+            (0, "spider", 1),
+            (6, "tallbird", 2),
+            (7, "beefalo", 2),
+            (8, "werepig", 3),
+            (9, "frankenpig", 4),
+            (26, "bishop", 2),
+            (28, "knight", 3),
+            (30, "rook", 2),
+        ];
+        for &(sid, name, max_hits) in cases {
+            let mut cfg = SimConfig::default();
+            cfg.scenario_id = Some(sid);
+            cfg.arena_index = Some(0);
+            cfg.ticks_per_step = 2;
+            cfg.latency = rtt_15hz;
+            cfg.max_ticks = 0;
+
+            let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 8100 + sid as u64);
+            let mut bot = ScriptedBaseline::with_timing(2, rtt_15hz.mean_ms);
+            while !env.done {
+                let obs = env.observe();
+                let mask = env.action_mask();
+                let act = bot.act(&obs, &mask.move_ok, &mask.verb_ok);
+                env.step(act);
+            }
+            assert_eq!(
+                env.outcome,
+                Outcome::Won,
+                "15 Hz baseline must win 1v1 {name} (sid={sid}, outcome={:?}, hits={})",
+                env.outcome, env.player.hits_taken
+            );
+            assert!(
+                env.player.hits_taken <= max_hits,
+                "15 Hz baseline 1v1 {name} took {} hits > max {max_hits}!",
+                env.player.hits_taken
+            );
+        }
+
+        // Beefalo Pair Herd-Split (`sid = 43`) @ 15 Hz — validates dead-reckoning & split timers!
+        let mut wins = 0u32;
+        for k in 0..3u64 {
+            let mut cfg = SimConfig::default();
+            cfg.scenario_id = Some(43);
+            cfg.arena_index = Some(0);
+            cfg.ticks_per_step = 2;
+            cfg.latency = rtt_15hz;
+            cfg.max_ticks = 0;
+            let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 8200 + k);
+            let mut bot = ScriptedBaseline::with_timing(2, rtt_15hz.mean_ms);
+            while !env.done {
+                let obs = env.observe();
+                let mask = env.action_mask();
+                let act = bot.act(&obs, &mask.move_ok, &mask.verb_ok);
+                env.step(act);
+            }
+            if env.outcome == Outcome::Won {
+                wins += 1;
+            }
+        }
+        assert!(
+            wins >= 2,
+            "15 Hz baseline must win >= 2/3 seeds on beefalo_pair_day (won {wins}/3)!"
+        );
+
+        // Quick 15 Hz reachability sweep on `v2_new` scenarios (`68..=74`) + `beefalo_pair_dusk_night` (`44`)
+        for &(sid, name) in &[
+            (44u32, "beefalo_pair_dusk_night"),
+            (68, "low_armor_craft_duel"),
+            (69, "low_dur_wpn_craft_duel"),
+            (70, "cane_kite_duel"),
+            (71, "contested_loot_snatch"),
+            (72, "beefalo_hunt_meat"),
+            (73, "wanted_loot_cleanup"),
+            (74, "involuntary_gear_recovery"),
+        ] {
+            let mut ok = false;
+            for k in 0..3u64 {
+                let mut cfg = SimConfig::default();
+                cfg.scenario_id = Some(sid);
+                cfg.arena_index = Some(0);
+                cfg.ticks_per_step = 2;
+                cfg.latency = rtt_15hz;
+                cfg.max_ticks = 0;
+                let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 8300 + (sid as u64) * 10 + k);
+                let mut bot = ScriptedBaseline::with_timing(2, rtt_15hz.mean_ms);
+                while !env.done {
+                    let obs = env.observe();
+                    let mask = env.action_mask();
+                    let act = bot.act(&obs, &mask.move_ok, &mask.verb_ok);
+                    env.step(act);
+                }
+                if env.outcome == Outcome::Won || env.outcome == Outcome::Escaped {
+                    ok = true;
+                    break;
+                }
+            }
+            assert!(ok, "15 Hz baseline must be reachable/winnable on sid={sid} ({name})!");
+        }
+    }
+
+    // 7. C-ABI FFI `combat_pool_create` + `combat_baseline_act` + `combat_pool_step` + replay JSON @ `ticks_per_step = 2`
+    {
+        let tmp_path = std::env::temp_dir().join("dst_combat_sim_15hz_ffi_replay.json");
+        let cfg_s = br#"{"stage":1,"auto_reset":false,"record_replay":true,"scenario_id":6,"arena_index":0,"ticks_per_step":2,"rtt_mean_ms":50,"rtt_jitter_ms":20,"rtt_min_ms":30,"rtt_max_ms":70}"#;
+        unsafe {
+            let pool = combat_pool_create(cfg_s.as_ptr(), cfg_s.len(), std::ptr::null(), 0, 1, 1);
+            assert!(!pool.is_null(), "combat_pool_create with ticks_per_step=2 must succeed");
+            let seed = 8808u64;
+            let mut obs = [0.0f32; OBS_DIM];
+            let mut mm = [0u8; MOVE_ACTIONS];
+            let mut vm = [0u8; VERB_ACTIONS];
+            let mut mv = 0u8;
+            let mut vb = 0u8;
+            let mut rew = 0.0f32;
+            let mut done = 0u8;
+            let mut info = StepInfo::default();
+            assert_eq!(
+                combat_pool_reset(pool, &seed, obs.as_mut_ptr(), mm.as_mut_ptr(), vm.as_mut_ptr()),
+                0
+            );
+            for _ in 0..1800 {
+                assert_eq!(combat_baseline_act(pool, &mut mv, &mut vb), 0);
+                assert_eq!(
+                    combat_pool_step(
+                        pool,
+                        &mv,
+                        &vb,
+                        obs.as_mut_ptr(),
+                        mm.as_mut_ptr(),
+                        vm.as_mut_ptr(),
+                        &mut rew,
+                        &mut done,
+                        &mut info
+                    ),
+                    0
+                );
+                if done != 0 {
+                    break;
+                }
+            }
+            assert_eq!(
+                info.won, 1,
+                "FFI 15 Hz pool + baseline must win Tallbird (won={}, died={}, to={}, hits={})",
+                info.won, info.died, info.timed_out, info.hits_taken
+            );
+            let p_str = tmp_path.to_str().unwrap();
+            assert_eq!(combat_export_replay_json(pool, 0, p_str.as_ptr(), p_str.len()), 0);
+            combat_pool_destroy(pool);
+        }
+        let raw = std::fs::read_to_string(&tmp_path).expect("15 Hz replay JSON must exist");
+        let parsed = json::parse(&raw).expect("15 Hz replay JSON must parse");
+        assert_eq!(
+            parsed.get_u32("ticks_per_step"),
+            Some(2),
+            "15 Hz replay JSON must record ticks_per_step=2!"
+        );
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Verify invalid `ticks_per_step` fails fast through FFI `combat_pool_create` (returns NULL)
+        let bad_cfg = br#"{"stage":1,"ticks_per_step":0}"#;
+        unsafe {
+            let p_bad = combat_pool_create(bad_cfg.as_ptr(), bad_cfg.len(), std::ptr::null(), 0, 1, 1);
+            assert!(p_bad.is_null(), "FFI combat_pool_create with ticks_per_step=0 must fail fast (NULL)");
+        }
+    }
+}

@@ -119,6 +119,7 @@ def _tier_sim_config(
     rtt_ms: float,
     rtt_jitter_ms: float = 40.0,
     scenario_id: Optional[int] = None,
+    ticks_per_step: int = 3,
 ) -> CombatSimConfig:
     stage = 1 if tier == "singles" else (2 if tier in ("groups", "herds", "escape") else 3)
     tier_sids = TIER_SCENARIO_IDS.get(tier, ())
@@ -137,10 +138,16 @@ def _tier_sim_config(
         rtt_jitter_ms=jit,
         rtt_min_ms=max(0.0, rtt_ms - jit),
         rtt_max_ms=rtt_ms + jit,
+        ticks_per_step=int(ticks_per_step),
         scenario_id=scenario_id,
         scenario_filter=None if (scenario_id is not None or weights is not None) else tier,
         scenario_weights=weights,
     )
+
+
+def _default_max_steps_for_ticks(ticks_per_step: int) -> int:
+    # 270s wall-clock ceiling (covers all scenarios up to 260s gauntlets at 10 Hz / 15 Hz / 30 Hz!)
+    return max(2700, int(math.ceil(270.0 * 30.0 / max(1, int(ticks_per_step)))))
 
 
 def _run_tier_env(
@@ -151,17 +158,19 @@ def _run_tier_env(
     split: str,
     rtt_ms: float,
     rtt_jitter_ms: float = 40.0,
+    ticks_per_step: int = 3,
     agent_kind: str,
     model: Optional[CombatActorCritic],
     device: torch.device,
     deterministic: bool = True,
     action_seed: int = 12345,
-    max_steps: int = 2700,
+    max_steps: Optional[int] = None,
     use_bf16: bool = False,
     balanced: bool = False,
 ) -> TierEvalResult:
     tier_idx = EVAL_TIER_NAMES.index(tier)
     sids = TIER_SCENARIO_IDS.get(tier, ())
+    eff_max_steps = int(max_steps) if max_steps is not None else _default_max_steps_for_ticks(ticks_per_step)
 
     # Build balanced scenario chunks: every scenario in `TIER_SCENARIO_IDS[tier]` gets exact equal count!
     chunks: list[tuple[Optional[int], list[int]]] = []
@@ -185,7 +194,9 @@ def _run_tier_env(
     all_episodes: list[dict[str, Any]] = []
     failing_seeds: list[dict[str, Any]] = []
 
-    init_cfg = _tier_sim_config(tier, split, rtt_ms, rtt_jitter_ms=rtt_jitter_ms, scenario_id=chunks[0][0])
+    init_cfg = _tier_sim_config(
+        tier, split, rtt_ms, rtt_jitter_ms=rtt_jitter_ms, scenario_id=chunks[0][0], ticks_per_step=ticks_per_step
+    )
     with env_factory(init_cfg, batch_n) as env:
         cuda_runner = (
             CUDAGraphInferenceRunner(model, batch_size=batch_n, deterministic=True, use_bf16=use_bf16)
@@ -196,14 +207,18 @@ def _run_tier_env(
         for sid, chunk_seeds in chunks:
             n = len(chunk_seeds)
             if sid is not None and hasattr(env, "set_config"):
-                env.set_config(_tier_sim_config(tier, split, rtt_ms, rtt_jitter_ms=rtt_jitter_ms, scenario_id=sid))
+                env.set_config(
+                    _tier_sim_config(
+                        tier, split, rtt_ms, rtt_jitter_ms=rtt_jitter_ms, scenario_id=sid, ticks_per_step=ticks_per_step
+                    )
+                )
             obs, mm, vm = env.reset(chunk_seeds)
             alive = np.ones((n,), dtype=bool)
             episodes: list[Optional[dict[str, Any]]] = [None] * n
             ep_rngs = [_episode_rng(action_seed, int(sd), tier_idx) for sd in chunk_seeds]
             hidden = model.init_hidden(n, device) if model is not None else None
 
-            for _ in range(max_steps):
+            for _ in range(eff_max_steps):
                 if not np.any(alive):
                     break
                 alive_idx = np.nonzero(alive)[0]
@@ -302,7 +317,7 @@ def _run_tier_env(
                         "hp_end": 150.0,
                         "dmg_taken": 0.0,
                         "armor_lost": 0.0,
-                        "steps": max_steps,
+                        "steps": eff_max_steps,
                         "scenario_id": int(sid or 0),
                         "arena_id": 0,
                         "illegal_action_attempts": 0,
@@ -335,8 +350,14 @@ def _run_tier_env(
     )
 
 
-def summarize_tier_episodes(tier: str, episodes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def summarize_tier_episodes(
+    tier: str,
+    episodes: Sequence[dict[str, Any]],
+    *,
+    ticks_per_step: int = 3,
+) -> dict[str, Any]:
     n = max(1, len(episodes))
+    step_secs = float(ticks_per_step) / 30.0
     wins = sum(1 for e in episodes if e.get("won") or e.get("escaped"))
     deaths = sum(1 for e in episodes if e.get("died"))
     escapes = sum(1 for e in episodes if e.get("escaped"))
@@ -367,7 +388,7 @@ def summarize_tier_episodes(tier: str, episodes: Sequence[dict[str, Any]]) -> di
         "avg_hp_end": float(np.mean([float(e.get("hp_end", 0.0)) for e in episodes])) if episodes else 0.0,
         "avg_dmg_taken": float(np.mean([float(e.get("dmg_taken", 0.0)) for e in episodes])) if episodes else 0.0,
         "avg_armor_lost": float(np.mean([float(e.get("armor_lost", 0.0)) for e in episodes])) if episodes else 0.0,
-        "avg_sim_secs": float(np.mean([float(e.get("steps", 0)) * 0.1 for e in episodes])) if episodes else 0.0,
+        "avg_sim_secs": float(np.mean([float(e.get("steps", 0)) * step_secs for e in episodes])) if episodes else 0.0,
         "illegal_action_attempts": int(illegal_total),
         "action_ok_rate": (
             max(0.0, 1.0 - illegal_total / max(1, total_steps)) if total_steps > 0 else 1.0
@@ -477,6 +498,7 @@ def export_failing_replays(
     split: str,
     rtt_ms: float,
     rtt_jitter_ms: float = 40.0,
+    ticks_per_step: int = 3,
     agent_kind: str,
     model: Optional[CombatActorCritic],
     device: torch.device,
@@ -499,6 +521,7 @@ def export_failing_replays(
             rtt_ms,
             rtt_jitter_ms=rtt_jitter_ms,
             scenario_id=(int(sid) if sid is not None else None),
+            ticks_per_step=ticks_per_step,
         )
         cfg.record_replay = True
         replay_path = out_p / f"fail_{split}_{tier}_seed_{sd}.json"
@@ -506,7 +529,11 @@ def export_failing_replays(
             with CombatVecEnv(num_envs=1, num_threads=1, config=cfg, lib_path=lib_path) as env:
                 obs, mm, vm = env.reset([sd])
                 hidden = model.init_hidden(1, device) if model is not None else None
-                loop_cap = (int(cfg.max_steps) if (cfg.max_steps and cfg.max_steps > 0) else 2700) + 10
+                loop_cap = (
+                    int(cfg.max_steps)
+                    if (cfg.max_steps and cfg.max_steps > 0)
+                    else _default_max_steps_for_ticks(ticks_per_step)
+                ) + 10
                 for _ in range(loop_cap):
                     if agent_kind == "random":
                         legal_m = np.nonzero(mm[0])[0]
@@ -548,6 +575,7 @@ def evaluate_policy(
     seeds_per_tier: int = 32,
     rtt_ms: float = 200.0,
     rtt_jitter_ms: float = 40.0,
+    ticks_per_step: int = 3,
     deterministic: bool = True,
     action_seed: int = 12345,
     num_threads: int = 8,
@@ -592,6 +620,7 @@ def evaluate_policy(
             split=split,
             rtt_ms=rtt_ms,
             rtt_jitter_ms=rtt_jitter_ms,
+            ticks_per_step=ticks_per_step,
             agent_kind=agent_kind,
             model=model,
             device=dev,
@@ -623,8 +652,11 @@ def evaluate_policy(
     total_lgap = sum((r.logit_gap_sum for r in tier_results), np.zeros((VERB_ACTIONS,), dtype=np.float64))
     total_lsteps = sum(r.logit_steps for r in tier_results)
 
-    tier_summaries = {r.tier: summarize_tier_episodes(r.tier, r.episodes) for r in tier_results}
-    overall = summarize_tier_episodes("overall", all_episodes)
+    tier_summaries = {
+        r.tier: summarize_tier_episodes(r.tier, r.episodes, ticks_per_step=ticks_per_step)
+        for r in tier_results
+    }
+    overall = summarize_tier_episodes("overall", all_episodes, ticks_per_step=ticks_per_step)
     by_species = summarize_by_key(all_episodes, "species_id")
     scen_key = "scenario_name" if any("scenario_name" in e for e in all_episodes) else "scenario_id"
     by_scenario = summarize_by_key(all_episodes, scen_key)
@@ -666,6 +698,7 @@ def evaluate_policy(
             split=split,
             rtt_ms=rtt_ms,
             rtt_jitter_ms=rtt_jitter_ms,
+            ticks_per_step=ticks_per_step,
             agent_kind=agent_kind,
             model=model,
             device=dev,
@@ -680,6 +713,7 @@ def evaluate_policy(
         "split": split,
         "rtt_ms": float(rtt_ms),
         "rtt_jitter_ms": float(rtt_jitter_ms),
+        "ticks_per_step": int(ticks_per_step),
         "deterministic": bool(deterministic),
         "action_seed": int(action_seed),
         "obs_schema_hash": f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}",
@@ -703,15 +737,18 @@ def run_standoff_probe(
     model: CombatActorCritic,
     *,
     device: torch.device | str = "cpu",
-    steps: int = 20,
+    steps: Optional[int] = None,
     min_approach_dist: float = 2.0,
+    ticks_per_step: int = 3,
 ) -> dict[str, Any]:
     """Built-in 32-case standoff regression probe (`#236` / `#253`):
     `{bishop, knight} x {12u, 16u} x {engage_target, clear_hostiles} x {+x, -x, +z, -z}` (`tgt=False`).
-    Verifies Wilson actively closes >= `min_approach_dist` or attacks within `steps` 10 Hz frames.
+    Verifies Wilson actively closes >= `min_approach_dist` or attacks within 2.0s (`20` @ 10 Hz / `30` @ 15 Hz).
     """
     dev = torch.device(device)
     model = model.to(dev).eval()
+    step_dt = float(ticks_per_step) / 30.0
+    eff_steps = int(steps) if steps is not None else max(1, int(round(2.0 / step_dt)))
     bearings: tuple[tuple[str, float, float], ...] = (
         ("+x", 1.0, 0.0),
         ("-x", -1.0, 0.0),
@@ -733,9 +770,9 @@ def run_standoff_probe(
                     mx, mz = bx * start_dist, bz * start_dist
                     min_d = start_dist
                     attacked = False
-                    for st in range(int(steps)):
+                    for st in range(eff_steps):
                         frame = {
-                            "sim_t": st * 0.1,
+                            "sim_t": st * step_dt,
                             "lc": "in_game",
                             "world": {"shard": "surface", "phase": "day", "needs_light": False},
                             "goal": {
@@ -745,7 +782,7 @@ def run_standoff_probe(
                                 "allow_craft": False,
                                 "allow_panflute": False,
                                 "preserve_backpack": True,
-                                "time_budget_rem": 180.0 - st * 0.1,
+                                "time_budget_rem": 180.0 - st * step_dt,
                                 "loot_mode": "none",
                             },
                             "p": {
@@ -794,8 +831,8 @@ def run_standoff_probe(
                             break
                         if 1 <= mv < MOVE_ACTIONS:
                             ang = (mv - 1) * (math.tau / 16.0)
-                            px += math.cos(ang) * WILSON_BASE_RUN_SPEED * 0.1
-                            pz += math.sin(ang) * WILSON_BASE_RUN_SPEED * 0.1
+                            px += math.cos(ang) * WILSON_BASE_RUN_SPEED * step_dt
+                            pz += math.sin(ang) * WILSON_BASE_RUN_SPEED * step_dt
                         d_now = math.hypot(mx - px, mz - pz)
                         if d_now < min_d:
                             min_d = d_now
@@ -842,6 +879,7 @@ def evaluate_six_tier_balanced(
     singles_repeats: int = 4,
     rtt_ms: float = 200.0,
     rtt_jitter_ms: float = 40.0,
+    ticks_per_step: int = 3,
     deterministic: bool = True,
     action_seed: int = 12345,
     num_threads: int = 8,
@@ -870,6 +908,7 @@ def evaluate_six_tier_balanced(
         "split": split,
         "rtt_ms": float(rtt_ms),
         "rtt_jitter_ms": float(rtt_jitter_ms),
+        "ticks_per_step": int(ticks_per_step),
         "deterministic": bool(deterministic),
         "action_seed": int(action_seed),
         "singles_repeats": int(singles_repeats),
@@ -904,6 +943,7 @@ def evaluate_six_tier_balanced(
             seeds_per_tier=tier_counts[tier],
             rtt_ms=rtt_ms,
             rtt_jitter_ms=rtt_jitter_ms,
+            ticks_per_step=ticks_per_step,
             deterministic=deterministic,
             action_seed=action_seed,
             num_threads=num_threads,
@@ -964,6 +1004,7 @@ def main() -> None:
     parser.add_argument("--singles-repeats", type=int, default=None, help="Run balanced 6-tier eval with N repeats/single (e.g. 4 or 16)")
     parser.add_argument("--rtt", type=float, default=200.0)
     parser.add_argument("--rtt-jitter", type=float, default=40.0)
+    parser.add_argument("--ticks-per-step", type=int, default=3)
     parser.add_argument("--standoff-probe", action="store_true", help="Also run 32-case standoff probe")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--stochastic", action="store_true")
@@ -990,11 +1031,14 @@ def main() -> None:
             singles_repeats=args.singles_repeats,
             rtt_ms=args.rtt,
             rtt_jitter_ms=args.rtt_jitter,
+            ticks_per_step=args.ticks_per_step,
             deterministic=not args.stochastic,
             print_tables=True,
         )
         if args.standoff_probe and model is not None:
-            report["standoff_probe"] = run_standoff_probe(model, device=args.device)
+            report["standoff_probe"] = run_standoff_probe(
+                model, device=args.device, ticks_per_step=args.ticks_per_step
+            )
             sp = report["standoff_probe"]
             print(
                 f"[STANDOFF] core={sp['core_pass']}/{sp['core_total']} "
@@ -1016,6 +1060,7 @@ def main() -> None:
         seeds_per_tier=args.seeds_per_tier,
         rtt_ms=args.rtt,
         rtt_jitter_ms=args.rtt_jitter,
+        ticks_per_step=args.ticks_per_step,
         deterministic=not args.stochastic,
         replay_out_dir=args.replay_dir,
     )

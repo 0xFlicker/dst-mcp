@@ -70,7 +70,10 @@ impl EnvSlot {
     fn reset_with_seed(&mut self, seed: u64) {
         self.env.reset(seed);
         self.next_seed = next_auto_seed(seed);
-        self.baseline = ScriptedBaseline::new();
+        self.baseline = ScriptedBaseline::with_timing(
+            self.env.config.effective_ticks_per_step(),
+            self.env.config.latency.mean_ms,
+        );
         if self.record_replay {
             let mut rep = SimReplay::start(&format!("seed_{seed}"), &self.env);
             rep.capture_frame(&self.env, PolicyAction::HOLD, 0.0);
@@ -395,7 +398,10 @@ impl CombatPool {
             slots.push(EnvSlot {
                 env,
                 next_seed: next_auto_seed(seed),
-                baseline: ScriptedBaseline::new(),
+                baseline: ScriptedBaseline::with_timing(
+                    config.effective_ticks_per_step(),
+                    config.latency.mean_ms,
+                ),
                 replay,
                 record_replay: rec_replay,
             });
@@ -430,6 +436,10 @@ impl CombatPool {
         self.config.apply_json(json_str)?;
         for s in &mut self.slots {
             s.env.config = self.config.clone();
+            s.baseline.set_timing(
+                self.config.effective_ticks_per_step(),
+                self.config.latency.mean_ms,
+            );
         }
         Ok(())
     }

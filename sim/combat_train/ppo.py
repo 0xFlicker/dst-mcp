@@ -736,6 +736,7 @@ def _compute_combat_shaping_stateless(
     step_hits_delta: Optional[np.ndarray] = None,
     step_armor_loss: Optional[np.ndarray] = None,
     craft_steps_pre: Optional[np.ndarray] = None,
+    ticks_per_step: int = 3,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Stateless vectorized shaping core returning `(rew[M], hit_detected[M])` for `[N]` or flattened `[T*N]`."""
     N = pre_obs.shape[0]
@@ -1032,8 +1033,12 @@ def _compute_combat_shaping_stateless(
             | (post_obs[:, SELF_OFFSET + 65] > pre_obs[:, SELF_OFFSET + 65] + 0.5)
         )
         post_speed_cc = np.hypot(post_obs[:, SELF_OFFSET + 3], post_obs[:, SELF_OFFSET + 4]) * 8.0
+        craft_full_steps = max(1, math.ceil(30 / max(1, int(ticks_per_step))))
         completed_full_craft = (
-            ((craft_steps_pre >= 10) | ((craft_steps_pre == 9) & (post_speed_cc <= 0.5)))
+            (
+                (craft_steps_pre >= craft_full_steps)
+                | ((craft_steps_pre == craft_full_steps - 1) & (post_speed_cc <= 0.5))
+            )
             if craft_steps_pre is not None
             else np.zeros((N,), dtype=bool)
         )
@@ -1099,6 +1104,7 @@ def compute_combat_shaping(
     step_kills_delta: Optional[np.ndarray] = None,
     step_armor_loss: Optional[np.ndarray] = None,
     craft_steps_pre: Optional[np.ndarray] = None,
+    ticks_per_step: int = 3,
 ) -> np.ndarray:
     """Compute anti-reward-hacking outcome-dominant shaped rewards `[N]` from client-visible obs & infos."""
     N = pre_obs.shape[0]
@@ -1113,6 +1119,7 @@ def compute_combat_shaping(
         step_hits_delta=step_hits_delta,
         step_armor_loss=step_armor_loss,
         craft_steps_pre=craft_steps_pre,
+        ticks_per_step=ticks_per_step,
     )
 
     # 5b. 100% client-visible once-per-episode HWM milestones
@@ -1161,6 +1168,7 @@ def compute_combat_shaping_batch(
     step_kills_delta: Optional[np.ndarray] = None,
     step_armor_loss: Optional[np.ndarray] = None,
     craft_steps_pre: Optional[np.ndarray] = None,
+    ticks_per_step: int = 3,
 ) -> np.ndarray:
     """Vectorized `[T, N]` batch shaping pass over a completed rollout (`obs_seq` shape `[T + 1, N, OBS_DIM]`).
 
@@ -1182,6 +1190,7 @@ def compute_combat_shaping_batch(
         step_hits_delta=step_hits_delta.reshape(M) if step_hits_delta is not None else None,
         step_armor_loss=step_armor_loss.reshape(M) if step_armor_loss is not None else None,
         craft_steps_pre=craft_steps_pre.reshape(M) if craft_steps_pre is not None else None,
+        ticks_per_step=ticks_per_step,
     )
     rew_tn = rew_flat.reshape(T, N)
     hit_tn = hit_flat.reshape(T, N)
@@ -1249,6 +1258,9 @@ class CurriculumScheduler:
     ema_alpha: float = 0.05
     min_weight: float = 0.5
     max_weight: float = 2.5
+    ticks_per_step: int = 3
+    rtt_mean_ms: float = 210.0
+    rtt_jitter_ms: float = 70.0
     ema_win: dict[int, float] = field(default_factory=dict)
     ema_clean: dict[int, float] = field(default_factory=dict)
     scenario_weights: dict[str, float] = field(default_factory=dict)
@@ -1367,15 +1379,18 @@ class CurriculumScheduler:
 
     def make_sim_config(self) -> CombatSimConfig:
         self._recompute_weights()
+        jit = max(0.0, float(self.rtt_jitter_ms))
+        mean = max(0.0, float(self.rtt_mean_ms))
         return CombatSimConfig(
             stage=self.current_stage,
             split="train",
             auto_reset=True,
             randomize=True,
-            rtt_mean_ms=210.0,
-            rtt_jitter_ms=70.0,
-            rtt_min_ms=140.0,
-            rtt_max_ms=290.0,
+            rtt_mean_ms=mean,
+            rtt_jitter_ms=jit,
+            rtt_min_ms=max(0.0, mean - jit),
+            rtt_max_ms=mean + jit,
+            ticks_per_step=int(self.ticks_per_step),
             max_steps=None,
             scenario_weights=self.scenario_weights or None,
         )
@@ -1425,6 +1440,11 @@ def train_ppo(
     pfsp_max_weight: float = 2.5,
     eval_every: int = 50,
     eval_seeds_per_tier: int = 80,
+    ticks_per_step: int = 3,
+    rtt_mean_ms: Optional[float] = None,
+    rtt_jitter_ms: Optional[float] = None,
+    eval_rtt_ms: Optional[float] = None,
+    eval_rtt_jitter_ms: Optional[float] = None,
     seed: int = 42,
     out_dir: Path | str = Path(".local/combat_train"),
     init_ckpt: Optional[Path | str] = None,
@@ -1462,7 +1482,18 @@ def train_ppo(
     latest_ckpt = run_dir / "latest.pt"
     metrics_path = run_dir / "metrics.jsonl"
 
-    curriculum = CurriculumScheduler(mode=str(stage), max_weight=float(pfsp_max_weight))
+    eff_train_rtt = float(rtt_mean_ms) if rtt_mean_ms is not None else (55.0 if int(ticks_per_step) == 2 else 210.0)
+    eff_train_jit = float(rtt_jitter_ms) if rtt_jitter_ms is not None else (30.0 if int(ticks_per_step) == 2 else 70.0)
+    eff_eval_rtt = float(eval_rtt_ms) if eval_rtt_ms is not None else (50.0 if int(ticks_per_step) == 2 else 200.0)
+    eff_eval_jit = float(eval_rtt_jitter_ms) if eval_rtt_jitter_ms is not None else (20.0 if int(ticks_per_step) == 2 else 40.0)
+
+    curriculum = CurriculumScheduler(
+        mode=str(stage),
+        max_weight=float(pfsp_max_weight),
+        ticks_per_step=int(ticks_per_step),
+        rtt_mean_ms=eff_train_rtt,
+        rtt_jitter_ms=eff_train_jit,
+    )
     ref_model: Optional[CombatActorCritic] = None
     start_update = 0
     global_steps = 0
@@ -1746,6 +1777,7 @@ def train_ppo(
                 step_kills_delta=cpu_kills_delta if has_step_counters else None,
                 step_armor_loss=cpu_armor_loss if has_step_counters else None,
                 craft_steps_pre=cpu_craft_steps,
+                ticks_per_step=int(ticks_per_step),
             )
             b_rew.copy_(torch.from_numpy(shaped_rew_tn), non_blocking=True)
             b_done.copy_(torch.from_numpy((cpu_dones != 0).astype(np.float32)), non_blocking=True)
@@ -1921,6 +1953,9 @@ def train_ppo(
                     split="val",
                     tiers=eval_tiers,
                     seeds_per_tier=eval_seeds_per_tier,
+                    rtt_ms=eff_eval_rtt,
+                    rtt_jitter_ms=eff_eval_jit,
+                    ticks_per_step=int(ticks_per_step),
                     print_tables=True,
                     lib_path=lib_path,
                     env_factory=env_factory,
@@ -1959,6 +1994,7 @@ def train_ppo(
                             "update": upd,
                             "global_steps": global_steps,
                             "stage": eval_stage,
+                            "ticks_per_step": int(ticks_per_step),
                             **val_meta,
                         },
                     )
@@ -2050,6 +2086,11 @@ def main() -> None:
     parser.add_argument("--pfsp-max-weight", type=float, default=2.5)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--eval-seeds", type=int, default=80)
+    parser.add_argument("--ticks-per-step", type=int, default=3)
+    parser.add_argument("--rtt", type=float, default=None)
+    parser.add_argument("--rtt-jitter", type=float, default=None)
+    parser.add_argument("--eval-rtt", type=float, default=None)
+    parser.add_argument("--eval-rtt-jitter", type=float, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-dir", type=Path, default=Path(".local/combat_train"))
     parser.add_argument("--init-ckpt", type=Path, default=None)
@@ -2093,6 +2134,11 @@ def main() -> None:
         pfsp_max_weight=args.pfsp_max_weight,
         eval_every=args.eval_every,
         eval_seeds_per_tier=args.eval_seeds,
+        ticks_per_step=args.ticks_per_step,
+        rtt_mean_ms=args.rtt,
+        rtt_jitter_ms=args.rtt_jitter,
+        eval_rtt_ms=args.eval_rtt,
+        eval_rtt_jitter_ms=args.eval_rtt_jitter,
         seed=args.seed,
         out_dir=args.out_dir,
         init_ckpt=args.init_ckpt,

@@ -1019,6 +1019,39 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         self.assertEqual(map_unified_anim("stun_loop", SPECIES_NAME_TO_ID["mole"], {"noattack": True}), ANIM_HIT_FLINCH)
         self.assertEqual(map_unified_anim("idle_under", SPECIES_NAME_TO_ID["mole"], {"noattack": True}), ANIM_BURROW_OR_TELEPORT)
 
+        # #295 P2 encoder edge fixes (100% parity with combat_lua_runtime.lua):
+        # 1. Ground trailmix is edible_by_mobs=1 and contested_by_mob=1 near unaggroed pigman
+        # 2. Hazard with kind_id=13 (HAZ_DROPPED_GEAR) strips hazard kind_id -> LOOT_DROPPED_GEAR (0)
+        # 3. Invisible mob excluded from Pan Flute susceptibility & V_PLAY_PANFLUTE mask
+        fr_p2 = self._base_frame(
+            sim_t=2.0,
+            mobs=[{"id": "p_pig", "prefab": "pigman", "x": 5.0, "z": 0.0, "hostile": False, "targeting": False}],
+            hazards=[{"id": "hz_gear", "prefab": "footballhat", "kind_id": 13, "x": 2.0, "z": 0.0}],
+            loot=[{"id": "tm_1", "prefab": "trailmix", "x": 3.5, "z": 0.0}],
+        )
+        fr_p2["goal"]["loot_mode"] = "wanted"
+        res_p2 = tracker.extract_frame(fr_p2)
+        loot_by_id = {}
+        for k in range(MAX_LOOT):
+            b = LOOT_OFFSET + k * LOOT_FEAT_DIM
+            if res_p2.obs[b] > 0.5 and res_p2.loot_guids[k] is not None:
+                loot_by_id[res_p2.loot_guids[k]] = res_p2.obs[b : b + LOOT_FEAT_DIM]
+        self.assertIn("hz_gear", loot_by_id)
+        self.assertEqual(int(round(float(loot_by_id["hz_gear"][1]))), LOOT_DROPPED_GEAR)
+        self.assertIn("tm_1", loot_by_id)
+        self.assertEqual(float(loot_by_id["tm_1"][9]), 1.0)   # edible_by_mobs
+        self.assertEqual(float(loot_by_id["tm_1"][8]), 1.0)   # contested_by_mob
+
+        self.assertFalse(is_panflute_susceptible(SPECIES_NAME_TO_ID["spider"], {"invisible": True}))
+        self.assertFalse(is_panflute_susceptible(SPECIES_NAME_TO_ID["spider"], {"tags": ["invisible"]}))
+        fr_inv_pf = self._base_frame(
+            sim_t=2.2,
+            mobs=[{"id": "inv_sp", "prefab": "spider", "x": 4.0, "z": 0.0, "hostile": True, "invisible": True}],
+        )
+        fr_inv_pf["goal"]["allow_panflute"] = True
+        fr_inv_pf["p"]["inv"]["panflute_uses"] = 3
+        self.assertEqual(int(tracker.extract_frame(fr_inv_pf).verb_mask[V_PLAY_PANFLUTE]), 0)
+
 
 class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
     def test_anti_reward_hacking_validation_and_gpu_gae(self) -> None:
@@ -1253,10 +1286,31 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertAlmostEqual(float(rm[1]), -(rcfg.step_penalty + rcfg.overcraft_pen), places=4)
         self.assertAlmostEqual(float(rm[2]), -(rcfg.step_penalty + rcfg.craft_cancel_pen), places=4)
 
-        # (e) eval.py default RTT config includes 200±40ms jitter ([160, 240])
-        from sim.combat_train.eval import _tier_sim_config
+        # (e) eval.py default RTT config includes 200±40ms jitter ([160, 240]) + ticks_per_step=2 (15 Hz) wiring
+        from sim.combat_train.eval import _tier_sim_config, summarize_tier_episodes
         ecfg = _tier_sim_config("singles", "val", 200.0)
-        self.assertEqual((ecfg.rtt_mean_ms, ecfg.rtt_jitter_ms, ecfg.rtt_min_ms, ecfg.rtt_max_ms), (200.0, 40.0, 160.0, 240.0))
+        self.assertEqual((ecfg.rtt_mean_ms, ecfg.rtt_jitter_ms, ecfg.rtt_min_ms, ecfg.rtt_max_ms, ecfg.ticks_per_step), (200.0, 40.0, 160.0, 240.0, 3))
+        ecfg15 = _tier_sim_config("singles", "val", 50.0, rtt_jitter_ms=20.0, ticks_per_step=2)
+        self.assertEqual(json.loads(ecfg15.to_json_bytes().decode("utf-8"))["ticks_per_step"], 2)
+        with self.assertRaises(ValueError):
+            CombatSimConfig(ticks_per_step=0).to_json_bytes()
+        with self.assertRaises(ValueError):
+            CombatSimConfig(ticks_per_step=7).to_json_bytes()
+        # Craft cancel threshold scales with ticks_per_step (10 @ 10Hz vs 15 @ 15Hz)
+        pre_15 = np.zeros((2, OBS_DIM), dtype=np.float32)
+        post_15 = np.zeros((2, OBS_DIM), dtype=np.float32)
+        pre_15[:, SELF_OFFSET + 0] = 1.0
+        post_15[:, SELF_OFFSET + 0] = 1.0
+        pre_15[:, SELF_OFFSET + 13] = 1.0
+        r15 = compute_combat_shaping(
+            pre_15, post_15, np.zeros(2, dtype=np.uint8), np.zeros(2, dtype=np.uint8),
+            np.zeros(2, dtype=np.float32), np.zeros(2, dtype=np.uint8), [], rcfg,
+            craft_steps_pre=np.array([10, 15], dtype=np.int32), ticks_per_step=2,
+        )
+        self.assertAlmostEqual(float(r15[0]), -(rcfg.step_penalty + rcfg.craft_cancel_pen), places=4)
+        self.assertAlmostEqual(float(r15[1]), -rcfg.step_penalty, places=4)
+        s15 = summarize_tier_episodes("singles", [{"won": True, "steps": 150, "hits_taken": 0}], ticks_per_step=2)
+        self.assertAlmostEqual(float(s15["avg_sim_secs"]), 10.0, places=5)
 
         # M3 requires active swing/attack verb!
         o_post2 = np.zeros((2, OBS_DIM), dtype=np.float32)
@@ -2066,6 +2120,38 @@ class TestEnvAndArenaContract(unittest.TestCase):
             self.assertEqual(payload.get("format"), "dst_combat_sim_replay")
             self.assertEqual(payload.get("schema_version"), OBS_SCHEMA_VERSION)
             self.assertGreater(len(payload.get("frames") or []), 0)
+
+            # Live 15 Hz (`ticks_per_step=2`, 50±20ms RTT) FFI + replay parity smoke
+            rep15_path = Path(td) / "smoke_replay_15hz.json"
+            with CombatVecEnv(
+                num_envs=1,
+                num_threads=1,
+                config=CombatSimConfig(
+                    stage=1,
+                    split="val",
+                    auto_reset=False,
+                    ticks_per_step=2,
+                    rtt_mean_ms=50.0,
+                    rtt_jitter_ms=20.0,
+                    rtt_min_ms=30.0,
+                    rtt_max_ms=70.0,
+                    record_replay=True,
+                ),
+            ) as env15:
+                obs15, mm15, vm15 = env15.reset([1_000_011])
+                self.assertEqual(obs15.shape, (1, OBS_DIM))
+                self.assertTrue(np.all(np.isfinite(obs15)))
+                for _ in range(30):
+                    bm15, bv15 = env15.baseline_act()
+                    obs15, _, _, rew15, dn15, _ = env15.step(bm15, bv15)
+                    self.assertTrue(np.all(np.isfinite(obs15)))
+                    self.assertTrue(np.all(np.isfinite(rew15)))
+                    if dn15[0]:
+                        break
+                env15.export_replay_json(0, rep15_path)
+            payload15 = json.loads(rep15_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload15.get("ticks_per_step"), 2)
+            self.assertGreater(len(payload15.get("frames") or []), 0)
 
         with tempfile.TemporaryDirectory() as td:
             ckpt = train_ppo(
