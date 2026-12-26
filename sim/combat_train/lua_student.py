@@ -231,6 +231,54 @@ class HardGRUCellQ(nn.Module):
         n = hard_tanh(gi[..., 2 * H :] + r * gh[..., 2 * H :])
         return (1.0 - z) * n + z * h
 
+    def forward_sequence(
+        self,
+        x_seq: torch.Tensor,
+        h: torch.Tensor,
+        prev_dones_seq: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fast math-equivalent sequence pass: pre-quantizes weights ONCE and fuses input GEMM."""
+        T = x_seq.shape[0]
+        H = self.hidden_dim
+        if self.gru_rank == 0:
+            assert self.ih is not None and self.hh is not None
+            w_ih = fake_quant_rowwise_int8(self.ih.weight) if self.ih.fake_int8 else self.ih.weight
+            w_hh = fake_quant_rowwise_int8(self.hh.weight) if self.hh.fake_int8 else self.hh.weight
+            gi_all = F.linear(x_seq, w_ih, self.ih.bias)
+            b_hh = self.hh.bias
+            h_outs: list[torch.Tensor] = []
+            for t in range(T):
+                if prev_dones_seq is not None:
+                    h = h * (1.0 - prev_dones_seq[t].to(dtype=h.dtype)).unsqueeze(-1)
+                gi = gi_all[t]
+                gh = F.linear(h, w_hh, b_hh)
+                r = hard_sigmoid(gi[..., :H] + gh[..., :H])
+                z = hard_sigmoid(gi[..., H : 2 * H] + gh[..., H : 2 * H])
+                n = hard_tanh(gi[..., 2 * H :] + r * gh[..., 2 * H :])
+                h = (1.0 - z) * n + z * h
+                h_outs.append(h)
+            return torch.stack(h_outs, dim=0), h
+        assert self.ih_v is not None and self.ih_u is not None
+        assert self.hh_v is not None and self.hh_u is not None
+        w_ih_v = fake_quant_rowwise_int8(self.ih_v.weight) if self.ih_v.fake_int8 else self.ih_v.weight
+        w_ih_u = fake_quant_rowwise_int8(self.ih_u.weight) if self.ih_u.fake_int8 else self.ih_u.weight
+        w_hh_v = fake_quant_rowwise_int8(self.hh_v.weight) if self.hh_v.fake_int8 else self.hh_v.weight
+        w_hh_u = fake_quant_rowwise_int8(self.hh_u.weight) if self.hh_u.fake_int8 else self.hh_u.weight
+        gi_all = F.linear(F.linear(x_seq, w_ih_v, None), w_ih_u, self.ih_u.bias)
+        b_hh_u = self.hh_u.bias
+        h_outs_lr: list[torch.Tensor] = []
+        for t in range(T):
+            if prev_dones_seq is not None:
+                h = h * (1.0 - prev_dones_seq[t].to(dtype=h.dtype)).unsqueeze(-1)
+            gi = gi_all[t]
+            gh = F.linear(F.linear(h, w_hh_v, None), w_hh_u, b_hh_u)
+            r = hard_sigmoid(gi[..., :H] + gh[..., :H])
+            z = hard_sigmoid(gi[..., H : 2 * H] + gh[..., H : 2 * H])
+            n = hard_tanh(gi[..., 2 * H :] + r * gh[..., 2 * H :])
+            h = (1.0 - z) * n + z * h
+            h_outs_lr.append(h)
+        return torch.stack(h_outs_lr, dim=0), h
+
 
 def _ortho_init(module: nn.Module, gain: float = math.sqrt(2.0)) -> None:
     if isinstance(module, nn.Linear):
@@ -509,14 +557,7 @@ class CombatLuaStudent(nn.Module):
             if init_h is not None
             else torch.zeros((B, self.hidden_dim), dtype=torch.float32, device=obs_seq.device)
         )
-        h_outs: list[torch.Tensor] = []
-        for t in range(T):
-            if prev_dones_seq is not None:
-                reset_mask = (1.0 - prev_dones_seq[t].to(dtype=h.dtype)).unsqueeze(-1)
-                h = h * reset_mask
-            h = self.gru_cell(ego_seq[t], h)
-            h_outs.append(h)
-        h_seq = torch.stack(h_outs, dim=0)
+        h_seq, h = self.gru_cell.forward_sequence(ego_seq, h, prev_dones_seq)
         move_logits, verb_logits, values = self._heads_from_hidden(h_seq, mob_seq, loot_seq)
         return move_logits, verb_logits, values, h.unsqueeze(0)
 
