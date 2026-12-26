@@ -39,10 +39,18 @@ Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.wat
 # Downloads surface_unet.pt + caves_unet.pt (~37 MB each) into .local/map_model/
 # with SHA-256 integrity verification (Node >= 22 only, no Hugging Face CLI needed)
 npm run map:download
+```
 
-# Upgrading from map-unet-v1? Back up any locally trained checkpoints (or pass --out-dir <path>),
-# then pass --force to intentionally replace existing checkpoints with map-unet-v2:
+**Upgrading from `map-unet-v1` (optional):** Existing checkpoints with differing digests are preserved by default. Back up any locally trained checkpoints first, then choose either an in-place replacement or a separate output directory:
+
+```powershell
+# Option A: replace existing checkpoints in .local/map_model/ with map-unet-v2
 npm run map:download -- --force
+```
+
+```powershell
+# Option B (non-destructive): download map-unet-v2 alongside existing checkpoints
+npm run map:download -- --out-dir .local/map_model_v2
 ```
 
 Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Existing checkpoints matching the expected SHA-256 are skipped; differing existing files (such as earlier releases like `map-unet-v1` or locally trained models) are preserved unless `--force` is passed. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).

@@ -77,10 +77,8 @@
    - Pull the verified Overworld (`surface_unet.pt`) and Caves (`caves_unet.pt`) checkpoints (`~37 MB` each) directly into `.local/map_model/` with SHA-256 verification (no Hugging Face CLI required):
      ```powershell
      npm run map:download
-     # Upgrading from map-unet-v1? Preserve any locally trained checkpoints first (or pass --out-dir <path>),
-     # then replace existing checkpoints intentionally with:
-     npm run map:download -- --force
      ```
+   - **Upgrading an existing `map-unet-v1` checkout (optional):** Back up any locally trained checkpoints first, then either replace `.local/map_model/` in place with `npm run map:download -- --force` or download non-destructively into a separate folder with `npm run map:download -- --out-dir .local/map_model_v2`.
    - Or sync the published 10,000-map dataset ([`0xflicker/dst-mcp-map-dataset`](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset), tag `map-dataset-v1`; see [`docs/MAP_UNET.md`](MAP_UNET.md#provisioning-the-10000-map-dataset-localmap_dataset)) into `.local/map_dataset/` (or regenerate locally) to train/evaluate on PC CUDA:
      ```powershell
      # Skip map:generate if .local/map_dataset/ was downloaded from Hugging Face
