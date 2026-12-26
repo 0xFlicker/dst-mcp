@@ -50,6 +50,10 @@ export class GameBridge {
       allow_craft: true,
       allow_panflute: true,
       preserve_backpack: true,
+      loot_mode: 'urgent_only',
+      want_loot_urgent: ['meat', 'pigskin'],
+      want_loot_optional: [],
+      max_hits_abort: null,
       timeout_seconds: 180,
       url: 'http://127.0.0.1:8769/act',
       port: 8769,
@@ -336,6 +340,10 @@ export class GameBridge {
     allow_craft,
     allow_panflute,
     preserve_backpack,
+    loot_mode,
+    want_loot_urgent,
+    want_loot_optional,
+    max_hits_abort,
     timeout_seconds,
     combat_backend,
     ambush_armed,
@@ -357,6 +365,34 @@ export class GameBridge {
     const resolvedMode = mode ?? this.combatMode.mode ?? 'defend_only';
     if (!['engage_target', 'clear_hostiles', 'defend_only', 'evade_and_escape'].includes(resolvedMode)) {
       throw new Error(`Unsupported combat mode: ${resolvedMode}`);
+    }
+    const resolvedLootMode = loot_mode ?? this.combatMode.loot_mode ?? 'urgent_only';
+    if (!['none', 'urgent_only', 'wanted', 'all_drops'].includes(resolvedLootMode)) {
+      throw new Error(`Unsupported loot_mode: ${resolvedLootMode}`);
+    }
+    const sanitizePrefabs = (list, cap, fallback) => {
+      if (list === undefined) return [...fallback];
+      if (!Array.isArray(list)) throw new Error('Loot prefab list must be an array of DST prefab names.');
+      const out = [];
+      for (const item of list) {
+        if (typeof item !== 'string' || !/^[a-z0-9_]{1,64}$/.test(item)) {
+          throw new Error(`Invalid loot prefab name: ${JSON.stringify(item)}`);
+        }
+        if (!out.includes(item)) out.push(item);
+        if (out.length >= cap) break;
+      }
+      return out;
+    };
+    const cleanUrgentLoot = sanitizePrefabs(want_loot_urgent, 16, this.combatMode.want_loot_urgent ?? ['meat', 'pigskin']);
+    const cleanOptionalLoot = sanitizePrefabs(want_loot_optional, 32, this.combatMode.want_loot_optional ?? []);
+    let resolvedMaxHitsAbort = this.combatMode.max_hits_abort ?? null;
+    if (max_hits_abort !== undefined) {
+      if (max_hits_abort === null) resolvedMaxHitsAbort = null;
+      else if (Number.isInteger(max_hits_abort) && max_hits_abort >= 1 && max_hits_abort <= 100) {
+        resolvedMaxHitsAbort = max_hits_abort;
+      } else {
+        throw new Error('max_hits_abort must be null or an integer between 1 and 100.');
+      }
     }
     let flee_dx = 0;
     let flee_dz = 0;
@@ -418,6 +454,10 @@ export class GameBridge {
         allow_craft: allow_craft ?? this.combatMode.allow_craft ?? true,
         allow_panflute: allow_panflute ?? this.combatMode.allow_panflute ?? true,
         preserve_backpack: preserve_backpack ?? this.combatMode.preserve_backpack ?? true,
+        loot_mode: resolvedLootMode,
+        want_loot_urgent: cleanUrgentLoot,
+        want_loot_optional: cleanOptionalLoot,
+        max_hits_abort: resolvedMaxHitsAbort,
         timeout_seconds: timeout_seconds ?? this.combatMode.timeout_seconds ?? 180,
         url,
         port: cleanPort,
@@ -451,6 +491,10 @@ export class GameBridge {
         allow_craft: allow_craft ?? this.combatMode.allow_craft,
         allow_panflute: allow_panflute ?? this.combatMode.allow_panflute,
         preserve_backpack: preserve_backpack ?? this.combatMode.preserve_backpack,
+        loot_mode: resolvedLootMode,
+        want_loot_urgent: cleanUrgentLoot,
+        want_loot_optional: cleanOptionalLoot,
+        max_hits_abort: resolvedMaxHitsAbort,
         timeout_seconds: timeout_seconds ?? this.combatMode.timeout_seconds,
         url,
         port: cleanPort,
@@ -684,6 +728,10 @@ export class GameBridge {
           allow_heal: args.allow_heal ?? this.combatMode.allow_heal ?? true,
           allow_craft: args.allow_craft ?? this.combatMode.allow_craft ?? true,
           allow_panflute: args.allow_panflute ?? this.combatMode.allow_panflute ?? true,
+          loot_mode: args.loot_mode ?? this.combatMode.loot_mode ?? 'urgent_only',
+          want_loot_urgent: args.want_loot_urgent ?? this.combatMode.want_loot_urgent ?? ['meat', 'pigskin'],
+          want_loot_optional: args.want_loot_optional ?? this.combatMode.want_loot_optional ?? [],
+          max_hits_abort: args.max_hits_abort !== undefined ? args.max_hits_abort : (this.combatMode.max_hits_abort ?? null),
         };
       }
     }

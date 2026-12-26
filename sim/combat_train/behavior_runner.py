@@ -1,4 +1,4 @@
-"""4-Table Behavior Runner (`game-autoresearch` Phase 5) for `combat_v1`.
+"""4-Table Behavior Runner (`game-autoresearch` Phase 5) for `combat_v2`.
 
 Renders diagnostic 4-table evaluation scorecards over Val & Locked Test splits:
 - **Table 1 — Execution & Takeover Health**: episode count, action_ok / illegal attempts,
@@ -45,7 +45,7 @@ def format_behavior_runner_report(report: dict[str, Any]) -> str:
     replays = report.get("exported_replays") or []
 
     lines.append(
-        f"\n================ Behavior Runner (combat_v1): {report['label']} "
+        f"\n================ Behavior Runner (combat_v2): {report['label']} "
         f"({report['split']}, {report['rtt_ms']:.0f}ms RTT) ================"
     )
     lines.append(
@@ -92,9 +92,15 @@ def format_behavior_runner_report(report: dict[str, Any]) -> str:
         reverse=True,
     )[:10]
     ptr_cnt = int(report.get("pointer_attack_total", 0))
+    loot_ptr_cnt = int(report.get("pointer_loot_total", 0))
+    gcl = report.get("gear_craft_loot_census") or {}
     total_cnt = max(1, sum(int(v["count"]) for v in verb_census))
     util_str = ", ".join(f"{v['verb']}:{v['pct']:.1f}%" for v in top_util) or "none"
-    lines.append(f"  pointer_attacks: {ptr_cnt} ({100.0 * ptr_cnt / total_cnt:.1f}% of steps)")
+    lines.append(
+        f"  pointer_attacks: {ptr_cnt} ({100.0 * ptr_cnt / total_cnt:.1f}% of steps) | "
+        f"pointer_loot_pickups: {loot_ptr_cnt} ({100.0 * loot_ptr_cnt / total_cnt:.2f}%) | "
+        f"equip_swaps: {int(gcl.get('equip_swaps', 0))} | crafts: {int(gcl.get('crafts_total', 0))}"
+    )
     lines.append(f"  top_utility_verbs: {util_str}")
 
     # Table 3: Win / Low-Hit Attainment vs Target + Buried/Spammed Verbs
@@ -185,7 +191,7 @@ def run_behavior_runner(
     split: str = "val",
     tiers: Sequence[str] = EVAL_TIER_NAMES,
     seeds_per_tier: int = 32,
-    rtt_ms: float = 185.0,
+    rtt_ms: float = 200.0,
     deterministic: bool = True,
     replay_out_dir: Optional[Path | str] = None,
     max_failing_replays: int = 8,
@@ -214,12 +220,12 @@ def run_behavior_runner(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="4-Table Behavior Runner for combat_v1")
+    parser = argparse.ArgumentParser(description="4-Table Behavior Runner for combat_v2")
     parser.add_argument("--agent", required=True, help="'random', 'baseline', or checkpoint .pt")
     parser.add_argument("--split", default="val", choices=["val", "test"])
     parser.add_argument("--tiers", nargs="+", default=list(EVAL_TIER_NAMES), choices=list(EVAL_TIER_NAMES))
     parser.add_argument("--seeds-per-tier", type=int, default=32)
-    parser.add_argument("--rtt", type=float, default=185.0)
+    parser.add_argument("--rtt", type=float, default=200.0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--stochastic", action="store_true")
     parser.add_argument("--replay-dir", type=Path, default=Path(".local/combat_train/replays"))

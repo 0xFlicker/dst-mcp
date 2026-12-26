@@ -5,14 +5,14 @@
 //! supporting ontology documents (zero Klei Lua source copied).
 
 pub const ENGINE_NAME: &str = "dst-combat-sim";
-pub const ENGINE_VERSION: &str = "0.1.0";
-pub const OBS_SCHEMA_VERSION: &str = "combat_v1";
+pub const ENGINE_VERSION: &str = "0.2.0";
+pub const OBS_SCHEMA_VERSION: &str = "combat_v2";
 pub const DST_TARGET_BUILD: &str = "768999";
 /// Monotonic simulator transition-semantics revision mixed into `ENGINE_FINGERPRINT`.
-pub const SIM_SEMANTICS_REV: u32 = 7;
+pub const SIM_SEMANTICS_REV: u32 = 8;
 
 // ---------------------------------------------------------------------------
-// Frozen `combat_v1` tensor & action dimensions
+// Frozen `combat_v2` tensor & action dimensions
 // ---------------------------------------------------------------------------
 pub const TICK_RATE_HZ: u32 = 30;
 pub const POLICY_HZ: u32 = 10;
@@ -20,34 +20,42 @@ pub const TICKS_PER_ACTION: u32 = 3;
 pub const DT: f32 = 1.0 / 30.0;
 pub const ACTION_DT: f32 = (TICKS_PER_ACTION as f32) * DT;
 
-pub const SELF_DIM: usize = 60;
-pub const GOAL_DIM: usize = 12;
+pub const SELF_DIM: usize = 68;
+pub const GOAL_DIM: usize = 16;
 pub const MAX_MOBS: usize = 16;
 pub const MOB_FEAT_DIM: usize = 32;
 pub const MAX_HAZARDS: usize = 12;
 pub const HAZARD_FEAT_DIM: usize = 16;
+pub const MAX_LOOT: usize = 8;
+pub const LOOT_FEAT_DIM: usize = 12;
+pub const LOOT_KINDS: usize = 4;
 pub const NUM_RAYS: usize = 16;
 pub const RAY_FEAT_DIM: usize = 4;
 
 pub const OFF_SELF: usize = 0;
-pub const OFF_GOAL: usize = OFF_SELF + SELF_DIM; // 60
-pub const OFF_MOBS: usize = OFF_GOAL + GOAL_DIM; // 72
-pub const OFF_HAZARDS: usize = OFF_MOBS + MAX_MOBS * MOB_FEAT_DIM; // 584
-pub const OFF_RAYS: usize = OFF_HAZARDS + MAX_HAZARDS * HAZARD_FEAT_DIM; // 776
-pub const OBS_DIM: usize = OFF_RAYS + NUM_RAYS * RAY_FEAT_DIM; // 840
-const _: () = assert!(OBS_DIM == 840);
+pub const OFF_GOAL: usize = OFF_SELF + SELF_DIM; // 68
+pub const OFF_MOBS: usize = OFF_GOAL + GOAL_DIM; // 84
+pub const OFF_HAZARDS: usize = OFF_MOBS + MAX_MOBS * MOB_FEAT_DIM; // 596
+pub const OFF_LOOT: usize = OFF_HAZARDS + MAX_HAZARDS * HAZARD_FEAT_DIM; // 788
+pub const OFF_RAYS: usize = OFF_LOOT + MAX_LOOT * LOOT_FEAT_DIM; // 884
+pub const OBS_DIM: usize = OFF_RAYS + NUM_RAYS * RAY_FEAT_DIM; // 948
+const _: () = assert!(OBS_DIM == 948);
 
 pub const SPECIES_COUNT: usize = 40;
 pub const NUM_UNIFIED_ANIMS: usize = 10;
 pub const HAZARD_KINDS: usize = 18;
 pub const GOAL_MODES: usize = 4;
 pub const MOVE_ACTIONS: usize = 17;
-pub const UTILITY_VERBS: usize = 24;
+pub const UTILITY_VERBS: usize = 20;
 pub const POINTER_ATTACK_VERBS: usize = 16;
-pub const VERB_ACTIONS: usize = UTILITY_VERBS + POINTER_ATTACK_VERBS; // 40
-const _: () = assert!(VERB_ACTIONS == 40);
+pub const POINTER_LOOT_VERBS: usize = 8;
+pub const ATTACK_SLOT_OFFSET: usize = UTILITY_VERBS; // 20
+pub const LOOT_SLOT_OFFSET: usize = ATTACK_SLOT_OFFSET + POINTER_ATTACK_VERBS; // 36
+pub const VERB_ACTIONS: usize = UTILITY_VERBS + POINTER_ATTACK_VERBS + POINTER_LOOT_VERBS; // 44
+const _: () = assert!(VERB_ACTIONS == 44);
 
 pub const ENTITY_OBS_RANGE: f32 = 32.0;
+pub const LOOT_INTERACT_RANGE: f32 = 8.0;
 pub const AMBIENT_LIGHT_TOKEN_MAX_DIST: f32 = 18.0;
 pub const OBSTACLE_TOKEN_MAX_DIST: f32 = 14.0;
 pub const RAY_MAX_DIST: f32 = 20.0;
@@ -879,10 +887,22 @@ pub const WILSON_DARK_SANITY_DRAIN_PS: f32 = 100.0 / (60.0 * 2.0); // -50/min
 pub const SANITY_INSANE_THRESH: f32 = 30.0; // 15%
 pub const SANITY_SANE_THRESH: f32 = 35.0; // 17.5%
 
-// Weapons
+// Weapons (`#252` exact Build `768999` stats; all share 2.0 + target.phys_r melee range)
+pub const RUINS_BAT_DAMAGE: f32 = 59.5;
+pub const RUINS_BAT_USES: f32 = 200.0;
+pub const RUINS_BAT_SPEED_MULT: f32 = 1.10;
+pub const NIGHTSWORD_DAMAGE: f32 = 68.0;
+pub const NIGHTSWORD_USES: f32 = 100.0;
+pub const NIGHTSWORD_SANITY_DRAIN_PS: f32 = 20.0 / 60.0; // -20/min while held
 pub const HAMBAT_BASE_DAMAGE: f32 = 59.5;
 pub const HAMBAT_MIN_MULT: f32 = 0.5;
 pub const HAMBAT_SPOIL_SECS: f32 = 4800.0;
+pub const TENTACLESPIKE_DAMAGE: f32 = 51.0;
+pub const TENTACLESPIKE_USES: f32 = 100.0;
+pub const BATBAT_DAMAGE: f32 = 42.5;
+pub const BATBAT_USES: f32 = 75.0;
+pub const BATBAT_HEAL_ON_HIT: f32 = 6.8;
+pub const BATBAT_SANITY_COST_ON_HIT: f32 = 3.4;
 pub const SPEAR_DAMAGE: f32 = 34.0;
 pub const SPEAR_USES: f32 = 150.0;
 pub const AXE_DAMAGE: f32 = 27.2;
@@ -891,14 +911,30 @@ pub const GOLDENAXE_USES: f32 = 400.0; // 100 / 0.25 attackwear
 pub const PICKAXE_DAMAGE: f32 = 27.2;
 pub const PICKAXE_USES: f32 = 33.0;
 pub const GOLDENPICKAXE_USES: f32 = 132.0;
+pub const SHOVEL_DAMAGE: f32 = 17.0;
+pub const SHOVEL_USES: f32 = 25.0;
 pub const HAMMER_DAMAGE: f32 = 17.0;
 pub const HAMMER_USES: f32 = 75.0;
+pub const CANE_DAMAGE: f32 = 17.0;
+pub const CANE_SPEED_MULT: f32 = 1.25;
 pub const TORCH_DAMAGE: f32 = 17.0;
 pub const UNARMED_DAMAGE: f32 = 10.0;
 
-// Armor
+// Armor (`#252` exact Build `768999` stats; `armor_dur_mod = 0.7`)
 pub const ARMOR_ABSORB: f32 = 0.80;
 pub const ARMOR_DURABILITY: f32 = 315.0; // Both armorwood & footballhat
+pub const ARMORGRASS_ABSORB: f32 = 0.60;
+pub const ARMORGRASS_DURABILITY: f32 = 157.5;
+pub const ARMORMARBLE_ABSORB: f32 = 0.95;
+pub const ARMORMARBLE_DURABILITY: f32 = 735.0;
+pub const ARMORMARBLE_SPEED_MULT: f32 = 0.70;
+pub const SLURTLEHAT_ABSORB: f32 = 0.90;
+pub const SLURTLEHAT_DURABILITY: f32 = 525.0;
+pub const RUINSHAT_ABSORB: f32 = 0.90;
+pub const RUINSHAT_DURABILITY: f32 = 840.0;
+pub const ARMORRUINS_ABSORB: f32 = 0.90;
+pub const ARMORRUINS_DURABILITY: f32 = 1260.0;
+pub const ARMORRUINS_SANITY_GAIN_PS: f32 = 3.3333 / 60.0;
 
 // Lights & Charlie
 pub const LANTERN_FULL_SECS: f32 = 468.0;
@@ -988,16 +1024,16 @@ pub const BUNNYMAN_FLEE_HP_FRAC: f32 = 0.333; // `tuning.lua:2383` exact 0.333 (
 pub const SLURPER_HUNGER_DRAIN_INTERVAL_TICKS: u32 = 60; // 2.0s
 pub const SLURPER_HUNGER_DRAIN_AMT: f32 = 3.0;
 
-// Lag-Comp-OFF RTT Defaults
-pub const EVAL_RTT_MEAN_MS: f32 = 185.0;
-pub const EVAL_RTT_JITTER_MS: f32 = 35.0;
-pub const EVAL_RTT_MIN_MS: f32 = 150.0;
-pub const EVAL_RTT_MAX_MS: f32 = 220.0;
+// Lag-Comp-OFF RTT Defaults (`combat_v2`: calibrated to measured live 0.20.5 122-240ms QueryServer + ~50ms RPC)
+pub const EVAL_RTT_MEAN_MS: f32 = 200.0;
+pub const EVAL_RTT_JITTER_MS: f32 = 40.0;
+pub const EVAL_RTT_MIN_MS: f32 = 160.0;
+pub const EVAL_RTT_MAX_MS: f32 = 240.0;
 
-pub const TRAIN_RTT_MEAN_MS: f32 = 175.0;
-pub const TRAIN_RTT_JITTER_MS: f32 = 65.0;
-pub const TRAIN_RTT_MIN_MS: f32 = 110.0;
-pub const TRAIN_RTT_MAX_MS: f32 = 240.0;
+pub const TRAIN_RTT_MEAN_MS: f32 = 210.0;
+pub const TRAIN_RTT_JITTER_MS: f32 = 70.0;
+pub const TRAIN_RTT_MIN_MS: f32 = 140.0;
+pub const TRAIN_RTT_MAX_MS: f32 = 290.0;
 
 // ---------------------------------------------------------------------------
 // Config Structs
@@ -1262,14 +1298,18 @@ impl SimConfig {
 // ---------------------------------------------------------------------------
 
 pub const OBS_SCHEMA_SPEC: &str = concat!(
-    "combat_v1:840:species=40:anims=10:hazards=18:goals=4:move=17:verb=40:",
-    "self[60]=hp,hun,san,vx,vz,fcos,fsin,mv,busy,atk,flinch,craft,road,web,lit,lval,glow,need_lit,dark_s,fire_dmg,",
-    "hands8,wpn_dmg,wpn_pct,head_pct,body_pct,slurper_head,backpack,best_dmg,hambat_fr,has_spear,has_axe,has_pick,",
-    "has_lan,lan_pct,torch_cnt,spare_hats,spare_wood,pf_uses,qheal,sheal,glow_cnt,bulb_cnt,c_tor,c_hat,c_wood,",
-    "toss_sk,free_sl,swing_el,heal_ok,wet,elec_frz,meat,chill;",
-    "goal[12]=mode4,fdx,fdz,has_flee,has_tgt,allow_pf,allow_cr,pres_bp,budget;",
+    "combat_v2:948:species=40:anims=10:hazards=18:loot_kinds=4:goals=4:move=17:verb=44:",
+    "self[68]=hp,hun,san,vx,vz,fcos,fsin,spd_m,mv,busy,atk,sw_el,flinch,craft,",
+    "road,web,lit,lval,glow,need_lit,dark_s,fire_dmg,wet,elec_frz,meat,chill,",
+    "hands_role4,eq_dmg,eq_pct,eq_hits,eq_rng,eq_ign,eq_san,",
+    "inv_dmg,inv_hits,wpn_delta,bk_wpn,has_spd,spd_bon,",
+    "hd_abs,hd_pct,bd_abs,bd_pct,eff_dr,sp_hd,sp_hd_abs,sp_bd,sp_bd_abs,",
+    "slurp_hd,bp,has_lan,lan_pct,tor_cnt,toss_sk,pf_u,qheal,sheal,glow_c,bulb_c,",
+    "c_tor,c_hd,c_bd,c_wpn,free_sl,c_wpn_dmg;",
+    "goal[16]=mode4,fdx,fdz,has_flee,has_tgt,allow_pf,allow_cr,pres_bp,heal_ok,budget,loot_urg,loot_want,loot_rem;",
     "mobs[16x32]=valid,sp40,rx,rz,dist,vx,vz,fcos,fsin,fdot,rad,goal_t,tgt_p,hostile,can_atk,can_see,anim10,st_el,atk_tag,burn,sleep,var_sp,in_melee;",
     "hazards[12x16]=valid,kind18,rx,rz,dist,vx,vz,rad,dmg,light,inter,active,age,see,destr,res;",
+    "loot[8x12]=valid,kind4,rx,rz,dist,urg,want,can_pick,contested,edible,fire_dng,age;",
     "rays[16x4]=ground_obs_clr,web_clr,light_cov,road_ahead;"
 );
 
@@ -1294,6 +1334,9 @@ pub const fn compute_obs_schema_hash() -> u64 {
     let h = fnv1a_u64(h, SPECIES_COUNT as u64);
     let h = fnv1a_u64(h, NUM_UNIFIED_ANIMS as u64);
     let h = fnv1a_u64(h, HAZARD_KINDS as u64);
+    let h = fnv1a_u64(h, MAX_LOOT as u64);
+    let h = fnv1a_u64(h, LOOT_FEAT_DIM as u64);
+    let h = fnv1a_u64(h, LOOT_KINDS as u64);
     let h = fnv1a_u64(h, GOAL_MODES as u64);
     let h = fnv1a_u64(h, MOVE_ACTIONS as u64);
     fnv1a_u64(h, VERB_ACTIONS as u64)

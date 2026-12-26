@@ -293,18 +293,18 @@ impl SimReplay {
             None => "null".to_string(),
         };
         let head_json = if p.slurper_on_head {
-            "\"slurper\""
-        } else if p.head_durability > 0.0 {
-            "\"footballhat\""
+            "\"slurper\"".to_string()
+        } else if let Some(ha) = p.head_armor {
+            format!("\"{}\"", ha.kind.prefab())
         } else {
-            "null"
+            "null".to_string()
         };
-        let body_json = if p.body_durability > 0.0 {
-            "\"armorwood\""
+        let body_json = if let Some(ba) = p.body_armor {
+            format!("\"{}\"", ba.kind.prefab())
         } else if p.wearing_backpack {
-            "\"backpack\""
+            "\"backpack\"".to_string()
         } else {
-            "null"
+            "null".to_string()
         };
         let _ = write!(
             s,
@@ -348,7 +348,7 @@ impl SimReplay {
 
         // action
         let (mdx, mdz) = PolicyAction::move_vec(action.move_dir).unwrap_or((0.0, 0.0));
-        let target_slot_json = match action.verb.pointer_slot() {
+        let target_slot_json = match action.verb.pointer_slot().or_else(|| action.verb.loot_slot()) {
             Some(sl) => format!("{sl}"),
             None => "null".to_string(),
         };
@@ -545,8 +545,41 @@ impl SimReplay {
                 write_h(&mut s, &format!("gt{}", gt.id), HazardKind::GroundTorch, "torch", gt.x, gt.z, gt.vx, gt.vz, gt.radius, false, true, gt.landed, gt.landed, gt.age_secs);
             }
         }
-        for g in &env.hazards.dropped_gear {
-            write_h(&mut s, &format!("dg{}", g.id), HazardKind::DroppedGear, "dropped_gear", g.x, g.z, 0.0, 0.0, 0.5, false, false, true, true, g.age_secs);
+        for g in &env.hazards.loot {
+            if g.alive {
+                write_h(&mut s, &format!("lt{}", g.id), HazardKind::DroppedGear, g.item.prefab(), g.x, g.z, 0.0, 0.0, 0.5, false, false, true, true, g.age_secs);
+            }
+        }
+        s.push_str("],\"loot\":[");
+        let mut first_l = true;
+        for slot in 0..meta.loot_count {
+            if let Some(g) = env.hazards.loot.get(meta.loot_idx[slot] as usize) {
+                if !g.alive {
+                    continue;
+                }
+                if !first_l {
+                    s.push(',');
+                }
+                first_l = false;
+                let _ = write!(
+                    s,
+                    "{{\"slot\":{},\"id\":\"{}\",\"kind\":{},\"prefab\":\"{}\",\"x\":",
+                    slot,
+                    g.id,
+                    g.kind as u8,
+                    g.item.prefab()
+                );
+                fmt_f32(&mut s, g.x);
+                s.push_str(",\"z\":");
+                fmt_f32(&mut s, g.z);
+                let _ = write!(
+                    s,
+                    ",\"urgent\":{},\"wanted\":{},\"edible\":{},\"age\":",
+                    g.is_urgent, g.is_wanted, g.edible_by_mobs
+                );
+                fmt_f32(&mut s, g.age_secs);
+                s.push('}');
+            }
         }
         s.push_str("],\"rpcs\":[]}");
 
@@ -563,7 +596,7 @@ impl SimReplay {
 
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(self.arena_json.len() + self.frames.len() * 1400 + 512);
-        out.push_str("{\"format\":\"dst_combat_sim_replay\",\"schema_version\":\"combat_v1\",\"label\":");
+        out.push_str("{\"format\":\"dst_combat_sim_replay\",\"schema_version\":\"combat_v2\",\"label\":");
         escape_str(&mut out, &self.label);
         out.push_str(",\"scenario\":");
         escape_str(&mut out, &self.scenario_name);

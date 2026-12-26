@@ -1,8 +1,8 @@
-//! Clean 100% client-visible scripted baseline policy (`combat_v1`) for Truth Gate Reachability
+//! Clean 100% client-visible scripted baseline policy (`combat_v2`) for Truth Gate Reachability
 //! (Invariant 1), BC kickstart on sparse multi-step exploration cliffs, and apples-to-apples
 //! Behavior Runner benchmarking.
 //!
-//! Reads ONLY `(obs[840], move_mask[17], verb_mask[40])` — NEVER touches hidden server state!
+//! Reads ONLY `(obs[948], move_mask[17], verb_mask[44])` — NEVER touches hidden server state!
 
 use crate::config::*;
 use crate::latency::{PolicyAction, VerbAction, COMPASS_16};
@@ -179,7 +179,7 @@ impl ScriptedBaseline {
         )
     }
 
-    /// Choose a strictly legal `(move_17, verb_40)` action from `obs[840]` and masks.
+    /// Choose a strictly legal `(move_17, verb_44)` action from `obs[948]` and masks.
     pub fn act(
         &mut self,
         obs: &[f32; OBS_DIM],
@@ -210,23 +210,51 @@ impl ScriptedBaseline {
             self.bait_retreat_steps -= 1;
         }
 
+        // `combat_v2` `self_state[68]` offsets (`0..68`)
         let hp = obs[0];
-        let swing_active = obs[9] > 0.5;
-        let swing_el = obs[54] * 0.5;
-        let in_light = obs[14] > 0.5;
-        let glow_lit = obs[16] > 0.36; // > 21.6s glowberry left (above pinhole cutoff)
-        let needs_light = obs[17] > 0.5;
-        let dark_secs = obs[18] * 10.0;
-        let slurper_head = obs[32] > 0.5;
-        let hands_unarmed = obs[20] > 0.5;
-        let hands_lantern = obs[25] > 0.5;
-        let hands_torch = obs[26] > 0.5;
+        let is_busy = obs[9] > 0.5;
+        let swing_active = obs[10] > 0.5;
+        let swing_el = obs[11] * 0.5;
+        let is_flinching = obs[12] > 0.5;
+        let is_crafting = obs[13] > 0.5;
+        let in_light = obs[16] > 0.5;
+        let glow_lit = obs[18] > 0.36; // > 21.6s glowberry left (above pinhole cutoff)
+        let needs_light = obs[19] > 0.5;
+        let dark_secs = obs[20] * 10.0;
+        let hands_unarmed = obs[26] > 0.5;
+        let hands_melee = obs[27] > 0.5;
+        let hands_light = obs[28] > 0.5;
+        let hands_speed = obs[29] > 0.5;
+        let eq_dmg = obs[30] * 60.0;
+        let eq_hits_rem = obs[32] * 50.0;
+        let eq_ignites = obs[34] > 0.5;
+        let best_stowed_dmg = obs[36] * 60.0;
+        let best_stowed_hits = obs[37] * 50.0;
+        let backup_melee_norm = obs[39];
+        let has_speed_item = obs[40] > 0.5;
+        let head_abs = obs[42];
+        let head_pct = obs[43];
+        let body_abs = obs[44];
+        let body_pct = obs[45];
+        let spare_head_norm = obs[47];
+        let best_spare_head_abs = obs[48];
+        let spare_body_norm = obs[49];
+        let best_spare_body_abs = obs[50];
+        let slurper_head = obs[51] > 0.5;
+        let has_lantern_carried = obs[53] > 0.5;
+        let torch_cnt_norm = obs[55];
+        let quick_heal_norm = obs[58];
+        let best_craft_wpn_dmg = obs[67] * 60.0;
+        let hands_torch = hands_light && eq_ignites;
+        let hands_lantern = hands_light && !eq_ignites;
 
         let is_evade = obs[OFF_GOAL + 3] > 0.5;
         let flee_dx = obs[OFF_GOAL + 4];
         let flee_dz = obs[OFF_GOAL + 5];
         let has_flee = obs[OFF_GOAL + 6] > 0.5;
         let has_explicit_targets = obs[OFF_GOAL + 7] > 0.5;
+        let loot_mode_urgent = obs[OFF_GOAL + 13] > 0.5;
+        let loot_mode_wanted = obs[OFF_GOAL + 14] > 0.5;
 
         // Track completed F8 swings inside the current punish window (`swing_el >= 0.24s`).
         if !swing_active {
@@ -287,17 +315,11 @@ impl ScriptedBaseline {
         };
 
         let best_weapon_verb = || -> Option<VerbAction> {
-            for &v in &[
-                VerbAction::EquipHambat,
-                VerbAction::EquipSpear,
-                VerbAction::EquipAxe,
-                VerbAction::EquipPickaxe,
-            ] {
-                if verb_mask[v as usize] {
-                    return Some(v);
-                }
+            if verb_mask[VerbAction::EquipBestWeapon as usize] {
+                Some(VerbAction::EquipBestWeapon)
+            } else {
+                None
             }
-            None
         };
 
         // 1. Instant slurper head detachment (`0t`)!
@@ -517,7 +539,7 @@ impl ScriptedBaseline {
             .fold(f32::INFINITY, f32::min);
         let in_mobile_pull = in_mobile_pull || (needs_light && nearest_awake_dist > 6.5);
 
-        // 3. Scan visible hazards for dodge vectors, stationary lights, and dropped gear!
+        // 3. Scan visible hazards & `combat_v2` `loot_tokens[8]`!
         let mut dodge_x = 0.0f32;
         let mut dodge_z = 0.0f32;
         let mut bishop_dodge_x = 0.0f32;
@@ -527,7 +549,6 @@ impl ScriptedBaseline {
         let mut has_rook_or_bishop_hazard = false;
         let mut bishop_blast_active = false;
         let mut nearest_blast_d = f32::INFINITY;
-        let mut has_interactable_gear = false;
         let mut has_interactable_torch = false;
         let mut has_interactable_lantern = false;
         let mut nearest_torch_d = f32::INFINITY;
@@ -541,6 +562,41 @@ impl ScriptedBaseline {
         let mut nearest_light_rz = 0.0f32;
         let mut nearest_light_r = 0.0f32;
         let mut inside_stationary_light = false;
+
+        // Scan `loot_tokens[8][12]` (`OFF_LOOT..OFF_RAYS`) for urgent/contested gear/meat/pigskin & wanted drops!
+        let mut best_urgent_loot: Option<(usize, f32, f32, f32, bool, bool)> = None; // (slot, rx, rz, dist, can_pick, contested)
+        let mut best_wanted_loot: Option<(usize, f32, f32, f32, bool)> = None; // (slot, rx, rz, dist, can_pick)
+        for j in 0..MAX_LOOT {
+            let b = OFF_LOOT + j * LOOT_FEAT_DIM;
+            if obs[b] < 0.5 {
+                continue;
+            }
+            let kind = obs[b + 1].round() as u8;
+            let rx = obs[b + 2] * 25.0;
+            let rz = obs[b + 3] * 25.0;
+            let d = obs[b + 4] * 25.0;
+            let is_urg = obs[b + 5] > 0.5 || kind == 0;
+            let is_want = obs[b + 6] > 0.5;
+            let can_pick = obs[b + 7] > 0.5 && verb_mask[LOOT_SLOT_OFFSET + j];
+            let contested = obs[b + 8] > 0.5;
+            let in_fire = obs[b + 10] > 0.5;
+            if in_fire {
+                continue;
+            }
+            if is_urg && (kind == 0 || loot_mode_urgent) {
+                let better = match best_urgent_loot {
+                    None => true,
+                    Some((_, _, _, bd, _, bc)) => (contested && !bc) || (contested == bc && d < bd),
+                };
+                if better {
+                    best_urgent_loot = Some((j, rx, rz, d, can_pick, contested));
+                }
+            } else if is_want && loot_mode_wanted {
+                if best_wanted_loot.map_or(true, |(_, _, _, bd, _)| d < bd) {
+                    best_wanted_loot = Some((j, rx, rz, d, can_pick));
+                }
+            }
+        }
 
         for h in 0..MAX_HAZARDS {
             let b = OFF_HAZARDS + h * HAZARD_FEAT_DIM;
@@ -560,9 +616,6 @@ impl ScriptedBaseline {
             let active_or_landed = obs[b + 11] > 0.5;
             let age_secs = obs[b + 12] * 5.0;
 
-            if kind == HazardKind::DroppedGear as u8 && interactable {
-                has_interactable_gear = true;
-            }
             if kind == HazardKind::DroppedLantern as u8 {
                 if interactable {
                     has_interactable_lantern = true;
@@ -888,20 +941,30 @@ impl ScriptedBaseline {
         } else {
             0
         };
-        if verb_mask[VerbAction::EquipFootballhat as usize]
-            && (obs[30] <= 0.01 || (obs[30] < 0.25 && !urgent_dodge && !swing_active))
+        if verb_mask[VerbAction::EquipBestHeadArmor as usize]
+            && (head_pct <= 0.01
+                || best_spare_head_abs > head_abs + 0.01
+                || (head_pct < 0.25 && !urgent_dodge && !swing_active))
         {
-            return PolicyAction::new(dodge_move, VerbAction::EquipFootballhat);
+            return PolicyAction::new(dodge_move, VerbAction::EquipBestHeadArmor);
         }
-        if verb_mask[VerbAction::EquipArmorwood as usize]
-            && (obs[31] <= 0.01 || (obs[31] < 0.25 && !urgent_dodge && !swing_active))
+        if verb_mask[VerbAction::EquipBestBodyArmor as usize]
+            && (body_pct <= 0.01
+                || best_spare_body_abs > body_abs + 0.01
+                || (body_pct < 0.25 && !urgent_dodge && !swing_active))
         {
-            return PolicyAction::new(dodge_move, VerbAction::EquipArmorwood);
+            return PolicyAction::new(dodge_move, VerbAction::EquipBestBodyArmor);
         }
-        if hands_unarmed && !is_evade && (stationary_safe || dark_secs < 2.2) {
-            if let Some(wv) = best_weapon_verb() {
-                return PolicyAction::new(dodge_move, wv);
-            }
+        if !is_evade
+            && (stationary_safe || dark_secs < 2.2)
+            && verb_mask[VerbAction::EquipBestWeapon as usize]
+            && (hands_unarmed
+                || (hands_melee
+                    && !swing_active
+                    && (best_stowed_dmg > eq_dmg + 0.5
+                        || (eq_hits_rem <= 5.0 && best_stowed_hits > eq_hits_rem + 5.0))))
+        {
+            return PolicyAction::new(dodge_move, VerbAction::EquipBestWeapon);
         }
 
         // 5. Darkness survival (use `dark_secs >= 2.2` grace so brief 0.5s dodges outside lantern light NEVER panic-craft!)
@@ -979,9 +1042,34 @@ impl ScriptedBaseline {
             }
         }
 
-        // Urgent hazard dodge overrides offensive actions!
+        // Urgent hazard dodge overrides offensive actions! (Equip Cane if carried & lit!)
         if urgent_dodge {
+            if has_speed_item
+                && !hands_speed
+                && stationary_safe
+                && verb_mask[VerbAction::EquipSpeedItem as usize]
+            {
+                return PolicyAction::new(dodge_move, VerbAction::EquipSpeedItem);
+            }
             return PolicyAction::new(dodge_move, VerbAction::None);
+        }
+
+        // Do NOT walk-cancel our own `6t` `doshortaction` (e.g. `PICKUP_LOOT`, `DROP_LANTERN`, `REFUEL`)
+        // or safe `30t` in-combat `CRAFT_*` (`F4..29` is move-cancellable!) unless a mob is closing right on us!
+        if is_busy && !is_flinching {
+            if !is_crafting {
+                return PolicyAction::HOLD;
+            }
+            let craft_threat = mobs[..mob_cnt].iter().any(|m| {
+                !m.sleeping
+                    && (m.dist < 3.8
+                        || (m.dist < 5.0
+                            && (m.anim == UnifiedAnim::Windup as u8
+                                || m.anim == UnifiedAnim::AttackActive as u8)))
+            });
+            if !craft_threat {
+                return PolicyAction::HOLD;
+            }
         }
 
         // Transitioning from carried hand light into stationary fighting light (or hands-free Glowberry!)
@@ -1039,7 +1127,7 @@ impl ScriptedBaseline {
         }
 
         // Recover ground torch or dropped lantern when combat clears / relocates in the dark!
-        if needs_light && has_interactable_torch && self.seen_beefalo_pair && total_beefalo == 0 && obs[41] <= 0.01 {
+        if needs_light && has_interactable_torch && self.seen_beefalo_pair && total_beefalo == 0 && torch_cnt_norm <= 0.01 {
             if verb_mask[VerbAction::PickupTorch as usize] {
                 return PolicyAction::new(0, VerbAction::PickupTorch);
             }
@@ -1052,29 +1140,50 @@ impl ScriptedBaseline {
         {
             return PolicyAction::new(0, VerbAction::PickupLantern);
         }
-        // Proactive `CRAFT_TORCH` in darkness when Wilson has 0 torches, no carried lantern, and either
-        // safe spacing (`>= 4.5u`), a long Beefalo cooldown window (`punish_steps >= 14`), or rising darkness!
+        // Proactive `CRAFT_TORCH` in darkness when Wilson has 0 torches, no carried lantern, and safe spacing
         if needs_light
             && !is_evade
             && !hands_torch
             && !hands_lantern
-            && obs[39] < 0.5
-            && obs[41] <= 0.01
+            && !has_lantern_carried
+            && torch_cnt_norm <= 0.01
             && (nearest_awake_dist >= 4.5 || self.punish_steps >= 14 || dark_secs >= 3.2)
             && !swing_active
             && verb_mask[VerbAction::CraftTorch as usize]
         {
             return PolicyAction::new(0, VerbAction::CraftTorch);
         }
-        // Proactive `CRAFT_FOOTBALLHAT` when Wilson has no head armor, no spare hats, and safe spacing!
+        // Proactive `CRAFT_ARMOR`:
+        // - Mid-fight (when spaced >= 5u): craft if head missing (no spare) OR both slots critically low (< 22%)
+        // - Between waves (`mob_cnt == 0`): top up any missing armor slot (`body_pct == 0` or `head_pct < 0.45`)!
+        let need_armor_craft = (head_pct <= 0.01 && spare_head_norm <= 0.01 && obs[63] > 0.5)
+            || (head_pct < 0.22 && body_pct < 0.22 && spare_head_norm <= 0.01 && spare_body_norm <= 0.01)
+            || (mob_cnt == 0
+                && ((body_pct <= 0.01 && spare_body_norm <= 0.01 && obs[64] > 0.5)
+                    || (head_pct < 0.45 && spare_head_norm <= 0.01 && obs[63] > 0.5)));
         if !is_evade
-            && obs[30] <= 0.01
-            && obs[42] <= 0.01
-            && nearest_awake_dist >= 5.0
+            && need_armor_craft
+            && (mob_cnt == 0 || nearest_awake_dist >= 5.0)
             && !swing_active
-            && verb_mask[VerbAction::CraftFootballhat as usize]
+            && verb_mask[VerbAction::CraftArmor as usize]
         {
-            return PolicyAction::new(0, VerbAction::CraftFootballhat);
+            return PolicyAction::new(0, VerbAction::CraftArmor);
+        }
+        // Proactive `CRAFT_WEAPON`: unarmed, low-durability weapon (`<= 5` hits), or upgrade between waves (`mob_cnt == 0`)!
+        let need_weapon_craft = hands_unarmed
+            || (hands_melee && eq_hits_rem <= 5.0 && backup_melee_norm <= 0.01)
+            || (hands_melee
+                && (eq_hits_rem <= 6.0 || mob_cnt == 0)
+                && best_craft_wpn_dmg > eq_dmg + 4.0
+                && best_stowed_dmg < best_craft_wpn_dmg - 0.5)
+            || (mob_cnt == 0 && hands_melee && eq_hits_rem <= 15.0 && backup_melee_norm <= 0.01);
+        if !is_evade
+            && need_weapon_craft
+            && (mob_cnt == 0 || nearest_awake_dist >= 5.0)
+            && !swing_active
+            && verb_mask[VerbAction::CraftWeapon as usize]
+        {
+            return PolicyAction::new(0, VerbAction::CraftWeapon);
         }
 
         // 6. Pan Flute crowd control (`>= 3` threats or overwhelming escape, when safe enough to finish F30!)
@@ -1094,7 +1203,7 @@ impl ScriptedBaseline {
                 return PolicyAction::new(0, VerbAction::EatHealQuick);
             }
         }
-        let meat_heal_thresh = if obs[45] <= 0.01 { 0.65 } else { 0.42 };
+        let meat_heal_thresh = if quick_heal_norm <= 0.01 { 0.65 } else { 0.42 };
         if hp < meat_heal_thresh && verb_mask[VerbAction::EatHealMeat as usize] {
             let too_close = mobs[..mob_cnt].iter().any(|m| !m.sleeping && m.dist < 5.5);
             if !too_close {
@@ -1107,6 +1216,10 @@ impl ScriptedBaseline {
         //    line up Rook's `90 dmg` charge through the chasing monkeys (exact live `[47]` escape!),
         //    then sprint along `(flee_dx, flee_dz)` past `22u`!
         if is_evade {
+            if has_speed_item && !hands_speed && stationary_safe && verb_mask[VerbAction::EquipSpeedItem as usize] {
+                let d0 = if has_flee { pick_safe_dir(flee_dx, flee_dz, true, 0.75, false) } else { 0 };
+                return PolicyAction::new(d0, VerbAction::EquipSpeedItem);
+            }
             if let Some(ri) = rook_pawing_idx {
                 let rm = mobs[ri];
                 if rm.dist < 15.0 && rm.st_el >= 0.35 {
@@ -1125,30 +1238,88 @@ impl ScriptedBaseline {
                     }
                 }
             }
-            let mut fx = if has_flee { flee_dx * 2.4 } else { 0.0 };
-            let mut fz = if has_flee { flee_dz * 2.4 } else { 0.0 };
+            let flee_proj = if has_flee {
+                self.pos_x * flee_dx + self.pos_z * flee_dz
+            } else {
+                0.0
+            };
+            // Check if `flee_bearing` is running into an arena wall once we already satisfied `>= 8u` projection!
+            let mut flee_ray_clr = 1.0f32;
+            if has_flee {
+                let mut best_dot = -2.0f32;
+                for i in 0..16 {
+                    let dp = COMPASS_16[i].0 * flee_dx + COMPASS_16[i].1 * flee_dz;
+                    if dp > best_dot {
+                        best_dot = dp;
+                        flee_ray_clr = ray_clr[i];
+                    }
+                }
+            }
+            let wall_pinned = has_flee && flee_proj >= 8.0 && flee_ray_clr < 0.30;
+            let flee_w = if wall_pinned { 0.35 } else if flee_proj >= 10.0 { 1.1 } else { 2.4 };
+            let mut fx = if has_flee { flee_dx * flee_w } else { 0.0 };
+            let mut fz = if has_flee { flee_dz * flee_w } else { 0.0 };
             for m in &mobs[..mob_cnt] {
-                if m.sleeping || m.dist > 16.0 {
+                if m.sleeping || m.dist > 22.0 {
                     continue;
                 }
                 let d = m.dist.max(0.2);
-                let w = 1.6 / d;
+                let w = if wall_pinned { 4.2 / d.max(2.0) } else { 1.8 / d.max(1.0) };
                 fx -= (m.rx / d) * w;
                 fz -= (m.rz / d) * w;
             }
             if fx.hypot(fz) < 0.05 {
                 fx = 1.0;
             }
-            return PolicyAction::new(pick_safe_dir(fx, fz, true, 0.75, false), VerbAction::None);
+            return PolicyAction::new(
+                pick_safe_dir(fx, fz, true, if wall_pinned { 1.25 } else { 0.75 }, false),
+                VerbAction::None,
+            );
         }
 
-        // 9. Recover dropped gear if close and not immediately threatened
-        if has_interactable_gear && verb_mask[VerbAction::PickupGroundGear as usize] {
-            let threat_imminent = mobs[..mob_cnt]
-                .iter()
-                .any(|m| !m.sleeping && m.dist < 4.5 && (m.anim == UnifiedAnim::Windup as u8 || m.anim == UnifiedAnim::AttackActive as u8));
-            if !threat_imminent {
-                return PolicyAction::new(0, VerbAction::PickupGroundGear);
+        // 9. Unified `combat_v2` Loot Pickup (`PICKUP_LOOT(0..7)`):
+        //    (a) Urgent / contested gear, meat, pigskin: snatch mid-fight whenever no mob is winding up `< 4.5u`
+        //        and either contested or comfortably reachable; once combat clears, walk over and collect all!
+        let threat_imminent = mobs[..mob_cnt]
+            .iter()
+            .any(|m| !m.sleeping && m.dist < 4.8 && (m.anim == UnifiedAnim::Windup as u8 || m.anim == UnifiedAnim::AttackActive as u8));
+        if let Some((slot, rx, rz, d, can_pick, contested)) = best_urgent_loot {
+            let safe_snatch = mob_cnt == 0
+                || (!threat_imminent && (contested || nearest_awake_dist >= 4.2));
+            if safe_snatch && !swing_active {
+                if can_pick {
+                    return PolicyAction::new(0, VerbAction::pickup_loot_slot(slot));
+                }
+                if mob_cnt == 0 || (contested && d <= 14.0 && nearest_awake_dist >= 4.8) {
+                    let mv = pick_lit_dir(rx, rz, true, 0.35, dodge_light_clamp);
+                    if has_speed_item && !hands_speed && stationary_safe && d > 5.0 && verb_mask[VerbAction::EquipSpeedItem as usize] {
+                        return PolicyAction::new(mv, VerbAction::EquipSpeedItem);
+                    }
+                    return PolicyAction::new(mv, VerbAction::None);
+                }
+            }
+        }
+        //    (b) Post-fight wanted drops (`loot_mode_wanted`): collect all remaining wanted drops!
+        //    (c) If `mob_cnt == 0` and `goal_cond[15]` (`wanted_loot_rem`) > 0 while no loot is in `32u`
+        //        vision (e.g. kited >32u away from an initial drop in `sid=71`), walk back toward start `(0,0)`!
+        if mob_cnt == 0 || mobs[..mob_cnt].iter().all(|m| m.sleeping || (!m.hostile && !m.tgt_p && !m.is_goal)) {
+            if let Some((slot, rx, rz, _d, can_pick)) = best_wanted_loot {
+                if !swing_active {
+                    if can_pick {
+                        return PolicyAction::new(0, VerbAction::pickup_loot_slot(slot));
+                    }
+                    return PolicyAction::new(pick_lit_dir(rx, rz, true, 0.35, dodge_light_clamp), VerbAction::None);
+                }
+            }
+            if mob_cnt == 0 && best_urgent_loot.is_none() && best_wanted_loot.is_none() && obs[OFF_GOAL + 15] > 0.01 {
+                let d_home = self.pos_x.hypot(self.pos_z);
+                if d_home > 1.5 {
+                    let mv = pick_lit_dir(-self.pos_x, -self.pos_z, true, 0.55, dodge_light_clamp);
+                    if has_speed_item && !hands_speed && stationary_safe && verb_mask[VerbAction::EquipSpeedItem as usize] {
+                        return PolicyAction::new(mv, VerbAction::EquipSpeedItem);
+                    }
+                    return PolicyAction::new(mv, VerbAction::None);
+                }
             }
         }
 
@@ -1339,7 +1510,7 @@ impl ScriptedBaseline {
             // (d) Killed #1 and #2 is outside `32u` vision — recover dropped torch/lantern or craft torch if dark, then walk back!
             if total_beefalo == 0 && self.has_partner_mem {
                 if needs_light && !hands_torch && !hands_lantern {
-                    if has_interactable_torch && obs[41] <= 0.01 && verb_mask[VerbAction::PickupTorch as usize] {
+                    if has_interactable_torch && torch_cnt_norm <= 0.01 && verb_mask[VerbAction::PickupTorch as usize] {
                         return PolicyAction::new(0, VerbAction::PickupTorch);
                     }
                     if has_interactable_lantern && verb_mask[VerbAction::PickupLantern as usize] {
@@ -1352,7 +1523,7 @@ impl ScriptedBaseline {
                         return PolicyAction::new(0, VerbAction::EquipTorch);
                     }
                     // Walk over to recover our tossed ground torch if it is still burning nearby!
-                    if obs[41] <= 0.01 && nearest_torch_d < 8.5 {
+                    if torch_cnt_norm <= 0.01 && nearest_torch_d < 8.5 {
                         return PolicyAction::new(
                             pick_safe_dir(nearest_torch_rx, nearest_torch_rz, true, 0.4, true),
                             VerbAction::None,
@@ -1789,14 +1960,16 @@ impl ScriptedBaseline {
             self.punish_steps = 0;
             self.punish_swings_left = 0;
             self.bait_retreat_steps = 0;
-            // CRITICAL: pure radial retreat (`prefer_open = 0.15`, no `circle_pen` override unless dark >= 2.8s!)
-            // exits melee hit ranges at full 6.0 u/s instead of angling sideways at 3.0 u/s!
             let (tx, tz) = if dodge_light_clamp {
                 light_tether(evade_x, evade_z)
             } else {
                 (evade_x, evade_z)
             };
-            return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.15, dodge_light_clamp), VerbAction::None);
+            let mv = pick_lit_dir(tx, tz, true, 0.15, dodge_light_clamp);
+            if has_speed_item && !hands_speed && stationary_safe && verb_mask[VerbAction::EquipSpeedItem as usize] {
+                return PolicyAction::new(mv, VerbAction::EquipSpeedItem);
+            }
+            return PolicyAction::new(mv, VerbAction::None);
         }
 
         // 15. Do NOT abort our own F1..F7 swing (unless urgent/mob dodge already fired above)!
@@ -1888,6 +2061,11 @@ impl ScriptedBaseline {
             }
 
             if in_punish {
+                // If holding Cane while closing in to punish (`<= 6.5u`), swap instantly to best melee weapon!
+                if hands_speed && m.dist <= 6.5 && verb_mask[VerbAction::EquipBestWeapon as usize] {
+                    let mv = if m.dist > 2.5 { pick_lit_dir(m.rx, m.rz, true, 0.25, false) } else { 0 };
+                    return PolicyAction::new(mv, VerbAction::EquipBestWeapon);
+                }
                 // Never sprint straight into an active `18f` lingering Bishop blast right in front of us!
                 if matches!(m.sp, SpeciesId::Bishop | SpeciesId::BishopNightmare)
                     && bishop_blast_active

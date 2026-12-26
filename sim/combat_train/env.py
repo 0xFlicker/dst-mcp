@@ -1,4 +1,4 @@
-"""Zero-copy `ctypes` vectorized wrapper over the Rust `dst_combat_sim` cdylib (`combat_v1`).
+"""Zero-copy `ctypes` vectorized wrapper over the Rust `dst_combat_sim` cdylib (`combat_v2`).
 
 Matches the frozen C-ABI in `docs/COMBAT_ONTOLOGY.md` §4.5 and enforces exact
 `combat_schema_hash()`, `combat_engine_fingerprint()`, `combat_abi_dims()`, and
@@ -159,10 +159,10 @@ class CombatSimConfig:
     split: str = "train"
     auto_reset: bool = True
     randomize: bool = True
-    rtt_mean_ms: float = 185.0
-    rtt_jitter_ms: float = 35.0
-    rtt_min_ms: float = 120.0
-    rtt_max_ms: float = 260.0
+    rtt_mean_ms: float = 210.0
+    rtt_jitter_ms: float = 70.0
+    rtt_min_ms: float = 140.0
+    rtt_max_ms: float = 290.0
     max_steps: Optional[int] = None  # None/0 honors each scenario's true time budget (45s/120s/200s/240s/260s)
     heal_allowed: Optional[bool] = None
     allow_panflute: Optional[bool] = None
@@ -216,7 +216,7 @@ def _validate_combat_lib(
     expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
 ) -> dict[str, int]:
-    """Validate `combat_v1` C-ABI dims, schema hash, and engine fingerprint."""
+    """Validate `combat_v2` C-ABI dims, schema hash, and engine fingerprint."""
     obs_hash = int(lib.combat_schema_hash())
     eng_fp = int(lib.combat_engine_fingerprint())
 
@@ -244,7 +244,7 @@ def _validate_combat_lib(
         )
     if obs_hash != int(expected_obs_schema_hash) or eng_fp != int(expected_engine_fingerprint):
         raise RuntimeError(
-            f"combat_v1 SHA lock mismatch! "
+            f"combat_v2 SHA lock mismatch! "
             f"lib=(obs_schema=0x{obs_hash:016x}, fingerprint=0x{eng_fp:016x}) vs "
             f"expected=(obs_schema=0x{int(expected_obs_schema_hash):016x}, "
             f"fingerprint=0x{int(expected_engine_fingerprint):016x}). "
@@ -387,7 +387,7 @@ def get_scenario_names(lib_path: Optional[Path | str] = None) -> dict[int, str]:
 
 
 class CombatVecEnv:
-    """High-throughput zero-copy vectorized Rust general combat simulator (`combat_v1`)."""
+    """High-throughput zero-copy vectorized Rust general combat simulator (`combat_v2`)."""
 
     def __init__(
         self,

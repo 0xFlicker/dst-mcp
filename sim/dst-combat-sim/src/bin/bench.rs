@@ -73,6 +73,8 @@ fn export_replay(out_path: &PathBuf, scenario_id: u32, seed: u64, rtt_ms: f32) -
         let mut act = bot.act(&obs, &mask.move_ok, &mask.verb_ok);
         if let Some(sl) = act.verb.pointer_slot() {
             act.target_guid = env.last_obs_meta.slot_guids[sl];
+        } else if let Some(sl) = act.verb.loot_slot() {
+            act.target_guid = env.last_obs_meta.loot_guids[sl];
         }
         let res = env.step(act);
         obs = res.obs;
@@ -141,7 +143,7 @@ fn main() {
 
     let bank = ArenaBank::try_load_default_split("train");
     println!(
-        "dst-combat-sim (combat_v1) | arenas={} | OBS_SCHEMA_HASH=0x{:016x} | ENGINE_FINGERPRINT=0x{:016x}",
+        "dst-combat-sim (combat_v2) | arenas={} | OBS_SCHEMA_HASH=0x{:016x} | ENGINE_FINGERPRINT=0x{:016x}",
         bank.arenas.len(),
         obs_schema_hash(),
         engine_fingerprint()

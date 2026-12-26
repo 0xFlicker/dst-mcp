@@ -1,4 +1,4 @@
-//! Exact 840-float `combat_v1` client-visible observation builder & 17-move / 40-verb legal mask.
+//! Exact 948-float `combat_v2` client-visible observation builder & 17-move / 44-verb legal mask.
 //!
 //! **ZERO HIDDEN STATE INVARIANT (Truth Gate #4):**
 //! NEVER reads hidden mob HP, max HP, attack cooldowns, hit-recovery counters, shell damage
@@ -7,9 +7,12 @@
 //! **ZERO HEAP ALLOCATION HOT PATH:**
 //! All sorting & light collection uses fixed-size stack arrays.
 
-use crate::arena::{dist, ArenaState, LIGHT_FLAG_NIGHTMARE_CYCLE, OBS_FLAG_DESTRUCTIBLE, OBS_FLAG_NON_SOLID, OBS_FLAG_WATER_HAZARD};
+use crate::arena::{
+    dist, ArenaState, LIGHT_FLAG_NIGHTMARE_CYCLE, OBS_FLAG_DESTRUCTIBLE, OBS_FLAG_NON_SOLID,
+    OBS_FLAG_WATER_HAZARD,
+};
 use crate::config::*;
-use crate::hazards::{HazardWorld, ProjectileKind};
+use crate::hazards::{HazardWorld, LootKind, ProjectileKind};
 use crate::mobs::{Mob, MobState};
 use crate::player::{Player, WeaponKind};
 use crate::scenarios::GoalDirective;
@@ -31,13 +34,17 @@ impl ActionMask {
     }
 }
 
-/// Output of observation construction: sorted `slot_guids[16]` aligns 1:1 with `mob_tokens[0..16]`
-/// and pointer `ATTACK(slot_k)` (`verb = 24 + k`).
+/// Output of observation construction:
+/// - `slot_guids[16]` aligns 1:1 with `mob_tokens[0..16]` and `ATTACK(slot_k)` (`verb = 20 + k`).
+/// - `loot_guids[8]` aligns 1:1 with `loot_tokens[0..8]` and `PICKUP_LOOT(slot_j)` (`verb = 36 + j`).
 #[derive(Clone, Copy, Debug)]
 pub struct ObsBuildMeta {
     pub slot_guids: [u32; MAX_MOBS],
     pub slot_mob_idx: [u16; MAX_MOBS],
     pub slot_count: usize,
+    pub loot_guids: [u32; MAX_LOOT],
+    pub loot_idx: [u16; MAX_LOOT],
+    pub loot_count: usize,
     pub rays16: [[f32; RAY_FEAT_DIM]; NUM_RAYS],
 }
 
@@ -47,6 +54,9 @@ impl Default for ObsBuildMeta {
             slot_guids: [0; MAX_MOBS],
             slot_mob_idx: [u16::MAX; MAX_MOBS],
             slot_count: 0,
+            loot_guids: [0; MAX_LOOT],
+            loot_idx: [u16::MAX; MAX_LOOT],
+            loot_count: 0,
             rays16: [[0.0; RAY_FEAT_DIM]; NUM_RAYS],
         }
     }
@@ -80,6 +90,14 @@ struct HazardCandidate {
     age_secs: f32,
     can_see: bool,
     is_destructible: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LootSortEntry {
+    tier: u8,
+    dist: f32,
+    guid: u32,
+    idx: u16,
 }
 
 /// Collect stack-allocated dynamic light sources for `can_see_point` and `rays_16`.
@@ -133,7 +151,7 @@ fn collect_dynamic_lights(
     n
 }
 
-/// Build the exact 840-float `combat_v1` flat observation tensor (zero heap allocations!).
+/// Build the exact 948-float `combat_v2` flat observation tensor (zero heap allocations!).
 #[allow(clippy::too_many_arguments)]
 pub fn build_obs(
     player: &Player,
@@ -157,8 +175,19 @@ pub fn build_obs(
     let dyn_lights = &dyn_buf[..dyn_n];
 
     // =========================================================================
-    // Block 1: `self_state[60]` (Offsets `0..60`)
+    // Block 1: `self_state[68]` (Offsets `0..68`)
     // =========================================================================
+    let swing_el = if player.swing_active {
+        (player.swing_ticks as f32) * DT
+    } else {
+        0.0
+    };
+    let eq_dmg = player.eq_weapon_damage();
+    let (best_stowed_dmg, best_stowed_hits) = match player.best_stowed_melee() {
+        Some((_, d, h, _)) => (d, h),
+        None => (0.0, 0.0),
+    };
+
     out[0] = (player.hp / WILSON_MAX_HP).clamp(0.0, 1.0);
     out[1] = (player.hunger / WILSON_MAX_HUNGER).clamp(0.0, 1.0);
     out[2] = (player.sanity / WILSON_MAX_SANITY).clamp(0.0, 1.0);
@@ -166,60 +195,72 @@ pub fn build_obs(
     out[4] = (player.vz / 8.0).clamp(-1.0, 1.0);
     out[5] = player.rot_rad.cos();
     out[6] = player.rot_rad.sin();
-    out[7] = if player.moving { 1.0 } else { 0.0 };
-    out[8] = if player.is_busy() { 1.0 } else { 0.0 };
-    out[9] = if player.swing_active { 1.0 } else { 0.0 };
-    out[10] = if player.is_flinching() { 1.0 } else { 0.0 };
-    out[11] = if player.craft_kind.is_some() { 1.0 } else { 0.0 };
-    out[12] = if player.on_road { 1.0 } else { 0.0 };
-    out[13] = if player.on_web { 1.0 } else { 0.0 };
-    out[14] = if player.in_light { 1.0 } else { 0.0 };
-    out[15] = player.light_val.clamp(0.0, 1.0);
-    out[16] = (player.glow_rem / 60.0).clamp(0.0, 4.0);
-    out[17] = if arena.needs_light { 1.0 } else { 0.0 };
-    out[18] = (player.dark_timer / 10.0).clamp(0.0, 1.0);
-    out[19] = if player.taking_fire_dmg { 1.0 } else { 0.0 };
-    out[20 + player.hands.hands_onehot_idx()] = 1.0;
-    out[28] = (player.eq_weapon_damage() / 60.0).clamp(0.0, 2.0);
-    out[29] = player.eq_weapon_pct().clamp(0.0, 1.0);
-    out[30] = player.head_pct();
-    out[31] = player.body_pct();
-    out[32] = if player.slurper_on_head { 1.0 } else { 0.0 };
-    out[33] = if player.wearing_backpack { 1.0 } else { 0.0 };
-    out[34] = (player.best_melee_damage() / 60.0).clamp(0.0, 2.0);
-    out[35] = if player.has_hambat { player.hambat_freshness.clamp(0.0, 1.0) } else { 0.0 };
-    out[36] = if player.has_spear() { 1.0 } else { 0.0 };
-    out[37] = if player.has_axe_any() { 1.0 } else { 0.0 };
-    out[38] = if player.has_pickaxe_any() { 1.0 } else { 0.0 };
-    out[39] = if player.has_lantern_carried { 1.0 } else { 0.0 };
-    out[40] = player.lantern_pct();
-    out[41] = (player.torch_cnt() as f32 / 4.0).clamp(0.0, 2.0);
-    out[42] = (player.spare_hats as f32 / 4.0).clamp(0.0, 2.0);
-    out[43] = (player.spare_armorwood as f32 / 4.0).clamp(0.0, 2.0);
-    out[44] = (player.panflute_uses as f32 / 10.0).clamp(0.0, 1.0);
-    out[45] = (player.quick_heal_cnt() as f32 / 10.0).clamp(0.0, 2.0);
-    out[46] = (player.slow_heal_cnt() as f32 / 10.0).clamp(0.0, 2.0);
-    out[47] = (player.glow_cnt as f32 / 4.0).clamp(0.0, 2.0);
-    out[48] = (player.bulb_cnt as f32 / 20.0).clamp(0.0, 2.0);
-    out[49] = if player.can_craft_torch() { 1.0 } else { 0.0 };
-    out[50] = if player.can_craft_hat() { 1.0 } else { 0.0 };
-    out[51] = if player.can_craft_armorwood() { 1.0 } else { 0.0 };
-    out[52] = if player.torch_skill { 1.0 } else { 0.0 };
-    out[53] = (player.inv_free_slots as f32 / 15.0).clamp(0.0, 1.0);
-    let swing_el = if player.swing_active {
-        (player.swing_ticks as f32) * DT
-    } else {
-        0.0
-    };
-    out[54] = (swing_el / 0.5).clamp(0.0, 1.0);
-    out[55] = if goal.heal_allowed { 1.0 } else { 0.0 };
-    out[56] = player.wetness.clamp(0.0, 1.0);
-    out[57] = if player.is_electrocuted_or_frozen() { 1.0 } else { 0.0 };
-    out[58] = if player.carrying_meat() { 1.0 } else { 0.0 };
-    out[59] = if player.chill_rem > 0.0 || player.frozen_ticks > 0 { 1.0 } else { 0.0 };
+    out[7] = (player.move_speed() / WILSON_RUN_SPEED).clamp(0.0, 2.0);
+    out[8] = if player.moving { 1.0 } else { 0.0 };
+    out[9] = if player.is_busy() { 1.0 } else { 0.0 };
+    out[10] = if player.swing_active { 1.0 } else { 0.0 };
+    out[11] = (swing_el / 0.5).clamp(0.0, 1.0);
+    out[12] = if player.is_flinching() { 1.0 } else { 0.0 };
+    out[13] = if player.craft_kind.is_some() { 1.0 } else { 0.0 };
+    out[14] = if player.on_road { 1.0 } else { 0.0 };
+    out[15] = if player.on_web { 1.0 } else { 0.0 };
+    out[16] = if player.in_light { 1.0 } else { 0.0 };
+    out[17] = player.light_val.clamp(0.0, 1.0);
+    out[18] = (player.glow_rem / 60.0).clamp(0.0, 4.0);
+    out[19] = if arena.needs_light { 1.0 } else { 0.0 };
+    out[20] = (player.dark_timer / 10.0).clamp(0.0, 1.0);
+    out[21] = if player.taking_fire_dmg { 1.0 } else { 0.0 };
+    out[22] = player.wetness.clamp(0.0, 1.0);
+    out[23] = if player.is_electrocuted_or_frozen() { 1.0 } else { 0.0 };
+    out[24] = if player.carrying_meat() { 1.0 } else { 0.0 };
+    out[25] = if player.chill_rem > 0.0 || player.frozen_ticks > 0 { 1.0 } else { 0.0 };
+    // `26..30`: abstract `hands_role_onehot[4]` (`0=unarmed, 1=melee_weapon, 2=light_source, 3=speed_tool`)
+    out[26 + player.hands.hands_role_idx()] = 1.0;
+    // `30..36`: equipped weapon abstract stats
+    out[30] = (eq_dmg / 60.0).clamp(0.0, 2.0);
+    out[31] = player.eq_weapon_pct().clamp(0.0, 1.0);
+    out[32] = (player.eq_weapon_hits_rem().min(50.0) / 50.0).clamp(0.0, 1.0);
+    out[33] = ((player.eq_weapon_range() - 2.0) / 2.0).clamp(-1.0, 2.0);
+    out[34] = if player.hands == WeaponKind::Torch && !player.torch_fuels.is_empty() { 1.0 } else { 0.0 };
+    out[35] = player.hands.sanity_drain_ps();
+    // `36..42`: stowed melee & speed item abstract stats
+    out[36] = (best_stowed_dmg / 60.0).clamp(0.0, 2.0);
+    out[37] = (best_stowed_hits.min(50.0) / 50.0).clamp(0.0, 1.0);
+    out[38] = ((best_stowed_dmg - eq_dmg) / 60.0).clamp(-1.0, 1.0);
+    out[39] = (player.backup_melee_count() as f32 / 4.0).clamp(0.0, 2.0);
+    out[40] = if player.has_cane { 1.0 } else { 0.0 };
+    out[41] = (player.speed_item_mult() - 1.0).clamp(0.0, 1.0);
+    // `42..51`: abstract head/body armor & spares
+    out[42] = player.head_absorb();
+    out[43] = player.head_pct();
+    out[44] = player.body_absorb();
+    out[45] = player.body_pct();
+    out[46] = player.effective_armor_absorb();
+    out[47] = (player.spare_head_cnt() as f32 / 4.0).clamp(0.0, 2.0);
+    out[48] = player.best_spare_head_absorb();
+    out[49] = (player.spare_body_cnt() as f32 / 4.0).clamp(0.0, 2.0);
+    out[50] = player.best_spare_body_absorb();
+    // `51..68`: slurper, backpack, lights, consumables, field crafting, free slots
+    out[51] = if player.slurper_on_head { 1.0 } else { 0.0 };
+    out[52] = if player.wearing_backpack { 1.0 } else { 0.0 };
+    out[53] = if player.has_lantern_carried { 1.0 } else { 0.0 };
+    out[54] = player.lantern_pct();
+    out[55] = (player.torch_cnt() as f32 / 4.0).clamp(0.0, 2.0);
+    out[56] = if player.torch_skill { 1.0 } else { 0.0 };
+    out[57] = (player.panflute_uses as f32 / 10.0).clamp(0.0, 1.0);
+    out[58] = (player.quick_heal_cnt() as f32 / 10.0).clamp(0.0, 2.0);
+    out[59] = (player.slow_heal_cnt() as f32 / 10.0).clamp(0.0, 2.0);
+    out[60] = (player.glow_cnt as f32 / 4.0).clamp(0.0, 2.0);
+    out[61] = (player.bulb_cnt as f32 / 20.0).clamp(0.0, 2.0);
+    out[62] = if player.can_craft_torch() { 1.0 } else { 0.0 };
+    out[63] = if player.can_craft_head_armor() { 1.0 } else { 0.0 };
+    out[64] = if player.can_craft_body_armor() { 1.0 } else { 0.0 };
+    out[65] = if player.can_craft_weapon() { 1.0 } else { 0.0 };
+    out[66] = (player.inv_free_slots as f32 / 15.0).clamp(0.0, 1.0);
+    out[67] = (player.best_craft_weapon_damage() / 60.0).clamp(0.0, 2.0);
 
     // =========================================================================
-    // Block 2: `goal_cond[12]` (Offsets `60..72`)
+    // Block 2: `goal_cond[16]` (Offsets `68..84`)
     // =========================================================================
     out[OFF_GOAL + (goal.mode as usize)] = 1.0;
     out[OFF_GOAL + 4] = goal.flee_dx;
@@ -229,15 +270,19 @@ pub fn build_obs(
     out[OFF_GOAL + 8] = if goal.allow_panflute { 1.0 } else { 0.0 };
     out[OFF_GOAL + 9] = if goal.allow_incombat_craft { 1.0 } else { 0.0 };
     out[OFF_GOAL + 10] = if goal.preserve_backpack { 1.0 } else { 0.0 };
+    out[OFF_GOAL + 11] = if goal.heal_allowed { 1.0 } else { 0.0 };
     let rem_s = if goal.max_ticks > 0 {
         (goal.max_ticks.saturating_sub(sim_tick as u32) as f32) * DT
     } else {
         60.0
     };
-    out[OFF_GOAL + 11] = (rem_s / 60.0).clamp(0.0, 1.0);
+    out[OFF_GOAL + 12] = (rem_s / 60.0).clamp(0.0, 1.0);
+    out[OFF_GOAL + 13] = if goal.loot_mode_urgent { 1.0 } else { 0.0 };
+    out[OFF_GOAL + 14] = if goal.loot_mode_wanted { 1.0 } else { 0.0 };
+    out[OFF_GOAL + 15] = (hazards.remaining_wanted_loot_count().min(8) as f32) / 8.0;
 
     // =========================================================================
-    // Block 3: `mob_tokens[16][32]` (Offsets `72..584`, range <= `32.0 u`)
+    // Block 3: `mob_tokens[16][32]` (Offsets `84..596`, range <= `32.0 u`)
     // Deterministic Sort Key: `(goal_target, targeting||attack_tag, hostile, dist, guid)`
     // =========================================================================
     let mut mob_entries = [MobSortEntry {
@@ -323,12 +368,13 @@ pub fn build_obs(
         out[base + 28] = if m.is_burning_tag { 1.0 } else { 0.0 };
         out[base + 29] = if m.is_sleeping_tag { 1.0 } else { 0.0 };
         out[base + 30] = if m.is_variant_special { 1.0 } else { 0.0 };
-        out[base + 31] = if e.dist <= WILSON_BASE_ATTACK_RANGE + phys_r + 0.1 { 1.0 } else { 0.0 };
+        out[base + 31] = if e.dist <= player.eq_weapon_range() + phys_r + 0.1 { 1.0 } else { 0.0 };
     }
 
     // =========================================================================
-    // Block 4: `hazard_tokens[12][16]` (Offsets `584..776`)
+    // Block 4: `hazard_tokens[12][16]` (Offsets `596..788`)
     // Deterministic Sort Key: `(priority_tier [0..4], dist, entity_guid)`
+    // Note `combat_v2`: `DroppedGear` moved to `loot_tokens[8]`!
     // =========================================================================
     let mut haz_buf = [HazardCandidate {
         tier: 4,
@@ -356,7 +402,6 @@ pub fn build_obs(
         }
     };
 
-    // Tier 0: Projectiles (visible only after `hidden_rem <= 0.0`)
     for pr in &hazards.projectiles {
         if !pr.alive || pr.hidden_rem > 0.0 {
             continue;
@@ -369,7 +414,6 @@ pub fn build_obs(
             ProjectileKind::SpitterSpit => HazardKind::SpitterSpit,
             ProjectileKind::MonkeyPoop => HazardKind::MonkeyPoop,
         };
-        // CX-26: spitter spit visible age starts at 0.0 on reveal (never leaks 2.5f hidden flight!)
         let vis_age = match pr.kind {
             ProjectileKind::SpitterSpit => (pr.age_secs - 2.5 * DT).max(0.0),
             ProjectileKind::MonkeyPoop => pr.age_secs,
@@ -393,7 +437,6 @@ pub fn build_obs(
             is_destructible: false,
         });
     }
-    // Tier 0: Ruinsnightmare Horn Pincers
     for hp in &hazards.horn_pincers {
         if !hp.alive || hp.clashing {
             continue;
@@ -421,7 +464,6 @@ pub fn build_obs(
             is_destructible: false,
         });
     }
-    // Tier 0: Bishop Target Reticles & Lingering Blasts
     for br in &hazards.bishop_reticles {
         if !br.alive {
             continue;
@@ -443,7 +485,7 @@ pub fn build_obs(
             is_damaging: true,
             is_light_source: false,
             is_interactable: false,
-            is_active_or_landed: false, // P0-3: telegraph (`0.0`), matching `modmain.lua:5792` & `dataset.py:1393`!
+            is_active_or_landed: false,
             age_secs: br.age_secs,
             can_see: true,
             is_destructible: false,
@@ -476,7 +518,6 @@ pub fn build_obs(
             is_destructible: false,
         });
     }
-    // Tier 0: Client-derived `ROOK_CHARGE_LANE` strictly from ADMITTED visible rooks (`CX-26`!)
     for slot in 0..meta.slot_count {
         let m = &mobs[meta.slot_mob_idx[slot] as usize];
         if !m.alive() || !matches!(m.species, SpeciesId::Rook | SpeciesId::RookNightmare) {
@@ -510,7 +551,6 @@ pub fn build_obs(
             }
         }
     }
-    // Tier 0: Falling debris
     for fd in &hazards.debris {
         if !fd.alive {
             continue;
@@ -530,14 +570,13 @@ pub fn build_obs(
                 is_damaging: true,
                 is_light_source: false,
                 is_interactable: false,
-                is_active_or_landed: false, // P0-3: unlanded warning shadow (`0.0`), matching `modmain.lua:5800`!
+                is_active_or_landed: false,
                 age_secs: fd.age_secs,
                 can_see: true,
                 is_destructible: false,
             });
         }
     }
-    // Tier 1: Houndfire & burning slurtles/snurtles (8s fuse warning!)
     for f in &hazards.fires {
         if !f.alive {
             continue;
@@ -589,7 +628,6 @@ pub fn build_obs(
             }
         }
     }
-    // Tier 2: Dropped lantern, ground torches, dropped gear
     if let Some(gl) = &player.ground_lantern {
         let d = dist(px, pz, gl.x, gl.z);
         if d <= ENTITY_OBS_RANGE {
@@ -642,31 +680,6 @@ pub fn build_obs(
             });
         }
     }
-    for g in &hazards.dropped_gear {
-        let d = dist(px, pz, g.x, g.z);
-        if d <= ENTITY_OBS_RANGE {
-            let see = player.can_see_point(arena, hazards, burning_lights, g.x, g.z);
-            push_haz(HazardCandidate {
-                tier: 2,
-                dist: d,
-                guid: g.id,
-                kind: HazardKind::DroppedGear,
-                x: g.x,
-                z: g.z,
-                vx: 0.0,
-                vz: 0.0,
-                radius: 0.5,
-                is_damaging: false,
-                is_light_source: false,
-                is_interactable: d <= INTERACT_RANGE && see,
-                is_active_or_landed: true,
-                age_secs: g.age_secs,
-                can_see: see,
-                is_destructible: false,
-            });
-        }
-    }
-    // Tier 1/3: Arena lights (capped `<= 18.0u` OOD rule!) & spiderweb zones
     for (li, l) in arena.lights().iter().enumerate() {
         let d = dist(px, pz, l.x, l.z);
         if d > AMBIENT_LIGHT_TOKEN_MAX_DIST {
@@ -751,7 +764,6 @@ pub fn build_obs(
             is_destructible: false,
         });
     }
-    // Tier 4: Nearest solid obstacles (`<= 14.0u`)
     for (oi, o) in arena.obstacles().iter().enumerate() {
         if (o.flags & OBS_FLAG_NON_SOLID) != 0 || arena.is_obstacle_destroyed(oi) {
             continue;
@@ -812,11 +824,75 @@ pub fn build_obs(
         out[base + 12] = (c.age_secs / 5.0).clamp(0.0, 2.0);
         out[base + 13] = if c.can_see { 1.0 } else { 0.0 };
         out[base + 14] = if c.is_destructible { 1.0 } else { 0.0 };
-        out[base + 15] = 0.0; // reserved
+        out[base + 15] = 0.0;
     }
 
     // =========================================================================
-    // Block 5: `rays_16[16][4]` (Offsets `776..840`)
+    // Block 5: `loot_tokens[8][12]` (Offsets `788..884`)
+    // Deterministic Sort Key: `(priority_tier = kind as u8 [0..3], dist, guid)`
+    // =========================================================================
+    let mut loot_entries = [LootSortEntry {
+        tier: LootKind::Supply as u8,
+        dist: f32::MAX,
+        guid: u32::MAX,
+        idx: u16::MAX,
+    }; 64];
+    let mut loot_n = 0usize;
+    for (idx, g) in hazards.loot.iter().enumerate() {
+        if !g.alive || loot_n >= loot_entries.len() {
+            continue;
+        }
+        let d = dist(px, pz, g.x, g.z);
+        if d > ENTITY_OBS_RANGE {
+            continue;
+        }
+        loot_entries[loot_n] = LootSortEntry {
+            tier: g.kind as u8,
+            dist: d,
+            guid: g.id,
+            idx: idx as u16,
+        };
+        loot_n += 1;
+    }
+    loot_entries[..loot_n].sort_unstable_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.dist.total_cmp(&b.dist))
+            .then_with(|| a.guid.cmp(&b.guid))
+    });
+
+    let keep_loot = loot_n.min(MAX_LOOT);
+    meta.loot_count = keep_loot;
+    for slot in 0..keep_loot {
+        let e = loot_entries[slot];
+        let g = &hazards.loot[e.idx as usize];
+        meta.loot_guids[slot] = g.id;
+        meta.loot_idx[slot] = e.idx;
+
+        let base = OFF_LOOT + slot * LOOT_FEAT_DIM;
+        let can_see = player.can_see_point(arena, hazards, burning_lights, g.x, g.z);
+        let can_pickup_now = e.dist <= LOOT_INTERACT_RANGE && can_see && player.can_pickup_loot(g);
+        let contested = mobs
+            .iter()
+            .any(|m| m.can_contest_loot(g) && dist(m.x, m.z, g.x, g.z) <= 10.0);
+        let in_fire = hazards.is_in_fire_danger(g.x, g.z);
+
+        out[base] = 1.0; // valid
+        out[base + 1] = (g.kind as u8) as f32;
+        out[base + 2] = (g.x - px) / 25.0;
+        out[base + 3] = (g.z - pz) / 25.0;
+        out[base + 4] = e.dist / 25.0;
+        out[base + 5] = if g.is_urgent { 1.0 } else { 0.0 };
+        out[base + 6] = if g.is_wanted { 1.0 } else { 0.0 };
+        out[base + 7] = if can_pickup_now { 1.0 } else { 0.0 };
+        out[base + 8] = if contested { 1.0 } else { 0.0 };
+        out[base + 9] = if g.edible_by_mobs { 1.0 } else { 0.0 };
+        out[base + 10] = if in_fire { 1.0 } else { 0.0 };
+        out[base + 11] = (g.age_secs / 10.0).clamp(0.0, 2.0);
+    }
+
+    // =========================================================================
+    // Block 6: `rays_16[16][4]` (Offsets `884..948`)
     // =========================================================================
     let holding_lit_hand = (player.hands == WeaponKind::Lantern && player.lantern_fuel > 0.0)
         || (player.hands == WeaponKind::Torch && player.active_torch_fuel() > 0.0);
@@ -836,7 +912,7 @@ pub fn build_obs(
     meta
 }
 
-/// Build exact `combat_v1` `move_mask[17]` & `verb_mask[40]` strictly from client-visible state.
+/// Build exact `combat_v2` `move_mask[17]` & `verb_mask[44]` strictly from client-visible state.
 #[allow(clippy::too_many_arguments)]
 pub fn build_action_mask(
     player: &Player,
@@ -860,40 +936,20 @@ pub fn build_action_mask(
     let not_busy = !player.is_busy();
     let item_ok = not_busy && !player.swing_active;
 
-    // 1..=8: Equipment & Slurper detach
-    verb_ok[1] = not_busy && player.has_hambat && player.hands != WeaponKind::Hambat;
-    verb_ok[2] = not_busy && player.has_spear() && player.hands != WeaponKind::Spear;
-    verb_ok[3] = not_busy
-        && player.has_axe_any()
-        && !matches!(player.hands, WeaponKind::Axe | WeaponKind::GoldenAxe);
-    verb_ok[4] = not_busy
-        && player.has_pickaxe_any()
-        && !matches!(player.hands, WeaponKind::Pickaxe | WeaponKind::GoldenPickaxe);
-    verb_ok[5] = not_busy && player.hands != WeaponKind::None && player.inv_free_slots > 0;
+    // 1..=5: Abstract equipment & Slurper detach
+    verb_ok[1] = not_busy && player.can_equip_best_weapon();
+    verb_ok[2] = not_busy && player.can_equip_speed_item();
+    verb_ok[3] = not_busy && player.can_equip_best_head_armor();
+    verb_ok[4] = not_busy && player.can_equip_best_body_armor(goal.preserve_backpack);
+    verb_ok[5] = not_busy && player.slurper_on_head;
+
+    // 6..=12: Lights
     verb_ok[6] = not_busy
-        && !player.slurper_on_head
-        && player.spare_hats > 0
-        && (player.head_durability <= 0.0 || player.head_pct() < 0.25);
-    verb_ok[7] = not_busy
-        && player.spare_armorwood > 0
-        && (player.body_durability <= 0.0 || player.body_pct() < 0.25)
-        && (!goal.preserve_backpack || player.head_pct() == 0.0 || !player.wearing_backpack);
-    verb_ok[8] = not_busy && player.slurper_on_head;
-
-    // 9: PICKUP_GROUND_GEAR (`<= 3.5u` & visible)
-    verb_ok[9] = item_ok
-        && hazards.dropped_gear.iter().any(|g| {
-            dist(player.x, player.z, g.x, g.z) <= INTERACT_RANGE
-                && player.can_see_point(arena, hazards, burning_lights, g.x, g.z)
-        });
-
-    // 10..=16: Lights
-    verb_ok[10] = not_busy
         && player.has_lantern_carried
         && player.lantern_fuel > 0.0
         && player.hands != WeaponKind::Lantern;
-    verb_ok[11] = not_busy && player.torch_cnt() > 0 && player.hands != WeaponKind::Torch;
-    verb_ok[12] = not_busy
+    verb_ok[7] = not_busy && player.torch_cnt() > 0 && player.hands != WeaponKind::Torch;
+    verb_ok[8] = not_busy
         && player.has_lantern_carried
         && player.lantern_fuel > 0.0
         && player.ground_lantern.is_none();
@@ -908,28 +964,25 @@ pub fn build_action_mask(
             && dist(player.x, player.z, gl.x, gl.z) <= INTERACT_RANGE
             && player.can_see_point(arena, hazards, burning_lights, gl.x, gl.z)
     });
-    verb_ok[13] = not_busy && near_ground_lantern;
-    verb_ok[14] = item_ok && player.torch_skill && player.torch_cnt() > 0;
-    verb_ok[15] = item_ok
+    verb_ok[9] = not_busy && near_ground_lantern;
+    verb_ok[10] = item_ok && player.torch_skill && player.torch_cnt() > 0;
+    verb_ok[11] = item_ok
         && hazards.ground_torches.iter().any(|gt| {
             gt.landed
                 && gt.fuel > 0.0
                 && dist(player.x, player.z, gt.x, gt.z) <= INTERACT_RANGE
                 && player.can_see_point(arena, hazards, burning_lights, gt.x, gt.z)
         });
-    verb_ok[16] = item_ok
+    verb_ok[12] = item_ok
         && player.bulb_cnt > 0
         && ((player.has_lantern_carried && player.lantern_pct() < 0.995) || near_lit_ground_lantern);
 
-    // 17..=19: Consumables (strictly excludes `blue_cap_cooked`!)
-    verb_ok[17] = item_ok && player.glow_cnt > 0;
-    verb_ok[18] = item_ok && goal.heal_allowed && player.hp < 148.0 && player.quick_heal_cnt() > 0;
-    verb_ok[19] = item_ok && goal.heal_allowed && player.hp < 148.0 && player.slow_heal_cnt() > 0;
+    // 13..=15: Consumables (strictly excludes `blue_cap_cooked`!)
+    verb_ok[13] = item_ok && player.glow_cnt > 0;
+    verb_ok[14] = item_ok && goal.heal_allowed && player.hp < 148.0 && player.quick_heal_cnt() > 0;
+    verb_ok[15] = item_ok && goal.heal_allowed && player.hp < 148.0 && player.slow_heal_cnt() > 0;
 
-    // 20: PLAY_PANFLUTE — MUST check explicit species immunity table (excludes `frankenpig`!)
-    // Exact `SGwilson.lua:9288`: `"attack"` lacks `"busy"`, so `PLAY_PANFLUTE` is legal while
-    // `swing_active` (`not_busy`, canceling the swing cleanly via `exit_swing()`).
-    // CX-26: evaluate over admitted visible mob slots (`meta.slot_mob_idx[0..slot_count]`).
+    // 16: PLAY_PANFLUTE — explicit species immunity table (excludes `frankenpig`!)
     let has_susceptible_awake = (0..meta.slot_count).any(|slot| {
         let m = &mobs[meta.slot_mob_idx[slot] as usize];
         m.alive()
@@ -938,15 +991,18 @@ pub fn build_action_mask(
             && !m.species.is_panflute_immune()
             && dist(player.x, player.z, m.x, m.z) <= PANFLUTE_RANGE
     });
-    verb_ok[20] = not_busy && goal.allow_panflute && player.panflute_uses > 0 && has_susceptible_awake;
+    verb_ok[16] = not_busy && goal.allow_panflute && player.panflute_uses > 0 && has_susceptible_awake;
 
-    // 21..=23: In-combat crafting
-    verb_ok[21] = item_ok && goal.allow_incombat_craft && player.can_craft_torch();
-    verb_ok[22] = item_ok && goal.allow_incombat_craft && player.can_craft_hat();
-    verb_ok[23] = item_ok && goal.allow_incombat_craft && player.can_craft_armorwood();
+    // 17..=19: Abstract field-craftable in-combat crafting (`CRAFT_TORCH`, `CRAFT_ARMOR`, `CRAFT_WEAPON`)
+    verb_ok[17] = item_ok && goal.allow_incombat_craft && player.can_craft_torch();
+    verb_ok[18] = item_ok
+        && goal.allow_incombat_craft
+        && player.select_craft_armor(goal.preserve_backpack).is_some();
+    verb_ok[19] = item_ok
+        && goal.allow_incombat_craft
+        && player.select_craft_weapon().is_some();
 
-    // 24..=39: Pointer `ATTACK(slot_k)` aligned 1:1 with `mob_tokens[0..16]`!
-    // Strictly client-visible (`!busy && mode != EVADE_AND_ESCAPE`, matching `dataset.py` — NEVER reads hidden `swing_cd`!)
+    // 20..=35: Pointer `ATTACK(slot_k)` aligned 1:1 with `mob_tokens[0..16]`!
     let can_attack_state = not_busy && goal.mode != GoalMode::EvadeAndEscape;
     if can_attack_state {
         for slot in 0..meta.slot_count {
@@ -957,8 +1013,6 @@ pub fn build_action_mask(
             if !can_atk {
                 continue;
             }
-            // Operator directive #55: ordinary splumonkeys (`MonkeyNormal`) are non-hostile bystanders
-            // Wilson must not attack unless explicitly designated as a goal target (matches `modmain.lua:7180`).
             if m.species == SpeciesId::MonkeyNormal && !m.is_goal_target {
                 continue;
             }
@@ -969,7 +1023,27 @@ pub fn build_action_mask(
             {
                 continue;
             }
-            verb_ok[UTILITY_VERBS + slot] = true;
+            verb_ok[ATTACK_SLOT_OFFSET + slot] = true;
+        }
+    }
+
+    // 36..=43: Pointer `PICKUP_LOOT(slot_j)` aligned 1:1 with `loot_tokens[0..8]`!
+    if item_ok {
+        for slot in 0..meta.loot_count {
+            let idx = meta.loot_idx[slot] as usize;
+            let Some(g) = hazards.loot.get(idx) else {
+                continue;
+            };
+            if !g.alive {
+                continue;
+            }
+            let d = dist(player.x, player.z, g.x, g.z);
+            if d <= LOOT_INTERACT_RANGE
+                && player.can_see_point(arena, hazards, burning_lights, g.x, g.z)
+                && player.can_pickup_loot(g)
+            {
+                verb_ok[LOOT_SLOT_OFFSET + slot] = true;
+            }
         }
     }
 

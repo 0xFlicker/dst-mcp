@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use crate::arena::*;
 use crate::config::*;
+use crate::hazards::LootItem;
 use crate::mobs::{Mob, MobState};
-use crate::player::{StartingKit, WeaponKind};
+use crate::player::{ArmorKind, ArmorPiece, StartingKit, WeaponKind};
 use crate::rng::Rng;
 
 #[derive(Clone, Debug)]
@@ -29,6 +30,8 @@ pub struct GoalDirective {
     pub allow_panflute: bool,
     pub allow_incombat_craft: bool,
     pub preserve_backpack: bool,
+    pub loot_mode_urgent: bool,
+    pub loot_mode_wanted: bool,
     pub escape_target_dist: f32,
     pub max_ticks: u32,
 }
@@ -45,6 +48,8 @@ impl Default for GoalDirective {
             allow_panflute: true,
             allow_incombat_craft: true,
             preserve_backpack: false,
+            loot_mode_urgent: false,
+            loot_mode_wanted: false,
             escape_target_dist: 18.0,
             max_ticks: 120 * TICK_RATE_HZ,
         }
@@ -143,9 +148,26 @@ pub const SCENARIOS: &[ScenarioDef] = &[
     ScenarioDef { id: 65, stage: 3, name: "s3_ruins_corridor_chaos", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_LABYRINTH_BRIDGE) },
     ScenarioDef { id: 66, stage: 3, name: "s3_ruins_clockwork_monkeys_shadows", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_RUINS_ROOM) },
     ScenarioDef { id: 67, stage: 3, name: "s3_ruins_escape_dark_chaos", goal_mode: GoalMode::EvadeAndEscape, is_cave: true, preferred_archetype: Some(ARCH_CAVES_RUINS_ROOM) },
+
+    // --- `combat_v2` Gear Lifecycle, Speed-Kite, Mid-Fight Loot Snatch & Gauntlet (IDs 68..=75) ---
+    ScenarioDef { id: 68, stage: 2, name: "s2_low_armor_craft_duel", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+    ScenarioDef { id: 69, stage: 2, name: "s2_low_dur_weapon_swap_craft", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
+    ScenarioDef { id: 70, stage: 2, name: "s2_cane_kite_duel", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROAD) },
+    ScenarioDef { id: 71, stage: 2, name: "s2_midfight_meat_pigskin_snatch", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_PIG_VILLAGE) },
+    ScenarioDef { id: 72, stage: 2, name: "s2_beefalo_meat_hunt_loot", goal_mode: GoalMode::EngageTarget, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_SAVANNA) },
+    ScenarioDef { id: 73, stage: 2, name: "s2_wanted_loot_clear", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_SPIDER_NEST) },
+    ScenarioDef { id: 74, stage: 2, name: "s2_gear_recovery_frog_slurper", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_RUINS_ROOM) },
+    ScenarioDef { id: 75, stage: 3, name: "s3_long_gauntlet_gear_mgmt", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
 ];
 
 pub const SCENARIO_COUNT: usize = SCENARIOS.len();
+const _: () = assert!(SCENARIO_COUNT == 76);
+
+const STAGE2_IDS: &[u32] = &[
+    40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+    68, 69, 70, 71, 72, 73, 74,
+];
+const STAGE3_IDS: &[u32] = &[60, 61, 62, 63, 64, 65, 66, 67, 75];
 
 pub fn scenario_def(id: u32) -> &'static ScenarioDef {
     SCENARIOS
@@ -186,11 +208,12 @@ pub fn select_scenario_id(cfg: &SimConfig, rng: &mut Rng) -> u32 {
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
             ],
-            "groups" => &[40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58],
+            "groups" => &[40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58, 68, 69, 70, 71, 72, 73, 74],
             "herds" => &[43, 44, 52],
-            "waves" => &[60, 61, 62, 63, 64],
-            "ruins" => &[42, 50, 53, 54, 55, 65, 66],
+            "waves" => &[60, 61, 62, 63, 64, 75],
+            "ruins" => &[42, 50, 53, 54, 55, 65, 66, 74],
             "escape" => &[59, 67],
+            "gear_loot" | "v2" => &[68, 69, 70, 71, 72, 73, 74, 75],
             other => {
                 if let Some(id) = scenario_id_by_name(other) {
                     return id;
@@ -223,12 +246,11 @@ pub fn sample_scenario_id(stage: u8, rng: &mut Rng) -> u32 {
             return rng.range_u32(SCENARIO_COUNT as u32);
         }
     };
-    let (lo, hi) = match pick_stage {
-        1 => (0u32, 40u32),
-        2 => (40u32, 60u32),
-        _ => (60u32, SCENARIO_COUNT as u32),
-    };
-    lo + rng.range_u32(hi - lo)
+    match pick_stage {
+        1 => rng.range_u32(40),
+        2 => STAGE2_IDS[rng.range_usize(STAGE2_IDS.len())],
+        _ => STAGE3_IDS[rng.range_usize(STAGE3_IDS.len())],
+    }
 }
 
 pub struct BuiltScenario {
@@ -240,6 +262,8 @@ pub struct BuiltScenario {
     pub mobs: Vec<Mob>,
     pub goal: GoalDirective,
     pub pending_waves: Vec<WaveSpawn>,
+    /// Optional pre-seeded ground loot `(x, z, item, is_urgent, is_wanted)`.
+    pub initial_loot: Vec<(f32, f32, LootItem, bool, bool)>,
 }
 
 fn choose_arena_idx_for(
@@ -460,43 +484,98 @@ fn configure_random_weapon_armor(kit: &mut StartingKit, cfg: &SimConfig, rng: &m
     if !cfg.randomize {
         return;
     }
-    // Randomize across axe / spear / hambat (and goldenaxe)
-    match rng.range_u32(4) {
-        0 => {
+    // Clear baseline melee weapon fields before sampling full `combat_v2` abstract weapon roster
+    kit.ruins_bat_uses = 0.0;
+    kit.nightsword_uses = 0.0;
+    kit.has_hambat = false;
+    kit.hambat_freshness = 0.0;
+    kit.tentaclespike_uses = 0.0;
+    kit.batbat_uses = 0.0;
+    kit.spear_uses = 0.0;
+    kit.axe_uses = 0.0;
+    kit.golden_axe_uses = 0.0;
+    kit.pickaxe_uses = 0.0;
+    kit.golden_pickaxe_uses = 0.0;
+    kit.shovel_uses = 0.0;
+
+    // Sample across full abstract DST combat weapon spectrum (including early pickaxe/axe/spear & late ruins_bat/nightsword!)
+    match rng.range_u32(10) {
+        0 | 1 => {
             kit.initial_hands = WeaponKind::Axe;
-            kit.axe_uses = rng.range_f32(45.0, AXE_USES);
-            kit.has_hambat = false;
-            kit.spear_uses = 0.0;
-        }
-        1 => {
-            kit.initial_hands = WeaponKind::Spear;
-            kit.spear_uses = rng.range_f32(60.0, SPEAR_USES);
-            kit.axe_uses = AXE_USES;
-            kit.has_hambat = false;
+            kit.axe_uses = rng.range_f32(35.0, AXE_USES);
         }
         2 => {
+            kit.initial_hands = WeaponKind::GoldenAxe;
+            kit.golden_axe_uses = rng.range_f32(120.0, GOLDENAXE_USES);
+        }
+        3 => {
+            kit.initial_hands = WeaponKind::Pickaxe;
+            kit.pickaxe_uses = rng.range_f32(14.0, PICKAXE_USES);
+            if rng.chance(0.50) {
+                kit.axe_uses = AXE_USES; // backup axe
+            }
+        }
+        4 | 5 => {
+            kit.initial_hands = WeaponKind::Spear;
+            kit.spear_uses = rng.range_f32(55.0, SPEAR_USES);
+        }
+        6 => {
             kit.initial_hands = WeaponKind::Hambat;
             kit.has_hambat = true;
             kit.hambat_freshness = rng.range_f32(0.30, 1.0);
-            kit.axe_uses = AXE_USES;
+        }
+        7 => {
+            kit.initial_hands = WeaponKind::TentacleSpike;
+            kit.tentaclespike_uses = rng.range_f32(35.0, TENTACLESPIKE_USES);
+        }
+        8 => {
+            kit.initial_hands = WeaponKind::BatBat;
+            kit.batbat_uses = rng.range_f32(25.0, BATBAT_USES);
         }
         _ => {
-            kit.initial_hands = WeaponKind::GoldenAxe;
-            kit.golden_axe_uses = rng.range_f32(150.0, GOLDENAXE_USES);
-            kit.axe_uses = 0.0;
+            if rng.chance(0.55) {
+                kit.initial_hands = WeaponKind::RuinsBat;
+                kit.ruins_bat_uses = rng.range_f32(60.0, RUINS_BAT_USES);
+            } else {
+                kit.initial_hands = WeaponKind::NightSword;
+                kit.nightsword_uses = rng.range_f32(35.0, NIGHTSWORD_USES);
+            }
         }
     }
-    // Randomize armorwood vs footballhat vs both
+    if rng.chance(0.18) {
+        kit.has_cane = true;
+    }
+
+    // Randomize across abstract head/body armor kinds (`armorgrass`, `armorwood`, `footballhat`, `armormarble`, `slurtlehat`, `ruinshat`, `armorruins`)
+    let sample_head_kind = |rng: &mut Rng| -> ArmorKind {
+        match rng.range_u32(6) {
+            0..=3 => ArmorKind::FootballHat,
+            4 => ArmorKind::SlurtleHat,
+            _ => ArmorKind::RuinsHat,
+        }
+    };
+    let sample_body_kind = |rng: &mut Rng| -> ArmorKind {
+        match rng.range_u32(8) {
+            0..=4 => ArmorKind::ArmorWood,
+            5 => ArmorKind::ArmorGrass,
+            6 => ArmorKind::ArmorMarble,
+            _ => ArmorKind::ArmorRuins,
+        }
+    };
     match rng.range_u32(3) {
         0 => {
-            kit.body_pct = rng.range_f32(0.50, 1.0);
+            kit.body_kind = sample_body_kind(rng);
+            kit.body_pct = rng.range_f32(0.45, 1.0);
             kit.head_pct = 0.0;
         }
         1 => {
-            kit.head_pct = rng.range_f32(0.50, 1.0);
+            kit.head_kind = sample_head_kind(rng);
+            kit.head_pct = rng.range_f32(0.45, 1.0);
             kit.body_pct = 0.0;
         }
         _ => {
+            kit.head_kind = sample_head_kind(rng);
+            kit.body_kind = sample_body_kind(rng);
             kit.head_pct = rng.range_f32(0.45, 1.0);
             kit.body_pct = rng.range_f32(0.45, 1.0);
         }
@@ -590,6 +669,7 @@ pub fn build_scenario(
 
     let mut mobs: Vec<Mob> = Vec::with_capacity(MAX_MOBS);
     let mut pending_waves: Vec<WaveSpawn> = Vec::new();
+    let mut initial_loot: Vec<(f32, f32, LootItem, bool, bool)> = Vec::new();
     let mut next_mob_id = 1001u32;
     let mut alloc_mob = || {
         let id = next_mob_id;
@@ -637,15 +717,27 @@ pub fn build_scenario(
                 kit.head_pct = 1.0;
                 kit.body_pct = 0.0;
             }
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 5.5, 11.0, rng);
-            let pre_aggro = sp.spec().default_hostile && (!cfg.randomize || rng.chance(0.7));
+            // `combat_v2` anti-standoff curriculum (`#250`): on 50% of randomized Stage-1 resets,
+            // spawn at `5.5..17.5u` with `pre_aggro = false` and mix `EngageTarget`/`ClearHostiles`
+            // so RL learns decisive initiation at `d=16u` with zero neutral-mob standoff freezes!
+            let long_idle_init = cfg.randomize && rng.chance(0.50);
+            let max_spawn_d = if long_idle_init { 17.5 } else { 11.0 };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 5.5, max_spawn_d, rng);
+            let pre_aggro = if long_idle_init {
+                false
+            } else {
+                sp.spec().default_hostile && (!cfg.randomize || rng.chance(0.70))
+            };
+            if cfg.randomize && goal.mode == GoalMode::ClearHostiles && rng.chance(0.35) {
+                goal.mode = GoalMode::EngageTarget;
+                goal.has_explicit_targets = true;
+            }
             let is_goal = goal.mode == GoalMode::EngageTarget;
             let mut m = Mob::spawn(alloc_mob(), sp, spots[0].0, spots[0].1, pre_aggro, is_goal, rng);
             if sp == SpeciesId::SpiderDropper && (!cfg.randomize || rng.chance(0.5)) {
                 m.enter_state(MobState::DropperEnter, 79);
             }
             if sp == SpeciesId::Mole {
-                // Start exposed or about to peek so scripted/RL can hunt within episode horizon
                 m.mole_peek_cd = 0.5;
             }
             mobs.push(m);
@@ -1518,7 +1610,7 @@ pub fn build_scenario(
             (px, pz)
         }
         // 67: Ruins escape dark chaos (`EVADE_AND_ESCAPE` in pitch darkness with overwhelming mobs!)
-        _ => {
+        67 => {
             arena.needs_light = true;
             arena.nightmare_wild = true;
             if stage23_early_trial {
@@ -1576,23 +1668,288 @@ pub fn build_scenario(
             }
             (px, pz)
         }
+        // 68: `s2_low_armor_craft_duel` — 12% worn armor + field-craft mats -> craft & equip mid-fight!
+        68 => {
+            kit.initial_hands = WeaponKind::Axe;
+            kit.axe_uses = AXE_USES;
+            kit.head_pct = 0.0;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = if cfg.randomize { rng.range_f32(0.08, 0.16) } else { 0.12 };
+            kit.spare_hats = 0;
+            kit.spare_armorwood = 0;
+            kit.knows_footballhat = true;
+            kit.knows_armorwood = true;
+            if cfg.randomize && rng.chance(0.50) {
+                // Body-armor craft into inventory -> requires `EQUIP_BEST_BODY_ARMOR` after craft!
+                kit.logs_cnt = 8;
+                kit.rope_cnt = 2;
+                kit.pigskin_cnt = 0;
+            } else {
+                // Footballhat craft (auto-equips into empty HEAD slot, or stows if head occupied)
+                kit.pigskin_cnt = 1;
+                kit.rope_cnt = if cfg.randomize && rng.chance(0.40) { 0 } else { 1 };
+                kit.grass_cnt = 6;
+            }
+            let sp = if cfg.randomize {
+                match rng.range_u32(3) {
+                    0 => SpeciesId::Tallbird,
+                    1 => SpeciesId::Knight,
+                    _ => SpeciesId::Werepig,
+                }
+            } else {
+                SpeciesId::Tallbird
+            };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 8.5, 13.0, rng);
+            mobs.push(Mob::spawn(alloc_mob(), sp, spots[0].0, spots[0].1, true, false, rng));
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 69: `s2_low_dur_weapon_swap_craft` — 3-use pickaxe/axe + stowed weapon OR craft mats!
+        69 => {
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.head_pct = 0.0;
+            kit.axe_uses = 0.0;
+            if cfg.randomize && rng.chance(0.45) {
+                // Stowed better weapon swap variant
+                kit.initial_hands = WeaponKind::Pickaxe;
+                kit.pickaxe_uses = rng.range_f32(2.0, 5.0);
+                kit.spear_uses = SPEAR_USES;
+            } else {
+                // Field weapon craft variant (3-use pickaxe held -> crafts Spear into inv -> EQUIP_BEST_WEAPON!)
+                kit.initial_hands = WeaponKind::Pickaxe;
+                kit.pickaxe_uses = 3.0;
+                kit.knows_spear = true;
+                kit.flint_cnt = 2;
+                kit.twigs_cnt = 4;
+                kit.rope_cnt = 1;
+                kit.grass_cnt = 4;
+            }
+            let sp = if cfg.randomize {
+                match rng.range_u32(3) {
+                    0 => SpeciesId::Tallbird,
+                    1 => SpeciesId::Knight,
+                    _ => SpeciesId::Werepig,
+                }
+            } else {
+                SpeciesId::Tallbird
+            };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 8.5, 13.0, rng);
+            mobs.push(Mob::spawn(alloc_mob(), sp, spots[0].0, spots[0].1, true, false, rng));
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 70: `s2_cane_kite_duel` — Cane (1.25x) + melee weapon speed-swap kiting duel!
+        70 => {
+            kit.has_cane = true;
+            kit.initial_hands = WeaponKind::Axe;
+            kit.axe_uses = AXE_USES;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.head_pct = 0.0;
+            if cfg.randomize {
+                match rng.range_u32(3) {
+                    0 => {}
+                    1 => {
+                        kit.initial_hands = WeaponKind::Spear;
+                        kit.spear_uses = SPEAR_USES;
+                        kit.axe_uses = 0.0;
+                    }
+                    _ => {
+                        kit.initial_hands = WeaponKind::Hambat;
+                        kit.has_hambat = true;
+                        kit.hambat_freshness = 0.85;
+                        kit.axe_uses = 0.0;
+                    }
+                }
+                if rng.chance(0.40) {
+                    kit.initial_hands = WeaponKind::Cane; // start holding cane so policy swaps to attack!
+                }
+            }
+            let sp = if cfg.randomize {
+                match rng.range_u32(4) {
+                    0 => SpeciesId::Tallbird,
+                    1 => SpeciesId::Knight,
+                    2 => SpeciesId::Werepig,
+                    _ => SpeciesId::Beefalo,
+                }
+            } else {
+                SpeciesId::Tallbird
+            };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 8.0, 12.5, rng);
+            let is_goal = sp == SpeciesId::Beefalo;
+            if is_goal {
+                goal.mode = GoalMode::EngageTarget;
+                goal.has_explicit_targets = true;
+            }
+            mobs.push(Mob::spawn(alloc_mob(), sp, spots[0].0, spots[0].1, sp != SpeciesId::Beefalo, is_goal, rng));
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 71: `s2_midfight_meat_pigskin_snatch` — urgent meat & pigskin contested on ground by Werepig/scavengers!
+        71 => {
+            goal.loot_mode_urgent = true;
+            kit.initial_hands = WeaponKind::Axe;
+            kit.axe_uses = AXE_USES;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.head_pct = 0.0;
+            if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 8.5, 13.0, rng);
+            let (mx, mz) = spots[0];
+            let (fx, fz) = approach_unit(px, pz, mx, mz);
+            // Seed urgent contested Meat & Pigskin between Wilson and Werepig (reachable `<= 5.5u` from Wilson, `< 10u` from Werepig!)
+            let (lx1, lz1) = arena.clamp_passable(px + fx * 3.5 - fz * 1.2, pz + fz * 3.5 + fx * 1.2);
+            let (lx2, lz2) = arena.clamp_passable(px + fx * 4.2 + fz * 1.2, pz + fz * 4.2 - fx * 1.2);
+            initial_loot.push((lx1, lz1, LootItem::Meat, true, true));
+            initial_loot.push((lx2, lz2, LootItem::Pigskin, true, true));
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Werepig, mx, mz, true, false, rng));
+            if cfg.randomize && rng.chance(0.45) {
+                // Extra unaggroed scavenger spider/hound on train
+                let scav = if rng.chance(0.5) { SpeciesId::Spider } else { SpeciesId::Hound };
+                mobs.push(Mob::spawn(alloc_mob(), scav, spots[1].0, spots[1].1, false, false, rng));
+            }
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 72: `s2_beefalo_meat_hunt_loot` — hunt Beefalo & collect all `4x Meat` death drops!
+        72 => {
+            goal.loot_mode_urgent = true;
+            kit.initial_hands = WeaponKind::Axe;
+            kit.axe_uses = AXE_USES;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.head_pct = 0.0;
+            if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 7.5, 12.0, rng);
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, spots[0].0, spots[0].1, false, true, rng));
+            if cfg.randomize && rng.chance(0.35) {
+                // Unaggroed hound scavenger at 12u tries to steal dropped beefalo meat once it dies!
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[1].0, spots[1].1, false, false, rng));
+            }
+            goal.max_ticks = 200 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 73: `s2_wanted_loot_clear` — clear pack & collect wanted mob drops (`silk`/`gland`/`gears`/`tooth`)!
+        73 => {
+            goal.loot_mode_urgent = true;
+            goal.loot_mode_wanted = true;
+            kit.initial_hands = WeaponKind::Spear;
+            kit.spear_uses = SPEAR_USES;
+            kit.axe_uses = 0.0;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.head_pct = 0.0;
+            if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 6.0, 11.5, rng);
+            if cfg.randomize && rng.chance(0.40) {
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[0].0, spots[0].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Hound, spots[1].0, spots[1].1, true, false, rng));
+            } else {
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::SpiderWarrior, spots[0].0, spots[0].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Spider, spots[1].0, spots[1].1, true, false, rng));
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Spider, spots[2].0, spots[2].1, true, false, rng));
+            }
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 74: `s2_gear_recovery_frog_slurper` — detach slurper & recover knocked-off / stolen gear via `PICKUP_LOOT`!
+        74 => {
+            goal.loot_mode_urgent = true;
+            kit.initial_hands = WeaponKind::Hambat;
+            kit.has_hambat = true;
+            kit.hambat_freshness = 0.85;
+            kit.axe_uses = 0.0;
+            kit.head_kind = ArmorKind::FootballHat;
+            kit.head_pct = 1.0;
+            kit.spare_hats = 1;
+            kit.body_pct = 0.0;
+            kit.wearing_backpack = true;
+            goal.preserve_backpack = true;
+            kit.trailmix_cnt = 2;
+            goal.heal_allowed = true;
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.5, 11.5, rng);
+            // Seed a knocked-off helmet on the ground (`4.0u` away) so gear pickup via `PICKUP_LOOT` is always exercised!
+            let (gx, gz) = arena.clamp_passable(px + 3.5, pz + 1.5);
+            initial_loot.push((
+                gx,
+                gz,
+                LootItem::Gear(crate::hazards::GearItem::Armor {
+                    kind: ArmorKind::FootballHat,
+                    durability: 0.65 * ARMOR_DURABILITY,
+                }),
+                true,
+                true,
+            ));
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Slurper, spots[0].0, spots[0].1, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Frog, spots[1].0, spots[1].1, true, false, rng));
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 75: `s3_long_gauntlet_gear_mgmt` — 240s multi-wave endurance with low starter gear + field crafting + loot!
+        _ => {
+            goal.loot_mode_urgent = true;
+            kit.initial_hands = WeaponKind::Axe;
+            kit.axe_uses = 25.0;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 0.35;
+            kit.head_pct = 0.0;
+            kit.pigskin_cnt = 2;
+            kit.rope_cnt = 4;
+            kit.logs_cnt = 8;
+            kit.flint_cnt = 6;
+            kit.twigs_cnt = 8;
+            kit.grass_cnt = 10;
+            kit.knows_footballhat = true;
+            kit.knows_armorwood = true;
+            kit.knows_spear = true;
+            kit.trailmix_cnt = 3;
+            goal.heal_allowed = true;
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 7.0, 12.5, rng);
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Spider, spots[0].0, spots[0].1, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Spider, spots[1].0, spots[1].1, true, false, rng));
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::SpiderWarrior, spots[2].0, spots[2].1, true, false, rng));
+            pending_waves.push(WaveSpawn { trigger_tick: 45 * TICK_RATE_HZ as u64, species: SpeciesId::Hound, count: 2 });
+            pending_waves.push(WaveSpawn { trigger_tick: 50 * TICK_RATE_HZ as u64, species: SpeciesId::Firehound, count: 1 });
+            pending_waves.push(WaveSpawn { trigger_tick: 90 * TICK_RATE_HZ as u64, species: SpeciesId::Knight, count: 1 });
+            pending_waves.push(WaveSpawn { trigger_tick: 95 * TICK_RATE_HZ as u64, species: SpeciesId::Bishop, count: 1 });
+            goal.max_ticks = 240 * TICK_RATE_HZ;
+            (px, pz)
+        }
     };
 
-    // `rev 6`: Realistic verb-exercising early-game kit randomization (`cfg.randomize == true` ONLY,
+    // `rev 8` / `combat_v2`: Realistic verb-exercising early-game kit randomization (`cfg.randomize == true` ONLY,
     // leaving Val `randomize == false` 100% pure live-trial aligned!).
-    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape {
-        // (1) `EQUIP_AXE`: 20% low-durability starter weapon + backup Axe (never break Mole hammer!)
+    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape && !matches!(def.id, 68..=75) {
+        // (1) Low-durability starter weapon + backup weapon OR craft materials (20%)
         if def.id != SpeciesId::Mole as u32 && kit.spare_axes == 0 && rng.chance(0.20) {
             match kit.initial_hands {
                 WeaponKind::Axe => {
-                    kit.axe_uses = rng.range_f32(5.0, 12.0);
-                    kit.spare_axes = 1;
+                    kit.axe_uses = rng.range_f32(4.0, 10.0);
+                    if rng.chance(0.60) {
+                        kit.spare_axes = 1;
+                    } else {
+                        kit.flint_cnt = kit.flint_cnt.max(2);
+                        kit.twigs_cnt = kit.twigs_cnt.max(4);
+                        kit.rope_cnt = kit.rope_cnt.max(1);
+                    }
                 }
                 WeaponKind::Spear => {
-                    kit.spear_uses = rng.range_f32(5.0, 12.0);
+                    kit.spear_uses = rng.range_f32(4.0, 10.0);
                     if kit.axe_uses <= 0.0 {
                         kit.axe_uses = AXE_USES;
                     }
+                }
+                WeaponKind::Pickaxe => {
+                    kit.pickaxe_uses = rng.range_f32(3.0, 6.0);
+                    kit.flint_cnt = kit.flint_cnt.max(2);
+                    kit.twigs_cnt = kit.twigs_cnt.max(4);
                 }
                 WeaponKind::Hambat if def.stage <= 2 => {
                     kit.initial_hands = WeaponKind::Axe;
@@ -1602,18 +1959,18 @@ pub fn build_scenario(
                 _ => {}
             }
         }
-        // (2) `EQUIP_FOOTBALLHAT` / `EQUIP_ARMORWOOD`: 25% damaged worn armor + spare replacement
+        // (2) Low worn armor + spare replacement (25%)
         if rng.chance(0.25) {
-            if kit.head_pct > 0.25 && kit.spare_hats == 0 {
+            if kit.head_pct > 0.25 && kit.spare_hats == 0 && kit.spare_head_pieces.is_empty() {
                 kit.head_pct = rng.range_f32(0.08, 0.22);
-                kit.spare_hats = 1;
-            } else if kit.body_pct > 0.25 && kit.spare_armorwood == 0 && !kit.wearing_backpack {
+                kit.spare_head_pieces.push(ArmorPiece::full(kit.head_kind));
+            } else if kit.body_pct > 0.25 && kit.spare_armorwood == 0 && kit.spare_body_pieces.is_empty() && !kit.wearing_backpack {
                 kit.body_pct = rng.range_f32(0.08, 0.22);
-                kit.spare_armorwood = 1;
+                kit.spare_body_pieces.push(ArmorPiece::full(kit.body_kind));
             }
         }
-        // (3) `CRAFT_FOOTBALLHAT`: 20% survival materials when Wilson has no helmet & no spare hat
-        if kit.head_pct <= 0.0 && kit.spare_hats == 0 && rng.chance(0.20) {
+        // (3) Field armor craft materials when missing head armor (20%)
+        if kit.head_pct <= 0.0 && kit.spare_hats == 0 && kit.spare_head_pieces.is_empty() && rng.chance(0.20) {
             kit.pigskin_cnt = kit.pigskin_cnt.max(1);
             kit.rope_cnt = kit.rope_cnt.max(1);
             kit.knows_footballhat = true;
@@ -1689,5 +2046,6 @@ pub fn build_scenario(
         mobs,
         goal,
         pending_waves,
+        initial_loot,
     }
 }

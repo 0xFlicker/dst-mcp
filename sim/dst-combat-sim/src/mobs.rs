@@ -5,7 +5,7 @@
 
 use crate::arena::{dist, dist_sq, ArenaState};
 use crate::config::*;
-use crate::hazards::HazardWorld;
+use crate::hazards::{GroundLoot, HazardWorld, LootItem};
 use crate::player::Player;
 use crate::rng::Rng;
 
@@ -40,6 +40,7 @@ pub enum MobState {
     DropperEnter,
     MolePeek,
     MoleStunned,
+    EatLoot,
     Dead,
 }
 
@@ -139,6 +140,7 @@ pub struct Mob {
     pub mole_peek_cd: f32,
     pub team_orbit_ang: f32,
     pub team_attack_cd: f32,
+    pub target_loot_id: u32,
 
     // Client-visible metadata & replicated tags (`SGTagsToEntTags` + pristine/component tags)
     pub is_goal_target: bool,
@@ -279,6 +281,7 @@ impl Mob {
             mole_peek_cd: rng.range_f32(1.0, 3.0),
             team_orbit_ang: rng.range_f32(0.0, std::f32::consts::TAU),
             team_attack_cd: rng.range_f32(1.0, 3.0),
+            target_loot_id: 0,
             is_goal_target,
             is_variant_special: matches!(
                 species,
@@ -453,6 +456,7 @@ impl Mob {
                 if self.state_ticks < 28 { "enter" } else { "exit" }
             }
             MobState::MoleStunned => "stunned_loop",
+            MobState::EatLoot => "eat",
             MobState::Dead => "death",
         }
     }
@@ -588,7 +592,7 @@ impl Mob {
                 MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure => {
                     UnifiedAnim::BurrowOrTeleport
                 }
-                MobState::MolePeek | MobState::Dead => UnifiedAnim::Other,
+                MobState::MolePeek | MobState::EatLoot | MobState::Dead => UnifiedAnim::Other,
                 MobState::TeleportDisappear
                 | MobState::TeleportAppear
                 | MobState::HornPincerDisappear
@@ -666,7 +670,38 @@ impl Mob {
         self.atk_hit_done = false;
         self.buffered_doattack = false;
         self.fleeing_runaway = false;
+        if next != MobState::EatLoot {
+            self.target_loot_id = 0;
+        }
         self.sync_client_tags(false);
+    }
+
+    /// True if this mob can currently approach & eat/steal `g` per Build `768999` (`#252` §4):
+    /// - `werepig`: eats edible meat/carrot/froglegs EVEN while aggroed (preempts combat! Never pigskin!)
+    /// - unaggroed `spider*` / `hound*`: eats meat/monstermeat/smallmeat/froglegs/batwing
+    /// - unaggroed `pigman`: eats meat/veggie food (never pigskin)
+    /// - unaggroed `monkey_normal`: steals ANY loose ground drop (incl. pigskin/gears!)
+    /// - `monkey_nightmare`: NEVER eats or steals!
+    #[inline]
+    pub fn can_contest_loot(&self, g: &GroundLoot) -> bool {
+        if !self.alive() || self.is_sleeping_tag || !g.alive {
+            return false;
+        }
+        match self.species {
+            SpeciesId::Werepig => g.item.is_edible_by_pig(),
+            SpeciesId::Spider
+            | SpeciesId::SpiderWarrior
+            | SpeciesId::SpiderHider
+            | SpeciesId::SpiderSpitter
+            | SpeciesId::SpiderDropper
+            | SpeciesId::Hound
+            | SpeciesId::Firehound
+            | SpeciesId::Icehound => !self.targeting_player() && g.item.is_edible_by_carnivore(),
+            SpeciesId::Pigman => !self.targeting_player() && g.item.is_edible_by_pig(),
+            SpeciesId::MonkeyNormal => !self.targeting_player(),
+            SpeciesId::MonkeyNightmare => false,
+            _ => false,
+        }
     }
 
     /// True if this mob is in a Build `768999` `"nosleep"` / invisible / non-sleepable state
@@ -1299,8 +1334,8 @@ impl Mob {
                 }
             }
 
-            // `rev 7`: `KeepTarget` home-leash check (`tallbird.lua:60-72` 32u * spring_mod;
-            // `clockwork_common.lua:160-175` 40u)! Drops target when mob exceeds leash from `(home_x, home_z)`!
+            // `rev 7` + `#219`: `KeepTarget` home-leash check (`tallbird.lua:60-72` 32u * spring_mod;
+            // `clockwork_common.lua:160-175` 40u checks BOTH self AND target distance to home, exempting RookPawLoop/RookCharge!)
             if self.target == MobTarget::Player
                 && sp.home_leash_dist > 0.0
                 && !matches!(
@@ -1308,6 +1343,7 @@ impl Mob {
                     MobState::Windup
                         | MobState::Attack
                         | MobState::AttackRecover
+                        | MobState::RookPawLoop
                         | MobState::RookCharge
                         | MobState::RookCollide
                         | MobState::RookSkid
@@ -1318,7 +1354,10 @@ impl Mob {
                 } else {
                     sp.home_leash_dist
                 };
-                if dist(self.x, self.z, self.home_x, self.home_z) > eff_leash {
+                let self_out = dist(self.x, self.z, self.home_x, self.home_z) > eff_leash;
+                let target_out = self.species.is_chess()
+                    && dist(player.x, player.z, self.home_x, self.home_z) > eff_leash;
+                if self_out || target_out {
                     self.target = MobTarget::None;
                     self.chase_active = false;
                     self.chase_timer_armed = false;
@@ -1768,6 +1807,20 @@ impl Mob {
             MobState::MoleStunned => {
                 if self.state_ticks >= self.state_dur_ticks {
                     self.enter_state(MobState::Idle, 0);
+                }
+            }
+            MobState::EatLoot => {
+                // Verify target loot still exists on ground; if Wilson snatched it first, abort!
+                if hazards.find_loot_pos(self.target_loot_id).is_none() {
+                    self.enter_state(MobState::Idle, 0);
+                } else if self.state_ticks >= self.state_dur_ticks {
+                    let lid = self.target_loot_id;
+                    let _ = hazards.consume_loot_by_id(lid);
+                    if self.species == SpeciesId::Werepig {
+                        self.enter_state(MobState::Taunt, 82); // post-eat howl (`SGwerepig.lua`)
+                    } else {
+                        self.enter_state(MobState::Idle, 0);
+                    }
                 }
             }
             MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure => {
@@ -2630,6 +2683,42 @@ impl Mob {
             self.need_rearm_chase_bc = false;
             self.franken_walk_secs = 0.0;
             self.franken_run_speed = 0.8;
+
+            // `#252` §4: Unaggroed scavengers (`spider*` 10u/20f, `hound*` 30u/16f, `pigman` 10u/10f,
+            // `werepig` 10u/20f, `monkey_normal` 10u/25f) walk over and eat/steal ground drops!
+            let scavenge_spec: Option<(f32, u32, bool)> = match self.species {
+                SpeciesId::Werepig => Some((10.0, 20, true)),
+                SpeciesId::Spider
+                | SpeciesId::SpiderWarrior
+                | SpeciesId::SpiderHider
+                | SpeciesId::SpiderSpitter
+                | SpeciesId::SpiderDropper => Some((10.0, 20, false)),
+                SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => Some((30.0, 16, true)),
+                SpeciesId::Pigman => Some((10.0, 10, false)),
+                SpeciesId::MonkeyNormal => Some((10.0, 25, false)),
+                _ => None,
+            };
+            if let Some((scan_r, eat_ticks, use_run)) = scavenge_spec {
+                let target_loot = hazards.nearest_loot_matching(self.x, self.z, scan_r, |g| {
+                    self.can_contest_loot(g)
+                });
+                if let Some((lid, lx, lz)) = target_loot {
+                    let dl = dist(self.x, self.z, lx, lz);
+                    if dl <= 1.2 + self.phys_radius() {
+                        self.vx = 0.0;
+                        self.vz = 0.0;
+                        self.face_point(lx, lz);
+                        self.enter_state(MobState::EatLoot, eat_ticks);
+                        self.target_loot_id = lid;
+                        return;
+                    }
+                    let spd = if use_run { sp.run_speed } else { sp.walk_speed };
+                    self.move_toward(lx, lz, spd, arena, false);
+                    self.state = if use_run { MobState::Run } else { MobState::Walk };
+                    return;
+                }
+            }
+
             // `rev 7`: Idle walk-back toward `(home_x, home_z)` when leashed species (`Tallbird`, Clockworks)
             // drop target away from home (`tallbirdbrain.lua` / `clockwork` GoHome)!
             if sp.home_leash_dist > 0.0 {
@@ -2777,6 +2866,29 @@ impl Mob {
                 let gx = player.x + self.team_orbit_ang.cos() * 5.0;
                 let gz = player.z + self.team_orbit_ang.sin() * 5.0;
                 self.move_toward(gx, gz, sp.walk_speed, arena, true);
+                return;
+            }
+        }
+
+        // `#252` §4 (`werepigbrain.lua:109-121`): Werepig `SEE_FOOD_DIST = 10u` edible meat/food
+        // PREEMPTS combat (unless player is mid-swing at it) -> runs to food, eats `20f`, howls!
+        if self.species == SpeciesId::Werepig
+            && !(player.swing_active && player.swing_target_guid == self.id)
+        {
+            if let Some((lid, lx, lz)) = hazards.nearest_loot_matching(self.x, self.z, 10.0, |g| {
+                g.item.is_edible_by_pig()
+            }) {
+                let dl = dist(self.x, self.z, lx, lz);
+                if dl <= 1.2 + self.phys_radius() {
+                    self.vx = 0.0;
+                    self.vz = 0.0;
+                    self.face_point(lx, lz);
+                    self.enter_state(MobState::EatLoot, 20);
+                    self.target_loot_id = lid;
+                    return;
+                }
+                self.move_toward(lx, lz, sp.run_speed, arena, false);
+                self.state = MobState::Run;
                 return;
             }
         }
@@ -3021,5 +3133,126 @@ pub fn apply_share_target(
                 }
             }
         }
+    }
+}
+
+/// Spawn exact Build `768999` mob death loot drops (`#252` §3) with `0.5..1.8u` passable scatter.
+/// - Emits urgent `meat` / `pigskin` whenever `loot_mode_urgent` is active.
+/// - Emits wanted mob drops whenever `loot_mode_wanted` is active.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_death_loot(
+    sp: SpeciesId,
+    mx: f32,
+    mz: f32,
+    loot_mode_urgent: bool,
+    loot_mode_wanted: bool,
+    arena: &ArenaState,
+    hazards: &mut HazardWorld,
+    rng: &mut Rng,
+) {
+    if !loot_mode_urgent && !loot_mode_wanted {
+        return;
+    }
+    let mut emit = |item: LootItem, count: usize, urgent_eligible: bool, rng: &mut Rng| {
+        let is_urgent = urgent_eligible && loot_mode_urgent;
+        let is_wanted = loot_mode_wanted || is_urgent;
+        if !is_urgent && !loot_mode_wanted {
+            return;
+        }
+        for _ in 0..count {
+            hazards.spawn_loot_scattered(mx, mz, item, is_urgent, is_wanted, arena, rng);
+        }
+    };
+    match sp {
+        SpeciesId::Beefalo => {
+            emit(LootItem::Meat, 4, true, rng);
+        }
+        SpeciesId::Werepig => {
+            emit(LootItem::Meat, 2, true, rng);
+            emit(LootItem::Pigskin, 1, true, rng);
+        }
+        SpeciesId::Frankenpig => {
+            emit(LootItem::Pigskin, 1, true, rng);
+            emit(LootItem::MonsterMeat, 2, false, rng);
+        }
+        SpeciesId::Pigman => {
+            if rng.chance(0.25) {
+                emit(LootItem::Pigskin, 1, true, rng);
+            } else {
+                emit(LootItem::Meat, 1, true, rng);
+            }
+        }
+        SpeciesId::Tallbird => {
+            emit(LootItem::Meat, 2, true, rng);
+        }
+        SpeciesId::Spider
+        | SpeciesId::SpiderWarrior
+        | SpeciesId::SpiderHider
+        | SpeciesId::SpiderSpitter
+        | SpeciesId::SpiderDropper => {
+            let r = rng.next_f32();
+            if r < 0.50 {
+                emit(LootItem::MonsterMeat, 1, false, rng);
+            } else if r < 0.75 {
+                emit(LootItem::Silk, 1, false, rng);
+            } else {
+                emit(LootItem::SpiderGland, 1, false, rng);
+            }
+        }
+        SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => {
+            emit(LootItem::MonsterMeat, 1, false, rng);
+            emit(LootItem::Houndstooth, 1, false, rng);
+        }
+        SpeciesId::Knight | SpeciesId::KnightNightmare => {
+            emit(LootItem::Gears, 2, false, rng);
+        }
+        SpeciesId::Bishop | SpeciesId::BishopNightmare => {
+            emit(LootItem::Gears, 2, false, rng);
+            emit(LootItem::PurpleGem, 1, false, rng);
+        }
+        SpeciesId::Rook | SpeciesId::RookNightmare => {
+            emit(LootItem::Gears, 2, false, rng);
+        }
+        SpeciesId::CrawlingHorror
+        | SpeciesId::CrawlingNightmare
+        | SpeciesId::Terrorbeak
+        | SpeciesId::Nightmarebeak
+        | SpeciesId::RuinsNightmare => {
+            emit(LootItem::NightmareFuel, 1, false, rng);
+        }
+        SpeciesId::Worm => {
+            emit(LootItem::MonsterMeat, 4, false, rng);
+            emit(LootItem::WormLight, 1, false, rng);
+        }
+        SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => {
+            if rng.chance(0.50) {
+                emit(LootItem::Meat, 1, true, rng);
+            } else {
+                emit(LootItem::Carrot, 2, false, rng);
+            }
+        }
+        SpeciesId::Slurtle | SpeciesId::Snurtle => {
+            emit(LootItem::SlurtleSlime, 2, false, rng);
+        }
+        SpeciesId::Slurper => {
+            emit(LootItem::LightBulb, 2, false, rng);
+        }
+        SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare => {
+            emit(LootItem::SmallMeat, 1, false, rng);
+        }
+        SpeciesId::Frog | SpeciesId::Merm => {
+            emit(LootItem::FrogLegs, 1, false, rng);
+        }
+        SpeciesId::Bat => {
+            emit(LootItem::BatWing, 1, false, rng);
+        }
+        SpeciesId::Bee | SpeciesId::Killerbee => {
+            if rng.chance(0.50) {
+                emit(LootItem::Honey, 1, false, rng);
+            } else {
+                emit(LootItem::Stinger, 1, false, rng);
+            }
+        }
+        _ => {}
     }
 }

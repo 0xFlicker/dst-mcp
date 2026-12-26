@@ -1,15 +1,16 @@
-"""Stratified Val & Locked Test evaluator and replay exporter for `combat_v1`.
+"""Stratified Val & Locked Test evaluator, 32-case Standoff Probe & replay exporter for `combat_v2`.
 
 Evaluates Random, Rust ScriptedBaseline, or `CombatActorCritic` checkpoints strictly on
 disjoint held-out partitions (`val` seeds `[1_000_000..1_999_999]` / `val.bin` and
 locked `test` seeds `[2_000_000..2_999_999]` / `test.bin`) across all 6 combat tiers:
-`singles`, `groups`, `herds`, `waves`, `ruins`, `escape`.
+`singles`, `groups`, `herds`, `waves`, `ruins`, `escape` (`75` active scenarios; `sid=24` excluded).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -22,6 +23,7 @@ from . import (
     EVAL_TIER_NAMES,
     EXPECTED_ENGINE_FINGERPRINT,
     EXPECTED_OBS_SCHEMA_HASH,
+    LOOT_SLOT_OFFSET,
     MIN_PER_SPECIES_WIN_RATE,
     MOVE_ACTIONS,
     SPECIES_NAMES,
@@ -29,10 +31,19 @@ from . import (
     TIER_TARGET_AVG_HITS,
     TIER_TARGET_WIN_RATE,
     UTILITY_VERBS,
+    V_CRAFT_ARMOR,
+    V_CRAFT_TORCH,
+    V_CRAFT_WEAPON,
+    V_EQUIP_BEST_BODY_ARMOR,
+    V_EQUIP_BEST_HEAD_ARMOR,
+    V_EQUIP_BEST_WEAPON,
+    V_EQUIP_SPEED_ITEM,
     VAL_SEED_MIN,
     VERB_ACTIONS,
     VERB_NAMES,
+    WILSON_BASE_RUN_SPEED,
 )
+from .dataset import CombatFrameObsTracker
 from .env import CombatSimConfig, CombatVecEnv, get_scenario_names
 from .model import (
     CUDAGraphInferenceRunner,
@@ -43,19 +54,16 @@ from .model import (
 )
 
 
-# Scenario IDs excluded from combat training & eval (`24 = s1_monkey_normal`: ordinary
-# splumonkeys are non-hostile bystanders Wilson should never hunt; `monkey_normal` remains in
-# the 40-species observation taxonomy strictly as an ignored neutral, while `monkey_nightmare`
-# stays in Stage 1/2/3).
+# Scenario IDs excluded from combat training & eval (`24 = s1_monkey_normal`)
 EXCLUDED_SCENARIO_IDS: frozenset[int] = frozenset({24})
 
-# Exact canonical scenario IDs per evaluation tier (matches `sim/dst-combat-sim/src/scenarios.rs`)
+# Exact canonical scenario IDs per evaluation tier (`combat_v2`: 75 active scenarios across 0..75)
 TIER_SCENARIO_IDS: dict[str, tuple[int, ...]] = {
     "singles": tuple(i for i in range(0, 40) if i not in EXCLUDED_SCENARIO_IDS),
-    "groups": (40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58),
+    "groups": (40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58, 68, 69, 70, 71, 72, 73, 74),
     "herds": (43, 44, 52),
-    "waves": (60, 61, 62, 63, 64),
-    "ruins": (42, 50, 53, 54, 55, 65, 66),
+    "waves": (60, 61, 62, 63, 64, 75),
+    "ruins": (42, 50, 53, 54, 55, 65, 66, 74),
     "escape": (59, 67),
 }
 
@@ -423,7 +431,7 @@ def build_verb_census(
         mean_gap = float(logit_gap_sum[v] / leg) if (logit_steps > 0 and leg > 0) else None
 
         is_buried = bool(
-            v > 0
+            (1 <= v < UTILITY_VERBS or v == ATTACK_SLOT_OFFSET or v == LOOT_SLOT_OFFSET)
             and leg >= 20
             and cnt == 0
             and (
@@ -431,7 +439,7 @@ def build_verb_census(
                 or (mean_gap is not None and mean_gap < -6.0)
             )
         )
-        # Utility verbs (1..23) taking >35% of all non-NONE steps indicate spam/thrashing
+        # Utility verbs (`1..19`) taking >35% of all non-NONE steps indicate spam/thrashing
         is_spammed = bool(
             1 <= v < UTILITY_VERBS
             and non_none_steps >= 50
@@ -528,7 +536,7 @@ def evaluate_policy(
     split: str = "val",
     tiers: Sequence[str] = EVAL_TIER_NAMES,
     seeds_per_tier: int = 32,
-    rtt_ms: float = 185.0,
+    rtt_ms: float = 200.0,
     deterministic: bool = True,
     action_seed: int = 12345,
     num_threads: int = 8,
@@ -611,7 +619,32 @@ def evaluate_policy(
     verb_census, buried_verbs, spammed_verbs = build_verb_census(
         total_vcounts, total_vlegal, total_lsum, total_lmin, total_lgap, total_lsteps
     )
-    pointer_total = int(total_vcounts[ATTACK_SLOT_OFFSET:].sum())
+    pointer_attack_total = int(total_vcounts[ATTACK_SLOT_OFFSET:LOOT_SLOT_OFFSET].sum())
+    pointer_loot_total = int(total_vcounts[LOOT_SLOT_OFFSET:].sum())
+    equip_swaps_total = int(
+        total_vcounts[V_EQUIP_BEST_WEAPON]
+        + total_vcounts[V_EQUIP_SPEED_ITEM]
+        + total_vcounts[V_EQUIP_BEST_HEAD_ARMOR]
+        + total_vcounts[V_EQUIP_BEST_BODY_ARMOR]
+    )
+    crafts_total = int(
+        total_vcounts[V_CRAFT_TORCH]
+        + total_vcounts[V_CRAFT_ARMOR]
+        + total_vcounts[V_CRAFT_WEAPON]
+    )
+    gear_craft_loot_census = {
+        "equip_swaps": equip_swaps_total,
+        "equip_best_weapon": int(total_vcounts[V_EQUIP_BEST_WEAPON]),
+        "equip_speed_item": int(total_vcounts[V_EQUIP_SPEED_ITEM]),
+        "equip_best_head_armor": int(total_vcounts[V_EQUIP_BEST_HEAD_ARMOR]),
+        "equip_best_body_armor": int(total_vcounts[V_EQUIP_BEST_BODY_ARMOR]),
+        "crafts_total": crafts_total,
+        "craft_torch": int(total_vcounts[V_CRAFT_TORCH]),
+        "craft_armor": int(total_vcounts[V_CRAFT_ARMOR]),
+        "craft_weapon": int(total_vcounts[V_CRAFT_WEAPON]),
+        "pointer_attacks": pointer_attack_total,
+        "pointer_loot_pickups": pointer_loot_total,
+    }
 
     exported_replays: list[str] = []
     if replay_out_dir is not None and all_failures and env_factory is None:
@@ -642,11 +675,146 @@ def evaluate_policy(
         "by_species": by_species,
         "by_scenario": by_scenario,
         "verb_census": verb_census,
-        "pointer_attack_total": pointer_total,
+        "pointer_attack_total": pointer_attack_total,
+        "pointer_loot_total": pointer_loot_total,
+        "gear_craft_loot_census": gear_craft_loot_census,
         "buried_verbs": buried_verbs,
         "spammed_verbs": spammed_verbs,
         "failing_seeds": all_failures,
         "exported_replays": exported_replays,
+    }
+
+
+def run_standoff_probe(
+    model: CombatActorCritic,
+    *,
+    device: torch.device | str = "cpu",
+    steps: int = 20,
+    min_approach_dist: float = 2.0,
+) -> dict[str, Any]:
+    """Built-in 32-case standoff regression probe (`#236` / `#253`):
+    `{bishop, knight} x {12u, 16u} x {engage_target, clear_hostiles} x {+x, -x, +z, -z}` (`tgt=False`).
+    Verifies Wilson actively closes >= `min_approach_dist` or attacks within `steps` 10 Hz frames.
+    """
+    dev = torch.device(device)
+    model = model.to(dev).eval()
+    bearings: tuple[tuple[str, float, float], ...] = (
+        ("+x", 1.0, 0.0),
+        ("-x", -1.0, 0.0),
+        ("+z", 0.0, 1.0),
+        ("-z", 0.0, -1.0),
+    )
+    cases: list[dict[str, Any]] = []
+    core_pass = 0
+    eng_pass = 0
+    dir4_pass = 0
+
+    for prefab, phys_r in (("bishop", 0.5), ("knight", 0.5)):
+        for start_dist in (12.0, 16.0):
+            for mode in ("engage_target", "clear_hostiles"):
+                for bname, bx, bz in bearings:
+                    tracker = CombatFrameObsTracker()
+                    hidden = model.init_hidden(1, dev)
+                    px, pz = 0.0, 0.0
+                    mx, mz = bx * start_dist, bz * start_dist
+                    min_d = start_dist
+                    attacked = False
+                    for st in range(int(steps)):
+                        frame = {
+                            "sim_t": st * 0.1,
+                            "lc": "in_game",
+                            "world": {"shard": "surface", "phase": "day", "needs_light": False},
+                            "goal": {
+                                "mode": mode,
+                                "target_ids": ["90001"] if mode == "engage_target" else [],
+                                "allow_heal": False,
+                                "allow_craft": False,
+                                "allow_panflute": False,
+                                "preserve_backpack": True,
+                                "time_budget_rem": 180.0 - st * 0.1,
+                                "loot_mode": "none",
+                            },
+                            "p": {
+                                "x": px,
+                                "z": pz,
+                                "hp": 150.0,
+                                "hun": 150.0,
+                                "san": 200.0,
+                                "rot": 0.0,
+                                "in_light": True,
+                                "light_val": 1.0,
+                                "hands": "axe",
+                                "hands_pct": 1.0,
+                                "body": "armorwood",
+                                "body_pct": 1.0,
+                                "inv": {"free_slots": 12},
+                            },
+                            "mobs": [
+                                {
+                                    "id": "90001",
+                                    "prefab": prefab,
+                                    "x": mx,
+                                    "z": mz,
+                                    "phys_r": phys_r,
+                                    "targeting": False,
+                                    "hostile": True,
+                                    "can_see": True,
+                                    "can_attack": True,
+                                    "anim": "idle_loop",
+                                }
+                            ],
+                            "hazards": [],
+                            "loot": [],
+                        }
+                        res = tracker.extract_frame(frame)
+                        o_t = torch.from_numpy(res.obs).unsqueeze(0).to(dev)
+                        mm_t = torch.from_numpy(res.move_mask).unsqueeze(0).to(dev)
+                        vm_t = torch.from_numpy(res.verb_mask).unsqueeze(0).to(dev)
+                        m_t, v_t, hidden, _, _ = model.act_inference(
+                            o_t, mm_t, vm_t, hidden, deterministic=True
+                        )
+                        mv = int(m_t.item())
+                        vb = int(v_t.item())
+                        if ATTACK_SLOT_OFFSET <= vb < LOOT_SLOT_OFFSET:
+                            attacked = True
+                            break
+                        if 1 <= mv < MOVE_ACTIONS:
+                            ang = (mv - 1) * (math.tau / 16.0)
+                            px += math.cos(ang) * WILSON_BASE_RUN_SPEED * 0.1
+                            pz += math.sin(ang) * WILSON_BASE_RUN_SPEED * 0.1
+                        d_now = math.hypot(mx - px, mz - pz)
+                        if d_now < min_d:
+                            min_d = d_now
+                    closed = start_dist - min_d
+                    passed = bool(attacked or closed >= float(min_approach_dist))
+                    if passed:
+                        dir4_pass += 1
+                        if bname == "+x":
+                            core_pass += 1
+                            if mode == "engage_target":
+                                eng_pass += 1
+                    cases.append(
+                        {
+                            "prefab": prefab,
+                            "dist": start_dist,
+                            "mode": mode,
+                            "bearing": bname,
+                            "closed_u": round(closed, 2),
+                            "attacked": attacked,
+                            "passed": passed,
+                        }
+                    )
+
+    return {
+        "core_pass": core_pass,
+        "core_total": 8,
+        "eng_pass": eng_pass,
+        "eng_total": 4,
+        "dir4_pass": dir4_pass,
+        "dir4_total": 32,
+        "all_core_pass": core_pass == 8,
+        "all_dir4_pass": dir4_pass == 32,
+        "cases": cases,
     }
 
 
@@ -658,7 +826,7 @@ def evaluate_six_tier_balanced(
     device: torch.device | str = "cpu",
     split: str = "val",
     singles_repeats: int = 4,
-    rtt_ms: float = 185.0,
+    rtt_ms: float = 200.0,
     deterministic: bool = True,
     action_seed: int = 12345,
     num_threads: int = 8,
@@ -771,13 +939,14 @@ def evaluate_six_tier_balanced(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stratified Val/Test evaluation for combat_v1")
+    parser = argparse.ArgumentParser(description="Stratified Val/Test evaluation & Standoff Probe for combat_v2")
     parser.add_argument("--agent", required=True, help="'random', 'baseline', or path to checkpoint .pt")
     parser.add_argument("--split", default="val", choices=["val", "test"])
     parser.add_argument("--tiers", nargs="+", default=list(EVAL_TIER_NAMES), choices=list(EVAL_TIER_NAMES))
     parser.add_argument("--seeds-per-tier", type=int, default=32)
     parser.add_argument("--singles-repeats", type=int, default=None, help="Run balanced 6-tier eval with N repeats/single (e.g. 4 or 16)")
-    parser.add_argument("--rtt", type=float, default=185.0)
+    parser.add_argument("--rtt", type=float, default=200.0)
+    parser.add_argument("--standoff-probe", action="store_true", help="Also run 32-case standoff probe")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--stochastic", action="store_true")
     parser.add_argument("--save-json", type=Path, default=None)
@@ -805,6 +974,14 @@ def main() -> None:
             deterministic=not args.stochastic,
             print_tables=True,
         )
+        if args.standoff_probe and model is not None:
+            report["standoff_probe"] = run_standoff_probe(model, device=args.device)
+            sp = report["standoff_probe"]
+            print(
+                f"[STANDOFF] core={sp['core_pass']}/{sp['core_total']} "
+                f"eng={sp['eng_pass']}/{sp['eng_total']} 4dir={sp['dir4_pass']}/{sp['dir4_total']}",
+                flush=True,
+            )
         if args.save_json is not None:
             args.save_json.parent.mkdir(parents=True, exist_ok=True)
             args.save_json.write_text(json.dumps(report, indent=2), encoding="utf-8")

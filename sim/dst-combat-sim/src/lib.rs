@@ -1,11 +1,11 @@
-//! Clean-room 30 Hz general DST combat simulator (`dst-combat-sim`, frozen contract `combat_v1`).
+//! Clean-room 30 Hz general DST combat simulator (`dst-combat-sim`, frozen contract `combat_v2`).
 //!
 //! Public API:
 //! - `CombatEnv::new(bank, config, seed)` / `reset(seed)`
 //! - `step(PolicyAction)` (10 Hz = 3 ticks of 30 Hz sim with Lag-Comp-OFF FIFO RTT ring buffer)
 //! - `step_single_tick()` (exact 30 Hz discrete tick for parity & determinism tests)
-//! - `observe()` -> `[f32; 840]` (100% client-visible `combat_v1` tensor)
-//! - `action_mask()` -> `ActionMask` (`move_ok[17]`, `verb_ok[40]`)
+//! - `observe()` -> `[f32; 948]` (100% client-visible `combat_v2` tensor)
+//! - `action_mask()` -> `ActionMask` (`move_ok[17]`, `verb_ok[44]`)
 
 pub mod arena;
 pub mod baseline;
@@ -25,9 +25,9 @@ use std::sync::Arc;
 
 use arena::{dist, dist_sq, ArenaBank, ArenaState};
 use config::*;
-use hazards::{GearItem, HazardWorld, ProjectileKind};
+use hazards::{HazardWorld, ProjectileKind};
 use latency::{LatencyQueue, PolicyAction, VerbAction};
-use mobs::{apply_share_target, Mob, MobState, MobTickEvents};
+use mobs::{apply_share_target, spawn_death_loot, Mob, MobState, MobTickEvents};
 use obs::{build_action_mask, build_obs, collect_burning_mob_lights, ActionMask, ObsBuildMeta};
 use player::{CraftKind, EatKind, GroundLantern, Player, ShortActionKind, WeaponKind};
 use rng::Rng;
@@ -137,6 +137,8 @@ pub struct CombatEnv {
     pub takeovers: u32, // Strictly 0 (Truth Gate #3)
     pub cum_reward: f32,
     pub initial_hostile_hp: f32,
+    pub initial_mob_count: u16,
+    pub has_waves: bool,
     pub reward_dmg_paid: f32,
     /// CX-02: actual positive damage dealt by Wilson this policy step (never raw alive-HP delta!).
     pub step_player_dmg_dealt: f32,
@@ -153,7 +155,10 @@ impl CombatEnv {
         let mut player = Player::from_kit(&built.kit, built.player_x, built.player_z);
         player.on_web = built.arena.is_on_web(player.x, player.z);
         player.on_road = built.arena.is_on_road(player.x, player.z);
-        let hazards = HazardWorld::new();
+        let mut hazards = HazardWorld::new();
+        for &(lx, lz, item, is_urgent, is_wanted) in &built.initial_loot {
+            hazards.spawn_loot(lx, lz, item, is_urgent, is_wanted);
+        }
         let mut burn_buf = [(0.0f32, 0.0f32, 0.0f32); 16];
         let bn = collect_burning_mob_lights(&built.mobs, &mut burn_buf);
         player.update_lighting(&built.arena, &hazards, &burn_buf[..bn]);
@@ -166,6 +171,8 @@ impl CombatEnv {
             .map(|m| m.max_hp)
             .sum::<f32>()
             .max(100.0);
+        let initial_mob_count = built.mobs.len() as u16;
+        let has_waves = !built.pending_waves.is_empty();
 
         let mut env = Self {
             config,
@@ -195,6 +202,8 @@ impl CombatEnv {
             takeovers: 0,
             cum_reward: 0.0,
             initial_hostile_hp,
+            initial_mob_count,
+            has_waves,
             reward_dmg_paid: 0.0,
             step_player_dmg_dealt: 0.0,
             start_x: built.player_x,
@@ -335,8 +344,8 @@ impl CombatEnv {
         mix(p.hp.to_bits() as u64);
         mix(p.hunger.to_bits() as u64);
         mix(p.sanity.to_bits() as u64);
-        mix(p.head_durability.to_bits() as u64);
-        mix(p.body_durability.to_bits() as u64);
+        mix(p.head_durability().to_bits() as u64);
+        mix(p.body_durability().to_bits() as u64);
         mix(p.hands as u64);
         mix(p.swing_ticks as u64);
         mix(p.attack_ready_tick);
@@ -348,6 +357,8 @@ impl CombatEnv {
             mix(m.id as u64);
             mix(m.x.to_bits() as u64);
             mix(m.z.to_bits() as u64);
+            mix(m.home_x.to_bits() as u64);
+            mix(m.home_z.to_bits() as u64);
             mix(m.hp.to_bits() as u64);
             mix(m.state as u64);
             mix(m.state_ticks as u64);
@@ -356,14 +367,18 @@ impl CombatEnv {
             mix(((m.chase_active as u64) << 8) | ((m.need_rearm_chase_bc as u64) << 4) | (m.bt_visit_ticks as u64));
             mix(m.battlecry_cd.to_bits() as u64);
             mix(m.sleeper_testperiod.to_bits() as u64);
+            mix(m.last_hit_tick.unwrap_or(u64::MAX));
             mix(m.ticks_since_last_hit as u64);
             mix(m.walk_cycle_tick as u64);
+            mix(m.target_loot_id as u64);
         }
         mix(self.hazards.projectiles.len() as u64);
         mix(self.hazards.bishop_reticles.len() as u64);
         mix(self.hazards.bishop_blasts.len() as u64);
         mix(self.hazards.horn_pincers.len() as u64);
         mix(self.hazards.fires.len() as u64);
+        mix(self.hazards.loot.len() as u64);
+        mix(((self.hazards.urgent_loot_collected as u64) << 32) | (self.hazards.urgent_loot_lost as u64));
         h
     }
 
@@ -394,7 +409,7 @@ impl CombatEnv {
             };
         }
 
-        // Check legality at send time & resolve pointer `ATTACK(slot_k)` to exact client-visible GUID!
+        // Check legality at send time & resolve pointer `ATTACK(slot_k)` / `PICKUP_LOOT(slot_j)` to exact GUID!
         let pre_mask = self.action_mask();
         let mv_idx = action.move_dir as usize;
         let vb_idx = action.verb as usize;
@@ -410,11 +425,20 @@ impl CombatEnv {
             if action.target_guid == 0 {
                 action.target_guid = self.last_obs_meta.slot_guids[slot];
             }
+        } else if let Some(slot) = action.verb.loot_slot() {
+            if action.target_guid == 0 {
+                action.target_guid = self.last_obs_meta.loot_guids[slot];
+            }
         }
 
         let prev_hp = self.player.hp;
         let prev_dmg_taken = self.player.total_dmg_taken;
+        let prev_hits_taken = self.player.hits_taken;
+        let prev_armor_breaks = self.player.armor_breaks;
         let prev_kills = self.kills;
+        let prev_urgent_collected = self.hazards.urgent_loot_collected;
+        let prev_wanted_collected = self.hazards.wanted_loot_collected;
+        let prev_urgent_lost = self.hazards.urgent_loot_lost;
         let prev_escape_d = if self.goal.has_flee_bearing {
             (self.player.x - self.start_x) * self.goal.flee_dx
                 + (self.player.z - self.start_z) * self.goal.flee_dz
@@ -433,9 +457,8 @@ impl CombatEnv {
             self.step_single_tick();
         }
 
-        // Outcome-dominant reward with anti-reward-hacking dense shaping (`hp_heal <= 0.9 * hp_loss`)
-        // CX-02: accumulate damage reward strictly from actual positive player damage receipts
-        // (NEVER raw alive-HP delta, which falsely paid +3.50 on slurper head-attachment!).
+        // `combat_v2` anti-face-tanking convex hit penalty & loot/armor shaping (`hp_heal <= 0.9 * hp_loss`)
+        let small_kiteable = self.initial_mob_count <= 2 && !self.has_waves;
         let mut dense = -0.001f32;
         let dmg_dealt = self.step_player_dmg_dealt.max(0.0);
         if dmg_dealt > 0.0 && self.goal.mode != GoalMode::EvadeAndEscape {
@@ -449,7 +472,33 @@ impl CombatEnv {
         }
         let dmg_loss = (self.player.total_dmg_taken - prev_dmg_taken).max(0.0);
         if dmg_loss > 0.0 {
-            dense -= 0.025 * dmg_loss; // -0.5 for 20 HP hit
+            dense -= 0.025 * dmg_loss;
+        }
+        // Convex per-hit penalty on kiteable 1-2 mob encounters (`-1.2, -2.5, -4.5+`); linear `-0.9` on dense waves
+        if self.player.hits_taken > prev_hits_taken {
+            for h in (prev_hits_taken + 1)..=self.player.hits_taken {
+                if small_kiteable {
+                    dense -= match h {
+                        1 => 1.2,
+                        2 => 2.5,
+                        _ => 4.5,
+                    };
+                } else {
+                    dense -= 0.9;
+                }
+            }
+        }
+        if self.player.armor_breaks > prev_armor_breaks {
+            dense -= 3.0 * ((self.player.armor_breaks - prev_armor_breaks) as f32);
+        }
+        if self.hazards.urgent_loot_collected > prev_urgent_collected {
+            dense += 3.0 * ((self.hazards.urgent_loot_collected - prev_urgent_collected) as f32);
+        }
+        if self.hazards.wanted_loot_collected > prev_wanted_collected {
+            dense += 1.0 * ((self.hazards.wanted_loot_collected - prev_wanted_collected) as f32);
+        }
+        if self.hazards.urgent_loot_lost > prev_urgent_lost {
+            dense -= 5.0 * ((self.hazards.urgent_loot_lost - prev_urgent_lost) as f32);
         }
         let hp_heal = (self.player.hp - prev_hp).max(0.0);
         if hp_heal > 0.0 {
@@ -491,13 +540,22 @@ impl CombatEnv {
     fn terminal_reward(&self) -> f32 {
         match self.outcome {
             Outcome::Won | Outcome::Escaped => {
-                // Bonus for clean low-hit victory
-                let low_hit_bonus = if self.player.hits_taken == 0 {
-                    2.0
-                } else if self.player.hits_taken == 1 {
-                    1.0
+                let small_kiteable = self.initial_mob_count <= 2 && !self.has_waves;
+                let low_hit_bonus = if small_kiteable {
+                    match self.player.hits_taken {
+                        0 => 24.0,
+                        1 => 12.0,
+                        2 => 4.0,
+                        _ => 0.0,
+                    }
                 } else {
-                    0.0
+                    match self.player.hits_taken {
+                        0 => 12.0,
+                        1 => 8.0,
+                        2 => 5.0,
+                        3 => 2.5,
+                        _ => 0.0,
+                    }
                 };
                 10.0 + low_hit_bonus
             }
@@ -551,7 +609,7 @@ impl CombatEnv {
                             | ShortActionKind::PickupLantern
                             | ShortActionKind::RefuelLantern
                             | ShortActionKind::PickupTorch { .. }
-                            | ShortActionKind::PickupGroundGear { .. }
+                            | ShortActionKind::PickupLoot { .. }
                     )
                 ) {
                     // Server DoDirectWalking clears buffered doshortaction while staying busy to F6
@@ -606,135 +664,75 @@ impl CombatEnv {
             }
             self.pending_interact = None;
             let d = dist(self.player.x, self.player.z, m.x, m.z);
-            let reach = WILSON_BASE_ATTACK_RANGE + m.phys_radius();
+            let reach = self.player.eq_weapon_range() + m.phys_radius();
             let (mx, mz) = (m.x, m.z);
             let void_ok = melee_void_ok(&self.arena, self.player.x, self.player.z, mx, mz);
             if self.player.swing_active {
-                // One-shot `chainattack_cb` queued continuation (does NOT set auto-loop `pending_attack_guid`!)
                 self.pending_attack_guid = 0;
                 self.player.chain_armed = true;
                 self.player.next_swing_target_guid = target_guid;
             } else if d <= reach && void_ok && self.player.can_attack_now(self.tick) {
-                // CX-01: consume attack intent immediately upon starting swing — NEVER auto-loop!
                 self.pending_attack_guid = 0;
                 self.player.start_swing(self.tick, target_guid, mx, mz);
             } else {
-                // Approach target until inside melee reach with clear 1.0u void probe (consumed on swing start!)
                 self.pending_attack_guid = target_guid;
                 self.player.moving = d > reach || !void_ok;
             }
             return;
         }
 
-        // Utility verbs `1..=23` — CX-01: ANY equipment swap or utility action clears `pending_attack_guid`
+        // Pointer `PICKUP_LOOT(slot_j)` (`36..=43`) — auto-approach `<= 8.0u` to `<= 1.6u` then `6t` `doshortaction`!
+        if cmd.verb.is_pickup_loot() {
+            if self.player.swing_active {
+                return;
+            }
+            let target_guid = cmd.target_guid;
+            let Some((gx, gz)) = self
+                .hazards
+                .peek_loot_by_id(target_guid, self.player.x, self.player.z, LOOT_INTERACT_RANGE)
+                .filter(|g| {
+                    self.player.can_pickup_loot(g)
+                        && self.player.can_see_point(&self.arena, &self.hazards, burning_lights, g.x, g.z)
+                })
+                .map(|g| (g.x, g.z))
+            else {
+                return;
+            };
+            self.pending_attack_guid = 0;
+            self.player.chain_armed = false;
+            self.player.next_swing_target_guid = 0;
+            let kind = ShortActionKind::PickupLoot { target_id: target_guid };
+            if dist(self.player.x, self.player.z, gx, gz) <= 1.6 {
+                self.start_short_action(kind, SHORT_ACTION_TICKS);
+            } else {
+                self.pending_interact = Some((kind, gx, gz));
+                self.player.moving = true;
+            }
+            return;
+        }
+
+        // Utility verbs `1..=19` — CX-01: ANY equipment swap or utility action clears `pending_attack_guid`
         // and `chain_armed` so stationary swaps NEVER refund CD into an unsolicited swing!
         self.pending_attack_guid = 0;
         self.pending_interact = None;
         self.player.chain_armed = false;
         self.player.next_swing_target_guid = 0;
         match cmd.verb {
-            VerbAction::EquipHambat => {
-                if self.player.has_hambat && self.player.hands != WeaponKind::Hambat {
-                    let was_empty = self.player.hands == WeaponKind::None;
-                    self.player.exit_swing();
-                    self.player.hands = WeaponKind::Hambat;
-                    if was_empty {
-                        self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
-                    }
-                }
+            VerbAction::EquipBestWeapon => {
+                let _ = self.player.equip_best_weapon();
             }
-            VerbAction::EquipSpear => {
-                if self.player.has_spear() && self.player.hands != WeaponKind::Spear {
-                    let was_empty = self.player.hands == WeaponKind::None;
-                    self.player.exit_swing();
-                    self.player.hands = WeaponKind::Spear;
-                    if was_empty {
-                        self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
-                    }
-                }
+            VerbAction::EquipSpeedItem => {
+                let _ = self.player.equip_speed_item();
             }
-            VerbAction::EquipAxe => {
-                if self.player.has_axe_any()
-                    && !matches!(self.player.hands, WeaponKind::Axe | WeaponKind::GoldenAxe)
-                {
-                    let was_empty = self.player.hands == WeaponKind::None;
-                    self.player.exit_swing();
-                    if self.player.golden_axe_uses > 0.0 {
-                        self.player.hands = WeaponKind::GoldenAxe;
-                    } else {
-                        if self.player.axe_uses <= 0.0 && self.player.spare_axes > 0 {
-                            self.player.spare_axes -= 1;
-                            self.player.axe_uses = AXE_USES;
-                        }
-                        self.player.hands = WeaponKind::Axe;
-                    }
-                    if was_empty {
-                        self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
-                    }
-                }
+            VerbAction::EquipBestHeadArmor => {
+                let _ = self.player.equip_best_head_armor();
             }
-            VerbAction::EquipPickaxe => {
-                if self.player.has_pickaxe_any()
-                    && !matches!(self.player.hands, WeaponKind::Pickaxe | WeaponKind::GoldenPickaxe)
-                {
-                    let was_empty = self.player.hands == WeaponKind::None;
-                    self.player.exit_swing();
-                    if self.player.golden_pickaxe_uses > 0.0 {
-                        self.player.hands = WeaponKind::GoldenPickaxe;
-                    } else {
-                        self.player.hands = WeaponKind::Pickaxe;
-                    }
-                    if was_empty {
-                        self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
-                    }
-                }
-            }
-            VerbAction::UnequipHands => {
-                if self.player.hands != WeaponKind::None && self.player.inv_free_slots > 0 {
-                    self.player.exit_swing();
-                    self.player.hands = WeaponKind::None;
-                    self.player.inv_free_slots = self.player.inv_free_slots.saturating_sub(1);
-                }
-            }
-            VerbAction::EquipFootballhat => {
-                // CX-10b: preserve exact durability when swapping hats (never conjure 100% durability!)
-                if !self.player.slurper_on_head
-                    && self.player.spare_hats > 0
-                    && (self.player.head_durability <= 0.0 || self.player.head_pct() < 0.25)
-                {
-                    self.player.exit_swing();
-                    if let Some(new_dur) = self.player.pop_best_spare_hat() {
-                        let old_dur = self.player.head_durability;
-                        self.player.head_durability = new_dur;
-                        if old_dur > 0.0 {
-                            self.player.push_spare_hat(old_dur);
-                        }
-                    }
-                }
-            }
-            VerbAction::EquipArmorwood => {
-                // CX-10b: preserve exact durability when swapping armorwood!
-                if self.player.spare_armorwood > 0
-                    && (self.player.body_durability <= 0.0 || self.player.body_pct() < 0.25)
-                {
-                    self.player.exit_swing();
-                    if self.player.wearing_backpack {
-                        self.player.wearing_backpack = false;
-                        self.hazards
-                            .spawn_dropped_gear(self.player.x, self.player.z, GearItem::Backpack);
-                    }
-                    if let Some(new_dur) = self.player.pop_best_spare_armorwood() {
-                        let old_dur = self.player.body_durability;
-                        self.player.body_durability = new_dur;
-                        if old_dur > 0.0 {
-                            self.player.push_spare_armorwood(old_dur);
-                        }
-                    }
-                }
+            VerbAction::EquipBestBodyArmor => {
+                let _ = self
+                    .player
+                    .equip_best_body_armor(self.goal.preserve_backpack, &mut self.hazards);
             }
             VerbAction::DetachHead => {
-                // `0t` instant `UNEQUIP` ejects attached slurper live onto ground, preserving exact ID/HP
-                // and real-time remaining CD from absolute `slurper_atk_ready_tick` (`CX-02` / `rev 5`)!
                 if self.player.slurper_on_head {
                     self.player.exit_swing();
                     self.player.slurper_on_head = false;
@@ -769,22 +767,6 @@ impl CombatEnv {
                         m.atk_cd_ticks = rem_cd_ticks;
                         m.atk_cd = (rem_cd_ticks as f32) * DT;
                         self.mobs.push(m);
-                    }
-                }
-            }
-            VerbAction::PickupGroundGear => {
-                // CX-10e: bind exact ground item GUID and approach to `<= 1.6u` before `6t` `doshortaction`!
-                if !self.player.swing_active {
-                    if let Some((gid, gx, gz)) =
-                        self.hazards.nearest_gear(self.player.x, self.player.z, INTERACT_RANGE)
-                    {
-                        let kind = ShortActionKind::PickupGroundGear { target_id: gid };
-                        if dist(self.player.x, self.player.z, gx, gz) <= 1.6 {
-                            self.start_short_action(kind, SHORT_ACTION_TICKS);
-                        } else {
-                            self.pending_interact = Some((kind, gx, gz));
-                            self.player.moving = true;
-                        }
                     }
                 }
             }
@@ -929,28 +911,22 @@ impl CombatEnv {
                     self.player.craft_ticks = CRAFT_TICKS;
                 }
             }
-            VerbAction::CraftFootballhat => {
-                if !self.player.swing_active && self.goal.allow_incombat_craft && self.player.can_craft_hat() {
-                    self.stop_for_channel();
-                    let kind = if self.player.rope_cnt >= 1 {
-                        CraftKind::Footballhat
-                    } else {
-                        CraftKind::RopeForHat
-                    };
-                    self.player.craft_kind = Some(kind);
-                    self.player.craft_ticks = CRAFT_TICKS;
+            VerbAction::CraftArmor => {
+                if !self.player.swing_active && self.goal.allow_incombat_craft {
+                    if let Some(kind) = self.player.select_craft_armor(self.goal.preserve_backpack) {
+                        self.stop_for_channel();
+                        self.player.craft_kind = Some(kind);
+                        self.player.craft_ticks = CRAFT_TICKS;
+                    }
                 }
             }
-            VerbAction::CraftArmorwood => {
-                if !self.player.swing_active && self.goal.allow_incombat_craft && self.player.can_craft_armorwood() {
-                    self.stop_for_channel();
-                    let kind = if self.player.rope_cnt >= 2 {
-                        CraftKind::Armorwood
-                    } else {
-                        CraftKind::RopeForArmorwood
-                    };
-                    self.player.craft_kind = Some(kind);
-                    self.player.craft_ticks = CRAFT_TICKS;
+            VerbAction::CraftWeapon => {
+                if !self.player.swing_active && self.goal.allow_incombat_craft {
+                    if let Some(kind) = self.player.select_craft_weapon() {
+                        self.stop_for_channel();
+                        self.player.craft_kind = Some(kind);
+                        self.player.craft_ticks = CRAFT_TICKS;
+                    }
                 }
             }
             _ => {}
@@ -1015,31 +991,43 @@ impl CombatEnv {
 
         if !self.player.dead && !self.player.is_move_locked() && !self.player.swing_active {
             if let Some((ikind, ix, iz)) = self.pending_interact {
-                // CX-10e: approach bound pickup target until `<= 1.6u`, then begin `6t` `doshortaction`
-                let d = dist(self.player.x, self.player.z, ix, iz);
-                if d <= 1.6 {
+                // Cancel loot approach cleanly if a mob ate/stole the loot before Wilson arrived!
+                let loot_still_alive = match ikind {
+                    ShortActionKind::PickupLoot { target_id } => {
+                        self.hazards.find_loot_pos(target_id).is_some()
+                    }
+                    _ => true,
+                };
+                if !loot_still_alive {
                     self.pending_interact = None;
-                    self.start_short_action(ikind, SHORT_ACTION_TICKS);
+                    self.player.moving = false;
                 } else {
-                    let spd = self.player.move_speed();
-                    let dx = ix - self.player.x;
-                    let dz = iz - self.player.z;
-                    let len = d.max(1e-4);
-                    self.player.rot_rad = dz.atan2(dx);
-                    let step = (spd * DT).min(d);
-                    let nx = self.player.x + (dx / len) * step;
-                    let nz = self.player.z + (dz / len) * step;
-                    let (rx, rz) = self.arena.resolve_move(
-                        self.player.x,
-                        self.player.z,
-                        nx,
-                        nz,
-                        WILSON_PHYSICS_RADIUS,
-                        false,
-                    );
-                    self.player.x = rx;
-                    self.player.z = rz;
-                    self.player.moving = true;
+                    // CX-10e: approach bound pickup target until `<= 1.6u`, then begin `6t` `doshortaction`
+                    let d = dist(self.player.x, self.player.z, ix, iz);
+                    if d <= 1.6 {
+                        self.pending_interact = None;
+                        self.start_short_action(ikind, SHORT_ACTION_TICKS);
+                    } else {
+                        let spd = self.player.move_speed();
+                        let dx = ix - self.player.x;
+                        let dz = iz - self.player.z;
+                        let len = d.max(1e-4);
+                        self.player.rot_rad = dz.atan2(dx);
+                        let step = (spd * DT).min(d);
+                        let nx = self.player.x + (dx / len) * step;
+                        let nz = self.player.z + (dz / len) * step;
+                        let (rx, rz) = self.arena.resolve_move(
+                            self.player.x,
+                            self.player.z,
+                            nx,
+                            nz,
+                            WILSON_PHYSICS_RADIUS,
+                            false,
+                        );
+                        self.player.x = rx;
+                        self.player.z = rz;
+                        self.player.moving = true;
+                    }
                 }
             } else if self.pending_attack_guid != 0 {
                 if let Some((mx, mz, mr)) = self
@@ -1240,22 +1228,22 @@ impl CombatEnv {
                             }
                         }
                     }
-                    ShortActionKind::PickupGroundGear { target_id } => {
+                    ShortActionKind::PickupLoot { target_id } => {
                         self.player.short_action = None;
-                        if let Some(peek_item) = self.hazards.peek_gear_by_id(
+                        if let Some(peek_loot) = self.hazards.peek_loot_by_id(
                             target_id,
                             self.player.x,
                             self.player.z,
-                            INTERACT_RANGE + 0.5,
+                            LOOT_INTERACT_RANGE + 0.5,
                         ) {
-                            if self.player.can_pickup_gear(&peek_item) {
-                                if let Some(item) = self.hazards.take_gear_by_id(
+                            if self.player.can_pickup_loot(peek_loot) {
+                                if let Some(loot) = self.hazards.take_loot_by_id(
                                     target_id,
                                     self.player.x,
                                     self.player.z,
-                                    INTERACT_RANGE + 0.5,
+                                    LOOT_INTERACT_RANGE + 0.5,
                                 ) {
-                                    self.player.pickup_gear_item(item, &mut self.hazards);
+                                    self.player.pickup_loot_item(loot.item, &mut self.hazards);
                                 }
                             }
                         }
@@ -1615,6 +1603,11 @@ impl CombatEnv {
         if dmg > 0.0 {
             self.hits_landed = self.hits_landed.saturating_add(1);
             self.step_player_dmg_dealt += dmg;
+            if self.player.hands == WeaponKind::BatBat {
+                self.player.hp = (self.player.hp + BATBAT_HEAL_ON_HIT).min(WILSON_MAX_HP);
+                self.player.sanity = (self.player.sanity - BATBAT_SANITY_COST_ON_HIT).max(0.0);
+                self.player.sync_insanity();
+            }
             let _ = self.player.consume_weapon_hit();
             self.step_hit_receipts.push(HitReceipt {
                 kind: "mob_hit",
@@ -1646,6 +1639,16 @@ impl CombatEnv {
         } else if sp == SpeciesId::Icehound {
             self.apply_icehound_cold_blast(mx, mz);
         }
+        spawn_death_loot(
+            sp,
+            mx,
+            mz,
+            self.goal.loot_mode_urgent,
+            self.goal.loot_mode_wanted,
+            &self.arena,
+            &mut self.hazards,
+            &mut self.rng,
+        );
     }
 
     fn compute_mob_sanity_aura(&self) -> f32 {
@@ -1946,10 +1949,12 @@ impl CombatEnv {
         }
         self.hazards.debris.retain(|d| d.alive);
 
-        // 7. Ground torches & dropped gear ages
+        // 7. Ground torches & ground loot ages
         self.hazards.tick_torches(&self.arena);
-        for g in &mut self.hazards.dropped_gear {
-            g.age_secs += DT;
+        for g in &mut self.hazards.loot {
+            if g.alive {
+                g.age_secs += DT;
+            }
         }
     }
 
@@ -2100,6 +2105,21 @@ impl CombatEnv {
         }
         let no_waves = self.pending_waves.is_empty();
         let no_imminent_hazard = !self.has_imminent_lethal_hazard();
+        let urgent_loot_done = !self.goal.loot_mode_urgent
+            || !self.hazards.loot.iter().any(|g| {
+                g.alive
+                    && g.is_urgent
+                    && !self.hazards.is_in_fire_danger(g.x, g.z)
+                    && self.player.can_pickup_loot(g)
+            });
+        let wanted_loot_done = !self.goal.loot_mode_wanted
+            || !self.hazards.loot.iter().any(|g| {
+                g.alive
+                    && (g.is_urgent || g.is_wanted)
+                    && !self.hazards.is_in_fire_danger(g.x, g.z)
+                    && self.player.can_pickup_loot(g)
+            });
+        let loot_done = urgent_loot_done && wanted_loot_done;
         match self.goal.mode {
             GoalMode::EngageTarget => {
                 // CX-02 / CX-25 (`rev 5`) / `rev 6`: attached slurper (goal OR non-goal!) MUST NOT
@@ -2117,6 +2137,7 @@ impl CombatEnv {
                     && !self.player.slurper_on_head
                     && no_waves
                     && no_imminent_hazard
+                    && loot_done
                 {
                     self.done = true;
                     self.outcome = Outcome::Won;
@@ -2125,7 +2146,7 @@ impl CombatEnv {
             }
             GoalMode::ClearHostiles => {
                 let any_alive = self.mobs.iter().any(|m| m.alive()) || self.player.slurper_on_head;
-                if !any_alive && no_waves && no_imminent_hazard {
+                if !any_alive && no_waves && no_imminent_hazard && loot_done {
                     self.done = true;
                     self.outcome = Outcome::Won;
                     return;

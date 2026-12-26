@@ -160,6 +160,15 @@ export class SurvivalTasks {
     if (Array.isArray(receipt.kills_observed) && receipt.kills_observed.length) {
       job.memory.combat_rl_kills = [...(job.memory.combat_rl_kills ?? []), ...receipt.kills_observed].slice(-32);
     }
+    if (Array.isArray(receipt.loot_collected) && receipt.loot_collected.length) {
+      job.memory.combat_rl_loot = [...(job.memory.combat_rl_loot ?? []), ...receipt.loot_collected].slice(-32);
+    }
+    if (Array.isArray(receipt.remaining_wanted_loot)) {
+      job.memory.remaining_wanted_loot = receipt.remaining_wanted_loot.slice(-16);
+    }
+    if (Array.isArray(receipt.crafts_performed) && receipt.crafts_performed.length) {
+      job.memory.combat_rl_crafts = [...(job.memory.combat_rl_crafts ?? []), ...receipt.crafts_performed].slice(-16);
+    }
     this.bridge.trace({ event: 'task_combat_rl_receipt', task_id: job.id, receipt });
   }
 
@@ -455,6 +464,10 @@ export class SurvivalTasks {
         mode: plan.combat_mode.mode,
         target_ids: plan.combat_mode.target_ids,
         flee_bearing: plan.combat_mode.flee_bearing,
+        ...(plan.combat_mode.loot_mode !== undefined ? { loot_mode: plan.combat_mode.loot_mode } : {}),
+        ...(plan.combat_mode.want_loot_urgent !== undefined ? { want_loot_urgent: plan.combat_mode.want_loot_urgent } : {}),
+        ...(plan.combat_mode.want_loot_optional !== undefined ? { want_loot_optional: plan.combat_mode.want_loot_optional } : {}),
+        ...(plan.combat_mode.max_hits_abort !== undefined ? { max_hits_abort: plan.combat_mode.max_hits_abort } : {}),
       });
     } else if (plan.command) {
       const cmdArgs = (job.memory.combat_backend === 'rl' && plan.command.verb === 'attack' && plan.combat_mode)
@@ -462,6 +475,10 @@ export class SurvivalTasks {
             ...plan.command.args,
             mode: plan.combat_mode.mode,
             ...(Array.isArray(plan.combat_mode.target_ids) ? { target_ids: plan.combat_mode.target_ids } : {}),
+            ...(plan.combat_mode.loot_mode !== undefined ? { loot_mode: plan.combat_mode.loot_mode } : {}),
+            ...(plan.combat_mode.want_loot_urgent !== undefined ? { want_loot_urgent: plan.combat_mode.want_loot_urgent } : {}),
+            ...(plan.combat_mode.want_loot_optional !== undefined ? { want_loot_optional: plan.combat_mode.want_loot_optional } : {}),
+            ...(plan.combat_mode.max_hits_abort !== undefined ? { max_hits_abort: plan.combat_mode.max_hits_abort } : {}),
           }
         : plan.command.args;
       const action = b.command(plan.command.verb, cmdArgs, { taskId: job.id });

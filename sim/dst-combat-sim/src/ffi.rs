@@ -98,6 +98,8 @@ impl EnvSlot {
             let mut rec_act = act;
             if let Some(sl) = rec_act.verb.pointer_slot() {
                 rec_act.target_guid = self.env.last_obs_meta.slot_guids[sl];
+            } else if let Some(sl) = rec_act.verb.loot_slot() {
+                rec_act.target_guid = self.env.last_obs_meta.loot_guids[sl];
             }
             rep.capture_frame(&self.env, rec_act, res.reward);
             if res.done {

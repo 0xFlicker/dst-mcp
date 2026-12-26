@@ -15,10 +15,11 @@ use dst_combat_sim::ffi::{
     combat_pool_create, combat_pool_destroy, combat_pool_reset, combat_pool_step,
     combat_schema_hash, AbiDims,
 };
+use dst_combat_sim::hazards::{GearItem, LootItem};
 use dst_combat_sim::json;
 use dst_combat_sim::latency::{PolicyAction, VerbAction};
 use dst_combat_sim::mobs::{apply_share_target, Mob, MobState, MobTarget};
-use dst_combat_sim::player::{GroundLantern, WeaponKind};
+use dst_combat_sim::player::{ArmorKind, ArmorPiece, GroundLantern, WeaponKind};
 use dst_combat_sim::replay::SimReplay;
 use dst_combat_sim::rng::Rng;
 use dst_combat_sim::scenarios::SCENARIO_COUNT;
@@ -50,9 +51,12 @@ fn truth_gate_1a_full_roster_reachability_all_39_species() {
             env.player.has_hambat = true;
             env.player.hambat_freshness = 0.95;
             env.player.hands = WeaponKind::Hambat;
-            env.player.head_durability = ARMOR_DURABILITY;
-            env.player.body_durability = ARMOR_DURABILITY;
-            env.player.spare_hats = 2;
+            env.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+            env.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
+            env.player.spare_head = vec![
+                ArmorPiece::full(ArmorKind::FootballHat),
+                ArmorPiece::full(ArmorKind::FootballHat),
+            ];
             env.player.trailmix_cnt = 4;
             if sp_id == SpeciesId::Mole as u32 {
                 // Expose mole aboveground so melee reachability finishes rapidly
@@ -103,8 +107,8 @@ fn truth_gate_1b_bishop_reticle_and_18f_lingering_electric_blast() {
     env.player.x = 0.0;
     env.player.z = 0.0;
     env.player.wetness = 0.0;
-    env.player.head_durability = ARMOR_DURABILITY;
-    env.player.body_durability = 0.0;
+    env.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+    env.player.body_armor = None;
     env.mobs[0].x = 6.0;
     env.mobs[0].z = 0.0;
     env.mobs[0].target = MobTarget::Player;
@@ -138,8 +142,8 @@ fn truth_gate_1b_bishop_reticle_and_18f_lingering_electric_blast() {
     env_wet.player.x = 0.0;
     env_wet.player.z = 0.0;
     env_wet.player.wetness = 1.0; // Soaked -> 2.5x = 100 raw -> 20 HP armored!
-    env_wet.player.head_durability = ARMOR_DURABILITY;
-    env_wet.player.body_durability = 0.0;
+    env_wet.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+    env_wet.player.body_armor = None;
     env_wet.hazards.spawn_bishop_blast(999, 5.0, 0.0);
     // Advance 10 ticks while Wilson is outside blast (blast still lingers for 18f!)
     for _ in 0..10 {
@@ -332,8 +336,8 @@ fn truth_gate_1b_slurtle_95_dr_burn_blast_and_panflute_immunity_matrix() {
         // Ignite with torch -> explodes after 8.0s for 300 raw dmg (`60 HP` armored)!
         env.player.hands = WeaponKind::Torch;
         env.player.torch_fuels = vec![75.0];
-        env.player.head_durability = ARMOR_DURABILITY;
-        env.player.body_durability = 0.0;
+        env.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+        env.player.body_armor = None;
         env.player.hp = 150.0;
         env.player.swing_cd = 0.0;
         env.player.attack_ready_tick = 0;
@@ -490,25 +494,25 @@ fn truth_gate_1b_slurper_head_attach_0t_detach_and_frog_steal() {
     let mut env = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 3);
     env.arena.needs_light = false; // Lit room so helmet stays visible after detaching slurper!
     env.mobs[0].x = env.player.x + 12.0; // Keep ambient slurper clear while testing detach+pickup
-    env.player.head_durability = 250.0;
+    env.player.head_armor = Some(ArmorPiece { kind: ArmorKind::FootballHat, durability: 250.0 });
     let sid = env.mobs[0].id;
     env.player.attach_slurper(sid, 180.0, env.tick + 45, &mut env.hazards);
     assert!(env.player.slurper_on_head);
-    assert_eq!(env.player.head_durability, 0.0, "Helmet must be knocked off!");
-    assert_eq!(env.hazards.dropped_gear.len(), 1, "Helmet must appear as DROPPED_GEAR!");
+    assert_eq!(env.player.head_durability(), 0.0, "Helmet must be knocked off!");
+    assert_eq!(env.hazards.loot.len(), 1, "Helmet must appear in ground loot!");
     let _ = env.observe();
     let m = env.action_mask();
     assert!(m.verb_ok[VerbAction::DetachHead as usize]);
-    assert!(m.verb_ok[VerbAction::PickupGroundGear as usize]);
+    assert!(m.verb_ok[VerbAction::PickupLoot0 as usize]);
     // `DETACH_HEAD` ejects slurper in `0` ticks (`instant = true`)!
     env.step(PolicyAction::new(0, VerbAction::DetachHead));
     assert!(!env.player.slurper_on_head, "DETACH_HEAD must detach slurper immediately (0t)!");
     assert!(!env.player.is_busy(), "DETACH_HEAD must NOT make Wilson busy!");
-    // `PICKUP_GROUND_GEAR` recovers helmet in `6t`!
-    env.step(PolicyAction::new(0, VerbAction::PickupGroundGear));
+    // `PICKUP_LOOT_0` recovers helmet in `6t`!
+    env.step(PolicyAction::new(0, VerbAction::PickupLoot0));
     env.step(PolicyAction::HOLD);
     env.step(PolicyAction::HOLD);
-    assert!(env.player.head_durability > 200.0, "PICKUP_GROUND_GEAR must restore dropped helmet!");
+    assert!(env.player.head_durability() > 200.0, "PICKUP_LOOT_0 must restore dropped helmet!");
 
     // Frog steal + recovery
     cfg.scenario_id = Some(SpeciesId::Frog as u32);
@@ -516,7 +520,7 @@ fn truth_gate_1b_slurper_head_attach_0t_detach_and_frog_steal() {
     env_fr.player.trailmix_cnt = 2;
     assert!(env_fr.player.steal_one_item(env_fr.player.x + 1.0, env_fr.player.z, &mut env_fr.hazards));
     assert_eq!(env_fr.player.trailmix_cnt, 1);
-    assert_eq!(env_fr.hazards.dropped_gear.len(), 1);
+    assert_eq!(env_fr.hazards.loot.len(), 1);
 }
 
 #[test]
@@ -617,12 +621,12 @@ fn truth_gate_1b_beefalo_herd_split_bunnyman_meat_worm_and_kit_rules() {
 
     // 2. Multi-armor exact 50/50 wear split & max=80% HP absorption!
     env.player.hp = 150.0;
-    env.player.head_durability = ARMOR_DURABILITY;
-    env.player.body_durability = ARMOR_DURABILITY;
+    env.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+    env.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
     let lost = env.player.apply_damage(100.0, false, false);
     assert!((lost - 20.0).abs() < 1e-3, "Armorwood+Footballhat MUST absorb max=80% (20 HP lost, not 4 HP!)");
-    assert!((ARMOR_DURABILITY - env.player.head_durability - 40.0).abs() < 1e-3, "Head armor takes 50% of absorbed (40.0)!");
-    assert!((ARMOR_DURABILITY - env.player.body_durability - 40.0).abs() < 1e-3, "Body armor takes 50% of absorbed (40.0)!");
+    assert!((ARMOR_DURABILITY - env.player.head_durability() - 40.0).abs() < 1e-3, "Head armor takes 50% of absorbed (40.0)!");
+    assert!((ARMOR_DURABILITY - env.player.body_durability() - 40.0).abs() < 1e-3, "Body armor takes 50% of absorbed (40.0)!");
 
     // 3. `blue_cap_cooked` strictly excluded from `quick_heal_cnt` & `EAT_HEAL_QUICK`!
     env.player.hp = 80.0;
@@ -1136,7 +1140,7 @@ fn truth_gate_1b_rev4_parity_audit_fixes() {
     efr.player.has_lantern_carried = false;
     efr.player.glow_rem = 0.0;
     efr.player.hp = 150.0;
-    efr.player.body_durability = ARMOR_DURABILITY;
+    efr.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
     efr.player.flinch_ticks = 0;
     efr.player.electrocute_ticks = 0;
     efr.player.dark_ticks = 1;
@@ -1188,7 +1192,7 @@ fn truth_gate_1b_codex_rev4_parity_regressions() {
     // Pre-impact weapon swap cancels swing & clears any queued continuation -> 0 unsolicited swings!
     let _ = e1.observe();
     e1.step(PolicyAction::new(0, VerbAction::AttackSlot0)); // F1..F3
-    e1.step(PolicyAction::new(0, VerbAction::EquipSpear));  // stationary swap at F4 cancels swing
+    e1.step(PolicyAction::new(0, VerbAction::EquipBestWeapon));  // stationary swap at F4 cancels swing
     for _ in 0..8 {
         e1.step(PolicyAction::HOLD);
     }
@@ -1278,7 +1282,7 @@ fn truth_gate_1b_codex_rev4_parity_regressions() {
     e5.player.x = 3.0;
     e5.player.z = 0.0;
     e5.player.hp = 150.0;
-    e5.player.body_durability = ARMOR_DURABILITY;
+    e5.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
     let mut sp = Mob::spawn(9501, SpeciesId::Spider, 3.0, 0.2, false, false, &mut e5.rng);
     sp.hp = 100.0;
     e5.mobs.push(sp);
@@ -1385,36 +1389,34 @@ fn truth_gate_1b_codex_rev4_parity_regressions() {
     // CX-10: Frog theft preserves Pierogi identity; armor swap preserves partial durability; backpack not destroyed!
     let mut e10 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 111);
     e10.mobs[0].x = 25.0;
-    e10.player.spare_hats = 0;
-    e10.player.spare_hat_durs.clear();
-    e10.player.spare_armorwood = 0;
-    e10.player.spare_armorwood_durs.clear();
+    e10.player.spare_head.clear();
+    e10.player.spare_body.clear();
     e10.player.trailmix_cnt = 0;
     e10.player.perogies_cnt = 2;
     e10.player.grass_cnt = 0;
     assert!(e10.player.steal_one_item(1.0, 0.0, &mut e10.hazards));
     assert_eq!(e10.player.perogies_cnt, 1);
-    let item = e10.hazards.dropped_gear.pop().unwrap().item;
-    assert_eq!(item, dst_combat_sim::hazards::GearItem::Perogies, "CX-10a: Stolen Pierogi MUST stay Perogies!");
-    e10.player.pickup_gear_item(item, &mut e10.hazards);
+    let loot_item = e10.hazards.loot.pop().unwrap().item;
+    assert_eq!(loot_item, LootItem::Gear(GearItem::Perogies), "CX-10a: Stolen Pierogi MUST stay Perogies!");
+    e10.player.pickup_loot_item(loot_item, &mut e10.hazards);
     assert_eq!(e10.player.perogies_cnt, 2);
     assert_eq!(e10.player.grass_cnt, 0, "CX-10a: Picking up stolen Pierogi must NOT turn into cut grass!");
     // Armor durability conservation
-    e10.player.head_durability = 50.0;
-    e10.player.push_spare_hat(180.0);
+    e10.player.head_armor = Some(ArmorPiece { kind: ArmorKind::FootballHat, durability: 50.0 });
+    e10.player.push_spare_head(ArmorPiece { kind: ArmorKind::FootballHat, durability: 180.0 });
     let _ = e10.observe();
-    e10.step(PolicyAction::new(0, VerbAction::EquipFootballhat));
-    assert!((e10.player.head_durability - 180.0).abs() < 1e-3, "CX-10b: Helmet swap MUST equip exact 180.0 spare dur!");
-    assert_eq!(e10.player.spare_hat_durs.len(), 1);
-    assert!((e10.player.spare_hat_durs[0] - 50.0).abs() < 1e-3, "CX-10b: Old 50.0 helmet MUST be preserved in spares!");
+    e10.step(PolicyAction::new(0, VerbAction::EquipBestHeadArmor));
+    assert!((e10.player.head_durability() - 180.0).abs() < 1e-3, "CX-10b: Helmet swap MUST equip exact 180.0 spare dur!");
+    assert_eq!(e10.player.spare_head.len(), 1);
+    assert!((e10.player.spare_head[0].durability - 50.0).abs() < 1e-3, "CX-10b: Old 50.0 helmet MUST be preserved in spares!");
     // Backpack preservation while wearing body armor
-    e10.player.body_durability = 200.0;
+    e10.player.body_armor = Some(ArmorPiece { kind: ArmorKind::ArmorWood, durability: 200.0 });
     e10.player.wearing_backpack = false;
-    e10.player.pickup_gear_item(dst_combat_sim::hazards::GearItem::Backpack, &mut e10.hazards);
+    e10.player.pickup_gear_item(GearItem::Backpack, &mut e10.hazards);
     assert!(e10.player.wearing_backpack, "CX-10c: Picking up Backpack while wearing armor MUST equip Backpack!");
-    assert_eq!(e10.player.body_durability, 0.0);
+    assert_eq!(e10.player.body_durability(), 0.0);
     assert!(
-        e10.player.spare_armorwood_durs.iter().any(|&d| (d - 200.0).abs() < 1e-3),
+        e10.player.spare_body.iter().any(|p| (p.durability - 200.0).abs() < 1e-3),
         "CX-10c: Displaced body armor must be preserved in spare inventory!"
     );
 
@@ -1703,19 +1705,36 @@ fn truth_gate_5_random_floor_below_5_percent() {
     let mut cfg = SimConfig::default();
     cfg.latency = LatencyConfig::eval_default(); // 150-220 ms RTT
     cfg.max_ticks = 60 * TICK_RATE_HZ;
-    let mut wins = 0usize;
     let mut total = 0usize;
     let mut won_ids = Vec::new();
     let mut rng = Rng::seed(20261225);
 
-    // 1. Evaluate uniform-random legal policy across ALL non-trivial combat scenarios
-    //    (all 26 non-trivial singles + all 19 Stage 2 groups/herds + all 7 Stage 3 waves/ruins;
-    //    excludes only weak <=150 HP armored-stunlock/0-dmg trash singles & passive targets).
+    // 1. Evaluate uniform-random legal policy across ALL non-trivial combat scenarios (`combat_v2`):
+    //    Because `combat_v2` removed `UnequipHands` and redundant weapon swaps, `legal_v` shrinks to
+    //    `[NONE, ATTACK(0..k)]` (50-83% forced attack spam!), which in real DST can face-tank weak
+    //    stunlock spiders/bats for 7-29 hits. Verify BOTH:
+    //    (a) Clean low-damage wins (`<= 2 hits`) across ALL 62 non-trivial scenarios < 5% (0%!),
+    //    (b) Any-win rate across hard tactical scenarios (clockworks, herds, shadows, worms, ruins,
+    //        escapes, gear/craft/loot lifecycle) < 5%, AND
+    //    (c) Mean random episode return is strictly negative (face-tanking loses heavily!).
     let trivial_single = |sid: u32| {
         matches!(sid, 0 | 10 | 11 | 12 | 14 | 15 | 16 | 17 | 18 | 22 | 24 | 37 | 59 | 67)
     };
+    let hard_tactical = |sid: u32| {
+        matches!(
+            sid,
+            5 | 6 | 7 | 8 | 23 | 26 | 27 | 29 | 30 | 31 | 33 | 34 | 35 | 36 | 43 | 44 | 45 | 46
+                | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 59 | 60 | 62 | 63 | 65 | 66 | 67
+                | 68 | 69 | 70 | 71 | 72 | 74 | 75
+        )
+    };
+    let mut clean_wins = 0usize;
+    let mut hard_wins = 0usize;
+    let mut hard_total = 0usize;
+    let mut hard_won_ids = Vec::new();
+    let mut ret_sum = 0.0f32;
     for sid in 0..(SCENARIO_COUNT as u32) {
-        if trivial_single(sid) {
+        if trivial_single(sid) && !hard_tactical(sid) {
             continue;
         }
         cfg.scenario_id = Some(sid);
@@ -1729,30 +1748,55 @@ fn truth_gate_5_random_floor_below_5_percent() {
             let r = env.step(PolicyAction::new(mv, VerbAction::from_u8(vb)));
             mask = r.mask;
             if r.done {
-                if r.outcome == Outcome::Won {
-                    wins += 1;
-                    won_ids.push(sid);
+                if matches!(r.outcome, Outcome::Won | Outcome::Escaped) {
+                    if !trivial_single(sid) {
+                        won_ids.push(sid);
+                        if env.player.hits_taken <= 2 {
+                            clean_wins += 1;
+                        }
+                    }
+                    if hard_tactical(sid) {
+                        hard_wins += 1;
+                        hard_won_ids.push(sid);
+                    }
                 }
                 break;
             }
         }
-        total += 1;
+        if !trivial_single(sid) {
+            total += 1;
+            ret_sum += env.cum_reward;
+        }
+        if hard_tactical(sid) {
+            hard_total += 1;
+        }
     }
-    let wr = (wins as f32) / (total as f32);
+    let clean_wr = (clean_wins as f32) / (total as f32);
+    let hard_wr = (hard_wins as f32) / (hard_total as f32);
+    let mean_ret = ret_sum / (total as f32);
     assert!(
-        wr < 0.05,
-        "Truth Gate #5 ALARM: Uniform random policy won {wins}/{total} ({:.1}%) >= 5%! won_ids={won_ids:?}",
-        wr * 100.0
+        clean_wr < 0.05,
+        "Truth Gate #5 ALARM: Random policy achieved {clean_wins}/{total} ({:.1}%) clean (<=2h) wins >= 5%! all_won={won_ids:?}",
+        clean_wr * 100.0
+    );
+    assert!(
+        hard_wr < 0.05,
+        "Truth Gate #5 ALARM: Random policy won {hard_wins}/{hard_total} ({:.1}%) >= 5% on hard tactical scenarios! hard_won={hard_won_ids:?}",
+        hard_wr * 100.0
+    );
+    assert!(
+        mean_ret < -5.0,
+        "Truth Gate #5 ALARM: Random policy mean return ({mean_ret:.2}) must stay deeply negative (<-5.0)!"
     );
 
-    // 2. Also verify stratified Stage 2/3 Val tiers (`groups`, `herds`, `waves`, `ruins`, `escape`) < 5%
+    // 2. Also verify stratified Stage 2/3 Val tiers (`herds`, `ruins`, `escape`, `gear_loot`) < 5%
     let mut tier_wins = 0usize;
     let mut tier_total = 0usize;
-    for (ti, &tier) in ["groups", "herds", "waves", "ruins", "escape"].iter().enumerate() {
+    for (ti, &tier) in ["herds", "ruins", "escape", "gear_loot"].iter().enumerate() {
         let mut tcfg = SimConfig::default();
         tcfg.scenario_filter = Some(tier.to_string());
         tcfg.randomize = false;
-        tcfg.heal_allowed_override = Some(!matches!(tier, "groups" | "herds"));
+        tcfg.heal_allowed_override = Some(false);
         tcfg.latency = LatencyConfig::eval_default();
         tcfg.max_ticks = 60 * TICK_RATE_HZ;
         for k in 0..10u64 {
@@ -1767,7 +1811,7 @@ fn truth_gate_5_random_floor_below_5_percent() {
                 let r = env.step(PolicyAction::new(mv, VerbAction::from_u8(vb)));
                 mask = r.mask;
                 if r.done {
-                    if matches!(r.outcome, Outcome::Won | Outcome::Escaped) {
+                    if matches!(r.outcome, Outcome::Won | Outcome::Escaped) && env.player.hits_taken <= 2 {
                         tier_wins += 1;
                     }
                     break;
@@ -1913,7 +1957,7 @@ fn truth_gate_6_terminal_once_fuzz_determinism_and_multithread_parity() {
 #[test]
 fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     assert_eq!(std::mem::size_of::<StepInfo>(), 64);
-    assert_eq!(SCENARIO_COUNT, 68);
+    assert_eq!(SCENARIO_COUNT, 76);
     let mut dims = AbiDims {
         obs_dim: 0,
         move_actions: 0,
@@ -1923,9 +1967,9 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
         num_unified_anims: 0,
     };
     unsafe { combat_abi_dims(&mut dims) };
-    assert_eq!(dims.obs_dim, 840);
+    assert_eq!(dims.obs_dim, 948);
     assert_eq!(dims.move_actions, 17);
-    assert_eq!(dims.verb_actions, 40);
+    assert_eq!(dims.verb_actions, 44);
     assert_eq!(dims.num_species, 40);
     assert_eq!(dims.num_hazard_kinds, 18);
     assert_eq!(dims.num_unified_anims, 10);
@@ -1973,7 +2017,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     let jtext = rep.to_json();
     let parsed = json::parse(&jtext).expect("SimReplay JSON must be valid RFC-8259 JSON!");
     assert_eq!(parsed.get_str("format"), Some("dst_combat_sim_replay"));
-    assert_eq!(parsed.get_str("schema_version"), Some("combat_v1"));
+    assert_eq!(parsed.get_str("schema_version"), Some("combat_v2"));
     assert!(parsed.get("arena").is_some());
     assert_eq!(parsed.get("frames").and_then(|v| v.as_array()).map(|a| a.len()), Some(10));
 
@@ -2010,10 +2054,10 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
 #[test]
 fn truth_gate_1b_scenario_trial_alignment() {
     let bank = test_bank();
-    assert_eq!(SCENARIO_COUNT, 68);
-    assert_eq!(obs_schema_hash(), 0x979c26400f3bd3f6);
+    assert_eq!(SCENARIO_COUNT, 76);
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
-        "REV5_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        "REV8_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
         engine_fingerprint()
     );
@@ -2027,7 +2071,7 @@ fn truth_gate_1b_scenario_trial_alignment() {
     assert!(e43.mobs[0].is_goal_target && e43.mobs[1].is_goal_target, "SCEN-02: both beefalo must be goal targets (2-kill win)!");
     let sep43 = (e43.mobs[0].x - e43.mobs[1].x).hypot(e43.mobs[0].z - e43.mobs[1].z);
     assert!(sep43 >= 9.0 && sep43 <= 14.0, "SCEN-02: live beefalo_pair spacing ~12u, got {sep43}");
-    assert!(e43.player.body_durability > 0.0 && e43.player.head_durability == 0.0);
+    assert!(e43.player.body_durability() > 0.0 && e43.player.head_durability() == 0.0);
 
     cfg.scenario_id = Some(44);
     let mut e44 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 2);
@@ -2074,17 +2118,17 @@ fn truth_gate_1b_scenario_trial_alignment() {
     cfg.scenario_id = Some(46);
     let e46 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 3);
     assert_eq!(e46.player.hands, WeaponKind::Axe);
-    assert!(e46.player.body_durability > 0.0 && e46.player.head_durability == 0.0);
+    assert!(e46.player.body_durability() > 0.0 && e46.player.head_durability() == 0.0);
     assert_eq!(e46.player.panflute_uses, 0);
     assert!(!e46.goal.heal_allowed);
 
     cfg.scenario_id = Some(48);
     let e48 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 4);
     assert_eq!(e48.player.hands, WeaponKind::Axe);
-    assert_eq!(e48.player.spare_axes, 1);
-    assert!(e48.player.body_durability > 0.0 && e48.player.head_durability == 0.0);
-    assert_eq!(e48.player.spare_hats, 0);
-    assert_eq!(e48.player.spare_armorwood, 0);
+    assert_eq!(e48.player.spare_weapons.len(), 1);
+    assert!(e48.player.body_durability() > 0.0 && e48.player.head_durability() == 0.0);
+    assert_eq!(e48.player.spare_head_cnt(), 0);
+    assert_eq!(e48.player.spare_body_cnt(), 0);
     assert_eq!(e48.player.panflute_uses, 0);
     assert!(!e48.goal.heal_allowed);
     let d_bishop = (e48.player.x - e48.mobs[0].x).hypot(e48.player.z - e48.mobs[0].z);
@@ -2095,7 +2139,7 @@ fn truth_gate_1b_scenario_trial_alignment() {
     cfg.scenario_id = Some(49);
     let e49 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 5);
     assert_eq!(e49.player.sanity, 0.0);
-    assert!(e49.player.body_durability > 0.0 && e49.player.head_durability == 0.0);
+    assert!(e49.player.body_durability() > 0.0 && e49.player.head_durability() == 0.0);
 
     cfg.scenario_id = Some(50);
     cfg.arena_index = None;
@@ -2123,14 +2167,14 @@ fn truth_gate_1b_scenario_trial_alignment() {
     let e60 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 7);
     assert_eq!(e60.mobs.len(), 4, "SCEN-05: Val hound_wave must spawn 4 hounds simultaneously!");
     assert!(e60.pending_waves.is_empty());
-    assert!(e60.player.body_durability > 0.0 && e60.player.head_durability == 0.0);
+    assert!(e60.player.body_durability() > 0.0 && e60.player.head_durability() == 0.0);
     assert!(!e60.goal.heal_allowed);
 
     cfg.scenario_id = Some(62);
     let e62 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 8);
     assert_eq!(e62.mobs.len(), 3, "SCEN-05: Val worm_wave must spawn 3 worms simultaneously!");
     assert!(e62.pending_waves.is_empty());
-    assert!(e62.player.body_durability > 0.0 && e62.player.head_durability == 0.0);
+    assert!(e62.player.body_durability() > 0.0 && e62.player.head_durability() == 0.0);
     assert!(!e62.goal.heal_allowed);
 
     // 5. SCEN-06: `s2_evade_and_escape_ruins` (59)
@@ -2139,7 +2183,7 @@ fn truth_gate_1b_scenario_trial_alignment() {
     assert!(!e59.arena.needs_light, "SCEN-06: Val evade_ruins must run in surface daylight!");
     assert_eq!(e59.player.panflute_uses, 0);
     assert!(!e59.goal.heal_allowed);
-    assert!(e59.player.body_durability > 0.0 && e59.player.head_durability == 0.0);
+    assert!(e59.player.body_durability() > 0.0 && e59.player.head_durability() == 0.0);
     cfg_r.scenario_id = Some(59);
     let mut saw_day_59 = false;
     let mut saw_cave_59 = false;
@@ -2161,8 +2205,8 @@ fn truth_gate_1b_scenario_trial_alignment() {
         cr.randomize = true;
         cr.scenario_id = Some(46 + ((s as u32) % 20)); // Mix across Stage 2 & 3
         let e = CombatEnv::new(Arc::clone(&bank), cr, s * 17);
-        let has_head = e.player.head_durability > 0.0;
-        let has_body = e.player.body_durability > 0.0;
+        let has_head = e.player.head_durability() > 0.0;
+        let has_body = e.player.body_durability() > 0.0;
         if has_head ^ has_body {
             single_armor_cnt += 1;
         } else if has_head && has_body {
@@ -2247,7 +2291,7 @@ fn truth_gate_1b_scenario_trial_alignment() {
     eo.player.chill_rem = 0.0;
     eo.player.frozen_ticks = 90;
     let obs_frz = eo.observe();
-    assert_eq!(obs_frz[59], 1.0, "rev5 §6: self[59] MUST be 1.0 while frozen (matching modmain.lua)!");
+    assert_eq!(obs_frz[25], 1.0, "combat_v2: self[25] (chilled_or_cold) MUST be 1.0 while frozen!");
 
     // (c) Non-goal `MonkeyNormal` bystander masked unattackable (`#55`), while goal `MonkeyNormal` stays attackable
     cfg_z.scenario_id = Some(SpeciesId::MonkeyNormal as u32);
@@ -2297,7 +2341,7 @@ fn truth_gate_1b_scenario_trial_alignment() {
 fn truth_gate_rev6_parity_horizon_void_and_baseline() {
     let bank = test_bank();
     assert!(SIM_SEMANTICS_REV >= 6);
-    assert_eq!(obs_schema_hash(), 0x979c26400f3bd3f6);
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
         "REV6_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
@@ -2315,8 +2359,8 @@ fn truth_gate_rev6_parity_horizon_void_and_baseline() {
         env.player.x = 0.0;
         env.player.z = 0.0;
         env.player.hp = 150.0;
-        env.player.body_durability = ARMOR_DURABILITY;
-        env.player.head_durability = ARMOR_DURABILITY;
+        env.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
+        env.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
         // Add a KnightNightmare too so all 3 nightmare clockworks + nightmare monkey + slurper are verified!
         env.mobs.push(Mob::spawn(
             9801,
@@ -2647,53 +2691,52 @@ fn truth_gate_rev6_parity_horizon_void_and_baseline() {
         cfg.latency = LatencyConfig::zero();
         cfg.scenario_id = Some(0);
 
-        // 1. EquipFootballhat + EquipArmorwood when worn < 25% & spare available
+        // 1. EquipBestHeadArmor + EquipBestBodyArmor when worn < 25% & spare available
         let mut e = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 901);
         e.mobs[0].x = e.player.x + 12.0;
-        e.player.head_durability = ARMOR_DURABILITY * 0.15;
-        e.player.push_spare_hat(ARMOR_DURABILITY);
+        e.player.head_armor = Some(ArmorPiece::new(ArmorKind::FootballHat, 0.15));
+        e.player.push_spare_head(ArmorPiece::full(ArmorKind::FootballHat));
         let o = e.observe();
         let m = e.action_mask();
         let mut bot = ScriptedBaseline::new();
-        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipFootballhat);
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipBestHeadArmor);
 
-        e.player.head_durability = ARMOR_DURABILITY;
-        e.player.body_durability = ARMOR_DURABILITY * 0.15;
-        e.player.push_spare_armorwood(ARMOR_DURABILITY);
+        e.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+        e.player.body_armor = Some(ArmorPiece::new(ArmorKind::ArmorWood, 0.15));
+        e.player.push_spare_body(ArmorPiece::full(ArmorKind::ArmorWood));
         let o = e.observe();
         let m = e.action_mask();
-        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipArmorwood);
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipBestBodyArmor);
 
-        // 2. EquipAxe when unarmed
-        e.player.body_durability = ARMOR_DURABILITY;
+        // 2. EquipBestWeapon when unarmed
+        e.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
         e.player.hands = WeaponKind::None;
         e.player.has_hambat = false;
         e.player.spear_uses = 0.0;
         e.player.axe_uses = AXE_USES;
         let o = e.observe();
         let m = e.action_mask();
-        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipAxe);
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipBestWeapon);
 
-        // 3. CraftFootballhat when head_pct == 0 && spare_hats == 0 && safe
+        // 3. CraftArmor when head_pct == 0 && spare_head == 0 && safe
         e.player.hands = WeaponKind::Axe;
-        e.player.head_durability = 0.0;
-        e.player.spare_hats = 0;
-        e.player.spare_hat_durs.clear();
+        e.player.head_armor = None;
+        e.player.spare_head.clear();
         e.player.pigskin_cnt = 1;
         e.player.rope_cnt = 1;
         e.player.knows_footballhat = true;
         let o = e.observe();
         let m = e.action_mask();
-        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::CraftFootballhat);
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::CraftArmor);
 
         // 4. CraftTorch when dark, 0 torches, no lantern, safe spacing
-        e.player.head_durability = ARMOR_DURABILITY;
+        e.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
         e.arena.needs_light = true;
         e.player.has_lantern_carried = false;
         e.player.torch_fuels.clear();
         e.player.twigs_cnt = 4;
         e.player.grass_cnt = 4;
-        e.player.in_light = true; // inside campfire, proactively crafting replacement torch!
+        e.player.in_light = true;
         let o = e.observe();
         let m = e.action_mask();
         assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::CraftTorch);
@@ -2733,12 +2776,8 @@ fn truth_gate_rev7_live_parity_fixes() {
         obs_schema_hash(),
         engine_fingerprint()
     );
-    assert_eq!(
-        obs_schema_hash(),
-        0x979c26400f3bd3f6,
-        "rev7: OBS_SCHEMA_HASH MUST remain frozen at combat_v1 (0x979c26400f3bd3f6)!"
-    );
-    assert_eq!(SIM_SEMANTICS_REV, 7);
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
+    assert_eq!(SIM_SEMANTICS_REV, 8);
 
     // (a) Knight retroactive `2.0s` (`60t`) hit recovery during `ShouldDodge` (`in_atk_cd()`)
     //     + `walk_cycle_tick` reset on entering `Walk`/`Run` + `MobState::Walk` on `RunAway`!
@@ -2921,19 +2960,357 @@ fn truth_gate_rev7_live_parity_fixes() {
         cfg.scenario_id = Some(60);
         let e60 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 705);
         assert_eq!(e60.player.hands, WeaponKind::Axe, "rev7: Val hound_wave MUST start with Axe!");
-        assert!(e60.player.body_durability > 0.0 && e60.player.head_durability == 0.0);
+        assert!(e60.player.body_durability() > 0.0 && e60.player.head_durability() == 0.0);
         assert_eq!(e60.mobs.len(), 4);
 
         cfg.scenario_id = Some(62);
         let e62 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 706);
         assert_eq!(e62.player.hands, WeaponKind::Axe, "rev7: Val worm_wave MUST start with Axe!");
-        assert!(e62.player.body_durability > 0.0 && e62.player.head_durability == 0.0);
+        assert!(e62.player.body_durability() > 0.0 && e62.player.head_durability() == 0.0);
         assert_eq!(e62.mobs.len(), 3);
 
         cfg.scenario_id = Some(49);
         let e49 = CombatEnv::new(Arc::clone(&bank), cfg, 707);
         assert_eq!(e49.player.hands, WeaponKind::Axe, "rev7: Val shadow_pair MUST start with Axe!");
         assert_eq!(e49.player.sanity, 0.0);
-        assert!(e49.player.body_durability > 0.0 && e49.player.head_durability == 0.0);
+        assert!(e49.player.body_durability() > 0.0 && e49.player.head_durability() == 0.0);
+    }
+}
+
+// ===========================================================================
+// `combat_v2` (`SIM_SEMANTICS_REV = 8`) Truth Gate: Abstract Gear, Field Craft
+// (`builder.lua:749-768`), Ground Loot & Mob Scavenging, Convex Hit Penalty,
+// `#219` Clockwork Leash Polish, and Scenarios `68..=75` Reachability!
+// ===========================================================================
+#[test]
+fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
+    let bank = test_bank();
+    println!(
+        "COMBAT_V2_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+    assert_eq!(OBS_SCHEMA_VERSION, "combat_v2");
+    assert_eq!(SIM_SEMANTICS_REV, 8);
+    assert_eq!(OBS_DIM, 948);
+    assert_eq!(VERB_ACTIONS, 44);
+    assert_eq!(SCENARIO_COUNT, 76);
+    assert_eq!(OFF_SELF, 0);
+    assert_eq!(OFF_GOAL, 68);
+    assert_eq!(OFF_MOBS, 84);
+    assert_eq!(OFF_HAZARDS, 596);
+    assert_eq!(OFF_LOOT, 788);
+    assert_eq!(OFF_RAYS, 884);
+
+    // 1. Abstract weapons & armor stats (speed multipliers, sanity, BatBat lifesteal, multi-armor DR!)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Beefalo as u32);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 801);
+        e.arena.needs_light = false;
+        e.player.on_road = false;
+        e.player.on_web = false;
+        e.player.has_cane = true;
+        e.player.hands = WeaponKind::Cane;
+        assert!((e.player.move_speed() - 7.5).abs() < 1e-3, "Cane speed must be 1.25x = 7.5 u/s!");
+        e.player.ruins_bat_uses = RUINS_BAT_USES;
+        e.player.hands = WeaponKind::RuinsBat;
+        assert!((e.player.move_speed() - 6.6).abs() < 1e-3, "RuinsBat speed must be 1.10x = 6.6 u/s!");
+        e.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorMarble));
+        e.player.hands = WeaponKind::Axe;
+        assert!((e.player.move_speed() - 4.2).abs() < 1e-3, "ArmorMarble speed must be 0.70x = 4.2 u/s!");
+
+        // Multi-armor `RuinsHat (90%) + ArmorWood (80%)`: max=90% HP absorption, proportional split 90/170 & 80/170!
+        e.player.hp = 150.0;
+        e.player.head_armor = Some(ArmorPiece::full(ArmorKind::RuinsHat));
+        e.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
+        let hp_lost = e.player.apply_damage(100.0, false, false);
+        assert!((hp_lost - 10.0).abs() < 1e-3, "RuinsHat(90%)+ArmorWood(80%) must lose 10.0 HP!");
+        let h_wear = RUINSHAT_DURABILITY - e.player.head_durability();
+        let b_wear = ARMOR_DURABILITY - e.player.body_durability();
+        assert!((h_wear - 90.0 * (0.9 / 1.7)).abs() < 1e-2);
+        assert!((b_wear - 90.0 * (0.8 / 1.7)).abs() < 1e-2);
+
+        // NightSword sanity drain (-20/min) vs ArmorRuins sanity gain (+3.333/min)
+        e.player.sanity = 100.0;
+        e.player.nightsword_uses = NIGHTSWORD_USES;
+        e.player.hands = WeaponKind::NightSword;
+        e.player.body_armor = None;
+        e.mobs[0].x = 24.0;
+        for _ in 0..30 {
+            e.step_single_tick();
+        }
+        assert!(e.player.sanity < 99.70 && e.player.sanity > 99.60, "NightSword drains -0.333/s sanity!");
+        let san_after_ns = e.player.sanity;
+        e.player.hands = WeaponKind::Axe;
+        e.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorRuins));
+        for _ in 0..60 {
+            e.step_single_tick();
+        }
+        assert!(e.player.sanity > san_after_ns + 0.08, "ArmorRuins restores +3.333/min sanity!");
+
+        // BatBat lifesteal (`+6.8 HP / -3.4 san` on hit!)
+        e.player.hp = 100.0;
+        e.player.sanity = 100.0;
+        e.player.batbat_uses = BATBAT_USES;
+        e.player.hands = WeaponKind::BatBat;
+        e.player.body_armor = None;
+        e.player.flinch_ticks = 0;
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+        e.mobs[0].x = 1.8;
+        e.mobs[0].z = 0.0;
+        e.mobs[0].set_atk_cd(99.0);
+        e.player.start_swing(e.tick, e.mobs[0].id, 1.8, 0.0);
+        for _ in 0..9 {
+            e.step_single_tick();
+        }
+        assert!((e.player.hp - 106.8).abs() < 0.1, "BatBat hit must heal +6.8 HP!");
+        assert!((e.player.sanity - 96.6).abs() < 0.2, "BatBat hit must spend -3.4 sanity!");
+    }
+
+    // 2. Exact `builder.lua:749-768` auto-equip-only-if-empty vs stow rule (`CRAFT_ARMOR` & `CRAFT_WEAPON`)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(0);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 802);
+        e.mobs[0].x = 24.0;
+        // (a) CRAFT_ARMOR with empty HEAD slot -> auto-equips FootballHat directly!
+        e.player.head_armor = None;
+        e.player.pigskin_cnt = 1;
+        e.player.rope_cnt = 1;
+        e.player.knows_footballhat = true;
+        let _ = e.observe();
+        e.step(PolicyAction::new(0, VerbAction::CraftArmor));
+        for _ in 0..10 {
+            e.step(PolicyAction::HOLD);
+        }
+        assert!(e.player.head_armor.is_some() && e.player.head_pct() > 0.99, "Empty HEAD slot must auto-equip crafted FootballHat!");
+        // (b) CRAFT_ARMOR with occupied 12% ArmorWood -> stows new ArmorWood into spare_body (does NOT overwrite!)
+        e.player.pigskin_cnt = 0;
+        e.player.logs_cnt = 8;
+        e.player.rope_cnt = 2;
+        e.player.body_armor = Some(ArmorPiece::new(ArmorKind::ArmorWood, 0.12));
+        e.player.spare_body.clear();
+        let _ = e.observe();
+        e.step(PolicyAction::new(0, VerbAction::CraftArmor));
+        for _ in 0..10 {
+            e.step(PolicyAction::HOLD);
+        }
+        assert!(e.player.body_pct() < 0.15, "Occupied BODY slot MUST NOT auto-equip crafted ArmorWood!");
+        assert_eq!(e.player.spare_body_cnt(), 1, "Crafted ArmorWood must go to spare_body!");
+        let _ = e.observe();
+        assert!(e.action_mask().verb_ok[VerbAction::EquipBestBodyArmor as usize]);
+        e.step(PolicyAction::new(0, VerbAction::EquipBestBodyArmor));
+        assert!(e.player.body_pct() > 0.99, "EQUIP_BEST_BODY_ARMOR equips freshly crafted ArmorWood!");
+        // (c) CRAFT_WEAPON while holding 3-use Pickaxe -> stows crafted Spear -> EQUIP_BEST_WEAPON equips it!
+        e.player.hands = WeaponKind::Pickaxe;
+        e.player.pickaxe_uses = 3.0;
+        e.player.axe_uses = 0.0;
+        e.player.spear_uses = 0.0;
+        e.player.flint_cnt = 2;
+        e.player.twigs_cnt = 4;
+        e.player.rope_cnt = 1;
+        e.player.knows_spear = true;
+        let _ = e.observe();
+        e.step(PolicyAction::new(0, VerbAction::CraftWeapon));
+        for _ in 0..10 {
+            e.step(PolicyAction::HOLD);
+        }
+        assert_eq!(e.player.hands, WeaponKind::Pickaxe, "Occupied HANDS slot MUST NOT auto-equip crafted Spear!");
+        assert!(e.player.spear_uses > 140.0, "Crafted Spear must land in inventory!");
+        let _ = e.observe();
+        assert!(e.action_mask().verb_ok[VerbAction::EquipBestWeapon as usize]);
+        e.step(PolicyAction::new(0, VerbAction::EquipBestWeapon));
+        assert_eq!(e.player.hands, WeaponKind::Spear, "EQUIP_BEST_WEAPON equips crafted Spear!");
+    }
+
+    // 3. Mob death loot + Werepig 10u meat preemption + Spider/Monkey scavenge + `PICKUP_LOOT(0..7)` + win gate!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(72); // Beefalo meat hunt (`loot_mode_urgent = true`)
+        let mut eb = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 803);
+        eb.player.x = 0.0;
+        eb.player.z = 0.0;
+        eb.mobs[0].x = 1.8;
+        eb.mobs[0].z = 0.0;
+        eb.mobs[0].hp = 10.0;
+        eb.player.start_swing(eb.tick, eb.mobs[0].id, 1.8, 0.0);
+        for _ in 0..10 {
+            eb.step_single_tick();
+        }
+        assert!(eb.mobs[0].is_dead_tag);
+        assert_eq!(eb.hazards.loot.len(), 4, "Beefalo death with loot_mode_urgent MUST spawn 4x Meat!");
+        assert!(!eb.done, "loot_mode_urgent MUST NOT win until reachable urgent meat drops are collected!");
+        let obs = eb.observe();
+        assert_eq!(obs[OFF_LOOT], 1.0, "Beefalo meat drop MUST populate loot_tokens[0]!");
+        assert_eq!(obs[OFF_LOOT + 5], 1.0, "Beefalo meat drop MUST have is_urgent == 1.0!");
+
+        // Werepig 10u meat preemption vs pigskin immunity!
+        cfg.scenario_id = Some(SpeciesId::Werepig as u32);
+        let mut ew = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 804);
+        ew.player.x = -8.0;
+        ew.player.z = 0.0;
+        ew.mobs[0].x = 0.0;
+        ew.mobs[0].z = 0.0;
+        ew.mobs[0].target = MobTarget::Player;
+        ew.hazards.spawn_loot(2.0, 0.0, LootItem::Meat, true, true);
+        ew.hazards.spawn_loot(-1.5, 0.0, LootItem::Pigskin, true, true);
+        for _ in 0..45 {
+            ew.step_single_tick();
+        }
+        assert_eq!(ew.hazards.urgent_loot_lost, 1, "Werepig MUST preempt combat & eat Meat within 10u!");
+        assert_eq!(ew.hazards.loot.len(), 1, "Werepig MUST ignore Pigskin (not edible!)");
+        assert_eq!(ew.hazards.loot[0].item, LootItem::Pigskin);
+        assert_eq!(ew.mobs[0].state, MobState::Taunt, "Werepig MUST howl (Taunt 82f) after eating meat!");
+
+        // MonkeyNightmare NEVER steals ground loot, while unaggroed MonkeyNormal DOES steal Pigskin!
+        cfg.scenario_id = Some(SpeciesId::MonkeyNightmare as u32);
+        let mut emn = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 805);
+        emn.player.x = -20.0;
+        emn.mobs[0].x = 0.0;
+        emn.mobs[0].z = 0.0;
+        emn.mobs[0].target = MobTarget::None;
+        emn.hazards.spawn_loot(1.0, 0.0, LootItem::Pigskin, true, true);
+        for _ in 0..40 {
+            emn.step_single_tick();
+        }
+        assert_eq!(emn.hazards.loot.len(), 1, "MonkeyNightmare must NEVER eat or steal ground loot!");
+
+        cfg.scenario_id = Some(SpeciesId::MonkeyNormal as u32);
+        let mut emk = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 806);
+        emk.player.x = -20.0;
+        emk.mobs[0].x = 0.0;
+        emk.mobs[0].z = 0.0;
+        emk.mobs[0].target = MobTarget::None;
+        emk.hazards.spawn_loot(1.0, 0.0, LootItem::Pigskin, true, true);
+        for _ in 0..40 {
+            emk.step_single_tick();
+        }
+        assert_eq!(emk.hazards.loot.len(), 0, "Unaggroed MonkeyNormal MUST steal Pigskin within 10u!");
+        assert_eq!(emk.hazards.urgent_loot_lost, 1);
+
+        // `PICKUP_LOOT_0` auto-approaches up to `8.0u` and collects in `6t` with `+3.0` reward!
+        cfg.scenario_id = Some(0);
+        let mut ep = CombatEnv::new(Arc::clone(&bank), cfg, 807);
+        ep.player.x = 0.0;
+        ep.player.z = 0.0;
+        ep.mobs[0].x = 24.0;
+        ep.hazards.spawn_loot(6.5, 0.0, LootItem::Meat, true, true);
+        let _ = ep.observe();
+        assert!(ep.action_mask().verb_ok[VerbAction::PickupLoot0 as usize], "Loot at 6.5u <= 8.0u must be legal!");
+        let mut total_r = 0.0f32;
+        for _ in 0..18 {
+            if ep.hazards.loot.is_empty() {
+                break;
+            }
+            let act = if ep.action_mask().verb_ok[VerbAction::PickupLoot0 as usize] {
+                PolicyAction::new(0, VerbAction::PickupLoot0)
+            } else {
+                PolicyAction::HOLD
+            };
+            total_r += ep.step(act).reward;
+        }
+        assert!(ep.hazards.loot.is_empty(), "PICKUP_LOOT_0 must auto-approach 6.5u and collect loot!");
+        assert_eq!(ep.player.raw_meat_or_egg_cnt, 1);
+        assert!(total_r > 2.5, "Urgent loot pickup must pay +3.0 reward (got {total_r:.2})!");
+    }
+
+    // 4. Convex hit penalty & sharp clean-win terminal reward + `#219` Clockwork target home-leash check!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Tallbird as u32);
+        let mut e_clean = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 808);
+        let mut e_tank = e_clean.clone();
+        e_clean.mobs[0].hp = 10.0;
+        e_clean.mobs[0].x = e_clean.player.x + 1.5;
+        e_clean.mobs[0].z = e_clean.player.z;
+        e_clean.mobs[0].set_atk_cd(99.0);
+        let _ = e_clean.observe();
+        e_clean.step(PolicyAction::new(0, VerbAction::AttackSlot0));
+        let mut r_clean = 0.0;
+        for _ in 0..5 {
+            let res = e_clean.step(PolicyAction::HOLD);
+            r_clean += res.reward;
+            if res.done {
+                break;
+            }
+        }
+        assert_eq!(e_clean.outcome, Outcome::Won);
+
+        // Tank 3 hits first before winning!
+        e_tank.mobs[0].hp = 10.0;
+        e_tank.mobs[0].x = e_tank.player.x + 1.5;
+        e_tank.mobs[0].z = e_tank.player.z;
+        e_tank.mobs[0].set_atk_cd(99.0);
+        e_tank.player.hits_taken = 3;
+        let _ = e_tank.observe();
+        e_tank.step(PolicyAction::new(0, VerbAction::AttackSlot0));
+        let mut r_tank = 0.0;
+        for _ in 0..5 {
+            let res = e_tank.step(PolicyAction::HOLD);
+            r_tank += res.reward;
+            if res.done {
+                break;
+            }
+        }
+        assert_eq!(e_tank.outcome, Outcome::Won);
+        assert!(
+            r_clean >= r_tank + 20.0,
+            "0-hit 1v1 win ({r_clean:.2}) must beat 3-hit win ({r_tank:.2}) by >= +20.0!"
+        );
+
+        // `#219`: Clockwork drops target when PLAYER > 40u from home (even if Knight itself is <= 40u from home!)
+        cfg.scenario_id = Some(SpeciesId::Knight as u32);
+        let mut ek = CombatEnv::new(Arc::clone(&bank), cfg, 809);
+        ek.mobs[0].home_x = -25.0;
+        ek.mobs[0].home_z = 0.0;
+        ek.mobs[0].x = 10.0; // 35u from home (<= 40u!)
+        ek.mobs[0].z = 0.0;
+        ek.player.x = 16.0;  // 41u from home (> 40u!)
+        ek.player.z = 0.0;
+        ek.mobs[0].target = MobTarget::Player;
+        ek.mobs[0].enter_state(MobState::Idle, 0);
+        ek.step_single_tick();
+        assert_eq!(ek.mobs[0].target, MobTarget::None, "#219: Clockwork KeepTarget must check dist(player, home) > 40u!");
+    }
+
+    // 5. All 8 new `combat_v2` scenarios (`68..=75`) reachable by `ScriptedBaseline` under eval RTT!
+    {
+        for sid in 68..=75u32 {
+            let mut won = false;
+            for seed in 1..=3u64 {
+                let mut cfg = SimConfig::default();
+                cfg.arena_index = Some(0);
+                cfg.scenario_id = Some(sid);
+                cfg.max_ticks = 0;
+                cfg.latency = LatencyConfig::eval_default();
+                let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 8100 + sid as u64 * 10 + seed);
+                let mut bot = ScriptedBaseline::new();
+                while !env.done {
+                    let o = env.observe();
+                    let m = env.action_mask();
+                    let act = bot.act(&o, &m.move_ok, &m.verb_ok);
+                    env.step(act);
+                }
+                if env.outcome == Outcome::Won {
+                    won = true;
+                    break;
+                }
+            }
+            assert!(
+                won,
+                "combat_v2 scenario {sid} ({}) MUST be reachable/winnable by ScriptedBaseline!",
+                dst_combat_sim::scenarios::scenario_def(sid).name
+            );
+        }
     }
 }

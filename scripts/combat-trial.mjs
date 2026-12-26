@@ -107,7 +107,7 @@ export function hasExpectedSpeciesMultiset(observedTargets, expectedPrefabs) {
 export function rlScenarioTimeoutSeconds(scenario) {
   if (isEvadeScenario(scenario)) return 45;
   if (scenario === 'beefalo_pair_dusk') return 260;
-  if (scenario === 'beefalo_pair' || scenario === 'worm_wave' || scenario === 'clockwork_trio') return 240;
+  if (scenario === 'beefalo_pair' || scenario === 'worm_wave' || scenario === 'clockwork_trio' || scenario === 'long_wave_gauntlet') return 240;
   if (scenario === 'hound_wave' || scenario === 'cave_spiders' || scenario === 'monkey_pack') return 200;
   return 180;
 }
@@ -194,9 +194,13 @@ export function houseTrialCommand(observation, demolished) {
 }
 
 export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair, armor = 'armorwood', rlReceipt = null, backend = rlReceipt ? 'rl' : 'legacy' }) {
-  const wanted = scenarios[scenario].length, maxHits = wanted > 1 ? 2 : 1;
+  const wanted = scenarios[scenario].length, maxHits = scenario === 'long_wave_gauntlet' ? 3 : wanted > 1 ? 2 : 1;
   const health = final?.player?.health?.current ?? null;
   const armorSlot = armor === 'footballhat' ? final?.inventory?.equipped?.head : final?.inventory?.equipped?.body;
+  const craftArmorScenarios = new Set(['low_armor_craft', 'long_wave_gauntlet']);
+  const anyCraftArmor = [final?.inventory?.equipped?.head, final?.inventory?.equipped?.body]
+    .find(slot => slot && ['footballhat', 'armorwood', 'armorgrass', 'armormarble', 'armorruins', 'ruinshat'].includes(slot.prefab) && (slot.percent ?? 0) > 0);
+  const armorIntact = craftArmorScenarios.has(scenario) ? Boolean(armorSlot?.prefab === armor || anyCraftArmor) : armorSlot?.prefab === armor;
   const nativeCleared = !final?.local_control?.encounter?.active && !final?.combat_rl?.active;
   if (isEvadeScenario(scenario)) {
     const evade = server?.evade;
@@ -241,10 +245,13 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const clockworkRound = isClockwork(scenarios[scenario][0]);
   const clockwork = clockworkRound ? server?.clockwork : null;
   const rookKills = clockwork?.rook_kills ?? 0;
+  const lootHunt = scenario === 'beefalo_meat_hunt' ? server?.loot_hunt : null;
+  const lootHuntComplete = scenario !== 'beefalo_meat_hunt'
+    || ((lootHunt?.collected?.meat ?? 0) >= 1 && (final?.inventory?.counts == null || (final.inventory.counts.meat ?? 0) >= 1));
   const victory = Boolean(server && !timedOut && !server.player_dead && health > 0 && server.kills === wanted
     && server.player_kills + rookKills === wanted);
-  const confirmedWin = victory && clean && (!herd || herd.complete) && houseComplete && clientKills >= wanted && nativeCleared;
-  const lowDamage = confirmedWin && armorSlot?.prefab === armor
+  const confirmedWin = victory && clean && (!herd || herd.complete) && houseComplete && lootHuntComplete && clientKills >= wanted && nativeCleared;
+  const lowDamage = confirmedWin && armorIntact
     && Number.isFinite(server.hits) && server.hits <= maxHits && server.healing === 0;
   const armoredTank = confirmedWin && scenarios[scenario].includes('rook') && clockwork?.hits_on_wilson?.rook > 0
     && server.hits > maxHits && server.healing === 0;
@@ -254,7 +261,9 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
     victory, hits: server?.hits ?? null, damage: server?.damage ?? null, healing: server?.healing ?? null,
     hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null,
     client_confirmed_kills: clientKills, axe_offense: server?.axe_offense ?? null,
-    ...(herd && { herd }), ...(shadow && { shadow }), ...(clockwork && { clockwork }), required_kills: wanted, health, armor: armorSlot?.percent ?? null,
+    ...(herd && { herd }), ...(shadow && { shadow }), ...(clockwork && { clockwork }),
+    ...(server?.crafts && { crafts: server.crafts }), ...(server?.weapon_swaps && { weapon_swaps: server.weapon_swaps }),
+    ...(lootHunt && { loot_hunt: lootHunt }), required_kills: wanted, health, armor: (armorSlot ?? anyCraftArmor)?.percent ?? null,
     axe: final?.inventory?.equipped?.hands?.percent ?? null, elapsed: server?.elapsed ?? null };
 }
 
@@ -735,7 +744,7 @@ export class CombatTrial {
                 if (k?.target_id != null) visibleDeaths.set(String(k.target_id), k);
               }
               if (pair && rlKills.length) pair.receive({ result: { confirmed_kills: rlKills } });
-              if (pair && pair.ids.length === 2 && receipt.outcome === 'cleared') {
+              if (pair && pair.ids.length === 2 && (receipt.outcome === 'cleared' || receipt.outcome === 'targets_lost')) {
                 if (pair.dead.size === 1) {
                   // First beefalo killed after herd split (>30u from partner): reacquire the second beefalo along Wilson's trail and re-arm combat_rl!
                   rlActivationId = null;
@@ -795,11 +804,17 @@ export class CombatTrial {
           } else {
             const firstEngagement = !rlReceipt;
             if (firstEngagement) {
-              const equipOk = state.observation.inventory?.equipped?.hands?.prefab === weapon
-                && (armor === 'footballhat' ? state.observation.inventory?.equipped?.head?.prefab === 'footballhat'
-                  : state.observation.inventory?.equipped?.body?.prefab === 'armorwood');
-              if (!equipOk) {
-                if (Date.now() - started > 5000) throw new Error(`Requested trial loadout (${weapon}/${armor}) did not replicate.`);
+              const eqHands = state.observation.inventory?.equipped?.hands;
+              const eqBody = state.observation.inventory?.equipped?.body;
+              const eqHead = state.observation.inventory?.equipped?.head;
+              const expectedWeapon = scenario === 'low_dur_weapon' ? 'pickaxe' : weapon;
+              const weaponOk = eqHands?.prefab === expectedWeapon
+                && (scenario !== 'low_dur_weapon' || (eqHands?.percent ?? 1) <= 0.20);
+              const armorOk = (armor === 'footballhat' ? eqHead?.prefab === 'footballhat' : eqBody?.prefab === 'armorwood')
+                && (scenario !== 'low_armor_craft' || (eqBody?.percent ?? 1) <= 0.16)
+                && (scenario !== 'long_wave_gauntlet' || (eqBody?.percent ?? 1) <= 0.45);
+              if (!weaponOk || !armorOk) {
+                if (Date.now() - started > 5000) throw new Error(`Requested trial loadout (${expectedWeapon}/${armor}) did not replicate.`);
                 await sleep(100); continue;
               }
             }
@@ -869,6 +884,8 @@ export class CombatTrial {
             const rlMode = needsExplicitTargets ? 'engage_target' : 'clear_hostiles';
             const rlGoalBase = {
               allow_heal: false, allow_craft: true, allow_panflute: true, preserve_backpack: false, ambush_armed: false,
+              loot_mode: scenario === 'beefalo_meat_hunt' ? 'urgent_only' : 'none',
+              ...(scenario === 'beefalo_meat_hunt' ? { want_loot_urgent: ['meat', 'pigskin'] } : {}),
               timeout_seconds: rlTimeoutSeconds, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
             };
             const modeArgs = isEvadeScenario(scenario)

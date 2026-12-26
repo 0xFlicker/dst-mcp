@@ -1201,7 +1201,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       return command('attack', { target_id: targetId }, reason, { combat_target: targetId });
     }
     // When RL combat backend is active, hand off general tactical combat (light, armor,
-    // weapons, healing, Pan Flute, kiting) directly to combat_rl on 127.0.0.1:8769.
+    // weapons, healing, Pan Flute, kiting, crafting, urgent/wanted loot pickup) directly to combat_rl on 127.0.0.1:8769.
     // Ancient Guardian (minotaur) stays on its separate specialist server (port 8767).
     if (rlCombat && target.prefab !== 'minotaur' && !['butterfly', 'mole'].includes(target.prefab) && !isOrdinaryMonkey(target)) {
       const engaging = actionableThreats(observation).filter(t => t.prefab !== 'minotaur' && !isOrdinaryMonkey(t) && validPoint(t)
@@ -1212,9 +1212,32 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const targetIds = mode === 'clear_hostiles'
         ? [...new Set([targetId, ...engaging.map(t => String(t.target_id))])].slice(0, 16)
         : [targetId];
+      const wantUrgent = ['meat', 'pigskin'];
+      const optionalCandidates = [
+        'monstermeat', 'smallmeat', 'silk', 'spidergland', 'gears', 'nightmarefuel',
+        'houndstooth', 'redgem', 'bluegem', 'purplegem', 'goldnugget', 'batwing',
+        'froglegs', 'stinger', 'honey', 'beefalowool', 'horn', 'slurtleslime',
+        'twigs', 'cutgrass', 'flint', 'log', 'rocks', 'lightbulb', 'wormlight_lesser', 'panflute',
+      ];
+      const wantOptional = [];
+      const addOptional = prefab => {
+        if (!prefab || wantUrgent.includes(prefab) || wantOptional.includes(prefab)) return;
+        if (wantOptional.length < 32) wantOptional.push(prefab);
+      };
+      if (['gather', 'hunt', 'forage_near_stairs'].includes(goal.type) && goal.product) addOptional(goal.product);
+      for (const prefab of optionalCandidates) {
+        if (belowStandingLimit(memory.standing_orders, prefab, count(observation, prefab))) addOptional(prefab);
+      }
+      const lootMode = wantOptional.length > 0 ? 'wanted' : 'urgent_only';
       return issue('attack', { target_id: targetId, backend: 'rl' }, reason, {
         combat_target: targetId,
-        combat_mode: { mode, target_ids: targetIds },
+        combat_mode: {
+          mode,
+          target_ids: targetIds,
+          loot_mode: lootMode,
+          want_loot_urgent: wantUrgent,
+          want_loot_optional: wantOptional,
+        },
       });
     }
     const weapons = target.prefab === 'mole' ? ['hambat','spear','axe','pickaxe'] : ['hambat','spear','axe','pickaxe','hammer'];
@@ -1288,7 +1311,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const fdz = route.z - observation.player.z;
       const fnorm = Math.hypot(fdx, fdz);
       if (fnorm > 1e-6) {
-        extra.combat_mode = { mode: 'evade_and_escape', flee_bearing: { x: fdx / fnorm, z: fdz / fnorm } };
+        extra.combat_mode = { mode: 'evade_and_escape', flee_bearing: { x: fdx / fnorm, z: fdz / fnorm }, loot_mode: 'none' };
       }
     }
     return issue('move_to', { x: route.x, z: route.z },

@@ -1,15 +1,17 @@
-"""Exact 100% client-visible `CombatFrameObsTracker` for `combat_v1` (`OBS_DIM = 840`).
+"""Exact 100% client-visible `CombatFrameObsTracker` for `combat_v2` (`OBS_DIM = 948`, `VERB_ACTIONS = 44`).
 
 Shared single source of truth across:
 - Live loopback policy server (`sim/combat_train/serve.py`, `127.0.0.1:8769`)
 - Offline `.jsonl` trace parsing & replay parity checks
 - Rust `obs.rs` <-> Python parity unit tests (`sim/combat_train/test_combat_train.py`)
 
-Strict visibility & DST Build 768999 parity invariants (`docs/COMBAT_ONTOLOGY.md`):
+Strict visibility & DST Build 768999 parity invariants (`#250`, `#251`, `#252`, `#253`):
 - ZERO hidden mob HP, ZERO server cooldowns, ZERO hidden shell/cancel counters, ZERO RNG.
+- Abstract weapon, armor, speed-item, and field-craftable summary attributes (`self_state[68]`).
+- Dedicated `loot_tokens[8, 12]` (`788..884`) with dropped gear, urgent `meat`/`pigskin`, wanted
+  mob drops, fire-danger & mob-contest detection, strictly filtering out live `animal`/`bird` entities.
 - DST `Transform:GetRotation()` sign flip: `rot_rad = -math.radians(rot_deg)`.
-- Monotonic `state_elapsed` within each of the 10 `UNIFIED_ANIM` states (tag overrides evaluated BEFORE
-  anim-name lookup; `unhide`/`emerge` in `RECOVERY`, NOT `SHELL_HIDE`).
+- Monotonic `state_elapsed` within each of the 10 `UNIFIED_ANIM` states (`unhide`/`emerge` -> `RECOVERY`).
 - Explicit `PANFLUTE_IMMUNE_SPECIES` exclusion (`frankenpig` carries `"sleeper"` with `res = inf`!).
 - `blue_cap_cooked` (`-3 HP`) strictly excluded from HP heals (`QUICK_HEAL_PREFABS` / `SLOW_HEAL_PREFABS`).
 - `build_pre`/`build_loop` masked as busy for verbs (keeping `move_mask` open for emergency dodges).
@@ -19,7 +21,7 @@ Strict visibility & DST Build 768999 parity invariants (`docs/COMBAT_ONTOLOGY.md
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
@@ -40,12 +42,15 @@ from . import (
     ENTITY_OBS_RANGE,
     GLOWBERRY_DURATION_SECS,
     GLOWBERRY_MAX_RADIUS,
-    GLOWBERRY_VISION_RADIUS_CUTOFF,
     GOAL_DEFEND_ONLY,
     GOAL_ENGAGE_TARGET,
     GOAL_EVADE_AND_ESCAPE,
     GOAL_MODE_TO_ID,
     GOAL_OFFSET,
+    HANDS_ROLE_LIGHT,
+    HANDS_ROLE_MELEE,
+    HANDS_ROLE_SPEED_TOOL,
+    HANDS_ROLE_UNARMED,
     HAZARD_FEAT_DIM,
     HAZARD_OFFSET,
     HAZARD_PRIORITY_TIER,
@@ -70,7 +75,16 @@ from . import (
     INTERACT_RANGE,
     LANTERN_MAX_RADIUS,
     LANTERN_MIN_RADIUS,
+    LOOT_DROPPED_GEAR,
+    LOOT_FEAT_DIM,
+    LOOT_INTERACT_RANGE,
+    LOOT_OFFSET,
+    LOOT_SLOT_OFFSET,
+    LOOT_SUPPLY,
+    LOOT_URGENT_MEAT_PIGSKIN,
+    LOOT_WANTED_MOB_DROP,
     MAX_HAZARDS,
+    MAX_LOOT,
     MAX_MOBS,
     MOB_FEAT_DIM,
     MOB_OFFSET,
@@ -89,40 +103,76 @@ from . import (
     TORCH_BASE_LIGHT_RADIUS,
     TORCH_SKILL_DURATION_SECS,
     TORCH_SKILL_LIGHT_RADIUS,
-    V_CRAFT_ARMORWOOD,
-    V_CRAFT_FOOTBALLHAT,
+    V_CRAFT_ARMOR,
     V_CRAFT_TORCH,
+    V_CRAFT_WEAPON,
     V_DETACH_HEAD,
     V_DROP_LANTERN,
     V_EAT_GLOWBERRY,
     V_EAT_HEAL_MEAT,
     V_EAT_HEAL_QUICK,
-    V_EQUIP_ARMORWOOD,
-    V_EQUIP_AXE,
-    V_EQUIP_FOOTBALLHAT,
-    V_EQUIP_HAMBAT,
+    V_EQUIP_BEST_BODY_ARMOR,
+    V_EQUIP_BEST_HEAD_ARMOR,
+    V_EQUIP_BEST_WEAPON,
     V_EQUIP_LANTERN,
-    V_EQUIP_PICKAXE,
-    V_EQUIP_SPEAR,
+    V_EQUIP_SPEED_ITEM,
     V_EQUIP_TORCH,
     V_NONE,
-    V_PICKUP_GROUND_GEAR,
     V_PICKUP_LANTERN,
     V_PICKUP_TORCH,
     V_PLAY_PANFLUTE,
     V_REFUEL_LANTERN,
     V_TOSS_TORCH,
-    V_UNEQUIP_HANDS,
     VERB_ACTIONS,
     WILSON_BASE_MELEE_RANGE,
+    WILSON_BASE_RUN_SPEED,
     WILSON_MAX_HP,
     WILSON_MAX_HUNGER,
     WILSON_MAX_SANITY,
 )
 
 # ---------------------------------------------------------------------------
-# Authoritative Build 768999 Item / Prefab / Animation Lookup Tables
+# Authoritative Build 768999 Item / Weapon / Armor / Loot Lookup Tables (#252)
 # ---------------------------------------------------------------------------
+
+# (base_damage, max_swings, walk_speed_mult, ignites, san_drain_per_min, hands_role, range)
+WEAPON_STATS: dict[str, tuple[float, int, float, bool, float, int, float]] = {
+    "pickaxe":               (27.2,  33, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "goldenpickaxe":         (27.2, 132, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "axe":                   (27.2, 100, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "goldenaxe":             (27.2, 400, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "moonglassaxe":          (34.0, 100, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "multitool_axe_pickaxe": (42.5, 400, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "shovel":                (17.0,  25, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "goldenshovel":          (17.0, 100, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "hammer":                (17.0,  75, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "torch":                 (17.0, 999, 1.00, True,   0.0, HANDS_ROLE_LIGHT,      2.0),
+    "lantern":               (10.0, 999, 1.00, False,  0.0, HANDS_ROLE_LIGHT,      2.0),
+    "cane":                  (17.0, 999, 1.25, False,  0.0, HANDS_ROLE_SPEED_TOOL, 2.0),
+    "spear":                 (34.0, 150, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "hambat":                (59.5, 999, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "tentaclespike":         (51.0, 100, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "batbat":                (42.5,  75, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+    "nightsword":            (68.0, 100, 1.00, False, 20.0, HANDS_ROLE_MELEE,      2.0),
+    "ruins_bat":             (59.5, 200, 1.10, False,  0.0, HANDS_ROLE_MELEE,      2.0),
+}
+
+# (absorb_fraction, max_durability_hp, walk_speed_mult)
+HEAD_ARMOR_STATS: dict[str, tuple[float, float, float]] = {
+    "footballhat":   (0.80,  315.0, 1.00),
+    "slurtlehat":    (0.90,  525.0, 1.00),
+    "ruinshat":      (0.90,  840.0, 1.00),
+    "wathgrithrhat": (0.80,  525.0, 1.00),
+    "beehat":        (0.80, 1050.0, 1.00),
+}
+
+BODY_ARMOR_STATS: dict[str, tuple[float, float, float]] = {
+    "armorgrass":        (0.60,  157.5, 1.00),
+    "armorwood":         (0.80,  315.0, 1.00),
+    "armormarble":       (0.95,  735.0, 0.70),
+    "armorsnurtleshell": (0.60,  735.0, 1.00),
+    "armorruins":        (0.90, 1260.0, 1.00),
+}
 
 # HP heal foods: `blue_cap_cooked` (-3 HP) is STRICTLY EXCLUDED!
 QUICK_HEAL_PREFABS: frozenset[str] = frozenset(
@@ -179,6 +229,40 @@ MEAT_AGGRO_PREFABS: frozenset[str] = frozenset(
     }
 )
 
+# Ground drops that hungry/thieving mobs can eat or steal (#252)
+MOB_EDIBLE_LOOT_PREFABS: frozenset[str] = MEAT_AGGRO_PREFABS | frozenset(
+    {
+        "carrot",
+        "cave_banana",
+        "honey",
+        "berries",
+        "berries_juicy",
+        "red_cap",
+        "green_cap",
+        "blue_cap",
+    }
+)
+
+# Live ambient critters that must NEVER enter loot/dropped-gear tokens (#251 R1 robin bug!)
+LIVE_ANIMAL_EXCLUDE_PREFABS: frozenset[str] = frozenset(
+    {
+        "robin",
+        "robin_winter",
+        "crow",
+        "canary",
+        "puffin",
+        "rabbit",
+        "mole",
+        "butterfly",
+        "fireflies",
+        "mosquito",
+        "chester",
+        "hutch",
+    }
+)
+
+DEFAULT_URGENT_LOOT_PREFABS: frozenset[str] = frozenset({"meat", "pigskin"})
+
 AXE_PREFABS: frozenset[str] = frozenset({"axe", "goldenaxe", "moonglassaxe"})
 PICKAXE_PREFABS: frozenset[str] = frozenset(
     {"pickaxe", "goldenpickaxe", "multitool_axe_pickaxe"}
@@ -189,14 +273,29 @@ BACKPACK_PREFABS: frozenset[str] = frozenset(
 DROPPED_GEAR_PREFABS: frozenset[str] = frozenset(
     {
         "footballhat",
+        "slurtlehat",
+        "ruinshat",
+        "wathgrithrhat",
+        "armorgrass",
         "armorwood",
+        "armormarble",
+        "armorsnurtleshell",
+        "armorruins",
         "hambat",
         "spear",
         "axe",
         "goldenaxe",
+        "moonglassaxe",
         "pickaxe",
         "goldenpickaxe",
+        "multitool_axe_pickaxe",
+        "shovel",
         "hammer",
+        "cane",
+        "tentaclespike",
+        "batbat",
+        "nightsword",
+        "ruins_bat",
         "panflute",
         "backpack",
         "piggyback",
@@ -211,7 +310,24 @@ DROPPED_GEAR_PREFABS: frozenset[str] = frozenset(
     }
 )
 
-# Unified animation table (docs/COMBAT_ONTOLOGY.md §4.1)
+SUPPLY_LOOT_PREFABS: frozenset[str] = frozenset(
+    {
+        "twigs",
+        "cutgrass",
+        "flint",
+        "rocks",
+        "goldnugget",
+        "log",
+        "rope",
+        "boards",
+        "cutstone",
+        "lightbulb",
+        "wormlight",
+        "wormlight_lesser",
+    }
+)
+
+# Unified animation table
 RAW_ANIM_TO_UNIFIED: dict[str, int] = {
     # 0: IDLE
     "idle": ANIM_IDLE,
@@ -389,14 +505,14 @@ HAZARD_PREFAB_TABLE: dict[str, tuple[int, float, bool, bool, bool]] = {
 
 
 # ---------------------------------------------------------------------------
-# Pure Helper Functions (Species, Anim, Weapons, Heals, 16-Ray `proj > 0`)
+# Pure Helper Functions (Species, Anim, Weapons/Armor, Heals, 16-Ray `proj > 0`)
 # ---------------------------------------------------------------------------
 
 
 def _tag_set(ent: dict[str, Any]) -> set[str]:
     raw = ent.get("tags")
     if isinstance(raw, (list, tuple, set)):
-        return {str(x) for x in raw}
+        return {str(x).lower() for x in raw}
     return set()
 
 
@@ -412,31 +528,29 @@ def detect_species_id(
 
     if p == "pigman":
         if bool(e.get("monster")) or bool(e.get("frankenpig")) or ("monster" in tags):
-            return SPECIES_NAME_TO_ID["frankenpig"]  # 8
+            return SPECIES_NAME_TO_ID["frankenpig"]
         if bool(e.get("werepig")) or ("werepig" in tags):
-            return SPECIES_NAME_TO_ID["werepig"]     # 7
-        return SPECIES_NAME_TO_ID["pigman"]          # 9
+            return SPECIES_NAME_TO_ID["werepig"]
+        return SPECIES_NAME_TO_ID["pigman"]
     if p == "pigguard":
-        return SPECIES_NAME_TO_ID["pigman"]          # 9
+        return SPECIES_NAME_TO_ID["pigman"]
     if p == "bunnyman":
         if bool(e.get("beardlord")) or ("beardlord" in tags) or float(player_san) <= 80.0:
-            return SPECIES_NAME_TO_ID["bunnyman_beardlord"]  # 20
-        return SPECIES_NAME_TO_ID["bunnyman"]                # 19
+            return SPECIES_NAME_TO_ID["bunnyman_beardlord"]
+        return SPECIES_NAME_TO_ID["bunnyman"]
     if p == "monkey":
         if bool(e.get("nightmare")) or ("nightmare" in tags) or bool(e.get("variant")):
-            return SPECIES_NAME_TO_ID["monkey_nightmare"]    # 25
-        return SPECIES_NAME_TO_ID["monkey_normal"]           # 24
+            return SPECIES_NAME_TO_ID["monkey_nightmare"]
+        return SPECIES_NAME_TO_ID["monkey_normal"]
     if p == "mermguard":
-        return SPECIES_NAME_TO_ID["merm"]                    # 13
+        return SPECIES_NAME_TO_ID["merm"]
     if p in SPECIES_NAME_TO_ID:
         return SPECIES_NAME_TO_ID[p]
-    return SPECIES_NAME_TO_ID["unknown_other"]               # 39
+    return SPECIES_NAME_TO_ID["unknown_other"]
 
 
 def is_panflute_susceptible(species_id: int, ent: Optional[dict[str, Any]] = None) -> bool:
-    """Exact DST Build 768999 Pan Flute susceptibility check.
-    Never relies solely on `HasTag('sleeper')`: explicitly rejects `frankenpig` (id 8)
-    and seasonal `vampire_bunny` as well as all non-sleeper species."""
+    """Exact DST Build 768999 Pan Flute susceptibility check (`frankenpig` excluded!)."""
     if species_id in PANFLUTE_IMMUNE_SPECIES:
         return False
     if ent is not None:
@@ -459,15 +573,7 @@ def map_unified_anim(
     species_id: int,
     ent: Optional[dict[str, Any]] = None,
 ) -> int:
-    """Map raw client anim + replicated tags to `UNIFIED_ANIM` (`0..=9`).
-
-    Priority order (docs/COMBAT_ONTOLOGY.md §4.1):
-    1. Underground / invisible tag override (`invisible` except `atk_pre`, or `mole && noattack`)
-    2. Explicit recovery exit clips (`unhide`, `emerge`) BEFORE `SHELL_HIDE`
-    3. Shell / hiding tag or clip (`hide*`, `hit_shield`, `hiding`, `shell`)
-    4. Sleep tag or clip (`sleep_*`, `sleeping`)
-    5. Exact animation name lookup table
-    """
+    """Map raw client anim + replicated tags to `UNIFIED_ANIM` (`0..=9`)."""
     a = str(anim_name or "").strip().lower()
     e = ent or {}
     tags = _tag_set(e)
@@ -476,28 +582,18 @@ def map_unified_anim(
     noattack = bool(e.get("noattack")) or ("noattack" in tags)
     hiding = bool(e.get("hiding")) or ("hiding" in tags) or bool(e.get("shell")) or ("shell" in tags)
     sleeping = bool(e.get("sleeping")) or ("sleeping" in tags)
-
     is_stun_anim = a in ("stun_pre", "stun_loop", "stun_hit", "stun_pst", "shock_to_stun") or a.startswith("stun")
 
-    # Priority 1: underground burrow or shadow vanish override (stunned mole on surface stays HIT_FLINCH!)
     if (invisible and a != "atk_pre") or (
         species_id == SPECIES_NAME_TO_ID["mole"] and noattack and not is_stun_anim
     ):
         return ANIM_BURROW_OR_TELEPORT
-
-    # Priority 2: explicit 0% DR exit states must NOT alias with armored SHELL_HIDE
     if a in ("unhide", "emerge"):
         return ANIM_RECOVERY
-
-    # Priority 3: armored shell hide
     if hiding or a in ("hide", "hide_pre", "hide_loop", "hit_shield"):
         return ANIM_SHELL_HIDE
-
-    # Priority 4: sleep
     if sleeping or a in ("sleep_pre", "sleep_loop", "sleep_pst"):
         return ANIM_SLEEP
-
-    # Priority 5: direct clip table (with clean prefix fallbacks)
     if a in RAW_ANIM_TO_UNIFIED:
         return RAW_ANIM_TO_UNIFIED[a]
     if a.startswith(("walk_", "run_", "were_walk_", "were_run_", "halloween_walk_", "halloween_run_", "roll_")):
@@ -509,42 +605,48 @@ def map_unified_anim(
     return ANIM_OTHER
 
 
-def weapon_damage(prefab: Optional[str], freshness_or_pct: float = 1.0) -> float:
-    """Exact Wilson raw weapon damage (docs/COMBAT_ONTOLOGY.md §2.3)."""
+def weapon_attributes(
+    prefab: Optional[str],
+    pct: float = 1.0,
+) -> tuple[float, float, int, float, bool, float, int, float]:
+    """Return `(dmg, uses_pct, hits_rem, speed_mult, ignites, san_drain_per_min, role, melee_range)`."""
     p = str(prefab or "").strip().lower()
-    if p == "hambat":
-        fresh = max(0.0, min(1.0, float(freshness_or_pct)))
-        return 59.5 * (0.5 + 0.5 * fresh)
-    if p == "spear":
-        return 34.0
-    if p in AXE_PREFABS:
-        return 27.2
-    if p in PICKAXE_PREFABS:
-        return 27.2
-    if p in ("hammer", "torch"):
-        return 17.0
-    # unarmed / lantern / unknown
-    return 10.0
-
-
-def hands_category_index(prefab: Optional[str]) -> int:
-    """Map equipped hands prefab -> `hands_onehot[8]` index."""
-    p = str(prefab or "").strip().lower()
+    u = max(0.0, min(1.0, float(pct)))
     if not p:
-        return 0
-    if p == "hambat":
-        return 1
-    if p == "spear":
-        return 2
-    if p in AXE_PREFABS:
-        return 3
-    if p in PICKAXE_PREFABS:
-        return 4
-    if p == "lantern":
-        return 5
-    if p == "torch":
-        return 6
-    return 7
+        return (10.0, 1.0, 999, 1.0, False, 0.0, HANDS_ROLE_UNARMED, WILSON_BASE_MELEE_RANGE)
+    if p in WEAPON_STATS:
+        base_dmg, max_hits, spd, ign, san_d, role, rng = WEAPON_STATS[p]
+        if p == "hambat":
+            dmg = 59.5 * (0.5 + 0.5 * u)
+            hits_rem = 999
+        elif max_hits >= 999:
+            dmg = base_dmg
+            hits_rem = 999
+        else:
+            dmg = base_dmg
+            hits_rem = max(1, int(round(max_hits * u))) if u > 0.0 else 0
+        return (dmg, u, hits_rem, spd, ign, san_d, role, rng)
+    return (10.0, u, 999, 1.0, False, 0.0, HANDS_ROLE_UNARMED, WILSON_BASE_MELEE_RANGE)
+
+
+def weapon_damage(prefab: Optional[str], freshness_or_pct: float = 1.0) -> float:
+    """Exact Wilson raw weapon damage across the full Build 768999 roster."""
+    return weapon_attributes(prefab, freshness_or_pct)[0]
+
+
+def hands_role_index(prefab: Optional[str]) -> int:
+    """Map equipped hands prefab -> `hands_role_onehot[4]` (`0=unarmed, 1=melee, 2=light, 3=speed_tool`)."""
+    return weapon_attributes(prefab, 1.0)[6]
+
+
+def head_armor_absorb(prefab: Optional[str]) -> float:
+    p = str(prefab or "").strip().lower()
+    return HEAD_ARMOR_STATS[p][0] if p in HEAD_ARMOR_STATS else 0.0
+
+
+def body_armor_stats(prefab: Optional[str]) -> tuple[float, float, float]:
+    p = str(prefab or "").strip().lower()
+    return BODY_ARMOR_STATS.get(p, (0.0, 0.0, 1.0))
 
 
 def count_heal_items(items: Sequence[dict[str, Any]] | dict[str, int]) -> tuple[int, int]:
@@ -568,7 +670,6 @@ def count_heal_items(items: Sequence[dict[str, Any]] | dict[str, int]) -> tuple[
         p = str(it.get("prefab") or "").strip().lower()
         if p in EXCLUDED_HEAL_PREFABS:
             continue
-        # Exclude spoiled foods (< 20% freshness -> 0 HP!) if freshness is provided
         fresh = it.get("fresh")
         if fresh is None:
             fresh = it.get("perish")
@@ -603,7 +704,7 @@ def detect_carrying_meat(items: Sequence[dict[str, Any]] | dict[str, int]) -> bo
 
 
 def classify_hazard(ent: dict[str, Any]) -> tuple[int, float, bool, bool, bool]:
-    """Classify a hazard/light/drop/obstacle dict -> `(kind_id, radius, is_damaging, is_light, is_destructible)`."""
+    """Classify a hazard/light/obstacle dict -> `(kind_id, radius, is_damaging, is_light, is_destructible)`."""
     if ent.get("kind_id") is not None:
         kid = max(0, min(17, int(ent["kind_id"])))
         raw_r = ent.get("r") if ent.get("r") is not None else ent.get("radius")
@@ -674,19 +775,13 @@ def compute_rays_16(
     on_web_now: bool = False,
     always_lit: bool = True,
 ) -> np.ndarray:
-    """Compute `[16, 4]` compass rays aligned 1:1 with `move_17` dirs `1..=16`.
-
-    Enforces the exact **`proj > 0`** escape-hemisphere invariant (`docs/COMBAT_ONTOLOGY.md` §4.2):
-    brushing an obstacle clips forward rays facing into the obstacle while leaving backward/tangent
-    escape rays unobstructed!
-    """
+    """Compute `[16, 4]` compass rays aligned 1:1 with `move_17` dirs `1..=16` (`proj > 0` invariant)."""
     out = np.zeros((NUM_RAYS, RAY_FEAT_DIM), dtype=np.float32)
     for i in range(NUM_RAYS):
         ang = i * (math.tau / NUM_RAYS)
         ux = math.cos(ang)
         uz = math.sin(ang)
 
-        # Channel 0: ground passability + solid obstacle clearance (`proj > 0` invariant!)
         best_clr = RAY_MAX_RANGE
         if passable_fn is not None:
             for step in range(1, 41):
@@ -703,11 +798,10 @@ def compute_rays_16(
                     break
 
         for ox, oz, orad in solid_obstacles:
-            eff_r = float(orad) + 0.5  # obstacle radius + Wilson phys_radius
+            eff_r = float(orad) + 0.5
             rx = ox - px
             rz = oz - pz
             proj = rx * ux + rz * uz
-            # STRICT `proj > 0` escape-hemisphere check!
             if proj > 0.0 and proj - eff_r < best_clr:
                 perp2 = (rx * rx + rz * rz) - proj * proj
                 if perp2 < eff_r * eff_r:
@@ -716,7 +810,6 @@ def compute_rays_16(
                     if hit < best_clr:
                         best_clr = hit
 
-        # Channel 1: web clearance
         web_clr = 0.0 if on_web_now else RAY_MAX_RANGE
         if web_clr > 0.0 and web_zones:
             for wx, wz, wr in web_zones:
@@ -734,7 +827,6 @@ def compute_rays_16(
                         if hit < web_clr:
                             web_clr = hit
 
-        # Channel 2: light coverage over [0, min(8.0, best_clr)]
         if always_lit:
             light_cov = 1.0
         else:
@@ -751,7 +843,6 @@ def compute_rays_16(
                         lit_cnt += 1
                 light_cov = lit_cnt / float(n_samples)
 
-        # Channel 3: road ahead in [1.0, min(6.0, best_clr)]
         road_ahead = 0.0
         if road_fn is not None and best_clr >= 1.0:
             hi_r = min(6.0, best_clr)
@@ -768,7 +859,6 @@ def compute_rays_16(
 
 
 def _parse_live_rays16(p: dict[str, Any]) -> Optional[np.ndarray]:
-    """Parse live `p.rays16` (`16x4`) or `p.clr16` (`16x4` or flat `64`) if valid and finite."""
     raw = p.get("rays16")
     if raw is None:
         raw = p.get("clr16")
@@ -787,7 +877,6 @@ def _parse_live_rays16(p: dict[str, Any]) -> Optional[np.ndarray]:
             return np.clip(arr.reshape(NUM_RAYS, RAY_FEAT_DIM), 0.0, 1.0)
         return None
     if arr.shape == (NUM_RAYS,):
-        # Single-channel clearance fallback: fill web=1, light=1, road=0
         if np.all(np.isfinite(arr)):
             out = np.zeros((NUM_RAYS, RAY_FEAT_DIM), dtype=np.float32)
             out[:, 0] = np.clip(arr, 0.0, 1.0)
@@ -809,7 +898,6 @@ def _is_valid_torch_toss_confirm(raw_busy: bool, p_anim: str) -> bool:
 
 
 def map_combat_rpc_to_verb(rpc: dict[str, Any]) -> int:
-    """Map an observed live client RPC dict to its confirmation verb ID (for tracker timers)."""
     name = rpc.get("rpc")
     act = rpc.get("action")
     item = rpc.get("item") or {}
@@ -833,33 +921,32 @@ def map_combat_rpc_to_verb(rpc: dict[str, Any]) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Stateful Client-Visible Frame -> Observation & Mask Tracker
+# Stateful Client-Visible Frame -> Observation & Mask Tracker (`combat_v2`)
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class CombatFrameObsResult:
-    obs: np.ndarray                 # float32 [840]
-    move_mask: np.ndarray           # uint8   [17]
-    verb_mask: np.ndarray           # uint8   [40]
-    slot_guids: list[Optional[str]] # len 16: GUID occupying mob_tokens[k]
-    slot_species: list[int]         # len 16: species_id (or -1 if empty)
+    obs: np.ndarray                                            # float32 [948]
+    move_mask: np.ndarray                                      # uint8   [17]
+    verb_mask: np.ndarray                                      # uint8   [44]
+    slot_guids: list[Optional[str]]                            # len 16: mob GUIDs (`ATTACK_SLOT_0..15`)
+    slot_species: list[int]                                    # len 16: mob species_id (-1 if empty)
     px: float
     pz: float
     mode_id: int
     recorded_torches: list[dict[str, Any]]
+    loot_guids: list[Optional[str]] = field(default_factory=lambda: [None] * MAX_LOOT)
+    loot_prefabs: list[Optional[str]] = field(default_factory=lambda: [None] * MAX_LOOT)
+    loot_kinds: list[int] = field(default_factory=lambda: [-1] * MAX_LOOT)
+    loot_urgent: list[bool] = field(default_factory=lambda: [False] * MAX_LOOT)
+    loot_wanted: list[bool] = field(default_factory=lambda: [False] * MAX_LOOT)
+    hazard_kinds: list[int] = field(default_factory=lambda: [-1] * MAX_HAZARDS)
+    timestamp: float = 0.0
 
 
 class CombatFrameObsTracker:
-    """Single-source-of-truth 100% client-visible `combat_v1` (`OBS_DIM = 840`) feature extractor.
-
-    Tracks strictly client-visible temporal derivatives across frames:
-    - Player & mob/hazard finite-difference velocities
-    - Monotonic `UNIFIED_ANIM` `state_elapsed` timers per entity GUID
-    - Darkness duration (`dark_elapsed`), attack swing timer (`swing_elapsed`)
-    - Confirmed glowberry duration (`glow_rem`), tossed ground torches, & `icehound` `3.0 s` chill timer
-    - Hazard first-seen ages (`age_secs`)
-    """
+    """Single-source-of-truth 100% client-visible `combat_v2` (`OBS_DIM = 948`, `VERB = 44`) extractor."""
 
     def __init__(self) -> None:
         self.reset()
@@ -886,10 +973,11 @@ class CombatFrameObsTracker:
 
         # Per-entity monotonic tracking keyed by GUID string
         self.mob_pos_prev: dict[str, tuple[float, float]] = {}
-        self.mob_anim_state: dict[str, tuple[int, float]] = {}  # guid -> (unified_anim_id, start_t)
+        self.mob_anim_state: dict[str, tuple[int, float]] = {}
         self.prev_icehounds: dict[str, tuple[float, float]] = {}
         self.haz_pos_prev: dict[str, tuple[float, float]] = {}
         self.haz_first_seen: dict[str, float] = {}
+        self.loot_first_seen: dict[str, float] = {}
 
     def observe_rpcs(
         self,
@@ -899,7 +987,6 @@ class CombatFrameObsTracker:
         pz: float,
         torch_skill: bool = True,
     ) -> None:
-        """Register pending inventory-delta confirmations from client-emitted RPCs."""
         for rpc in rpcs or ():
             if not isinstance(rpc, dict):
                 continue
@@ -923,14 +1010,15 @@ class CombatFrameObsTracker:
                 self.pending_pickup_torch_until_t = -99.0
 
     def extract_frame(self, frame: dict[str, Any]) -> CombatFrameObsResult:
-        """Convert one live `combat_rl` JSON snapshot into `(obs_840, move_mask_17, verb_mask_40, slot_guids_16)`."""
+        """Convert one live `combat_rl` JSON snapshot into `(obs_948, move_mask_17, verb_mask_44, slot_guids_16, loot_guids_8)`."""
         t = float(frame.get("sim_t", 0.0) or 0.0)
         dt = max(0.0, t - self.prev_t) if self.prev_t is not None else 0.10
         lc = str(frame.get("lc") or "in_game")
         world = frame.get("world") or {}
         goal = frame.get("goal") or {}
-        p = frame.get("p") or {}
-        inv = p.get("inv") if isinstance(p.get("inv"), dict) else {}
+        p = frame.get("p") or frame.get("player") or {}
+        inv = p.get("inv") if isinstance(p.get("inv"), dict) else (frame.get("inv") if isinstance(frame.get("inv"), dict) else {})
+        craft = frame.get("craft") if isinstance(frame.get("craft"), dict) else (p.get("craft") if isinstance(p.get("craft"), dict) else {})
 
         px = float(p.get("x", 0.0) or 0.0)
         pz = float(p.get("z", 0.0) or 0.0)
@@ -948,38 +1036,26 @@ class CombatFrameObsTracker:
             gt["rem"] -= dt
         self.ground_torches = [gt for gt in self.ground_torches if gt["rem"] > 0.0]
 
-        # Player velocity (use explicit vx/vz if supplied, else finite diff)
         if p.get("vx") is not None and p.get("vz") is not None:
-            pvx = float(p["vx"])
-            pvz = float(p["vz"])
+            pvx, pvz = float(p["vx"]), float(p["vz"])
         elif self.prev_px is not None and self.prev_pz is not None and dt > 1e-3:
             pvx = (px - self.prev_px) / dt
             pvz = (pz - self.prev_pz) / dt
         else:
             pvx, pvz = 0.0, 0.0
 
-        # Player rotation (`rot_rad = -math.radians(rot_deg)` DST sign convention)
         p_rot_rad = -math.radians(float(p.get("rot", 0.0) or 0.0))
         p_anim = str(p.get("anim") or "").strip().lower()
         p_moving = bool(p.get("moving", p.get("mv", False)))
         raw_busy = bool(p.get("busy", False))
         p_crafting = bool(p.get("crafting", p_anim in ("build_pre", "build_loop")))
-        # Klei SGwilson clears "busy" at F4 of dolongaction; mask build_pre/build_loop as busy!
         p_busy = raw_busy or p_crafting
         p_attacking = bool(p.get("attacking", p.get("atk", False)))
         p_electrocuted = bool(p.get("electrocuted", False)) or p_anim in (
-            "shock",
-            "shock_pst",
-            "shock_to_stun",
-            "electrocute",
+            "shock", "shock_pst", "shock_to_stun", "electrocute",
         )
         p_frozen = bool(p.get("frozen", False)) or p_anim in ("frozen", "frozen_loop_pst")
-        p_flinching = (
-            bool(p.get("flinching", False))
-            or p_anim in ("hit", "hit_darkness")
-            or p_electrocuted
-            or p_frozen
-        )
+        p_flinching = bool(p.get("flinching", False)) or p_anim in ("hit", "hit_darkness") or p_electrocuted or p_frozen
 
         if p_attacking:
             self.swing_elapsed = (self.swing_elapsed + dt) if self.prev_attacking else 0.0
@@ -1010,10 +1086,11 @@ class CombatFrameObsTracker:
 
         taking_fire_dmg = bool(p.get("taking_fire_dmg", p.get("fire_dmg", False)))
 
-        # Equipment & inventory helpers (read from `p` or nested `p.inv`)
-        def _get_inv(key: str, default: Any = 0) -> Any:
+        def _get_inv(key: str, default: Any = None) -> Any:
             if key in inv and inv[key] is not None:
                 return inv[key]
+            if key in craft and craft[key] is not None:
+                return craft[key]
             if key in p and p[key] is not None:
                 return p[key]
             return default
@@ -1036,47 +1113,156 @@ class CombatFrameObsTracker:
         wearing_backpack = bool(
             p.get("wearing_backpack", False) or (body in BACKPACK_PREFABS)
         )
-        # Defensively zero non-armor head/body percentages to match Rust `obs.rs` parity (0.0)
         if slurper_on_head:
             head_pct = 0.0
         if wearing_backpack:
             body_pct = 0.0
 
+        # Abstract equipped weapon attributes (honor precomputed 0.21.0 floats or compute from Build 768999 table)
+        w_dmg, w_upct, w_hits, w_spd, w_ign, w_sand, w_role, w_rng = weapon_attributes(hands, hands_pct)
+        if _get_inv("hands_role") is not None:
+            w_role = max(0, min(3, int(_get_inv("hands_role"))))
+        eq_dmg = float(_get_inv("eq_dmg")) if _get_inv("eq_dmg") is not None else w_dmg
+        eq_uses_pct = float(_get_inv("eq_uses_pct")) if (_get_inv("eq_uses_pct") is not None and hands is not None) else w_upct
+        eq_hits_rem = int(_get_inv("eq_hits_rem")) if (_get_inv("eq_hits_rem") is not None and hands is not None) else w_hits
+        eq_range = float(_get_inv("eq_range")) if _get_inv("eq_range") is not None else w_rng
+        eq_ignites = bool(_get_inv("eq_ignites")) if _get_inv("eq_ignites") is not None else w_ign
+        eq_san_drain = float(_get_inv("eq_san_drain")) if _get_inv("eq_san_drain") is not None else w_sand
+
+        # Abstract head/body armor attributes
+        head_abs = float(_get_inv("head_absorb")) if _get_inv("head_absorb") is not None else (
+            0.0 if (slurper_on_head or head_pct <= 0.0) else head_armor_absorb(head)
+        )
+        b_abs_def, _, b_spd_def = body_armor_stats(body)
+        body_abs = float(_get_inv("body_absorb")) if _get_inv("body_absorb") is not None else (
+            0.0 if (wearing_backpack or body_pct <= 0.0) else b_abs_def
+        )
+        head_dur_pct = 0.0 if head_abs <= 0.0 else max(0.0, min(1.0, head_pct))
+        body_dur_pct = 0.0 if body_abs <= 0.0 else max(0.0, min(1.0, body_pct))
+
+        # Stowed weapons, speed tool, spare armors from raw_items OR legacy/0.21.0 summary fields
+        raw_items = inv.get("items", p.get("inv_items"))
+        stowed_melee: list[tuple[float, int]] = []
+        spare_heads: list[float] = []
+        spare_bodies: list[float] = []
+        inv_has_speed = False
+        inv_speed_bonus = 0.0
+
+        if isinstance(raw_items, list):
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                ip = str(it.get("prefab") or "").strip().lower()
+                if not ip:
+                    continue
+                cnt = max(1, int(it.get("count", it.get("stacksize", 1)) or 1))
+                ipct = float(
+                    it.get("pct", it.get("fresh", it.get("perish", it.get("perish_percent", 1.0))))
+                    if any(it.get(k) is not None for k in ("pct", "fresh", "perish", "perish_percent"))
+                    else 1.0
+                )
+                if ip in WEAPON_STATS:
+                    idmg, _, ihits, ispd, _, _, irole, _ = weapon_attributes(ip, ipct)
+                    if irole == HANDS_ROLE_MELEE and ihits > 0:
+                        for _ in range(cnt):
+                            stowed_melee.append((idmg, ihits))
+                    elif irole == HANDS_ROLE_SPEED_TOOL:
+                        inv_has_speed = True
+                        inv_speed_bonus = max(inv_speed_bonus, max(0.0, ispd - 1.0))
+                if ip in HEAD_ARMOR_STATS and ipct > 0.0:
+                    for _ in range(cnt):
+                        spare_heads.append(HEAD_ARMOR_STATS[ip][0])
+                if ip in BODY_ARMOR_STATS and ipct > 0.0:
+                    for _ in range(cnt):
+                        spare_bodies.append(BODY_ARMOR_STATS[ip][0])
+
+        # Also support legacy/summary inventory keys (hambat_pct/has_spear/has_axe/has_pickaxe/spare_hats/spare_armorwood)
         hambat_fresh = float(_get_inv("hambat_pct", _get_inv("hambat_fresh", 0.0)) or 0.0)
-        if hands == "hambat" and hambat_fresh <= 0.0:
-            hambat_fresh = max(0.0, min(1.0, hands_pct))
-        has_hambat = hambat_fresh > 0.0 or bool(_get_inv("has_hambat", False)) or hands == "hambat"
-        has_spear = bool(_get_inv("has_spear", False)) or hands == "spear"
-        has_axe = bool(_get_inv("has_axe", _get_inv("has_axe_any", False))) or (hands in AXE_PREFABS)
-        has_pickaxe = bool(_get_inv("has_pickaxe", _get_inv("has_pickaxe_any", False))) or (hands in PICKAXE_PREFABS)
-        has_hammer = bool(_get_inv("has_hammer", False)) or hands == "hammer"
+        if not stowed_melee:
+            if (hambat_fresh > 0.0 or bool(_get_inv("has_hambat", False))) and hands != "hambat":
+                stowed_melee.append((weapon_damage("hambat", hambat_fresh or 1.0), 999))
+            if bool(_get_inv("has_spear", False)) and hands != "spear":
+                stowed_melee.append((34.0, 150))
+            if bool(_get_inv("has_axe", _get_inv("has_axe_any", False))) and hands not in AXE_PREFABS:
+                stowed_melee.append((27.2, 100))
+            if bool(_get_inv("has_pickaxe", _get_inv("has_pickaxe_any", False))) and hands not in PICKAXE_PREFABS:
+                stowed_melee.append((27.2, 33))
+            if bool(_get_inv("has_hammer", False)) and hands != "hammer":
+                stowed_melee.append((17.0, 75))
 
-        eq_wpn_dmg = weapon_damage(hands, hands_pct if hands == "hambat" else 1.0)
-        eq_wpn_pct = 1.0 if hands is None else max(0.0, min(1.0, hands_pct))
+        if _get_inv("best_inv_dmg") is not None:
+            best_inv_dmg = float(_get_inv("best_inv_dmg"))
+        else:
+            best_inv_dmg = max((d for d, _ in stowed_melee), default=0.0)
 
-        best_melee_dmg = eq_wpn_dmg if hands not in (None, "lantern", "torch") else 10.0
-        if has_hambat:
-            best_melee_dmg = max(best_melee_dmg, weapon_damage("hambat", hambat_fresh))
-        if has_spear:
-            best_melee_dmg = max(best_melee_dmg, 34.0)
-        if has_axe or has_pickaxe:
-            best_melee_dmg = max(best_melee_dmg, 27.2)
-        if has_hammer:
-            best_melee_dmg = max(best_melee_dmg, 17.0)
+        if _get_inv("best_inv_hits") is not None:
+            best_inv_hits = int(_get_inv("best_inv_hits"))
+        else:
+            best_inv_hits = max(
+                (h for d, h in stowed_melee if d >= best_inv_dmg - 0.1),
+                default=0,
+            )
 
+        if _get_inv("backup_melee_cnt") is not None:
+            backup_melee_cnt = int(_get_inv("backup_melee_cnt"))
+        else:
+            backup_melee_cnt = len(stowed_melee)
+
+        has_speed_item = (
+            bool(_get_inv("has_speed_item"))
+            if _get_inv("has_speed_item") is not None
+            else (inv_has_speed or bool(_get_inv("has_cane", False)) or w_role == HANDS_ROLE_SPEED_TOOL)
+        )
+        if _get_inv("speed_item_bonus") is not None:
+            speed_item_bonus = float(_get_inv("speed_item_bonus"))
+        else:
+            speed_item_bonus = max(inv_speed_bonus, (w_spd - 1.0) if w_role == HANDS_ROLE_SPEED_TOOL else (0.25 if has_speed_item else 0.0))
+
+        spare_head_cnt = (
+            int(_get_inv("spare_head_cnt"))
+            if _get_inv("spare_head_cnt") is not None
+            else (len(spare_heads) if spare_heads else int(_get_inv("spare_hats", _get_inv("hats", 0)) or 0))
+        )
+        best_spare_head_abs = (
+            float(_get_inv("best_spare_head_abs"))
+            if _get_inv("best_spare_head_abs") is not None
+            else (max(spare_heads) if spare_heads else (0.80 if spare_head_cnt > 0 else 0.0))
+        )
+        spare_body_cnt = (
+            int(_get_inv("spare_body_cnt"))
+            if _get_inv("spare_body_cnt") is not None
+            else (len(spare_bodies) if spare_bodies else int(_get_inv("spare_armorwood", 0) or 0))
+        )
+        best_spare_body_abs = (
+            float(_get_inv("best_spare_body_abs"))
+            if _get_inv("best_spare_body_abs") is not None
+            else (max(spare_bodies) if spare_bodies else (0.80 if spare_body_cnt > 0 else 0.0))
+        )
+
+        # Effective move_speed_mult (speed / 6.0)
+        if p.get("move_speed_mult") is not None:
+            move_speed_mult = float(p["move_speed_mult"])
+        elif p.get("run_speed") is not None:
+            move_speed_mult = float(p["run_speed"]) / WILSON_BASE_RUN_SPEED
+        else:
+            mult = w_spd * (1.0 if wearing_backpack else b_spd_def)
+            if on_road:
+                mult *= 1.30
+            if on_web:
+                mult *= 0.60
+            move_speed_mult = mult
+
+        # Survival & light counts
         has_lantern_carried = bool(_get_inv("has_lantern", _get_inv("has_lantern_carried", False))) or hands == "lantern"
         lantern_pct = float(_get_inv("lantern_pct", 0.0) or 0.0)
         if hands == "lantern" and lantern_pct <= 0.0:
             lantern_pct = max(0.0, min(1.0, hands_pct))
         torch_cnt = int(_get_inv("torch_cnt", 0) or 0)
-        spare_hats = int(_get_inv("spare_hats", _get_inv("hats", 0)) or 0)
-        spare_armorwood = int(_get_inv("spare_armorwood", 0) or 0)
+        torch_skill = bool(_get_inv("torch_skill", _get_inv("has_torch_toss", False)))
         panflute_uses = int(_get_inv("panflute_uses", 0) or 0)
         glow_cnt = int(_get_inv("glow_cnt", 0) or 0)
         bulb_cnt = int(_get_inv("bulb_cnt", 0) or 0)
 
-        # Heal counts: strictly exclude `blue_cap_cooked`!
-        raw_items = inv.get("items", p.get("inv_items"))
         if raw_items is not None:
             quick_heal_cnt, slow_heal_cnt = count_heal_items(raw_items)
         else:
@@ -1084,9 +1270,26 @@ class CombatFrameObsTracker:
             slow_heal_cnt = int(_get_inv("slow_heal_cnt", 0) or 0)
 
         can_craft_torch = bool(_get_inv("can_craft_torch", False))
-        can_craft_hat = bool(_get_inv("can_craft_hat", _get_inv("can_craft_footballhat", False)))
-        can_craft_armorwood = bool(_get_inv("can_craft_armorwood", False))
-        has_torch_toss = bool(_get_inv("has_torch_toss", _get_inv("torch_skill", False)))
+        can_craft_head_armor = bool(
+            _get_inv("can_craft_head_armor", _get_inv("can_craft_hat", _get_inv("can_craft_footballhat", False)))
+        )
+        can_craft_body_armor = bool(
+            _get_inv("can_craft_body_armor", _get_inv("can_craft_armorwood", _get_inv("can_craft_armorgrass", False)))
+        )
+        can_craft_weapon = bool(
+            _get_inv("can_craft_weapon", _get_inv("can_craft_spear", _get_inv("can_craft_axe", _get_inv("can_craft_pickaxe", False))))
+        )
+        if _get_inv("best_craft_weapon_dmg") is not None:
+            best_craft_weapon_dmg = float(_get_inv("best_craft_weapon_dmg"))
+        elif can_craft_weapon:
+            if bool(_get_inv("can_craft_hambat", False)):
+                best_craft_weapon_dmg = 59.5
+            elif bool(_get_inv("can_craft_spear", False)):
+                best_craft_weapon_dmg = 34.0
+            else:
+                best_craft_weapon_dmg = 27.2
+        else:
+            best_craft_weapon_dmg = 0.0
         inv_free_slots = int(_get_inv("free_slots", _get_inv("inv_free_slots", 5)) or 0)
 
         # Confirm glowberry eat / torch toss / pickup from inventory deltas
@@ -1129,7 +1332,6 @@ class CombatFrameObsTracker:
         if t > self.pending_craft_torch_until_t:
             self.pending_craft_torch_until_t = -99.0
 
-        # Moisture / wetness, meat aggro, cold chill
         raw_wet = float(p.get("wetness", p.get("wetness_pct", 0.0)) or 0.0)
         wetness_pct = max(0.0, min(1.0, raw_wet / 100.0 if raw_wet > 1.0 else raw_wet))
         if p.get("carrying_meat") is not None:
@@ -1137,9 +1339,9 @@ class CombatFrameObsTracker:
         elif raw_items is not None:
             carrying_meat = detect_carrying_meat(raw_items)
         else:
-            carrying_meat = slow_heal_cnt > 0  # perogies / jerky are FOODTYPE.MEAT!
+            carrying_meat = slow_heal_cnt > 0
 
-        # Goal conditioning (Block 2: offsets 60..72)
+        # Goal conditioning (Block 2: offsets 68..84)
         raw_mode = goal.get("mode", GOAL_ENGAGE_TARGET)
         if isinstance(raw_mode, int):
             mode_id = max(0, min(3, raw_mode))
@@ -1171,12 +1373,33 @@ class CombatFrameObsTracker:
         allow_craft = bool(goal.get("allow_incombat_craft", goal.get("allow_craft", True)))
         preserve_backpack = bool(goal.get("preserve_backpack", True))
         raw_budget = goal.get("time_budget_rem")
-        time_budget_rem = (
-            1.0 if raw_budget is None else max(0.0, min(1.0, float(raw_budget) / 60.0))
+        time_budget_rem = 1.0 if raw_budget is None else max(0.0, min(1.0, float(raw_budget) / 60.0))
+
+        loot_mode_str = str(goal.get("loot_mode") or "").strip().lower()
+        if goal.get("loot_mode_urgent") is not None:
+            loot_mode_urgent = bool(goal["loot_mode_urgent"])
+        else:
+            loot_mode_urgent = loot_mode_str in ("urgent_only", "wanted", "all_drops") or bool(goal.get("want_loot_urgent"))
+        if goal.get("loot_mode_wanted") is not None:
+            loot_mode_wanted = bool(goal["loot_mode_wanted"])
+        else:
+            loot_mode_wanted = loot_mode_str in ("wanted", "all_drops") or bool(goal.get("want_loot_optional"))
+
+        raw_urgent_prefs = goal.get("want_loot_urgent")
+        urgent_loot_set = (
+            {str(x).strip().lower() for x in raw_urgent_prefs if x}
+            if isinstance(raw_urgent_prefs, (list, tuple, set))
+            else set(DEFAULT_URGENT_LOOT_PREFABS)
+        )
+        raw_opt_prefs = goal.get("want_loot_optional")
+        optional_loot_set = (
+            {str(x).strip().lower() for x in raw_opt_prefs if x}
+            if isinstance(raw_opt_prefs, (list, tuple, set))
+            else set()
         )
 
         # -------------------------------------------------------------------
-        # Process visible mobs (Block 3: offsets 72..584) + icehound chill + rook/slurtle derived hazards
+        # Process visible mobs (Block 3: offsets 84..596)
         # -------------------------------------------------------------------
         raw_mobs = frame.get("mobs") or []
         cur_icehounds: dict[str, tuple[float, float]] = {}
@@ -1189,7 +1412,6 @@ class CombatFrameObsTracker:
                 continue
             pref = str(m.get("prefab") or "").strip().lower()
             if pref == "minotaur":
-                # Ancient Guardian is excluded from combat_v1 (served by specialist on 8767)
                 continue
             guid = str(m.get("id") if m.get("id") is not None else f"mob_{idx_m}")
             mx = float(m.get("x", 0.0) or 0.0)
@@ -1198,13 +1420,12 @@ class CombatFrameObsTracker:
             sp_id = detect_species_id(pref, m, player_san=san)
 
             if bool(m.get("dead", False)) or ("isdead" in _tag_set(m)):
-                if sp_id == 12 and dist <= 4.0:  # icehound death cold burst
+                if sp_id == 12 and dist <= 4.0:
                     self.cold_chill_until_t = max(self.cold_chill_until_t, t + 3.0)
                 continue
 
             if sp_id == 12:
                 cur_icehounds[guid] = (mx, mz)
-
             if dist > ENTITY_OBS_RANGE:
                 continue
 
@@ -1220,10 +1441,7 @@ class CombatFrameObsTracker:
 
             m_rot_rad = -math.radians(float(m.get("rot", 0.0) or 0.0))
             fcos, fsin = math.cos(m_rot_rad), math.sin(m_rot_rad)
-            if dist > 1e-4:
-                fdot = max(-1.0, min(1.0, ((px - mx) * fcos + (pz - mz) * fsin) / dist))
-            else:
-                fdot = 1.0
+            fdot = max(-1.0, min(1.0, ((px - mx) * fcos + (pz - mz) * fsin) / dist)) if dist > 1e-4 else 1.0
 
             raw_pr = m.get("phys_r")
             phys_r = float(0.5 if raw_pr is None else raw_pr)
@@ -1273,7 +1491,7 @@ class CombatFrameObsTracker:
                 )
                 or pref == "mermguard"
             )
-            in_melee = dist <= (WILSON_BASE_MELEE_RANGE + phys_r + 0.1)
+            in_melee = dist <= (eq_range + phys_r + 0.1)
 
             mob_records.append(
                 {
@@ -1304,19 +1522,16 @@ class CombatFrameObsTracker:
                 }
             )
 
-        # Detect disappeared nearby icehounds (e.g., died between snapshots)
         for old_gid, (ix, iz) in self.prev_icehounds.items():
             if old_gid not in cur_icehounds and math.hypot(ix - px, iz - pz) <= 4.0:
                 self.cold_chill_until_t = max(self.cold_chill_until_t, t + 3.0)
         self.prev_icehounds = cur_icehounds
 
-        # Prune vanished mob caches
         for k in list(self.mob_pos_prev.keys()):
             if k not in seen_mob_guids:
                 self.mob_pos_prev.pop(k, None)
                 self.mob_anim_state.pop(k, None)
 
-        # Deterministic sort key (docs/COMBAT_ONTOLOGY.md §4.2 Block 3)
         mob_records.sort(
             key=lambda r: (
                 0 if r["is_goal_target"] else 1,
@@ -1328,7 +1543,6 @@ class CombatFrameObsTracker:
         )
         top_mobs = mob_records[:MAX_MOBS]
 
-        # CX-26: derive ROOK_CHARGE_LANE & burning slurtle hazards strictly over admitted top_mobs[:16]
         for m in top_mobs:
             sp_id = m["species_id"]
             if sp_id in (30, 31) and m["u_anim"] in (ANIM_WINDUP, ANIM_ATTACK_ACTIVE):
@@ -1366,7 +1580,6 @@ class CombatFrameObsTracker:
                     }
                 )
 
-        # Icehound cold chill flag (`self[59]`: frozen also sets 1.0 matching obs.rs:219 & modmain.lua)
         coldness = float(p.get("coldness", 0.0) or 0.0)
         in_cold_chill = (
             bool(p.get("in_cold_chill", False))
@@ -1376,17 +1589,28 @@ class CombatFrameObsTracker:
         )
 
         # -------------------------------------------------------------------
-        # Process hazards, lights, webs, drops & obstacles (Block 4: offsets 584..776)
+        # Process hazards, lights, webs & obstacles (Block 4: offsets 596..788)
+        # Note: Dropped gear & loot route cleanly into Block 5 `loot_tokens[8]`!
         # -------------------------------------------------------------------
         raw_hazards = list(frame.get("hazards") or [])
-        for extra_key in ("lights", "drops", "obstacles"):
+        for extra_key in ("lights", "obstacles"):
             extra_list = frame.get(extra_key)
             if isinstance(extra_list, list):
                 raw_hazards.extend(extra_list)
         raw_hazards.extend(derived_hazards)
 
+        # Also route any dropped gear passed in legacy `drops` or `hazards` into loot_candidates
+        loot_candidates_raw: list[dict[str, Any]] = []
+        for lk in ("loot", "dropped_gear", "drops"):
+            lst = frame.get(lk)
+            if isinstance(lst, list):
+                for item in lst:
+                    if isinstance(item, dict):
+                        loot_candidates_raw.append(item)
+
         recorded_torches: list[dict[str, Any]] = []
         haz_records: list[dict[str, Any]] = []
+        fire_positions: list[tuple[float, float]] = []
         seen_haz_guids: set[str] = set()
         solid_obstacles_for_rays: list[tuple[float, float, float]] = []
         web_zones_for_rays: list[tuple[float, float, float]] = []
@@ -1396,7 +1620,6 @@ class CombatFrameObsTracker:
         near_vis_lantern = False
         near_lit_gl_needs_fuel = False
         near_vis_torch = False
-        near_vis_gear = False
 
         for idx_h, h in enumerate(raw_hazards):
             if not isinstance(h, dict):
@@ -1405,9 +1628,12 @@ class CombatFrameObsTracker:
             hz = float(h.get("z", 0.0) or 0.0)
             dist = math.hypot(hx - px, hz - pz)
             kid, rad, is_dmg, is_lgt, is_dest = classify_hazard(h)
-            pref = str(h.get("prefab") or "").strip().lower()
 
-            # Distance caps from docs/COMBAT_ONTOLOGY.md §4.1 (rev 12 OOD light & obstacle rules)
+            if kid == HAZ_DROPPED_GEAR:
+                # Route dropped gear to dedicated `loot_tokens[8]` so hazards never evict dropped gear!
+                loot_candidates_raw.append({**h, "dropped_gear": True})
+                continue
+
             if kid == HAZ_CAMPFIRE_OR_AMBIENT_LIGHT and dist > AMBIENT_LIGHT_OBS_RANGE:
                 if is_lgt and rad > 0.0:
                     lights_for_rays.append((hx, hz, rad))
@@ -1449,12 +1675,14 @@ class CombatFrameObsTracker:
                 is_active = bool(h["lit"])
             else:
                 is_active = default_active
-            if kid == HAZ_DROPPED_LANTERN:
+
+            if kid == HAZ_HOUNDFIRE_OR_FIRE:
+                fire_positions.append((hx, hz))
+            elif kid == HAZ_DROPPED_LANTERN:
                 has_ground_lantern_any = True
                 is_lgt = is_active and rad > 0.2
                 if can_see_h and dist <= INTERACT_RANGE:
                     near_vis_lantern = True
-                    # Lit ground lantern fuel estimate from radius Lerp(3.0, 5.0, pct)
                     gl_pct = (
                         float(h["pct"])
                         if h.get("pct") is not None
@@ -1466,9 +1694,6 @@ class CombatFrameObsTracker:
                 recorded_torches.append({"id": h_guid, "x": hx, "z": hz, "r": rad, "landed": is_active})
                 if is_active and can_see_h and dist <= INTERACT_RANGE:
                     near_vis_torch = True
-            elif kid == HAZ_DROPPED_GEAR:
-                if can_see_h and dist <= INTERACT_RANGE:
-                    near_vis_gear = True
             elif kid == HAZ_SPIDERWEB_ZONE:
                 web_zones_for_rays.append((hx, hz, rad))
 
@@ -1478,11 +1703,7 @@ class CombatFrameObsTracker:
             is_interactable = bool(
                 can_see_h
                 and dist <= INTERACT_RANGE
-                and (
-                    kid == HAZ_DROPPED_LANTERN
-                    or (kid == HAZ_GROUND_TORCH and is_active)
-                    or kid == HAZ_DROPPED_GEAR
-                )
+                and (kid == HAZ_DROPPED_LANTERN or (kid == HAZ_GROUND_TORCH and is_active))
             )
             haz_records.append(
                 {
@@ -1505,7 +1726,6 @@ class CombatFrameObsTracker:
                 }
             )
 
-        # Merge tracker-confirmed tossed torches not yet reported by entity scanner
         for gi, gt in enumerate(self.ground_torches):
             if any(math.hypot(rt["x"] - gt["x"], rt["z"] - gt["z"]) <= 2.5 for rt in recorded_torches):
                 continue
@@ -1546,11 +1766,134 @@ class CombatFrameObsTracker:
         top_hazards = haz_records[:MAX_HAZARDS]
 
         # -------------------------------------------------------------------
-        # Assemble exact 840-float flat observation tensor (`combat_v1`)
+        # Process dedicated loot & dropped-gear tokens (Block 5: offsets 788..884)
+        # -------------------------------------------------------------------
+        loot_records: list[dict[str, Any]] = []
+        seen_loot_guids: set[str] = set()
+        for idx_l, lt in enumerate(loot_candidates_raw):
+            if not isinstance(lt, dict):
+                continue
+            pref = str(lt.get("prefab") or "").strip().lower()
+            tags = _tag_set(lt)
+            # Strictly exclude live animals/birds (fixes R1 robin-in-dropped_gear bug!)
+            if pref in LIVE_ANIMAL_EXCLUDE_PREFABS or "animal" in tags or "bird" in tags:
+                continue
+            if pref in ("lantern", "torch") and not bool(lt.get("dropped_gear")):
+                # Lantern/ground torch have dedicated light verbs (`PICKUP_LANTERN`/`PICKUP_TORCH`)
+                continue
+
+            l_guid = str(
+                lt.get("id")
+                if lt.get("id") is not None
+                else (lt.get("guid") if lt.get("guid") is not None else f"loot_{pref}_{idx_l}")
+            )
+            if l_guid in seen_loot_guids:
+                continue
+            lx = float(lt.get("x", 0.0) or 0.0)
+            lz = float(lt.get("z", 0.0) or 0.0)
+            dist = math.hypot(lx - px, lz - pz)
+            if dist > ENTITY_OBS_RANGE:
+                continue
+
+            is_dropped_gear = bool(
+                lt.get("dropped_gear")
+                or lt.get("is_dropped_gear")
+                or lt.get("stolen")
+                or pref in DROPPED_GEAR_PREFABS
+            )
+            is_urgent = bool(lt.get("urgent", lt.get("is_urgent", False))) or (
+                pref in urgent_loot_set and (loot_mode_urgent or lt.get("kind_id") == LOOT_URGENT_MEAT_PIGSKIN)
+            )
+            is_wanted = bool(lt.get("wanted", lt.get("is_wanted", False))) or is_urgent or is_dropped_gear or (
+                pref in optional_loot_set and loot_mode_wanted
+            ) or (loot_mode_str == "all_drops")
+
+            if lt.get("kind_id") is not None or lt.get("loot_kind_id") is not None:
+                raw_lk = lt.get("loot_kind_id") if lt.get("loot_kind_id") is not None else lt.get("kind_id")
+                lkind = max(0, min(3, int(raw_lk)))
+            elif is_dropped_gear:
+                lkind = LOOT_DROPPED_GEAR
+            elif is_urgent:
+                lkind = LOOT_URGENT_MEAT_PIGSKIN
+            elif pref in optional_loot_set or (is_wanted and pref not in SUPPLY_LOOT_PREFABS):
+                lkind = LOOT_WANTED_MOB_DROP
+            else:
+                lkind = LOOT_SUPPLY
+
+            can_see_l = bool(lt.get("can_see", lt.get("vis", True)))
+            has_room = bool(lt.get("has_room", inv_free_slots > 0 or bool(lt.get("stackable", False))))
+            can_pickup_now = bool(
+                lt.get("can_pickup_now")
+                if lt.get("can_pickup_now") is not None
+                else (can_see_l and dist <= LOOT_INTERACT_RANGE and has_room)
+            )
+            edible = bool(
+                lt.get("edible_by_mobs")
+                if lt.get("edible_by_mobs") is not None
+                else (pref in MOB_EDIBLE_LOOT_PREFABS)
+            )
+            if lt.get("contested_by_mob") is not None:
+                contested = bool(lt["contested_by_mob"])
+            else:
+                contested = False
+                if edible:
+                    for m in top_mobs:
+                        sp = m["species_id"]
+                        md = math.hypot(m["x"] - lx, m["z"] - lz)
+                        # Build 768999 (#252): werepig/spider/pigman/monkey_normal 10u, hound* 30u
+                        if sp in (0, 1, 2, 3, 4, 7, 9, 24) and md <= 10.0:
+                            contested = True
+                            break
+                        if sp in (10, 11, 12) and md <= 30.0:
+                            contested = True
+                            break
+            if lt.get("in_fire_danger") is not None:
+                in_fire = bool(lt["in_fire_danger"])
+            else:
+                in_fire = any(math.hypot(fx - lx, fz - lz) <= 3.5 for fx, fz in fire_positions)
+
+            first_lt = self.loot_first_seen.setdefault(l_guid, t)
+            l_age = float(lt["age_s"]) if lt.get("age_s") is not None else max(0.0, t - first_lt)
+
+            seen_loot_guids.add(l_guid)
+            loot_records.append(
+                {
+                    "guid": l_guid,
+                    "prefab": pref,
+                    "kind_id": lkind,
+                    "x": lx,
+                    "z": lz,
+                    "dist": dist,
+                    "is_urgent": is_urgent or lkind == LOOT_URGENT_MEAT_PIGSKIN,
+                    "is_wanted": is_wanted or lkind in (LOOT_DROPPED_GEAR, LOOT_URGENT_MEAT_PIGSKIN, LOOT_WANTED_MOB_DROP),
+                    "can_pickup_now": can_pickup_now,
+                    "contested_by_mob": contested,
+                    "edible_by_mobs": edible,
+                    "in_fire_danger": in_fire,
+                    "age_s": l_age,
+                }
+            )
+
+        for k in list(self.loot_first_seen.keys()):
+            if k not in seen_loot_guids:
+                self.loot_first_seen.pop(k, None)
+
+        loot_records.sort(
+            key=lambda r: (r["kind_id"], round(r["dist"], 6), _guid_sort_key(r["guid"]))
+        )
+        top_loot = loot_records[:MAX_LOOT]
+        wanted_loot_rem = (
+            int(goal["wanted_loot_rem"])
+            if goal.get("wanted_loot_rem") is not None
+            else sum(1 for r in loot_records if r["is_urgent"] or r["is_wanted"])
+        )
+
+        # -------------------------------------------------------------------
+        # Assemble exact 948-float flat observation tensor (`combat_v2`)
         # -------------------------------------------------------------------
         obs = np.zeros((OBS_DIM,), dtype=np.float32)
 
-        # Block 1: self_state[60] (offsets 0..60)
+        # Block 1: self_state[68] (offsets 0..68)
         obs[SELF_OFFSET + 0] = max(0.0, min(1.0, hp / WILSON_MAX_HP))
         obs[SELF_OFFSET + 1] = max(0.0, min(1.0, hun / WILSON_MAX_HUNGER))
         obs[SELF_OFFSET + 2] = max(0.0, min(1.0, san / WILSON_MAX_SANITY))
@@ -1558,54 +1901,71 @@ class CombatFrameObsTracker:
         obs[SELF_OFFSET + 4] = max(-1.0, min(1.0, pvz / 8.0))
         obs[SELF_OFFSET + 5] = math.cos(p_rot_rad)
         obs[SELF_OFFSET + 6] = math.sin(p_rot_rad)
-        obs[SELF_OFFSET + 7] = 1.0 if p_moving else 0.0
-        obs[SELF_OFFSET + 8] = 1.0 if p_busy else 0.0
-        obs[SELF_OFFSET + 9] = 1.0 if p_attacking else 0.0
-        obs[SELF_OFFSET + 10] = 1.0 if p_flinching else 0.0
-        obs[SELF_OFFSET + 11] = 1.0 if p_crafting else 0.0
-        obs[SELF_OFFSET + 12] = 1.0 if on_road else 0.0
-        obs[SELF_OFFSET + 13] = 1.0 if on_web else 0.0
-        obs[SELF_OFFSET + 14] = 1.0 if in_light else 0.0
-        obs[SELF_OFFSET + 15] = light_val
-        obs[SELF_OFFSET + 16] = max(0.0, min(4.0, self.glow_rem / GLOWBERRY_DURATION_SECS))
-        obs[SELF_OFFSET + 17] = 1.0 if needs_light else 0.0
-        obs[SELF_OFFSET + 18] = max(0.0, min(1.0, self.dark_elapsed / 10.0))
-        obs[SELF_OFFSET + 19] = 1.0 if taking_fire_dmg else 0.0
-        obs[SELF_OFFSET + 20 + hands_category_index(hands)] = 1.0
-        obs[SELF_OFFSET + 28] = max(0.0, min(2.0, eq_wpn_dmg / 60.0))
-        obs[SELF_OFFSET + 29] = eq_wpn_pct
-        obs[SELF_OFFSET + 30] = max(0.0, min(1.0, head_pct))
-        obs[SELF_OFFSET + 31] = max(0.0, min(1.0, body_pct))
-        obs[SELF_OFFSET + 32] = 1.0 if slurper_on_head else 0.0
-        obs[SELF_OFFSET + 33] = 1.0 if wearing_backpack else 0.0
-        obs[SELF_OFFSET + 34] = max(0.0, min(2.0, best_melee_dmg / 60.0))
-        obs[SELF_OFFSET + 35] = max(0.0, min(1.0, hambat_fresh)) if has_hambat else 0.0
-        obs[SELF_OFFSET + 36] = 1.0 if has_spear else 0.0
-        obs[SELF_OFFSET + 37] = 1.0 if has_axe else 0.0
-        obs[SELF_OFFSET + 38] = 1.0 if has_pickaxe else 0.0
-        obs[SELF_OFFSET + 39] = 1.0 if has_lantern_carried else 0.0
-        obs[SELF_OFFSET + 40] = max(0.0, min(1.0, lantern_pct))
-        obs[SELF_OFFSET + 41] = max(0.0, min(2.0, torch_cnt / 4.0))
-        obs[SELF_OFFSET + 42] = max(0.0, min(2.0, spare_hats / 4.0))
-        obs[SELF_OFFSET + 43] = max(0.0, min(2.0, spare_armorwood / 4.0))
-        obs[SELF_OFFSET + 44] = max(0.0, min(1.0, panflute_uses / 10.0))
-        obs[SELF_OFFSET + 45] = max(0.0, min(2.0, quick_heal_cnt / 10.0))
-        obs[SELF_OFFSET + 46] = max(0.0, min(2.0, slow_heal_cnt / 10.0))
-        obs[SELF_OFFSET + 47] = max(0.0, min(2.0, glow_cnt / 4.0))
-        obs[SELF_OFFSET + 48] = max(0.0, min(2.0, bulb_cnt / 20.0))
-        obs[SELF_OFFSET + 49] = 1.0 if can_craft_torch else 0.0
-        obs[SELF_OFFSET + 50] = 1.0 if can_craft_hat else 0.0
-        obs[SELF_OFFSET + 51] = 1.0 if can_craft_armorwood else 0.0
-        obs[SELF_OFFSET + 52] = 1.0 if has_torch_toss else 0.0
-        obs[SELF_OFFSET + 53] = max(0.0, min(1.0, inv_free_slots / 15.0))
-        obs[SELF_OFFSET + 54] = max(0.0, min(1.0, self.swing_elapsed / 0.5))
-        obs[SELF_OFFSET + 55] = 1.0 if heal_allowed else 0.0
-        obs[SELF_OFFSET + 56] = wetness_pct
-        obs[SELF_OFFSET + 57] = 1.0 if (p_electrocuted or p_frozen) else 0.0
-        obs[SELF_OFFSET + 58] = 1.0 if carrying_meat else 0.0
-        obs[SELF_OFFSET + 59] = 1.0 if in_cold_chill else 0.0
+        obs[SELF_OFFSET + 7] = max(0.0, min(2.0, move_speed_mult))
+        obs[SELF_OFFSET + 8] = 1.0 if p_moving else 0.0
+        obs[SELF_OFFSET + 9] = 1.0 if p_busy else 0.0
+        obs[SELF_OFFSET + 10] = 1.0 if p_attacking else 0.0
+        obs[SELF_OFFSET + 11] = max(0.0, min(1.0, self.swing_elapsed / 0.5))
+        obs[SELF_OFFSET + 12] = 1.0 if p_flinching else 0.0
+        obs[SELF_OFFSET + 13] = 1.0 if p_crafting else 0.0
 
-        # Block 2: goal_cond[12] (offsets 60..72)
+        obs[SELF_OFFSET + 14] = 1.0 if on_road else 0.0
+        obs[SELF_OFFSET + 15] = 1.0 if on_web else 0.0
+        obs[SELF_OFFSET + 16] = 1.0 if in_light else 0.0
+        obs[SELF_OFFSET + 17] = light_val
+        obs[SELF_OFFSET + 18] = max(0.0, min(4.0, self.glow_rem / GLOWBERRY_DURATION_SECS))
+        obs[SELF_OFFSET + 19] = 1.0 if needs_light else 0.0
+        obs[SELF_OFFSET + 20] = max(0.0, min(1.0, self.dark_elapsed / 10.0))
+        obs[SELF_OFFSET + 21] = 1.0 if taking_fire_dmg else 0.0
+        obs[SELF_OFFSET + 22] = wetness_pct
+        obs[SELF_OFFSET + 23] = 1.0 if (p_electrocuted or p_frozen) else 0.0
+        obs[SELF_OFFSET + 24] = 1.0 if carrying_meat else 0.0
+        obs[SELF_OFFSET + 25] = 1.0 if in_cold_chill else 0.0
+
+        obs[SELF_OFFSET + 26 + w_role] = 1.0
+        obs[SELF_OFFSET + 30] = max(0.0, min(2.0, eq_dmg / 60.0))
+        obs[SELF_OFFSET + 31] = max(0.0, min(1.0, eq_uses_pct))
+        obs[SELF_OFFSET + 32] = max(0.0, min(1.0, min(eq_hits_rem, 50) / 50.0))
+        obs[SELF_OFFSET + 33] = max(-1.0, min(2.0, (eq_range - 2.0) / 2.0))
+        obs[SELF_OFFSET + 34] = 1.0 if eq_ignites else 0.0
+        obs[SELF_OFFSET + 35] = max(0.0, min(2.0, eq_san_drain / 60.0))
+
+        obs[SELF_OFFSET + 36] = max(0.0, min(2.0, best_inv_dmg / 60.0))
+        obs[SELF_OFFSET + 37] = max(0.0, min(1.0, min(best_inv_hits, 50) / 50.0))
+        obs[SELF_OFFSET + 38] = max(-1.0, min(1.0, (best_inv_dmg - eq_dmg) / 60.0))
+        obs[SELF_OFFSET + 39] = max(0.0, min(2.0, backup_melee_cnt / 4.0))
+        obs[SELF_OFFSET + 40] = 1.0 if has_speed_item else 0.0
+        obs[SELF_OFFSET + 41] = max(0.0, min(1.0, speed_item_bonus))
+
+        obs[SELF_OFFSET + 42] = max(0.0, min(1.0, head_abs))
+        obs[SELF_OFFSET + 43] = head_dur_pct
+        obs[SELF_OFFSET + 44] = max(0.0, min(1.0, body_abs))
+        obs[SELF_OFFSET + 45] = body_dur_pct
+        obs[SELF_OFFSET + 46] = max(head_abs if head_dur_pct > 0.0 else 0.0, body_abs if body_dur_pct > 0.0 else 0.0)
+        obs[SELF_OFFSET + 47] = max(0.0, min(2.0, spare_head_cnt / 4.0))
+        obs[SELF_OFFSET + 48] = max(0.0, min(1.0, best_spare_head_abs))
+        obs[SELF_OFFSET + 49] = max(0.0, min(2.0, spare_body_cnt / 4.0))
+        obs[SELF_OFFSET + 50] = max(0.0, min(1.0, best_spare_body_abs))
+
+        obs[SELF_OFFSET + 51] = 1.0 if slurper_on_head else 0.0
+        obs[SELF_OFFSET + 52] = 1.0 if wearing_backpack else 0.0
+        obs[SELF_OFFSET + 53] = 1.0 if has_lantern_carried else 0.0
+        obs[SELF_OFFSET + 54] = max(0.0, min(1.0, lantern_pct))
+        obs[SELF_OFFSET + 55] = max(0.0, min(2.0, torch_cnt / 4.0))
+        obs[SELF_OFFSET + 56] = 1.0 if torch_skill else 0.0
+        obs[SELF_OFFSET + 57] = max(0.0, min(1.0, panflute_uses / 10.0))
+        obs[SELF_OFFSET + 58] = max(0.0, min(2.0, quick_heal_cnt / 10.0))
+        obs[SELF_OFFSET + 59] = max(0.0, min(2.0, slow_heal_cnt / 10.0))
+        obs[SELF_OFFSET + 60] = max(0.0, min(2.0, glow_cnt / 4.0))
+        obs[SELF_OFFSET + 61] = max(0.0, min(2.0, bulb_cnt / 20.0))
+        obs[SELF_OFFSET + 62] = 1.0 if can_craft_torch else 0.0
+        obs[SELF_OFFSET + 63] = 1.0 if can_craft_head_armor else 0.0
+        obs[SELF_OFFSET + 64] = 1.0 if can_craft_body_armor else 0.0
+        obs[SELF_OFFSET + 65] = 1.0 if can_craft_weapon else 0.0
+        obs[SELF_OFFSET + 66] = max(0.0, min(1.0, inv_free_slots / 15.0))
+        obs[SELF_OFFSET + 67] = max(0.0, min(2.0, best_craft_weapon_dmg / 60.0))
+
+        # Block 2: goal_cond[16] (offsets 68..84)
         obs[GOAL_OFFSET + mode_id] = 1.0
         obs[GOAL_OFFSET + 4] = flee_dx
         obs[GOAL_OFFSET + 5] = flee_dz
@@ -1614,9 +1974,13 @@ class CombatFrameObsTracker:
         obs[GOAL_OFFSET + 8] = 1.0 if allow_panflute else 0.0
         obs[GOAL_OFFSET + 9] = 1.0 if allow_craft else 0.0
         obs[GOAL_OFFSET + 10] = 1.0 if preserve_backpack else 0.0
-        obs[GOAL_OFFSET + 11] = time_budget_rem
+        obs[GOAL_OFFSET + 11] = 1.0 if heal_allowed else 0.0
+        obs[GOAL_OFFSET + 12] = time_budget_rem
+        obs[GOAL_OFFSET + 13] = 1.0 if loot_mode_urgent else 0.0
+        obs[GOAL_OFFSET + 14] = 1.0 if loot_mode_wanted else 0.0
+        obs[GOAL_OFFSET + 15] = max(0.0, min(1.0, min(wanted_loot_rem, 8) / 8.0))
 
-        # Block 3: mob_tokens[16, 32] (offsets 72..584)
+        # Block 3: mob_tokens[16, 32] (offsets 84..596)
         slot_guids: list[Optional[str]] = [None] * MAX_MOBS
         slot_species: list[int] = [-1] * MAX_MOBS
         for k, m in enumerate(top_mobs):
@@ -1647,8 +2011,10 @@ class CombatFrameObsTracker:
             obs[b + 30] = 1.0 if m["is_variant_special"] else 0.0
             obs[b + 31] = 1.0 if m["in_melee_range"] else 0.0
 
-        # Block 4: hazard_tokens[12, 16] (offsets 584..776)
+        # Block 4: hazard_tokens[12, 16] (offsets 596..788)
+        hazard_kinds: list[int] = [-1] * MAX_HAZARDS
         for k, h in enumerate(top_hazards):
+            hazard_kinds[k] = h["kind_id"]
             b = HAZARD_OFFSET + k * HAZARD_FEAT_DIM
             obs[b + 0] = 1.0
             obs[b + 1] = float(h["kind_id"])
@@ -1667,7 +2033,33 @@ class CombatFrameObsTracker:
             obs[b + 14] = 1.0 if h["is_destructible"] else 0.0
             obs[b + 15] = 0.0
 
-        # Block 5: rays_16[16, 4] (offsets 776..840)
+        # Block 5: loot_tokens[8, 12] (offsets 788..884)
+        loot_guids: list[Optional[str]] = [None] * MAX_LOOT
+        loot_prefabs: list[Optional[str]] = [None] * MAX_LOOT
+        loot_kinds: list[int] = [-1] * MAX_LOOT
+        loot_urgent_flags: list[bool] = [False] * MAX_LOOT
+        loot_wanted_flags: list[bool] = [False] * MAX_LOOT
+        for k, lt in enumerate(top_loot):
+            loot_guids[k] = lt["guid"]
+            loot_prefabs[k] = lt["prefab"]
+            loot_kinds[k] = lt["kind_id"]
+            loot_urgent_flags[k] = bool(lt["is_urgent"])
+            loot_wanted_flags[k] = bool(lt["is_wanted"])
+            b = LOOT_OFFSET + k * LOOT_FEAT_DIM
+            obs[b + 0] = 1.0
+            obs[b + 1] = float(lt["kind_id"])
+            obs[b + 2] = (lt["x"] - px) / 25.0
+            obs[b + 3] = (lt["z"] - pz) / 25.0
+            obs[b + 4] = lt["dist"] / 25.0
+            obs[b + 5] = 1.0 if lt["is_urgent"] else 0.0
+            obs[b + 6] = 1.0 if lt["is_wanted"] else 0.0
+            obs[b + 7] = 1.0 if lt["can_pickup_now"] else 0.0
+            obs[b + 8] = 1.0 if lt["contested_by_mob"] else 0.0
+            obs[b + 9] = 1.0 if lt["edible_by_mobs"] else 0.0
+            obs[b + 10] = 1.0 if lt["in_fire_danger"] else 0.0
+            obs[b + 11] = max(0.0, min(2.0, lt["age_s"] / 10.0))
+
+        # Block 6: rays_16[16, 4] (offsets 884..948)
         live_rays = _parse_live_rays16(p)
         if live_rays is not None:
             rays = live_rays
@@ -1695,7 +2087,7 @@ class CombatFrameObsTracker:
         obs[RAY_OFFSET : RAY_OFFSET + NUM_RAYS * RAY_FEAT_DIM] = rays.reshape(-1)
 
         # -------------------------------------------------------------------
-        # Exact Legality Masks (`move_mask[17]`, `verb_mask[40]`)
+        # Exact Legality Masks (`move_mask[17]`, `verb_mask[44]`)
         # -------------------------------------------------------------------
         mmask = np.ones((MOVE_ACTIONS,), dtype=np.uint8) if alive else np.zeros((MOVE_ACTIONS,), dtype=np.uint8)
         vmask = np.zeros((VERB_ACTIONS,), dtype=np.uint8)
@@ -1704,34 +2096,37 @@ class CombatFrameObsTracker:
             can_inst = not p_busy
             can_item = (not p_busy) and (not p_attacking)
 
-            # 1..5: Weapons & hands
-            if can_inst and has_hambat and hands != "hambat":
-                vmask[V_EQUIP_HAMBAT] = 1
-            if can_inst and has_spear and hands != "spear":
-                vmask[V_EQUIP_SPEAR] = 1
-            if can_inst and has_axe and hands not in AXE_PREFABS:
-                vmask[V_EQUIP_AXE] = 1
-            if can_inst and has_pickaxe and hands not in PICKAXE_PREFABS:
-                vmask[V_EQUIP_PICKAXE] = 1
-            if can_inst and hands is not None and inv_free_slots > 0:
-                vmask[V_UNEQUIP_HANDS] = 1
-
-            # 6..9: Armor, slurper detach, ground gear
-            if can_inst and (not slurper_on_head) and spare_hats > 0 and (head != "footballhat" or head_pct < 0.25):
-                vmask[V_EQUIP_FOOTBALLHAT] = 1
+            # 1..5: Abstract weapon, speed item, armor & slurper detach
+            has_better_or_fresh_weapon = (
+                best_inv_dmg > 0.0
+                and (
+                    w_role != HANDS_ROLE_MELEE
+                    or best_inv_dmg > eq_dmg + 0.5
+                    or (best_inv_dmg >= eq_dmg - 0.5 and eq_hits_rem <= 5 and best_inv_hits > eq_hits_rem + 5)
+                )
+            )
+            if can_inst and has_better_or_fresh_weapon:
+                vmask[V_EQUIP_BEST_WEAPON] = 1
+            if can_inst and has_speed_item and w_role != HANDS_ROLE_SPEED_TOOL:
+                vmask[V_EQUIP_SPEED_ITEM] = 1
             if (
                 can_inst
-                and spare_armorwood > 0
-                and (body != "armorwood" or body_pct < 0.25)
-                and ((not preserve_backpack) or head_pct <= 0.0 or (not wearing_backpack))
+                and (not slurper_on_head)
+                and spare_head_cnt > 0
+                and (head_dur_pct <= 0.0 or best_spare_head_abs > head_abs + 0.01 or head_dur_pct < 0.25)
             ):
-                vmask[V_EQUIP_ARMORWOOD] = 1
+                vmask[V_EQUIP_BEST_HEAD_ARMOR] = 1
+            if (
+                can_inst
+                and spare_body_cnt > 0
+                and (body_dur_pct <= 0.0 or best_spare_body_abs > body_abs + 0.01 or body_dur_pct < 0.25)
+                and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
+            ):
+                vmask[V_EQUIP_BEST_BODY_ARMOR] = 1
             if can_inst and slurper_on_head:
                 vmask[V_DETACH_HEAD] = 1
-            if can_item and near_vis_gear:
-                vmask[V_PICKUP_GROUND_GEAR] = 1
 
-            # 10..16: Light management
+            # 6..12: Light management
             if can_inst and has_lantern_carried and lantern_pct > 0.0 and hands != "lantern":
                 vmask[V_EQUIP_LANTERN] = 1
             if can_inst and torch_cnt > 0 and hands != "torch":
@@ -1740,7 +2135,7 @@ class CombatFrameObsTracker:
                 vmask[V_DROP_LANTERN] = 1
             if can_inst and near_vis_lantern:
                 vmask[V_PICKUP_LANTERN] = 1
-            if can_item and has_torch_toss and torch_cnt > 0:
+            if can_item and torch_skill and torch_cnt > 0:
                 vmask[V_TOSS_TORCH] = 1
             if can_item and near_vis_torch:
                 vmask[V_PICKUP_TORCH] = 1
@@ -1748,17 +2143,13 @@ class CombatFrameObsTracker:
             if can_item and bulb_cnt > 0 and (carried_needs_fuel or near_lit_gl_needs_fuel):
                 vmask[V_REFUEL_LANTERN] = 1
 
-            # 17..20: Consumables & Pan Flute
+            # 13..16: Consumables & Pan Flute
             if can_item and glow_cnt > 0:
                 vmask[V_EAT_GLOWBERRY] = 1
             if can_item and heal_allowed and hp < 148.0 and quick_heal_cnt > 0:
                 vmask[V_EAT_HEAL_QUICK] = 1
             if can_item and heal_allowed and hp < 148.0 and slow_heal_cnt > 0:
                 vmask[V_EAT_HEAL_MEAT] = 1
-
-            # Pan Flute: MUST check explicit species susceptibility (`frankenpig` excluded!)
-            # Build 768999 SGwilson.lua:9288,10801: `attack` state lacks `"busy"`, so PLAY_PANFLUTE cancels swing (`can_inst`).
-            # CX-26: evaluate over admitted visible mob slots (`top_mobs[:16]`).
             if can_inst and allow_panflute and panflute_uses > 0:
                 has_sleepable_mob = any(
                     (not m["is_sleeping"])
@@ -1769,21 +2160,22 @@ class CombatFrameObsTracker:
                 if has_sleepable_mob:
                     vmask[V_PLAY_PANFLUTE] = 1
 
-            # 21..23: In-combat crafting
+            # 17..19: Abstract field crafting
             if can_item and allow_craft and can_craft_torch:
                 vmask[V_CRAFT_TORCH] = 1
-            if can_item and allow_craft and can_craft_hat:
-                vmask[V_CRAFT_FOOTBALLHAT] = 1
-            if can_item and allow_craft and can_craft_armorwood:
-                vmask[V_CRAFT_ARMORWOOD] = 1
+            can_body_craft_now = can_craft_body_armor and (
+                (not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack)
+            )
+            if can_item and allow_craft and (can_craft_head_armor or can_body_craft_now):
+                vmask[V_CRAFT_ARMOR] = 1
+            if can_item and allow_craft and can_craft_weapon:
+                vmask[V_CRAFT_WEAPON] = 1
 
-            # 24..39: Pointer ATTACK(slot_k)
+            # 20..35: Pointer ATTACK_SLOT_0..15
             if (not p_busy) and (mode_id != GOAL_EVADE_AND_ESCAPE):
                 for k, m in enumerate(top_mobs):
                     if not (m["can_attack"] and m["can_see"]):
                         continue
-                    # Operator directive #55: ordinary splumonkeys (`monkey_normal`) are non-hostile bystanders
-                    # Wilson must not attack unless explicitly designated as a goal target (matches obs.rs & modmain.lua).
                     if m["species_id"] == SPECIES_NAME_TO_ID["monkey_normal"] and not m["is_goal_target"]:
                         continue
                     if mode_id == GOAL_DEFEND_ONLY:
@@ -1791,7 +2183,19 @@ class CombatFrameObsTracker:
                             continue
                     vmask[ATTACK_SLOT_OFFSET + k] = 1
 
-        # Update stateful memory
+            # 36..43: Pointer PICKUP_LOOT_0..7 (`pending_interact <= 8u` -> `6t` `doshortaction`)
+            if can_item:
+                for k, lt in enumerate(top_loot):
+                    if not lt["can_pickup_now"]:
+                        continue
+                    eligible = (
+                        lt["kind_id"] == LOOT_DROPPED_GEAR
+                        or (lt["is_urgent"] and loot_mode_urgent)
+                        or (lt["is_wanted"] and loot_mode_wanted)
+                    )
+                    if eligible:
+                        vmask[LOOT_SLOT_OFFSET + k] = 1
+
         self.prev_t = t
         self.prev_px = px
         self.prev_pz = pz
@@ -1808,4 +2212,11 @@ class CombatFrameObsTracker:
             pz=pz,
             mode_id=mode_id,
             recorded_torches=recorded_torches,
+            loot_guids=loot_guids,
+            loot_prefabs=loot_prefabs,
+            loot_kinds=loot_kinds,
+            loot_urgent=loot_urgent_flags,
+            loot_wanted=loot_wanted_flags,
+            hazard_kinds=hazard_kinds,
+            timestamp=t,
         )

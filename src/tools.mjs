@@ -193,7 +193,7 @@ export function createMcp(bridge) {
     hz: z.number().int().min(5).max(20).default(10),
     expected_session: z.string().min(1).max(128).optional(),
   }, args => bridge.setRlPolicy(args));
-  register('dst_combat_mode', 'Configure or engage the unified general RL combat module (combat_rl on 127.0.0.1:8769, separate from AG specialist dst_rl_policy on 8767 and legacy combat.lua). Supports goal-conditioned modes (engage_target, clear_hostiles, defend_only, evade_and_escape), switching combat_backend ("rl" | "legacy"), and arming the thin client-side ambush trigger with structured handoff receipts.', {
+  register('dst_combat_mode', 'Configure or engage the unified general RL combat module (combat_rl combat_v2 on 127.0.0.1:8769, separate from AG specialist dst_rl_policy on 8767 and legacy combat.lua). Supports goal-conditioned modes (engage_target, clear_hostiles, defend_only, evade_and_escape), abstract equipment/crafting, in-combat loot pickup policies (loot_mode, want_loot_urgent, want_loot_optional), max_hits_abort, switching combat_backend ("rl" | "legacy"), and arming the thin client-side ambush trigger with structured handoff receipts.', {
     active: z.boolean(),
     mode: z.enum(['engage_target', 'clear_hostiles', 'defend_only', 'evade_and_escape']).optional(),
     target_ids: z.array(entity).max(16).optional(),
@@ -205,6 +205,10 @@ export function createMcp(bridge) {
     allow_craft: z.boolean().optional(),
     allow_panflute: z.boolean().optional(),
     preserve_backpack: z.boolean().optional(),
+    loot_mode: z.enum(['none', 'urgent_only', 'wanted', 'all_drops']).optional(),
+    want_loot_urgent: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(16).optional(),
+    want_loot_optional: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(32).optional(),
+    max_hits_abort: z.number().int().min(1).max(100).nullable().optional(),
     timeout_seconds: z.number().int().min(5).max(600).optional(),
     combat_backend: z.enum(['rl', 'legacy']).optional(),
     ambush_armed: z.boolean().optional(),
@@ -302,6 +306,10 @@ export function createMcp(bridge) {
     allow_heal: z.boolean().optional(),
     allow_craft: z.boolean().optional(),
     allow_panflute: z.boolean().optional(),
+    loot_mode: z.enum(['none', 'urgent_only', 'wanted', 'all_drops']).optional(),
+    want_loot_urgent: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(16).optional(),
+    want_loot_optional: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(32).optional(),
+    max_hits_abort: z.number().int().min(1).max(100).nullable().optional(),
   }, args => bridge.command('attack', args));
   register('dst_toss_torch', 'Toss the equipped torch onto nearby revealed ground through Wilson\'s native skill. Requires the active Torch Toss skill and observed stationary light for success. Use dst_harvest to recover the landed torch.', {
     x: coordinate, z: coordinate,

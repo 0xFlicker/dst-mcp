@@ -1,9 +1,18 @@
-"""General DST RL Combat training, evaluation, Behavior Runner & loopback serving package (`combat_v1`).
+"""General DST RL Combat training, evaluation, Behavior Runner & loopback serving package (`combat_v2`).
 
-Frozen master contract: `docs/COMBAT_ONTOLOGY.md` (DST Build 768999).
-- 100% client-visible flat observation tensor (`OBS_DIM = 840` float32, 3,360 B/env, 32-byte aligned)
-- Factored action space: `MOVE_ACTIONS = 17` (`0 = STOP`, `1..=16` compass) + `VERB_ACTIONS = 40`
-  (`0..=23` utility verbs + `24..=39` pointer `ATTACK(slot_k)` over the 16 mob tokens)
+Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 8`, DST Build 768999).
+- 100% client-visible flat observation tensor (`OBS_DIM = 948` float32, 3,792 B/env):
+  - `self_state[68]` (`0..68`): vitals, kinematics, speed mult, abstract weapon/armor/craftability
+  - `goal_cond[16]` (`68..84`): goal mode, flee bearing, budgets, craft/loot flags
+  - `mob_tokens[16, 32]` (`84..596`): visible mobs sorted by priority/dist/guid
+  - `hazard_tokens[12, 16]` (`596..788`): active projectiles, fires, lights, webs, barriers
+  - `loot_tokens[8, 12]` (`788..884`): dropped gear, urgent meat/pigskin, wanted mob drops, supplies
+  - `rays_16[16, 4]` (`884..948`): 16-compass passability/web/light/road rays (`proj > 0` invariant)
+- Factored action space: `MOVE_ACTIONS = 17` (`0 = STOP`, `1..=16` compass) + `VERB_ACTIONS = 44`:
+  - `0..=19` abstract utility verbs (`EQUIP_BEST_WEAPON`, `EQUIP_SPEED_ITEM`, `EQUIP_BEST_*_ARMOR`,
+    `DETACH_HEAD`, light management, heals/panflute, `CRAFT_{TORCH,ARMOR,WEAPON}`)
+  - `20..=35` pointer `ATTACK_SLOT_0..15` over the 16 mob tokens
+  - `36..=43` pointer `PICKUP_LOOT_0..7` over the 8 loot/gear tokens
 - Ancient Guardian (`minotaur`) remains exclusively on `sim/train/` (`127.0.0.1:8767`).
 - General combat RL serves loopback-only on `127.0.0.1:8769`.
 """
@@ -13,10 +22,10 @@ from __future__ import annotations
 import hashlib
 
 # ---------------------------------------------------------------------------
-# Frozen `combat_v1` ABI, tensor layout & timing constants
+# Frozen `combat_v2` ABI, tensor layout & timing constants
 # ---------------------------------------------------------------------------
-OBS_SCHEMA_VERSION = "combat_v1"
-FFI_ABI_VERSION = 1
+OBS_SCHEMA_VERSION = "combat_v2"
+FFI_ABI_VERSION = 2
 
 SIM_TICK_HZ = 30
 POLICY_HZ = 10
@@ -24,24 +33,29 @@ TICKS_PER_STEP = 3
 FRAME_SECS = 1.0 / SIM_TICK_HZ
 STEP_SECS = TICKS_PER_STEP / SIM_TICK_HZ
 
-SELF_DIM = 60
-GOAL_DIM = 12
+SELF_DIM = 68
+GOAL_DIM = 16
 MAX_MOBS = 16
 MOB_FEAT_DIM = 32
-MOB_BLOCK_DIM = MAX_MOBS * MOB_FEAT_DIM  # 512
+MOB_BLOCK_DIM = MAX_MOBS * MOB_FEAT_DIM          # 512
 MAX_HAZARDS = 12
 HAZARD_FEAT_DIM = 16
 HAZARD_BLOCK_DIM = MAX_HAZARDS * HAZARD_FEAT_DIM  # 192
+MAX_LOOT = 8
+LOOT_FEAT_DIM = 12
+LOOT_BLOCK_DIM = MAX_LOOT * LOOT_FEAT_DIM         # 96
 NUM_RAYS = 16
 RAY_FEAT_DIM = 4
-RAY_BLOCK_DIM = NUM_RAYS * RAY_FEAT_DIM  # 64
+RAY_BLOCK_DIM = NUM_RAYS * RAY_FEAT_DIM           # 64
 
 SELF_OFFSET = 0
-GOAL_OFFSET = SELF_OFFSET + SELF_DIM            # 60
-MOB_OFFSET = GOAL_OFFSET + GOAL_DIM             # 72
-HAZARD_OFFSET = MOB_OFFSET + MOB_BLOCK_DIM      # 584
-RAY_OFFSET = HAZARD_OFFSET + HAZARD_BLOCK_DIM   # 776
-OBS_DIM = RAY_OFFSET + RAY_BLOCK_DIM            # 840
+GOAL_OFFSET = SELF_OFFSET + SELF_DIM              # 68
+MOB_OFFSET = GOAL_OFFSET + GOAL_DIM               # 84
+HAZARD_OFFSET = MOB_OFFSET + MOB_BLOCK_DIM        # 596
+LOOT_OFFSET = HAZARD_OFFSET + HAZARD_BLOCK_DIM    # 788
+RAY_OFFSET = LOOT_OFFSET + LOOT_BLOCK_DIM         # 884
+OBS_DIM = RAY_OFFSET + RAY_BLOCK_DIM              # 948
+assert OBS_DIM == 948
 
 NUM_SPECIES = 40
 SPECIES_COUNT = NUM_SPECIES
@@ -49,21 +63,28 @@ NUM_UNIFIED_ANIMS = 10
 UNIFIED_ANIM_COUNT = NUM_UNIFIED_ANIMS
 NUM_HAZARD_KINDS = 18
 HAZARD_KIND_COUNT = NUM_HAZARD_KINDS
+NUM_LOOT_KINDS = 4
+LOOT_KIND_COUNT = NUM_LOOT_KINDS
 NUM_GOAL_MODES = 4
 GOAL_MODE_COUNT = NUM_GOAL_MODES
+SCENARIO_COUNT = 76
 
 MOVE_ACTIONS = 17
-UTILITY_VERBS = 24
-POINTER_ATTACK_VERBS = MAX_MOBS  # 16
-VERB_ACTIONS = UTILITY_VERBS + POINTER_ATTACK_VERBS  # 40
-ATTACK_SLOT_OFFSET = UTILITY_VERBS  # 24..=39
+UTILITY_VERBS = 20
+POINTER_ATTACK_VERBS = MAX_MOBS                   # 16
+POINTER_LOOT_VERBS = MAX_LOOT                     # 8
+VERB_ACTIONS = UTILITY_VERBS + POINTER_ATTACK_VERBS + POINTER_LOOT_VERBS  # 44
+ATTACK_SLOT_OFFSET = UTILITY_VERBS                # 20..=35
+LOOT_SLOT_OFFSET = ATTACK_SLOT_OFFSET + POINTER_ATTACK_VERBS  # 36..=43
+assert VERB_ACTIONS == 44
 
-# Observation range & geometry constants (docs/COMBAT_ONTOLOGY.md §4.2)
+# Observation range & geometry constants (Build 768999)
 ENTITY_OBS_RANGE = 32.0
 AMBIENT_LIGHT_OBS_RANGE = 18.0
 OBSTACLE_OBS_RANGE = 14.0
 RAY_MAX_RANGE = 20.0
 INTERACT_RANGE = 3.5
+LOOT_INTERACT_RANGE = 8.0
 PANFLUTE_RANGE = 15.0
 PANFLUTE_SLEEP_SECS = 20.0
 GLOWBERRY_DURATION_SECS = 60.0
@@ -80,6 +101,7 @@ WILSON_MAX_HUNGER = 150.0
 WILSON_MAX_SANITY = 200.0
 WILSON_PHYS_RADIUS = 0.5
 WILSON_BASE_MELEE_RANGE = 2.0
+WILSON_BASE_RUN_SPEED = 6.0
 
 DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 8769
@@ -93,9 +115,9 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
-# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (#215, SIM_SEMANTICS_REV=7).
-EXPECTED_OBS_SCHEMA_HASH = 0x979C_2640_0F3B_D3F6
-EXPECTED_ENGINE_FINGERPRINT = 0x9B3E_C38F_75BD_4C85
+# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 8`).
+EXPECTED_OBS_SCHEMA_HASH = 0xE083E85C872FC41C
+EXPECTED_ENGINE_FINGERPRINT = 0xCF37EA101D865560
 SCHEMA_HASH_SYNCED_WITH_RUST = True
 
 # Verified `.local/combat_arenas/` DSTCA001 v1 SHA-256 locks (docs/COMBAT_ONTOLOGY.md §5.2)
@@ -109,7 +131,7 @@ EXPECTED_ARENA_BANK_SHA256 = {
 }
 
 # ---------------------------------------------------------------------------
-# Canonical Enums (docs/COMBAT_ONTOLOGY.md §2.2, §4.1, §4.3)
+# Canonical Enums
 # ---------------------------------------------------------------------------
 
 GOAL_MODE_NAMES: tuple[str, ...] = (
@@ -132,6 +154,24 @@ GOAL_ENGAGE_TARGET = 0
 GOAL_CLEAR_HOSTILES = 1
 GOAL_DEFEND_ONLY = 2
 GOAL_EVADE_AND_ESCAPE = 3
+
+HANDS_ROLE_UNARMED = 0
+HANDS_ROLE_MELEE = 1
+HANDS_ROLE_LIGHT = 2
+HANDS_ROLE_SPEED_TOOL = 3
+
+LOOT_KIND_NAMES: tuple[str, ...] = (
+    "DROPPED_GEAR",         # 0
+    "URGENT_MEAT_PIGSKIN",  # 1
+    "WANTED_MOB_DROP",      # 2
+    "SUPPLY",               # 3
+)
+assert len(LOOT_KIND_NAMES) == NUM_LOOT_KINDS
+LOOT_KIND_TO_ID: dict[str, int] = {name: i for i, name in enumerate(LOOT_KIND_NAMES)}
+LOOT_DROPPED_GEAR = 0
+LOOT_URGENT_MEAT_PIGSKIN = 1
+LOOT_WANTED_MOB_DROP = 2
+LOOT_SUPPLY = 3
 
 SPECIES_NAMES: tuple[str, ...] = (
     "spider",               # 0
@@ -178,8 +218,7 @@ SPECIES_NAMES: tuple[str, ...] = (
 assert len(SPECIES_NAMES) == NUM_SPECIES
 SPECIES_NAME_TO_ID: dict[str, int] = {name: i for i, name in enumerate(SPECIES_NAMES)}
 
-# Explicit Pan Flute immunity set (docs/COMBAT_ONTOLOGY.md §1, §2.2):
-# frankenpig keeps the "sleeper" tag with resistance = math.huge -> MUST be explicitly excluded!
+# Explicit Pan Flute immunity set (`frankenpig` carries "sleeper" with resistance = math.huge!)
 PANFLUTE_IMMUNE_SPECIES: frozenset[int] = frozenset(
     {
         8,   # frankenpig
@@ -195,7 +234,6 @@ PANFLUTE_IMMUNE_SPECIES: frozenset[int] = frozenset(
     }
 )
 
-# Active fightable species (all 37 combat species + butterfly/mole)
 ACTIVE_COMBAT_SPECIES_IDS: tuple[int, ...] = tuple(
     i for i in range(NUM_SPECIES - 1) if i not in (17, 18)
 )
@@ -290,63 +328,59 @@ HAZARD_PRIORITY_TIER: tuple[int, ...] = (
 )
 assert len(HAZARD_PRIORITY_TIER) == NUM_HAZARD_KINDS
 
-# Verb IDs (`0..=23` utility + `24..=39` pointer `ATTACK_SLOT_0..15`)
+# Verb IDs (`0..=19` abstract utility + `20..=35` pointer `ATTACK_SLOT_0..15` + `36..=43` pointer `PICKUP_LOOT_0..7`)
 V_NONE = 0
-V_EQUIP_HAMBAT = 1
-V_EQUIP_SPEAR = 2
-V_EQUIP_AXE = 3
-V_EQUIP_PICKAXE = 4
-V_UNEQUIP_HANDS = 5
-V_EQUIP_FOOTBALLHAT = 6
-V_EQUIP_ARMORWOOD = 7
-V_DETACH_HEAD = 8
-V_PICKUP_GROUND_GEAR = 9
-V_EQUIP_LANTERN = 10
-V_EQUIP_TORCH = 11
-V_DROP_LANTERN = 12
-V_PICKUP_LANTERN = 13
-V_TOSS_TORCH = 14
-V_PICKUP_TORCH = 15
-V_REFUEL_LANTERN = 16
-V_EAT_GLOWBERRY = 17
-V_EAT_HEAL_QUICK = 18
-V_EAT_HEAL_MEAT = 19
-V_PLAY_PANFLUTE = 20
-V_CRAFT_TORCH = 21
-V_CRAFT_FOOTBALLHAT = 22
-V_CRAFT_ARMORWOOD = 23
+V_EQUIP_BEST_WEAPON = 1
+V_EQUIP_SPEED_ITEM = 2
+V_EQUIP_BEST_HEAD_ARMOR = 3
+V_EQUIP_BEST_BODY_ARMOR = 4
+V_DETACH_HEAD = 5
+V_EQUIP_LANTERN = 6
+V_EQUIP_TORCH = 7
+V_DROP_LANTERN = 8
+V_PICKUP_LANTERN = 9
+V_TOSS_TORCH = 10
+V_PICKUP_TORCH = 11
+V_REFUEL_LANTERN = 12
+V_EAT_GLOWBERRY = 13
+V_EAT_HEAL_QUICK = 14
+V_EAT_HEAL_MEAT = 15
+V_PLAY_PANFLUTE = 16
+V_CRAFT_TORCH = 17
+V_CRAFT_ARMOR = 18
+V_CRAFT_WEAPON = 19
 
 UTILITY_VERB_NAMES: tuple[str, ...] = (
-    "NONE",                # 0
-    "EQUIP_HAMBAT",        # 1
-    "EQUIP_SPEAR",         # 2
-    "EQUIP_AXE",           # 3
-    "EQUIP_PICKAXE",       # 4
-    "UNEQUIP_HANDS",       # 5
-    "EQUIP_FOOTBALLHAT",   # 6
-    "EQUIP_ARMORWOOD",     # 7
-    "DETACH_HEAD",         # 8
-    "PICKUP_GROUND_GEAR",  # 9
-    "EQUIP_LANTERN",       # 10
-    "EQUIP_TORCH",         # 11
-    "DROP_LANTERN",        # 12
-    "PICKUP_LANTERN",      # 13
-    "TOSS_TORCH",          # 14
-    "PICKUP_TORCH",        # 15
-    "REFUEL_LANTERN",      # 16
-    "EAT_GLOWBERRY",       # 17
-    "EAT_HEAL_QUICK",      # 18
-    "EAT_HEAL_MEAT",       # 19
-    "PLAY_PANFLUTE",       # 20
-    "CRAFT_TORCH",         # 21
-    "CRAFT_FOOTBALLHAT",   # 22
-    "CRAFT_ARMORWOOD",     # 23
+    "NONE",                   # 0
+    "EQUIP_BEST_WEAPON",      # 1
+    "EQUIP_SPEED_ITEM",       # 2
+    "EQUIP_BEST_HEAD_ARMOR",  # 3
+    "EQUIP_BEST_BODY_ARMOR",  # 4
+    "DETACH_HEAD",            # 5
+    "EQUIP_LANTERN",          # 6
+    "EQUIP_TORCH",            # 7
+    "DROP_LANTERN",           # 8
+    "PICKUP_LANTERN",         # 9
+    "TOSS_TORCH",             # 10
+    "PICKUP_TORCH",           # 11
+    "REFUEL_LANTERN",         # 12
+    "EAT_GLOWBERRY",          # 13
+    "EAT_HEAL_QUICK",         # 14
+    "EAT_HEAL_MEAT",          # 15
+    "PLAY_PANFLUTE",          # 16
+    "CRAFT_TORCH",            # 17
+    "CRAFT_ARMOR",            # 18
+    "CRAFT_WEAPON",           # 19
 )
 assert len(UTILITY_VERB_NAMES) == UTILITY_VERBS
 
-POINTER_VERB_NAMES: tuple[str, ...] = tuple(
+POINTER_ATTACK_VERB_NAMES: tuple[str, ...] = tuple(
     f"ATTACK_SLOT_{k}" for k in range(MAX_MOBS)
 )
+POINTER_LOOT_VERB_NAMES: tuple[str, ...] = tuple(
+    f"PICKUP_LOOT_{k}" for k in range(MAX_LOOT)
+)
+POINTER_VERB_NAMES: tuple[str, ...] = POINTER_ATTACK_VERB_NAMES + POINTER_LOOT_VERB_NAMES
 VERB_NAMES: tuple[str, ...] = UTILITY_VERB_NAMES + POINTER_VERB_NAMES
 assert len(VERB_NAMES) == VERB_ACTIONS
 VERB_NAME_TO_ID: dict[str, int] = {name: i for i, name in enumerate(VERB_NAMES)}
@@ -359,10 +393,20 @@ def attack_slot_verb(slot_idx: int) -> int:
 
 
 def is_attack_verb(verb_id: int) -> bool:
-    return ATTACK_SLOT_OFFSET <= verb_id < VERB_ACTIONS
+    return ATTACK_SLOT_OFFSET <= verb_id < LOOT_SLOT_OFFSET
 
 
-# Disjoint Train / Validation / Locked Final Test seed ranges (docs/COMBAT_ONTOLOGY.md §7.1)
+def loot_slot_verb(slot_idx: int) -> int:
+    if slot_idx < 0 or slot_idx >= MAX_LOOT:
+        raise ValueError(f"loot slot_idx must be in 0..{MAX_LOOT - 1}, got {slot_idx}")
+    return LOOT_SLOT_OFFSET + slot_idx
+
+
+def is_loot_verb(verb_id: int) -> bool:
+    return LOOT_SLOT_OFFSET <= verb_id < VERB_ACTIONS
+
+
+# Disjoint Train / Validation / Locked Final Test seed ranges
 TRAIN_SEED_MIN = 0
 TRAIN_SEED_MAX = 999_999
 VAL_SEED_MIN = 1_000_000
@@ -370,7 +414,7 @@ VAL_SEED_MAX = 1_999_999
 TEST_SEED_MIN = 2_000_000
 TEST_SEED_MAX = 2_999_999
 
-# Stratified evaluation tiers (docs/COMBAT_ONTOLOGY.md §7.3)
+# Stratified evaluation tiers
 EVAL_TIER_NAMES: tuple[str, ...] = (
     "singles",
     "groups",

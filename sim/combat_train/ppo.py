@@ -1,4 +1,4 @@
-"""FastStack Vectorized Recurrent PPO Trainer with 3-Stage Curriculum & PFSP (`combat_v1`).
+"""FastStack Vectorized Recurrent PPO Trainer with 3-Stage Curriculum & PFSP (`combat_v2`).
 
 Optimized for local RTX 3070 8GB (TF32 + BF16 autocast + fused Adam + GPU-resident GAE +
 BPTT chunks + CUDA-Graph-safe Gumbel-Max sampling):
@@ -35,11 +35,16 @@ from . import (
     GOAL_ENGAGE_TARGET,
     GOAL_EVADE_AND_ESCAPE,
     GOAL_OFFSET,
+    HANDS_ROLE_LIGHT,
+    HANDS_ROLE_MELEE,
+    HANDS_ROLE_SPEED_TOOL,
+    HANDS_ROLE_UNARMED,
     HAZ_BISHOP_BLAST_FX,
     HAZ_BISHOP_TARGET_FX,
     HAZ_ROOK_CHARGE_LANE,
     HAZARD_FEAT_DIM,
     HAZARD_OFFSET,
+    LOOT_SLOT_OFFSET,
     MAX_HAZARDS,
     MAX_MOBS,
     MOB_FEAT_DIM,
@@ -49,32 +54,30 @@ from . import (
     OBS_DIM,
     RAY_FEAT_DIM,
     RAY_OFFSET,
+    SCENARIO_COUNT,
     SELF_OFFSET,
     TRAIN_SEED_MIN,
-    V_CRAFT_ARMORWOOD,
-    V_CRAFT_FOOTBALLHAT,
+    UTILITY_VERBS,
+    V_CRAFT_ARMOR,
     V_CRAFT_TORCH,
+    V_CRAFT_WEAPON,
     V_DETACH_HEAD,
     V_DROP_LANTERN,
+    V_EAT_GLOWBERRY,
     V_EAT_HEAL_MEAT,
     V_EAT_HEAL_QUICK,
-    V_EQUIP_ARMORWOOD,
-    V_EQUIP_AXE,
-    V_EQUIP_FOOTBALLHAT,
-    V_EQUIP_HAMBAT,
+    V_EQUIP_BEST_BODY_ARMOR,
+    V_EQUIP_BEST_HEAD_ARMOR,
+    V_EQUIP_BEST_WEAPON,
     V_EQUIP_LANTERN,
-    V_EQUIP_PICKAXE,
-    V_EQUIP_SPEAR,
+    V_EQUIP_SPEED_ITEM,
     V_EQUIP_TORCH,
     V_NONE,
-    V_PICKUP_GROUND_GEAR,
     V_PICKUP_LANTERN,
     V_PICKUP_TORCH,
     V_PLAY_PANFLUTE,
     V_REFUEL_LANTERN,
     V_TOSS_TORCH,
-    V_UNEQUIP_HANDS,
-    UTILITY_VERBS,
     VERB_ACTIONS,
     VERB_NAMES,
     WILSON_MAX_HP,
@@ -231,7 +234,7 @@ def compute_scheduled_kl(
 class HwmMilestoneTracker:
     """100% client-visible once-per-episode High-Water-Mark milestone shaping (#186).
 
-    Computed strictly from `obs[840]` + step damage/kill receipts (zero hidden server state!).
+    Computed strictly from `obs[948]` + step damage/kill receipts (zero hidden server state!).
     Every milestone is latched by a per-env boolean reset ONLY on episode termination (`done != 0`),
     making reward farming mathematically impossible:
     - Beefalo Herd-Split HWM (`seen_multi_beefalo`):
@@ -271,6 +274,7 @@ class HwmMilestoneTracker:
         dones: np.ndarray,
         hit_detected: np.ndarray,
         cfg: CombatRewardConfig,
+        verbs: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         N = pre_obs.shape[0]
         if N != self.num_envs:
@@ -353,7 +357,12 @@ class HwmMilestoneTracker:
                 t_in_melee = (float(mobs_post[i, t_idx, 31]) > 0.5) or (t_dist <= 3.8)
                 t_flinch = float(mobs_post[i, t_idx, 16 + 5]) > 0.5
                 dmg_receipt = float(rust_rewards[i]) > 0.015
-                if t_in_melee and (t_flinch or dmg_receipt):
+                did_swing = (
+                    (float(pre_obs[i, SELF_OFFSET + 10]) > 0.5)
+                    or (float(post_obs[i, SELF_OFFSET + 10]) > 0.5)
+                    or (verbs is not None and ATTACK_SLOT_OFFSET <= int(verbs[i]) < LOOT_SLOT_OFFSET)
+                )
+                if t_in_melee and did_swing and (t_flinch or dmg_receipt):
                     bonus[i] += float(cfg.beefalo_split_m3_bonus)
                     self.paid_m3[i] = True
 
@@ -381,7 +390,7 @@ class HwmMilestoneTracker:
 
 
 CAVE_LIGHT_CYCLE_VERBS: tuple[int, ...] = (
-    V_EQUIP_AXE,
+    V_EQUIP_BEST_WEAPON,
     V_EQUIP_LANTERN,
     V_EQUIP_TORCH,
     V_DROP_LANTERN,
@@ -392,13 +401,11 @@ CAVE_LIGHT_CYCLE_VERBS: tuple[int, ...] = (
 )
 
 STAGE2_UNBURY_VERBS: tuple[int, ...] = (
-    V_EQUIP_HAMBAT,
-    V_EQUIP_SPEAR,
-    V_EQUIP_AXE,
-    V_EQUIP_FOOTBALLHAT,
-    V_EQUIP_ARMORWOOD,
+    V_EQUIP_BEST_WEAPON,
+    V_EQUIP_SPEED_ITEM,
+    V_EQUIP_BEST_HEAD_ARMOR,
+    V_EQUIP_BEST_BODY_ARMOR,
     V_DETACH_HEAD,
-    V_PICKUP_GROUND_GEAR,
     V_EQUIP_LANTERN,
     V_EQUIP_TORCH,
     V_DROP_LANTERN,
@@ -406,12 +413,13 @@ STAGE2_UNBURY_VERBS: tuple[int, ...] = (
     V_TOSS_TORCH,
     V_PICKUP_TORCH,
     V_REFUEL_LANTERN,
+    V_EAT_GLOWBERRY,
     V_EAT_HEAL_QUICK,
     V_EAT_HEAL_MEAT,
     V_PLAY_PANFLUTE,
     V_CRAFT_TORCH,
-    V_CRAFT_FOOTBALLHAT,
-    V_CRAFT_ARMORWOOD,
+    V_CRAFT_ARMOR,
+    V_CRAFT_WEAPON,
 )
 
 
@@ -420,13 +428,16 @@ def enforce_survival_verb_bias_floor(
     model: CombatActorCritic,
     floor: float = -6.0,
 ) -> list[str]:
-    """Prevent rare survival utility verbs from collapsing to mathematical death (e.g. `-19.0`)."""
+    """Prevent rare survival utility verbs & loot pointer bias from collapsing to mathematical death."""
     bias = model.utility_verb_head.bias
     clamped: list[str] = []
     for v in STAGE2_UNBURY_VERBS:
         if float(bias[v].item()) < floor:
             bias[v].fill_(float(floor))
             clamped.append(VERB_NAMES[v])
+    if float(model.loot_ptr_bias.item()) < floor:
+        model.loot_ptr_bias.fill_(float(floor))
+        clamped.append("PICKUP_LOOT_BIAS")
     return clamped
 
 
@@ -473,11 +484,16 @@ def unbury_utility_verbs(
     if float(model.ptr_bias.item()) < bias_target:
         model.ptr_bias.fill_(float(bias_target))
         ptr_clamped = True
+    loot_ptr_clamped = False
+    if float(model.loot_ptr_bias.item()) < bias_target:
+        model.loot_ptr_bias.fill_(float(bias_target))
+        loot_ptr_clamped = True
 
     return {
         "clamped_biases": clamped_biases,
         "unburied_stage2": unburied_stage2,
         "ptr_bias_clamped": ptr_clamped,
+        "loot_ptr_bias_clamped": loot_ptr_clamped,
     }
 
 
@@ -509,11 +525,11 @@ def compute_combat_shaping(
     if cfg.hit_taken_pen > 0.0:
         rew -= np.where(hit_detected, cfg.hit_taken_pen, 0.0).astype(np.float32)
     if cfg.armor_loss_coef > 0.0:
-        # Only count armor durability drop on hit steps so intentional armor swaps/unequips never incur penalty
-        pre_head_dur = pre_obs[:, SELF_OFFSET + 30] * 315.0
-        post_head_dur = post_obs[:, SELF_OFFSET + 30] * 315.0
-        pre_body_dur = pre_obs[:, SELF_OFFSET + 31] * 315.0
-        post_body_dur = post_obs[:, SELF_OFFSET + 31] * 315.0
+        # Only count armor durability drop on hit steps (`combat_v2`: head_dur=43, body_dur=45)
+        pre_head_dur = pre_obs[:, SELF_OFFSET + 43] * 315.0
+        post_head_dur = post_obs[:, SELF_OFFSET + 43] * 315.0
+        pre_body_dur = pre_obs[:, SELF_OFFSET + 45] * 315.0
+        post_body_dur = post_obs[:, SELF_OFFSET + 45] * 315.0
         armor_drop = np.where(
             hit_detected,
             np.maximum(0.0, pre_head_dur - post_head_dur) + np.maximum(0.0, pre_body_dur - post_body_dur),
@@ -521,9 +537,9 @@ def compute_combat_shaping(
         )
         rew -= (cfg.armor_loss_coef * armor_drop).astype(np.float32)
 
-    # 2. Torch-on-slurtle / snurtle safety, light-weapon discipline & selective-target guard (purely client-visible)
+    # 2. Fire-weapon-on-slurtle / snurtle safety, light-weapon discipline & selective-target guard (`combat_v2`)
     mobs_pre = pre_obs[:, MOB_OFFSET : MOB_OFFSET + MAX_MOBS * MOB_FEAT_DIM].reshape(N, MAX_MOBS, MOB_FEAT_DIM)
-    is_atk = verbs >= ATTACK_SLOT_OFFSET
+    is_atk = (verbs >= ATTACK_SLOT_OFFSET) & (verbs < LOOT_SLOT_OFFSET)
     if np.any(is_atk):
         slot_k = np.clip(verbs - ATTACK_SLOT_OFFSET, 0, MAX_MOBS - 1)
         env_arange = np.arange(N)
@@ -533,25 +549,22 @@ def compute_combat_shaping(
         tgt_targeting = mobs_pre[env_arange, slot_k, 12] > 0.5
         tgt_hostile = mobs_pre[env_arange, slot_k, 13] > 0.5
 
-        holding_torch = pre_obs[:, SELF_OFFSET + 20 + 6] > 0.5
+        holding_igniter = pre_obs[:, SELF_OFFSET + 34] > 0.5
         if cfg.torch_slurtle_pen > 0.0:
-            bad_ignite = is_atk & tgt_exists & holding_torch & ((tgt_sp == 21) | (tgt_sp == 22))
+            bad_ignite = is_atk & tgt_exists & holding_igniter & ((tgt_sp == 21) | (tgt_sp == 22))
             rew -= np.where(bad_ignite, cfg.torch_slurtle_pen, 0.0).astype(np.float32)
 
         if cfg.light_weapon_atk_pen > 0.0:
             holding_weak_or_light = (
-                (pre_obs[:, SELF_OFFSET + 20 + 0] > 0.5)
-                | (pre_obs[:, SELF_OFFSET + 20 + 5] > 0.5)
-                | holding_torch
+                (pre_obs[:, SELF_OFFSET + 26 + HANDS_ROLE_UNARMED] > 0.5)
+                | (pre_obs[:, SELF_OFFSET + 26 + HANDS_ROLE_LIGHT] > 0.5)
+                | (pre_obs[:, SELF_OFFSET + 26 + HANDS_ROLE_SPEED_TOOL] > 0.5)
             )
-            has_real_melee = (
-                (pre_obs[:, SELF_OFFSET + 35] > 0.0)
-                | (pre_obs[:, SELF_OFFSET + 36] > 0.5)
-                | (pre_obs[:, SELF_OFFSET + 37] > 0.5)
-                | (pre_obs[:, SELF_OFFSET + 38] > 0.5)
-            )
-            is_lit = pre_obs[:, SELF_OFFSET + 14] > 0.5
-            bad_light_atk = is_atk & holding_weak_or_light & has_real_melee & is_lit
+            eq_dmg = pre_obs[:, SELF_OFFSET + 30] * 60.0
+            best_inv_dmg = pre_obs[:, SELF_OFFSET + 36] * 60.0
+            has_better_melee = best_inv_dmg > eq_dmg + 5.0
+            is_lit = pre_obs[:, SELF_OFFSET + 16] > 0.5
+            bad_light_atk = is_atk & holding_weak_or_light & has_better_melee & is_lit
             rew -= np.where(bad_light_atk, cfg.light_weapon_atk_pen, 0.0).astype(np.float32)
 
         in_defend = pre_obs[:, GOAL_OFFSET + GOAL_DEFEND_ONLY] > 0.5
@@ -606,24 +619,18 @@ def compute_combat_shaping(
             in_danger_zone = (~is_done) & np.any(in_bishop_fx | in_rook_lane, axis=1)
             rew -= np.where(in_danger_zone, cfg.hazard_stay_pen, 0.0).astype(np.float32)
 
-    # 2b-i. Client-visible directional wall-push guard (#122): breaks fixed-compass NE wall-gluing
-    # whenever Wilson chooses a walking move (`1..16`) directly into a blocked compass ray (`clr < 0.12 = 2.4u`).
+    # 2b-i. Client-visible directional wall-push guard (`combat_v2`: causal walk verbs 0..7)
     if cfg.wall_push_pen > 0.0:
-        is_walk_verb = (
-            (verbs == V_NONE)
-            | ((verbs >= 1) & (verbs <= 8))
-            | (verbs == 10)
-            | (verbs == 11)
-        )
+        is_walk_verb = (verbs == V_NONE) | ((verbs >= 1) & (verbs <= 7))
         walk_causal = (
             (~is_done)
             & is_walk_verb
             & (moves >= 1)
             & (moves <= NUM_RAYS)
-            & ((pre_obs[:, SELF_OFFSET + 8] < 0.5) | (pre_obs[:, SELF_OFFSET + 11] > 0.5))
-            & (pre_obs[:, SELF_OFFSET + 9] < 0.5)
+            & ((pre_obs[:, SELF_OFFSET + 9] < 0.5) | (pre_obs[:, SELF_OFFSET + 13] > 0.5))
             & (pre_obs[:, SELF_OFFSET + 10] < 0.5)
-            & (pre_obs[:, SELF_OFFSET + 57] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 12] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 23] < 0.5)
         )
         if np.any(walk_causal):
             rays_pre = pre_obs[:, RAY_OFFSET : RAY_OFFSET + NUM_RAYS * RAY_FEAT_DIM].reshape(
@@ -636,16 +643,16 @@ def compute_combat_shaping(
                 np.float32
             )
 
-    # 2b. Client-visible anti-stall penalty (breaks concave pillar/edge dead-stops AND close wall-pinning)
+    # 2b. Client-visible anti-stall penalty
     if cfg.stall_pen > 0.0:
         can_move_now = (
             (~is_done)
-            & (pre_obs[:, SELF_OFFSET + 8] < 0.5)
             & (pre_obs[:, SELF_OFFSET + 9] < 0.5)
             & (pre_obs[:, SELF_OFFSET + 10] < 0.5)
-            & (pre_obs[:, SELF_OFFSET + 57] < 0.5)
-            & (post_obs[:, SELF_OFFSET + 8] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 12] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 23] < 0.5)
             & (post_obs[:, SELF_OFFSET + 9] < 0.5)
+            & (post_obs[:, SELF_OFFSET + 10] < 0.5)
         )
         if np.any(can_move_now):
             active_vis = (
@@ -671,8 +678,7 @@ def compute_combat_shaping(
             )
             rew -= np.where(stalled_far | stalled_pin, cfg.stall_pen, 0.0).astype(np.float32)
 
-    # 2b-ii. Client-visible unengaged-stall guard (#107/#108/#122): breaks 180s stalling on neutral/distant
-    # targets (far circling, <=4u peaceful orbiting, and >25u off-screen hiding) WITHOUT interfering once ANY mob aggros!
+    # 2b-ii. Client-visible unengaged-stall guard
     if cfg.unengaged_stall_pen > 0.0:
         in_engage_or_clear = (
             (pre_obs[:, GOAL_OFFSET + GOAL_ENGAGE_TARGET] > 0.5)
@@ -681,19 +687,19 @@ def compute_combat_shaping(
         can_approach = (
             (~is_done)
             & in_engage_or_clear
-            & (pre_obs[:, SELF_OFFSET + 14] > 0.5)  # lit (never penalizes seeking light in dark!)
-            & (pre_obs[:, SELF_OFFSET + 8] < 0.5)   # !busy
-            & (pre_obs[:, SELF_OFFSET + 9] < 0.5)   # !attacking
-            & (pre_obs[:, SELF_OFFSET + 10] < 0.5)  # !flinching
-            & (pre_obs[:, SELF_OFFSET + 57] < 0.5)  # !electrocuted/frozen
+            & (pre_obs[:, SELF_OFFSET + 16] > 0.5)  # lit
+            & (pre_obs[:, SELF_OFFSET + 9] < 0.5)   # !busy
+            & (pre_obs[:, SELF_OFFSET + 10] < 0.5)  # !attacking
+            & (pre_obs[:, SELF_OFFSET + 12] < 0.5)  # !flinching
+            & (pre_obs[:, SELF_OFFSET + 23] < 0.5)  # !electrocuted/frozen
         )
         if np.any(can_approach):
             mob_valid = mobs_pre[:, :, 0] > 0.5
             any_aggroed = np.any(mob_valid & (mobs_pre[:, :, 12] > 0.5), axis=1)
             unengaged_cand = (
                 mob_valid
-                & (mobs_pre[:, :, 15] > 0.5)  # can_see
-                & ((mobs_pre[:, :, 11] > 0.5) | (mobs_pre[:, :, 13] > 0.5))  # is_goal_target or hostile
+                & (mobs_pre[:, :, 15] > 0.5)
+                & ((mobs_pre[:, :, 11] > 0.5) | (mobs_pre[:, :, 13] > 0.5))
             )
             has_unengaged = np.any(unengaged_cand, axis=1)
             cand_dists = np.where(unengaged_cand, mobs_pre[:, :, 4] * 25.0, np.inf)
@@ -711,82 +717,60 @@ def compute_combat_shaping(
             refuse_far = (
                 has_unengaged
                 & (nearest_dist > 4.0)
-                & ((verbs == V_NONE) | (verbs >= ATTACK_SLOT_OFFSET))
+                & ((verbs == V_NONE) | is_atk)
                 & (closing_speed < 1.5)
             )
-            refuse_close = has_unengaged & (nearest_dist <= 4.0) & (verbs < ATTACK_SLOT_OFFSET)
-            refuse_offscreen = (~has_unengaged) & (verbs < ATTACK_SLOT_OFFSET)
+            refuse_close = has_unengaged & (nearest_dist <= 4.0) & (~is_atk)
+            refuse_offscreen = (~has_unengaged) & (~is_atk)
             refusing_engage = can_approach & (~any_aggroed) & (refuse_far | refuse_close | refuse_offscreen)
             rew -= np.where(refusing_engage, cfg.unengaged_stall_pen, 0.0).astype(np.float32)
 
-    # 2c. Client-visible weapon-unequip & redundant-swap chatter guards
-    holding_real_melee = (
-        (pre_obs[:, SELF_OFFSET + 20 + 1] > 0.5)
-        | (pre_obs[:, SELF_OFFSET + 20 + 2] > 0.5)
-        | (pre_obs[:, SELF_OFFSET + 20 + 3] > 0.5)
-        | (pre_obs[:, SELF_OFFSET + 20 + 4] > 0.5)
-    )
-    if cfg.unequip_melee_pen > 0.0:
-        is_lit = pre_obs[:, SELF_OFFSET + 14] > 0.5
-        bad_unequip = (verbs == V_UNEQUIP_HANDS) & holding_real_melee & is_lit
-        rew -= np.where(bad_unequip, cfg.unequip_melee_pen, 0.0).astype(np.float32)
-
+    # 2c. Client-visible redundant-swap chatter guard (abstract `combat_v2`)
+    holding_real_melee = pre_obs[:, SELF_OFFSET + 26 + HANDS_ROLE_MELEE] > 0.5
     if cfg.redundant_swap_pen > 0.0:
-        equip_melee = (
-            (verbs == V_EQUIP_HAMBAT)
-            | (verbs == V_EQUIP_SPEAR)
-            | (verbs == V_EQUIP_AXE)
-            | (verbs == V_EQUIP_PICKAXE)
-        )
+        equip_melee = verbs == V_EQUIP_BEST_WEAPON
         if np.any(holding_real_melee & equip_melee):
-            eq_dmg = pre_obs[:, SELF_OFFSET + 28] * 60.0
-            hambat_dmg = 59.5 * (0.5 + 0.5 * pre_obs[:, SELF_OFFSET + 35])
-            tgt_dmg = np.where(
-                verbs == V_EQUIP_HAMBAT,
-                hambat_dmg,
-                np.where(verbs == V_EQUIP_SPEAR, 34.0, 27.2),
-            )
-            redundant_swap = holding_real_melee & equip_melee & (tgt_dmg <= eq_dmg + 0.5)
+            eq_dmg = pre_obs[:, SELF_OFFSET + 30] * 60.0
+            eq_hits_rem = pre_obs[:, SELF_OFFSET + 32] * 50.0
+            best_inv_dmg = pre_obs[:, SELF_OFFSET + 36] * 60.0
+            redundant_swap = holding_real_melee & equip_melee & (best_inv_dmg <= eq_dmg + 0.5) & (eq_hits_rem > 5.0)
             rew -= np.where(redundant_swap, cfg.redundant_swap_pen, 0.0).astype(np.float32)
 
-    # 3. Dark unequip discipline (switching from lantern/torch to weapon when dark & needs_light)
+    # 3. Dark unequip discipline (switching from light to weapon/speed when dark & needs_light)
     if cfg.dark_unequip_pen > 0.0:
-        holding_light = (pre_obs[:, SELF_OFFSET + 20 + 5] > 0.5) | (pre_obs[:, SELF_OFFSET + 20 + 6] > 0.5)
-        needs_light = pre_obs[:, SELF_OFFSET + 17] > 0.5
-        glow_low = pre_obs[:, SELF_OFFSET + 16] < 0.05
-        switching_wpn = (
-            (verbs == V_EQUIP_HAMBAT)
-            | (verbs == V_EQUIP_SPEAR)
-            | (verbs == V_EQUIP_AXE)
-            | (verbs == V_EQUIP_PICKAXE)
-        )
-        went_dark = (~is_done) & (post_obs[:, SELF_OFFSET + 14] < 0.5)
+        holding_light = pre_obs[:, SELF_OFFSET + 26 + HANDS_ROLE_LIGHT] > 0.5
+        needs_light = pre_obs[:, SELF_OFFSET + 19] > 0.5
+        glow_low = pre_obs[:, SELF_OFFSET + 18] < 0.05
+        switching_wpn = (verbs == V_EQUIP_BEST_WEAPON) | (verbs == V_EQUIP_SPEED_ITEM)
+        went_dark = (~is_done) & (post_obs[:, SELF_OFFSET + 16] < 0.5)
         rew -= np.where(holding_light & needs_light & glow_low & switching_wpn & went_dark, cfg.dark_unequip_pen, 0.0).astype(np.float32)
 
-    # 3b. Darkness survival discipline (#115/#116): nudge equipping torch/lantern or returning to campfire immediately
+    # 3b. Darkness survival discipline
     if cfg.dark_step_pen > 0.0:
-        in_dark = (~is_done) & (post_obs[:, SELF_OFFSET + 17] > 0.5) & (post_obs[:, SELF_OFFSET + 14] < 0.5)
+        in_dark = (~is_done) & (post_obs[:, SELF_OFFSET + 19] > 0.5) & (post_obs[:, SELF_OFFSET + 16] < 0.5)
         rew -= np.where(in_dark, cfg.dark_step_pen, 0.0).astype(np.float32)
 
-    # 4. Overcraft & daylight torch-spam discipline (hoarding >= 3 hats / >= 2 torches, or crafting/tossing torch in daylight)
+    # 4. Overcraft & daylight torch-spam discipline (`combat_v2` abstract crafts)
     if cfg.overcraft_pen > 0.0:
-        in_daylight = (pre_obs[:, SELF_OFFSET + 17] < 0.5) & (pre_obs[:, SELF_OFFSET + 14] > 0.5)
-        over_torch = (verbs == V_CRAFT_TORCH) & ((pre_obs[:, SELF_OFFSET + 41] * 4.0 >= 1.5) | in_daylight)
+        in_daylight = (pre_obs[:, SELF_OFFSET + 19] < 0.5) & (pre_obs[:, SELF_OFFSET + 16] > 0.5)
+        over_torch = (verbs == V_CRAFT_TORCH) & ((pre_obs[:, SELF_OFFSET + 55] * 4.0 >= 1.5) | in_daylight)
         day_toss_torch = (verbs == V_TOSS_TORCH) & in_daylight
-        over_hat = (verbs == V_CRAFT_FOOTBALLHAT) & (pre_obs[:, SELF_OFFSET + 42] * 4.0 >= 2.5)
-        over_armor = (verbs == V_CRAFT_ARMORWOOD) & (pre_obs[:, SELF_OFFSET + 43] * 4.0 >= 2.5)
-        rew -= np.where(over_torch | day_toss_torch | over_hat | over_armor, cfg.overcraft_pen, 0.0).astype(np.float32)
+        over_armor = (verbs == V_CRAFT_ARMOR) & (pre_obs[:, SELF_OFFSET + 47] * 4.0 >= 2.5) & (pre_obs[:, SELF_OFFSET + 49] * 4.0 >= 2.5)
+        over_wpn = (verbs == V_CRAFT_WEAPON) & (pre_obs[:, SELF_OFFSET + 39] * 4.0 >= 2.5) & (pre_obs[:, SELF_OFFSET + 32] * 50.0 > 10.0)
+        rew -= np.where(over_torch | day_toss_torch | over_armor | over_wpn, cfg.overcraft_pen, 0.0).astype(np.float32)
 
     # 4b. Anti-craft-cancel-loop guard (voluntary walk-cancel of in-progress craft with zero item gain)
     if cfg.craft_cancel_pen > 0.0:
-        pre_crafting = pre_obs[:, SELF_OFFSET + 11] > 0.5
-        post_crafting = post_obs[:, SELF_OFFSET + 11] > 0.5
-        post_flinch = (post_obs[:, SELF_OFFSET + 10] > 0.5) | (post_obs[:, SELF_OFFSET + 57] > 0.5)
+        pre_crafting = pre_obs[:, SELF_OFFSET + 13] > 0.5
+        post_crafting = post_obs[:, SELF_OFFSET + 13] > 0.5
+        post_flinch = (post_obs[:, SELF_OFFSET + 12] > 0.5) | (post_obs[:, SELF_OFFSET + 23] > 0.5)
         item_gained = (
-            (post_obs[:, SELF_OFFSET + 41] > pre_obs[:, SELF_OFFSET + 41] + 0.05)
-            | (post_obs[:, SELF_OFFSET + 42] > pre_obs[:, SELF_OFFSET + 42] + 0.05)
-            | (post_obs[:, SELF_OFFSET + 43] > pre_obs[:, SELF_OFFSET + 43] + 0.05)
-            | (post_obs[:, SELF_OFFSET + 30] > pre_obs[:, SELF_OFFSET + 30] + 0.1)
+            (post_obs[:, SELF_OFFSET + 55] > pre_obs[:, SELF_OFFSET + 55] + 0.05)
+            | (post_obs[:, SELF_OFFSET + 47] > pre_obs[:, SELF_OFFSET + 47] + 0.05)
+            | (post_obs[:, SELF_OFFSET + 49] > pre_obs[:, SELF_OFFSET + 49] + 0.05)
+            | (post_obs[:, SELF_OFFSET + 39] > pre_obs[:, SELF_OFFSET + 39] + 0.05)
+            | (post_obs[:, SELF_OFFSET + 43] > pre_obs[:, SELF_OFFSET + 43] + 0.1)
+            | (post_obs[:, SELF_OFFSET + 45] > pre_obs[:, SELF_OFFSET + 45] + 0.1)
             | (post_obs[:, SELF_OFFSET + 31] > pre_obs[:, SELF_OFFSET + 31] + 0.1)
         )
         craft_aborted = (
@@ -794,11 +778,11 @@ def compute_combat_shaping(
         )
         rew -= np.where(craft_aborted, cfg.craft_cancel_pen, 0.0).astype(np.float32)
 
-    # 4c. Anti-lantern & anti-torch toggle friction (destroys DROP<->PICKUP lantern & 57x TOSS<->PICKUP torch loops)
+    # 4c. Anti-lantern & anti-torch toggle friction
     if cfg.lantern_toggle_pen > 0.0:
         is_drop_lan = verbs == V_DROP_LANTERN
         is_pick_lan = verbs == V_PICKUP_LANTERN
-        needs_light = pre_obs[:, SELF_OFFSET + 17] > 0.5
+        needs_light = pre_obs[:, SELF_OFFSET + 19] > 0.5
         lan_pen = np.where(
             is_drop_lan & (~needs_light),
             2.0 * cfg.lantern_toggle_pen,
@@ -809,7 +793,7 @@ def compute_combat_shaping(
     if cfg.torch_toggle_pen > 0.0:
         is_toss_torch = verbs == V_TOSS_TORCH
         is_pick_torch = verbs == V_PICKUP_TORCH
-        needs_light = pre_obs[:, SELF_OFFSET + 17] > 0.5
+        needs_light = pre_obs[:, SELF_OFFSET + 19] > 0.5
         torch_pen = np.where(
             (is_toss_torch | is_pick_torch) & (~needs_light),
             2.0 * cfg.torch_toggle_pen,
@@ -828,9 +812,9 @@ def compute_combat_shaping(
             align = np.clip(vx * fdx + vz * fdz, -1.0, 1.0)
             rew += np.where(in_escape, cfg.escape_progress_coef * align, 0.0).astype(np.float32)
 
-    # 5b. 100% client-visible once-per-episode HWM milestones (#186: beefalo herd-split M1/M2/M3 & clean first kill)
+    # 5b. 100% client-visible once-per-episode HWM milestones
     if hwm_tracker is not None:
-        rew += hwm_tracker.step(pre_obs, post_obs, rust_rew, dones, hit_detected, cfg)
+        rew += hwm_tracker.step(pre_obs, post_obs, rust_rew, dones, hit_detected, cfg, verbs=verbs)
 
     # 6. Outcome-dominant terminal reward & sharp low-hit quality bonus
     for info in done_infos:
@@ -859,10 +843,11 @@ def compute_combat_shaping(
 EXCLUDED_SCENARIO_IDS: frozenset[int] = frozenset({24})  # `s1_monkey_normal`: ordinary splumonkeys are never hunted
 
 STAGE_SCENARIO_RANGES: dict[int, tuple[int, int]] = {
-    1: (0, 40),   # Stage 1 singles (39 active: all fightable species + bystander engage_target; excl. s1_monkey_normal)
-    2: (0, 60),   # Stage 1 + 20 Stage 2 groups/herds/escape
-    3: (0, 68),   # All active scenarios (Stage 1 + Stage 2 + Stage 3 waves/ruins)
+    1: (0, 40),
+    2: (0, 60),
+    3: (0, SCENARIO_COUNT),
 }
+STAGE2_EXTRA_SCENARIO_IDS: tuple[int, ...] = (68, 69, 70, 71, 72, 73, 74)
 
 
 @dataclass
@@ -892,6 +877,9 @@ class CurriculumScheduler:
         self._recompute_weights()
 
     def _active_scenario_ids(self) -> list[int]:
+        if self.current_stage == 2:
+            ids = list(range(0, 60)) + list(STAGE2_EXTRA_SCENARIO_IDS)
+            return [sid for sid in ids if sid not in EXCLUDED_SCENARIO_IDS]
         lo, hi = STAGE_SCENARIO_RANGES.get(self.current_stage, (0, 40))
         return [sid for sid in range(lo, hi) if sid not in EXCLUDED_SCENARIO_IDS]
 
@@ -921,12 +909,17 @@ class CurriculumScheduler:
                 scale2 = 0.70 / s2_sum
                 raw = {i: (raw[i] * (scale1 if i < 40 else scale2)) for i in active_ids}
         elif self.current_stage == 3:
+            s2_extra = set(STAGE2_EXTRA_SCENARIO_IDS)
             s1_sum = sum(raw[i] for i in active_ids if i < 40)
-            s2_sum = sum(raw[i] for i in active_ids if 40 <= i < 60)
-            s3_sum = sum(raw[i] for i in active_ids if i >= 60)
+            s2_sum = sum(raw[i] for i in active_ids if (40 <= i < 60) or (i in s2_extra))
+            s3_sum = sum(raw[i] for i in active_ids if (60 <= i < 68) or (i >= 75))
             if s1_sum > 0 and s2_sum > 0 and s3_sum > 0:
                 raw = {
-                    i: raw[i] * ((0.30 / s1_sum) if i < 40 else ((0.35 / s2_sum) if i < 60 else (0.35 / s3_sum)))
+                    i: raw[i] * (
+                        (0.30 / s1_sum)
+                        if i < 40
+                        else ((0.35 / s2_sum) if ((40 <= i < 60) or (i in s2_extra)) else (0.35 / s3_sum))
+                    )
                     for i in active_ids
                 }
 
@@ -994,10 +987,11 @@ class CurriculumScheduler:
             split="train",
             auto_reset=True,
             randomize=True,
-            rtt_mean_ms=185.0,
-            rtt_jitter_ms=35.0,
-            rtt_min_ms=120.0,
-            rtt_max_ms=260.0,
+            rtt_mean_ms=210.0,
+            rtt_jitter_ms=70.0,
+            rtt_min_ms=140.0,
+            rtt_max_ms=290.0,
+            max_steps=None,
             scenario_weights=self.scenario_weights or None,
         )
 
@@ -1103,6 +1097,14 @@ def train_ppo(
         saved_best = ts.get("best_score")
         if isinstance(saved_best, (list, tuple)) and len(saved_best) == 2:
             best_score = (float(saved_best[0]), float(saved_best[1]))
+        # #219 P1-3 fix: restore frozen KL reference policy across --resume!
+        if kl_init_coef > 0.0:
+            ref_model = copy.deepcopy(model).to(device)
+            if isinstance(ts.get("ref_state_dict"), dict):
+                ref_model.load_state_dict(ts["ref_state_dict"])
+            ref_model.eval()
+            for p in ref_model.parameters():
+                p.requires_grad_(False)
     elif init_ckpt is not None:
         model, init_meta = load_checkpoint(
             init_ckpt,
@@ -1474,7 +1476,7 @@ def train_ppo(
                         },
                     )
 
-            training_state = {
+            training_state: dict[str, Any] = {
                 "update": upd,
                 "global_steps": global_steps,
                 "stage": curriculum.current_stage,
@@ -1484,6 +1486,8 @@ def train_ppo(
                 "best_score": list(best_score),
                 "optimizer": optimizer.state_dict(),
             }
+            if ref_model is not None:
+                training_state["ref_state_dict"] = ref_model.state_dict()
             save_checkpoint(
                 latest_ckpt,
                 model,
@@ -1518,7 +1522,7 @@ def train_ppo(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="FastStack Recurrent PPO trainer for combat_v1")
+    parser = argparse.ArgumentParser(description="FastStack Recurrent PPO trainer for combat_v2")
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--stage", default="auto", choices=["1", "2", "3", "auto"])
     parser.add_argument("--hidden-dim", type=int, default=256, choices=[256, 384])

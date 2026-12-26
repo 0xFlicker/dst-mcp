@@ -1,19 +1,22 @@
-"""Unified Entity-Attention + GRU + Pointer Target Actor-Critic (`CombatActorCritic`) for `combat_v1`.
+"""Unified Entity-Attention + GRU + Dual Pointer Actor-Critic (`CombatActorCritic`) for `combat_v2`.
 
-Architecture (`OBS_DIM = 840` -> `move_17`, `verb_40` with pointer `ATTACK(slot_k)` at `24..=39`):
-- Slices flat `(..., 840)` obs into:
-  - `self_state[60]` (`0..60`)
-  - `goal_cond[12]` (`60..72`)
-  - `mob_tokens[16, 32]` (`72..584`): `species_id -> Embedding(40, 24)`, `anim_id -> Embedding(10, 12)`,
+Architecture (`OBS_DIM = 948` -> `move_17`, `verb_44` with pointer `ATTACK_SLOT_0..15` at `20..=35`
+and pointer `PICKUP_LOOT_0..7` at `36..=43`):
+- Slices flat `(..., 948)` obs into:
+  - `self_state[68]` (`0..68`)
+  - `goal_cond[16]` (`68..84`)
+  - `mob_tokens[16, 32]` (`84..596`): `species_id -> Embedding(40, 24)`, `anim_id -> Embedding(10, 12)`,
     continuous features -> Linear/LayerNorm/SiLU (`d_model`)
-  - `hazard_tokens[12, 16]` (`584..776`): `kind_id -> Embedding(18, 12)`, continuous features -> Linear/LayerNorm/SiLU (`d_model`)
-  - `rays_16[16, 4]` (`776..840`): circular Conv1d over the 16 compass rays -> `ray_feat`
-- Masked Pre-Norm Multi-Head Self/Cross-Attention over `[ego_token, mob_tokens(16), hazard_tokens(12)]`
-  (`S = 29`) with **zero positional encoding on mob/hazard slots**, guaranteeing strict permutation
-  equivariance of pointer `ATTACK(slot_k)` logits (`[24..39]`) and permutation invariance of
-  `move_logits`, `utility_verb_logits`, and `value` under arbitrary mob slot permutations!
-- Temporal `nn.GRU(hidden_size=256)` (configurable `256`/`384`) with exact reset-span BPTT chunking.
-- Pointer head: `verb_logits = cat([utility_verb_head(24), (W_q(h) @ W_k(mob_ctx)^T) / sqrt(d_k) + ptr_bias])`.
+  - `hazard_tokens[12, 16]` (`596..788`): `kind_id -> Embedding(18, 12)`, continuous features -> Linear/LayerNorm/SiLU (`d_model`)
+  - `loot_tokens[8, 12]` (`788..884`): `loot_kind_id -> Embedding(4, 8)`, continuous features -> Linear/LayerNorm/SiLU (`d_model`)
+  - `rays_16[16, 4]` (`884..948`): circular Conv1d over the 16 compass rays -> `ray_feat`
+- Masked Pre-Norm Multi-Head Self/Cross-Attention over `[ego(1), mobs(16), hazards(12), loot(8)]`
+  (`S = 37`) with **zero positional encoding on mob/hazard/loot slots**, guaranteeing strict
+  permutation equivariance of pointer `ATTACK(slot_k)` logits (`20..35`) AND pointer `PICKUP_LOOT(slot_j)`
+  logits (`36..43`), and strict permutation invariance of `move_logits`, `utility_verb_logits`, and `value`!
+- Temporal `nn.GRU(hidden_size=256|384)` with exact reset-span BPTT chunking.
+- Dual pointer heads:
+  `verb_logits = cat([utility_verb_head(20), atk_ptr_logits(16), loot_ptr_logits(8)])`.
 - FastStack primitives: TF32 + BF16 autocast + fused Adam + CUDA-Graph-safe Gumbel-Max sampling +
   NaN-proof masked entropy + strict `-1e9` masking + SHA/fingerprint-locked checkpoints.
 """
@@ -30,7 +33,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import (
-    ATTACK_SLOT_OFFSET,
     EXPECTED_ENGINE_FINGERPRINT,
     EXPECTED_OBS_SCHEMA_HASH,
     GOAL_DIM,
@@ -38,13 +40,18 @@ from . import (
     HAZARD_BLOCK_DIM,
     HAZARD_FEAT_DIM,
     HAZARD_OFFSET,
+    LOOT_BLOCK_DIM,
+    LOOT_FEAT_DIM,
+    LOOT_OFFSET,
     MAX_HAZARDS,
+    MAX_LOOT,
     MAX_MOBS,
     MOB_BLOCK_DIM,
     MOB_FEAT_DIM,
     MOB_OFFSET,
     MOVE_ACTIONS,
     NUM_HAZARD_KINDS,
+    NUM_LOOT_KINDS,
     NUM_RAYS,
     NUM_SPECIES,
     NUM_UNIFIED_ANIMS,
@@ -56,6 +63,7 @@ from . import (
     SELF_DIM,
     SELF_OFFSET,
     UTILITY_VERBS,
+    V_TOSS_TORCH,
     VERB_ACTIONS,
 )
 
@@ -110,7 +118,6 @@ def masked_logits(logits: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.T
     m = mask.to(device=logits_f.device)
     if m.dtype != torch.bool:
         m = m > 0.5
-    # Defensive fallback: on dead/terminal all-zero mask rows, unmask slot 0 so softmax never NaNs.
     any_valid = m.any(dim=-1, keepdim=True)
     safe_m = m.clone()
     safe_m[..., 0] = safe_m[..., 0] | (~any_valid.squeeze(-1))
@@ -138,22 +145,22 @@ def fast_masked_sample(
 
 
 def compute_move_causal_mask(obs: torch.Tensor, verb_act: torch.Tensor) -> torch.Tensor:
-    """Return float mask (`1.0` / `0.0`) identifying steps where `move_dir` is physically executed.
+    """Return float mask (`1.0` / `0.0`) identifying steps where `move_dir` is physically executed (`combat_v2`).
 
-    Matches `sim/dst-combat-sim/src/{lib,latency}.rs` & `mod/modmain.lua` (`CX-P1`):
-    - `move_dir` executes when `verb == 0 (NONE)`, `verb` is a `0t` instant equip/detach
-      (`1..=8, 10..=11`), OR `verb == 14 (V_TOSS_TORCH)` where `move_dir` aims the throw
-      (`0` = 1.5u along facing, `1..=16` = 4.0u along compass vector) — NOT `ATTACK_SLOT_0..15`
-      (`24..=39`) or other non-aimed item/craft verbs (`9, 12..=13, 15..=23`).
-    - Blocked while movement-locked (flinching `obs[10]`, electrocuted/frozen `obs[57]`, or non-craft busy
-      `obs[8] && !obs[11]`; emergency dodges during `build_pre`/`build_loop` `obs[11]` remain causal!).
+    Matches `sim/dst-combat-sim/src/{lib,latency}.rs` & `mod/modmain.lua` (`0.21.0`):
+    - `move_dir` executes when `verb == 0 (NONE)`, `verb` is a `0t` instant equip/detach (`1..=7`),
+      OR `verb == 10 (V_TOSS_TORCH)` where `move_dir` aims the throw (`0` = 1.5u along facing,
+      `1..=16` = 4.0u along compass vector) — NOT `ATTACK_SLOT_0..15` (`20..=35`), `PICKUP_LOOT_0..7`
+      (`36..=43`), or timed interact/eat/craft verbs (`8..=9, 11..=19`).
+    - Blocked while movement-locked: flinching (`obs[12]`), electrocuted/frozen (`obs[23]`), or
+      non-craft busy (`obs[9] && !obs[13]`; emergency dodges during `build_pre`/`build_loop` `obs[13]` remain causal!).
     """
     v = verb_act.long()
-    is_move_verb = (v == 0) | ((v >= 1) & (v <= 8)) | (v == 10) | (v == 11) | (v == 14)
+    is_move_verb = (v == 0) | ((v >= 1) & (v <= 7)) | (v == V_TOSS_TORCH)
     not_locked = (
-        ((obs[..., SELF_OFFSET + 8] < 0.5) | (obs[..., SELF_OFFSET + 11] > 0.5))
-        & (obs[..., SELF_OFFSET + 10] < 0.5)
-        & (obs[..., SELF_OFFSET + 57] < 0.5)
+        ((obs[..., SELF_OFFSET + 9] < 0.5) | (obs[..., SELF_OFFSET + 13] > 0.5))
+        & (obs[..., SELF_OFFSET + 12] < 0.5)
+        & (obs[..., SELF_OFFSET + 23] < 0.5)
     )
     return (is_move_verb & not_locked).to(dtype=torch.float32)
 
@@ -255,7 +262,6 @@ class CircularRayEncoder(nn.Module):
         _ortho_init(self.proj, gain=math.sqrt(2.0))
 
     def forward(self, rays: torch.Tensor) -> torch.Tensor:
-        # rays: [N, 16, 4] -> [N, 4, 16]
         x = rays.transpose(1, 2)
         x = F.silu(self.conv1(F.pad(x, (1, 1), mode="circular")))
         x = F.silu(self.conv2(F.pad(x, (1, 1), mode="circular")))
@@ -264,7 +270,7 @@ class CircularRayEncoder(nn.Module):
 
 
 class MaskedEntityAttentionBlock(nn.Module):
-    """Pre-Norm Multi-Head Attention + FFN over `[ego(1), mobs(16), hazards(12)]`.
+    """Pre-Norm Multi-Head Attention + FFN over `[ego(1), mobs(16), hazards(12), loot(8)]` (`S = 37`).
 
     Uses `F.scaled_dot_product_attention` with a key validity mask where token 0 (ego)
     is always valid, guaranteeing zero NaN rows and strict slot permutation equivariance.
@@ -293,33 +299,30 @@ class MaskedEntityAttentionBlock(nn.Module):
         self.ffn.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
 
     def forward(self, x: torch.Tensor, key_valid_mask: torch.Tensor) -> torch.Tensor:
-        # x: [N, S, D], key_valid_mask: [N, S] bool (token 0 always True)
         N, S, D = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).view(N, S, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = q.transpose(1, 2)  # [N, H, S, Dh]
+        q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # Broadcast key mask to [N, 1, 1, S] boolean (True = attend, False = mask out)
         attn_mask = key_valid_mask.view(N, 1, 1, S)
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         attn_out = attn_out.transpose(1, 2).reshape(N, S, D)
         x = x + self.out_proj(attn_out)
         x = x + self.ffn(self.norm2(x))
-        # Zero out padded slots so unused tokens never drift or carry residual noise.
         return x * key_valid_mask.unsqueeze(-1).to(dtype=x.dtype)
 
 
 class CombatActorCritic(nn.Module):
-    """Unified Entity-Attention + GRU + Pointer Target Policy for `combat_v1`.
+    """Unified Entity-Attention + GRU + Dual Pointer Policy for `combat_v2`.
 
     Inputs:
-      - `obs`: `[B, 840]` (step) or `[T, B, 840]` (sequence)
+      - `obs`: `[B, 948]` (step) or `[T, B, 948]` (sequence)
     Outputs:
       - `move_logits`: `[..., 17]`
-      - `verb_logits`: `[..., 40]` (`0..23` utility verbs + `24..39` pointer `ATTACK(slot_k)`)
+      - `verb_logits`: `[..., 44]` (`0..19` utility + `20..35` `ATTACK_SLOT_k` + `36..43` `PICKUP_LOOT_j`)
       - `value`: `[...]`
       - `next_h`: `[1, B, hidden_dim]` (or `None` if `use_gru=False`)
     """
@@ -334,6 +337,7 @@ class CombatActorCritic(nn.Module):
         species_emb_dim: int = 24,
         anim_emb_dim: int = 12,
         hazard_emb_dim: int = 12,
+        loot_emb_dim: int = 8,
         ray_feat_dim: int = 64,
         ptr_dim: int = 64,
         use_gru: bool = True,
@@ -349,6 +353,7 @@ class CombatActorCritic(nn.Module):
         self.species_emb_dim = int(species_emb_dim)
         self.anim_emb_dim = int(anim_emb_dim)
         self.hazard_emb_dim = int(hazard_emb_dim)
+        self.loot_emb_dim = int(loot_emb_dim)
         self.ray_feat_dim = int(ray_feat_dim)
         self.ptr_dim = int(ptr_dim)
         self.use_gru = bool(use_gru)
@@ -371,10 +376,9 @@ class CombatActorCritic(nn.Module):
         )
 
         # 3. Mob token encoder (species_id -> Emb(40, 24), anim_id -> Emb(10, 12), cont[30] -> Linear)
-        # Note: mob_tokens[:, :, 2:32] has 30 features (rel pos, vel, facing, flags, anim_onehot, timers).
         self.species_emb = nn.Embedding(NUM_SPECIES, self.species_emb_dim)
         self.anim_emb = nn.Embedding(NUM_UNIFIED_ANIMS, self.anim_emb_dim)
-        mob_in_dim = (MOB_FEAT_DIM - 2) + self.species_emb_dim + self.anim_emb_dim  # 30 + 24 + 12 = 66
+        mob_in_dim = (MOB_FEAT_DIM - 2) + self.species_emb_dim + self.anim_emb_dim
         self.mob_encoder = nn.Sequential(
             nn.Linear(mob_in_dim, self.d_model),
             nn.LayerNorm(self.d_model),
@@ -385,7 +389,7 @@ class CombatActorCritic(nn.Module):
 
         # 4. Hazard token encoder (kind_id -> Emb(18, 12), cont[14] -> Linear)
         self.hazard_emb = nn.Embedding(NUM_HAZARD_KINDS, self.hazard_emb_dim)
-        haz_in_dim = (HAZARD_FEAT_DIM - 2) + self.hazard_emb_dim  # 14 + 12 = 26
+        haz_in_dim = (HAZARD_FEAT_DIM - 2) + self.hazard_emb_dim
         self.hazard_encoder = nn.Sequential(
             nn.Linear(haz_in_dim, self.d_model),
             nn.LayerNorm(self.d_model),
@@ -394,7 +398,18 @@ class CombatActorCritic(nn.Module):
             nn.LayerNorm(self.d_model),
         )
 
-        # 5. Masked Multi-Head Entity Attention stack (ZERO positional embeddings on slots!)
+        # 5. Loot / Dropped-Gear token encoder (loot_kind_id -> Emb(4, 8), cont[10] -> Linear)
+        self.loot_emb = nn.Embedding(NUM_LOOT_KINDS, self.loot_emb_dim)
+        loot_in_dim = (LOOT_FEAT_DIM - 2) + self.loot_emb_dim
+        self.loot_encoder = nn.Sequential(
+            nn.Linear(loot_in_dim, self.d_model),
+            nn.LayerNorm(self.d_model),
+            nn.SiLU(),
+            nn.Linear(self.d_model, self.d_model),
+            nn.LayerNorm(self.d_model),
+        )
+
+        # 6. Masked Multi-Head Entity Attention stack (ZERO positional embeddings on entity slots!)
         self.attn_blocks = nn.ModuleList(
             [
                 MaskedEntityAttentionBlock(d_model=self.d_model, num_heads=self.num_heads)
@@ -402,11 +417,11 @@ class CombatActorCritic(nn.Module):
             ]
         )
 
-        # Attentive pooling gate over valid mobs + hazards (adds permutation-invariant summary)
+        # Attentive pooling gate over valid mobs + hazards + loot (strictly permutation-invariant)
         self.pool_query = nn.Linear(self.d_model, self.d_model)
         self.pool_norm = nn.LayerNorm(self.d_model)
 
-        # 6. Temporal GRU over cat([ego_enc, ego_ctx]) -> hidden_dim
+        # 7. Temporal GRU over cat([ego_enc, ego_summary]) -> hidden_dim
         gru_in_dim = self.d_model * 2
         if self.use_gru:
             self.gru = nn.GRU(gru_in_dim, self.hidden_dim, batch_first=False)
@@ -419,12 +434,15 @@ class CombatActorCritic(nn.Module):
                 nn.SiLU(),
             )
 
-        # 7. Factored Policy Heads (move_17, utility_verb_24, pointer_attack_16) + Value Head
+        # 8. Factored Policy Heads (move_17, utility_verb_20, attack_ptr_16, loot_ptr_8) + Value Head
         self.move_head = nn.Linear(self.hidden_dim, MOVE_ACTIONS)
         self.utility_verb_head = nn.Linear(self.hidden_dim, UTILITY_VERBS)
         self.ptr_query = nn.Linear(self.hidden_dim, self.ptr_dim)
         self.ptr_key = nn.Linear(self.d_model, self.ptr_dim)
         self.ptr_bias = nn.Parameter(torch.zeros(1))
+        self.loot_ptr_query = nn.Linear(self.hidden_dim, self.ptr_dim)
+        self.loot_ptr_key = nn.Linear(self.d_model, self.ptr_dim)
+        self.loot_ptr_bias = nn.Parameter(torch.zeros(1))
         self.value_head = nn.Sequential(
             nn.Linear(self.hidden_dim, self.hidden_dim // 2),
             nn.SiLU(),
@@ -435,6 +453,7 @@ class CombatActorCritic(nn.Module):
         self.ego_encoder.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
         self.mob_encoder.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
         self.hazard_encoder.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
+        self.loot_encoder.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
         _ortho_init(self.pool_query, gain=1.0)
         if self.gru is not None:
             _ortho_init(self.gru, gain=1.0)
@@ -444,6 +463,8 @@ class CombatActorCritic(nn.Module):
         _ortho_init(self.utility_verb_head, gain=0.01)
         _ortho_init(self.ptr_query, gain=0.1)
         _ortho_init(self.ptr_key, gain=0.1)
+        _ortho_init(self.loot_ptr_query, gain=0.1)
+        _ortho_init(self.loot_ptr_key, gain=0.1)
         _ortho_init(self.value_head[0], gain=math.sqrt(2.0))
         _ortho_init(self.value_head[2], gain=1.0)
 
@@ -457,6 +478,7 @@ class CombatActorCritic(nn.Module):
             "species_emb_dim": self.species_emb_dim,
             "anim_emb_dim": self.anim_emb_dim,
             "hazard_emb_dim": self.hazard_emb_dim,
+            "loot_emb_dim": self.loot_emb_dim,
             "ray_feat_dim": self.ray_feat_dim,
             "ptr_dim": self.ptr_dim,
             "use_gru": self.use_gru,
@@ -467,8 +489,10 @@ class CombatActorCritic(nn.Module):
             return None
         return torch.zeros((1, batch_size, self.hidden_dim), dtype=torch.float32, device=device)
 
-    def _encode_flat(self, obs_flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode `[N, 840]` -> `(ego_fused [N, 2*d_model], mob_ctx [N, 16, d_model], mob_valid [N, 16])`."""
+    def _encode_flat(
+        self, obs_flat: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode `[N, 948]` -> `(ego_fused [N, 2D], mob_ctx [N, 16, D], loot_ctx [N, 8, D], mob_valid [N, 16])`."""
         N = obs_flat.shape[0]
         self_state = obs_flat[:, SELF_OFFSET : SELF_OFFSET + SELF_DIM]
         goal_cond = obs_flat[:, GOAL_OFFSET : GOAL_OFFSET + GOAL_DIM]
@@ -476,43 +500,54 @@ class CombatActorCritic(nn.Module):
         hazards = obs_flat[:, HAZARD_OFFSET : HAZARD_OFFSET + HAZARD_BLOCK_DIM].view(
             N, MAX_HAZARDS, HAZARD_FEAT_DIM
         )
+        loot = obs_flat[:, LOOT_OFFSET : LOOT_OFFSET + LOOT_BLOCK_DIM].view(
+            N, MAX_LOOT, LOOT_FEAT_DIM
+        )
         rays = obs_flat[:, RAY_OFFSET : RAY_OFFSET + RAY_BLOCK_DIM].view(N, NUM_RAYS, RAY_FEAT_DIM)
 
         # Rays + Ego token
         ray_feat = self.ray_encoder(rays)
-        ego_enc = self.ego_encoder(torch.cat([self_state, goal_cond, ray_feat], dim=-1))  # [N, D]
+        ego_enc = self.ego_encoder(torch.cat([self_state, goal_cond, ray_feat], dim=-1))
 
         # Mob tokens
-        mob_valid = mobs[:, :, 0] > 0.5  # [N, 16]
+        mob_valid = mobs[:, :, 0] > 0.5
         species_id = mobs[:, :, 1].round().long().clamp(0, NUM_SPECIES - 1)
-        anim_onehot = mobs[:, :, 16:26]
-        anim_id = anim_onehot.argmax(dim=-1)
-        mob_cont = mobs[:, :, 2:MOB_FEAT_DIM]  # [N, 16, 30]
+        anim_id = mobs[:, :, 16:26].argmax(dim=-1)
+        mob_cont = mobs[:, :, 2:MOB_FEAT_DIM]
         mob_in = torch.cat([mob_cont, self.species_emb(species_id), self.anim_emb(anim_id)], dim=-1)
         mob_tok = self.mob_encoder(mob_in) * mob_valid.unsqueeze(-1).to(dtype=ego_enc.dtype)
 
         # Hazard tokens
-        haz_valid = hazards[:, :, 0] > 0.5  # [N, 12]
+        haz_valid = hazards[:, :, 0] > 0.5
         kind_id = hazards[:, :, 1].round().long().clamp(0, NUM_HAZARD_KINDS - 1)
-        haz_cont = hazards[:, :, 2:HAZARD_FEAT_DIM]  # [N, 12, 14]
+        haz_cont = hazards[:, :, 2:HAZARD_FEAT_DIM]
         haz_in = torch.cat([haz_cont, self.hazard_emb(kind_id)], dim=-1)
         haz_tok = self.hazard_encoder(haz_in) * haz_valid.unsqueeze(-1).to(dtype=ego_enc.dtype)
 
-        # Concatenate [ego(1), mobs(16), hazards(12)] -> [N, 29, D]
-        tokens = torch.cat([ego_enc.unsqueeze(1), mob_tok, haz_tok], dim=1)
+        # Loot tokens
+        loot_valid = loot[:, :, 0] > 0.5
+        loot_kind_id = loot[:, :, 1].round().long().clamp(0, NUM_LOOT_KINDS - 1)
+        loot_cont = loot[:, :, 2:LOOT_FEAT_DIM]
+        loot_in = torch.cat([loot_cont, self.loot_emb(loot_kind_id)], dim=-1)
+        loot_tok = self.loot_encoder(loot_in) * loot_valid.unsqueeze(-1).to(dtype=ego_enc.dtype)
+
+        # Concatenate [ego(1), mobs(16), hazards(12), loot(8)] -> [N, 37, D]
+        tokens = torch.cat([ego_enc.unsqueeze(1), mob_tok, haz_tok, loot_tok], dim=1)
         ego_valid = torch.ones((N, 1), dtype=torch.bool, device=obs_flat.device)
-        key_valid = torch.cat([ego_valid, mob_valid, haz_valid], dim=1)  # [N, 29]
+        key_valid = torch.cat([ego_valid, mob_valid, haz_valid, loot_valid], dim=1)
 
         for blk in self.attn_blocks:
             tokens = blk(tokens, key_valid)
 
-        ego_ctx = tokens[:, 0]                          # [N, D]
-        mob_ctx = tokens[:, 1 : 1 + MAX_MOBS]           # [N, 16, D]
-        ent_tokens = tokens[:, 1:]                      # [N, 28, D]
-        ent_valid = key_valid[:, 1:]                    # [N, 28]
+        ego_ctx = tokens[:, 0]
+        mob_ctx = tokens[:, 1 : 1 + MAX_MOBS]
+        loot_start = 1 + MAX_MOBS + MAX_HAZARDS
+        loot_ctx = tokens[:, loot_start : loot_start + MAX_LOOT]
+        ent_tokens = tokens[:, 1:]
+        ent_valid = key_valid[:, 1:]
 
-        # Explicit attentive pooling over valid entity/hazard tokens (strictly permutation-invariant)
-        q_pool = self.pool_query(ego_ctx).unsqueeze(1)  # [N, 1, D]
+        # Permutation-invariant attentive pooling over valid mobs + hazards + loot
+        q_pool = self.pool_query(ego_ctx).unsqueeze(1)
         scores = torch.matmul(q_pool, ent_tokens.transpose(-1, -2)).squeeze(1) / math.sqrt(self.d_model)
         scores = scores.float().masked_fill(~ent_valid, -1e9)
         has_any_ent = ent_valid.any(dim=-1, keepdim=True)
@@ -520,25 +555,35 @@ class CombatActorCritic(nn.Module):
         pooled = torch.matmul(weights.to(dtype=ent_tokens.dtype).unsqueeze(1), ent_tokens).squeeze(1)
         ego_summary = self.pool_norm(ego_ctx + pooled)
 
-        ego_fused = torch.cat([ego_enc, ego_summary], dim=-1)  # [N, 2*D]
-        return ego_fused, mob_ctx, mob_valid
+        ego_fused = torch.cat([ego_enc, ego_summary], dim=-1)
+        return ego_fused, mob_ctx, loot_ctx, mob_valid
 
     def _heads_from_hidden(
         self,
         h_feat: torch.Tensor,
         mob_ctx: torch.Tensor,
+        loot_ctx: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute `(move_logits [..., 17], verb_logits [..., 40], value [...])`."""
+        """Compute `(move_logits [..., 17], verb_logits [..., 44], value [...])`."""
         move_logits = self.move_head(h_feat)
         util_logits = self.utility_verb_head(h_feat)
 
-        q_ptr = self.ptr_query(h_feat)  # [..., ptr_dim]
-        k_ptr = self.ptr_key(mob_ctx)   # [..., 16, ptr_dim]
-        ptr_logits = (
-            torch.einsum("...d,...kd->...k", q_ptr.float(), k_ptr.float()) / math.sqrt(self.ptr_dim)
+        scale = math.sqrt(self.ptr_dim)
+        q_ptr = self.ptr_query(h_feat)
+        k_ptr = self.ptr_key(mob_ctx)
+        atk_ptr_logits = (
+            torch.einsum("...d,...kd->...k", q_ptr.float(), k_ptr.float()) / scale
             + self.ptr_bias.float()
         )
-        verb_logits = torch.cat([util_logits.float(), ptr_logits], dim=-1)
+
+        q_loot = self.loot_ptr_query(h_feat)
+        k_loot = self.loot_ptr_key(loot_ctx)
+        loot_ptr_logits = (
+            torch.einsum("...d,...jd->...j", q_loot.float(), k_loot.float()) / scale
+            + self.loot_ptr_bias.float()
+        )
+
+        verb_logits = torch.cat([util_logits.float(), atk_ptr_logits, loot_ptr_logits], dim=-1)
         value = self.value_head(h_feat).squeeze(-1)
         return move_logits.float(), verb_logits, value.float()
 
@@ -547,19 +592,18 @@ class CombatActorCritic(nn.Module):
         obs: torch.Tensor,
         hidden: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """Single-step forward `[B, 840]` -> `(move_logits [B, 17], verb_logits [B, 40], value [B], next_h)`."""
-        ego_fused, mob_ctx, _ = self._encode_flat(obs)
+        """Single-step forward `[B, 948]` -> `(move_logits [B, 17], verb_logits [B, 44], value [B], next_h)`."""
+        ego_fused, mob_ctx, loot_ctx, _ = self._encode_flat(obs)
         if self.gru is not None:
             if hidden is None:
                 hidden = self.init_hidden(obs.shape[0], obs.device)
-            # Run GRU in fp32 for numeric stability across long episodes even under bf16 autocast
             out, next_h = self.gru(ego_fused.float().unsqueeze(0), hidden.float())
             h_feat = out.squeeze(0)
         else:
             assert self.pre_head is not None
             h_feat = self.pre_head(ego_fused)
             next_h = None
-        move_logits, verb_logits, value = self._heads_from_hidden(h_feat, mob_ctx)
+        move_logits, verb_logits, value = self._heads_from_hidden(h_feat, mob_ctx, loot_ctx)
         return move_logits, verb_logits, value, next_h
 
     def forward_sequence(
@@ -568,11 +612,12 @@ class CombatActorCritic(nn.Module):
         prev_dones_seq: Optional[torch.Tensor] = None,
         init_h: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """Sequence forward `[T, B, 840]` with exact done-boundary hidden resets."""
+        """Sequence forward `[T, B, 948]` with exact done-boundary hidden resets."""
         T, B, _ = obs_seq.shape
-        ego_fused, mob_ctx, _ = self._encode_flat(obs_seq.reshape(T * B, self.obs_dim))
+        ego_fused, mob_ctx, loot_ctx, _ = self._encode_flat(obs_seq.reshape(T * B, self.obs_dim))
         ego_seq = ego_fused.view(T, B, -1)
         mob_ctx_seq = mob_ctx.view(T, B, MAX_MOBS, self.d_model)
+        loot_ctx_seq = loot_ctx.view(T, B, MAX_LOOT, self.d_model)
         if self.gru is not None:
             h0 = init_h if init_h is not None else self.init_hidden(B, obs_seq.device)
             h_seq, next_h = _run_gru_with_resets(self.gru, ego_seq.float(), h0.float(), prev_dones_seq)
@@ -580,7 +625,7 @@ class CombatActorCritic(nn.Module):
             assert self.pre_head is not None
             h_seq = self.pre_head(ego_seq)
             next_h = None
-        move_logits, verb_logits, values = self._heads_from_hidden(h_seq, mob_ctx_seq)
+        move_logits, verb_logits, values = self._heads_from_hidden(h_seq, mob_ctx_seq, loot_ctx_seq)
         return move_logits, verb_logits, values, next_h
 
     @torch.no_grad()
@@ -593,7 +638,6 @@ class CombatActorCritic(nn.Module):
         deterministic: bool = True,
         temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
-        """Fast inference step returning `(move_act, verb_act, next_h, raw_verb_logits, value)`."""
         m_logits, v_logits, val, next_h = self.forward_step(obs, hidden)
         m_act, _ = fast_masked_sample(m_logits, move_mask, deterministic=deterministic, temperature=temperature)
         v_act, _ = fast_masked_sample(v_logits, verb_mask, deterministic=deterministic, temperature=temperature)
@@ -607,7 +651,6 @@ class CombatActorCritic(nn.Module):
         verb_mask: Optional[torch.Tensor] = None,
         hidden: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
-        """Return `(move_probs, verb_probs, next_h, raw_verb_logits, value)`."""
         m_logits, v_logits, val, next_h = self.forward_step(obs, hidden)
         m_probs = F.softmax(masked_logits(m_logits, move_mask), dim=-1)
         v_probs = F.softmax(masked_logits(v_logits, verb_mask), dim=-1)
@@ -621,8 +664,6 @@ class CombatActorCritic(nn.Module):
         verb_mask: torch.Tensor,
         hidden: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """CUDA-Graph-safe training rollout step returning causal joint logp:
-        `(move_act, verb_act, causal_logp, value, next_h)`."""
         m_logits, v_logits, val, next_h = self.forward_step(obs, hidden)
         m_act, m_lp = fast_masked_sample(m_logits, move_mask, deterministic=False)
         v_act, v_lp = fast_masked_sample(v_logits, verb_mask, deterministic=False)
@@ -639,8 +680,6 @@ class CombatActorCritic(nn.Module):
         verb_act_seq: torch.Tensor,
         init_h: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate `[T, B, ...]` BPTT chunks for PPO update using exact causal move factorization.
-        Returns `(causal_logp, causal_ent_move, ent_verb, values, move_logits, verb_logits)`."""
         m_logits, v_logits, values, _ = self.forward_sequence(obs_seq, prev_dones_seq, init_h)
         m_lp, ent_move, _ = fast_masked_eval(m_logits, move_act_seq, move_mask_seq)
         v_lp, ent_verb, _ = fast_masked_eval(v_logits, verb_act_seq, verb_mask_seq)
@@ -649,7 +688,7 @@ class CombatActorCritic(nn.Module):
 
     @torch.no_grad()
     def unbury_verb_biases(self, min_bias: float = -1.5) -> int:
-        """Clamp deeply buried utility verb biases (and shared pointer bias) back toward `min_bias`."""
+        """Clamp deeply buried utility verb biases and pointer biases back toward `min_bias`."""
         b = self.utility_verb_head.bias
         mask = b < min_bias
         count = int(mask.sum().item())
@@ -657,6 +696,9 @@ class CombatActorCritic(nn.Module):
             b.data = torch.where(mask, torch.full_like(b, min_bias), b.data)
         if float(self.ptr_bias.item()) < min_bias:
             self.ptr_bias.data.fill_(min_bias)
+            count += 1
+        if float(self.loot_ptr_bias.item()) < min_bias:
+            self.loot_ptr_bias.data.fill_(min_bias)
             count += 1
         return count
 
@@ -667,11 +709,7 @@ class CombatActorCritic(nn.Module):
 
 
 class CUDAGraphInferenceRunner:
-    """Captures `CombatActorCritic.act_inference` into a native `torch.cuda.CUDAGraph`.
-
-    Eliminates Windows WDDM eager kernel-launch overhead (~5-7 ms -> ~0.4 ms median on RTX 3070)
-    with zero `triton`/`inductor` compiler dependencies and exact numerical parity with eager eval.
-    """
+    """Captures `CombatActorCritic.act_inference` into a native `torch.cuda.CUDAGraph`."""
 
     def __init__(
         self,
@@ -697,7 +735,6 @@ class CUDAGraphInferenceRunner:
         self._vm = torch.ones((self.batch_size, VERB_ACTIONS), dtype=torch.uint8, device=dev)
         self._h = self.model.init_hidden(self.batch_size, dev)
 
-        # Warmup on side stream before CUDA Graph capture
         s = torch.cuda.Stream(device=dev)
         s.wait_stream(torch.cuda.current_stream(device=dev))
         with torch.cuda.stream(s), torch.no_grad(), make_autocast(dev, self.use_bf16):
@@ -748,12 +785,7 @@ class CUDAGraphInferenceRunner:
 
 
 class CUDAGraphRolloutRunner:
-    """Captures `CombatActorCritic.rollout_step` into a `torch.cuda.CUDAGraph` for fast PPO rollouts.
-
-    Because the graph reads parameter tensors directly by device pointer, in-place optimizer
-    updates (`Adam(fused=True)`) take effect automatically on the very next `step()` replay
-    without ever recapturing the graph!
-    """
+    """Captures `CombatActorCritic.rollout_step` into a `torch.cuda.CUDAGraph` for fast PPO rollouts."""
 
     def __init__(
         self,
@@ -803,7 +835,6 @@ class CUDAGraphRolloutRunner:
             self.model.train(was_training)
 
     def ensure_valid(self) -> bool:
-        """Recapture graph automatically if any parameter tensor (e.g. cuDNN GRU flat weights) relocated."""
         if self._current_param_ptrs() != self._param_ptrs:
             self._capture()
             return True
@@ -855,7 +886,7 @@ def save_checkpoint(
     obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
 ) -> None:
-    """Atomically save a schema-locked `combat_v1` checkpoint (`.tmp` -> `os.replace`)."""
+    """Atomically save a schema-locked `combat_v2` checkpoint (`.tmp` -> `os.replace`)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -867,6 +898,7 @@ def save_checkpoint(
         "verb_actions": VERB_ACTIONS,
         "num_species": NUM_SPECIES,
         "num_hazard_kinds": NUM_HAZARD_KINDS,
+        "num_loot_kinds": NUM_LOOT_KINDS,
         "num_unified_anims": NUM_UNIFIED_ANIMS,
         "model_config": model.config_dict(),
         "state_dict": _move_tensors_to_cpu(model.state_dict()),

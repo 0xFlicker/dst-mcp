@@ -1,9 +1,10 @@
 //! Dynamic combat hazards, projectiles, reworked Bishop AoE FX, Ruinsnightmare horn pincers,
-//! firehound `houndfire`, falling debris, tossed torches, and dropped gear (`combat_v1`).
+//! firehound `houndfire`, falling debris, tossed torches, and unified `combat_v2` ground loot
+//! (dropped combat gear, urgent meat/pigskin, wanted mob drops, and supplies).
 
 use crate::arena::{dist, dist_sq, ArenaState};
 use crate::config::*;
-use crate::player::WeaponKind;
+use crate::player::{ArmorKind, WeaponKind};
 use crate::rng::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +102,7 @@ pub struct HoundFire {
     pub id: u32,
     pub x: f32,
     pub z: f32,
-    pub dps: f32, // 6.0..=9.5 unarmored DPS inside 3.0u
+    pub dps: f32,     // 6.0..=9.5 unarmored DPS inside 3.0u
     pub rem_secs: f32, // 6.0..=12.0 s
     pub age_secs: f32,
     pub pulse_ticks: u32, // 0.5s = 15t propagator pulse
@@ -136,10 +137,19 @@ pub struct GroundTorch {
     pub age_secs: f32,
 }
 
+/// Exact `combat_v2` `loot_tokens[8][12]` kind enum (`0..=3`), also used as deterministic sort tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LootKind {
+    DroppedGear = 0,
+    UrgentMeatOrPigskin = 1,
+    WantedMobDrop = 2,
+    Supply = 3,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GearItem {
-    Footballhat { durability: f32 },
-    Armorwood { durability: f32 },
+    Armor { kind: ArmorKind, durability: f32 },
     Backpack,
     Weapon { kind: WeaponKind, uses_or_fresh: f32 },
     Trailmix,
@@ -147,16 +157,131 @@ pub enum GearItem {
     CutGrass,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LootItem {
+    Gear(GearItem),
+    Meat,
+    Pigskin,
+    MonsterMeat,
+    SmallMeat,
+    Silk,
+    SpiderGland,
+    Gears,
+    PurpleGem,
+    NightmareFuel,
+    Houndstooth,
+    LightBulb,
+    WormLight,
+    Carrot,
+    FrogLegs,
+    BatWing,
+    Honey,
+    Stinger,
+    SlurtleSlime,
+    Twigs,
+    CutGrass,
+    Flint,
+    Logs,
+}
+
+impl LootItem {
+    #[inline]
+    pub fn default_kind(&self) -> LootKind {
+        match self {
+            Self::Gear(_) => LootKind::DroppedGear,
+            Self::Meat | Self::Pigskin => LootKind::UrgentMeatOrPigskin,
+            Self::Twigs | Self::CutGrass | Self::Flint | Self::Logs => LootKind::Supply,
+            _ => LootKind::WantedMobDrop,
+        }
+    }
+
+    /// True if carnivores (`spider*`, `hound*`) will approach and eat this drop when unaggroed.
+    #[inline]
+    pub fn is_edible_by_carnivore(&self) -> bool {
+        matches!(
+            self,
+            Self::Meat
+                | Self::MonsterMeat
+                | Self::SmallMeat
+                | Self::FrogLegs
+                | Self::BatWing
+                | Self::Gear(GearItem::Perogies)
+        )
+    }
+
+    /// True if `werepig` (preempts combat!) or unaggroed `pigman` will approach and eat this drop.
+    /// Note Build `768999`: `pigskin` is NOT edible by pigs/werepigs!
+    #[inline]
+    pub fn is_edible_by_pig(&self) -> bool {
+        matches!(
+            self,
+            Self::Meat
+                | Self::MonsterMeat
+                | Self::SmallMeat
+                | Self::FrogLegs
+                | Self::BatWing
+                | Self::Carrot
+                | Self::Gear(GearItem::Perogies | GearItem::Trailmix)
+        )
+    }
+
+    /// Client-visible `edible_by_mobs` feature (`loot_tokens[slot][9]`).
+    #[inline]
+    pub fn is_edible_by_mobs(&self) -> bool {
+        self.is_edible_by_pig() || self.is_edible_by_carnivore()
+    }
+
+    pub fn prefab(&self) -> &'static str {
+        match self {
+            Self::Gear(g) => match g {
+                GearItem::Armor { kind, .. } => kind.prefab(),
+                GearItem::Backpack => "backpack",
+                GearItem::Weapon { kind, .. } => kind.prefab().unwrap_or("spear"),
+                GearItem::Trailmix => "trailmix",
+                GearItem::Perogies => "perogies",
+                GearItem::CutGrass => "cutgrass",
+            },
+            Self::Meat => "meat",
+            Self::Pigskin => "pigskin",
+            Self::MonsterMeat => "monstermeat",
+            Self::SmallMeat => "smallmeat",
+            Self::Silk => "silk",
+            Self::SpiderGland => "spidergland",
+            Self::Gears => "gears",
+            Self::PurpleGem => "purplegem",
+            Self::NightmareFuel => "nightmarefuel",
+            Self::Houndstooth => "houndstooth",
+            Self::LightBulb => "lightbulb",
+            Self::WormLight => "wormlight",
+            Self::Carrot => "carrot",
+            Self::FrogLegs => "froglegs",
+            Self::BatWing => "batwing",
+            Self::Honey => "honey",
+            Self::Stinger => "stinger",
+            Self::SlurtleSlime => "slurtleslime",
+            Self::Twigs => "twigs",
+            Self::CutGrass => "cutgrass",
+            Self::Flint => "flint",
+            Self::Logs => "log",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct DroppedGear {
+pub struct GroundLoot {
     pub id: u32,
     pub x: f32,
     pub z: f32,
-    pub item: GearItem,
+    pub kind: LootKind,
+    pub item: LootItem,
+    pub is_urgent: bool,
+    pub is_wanted: bool,
+    pub edible_by_mobs: bool,
     pub age_secs: f32,
+    pub alive: bool,
 }
 
-/// Container for all active dynamic hazards & ground items in an episode.
+/// Container for all active dynamic hazards & ground loot in an episode.
 #[derive(Clone, Debug, Default)]
 pub struct HazardWorld {
     pub projectiles: Vec<Projectile>,
@@ -166,8 +291,12 @@ pub struct HazardWorld {
     pub fires: Vec<HoundFire>,
     pub debris: Vec<FallingDebris>,
     pub ground_torches: Vec<GroundTorch>,
-    pub dropped_gear: Vec<DroppedGear>,
+    pub loot: Vec<GroundLoot>,
     pub next_id: u32,
+    // Episode loot accounting for reward & metrics
+    pub urgent_loot_collected: u32,
+    pub wanted_loot_collected: u32,
+    pub urgent_loot_lost: u32,
 }
 
 impl HazardWorld {
@@ -180,8 +309,11 @@ impl HazardWorld {
             fires: Vec::with_capacity(12),
             debris: Vec::with_capacity(8),
             ground_torches: Vec::with_capacity(4),
-            dropped_gear: Vec::with_capacity(8),
+            loot: Vec::with_capacity(16),
             next_id: 50_000,
+            urgent_loot_collected: 0,
+            wanted_loot_collected: 0,
+            urgent_loot_lost: 0,
         }
     }
 
@@ -385,16 +517,93 @@ impl HazardWorld {
         });
     }
 
+    /// Spawn a dropped combat gear item directly into the unified `combat_v2` `loot` table
+    /// (`LootKind::DroppedGear = 0`, highest priority so fires/obstacles never evict it!).
     pub fn spawn_dropped_gear(&mut self, x: f32, z: f32, item: GearItem) -> u32 {
+        let is_urgent = !matches!(item, GearItem::CutGrass);
+        let loot_item = LootItem::Gear(item);
+        let edible = loot_item.is_edible_by_mobs();
         let id = self.alloc_id();
-        self.dropped_gear.push(DroppedGear {
+        self.loot.push(GroundLoot {
             id,
             x,
             z,
-            item,
+            kind: LootKind::DroppedGear,
+            item: loot_item,
+            is_urgent,
+            is_wanted: true,
+            edible_by_mobs: edible,
             age_secs: 0.0,
+            alive: true,
         });
         id
+    }
+
+    /// Spawn a ground loot drop at exact position `(x, z)`.
+    pub fn spawn_loot(
+        &mut self,
+        x: f32,
+        z: f32,
+        item: LootItem,
+        is_urgent: bool,
+        is_wanted: bool,
+    ) -> u32 {
+        let id = self.alloc_id();
+        let kind = item.default_kind();
+        let edible = item.is_edible_by_mobs();
+        self.loot.push(GroundLoot {
+            id,
+            x,
+            z,
+            kind,
+            item,
+            is_urgent,
+            is_wanted: is_wanted || is_urgent,
+            edible_by_mobs: edible,
+            age_secs: 0.0,
+            alive: true,
+        });
+        id
+    }
+
+    /// Spawn a mob death loot drop with authentic `0.5..1.8u` scatter clamped onto passable ground.
+    pub fn spawn_loot_scattered(
+        &mut self,
+        cx: f32,
+        cz: f32,
+        item: LootItem,
+        is_urgent: bool,
+        is_wanted: bool,
+        arena: &ArenaState,
+        rng: &mut Rng,
+    ) -> u32 {
+        let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+        let r = rng.range_f32(0.5, 1.8);
+        let (gx, gz) = arena.clamp_passable(cx + ang.cos() * r, cz + ang.sin() * r);
+        self.spawn_loot(gx, gz, item, is_urgent, is_wanted)
+    }
+
+    /// True if `(x, z)` lies within `3.5u` of an active `houndfire` (`loot_tokens[slot][10]`).
+    #[inline]
+    pub fn is_in_fire_danger(&self, x: f32, z: f32) -> bool {
+        self.fires
+            .iter()
+            .any(|f| f.alive && dist_sq(x, z, f.x, f.z) <= 3.5 * 3.5)
+    }
+
+    #[inline]
+    pub fn has_uncollected_safe_urgent_loot(&self) -> bool {
+        self.loot
+            .iter()
+            .any(|g| g.alive && g.is_urgent && !self.is_in_fire_danger(g.x, g.z))
+    }
+
+    #[inline]
+    pub fn remaining_wanted_loot_count(&self) -> u32 {
+        self.loot
+            .iter()
+            .filter(|g| g.alive && (g.is_urgent || g.is_wanted))
+            .count() as u32
     }
 
     /// Tick ground torches (parabolic flight & fuel burn).
@@ -473,17 +682,61 @@ impl HazardWorld {
         best_i.map(|i| self.ground_torches.remove(i).fuel)
     }
 
-    pub fn has_gear_within(&self, x: f32, z: f32, max_d: f32) -> bool {
+    pub fn peek_loot_by_id(&self, id: u32, x: f32, z: f32, max_d: f32) -> Option<&GroundLoot> {
         let r2 = max_d * max_d;
-        self.dropped_gear
+        self.loot
             .iter()
-            .any(|g| dist_sq(x, z, g.x, g.z) <= r2)
+            .find(|g| g.alive && g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
     }
 
-    pub fn nearest_gear(&self, x: f32, z: f32, max_d: f32) -> Option<(u32, f32, f32)> {
+    pub fn take_loot_by_id(&mut self, id: u32, x: f32, z: f32, max_d: f32) -> Option<GroundLoot> {
+        let r2 = max_d * max_d;
+        if let Some(i) = self
+            .loot
+            .iter()
+            .position(|g| g.alive && g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
+        {
+            let g = self.loot.remove(i);
+            if g.is_urgent {
+                self.urgent_loot_collected = self.urgent_loot_collected.saturating_add(1);
+            } else if g.is_wanted {
+                self.wanted_loot_collected = self.wanted_loot_collected.saturating_add(1);
+            }
+            return Some(g);
+        }
+        None
+    }
+
+    /// Called when a mob eats (`werepig`/`spider*`/`hound*`/`pigman`) or steals (`monkey_normal`)
+    /// a ground loot item. Removes it and records `urgent_loot_lost` if urgent.
+    pub fn consume_loot_by_id(&mut self, id: u32) -> Option<GroundLoot> {
+        if let Some(i) = self.loot.iter().position(|g| g.alive && g.id == id) {
+            let g = self.loot.remove(i);
+            if g.is_urgent {
+                self.urgent_loot_lost = self.urgent_loot_lost.saturating_add(1);
+            }
+            return Some(g);
+        }
+        None
+    }
+
+    pub fn find_loot_pos(&self, id: u32) -> Option<(f32, f32)> {
+        self.loot
+            .iter()
+            .find(|g| g.alive && g.id == id)
+            .map(|g| (g.x, g.z))
+    }
+
+    pub fn nearest_loot_matching<F>(&self, x: f32, z: f32, max_d: f32, mut pred: F) -> Option<(u32, f32, f32)>
+    where
+        F: FnMut(&GroundLoot) -> bool,
+    {
         let mut best: Option<(u32, f32, f32)> = None;
         let mut best_d2 = max_d * max_d;
-        for g in &self.dropped_gear {
+        for g in &self.loot {
+            if !g.alive || !pred(g) {
+                continue;
+            }
             let d2 = dist_sq(x, z, g.x, g.z);
             if d2 <= best_d2 {
                 best_d2 = d2;
@@ -491,39 +744,6 @@ impl HazardWorld {
             }
         }
         best
-    }
-
-    pub fn peek_gear_by_id(&self, id: u32, x: f32, z: f32, max_d: f32) -> Option<GearItem> {
-        let r2 = max_d * max_d;
-        self.dropped_gear
-            .iter()
-            .find(|g| g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
-            .map(|g| g.item)
-    }
-
-    pub fn take_gear_by_id(&mut self, id: u32, x: f32, z: f32, max_d: f32) -> Option<GearItem> {
-        let r2 = max_d * max_d;
-        if let Some(i) = self
-            .dropped_gear
-            .iter()
-            .position(|g| g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
-        {
-            return Some(self.dropped_gear.remove(i).item);
-        }
-        None
-    }
-
-    pub fn take_nearest_gear(&mut self, x: f32, z: f32, max_d: f32) -> Option<GearItem> {
-        let mut best_i = None;
-        let mut best_d2 = max_d * max_d;
-        for (i, g) in self.dropped_gear.iter().enumerate() {
-            let d2 = dist_sq(x, z, g.x, g.z);
-            if d2 <= best_d2 {
-                best_d2 = d2;
-                best_i = Some(i);
-            }
-        }
-        best_i.map(|i| self.dropped_gear.remove(i).item)
     }
 
     pub fn cancel_reticles_for_owner(&mut self, owner_id: u32) {

@@ -1,4 +1,4 @@
-"""Loopback-only HTTP live RL policy server (`combat_v1`, `http://127.0.0.1:8769`).
+"""Loopback-only HTTP live RL policy server (`combat_v2`, `http://127.0.0.1:8769`).
 
 Reuses the exact client-visible `CombatFrameObsTracker` (`sim/combat_train/dataset.py`)
 and `CombatActorCritic` (`sim/combat_train/model.py`), strictly enforcing:
@@ -7,7 +7,9 @@ and `CombatActorCritic` (`sim/combat_train/model.py`), strictly enforcing:
 - Browser `Origin` rejection (`403`)
 - `obs_schema_hash` & `engine_fingerprint` lock on checkpoint load
 - Monotonic `sim_t` / `< 1 s` out-of-order pipelined frame tolerance (without resetting GRU)
-- Pointer target resolution: `verb >= 24` -> exact `target_id = slot_guids[verb - 24]`
+- Dual-pointer target resolution:
+  - `20 <= verb < 36` -> exact `target_id = slot_guids[verb - 20]`
+  - `36 <= verb < 44` -> exact `loot_target_id = loot_guids[verb - 36]`
 - Structured encounter completion / handoff signaling (`handoff_ready`, `handoff_reason`)
 
 Endpoints:
@@ -43,8 +45,13 @@ from . import (
     GOAL_ENGAGE_TARGET,
     GOAL_EVADE_AND_ESCAPE,
     GOAL_MODE_NAMES,
+    LOOT_DROPPED_GEAR,
+    LOOT_FEAT_DIM,
+    LOOT_OFFSET,
+    LOOT_SLOT_OFFSET,
     MOVE_ACTIONS,
     NUM_HAZARD_KINDS,
+    NUM_LOOT_KINDS,
     NUM_SPECIES,
     NUM_UNIFIED_ANIMS,
     OBS_DIM,
@@ -53,7 +60,7 @@ from . import (
     VERB_ACTIONS,
     VERB_NAMES,
 )
-from .dataset import CombatFrameObsTracker
+from .dataset import CombatFrameObsResult, CombatFrameObsTracker
 from .model import (
     CUDAGraphInferenceRunner,
     CombatActorCritic,
@@ -74,7 +81,7 @@ def move_dir_to_vec(move_dir: int) -> tuple[float, float]:
 
 
 class CombatLivePolicyEngine:
-    """Thread-safe stateful `combat_v1` policy engine for 10 Hz live DST client frames."""
+    """Thread-safe stateful `combat_v2` policy engine for 10 Hz live DST client frames."""
 
     def __init__(
         self,
@@ -142,10 +149,12 @@ class CombatLivePolicyEngine:
         self.last_move: int = 0
         self.last_verb: int = 0
         self.last_target_id: Optional[str] = None
+        self.last_loot_target_id: Optional[str] = None
         self.last_mode_id: int = GOAL_ENGAGE_TARGET
         self.last_latency_ms: float = 0.0
         self.clear_streak: int = 0
         self.clear_since_t: Optional[float] = None
+        self.loot_hold_since_t: Optional[float] = None
         self.verb_counts: list[int] = [0] * VERB_ACTIONS
 
         self._reset_locked(bump_episode=False)
@@ -196,9 +205,11 @@ class CombatLivePolicyEngine:
         self.last_move = 0
         self.last_verb = 0
         self.last_target_id = None
+        self.last_loot_target_id = None
         self.last_mode_id = GOAL_ENGAGE_TARGET
         self.clear_streak = 0
         self.clear_since_t = None
+        self.loot_hold_since_t = None
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
@@ -222,6 +233,7 @@ class CombatLivePolicyEngine:
                 "verb_actions": VERB_ACTIONS,
                 "num_species": NUM_SPECIES,
                 "num_hazard_kinds": NUM_HAZARD_KINDS,
+                "num_loot_kinds": NUM_LOOT_KINDS,
                 "num_unified_anims": NUM_UNIFIED_ANIMS,
                 "obs_schema_hash": f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}",
                 "engine_fingerprint": f"0x{EXPECTED_ENGINE_FINGERPRINT:016x}",
@@ -232,6 +244,7 @@ class CombatLivePolicyEngine:
                 "last_verb": self.last_verb,
                 "last_verb_name": VERB_NAMES[self.last_verb],
                 "last_target_id": self.last_target_id,
+                "last_loot_target_id": self.last_loot_target_id,
                 "last_mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
                 "last_latency_ms": round(self.last_latency_ms, 3),
                 "verb_counts": {VERB_NAMES[i]: c for i, c in enumerate(self.verb_counts) if c > 0},
@@ -292,6 +305,7 @@ class CombatLivePolicyEngine:
         mode_id: int,
         obs: np.ndarray,
         sim_t: Optional[float] = None,
+        res: Optional[CombatFrameObsResult] = None,
     ) -> tuple[bool, Optional[str], Optional[str]]:
         """Evaluate client-visible encounter completion / handoff state with flicker hysteresis.
         Returns `(handoff_ready, handoff_reason, handoff_outcome)` where `handoff_outcome` is one of
@@ -302,19 +316,22 @@ class CombatLivePolicyEngine:
         if hp <= 0.0:
             self.clear_streak = 0
             self.clear_since_t = None
+            self.loot_hold_since_t = None
             return True, "player_dead", "death"
 
         raw_budget = goal.get("time_budget_rem")
         if raw_budget is not None and float(raw_budget) <= 0.0:
             self.clear_streak = 0
             self.clear_since_t = None
+            self.loot_hold_since_t = None
             return True, "time_budget_expired", "timeout"
 
-        # Never hand off while a slurper is latched or an imminent damaging hazard threatens Wilson!
-        slurper_on_head = obs[SELF_OFFSET + 32] > 0.5
+        # Never hand off while a slurper is latched (`self_state[51]` in combat_v2!) or an imminent damaging hazard threatens Wilson!
+        slurper_on_head = obs[SELF_OFFSET + 51] > 0.5
         if slurper_on_head or self._has_imminent_hazard(frame):
             self.clear_streak = 0
             self.clear_since_t = None
+            self.loot_hold_since_t = None
             return False, None, None
 
         px = float(p.get("x", 0.0) or 0.0)
@@ -418,6 +435,42 @@ class CombatLivePolicyEngine:
                     reason = "escaped_pursuit"
                     outcome = "escaped"
 
+        # combat_v2: hold handoff while reachable urgent loot or dropped gear remains (bounded 6.0s grace matching modmain.lua).
+        if condition_clear and mode_id != GOAL_EVADE_AND_ESCAPE and res is not None:
+            lmode = str(goal.get("loot_mode") or "urgent_only").strip().lower()
+            has_pending_loot = False
+            for k, gid in enumerate(res.loot_guids):
+                if gid is None:
+                    continue
+                lkind = res.loot_kinds[k]
+                high_prio = (
+                    (lkind == LOOT_DROPPED_GEAR)
+                    or (lmode != "none" and res.loot_urgent[k])
+                    or (lmode == "wanted" and res.loot_wanted[k])
+                )
+                if not high_prio:
+                    continue
+                b = LOOT_OFFSET + k * LOOT_FEAT_DIM
+                dist_u = float(obs[b + 4]) * 25.0
+                can_pickup_now = obs[b + 7] > 0.5
+                in_fire = obs[b + 10] > 0.5
+                inv_free = obs[SELF_OFFSET + 66] > 0.0
+                if (not in_fire) and (can_pickup_now or (dist_u <= 12.0 and inv_free)):
+                    has_pending_loot = True
+                    break
+            if has_pending_loot:
+                now_t = sim_t if sim_t is not None else float(self.episode_steps) * 0.1
+                if self.loot_hold_since_t is None:
+                    self.loot_hold_since_t = now_t
+                if (now_t - self.loot_hold_since_t) < 6.0:
+                    self.clear_streak = 0
+                    self.clear_since_t = None
+                    return False, None, None
+            else:
+                self.loot_hold_since_t = None
+        else:
+            self.loot_hold_since_t = None
+
         if condition_clear:
             self.clear_streak += 1
             if sim_t is not None:
@@ -459,6 +512,7 @@ class CombatLivePolicyEngine:
                     "verb": 0,
                     "verb_name": VERB_NAMES[0],
                     "target_id": None,
+                    "loot_target_id": None,
                     "mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
                     "handoff_ready": True,
                     "handoff_reason": f"lifecycle={lc}",
@@ -511,6 +565,7 @@ class CombatLivePolicyEngine:
                     "verb": 0,
                     "verb_name": VERB_NAMES[0],
                     "target_id": None,
+                    "loot_target_id": None,
                     "mode": GOAL_MODE_NAMES[self.last_mode_id].lower(),
                     "handoff_ready": False,
                     "handoff_reason": None,
@@ -568,7 +623,9 @@ class CombatLivePolicyEngine:
             if self.start_px is None:
                 self.start_px = res.px
                 self.start_pz = res.pz
-            handoff_ready, handoff_reason, handoff_outcome = self._evaluate_handoff(frame, res.mode_id, res.obs, sim_t)
+            handoff_ready, handoff_reason, handoff_outcome = self._evaluate_handoff(
+                frame, res.mode_id, res.obs, sim_t, res=res
+            )
 
             obs_t = torch.from_numpy(res.obs).unsqueeze(0).to(self.device)
             mm_t = torch.from_numpy(res.move_mask).unsqueeze(0).to(self.device)
@@ -589,10 +646,15 @@ class CombatLivePolicyEngine:
                 move, verb = 0, 0
             move_dx, move_dz = move_dir_to_vec(move)
             target_id: Optional[str] = None
-            if verb >= ATTACK_SLOT_OFFSET:
+            loot_target_id: Optional[str] = None
+            if ATTACK_SLOT_OFFSET <= verb < LOOT_SLOT_OFFSET:
                 slot_k = verb - ATTACK_SLOT_OFFSET
                 if 0 <= slot_k < len(res.slot_guids):
                     target_id = res.slot_guids[slot_k]
+            elif verb >= LOOT_SLOT_OFFSET:
+                loot_k = verb - LOOT_SLOT_OFFSET
+                if 0 <= loot_k < len(res.loot_guids):
+                    loot_target_id = res.loot_guids[loot_k]
 
             self.last_session = sess_s
             self.last_combat_gen = gen_s
@@ -604,6 +666,7 @@ class CombatLivePolicyEngine:
             self.last_move = move
             self.last_verb = verb
             self.last_target_id = target_id
+            self.last_loot_target_id = loot_target_id
             self.last_mode_id = res.mode_id
             self.episode_steps += 1
             self.total_steps += 1
@@ -623,6 +686,7 @@ class CombatLivePolicyEngine:
                 "verb": verb,
                 "verb_name": VERB_NAMES[verb],
                 "target_id": target_id,
+                "loot_target_id": loot_target_id,
                 "mode": GOAL_MODE_NAMES[res.mode_id].lower(),
                 "handoff_ready": handoff_ready,
                 "handoff_reason": handoff_reason,
@@ -727,7 +791,7 @@ def create_combat_http_server(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Loopback live RL combat policy server (`combat_v1`, 127.0.0.1:8769)")
+    parser = argparse.ArgumentParser(description="Loopback live RL combat policy server (`combat_v2`, 127.0.0.1:8769)")
     parser.add_argument("--ckpt", type=Path, default=None, help="Path to trained CombatActorCritic checkpoint (.pt)")
     parser.add_argument("--random-init", action="store_true", help="Serve an untrained random-init model (smoke test only)")
     parser.add_argument("--port", type=int, default=DEFAULT_SERVE_PORT, help="Loopback TCP port (default 8769)")

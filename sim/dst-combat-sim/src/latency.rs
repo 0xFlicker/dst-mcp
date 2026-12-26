@@ -1,62 +1,73 @@
-//! Lag-Compensation-OFF FIFO RPC delay ring buffer (`150-220 ms` eval, `120-260 ms` training)
-//! and factored `combat_v1` action space (`move_17` + `verb_40`).
+//! Lag-Compensation-OFF FIFO RPC delay ring buffer (`160-240 ms` eval, `140-290 ms` training)
+//! and factored `combat_v2` action space (`move_17` + `verb_44`: `20` abstract utility +
+//! `16` pointer `ATTACK(slot_k)` + `8` pointer `PICKUP_LOOT(slot_j)`).
 //!
 //! Zero heap allocations on hot path: uses a fixed 32-slot circular buffer.
 
-use crate::config::{LatencyConfig, TICK_RATE_HZ, UTILITY_VERBS, VERB_ACTIONS};
+use crate::config::{
+    ATTACK_SLOT_OFFSET, LOOT_SLOT_OFFSET, LatencyConfig, MAX_LOOT, MAX_MOBS, TICK_RATE_HZ,
+    VERB_ACTIONS,
+};
 use crate::rng::Rng;
 
-/// All 40 discrete verb actions (`0..=23` utility verbs + `24..=39` pointer `ATTACK(slot_k)`).
+/// All 44 discrete verb actions (`combat_v2`):
+/// - `0..=19`: abstract utility verbs
+/// - `20..=35`: pointer `ATTACK(mob_slot_0..15)`
+/// - `36..=43`: pointer `PICKUP_LOOT(loot_slot_0..7)`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum VerbAction {
     None = 0,
-    EquipHambat = 1,
-    EquipSpear = 2,
-    EquipAxe = 3,
-    EquipPickaxe = 4,
-    UnequipHands = 5,
-    EquipFootballhat = 6,
-    EquipArmorwood = 7,
-    DetachHead = 8,
-    PickupGroundGear = 9,
-    EquipLantern = 10,
-    EquipTorch = 11,
-    DropLantern = 12,
-    PickupLantern = 13,
-    TossTorch = 14,
-    PickupTorch = 15,
-    RefuelLantern = 16,
-    EatGlowberry = 17,
-    EatHealQuick = 18,
-    EatHealMeat = 19,
-    PlayPanflute = 20,
-    CraftTorch = 21,
-    CraftFootballhat = 22,
-    CraftArmorwood = 23,
-    AttackSlot0 = 24,
-    AttackSlot1 = 25,
-    AttackSlot2 = 26,
-    AttackSlot3 = 27,
-    AttackSlot4 = 28,
-    AttackSlot5 = 29,
-    AttackSlot6 = 30,
-    AttackSlot7 = 31,
-    AttackSlot8 = 32,
-    AttackSlot9 = 33,
-    AttackSlot10 = 34,
-    AttackSlot11 = 35,
-    AttackSlot12 = 36,
-    AttackSlot13 = 37,
-    AttackSlot14 = 38,
-    AttackSlot15 = 39,
+    EquipBestWeapon = 1,
+    EquipSpeedItem = 2,
+    EquipBestHeadArmor = 3,
+    EquipBestBodyArmor = 4,
+    DetachHead = 5,
+    EquipLantern = 6,
+    EquipTorch = 7,
+    DropLantern = 8,
+    PickupLantern = 9,
+    TossTorch = 10,
+    PickupTorch = 11,
+    RefuelLantern = 12,
+    EatGlowberry = 13,
+    EatHealQuick = 14,
+    EatHealMeat = 15,
+    PlayPanflute = 16,
+    CraftTorch = 17,
+    CraftArmor = 18,
+    CraftWeapon = 19,
+    AttackSlot0 = 20,
+    AttackSlot1 = 21,
+    AttackSlot2 = 22,
+    AttackSlot3 = 23,
+    AttackSlot4 = 24,
+    AttackSlot5 = 25,
+    AttackSlot6 = 26,
+    AttackSlot7 = 27,
+    AttackSlot8 = 28,
+    AttackSlot9 = 29,
+    AttackSlot10 = 30,
+    AttackSlot11 = 31,
+    AttackSlot12 = 32,
+    AttackSlot13 = 33,
+    AttackSlot14 = 34,
+    AttackSlot15 = 35,
+    PickupLoot0 = 36,
+    PickupLoot1 = 37,
+    PickupLoot2 = 38,
+    PickupLoot3 = 39,
+    PickupLoot4 = 40,
+    PickupLoot5 = 41,
+    PickupLoot6 = 42,
+    PickupLoot7 = 43,
 }
 
 impl VerbAction {
     #[inline]
     pub fn from_u8(v: u8) -> Self {
         if (v as usize) < VERB_ACTIONS {
-            // SAFETY: `VerbAction` is `#[repr(u8)]` covering contiguous values `0..=39`.
+            // SAFETY: `VerbAction` is `#[repr(u8)]` covering contiguous values `0..=43`.
             unsafe { std::mem::transmute(v) }
         } else {
             Self::None
@@ -65,8 +76,17 @@ impl VerbAction {
 
     #[inline]
     pub fn attack_slot(slot: usize) -> Self {
-        if slot < 16 {
-            Self::from_u8((UTILITY_VERBS + slot) as u8)
+        if slot < MAX_MOBS {
+            Self::from_u8((ATTACK_SLOT_OFFSET + slot) as u8)
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    pub fn pickup_loot_slot(slot: usize) -> Self {
+        if slot < MAX_LOOT {
+            Self::from_u8((LOOT_SLOT_OFFSET + slot) as u8)
         } else {
             Self::None
         }
@@ -75,8 +95,18 @@ impl VerbAction {
     #[inline]
     pub fn pointer_slot(self) -> Option<usize> {
         let code = self as usize;
-        if code >= UTILITY_VERBS && code < VERB_ACTIONS {
-            Some(code - UTILITY_VERBS)
+        if code >= ATTACK_SLOT_OFFSET && code < LOOT_SLOT_OFFSET {
+            Some(code - ATTACK_SLOT_OFFSET)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn loot_slot(self) -> Option<usize> {
+        let code = self as usize;
+        if code >= LOOT_SLOT_OFFSET && code < VERB_ACTIONS {
+            Some(code - LOOT_SLOT_OFFSET)
         } else {
             None
         }
@@ -84,20 +114,24 @@ impl VerbAction {
 
     #[inline]
     pub fn is_attack(self) -> bool {
-        (self as usize) >= UTILITY_VERBS
+        let code = self as usize;
+        code >= ATTACK_SLOT_OFFSET && code < LOOT_SLOT_OFFSET
+    }
+
+    #[inline]
+    pub fn is_pickup_loot(self) -> bool {
+        let code = self as usize;
+        code >= LOOT_SLOT_OFFSET && code < VERB_ACTIONS
     }
 
     #[inline]
     pub fn is_instant_equip(self) -> bool {
         matches!(
             self,
-            Self::EquipHambat
-                | Self::EquipSpear
-                | Self::EquipAxe
-                | Self::EquipPickaxe
-                | Self::UnequipHands
-                | Self::EquipFootballhat
-                | Self::EquipArmorwood
+            Self::EquipBestWeapon
+                | Self::EquipSpeedItem
+                | Self::EquipBestHeadArmor
+                | Self::EquipBestBodyArmor
                 | Self::DetachHead
                 | Self::EquipLantern
                 | Self::EquipTorch
@@ -107,15 +141,11 @@ impl VerbAction {
     pub fn name(self) -> &'static str {
         const NAMES: [&str; VERB_ACTIONS] = [
             "NONE",
-            "EQUIP_HAMBAT",
-            "EQUIP_SPEAR",
-            "EQUIP_AXE",
-            "EQUIP_PICKAXE",
-            "UNEQUIP_HANDS",
-            "EQUIP_FOOTBALLHAT",
-            "EQUIP_ARMORWOOD",
+            "EQUIP_BEST_WEAPON",
+            "EQUIP_SPEED_ITEM",
+            "EQUIP_BEST_HEAD_ARMOR",
+            "EQUIP_BEST_BODY_ARMOR",
             "DETACH_HEAD",
-            "PICKUP_GROUND_GEAR",
             "EQUIP_LANTERN",
             "EQUIP_TORCH",
             "DROP_LANTERN",
@@ -128,8 +158,8 @@ impl VerbAction {
             "EAT_HEAL_MEAT",
             "PLAY_PANFLUTE",
             "CRAFT_TORCH",
-            "CRAFT_FOOTBALLHAT",
-            "CRAFT_ARMORWOOD",
+            "CRAFT_ARMOR",
+            "CRAFT_WEAPON",
             "ATTACK_SLOT_0",
             "ATTACK_SLOT_1",
             "ATTACK_SLOT_2",
@@ -146,6 +176,14 @@ impl VerbAction {
             "ATTACK_SLOT_13",
             "ATTACK_SLOT_14",
             "ATTACK_SLOT_15",
+            "PICKUP_LOOT_0",
+            "PICKUP_LOOT_1",
+            "PICKUP_LOOT_2",
+            "PICKUP_LOOT_3",
+            "PICKUP_LOOT_4",
+            "PICKUP_LOOT_5",
+            "PICKUP_LOOT_6",
+            "PICKUP_LOOT_7",
         ];
         NAMES[self as usize]
     }

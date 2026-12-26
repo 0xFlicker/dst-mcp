@@ -1,7 +1,7 @@
-"""Minimal Kickstart Behavior Cloning (`bc.py`) for `combat_v1` (`game-autoresearch` Phase 4 Path 3).
+"""Minimal Kickstart Behavior Cloning (`bc.py`) for `combat_v2` (`game-autoresearch` Phase 4 Path 3).
 
 Strict train-only (`split="train"`, `train.bin` ONLY — zero `val.bin` / `test.bin` contamination!)
-trajectory collector and recurrent BPTT Behavior Cloning warm-starter across ALL 67 active
+trajectory collector and recurrent BPTT Behavior Cloning warm-starter across ALL 75 active
 scenarios (`24 = s1_monkey_normal` excluded), honoring each scenario's true time budget
 (`max_steps=None` -> `45s/120s/200s/240s/260s`, never silently truncating at `180s`!).
 
@@ -9,10 +9,9 @@ Features:
 - Collects filtered low-hit (`<= 1h` preferred) winning `ScriptedBaseline` trajectories across
   every active scenario (`singles`, `groups`, `herds`, `waves`, `ruins`, `escape`) plus optional
   teacher retention rollouts on scenarios where the warm-start policy already excels.
-- Tracks and upsamples episodes exercising all 11 critical survival utility verbs (`EQUIP_AXE`,
-  `EQUIP_FOOTBALLHAT`, `EQUIP_ARMORWOOD`, `DETACH_HEAD`, `PICKUP_GROUND_GEAR`, `EQUIP_LANTERN`,
-  `EQUIP_TORCH`, `PICKUP_LANTERN`, `CRAFT_TORCH`, `CRAFT_FOOTBALLHAT`, `EAT_HEAL_MEAT`) so zero
-  survival verbs remain buried entering untethered Outcome RL (`kl -> 0`).
+- Tracks and upsamples episodes exercising all abstract survival utility verbs (`1..19`) and
+  pointer loot pickups (`PICKUP_LOOT_0..7` at `36..43`) so zero survival verbs remain buried
+  entering untethered Outcome RL (`kl -> 0`).
 - Runs Post-BC 6-tier Val check (`val.bin`, zero scripts) reporting per-tier Win/Hits AND exact
   survival-verb fire counts vs legal steps.
 """
@@ -32,22 +31,31 @@ import torch.nn.functional as F
 
 from . import (
     EVAL_TIER_NAMES,
+    LOOT_SLOT_OFFSET,
     MOVE_ACTIONS,
     OBS_DIM,
+    SCENARIO_COUNT,
     TRAIN_SEED_MIN,
     UTILITY_VERBS,
-    V_CRAFT_ARMORWOOD,
-    V_CRAFT_FOOTBALLHAT,
+    V_CRAFT_ARMOR,
     V_CRAFT_TORCH,
+    V_CRAFT_WEAPON,
     V_DETACH_HEAD,
+    V_DROP_LANTERN,
+    V_EAT_GLOWBERRY,
     V_EAT_HEAL_MEAT,
-    V_EQUIP_ARMORWOOD,
-    V_EQUIP_AXE,
-    V_EQUIP_FOOTBALLHAT,
+    V_EAT_HEAL_QUICK,
+    V_EQUIP_BEST_BODY_ARMOR,
+    V_EQUIP_BEST_HEAD_ARMOR,
+    V_EQUIP_BEST_WEAPON,
     V_EQUIP_LANTERN,
+    V_EQUIP_SPEED_ITEM,
     V_EQUIP_TORCH,
-    V_PICKUP_GROUND_GEAR,
     V_PICKUP_LANTERN,
+    V_PICKUP_TORCH,
+    V_PLAY_PANFLUTE,
+    V_REFUEL_LANTERN,
+    V_TOSS_TORCH,
     VAL_SEED_MIN,
     VERB_ACTIONS,
     VERB_NAMES,
@@ -93,7 +101,7 @@ PRIORITY_SINGLES_IDS: tuple[int, ...] = (
     39,  # s1_engage_target_bystanders
 )
 
-# Sparse multi-step cliffs & Stage 2/3 scenarios
+# Sparse multi-step cliffs & Stage 2/3 scenarios (including all 8 new `combat_v2` gear/craft/loot scenarios 68..75)
 STAGE23_PRIORITY_IDS: tuple[int, ...] = (
     43,  # s2_beefalo_pair_day
     44,  # s2_beefalo_pair_dusk_night
@@ -110,35 +118,50 @@ STAGE23_PRIORITY_IDS: tuple[int, ...] = (
     65,  # s3_ruins_corridor_chaos
     66,  # s3_ruins_clockwork_monkeys_shadows
     67,  # s3_ruins_escape_dark_chaos
+    68,  # s2_low_armor_craft_duel
+    69,  # s2_low_dur_weapon_swap_craft
+    70,  # s2_cane_kite_duel
+    71,  # s2_midfight_meat_pigskin_snatch
+    72,  # s2_beefalo_meat_hunt_loot
+    73,  # s2_wanted_loot_clear
+    74,  # s2_gear_recovery_frog_slurper
+    75,  # s3_long_gauntlet_gear_mgmt
 )
 
-# All remaining Stage 2/3 scenarios (full 67-scenario coverage!)
+# All remaining Stage 2/3 scenarios (full 75-scenario coverage!)
 STAGE23_OTHER_IDS: tuple[int, ...] = tuple(
     sid
-    for sid in range(40, 68)
+    for sid in range(40, SCENARIO_COUNT)
     if sid not in STAGE23_PRIORITY_IDS and sid not in EXCLUDED_SCENARIO_IDS
 )
 
-# Rare critical survival verbs that must never stay buried (#147/#149)
+# Abstract critical survival/gear/craft/light verbs that must never stay buried (`combat_v2`)
 RARE_SURVIVAL_VERBS: tuple[int, ...] = (
-    V_EQUIP_AXE,
-    V_EQUIP_FOOTBALLHAT,
-    V_EQUIP_ARMORWOOD,
+    V_EQUIP_BEST_WEAPON,
+    V_EQUIP_SPEED_ITEM,
+    V_EQUIP_BEST_HEAD_ARMOR,
+    V_EQUIP_BEST_BODY_ARMOR,
     V_DETACH_HEAD,
-    V_PICKUP_GROUND_GEAR,
     V_EQUIP_LANTERN,
     V_EQUIP_TORCH,
+    V_DROP_LANTERN,
     V_PICKUP_LANTERN,
+    V_TOSS_TORCH,
+    V_PICKUP_TORCH,
+    V_REFUEL_LANTERN,
+    V_EAT_GLOWBERRY,
+    V_EAT_HEAL_QUICK,
     V_EAT_HEAL_MEAT,
+    V_PLAY_PANFLUTE,
     V_CRAFT_TORCH,
-    V_CRAFT_FOOTBALLHAT,
-    V_CRAFT_ARMORWOOD,
+    V_CRAFT_ARMOR,
+    V_CRAFT_WEAPON,
 )
 
 
 @dataclass
 class EpisodeTrajectory:
-    obs: np.ndarray        # float32 [T, 840]
+    obs: np.ndarray        # float32 [T, 948]
     mm: np.ndarray         # uint8   [T, 17]
     vm: np.ndarray         # uint8   [T, 40]
     m_act: np.ndarray      # uint8   [T]
@@ -168,8 +191,8 @@ def collect_filtered_episodes(
     max_hits: Optional[int] = None,
     fallback_max_hits: Optional[int] = None,
     randomize: bool = True,
-    rtt_mean_ms: float = 185.0,
-    rtt_jitter_ms: float = 35.0,
+    rtt_mean_ms: float = 210.0,
+    rtt_jitter_ms: float = 70.0,
     seed_base: int = TRAIN_SEED_MIN + 200_000,
     num_envs: int = 16,
     num_threads: int = 8,
@@ -206,7 +229,7 @@ def collect_filtered_episodes(
     batch_n = max(1, int(num_envs))
 
     def _make_cfg(sid: int) -> CombatSimConfig:
-        stage = 1 if sid < 40 else (2 if sid < 60 else 3)
+        stage = 1 if sid < 40 else (2 if (sid < 60 or 68 <= sid <= 74) else 3)
         return CombatSimConfig(
             stage=stage,
             split="train",     # HARD LOCK: train.bin ONLY!
@@ -345,7 +368,9 @@ def summarize_dataset_verbs(episodes: Sequence[EpisodeTrajectory]) -> dict[str, 
     for ep in episodes:
         bc = np.bincount(ep.v_act.astype(np.int64), minlength=VERB_ACTIONS)
         counts += bc[:VERB_ACTIONS]
-    return {VERB_NAMES[v]: int(counts[v]) for v in RARE_SURVIVAL_VERBS}
+    summary = {VERB_NAMES[v]: int(counts[v]) for v in RARE_SURVIVAL_VERBS}
+    summary["PICKUP_LOOT_TOTAL"] = int(counts[LOOT_SLOT_OFFSET:].sum())
+    return summary
 
 
 def pack_episodes_to_streams(
@@ -462,8 +487,8 @@ def train_bc(
     history: list[dict[str, Any]] = []
     t0 = time.perf_counter()
 
-    # Duplicate episodes that fire rare survival verbs once so rare gear/light/heal verbs get rich updates
-    rare_set = set(RARE_SURVIVAL_VERBS)
+    # Duplicate episodes that fire rare survival verbs or pointer loot pickups
+    rare_set = set(RARE_SURVIVAL_VERBS) | set(range(LOOT_SLOT_OFFSET, VERB_ACTIONS))
     train_eps: list[EpisodeTrajectory] = list(episodes)
     rare_bonus_eps = [
         ep for ep in episodes if any(int(v) in rare_set for v in np.unique(ep.v_act))
@@ -522,8 +547,8 @@ def train_bc(
                 hidden = hidden.detach()
 
             m_causal = compute_move_causal_mask(o_ch, va_ch) * vld_ch
-            is_util = ((va_ch >= 1) & (va_ch < UTILITY_VERBS)).to(dtype=torch.float32) * vld_ch
-            is_rare = torch.isin(va_ch, rare_ids_t).to(dtype=torch.float32) * vld_ch
+            is_util = (((va_ch >= 1) & (va_ch < UTILITY_VERBS)) | (va_ch >= LOOT_SLOT_OFFSET)).to(dtype=torch.float32) * vld_ch
+            is_rare = (torch.isin(va_ch, rare_ids_t) | (va_ch >= LOOT_SLOT_OFFSET)).to(dtype=torch.float32) * vld_ch
             v_weights = vld_ch * (
                 1.0
                 + (float(util_verb_weight) - 1.0) * is_util
@@ -788,7 +813,7 @@ def run_kickstart_bc_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Full-roster train-only Kickstart BC for combat_v1")
+    parser = argparse.ArgumentParser(description="Full-roster train-only Kickstart BC for combat_v2")
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path(".local/combat_train/stage3_rev6_bc"))
     parser.add_argument("--priority-singles-eps", type=int, default=16)

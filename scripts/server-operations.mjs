@@ -46,6 +46,10 @@ export const scenarios = Object.freeze({
   frog: ['frog'],
   bee_group: ['bee', 'killerbee', 'killerbee'],
   evade_ruins: ['bishop_nightmare', 'rook_nightmare', 'monkey', 'monkey'],
+  low_armor_craft: ['tallbird'],
+  low_dur_weapon: ['tallbird'],
+  beefalo_meat_hunt: ['beefalo'],
+  long_wave_gauntlet: ['spider', 'spider_warrior', 'hound', 'firehound', 'worm'],
   ...Object.fromEntries(solitarySpecies.flatMap(prefab => [
     [prefab, [prefab]], [`${prefab}_pair`, [prefab, prefab]], [`${prefab}_trio`, [prefab, prefab, prefab]],
   ])),
@@ -298,7 +302,7 @@ local clockworks = not evade and (q.prefabs[1] == "knight" or q.prefabs[1] == "b
 local px, py, pz = p.Transform:GetWorldPosition()
 local angle = q.bearing * math.pi / 180
 local cx, cz = px + math.cos(angle) * q.distance, pz + math.sin(angle) * q.distance
-for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, (pair or q.scenario == "beefalo") and 70 or 35)) do
+for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, (pair or q.scenario == "beefalo" or q.scenario == "beefalo_meat_hunt") and 70 or 35)) do
   local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity:HasTag("monster") or entity:HasTag("hostile")
   if shadows and entity:HasTag("shadowcreature") or clockworks and entity:HasTag("chess") then interfering = true end
   if q.scenario == "frankenpig_house" and (entity.prefab == "pighouse" or entity.prefab == "pigman") then interfering = true end
@@ -406,6 +410,77 @@ if q.armor then
       inv:Equip(suit)
     end
   end
+end
+if q.scenario == "low_armor_craft" or q.scenario == "low_dur_weapon" or q.scenario == "long_wave_gauntlet" then
+  local inv = p.components.inventory
+  local builder = p.components.builder
+  local function give_stack(prefab, amount)
+    local item = assert(SpawnPrefab(prefab), "Could not create trial craft material: " .. prefab)
+    if amount > 1 and item.components.stackable then item.components.stackable:SetStackSize(amount) end
+    inv:GiveItem(item)
+  end
+  if builder and builder.UnlockRecipe then
+    for _, rec in ipairs({"rope", "footballhat", "armorwood", "armorgrass", "spear", "axe", "pickaxe"}) do
+      if AllRecipes[rec] then builder:UnlockRecipe(rec) end
+    end
+  end
+  round.crafts = {}
+  round.onbuilditem = function(_, data)
+    if round.ended or not data then return end
+    local name = (data.recipe and data.recipe.name) or (data.item and data.item.prefab) or "unknown"
+    round.crafts[name] = (round.crafts[name] or 0) + 1
+    event("trial_craft", {recipe = name, count = round.crafts[name]})
+  end
+  p:ListenForEvent("builditem", round.onbuilditem)
+  if q.scenario == "low_armor_craft" then
+    local body_arm = inv:GetEquippedItem(EQUIPSLOTS.BODY)
+    if body_arm and body_arm.components.armor then body_arm.components.armor:SetPercent(0.12) end
+    give_stack("log", 8)
+    give_stack("rope", 2)
+    give_stack("pigskin", 1)
+    give_stack("cutgrass", 6)
+    give_stack("twigs", 4)
+  elseif q.scenario == "low_dur_weapon" then
+    local cur_hand = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+    local worn_pick = assert(SpawnPrefab("pickaxe"), "Could not create worn pickaxe")
+    if worn_pick.components.finiteuses then worn_pick.components.finiteuses:SetUses(5) end
+    inv:GiveItem(worn_pick)
+    inv:Equip(worn_pick)
+    if cur_hand and cur_hand:IsValid() then cur_hand:Remove() end
+    give_stack("twigs", 4)
+    give_stack("flint", 4)
+    give_stack("rope", 2)
+    give_stack("cutgrass", 6)
+    round.weapon_swaps = {}
+    round.onweaponswap = function(_, data)
+      if round.ended or not data or data.eslot ~= EQUIPSLOTS.HANDS or not data.item then return end
+      round.weapon_swaps[#round.weapon_swaps + 1] = {prefab = data.item.prefab, elapsed = GetTime() - round.started}
+      event("trial_weapon_swap", {prefab = data.item.prefab})
+    end
+    p:ListenForEvent("equip", round.onweaponswap)
+  elseif q.scenario == "long_wave_gauntlet" then
+    local body_arm = inv:GetEquippedItem(EQUIPSLOTS.BODY)
+    if body_arm and body_arm.components.armor then body_arm.components.armor:SetPercent(0.40) end
+    give_stack("log", 8)
+    give_stack("rope", 2)
+    give_stack("pigskin", 1)
+    give_stack("twigs", 4)
+    give_stack("cutgrass", 6)
+    give_stack("flint", 2)
+  end
+end
+if q.scenario == "beefalo_meat_hunt" then
+  round.loot_hunt = {dropped = {}, collected = {}}
+  round.onitemget = function(_, data)
+    if round.ended or not data or not data.item then return end
+    local pr = data.item.prefab
+    if pr == "meat" or pr == "pigskin" or pr == "beefalowool" or pr == "horn" then
+      local sz = data.item.components.stackable and data.item.components.stackable:StackSize() or 1
+      round.loot_hunt.collected[pr] = (round.loot_hunt.collected[pr] or 0) + sz
+      event("trial_loot_collected", {prefab = pr, amount = sz, total = round.loot_hunt.collected[pr]})
+    end
+  end
+  p:ListenForEvent("itemget", round.onitemget)
 end
 if q.comparison_weapon then
   local inv = p.components.inventory
@@ -643,10 +718,13 @@ for i, position in ipairs(positions) do
     if mob.SetNightmareMonkey then mob:SetNightmareMonkey()
     elseif mob.PushEvent then mob:PushEvent("ms_forcenightmarestate", {duration = 300}) end
   end
+  if q.scenario == "beefalo_meat_hunt" and round.loot_hunt then
+    trackloot(mob, round.loot_hunt.dropped)
+  end
   if q.scenario == "tallbird_engaged" or q.scenario == "evade_ruins" or q.scenario == "worm_wave"
     or q.scenario == "hound_wave" or q.scenario == "monkey_pack" or q.scenario == "monkey_nightmare"
     or q.scenario == "bunnyman" or q.scenario == "bunnyman_pair" or q.scenario == "bee_group"
-    or q.scenario == "cave_spiders" then
+    or q.scenario == "cave_spiders" or q.scenario == "long_wave_gauntlet" then
     if mob.components.combat then mob.components.combat:SetTarget(p) end
   end
   if passage then
@@ -841,7 +919,7 @@ end
 finish(true, {round_id = round.id, scenario = round.scenario, axe_offense = offense, hits = round.hits, damage = round.damage, healing = round.healing,
  weapon_offense = comparison and comparison.offense or nil, starting_weapons = comparison and comparison.starting or nil,
  final_weapons = comparison and comparison.equipment() or nil,
- kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, passage = round.passage, evade = round.evade, player_dead = round.player_dead, elapsed = GetTime() - round.started})
+ kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, passage = round.passage, evade = round.evade, crafts = round.crafts, weapon_swaps = round.weapon_swaps, loot_hunt = round.loot_hunt, player_dead = round.player_dead, elapsed = GetTime() - round.started})
 `,
   trial_end: `
 local state = trial()
@@ -859,6 +937,9 @@ if #AllPlayers == 1 then
   if round.onreserveequip then AllPlayers[1]:RemoveEventCallback("equip", round.onreserveequip) end
   if round.comparison_equip then AllPlayers[1]:RemoveEventCallback("equip", round.comparison_equip) end
   if round.onattackother then AllPlayers[1]:RemoveEventCallback("onattackother", round.onattackother) end
+  if round.onbuilditem then AllPlayers[1]:RemoveEventCallback("builditem", round.onbuilditem) end
+  if round.onweaponswap then AllPlayers[1]:RemoveEventCallback("equip", round.onweaponswap) end
+  if round.onitemget then AllPlayers[1]:RemoveEventCallback("itemget", round.onitemget) end
   AllPlayers[1]:RemoveEventCallback("attacked", round.onhit)
   AllPlayers[1]:RemoveEventCallback("death", round.ondeath)
   AllPlayers[1]:RemoveEventCallback("healthdelta", round.onhealth)
