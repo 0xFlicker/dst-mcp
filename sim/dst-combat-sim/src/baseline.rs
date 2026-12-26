@@ -109,7 +109,7 @@ impl ScriptedBaseline {
             SpeciesId::Bishop | SpeciesId::BishopNightmare => (26, 6),
             SpeciesId::Rook | SpeciesId::RookNightmare => (20, 4), // 3.0s CD + skid/collide -> 4 clean hits!
             SpeciesId::Tallbird => if in_recovery { (10, 2) } else { (7, 1) },
-            SpeciesId::Knight | SpeciesId::KnightNightmare => (15, 3), // 17f Hit + 2.0s CD kite -> 3 clean hits!
+            SpeciesId::Knight | SpeciesId::KnightNightmare => (9, 2), // `rev 7`: 2.0s super-armor RunAway -> 1-2 crisp hits!
             SpeciesId::Werepig => (10, 2),
             SpeciesId::Frankenpig => (11, 2), // 2 hits if arriving early (`punish_steps>=7`), else 1 -> out-DPS +3HP/s regen!
             SpeciesId::Pigman => (9, 1),
@@ -1103,9 +1103,30 @@ impl ScriptedBaseline {
         }
 
         // 8. `EVADE_AND_ESCAPE` mode: disengage cleanly along `flee_bearing`!
+        //    `rev 7`: against `7.0 u/s` `MonkeyNightmare`s with a pawing `RookNightmare` nearby (`sid=59`),
+        //    line up Rook's `90 dmg` charge through the chasing monkeys (exact live `[47]` escape!),
+        //    then sprint along `(flee_dx, flee_dz)` past `22u`!
         if is_evade {
-            let mut fx = if has_flee { flee_dx * 2.2 } else { 0.0 };
-            let mut fz = if has_flee { flee_dz * 2.2 } else { 0.0 };
+            if let Some(ri) = rook_pawing_idx {
+                let rm = mobs[ri];
+                if rm.dist < 15.0 && rm.st_el >= 0.35 {
+                    if let Some(mk) = mobs[..mob_cnt]
+                        .iter()
+                        .find(|m| !m.sleeping && m.sp == SpeciesId::MonkeyNightmare && m.dist < 12.0)
+                    {
+                        let rnx = mk.rx - rm.rx;
+                        let rnz = mk.rz - rm.rz;
+                        let rnd = rnx.hypot(rnz).max(0.1);
+                        let want_x = mk.rx + (rnx / rnd) * 4.5;
+                        let want_z = mk.rz + (rnz / rnd) * 4.5;
+                        if want_x.hypot(want_z) > 1.2 {
+                            return PolicyAction::new(pick_safe_dir(want_x, want_z, true, 0.45, false), VerbAction::None);
+                        }
+                    }
+                }
+            }
+            let mut fx = if has_flee { flee_dx * 2.4 } else { 0.0 };
+            let mut fz = if has_flee { flee_dz * 2.4 } else { 0.0 };
             for m in &mobs[..mob_cnt] {
                 if m.sleeping || m.dist > 16.0 {
                     continue;
@@ -1746,7 +1767,17 @@ impl ScriptedBaseline {
                     }
                 } else {
                     // Pure radial retreat exits 180° melee arcs & 3.5u/4.0u hit ranges FASTEST!
-                    (-m.rx / d, -m.rz / d)
+                    // `rev 7`: for `Tallbird` (`32u` nest leash), curve gently back toward home when
+                    // drifted >16u from episode start so Wilson kites circularly inside the nest leash!
+                    let (mut rx0, mut rz0) = (-m.rx / d, -m.rz / d);
+                    if m.sp == SpeciesId::Tallbird {
+                        let home_d = self.pos_x.hypot(self.pos_z);
+                        if home_d > 16.0 {
+                            rx0 += (-self.pos_x / home_d) * 0.55;
+                            rz0 += (-self.pos_z / home_d) * 0.55;
+                        }
+                    }
+                    (rx0, rz0)
                 };
                 evade_x += wx * 2.5;
                 evade_z += wz * 2.5;
@@ -1793,12 +1824,14 @@ impl ScriptedBaseline {
             // arm a 3-swing punish window (`punish_steps = 14, punish_swings_left = 3`) so Knight's `17f` HitFlinch
             // after Swing #1 doesn't drop `mob_fleeing` and make Wilson retreat after only 1 hit!
             let mob_fleeing = m.anim == UnifiedAnim::Move as u8 && m.fdot < -0.15;
-            if (mob_fleeing || (m.anim == UnifiedAnim::Recovery as u8 && m.st_el < 1.35))
+            if ((clockwork_count >= 2 && mob_fleeing && m.st_el < 0.45)
+                || (m.anim == UnifiedAnim::Recovery as u8 && m.st_el < 1.35))
                 && matches!(m.sp, SpeciesId::Knight | SpeciesId::KnightNightmare)
                 && self.punish_steps == 0
+                && self.bait_retreat_steps == 0
             {
-                self.punish_steps = 15;
-                self.punish_swings_left = 3;
+                self.punish_steps = if mob_fleeing { 8 } else { 11 };
+                self.punish_swings_left = 2;
                 self.punish_sp = m.sp as u8;
             }
             let mob_in_taunt_or_skid = m.anim == UnifiedAnim::Recovery as u8
@@ -1810,7 +1843,15 @@ impl ScriptedBaseline {
                     SpeciesId::Slurper => m.st_el < 1.40,
                     _ => false,
                 };
-            let bait_required = Self::needs_bait_and_punish(m.sp) && !m.sleeping && !mob_fleeing && !mob_in_taunt_or_skid;
+            // `rev 7`: Knight has retroactive `2.0s` super-armor during `RunAway`, so do NOT let
+            // `mob_fleeing` bypass `punish_swings_left == 0` retreat (otherwise Wilson chases into
+            // Knight's `t=2.0s` instant turnaround counter!).
+            let mob_fleeing_exempt =
+                mob_fleeing && !matches!(m.sp, SpeciesId::Knight | SpeciesId::KnightNightmare);
+            let bait_required = Self::needs_bait_and_punish(m.sp)
+                && !m.sleeping
+                && !mob_fleeing_exempt
+                && !mob_in_taunt_or_skid;
             let needs_initial_poke = !m.tgt_p && !m.hostile;
             let in_punish = !bait_required
                 || needs_initial_poke
@@ -1832,7 +1873,7 @@ impl ScriptedBaseline {
                 let d = m.dist.max(0.1);
                 let (wx, wz) = (-m.rx / d, -m.rz / d);
                 self.bait_retreat_steps = match m.sp {
-                    SpeciesId::Knight | SpeciesId::KnightNightmare => 2,
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => 4,
                     SpeciesId::Frankenpig => 4,
                     _ => 5,
                 };
@@ -1853,6 +1894,17 @@ impl ScriptedBaseline {
                     && nearest_blast_d < 5.5
                 {
                     return PolicyAction::HOLD;
+                }
+                // `rev 7` (`#209`): Against a retreating `Knight` (`5.0 u/s` `RunAway` with retroactive
+                // `2.0s` super-armor!), step inside `<= 1.85u` early in cooldown (`punish_steps >= 5`)
+                // BEFORE swinging so Wilson doesn't stop at `2.50u` and whiff F8 as Knight walks out!
+                if matches!(m.sp, SpeciesId::Knight | SpeciesId::KnightNightmare)
+                    && mob_fleeing
+                    && self.punish_steps >= 5
+                    && m.dist > 1.85
+                    && m.dist <= 6.5
+                {
+                    return PolicyAction::new(pick_lit_dir(m.rx, m.rz, true, 0.15, false), VerbAction::None);
                 }
                 // CRITICAL (`rev 6` RTT fix): sending `(mv != 0, AttackSlot)` while approaching inside
                 // `6.5u` ABORTS our own in-flight `F1..F7` swing `185ms` later on the server!

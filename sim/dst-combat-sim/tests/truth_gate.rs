@@ -1066,6 +1066,8 @@ fn truth_gate_1b_rev4_parity_audit_fixes() {
     assert_eq!(ekn.mobs[0].hp, 500.0, "P1-2: Surface Knight must NOT regen while target == Player!");
     ekn.mobs[0].x = 25.0; // Outside passive aggro (10u) so Knight stays OOC
     ekn.mobs[0].z = 0.0;
+    ekn.mobs[0].home_x = 25.0;
+    ekn.mobs[0].home_z = 0.0;
     ekn.mobs[0].target = MobTarget::None;
     for _ in 0..240 {
         ekn.step_single_tick(); // 8s OOC (6s delay + 2s regen -> +10 HP)
@@ -2294,7 +2296,7 @@ fn truth_gate_1b_scenario_trial_alignment() {
 #[test]
 fn truth_gate_rev6_parity_horizon_void_and_baseline() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 6);
+    assert!(SIM_SEMANTICS_REV >= 6);
     assert_eq!(obs_schema_hash(), 0x979c26400f3bd3f6);
     println!(
         "REV6_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
@@ -2520,6 +2522,9 @@ fn truth_gate_rev6_parity_horizon_void_and_baseline() {
         cfg.scenario_id = Some(59); // EvadeAndEscape
         let mut e_ev = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 607);
         e_ev.tick = 15 * TICK_RATE_HZ as u64;
+        // Move player +8u along flee_bearing so `rev 7` live-exact `escaped_proj >= 6.0` is met
+        e_ev.player.x = e_ev.start_x + e_ev.goal.flee_dx * 8.0;
+        e_ev.player.z = e_ev.start_z + e_ev.goal.flee_dz * 8.0;
         for m in &mut e_ev.mobs {
             m.x = e_ev.player.x + 25.0;
             m.z = e_ev.player.z;
@@ -2717,5 +2722,218 @@ fn truth_gate_rev6_parity_horizon_void_and_baseline() {
         let o = e.observe();
         let m = e.action_mask();
         assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EatHealMeat);
+    }
+}
+
+#[test]
+fn truth_gate_rev7_live_parity_fixes() {
+    let bank = test_bank();
+    println!(
+        "REV7_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+    assert_eq!(
+        obs_schema_hash(),
+        0x979c26400f3bd3f6,
+        "rev7: OBS_SCHEMA_HASH MUST remain frozen at combat_v1 (0x979c26400f3bd3f6)!"
+    );
+    assert_eq!(SIM_SEMANTICS_REV, 7);
+
+    // (a) Knight retroactive `2.0s` (`60t`) hit recovery during `ShouldDodge` (`in_atk_cd()`)
+    //     + `walk_cycle_tick` reset on entering `Walk`/`Run` + `MobState::Walk` on `RunAway`!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Knight as u32);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 701);
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+        e.mobs[0].x = 2.0;
+        e.mobs[0].z = 0.0;
+        e.mobs[0].target = MobTarget::Player;
+        e.mobs[0].battlecry_cd = 99.0;
+        e.mobs[0].set_atk_cd(0.0);
+        e.mobs[0].enter_state(MobState::Idle, 0);
+        // Hit #1 at tick 10 while OFF cooldown -> flinches into Hit, records `last_hit_tick = 10`
+        e.tick = 10;
+        let _ = e.mobs[0].take_hit_at(
+            e.tick, 27.2, true, false, false, 0.0, 0.0, 1.0, &e.arena, &mut e.hazards, &mut e.rng,
+        );
+        assert_eq!(e.mobs[0].state, MobState::Hit);
+        assert_eq!(e.mobs[0].last_hit_tick, Some(10));
+        // Advance 35 ticks (`1.17s` > 0.75s normal recovery, < 2.0s dodge recovery) and enter cooldown RunAway!
+        e.mobs[0].enter_state(MobState::Idle, 0);
+        e.mobs[0].set_atk_cd(1.8);
+        for _ in 0..35 {
+            e.step_single_tick();
+        }
+        assert_eq!(
+            e.mobs[0].state,
+            MobState::Walk,
+            "rev7: Knight cooldown RunAway MUST use MobState::Walk (not Run)!"
+        );
+        // Hit #2 at ~45 ticks (`35t` after Hit #1 < `60t` retroactive 2.0s dodge recovery!): MUST NOT flinch!
+        let st_before = e.mobs[0].state;
+        let _ = e.mobs[0].take_hit_at(
+            e.tick, 27.2, true, false, false, 0.0, 0.0, 1.0, &e.arena, &mut e.hazards, &mut e.rng,
+        );
+        assert_eq!(
+            e.mobs[0].state, st_before,
+            "rev7: Knight in ShouldDodge MUST retroactively enforce 2.0s (60t) super-armor from prior hit!"
+        );
+        // Advance 30 more ticks (total `65t >= 60t` since Hit #1) -> Hit #3 MUST flinch!
+        for _ in 0..30 {
+            e.step_single_tick();
+        }
+        e.mobs[0].set_atk_cd(1.5);
+        let _ = e.mobs[0].take_hit_at(
+            e.tick, 27.2, true, false, false, 0.0, 0.0, 1.0, &e.arena, &mut e.hazards, &mut e.rng,
+        );
+        assert_eq!(
+            e.mobs[0].state,
+            MobState::Hit,
+            "rev7: Knight MUST flinch once >= 60t (2.0s) elapsed since prior hit!"
+        );
+    }
+
+    // (b) Home-leash `KeepTarget` + idle walk-back (`Tallbird = 32u`, Clockworks `= 40u`)
+    //     + `MonkeyNightmare.max_chase_dist == 40.0`!
+    {
+        assert_eq!(SpeciesId::Tallbird.spec().home_leash_dist, 32.0);
+        assert_eq!(SpeciesId::Knight.spec().home_leash_dist, 40.0);
+        assert_eq!(SpeciesId::Bishop.spec().home_leash_dist, 40.0);
+        assert_eq!(SpeciesId::Rook.spec().home_leash_dist, 40.0);
+        assert_eq!(SpeciesId::KnightNightmare.spec().home_leash_dist, 40.0);
+        assert_eq!(SpeciesId::BishopNightmare.spec().home_leash_dist, 40.0);
+        assert_eq!(SpeciesId::RookNightmare.spec().home_leash_dist, 40.0);
+        assert_eq!(SpeciesId::MonkeyNightmare.spec().max_chase_dist, 40.0);
+
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Tallbird as u32);
+        let mut et = CombatEnv::new(Arc::clone(&bank), cfg, 702);
+        et.mobs[0].home_x = -20.0;
+        et.mobs[0].home_z = 0.0;
+        et.mobs[0].x = 13.0; // `33.0u` from home (`> 32.0u` nest leash!)
+        et.mobs[0].z = 0.0;
+        et.player.x = 16.0; // only 3u from tallbird (`dist(mob,player)` is tiny, only home leash triggers!)
+        et.player.z = 0.0;
+        et.mobs[0].target = MobTarget::Player;
+        et.mobs[0].enter_state(MobState::Idle, 0);
+        et.step_single_tick();
+        assert_eq!(
+            et.mobs[0].target,
+            MobTarget::None,
+            "rev7: Tallbird > 32u from home MUST drop target via KeepTarget home leash!"
+        );
+        let x0 = et.mobs[0].x;
+        for _ in 0..10 {
+            et.step_single_tick();
+        }
+        assert!(
+            et.mobs[0].x < x0 - 1.0 && et.mobs[0].state == MobState::Walk,
+            "rev7: Leashed idle Tallbird MUST walk back toward home nest (x: {x0:.2} -> {:.2})!",
+            et.mobs[0].x
+        );
+    }
+
+    // (c) `EvadeAndEscape` triple fix:
+    //     1. Uniform compass `flee_bearing` sampling on open fields (NOT `+x`-only!)
+    //     2. Projected dense escape reward along `(flee_dx, flee_dz)`
+    //     3. Live-exact escape gate (NO premature escape while MonkeyNightmare pursues <= 22u!)
+    {
+        let mut distinct_bearings = std::collections::HashSet::new();
+        for seed in 1..=30u64 {
+            let mut cfg = SimConfig::default();
+            cfg.arena_index = Some(0); // Open field where all 16 rays tie at 1.0!
+            cfg.scenario_id = Some(59);
+            let e = CombatEnv::new(Arc::clone(&bank), cfg, seed);
+            let key = ((e.goal.flee_dx * 100.0).round() as i32, (e.goal.flee_dz * 100.0).round() as i32);
+            distinct_bearings.insert(key);
+        }
+        assert!(
+            distinct_bearings.len() >= 8,
+            "rev7 P0-E1: open-field evade_ruins MUST sample diverse 16-compass bearings (got {} distinct)!",
+            distinct_bearings.len()
+        );
+
+        // Projected escape reward: moving ALONG flee_bearing pays > moving OPPOSITE flee_bearing!
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(59);
+        let mut e_fwd = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 703);
+        e_fwd.goal.flee_dx = -1.0;
+        e_fwd.goal.flee_dz = 0.0;
+        e_fwd.player.x = 0.0;
+        e_fwd.player.z = 0.0;
+        e_fwd.start_x = 0.0;
+        e_fwd.start_z = 0.0;
+        for m in &mut e_fwd.mobs {
+            m.x = 18.0;
+            m.z = 0.0;
+        }
+        let mut e_rev = e_fwd.clone();
+        // COMPASS_16[8] = (-1, 0) -> move_dir = 9 (along flee_bearing); COMPASS_16[0] = (+1, 0) -> move_dir = 1 (opposite)
+        let r_fwd = e_fwd.step(PolicyAction::new(9, VerbAction::None)).reward;
+        let r_rev = e_rev.step(PolicyAction::new(1, VerbAction::None)).reward;
+        assert!(
+            r_fwd > r_rev + 0.03,
+            "rev7 P0-E2: moving along flee_bearing ({r_fwd:.4}) MUST outscore moving opposite ({r_rev:.4})!"
+        );
+
+        // No premature escape while MonkeyNightmare actively targets at 10u even if escaped_proj == 20u & t == 15s!
+        let mut e_gate = CombatEnv::new(Arc::clone(&bank), cfg, 704);
+        e_gate.tick = 15 * TICK_RATE_HZ as u64;
+        e_gate.player.x = e_gate.start_x + e_gate.goal.flee_dx * 20.0;
+        e_gate.player.z = e_gate.start_z + e_gate.goal.flee_dz * 20.0;
+        for m in &mut e_gate.mobs {
+            m.x = e_gate.player.x - e_gate.goal.flee_dx * 10.0;
+            m.z = e_gate.player.z - e_gate.goal.flee_dz * 10.0;
+            m.target = MobTarget::Player;
+        }
+        e_gate.step_single_tick();
+        assert!(
+            !e_gate.done,
+            "rev7 P0-E3: EvadeAndEscape MUST NOT escape prematurely while mobs target player within 22u!"
+        );
+        // Once all pursuing mobs are > 22u away (and non-hostile/far > 14u), MUST escape cleanly!
+        for m in &mut e_gate.mobs {
+            m.x = e_gate.player.x - e_gate.goal.flee_dx * 25.0;
+            m.z = e_gate.player.z - e_gate.goal.flee_dz * 25.0;
+        }
+        e_gate.step_single_tick();
+        assert!(
+            e_gate.done && e_gate.outcome == Outcome::Escaped,
+            "rev7 P0-E3: EvadeAndEscape MUST escape cleanly once all pursuers are > 22u away!"
+        );
+    }
+
+    // (d) Live-trial weapon & pack alignment (`sid=60` hound_wave, `sid=62` worm_wave, `sid=49` shadow_pair)!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.randomize = false;
+
+        cfg.scenario_id = Some(60);
+        let e60 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 705);
+        assert_eq!(e60.player.hands, WeaponKind::Axe, "rev7: Val hound_wave MUST start with Axe!");
+        assert!(e60.player.body_durability > 0.0 && e60.player.head_durability == 0.0);
+        assert_eq!(e60.mobs.len(), 4);
+
+        cfg.scenario_id = Some(62);
+        let e62 = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 706);
+        assert_eq!(e62.player.hands, WeaponKind::Axe, "rev7: Val worm_wave MUST start with Axe!");
+        assert!(e62.player.body_durability > 0.0 && e62.player.head_durability == 0.0);
+        assert_eq!(e62.mobs.len(), 3);
+
+        cfg.scenario_id = Some(49);
+        let e49 = CombatEnv::new(Arc::clone(&bank), cfg, 707);
+        assert_eq!(e49.player.hands, WeaponKind::Axe, "rev7: Val shadow_pair MUST start with Axe!");
+        assert_eq!(e49.player.sanity, 0.0);
+        assert!(e49.player.body_durability > 0.0 && e49.player.head_durability == 0.0);
     }
 }

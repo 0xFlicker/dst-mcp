@@ -89,6 +89,10 @@ pub struct Mob {
     pub chase_timer_armed: bool,
     pub hit_recovery_rem: f32,
     pub hitreact_count: u32,
+    /// `rev 7`: exact tick of last hit reaction + monotonic tick counter since last hit reaction
+    /// for dynamic retroactive `KNIGHT_DODGE_HIT_RECOVERY = 2.0s` (`commonstates.lua:106-143`, `knightbrain.lua:68-80`).
+    pub last_hit_tick: Option<u64>,
+    pub ticks_since_last_hit: u32,
     pub retarget_ticks: u32,
     pub walk_cycle_tick: u32,
 
@@ -224,6 +228,8 @@ impl Mob {
             chase_timer_armed: false,
             hit_recovery_rem: 0.0,
             hitreact_count: 0,
+            last_hit_tick: None,
+            ticks_since_last_hit: u32::MAX,
             retarget_ticks: rng.range_u32(((sp.retarget_period * (TICK_RATE_HZ as f32)).round() as u32).max(1)),
             walk_cycle_tick: 0,
             shell_dmg_taken: 0.0,
@@ -648,6 +654,12 @@ impl Mob {
             self.franken_walk_secs = 0.0;
             self.franken_run_speed = 0.8;
         }
+        // `rev 7`: reset frame-gated stutter-step locomotion cycle whenever entering/exiting Walk/Run!
+        let was_moving = matches!(self.state, MobState::Walk | MobState::Run);
+        let now_moving = matches!(next, MobState::Walk | MobState::Run);
+        if was_moving != now_moving {
+            self.walk_cycle_tick = 0;
+        }
         self.state = next;
         self.state_ticks = 0;
         self.state_dur_ticks = dur_ticks;
@@ -962,7 +974,7 @@ impl Mob {
         }
 
         // Hit-reaction / Stunlock / Super-Armor rules (exact Build `768999`!)
-        let can_flinch = self.check_can_flinch();
+        let can_flinch = self.check_can_flinch(cur_tick);
         if can_flinch {
             // Cancel rook run_start/run & increment runcancels (MAX_RUN_CANCELS = 3)
             if matches!(self.species, SpeciesId::Rook | SpeciesId::RookNightmare)
@@ -978,14 +990,14 @@ impl Mob {
             let hit_dur = self.hit_state_ticks();
             self.vx = 0.0;
             self.vz = 0.0;
-            self.update_hit_recovery();
+            self.update_hit_recovery(cur_tick);
             self.enter_state(MobState::Hit, hit_dur);
         }
 
         (actual_dmg, false, share_req)
     }
 
-    fn check_can_flinch(&self) -> bool {
+    fn check_can_flinch(&self, cur_tick: u64) -> bool {
         // CX-20b: `SpiderDropper` `enter` (`DropperEnter`) carries `"busy"` ONLY (NOT attack/moving),
         // so it IS flinch-interruptible!
         if matches!(
@@ -1058,14 +1070,27 @@ impl Mob {
                 }
                 !self.is_busy_tag
             }
-            // Knight: P1-7 (`SGknight.lua:4-9`, `knightbrain.lua:68-80`) always respects `0.75s` / `2.0s`
-            // hit recovery; CX-13 (`SGknight.lua:194-196`): 54f `taunt` adds `"caninterrupt"` at F30!
+            // Knight: `rev 7` (`SGknight.lua:4-9`, `knightbrain.lua:68-80`, `commonstates.lua:106-143`):
+            // Dynamically check `elapsed_ticks < hit_recovery_ticks`, where `ShouldDodge` (`in_atk_cd()`)
+            // raises `hit_recovery` from `0.75s` (23t) to `2.0s` (60t) RETROACTIVELY on prior hits!
+            // CX-13 (`SGknight.lua:194-196`): 54f `taunt` adds `"caninterrupt"` at F30!
             SpeciesId::Knight | SpeciesId::KnightNightmare => {
                 let can_int_taunt = self.state == MobState::Taunt && self.state_ticks >= 30;
                 if self.is_busy_tag && !can_int_taunt {
                     return false;
                 }
-                self.hit_recovery_rem <= 0.0
+                let req_ticks: u64 = if self.in_atk_cd() { 60 } else { 23 };
+                match self.last_hit_tick {
+                    Some(lt) => {
+                        let elapsed = if cur_tick > 0 {
+                            cur_tick.saturating_sub(lt).max(self.ticks_since_last_hit as u64)
+                        } else {
+                            self.ticks_since_last_hit as u64
+                        };
+                        elapsed >= req_ticks
+                    }
+                    None => true,
+                }
             }
             // Frog / Slurtle / Snurtle / Monkey / Bat / Slurper / Unknown: standard 0.75s, max 1
             _ => {
@@ -1077,7 +1102,7 @@ impl Mob {
         }
     }
 
-    fn update_hit_recovery(&mut self) {
+    fn update_hit_recovery(&mut self, cur_tick: u64) {
         let base_delay = if matches!(self.species, SpeciesId::Knight | SpeciesId::KnightNightmare)
             && self.in_atk_cd()
         {
@@ -1091,6 +1116,8 @@ impl Mob {
             self.hitreact_count = 1;
         }
         self.hit_recovery_rem = base_delay;
+        self.last_hit_tick = Some(cur_tick);
+        self.ticks_since_last_hit = 0;
     }
 
     fn hit_state_ticks(&self) -> u32 {
@@ -1152,6 +1179,9 @@ impl Mob {
             if self.hit_recovery_rem <= 0.0 {
                 self.hitreact_count = 0;
             }
+        }
+        if self.last_hit_tick.is_some() {
+            self.ticks_since_last_hit = self.ticks_since_last_hit.saturating_add(1);
         }
         if self.battlecry_cd > 0.0 {
             self.battlecry_cd = (self.battlecry_cd - DT).max(0.0);
@@ -1246,7 +1276,17 @@ impl Mob {
                 };
                 self.retarget_ticks = ((next_s * (TICK_RATE_HZ as f32)).round() as u32).max(1);
                 if self.target == MobTarget::None {
-                    if self.should_passive_aggro(player, d_player, spring_mod) {
+                    let inside_home_leash = if sp.home_leash_dist > 0.0 {
+                        let eff = if sp.spring_scales_chase {
+                            sp.home_leash_dist * spring_mod
+                        } else {
+                            sp.home_leash_dist
+                        };
+                        dist(self.x, self.z, self.home_x, self.home_z) <= eff
+                    } else {
+                        true
+                    };
+                    if inside_home_leash && self.should_passive_aggro(player, d_player, spring_mod) {
                         self.target = MobTarget::Player;
                         self.chase_timer = 0.0;
                         // Bunnyman meat detection calls `ShareTarget(30u, max 5)`!
@@ -1256,6 +1296,35 @@ impl Mob {
                             events.share_aggro_from.push((my_idx, 30.0 * spring_mod, 5));
                         }
                     }
+                }
+            }
+
+            // `rev 7`: `KeepTarget` home-leash check (`tallbird.lua:60-72` 32u * spring_mod;
+            // `clockwork_common.lua:160-175` 40u)! Drops target when mob exceeds leash from `(home_x, home_z)`!
+            if self.target == MobTarget::Player
+                && sp.home_leash_dist > 0.0
+                && !matches!(
+                    self.state,
+                    MobState::Windup
+                        | MobState::Attack
+                        | MobState::AttackRecover
+                        | MobState::RookCharge
+                        | MobState::RookCollide
+                        | MobState::RookSkid
+                )
+            {
+                let eff_leash = if sp.spring_scales_chase {
+                    sp.home_leash_dist * spring_mod
+                } else {
+                    sp.home_leash_dist
+                };
+                if dist(self.x, self.z, self.home_x, self.home_z) > eff_leash {
+                    self.target = MobTarget::None;
+                    self.chase_active = false;
+                    self.chase_timer_armed = false;
+                    self.need_rearm_chase_bc = false;
+                    self.chase_timer = 0.0;
+                    self.fleeing_runaway = false;
                 }
             }
 
@@ -1773,7 +1842,10 @@ impl Mob {
             | SpeciesId::SpiderHider
             | SpeciesId::SpiderSpitter
             | SpeciesId::SpiderDropper => d_player <= 10.0 * spring_mod,
-            SpeciesId::Tallbird => d_player <= 8.0 * spring_mod,
+            SpeciesId::Tallbird => {
+                d_player <= 8.0 * spring_mod
+                    || dist(player.x, player.z, self.home_x, self.home_z) <= 12.0 * spring_mod
+            }
             SpeciesId::Beefalo => self.is_variant_special && d_player <= 5.0, // Mating mood only
             SpeciesId::Werepig => d_player <= 16.0 * spring_mod,
             SpeciesId::Frankenpig => d_player <= 8.0,
@@ -2501,7 +2573,7 @@ impl Mob {
                     self.enter_state(MobState::Walk, 30);
                 }
             } else if d < 10.0 {
-                self.move_away_from(player.x, player.z, sp.walk_speed, arena);
+                self.move_away_from(player.x, player.z, sp.walk_speed, arena, true);
             } else {
                 self.butterfly_wants_move = false;
                 self.butterfly_hover_ticks = 44;
@@ -2512,10 +2584,13 @@ impl Mob {
 
         if self.species == SpeciesId::Snurtle {
             if d < 14.0 {
+                if !matches!(self.state, MobState::Walk | MobState::Run) {
+                    self.walk_cycle_tick = 0;
+                }
                 let spd = self.stutter_speed(sp.walk_speed, true);
-                self.move_away_from(player.x, player.z, spd, arena);
+                self.move_away_from(player.x, player.z, spd, arena, true);
             } else {
-                self.state = MobState::Idle;
+                self.enter_state(MobState::Idle, 0);
             }
             return;
         }
@@ -2535,8 +2610,11 @@ impl Mob {
             if self.panic_fleeing && d < 30.0 {
                 self.chase_active = false;
                 self.chase_timer_armed = false;
+                if !matches!(self.state, MobState::Walk | MobState::Run) {
+                    self.walk_cycle_tick = 0;
+                }
                 let spd = self.stutter_speed(sp.run_speed, false);
-                self.move_away_from(player.x, player.z, spd, arena);
+                self.move_away_from(player.x, player.z, spd, arena, false);
                 return;
             }
             if d >= 30.0 {
@@ -2550,9 +2628,29 @@ impl Mob {
             self.chase_active = false;
             self.chase_timer_armed = false;
             self.need_rearm_chase_bc = false;
-            self.state = MobState::Idle;
             self.franken_walk_secs = 0.0;
             self.franken_run_speed = 0.8;
+            // `rev 7`: Idle walk-back toward `(home_x, home_z)` when leashed species (`Tallbird`, Clockworks)
+            // drop target away from home (`tallbirdbrain.lua` / `clockwork` GoHome)!
+            if sp.home_leash_dist > 0.0 {
+                let d_home = dist(self.x, self.z, self.home_x, self.home_z);
+                if d_home > 1.5 {
+                    if !matches!(self.state, MobState::Walk | MobState::Run) {
+                        self.walk_cycle_tick = 0;
+                    }
+                    let mut spd = self.stutter_speed(sp.walk_speed, true);
+                    if !self.species.ignores_web_creep() && arena.is_on_web(self.x, self.z) {
+                        spd *= WILSON_WEB_MULT;
+                    }
+                    self.move_toward(self.home_x, self.home_z, spd, arena, self.species.is_ghost_physics());
+                    self.state = MobState::Walk;
+                    return;
+                }
+            }
+            if matches!(self.state, MobState::Walk | MobState::Run) {
+                self.walk_cycle_tick = 0;
+            }
+            self.state = MobState::Idle;
             return;
         }
 
@@ -2596,9 +2694,12 @@ impl Mob {
                     self.fleeing_runaway = true;
                     self.chase_active = false;
                     self.chase_timer_armed = false;
+                    if !matches!(self.state, MobState::Walk | MobState::Run) {
+                        self.walk_cycle_tick = 0;
+                    }
                     let raw_spd = if use_walk { sp.walk_speed } else { sp.run_speed };
                     let spd = self.stutter_speed(raw_spd, use_walk);
-                    self.move_away_from(player.x, player.z, spd, arena);
+                    self.move_away_from(player.x, player.z, spd, arena, use_walk);
                     return;
                 }
                 self.fleeing_runaway = false;
@@ -2648,7 +2749,7 @@ impl Mob {
                 self.fleeing_runaway = true;
                 self.chase_active = false;
                 self.chase_timer_armed = false;
-                self.move_away_from(player.x, player.z, sp.walk_speed, arena);
+                self.move_away_from(player.x, player.z, sp.walk_speed, arena, true);
                 return;
             }
             self.fleeing_runaway = false;
@@ -2729,6 +2830,9 @@ impl Mob {
                 self.species,
                 SpeciesId::Bishop | SpeciesId::BishopNightmare | SpeciesId::Knight | SpeciesId::KnightNightmare | SpeciesId::Rook | SpeciesId::RookNightmare | SpeciesId::Slurtle | SpeciesId::Tallbird
             );
+            if !matches!(self.state, MobState::Walk | MobState::Run) {
+                self.walk_cycle_tick = 0;
+            }
             let raw_spd = if use_walk { sp.walk_speed } else { sp.run_speed };
             let mut spd = self.stutter_speed(raw_spd, use_walk);
             // Web slow applies ONLY to mobs with `triggerscreep = true`!
@@ -2738,6 +2842,9 @@ impl Mob {
             self.move_toward(player.x, player.z, spd, arena, self.species.is_ghost_physics());
             self.state = if use_walk { MobState::Walk } else { MobState::Run };
         } else {
+            if matches!(self.state, MobState::Walk | MobState::Run) {
+                self.walk_cycle_tick = 0;
+            }
             self.face_point(player.x, player.z);
             self.state = MobState::Idle;
         }
@@ -2805,7 +2912,7 @@ impl Mob {
         }
     }
 
-    fn move_away_from(&mut self, fx: f32, fz: f32, speed: f32, arena: &ArenaState) {
+    fn move_away_from(&mut self, fx: f32, fz: f32, speed: f32, arena: &ArenaState, use_walk: bool) {
         let dx = self.x - fx;
         let dz = self.z - fz;
         let d = dx.hypot(dz);
@@ -2825,7 +2932,7 @@ impl Mob {
             self.x = rx;
             self.z = rz;
         }
-        self.state = MobState::Run;
+        self.state = if use_walk { MobState::Walk } else { MobState::Run };
     }
 }
 

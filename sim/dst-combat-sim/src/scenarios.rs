@@ -312,6 +312,7 @@ fn place_offset_passable(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EarlyWeaponMode {
     AnyMelee,
+    AxeBias,
     TwoAxes,
 }
 
@@ -342,6 +343,21 @@ fn apply_early_trial_kit(
             kit.axe_uses = AXE_USES;
             kit.spare_axes = 1;
         }
+        EarlyWeaponMode::AxeBias => match rng.range_u32(5) {
+            0 | 1 | 2 => {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = rng.range_f32(85.0, AXE_USES);
+            }
+            3 => {
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = rng.range_f32(90.0, SPEAR_USES);
+            }
+            _ => {
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = rng.range_f32(0.55, 1.0);
+            }
+        },
         EarlyWeaponMode::AnyMelee => match rng.range_u32(3) {
             0 => {
                 kit.initial_hands = WeaponKind::Axe;
@@ -921,11 +937,11 @@ pub fn build_scenario(
             goal.max_ticks = 260 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 49: `shadow_pair` (`SCEN-04`: `sanity = 0.0`, `Axe + single armorwood` on Val & 60% train; same-species pairs on `SCEN-08` train!)
+        // 49: `shadow_pair` (`SCEN-04`: `sanity = 0.0`, `Axe + single armorwood` on Val & high train mix; same-species pairs on `SCEN-08` train!)
         49 => {
             kit.sanity = 0.0;
             if stage23_early_trial {
-                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AxeBias, false, false, false);
             } else if cfg.randomize {
                 kit.head_pct = 1.0;
                 kit.body_pct = 1.0;
@@ -1235,20 +1251,28 @@ pub fn build_scenario(
             goal.escape_target_dist = 16.0;
             goal.max_ticks = 45 * TICK_RATE_HZ;
             let ((px, pz), _) = pick_player_and_mob_spots(&arena, 1, 5.0, 10.0, rng);
-            // Pick the longest open compass ray as the valid escape exit bearing!
+            // `rev 7` (P0-E1): sample UNIFORMLY among all compass rays within `0.05` of `best_clr`
+            // (fixes `+x`-only collapse on open fields where all 16 rays tie at `1.0`!).
             let rays = arena.compute_rays16(px, pz, 12.0, true, &[]);
-            let mut best_i = 0usize;
             let mut best_clr = -1.0f32;
-            for (i, r) in rays.iter().enumerate() {
+            for r in rays.iter() {
                 if r[0] > best_clr {
                     best_clr = r[0];
-                    best_i = i;
                 }
             }
+            let mut cands = [0usize; 16];
+            let mut cand_n = 0usize;
+            for (i, r) in rays.iter().enumerate() {
+                if r[0] >= best_clr - 0.05 {
+                    cands[cand_n] = i;
+                    cand_n += 1;
+                }
+            }
+            let best_i = if cand_n > 0 { cands[rng.range_usize(cand_n)] } else { 0 };
             let (fdx, fdz) = crate::latency::COMPASS_16[best_i];
             goal.flee_dx = fdx;
             goal.flee_dz = fdz;
-            goal.escape_target_dist = (best_clr * RAY_MAX_DIST - 2.5).clamp(11.0, 17.0);
+            goal.escape_target_dist = (rays[best_i][0] * RAY_MAX_DIST - 2.5).clamp(11.0, 17.0);
             // Pursuing pack behind/flanking Wilson (opposite flee bearing, `6.5..10u`):
             // Surface live variant matches `server-operations.mjs:46` (`bishop_nightmare + rook_nightmare + 2x monkey_nightmare`).
             let sp_slice: &[SpeciesId] = if evade_ruins_cave_variant {
@@ -1278,27 +1302,30 @@ pub fn build_scenario(
             (px, pz)
         }
         // --- Stage 3: Waves & Dense Ruins Clutter ---
-        // 60: Hound wave (4 total: `SCEN-05` simultaneous `2x hound + fire + ice` single-armor no-heal on Val & 60% train; staggered survival on 40% train!)
+        // 60: Hound wave (4 total: `rev 7` / `SCEN-05` live-exact `Axe + single armorwood` simultaneous
+        //     `2x hound + fire + ice` on Val & ~70% train; staggered survival on ~30% train!)
         60 => {
-            let simultaneous = !cfg.randomize || stage23_early_trial;
-            if stage23_early_trial {
-                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
-            } else if cfg.randomize {
+            let simultaneous = !cfg.randomize || stage23_early_trial || rng.chance(0.25);
+            if !cfg.randomize {
+                // Exact live `hound_wave`: simultaneous `2x hound + firehound + icehound`, Axe + single armorwood, no heal!
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.spear_uses = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+                kit.trailmix_cnt = 0;
+                goal.heal_allowed = false;
+                goal.max_ticks = 200 * TICK_RATE_HZ;
+            } else if simultaneous {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AxeBias, false, false, false);
+                goal.max_ticks = 200 * TICK_RATE_HZ;
+            } else {
                 kit.head_pct = 1.0;
                 kit.body_pct = 1.0;
                 kit.initial_hands = WeaponKind::Spear;
                 kit.spear_uses = SPEAR_USES;
                 kit.trailmix_cnt = 2;
                 goal.heal_allowed = true;
-            } else {
-                // Exact live `hound_wave`: simultaneous `2x hound + firehound + icehound`, single armorwood, no heal!
-                kit.initial_hands = WeaponKind::Spear;
-                kit.spear_uses = SPEAR_USES;
-                kit.axe_uses = 0.0;
-                kit.body_pct = 1.0;
-                kit.head_pct = 0.0;
-                kit.trailmix_cnt = 0;
-                goal.heal_allowed = false;
             }
             if simultaneous {
                 let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 4, 8.0, 14.0, rng);
@@ -1342,12 +1369,24 @@ pub fn build_scenario(
             goal.max_ticks = 180 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 62: Depthworm wave (`SCEN-05`: simultaneous `3x worm` single-armor no-heal on Val & 60% train; staggered `2x worm` survival on 40% train!)
+        // 62: Depthworm wave (`rev 7` / `SCEN-05`: live-exact `Axe + single armorwood` simultaneous `3x worm`
+        //     on Val & ~70% train so GRU learns strict focus-fire; staggered `2x worm` survival on ~30% train!)
         62 => {
-            let simultaneous_3 = !cfg.randomize || stage23_early_trial;
-            if stage23_early_trial {
-                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
-            } else if cfg.randomize {
+            let simultaneous_3 = !cfg.randomize || stage23_early_trial || rng.chance(0.25);
+            if !cfg.randomize {
+                // Exact live `worm_wave`: simultaneous `3x worm`, Axe (100 uses + spare if needed in train) + single armorwood, no heal!
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.has_hambat = false;
+                kit.hambat_freshness = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+                kit.spare_hats = 0;
+                kit.trailmix_cnt = 0;
+                goal.heal_allowed = false;
+            } else if simultaneous_3 {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AxeBias, false, false, false);
+            } else {
                 kit.head_pct = 1.0;
                 kit.body_pct = 1.0;
                 kit.spare_hats = 1;
@@ -1356,17 +1395,6 @@ pub fn build_scenario(
                 kit.hambat_freshness = 0.90;
                 kit.trailmix_cnt = 2;
                 goal.heal_allowed = true;
-            } else {
-                // Exact live `worm_wave`: simultaneous `3x worm`, single armorwood, no heal!
-                kit.initial_hands = WeaponKind::Hambat;
-                kit.has_hambat = true;
-                kit.hambat_freshness = 0.90;
-                kit.axe_uses = 0.0;
-                kit.body_pct = 1.0;
-                kit.head_pct = 0.0;
-                kit.spare_hats = 0;
-                kit.trailmix_cnt = 0;
-                goal.heal_allowed = false;
             }
             if simultaneous_3 {
                 let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 8.0, 14.0, rng);
@@ -1512,24 +1540,31 @@ pub fn build_scenario(
             goal.max_ticks = 45 * TICK_RATE_HZ;
             let ((px, pz), _) = pick_player_and_mob_spots(&arena, 1, 5.0, 10.0, rng);
             let rays = arena.compute_rays16(px, pz, 12.0, true, &[]);
-            let mut best_i = 0usize;
             let mut best_clr = -1.0f32;
-            for (i, r) in rays.iter().enumerate() {
+            for r in rays.iter() {
                 if r[0] > best_clr {
                     best_clr = r[0];
-                    best_i = i;
                 }
             }
+            let mut cands = [0usize; 16];
+            let mut cand_n = 0usize;
+            for (i, r) in rays.iter().enumerate() {
+                if r[0] >= best_clr - 0.05 {
+                    cands[cand_n] = i;
+                    cand_n += 1;
+                }
+            }
+            let best_i = if cand_n > 0 { cands[rng.range_usize(cand_n)] } else { 0 };
             let (fdx, fdz) = crate::latency::COMPASS_16[best_i];
             goal.flee_dx = fdx;
             goal.flee_dz = fdz;
-            goal.escape_target_dist = (best_clr * RAY_MAX_DIST - 2.5).clamp(11.0, 17.0);
+            goal.escape_target_dist = (rays[best_i][0] * RAY_MAX_DIST - 2.5).clamp(11.0, 17.0);
             let sp_list = [
                 SpeciesId::BishopNightmare,
                 SpeciesId::RookNightmare,
                 SpeciesId::MonkeyNightmare,
                 SpeciesId::MonkeyNightmare,
-                SpeciesId::Nightmarebeak,
+                SpeciesId::CrawlingNightmare,
                 SpeciesId::Slurper,
             ];
             for (k, &sp) in sp_list.iter().enumerate() {

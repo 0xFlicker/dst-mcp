@@ -356,6 +356,8 @@ impl CombatEnv {
             mix(((m.chase_active as u64) << 8) | ((m.need_rearm_chase_bc as u64) << 4) | (m.bt_visit_ticks as u64));
             mix(m.battlecry_cd.to_bits() as u64);
             mix(m.sleeper_testperiod.to_bits() as u64);
+            mix(m.ticks_since_last_hit as u64);
+            mix(m.walk_cycle_tick as u64);
         }
         mix(self.hazards.projectiles.len() as u64);
         mix(self.hazards.bishop_reticles.len() as u64);
@@ -413,7 +415,12 @@ impl CombatEnv {
         let prev_hp = self.player.hp;
         let prev_dmg_taken = self.player.total_dmg_taken;
         let prev_kills = self.kills;
-        let prev_escape_d = dist(self.player.x, self.player.z, self.start_x, self.start_z);
+        let prev_escape_d = if self.goal.has_flee_bearing {
+            (self.player.x - self.start_x) * self.goal.flee_dx
+                + (self.player.z - self.start_z) * self.goal.flee_dz
+        } else {
+            dist(self.player.x, self.player.z, self.start_x, self.start_z)
+        };
         self.step_player_dmg_dealt = 0.0;
 
         self.latency.push(self.tick, action, &mut self.rng);
@@ -450,7 +457,12 @@ impl CombatEnv {
             dense += 0.012 * hp_heal;
         }
         if self.goal.mode == GoalMode::EvadeAndEscape {
-            let cur_escape_d = dist(self.player.x, self.player.z, self.start_x, self.start_z);
+            let cur_escape_d = if self.goal.has_flee_bearing {
+                (self.player.x - self.start_x) * self.goal.flee_dx
+                    + (self.player.z - self.start_z) * self.goal.flee_dz
+            } else {
+                dist(self.player.x, self.player.z, self.start_x, self.start_z)
+            };
             let delta = (cur_escape_d - prev_escape_d).clamp(-2.0, 2.0);
             dense += 0.04 * delta;
         }
@@ -2130,14 +2142,11 @@ impl CombatEnv {
                 }
             }
             GoalMode::EvadeAndEscape => {
-                let nearest_awake = self
-                    .mobs
-                    .iter()
-                    .filter(|m| m.alive() && !m.is_sleeping_tag)
-                    .map(|m| dist(self.player.x, self.player.z, m.x, m.z))
-                    .fold(f32::INFINITY, f32::min);
+                // `rev 7` (`#213`/`#214`): live-exact escape gate matching `modmain.lua` & `serve.py` —
+                // NO premature `escaped_proj` or `12s` shortcuts while mobs actively pursue within `22u`!
                 let any_close_targeting = self.mobs.iter().any(|m| {
                     m.alive()
+                        && !m.is_sleeping_tag
                         && m.targeting_player()
                         && dist(self.player.x, self.player.z, m.x, m.z) <= 22.0
                 });
@@ -2153,11 +2162,11 @@ impl CombatEnv {
                 } else {
                     dist(self.player.x, self.player.z, self.start_x, self.start_z)
                 };
-                let escaped_cleanly = (!any_close_targeting
+                let bearing_ok = !self.goal.has_flee_bearing || escaped_proj >= 6.0;
+                let escaped_cleanly = !any_close_targeting
                     && !any_close_hostile
-                    && self.tick >= TICK_RATE_HZ as u64)
-                    || (escaped_proj >= self.goal.escape_target_dist && nearest_awake >= 6.0)
-                    || (self.tick >= 12 * TICK_RATE_HZ as u64 && nearest_awake >= 14.0);
+                    && bearing_ok
+                    && self.tick >= TICK_RATE_HZ as u64;
                 if !self.player.is_electrocuted_or_frozen()
                     && !self.player.slurper_on_head
                     && no_imminent_hazard

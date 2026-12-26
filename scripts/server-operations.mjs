@@ -228,7 +228,12 @@ local function suitable(x, z)
   end
   for _, entity in ipairs(TheSim:FindEntities(x, 0, z, 86)) do
     if entity ~= p and not entity:HasTag("isdead")
-      and (entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity:HasTag("monster") or entity:HasTag("hostile")) then return false end
+      and (entity.prefab == "beefalo" or entity.prefab == "tallbird"
+        or entity.prefab == "beehive" or entity.prefab == "wasphive"
+        or entity.prefab == "bee" or entity.prefab == "killerbee"
+        or entity.prefab == "pond" or entity.prefab == "pond_mos" or entity.prefab == "frog"
+        or entity.prefab == "spiderden" or entity.prefab == "spiderden_2" or entity.prefab == "spiderden_3"
+        or entity:HasTag("hive") or entity:HasTag("monster") or entity:HasTag("hostile")) then return false end
   end
   return true
 end

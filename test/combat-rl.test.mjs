@@ -224,6 +224,9 @@ local h_horn = make_ent(4003, "ruinsnightmare_horn_attack", -3.0, 1.0, {tags = {
 local h_spit = make_ent(4004, "spitter_spit", 4.0, 2.0, {tags = {"FX"}})
 local h_poop = make_ent(4005, "monkeyprojectile", -2.0, 2.0, {tags = {"FX"}})
 local h_fire = make_ent(4006, "houndfire", 3.5, -2.5, {tags = {"FX", "fire"}, light_r = 3.0})
+local h_fire_child = make_ent(4012, "fire", 3.5, -2.5, {tags = {"FX", "fire"}, light_r = 3.0})
+h_fire_child.entity.GetParent = function() return h_fire end -- Child "fire" FX on houndfire MUST be deduplicated (0.20.4)!
+local h_fire_standalone = make_ent(4013, "fire", -3.5, -2.5, {tags = {"FX", "fire"}, light_r = 3.0}) -- Standalone fire MUST remain!
 local h_den = make_ent(4007, "spiderden_2", 9.0, 6.0, {tags = {"structure"}})
 local h_dropperweb = make_ent(4010, "dropperweb", 4.5, -4.5, {tags = {"structure"}})
 local h_hat_drop = make_ent(4008, "footballhat", 1.0, -1.0, {tags = {"_inventoryitem"}})
@@ -234,7 +237,7 @@ local o_pillar = make_ent(4009, "pillar_ruins", 2.7, 0.0, {tags = {"blocker"}, p
 
 local world_ents = {player_ent, e_franken, e_monkey_nm, e_monkey_norm, e_bunny, e_rook, e_knight_stun, e_frog, e_worm, e_slurtle, e_icehound, e_werepig, e_mermguard, e_spring_bee, e_mating_beef, e_ag, e_far,
     e_beehive, e_robin, e_ambient_bfly, e_ambient_bee,
-    h_b_tgt, h_b_blast, h_horn, h_spit, h_poop, h_fire, h_den, h_dropperweb, h_hat_drop, h_stolen_pierogi, o_pillar}
+    h_b_tgt, h_b_blast, h_horn, h_spit, h_poop, h_fire, h_fire_child, h_fire_standalone, h_den, h_dropperweb, h_hat_drop, h_stolen_pierogi, o_pillar}
 local ents_by_guid = {}
 for _, e in ipairs(world_ents) do ents_by_guid[e.GUID] = e end
 
@@ -292,11 +295,11 @@ local G = {
     SendRPCToServer = noop,
     OnNetworkDisconnect = noop,
     TheGlobalInstance = {
-        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        components = {updatelooper = {AddOnUpdateFn = function(_, fn) combat_update_fn = fn end, RemoveOnUpdateFn = noop}},
         DoStaticPeriodicTask = function(_, period, fn)
             local handle = {Cancel = function() end}
             if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
-            elseif math.abs(period - 0.1) < 0.01 and crl_task == nil and last_exchange_obs ~= nil then crl_task = fn end
+            elseif math.abs(period - 0.1) < 0.01 and crl_task == nil and last_exchange_obs ~= nil then crl_task = fn; crl_period = period end
             return handle
         end,
         DoStaticTaskInTime = noop,
@@ -318,7 +321,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.20.3", "Expected adapter version 0.20.3")
+assert(last_exchange_obs.observation.adapter.version == "0.20.4", "Expected adapter version 0.20.4")
 local has_cap = false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -355,6 +358,7 @@ crl_task()
 
 TEST_RESULT = jsonenv.encode_compliant({
     adapter_version = last_exchange_obs.observation.adapter.version,
+    crl_period = crl_period,
     frame1 = crl_frames[1],
     frame2 = crl_frames[2],
     frame3 = crl_frames[3],
@@ -363,7 +367,8 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.20.3');
+  assert.equal(out.adapter_version, '0.20.4');
+  assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
   assert.equal(f1.schema_version, 'combat_v1');
@@ -440,9 +445,11 @@ TEST_RESULT = jsonenv.encode_compliant({
   // Hazards: whitelisted FX + fire + dropped gear + web zones (cap 12; ROOK_CHARGE_LANE derived by dataset.py/viewer)!
   assert.ok(f1.hazards.length <= 12);
   const hazByPrefab = Object.fromEntries(f1.hazards.map(h => [h.prefab, h]));
-  for (const required of ['bishop_targeting_fx', 'bishop_charge2_fx', 'ruinsnightmare_horn_attack', 'spitter_spit', 'monkeyprojectile', 'houndfire', 'footballhat', 'dropperweb']) {
+  for (const required of ['bishop_targeting_fx', 'bishop_charge2_fx', 'ruinsnightmare_horn_attack', 'spitter_spit', 'monkeyprojectile', 'houndfire', 'fire', 'footballhat', 'dropperweb']) {
     assert.ok(hazByPrefab[required], `Missing required combat_v1 hazard: ${required}`);
   }
+  assert.ok(!f1.hazards.some(h => h.id === '4012'), '0.20.4: child "fire" FX parented to houndfire MUST be deduplicated');
+  assert.ok(f1.hazards.some(h => h.id === '4013' && h.prefab === 'fire'), '0.20.4: standalone "fire" without houndfire parent MUST be preserved');
   assert.equal(hazByPrefab.bishop_charge2_fx.is_light_source, true, 'bishop_charge2_fx must emit is_light_source=true');
   assert.equal(hazByPrefab.dropperweb.r, 2.5, 'dropperweb must emit r=2.5');
   assert.equal(hazByPrefab.dropperweb.is_destructible, false, 'dropperweb must emit is_destructible=false');
@@ -740,7 +747,7 @@ local G = {
     end,
     OnNetworkDisconnect = noop,
     TheGlobalInstance = {
-        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        components = {updatelooper = {AddOnUpdateFn = function(_, fn) combat_update_fn = fn end, RemoveOnUpdateFn = noop}},
         DoStaticPeriodicTask = function(_, period, fn)
             local handle = {Cancel = function() end}
             if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
@@ -1451,8 +1458,9 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     assert.equal(cwArm.args.timeout_seconds, 240);
     assert.equal(cwRes.outcome, 'low_damage_win');
 
-    // 3) frankenpig_house with backend='rl': hammer house -> equip spear -> arm dst_combat_mode engage_target on released frankenpig -> low_damage_win!
+    // 3) frankenpig_house with backend='rl': set combat_backend='rl' BEFORE dst_work -> hammer house -> equip spear -> arm dst_combat_mode engage_target -> low_damage_win!
     let housePhase = 0;
+    let fpBackend = 'legacy';
     const fpBase = {
       ...base,
       world: { day: 1, phase: 'day' },
@@ -1476,20 +1484,21 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
         fpCalls.push({ name, args });
         if (name === 'dst_observe') {
           let obs;
-          if (housePhase === 0) obs = { ...base, world: { day: 1, phase: 'day' }, mobs: [] }; // baseline verifyLoadout (axe/armorwood)
-          else if (housePhase === 1) obs = fpBase; // hammer house
-          else if (housePhase === 2) obs = { ...fpBase, targets: [], mobs: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true, attackable: true, distance: 3 }] }; // equip spear
+          if (housePhase === 0) obs = { ...base, world: { day: 1, phase: 'day' }, mobs: [], combat_rl: { active: false, backend: fpBackend } }; // baseline verifyLoadout (axe/armorwood)
+          else if (housePhase === 1) obs = { ...fpBase, combat_rl: { active: false, backend: fpBackend } }; // hammer house
+          else if (housePhase === 2) obs = { ...fpBase, targets: [], mobs: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true, attackable: true, distance: 3 }], combat_rl: { active: false, backend: fpBackend } }; // equip spear
           else if (housePhase === 3) obs = {
             ...fpBase, targets: [],
             inventory: { ...fpBase.inventory, equipped: { hands: { prefab: 'spear', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } } },
             mobs: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true, attackable: true, distance: 3 }],
+            combat_rl: { active: false, backend: fpBackend },
           }; // arm combat_rl
           else obs = {
             ...fpBase, targets: [],
             inventory: { ...fpBase.inventory, equipped: { hands: { prefab: 'spear', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } } },
             mobs: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true, dead: true, distance: 3 }],
             combat_rl: {
-              active: false,
+              active: false, backend: fpBackend,
               last_receipt: {
                 activation_id: 'rl-fp-1', outcome: 'cleared', handoff_reason: 'targets_eliminated',
                 kills_observed: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true }], damage_taken: 0,
@@ -1510,8 +1519,9 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
           return { isError: false, structuredContent: { action: { id: 'act-spear', status: 'succeeded', result: { equipped: 'hands' } } } };
         }
         if (name === 'dst_combat_mode') {
+          if (args.combat_backend) fpBackend = args.combat_backend;
           if (args.active) housePhase = 4;
-          return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'rl-fp-1' : null, port: args.port ?? 8769 } };
+          return { isError: false, structuredContent: { active: args.active, backend: fpBackend, activation_id: args.active ? 'rl-fp-1' : null, port: args.port ?? 8769 } };
         }
         return { isError: false, structuredContent: {} };
       },
@@ -1521,6 +1531,9 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
       server: fpServer, client: fpClient, onProgress: () => {}, checkPolicyHealth: mockPolicyHealth,
     });
     const fpRes = await fpTrial.attempt('frankenpig_house', 0, { backend: 'rl', policyPort: 8769 });
+    const fpPreBackendIdx = fpCalls.findIndex(c => c.name === 'dst_combat_mode' && c.args.active === false && c.args.combat_backend === 'rl');
+    const fpWorkIdx = fpCalls.findIndex(c => c.name === 'dst_work' && c.args.target_id === 'h-1');
+    assert.ok(fpPreBackendIdx >= 0 && fpWorkIdx > fpPreBackendIdx, '0.20.4: frankenpig_house RL must switch combat_backend="rl" BEFORE hammering so legacy combat.lua cannot hijack');
     const fpArm = fpCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
     assert.ok(fpCalls.some(c => c.name === 'dst_work' && c.args.target_id === 'h-1'), 'frankenpig_house RL must hammer the house first');
     assert.ok(fpCalls.some(c => c.name === 'dst_equip' && c.args.item_id === 'sp-1'), 'frankenpig_house RL must equip spear before combat');
@@ -1531,6 +1544,67 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     assert.equal(fpArm.args.allow_panflute, true);
     assert.equal(fpArm.args.timeout_seconds, 180);
     assert.equal(fpRes.outcome, 'low_damage_win');
+
+    // 4) 0.20.4: bunnyman_pair (hostile=false even with targeting_player=true) and daytime spiders MUST arm engage_target with explicit target_ids!
+    for (const [scen, mobs] of [
+      ['bunnyman_pair', [
+        { target_id: 'b1', prefab: 'bunnyman', distance: 12, attackable: true, hostile: false, targeting_player: true },
+        { target_id: 'b2', prefab: 'bunnyman', distance: 14, attackable: true, hostile: false, targeting_player: true },
+      ]],
+      ['spiders', [
+        { target_id: 's1', prefab: 'spider', distance: 12, attackable: true, hostile: true, targeting_player: true },
+        { target_id: 's2', prefab: 'spider', distance: 13, attackable: true, hostile: true, targeting_player: true },
+        { target_id: 's3', prefab: 'spider', distance: 14, attackable: true, hostile: true, targeting_player: true },
+      ]],
+    ]) {
+      const mCalls = [];
+      let step = 0;
+      const mServer = new EventEmitter();
+      mServer.request = async ({ op }) => op === 'trial_score'
+        ? { kills: mobs.length, player_kills: mobs.length, hits: 0, damage: 0, healing: 0, player_dead: false }
+        : {};
+      const mClient = {
+        callTool: async ({ name, arguments: args }) => {
+          mCalls.push({ name, args });
+          if (name === 'dst_observe') {
+            step += 1;
+            const obs = step === 1 ? base
+              : step === 2 ? { ...base, mobs }
+              : {
+                  ...base,
+                  mobs: mobs.map(m => ({ ...m, dead: true })),
+                  combat_rl: {
+                    active: false,
+                    last_receipt: {
+                      activation_id: `rl-${scen}`, outcome: 'cleared', handoff_reason: 'targets_eliminated',
+                      kills_observed: mobs.map(m => ({ target_id: m.target_id, prefab: m.prefab })), damage_taken: 0,
+                    },
+                  },
+                };
+            return { isError: false, structuredContent: { connected: true, session: `s-${scen}`, lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+          }
+          if (name === 'dst_combat_mode') {
+            return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? `rl-${scen}` : null, port: args.port ?? 8769 } };
+          }
+          return { isError: false, structuredContent: {} };
+        },
+      };
+      const mTrial = new CombatTrial({
+        manifest: { storage_root: root, run_id: `rl-${scen}`, baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+        server: mServer, client: mClient, onProgress: () => {}, checkPolicyHealth: mockPolicyHealth,
+      });
+      const mRes = await mTrial.attempt(scen, 0, { backend: 'rl', policyPort: 8769 });
+      const mArm = mCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
+      assert.equal(mArm?.args?.mode, 'engage_target', `0.20.4: ${scen} must arm engage_target instead of premature clear_hostiles`);
+      assert.deepEqual(mArm?.args?.target_ids, mobs.map(m => m.target_id));
+      assert.equal(mRes.outcome, 'low_damage_win');
+    }
+
+    // 5) 0.20.4: trial_place_arena excludes beehive/wasphive/bee/killerbee/pond/frog/spiderden/hive within 86u!
+    const arenaLua = operationLua({ id: 'op-arena-1', op: 'trial_place_arena', run_id: 'arena-check' }, { trial: true });
+    for (const token of ['"beehive"', '"wasphive"', '"bee"', '"killerbee"', '"pond"', '"frog"', '"spiderden"', 'HasTag("hive")']) {
+      assert.ok(arenaLua.includes(token), `0.20.4: trial_place_arena must exclude ${token} within 86u`);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1693,7 +1767,7 @@ local G = {
     end,
     OnNetworkDisconnect = noop,
     TheGlobalInstance = {
-        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        components = {updatelooper = {AddOnUpdateFn = function(_, fn) combat_update_fn = fn end, RemoveOnUpdateFn = noop}},
         DoStaticPeriodicTask = function(_, period, fn)
             local handle = {Cancel = function() end}
             if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
@@ -1867,6 +1941,20 @@ crl_task()
 exchange_tick()
 local after_evade_snap = last_exchange_obs.observation.combat_rl
 
+-- 0.20.4: Suppress legacy combat:update() whenever combat_rl.backend == "rl" even with active=false, ambush_armed=false!
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "work-1", intent = "run", keep_defense = true},
+    combat_mode = {active = false, backend = "rl", ambush_armed = false, url = "http://127.0.0.1:8769/act", hz = 10},
+}), true, 200)
+spider_dead = false
+spider_x = 1.5
+clock = clock + 0.2
+if combat_update_fn then combat_update_fn() end
+exchange_tick()
+local legacy_enc_while_rl_backend = last_exchange_obs.observation.local_control
+    and last_exchange_obs.observation.local_control.encounter
+    and last_exchange_obs.observation.local_control.encounter.active == true or false
+
 TEST_RESULT = jsonenv.encode_compliant({
     rpcs = sent_rpcs,
     rpcs_after_pickup = rpcs_after_pickup,
@@ -1885,6 +1973,7 @@ TEST_RESULT = jsonenv.encode_compliant({
     active_after_completed_resync = active_after_completed_resync,
     active_while_elec = active_while_elec,
     after_evade_snap = after_evade_snap,
+    legacy_enc_while_rl_backend = legacy_enc_while_rl_backend,
 })
 `;
 
@@ -1916,6 +2005,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.active_while_elec, true, 'P0-3: electrocution must veto evade_and_escape handoff even when pursuer > 22u');
   assert.equal(out.after_evade_snap.active, false, 'evade_and_escape must hand off once clear of electrocution and pursuers');
   assert.equal(out.after_evade_snap.last_receipt.outcome, 'escaped');
+  assert.equal(out.legacy_enc_while_rl_backend, false, '0.20.4: combat_update() MUST suppress legacy combat:update() whenever combat_rl.backend == "rl"');
 });
 
 test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover & restore disarm, P1-5..8 multiset/health/recovery', async () => {

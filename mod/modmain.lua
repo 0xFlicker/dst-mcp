@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.20.3"
+local adapter_version = "0.20.4"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -3210,10 +3210,12 @@ combat = new_combat({
 })
 combat_update = function()
     local ok, reason = pcall(function()
-        if combat_rl.backend == "rl" and combat_rl.active then return end
-        if combat_rl.backend == "rl" and combat_rl.ambush_armed and not (combat and combat.encounter) then
-            if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
+        if combat_rl.backend == "rl" then
             if combat_rl.active then return end
+            if combat_rl.ambush_armed and not (combat and combat.encounter) then
+                if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
+                if combat_rl.active then return end
+            end
         else
             combat:update()
         end
@@ -6279,7 +6281,10 @@ do
                 local can_see_ent = (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true)
 
                 -- 1) Whitelisted projectile / AoE FX / fires MUST be checked BEFORE generic HasTag("FX") skip!
-                local fx_spec = combat_fx_hazards[pr]
+                -- Deduplicate child "fire" FX spawned by burnable.lua on houndfire so 3 houndfires emit exact 3 tokens (obs.rs:541).
+                local fire_parent = (pr == "fire" and ent.entity and ent.entity.GetParent) and ent.entity:GetParent() or nil
+                local is_houndfire_child = (pr == "fire" and fire_parent ~= nil and fire_parent.prefab == "houndfire")
+                local fx_spec = not is_houndfire_child and combat_fx_hazards[pr] or nil
                 if fx_spec and d2 <= 1024 then
                     local hvx, hvz = update_ent_vel(combat_rl.vel_cache, "h:" .. id_str, ex, ez, t)
                     local active_flag = fx_spec.active
@@ -7724,7 +7729,11 @@ do
         install_rpc_hook()
         if combat_rl.task then combat_rl.task:Cancel(); combat_rl.task = nil end
         if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
-            combat_rl.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / combat_rl.hz, function()
+            -- Exact 10.0 Hz on DST's 30 Hz sim clock: 1/10 (0.10000000000000001) slips onto 4 ticks (8.82 Hz)
+            -- against 3*FRAMES (0.09999999999999999); 2.85*FRAMES (0.095s) wakes on every exact 3rd tick (10.0 Hz).
+            local frames = G.FRAMES or (1 / 30)
+            local tick_period = (combat_rl.hz == 10) and (2.85 * frames) or math.max(frames, (1 / combat_rl.hz) - 0.005)
+            combat_rl.task = G.TheGlobalInstance:DoStaticPeriodicTask(tick_period, function()
                 pcall(combat_rl_tick)
             end)
         end

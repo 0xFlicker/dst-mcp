@@ -486,7 +486,7 @@ export class CombatTrial {
     if (this.roundBackend === 'rl' && state.observation?.combat_rl == null) {
       throw new Error('Combat RL telemetry is missing before restore; refusing live rollback.');
     }
-    const hadCombatRl = Boolean(state.observation.combat_rl?.active || state.observation.combat_rl?.ambush_armed);
+    const hadCombatRl = Boolean(state.observation.combat_rl?.active || state.observation.combat_rl?.ambush_armed || state.observation.combat_rl?.backend === 'rl');
     if (hadCombatRl) {
       const ownedActId = state.observation.combat_rl?.activation_id;
       const scopedActId = ownedActId && (this.roundOwnerIds ?? []).includes(ownedActId)
@@ -661,7 +661,7 @@ export class CombatTrial {
     const build = await buildIdentity();
     const recordingStatus = () => recording ? this.call('dst_record_status').catch(error => ({ error: error.message })) : null;
     const recordingStart = await recordingStatus();
-    const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false, rlReceipt = null, rlActivationId = null;
+    const started = Date.now(), actions = [], ownerIds = []; let state = before, action = null, timedOut = false, failure = null, fixtureReady = false, rlReceipt = null, rlActivationId = null, rlBackendPrepared = false;
     const originalSeq = Math.max(0, ...combatTrace(before.observation).map(row => row.seq));
     const pair = isBeefaloPair(scenario) ? new ObservedBeefaloPair(originalSeq) : null;
     const visibleDeaths = new Map();
@@ -752,6 +752,21 @@ export class CombatTrial {
             const phase = crl?.active ? `combat_rl:${crl.mode ?? 'active'}` : 'combat_rl:pending';
             if (phase !== lastPhase) { this.onProgress({ stage: 'combat', round_id: roundId, phase, health: state.observation.player.health.current }); lastPhase = phase; }
           } else if (scenario === 'frankenpig_house') {
+            if (!rlBackendPrepared) {
+              this.requireUninterrupted();
+              await this.call('dst_combat_mode', {
+                active: false, combat_backend: 'rl', ambush_armed: false,
+                port: policyPort, hz: 10, expected_session: before.session,
+              });
+              rlBackendPrepared = true;
+              await sleep(100);
+              continue;
+            }
+            if (state.observation.combat_rl?.backend !== 'rl') {
+              if (Date.now() - started > 5_000) throw new Error('Combat RL backend did not switch to rl before hammering frankenpig_house.');
+              await sleep(100);
+              continue;
+            }
             const control = state.observation.local_control;
             if (state.active_action || state.autonomy?.owner_id || control?.owner_id || control?.paused
               || (houseFinishedAt && Date.now() - houseFinishedAt < 500)) { await sleep(100); continue; }
@@ -844,8 +859,14 @@ export class CombatTrial {
               }
             }
             const targetIds = observedTargets.map(t => String(t.target_id)).slice(0, 16);
-            const hasNeutralTarget = isBeefaloPair(scenario) || observedTargets.some(t => t.hostile !== true && t.targeting_player !== true);
-            const rlMode = (targetIds.length === 1 || hasNeutralTarget) ? 'engage_target' : 'clear_hostiles';
+            // Neutral, fleeing, or daytime-deaggro/sleeping multi-mob species must arm engage_target with explicit
+            // fixture target_ids so clear_hostiles never hands off early as hostiles_cleared while targets live.
+            const explicitTargetScenarios = new Set(['spiders', 'spider_warrior', 'cave_spiders', 'bunnyman_pair', 'bee_group']);
+            const needsExplicitTargets = targetIds.length === 1
+              || isBeefaloPair(scenario)
+              || explicitTargetScenarios.has(scenario)
+              || observedTargets.some(t => t.hostile !== true);
+            const rlMode = needsExplicitTargets ? 'engage_target' : 'clear_hostiles';
             const rlGoalBase = {
               allow_heal: false, allow_craft: true, allow_panflute: true, preserve_backpack: false, ambush_armed: false,
               timeout_seconds: rlTimeoutSeconds, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
@@ -962,19 +983,20 @@ export class CombatTrial {
       failure = error.message;
       if (error.code === 'mcp_transport_error') this.interrupt({ kind: 'transport_failure', source: 'mcp_transport', reason: error.message });
     }
-    if (rlActivationId && !this.interruption && !this.server.stopping && !this.server.exited) {
+    if ((rlActivationId || rlBackendPrepared) && !this.interruption && !this.server.stopping && !this.server.exited) {
       try {
         // P0-D: Recheck live ownership before cleanup disarm when combat_rl did not already report an inactive handoff,
         // and always scope disarm to our activation_id + session so a replacement activation can never be cancelled.
-        if (!rlReceipt || state.observation?.combat_rl?.active) {
+        if (!rlReceipt || state.observation?.combat_rl?.active || !rlActivationId) {
           state = await this.observe();
           this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds }));
         }
         if (!this.interruption) {
-          if (!disarmedRlIds.includes(rlActivationId)) disarmedRlIds.push(rlActivationId);
+          if (rlActivationId && !disarmedRlIds.includes(rlActivationId)) disarmedRlIds.push(rlActivationId);
           await this.call('dst_combat_mode', {
             active: false, combat_backend: 'legacy', ambush_armed: false,
-            expected_activation_id: rlActivationId, expected_session: before.session,
+            ...(rlActivationId ? { expected_activation_id: rlActivationId } : {}),
+            expected_session: before.session,
           });
         }
       } catch (error) {
