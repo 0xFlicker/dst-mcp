@@ -1189,6 +1189,7 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
   assert.equal(evadeScoreServe.victory, true);
   for (const badEvade of [
     undefined,
+    { pursuing: 0, nearest_awake: 20, projected_displacement: 22, electrocuted_or_frozen: false }, // P0-C: missing pursuing_within_22 must NOT pass via pursuing fallback!
     { pursuing: 2, pursuing_within_22: 2, nearest_awake: 15, projected_displacement: 10, electrocuted_or_frozen: false },
     { pursuing: 1, pursuing_within_22: 1, nearest_awake: 16, projected_displacement: 25, electrocuted_or_frozen: false }, // P0-C: displacement MUST NOT override active pursuit <= 22u!
     { pursuing: 0, pursuing_within_22: 0, nearest_awake: 11, projected_displacement: 22, electrocuted_or_frozen: false },
@@ -1762,14 +1763,16 @@ exchange_tick()
 local active_async_with_live_mob = last_exchange_obs.observation.combat_rl.active
 exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
--- P0-D (Lua side): Scoped disarm_activation_id for a stale activation MUST NOT stop active "rev6-1"!
+-- P0-D (Lua side): Scoped disarm_activation_id for a stale activation MUST NOT stop active "rev6-1" OR mutate backend/allow_*!
 exchange_tick()
 exchange_cb(jsonenv.encode_compliant({
     ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
-    combat_mode = {active = false, backend = "legacy", disarm_activation_id = "stale-other-act"},
+    combat_mode = {active = false, backend = "legacy", allow_heal = false, disarm_activation_id = "stale-other-act"},
 }), true, 200)
 exchange_tick()
-local active_after_wrong_disarm = last_exchange_obs.observation.combat_rl.active
+local snap_after_wrong_disarm = last_exchange_obs.observation.combat_rl
+local active_after_wrong_disarm = snap_after_wrong_disarm.active
+local backend_after_wrong_disarm = snap_after_wrong_disarm.backend
 exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
 -- 2) P0-1 Hazard veto: kill spider while houndfire is at 1.8u (< 3.0u)! Neither local clearance nor pipelined resp.handoff_ready may clear!
@@ -1783,8 +1786,30 @@ exchange_tick()
 local active_under_fire = last_exchange_obs.observation.combat_rl.active
 exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
--- Extinguish houndfire -> P0-B: first clear tick (+0.1s, elapsed=0 < 0.4s) MUST NOT clear even with resp.handoff_ready=true; +0.5s clears cleanly!
+-- Extinguish houndfire -> P0-B: delayed async handoff_ready arriving +0.5s AFTER spider re-enters MUST NOT use stale cached frame!
 fire_active = false
+-- First clear tick sets clear_since = clock, while keeping async callback pending
+local delayed_cb = nil
+local orig_query = G.TheSim.QueryServer
+G.TheSim.QueryServer = function(self, url, cb, method, body)
+    if url:find(":8769/act") then delayed_cb = cb; return end
+    return orig_query(self, url, cb, method, body)
+end
+clock = clock + 0.1
+crl_task()
+-- Now advance +0.5s (would satisfy 0.4s clear_since on stale cached frame!) AND respawn spider live at 8u BEFORE delayed callback fires!
+clock = clock + 0.5
+spider_dead = false
+spider_x = 8.0
+delayed_cb(jsonenv.encode_compliant({ok = true, active = false, handoff_ready = true, handoff_reason = "hostiles_cleared", handoff_outcome = "cleared", move = 0, verb = 0}), true, 200)
+G.TheSim.QueryServer = orig_query
+exchange_tick()
+local active_after_stale_delayed_cb = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+-- Fresh tick sees live spider at 8u -> clears pending_async_handoff & resets clear_since!
+crl_task()
+-- Kill spider again -> first clear tick (+0.1s, elapsed=0 < 0.4s) MUST stay active; +0.5s completes cleanly!
+spider_dead = true
 next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "hostiles_cleared", handoff_outcome = "cleared", move = 0, verb = 0}
 clock = clock + 0.1
 crl_task()
@@ -1836,6 +1861,8 @@ TEST_RESULT = jsonenv.encode_compliant({
     rpcs_after_explicit_move = rpcs_after_explicit_move,
     active_async_with_live_mob = active_async_with_live_mob,
     active_after_wrong_disarm = active_after_wrong_disarm,
+    backend_after_wrong_disarm = backend_after_wrong_disarm,
+    active_after_stale_delayed_cb = active_after_stale_delayed_cb,
     active_async_before_04s = active_async_before_04s,
     active_under_fire = active_under_fire,
     after_fire_snap = after_fire_snap,
@@ -1862,6 +1889,8 @@ TEST_RESULT = jsonenv.encode_compliant({
     'Explicit move > 0 must immediately cancel attack pursuit and DirectWalk');
   assert.equal(out.active_async_with_live_mob, true, 'P0-B: async non-fatal handoff_ready must NOT bypass current-frame live mob');
   assert.equal(out.active_after_wrong_disarm, true, 'P0-D: scoped disarm_activation_id for another activation must NOT stop active combat_rl');
+  assert.equal(out.backend_after_wrong_disarm, 'rl', 'P0-D: stale scoped disarm must NOT overwrite combat_rl.backend to legacy');
+  assert.equal(out.active_after_stale_delayed_cb, true, 'P0-B: delayed async handoff_ready must NOT clear against cached last_frame after mob re-enters');
   assert.equal(out.active_async_before_04s, true, 'P0-B: async non-fatal handoff_ready must still require >= 0.4s continuous clear_since');
   assert.equal(out.active_under_fire, true, 'P0-1: houndfire < 3.0u must veto both local clearance and pipelined resp.handoff_ready');
   assert.equal(out.after_fire_snap.active, false, 'Encounter must hand off once houndfire clears');
@@ -1903,6 +1932,8 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
   const scopedOff = bridge.setCombatMode({ active: false, combat_backend: 'legacy', expected_activation_id: stripped.activation_id, expected_session: 's-strip' });
   assert.equal(scopedOff.active, false);
   assert.equal(scopedOff.disarm_activation_id, stripped.activation_id);
+  bridge.disarmCombatMode('lifecycle_loss');
+  assert.equal(bridge.combatModePayload().disarm_activation_id, null, 'P0-D minor: disarmCombatMode must clear stale disarm_activation_id');
 
   // P1-F: Scenario timeout horizons match scenarios.rs!
   assert.equal(rlScenarioTimeoutSeconds('evade_ruins'), 45);
@@ -2037,9 +2068,12 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
     });
     stuckTrial.roundSession = 's-st';
     stuckTrial.roundOwnerIds = ['owned-1'];
+    stuckTrial.roundBackend = 'rl';
     await assert.rejects(stuckTrial.restore(), /remained active after disarm/);
-    assert.ok(stuckCalls.some(c => c.name === 'dst_combat_mode' && c.args.active === false));
-    assert.ok(stuckCalls.some(c => c.name === 'dst_stop'));
+    assert.ok(stuckCalls.some(c => c.name === 'dst_combat_mode' && c.args.active === false && c.args.expected_activation_id === 'owned-1' && c.args.expected_session === 's-st'),
+      'P0-D: restore() must use scoped dst_combat_mode disarm');
+    assert.equal(stuckCalls.some(c => c.name === 'dst_stop'), false,
+      'P0-D: restore() must NOT fire unconditional dst_stop for combat_rl.active');
     assert.equal(stuckOps.includes('rollback'), false);
 
     // P0-2: beefalo_pair 0-death cleared receipt fails explicitly instead of stalling to timeout!

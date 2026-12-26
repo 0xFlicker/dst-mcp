@@ -200,9 +200,9 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const nativeCleared = !final?.local_control?.encounter?.active && !final?.combat_rl?.active;
   if (isEvadeScenario(scenario)) {
     const evade = server?.evade;
-    // P0-C: Require zero active pursuit within 22u and nearest awake mob >= 14u (displacement is supplementary evidence only).
+    // P0-C: Require strictly measured pursuing_within_22 === 0 and nearest_awake >= 14u (displacement is supplementary evidence only).
     const serverEscaped = Boolean(evade && !evade.electrocuted_or_frozen
-      && (evade.pursuing_within_22 ?? evade.pursuing) === 0
+      && evade.pursuing_within_22 === 0
       && (evade.nearest_awake == null || evade.nearest_awake >= 14));
     const escaped = Boolean(server && !timedOut && !server.player_dead && health > 0 && nativeCleared && serverEscaped
       && (rlReceipt?.outcome === 'escaped'
@@ -494,7 +494,7 @@ export class CombatTrial {
         ...(this.roundSession ? { expected_session: this.roundSession } : {}),
       });
     }
-    if (state.active_action || state.active_task || state.active_play || state.observation.local_control?.encounter?.active || state.observation.combat_rl?.active) {
+    if (state.active_action || state.active_task || state.active_play || state.observation.local_control?.encounter?.active) {
       await this.action('dst_stop', {});
     }
     if (hadCombatRl || state.observation.local_control?.encounter?.active) {
@@ -506,11 +506,16 @@ export class CombatTrial {
         if (this.roundBackend === 'rl' && state.observation?.combat_rl == null) {
           throw new Error('Combat RL telemetry disappeared during restore disarm; refusing live rollback.');
         }
-        if (state.connected && state.observation.combat_rl?.active !== true && !state.observation.local_control?.encounter?.active) break;
+        const rlClear = this.roundBackend === 'rl'
+          ? state.observation?.combat_rl?.active === false
+          : state.observation?.combat_rl?.active !== true;
+        if (state.connected && rlClear && !state.observation.local_control?.encounter?.active) break;
         await sleep(100);
       } while (Date.now() < clearDeadline);
-      if (!state.connected || (this.roundBackend === 'rl' && state.observation?.combat_rl == null)
-        || state.observation.combat_rl?.active === true || state.observation.local_control?.encounter?.active) {
+      const rlStillActiveOrMissing = this.roundBackend === 'rl'
+        ? state.observation?.combat_rl?.active !== false
+        : state.observation?.combat_rl?.active === true;
+      if (!state.connected || rlStillActiveOrMissing || state.observation.local_control?.encounter?.active) {
         throw new Error('Combat controller remained active after disarm; refusing live rollback.');
       }
     }

@@ -7571,7 +7571,9 @@ do
         local frame = build_combat_frame(lc, rpcs, combat_rl.step)
         if not frame then return end
         combat_rl.last_frame = frame
-        if crl_check_handoff(frame, nil) then return end
+        local pending_handoff = combat_rl.pending_async_handoff
+        combat_rl.pending_async_handoff = nil
+        if crl_check_handoff(frame, pending_handoff) then return end
         local ok, payload = pcall(json.encode_compliant, frame)
         if not ok or not payload then return end
         combat_rl.req_id = combat_rl.req_id + 1
@@ -7611,8 +7613,16 @@ do
             end
             combat_rl.last_applied = my_id
             if resp.handoff_ready == true then
-                local ok_h, ended = pcall(crl_check_handoff, combat_rl.last_frame, resp)
-                if ok_h and ended then return end
+                local h_reason = resp.handoff_reason or "policy_handoff"
+                local h_outcome = crl_outcome_from_reason(h_reason, resp.handoff_outcome)
+                if h_outcome == "death" or h_outcome == "timeout" or h_outcome == "cancelled" then
+                    local ok_h, ended = pcall(crl_check_handoff, nil, resp)
+                    if ok_h and ended then return end
+                else
+                    -- P0-B: Defer non-fatal async handoff to the next fresh 10Hz sampled frame
+                    -- so callback delay can never satisfy 0.4s clear_since against cached last_frame.
+                    combat_rl.pending_async_handoff = resp
+                end
             end
             pcall(combat_rl_execute, resp, my_id)
         end, "POST", payload)
@@ -7680,6 +7690,7 @@ do
         combat_rl.ground_torch_ids = {}
         combat_rl.dropped_gear = {}
         combat_rl.clear_since = nil
+        combat_rl.pending_async_handoff = nil
         local player = G.ThePlayer
         local hp0 = player and player:IsValid() and player.replica and player.replica.health
             and player.replica.health:GetCurrent() or nil
@@ -7796,6 +7807,7 @@ do
         combat_rl.pending_refuel = nil
         combat_rl.rpcs = {}
         combat_rl.clear_since = nil
+        combat_rl.pending_async_handoff = nil
         if was_active and reason ~= "disconnected" then
             crl_release_movement(true)
         else
@@ -7825,6 +7837,13 @@ do
 
     function combat_rl.sync(cfg)
         if type(cfg) ~= "table" then return end
+        local disarm_act_id = type(cfg.disarm_activation_id) == "string" and #cfg.disarm_activation_id > 0 and cfg.disarm_activation_id or nil
+        -- P0-D: Check scoped disarm BEFORE mutating backend/url/hz/flags so a stale scoped disarm
+        -- can never corrupt or stop a newer/replacement combat_rl activation!
+        if cfg.active ~= true and disarm_act_id ~= nil and combat_rl.active
+            and combat_rl.activation_id ~= nil and combat_rl.activation_id ~= disarm_act_id then
+            return
+        end
         if cfg.backend == "rl" or cfg.backend == "legacy" then
             combat_rl.backend = cfg.backend
         end
@@ -7842,12 +7861,6 @@ do
         local want_active = cfg.active == true and type(combat_rl.url) == "string"
             and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
         local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
-        local disarm_act_id = type(cfg.disarm_activation_id) == "string" and #cfg.disarm_activation_id > 0 and cfg.disarm_activation_id or nil
-        -- P0-D: Never let a scoped cleanup disarm kill a newer/replacement combat_rl activation!
-        if not want_active and disarm_act_id ~= nil and combat_rl.active
-            and combat_rl.activation_id ~= nil and combat_rl.activation_id ~= disarm_act_id then
-            return
-        end
         if combat_rl.backend == "legacy" then
             combat_rl.ambush_armed = false
             if combat_rl.active or combat_rl.task then combat_rl.stop("backend_legacy") end

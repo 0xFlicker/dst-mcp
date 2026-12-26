@@ -312,7 +312,8 @@ export class GameBridge {
   }
 
   disarmCombatMode(reason = null, { clearAmbush = false } = {}) {
-    const changed = this.combatMode.active || this.combatMode.session !== null || this.combatMode.activation_id !== null
+    const changed = this.combatMode.active || this.combatMode.session !== null
+      || this.combatMode.activation_id !== null || this.combatMode.disarm_activation_id !== null
       || (clearAmbush && this.combatMode.ambush_armed);
     if (!changed) return;
     this.combatMode = {
