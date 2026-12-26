@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
-import { localRoot, projectRoot } from './paths.mjs';
+import { localRoot, projectRoot, resolveGamePaths } from './paths.mjs';
 import { setupServer } from './server-setup.mjs';
 import { captureTrialBaseline, startGameServer, verifyTrialManifest } from './server-controller.mjs';
 import { isClockwork, isEvadeScenario, isSanityShadow, passageScenarios, scenarios, trialArmors, trialWeapons } from './server-operations.mjs';
@@ -23,15 +23,37 @@ const nativeControlBusy = new Set([
   'Local defense or a blocking screen owns the client; wait for it to resume.',
 ]);
 const variants = [{ distance: 12, bearing: 0 }, { distance: 16, bearing: 90 }, { distance: 20, bearing: 180 }, { distance: 14, bearing: 270 }, { distance: 18, bearing: 45 }];
+function installedLuaWeightsPath() {
+  try {
+    return join(resolveGamePaths().modsDir, 'dst_mcp', 'scripts', 'dst_mcp', 'combat_lua_weights.lua');
+  } catch {
+    return null;
+  }
+}
+
 export async function buildIdentity() {
   const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
     'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
+  const entries = files.map(file => [file, join(projectRoot, file)]);
   const optionalWeights = 'mod/scripts/dst_mcp/combat_lua_weights.lua';
+  let addedWeights = false;
   try {
     const info = await stat(join(projectRoot, optionalWeights));
-    if (info.isFile()) files.push(optionalWeights);
+    if (info.isFile()) {
+      entries.push([optionalWeights, join(projectRoot, optionalWeights)]);
+      addedWeights = true;
+    }
   } catch {}
-  const hashes = Object.fromEntries(await Promise.all(files.map(async file => [file, createHash('sha256').update(await readFile(join(projectRoot, file))).digest('hex')])));
+  if (!addedWeights) {
+    const instPath = installedLuaWeightsPath();
+    if (instPath) {
+      try {
+        const info = await stat(instPath);
+        if (info.isFile()) entries.push(['installed:dst_mcp/scripts/dst_mcp/combat_lua_weights.lua', instPath]);
+      } catch {}
+    }
+  }
+  const hashes = Object.fromEntries(await Promise.all(entries.map(async ([label, absPath]) => [label, createHash('sha256').update(await readFile(absPath)).digest('hex')])));
   return { sha256: createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), files: hashes };
 }
 
@@ -98,18 +120,26 @@ export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expected
   };
 }
 
-export async function readExpectedLuaWeightsSha256() {
-  const weightsPath = join(projectRoot, 'mod', 'scripts', 'dst_mcp', 'combat_lua_weights.lua');
-  try {
-    const src = await readFile(weightsPath, 'utf8');
-    const m = src.match(/weights_sha256\s*=\s*"([0-9a-fA-F]{64})"/);
-    return m ? m[1].toLowerCase() : null;
-  } catch {
-    return null;
+export async function readExpectedLuaWeightsSha256({ workspacePath = join(projectRoot, 'mod', 'scripts', 'dst_mcp', 'combat_lua_weights.lua'), installedPath = installedLuaWeightsPath() } = {}) {
+  const extract = async p => {
+    if (!p) return null;
+    try {
+      const src = await readFile(p, 'utf8');
+      const m = src.match(/weights_sha256\s*=\s*"([0-9a-fA-F]{64})"/);
+      return m ? m[1].toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  };
+  const wsSha = await extract(workspacePath);
+  const instSha = await extract(installedPath);
+  if (wsSha && instSha && wsSha !== instSha) {
+    throw new Error(`Workspace combat_lua_weights.lua (${wsSha}) differs from installed Steam mod (${instSha}); run npm run install:mod and restart DST.`);
   }
+  return wsSha ?? instSha ?? null;
 }
 
-export async function verifyLuaPolicy(luaInfo, { expectedHashes, expectedWeightsSha256 } = {}) {
+export async function verifyLuaPolicy(luaInfo, { expectedHashes, expectedWeightsSha256, requirePinnedWeights = false } = {}) {
   if (!luaInfo || luaInfo.ready !== true) {
     throw new Error(`In-client pure-Lua combat policy is not ready: ${luaInfo?.error ?? 'combat_lua_weights.lua missing'}`);
   }
@@ -130,8 +160,11 @@ export async function verifyLuaPolicy(luaInfo, { expectedHashes, expectedWeights
     throw new Error(`In-client Lua policy engine_fingerprint (${luaInfo.engine_fingerprint}) differs from workspace (${expected.engine_fingerprint}); re-export combat_lua_weights.lua.`);
   }
   const pinnedWeightsSha = expectedWeightsSha256 !== undefined ? expectedWeightsSha256 : await readExpectedLuaWeightsSha256();
+  if (requirePinnedWeights && !pinnedWeightsSha) {
+    throw new Error('Could not pin combat_lua_weights.lua on disk (neither workspace nor installed Steam mod contains it); export and install weights before scored Lua trials.');
+  }
   if (pinnedWeightsSha && luaInfo.weights_sha256.toLowerCase() !== pinnedWeightsSha.toLowerCase()) {
-    throw new Error(`In-client Lua policy weights_sha256 (${luaInfo.weights_sha256}) differs from workspace combat_lua_weights.lua (${pinnedWeightsSha}); reinstall mod and restart DST.`);
+    throw new Error(`In-client Lua policy weights_sha256 (${luaInfo.weights_sha256}) differs from combat_lua_weights.lua on disk (${pinnedWeightsSha}); reinstall mod and restart DST.`);
   }
   return {
     backend: 'lua',
@@ -754,7 +787,7 @@ export class CombatTrial {
       if (before.observation?.combat_rl?.active || before.observation?.local_control?.encounter?.active) {
         throw new Error('Another combat controller became active before spawning the trial fixture.');
       }
-      policyHealth = await verifyLuaPolicy(before.observation?.combat_rl?.lua);
+      policyHealth = await verifyLuaPolicy(before.observation?.combat_rl?.lua, { requirePinnedWeights: true });
       neuralHz = policyHealth.policy_hz ?? 15;
     }
     const rlTimeoutSeconds = rlScenarioTimeoutSeconds(scenario);
@@ -773,12 +806,23 @@ export class CombatTrial {
     const priorCorpses = new Set((before.observation.mobs ?? []).filter(m => m.dead).map(m => String(m.target_id)));
     let houseFinishedAt, missingSince;
     const disarmedRlIds = [];
-    this.roundSession = before.session; this.roundOwnerIds = ownerIds; this.roundBackend = backend; this.roundRlActivationId = null; this.roundDisarmedRlIds = disarmedRlIds;
+    this.roundSession = initialSession; this.roundOwnerIds = ownerIds; this.roundBackend = backend; this.roundRlActivationId = null; this.roundDisarmedRlIds = disarmedRlIds;
     this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant, backend, weapon, armor });
     await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     // Returned fixture identities and evaluator state never choose the actor's target.
     try {
       if (recording && (!recordingStart.outputActive || recordingStart.outputPaused)) throw new Error('Start an active DST OBS recording before the combat trial.');
+      if (backend === 'lua') {
+        // #295 P1 #3: Perform one fresh observe() right before trial_spawn after async policy/build/recording prep.
+        const preSpawn = await this.observe();
+        this.interrupt(detectTrialInterruption({ state: preSpawn, expectedSession: initialSession, ownerIds: [] }));
+        this.requireUninterrupted();
+        verifyLoadout(preSpawn.observation, this.manifest.baseline.player);
+        if (preSpawn.observation?.combat_rl?.active || preSpawn.observation?.local_control?.encounter?.active) {
+          throw new Error('Another combat controller became active right before spawning the trial fixture.');
+        }
+        state = preSpawn;
+      }
       await this.server.request({ op: 'trial_spawn', run_id: this.manifest.run_id, round_id: roundId, scenario, ...variant,
         ...(recovery ? { comparison_weapon: weapon } : weapon !== 'axe' ? { weapon } : {}),
         ...(armor !== 'armorwood' ? { armor } : {}) });

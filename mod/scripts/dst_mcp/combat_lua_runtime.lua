@@ -397,8 +397,8 @@ function M.load(spec, G, opts)
 
     local t0 = env.walltime and env.walltime() or nil
     local bytes = decode_b64_to_bytes(spec.qweights_b64, env)
-    if spec.qweight_bytes ~= nil and #bytes ~= spec.qweight_bytes then
-        env.error("Weight bundle qweight_bytes mismatch: decoded " .. #bytes .. " vs declared " .. env.tostring(spec.qweight_bytes))
+    if env.type(spec.qweight_bytes) ~= "number" or #bytes ~= spec.qweight_bytes then
+        env.error("Weight bundle qweight_bytes missing or mismatch: decoded " .. #bytes .. " vs declared " .. env.tostring(spec.qweight_bytes))
     end
     local ptr = 1
     local meta = spec.layers

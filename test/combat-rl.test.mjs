@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ import { createSurvivalMemory, planSurvival, rlManageableMobs } from '../src/sur
 import { computeRuntimeBuild } from '../src/runtime-build.mjs';
 import { gameContents } from '../scripts/paths.mjs';
 import { scenarios, validateOperation, operationLua, isEvadeScenario } from '../scripts/server-operations.mjs';
-import { CombatTrial, detectTrialInterruption, hasExpectedSpeciesMultiset, rlScenarioTimeoutSeconds, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyLuaPolicy, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
+import { CombatTrial, detectTrialInterruption, hasExpectedSpeciesMultiset, readExpectedLuaWeightsSha256, rlScenarioTimeoutSeconds, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyLuaPolicy, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
 import { ObservedBeefaloPair, scoreHerdSplit } from '../scripts/beefalo-pair.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.22.1", "Expected adapter version 0.22.1")
+assert(last_exchange_obs.observation.adapter.version == "0.22.2", "Expected adapter version 0.22.2")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.22.1');
+  assert.equal(out.adapter_version, '0.22.2');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -4241,7 +4241,7 @@ local player_ent = {
     GetDisplayName = function() return "Wilson" end,
     components = {playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop}},
     replica = {
-        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        health = {GetCurrent = function() if throw_health_getter then error("broken_health_replica") end return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
         hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
         sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1 end},
         combat = {CanTarget = function() return true end},
@@ -4369,6 +4369,7 @@ local postinit, exchange_tick, crl_task, combat_update_fn = nil, nil, nil, nil
 local exchange_cb, last_exchange_obs = nil, nil
 local stop_calls, legacy_attack_calls = 0, 0
 local throw_step = false
+local throw_health_getter = false
 local weights_available = false
 local function noop() end
 
@@ -4406,7 +4407,7 @@ local player_ent = {
         },
     },
     replica = {
-        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        health = {GetCurrent = function() if throw_health_getter then error("broken_health_replica") end return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
         hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
         sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1 end},
         combat = {CanTarget = function() return true end, GetAttackRangeWithWeapon = function() return 3.0 end, InCooldown = function() return false end, MinAttackPeriod = function() return 0.4 end},
@@ -4515,7 +4516,7 @@ modenv = {
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
 
--- A) P1-4: Missing Lua weights + armed ambush while Wilson has an active move_to -> check_ambush MUST disarm ambush_armed=false WITHOUT calling stop_player!
+-- A) P1-4 + #295 P1 #1: Missing Lua weights + armed ambush while Wilson has an active move_to -> check_ambush MUST disarm ambush_armed=false WITHOUT calling stop_player, AND subsequent inactive /exchange sync sending ambush_armed=true MUST NOT re-arm while lua_error ~= nil!
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe failed: " .. tostring(last_exchange_obs.observation.last_error))
 exchange_cb(jsonenv.encode_compliant({
@@ -4528,6 +4529,13 @@ if combat_update_fn then combat_update_fn() end
 local stops_after_ambush = stop_calls
 exchange_tick()
 local ambush_disarmed_snap = last_exchange_obs.observation.combat_rl
+-- Follow-up inactive poll from bridge still sending ambush_armed=true MUST stay disarmed while lua_error ~= nil!
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "mv-1", intent = "run"},
+    combat_mode = {active = false, backend = "lua", ambush_armed = true},
+}), true, 200)
+exchange_tick()
+local ambush_after_poll_snap = last_exchange_obs.observation.combat_rl
 exchange_cb(jsonenv.encode_compliant({
     ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
     command = {id = "st-0", verb = "stop", args = {}},
@@ -4570,7 +4578,7 @@ exchange_cb(jsonenv.encode_compliant({
     command = {id = "st-1", verb = "stop", args = {}},
 }), true, 200)
 
--- D) P2 modimport fallback + P1-3 throwing step_frame cancels active MCP job cleanly instead of hanging!
+-- D) P2 modimport fallback + P1-3 throwing step_frame + #295 P1 #2 throwing crl_build_receipt STILL stops encounter and cancels MCP job!
 weights_available = true
 throw_step = true
 exchange_tick()
@@ -4581,11 +4589,25 @@ exchange_cb(jsonenv.encode_compliant({
 crl_task()
 exchange_tick()
 local after_throw_obs = last_exchange_obs
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- E) #295 P1 #2: Even when health:GetCurrent() throws inside crl_build_receipt during tick cleanup, crl_finish_encounter MUST still stop & cancel MCP job!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "lua-job-2", intent = "run"},
+    command = {id = "lua-job-2", owner_id = "lua-job-2", verb = "attack", args = {target_id = "5001", backend = "lua"}},
+}), true, 200)
+throw_health_getter = true
+crl_task()
+throw_health_getter = false
+exchange_tick()
+local after_broken_receipt_obs = last_exchange_obs
 
 TEST_RESULT = jsonenv.encode_compliant({
     stops_before_ambush = stops_before_ambush,
     stops_after_ambush = stops_after_ambush,
     ambush_armed_after_fail = ambush_disarmed_snap.ambush_armed,
+    ambush_armed_after_poll = ambush_after_poll_snap.ambush_armed,
     failed_lua_receipt = failed_lua_receipt,
     atk_before_update = atk_before_update,
     atk_after_update = atk_after_update,
@@ -4596,11 +4618,15 @@ TEST_RESULT = jsonenv.encode_compliant({
     after_throw_active = after_throw_obs.observation.combat_rl.active,
     after_throw_receipt = after_throw_obs.observation.combat_rl.last_receipt,
     after_throw_results = after_throw_obs.results,
+    after_broken_active = after_broken_receipt_obs.observation.combat_rl.active,
+    after_broken_receipt = after_broken_receipt_obs.observation.combat_rl.last_receipt,
+    after_broken_results = after_broken_receipt_obs.results,
     modimport_lua_ready = after_throw_obs.observation.combat_rl.lua.ready,
 })
 `);
   assert.equal(luaOut.stops_after_ambush, luaOut.stops_before_ambush, 'P1-4: failed Lua ambush MUST NOT call stop_player / suspend active move');
   assert.equal(luaOut.ambush_armed_after_fail, false, 'P1-4: failed Lua ambush MUST disarm ambush_armed=false');
+  assert.equal(luaOut.ambush_armed_after_poll, false, '#295 P1 #1: follow-up inactive /exchange poll MUST NOT re-arm ambush while lua_error ~= nil');
   assert.equal(luaOut.failed_lua_receipt.outcome, 'cancelled');
   assert.equal(luaOut.failed_lua_receipt.steps, 0, 'P1-4: failed Lua start receipt must reset prior encounter steps=0');
   assert.equal(luaOut.failed_lua_receipt.rtt.samples, 0, 'P1-4: failed Lua start receipt must reset prior encounter rtt.samples=0');
@@ -4612,6 +4638,32 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.match(luaOut.after_throw_receipt.handoff_reason, /combat_lua_step_failed/);
   const cancelledJob = luaOut.after_throw_results.find(r => r.id === 'lua-job-1');
   assert.ok(cancelledJob && cancelledJob.status === 'cancelled', `P1-3: throwing step_frame must cancel MCP job immediately, got ${JSON.stringify(cancelledJob)}`);
+  assert.equal(luaOut.after_broken_active, false, '#295 P1 #2: throwing crl_build_receipt MUST still stop encounter');
+  assert.equal(luaOut.after_broken_receipt.outcome, 'cancelled');
+  assert.match(luaOut.after_broken_receipt.receipt_error, /broken_health_replica/);
+  const cancelledJob2 = luaOut.after_broken_results.find(r => r.id === 'lua-job-2');
+  assert.ok(cancelledJob2 && cancelledJob2.status === 'cancelled', `#295 P1 #2: throwing crl_build_receipt MUST still cancel MCP job, got ${JSON.stringify(cancelledJob2)}`);
+
+  // 1b) #295 P2: combat_lua_runtime.lua MUST require numeric qweight_bytes (reject missing qweight_bytes == nil)!
+  const runtimeSrc = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8');
+  const qwbL = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(qwbL);
+  lua.lua_pushstring(qwbL, to_luastring(runtimeSrc));
+  lua.lua_setglobal(qwbL, to_luastring('RT_SRC'));
+  const qwbStatus = lauxlib.luaL_dostring(qwbL, to_luastring(`
+local G = {loadstring = load, load = load, math = math, string = string, table = table, error = error, pairs = pairs, ipairs = ipairs, type = type, tonumber = tonumber, tostring = tostring, rawget = rawget}
+local M = assert(load(RT_SRC, "@rt", "t", setmetatable({GLOBAL = G}, {__index = _G})))()
+local ok, err = pcall(M.load, {
+    obs_schema_version = "combat_v2",
+    obs_schema_hash = "0xe083e85c872fc41c",
+    engine_fingerprint = "0x6cb3fee76282b657",
+    config = {arch_variant = "cross_attn_lr_gru", d_model = 64, hidden_dim = 64, gru_rank = 16, num_heads = 4, ray_conv_ch = 16, ray_feat_dim = 16, species_emb_dim = 8, anim_emb_dim = 8, hazard_emb_dim = 8, loot_emb_dim = 8, ptr_dim = 32},
+    qweights_b64 = "AAAA",
+    layers = {}, norms = {}, scalars = {},
+}, G)
+assert(not ok and tostring(err):find("qweight_bytes"), "Expected qweight_bytes rejection, got: " .. tostring(err))
+`));
+  assert.equal(qwbStatus, 0, qwbStatus === 0 ? '' : to_jsstring(lua.lua_tostring(qwbL, -1)));
 
   // 2) P2: verifyLuaPolicy rejects mismatched expectedWeightsSha256 + GameBridge.armCombatBackend updates hz 10 -> 15 on tasks/play transition!
   const goodLuaInfo = {
@@ -4642,16 +4694,43 @@ TEST_RESULT = jsonenv.encode_compliant({
   hzBridge.armCombatBackend('rl', { ambushArmed: false });
   assert.equal(hzBridge.combatMode.hz, 10, 'P2: armCombatBackend switching lua -> rl must default combatMode.hz to 10');
 
-  // 3) P1-5: CombatTrial Lua warm-up MUST reject a client session change before calling trial_spawn!
+  // 3) P1-5 + #295 P1 #3 + P2 Steam weights fallback:
+  //    a) readExpectedLuaWeightsSha256 falls back to installed Steam weights and fails closed on workspace/installed mismatch;
+  //    b) verifyLuaPolicy(..., { requirePinnedWeights: true }) fails closed when no weights exist on disk;
+  //    c) CombatTrial Lua warm-up MUST reject a client session change before calling trial_spawn!
   const rootWarm = await mkdtemp(join(tmpdir(), 'dst-lua-warm-'));
   try {
+    const fakeWs = join(rootWarm, 'ws_weights.lua');
+    const fakeInst = join(rootWarm, 'inst_weights.lua');
+    await writeFile(fakeInst, `return { weights_sha256 = "${'c'.repeat(64)}" }\n`, 'utf8');
+    assert.equal(
+      await readExpectedLuaWeightsSha256({ workspacePath: join(rootWarm, 'missing.lua'), installedPath: fakeInst }),
+      'c'.repeat(64),
+      '#295 P2: readExpectedLuaWeightsSha256 must fall back to installed Steam mod weights',
+    );
+    await writeFile(fakeWs, `return { weights_sha256 = "${'d'.repeat(64)}" }\n`, 'utf8');
+    await assert.rejects(
+      () => readExpectedLuaWeightsSha256({ workspacePath: fakeWs, installedPath: fakeInst }),
+      /differs from installed Steam mod/,
+      '#295 P2: readExpectedLuaWeightsSha256 must fail closed when workspace and installed weights diverge',
+    );
+    await assert.rejects(
+      () => verifyLuaPolicy(goodLuaInfo, {
+        expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0x6cb3fee76282b657' },
+        expectedWeightsSha256: null,
+        requirePinnedWeights: true,
+      }),
+      /Could not pin combat_lua_weights\.lua/,
+      '#295 P2: verifyLuaPolicy(requirePinnedWeights=true) must fail closed when no weights file exists',
+    );
+
     const runtimeBuild = await computeRuntimeBuild();
     let spawnCalled = false;
     let obsCount = 0;
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.22.1' },
+      lifecycle: 'in_game', adapter: { version: '0.22.2' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },

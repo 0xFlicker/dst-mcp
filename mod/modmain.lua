@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.22.1"
+local adapter_version = "0.22.2"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -7556,9 +7556,22 @@ do
     local function crl_finish_encounter(outcome, reason)
         local job_id = combat_rl.job_id
         local suspended_id = combat_rl.suspended_command_id
-        local receipt = crl_build_receipt(outcome, reason)
+        local ok_r, receipt = pcall(crl_build_receipt, outcome, reason)
+        if not ok_r or type(receipt) ~= "table" then
+            combat_rl.receipt_seq = (combat_rl.receipt_seq or 0) + 1
+            receipt = {
+                receipt_seq = combat_rl.receipt_seq,
+                activation_id = combat_rl.activation_id,
+                mode = combat_rl.mode,
+                outcome = outcome,
+                end_reason = reason,
+                handoff_reason = reason,
+                backend = combat_rl.backend,
+                receipt_error = not ok_r and tostring(receipt) or nil,
+            }
+        end
         combat_rl.last_receipt = receipt
-        combat_rl.stop(reason, true)
+        pcall(combat_rl.stop, reason, true)
         if job_id and active and active.id == job_id then
             local ok_status = (outcome == "cleared" or outcome == "escaped" or outcome == "policy_handoff") and "succeeded"
                 or (outcome == "cancelled" and "cancelled" or "failed")
@@ -8797,6 +8810,7 @@ do
     -- and an attacking mob targets Wilson while MCP is idle or briefly disconnected.
     function combat_rl.check_ambush()
         if not crl_is_neural_backend(combat_rl.backend) or not combat_rl.ambush_armed or combat_rl.active then return false end
+        if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil then return false end
         if rl_policy.active or (combat and combat.encounter) or lifecycle() ~= "in_game" then return false end
         if combat_rl.revoked_activation_id ~= nil then return false end
         local player = G.ThePlayer
@@ -9040,7 +9054,11 @@ do
                 combat_rl.revoked_activation_id = nil
                 combat_rl.revoked_reason = nil
                 if cfg.ambush_armed ~= nil then
-                    combat_rl.ambush_armed = (cfg.ambush_armed == true)
+                    if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil then
+                        combat_rl.ambush_armed = false
+                    else
+                        combat_rl.ambush_armed = (cfg.ambush_armed == true)
+                    end
                 end
             end
             sync_combat_loop()
@@ -9054,7 +9072,11 @@ do
             return
         end
         if cfg.ambush_armed ~= nil then
-            combat_rl.ambush_armed = (cfg.ambush_armed == true)
+            if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil then
+                combat_rl.ambush_armed = false
+            else
+                combat_rl.ambush_armed = (cfg.ambush_armed == true)
+            end
         end
         local changed = (not combat_rl.active) or (combat_rl.activation_id ~= want_act_id) or (combat_rl.mode ~= (cfg.mode or "defend_only"))
         if changed then
