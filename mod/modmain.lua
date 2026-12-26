@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.21.3"
+local adapter_version = "0.22.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -51,6 +51,7 @@ local combat_rl = {
     last_remaining_wanted_loot = {}, loot_hold_since = nil, loot_hold_first_at = nil,
     loot_hold_loot_n = 0, loot_hold_kills_n = 0, disengaged_activation_id = nil,
     rtt_samples = {}, rtt_head = 0, rtt_count = 0, rtt_last_ms = nil, rtt_max_ms = nil,
+    lua_mod = nil, lua_engine = nil, lua_info = nil, lua_error = nil,
     health_before = nil, damage_taken = 0, last_hp = nil,
     displaced_backpack_id = nil, ground_lantern_id = nil, ground_torch_ids = {},
     last_receipt = nil, receipt_seq = 0, clear_since = nil,
@@ -1183,7 +1184,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, watched_pois = {}, poi_watch = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "combat_rl", "combat_v2", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "combat_rl", "combat_v2", "combat_lua", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         rl_policy = {
@@ -2049,7 +2050,7 @@ local function repeat_safety(job)
     local health = player.replica.health
     if health and health.IsTakingFireDamage and health:IsTakingFireDamage() then return "Safety interruption: fire damage" end
     if health and health:GetCurrent() <= 0 then return "Player has no health; controls released" end
-    if job.backend == "rl" then return end
+    if job.backend == "rl" or job.backend == "lua" then return end
     if job.prefab ~= "minotaur" and player.IsInLight and not player:IsInLight() then
         return "Safety interruption: darkness; equip light before continuing"
     end
@@ -2201,7 +2202,7 @@ end
 local function sync_combat_loop()
     if not combat_loop or not combat then return end
     local needed = combat.owner_id ~= nil or combat.armed or combat.encounter ~= nil
-        or (combat_rl.backend == "rl" and (combat_rl.active or combat_rl.ambush_armed))
+        or ((combat_rl.backend == "rl" or combat_rl.backend == "lua") and (combat_rl.active or combat_rl.ambush_armed))
     if needed and not combat_attached then
         combat_loop:AddOnUpdateFn(combat_update)
         combat_attached = true
@@ -3221,7 +3222,7 @@ combat = new_combat({
 })
 combat_update = function()
     local ok, reason = pcall(function()
-        if combat_rl.backend == "rl" then
+        if combat_rl.backend == "rl" or combat_rl.backend == "lua" then
             if combat_rl.active then return end
             if combat_rl.ambush_armed and not (combat and combat.encounter) then
                 if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
@@ -4306,8 +4307,11 @@ local function execute(command)
             kind, yields = "HAMMER", {"goldnugget", "log", "rocks"}
         end
         local health = player.replica.health
+        local req_neural = (args.backend == "rl" or args.backend == "lua")
+            and args.backend
+            or ((args.backend ~= "legacy" and (combat_rl.backend == "rl" or combat_rl.backend == "lua")) and combat_rl.backend or nil)
         local use_combat_rl = command.verb == "attack"
-            and (args.backend == "rl" or (args.backend ~= "legacy" and combat_rl.backend == "rl"))
+            and req_neural ~= nil
             and target.prefab ~= "minotaur" and target.prefab ~= "butterfly"
         if command.verb == "attack" then
             if target:HasTag("player") or target:HasTag("noattack") then
@@ -4337,7 +4341,7 @@ local function execute(command)
         elseif args.action and args.action ~= kind then error("Observed work action changed; inspect the target again") end
         local x, _, z = target.Transform:GetWorldPosition()
         if command.verb == "work" then require_resource_approach(player, x, z, target, args.pack_station) end
-        local job = {id = command.id, verb = command.verb, backend = use_combat_rl and "rl" or nil, target_id = target.GUID, prefab = target.prefab,
+        local job = {id = command.id, verb = command.verb, backend = use_combat_rl and req_neural or nil, target_id = target.GUID, prefab = target.prefab,
             kind = kind, products = yields, pack_station = args.pack_station, x = x, z = z, loot_before = visible_loot(x, z, yields),
             health_before = health and health:GetCurrent(), next_attempt = now(),
             deadline = now() + (command.verb == "attack" and (target.prefab == "minotaur" and 960 or 180) or 40)}
@@ -6066,7 +6070,7 @@ do
     }
     local combat_mob_edible_extra = {
         carrot = true, cave_banana = true, honey = true, berries = true, berries_juicy = true,
-        red_cap = true, green_cap = true, blue_cap = true,
+        red_cap = true, green_cap = true, blue_cap = true, trailmix = true,
     }
     local function combat_is_meat_item(item)
         if not item or not item:IsValid() then return false end
@@ -7378,6 +7382,82 @@ do
         }
     end
 
+    local function crl_is_neural_backend(b)
+        return b == "rl" or b == "lua"
+    end
+
+    local function crl_ensure_lua_engine()
+        if combat_rl.lua_engine then return combat_rl.lua_engine, nil end
+        if not combat_rl.lua_mod then
+            local cand = nil
+            if type(DST_MCP_CombatLua) == "table" and type(DST_MCP_CombatLua.create_engine) == "function" then
+                cand = DST_MCP_CombatLua
+            end
+            if not cand and G.require then
+                local ok_r, res_r = pcall(G.require, "dst_mcp/combat_lua_runtime")
+                if ok_r and type(res_r) == "table" and type(res_r.create_engine) == "function" then cand = res_r end
+            end
+            if not cand and modimport then
+                local ok_m, res_m = pcall(modimport, "scripts/dst_mcp/combat_lua_runtime.lua")
+                if ok_m then
+                    if type(res_m) == "table" and type(res_m.create_engine) == "function" then cand = res_m
+                    elseif type(DST_MCP_CombatLua) == "table" and type(DST_MCP_CombatLua.create_engine) == "function" then cand = DST_MCP_CombatLua end
+                end
+            end
+            if not cand then
+                combat_rl.lua_error = "combat_lua_runtime.lua unavailable"
+                return nil, combat_rl.lua_error
+            end
+            combat_rl.lua_mod = cand
+        end
+        local spec = nil
+        if type(DST_MCP_CombatLuaWeights) == "table" and type(DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then
+            spec = DST_MCP_CombatLuaWeights
+        end
+        if not spec and G.require then
+            local ok_w, res_w = pcall(G.require, "dst_mcp/combat_lua_weights")
+            if ok_w and type(res_w) == "table" and type(res_w.obs_schema_version) == "string" then spec = res_w end
+        end
+        if not spec and modimport then
+            local ok_wm, res_wm = pcall(modimport, "scripts/dst_mcp/combat_lua_weights.lua")
+            if ok_wm then
+                if type(res_wm) == "table" and type(res_wm.obs_schema_version) == "string" then spec = res_wm
+                elseif type(DST_MCP_CombatLuaWeights) == "table" and type(DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then spec = DST_MCP_CombatLuaWeights end
+            end
+        end
+        if not spec then
+            combat_rl.lua_error = "combat_lua_weights.lua not installed; export a CombatLuaStudent checkpoint to mod/scripts/dst_mcp/combat_lua_weights.lua"
+            return nil, combat_rl.lua_error
+        end
+        local ok_e, eng = pcall(combat_rl.lua_mod.create_engine, spec, G)
+        if not ok_e or type(eng) ~= "table" or type(eng.step_frame) ~= "function" then
+            combat_rl.lua_error = "combat_lua engine load failed: " .. tostring(eng)
+            return nil, combat_rl.lua_error
+        end
+        combat_rl.lua_engine = eng
+        combat_rl.lua_info = eng.info
+        combat_rl.lua_error = nil
+        return eng, nil
+    end
+
+    local function crl_lua_status()
+        local inf = combat_rl.lua_info
+        if combat_rl.lua_engine and type(inf) == "table" then
+            return {
+                ready = true,
+                arch_variant = inf.arch_variant,
+                actor_params = inf.actor_params,
+                weights_sha256 = inf.weights_sha256,
+                policy_hz = inf.policy_hz,
+                load_ms = r2(inf.load_ms),
+                obs_schema_version = inf.obs_schema_version,
+                obs_schema_hash = inf.obs_schema_hash,
+                engine_fingerprint = inf.engine_fingerprint,
+            }
+        end
+        return {ready = false, error = combat_rl.lua_error}
+    end
+
     local function crl_build_receipt(outcome, reason)
         local player = G.ThePlayer
         local hp_after = player and player:IsValid() and player.replica and player.replica.health
@@ -7429,7 +7509,9 @@ do
             crafts_performed = crafts,
             displaced_backpack_id = combat_rl.displaced_backpack_id,
             suspended_command_id = combat_rl.suspended_command_id,
+            backend = combat_rl.backend,
             rtt = crl_rtt_stats(),
+            lua = combat_rl.backend == "lua" and crl_lua_status() or nil,
         }
     end
 
@@ -8412,10 +8494,12 @@ do
             and combat_rl.last_ok_at and (t - combat_rl.last_ok_at) >= 1.0 then
             crl_release_movement()
         end
-        -- 0.20.5: Raise inflight_count cap 2 -> 4 so QueryServer >200ms tail never drops 10.0 Hz ticks
-        -- (safe with my_id <= last_applied + resp.stale guard + serve.py monotonic seq guard).
-        if combat_rl.inflight_count >= 4 and combat_rl.inflight_at and (t - combat_rl.inflight_at) < 1.5 then return end
-        if combat_rl.inflight_at and (t - combat_rl.inflight_at) >= 1.5 then combat_rl.inflight_count = 0 end
+        if combat_rl.backend ~= "lua" then
+            -- 0.20.5: Raise inflight_count cap 2 -> 4 so QueryServer >200ms tail never drops 10.0 Hz ticks
+            -- (safe with my_id <= last_applied + resp.stale guard + serve.py monotonic seq guard).
+            if combat_rl.inflight_count >= 4 and combat_rl.inflight_at and (t - combat_rl.inflight_at) < 1.5 then return end
+            if combat_rl.inflight_at and (t - combat_rl.inflight_at) >= 1.5 then combat_rl.inflight_count = 0 end
+        end
         local rpcs = combat_rl.rpcs
         combat_rl.rpcs = {}
         combat_rl.step = combat_rl.step + 1
@@ -8425,6 +8509,35 @@ do
         local pending_handoff = combat_rl.pending_async_handoff
         combat_rl.pending_async_handoff = nil
         if crl_check_handoff(frame, pending_handoff) then return end
+
+        -- 0.22.0: Synchronous in-frame pure-Lua 5.1.4 `int8 RK` inference (15 Hz / 10 Hz, ZERO JSON & ZERO QueryServer!).
+        if combat_rl.backend == "lua" then
+            local eng, lerr = crl_ensure_lua_engine()
+            if not eng then
+                crl_finish_encounter("cancelled", "lua_policy_unavailable: " .. tostring(lerr))
+                return
+            end
+            combat_rl.req_id = combat_rl.req_id + 1
+            local my_id = combat_rl.req_id
+            local t0 = G.walltime and G.walltime() or t
+            local ok_step, resp = pcall(eng.step_frame, frame)
+            local t1 = G.walltime and G.walltime() or now()
+            if not ok_step or type(resp) ~= "table" or resp.ok ~= true then
+                combat_rl.fail_streak = (combat_rl.fail_streak or 0) + 1
+                report_error("combat_lua step failed: " .. tostring(resp))
+                if combat_rl.fail_streak >= 2 then crl_release_movement() end
+                return
+            end
+            local lat_ms = (type(resp.latency_ms) == "number" and resp.latency_ms > 0)
+                and resp.latency_ms or math.max(0, (t1 - t0) * 1000.0)
+            crl_record_rtt(lat_ms)
+            combat_rl.fail_streak = 0
+            combat_rl.last_ok_at = now()
+            combat_rl.last_applied = my_id
+            pcall(combat_rl_execute, resp, my_id)
+            return
+        end
+
         local ok, payload = pcall(json.encode_compliant, frame)
         if not ok or not payload then return end
         combat_rl.req_id = combat_rl.req_id + 1
@@ -8485,6 +8598,18 @@ do
 
     local function crl_start_loop(cfg)
         if combat_rl.active then crl_release_movement(true) end
+        if combat_rl.backend == "lua" then
+            local eng, lerr = crl_ensure_lua_engine()
+            if not eng then
+                report_error("combat_lua start failed: " .. tostring(lerr))
+                combat_rl.activation_id = cfg.activation_id
+                combat_rl.mode = cfg.mode or "defend_only"
+                combat_rl.last_receipt = crl_build_receipt("cancelled", "lua_policy_unavailable: " .. tostring(lerr))
+                combat_rl.activation_id = nil
+                return false, lerr
+            end
+            eng.reset()
+        end
         combat_rl.gen = (combat_rl.gen or 0) + 1
         combat_rl.active = true
         combat_rl.encounter_active = true
@@ -8508,7 +8633,10 @@ do
         crl_set_loot_cfg(cfg)
         combat_rl.timeout_seconds = tonumber(cfg.timeout_seconds) or 180
         combat_rl.url = cfg.url or combat_rl.url or "http://127.0.0.1:8769/act"
-        combat_rl.hz = math.min(20, math.max(5, tonumber(cfg.hz) or combat_rl.hz or 10))
+        local def_hz = (combat_rl.backend == "lua")
+            and ((combat_rl.lua_info and combat_rl.lua_info.policy_hz) or 15)
+            or 10
+        combat_rl.hz = math.min(20, math.max(5, tonumber(cfg.hz) or def_hz))
         combat_rl.activation_id = cfg.activation_id
         combat_rl.ambush_triggered = cfg.ambush_triggered == true
         combat_rl.job_id = cfg.job_id
@@ -8596,21 +8724,26 @@ do
         install_rpc_hook()
         if combat_rl.task then combat_rl.task:Cancel(); combat_rl.task = nil end
         if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
-            -- Exact 10.0 Hz on DST's 30 Hz sim clock: 1/10 (0.10000000000000001) slips onto 4 ticks (8.82 Hz)
-            -- against 3*FRAMES (0.09999999999999999); 2.85*FRAMES (0.095s) wakes on every exact 3rd tick (10.0 Hz).
+            -- Exact 15.0 Hz (2 ticks = 1.85*FRAMES) or 10.0 Hz (3 ticks = 2.85*FRAMES) on DST's 30 Hz sim clock:
+            -- avoids floating-point tick slip onto 3/4 ticks!
             local frames = G.FRAMES or (1 / 30)
-            local tick_period = (combat_rl.hz == 10) and (2.85 * frames) or math.max(frames, (1 / combat_rl.hz) - 0.005)
+            local tick_period
+            if combat_rl.hz == 15 then tick_period = 1.85 * frames
+            elseif combat_rl.hz == 10 then tick_period = 2.85 * frames
+            else tick_period = math.max(frames, (1 / combat_rl.hz) - 0.005) end
             combat_rl.task = G.TheGlobalInstance:DoStaticPeriodicTask(tick_period, function()
-                pcall(combat_rl_tick)
+                local ok_t, err_t = pcall(combat_rl_tick)
+                if not ok_t then report_error("combat_rl tick error: " .. tostring(err_t)) end
             end)
         end
         sync_combat_loop()
+        return true, nil
     end
 
-    -- Thin client-side ambush trigger: engages defend_only locally when armed in RL mode
+    -- Thin client-side ambush trigger: engages defend_only locally when armed in neural ("rl"|"lua") mode
     -- and an attacking mob targets Wilson while MCP is idle or briefly disconnected.
     function combat_rl.check_ambush()
-        if combat_rl.backend ~= "rl" or not combat_rl.ambush_armed or combat_rl.active then return false end
+        if not crl_is_neural_backend(combat_rl.backend) or not combat_rl.ambush_armed or combat_rl.active then return false end
         if rl_policy.active or (combat and combat.encounter) or lifecycle() ~= "in_game" then return false end
         if combat_rl.revoked_activation_id ~= nil then return false end
         local player = G.ThePlayer
@@ -8662,9 +8795,15 @@ do
     end
 
     function combat_rl.start_for_job(job, target, args)
+        local job_backend = (args and (args.backend == "lua" or args.backend == "rl")) and args.backend
+            or (crl_is_neural_backend(combat_rl.backend) and combat_rl.backend or "rl")
         local port = tonumber(args and args.port) or 8769
         local url = "http://127.0.0.1:" .. tostring(math.floor(port)) .. "/act"
-        combat_rl.backend = "rl"
+        combat_rl.backend = job_backend
+        if job_backend == "lua" then
+            local eng, lerr = crl_ensure_lua_engine()
+            if not eng then error("combat_lua unavailable: " .. tostring(lerr)) end
+        end
         local job_mode = (args and (args.mode == "engage_target" or args.mode == "clear_hostiles" or args.mode == "defend_only"))
             and args.mode or "engage_target"
         local job_targets = {}
@@ -8675,7 +8814,8 @@ do
         else
             job_targets[1] = tostring(target.GUID)
         end
-        crl_start_loop({
+        local def_hz = (job_backend == "lua") and ((combat_rl.lua_info and combat_rl.lua_info.policy_hz) or 15) or 10
+        local ok_s, serr = crl_start_loop({
             mode = job_mode,
             target_ids = job_targets,
             allow_heal = args and args.allow_heal,
@@ -8688,11 +8828,12 @@ do
             max_hits_abort = args and args.max_hits_abort,
             timeout_seconds = 180,
             url = url,
-            hz = tonumber(args and args.hz) or combat_rl.hz or 10,
+            hz = tonumber(args and args.hz) or def_hz,
             activation_id = "job:" .. tostring(job.id),
             ambush_triggered = false,
             job_id = job.id,
         })
+        if not ok_s then error(tostring(serr or "Failed to start combat_rl loop")) end
     end
 
     function combat_rl.stop(reason, keep_receipt)
@@ -8786,14 +8927,24 @@ do
                 return
             end
         end
-        if cfg.backend == "rl" or cfg.backend == "legacy" then
+        local prev_backend = combat_rl.backend
+        if cfg.backend == "rl" or cfg.backend == "lua" or cfg.backend == "legacy" then
             combat_rl.backend = cfg.backend
+        end
+        if combat_rl.backend == "lua" then
+            -- Pre-warm int8 RK engine once on backend="lua" sync so snapshot().lua reports weights provenance
+            -- before arming and ambush triggers have 0 ms cold-start stall.
+            crl_ensure_lua_engine()
         end
         if type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil then
             combat_rl.url = cfg.url
         end
         if tonumber(cfg.hz) then
             combat_rl.hz = math.min(20, math.max(5, tonumber(cfg.hz)))
+        elseif combat_rl.backend ~= prev_backend then
+            combat_rl.hz = (combat_rl.backend == "lua")
+                and ((combat_rl.lua_info and combat_rl.lua_info.policy_hz) or 15)
+                or 10
         end
         if cfg.allow_heal ~= nil then combat_rl.allow_heal = cfg.allow_heal == true end
         if cfg.allow_craft ~= nil then combat_rl.allow_craft = cfg.allow_craft == true end
@@ -8801,8 +8952,10 @@ do
         if cfg.preserve_backpack ~= nil then combat_rl.preserve_backpack = cfg.preserve_backpack == true end
         crl_set_loot_cfg(cfg)
 
-        local want_active = cfg.active == true and type(combat_rl.url) == "string"
-            and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
+        local want_active = cfg.active == true and (
+            combat_rl.backend == "lua"
+            or (type(combat_rl.url) == "string" and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil)
+        )
         if combat_rl.backend == "legacy" then
             combat_rl.ambush_armed = false
             if combat_rl.active or combat_rl.task then combat_rl.stop("backend_legacy") end
@@ -8885,15 +9038,18 @@ do
             ambush_armed = combat_rl.ambush_armed == true,
             ambush_triggered = combat_rl.ambush_triggered == true,
             mode = combat_rl.mode,
+            hz = combat_rl.hz,
             activation_id = combat_rl.activation_id,
             revoked_activation_id = combat_rl.revoked_activation_id,
             revoked_reason = combat_rl.revoked_reason,
             suspended_command_id = combat_rl.suspended_command_id,
             step = combat_rl.step or 0,
             rtt = rtt,
+            lua = (combat_rl.backend == "lua" or combat_rl.lua_engine ~= nil or combat_rl.lua_error ~= nil) and crl_lua_status() or nil,
             encounter = combat_rl.active and {
                 active = true,
                 mode = combat_rl.mode,
+                backend = combat_rl.backend,
                 ambush_triggered = combat_rl.ambush_triggered == true,
                 step = combat_rl.step or 0,
                 damage_taken = r2(combat_rl.damage_taken or 0),
@@ -9125,7 +9281,7 @@ AddGamePostInit(function()
                 report_error("Viewer map update: " .. tostring(message))
             end
         end
-        if combat_rl.backend == "rl" and combat_rl.ambush_armed and not combat_rl.active and combat_rl.check_ambush then
+        if (combat_rl.backend == "rl" or combat_rl.backend == "lua") and combat_rl.ambush_armed and not combat_rl.active and combat_rl.check_ambush then
             pcall(combat_rl.check_ambush)
         end
         local in_guardian = (combat and combat.encounter and combat.encounter.prefab == "minotaur") or combat_rl.active == true

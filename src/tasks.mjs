@@ -65,15 +65,16 @@ export class SurvivalTasks {
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
     if (!playId) this.bridge.validateMobTargets(orders.mob_policy);
     const combatBackend = orders.combat_backend ?? this.bridge.combatMode?.backend ?? 'legacy';
-    const taskOrders = combatBackend === 'rl' ? { ...orders, combat_backend: 'rl' } : orders;
+    const isNeural = combatBackend === 'rl' || combatBackend === 'lua';
+    const taskOrders = isNeural ? { ...orders, combat_backend: combatBackend } : orders;
     const job = {
       id: randomUUID(), goal, status: 'running', session: state.session, playId,
       created_at: this.bridge.clock(), deadline: timeoutSeconds == null ? null : this.bridge.clock() + timeoutSeconds * 1000,
       steps: 0, child: null, history: [], memory: createSurvivalMemory(state.observation, goal, this.navigation, taskOrders),
       reason: 'Waiting for the next fresh game observation.',
     };
-    if (combatBackend === 'rl' && this.bridge.combatMode) {
-      this.bridge.combatMode = { ...this.bridge.combatMode, backend: 'rl', ambush_armed: true };
+    if (isNeural && this.bridge.combatMode) {
+      this.bridge.combatMode = { ...this.bridge.combatMode, backend: combatBackend, ambush_armed: true };
     }
     this.jobs.set(job.id, job);
     this.active = job;
@@ -286,7 +287,7 @@ export class SurvivalTasks {
         return;
       }
     }
-    const useRl = job.memory.combat_backend === 'rl';
+    const useRl = job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua';
     const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !isIdleFrog(threat) && !passageMobs.has(threat.prefab) && !manageableMobs.has(threat.prefab)
       && !(useRl && rlManageableMobs.has(threat.prefab))
       && !(caveScout && isRuinsThreat(threat))
@@ -456,11 +457,11 @@ export class SurvivalTasks {
     }
     if (plan.status === 'succeeded') this.finish(job, 'succeeded', plan.reason);
     else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason, 'blocked');
-    else if (job.memory.combat_backend === 'rl' && plan.combat_mode && ['clear_hostiles', 'defend_only', 'evade_and_escape'].includes(plan.combat_mode.mode)
+    else if ((job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua') && plan.combat_mode && ['clear_hostiles', 'defend_only', 'evade_and_escape'].includes(plan.combat_mode.mode)
       && plan.command?.verb !== 'attack') {
       b.setCombatMode({
         active: true,
-        combat_backend: 'rl',
+        combat_backend: job.memory.combat_backend,
         mode: plan.combat_mode.mode,
         target_ids: plan.combat_mode.target_ids,
         flee_bearing: plan.combat_mode.flee_bearing,
@@ -470,7 +471,7 @@ export class SurvivalTasks {
         ...(plan.combat_mode.max_hits_abort !== undefined ? { max_hits_abort: plan.combat_mode.max_hits_abort } : {}),
       });
     } else if (plan.command) {
-      const cmdArgs = (job.memory.combat_backend === 'rl' && plan.command.verb === 'attack' && plan.combat_mode)
+      const cmdArgs = ((job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua') && plan.command.verb === 'attack' && plan.combat_mode)
         ? {
             ...plan.command.args,
             mode: plan.combat_mode.mode,

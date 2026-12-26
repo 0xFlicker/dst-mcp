@@ -177,7 +177,7 @@ export function scoreHerdSplit(scenario, pair, server, { backend = 'legacy' } = 
   const measured = server?.herd;
   const nightTrial = scenario === 'beefalo_pair_dusk';
   const bothDead = ids.size === 2 && [...ids].every(id => pair.client_deaths.includes(id));
-  if (backend === 'rl') {
+  if (backend === 'rl' || backend === 'lua') {
     const crossedNight = !nightTrial || (measured?.first_both_phase === 'dusk' && measured.dusk_seen === true
       && measured.night_seen === true && measured.first_split_hit_phase === 'night');
     const partnerDist = measured?.first_split_hit_partner_distance;
@@ -187,7 +187,7 @@ export function scoreHerdSplit(scenario, pair, server, { backend = 'legacy' } = 
       && measured.split_seen === true && measured.hits_after_split > 0
       && measured.group_hits === 0 && measured.group_hits_after_split === 0;
     return {
-      complete, backend: 'rl', client_ids: [...ids], client_deaths: pair?.client_deaths ?? [],
+      complete, backend, client_ids: [...ids], client_deaths: pair?.client_deaths ?? [],
       group: null, first_bait: null, bait: null, split: null, turn: null, swing: null,
       attacks_before_turn: null, bait_to_split_s: null, split_to_swing_s: null,
       crossed_night: nightTrial ? crossedNight : null,

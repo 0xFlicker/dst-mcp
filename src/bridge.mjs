@@ -356,12 +356,15 @@ export class GameBridge {
     if (!Number.isInteger(cleanPort) || cleanPort < 1024 || cleanPort > 65535) {
       throw new Error('Combat RL port must be an integer between 1024 and 65535.');
     }
-    const cleanHz = Math.min(20, Math.max(5, Math.round(hz ?? this.combatMode.hz ?? 10)));
     const url = `http://127.0.0.1:${cleanPort}/act`;
-    const resolvedBackend = combat_backend ?? (active ? 'rl' : this.combatMode.backend);
-    if (!['rl', 'legacy'].includes(resolvedBackend)) {
+    const isNeural = b => b === 'rl' || b === 'lua';
+    const resolvedBackend = combat_backend ?? (active ? (isNeural(this.combatMode.backend) ? this.combatMode.backend : 'rl') : this.combatMode.backend);
+    if (!['rl', 'lua', 'legacy'].includes(resolvedBackend)) {
       throw new Error(`Unsupported combat_backend: ${resolvedBackend}`);
     }
+    const defaultHz = resolvedBackend === 'lua' ? 15 : 10;
+    const backendChanged = resolvedBackend !== this.combatMode.backend;
+    const cleanHz = Math.min(20, Math.max(5, Math.round(hz ?? (backendChanged ? defaultHz : (this.combatMode.hz ?? defaultHz)))));
     const resolvedMode = mode ?? this.combatMode.mode ?? 'defend_only';
     if (!['engage_target', 'clear_hostiles', 'defend_only', 'evade_and_escape'].includes(resolvedMode)) {
       throw new Error(`Unsupported combat mode: ${resolvedMode}`);
@@ -413,8 +416,8 @@ export class GameBridge {
     }
     const cleanTargets = Array.isArray(target_ids) ? [...new Set(target_ids.map(String))].slice(0, 16) : [];
     if (active) {
-      if (resolvedBackend !== 'rl') {
-        throw new Error('Activating dst_combat_mode requires combat_backend="rl".');
+      if (!isNeural(resolvedBackend)) {
+        throw new Error('Activating dst_combat_mode requires combat_backend="rl" or "lua".');
       }
       const state = this.snapshot();
       if (expected_session && expected_session !== this.session) {
@@ -443,7 +446,7 @@ export class GameBridge {
       }
       this.combatMode = {
         active: true,
-        backend: 'rl',
+        backend: resolvedBackend,
         ambush_armed: ambush_armed ?? true,
         mode: resolvedMode,
         target_ids: resolvedMode === 'clear_hostiles' ? [] : cleanTargets,
@@ -482,7 +485,7 @@ export class GameBridge {
         ...this.combatMode,
         active: false,
         backend: resolvedBackend,
-        ambush_armed: resolvedBackend === 'rl' ? (ambush_armed ?? defaultAmbush) : false,
+        ambush_armed: isNeural(resolvedBackend) ? (ambush_armed ?? defaultAmbush) : false,
         mode: mode ?? this.combatMode.mode,
         target_ids: target_ids !== undefined ? cleanTargets : [],
         flee_dx: flee_bearing !== undefined ? flee_dx : 0,
@@ -712,20 +715,24 @@ export class GameBridge {
       && Boolean(this.observation.mobs?.some(m => String(m.target_id) === String(args.target_id) && m.prefab === 'minotaur'));
     let resolvedArgs = args;
     if (verb === 'attack') {
+      const isNeural = b => b === 'rl' || b === 'lua';
       const requestedBackend = args.backend ?? 'auto';
-      if (requestedBackend === 'rl' && isMinotaurAttack) {
+      if (isNeural(requestedBackend) && isMinotaurAttack) {
         throw new Error('Ancient Guardian (minotaur) stays on dedicated specialist dst_rl_policy (port 8767), not general combat_rl.');
       }
-      const useRl = !isMinotaurAttack && (requestedBackend === 'rl' || (requestedBackend === 'auto' && this.combatMode.backend === 'rl'));
-      if (useRl) {
+      const effectiveBackend = !isMinotaurAttack
+        ? (isNeural(requestedBackend) ? requestedBackend : (requestedBackend === 'auto' && isNeural(this.combatMode.backend) ? this.combatMode.backend : null))
+        : null;
+      if (effectiveBackend) {
         if (this.observation.player?.movement_prediction === true) {
           throw new Error('Combat RL attack requires Lag Compensation (movement_prediction) OFF.');
         }
+        const defHz = effectiveBackend === 'lua' ? 15 : 10;
         resolvedArgs = {
           ...args,
-          backend: 'rl',
+          backend: effectiveBackend,
           port: args.port ?? this.combatMode.port ?? 8769,
-          hz: this.combatMode.hz ?? 10,
+          hz: args.hz ?? (effectiveBackend === this.combatMode.backend ? (this.combatMode.hz ?? defHz) : defHz),
           allow_heal: args.allow_heal ?? this.combatMode.allow_heal ?? true,
           allow_craft: args.allow_craft ?? this.combatMode.allow_craft ?? true,
           allow_panflute: args.allow_panflute ?? this.combatMode.allow_panflute ?? true,
@@ -796,10 +803,10 @@ export class GameBridge {
     if (combatRlRevoked) {
       const reason = combatRl.revoked_reason ?? 'Manual gameplay input took control from combat_rl.';
       this.disarmCombatMode(reason, { clearAmbush: true });
-      if (this.tasks.active && this.tasks.active.memory?.combat_backend === 'rl') {
+      if (this.tasks.active && (this.tasks.active.memory?.combat_backend === 'rl' || this.tasks.active.memory?.combat_backend === 'lua')) {
         this.tasks.finish(this.tasks.active, 'cancelled', reason);
       }
-      if (this.play.active && this.play.active.orders?.combat_backend === 'rl') {
+      if (this.play.active && (this.play.active.orders?.combat_backend === 'rl' || this.play.active.orders?.combat_backend === 'lua')) {
         this.play.finish(this.play.active, 'cancelled', reason);
       }
     }

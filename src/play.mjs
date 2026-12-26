@@ -179,7 +179,7 @@ export class PlaySessions {
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     b.validateMobTargets(orders.mob_policy);
     const requested = shopping_list?.map((goal, index) => ({ id: `${index + 1}_${goal.recipe ?? goal.product ?? goal.type}`, goal })) ?? autumnMilestones;
-    const combatBackend = orders.combat_backend ?? (b.combatMode?.backend === 'rl' ? 'rl' : undefined);
+    const combatBackend = orders.combat_backend ?? ((b.combatMode?.backend === 'rl' || b.combatMode?.backend === 'lua') ? b.combatMode.backend : undefined);
     const supplies = {
       ...collectionOrders(requested.some(m => m.goal.recipe === 'researchlab2')
         ? { ...orders, sources: { pighouse: true, ...orders.sources }, standing_orders: { log: 4, ...orders.standing_orders } }
@@ -301,8 +301,8 @@ export class PlaySessions {
       job.phase = 'playing';
       job.readyAt = b.clock();
       job.password = undefined;
-      if (job.orders?.combat_backend === 'rl' && b.combatMode) {
-        b.combatMode = { ...b.combatMode, backend: 'rl', ambush_armed: true };
+      if ((job.orders?.combat_backend === 'rl' || job.orders?.combat_backend === 'lua') && b.combatMode) {
+        b.combatMode = { ...b.combatMode, backend: job.orders.combat_backend, ambush_armed: true };
       }
     }
     if (o.player?.controls_enabled !== true || o.player?.busy) return;

@@ -24,7 +24,7 @@ const nativeControlBusy = new Set([
 ]);
 const variants = [{ distance: 12, bearing: 0 }, { distance: 16, bearing: 90 }, { distance: 20, bearing: 180 }, { distance: 14, bearing: 270 }, { distance: 18, bearing: 45 }];
 export async function buildIdentity() {
-  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
+  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
     'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
   const hashes = Object.fromEntries(await Promise.all(files.map(async file => [file, createHash('sha256').update(await readFile(join(projectRoot, file))).digest('hex')])));
   return { sha256: createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), files: hashes };
@@ -89,6 +89,40 @@ export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expected
     arch: health.arch ?? null,
     hidden_dim: health.hidden_dim ?? null,
     device: health.device ?? null,
+    deterministic: true,
+  };
+}
+
+export async function verifyLuaPolicy(luaInfo, { expectedHashes } = {}) {
+  if (!luaInfo || luaInfo.ready !== true) {
+    throw new Error(`In-client pure-Lua combat policy is not ready: ${luaInfo?.error ?? 'combat_lua_weights.lua missing'}`);
+  }
+  if (typeof luaInfo.weights_sha256 !== 'string' || !sha256Pattern.test(luaInfo.weights_sha256)) {
+    throw new Error('In-client pure-Lua combat policy is missing a valid weights_sha256.');
+  }
+  if (typeof luaInfo.obs_schema_hash !== 'string' || !hex64Pattern.test(luaInfo.obs_schema_hash)) {
+    throw new Error('In-client pure-Lua combat policy is missing a valid obs_schema_hash.');
+  }
+  if (typeof luaInfo.engine_fingerprint !== 'string' || !hex64Pattern.test(luaInfo.engine_fingerprint)) {
+    throw new Error('In-client pure-Lua combat policy is missing a valid engine_fingerprint.');
+  }
+  const expected = expectedHashes ?? await readExpectedCombatHashes();
+  if (expected?.obs_schema_hash && luaInfo.obs_schema_hash.toLowerCase() !== expected.obs_schema_hash.toLowerCase()) {
+    throw new Error(`In-client Lua policy obs_schema_hash (${luaInfo.obs_schema_hash}) differs from workspace (${expected.obs_schema_hash}); re-export combat_lua_weights.lua.`);
+  }
+  if (expected?.engine_fingerprint && luaInfo.engine_fingerprint.toLowerCase() !== expected.engine_fingerprint.toLowerCase()) {
+    throw new Error(`In-client Lua policy engine_fingerprint (${luaInfo.engine_fingerprint}) differs from workspace (${expected.engine_fingerprint}); re-export combat_lua_weights.lua.`);
+  }
+  return {
+    backend: 'lua',
+    obs_schema_version: luaInfo.obs_schema_version ?? null,
+    obs_schema_hash: luaInfo.obs_schema_hash.toLowerCase(),
+    engine_fingerprint: luaInfo.engine_fingerprint.toLowerCase(),
+    weights_sha256: luaInfo.weights_sha256.toLowerCase(),
+    arch_variant: luaInfo.arch_variant ?? null,
+    actor_params: luaInfo.actor_params ?? null,
+    policy_hz: luaInfo.policy_hz ?? 15,
+    load_ms: luaInfo.load_ms ?? null,
     deterministic: true,
   };
 }
@@ -312,7 +346,7 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
 }
 
 export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false, recovery, weapon, armor = 'armorwood', backend = 'legacy', policyPort = 8769, recording, variantIndex = 0 }) {
-  if (recovery && backend === 'rl') throw new Error('Trial recovery modes are only supported with --backend legacy.');
+  if (recovery && backend !== 'legacy') throw new Error('Trial recovery modes are only supported with --backend legacy.');
   let consecutive = 0, seriesBuild = null, lastResult = null;
   for (let i = 0; i < attempts; i += 1) {
     const result = await trial.attempt(scenario, i + variantIndex, { recovery, weapon, armor, backend, policyPort, recording }); lastResult = result;
@@ -499,11 +533,12 @@ export class CombatTrial {
     }
     this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [], expectedDisarmedIds: this.roundDisarmedRlIds ?? [] }));
     this.requireUninterrupted();
+    const isNeuralRound = this.roundBackend === 'rl' || this.roundBackend === 'lua';
     // P0-D: Fail closed if RL telemetry is missing before rollback.
-    if (this.roundBackend === 'rl' && state.observation?.combat_rl == null) {
+    if (isNeuralRound && state.observation?.combat_rl == null) {
       throw new Error('Combat RL telemetry is missing before restore; refusing live rollback.');
     }
-    const hadCombatRl = Boolean(state.observation.combat_rl?.active || state.observation.combat_rl?.ambush_armed || state.observation.combat_rl?.backend === 'rl');
+    const hadCombatRl = Boolean(state.observation.combat_rl?.active || state.observation.combat_rl?.ambush_armed || state.observation.combat_rl?.backend === 'rl' || state.observation.combat_rl?.backend === 'lua');
     if (hadCombatRl) {
       const ownedActId = state.observation.combat_rl?.activation_id;
       const scopedActId = ownedActId && (this.roundOwnerIds ?? []).includes(ownedActId)
@@ -527,23 +562,23 @@ export class CombatTrial {
         state = await this.observe();
         this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [], expectedDisarmedIds: this.roundDisarmedRlIds ?? [] }));
         this.requireUninterrupted();
-        if (this.roundBackend === 'rl' && state.observation?.combat_rl == null) {
+        if (isNeuralRound && state.observation?.combat_rl == null) {
           throw new Error('Combat RL telemetry disappeared during restore disarm; refusing live rollback.');
         }
-        const rlClear = this.roundBackend === 'rl'
+        const rlClear = isNeuralRound
           ? state.observation?.combat_rl?.active === false
           : state.observation?.combat_rl?.active !== true;
         if (state.connected && rlClear && !state.observation.local_control?.encounter?.active) break;
         await sleep(100);
       } while (Date.now() < clearDeadline);
-      const rlStillActiveOrMissing = this.roundBackend === 'rl'
+      const rlStillActiveOrMissing = isNeuralRound
         ? state.observation?.combat_rl?.active !== false
         : state.observation?.combat_rl?.active === true;
       if (!state.connected || rlStillActiveOrMissing || state.observation.local_control?.encounter?.active) {
         throw new Error('Combat controller remained active after disarm; refusing live rollback.');
       }
     }
-    if (this.roundBackend === 'rl' && state.observation?.combat_rl?.active !== false) {
+    if (isNeuralRound && state.observation?.combat_rl?.active !== false) {
       throw new Error('Combat RL active state was not confirmed false before restore; refusing live rollback.');
     }
     const available = await this.server.request({ op: 'snapshots' });
@@ -658,11 +693,12 @@ export class CombatTrial {
   async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : isEvadeScenario(scenario) ? 60_000 : Math.max(180_000, rlScenarioTimeoutSeconds(scenario) * 1000), recovery, weapon = 'axe', armor = 'armorwood', backend = 'legacy', policyPort = 8769, recording } = {}) {
     this.requireUninterrupted();
     if (!Object.hasOwn(scenarios, scenario)) throw new Error('Unknown combat scenario.');
-    if (!['legacy', 'rl'].includes(backend)) throw new Error('Combat backend must be legacy or rl.');
-    if (recovery && backend === 'rl') throw new Error('Trial recovery modes are only supported with --backend legacy.');
+    if (!['legacy', 'rl', 'lua'].includes(backend)) throw new Error('Combat backend must be legacy, rl, or lua.');
+    const isNeural = backend === 'rl' || backend === 'lua';
+    if (recovery && isNeural) throw new Error('Trial recovery modes are only supported with --backend legacy.');
     if (!trialWeapons.includes(weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
     if (!trialArmors.includes(armor)) throw new Error('Trial armor must be armorwood or footballhat.');
-    const before = await this.observe(); verifyLoadout(before.observation, this.manifest.baseline.player);
+    let before = await this.observe(); verifyLoadout(before.observation, this.manifest.baseline.player);
     await verifyRuntimeBuild(before);
     // P0-D: Pre-spawn ownership check so an existing foreign action/controller never races a trial spawn.
     this.interrupt(detectTrialInterruption({ state: before, expectedSession: before.session, ownerIds: [] }));
@@ -670,7 +706,25 @@ export class CombatTrial {
     if (before.observation?.combat_rl?.active || before.observation?.local_control?.encounter?.active) {
       throw new Error('Another combat controller is already active before spawning the trial fixture.');
     }
-    const policyHealth = backend === 'rl' ? await this.checkPolicyHealth(policyPort) : null;
+    let policyHealth = null;
+    let neuralHz = 10;
+    if (backend === 'rl') {
+      policyHealth = await this.checkPolicyHealth(policyPort);
+    } else if (backend === 'lua') {
+      if (before.observation?.combat_rl?.lua?.ready !== true) {
+        await this.call('dst_combat_mode', {
+          active: false, combat_backend: 'lua', ambush_armed: false, expected_session: before.session,
+        });
+        const warmDeadline = Date.now() + 5_000;
+        do {
+          before = await this.observe();
+          if (before.observation?.combat_rl?.lua?.ready === true || before.observation?.combat_rl?.lua?.error) break;
+          await sleep(100);
+        } while (Date.now() < warmDeadline);
+      }
+      policyHealth = await verifyLuaPolicy(before.observation?.combat_rl?.lua);
+      neuralHz = policyHealth.policy_hz ?? 15;
+    }
     const rlTimeoutSeconds = rlScenarioTimeoutSeconds(scenario);
     const variant = variants[index % variants.length], roundId = randomUUID();
     const roundDir = join(this.manifest.storage_root, 'attempts', roundId);
@@ -710,7 +764,7 @@ export class CombatTrial {
         }
         if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Usable client telemetry was lost during the scored trial.');
         if (state.observation.player?.movement_prediction !== false) throw Error('Lag Compensation changed during the trial.');
-        if (backend === 'rl') {
+        if (isNeural) {
           if (pair) pair.observe(state.observation, combatTrace(state.observation));
           const crl = state.observation.combat_rl;
           for (const mob of state.observation.mobs ?? []) {
@@ -772,15 +826,15 @@ export class CombatTrial {
             if (!rlBackendPrepared) {
               this.requireUninterrupted();
               await this.call('dst_combat_mode', {
-                active: false, combat_backend: 'rl', ambush_armed: false,
-                port: policyPort, hz: 10, expected_session: before.session,
+                active: false, combat_backend: backend, ambush_armed: false,
+                ...(backend === 'rl' ? { port: policyPort } : {}), hz: neuralHz, expected_session: before.session,
               });
               rlBackendPrepared = true;
               await sleep(100);
               continue;
             }
-            if (state.observation.combat_rl?.backend !== 'rl') {
-              if (Date.now() - started > 5_000) throw new Error('Combat RL backend did not switch to rl before hammering frankenpig_house.');
+            if (state.observation.combat_rl?.backend !== backend) {
+              if (Date.now() - started > 5_000) throw new Error(`Combat RL backend did not switch to ${backend} before hammering frankenpig_house.`);
               await sleep(100);
               continue;
             }
@@ -793,7 +847,8 @@ export class CombatTrial {
               const armed = await this.call('dst_combat_mode', {
                 active: true, mode: 'engage_target', target_ids: [String(next.args.target_id)],
                 allow_heal: false, allow_craft: true, allow_panflute: true, preserve_backpack: false, ambush_armed: false,
-                timeout_seconds: rlTimeoutSeconds, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
+                timeout_seconds: rlTimeoutSeconds, combat_backend: backend,
+                ...(backend === 'rl' ? { port: policyPort } : {}), hz: neuralHz, expected_session: before.session,
               });
               rlActivationId = armed.activation_id;
               this.roundRlActivationId = rlActivationId;
@@ -895,7 +950,8 @@ export class CombatTrial {
               allow_heal: false, allow_craft: true, allow_panflute: true, preserve_backpack: false, ambush_armed: false,
               loot_mode: scenario === 'beefalo_meat_hunt' ? 'urgent_only' : 'none',
               ...(scenario === 'beefalo_meat_hunt' ? { want_loot_urgent: ['meat', 'pigskin'] } : {}),
-              timeout_seconds: rlTimeoutSeconds, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
+              timeout_seconds: rlTimeoutSeconds, combat_backend: backend,
+              ...(backend === 'rl' ? { port: policyPort } : {}), hz: neuralHz, expected_session: before.session,
             };
             const modeArgs = isEvadeScenario(scenario)
               ? { active: true, mode: 'evade_and_escape', flee_bearing: (variant.bearing + 180) % 360, ...rlGoalBase }
@@ -1120,8 +1176,8 @@ async function main() {
   if (values.recovery && (operation !== 'run' || !['natural', 'step', 'swap', 'matched'].includes(values.recovery))) throw new Error('Choose natural, step, swap or matched recovery for a combat run.');
   if (!trialWeapons.includes(values.weapon)) throw new Error('Choose axe, spear or hambat for --weapon.');
   if (!trialArmors.includes(values.armor)) throw new Error('Choose armorwood or footballhat for --armor.');
-  if (!['legacy', 'rl'].includes(values.backend)) throw new Error('Choose legacy or rl for --backend.');
-  if (values.recovery && values.backend === 'rl') throw new Error('--recovery modes are only supported with --backend legacy.');
+  if (!['legacy', 'rl', 'lua'].includes(values.backend)) throw new Error('Choose legacy, rl, or lua for --backend.');
+  if (values.recovery && values.backend !== 'legacy') throw new Error('--recovery modes are only supported with --backend legacy.');
   const policyPort = Number(values['policy-port']);
   if (!Number.isInteger(policyPort) || policyPort < 1024 || policyPort > 65535) throw new Error('Choose a valid loopback port (1024–65535) for --policy-port.');
   const distance = Number(values.distance), bearing = Number(values.bearing);

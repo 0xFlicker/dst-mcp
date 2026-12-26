@@ -474,6 +474,10 @@ class CombatLivePolicyEngine:
             str(p.get("head")).lower() if p.get("head") else None,
             str(p.get("body")).lower() if p.get("body") else None,
         )
+        # Include equipped prefabs in owned counts so cane<->spear swaps keep total owned counts invariant!
+        for eq_pr in cur_eq:
+            if eq_pr:
+                cur_inv_counts[eq_pr] = cur_inv_counts.get(eq_pr, 0) + 1
         dead_ids_now = {
             str(m.get("id"))
             for m in (frame.get("mobs") or [])

@@ -63,7 +63,7 @@ export const rlManageableMobs = new Set([
 const isOrdinaryMonkey = entity => entity?.prefab === 'monkey'
   && entity.nightmare_corrupted !== true && entity.nightmare !== true;
 const isRlManageableMob = entity => rlManageableMobs.has(entity?.prefab) && !isOrdinaryMonkey(entity);
-const useRlCombat = memory => memory?.combat_backend === 'rl';
+const useRlCombat = memory => memory?.combat_backend === 'rl' || memory?.combat_backend === 'lua';
 const maxVisited = 512;
 const foodReserveHunger = 75;
 const preventiveFoodTrip = 32; // One native travel leg to the lookout and on to the food.
@@ -1229,7 +1229,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
         if (belowStandingLimit(memory.standing_orders, prefab, count(observation, prefab))) addOptional(prefab);
       }
       const lootMode = wantOptional.length > 0 ? 'wanted' : 'urgent_only';
-      return issue('attack', { target_id: targetId, backend: 'rl' }, reason, {
+      return issue('attack', { target_id: targetId, backend: memory.combat_backend === 'lua' ? 'lua' : 'rl' }, reason, {
         combat_target: targetId,
         combat_mode: {
           mode,
