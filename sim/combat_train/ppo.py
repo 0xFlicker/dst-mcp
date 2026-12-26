@@ -157,6 +157,10 @@ class CombatRewardConfig:
     lantern_toggle_pen: float = 0.015    # Tiny friction against rapid DROP_LANTERN <-> PICKUP_LANTERN oscillation
     torch_toggle_pen: float = 0.025      # Friction against rapid TOSS_TORCH <-> PICKUP_TORCH thrashing (#147/#149)
     escape_progress_coef: float = 0.02   # Bounded escape bearing progress in EVADE_AND_ESCAPE
+    beefalo_split_m1_bonus: float = 3.0  # One-shot HWM: 1 beefalo targeting + >=1 non-targeting (#186)
+    beefalo_split_m2_bonus: float = 5.0  # One-shot HWM: 1 targeting & partner >=28u away or out of 32u obs (#186)
+    beefalo_split_m3_bonus: float = 6.0  # One-shot HWM: clean melee hit on isolated chasing beefalo (#186)
+    clean_first_kill_bonus: float = 5.0  # One-shot HWM: first kill in multi-mob fight with <=2 hits taken (#186)
     rust_reward_weight: float = 0.75     # Balanced with kiting/low-hit shaping (prevents face-tank dominance)
 
     def validate(self) -> None:
@@ -170,6 +174,13 @@ class CombatRewardConfig:
             raise ValueError("unequip_melee_pen, redundant_swap_pen, and dark_step_pen must be >= 0")
         if self.bystander_attack_pen < 0.0 or self.hazard_stay_pen < 0.0 or self.torch_toggle_pen < 0.0:
             raise ValueError("bystander_attack_pen, hazard_stay_pen, and torch_toggle_pen must be >= 0")
+        if (
+            self.beefalo_split_m1_bonus < 0.0
+            or self.beefalo_split_m2_bonus < 0.0
+            or self.beefalo_split_m3_bonus < 0.0
+            or self.clean_first_kill_bonus < 0.0
+        ):
+            raise ValueError("HWM milestone bonuses must be >= 0")
         if self.craft_cancel_pen < 0.0 or self.lantern_toggle_pen < 0.0:
             raise ValueError("craft_cancel_pen and lantern_toggle_pen must be >= 0")
         if self.hp_heal_coef > 0.0 and self.hp_heal_coef > 0.9 * self.hp_loss_coef + 1e-12:
@@ -182,6 +193,191 @@ class CombatRewardConfig:
 def _low_hit_tier_bonus(hits: int, max_bonus: float) -> float:
     """Sharp exponential low-hit bonus: `max_bonus * 0.55^hits` (0h=+18, 1h=+9.9, 2h=+5.4, 3h=+3.0, ...)."""
     return float(max_bonus) * (0.55 ** max(0, int(hits)))
+
+
+def compute_scheduled_kl(
+    frac: float,
+    *,
+    kl_init_coef: float,
+    kl_decay_frac: float = 0.20,
+    kl_floor_coef: float = 0.0,
+    kl_floor_end_frac: float = 0.75,
+    kl_zero_frac: float = 1.0,
+) -> float:
+    """1-phase (`kl_floor_coef == 0`) or 2-phase KL schedule:
+    - `[0, kl_decay_frac]`: linear `kl_init_coef -> kl_floor_coef`
+    - `(kl_decay_frac, kl_floor_end_frac]`: hold `kl_floor_coef`
+    - `(kl_floor_end_frac, kl_zero_frac]`: linear `kl_floor_coef -> 0.0`
+    - `(kl_zero_frac, 1.0]`: strictly `0.0` (100% untethered Outcome RL).
+    """
+    if kl_init_coef <= 0.0:
+        return 0.0
+    f = max(0.0, min(1.0, float(frac)))
+    floor = max(0.0, min(float(kl_init_coef), float(kl_floor_coef)))
+    d_end = max(1e-6, float(kl_decay_frac))
+    if floor <= 0.0:
+        return float(kl_init_coef) * max(0.0, 1.0 - f / d_end)
+    if f <= d_end:
+        return float(kl_init_coef) + (floor - float(kl_init_coef)) * (f / d_end)
+    f_end = max(d_end, float(kl_floor_end_frac))
+    if f <= f_end:
+        return floor
+    z_end = max(f_end + 1e-6, float(kl_zero_frac))
+    if f <= z_end:
+        return floor * max(0.0, 1.0 - (f - f_end) / (z_end - f_end))
+    return 0.0
+
+
+class HwmMilestoneTracker:
+    """100% client-visible once-per-episode High-Water-Mark milestone shaping (#186).
+
+    Computed strictly from `obs[840]` + step damage/kill receipts (zero hidden server state!).
+    Every milestone is latched by a per-env boolean reset ONLY on episode termination (`done != 0`),
+    making reward farming mathematically impossible:
+    - Beefalo Herd-Split HWM (`seen_multi_beefalo`):
+      - `M1 (+3.0 once)`: exactly 1 beefalo visibly targeting Wilson while >=1 other visible alive beefalo is NOT targeting.
+      - `M2 (+5.0 once)`: exactly 1 beefalo targeting Wilson AND partner is >=28u away (or dropped out of 32u obs after M1).
+      - `M3 (+6.0 once)`: after M1/M2, clean melee hit landed on the isolated chasing beefalo.
+    - Clean First-Kill HWM (`init_mob_cnt >= 2`, non-escape):
+      - `M_first_kill (+5.0 once)`: first mob dies (`post_cnt < pre_cnt` with kill receipt) while `hits_taken <= 2`.
+    """
+
+    def __init__(self, num_envs: int) -> None:
+        self.num_envs = int(num_envs)
+        self.step_in_ep = np.zeros((self.num_envs,), dtype=np.int32)
+        self.init_mob_cnt = np.zeros((self.num_envs,), dtype=np.int32)
+        self.hits_taken_ep = np.zeros((self.num_envs,), dtype=np.int32)
+        self.seen_multi_beefalo = np.zeros((self.num_envs,), dtype=bool)
+        self.paid_m1 = np.zeros((self.num_envs,), dtype=bool)
+        self.paid_m2 = np.zeros((self.num_envs,), dtype=bool)
+        self.paid_m3 = np.zeros((self.num_envs,), dtype=bool)
+        self.paid_first_kill = np.zeros((self.num_envs,), dtype=bool)
+
+    def reset_env(self, idx: int) -> None:
+        self.step_in_ep[idx] = 0
+        self.init_mob_cnt[idx] = 0
+        self.hits_taken_ep[idx] = 0
+        self.seen_multi_beefalo[idx] = False
+        self.paid_m1[idx] = False
+        self.paid_m2[idx] = False
+        self.paid_m3[idx] = False
+        self.paid_first_kill[idx] = False
+
+    def step(
+        self,
+        pre_obs: np.ndarray,
+        post_obs: np.ndarray,
+        rust_rewards: np.ndarray,
+        dones: np.ndarray,
+        hit_detected: np.ndarray,
+        cfg: CombatRewardConfig,
+    ) -> np.ndarray:
+        N = pre_obs.shape[0]
+        if N != self.num_envs:
+            raise ValueError(f"HwmMilestoneTracker expected {self.num_envs} envs, got {N}")
+        bonus = np.zeros((N,), dtype=np.float32)
+
+        mobs_pre = pre_obs[:, MOB_OFFSET : MOB_OFFSET + MAX_MOBS * MOB_FEAT_DIM].reshape(
+            N, MAX_MOBS, MOB_FEAT_DIM
+        )
+        mobs_post = post_obs[:, MOB_OFFSET : MOB_OFFSET + MAX_MOBS * MOB_FEAT_DIM].reshape(
+            N, MAX_MOBS, MOB_FEAT_DIM
+        )
+        is_done = dones != 0
+
+        pre_valid = mobs_pre[:, :, 0] > 0.5
+        post_valid = mobs_post[:, :, 0] > 0.5
+        pre_sp = np.rint(mobs_pre[:, :, 1]).astype(np.int32)
+        post_sp = np.rint(mobs_post[:, :, 1]).astype(np.int32)
+
+        # Exclude butterfly (17) and mole (18) from combat mob count
+        pre_combat = pre_valid & (pre_sp != 17) & (pre_sp != 18)
+        post_combat = post_valid & (post_sp != 17) & (post_sp != 18)
+        pre_cnt = pre_combat.sum(axis=1)
+        post_cnt = post_combat.sum(axis=1)
+
+        pre_beef = pre_valid & (pre_sp == 6)
+        post_beef = post_valid & (post_sp == 6)
+        pre_beef_cnt = pre_beef.sum(axis=1)
+        post_beef_cnt = post_beef.sum(axis=1)
+
+        # Initialize episode mob counts on step 0 of each episode
+        first_step = self.step_in_ep == 0
+        if np.any(first_step):
+            self.init_mob_cnt[first_step] = pre_cnt[first_step]
+        self.seen_multi_beefalo |= (pre_beef_cnt >= 2) | (post_beef_cnt >= 2)
+        self.hits_taken_ep += hit_detected.astype(np.int32)
+
+        # 1. Beefalo Herd-Split HWM milestones (only when >=2 beefalo have been observed this episode)
+        beef_envs = np.flatnonzero(self.seen_multi_beefalo & (~is_done))
+        for i in beef_envs:
+            b_mask = post_beef[i]
+            n_beef = int(b_mask.sum())
+            if n_beef == 0:
+                continue
+            tgt_mask = b_mask & (mobs_post[i, :, 12] > 0.5)
+            non_tgt_mask = b_mask & (mobs_post[i, :, 12] < 0.5) & (mobs_post[i, :, 29] < 0.5)
+            n_tgt = int(tgt_mask.sum())
+            n_non_tgt = int(non_tgt_mask.sum())
+
+            if (not self.paid_m1[i]) and n_tgt == 1 and n_non_tgt >= 1:
+                bonus[i] += float(cfg.beefalo_split_m1_bonus)
+                self.paid_m1[i] = True
+
+            if (not self.paid_m2[i]) and n_tgt == 1:
+                t_idx = int(np.argmax(tgt_mask))
+                if n_non_tgt >= 1:
+                    tx = float(mobs_post[i, t_idx, 2]) * 25.0
+                    tz = float(mobs_post[i, t_idx, 3]) * 25.0
+                    nt_idxs = np.flatnonzero(non_tgt_mask)
+                    dists = np.hypot(
+                        mobs_post[i, nt_idxs, 2] * 25.0 - tx,
+                        mobs_post[i, nt_idxs, 3] * 25.0 - tz,
+                    )
+                    if bool(np.all(dists >= 28.0)):
+                        bonus[i] += float(cfg.beefalo_split_m2_bonus)
+                        self.paid_m2[i] = True
+                elif self.paid_m1[i] and n_beef == 1:
+                    # Non-targeting herdmate dropped completely outside 32u obs while 1 beefalo stayed chasing
+                    bonus[i] += float(cfg.beefalo_split_m2_bonus)
+                    self.paid_m2[i] = True
+
+            if (
+                (not self.paid_m3[i])
+                and (self.paid_m1[i] or self.paid_m2[i])
+                and n_tgt == 1
+                and (not bool(hit_detected[i]))
+            ):
+                t_idx = int(np.argmax(tgt_mask))
+                t_dist = float(mobs_post[i, t_idx, 4]) * 25.0
+                t_in_melee = (float(mobs_post[i, t_idx, 31]) > 0.5) or (t_dist <= 3.8)
+                t_flinch = float(mobs_post[i, t_idx, 16 + 5]) > 0.5
+                dmg_receipt = float(rust_rewards[i]) > 0.015
+                if t_in_melee and (t_flinch or dmg_receipt):
+                    bonus[i] += float(cfg.beefalo_split_m3_bonus)
+                    self.paid_m3[i] = True
+
+        # 2. Clean First-Kill HWM milestone on multi-mob non-escape episodes
+        if cfg.clean_first_kill_bonus > 0.0:
+            not_escape = pre_obs[:, GOAL_OFFSET + GOAL_EVADE_AND_ESCAPE] < 0.5
+            fk_cand = (
+                (~is_done)
+                & not_escape
+                & (~self.paid_first_kill)
+                & (self.init_mob_cnt >= 2)
+                & (post_cnt < pre_cnt)
+                & (rust_rewards >= 0.45)
+                & (self.hits_taken_ep <= 2)
+            )
+            if np.any(fk_cand):
+                bonus[fk_cand] += float(cfg.clean_first_kill_bonus)
+                self.paid_first_kill[fk_cand] = True
+
+        self.step_in_ep += 1
+        done_idxs = np.flatnonzero(is_done)
+        for i in done_idxs:
+            self.reset_env(int(i))
+        return bonus
 
 
 CAVE_LIGHT_CYCLE_VERBS: tuple[int, ...] = (
@@ -294,6 +490,7 @@ def compute_combat_shaping(
     dones: np.ndarray,
     done_infos: list[dict[str, Any]],
     cfg: CombatRewardConfig,
+    hwm_tracker: Optional[HwmMilestoneTracker] = None,
 ) -> np.ndarray:
     """Compute anti-reward-hacking outcome-dominant shaped rewards `[N]` from client-visible obs & infos."""
     N = pre_obs.shape[0]
@@ -631,6 +828,10 @@ def compute_combat_shaping(
             align = np.clip(vx * fdx + vz * fdz, -1.0, 1.0)
             rew += np.where(in_escape, cfg.escape_progress_coef * align, 0.0).astype(np.float32)
 
+    # 5b. 100% client-visible once-per-episode HWM milestones (#186: beefalo herd-split M1/M2/M3 & clean first kill)
+    if hwm_tracker is not None:
+        rew += hwm_tracker.step(pre_obs, post_obs, rust_rew, dones, hit_detected, cfg)
+
     # 6. Outcome-dominant terminal reward & sharp low-hit quality bonus
     for info in done_infos:
         ei = int(info.get("env_idx", 0))
@@ -835,6 +1036,10 @@ def train_ppo(
     ent_end_mult: float = 0.20,
     kl_init_coef: float = 0.0,
     kl_decay_frac: float = 0.20,
+    kl_floor_coef: float = 0.0,
+    kl_floor_end_frac: float = 0.75,
+    kl_zero_frac: float = 1.0,
+    cosine_lr: bool = False,
     max_grad_norm: float = 0.5,
     target_kl: float = 0.015,
     pfsp_sync_every: int = 10,
@@ -979,10 +1184,14 @@ def train_ppo(
         obs_np, mm_np, vm_np = env.reset(init_seeds)
         hidden = model.init_hidden(num_envs, device)
         prev_done_np = np.zeros((num_envs,), dtype=np.float32)
+        hwm_tracker = HwmMilestoneTracker(num_envs)
 
         for upd in range(start_update + 1, num_updates + 1):
             frac = (upd - 1) / max(1, num_updates - 1)
-            cur_lr = lr + (lr_end - lr) * frac
+            if cosine_lr:
+                cur_lr = lr_end + 0.5 * (lr - lr_end) * (1.0 + math.cos(math.pi * frac))
+            else:
+                cur_lr = lr + (lr_end - lr) * frac
             ent_mult = 1.0 + (ent_end_mult - 1.0) * frac
             if ent_move_end is not None:
                 ds = min(max(float(ent_move_decay_start), 0.0), 0.999)
@@ -995,7 +1204,14 @@ def train_ppo(
             else:
                 cur_ent_v = ent_verb_coef * ent_mult
             cur_kl = (
-                kl_init_coef * max(0.0, 1.0 - frac / max(1e-6, kl_decay_frac))
+                compute_scheduled_kl(
+                    frac,
+                    kl_init_coef=kl_init_coef,
+                    kl_decay_frac=kl_decay_frac,
+                    kl_floor_coef=kl_floor_coef,
+                    kl_floor_end_frac=kl_floor_end_frac,
+                    kl_zero_frac=kl_zero_frac,
+                )
                 if (ref_model is not None and kl_init_coef > 0.0)
                 else 0.0
             )
@@ -1047,7 +1263,15 @@ def train_ppo(
                     m_np, v_np, collect_infos=True
                 )
                 shaped_rew_np = compute_combat_shaping(
-                    pre_obs_copy, obs_np, m_np, v_np, rust_rew_np, done_np, done_infos, rcfg
+                    pre_obs_copy,
+                    obs_np,
+                    m_np,
+                    v_np,
+                    rust_rew_np,
+                    done_np,
+                    done_infos,
+                    rcfg,
+                    hwm_tracker=hwm_tracker,
                 )
 
                 b_rew[t] = torch.from_numpy(shaped_rew_np).to(device, non_blocking=True)

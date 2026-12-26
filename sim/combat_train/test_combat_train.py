@@ -1347,6 +1347,100 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertAlmostEqual(float(m_floor.utility_verb_head.bias[9].item()), -6.0, places=5)
         self.assertAlmostEqual(float(m_floor.utility_verb_head.bias[5].item()), -18.0, places=5)
 
+        # Verify #186 client-visible once-per-episode HWM milestones & 2-phase KL schedule
+        from sim.combat_train.ppo import HwmMilestoneTracker, compute_scheduled_kl
+
+        self.assertAlmostEqual(
+            compute_scheduled_kl(0.0, kl_init_coef=0.04, kl_decay_frac=0.20, kl_floor_coef=0.005, kl_floor_end_frac=0.75, kl_zero_frac=0.80),
+            0.04,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            compute_scheduled_kl(0.50, kl_init_coef=0.04, kl_decay_frac=0.20, kl_floor_coef=0.005, kl_floor_end_frac=0.75, kl_zero_frac=0.80),
+            0.005,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            compute_scheduled_kl(0.85, kl_init_coef=0.04, kl_decay_frac=0.20, kl_floor_coef=0.005, kl_floor_end_frac=0.75, kl_zero_frac=0.80),
+            0.0,
+            places=6,
+        )
+
+        # Env 0: multi-beefalo split M1 -> M2 (partner dropped out of 32u obs) -> M3 (clean melee hit) -> no double-pay -> reset
+        # Env 1: multi-mob clockwork trio clean first kill (<=2h) -> +5.0 once; walk-out without kill receipt pays 0
+        # Env 2: multi-mob fight with 3 hits taken -> NO clean first kill bonus
+        trk = HwmMilestoneTracker(3)
+        o_pre = np.zeros((3, OBS_DIM), dtype=np.float32)
+        o_post = np.zeros((3, OBS_DIM), dtype=np.float32)
+        # Env 0: 2 beefalo (sp=6) initially both targeting Wilson
+        for s_i in (0, 1):
+            o_pre[0, MOB_OFFSET + s_i * MOB_FEAT_DIM + 0] = 1.0
+            o_pre[0, MOB_OFFSET + s_i * MOB_FEAT_DIM + 1] = 6.0
+            o_pre[0, MOB_OFFSET + s_i * MOB_FEAT_DIM + 12] = 1.0
+        # Post step 1: slot 0 targeting at +3u, slot 1 dropped pursuit at +15u (<28u -> M1 ONLY, not M2!)
+        o_post[0, MOB_OFFSET + 0] = 1.0
+        o_post[0, MOB_OFFSET + 1] = 6.0
+        o_post[0, MOB_OFFSET + 2] = 3.0 / 25.0
+        o_post[0, MOB_OFFSET + 4] = 3.0 / 25.0
+        o_post[0, MOB_OFFSET + 12] = 1.0
+        o_post[0, MOB_OFFSET + MOB_FEAT_DIM + 0] = 1.0
+        o_post[0, MOB_OFFSET + MOB_FEAT_DIM + 1] = 6.0
+        o_post[0, MOB_OFFSET + MOB_FEAT_DIM + 2] = 15.0 / 25.0
+        o_post[0, MOB_OFFSET + MOB_FEAT_DIM + 12] = 0.0
+        # Env 1 & 2: 2 clockworks (bishop=28, knight=26) in pre_obs; Env 1 kills bishop (rust_rew=0.60), Env 2 takes 3 hits first
+        for ei in (1, 2):
+            o_pre[ei, MOB_OFFSET + 0] = 1.0
+            o_pre[ei, MOB_OFFSET + 1] = 28.0
+            o_pre[ei, MOB_OFFSET + MOB_FEAT_DIM + 0] = 1.0
+            o_pre[ei, MOB_OFFSET + MOB_FEAT_DIM + 1] = 26.0
+            o_post[ei, MOB_OFFSET + 0] = 1.0
+            o_post[ei, MOB_OFFSET + 1] = 26.0
+        trk.hits_taken_ep[2] = 3  # >2 hits taken already
+        b1 = trk.step(
+            o_pre,
+            o_post,
+            np.array([0.0, 0.60, 0.60], dtype=np.float32),
+            np.zeros(3, dtype=np.uint8),
+            np.zeros(3, dtype=bool),
+            rcfg,
+        )
+        self.assertAlmostEqual(float(b1[0]), rcfg.beefalo_split_m1_bonus, places=5)
+        self.assertAlmostEqual(float(b1[1]), rcfg.clean_first_kill_bonus, places=5)
+        self.assertAlmostEqual(float(b1[2]), 0.0, places=5)
+
+        # Step 2: Env 0 partner drops out of 32u obs -> M2 (+5.0) & clean melee hit -> M3 (+6.0); Env 1 second kill pays 0 (one-shot!)
+        o_post2 = np.zeros((3, OBS_DIM), dtype=np.float32)
+        o_post2[0, MOB_OFFSET + 0] = 1.0
+        o_post2[0, MOB_OFFSET + 1] = 6.0
+        o_post2[0, MOB_OFFSET + 4] = 2.5 / 25.0
+        o_post2[0, MOB_OFFSET + 12] = 1.0
+        o_post2[0, MOB_OFFSET + 31] = 1.0  # in_melee_range
+        b2 = trk.step(
+            o_post,
+            o_post2,
+            np.array([0.08, 0.60, 0.0], dtype=np.float32),
+            np.zeros(3, dtype=np.uint8),
+            np.zeros(3, dtype=bool),
+            rcfg,
+        )
+        self.assertAlmostEqual(
+            float(b2[0]), rcfg.beefalo_split_m2_bonus + rcfg.beefalo_split_m3_bonus, places=5
+        )
+        self.assertAlmostEqual(float(b2[1]), 0.0, places=5)
+
+        # Step 3: Repeating exact same isolated-hit state pays 0.0 (anti-farming), and done=1 resets tracker cleanly
+        b3 = trk.step(
+            o_post2,
+            o_post2,
+            np.array([0.08, 0.0, 0.0], dtype=np.float32),
+            np.array([1, 0, 0], dtype=np.uint8),
+            np.zeros(3, dtype=bool),
+            rcfg,
+        )
+        self.assertAlmostEqual(float(b3[0]), 0.0, places=5)
+        self.assertFalse(bool(trk.paid_m1[0]))
+        self.assertFalse(bool(trk.seen_multi_beefalo[0]))
+
         # Verify evaluate_six_tier_balanced always stamps non-null hex hashes & honors singles_repeats
         from sim.combat_train.eval import evaluate_six_tier_balanced
 
