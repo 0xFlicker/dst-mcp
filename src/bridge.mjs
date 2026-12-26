@@ -914,6 +914,17 @@ export class GameBridge {
       || (this.rlPolicy.activation_id && observation.rl_policy?.revoked_activation_id === this.rlPolicy.activation_id))) {
       this.disarmRlPolicy(observation.rl_policy?.revoked_reason ?? 'manual_takeover_or_session_mismatch');
     }
+    if (this.combatMode.active && (this.combatMode.session !== this.session
+      || (this.combatMode.activation_id && (
+        observation.combat_rl?.revoked_activation_id === this.combatMode.activation_id
+        || observation.combat_rl?.last_receipt?.activation_id === this.combatMode.activation_id
+      )))) {
+      this.disarmCombatMode(
+        observation.combat_rl?.revoked_reason
+          ?? observation.combat_rl?.last_receipt?.handoff_reason
+          ?? 'combat_rl_completed_or_revoked',
+      );
+    }
     if (page && this.recipeQueries.has(page.id)) {
       const query = this.recipeQueries.get(page.id);
       this.recipeQueries.delete(page.id);

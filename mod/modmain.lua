@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.20.2"
+local adapter_version = "0.20.3"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -6400,8 +6400,21 @@ do
                     }
                 elseif pr ~= "minotaur" and not ent:HasTag("player") and not ent:HasTag("FX") then
                     local mob_combat = ent.replica and ent.replica.combat
-                    local is_mob = combat_rl_species[pr]
-                        or (mob_combat ~= nil and (ent:HasTag("monster") or ent:HasTag("hostile") or ent:HasTag("animal") or ent:HasTag("character")))
+                    local is_goal = combat_rl.target_set[id_str] == true
+                    local targeting_now = (mob_combat and mob_combat.GetTarget and mob_combat:GetTarget() == player) == true
+                    local is_hostile_now = ent:HasTag("hostile") == true or ent:HasTag("werepig") == true
+                        or (pr == "pigman" and ent:HasTag("monster") == true)
+                        or (pr == "monkey" and ent:HasTag("nightmare") == true)
+                        or combat_aggressive_prefabs[pr] == true
+                    local is_structure = ent:HasTag("structure") == true or ent:HasTag("hive") == true or ent:HasTag("wall") == true
+                    local is_ambient_passive = (pr == "butterfly" or pr == "mole" or (pr == "bee" and not ent:HasTag("scarytoprey")))
+                        and not is_goal and not targeting_now and not is_hostile_now and not ent:HasTag("attack")
+                    -- Live sim-to-real fix: exclude structures/hives, ambient birds/rabbits, and peaceful non-goal
+                    -- butterflies/bees/moles from frame.mobs so meadow wildlife never hijacks pointer attacks.
+                    local is_mob = (not is_structure or is_goal) and (not is_ambient_passive) and (
+                        combat_rl_species[pr]
+                        or (mob_combat ~= nil and (is_goal or targeting_now or is_hostile_now or ent:HasTag("monster")))
+                    )
                     if is_mob then
                         local is_dead = ent:HasTag("isdead") == true
                         local is_franken = (pr == "pigman" and ent:HasTag("monster") == true)
@@ -6416,8 +6429,7 @@ do
                                 combat_rl.cold_next_decay = t + 3.0
                             end
                         else
-                            local is_goal = combat_rl.target_set[id_str] == true
-                            if d2 <= 1024 then -- 32u unified scan cap (CX-M6)
+                            if d2 <= 1024 or is_goal then -- 32u unified scan cap (CX-M6); keep explicit goal targets visible up to FindEntities scan radius
                                 seen_live_mobs[id_str] = true
                                 local targeting = (mob_combat and mob_combat.GetTarget and mob_combat:GetTarget() == player) == true
                                 local is_werepig = ((pr == "pigman" or pr == "pigguard") and ent:HasTag("werepig") == true)
@@ -6978,6 +6990,18 @@ do
                     if not is_normal_monkey_rec(m) and (m.targeting or m.atk) and d2 <= 144 then close_pursuer = true end
                 end
             end
+            -- Never declare targets_eliminated if a goal target entity is still alive beyond the 32u frame cap!
+            if not target_alive then
+                for _, gid in ipairs(combat_rl.target_ids or {}) do
+                    if not combat_rl.kills_set[gid] then
+                        local gent = G.Ents and G.Ents[tonumber(gid)]
+                        if gent and gent:IsValid() and not gent:HasTag("isdead") and not gent:HasTag("INLIMBO") then
+                            target_alive = true
+                            break
+                        end
+                    end
+                end
+            end
             if not target_alive and not close_pursuer then
                 cleared, outcome, reason = true, "cleared", "targets_eliminated"
             end
@@ -6986,7 +7010,7 @@ do
             for _, m in ipairs(mobs) do
                 if not m.dead and not is_normal_monkey_rec(m) and (m.hostile or m.targeting) then
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
-                    if d2 <= 400 then any_hostile = true; break end
+                    if d2 <= 784 then any_hostile = true; break end -- 28u cap so 20-26u spawns/kites never hand off prematurely
                 end
             end
             if not any_hostile then
@@ -7885,6 +7909,10 @@ do
         end
         if combat_rl.revoked_activation_id ~= nil then
             if want_act_id == nil or want_act_id == combat_rl.revoked_activation_id then return end
+        end
+        -- Never re-arm an activation_id that already completed and emitted its handoff receipt!
+        if want_act_id ~= nil and combat_rl.last_receipt and combat_rl.last_receipt.activation_id == want_act_id then
+            return
         end
         if cfg.ambush_armed ~= nil then
             combat_rl.ambush_armed = (cfg.ambush_armed == true)

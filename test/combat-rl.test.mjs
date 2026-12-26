@@ -16,7 +16,7 @@ import { createSurvivalMemory, planSurvival, rlManageableMobs } from '../src/sur
 import { computeRuntimeBuild } from '../src/runtime-build.mjs';
 import { gameContents } from '../scripts/paths.mjs';
 import { scenarios, validateOperation, operationLua, isEvadeScenario } from '../scripts/server-operations.mjs';
-import { CombatTrial, hasExpectedSpeciesMultiset, rlScenarioTimeoutSeconds, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
+import { CombatTrial, detectTrialInterruption, hasExpectedSpeciesMultiset, rlScenarioTimeoutSeconds, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -211,7 +211,11 @@ local e_mermguard = make_ent(3011, "mermguard", 11, -3, {tags = {"hostile", "mon
 local e_spring_bee = make_ent(3013, "bee", -6, 5, {tags = {"scarytoprey", "hostile"}, combat = true, anim = "idle_loop", frame = 1})
 local e_mating_beef = make_ent(3014, "beefalo", -8, -5, {tags = {"scarytoprey", "animal"}, combat = true, anim = "idle_loop", frame = 1})
 local e_ag = make_ent(3008, "minotaur", 3, 0, {tags = {"hostile", "monster"}, combat = true, target = player_ent}) -- MUST be excluded from combat_rl!
-local e_far = make_ent(3009, "spider", 32.5, 0, {tags = {"hostile", "monster"}, combat = true}) -- > 30u non-goal MUST be excluded!
+local e_far = make_ent(3009, "spider", 32.5, 0, {tags = {"hostile", "monster"}, combat = true}) -- > 32u non-goal MUST be excluded!
+local e_beehive = make_ent(3017, "beehive", 5.5, 2.0, {tags = {"structure", "hive"}, combat = true}) -- structure MUST be excluded from mobs!
+local e_robin = make_ent(3018, "robin", 4.0, -1.0, {tags = {"animal"}, combat = true}) -- ambient bird MUST be excluded from mobs!
+local e_ambient_bfly = make_ent(3019, "butterfly", 3.5, 1.5, {tags = {"animal"}, combat = true}) -- peaceful non-goal butterfly MUST be excluded!
+local e_ambient_bee = make_ent(3020, "bee", 6.0, 1.5, {tags = {"animal"}, combat = true}) -- peaceful non-goal autumn bee MUST be excluded!
 
 -- Whitelisted FX hazards WITH HasTag("FX")!
 local h_b_tgt = make_ent(4001, "bishop_targeting_fx", 1.5, 0.5, {tags = {"FX"}})
@@ -229,6 +233,7 @@ h_stolen_pierogi.replica.inventoryitem = {}
 local o_pillar = make_ent(4009, "pillar_ruins", 2.7, 0.0, {tags = {"blocker"}, phys_r = 2.35})
 
 local world_ents = {player_ent, e_franken, e_monkey_nm, e_monkey_norm, e_bunny, e_rook, e_knight_stun, e_frog, e_worm, e_slurtle, e_icehound, e_werepig, e_mermguard, e_spring_bee, e_mating_beef, e_ag, e_far,
+    e_beehive, e_robin, e_ambient_bfly, e_ambient_bee,
     h_b_tgt, h_b_blast, h_horn, h_spit, h_poop, h_fire, h_den, h_dropperweb, h_hat_drop, h_stolen_pierogi, o_pillar}
 local ents_by_guid = {}
 for _, e in ipairs(world_ents) do ents_by_guid[e.GUID] = e end
@@ -313,7 +318,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.20.2", "Expected adapter version 0.20.2")
+assert(last_exchange_obs.observation.adapter.version == "0.20.3", "Expected adapter version 0.20.3")
 local has_cap = false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -358,7 +363,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.20.2');
+  assert.equal(out.adapter_version, '0.20.3');
   const f1 = out.frame1;
   const f2 = out.frame2;
   assert.equal(f1.schema_version, 'combat_v1');
@@ -400,7 +405,11 @@ TEST_RESULT = jsonenv.encode_compliant({
   // Mobs: minotaur and >30u spider excluded; frankenpig/nightmare/beardlord/shell/invisible tags present!
   const mobById = Object.fromEntries(f1.mobs.map(m => [m.id, m]));
   assert.equal(mobById['3008'], undefined, 'minotaur must be excluded from combat_rl');
-  assert.equal(mobById['3009'], undefined, '>30u non-goal spider must be excluded');
+  assert.equal(mobById['3009'], undefined, '>32u non-goal spider must be excluded');
+  assert.equal(mobById['3017'], undefined, 'beehive structure must be excluded from combat_rl mobs');
+  assert.equal(mobById['3018'], undefined, 'ambient robin bird must be excluded from combat_rl mobs');
+  assert.equal(mobById['3019'], undefined, 'peaceful non-goal butterfly must be excluded from combat_rl mobs');
+  assert.equal(mobById['3020'], undefined, 'peaceful non-goal autumn bee must be excluded from combat_rl mobs');
   assert.equal(f1.mobs[0].id, '3001', 'Goal target frankenpig must sort into slot 0');
   assert.equal(mobById['3001'].monster, true);
   assert.equal(mobById['3001'].variant, true, 'frankenpig must set variant=true');
@@ -1820,6 +1829,13 @@ clock = clock + 0.5
 crl_task()
 exchange_tick()
 local after_fire_snap = last_exchange_obs.observation.combat_rl
+-- Live catch regression: a follow-up exchange reply carrying the SAME already-completed activation_id ("rev6-1") MUST NOT re-start combat_rl!
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "rev6-1"},
+}), true, 200)
+exchange_tick()
+local active_after_completed_resync = last_exchange_obs.observation.combat_rl.active
 
 -- 3) P0-3 Unified evade_and_escape: blocked while targeting <= 22u, while electrocuted, or < 1.0s active!
 spider_dead = false
@@ -1866,6 +1882,7 @@ TEST_RESULT = jsonenv.encode_compliant({
     active_async_before_04s = active_async_before_04s,
     active_under_fire = active_under_fire,
     after_fire_snap = after_fire_snap,
+    active_after_completed_resync = active_after_completed_resync,
     active_while_elec = active_while_elec,
     after_evade_snap = after_evade_snap,
 })
@@ -1895,6 +1912,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.active_under_fire, true, 'P0-1: houndfire < 3.0u must veto both local clearance and pipelined resp.handoff_ready');
   assert.equal(out.after_fire_snap.active, false, 'Encounter must hand off once houndfire clears');
   assert.equal(out.after_fire_snap.last_receipt.outcome, 'cleared');
+  assert.equal(out.active_after_completed_resync, false, 'Completed activation_id MUST NOT re-start on follow-up exchange sync');
   assert.equal(out.active_while_elec, true, 'P0-3: electrocution must veto evade_and_escape handoff even when pursuer > 22u');
   assert.equal(out.after_evade_snap.active, false, 'evade_and_escape must hand off once clear of electrocution and pursuers');
   assert.equal(out.after_evade_snap.last_receipt.outcome, 'escaped');
@@ -1929,6 +1947,17 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
   const stripped = bridge.setCombatMode({ active: true, mode: 'clear_hostiles', target_ids: ['1', '2'], combat_backend: 'rl' });
   assert.deepEqual(stripped.target_ids, [], 'P1-6: clear_hostiles must strip target_ids to []');
   assert.throws(() => bridge.setCombatMode({ active: false, combat_backend: 'legacy', expected_activation_id: 'wrong-act-id' }), /refusing unscoped disarm/);
+  // Live catch regression: bridge auto-disarms combatMode when client reports last_receipt matching active activation_id!
+  const exDone = bridge.exchange({
+    session: 's-strip', seq: 2, lifecycle: 'in_game',
+    observation: {
+      lifecycle: 'in_game',
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      combat_rl: { active: false, last_receipt: { activation_id: stripped.activation_id, outcome: 'cleared', handoff_reason: 'targets_eliminated' } },
+    },
+    results: [],
+  });
+  assert.equal(exDone.combat_mode.active, false, 'Bridge must auto-disarm combatMode once matching activation_id receipt arrives');
   const scopedOff = bridge.setCombatMode({ active: false, combat_backend: 'legacy', expected_activation_id: stripped.activation_id, expected_session: 's-strip' });
   assert.equal(scopedOff.active, false);
   assert.equal(scopedOff.disarm_activation_id, stripped.activation_id);
@@ -2274,6 +2303,46 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
     missTelemetryTrial.roundBackend = 'rl';
     await assert.rejects(missTelemetryTrial.restore(), /telemetry is missing/);
     assert.equal(missTelemetryOps.includes('rollback'), false, 'P0-D: missing RL telemetry must refuse live rollback');
+
+    // Live-caught regression: scoped cleanup disarm (backend_legacy / disabled) after timeout must NOT
+    // self-interrupt restore(), whereas genuine manual_takeover MUST still interrupt even if disarmed!
+    const cleanupState = {
+      connected: true, session: 's-to', lifecycle: 'in_game',
+      observation: {
+        ...base,
+        combat_rl: {
+          active: false,
+          last_receipt: { activation_id: 'rl-to-1', outcome: 'cancelled', handoff_reason: 'backend_legacy' },
+        },
+      },
+    };
+    assert.equal(
+      detectTrialInterruption({ state: cleanupState, expectedSession: 's-to', ownerIds: ['rl-to-1'], expectedDisarmedIds: ['rl-to-1'] }),
+      null,
+      'own scoped cleanup disarm (backend_legacy) must not trigger false control_cancelled interruption',
+    );
+    assert.equal(
+      detectTrialInterruption({ state: cleanupState, expectedSession: 's-to', ownerIds: ['rl-to-1'] })?.kind,
+      'control_cancelled',
+      'unexpected external backend_legacy cancellation during an active round must still interrupt',
+    );
+    const takeoverAfterDisarm = {
+      connected: true, session: 's-to', lifecycle: 'in_game',
+      observation: {
+        ...base,
+        combat_rl: {
+          active: false,
+          revoked_activation_id: 'rl-to-1',
+          revoked_reason: 'manual_takeover',
+          last_receipt: { activation_id: 'rl-to-1', outcome: 'cancelled', handoff_reason: 'manual_takeover' },
+        },
+      },
+    };
+    assert.equal(
+      detectTrialInterruption({ state: takeoverAfterDisarm, expectedSession: 's-to', ownerIds: ['rl-to-1'], expectedDisarmedIds: ['rl-to-1'] })?.kind,
+      'control_cancelled',
+      'manual_takeover must ALWAYS interrupt even if expectedDisarmedIds contains the activation_id',
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

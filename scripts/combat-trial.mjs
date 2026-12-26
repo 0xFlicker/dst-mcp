@@ -260,7 +260,7 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
 
 export const passedTrial = outcome => outcome === 'low_damage_win' || outcome === 'armored_tank_win';
 
-export function detectTrialInterruption({ state, expectedSession, action, ownerIds = [] }) {
+export function detectTrialInterruption({ state, expectedSession, action, ownerIds = [], expectedDisarmedIds = [] }) {
   const local = state?.observation?.local_control;
   if (action?.status === 'cancelled' || action?.result?.outcome === 'cancelled') return {
     kind: 'control_cancelled', source: 'action_status', action_id: action.id,
@@ -272,7 +272,10 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
   if (combatRl?.revoked_activation_id && ownerIds.includes(combatRl.revoked_activation_id)) return {
     kind: 'control_cancelled', source: 'combat_rl_revocation', owner_id: combatRl.revoked_activation_id,
     reason: combatRl.revoked_reason ?? 'Manual input revoked combat_rl ownership.' };
-  if (combatRl?.last_receipt?.outcome === 'cancelled' && ownerIds.includes(combatRl.last_receipt.activation_id)) return {
+  const expectedCleanupDisarm = combatRl?.last_receipt?.outcome === 'cancelled'
+    && expectedDisarmedIds.includes(combatRl.last_receipt.activation_id)
+    && (combatRl.last_receipt.handoff_reason === 'disabled' || combatRl.last_receipt.handoff_reason === 'backend_legacy');
+  if (combatRl?.last_receipt?.outcome === 'cancelled' && ownerIds.includes(combatRl.last_receipt.activation_id) && !expectedCleanupDisarm) return {
     kind: 'control_cancelled', source: 'combat_rl_receipt', owner_id: combatRl.last_receipt.activation_id,
     reason: combatRl.last_receipt.handoff_reason ?? 'Combat RL encounter was cancelled.' };
   if (combatRl?.active && combatRl.activation_id && !ownerIds.includes(combatRl.activation_id)) return {
@@ -477,7 +480,7 @@ export class CombatTrial {
       if (error.code === 'mcp_transport_error') this.interrupt({ kind: 'transport_failure', source: 'mcp_transport', reason: error.message });
       throw error;
     }
-    this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [] }));
+    this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [], expectedDisarmedIds: this.roundDisarmedRlIds ?? [] }));
     this.requireUninterrupted();
     // P0-D: Fail closed if RL telemetry is missing before rollback.
     if (this.roundBackend === 'rl' && state.observation?.combat_rl == null) {
@@ -488,6 +491,10 @@ export class CombatTrial {
       const ownedActId = state.observation.combat_rl?.activation_id;
       const scopedActId = ownedActId && (this.roundOwnerIds ?? []).includes(ownedActId)
         ? ownedActId : this.roundRlActivationId ?? undefined;
+      if (scopedActId) {
+        this.roundDisarmedRlIds ??= [];
+        if (!this.roundDisarmedRlIds.includes(scopedActId)) this.roundDisarmedRlIds.push(scopedActId);
+      }
       await this.call('dst_combat_mode', {
         active: false, combat_backend: 'legacy', ambush_armed: false,
         ...(scopedActId ? { expected_activation_id: scopedActId } : {}),
@@ -501,7 +508,7 @@ export class CombatTrial {
       const clearDeadline = Date.now() + 5_000;
       do {
         state = await this.observe();
-        this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [] }));
+        this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [], expectedDisarmedIds: this.roundDisarmedRlIds ?? [] }));
         this.requireUninterrupted();
         if (this.roundBackend === 'rl' && state.observation?.combat_rl == null) {
           throw new Error('Combat RL telemetry disappeared during restore disarm; refusing live rollback.');
@@ -518,6 +525,9 @@ export class CombatTrial {
       if (!state.connected || rlStillActiveOrMissing || state.observation.local_control?.encounter?.active) {
         throw new Error('Combat controller remained active after disarm; refusing live rollback.');
       }
+    }
+    if (this.roundBackend === 'rl' && state.observation?.combat_rl?.active !== false) {
+      throw new Error('Combat RL active state was not confirmed false before restore; refusing live rollback.');
     }
     const available = await this.server.request({ op: 'snapshots' });
     const current = available.snapshots.find(snapshot => snapshot.is_current);
@@ -659,7 +669,8 @@ export class CombatTrial {
     const shadowOrClockwork = isSanityShadow(prefabs[0]) || isClockwork(prefabs[0]);
     const priorCorpses = new Set((before.observation.mobs ?? []).filter(m => m.dead).map(m => String(m.target_id)));
     let houseFinishedAt, missingSince;
-    this.roundSession = before.session; this.roundOwnerIds = ownerIds; this.roundBackend = backend; this.roundRlActivationId = null;
+    const disarmedRlIds = [];
+    this.roundSession = before.session; this.roundOwnerIds = ownerIds; this.roundBackend = backend; this.roundRlActivationId = null; this.roundDisarmedRlIds = disarmedRlIds;
     this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant, backend, weapon, armor });
     await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     // Returned fixture identities and evaluator state never choose the actor's target.
@@ -960,6 +971,7 @@ export class CombatTrial {
           this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds }));
         }
         if (!this.interruption) {
+          if (!disarmedRlIds.includes(rlActivationId)) disarmedRlIds.push(rlActivationId);
           await this.call('dst_combat_mode', {
             active: false, combat_backend: 'legacy', ambush_armed: false,
             expected_activation_id: rlActivationId, expected_session: before.session,
@@ -1001,7 +1013,7 @@ export class CombatTrial {
       && (state.active_action || state.observation.local_control?.encounter?.active || state.observation.combat_rl?.active)) {
       try {
         state = await this.observe();
-        this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds }));
+        this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds, expectedDisarmedIds: disarmedRlIds }));
       } catch (error) {
         failure = `${failure ?? 'Cleanup observation unavailable'}; ${error.message}`;
         this.interrupt({ kind: 'transport_failure', source: 'mcp_transport', reason: error.message });

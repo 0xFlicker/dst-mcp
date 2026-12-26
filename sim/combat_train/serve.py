@@ -341,7 +341,7 @@ class CombatLivePolicyEngine:
             any_hostile = any(
                 (not self._is_normal_monkey(m))
                 and (bool(m.get("targeting", m.get("targeting_player", False))) or bool(m.get("hostile", False)))
-                and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 20.0
+                and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 28.0
                 for m in raw_mobs
             )
             if not any_hostile:
