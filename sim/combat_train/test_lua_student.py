@@ -957,6 +957,38 @@ lua.lua_close(L);
                         float(np.max(np.abs(got["verb_logits"][active_v] - ref["verb_logits"][active_v]))), 1e-5
                     )
 
+    def test_ppo_qat_training_on_lua_student(self) -> None:
+        from sim.combat_train.ppo import train_ppo
+        from sim.combat_train.test_combat_train import _MockCombatVecEnv
+
+        student = CombatLuaStudent(arch_variant="deepsets_gru")
+        student.set_fake_int8(True)
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = train_ppo(
+                "lua_ppo_qat_smoke",
+                stage="1",
+                total_steps=128,
+                num_envs=8,
+                rollout_len=16,
+                bptt_len=8,
+                ppo_epochs=1,
+                num_minibatches=2,
+                kl_init_coef=0.02,
+                eval_every=1,
+                eval_seeds_per_tier=4,
+                ticks_per_step=2,
+                out_dir=td,
+                model_override=student,
+                device_str="cpu",
+                env_factory=lambda cfg, n: _MockCombatVecEnv(cfg, n, max_ep_steps=8),
+                stop_after_update=1,
+            )
+            self.assertTrue(ckpt.is_file())
+            reloaded, meta = load_lua_student_checkpoint(ckpt, device="cpu")
+            self.assertTrue(reloaded.is_fake_int8())
+            self.assertEqual(reloaded.arch_variant, "deepsets_gru")
+            self.assertEqual(meta.get("ticks_per_step"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1449,6 +1449,7 @@ def train_ppo(
     out_dir: Path | str = Path(".local/combat_train"),
     init_ckpt: Optional[Path | str] = None,
     resume_ckpt: Optional[Path | str] = None,
+    model_override: Optional[Any] = None,
     unbury_verbs: bool = False,
     verb_bias_floor: Optional[float] = -6.0,
     device_str: str = "auto",
@@ -1501,7 +1502,30 @@ def train_ppo(
     best_score_by_stage: dict[int, tuple[float, float]] = {}
     best_score = (-1.0, -1e9)  # (val_win_rate, -val_avg_hits) for `best_stage`
 
-    if resume_ckpt is not None:
+    def _save_policy_ckpt(
+        path: Path | str,
+        mdl: Any,
+        metadata: Optional[dict[str, Any]] = None,
+        training_state: Optional[dict[str, Any]] = None,
+    ) -> None:
+        if hasattr(mdl, "arch_variant"):
+            from .lua_student import save_lua_student_checkpoint
+
+            save_lua_student_checkpoint(path, mdl, metadata=metadata)
+        else:
+            save_checkpoint(path, mdl, metadata=metadata, training_state=training_state)
+
+    if model_override is not None:
+        model = model_override.to(device)
+        if unbury_verbs:
+            ub_info = unbury_utility_verbs(model)
+            print(f"[PPO:{run_name}] Surgical logit unburying applied: {ub_info}", flush=True)
+        if kl_init_coef > 0.0:
+            ref_model = copy.deepcopy(model).to(device)
+            ref_model.eval()
+            for p in ref_model.parameters():
+                p.requires_grad_(False)
+    elif resume_ckpt is not None:
         model, _, ts = load_checkpoint_with_training_state(resume_ckpt, device=device, require_full=True)
         assert ts is not None
         start_update = int(ts.get("update", 0))
@@ -1986,7 +2010,7 @@ def train_ppo(
                 if eval_stage > best_stage or (eval_stage == best_stage and improved_stage):
                     best_stage = eval_stage
                     best_score = best_score_by_stage[eval_stage]
-                    save_checkpoint(
+                    _save_policy_ckpt(
                         best_ckpt,
                         model,
                         metadata={
@@ -2022,7 +2046,7 @@ def train_ppo(
             }
             if ref_model is not None:
                 training_state["ref_state_dict"] = ref_model.state_dict()
-            save_checkpoint(
+            _save_policy_ckpt(
                 latest_ckpt,
                 model,
                 metadata={
@@ -2031,6 +2055,7 @@ def train_ppo(
                     "global_steps": global_steps,
                     "stage": eval_stage if do_eval else curriculum.current_stage,
                     "next_stage": curriculum.current_stage,
+                    "ticks_per_step": int(ticks_per_step),
                     **val_meta,
                 },
                 training_state=training_state,
