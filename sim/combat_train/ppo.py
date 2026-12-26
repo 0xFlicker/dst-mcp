@@ -35,6 +35,12 @@ from . import (
     GOAL_ENGAGE_TARGET,
     GOAL_EVADE_AND_ESCAPE,
     GOAL_OFFSET,
+    HAZ_BISHOP_BLAST_FX,
+    HAZ_BISHOP_TARGET_FX,
+    HAZ_ROOK_CHARGE_LANE,
+    HAZARD_FEAT_DIM,
+    HAZARD_OFFSET,
+    MAX_HAZARDS,
     MAX_MOBS,
     MOB_FEAT_DIM,
     MOB_OFFSET,
@@ -48,6 +54,7 @@ from . import (
     V_CRAFT_ARMORWOOD,
     V_CRAFT_FOOTBALLHAT,
     V_CRAFT_TORCH,
+    V_DETACH_HEAD,
     V_DROP_LANTERN,
     V_EAT_HEAL_MEAT,
     V_EAT_HEAL_QUICK,
@@ -125,14 +132,14 @@ def compute_gae_gpu(
 class CombatRewardConfig:
     win_bonus: float = 12.0
     escape_bonus: float = 10.0
-    death_pen: float = 0.0               # Combined with Rust -10.0 + HP/hit/armor loss ~= -22 (beats 180s cowardly stall!)
+    death_pen: float = -4.0              # Discourages passive flight/face-tank deaths while -35.0 timeout still strictly dominates!
     timeout_pen: float = -35.0           # Combined with Rust -5.0 = -40.0 (stalling NEVER beats fighting!)
-    low_hit_win_bonus: float = 14.0      # Smooth exponential: 14.0 * 0.65^hits (0h=+14, 1h=+9.1, 2h=+5.9, 3h=+3.8, ...)
-    step_penalty: float = 0.003          # Gentle time urgency without punishing patient kiting or 35u beefalo splits
+    low_hit_win_bonus: float = 18.0      # Sharp exponential: 18.0 * 0.55^hits (0h=+18.0, 1h=+9.9, 2h=+5.4, 3h=+3.0, ...)
+    step_penalty: float = 0.005          # Breaks 140s Tallbird flight-paralysis without hurting patient 100s beefalo splits
     hp_loss_coef: float = 0.045          # Per HP lost (non-farmable; -0.45 per 10-HP armored hit)
     hp_heal_coef: float = 0.0            # MUST satisfy <= 0.9 * hp_loss_coef
     armor_loss_coef: float = 0.01        # Per armor durability lost on hit (-0.40 per 40-dur hit)
-    hit_taken_pen: float = 0.85          # Per combat hit detected (strong low-hit kiting discipline)
+    hit_taken_pen: float = 0.90          # Per combat hit detected (strong low-hit kiting discipline)
     wall_push_pen: float = 0.04          # Client-visible penalty for walking into blocked ray (clr < 0.12 = 2.4u)
     stall_pen: float = 0.02              # Client-visible anti-stall penalty on pillar/cliff dead-stops & wall-pinning
     unengaged_stall_pen: float = 0.025   # Non-farmable penalty ONLY when zero mobs aggroed & refusing to engage/approach
@@ -140,14 +147,17 @@ class CombatRewardConfig:
     unequip_melee_pen: float = 0.03      # Client-visible penalty for UNEQUIP_HANDS while holding a real melee weapon & lit
     redundant_swap_pen: float = 0.01     # Client-visible penalty for redundant/downgrading melee weapon swaps
     unprovoked_attack_pen: float = 0.05  # Attacking non-hostile bystander in DEFEND_ONLY
+    bystander_attack_pen: float = 0.15   # Attacking non-goal non-hostile bystander in ENGAGE_TARGET (#147/#149)
+    hazard_stay_pen: float = 0.06        # Standing inside Bishop reticle/blast FX or Rook charge lane (#147/#149)
     torch_slurtle_pen: float = 0.20      # Igniting slurtle/snurtle (300 dmg explosion!)
     dark_unequip_pen: float = 0.08       # Unequipping only light source in dark cave/night
     dark_step_pen: float = 0.05          # Staying in Charlie darkness (needs_light==1 & post in_light==0)
     overcraft_pen: float = 0.05          # Hoarding >= 3 hats / >= 2 torches, or crafting/tossing torch in daylight
     craft_cancel_pen: float = 0.05       # Aborting an in-progress craft voluntarily with zero item gain
     lantern_toggle_pen: float = 0.015    # Tiny friction against rapid DROP_LANTERN <-> PICKUP_LANTERN oscillation
+    torch_toggle_pen: float = 0.025      # Friction against rapid TOSS_TORCH <-> PICKUP_TORCH thrashing (#147/#149)
     escape_progress_coef: float = 0.02   # Bounded escape bearing progress in EVADE_AND_ESCAPE
-    rust_reward_weight: float = 1.0      # Balanced with kiting/low-hit shaping (prevents face-tank dominance)
+    rust_reward_weight: float = 0.75     # Balanced with kiting/low-hit shaping (prevents face-tank dominance)
 
     def validate(self) -> None:
         if self.hp_loss_coef < 0.0 or self.hp_heal_coef < 0.0:
@@ -158,6 +168,8 @@ class CombatRewardConfig:
             raise ValueError("wall_push_pen, stall_pen, unengaged_stall_pen, and light_weapon_atk_pen must be >= 0")
         if self.unequip_melee_pen < 0.0 or self.redundant_swap_pen < 0.0 or self.dark_step_pen < 0.0:
             raise ValueError("unequip_melee_pen, redundant_swap_pen, and dark_step_pen must be >= 0")
+        if self.bystander_attack_pen < 0.0 or self.hazard_stay_pen < 0.0 or self.torch_toggle_pen < 0.0:
+            raise ValueError("bystander_attack_pen, hazard_stay_pen, and torch_toggle_pen must be >= 0")
         if self.craft_cancel_pen < 0.0 or self.lantern_toggle_pen < 0.0:
             raise ValueError("craft_cancel_pen and lantern_toggle_pen must be >= 0")
         if self.hp_heal_coef > 0.0 and self.hp_heal_coef > 0.9 * self.hp_loss_coef + 1e-12:
@@ -168,8 +180,8 @@ class CombatRewardConfig:
 
 
 def _low_hit_tier_bonus(hits: int, max_bonus: float) -> float:
-    """Smooth exponential low-hit bonus: `max_bonus * 0.65^hits` (0h=+14, 1h=+9.1, 2h=+5.9, 3h=+3.8, ...)."""
-    return float(max_bonus) * (0.65 ** max(0, int(hits)))
+    """Sharp exponential low-hit bonus: `max_bonus * 0.55^hits` (0h=+18, 1h=+9.9, 2h=+5.4, 3h=+3.0, ...)."""
+    return float(max_bonus) * (0.55 ** max(0, int(hits)))
 
 
 CAVE_LIGHT_CYCLE_VERBS: tuple[int, ...] = (
@@ -189,11 +201,13 @@ STAGE2_UNBURY_VERBS: tuple[int, ...] = (
     V_EQUIP_AXE,
     V_EQUIP_FOOTBALLHAT,
     V_EQUIP_ARMORWOOD,
+    V_DETACH_HEAD,
     V_PICKUP_GROUND_GEAR,
     V_EQUIP_LANTERN,
     V_EQUIP_TORCH,
     V_DROP_LANTERN,
     V_PICKUP_LANTERN,
+    V_TOSS_TORCH,
     V_PICKUP_TORCH,
     V_REFUEL_LANTERN,
     V_EAT_HEAL_QUICK,
@@ -206,6 +220,21 @@ STAGE2_UNBURY_VERBS: tuple[int, ...] = (
 
 
 @torch.no_grad()
+def enforce_survival_verb_bias_floor(
+    model: CombatActorCritic,
+    floor: float = -6.0,
+) -> list[str]:
+    """Prevent rare survival utility verbs from collapsing to mathematical death (e.g. `-19.0`)."""
+    bias = model.utility_verb_head.bias
+    clamped: list[str] = []
+    for v in STAGE2_UNBURY_VERBS:
+        if float(bias[v].item()) < floor:
+            bias[v].fill_(float(floor))
+            clamped.append(VERB_NAMES[v])
+    return clamped
+
+
+@torch.no_grad()
 def unbury_utility_verbs(
     model: CombatActorCritic,
     *,
@@ -214,16 +243,12 @@ def unbury_utility_verbs(
     weight_damp: float = 0.5,
     light_cycle_bias_floor: float = 0.5,
     stage2_bias_floor: float = 0.0,
+    preserve_weights: bool = False,
 ) -> dict[str, Any]:
-    """Surgical logit unburying on warm-start (Stage 1 -> Stage 2/3 safe).
+    """Surgical logit unburying on warm-start (Stage 1 -> Stage 2/3 or post-BC safe).
 
-    1. Clamps any utility verb bias `< bias_floor` (`-4.0`) up to `bias_target` (`-1.5`).
-    2. Gently damps extreme weight rows (`* 0.5`) across all Stage 2 utility verbs (weapons,
-       armor swaps, gear pickup, cave light cycle, heals, Pan Flute, in-combat craft) and lifts
-       their bias floor (`>= 0.5` for cave light cycle, `>= 0.0` for remaining Stage 2 verbs) so
-       every dormant capability re-enters exploration cleanly without wiping positive firing states.
-    3. Ensures shared pointer head (`ptr_bias`, permutation-equivariant across all slots `0..15`)
-       is not deeply buried (`>= -1.5`).
+    When `preserve_weights=True` (recommended after Kickstart BC), lifts deeply negative survival
+    verb biases (`< -3.0` -> `-0.5`) WITHOUT damping BC's learned feature weights.
     """
     bias = model.utility_verb_head.bias
     weight = model.utility_verb_head.weight
@@ -237,11 +262,16 @@ def unbury_utility_verbs(
 
     light_set = set(CAVE_LIGHT_CYCLE_VERBS)
     for v in STAGE2_UNBURY_VERBS:
-        weight[v].mul_(float(weight_damp))
-        floor_v = float(light_cycle_bias_floor if v in light_set else stage2_bias_floor)
-        if float(bias[v].item()) < floor_v:
-            bias[v].fill_(floor_v)
-        unburied_stage2.append(VERB_NAMES[v])
+        if preserve_weights:
+            if float(bias[v].item()) < -3.0:
+                bias[v].fill_(-0.5)
+                unburied_stage2.append(VERB_NAMES[v])
+        else:
+            weight[v].mul_(float(weight_damp))
+            floor_v = float(light_cycle_bias_floor if v in light_set else stage2_bias_floor)
+            if float(bias[v].item()) < floor_v:
+                bias[v].fill_(floor_v)
+            unburied_stage2.append(VERB_NAMES[v])
 
     ptr_clamped = False
     if float(model.ptr_bias.item()) < bias_target:
@@ -300,6 +330,7 @@ def compute_combat_shaping(
     if np.any(is_atk):
         slot_k = np.clip(verbs - ATTACK_SLOT_OFFSET, 0, MAX_MOBS - 1)
         env_arange = np.arange(N)
+        tgt_exists = mobs_pre[env_arange, slot_k, 0] > 0.5
         tgt_sp = np.rint(mobs_pre[env_arange, slot_k, 1]).astype(np.int32)
         tgt_is_goal = mobs_pre[env_arange, slot_k, 11] > 0.5
         tgt_targeting = mobs_pre[env_arange, slot_k, 12] > 0.5
@@ -307,7 +338,7 @@ def compute_combat_shaping(
 
         holding_torch = pre_obs[:, SELF_OFFSET + 20 + 6] > 0.5
         if cfg.torch_slurtle_pen > 0.0:
-            bad_ignite = is_atk & holding_torch & ((tgt_sp == 21) | (tgt_sp == 22))
+            bad_ignite = is_atk & tgt_exists & holding_torch & ((tgt_sp == 21) | (tgt_sp == 22))
             rew -= np.where(bad_ignite, cfg.torch_slurtle_pen, 0.0).astype(np.float32)
 
         if cfg.light_weapon_atk_pen > 0.0:
@@ -328,8 +359,55 @@ def compute_combat_shaping(
 
         in_defend = pre_obs[:, GOAL_OFFSET + GOAL_DEFEND_ONLY] > 0.5
         if cfg.unprovoked_attack_pen > 0.0:
-            unprovoked = is_atk & in_defend & (~tgt_is_goal) & (~tgt_targeting) & (~tgt_hostile)
+            unprovoked = is_atk & tgt_exists & in_defend & (~tgt_is_goal) & (~tgt_targeting) & (~tgt_hostile)
             rew -= np.where(unprovoked, cfg.unprovoked_attack_pen, 0.0).astype(np.float32)
+
+        in_engage = pre_obs[:, GOAL_OFFSET + GOAL_ENGAGE_TARGET] > 0.5
+        if cfg.bystander_attack_pen > 0.0:
+            byst_atk = is_atk & tgt_exists & in_engage & (~tgt_is_goal) & (~tgt_targeting) & (~tgt_hostile)
+            rew -= np.where(byst_atk, cfg.bystander_attack_pen, 0.0).astype(np.float32)
+
+    # 2a-ii. Client-visible Bishop reticle/blast & Rook charge-lane hazard-stay penalty (#147/#149)
+    if cfg.hazard_stay_pen > 0.0:
+        haz_post = post_obs[:, HAZARD_OFFSET : HAZARD_OFFSET + MAX_HAZARDS * HAZARD_FEAT_DIM].reshape(
+            N, MAX_HAZARDS, HAZARD_FEAT_DIM
+        )
+        haz_valid = haz_post[:, :, 0] > 0.5
+        if np.any(haz_valid):
+            haz_kind = np.rint(haz_post[:, :, 1]).astype(np.int32)
+            haz_dx = haz_post[:, :, 2] * 25.0
+            haz_dz = haz_post[:, :, 3] * 25.0
+            haz_dist = haz_post[:, :, 4] * 25.0
+            haz_vx = haz_post[:, :, 5] * 16.0
+            haz_vz = haz_post[:, :, 6] * 16.0
+            haz_r = haz_post[:, :, 7] * 10.0
+            haz_dmg = haz_post[:, :, 8] > 0.5
+
+            in_bishop_fx = (
+                haz_valid
+                & (
+                    (haz_kind == HAZ_BISHOP_TARGET_FX)
+                    | ((haz_kind == HAZ_BISHOP_BLAST_FX) & haz_dmg)
+                )
+                & (haz_dist < haz_r + 0.5)
+            )
+            # Rook charge lane: center sits 6u ahead of Rook along (vx, vz); Wilson offset is (-dx, -dz)
+            vnorm = np.hypot(haz_vx, haz_vz)
+            has_vel = vnorm > 1e-3
+            ux = np.where(has_vel, haz_vx / np.maximum(vnorm, 1e-3), 1.0)
+            uz = np.where(has_vel, haz_vz / np.maximum(vnorm, 1e-3), 0.0)
+            along = (-haz_dx) * ux + (-haz_dz) * uz
+            perp = np.abs((-haz_dx) * (-uz) + (-haz_dz) * ux)
+            in_rook_lane = (
+                haz_valid
+                & (haz_kind == HAZ_ROOK_CHARGE_LANE)
+                & has_vel
+                & (along >= -6.0)
+                & (along <= 8.0)
+                & (perp < haz_r + 0.5)
+            )
+            in_danger_zone = (~is_done) & np.any(in_bishop_fx | in_rook_lane, axis=1)
+            rew -= np.where(in_danger_zone, cfg.hazard_stay_pen, 0.0).astype(np.float32)
 
     # 2b-i. Client-visible directional wall-push guard (#122): breaks fixed-compass NE wall-gluing
     # whenever Wilson chooses a walking move (`1..16`) directly into a blocked compass ray (`clr < 0.12 = 2.4u`).
@@ -519,7 +597,7 @@ def compute_combat_shaping(
         )
         rew -= np.where(craft_aborted, cfg.craft_cancel_pen, 0.0).astype(np.float32)
 
-    # 4c. Anti-lantern-toggle friction (destroys 140x DROP<->PICKUP oscillation without deterring 1-2x real placements)
+    # 4c. Anti-lantern & anti-torch toggle friction (destroys DROP<->PICKUP lantern & 57x TOSS<->PICKUP torch loops)
     if cfg.lantern_toggle_pen > 0.0:
         is_drop_lan = verbs == V_DROP_LANTERN
         is_pick_lan = verbs == V_PICKUP_LANTERN
@@ -530,6 +608,17 @@ def compute_combat_shaping(
             np.where(is_drop_lan | is_pick_lan, cfg.lantern_toggle_pen, 0.0),
         )
         rew -= lan_pen.astype(np.float32)
+
+    if cfg.torch_toggle_pen > 0.0:
+        is_toss_torch = verbs == V_TOSS_TORCH
+        is_pick_torch = verbs == V_PICKUP_TORCH
+        needs_light = pre_obs[:, SELF_OFFSET + 17] > 0.5
+        torch_pen = np.where(
+            (is_toss_torch | is_pick_torch) & (~needs_light),
+            2.0 * cfg.torch_toggle_pen,
+            np.where(is_toss_torch | is_pick_torch, cfg.torch_toggle_pen, 0.0),
+        )
+        rew -= torch_pen.astype(np.float32)
 
     # 5. Clean escape progress along explicit flee bearing in EVADE_AND_ESCAPE
     if cfg.escape_progress_coef > 0.0:
@@ -757,6 +846,7 @@ def train_ppo(
     init_ckpt: Optional[Path | str] = None,
     resume_ckpt: Optional[Path | str] = None,
     unbury_verbs: bool = False,
+    verb_bias_floor: Optional[float] = -6.0,
     device_str: str = "auto",
     reward_cfg: Optional[CombatRewardConfig] = None,
     lib_path: Optional[Path | str] = None,
@@ -1056,6 +1146,8 @@ def train_ppo(
                         loss.backward()
                         torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                         optimizer.step()
+                        if verb_bias_floor is not None:
+                            enforce_survival_verb_bias_floor(model, floor=float(verb_bias_floor))
 
                         pg_losses.append(float(pg_loss.item()))
                         vf_losses.append(float(vf_loss.item()))
@@ -1236,6 +1328,7 @@ def main() -> None:
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--unbury-verbs", action="store_true")
+    parser.add_argument("--verb-bias-floor", type=float, default=-6.0)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -1278,6 +1371,7 @@ def main() -> None:
         init_ckpt=args.init_ckpt,
         resume_ckpt=args.resume,
         unbury_verbs=args.unbury_verbs,
+        verb_bias_floor=args.verb_bias_floor,
         device_str=args.device,
         reward_cfg=rcfg,
     )

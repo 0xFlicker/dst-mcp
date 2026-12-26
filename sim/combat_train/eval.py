@@ -145,7 +145,7 @@ def _run_tier_env(
     device: torch.device,
     deterministic: bool = True,
     action_seed: int = 12345,
-    max_steps: int = 1850,
+    max_steps: int = 2700,
     use_bf16: bool = False,
     balanced: bool = False,
 ) -> TierEvalResult:
@@ -488,7 +488,8 @@ def export_failing_replays(
             with CombatVecEnv(num_envs=1, num_threads=1, config=cfg, lib_path=lib_path) as env:
                 obs, mm, vm = env.reset([sd])
                 hidden = model.init_hidden(1, device) if model is not None else None
-                for _ in range(cfg.max_steps + 10):
+                loop_cap = (int(cfg.max_steps) if (cfg.max_steps and cfg.max_steps > 0) else 2700) + 10
+                for _ in range(loop_cap):
                     if agent_kind == "random":
                         legal_m = np.nonzero(mm[0])[0]
                         legal_v = np.nonzero(vm[0])[0]
@@ -649,12 +650,133 @@ def evaluate_policy(
     }
 
 
+def evaluate_six_tier_balanced(
+    label: str,
+    agent_kind: str = "policy",
+    model: Optional[CombatActorCritic] = None,
+    *,
+    device: torch.device | str = "cpu",
+    split: str = "val",
+    singles_repeats: int = 4,
+    rtt_ms: float = 185.0,
+    deterministic: bool = True,
+    action_seed: int = 12345,
+    num_threads: int = 8,
+    lib_path: Optional[Path | str] = None,
+    env_factory: Optional[Callable[[CombatSimConfig, int], Any]] = None,
+    print_tables: bool = False,
+) -> dict[str, Any]:
+    """Run exact balanced 6-tier evaluation with guaranteed non-null hex schema/fingerprint stamps.
+
+    `singles_repeats=4` yields 156 singles (926 total eps); `singles_repeats=16` yields 624 singles
+    (1,394 total eps) for tight per-species 95% confidence intervals on final Val/Locked Test audits.
+    """
+    from .behavior_runner import format_behavior_runner_report
+
+    tier_counts = {
+        "singles": len(TIER_SCENARIO_IDS["singles"]) * max(1, int(singles_repeats)),
+        "groups": len(TIER_SCENARIO_IDS["groups"]) * 9,    # 144
+        "herds": len(TIER_SCENARIO_IDS["herds"]) * 52,     # 156
+        "waves": len(TIER_SCENARIO_IDS["waves"]) * 32,     # 160
+        "ruins": len(TIER_SCENARIO_IDS["ruins"]) * 22,     # 154
+        "escape": len(TIER_SCENARIO_IDS["escape"]) * 78,   # 156
+    }
+    out: dict[str, Any] = {
+        "label": label,
+        "agent_kind": agent_kind,
+        "split": split,
+        "rtt_ms": float(rtt_ms),
+        "deterministic": bool(deterministic),
+        "action_seed": int(action_seed),
+        "singles_repeats": int(singles_repeats),
+        "obs_schema_hash": f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}",
+        "engine_fingerprint": f"0x{EXPECTED_ENGINE_FINGERPRINT:016x}",
+        "tiers": {},
+        "by_scenario": {},
+        "by_species": {},
+        "buried_verbs_by_tier": {},
+        "spammed_verbs_by_tier": {},
+    }
+    tot_n = 0
+    tot_wins = 0.0
+    tot_deaths = 0.0
+    tot_to = 0.0
+    tot_hits = 0.0
+    tot_dmg = 0.0
+    tot_hp = 0.0
+    tot_illegal = 0
+    tot_takeovers = 0.0
+    tot_vcounts = np.zeros((VERB_ACTIONS,), dtype=np.int64)
+    tot_vlegal = np.zeros((VERB_ACTIONS,), dtype=np.int64)
+
+    for tier in EVAL_TIER_NAMES:
+        rep = evaluate_policy(
+            label=f"{label}_{tier}",
+            agent_kind=agent_kind,
+            model=model,
+            device=device,
+            split=split,
+            tiers=(tier,),
+            seeds_per_tier=tier_counts[tier],
+            rtt_ms=rtt_ms,
+            deterministic=deterministic,
+            action_seed=action_seed,
+            num_threads=num_threads,
+            lib_path=lib_path,
+            env_factory=env_factory,
+        )
+        if print_tables:
+            print(format_behavior_runner_report(rep), flush=True)
+        ts = rep["tiers"][tier]
+        out["tiers"][tier] = ts
+        out["by_scenario"].update(rep["by_scenario"])
+        out["buried_verbs_by_tier"][tier] = rep.get("buried_verbs", [])
+        out["spammed_verbs_by_tier"][tier] = rep.get("spammed_verbs", [])
+        if tier == "singles":
+            out["by_species"] = rep["by_species"]
+        for vc in rep.get("verb_census") or []:
+            vid = int(vc["verb_id"])
+            tot_vcounts[vid] += int(vc["count"])
+            tot_vlegal[vid] += int(vc["legal_steps"])
+
+        n = int(ts["n"])
+        tot_n += n
+        tot_wins += ts["win_rate"] * n
+        tot_deaths += ts["death_rate"] * n
+        tot_to += ts["timeout_rate"] * n
+        tot_hits += ts["avg_hits_taken"] * n
+        tot_dmg += ts["avg_dmg_taken"] * n
+        tot_hp += ts["avg_hp_end"] * n
+        tot_illegal += int(ts["illegal_action_attempts"])
+        tot_takeovers += ts["takeover_rate"] * n
+
+    out["overall"] = {
+        "n": tot_n,
+        "wins": int(round(tot_wins)),
+        "win_rate": tot_wins / max(1, tot_n),
+        "death_rate": tot_deaths / max(1, tot_n),
+        "timeout_rate": tot_to / max(1, tot_n),
+        "avg_hits_taken": tot_hits / max(1, tot_n),
+        "avg_dmg_taken": tot_dmg / max(1, tot_n),
+        "avg_hp_end": tot_hp / max(1, tot_n),
+        "illegal_action_attempts": tot_illegal,
+        "action_ok_rate": 1.0 if tot_illegal == 0 else max(0.0, 1.0 - tot_illegal / max(1, int(tot_vcounts.sum()))),
+        "takeover_rate": tot_takeovers / max(1, tot_n),
+    }
+    out["verb_totals"] = {
+        VERB_NAMES[v]: {"count": int(tot_vcounts[v]), "legal_steps": int(tot_vlegal[v])}
+        for v in range(VERB_ACTIONS)
+    }
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stratified Val/Test evaluation for combat_v1")
     parser.add_argument("--agent", required=True, help="'random', 'baseline', or path to checkpoint .pt")
     parser.add_argument("--split", default="val", choices=["val", "test"])
     parser.add_argument("--tiers", nargs="+", default=list(EVAL_TIER_NAMES), choices=list(EVAL_TIER_NAMES))
     parser.add_argument("--seeds-per-tier", type=int, default=32)
+    parser.add_argument("--singles-repeats", type=int, default=None, help="Run balanced 6-tier eval with N repeats/single (e.g. 4 or 16)")
     parser.add_argument("--rtt", type=float, default=185.0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--stochastic", action="store_true")
@@ -670,6 +792,23 @@ def main() -> None:
         kind = "policy"
         model, _ = load_checkpoint(args.agent, device=args.device)
         label = Path(args.agent).name
+
+    if args.singles_repeats is not None:
+        report = evaluate_six_tier_balanced(
+            label=label,
+            agent_kind=kind,
+            model=model,
+            device=args.device,
+            split=args.split,
+            singles_repeats=args.singles_repeats,
+            rtt_ms=args.rtt,
+            deterministic=not args.stochastic,
+            print_tables=True,
+        )
+        if args.save_json is not None:
+            args.save_json.parent.mkdir(parents=True, exist_ok=True)
+            args.save_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return
 
     report = evaluate_policy(
         label=label,

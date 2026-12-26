@@ -163,7 +163,7 @@ class CombatSimConfig:
     rtt_jitter_ms: float = 35.0
     rtt_min_ms: float = 120.0
     rtt_max_ms: float = 260.0
-    max_steps: int = 1800
+    max_steps: Optional[int] = None  # None/0 honors each scenario's true time budget (45s/120s/200s/240s/260s)
     heal_allowed: Optional[bool] = None
     allow_panflute: Optional[bool] = None
     allow_incombat_craft: Optional[bool] = None

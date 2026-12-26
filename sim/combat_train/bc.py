@@ -1,13 +1,20 @@
 """Minimal Kickstart Behavior Cloning (`bc.py`) for `combat_v1` (`game-autoresearch` Phase 4 Path 3).
 
 Strict train-only (`split="train"`, `train.bin` ONLY — zero `val.bin` / `test.bin` contamination!)
-trajectory collector and recurrent BPTT Behavior Cloning warm-starter for sparse multi-step
-exploration cliffs (`s2_beefalo_pair_day`, `s2_beefalo_pair_dusk_night`, `s2_clockwork_trio_2axe`,
-`s2_clockwork_knight_rook`, `s3_depthworm_wave_2`, `s3_depthworm_wave_4`,
-`s3_ruins_clockwork_monkeys_shadows`, `s1_snurtle`, `s1_tallbird`, `s1_engage_target_bystanders`,
-plus low-hit `singles`), blended with winning retention trajectories from an existing RL checkpoint
-so prior mastery (`ruins`, `escape`, `groups`, `waves`, `singles`) is preserved before launching
-**untethered** Outcome RL (`kl -> 0`).
+trajectory collector and recurrent BPTT Behavior Cloning warm-starter across ALL 67 active
+scenarios (`24 = s1_monkey_normal` excluded), honoring each scenario's true time budget
+(`max_steps=None` -> `45s/120s/200s/240s/260s`, never silently truncating at `180s`!).
+
+Features:
+- Collects filtered low-hit (`<= 1h` preferred) winning `ScriptedBaseline` trajectories across
+  every active scenario (`singles`, `groups`, `herds`, `waves`, `ruins`, `escape`) plus optional
+  teacher retention rollouts on scenarios where the warm-start policy already excels.
+- Tracks and upsamples episodes exercising all 11 critical survival utility verbs (`EQUIP_AXE`,
+  `EQUIP_FOOTBALLHAT`, `EQUIP_ARMORWOOD`, `DETACH_HEAD`, `PICKUP_GROUND_GEAR`, `EQUIP_LANTERN`,
+  `EQUIP_TORCH`, `PICKUP_LANTERN`, `CRAFT_TORCH`, `CRAFT_FOOTBALLHAT`, `EAT_HEAL_MEAT`) so zero
+  survival verbs remain buried entering untethered Outcome RL (`kl -> 0`).
+- Runs Post-BC 6-tier Val check (`val.bin`, zero scripts) reporting per-tier Win/Hits AND exact
+  survival-verb fire counts vs legal steps.
 """
 
 from __future__ import annotations
@@ -29,8 +36,21 @@ from . import (
     OBS_DIM,
     TRAIN_SEED_MIN,
     UTILITY_VERBS,
+    V_CRAFT_ARMORWOOD,
+    V_CRAFT_FOOTBALLHAT,
+    V_CRAFT_TORCH,
+    V_DETACH_HEAD,
+    V_EAT_HEAL_MEAT,
+    V_EQUIP_ARMORWOOD,
+    V_EQUIP_AXE,
+    V_EQUIP_FOOTBALLHAT,
+    V_EQUIP_LANTERN,
+    V_EQUIP_TORCH,
+    V_PICKUP_GROUND_GEAR,
+    V_PICKUP_LANTERN,
     VAL_SEED_MIN,
     VERB_ACTIONS,
+    VERB_NAMES,
 )
 from .behavior_runner import run_behavior_runner
 from .env import CombatSimConfig, CombatVecEnv
@@ -47,24 +67,72 @@ from .model import (
 )
 
 
-# Canonical sparse-cliff scenarios where pure zero-demo PPO hits multi-second exploration barriers
-CLIFF_SCENARIO_IDS: tuple[int, ...] = (
+# High-priority singles that suffered face-tanking or flight-paralysis in rev 5
+PRIORITY_SINGLES_IDS: tuple[int, ...] = (
+    3,   # s1_spider_spitter
     5,   # s1_tallbird
+    6,   # s1_beefalo
+    7,   # s1_werepig
+    8,   # s1_frankenpig
+    9,   # s1_pigman
+    13,  # s1_merm
+    19,  # s1_bunnyman
+    20,  # s1_bunnyman_beardlord
+    21,  # s1_slurtle
     22,  # s1_snurtle
+    23,  # s1_worm
+    28,  # s1_bishop
+    29,  # s1_bishop_nightmare
+    30,  # s1_rook
+    31,  # s1_rook_nightmare
+    33,  # s1_crawlingnightmare
+    34,  # s1_terrorbeak
+    35,  # s1_nightmarebeak
+    36,  # s1_ruinsnightmare
+    38,  # s1_slurper
     39,  # s1_engage_target_bystanders
-    43,  # s2_beefalo_pair_day
-    44,  # s2_beefalo_pair_dusk_night
-    47,  # s2_clockwork_knight_rook
-    48,  # s2_clockwork_trio_2axe
-    62,  # s3_depthworm_wave_2
-    63,  # s3_depthworm_wave_4
-    66,  # s3_ruins_clockwork_monkeys_shadows
 )
 
-# Retention scenarios where `stage3_r2/best.pt` already excels (blended into BC to prevent forgetting)
-RETENTION_SCENARIO_IDS: tuple[int, ...] = (
-    40, 41, 42, 45, 46, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-    60, 61, 64, 65, 66, 67,
+# Sparse multi-step cliffs & Stage 2/3 scenarios
+STAGE23_PRIORITY_IDS: tuple[int, ...] = (
+    43,  # s2_beefalo_pair_day
+    44,  # s2_beefalo_pair_dusk_night
+    46,  # s2_clockwork_pair_bishop_knight
+    47,  # s2_clockwork_knight_rook
+    48,  # s2_clockwork_trio_2axe
+    50,  # s2_shadow_trio
+    52,  # s2_bunnyman_pack_meat
+    55,  # s2_slurper_shadow
+    58,  # s2_dark_lantern_fight
+    59,  # s2_evade_and_escape_ruins
+    62,  # s3_depthworm_wave_2
+    63,  # s3_depthworm_wave_4
+    65,  # s3_ruins_corridor_chaos
+    66,  # s3_ruins_clockwork_monkeys_shadows
+    67,  # s3_ruins_escape_dark_chaos
+)
+
+# All remaining Stage 2/3 scenarios (full 67-scenario coverage!)
+STAGE23_OTHER_IDS: tuple[int, ...] = tuple(
+    sid
+    for sid in range(40, 68)
+    if sid not in STAGE23_PRIORITY_IDS and sid not in EXCLUDED_SCENARIO_IDS
+)
+
+# Rare critical survival verbs that must never stay buried (#147/#149)
+RARE_SURVIVAL_VERBS: tuple[int, ...] = (
+    V_EQUIP_AXE,
+    V_EQUIP_FOOTBALLHAT,
+    V_EQUIP_ARMORWOOD,
+    V_DETACH_HEAD,
+    V_PICKUP_GROUND_GEAR,
+    V_EQUIP_LANTERN,
+    V_EQUIP_TORCH,
+    V_PICKUP_LANTERN,
+    V_EAT_HEAL_MEAT,
+    V_CRAFT_TORCH,
+    V_CRAFT_FOOTBALLHAT,
+    V_CRAFT_ARMORWOOD,
 )
 
 
@@ -105,7 +173,7 @@ def collect_filtered_episodes(
     seed_base: int = TRAIN_SEED_MIN + 200_000,
     num_envs: int = 16,
     num_threads: int = 8,
-    max_steps: int = 2600,
+    max_steps: int = 2700,
     teacher_model: Optional[CombatActorCritic] = None,
     device: torch.device = torch.device("cpu"),
     lib_path: Optional[Path | str] = None,
@@ -141,13 +209,14 @@ def collect_filtered_episodes(
         stage = 1 if sid < 40 else (2 if sid < 60 else 3)
         return CombatSimConfig(
             stage=stage,
-            split="train",  # HARD LOCK: train.bin ONLY!
+            split="train",     # HARD LOCK: train.bin ONLY!
             auto_reset=False,
             randomize=bool(randomize),
             rtt_mean_ms=float(rtt_mean_ms),
             rtt_jitter_ms=float(rtt_jitter_ms),
             rtt_min_ms=max(0.0, float(rtt_mean_ms - rtt_jitter_ms)),
             rtt_max_ms=float(rtt_mean_ms + rtt_jitter_ms),
+            max_steps=None,    # Honor each scenario's true time budget (45s/120s/200s/240s/260s)!
             scenario_id=int(sid),
         )
 
@@ -244,7 +313,6 @@ def collect_filtered_episodes(
                     elif fallback_max_hits is None or hits <= fallback_max_hits:
                         fallback_wins.append(traj)
 
-            # Prefer lowest-hit wins up to `target_per_scenario`
             strict_wins.sort(key=lambda tr: tr.hits_taken)
             fallback_wins.sort(key=lambda tr: tr.hits_taken)
             chosen = strict_wins[:target_per_scenario]
@@ -272,6 +340,14 @@ def collect_filtered_episodes(
     }
 
 
+def summarize_dataset_verbs(episodes: Sequence[EpisodeTrajectory]) -> dict[str, int]:
+    counts = np.zeros((VERB_ACTIONS,), dtype=np.int64)
+    for ep in episodes:
+        bc = np.bincount(ep.v_act.astype(np.int64), minlength=VERB_ACTIONS)
+        counts += bc[:VERB_ACTIONS]
+    return {VERB_NAMES[v]: int(counts[v]) for v in RARE_SURVIVAL_VERBS}
+
+
 def pack_episodes_to_streams(
     episodes: Sequence[EpisodeTrajectory],
     *,
@@ -279,17 +355,12 @@ def pack_episodes_to_streams(
     bptt_len: int,
     rng: np.random.Generator,
 ) -> dict[str, np.ndarray]:
-    """Pack variable-length episodes into `num_streams` parallel contiguous streams aligned to `bptt_len`.
-
-    Every episode boundary sets `prev_done = 1.0` so the GRU hidden state resets cleanly without
-    bleeding across unrelated episodes. Trailing padding steps have `valid = 0.0`.
-    """
+    """Pack variable-length episodes into `num_streams` parallel contiguous streams aligned to `bptt_len`."""
     if not episodes:
         raise ValueError("Cannot pack an empty episode list")
     B = max(1, min(int(num_streams), len(episodes)))
     order = rng.permutation(len(episodes))
 
-    # Greedy load-balanced assignment to keep stream lengths tight (minimal padding waste!)
     stream_eps: list[list[EpisodeTrajectory]] = [[] for _ in range(B)]
     stream_lens = np.zeros((B,), dtype=np.int64)
     for idx in order:
@@ -321,7 +392,7 @@ def pack_episodes_to_streams(
             m_act[cur : cur + L, b] = ep.m_act
             v_act[cur : cur + L, b] = ep.v_act
             prev_done[cur : cur + L, b] = 0.0
-            prev_done[cur, b] = 1.0  # Exact GRU reset on episode start!
+            prev_done[cur, b] = 1.0
             valid[cur : cur + L, b] = 1.0
             cur += L
 
@@ -343,16 +414,17 @@ def train_bc(
     *,
     init_ckpt: Optional[Path | str],
     out_ckpt: Path | str,
-    epochs: int = 8,
+    epochs: int = 12,
     num_streams: int = 64,
     bptt_len: int = 64,
     lr: float = 3e-4,
     lr_end: float = 3e-5,
-    util_verb_weight: float = 2.5,
+    util_verb_weight: float = 4.0,
+    rare_verb_weight: float = 6.0,
     move_loss_weight: float = 1.0,
     verb_loss_weight: float = 1.0,
     max_grad_norm: float = 1.0,
-    unbury_bias_floor: float = -4.0,
+    unbury_bias_floor: float = -3.0,
     seed: int = 777,
     device_str: str = "auto",
     model_override: Optional[CombatActorCritic] = None,
@@ -379,15 +451,25 @@ def train_bc(
     else:
         model = CombatActorCritic(d_model=128, hidden_dim=256, num_attn_layers=2, use_gru=True).to(device)
 
-    # Gently un-freeze any deeply buried utility verb bias (< -4.0 -> -1.5) so BC gradients flow cleanly
+    # Surgically lift buried survival verb biases (< -3.0 -> -0.5) before BC so gradients flow cleanly!
     with torch.no_grad():
         for v in range(UTILITY_VERBS):
             if float(model.utility_verb_head.bias[v].item()) < unbury_bias_floor:
-                model.utility_verb_head.bias[v].fill_(-1.5)
+                model.utility_verb_head.bias[v].fill_(-0.5)
 
+    rare_ids_t = torch.tensor(RARE_SURVIVAL_VERBS, dtype=torch.long, device=device)
     optimizer = make_adam_fast(model.parameters(), lr=lr, eps=1e-5, device=device)
     history: list[dict[str, Any]] = []
     t0 = time.perf_counter()
+
+    # Duplicate episodes that fire rare survival verbs once so rare gear/light/heal verbs get rich updates
+    rare_set = set(RARE_SURVIVAL_VERBS)
+    train_eps: list[EpisodeTrajectory] = list(episodes)
+    rare_bonus_eps = [
+        ep for ep in episodes if any(int(v) in rare_set for v in np.unique(ep.v_act))
+    ]
+    if rare_bonus_eps:
+        train_eps.extend(rare_bonus_eps)
 
     for ep_i in range(1, int(epochs) + 1):
         frac = (ep_i - 1) / max(1, int(epochs) - 1)
@@ -396,7 +478,7 @@ def train_bc(
             pg["lr"] = cur_lr
 
         packed = pack_episodes_to_streams(
-            episodes, num_streams=num_streams, bptt_len=bptt_len, rng=rng
+            train_eps, num_streams=num_streams, bptt_len=bptt_len, rng=rng
         )
         T_pad = int(packed["T_pad"])
         B = int(packed["num_streams"])
@@ -441,7 +523,12 @@ def train_bc(
 
             m_causal = compute_move_causal_mask(o_ch, va_ch) * vld_ch
             is_util = ((va_ch >= 1) & (va_ch < UTILITY_VERBS)).to(dtype=torch.float32) * vld_ch
-            v_weights = vld_ch * (1.0 + (float(util_verb_weight) - 1.0) * is_util)
+            is_rare = torch.isin(va_ch, rare_ids_t).to(dtype=torch.float32) * vld_ch
+            v_weights = vld_ch * (
+                1.0
+                + (float(util_verb_weight) - 1.0) * is_util
+                + max(0.0, float(rare_verb_weight) - float(util_verb_weight)) * is_rare
+            )
 
             with make_autocast(device, use_bf16):
                 m_logits, v_logits, _, hidden = model.forward_sequence(o_ch, pd_ch, hidden)
@@ -509,7 +596,9 @@ def train_bc(
         "init_ckpt": str(init_ckpt) if init_ckpt is not None else None,
         "epochs": int(epochs),
         "episodes": len(episodes),
+        "rare_upsampled_episodes": len(rare_bonus_eps),
         "transitions": int(sum(len(e.m_act) for e in episodes)),
+        "rare_survival_verb_steps": summarize_dataset_verbs(episodes),
         "history": history,
         **(metadata_extra or {}),
     }
@@ -519,21 +608,22 @@ def train_bc(
 
 def run_kickstart_bc_pipeline(
     *,
-    init_ckpt: Path | str,
-    out_dir: Path | str = Path(".local/combat_train/stage3_r3_bc"),
-    cliff_eps_per_scen: int = 28,
-    singles_eps_per_scen: int = 6,
-    retention_eps_per_scen: int = 8,
-    epochs: int = 10,
+    init_ckpt: Optional[Path | str],
+    out_dir: Path | str = Path(".local/combat_train/stage3_rev6_bc"),
+    priority_singles_eps: int = 16,
+    other_singles_eps: int = 8,
+    stage23_priority_eps: int = 24,
+    stage23_other_eps: int = 10,
+    epochs: int = 12,
     lr: float = 3e-4,
     lr_end: float = 3e-5,
     num_envs: int = 32,
     num_threads: int = 12,
     eval_seeds_per_tier: int = 80,
-    seed: int = 777,
+    seed: int = 888,
     device_str: str = "auto",
 ) -> Path:
-    """Full Phase 4 Path 3 Kickstart BC pipeline on `train.bin` ONLY -> Val retention check."""
+    """Full 67-scenario train-only Kickstart BC pipeline on `train.bin` -> Post-BC Val gate."""
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     device = (
@@ -541,101 +631,105 @@ def run_kickstart_bc_pipeline(
         if device_str == "auto"
         else torch.device(device_str)
     )
-    teacher, _ = load_checkpoint(init_ckpt, device=device, allow_engine_fingerprint_mismatch=True)
-
     t0 = time.perf_counter()
-    print("[BC] 1/4 Collecting ScriptedBaseline sparse-cliff wins on train.bin (canonical + randomized)...", flush=True)
-    # Mix 50% exact early-game canonical kit on train.bin + 50% randomized survival/early mix on train.bin
-    cliff_canon_eps, st_cliff_c = collect_filtered_episodes(
-        CLIFF_SCENARIO_IDS,
-        source="baseline",
-        target_per_scenario=max(1, cliff_eps_per_scen // 2),
-        max_attempts_per_scenario=max(48, cliff_eps_per_scen * 4),
-        max_hits=None,
-        randomize=False,
-        seed_base=TRAIN_SEED_MIN + 100_000,
-        num_envs=num_envs,
-        num_threads=num_threads,
-    )
-    cliff_rand_eps, st_cliff_r = collect_filtered_episodes(
-        CLIFF_SCENARIO_IDS,
-        source="baseline",
-        target_per_scenario=max(1, cliff_eps_per_scen - cliff_eps_per_scen // 2),
-        max_attempts_per_scenario=max(48, cliff_eps_per_scen * 4),
-        max_hits=None,
-        randomize=True,
-        seed_base=TRAIN_SEED_MIN + 200_000,
-        num_envs=num_envs,
-        num_threads=num_threads,
-    )
-    print(
-        f"[BC] Cliff baseline collected: canon={st_cliff_c['episodes']} eps ({st_cliff_c['transitions']:,} steps), "
-        f"rand={st_cliff_r['episodes']} eps ({st_cliff_r['transitions']:,} steps) in {time.perf_counter()-t0:.1f}s",
-        flush=True,
-    )
 
-    print("[BC] 2/4 Collecting ScriptedBaseline low-hit singles (<=1 hit preferred) on train.bin...", flush=True)
-    singles_sids = [s for s in TIER_SCENARIO_IDS["singles"] if s not in CLIFF_SCENARIO_IDS]
-    singles_eps, st_singles = collect_filtered_episodes(
-        singles_sids,
+    # 1. Priority singles (<=1 hit preferred, canonical + randomized on train.bin)
+    print("[BC] 1/4 Collecting <=1h ScriptedBaseline priority singles on train.bin...", flush=True)
+    ps_c, st_ps_c = collect_filtered_episodes(
+        PRIORITY_SINGLES_IDS,
         source="baseline",
-        target_per_scenario=singles_eps_per_scen,
-        max_attempts_per_scenario=max(32, singles_eps_per_scen * 4),
+        target_per_scenario=max(1, priority_singles_eps // 2),
+        max_attempts_per_scenario=max(32, priority_singles_eps * 3),
         max_hits=1,
-        fallback_max_hits=3,
+        fallback_max_hits=None,
+        randomize=False,
+        seed_base=TRAIN_SEED_MIN + 50_000,
+        num_envs=num_envs,
+        num_threads=num_threads,
+    )
+    ps_r, st_ps_r = collect_filtered_episodes(
+        PRIORITY_SINGLES_IDS,
+        source="baseline",
+        target_per_scenario=max(1, priority_singles_eps - priority_singles_eps // 2),
+        max_attempts_per_scenario=max(32, priority_singles_eps * 3),
+        max_hits=1,
+        fallback_max_hits=None,
         randomize=True,
-        seed_base=TRAIN_SEED_MIN + 300_000,
+        seed_base=TRAIN_SEED_MIN + 150_000,
         num_envs=num_envs,
         num_threads=num_threads,
     )
     print(
-        f"[BC] Low-hit singles baseline collected: {st_singles['episodes']} eps ({st_singles['transitions']:,} steps)",
+        f"[BC] Priority singles: canon={st_ps_c['episodes']} ({st_ps_c['transitions']:,}), "
+        f"rand={st_ps_r['episodes']} ({st_ps_r['transitions']:,}) in {time.perf_counter()-t0:.1f}s",
         flush=True,
     )
 
-    print("[BC] 3/4 Collecting teacher retention wins (ruins, escape, groups, waves) on train.bin...", flush=True)
-    ret_canon_eps, st_ret_c = collect_filtered_episodes(
-        RETENTION_SCENARIO_IDS,
-        source="teacher",
-        target_per_scenario=max(1, retention_eps_per_scen // 2),
-        max_attempts_per_scenario=max(16, retention_eps_per_scen * 2),
+    # 2. Remaining singles (<=1 hit preferred, randomized on train.bin)
+    other_singles = [s for s in TIER_SCENARIO_IDS["singles"] if s not in PRIORITY_SINGLES_IDS]
+    print("[BC] 2/4 Collecting <=1h ScriptedBaseline remaining singles on train.bin...", flush=True)
+    os_r, st_os_r = collect_filtered_episodes(
+        other_singles,
+        source="baseline",
+        target_per_scenario=other_singles_eps,
+        max_attempts_per_scenario=max(24, other_singles_eps * 3),
+        max_hits=1,
+        fallback_max_hits=None,
+        randomize=True,
+        seed_base=TRAIN_SEED_MIN + 260_000,
+        num_envs=num_envs,
+        num_threads=num_threads,
+    )
+    print(f"[BC] Remaining singles: {st_os_r['episodes']} ({st_os_r['transitions']:,})", flush=True)
+
+    # 3. Stage 2/3 priority scenarios (canonical + randomized on train.bin, full 240s/260s horizon!)
+    print("[BC] 3/4 Collecting ScriptedBaseline Stage 2/3 priority & other scenarios on train.bin...", flush=True)
+    s23_c, st_s23_c = collect_filtered_episodes(
+        STAGE23_PRIORITY_IDS,
+        source="baseline",
+        target_per_scenario=max(1, stage23_priority_eps // 2),
+        max_attempts_per_scenario=max(48, stage23_priority_eps * 4),
         max_hits=None,
         randomize=False,
+        seed_base=TRAIN_SEED_MIN + 380_000,
+        num_envs=num_envs,
+        num_threads=num_threads,
+    )
+    s23_r, st_s23_r = collect_filtered_episodes(
+        STAGE23_PRIORITY_IDS,
+        source="baseline",
+        target_per_scenario=max(1, stage23_priority_eps - stage23_priority_eps // 2),
+        max_attempts_per_scenario=max(48, stage23_priority_eps * 4),
+        max_hits=None,
+        randomize=True,
         seed_base=TRAIN_SEED_MIN + 500_000,
         num_envs=num_envs,
         num_threads=num_threads,
-        teacher_model=teacher,
-        device=device,
     )
-    ret_rand_eps, st_ret_r = collect_filtered_episodes(
-        RETENTION_SCENARIO_IDS,
-        source="teacher",
-        target_per_scenario=max(1, retention_eps_per_scen - retention_eps_per_scen // 2),
-        max_attempts_per_scenario=max(16, retention_eps_per_scen * 2),
+    s23_o, st_s23_o = collect_filtered_episodes(
+        STAGE23_OTHER_IDS,
+        source="baseline",
+        target_per_scenario=stage23_other_eps,
+        max_attempts_per_scenario=max(24, stage23_other_eps * 3),
         max_hits=None,
         randomize=True,
-        seed_base=TRAIN_SEED_MIN + 600_000,
+        seed_base=TRAIN_SEED_MIN + 650_000,
         num_envs=num_envs,
         num_threads=num_threads,
-        teacher_model=teacher,
-        device=device,
     )
-    ret_eps = ret_canon_eps + ret_rand_eps
-    st_ret = {
-        "canon": st_ret_c,
-        "rand": st_ret_r,
-        "episodes": st_ret_c["episodes"] + st_ret_r["episodes"],
-        "transitions": st_ret_c["transitions"] + st_ret_r["transitions"],
-    }
     print(
-        f"[BC] Teacher retention collected: {st_ret['episodes']} eps ({st_ret['transitions']:,} steps)",
+        f"[BC] Stage 2/3 baseline: prio_canon={st_s23_c['episodes']} ({st_s23_c['transitions']:,}), "
+        f"prio_rand={st_s23_r['episodes']} ({st_s23_r['transitions']:,}), "
+        f"other={st_s23_o['episodes']} ({st_s23_o['transitions']:,})",
         flush=True,
     )
 
-    all_eps = cliff_canon_eps + cliff_rand_eps + singles_eps + ret_eps
+    all_eps = ps_c + ps_r + os_r + s23_c + s23_r + s23_o
+    rare_counts = summarize_dataset_verbs(all_eps)
     total_steps = int(sum(len(e.m_act) for e in all_eps))
     print(
-        f"[BC] 4/4 Training recurrent BPTT BC on {len(all_eps)} train-only episodes ({total_steps:,} steps)...",
+        f"[BC] 4/4 Training recurrent BPTT BC on {len(all_eps)} train-only episodes ({total_steps:,} steps)\n"
+        f"     Rare survival verb steps in BC dataset: {rare_counts}",
         flush=True,
     )
     bc_ckpt = out_p / "bc.pt"
@@ -648,23 +742,26 @@ def run_kickstart_bc_pipeline(
         bptt_len=64,
         lr=lr,
         lr_end=lr_end,
-        util_verb_weight=2.5,
+        util_verb_weight=4.0,
+        rare_verb_weight=6.0,
         seed=seed,
         device_str=str(device),
         metadata_extra={
             "collection": {
-                "cliff_canon": st_cliff_c,
-                "cliff_rand": st_cliff_r,
-                "singles_lowhit": st_singles,
-                "teacher_retention": st_ret,
+                "priority_singles_canon": st_ps_c,
+                "priority_singles_rand": st_ps_r,
+                "other_singles_rand": st_os_r,
+                "stage23_priority_canon": st_s23_c,
+                "stage23_priority_rand": st_s23_r,
+                "stage23_other_rand": st_s23_o,
             }
         },
     )
 
     if eval_seeds_per_tier > 0:
-        print(f"\n[BC] Running 6-Tier Val check ({eval_seeds_per_tier}/tier, val.bin) on {bc_ckpt}...", flush=True)
+        print(f"\n[BC] Running Post-BC 6-Tier Val gate ({eval_seeds_per_tier}/tier, val.bin) on {bc_ckpt}...", flush=True)
         val_rep = run_behavior_runner(
-            label="stage3_r3_bc_val",
+            label="stage3_rev6_bc_val",
             agent_kind="policy",
             model=model,
             device=device,
@@ -673,6 +770,15 @@ def run_kickstart_bc_pipeline(
             seeds_per_tier=eval_seeds_per_tier,
             print_tables=True,
         )
+        vc_map = {int(v["verb_id"]): v for v in val_rep.get("verb_census") or []}
+        print("\n[BC] Post-BC Val Survival Verb Fire Census (count / legal_steps, use%, mean/min logit, gap):")
+        for vid in RARE_SURVIVAL_VERBS:
+            vc = vc_map.get(vid, {})
+            print(
+                f"  {VERB_NAMES[vid]:20s}: {vc.get('count', 0):5d} / {vc.get('legal_steps', 0):6d} "
+                f"({vc.get('use_when_legal_pct', 0.0):5.2f}% | mean={vc.get('mean_logit')} "
+                f"min={vc.get('min_logit')} gap={vc.get('mean_legal_gap')} buried={vc.get('buried')})"
+            )
         (out_p / "bc_val_report.json").write_text(json.dumps(val_rep, indent=2), encoding="utf-8")
 
     (out_p / "bc_collection_summary.json").write_text(
@@ -682,28 +788,30 @@ def run_kickstart_bc_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Kickstart Behavior Cloning on train.bin for combat_v1")
-    parser.add_argument("--init-ckpt", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, default=Path(".local/combat_train/stage3_r3_bc"))
-    parser.add_argument("--cliff-eps", type=int, default=28)
-    parser.add_argument("--singles-eps", type=int, default=6)
-    parser.add_argument("--retention-eps", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=10)
+    parser = argparse.ArgumentParser(description="Full-roster train-only Kickstart BC for combat_v1")
+    parser.add_argument("--init-ckpt", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, default=Path(".local/combat_train/stage3_rev6_bc"))
+    parser.add_argument("--priority-singles-eps", type=int, default=16)
+    parser.add_argument("--other-singles-eps", type=int, default=8)
+    parser.add_argument("--stage23-priority-eps", type=int, default=24)
+    parser.add_argument("--stage23-other-eps", type=int, default=10)
+    parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-end", type=float, default=3e-5)
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--num-threads", type=int, default=12)
     parser.add_argument("--eval-seeds", type=int, default=80)
-    parser.add_argument("--seed", type=int, default=777)
+    parser.add_argument("--seed", type=int, default=888)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
     out = run_kickstart_bc_pipeline(
         init_ckpt=args.init_ckpt,
         out_dir=args.out_dir,
-        cliff_eps_per_scen=args.cliff_eps,
-        singles_eps_per_scen=args.singles_eps,
-        retention_eps_per_scen=args.retention_eps,
+        priority_singles_eps=args.priority_singles_eps,
+        other_singles_eps=args.other_singles_eps,
+        stage23_priority_eps=args.stage23_priority_eps,
+        stage23_other_eps=args.stage23_other_eps,
         epochs=args.epochs,
         lr=args.lr,
         lr_end=args.lr_end,

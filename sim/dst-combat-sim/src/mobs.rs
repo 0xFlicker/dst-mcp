@@ -1323,7 +1323,7 @@ impl Mob {
                 self.sleep_rem_secs = (self.sleep_rem_secs - DT).max(0.0);
                 if self.state_ticks >= self.state_dur_ticks {
                     if self.sleep_rem_secs <= 0.0 {
-                        if self.should_wake_test(arena) {
+                        if self.should_wake_test(player, arena) {
                             self.enter_state(MobState::SleepPst, Self::sleep_pst_ticks(self.species));
                         } else {
                             self.sleep_rem_secs =
@@ -1339,7 +1339,7 @@ impl Mob {
                 self.sleep_rem_secs = (self.sleep_rem_secs - DT).max(0.0);
                 if self.sleep_rem_secs <= 0.0 {
                     // CX-24a (`sleeper.lua:310-321`): `20s` schedules a wake TEST; if predicate fails, reschedule!
-                    if self.should_wake_test(arena) {
+                    if self.should_wake_test(player, arena) {
                         self.enter_state(MobState::SleepPst, Self::sleep_pst_ticks(self.species));
                     } else {
                         self.sleep_rem_secs =
@@ -1715,21 +1715,55 @@ impl Mob {
         self.sync_client_tags(true);
     }
 
-    /// CX-24a (`sleeper.lua:75-158`): wake-test predicate evaluated after the 20s initial delay
-    /// and periodically thereafter (`sleeper_testperiod + U(-0.5, +0.5)`).
+    /// Exact Build `768999` wake-test predicate (`sleeper.lua:75-158` + per-species `SetWakeTest`):
+    /// evaluated after the `20.0 s` Pan Flute initial delay and periodically thereafter
+    /// (`sleeper_testperiod + U(-0.5, +0.5)`). Fixes Cave/Ruins infinite sleep (`rev 6`).
     #[inline]
-    fn should_wake_test(&self, arena: &ArenaState) -> bool {
-        if self.target == MobTarget::Player {
+    fn should_wake_test(&self, player: &Player, arena: &ArenaState) -> bool {
+        // StandardWakeChecks: active combat target, burning, or frozen always wakes!
+        if self.target == MobTarget::Player || self.burn_rem_secs > 0.0 || self.frozen_ticks > 0 {
             return true;
         }
-        let nocturnal = self.species.is_spider()
-            || self.species.is_bunnyman()
-            || matches!(self.species, SpeciesId::Bat | SpeciesId::Slurper);
-        if nocturnal {
-            arena.needs_light
-        } else {
-            !arena.needs_light
+        if self.species.is_chess() {
+            // `clockwork_common.lua:34-61`: INDEPENDENT of day/night/cave light!
+            return dist(self.x, self.z, player.x, player.z) <= 20.0
+                || dist(self.x, self.z, self.home_x, self.home_z) >= 1.0;
         }
+        if self.species == SpeciesId::Slurper {
+            // `slurper.lua:213-235`: INDEPENDENT of day/night/cave light!
+            return dist(self.x, self.z, self.home_x, self.home_z) >= 5.0;
+        }
+        if self.species.is_spider() {
+            // Nocturnal cavedweller (`spider.lua`): wakes on cave dusk/night or surface night / <=10u player
+            return if arena.is_cave {
+                !arena.cave_is_day
+            } else {
+                arena.needs_light || dist(self.x, self.z, player.x, player.z) <= 10.0
+            };
+        }
+        if matches!(
+            self.species,
+            SpeciesId::MonkeyNormal
+                | SpeciesId::MonkeyNightmare
+                | SpeciesId::Bunnyman
+                | SpeciesId::BunnymanBeardlord
+                | SpeciesId::Bat
+        ) {
+            // Nocturnal `"cavedweller"` (`monkey.lua`, `bunnyman.lua`, `bat.lua`): cave dusk/night wakes!
+            return if arena.is_cave {
+                !arena.cave_is_day
+            } else {
+                arena.needs_light
+            };
+        }
+        if matches!(self.species, SpeciesId::Merm | SpeciesId::Mole) {
+            return arena.is_cave || arena.needs_light;
+        }
+        if self.species.is_panflute_immune() {
+            return true;
+        }
+        // Diurnal surface mobs (`beefalo`, `hound*`, `pigman`, `werepig`, `tallbird`, `bee*`, `frog`, `unknown`)
+        !arena.is_cave && !arena.needs_light
     }
 
     fn should_passive_aggro(&self, player: &Player, d_player: f32, spring_mod: f32) -> bool {
@@ -2588,7 +2622,7 @@ impl Mob {
                 self.state = MobState::Idle;
                 return;
             }
-        } else {
+        } else if self.species != SpeciesId::MonkeyNormal {
             self.fleeing_runaway = false;
         }
 

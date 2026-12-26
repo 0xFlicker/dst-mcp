@@ -13,6 +13,7 @@ import { isClockwork, isEvadeScenario, isSanityShadow, passageScenarios, scenari
 import { provisionScenarios } from './provision-fixtures.mjs';
 import { isBeefaloPair, ObservedBeefaloPair, scoreHerdSplit } from './beefalo-pair.mjs';
 import { computeRuntimeBuild, runtimeFiles } from '../src/runtime-build.mjs';
+import { workspaceLit } from '../src/survival.mjs';
 
 const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms));
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
@@ -35,6 +36,72 @@ export async function verifyRuntimeBuild(state) {
   const source = await readFile(join(projectRoot, 'mod', 'modmain.lua'), 'utf8');
   const expected = source.match(/local adapter_version = "([^"]+)"/)?.[1];
   if (!expected || state.observation.adapter?.version !== expected) throw new Error('Running native adapter revision differs from current source; restart the client before scoring trials.');
+}
+
+const hex64Pattern = /^0x[0-9a-f]{16}$/i;
+const sha256Pattern = /^[0-9a-f]{64}$/i;
+
+export async function readExpectedCombatHashes() {
+  const initSource = await readFile(join(projectRoot, 'sim', 'combat_train', '__init__.py'), 'utf8');
+  const obsMatch = initSource.match(/EXPECTED_OBS_SCHEMA_HASH\s*=\s*0x([0-9a-fA-F_]+)/);
+  const engMatch = initSource.match(/EXPECTED_ENGINE_FINGERPRINT\s*=\s*0x([0-9a-fA-F_]+)/);
+  if (!obsMatch || !engMatch) throw new Error('Could not read EXPECTED_OBS_SCHEMA_HASH / EXPECTED_ENGINE_FINGERPRINT from sim/combat_train/__init__.py.');
+  return {
+    obs_schema_hash: `0x${obsMatch[1].replace(/_/g, '').toLowerCase().padStart(16, '0')}`,
+    engine_fingerprint: `0x${engMatch[1].replace(/_/g, '').toLowerCase().padStart(16, '0')}`,
+  };
+}
+
+export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expectedHashes } = {}) {
+  const url = `http://127.0.0.1:${policyPort}/health`;
+  let response;
+  try {
+    response = await fetchFn(url, { signal: AbortSignal.timeout(5_000) });
+  } catch (error) {
+    throw new Error(`Combat RL policy server health check failed at ${url}: ${error.message}`, { cause: error });
+  }
+  if (!response?.ok) throw new Error(`Combat RL policy server returned HTTP ${response?.status ?? 'unknown'} at ${url}.`);
+  const health = await response.json();
+  if (health?.ok !== true) throw new Error('Combat RL policy server reported unhealthy status.');
+  if (health.deterministic !== true) throw new Error('Combat RL policy server must run in deterministic mode for scored trials.');
+  if (typeof health.ckpt_sha256 !== 'string' || !sha256Pattern.test(health.ckpt_sha256)) {
+    throw new Error('Combat RL policy server must serve a SHA-256 verified checkpoint (not random-init) for scored trials.');
+  }
+  if (typeof health.obs_schema_hash !== 'string' || !hex64Pattern.test(health.obs_schema_hash)) {
+    throw new Error('Combat RL policy server health response is missing a valid obs_schema_hash.');
+  }
+  if (typeof health.engine_fingerprint !== 'string' || !hex64Pattern.test(health.engine_fingerprint)) {
+    throw new Error('Combat RL policy server health response is missing a valid engine_fingerprint.');
+  }
+  const expected = expectedHashes ?? await readExpectedCombatHashes();
+  if (expected?.obs_schema_hash && health.obs_schema_hash.toLowerCase() !== expected.obs_schema_hash.toLowerCase()) {
+    throw new Error(`Combat RL policy server obs_schema_hash (${health.obs_schema_hash}) differs from workspace (${expected.obs_schema_hash}); restart combat:serve.`);
+  }
+  if (expected?.engine_fingerprint && health.engine_fingerprint.toLowerCase() !== expected.engine_fingerprint.toLowerCase()) {
+    throw new Error(`Combat RL policy server engine_fingerprint (${health.engine_fingerprint}) differs from workspace (${expected.engine_fingerprint}); restart combat:serve.`);
+  }
+  return {
+    port: policyPort,
+    obs_schema_version: health.obs_schema_version ?? null,
+    obs_schema_hash: health.obs_schema_hash.toLowerCase(),
+    engine_fingerprint: health.engine_fingerprint.toLowerCase(),
+    ckpt_sha256: health.ckpt_sha256.toLowerCase(),
+    arch: health.arch ?? null,
+    hidden_dim: health.hidden_dim ?? null,
+    device: health.device ?? null,
+    deterministic: true,
+  };
+}
+
+export function hasExpectedSpeciesMultiset(observedTargets, expectedPrefabs) {
+  const needed = new Map();
+  for (const prefab of expectedPrefabs) needed.set(prefab, (needed.get(prefab) ?? 0) + 1);
+  const seen = new Map();
+  for (const target of observedTargets) seen.set(target.prefab, (seen.get(target.prefab) ?? 0) + 1);
+  for (const [prefab, count] of needed.entries()) {
+    if ((seen.get(prefab) ?? 0) < count) return false;
+  }
+  return true;
 }
 
 export async function createTrial({ runId = randomUUID(), tokenFrom }) {
@@ -124,7 +191,13 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const armorSlot = armor === 'footballhat' ? final?.inventory?.equipped?.head : final?.inventory?.equipped?.body;
   const nativeCleared = !final?.local_control?.encounter?.active && !final?.combat_rl?.active;
   if (isEvadeScenario(scenario)) {
-    const escaped = Boolean(server && !timedOut && !server.player_dead && health > 0 && nativeCleared
+    const evade = server?.evade;
+    const serverEscaped = Boolean(evade && !evade.electrocuted_or_frozen && (
+      ((evade.pursuing_within_22 ?? evade.pursuing) === 0 && (evade.nearest_awake == null || evade.nearest_awake >= 14))
+      || (Number.isFinite(evade.projected_displacement) && evade.projected_displacement >= 18
+        && (evade.nearest_awake == null || evade.nearest_awake >= 14))
+    ));
+    const escaped = Boolean(server && !timedOut && !server.player_dead && health > 0 && nativeCleared && serverEscaped
       && (rlReceipt?.outcome === 'escaped'
         || rlReceipt?.handoff_reason === 'pursuit_dropped'
         || rlReceipt?.handoff_reason === 'escaped_pursuit'));
@@ -134,7 +207,7 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
         : server?.player_dead || health === 0 ? 'death' : escaped ? 'win' : server ? 'failed' : 'unscored',
       victory: escaped, hits: server?.hits ?? null, damage: server?.damage ?? null, healing: server?.healing ?? null,
       hit_budget: maxHits, server_kills: server?.kills ?? null, server_player_kills: server?.player_kills ?? null,
-      client_confirmed_kills: 0, axe_offense: server?.axe_offense ?? null,
+      client_confirmed_kills: 0, axe_offense: server?.axe_offense ?? null, ...(evade && { evade }),
       required_kills: 0, health, armor: armorSlot?.percent ?? null,
       axe: final?.inventory?.equipped?.hands?.percent ?? null, elapsed: server?.elapsed ?? null,
     };
@@ -192,6 +265,12 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
   if (combatRl?.revoked_activation_id && ownerIds.includes(combatRl.revoked_activation_id)) return {
     kind: 'control_cancelled', source: 'combat_rl_revocation', owner_id: combatRl.revoked_activation_id,
     reason: combatRl.revoked_reason ?? 'Manual input revoked combat_rl ownership.' };
+  if (combatRl?.last_receipt?.outcome === 'cancelled' && ownerIds.includes(combatRl.last_receipt.activation_id)) return {
+    kind: 'control_cancelled', source: 'combat_rl_receipt', owner_id: combatRl.last_receipt.activation_id,
+    reason: combatRl.last_receipt.handoff_reason ?? 'Combat RL encounter was cancelled.' };
+  if (combatRl?.active && combatRl.activation_id && !ownerIds.includes(combatRl.activation_id)) return {
+    kind: 'control_replaced', source: 'combat_rl_ownership', owner_id: combatRl.activation_id,
+    reason: 'Gameplay is owned by a combat_rl activation outside this trial round.' };
   const owner = local?.owner_id ?? state?.autonomy?.owner_id;
   const otherOwner = owner && !ownerIds.includes(owner);
   const otherAction = state?.active_action && !ownerIds.includes(state.active_action) && !(owner && ownerIds.includes(owner));
@@ -206,6 +285,7 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
 }
 
 export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false, recovery, weapon, armor = 'armorwood', backend = 'legacy', policyPort = 8769, recording, variantIndex = 0 }) {
+  if (recovery && backend === 'rl') throw new Error('Trial recovery modes are only supported with --backend legacy.');
   let consecutive = 0, seriesBuild = null, lastResult = null;
   for (let i = 0; i < attempts; i += 1) {
     const result = await trial.attempt(scenario, i + variantIndex, { recovery, weapon, armor, backend, policyPort, recording }); lastResult = result;
@@ -238,8 +318,8 @@ async function runRecoveryComparison(trial, options) {
 }
 
 export class CombatTrial {
-  constructor({ manifest, server, client, onProgress = value => console.log(JSON.stringify(value)) }) {
-    Object.assign(this, { manifest, server, client, onProgress }); this.callSequence = 0; this.interruption = null;
+  constructor({ manifest, server, client, onProgress = value => console.log(JSON.stringify(value)), checkPolicyHealth = verifyPolicyHealth }) {
+    Object.assign(this, { manifest, server, client, onProgress, checkPolicyHealth }); this.callSequence = 0; this.interruption = null;
     this.tracePath = join(manifest.storage_root, 'client.jsonl');
     this.evaluatorWrites = Promise.resolve();
     server.on('trial', event => {
@@ -342,7 +422,10 @@ export class CombatTrial {
   async prepare({ arena = false } = {}) {
     this.requireUninterrupted();
     let state = await this.ensureJoined({ fresh: !this.manifest.baseline });
-    if (state.active_action || state.active_task || state.active_play) await this.action('dst_stop', {});
+    if (state.observation?.combat_rl?.active || state.observation?.combat_rl?.ambush_armed) {
+      await this.call('dst_combat_mode', { active: false, combat_backend: 'legacy', ambush_armed: false });
+    }
+    if (state.active_action || state.active_task || state.active_play || state.observation?.combat_rl?.active) await this.action('dst_stop', {});
     if (!this.manifest.baseline) {
       if (arena) {
         const placement = await this.server.request({ op: 'trial_place_arena', run_id: this.manifest.run_id });
@@ -389,7 +472,26 @@ export class CombatTrial {
     }
     this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [] }));
     this.requireUninterrupted();
-    if (state.active_action || state.active_task || state.active_play || state.observation.local_control?.encounter?.active) await this.action('dst_stop', {});
+    const hadCombatRl = Boolean(state.observation.combat_rl?.active || state.observation.combat_rl?.ambush_armed);
+    if (hadCombatRl) {
+      await this.call('dst_combat_mode', { active: false, combat_backend: 'legacy', ambush_armed: false });
+    }
+    if (state.active_action || state.active_task || state.active_play || state.observation.local_control?.encounter?.active || state.observation.combat_rl?.active) {
+      await this.action('dst_stop', {});
+    }
+    if (hadCombatRl || state.observation.local_control?.encounter?.active) {
+      const clearDeadline = Date.now() + 5_000;
+      do {
+        state = await this.observe();
+        this.interrupt(detectTrialInterruption({ state, expectedSession: this.roundSession, ownerIds: this.roundOwnerIds ?? [] }));
+        this.requireUninterrupted();
+        if (!state.observation.combat_rl?.active && !state.observation.local_control?.encounter?.active) break;
+        await sleep(100);
+      } while (Date.now() < clearDeadline);
+      if (state.observation.combat_rl?.active || state.observation.local_control?.encounter?.active) {
+        throw new Error('Combat controller remained active after disarm; refusing live rollback.');
+      }
+    }
     const available = await this.server.request({ op: 'snapshots' });
     const current = available.snapshots.find(snapshot => snapshot.is_current);
     const baseline = this.manifest.baseline;
@@ -503,10 +605,12 @@ export class CombatTrial {
     this.requireUninterrupted();
     if (!Object.hasOwn(scenarios, scenario)) throw new Error('Unknown combat scenario.');
     if (!['legacy', 'rl'].includes(backend)) throw new Error('Combat backend must be legacy or rl.');
+    if (recovery && backend === 'rl') throw new Error('Trial recovery modes are only supported with --backend legacy.');
     if (!trialWeapons.includes(weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
     if (!trialArmors.includes(armor)) throw new Error('Trial armor must be armorwood or footballhat.');
     const before = await this.observe(); verifyLoadout(before.observation, this.manifest.baseline.player);
     await verifyRuntimeBuild(before);
+    const policyHealth = backend === 'rl' ? await this.checkPolicyHealth(policyPort) : null;
     const variant = variants[index % variants.length], roundId = randomUUID();
     const roundDir = join(this.manifest.storage_root, 'attempts', roundId);
     await mkdir(roundDir, { recursive: true, mode: 0o700 });
@@ -523,7 +627,7 @@ export class CombatTrial {
     let houseFinishedAt, missingSince;
     this.roundSession = before.session; this.roundOwnerIds = ownerIds;
     this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant, backend, weapon, armor });
-    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     // Returned fixture identities and evaluator state never choose the actor's target.
     try {
       if (recording && (!recordingStart.outputActive || recordingStart.outputPaused)) throw new Error('Start an active DST OBS recording before the combat trial.');
@@ -572,16 +676,31 @@ export class CombatTrial {
             const receipt = crl?.last_receipt;
             if (receipt && receipt.activation_id === rlActivationId) {
               rlReceipt = receipt;
+              if (receipt.outcome === 'cancelled') {
+                this.interrupt({
+                  kind: 'control_cancelled',
+                  source: 'combat_rl_receipt',
+                  owner_id: rlActivationId,
+                  reason: receipt.handoff_reason ?? 'Combat RL encounter was cancelled.',
+                });
+                break;
+              }
               const rlKills = receipt.confirmed_kills ?? receipt.kills_observed ?? [];
               for (const k of rlKills) {
                 if (k?.target_id != null) visibleDeaths.set(String(k.target_id), k);
               }
               if (pair && rlKills.length) pair.receive({ result: { confirmed_kills: rlKills } });
-              if (pair && pair.ids.length === 2 && pair.dead.size < 2 && receipt.outcome === 'cleared') {
-                // First beefalo killed after herd split (>30u from partner): reacquire the second beefalo along Wilson's trail and re-arm combat_rl!
-                rlActivationId = null;
-                await sleep(100);
-                continue;
+              if (pair && pair.ids.length === 2 && receipt.outcome === 'cleared') {
+                if (pair.dead.size === 1) {
+                  // First beefalo killed after herd split (>30u from partner): reacquire the second beefalo along Wilson's trail and re-arm combat_rl!
+                  rlActivationId = null;
+                  await sleep(100);
+                  continue;
+                }
+                if (pair.dead.size === 0) {
+                  failure = 'Combat RL cleared before any beefalo kill was confirmed.';
+                  break;
+                }
               }
               break;
             }
@@ -596,7 +715,8 @@ export class CombatTrial {
               this.requireUninterrupted();
               const armed = await this.call('dst_combat_mode', {
                 active: true, mode: 'engage_target', target_ids: [String(next.args.target_id)],
-                allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
+                allow_heal: false, allow_craft: true, allow_panflute: false, preserve_backpack: false, ambush_armed: false,
+                combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
               });
               rlActivationId = armed.activation_id;
               if (rlActivationId) ownerIds.push(rlActivationId);
@@ -627,43 +747,68 @@ export class CombatTrial {
               if (!prefabs.includes(t.prefab) || t.dead === true || t.target_id == null) continue;
               const tid = String(t.target_id);
               if (priorCorpses.has(tid) || pair?.dead.has(tid)) continue;
+              if (pair && pair.ids.length === 2 && !pair.ids.includes(tid)) continue;
               if (scenario === 'werepig' && t.werepig !== true) continue;
-              if (!Number.isFinite(t.distance) || t.distance > 35) continue;
+              if (!Number.isFinite(t.distance) || t.distance > 32) continue;
               if (!seenTargetMap.has(tid)) seenTargetMap.set(tid, t);
             }
-            const observedTargets = [...seenTargetMap.values()];
-            const expectedCount = firstEngagement ? prefabs.length : Math.max(1, prefabs.length - (pair?.dead.size ?? visibleDeaths.size));
-            if (pair && !firstEngagement && !observedTargets.length) {
+            const observedTargets = [...seenTargetMap.values()].sort((a, b) => a.distance - b.distance);
+            if (pair && !firstEngagement) {
               if (pair.dead.size === 2) break;
+              if (pair.dead.size !== 1) {
+                failure = 'Beefalo pair reacquisition requires exactly one confirmed kill.';
+                break;
+              }
               if (state.active_action || state.autonomy?.owner_id || state.observation.local_control?.owner_id) {
                 await sleep(100); continue;
               }
-              const next = pair.next(state.observation);
-              if (next && next.name !== 'dst_attack') {
-                this.requireUninterrupted();
-                action = await this.call(next.name, next.args);
-                ownerIds.push(action.owner_id ?? action.id);
+              const remainingTarget = observedTargets[0] ?? null;
+              const night = state.observation.world?.phase === 'night';
+              const handsPrefab = state.observation.inventory?.equipped?.hands?.prefab;
+              const litReady = Boolean(remainingTarget && (!night || workspaceLit(state.observation, remainingTarget)));
+              if (!litReady || handsPrefab !== weapon) {
+                if (litReady && handsPrefab !== weapon && weapon !== 'axe') {
+                  const carryWeapon = (state.observation.inventory?.items ?? []).find(i => i.prefab === weapon && i.item_id != null);
+                  if (!carryWeapon) throw new Error(`No usable ${weapon} remains for the next beefalo.`);
+                  this.requireUninterrupted();
+                  action = await this.call('dst_equip', { item_id: String(carryWeapon.item_id) });
+                  ownerIds.push(action.owner_id ?? action.id);
+                } else {
+                  const next = pair.next(state.observation, { maxDistance: 32 });
+                  if (next && next.name !== 'dst_attack') {
+                    this.requireUninterrupted();
+                    action = await this.call(next.name, next.args);
+                    ownerIds.push(action.owner_id ?? action.id);
+                  } else if (!next && !remainingTarget) {
+                    throw new Error('The remaining beefalo could not be reacquired within 32u.');
+                  }
+                }
+                await sleep(100); continue;
               }
-              await sleep(100); continue;
-            }
-            // Wait until ALL expected fixture mobs replicate (e.g. beefalo_pair +12u, clockwork_trio rook +6u) before arming combat_rl!
-            const waitLimitMs = pair ? 10_000 : 3_000;
-            if (observedTargets.length < expectedCount && (observedTargets.length === 0 || Date.now() - started < waitLimitMs)) {
-              if (Date.now() - started > (pair ? 10_000 : 5_000)) {
-                throw new Error(pair ? 'Both initial beefalo must become visible to Wilson.' : 'Spawned fixture did not become visible for combat_rl.');
+            } else if (firstEngagement) {
+              // P1-5: Require the FULL expected species multiset (never arm on partial spawns after a short fallback!).
+              const waitLimitMs = pair ? 10_000 : 8_000;
+              if (!hasExpectedSpeciesMultiset(observedTargets, prefabs) || (pair && pair.ids.length < 2)) {
+                if (Date.now() - started > waitLimitMs) {
+                  throw new Error(pair
+                    ? 'Both initial beefalo must become visible to Wilson.'
+                    : `Spawned fixture species multiset did not fully replicate for combat_rl (${observedTargets.map(t => t.prefab).join(',') || 'none'}).`);
+                }
+                await sleep(100); continue;
               }
-              await sleep(100); continue;
-            }
-            if (pair && firstEngagement && observedTargets.length < 2) {
-              if (Date.now() - started > 10_000) throw new Error('Both initial beefalo must become visible to Wilson.');
-              await sleep(100); continue;
             }
             const targetIds = observedTargets.map(t => String(t.target_id)).slice(0, 16);
             const hasNeutralTarget = isBeefaloPair(scenario) || observedTargets.some(t => t.hostile !== true && t.targeting_player !== true);
             const rlMode = (targetIds.length === 1 || hasNeutralTarget) ? 'engage_target' : 'clear_hostiles';
+            const rlGoalBase = {
+              allow_heal: false, allow_craft: true, allow_panflute: false, preserve_backpack: false, ambush_armed: false,
+              combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
+            };
             const modeArgs = isEvadeScenario(scenario)
-              ? { active: true, mode: 'evade_and_escape', flee_bearing: (variant.bearing + 180) % 360, allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session }
-              : { active: true, mode: rlMode, target_ids: targetIds, allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session };
+              ? { active: true, mode: 'evade_and_escape', flee_bearing: (variant.bearing + 180) % 360, ...rlGoalBase }
+              : rlMode === 'clear_hostiles'
+                ? { active: true, mode: 'clear_hostiles', ...rlGoalBase }
+                : { active: true, mode: 'engage_target', target_ids: targetIds, ...rlGoalBase };
             const armed = await this.call('dst_combat_mode', modeArgs);
             rlActivationId = armed.activation_id;
             if (rlActivationId) ownerIds.push(rlActivationId);
@@ -770,8 +915,15 @@ export class CombatTrial {
       failure = error.message;
       if (error.code === 'mcp_transport_error') this.interrupt({ kind: 'transport_failure', source: 'mcp_transport', reason: error.message });
     }
-    if (rlActivationId && !this.interruption) {
-      await this.call('dst_combat_mode', { active: false, combat_backend: 'legacy' }).catch(() => {});
+    if (rlActivationId && !this.interruption && !this.server.stopping && !this.server.exited) {
+      try {
+        await this.call('dst_combat_mode', { active: false, combat_backend: 'legacy', ambush_armed: false });
+      } catch (error) {
+        failure = failure ? `${failure}; Combat RL disarm failed: ${error.message}` : `Combat RL disarm failed: ${error.message}`;
+        if (error.code === 'mcp_transport_error') {
+          this.interrupt({ kind: 'transport_failure', source: 'mcp_transport', reason: error.message });
+        }
+      }
     }
     if (action) {
       try {
@@ -799,7 +951,7 @@ export class CombatTrial {
     // before the residual-encounter cleanup, and record a handoff before writing
     // the immutable result. The later restore performs its own fresh check.
     if (fixtureReady && !this.interruption && !this.server.stopping && !this.server.exited
-      && (state.active_action || state.observation.local_control?.encounter?.active)) {
+      && (state.active_action || state.observation.local_control?.encounter?.active || state.observation.combat_rl?.active)) {
       try {
         state = await this.observe();
         this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds }));
@@ -813,13 +965,13 @@ export class CombatTrial {
     const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...visibleDeaths.values()];
     const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence, armor, rlReceipt, backend });
     if (failure && passedTrial(score.outcome)) score.outcome = 'failed';
-    const result = { round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, combat_rl_receipt: rlReceipt, recording_start: recordingStart,
+    const result = { round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, combat_rl_receipt: rlReceipt, recording_start: recordingStart,
       recording_end: await recordingStatus(), started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
       ...score, outcome: this.interruption ? 'interrupted' : score.outcome, interruption: this.interruption,
       failure, fixture_ready: fixtureReady, build, adapter: before.observation.adapter?.version, lag_compensation_off: before.observation.player.movement_prediction === false, actions, observed_deaths: observedDeaths, evaluator: evaluated,
       evaluation_available: evaluated !== null, evaluation_error: evaluationError,
       final: { lifecycle: state.lifecycle, world: state.observation.world, health: state.observation.player?.health?.current,
-        counts: state.observation.inventory?.counts, equipped: state.observation.inventory?.equipped, local_control: state.observation.local_control } };
+        counts: state.observation.inventory?.counts, equipped: state.observation.inventory?.equipped, local_control: state.observation.local_control, combat_rl: state.observation.combat_rl } };
     await this.evaluatorWrites;
     await writeFile(join(roundDir, 'result.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     await appendFile(join(this.manifest.storage_root, 'results.jsonl'), JSON.stringify(result) + '\n', { mode: 0o600 });
@@ -862,6 +1014,7 @@ async function main() {
   if (!trialWeapons.includes(values.weapon)) throw new Error('Choose axe, spear or hambat for --weapon.');
   if (!trialArmors.includes(values.armor)) throw new Error('Choose armorwood or footballhat for --armor.');
   if (!['legacy', 'rl'].includes(values.backend)) throw new Error('Choose legacy or rl for --backend.');
+  if (values.recovery && values.backend === 'rl') throw new Error('--recovery modes are only supported with --backend legacy.');
   const policyPort = Number(values['policy-port']);
   if (!Number.isInteger(policyPort) || policyPort < 1024 || policyPort > 65535) throw new Error('Choose a valid loopback port (1024–65535) for --policy-port.');
   const distance = Number(values.distance), bearing = Number(values.bearing);

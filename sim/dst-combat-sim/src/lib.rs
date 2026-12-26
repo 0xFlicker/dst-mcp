@@ -596,23 +596,20 @@ impl CombatEnv {
             let d = dist(self.player.x, self.player.z, m.x, m.z);
             let reach = WILSON_BASE_ATTACK_RANGE + m.phys_radius();
             let (mx, mz) = (m.x, m.z);
-            let half_passable = self.arena.is_passable(
-                0.5 * (self.player.x + mx),
-                0.5 * (self.player.z + mz),
-            );
+            let void_ok = melee_void_ok(&self.arena, self.player.x, self.player.z, mx, mz);
             if self.player.swing_active {
                 // One-shot `chainattack_cb` queued continuation (does NOT set auto-loop `pending_attack_guid`!)
                 self.pending_attack_guid = 0;
                 self.player.chain_armed = true;
                 self.player.next_swing_target_guid = target_guid;
-            } else if d <= reach && half_passable && self.player.can_attack_now(self.tick) {
+            } else if d <= reach && void_ok && self.player.can_attack_now(self.tick) {
                 // CX-01: consume attack intent immediately upon starting swing — NEVER auto-loop!
                 self.pending_attack_guid = 0;
                 self.player.start_swing(self.tick, target_guid, mx, mz);
             } else {
-                // Approach target until inside melee reach & cooldown ready (consumed on swing start!)
+                // Approach target until inside melee reach with clear 1.0u void probe (consumed on swing start!)
                 self.pending_attack_guid = target_guid;
-                self.player.moving = d > reach;
+                self.player.moving = d > reach || !void_ok;
             }
             return;
         }
@@ -1041,11 +1038,8 @@ impl CombatEnv {
                 {
                     let d = dist(self.player.x, self.player.z, mx, mz);
                     let reach = WILSON_BASE_ATTACK_RANGE + mr;
-                    let half_passable = self.arena.is_passable(
-                        0.5 * (self.player.x + mx),
-                        0.5 * (self.player.z + mz),
-                    );
-                    if d <= reach && half_passable {
+                    let void_ok = melee_void_ok(&self.arena, self.player.x, self.player.z, mx, mz);
+                    if d <= reach && void_ok {
                         if self.player.can_attack_now(self.tick) {
                             // CX-01: consume `pending_attack_guid` immediately on swing start!
                             let tgt = self.pending_attack_guid;
@@ -1060,27 +1054,10 @@ impl CombatEnv {
                             }
                             self.player.moving = false;
                         }
-                    } else if d > reach {
-                        let spd = self.player.move_speed();
-                        let dx = mx - self.player.x;
-                        let dz = mz - self.player.z;
-                        let len = d.max(1e-4);
-                        self.player.rot_rad = dz.atan2(dx);
-                        let nx = self.player.x + (dx / len) * spd * DT;
-                        let nz = self.player.z + (dz / len) * spd * DT;
-                        let (rx, rz) = self.arena.resolve_move(
-                            self.player.x,
-                            self.player.z,
-                            nx,
-                            nz,
-                            WILSON_PHYSICS_RADIUS,
-                            false,
-                        );
-                        self.player.x = rx;
-                        self.player.z = rz;
-                        self.player.moving = true;
                     } else {
-                        self.player.moving = false;
+                        // `rev 6`: corner-sliding approach so `d <= reach && !void_ok` around labyrinth
+                        // void corners slides around the notch instead of deadlocking!
+                        self.advance_player_toward_target_corner_slide(mx, mz, d, reach);
                     }
                 } else {
                     self.pending_attack_guid = 0;
@@ -1132,7 +1109,9 @@ impl CombatEnv {
                         .find(|m| m.id == next_guid && m.alive() && m.can_be_targeted(&self.player))
                         .map(|m| (m.x, m.z, m.phys_radius()))
                     {
-                        if dist(self.player.x, self.player.z, mx, mz) <= WILSON_BASE_ATTACK_RANGE + mr {
+                        if dist(self.player.x, self.player.z, mx, mz) <= WILSON_BASE_ATTACK_RANGE + mr
+                            && melee_void_ok(&self.arena, self.player.x, self.player.z, mx, mz)
+                        {
                             self.player.start_swing(self.tick, next_guid, mx, mz);
                         }
                     }
@@ -1998,6 +1977,109 @@ impl CombatEnv {
         false
     }
 
+    /// `rev 6`: Smooth corner-sliding target approach matching DST `LocoMotor` so Wilson never
+    /// deadlocks when `d <= reach && !melee_void_ok(...)` across a labyrinth/coast void corner.
+    fn advance_player_toward_target_corner_slide(&mut self, mx: f32, mz: f32, d: f32, reach: f32) {
+        let px = self.player.x;
+        let pz = self.player.z;
+        let spd = self.player.move_speed();
+        let step = spd * DT;
+        let dx = mx - px;
+        let dz = mz - pz;
+        let len = d.max(1e-4);
+        let dir_x = dx / len;
+        let dir_z = dz / len;
+        let base_ang = dz.atan2(dx);
+
+        // Try direct step first
+        let (drx, drz) = self.arena.resolve_move(
+            px,
+            pz,
+            px + dir_x * step,
+            pz + dir_z * step,
+            WILSON_PHYSICS_RADIUS,
+            false,
+        );
+        let direct_moved = dist(px, pz, drx, drz);
+        let direct_void_ok = melee_void_ok(&self.arena, drx, drz, mx, mz);
+        let direct_d = dist(drx, drz, mx, mz);
+        if direct_moved >= 0.35 * step
+            && (direct_void_ok || (d > reach && direct_d < d - 0.05 * step))
+        {
+            self.player.x = drx;
+            self.player.z = drz;
+            self.player.rot_rad = (drz - pz).atan2(drx - px);
+            self.player.moving = true;
+            return;
+        }
+
+        // Direct path hit a void notch/cliff or stalled with `!void_ok`: probe passable tangent
+        // angles (`±30°, ±60°, ±90°, ±120°`) to slide cleanly around the corner!
+        let prev_fx = self.player.rot_rad.cos();
+        let prev_fz = self.player.rot_rad.sin();
+        let mut best_pos = (drx, drz);
+        let mut best_moved = direct_moved;
+        let mut best_score = if direct_moved >= 0.25 * step {
+            (if direct_void_ok { 10.0 } else { 0.0 }) - direct_d
+        } else {
+            -1e9
+        };
+        const OFFSETS: [f32; 8] = [
+            0.523_598_8,  // +30 deg
+            -0.523_598_8, // -30 deg
+            1.047_197_6,  // +60 deg
+            -1.047_197_6, // -60 deg
+            1.570_796_4,  // +90 deg
+            -1.570_796_4, // -90 deg
+            2.094_395_2,  // +120 deg
+            -2.094_395_2, // -120 deg
+        ];
+        for &off in &OFFSETS {
+            let ang = base_ang + off;
+            let ux = ang.cos();
+            let uz = ang.sin();
+            let (rx, rz) = self.arena.resolve_move(
+                px,
+                pz,
+                px + ux * step,
+                pz + uz * step,
+                WILSON_PHYSICS_RADIUS,
+                false,
+            );
+            let mv = dist(px, pz, rx, rz);
+            if mv < 0.30 * step {
+                continue;
+            }
+            let cand_void_ok = melee_void_ok(&self.arena, rx, rz, mx, mz);
+            let look_x = px + ux * 1.4;
+            let look_z = pz + uz * 1.4;
+            let look_pass = self.arena.is_passable(look_x, look_z);
+            let look_void_ok = look_pass && melee_void_ok(&self.arena, look_x, look_z, mx, mz);
+            let cand_d = dist(rx, rz, mx, mz);
+            let mom = ux * prev_fx + uz * prev_fz;
+            let score = (if cand_void_ok { 12.0 } else { 0.0 })
+                + (if look_void_ok { 4.0 } else { 0.0 })
+                + (if look_pass { 1.2 } else { 0.0 })
+                - cand_d
+                + 0.35 * mom;
+            if score > best_score {
+                best_score = score;
+                best_pos = (rx, rz);
+                best_moved = mv;
+            }
+        }
+
+        if best_moved > 1e-4 {
+            self.player.x = best_pos.0;
+            self.player.z = best_pos.1;
+            self.player.rot_rad = (best_pos.1 - pz).atan2(best_pos.0 - px);
+            self.player.moving = true;
+        } else {
+            self.player.rot_rad = base_ang;
+            self.player.moving = false;
+        }
+    }
+
     fn check_outcome(&mut self) {
         if self.player.dead {
             self.done = true;
@@ -2008,8 +2090,8 @@ impl CombatEnv {
         let no_imminent_hazard = !self.has_imminent_lethal_hazard();
         match self.goal.mode {
             GoalMode::EngageTarget => {
-                // CX-02 / CX-25 (`rev 5`): attached slurper (`absorbed_on_head`) MUST NOT count as killed,
-                // AND an aggroed non-goal bystander/herd partner still actively chasing Wilson prevents premature `Won`!
+                // CX-02 / CX-25 (`rev 5`) / `rev 6`: attached slurper (goal OR non-goal!) MUST NOT
+                // allow early `Won`, AND an aggroed non-goal bystander/herd partner prevents premature `Won`!
                 let any_goal_alive = self
                     .mobs
                     .iter()
@@ -2018,7 +2100,12 @@ impl CombatEnv {
                     .mobs
                     .iter()
                     .any(|m| m.alive() && m.targeting_player());
-                if !any_goal_alive && !any_targeting_bystander && no_waves && no_imminent_hazard {
+                if !any_goal_alive
+                    && !any_targeting_bystander
+                    && !self.player.slurper_on_head
+                    && no_waves
+                    && no_imminent_hazard
+                {
                     self.done = true;
                     self.outcome = Outcome::Won;
                     return;
@@ -2036,7 +2123,7 @@ impl CombatEnv {
                 let any_threat = self.mobs.iter().any(|m| {
                     m.alive() && (m.targeting_player() || m.is_hostile_to_player(&self.player) || m.is_goal_target)
                 }) || self.player.slurper_on_head;
-                if !any_threat && no_waves && self.tick >= 60 {
+                if !any_threat && no_waves && no_imminent_hazard && self.tick >= 60 {
                     self.done = true;
                     self.outcome = Outcome::Won;
                     return;
@@ -2049,16 +2136,32 @@ impl CombatEnv {
                     .filter(|m| m.alive() && !m.is_sleeping_tag)
                     .map(|m| dist(self.player.x, self.player.z, m.x, m.z))
                     .fold(f32::INFINITY, f32::min);
+                let any_close_targeting = self.mobs.iter().any(|m| {
+                    m.alive()
+                        && m.targeting_player()
+                        && dist(self.player.x, self.player.z, m.x, m.z) <= 22.0
+                });
+                let any_close_hostile = self.mobs.iter().any(|m| {
+                    m.alive()
+                        && !m.is_sleeping_tag
+                        && m.is_hostile_to_player(&self.player)
+                        && dist(self.player.x, self.player.z, m.x, m.z) <= 14.0
+                });
                 let escaped_proj = if self.goal.has_flee_bearing {
                     (self.player.x - self.start_x) * self.goal.flee_dx
                         + (self.player.z - self.start_z) * self.goal.flee_dz
                 } else {
                     dist(self.player.x, self.player.z, self.start_x, self.start_z)
                 };
+                let escaped_cleanly = (!any_close_targeting
+                    && !any_close_hostile
+                    && self.tick >= TICK_RATE_HZ as u64)
+                    || (escaped_proj >= self.goal.escape_target_dist && nearest_awake >= 6.0)
+                    || (self.tick >= 12 * TICK_RATE_HZ as u64 && nearest_awake >= 14.0);
                 if !self.player.is_electrocuted_or_frozen()
                     && !self.player.slurper_on_head
-                    && ((escaped_proj >= self.goal.escape_target_dist && nearest_awake >= 6.0)
-                        || (self.tick >= 12 * TICK_RATE_HZ as u64 && nearest_awake >= 14.0))
+                    && no_imminent_hazard
+                    && escaped_cleanly
                 {
                     self.done = true;
                     self.outcome = Outcome::Escaped;
@@ -2071,4 +2174,22 @@ impl CombatEnv {
             self.outcome = Outcome::Timeout;
         }
     }
+}
+
+/// Exact Build `768999` `Combat:LocomotorCanAttack` (`combat.lua:813-824`) void-seam probe:
+/// probes `1.0u` (`WILSON_BASE_ATTACK_RANGE * 0.5`) ahead of Wilson toward `(mx, mz)`,
+/// gated on `arena.is_passable(mx, mz)` so void-hovering shadows/bats are NEVER blocked!
+#[inline]
+pub fn melee_void_ok(arena: &ArenaState, px: f32, pz: f32, mx: f32, mz: f32) -> bool {
+    if !arena.is_passable(mx, mz) {
+        return true;
+    }
+    let dx = mx - px;
+    let dz = mz - pz;
+    let d = dx.hypot(dz);
+    if d <= 1e-4 {
+        return true;
+    }
+    let step = WILSON_BASE_ATTACK_RANGE * 0.5;
+    arena.is_passable(px + (dx / d) * step, pz + (dz / d) * step)
 }

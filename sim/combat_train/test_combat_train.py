@@ -130,6 +130,7 @@ from sim.combat_train.ppo import (
     CurriculumScheduler,
     compute_combat_shaping,
     compute_gae_gpu,
+    enforce_survival_verb_bias_floor,
     train_ppo,
     unbury_utility_verbs,
 )
@@ -1038,7 +1039,7 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertGreater(float(em1[0, 5].item()), 0.0)
         self.assertGreater(float(em1[0, 6].item()), 0.0)
 
-        # Verify smooth exponential low-hit reward shaping: 14.0 * 0.65^hits (strictly decreasing 0h > 1h > 2h > 3h)
+        # Verify smooth exponential low-hit reward shaping: 18.0 * 0.55^hits (strictly decreasing 0h > 1h > 2h > 3h)
         rcfg = CombatRewardConfig()
         rcfg.validate()
         pre = np.zeros((5, OBS_DIM), dtype=np.float32)
@@ -1063,9 +1064,9 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             ],
             rcfg,
         )
-        self.assertAlmostEqual(float(r_out[0] - r_out[3]), 14.0 * (1.0 - 0.65**3), places=4)
-        self.assertAlmostEqual(float(r_out[1] - r_out[3]), 14.0 * (0.65 - 0.65**3), places=4)
-        self.assertAlmostEqual(float(r_out[2] - r_out[3]), 14.0 * (0.65**2 - 0.65**3), places=4)
+        self.assertAlmostEqual(float(r_out[0] - r_out[3]), 18.0 * (1.0 - 0.55**3), places=4)
+        self.assertAlmostEqual(float(r_out[1] - r_out[3]), 18.0 * (0.55 - 0.55**3), places=4)
+        self.assertAlmostEqual(float(r_out[2] - r_out[3]), 18.0 * (0.55**2 - 0.55**3), places=4)
         self.assertAlmostEqual(
             float(r_out[4]),
             -(rcfg.step_penalty + 10.0 * rcfg.hp_loss_coef + 40.0 * rcfg.armor_loss_coef + rcfg.hit_taken_pen),
@@ -1152,7 +1153,7 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         pre2[0, SELF_OFFSET + 14] = 1.0
         # 1: CRAFT_TORCH in dark cave (needs_light=1, torch_cnt=0) -> NO penalty
         pre2[1, SELF_OFFSET + 17] = 1.0
-        # 2: TOSS_TORCH in daylight -> -overcraft_pen
+        # 2: TOSS_TORCH in daylight -> -(overcraft_pen + 2*torch_toggle_pen)
         pre2[2, SELF_OFFSET + 14] = 1.0
         # 3: Voluntary craft cancel (pre_crafting=1 -> post_crafting=0, no item gain) -> -craft_cancel_pen
         pre2[3, SELF_OFFSET + 11] = 1.0
@@ -1179,7 +1180,9 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             rcfg,
         )
         self.assertAlmostEqual(float(rew2[0] - rew2[1]), -rcfg.overcraft_pen, places=5)
-        self.assertAlmostEqual(float(rew2[2] - rew2[1]), -rcfg.overcraft_pen, places=5)
+        self.assertAlmostEqual(
+            float(rew2[2] - rew2[1]), -(rcfg.overcraft_pen + 2.0 * rcfg.torch_toggle_pen), places=5
+        )
         self.assertAlmostEqual(float(rew2[3] - rew2[4]), -rcfg.craft_cancel_pen, places=5)
         self.assertAlmostEqual(float(rew2[5] - rew2[1]), -rcfg.lantern_toggle_pen, places=5)
         self.assertAlmostEqual(float(rew2[6] - rew2[1]), -2.0 * rcfg.lantern_toggle_pen, places=5)
@@ -1274,6 +1277,89 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertAlmostEqual(float(rew3[8] - rew3[1]), -rcfg.unengaged_stall_pen, places=5)
         self.assertAlmostEqual(float(rew3[9] - rew3[1]), -rcfg.wall_push_pen * (0.08 / 0.12), places=5)
         self.assertAlmostEqual(float(rew3[10] - rew3[1]), -(rcfg.wall_push_pen + rcfg.stall_pen), places=5)
+
+        # #147/#149 rev 6 shaping: bystander_attack_pen on ENGAGE_TARGET, Bishop FX & Rook lane hazard_stay_pen,
+        # torch_toggle_pen at night, verb_bias_floor, and CombatSimConfig.max_steps default None (no 180s truncation!)
+        cfg_def = CombatSimConfig()
+        self.assertIsNone(cfg_def.max_steps)
+        self.assertNotIn(b"max_steps", cfg_def.to_json_bytes())
+
+        from sim.combat_train import (
+            HAZ_BISHOP_TARGET_FX,
+            HAZ_ROOK_CHARGE_LANE,
+            V_PICKUP_TORCH,
+        )
+        pre4 = np.zeros((5, OBS_DIM), dtype=np.float32)
+        post4 = np.zeros((5, OBS_DIM), dtype=np.float32)
+        pre4[:, SELF_OFFSET + 0] = 1.0
+        post4[:, SELF_OFFSET + 0] = 1.0
+        pre4[:, SELF_OFFSET + 14] = 1.0
+        post4[:, SELF_OFFSET + 14] = 1.0
+        pre4[:, SELF_OFFSET + 20 + 3] = 1.0  # holding axe
+        pre4[:, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 1.0
+        pre4[:, MOB_OFFSET + 0] = 1.0
+        pre4[:, MOB_OFFSET + 2] = 2.0 / 25.0
+        pre4[:, MOB_OFFSET + 4] = 2.0 / 25.0
+        pre4[:, MOB_OFFSET + 15] = 1.0
+        # 0: baseline clean goal-target attack
+        pre4[0, MOB_OFFSET + 11] = 1.0
+        # 1: attacking neutral bystander in ENGAGE_TARGET -> -bystander_attack_pen
+        # 2: standing inside Bishop reticle (dist=1.0 < r=3.0+0.5) -> -hazard_stay_pen
+        pre4[2, MOB_OFFSET + 11] = 1.0
+        post4[2, HAZARD_OFFSET + 0] = 1.0
+        post4[2, HAZARD_OFFSET + 1] = float(HAZ_BISHOP_TARGET_FX)
+        post4[2, HAZARD_OFFSET + 4] = 1.0 / 25.0
+        post4[2, HAZARD_OFFSET + 7] = 3.0 / 10.0
+        post4[2, HAZARD_OFFSET + 8] = 1.0
+        # 3: standing inside Rook charge lane (dx=2, dz=1, vx=16, vz=0 -> along=-2 in [-6,8], perp=1 < 3.0) -> -hazard_stay_pen
+        pre4[3, MOB_OFFSET + 11] = 1.0
+        post4[3, HAZARD_OFFSET + 0] = 1.0
+        post4[3, HAZARD_OFFSET + 1] = float(HAZ_ROOK_CHARGE_LANE)
+        post4[3, HAZARD_OFFSET + 2] = 2.0 / 25.0
+        post4[3, HAZARD_OFFSET + 3] = 1.0 / 25.0
+        post4[3, HAZARD_OFFSET + 4] = (5.0 ** 0.5) / 25.0
+        post4[3, HAZARD_OFFSET + 5] = 1.0  # vx=16 u/s along +X
+        post4[3, HAZARD_OFFSET + 7] = 2.5 / 10.0
+        post4[3, HAZARD_OFFSET + 8] = 1.0
+        # 4: night PICKUP_TORCH toggle (aggroed mob so no unengaged_stall_pen) -> -torch_toggle_pen
+        pre4[4, SELF_OFFSET + 17] = 1.0
+        pre4[4, MOB_OFFSET + 12] = 1.0
+        post4[4, SELF_OFFSET + 17] = 1.0
+        verbs4 = np.array(
+            [ATTACK_SLOT_OFFSET, ATTACK_SLOT_OFFSET, ATTACK_SLOT_OFFSET, ATTACK_SLOT_OFFSET, V_PICKUP_TORCH],
+            dtype=np.uint8,
+        )
+        rew4 = compute_combat_shaping(
+            pre4, post4, np.zeros(5, dtype=np.uint8), verbs4,
+            np.zeros(5, dtype=np.float32), np.zeros(5, dtype=np.uint8), [], rcfg,
+        )
+        self.assertAlmostEqual(float(rew4[1] - rew4[0]), -rcfg.bystander_attack_pen, places=5)
+        self.assertAlmostEqual(float(rew4[2] - rew4[0]), -rcfg.hazard_stay_pen, places=5)
+        self.assertAlmostEqual(float(rew4[3] - rew4[0]), -rcfg.hazard_stay_pen, places=5)
+        self.assertAlmostEqual(float(rew4[4] - rew4[0]), -rcfg.torch_toggle_pen, places=5)
+
+        m_floor = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1)
+        with torch.no_grad():
+            m_floor.utility_verb_head.bias[9] = -18.0  # PICKUP_GROUND_GEAR
+            m_floor.utility_verb_head.bias[5] = -18.0  # UNEQUIP_HANDS (not in survival floor)
+        cl = enforce_survival_verb_bias_floor(m_floor, floor=-6.0)
+        self.assertIn("PICKUP_GROUND_GEAR", cl)
+        self.assertAlmostEqual(float(m_floor.utility_verb_head.bias[9].item()), -6.0, places=5)
+        self.assertAlmostEqual(float(m_floor.utility_verb_head.bias[5].item()), -18.0, places=5)
+
+        # Verify evaluate_six_tier_balanced always stamps non-null hex hashes & honors singles_repeats
+        from sim.combat_train.eval import evaluate_six_tier_balanced
+
+        rep6 = evaluate_six_tier_balanced(
+            "mock6",
+            agent_kind="random",
+            split="val",
+            singles_repeats=1,
+            env_factory=lambda cfg, n: _MockCombatVecEnv(cfg, n, max_ep_steps=4),
+        )
+        self.assertEqual(rep6["obs_schema_hash"], f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}")
+        self.assertEqual(rep6["engine_fingerprint"], f"0x{EXPECTED_ENGINE_FINGERPRINT:016x}")
+        self.assertEqual(rep6["tiers"]["singles"]["n"], 39)
 
         # Cross-engine warm-start allows engine_fingerprint mismatch ONLY when opt-in & obs_schema_hash matches
         with tempfile.TemporaryDirectory() as td:

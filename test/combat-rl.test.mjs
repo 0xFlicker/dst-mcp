@@ -16,7 +16,7 @@ import { createSurvivalMemory, planSurvival, rlManageableMobs } from '../src/sur
 import { computeRuntimeBuild } from '../src/runtime-build.mjs';
 import { gameContents } from '../scripts/paths.mjs';
 import { scenarios, validateOperation, operationLua, isEvadeScenario } from '../scripts/server-operations.mjs';
-import { CombatTrial, scoreAttempt, selectObservedTarget, verifyLoadout } from '../scripts/combat-trial.mjs';
+import { CombatTrial, hasExpectedSpeciesMultiset, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -313,7 +313,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.20.0", "Expected adapter version 0.20.0")
+assert(last_exchange_obs.observation.adapter.version == "0.20.1", "Expected adapter version 0.20.1")
 local has_cap = false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -358,7 +358,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.20.0');
+  assert.equal(out.adapter_version, '0.20.1');
   const f1 = out.frame1;
   const f2 = out.frame2;
   assert.equal(f1.schema_version, 'combat_v1');
@@ -1162,10 +1162,11 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
   assert.equal(selectObservedTarget({ mobs: [{ target_id: '1', prefab: 'pigman', attackable: true, distance: 5 }] }, 'werepig'), null);
   assert.equal(selectObservedTarget({ mobs: [{ target_id: '2', prefab: 'pigman', werepig: true, attackable: true, distance: 5 }] }, 'werepig').target_id, '2');
 
-  // Scoring evade_ruins escape win with footballhat (both pursuit_dropped and serve.py's escaped_pursuit)!
+  // Scoring evade_ruins escape win with footballhat (both pursuit_dropped and serve.py's escaped_pursuit) + server evade validation (P0-3)!
+  const okEvadeServer = { pursuing: 0, pursuing_within_22: 0, nearest_awake: 18, projected_displacement: 20, electrocuted_or_frozen: false };
   const evadeScore = scoreAttempt({
     scenario: 'evade_ruins',
-    server: { kills: 0, player_kills: 0, hits: 1, damage: 10, healing: 0, player_dead: false },
+    server: { kills: 0, player_kills: 0, hits: 1, damage: 10, healing: 0, player_dead: false, evade: okEvadeServer },
     final: hatObs,
     actionResults: [],
     timedOut: false,
@@ -1174,9 +1175,10 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
   });
   assert.equal(evadeScore.outcome, 'low_damage_win');
   assert.equal(evadeScore.victory, true);
+  assert.deepEqual(evadeScore.evade, okEvadeServer);
   const evadeScoreServe = scoreAttempt({
     scenario: 'evade_ruins',
-    server: { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false },
+    server: { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false, evade: { pursuing: 1, pursuing_within_22: 1, nearest_awake: 16, projected_displacement: 19.5, electrocuted_or_frozen: false } },
     final: hatObs,
     actionResults: [],
     timedOut: false,
@@ -1185,6 +1187,28 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
   });
   assert.equal(evadeScoreServe.outcome, 'low_damage_win');
   assert.equal(evadeScoreServe.victory, true);
+  for (const badEvade of [
+    undefined,
+    { pursuing: 2, pursuing_within_22: 2, nearest_awake: 15, projected_displacement: 10, electrocuted_or_frozen: false },
+    { pursuing: 0, pursuing_within_22: 0, nearest_awake: 11, projected_displacement: 22, electrocuted_or_frozen: false },
+    { pursuing: 0, pursuing_within_22: 0, nearest_awake: 20, projected_displacement: 22, electrocuted_or_frozen: true },
+  ]) {
+    const rejected = scoreAttempt({
+      scenario: 'evade_ruins',
+      server: { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false, ...(badEvade ? { evade: badEvade } : {}) },
+      final: hatObs,
+      actionResults: [],
+      timedOut: false,
+      armor: 'footballhat',
+      rlReceipt: { outcome: 'escaped', handoff_reason: 'pursuit_dropped' },
+    });
+    assert.equal(rejected.outcome, 'failed', `P0-3: evade_ruins must fail when server.evade=${JSON.stringify(badEvade)}`);
+  }
+
+  const mockPolicyHealth = async port => ({
+    port, obs_schema_version: 'combat_v1', obs_schema_hash: '0x979c26400f3bd3f6',
+    engine_fingerprint: '0x5cc4cb54e076bb13', ckpt_sha256: 'a'.repeat(64), deterministic: true,
+  });
 
   // CombatTrial.attempt with backend="rl" arms dst_combat_mode on port 8769 and scores handoff receipt!
   const root = await mkdtemp(join(tmpdir(), 'dst-combat-rl-trial-'));
@@ -1231,17 +1255,22 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
     };
     const trial = new CombatTrial({
       manifest: { storage_root: root, run_id: 'rl-run', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
-      server, client, onProgress: () => {},
+      server, client, onProgress: () => {}, checkPolicyHealth: mockPolicyHealth,
     });
     const res = await trial.attempt('hound', 0, { backend: 'rl', policyPort: 8769 });
     assert.equal(res.outcome, 'low_damage_win');
     assert.equal(res.backend, 'rl');
     assert.equal(res.policy_port, 8769);
+    assert.equal(res.policy_health.ckpt_sha256, 'a'.repeat(64));
     const armCall = toolCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
     assert.ok(armCall, 'Expected dst_combat_mode activation call');
     assert.equal(armCall.args.port, 8769);
     assert.deepEqual(armCall.args.target_ids, ['42']);
     assert.equal(armCall.args.allow_heal, false);
+    assert.equal(armCall.args.allow_craft, true);
+    assert.equal(armCall.args.allow_panflute, false);
+    assert.equal(armCall.args.preserve_backpack, false);
+    assert.equal(armCall.args.ambush_armed, false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1311,9 +1340,13 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
         return { isError: false, structuredContent: {} };
       },
     };
+    const mockPolicyHealth = async port => ({
+      port, obs_schema_version: 'combat_v1', obs_schema_hash: '0x979c26400f3bd3f6',
+      engine_fingerprint: '0x5cc4cb54e076bb13', ckpt_sha256: 'b'.repeat(64), deterministic: true,
+    });
     const pairTrial = new CombatTrial({
       manifest: { storage_root: root, run_id: 'rl-pair', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
-      server: pairServer, client: pairClient, onProgress: () => {},
+      server: pairServer, client: pairClient, onProgress: () => {}, checkPolicyHealth: mockPolicyHealth,
     });
     const pairRes = await pairTrial.attempt('beefalo_pair_dusk', 0, { backend: 'rl', policyPort: 8769 });
     const pairArm = pairCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
@@ -1333,7 +1366,7 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
       group_hits: 0, group_hits_after_split: 0, first_split_hit_partner_distance: 32,
       first_both_phase: 'dusk', dusk_seen: true, night_seen: true, first_split_hit_phase: 'night',
     };
-    for (const bad of [{ group_hits: 1 }, { first_split_hit_partner_distance: 29.5 }, { first_split_hit_phase: 'dusk' }, { split_seen: false }]) {
+    for (const bad of [{ group_hits: 1 }, { first_split_hit_partner_distance: 29.5 }, { first_split_hit_partner_distance: null }, { first_split_hit_phase: 'dusk' }, { split_seen: false }]) {
       const s = scoreAttempt({
         scenario: 'beefalo_pair_dusk', backend: 'rl', final: rlFinal, actionResults: [], timedOut: false,
         pair: rlPairEv, observedDeaths: [{ target_id: 'A', prefab: 'beefalo' }, { target_id: 'B', prefab: 'beefalo' }],
@@ -1387,13 +1420,17 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     };
     const cwTrial = new CombatTrial({
       manifest: { storage_root: root, run_id: 'rl-cw', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
-      server: cwServer, client: cwClient, onProgress: () => {},
+      server: cwServer, client: cwClient, onProgress: () => {}, checkPolicyHealth: mockPolicyHealth,
     });
     const cwRes = await cwTrial.attempt('clockwork_trio', 0, { backend: 'rl', policyPort: 8769 });
     const cwArm = cwCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
     assert.ok(cwArm, 'Expected dst_combat_mode activation once all 3 clockworks replicated');
     assert.equal(cwArm.args.mode, 'clear_hostiles', 'Hostile multi-mob clockwork_trio arms clear_hostiles');
-    assert.deepEqual(cwArm.args.target_ids, ['c1', 'c2', 'c3'], 'Must wait until rook (+6u) also replicates before arming');
+    assert.equal(cwArm.args.target_ids, undefined, 'P1-6: clear_hostiles must omit target_ids so has_explicit_targets stays 0');
+    assert.equal(cwArm.args.preserve_backpack, false);
+    assert.equal(cwArm.args.allow_panflute, false);
+    assert.equal(cwArm.args.allow_craft, true);
+    assert.equal(cwArm.args.allow_heal, false);
     assert.equal(cwRes.outcome, 'low_damage_win');
 
     // 3) frankenpig_house with backend='rl': hammer house -> equip spear -> arm dst_combat_mode engage_target on released frankenpig -> low_damage_win!
@@ -1463,7 +1500,7 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     };
     const fpTrial = new CombatTrial({
       manifest: { storage_root: root, run_id: 'rl-fp', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
-      server: fpServer, client: fpClient, onProgress: () => {},
+      server: fpServer, client: fpClient, onProgress: () => {}, checkPolicyHealth: mockPolicyHealth,
     });
     const fpRes = await fpTrial.attempt('frankenpig_house', 0, { backend: 'rl', policyPort: 8769 });
     const fpArm = fpCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
@@ -1472,7 +1509,634 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     assert.ok(fpArm, 'frankenpig_house RL must arm dst_combat_mode on released frankenpig');
     assert.equal(fpArm.args.mode, 'engage_target');
     assert.deepEqual(fpArm.args.target_ids, ['fp-1']);
+    assert.equal(fpArm.args.preserve_backpack, false);
+    assert.equal(fpArm.args.allow_panflute, false);
     assert.equal(fpRes.outcome, 'low_damage_win');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('REV-6 Lua regressions: P0-1 hazard veto, P0-3 evade_and_escape, P1-8 gear/torch priority & RTT neutral-step protection', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const luaScript = `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 50.0, 200.0
+local postinit, exchange_tick, crl_task = nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local sent_rpcs = {}
+local next_resp_queue = {}
+local function noop() end
+
+local player_electrocuted = false
+local player_moving = false
+local player_attacking = false
+local spider_dead = false
+local spider_x = 12.0
+local fire_active = true
+local hat_valid = true
+
+local player_ent = {
+    GUID = 1001, prefab = "wilson",
+    IsValid = function() return true end,
+    HasTag = function(_, tg)
+        if tg == "electrocute" then return player_electrocuted end
+        if tg == "moving" then return player_moving end
+        if tg == "attack" then return player_attacking end
+        return false
+    end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetDistanceSqToInst = function(_, other) local ox, _, oz = other.Transform:GetWorldPosition(); return ox*ox + oz*oz end,
+    GetPhysicsRadius = function() return 0.5 end,
+    GetMoisture = function() return 0 end, GetMaxMoisture = function() return 100 end,
+    IsInLight = function() return true end,
+    LightWatcher = {GetLightValue = function() return 1.0 end},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function(_, n) return player_electrocuted and n == "shock" end, GetCurrentAnimationFrame = function() return 1 end},
+    GetDisplayName = function() return "Wilson" end,
+    components = {
+        playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop},
+        skilltreeupdater = {IsActivated = function() return false end, GetActivatedSkills = function() return {} end},
+    },
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end, IsTakingFireDamage = function() return false end},
+        hunger = {GetCurrent = function() return 100 end, Max = function() return 150 end, GetPercent = function() return 0.67 end},
+        sanity = {GetCurrent = function() return 150 end, Max = function() return 200 end, GetPercent = function() return 0.75 end},
+        combat = {CanTarget = function() return true end},
+        builder = {KnowsRecipe = function() return true end, CanBuild = function() return true end, CanLearn = function() return true end, IsBuildBuffered = function() return false end, HasIngredients = function() return true end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {GetNumSlots = function() return 15 end, IsFull = function() return false end, GetActiveItem = function() return nil end, GetEquips = function() return {} end, GetEquippedItem = function() return nil end, GetItems = function() return {} end},
+    },
+}
+
+local spider_ent = {
+    GUID = 5001, prefab = "spider",
+    IsValid = function() return true end, GetDisplayName = function() return "Spider" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) if tg == "isdead" then return spider_dead end return tg == "hostile" or tg == "monster" end,
+    Transform = {GetWorldPosition = function() return spider_x, 0, 0 end, GetRotation = function() return 180 end},
+    GetPhysicsRadius = function() return 0.5 end,
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    replica = {combat = {GetTarget = function() return player_ent end}},
+}
+local houndfire_ent = {
+    GUID = 5010, prefab = "houndfire",
+    IsValid = function() return fire_active end, GetDisplayName = function() return "Fire" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "FX" or tg == "fire" end,
+    Transform = {GetWorldPosition = function() return 1.8, 0, 0 end, GetRotation = function() return 0 end},
+    Light = {IsEnabled = function() return true end, GetRadius = function() return 3.0 end, GetCalculatedRadius = function() return 3.0 end},
+}
+local close_twig = {
+    GUID = 6101, prefab = "twigs",
+    IsValid = function() return true end, GetDisplayName = function() return "Twigs" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "_inventoryitem" end,
+    Transform = {GetWorldPosition = function() return 0.5, 0, 0 end},
+}
+local ground_hat = {
+    GUID = 6102, prefab = "footballhat",
+    IsValid = function() return hat_valid end, GetDisplayName = function() return "Football Helmet" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "_inventoryitem" end,
+    Transform = {GetWorldPosition = function() return 2.0, 0, 0 end},
+}
+local flying_torch = {
+    GUID = 6103, prefab = "torch",
+    IsValid = function() return true end, GetDisplayName = function() return "Flying Torch" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "activeprojectile" or tg == "fire" end,
+    Transform = {GetWorldPosition = function() return 0.6, 0, 0 end},
+}
+local landed_torch = {
+    GUID = 6104, prefab = "torch",
+    IsValid = function() return true end, GetDisplayName = function() return "Landed Torch" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "fire" end,
+    Transform = {GetWorldPosition = function() return 2.1, 0, 0 end},
+}
+local world_ents = {player_ent, spider_ent, houndfire_ent, close_twig, ground_hat, flying_torch, landed_torch}
+local ents_by_guid = {}
+for _, e in ipairs(world_ents) do ents_by_guid[e.GUID] = e end
+
+local rpc_names = {[1]="DirectWalking",[2]="StopWalking",[3]="LeftClick",[4]="RightClick",[5]="AttackButton",[9]="StopControl"}
+local action_names = {[1]="WALKTO",[2]="ATTACK",[5]="PICKUP"}
+
+local G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
+    math = math, table = table, tostring = tostring, type = type, json = jsonenv,
+    require = function(name)
+        if name == "screens/redux/scrapbookdata" then return {} end
+        return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end
+    end,
+    GetStaticTime = function() return clock end, GetTimeRealSeconds = function() return clock end, walltime = function() return real_clock end,
+    Vector3 = function(x,y,z) return {x=x,y=y,z=z} end,
+    BufferedAction = function(d,t,a,i,p) return {doer=d,target=t,action=a,invobject=i,pos=p} end,
+    EQUIPSLOTS = {HANDS="hands",HEAD="head",BODY="body"},
+    CONTROL_ATTACK = 100,
+    RPC = {DirectWalking=1,StopWalking=2,LeftClick=3,RightClick=4,AttackButton=5,StopControl=9},
+    ACTIONS = {WALKTO={code=1},ATTACK={code=2},PICKUP={code=5}},
+    AllRecipes = {}, CanPrototypeRecipe = function() return false end, RoundBiasedUp = math.ceil,
+    Ents = ents_by_guid, ThePlayer = player_ent,
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
+    TheInput = {OnControl = noop, OnMouseButton = noop, OnRawKey = noop},
+    TheWorld = {HasTag = function() return false end, state = {cycles = 1, time = 0.2, phase = "day", season = "autumn"}, Map = {IsPassableAtPoint = function() return true end}},
+    TheSim = {
+        FindEntities = function(_, cx, cy, cz, r)
+            local out = {}
+            for _, e in ipairs(world_ents) do
+                if e:IsValid() then
+                    local ex, _, ez = e.Transform:GetWorldPosition()
+                    if (ex-cx)^2 + (ez-cz)^2 <= r*r then out[#out+1] = e end
+                end
+            end
+            return out
+        end,
+        QueryServer = function(_, url, cb, method, body)
+            if url:find(":8766/exchange") then last_exchange_obs = jsonenv.decode(body); exchange_cb = cb
+            elseif url:find(":8769/act") then
+                local r = table.remove(next_resp_queue, 1) or {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+                cb(jsonenv.encode_compliant(r), true, 200)
+            end
+        end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    SendRPCToServer = function(code, a1, a2, a3, a4)
+        local rec = {rpc = rpc_names[code] or tostring(code)}
+        if rec.rpc == "LeftClick" then rec.action = action_names[a1] or a1; rec.target = a4 and a4.prefab or nil; rec.target_guid = a4 and a4.GUID or nil
+        elseif rec.rpc == "DirectWalking" then rec.dx, rec.dz = a1, a2 end
+        sent_rpcs[#sent_rpcs + 1] = rec
+    end,
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            local handle = {Cancel = function() end}
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif math.abs(period - 0.1) < 0.01 and last_exchange_obs ~= nil then crl_task = fn end
+            return handle
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+
+local modenv
+modenv = {
+    GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path) local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE; assert(load(src, "@" .. path, "t", modenv))() end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+-- 1) Arm clear_hostiles: verify P1-8 gear priority (footballhat over closer twigs), torch activeprojectile skip, and RTT neutral-step protection!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "rev6-1"},
+}), true, 200)
+
+-- Verb 9: MUST pick up footballhat (6102 at 2.0u), NOT closer twigs (6101 at 0.5u)!
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 9}
+crl_task()
+-- Neutral (move=0, verb=0) 0.1s later MUST NOT cancel in-flight PICKUP pursuit with StopWalking/WALKTO!
+local rpcs_after_pickup = #sent_rpcs
+clock = clock + 0.1
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+crl_task()
+local rpcs_after_pickup_neutral = #sent_rpcs
+
+-- Verb 15: MUST pick up landed_torch (6104 at 2.1u), NOT closer activeprojectile flying_torch (6103 at 0.6u)!
+hat_valid = false
+clock = clock + 0.5
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 15}
+crl_task()
+
+-- Verb 24 (ATTACK spider): neutral (move=0, verb=0) 0.1s later MUST NOT send StopControl/StopWalking/WALKTO; explicit move=1 MUST immediately cancel and DirectWalk!
+clock = clock + 0.5
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 24, target_id = "5001"}
+crl_task()
+local rpcs_after_atk = #sent_rpcs
+clock = clock + 0.1
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+crl_task()
+local rpcs_after_atk_neutral = #sent_rpcs
+clock = clock + 0.1
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 0}
+crl_task()
+local rpcs_after_explicit_move = #sent_rpcs
+
+-- 2) P0-1 Hazard veto: kill spider while houndfire is at 1.8u (< 3.0u)! Neither local clearance nor pipelined resp.handoff_ready may clear!
+spider_dead = true
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "hostiles_cleared", handoff_outcome = "cleared", move = 0, verb = 0}
+clock = clock + 0.6
+crl_task()
+clock = clock + 0.6
+crl_task()
+exchange_tick()
+local active_under_fire = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- Extinguish houndfire -> now 0.4s continuous clearance completes cleanly!
+fire_active = false
+clock = clock + 0.1
+crl_task()
+clock = clock + 0.5
+crl_task()
+exchange_tick()
+local after_fire_snap = last_exchange_obs.observation.combat_rl
+
+-- 3) P0-3 Unified evade_and_escape: blocked while targeting <= 22u, while electrocuted, or < 1.0s active!
+spider_dead = false
+spider_x = 21.0
+player_electrocuted = true
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "evade_and_escape", flee_dx = -1, flee_dz = 0, has_flee_bearing = true, url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "rev6-evade"},
+}), true, 200)
+-- At 21u (<= 22u) AND electrocuted, even pipelined escaped_pursuit is vetoed!
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "escaped_pursuit", handoff_outcome = "escaped", move = 0, verb = 0}
+clock = clock + 0.5
+crl_task()
+-- Move spider to 25u (> 22u) while STILL electrocuted -> MUST STILL BE VETOED!
+spider_x = 25.0
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "escaped_pursuit", handoff_outcome = "escaped", move = 0, verb = 0}
+clock = clock + 1.2
+crl_task()
+exchange_tick()
+local active_while_elec = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- Clear electrocution -> >= 1.0s active + 0.4s clear -> escapes cleanly!
+player_electrocuted = false
+clock = clock + 0.1
+crl_task()
+clock = clock + 0.5
+crl_task()
+exchange_tick()
+local after_evade_snap = last_exchange_obs.observation.combat_rl
+
+TEST_RESULT = jsonenv.encode_compliant({
+    rpcs = sent_rpcs,
+    rpcs_after_pickup = rpcs_after_pickup,
+    rpcs_after_pickup_neutral = rpcs_after_pickup_neutral,
+    rpcs_after_atk = rpcs_after_atk,
+    rpcs_after_atk_neutral = rpcs_after_atk_neutral,
+    rpcs_after_explicit_move = rpcs_after_explicit_move,
+    active_under_fire = active_under_fire,
+    after_fire_snap = after_fire_snap,
+    active_while_elec = active_while_elec,
+    after_evade_snap = after_evade_snap,
+})
+`;
+
+  const out = runLuaSandbox(jsonSource, luaScript);
+  assert.ok(out.rpcs.some(r => r.rpc === 'LeftClick' && r.action === 'PICKUP' && r.target === 'footballhat' && r.target_guid === 6102),
+    'P1-8: verb 9 must prioritize combat gear (footballhat) over closer unrelated twigs');
+  assert.ok(!out.rpcs.some(r => r.target === 'twigs'), 'P1-8: verb 9 must never pick up unrelated twigs over combat gear');
+  assert.equal(out.rpcs_after_pickup_neutral, out.rpcs_after_pickup,
+    'P1-8: neutral (move=0, verb=0) step during RTT must NOT cancel in-flight PICKUP pursuit');
+  assert.ok(out.rpcs.some(r => r.rpc === 'LeftClick' && r.action === 'PICKUP' && r.target === 'torch' && r.target_guid === 6104),
+    'P1-8: verb 15 must pick up landed torch and skip activeprojectile torch');
+  assert.ok(!out.rpcs.some(r => r.target_guid === 6103), 'P1-8: verb 15 must skip activeprojectile torch');
+  assert.equal(out.rpcs_after_atk_neutral, out.rpcs_after_atk,
+    'P1-8: neutral (move=0, verb=0) step during RTT must NOT cancel in-flight ATTACK approach');
+  assert.ok(out.rpcs_after_explicit_move > out.rpcs_after_atk_neutral
+    && out.rpcs.slice(out.rpcs_after_atk_neutral, out.rpcs_after_explicit_move).some(r => r.rpc === 'DirectWalking' && r.dx === 1),
+    'Explicit move > 0 must immediately cancel attack pursuit and DirectWalk');
+  assert.equal(out.active_under_fire, true, 'P0-1: houndfire < 3.0u must veto both local clearance and pipelined resp.handoff_ready');
+  assert.equal(out.after_fire_snap.active, false, 'Encounter must hand off once houndfire clears');
+  assert.equal(out.after_fire_snap.last_receipt.outcome, 'cleared');
+  assert.equal(out.active_while_elec, true, 'P0-3: electrocution must veto evade_and_escape handoff even when pursuer > 22u');
+  assert.equal(out.after_evade_snap.active, false, 'evade_and_escape must hand off once clear of electrocution and pursuers');
+  assert.equal(out.after_evade_snap.last_receipt.outcome, 'escaped');
+});
+
+test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover & restore disarm, P1-5..8 multiset/health/recovery', async () => {
+  // P1-5: Species multiset helper rejects wrong species even with matching length!
+  assert.equal(hasExpectedSpeciesMultiset([
+    { prefab: 'monkey' }, { prefab: 'monkey' }, { prefab: 'monkey' }, { prefab: 'monkey' },
+  ], scenarios.evade_ruins), false);
+  assert.equal(hasExpectedSpeciesMultiset([
+    { prefab: 'bishop_nightmare' }, { prefab: 'rook_nightmare' }, { prefab: 'monkey' }, { prefab: 'monkey' },
+  ], scenarios.evade_ruins), true);
+
+  // P0-3: Server Lua operation includes round.evade sampling on evade_ruins & trial_score!
+  const evadeSpawnLua = operationLua({ id: 'ev-sp', op: 'trial_spawn', run_id: 'r1', round_id: 'rd1', scenario: 'evade_ruins', distance: 12, bearing: 0 }, { trial: true });
+  assert.ok(evadeSpawnLua.includes('round.evade') && evadeSpawnLua.includes('round.sample_evade'));
+  const scoreLua = operationLua({ id: 'ev-sc', op: 'trial_score', run_id: 'r1', round_id: 'rd1' }, { trial: true });
+  assert.ok(scoreLua.includes('round.sample_evade') && scoreLua.includes('evade = round.evade'));
+
+  // P1-6: bridge.setCombatMode strips target_ids on clear_hostiles!
+  const bridge = new GameBridge();
+  bridge.exchange({
+    session: 's-strip', seq: 1, lifecycle: 'in_game',
+    observation: {
+      lifecycle: 'in_game',
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      mobs: [{ target_id: '1', prefab: 'spider' }],
+    },
+    results: [],
+  });
+  const stripped = bridge.setCombatMode({ active: true, mode: 'clear_hostiles', target_ids: ['1', '2'], combat_backend: 'rl' });
+  assert.deepEqual(stripped.target_ids, [], 'P1-6: clear_hostiles must strip target_ids to []');
+
+  // P1-7: verifyPolicyHealth checks ok, deterministic, ckpt_sha256, obs_schema_hash, engine_fingerprint!
+  const expectedHashes = { obs_schema_hash: '0x1111222233334444', engine_fingerprint: '0x5555666677778888' };
+  const okHealth = {
+    ok: true, deterministic: true, ckpt_sha256: 'c'.repeat(64),
+    obs_schema_version: 'combat_v1', ...expectedHashes, arch: 'mlp_gru', hidden_dim: 256, device: 'cpu',
+  };
+  const verified = await verifyPolicyHealth(8769, {
+    expectedHashes,
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => okHealth }),
+  });
+  assert.equal(verified.ckpt_sha256, 'c'.repeat(64));
+  for (const badPatch of [
+    { deterministic: false },
+    { ckpt_sha256: null },
+    { engine_fingerprint: '0xdeadbeefcafebabe' },
+    { obs_schema_hash: '0x0000000000000000' },
+  ]) {
+    await assert.rejects(verifyPolicyHealth(8769, {
+      expectedHashes,
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ ...okHealth, ...badPatch }) }),
+    }));
+  }
+
+  const root = await mkdtemp(join(tmpdir(), 'dst-rev6-harness-'));
+  try {
+    const adapter = /local adapter_version = "([^"]+)"/.exec(readFileSync(join(project, 'mod/modmain.lua'), 'utf8'))[1];
+    const runtimeBuild = await computeRuntimeBuild();
+    const base = {
+      lifecycle: 'in_game',
+      adapter: { version: adapter },
+      world: { day: 1, phase: 'day' },
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [] },
+      local_control: { encounter: { active: false } },
+      combat_rl: { active: false },
+      mobs: [],
+    };
+    const okPolicy = async port => ({ port, ...expectedHashes, ckpt_sha256: 'd'.repeat(64), deterministic: true });
+
+    // P1-8: Reject --recovery with --backend rl in attempt() and runTrialSeries()!
+    const dummyServer = new EventEmitter();
+    dummyServer.request = async () => { throw new Error('Should not spawn before validation'); };
+    const dummyClient = { callTool: async () => { throw new Error('Should not call MCP before validation'); } };
+    const rejectTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'rej', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: dummyServer, client: dummyClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    await assert.rejects(rejectTrial.attempt('spider', 0, { backend: 'rl', recovery: 'matched' }), /legacy/);
+    await assert.rejects(runTrialSeries(rejectTrial, { scenario: 'spider', attempts: 1, backend: 'rl', recovery: 'natural' }), /legacy/);
+
+    // P1-7: Failing /health check aborts BEFORE trial_spawn!
+    const spawnOps = [];
+    const healthServer = new EventEmitter();
+    healthServer.request = async ({ op }) => { spawnOps.push(op); return {}; };
+    const healthClient = {
+      callTool: async ({ name }) => name === 'dst_observe'
+        ? { isError: false, structuredContent: { connected: true, session: 's-h', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: base } }
+        : { isError: false, structuredContent: {} },
+    };
+    const healthTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'hlth', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: healthServer, client: healthClient, onProgress: () => {},
+      checkPolicyHealth: async () => { throw new Error('policy offline'); },
+    });
+    await assert.rejects(healthTrial.attempt('spider', 0, { backend: 'rl' }), /policy offline/);
+    assert.deepEqual(spawnOps, [], 'P1-7: failing /health must abort BEFORE spawning fixture mobs');
+
+    // P0-4: Cancelled RL receipt sets durable control_cancelled interruption and blocks rollback!
+    const cancelOps = [];
+    const cancelServer = new EventEmitter();
+    cancelServer.request = async ({ op }) => {
+      cancelOps.push(op);
+      return op === 'trial_score' ? { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false, elapsed: 1.0 } : {};
+    };
+    const cancelObs = [
+      base,
+      { ...base, mobs: [{ target_id: '7', prefab: 'spider', distance: 10, attackable: true, hostile: true }] },
+      { ...base, mobs: [{ target_id: '7', prefab: 'spider', distance: 10, attackable: true, hostile: true }],
+        combat_rl: { active: false, last_receipt: { activation_id: 'rl-c1', outcome: 'cancelled', handoff_reason: 'manual_input' } } },
+    ];
+    const cancelClient = {
+      callTool: async ({ name, arguments: args }) => {
+        if (name === 'dst_observe') {
+          const obs = cancelObs.shift() ?? base;
+          return { isError: false, structuredContent: { connected: true, session: 's-c', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_combat_mode') return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'rl-c1' : null } };
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const cancelTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'cncl', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: cancelServer, client: cancelClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    const cancelRes = await cancelTrial.attempt('spider', 0, { backend: 'rl' });
+    assert.equal(cancelRes.outcome, 'interrupted');
+    assert.equal(cancelRes.interruption.kind, 'control_cancelled');
+    assert.equal(cancelRes.interruption.restore_allowed, false);
+    await assert.rejects(cancelTrial.restore(), /new explicit run/);
+    assert.equal(cancelOps.includes('rollback'), false);
+
+    // P0-4: restore() disarms active combat_rl and refuses rollback if combat_rl stays active!
+    const stuckOps = [];
+    const stuckServer = new EventEmitter();
+    stuckServer.request = async ({ op }) => { stuckOps.push(op); return {}; };
+    const stuckCalls = [];
+    const stuckClient = {
+      callTool: async ({ name, arguments: args }) => {
+        stuckCalls.push({ name, args });
+        if (name === 'dst_observe') {
+          return { isError: false, structuredContent: { connected: true, session: 's-st', lifecycle: 'in_game', observation: { ...base, combat_rl: { active: true, activation_id: 'owned-1' } } } };
+        }
+        if (name === 'dst_combat_mode') return { isError: false, structuredContent: { active: false } };
+        if (name === 'dst_stop') return { isError: false, structuredContent: { id: 'stop-1' } };
+        if (name === 'dst_action_status') return { isError: false, structuredContent: { action: { id: 'stop-1', status: 'succeeded' } } };
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const stuckTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'stck', baseline: { world_id: 'w1', snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: stuckServer, client: stuckClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    stuckTrial.roundSession = 's-st';
+    stuckTrial.roundOwnerIds = ['owned-1'];
+    await assert.rejects(stuckTrial.restore(), /remained active after disarm/);
+    assert.ok(stuckCalls.some(c => c.name === 'dst_combat_mode' && c.args.active === false));
+    assert.ok(stuckCalls.some(c => c.name === 'dst_stop'));
+    assert.equal(stuckOps.includes('rollback'), false);
+
+    // P0-2: beefalo_pair 0-death cleared receipt fails explicitly instead of stalling to timeout!
+    const zeroDeathServer = new EventEmitter();
+    zeroDeathServer.request = async ({ op }) => op === 'trial_score'
+      ? { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false, elapsed: 2.0, herd: { same_herd: true, both_chased: false, split_seen: false, hits_after_split: 0, group_hits: 0, group_hits_after_split: 0 } }
+      : {};
+    const zeroDeathObs = [
+      base,
+      { ...base, mobs: [
+        { target_id: 'B1', prefab: 'beefalo', x: 10, z: 0, distance: 10, attackable: true, hostile: false },
+        { target_id: 'B2', prefab: 'beefalo', x: 22, z: 0, distance: 22, attackable: true, hostile: false },
+      ] },
+      { ...base, mobs: [],
+        combat_rl: { active: false, last_receipt: { activation_id: 'rl-z1', outcome: 'cleared', handoff_reason: 'targets_eliminated', kills_observed: [] } } },
+    ];
+    const zeroDeathClient = {
+      callTool: async ({ name, arguments: args }) => {
+        if (name === 'dst_observe') {
+          const obs = zeroDeathObs.shift() ?? base;
+          return { isError: false, structuredContent: { connected: true, session: 's-z', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_combat_mode') return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'rl-z1' : null } };
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const zeroDeathTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'zd', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: zeroDeathServer, client: zeroDeathClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    const zeroRes = await zeroDeathTrial.attempt('beefalo_pair', 0, { backend: 'rl', timeoutMs: 5_000 });
+    assert.equal(zeroRes.outcome, 'failed');
+    assert.match(zeroRes.failure, /before any beefalo kill was confirmed/);
+
+    // P0-2: beefalo_pair_dusk 2nd duel reacquisition walks closer when 2nd beefalo is at 34u (> 32u) & checks night light before rearming!
+    const reAcqCalls = [];
+    const reAcqServer = new EventEmitter();
+    reAcqServer.request = async ({ op }) => op === 'trial_score'
+      ? {
+          kills: 2, player_kills: 2, hits: 0, damage: 0, healing: 0, player_dead: false, elapsed: 15.0,
+          herd: {
+            same_herd: true, both_chased: true, split_seen: true, hits_after_split: 10,
+            group_hits: 0, group_hits_after_split: 0, first_split_hit_partner_distance: 34.0,
+            first_both_phase: 'dusk', dusk_seen: true, night_seen: true, first_split_hit_phase: 'night',
+          },
+        }
+      : {};
+    let reAcqStep = 0;
+    let actSeq = 0;
+    const reAcqClient = {
+      callTool: async ({ name, arguments: args }) => {
+        reAcqCalls.push({ name, args });
+        if (name === 'dst_observe') {
+          let obs;
+          if (reAcqStep === 0) obs = { ...base, world: { day: 1, phase: 'dusk' } };
+          else if (reAcqStep === 1) obs = {
+            ...base, world: { day: 1, phase: 'dusk' },
+            mobs: [
+              { target_id: 'P1', prefab: 'beefalo', x: 10, z: 0, distance: 10, attackable: true, hostile: false },
+              { target_id: 'P2', prefab: 'beefalo', x: 22, z: 0, distance: 22, attackable: true, hostile: false },
+            ],
+          };
+          else if (reAcqStep === 2) obs = {
+            ...base, world: { day: 1, phase: 'night' },
+            player: { ...base.player, x: -20, z: 0 },
+            mobs: [{ target_id: 'P1', prefab: 'beefalo', dead: true, distance: 3 }],
+            combat_rl: { active: false, last_receipt: { activation_id: 'rl-re-1', outcome: 'cleared', kills_observed: [{ target_id: 'P1', prefab: 'beefalo' }] } },
+          };
+          else if (reAcqStep === 3) obs = {
+            // 2nd beefalo visible at 34u (> 32u!) in night, unlit, with torch in inventory -> MUST equip torch first, NOT arm combat_rl!
+            ...base, world: { day: 1, phase: 'night' },
+            player: { ...base.player, x: -20, z: 0, in_light: true },
+            inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [{ item_id: 't1', prefab: 'torch', percent: 1 }] },
+            mobs: [{ target_id: 'P2', prefab: 'beefalo', x: 14, z: 0, distance: 34, attackable: true, hostile: false }],
+            lights: [{ x: -20, z: 0, radius: 5 }],
+          };
+          else if (reAcqStep === 4) obs = {
+            // Now holding torch, 2nd beefalo at 34u (> 32u) -> MUST dst_move_to closer, NOT arm combat_rl at 34u!
+            ...base, world: { day: 1, phase: 'night' },
+            player: { ...base.player, x: -20, z: 0, in_light: true },
+            inventory: { equipped: { hands: { prefab: 'torch', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [{ item_id: 'ax1', prefab: 'axe', percent: 1 }] },
+            mobs: [{ target_id: 'P2', prefab: 'beefalo', x: 14, z: 0, distance: 34, attackable: true, hostile: false }],
+          };
+          else if (reAcqStep === 5) obs = {
+            // Now within 10u AND lit by campfire/dropped light AND holding axe -> NOW arm combat_rl on P2!
+            ...base, world: { day: 1, phase: 'night' },
+            player: { ...base.player, x: 6, z: 0, in_light: true },
+            inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [] },
+            mobs: [{ target_id: 'P2', prefab: 'beefalo', x: 14, z: 0, distance: 8, attackable: true, hostile: false }],
+            lights: [{ x: 10, z: 0, radius: 8 }],
+          };
+          else obs = {
+            ...base, world: { day: 1, phase: 'night' },
+            mobs: [{ target_id: 'P2', prefab: 'beefalo', dead: true, distance: 3 }],
+            combat_rl: { active: false, last_receipt: { activation_id: 'rl-re-2', outcome: 'cleared', kills_observed: [{ target_id: 'P2', prefab: 'beefalo' }] } },
+          };
+          if (reAcqStep === 0) reAcqStep = 1;
+          return { isError: false, structuredContent: { connected: true, session: 's-re', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_combat_mode') {
+          if (args.active) {
+            const aid = `rl-re-${++actSeq}`;
+            reAcqStep = actSeq === 1 ? 2 : 6;
+            return { isError: false, structuredContent: { active: true, activation_id: aid } };
+          }
+          return { isError: false, structuredContent: { active: false, activation_id: null } };
+        }
+        if (name === 'dst_equip') { reAcqStep = 4; return { isError: false, structuredContent: { id: 'eq-t1', owner_id: 'eq-t1' } }; }
+        if (name === 'dst_move_to') { reAcqStep = 5; return { isError: false, structuredContent: { id: 'mv-1', owner_id: 'mv-1' } }; }
+        if (name === 'dst_action_status') {
+          if (reAcqStep === 2) reAcqStep = 3;
+          return { isError: false, structuredContent: { action: { id: args.id, status: 'succeeded', result: {} } } };
+        }
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    // Make observe advance step 2 -> 3 immediately after delivering receipt 1
+    const origCall = reAcqClient.callTool;
+    reAcqClient.callTool = async req => {
+      const res = await origCall(req);
+      if (req.name === 'dst_observe' && reAcqStep === 2) reAcqStep = 3;
+      return res;
+    };
+    const reAcqTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'reacq', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: reAcqServer, client: reAcqClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    const reAcqRes = await reAcqTrial.attempt('beefalo_pair_dusk', 0, { backend: 'rl', timeoutMs: 10_000 });
+    assert.equal(reAcqRes.outcome, 'low_damage_win');
+    assert.ok(reAcqCalls.some(c => c.name === 'dst_equip' && c.args.item_id === 't1'), 'P0-2: must equip torch before closing at night');
+    assert.ok(reAcqCalls.some(c => c.name === 'dst_move_to'), 'P0-2: must walk within <= 32u instead of arming combat_rl at 34u');
+    const secondArm = reAcqCalls.filter(c => c.name === 'dst_combat_mode' && c.args.active === true)[1];
+    assert.deepEqual(secondArm.args.target_ids, ['P2'], 'P0-2: must rearm combat_rl on remaining pair ID P2 once <= 32u and lit');
+
+    // P0-4: Post-loop combat_rl disarm error MUST propagate into result.failure (never silently swallowed!)
+    const disarmErrServer = new EventEmitter();
+    disarmErrServer.request = async ({ op }) => op === 'trial_score'
+      ? { kills: 1, player_kills: 1, hits: 0, damage: 0, healing: 0, player_dead: false, elapsed: 2.0 }
+      : {};
+    const disarmErrObs = [
+      base,
+      { ...base, mobs: [{ target_id: '91', prefab: 'spider', distance: 8, attackable: true, hostile: true }] },
+      { ...base, mobs: [{ target_id: '91', prefab: 'spider', dead: true, distance: 3 }],
+        combat_rl: { active: false, last_receipt: { activation_id: 'rl-de-1', outcome: 'cleared', kills_observed: [{ target_id: '91', prefab: 'spider' }] } } },
+    ];
+    const disarmErrClient = {
+      callTool: async ({ name, arguments: args }) => {
+        if (name === 'dst_observe') {
+          const obs = disarmErrObs.shift() ?? base;
+          return { isError: false, structuredContent: { connected: true, session: 's-de', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_combat_mode') {
+          if (args.active) return { isError: false, structuredContent: { active: true, activation_id: 'rl-de-1' } };
+          return { isError: true, structuredContent: { error: 'Bridge refused disarm' } };
+        }
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const disarmErrTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'de', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: disarmErrServer, client: disarmErrClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    const disarmErrRes = await disarmErrTrial.attempt('spider', 0, { backend: 'rl', timeoutMs: 5_000 });
+    assert.equal(disarmErrRes.outcome, 'failed', 'P0-4: disarm failure must prevent a low_damage_win');
+    assert.match(disarmErrRes.failure, /Combat RL disarm failed/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

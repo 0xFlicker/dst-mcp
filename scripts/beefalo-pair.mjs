@@ -53,11 +53,13 @@ export class ObservedBeefaloPair {
 
   // Only the first engagement may start against the neutral pair. After its
   // confirmed kill, find the remaining observed animal along Wilson's own trail.
-  next(observation) {
+  next(observation, { maxDistance = 35 } = {}) {
     if (this.ids.length !== 2 || this.dead.size === 2) return null;
-    const target = (observation.mobs ?? []).filter(m => this.ids.includes(String(m.target_id))
+    const aliveVisible = (observation.mobs ?? []).filter(m => this.ids.includes(String(m.target_id))
       && !this.dead.has(String(m.target_id)) && !m.dead && m.attackable === true && m.distance <= 35)
-      .sort((a,b) => a.distance - b.distance)[0];
+      .sort((a,b) => a.distance - b.distance);
+    const target = aliveVisible.find(m => m.distance <= maxDistance) ?? null;
+    const farTarget = !target ? (aliveVisible[0] ?? null) : null;
     const items = observation.inventory?.items ?? [];
     const hands = observation.inventory?.equipped?.hands?.prefab;
     const night = observation.world?.phase === 'night';
@@ -93,6 +95,19 @@ export class ObservedBeefaloPair {
         return { name: 'dst_toss_torch', args: { x: observation.player.x, z: observation.player.z } };
       throw Error('The remaining beefalo is outside usable combat light.');
     }
+    if (farTarget && point(farTarget) && (!next || !night || hands === 'torch' || workspaceLit(observation, farTarget))) {
+      const gap = distance(observation.player, farTarget);
+      if (gap > maxDistance - 4) {
+        const step = Math.min(12, gap - (maxDistance - 6)) / gap;
+        const dest = {
+          x: observation.player.x + (farTarget.x - observation.player.x) * step,
+          z: observation.player.z + (farTarget.z - observation.player.z) * step,
+        };
+        if (!night || hands === 'torch' || workspaceLit(observation, dest)) {
+          return { name: 'dst_move_to', args: dest };
+        }
+      }
+    }
     if (!next) throw Error('The remaining beefalo could not be reacquired along the witnessed return path.');
     if (distance(observation.player, next) > 64) throw Error('No continuous witnessed return to the other beefalo.');
     if (night && hands !== 'torch' && !workspaceLit(observation, next)) throw Error('Cannot cross an unlit return leg without a torch.');
@@ -113,7 +128,7 @@ export function scoreHerdSplit(scenario, pair, server, { backend = 'legacy' } = 
     const crossedNight = !nightTrial || (measured?.first_both_phase === 'dusk' && measured.dusk_seen === true
       && measured.night_seen === true && measured.first_split_hit_phase === 'night');
     const partnerDist = measured?.first_split_hit_partner_distance;
-    const safePhysicalSplit = partnerDist == null || (Number.isFinite(partnerDist) && partnerDist > 30);
+    const safePhysicalSplit = Number.isFinite(partnerDist) && partnerDist > 30;
     const complete = bothDead && safePhysicalSplit && crossedNight
       && measured?.both_chased === true && measured.same_herd === true
       && measured.split_seen === true && measured.hits_after_split > 0

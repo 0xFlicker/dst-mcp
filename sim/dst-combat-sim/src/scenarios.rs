@@ -531,9 +531,23 @@ pub fn build_scenario(
         needs_light = true;
     }
     let mut arena = ArenaState::new(bank, arena_idx, needs_light);
+    if cfg.arena_index.is_none() {
+        arena.is_cave = effective_is_cave;
+    }
     if effective_is_cave && effective_arch == Some(ARCH_CAVES_RUINS_ROOM) {
         arena.nightmare_wild = true;
     }
+    // `rev 6`: Caves default to cave dusk/night (`cave_is_day = false`) on Val & Ruins wild cycles;
+    // optionally sample 25% cave-day only on randomized non-Ruins cave rollouts.
+    arena.cave_is_day = if arena.is_cave
+        && cfg.randomize
+        && !arena.nightmare_wild
+        && !matches!(def.id, 65 | 66 | 67)
+    {
+        rng.chance(0.25)
+    } else {
+        false
+    };
 
     // `SCEN-07`: 60% early-game single-armor no-flute no-heal / 40% survival-kit split on randomized Stage 2/3
     let stage23_early_trial = cfg.randomize && def.stage >= 2 && rng.chance(0.60);
@@ -750,6 +764,9 @@ pub fn build_scenario(
                 kit.has_lantern_carried = false;
                 kit.lantern_pct = 0.0;
                 kit.torch_cnt = 1;
+                if cfg.randomize && rng.chance(0.40) {
+                    kit.torch_pct = rng.range_f32(0.18, 0.40);
+                }
                 kit.twigs_cnt = 2;
                 kit.grass_cnt = 2;
                 let (firex, firez) = arena.clamp_passable(px - fz * 4.0, pz + fx * 4.0);
@@ -1525,6 +1542,91 @@ pub fn build_scenario(
             (px, pz)
         }
     };
+
+    // `rev 6`: Realistic verb-exercising early-game kit randomization (`cfg.randomize == true` ONLY,
+    // leaving Val `randomize == false` 100% pure live-trial aligned!).
+    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape {
+        // (1) `EQUIP_AXE`: 20% low-durability starter weapon + backup Axe (never break Mole hammer!)
+        if def.id != SpeciesId::Mole as u32 && kit.spare_axes == 0 && rng.chance(0.20) {
+            match kit.initial_hands {
+                WeaponKind::Axe => {
+                    kit.axe_uses = rng.range_f32(5.0, 12.0);
+                    kit.spare_axes = 1;
+                }
+                WeaponKind::Spear => {
+                    kit.spear_uses = rng.range_f32(5.0, 12.0);
+                    if kit.axe_uses <= 0.0 {
+                        kit.axe_uses = AXE_USES;
+                    }
+                }
+                WeaponKind::Hambat if def.stage <= 2 => {
+                    kit.initial_hands = WeaponKind::Axe;
+                    kit.axe_uses = rng.range_f32(5.0, 12.0);
+                    kit.spare_axes = 1;
+                }
+                _ => {}
+            }
+        }
+        // (2) `EQUIP_FOOTBALLHAT` / `EQUIP_ARMORWOOD`: 25% damaged worn armor + spare replacement
+        if rng.chance(0.25) {
+            if kit.head_pct > 0.25 && kit.spare_hats == 0 {
+                kit.head_pct = rng.range_f32(0.08, 0.22);
+                kit.spare_hats = 1;
+            } else if kit.body_pct > 0.25 && kit.spare_armorwood == 0 && !kit.wearing_backpack {
+                kit.body_pct = rng.range_f32(0.08, 0.22);
+                kit.spare_armorwood = 1;
+            }
+        }
+        // (3) `CRAFT_FOOTBALLHAT`: 20% survival materials when Wilson has no helmet & no spare hat
+        if kit.head_pct <= 0.0 && kit.spare_hats == 0 && rng.chance(0.20) {
+            kit.pigskin_cnt = kit.pigskin_cnt.max(1);
+            kit.rope_cnt = kit.rope_cnt.max(1);
+            kit.knows_footballhat = true;
+        }
+        // (4) `EQUIP_TORCH` / `CRAFT_TORCH` on dark Stage 2/3 fights (18% swap lantern -> torch/craft materials)
+        if arena.needs_light && def.stage >= 2 && !matches!(def.id, 44 | 58 | 67) && rng.chance(0.18) {
+            kit.has_lantern_carried = false;
+            kit.lantern_pct = 0.0;
+            if kit.initial_hands == WeaponKind::Lantern {
+                kit.initial_hands = if kit.has_hambat {
+                    WeaponKind::Hambat
+                } else if kit.spear_uses > 0.0 {
+                    WeaponKind::Spear
+                } else {
+                    if kit.axe_uses <= 0.0 {
+                        kit.axe_uses = AXE_USES;
+                    }
+                    WeaponKind::Axe
+                };
+            }
+            kit.torch_cnt = if rng.chance(0.55) { 1 } else { 0 };
+            kit.torch_pct = rng.range_f32(0.20, 0.45);
+            kit.twigs_cnt = kit.twigs_cnt.max(4);
+            kit.grass_cnt = kit.grass_cnt.max(4);
+        }
+        // (5) `EQUIP_LANTERN` / `PICKUP_LANTERN`: 20% of dark cave fights start with carried lantern equipped
+        if arena.needs_light
+            && kit.has_lantern_carried
+            && kit.initial_hands != WeaponKind::Lantern
+            && def.id != SpeciesId::Mole as u32
+            && rng.chance(0.20)
+        {
+            kit.initial_hands = WeaponKind::Lantern;
+        }
+        // (6) `EAT_HEAL_MEAT`: 50% of heal-allowed survival rollouts (non-bunnyman!) include pierogi/jerky
+        let is_bunnyman_scen = matches!(
+            def.id,
+            x if x == SpeciesId::Bunnyman as u32
+                || x == SpeciesId::BunnymanBeardlord as u32
+                || x == 52
+        );
+        if goal.heal_allowed && !is_bunnyman_scen && rng.chance(0.50) {
+            kit.perogies_cnt = kit.perogies_cnt.max(1 + rng.range_u32(2));
+            if rng.chance(0.45) {
+                kit.trailmix_cnt = 0;
+            }
+        }
+    }
 
     // Apply explicit config overrides (`SimConfig` from `CombatSimConfig` JSON)
     if let Some(h) = cfg.heal_allowed_override {

@@ -407,7 +407,7 @@ export class GameBridge {
         backend: 'rl',
         ambush_armed: ambush_armed ?? true,
         mode: resolvedMode,
-        target_ids: cleanTargets,
+        target_ids: resolvedMode === 'clear_hostiles' ? [] : cleanTargets,
         flee_dx,
         flee_dz,
         has_flee_bearing,

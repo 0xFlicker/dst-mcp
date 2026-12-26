@@ -652,6 +652,10 @@ pub struct ArenaState {
     pub extra_lights: Vec<(f32, f32, f32, u8)>, // (x, z, radius, kind)
     /// Whether the world currently requires artificial light (`true` at night or in dark caves).
     pub needs_light: bool,
+    /// Whether this arena is in the Caves/Ruins shard (`record.shard != 0`).
+    pub is_cave: bool,
+    /// Cave-phase day flag (`false` = cave dusk/night on Val & Ruins wild cycles; `true` = cave day).
+    pub cave_is_day: bool,
     /// Optional scheduled dusk->night transition tick (e.g., beefalo dusk-to-night scenario).
     pub night_start_tick: Option<u64>,
     /// Whether Nightmare Cycle is active ("wild"/"dawn") for fissures & ruins lights.
@@ -665,12 +669,15 @@ pub struct ArenaState {
 impl ArenaState {
     pub fn new(bank: Arc<ArenaBank>, arena_idx: usize, needs_light: bool) -> Self {
         let idx = arena_idx.min(bank.arenas.len().saturating_sub(1));
+        let is_cave = bank.arenas[idx].shard != 0;
         Self {
             bank,
             arena_idx: idx,
             obs_destroyed: [0u64; 4],
             extra_lights: Vec::new(),
             needs_light,
+            is_cave,
+            cave_is_day: false,
             night_start_tick: None,
             nightmare_wild: false,
             obstacles_shattered: 0,

@@ -547,7 +547,7 @@ local function trackloot(source, counts)
     counts[loot.prefab] = (counts[loot.prefab] or 0) + (loot.components.stackable and loot.components.stackable:StackSize() or 1)
   end)
 end
-local pair_mobs, passage_mobs = {}, {}
+local pair_mobs, passage_mobs, evade_mobs = {}, {}, {}
 for i, position in ipairs(positions) do
   local nest
   if position.prefab == "tallbird" then
@@ -560,6 +560,7 @@ for i, position in ipairs(positions) do
   assert(mob, "Could not create trial creature")
   mob.Transform:SetPosition(position.x, 0, position.z)
   if pair then pair_mobs[i] = mob end
+  if evade then evade_mobs[#evade_mobs + 1] = mob end
   if q.scenario == "frankenpig_house" then
     local house = SpawnPrefab("pighouse")
     assert(house and house.components.spawner and mob.MakeFrankenPig, "Native event house or resident unavailable")
@@ -778,6 +779,42 @@ if pair then
   end
   round.herd_monitor = p:DoPeriodicTask(0.25, sample)
 end
+if evade then
+  local flee_dx, flee_dz = -fx, -fz
+  local proof = {start_x = px, start_z = pz, flee_dx = flee_dx, flee_dz = flee_dz,
+    final_x = px, final_z = pz, displacement = 0, projected_displacement = 0,
+    pursuing = #evade_mobs, pursuing_within_22 = #evade_mobs, nearest_awake = 0,
+    electrocuted_or_frozen = false}
+  round.evade = proof
+  round.sample_evade = function()
+    local ex, _, ez = p.Transform:GetWorldPosition()
+    local dx, dz = ex - px, ez - pz
+    proof.final_x, proof.final_z = ex, ez
+    proof.displacement = math.sqrt(dx * dx + dz * dz)
+    proof.projected_displacement = dx * flee_dx + dz * flee_dz
+    local pursuing, pursuing_22, nearest = 0, 0, math.huge
+    for _, mob in ipairs(evade_mobs) do
+      if mob:IsValid() and not mob.components.health:IsDead() then
+        local asleep = (mob.components.sleeper and mob.components.sleeper:IsAsleep()) or mob:HasTag("sleeping")
+        if not asleep then
+          local mx, _, mz = mob.Transform:GetWorldPosition()
+          local d = math.sqrt((mx - ex)^2 + (mz - ez)^2)
+          if d < nearest then nearest = d end
+          if mob.components.combat and mob.components.combat.target == p then
+            pursuing = pursuing + 1
+            if d <= 22.0 then pursuing_22 = pursuing_22 + 1 end
+          end
+        end
+      end
+    end
+    proof.pursuing = pursuing
+    proof.pursuing_within_22 = pursuing_22
+    proof.nearest_awake = nearest < math.huge and nearest or nil
+    proof.electrocuted_or_frozen = (p.sg and (p.sg:HasStateTag("electrocute") or p.sg:HasStateTag("frozen")))
+      or p:HasTag("frozen") or p:HasTag("electrocute") or false
+  end
+  round.sample_evade()
+end
 event("fixture_ready", {scenario = q.scenario, targets = round.entities})
 finish(true, {round_id = round.id, targets = round.entities, x = cx, z = cz})
 `,
@@ -786,6 +823,7 @@ local state = trial()
 local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
 if round.sample_shadows then round.sample_shadows() end
+if round.sample_evade then round.sample_evade() end
 local offense = round.axe_offense
 offense.seconds = (round.combat_finished or GetTime()) - round.started
 offense.damage_per_second = offense.seconds > 0 and offense.damage / offense.seconds or nil
@@ -798,7 +836,7 @@ end
 finish(true, {round_id = round.id, scenario = round.scenario, axe_offense = offense, hits = round.hits, damage = round.damage, healing = round.healing,
  weapon_offense = comparison and comparison.offense or nil, starting_weapons = comparison and comparison.starting or nil,
  final_weapons = comparison and comparison.equipment() or nil,
- kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, passage = round.passage, player_dead = round.player_dead, elapsed = GetTime() - round.started})
+ kills = round.kills, player_kills = round.player_kills, targets = round.entities, house = round.house, herd = round.herd, shadow = round.shadow, clockwork = round.clockwork, passage = round.passage, evade = round.evade, player_dead = round.player_dead, elapsed = GetTime() - round.started})
 `,
   trial_end: `
 local state = trial()

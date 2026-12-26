@@ -13,6 +13,8 @@ struct MobView {
     sp: SpeciesId,
     rx: f32,
     rz: f32,
+    vx: f32,
+    vz: f32,
     dist: f32,
     fdot: f32,
     anim: u8,
@@ -32,10 +34,13 @@ pub struct ScriptedBaseline {
     pos_z: f32,
     /// Herd-split memory for `s2_beefalo_pair_*` (100% derived from visible mob tokens).
     seen_beefalo_pair: bool,
+    returning_to_last_beefalo: bool,
     herd_partner_x: f32,
     herd_partner_z: f32,
     has_partner_mem: bool,
     partner_absent_steps: u32,
+    pull_single_steps: u32,
+    pull_best_sep: f32,
     /// Smoothed pull heading to prevent boundary oscillation.
     pull_dx: f32,
     pull_dz: f32,
@@ -69,10 +74,12 @@ impl ScriptedBaseline {
     #[inline]
     fn attack_active_impact_s(sp: SpeciesId) -> f32 {
         match sp {
+            SpeciesId::Rook | SpeciesId::RookNightmare => 2.50, // NEVER run into a charging Rook; punish ONLY in Recovery!
+            SpeciesId::SpiderSpitter => 0.85, // Wait for F21 spit launch + short flight, then rush 31f taunt!
             SpeciesId::Worm => 0.85,
             SpeciesId::Slurper => 1.02,
             SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => 0.65,
-            SpeciesId::Spider | SpeciesId::SpiderHider | SpeciesId::SpiderSpitter => 0.72,
+            SpeciesId::Spider | SpeciesId::SpiderHider => 0.72,
             SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare => 0.58,
             SpeciesId::Knight | SpeciesId::KnightNightmare => 0.48,
             SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord | SpeciesId::Pigman | SpeciesId::Merm => 0.45,
@@ -81,32 +88,34 @@ impl ScriptedBaseline {
             // Species with separate `Windup` reset `st_el` on entering `AttackActive`:
             SpeciesId::Beefalo | SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak | SpeciesId::RuinsNightmare => 0.35,
             SpeciesId::Frog | SpeciesId::CrawlingHorror | SpeciesId::CrawlingNightmare => 0.28,
-            SpeciesId::Tallbird | SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 0.10,
-            SpeciesId::Werepig | SpeciesId::Frankenpig => 0.06,
+            SpeciesId::Tallbird | SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 0.14,
+            SpeciesId::Werepig | SpeciesId::Frankenpig => 0.14,
             _ => 0.45,
         }
     }
 
     /// Safe punish budget `(steps_at_10hz, max_swings)` tuned for `185ms` Lag-Comp-OFF RTT (`<= 1.0h` 1v1!).
+    /// `2.0s`-CD melee mobs (`tallbird` bare, `werepig`, `frankenpig`, `merm`, `bunnyman`, `hound*`)
+    /// take `1` crisp swing + immediate post-F8 cancel; `tallbird` in 64f `Recovery` (`taunt`) takes `2`;
+    /// `knight` kites `5..8u` on 2.0s CD so `2` swings land cleanly; `rook` gives `3` hits on skid/collide!
     #[inline]
-    fn punish_budget(sp: SpeciesId) -> (u32, u32) {
+    fn punish_budget(sp: SpeciesId, in_recovery: bool) -> (u32, u32) {
         match sp {
             SpeciesId::Beefalo => (24, 5),
-            SpeciesId::Slurtle => (16, 3),
+            SpeciesId::Slurtle => (14, 3),
             SpeciesId::Slurper => (18, 4),
             SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => (15, 3),
-            SpeciesId::SpiderSpitter => (12, 2),
-            SpeciesId::Bishop | SpeciesId::BishopNightmare => (24, 5),
-            SpeciesId::Rook | SpeciesId::RookNightmare => (13, 3),
-            SpeciesId::Tallbird => (12, 2),
-            SpeciesId::Pigman | SpeciesId::Merm => (11, 2),
-            SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => (10, 2),
-            SpeciesId::Knight
-            | SpeciesId::KnightNightmare
-            | SpeciesId::Werepig
-            | SpeciesId::Frankenpig
-            | SpeciesId::Bunnyman
-            | SpeciesId::BunnymanBeardlord => (9, 2),
+            SpeciesId::SpiderSpitter => (14, 3),
+            SpeciesId::Bishop | SpeciesId::BishopNightmare => (26, 6),
+            SpeciesId::Rook | SpeciesId::RookNightmare => (20, 4), // 3.0s CD + skid/collide -> 4 clean hits!
+            SpeciesId::Tallbird => if in_recovery { (10, 2) } else { (7, 1) },
+            SpeciesId::Knight | SpeciesId::KnightNightmare => (15, 3), // 17f Hit + 2.0s CD kite -> 3 clean hits!
+            SpeciesId::Werepig => (10, 2),
+            SpeciesId::Frankenpig => (11, 2), // 2 hits if arriving early (`punish_steps>=7`), else 1 -> out-DPS +3HP/s regen!
+            SpeciesId::Pigman => (9, 1),
+            SpeciesId::Merm => (8, 1),
+            SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => (8, 1),
+            SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => (8, 1),
             SpeciesId::Worm => (11, 2),
             SpeciesId::CrawlingHorror
             | SpeciesId::CrawlingNightmare
@@ -115,7 +124,7 @@ impl ScriptedBaseline {
             | SpeciesId::RuinsNightmare
             | SpeciesId::Frog
             | SpeciesId::MonkeyNightmare => (7, 1),
-            _ => (10, 2),
+            _ => (9, 1),
         }
     }
 
@@ -141,6 +150,8 @@ impl ScriptedBaseline {
                 | SpeciesId::MonkeyNightmare
                 | SpeciesId::Knight
                 | SpeciesId::KnightNightmare
+                | SpeciesId::Rook
+                | SpeciesId::RookNightmare
                 | SpeciesId::CrawlingHorror
                 | SpeciesId::CrawlingNightmare
                 | SpeciesId::Terrorbeak
@@ -183,9 +194,11 @@ impl ScriptedBaseline {
             return PolicyAction::HOLD;
         }
 
-        // Integrate Wilson's client-visible velocity (`obs[3..5]`) for dead-reckoning return vectors.
-        self.pos_x += obs[3] * 8.0 * ACTION_DT;
-        self.pos_z += obs[4] * 8.0 * ACTION_DT;
+        // Integrate Wilson's client-visible velocity (`obs[3..5]`) for dead-reckoning & RTT closing lead.
+        let pvx = obs[3] * 8.0;
+        let pvz = obs[4] * 8.0;
+        self.pos_x += pvx * ACTION_DT;
+        self.pos_z += pvz * ACTION_DT;
 
         if self.torch_toss_debounce > 0 {
             self.torch_toss_debounce -= 1;
@@ -298,6 +311,8 @@ impl ScriptedBaseline {
             sp: SpeciesId::Spider,
             rx: 0.0,
             rz: 0.0,
+            vx: 0.0,
+            vz: 0.0,
             dist: 99.0,
             fdot: 1.0,
             anim: 0,
@@ -319,9 +334,12 @@ impl ScriptedBaseline {
         let mut threatening_near = 0usize;
         let mut worm_count = 0usize;
         let mut non_worm_count = 0usize;
-        let mut rook_charging_idx: Option<usize> = None;
+        let mut clockwork_count = 0usize;
+        let mut cw_bishop_idx: Option<usize> = None;
+        let mut cw_knight_idx: Option<usize> = None;
+        let mut cw_rook_idx: Option<usize> = None;
         let mut rook_pawing_idx: Option<usize> = None;
-        let mut bishop_idx: Option<usize> = None;
+        let mut non_chess_hostile_idx: Option<usize> = None;
         let mut threat_cx = 0.0f32;
         let mut threat_cz = 0.0f32;
         let mut threat_n = 0.0f32;
@@ -335,6 +353,8 @@ impl ScriptedBaseline {
             let rx = obs[b + 2] * 25.0;
             let rz = obs[b + 3] * 25.0;
             let dist = obs[b + 4] * 25.0;
+            let vx = obs[b + 5] * 18.0;
+            let vz = obs[b + 6] * 18.0;
             let fdot = obs[b + 9];
             let is_goal = obs[b + 11] > 0.5;
             let tgt_p = obs[b + 12] > 0.5;
@@ -355,6 +375,8 @@ impl ScriptedBaseline {
                 sp,
                 rx,
                 rz,
+                vx,
+                vz,
                 dist,
                 fdot,
                 anim,
@@ -387,26 +409,55 @@ impl ScriptedBaseline {
             } else {
                 non_worm_count += 1;
             }
-            if !sleeping && (tgt_p || hostile) && dist < 13.0 {
+            if !sleeping && (tgt_p || hostile) && dist < 14.0 {
                 threatening_near += 1;
                 threat_cx += rx;
                 threat_cz += rz;
                 threat_n += 1.0;
+                if !sp.is_chess() && non_chess_hostile_idx.is_none() {
+                    non_chess_hostile_idx = Some(idx);
+                }
             }
-            if matches!(sp, SpeciesId::Bishop | SpeciesId::BishopNightmare) && !sleeping {
-                bishop_idx = Some(idx);
-            }
-            if matches!(sp, SpeciesId::Rook | SpeciesId::RookNightmare) && !sleeping && dist < 18.0 {
-                if anim == UnifiedAnim::AttackActive as u8 {
-                    rook_charging_idx = Some(idx);
-                } else if anim == UnifiedAnim::Windup as u8 {
-                    rook_pawing_idx = Some(idx);
+            if sp.is_chess() && !sleeping {
+                clockwork_count += 1;
+                match sp {
+                    SpeciesId::Bishop | SpeciesId::BishopNightmare => {
+                        if cw_bishop_idx.map_or(true, |oi| dist < mobs[oi].dist) {
+                            cw_bishop_idx = Some(idx);
+                        }
+                    }
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => {
+                        if cw_knight_idx.map_or(true, |oi| dist < mobs[oi].dist) {
+                            cw_knight_idx = Some(idx);
+                        }
+                    }
+                    SpeciesId::Rook | SpeciesId::RookNightmare => {
+                        if cw_rook_idx.map_or(true, |oi| dist < mobs[oi].dist) {
+                            cw_rook_idx = Some(idx);
+                        }
+                        if dist < 20.0 && anim == UnifiedAnim::Windup as u8 {
+                            rook_pawing_idx = Some(idx);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
         if total_beefalo >= 2 {
             self.seen_beefalo_pair = true;
+            self.returning_to_last_beefalo = false;
+        }
+        // CRITICAL (`43`/`44` fix): once Beefalo #1 dies (`total_beefalo == 0` while `has_partner_mem`),
+        // mark `returning_to_last_beefalo = true`; the moment Beefalo #2 re-enters vision (`total_beefalo == 1`),
+        // clear `seen_beefalo_pair` so Wilson NEVER tries to herd-split the last beefalo away from its own ghost!
+        if self.seen_beefalo_pair && total_beefalo == 0 && self.has_partner_mem {
+            self.returning_to_last_beefalo = true;
+        } else if self.returning_to_last_beefalo && total_beefalo == 1 {
+            self.seen_beefalo_pair = false;
+            self.has_partner_mem = false;
+            self.returning_to_last_beefalo = false;
+            self.partner_absent_steps = 0;
         }
         if idle_beefalo > 0 {
             self.partner_absent_steps = 0;
@@ -414,29 +465,45 @@ impl ScriptedBaseline {
             self.partner_absent_steps = self.partner_absent_steps.saturating_add(1);
         }
 
-        // Compute herd-split separation status (`> 33u` safely clears `30u ShareTarget`!).
+        // Compute herd-split separation status (`> 31.2u` safely clears `30u ShareTarget`!).
         let mut beefalo_split_safe = true;
         let mut herd_away_x = 0.0f32;
         let mut herd_away_z = 0.0f32;
+        if chasing_beefalo != 1 {
+            self.pull_single_steps = 0;
+            self.pull_best_sep = 0.0;
+        }
         if self.seen_beefalo_pair && chasing_beefalo == 1 {
             let ch = mobs[chase_beef_idx[0]];
-            if idle_beefalo > 0 {
+            let cur_sep = if idle_beefalo > 0 {
                 let idl = mobs[idle_beef_idx];
-                let sep = (ch.rx - idl.rx).hypot(ch.rz - idl.rz);
-                beefalo_split_safe = sep >= 34.0;
                 herd_away_x = -idl.rx;
                 herd_away_z = -idl.rz;
+                (ch.rx - idl.rx).hypot(ch.rz - idl.rz)
             } else if self.has_partner_mem {
                 let ch_wx = self.pos_x + ch.rx;
                 let ch_wz = self.pos_z + ch.rz;
-                let sep = (ch_wx - self.herd_partner_x).hypot(ch_wz - self.herd_partner_z);
-                beefalo_split_safe = self.partner_absent_steps >= 16 && sep >= 33.0;
                 herd_away_x = self.pos_x - self.herd_partner_x;
                 herd_away_z = self.pos_z - self.herd_partner_z;
+                (ch_wx - self.herd_partner_x).hypot(ch_wz - self.herd_partner_z)
+            } else {
+                99.0
+            };
+            if cur_sep > self.pull_best_sep + 0.8 {
+                self.pull_best_sep = cur_sep;
+                self.pull_single_steps = 0;
+            } else {
+                self.pull_single_steps = self.pull_single_steps.saturating_add(1);
+            }
+            if idle_beefalo > 0 {
+                beefalo_split_safe = cur_sep >= 31.2;
+            } else if self.has_partner_mem {
+                beefalo_split_safe = self.partner_absent_steps >= 14 && cur_sep >= 31.2;
             }
         }
 
-        // Keep torch equipped (NEVER toss!) whenever we are pulling or about to poke a 2-beefalo herd!
+        // Keep torch/lantern equipped (NEVER toss!) during pulls, escapes, OR while walking >6.5u in darkness
+        // toward a distant mob (e.g. walking back to Beefalo #2 on `44` — never toss your torch 29u away!)
         let in_mobile_pull = is_evade
             || chasing_beefalo >= 2
             || (self.seen_beefalo_pair && total_beefalo >= 2)
@@ -448,14 +515,27 @@ impl ScriptedBaseline {
             .filter(|m| !m.sleeping)
             .map(|m| m.dist)
             .fold(f32::INFINITY, f32::min);
+        let in_mobile_pull = in_mobile_pull || (needs_light && nearest_awake_dist > 6.5);
 
         // 3. Scan visible hazards for dodge vectors, stationary lights, and dropped gear!
         let mut dodge_x = 0.0f32;
         let mut dodge_z = 0.0f32;
+        let mut bishop_dodge_x = 0.0f32;
+        let mut bishop_dodge_z = 0.0f32;
+        let mut urgent_bishop_dodge = false;
         let mut urgent_dodge = false;
+        let mut has_rook_or_bishop_hazard = false;
         let mut bishop_blast_active = false;
+        let mut nearest_blast_d = f32::INFINITY;
         let mut has_interactable_gear = false;
         let mut has_interactable_torch = false;
+        let mut has_interactable_lantern = false;
+        let mut nearest_torch_d = f32::INFINITY;
+        let mut nearest_torch_rx = 0.0f32;
+        let mut nearest_torch_rz = 0.0f32;
+        let mut dropped_lantern_d = f32::INFINITY;
+        let mut dropped_lantern_rx = 0.0f32;
+        let mut dropped_lantern_rz = 0.0f32;
         let mut nearest_light_d = f32::INFINITY;
         let mut nearest_light_rx = 0.0f32;
         let mut nearest_light_rz = 0.0f32;
@@ -478,12 +558,30 @@ impl ScriptedBaseline {
             let is_light = obs[b + 9] > 0.5;
             let interactable = obs[b + 10] > 0.5;
             let active_or_landed = obs[b + 11] > 0.5;
+            let age_secs = obs[b + 12] * 5.0;
 
             if kind == HazardKind::DroppedGear as u8 && interactable {
                 has_interactable_gear = true;
             }
-            if kind == HazardKind::GroundTorch as u8 && interactable && active_or_landed {
-                has_interactable_torch = true;
+            if kind == HazardKind::DroppedLantern as u8 {
+                if interactable {
+                    has_interactable_lantern = true;
+                }
+                if dist < dropped_lantern_d {
+                    dropped_lantern_d = dist;
+                    dropped_lantern_rx = rx;
+                    dropped_lantern_rz = rz;
+                }
+            }
+            if kind == HazardKind::GroundTorch as u8 && active_or_landed {
+                if interactable {
+                    has_interactable_torch = true;
+                }
+                if dist < nearest_torch_d {
+                    nearest_torch_d = dist;
+                    nearest_torch_rx = rx;
+                    nearest_torch_rz = rz;
+                }
             }
             if is_light && active_or_landed && rad >= 1.8 && matches!(kind, 8 | 9 | 11) {
                 if dist < (rad - 0.55).max(1.2) {
@@ -498,69 +596,174 @@ impl ScriptedBaseline {
             }
             if kind == HazardKind::BishopBlastFx as u8 {
                 bishop_blast_active = true;
+                if dist < nearest_blast_d {
+                    nearest_blast_d = dist;
+                }
             }
             if !damaging {
                 continue;
             }
             match kind {
                 // Circle AoEs: Bishop reticle (3), lingering blast (4), debris (6), houndfire/slurtle blast (7).
-                // CRITICAL: when reticle spawns directly on Wilson (`dist < 0.35`), NEVER output `(0, 0)`!
+                // CRITICAL: Bishop electric stun (`0.8s`) causes instant 3-hit deaths in `48` — keep Bishop
+                // dodge strictly separate (`urgent_bishop_dodge`, `pad = 3.0`) so a Rook lane NEVER cancels it!
                 3 | 4 | 6 | 7 => {
-                    let pad = if kind == 3 || kind == 4 { 2.0 } else { 1.5 };
+                    let is_bishop = kind == 3 || kind == 4;
+                    let pad = if is_bishop { 3.0 } else { 1.5 };
                     let safe_r = rad + pad;
                     if dist < safe_r {
-                        let w = if kind == 3 || kind == 4 { 4.8 } else { 3.4 };
-                        if dist >= 0.35 {
-                            dodge_x -= (rx / dist) * w;
-                            dodge_z -= (rz / dist) * w;
+                        let w = if is_bishop { 8.0 } else { 3.4 };
+                        // CRITICAL for `BishopTargetFx` (3): while tracking (`dist < 1.5`), NEVER zig-zag
+                        // or U-turn back through the reticle! Keep running straight `(pvx, pvz)` unless
+                        // wall-blocked OR running straight into a close Knight/Rook (`< 4.5u` ahead), in
+                        // which case steer 90° PERPENDICULAR away from the mob (still escaping reticle at 6 u/s!).
+                        let pv_spd = pvx.hypot(pvz);
+                        let blocking_mob = |ux: f32, uz: f32| -> Option<(f32, f32)> {
+                            for m in &mobs[..mob_cnt] {
+                                if !m.sleeping
+                                    && !matches!(m.sp, SpeciesId::Bishop | SpeciesId::BishopNightmare)
+                                    && m.dist < 4.5
+                                    && ((ux * m.rx + uz * m.rz) / m.dist.max(0.1)) > 0.45
+                                {
+                                    return Some((m.rx, m.rz));
+                                }
+                            }
+                            None
+                        };
+                        let (bx, bz) = if kind == 3 && dist < 1.5 && pv_spd > 2.5 {
+                            let ux = pvx / pv_spd;
+                            let uz = pvz / pv_spd;
+                            let mut cur_i = 0usize;
+                            let mut cur_dot = -2.0f32;
+                            for i in 0..16 {
+                                let d0 = COMPASS_16[i].0 * ux + COMPASS_16[i].1 * uz;
+                                if d0 > cur_dot {
+                                    cur_dot = d0;
+                                    cur_i = i;
+                                }
+                            }
+                            if let Some((mx, mz)) = blocking_mob(ux, uz) {
+                                // Turn 90° away from blocking mob (NEVER 180° back into Bishop reticle!)
+                                let lx = -uz;
+                                let lz = ux;
+                                let side = if lx * mx + lz * mz > 0.0 { -1.0 } else { 1.0 };
+                                (lx * side * w, lz * side * w)
+                            } else if ray_clr[cur_i] >= 0.18 {
+                                (ux * w, uz * w)
+                            } else {
+                                (-uz * self.orbit_sign * w, ux * self.orbit_sign * w)
+                            }
+                        } else if dist >= 0.35 {
+                            (-(rx / dist) * w, -(rz / dist) * w)
                         } else if threat_n > 0.0 {
                             let td = threat_cx.hypot(threat_cz).max(0.1);
-                            let lx = -threat_cz / td * self.orbit_sign - (threat_cx / td) * 0.35;
-                            let lz = threat_cx / td * self.orbit_sign - (threat_cz / td) * 0.35;
-                            dodge_x += lx * w;
-                            dodge_z += lz * w;
+                            (
+                                (-threat_cz / td * self.orbit_sign - (threat_cx / td) * 0.35) * w,
+                                (threat_cx / td * self.orbit_sign - (threat_cz / td) * 0.35) * w,
+                            )
                         } else {
                             let od = pick_safe_dir(0.0, 0.0, true, 2.0, false);
                             if od > 0 {
                                 let (cx, cz) = COMPASS_16[(od - 1) as usize];
-                                dodge_x += cx * w;
-                                dodge_z += cz * w;
+                                (cx * w, cz * w)
                             } else {
-                                dodge_x += w;
+                                (w, 0.0)
                             }
+                        };
+                        if is_bishop {
+                            has_rook_or_bishop_hazard = true;
+                            bishop_dodge_x += bx;
+                            bishop_dodge_z += bz;
+                            urgent_bishop_dodge = true;
+                        } else {
+                            dodge_x += bx;
+                            dodge_z += bz;
                         }
                         urgent_dodge = true;
                     }
                 }
                 // Linear projectiles (0, 1), Horn Pincers (2), Rook Charge Lane (5): sidestep perpendicular!
+                // CRITICAL for `RookChargeLane` (5): token position is `+6u` ahead of Rook; ignore early
+                // stationary `RookPawLoop` (`!active_or_landed && age_secs < 0.65`) and stop dodging once
+                // Rook has already passed Wilson (`along < -6.5`) so Bishop/Knight DPS isn't starved!
                 0 | 1 | 2 | 5 => {
+                    if kind == 5 && !active_or_landed && age_secs < 0.45 {
+                        continue;
+                    }
                     let spd = vx.hypot(vz);
-                    let max_d = if kind == 5 { 16.0 } else { 14.0 };
+                    let max_d = if kind == 5 { 15.5 } else { 14.0 };
                     if spd > 1.0 && dist < max_d {
                         let ux = vx / spd;
                         let uz = vz / spd;
                         let along = (-rx) * ux + (-rz) * uz;
                         let perp = (-rx) * (-uz) + (-rz) * ux;
-                        let clear_w = rad + if kind == 5 { 2.8 } else { 2.2 };
-                        let min_along = if kind == 5 { -8.0 } else { -1.5 };
-                        if along > min_along && along < 15.5 && perp.abs() < clear_w {
+                        let clear_w = if kind == 5 { 4.4 } else { rad + 2.2 };
+                        let min_along = if kind == 5 { -6.5 } else { -1.5 };
+                        let max_along = if kind == 5 { 11.5 } else { 15.5 };
+                        if along > min_along && along < max_along && perp.abs() < clear_w {
+                            if kind == 5 {
+                                has_rook_or_bishop_hazard = true;
+                            }
                             let lx = -uz;
                             let lz = ux;
-                            let dir_p = pick_safe_dir(lx, lz, true, 0.85, false);
-                            let dir_n = pick_safe_dir(-lx, -lz, true, 0.85, false);
+                            let dir_p = pick_safe_dir(lx, lz, true, 0.45, false);
+                            let dir_n = pick_safe_dir(-lx, -lz, true, 0.45, false);
                             let clr_p = if dir_p > 0 { ray_clr[(dir_p - 1) as usize] } else { 0.0 };
                             let clr_n = if dir_n > 0 { ray_clr[(dir_n - 1) as usize] } else { 0.0 };
-                            let sign = if perp.abs() > 0.65 {
+                            // For fast linear projectiles (`SpitterSpit`), preserve current perpendicular momentum;
+                            // for `RookChargeLane` (5), ALWAYS use consistent `self.orbit_sign` (NEVER `perp > 0.85`
+                            // which caused 180-deg `7<->15` oscillation right into Rook's horn while F0..15 tracking!),
+                            // flipping ONLY if wall-blocked or walking straight into a close Knight!
+                            let v_perp = lx * pvx + lz * pvz;
+                            let sign = if kind == 0 && v_perp.abs() > 1.5 {
+                                if v_perp >= 0.0 { 1.0 } else { -1.0 }
+                            } else if kind == 5 {
+                                let score_side = |s: f32, clr: f32| -> f32 {
+                                    let mut sc = clr * 1.5;
+                                    let sx = lx * s;
+                                    let sz = lz * s;
+                                    for m in &mobs[..mob_cnt] {
+                                        if m.sleeping || m.dist > 5.5 || matches!(m.sp, SpeciesId::Rook | SpeciesId::RookNightmare) {
+                                            continue;
+                                        }
+                                        let md = m.dist.max(0.1);
+                                        let toward = (sx * m.rx + sz * m.rz) / md;
+                                        if toward > 0.25 {
+                                            sc -= toward * (6.0 - m.dist) * 0.45;
+                                        }
+                                    }
+                                    sc
+                                };
+                                let sp_sc = score_side(self.orbit_sign, if self.orbit_sign >= 0.0 { clr_p } else { clr_n });
+                                let alt_sc = score_side(-self.orbit_sign, if self.orbit_sign >= 0.0 { clr_n } else { clr_p });
+                                if alt_sc > sp_sc + 0.65 {
+                                    self.orbit_sign = -self.orbit_sign;
+                                }
+                                self.orbit_sign
+                            } else if perp.abs() > 0.65 {
                                 if perp >= 0.0 { 1.0 } else { -1.0 }
                             } else if clr_p >= clr_n {
                                 1.0
                             } else {
                                 -1.0
                             };
-                            let w = if kind == 5 || kind == 2 { 5.0 } else { 4.0 };
-                            dodge_x += lx * sign * w;
-                            dodge_z += lz * sign * w;
-                            urgent_dodge = true;
+                            // Don't let a distant stationary pawing Rook (`> 10u`, `!active_or_landed`) override
+                            // dodging a Knight/mob actively swinging `< 4.2u` away!
+                            let close_melee_swing = !active_or_landed
+                                && kind == 5
+                                && dist > 6.0
+                                && mobs[..mob_cnt].iter().any(|m| {
+                                    !m.sleeping
+                                        && !matches!(m.sp, SpeciesId::Rook | SpeciesId::RookNightmare | SpeciesId::Bishop | SpeciesId::BishopNightmare)
+                                        && m.dist < 4.5
+                                        && (m.anim == UnifiedAnim::Windup as u8 || m.anim == UnifiedAnim::AttackActive as u8)
+                                });
+                            if !close_melee_swing {
+                                let w = if kind == 5 || kind == 2 { 5.0 } else { 4.2 };
+                                dodge_x += lx * sign * w;
+                                dodge_z += lz * sign * w;
+                                urgent_dodge = true;
+                            }
                         }
                     }
                 }
@@ -571,22 +774,71 @@ impl ScriptedBaseline {
         self.prev_bishop_blast = bishop_blast_active;
 
         let stationary_safe = !needs_light || inside_stationary_light || glow_lit;
-        // Hard stationary-light circle tether: when fighting at night/in caves near a dropped lantern,
-        // tossed torch, or campfire, strongly bias movement back inside `(nearest_light_r - 0.5)` so
-        // Wilson NEVER wanders out of his own 5u torchlight/campfire circle!
+        // Hard stationary-light circle tether + directional ray clamp: when fighting at night/caves
+        // inside a dropped lantern, tossed torch, or campfire, penalize ANY ray whose next 1.2u step
+        // exits `(nearest_light_r - 0.55)` so Wilson NEVER wanders out of his 5u torchlight circle!
+        let clamp_in_light = needs_light
+            && !in_mobile_pull
+            && !glow_lit
+            && nearest_light_d < 14.0
+            && nearest_light_r >= 2.0;
+        let pick_lit_dir = |want_x: f32, want_z: f32, avoid_web: bool, prefer_open: f32, enforce_light: bool| -> u8 {
+            let len = want_x.hypot(want_z);
+            let (ux, uz) = if len >= 1e-3 {
+                (want_x / len, want_z / len)
+            } else {
+                (0.0, 0.0)
+            };
+            let max_r = (nearest_light_r - 1.25).max(1.8);
+            let mut best_dir = 0u8;
+            let mut best_score = -1e9f32;
+            for i in 0..16 {
+                let d_idx = i + 1;
+                if !move_mask[d_idx] {
+                    continue;
+                }
+                let (cx, cz) = COMPASS_16[i];
+                let dot = cx * ux + cz * uz;
+                let clr = ray_clr[i];
+                let web_pen = if avoid_web && ray_web[i] < 0.25 { -0.45 } else { 0.0 };
+                let wall_pen = if clr < 0.08 {
+                    -3.5
+                } else if clr < 0.16 {
+                    -1.8
+                } else if clr < 0.26 {
+                    -0.6
+                } else {
+                    0.0
+                };
+                let lit_bonus = if enforce_light && needs_light { 0.45 * ray_lit[i] } else { 0.0 };
+                let circle_pen = if enforce_light && clamp_in_light {
+                    let next_d = (cx * 1.2 - nearest_light_rx).hypot(cz * 1.2 - nearest_light_rz);
+                    if next_d > max_r && next_d > nearest_light_d {
+                        -6.0
+                    } else if next_d < nearest_light_d && nearest_light_d > max_r {
+                        2.2
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let score = dot + prefer_open * clr + wall_pen + web_pen + lit_bonus + circle_pen;
+                if score > best_score {
+                    best_score = score;
+                    best_dir = d_idx as u8;
+                }
+            }
+            best_dir
+        };
         let light_tether = |wx: f32, wz: f32| -> (f32, f32) {
-            if needs_light
-                && !in_mobile_pull
-                && !glow_lit
-                && nearest_light_d < 16.0
-                && nearest_light_d > (nearest_light_r - 1.2).max(1.4)
-            {
+            if clamp_in_light && nearest_light_d > (nearest_light_r - 1.2).max(1.4) {
                 let ld = nearest_light_d.max(0.1);
                 let overshot = (nearest_light_d - (nearest_light_r - 1.0)).max(0.0);
                 let pull = if dark_secs >= 1.2 || !in_light {
                     4.5
                 } else {
-                    (0.8 + overshot * 1.4).min(3.5)
+                    (0.9 + overshot * 1.5).min(3.6)
                 };
                 (wx + (nearest_light_rx / ld) * pull, wz + (nearest_light_rz / ld) * pull)
             } else {
@@ -594,17 +846,56 @@ impl ScriptedBaseline {
             }
         };
 
-        // 4. Instant `0t` armor re-equip if broken & spare axe/weapon swap if unarmed (paired with dodge!)
+        // 4. Instant `0t` armor re-equip (broken OR `< 25%` damaged with spare!) & spare weapon swap
+        //    CRITICAL: during `urgent_dodge` from Rook/Bishop, NEVER let stationary-light `circle_pen`
+        //    block dodging unless dark >= 2.6s; during stationary-torch night melee (`44` Beefalo inside
+        //    5u tossed torch/campfire!), KEEP Wilson strictly inside his 5u light circle so Charlie = 0!
+        let dodge_light_clamp = dark_secs >= 2.6
+            || (clamp_in_light && nearest_light_r >= 4.0 && !has_rook_or_bishop_hazard);
+        let (eff_dodge_x, eff_dodge_z) = if urgent_bishop_dodge {
+            // Only deflect straight-line Bishop escape if a non-Bishop mob is VERY close (`< 3.0u`)
+            // directly in front (never swerve 90-deg for a Knight `4.5u` away, which caused Bishop hits!).
+            let mut bx = bishop_dodge_x;
+            let mut bz = bishop_dodge_z;
+            let blen = bx.hypot(bz).max(0.1);
+            let bux = bx / blen;
+            let buz = bz / blen;
+            for m in &mobs[..mob_cnt] {
+                if m.sleeping || m.dist > 3.2 || matches!(m.sp, SpeciesId::Bishop | SpeciesId::BishopNightmare) {
+                    continue;
+                }
+                let md = m.dist.max(0.1);
+                let toward = (bux * m.rx + buz * m.rz) / md;
+                if toward > 0.50 {
+                    let tx = -buz;
+                    let tz = bux;
+                    let side = if tx * m.rx + tz * m.rz > 0.0 { -1.0 } else { 1.0 };
+                    bx += tx * side * blen * 0.75;
+                    bz += tz * side * blen * 0.75;
+                }
+            }
+            (bx, bz)
+        } else {
+            (dodge_x, dodge_z)
+        };
         let dodge_move = if urgent_dodge {
-            let (tx, tz) = light_tether(dodge_x, dodge_z);
-            pick_safe_dir(tx, tz, true, 0.8, true)
+            let (tx, tz) = if dodge_light_clamp && !has_rook_or_bishop_hazard {
+                light_tether(eff_dodge_x, eff_dodge_z)
+            } else {
+                (eff_dodge_x, eff_dodge_z)
+            };
+            pick_lit_dir(tx, tz, true, 0.20, dodge_light_clamp && !has_rook_or_bishop_hazard)
         } else {
             0
         };
-        if verb_mask[VerbAction::EquipFootballhat as usize] && obs[30] <= 0.01 {
+        if verb_mask[VerbAction::EquipFootballhat as usize]
+            && (obs[30] <= 0.01 || (obs[30] < 0.25 && !urgent_dodge && !swing_active))
+        {
             return PolicyAction::new(dodge_move, VerbAction::EquipFootballhat);
         }
-        if verb_mask[VerbAction::EquipArmorwood as usize] && obs[31] <= 0.01 {
+        if verb_mask[VerbAction::EquipArmorwood as usize]
+            && (obs[31] <= 0.01 || (obs[31] < 0.25 && !urgent_dodge && !swing_active))
+        {
             return PolicyAction::new(dodge_move, VerbAction::EquipArmorwood);
         }
         if hands_unarmed && !is_evade && (stationary_safe || dark_secs < 2.2) {
@@ -669,7 +960,8 @@ impl ScriptedBaseline {
                 }
                 if self.torch_toss_debounce == 0
                     && nearest_light_d > 8.0
-                    && nearest_awake_dist >= 2.8
+                    && nearest_awake_dist >= 2.2
+                    && nearest_awake_dist <= 6.5
                     && verb_mask[VerbAction::TossTorch as usize]
                 {
                     self.torch_toss_debounce = 15;
@@ -692,7 +984,23 @@ impl ScriptedBaseline {
             return PolicyAction::new(dodge_move, VerbAction::None);
         }
 
-        // Transitioning from carried hand light into stationary fighting light when ready to fight
+        // Transitioning from carried hand light into stationary fighting light (or hands-free Glowberry!)
+        // In dark cave fights (`KnightNightmare`, `RookNightmare`, `SpiderSpitter`, Ruins), eating a carried
+        // Glowberry gives 60s hands-free mobile light — NEVER eat mid-spit while a Spitter is firing at Wilson!
+        let spitter_firing = mobs[..mob_cnt]
+            .iter()
+            .any(|m| m.sp == SpeciesId::SpiderSpitter && m.anim == UnifiedAnim::AttackActive as u8);
+        if needs_light
+            && !glow_lit
+            && !is_evade
+            && !in_mobile_pull
+            && !swing_active
+            && !spitter_firing
+            && nearest_awake_dist >= 3.2
+            && verb_mask[VerbAction::EatGlowberry as usize]
+        {
+            return PolicyAction::new(0, VerbAction::EatGlowberry);
+        }
         if needs_light && (hands_lantern || hands_torch) && !in_mobile_pull {
             if stationary_safe {
                 if let Some(wv) = best_weapon_verb() {
@@ -706,7 +1014,8 @@ impl ScriptedBaseline {
             } else if hands_torch
                 && self.torch_toss_debounce == 0
                 && verb_mask[VerbAction::TossTorch as usize]
-                && nearest_awake_dist >= 2.5
+                && nearest_awake_dist >= 2.0
+                && nearest_awake_dist <= 6.5
             {
                 self.torch_toss_debounce = 15;
                 return PolicyAction::new(0, VerbAction::TossTorch);
@@ -714,19 +1023,58 @@ impl ScriptedBaseline {
         }
         if (hands_lantern || hands_torch) && stationary_safe && !in_mobile_pull {
             if let Some(wv) = best_weapon_verb() {
-                return PolicyAction::new(0, wv);
+                // Never stop dead to swap weapon while a SpiderSpitter is aiming!
+                let swap_mv = if spitter_firing {
+                    if let Some(sp_m) = mobs[..mob_cnt].iter().find(|m| m.sp == SpeciesId::SpiderSpitter) {
+                        let sd = sp_m.dist.max(0.1);
+                        pick_lit_dir(-sp_m.rz / sd * self.orbit_sign, sp_m.rx / sd * self.orbit_sign, true, 0.15, dodge_light_clamp)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                return PolicyAction::new(swap_mv, wv);
             }
         }
 
-        // Recover ground torch after finishing a night kill before leaving the worksite!
+        // Recover ground torch or dropped lantern when combat clears / relocates in the dark!
+        if needs_light && has_interactable_torch && self.seen_beefalo_pair && total_beefalo == 0 && obs[41] <= 0.01 {
+            if verb_mask[VerbAction::PickupTorch as usize] {
+                return PolicyAction::new(0, VerbAction::PickupTorch);
+            }
+        }
         if needs_light
-            && has_interactable_torch
-            && self.seen_beefalo_pair
-            && total_beefalo == 0
-            && obs[41] <= 0.01
-            && verb_mask[VerbAction::PickupTorch as usize]
+            && has_interactable_lantern
+            && verb_mask[VerbAction::PickupLantern as usize]
+            && !swing_active
+            && (in_mobile_pull || mob_cnt == 0 || nearest_awake_dist >= 8.5)
         {
-            return PolicyAction::new(0, VerbAction::PickupTorch);
+            return PolicyAction::new(0, VerbAction::PickupLantern);
+        }
+        // Proactive `CRAFT_TORCH` in darkness when Wilson has 0 torches, no carried lantern, and either
+        // safe spacing (`>= 4.5u`), a long Beefalo cooldown window (`punish_steps >= 14`), or rising darkness!
+        if needs_light
+            && !is_evade
+            && !hands_torch
+            && !hands_lantern
+            && obs[39] < 0.5
+            && obs[41] <= 0.01
+            && (nearest_awake_dist >= 4.5 || self.punish_steps >= 14 || dark_secs >= 3.2)
+            && !swing_active
+            && verb_mask[VerbAction::CraftTorch as usize]
+        {
+            return PolicyAction::new(0, VerbAction::CraftTorch);
+        }
+        // Proactive `CRAFT_FOOTBALLHAT` when Wilson has no head armor, no spare hats, and safe spacing!
+        if !is_evade
+            && obs[30] <= 0.01
+            && obs[42] <= 0.01
+            && nearest_awake_dist >= 5.0
+            && !swing_active
+            && verb_mask[VerbAction::CraftFootballhat as usize]
+        {
+            return PolicyAction::new(0, VerbAction::CraftFootballhat);
         }
 
         // 6. Pan Flute crowd control (`>= 3` threats or overwhelming escape, when safe enough to finish F30!)
@@ -737,7 +1085,7 @@ impl ScriptedBaseline {
             return PolicyAction::new(0, VerbAction::PlayPanflute);
         }
 
-        // 7. Emergency heal when HP low & safe
+        // 7. Heal when HP low & safe (`EAT_HEAL_QUICK` first; `EAT_HEAL_MEAT` when no quick heal & spaced!)
         if hp < 0.55 && verb_mask[VerbAction::EatHealQuick as usize] {
             let too_close = mobs[..mob_cnt]
                 .iter()
@@ -746,8 +1094,9 @@ impl ScriptedBaseline {
                 return PolicyAction::new(0, VerbAction::EatHealQuick);
             }
         }
-        if hp < 0.42 && verb_mask[VerbAction::EatHealMeat as usize] {
-            let too_close = mobs[..mob_cnt].iter().any(|m| !m.sleeping && m.dist < 6.0);
+        let meat_heal_thresh = if obs[45] <= 0.01 { 0.65 } else { 0.42 };
+        if hp < meat_heal_thresh && verb_mask[VerbAction::EatHealMeat as usize] {
+            let too_close = mobs[..mob_cnt].iter().any(|m| !m.sleeping && m.dist < 5.5);
             if !too_close {
                 return PolicyAction::new(0, VerbAction::EatHealMeat);
             }
@@ -784,15 +1133,19 @@ impl ScriptedBaseline {
 
         // 10. Dedicated Beefalo Pair Herd-Split Controller (`s2_beefalo_pair_day` & `s2_beefalo_pair_dusk_night`)
         if self.seen_beefalo_pair {
-            // (a) Dual pursuit: lead BOTH smoothly along open space; keep closer beefalo within ~3.8u
-            // so the front beefalo swings & resets its 6.0s timer while the trailing beefalo drops!
+            // (a) Dual pursuit: lead BOTH smoothly along open space; actively dodge if front beefalo swings!
             if chasing_beefalo >= 2 {
                 let mut b_near = mobs[chase_beef_idx[0]];
                 let mut b_far = mobs[chase_beef_idx[1]];
                 if b_far.dist < b_near.dist {
                     std::mem::swap(&mut b_near, &mut b_far);
                 }
-                let (mut wx, mut wz) = if b_near.dist > 5.0 && b_far.dist > b_near.dist + 2.5 {
+                let bn_windup = b_near.anim == UnifiedAnim::Windup as u8
+                    || (b_near.anim == UnifiedAnim::AttackActive as u8 && b_near.st_el < 0.42);
+                let (mut wx, mut wz) = if bn_windup && b_near.dist < 4.8 {
+                    let bd = b_near.dist.max(0.1);
+                    (-b_near.rx / bd, -b_near.rz / bd)
+                } else if b_near.dist > 5.0 && b_far.dist > b_near.dist + 2.5 {
                     // Briefly step back toward the closer beefalo so ONLY it swings & renews its 6s timer!
                     (b_near.rx, b_near.rz)
                 } else {
@@ -828,22 +1181,101 @@ impl ScriptedBaseline {
                 }
                 return PolicyAction::new(dir, VerbAction::None);
             }
-            // (b) One beefalo visibly dropped pursuit — bait & lead the lone chaser past `> 33u`!
+            // (b) One beefalo visibly dropped pursuit — bait & lead the lone chaser past `> 31.2u`!
+            //     NEVER stand still inside chaser's attack range AND slide along perimeter if `herd_away` hits a cliff!
             if chasing_beefalo == 1 && !beefalo_split_safe {
                 let ch = mobs[chase_beef_idx[0]];
                 let a_len = herd_away_x.hypot(herd_away_z).max(0.1);
                 let ax = herd_away_x / a_len;
                 let az = herd_away_z / a_len;
-                let (wx, wz) = if ch.dist > 4.6 {
-                    (ch.rx, ch.rz)
-                } else if ch.anim == UnifiedAnim::Windup as u8
-                    || (ch.anim == UnifiedAnim::AttackActive as u8 && ch.st_el < 0.36)
-                {
-                    (ax - (ch.rx / ch.dist.max(0.1)) * 0.55, az - (ch.rz / ch.dist.max(0.1)) * 0.55)
+                let ch_d = ch.dist.max(0.1);
+                let ch_windup = ch.anim == UnifiedAnim::Windup as u8
+                    || (ch.anim == UnifiedAnim::AttackActive as u8 && ch.st_el < 0.42);
+                // Measure ACTUAL compass ray clearance along `(ax, az)` (NOT `pick_safe_dir`, which hides walls!)
+                let mut best_ray_i = 0usize;
+                let mut best_ray_dot = -2.0f32;
+                for i in 0..16 {
+                    let (cx, cz) = COMPASS_16[i];
+                    let dp = cx * ax + cz * az;
+                    if dp > best_ray_dot {
+                        best_ray_dot = dp;
+                        best_ray_i = i;
+                    }
+                }
+                let away_blocked = ray_clr[best_ray_i] < 0.28;
+                let dir = if ch_windup && ch.dist < 4.8 {
+                    // Actively dodge the chaser's swing (with open-space bias so wall corners slide sideways instead of eating hits!)
+                    let lx = -ch.rz / ch_d * self.orbit_sign;
+                    let lz = ch.rx / ch_d * self.orbit_sign;
+                    pick_safe_dir(
+                        (-ch.rx / ch_d) * 1.1 + lx * 0.55 + ax * 0.35,
+                        (-ch.rz / ch_d) * 1.1 + lz * 0.55 + az * 0.35,
+                        true,
+                        0.75,
+                        false,
+                    )
+                } else if ch.dist > 5.0 {
+                    // Step briefly toward chaser so it stays engaged and renews its 6s timer
+                    pick_safe_dir(ch.rx, ch.rz, true, 0.55, false)
+                } else if away_blocked {
+                    // Perimeter corner slide: pick the longest open ray with `dot(dir, herd_away) >= -0.25`.
+                    // If trapped in a tight cliff corner (`best_clr < 0.35`, e.g. spawned 4u from West edge
+                    // while 48u of open arena lies past the idle beefalo!), arc around into the open side!
+                    let mut best_d = 0u8;
+                    let mut best_s = -1e9f32;
+                    let mut best_away_clr = 0.0f32;
+                    let px1 = -az * self.orbit_sign;
+                    let pz1 = ax * self.orbit_sign;
+                    for i in 0..16 {
+                        if !move_mask[i + 1] {
+                            continue;
+                        }
+                        let (cx, cz) = COMPASS_16[i];
+                        let d_away = cx * ax + cz * az;
+                        if d_away < -0.25 {
+                            continue;
+                        }
+                        let clr = ray_clr[i];
+                        if clr > best_away_clr {
+                            best_away_clr = clr;
+                        }
+                        let d_orb = cx * px1 + cz * pz1;
+                        let s = clr * 2.2 + d_away * 0.65 + d_orb * 0.35 - if clr < 0.14 { 3.0 } else { 0.0 };
+                        if s > best_s {
+                            best_s = s;
+                            best_d = (i + 1) as u8;
+                        }
+                    }
+                    if best_away_clr < 0.35 || self.pull_single_steps >= 45 {
+                        // Corner-escape arc: head toward the longest open compass corridor (avoiding chaser!)
+                        let mut open_d = 0u8;
+                        let mut open_s = -1e9f32;
+                        for i in 0..16 {
+                            if !move_mask[i + 1] {
+                                continue;
+                            }
+                            let (cx, cz) = COMPASS_16[i];
+                            let clr = ray_clr[i];
+                            let away_ch = -(cx * ch.rx + cz * ch.rz) / ch_d;
+                            let s = clr * 2.6 + away_ch * 0.45;
+                            if s > open_s {
+                                open_s = s;
+                                open_d = (i + 1) as u8;
+                            }
+                        }
+                        if open_d > 0 { open_d } else { best_d }
+                    } else if best_d > 0 {
+                        let (ux, uz) = COMPASS_16[(best_d - 1) as usize];
+                        if ux * px1 + uz * pz1 < -0.2 {
+                            self.orbit_sign = -self.orbit_sign;
+                        }
+                        best_d
+                    } else {
+                        pick_safe_dir(px1, pz1, true, 0.9, false)
+                    }
                 } else {
-                    (ax, az)
+                    pick_safe_dir(ax, az, true, 0.45, false)
                 };
-                let dir = pick_safe_dir(wx, wz, true, 1.15, false);
                 if dir > 0 {
                     let (ux, uz) = COMPASS_16[(dir - 1) as usize];
                     self.pull_dx = ux;
@@ -883,14 +1315,33 @@ impl ScriptedBaseline {
                     return PolicyAction::new(0, VerbAction::attack_slot(nb.slot));
                 }
             }
-            // (d) Killed #1 and #2 is outside `32u` vision — recover/craft torch if dark, then walk back!
+            // (d) Killed #1 and #2 is outside `32u` vision — recover dropped torch/lantern or craft torch if dark, then walk back!
             if total_beefalo == 0 && self.has_partner_mem {
                 if needs_light && !hands_torch && !hands_lantern {
+                    if has_interactable_torch && obs[41] <= 0.01 && verb_mask[VerbAction::PickupTorch as usize] {
+                        return PolicyAction::new(0, VerbAction::PickupTorch);
+                    }
+                    if has_interactable_lantern && verb_mask[VerbAction::PickupLantern as usize] {
+                        return PolicyAction::new(0, VerbAction::PickupLantern);
+                    }
                     if verb_mask[VerbAction::EquipLantern as usize] {
                         return PolicyAction::new(0, VerbAction::EquipLantern);
                     }
                     if verb_mask[VerbAction::EquipTorch as usize] {
                         return PolicyAction::new(0, VerbAction::EquipTorch);
+                    }
+                    // Walk over to recover our tossed ground torch if it is still burning nearby!
+                    if obs[41] <= 0.01 && nearest_torch_d < 8.5 {
+                        return PolicyAction::new(
+                            pick_safe_dir(nearest_torch_rx, nearest_torch_rz, true, 0.4, true),
+                            VerbAction::None,
+                        );
+                    }
+                    if dropped_lantern_d < 8.5 {
+                        return PolicyAction::new(
+                            pick_safe_dir(dropped_lantern_rx, dropped_lantern_rz, true, 0.4, true),
+                            VerbAction::None,
+                        );
                     }
                     if verb_mask[VerbAction::CraftTorch as usize] {
                         return PolicyAction::new(0, VerbAction::CraftTorch);
@@ -981,41 +1432,168 @@ impl ScriptedBaseline {
             }
         }
 
-        // 12. Operator Rook Collateral & Room Rule (when Rook is pawing/charging with allies present!)
-        if let Some(ri) = rook_charging_idx {
-            if threatening_near >= 2 {
-                let rm = mobs[ri];
-                let d = rm.dist.max(0.1);
-                let lx = -rm.rz / d;
-                let lz = rm.rx / d;
-                let dp = pick_safe_dir(lx - (rm.rx / d) * 0.45, lz - (rm.rz / d) * 0.45, true, 1.0, false);
-                let dn = pick_safe_dir(-lx - (rm.rx / d) * 0.45, -lz - (rm.rz / d) * 0.45, true, 1.0, false);
-                let cp = if dp > 0 { ray_clr[(dp - 1) as usize] } else { 0.0 };
-                let cn = if dn > 0 { ray_clr[(dn - 1) as usize] } else { 0.0 };
-                return PolicyAction::new(if cp >= cn { dp } else { dn }, VerbAction::None);
-            }
-        }
-        // When Rook is pawing (`Windup`) alongside Bishop/Knight, kite behind Bishop/Knight to bait 90-dmg friendly fire!
+        // 12. Operator Rook Room Rule & Non-Chess Collateral (Build 768999: Rook rams non-chess mobs
+        //     for 90 dmg, NOT other chess mobs! Against Bishop/Knight+Rook, give Rook room & let it
+        //     charge 20u past Wilson so Bishop/Knight can be isolated 1v1!)
+        // 12. Dedicated Clockwork Group & Lone Rook Controller (`30`, `31`, `46`, `47`, `48`!)
+        //     Obeys the Operator Rook Room Rule:
+        //     - Never walk inside Rook's `<= 2.5u` instant quick-ram when Rook is off cooldown (`hold 4.5..6.5u`!)
+        //     - Against `Bishop + Knight (+ Rook)`: if Knight guards Bishop (`< 4.8u` & not fleeing on CD),
+        //       pull Knight slightly away to bait Knight's 2.0s cooldown flee, then hammer isolated Bishop!
+        //     - Against `Knight + Rook`: sidestep Rook paw/charge so Rook shoots 20u away, then fight Knight 1v1!
+        //     - Against Rook + NON-chess hostiles (Ruins): line up Rook paw through non-chess hostiles for 90 dmg!
         if let Some(ri) = rook_pawing_idx {
-            if threatening_near >= 2 {
+            if non_chess_hostile_idx.is_some() && threatening_near >= 2 {
                 let rm = mobs[ri];
-                if let Some(bi) = bishop_idx {
-                    let bm = mobs[bi];
-                    // Vector from Rook through Bishop -> place Wilson on the far side of Bishop!
-                    let rbx = bm.rx - rm.rx;
-                    let rbz = bm.rz - rm.rz;
-                    let rbd = rbx.hypot(rbz).max(0.1);
-                    let want_x = bm.rx + (rbx / rbd) * 5.0;
-                    let want_z = bm.rz + (rbz / rbd) * 5.0;
+                if rm.dist < 13.0 && rm.st_el >= 0.45 {
+                    let nm = mobs[non_chess_hostile_idx.unwrap()];
+                    let rnx = nm.rx - rm.rx;
+                    let rnz = nm.rz - rm.rz;
+                    let rnd = rnx.hypot(rnz).max(0.1);
+                    let want_x = nm.rx + (rnx / rnd) * 5.0;
+                    let want_z = nm.rz + (rnz / rnd) * 5.0;
                     if want_x.hypot(want_z) > 1.2 {
-                        return PolicyAction::new(pick_safe_dir(want_x, want_z, true, 0.9, false), VerbAction::None);
+                        return PolicyAction::new(pick_lit_dir(want_x, want_z, true, 0.35, dodge_light_clamp), VerbAction::None);
                     }
                 }
-                let d = rm.dist.max(0.1);
-                return PolicyAction::new(
-                    pick_safe_dir(-rm.rz / d - (rm.rx / d) * 0.4, rm.rx / d - (rm.rz / d) * 0.4, true, 1.0, false),
-                    VerbAction::None,
-                );
+            }
+        }
+        // Pure Clockwork encounters (`clockwork_count >= 1 && non_chess_hostile_idx.is_none()`):
+        // handles Lone Rook (`30`/`31`), Bishop+Knight (`46`), Knight+Rook (`47`), and Clockwork Trio (`48`)!
+        if clockwork_count >= 1 && non_chess_hostile_idx.is_none() && (clockwork_count >= 2 || cw_rook_idx.is_some()) {
+            // (a) Rook room & high-DPS chase-behind punish tracker:
+            //     - When Rook is charging PAST us (not in `urgent_dodge`, i.e., we are safely clear/behind!),
+            //       sprint behind Rook (`rm.rx, rm.rz`) during 1v1 so when Rook skids to a halt we're `4u` away,
+            //       NOT `18u` away!
+            //     - On `RookSkid`/`RookCollide` (`Recovery`), arm `punish_steps = 30, punish_swings = 6` (`5-6` hits!)
+            if let Some(ri) = cw_rook_idx {
+                let rm = mobs[ri];
+                if (rm.anim == UnifiedAnim::Recovery as u8 && rm.st_el < 0.35 && self.punish_sp != rm.sp as u8)
+                    || (rm.anim == UnifiedAnim::Recovery as u8 && self.punish_steps == 0)
+                {
+                    self.punish_steps = 30;
+                    self.punish_swings_left = 6;
+                    self.punish_sp = rm.sp as u8;
+                }
+                let rook_safe_window = rm.anim == UnifiedAnim::Recovery as u8
+                    || (rm.anim == UnifiedAnim::Move as u8 && rm.fdot < -0.15)
+                    || (self.punish_steps > 0 && self.punish_swings_left > 0 && self.punish_sp == rm.sp as u8);
+                // In 1v1 Rook (`clockwork_count == 1`), sidestep pawing Rook with consistent `self.orbit_sign`.
+                if clockwork_count == 1 && rm.anim == UnifiedAnim::Windup as u8 && rm.dist < 11.0 {
+                    let d = rm.dist.max(0.1);
+                    let lx = -rm.rz / d * self.orbit_sign;
+                    let lz = rm.rx / d * self.orbit_sign;
+                    let dp = pick_lit_dir(lx - (rm.rx / d) * 0.15, lz - (rm.rz / d) * 0.15, true, 0.20, dodge_light_clamp);
+                    let cp = if dp > 0 { ray_clr[(dp - 1) as usize] } else { 0.0 };
+                    if cp < 0.20 {
+                        self.orbit_sign = -self.orbit_sign;
+                        let dn = pick_lit_dir(-lx - (rm.rx / d) * 0.15, -lz - (rm.rz / d) * 0.15, true, 0.20, dodge_light_clamp);
+                        return PolicyAction::new(dn, VerbAction::None);
+                    }
+                    return PolicyAction::new(dp, VerbAction::None);
+                }
+                // Never walk inside Rook's `<= 2.5u` instant quick-ram when Rook is off cooldown!
+                if !rook_safe_window
+                    && rm.anim != UnifiedAnim::AttackActive as u8
+                    && rm.dist < 4.2
+                    && !(swing_active && swing_el < 0.25)
+                {
+                    let d = rm.dist.max(0.1);
+                    return PolicyAction::new(
+                        pick_lit_dir(-rm.rx / d, -rm.rz / d, true, 0.20, dodge_light_clamp),
+                        VerbAction::None,
+                    );
+                }
+                // Lone Rook 1v1 (`clockwork_count == 1`): chase behind RookCharge once clear of its lane,
+                // then unload `5-6` hits inside Rook's full `3.0s` cooldown (~35-45s Axe kill, ~20s Hambat kill!)
+                if clockwork_count == 1 {
+                    if swing_active && swing_el < 0.25 {
+                        return PolicyAction::HOLD;
+                    }
+                    if self.punish_sp == rm.sp as u8 && self.punish_swings_left == 0 && swing_el >= 0.25 {
+                        self.punish_steps = 0;
+                        let d = rm.dist.max(0.1);
+                        return PolicyAction::new(
+                            pick_lit_dir(-rm.rx / d, -rm.rz / d, true, 0.20, dodge_light_clamp),
+                            VerbAction::None,
+                        );
+                    }
+                    // While Rook is charging AWAY from us (`AttackActive` & `urgent_dodge == false`, meaning
+                    // we are already clear/behind its lane!), sprint right behind it in daylight/glowberry
+                    // so we close the 20u skid gap (`49s` Axe kill on `30`!); in dark stationary-lantern caves
+                    // (`31`), stay inside our lantern light so Rook walks/charges right back to us!
+                    if rm.anim == UnifiedAnim::AttackActive as u8
+                        && rm.dist > 5.0
+                        && (!needs_light || glow_lit)
+                    {
+                        return PolicyAction::new(pick_lit_dir(rm.rx, rm.rz, true, 0.30, false), VerbAction::None);
+                    }
+                    if rook_safe_window && rm.anim != UnifiedAnim::AttackActive as u8 {
+                        if rm.can_atk && verb_mask[UTILITY_VERBS + rm.slot] {
+                            if rm.dist <= 6.5 {
+                                return PolicyAction::new(0, VerbAction::attack_slot(rm.slot));
+                            }
+                            let enforce_r = !(rm.dist > nearest_light_r + 1.5 && dark_secs < 2.0);
+                            return PolicyAction::new(pick_lit_dir(rm.rx, rm.rz, true, 0.35, enforce_r), VerbAction::None);
+                        }
+                    }
+                    if rm.dist > 6.8 && rm.anim != UnifiedAnim::AttackActive as u8 {
+                        let enforce_r = !(rm.dist > nearest_light_r + 1.5 && dark_secs < 2.0);
+                        return PolicyAction::new(pick_lit_dir(rm.rx, rm.rz, true, 0.35, enforce_r), VerbAction::None);
+                    }
+                    return PolicyAction::HOLD;
+                }
+            }
+            // (b) `Bishop + Knight` (2-mob `46`) OR `Bishop + Knight + Rook` (3-mob `48`):
+            //     isolate & melt Bishop FIRST (`900 HP`, zero melee attack, never kites away!),
+            //     keeping Knight off our back (`knight_blocking_bishop`), while Section 3 & 12(a)
+            //     keep Rook cleanly dodged! Once Bishop dies, `48` cleanly becomes `47` (`Knight + Rook`)!
+            if let (Some(bi), Some(ki)) = (cw_bishop_idx, cw_knight_idx) {
+                    let bm = mobs[bi];
+                    let km = mobs[ki];
+                    let knight_fleeing = km.anim == UnifiedAnim::Move as u8 && km.fdot < -0.15;
+                    let knight_winding = km.anim == UnifiedAnim::Windup as u8
+                        || (km.anim == UnifiedAnim::AttackActive as u8 && km.st_el < 0.50);
+                    if knight_winding && km.dist < 4.8 {
+                        let kd = km.dist.max(0.1);
+                        return PolicyAction::new(
+                            pick_lit_dir(-km.rx / kd, -km.rz / kd, true, 0.20, dodge_light_clamp),
+                            VerbAction::None,
+                        );
+                    }
+                    if swing_active && swing_el < 0.25 {
+                        return PolicyAction::HOLD;
+                    }
+                    let kb_sep = (km.rx - bm.rx).hypot(km.rz - bm.rz);
+                    let knight_blocking_bishop = !knight_fleeing
+                        && km.anim != UnifiedAnim::Recovery as u8
+                        && (km.dist < 4.5 || (cw_rook_idx.is_none() && kb_sep < 4.8 && km.dist < bm.dist + 2.5));
+                    if knight_blocking_bishop {
+                        if km.anim == UnifiedAnim::AttackActive as u8
+                            && km.st_el >= 0.50
+                            && km.can_atk
+                            && verb_mask[UTILITY_VERBS + km.slot]
+                            && km.dist <= 4.5
+                        {
+                            return PolicyAction::new(0, VerbAction::attack_slot(km.slot));
+                        }
+                        let kd = km.dist.max(0.1);
+                        if km.dist > 3.6 && cw_rook_idx.is_none() {
+                            return PolicyAction::new(pick_lit_dir(km.rx, km.rz, true, 0.30, false), VerbAction::None);
+                        } else {
+                            let bd = bm.dist.max(0.1);
+                            return PolicyAction::new(
+                                pick_lit_dir(-km.rx / kd - (bm.rx / bd) * 0.45, -km.rz / kd - (bm.rz / bd) * 0.45, true, 0.20, false),
+                                VerbAction::None,
+                            );
+                        }
+                    }
+                    if bm.can_atk && verb_mask[UTILITY_VERBS + bm.slot] && !(bishop_blast_active && nearest_blast_d < 5.5) {
+                        if bm.dist <= 6.5 {
+                            return PolicyAction::new(0, VerbAction::attack_slot(bm.slot));
+                        }
+                        return PolicyAction::new(pick_lit_dir(bm.rx, bm.rz, true, 0.35, false), VerbAction::None);
+                    }
             }
         }
 
@@ -1041,9 +1619,12 @@ impl ScriptedBaseline {
                 prio += 500;
             }
             match m.sp {
-                SpeciesId::Bishop | SpeciesId::BishopNightmare => prio += 220,
-                SpeciesId::Knight | SpeciesId::KnightNightmare => prio += 80,
-                SpeciesId::Rook | SpeciesId::RookNightmare => prio -= 100,
+                // In 3-mob Clockwork Trio (`48`: Bishop+Knight+Rook), kill front-running `Knight` FIRST
+                // (`0` Knight hits like `47`!), then `Bishop`, then `Rook` last!
+                SpeciesId::Knight | SpeciesId::KnightNightmare if cw_rook_idx.is_some() => prio += 360,
+                SpeciesId::Bishop | SpeciesId::BishopNightmare => prio += 300,
+                SpeciesId::Knight | SpeciesId::KnightNightmare => prio += 120,
+                SpeciesId::Rook | SpeciesId::RookNightmare => prio -= 150,
                 SpeciesId::SpiderSpitter => prio += 90,
                 SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => prio += 50,
                 _ => {}
@@ -1081,7 +1662,7 @@ impl ScriptedBaseline {
                     || (is_recovery && m.st_el < 0.25 && self.punish_steps == 0)
                     || (matches!(m.sp, SpeciesId::Bishop | SpeciesId::BishopNightmare) && bishop_blast_rising);
                 if rising_punish {
-                    let (p_steps, p_swings) = Self::punish_budget(m.sp);
+                    let (p_steps, p_swings) = Self::punish_budget(m.sp, is_recovery);
                     self.punish_steps = p_steps;
                     self.punish_swings_left = p_swings;
                     self.punish_sp = m.sp as u8;
@@ -1102,22 +1683,19 @@ impl ScriptedBaseline {
                 continue;
             }
 
-            // Clockwork/group anti-sandwich rule: only step back when a non-chosen Knight/Rook is very close (`< 3.3u`)!
+            // Clockwork/group anti-sandwich rule: when fighting `Bishop` (`46`/`48`), NEVER let a non-fleeing
+            // `Knight` stay `< 4.4u` (bait Knight into its 2.0s cooldown kite first, then hammer isolated Bishop!)
+            // or a non-recovering `Rook` stay `< 4.5u`!
             if Some(i) != chosen_idx
                 && threatening_near >= 2
-                && m.dist < 3.3
-                && m.fdot > 0.25
                 && m.anim != UnifiedAnim::Recovery as u8
-                && matches!(
-                    m.sp,
-                    SpeciesId::Knight
-                        | SpeciesId::KnightNightmare
-                        | SpeciesId::Rook
-                        | SpeciesId::RookNightmare
-                        | SpeciesId::Terrorbeak
-                        | SpeciesId::Nightmarebeak
-                        | SpeciesId::RuinsNightmare
-                )
+                && !(m.anim == UnifiedAnim::Move as u8 && m.fdot < -0.15)
+                && ((matches!(m.sp, SpeciesId::Knight | SpeciesId::KnightNightmare) && m.dist < 4.4)
+                    || (matches!(m.sp, SpeciesId::Rook | SpeciesId::RookNightmare) && m.dist < 4.5)
+                    || (matches!(
+                        m.sp,
+                        SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak | SpeciesId::RuinsNightmare
+                    ) && m.dist < 4.2 && m.fdot > 0.20))
             {
                 let d = m.dist.max(0.1);
                 flank_x -= m.rx / d;
@@ -1127,22 +1705,38 @@ impl ScriptedBaseline {
 
             let danger_r = match m.sp {
                 SpeciesId::Frog => 3.75, // Stop right outside 3.5u tongue so Wilson punishes immediately before 1.0s CD!
-                SpeciesId::RuinsNightmare => 4.8,
+                SpeciesId::RuinsNightmare => 5.0,
                 SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => 7.2,
                 SpeciesId::SpiderSpitter => 12.5,
                 SpeciesId::Slurper => 8.0,
-                SpeciesId::Rook | SpeciesId::RookNightmare => 10.0,
+                // In 1v1 Rook, sidestep immediately at `< 11u` (6/6 @ 1.0h); in multi-mob `47`/`48`,
+                // Section 3 handles Rook's exact charge lane while `< 5.2u` blocks close quick-rams!
+                SpeciesId::Rook | SpeciesId::RookNightmare => if threatening_near <= 1 { 11.0 } else { 5.2 },
                 SpeciesId::Worm => 4.8,
-                SpeciesId::Tallbird => 4.1, // Stay tight (~4.1u) so we land 2 hits inside 64f taunt!
-                _ => 4.3,
+                SpeciesId::Tallbird => 4.6,
+                _ => 4.6,
             };
             if in_danger_windup && m.dist < danger_r {
                 let d = m.dist.max(0.1);
-                let (wx, wz) = if Self::is_linear_lunger_or_ranged(m.sp) {
+                // CRITICAL: `SpiderSpitter` ONLY does melee at strict `< 2.0u` (`mobs.rs:1886`)!
+                // At `>= 1.95u`, ALWAYS strafe STRICTLY perpendicular (`orbit_sign`) at full 6 u/s so 20 u/s spit whiffs!
+                let use_perp = Self::is_linear_lunger_or_ranged(m.sp)
+                    && !(m.sp == SpeciesId::SpiderSpitter && m.dist < 1.95);
+                let (wx, wz) = if m.sp == SpeciesId::SpiderSpitter && use_perp {
+                    let lx = -m.rz / d * self.orbit_sign;
+                    let lz = m.rx / d * self.orbit_sign;
+                    let probe = pick_lit_dir(lx, lz, true, 0.15, dodge_light_clamp);
+                    if probe > 0 && ray_clr[(probe - 1) as usize] < 0.16 {
+                        self.orbit_sign = -self.orbit_sign;
+                        (-lx, -lz)
+                    } else {
+                        (lx, lz)
+                    }
+                } else if use_perp {
                     let lx = -m.rz / d;
                     let lz = m.rx / d;
-                    let dp = pick_safe_dir(lx - (m.rx / d) * 0.25, lz - (m.rz / d) * 0.25, true, 0.75, false);
-                    let dn = pick_safe_dir(-lx - (m.rx / d) * 0.25, -lz - (m.rz / d) * 0.25, true, 0.75, false);
+                    let dp = pick_lit_dir(lx - (m.rx / d) * 0.25, lz - (m.rz / d) * 0.25, true, 0.45, dodge_light_clamp);
+                    let dn = pick_lit_dir(-lx - (m.rx / d) * 0.25, -lz - (m.rz / d) * 0.25, true, 0.45, dodge_light_clamp);
                     let cp = if dp > 0 { ray_clr[(dp - 1) as usize] } else { 0.0 };
                     let cn = if dn > 0 { ray_clr[(dn - 1) as usize] } else { 0.0 };
                     if cp >= cn {
@@ -1164,8 +1758,14 @@ impl ScriptedBaseline {
             self.punish_steps = 0;
             self.punish_swings_left = 0;
             self.bait_retreat_steps = 0;
-            let (tx, tz) = light_tether(evade_x, evade_z);
-            return PolicyAction::new(pick_safe_dir(tx, tz, true, 0.85, true), VerbAction::None);
+            // CRITICAL: pure radial retreat (`prefer_open = 0.15`, no `circle_pen` override unless dark >= 2.8s!)
+            // exits melee hit ranges at full 6.0 u/s instead of angling sideways at 3.0 u/s!
+            let (tx, tz) = if dodge_light_clamp {
+                light_tether(evade_x, evade_z)
+            } else {
+                (evade_x, evade_z)
+            };
+            return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.15, dodge_light_clamp), VerbAction::None);
         }
 
         // 15. Do NOT abort our own F1..F7 swing (unless urgent/mob dodge already fired above)!
@@ -1175,102 +1775,190 @@ impl ScriptedBaseline {
 
         // Anti-sandwich step-back if a flanking Knight/Rook is right on our tail while targeting Bishop!
         if flank_mob_closing {
-            let (tx, tz) = light_tether(flank_x, flank_z);
-            return PolicyAction::new(pick_safe_dir(tx, tz, true, 0.9, true), VerbAction::None);
+            let (tx, tz) = if dodge_light_clamp {
+                light_tether(flank_x, flank_z)
+            } else {
+                (flank_x, flank_z)
+            };
+            return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.25, dodge_light_clamp), VerbAction::None);
         }
 
-        // 16. Execute clean Touch-and-Go Bait & Rising-Edge Punish on `chosen_idx`!
+        // 16. Execute clean RTT-Lead Touch-and-Go Bait & Rising-Edge Punish on `chosen_idx`!
         if let Some(ci) = chosen_idx {
             let m = mobs[ci];
             // If mob is actively FLEEING away from Wilson (`fdot < -0.15` while moving — e.g. panicked `<33%` bunnyman
-            // or cooldown-kiting knight/merm/pigman/snurtle!), NEVER bait-retreat — chase & hit directly!
+            // or cooldown-kiting knight/merm/pigman/snurtle!) OR locked in harmless `Recovery` (taunt / RookSkid / RookCollide!),
+            // NEVER bait-retreat — punish directly!
+            // CRITICAL (`47`/`48` Knight DPS fix): when we catch a cooldown-fleeing `Knight` after a Rook dodge,
+            // arm a 3-swing punish window (`punish_steps = 14, punish_swings_left = 3`) so Knight's `17f` HitFlinch
+            // after Swing #1 doesn't drop `mob_fleeing` and make Wilson retreat after only 1 hit!
             let mob_fleeing = m.anim == UnifiedAnim::Move as u8 && m.fdot < -0.15;
-            let bait_required = Self::needs_bait_and_punish(m.sp) && !m.sleeping && !mob_fleeing;
+            if (mob_fleeing || (m.anim == UnifiedAnim::Recovery as u8 && m.st_el < 1.35))
+                && matches!(m.sp, SpeciesId::Knight | SpeciesId::KnightNightmare)
+                && self.punish_steps == 0
+            {
+                self.punish_steps = 15;
+                self.punish_swings_left = 3;
+                self.punish_sp = m.sp as u8;
+            }
+            let mob_in_taunt_or_skid = m.anim == UnifiedAnim::Recovery as u8
+                && match m.sp {
+                    SpeciesId::Tallbird => m.st_el < 0.70, // Never greed Swing #3 at the tail of Tallbird's taunt!
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => m.st_el < 1.35,
+                    SpeciesId::Rook | SpeciesId::RookNightmare => m.st_el < 1.15,
+                    SpeciesId::SpiderSpitter => m.st_el < 0.75,
+                    SpeciesId::Slurper => m.st_el < 1.40,
+                    _ => false,
+                };
+            let bait_required = Self::needs_bait_and_punish(m.sp) && !m.sleeping && !mob_fleeing && !mob_in_taunt_or_skid;
             let needs_initial_poke = !m.tgt_p && !m.hostile;
             let in_punish = !bait_required
                 || needs_initial_poke
                 || (self.punish_steps > 0 && self.punish_swings_left > 0 && self.punish_sp == m.sp as u8);
 
-            // Post-F8 animation-cancel immediate radial disengage right after our punish swing quota finishes!
-            if bait_required && !needs_initial_poke && self.punish_swings_left == 0 && swing_el >= 0.25 {
+            // On `Werepig` (`2.0s` CD), ONLY allow Swing #2 if Wilson arrived early enough (`punish_steps >= 6`);
+            // on `Frankenpig`, always finish both stunlock swings (`punish_budget = (12, 2)`) to out-DPS +3HP/s regen!
+            let fast_pig_late_cancel = m.sp == SpeciesId::Werepig
+                && self.punish_swings_left == 1
+                && self.punish_steps < 6
+                && swing_el >= 0.25;
+            if bait_required
+                && !needs_initial_poke
+                && (self.punish_swings_left == 0 || fast_pig_late_cancel)
+                && swing_el >= 0.25
+            {
                 self.punish_steps = 0;
+                self.punish_swings_left = 0;
                 let d = m.dist.max(0.1);
                 let (wx, wz) = (-m.rx / d, -m.rz / d);
-                self.bait_retreat_steps = 4;
+                self.bait_retreat_steps = match m.sp {
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => 2,
+                    SpeciesId::Frankenpig => 4,
+                    _ => 5,
+                };
                 self.bait_retreat_dx = wx;
                 self.bait_retreat_dz = wz;
-                let (tx, tz) = light_tether(wx, wz);
-                return PolicyAction::new(pick_safe_dir(tx, tz, true, 0.9, true), VerbAction::None);
+                let (tx, tz) = if dodge_light_clamp {
+                    light_tether(wx, wz)
+                } else {
+                    (wx, wz)
+                };
+                return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.15, dodge_light_clamp), VerbAction::None);
             }
 
             if in_punish {
-                let melee_r = if m.sp == SpeciesId::RuinsNightmare { 4.2 } else { 3.0 };
-                if m.dist <= melee_r {
+                // Never sprint straight into an active `18f` lingering Bishop blast right in front of us!
+                if matches!(m.sp, SpeciesId::Bishop | SpeciesId::BishopNightmare)
+                    && bishop_blast_active
+                    && nearest_blast_d < 5.5
+                {
+                    return PolicyAction::HOLD;
+                }
+                // CRITICAL (`rev 6` RTT fix): sending `(mv != 0, AttackSlot)` while approaching inside
+                // `6.5u` ABORTS our own in-flight `F1..F7` swing `185ms` later on the server!
+                // Sending `(mv = 0, AttackSlot)` lets `LocoMotor` sprint straight in at `6.0 u/s` AND
+                // swing on the exact first tick `d <= reach` with ZERO self-cancellation!
+                if m.dist <= 6.5 {
                     return PolicyAction::new(0, VerbAction::attack_slot(m.slot));
                 }
-                if m.dist <= 16.0 {
-                    return PolicyAction::new(
-                        pick_safe_dir(m.rx, m.rz, true, 0.5, true),
-                        VerbAction::attack_slot(m.slot),
-                    );
-                }
-                return PolicyAction::new(pick_safe_dir(m.rx, m.rz, true, 0.7, true), VerbAction::None);
+                // Don't trap Wilson inside a distant stale lantern circle if target is out of reach & dark_secs < 2.0!
+                let enforce_chase_light = !(m.dist > nearest_light_r + 1.5 && dark_secs < 2.0);
+                return PolicyAction::new(pick_lit_dir(m.rx, m.rz, true, 0.40, enforce_chase_light), VerbAction::None);
             } else {
-                // Continue decisive touch-and-go retreat if currently pulling back from a bait touch!
+                // Continue decisive PURE-RADIAL touch-and-go retreat if currently pulling back from a bait touch!
                 let safe_pull_d = match m.sp {
-                    SpeciesId::RuinsNightmare => 4.8,
-                    SpeciesId::Tallbird => 4.0,
-                    SpeciesId::Werepig | SpeciesId::Frankenpig => 4.4,
-                    _ => 4.5,
+                    SpeciesId::RuinsNightmare => 5.6,
+                    SpeciesId::Frankenpig => 5.6,
+                    SpeciesId::Tallbird | SpeciesId::Werepig => 5.4,
+                    SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak => 5.4,
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => 4.2,
+                    SpeciesId::SpiderSpitter => 5.5,
+                    _ => 4.8,
                 };
                 if self.bait_retreat_steps > 0 && m.dist < safe_pull_d {
-                    let (tx, tz) = light_tether(self.bait_retreat_dx, self.bait_retreat_dz);
-                    return PolicyAction::new(pick_safe_dir(tx, tz, true, 0.9, true), VerbAction::None);
+                    let (tx, tz) = if dodge_light_clamp {
+                        light_tether(self.bait_retreat_dx, self.bait_retreat_dz)
+                    } else {
+                        (self.bait_retreat_dx, self.bait_retreat_dz)
+                    };
+                    return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.15, dodge_light_clamp), VerbAction::None);
                 }
                 self.bait_retreat_steps = 0;
 
-                // SpiderSpitter special bait: ALWAYS strafe perpendicular at `4.5..9u` until it shoots & enters taunt!
+                // SpiderSpitter special bait: back out past `4.5u` first (no melee bite!), then strafe perpendicular until spit!
                 if m.sp == SpeciesId::SpiderSpitter {
                     let d = m.dist.max(0.1);
+                    if m.dist < 4.4 {
+                        return PolicyAction::new(pick_lit_dir(-m.rx / d, -m.rz / d, true, 0.15, dodge_light_clamp), VerbAction::None);
+                    }
                     let lx = -m.rz / d * self.orbit_sign;
                     let lz = m.rx / d * self.orbit_sign;
-                    let rad_in = if m.dist > 8.5 { 0.7 } else if m.dist < 4.5 { -0.4 } else { 0.1 };
+                    let rad_in = if m.dist > 8.5 { 0.7 } else { 0.05 };
                     let wx = lx + (m.rx / d) * rad_in;
                     let wz = lz + (m.rz / d) * rad_in;
-                    return PolicyAction::new(pick_safe_dir(wx, wz, true, 0.8, true), VerbAction::None);
+                    return PolicyAction::new(pick_lit_dir(wx, wz, true, 0.35, dodge_light_clamp), VerbAction::None);
                 }
 
-                // TOUCH-AND-GO BAIT: approach to outer edge of attack trigger, then IMMEDIATELY pull radially out
-                // BEFORE `185ms` RTT `Windup` arrives so F12..F16 hits whiff cleanly with 0 hits taken!
-                let bait_touch_r = match m.sp {
-                    SpeciesId::RuinsNightmare => 3.90,
-                    SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => 5.5,
-                    SpeciesId::Slurper => 6.6,
-                    SpeciesId::Slurtle => 2.90,
-                    SpeciesId::Knight | SpeciesId::KnightNightmare => 2.95,
-                    SpeciesId::Frankenpig => 2.95,
-                    _ => 3.40,
+                // Exact 1D RTT-lead kinematics (`rev 6`): predict distance after `185ms` RTT + half-step
+                // quantization using ACTUAL radial closing speed `raw_v_close = ((pvx-mvx)*rx + (pvz-mvz)*rz)/d`!
+                // Never artificially floor `raw_v_close` while Wilson is retreating (which caused Frankenpig timeouts!),
+                // so approaching head-on triggers at ~5.3u -> arrives right at ~2.8u < 3.0u -> clean whiff!
+                let d_safe = m.dist.max(0.1);
+                let raw_v_close = (((pvx - m.vx) * m.rx + (pvz - m.vz) * m.rz) / d_safe).clamp(0.0, 16.0);
+                let (trigger_r, lead_s) = match m.sp {
+                    SpeciesId::RuinsNightmare => (3.85, 0.195),
+                    SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => (5.0, 0.180),
+                    SpeciesId::Slurper => (6.2, 0.180),
+                    SpeciesId::Rook | SpeciesId::RookNightmare => (4.50, 0.160),
+                    SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak => (3.25, 0.200),
+                    SpeciesId::Frankenpig => (3.25, 0.195),
+                    SpeciesId::Werepig => (2.85, 0.200),
+                    SpeciesId::Tallbird => (2.90, 0.215),
+                    SpeciesId::Slurtle => (2.75, 0.175),
+                    SpeciesId::Knight | SpeciesId::KnightNightmare => (2.85, 0.175),
+                    _ => (2.85, 0.185),
                 };
+                let bait_touch_r = trigger_r + lead_s * raw_v_close;
+                let enforce_approach_light = dodge_light_clamp || !(m.dist > nearest_light_r + 1.5 && dark_secs < 2.0);
                 if m.dist > bait_touch_r {
-                    return PolicyAction::new(pick_safe_dir(m.rx, m.rz, true, 0.65, true), VerbAction::None);
+                    // For `Tallbird` / `Werepig`: curved slow-closure inside `5.4u` gives `1.60h` on open arena!
+                    let short_windup_curve = matches!(
+                        m.sp,
+                        SpeciesId::Tallbird | SpeciesId::Werepig
+                    ) && m.dist <= 5.4;
+                    let (ax, az) = if short_windup_curve {
+                        let d = m.dist.max(0.1);
+                        let ux = m.rx / d;
+                        let uz = m.rz / d;
+                        let tx = -uz * self.orbit_sign;
+                        let tz = ux * self.orbit_sign;
+                        (ux * 0.42 + tx * 0.90, uz * 0.42 + tz * 0.90)
+                    } else {
+                        (m.rx, m.rz)
+                    };
+                    return PolicyAction::new(pick_lit_dir(ax, az, true, 0.30, enforce_approach_light), VerbAction::None);
                 } else {
                     let d = m.dist.max(0.1);
                     let (wx, wz) = if Self::is_linear_lunger_or_ranged(m.sp) {
                         (-m.rz / d * self.orbit_sign - (m.rx / d) * 0.45, m.rx / d * self.orbit_sign - (m.rz / d) * 0.45)
                     } else {
-                        // Add a slight tangent component (`0.35`) when backing near walls so Wilson arcs around the arena
-                        // instead of backing straight into a corner!
-                        (-m.rx / d + (-m.rz / d) * 0.35 * self.orbit_sign, -m.rz / d + (m.rx / d) * 0.35 * self.orbit_sign)
+                        // PURE radial retreat exits 180° melee hit arcs at full 6.0 u/s!
+                        (-m.rx / d, -m.rz / d)
                     };
                     self.bait_retreat_steps = match m.sp {
-                        SpeciesId::Tallbird => 2,
-                        SpeciesId::RuinsNightmare => 4,
-                        _ => 3,
+                        SpeciesId::Tallbird | SpeciesId::Werepig | SpeciesId::Frankenpig => 6,
+                        SpeciesId::RuinsNightmare => 5,
+                        SpeciesId::Knight | SpeciesId::KnightNightmare => 2,
+                        _ => 4,
                     };
                     self.bait_retreat_dx = wx;
                     self.bait_retreat_dz = wz;
-                    let (tx, tz) = light_tether(wx, wz);
-                    return PolicyAction::new(pick_safe_dir(tx, tz, true, 0.9, true), VerbAction::None);
+                    let (tx, tz) = if dodge_light_clamp {
+                        light_tether(wx, wz)
+                    } else {
+                        (wx, wz)
+                    };
+                    return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.15, dodge_light_clamp), VerbAction::None);
                 }
             }
         }

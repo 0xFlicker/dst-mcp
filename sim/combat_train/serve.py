@@ -119,6 +119,7 @@ class CombatLivePolicyEngine:
         self.last_combat_gen_num: Optional[int] = None
         self.last_seq: Optional[int] = None
         self.last_sim_t: Optional[float] = None
+        self.start_sim_t: Optional[float] = None
         self.last_px: float = 0.0
         self.last_pz: float = 0.0
         self.last_move: int = 0
@@ -169,6 +170,7 @@ class CombatLivePolicyEngine:
         self.last_combat_gen_num = None
         self.last_seq = None
         self.last_sim_t = None
+        self.start_sim_t = None
         self.last_px = 0.0
         self.last_pz = 0.0
         self.last_move = 0
@@ -214,11 +216,61 @@ class CombatLivePolicyEngine:
                 "verb_counts": {VERB_NAMES[i]: c for i, c in enumerate(self.verb_counts) if c > 0},
             }
 
+    @staticmethod
+    def _is_normal_monkey(m: dict[str, Any]) -> bool:
+        return str(m.get("prefab") or "").lower() == "monkey" and not bool(m.get("nightmare", False))
+
+    @staticmethod
+    def _has_imminent_hazard(frame: dict[str, Any]) -> bool:
+        """P0-1 / SIM_SEMANTICS_REV=6: Block premature cleared/escaped handoff while an imminent
+        damaging fire, bishop blast/telegraph, projectile, ruinsnightmare horn, or falling debris threatens Wilson."""
+        p = frame.get("p") or {}
+        if bool(p.get("fire_dmg", False)):
+            return True
+        px = float(p.get("x", 0.0) or 0.0)
+        pz = float(p.get("z", 0.0) or 0.0)
+        for h in frame.get("hazards") or []:
+            if not isinstance(h, dict):
+                continue
+            pr = str(h.get("prefab") or "").lower()
+            if not pr:
+                continue
+            hx = float(h.get("x", 0.0) or 0.0)
+            hz = float(h.get("z", 0.0) or 0.0)
+            d = math.hypot(hx - px, hz - pz)
+            raw_r = h.get("r")
+            r = float(raw_r) if raw_r is not None else None
+            if pr in (
+                "spitter_spit",
+                "spider_web_spit",
+                "spider_web_spit_acidinfused",
+                "spider_spitter_projectile",
+                "monkeyprojectile",
+            ):
+                if d <= 8.0:
+                    return True
+            elif pr == "ruinsnightmare_horn_attack":
+                if d <= 12.0:
+                    return True
+            elif pr in ("bishop_charge2_fx", "bishop_targeting_fx"):
+                if d <= (r if r is not None else 2.5) + 1.0:
+                    return True
+            elif pr in ("warningshadow", "cavein_debris") or (
+                pr == "cavein_boulder" and h.get("is_active_or_landed") is not False
+            ):
+                if d <= (r if r is not None else 2.0) + 1.0:
+                    return True
+            elif pr in ("houndfire", "fire"):
+                if d < (r if r is not None else 3.0):
+                    return True
+        return False
+
     def _evaluate_handoff(
         self,
         frame: dict[str, Any],
         mode_id: int,
         obs: np.ndarray,
+        sim_t: Optional[float] = None,
     ) -> tuple[bool, Optional[str], Optional[str]]:
         """Evaluate client-visible encounter completion / handoff state with flicker hysteresis.
         Returns `(handoff_ready, handoff_reason, handoff_outcome)` where `handoff_outcome` is one of
@@ -235,9 +287,9 @@ class CombatLivePolicyEngine:
             self.clear_streak = 0
             return True, "time_budget_expired", "timeout"
 
-        # Never hand off while a slurper is still latched onto Wilson's head!
+        # Never hand off while a slurper is latched or an imminent damaging hazard threatens Wilson!
         slurper_on_head = obs[SELF_OFFSET + 32] > 0.5
-        if slurper_on_head:
+        if slurper_on_head or self._has_imminent_hazard(frame):
             self.clear_streak = 0
             return False, None, None
 
@@ -257,7 +309,8 @@ class CombatLivePolicyEngine:
             if target_ids:
                 targets_alive = any(str(m.get("id")) in target_ids for m in raw_mobs)
                 immediate_threat = any(
-                    (bool(m.get("targeting", m.get("targeting_player", False))) or bool(m.get("hostile", False)))
+                    (not self._is_normal_monkey(m))
+                    and (bool(m.get("targeting", m.get("targeting_player", False))) or bool(m.get("hostile", False)))
                     and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 12.0
                     for m in raw_mobs
                 )
@@ -267,7 +320,8 @@ class CombatLivePolicyEngine:
                     outcome = "cleared"
         elif mode_id == GOAL_CLEAR_HOSTILES:
             any_hostile = any(
-                (bool(m.get("targeting", m.get("targeting_player", False))) or bool(m.get("hostile", False)))
+                (not self._is_normal_monkey(m))
+                and (bool(m.get("targeting", m.get("targeting_player", False))) or bool(m.get("hostile", False)))
                 and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 20.0
                 for m in raw_mobs
             )
@@ -277,10 +331,17 @@ class CombatLivePolicyEngine:
                 outcome = "cleared"
         elif mode_id == GOAL_DEFEND_ONLY:
             any_threat = any(
-                bool(m.get("targeting", m.get("targeting_player", False)))
-                or (
-                    bool(m.get("hostile", False))
-                    and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 10.0
+                (not bool(m.get("sleeping", False)))
+                and (not self._is_normal_monkey(m))
+                and (
+                    (
+                        bool(m.get("targeting", m.get("targeting_player", False)))
+                        and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 16.0
+                    )
+                    or (
+                        bool(m.get("hostile", False))
+                        and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 10.0
+                    )
                 )
                 for m in raw_mobs
             )
@@ -289,18 +350,32 @@ class CombatLivePolicyEngine:
                 reason = "threat_cleared"
                 outcome = "cleared"
         elif mode_id == GOAL_EVADE_AND_ESCAPE:
-            any_pursuer = any(
-                bool(m.get("targeting", m.get("targeting_player", False)))
-                or (
-                    bool(m.get("hostile", False))
-                    and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 22.0
-                )
-                for m in raw_mobs
+            # SIM_SEMANTICS_REV=6 unified escape: !electrocuted && !frozen && !slurper && !imminent_hazard,
+            # no awake non-ordinary-monkey targeting <= 22.0u and no awake hostile <= 14.0u, >= 1.0s active + 0.4s continuous.
+            elec_or_frozen = bool(p.get("electrocuted", False)) or bool(p.get("frozen", False))
+            elapsed_ok = (self.episode_steps >= 9) or (
+                sim_t is not None and self.start_sim_t is not None and (sim_t - self.start_sim_t) >= 1.0
             )
-            if not any_pursuer:
-                condition_clear = True
-                reason = "escaped_pursuit"
-                outcome = "escaped"
+            if (not elec_or_frozen) and elapsed_ok:
+                any_pursuer = any(
+                    (not bool(m.get("sleeping", False)))
+                    and (not self._is_normal_monkey(m))
+                    and (
+                        (
+                            bool(m.get("targeting", m.get("targeting_player", False)))
+                            and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 22.0
+                        )
+                        or (
+                            bool(m.get("hostile", False))
+                            and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 14.0
+                        )
+                    )
+                    for m in raw_mobs
+                )
+                if not any_pursuer:
+                    condition_clear = True
+                    reason = "escaped_pursuit"
+                    outcome = "escaped"
 
         if condition_clear:
             self.clear_streak += 1
@@ -437,7 +512,9 @@ class CombatLivePolicyEngine:
             if not np.all(np.isfinite(res.obs)):
                 raise ValueError("Non-finite observation produced from live combat frame")
 
-            handoff_ready, handoff_reason, handoff_outcome = self._evaluate_handoff(frame, res.mode_id, res.obs)
+            if self.start_sim_t is None and sim_t is not None:
+                self.start_sim_t = sim_t
+            handoff_ready, handoff_reason, handoff_outcome = self._evaluate_handoff(frame, res.mode_id, res.obs, sim_t)
 
             obs_t = torch.from_numpy(res.obs).unsqueeze(0).to(self.device)
             mm_t = torch.from_numpy(res.move_mask).unsqueeze(0).to(self.device)

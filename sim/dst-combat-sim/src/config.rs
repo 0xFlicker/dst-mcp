@@ -9,7 +9,7 @@ pub const ENGINE_VERSION: &str = "0.1.0";
 pub const OBS_SCHEMA_VERSION: &str = "combat_v1";
 pub const DST_TARGET_BUILD: &str = "768999";
 /// Monotonic simulator transition-semantics revision mixed into `ENGINE_FINGERPRINT`.
-pub const SIM_SEMANTICS_REV: u32 = 5;
+pub const SIM_SEMANTICS_REV: u32 = 6;
 
 // ---------------------------------------------------------------------------
 // Frozen `combat_v1` tensor & action dimensions
@@ -1211,13 +1211,19 @@ impl SimConfig {
         if let Some(b) = val.get_bool("record_replay") {
             self.record_replay = b;
         }
-        if let Some(ms) = val.get_u32("max_steps") {
-            if ms > 0 {
+        if let Some(ms_val) = val.get("max_steps") {
+            if *ms_val == crate::json::Value::Null {
+                self.max_ticks = 0;
+            } else if let Some(ms) = ms_val.as_u32() {
                 self.max_ticks = ms.saturating_mul(TICKS_PER_ACTION);
             }
         }
-        if let Some(mt) = val.get_u32("max_ticks") {
-            self.max_ticks = mt;
+        if let Some(mt_val) = val.get("max_ticks") {
+            if *mt_val == crate::json::Value::Null {
+                self.max_ticks = 0;
+            } else if let Some(mt) = mt_val.as_u32() {
+                self.max_ticks = mt;
+            }
         }
         if let Some(s) = val.get_f32("spring_combat_mod") {
             if (0.5..=2.0).contains(&s) {

@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.20.0"
+local adapter_version = "0.20.1"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -6863,6 +6863,60 @@ do
         end
     end
 
+    local function crl_has_imminent_hazard(frame, player)
+        if frame and frame.p and frame.p.fire_dmg == true then return true end
+        if player and player:IsValid() and player.replica and player.replica.health
+            and player.replica.health.IsTakingFireDamage and player.replica.health:IsTakingFireDamage() == true then
+            return true
+        end
+        local function hazard_threatens(pr, dx, dz, r, active_flag)
+            if not pr then return false end
+            local d2 = dx * dx + dz * dz
+            if pr == "spitter_spit" or pr == "spider_web_spit" or pr == "spider_web_spit_acidinfused"
+                or pr == "spider_spitter_projectile" or pr == "monkeyprojectile" then
+                return d2 <= 64.0
+            elseif pr == "ruinsnightmare_horn_attack" then
+                return d2 <= 144.0
+            elseif pr == "bishop_charge2_fx" or pr == "bishop_targeting_fx" then
+                local thr = (r or 2.5) + 1.0
+                return d2 <= thr * thr
+            elseif pr == "warningshadow" or pr == "cavein_debris"
+                or (pr == "cavein_boulder" and active_flag ~= false) then
+                local thr = (r or 2.0) + 1.0
+                return d2 <= thr * thr
+            elseif pr == "houndfire" or pr == "fire" then
+                local thr = r or 3.0
+                return d2 < thr * thr
+            end
+            return false
+        end
+        if frame and frame.p and type(frame.hazards) == "table" then
+            local fpx, fpz = frame.p.x or 0, frame.p.z or 0
+            for _, h in ipairs(frame.hazards) do
+                if type(h) == "table" and hazard_threatens(h.prefab, (h.x or 0) - fpx, (h.z or 0) - fpz, h.r, h.is_active_or_landed) then
+                    return true
+                end
+            end
+        end
+        if player and player:IsValid() and player.Transform and G.TheSim and G.TheSim.FindEntities then
+            local px, _, pz = player.Transform:GetWorldPosition()
+            for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 12.5)) do
+                if ent and ent:IsValid() and ent ~= player and not ent:HasTag("INLIMBO") and ent.Transform then
+                    local spec = combat_fx_hazards[ent.prefab]
+                    if spec then
+                        local ex, ey, ez = ent.Transform:GetWorldPosition()
+                        local act = spec.active
+                        if ent.prefab == "cavein_boulder" and (not ey or ey <= 0.3) then act = false end
+                        if hazard_threatens(ent.prefab, ex - px, ez - pz, spec.r, act) then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
     local function crl_check_handoff(frame, resp)
         if not combat_rl.active then return false end
         local t = now()
@@ -6883,11 +6937,19 @@ do
         local live_head_pr = live_head and live_head.prefab or nil
         local slurper_latched = (live_head_pr == "slurper" or live_head_pr == "bat_boss" or live_head_pr == "bat_boss_shadow")
             or (frame and frame.p and (frame.p.head_slurper == true or frame.p.slurper_head == true)) == true
+        local imminent_hazard = crl_has_imminent_hazard(frame, player)
+        local elec_or_frozen = (player and player:IsValid() and (player:HasTag("frozen") == true or player:HasTag("electrocute") == true))
+            or (frame and frame.p and (frame.p.electrocuted == true or frame.p.frozen == true)) == true
+        local mode = combat_rl.mode or "defend_only"
         if resp and resp.handoff_ready == true then
             local h_reason = resp.handoff_reason or "policy_handoff"
             local h_outcome = crl_outcome_from_reason(h_reason, resp.handoff_outcome)
-            -- CX-M3: Never let a pipelined non-fatal handoff_ready reply declare cleared/escaped while a slurper is latched!
-            if slurper_latched and h_outcome ~= "death" and h_outcome ~= "timeout" and h_outcome ~= "cancelled" then
+            -- CX-M3 + P0-1/P0-3: Never let a pipelined non-fatal handoff_ready reply declare cleared/escaped
+            -- while a slurper is latched, an imminent damaging hazard threatens Wilson, or escape is impaired!
+            local escape_blocked = (mode == "evade_and_escape" or h_outcome == "escaped")
+                and (elec_or_frozen or (t - (combat_rl.started_at or 0)) < 1.0)
+            if (slurper_latched or imminent_hazard or escape_blocked)
+                and h_outcome ~= "death" and h_outcome ~= "timeout" and h_outcome ~= "cancelled" then
                 combat_rl.clear_since = nil
                 return false
             end
@@ -6895,12 +6957,11 @@ do
             return true
         end
         if not frame then return false end
-        if slurper_latched then
+        if slurper_latched or imminent_hazard then
             combat_rl.clear_since = nil
             return false
         end
         local mobs = frame.mobs or {}
-        local mode = combat_rl.mode or "defend_only"
         local px, pz = frame.p.x or 0, frame.p.z or 0
         local cleared, outcome, reason = false, "cleared", "threats_cleared"
 
@@ -6945,12 +7006,16 @@ do
                 cleared, outcome, reason = true, "cleared", "threats_cleared"
             end
         elseif mode == "evade_and_escape" then
-            local pursuing_or_close = false
-            for _, m in ipairs(mobs) do
-                if not m.dead and not m.sleeping and not is_normal_monkey_rec(m) then
-                    local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
-                    if (m.targeting and d2 <= 400) or (m.hostile and d2 <= 196) then
-                        pursuing_or_close = true; break
+            -- SIM_SEMANTICS_REV=6 unified escape: !elec_or_frozen, !slurper, !imminent_hazard,
+            -- no awake targeting mob <= 22.0u (484) and no awake hostile mob <= 14.0u (196), >= 1.0s active + 0.4s continuous.
+            local pursuing_or_close = elec_or_frozen
+            if not pursuing_or_close then
+                for _, m in ipairs(mobs) do
+                    if not m.dead and not m.sleeping and not is_normal_monkey_rec(m) then
+                        local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
+                        if (m.targeting and d2 <= 484) or (m.hostile and d2 <= 196) then
+                            pursuing_or_close = true; break
+                        end
                     end
                 end
             end
@@ -6959,10 +7024,11 @@ do
             end
         end
 
+        local min_active_s = (mode == "evade_and_escape") and 1.0 or 0.3
         if cleared then
             if not combat_rl.clear_since then combat_rl.clear_since = t end
-            -- Require 0.4s continuous clearance (and 0.3s min active time) so brief shadow teleports do not drop ownership prematurely.
-            if (t - combat_rl.clear_since) >= 0.4 and (t - (combat_rl.started_at or 0)) >= 0.3 then
+            -- Require 0.4s continuous clearance (and 0.3s / 1.0s min active time) so brief shadow teleports do not drop ownership prematurely.
+            if (t - combat_rl.clear_since) >= 0.4 and (t - (combat_rl.started_at or 0)) >= min_active_s then
                 crl_finish_encounter(outcome, reason)
                 return true
             end
@@ -7125,7 +7191,29 @@ do
         end
 
         if verb == 0 then
-            if move == 0 and combat_rl.pursuing and combat_rl.pursuing_verb == 16 then return end
+            if move == 0 then
+                -- P1-8: Do not cancel an active in-flight ground pickup, refuel, or melee attack approach
+                -- on a neutral (move=0, verb=0) RTT step; explicit move > 0 still cancels immediately for F8/dodge.
+                if combat_rl.pursuing then
+                    local pv = combat_rl.pursuing_verb
+                    if pv == 16 then return end
+                    if pv == 9 or pv == 13 or pv == 15 then
+                        local ptgt = combat_rl.pursuing_target
+                        if ptgt and ptgt:IsValid() and not ptgt:HasTag("INLIMBO")
+                            and (not combat_rl.pursuing_deadline or t < combat_rl.pursuing_deadline) then
+                            return
+                        end
+                    elseif pv and pv >= 24 and pv <= 39 then
+                        local ptgt = combat_rl.pursuing_target
+                        if ptgt and ptgt:IsValid() and not ptgt:HasTag("INLIMBO")
+                            and not ptgt:HasTag("isdead") and not ptgt:HasTag("noattack") and not ptgt:HasTag("invisible")
+                            and (player:HasTag("attack") or (combat_rl.pursuing_deadline and t < combat_rl.pursuing_deadline)) then
+                            return
+                        end
+                    end
+                end
+                if combat_rl.action_hold_until and t < combat_rl.action_hold_until then return end
+            end
             crl_apply_move(player, px, pz, move, dx, dz, req_id)
             return
         end
@@ -7222,6 +7310,7 @@ do
                 combat_rl.pursuing_id = target.GUID
                 combat_rl.pursuing_verb = verb
                 combat_rl.pursuing_target = target
+                combat_rl.pursuing_deadline = t + 0.50
             else
                 crl_apply_move(player, px, pz, move, dx, dz, req_id)
             end
@@ -7244,10 +7333,15 @@ do
         end
 
         if verb == 9 and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[9] or 0) then
+            -- P1-8: Prioritize explicit combat gear over unrelated floor drops; fall back to frog-stolen items only after recent frog sighting.
             local gear = rl_find_nearest(px, pz, 3.5, function(e)
-                return (combat_gear_prefabs[e.prefab] or (combat_is_inv_item(e) and e.prefab ~= "lantern" and e.prefab ~= "torch"))
-                    and can_see(e)
+                return combat_gear_prefabs[e.prefab] == true and can_see(e)
             end)
+            if not gear and combat_rl.frog_seen_at and (t - combat_rl.frog_seen_at) <= 6.0 then
+                gear = rl_find_nearest(px, pz, 3.5, function(e)
+                    return combat_is_inv_item(e) and e.prefab ~= "lantern" and e.prefab ~= "torch" and can_see(e)
+                end)
+            end
             if gear and G.ACTIONS.PICKUP then
                 local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 9 and combat_rl.pursuing_id == gear.GUID
                 local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
@@ -7318,7 +7412,7 @@ do
                 end
             end
         elseif verb == 15 and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[15] or 0) then
-            local gt = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "torch" and not e:HasTag("FX") and can_see(e) end)
+            local gt = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "torch" and not e:HasTag("FX") and not e:HasTag("activeprojectile") and can_see(e) end)
             if gt and G.ACTIONS.PICKUP then
                 local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 15 and combat_rl.pursuing_id == gt.GUID
                 local prev_dl = same_retry and combat_rl.pursuing_deadline or nil

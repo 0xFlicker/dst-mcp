@@ -4,7 +4,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use dst_combat_sim::arena::{ArenaBank, ArenaState, ObstacleRec, OBS_FLAG_DESTRUCTIBLE};
+use dst_combat_sim::arena::{
+    ArenaBank, ArenaRecord, ArenaState, ObstacleRec, SpawnRec, ARCH_CAVES_LABYRINTH_BRIDGE,
+    OBS_FLAG_DESTRUCTIBLE,
+};
 use dst_combat_sim::baseline::ScriptedBaseline;
 use dst_combat_sim::config::*;
 use dst_combat_sim::ffi::{
@@ -15,11 +18,11 @@ use dst_combat_sim::ffi::{
 use dst_combat_sim::json;
 use dst_combat_sim::latency::{PolicyAction, VerbAction};
 use dst_combat_sim::mobs::{apply_share_target, Mob, MobState, MobTarget};
-use dst_combat_sim::player::WeaponKind;
+use dst_combat_sim::player::{GroundLantern, WeaponKind};
 use dst_combat_sim::replay::SimReplay;
 use dst_combat_sim::rng::Rng;
 use dst_combat_sim::scenarios::SCENARIO_COUNT;
-use dst_combat_sim::{CombatEnv, Outcome, StepInfo};
+use dst_combat_sim::{melee_void_ok, CombatEnv, Outcome, StepInfo};
 
 fn test_bank() -> Arc<ArenaBank> {
     Arc::new(ArenaBank::fallback())
@@ -2282,4 +2285,437 @@ fn truth_gate_1b_scenario_trial_alignment() {
     e39.mobs[1].target = MobTarget::None;
     e39.step_single_tick();
     assert!(e39.done && e39.outcome == Outcome::Won, "EngageTarget wins once goal dead and bystanders disengaged!");
+}
+
+// ===========================================================================
+// `SIM_SEMANTICS_REV = 6` Truth Gate — Ruins Pan Flute Wake, Horizon Parity,
+// Void-Corner Melee Slide, Codex #148 Fixes, and Baseline v5 Verification
+// ===========================================================================
+#[test]
+fn truth_gate_rev6_parity_horizon_void_and_baseline() {
+    let bank = test_bank();
+    assert_eq!(SIM_SEMANTICS_REV, 6);
+    assert_eq!(obs_schema_hash(), 0x979c26400f3bd3f6);
+    println!(
+        "REV6_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // (a) Ruins Pan Flute wake (`<= 25s` for all Caves/Ruins chess, monkeys, spiders, slurper >=5u from home!)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(3); // fallback Ruins Room (`shard == 1`, `is_cave == true`)
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(66); // Ruins room: BishopNightmare, RookNightmare, MonkeyNightmare, RuinsNightmare, Slurper
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 601);
+        assert!(env.arena.is_cave && env.arena.needs_light && !env.arena.cave_is_day);
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.player.hp = 150.0;
+        env.player.body_durability = ARMOR_DURABILITY;
+        env.player.head_durability = ARMOR_DURABILITY;
+        // Add a KnightNightmare too so all 3 nightmare clockworks + nightmare monkey + slurper are verified!
+        env.mobs.push(Mob::spawn(
+            9801,
+            SpeciesId::KnightNightmare,
+            6.0,
+            0.0,
+            true,
+            false,
+            &mut env.rng,
+        ));
+        // Move every sleepable mob close to Wilson & displace Slurper >= 6u from home, then apply Pan Flute!
+        for (i, m) in env.mobs.iter_mut().enumerate() {
+            if m.species.is_panflute_immune() {
+                m.hp = 0.0;
+                m.enter_state(MobState::Dead, 30);
+                continue;
+            }
+            m.home_x = -12.0;
+            m.home_z = -12.0;
+            m.x = 4.0 + (i as f32) * 0.5;
+            m.z = 0.0;
+            assert!(
+                m.apply_panflute(&mut env.hazards),
+                "rev6: {:?} must sleep on Pan Flute!",
+                m.species
+            );
+        }
+        // Advance 25 seconds (750 ticks): EVERY Ruins clockwork, nightmare monkey, and displaced slurper MUST wake!
+        for _ in 0..(25 * TICK_RATE_HZ) {
+            env.player.hp = 150.0; // keep alive while testing wake timer
+            env.player.dark_timer = 0.0;
+            env.step_single_tick();
+        }
+        for m in &env.mobs {
+            if !m.alive() {
+                continue;
+            }
+            assert!(
+                !matches!(m.state, MobState::SleepPre | MobState::Sleeping),
+                "rev6: Ruins {:?} stayed asleep past 25s (infinite sleep bug!), state={:?}",
+                m.species,
+                m.state
+            );
+        }
+    }
+
+    // (b) `max_steps = 0` and `max_steps = null` preserve full `240s`/`260s` scenario budgets!
+    {
+        let mut cfg_zero = SimConfig::default();
+        cfg_zero.max_ticks = 5400; // simulate previously set 180s cap
+        cfg_zero
+            .apply_json(r#"{"scenario_id": 48, "max_steps": 0}"#)
+            .unwrap();
+        assert_eq!(cfg_zero.max_ticks, 0, "rev6: max_steps=0 must reset max_ticks to 0!");
+        let e48_z = CombatEnv::new(Arc::clone(&bank), cfg_zero, 602);
+        assert_eq!(e48_z.goal.max_ticks, 260 * TICK_RATE_HZ);
+
+        let mut cfg_null = SimConfig::default();
+        cfg_null.max_ticks = 5400;
+        cfg_null
+            .apply_json(r#"{"scenario_id": 43, "max_steps": null}"#)
+            .unwrap();
+        assert_eq!(cfg_null.max_ticks, 0, "rev6: max_steps=null must reset max_ticks to 0!");
+        let e43_n = CombatEnv::new(Arc::clone(&bank), cfg_null, 603);
+        assert_eq!(e43_n.goal.max_ticks, 240 * TICK_RATE_HZ);
+
+        // Step a `260s` scenario past step 1800 (to step 1850) and verify it does NOT timeout at 1800!
+        let mut cfg_long = SimConfig::default();
+        cfg_long.scenario_id = Some(48);
+        cfg_long.arena_index = Some(0);
+        cfg_long.max_ticks = 0;
+        let mut e_long = CombatEnv::new(Arc::clone(&bank), cfg_long, 604);
+        for m in &mut e_long.mobs {
+            m.x = 24.0;
+            m.z = 24.0;
+            m.target = MobTarget::None;
+        }
+        e_long.player.x = -20.0;
+        e_long.player.z = -20.0;
+        for _ in 0..1850 {
+            let _ = e_long.step(PolicyAction::HOLD);
+            assert!(!e_long.done, "rev6: 260s scenario must NOT terminate at/before step 1850!");
+        }
+        assert!(e_long.tick >= 1850 * TICKS_PER_ACTION as u64);
+    }
+
+    // (c) Void-corner melee (`1.0u` probe + corner slide, AND void-hovering shadow stays attackable!)
+    {
+        // Build custom L-corner arena: quadrant `x >= 0 && z >= 0` is void, all other cells in `[-20, 20]` passable!
+        let mut grid = [0u64; 64];
+        for iz in 12..52 {
+            let wz = (iz as f32) - 31.5;
+            for ix in 12..52 {
+                let wx = (ix as f32) - 31.5;
+                if !(wx >= 0.0 && wz >= 0.0) {
+                    grid[iz] |= 1u64 << ix;
+                }
+            }
+        }
+        let rec = ArenaRecord {
+            id: 99,
+            split: 0,
+            shard: 1,
+            source: 2,
+            archetype: ARCH_CAVES_LABYRINTH_BRIDGE,
+            size_u: 64.0,
+            grid_res: 1.0,
+            origin_x: -32.0,
+            origin_z: -32.0,
+            passable_frac: 0.75,
+            source_world_id: 0,
+            obs_off: 0,
+            obs_cnt: 0,
+            light_off: 0,
+            light_cnt: 0,
+            web_off: 0,
+            web_cnt: 0,
+            spawn_off: 0,
+            spawn_cnt: 0,
+            passable_grid: grid,
+            road_grid: [0u64; 64],
+            web_grid: [0u64; 64],
+        };
+        let mut by_arch: [Vec<usize>; 15] = Default::default();
+        by_arch[ARCH_CAVES_LABYRINTH_BRIDGE as usize].push(0);
+        let corner_bank = Arc::new(ArenaBank {
+            split: 0,
+            arenas: vec![rec],
+            obstacles: Vec::new(),
+            lights: Vec::new(),
+            webs: Vec::new(),
+            spawns: vec![SpawnRec {
+                x: -4.0,
+                z: -4.0,
+                clearance: 4.0,
+                role: 0,
+                flags: 0,
+                reserved: 0,
+            }],
+            by_archetype: by_arch,
+            surface_indices: Vec::new(),
+            cave_indices: vec![0],
+        });
+
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Beefalo as u32);
+        let mut env = CombatEnv::new(corner_bank, cfg, 605);
+        env.arena.needs_light = false;
+        env.player.x = 0.85;
+        env.player.z = -0.35;
+        env.mobs[0].x = -0.35;
+        env.mobs[0].z = 0.85;
+        env.mobs[0].target = MobTarget::None;
+        env.mobs[0].set_atk_cd(99.0);
+        let hp0 = env.mobs[0].hp;
+        // Direct 1.0u probe from (0.85, -0.35) toward (-0.35, 0.85) crosses into void quadrant (0.14, 0.36)!
+        assert!(
+            !melee_void_ok(&env.arena, env.player.x, env.player.z, env.mobs[0].x, env.mobs[0].z),
+            "rev6: 1.0u probe across L-corner void notch must be false!"
+        );
+        // Meanwhile a void-hovering shadow at (2.0, 2.0) MUST stay attackable (`!is_passable(mx, mz) => true`)!
+        assert!(
+            melee_void_ok(&env.arena, env.player.x, env.player.z, 2.0, 2.0),
+            "rev6: void-hovering mob over impassable void MUST NOT be blocked by 1.0u void probe!"
+        );
+        // Issue AttackSlot0: Wilson must slide around the void corner instead of freezing & land damage!
+        let _ = env.observe();
+        env.step(PolicyAction::new(0, VerbAction::AttackSlot0));
+        for _ in 0..20 {
+            if env.mobs[0].hp < hp0 {
+                break;
+            }
+            env.step(PolicyAction::HOLD);
+        }
+        assert!(
+            env.mobs[0].hp < hp0,
+            "rev6: Wilson deadlocked on L-corner void notch instead of corner-sliding to hit! pos=({:.2},{:.2})",
+            env.player.x,
+            env.player.z
+        );
+    }
+
+    // (d) Codex `#148` fixes: EngageTarget non-goal latched slurper, DefendOnly/EvadeAndEscape hazard gate,
+    //     and MonkeyNormal off-cooldown `fleeing_runaway` hysteresis!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(39); // EngageTarget with bystanders
+        let mut e_sl = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 606);
+        e_sl.mobs[0].hp = 0.0;
+        e_sl.mobs[0].enter_state(MobState::Dead, 30);
+        e_sl.player.slurper_on_head = true; // non-goal slurper latched!
+        e_sl.step_single_tick();
+        assert!(
+            !e_sl.done,
+            "rev6 #148: EngageTarget MUST NOT win while non-goal slurper is latched on Wilson's head!"
+        );
+
+        // DefendOnly + EvadeAndEscape must wait for imminent active BishopBlastFx on Wilson
+        cfg.scenario_id = Some(59); // EvadeAndEscape
+        let mut e_ev = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 607);
+        e_ev.tick = 15 * TICK_RATE_HZ as u64;
+        for m in &mut e_ev.mobs {
+            m.x = e_ev.player.x + 25.0;
+            m.z = e_ev.player.z;
+            m.target = MobTarget::None;
+        }
+        e_ev.hazards.spawn_bishop_blast(999, e_ev.player.x + 2.5, e_ev.player.z);
+        e_ev.step_single_tick();
+        assert!(
+            !e_ev.done,
+            "rev6 #148: EvadeAndEscape MUST NOT escape while standing inside imminent BishopBlastFx hazard gate!"
+        );
+        e_ev.hazards.bishop_blasts.clear();
+        e_ev.player.electrocute_ticks = 0;
+        e_ev.step_single_tick();
+        assert!(
+            e_ev.done && e_ev.outcome == Outcome::Escaped,
+            "rev6 #148: EvadeAndEscape escapes cleanly once hazards & threats are clear!"
+        );
+
+        // MonkeyNormal `poop_ammo == 0` off-cooldown retains `fleeing_runaway` hysteresis past 7u..15u!
+        cfg.scenario_id = Some(SpeciesId::MonkeyNormal as u32);
+        let mut e_mk = CombatEnv::new(Arc::clone(&bank), cfg, 608);
+        e_mk.arena.needs_light = false;
+        e_mk.player.x = 0.0;
+        e_mk.player.z = 0.0;
+        e_mk.mobs[0].x = 5.0;
+        e_mk.mobs[0].z = 0.0;
+        e_mk.mobs[0].target = MobTarget::Player;
+        e_mk.mobs[0].poop_ammo = 0;
+        e_mk.mobs[0].atk_cd = 0.0;
+        e_mk.mobs[0].atk_cd_ticks = 0;
+        e_mk.mobs[0].fleeing_runaway = true;
+        // Move to `9.0u` (between 7u and 15u) while OFF cooldown: MUST keep fleeing away from Wilson!
+        e_mk.mobs[0].x = 9.0;
+        let x0 = e_mk.mobs[0].x;
+        for _ in 0..10 {
+            e_mk.step_single_tick();
+        }
+        assert!(
+            e_mk.mobs[0].fleeing_runaway && e_mk.mobs[0].x > x0 + 0.5,
+            "rev6 #148: MonkeyNormal off-CD at 9u MUST keep fleeing_runaway (7..15u hysteresis), x: {x0:.2}->{:.2}",
+            e_mk.mobs[0].x
+        );
+    }
+
+    // (e) `baseline.rs` v5 quality: clean low-damage 1v1 wins on Tallbird, Beefalo, Bishop, Knight,
+    //     Rook, Werepig, Frankenpig + reliable multi-mob wins on `43`, `44`, `46` under full horizons!
+    {
+        for &(sid, name, max_hits) in &[
+            (SpeciesId::Tallbird as u32, "tallbird", 3u16),
+            (SpeciesId::Beefalo as u32, "beefalo", 1u16),
+            (SpeciesId::Knight as u32, "knight", 1u16),
+            (SpeciesId::Bishop as u32, "bishop", 1u16),
+            (SpeciesId::Rook as u32, "rook", 4u16),
+            (SpeciesId::Werepig as u32, "werepig", 3u16),
+            (SpeciesId::Frankenpig as u32, "frankenpig", 9u16),
+        ] {
+            let mut cfg = SimConfig::default();
+            cfg.arena_index = Some(0);
+            cfg.scenario_id = Some(sid);
+            cfg.max_ticks = 0;
+            cfg.latency = LatencyConfig::eval_default();
+            let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 700 + sid as u64);
+            let mut bot = ScriptedBaseline::new();
+            while !env.done {
+                let o = env.observe();
+                let m = env.action_mask();
+                let act = bot.act(&o, &m.move_ok, &m.verb_ok);
+                env.step(act);
+            }
+            assert_eq!(
+                env.outcome,
+                Outcome::Won,
+                "rev6 baseline must win 1v1 {name} (got {:?}, hits_taken={})",
+                env.outcome,
+                env.player.hits_taken
+            );
+            assert!(
+                env.player.hits_taken <= max_hits,
+                "rev6 baseline 1v1 {name} must take <= {max_hits} hits (took {})",
+                env.player.hits_taken
+            );
+        }
+
+        for &(sid, name) in &[
+            (43u32, "s2_beefalo_pair_day"),
+            (44u32, "s2_beefalo_pair_dusk_night"),
+            (46u32, "s2_clockwork_pair"),
+        ] {
+            let mut wins = 0u32;
+            for seed in 1..=3u64 {
+                let mut cfg = SimConfig::default();
+                cfg.arena_index = Some(0);
+                cfg.scenario_id = Some(sid);
+                cfg.max_ticks = 0;
+                cfg.latency = LatencyConfig::eval_default();
+                let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 800 + sid as u64 * 10 + seed);
+                let mut bot = ScriptedBaseline::new();
+                while !env.done {
+                    let o = env.observe();
+                    let m = env.action_mask();
+                    let act = bot.act(&o, &m.move_ok, &m.verb_ok);
+                    env.step(act);
+                }
+                if env.outcome == Outcome::Won {
+                    wins += 1;
+                }
+            }
+            assert!(
+                wins >= 2,
+                "rev6 baseline must win >= 2/3 seeds on {name} (won {wins}/3)"
+            );
+        }
+    }
+
+    // (f) Verify `baseline.rs` fires ALL previously buried survival verbs cleanly when legal!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(0);
+
+        // 1. EquipFootballhat + EquipArmorwood when worn < 25% & spare available
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 901);
+        e.mobs[0].x = e.player.x + 12.0;
+        e.player.head_durability = ARMOR_DURABILITY * 0.15;
+        e.player.push_spare_hat(ARMOR_DURABILITY);
+        let o = e.observe();
+        let m = e.action_mask();
+        let mut bot = ScriptedBaseline::new();
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipFootballhat);
+
+        e.player.head_durability = ARMOR_DURABILITY;
+        e.player.body_durability = ARMOR_DURABILITY * 0.15;
+        e.player.push_spare_armorwood(ARMOR_DURABILITY);
+        let o = e.observe();
+        let m = e.action_mask();
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipArmorwood);
+
+        // 2. EquipAxe when unarmed
+        e.player.body_durability = ARMOR_DURABILITY;
+        e.player.hands = WeaponKind::None;
+        e.player.has_hambat = false;
+        e.player.spear_uses = 0.0;
+        e.player.axe_uses = AXE_USES;
+        let o = e.observe();
+        let m = e.action_mask();
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EquipAxe);
+
+        // 3. CraftFootballhat when head_pct == 0 && spare_hats == 0 && safe
+        e.player.hands = WeaponKind::Axe;
+        e.player.head_durability = 0.0;
+        e.player.spare_hats = 0;
+        e.player.spare_hat_durs.clear();
+        e.player.pigskin_cnt = 1;
+        e.player.rope_cnt = 1;
+        e.player.knows_footballhat = true;
+        let o = e.observe();
+        let m = e.action_mask();
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::CraftFootballhat);
+
+        // 4. CraftTorch when dark, 0 torches, no lantern, safe spacing
+        e.player.head_durability = ARMOR_DURABILITY;
+        e.arena.needs_light = true;
+        e.player.has_lantern_carried = false;
+        e.player.torch_fuels.clear();
+        e.player.twigs_cnt = 4;
+        e.player.grass_cnt = 4;
+        e.player.in_light = true; // inside campfire, proactively crafting replacement torch!
+        let o = e.observe();
+        let m = e.action_mask();
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::CraftTorch);
+
+        // 5. PickupLantern when dark, ground lantern interactable, nearest mob >= 11u
+        e.player.torch_fuels.push(TORCH_FULL_SECS);
+        e.player.ground_lantern = Some(GroundLantern {
+            id: 5555,
+            x: e.player.x + 0.5,
+            z: e.player.z,
+            lit: true,
+            age_secs: 2.0,
+        });
+        e.player.lantern_fuel = LANTERN_FULL_SECS * 0.5;
+        let o = e.observe();
+        let m = e.action_mask();
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::PickupLantern);
+
+        // 6. EatHealMeat when hp < 0.65, no quick heals, heal_allowed, safe spacing
+        e.arena.needs_light = false;
+        e.player.ground_lantern = None;
+        e.goal.heal_allowed = true;
+        e.player.hp = WILSON_MAX_HP * 0.55;
+        e.player.trailmix_cnt = 0;
+        e.player.perogies_cnt = 2;
+        let o = e.observe();
+        let m = e.action_mask();
+        assert_eq!(bot.act(&o, &m.move_ok, &m.verb_ok).verb, VerbAction::EatHealMeat);
+    }
 }
