@@ -1,9 +1,9 @@
 {
-  "mode": "paused_pending_rev8",
+  "mode": "paused_for_restart_combat_v2_15hz",
   "loop": "general_combat_rl_sim_to_real",
   "platform": "Windows Steam 768999",
-  "adapter": "0.20.5",
-  "target": "general 40-species DST RL combat policy (combat_v1) matching or beating legacy combat.lua with Lag Compensation OFF before retiring combat.lua",
+  "adapter": "0.22.2",
+  "target": "general 40-species DST RL combat policy (combat_v2, 15 Hz native-Lua int8 RK student) matching or beating legacy combat.lua with Lag Compensation OFF before retiring combat.lua",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05", "rush-06", "rush-07"],
   "validation": ["rush-08"],
   "locked_test": [],
@@ -45,7 +45,10 @@
     "0.19.66_modmain": "9b0b083feb832bc3951c7811eb7bcac98d6bf0d1b2945dcbbfdd0c5842537044",
     "0.19.66_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
     "0.20.5_modmain": "c04fcc5d36f62358a5692864086bd8dfbecbf32573e8d16bf771834436b3524f",
-    "0.20.5_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55"
+    "0.20.5_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
+    "0.22.2_modmain": "0916a76813f58bdbd69ca123a4a31618205d29a4e5fd930f8da9673d39e7c7db",
+    "0.22.2_combat_lua_runtime": "0dd609b151876a4529afdbbfc54904ab0788e78afbb806a6ff5035ad3a4a8a63",
+    "0.22.2_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -371,14 +374,129 @@
       "Restore and retain the 6 buried rare survival verbs (UNEQUIP_HANDS, PICKUP_GROUND_GEAR, PICKUP_TORCH, REFUEL_LANTERN, EAT_HEAL_MEAT, CRAFT_FOOTBALLHAT) + P0-3/P1-3 PPO fixes"
     ]
   },
+  "general_combat_rl_v2": {
+    "schema_version": "combat_v2",
+    "sim_semantics_rev": 11,
+    "obs_dim": 948,
+    "move_actions": 17,
+    "verb_actions": 44,
+    "scenario_count": 76,
+    "active_scenarios": 75,
+    "excluded_scenarios": [24],
+    "obs_schema_hash": "0xe083e85c872fc41c",
+    "engine_fingerprint": "0x6cb3fee76282b657",
+    "installed_adapter": "0.22.2",
+    "live_verified_adapter_combat_v2": null,
+    "lag_compensation": "OFF",
+    "combat_lua_untouched": true,
+    "combat_lua_sha256": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
+    "combat_lua_retire_verdict": "KEEP_INTACT_PENDING_LUA_DISTILL_AND_LIVE_AB",
+    "hardware_scope": "local Windows RTX 3070 8GB only (Mac hardware off the table)",
+    "key_commits": {
+      "combat_v2_rev8_0_21_0": "e0e0f69",
+      "combat_v2_rev9_0_21_1": "f7769b4",
+      "combat_v2_rev10_0_21_2": "1477af1",
+      "combat_v2_rev11_0_21_3_codex_go": "4ed30fc",
+      "adapter_0_22_0_pure_lua_15hz": "037de63",
+      "adapter_0_22_1_audit_fixes": "f2ea51a",
+      "adapter_0_22_2_edge_fixes": "8775b14",
+      "faststack_ppo_3_2x": "bf62072",
+      "sim_15hz_ticks_per_step_2": "8b4cf49"
+    },
+    "pure_lua_5_1_4_runtime_benchmark": {
+      "architecture": "DeepSets d64/h128 + GRU (int8 RK bytecode)",
+      "params": 146455,
+      "zipped_kb": 166.3,
+      "step_frame_ms_n5_med": 2.05,
+      "step_frame_ms_n19_med": 3.21,
+      "gc_kb_per_step": 0.0,
+      "argmax_parity_vs_qat": "100/100",
+      "max_logit_diff_vs_qat": 5.71e-8
+    },
+    "faststack_rtx3070_benchmark": {
+      "before_sps": 3526,
+      "after_kl_sps": 10542,
+      "after_untethered_sps": 11228,
+      "after_n512_untethered_sps": 11436,
+      "rollout_s_before": 4.060,
+      "rollout_s_after": 0.418,
+      "gpu_util_avg_pct": 77.9
+    },
+    "sim_15hz_val_only": {
+      "cadence_hz": 15,
+      "ticks_per_step": 2,
+      "train_rtt_ms": "55+-30",
+      "eval_rtt_ms": "50+-20",
+      "test_bin_status": "LOCKED_UNTOUCHED_FOR_COMBAT_V2",
+      "v2_bc_15hz": {
+        "ckpt": ".local/combat_train/v2_bc_15hz/bc.pt",
+        "n": 1043,
+        "overall_win_rate": 0.6817,
+        "avg_hits": 5.15,
+        "singles_win_rate": 0.949,
+        "singles_avg_hits": 1.37,
+        "waves_win_rate": 0.766,
+        "ruins_win_rate": 0.761,
+        "standoff_4dir_32": 32
+      },
+      "v2_rl_15hz_best_u90": {
+        "ckpt": ".local/combat_train/v2_rl_15hz/best.pt",
+        "update": 90,
+        "n": 1511,
+        "singles_repeats": 16,
+        "overall_win_rate": 0.8048,
+        "overall_win_rate_eq_sr4": 0.7315,
+        "avg_hits": 3.21,
+        "death_rate": 0.0708,
+        "timeout_rate": 0.124,
+        "tiers": {
+          "singles": { "win_rate": 0.968, "avg_hits": 1.23, "death_rate": 0.003 },
+          "groups": { "win_rate": 0.855, "avg_hits": 3.57 },
+          "herds": { "win_rate": 0.269 },
+          "waves": { "win_rate": 0.901, "avg_hits": 4.69 },
+          "ruins": { "win_rate": 0.835, "avg_hits": 5.36 },
+          "escape": { "win_rate": 0.468, "death_rate": 0.0 }
+        },
+        "v2_new_68_to_75": {
+          "68_low_armor_craft": { "win_rate": 1.0, "avg_hits": 0.11 },
+          "69_low_dur_weapon": { "win_rate": 1.0, "avg_hits": 0.11 },
+          "70_cane_kite": { "win_rate": 1.0, "avg_hits": 0.22 },
+          "71": { "win_rate": 0.56, "avg_hits": 6.44 },
+          "72_beefalo_meat_hunt": { "win_rate": 1.0, "avg_hits": 0.78 },
+          "73_wanted_loot_clear": { "win_rate": 1.0, "avg_hits": 2.56 },
+          "74_gear_recovery": { "win_rate": 0.95, "avg_hits": 1.32 },
+          "75_long_gauntlet": { "win_rate": 0.72, "avg_hits": 7.94 }
+        },
+        "standoff_core_8": 8,
+        "standoff_4dir_32": 32,
+        "active_util_verbs": "18/19",
+        "pickup_loot_dispatches": 957,
+        "action_ok_rate": 1.0,
+        "takeover_rate": 0.0,
+        "val_replays_dir": ".local/combat_train/v2_rl_15hz/val_replays"
+      }
+    },
+    "tests": {
+      "rust_release": "24/24 Truth Gate passed (395.7k 16t env-steps/s)",
+      "python_combat_train_and_lua_student": "35/35 passed (28/28 combat_train + 7/7 DST 5.1.4 VM lua_student)",
+      "node_and_lua": "757/759 passed (0 failed, 2 expected macOS skips)"
+    },
+    "next_steps": [
+      "Optional quick v2_rl_15hz_r2 polish from v2_rl_15hz/best.pt (lift herds 26.9%, escape 46.8%, ruinsnightmare 31% with tighter KL/PFSP) OR distill directly",
+      "Forward-KL + fake-int8 QAT distillation + 15 Hz Outcome RL polish on 146.5k DeepSets d64/h128 + GRU Lua student -> export combat_lua_weights.lua",
+      "Run fresh Behavior Checker Red-Team Audit + One-Shot Locked test.bin evaluation + install Adapter 0.22.2 + weights",
+      "Run live Windows Steam + OBS A/B trials (--backend lua 15 Hz vs --backend legacy, Lag Comp OFF) across core + 4 new combat_v2 fixtures",
+      "Extract non-combat infrastructure to mod/scripts/dst_mcp/control.lua, flip default backend to lua, and git rm mod/scripts/dst_mcp/combat.lua once live matrix passes"
+    ]
+  },
   "cloud_spend_usd": 0,
   "active_jobs": [],
   "training_gate": {
-    "verdict": "KEEP_COMBAT_LUA_PENDING_REV8",
-    "sim_truth_gate": "PASS (20/20 rev 7, obs=0x979c26400f3bd3f6, fp=0x9b3ec38f75bd4c85)",
-    "zero_takeover": "PASS (0.00% across 1,394-ep Val & 1,394-ep Locked Test)",
+    "verdict": "KEEP_COMBAT_LUA_PENDING_V2_LUA_DISTILL_AND_LIVE_AB",
+    "sim_truth_gate": "PASS (24/24 rev 11 + 15 Hz ticks_per_step=2, obs=0xe083e85c872fc41c, fp=0x6cb3fee76282b657)",
+    "zero_takeover": "PASS (0.00% across 1,511-ep 15 Hz Val)",
     "legal_actions": "PASS (100.00% action_ok)",
-    "locked_test_generalization": "PASS (87.23% [-0.29pp] mac_r1/best, 84.22% [-0.93pp] mac_r2/snap_u0360)",
-    "live_steam_parity": "PARTIAL (10.0 Hz locked, major multi-mob/wave wins, pending rev 8 for clockwork_pair & low-hit margins)"
+    "locked_test_generalization": "PENDING_FOR_COMBAT_V2 (test.bin untouched; combat_v1 rev 7 previously passed 87.23% [-0.29pp])",
+    "live_steam_parity": "PENDING_FOR_COMBAT_V2_LUA (Adapter 0.22.2 + pure-Lua 2.05 ms runtime verified in DST 5.1.4 VM; live Steam trials queued after student weights export)"
   }
 }
