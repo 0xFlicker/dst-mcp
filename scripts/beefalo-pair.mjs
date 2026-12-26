@@ -16,6 +16,10 @@ export class ObservedBeefaloPair {
     this.events = new Map();
     this.dead = new Set();
     this.trail = [];
+    this.lastPos = new Map();
+    this.maxDistFrom = new Map();
+    this.reboundIds = [];
+    this.checkedLastPos = false;
   }
 
   receive(action) {
@@ -43,11 +47,44 @@ export class ObservedBeefaloPair {
         this.dead.add(String(row.target_id));
     }
     for (const mob of mobs) {
-      if (mob.dead && this.ids.includes(String(mob.target_id))) this.dead.add(String(mob.target_id));
+      const mid = String(mob.target_id);
+      if (mob.dead && this.ids.includes(mid)) this.dead.add(mid);
+      else if (!mob.dead && this.ids.includes(mid) && point(mob)) this.lastPos.set(mid, { x: mob.x, z: mob.z });
     }
     const actor = observation.player;
     if (!this.dead.size && point(actor) && (!this.trail.length || distance(actor, this.trail.at(-1)) >= 6)) {
       this.trail.push({x: actor.x, z: actor.z});
+    }
+    if (point(actor) && this.ids.length === 2) {
+      for (const id of this.ids) {
+        if (this.dead.has(id)) continue;
+        const ref = this.lastPos.get(id) ?? this.trail[0];
+        if (ref) {
+          const d = distance(actor, ref);
+          if (d > (this.maxDistFrom.get(id) ?? 0)) this.maxDistFrom.set(id, d);
+        }
+      }
+    }
+    // 0.20.5: When Wilson pulls Beefalo #1 >40u away, Beefalo #2 leaves DST's ~64u client
+    // entity replication ring and receives a fresh local GUID upon returning. Rebind cleanly
+    // when exactly one alive beefalo reappears near the original partner's last witnessed spot.
+    if (this.ids.length === 2 && this.dead.size === 1) {
+      const otherId = this.ids.find(id => !this.dead.has(id));
+      const aliveMobs = mobs.filter(m => !m.dead && !this.dead.has(String(m.target_id)));
+      const otherVisible = aliveMobs.some(m => String(m.target_id) === otherId);
+      if (!otherVisible && aliveMobs.length === 1) {
+        const cand = aliveMobs[0];
+        const candId = String(cand.target_id);
+        const prevPos = this.lastPos.get(otherId);
+        const leftReplication = (this.maxDistFrom.get(otherId) ?? 0) >= 40;
+        const nearLastSeen = !prevPos || !point(cand) || distance(cand, prevPos) <= 45;
+        if (leftReplication && nearLastSeen) {
+          const slot = this.ids.indexOf(otherId);
+          this.ids[slot] = candId;
+          this.reboundIds.push({ from: otherId, to: candId });
+          if (point(cand)) this.lastPos.set(candId, { x: cand.x, z: cand.z });
+        }
+      }
     }
   }
 
@@ -81,6 +118,17 @@ export class ObservedBeefaloPair {
       if (!workspaceLit(observation)) throw Error('Cannot leave the first kill in the dark without usable light.');
     }
     while (this.trail.length && distance(observation.player, this.trail.at(-1)) <= 2) this.trail.pop();
+    if (!this.trail.length && !this.checkedLastPos) {
+      const otherId = this.ids.find(id => !this.dead.has(id));
+      const otherPos = otherId ? this.lastPos.get(otherId) : null;
+      if (otherPos && point(observation.player)) {
+        const gap = distance(observation.player, otherPos);
+        if (gap > 4 && gap <= 64) {
+          this.checkedLastPos = true;
+          this.trail.push({ x: otherPos.x, z: otherPos.z });
+        }
+      }
+    }
     const next = this.trail.at(-1);
     // Close on the observed remaining animal if it is nearby. While it is
     // outside view, retrace only ground actually walked during the first duel.
@@ -115,7 +163,12 @@ export class ObservedBeefaloPair {
   }
 
   evidence() {
-    return { client_ids: this.ids, client_deaths: [...this.dead], events: [...this.events.values()].sort((a,b) => a.seq - b.seq) };
+    return {
+      client_ids: this.ids,
+      client_deaths: [...this.dead],
+      events: [...this.events.values()].sort((a,b) => a.seq - b.seq),
+      ...(this.reboundIds.length ? { rebound_ids: this.reboundIds } : {}),
+    };
   }
 }
 

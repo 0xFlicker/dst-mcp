@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import math
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -642,6 +643,14 @@ def create_combat_http_server(
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30.0
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -655,10 +664,19 @@ def create_combat_http_server(
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            req_conn = (self.headers.get("Connection") or "").strip().lower()
+            want_close = (
+                code >= 400
+                or req_conn == "close"
+                or (self.request_version == "HTTP/1.0" and req_conn != "keep-alive")
+            )
+            self.close_connection = want_close
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
+            self.send_header("Connection", "close" if want_close else "keep-alive")
+            if not want_close:
+                self.send_header("Keep-Alive", "timeout=30, max=1000")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -703,7 +721,9 @@ def create_combat_http_server(
                 return
             self._send_json(404, {"error": "Not found"})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
 
 
 def main() -> None:

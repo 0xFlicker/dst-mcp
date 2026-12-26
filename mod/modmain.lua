@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.20.4"
+local adapter_version = "0.20.5"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -7607,7 +7607,9 @@ do
             and combat_rl.last_ok_at and (t - combat_rl.last_ok_at) >= 1.0 then
             crl_release_movement()
         end
-        if combat_rl.inflight_count >= 2 and combat_rl.inflight_at and (t - combat_rl.inflight_at) < 1.5 then return end
+        -- 0.20.5: Raise inflight_count cap 2 -> 4 so QueryServer >200ms tail never drops 10.0 Hz ticks
+        -- (safe with my_id <= last_applied + resp.stale guard + serve.py monotonic seq guard).
+        if combat_rl.inflight_count >= 4 and combat_rl.inflight_at and (t - combat_rl.inflight_at) < 1.5 then return end
         if combat_rl.inflight_at and (t - combat_rl.inflight_at) >= 1.5 then combat_rl.inflight_count = 0 end
         local rpcs = combat_rl.rpcs
         combat_rl.rpcs = {}
@@ -7651,6 +7653,7 @@ do
                 end
                 return
             end
+            if resp.stale == true then return end
             if resp.ok == true and resp.active == true then
                 combat_rl.fail_streak = 0
                 combat_rl.last_ok_at = reply_t

@@ -17,6 +17,7 @@ import { computeRuntimeBuild } from '../src/runtime-build.mjs';
 import { gameContents } from '../scripts/paths.mjs';
 import { scenarios, validateOperation, operationLua, isEvadeScenario } from '../scripts/server-operations.mjs';
 import { CombatTrial, detectTrialInterruption, hasExpectedSpeciesMultiset, rlScenarioTimeoutSeconds, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
+import { ObservedBeefaloPair, scoreHerdSplit } from '../scripts/beefalo-pair.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -321,7 +322,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.20.4", "Expected adapter version 0.20.4")
+assert(last_exchange_obs.observation.adapter.version == "0.20.5", "Expected adapter version 0.20.5")
 local has_cap = false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -367,7 +368,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.20.4');
+  assert.equal(out.adapter_version, '0.20.5');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -1624,6 +1625,8 @@ local postinit, exchange_tick, crl_task = nil, nil, nil
 local exchange_cb, last_exchange_obs = nil, nil
 local sent_rpcs = {}
 local next_resp_queue = {}
+local hold_act_cbs = false
+local held_cbs = {}
 local function noop() end
 
 local player_electrocuted = false
@@ -1754,8 +1757,12 @@ local G = {
         QueryServer = function(_, url, cb, method, body)
             if url:find(":8766/exchange") then last_exchange_obs = jsonenv.decode(body); exchange_cb = cb
             elseif url:find(":8769/act") then
-                local r = table.remove(next_resp_queue, 1) or {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
-                cb(jsonenv.encode_compliant(r), true, 200)
+                if hold_act_cbs then
+                    held_cbs[#held_cbs + 1] = cb
+                else
+                    local r = table.remove(next_resp_queue, 1) or {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+                    cb(jsonenv.encode_compliant(r), true, 200)
+                end
             end
         end,
     },
@@ -1977,6 +1984,30 @@ exchange_tick()
 local after_evade_mintime_snap = last_exchange_obs.observation.combat_rl
 player_x = 0.0
 
+-- 0.20.5: Raise inflight_count cap 2 -> 4 and guard resp.stale so stale replies do not advance last_applied!
+spider_dead = false
+spider_x = 12.0
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "engage_target", target_ids = {"5001"}, url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "v0205-inflight"},
+}), true, 200)
+hold_act_cbs = true
+held_cbs = {}
+for i = 1, 5 do
+    clock = clock + 0.1
+    crl_task()
+end
+local inflight_sent = #held_cbs
+local rpcs_before_stale = #sent_rpcs
+-- Deliver req #3 as stale=true FIRST, then req #2 with move=1 (dx=1, dz=0) -> req #2 MUST still execute!
+held_cbs[3](jsonenv.encode_compliant({ok = true, active = false, stale = true, move = 0, verb = 0}), true, 200)
+held_cbs[2](jsonenv.encode_compliant({ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 0}), true, 200)
+local rpcs_after_stale_then_valid = #sent_rpcs
+-- Flush remaining held callbacks cleanly
+held_cbs[1](jsonenv.encode_compliant({ok = true, active = true, move = 0, verb = 0}), true, 200)
+held_cbs[4](jsonenv.encode_compliant({ok = true, active = true, move = 0, verb = 0}), true, 200)
+hold_act_cbs = false
+
 -- 0.20.4: Suppress legacy combat:update() whenever combat_rl.backend == "rl" even with active=false, ambush_armed=false!
 exchange_cb(jsonenv.encode_compliant({
     ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "work-1", intent = "run", keep_defense = true},
@@ -2012,6 +2043,9 @@ TEST_RESULT = jsonenv.encode_compliant({
     after_evade_snap = after_evade_snap,
     active_evade_at_11s = active_evade_at_11s,
     after_evade_mintime_snap = after_evade_mintime_snap,
+    inflight_sent = inflight_sent,
+    rpcs_before_stale = rpcs_before_stale,
+    rpcs_after_stale_then_valid = rpcs_after_stale_then_valid,
     legacy_enc_while_rl_backend = legacy_enc_while_rl_backend,
 })
 `;
@@ -2048,6 +2082,10 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.active_evade_at_11s, true, 'P0-2 rev7: evade_and_escape clear_since MUST NOT pre-accumulate before active_s >= 1.0s');
   assert.equal(out.after_evade_mintime_snap.active, false, 'P0-2 rev7: evade_and_escape must hand off >= 0.4s after active_s >= 1.0s');
   assert.equal(out.after_evade_mintime_snap.last_receipt.outcome, 'escaped');
+  assert.equal(out.inflight_sent, 4, '0.20.5: inflight_count cap must allow 4 concurrent 10 Hz /act requests and throttle the 5th');
+  assert.ok(out.rpcs_after_stale_then_valid > out.rpcs_before_stale
+    && out.rpcs.slice(out.rpcs_before_stale, out.rpcs_after_stale_then_valid).some(r => r.rpc === 'DirectWalking' && r.dx === 1),
+    '0.20.5: resp.stale=true on req #3 must NOT advance last_applied and block req #2 DirectWalking');
   assert.equal(out.legacy_enc_while_rl_backend, false, '0.20.4: combat_update() MUST suppress legacy combat:update() whenever combat_rl.backend == "rl"');
 });
 
@@ -2476,6 +2514,60 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
       'control_cancelled',
       'manual_takeover must ALWAYS interrupt even if expectedDisarmedIds contains the activation_id',
     );
+
+    // 0.20.5: ObservedBeefaloPair client GUID re-replication rebind after >60u herd split!
+    const pairRebind = new ObservedBeefaloPair(0);
+    const makePairObs = (px, mobs) => ({
+      player: { x: px, z: 0, health: { current: 150 }, skills: [] },
+      world: { phase: 'day' },
+      inventory: { equipped: { hands: { prefab: 'axe', percent: 1 } }, items: [] },
+      mobs,
+      targets: [],
+      lights: [],
+      recipes: {},
+    });
+    pairRebind.observe(makePairObs(0, [
+      { target_id: '101667', prefab: 'beefalo', x: 24, z: 0, distance: 24, attackable: true, dead: false },
+      { target_id: '101668', prefab: 'beefalo', x: 12, z: 0, distance: 12, attackable: true, dead: false },
+    ]), []);
+    assert.deepEqual(pairRebind.ids, ['101667', '101668']);
+    // Pull Beefalo #1 70u west (101667 leaves DST's ~64u replication ring) and kill #1
+    for (const px of [-20, -45, -70]) {
+      pairRebind.observe(makePairObs(px, [
+        { target_id: '101668', prefab: 'beefalo', x: px + 4, z: 0, distance: 4, attackable: true, dead: false },
+      ]), []);
+    }
+    assert.ok(pairRebind.receive({ result: { confirmed_kills: [{ target_id: '101668', prefab: 'beefalo' }] } }));
+    // Walk back toward start; DST re-replicates Beefalo #2 near (24, 0) with brand-new local GUID '102036'!
+    const reappearedObs = makePairObs(0, [
+      { target_id: '102036', prefab: 'beefalo', x: 26, z: 2, distance: 26.1, attackable: true, dead: false },
+    ]);
+    pairRebind.observe(reappearedObs, []);
+    assert.deepEqual(pairRebind.ids, ['102036', '101668'], '0.20.5: must rebind re-replicated surviving beefalo GUID after >40u split');
+    assert.deepEqual(pairRebind.evidence().rebound_ids, [{ from: '101667', to: '102036' }]);
+    assert.deepEqual(pairRebind.next(reappearedObs, { maxDistance: 32 }), { name: 'dst_attack', args: { target_id: '102036' } });
+    // Kill rebound #2 -> scoreHerdSplit scores complete=true!
+    assert.ok(pairRebind.receive({ result: { confirmed_kills: [{ target_id: '102036', prefab: 'beefalo' }] } }));
+    const herdRes = scoreHerdSplit('beefalo_pair', pairRebind.evidence(), {
+      herd: {
+        same_herd: true, both_chased: true, split_seen: true, hits_after_split: 12,
+        group_hits: 0, group_hits_after_split: 0, first_split_hit_partner_distance: 65.0,
+      },
+    }, { backend: 'rl' });
+    assert.equal(herdRes.complete, true, '0.20.5: scoreHerdSplit must pass after rebound surviving beefalo is killed');
+
+    // Negative guard: must NOT rebind to an unrelated beefalo when Wilson never left replication (<40u)!
+    const pairNoRebind = new ObservedBeefaloPair(0);
+    pairNoRebind.observe(makePairObs(0, [
+      { target_id: '201', prefab: 'beefalo', x: 10, z: 0, distance: 10, attackable: true, dead: false },
+      { target_id: '202', prefab: 'beefalo', x: 6, z: 0, distance: 6, attackable: true, dead: false },
+    ]), []);
+    pairNoRebind.observe(makePairObs(18, []), []);
+    assert.ok(pairNoRebind.receive({ result: { confirmed_kills: [{ target_id: '202', prefab: 'beefalo' }] } }));
+    pairNoRebind.observe(makePairObs(18, [
+      { target_id: '999', prefab: 'beefalo', x: 19, z: 0, distance: 1, attackable: true, dead: false },
+    ]), []);
+    assert.deepEqual(pairNoRebind.ids, ['201', '202'], '0.20.5: must NOT rebind when partner never left replication (<40u)');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
