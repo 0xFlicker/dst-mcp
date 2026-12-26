@@ -73,8 +73,10 @@ export class SurvivalTasks {
       steps: 0, child: null, history: [], memory: createSurvivalMemory(state.observation, goal, this.navigation, taskOrders),
       reason: 'Waiting for the next fresh game observation.',
     };
-    if (isNeural && this.bridge.combatMode) {
-      this.bridge.combatMode = { ...this.bridge.combatMode, backend: combatBackend, ambush_armed: true };
+    if (isNeural && typeof this.bridge.armCombatBackend === 'function') {
+      this.bridge.armCombatBackend(combatBackend, { ambushArmed: true });
+    } else if (isNeural && this.bridge.combatMode) {
+      this.bridge.combatMode = { ...this.bridge.combatMode, backend: combatBackend, ambush_armed: true, hz: combatBackend === 'lua' ? 15 : 10 };
     }
     this.jobs.set(job.id, job);
     this.active = job;

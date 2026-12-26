@@ -301,8 +301,9 @@ export class PlaySessions {
       job.phase = 'playing';
       job.readyAt = b.clock();
       job.password = undefined;
-      if ((job.orders?.combat_backend === 'rl' || job.orders?.combat_backend === 'lua') && b.combatMode) {
-        b.combatMode = { ...b.combatMode, backend: job.orders.combat_backend, ambush_armed: true };
+      if ((job.orders?.combat_backend === 'rl' || job.orders?.combat_backend === 'lua')) {
+        if (typeof b.armCombatBackend === 'function') b.armCombatBackend(job.orders.combat_backend, { ambushArmed: true });
+        else if (b.combatMode) b.combatMode = { ...b.combatMode, backend: job.orders.combat_backend, ambush_armed: true, hz: job.orders.combat_backend === 'lua' ? 15 : 10 };
       }
     }
     if (o.player?.controls_enabled !== true || o.player?.busy) return;

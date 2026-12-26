@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.22.0"
+local adapter_version = "0.22.1"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -3222,9 +3222,11 @@ combat = new_combat({
 })
 combat_update = function()
     local ok, reason = pcall(function()
-        if combat_rl.backend == "rl" or combat_rl.backend == "lua" then
+        if combat and combat.encounter then
+            combat:update()
+        elseif combat_rl.backend == "rl" or combat_rl.backend == "lua" then
             if combat_rl.active then return end
-            if combat_rl.ambush_armed and not (combat and combat.encounter) then
+            if combat_rl.ambush_armed then
                 if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
                 if combat_rl.active then return end
             end
@@ -7392,6 +7394,8 @@ do
             local cand = nil
             if type(DST_MCP_CombatLua) == "table" and type(DST_MCP_CombatLua.create_engine) == "function" then
                 cand = DST_MCP_CombatLua
+            elseif type(G.DST_MCP_CombatLua) == "table" and type(G.DST_MCP_CombatLua.create_engine) == "function" then
+                cand = G.DST_MCP_CombatLua
             end
             if not cand and G.require then
                 local ok_r, res_r = pcall(G.require, "dst_mcp/combat_lua_runtime")
@@ -7401,7 +7405,8 @@ do
                 local ok_m, res_m = pcall(modimport, "scripts/dst_mcp/combat_lua_runtime.lua")
                 if ok_m then
                     if type(res_m) == "table" and type(res_m.create_engine) == "function" then cand = res_m
-                    elseif type(DST_MCP_CombatLua) == "table" and type(DST_MCP_CombatLua.create_engine) == "function" then cand = DST_MCP_CombatLua end
+                    elseif type(DST_MCP_CombatLua) == "table" and type(DST_MCP_CombatLua.create_engine) == "function" then cand = DST_MCP_CombatLua
+                    elseif type(G.DST_MCP_CombatLua) == "table" and type(G.DST_MCP_CombatLua.create_engine) == "function" then cand = G.DST_MCP_CombatLua end
                 end
             end
             if not cand then
@@ -7413,6 +7418,8 @@ do
         local spec = nil
         if type(DST_MCP_CombatLuaWeights) == "table" and type(DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then
             spec = DST_MCP_CombatLuaWeights
+        elseif type(G.DST_MCP_CombatLuaWeights) == "table" and type(G.DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then
+            spec = G.DST_MCP_CombatLuaWeights
         end
         if not spec and G.require then
             local ok_w, res_w = pcall(G.require, "dst_mcp/combat_lua_weights")
@@ -7422,7 +7429,8 @@ do
             local ok_wm, res_wm = pcall(modimport, "scripts/dst_mcp/combat_lua_weights.lua")
             if ok_wm then
                 if type(res_wm) == "table" and type(res_wm.obs_schema_version) == "string" then spec = res_wm
-                elseif type(DST_MCP_CombatLuaWeights) == "table" and type(DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then spec = DST_MCP_CombatLuaWeights end
+                elseif type(DST_MCP_CombatLuaWeights) == "table" and type(DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then spec = DST_MCP_CombatLuaWeights
+                elseif type(G.DST_MCP_CombatLuaWeights) == "table" and type(G.DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then spec = G.DST_MCP_CombatLuaWeights end
             end
         end
         if not spec then
@@ -8510,7 +8518,7 @@ do
         combat_rl.pending_async_handoff = nil
         if crl_check_handoff(frame, pending_handoff) then return end
 
-        -- 0.22.0: Synchronous in-frame pure-Lua 5.1.4 `int8 RK` inference (15 Hz / 10 Hz, ZERO JSON & ZERO QueryServer!).
+        -- 0.22.1: Synchronous in-frame pure-Lua 5.1.4 `int8 RK` inference (15 Hz / 10 Hz, ZERO JSON & ZERO QueryServer!).
         if combat_rl.backend == "lua" then
             local eng, lerr = crl_ensure_lua_engine()
             if not eng then
@@ -8523,9 +8531,10 @@ do
             local ok_step, resp = pcall(eng.step_frame, frame)
             local t1 = G.walltime and G.walltime() or now()
             if not ok_step or type(resp) ~= "table" or resp.ok ~= true then
-                combat_rl.fail_streak = (combat_rl.fail_streak or 0) + 1
-                report_error("combat_lua step failed: " .. tostring(resp))
-                if combat_rl.fail_streak >= 2 then crl_release_movement() end
+                local step_err = "combat_lua_step_failed: "
+                    .. tostring((not ok_step and resp) or (type(resp) == "table" and resp.error) or "invalid_response")
+                report_error(step_err)
+                crl_finish_encounter("cancelled", step_err)
                 return
             end
             local lat_ms = (type(resp.latency_ms) == "number" and resp.latency_ms > 0)
@@ -8534,7 +8543,12 @@ do
             combat_rl.fail_streak = 0
             combat_rl.last_ok_at = now()
             combat_rl.last_applied = my_id
-            pcall(combat_rl_execute, resp, my_id)
+            local ok_exec, exec_err = pcall(combat_rl_execute, resp, my_id)
+            if not ok_exec then
+                local exec_msg = "combat_lua_execute_failed: " .. tostring(exec_err)
+                report_error(exec_msg)
+                crl_finish_encounter("cancelled", exec_msg)
+            end
             return
         end
 
@@ -8596,16 +8610,49 @@ do
         end, "POST", payload)
     end
 
+    local function crl_reset_encounter_stats()
+        combat_rl.step = 0
+        combat_rl.kills_observed = {}
+        combat_rl.kills_set = {}
+        combat_rl.loot_collected = {}
+        combat_rl.loot_collected_set = {}
+        combat_rl.crafts_performed = {}
+        combat_rl.last_remaining_wanted_loot = {}
+        combat_rl.ground_lantern_id = nil
+        combat_rl.ground_torch_ids = {}
+        combat_rl.dropped_gear = {}
+        combat_rl.displaced_backpack_id = nil
+        combat_rl.suspended_command_id = nil
+        combat_rl.ambush_triggered = false
+        combat_rl.hits_taken = 0
+        combat_rl.damage_taken = 0
+        local player = G.ThePlayer
+        local hp0 = player and player:IsValid() and player.replica and player.replica.health
+            and player.replica.health:GetCurrent() or nil
+        combat_rl.health_before = hp0
+        combat_rl.last_hp = hp0
+        combat_rl.rtt_samples = {}
+        combat_rl.rtt_head = 0
+        combat_rl.rtt_count = 0
+        combat_rl.rtt_last_ms = nil
+        combat_rl.rtt_max_ms = nil
+    end
+
     local function crl_start_loop(cfg)
-        if combat_rl.active then crl_release_movement(true) end
+        if combat_rl.active or combat_rl.task then
+            combat_rl.stop("superseded", true)
+        end
+        crl_reset_encounter_stats()
         if combat_rl.backend == "lua" then
             local eng, lerr = crl_ensure_lua_engine()
             if not eng then
                 report_error("combat_lua start failed: " .. tostring(lerr))
                 combat_rl.activation_id = cfg.activation_id
                 combat_rl.mode = cfg.mode or "defend_only"
+                combat_rl.ambush_triggered = cfg.ambush_triggered == true
                 combat_rl.last_receipt = crl_build_receipt("cancelled", "lua_policy_unavailable: " .. tostring(lerr))
                 combat_rl.activation_id = nil
+                combat_rl.ambush_triggered = false
                 return false, lerr
             end
             eng.reset()
@@ -8733,7 +8780,13 @@ do
             else tick_period = math.max(frames, (1 / combat_rl.hz) - 0.005) end
             combat_rl.task = G.TheGlobalInstance:DoStaticPeriodicTask(tick_period, function()
                 local ok_t, err_t = pcall(combat_rl_tick)
-                if not ok_t then report_error("combat_rl tick error: " .. tostring(err_t)) end
+                if not ok_t then
+                    local msg = "combat_rl_tick_failed: " .. tostring(err_t)
+                    report_error(msg)
+                    if combat_rl.active then
+                        pcall(crl_finish_encounter, "cancelled", msg)
+                    end
+                end
             end)
         end
         sync_combat_loop()
@@ -8769,12 +8822,21 @@ do
             end
         end
         if not ambush_target then return false end
+        if combat_rl.backend == "lua" then
+            local eng, lerr = crl_ensure_lua_engine()
+            if not eng then
+                combat_rl.ambush_armed = false
+                report_error("combat_lua ambush disarmed: " .. tostring(lerr))
+                sync_combat_loop()
+                return false
+            end
+        end
         local suspended_id = nil
         if active and active.verb ~= "attack" then
             suspended_id = active.id
             pcall(stop_player)
         end
-        crl_start_loop({
+        local ok_s, serr = crl_start_loop({
             mode = "defend_only",
             target_ids = {},
             allow_heal = combat_rl.allow_heal,
@@ -8791,6 +8853,12 @@ do
             ambush_triggered = true,
             suspended_command_id = suspended_id,
         })
+        if not ok_s then
+            combat_rl.ambush_armed = false
+            report_error("combat_rl ambush start failed: " .. tostring(serr))
+            sync_combat_loop()
+            return false
+        end
         return true
     end
 

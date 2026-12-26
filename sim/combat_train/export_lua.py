@@ -29,9 +29,20 @@ from .lua_student import (
     quantize_rowwise_int8_tensors,
 )
 
+# `compile_circ_ray_conv_rk` loads `3 * ray_conv_ch` locals inside a Lua 5.1 function (limit 200).
+MAX_EXPORT_RAY_CONV_CH = 32
+
 
 def _fmt_floats(vals: torch.Tensor) -> str:
-    return "{" + ",".join(f"{float(v):.8g}" for v in vals.detach().cpu().float().reshape(-1)) + "}"
+    flat = vals.detach().cpu().float().reshape(-1)
+    if not torch.isfinite(flat).all():
+        raise ValueError("Cannot export non-finite (NaN/Inf) parameter tensor to Lua bundle")
+    return "{" + ",".join(f"{float(v):.9g}" for v in flat) + "}"
+
+
+def _assert_finite_tensor(name: str, tensor: torch.Tensor) -> None:
+    if not torch.isfinite(tensor).all():
+        raise ValueError(f"Non-finite (NaN/Inf) values in parameter {name!r}; refusing Lua export")
 
 
 def export_student_to_lua(
@@ -43,26 +54,42 @@ def export_student_to_lua(
     policy_hz: int = 15,
 ) -> dict[str, Any]:
     """Serialize all actor weights as per-row symmetric `int8` (stored as `uint8 = q + 128` base64)
-    plus exact `fp32` scales, biases, and LayerNorm parameters into a standalone `.lua` module.
+    plus exact `fp32` (`.9g`) scales, biases, and LayerNorm parameters into a standalone `.lua` module.
 
-    Omits the training-only critic `value_head`.
+    - Validates finiteness on every exported parameter and `ray_conv_ch <= MAX_EXPORT_RAY_CONV_CH`.
+    - Computes `weights_sha256` over the full effective bundle (quantized weights + all scales,
+      biases, LayerNorms, scalars, config, and schema/fingerprint locks).
+    - Emits BOTH `DST_MCP_CombatLuaWeights = _M` (for Build 768999 `modimport` fallback) and `return _M`.
+    - Omits the training-only critic `value_head`.
     """
     model.eval()
+    if int(model.ray_conv_ch) <= 0 or int(model.ray_conv_ch) > MAX_EXPORT_RAY_CONV_CH:
+        raise ValueError(
+            f"ray_conv_ch={model.ray_conv_ch} exceeds Lua 5.1 safe register cap ({MAX_EXPORT_RAY_CONV_CH})"
+        )
+    _assert_finite_tensor("ptr_bias", model.ptr_bias)
+    _assert_finite_tensor("loot_ptr_bias", model.loot_ptr_bias)
+
     q_chunks: list[bytes] = []
     layer_defs: list[str] = []
 
     def add_qlinear(name: str, mod: QLinear) -> None:
+        _assert_finite_tensor(f"{name}.weight", mod.weight)
         q, sc = quantize_rowwise_int8_tensors(mod.weight)
+        _assert_finite_tensor(f"{name}.scale", sc)
         u8 = (q.to(torch.int16) + 128).to(torch.uint8).contiguous().cpu().numpy().tobytes()
         q_chunks.append(u8)
         M, K = mod.weight.shape
         if mod.bias is not None:
+            _assert_finite_tensor(f"{name}.bias", mod.bias)
             layer_defs.append(f"  {name}={{M={M},K={K},sc={_fmt_floats(sc)},b={_fmt_floats(mod.bias)}}},")
         else:
             layer_defs.append(f"  {name}={{M={M},K={K},sc={_fmt_floats(sc)}}},")
 
     def add_qemb(name: str, mod: QEmbedding) -> None:
+        _assert_finite_tensor(f"{name}.weight", mod.weight)
         q, sc = quantize_rowwise_int8_tensors(mod.weight)
+        _assert_finite_tensor(f"{name}.scale", sc)
         u8 = (q.to(torch.int16) + 128).to(torch.uint8).contiguous().cpu().numpy().tobytes()
         q_chunks.append(u8)
         V, D = mod.weight.shape
@@ -113,11 +140,12 @@ def export_student_to_lua(
 
     raw_bytes = b"".join(q_chunks)
     b64_str = base64.b64encode(raw_bytes).decode("ascii")
-    sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
     norm_defs: list[str] = []
 
     def add_ln(name: str, ln: torch.nn.LayerNorm) -> None:
+        _assert_finite_tensor(f"{name}.weight", ln.weight)
+        _assert_finite_tensor(f"{name}.bias", ln.bias)
         norm_defs.append(f"  {name}={{g={_fmt_floats(ln.weight)},b={_fmt_floats(ln.bias)}}},")
 
     add_ln("ray_ln", model.ray_encoder.norm)
@@ -143,10 +171,30 @@ def export_student_to_lua(
 
     schema_hex = f"0x{int(obs_schema_hash):016x}"
     fp_hex = f"0x{int(engine_fingerprint):016x}"
+    ptr_bias_s = f"{float(model.ptr_bias.item()):.9g}"
+    loot_ptr_bias_s = f"{float(model.loot_ptr_bias.item()):.9g}"
+
+    # Hash the FULL effective bundle (metadata + scales/biases + LayerNorms + quantized weights)
+    h_full = hashlib.sha256()
+    for piece in (
+        OBS_SCHEMA_VERSION,
+        schema_hex,
+        fp_hex,
+        str(int(policy_hz)),
+        ",".join(cfg_items),
+        ptr_bias_s,
+        loot_ptr_bias_s,
+        *norm_defs,
+        *layer_defs,
+    ):
+        h_full.update(piece.encode("utf-8"))
+        h_full.update(b"\n")
+    h_full.update(raw_bytes)
+    sha256 = h_full.hexdigest()
 
     lines = [
         "-- Auto-generated combat_v2 int8 RK Lua 5.1.4 weight bundle (zero external deps)",
-        "return {",
+        "local _M = {",
         f'  obs_schema_version = "{OBS_SCHEMA_VERSION}",',
         f'  obs_schema_hash = "{schema_hex}",',
         f'  engine_fingerprint = "{fp_hex}",',
@@ -156,8 +204,8 @@ def export_student_to_lua(
         f"  qweight_bytes = {len(raw_bytes)},",
         "  config = {" + ", ".join(cfg_items) + "},",
         "  scalars = {",
-        f"    ptr_bias = {float(model.ptr_bias.item()):.8g},",
-        f"    loot_ptr_bias = {float(model.loot_ptr_bias.item()):.8g},",
+        f"    ptr_bias = {ptr_bias_s},",
+        f"    loot_ptr_bias = {loot_ptr_bias_s},",
         "  },",
         "  norms = {",
         *norm_defs,
@@ -167,6 +215,8 @@ def export_student_to_lua(
         "  },",
         '  qweights_b64 = "' + b64_str + '",',
         "}",
+        "DST_MCP_CombatLuaWeights = _M",
+        "return _M",
     ]
     src = "\n".join(lines) + "\n"
     dest = Path(out_path)

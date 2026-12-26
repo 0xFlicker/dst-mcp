@@ -26,6 +26,11 @@ const variants = [{ distance: 12, bearing: 0 }, { distance: 16, bearing: 90 }, {
 export async function buildIdentity() {
   const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
     'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
+  const optionalWeights = 'mod/scripts/dst_mcp/combat_lua_weights.lua';
+  try {
+    const info = await stat(join(projectRoot, optionalWeights));
+    if (info.isFile()) files.push(optionalWeights);
+  } catch {}
   const hashes = Object.fromEntries(await Promise.all(files.map(async file => [file, createHash('sha256').update(await readFile(join(projectRoot, file))).digest('hex')])));
   return { sha256: createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), files: hashes };
 }
@@ -93,7 +98,18 @@ export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expected
   };
 }
 
-export async function verifyLuaPolicy(luaInfo, { expectedHashes } = {}) {
+export async function readExpectedLuaWeightsSha256() {
+  const weightsPath = join(projectRoot, 'mod', 'scripts', 'dst_mcp', 'combat_lua_weights.lua');
+  try {
+    const src = await readFile(weightsPath, 'utf8');
+    const m = src.match(/weights_sha256\s*=\s*"([0-9a-fA-F]{64})"/);
+    return m ? m[1].toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyLuaPolicy(luaInfo, { expectedHashes, expectedWeightsSha256 } = {}) {
   if (!luaInfo || luaInfo.ready !== true) {
     throw new Error(`In-client pure-Lua combat policy is not ready: ${luaInfo?.error ?? 'combat_lua_weights.lua missing'}`);
   }
@@ -112,6 +128,10 @@ export async function verifyLuaPolicy(luaInfo, { expectedHashes } = {}) {
   }
   if (expected?.engine_fingerprint && luaInfo.engine_fingerprint.toLowerCase() !== expected.engine_fingerprint.toLowerCase()) {
     throw new Error(`In-client Lua policy engine_fingerprint (${luaInfo.engine_fingerprint}) differs from workspace (${expected.engine_fingerprint}); re-export combat_lua_weights.lua.`);
+  }
+  const pinnedWeightsSha = expectedWeightsSha256 !== undefined ? expectedWeightsSha256 : await readExpectedLuaWeightsSha256();
+  if (pinnedWeightsSha && luaInfo.weights_sha256.toLowerCase() !== pinnedWeightsSha.toLowerCase()) {
+    throw new Error(`In-client Lua policy weights_sha256 (${luaInfo.weights_sha256}) differs from workspace combat_lua_weights.lua (${pinnedWeightsSha}); reinstall mod and restart DST.`);
   }
   return {
     backend: 'lua',
@@ -698,14 +718,17 @@ export class CombatTrial {
     if (recovery && isNeural) throw new Error('Trial recovery modes are only supported with --backend legacy.');
     if (!trialWeapons.includes(weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
     if (!trialArmors.includes(armor)) throw new Error('Trial armor must be armorwood or footballhat.');
-    let before = await this.observe(); verifyLoadout(before.observation, this.manifest.baseline.player);
-    await verifyRuntimeBuild(before);
+    const initial = await this.observe();
+    const initialSession = initial.session;
+    verifyLoadout(initial.observation, this.manifest.baseline.player);
+    await verifyRuntimeBuild(initial);
     // P0-D: Pre-spawn ownership check so an existing foreign action/controller never races a trial spawn.
-    this.interrupt(detectTrialInterruption({ state: before, expectedSession: before.session, ownerIds: [] }));
+    this.interrupt(detectTrialInterruption({ state: initial, expectedSession: initialSession, ownerIds: [] }));
     this.requireUninterrupted();
-    if (before.observation?.combat_rl?.active || before.observation?.local_control?.encounter?.active) {
+    if (initial.observation?.combat_rl?.active || initial.observation?.local_control?.encounter?.active) {
       throw new Error('Another combat controller is already active before spawning the trial fixture.');
     }
+    let before = initial;
     let policyHealth = null;
     let neuralHz = 10;
     if (backend === 'rl') {
@@ -713,14 +736,23 @@ export class CombatTrial {
     } else if (backend === 'lua') {
       if (before.observation?.combat_rl?.lua?.ready !== true) {
         await this.call('dst_combat_mode', {
-          active: false, combat_backend: 'lua', ambush_armed: false, expected_session: before.session,
+          active: false, combat_backend: 'lua', ambush_armed: false, expected_session: initialSession,
         });
         const warmDeadline = Date.now() + 5_000;
         do {
           before = await this.observe();
+          this.interrupt(detectTrialInterruption({ state: before, expectedSession: initialSession, ownerIds: [] }));
+          this.requireUninterrupted();
           if (before.observation?.combat_rl?.lua?.ready === true || before.observation?.combat_rl?.lua?.error) break;
           await sleep(100);
         } while (Date.now() < warmDeadline);
+      }
+      // P1-5 (#289): Re-verify immutable initial session, ownership, loadout, and absence of foreign controller right before trial_spawn.
+      this.interrupt(detectTrialInterruption({ state: before, expectedSession: initialSession, ownerIds: [] }));
+      this.requireUninterrupted();
+      verifyLoadout(before.observation, this.manifest.baseline.player);
+      if (before.observation?.combat_rl?.active || before.observation?.local_control?.encounter?.active) {
+        throw new Error('Another combat controller became active before spawning the trial fixture.');
       }
       policyHealth = await verifyLuaPolicy(before.observation?.combat_rl?.lua);
       neuralHz = policyHealth.policy_hz ?? 15;

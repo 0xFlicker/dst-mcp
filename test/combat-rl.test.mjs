@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.22.0", "Expected adapter version 0.22.0")
+assert(last_exchange_obs.observation.adapter.version == "0.22.1", "Expected adapter version 0.22.1")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.22.0');
+  assert.equal(out.adapter_version, '0.22.1');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -3816,19 +3816,22 @@ import json
 from sim.combat_train.model import CombatActorCritic
 from sim.combat_train.serve import CombatLivePolicyEngine
 eng = CombatLivePolicyEngine(CombatActorCritic(), device='cpu', deterministic=True)
-base = {'schema_version':'combat_v2','session':'s0','combat_gen':1,'lc':'in_game','goal':{'mode':'clear_hostiles','loot_mode':'urgent_only','want_loot_urgent':['meat']},'p':{'x':0,'z':0,'hp':150,'max_hp':150,'hands':'spear','inv':{'free_slots':5,'meat_cnt':0,'items':[{'prefab':'cane','count':1}]}},'mobs':[],'hazards':[]}
+base = {'schema_version':'combat_v2','session':'s0','combat_gen':1,'lc':'in_game','goal':{'mode':'clear_hostiles','loot_mode':'urgent_only','want_loot_urgent':['meat']},'p':{'x':0,'z':0,'hp':150,'max_hp':150,'hands':'spear','head':None,'inv':{'free_slots':5,'meat_cnt':0,'spear_cnt':1,'footballhat_cnt':1,'items':[{'prefab':'cane','count':1},{'prefab':'footballhat','count':1}]}},'mobs':[],'hazards':[]}
 m1 = {'id':'m1','prefab':'meat','x':2,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':True,'can_see':True}
 m2 = {'id':'m2','prefab':'meat','x':3,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':True,'can_see':True}
 far_mob = {'id':'99','prefab':'beefalo','x':30,'z':0,'dead':False,'hostile':False,'targeting':False}
 # Start at sim_t = 0.0 (previously falsy in loot_hold_first_t or now_t!)
 assert not eng.step({**base,'seq':1,'sim_t':0.0,'mobs':[far_mob],'loot':[m1, m2]})['handoff_ready']
 assert not eng.step({**base,'seq':2,'sim_t':3.0,'mobs':[far_mob],'loot':[m1, m2]})['handoff_ready']
-# Flicker m2 away + real equipped/stowed swap (spear<->cane) + far neutral mob walks out of 32u WITHOUT kill/pickup -> MUST NOT reset timer!
-p_cane = {**base['p'], 'hands': 'cane', 'inv': {'free_slots': 5, 'meat_cnt': 0, 'items': [{'prefab': 'spear', 'count': 1}]}}
+# P1-1 (#289): Swap cane<->spear with ownership-inclusive spear_cnt=1 AND equip stowed footballhat into empty head slot -> MUST NOT double-count or reset timer!
+p_cane = {**base['p'], 'hands': 'cane', 'head': 'footballhat', 'inv': {'free_slots': 5, 'meat_cnt': 0, 'spear_cnt': 1, 'footballhat_cnt': 1, 'items': [{'prefab': 'spear', 'count': 1}]}}
 assert not eng.step({**base,'p':p_cane,'seq':3,'sim_t':3.5,'mobs':[],'loot':[m1]})['handoff_ready']
+# Swap back cane -> spear (spear_cnt=1) -> previously double-counted spear 1->2! MUST NOT reset timer!
+p_spear2 = {**base['p'], 'hands': 'spear', 'head': 'footballhat', 'inv': {'free_slots': 5, 'meat_cnt': 0, 'spear_cnt': 1, 'footballhat_cnt': 1, 'items': [{'prefab': 'cane', 'count': 1}]}}
+assert not eng.step({**base,'p':p_spear2,'seq':4,'sim_t':4.5,'mobs':[],'loot':[m1, m2]})['handoff_ready']
 # At 6.2s + 0.5s clear_since -> MUST hand off (timer never restarted!)
-eng.step({**base,'p':p_cane,'seq':4,'sim_t':6.2,'mobs':[],'loot':[m1, m2]})
-r_done = eng.step({**base,'p':p_cane,'seq':5,'sim_t':6.7,'mobs':[],'loot':[m1, m2]})
+eng.step({**base,'p':p_spear2,'seq':5,'sim_t':6.2,'mobs':[],'loot':[m1, m2]})
+r_done = eng.step({**base,'p':p_spear2,'seq':6,'sim_t':6.7,'mobs':[],'loot':[m1, m2]})
 assert r_done['handoff_ready'], f'Expected handoff after 6s without swap/walkout/flicker reset, got {r_done}'
 # Hidden item (can_see=False) at 5u MUST NOT hold handoff!
 eng2 = CombatLivePolicyEngine(CombatActorCritic(), device='cpu', deterministic=True)
@@ -4345,5 +4348,343 @@ TEST_RESULT = jsonenv.encode_compliant({loot = frames[1].loot})
     await mcpClient.close();
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Adapter 0.22.1 (#289) regressions: P1-2 legacy attack under neural backend, P1-3 throwing step_frame cancels job, P1-4 ambush/receipt cleanliness, P1-5 warm-up session immutability, P2 hz & weights_sha256', async t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  // 1) Lua sandbox: P1-2 (dst_attack legacy while backend="lua"), P1-3 (throwing step_frame cancels MCP job),
+  //    P1-4 (no stats leaked on failed Lua start + ambush disarms cleanly without suspending active walk),
+  //    P2 (modimport fallback setting DST_MCP_CombatLuaWeights without returning value).
+  const luaOut = runLuaSandbox(jsonSource, `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 50.0, 200.0
+local G
+local postinit, exchange_tick, crl_task, combat_update_fn = nil, nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local stop_calls, legacy_attack_calls = 0, 0
+local throw_step = false
+local weights_available = false
+local function noop() end
+
+local it_spear = {
+    GUID = 101, prefab = "spear", IsValid = function() return true end, HasTag = function() return false end,
+    GetDisplayName = function() return "Spear" end,
+    replica = {inventoryitem = {classified = {percentused = {value = function() return 90 end}}}},
+}
+local player_ent = {
+    GUID = 1001, prefab = "wilson", IsValid = function() return true end, HasTag = function() return false end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetDistanceSqToInst = function(_, o) local ox, _, oz = o.Transform:GetWorldPosition(); return ox*ox + oz*oz end,
+    GetPhysicsRadius = function() return 0.5 end, IsInLight = function() return true end, LightWatcher = {GetLightValue = function() return 1 end},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    GetDisplayName = function() return "Wilson" end,
+    components = {
+        playercontroller = {
+            IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false,
+            ClearActionHold = noop, RemoteStopAllControls = noop, RemoteStopWalking = function() stop_calls = stop_calls + 1 end,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+            DoAction = function(_, ba) if ba and ba.action and ba.action.id == "ATTACK" then legacy_attack_calls = legacy_attack_calls + 1 end end,
+        },
+        playeractionpicker = {
+            GetLeftClickActions = function(_, pos, tgt)
+                if tgt and tgt.prefab == "spider" then return {{action = G.ACTIONS.ATTACK, target = tgt, pos = pos}} end
+                return {}
+            end,
+            GetRightClickActions = function() return {} end,
+            SortActionList = function(_, acts, tgt)
+                local out = {}
+                for i, a in ipairs(acts or {}) do out[i] = {action = a, target = tgt} end
+                return out
+            end,
+        },
+    },
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1 end},
+        combat = {CanTarget = function() return true end, GetAttackRangeWithWeapon = function() return 3.0 end, InCooldown = function() return false end, MinAttackPeriod = function() return 0.4 end},
+        builder = {KnowsRecipe = function() return true end, CanBuild = function() return true end, CanLearn = function() return true end, IsBuildBuffered = function() return false end, HasIngredients = function() return true end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {
+            GetNumSlots = function() return 15 end, IsFull = function() return false end, GetActiveItem = function() return nil end,
+            GetEquips = function() return {hands = it_spear} end,
+            GetEquippedItem = function(_, s) return s == "hands" and it_spear or nil end,
+            GetItems = function() return {} end,
+        },
+    },
+}
+local spider_dead, spider_attacking = false, true
+local spider = {
+    GUID = 5001, prefab = "spider", IsValid = function() return true end, GetDisplayName = function() return "Spider" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) if tg == "isdead" then return spider_dead elseif tg == "attack" then return spider_attacking end return tg == "hostile" or tg == "monster" end,
+    Transform = {GetWorldPosition = function() return 2.2, 0, 0 end, GetRotation = function() return 180 end},
+    GetPhysicsRadius = function() return 0.5 end,
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    replica = {combat = {GetTarget = function() return player_ent end}},
+}
+local ents = {player_ent, spider}
+G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
+    math = math, table = table, string = string, tostring = tostring, type = type, json = jsonenv, FRAMES = 1/30,
+    require = function(n)
+        if n == "screens/redux/scrapbookdata" then return {} end
+        if n == "dst_mcp/combat_lua_runtime" or n == "dst_mcp/combat_lua_weights" then error("force modimport fallback") end
+        return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end
+    end,
+    GetStaticTime = function() return clock end, GetTimeRealSeconds = function() return clock end,
+    walltime = function() real_clock = real_clock + 0.001; return real_clock end,
+    Vector3 = function(x,y,z) return {x=x,y=y,z=z} end,
+    BufferedAction = function(d,t,a,i,p) return {doer=d,target=t,action=a,invobject=i,pos=p} end,
+    EQUIPSLOTS = {HANDS="hands",HEAD="head",BODY="body"}, CONTROL_ATTACK = 100,
+    RPC = {DirectWalking=1,StopWalking=2,LeftClick=3,RightClick=4,AttackButton=5,StopControl=9},
+    ACTIONS = {WALKTO={id="WALKTO",code=1},ATTACK={id="ATTACK",code=2},PICKUP={id="PICKUP",code=5}},
+    AllRecipes = {}, CanPrototypeRecipe = function() return false end, RoundBiasedUp = math.ceil,
+    Ents = {[1001]=player_ent,[5001]=spider}, ThePlayer = player_ent,
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end}, TheInput = {OnControl=noop,OnMouseButton=noop,OnRawKey=noop},
+    TheWorld = {HasTag = function() return false end, state = {cycles=1,time=0.2,phase="day",season="autumn"}, Map = {IsPassableAtPoint = function() return true end}},
+    TheSim = {
+        FindEntities = function() return ents end,
+        QueryServer = function(_, url, cb, _, body)
+            if url:find(":8766/exchange") then last_exchange_obs = jsonenv.decode(body); exchange_cb = cb
+            elseif url:find(":8769/act") then cb('{"ok":true,"active":true,"move":0,"verb":0}', true, 200) end
+        end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    SendRPCToServer = function(code, a1)
+        if code == 2 then stop_calls = stop_calls + 1
+        elseif code == 3 and a1 == 2 then legacy_attack_calls = legacy_attack_calls + 1
+        elseif code == 5 then legacy_attack_calls = legacy_attack_calls + 1 end
+    end,
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn = function(_, fn) combat_update_fn = fn end, RemoveOnUpdateFn = function() combat_update_fn = nil end}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif period < 0.105 and last_exchange_obs ~= nil then crl_task = fn end
+            return {Cancel = noop}
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+local modenv
+modenv = {
+    GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        if path:find("combat_lua_runtime") then
+            modenv.DST_MCP_CombatLua = {
+                create_engine = function(spec)
+                    return {
+                        reset = noop,
+                        step_frame = function()
+                            if throw_step then error("boom_step") end
+                            return {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0, latency_ms = 1.0}
+                        end,
+                        info = {
+                            arch_variant = "cross_attn_lr_gru", actor_params = 89800,
+                            weights_sha256 = spec.weights_sha256, policy_hz = spec.policy_hz, load_ms = 12.0,
+                            obs_schema_version = spec.obs_schema_version, obs_schema_hash = spec.obs_schema_hash,
+                            engine_fingerprint = spec.engine_fingerprint,
+                        },
+                    }
+                end,
+            }
+            return nil -- Build 768999 modimport discards return values!
+        elseif path:find("combat_lua_weights") then
+            if not weights_available then error("missing weights") end
+            modenv.DST_MCP_CombatLuaWeights = {
+                obs_schema_version = "combat_v2",
+                obs_schema_hash = "0xe083e85c872fc41c",
+                engine_fingerprint = "0x6cb3fee76282b657",
+                weights_sha256 = string.rep("b", 64),
+                policy_hz = 15,
+            }
+            return nil -- Build 768999 modimport discards return values!
+        end
+        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        assert(load(src, "@" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+-- A) P1-4: Missing Lua weights + armed ambush while Wilson has an active move_to -> check_ambush MUST disarm ambush_armed=false WITHOUT calling stop_player!
+exchange_tick()
+assert(not last_exchange_obs.observation.observation_failed, "observe failed: " .. tostring(last_exchange_obs.observation.last_error))
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "mv-1", intent = "run"},
+    command = {id = "mv-1", owner_id = "mv-1", verb = "move_to", args = {x = 10, z = 0}},
+    combat_mode = {active = false, backend = "lua", ambush_armed = true},
+}), true, 200)
+local stops_before_ambush = stop_calls
+if combat_update_fn then combat_update_fn() end
+local stops_after_ambush = stop_calls
+exchange_tick()
+local ambush_disarmed_snap = last_exchange_obs.observation.combat_rl
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    command = {id = "st-0", verb = "stop", args = {}},
+}), true, 200)
+
+-- B) P1-4 receipt cleanliness: run a quick RL encounter (steps > 0), then fail Lua start -> cancelled receipt MUST NOT leak prior steps/kills!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "engage_target", target_ids = {"5001"}, url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "prev-rl"},
+}), true, 200)
+crl_task(); crl_task()
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "lua", mode = "engage_target", target_ids = {"5001"}, activation_id = "fail-lua-1"},
+}), true, 200)
+exchange_tick()
+local failed_lua_receipt = last_exchange_obs.observation.combat_rl.last_receipt
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- C) P1-2: Explicit dst_attack(backend="legacy") while persistent backend="lua" MUST dispatch combat:update() (no stall!)
+spider_attacking = false
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "leg-1", intent = "run"},
+    command = {id = "leg-1", owner_id = "leg-1", verb = "attack", args = {target_id = "5001", backend = "legacy"}},
+}), true, 200)
+local atk_before_update = legacy_attack_calls
+clock = clock + 0.2
+if combat_update_fn then combat_update_fn() end
+local atk_after_update = legacy_attack_calls
+exchange_tick()
+local leg_enc = last_exchange_obs.observation.local_control and last_exchange_obs.observation.local_control.encounter
+local leg_results = last_exchange_obs.results
+local leg_err = last_exchange_obs.observation.last_error
+-- Cancel legacy job cleanly
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    command = {id = "st-1", verb = "stop", args = {}},
+}), true, 200)
+
+-- D) P2 modimport fallback + P1-3 throwing step_frame cancels active MCP job cleanly instead of hanging!
+weights_available = true
+throw_step = true
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "lua-job-1", intent = "run"},
+    command = {id = "lua-job-1", owner_id = "lua-job-1", verb = "attack", args = {target_id = "5001", backend = "lua"}},
+}), true, 200)
+crl_task()
+exchange_tick()
+local after_throw_obs = last_exchange_obs
+
+TEST_RESULT = jsonenv.encode_compliant({
+    stops_before_ambush = stops_before_ambush,
+    stops_after_ambush = stops_after_ambush,
+    ambush_armed_after_fail = ambush_disarmed_snap.ambush_armed,
+    failed_lua_receipt = failed_lua_receipt,
+    atk_before_update = atk_before_update,
+    atk_after_update = atk_after_update,
+    leg_enc_active = leg_enc and leg_enc.active or false,
+    leg_enc_attempts = leg_enc and leg_enc.attempts or 0,
+    leg_results = leg_results,
+    leg_err = leg_err,
+    after_throw_active = after_throw_obs.observation.combat_rl.active,
+    after_throw_receipt = after_throw_obs.observation.combat_rl.last_receipt,
+    after_throw_results = after_throw_obs.results,
+    modimport_lua_ready = after_throw_obs.observation.combat_rl.lua.ready,
+})
+`);
+  assert.equal(luaOut.stops_after_ambush, luaOut.stops_before_ambush, 'P1-4: failed Lua ambush MUST NOT call stop_player / suspend active move');
+  assert.equal(luaOut.ambush_armed_after_fail, false, 'P1-4: failed Lua ambush MUST disarm ambush_armed=false');
+  assert.equal(luaOut.failed_lua_receipt.outcome, 'cancelled');
+  assert.equal(luaOut.failed_lua_receipt.steps, 0, 'P1-4: failed Lua start receipt must reset prior encounter steps=0');
+  assert.equal(luaOut.failed_lua_receipt.rtt.samples, 0, 'P1-4: failed Lua start receipt must reset prior encounter rtt.samples=0');
+  assert.equal(luaOut.leg_enc_active, true, `P1-2: dst_attack(backend="legacy") under persistent backend="lua" must activate combat.encounter (err=${luaOut.leg_err}, results=${JSON.stringify(luaOut.leg_results)})`);
+  assert.ok(luaOut.atk_after_update > 0 || luaOut.atk_before_update > 0 || luaOut.leg_enc_attempts > 0, `P1-2: dst_attack(backend="legacy") under persistent backend="lua" must run combat:update() and dispatch attacks (atk=${luaOut.atk_after_update}, attempts=${luaOut.leg_enc_attempts})`);
+  assert.equal(luaOut.modimport_lua_ready, true, 'P2: Build 768999 modimport fallback setting DST_MCP_CombatLuaWeights (returning nil) must load cleanly');
+  assert.equal(luaOut.after_throw_active, false, 'P1-3: throwing step_frame must terminate encounter immediately');
+  assert.equal(luaOut.after_throw_receipt.outcome, 'cancelled');
+  assert.match(luaOut.after_throw_receipt.handoff_reason, /combat_lua_step_failed/);
+  const cancelledJob = luaOut.after_throw_results.find(r => r.id === 'lua-job-1');
+  assert.ok(cancelledJob && cancelledJob.status === 'cancelled', `P1-3: throwing step_frame must cancel MCP job immediately, got ${JSON.stringify(cancelledJob)}`);
+
+  // 2) P2: verifyLuaPolicy rejects mismatched expectedWeightsSha256 + GameBridge.armCombatBackend updates hz 10 -> 15 on tasks/play transition!
+  const goodLuaInfo = {
+    ready: true, obs_schema_version: 'combat_v2', obs_schema_hash: '0xe083e85c872fc41c',
+    engine_fingerprint: '0x6cb3fee76282b657', weights_sha256: 'a'.repeat(64), policy_hz: 15,
+  };
+  await assert.rejects(() => verifyLuaPolicy(goodLuaInfo, {
+    expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0x6cb3fee76282b657' },
+    expectedWeightsSha256: 'b'.repeat(64),
+  }), /weights_sha256/);
+
+  const hzBridge = new GameBridge();
+  hzBridge.exchange({
+    session: 's-hz', seq: 1, lifecycle: 'in_game',
+    observation: {
+      lifecycle: 'in_game', world: { shard: 'surface', day: 1, phase: 'day', world_id: 'w1' },
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150, max: 150 }, hunger: { current: 150, max: 150 }, sanity: { current: 200, max: 200 }, controls_enabled: true, movement_prediction: false, in_light: true, busy: false },
+      inventory: { items: [], counts: {}, equipped: {}, free_slots: 15 }, targets: [], mobs: [], threats: [],
+    },
+    results: [],
+  });
+  hzBridge.setCombatMode({ active: false, combat_backend: 'rl', hz: 10 });
+  assert.equal(hzBridge.combatMode.hz, 10);
+  hzBridge.tasks.start({ type: 'survive', until_day: 2 }, 60, { combat_backend: 'lua' });
+  assert.equal(hzBridge.combatMode.backend, 'lua');
+  assert.equal(hzBridge.combatMode.hz, 15, 'P2: tasks.start switching rl -> lua must default combatMode.hz to 15');
+  hzBridge.tasks.cancel();
+  hzBridge.armCombatBackend('rl', { ambushArmed: false });
+  assert.equal(hzBridge.combatMode.hz, 10, 'P2: armCombatBackend switching lua -> rl must default combatMode.hz to 10');
+
+  // 3) P1-5: CombatTrial Lua warm-up MUST reject a client session change before calling trial_spawn!
+  const rootWarm = await mkdtemp(join(tmpdir(), 'dst-lua-warm-'));
+  try {
+    const runtimeBuild = await computeRuntimeBuild();
+    let spawnCalled = false;
+    let obsCount = 0;
+    const warmServer = new EventEmitter();
+    warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
+    const baseObs = {
+      lifecycle: 'in_game', adapter: { version: '0.22.1' },
+      world: { day: 1, phase: 'day', shard: 'surface' },
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
+      mobs: [], targets: [], threats: [],
+      combat_rl: { active: false, backend: 'legacy', lua: { ready: false } },
+    };
+    const warmClient = {
+      callTool: async ({ name }) => {
+        if (name === 'dst_observe') {
+          obsCount += 1;
+          const session = obsCount === 1 ? 's-initial' : 's-changed';
+          return {
+            isError: false,
+            structuredContent: {
+              connected: true, session, lifecycle: 'in_game', runtime_build: runtimeBuild,
+              observation: obsCount === 1 ? baseObs : { ...baseObs, combat_rl: { active: false, backend: 'lua', lua: goodLuaInfo } },
+            },
+          };
+        }
+        return { isError: false, structuredContent: { active: false, backend: 'lua' } };
+      },
+    };
+    const warmTrial = new CombatTrial({
+      manifest: { storage_root: rootWarm, run_id: 'warm-sess', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: warmServer, client: warmClient, onProgress: () => {},
+    });
+    await assert.rejects(
+      () => warmTrial.attempt('spider', 0, { backend: 'lua', timeoutMs: 5_000 }),
+      /session|interrupt/i,
+      'P1-5: Lua warm-up must interrupt/reject when client session changes before trial_spawn',
+    );
+    assert.equal(spawnCalled, false, 'P1-5: trial_spawn must NEVER be called after session change during Lua warm-up');
+  } finally {
+    await rm(rootWarm, { recursive: true, force: true });
   }
 });

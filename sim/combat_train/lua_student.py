@@ -17,6 +17,7 @@ client-side inference inside DST (`mod/scripts/dst_mcp/combat_lua_runtime.lua`) 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import math
 import time
 from dataclasses import dataclass
@@ -674,6 +675,7 @@ class DistillConfig:
     policy_hz: int = 15  # 15 Hz (40-60ms pure-Lua RTT) or 10 Hz (200+-40ms HTTP RTT)
     stage: int = 3
     num_envs: int = 64
+    num_threads: int = 8
     rollout_steps: int = 64
     iters: int = 200
     qat_warmup_iters: int = 40
@@ -704,16 +706,20 @@ class DistillConfig:
             rtt_max = 290.0 if self.rtt_max_ms is None else float(self.rtt_max_ms)
         else:
             raise ValueError(f"Unsupported policy_hz={self.policy_hz}; expected 10 or 15")
-        return CombatSimConfig(
-            stage=int(self.stage),
-            split="train",
-            auto_reset=True,
-            randomize=True,
-            rtt_mean_ms=rtt_mean,
-            rtt_jitter_ms=rtt_jit,
-            rtt_min_ms=rtt_min,
-            rtt_max_ms=rtt_max,
-        )
+        kw: dict[str, Any] = {
+            "stage": int(self.stage),
+            "split": "train",
+            "auto_reset": True,
+            "randomize": True,
+            "rtt_mean_ms": rtt_mean,
+            "rtt_jitter_ms": rtt_jit,
+            "rtt_min_ms": rtt_min,
+            "rtt_max_ms": rtt_max,
+        }
+        # Wire `ticks_per_step` automatically once `CombatSimConfig` exposes it (post-rev 11).
+        if any(f.name == "ticks_per_step" for f in dataclasses.fields(CombatSimConfig)):
+            kw["ticks_per_step"] = 2 if self.policy_hz == 15 else 3
+        return CombatSimConfig(**kw)
 
 
 def distill_step_on_batch(
@@ -792,12 +798,17 @@ def distill_lua_student(
     optimizer = make_adam_fast(student.parameters(), lr=cfg.lr, device=dev)
 
     sim_cfg = cfg.resolved_sim_config()
-    env = CombatVecEnv(num_envs=cfg.num_envs, config=sim_cfg, seed=cfg.seed)
+    env = CombatVecEnv(
+        num_envs=cfg.num_envs,
+        num_threads=cfg.num_threads,
+        config=sim_cfg,
+    )
     rng = np.random.default_rng(cfg.seed)
     history: list[dict[str, float]] = []
 
     try:
-        obs_np, mm_np, vm_np = env.reset()
+        reset_seeds = np.arange(cfg.seed, cfg.seed + cfg.num_envs, dtype=np.uint64)
+        obs_np, mm_np, vm_np = env.reset(reset_seeds)
         t_h = teacher.init_hidden(cfg.num_envs, dev)
         s_h = student.init_hidden(cfg.num_envs, dev)
         prev_dones_np = np.zeros((cfg.num_envs,), dtype=np.float32)
@@ -856,7 +867,7 @@ def distill_lua_student(
                     act_m = torch.where(us_t, s_m_act, t_m_act).cpu().numpy().astype(np.uint8)
                     act_v = torch.where(us_t, s_v_act, t_v_act).cpu().numpy().astype(np.uint8)
 
-                    obs_np, mm_np, vm_np, _, dones_np, _ = env.step(act_m, act_v)
+                    obs_np, mm_np, vm_np, _, dones_np, _ = env.step(act_m, act_v, collect_infos=False)
                     prev_dones_np = dones_np.astype(np.float32)
 
             metrics, _ = distill_step_on_batch(
@@ -885,6 +896,7 @@ def distill_lua_student(
     summary = {
         "arch_variant": student.arch_variant,
         "policy_hz": cfg.policy_hz,
+        "sim_ticks_per_step": int(getattr(sim_cfg, "ticks_per_step", 3) or 3),
         "rtt_range_ms": [sim_cfg.rtt_min_ms, sim_cfg.rtt_max_ms],
         "actor_params": student.actor_param_count(),
         "fake_int8": student.is_fake_int8(),
@@ -906,6 +918,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--hz", type=int, choices=(10, 15), default=15)
     parser.add_argument("--stage", type=int, default=3)
     parser.add_argument("--envs", type=int, default=64)
+    parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument("--qat-warmup", type=int, default=40)
@@ -921,6 +934,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         policy_hz=args.hz,
         stage=args.stage,
         num_envs=args.envs,
+        num_threads=args.threads,
         rollout_steps=args.steps,
         iters=args.iters,
         qat_warmup_iters=args.qat_warmup,

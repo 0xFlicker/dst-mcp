@@ -459,6 +459,17 @@ class CombatLivePolicyEngine:
             if isinstance(item_r, dict) and item_r.get("prefab"):
                 pr_k = str(item_r["prefab"]).lower()
                 cur_inv_counts[pr_k] = cur_inv_counts.get(pr_k, 0) + int(item_r.get("count", 1) or 1)
+        cur_eq = (
+            str(p.get("hands")).lower() if p.get("hands") else None,
+            str(p.get("head")).lower() if p.get("head") else None,
+            str(p.get("body")).lower() if p.get("body") else None,
+        )
+        # P1-1 (#289): Add equipped prefabs (+1) to inv.items BEFORE merging ownership-inclusive
+        # summary counters (spear_cnt/axe_cnt/footballhat_cnt/etc.) so cane<->spear swaps stay
+        # strictly count-invariant without double-counting equipped gear!
+        for eq_pr in cur_eq:
+            if eq_pr:
+                cur_inv_counts[eq_pr] = cur_inv_counts.get(eq_pr, 0) + 1
         for ck, pref_k in (
             ("meat_cnt", "meat"), ("skin_cnt", "pigskin"), ("grass_cnt", "cutgrass"),
             ("twigs_cnt", "twigs"), ("log_cnt", "log"), ("flint_cnt", "flint"),
@@ -469,15 +480,6 @@ class CombatLivePolicyEngine:
         ):
             if inv_raw.get(ck) is not None:
                 cur_inv_counts[pref_k] = max(cur_inv_counts.get(pref_k, 0), int(inv_raw.get(ck) or 0))
-        cur_eq = (
-            str(p.get("hands")).lower() if p.get("hands") else None,
-            str(p.get("head")).lower() if p.get("head") else None,
-            str(p.get("body")).lower() if p.get("body") else None,
-        )
-        # Include equipped prefabs in owned counts so cane<->spear swaps keep total owned counts invariant!
-        for eq_pr in cur_eq:
-            if eq_pr:
-                cur_inv_counts[eq_pr] = cur_inv_counts.get(eq_pr, 0) + 1
         dead_ids_now = {
             str(m.get("id"))
             for m in (frame.get("mobs") or [])
@@ -492,8 +494,6 @@ class CombatLivePolicyEngine:
         confirmed_progress = False
         if self.loot_hold_prev_inv_counts is not None:
             if any(v > self.loot_hold_prev_inv_counts.get(k, 0) for k, v in cur_inv_counts.items()):
-                confirmed_progress = True
-            elif any(self.loot_hold_prev_eq[i] is None and cur_eq[i] is not None for i in range(3)):
                 confirmed_progress = True
             elif bool(new_dead) or cur_kills > self.loot_hold_prev_kills:
                 confirmed_progress = True

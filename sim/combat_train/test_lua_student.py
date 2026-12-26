@@ -40,10 +40,12 @@ from . import (
     VERB_NAMES,
 )
 from .dataset import CombatFrameObsTracker
-from .export_lua import export_student_to_lua
+from .env import default_arena_bank_path, default_combat_lib_path
+from .export_lua import MAX_EXPORT_RAY_CONV_CH, export_student_to_lua
 from .lua_student import (
     CombatLuaStudent,
     DistillConfig,
+    distill_lua_student,
     distill_step_on_batch,
     load_lua_student_checkpoint,
     save_lua_student_checkpoint,
@@ -441,6 +443,40 @@ class TestCombatLuaStudent(unittest.TestCase):
             )
         self.assertLess(m_last["loss"], m0["loss"])
 
+    def test_distill_lua_student_online_cpu_smoke(self) -> None:
+        """Smoke-test real online `distill_lua_student()` -> `CombatVecEnv` path on CPU only."""
+        if not default_combat_lib_path().is_file() or not default_arena_bank_path("train").is_file():
+            self.skipTest("Compiled Rust dst_combat_sim DLL or train.bin arena bank not present")
+
+        torch.manual_seed(77)
+        teacher = CombatActorCritic(d_model=32, hidden_dim=64, num_heads=4, num_attn_layers=1).eval()
+        student = CombatLuaStudent(arch_variant="cross_attn_lr_gru")
+        cfg = DistillConfig(
+            arch_variant="cross_attn_lr_gru",
+            policy_hz=15,
+            stage=1,
+            num_envs=4,
+            num_threads=2,
+            rollout_steps=8,
+            iters=1,
+            qat_warmup_iters=0,
+            lr=1e-3,
+            seed=42,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "online_student.pt"
+            summary = distill_lua_student(teacher, student, cfg, out_ckpt=ckpt, device="cpu")
+            self.assertEqual(summary["iters"], 1)
+            self.assertEqual(summary["arch_variant"], "cross_attn_lr_gru")
+            self.assertTrue(summary["fake_int8"])
+            self.assertIn(summary["sim_ticks_per_step"], (2, 3))
+            self.assertTrue(math.isfinite(summary["final_metrics"]["loss"]))
+            self.assertTrue(ckpt.is_file())
+            loaded, meta = load_lua_student_checkpoint(ckpt)
+            self.assertEqual(loaded.arch_variant, "cross_attn_lr_gru")
+            self.assertTrue(loaded.is_fake_int8())
+            self.assertEqual(meta["iters"], 1)
+
     def test_export_lua_sizes_and_headers(self) -> None:
         torch.manual_seed(101)
         rt_bytes = LUA_RUNTIME_PATH.read_bytes()
@@ -453,12 +489,56 @@ class TestCombatLuaStudent(unittest.TestCase):
                 self.assertEqual(info["obs_schema_version"], OBS_SCHEMA_VERSION)
                 self.assertEqual(info["obs_schema_hash"], f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}")
                 self.assertEqual(info["engine_fingerprint"], f"0x{EXPECTED_ENGINE_FINGERPRINT:016x}")
+                lua_text = out_lua.read_text(encoding="utf-8")
+                self.assertIn("DST_MCP_CombatLuaWeights = _M", lua_text)
+                self.assertIn("return _M", lua_text)
                 # Check combined weights + runtime zip is strictly < 200 KB!
                 zbuf = io.BytesIO()
                 with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
                     zf.writestr(out_lua.name, out_lua.read_bytes())
                     zf.writestr("combat_lua_runtime.lua", rt_bytes)
                 self.assertLess(zbuf.tell(), 200 * 1024, f"{variant} zip bundle exceeds 200 KB")
+
+            # Verify weights_sha256 covers scales, biases, LayerNorms, and scalars (not just raw int8 bytes!)
+            m_hash = CombatLuaStudent(arch_variant="cross_attn_lr_gru")
+            base_info = export_student_to_lua(m_hash, Path(td) / "h0.lua", policy_hz=15)
+            with torch.no_grad():
+                m_hash.move_head.bias[0] += 0.25
+            bias_info = export_student_to_lua(m_hash, Path(td) / "h1.lua", policy_hz=15)
+            self.assertNotEqual(base_info["weights_sha256"], bias_info["weights_sha256"])
+            with torch.no_grad():
+                m_hash.ego_ln.weight[0] += 0.1
+            ln_info = export_student_to_lua(m_hash, Path(td) / "h2.lua", policy_hz=15)
+            self.assertNotEqual(bias_info["weights_sha256"], ln_info["weights_sha256"])
+            with torch.no_grad():
+                m_hash.ptr_bias.fill_(0.5)
+            sc_info = export_student_to_lua(m_hash, Path(td) / "h3.lua", policy_hz=15)
+            self.assertNotEqual(ln_info["weights_sha256"], sc_info["weights_sha256"])
+
+            # Verify finiteness guards reject NaN / Inf in weights, biases, norms, and scalars
+            for bad_val in (float("nan"), float("inf")):
+                m_bad = CombatLuaStudent(arch_variant="cross_attn_lr_gru")
+                with torch.no_grad():
+                    m_bad.move_head.weight[0, 0] = bad_val
+                with self.assertRaises(ValueError):
+                    export_student_to_lua(m_bad, Path(td) / "bad_w.lua", policy_hz=15)
+
+                m_bad_b = CombatLuaStudent(arch_variant="cross_attn_lr_gru")
+                with torch.no_grad():
+                    m_bad_b.ego_ln.bias[0] = bad_val
+                with self.assertRaises(ValueError):
+                    export_student_to_lua(m_bad_b, Path(td) / "bad_ln.lua", policy_hz=15)
+
+                m_bad_s = CombatLuaStudent(arch_variant="cross_attn_lr_gru")
+                with torch.no_grad():
+                    m_bad_s.ptr_bias.fill_(bad_val)
+                with self.assertRaises(ValueError):
+                    export_student_to_lua(m_bad_s, Path(td) / "bad_s.lua", policy_hz=15)
+
+            # Verify ray_conv_ch > MAX_EXPORT_RAY_CONV_CH is rejected before emitting invalid Lua 5.1 locals
+            m_wide_ray = CombatLuaStudent(arch_variant="cross_attn_lr_gru", ray_conv_ch=MAX_EXPORT_RAY_CONV_CH + 1)
+            with self.assertRaises(ValueError):
+                export_student_to_lua(m_wide_ray, Path(td) / "bad_ray.lua", policy_hz=15)
 
     def test_lua_encoder_and_int8_rk_runtime_1to1_parity(self) -> None:
         """Execute `mod/scripts/dst_mcp/combat_lua_runtime.lua` in a strict DST-mod restricted sandbox
@@ -599,12 +679,123 @@ local mod_env = {{ GLOBAL = restricted_G }}
 local rt_mod = assert(load(RUNTIME_SRC, "@combat_lua_runtime.lua", "t", mod_env))()
 assert(mod_env.DST_MCP_CombatLua == rt_mod, "modimport global DST_MCP_CombatLua missing")
 
-local ds_spec = assert(load(DS_WEIGHTS_SRC, "@deepsets.lua", "t", {{}}))()
-local xa_spec = assert(load(XA_WEIGHTS_SRC, "@crossattn.lua", "t", {{}}))()
+local ds_env = {{}}
+local ds_spec = assert(load(DS_WEIGHTS_SRC, "@deepsets.lua", "t", ds_env))()
+assert(ds_env.DST_MCP_CombatLuaWeights == ds_spec, "modimport global DST_MCP_CombatLuaWeights missing")
+local xa_env = {{}}
+local xa_spec = assert(load(XA_WEIGHTS_SRC, "@crossattn.lua", "t", xa_env))()
+assert(xa_env.DST_MCP_CombatLuaWeights == xa_spec, "modimport global DST_MCP_CombatLuaWeights missing (xa)")
 
 local enc = rt_mod.create_encoder(restricted_G)
 local ds_eng = rt_mod.create_engine(ds_spec, restricted_G)
 local xa_eng = rt_mod.create_engine(xa_spec, restricted_G)
+
+-- Check upvalue counts strictly <= 40 (stock Lua 5.1 hard cap is 60!)
+local lines = {{}}
+local function record_nups(label, fn)
+  local nups = debug.getinfo(fn, "u").nups
+  lines[#lines+1] = string.format("NUPS %s %d", label, nups)
+end
+record_nups("ds_policy_step", ds_eng.policy.step)
+record_nups("ds_policy_reset", ds_eng.policy.reset)
+record_nups("xa_policy_step", xa_eng.policy.step)
+record_nups("xa_policy_reset", xa_eng.policy.reset)
+record_nups("enc_extract_frame", enc.extract_frame)
+record_nups("enc_observe_rpcs", enc.observe_rpcs)
+record_nups("ds_step_frame", ds_eng.step_frame)
+record_nups("xa_step_frame", xa_eng.step_frame)
+
+-- Verify runtime lock enforcement: obs_schema_hash, engine_fingerprint, and qweight_bytes
+local function clone_shallow(tbl)
+  local c = {{}}
+  for k, v in pairs(tbl) do c[k] = v end
+  return c
+end
+do
+  local bad_s = clone_shallow(ds_spec); bad_s.obs_schema_hash = "0x0000000000000000"
+  local ok = pcall(rt_mod.load, bad_s, restricted_G)
+  assert(not ok, "must reject obs_schema_hash mismatch")
+
+  local bad_fp = clone_shallow(ds_spec); bad_fp.engine_fingerprint = "0x0000000000000000"
+  local ok_fp = pcall(rt_mod.load, bad_fp, restricted_G)
+  assert(not ok_fp, "must reject engine_fingerprint mismatch by default")
+  local ok_fp_allow = pcall(rt_mod.load, bad_fp, restricted_G, {{ allow_engine_fingerprint_mismatch = true }})
+  assert(ok_fp_allow, "allow_engine_fingerprint_mismatch opt should override")
+
+  local bad_qb = clone_shallow(ds_spec); bad_qb.qweight_bytes = ds_spec.qweight_bytes + 1
+  local ok_qb = pcall(rt_mod.load, bad_qb, restricted_G)
+  assert(not ok_qb, "must reject qweight_bytes mismatch")
+
+  -- Verify stock Lua 5.1 reader-only load(fn, chunkname) fallback when loadstring is absent!
+  local lua51_load_only_G = clone_shallow(restricted_G)
+  lua51_load_only_G.loadstring = nil
+  lua51_load_only_G.load = function(reader, chunkname)
+    if type(reader) ~= "function" then error("Lua 5.1 load requires reader function") end
+    return load(reader, chunkname)
+  end
+  local pol_51 = rt_mod.load(xa_spec, lua51_load_only_G)
+  assert(pol_51 and pol_51.step, "Lua 5.1 reader-only load fallback failed")
+end
+
+-- Dedicated P2 encoder checks: hazard kind_id=13->loot(0), ground trailmix pig-edible, invisible Pan Flute, round_half_even
+do
+  local e2 = rt_mod.create_encoder(restricted_G)
+  local r_p2a = e2.extract_frame({{
+    sim_t = 1.0, lc = "in_game",
+    world = {{ shard = "surface", phase = "day" }},
+    goal = {{ mode = "engage_target", allow_panflute = true, loot_mode = "wanted" }},
+    p = {{
+      x = 0.0, z = 0.0, hp = 150.0, hun = 150.0, san = 150.0, rot = 0.0,
+      hands = "axe", hands_pct = 0.025, -- 100 * 0.025 = 2.5 -> ties-to-even = 2 hits -> 2/50 = 0.04
+      inv = {{ panflute_uses = 3, free_slots = 4 }},
+    }},
+    mobs = {{
+      {{ id = "pig1", prefab = "pigman", x = 4.0, z = 0.0, targeting = false, hostile = false }},
+    }},
+    hazards = {{
+      {{ id = "hz13", prefab = "footballhat", kind_id = 13, x = 2.0, z = 0.0 }},
+    }},
+    loot = {{
+      {{ id = "tm1", prefab = "trailmix", x = 3.5, z = 0.0 }},
+    }},
+  }})
+  assert(math.abs(r_p2a.obs[33] - 0.04) < 1e-6, "round_half_even(2.5) expected 2 -> 0.04, got " .. tostring(r_p2a.obs[33]))
+  local saw_hz13_gear, saw_tm_contested = false, false
+  for k = 1, 8 do
+    local b = 788 + (k - 1) * 12
+    if r_p2a.loot_guids[k] == "hz13" then
+      assert(r_p2a.obs[b + 2] == 0, "hazard kind_id=13 routed to loot must have kind_id=0 (DROPPED_GEAR), got " .. tostring(r_p2a.obs[b + 2]))
+      saw_hz13_gear = true
+    elseif r_p2a.loot_guids[k] == "tm1" then
+      assert(r_p2a.obs[b + 10] == 1.0, "ground trailmix must be edible_by_mobs=1")
+      assert(r_p2a.obs[b + 9] == 1.0, "ground trailmix near unaggroed pigman must be contested_by_mob=1")
+      saw_tm_contested = true
+    end
+  end
+  assert(saw_hz13_gear, "hazard kind_id=13 was not routed to loot_tokens")
+  assert(saw_tm_contested, "ground trailmix missing from loot_tokens")
+
+  -- Invisible mob must NOT unlock Pan Flute; visible spider at same coords MUST unlock Pan Flute + check round_half_even(3.5)=4
+  local r_p2b = e2.extract_frame({{
+    sim_t = 2.0, lc = "in_game",
+    world = {{ shard = "surface", phase = "day" }},
+    goal = {{ mode = "engage_target", allow_panflute = true }},
+    p = {{ x = 0.0, z = 0.0, hp = 150.0, hun = 150.0, san = 150.0, hands = "axe", hands_pct = 0.035, inv = {{ panflute_uses = 3 }} }},
+    mobs = {{ {{ id = "inv1", prefab = "spider", x = 3.0, z = 0.0, targeting = true, hostile = true, invisible = true }} }},
+    hazards = {{}}, loot = {{}},
+  }})
+  assert(math.abs(r_p2b.obs[33] - 0.08) < 1e-6, "round_half_even(3.5) expected 4 -> 0.08, got " .. tostring(r_p2b.obs[33]))
+  assert(r_p2b.verb_mask[17] == 0, "invisible mob must not unlock Pan Flute")
+  local r_p2c = e2.extract_frame({{
+    sim_t = 3.0, lc = "in_game",
+    world = {{ shard = "surface", phase = "day" }},
+    goal = {{ mode = "engage_target", allow_panflute = true }},
+    p = {{ x = 0.0, z = 0.0, hp = 150.0, hun = 150.0, san = 150.0, hands = "axe", hands_pct = 0.035, inv = {{ panflute_uses = 3 }} }},
+    mobs = {{ {{ id = "vis1", prefab = "spider", x = 3.0, z = 0.0, targeting = true, hostile = true, invisible = false }} }},
+    hazards = {{}}, loot = {{}},
+  }})
+  assert(r_p2c.verb_mask[17] == 1, "visible spider within 15u must unlock Pan Flute")
+end
 
 local function csv_nums(arr, n)
   local parts = {{}}
@@ -618,7 +809,6 @@ local function csv_strs(arr, n)
 end
 
 local last_px, last_pz = 0.0, 0.0
-local lines = {{}}
 for i = 1, #FRAMES do
   local fr = FRAMES[i]
   local t_cur = tonumber(fr.sim_t) or 0.0
@@ -680,9 +870,13 @@ lua.lua_close(L);
             enc_sg: dict[int, list[str | None]] = {}
             enc_lg: dict[int, list[str | None]] = {}
             eng_res: dict[tuple[str, int], dict[str, Any]] = {}
+            nups_map: dict[str, int] = {}
 
             for line in proc.stdout.splitlines():
-                if line.startswith("ENC_OBS "):
+                if line.startswith("NUPS "):
+                    _, label, n_s = line.split(" ", 2)
+                    nups_map[label] = int(n_s)
+                elif line.startswith("ENC_OBS "):
                     _, idx_s, csv = line.split(" ", 2)
                     enc_obs[int(idx_s) - 1] = np.array([float(x) for x in csv.split(",")], dtype=np.float64)
                 elif line.startswith("ENC_MM "):
@@ -720,6 +914,14 @@ lua.lua_close(L);
                     eng_res.setdefault((var, int(idx_s) - 1), {})["verb_logits"] = np.array(
                         [float(x) for x in csv.split(",")], dtype=np.float64
                     )
+
+            self.assertGreaterEqual(len(nups_map), 8)
+            for label, nups in nups_map.items():
+                self.assertLessEqual(
+                    nups,
+                    40,
+                    f"Lua 5.1 upvalue budget exceeded on {label}: nups={nups} > 40 (stock Lua 5.1 hard cap=60)",
+                )
 
             for i, py_res in enumerate(py_enc_results):
                 # 1:1 obs[948] check

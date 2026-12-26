@@ -331,6 +331,24 @@ export class GameBridge {
     this.trace({ event: 'combat_mode', combat_mode: this.combatMode, ...(reason ? { reason } : {}) });
   }
 
+  armCombatBackend(backend, { ambushArmed = true, hz } = {}) {
+    if (!['rl', 'lua', 'legacy'].includes(backend)) {
+      throw new Error(`Unsupported combat_backend: ${backend}`);
+    }
+    const isNeural = backend === 'rl' || backend === 'lua';
+    const defaultHz = backend === 'lua' ? 15 : 10;
+    const backendChanged = backend !== this.combatMode.backend;
+    const cleanHz = Math.min(20, Math.max(5, Math.round(hz ?? (backendChanged ? defaultHz : (this.combatMode.hz ?? defaultHz)))));
+    this.combatMode = {
+      ...this.combatMode,
+      backend,
+      ambush_armed: isNeural ? Boolean(ambushArmed) : false,
+      hz: cleanHz,
+    };
+    this.trace({ event: 'combat_mode', combat_mode: this.combatMode });
+    return this.combatModePayload();
+  }
+
   setCombatMode({
     active,
     mode,
