@@ -544,20 +544,26 @@ export class CombatTrial {
         }
         if (!state.connected || state.lifecycle !== 'in_game') throw new Error('Usable client telemetry was lost during the scored trial.');
         if (state.observation.player?.movement_prediction !== false) throw Error('Lag Compensation changed during the trial.');
-        if (backend === 'rl' && scenario !== 'frankenpig_house') {
+        if (backend === 'rl') {
           if (pair) pair.observe(state.observation, combatTrace(state.observation));
           const crl = state.observation.combat_rl;
           for (const mob of state.observation.mobs ?? []) {
-            if (mob.dead && mob.target_id != null && prefabs.includes(mob.prefab) && !priorCorpses.has(String(mob.target_id))) {
-              visibleDeaths.set(String(mob.target_id), { target_id: mob.target_id, prefab: mob.prefab });
+            if (mob.dead && mob.target_id != null && prefabs.includes(mob.prefab) && !priorCorpses.has(String(mob.target_id))
+              && (scenario !== 'frankenpig_house' || isFrankenPig(mob))) {
+              visibleDeaths.set(String(mob.target_id), { target_id: mob.target_id, prefab: mob.prefab, ...(mob.frankenpig ? { frankenpig: true } : {}) });
             }
           }
           if (action) {
             if (terminal.has(result?.action?.status)) {
               actions.push(result.action);
               action = null;
+              if (result.action.result?.action === 'HAMMER' && result.action.result.depleted) houseFinishedAt = Date.now();
               this.interrupt(detectTrialInterruption({ state, expectedSession: before.session, ownerIds, action: result.action }));
               if (this.interruption) break;
+              if (result.action.status !== 'succeeded') {
+                failure = result.action.error ?? result.action.status;
+                break;
+              }
             }
             await sleep(100);
             continue;
@@ -581,6 +587,30 @@ export class CombatTrial {
             }
             const phase = crl?.active ? `combat_rl:${crl.mode ?? 'active'}` : 'combat_rl:pending';
             if (phase !== lastPhase) { this.onProgress({ stage: 'combat', round_id: roundId, phase, health: state.observation.player.health.current }); lastPhase = phase; }
+          } else if (scenario === 'frankenpig_house') {
+            const control = state.observation.local_control;
+            if (state.active_action || state.autonomy?.owner_id || control?.owner_id || control?.paused
+              || (houseFinishedAt && Date.now() - houseFinishedAt < 500)) { await sleep(100); continue; }
+            const next = houseTrialCommand(state.observation, Boolean(houseFinishedAt));
+            if (next?.name === 'dst_attack') {
+              this.requireUninterrupted();
+              const armed = await this.call('dst_combat_mode', {
+                active: true, mode: 'engage_target', target_ids: [String(next.args.target_id)],
+                allow_heal: false, combat_backend: 'rl', port: policyPort, hz: 10, expected_session: before.session,
+              });
+              rlActivationId = armed.activation_id;
+              if (rlActivationId) ownerIds.push(rlActivationId);
+            } else if (next) {
+              this.requireUninterrupted();
+              try {
+                action = await this.call(next.name, next.args);
+                ownerIds.push(action.owner_id ?? action.id);
+              } catch (error) {
+                if (!houseFinishedAt || error.code !== 'native_control_busy') throw error;
+              }
+            } else if (Date.now() - (houseFinishedAt ?? started) > 10_000) {
+              throw new Error(houseFinishedAt ? 'Released event resident was not available to the client.' : 'No reachable house and equipped hammer became visible.');
+            }
           } else {
             const firstEngagement = !rlReceipt;
             if (firstEngagement) {

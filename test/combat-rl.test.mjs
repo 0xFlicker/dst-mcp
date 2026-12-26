@@ -1395,6 +1395,84 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     assert.equal(cwArm.args.mode, 'clear_hostiles', 'Hostile multi-mob clockwork_trio arms clear_hostiles');
     assert.deepEqual(cwArm.args.target_ids, ['c1', 'c2', 'c3'], 'Must wait until rook (+6u) also replicates before arming');
     assert.equal(cwRes.outcome, 'low_damage_win');
+
+    // 3) frankenpig_house with backend='rl': hammer house -> equip spear -> arm dst_combat_mode engage_target on released frankenpig -> low_damage_win!
+    let housePhase = 0;
+    const fpBase = {
+      ...base,
+      world: { day: 1, phase: 'day' },
+      inventory: {
+        equipped: { hands: { prefab: 'hammer', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } },
+        items: [{ prefab: 'spear', item_id: 'sp-1', percent: 1 }],
+      },
+      targets: [{ target_id: 'h-1', prefab: 'pighouse', action: 'HAMMER', approach: { reachable: true } }],
+      mobs: [],
+    };
+    const fpServer = new EventEmitter();
+    fpServer.request = async ({ op }) => op === 'trial_score'
+      ? {
+          kills: 1, player_kills: 1, hits: 0, damage: 0, healing: 0, player_dead: false,
+          house: { form: 'frankenpig', released: true, hammer_hits: 4, house_loot: { pigskin: 2 }, resident_loot: { pigskin: 1, monstermeat: 2 } },
+        }
+      : {};
+    const fpCalls = [];
+    const fpClient = {
+      callTool: async ({ name, arguments: args }) => {
+        fpCalls.push({ name, args });
+        if (name === 'dst_observe') {
+          let obs;
+          if (housePhase === 0) obs = { ...base, world: { day: 1, phase: 'day' }, mobs: [] }; // baseline verifyLoadout (axe/armorwood)
+          else if (housePhase === 1) obs = fpBase; // hammer house
+          else if (housePhase === 2) obs = { ...fpBase, targets: [], mobs: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true, attackable: true, distance: 3 }] }; // equip spear
+          else if (housePhase === 3) obs = {
+            ...fpBase, targets: [],
+            inventory: { ...fpBase.inventory, equipped: { hands: { prefab: 'spear', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } } },
+            mobs: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true, attackable: true, distance: 3 }],
+          }; // arm combat_rl
+          else obs = {
+            ...fpBase, targets: [],
+            inventory: { ...fpBase.inventory, equipped: { hands: { prefab: 'spear', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } } },
+            mobs: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true, dead: true, distance: 3 }],
+            combat_rl: {
+              active: false,
+              last_receipt: {
+                activation_id: 'rl-fp-1', outcome: 'cleared', handoff_reason: 'targets_eliminated',
+                kills_observed: [{ target_id: 'fp-1', prefab: 'pigman', frankenpig: true }], damage_taken: 0,
+              },
+            },
+          };
+          if (housePhase === 0) housePhase = 1;
+          return { isError: false, structuredContent: { connected: true, session: 's-fp', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+        }
+        if (name === 'dst_work') return { isError: false, structuredContent: { id: 'act-hammer', owner_id: 'act-hammer' } };
+        if (name === 'dst_equip') return { isError: false, structuredContent: { id: 'act-spear', owner_id: 'act-spear' } };
+        if (name === 'dst_action_status') {
+          if (args.id === 'act-hammer') {
+            housePhase = 2;
+            return { isError: false, structuredContent: { action: { id: 'act-hammer', status: 'succeeded', result: { action: 'HAMMER', depleted: true } } } };
+          }
+          housePhase = 3;
+          return { isError: false, structuredContent: { action: { id: 'act-spear', status: 'succeeded', result: { equipped: 'hands' } } } };
+        }
+        if (name === 'dst_combat_mode') {
+          if (args.active) housePhase = 4;
+          return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'rl-fp-1' : null, port: args.port ?? 8769 } };
+        }
+        return { isError: false, structuredContent: {} };
+      },
+    };
+    const fpTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'rl-fp', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: fpServer, client: fpClient, onProgress: () => {},
+    });
+    const fpRes = await fpTrial.attempt('frankenpig_house', 0, { backend: 'rl', policyPort: 8769 });
+    const fpArm = fpCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
+    assert.ok(fpCalls.some(c => c.name === 'dst_work' && c.args.target_id === 'h-1'), 'frankenpig_house RL must hammer the house first');
+    assert.ok(fpCalls.some(c => c.name === 'dst_equip' && c.args.item_id === 'sp-1'), 'frankenpig_house RL must equip spear before combat');
+    assert.ok(fpArm, 'frankenpig_house RL must arm dst_combat_mode on released frankenpig');
+    assert.equal(fpArm.args.mode, 'engage_target');
+    assert.deepEqual(fpArm.args.target_ids, ['fp-1']);
+    assert.equal(fpRes.outcome, 'low_damage_win');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
