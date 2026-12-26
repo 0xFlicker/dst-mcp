@@ -73,10 +73,10 @@ test('parseDownloadArgs validates flags, defaults, slash-containing revisions, a
   assert.throws(() => parseDownloadArgs(['--out-dir', '-h'], {}), UsageError);
   assert.throws(() => parseDownloadArgs(['--bogus'], {}), UsageError);
 
-  const url = buildResolveUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'map-unet-v1', 'map_unet/surface_unet.pt');
+  const url = buildResolveUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'map-unet-v2', 'map_unet/surface_unet.pt');
   assert.equal(
     url.toString(),
-    'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt',
+    'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt',
   );
   // Slash-containing revisions MUST be percent-encoded as a single Hugging Face path segment (F-003)
   const branchUrl = buildResolveUrl(DEFAULT_HF_BASE_URL, '0xflicker/dst-mcp-models', 'v2/rc1', 'map_unet/surface_unet.pt');
@@ -166,7 +166,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
 
   const hub = await startServer((req, res) => {
     hubAuthHeaders.push(req.headers.authorization ?? null);
-    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/manifest.json') {
+    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/manifest.json') {
       res.writeHead(307, { Location: '/api/resolve-cache/manifest.json' });
       res.end();
       return;
@@ -177,17 +177,17 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
       res.end(body);
       return;
     }
-    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt') {
+    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt') {
       res.writeHead(302, { Location: `${cdn.baseUrl}/cdn/surface.pt?sig=redacted` });
       res.end();
       return;
     }
-    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt') {
+    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt') {
       res.writeHead(302, { Location: `${cdn.baseUrl}/cdn/caves.pt?sig=redacted` });
       res.end();
       return;
     }
-    if (req.method === 'HEAD' && req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v1/config.json') {
+    if (req.method === 'HEAD' && req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json') {
       res.writeHead(307, { Location: `${cdn.baseUrl}/cdn/config.json` });
       res.end();
       return;
@@ -383,7 +383,7 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       new RegExp(`Size mismatch.*expected ${PINNED_MAP_UNET_RELEASE.files.surface.bytes}`),
     );
     assert.deepEqual(seenUrls, [
-      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt',
+      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt',
     ]);
 
     // 2. Exact pinned byte size with wrong content fails against pinned SHA-256 without manifest fetch
@@ -419,15 +419,15 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       new RegExp(`SHA-256 mismatch.*expected ${PINNED_MAP_UNET_RELEASE.files.caves.sha256}`),
     );
     assert.deepEqual(seenUrls, [
-      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt',
+      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt',
     ]);
     assert.deepEqual(fs.readdirSync(tmpDir), []);
 
     // 3. Successful pinned download uses production PINNED_MAP_UNET_RELEASE metadata (including trackingRevision)
-    //    to ping HEAD .../resolve/main/config.json once for both shards, skips tracking on up_to_date runs,
+    //    to ping HEAD .../resolve/map-unet-v2/config.json once for both shards, skips tracking on up_to_date runs,
     //    tracks mixed cached+downloaded runs, and treats both HTTP 404 and transport failures as non-fatal (F-002, F-003).
-    const miniSurface = Buffer.from('PINNED_MINI_SURFACE_V1');
-    const miniCaves = Buffer.from('PINNED_MINI_CAVES_V1');
+    const miniSurface = Buffer.from('PINNED_MINI_SURFACE_V2');
+    const miniCaves = Buffer.from('PINNED_MINI_CAVES_V2');
     const miniPinned = {
       ...PINNED_MAP_UNET_RELEASE,
       files: {
@@ -459,7 +459,7 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
         if (url.endsWith('/caves_unet.pt')) {
           return new Response(miniCaves, { status: 200, headers: { 'content-length': String(miniCaves.length) } });
         }
-        if (url.endsWith('/resolve/main/config.json') && init?.method === 'HEAD') {
+        if (url.endsWith('/resolve/map-unet-v2/config.json') && init?.method === 'HEAD') {
           return new Response(null, { status: 200 });
         }
         return new Response(null, { status: 404 });
@@ -469,9 +469,9 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     });
     assert.deepEqual(okRun.map(r => r.status), ['downloaded', 'downloaded']);
     assert.deepEqual(requests, [
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt' },
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt' },
-      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json' },
     ]);
 
     // Up-to-date pinned re-run makes zero network requests
@@ -503,7 +503,7 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
         if (url.endsWith('/caves_unet.pt')) {
           return new Response(miniCaves, { status: 200, headers: { 'content-length': String(miniCaves.length) } });
         }
-        if (url.endsWith('/resolve/main/config.json') && init?.method === 'HEAD') {
+        if (url.endsWith('/resolve/map-unet-v2/config.json') && init?.method === 'HEAD') {
           return new Response('not found', { status: 404 });
         }
         return new Response(null, { status: 500 });
@@ -513,8 +513,8 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     });
     assert.deepEqual(mixed404Run.map(r => r.status), ['up_to_date', 'downloaded']);
     assert.deepEqual(requests, [
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/caves_unet.pt' },
-      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json' },
     ]);
 
     // Transport exception on HEAD config.json is strictly non-fatal after checkpoints succeed
@@ -536,8 +536,8 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     });
     assert.equal(trackingFailsRun[0].status, 'downloaded');
     assert.deepEqual(requests, [
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v1/map_unet/surface_unet.pt' },
-      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/main/config.json' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json' },
     ]);
 
     // 4. Tracking redirect chain enforces a single total deadline rather than resetting per hop (F-001)

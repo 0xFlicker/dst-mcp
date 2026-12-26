@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { localRoot, projectRoot } from './paths.mjs';
 
 export const DEFAULT_HF_REPO = '0xflicker/dst-mcp-models';
-export const DEFAULT_HF_REVISION = 'map-unet-v1';
+export const DEFAULT_HF_REVISION = 'map-unet-v2';
 export const DEFAULT_HF_BASE_URL = 'https://huggingface.co';
 export const MAX_CHECKPOINT_BYTES = 512 * 1024 * 1024;
 export const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -18,19 +18,19 @@ export const DEFAULT_TRACKING_TIMEOUT_MS = 5_000;
 export const PINNED_MAP_UNET_RELEASE = Object.freeze({
   repo: DEFAULT_HF_REPO,
   revision: DEFAULT_HF_REVISION,
-  trackingRevision: 'main',
+  trackingRevision: DEFAULT_HF_REVISION,
   taxonomyHash: '3ad1b680272899b5',
   files: Object.freeze({
     surface: Object.freeze({
       remotePath: 'map_unet/surface_unet.pt',
       filename: 'surface_unet.pt',
-      sha256: '35323388ad4320f203f08167bb839beeaf2285f12a873862952248d933695036',
+      sha256: '9772b3e979ea4c30c23b415b043cd9e79d53214d9803b3a27c07282261ec6d0a',
       bytes: 39073724,
     }),
     caves: Object.freeze({
       remotePath: 'map_unet/caves_unet.pt',
       filename: 'caves_unet.pt',
-      sha256: '0964a8d40f0082e9440633c8cb8cc3966c0ac1c977a6f5b22e774d134a5e237f',
+      sha256: '9259b2d6819744829064247cdf99bd824bfcb27b70096a2a0ab31f8cf59a6ce4',
       bytes: 39065070,
     }),
   }),

@@ -175,9 +175,9 @@ Each comparison below runs on an **unseen held-out test map**, synchronized by r
 
 ![Caves Ancient Pseudoscience Station — Baseline vs MapUNet](docs/media/map-unet-ancient-altar.gif)
 
-On 50 held-out test maps per shard (strict revealed-only fog-of-war, 120-step budget; percentages report reduced mean road-adjusted travel distance on paired episodes where both policies succeeded):
-- **Overworld:** Pig King discovery **`64%` vs `14%`** (`4.6×`), Oasis **`56%` vs `16%`** (`3.5×`, **`-50.7%`** paired travel distance), Pig Houses **`100%` vs `80%`** (**`-47.0%`** paired travel distance), Gold Rocks **`100%` vs `96%`** (**`-30.1%`** paired travel distance).
-- **Caves:** Ancient Pseudoscience Station **`46%` vs `0%`**, Glowberries **`70%` vs `58%`** (**`-72.3%`** paired travel distance), Light Bulbs **`100%`** (**`-92.3%`** paired travel distance).
+On 50 held-out test maps per shard (`map-unet-v2`, strict revealed-only fog-of-war, 120-step budget; percentages report reduced mean road-adjusted travel distance on paired episodes where both policies succeeded):
+- **Overworld (`ep 69`):** Pig King discovery **`76%` vs `14%`** (`5.4×`), Oasis **`60%` vs `16%`** (`3.8×`, **`-61.9%`** paired travel distance), Pig Houses **`98%` vs `80%`** (**`-38.8%`** paired travel distance), Gold Rocks **`100%` vs `96%`** (**`-35.5%`** paired travel distance).
+- **Caves (`ep 70`):** Ancient Pseudoscience Station **`58%` vs `0%`**, Ancient Guardian **`8%` vs `0%`**, Glowberries **`72%` vs `58%`** (**`-73.7%`** paired travel distance), Light Bulbs **`100%`** (**`-92.3%`** paired travel distance).
 
 Download the pretrained checkpoints from [Hugging Face (`0xflicker/dst-mcp-models`)](https://huggingface.co/0xflicker/dst-mcp-models) into `.local/map_model/` and start the loopback inference server (`127.0.0.1:8768`) alongside the bridge (`npm start`):
 

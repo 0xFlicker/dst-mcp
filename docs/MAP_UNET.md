@@ -33,7 +33,7 @@ Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.wat
 
 ### 3. Provision Checkpoints (`.local/map_model/`)
 
-**Recommended — download the pretrained checkpoints from Hugging Face (`0xflicker/dst-mcp-models`, tag `map-unet-v1`):**
+**Recommended — download the pretrained checkpoints from Hugging Face (`0xflicker/dst-mcp-models`, tag `map-unet-v2`):**
 
 ```powershell
 # Downloads surface_unet.pt + caves_unet.pt (~37 MB each) into .local/map_model/
@@ -41,7 +41,7 @@ Adapter `0.19.68` adds the `"poi_watch"` capability and dynamic `observation.wat
 npm run map:download
 ```
 
-Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Existing checkpoints matching the expected SHA-256 are skipped; differing existing files (such as locally trained models) are preserved unless `--force` is passed. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
+Options: `--shard surface|caves|both`, `--out-dir <path>`, `--repo <owner/name>`, `--revision <ref>`, `--force`. Existing checkpoints matching the expected SHA-256 are skipped; differing existing files (such as earlier releases like `map-unet-v1` or locally trained models) are preserved unless `--force` is passed. Checkpoints are hosted publicly at [huggingface.co/0xflicker/dst-mcp-models](https://huggingface.co/0xflicker/dst-mcp-models).
 
 Alternatively, **copy** `.local/map_model/surface_unet.pt` and `.local/map_model/caves_unet.pt` manually, or **train / evaluate locally** (CUDA on Windows PC or MPS on Apple Silicon).
 
@@ -169,17 +169,17 @@ Delegate a targeted search via `dst_plan` or `dst_task_start`:
 - Active `find_poi` prefabs are prioritized at the front of the 64-entry watch list so they are never truncated.
 - Ordinary `gather`, `scout`, and `hunt` goals also receive non-blocking need-scoped MapUNet frontier bonuses inside `src/survival.mjs` (`explore()`), while urgent food/light/combat safety detours remain unaffected by unrelated predictions.
 
-## Held-Out Benchmark Summary (30-Epoch MPS Checkpoints)
+## Held-Out Benchmark Summary (`map-unet-v2`, 69/70-Epoch MPS Checkpoints)
 
-Trained on `4,490` Overworld + `4,470` Caves maps (`4,990` / `4,966` valid `<=512` maps after filtering 44 worldgen outliers). Evaluated strictly on unseen held-out test maps (`100` maps for fog localization, `50` maps per shard for strict revealed-only 120-step travel-time benchmark):
+Trained on `4,490` Overworld + `4,470` Caves maps (`4,990` / `4,966` valid `<=512` maps after filtering 44 worldgen outliers): 30 base epochs + 40 warm-cosine-restart polishing epochs (`batch_size=2 × grad_accum=4`, `lr=6e-4 → 3e-5`, best checkpoints at Overworld `ep 69` and Caves `ep 70`). Evaluated strictly on unseen held-out test maps (`100` maps for fog localization, `50` maps per shard for strict revealed-only 120-step travel-time benchmark):
 
-| Shard | Target POI | Test Peak Dist (`top-1` / `top-3`) | 50-Map Find Rate (Baseline → UNet) | Paired Travel Saved |
+| Shard | Target POI | Test Peak Dist (`top-1` / `top-3`) | 50-Map Find Rate (Baseline → UNet v2) | Paired Travel Saved |
 | :--- | :--- | :---: | :---: | :---: |
-| Overworld | `poi_pigking` | `101.8t` / `79.0t` | `7/50` (14%) → **`32/50` (64%, 4.6×)** | — (baseline only found 7 nearby spawns) |
-| Overworld | `poi_oasis` | `126.3t` / `98.3t` | `8/50` (16%) → **`28/50` (56%, 3.5×)** | **`+50.7%`** (`832t → 410t`) |
-| Overworld | `poi_pighouse` | `26.5t` / `14.6t` | `40/50` (80%) → **`50/50` (100%)** | **`+47.0%`** (`303t → 160t`) |
-| Overworld | `poi_gold_rock` | `15.5t` / `6.0t` | `48/50` (96%) → **`50/50` (100%)** | **`+30.1%`** (`292t → 204t`) |
-| Caves | `poi_ancient_altar` | `59.7t` / `42.9t` | `0/50` (0%) → **`23/50` (46%)** | — (baseline 0/50) |
-| Caves | `poi_ancient_guardian` | `122.6t` / `100.6t` | `0/50` (0%) → **`2/50` (4%)** | — (baseline 0/50 in 120 steps) |
-| Caves | `poi_glowberry` | `16.5t` / `7.3t` | `29/50` (58%) → **`35/50` (70%)** | **`+72.3%`** (`637t → 176t`) |
-| Caves | `poi_lightbulb` | `5.1t` / `2.0t` | `50/50` (100%) → **`50/50` (100%)** | **`+92.3%`** (`0.8t → 0.1t`) |
+| Overworld | `poi_pigking` | `114.6t` / `88.5t` | `7/50` (14%) → **`38/50` (76%, 5.4×)** | — (`+12 pp` vs `v1` 64%; baseline only found 7 nearby spawns) |
+| Overworld | `poi_oasis` | `103.0t` / `76.3t` | `8/50` (16%) → **`30/50` (60%, 3.8×)** | **`+61.9%`** (`832.1t → 316.7t`, up from `+50.7%` in `v1`) |
+| Overworld | `poi_pighouse` | `23.1t` / `10.0t` | `40/50` (80%) → **`49/50` (98%)** | **`+38.8%`** (`303.9t → 185.9t`) |
+| Overworld | `poi_gold_rock` | `18.4t` / `8.4t` | `48/50` (96%) → **`50/50` (100%)** | **`+35.5%`** (`292.3t → 188.4t`, up from `+30.1%` in `v1`) |
+| Caves | `poi_ancient_altar` | `51.0t` / `32.1t` | `0/50` (0%) → **`29/50` (58%)** | — (`+12 pp` vs `v1` 46%; baseline `0/50`) |
+| Caves | `poi_ancient_guardian` | `126.6t` / `102.2t` | `0/50` (0%) → **`4/50` (8%, 2× vs `v1`)** | — (baseline `0/50` in 120 steps) |
+| Caves | `poi_glowberry` | `18.5t` / `7.5t` | `29/50` (58%) → **`36/50` (72%)** | **`+73.7%`** (`636.7t → 167.4t`, up from `+72.3%` in `v1`) |
+| Caves | `poi_lightbulb` | `5.1t` / `1.7t` | `50/50` (100%) → **`50/50` (100%)** | **`+92.3%`** (`0.8t → 0.1t`) |
