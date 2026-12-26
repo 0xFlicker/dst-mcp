@@ -39,7 +39,10 @@ from . import (
     MOB_FEAT_DIM,
     MOB_OFFSET,
     MOVE_ACTIONS,
+    NUM_RAYS,
     OBS_DIM,
+    RAY_FEAT_DIM,
+    RAY_OFFSET,
     SELF_OFFSET,
     TRAIN_SEED_MIN,
     V_CRAFT_ARMORWOOD,
@@ -124,20 +127,22 @@ class CombatRewardConfig:
     escape_bonus: float = 10.0
     death_pen: float = 0.0               # Combined with Rust -10.0 + HP/hit/armor loss ~= -22 (beats 180s cowardly stall!)
     timeout_pen: float = -35.0           # Combined with Rust -5.0 = -40.0 (stalling NEVER beats fighting!)
-    low_hit_win_bonus: float = 14.0      # Discrete tier: 0h -> +14, 1h -> +8, 2h -> +3, >=3h -> 0
-    step_penalty: float = 0.010          # At gamma=0.999, 1800 steps = -8.35 PV + -6.61 timeout PV = -14.96 base
+    low_hit_win_bonus: float = 14.0      # Smooth exponential: 14.0 * 0.65^hits (0h=+14, 1h=+9.1, 2h=+5.9, 3h=+3.8, ...)
+    step_penalty: float = 0.003          # Gentle time urgency without punishing patient kiting or 35u beefalo splits
     hp_loss_coef: float = 0.045          # Per HP lost (non-farmable; -0.45 per 10-HP armored hit)
     hp_heal_coef: float = 0.0            # MUST satisfy <= 0.9 * hp_loss_coef
     armor_loss_coef: float = 0.01        # Per armor durability lost on hit (-0.40 per 40-dur hit)
-    hit_taken_pen: float = 0.60          # Per combat hit detected (-1.45 total per tallbird hit)
-    stall_pen: float = 0.02              # Client-visible anti-stall penalty on pillar/cliff dead-stops
-    unengaged_stall_pen: float = 0.025   # Non-farmable penalty ONLY when zero mobs aggroed & refusing to approach >4u target
+    hit_taken_pen: float = 0.85          # Per combat hit detected (strong low-hit kiting discipline)
+    wall_push_pen: float = 0.04          # Client-visible penalty for walking into blocked ray (clr < 0.12 = 2.4u)
+    stall_pen: float = 0.02              # Client-visible anti-stall penalty on pillar/cliff dead-stops & wall-pinning
+    unengaged_stall_pen: float = 0.025   # Non-farmable penalty ONLY when zero mobs aggroed & refusing to engage/approach
     light_weapon_atk_pen: float = 0.08   # Client-visible penalty for attacking with lantern/torch/fists when lit & melee weapon in inv
     unequip_melee_pen: float = 0.03      # Client-visible penalty for UNEQUIP_HANDS while holding a real melee weapon & lit
     redundant_swap_pen: float = 0.01     # Client-visible penalty for redundant/downgrading melee weapon swaps
     unprovoked_attack_pen: float = 0.05  # Attacking non-hostile bystander in DEFEND_ONLY
     torch_slurtle_pen: float = 0.20      # Igniting slurtle/snurtle (300 dmg explosion!)
     dark_unequip_pen: float = 0.08       # Unequipping only light source in dark cave/night
+    dark_step_pen: float = 0.05          # Staying in Charlie darkness (needs_light==1 & post in_light==0)
     overcraft_pen: float = 0.05          # Hoarding >= 3 hats / >= 2 torches, or crafting/tossing torch in daylight
     craft_cancel_pen: float = 0.05       # Aborting an in-progress craft voluntarily with zero item gain
     lantern_toggle_pen: float = 0.015    # Tiny friction against rapid DROP_LANTERN <-> PICKUP_LANTERN oscillation
@@ -149,10 +154,10 @@ class CombatRewardConfig:
             raise ValueError("hp_loss_coef and hp_heal_coef must be >= 0")
         if self.armor_loss_coef < 0.0 or self.hit_taken_pen < 0.0:
             raise ValueError("armor_loss_coef and hit_taken_pen must be >= 0")
-        if self.stall_pen < 0.0 or self.unengaged_stall_pen < 0.0 or self.light_weapon_atk_pen < 0.0:
-            raise ValueError("stall_pen, unengaged_stall_pen, and light_weapon_atk_pen must be >= 0")
-        if self.unequip_melee_pen < 0.0 or self.redundant_swap_pen < 0.0:
-            raise ValueError("unequip_melee_pen and redundant_swap_pen must be >= 0")
+        if self.wall_push_pen < 0.0 or self.stall_pen < 0.0 or self.unengaged_stall_pen < 0.0 or self.light_weapon_atk_pen < 0.0:
+            raise ValueError("wall_push_pen, stall_pen, unengaged_stall_pen, and light_weapon_atk_pen must be >= 0")
+        if self.unequip_melee_pen < 0.0 or self.redundant_swap_pen < 0.0 or self.dark_step_pen < 0.0:
+            raise ValueError("unequip_melee_pen, redundant_swap_pen, and dark_step_pen must be >= 0")
         if self.craft_cancel_pen < 0.0 or self.lantern_toggle_pen < 0.0:
             raise ValueError("craft_cancel_pen and lantern_toggle_pen must be >= 0")
         if self.hp_heal_coef > 0.0 and self.hp_heal_coef > 0.9 * self.hp_loss_coef + 1e-12:
@@ -163,17 +168,14 @@ class CombatRewardConfig:
 
 
 def _low_hit_tier_bonus(hits: int, max_bonus: float) -> float:
-    """Sharp discrete low-hit bonus: 0h -> 1.0x (+14), 1h -> 8/14x (+8), 2h -> 3/14x (+3), >=3h -> 0."""
-    if hits <= 0:
-        return float(max_bonus)
-    if hits == 1:
-        return float(max_bonus) * (8.0 / 14.0)
-    if hits == 2:
-        return float(max_bonus) * (3.0 / 14.0)
-    return 0.0
+    """Smooth exponential low-hit bonus: `max_bonus * 0.65^hits` (0h=+14, 1h=+9.1, 2h=+5.9, 3h=+3.8, ...)."""
+    return float(max_bonus) * (0.65 ** max(0, int(hits)))
 
 
 CAVE_LIGHT_CYCLE_VERBS: tuple[int, ...] = (
+    V_EQUIP_AXE,
+    V_EQUIP_LANTERN,
+    V_EQUIP_TORCH,
     V_DROP_LANTERN,
     V_PICKUP_LANTERN,
     V_PICKUP_TORCH,
@@ -329,7 +331,37 @@ def compute_combat_shaping(
             unprovoked = is_atk & in_defend & (~tgt_is_goal) & (~tgt_targeting) & (~tgt_hostile)
             rew -= np.where(unprovoked, cfg.unprovoked_attack_pen, 0.0).astype(np.float32)
 
-    # 2b. Client-visible anti-stall penalty (breaks concave pillar/edge dead-stops)
+    # 2b-i. Client-visible directional wall-push guard (#122): breaks fixed-compass NE wall-gluing
+    # whenever Wilson chooses a walking move (`1..16`) directly into a blocked compass ray (`clr < 0.12 = 2.4u`).
+    if cfg.wall_push_pen > 0.0:
+        is_walk_verb = (
+            (verbs == V_NONE)
+            | ((verbs >= 1) & (verbs <= 8))
+            | (verbs == 10)
+            | (verbs == 11)
+        )
+        walk_causal = (
+            (~is_done)
+            & is_walk_verb
+            & (moves >= 1)
+            & (moves <= NUM_RAYS)
+            & ((pre_obs[:, SELF_OFFSET + 8] < 0.5) | (pre_obs[:, SELF_OFFSET + 11] > 0.5))
+            & (pre_obs[:, SELF_OFFSET + 9] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 10] < 0.5)
+            & (pre_obs[:, SELF_OFFSET + 57] < 0.5)
+        )
+        if np.any(walk_causal):
+            rays_pre = pre_obs[:, RAY_OFFSET : RAY_OFFSET + NUM_RAYS * RAY_FEAT_DIM].reshape(
+                N, NUM_RAYS, RAY_FEAT_DIM
+            )
+            ray_idx = np.clip(moves.astype(np.int32) - 1, 0, NUM_RAYS - 1)
+            dir_clr = rays_pre[np.arange(N), ray_idx, 0]
+            push_frac = np.clip((0.12 - dir_clr) / 0.12, 0.0, 1.0)
+            rew -= np.where(walk_causal & (dir_clr < 0.12), cfg.wall_push_pen * push_frac, 0.0).astype(
+                np.float32
+            )
+
+    # 2b. Client-visible anti-stall penalty (breaks concave pillar/edge dead-stops AND close wall-pinning)
     if cfg.stall_pen > 0.0:
         can_move_now = (
             (~is_done)
@@ -354,11 +386,18 @@ def compute_combat_shaping(
             vis_dists = np.where(active_vis, mobs_pre[:, :, 4] * 25.0, np.inf)
             nearest_vis_dist = np.min(vis_dists, axis=1)
             post_speed = np.hypot(post_obs[:, SELF_OFFSET + 3], post_obs[:, SELF_OFFSET + 4]) * 8.0
-            stalled = can_move_now & has_vis_mob & (nearest_vis_dist > 3.0) & (post_speed < 0.6)
-            rew -= np.where(stalled, cfg.stall_pen, 0.0).astype(np.float32)
+            stalled_far = can_move_now & has_vis_mob & (nearest_vis_dist > 3.0) & (post_speed < 0.6)
+            stalled_pin = (
+                can_move_now
+                & has_vis_mob
+                & (verbs == V_NONE)
+                & (moves >= 1)
+                & (post_speed < 0.8)
+            )
+            rew -= np.where(stalled_far | stalled_pin, cfg.stall_pen, 0.0).astype(np.float32)
 
-    # 2b-ii. Client-visible unengaged-stall guard (#107/#108): breaks 180s circle-running on neutral/distant
-    # targets (e.g. s2_beefalo_pair_*, s2_clockwork_trio_2axe) WITHOUT interfering once ANY mob aggros!
+    # 2b-ii. Client-visible unengaged-stall guard (#107/#108/#122): breaks 180s stalling on neutral/distant
+    # targets (far circling, <=4u peaceful orbiting, and >25u off-screen hiding) WITHOUT interfering once ANY mob aggros!
     if cfg.unengaged_stall_pen > 0.0:
         in_engage_or_clear = (
             (pre_obs[:, GOAL_OFFSET + GOAL_ENGAGE_TARGET] > 0.5)
@@ -372,7 +411,6 @@ def compute_combat_shaping(
             & (pre_obs[:, SELF_OFFSET + 9] < 0.5)   # !attacking
             & (pre_obs[:, SELF_OFFSET + 10] < 0.5)  # !flinching
             & (pre_obs[:, SELF_OFFSET + 57] < 0.5)  # !electrocuted/frozen
-            & (verbs == V_NONE)
         )
         if np.any(can_approach):
             mob_valid = mobs_pre[:, :, 0] > 0.5
@@ -395,7 +433,15 @@ def compute_combat_shaping(
             pvx = post_obs[:, SELF_OFFSET + 3] * 8.0
             pvz = post_obs[:, SELF_OFFSET + 4] * 8.0
             closing_speed = pvx * ux + pvz * uz
-            refusing_engage = can_approach & (~any_aggroed) & has_unengaged & (nearest_dist > 4.0) & (closing_speed < 1.5)
+            refuse_far = (
+                has_unengaged
+                & (nearest_dist > 4.0)
+                & ((verbs == V_NONE) | (verbs >= ATTACK_SLOT_OFFSET))
+                & (closing_speed < 1.5)
+            )
+            refuse_close = has_unengaged & (nearest_dist <= 4.0) & (verbs < ATTACK_SLOT_OFFSET)
+            refuse_offscreen = (~has_unengaged) & (verbs < ATTACK_SLOT_OFFSET)
+            refusing_engage = can_approach & (~any_aggroed) & (refuse_far | refuse_close | refuse_offscreen)
             rew -= np.where(refusing_engage, cfg.unengaged_stall_pen, 0.0).astype(np.float32)
 
     # 2c. Client-visible weapon-unequip & redundant-swap chatter guards
@@ -441,6 +487,11 @@ def compute_combat_shaping(
         )
         went_dark = (~is_done) & (post_obs[:, SELF_OFFSET + 14] < 0.5)
         rew -= np.where(holding_light & needs_light & glow_low & switching_wpn & went_dark, cfg.dark_unequip_pen, 0.0).astype(np.float32)
+
+    # 3b. Darkness survival discipline (#115/#116): nudge equipping torch/lantern or returning to campfire immediately
+    if cfg.dark_step_pen > 0.0:
+        in_dark = (~is_done) & (post_obs[:, SELF_OFFSET + 17] > 0.5) & (post_obs[:, SELF_OFFSET + 14] < 0.5)
+        rew -= np.where(in_dark, cfg.dark_step_pen, 0.0).astype(np.float32)
 
     # 4. Overcraft & daylight torch-spam discipline (hoarding >= 3 hats / >= 2 torches, or crafting/tossing torch in daylight)
     if cfg.overcraft_pen > 0.0:
@@ -688,7 +739,10 @@ def train_ppo(
     clip_coef: float = 0.2,
     vf_coef: float = 0.25,
     ent_move_coef: float = 0.004,
+    ent_move_end: Optional[float] = None,
+    ent_move_decay_start: float = 0.0,
     ent_verb_coef: float = 0.005,
+    ent_verb_end: Optional[float] = None,
     ent_end_mult: float = 0.20,
     kl_init_coef: float = 0.0,
     kl_decay_frac: float = 0.20,
@@ -840,8 +894,16 @@ def train_ppo(
             frac = (upd - 1) / max(1, num_updates - 1)
             cur_lr = lr + (lr_end - lr) * frac
             ent_mult = 1.0 + (ent_end_mult - 1.0) * frac
-            cur_ent_m = ent_move_coef * ent_mult
-            cur_ent_v = ent_verb_coef * ent_mult
+            if ent_move_end is not None:
+                ds = min(max(float(ent_move_decay_start), 0.0), 0.999)
+                m_prog = 0.0 if frac <= ds else (frac - ds) / (1.0 - ds)
+                cur_ent_m = ent_move_coef + (float(ent_move_end) - ent_move_coef) * m_prog
+            else:
+                cur_ent_m = ent_move_coef * ent_mult
+            if ent_verb_end is not None:
+                cur_ent_v = ent_verb_coef + (float(ent_verb_end) - ent_verb_coef) * frac
+            else:
+                cur_ent_v = ent_verb_coef * ent_mult
             cur_kl = (
                 kl_init_coef * max(0.0, 1.0 - frac / max(1e-6, kl_decay_frac))
                 if (ref_model is not None and kl_init_coef > 0.0)
@@ -1159,7 +1221,12 @@ def main() -> None:
     parser.add_argument("--gamma", type=float, default=0.999)
     parser.add_argument("--vf-coef", type=float, default=0.25)
     parser.add_argument("--ent-move", type=float, default=0.004)
+    parser.add_argument("--ent-move-end", type=float, default=None)
+    parser.add_argument("--ent-move-decay-start", type=float, default=0.0)
     parser.add_argument("--ent-verb", type=float, default=0.005)
+    parser.add_argument("--ent-verb-end", type=float, default=None)
+    parser.add_argument("--rust-reward-weight", type=float, default=None)
+    parser.add_argument("--hit-taken-pen", type=float, default=None)
     parser.add_argument("--target-kl", type=float, default=0.015)
     parser.add_argument("--pfsp-max-weight", type=float, default=2.5)
     parser.add_argument("--eval-every", type=int, default=50)
@@ -1171,6 +1238,13 @@ def main() -> None:
     parser.add_argument("--unbury-verbs", action="store_true")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
+
+    rcfg = CombatRewardConfig()
+    if args.rust_reward_weight is not None:
+        rcfg.rust_reward_weight = float(args.rust_reward_weight)
+    if args.hit_taken_pen is not None:
+        rcfg.hit_taken_pen = float(args.hit_taken_pen)
+    rcfg.validate()
 
     out = train_ppo(
         run_name=args.run_name,
@@ -1191,7 +1265,10 @@ def main() -> None:
         gamma=args.gamma,
         vf_coef=args.vf_coef,
         ent_move_coef=args.ent_move,
+        ent_move_end=args.ent_move_end,
+        ent_move_decay_start=args.ent_move_decay_start,
         ent_verb_coef=args.ent_verb,
+        ent_verb_end=args.ent_verb_end,
         target_kl=args.target_kl,
         pfsp_max_weight=args.pfsp_max_weight,
         eval_every=args.eval_every,
@@ -1202,6 +1279,7 @@ def main() -> None:
         resume_ckpt=args.resume,
         unbury_verbs=args.unbury_verbs,
         device_str=args.device,
+        reward_cfg=rcfg,
     )
     print(f"[PPO:{args.run_name}] Finished. Best checkpoint: {out}", flush=True)
 

@@ -188,6 +188,11 @@ class _MockCombatVecEnv:
     def set_config(self, cfg: CombatSimConfig) -> None:
         self.config = cfg
 
+    def baseline_act(self) -> tuple[np.ndarray, np.ndarray]:
+        moves = np.full((self.num_envs,), 3, dtype=np.uint8)
+        verbs = np.where(self._step_counts % 2 == 0, ATTACK_SLOT_OFFSET, 0).astype(np.uint8)
+        return moves, verbs
+
     def _make_state(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         obs = _make_synthetic_obs(self.num_envs, seed=int(self._rng.integers(0, 10000))).numpy()
         mm = np.ones((self.num_envs, MOVE_ACTIONS), dtype=np.uint8)
@@ -1033,7 +1038,7 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertGreater(float(em1[0, 5].item()), 0.0)
         self.assertGreater(float(em1[0, 6].item()), 0.0)
 
-        # Verify low-hit reward shaping penalizes hits/armor and rewards 0h (+14) > 1h (+8) > 2h (+3) > 3h (0)
+        # Verify smooth exponential low-hit reward shaping: 14.0 * 0.65^hits (strictly decreasing 0h > 1h > 2h > 3h)
         rcfg = CombatRewardConfig()
         rcfg.validate()
         pre = np.zeros((5, OBS_DIM), dtype=np.float32)
@@ -1058,9 +1063,9 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             ],
             rcfg,
         )
-        self.assertAlmostEqual(float(r_out[0] - r_out[3]), 14.0, places=4)
-        self.assertAlmostEqual(float(r_out[1] - r_out[3]), 8.0, places=4)
-        self.assertAlmostEqual(float(r_out[2] - r_out[3]), 3.0, places=4)
+        self.assertAlmostEqual(float(r_out[0] - r_out[3]), 14.0 * (1.0 - 0.65**3), places=4)
+        self.assertAlmostEqual(float(r_out[1] - r_out[3]), 14.0 * (0.65 - 0.65**3), places=4)
+        self.assertAlmostEqual(float(r_out[2] - r_out[3]), 14.0 * (0.65**2 - 0.65**3), places=4)
         self.assertAlmostEqual(
             float(r_out[4]),
             -(rcfg.step_penalty + 10.0 * rcfg.hp_loss_coef + 40.0 * rcfg.armor_loss_coef + rcfg.hit_taken_pen),
@@ -1179,19 +1184,23 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertAlmostEqual(float(rew2[5] - rew2[1]), -rcfg.lantern_toggle_pen, places=5)
         self.assertAlmostEqual(float(rew2[6] - rew2[1]), -2.0 * rcfg.lantern_toggle_pen, places=5)
 
-        # #107/#108 unengaged_stall_pen: fires ONLY when ENGAGE/CLEAR, lit, zero aggroed mobs, >4u, not closing
-        pre3 = np.zeros((4, OBS_DIM), dtype=np.float32)
-        post3 = np.zeros((4, OBS_DIM), dtype=np.float32)
+        # #107/#108/#116/#122 unengaged_stall_pen (far, close <=4u, offscreen >25u), wall_push_pen, close wall-pin, dark_step_pen
+        pre3 = np.zeros((11, OBS_DIM), dtype=np.float32)
+        post3 = np.zeros((11, OBS_DIM), dtype=np.float32)
         pre3[:, SELF_OFFSET + 0] = 1.0
         post3[:, SELF_OFFSET + 0] = 1.0
         pre3[:, SELF_OFFSET + 14] = 1.0  # in_light
+        post3[:, SELF_OFFSET + 14] = 1.0
         pre3[:, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 1.0
-        # All 4 envs have a visible goal mob at +8.0u on +X
-        pre3[:, MOB_OFFSET + 0] = 1.0
-        pre3[:, MOB_OFFSET + 2] = 8.0 / 25.0
-        pre3[:, MOB_OFFSET + 4] = 8.0 / 25.0
-        pre3[:, MOB_OFFSET + 11] = 1.0  # is_goal_target
-        pre3[:, MOB_OFFSET + 15] = 1.0  # can_see
+        # Default clear rays (1.0) so wall_push_pen only fires on explicit blocked-ray envs
+        for r in range(16):
+            pre3[:, RAY_OFFSET + r * 4 + 0] = 1.0
+        # Envs 0..6 have a visible goal mob at +8.0u on +X
+        pre3[:7, MOB_OFFSET + 0] = 1.0
+        pre3[:7, MOB_OFFSET + 2] = 8.0 / 25.0
+        pre3[:7, MOB_OFFSET + 4] = 8.0 / 25.0
+        pre3[:7, MOB_OFFSET + 11] = 1.0  # is_goal_target
+        pre3[:7, MOB_OFFSET + 15] = 1.0  # can_see
         # 0: circling perpendicular (0, +4 u/s) with zero aggro -> -unengaged_stall_pen
         post3[0, SELF_OFFSET + 4] = 4.0 / 8.0
         # 1: closing directly (+4, 0 u/s) -> NO penalty
@@ -1203,20 +1212,68 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         pre3[3, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 0.0
         pre3[3, GOAL_OFFSET + GOAL_DEFEND_ONLY] = 1.0
         post3[3, SELF_OFFSET + 4] = 4.0 / 8.0
+        # 4: midpoint ATTACK_SLOT_1 ping-pong (not closing, zero aggro) -> -unengaged_stall_pen!
+        pre3[4, SELF_OFFSET + 20 + 3] = 1.0  # holding axe (no light_weapon_atk_pen)
+        post3[4, SELF_OFFSET + 4] = 4.0 / 8.0
+        # 5: direct ATTACK_SLOT_0 approach (+5, 0 u/s) -> NO penalty!
+        pre3[5, SELF_OFFSET + 20 + 3] = 1.0
+        post3[5, SELF_OFFSET + 3] = 5.0 / 8.0
+        # 6: standing in Charlie darkness while mob aggroed (needs_light=1, post in_light=0) -> -dark_step_pen ONLY!
+        pre3[6, MOB_OFFSET + 12] = 1.0
+        post3[6, SELF_OFFSET + 3] = 4.0 / 8.0
+        post3[6, SELF_OFFSET + 17] = 1.0
+        post3[6, SELF_OFFSET + 14] = 0.0
+        # 7: close peaceful orbiting (<= 4.0u, zero aggro, verb=NONE) -> -unengaged_stall_pen (#122a)!
+        pre3[7, MOB_OFFSET + 0] = 1.0
+        pre3[7, MOB_OFFSET + 2] = 2.0 / 25.0
+        pre3[7, MOB_OFFSET + 4] = 2.0 / 25.0
+        pre3[7, MOB_OFFSET + 11] = 1.0
+        pre3[7, MOB_OFFSET + 15] = 1.0
+        post3[7, SELF_OFFSET + 4] = 4.0 / 8.0
+        # 8: off-screen hiding (> 25u, zero visible targets, zero aggro, verb=NONE) -> -unengaged_stall_pen (#122b)!
+        post3[8, SELF_OFFSET + 4] = 4.0 / 8.0
+        # 9: wall-pushing into blocked ray clr=0.04 (move=4 -> ray_idx=3) while mob aggroed at 2.0u, speed=3.0 -> -wall_push_pen*(0.08/0.12)
+        pre3[9, MOB_OFFSET + 0] = 1.0
+        pre3[9, MOB_OFFSET + 2] = 2.0 / 25.0
+        pre3[9, MOB_OFFSET + 4] = 2.0 / 25.0
+        pre3[9, MOB_OFFSET + 12] = 1.0
+        pre3[9, MOB_OFFSET + 15] = 1.0
+        pre3[9, RAY_OFFSET + 3 * 4 + 0] = 0.04
+        post3[9, SELF_OFFSET + 3] = 3.0 / 8.0
+        # 10: pinned against wall next to mob (dist=2.0u <= 3.0u, move=4, verb=NONE, clr=0.0, post_speed=0.2 < 0.8) -> -(wall_push_pen + stall_pen)!
+        pre3[10, MOB_OFFSET + 0] = 1.0
+        pre3[10, MOB_OFFSET + 2] = 2.0 / 25.0
+        pre3[10, MOB_OFFSET + 4] = 2.0 / 25.0
+        pre3[10, MOB_OFFSET + 12] = 1.0
+        pre3[10, MOB_OFFSET + 15] = 1.0
+        pre3[10, RAY_OFFSET + 3 * 4 + 0] = 0.0
+        post3[10, SELF_OFFSET + 3] = 0.2 / 8.0
 
+        moves3 = np.array([0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4], dtype=np.uint8)
+        verbs3 = np.array(
+            [0, 0, 0, 0, ATTACK_SLOT_OFFSET + 1, ATTACK_SLOT_OFFSET, 0, 0, 0, 0, 0],
+            dtype=np.uint8,
+        )
         rew3 = compute_combat_shaping(
             pre3,
             post3,
-            np.zeros(4, dtype=np.uint8),
-            np.zeros(4, dtype=np.uint8),
-            np.zeros(4, dtype=np.float32),
-            np.zeros(4, dtype=np.uint8),
+            moves3,
+            verbs3,
+            np.zeros(11, dtype=np.float32),
+            np.zeros(11, dtype=np.uint8),
             [],
             rcfg,
         )
         self.assertAlmostEqual(float(rew3[0] - rew3[1]), -rcfg.unengaged_stall_pen, places=5)
         self.assertAlmostEqual(float(rew3[2] - rew3[1]), 0.0, places=5)
         self.assertAlmostEqual(float(rew3[3] - rew3[1]), 0.0, places=5)
+        self.assertAlmostEqual(float(rew3[4] - rew3[5]), -rcfg.unengaged_stall_pen, places=5)
+        self.assertAlmostEqual(float(rew3[5] - rew3[1]), 0.0, places=5)
+        self.assertAlmostEqual(float(rew3[6] - rew3[1]), -rcfg.dark_step_pen, places=5)
+        self.assertAlmostEqual(float(rew3[7] - rew3[1]), -rcfg.unengaged_stall_pen, places=5)
+        self.assertAlmostEqual(float(rew3[8] - rew3[1]), -rcfg.unengaged_stall_pen, places=5)
+        self.assertAlmostEqual(float(rew3[9] - rew3[1]), -rcfg.wall_push_pen * (0.08 / 0.12), places=5)
+        self.assertAlmostEqual(float(rew3[10] - rew3[1]), -(rcfg.wall_push_pen + rcfg.stall_pen), places=5)
 
         # Cross-engine warm-start allows engine_fingerprint mismatch ONLY when opt-in & obs_schema_hash matches
         with tempfile.TemporaryDirectory() as td:
@@ -1382,6 +1439,76 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             self.assertIn("[Table 2]", txt)
             self.assertIn("[Table 3]", txt)
             self.assertIn("[Table 4]", txt)
+
+    def test_kickstart_bc_train_only_collection_and_bptt_training(self) -> None:
+        from sim.combat_train import TRAIN_SEED_MIN, VAL_SEED_MIN
+        from sim.combat_train.bc import (
+            _assert_train_seeds,
+            collect_filtered_episodes,
+            pack_episodes_to_streams,
+            train_bc,
+        )
+
+        # Leak guard rejects Val/Test seeds
+        _assert_train_seeds([TRAIN_SEED_MIN, VAL_SEED_MIN - 1])
+        with self.assertRaises(ValueError):
+            _assert_train_seeds([VAL_SEED_MIN])
+
+        # Collect filtered baseline & teacher trajectories on mock env (`split="train"` strictly!)
+        seen_splits: list[str] = []
+
+        def _mock_factory(cfg: CombatSimConfig, n: int):
+            seen_splits.append(cfg.split)
+            return _MockCombatVecEnv(cfg, n, max_ep_steps=6)
+
+        eps_b, st_b = collect_filtered_episodes(
+            [0, 1, 24],  # 24 (`s1_monkey_normal`) must be silently excluded!
+            source="baseline",
+            target_per_scenario=2,
+            max_attempts_per_scenario=8,
+            num_envs=4,
+            env_factory=_mock_factory,
+        )
+        self.assertTrue(all(sp == "train" for sp in seen_splits))
+        self.assertNotIn("24", st_b["by_scenario"])
+        self.assertGreaterEqual(len(eps_b), 2)
+
+        model = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1)
+        eps_t, _ = collect_filtered_episodes(
+            [0],
+            source="teacher",
+            target_per_scenario=2,
+            max_attempts_per_scenario=8,
+            num_envs=4,
+            teacher_model=model,
+            device=torch.device("cpu"),
+            env_factory=_mock_factory,
+        )
+        all_eps = eps_b + eps_t
+        packed = pack_episodes_to_streams(
+            all_eps, num_streams=2, bptt_len=8, rng=np.random.default_rng(7)
+        )
+        self.assertEqual(packed["obs"].shape[0] % 8, 0)
+        self.assertEqual(float(packed["prev_done"][0, 0]), 1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_ckpt = Path(td) / "bc_test.pt"
+            trained, meta = train_bc(
+                all_eps,
+                init_ckpt=None,
+                out_ckpt=out_ckpt,
+                epochs=2,
+                num_streams=2,
+                bptt_len=8,
+                lr=1e-3,
+                device_str="cpu",
+                model_override=model,
+            )
+            self.assertTrue(out_ckpt.is_file())
+            self.assertEqual(meta["kind"], "bc_kickstart")
+            loaded, lmeta = load_checkpoint(out_ckpt, device="cpu")
+            self.assertEqual(lmeta["episodes"], len(all_eps))
+            self.assertEqual(loaded.hidden_dim, trained.hidden_dim)
 
 
 class TestServeHTTP(unittest.TestCase):
