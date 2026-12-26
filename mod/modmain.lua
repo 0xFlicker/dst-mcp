@@ -7035,9 +7035,24 @@ do
                 cleared, outcome, reason = true, "cleared", "threats_cleared"
             end
         elseif mode == "evade_and_escape" then
-            -- SIM_SEMANTICS_REV=6 unified escape: !elec_or_frozen, !slurper, !imminent_hazard,
-            -- no awake targeting mob <= 22.0u (484) and no awake hostile mob <= 14.0u (196), >= 1.0s active + 0.4s continuous.
-            local pursuing_or_close = elec_or_frozen
+            -- SIM_SEMANTICS_REV=7 unified escape (matches lib.rs & serve.py 1:1):
+            -- !elec_or_frozen, !slurper, !imminent_hazard, active_s >= 1.0 BEFORE clear_since accumulates,
+            -- escaped_proj >= 6.0 along (flee_dx, flee_dz) when has_flee_bearing,
+            -- no awake non-ordinary-monkey targeting <= 22.0u (484) and no awake hostile <= 14.0u (196),
+            -- then >= 0.4s continuous clearance.
+            if combat_rl.start_x == nil then combat_rl.start_x, combat_rl.start_z = px, pz end
+            local active_s = t - (combat_rl.started_at or t)
+            local bearing_ok = true
+            if combat_rl.has_flee_bearing then
+                local fdx, fdz = combat_rl.flee_dx or 0, combat_rl.flee_dz or 0
+                local fmag = math.sqrt(fdx * fdx + fdz * fdz)
+                if fmag > 1e-6 then
+                    local proj = (px - (combat_rl.start_x or px)) * (fdx / fmag)
+                        + (pz - (combat_rl.start_z or pz)) * (fdz / fmag)
+                    bearing_ok = (proj >= 6.0)
+                end
+            end
+            local pursuing_or_close = elec_or_frozen or (not bearing_ok) or (active_s < 1.0)
             if not pursuing_or_close then
                 for _, m in ipairs(mobs) do
                     if not m.dead and not m.sleeping and not is_normal_monkey_rec(m) then
@@ -7721,6 +7736,12 @@ do
         combat_rl.clear_since = nil
         combat_rl.pending_async_handoff = nil
         local player = G.ThePlayer
+        if player and player:IsValid() and player.Transform then
+            local sx, _, sz = player.Transform:GetWorldPosition()
+            combat_rl.start_x, combat_rl.start_z = sx, sz
+        else
+            combat_rl.start_x, combat_rl.start_z = nil, nil
+        end
         local hp0 = player and player:IsValid() and player.replica and player.replica.health
             and player.replica.health:GetCurrent() or nil
         combat_rl.health_before = hp0

@@ -134,6 +134,8 @@ class CombatLivePolicyEngine:
         self.last_seq: Optional[int] = None
         self.last_sim_t: Optional[float] = None
         self.start_sim_t: Optional[float] = None
+        self.start_px: Optional[float] = None
+        self.start_pz: Optional[float] = None
         self.last_px: float = 0.0
         self.last_pz: float = 0.0
         self.last_move: int = 0
@@ -186,6 +188,8 @@ class CombatLivePolicyEngine:
         self.last_seq = None
         self.last_sim_t = None
         self.start_sim_t = None
+        self.start_px = None
+        self.start_pz = None
         self.last_px = 0.0
         self.last_pz = 0.0
         self.last_move = 0
@@ -369,13 +373,30 @@ class CombatLivePolicyEngine:
                 reason = "threat_cleared"
                 outcome = "cleared"
         elif mode_id == GOAL_EVADE_AND_ESCAPE:
-            # SIM_SEMANTICS_REV=6 unified escape: !electrocuted && !frozen && !slurper && !imminent_hazard,
-            # no awake non-ordinary-monkey targeting <= 22.0u and no awake hostile <= 14.0u, >= 1.0s active + 0.4s continuous.
+            # SIM_SEMANTICS_REV=7 unified escape (matches lib.rs & modmain.lua 1:1):
+            # !electrocuted && !frozen && !slurper && !imminent_hazard,
+            # active >= 1.0s BEFORE accumulating continuous clearance,
+            # escaped_proj >= 6.0 along (flee_dx, flee_dz) when has_flee_bearing,
+            # no awake non-ordinary-monkey targeting <= 22.0u and no awake hostile <= 14.0u.
             elec_or_frozen = bool(p.get("electrocuted", False)) or bool(p.get("frozen", False))
-            elapsed_ok = (self.episode_steps >= 9) or (
-                sim_t is not None and self.start_sim_t is not None and (sim_t - self.start_sim_t) >= 1.0
-            )
-            if (not elec_or_frozen) and elapsed_ok:
+            if sim_t is not None and self.start_sim_t is not None:
+                elapsed_ok = (sim_t - self.start_sim_t) >= 1.0
+            else:
+                elapsed_ok = self.episode_steps >= 10
+            has_bearing = bool(goal.get("has_flee_bearing", False))
+            flee_dx = float(goal.get("flee_dx", 0.0) or 0.0)
+            flee_dz = float(goal.get("flee_dz", 0.0) or 0.0)
+            flee_mag = math.hypot(flee_dx, flee_dz)
+            if not has_bearing and flee_mag > 1e-3:
+                has_bearing = True
+            if has_bearing and flee_mag > 1e-6:
+                sx = self.start_px if self.start_px is not None else px
+                sz = self.start_pz if self.start_pz is not None else pz
+                escaped_proj = (px - sx) * (flee_dx / flee_mag) + (pz - sz) * (flee_dz / flee_mag)
+                bearing_ok = escaped_proj >= 6.0
+            else:
+                bearing_ok = True
+            if (not elec_or_frozen) and elapsed_ok and bearing_ok:
                 any_pursuer = any(
                     (not bool(m.get("sleeping", False)))
                     and (not self._is_normal_monkey(m))
@@ -543,6 +564,9 @@ class CombatLivePolicyEngine:
 
             if self.start_sim_t is None and sim_t is not None:
                 self.start_sim_t = sim_t
+            if self.start_px is None:
+                self.start_px = res.px
+                self.start_pz = res.pz
             handoff_ready, handoff_reason, handoff_outcome = self._evaluate_handoff(frame, res.mode_id, res.obs, sim_t)
 
             obs_t = torch.from_numpy(res.obs).unsqueeze(0).to(self.device)

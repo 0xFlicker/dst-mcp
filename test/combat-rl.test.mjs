@@ -1629,6 +1629,7 @@ local function noop() end
 local player_electrocuted = false
 local player_moving = false
 local player_attacking = false
+local player_x = 0.0
 local spider_dead = false
 local spider_x = 12.0
 local fire_active = true
@@ -1644,12 +1645,12 @@ local player_ent = {
         return false
     end,
     entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
-    GetDistanceSqToInst = function(_, other) local ox, _, oz = other.Transform:GetWorldPosition(); return ox*ox + oz*oz end,
+    GetDistanceSqToInst = function(_, other) local ox, _, oz = other.Transform:GetWorldPosition(); local dx = ox - player_x; return dx*dx + oz*oz end,
     GetPhysicsRadius = function() return 0.5 end,
     GetMoisture = function() return 0 end, GetMaxMoisture = function() return 100 end,
     IsInLight = function() return true end,
     LightWatcher = {GetLightValue = function() return 1.0 end},
-    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    Transform = {GetWorldPosition = function() return player_x, 0, 0 end, GetRotation = function() return 0 end},
     AnimState = {IsCurrentAnimation = function(_, n) return player_electrocuted and n == "shock" end, GetCurrentAnimationFrame = function() return 1 end},
     GetDisplayName = function() return "Wilson" end,
     components = {
@@ -1932,14 +1933,49 @@ exchange_tick()
 local active_while_elec = last_exchange_obs.observation.combat_rl.active
 exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
--- Clear electrocution -> >= 1.0s active + 0.4s clear -> escapes cleanly!
+-- Clear electrocution, but keep escaped_proj = 4.0 < 6.0 (flee_dx = -1) -> MUST STAY ACTIVE (P0-2 rev 7 parity)!
 player_electrocuted = false
+player_x = -4.0
+clock = clock + 0.1
+crl_task()
+clock = clock + 0.5
+crl_task()
+exchange_tick()
+local active_before_6u_proj = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- Reach escaped_proj = 6.5 >= 6.0 and hold >= 0.4s -> escapes cleanly!
+player_x = -6.5
 clock = clock + 0.1
 crl_task()
 clock = clock + 0.5
 crl_task()
 exchange_tick()
 local after_evade_snap = last_exchange_obs.observation.combat_rl
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- P0-2 rev 7: clear_since MUST NOT pre-accumulate before active_s >= 1.0!
+player_x = 0.0
+spider_x = 40.0
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "evade_and_escape", flee_dx = -1, flee_dz = 0, has_flee_bearing = true, url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "rev7-evade-mintime"},
+}), true, 200)
+player_x = -8.0 -- Already past 6u and no pursuer, at t = +0.5s (< 1.0s)!
+clock = clock + 0.5
+crl_task()
+-- At t = +1.1s (only 0.1s after active_s >= 1.0): if clear_since pre-accumulated at 0.5s, this would falsely exit!
+clock = clock + 0.6
+crl_task()
+exchange_tick()
+local active_evade_at_11s = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+-- After +0.45s more (>= 0.4s continuous clearance AFTER active_s >= 1.0) -> escapes cleanly!
+clock = clock + 0.45
+crl_task()
+exchange_tick()
+local after_evade_mintime_snap = last_exchange_obs.observation.combat_rl
+player_x = 0.0
 
 -- 0.20.4: Suppress legacy combat:update() whenever combat_rl.backend == "rl" even with active=false, ambush_armed=false!
 exchange_cb(jsonenv.encode_compliant({
@@ -1972,7 +2008,10 @@ TEST_RESULT = jsonenv.encode_compliant({
     after_fire_snap = after_fire_snap,
     active_after_completed_resync = active_after_completed_resync,
     active_while_elec = active_while_elec,
+    active_before_6u_proj = active_before_6u_proj,
     after_evade_snap = after_evade_snap,
+    active_evade_at_11s = active_evade_at_11s,
+    after_evade_mintime_snap = after_evade_mintime_snap,
     legacy_enc_while_rl_backend = legacy_enc_while_rl_backend,
 })
 `;
@@ -2003,8 +2042,12 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.after_fire_snap.last_receipt.outcome, 'cleared');
   assert.equal(out.active_after_completed_resync, false, 'Completed activation_id MUST NOT re-start on follow-up exchange sync');
   assert.equal(out.active_while_elec, true, 'P0-3: electrocution must veto evade_and_escape handoff even when pursuer > 22u');
-  assert.equal(out.after_evade_snap.active, false, 'evade_and_escape must hand off once clear of electrocution and pursuers');
+  assert.equal(out.active_before_6u_proj, true, 'P0-2 rev7: evade_and_escape with flee_bearing MUST veto handoff while escaped_proj < 6.0u');
+  assert.equal(out.after_evade_snap.active, false, 'evade_and_escape must hand off once clear of electrocution, pursuers, and >= 6.0u projected');
   assert.equal(out.after_evade_snap.last_receipt.outcome, 'escaped');
+  assert.equal(out.active_evade_at_11s, true, 'P0-2 rev7: evade_and_escape clear_since MUST NOT pre-accumulate before active_s >= 1.0s');
+  assert.equal(out.after_evade_mintime_snap.active, false, 'P0-2 rev7: evade_and_escape must hand off >= 0.4s after active_s >= 1.0s');
+  assert.equal(out.after_evade_mintime_snap.last_receipt.outcome, 'escaped');
   assert.equal(out.legacy_enc_while_rl_backend, false, '0.20.4: combat_update() MUST suppress legacy combat:update() whenever combat_rl.backend == "rl"');
 });
 
