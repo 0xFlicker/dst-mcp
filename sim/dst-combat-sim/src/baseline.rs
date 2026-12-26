@@ -1285,7 +1285,11 @@ impl ScriptedBaseline {
             .any(|m| !m.sleeping && m.dist < 4.8 && (m.anim == UnifiedAnim::Windup as u8 || m.anim == UnifiedAnim::AttackActive as u8));
         if let Some((slot, rx, rz, d, can_pick, contested)) = best_urgent_loot {
             let safe_snatch = mob_cnt == 0
-                || (!threat_imminent && (contested || nearest_awake_dist >= 4.2));
+                || (!threat_imminent
+                    && (contested
+                        || nearest_awake_dist >= 4.2
+                        || (d <= 2.6 && nearest_awake_dist >= 3.2)
+                        || (self.punish_steps >= 6 && d <= 4.0 && nearest_awake_dist >= 2.6)));
             if safe_snatch && !swing_active {
                 if can_pick {
                     return PolicyAction::new(0, VerbAction::pickup_loot_slot(slot));
@@ -1948,6 +1952,11 @@ impl ScriptedBaseline {
                             rx0 += (-self.pos_x / home_d) * 0.55;
                             rz0 += (-self.pos_z / home_d) * 0.55;
                         }
+                    } else if let Some((_, lrx, lrz, ld, _, _)) = best_urgent_loot {
+                        if ld > 8.0 {
+                            rx0 += (lrx / ld) * 0.55;
+                            rz0 += (lrz / ld) * 0.55;
+                        }
                     }
                     (rx0, rz0)
                 };
@@ -2045,7 +2054,13 @@ impl ScriptedBaseline {
                 self.punish_steps = 0;
                 self.punish_swings_left = 0;
                 let d = m.dist.max(0.1);
-                let (wx, wz) = (-m.rx / d, -m.rz / d);
+                let (mut wx, mut wz) = (-m.rx / d, -m.rz / d);
+                if let Some((_, lrx, lrz, ld, _, _)) = best_urgent_loot {
+                    if ld > 7.5 {
+                        wx += (lrx / ld) * 0.55;
+                        wz += (lrz / ld) * 0.55;
+                    }
+                }
                 self.bait_retreat_steps = match m.sp {
                     SpeciesId::Knight | SpeciesId::KnightNightmare => 4,
                     SpeciesId::Frankenpig => 4,
@@ -2170,12 +2185,18 @@ impl ScriptedBaseline {
                     return PolicyAction::new(pick_lit_dir(ax, az, true, 0.30, enforce_approach_light), VerbAction::None);
                 } else {
                     let d = m.dist.max(0.1);
-                    let (wx, wz) = if Self::is_linear_lunger_or_ranged(m.sp) {
+                    let (mut wx, mut wz) = if Self::is_linear_lunger_or_ranged(m.sp) {
                         (-m.rz / d * self.orbit_sign - (m.rx / d) * 0.45, m.rx / d * self.orbit_sign - (m.rz / d) * 0.45)
                     } else {
                         // PURE radial retreat exits 180° melee hit arcs at full 6.0 u/s!
                         (-m.rx / d, -m.rz / d)
                     };
+                    if let Some((_, lrx, lrz, ld, _, _)) = best_urgent_loot {
+                        if ld > 7.5 {
+                            wx += (lrx / ld) * 0.55;
+                            wz += (lrz / ld) * 0.55;
+                        }
+                    }
                     self.bait_retreat_steps = match m.sp {
                         SpeciesId::Tallbird | SpeciesId::Werepig | SpeciesId::Frankenpig => 6,
                         SpeciesId::RuinsNightmare => 5,

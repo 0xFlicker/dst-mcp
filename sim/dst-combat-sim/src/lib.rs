@@ -1267,7 +1267,7 @@ impl CombatEnv {
         let (charlie_hp_dmg, panflute_pulse) = self.player.tick_survival(
             self.tick,
             &self.arena,
-            &self.hazards,
+            &mut self.hazards,
             &burn_buf[..bn],
             extra_san_drain,
             &mut self.rng,
@@ -1323,11 +1323,12 @@ impl CombatEnv {
         }
 
         self.kills = self.kills.saturating_add(events.kills);
-        for (sp, mx, mz) in events.env_deaths {
+        for (sp, mx, mz, was_burning) in events.env_deaths {
             spawn_death_loot(
                 sp,
                 mx,
                 mz,
+                was_burning,
                 self.goal.loot_mode_urgent,
                 self.goal.loot_mode_wanted,
                 &self.arena,
@@ -1659,10 +1660,12 @@ impl CombatEnv {
         } else if sp == SpeciesId::Icehound {
             self.apply_icehound_cold_blast(mx, mz);
         }
+        let was_burning = self.mobs[idx].burn_rem_secs > 0.0 || self.mobs[idx].is_burning_tag;
         spawn_death_loot(
             sp,
             mx,
             mz,
+            was_burning,
             self.goal.loot_mode_urgent,
             self.goal.loot_mode_wanted,
             &self.arena,
@@ -2125,13 +2128,21 @@ impl CombatEnv {
         }
         let no_waves = self.pending_waves.is_empty();
         let no_imminent_hazard = !self.has_imminent_lethal_hazard();
-        let urgent_loot_done = !self.goal.loot_mode_urgent
-            || !self.hazards.loot.iter().any(|g| {
-                g.alive
-                    && g.is_urgent
-                    && !self.hazards.is_in_fire_danger(g.x, g.z)
-                    && self.player.can_pickup_loot(g)
-            });
+        let uncollected_urgent_cnt: u32 = if self.goal.loot_mode_urgent {
+            self.hazards
+                .loot
+                .iter()
+                .filter(|g| {
+                    g.alive
+                        && g.is_urgent
+                        && !self.hazards.is_in_fire_danger(g.x, g.z)
+                        && self.player.can_pickup_loot(g)
+                })
+                .count() as u32
+        } else {
+            0
+        };
+        let urgent_loot_done = uncollected_urgent_cnt == 0;
         let wanted_loot_done = !self.goal.loot_mode_wanted
             || !self.hazards.loot.iter().any(|g| {
                 g.alive
@@ -2159,7 +2170,21 @@ impl CombatEnv {
                     && no_waves
                     && no_imminent_hazard;
                 if combat_clear {
-                    if loot_done || self.post_clear_loot_ticks >= post_clear_grace_cap {
+                    if loot_done {
+                        self.done = true;
+                        self.outcome = Outcome::Won;
+                        return;
+                    }
+                    if self.post_clear_loot_ticks >= post_clear_grace_cap {
+                        if uncollected_urgent_cnt > 0 {
+                            self.hazards.urgent_loot_lost = self
+                                .hazards
+                                .urgent_loot_lost
+                                .saturating_add(uncollected_urgent_cnt);
+                            self.done = true;
+                            self.outcome = Outcome::Timeout;
+                            return;
+                        }
                         self.done = true;
                         self.outcome = Outcome::Won;
                         return;
@@ -2173,7 +2198,21 @@ impl CombatEnv {
                 let any_alive = self.mobs.iter().any(|m| m.alive()) || self.player.slurper_on_head;
                 let combat_clear = !any_alive && no_waves && no_imminent_hazard;
                 if combat_clear {
-                    if loot_done || self.post_clear_loot_ticks >= post_clear_grace_cap {
+                    if loot_done {
+                        self.done = true;
+                        self.outcome = Outcome::Won;
+                        return;
+                    }
+                    if self.post_clear_loot_ticks >= post_clear_grace_cap {
+                        if uncollected_urgent_cnt > 0 {
+                            self.hazards.urgent_loot_lost = self
+                                .hazards
+                                .urgent_loot_lost
+                                .saturating_add(uncollected_urgent_cnt);
+                            self.done = true;
+                            self.outcome = Outcome::Timeout;
+                            return;
+                        }
                         self.done = true;
                         self.outcome = Outcome::Won;
                         return;
@@ -2184,12 +2223,41 @@ impl CombatEnv {
                 }
             }
             GoalMode::DefendOnly => {
-                let any_threat = self.mobs.iter().any(|m| {
-                    m.alive() && (m.targeting_player() || m.is_hostile_to_player(&self.player) || m.is_goal_target)
-                }) || self.player.slurper_on_head;
-                let combat_clear = !any_threat && no_waves && no_imminent_hazard && self.tick >= 60;
+                // `rev 10` (`P1-11`): unified 3-way `DefendOnly` clear predicate matching Lua & `serve.py`!
+                let any_awake_targeting = self.mobs.iter().any(|m| {
+                    m.alive()
+                        && !m.is_sleeping_tag
+                        && m.targeting_player()
+                        && dist(self.player.x, self.player.z, m.x, m.z) <= 22.0
+                });
+                let any_awake_hostile = self.mobs.iter().any(|m| {
+                    m.alive()
+                        && !m.is_sleeping_tag
+                        && (m.is_hostile_to_player(&self.player) || m.is_goal_target)
+                        && dist(self.player.x, self.player.z, m.x, m.z) <= 14.0
+                });
+                let combat_clear = !any_awake_targeting
+                    && !any_awake_hostile
+                    && !self.player.slurper_on_head
+                    && no_waves
+                    && no_imminent_hazard
+                    && self.tick >= 60;
                 if combat_clear {
-                    if loot_done || self.post_clear_loot_ticks >= post_clear_grace_cap {
+                    if loot_done {
+                        self.done = true;
+                        self.outcome = Outcome::Won;
+                        return;
+                    }
+                    if self.post_clear_loot_ticks >= post_clear_grace_cap {
+                        if uncollected_urgent_cnt > 0 {
+                            self.hazards.urgent_loot_lost = self
+                                .hazards
+                                .urgent_loot_lost
+                                .saturating_add(uncollected_urgent_cnt);
+                            self.done = true;
+                            self.outcome = Outcome::Timeout;
+                            return;
+                        }
                         self.done = true;
                         self.outcome = Outcome::Won;
                         return;

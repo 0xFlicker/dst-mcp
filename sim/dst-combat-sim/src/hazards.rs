@@ -161,6 +161,7 @@ pub enum GearItem {
 pub enum LootItem {
     Gear(GearItem),
     Meat,
+    CookedMeat,
     Pigskin,
     MonsterMeat,
     SmallMeat,
@@ -187,6 +188,7 @@ pub enum LootItem {
     CutGrass,
     Flint,
     Logs,
+    Ash,
 }
 
 impl LootItem {
@@ -195,7 +197,7 @@ impl LootItem {
         match self {
             Self::Gear(_) => LootKind::DroppedGear,
             Self::Meat | Self::Pigskin => LootKind::UrgentMeatOrPigskin,
-            Self::Twigs | Self::CutGrass | Self::Flint | Self::Logs => LootKind::Supply,
+            Self::Twigs | Self::CutGrass | Self::Flint | Self::Logs | Self::Ash => LootKind::Supply,
             _ => LootKind::WantedMobDrop,
         }
     }
@@ -206,6 +208,7 @@ impl LootItem {
         matches!(
             self,
             Self::Meat
+                | Self::CookedMeat
                 | Self::MonsterMeat
                 | Self::SmallMeat
                 | Self::FrogLegs
@@ -221,6 +224,7 @@ impl LootItem {
         matches!(
             self,
             Self::Meat
+                | Self::CookedMeat
                 | Self::MonsterMeat
                 | Self::SmallMeat
                 | Self::FrogLegs
@@ -247,6 +251,7 @@ impl LootItem {
                 GearItem::CutGrass => "cutgrass",
             },
             Self::Meat => "meat",
+            Self::CookedMeat => "cookedmeat",
             Self::Pigskin => "pigskin",
             Self::MonsterMeat => "monstermeat",
             Self::SmallMeat => "smallmeat",
@@ -273,6 +278,7 @@ impl LootItem {
             Self::CutGrass => "cutgrass",
             Self::Flint => "flint",
             Self::Logs => "log",
+            Self::Ash => "ash",
         }
     }
 }
@@ -532,6 +538,10 @@ impl HazardWorld {
 
     /// Spawn a dropped combat gear item directly into the unified `combat_v2` `loot` table
     /// (`LootKind::DroppedGear = 0`, highest priority so fires/obstacles never evict it!).
+    /// `rev 10` (`P0-1`): `reward_eligible = false` on ALL `DroppedGear` so repeated Slurper
+    /// `headslurp -> DETACH_HEAD -> PICKUP_LOOT` or Frog `steal -> PICKUP_LOOT` cycles can NEVER
+    /// farm positive `+3.0` loot reward (recovery stays incentivized via `-5.0` `urgent_loot_lost`,
+    /// mandatory urgent completion, and armor/weapon utility!).
     pub fn spawn_dropped_gear(&mut self, x: f32, z: f32, item: GearItem) -> u32 {
         let is_urgent = !matches!(item, GearItem::CutGrass);
         let loot_item = LootItem::Gear(item);
@@ -545,7 +555,7 @@ impl HazardWorld {
             item: loot_item,
             is_urgent,
             is_wanted: true,
-            reward_eligible: true,
+            reward_eligible: false,
             edible_by_mobs: edible,
             age_secs: 0.0,
             alive: true,
@@ -597,7 +607,7 @@ impl HazardWorld {
             item,
             is_urgent,
             is_wanted: is_wanted || is_urgent,
-            reward_eligible: true,
+            reward_eligible: kind != LootKind::DroppedGear,
             edible_by_mobs: edible,
             age_secs: 0.0,
             alive: true,
@@ -736,7 +746,7 @@ impl HazardWorld {
             .position(|g| g.alive && g.id == id && dist_sq(x, z, g.x, g.z) <= r2)
         {
             let g = self.loot.remove(i);
-            if g.reward_eligible {
+            if g.reward_eligible && g.kind != LootKind::DroppedGear {
                 if g.is_urgent {
                     self.urgent_loot_collected = self.urgent_loot_collected.saturating_add(1);
                 } else if g.is_wanted {

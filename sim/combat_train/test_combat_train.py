@@ -682,6 +682,41 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         fr_arm["p"]["inv"]["items"] = [{"prefab": "footballhat", "count": 1, "pct": 0.50}]
         self.assertEqual(int(tracker.extract_frame(fr_arm).verb_mask[V_EQUIP_BEST_HEAD_ARMOR]), 1)
 
+        # #271 P1-5 & P1-6 regressions:
+        # 5) Explicit `wanted=False` / `urgent=False` are authoritative (lightbulb/blue_cap never promoted!)
+        fr_auth = self._base_frame(
+            sim_t=10.6,
+            mobs=[
+                {"id": "h_agg", "prefab": "hound", "x": 15.0, "z": 0.0, "hostile": True, "targeting": True},
+                {"id": "mk_idle", "prefab": "monkey", "x": 0.0, "z": 12.0, "hostile": False, "targeting": False},
+            ],
+            loot=[
+                {"id": "lb1", "prefab": "lightbulb", "x": 2.0, "z": 0.0, "kind_id": 2, "wanted": False, "urgent": False},
+                {"id": "ax1", "prefab": "axe", "x": 0.0, "z": 7.0, "dropped_gear": True, "urgent": False, "wanted": False},
+                {"id": "mt_agg", "prefab": "meat", "x": 3.0, "z": 0.0, "urgent": True, "wanted": True},
+            ],
+        )
+        fr_auth["goal"]["loot_mode"] = "wanted"
+        res_auth = tracker.extract_frame(fr_auth)
+        lb_i = res_auth.loot_guids.index("lb1")
+        ax_i = res_auth.loot_guids.index("ax1")
+        mt_i = res_auth.loot_guids.index("mt_agg")
+        self.assertFalse(res_auth.loot_wanted[lb_i])
+        self.assertEqual(int(res_auth.verb_mask[loot_slot_verb(lb_i)]), 0)
+        # Non-edible dropped gear <=10u from unaggroed monkey_normal IS contested!
+        self.assertEqual(float(res_auth.obs[LOOT_OFFSET + ax_i * LOOT_FEAT_DIM + 8]), 1.0)
+        # Meat near targeting hound (not unaggroed!) is NOT contested by targeting hound!
+        self.assertEqual(float(res_auth.obs[LOOT_OFFSET + mt_i * LOOT_FEAT_DIM + 8]), 0.0)
+        # Unaggroed hound <=30u DOES contest edible meat!
+        fr_auth2 = self._base_frame(
+            sim_t=10.7,
+            mobs=[{"id": "h_idle", "prefab": "hound", "x": 25.0, "z": 0.0, "hostile": True, "targeting": False}],
+            loot=[{"id": "mt_idle", "prefab": "meat", "x": 3.0, "z": 0.0, "urgent": True, "wanted": True}],
+        )
+        res_auth2 = tracker.extract_frame(fr_auth2)
+        mt2_i = res_auth2.loot_guids.index("mt_idle")
+        self.assertEqual(float(res_auth2.obs[LOOT_OFFSET + mt2_i * LOOT_FEAT_DIM + 8]), 1.0)
+
     def test_frankenpig_panflute_immunity_and_susceptible_contrast(self) -> None:
         tracker = CombatFrameObsTracker()
         fr = self._base_frame(
@@ -1174,10 +1209,11 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         post_m[0, SELF_OFFSET + 44] = 0.95
         pre_m[0, SELF_OFFSET + 45] = 1.0
         post_m[0, SELF_OFFSET + 45] = (735.0 - 19.0) / 735.0
-        # (c) completed intermediate rope craft (craft_steps_pre=10 >= 9) exempt from craft_cancel_pen,
-        # while early abort (craft_steps_pre=3 < 9) IS penalized!
+        # (c) completed intermediate rope craft (craft_steps_pre=10) exempt from craft_cancel_pen,
+        # while early abort (craft_steps_pre=3) AND late walk-cancel (craft_steps_pre=9 + walking!) ARE penalized!
         pre_m[1, SELF_OFFSET + 13] = 1.0
         pre_m[2, SELF_OFFSET + 13] = 1.0
+        post_m[2, SELF_OFFSET + 3] = 6.0 / 8.0
         # (d) overcraft_pen fires on `|` (3 spare hats, 0 spare bodies)
         pre_m[1, SELF_OFFSET + 47] = 3.0 / 4.0
         rm = compute_combat_shaping(
@@ -1189,7 +1225,7 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             np.zeros(3, dtype=np.uint8),
             [],
             rcfg,
-            craft_steps_pre=np.array([0, 10, 3], dtype=np.int32),
+            craft_steps_pre=np.array([0, 10, 9], dtype=np.int32),
         )
         self.assertAlmostEqual(
             float(rm[0]),

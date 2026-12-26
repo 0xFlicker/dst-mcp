@@ -167,7 +167,8 @@ pub struct MobTickEvents {
     pub slurtle_explosions: Vec<(f32, f32)>,
     pub firehound_deaths: Vec<(f32, f32)>,
     pub icehound_deaths: Vec<(f32, f32)>,
-    pub env_deaths: Vec<(SpeciesId, f32, f32)>,
+    /// `(species, x, z, was_burning)` for burn & slurtle burn-explosion deaths.
+    pub env_deaths: Vec<(SpeciesId, f32, f32, bool)>,
     pub frog_steal_pos: Vec<(f32, f32)>,
     pub slurper_attach_idx: Option<usize>,
     pub sanity_gain: f32,
@@ -675,6 +676,24 @@ impl Mob {
             self.target_loot_id = 0;
         }
         self.sync_client_tags(false);
+    }
+
+    /// `rev 10` (`P1-5`): Exact 3-way shared loot contestation scan radius (`obs.rs` = `dataset.py` = `modmain.lua`).
+    /// `hound*`: `30.0u`; `werepig`/`spider*`/`pigman`/`monkey_normal`: `10.0u`; all others: `0.0`.
+    #[inline]
+    pub fn loot_contest_radius(&self) -> f32 {
+        match self.species {
+            SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 30.0,
+            SpeciesId::Werepig
+            | SpeciesId::Spider
+            | SpeciesId::SpiderWarrior
+            | SpeciesId::SpiderHider
+            | SpeciesId::SpiderSpitter
+            | SpeciesId::SpiderDropper
+            | SpeciesId::Pigman
+            | SpeciesId::MonkeyNormal => 10.0,
+            _ => 0.0,
+        }
     }
 
     /// True if this mob can currently approach & eat/steal `g` per Build `768999` (`#252` §4):
@@ -1270,9 +1289,9 @@ impl Mob {
             self.burn_rem_secs = (self.burn_rem_secs - DT).max(0.0);
             if matches!(self.species, SpeciesId::Slurtle | SpeciesId::Snurtle) {
                 if self.burn_rem_secs <= 0.0 {
-                    // BOOM! 300 dmg in 3.0u radius, kills slurtle/snurtle!
+                    // BOOM! 300 dmg in 3.0u radius, kills slurtle/snurtle (burnt)!
                     events.slurtle_explosions.push((self.x, self.z));
-                    events.env_deaths.push((self.species, self.x, self.z));
+                    events.env_deaths.push((self.species, self.x, self.z, true));
                     self.hp = 0.0;
                     self.enter_state(MobState::Dead, 33);
                     events.kills += 1;
@@ -1287,7 +1306,7 @@ impl Mob {
                     } else if self.species == SpeciesId::Icehound {
                         events.icehound_deaths.push((self.x, self.z));
                     }
-                    events.env_deaths.push((self.species, self.x, self.z));
+                    events.env_deaths.push((self.species, self.x, self.z, true));
                     events.kills += 1;
                     self.enter_state(MobState::Dead, 30);
                     return;
@@ -3156,11 +3175,14 @@ pub fn apply_share_target(
 /// Spawn exact Build `768999` mob death loot drops (`#252` §3) with `0.5..1.8u` passable scatter.
 /// - Emits urgent `meat` / `pigskin` whenever `loot_mode_urgent` is active.
 /// - Emits wanted mob drops whenever `loot_mode_wanted` is active.
+/// - `rev 10` (`P1-7`, `lootdropper.lua:415-445`): when `was_burning == true`, cookable `Meat`
+///   converts to `CookedMeat` (non-raw, `is_urgent = false`) and non-cookable items convert to `Ash`!
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_death_loot(
     sp: SpeciesId,
     mx: f32,
     mz: f32,
+    was_burning: bool,
     loot_mode_urgent: bool,
     loot_mode_wanted: bool,
     arena: &ArenaState,
@@ -3171,13 +3193,32 @@ pub fn spawn_death_loot(
         return;
     }
     let mut emit = |item: LootItem, count: usize, urgent_eligible: bool, rng: &mut Rng| {
-        let is_urgent = urgent_eligible && loot_mode_urgent;
-        let is_wanted = loot_mode_wanted || is_urgent;
-        if !is_urgent && !loot_mode_wanted {
+        let (eff_item, eff_urgent_eligible) = if was_burning {
+            match item {
+                LootItem::Meat => (LootItem::CookedMeat, false),
+                LootItem::MonsterMeat
+                | LootItem::SmallMeat
+                | LootItem::FrogLegs
+                | LootItem::BatWing
+                | LootItem::Carrot => (item, false),
+                _ => (LootItem::Ash, false),
+            }
+        } else {
+            (item, urgent_eligible)
+        };
+        let is_urgent = eff_urgent_eligible && loot_mode_urgent;
+        let is_wanted = if eff_item == LootItem::Ash {
+            false
+        } else {
+            loot_mode_wanted || is_urgent
+        };
+        let keep_burnt_drop =
+            was_burning && (loot_mode_wanted || (urgent_eligible && loot_mode_urgent));
+        if !is_urgent && !is_wanted && !keep_burnt_drop {
             return;
         }
         for _ in 0..count {
-            hazards.spawn_loot_scattered(mx, mz, item, is_urgent, is_wanted, arena, rng);
+            hazards.spawn_loot_scattered(mx, mz, eff_item, is_urgent, is_wanted, arena, rng);
         }
     };
     match sp {

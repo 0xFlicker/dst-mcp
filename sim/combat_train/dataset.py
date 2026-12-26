@@ -1826,12 +1826,32 @@ class CombatFrameObsTracker:
                 or lt.get("stolen")
                 or pref in DROPPED_GEAR_PREFABS
             )
-            is_urgent = bool(lt.get("urgent", lt.get("is_urgent", False))) or (
-                pref in urgent_loot_set and (loot_mode_urgent or lt.get("kind_id") == LOOT_URGENT_MEAT_PIGSKIN)
+            has_explicit_urgent = (
+                ("urgent" in lt and lt["urgent"] is not None)
+                or ("is_urgent" in lt and lt["is_urgent"] is not None)
             )
-            is_wanted = bool(lt.get("wanted", lt.get("is_wanted", False))) or is_urgent or is_dropped_gear or (
-                pref in optional_loot_set and loot_mode_wanted
-            ) or (loot_mode_str == "all_drops")
+            if has_explicit_urgent:
+                raw_u = lt["urgent"] if ("urgent" in lt and lt["urgent"] is not None) else lt["is_urgent"]
+                is_urgent = bool(raw_u)
+            else:
+                is_urgent = pref in urgent_loot_set and (
+                    loot_mode_urgent or lt.get("kind_id") == LOOT_URGENT_MEAT_PIGSKIN
+                )
+
+            has_explicit_wanted = (
+                ("wanted" in lt and lt["wanted"] is not None)
+                or ("is_wanted" in lt and lt["is_wanted"] is not None)
+            )
+            if has_explicit_wanted:
+                raw_w = lt["wanted"] if ("wanted" in lt and lt["wanted"] is not None) else lt["is_wanted"]
+                is_wanted = bool(raw_w)
+            else:
+                is_wanted = (
+                    is_urgent
+                    or is_dropped_gear
+                    or (pref in optional_loot_set and loot_mode_wanted)
+                    or (loot_mode_str == "all_drops")
+                )
 
             if lt.get("kind_id") is not None or lt.get("loot_kind_id") is not None:
                 raw_lk = lt.get("loot_kind_id") if lt.get("loot_kind_id") is not None else lt.get("kind_id")
@@ -1840,7 +1860,7 @@ class CombatFrameObsTracker:
                 lkind = LOOT_DROPPED_GEAR
             elif is_urgent:
                 lkind = LOOT_URGENT_MEAT_PIGSKIN
-            elif pref in optional_loot_set or (is_wanted and pref not in SUPPLY_LOOT_PREFABS):
+            elif is_wanted and pref not in SUPPLY_LOOT_PREFABS:
                 lkind = LOOT_WANTED_MOB_DROP
             else:
                 lkind = LOOT_SUPPLY
@@ -1861,17 +1881,31 @@ class CombatFrameObsTracker:
                 contested = bool(lt["contested_by_mob"])
             else:
                 contested = False
-                if edible:
-                    for m in top_mobs:
-                        sp = m["species_id"]
-                        md = math.hypot(m["x"] - lx, m["z"] - lz)
-                        # Build 768999 (#252): werepig/spider/pigman/monkey_normal 10u, hound* 30u
-                        if sp in (0, 1, 2, 3, 4, 7, 9, 24) and md <= 10.0:
-                            contested = True
-                            break
-                        if sp in (10, 11, 12) and md <= 30.0:
-                            contested = True
-                            break
+                for m in top_mobs:
+                    if m["is_sleeping"]:
+                        continue
+                    sp = m["species_id"]
+                    md = math.hypot(m["x"] - lx, m["z"] - lz)
+                    # Build 768999 (#271) 3-way contested-loot parity:
+                    # - monkey_normal (24): unaggroed <=10u steals ANY loose item (incl. non-edible gear)
+                    # - werepig (7): edible <=10u even while aggroed/targeting
+                    # - spider* (0..4) / pigman (9): edible & unaggroed <=10u
+                    # - hound* (10..12): edible & unaggroed <=30u
+                    # - monkey_nightmare (25): never steals
+                    if sp == 24 and (not m["targeting_player"]) and md <= 10.0:
+                        contested = True
+                        break
+                    if not edible:
+                        continue
+                    if sp == 7 and md <= 10.0:
+                        contested = True
+                        break
+                    if sp in (0, 1, 2, 3, 4, 9) and (not m["targeting_player"]) and md <= 10.0:
+                        contested = True
+                        break
+                    if sp in (10, 11, 12) and (not m["targeting_player"]) and md <= 30.0:
+                        contested = True
+                        break
             if lt.get("in_fire_danger") is not None:
                 in_fire = bool(lt["in_fire_danger"])
             else:
@@ -1881,6 +1915,10 @@ class CombatFrameObsTracker:
             l_age = float(lt["age_s"]) if lt.get("age_s") is not None else max(0.0, t - first_lt)
 
             seen_loot_guids.add(l_guid)
+            final_urgent = is_urgent if has_explicit_urgent else (is_urgent or lkind == LOOT_URGENT_MEAT_PIGSKIN)
+            final_wanted = is_wanted if has_explicit_wanted else (
+                is_wanted or lkind in (LOOT_DROPPED_GEAR, LOOT_URGENT_MEAT_PIGSKIN, LOOT_WANTED_MOB_DROP)
+            )
             loot_records.append(
                 {
                     "guid": l_guid,
@@ -1889,8 +1927,8 @@ class CombatFrameObsTracker:
                     "x": lx,
                     "z": lz,
                     "dist": dist,
-                    "is_urgent": is_urgent or lkind == LOOT_URGENT_MEAT_PIGSKIN,
-                    "is_wanted": is_wanted or lkind in (LOOT_DROPPED_GEAR, LOOT_URGENT_MEAT_PIGSKIN, LOOT_WANTED_MOB_DROP),
+                    "is_urgent": final_urgent,
+                    "is_wanted": final_wanted,
                     "can_pickup_now": can_pickup_now,
                     "contested_by_mob": contested,
                     "edible_by_mobs": edible,

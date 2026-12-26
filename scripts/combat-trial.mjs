@@ -251,10 +251,11 @@ export function scoreAttempt({ scenario, server, final, actionResults, timedOut,
   const requiredMeat = Math.max(1, lootHunt?.dropped?.meat ?? 4);
   const lootHuntComplete = scenario !== 'beefalo_meat_hunt'
     || ((lootHunt?.collected?.meat ?? 0) >= requiredMeat && (final?.inventory?.counts == null || (final.inventory.counts.meat ?? 0) >= requiredMeat));
+  const nonLightSwap = (server?.weapon_swaps ?? []).some(s => s?.prefab && s.prefab !== 'torch' && s.prefab !== 'lantern');
   const lowDurWeaponComplete = scenario !== 'low_dur_weapon'
     || (server?.crafts == null && server?.weapon_swaps == null)
     || Object.keys(server?.crafts ?? {}).some(r => ['hambat', 'spear', 'axe', 'pickaxe'].includes(r))
-    || (server?.weapon_swaps?.length ?? 0) > 0;
+    || nonLightSwap;
   const victory = Boolean(server && !timedOut && !server.player_dead && health > 0 && server.kills === wanted
     && server.player_kills + rookKills === wanted);
   const confirmedWin = victory && clean && (!herd || herd.complete) && houseComplete && lootHuntComplete && lowDurWeaponComplete && clientKills >= wanted && nativeCleared;

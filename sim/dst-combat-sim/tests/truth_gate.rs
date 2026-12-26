@@ -2991,7 +2991,7 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         engine_fingerprint()
     );
     assert_eq!(OBS_SCHEMA_VERSION, "combat_v2");
-    assert_eq!(SIM_SEMANTICS_REV, 9);
+    assert_eq!(SIM_SEMANTICS_REV, 10);
     assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c, "OBS_SCHEMA_HASH MUST remain frozen!");
     assert_eq!(OBS_DIM, 948);
     assert_eq!(VERB_ACTIONS, 44);
@@ -3330,7 +3330,7 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
 #[test]
 fn truth_gate_rev9_codex_p0_p1_regressions() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 9);
+    assert!(SIM_SEMANTICS_REV >= 9);
     assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c);
     println!(
         "REV9_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
@@ -3554,7 +3554,7 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
         for _ in 0..400 {
             let mut hz = dst_combat_sim::hazards::HazardWorld::new();
             dst_combat_sim::mobs::spawn_death_loot(
-                SpeciesId::Hound, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+                SpeciesId::Hound, 0.0, 0.0, false, true, true, &arena, &mut hz, &mut rng,
             );
             for g in &hz.loot {
                 match g.item {
@@ -3582,28 +3582,28 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
         for _ in 0..200 {
             let mut hz = dst_combat_sim::hazards::HazardWorld::new();
             dst_combat_sim::mobs::spawn_death_loot(
-                SpeciesId::Firehound, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+                SpeciesId::Firehound, 0.0, 0.0, false, true, true, &arena, &mut hz, &mut rng,
             );
             fh_teeth += hz.loot.iter().filter(|g| g.item == LootItem::Houndstooth).count() as u32;
             fh_red += hz.loot.iter().filter(|g| g.item == LootItem::RedGem).count() as u32;
 
             hz.loot.clear();
             dst_combat_sim::mobs::spawn_death_loot(
-                SpeciesId::Icehound, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+                SpeciesId::Icehound, 0.0, 0.0, false, true, true, &arena, &mut hz, &mut rng,
             );
             ih_teeth += hz.loot.iter().filter(|g| g.item == LootItem::Houndstooth).count() as u32;
             ih_blue += hz.loot.iter().filter(|g| g.item == LootItem::BlueGem).count() as u32;
 
             hz.loot.clear();
             dst_combat_sim::mobs::spawn_death_loot(
-                SpeciesId::Slurper, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+                SpeciesId::Slurper, 0.0, 0.0, false, true, true, &arena, &mut hz, &mut rng,
             );
             sl_bulbs += hz.loot.iter().filter(|g| g.item == LootItem::LightBulb).count() as u32;
             sl_pelt += hz.loot.iter().filter(|g| g.item == LootItem::SlurperPelt).count() as u32;
 
             hz.loot.clear();
             dst_combat_sim::mobs::spawn_death_loot(
-                SpeciesId::Bunnyman, 0.0, 0.0, true, true, &arena, &mut hz, &mut rng,
+                SpeciesId::Bunnyman, 0.0, 0.0, false, true, true, &arena, &mut hz, &mut rng,
             );
             assert_eq!(hz.loot.len(), 1, "Bunnyman drops exactly 1 random item (3:3:2)");
             match hz.loot[0].item {
@@ -3623,12 +3623,12 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
 
         let mut hz_bl = dst_combat_sim::hazards::HazardWorld::new();
         dst_combat_sim::mobs::spawn_death_loot(
-            SpeciesId::BunnymanBeardlord, 0.0, 0.0, true, true, &arena, &mut hz_bl, &mut rng,
+            SpeciesId::BunnymanBeardlord, 0.0, 0.0, false, true, true, &arena, &mut hz_bl, &mut rng,
         );
         assert_eq!(hz_bl.loot.iter().filter(|g| g.item == LootItem::BeardHair).count(), 2);
         assert_eq!(hz_bl.loot.iter().filter(|g| g.item == LootItem::MonsterMeat).count(), 1);
 
-        // Burn-death emits death loot!
+        // Burn-death emits converted cooked loot (`rev 10` P1-7: CookedMeat, NOT raw urgent Meat!)
         let mut cfg = SimConfig::default();
         cfg.arena_index = Some(0);
         cfg.latency = LatencyConfig::zero();
@@ -3639,7 +3639,11 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
         eb.mobs[0].burn_rem_secs = 2.0;
         eb.step_single_tick();
         assert!(eb.mobs[0].is_dead_tag);
-        assert_eq!(eb.hazards.loot.len(), 4, "P1: Burn-death Beefalo MUST emit 4x Meat loot!");
+        assert_eq!(eb.hazards.loot.len(), 4, "P1-7: Burn-death Beefalo MUST emit 4x CookedMeat!");
+        assert!(
+            eb.hazards.loot.iter().all(|g| g.item == LootItem::CookedMeat && !g.is_urgent),
+            "P1-7: Burn-death Beefalo drops CookedMeat (is_urgent=false), NOT raw Meat!"
+        );
     }
 
     // 6. P1: Clockwork passive retarget (`10u`/`12u`) & `KeepTarget` (target-only `>= 40u`) + Werepig 30% howl!
@@ -3731,10 +3735,10 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
             ed.step_single_tick();
             assert!(!ed.done, "P1: DefendOnly must hold during 6.0s grace window!");
         }
-        ed.step_single_tick(); // tick 180 -> grace cap reached!
+        ed.step_single_tick(); // tick 180 -> grace cap reached with uncollected urgent meat -> Timeout (NOT Won!)
         assert!(
-            ed.done && ed.outcome == Outcome::Won,
-            "P1: Post-clear loot grace cap MUST resolve Won cleanly at 6.0s (180t)!"
+            ed.done && ed.outcome == Outcome::Timeout && ed.hazards.urgent_loot_lost == 1,
+            "P1-3: Grace expiry with uncollected mandatory urgent loot MUST resolve Timeout + urgent_loot_lost!"
         );
 
         // Randomizer excludes unmodeled-proc `RuinsBat` and `RuinsHat`!
@@ -3793,5 +3797,293 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
             "P2: Killing-blow replay frame MUST preserve non-empty PRE-step pointer target_id (got frame={last:?})!"
         );
         let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+// ===========================================================================
+// `SIM_SEMANTICS_REV = 10` Truth Gate — Codex `#270`/`#271` Regressions:
+// P0-1 Slurper/Frog gear-farming blocked, P1-3 mandatory urgent loot grace
+// timeout + penalty, P1-9 clamped `total_armor_lost`, P1-7 burn-death cooked/ash
+// conversion, P1-5 contested loot (`hound* 30u`), P1-11 unified `DefendOnly`,
+// and P1-8 full-inventory craft overflow & `hambat` rot replacement!
+// ===========================================================================
+#[test]
+fn truth_gate_rev10_codex_p0_p1_regressions() {
+    let bank = test_bank();
+    assert_eq!(SIM_SEMANTICS_REV, 10);
+    assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c);
+    println!(
+        "REV10_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // 1. P0-1: Repeated Slurper `headslurp -> DETACH_HEAD -> PICKUP_LOOT` AND Frog `steal -> PICKUP_LOOT`
+    //    MUST pay `<= 0.0` net reward (zero gear-recovery farming loop!).
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Slurper as u32);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 1001);
+        e.arena.needs_light = false;
+        e.goal.loot_mode_urgent = true;
+        e.goal.loot_mode_wanted = true;
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+        e.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+        e.mobs[0].x = 12.0;
+        e.mobs[0].z = 0.0;
+        e.mobs[0].target = MobTarget::None;
+
+        let mut total_r = 0.0f32;
+        for _ in 0..3 {
+            // Simulate Slurper headslurp attach knocking FootballHat onto the floor (0 hits taken!)
+            e.player
+                .attach_slurper(e.mobs[0].id, e.mobs[0].hp, e.tick + 150, &mut e.hazards);
+            e.mobs[0].absorbed_on_head = true;
+            assert!(e.player.slurper_on_head && e.player.head_armor.is_none());
+            assert_eq!(e.hazards.loot.len(), 1);
+            assert!(e.hazards.loot[0].is_urgent && !e.hazards.loot[0].reward_eligible);
+            // Instant 0t DETACH_HEAD
+            let _ = e.observe();
+            assert!(e.action_mask().verb_ok[VerbAction::DetachHead as usize]);
+            total_r += e.step(PolicyAction::new(0, VerbAction::DetachHead)).reward;
+            assert!(!e.player.slurper_on_head);
+            // Keep slurper out of melee while Wilson picks up his helmet
+            e.mobs[0].x = 12.0;
+            e.mobs[0].target = MobTarget::None;
+            // PICKUP_LOOT_0 recovers helmet directly into HEAD slot
+            let _ = e.observe();
+            assert!(e.action_mask().verb_ok[VerbAction::PickupLoot0 as usize]);
+            total_r += e.step(PolicyAction::new(0, VerbAction::PickupLoot0)).reward;
+            for _ in 0..4 {
+                if e.player.head_armor.is_some() {
+                    break;
+                }
+                total_r += e.step(PolicyAction::HOLD).reward;
+            }
+            assert!(e.player.head_armor.is_some(), "P0-1: Helmet must still be cleanly recoverable!");
+        }
+        assert_eq!(
+            e.hazards.urgent_loot_collected, 0,
+            "P0-1: DroppedGear recovery MUST NEVER increment urgent_loot_collected!"
+        );
+        assert_eq!(
+            e.hazards.wanted_loot_collected, 0,
+            "P0-1: DroppedGear recovery MUST NEVER increment wanted_loot_collected!"
+        );
+        assert!(
+            total_r <= 0.0,
+            "P0-1: 3x Slurper headslurp->detach->pickup loop MUST pay <= 0.0 reward (got {total_r:.3})!"
+        );
+
+        // Frog steal -> pickup also pays <= 0.0
+        e.player.trailmix_cnt = 2;
+        assert!(e.player.steal_one_item(e.player.x + 1.0, e.player.z, &mut e.hazards));
+        let mut frog_r = 0.0f32;
+        let _ = e.observe();
+        frog_r += e.step(PolicyAction::new(0, VerbAction::PickupLoot0)).reward;
+        for _ in 0..4 {
+            if e.hazards.loot.is_empty() {
+                break;
+            }
+            frog_r += e.step(PolicyAction::HOLD).reward;
+        }
+        assert!(e.hazards.loot.is_empty() && e.player.trailmix_cnt == 2);
+        assert!(frog_r <= 0.0, "P0-1: Frog stolen gear recovery MUST NOT farm positive reward!");
+    }
+
+    // 2. P1-3: `sid=72` killing Beefalo & ignoring 4 mandatory meats for 6s resolves `Timeout` + `-20` urgent loss (NEVER `Won`!)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(72); // Beefalo meat hunt (`loot_mode_urgent = true`)
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 1002);
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+        e.mobs[0].x = 1.8;
+        e.mobs[0].z = 0.0;
+        e.mobs[0].hp = 10.0;
+        let _ = e.observe();
+        let mut r_sum = e.step(PolicyAction::new(0, VerbAction::AttackSlot0)).reward;
+        for _ in 0..80 {
+            if e.done {
+                break;
+            }
+            r_sum += e.step(PolicyAction::HOLD).reward;
+        }
+        assert!(e.done, "P1-3: Episode must terminate after 6s grace!");
+        assert_eq!(
+            e.outcome,
+            Outcome::Timeout,
+            "P1-3: Ignoring 4/4 mandatory Beefalo meats for 6s MUST terminate Timeout (NOT Won)!"
+        );
+        assert_eq!(e.hazards.urgent_loot_lost, 4);
+        assert!(
+            r_sum < -10.0,
+            "P1-3: Ignoring 4/4 mandatory meats must yield strongly negative return (got {r_sum:.2})!"
+        );
+    }
+
+    // 3. P1-9: `total_armor_lost` clamps wear to remaining durability on break (no overcharging!)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.scenario_id = Some(0);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 1003);
+        e.player.head_armor = Some(ArmorPiece {
+            kind: ArmorKind::FootballHat,
+            durability: 1.0,
+        });
+        e.player.body_armor = None;
+        e.player.total_armor_lost = 0.0;
+        let hp_lost = e.player.apply_damage(40.0, false, false);
+        assert!((hp_lost - 8.0).abs() < 1e-3);
+        assert!(e.player.head_armor.is_none() && e.player.armor_breaks == 1);
+        assert!(
+            (e.player.total_armor_lost - 1.0).abs() < 1e-4,
+            "P1-9: 1.0-dur helmet breaking on 32.0 allocated wear MUST record 1.0 armor lost (got {:.3})!",
+            e.player.total_armor_lost
+        );
+    }
+
+    // 4. P1-7: Burning melee kill on Werepig converts Meat -> CookedMeat (non-urgent, non-Ham-Bat) & Pigskin -> Ash!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Werepig as u32);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 1004);
+        e.goal.loot_mode_urgent = true;
+        e.goal.loot_mode_wanted = true;
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+        e.mobs[0].x = 1.8;
+        e.mobs[0].z = 0.0;
+        e.mobs[0].hp = 10.0;
+        e.mobs[0].burn_rem_secs = 4.0;
+        e.mobs[0].is_burning_tag = true;
+        e.player.start_swing(e.tick, e.mobs[0].id, 1.8, 0.0);
+        for _ in 0..10 {
+            e.step_single_tick();
+        }
+        assert!(e.mobs[0].is_dead_tag);
+        let cooked_cnt = e.hazards.loot.iter().filter(|g| g.item == LootItem::CookedMeat).count();
+        let ash_cnt = e.hazards.loot.iter().filter(|g| g.item == LootItem::Ash).count();
+        let raw_cnt = e.hazards.loot.iter().filter(|g| g.item == LootItem::Meat || g.item == LootItem::Pigskin).count();
+        assert_eq!(cooked_cnt, 2, "P1-7: Burning Werepig drops 2x CookedMeat!");
+        assert_eq!(ash_cnt, 1, "P1-7: Burning Werepig Pigskin turns to Ash!");
+        assert_eq!(raw_cnt, 0, "P1-7: Burning Werepig must drop 0 raw Meat/Pigskin!");
+        assert!(e.hazards.loot.iter().all(|g| !g.is_urgent));
+        // Picking up CookedMeat adds to other_meat_cnt (NOT raw_meat_or_egg_cnt -> cannot craft Ham Bat!)
+        e.player.raw_meat_or_egg_cnt = 0;
+        e.player.other_meat_cnt = 0;
+        e.player.pickup_loot_item(LootItem::CookedMeat, &mut e.hazards);
+        assert_eq!(e.player.raw_meat_or_egg_cnt, 0);
+        assert_eq!(e.player.other_meat_cnt, 1);
+        assert!(e.player.carrying_meat());
+    }
+
+    // 5. P1-5 Contested loot (`hound* 30u`, unaggroed `monkey_normal 10u` non-edible) & P1-11 `DefendOnly` clear!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(SpeciesId::Hound as u32);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1005);
+        e.goal.loot_mode_urgent = true;
+        e.player.x = 0.0;
+        e.player.z = 0.0;
+        e.hazards.spawn_loot(2.0, 0.0, LootItem::Meat, true, true);
+        // Unaggroed Hound at 27u from Meat (<= 30u!) -> contested = 1.0!
+        e.mobs[0].x = 29.0;
+        e.mobs[0].z = 0.0;
+        e.mobs[0].target = MobTarget::None;
+        let obs1 = e.observe();
+        assert_eq!(obs1[OFF_LOOT + 8], 1.0, "P1-5: Unaggroed Hound at 27u (<=30u) MUST contest Meat!");
+        // Aggroed Hound at 27u -> contested = 0.0!
+        e.mobs[0].target = MobTarget::Player;
+        let obs2 = e.observe();
+        assert_eq!(obs2[OFF_LOOT + 8], 0.0, "P1-5: Aggroed Hound MUST NOT contest Meat!");
+
+        // Unaggroed MonkeyNormal at 8u contests non-edible Pigskin!
+        cfg.scenario_id = Some(SpeciesId::MonkeyNormal as u32);
+        let mut em = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1006);
+        em.arena.needs_light = false;
+        em.player.x = 0.0;
+        em.player.z = 0.0;
+        em.mobs[0].x = 8.0;
+        em.mobs[0].z = 0.0;
+        em.mobs[0].target = MobTarget::None;
+        em.hazards.spawn_loot(2.0, 0.0, LootItem::Pigskin, true, true);
+        let obsm = em.observe();
+        assert_eq!(obsm[OFF_LOOT + 8], 1.0, "P1-5: Unaggroed MonkeyNormal at 6u MUST contest non-edible Pigskin!");
+
+        // P1-11: Unified `DefendOnly` clear (`<= 22u` targeting / `<= 14u` hostile)
+        cfg.scenario_id = Some(SpeciesId::Spider as u32);
+        let mut ed = CombatEnv::new(Arc::clone(&bank), cfg, 1007);
+        ed.goal.mode = GoalMode::DefendOnly;
+        ed.tick = 100;
+        ed.player.x = 0.0;
+        ed.player.z = 0.0;
+        // Targeting spider at 20u (<= 22u): MUST NOT clear!
+        ed.mobs[0].x = 20.0;
+        ed.mobs[0].z = 0.0;
+        ed.mobs[0].target = MobTarget::Player;
+        ed.step_single_tick();
+        assert!(!ed.done, "P1-11: DefendOnly MUST hold while awake mob targets player within 22u!");
+        // Hostile non-targeting spider at 16u (> 14u!): MUST clear Won!
+        ed.mobs[0].x = 16.0;
+        ed.mobs[0].target = MobTarget::None;
+        ed.mobs[0].retarget_ticks = 999;
+        ed.step_single_tick();
+        assert!(
+            ed.done && ed.outcome == Outcome::Won,
+            "P1-11: DefendOnly MUST clear when no awake targeting <= 22u and no awake hostile <= 14u!"
+        );
+    }
+
+    // 6. P1-8: Full-inventory craft overflow drops to ground + `hambat` rot promotes duplicate spare!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(0);
+        let mut e = CombatEnv::new(Arc::clone(&bank), cfg, 1008);
+        e.mobs[0].x = 24.0;
+        e.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+        e.player.spare_head.clear();
+        e.player.pigskin_cnt = 2; // stays > 0 after craft -> 0 slots freed
+        e.player.rope_cnt = 2;    // stays > 0 after craft -> 0 slots freed
+        e.player.inv_free_slots = 0;
+        e.player.craft_kind = Some(dst_combat_sim::player::CraftKind::Footballhat);
+        e.player.craft_ticks = 1;
+        e.step_single_tick();
+        assert_eq!(
+            e.player.spare_head_cnt(),
+            0,
+            "P1-8: Full-inventory FootballHat craft MUST NOT overflow spare_head!"
+        );
+        assert_eq!(
+            e.hazards.loot.len(),
+            1,
+            "P1-8: Full-inventory FootballHat craft MUST drop crafted helmet to ground!"
+        );
+        assert!(!e.hazards.loot[0].reward_eligible);
+
+        // Hambat rot promotes stowed spare Hambat cleanly!
+        e.player.hands = WeaponKind::Hambat;
+        e.player.has_hambat = true;
+        e.player.hambat_freshness = 0.000001;
+        e.player.spare_weapons.clear();
+        e.player.spare_weapons.push((WeaponKind::Hambat, 0.80));
+        e.step_single_tick();
+        assert_eq!(e.player.hands, WeaponKind::None);
+        assert!(
+            e.player.has_hambat && e.player.hambat_freshness > 0.75 && e.player.spare_weapons.is_empty(),
+            "P1-8: Rotting primary Hambat MUST promote stowed spare Hambat!"
+        );
     }
 }

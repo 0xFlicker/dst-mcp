@@ -1713,24 +1713,26 @@ impl Player {
                 if a_head > 0.0 {
                     let w = absorbed * (a_head / a_sum);
                     if let Some(ref mut ha) = self.head_armor {
+                        let actual_w = w.min(ha.durability);
                         ha.durability = (ha.durability - w).max(0.0);
                         if ha.durability <= 0.0 {
                             self.head_armor = None;
                             self.armor_breaks = self.armor_breaks.saturating_add(1);
                         }
+                        wear += actual_w;
                     }
-                    wear += w;
                 }
                 if a_body > 0.0 {
                     let w = absorbed * (a_body / a_sum);
                     if let Some(ref mut ba) = self.body_armor {
+                        let actual_w = w.min(ba.durability);
                         ba.durability = (ba.durability - w).max(0.0);
                         if ba.durability <= 0.0 {
                             self.body_armor = None;
                             self.armor_breaks = self.armor_breaks.saturating_add(1);
                         }
+                        wear += actual_w;
                     }
-                    wear += w;
                 }
             }
             (eff_raw - absorbed, wear)
@@ -1967,9 +1969,11 @@ impl Player {
             LootItem::Gear(gi) => self.can_pickup_gear(gi),
             LootItem::Meat => self.raw_meat_or_egg_cnt > 0 || self.inv_free_slots > 0,
             LootItem::Pigskin => self.pigskin_cnt > 0 || self.inv_free_slots > 0,
-            LootItem::MonsterMeat | LootItem::SmallMeat | LootItem::FrogLegs | LootItem::BatWing => {
-                self.other_meat_cnt > 0 || self.inv_free_slots > 0
-            }
+            LootItem::CookedMeat
+            | LootItem::MonsterMeat
+            | LootItem::SmallMeat
+            | LootItem::FrogLegs
+            | LootItem::BatWing => self.other_meat_cnt > 0 || self.inv_free_slots > 0,
             LootItem::LightBulb => self.bulb_cnt > 0 || self.inv_free_slots > 0,
             LootItem::WormLight => self.glow_cnt > 0 || self.inv_free_slots > 0,
             LootItem::Carrot => self.carrot_cnt > 0 || self.inv_free_slots > 0,
@@ -1987,16 +1991,20 @@ impl Player {
                 let piece = ArmorPiece { kind, durability };
                 if !self.slurper_on_head && self.head_armor.is_none() {
                     self.head_armor = Some(piece);
-                } else {
+                } else if self.inv_free_slots > 0 {
                     self.push_spare_head(piece);
+                } else {
+                    hazards.spawn_voluntary_dropped_gear(self.x, self.z, item);
                 }
             }
             GearItem::Armor { kind, durability } => {
                 let piece = ArmorPiece { kind, durability };
                 if self.body_armor.is_none() && !self.wearing_backpack {
                     self.body_armor = Some(piece);
-                } else {
+                } else if self.inv_free_slots > 0 {
                     self.push_spare_body(piece);
+                } else {
+                    hazards.spawn_voluntary_dropped_gear(self.x, self.z, item);
                 }
             }
             GearItem::Backpack => {
@@ -2017,7 +2025,11 @@ impl Player {
                 self.wearing_backpack = true;
             }
             GearItem::Weapon { kind, uses_or_fresh } => {
-                self.add_weapon(kind, uses_or_fresh, true);
+                if self.hands == WeaponKind::None || self.inv_free_slots > 0 {
+                    self.add_weapon(kind, uses_or_fresh, true);
+                } else {
+                    hazards.spawn_voluntary_dropped_gear(self.x, self.z, item);
+                }
             }
             GearItem::Trailmix => {
                 if self.trailmix_cnt == 0 {
@@ -2055,7 +2067,11 @@ impl Player {
                 }
                 self.pigskin_cnt += 1;
             }
-            LootItem::MonsterMeat | LootItem::SmallMeat | LootItem::FrogLegs | LootItem::BatWing => {
+            LootItem::CookedMeat
+            | LootItem::MonsterMeat
+            | LootItem::SmallMeat
+            | LootItem::FrogLegs
+            | LootItem::BatWing => {
                 if self.other_meat_cnt == 0 {
                     self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
                 }
@@ -2285,7 +2301,7 @@ impl Player {
         &mut self,
         cur_tick: u64,
         arena: &ArenaState,
-        hazards: &HazardWorld,
+        hazards: &mut HazardWorld,
         burning_mob_lights: &[(f32, f32, f32)],
         extra_sanity_drain_ps: f32,
         rng: &mut Rng,
@@ -2293,7 +2309,8 @@ impl Player {
         if self.dead {
             return (0.0, false);
         }
-        // Ham bat spoilage (`CX-25d`: expires to rot when freshness <= 0.0!)
+        // Ham bat spoilage (`CX-25d` + `rev 10`: expires to rot when freshness <= 0.0,
+        // promoting any stowed duplicate Hambat & decaying spare Hambats!)
         if self.has_hambat {
             self.hambat_freshness = (self.hambat_freshness - DT / HAMBAT_SPOIL_SECS).max(0.0);
             if self.hambat_freshness <= 0.0 {
@@ -2303,7 +2320,31 @@ impl Player {
                 } else {
                     self.inv_free_slots = (self.inv_free_slots + 1).min(15);
                 }
+                if let Some(pos) = self
+                    .spare_weapons
+                    .iter()
+                    .position(|&(k, _)| k == WeaponKind::Hambat)
+                {
+                    let (_, fresh) = self.spare_weapons.swap_remove(pos);
+                    if fresh > 0.0 {
+                        self.has_hambat = true;
+                        self.hambat_freshness = fresh;
+                    }
+                }
             }
+        }
+        let prev_sp_len = self.spare_weapons.len();
+        self.spare_weapons.retain_mut(|(k, u)| {
+            if *k == WeaponKind::Hambat {
+                *u = (*u - DT / HAMBAT_SPOIL_SECS).max(0.0);
+                *u > 0.0
+            } else {
+                true
+            }
+        });
+        let rotted_spares = (prev_sp_len - self.spare_weapons.len()) as u32;
+        if rotted_spares > 0 {
+            self.inv_free_slots = (self.inv_free_slots + rotted_spares).min(15);
         }
         // Lantern fuel
         let ground_lit = self.ground_lantern.as_ref().map_or(false, |gl| gl.lit);
@@ -2425,9 +2466,19 @@ impl Player {
                             if self.hands == WeaponKind::None {
                                 self.torch_fuels.insert(0, TORCH_FULL_SECS);
                                 self.hands = WeaponKind::Torch;
-                            } else {
+                            } else if self.inv_free_slots > 0 {
                                 self.torch_fuels.push(TORCH_FULL_SECS);
                                 self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+                            } else {
+                                hazards.spawn_ground_torch(
+                                    self.x,
+                                    self.z,
+                                    self.x,
+                                    self.z,
+                                    TORCH_FULL_SECS,
+                                    self.torch_fuel_rate_mult(),
+                                    self.torch_light_radius(),
+                                );
                             }
                         }
                     }
@@ -2435,10 +2486,12 @@ impl Player {
                         if self.grass_cnt >= 3 {
                             self.grass_cnt -= 3;
                             free_if_zero(self.grass_cnt, &mut self.inv_free_slots);
-                            if self.rope_cnt == 0 {
+                            if self.rope_cnt > 0 {
+                                self.rope_cnt += 1;
+                            } else if self.inv_free_slots > 0 {
                                 self.inv_free_slots = self.inv_free_slots.saturating_sub(1);
+                                self.rope_cnt += 1;
                             }
-                            self.rope_cnt += 1;
                         }
                     }
                     CraftKind::Footballhat => {
@@ -2450,8 +2503,17 @@ impl Player {
                             let piece = ArmorPiece::full(ArmorKind::FootballHat);
                             if self.head_armor.is_none() && !self.slurper_on_head {
                                 self.head_armor = Some(piece);
-                            } else {
+                            } else if self.inv_free_slots > 0 {
                                 self.push_spare_head(piece);
+                            } else {
+                                hazards.spawn_voluntary_dropped_gear(
+                                    self.x,
+                                    self.z,
+                                    GearItem::Armor {
+                                        kind: piece.kind,
+                                        durability: piece.durability,
+                                    },
+                                );
                             }
                         }
                     }
@@ -2464,8 +2526,17 @@ impl Player {
                             let piece = ArmorPiece::full(ArmorKind::ArmorWood);
                             if self.body_armor.is_none() && !self.wearing_backpack {
                                 self.body_armor = Some(piece);
-                            } else {
+                            } else if self.inv_free_slots > 0 {
                                 self.push_spare_body(piece);
+                            } else {
+                                hazards.spawn_voluntary_dropped_gear(
+                                    self.x,
+                                    self.z,
+                                    GearItem::Armor {
+                                        kind: piece.kind,
+                                        durability: piece.durability,
+                                    },
+                                );
                             }
                         }
                     }
@@ -2478,8 +2549,17 @@ impl Player {
                             let piece = ArmorPiece::full(ArmorKind::ArmorGrass);
                             if self.body_armor.is_none() && !self.wearing_backpack {
                                 self.body_armor = Some(piece);
-                            } else {
+                            } else if self.inv_free_slots > 0 {
                                 self.push_spare_body(piece);
+                            } else {
+                                hazards.spawn_voluntary_dropped_gear(
+                                    self.x,
+                                    self.z,
+                                    GearItem::Armor {
+                                        kind: piece.kind,
+                                        durability: piece.durability,
+                                    },
+                                );
                             }
                         }
                     }
@@ -2491,7 +2571,18 @@ impl Player {
                             free_if_zero(self.pigskin_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.raw_meat_or_egg_cnt, &mut self.inv_free_slots);
-                            self.add_weapon(WeaponKind::Hambat, 1.0, true);
+                            if self.hands == WeaponKind::None || self.inv_free_slots > 0 {
+                                self.add_weapon(WeaponKind::Hambat, 1.0, true);
+                            } else {
+                                hazards.spawn_voluntary_dropped_gear(
+                                    self.x,
+                                    self.z,
+                                    GearItem::Weapon {
+                                        kind: WeaponKind::Hambat,
+                                        uses_or_fresh: 1.0,
+                                    },
+                                );
+                            }
                         }
                     }
                     CraftKind::Spear => {
@@ -2502,7 +2593,18 @@ impl Player {
                             free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.rope_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.flint_cnt, &mut self.inv_free_slots);
-                            self.add_weapon(WeaponKind::Spear, SPEAR_USES, true);
+                            if self.hands == WeaponKind::None || self.inv_free_slots > 0 {
+                                self.add_weapon(WeaponKind::Spear, SPEAR_USES, true);
+                            } else {
+                                hazards.spawn_voluntary_dropped_gear(
+                                    self.x,
+                                    self.z,
+                                    GearItem::Weapon {
+                                        kind: WeaponKind::Spear,
+                                        uses_or_fresh: SPEAR_USES,
+                                    },
+                                );
+                            }
                         }
                     }
                     CraftKind::Axe => {
@@ -2511,7 +2613,18 @@ impl Player {
                             self.flint_cnt -= 1;
                             free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.flint_cnt, &mut self.inv_free_slots);
-                            self.add_weapon(WeaponKind::Axe, AXE_USES, true);
+                            if self.hands == WeaponKind::None || self.inv_free_slots > 0 {
+                                self.add_weapon(WeaponKind::Axe, AXE_USES, true);
+                            } else {
+                                hazards.spawn_voluntary_dropped_gear(
+                                    self.x,
+                                    self.z,
+                                    GearItem::Weapon {
+                                        kind: WeaponKind::Axe,
+                                        uses_or_fresh: AXE_USES,
+                                    },
+                                );
+                            }
                         }
                     }
                     CraftKind::Pickaxe => {
@@ -2520,7 +2633,18 @@ impl Player {
                             self.flint_cnt -= 2;
                             free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.flint_cnt, &mut self.inv_free_slots);
-                            self.add_weapon(WeaponKind::Pickaxe, PICKAXE_USES, true);
+                            if self.hands == WeaponKind::None || self.inv_free_slots > 0 {
+                                self.add_weapon(WeaponKind::Pickaxe, PICKAXE_USES, true);
+                            } else {
+                                hazards.spawn_voluntary_dropped_gear(
+                                    self.x,
+                                    self.z,
+                                    GearItem::Weapon {
+                                        kind: WeaponKind::Pickaxe,
+                                        uses_or_fresh: PICKAXE_USES,
+                                    },
+                                );
+                            }
                         }
                     }
                 }

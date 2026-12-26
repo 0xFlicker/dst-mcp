@@ -828,8 +828,9 @@ def compute_combat_shaping(
             | (post_obs[:, SELF_OFFSET + 64] > pre_obs[:, SELF_OFFSET + 64] + 0.5)
             | (post_obs[:, SELF_OFFSET + 65] > pre_obs[:, SELF_OFFSET + 65] + 0.5)
         )
+        post_speed_cc = np.hypot(post_obs[:, SELF_OFFSET + 3], post_obs[:, SELF_OFFSET + 4]) * 8.0
         completed_full_craft = (
-            (craft_steps_pre >= 9)
+            ((craft_steps_pre >= 10) | ((craft_steps_pre == 9) & (post_speed_cc <= 0.5)))
             if craft_steps_pre is not None
             else np.zeros((N,), dtype=bool)
         )
@@ -1245,6 +1246,11 @@ def train_ppo(
         if model.use_gru
         else None
     )
+    b_ref_h_init = (
+        torch.zeros((rollout_len // bptt_len, 1, num_envs, ref_model.hidden_dim), dtype=torch.float32, device=device)
+        if (ref_model is not None and ref_model.use_gru)
+        else None
+    )
 
     if env_factory is None:
         def _make_env(cfg: CombatSimConfig, n: int) -> CombatVecEnv:
@@ -1269,6 +1275,7 @@ def train_ppo(
         )
         obs_np, mm_np, vm_np = env.reset(init_seeds)
         hidden = model.init_hidden(num_envs, device)
+        ref_hidden = ref_model.init_hidden(num_envs, device) if ref_model is not None else None
         prev_done_np = np.zeros((num_envs,), dtype=np.float32)
         hwm_tracker = HwmMilestoneTracker(num_envs)
         prev_hits_ep = np.zeros((num_envs,), dtype=np.int32)
@@ -1329,6 +1336,14 @@ def train_ppo(
                 if b_h_init is not None and (t % bptt_len == 0):
                     assert hidden is not None
                     b_h_init[t // bptt_len].copy_(hidden)
+                if ref_model is not None and cur_kl > 0.0:
+                    if ref_hidden is not None and float(prev_done_np.max()) > 0.5:
+                        ref_hidden = ref_hidden * (1.0 - pd_t).view(1, num_envs, 1)
+                    if b_ref_h_init is not None and (t % bptt_len == 0):
+                        assert ref_hidden is not None
+                        b_ref_h_init[t // bptt_len].copy_(ref_hidden)
+                    with torch.no_grad(), make_autocast(device, use_bf16):
+                        _, _, _, ref_hidden = ref_model.forward_step(obs_t, ref_hidden)
 
                 b_obs[t] = obs_t
                 b_mm[t] = mm_t
@@ -1437,6 +1452,7 @@ def train_ppo(
                         ret_ch = ret[t0:t1, e_idx]
                         old_val_ch = b_val[t0:t1, e_idx]
                         h0_ch = b_h_init[ch, :, e_idx, :] if b_h_init is not None else None
+                        ref_h0_ch = b_ref_h_init[ch, :, e_idx, :] if b_ref_h_init is not None else None
 
                         adv_norm = (adv_ch - adv_ch.mean()) / (adv_ch.std().clamp(min=1e-6))
                         m_causal = compute_move_causal_mask(o_ch, va_ch)
@@ -1465,7 +1481,7 @@ def train_ppo(
 
                             if cur_kl > 0.0 and ref_model is not None:
                                 with torch.no_grad():
-                                    ref_m, ref_v, _, _ = ref_model.forward_sequence(o_ch, pd_ch, h0_ch)
+                                    ref_m, ref_v, _, _ = ref_model.forward_sequence(o_ch, pd_ch, ref_h0_ch)
                                 kl_m = (forward_kl_masked(ref_m, m_log, mm_ch) * m_causal).sum() / causal_denom
                                 kl_v = forward_kl_masked(ref_v, v_log, vm_ch).mean()
                                 loss = loss + cur_kl * (kl_m + kl_v)

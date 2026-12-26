@@ -234,7 +234,8 @@ local h_fire_standalone = make_ent(4013, "fire", -3.5, -2.5, {tags = {"FX", "fir
 local h_den = make_ent(4007, "spiderden_2", 9.0, 6.0, {tags = {"structure"}})
 local h_dropperweb = make_ent(4010, "dropperweb", 4.5, -4.5, {tags = {"structure"}})
 local h_hat_drop = make_ent(4008, "footballhat", 1.0, -1.0, {tags = {"_inventoryitem"}})
-local h_stolen_pierogi = make_ent(4011, "perogies", 2.0, -1.0, {tags = {"_inventoryitem"}})
+local h_stolen_pierogi_opts = {tags = {"_inventoryitem"}, valid = false}
+local h_stolen_pierogi = make_ent(4011, "perogies", 2.0, -1.0, h_stolen_pierogi_opts)
 h_stolen_pierogi.replica.inventoryitem = {}
 local l_meat_fire = make_ent(4014, "meat", 3.0, -2.0, {tags = {"_inventoryitem", "edible_MEAT"}}) -- urgent meat near houndfire (in_fire_danger=true) & icehound (contested=true)!
 local l_silk = make_ent(4015, "silk", 2.5, 1.5, {tags = {"_inventoryitem"}}) -- wanted optional drop!
@@ -334,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.21.1", "Expected adapter version 0.21.1")
+assert(last_exchange_obs.observation.adapter.version == "0.21.2", "Expected adapter version 0.21.2")
 local has_cap, has_v2 = false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -354,12 +355,14 @@ exchange_cb(jsonenv.encode_compliant({
 }), true, 200)
 assert(crl_task ~= nil, "Expected 10Hz combat_rl periodic task")
 
--- Frame 1: capture initial snapshot.
+-- Frame 1: capture initial snapshot (h_stolen_pierogi not dropped yet; l_silk already on ground).
 crl_task()
--- Frame 2: advance 0.1s, kill icehound within 4u, move Wilson slightly to test finite-diff velocity & coldness (+2).
+-- Frame 2: advance 0.1s, kill icehound within 4u, simulate REAL frog theft (perogies stack 3->2 + perogies drops on ground), move Wilson slightly!
 clock = clock + 0.1
 px = 0.5
 e_icehound._tags.isdead = true
+it_pierogi.replica.stackable.StackSize = function() return 2 end
+h_stolen_pierogi_opts.valid = true
 cur_anim = "build_loop" -- Test crafting busy mask!
 crl_task()
 -- Frame 3: +3.1s -> Build 768999 freezable.lua decays coldness -1 per 3.0s (2 -> 1, NOT wiped to 0!), plus hit_darkness flinching!
@@ -382,7 +385,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.21.1');
+  assert.equal(out.adapter_version, '0.21.2');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -510,7 +513,9 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(haz2ByPrefab.perogies, undefined, 'P0-5: frog-stolen perogies MUST NOT consume a frame.hazards[12] slot');
   const stolenLoot2 = f2.loot.find(l => l.prefab === 'perogies');
   assert.ok(stolenLoot2 && stolenLoot2.kind === 0 && stolenLoot2.dropped_gear === true && stolenLoot2.wanted === true,
-    'P0-5: frog-stolen _inventoryitem must appear in frame.loot as kind=0 dropped_gear=true wanted=true');
+    'P0-5/P0-2: frog-stolen _inventoryitem correlated with inventory loss must appear in frame.loot as kind=0 dropped_gear=true wanted=true');
+  const silkLoot2 = f2.loot.find(l => l.prefab === 'silk');
+  assert.equal(silkLoot2?.dropped_gear, false, 'P0-2: pre-existing ground silk near frog MUST NOT be blanket-tagged as dropped_gear');
   assert.equal(hazByPrefab.spiderden_2.r, 9.0, 'CX-M7: spiderden_2 web radius must be 9.0');
 
   // Frame 2: finite-diff velocity, build_loop busy mask, and icehound death +2 coldness!
@@ -3455,4 +3460,381 @@ TEST_RESULT = jsonenv.encode_compliant({
   } finally {
     await rm(rootHat, { recursive: true, force: true });
   }
+});
+
+test('REV-10 / Adapter 0.21.2 surgical regressions: P0-2 PICKUP_LOOT fail-closed & 8.0u/capacity & frog loss correlation, P1-1 beefalo stack-merge, P1-2 scoped disarm job+ambush, P1-4 serve.py loot hold, P1-5 contested parity, P1-11 DefendOnly clear, P2 low_dur_weapon', async t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const luaScript = `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 50.0, 100.0
+local postinit, exchange_tick, watchdog_tick, crl_task = nil, nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local sent_rpcs, sent_frames = {}, {}
+local next_resp_queue = {}
+local function noop() end
+
+local function make_item(guid, prefab, pct, stack)
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        GetDisplayName = function() return prefab end,
+        replica = {
+            inventoryitem = {classified = {percentused = {value = function() return math.floor((pct or 1) * 100 + 0.5) end}}},
+            stackable = stack and {StackSize = function() return stack end, MaxSize = function() return 40 end, IsFull = function() return stack >= 40 end} or nil,
+        },
+    }
+end
+
+local inv_items = {make_item(101, "axe", 1.0)}
+local inv_full_flag = false
+local px, pz = 0.0, 0.0
+local player_ent = {
+    GUID = 1001, prefab = "wilson",
+    IsValid = function() return true end,
+    HasTag = function() return false end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetDistanceSqToInst = function(_, o) local ox, _, oz = o.Transform:GetWorldPosition(); return (ox - px)^2 + (oz - pz)^2 end,
+    GetPhysicsRadius = function() return 0.5 end,
+    IsInLight = function() return true end,
+    LightWatcher = {GetLightValue = function() return 1.0 end},
+    Transform = {GetWorldPosition = function() return px, 0, pz end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    GetDisplayName = function() return "Wilson" end,
+    components = {
+        playercontroller = {
+            IsBusy = function() return false end, IsEnabled = function() return true end,
+            ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop, RemoteStopWalking = noop,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+        },
+    },
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end},
+        hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end},
+        sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1.0 end},
+        combat = {CanTarget = function() return true end},
+        builder = {KnowsRecipe = function() return true end, CanBuild = function() return true end, CanLearn = function() return true end, IsBuildBuffered = function() return false end, HasIngredients = function() return true end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {
+            GetNumSlots = function() return 15 end, IsFull = function() return inv_full_flag end, GetActiveItem = function() return nil end,
+            GetEquips = function() return {} end, GetEquippedItem = function() return nil end,
+            GetItems = function() return inv_items end,
+        },
+    },
+}
+
+local function make_ent(guid, prefab, x, z, opts)
+    opts = opts or {}
+    local tags = {}
+    for _, tg in ipairs(opts.tags or {}) do tags[tg] = true end
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return opts.valid ~= false end,
+        HasTag = function(_, tg) return tags[tg] == true end,
+        GetDisplayName = function() return prefab end,
+        entity = {IsVisible = function() return true end},
+        Transform = {GetWorldPosition = function() return opts.x or x, 0, opts.z or z end, GetRotation = function() return 0 end},
+        GetPhysicsRadius = function(_, def) return def or 0.5 end,
+        AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+        replica = opts.combat and {combat = {GetTarget = function() return opts.target end}} or {},
+        _opts = opts, _tags = tags,
+    }
+end
+
+local frog = make_ent(5001, "frog", 4.0, 0, {tags = {"animal"}, combat = true})
+local hound_aggro = make_ent(5002, "hound", 18.0, 0, {tags = {"hostile", "monster"}, combat = true, target = player_ent})
+local hound_idle = make_ent(5003, "hound", -24.0, 0, {tags = {"hostile", "monster"}, combat = true, target = nil})
+local werepig_aggro = make_ent(5004, "pigman", 0, 12.0, {tags = {"werepig", "hostile"}, combat = true, target = player_ent})
+local monkey_idle = make_ent(5005, "monkey", -6.0, 6.0, {tags = {"animal"}, combat = true, target = nil})
+local monkey_aggro = make_ent(5006, "monkey", 6.0, -6.0, {tags = {"animal"}, combat = true, target = player_ent})
+local spider_ambush = make_ent(5007, "spider", 3.0, 0, {tags = {"hostile", "monster", "attack"}, combat = true, target = player_ent, valid = false})
+
+local l_meat_near_aggro_hound = make_ent(6001, "meat", 14.0, 0, {tags = {"_inventoryitem", "edible_MEAT"}})
+local l_meat_near_werepig = make_ent(6002, "meat", 0, 6.0, {tags = {"_inventoryitem", "edible_MEAT"}})
+local l_twigs_near_idle_monkey = make_ent(6003, "twigs", -4.0, 4.0, {tags = {"_inventoryitem", "stackable"}})
+local l_twigs_near_aggro_monkey = make_ent(6004, "twigs", 4.0, -4.0, {tags = {"_inventoryitem", "stackable"}})
+local l_meat_82u = make_ent(6005, "meat", 8.2, 0, {tags = {"_inventoryitem", "edible_MEAT"}})
+local l_meat_untracked = make_ent(6006, "meat", 1.5, 0, {tags = {"_inventoryitem", "edible_MEAT"}}) -- loot_mode="none" or missing meta!
+local l_meat_ok = make_ent(6007, "meat", 2.0, 0, {tags = {"_inventoryitem", "edible_MEAT"}})
+
+local world_ents = {player_ent, frog, hound_aggro, hound_idle, werepig_aggro, monkey_idle, monkey_aggro, spider_ambush,
+    l_meat_near_aggro_hound, l_meat_near_werepig, l_twigs_near_idle_monkey, l_twigs_near_aggro_monkey, l_meat_82u, l_meat_ok}
+local ents_by_guid = {[6006] = l_meat_untracked}
+for _, e in ipairs(world_ents) do ents_by_guid[e.GUID] = e end
+
+local rpc_names = {[1]="DirectWalking",[2]="StopWalking",[3]="LeftClick",[4]="RightClick",[5]="AttackButton",[6]="UseItemFromInvTile",[7]="DropItemFromInvTile",[8]="MakeRecipeFromMenu",[9]="StopControl"}
+local action_names = {[1]="WALKTO",[2]="ATTACK",[3]="EQUIP",[4]="UNEQUIP",[5]="PICKUP"}
+
+local G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
+    math = math, table = table, tostring = tostring, type = type, json = jsonenv,
+    require = function(name) if name == "screens/redux/scrapbookdata" then return {} end return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end end,
+    GetStaticTime = function() return clock end,
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() return real_clock end,
+    Vector3 = function(x, y, z) return {x=x,y=y,z=z} end,
+    BufferedAction = function(doer, target, action, invobject, pos) return {doer=doer,target=target,action=action,invobject=invobject,pos=pos} end,
+    EQUIPSLOTS = {HANDS="hands",HEAD="head",BODY="body"},
+    CONTROL_ATTACK = 100,
+    RPC = {DirectWalking=1,StopWalking=2,LeftClick=3,RightClick=4,AttackButton=5,UseItemFromInvTile=6,DropItemFromInvTile=7,MakeRecipeFromMenu=8,StopControl=9},
+    ACTIONS = {WALKTO={code=1},ATTACK={code=2},EQUIP={code=3},UNEQUIP={code=4},PICKUP={code=5}},
+    AllRecipes = {}, CanPrototypeRecipe = function() return true end, RoundBiasedUp = math.ceil,
+    Ents = ents_by_guid, ThePlayer = player_ent,
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
+    TheInput = {OnControl=noop,OnMouseButton=noop,OnRawKey=noop},
+    TheWorld = {HasTag = function() return false end, state = {cycles=1,time=0.2,phase="day",season="autumn"}, Map = {IsPassableAtPoint = function() return true end}},
+    TheSim = {
+        FindEntities = function(_, cx, cy, cz, r)
+            local out = {}
+            for _, e in ipairs(world_ents) do
+                if e:IsValid() then
+                    local ex, _, ez = e.Transform:GetWorldPosition()
+                    if (ex - cx)^2 + (ez - cz)^2 <= r * r then out[#out + 1] = e end
+                end
+            end
+            return out
+        end,
+        QueryServer = function(_, url, cb, method, body)
+            if url:find(":8766/exchange") then
+                last_exchange_obs = jsonenv.decode(body)
+                exchange_cb = cb
+            elseif url:find(":8769/act") then
+                sent_frames[#sent_frames + 1] = jsonenv.decode(body)
+                local r = table.remove(next_resp_queue, 1) or {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+                cb(jsonenv.encode_compliant(r), true, 200)
+            end
+        end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    SendRPCToServer = function(code, a1, a2, a3, a4)
+        local rec = {rpc = rpc_names[code] or tostring(code)}
+        if rec.rpc == "LeftClick" then rec.action = action_names[a1] or a1; rec.guid = a4 and a4.GUID or nil end
+        sent_rpcs[#sent_rpcs + 1] = rec
+    end,
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn=noop,RemoveOnUpdateFn=noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            local h = {Cancel = function() end}
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif math.abs(period - 0.1) < 0.01 then
+                if watchdog_tick == nil then watchdog_tick = fn else crl_task = fn end
+            end
+            return h
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+
+local modenv
+modenv = {
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        assert(load(src, "@" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+-- 1) P0-2 + P1-5: Arm with loot_mode="none" while frog is present -> ground meat MUST NOT be blanket-tagged as dropped_gear!
+--    Also check 3-way contested-loot parity (aggro hound=false, idle hound 30u, aggro werepig=true, idle monkey twigs=true, aggro monkey twigs=false)!
+hound_idle._opts.valid = false -- first check aggro hound alone vs l_meat_near_aggro_hound!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {
+        active = true, backend = "rl", mode = "clear_hostiles", loot_mode = "none",
+        url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "r10-1",
+    },
+}), true, 200)
+crl_task()
+clock = clock + 0.2; crl_task()
+local f_parity = sent_frames[#sent_frames]
+
+-- Switch to loot_mode="urgent_only" and verify P0-2 PICKUP_LOOT fail-closed on missing meta (6006), >8.0u (6005 at 8.2u), and full inv on 6007!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {
+        active = true, backend = "rl", mode = "clear_hostiles", loot_mode = "urgent_only", want_loot_urgent = {"meat"},
+        url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "r10-2",
+    },
+}), true, 200)
+local rpcs_before_pickup = #sent_rpcs
+-- Try missing metadata GUID 6006 -> MUST fail CLOSED!
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 36, loot_target_id = "6006"}
+clock = clock + 0.5; crl_task()
+-- Try 8.2u meat GUID 6005 -> MUST reject (> 8.0u)!
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 36, loot_target_id = "6005"}
+clock = clock + 0.5; crl_task()
+-- Fill inventory before trying 2.0u meat 6007 -> MUST reject (capacity)!
+inv_full_flag = true
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 36, loot_target_id = "6007"}
+clock = clock + 0.5; crl_task()
+-- Now free inventory and retry 6007 -> MUST succeed!
+inv_full_flag = false
+clock = clock + 0.5; crl_task() -- refresh can_pickup_now=true
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 36, loot_target_id = "6007"}
+clock = clock + 0.5; crl_task()
+local pickup_rpcs = {}
+for i = rpcs_before_pickup + 1, #sent_rpcs do
+    if sent_rpcs[i].rpc == "LeftClick" and sent_rpcs[i].action == "PICKUP" then pickup_rpcs[#pickup_rpcs + 1] = sent_rpcs[i].guid end
+end
+
+-- 2) P1-11: DefendOnly unified clear predicate: awake targeting hound at 20u (<=22u) keeps defend_only active; moving it to 24u clears!
+frog._opts.valid = false; werepig_aggro._opts.valid = false; monkey_idle._opts.valid = false; monkey_aggro._opts.valid = false
+l_meat_near_aggro_hound._opts.valid = false; l_meat_near_werepig._opts.valid = false; l_twigs_near_idle_monkey._opts.valid = false
+l_twigs_near_aggro_monkey._opts.valid = false; l_meat_82u._opts.valid = false; l_meat_ok._opts.valid = false
+hound_aggro._opts.x = 20.0
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {
+        active = true, backend = "rl", mode = "defend_only", loot_mode = "none",
+        url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "r10-defend",
+    },
+}), true, 200)
+clock = clock + 0.5; crl_task()
+clock = clock + 0.5; crl_task()
+exchange_tick()
+local defend_active_at_20u = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+-- Move hound to 24u (>22u) -> must clear!
+hound_aggro._opts.x = 24.0
+clock = clock + 0.2; crl_task()
+clock = clock + 0.5; crl_task()
+exchange_tick()
+local defend_after_24u = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- 3) P1-2a: Matching scoped disarm on active job_id MUST finish active MCP job as cancelled!
+spider_ambush._opts.valid = true
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", owner_id = "job-sd-1", intent = "run"},
+    command = {id = "job-sd-1", owner_id = "job-sd-1", verb = "attack", args = {target_id = "5007", backend = "rl", port = 8769, hz = 10}},
+}), true, 200)
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", owner_id = "job-sd-1", intent = "run"},
+    combat_mode = {active = false, backend = "legacy", disarm_activation_id = "job:job-sd-1"},
+}), true, 200)
+exchange_tick()
+local scoped_disarm_job_results = last_exchange_obs.results
+local scoped_disarm_job_active = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- 4) P1-2b: Matching scoped disarm on active ambush_triggered MUST clear ambush_armed=false so watchdog does NOT re-trigger!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = false, backend = "rl", ambush_armed = true, url = "http://127.0.0.1:8769/act", hz = 10},
+}), true, 200)
+clock = clock + 0.5; watchdog_tick()
+exchange_tick()
+local amb_act_id = last_exchange_obs.observation.combat_rl.activation_id
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = false, backend = "rl", ambush_armed = false, disarm_activation_id = amb_act_id},
+}), true, 200)
+clock = clock + 0.5; watchdog_tick()
+exchange_tick()
+local ambush_after_scoped_disarm = last_exchange_obs.observation.combat_rl
+
+TEST_RESULT = jsonenv.encode_compliant({
+    f_parity = f_parity,
+    pickup_rpcs = pickup_rpcs,
+    defend_active_at_20u = defend_active_at_20u,
+    defend_after_24u = defend_after_24u,
+    scoped_disarm_job_results = scoped_disarm_job_results,
+    scoped_disarm_job_active = scoped_disarm_job_active,
+    ambush_after_scoped_disarm = ambush_after_scoped_disarm,
+})
+`;
+
+  const out = runLuaSandbox(jsonSource, luaScript);
+  // P0-2: frog presence without inventory loss MUST NOT blanket-tag ground items as dropped_gear under loot_mode="none"!
+  assert.equal(out.f_parity.loot.some(l => l.dropped_gear === true), false, 'P0-2: frog presence alone must NEVER blanket-tag ground items as dropped_gear');
+  // P1-5: 3-way contested-loot parity!
+  const byId = Object.fromEntries(out.f_parity.loot.map(l => [l.id, l]));
+  assert.equal(byId['6001'].contested_by_mob, false, 'P1-5: aggroed hound targeting player does NOT contest meat');
+  assert.equal(byId['6002'].contested_by_mob, true, 'P1-5: aggroed werepig within 10u STILL contests meat');
+  assert.equal(byId['6003'].contested_by_mob, true, 'P1-5: unaggroed normal monkey within 10u contests non-edible twigs');
+  assert.equal(byId['6004'].contested_by_mob, false, 'P1-5: aggroed normal monkey targeting player does NOT contest twigs');
+  // P0-2: PICKUP_LOOT failed CLOSED on missing meta (6006), rejected >8.0u (6005), rejected full inv, succeeded ONLY on legal 6007!
+  assert.deepEqual(out.pickup_rpcs, [6007], `P0-2: expected ONLY legal PICKUP [6007], got ${JSON.stringify(out.pickup_rpcs)}`);
+  // P1-11: DefendOnly unified 22u targeting / 14u hostile clear predicate!
+  assert.equal(out.defend_active_at_20u, true, 'P1-11: DefendOnly MUST remain active when targeting mob is at 20u (<= 22u)');
+  assert.equal(out.defend_after_24u, false, 'P1-11: DefendOnly MUST clear once targeting mob is at 24u (> 22u)');
+  // P1-2: Scoped disarm finishes active MCP job as cancelled AND clears ambush_armed so ambush does not re-trigger!
+  assert.equal(out.scoped_disarm_job_active, false);
+  const sdRes = out.scoped_disarm_job_results.find(r => r.id === 'job-sd-1');
+  assert.ok(sdRes && sdRes.status === 'cancelled', `P1-2: scoped disarm on active job_id MUST finish job as cancelled, got ${JSON.stringify(sdRes)}`);
+  assert.equal(out.ambush_after_scoped_disarm.active, false, 'P1-2: scoped disarm on ambush MUST clear ambush_armed and NOT re-trigger');
+  assert.equal(out.ambush_after_scoped_disarm.ambush_armed, false);
+
+  // P1-1 & P2: server-operations.mjs & combat-trial.mjs regressions (beefalo stack-merge + 3-use pickaxe + non-light swap)!
+  const huntLua = operationLua({ id: 'h-1', op: 'trial_spawn', run_id: 'r1', round_id: 'rd1', scenario: 'beefalo_meat_hunt', distance: 12, bearing: 0 }, { trial: true });
+  assert.ok(huntLua.includes('count_hunt_items') && huntLua.includes('stacksizechange') && huntLua.includes('sample_loot_hunt'),
+    'P1-1: beefalo_meat_hunt must track inventory delta across stacksizechange + overflow');
+  const scoreLua = operationLua({ id: 's-1', op: 'trial_score', run_id: 'r1', round_id: 'rd1' }, { trial: true });
+  assert.ok(scoreLua.includes('sample_loot_hunt'), 'P1-1: trial_score must sample loot_hunt delta before returning');
+  const lowDurLua = operationLua({ id: 'ld-1', op: 'trial_spawn', run_id: 'r1', round_id: 'rd1', scenario: 'low_dur_weapon', distance: 12, bearing: 0 }, { trial: true });
+  assert.ok(lowDurLua.includes('SetUses(3)') && lowDurLua.includes('pr == "torch" or pr == "lantern"'),
+    'P2: low_dur_weapon must start with 3-use pickaxe and filter light equips out of weapon_swaps');
+  const torchOnlySwap = scoreAttempt({
+    scenario: 'low_dur_weapon', backend: 'rl',
+    server: { kills: 1, player_kills: 1, hits: 0, damage: 0, healing: 0, player_dead: false, crafts: {}, weapon_swaps: [{ prefab: 'torch', elapsed: 1.0 }] },
+    final: { player: { health: { current: 150 } }, inventory: { equipped: { hands: { prefab: 'torch', percent: 0.9 }, body: { prefab: 'armorwood', percent: 0.9 } } } },
+    actionResults: [], timedOut: false,
+    rlReceipt: { outcome: 'cleared', kills_observed: [{ target_id: 't1', prefab: 'tallbird' }] },
+  });
+  assert.equal(torchOnlySwap.outcome, 'failed', 'P2: low_dur_weapon must NOT pass on torch-only weapon swap');
+
+  // P1-4: serve.py loot_hold handles sim_t=0.0, ignores can_see=False at 5u, and does NOT restart timer on visibility flicker!
+  let pyOut = null;
+  try {
+    pyOut = execFileSync(process.execPath, [join(project, 'scripts/map-python.mjs'), '-c', `
+import json
+from sim.combat_train.model import CombatActorCritic
+from sim.combat_train.serve import CombatLivePolicyEngine
+eng = CombatLivePolicyEngine(CombatActorCritic(), device='cpu', deterministic=True)
+base = {'schema_version':'combat_v2','session':'s0','combat_gen':1,'lc':'in_game','goal':{'mode':'clear_hostiles','loot_mode':'urgent_only','want_loot_urgent':['meat']},'p':{'x':0,'z':0,'hp':150,'max_hp':150,'inv':{'free_slots':5,'meat_cnt':0}},'mobs':[],'hazards':[]}
+m1 = {'id':'m1','prefab':'meat','x':2,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':True,'can_see':True}
+m2 = {'id':'m2','prefab':'meat','x':3,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':True,'can_see':True}
+# Start at sim_t = 0.0 (previously falsy in loot_hold_first_t or now_t!)
+assert not eng.step({**base,'seq':1,'sim_t':0.0,'loot':[m1, m2]})['handoff_ready']
+assert not eng.step({**base,'seq':2,'sim_t':3.0,'loot':[m1, m2]})['handoff_ready']
+# Flicker m2 away WITHOUT inventory gain (previously reset loot_hold_since_t via pending_ids < loot_hold_pending_ids!)
+assert not eng.step({**base,'seq':3,'sim_t':3.5,'loot':[m1]})['handoff_ready']
+# At 6.2s + 0.5s clear_since -> MUST hand off (timer never restarted!)
+eng.step({**base,'seq':4,'sim_t':6.2,'loot':[m1, m2]})
+r_done = eng.step({**base,'seq':5,'sim_t':6.7,'loot':[m1, m2]})
+assert r_done['handoff_ready'], f'Expected handoff after 6s without flicker reset, got {r_done}'
+# Hidden item (can_see=False) at 5u MUST NOT hold handoff!
+eng2 = CombatLivePolicyEngine(CombatActorCritic(), device='cpu', deterministic=True)
+hidden = {'id':'h1','prefab':'meat','x':5,'z':0,'kind':1,'urgent':True,'wanted':True,'can_pickup_now':False,'can_see':False}
+eng2.step({**base,'seq':1,'sim_t':1.0,'loot':[hidden]})
+r_vis = eng2.step({**base,'seq':2,'sim_t':1.5,'loot':[hidden]})
+assert r_vis['handoff_ready'], f'Expected can_see=False item not to hold handoff, got {r_vis}'
+print(json.dumps({'ok': True}))
+`], { cwd: project, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (err) {
+    if (!/No module named|python|ENOENT/i.test(String(err.stderr ?? err.message))) throw err;
+  }
+  if (pyOut) assert.equal(JSON.parse(pyOut.trim()).ok, true);
 });

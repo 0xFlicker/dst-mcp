@@ -443,7 +443,7 @@ if q.scenario == "low_armor_craft" or q.scenario == "low_dur_weapon" or q.scenar
   elseif q.scenario == "low_dur_weapon" then
     local cur_hand = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
     local worn_pick = assert(SpawnPrefab("pickaxe"), "Could not create worn pickaxe")
-    if worn_pick.components.finiteuses then worn_pick.components.finiteuses:SetUses(5) end
+    if worn_pick.components.finiteuses then worn_pick.components.finiteuses:SetUses(3) end
     inv:GiveItem(worn_pick)
     inv:Equip(worn_pick)
     if cur_hand and cur_hand:IsValid() then cur_hand:Remove() end
@@ -454,8 +454,10 @@ if q.scenario == "low_armor_craft" or q.scenario == "low_dur_weapon" or q.scenar
     round.weapon_swaps = {}
     round.onweaponswap = function(_, data)
       if round.ended or not data or data.eslot ~= EQUIPSLOTS.HANDS or not data.item then return end
-      round.weapon_swaps[#round.weapon_swaps + 1] = {prefab = data.item.prefab, elapsed = GetTime() - round.started}
-      event("trial_weapon_swap", {prefab = data.item.prefab})
+      local pr = data.item.prefab
+      if data.item == worn_pick or pr == "torch" or pr == "lantern" then return end
+      round.weapon_swaps[#round.weapon_swaps + 1] = {prefab = pr, elapsed = GetTime() - round.started}
+      event("trial_weapon_swap", {prefab = pr})
     end
     p:ListenForEvent("equip", round.onweaponswap)
   elseif q.scenario == "long_wave_gauntlet" then
@@ -470,15 +472,46 @@ if q.scenario == "low_armor_craft" or q.scenario == "low_dur_weapon" or q.scenar
   end
 end
 if q.scenario == "beefalo_meat_hunt" then
-  round.loot_hunt = {dropped = {}, collected = {}}
+  local function count_hunt_items()
+    local inv = p.components.inventory
+    local totals = {meat = 0, pigskin = 0, beefalowool = 0, horn = 0}
+    local function add_item(item)
+      if not item or not item:IsValid() then return end
+      if totals[item.prefab] ~= nil then
+        totals[item.prefab] = totals[item.prefab] + (item.components.stackable and item.components.stackable:StackSize() or 1)
+      end
+    end
+    for _, item in pairs(inv.itemslots or {}) do add_item(item) end
+    local ov = inv:GetOverflowContainer()
+    if ov and ov.slots then
+      for _, item in pairs(ov.slots) do add_item(item) end
+    end
+    add_item(inv:GetActiveItem())
+    return totals
+  end
+  round.loot_hunt = {dropped = {}, collected = {}, baseline = count_hunt_items()}
+  round.sample_loot_hunt = function()
+    local cur = count_hunt_items()
+    for pr, now_n in pairs(cur) do
+      local gain = now_n - (round.loot_hunt.baseline[pr] or 0)
+      if gain > (round.loot_hunt.collected[pr] or 0) then
+        round.loot_hunt.collected[pr] = gain
+        event("trial_loot_collected", {prefab = pr, total = gain})
+      end
+    end
+  end
+  local tracked_stacks = {}
   round.onitemget = function(_, data)
     if round.ended or not data or not data.item then return end
-    local pr = data.item.prefab
-    if pr == "meat" or pr == "pigskin" or pr == "beefalowool" or pr == "horn" then
-      local sz = data.item.components.stackable and data.item.components.stackable:StackSize() or 1
-      round.loot_hunt.collected[pr] = (round.loot_hunt.collected[pr] or 0) + sz
-      event("trial_loot_collected", {prefab = pr, amount = sz, total = round.loot_hunt.collected[pr]})
+    local it = data.item
+    if it.components and it.components.stackable and not tracked_stacks[it]
+      and (it.prefab == "meat" or it.prefab == "pigskin" or it.prefab == "beefalowool" or it.prefab == "horn") then
+      tracked_stacks[it] = true
+      it:ListenForEvent("stacksizechange", function()
+        if not round.ended then round.sample_loot_hunt() end
+      end)
     end
+    round.sample_loot_hunt()
   end
   p:ListenForEvent("itemget", round.onitemget)
 end
@@ -907,6 +940,7 @@ local round = state.round
 assert(round and round.id == q.round_id, "Round identity changed")
 if round.sample_shadows then round.sample_shadows() end
 if round.sample_evade then round.sample_evade() end
+if round.sample_loot_hunt then round.sample_loot_hunt() end
 local offense = round.axe_offense
 offense.seconds = (round.combat_finished or GetTime()) - round.started
 offense.damage_per_second = offense.seconds > 0 and offense.damage / offense.seconds or nil

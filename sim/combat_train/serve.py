@@ -156,7 +156,9 @@ class CombatLivePolicyEngine:
         self.clear_since_t: Optional[float] = None
         self.loot_hold_since_t: Optional[float] = None
         self.loot_hold_first_t: Optional[float] = None
-        self.loot_hold_pending_ids: set[str] = set()
+        self.loot_hold_prev_inv_counts: Optional[dict[str, int]] = None
+        self.loot_hold_prev_eq: tuple[Optional[str], Optional[str], Optional[str]] = (None, None, None)
+        self.loot_hold_prev_alive: Optional[int] = None
         self.verb_counts: list[int] = [0] * VERB_ACTIONS
 
         self._reset_locked(bump_episode=False)
@@ -213,7 +215,9 @@ class CombatLivePolicyEngine:
         self.clear_since_t = None
         self.loot_hold_since_t = None
         self.loot_hold_first_t = None
-        self.loot_hold_pending_ids = set()
+        self.loot_hold_prev_inv_counts = None
+        self.loot_hold_prev_eq = (None, None, None)
+        self.loot_hold_prev_alive = None
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
@@ -322,7 +326,7 @@ class CombatLivePolicyEngine:
             self.clear_since_t = None
             self.loot_hold_since_t = None
             self.loot_hold_first_t = None
-            self.loot_hold_pending_ids = set()
+            self.loot_hold_prev_inv_counts = None
             return True, "player_dead", "death"
 
         raw_budget = goal.get("time_budget_rem")
@@ -331,7 +335,7 @@ class CombatLivePolicyEngine:
             self.clear_since_t = None
             self.loot_hold_since_t = None
             self.loot_hold_first_t = None
-            self.loot_hold_pending_ids = set()
+            self.loot_hold_prev_inv_counts = None
             return True, "time_budget_expired", "timeout"
 
         # Never hand off while a slurper is latched (`self_state[51]` in combat_v2!) or an imminent damaging hazard threatens Wilson!
@@ -378,17 +382,19 @@ class CombatLivePolicyEngine:
                 reason = "hostiles_cleared"
                 outcome = "cleared"
         elif mode_id == GOAL_DEFEND_ONLY:
+            # P1-11: Unified 3-way DefendOnly clear predicate (lib.rs = serve.py = modmain.lua):
+            # no awake non-ordinary-monkey targeting <= 22.0u and no awake hostile <= 14.0u.
             any_threat = any(
                 (not bool(m.get("sleeping", False)))
                 and (not self._is_normal_monkey(m))
                 and (
                     (
                         bool(m.get("targeting", m.get("targeting_player", False)))
-                        and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 16.0
+                        and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 22.0
                     )
                     or (
                         bool(m.get("hostile", False))
-                        and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 10.0
+                        and math.hypot(float(m.get("x", 0.0)) - px, float(m.get("z", 0.0)) - pz) <= 14.0
                     )
                 )
                 for m in raw_mobs
@@ -442,13 +448,55 @@ class CombatLivePolicyEngine:
                     reason = "escaped_pursuit"
                     outcome = "escaped"
 
-        # combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
-        # Non-restartable 6.0s latch (hard-capped at 15.0s total) matching modmain.lua 1:1.
+        # combat_v2 (P1-4): hold handoff while reachable, visible urgent/wanted loot or dropped gear remains.
+        # Non-restartable 6.0s latch (hard-capped at 15.0s total); only resets on confirmed inventory/equip
+        # pickup or kill progress (NEVER on visibility/range flicker!), and handles sim_t == 0.0 cleanly.
+        inv_raw = p.get("inv") if isinstance(p.get("inv"), dict) else {}
+        cur_inv_counts: dict[str, int] = {}
+        for item_r in inv_raw.get("items") or []:
+            if isinstance(item_r, dict) and item_r.get("prefab"):
+                pr_k = str(item_r["prefab"]).lower()
+                cur_inv_counts[pr_k] = cur_inv_counts.get(pr_k, 0) + int(item_r.get("count", 1) or 1)
+        for ck, pref_k in (
+            ("meat_cnt", "meat"), ("skin_cnt", "pigskin"), ("grass_cnt", "cutgrass"),
+            ("twigs_cnt", "twigs"), ("log_cnt", "log"), ("flint_cnt", "flint"),
+            ("rope_cnt", "rope"), ("bulb_cnt", "lightbulb"), ("torch_cnt", "torch"),
+            ("footballhat_cnt", "footballhat"), ("armorwood_cnt", "armorwood"),
+            ("hambat_cnt", "hambat"), ("spear_cnt", "spear"), ("axe_cnt", "axe"),
+            ("pickaxe_cnt", "pickaxe"), ("hammer_cnt", "hammer"),
+        ):
+            if inv_raw.get(ck) is not None:
+                cur_inv_counts[pref_k] = max(cur_inv_counts.get(pref_k, 0), int(inv_raw.get(ck) or 0))
+        cur_eq = (
+            str(p.get("hands")).lower() if p.get("hands") else None,
+            str(p.get("head")).lower() if p.get("head") else None,
+            str(p.get("body")).lower() if p.get("body") else None,
+        )
+        cur_alive = len(raw_mobs)
+        confirmed_progress = False
+        if self.loot_hold_prev_inv_counts is not None:
+            if any(v > self.loot_hold_prev_inv_counts.get(k, 0) for k, v in cur_inv_counts.items()):
+                confirmed_progress = True
+            elif any(cur_eq[i] is not None and cur_eq[i] != self.loot_hold_prev_eq[i] for i in range(3)):
+                confirmed_progress = True
+            elif self.loot_hold_prev_alive is not None and cur_alive < self.loot_hold_prev_alive:
+                confirmed_progress = True
+        self.loot_hold_prev_inv_counts = cur_inv_counts
+        self.loot_hold_prev_eq = cur_eq
+        self.loot_hold_prev_alive = cur_alive
+
+        can_see_by_id: dict[str, bool] = {}
+        for lt in frame.get("loot") or []:
+            if isinstance(lt, dict) and lt.get("id") is not None:
+                can_see_by_id[str(lt["id"])] = bool(lt.get("can_see", lt.get("vis", True)))
+
         if condition_clear and mode_id != GOAL_EVADE_AND_ESCAPE and res is not None:
             lmode = str(goal.get("loot_mode") or "urgent_only").strip().lower()
-            pending_ids: set[str] = set()
+            has_pending_loot = False
             for k, gid in enumerate(res.loot_guids):
                 if gid is None:
+                    continue
+                if not can_see_by_id.get(gid, True):
                     continue
                 lkind = res.loot_kinds[k]
                 high_prio = (
@@ -464,21 +512,18 @@ class CombatLivePolicyEngine:
                 in_fire = obs[b + 10] > 0.5
                 inv_free = obs[SELF_OFFSET + 66] > 0.0
                 if (not in_fire) and (can_pickup_now or (dist_u <= 12.0 and inv_free)):
-                    pending_ids.add(gid)
-            if pending_ids:
+                    has_pending_loot = True
+                    break
+            if has_pending_loot:
                 now_t = sim_t if sim_t is not None else float(self.episode_steps) * 0.1
+                if self.loot_hold_first_t is None:
+                    self.loot_hold_first_t = now_t
+                first_t = self.loot_hold_first_t
                 if self.loot_hold_since_t is None:
                     self.loot_hold_since_t = now_t
-                    if self.loot_hold_first_t is None:
-                        self.loot_hold_first_t = now_t
-                    self.loot_hold_pending_ids = set(pending_ids)
-                elif pending_ids < self.loot_hold_pending_ids and (now_t - (self.loot_hold_first_t or now_t)) < 15.0:
-                    # Strictly collected one of the pending items: allow a fresh 6.0s slice within the 15.0s total cap.
+                elif confirmed_progress and (now_t - first_t) < 15.0:
                     self.loot_hold_since_t = now_t
-                    self.loot_hold_pending_ids = set(pending_ids)
-                else:
-                    self.loot_hold_pending_ids |= pending_ids
-                total_ok = (now_t - (self.loot_hold_first_t or now_t)) < 15.0
+                total_ok = (now_t - first_t) < 15.0
                 if (now_t - self.loot_hold_since_t) < 6.0 and total_ok:
                     self.clear_streak = 0
                     self.clear_since_t = None

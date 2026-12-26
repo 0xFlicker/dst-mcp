@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.21.1"
+local adapter_version = "0.21.2"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -47,6 +47,7 @@ local combat_rl = {
     last_loot_guids = {}, last_loot_meta = {}, loot_first_seen = {},
     loot_collected = {}, loot_collected_set = {}, crafts_performed = {},
     pending_craft = nil, pending_pickup_credits = {}, recent_vanished_loot = {},
+    frog_seen_at = nil, frog_stolen_ids = {}, recent_inv_losses = {}, seen_ground_loot = {},
     last_remaining_wanted_loot = {}, loot_hold_since = nil, loot_hold_first_at = nil,
     loot_hold_loot_n = 0, loot_hold_kills_n = 0, disengaged_activation_id = nil,
     rtt_samples = {}, rtt_head = 0, rtt_count = 0, rtt_last_ms = nil, rtt_max_ms = nil,
@@ -6579,12 +6580,26 @@ do
 
         -- Scan nearby entities: capture mobs (cap 16 within 30u), whitelisted FX/hazards/lights/obstacles (cap 12), and floor loot (cap 8).
         local combat_rep = player.replica and player.replica.combat
-        local raw_mobs, raw_hazards, raw_loot, solid_obs = {}, {}, {}, {}
+        local raw_mobs, raw_hazards, raw_loot, inv_item_cands, solid_obs = {}, {}, {}, {}, {}
         local vis_lan_ent, vis_lan_r, vis_lan_d2 = nil, nil, math.huge
         local any_lan_ent, any_lan_r, any_lan_d2 = nil, nil, math.huge
         local ground_torches, dropped_gear = {}, {}
-        local seen_live_mobs, seen_loot_ids = {}, {}
+        local seen_live_mobs, seen_loot_ids, cur_ground_ids = {}, {}, {}
         local nearby_ents = G.TheSim:FindEntities(px, 0, pz, 34)
+
+        -- P0-2: Correlate frog theft strictly with recent inventory loss (never blanket-tag arbitrary 12u ground items!).
+        combat_rl.recent_inv_losses = combat_rl.recent_inv_losses or {}
+        combat_rl.frog_stolen_ids = combat_rl.frog_stolen_ids or {}
+        if combat_rl.prev_inv_counts then
+            for pr, prev_c in pairs(combat_rl.prev_inv_counts) do
+                if (counts[pr] or 0) < prev_c then
+                    combat_rl.recent_inv_losses[pr] = t
+                end
+            end
+        end
+        for pr, lt in pairs(combat_rl.recent_inv_losses) do
+            if (t - lt) > 2.0 then combat_rl.recent_inv_losses[pr] = nil end
+        end
 
         local function record_kill(id_str, prefab, is_franken)
             if not combat_rl.kills_set[id_str] then
@@ -6866,35 +6881,11 @@ do
                         end
                     elseif combat_is_inv_item(ent) and not ent:HasTag("animal") and not ent:HasTag("bird")
                         and not ent:HasTag("activeprojectile") and d2 <= 1024 then
-                        local frog_stolen = d2 <= 144 and combat_rl.frog_seen_at and (t - combat_rl.frog_seen_at) <= 6.0
-                        if frog_stolen then
-                            -- P0-5: Capture frog-stolen inventory items within 12u exclusively in frame.loot (kind=0) + receipt dropped_gear!
-                            dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
-                        end
-                        local lmode = combat_rl.loot_mode or "urgent_only"
-                        local lm_urgent = (lmode == "urgent_only" or lmode == "wanted" or lmode == "all_drops")
-                        local lm_wanted = (lmode == "wanted" or lmode == "all_drops")
-                        local in_opt = (combat_rl.want_loot_optional_set and combat_rl.want_loot_optional_set[pr] == true) == true
-                        local is_urgent = lm_urgent and (combat_rl.want_loot_urgent_set and combat_rl.want_loot_urgent_set[pr] == true) == true
-                        local is_wanted = (frog_stolen == true) or is_urgent or (lm_wanted and in_opt) or (lmode == "all_drops")
-                        local is_supply = combat_supply_prefabs[pr] == true
-                        local l_tier, l_kind = nil, nil
-                        if frog_stolen then l_tier, l_kind = 0, 0
-                        elseif is_urgent then l_tier, l_kind = 1, 1
-                        elseif (lm_wanted and in_opt) or (lmode == "all_drops" and not is_supply) then l_tier, l_kind = 2, 2
-                        elseif is_supply then l_tier, l_kind = 3, 3 end
-                        if l_tier ~= nil then
-                            seen_loot_ids[id_str] = true
-                            local is_stk = (ent.replica and ent.replica.stackable ~= nil)
-                                or (ent.HasTag and ent:HasTag("stackable") == true)
-                                or is_supply
-                            raw_loot[#raw_loot + 1] = {
-                                tier = l_tier, kind = l_kind, d2 = d2, guid_num = guid_num,
-                                id = id_str, prefab = pr, x = ex, z = ez,
-                                dropped_gear = frog_stolen == true, urgent = is_urgent == true, wanted = is_wanted == true,
-                                edible = combat_is_mob_edible(ent) == true, stackable = is_stk == true, can_see = can_see_ent,
-                            }
-                        end
+                        cur_ground_ids[id_str] = true
+                        inv_item_cands[#inv_item_cands + 1] = {
+                            ent = ent, id = id_str, guid_num = guid_num, prefab = pr,
+                            x = ex, z = ez, d2 = d2, can_see = can_see_ent,
+                        }
                     end
                 end
             end
@@ -6915,6 +6906,52 @@ do
                 combat_rl.frog_seen_at = t
             end
         end
+
+        -- Classify loose ground inventory items AFTER frog_seen_at update so entity scan order never matters!
+        local prev_ground = combat_rl.seen_ground_loot or {}
+        local lmode = combat_rl.loot_mode or "urgent_only"
+        local lm_urgent = (lmode == "urgent_only" or lmode == "wanted" or lmode == "all_drops")
+        local lm_wanted = (lmode == "wanted" or lmode == "all_drops")
+        for _, cand in ipairs(inv_item_cands) do
+            local ent, id_str, pr, d2 = cand.ent, cand.id, cand.prefab, cand.d2
+            local ex, ez, can_see_ent, guid_num = cand.x, cand.z, cand.can_see, cand.guid_num
+            local frog_stolen = combat_rl.frog_stolen_ids[id_str] == true
+            if not frog_stolen and d2 <= 144 and not prev_ground[id_str]
+                and combat_rl.frog_seen_at ~= nil and (t - combat_rl.frog_seen_at) <= 6.0
+                and combat_rl.recent_inv_losses[pr] ~= nil and (t - combat_rl.recent_inv_losses[pr]) <= 2.0 then
+                combat_rl.frog_stolen_ids[id_str] = true
+                frog_stolen = true
+            end
+            if frog_stolen then
+                -- P0-5: Capture frog-stolen inventory items within 12u exclusively in frame.loot (kind=0) + receipt dropped_gear!
+                dropped_gear[#dropped_gear + 1] = {target_id = id_str, prefab = pr, x = r2(ex), z = r2(ez)}
+            end
+            local in_opt = (combat_rl.want_loot_optional_set and combat_rl.want_loot_optional_set[pr] == true) == true
+            local is_urgent = lm_urgent and (combat_rl.want_loot_urgent_set and combat_rl.want_loot_urgent_set[pr] == true) == true
+            local is_wanted = (frog_stolen == true) or is_urgent or (lm_wanted and in_opt) or (lmode == "all_drops")
+            local is_supply = combat_supply_prefabs[pr] == true
+            local l_tier, l_kind = nil, nil
+            if frog_stolen then l_tier, l_kind = 0, 0
+            elseif is_urgent then l_tier, l_kind = 1, 1
+            elseif (lm_wanted and in_opt) or (lmode == "all_drops" and not is_supply) then l_tier, l_kind = 2, 2
+            elseif is_supply then l_tier, l_kind = 3, 3 end
+            if l_tier ~= nil then
+                seen_loot_ids[id_str] = true
+                local is_stk = (ent.replica and ent.replica.stackable ~= nil)
+                    or (ent.HasTag and ent:HasTag("stackable") == true)
+                    or is_supply
+                raw_loot[#raw_loot + 1] = {
+                    tier = l_tier, kind = l_kind, d2 = d2, guid_num = guid_num,
+                    id = id_str, prefab = pr, x = ex, z = ez,
+                    dropped_gear = frog_stolen == true, urgent = is_urgent == true, wanted = is_wanted == true,
+                    edible = combat_is_mob_edible(ent) == true, stackable = is_stk == true, can_see = can_see_ent,
+                }
+            end
+        end
+        for sid in pairs(combat_rl.frog_stolen_ids) do
+            if not cur_ground_ids[sid] then combat_rl.frog_stolen_ids[sid] = nil end
+        end
+        combat_rl.seen_ground_loot = cur_ground_ids
 
         -- Sort mobs deterministically and cap to 16.
         table.sort(raw_mobs, function(a, b)
@@ -7018,13 +7055,19 @@ do
                 local m = rm.rec
                 if not m.dead and not m.sleeping then
                     local md2 = (m.x - it.x)^2 + (m.z - it.z)^2
-                    if m.prefab == "monkey" and m.nightmare ~= true and md2 <= 100.0 then
+                    local not_targeting = (m.targeting ~= true)
+                    -- P1-5: 3-way contested-loot parity (obs.rs = dataset.py = modmain.lua):
+                    -- monkey_normal unaggroed <=10u (incl. non-edible), werepig <=10u even while aggroed,
+                    -- hound* unaggroed <=30u, spider*/pigman unaggroed <=10u.
+                    if m.prefab == "monkey" and m.nightmare ~= true and not_targeting and md2 <= 100.0 then
                         contested = true; break
                     elseif it.edible then
                         local is_hound = m.prefab and m.prefab:find("hound") ~= nil
-                        if is_hound and md2 <= 900.0 then -- Build 768999: hounds contest meat within 30u!
+                        if m.werepig == true and md2 <= 100.0 then
                             contested = true; break
-                        elseif md2 <= 100.0 and (m.werepig == true or m.prefab == "pigman"
+                        elseif is_hound and not_targeting and md2 <= 900.0 then
+                            contested = true; break
+                        elseif not_targeting and md2 <= 100.0 and (m.prefab == "pigman"
                             or (m.prefab and m.prefab:sub(1, 6) == "spider")) then
                             contested = true; break
                         end
@@ -7053,7 +7096,10 @@ do
                 can_see = it.can_see, age_s = r2(age_s),
             }
             loot_guids[i] = it.id
-            loot_meta[it.id] = {prefab = it.prefab, kind = it.kind, dropped_gear = it.dropped_gear, urgent = it.urgent, wanted = it.wanted, d2 = it.d2}
+            loot_meta[it.id] = {
+                prefab = it.prefab, kind = it.kind, dropped_gear = it.dropped_gear,
+                urgent = it.urgent, wanted = it.wanted, can_pickup_now = can_pickup_now, d2 = it.d2,
+            }
             if it.dropped_gear or it.urgent or it.wanted then
                 rem_wanted[#rem_wanted + 1] = {target_id = it.id, prefab = it.prefab, kind = it.kind, x = r2(it.x), z = r2(it.z)}
             end
@@ -7585,11 +7631,13 @@ do
                 cleared, outcome, reason = true, "cleared", "hostiles_cleared"
             end
         elseif mode == "defend_only" then
+            -- P1-11: Unified 3-way DefendOnly clear predicate (lib.rs = serve.py = modmain.lua):
+            -- no awake non-ordinary-monkey targeting <= 22.0u (484) and no awake hostile <= 14.0u (196).
             local any_threat = false
             for _, m in ipairs(mobs) do
                 if not m.dead and not m.sleeping and not is_normal_monkey_rec(m) then
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
-                    if (m.targeting and d2 <= 256) or ((m.hostile and m.atk) and d2 <= 100) then
+                    if (m.targeting and d2 <= 484) or (m.hostile and d2 <= 196) then
                         any_threat = true; break
                     end
                 end
@@ -8052,7 +8100,7 @@ do
             crl_clear_pursuit()
         end
 
-        -- Pointer PICKUP_LOOT(loot_slot_0..7): verbs 36..43 -> exact GUID from resp.loot_target_id / last_loot_guids (<= 8u, 6t doshortaction).
+        -- Pointer PICKUP_LOOT(loot_slot_0..7): verbs 36..43 -> exact GUID from resp.loot_target_id / last_loot_guids (<= 8.0u, 6t doshortaction).
         if verb >= 36 and verb <= 43 and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[verb] or 0) then
             local loot_idx = verb - 35 -- 1..8
             local lid = (type(resp.loot_target_id) == "string" or type(resp.loot_target_id) == "number") and tostring(resp.loot_target_id)
@@ -8063,15 +8111,58 @@ do
             local lmode = combat_rl.loot_mode or "urgent_only"
             local lm_urgent = (lmode == "urgent_only" or lmode == "wanted" or lmode == "all_drops")
             local lm_wanted = (lmode == "wanted" or lmode == "all_drops")
-            local loot_allowed = (l_meta == nil)
-                or (l_meta.kind == 0 or l_meta.dropped_gear == true)
+            -- P0-2: Fail CLOSED when l_meta == nil and enforce exact <= 8.0u (64.0) + live inventory capacity!
+            local loot_allowed = (l_meta ~= nil) and (l_meta.can_pickup_now == true) and (
+                (l_meta.kind == 0 or l_meta.dropped_gear == true)
                 or (l_meta.urgent == true and lm_urgent)
                 or (l_meta.wanted == true and lm_wanted)
+            )
+            local function has_live_room(item_ent)
+                local pr_i = item_ent.prefab
+                local main_used_l, ov_free_l = 0, 0
+                local has_stk_room = false
+                local function chk_stk(it)
+                    if it and it:IsValid() and it.prefab == pr_i then
+                        local stk = it.replica and it.replica.stackable
+                        if stk then
+                            if stk.IsFull then if not stk:IsFull() then has_stk_room = true end
+                            elseif stk.MaxSize and (combat_item_stack(it) < (stk:MaxSize() or 1)) then has_stk_room = true end
+                        end
+                    end
+                end
+                if inv.GetItems then
+                    for _, it in pairs(inv:GetItems() or {}) do
+                        if it and it:IsValid() then main_used_l = main_used_l + 1 end
+                        chk_stk(it)
+                    end
+                end
+                local ov_l = inv.GetOverflowContainer and inv:GetOverflowContainer()
+                if ov_l and ov_l.GetItems then
+                    local ov_u = 0
+                    for _, it in pairs(ov_l:GetItems() or {}) do
+                        if it and it:IsValid() then ov_u = ov_u + 1 end
+                        chk_stk(it)
+                    end
+                    local ov_s = (ov_l.GetNumSlots and ov_l:GetNumSlots()) or 0
+                    if ov_s > 0 then
+                        ov_free_l = math.max(0, ov_s - ov_u)
+                        if ov_l.IsFull and ov_l:IsFull() then ov_free_l = 0 end
+                    end
+                end
+                local m_slots = (inv.GetNumSlots and inv:GetNumSlots()) or 15
+                local m_free = math.max(0, m_slots - main_used_l)
+                if inv.IsFull and inv:IsFull() then m_free = 0 end
+                if combat_backpack_prefabs[pr_i] then return m_free > 0 or (body == nil) end
+                local is_stk = (item_ent.replica and item_ent.replica.stackable ~= nil)
+                    or (item_ent.HasTag and item_ent:HasTag("stackable") == true)
+                    or (combat_supply_prefabs[pr_i] == true)
+                return (m_free + ov_free_l) > 0 or (is_stk and has_stk_room)
+            end
             if loot_allowed and l_ent and l_ent:IsValid() and l_ent.Transform and not l_ent:HasTag("INLIMBO")
                 and not l_ent:HasTag("animal") and not l_ent:HasTag("bird")
-                and can_see(l_ent) and G.ACTIONS.PICKUP then
+                and can_see(l_ent) and has_live_room(l_ent) and G.ACTIONS.PICKUP then
                 local ex, _, ez = l_ent.Transform:GetWorldPosition()
-                if ((ex - px)^2 + (ez - pz)^2) <= 72.25 then -- <= 8.5u (8u pickup window + slight client drift)
+                if ((ex - px)^2 + (ez - pz)^2) <= 64.0 then -- exact <= 8.0u matching LOOT_INTERACT_RANGE
                     local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == verb and combat_rl.pursuing_id == l_ent.GUID
                     local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
                     local prev_cnt = same_retry and combat_rl.pursuing_prev_count or nil
@@ -8461,6 +8552,10 @@ do
         combat_rl.pending_craft = nil
         combat_rl.pending_pickup_credits = {}
         combat_rl.recent_vanished_loot = {}
+        combat_rl.frog_seen_at = nil
+        combat_rl.frog_stolen_ids = {}
+        combat_rl.recent_inv_losses = {}
+        combat_rl.seen_ground_loot = {}
         combat_rl.last_remaining_wanted_loot = {}
         combat_rl.prev_inv_counts = nil
         combat_rl.loot_hold_since = nil
@@ -8618,6 +8713,10 @@ do
         combat_rl.action_hold_until = 0
         combat_rl.pending_refuel = nil
         combat_rl.pending_craft = nil
+        combat_rl.frog_seen_at = nil
+        combat_rl.frog_stolen_ids = {}
+        combat_rl.recent_inv_losses = {}
+        combat_rl.seen_ground_loot = {}
         combat_rl.disengaged_activation_id = nil
         combat_rl.loot_hold_since = nil
         combat_rl.loot_hold_first_at = nil
@@ -8660,11 +8759,21 @@ do
             and combat_rl.activation_id ~= nil and combat_rl.activation_id ~= disarm_act_id then
             return
         end
-        -- P0-4: Persistent bridge polling MUST NEVER clobber flags/backend/url/hz or stop an active
+        -- P0-4 + P1-2: Persistent bridge polling MUST NEVER clobber flags/backend/url/hz or stop an active
         -- job-owned (`dst_attack(backend="rl")`) or locally-triggered ambush encounter!
+        -- Matching scoped disarm cleanly finishes active job_id and clears ambush_armed so it cannot re-trigger.
         if combat_rl.active and (combat_rl.job_id ~= nil or combat_rl.ambush_triggered == true) then
             if cfg.active ~= true and disarm_act_id ~= nil and disarm_act_id == combat_rl.activation_id then
-                combat_rl.stop("disabled")
+                local job_id = combat_rl.job_id
+                local stop_reason = (cfg.backend == "legacy") and "backend_legacy" or "disabled"
+                if cfg.backend == "legacy" then combat_rl.backend = "legacy" end
+                if combat_rl.ambush_triggered or cfg.ambush_armed == false or cfg.backend == "legacy" then
+                    combat_rl.ambush_armed = false
+                end
+                combat_rl.stop(stop_reason)
+                if job_id and active and active.id == job_id then
+                    finish(job_id, "cancelled", combat_rl.last_receipt, "Combat RL activation disarmed")
+                end
             end
             return
         end

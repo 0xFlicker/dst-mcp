@@ -872,9 +872,10 @@ pub fn build_obs(
         let base = OFF_LOOT + slot * LOOT_FEAT_DIM;
         let can_see = player.can_see_point(arena, hazards, burning_lights, g.x, g.z);
         let can_pickup_now = e.dist <= LOOT_INTERACT_RANGE && can_see && player.can_pickup_loot(g);
-        let contested = mobs
-            .iter()
-            .any(|m| m.can_contest_loot(g) && dist(m.x, m.z, g.x, g.z) <= 10.0);
+        let contested = mobs.iter().any(|m| {
+            let r = m.loot_contest_radius();
+            r > 0.0 && m.can_contest_loot(g) && dist(m.x, m.z, g.x, g.z) <= r
+        });
         let in_fire = hazards.is_in_fire_danger(g.x, g.z);
 
         out[base] = 1.0; // valid
