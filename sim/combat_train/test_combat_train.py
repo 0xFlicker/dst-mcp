@@ -125,6 +125,7 @@ from sim.combat_train.model import (
     configure_torch_fast,
     fast_masked_eval,
     fast_masked_sample,
+    forward_kl_masked,
     load_checkpoint,
     load_checkpoint_with_training_state,
     make_adam_fast,
@@ -138,10 +139,14 @@ from sim.combat_train.ppo import (
     CombatRewardConfig,
     CurriculumScheduler,
     HwmMilestoneTracker,
+    compute_cached_ref_log_probs,
     compute_combat_shaping,
+    compute_combat_shaping_batch,
     compute_gae_gpu,
     compute_scheduled_kl,
     enforce_survival_verb_bias_floor,
+    enforce_survival_verb_bias_floor_fast,
+    forward_kl_from_ref_logp,
     train_ppo,
     unbury_utility_verbs,
 )
@@ -1588,6 +1593,294 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             loaded, lmeta = load_checkpoint(out_ckpt, device="cpu")
             self.assertEqual(lmeta["episodes"], len(all_eps))
             self.assertEqual(loaded.hidden_dim, trained.hidden_dim)
+
+    def test_faststack_bias_floor_bit_identical(self) -> None:
+        devices = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        for dev in devices:
+            m_ref = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1).to(dev)
+            m_fast = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1).to(dev)
+            with torch.no_grad():
+                vals = torch.linspace(-12.0, 2.0, UTILITY_VERBS, device=dev)
+                vals[0] = -15.0  # V_NONE must NOT be clamped!
+                m_ref.utility_verb_head.bias.copy_(vals)
+                m_ref.loot_ptr_bias.fill_(-11.25)
+                m_fast.load_state_dict(m_ref.state_dict())
+
+            enforce_survival_verb_bias_floor(m_ref, floor=-6.0)
+            enforce_survival_verb_bias_floor_fast(m_fast, floor=-6.0)
+            self.assertTrue(torch.equal(m_ref.utility_verb_head.bias, m_fast.utility_verb_head.bias))
+            self.assertTrue(torch.equal(m_ref.loot_ptr_bias, m_fast.loot_ptr_bias))
+            self.assertEqual(float(m_fast.utility_verb_head.bias[0].item()), -15.0)
+
+            # Also verify explicit index tensor path
+            m_fast2 = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1).to(dev)
+            with torch.no_grad():
+                m_fast2.utility_verb_head.bias.copy_(vals)
+                m_fast2.loot_ptr_bias.fill_(-11.25)
+            idx_t = torch.tensor(STAGE2_UNBURY_VERBS, dtype=torch.long, device=dev)
+            enforce_survival_verb_bias_floor_fast(m_fast2, floor=-6.0, idx_tensor=idx_t)
+            self.assertTrue(torch.equal(m_ref.utility_verb_head.bias, m_fast2.utility_verb_head.bias))
+            self.assertTrue(torch.equal(m_ref.loot_ptr_bias, m_fast2.loot_ptr_bias))
+
+    def test_faststack_cached_ref_kl_and_hidden_equivalence(self) -> None:
+        import torch.nn.functional as F
+
+        torch.manual_seed(123)
+        rng = np.random.default_rng(123)
+        devices = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+
+        T, N = 12, 6
+        prev_mm_tf32 = torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False
+        prev_cd_tf32 = torch.backends.cudnn.allow_tf32 if torch.cuda.is_available() else False
+        try:
+            for dev in devices:
+                if dev.type == "cuda":
+                    # Disable TF32 (10-bit mantissa) for strict <1e-5 FP32 math-equivalence verification
+                    torch.backends.cuda.matmul.allow_tf32 = False
+                    torch.backends.cudnn.allow_tf32 = False
+                ref_m = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1).to(dev).eval()
+                cur_m = CombatActorCritic(hidden_dim=256, d_model=64, num_attn_layers=1).to(dev).eval()
+                with torch.no_grad():
+                    for p in cur_m.parameters():
+                        p.add_(0.05 * torch.randn_like(p))
+
+                h_step = ref_m.init_hidden(N, dev)
+                h_fast = h_step.clone()
+                h_cur = cur_m.init_hidden(N, dev)
+
+                # Run 2 consecutive rollouts with BOTH mid-rollout AND t=0 boundary episode resets!
+                for r_idx in range(2):
+                    obs_seq = torch.stack([_make_synthetic_obs(N, seed=100 * r_idx + t) for t in range(T)], dim=0).to(dev)
+                    pd_np = np.zeros((T, N), dtype=np.float32)
+                    if r_idx == 0:
+                        pd_np[3, 1] = 1.0
+                        pd_np[7, 4] = 1.0
+                        pd_np[11, 2] = 1.0
+                    else:
+                        # Boundary reset at t=0 for env 0 & env 5 + mid-sequence resets!
+                        pd_np[0, 0] = 1.0
+                        pd_np[0, 5] = 1.0
+                        pd_np[5, 3] = 1.0
+                    b_pd = torch.from_numpy(pd_np).to(dev)
+
+                    mm_np = rng.integers(0, 2, size=(T, N, MOVE_ACTIONS), dtype=np.uint8)
+                    mm_np[:, :, 0] = 1
+                    vm_np = rng.integers(0, 2, size=(T, N, VERB_ACTIONS), dtype=np.uint8)
+                    vm_np[:, :, 0] = 1
+                    b_mm = torch.from_numpy(mm_np).to(dev)
+                    b_vm = torch.from_numpy(vm_np).to(dev)
+
+                    with torch.no_grad():
+                        cur_m_log, cur_v_log, _, h_cur = cur_m.forward_sequence(obs_seq, b_pd, h_cur)
+
+                        # Reference path: step-by-step `ref_model.forward_step()` + `forward_kl_masked()`
+                        ref_m_lp_steps = []
+                        ref_v_lp_steps = []
+                        kl_m_ref_steps = []
+                        kl_v_ref_steps = []
+                        for t in range(T):
+                            h_step = h_step * (1.0 - b_pd[t]).view(1, N, 1)
+                            rm_t, rv_t, _, h_step = ref_m.forward_step(obs_seq[t], h_step)
+                            ref_m_lp_steps.append(F.log_softmax(masked_logits(rm_t, b_mm[t]), dim=-1))
+                            ref_v_lp_steps.append(F.log_softmax(masked_logits(rv_t, b_vm[t]), dim=-1))
+                            kl_m_ref_steps.append(forward_kl_masked(rm_t, cur_m_log[t], b_mm[t]))
+                            kl_v_ref_steps.append(forward_kl_masked(rv_t, cur_v_log[t], b_vm[t]))
+                        ref_m_lp_gt = torch.stack(ref_m_lp_steps, dim=0)
+                        ref_v_lp_gt = torch.stack(ref_v_lp_steps, dim=0)
+                        kl_m_gt = torch.stack(kl_m_ref_steps, dim=0)
+                        kl_v_gt = torch.stack(kl_v_ref_steps, dim=0)
+
+                        # FastStack path: single-pass sliced `compute_cached_ref_log_probs()` + `forward_kl_from_ref_logp()`
+                        cached_m_lp, cached_v_lp, h_fast = compute_cached_ref_log_probs(
+                            ref_m,
+                            obs_seq,
+                            b_pd,
+                            b_mm,
+                            b_vm,
+                            h_fast,
+                            use_bf16=False,
+                            max_tokens_per_slice=24,  # forces multiple env slices!
+                        )
+                        kl_m_fast = forward_kl_from_ref_logp(cached_m_lp, cur_m_log, b_mm)
+                        kl_v_fast = forward_kl_from_ref_logp(cached_v_lp, cur_v_log, b_vm)
+
+                    self.assertLess(float((cached_m_lp - ref_m_lp_gt).abs().max().item()), 1e-5)
+                    self.assertLess(float((cached_v_lp - ref_v_lp_gt).abs().max().item()), 1e-5)
+                    self.assertLess(float((kl_m_fast - kl_m_gt).abs().max().item()), 1e-5)
+                    self.assertLess(float((kl_v_fast - kl_v_gt).abs().max().item()), 1e-5)
+                    self.assertLess(float((h_fast - h_step).abs().max().item()), 1e-5)
+
+                if dev.type == "cuda":
+                    # Also verify BF16 sliced cache matches un-sliced BF16 forward_sequence + forward_kl_masked
+                    with torch.no_grad():
+                        h0_bf = ref_m.init_hidden(N, dev)
+                        with make_autocast(dev, True):
+                            rm_bf, rv_bf, _, hn_bf = ref_m.forward_sequence(obs_seq, b_pd, h0_bf)
+                        kl_m_bf_gt = forward_kl_masked(rm_bf, cur_m_log, b_mm)
+                        kl_v_bf_gt = forward_kl_masked(rv_bf, cur_v_log, b_vm)
+                        cm_bf, cv_bf, hn_fast_bf = compute_cached_ref_log_probs(
+                            ref_m, obs_seq, b_pd, b_mm, b_vm, h0_bf, use_bf16=True, max_tokens_per_slice=24
+                        )
+                        self.assertLess(float((forward_kl_from_ref_logp(cm_bf, cur_m_log, b_mm) - kl_m_bf_gt).abs().max().item()), 1e-4)
+                        self.assertLess(float((forward_kl_from_ref_logp(cv_bf, cur_v_log, b_vm) - kl_v_bf_gt).abs().max().item()), 1e-4)
+                        self.assertLess(float((hn_fast_bf - hn_bf).abs().max().item()), 1e-3)
+        finally:
+            if torch.cuda.is_available():
+                torch.backends.cuda.matmul.allow_tf32 = prev_mm_tf32
+                torch.backends.cudnn.allow_tf32 = prev_cd_tf32
+
+    def test_faststack_vectorized_shaping_matches_step_by_step(self) -> None:
+        rcfg = CombatRewardConfig()
+        rcfg.validate()
+
+        # 1. Synthetic multi-branch edge-case sequence (beefalo M1->M2->M3, first kill, craft cancel, armor break, resets)
+        T_syn, N_syn = 10, 4
+        rng = np.random.default_rng(77)
+        obs_syn = np.zeros((T_syn + 1, N_syn, OBS_DIM), dtype=np.float32)
+        obs_syn[:, :, SELF_OFFSET + 0] = 1.0
+        obs_syn[:, :, SELF_OFFSET + 16] = 1.0  # lit
+        obs_syn[:, :, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 1.0
+        # Env 0: 2 beefalo -> M1 at t=1 -> M2 at t=2 -> M3 swing at t=3 -> done won at t=4
+        for t in range(T_syn + 1):
+            obs_syn[t, 0, MOB_OFFSET + 0] = 1.0
+            obs_syn[t, 0, MOB_OFFSET + 1] = 6.0
+            obs_syn[t, 0, MOB_OFFSET + 12] = 1.0
+            obs_syn[t, 0, MOB_OFFSET + 4] = 3.0 / 25.0
+            obs_syn[t, 0, MOB_OFFSET + 2] = 3.0 / 25.0
+            obs_syn[t, 0, MOB_OFFSET + 31] = 1.0
+            if t <= 2:
+                obs_syn[t, 0, MOB_OFFSET + MOB_FEAT_DIM + 0] = 1.0
+                obs_syn[t, 0, MOB_OFFSET + MOB_FEAT_DIM + 1] = 6.0
+                obs_syn[t, 0, MOB_OFFSET + MOB_FEAT_DIM + 12] = 1.0 if t == 0 else 0.0
+                obs_syn[t, 0, MOB_OFFSET + MOB_FEAT_DIM + 2] = (5.0 if t <= 1 else 34.0) / 25.0
+        # Env 1: 2 mobs -> clean first kill at t=2 -> done died at t=5
+        for t in range(T_syn + 1):
+            obs_syn[t, 1, MOB_OFFSET + 0] = 1.0
+            obs_syn[t, 1, MOB_OFFSET + 1] = 28.0
+            if t <= 2:
+                obs_syn[t, 1, MOB_OFFSET + MOB_FEAT_DIM + 0] = 1.0
+                obs_syn[t, 1, MOB_OFFSET + MOB_FEAT_DIM + 1] = 26.0
+        # Env 2: crafting aborted early at t=3
+        obs_syn[1:4, 2, SELF_OFFSET + 13] = 1.0
+        obs_syn[4, 2, SELF_OFFSET + 3] = 5.0 / 8.0
+        # Env 3: hit & armor loss at t=2
+        obs_syn[3:, 3, SELF_OFFSET + 0] = 135.0 / 150.0
+
+        moves_syn = rng.integers(0, MOVE_ACTIONS, size=(T_syn, N_syn), dtype=np.uint8)
+        verbs_syn = np.zeros((T_syn, N_syn), dtype=np.uint8)
+        verbs_syn[3, 0] = ATTACK_SLOT_OFFSET
+        verbs_syn[1, 2] = V_CRAFT_ARMOR
+        rust_rew_syn = np.zeros((T_syn, N_syn), dtype=np.float32)
+        rust_rew_syn[3, 0] = 0.08
+        rust_rew_syn[2, 1] = 0.60
+        dones_syn = np.zeros((T_syn, N_syn), dtype=np.uint8)
+        dones_syn[4, 0] = 1
+        dones_syn[5, 1] = 1
+        done_infos_syn: list[list[dict[str, Any]]] = [[] for _ in range(T_syn)]
+        done_infos_syn[4] = [{"env_idx": 0, "won": True, "hits_taken": 0}]
+        done_infos_syn[5] = [{"env_idx": 1, "died": True, "hits_taken": 4}]
+        hits_d_syn = np.zeros((T_syn, N_syn), dtype=np.int32)
+        hits_d_syn[2, 3] = 1
+        kills_d_syn = np.zeros((T_syn, N_syn), dtype=np.int32)
+        kills_d_syn[2, 1] = 1
+        armor_l_syn = np.zeros((T_syn, N_syn), dtype=np.float32)
+        armor_l_syn[2, 3] = 40.0
+        craft_s_syn = np.zeros((T_syn, N_syn), dtype=np.int32)
+        craft_s_syn[1:4, 2] = [1, 2, 3]
+
+        hwm_ref = HwmMilestoneTracker(N_syn)
+        hwm_batch = HwmMilestoneTracker(N_syn)
+        rew_step = np.empty((T_syn, N_syn), dtype=np.float32)
+        for t in range(T_syn):
+            rew_step[t] = compute_combat_shaping(
+                obs_syn[t], obs_syn[t + 1], moves_syn[t], verbs_syn[t], rust_rew_syn[t],
+                dones_syn[t], done_infos_syn[t], rcfg, hwm_tracker=hwm_ref,
+                step_hits_delta=hits_d_syn[t], step_kills_delta=kills_d_syn[t],
+                step_armor_loss=armor_l_syn[t], craft_steps_pre=craft_s_syn[t],
+            )
+        rew_batch = compute_combat_shaping_batch(
+            obs_syn, moves_syn, verbs_syn, rust_rew_syn, dones_syn, done_infos_syn,
+            rcfg, hwm_tracker=hwm_batch, step_hits_delta=hits_d_syn,
+            step_kills_delta=kills_d_syn, step_armor_loss=armor_l_syn, craft_steps_pre=craft_s_syn,
+        )
+        self.assertLess(float(np.max(np.abs(rew_step - rew_batch))), 1e-5)
+        for attr in ("step_in_ep", "init_mob_cnt", "hits_taken_ep", "seen_multi_beefalo", "paid_m1", "paid_m2", "paid_m3", "paid_first_kill"):
+            self.assertTrue(np.array_equal(getattr(hwm_ref, attr), getattr(hwm_batch, attr)), f"mismatch on {attr}")
+
+        # 2. Real multi-step CombatVecEnv rollout (`rev 11` DLL when built!) across Stage 3 scenarios
+        dll = default_combat_lib_path()
+        if dll.is_file():
+            N_dll, T_dll = 16, 64
+            with CombatVecEnv(
+                num_envs=N_dll,
+                num_threads=4,
+                config=CombatSimConfig(stage=3, split="train", auto_reset=True, randomize=True),
+            ) as env:
+                obs_np, _, _ = env.reset(np.arange(10_000, 10_000 + N_dll, dtype=np.uint64))
+                obs_seq = np.empty((T_dll + 1, N_dll, OBS_DIM), dtype=np.float32)
+                m_buf = np.empty((T_dll, N_dll), dtype=np.uint8)
+                v_buf = np.empty((T_dll, N_dll), dtype=np.uint8)
+                rr_buf = np.empty((T_dll, N_dll), dtype=np.float32)
+                d_buf = np.empty((T_dll, N_dll), dtype=np.uint8)
+                hd_buf = np.empty((T_dll, N_dll), dtype=np.int32)
+                kd_buf = np.empty((T_dll, N_dll), dtype=np.int32)
+                al_buf = np.empty((T_dll, N_dll), dtype=np.float32)
+                cs_buf = np.empty((T_dll, N_dll), dtype=np.int32)
+                infos_all: list[list[dict[str, Any]]] = []
+
+                prev_h = np.zeros((N_dll,), dtype=np.int32)
+                prev_k = np.zeros((N_dll,), dtype=np.int32)
+                prev_a = np.zeros((N_dll,), dtype=np.float32)
+                c_ep = np.zeros((N_dll,), dtype=np.int32)
+
+                hwm_r2 = HwmMilestoneTracker(N_dll)
+                hwm_b2 = HwmMilestoneTracker(N_dll)
+                rew_s2 = np.empty((T_dll, N_dll), dtype=np.float32)
+
+                for t in range(T_dll):
+                    np.copyto(obs_seq[t], obs_np)
+                    c_ep = np.where(obs_np[:, SELF_OFFSET + 13] > 0.5, c_ep + 1, 0)
+                    np.copyto(cs_buf[t], c_ep)
+                    bm, bv = env.baseline_act()
+                    np.copyto(m_buf[t], bm)
+                    np.copyto(v_buf[t], bv)
+                    pre_copy = obs_np.copy()
+                    obs_np, _, _, rr_np, dn_np, dinfos = env.step(bm, bv, collect_infos=True)
+                    np.copyto(rr_buf[t], rr_np)
+                    np.copyto(d_buf[t], dn_np)
+                    infos_all.append(dinfos)
+
+                    ch, ck, ca = env.step_info_arrays()
+                    hd_buf[t] = np.maximum(0, ch - prev_h)
+                    kd_buf[t] = np.maximum(0, ck - prev_k)
+                    al_buf[t] = np.maximum(0.0, ca - prev_a)
+                    dm = dn_np != 0
+                    prev_h = np.where(dm, 0, ch)
+                    prev_k = np.where(dm, 0, ck)
+                    prev_a = np.where(dm, 0.0, ca)
+
+                    rew_s2[t] = compute_combat_shaping(
+                        pre_copy, obs_np, bm, bv, rr_np, dn_np, dinfos, rcfg,
+                        hwm_tracker=hwm_r2, step_hits_delta=hd_buf[t],
+                        step_kills_delta=kd_buf[t], step_armor_loss=al_buf[t],
+                        craft_steps_pre=cs_buf[t],
+                    )
+                    if np.any(dm):
+                        c_ep = np.where(dm, 0, c_ep)
+
+                np.copyto(obs_seq[T_dll], obs_np)
+                rew_b2 = compute_combat_shaping_batch(
+                    obs_seq, m_buf, v_buf, rr_buf, d_buf, infos_all, rcfg,
+                    hwm_tracker=hwm_b2, step_hits_delta=hd_buf,
+                    step_kills_delta=kd_buf, step_armor_loss=al_buf, craft_steps_pre=cs_buf,
+                )
+                self.assertLess(float(np.max(np.abs(rew_s2 - rew_b2))), 1e-5)
+                for attr in ("step_in_ep", "init_mob_cnt", "hits_taken_ep", "seen_multi_beefalo", "paid_m1", "paid_m2", "paid_m3", "paid_first_kill"):
+                    self.assertTrue(np.array_equal(getattr(hwm_r2, attr), getattr(hwm_b2, attr)), f"DLL mismatch on {attr}")
 
 
 class TestServeHTTP(unittest.TestCase):

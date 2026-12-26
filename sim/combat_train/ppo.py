@@ -94,6 +94,7 @@ from .model import (
     load_checkpoint_with_training_state,
     make_adam_fast,
     make_autocast,
+    masked_logits,
     save_checkpoint,
 )
 
@@ -396,6 +397,134 @@ class HwmMilestoneTracker:
             self.reset_env(int(i))
         return bonus
 
+    def step_batch(
+        self,
+        obs_seq: np.ndarray,
+        rust_rewards: np.ndarray,
+        dones: np.ndarray,
+        hit_detected: np.ndarray,
+        cfg: CombatRewardConfig,
+        verbs: Optional[np.ndarray] = None,
+        step_hits_delta: Optional[np.ndarray] = None,
+        step_kills_delta: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Vectorized `[T, N]` HWM milestone rollout pass, bit-identical to `T` calls to `step()`.
+
+        `obs_seq` has shape `[T + 1, N, OBS_DIM]` where `obs_seq[t]` is `pre_obs[t]` and `obs_seq[t + 1]` is `post_obs[t]`.
+        """
+        T, N = rust_rewards.shape
+        if N != self.num_envs:
+            raise ValueError(f"HwmMilestoneTracker expected {self.num_envs} envs, got {N}")
+        out = np.zeros((T, N), dtype=np.float32)
+
+        # Pre-slice mob features ONCE across all `T + 1` steps (`[T+1, N, 16, 32]`)
+        mobs_all = obs_seq[:, :, MOB_OFFSET : MOB_OFFSET + MAX_MOBS * MOB_FEAT_DIM].reshape(
+            T + 1, N, MAX_MOBS, MOB_FEAT_DIM
+        )
+        valid_all = mobs_all[:, :, :, 0] > 0.5
+        sp_all = np.rint(mobs_all[:, :, :, 1]).astype(np.int32)
+        combat_cnt_all = (valid_all & (sp_all != 17) & (sp_all != 18)).sum(axis=2)
+        beef_all = valid_all & (sp_all == 6)
+        beef_cnt_all = beef_all.sum(axis=2)
+        not_escape_all = obs_seq[:T, :, GOAL_OFFSET + GOAL_EVADE_AND_ESCAPE] < 0.5
+        is_done_all = dones != 0
+        swing_pre_all = obs_seq[:T, :, SELF_OFFSET + 10] > 0.5
+        swing_post_all = obs_seq[1:, :, SELF_OFFSET + 10] > 0.5
+        fk_enabled = cfg.clean_first_kill_bonus > 0.0
+
+        for t in range(T):
+            pre_cnt = combat_cnt_all[t]
+            post_cnt = combat_cnt_all[t + 1]
+            is_done = is_done_all[t]
+
+            first_step = self.step_in_ep == 0
+            if np.any(first_step):
+                self.init_mob_cnt[first_step] = pre_cnt[first_step]
+            self.seen_multi_beefalo |= (beef_cnt_all[t] >= 2) | (beef_cnt_all[t + 1] >= 2)
+            if step_hits_delta is not None:
+                self.hits_taken_ep += np.maximum(0, step_hits_delta[t].astype(np.int32))
+            else:
+                self.hits_taken_ep += hit_detected[t].astype(np.int32)
+
+            if np.any(self.seen_multi_beefalo):
+                beef_envs = np.flatnonzero(self.seen_multi_beefalo & (~is_done))
+                if beef_envs.size > 0:
+                    mobs_post_t = mobs_all[t + 1]
+                    post_beef_t = beef_all[t + 1]
+                    for i in beef_envs:
+                        b_mask = post_beef_t[i]
+                        n_beef = int(b_mask.sum())
+                        if n_beef == 0:
+                            continue
+                        tgt_mask = b_mask & (mobs_post_t[i, :, 12] > 0.5)
+                        non_tgt_mask = b_mask & (mobs_post_t[i, :, 12] < 0.5) & (mobs_post_t[i, :, 29] < 0.5)
+                        n_tgt = int(tgt_mask.sum())
+                        n_non_tgt = int(non_tgt_mask.sum())
+
+                        if (not self.paid_m1[i]) and n_tgt == 1 and n_non_tgt >= 1:
+                            out[t, i] += float(cfg.beefalo_split_m1_bonus)
+                            self.paid_m1[i] = True
+
+                        if (not self.paid_m2[i]) and n_tgt == 1:
+                            t_idx = int(np.argmax(tgt_mask))
+                            if n_non_tgt >= 1:
+                                tx = float(mobs_post_t[i, t_idx, 2]) * 25.0
+                                tz = float(mobs_post_t[i, t_idx, 3]) * 25.0
+                                nt_idxs = np.flatnonzero(non_tgt_mask)
+                                dists = np.hypot(
+                                    mobs_post_t[i, nt_idxs, 2] * 25.0 - tx,
+                                    mobs_post_t[i, nt_idxs, 3] * 25.0 - tz,
+                                )
+                                if bool(np.all(dists >= 28.0)):
+                                    out[t, i] += float(cfg.beefalo_split_m2_bonus)
+                                    self.paid_m2[i] = True
+                            elif self.paid_m1[i] and n_beef == 1:
+                                out[t, i] += float(cfg.beefalo_split_m2_bonus)
+                                self.paid_m2[i] = True
+
+                        if (
+                            (not self.paid_m3[i])
+                            and (self.paid_m1[i] or self.paid_m2[i])
+                            and n_tgt == 1
+                            and (not bool(hit_detected[t, i]))
+                        ):
+                            t_idx = int(np.argmax(tgt_mask))
+                            t_dist = float(mobs_post_t[i, t_idx, 4]) * 25.0
+                            t_in_melee = (float(mobs_post_t[i, t_idx, 31]) > 0.5) or (t_dist <= 3.8)
+                            t_flinch = float(mobs_post_t[i, t_idx, 16 + 5]) > 0.5
+                            dmg_receipt = float(rust_rewards[t, i]) > 0.015
+                            did_swing = (
+                                bool(swing_pre_all[t, i])
+                                or bool(swing_post_all[t, i])
+                                or (verbs is not None and ATTACK_SLOT_OFFSET <= int(verbs[t, i]) < LOOT_SLOT_OFFSET)
+                            )
+                            if t_in_melee and did_swing and (t_flinch or dmg_receipt):
+                                out[t, i] += float(cfg.beefalo_split_m3_bonus)
+                                self.paid_m3[i] = True
+
+            if fk_enabled:
+                if step_kills_delta is not None:
+                    kill_occurred = step_kills_delta[t].astype(np.int32) > 0
+                else:
+                    kill_occurred = (post_cnt < pre_cnt) & (rust_rewards[t] >= 0.45)
+                fk_cand = (
+                    (~is_done)
+                    & not_escape_all[t]
+                    & (~self.paid_first_kill)
+                    & (self.init_mob_cnt >= 2)
+                    & kill_occurred
+                    & (self.hits_taken_ep <= 2)
+                )
+                if np.any(fk_cand):
+                    out[t, fk_cand] += float(cfg.clean_first_kill_bonus)
+                    self.paid_first_kill[fk_cand] = True
+
+            self.step_in_ep += 1
+            if np.any(is_done):
+                for i in np.flatnonzero(is_done):
+                    self.reset_env(int(i))
+        return out
+
 
 CAVE_LIGHT_CYCLE_VERBS: tuple[int, ...] = (
     V_EQUIP_BEST_WEAPON,
@@ -447,6 +576,83 @@ def enforce_survival_verb_bias_floor(
         model.loot_ptr_bias.fill_(float(floor))
         clamped.append("PICKUP_LOOT_BIAS")
     return clamped
+
+
+@torch.no_grad()
+def enforce_survival_verb_bias_floor_fast(
+    model: CombatActorCritic,
+    floor: float = -6.0,
+    idx_tensor: Optional[torch.Tensor] = None,
+) -> None:
+    """Zero-sync vectorized GPU clamp bit-identical to `enforce_survival_verb_bias_floor()`."""
+    bias = model.utility_verb_head.bias
+    f_val = float(floor)
+    if idx_tensor is None and STAGE2_UNBURY_VERBS == tuple(range(1, UTILITY_VERBS)):
+        bias[1:UTILITY_VERBS].clamp_(min=f_val)
+    else:
+        idx = (
+            idx_tensor
+            if idx_tensor is not None
+            else torch.tensor(STAGE2_UNBURY_VERBS, dtype=torch.long, device=bias.device)
+        )
+        bias.index_copy_(0, idx, bias.index_select(0, idx).clamp_(min=f_val))
+    model.loot_ptr_bias.clamp_(min=f_val)
+
+
+def forward_kl_from_ref_logp(
+    ref_log_p: torch.Tensor,
+    cur_logits: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Mode-covering Forward KL `KL(pi_ref || pi_cur)` using pre-cached masked `ref_log_p`."""
+    c = masked_logits(cur_logits, mask)
+    log_p_cur = F.log_softmax(c, dim=-1)
+    p_ref = ref_log_p.exp()
+    kl = (p_ref * (ref_log_p.clamp(min=-30.0) - log_p_cur.clamp(min=-30.0))).sum(dim=-1)
+    return kl.clamp(min=0.0)
+
+
+@torch.no_grad()
+def compute_cached_ref_log_probs(
+    ref_model: CombatActorCritic,
+    b_obs: torch.Tensor,
+    b_prev_done: torch.Tensor,
+    b_mm: torch.Tensor,
+    b_vm: torch.Tensor,
+    ref_hidden: Optional[torch.Tensor],
+    *,
+    use_bf16: bool = True,
+    max_tokens_per_slice: int = 16_384,
+    out_m: Optional[torch.Tensor] = None,
+    out_v: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Compute frozen `ref_model` masked log-probs ONCE per rollout (`5x -> 1x` GPU work).
+
+    Preserves exact `ref_model` GRU hidden state across episode resets and rollout boundaries
+    (math-equivalent to step-by-step `ref_model.forward_step()` + `forward_kl_masked()`).
+    """
+    T, N, _ = b_obs.shape
+    device = b_obs.device
+    if out_m is None:
+        out_m = torch.empty((T, N, MOVE_ACTIONS), dtype=torch.float32, device=device)
+    if out_v is None:
+        out_v = torch.empty((T, N, VERB_ACTIONS), dtype=torch.float32, device=device)
+    next_h = torch.empty_like(ref_hidden) if ref_hidden is not None else None
+
+    env_step = min(N, max(16, max_tokens_per_slice // max(1, T)))
+    ref_model.eval()
+    for s0 in range(0, N, env_step):
+        s1 = min(N, s0 + env_step)
+        h_s = ref_hidden[:, s0:s1, :] if ref_hidden is not None else None
+        with make_autocast(device, use_bf16):
+            ref_m_s, ref_v_s, _, h_next_s = ref_model.forward_sequence(
+                b_obs[:, s0:s1], b_prev_done[:, s0:s1], h_s
+            )
+        out_m[:, s0:s1].copy_(F.log_softmax(masked_logits(ref_m_s, b_mm[:, s0:s1]), dim=-1))
+        out_v[:, s0:s1].copy_(F.log_softmax(masked_logits(ref_v_s, b_vm[:, s0:s1]), dim=-1))
+        if next_h is not None and h_next_s is not None:
+            next_h[:, s0:s1, :].copy_(h_next_s.to(dtype=next_h.dtype))
+    return out_m, out_v, next_h
 
 
 @torch.no_grad()
@@ -519,22 +725,19 @@ def _infer_body_armor_max_dur(body_abs: np.ndarray) -> np.ndarray:
     ).astype(np.float32)
 
 
-def compute_combat_shaping(
+def _compute_combat_shaping_stateless(
     pre_obs: np.ndarray,
     post_obs: np.ndarray,
     moves: np.ndarray,
     verbs: np.ndarray,
     rust_rew: np.ndarray,
     dones: np.ndarray,
-    done_infos: list[dict[str, Any]],
     cfg: CombatRewardConfig,
-    hwm_tracker: Optional[HwmMilestoneTracker] = None,
     step_hits_delta: Optional[np.ndarray] = None,
-    step_kills_delta: Optional[np.ndarray] = None,
     step_armor_loss: Optional[np.ndarray] = None,
     craft_steps_pre: Optional[np.ndarray] = None,
-) -> np.ndarray:
-    """Compute anti-reward-hacking outcome-dominant shaped rewards `[N]` from client-visible obs & infos."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stateless vectorized shaping core returning `(rew[M], hit_detected[M])` for `[N]` or flattened `[T*N]`."""
     N = pre_obs.shape[0]
     is_done = dones != 0
     rew = cfg.rust_reward_weight * rust_rew.astype(np.float32) - float(cfg.step_penalty)
@@ -879,6 +1082,39 @@ def compute_combat_shaping(
             align = np.clip(vx * fdx + vz * fdz, -1.0, 1.0)
             rew += np.where(in_escape, cfg.escape_progress_coef * align, 0.0).astype(np.float32)
 
+    return rew.astype(np.float32), hit_detected
+
+
+def compute_combat_shaping(
+    pre_obs: np.ndarray,
+    post_obs: np.ndarray,
+    moves: np.ndarray,
+    verbs: np.ndarray,
+    rust_rew: np.ndarray,
+    dones: np.ndarray,
+    done_infos: list[dict[str, Any]],
+    cfg: CombatRewardConfig,
+    hwm_tracker: Optional[HwmMilestoneTracker] = None,
+    step_hits_delta: Optional[np.ndarray] = None,
+    step_kills_delta: Optional[np.ndarray] = None,
+    step_armor_loss: Optional[np.ndarray] = None,
+    craft_steps_pre: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Compute anti-reward-hacking outcome-dominant shaped rewards `[N]` from client-visible obs & infos."""
+    N = pre_obs.shape[0]
+    rew, hit_detected = _compute_combat_shaping_stateless(
+        pre_obs,
+        post_obs,
+        moves,
+        verbs,
+        rust_rew,
+        dones,
+        cfg,
+        step_hits_delta=step_hits_delta,
+        step_armor_loss=step_armor_loss,
+        craft_steps_pre=craft_steps_pre,
+    )
+
     # 5b. 100% client-visible once-per-episode HWM milestones
     if hwm_tracker is not None:
         rew += hwm_tracker.step(
@@ -910,6 +1146,78 @@ def compute_combat_shaping(
             rew[ei] += float(cfg.timeout_pen)
 
     return rew.astype(np.float32)
+
+
+def compute_combat_shaping_batch(
+    obs_seq: np.ndarray,
+    moves: np.ndarray,
+    verbs: np.ndarray,
+    rust_rew: np.ndarray,
+    dones: np.ndarray,
+    step_done_infos: list[list[dict[str, Any]]],
+    cfg: CombatRewardConfig,
+    hwm_tracker: Optional[HwmMilestoneTracker] = None,
+    step_hits_delta: Optional[np.ndarray] = None,
+    step_kills_delta: Optional[np.ndarray] = None,
+    step_armor_loss: Optional[np.ndarray] = None,
+    craft_steps_pre: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Vectorized `[T, N]` batch shaping pass over a completed rollout (`obs_seq` shape `[T + 1, N, OBS_DIM]`).
+
+    Runs the exact same `_compute_combat_shaping_stateless()` core ONCE over flattened `[T * N]` views,
+    then applies terminal bonuses and `hwm_tracker.step_batch()` — bit-identical to `T` step calls.
+    """
+    T, N = rust_rew.shape
+    M = T * N
+    pre_flat = obs_seq[:T].reshape(M, OBS_DIM)
+    post_flat = obs_seq[1:].reshape(M, OBS_DIM)
+    rew_flat, hit_flat = _compute_combat_shaping_stateless(
+        pre_flat,
+        post_flat,
+        moves.reshape(M),
+        verbs.reshape(M),
+        rust_rew.reshape(M),
+        dones.reshape(M),
+        cfg,
+        step_hits_delta=step_hits_delta.reshape(M) if step_hits_delta is not None else None,
+        step_armor_loss=step_armor_loss.reshape(M) if step_armor_loss is not None else None,
+        craft_steps_pre=craft_steps_pre.reshape(M) if craft_steps_pre is not None else None,
+    )
+    rew_tn = rew_flat.reshape(T, N)
+    hit_tn = hit_flat.reshape(T, N)
+
+    if hwm_tracker is not None:
+        rew_tn += hwm_tracker.step_batch(
+            obs_seq,
+            rust_rew,
+            dones,
+            hit_tn,
+            cfg,
+            verbs=verbs,
+            step_hits_delta=step_hits_delta,
+            step_kills_delta=step_kills_delta,
+        )
+
+    for t in range(T):
+        infos_t = step_done_infos[t]
+        if not infos_t:
+            continue
+        for info in infos_t:
+            ei = int(info.get("env_idx", 0))
+            if not (0 <= ei < N):
+                continue
+            if info.get("won"):
+                hits = int(info.get("hits_taken", 0))
+                rew_tn[t, ei] += float(cfg.win_bonus + _low_hit_tier_bonus(hits, cfg.low_hit_win_bonus))
+            elif info.get("escaped"):
+                hits = int(info.get("hits_taken", 0))
+                rew_tn[t, ei] += float(cfg.escape_bonus + 0.5 * _low_hit_tier_bonus(hits, cfg.low_hit_win_bonus))
+            elif info.get("died"):
+                rew_tn[t, ei] += float(cfg.death_pen)
+            elif info.get("timed_out"):
+                rew_tn[t, ei] += float(cfg.timeout_pen)
+
+    return rew_tn.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -1246,11 +1554,39 @@ def train_ppo(
         if model.use_gru
         else None
     )
-    b_ref_h_init = (
-        torch.zeros((rollout_len // bptt_len, 1, num_envs, ref_model.hidden_dim), dtype=torch.float32, device=device)
-        if (ref_model is not None and ref_model.use_gru)
+    use_ref_cache = ref_model is not None and kl_init_coef > 0.0
+    b_ref_m_logp = (
+        torch.empty((rollout_len, num_envs, MOVE_ACTIONS), dtype=torch.float32, device=device)
+        if use_ref_cache
         else None
     )
+    b_ref_v_logp = (
+        torch.empty((rollout_len, num_envs, VERB_ACTIONS), dtype=torch.float32, device=device)
+        if use_ref_cache
+        else None
+    )
+    unbury_idx_t = torch.tensor(STAGE2_UNBURY_VERBS, dtype=torch.long, device=device)
+
+    # Pre-allocate pinned CPU staging buffers (eliminates per-step `obs_np.copy()` & `.cpu()` allocs!)
+    pin_mem = device.type == "cuda"
+    cpu_obs_t = torch.empty((rollout_len + 1, num_envs, OBS_DIM), dtype=torch.float32, pin_memory=pin_mem)
+    cpu_obs_np = cpu_obs_t.numpy()
+    mm_pin_t = torch.empty((num_envs, MOVE_ACTIONS), dtype=torch.uint8, pin_memory=pin_mem)
+    mm_pin_np = mm_pin_t.numpy()
+    vm_pin_t = torch.empty((num_envs, VERB_ACTIONS), dtype=torch.uint8, pin_memory=pin_mem)
+    vm_pin_np = vm_pin_t.numpy()
+    pd_pin_t = torch.empty((num_envs,), dtype=torch.float32, pin_memory=pin_mem)
+    pd_pin_np = pd_pin_t.numpy()
+    acts_pin_t = torch.empty((2, num_envs), dtype=torch.uint8, pin_memory=pin_mem)
+    acts_pin_np = acts_pin_t.numpy()
+    cpu_m_buf = np.empty((rollout_len, num_envs), dtype=np.uint8)
+    cpu_v_buf = np.empty((rollout_len, num_envs), dtype=np.uint8)
+    cpu_rust_rew = np.empty((rollout_len, num_envs), dtype=np.float32)
+    cpu_dones = np.empty((rollout_len, num_envs), dtype=np.uint8)
+    cpu_craft_steps = np.empty((rollout_len, num_envs), dtype=np.int32)
+    cpu_hits_delta = np.empty((rollout_len, num_envs), dtype=np.int32)
+    cpu_kills_delta = np.empty((rollout_len, num_envs), dtype=np.int32)
+    cpu_armor_loss = np.empty((rollout_len, num_envs), dtype=np.float32)
 
     if env_factory is None:
         def _make_env(cfg: CombatSimConfig, n: int) -> CombatVecEnv:
@@ -1316,7 +1652,7 @@ def train_ppo(
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
 
-            # --- 1. Rollout collection ---
+            # --- 1. Fast Rollout Collection (zero per-step shaping / ref_model / copies) ---
             t_roll0 = time.perf_counter()
             model.eval()
             if rollout_graph is not None:
@@ -1324,118 +1660,140 @@ def train_ppo(
             ep_wins = 0
             ep_done_cnt = 0
             ep_hits_sum = 0.0
+            step_done_infos: list[list[dict[str, Any]]] = []
 
             for t in range(rollout_len):
-                obs_t = torch.from_numpy(obs_np).to(device, non_blocking=True)
-                mm_t = torch.from_numpy(mm_np).to(device, non_blocking=True)
-                vm_t = torch.from_numpy(vm_np).to(device, non_blocking=True)
-                pd_t = torch.from_numpy(prev_done_np).to(device, non_blocking=True)
+                np.copyto(cpu_obs_np[t], obs_np)
+                np.copyto(mm_pin_np, mm_np)
+                np.copyto(vm_pin_np, vm_np)
+                np.copyto(pd_pin_np, prev_done_np)
 
-                if hidden is not None and float(prev_done_np.max()) > 0.5:
-                    hidden = hidden * (1.0 - pd_t).view(1, num_envs, 1)
+                b_obs[t].copy_(cpu_obs_t[t], non_blocking=True)
+                b_mm[t].copy_(mm_pin_t, non_blocking=True)
+                b_vm[t].copy_(vm_pin_t, non_blocking=True)
+                b_prev_done[t].copy_(pd_pin_t, non_blocking=True)
+
+                if hidden is not None and np.any(prev_done_np > 0.5):
+                    hidden = hidden * (1.0 - b_prev_done[t]).view(1, num_envs, 1)
                 if b_h_init is not None and (t % bptt_len == 0):
                     assert hidden is not None
                     b_h_init[t // bptt_len].copy_(hidden)
-                if ref_model is not None and cur_kl > 0.0:
-                    if ref_hidden is not None and float(prev_done_np.max()) > 0.5:
-                        ref_hidden = ref_hidden * (1.0 - pd_t).view(1, num_envs, 1)
-                    if b_ref_h_init is not None and (t % bptt_len == 0):
-                        assert ref_hidden is not None
-                        b_ref_h_init[t // bptt_len].copy_(ref_hidden)
-                    with torch.no_grad(), make_autocast(device, use_bf16):
-                        _, _, _, ref_hidden = ref_model.forward_step(obs_t, ref_hidden)
-
-                b_obs[t] = obs_t
-                b_mm[t] = mm_t
-                b_vm[t] = vm_t
-                b_prev_done[t] = pd_t
 
                 if rollout_graph is not None:
-                    m_act, v_act, logp, val, hidden = rollout_graph.step(obs_t, mm_t, vm_t, hidden)
+                    m_act, v_act, logp, val, hidden = rollout_graph.step(b_obs[t], b_mm[t], b_vm[t], hidden)
                 else:
                     with make_autocast(device, use_bf16):
-                        m_act, v_act, logp, val, hidden = model.rollout_step(obs_t, mm_t, vm_t, hidden)
+                        m_act, v_act, logp, val, hidden = model.rollout_step(b_obs[t], b_mm[t], b_vm[t], hidden)
 
                 b_mact[t] = m_act
                 b_vact[t] = v_act
                 b_logp[t] = logp
                 b_val[t] = val
 
-                acts_cpu = torch.stack((m_act, v_act), dim=0).to(dtype=torch.uint8).cpu().numpy()
-                m_np, v_np = acts_cpu[0], acts_cpu[1]
-                pre_obs_copy = obs_np.copy()
-                craft_steps_ep = np.where(pre_obs_copy[:, SELF_OFFSET + 13] > 0.5, craft_steps_ep + 1, 0)
+                acts_pin_t.copy_(torch.stack((m_act, v_act), dim=0).to(dtype=torch.uint8))
+                m_np, v_np = acts_pin_np[0], acts_pin_np[1]
+                np.copyto(cpu_m_buf[t], m_np)
+                np.copyto(cpu_v_buf[t], v_np)
 
                 obs_np, mm_np, vm_np, rust_rew_np, done_np, done_infos = env.step(
                     m_np, v_np, collect_infos=True
                 )
-                step_hits_delta: Optional[np.ndarray] = None
-                step_kills_delta: Optional[np.ndarray] = None
-                step_armor_loss: Optional[np.ndarray] = None
+                np.copyto(cpu_rust_rew[t], rust_rew_np)
+                np.copyto(cpu_dones[t], done_np)
+                step_done_infos.append(done_infos)
+
                 if has_step_counters:
                     cur_hits, cur_kills, cur_armor = env.step_info_arrays()
-                    step_hits_delta = np.maximum(0, cur_hits - prev_hits_ep)
-                    step_kills_delta = np.maximum(0, cur_kills - prev_kills_ep)
-                    step_armor_loss = np.maximum(0.0, cur_armor - prev_armor_lost_ep)
+                    np.maximum(0, cur_hits - prev_hits_ep, out=cpu_hits_delta[t])
+                    np.maximum(0, cur_kills - prev_kills_ep, out=cpu_kills_delta[t])
+                    np.maximum(0.0, cur_armor - prev_armor_lost_ep, out=cpu_armor_loss[t])
                     done_mask_b = done_np != 0
                     prev_hits_ep = np.where(done_mask_b, 0, cur_hits)
                     prev_kills_ep = np.where(done_mask_b, 0, cur_kills)
                     prev_armor_lost_ep = np.where(done_mask_b, 0.0, cur_armor)
 
-                shaped_rew_np = compute_combat_shaping(
-                    pre_obs_copy,
-                    obs_np,
-                    m_np,
-                    v_np,
-                    rust_rew_np,
-                    done_np,
-                    done_infos,
-                    rcfg,
-                    hwm_tracker=hwm_tracker,
-                    step_hits_delta=step_hits_delta,
-                    step_kills_delta=step_kills_delta,
-                    step_armor_loss=step_armor_loss,
-                    craft_steps_pre=craft_steps_ep,
-                )
-                craft_steps_ep = np.where(done_np != 0, 0, craft_steps_ep)
-
-                b_rew[t] = torch.from_numpy(shaped_rew_np).to(device, non_blocking=True)
                 done_f = (done_np != 0).astype(np.float32)
-                b_done[t] = torch.from_numpy(done_f).to(device, non_blocking=True)
                 prev_done_np = done_f
-
-                for info in done_infos:
-                    ep_done_cnt += 1
-                    if info.get("won") or info.get("escaped"):
-                        ep_wins += 1
-                    ep_hits_sum += float(info.get("hits_taken", 0))
                 if done_infos:
+                    for info in done_infos:
+                        ep_done_cnt += 1
+                        if info.get("won") or info.get("escaped"):
+                            ep_wins += 1
+                        ep_hits_sum += float(info.get("hits_taken", 0))
                     curriculum.observe_train_episodes(done_infos)
 
-            # Bootstrap final value on GPU
+            np.copyto(cpu_obs_np[rollout_len], obs_np)
+            t_roll = time.perf_counter() - t_roll0
+
+            # --- 1b. Single Vectorized `[T, N]` Shaping Pass + GPU GAE ---
+            t_shape0 = time.perf_counter()
+            for t in range(rollout_len):
+                craft_steps_ep = np.where(cpu_obs_np[t, :, SELF_OFFSET + 13] > 0.5, craft_steps_ep + 1, 0)
+                np.copyto(cpu_craft_steps[t], craft_steps_ep)
+                if np.any(cpu_dones[t]):
+                    craft_steps_ep = np.where(cpu_dones[t] != 0, 0, craft_steps_ep)
+
+            shaped_rew_tn = compute_combat_shaping_batch(
+                cpu_obs_np,
+                cpu_m_buf,
+                cpu_v_buf,
+                cpu_rust_rew,
+                cpu_dones,
+                step_done_infos,
+                rcfg,
+                hwm_tracker=hwm_tracker,
+                step_hits_delta=cpu_hits_delta if has_step_counters else None,
+                step_kills_delta=cpu_kills_delta if has_step_counters else None,
+                step_armor_loss=cpu_armor_loss if has_step_counters else None,
+                craft_steps_pre=cpu_craft_steps,
+            )
+            b_rew.copy_(torch.from_numpy(shaped_rew_tn), non_blocking=True)
+            b_done.copy_(torch.from_numpy((cpu_dones != 0).astype(np.float32)), non_blocking=True)
+
             with torch.no_grad():
-                last_obs_t = torch.from_numpy(obs_np).to(device, non_blocking=True)
+                last_obs_t = cpu_obs_t[rollout_len].to(device, non_blocking=True)
                 h_boot = hidden
-                if h_boot is not None and float(prev_done_np.max()) > 0.5:
-                    h_boot = h_boot * (1.0 - torch.from_numpy(prev_done_np).to(device)).view(1, num_envs, 1)
+                if h_boot is not None and np.any(prev_done_np > 0.5):
+                    np.copyto(pd_pin_np, prev_done_np)
+                    h_boot = h_boot * (1.0 - pd_pin_t.to(device, non_blocking=True)).view(1, num_envs, 1)
                 with make_autocast(device, use_bf16):
                     _, _, next_val, _ = model.forward_step(last_obs_t, h_boot)
                 adv, ret = compute_gae_gpu(b_rew, b_done, b_val, next_val, gamma=gamma, gae_lambda=gae_lambda)
-            t_roll = time.perf_counter() - t_roll0
+            t_shape = time.perf_counter() - t_shape0
 
-            # --- 2. BPTT PPO Optimization ---
+            # --- 1c. Single-Pass Batched Frozen `ref_model` Log-Prob Cache (`5x -> 1x`) ---
+            t_ref0 = time.perf_counter()
+            if cur_kl > 0.0 and ref_model is not None:
+                assert b_ref_m_logp is not None and b_ref_v_logp is not None
+                _, _, ref_hidden = compute_cached_ref_log_probs(
+                    ref_model,
+                    b_obs,
+                    b_prev_done,
+                    b_mm,
+                    b_vm,
+                    ref_hidden,
+                    use_bf16=use_bf16,
+                    out_m=b_ref_m_logp,
+                    out_v=b_ref_v_logp,
+                )
+            t_ref = time.perf_counter() - t_ref0
+
+            # --- 2. Zero-Sync BPTT PPO Optimization (1 sync/epoch for target_kl, 1 sync/update for logs) ---
             t_upd0 = time.perf_counter()
             model.train()
             num_chunks = rollout_len // bptt_len
-            pg_losses: list[float] = []
-            vf_losses: list[float] = []
-            ent_ms: list[float] = []
-            ent_vs: list[float] = []
-            approx_kls: list[float] = []
+            pg_sum = torch.zeros((), dtype=torch.float32, device=device)
+            vf_sum = torch.zeros((), dtype=torch.float32, device=device)
+            ent_m_sum = torch.zeros((), dtype=torch.float32, device=device)
+            ent_v_sum = torch.zeros((), dtype=torch.float32, device=device)
+            kl_sum = torch.zeros((), dtype=torch.float32, device=device)
+            step_cnt = 0
             early_stop = False
 
             for _ in range(ppo_epochs):
                 env_perm = torch.randperm(num_envs, device=device)
+                ep_kl_sum = torch.zeros((), dtype=torch.float32, device=device)
+                ep_steps = 0
                 for mb in range(num_minibatches):
                     e_idx = env_perm[mb * envs_per_mb : (mb + 1) * envs_per_mb]
                     for ch in range(num_chunks):
@@ -1452,7 +1810,6 @@ def train_ppo(
                         ret_ch = ret[t0:t1, e_idx]
                         old_val_ch = b_val[t0:t1, e_idx]
                         h0_ch = b_h_init[ch, :, e_idx, :] if b_h_init is not None else None
-                        ref_h0_ch = b_ref_h_init[ch, :, e_idx, :] if b_ref_h_init is not None else None
 
                         adv_norm = (adv_ch - adv_ch.mean()) / (adv_ch.std().clamp(min=1e-6))
                         m_causal = compute_move_causal_mask(o_ch, va_ch)
@@ -1479,38 +1836,43 @@ def train_ppo(
                             ent_loss = -(cur_ent_m * ent_m_mean + cur_ent_v * ent_v_mean)
                             loss = pg_loss + vf_coef * vf_loss + ent_loss
 
-                            if cur_kl > 0.0 and ref_model is not None:
-                                with torch.no_grad():
-                                    ref_m, ref_v, _, _ = ref_model.forward_sequence(o_ch, pd_ch, ref_h0_ch)
-                                kl_m = (forward_kl_masked(ref_m, m_log, mm_ch) * m_causal).sum() / causal_denom
-                                kl_v = forward_kl_masked(ref_v, v_log, vm_ch).mean()
+                            if cur_kl > 0.0 and b_ref_m_logp is not None and b_ref_v_logp is not None:
+                                kl_m = (
+                                    forward_kl_from_ref_logp(b_ref_m_logp[t0:t1, e_idx], m_log, mm_ch) * m_causal
+                                ).sum() / causal_denom
+                                kl_v = forward_kl_from_ref_logp(b_ref_v_logp[t0:t1, e_idx], v_log, vm_ch).mean()
                                 loss = loss + cur_kl * (kl_m + kl_v)
-
-                        kl_val = float(approx_kl.item())
-                        if target_kl > 0.0 and kl_val > 2.0 * target_kl:
-                            early_stop = True
-                            approx_kls.append(kl_val)
-                            break
 
                         optimizer.zero_grad(set_to_none=True)
                         loss.backward()
                         torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                         optimizer.step()
                         if verb_bias_floor is not None:
-                            enforce_survival_verb_bias_floor(model, floor=float(verb_bias_floor))
+                            enforce_survival_verb_bias_floor_fast(
+                                model, floor=float(verb_bias_floor), idx_tensor=unbury_idx_t
+                            )
 
-                        pg_losses.append(float(pg_loss.item()))
-                        vf_losses.append(float(vf_loss.item()))
-                        ent_ms.append(float(ent_m_mean.item()))
-                        ent_vs.append(float(ent_v_mean.item()))
-                        approx_kls.append(kl_val)
-                    if early_stop:
-                        break
-                if early_stop:
-                    break
-                if target_kl > 0.0 and approx_kls and float(np.mean(approx_kls[-num_minibatches * num_chunks :])) > target_kl:
+                        pg_sum.add_(pg_loss.detach())
+                        vf_sum.add_(vf_loss.detach())
+                        ent_m_sum.add_(ent_m_mean.detach())
+                        ent_v_sum.add_(ent_v_mean.detach())
+                        kl_d = approx_kl.detach()
+                        kl_sum.add_(kl_d)
+                        ep_kl_sum.add_(kl_d)
+                        step_cnt += 1
+                        ep_steps += 1
+
+                if target_kl > 0.0 and ep_steps > 0 and float((ep_kl_sum / ep_steps).item()) > target_kl:
                     early_stop = True
                     break
+
+            # Single 5-scalar CPU sync per update for metrics logging!
+            if step_cnt > 0:
+                m_vals = (
+                    torch.stack((pg_sum, vf_sum, ent_m_sum, ent_v_sum, kl_sum)) / float(step_cnt)
+                ).cpu().tolist()
+            else:
+                m_vals = [0.0, 0.0, 0.0, 0.0, 0.0]
 
             # Smoothly sync rolling-train PFSP weights onto the env pool every `pfsp_sync_every` updates
             if pfsp_sync_every > 0 and upd % pfsp_sync_every == 0 and hasattr(env, "set_config"):
@@ -1518,7 +1880,7 @@ def train_ppo(
 
             t_upd = time.perf_counter() - t_upd0
             global_steps += batch_steps
-            sps = batch_steps / max(1e-6, t_roll + t_upd)
+            sps = batch_steps / max(1e-6, t_roll + t_shape + t_ref + t_upd)
 
             # --- 3. Logging, Periodic Val Eval, Curriculum Advance & Atomic Checkpointing ---
             log_rec: dict[str, Any] = {
@@ -1527,13 +1889,15 @@ def train_ppo(
                 "stage": curriculum.current_stage,
                 "sps": round(sps, 1),
                 "rollout_s": round(t_roll, 3),
+                "shaping_s": round(t_shape, 3),
+                "ref_s": round(t_ref, 3),
                 "update_s": round(t_upd, 3),
                 "lr": cur_lr,
-                "pg_loss": round(float(np.mean(pg_losses)), 5) if pg_losses else 0.0,
-                "vf_loss": round(float(np.mean(vf_losses)), 5) if vf_losses else 0.0,
-                "ent_move": round(float(np.mean(ent_ms)), 4) if ent_ms else 0.0,
-                "ent_verb": round(float(np.mean(ent_vs)), 4) if ent_vs else 0.0,
-                "approx_kl": round(float(np.mean(approx_kls)), 5) if approx_kls else 0.0,
+                "pg_loss": round(float(m_vals[0]), 5),
+                "vf_loss": round(float(m_vals[1]), 5),
+                "ent_move": round(float(m_vals[2]), 4),
+                "ent_verb": round(float(m_vals[3]), 4),
+                "approx_kl": round(float(m_vals[4]), 5),
                 "early_stop": early_stop,
                 "train_ep_done": ep_done_cnt,
                 "train_win_rate": round(ep_wins / max(1, ep_done_cnt), 4) if ep_done_cnt > 0 else None,
@@ -1643,7 +2007,7 @@ def train_ppo(
                 elapsed_m = (time.perf_counter() - t_train0) / 60.0
                 print(
                     f"[PPO:{run_name}] u={upd}/{num_updates} steps={global_steps:,} stage={curriculum.current_stage} "
-                    f"sps={sps:,.0f} (roll={t_roll:.2f}s upd={t_upd:.2f}s) "
+                    f"sps={sps:,.0f} (roll={t_roll:.2f}s shape={t_shape:.2f}s ref={t_ref:.2f}s upd={t_upd:.2f}s) "
                     f"pg={log_rec['pg_loss']:+.4f} vf={log_rec['vf_loss']:.4f} "
                     f"ent={log_rec['ent_move']:.2f}/{log_rec['ent_verb']:.2f} kl={log_rec['approx_kl']:.4f} "
                     f"t={elapsed_m:.1f}m",
