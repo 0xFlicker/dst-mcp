@@ -211,6 +211,7 @@ export function createMcp(bridge) {
     port: z.number().int().min(1024).max(65535).default(8769),
     hz: z.number().int().min(5).max(20).default(10),
     expected_session: z.string().min(1).max(128).optional(),
+    expected_activation_id: z.string().min(1).max(128).optional(),
   }, args => bridge.setCombatMode(args));
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),

@@ -16,7 +16,7 @@ import { createSurvivalMemory, planSurvival, rlManageableMobs } from '../src/sur
 import { computeRuntimeBuild } from '../src/runtime-build.mjs';
 import { gameContents } from '../scripts/paths.mjs';
 import { scenarios, validateOperation, operationLua, isEvadeScenario } from '../scripts/server-operations.mjs';
-import { CombatTrial, hasExpectedSpeciesMultiset, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
+import { CombatTrial, hasExpectedSpeciesMultiset, rlScenarioTimeoutSeconds, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyPolicyHealth } from '../scripts/combat-trial.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -313,7 +313,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.20.1", "Expected adapter version 0.20.1")
+assert(last_exchange_obs.observation.adapter.version == "0.20.2", "Expected adapter version 0.20.2")
 local has_cap = false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -358,7 +358,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.20.1');
+  assert.equal(out.adapter_version, '0.20.2');
   const f1 = out.frame1;
   const f2 = out.frame2;
   assert.equal(f1.schema_version, 'combat_v1');
@@ -1178,7 +1178,7 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
   assert.deepEqual(evadeScore.evade, okEvadeServer);
   const evadeScoreServe = scoreAttempt({
     scenario: 'evade_ruins',
-    server: { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false, evade: { pursuing: 1, pursuing_within_22: 1, nearest_awake: 16, projected_displacement: 19.5, electrocuted_or_frozen: false } },
+    server: { kills: 0, player_kills: 0, hits: 0, damage: 0, healing: 0, player_dead: false, evade: { pursuing: 1, pursuing_within_22: 0, nearest_awake: 24, projected_displacement: 19.5, electrocuted_or_frozen: false } },
     final: hatObs,
     actionResults: [],
     timedOut: false,
@@ -1190,6 +1190,7 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
   for (const badEvade of [
     undefined,
     { pursuing: 2, pursuing_within_22: 2, nearest_awake: 15, projected_displacement: 10, electrocuted_or_frozen: false },
+    { pursuing: 1, pursuing_within_22: 1, nearest_awake: 16, projected_displacement: 25, electrocuted_or_frozen: false }, // P0-C: displacement MUST NOT override active pursuit <= 22u!
     { pursuing: 0, pursuing_within_22: 0, nearest_awake: 11, projected_displacement: 22, electrocuted_or_frozen: false },
     { pursuing: 0, pursuing_within_22: 0, nearest_awake: 20, projected_displacement: 22, electrocuted_or_frozen: true },
   ]) {
@@ -1268,9 +1269,13 @@ test('combat-trial supports all 22 new roster scenarios, selectable weapon/armor
     assert.deepEqual(armCall.args.target_ids, ['42']);
     assert.equal(armCall.args.allow_heal, false);
     assert.equal(armCall.args.allow_craft, true);
-    assert.equal(armCall.args.allow_panflute, false);
+    assert.equal(armCall.args.allow_panflute, true);
     assert.equal(armCall.args.preserve_backpack, false);
     assert.equal(armCall.args.ambush_armed, false);
+    assert.equal(armCall.args.timeout_seconds, 180);
+    const disarmCall = toolCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === false);
+    assert.equal(disarmCall.args.expected_activation_id, 'rl-act-1');
+    assert.equal(disarmCall.args.expected_session, 's1');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1353,6 +1358,8 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     assert.ok(pairArm, 'Expected dst_combat_mode activation once both beefalo replicated');
     assert.equal(pairArm.args.mode, 'engage_target', 'Neutral beefalo_pair MUST arm engage_target (not clear_hostiles)');
     assert.deepEqual(pairArm.args.target_ids, ['A', 'B'], 'Must wait until both beefalo replicate before arming');
+    assert.equal(pairArm.args.timeout_seconds, 260, 'P1-F: beefalo_pair_dusk must pass 260s horizon');
+    assert.equal(pairArm.args.allow_panflute, true, 'P1-D: allow_panflute must match scenarios.rs obs[68]=1.0');
     assert.equal(pairRes.outcome, 'low_damage_win', 'RL herd split must pass without legacy combat.lua trace events');
     assert.equal(pairRes.herd.complete, true);
     assert.equal(pairRes.herd.backend, 'rl');
@@ -1428,9 +1435,10 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     assert.equal(cwArm.args.mode, 'clear_hostiles', 'Hostile multi-mob clockwork_trio arms clear_hostiles');
     assert.equal(cwArm.args.target_ids, undefined, 'P1-6: clear_hostiles must omit target_ids so has_explicit_targets stays 0');
     assert.equal(cwArm.args.preserve_backpack, false);
-    assert.equal(cwArm.args.allow_panflute, false);
+    assert.equal(cwArm.args.allow_panflute, true);
     assert.equal(cwArm.args.allow_craft, true);
     assert.equal(cwArm.args.allow_heal, false);
+    assert.equal(cwArm.args.timeout_seconds, 240);
     assert.equal(cwRes.outcome, 'low_damage_win');
 
     // 3) frankenpig_house with backend='rl': hammer house -> equip spear -> arm dst_combat_mode engage_target on released frankenpig -> low_damage_win!
@@ -1510,7 +1518,8 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     assert.equal(fpArm.args.mode, 'engage_target');
     assert.deepEqual(fpArm.args.target_ids, ['fp-1']);
     assert.equal(fpArm.args.preserve_backpack, false);
-    assert.equal(fpArm.args.allow_panflute, false);
+    assert.equal(fpArm.args.allow_panflute, true);
+    assert.equal(fpArm.args.timeout_seconds, 180);
     assert.equal(fpRes.outcome, 'low_damage_win');
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -1716,8 +1725,11 @@ clock = clock + 0.5
 next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 15}
 crl_task()
 
--- Verb 24 (ATTACK spider): neutral (move=0, verb=0) 0.1s later MUST NOT send StopControl/StopWalking/WALKTO; explicit move=1 MUST immediately cancel and DirectWalk!
+-- Verb 24 (ATTACK spider): neutral (move=0, verb=0) 0.1s later MUST NOT send StopControl/StopWalking/WALKTO;
+-- P1-E: a progressing long approach (> 0.50s while moving and closing distance!) MUST stay alive until stall or explicit move=1!
 clock = clock + 0.5
+spider_x = 10.0
+player_moving = true
 next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 24, target_id = "5001"}
 crl_task()
 local rpcs_after_atk = #sent_rpcs
@@ -1725,10 +1737,40 @@ clock = clock + 0.1
 next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
 crl_task()
 local rpcs_after_atk_neutral = #sent_rpcs
+-- Progressing approach at +0.4s and +0.8s (> 0.50s initial deadline!) while closing 10u -> 8u -> 6u MUST NOT cancel!
+clock = clock + 0.35
+spider_x = 8.0
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+crl_task()
+clock = clock + 0.35
+spider_x = 6.0
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+crl_task()
+local rpcs_after_long_approach = #sent_rpcs
+-- Explicit move=1 MUST immediately cancel and DirectWalk!
 clock = clock + 0.1
 next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 0}
 crl_task()
 local rpcs_after_explicit_move = #sent_rpcs
+player_moving = false
+
+-- P0-B: Non-fatal async handoff_ready MUST NOT bypass current-frame live threats or 0.4s continuous clear_since!
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "hostiles_cleared", handoff_outcome = "cleared", move = 0, verb = 0}
+clock = clock + 0.2
+crl_task()
+exchange_tick()
+local active_async_with_live_mob = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+
+-- P0-D (Lua side): Scoped disarm_activation_id for a stale activation MUST NOT stop active "rev6-1"!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = false, backend = "legacy", disarm_activation_id = "stale-other-act"},
+}), true, 200)
+exchange_tick()
+local active_after_wrong_disarm = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
 -- 2) P0-1 Hazard veto: kill spider while houndfire is at 1.8u (< 3.0u)! Neither local clearance nor pipelined resp.handoff_ready may clear!
 spider_dead = true
@@ -1741,10 +1783,14 @@ exchange_tick()
 local active_under_fire = last_exchange_obs.observation.combat_rl.active
 exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
--- Extinguish houndfire -> now 0.4s continuous clearance completes cleanly!
+-- Extinguish houndfire -> P0-B: first clear tick (+0.1s, elapsed=0 < 0.4s) MUST NOT clear even with resp.handoff_ready=true; +0.5s clears cleanly!
 fire_active = false
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = false, handoff_ready = true, handoff_reason = "hostiles_cleared", handoff_outcome = "cleared", move = 0, verb = 0}
 clock = clock + 0.1
 crl_task()
+exchange_tick()
+local active_async_before_04s = last_exchange_obs.observation.combat_rl.active
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 clock = clock + 0.5
 crl_task()
 exchange_tick()
@@ -1786,7 +1832,11 @@ TEST_RESULT = jsonenv.encode_compliant({
     rpcs_after_pickup_neutral = rpcs_after_pickup_neutral,
     rpcs_after_atk = rpcs_after_atk,
     rpcs_after_atk_neutral = rpcs_after_atk_neutral,
+    rpcs_after_long_approach = rpcs_after_long_approach,
     rpcs_after_explicit_move = rpcs_after_explicit_move,
+    active_async_with_live_mob = active_async_with_live_mob,
+    active_after_wrong_disarm = active_after_wrong_disarm,
+    active_async_before_04s = active_async_before_04s,
     active_under_fire = active_under_fire,
     after_fire_snap = after_fire_snap,
     active_while_elec = active_while_elec,
@@ -1805,9 +1855,14 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.ok(!out.rpcs.some(r => r.target_guid === 6103), 'P1-8: verb 15 must skip activeprojectile torch');
   assert.equal(out.rpcs_after_atk_neutral, out.rpcs_after_atk,
     'P1-8: neutral (move=0, verb=0) step during RTT must NOT cancel in-flight ATTACK approach');
-  assert.ok(out.rpcs_after_explicit_move > out.rpcs_after_atk_neutral
-    && out.rpcs.slice(out.rpcs_after_atk_neutral, out.rpcs_after_explicit_move).some(r => r.rpc === 'DirectWalking' && r.dx === 1),
+  assert.equal(out.rpcs_after_long_approach, out.rpcs_after_atk,
+    'P1-E: progressing neutral (0,0) attack approach beyond 0.50s must stay alive while closing distance');
+  assert.ok(out.rpcs_after_explicit_move > out.rpcs_after_long_approach
+    && out.rpcs.slice(out.rpcs_after_long_approach, out.rpcs_after_explicit_move).some(r => r.rpc === 'DirectWalking' && r.dx === 1),
     'Explicit move > 0 must immediately cancel attack pursuit and DirectWalk');
+  assert.equal(out.active_async_with_live_mob, true, 'P0-B: async non-fatal handoff_ready must NOT bypass current-frame live mob');
+  assert.equal(out.active_after_wrong_disarm, true, 'P0-D: scoped disarm_activation_id for another activation must NOT stop active combat_rl');
+  assert.equal(out.active_async_before_04s, true, 'P0-B: async non-fatal handoff_ready must still require >= 0.4s continuous clear_since');
   assert.equal(out.active_under_fire, true, 'P0-1: houndfire < 3.0u must veto both local clearance and pipelined resp.handoff_ready');
   assert.equal(out.after_fire_snap.active, false, 'Encounter must hand off once houndfire clears');
   assert.equal(out.after_fire_snap.last_receipt.outcome, 'cleared');
@@ -1831,7 +1886,7 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
   const scoreLua = operationLua({ id: 'ev-sc', op: 'trial_score', run_id: 'r1', round_id: 'rd1' }, { trial: true });
   assert.ok(scoreLua.includes('round.sample_evade') && scoreLua.includes('evade = round.evade'));
 
-  // P1-6: bridge.setCombatMode strips target_ids on clear_hostiles!
+  // P1-6 + P0-D: bridge.setCombatMode strips target_ids on clear_hostiles & enforces expected_activation_id on disarm!
   const bridge = new GameBridge();
   bridge.exchange({
     session: 's-strip', seq: 1, lifecycle: 'in_game',
@@ -1844,6 +1899,19 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
   });
   const stripped = bridge.setCombatMode({ active: true, mode: 'clear_hostiles', target_ids: ['1', '2'], combat_backend: 'rl' });
   assert.deepEqual(stripped.target_ids, [], 'P1-6: clear_hostiles must strip target_ids to []');
+  assert.throws(() => bridge.setCombatMode({ active: false, combat_backend: 'legacy', expected_activation_id: 'wrong-act-id' }), /refusing unscoped disarm/);
+  const scopedOff = bridge.setCombatMode({ active: false, combat_backend: 'legacy', expected_activation_id: stripped.activation_id, expected_session: 's-strip' });
+  assert.equal(scopedOff.active, false);
+  assert.equal(scopedOff.disarm_activation_id, stripped.activation_id);
+
+  // P1-F: Scenario timeout horizons match scenarios.rs!
+  assert.equal(rlScenarioTimeoutSeconds('evade_ruins'), 45);
+  assert.equal(rlScenarioTimeoutSeconds('beefalo_pair'), 240);
+  assert.equal(rlScenarioTimeoutSeconds('beefalo_pair_dusk'), 260);
+  assert.equal(rlScenarioTimeoutSeconds('clockwork_trio'), 240);
+  assert.equal(rlScenarioTimeoutSeconds('worm_wave'), 240);
+  assert.equal(rlScenarioTimeoutSeconds('hound_wave'), 200);
+  assert.equal(rlScenarioTimeoutSeconds('hound'), 180);
 
   // P1-7: verifyPolicyHealth checks ok, deterministic, ckpt_sha256, obs_schema_hash, engine_fingerprint!
   const expectedHashes = { obs_schema_hash: '0x1111222233334444', engine_fingerprint: '0x5555666677778888' };
@@ -2137,6 +2205,41 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
     const disarmErrRes = await disarmErrTrial.attempt('spider', 0, { backend: 'rl', timeoutMs: 5_000 });
     assert.equal(disarmErrRes.outcome, 'failed', 'P0-4: disarm failure must prevent a low_damage_win');
     assert.match(disarmErrRes.failure, /Combat RL disarm failed/);
+
+    // P0-D: Pre-spawn ownership check refuses spawning if another combat_rl activation is already active,
+    // AND restore() fails closed before rollback if RL telemetry is missing!
+    const preSpawnOps = [];
+    const preSpawnServer = new EventEmitter();
+    preSpawnServer.request = async ({ op }) => { preSpawnOps.push(op); return {}; };
+    const preSpawnClient = {
+      callTool: async ({ name }) => name === 'dst_observe'
+        ? { isError: false, structuredContent: { connected: true, session: 's-pre', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: { ...base, combat_rl: { active: true, activation_id: 'foreign-act' } } } }
+        : { isError: false, structuredContent: {} },
+    };
+    const preSpawnTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'pre', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: preSpawnServer, client: preSpawnClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    await assert.rejects(preSpawnTrial.attempt('spider', 0, { backend: 'rl' }), /interrupted \(control_replaced\)|already active/);
+    assert.deepEqual(preSpawnOps, [], 'P0-D: pre-spawn ownership conflict must abort BEFORE trial_spawn');
+
+    const missTelemetryOps = [];
+    const missTelemetryServer = new EventEmitter();
+    missTelemetryServer.request = async ({ op }) => { missTelemetryOps.push(op); return {}; };
+    const missTelemetryClient = {
+      callTool: async ({ name }) => name === 'dst_observe'
+        ? { isError: false, structuredContent: { connected: true, session: 's-mt', lifecycle: 'in_game', observation: { ...base, combat_rl: undefined } } }
+        : { isError: false, structuredContent: {} },
+    };
+    const missTelemetryTrial = new CombatTrial({
+      manifest: { storage_root: root, run_id: 'mt', baseline: { world_id: 'w1', snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+      server: missTelemetryServer, client: missTelemetryClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
+    });
+    missTelemetryTrial.roundSession = 's-mt';
+    missTelemetryTrial.roundOwnerIds = ['rl-1'];
+    missTelemetryTrial.roundBackend = 'rl';
+    await assert.rejects(missTelemetryTrial.restore(), /telemetry is missing/);
+    assert.equal(missTelemetryOps.includes('rollback'), false, 'P0-D: missing RL telemetry must refuse live rollback');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -83,7 +83,8 @@ class CombatLivePolicyEngine:
         metadata: Optional[dict[str, Any]] = None,
         device: torch.device | str = "cpu",
         deterministic: bool = True,
-        handoff_clear_frames: int = 4,
+        handoff_clear_frames: Optional[int] = None,
+        handoff_clear_secs: Optional[float] = None,
     ) -> None:
         self.device = self._resolve_device(str(device))
         self.use_bf16 = configure_torch_fast(self.device)
@@ -96,7 +97,20 @@ class CombatLivePolicyEngine:
             self.ckpt_sha256 = hashlib.sha256(Path(ckpt_path).read_bytes()).hexdigest()
         self.metadata = dict(metadata or {})
         self.deterministic = bool(deterministic)
-        self.handoff_clear_frames = max(1, int(handoff_clear_frames))
+        if handoff_clear_secs is not None:
+            self.handoff_clear_secs = max(0.0, float(handoff_clear_secs))
+            self.handoff_clear_frames = (
+                max(1, int(handoff_clear_frames))
+                if handoff_clear_frames is not None
+                else max(2, int(round(self.handoff_clear_secs * 10.0)) + 1)
+            )
+        elif handoff_clear_frames is not None:
+            self.handoff_clear_frames = max(1, int(handoff_clear_frames))
+            self.handoff_clear_secs = max(0.0, (self.handoff_clear_frames - 1) * 0.1)
+        else:
+            # P1-B: True >= 0.4s continuous clearance matching Lua `(t - clear_since) >= 0.4`
+            self.handoff_clear_secs = 0.4
+            self.handoff_clear_frames = 5
         self._cuda_runner: Optional[CUDAGraphInferenceRunner] = (
             CUDAGraphInferenceRunner(
                 self.model,
@@ -128,6 +142,7 @@ class CombatLivePolicyEngine:
         self.last_mode_id: int = GOAL_ENGAGE_TARGET
         self.last_latency_ms: float = 0.0
         self.clear_streak: int = 0
+        self.clear_since_t: Optional[float] = None
         self.verb_counts: list[int] = [0] * VERB_ACTIONS
 
         self._reset_locked(bump_episode=False)
@@ -178,6 +193,7 @@ class CombatLivePolicyEngine:
         self.last_target_id = None
         self.last_mode_id = GOAL_ENGAGE_TARGET
         self.clear_streak = 0
+        self.clear_since_t = None
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
@@ -280,17 +296,20 @@ class CombatLivePolicyEngine:
         hp = float(p.get("hp", 150.0) if p.get("hp") is not None else 150.0)
         if hp <= 0.0:
             self.clear_streak = 0
+            self.clear_since_t = None
             return True, "player_dead", "death"
 
         raw_budget = goal.get("time_budget_rem")
         if raw_budget is not None and float(raw_budget) <= 0.0:
             self.clear_streak = 0
+            self.clear_since_t = None
             return True, "time_budget_expired", "timeout"
 
         # Never hand off while a slurper is latched or an imminent damaging hazard threatens Wilson!
         slurper_on_head = obs[SELF_OFFSET + 32] > 0.5
         if slurper_on_head or self._has_imminent_hazard(frame):
             self.clear_streak = 0
+            self.clear_since_t = None
             return False, None, None
 
         px = float(p.get("x", 0.0) or 0.0)
@@ -379,10 +398,20 @@ class CombatLivePolicyEngine:
 
         if condition_clear:
             self.clear_streak += 1
-            if self.clear_streak >= self.handoff_clear_frames:
+            if sim_t is not None:
+                if self.clear_since_t is None:
+                    self.clear_since_t = sim_t
+                elapsed_clear = sim_t - self.clear_since_t
+                ready = (elapsed_clear >= self.handoff_clear_secs - 1e-6) and (
+                    self.clear_streak >= 2 or self.handoff_clear_secs <= 0.0
+                )
+            else:
+                ready = self.clear_streak >= self.handoff_clear_frames
+            if ready:
                 return True, reason, outcome
         else:
             self.clear_streak = 0
+            self.clear_since_t = None
         return False, None, None
 
     @torch.no_grad()

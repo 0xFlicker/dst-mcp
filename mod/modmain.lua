@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.20.1"
+local adapter_version = "0.20.2"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -6716,6 +6716,8 @@ do
         combat_rl.pursuing_verb = nil
         combat_rl.pursuing_target = nil
         combat_rl.pursuing_deadline = nil
+        combat_rl.pursuing_best_d = nil
+        combat_rl.pursuing_progress_at = nil
     end
     local function crl_release_attack()
         if combat_rl.pursuing and G.RPC and G.RPC.StopControl and G.CONTROL_ATTACK then
@@ -6941,20 +6943,18 @@ do
         local elec_or_frozen = (player and player:IsValid() and (player:HasTag("frozen") == true or player:HasTag("electrocute") == true))
             or (frame and frame.p and (frame.p.electrocuted == true or frame.p.frozen == true)) == true
         local mode = combat_rl.mode or "defend_only"
+        local async_reason = nil
         if resp and resp.handoff_ready == true then
             local h_reason = resp.handoff_reason or "policy_handoff"
             local h_outcome = crl_outcome_from_reason(h_reason, resp.handoff_outcome)
-            -- CX-M3 + P0-1/P0-3: Never let a pipelined non-fatal handoff_ready reply declare cleared/escaped
-            -- while a slurper is latched, an imminent damaging hazard threatens Wilson, or escape is impaired!
-            local escape_blocked = (mode == "evade_and_escape" or h_outcome == "escaped")
-                and (elec_or_frozen or (t - (combat_rl.started_at or 0)) < 1.0)
-            if (slurper_latched or imminent_hazard or escape_blocked)
-                and h_outcome ~= "death" and h_outcome ~= "timeout" and h_outcome ~= "cancelled" then
-                combat_rl.clear_since = nil
-                return false
+            -- Fatal / timeout / explicit cancellation replies terminate immediately.
+            if h_outcome == "death" or h_outcome == "timeout" or h_outcome == "cancelled" then
+                crl_finish_encounter(h_outcome, h_reason)
+                return true
             end
-            crl_finish_encounter(h_outcome, h_reason)
-            return true
+            -- P0-B: Non-fatal async handoff_ready MUST pass the exact same live-frame clearance,
+            -- hazard/slurper/impairment vetoes, min active time, and 0.4s continuous clear_since gate!
+            async_reason = h_reason
         end
         if not frame then return false end
         if slurper_latched or imminent_hazard then
@@ -7029,7 +7029,7 @@ do
             if not combat_rl.clear_since then combat_rl.clear_since = t end
             -- Require 0.4s continuous clearance (and 0.3s / 1.0s min active time) so brief shadow teleports do not drop ownership prematurely.
             if (t - combat_rl.clear_since) >= 0.4 and (t - (combat_rl.started_at or 0)) >= min_active_s then
-                crl_finish_encounter(outcome, reason)
+                crl_finish_encounter(outcome, async_reason or reason)
                 return true
             end
         else
@@ -7190,10 +7190,12 @@ do
             if crl_try_restore_hands(true) then return end
         end
 
+        local function can_see(e) return not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, e) == true end
+
         if verb == 0 then
             if move == 0 then
-                -- P1-8: Do not cancel an active in-flight ground pickup, refuel, or melee attack approach
-                -- on a neutral (move=0, verb=0) RTT step; explicit move > 0 still cancels immediately for F8/dodge.
+                -- P1-8 + P1-E: Keep active in-flight ground pickup, refuel, or progressing melee attack approach
+                -- alive across neutral (move=0, verb=0) steps until explicit move > 0, invalid target, or stall!
                 if combat_rl.pursuing then
                     local pv = combat_rl.pursuing_verb
                     if pv == 16 then return end
@@ -7205,10 +7207,23 @@ do
                         end
                     elseif pv and pv >= 24 and pv <= 39 then
                         local ptgt = combat_rl.pursuing_target
-                        if ptgt and ptgt:IsValid() and not ptgt:HasTag("INLIMBO")
+                        if ptgt and ptgt:IsValid() and ptgt.Transform and not ptgt:HasTag("INLIMBO")
                             and not ptgt:HasTag("isdead") and not ptgt:HasTag("noattack") and not ptgt:HasTag("invisible")
-                            and (player:HasTag("attack") or (combat_rl.pursuing_deadline and t < combat_rl.pursuing_deadline)) then
-                            return
+                            and can_see(ptgt) then
+                            local tx, _, tz = ptgt.Transform:GetWorldPosition()
+                            local d_cur = math.sqrt((tx - px)^2 + (tz - pz)^2)
+                            if combat_rl.pursuing_best_d == nil or d_cur < combat_rl.pursuing_best_d - 0.15 then
+                                combat_rl.pursuing_best_d = d_cur
+                                combat_rl.pursuing_progress_at = t
+                            end
+                            local progressing = player:HasTag("moving")
+                                and combat_rl.pursuing_progress_at ~= nil
+                                and (t - combat_rl.pursuing_progress_at) < 0.80
+                            if player:HasTag("attack")
+                                or (combat_rl.pursuing_deadline and t < combat_rl.pursuing_deadline)
+                                or progressing then
+                                return
+                            end
                         end
                     end
                 end
@@ -7266,8 +7281,6 @@ do
             return
         end
 
-        local function can_see(e) return not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, e) == true end
-
         -- Pointer ATTACK(slot_k): verbs 24..39 -> exact GUID from resp.target_id (or cached slot GUID).
         if verb >= 24 and verb <= 39 then
             if combat_rl.mode == "evade_and_escape" then
@@ -7311,6 +7324,8 @@ do
                 combat_rl.pursuing_verb = verb
                 combat_rl.pursuing_target = target
                 combat_rl.pursuing_deadline = t + 0.50
+                combat_rl.pursuing_best_d = math.sqrt(dist2)
+                combat_rl.pursuing_progress_at = t
             else
                 crl_apply_move(player, px, pz, move, dx, dz, req_id)
             end
@@ -7827,6 +7842,12 @@ do
         local want_active = cfg.active == true and type(combat_rl.url) == "string"
             and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
         local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
+        local disarm_act_id = type(cfg.disarm_activation_id) == "string" and #cfg.disarm_activation_id > 0 and cfg.disarm_activation_id or nil
+        -- P0-D: Never let a scoped cleanup disarm kill a newer/replacement combat_rl activation!
+        if not want_active and disarm_act_id ~= nil and combat_rl.active
+            and combat_rl.activation_id ~= nil and combat_rl.activation_id ~= disarm_act_id then
+            return
+        end
         if combat_rl.backend == "legacy" then
             combat_rl.ambush_armed = false
             if combat_rl.active or combat_rl.task then combat_rl.stop("backend_legacy") end

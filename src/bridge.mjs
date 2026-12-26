@@ -320,6 +320,7 @@ export class GameBridge {
       active: false,
       session: null,
       activation_id: null,
+      disarm_activation_id: null,
       ...(clearAmbush ? { ambush_armed: false } : {}),
     };
     this.trace({ event: 'combat_mode', combat_mode: this.combatMode, ...(reason ? { reason } : {}) });
@@ -340,6 +341,7 @@ export class GameBridge {
     port,
     hz,
     expected_session,
+    expected_activation_id,
   } = {}) {
     const cleanPort = Math.round(port ?? this.combatMode.port ?? 8769);
     if (!Number.isInteger(cleanPort) || cleanPort < 1024 || cleanPort > 65535) {
@@ -421,8 +423,19 @@ export class GameBridge {
         hz: cleanHz,
         session: this.session,
         activation_id: randomUUID(),
+        disarm_activation_id: null,
       };
     } else {
+      if (expected_session && this.session && expected_session !== this.session) {
+        throw new Error('The client session changed before disarming combat_rl.');
+      }
+      if (expected_activation_id) {
+        const bridgeAct = this.combatMode.active ? this.combatMode.activation_id : null;
+        const obsAct = this.observation?.combat_rl?.active ? this.observation.combat_rl.activation_id : null;
+        if ((bridgeAct && bridgeAct !== expected_activation_id) || (obsAct && obsAct !== expected_activation_id)) {
+          throw new Error('A different combat_rl activation owns the client; refusing unscoped disarm.');
+        }
+      }
       this.combatMode = {
         ...this.combatMode,
         active: false,
@@ -443,6 +456,7 @@ export class GameBridge {
         hz: cleanHz,
         session: null,
         activation_id: null,
+        disarm_activation_id: expected_activation_id ?? null,
       };
     }
     this.trace({ event: 'combat_mode', combat_mode: this.combatMode });
