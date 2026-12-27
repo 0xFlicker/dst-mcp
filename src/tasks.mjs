@@ -18,7 +18,10 @@ export class SurvivalTasks {
     this.navigationSession = null;
     this.navigationKey = null;
     this.observedAt = null;
-    this.mapPredictor = new MapPredictorClient();
+    this.mapPredictor = new MapPredictorClient({
+      luaPredictFn: req => this.bridge.requestMapPredict(req),
+      canUseLuaFn: shard => this.bridge.canUseLuaMapPredict(shard),
+    });
   }
 
   public(job) {

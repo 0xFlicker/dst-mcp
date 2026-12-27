@@ -29,6 +29,7 @@ export class GameBridge {
     this.observation = {};
     this.actions = new Map();
     this.recipeQueries = new Map();
+    this.mapPredictQueries = new Map();
     this.active = null;
     this.guardOwner = null;
     this.pendingStop = null;
@@ -36,7 +37,7 @@ export class GameBridge {
     this.viewerMapEnabled = true;
     this.viewerCameraEnabled = true;
     this.demoRecord = { active: false, run_id: null, source: 'human', hz: 20 };
-    this.rlPolicy = { active: false, url: 'http://127.0.0.1:8767/act', hz: 10, session: null, activation_id: null };
+    this.rlPolicy = { active: false, backend: 'lua', url: 'http://127.0.0.1:8767/act', hz: 15, session: null, activation_id: null };
     this.combatMode = {
       active: false,
       backend: 'lua',
@@ -90,6 +91,56 @@ export class GameBridge {
     } finally {
       clearTimeout(timer);
       this.recipeQueries.delete(id);
+    }
+  }
+
+  canUseLuaMapPredict(shard) {
+    const age = this.session ? this.clock() - this.lastSeen : null;
+    const connected = age !== null && age < 5000;
+    if (!connected || this.lifecycle !== 'in_game' || this.observation.observation_failed) return false;
+    if (!shard || this.observation.world?.shard !== shard) return false;
+    const caps = this.observation.adapter?.capabilities;
+    if (!Array.isArray(caps) || !caps.includes('map_lua')) return false;
+    if (this.observation.map_unet?.disabled === true) return false;
+    return true;
+  }
+
+  async requestMapPredict({ shard, player, frontiers = [], targets, topK = 5, timeoutMs = 30000 } = {}) {
+    const state = this.snapshot();
+    if (!state.connected || state.lifecycle !== 'in_game' || this.observation.observation_failed) {
+      throw new Error('In-client pure-Lua MapUNet requires a connected in-game client.');
+    }
+    const activeShard = this.observation.world?.shard;
+    if (!shard || activeShard !== shard) {
+      throw new Error(`In-client pure-Lua MapUNet only runs on the active shard (${activeShard ?? 'unknown'}); use backend="http" for opposite-shard offline queries.`);
+    }
+    const caps = this.observation.adapter?.capabilities;
+    if (!Array.isArray(caps) || !caps.includes('map_lua')) {
+      throw new Error(`Installed mod adapter (${this.observation.adapter?.version ?? 'unknown'}) lacks map_lua capability; reinstall the client mod or use backend="http".`);
+    }
+    const id = randomUUID();
+    const request = {
+      id,
+      shard,
+      ...(Number.isFinite(player?.x) && Number.isFinite(player?.z) ? { player: { x: player.x, z: player.z } } : {}),
+      frontiers: (Array.isArray(frontiers) ? frontiers : []).slice(0, 512).map(f => ({
+        x: f.x,
+        z: f.z,
+        ...(Number.isFinite(f.heading_x) ? { heading_x: f.heading_x } : {}),
+        ...(Number.isFinite(f.heading_z) ? { heading_z: f.heading_z } : {}),
+      })),
+      ...(Array.isArray(targets) && targets.length ? { targets } : {}),
+      top_k: Math.max(1, Math.min(10, Math.round(topK || 5))),
+    };
+    let timer;
+    try {
+      return await new Promise((resolve, reject) => {
+        this.mapPredictQueries.set(id, { request, resolve, reject });
+        timer = setTimeout(() => reject(new Error('In-client pure-Lua MapUNet did not respond in time.')), timeoutMs);
+      });
+    } finally {
+      clearTimeout(timer);
+      this.mapPredictQueries.delete(id);
     }
   }
 
@@ -262,12 +313,17 @@ export class GameBridge {
     this.trace({ event: 'rl_policy', rl_policy: this.rlPolicy, ...(reason ? { reason } : {}) });
   }
 
-  setRlPolicy({ active, port = 8767, hz = 10, expected_session } = {}) {
+  setRlPolicy({ active, backend, port = 8767, hz, expected_session } = {}) {
+    const resolvedBackend = backend ?? this.rlPolicy.backend ?? 'lua';
+    if (!['lua', 'rl'].includes(resolvedBackend)) {
+      throw new Error(`Unsupported AG RL policy backend: ${resolvedBackend}; use "lua" (default) or "rl".`);
+    }
     const cleanPort = Math.round(port);
     if (!Number.isInteger(cleanPort) || cleanPort < 1024 || cleanPort > 65535) {
       throw new Error('RL policy port must be an integer between 1024 and 65535.');
     }
-    const cleanHz = Math.min(20, Math.max(5, Math.round(hz)));
+    const defaultHz = resolvedBackend === 'lua' ? 15 : 10;
+    const cleanHz = Math.min(20, Math.max(5, Math.round(hz ?? defaultHz)));
     const url = `http://127.0.0.1:${cleanPort}/act`;
     if (active) {
       const state = this.snapshot();
@@ -282,11 +338,12 @@ export class GameBridge {
         throw new Error('Arming RL policy requires Lag Compensation (movement_prediction) OFF.');
       }
       if (this.active || this.tasks.active || this.play.active || this.pendingStop
-        || this.guardOwner || this.foreignOwner() || this.localSuspended()) {
+        || this.guardOwner || this.foreignOwner() || this.localSuspended() || this.combatMode.active) {
         throw new Error('Another action, task, play session, or local defense owns the client; stop or wait for clearance before arming RL policy.');
       }
       this.rlPolicy = {
         active: true,
+        backend: resolvedBackend,
         url,
         hz: cleanHz,
         session: this.session,
@@ -295,6 +352,7 @@ export class GameBridge {
     } else {
       this.rlPolicy = {
         active: false,
+        backend: resolvedBackend,
         url,
         hz: cleanHz,
         session: null,
@@ -584,9 +642,10 @@ export class GameBridge {
       demo_record: this.demoRecord,
       rl_policy: this.rlPolicy.active && this.rlPolicy.session === this.session
         ? this.rlPolicy
-        : { active: false, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
+        : { active: false, backend: this.rlPolicy.backend, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
       combat_mode: this.combatModePayload(),
       combat_rl: this.observation.combat_rl ?? null,
+      map_unet: this.observation.map_unet ?? null,
       last_combat_rl_receipt: this.lastCombatRlReceipt,
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
@@ -950,6 +1009,8 @@ export class GameBridge {
       this.processedCombatRlReceiptSeq = 0;
       for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
       this.recipeQueries.clear();
+      for (const query of this.mapPredictQueries.values()) query.reject(new Error('The game session changed during MapUNet inference.'));
+      this.mapPredictQueries.clear();
       this.play.sessionChanged(data.session, data.lifecycle);
       if (this.session) this.retired.add(this.session);
       const job = this.active;
@@ -976,12 +1037,16 @@ export class GameBridge {
     this.sequence = data.seq;
     this.lastSeen = this.clock();
     this.lifecycle = data.lifecycle;
-    const { recipe_page: page, ...observation } = data.observation;
+    const { recipe_page: page, map_predict_result: mapPredRes, ...observation } = data.observation;
     this.observation = observation;
     if (this.lifecycle !== 'in_game' || observation.observation_failed || observation.player?.health?.current === 0) {
       this.guardOwner = null;
       this.disarmRlPolicy('lifecycle_or_observation_changed');
       this.disarmCombatMode('lifecycle_or_observation_changed', { clearAmbush: true });
+      if (this.lifecycle !== 'in_game' || observation.observation_failed) {
+        for (const query of this.mapPredictQueries.values()) query.reject(new Error('Client left in-game state during MapUNet inference.'));
+        this.mapPredictQueries.clear();
+      }
     }
     if (this.rlPolicy.active && (this.rlPolicy.session !== this.session
       || (this.rlPolicy.activation_id && observation.rl_policy?.revoked_activation_id === this.rlPolicy.activation_id))) {
@@ -1005,6 +1070,15 @@ export class GameBridge {
       else if (query.request.catalog === 'mobs') query.resolve({ total: page.total, offset: page.offset, next_offset: page.next_offset ?? null, mobs: page.mobs });
       else query.resolve({ connected: true, age_ms: 0, total: page.total, offset: page.offset, next_offset: page.next_offset ?? null,
         recipes: Array.isArray(page.recipes) ? {} : page.recipes });
+    }
+    if (mapPredRes && this.mapPredictQueries.has(mapPredRes.id)) {
+      const query = this.mapPredictQueries.get(mapPredRes.id);
+      this.mapPredictQueries.delete(mapPredRes.id);
+      if (mapPredRes.error) query.reject(new Error(mapPredRes.error));
+      else {
+        const { id: _id, ...result } = mapPredRes;
+        query.resolve({ backend: 'lua', ...result });
+      }
     }
     this.reconcileLocal(previousSeen, previousControl, data.results, previousCombatRl);
     for (const result of data.results) {
@@ -1090,6 +1164,7 @@ export class GameBridge {
       .filter(g => g?.type === 'craft').map(g => g.recipe);
     const query = this.recipeQueries.values().next().value;
     if (query?.watch) tracked.push(query.watch);
+    const mapQuery = this.mapPredictQueries.values().next().value;
     const viewerTravel = this.viewerTravelAllowed();
     const mapCapture = this.mapCapture;
     return { ack_seq: data.seq, command, control: this.control(),
@@ -1098,11 +1173,12 @@ export class GameBridge {
       demo_record: this.demoRecord,
       rl_policy: this.rlPolicy.active && this.rlPolicy.session === this.session
         ? this.rlPolicy
-        : { active: false, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
+        : { active: false, backend: this.rlPolicy.backend, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
       combat_mode: this.combatModePayload(),
       ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
         ? { map_capture_id: mapCapture.id } : {}),
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request,
+      ...(mapQuery ? { map_predict_query: mapQuery.request } : {}),
       poi_watch: this.activePoiWatch() };
   }
 }

@@ -19,14 +19,26 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.23.0"
+local adapter_version = "0.24.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
 local viewer = {permitted = false, count = 0}
 local travel_camera = {permitted = false, turns = 0}
 local demo_rec = {active = false, run_id = nil, source = "human", hz = 20, seq = 0, buffer = {}, rpcs = {}, ghost_frames = 0}
-local rl_policy = {active = false, url = "http://127.0.0.1:8767/act", hz = 10, rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0, activation_id = nil, revoked_activation_id = nil, revoked_reason = nil, last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0, pursuing = false, verb_cd = {}}
+local rl_policy = {
+    active = false, backend = "lua", url = "http://127.0.0.1:8767/act", hz = 15,
+    rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0,
+    activation_id = nil, revoked_activation_id = nil, revoked_reason = nil,
+    last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0,
+    pursuing = false, verb_cd = {},
+    rtt_samples = {}, rtt_head = 0, rtt_count = 0, rtt_last_ms = nil, rtt_max_ms = nil,
+    lua_mod = nil, lua_engine = nil, lua_info = nil, lua_error = nil,
+}
+local map_unet = {
+    mod = nil, client = nil, error = nil,
+    active_id = nil, completed_result = nil, sent_result_id = nil, last_completed_id = nil,
+}
 local combat_rl = {
     active = false, backend = "lua", ambush_armed = false,
     url = "http://127.0.0.1:8769/act", hz = 15, mode = "defend_only",
@@ -1200,11 +1212,13 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, watched_pois = {}, poi_watch = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "combat_rl", "combat_v2", "combat_lua", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "ag_lua", "combat_rl", "combat_v2", "combat_lua", "map_lua", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
-        rl_policy = {
+        rl_policy = rl_policy.snapshot and rl_policy.snapshot() or {
             active = rl_policy.active == true,
+            backend = rl_policy.backend,
+            hz = rl_policy.hz,
             activation_id = rl_policy.activation_id,
             revoked_activation_id = rl_policy.revoked_activation_id,
             revoked_reason = rl_policy.revoked_reason,
@@ -1214,9 +1228,14 @@ local function observe()
             backend = combat_rl.backend,
             ambush_armed = combat_rl.ambush_armed == true,
         },
+        map_unet = map_unet.status and map_unet.status() or {ready = false},
+        map_predict_result = map_unet.completed_result,
         last_error = last_error,
         available_characters = {"wilson"},
     }
+    if map_unet.completed_result ~= nil then
+        map_unet.sent_result_id = map_unet.completed_result.id
+    end
     state.adapter.performance = performance
     if combat and combat.encounter and combat.encounter.trial_recovery then state.adapter.client_clock = now() end
     state.adapter.frame_timing = frame_timing
@@ -1508,6 +1527,11 @@ local function observe()
             end
         end
         state.map_samples, state.fog_frontiers, state.map_corridors = survey_map(player, map, x, z, state.world and state.world.id)
+        if state.lifecycle == "in_game" and map_unet.observe then
+            pcall(map_unet.observe, state.world and state.world.id, state.world and state.world.shard,
+                state.terrain, state.map_samples, state.structures, state.targets, state.watched_pois, player)
+            if map_unet.status then state.map_unet = map_unet.status() end
+        end
         for _, records in ipairs({state.targets, state.threats}) do
             for _, target in ipairs(records) do
                 if not target.approach and (target.product or target.products
@@ -5625,6 +5649,142 @@ do
             rl_try_restore_hands(false)
         end
     end
+    local function rl_round2(v)
+        if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return nil end
+        return math.floor(v * 100 + 0.5) / 100
+    end
+    local function rl_record_rtt(ms)
+        if type(ms) ~= "number" or ms ~= ms or ms < 0 then return end
+        local rounded = rl_round2(ms)
+        if not rounded then return end
+        local arr = rl_policy.rtt_samples
+        local cap = 200
+        local idx = (rl_policy.rtt_head or 0) % cap + 1
+        arr[idx] = rounded
+        rl_policy.rtt_head = idx
+        rl_policy.rtt_count = (rl_policy.rtt_count or 0) + 1
+        rl_policy.rtt_last_ms = rounded
+        if rl_policy.rtt_max_ms == nil or rounded > rl_policy.rtt_max_ms then
+            rl_policy.rtt_max_ms = rounded
+        end
+    end
+    local function rl_rtt_summary()
+        local arr = rl_policy.rtt_samples or {}
+        local n = #arr
+        if n == 0 then return {samples = 0, last_ms = nil, p50_ms = nil, max_ms = nil} end
+        local sorted = {}
+        for i = 1, n do sorted[i] = arr[i] end
+        table.sort(sorted)
+        local p50 = (n % 2 == 1) and sorted[(n + 1) / 2] or rl_round2((sorted[n / 2] + sorted[n / 2 + 1]) * 0.5)
+        return {samples = rl_policy.rtt_count or n, last_ms = rl_policy.rtt_last_ms, p50_ms = p50, max_ms = rl_policy.rtt_max_ms}
+    end
+    local function rl_lookup_global(name, getter)
+        if G.rawget then
+            local gv = G.rawget(G, name)
+            if gv ~= nil then return gv end
+        end
+        local ok_v, v = pcall(getter)
+        if ok_v and v ~= nil then return v end
+        return nil
+    end
+    local function rl_ensure_lua_engine()
+        if rl_policy.lua_engine then return rl_policy.lua_engine, nil end
+        if not rl_policy.lua_mod then
+            local cand = rl_lookup_global("DST_MCP_AgLua", function() return DST_MCP_AgLua end)
+            if type(cand) ~= "table" or type(cand.create_engine) ~= "function" then cand = nil end
+            local last_err = nil
+            if not cand and modimport then
+                local ok_m, res_m = pcall(modimport, "scripts/dst_mcp/ag_lua_runtime.lua")
+                if ok_m then
+                    if type(res_m) == "table" and type(res_m.create_engine) == "function" then
+                        cand = res_m
+                    else
+                        local g_c = rl_lookup_global("DST_MCP_AgLua", function() return DST_MCP_AgLua end)
+                        if type(g_c) == "table" and type(g_c.create_engine) == "function" then cand = g_c end
+                    end
+                else
+                    last_err = tostring(res_m)
+                end
+            end
+            if not cand and G.require then
+                local ok_r, res_r = pcall(G.require, "dst_mcp/ag_lua_runtime")
+                if ok_r and type(res_r) == "table" and type(res_r.create_engine) == "function" then
+                    cand = res_r
+                elseif not ok_r and not last_err then
+                    last_err = tostring(res_r)
+                end
+            end
+            if not cand then
+                rl_policy.lua_error = "ag_lua_runtime.lua unavailable" .. (last_err and (": " .. last_err) or "")
+                return nil, rl_policy.lua_error
+            end
+            rl_policy.lua_mod = cand
+        end
+        local spec = rl_lookup_global("DST_MCP_AgLuaWeights", function() return DST_MCP_AgLuaWeights end)
+        if type(spec) ~= "table" or type(spec.obs_schema_version) ~= "string" then spec = nil end
+        local w_err = nil
+        if not spec and modimport then
+            local ok_wm, res_wm = pcall(modimport, "scripts/dst_mcp/ag_lua_weights.lua")
+            if ok_wm then
+                if type(res_wm) == "table" and type(res_wm.obs_schema_version) == "string" then
+                    spec = res_wm
+                else
+                    local g_w = rl_lookup_global("DST_MCP_AgLuaWeights", function() return DST_MCP_AgLuaWeights end)
+                    if type(g_w) == "table" and type(g_w.obs_schema_version) == "string" then spec = g_w end
+                end
+            else
+                w_err = tostring(res_wm)
+            end
+        end
+        if not spec and G.require then
+            local ok_wr, res_wr = pcall(G.require, "dst_mcp/ag_lua_weights")
+            if ok_wr and type(res_wr) == "table" and type(res_wr.obs_schema_version) == "string" then
+                spec = res_wr
+            elseif not ok_wr and not w_err then
+                w_err = tostring(res_wr)
+            end
+        end
+        if not spec then
+            rl_policy.lua_error = "ag_lua_weights.lua unavailable" .. (w_err and (": " .. w_err) or "")
+            return nil, rl_policy.lua_error
+        end
+        local ok_e, eng_or_err = pcall(rl_policy.lua_mod.create_engine, spec, G)
+        if not ok_e or type(eng_or_err) ~= "table" or type(eng_or_err.step_frame) ~= "function" then
+            rl_policy.lua_error = "ag_lua create_engine failed: " .. tostring(eng_or_err)
+            return nil, rl_policy.lua_error
+        end
+        rl_policy.lua_engine = eng_or_err
+        rl_policy.lua_info = eng_or_err.info
+        rl_policy.lua_error = nil
+        return eng_or_err, nil
+    end
+    function rl_policy.snapshot()
+        local li = rl_policy.lua_info
+        return {
+            active = rl_policy.active == true,
+            backend = rl_policy.backend,
+            hz = rl_policy.hz,
+            step = rl_policy.step or 0,
+            last_move = rl_policy.last_move or 0,
+            last_verb = rl_policy.last_verb or 0,
+            activation_id = rl_policy.activation_id,
+            revoked_activation_id = rl_policy.revoked_activation_id,
+            revoked_reason = rl_policy.revoked_reason,
+            rtt = rl_rtt_summary(),
+            lua = {
+                ready = rl_policy.lua_engine ~= nil,
+                load_ms = li and li.load_ms and rl_round2(li.load_ms) or nil,
+                error = rl_policy.lua_error,
+                obs_schema_version = li and li.obs_schema_version or nil,
+                obs_schema_hash = li and li.obs_schema_hash or nil,
+                engine_fingerprint = li and li.engine_fingerprint or nil,
+                policy_hz = li and li.policy_hz or nil,
+                weights_sha256 = li and li.weights_sha256 or nil,
+                arch_variant = li and li.arch_variant or nil,
+                actor_params = li and li.actor_params or nil,
+            },
+        }
+    end
     local function rl_tick()
         if not rl_policy.active then return end
         local lc = lifecycle()
@@ -5642,13 +5802,44 @@ do
             and rl_policy.last_ok_at and (t - rl_policy.last_ok_at) >= 1.0 then
             rl_release_movement()
         end
-        if rl_policy.inflight_count >= 2 and rl_policy.inflight_at and (t - rl_policy.inflight_at) < 1.5 then return end
-        if rl_policy.inflight_at and (t - rl_policy.inflight_at) >= 1.5 then rl_policy.inflight_count = 0 end
+        if rl_policy.backend ~= "lua" then
+            if rl_policy.inflight_count >= 2 and rl_policy.inflight_at and (t - rl_policy.inflight_at) < 1.5 then return end
+            if rl_policy.inflight_at and (t - rl_policy.inflight_at) >= 1.5 then rl_policy.inflight_count = 0 end
+        end
         local rpcs = rl_policy.rpcs
         rl_policy.rpcs = {}
         rl_policy.step = rl_policy.step + 1
         local frame = build_arena_frame(lc, rpcs, rl_policy.step)
         if not frame then return end
+        if rl_policy.backend == "lua" then
+            local eng, lerr = rl_ensure_lua_engine()
+            if not eng then
+                rl_policy.revoke("ag_lua_unavailable: " .. tostring(lerr))
+                return
+            end
+            rl_policy.req_id = rl_policy.req_id + 1
+            local my_id = rl_policy.req_id
+            local t0 = G.walltime and G.walltime() or t
+            local ok_step, resp = pcall(eng.step_frame, frame)
+            local t1 = G.walltime and G.walltime() or now()
+            if not ok_step or type(resp) ~= "table" or resp.ok ~= true then
+                local step_err = "ag_lua_step_failed: "
+                    .. tostring((not ok_step and resp) or (type(resp) == "table" and resp.error) or "invalid_response")
+                report_error(step_err)
+                rl_policy.revoke(step_err)
+                return
+            end
+            local lat_ms = (type(resp.latency_ms) == "number" and resp.latency_ms > 0)
+                and resp.latency_ms or math.max(0, (t1 - t0) * 1000.0)
+            rl_record_rtt(lat_ms)
+            if resp.active == true then
+                rl_policy.fail_streak = 0
+                rl_policy.last_ok_at = now()
+            end
+            rl_policy.last_applied = my_id
+            pcall(rl_execute, resp, my_id)
+            return
+        end
         local ok, payload = pcall(json.encode_compliant, frame)
         if not ok or not payload then return end
         rl_policy.req_id = rl_policy.req_id + 1
@@ -5660,8 +5851,11 @@ do
         G.TheSim:QueryServer(rl_policy.url, function(body, success, status)
             if my_gen ~= rl_policy.gen then return end
             rl_policy.inflight_count = math.max(0, rl_policy.inflight_count - 1)
-            if not rl_policy.active or my_id <= rl_policy.last_applied then return end
             local reply_t = now()
+            if success and status == 200 then
+                rl_record_rtt((reply_t - sent_at) * 1000.0)
+            end
+            if not rl_policy.active or my_id <= rl_policy.last_applied then return end
             if (reply_t - sent_at) >= 1.0 then
                 rl_policy.fail_streak = (rl_policy.fail_streak or 0) + 1
                 rl_release_movement()
@@ -5720,11 +5914,21 @@ do
     end
     function rl_policy.sync(cfg)
         if type(cfg) ~= "table" then return end
-        local want_active = cfg.active == true and type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
-        local want_hz = math.min(20, math.max(5, tonumber(cfg.hz) or 10))
+        local want_backend = (cfg.backend == "rl") and "rl" or "lua"
+        local url_ok = type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
+        local want_active = cfg.active == true and (want_backend == "lua" or url_ok)
+        local default_hz = (want_backend == "lua") and 15 or 10
+        local want_hz = math.min(20, math.max(5, tonumber(cfg.hz) or default_hz))
         local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
+        if want_backend == "lua" and not rl_policy.lua_engine and rl_policy.lua_error == nil then
+            -- Pre-warm int8 RK AG engine once so dst_observe reports provenance before arming (0 ms cold-start).
+            rl_ensure_lua_engine()
+        end
         if not want_active then
             if rl_policy.active or rl_policy.task then rl_policy.stop("disabled") end
+            rl_policy.backend = want_backend
+            rl_policy.hz = want_hz
+            if url_ok then rl_policy.url = cfg.url end
             rl_policy.revoked_activation_id = nil
             rl_policy.revoked_reason = nil
             return
@@ -5733,14 +5937,26 @@ do
         if rl_policy.revoked_activation_id ~= nil then
             if want_act_id == nil or want_act_id == rl_policy.revoked_activation_id then return end
         end
-        local changed = (not rl_policy.active) or (rl_policy.url ~= cfg.url) or (rl_policy.hz ~= want_hz) or (rl_policy.activation_id ~= want_act_id)
+        local target_url = url_ok and cfg.url or rl_policy.url
+        local changed = (not rl_policy.active) or (rl_policy.backend ~= want_backend) or (rl_policy.url ~= target_url) or (rl_policy.hz ~= want_hz) or (rl_policy.activation_id ~= want_act_id)
         if changed then
             if rl_policy.active then
                 rl_release_movement(true)
             end
+            if want_backend == "lua" then
+                local eng, lerr = rl_ensure_lua_engine()
+                if not eng then
+                    report_error("ag_lua start failed: " .. tostring(lerr))
+                    rl_policy.revoked_activation_id = want_act_id or ("local:" .. tostring((rl_policy.gen or 0) + 1))
+                    rl_policy.revoked_reason = "ag_lua_unavailable: " .. tostring(lerr)
+                    return
+                end
+                eng.reset()
+            end
             rl_policy.gen = (rl_policy.gen or 0) + 1
             rl_policy.active = true
-            rl_policy.url = cfg.url
+            rl_policy.backend = want_backend
+            rl_policy.url = target_url
             rl_policy.hz = want_hz
             rl_policy.activation_id = want_act_id
             rl_policy.revoked_activation_id = nil
@@ -5753,6 +5969,11 @@ do
             rl_policy.step = 0
             rl_policy.last_move = 0
             rl_policy.last_verb = 0
+            rl_policy.rtt_samples = {}
+            rl_policy.rtt_head = 0
+            rl_policy.rtt_count = 0
+            rl_policy.rtt_last_ms = nil
+            rl_policy.rtt_max_ms = nil
             rl_policy.pursuing = false
             rl_policy.pursuing_id = nil
             rl_policy.pursuing_verb = nil
@@ -5775,6 +5996,156 @@ do
                 end)
             end
         end
+    end
+
+    -- Pure-Lua 5.1.4 MobileUNet-64 client runtime wrapper (active shard only, <= 2.2ms/frame sliced).
+    -- Wrapped in an IIFE inside a `do` block so it gets a fresh 200-local Lua 5.1 frame and avoids ambiguous call syntax.
+    do
+        (function()
+        local function mu_lookup_global(name, getter)
+            if G.rawget then
+                local gv = G.rawget(G, name)
+                if gv ~= nil then return gv end
+            end
+            local ok_v, v = pcall(getter)
+            if ok_v and v ~= nil then return v end
+            return nil
+        end
+        local function mu_load_shard(shard)
+            local gname = "DST_MCP_MapUNet_" .. tostring(shard)
+            local path = "scripts/dst_mcp/map_unet_" .. tostring(shard) .. ".lua"
+            local getter = function()
+                if shard == "surface" then return DST_MCP_MapUNet_surface end
+                if shard == "caves" then return DST_MCP_MapUNet_caves end
+                return nil
+            end
+            if modimport then
+                local ok_m, res_m = pcall(modimport, path)
+                if ok_m and type(res_m) == "table" and type(res_m.load) == "function" then
+                    return res_m
+                end
+            end
+            local gv = mu_lookup_global(gname, getter)
+            if type(gv) == "table" and type(gv.load) == "function" then return gv end
+            if G.require then
+                local ok_r, res_r = pcall(G.require, "dst_mcp/map_unet_" .. tostring(shard))
+                if ok_r and type(res_r) == "table" and type(res_r.load) == "function" then return res_r end
+            end
+            return nil
+        end
+        local function mu_ensure_client()
+            if map_unet.client then return map_unet.client, nil end
+            if not map_unet.mod then
+                local cand = mu_lookup_global("DST_MCP_MapUNetClient", function() return DST_MCP_MapUNetClient end)
+                if type(cand) ~= "table" or type(cand.new) ~= "function" then cand = nil end
+                local last_err = nil
+                if not cand and modimport then
+                    local ok_m, res_m = pcall(modimport, "scripts/dst_mcp/map_unet_client.lua")
+                    if ok_m then
+                        if type(res_m) == "table" and type(res_m.new) == "function" then
+                            cand = res_m
+                        else
+                            local g_c = mu_lookup_global("DST_MCP_MapUNetClient", function() return DST_MCP_MapUNetClient end)
+                            if type(g_c) == "table" and type(g_c.new) == "function" then cand = g_c end
+                        end
+                    else
+                        last_err = tostring(res_m)
+                    end
+                end
+                if not cand and G.require then
+                    local ok_r, res_r = pcall(G.require, "dst_mcp/map_unet_client")
+                    if ok_r and type(res_r) == "table" and type(res_r.new) == "function" then
+                        cand = res_r
+                    elseif not ok_r and not last_err then
+                        last_err = tostring(res_r)
+                    end
+                end
+                if not cand then
+                    map_unet.error = "map_unet_client.lua unavailable" .. (last_err and (": " .. last_err) or "")
+                    return nil, map_unet.error
+                end
+                map_unet.mod = cand
+            end
+            local mod_env = nil
+            local ok_ge, ge = pcall(function() return G.getfenv and G.getfenv(1) end)
+            if ok_ge and type(ge) == "table" then mod_env = ge end
+            local ok_c, cli = pcall(map_unet.mod.new, G, {
+                env = mod_env,
+                load_shard = mu_load_shard,
+                modimport = modimport,
+                budget_ms = 1.2,
+            })
+            if not ok_c or type(cli) ~= "table" or type(cli.request) ~= "function" then
+                map_unet.error = "map_unet_client.new failed: " .. tostring(cli)
+                return nil, map_unet.error
+            end
+            map_unet.client = cli
+            map_unet.error = nil
+            return cli, nil
+        end
+        function map_unet.observe(world_id, shard, terrain, map_samples, structures, targets, watched_pois, player)
+            if not map_unet.client and map_unet.error ~= nil then return end
+            local cli = mu_ensure_client()
+            if not cli then return end
+            cli.observe(world_id, shard, terrain, map_samples, structures, targets, watched_pois, {
+                check_minimap = true,
+                player = player,
+            })
+        end
+        function map_unet.accept_query(req)
+            if type(req) ~= "table" or type(req.id) ~= "string" then return end
+            if req.id == map_unet.active_id or req.id == map_unet.last_completed_id
+                or (map_unet.completed_result and map_unet.completed_result.id == req.id) then
+                return
+            end
+            local cli, err = mu_ensure_client()
+            if not cli then
+                map_unet.completed_result = {id = req.id, error = tostring(err or "map_unet unavailable")}
+                map_unet.active_id = nil
+                return
+            end
+            local ok, rerr = cli.request(req)
+            if not ok then
+                map_unet.completed_result = {id = req.id, error = tostring(rerr or "MapUNet request rejected")}
+                map_unet.active_id = nil
+                return
+            end
+            map_unet.active_id = req.id
+        end
+        function map_unet.tick(budget_ms)
+            if not map_unet.active_id or not map_unet.client then return nil end
+            local res = map_unet.client.tick(budget_ms or 1.2)
+            if res ~= nil then
+                map_unet.completed_result = res
+                map_unet.active_id = nil
+            end
+            return res
+        end
+        function map_unet.cancel(reason)
+            if map_unet.client and map_unet.client.cancel then pcall(map_unet.client.cancel) end
+            if map_unet.active_id then
+                map_unet.completed_result = {id = map_unet.active_id, error = tostring(reason or "MapUNet request cancelled")}
+                map_unet.active_id = nil
+            end
+        end
+        function map_unet.status()
+            if map_unet.client and map_unet.client.status then
+                local st = map_unet.client.status()
+                st.backend = "lua"
+                st.active_query_id = map_unet.active_id
+                return st
+            end
+            return {
+                backend = "lua",
+                ready = false,
+                loaded_shard = nil,
+                taxonomy_hash = map_unet.mod and map_unet.mod.TAXONOMY_HASH or nil,
+                revealed_tiles = 0,
+                running = false,
+                error = map_unet.error,
+            }
+        end
+    end)()
     end
 
     -- General DST RL Combat Module (`combat_v2`, 10 Hz on http://127.0.0.1:8769/act).
@@ -9345,8 +9716,16 @@ local function exchange()
         if last_error == transport.error then last_error = nil end
         transport.error, transport.delay, transport.retry_at = nil, nil, nil
         last_ack = now()
+        if map_unet.completed_result ~= nil and map_unet.sent_result_id == map_unet.completed_result.id then
+            map_unet.last_completed_id = map_unet.completed_result.id
+            map_unet.completed_result = nil
+            map_unet.sent_result_id = nil
+        end
         catalog.query = response.recipe_query
         catalog.watch = response.recipe_watch or {}
+        if type(response.map_predict_query) == "table" and map_unet.accept_query then
+            pcall(map_unet.accept_query, response.map_predict_query)
+        end
         if type(response.poi_watch) == "table" then
             local watch_list, watch_set = {}, {}
             for _, prefab in ipairs(response.poi_watch) do
@@ -9455,6 +9834,13 @@ AddGamePostInit(function()
             previous_position = {player = player, x = x, z = z}
         else
             previous_position = nil
+        end
+        if map_unet.active_id ~= nil then
+            if lifecycle() ~= "in_game" then
+                if map_unet.cancel then pcall(map_unet.cancel, "left_in_game") end
+            elseif not combat_rl.active and not rl_policy.active and map_unet.tick then
+                pcall(map_unet.tick, 1.2)
+            end
         end
     end, 0.001)
     -- Held work advances in the native game stategraph. A local watchdog

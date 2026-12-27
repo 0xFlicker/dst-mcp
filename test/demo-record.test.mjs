@@ -380,14 +380,21 @@ TEST_DEMO_BATCHES = demo_batches
   }
 });
 
-test('GameBridge.setRlPolicy validates port/hz, requires connected session, and disarms on stop or session change', () => {
+test('GameBridge.setRlPolicy validates backend/port/hz, requires connected session, and disarms on stop or session change', () => {
   const bridge = new GameBridge();
-  assert.deepEqual(bridge.snapshot().rl_policy, { active: false, url: 'http://127.0.0.1:8767/act', hz: 10, session: null, activation_id: null });
+  assert.deepEqual(bridge.snapshot().rl_policy, { active: false, backend: 'lua', url: 'http://127.0.0.1:8767/act', hz: 15, session: null, activation_id: null });
+  assert.throws(() => bridge.setRlPolicy({ active: true, backend: 'invalid' }), /Unsupported AG RL policy backend/i);
   assert.throws(() => bridge.setRlPolicy({ active: true, port: 80 }), /port/i);
-  assert.throws(() => bridge.setRlPolicy({ active: true, port: 8768, hz: 12 }), /connected, living in-game session/i);
+  assert.throws(() => bridge.setRlPolicy({ active: true, backend: 'rl', port: 8768, hz: 12 }), /connected, living in-game session/i);
   bridge.exchange({ session: 's1', seq: 1, lifecycle: 'in_game', observation: { player: { health: { current: 150 } } }, results: [] });
-  const on = bridge.setRlPolicy({ active: true, port: 8768, hz: 12 });
+  const luaOn = bridge.setRlPolicy({ active: true });
+  assert.equal(luaOn.active, true);
+  assert.equal(luaOn.backend, 'lua');
+  assert.equal(luaOn.hz, 15);
+  bridge.setRlPolicy({ active: false });
+  const on = bridge.setRlPolicy({ active: true, backend: 'rl', port: 8768, hz: 12 });
   assert.equal(on.active, true);
+  assert.equal(on.backend, 'rl');
   assert.equal(on.url, 'http://127.0.0.1:8768/act');
   assert.equal(on.hz, 12);
   assert.equal(on.session, 's1');
@@ -616,7 +623,7 @@ local function do_exchange(rl_cfg)
     exchange_cb(jsonenv.encode_compliant({ack_seq = req.seq, control = {bridge_id = "test", intent = "release"}, rl_policy = rl_cfg}), true, 200)
 end
 
-do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10})
+do_exchange({active = true, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10})
 assert(rl_task ~= nil, "RL executor must register 10 Hz task")
 
 -- Step 1: Bare head auto-equips spare footballhat + executes DirectWalking(1, 0).
@@ -1064,7 +1071,7 @@ local function do_exchange(rl_cfg)
 end
 
 -- 1. Arm activation A, start moving, and queue a delayed callback from activation A
-do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-A"})
+do_exchange({active = true, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-A"})
 clock = clock + 0.1; rl_task()
 local cb_a1 = table.remove(pending_rl_cbs, 1)
 cb_a1(jsonenv.encode_compliant({ok = true, active = true, move = 1, move_dx = 1, move_dz = 0, verb = 0}), true, 200)
@@ -1088,14 +1095,14 @@ end
 assert(mt_ctrl and mt_stop and mt_walkto, "Manual takeover during attack pursuit must cancel buffered LeftClick(ATTACK)")
 
 -- 3. Stale heartbeat still carrying act-A MUST NOT re-arm RL; exchange reports revoked_activation_id = act-A
-local obs_after_manual = do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-A"})
+local obs_after_manual = do_exchange({active = true, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-A"})
 assert(not obs_after_manual.observation.observation_failed, "observe() failed: " .. tostring(obs_after_manual.observation.last_error))
 assert(obs_after_manual.observation.rl_policy.revoked_activation_id == "act-A", "Must report revoked activation_id to bridge")
 assert(rl_task == nil, "Stale heartbeat with revoked activation_id must not re-arm RL")
 
 -- 4. Bridge confirms disarm, then operator explicitly arms activation B
-do_exchange({active = false, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = nil})
-do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-B"})
+do_exchange({active = false, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = nil})
+do_exchange({active = true, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-B"})
 assert(rl_task ~= nil, "New activation_id act-B must arm RL")
 
 -- 5. Delayed callback from act-A fires AFTER act-B armed: MUST be ignored and not block act-B req #1!
@@ -1184,8 +1191,8 @@ end
 assert(mt_pickup_stop and mt_pickup_walkto, "Manual takeover after gated attack must still cancel active ground pickup walk")
 
 -- Re-arm activation C and verify completed ground pickup restores hambat BEFORE dispatching ATTACK_AG!
-do_exchange({active = false, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = nil})
-do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-C"})
+do_exchange({active = false, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = nil})
+do_exchange({active = true, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-C"})
 equipped_hands = hambat_item
 ground_lantern_limbo = false
 is_moving = false
@@ -1245,7 +1252,7 @@ clock = clock + 0.5; rl_task()
 table.remove(pending_rl_cbs, 1)(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 13}), true, 200)
 assert(sent_rpcs[#sent_rpcs].code == 10 and sent_rpcs[#sent_rpcs].a1 == 17, "Ground refuel under act-C must dispatch ControllerUseItemOnSceneFromInvTile(ADDFUEL)")
 local count_before_replace = #sent_rpcs
-do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-D"})
+do_exchange({active = true, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-D"})
 local rep_stop, rep_walkto = false, false
 for i = count_before_replace + 1, #sent_rpcs do
     if sent_rpcs[i].code == 2 then rep_stop = true end
@@ -1266,7 +1273,7 @@ cb_gl_stale_equip(jsonenv.encode_compliant({ok = true, active = true, move = 1, 
 assert(#sent_rpcs == count_after_gl_refuel, "Delayed (>300ms) pre-dispatch EQUIP must not interrupt fresh ground refuel")
 -- Also verify a stale pre-dispatch attack with missing target (verb=2) preserves ground refuel pursuit
 -- so a subsequent ordinary HOLD (move=0, verb=0) does not cancel the refuel walk!
-do_exchange({active = true, url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-E"})
+do_exchange({active = true, backend = "rl", url = "http://127.0.0.1:8767/act", hz = 10, activation_id = "act-E"})
 clock = clock + 0.1; rl_task()
 local cb_gl_refuel2 = table.remove(pending_rl_cbs, 1)
 rl_task()
@@ -1478,4 +1485,303 @@ test('run-rl-arena helpers verify policy identity, arena session, shutdown save,
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Adapter 0.24.0: modmain runs pure-Lua 15 Hz AG policy and sliced pure-Lua MobileUNet-64 with zero external HTTP servers', t => {
+  if (!['darwin', 'win32'].includes(process.platform) && !process.env.DST_GAME_DIR) {
+    t.skip('Local integration requires installed DST; set DST_GAME_DIR to its Steam installation directory');
+    return;
+  }
+  const contents = ['darwin', 'win32'].includes(process.platform)
+    ? gameContents()
+    : process.env.DST_GAME_DIR;
+  const archive = join(contents, 'data/databundles/scripts.zip');
+  if (!existsSync(archive)) {
+    t.skip('Local integration requires installed DST');
+    return;
+  }
+  const entries = unzipSync(readFileSync(archive), {
+    filter: entry => ['scripts/json.lua', 'scripts/screens/redux/scrapbookdata.lua'].includes(entry.name),
+  });
+  const jsonSource = Buffer.from(entries['scripts/json.lua']).toString('utf8');
+
+  const luaHarness = `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 10, 100
+local tick, frame_tick, rl_task, rl_period = nil, nil, nil, nil
+local exchange_cb, exchange_body = nil, nil
+local external_http_urls = {}
+local sent_rpcs = {}
+local postinit = nil
+local current_shard_cave = true
+local world_id_val = "world-ag-map-0240"
+local function noop() end
+
+local hambat_item = {GUID = 501, prefab = "hambat", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {perish = {value = function() return 55 end}}}}}
+local lantern_item = {GUID = 502, prefab = "lantern", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {percentused = {value = function() return 80 end}}}}}
+local hat_item = {GUID = 503, prefab = "footballhat", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {percentused = {value = function() return 90 end}}}}}
+local ag_mob = {
+    GUID = 601, prefab = "minotaur",
+    IsValid = function() return true end,
+    HasTag = function(_, tag) return tag == "hostile" or tag == "epic" end,
+    entity = {IsVisible = function() return true end},
+    Transform = {GetWorldPosition = function() return 6, 0, 0 end, GetRotation = function() return 180 end},
+    AnimState = {IsCurrentAnimation = function(_, a) return a == "idle" end, GetCurrentAnimationFrame = function() return 4 end, GetCurrentAnimationLength = function() return 1 end},
+    replica = {combat = {GetTarget = function() return G.ThePlayer end}},
+    Physics = {GetRadius = function() return 2.2 end},
+    GetPhysicsRadius = function() return 2.2 end,
+}
+local bulb = {
+    GUID = 602, prefab = "flower_cave",
+    IsValid = function() return true end,
+    HasTag = function() return false end,
+    entity = {IsVisible = function() return true end},
+    Transform = {GetWorldPosition = function() return 8, 0, 4 end},
+    Light = {IsEnabled = function() return true end, GetCalculatedRadius = function() return 4.5 end},
+    GetPhysicsRadius = function() return 0.3 end,
+}
+
+G = {
+    pcall = pcall, error = error, tonumber = tonumber,
+    pairs = pairs, ipairs = ipairs, print = function() end,
+    math = math, table = table, string = string, tostring = tostring, type = type,
+    rawget = rawget, rawset = rawset, coroutine = coroutine, collectgarbage = collectgarbage,
+    load = load, loadstring = load,
+    json = jsonenv,
+    GetStaticTime = function() return clock end,
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() real_clock = real_clock + 0.0005; return real_clock end,
+    OnNetworkDisconnect = function() end,
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end, overlayroot = {AddChild = function(_, c) return c end}},
+    require = function(path)
+        if path == "screens/redux/scrapbookdata" then return assert(load(DST_SCRAPBOOK_SOURCE))() end
+        return function() return {SetHAnchor = noop, SetVAnchor = noop, SetScaleMode = noop, SetPosition = noop, SetClickable = noop, SetColour = noop, SetString = noop} end
+    end,
+    TheNet = {IsDedicated = function() return false end, GetSessionIdentifier = function() return world_id_val end},
+    TheInput = {OnControl = noop, OnMouseButton = noop, OnRawKey = noop},
+    TheGlobalInstance = {
+        components = {},
+        AddComponent = function(self, name) self.components[name] = {AddOnUpdate = noop, RemoveOnUpdate = noop} end,
+        DoStaticPeriodicTask = function(_, period, fn)
+            if period == 0.25 then tick = fn
+            elseif period <= 0.002 then frame_tick = fn
+            elseif period < 0.21 and period > 0.04 then rl_task = fn; rl_period = period end
+            return {Cancel = function() if rl_task == fn then rl_task = nil end end}
+        end,
+        DoStaticTaskInTime = function(_, _, fn) fn() end,
+    },
+    TheSim = {
+        FindEntities = function() return {ag_mob, bulb} end,
+        QueryServer = function(_, url, cb, _, body)
+            if url == "http://127.0.0.1:8766/exchange" then
+                exchange_body = body; exchange_cb = cb
+            else
+                external_http_urls[#external_http_urls + 1] = url
+            end
+        end,
+    },
+    TheWorld = {
+        state = {phase = "night", cycles = 9, time = 0.74, season = "autumn", isfullmoon = false},
+        HasTag = function(_, tag) return tag == "cave" and current_shard_cave end,
+        Map = {
+            IsPassableAtPoint = function(_, x, _, z) return math.abs(x) <= 24 and math.abs(z) <= 24 end,
+            IsVisualGroundAtPoint = function(_, x, _, z) return math.abs(x) <= 24 and math.abs(z) <= 24 end,
+            IsOceanAtPoint = function() return false end,
+            GetTileAtPoint = function() return current_shard_cave and 17 or 6 end,
+            GetTileCenterPoint = function(_, x, _, z) return math.floor(x / 4) * 4 + 2, 0, math.floor(z / 4) * 4 + 2 end,
+        },
+        GroundCreep = {OnCreep = function() return false end},
+        GroundTiles = {},
+    },
+    RoadManager = {IsOnRoad = function() return false end},
+    INVERTED_WORLD_TILES = {[6] = "GRASS", [17] = "MUD"},
+    CanPrototypeRecipe = function() return true end,
+    CanEntitySeeTarget = function() return true end,
+    CanEntitySeePoint = function() return true end,
+    EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"},
+    RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4, AttackButton = 5, UseItemFromInvTile = 7, DropItemFromInvTile = 8, MakeRecipeFromMenu = 9, StopControl = 11},
+    CONTROL_ATTACK = 30,
+    ACTIONS = {WALKTO = {code = 11}, ATTACK = {code = 12}, EQUIP = {code = 13}, PICKUP = {code = 14}, TOSS = {code = 15}, ADDFUEL = {code = 16}, RUMMAGE = {code = 17}, EAT = {code = 18}},
+    AllRecipes = {
+        torch = {name = "torch", product = "torch", rpc_id = 101, ingredients = {}, level = {}},
+        rope = {name = "rope", product = "rope", rpc_id = 102, ingredients = {}, level = {}},
+        footballhat = {name = "footballhat", product = "footballhat", rpc_id = 103, ingredients = {}, level = {}},
+    },
+    SendRPCToServer = function(code, a1, a2, a3, a4)
+        sent_rpcs[#sent_rpcs + 1] = {code = code, a1 = a1, a2 = a2, a3 = a3, a4 = a4}
+    end,
+    Ents = {[501] = hambat_item, [502] = lantern_item, [503] = hat_item, [601] = ag_mob, [602] = bulb},
+}
+G.ThePlayer = {
+    GUID = 1, prefab = "wilson",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Wilson" end,
+    HasTag = function() return false end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetPhysicsRadius = function() return 0.5 end,
+    GetDistanceSqToInst = function(_, e)
+        local ex, _, ez = e.Transform:GetWorldPosition()
+        return ex * ex + ez * ez
+    end,
+    CanSeePointOnMiniMap = function(_, x, _, z) return math.abs(x) <= 24 and math.abs(z) <= 24 end,
+    player_classified = {},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function(_, a) return a == "idle_loop" end, GetCurrentAnimationFrame = function() return 0 end},
+    LightWatcher = {IsInLight = function() return true end, GetLightValue = function() return 0.9 end},
+    IsInLight = function() return true end,
+    components = {
+        playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, locomotor = nil, IsControlPressed = function() return false end},
+        playeractionpicker = {
+            GetLeftClickActions = function() return {} end,
+            GetRightClickActions = function() return {} end,
+            SortActionList = function() return {} end,
+            GetInventoryActions = function() return {} end,
+            GetEquippedActions = function() return {} end,
+            GetSceneActions = function() return {} end,
+            GetPointActions = function() return {} end,
+        },
+        skilltreeupdater = {GetActivatedSkills = function() return {} end},
+    },
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        hunger = {GetCurrent = function() return 120 end, Max = function() return 150 end, GetPercent = function() return 0.8 end},
+        sanity = {GetCurrent = function() return 150 end, Max = function() return 200 end, GetPercent = function() return 0.75 end},
+        combat = {CanTarget = function() return true end},
+        builder = {IsBusy = function() return false end, KnowsRecipe = function() return true end, CanBuild = function() return false end, HasIngredients = function() return false end, IsBuildBuffered = function() return false end, CanLearn = function() return true end, GetTechTrees = function() return {} end},
+        inventory = {
+            GetEquippedItem = function(_, slot)
+                if slot == "hands" then return hambat_item end
+                if slot == "head" then return hat_item end
+                return nil
+            end,
+            GetEquips = function() return {hands = hambat_item, head = hat_item} end,
+            GetItems = function() return {lantern_item} end,
+            GetOverflowContainer = function() return nil end,
+            GetActiveItem = function() return nil end,
+            GetNumSlots = function() return 15 end,
+            IsFull = function() return false end,
+        },
+    },
+}
+
+local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
+local mod_sources = {
+    ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE,
+    ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE,
+    ["scripts/dst_mcp/ag_lua_runtime.lua"] = DST_AG_LUA_SOURCE,
+    ["scripts/dst_mcp/ag_lua_weights.lua"] = DST_AG_WEIGHTS_SOURCE,
+    ["scripts/dst_mcp/map_unet_client.lua"] = DST_MAP_CLIENT_SOURCE,
+    ["scripts/dst_mcp/map_unet_surface.lua"] = DST_MAP_SURFACE_SOURCE,
+    ["scripts/dst_mcp/map_unet_caves.lua"] = DST_MAP_CAVES_SOURCE,
+}
+env.modimport = function(path)
+    local src = assert(mod_sources[path], "missing sandbox module: " .. tostring(path))
+    local fn = assert(load(src, "@mod/" .. path, "t", env))
+    fn()
+end
+assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
+postinit()
+
+local function do_exchange(extra)
+    clock = clock + 0.25
+    tick()
+    local req = jsonenv.decode(exchange_body)
+    local resp = {ack_seq = req.seq, control = {bridge_id = "test", intent = "release"}}
+    for k, v in pairs(extra or {}) do resp[k] = v end
+    exchange_cb(jsonenv.encode_compliant(resp), true, 200)
+    return req
+end
+
+-- 1. First exchange pre-warms AG pure-Lua engine and exposes ag_lua + map_lua capabilities
+do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
+local ob1 = do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-1"}})
+assert(not ob1.observation.observation_failed, "observe() failed: " .. tostring(ob1.observation.last_error))
+assert(ob1.observation.adapter.version == "0.24.0", "Expected adapter 0.24.0")
+local has_ag_lua, has_map_lua = false, false
+for _, c in ipairs(ob1.observation.adapter.capabilities) do
+    if c == "ag_lua" then has_ag_lua = true end
+    if c == "map_lua" then has_map_lua = true end
+end
+assert(has_ag_lua and has_map_lua, "Adapter 0.24.0 must advertise ag_lua and map_lua")
+assert(ob1.observation.rl_policy.lua.ready == true, "AG pure-Lua engine must pre-warm ready")
+assert(ob1.observation.rl_policy.lua.policy_hz == 15, "AG pure-Lua policy_hz must be 15")
+assert(rl_task ~= nil and math.abs(rl_period - 1/15) < 0.002, "AG pure-Lua must schedule 15 Hz task")
+
+-- 2. Step 5 synchronous AG pure-Lua ticks: ZERO external HTTP calls, step increments, rtt recorded!
+for i = 1, 5 do
+    clock = clock + (1 / 15)
+    rl_task()
+end
+local ob2 = do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
+assert(#external_http_urls == 0, "AG pure-Lua must make ZERO external HTTP calls")
+assert(ob2.observation.rl_policy.step == 5, "AG pure-Lua must record 5 executed steps")
+assert(ob2.observation.rl_policy.rtt.samples == 5, "AG pure-Lua must record 5 RTT samples")
+assert(#sent_rpcs >= 1, "AG pure-Lua must dispatch native RPCs")
+
+-- 3. Pure-Lua MobileUNet-64 sliced query on Caves shard (ZERO HTTP :8768!)
+do_exchange({
+    map_predict_query = {
+        id = "mp-caves-1",
+        shard = "caves",
+        player = {x = 0, z = 0},
+        frontiers = {{x = 16, z = 0, heading_x = 1, heading_z = 0}, {x = -16, z = 0, heading_x = -1, heading_z = 0}},
+        targets = {"poi_ancient_guardian", "biome_mud"},
+        top_k = 3,
+    },
+})
+local ticks_run = 0
+local map_res = nil
+for i = 1, 800 do
+    frame_tick()
+    ticks_run = i
+    if (i % 40) == 0 or i == 800 then
+        local obm = do_exchange({})
+        if obm.observation.map_predict_result ~= nil then
+            map_res = obm.observation.map_predict_result
+            break
+        end
+    end
+end
+assert(map_res ~= nil and map_res.id == "mp-caves-1", "MapUNet sliced query must finish and emit map_predict_result")
+assert(map_res.error == nil, "MapUNet caves query errored: " .. tostring(map_res.error))
+assert(map_res.shard == "caves" and map_res.backend == "lua", "Expected caves lua MapUNet result")
+assert(map_res.predictions and map_res.predictions.poi_ancient_guardian and map_res.predictions.biome_mud, "Expected requested predictions")
+assert(#external_http_urls == 0, "Pure-Lua MapUNet must make ZERO HTTP :8768 calls")
+
+-- 4. Next exchange after ack clears map_predict_result; switching shard to surface unloads caves shard!
+local ob_after_ack = do_exchange({})
+assert(ob_after_ack.observation.map_predict_result == nil, "Acked map_predict_result must not re-send")
+assert(ob_after_ack.observation.map_unet.loaded_shard == "caves", "Caves shard should stay loaded while in caves")
+current_shard_cave = false
+world_id_val = "world-surface-0240"
+local ob_surf = do_exchange({})
+assert(ob_surf.observation.map_unet.loaded_shard == nil, "Switching shard caves -> surface must eagerly unload caves bundle")
+
+TEST_ADAPTER_0240_OK = true
+`;
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  for (const [name, value] of [
+    ['DST_JSON_SOURCE', jsonSource],
+    ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
+    ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
+    ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+    ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
+    ['DST_AG_LUA_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_lua_runtime.lua'), 'utf8')],
+    ['DST_AG_WEIGHTS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_lua_weights.lua'), 'utf8')],
+    ['DST_MAP_CLIENT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/map_unet_client.lua'), 'utf8')],
+    ['DST_MAP_SURFACE_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/map_unet_surface.lua'), 'utf8')],
+    ['DST_MAP_CAVES_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/map_unet_caves.lua'), 'utf8')],
+  ]) {
+    lua.lua_pushstring(L, to_luastring(value));
+    lua.lua_setglobal(L, to_luastring(name));
+  }
+  const status = lauxlib.luaL_dostring(L, to_luastring(luaHarness));
+  const errMsg = status === 0 ? null : to_jsstring(lua.lua_tostring(L, -1));
+  assert.equal(status, 0, `Adapter 0.24.0 Lua sandbox failed: ${errMsg}`);
+  lua.lua_getglobal(L, to_luastring('TEST_ADAPTER_0240_OK'));
+  assert.equal(lua.lua_toboolean(L, -1), true);
 });

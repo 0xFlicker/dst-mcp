@@ -61,6 +61,17 @@ export async function readExpectedCombatHashes() {
   };
 }
 
+export async function readExpectedLuaCombatHashes() {
+  const runtimeSource = await readFile(join(projectRoot, 'mod', 'scripts', 'dst_mcp', 'combat_lua_runtime.lua'), 'utf8');
+  const obsMatch = runtimeSource.match(/EXPECTED_OBS_SCHEMA_HASH\s*=\s*"0x([0-9a-fA-F]+)"/);
+  const engMatch = runtimeSource.match(/EXPECTED_ENGINE_FINGERPRINT\s*=\s*"0x([0-9a-fA-F]+)"/);
+  if (!obsMatch || !engMatch) throw new Error('Could not read EXPECTED_OBS_SCHEMA_HASH / EXPECTED_ENGINE_FINGERPRINT from mod/scripts/dst_mcp/combat_lua_runtime.lua.');
+  return {
+    obs_schema_hash: `0x${obsMatch[1].toLowerCase().padStart(16, '0')}`,
+    engine_fingerprint: `0x${engMatch[1].toLowerCase().padStart(16, '0')}`,
+  };
+}
+
 export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expectedHashes } = {}) {
   const url = `http://127.0.0.1:${policyPort}/health`;
   let response;
@@ -82,7 +93,7 @@ export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expected
   if (typeof health.engine_fingerprint !== 'string' || !hex64Pattern.test(health.engine_fingerprint)) {
     throw new Error('Combat RL policy server health response is missing a valid engine_fingerprint.');
   }
-  const expected = expectedHashes ?? await readExpectedCombatHashes();
+  const expected = expectedHashes ?? await readExpectedLuaCombatHashes();
   if (expected?.obs_schema_hash && health.obs_schema_hash.toLowerCase() !== expected.obs_schema_hash.toLowerCase()) {
     throw new Error(`Combat RL policy server obs_schema_hash (${health.obs_schema_hash}) differs from workspace (${expected.obs_schema_hash}); restart combat:serve.`);
   }
@@ -134,7 +145,7 @@ export async function verifyLuaPolicy(luaInfo, { expectedHashes, expectedWeights
   if (typeof luaInfo.engine_fingerprint !== 'string' || !hex64Pattern.test(luaInfo.engine_fingerprint)) {
     throw new Error('In-client pure-Lua combat policy is missing a valid engine_fingerprint.');
   }
-  const expected = expectedHashes ?? await readExpectedCombatHashes();
+  const expected = expectedHashes ?? await readExpectedLuaCombatHashes();
   if (expected?.obs_schema_hash && luaInfo.obs_schema_hash.toLowerCase() !== expected.obs_schema_hash.toLowerCase()) {
     throw new Error(`In-client Lua policy obs_schema_hash (${luaInfo.obs_schema_hash}) differs from workspace (${expected.obs_schema_hash}); re-export combat_lua_weights.lua.`);
   }

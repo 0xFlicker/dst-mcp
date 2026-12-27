@@ -131,13 +131,14 @@ export function createMcp(bridge) {
     const resolvedMode = mode ?? (prefabs?.length ? 'add' : 'get');
     return bridge.updatePoiWatch({ mode: resolvedMode, prefabs: prefabs ?? [], shard });
   });
-  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map (including witnessed structures, targets, and dynamic watched_pois configured via dst_watch_pois) using the 1:1 tile MapUNet server (127.0.0.1:8768). Returns top predicted POI clusters in fog and fog frontiers ranked to minimize expected travel time.', {
+  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map (including witnessed structures, targets, and dynamic watched_pois configured via dst_watch_pois). Defaults to zero-IPC in-client pure-Lua MobileUNet-64 on the active shard (<= 2.2 ms/frame sliced inference, no Python server needed), and falls back to the loopback HTTP MapUNet server (127.0.0.1:8768) for render_png or opposite-shard offline queries.', {
     targets: z.array(z.string().trim().min(1).max(64)).min(1).max(16).optional()
       .describe('Biome/POI names or aliases (e.g. ["pig king biome", "pig houses", "gold rocks"] on surface or ["light bulbs", "mud biome", "glowberries", "the ruins", "ancient pseudo science station", "ancient guardian"] in caves). Defaults to headline targets for the shard.'),
     shard: z.enum(['surface', 'caves']).optional(),
     top_k: z.number().int().min(1).max(10).default(5),
-    render_png: z.boolean().default(false).describe('Save a diagnostic heatmap PNG to .local/map_model/previews/.'),
-  }, async ({ targets, shard, top_k, render_png }) => {
+    render_png: z.boolean().default(false).describe('Save a diagnostic heatmap PNG to .local/map_model/previews/ (uses HTTP backend on 127.0.0.1:8768).'),
+    backend: z.enum(['auto', 'lua', 'http']).default('auto').describe('Inference backend: "auto" (default) runs in-client pure-Lua MobileUNet-64 on the active shard and uses HTTP 127.0.0.1:8768 for render_png or opposite-shard queries; "lua" forces in-client Lua; "http" forces 127.0.0.1:8768.'),
+  }, async ({ targets, shard, top_k, render_png, backend }) => {
     const state = bridge.snapshot();
     let worldKey = bridge.tasks.navigationKey, navigation = bridge.tasks.navigation;
     const activeShard = worldKey ? JSON.parse(worldKey)[1] : state.observation?.world?.shard;
@@ -167,6 +168,7 @@ export function createMcp(bridge) {
       targets,
       topK: top_k,
       renderPng: render_png,
+      backend,
     });
   });
   register('dst_viewer_map', 'Occasional viewer map views start enabled during peaceful, lit travel. Toggle them without interrupting the walk. dst_observe reports the setting and client display state.', {
@@ -187,10 +189,11 @@ export function createMcp(bridge) {
     source: z.enum(['human', 'bot']).default('human'),
     hz: z.number().int().min(5).max(30).default(20),
   }, args => bridge.setDemoRecord(args));
-  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (Ancient Guardian specialist). Posts client-visible arena frames to the loopback Python policy server (127.0.0.1:<port>/act) at hz (default 10 Hz) and executes returned (move_17, verb_18) purely through native SendRPCToServer calls.', {
+  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (Ancient Guardian specialist). Defaults to zero-IPC 15 Hz pure-Lua int8 RK inference in-client ("lua"); supports optional loopback Python HTTP override ("rl" on 127.0.0.1:<port>/act, default 10 Hz). Executes returned (move_17, verb_18) purely through native SendRPCToServer calls.', {
     active: z.boolean(),
+    backend: z.enum(['lua', 'rl']).optional().describe('Execution backend: "lua" (default, zero-IPC 15 Hz pure-Lua int8 RK in-client) or "rl" (HTTP 127.0.0.1:<port>/act).'),
     port: z.number().int().min(1024).max(65535).default(8767),
-    hz: z.number().int().min(5).max(20).default(10),
+    hz: z.number().int().min(5).max(20).optional().describe('Policy tick rate (defaults to 15 Hz for "lua", 10 Hz for "rl").'),
     expected_session: z.string().min(1).max(128).optional(),
   }, args => bridge.setRlPolicy(args));
   register('dst_combat_mode', 'Configure or engage the unified general RL combat module (combat_rl combat_v2: default zero-IPC 15 Hz pure-Lua "lua" or HTTP "rl" on 127.0.0.1:8769, separate from AG specialist dst_rl_policy on 8767). Supports goal-conditioned modes (engage_target, clear_hostiles, defend_only, evade_and_escape), abstract equipment/crafting, in-combat loot pickup policies (loot_mode, want_loot_urgent, want_loot_optional), max_hits_abort, switching combat_backend ("lua" | "rl"), and arming the thin client-side ambush trigger with structured handoff receipts.', {

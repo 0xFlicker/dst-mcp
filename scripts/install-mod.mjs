@@ -54,6 +54,11 @@ export async function installMod({ contentsDir, platform = process.platform, sou
   await regularFile(join(sourceDir, 'scripts/dst_mcp/control.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/combat_lua_runtime.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/combat_lua_weights.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/ag_lua_runtime.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/ag_lua_weights.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/map_unet_client.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/map_unet_surface.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/map_unet_caves.lua'));
   const scripts = await lstat(join(contents, 'data/databundles/scripts.zip'));
   if (!scripts.isFile()) throw new Error(`Not a DST game installation: ${contents}`);
   const settings = await regularFile(settingsPath);

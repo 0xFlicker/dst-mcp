@@ -275,11 +275,16 @@ async function runCli() {
   };
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const backend = (opt('--backend', 'lua') || 'lua').trim().toLowerCase();
+  if (!['lua', 'rl'].includes(backend)) {
+    throw new Error(`Unsupported --backend ${backend}; use lua (default, 15 Hz pure-Lua) or rl (HTTP 127.0.0.1:8767).`);
+  }
   const ckpt = opt('--ckpt', DEFAULT_RL_CKPT);
   const label = opt('--label', `rl-${stamp}`);
   const runId = label.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80);
   const policyPort = Math.round(Number(opt('--policy-port', '8767')) || 8767);
-  const policyHz = Math.min(20, Math.max(5, Math.round(Number(opt('--policy-hz', '10')) || 10)));
+  const defaultHz = backend === 'lua' ? '15' : '10';
+  const policyHz = Math.min(20, Math.max(5, Math.round(Number(opt('--policy-hz', defaultHz)) || Number(defaultHz))));
   const demoHz = Math.min(30, Math.max(5, Math.round(Number(opt('--demo-hz', '20')) || 20)));
   const maxSecs = Math.max(30, Number(opt('--max-secs', '900')) || 900);
   const device = opt('--device', 'cpu');
@@ -371,7 +376,7 @@ async function runCli() {
           if (rs) console.log(`[rl-arena] Saved ${rs.frames} frames (${rs.rpcs} RPCs) -> ${demoFile}`);
         }
       }
-      if (policyProc || rlArmed) {
+      if (backend === 'rl' && (policyProc || rlArmed)) {
         const ph = await getJson(`${policyUrl}/health`, 2500);
         if (ph) console.log(`[rl-arena] Policy stats: steps=${ph.total_steps} last_lat=${ph.last_latency_ms}ms verbs=${JSON.stringify(ph.verb_counts)}`);
       }
@@ -444,43 +449,47 @@ async function runCli() {
   process.on('SIGTERM', () => { void cleanup(0); });
 
   try {
-    // 1. Validate checkpoint digest + expected sim locks & start/verify live policy server BEFORE touching any saves.
-    if (!existsSync(ckptAbs)) throw new Error(`Checkpoint not found: ${ckptAbs}`);
-    const expectedCkptSha256 = createHash('sha256').update(readFileSync(ckptAbs)).digest('hex');
+    // 1. Validate sim locks; start/verify live HTTP policy server ONLY when --backend rl.
     const { expectedObsSchemaHash, expectedEngineFingerprint } = readExpectedSimLocks(root);
-    const verifyOpts = {
-      ckptPath: ckptAbs,
-      expectedCkptSha256,
-      expectedFingerprint: expectedEngineFingerprint,
-      expectedObsSchemaHash,
-      deterministic: !stochastic,
-      device,
-    };
+    if (backend === 'rl') {
+      if (!existsSync(ckptAbs)) throw new Error(`Checkpoint not found: ${ckptAbs}`);
+      const expectedCkptSha256 = createHash('sha256').update(readFileSync(ckptAbs)).digest('hex');
+      const verifyOpts = {
+        ckptPath: ckptAbs,
+        expectedCkptSha256,
+        expectedFingerprint: expectedEngineFingerprint,
+        expectedObsSchemaHash,
+        deterministic: !stochastic,
+        device,
+      };
 
-    const existingPolicy = await getJson(`${policyUrl}/health`, 2500);
-    let ph0;
-    if (existingPolicy) {
-      ph0 = verifyPolicyHealth(existingPolicy, verifyOpts);
-      console.log(`[rl-arena] Reusing verified policy server on :${policyPort} (sha256=${expectedCkptSha256.slice(0, 12)})`);
+      const existingPolicy = await getJson(`${policyUrl}/health`, 2500);
+      let ph0;
+      if (existingPolicy) {
+        ph0 = verifyPolicyHealth(existingPolicy, verifyOpts);
+        console.log(`[rl-arena] Reusing verified policy server on :${policyPort} (sha256=${expectedCkptSha256.slice(0, 12)})`);
+      } else {
+        const pyArgs = ['-u', '-m', 'sim.train.live_policy', '--ckpt', ckptAbs, '--port', String(policyPort), '--device', device];
+        if (stochastic) pyArgs.push('--stochastic');
+        console.log(`[rl-arena] Starting live RL policy server (${ckpt}, port=${policyPort}, device=${device}, det=${!stochastic})...`);
+        policyProc = spawn(pyExe, pyArgs, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+        let policyErr = '';
+        policyProc.stdout.on('data', d => process.stdout.write(d));
+        policyProc.stderr.on('data', d => { policyErr += d.toString(); process.stderr.write(`[policy-err] ${d}`); });
+        for (let i = 0; i < 60 && !(await httpOk(`${policyUrl}/health`, 1500)); i++) {
+          if (policyProc.exitCode !== null) break;
+          await sleep(250);
+        }
+        const startedHealth = await getJson(`${policyUrl}/health`, 2500);
+        if (!startedHealth) {
+          throw new Error(`Live policy server failed to start (exit=${policyProc.exitCode}): ${policyErr.trim().slice(-400)}`);
+        }
+        ph0 = verifyPolicyHealth(startedHealth, verifyOpts);
+      }
+      console.log(`[rl-arena] Policy ready: arch=${ph0.arch} hidden=${ph0.hidden_dim} device=${ph0.device} fp=${ph0.engine_fingerprint}`);
     } else {
-      const pyArgs = ['-u', '-m', 'sim.train.live_policy', '--ckpt', ckptAbs, '--port', String(policyPort), '--device', device];
-      if (stochastic) pyArgs.push('--stochastic');
-      console.log(`[rl-arena] Starting live RL policy server (${ckpt}, port=${policyPort}, device=${device}, det=${!stochastic})...`);
-      policyProc = spawn(pyExe, pyArgs, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
-      let policyErr = '';
-      policyProc.stdout.on('data', d => process.stdout.write(d));
-      policyProc.stderr.on('data', d => { policyErr += d.toString(); process.stderr.write(`[policy-err] ${d}`); });
-      for (let i = 0; i < 60 && !(await httpOk(`${policyUrl}/health`, 1500)); i++) {
-        if (policyProc.exitCode !== null) break;
-        await sleep(250);
-      }
-      const startedHealth = await getJson(`${policyUrl}/health`, 2500);
-      if (!startedHealth) {
-        throw new Error(`Live policy server failed to start (exit=${policyProc.exitCode}): ${policyErr.trim().slice(-400)}`);
-      }
-      ph0 = verifyPolicyHealth(startedHealth, verifyOpts);
+      console.log(`[rl-arena] Using zero-IPC in-client pure-Lua AG runtime (${policyHz} Hz, no :${policyPort} Python server).`);
     }
-    console.log(`[rl-arena] Policy ready: arch=${ph0.arch} hidden=${ph0.hidden_dim} device=${ph0.device} fp=${ph0.engine_fingerprint}`);
 
     // 2. Archive previous save under storage lease and restore immutable Day 9.74 checkpoint.
     if (!noRestore) {
@@ -642,21 +651,40 @@ async function runCli() {
       }
     }
 
-    // 8. Reset policy hidden state + FrameObsTracker, then arm RL executor bound to verified session!
-    const rstResp = await fetch(`${policyUrl}/reset`, {
-      method: 'POST',
-      body: '{}',
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!rstResp.ok) throw new Error(`Policy server /reset failed (HTTP ${rstResp.status})`);
+    // 8. Reset policy hidden state (HTTP) or verify in-client Lua AG schema locks, then arm RL executor!
+    if (backend === 'rl') {
+      const rstResp = await fetch(`${policyUrl}/reset`, {
+        method: 'POST',
+        body: '{}',
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!rstResp.ok) throw new Error(`Policy server /reset failed (HTTP ${rstResp.status})`);
+    } else {
+      const vcaps = verifiedObs.observation?.adapter?.capabilities ?? [];
+      if (!vcaps.includes('ag_lua')) {
+        throw new Error(`Installed adapter (${verifiedObs.observation?.adapter?.version ?? 'unknown'}) lacks ag_lua capability; run node scripts/install-mod.mjs.`);
+      }
+      const agLua = verifiedObs.observation?.rl_policy?.lua;
+      if (!agLua?.ready) {
+        throw new Error(`In-client pure-Lua AG runtime is not ready: ${agLua?.error ?? 'missing ag_lua_runtime/weights'}`);
+      }
+      if (String(agLua.obs_schema_hash ?? '').toLowerCase() !== expectedObsSchemaHash.toLowerCase()) {
+        throw new Error(`In-client AG obs_schema_hash mismatch: got ${agLua.obs_schema_hash}, expected ${expectedObsSchemaHash}.`);
+      }
+      if (String(agLua.engine_fingerprint ?? '').toLowerCase() !== expectedEngineFingerprint.toLowerCase()) {
+        throw new Error(`In-client AG engine_fingerprint mismatch: got ${agLua.engine_fingerprint}, expected ${expectedEngineFingerprint}.`);
+      }
+      console.log(`[rl-arena] In-client AG Lua verified: sha256=${String(agLua.weights_sha256 ?? '').slice(0, 12)} load_ms=${agLua.load_ms} fp=${agLua.engine_fingerprint}`);
+    }
     await callMcp('dst_rl_policy', {
       active: true,
-      port: policyPort,
+      backend,
+      ...(backend === 'rl' ? { port: policyPort } : {}),
       hz: policyHz,
       expected_session: verifiedObs.session,
     });
     rlArmed = true;
-    console.log(`[rl-arena] >>> LIVE RL POLICY ARMED (${policyHz} Hz, session=${verifiedObs.session}, Lag Comp OFF, combat.lua DISARMED) <<<`);
+    console.log(`[rl-arena] >>> LIVE RL POLICY ARMED (backend=${backend}, ${policyHz} Hz, session=${verifiedObs.session}, Lag Comp OFF) <<<`);
 
     const startedAt = Date.now();
     let agSeenAlive = false;
@@ -667,11 +695,19 @@ async function runCli() {
     let lastLogAt = 0;
     while (!shuttingDown) {
       await sleep(1500);
-      const [o, st, ph] = await Promise.all([
+      const [o, st, phRaw] = await Promise.all([
         callMcp('dst_observe').catch(() => null),
         getJson(`${bridgeUrl}/demo/status`, 2500),
-        getJson(`${policyUrl}/health`, 2500),
+        backend === 'rl' ? getJson(`${policyUrl}/health`, 2500) : Promise.resolve(null),
       ]);
+      const ph = backend === 'rl'
+        ? phRaw
+        : (o?.observation?.rl_policy ? {
+            episode_steps: o.observation.rl_policy.step ?? 0,
+            last_move: o.observation.rl_policy.last_move ?? 0,
+            last_verb_name: String(o.observation.rl_policy.last_verb ?? 0),
+            last_latency_ms: o.observation.rl_policy.rtt?.last_ms ?? 0,
+          } : null);
       const nowMs = Date.now();
       const elapsed = (nowMs - startedAt) / 1000;
       const p = o?.observation?.player;

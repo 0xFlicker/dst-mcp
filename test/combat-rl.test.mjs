@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.23.0", "Expected adapter version 0.23.0")
+assert(last_exchange_obs.observation.adapter.version == "0.24.0", "Expected adapter version 0.24.0")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.23.0');
+  assert.equal(out.adapter_version, '0.24.0');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -3899,27 +3899,22 @@ test('Adapter 0.22.0 combat_backend="lua": 15 Hz in-frame int8 RK E2E (0 HTTP ca
   const jsonSource = loadInstalledJson(t);
   if (!jsonSource) return;
 
-  // 1) Export a real CombatLuaStudent (cross_attn_lr_gru, gru_rank=32) to a temp .lua bundle via sim.combat_train.export_lua
+  // 1) Load the committed combat_lua_weights.lua bundle directly (decoupled from in-flight next-rev Python training)
   const root = await mkdtemp(join(tmpdir(), 'dst-combat-lua-'));
   let weightsSource = null;
   let exportedMeta = null;
   try {
-    const weightsPath = join(root, 'combat_lua_weights.lua');
-    try {
-      const pyMeta = execFileSync(process.execPath, [join(project, 'scripts/map-python.mjs'), '-c', `
-import json, sys, torch
-from sim.combat_train.lua_student import CombatLuaStudent
-from sim.combat_train.export_lua import export_student_to_lua
-torch.manual_seed(7)
-m = CombatLuaStudent(arch_variant='cross_attn_lr_gru', gru_rank=32)
-meta = export_student_to_lua(m, sys.argv[1], policy_hz=15)
-print(json.dumps(meta))
-`, weightsPath], { cwd: project, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-      exportedMeta = JSON.parse(pyMeta.trim());
-      weightsSource = readFileSync(weightsPath, 'utf8');
-    } catch (err) {
-      if (!/No module named|python|ENOENT/i.test(String(err.stderr ?? err.message))) throw err;
-    }
+    weightsSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_weights.lua'), 'utf8');
+    const shaM = weightsSource.match(/weights_sha256\s*=\s*"([0-9a-fA-F]{64})"/);
+    const archM = weightsSource.match(/arch_variant\s*=\s*"([^"]+)"/);
+    const obsM = weightsSource.match(/obs_schema_hash\s*=\s*"(0x[0-9a-fA-F]+)"/);
+    const engM = weightsSource.match(/engine_fingerprint\s*=\s*"(0x[0-9a-fA-F]+)"/);
+    exportedMeta = {
+      weights_sha256: shaM?.[1]?.toLowerCase() ?? null,
+      arch_variant: archM?.[1] ?? null,
+      obs_schema_hash: obsM?.[1]?.toLowerCase() ?? '0xe083e85c872fc41c',
+      engine_fingerprint: engM?.[1]?.toLowerCase() ?? '0x6cb3fee76282b657',
+    };
 
     const runtimeSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8');
 
@@ -4217,7 +4212,7 @@ TEST_RESULT = jsonenv.encode_compliant({
       assert.equal(okOut.prewarm.lua.obs_schema_hash, '0xe083e85c872fc41c');
       assert.equal(okOut.prewarm.lua.engine_fingerprint, '0x6cb3fee76282b657');
       assert.equal(okOut.prewarm.lua.weights_sha256, exportedMeta.weights_sha256);
-      assert.equal(okOut.prewarm.lua.arch_variant, 'cross_attn_lr_gru');
+      assert.equal(okOut.prewarm.lua.arch_variant, exportedMeta.arch_variant);
       assert.equal(okOut.armed.active, true);
       assert.ok(okOut.crl_period >= 0.060 && okOut.crl_period <= 0.063, `15 Hz Lua period must be 1.85*FRAMES (~0.0617s), got ${okOut.crl_period}`);
       assert.equal(okOut.http_act_calls, 0, 'combat_backend="lua" must make ZERO HTTP calls to :8769/act');
@@ -4781,7 +4776,7 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.23.0' },
+      lifecycle: 'in_game', adapter: { version: '0.24.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5010,7 +5005,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.23.0' },
+      lifecycle: 'in_game', adapter: { version: '0.24.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },

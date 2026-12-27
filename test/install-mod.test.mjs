@@ -27,6 +27,11 @@ async function fixture(t, platform) {
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'control.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_lua_runtime.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_lua_weights.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ag_lua_runtime.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ag_lua_weights.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'map_unet_client.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'map_unet_surface.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'map_unet_caves.lua'), 'return {}\n');
   await writeFile(join(contents, 'data', 'databundles', 'scripts.zip'), 'fixture');
   await writeFile(settingsPath, originalSettings);
   await writeFile(join(destination, 'obsolete.lua'), 'old mod file');
@@ -50,6 +55,11 @@ for (const platform of ['win32', 'darwin']) {
       join('scripts', 'dst_mcp', 'control.lua'),
       join('scripts', 'dst_mcp', 'combat_lua_runtime.lua'),
       join('scripts', 'dst_mcp', 'combat_lua_weights.lua'),
+      join('scripts', 'dst_mcp', 'ag_lua_runtime.lua'),
+      join('scripts', 'dst_mcp', 'ag_lua_weights.lua'),
+      join('scripts', 'dst_mcp', 'map_unet_client.lua'),
+      join('scripts', 'dst_mcp', 'map_unet_surface.lua'),
+      join('scripts', 'dst_mcp', 'map_unet_caves.lua'),
     ]) {
       const installed = join(f.destination, relative);
       const info = await lstat(installed);

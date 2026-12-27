@@ -369,11 +369,13 @@ function frontierFingerprint(frontiers) {
 }
 
 export class MapPredictorClient {
-  constructor({ baseUrl = process.env.DST_MAP_PREDICTOR_URL ?? DEFAULT_URL, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch, now = () => Date.now() } = {}) {
+  constructor({ baseUrl = process.env.DST_MAP_PREDICTOR_URL ?? DEFAULT_URL, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch, now = () => Date.now(), luaPredictFn = null, canUseLuaFn = null } = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
     this.now = now;
+    this.luaPredictFn = typeof luaPredictFn === 'function' ? luaPredictFn : null;
+    this.canUseLuaFn = typeof canUseLuaFn === 'function' ? canUseLuaFn : null;
     this.tileMap = new RevealedTileMap();
     this.cache = new Map();
     this.seqBySlot = new Map();
@@ -407,7 +409,22 @@ export class MapPredictorClient {
     return entry.prediction;
   }
 
-  async predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false }) {
+  async predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, backend = 'auto' }) {
+    if (!['auto', 'lua', 'http'].includes(backend)) {
+      throw new Error(`Unsupported MapUNet backend: ${backend}; use "auto", "lua", or "http".`);
+    }
+    if (backend === 'lua') {
+      if (renderPng) {
+        throw new Error('render_png requires backend="http" (127.0.0.1:8768) because PNG rendering runs in Python.');
+      }
+      if (!this.luaPredictFn) {
+        throw new Error('In-client pure-Lua MapUNet is not wired in this MapPredictorClient instance.');
+      }
+      return await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+    }
+    if (backend === 'auto' && !renderPng && this.luaPredictFn && (!this.canUseLuaFn || this.canUseLuaFn(shard))) {
+      return await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+    }
     const exported = this.tileMap.exportForWorld(worldKey);
     const body = {
       shard,
