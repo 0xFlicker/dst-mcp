@@ -1271,7 +1271,7 @@ T.HAZARD_PREFAB_TABLE = {
     sacred_chest = {15, 1.2, false, false, false},
 }
 
-local function create_encoder_impl(env)
+local function create_encoder_impl(env, opts)
     local floor = env.math.floor
     local sqrt = env.math.sqrt
     local cos = env.math.cos
@@ -1546,6 +1546,7 @@ local function create_encoder_impl(env)
         loot_guids = {},
         loot_prefabs = {},
         loot_kinds = {},
+        live_glowberry_guard = (opts and opts.live_glowberry_guard == true) or false,
     }
 
     function H.fill_rays(p, px, pz, solid_obs, web_zones, lights, on_web, always_lit)
@@ -1696,7 +1697,7 @@ local function create_encoder_impl(env)
                 local recipe = H.norm_str(rpc.recipe)
 
                 if name == "UseItemFromInvTile" and act == "EAT" and T.GLOWBERRY_PREFABS[ipref] then
-                    st.pending_glow_eat_until_t = t + 1.5
+                    st.pending_glow_eat_until_t = t + 2.0
                     st.pending_glow_is_full = (ipref == "wormlight")
                 elseif name == "RightClick" and act == "TOSS" then
                     local tx = rpc.x ~= nil and tonumber_fn(rpc.x) or px
@@ -2683,7 +2684,12 @@ local function create_encoder_impl(env)
             local carried_needs_fuel = has_lantern_carried and lantern_pct < 0.995
             if can_item and bulb_cnt > 0 and (carried_needs_fuel or near_lit_gl_needs_fuel) then vmask[13] = 1 end
 
-            if can_item and glow_cnt > 0 then vmask[14] = 1 end
+            local glow_ok = can_item and glow_cnt > 0
+            if glow_ok and E.live_glowberry_guard then
+                local need_mobile_light = (not in_light) or (hands == "lantern") or (hands == "torch") or (mode_id == 3)
+                glow_ok = needs_light and (st.glow_rem <= 22.0) and (t > st.pending_glow_eat_until_t) and need_mobile_light
+            end
+            if glow_ok then vmask[14] = 1 end
             if can_item and heal_allowed and hp < 148.0 and quick_heal_cnt > 0 then vmask[15] = 1 end
             if can_item and heal_allowed and hp < 148.0 and slow_heal_cnt > 0 then vmask[16] = 1 end
             if can_inst and allow_panflute and panflute_uses > 0 then
@@ -2747,15 +2753,23 @@ local function create_encoder_impl(env)
         }
     end
 
+    local function mark_pending_glow_eat(t_now, is_full)
+        local st = E.st
+        local tn = tonumber_fn(t_now) or (st.prev_t or 0.0)
+        st.pending_glow_eat_until_t = max(st.pending_glow_eat_until_t or -99.0, tn + 2.0)
+        if is_full ~= nil then st.pending_glow_is_full = is_full == true end
+    end
+
     return {
         reset = reset_state,
         observe_rpcs = observe_rpcs,
+        mark_pending_glow_eat = mark_pending_glow_eat,
         extract_frame = extract_frame,
     }
 end
 
-function M.create_encoder(G)
-    return create_encoder_impl(resolve_env(G))
+function M.create_encoder(G, opts)
+    return create_encoder_impl(resolve_env(G), opts)
 end
 
 -- ---------------------------------------------------------------------------
@@ -2765,7 +2779,8 @@ end
 function M.create_engine(spec, G, opts)
     local env = resolve_env(G)
     local policy = M.load(spec, env.G, opts)
-    local encoder = create_encoder_impl(env)
+    local encoder = create_encoder_impl(env, opts)
+    local live_glow_guard = (opts and opts.live_glowberry_guard == true) or false
     local cos = env.math.cos
     local sin = env.math.sin
     local tau = 2.0 * env.math.pi
@@ -2803,6 +2818,9 @@ function M.create_engine(spec, G, opts)
 
         local move_dir, verb = policy.step(res.obs, res.move_mask, res.verb_mask)
         if not res.alive then move_dir, verb = 0, 0 end
+        if live_glow_guard and verb == 13 then
+            encoder.mark_pending_glow_eat(t_cur, false)
+        end
 
         local mdx, mdz = 0.0, 0.0
         if move_dir >= 1 and move_dir <= 16 then

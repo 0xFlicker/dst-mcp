@@ -5763,3 +5763,221 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.lw_reason, 'left_world');
   assert.equal(out.mole_active, true, 'P1-4: mole dst_attack must route cleanly to combat_rl');
 });
+
+test('#459: modmain combat_rl live glowberry guard prevents stack spam in ground-lantern light and detects active wormlight_light_lesser', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const out = runLuaSandbox(jsonSource, `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock = 100.0
+local postinit, exchange_tick, crl_task = nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local sent_rpcs, sent_frames = {}, {}
+local function noop() end
+
+local function make_item(guid, prefab, pct, stack)
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        replica = {
+            inventoryitem = {
+                classified = {
+                    percentused = {value = function() return math.floor((pct or 1) * 100) end},
+                    perish = {value = function() return math.floor((pct or 1) * 62) end},
+                },
+            },
+            stackable = stack and {StackSize = function() return stack end, MaxSize = function() return 40 end, IsFull = function() return false end} or nil,
+        },
+    }
+end
+
+local it_hambat = make_item(301, "hambat", 0.9)
+local it_lantern = make_item(302, "lantern", 0.8)
+local it_glow = make_item(303, "wormlight_lesser", 0.9, 20)
+local eq_hands = it_hambat
+local is_in_light = true
+local wormlight_radius = 0.0
+
+local player
+local wormlight_ent = {
+    GUID = 399, prefab = "wormlight_light_lesser",
+    IsValid = function() return wormlight_radius > 0.0 end,
+    HasTag = function(_, tg) return tg == "FX" end,
+    entity = {IsVisible = function() return true end, GetParent = function() return player end},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end},
+    Light = {IsEnabled = function() return wormlight_radius > 0.0 end, GetRadius = function() return wormlight_radius end},
+}
+local spider = {
+    GUID = 5001, prefab = "spider",
+    IsValid = function() return true end,
+    HasTag = function(_, tg) return tg == "hostile" or tg == "monster" or tg == "_combat" end,
+    entity = {IsVisible = function() return true end},
+    GetPhysicsRadius = function() return 0.5 end,
+    Transform = {GetWorldPosition = function() return 4, 0, 0 end, GetRotation = function() return 180 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    replica = {combat = {GetTarget = function() return player end}},
+}
+player = {
+    GUID = 1001, prefab = "wilson",
+    IsValid = function() return true end,
+    HasTag = function() return false end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetPhysicsRadius = function() return 0.5 end,
+    IsInLight = function() return is_in_light end,
+    LightWatcher = {IsInLight = function() return is_in_light end, GetLightValue = function() return is_in_light and 0.9 or 0.0 end},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    GetDisplayName = function() return "Wilson" end,
+    HUD = {name = "HUD"},
+    children = {[wormlight_ent] = true},
+    components = {
+        playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop, RemoteStopWalking = noop, GetPlatformRelativePosition = function(_, x, z) return nil, x, z end},
+        playeractionpicker = {SortActionList = function(_, a) return a or {} end, GetLeftClickActions = function() return {} end, GetRightClickActions = function() return {} end},
+        skilltreeupdater = {IsActivated = function() return false end, GetActivatedSkills = function() return {} end},
+    },
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        sanity = {GetCurrent = function() return 150 end, Max = function() return 200 end, GetPercent = function() return 0.75 end},
+        combat = {CanTarget = function() return true end},
+        builder = {KnowsRecipe = function() return false end, CanBuild = function() return false end, CanLearn = function() return false end, IsBuildBuffered = function() return false end, HasIngredients = function() return false end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {
+            GetNumSlots = function() return 15 end, IsFull = function() return false end, GetActiveItem = function() return nil end,
+            GetEquips = function() return {hands = eq_hands} end,
+            GetEquippedItem = function(_, slot) return slot == "hands" and eq_hands or nil end,
+            GetItems = function() return {it_hambat, it_lantern, it_glow} end,
+        },
+    },
+}
+local world_ents = {player, spider, wormlight_ent}
+
+local G = {
+    json = jsonenv,
+    pairs = pairs, ipairs = ipairs, next = next, type = type, tostring = tostring, tonumber = tonumber,
+    pcall = pcall, error = error, math = math, table = table, string = string, select = select, rawget = rawget,
+    print = noop, GetStaticTime = function() return clock end, GetTimeRealSeconds = function() return clock end,
+    GetTime = function() return clock end, walltime = function() return clock end, FRAMES = 1/30,
+    require = function(n) if n == "screens/redux/scrapbookdata" then return {} end return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end end,
+    TheNet = {IsDedicated = function() return false end, GetIsClient = function() return true end, GetSessionIdentifier = function() return "s-glow" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
+    ThePlayer = player,
+    Ents = {[1001] = player, [5001] = spider, [399] = wormlight_ent},
+    EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"},
+    RPC = {DirectWalking = 1, StopWalking = 2, UseItemFromInvTile = 7},
+    ACTIONS = {EAT = {code = 25}},
+    AllRecipes = {},
+    TheInput = {OnControl = noop, OnMouseButton = noop, OnRawKey = noop},
+    TheWorld = {
+        HasTag = function(_, tg) return tg == "cave" end,
+        state = {cycles = 1, time = 0.5, phase = "night", season = "autumn", isfullmoon = false},
+        Map = {IsPassableAtPoint = function() return true end},
+    },
+    TheSim = {
+        FindEntities = function(_, cx, cy, cz, r)
+            local out = {}
+            for _, e in ipairs(world_ents) do
+                if e:IsValid() then
+                    local ex, _, ez = e.Transform:GetWorldPosition()
+                    if (ex - cx)^2 + (ez - cz)^2 <= r * r then out[#out + 1] = e end
+                end
+            end
+            return out
+        end,
+        QueryServer = function(_, url, cb, _, body)
+            if url:find(":8766/exchange") then
+                last_exchange_obs = jsonenv.decode(body); exchange_cb = cb
+            elseif url:find(":8769/act") then
+                sent_frames[#sent_frames + 1] = jsonenv.decode(body)
+                -- Malicious/buggy policy requesting verb=13 (EAT_GLOWBERRY) EVERY single tick!
+                cb(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 13}), true, 200)
+            end
+        end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    SendRPCToServer = function(code, a1, a2)
+        if code == 7 and a1 == 25 then
+            sent_rpcs[#sent_rpcs + 1] = a2 and a2.prefab or "unknown"
+        end
+    end,
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif math.abs(period - 0.1) < 0.01 then
+                if crl_task == nil then crl_task = "watchdog" else crl_task = fn end
+            end
+            return {Cancel = noop}
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+local modenv
+modenv = {
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        assert(load(src, "@" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+-- Arm combat_rl in caves (clear_hostiles)
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "glow-guard"},
+}), true, 200)
+
+-- 1) Standing in ground-lantern light with hambat -> 5 ticks of verb=13 MUST send 0 EAT RPCs!
+for _ = 1, 5 do clock = clock + 0.1; crl_task() end
+local eats_in_ground_light = #sent_rpcs
+
+-- 2) Step into darkness -> verb=13 sends 1 EAT RPC, then 0.5s later (during 2.0s cooldown) sends 0 more!
+is_in_light = false
+clock = clock + 0.1; crl_task()
+local eats_after_first_dark = #sent_rpcs
+clock = clock + 0.5; crl_task()
+local eats_during_cd = #sent_rpcs
+
+-- 3) Active wormlight_light_lesser (radius=2.5 -> glow_rem=50.0s > 22s) -> frame emits glow_rem=50.0 AND past 2.0s cd sends 0 EAT RPCs!
+wormlight_radius = 2.5
+clock = clock + 3.0; crl_task()
+local detected_glow_rem = sent_frames[#sent_frames].p.glow_rem
+local eats_while_glowing = #sent_rpcs
+
+-- 4) Glow fades to radius=0.8 (glow_rem=16.0s <= 22s) & Wilson holds lantern in light -> verb=13 cleanly sends 1 EAT RPC!
+wormlight_radius = 0.8
+is_in_light = true
+eq_hands = it_lantern
+clock = clock + 3.0; crl_task()
+local faded_glow_rem = sent_frames[#sent_frames].p.glow_rem
+local eats_after_fade_lantern = #sent_rpcs
+
+TEST_RESULT = jsonenv.encode_compliant({
+    eats_in_ground_light = eats_in_ground_light,
+    eats_after_first_dark = eats_after_first_dark,
+    eats_during_cd = eats_during_cd,
+    detected_glow_rem = detected_glow_rem,
+    eats_while_glowing = eats_while_glowing,
+    faded_glow_rem = faded_glow_rem,
+    eats_after_fade_lantern = eats_after_fade_lantern,
+})
+`);
+
+  assert.equal(out.eats_in_ground_light, 0, '#459: Standing hands-free in ground-lantern light must send 0 glowberry EAT RPCs');
+  assert.equal(out.eats_after_first_dark, 1, '#459: Darkness with no glowberry buff must allow 1 EAT RPC');
+  assert.equal(out.eats_during_cd, 1, '#459: 2.0s cooldown must prevent double-eating before inventory confirms');
+  assert.equal(out.detected_glow_rem, 50, '#459: build_combat_frame must detect active wormlight_light_lesser radius -> glow_rem=50s');
+  assert.equal(out.eats_while_glowing, 1, '#459: Active glowberry light (>22s) must block EAT_GLOWBERRY even past 2.0s cooldown');
+  assert.equal(out.faded_glow_rem, 16, '#459: Faded wormlight_light_lesser radius=0.8 must report glow_rem=16s');
+  assert.equal(out.eats_after_fade_lantern, 2, '#459: Holding lantern with glow_rem<=22s must cleanly permit 1 fresh glowberry eat');
+});

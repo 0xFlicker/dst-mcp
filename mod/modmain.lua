@@ -5548,9 +5548,32 @@ do
                 rl_policy.move_hold_req_id = rl_policy.req_id
             end
         elseif verb == 9 and not busy and not player:HasTag("attack") and not active_item and t >= (rl_policy.verb_cd[9] or 0) then
-            local it = rl_find_inv_item(player, "wormlight_lesser", false, false)
+            local glow_rem_now = 0.0
+            local function check_wl(e)
+                if not (e and e:IsValid() and e.prefab) then return end
+                local dur, max_r
+                if e.prefab == "wormlight_light_lesser" then dur, max_r = 60.0, 3.0
+                elseif e.prefab == "wormlight_light" then dur, max_r = 240.0, 3.0
+                elseif e.prefab == "wormlight_light_greater" then dur, max_r = 480.0, 4.5
+                else return end
+                local par = e.entity and e.entity.GetParent and e.entity:GetParent() or nil
+                if par ~= nil and par ~= player then return end
+                local lr = read_light_radius(e.Light)
+                if lr > 0.05 then
+                    local rem = dur * math.min(1.0, lr / max_r)
+                    if rem > glow_rem_now then glow_rem_now = rem end
+                end
+            end
+            if player.wormlight then check_wl(player.wormlight) end
+            if player.children then for ch in pairs(player.children) do check_wl(ch) end end
+            for _, e in ipairs(G.TheSim and G.TheSim:FindEntities(px, 0, pz, 4) or {}) do check_wl(e) end
+            local in_light_now = (player.IsInLight and player:IsInLight() == true)
+                or (player.LightWatcher and player.LightWatcher.IsInLight and player.LightWatcher:IsInLight() == true)
+            local hands_pf = hands and hands.prefab or nil
+            local hands_free_lit = in_light_now and hands_pf ~= "lantern" and hands_pf ~= "torch"
+            local it = (glow_rem_now <= 22.0 and not hands_free_lit) and rl_find_inv_item(player, "wormlight_lesser", false, false) or nil
             if it and G.ACTIONS.EAT then
-                rl_verb_ready(9, 0.45)
+                rl_verb_ready(9, 2.0)
                 rl_commit_non_loco(false)
                 G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
                 rl_policy.move_hold_req_id = rl_policy.req_id
@@ -6325,6 +6348,38 @@ do
     local combat_quick_heals = {trailmix = 4, butterflymuffin = 3, blue_cap = 2, butterflywings = 1}
     local combat_meat_heals = {perogies = 3, meat_dried = 2, smallmeat_dried = 1}
     local combat_glow_foods = {wormlight_lesser = 2, wormlight = 1}
+    local combat_wormlight_fx = {
+        wormlight_light_lesser = {dur = 60.0, max_r = 3.0},
+        wormlight_light = {dur = 240.0, max_r = 3.0},
+        wormlight_light_greater = {dur = 480.0, max_r = 4.5},
+    }
+    local function detect_player_glow_rem(player, px, pz, nearby_ents)
+        local best_rem = 0.0
+        local function check_ent(e)
+            if not (e and e:IsValid() and e.prefab) then return end
+            local info = combat_wormlight_fx[e.prefab]
+            if not info then return end
+            local par = e.entity and e.entity.GetParent and e.entity:GetParent() or nil
+            if par ~= nil and par ~= player then return end
+            if par == nil and e.Transform then
+                local ex, _, ez = e.Transform:GetWorldPosition()
+                if ((ex - px)^2 + (ez - pz)^2) > 4.0 then return end
+            end
+            local lr = read_light_radius(e.Light)
+            if lr > 0.05 then
+                local rem = info.dur * math.min(1.0, lr / info.max_r)
+                if rem > best_rem then best_rem = rem end
+            end
+        end
+        if player.wormlight then check_ent(player.wormlight) end
+        if player.children then
+            for ch in pairs(player.children) do check_ent(ch) end
+        end
+        if nearby_ents then
+            for _, e in ipairs(nearby_ents) do check_ent(e) end
+        end
+        return best_rem
+    end
     local combat_meat_prefabs = {
         meat = true, cookedmeat = true, meat_dried = true,
         smallmeat = true, cookedsmallmeat = true, smallmeat_dried = true,
@@ -7126,6 +7181,7 @@ do
         local ground_torches, dropped_gear = {}, {}
         local seen_live_mobs, seen_loot_ids, cur_ground_ids = {}, {}, {}
         local nearby_ents = G.TheSim:FindEntities(px, 0, pz, 34)
+        eqs.glow_rem = detect_player_glow_rem(player, px, pz, nearby_ents)
 
         -- P0-2: Correlate frog theft strictly with recent inventory loss (never blanket-tag arbitrary 12u ground items!).
         combat_rl.recent_inv_losses = combat_rl.recent_inv_losses or {}
@@ -7722,6 +7778,7 @@ do
             coldness = r2(cold_val), in_cold_chill = cold_val > 0,
             in_light = is_in_light, lit = is_in_light,
             light_val = r2(lval), lval = r2(lval),
+            glow_rem = (eqs.glow_rem and eqs.glow_rem > 0) and r2(eqs.glow_rem) or nil,
             fire_dmg = is_fire_dmg, on_road = is_on_road, on_web = is_on_web,
             carrying_meat = iv.carrying_meat,
             head_slurper = head_slurper, slurper_head = head_slurper,
@@ -7994,7 +8051,7 @@ do
                 .. (w_err and (" (" .. w_err .. ")") or "")
             return nil, combat_rl.lua_error
         end
-        local ok_e, eng = pcall(combat_rl.lua_mod.create_engine, spec, G)
+        local ok_e, eng = pcall(combat_rl.lua_mod.create_engine, spec, G, {live_glowberry_guard = true})
         if not ok_e or type(eng) ~= "table" or type(eng.step_frame) ~= "function" then
             combat_rl.lua_error = "combat_lua engine load failed: " .. tostring(eng)
             return nil, combat_rl.lua_error
@@ -8999,10 +9056,19 @@ do
                 end
             end
         elseif verb == 13 and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[13] or 0) then
-            -- EAT_GLOWBERRY
-            local it = combat_find_inv_best(player, combat_glow_foods, false, 0.20)
+            -- EAT_GLOWBERRY: hard live guard against stack spam (never eat in daylight, while already glowing >22s,
+            -- or while hands-free in stationary ground-lantern / ambient light outside evade_and_escape).
+            local ws = world_state()
+            local needs_light = (ws.shard == "caves") or (ws.phase == "night" and not ws.isfullmoon)
+            local glow_rem_now = detect_player_glow_rem(player, px, pz, G.TheSim and G.TheSim:FindEntities(px, 0, pz, 4) or nil)
+            local in_light_now = (player.IsInLight and player:IsInLight() == true)
+                or (player.LightWatcher and player.LightWatcher.IsInLight and player.LightWatcher:IsInLight() == true)
+            local hands_pf = hands and hands.prefab or nil
+            local hands_free_lit = in_light_now and hands_pf ~= "lantern" and hands_pf ~= "torch" and combat_rl.mode ~= "evade_and_escape"
+            local it = (needs_light and glow_rem_now <= 22.0 and not hands_free_lit)
+                and combat_find_inv_best(player, combat_glow_foods, false, 0.20) or nil
             if it and G.ACTIONS.EAT then
-                crl_verb_ready(13, 0.45)
+                crl_verb_ready(13, 2.0)
                 crl_commit_non_loco(false)
                 G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
                 combat_rl.move_hold_req_id = combat_rl.req_id

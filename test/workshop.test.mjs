@@ -1293,6 +1293,64 @@ do
     assert(mo.get_state().witnessed == nil, "#449 Case 8: Dead beefalo must NOT falsely mark poi_beefalo witnessed")
 end
 
+-- #459: Live glowberry spam guard in combat_lua_runtime.lua (with live_glowberry_guard=true)
+-- while preserving 1:1 sim verb_mask parity when live_glowberry_guard is omitted!
+do
+    local rt_mod = assert(load(WS_COMBAT_RT, "@combat-rt-glow", "t", env))()
+    local enc_live = rt_mod.create_encoder(G, {live_glowberry_guard = true})
+    local enc_sim = rt_mod.create_encoder(G)
+
+    local function glow_frame(t, opts)
+        return {
+            sim_t = t, lc = "in_game",
+            world = {shard = opts.shard or "caves", phase = opts.phase or "night", full_moon = false},
+            goal = {mode = opts.mode or "clear_hostiles"},
+            p = {
+                x = 0, z = 0, hp = 150, hun = 150, san = 150,
+                in_light = opts.in_light,
+                glow_rem = opts.glow_rem,
+                hands = opts.hands or "hambat", hands_pct = 1.0,
+                inv = {glow_cnt = opts.glow_cnt or 20, free_slots = 5},
+            },
+            mobs = {}, hazards = {}, loot = {},
+        }
+    end
+
+    -- (a) Caves + standing hands-free in ground-lantern light with hambat + 20 wormlight_lesser -> MASKED (0)!
+    local r_lit = enc_live.extract_frame(glow_frame(1.0, {shard = "caves", in_light = true, hands = "hambat", glow_cnt = 20}))
+    assert(r_lit.verb_mask[14] == 0, "#459(a): Standing in ground-lantern light with weapon must mask EAT_GLOWBERRY = 0")
+    -- Sim-parity encoder (default opts=nil) still keeps exact sim verb_mask[14] = 1!
+    local r_sim = enc_sim.extract_frame(glow_frame(1.0, {shard = "caves", in_light = true, hands = "hambat", glow_cnt = 20}))
+    assert(r_sim.verb_mask[14] == 1, "#459(sim): Default encoder must preserve exact sim verb_mask[14] parity")
+
+    -- (a2) Surface daytime -> MASKED (0) even if in_light=false!
+    local r_day = enc_live.extract_frame(glow_frame(1.1, {shard = "surface", phase = "day", in_light = false, hands = "hambat", glow_cnt = 20}))
+    assert(r_day.verb_mask[14] == 0, "#459(a2): Surface daytime must mask EAT_GLOWBERRY = 0")
+
+    -- (b) Caves darkness with glow_rem=0 -> ALLOWED (1); after pending eat RPC -> MASKED (0) before inv decrements;
+    -- after inv decrements 20->19 (glow_rem=60s) -> STILL MASKED (0) while glow_rem > 22s!
+    local r_dark = enc_live.extract_frame(glow_frame(2.0, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 20}))
+    assert(r_dark.verb_mask[14] == 1, "#459(b): Darkness with glow_rem=0 must permit 1 EAT_GLOWBERRY")
+    enc_live.observe_rpcs({{rpc = "UseItemFromInvTile", action = "EAT", item = {prefab = "wormlight_lesser"}}}, 2.0, 0, 0, false)
+    local r_pend = enc_live.extract_frame(glow_frame(2.2, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 20}))
+    assert(r_pend.verb_mask[14] == 0, "#459(b): Pending glowberry eat RPC must mask EAT_GLOWBERRY = 0 (no stack spam!)")
+    local r_conf = enc_live.extract_frame(glow_frame(2.6, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 19}))
+    assert(r_conf.verb_mask[14] == 0, "#459(b): Confirmed glowberry eat (glow_rem=60s) must mask EAT_GLOWBERRY = 0")
+    local r_still = enc_live.extract_frame(glow_frame(25.0, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 19}))
+    assert(r_still.verb_mask[14] == 0, "#459(b): While glow_rem (~37.6s) > 22s must keep EAT_GLOWBERRY = 0")
+
+    -- (c) Once glow_rem fades <= 22s, holding a lantern/torch OR darkness OR evade_and_escape cleanly permits 1 eat!
+    local r_hold_lan = enc_live.extract_frame(glow_frame(45.0, {shard = "caves", in_light = true, hands = "lantern", glow_cnt = 19}))
+    assert(r_hold_lan.verb_mask[14] == 1, "#459(c): Holding lantern in caves with glow_rem <= 22s must permit 1 EAT_GLOWBERRY")
+    local r_evade = enc_live.extract_frame(glow_frame(45.1, {shard = "caves", in_light = true, hands = "hambat", mode = "evade_and_escape", glow_cnt = 19}))
+    assert(r_evade.verb_mask[14] == 1, "#459(c): evade_and_escape in caves with glow_rem <= 22s must permit 1 EAT_GLOWBERRY")
+
+    -- (b2) Fresh encoder with pre-existing client glowberry light (p.glow_rem = 45s) -> MASKED (0) on tick 1!
+    local enc_pre = rt_mod.create_encoder(G, {live_glowberry_guard = true})
+    local r_pre = enc_pre.extract_frame(glow_frame(1.0, {shard = "caves", in_light = false, hands = "hambat", glow_rem = 45.0, glow_cnt = 20}))
+    assert(r_pre.verb_mask[14] == 0, "#459(b2): Pre-existing glowberry light (glow_rem=45s) must mask EAT_GLOWBERRY = 0")
+end
+
 TEST_WORKSHOP_SANDBOX_OK = true
 `;
 
