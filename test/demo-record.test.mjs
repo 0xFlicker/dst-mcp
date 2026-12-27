@@ -8,7 +8,7 @@ import { unzipSync } from 'fflate';
 import fengari from 'fengari';
 import { GameBridge } from '../src/bridge.mjs';
 import { gameContents } from '../scripts/paths.mjs';
-import { verifyPolicyHealth, verifyArenaSession, verifyShutdownOutcome, restoreArenaSave, detectGuardianKillOrChest, readExpectedSimLocks, checkInferenceProgress } from '../scripts/run-rl-arena.mjs';
+import { verifyPolicyHealth, verifyArenaSession, verifyShutdownOutcome, restoreArenaSave, detectGuardianKillOrChest, readExpectedSimLocks, readExpectedAgLuaWeightsSha256, checkInferenceProgress } from '../scripts/run-rl-arena.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -391,7 +391,12 @@ test('GameBridge.setRlPolicy validates backend/port/hz, requires connected sessi
   assert.equal(luaOn.active, true);
   assert.equal(luaOn.backend, 'lua');
   assert.equal(luaOn.hz, 15);
-  bridge.setRlPolicy({ active: false });
+  // P1-2: stale expected_session on active=false MUST reject without disarming or mutating active session!
+  assert.throws(() => bridge.setRlPolicy({ active: false, backend: 'rl', hz: 10, expected_session: 'stale-s0' }), /session changed/i);
+  assert.equal(bridge.snapshot().rl_policy.active, true);
+  assert.equal(bridge.snapshot().rl_policy.backend, 'lua');
+  assert.equal(bridge.snapshot().rl_policy.hz, 15);
+  bridge.setRlPolicy({ active: false, expected_session: 's1' });
   const on = bridge.setRlPolicy({ active: true, backend: 'rl', port: 8768, hz: 12 });
   assert.equal(on.active, true);
   assert.equal(on.backend, 'rl');
@@ -573,7 +578,7 @@ local G = {
         components = {},
         AddComponent = function(self, name) self.components[name] = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop} end,
         DoStaticPeriodicTask = function(_, period, fn)
-            if period == 0.1 and not rl_task and tick then
+            if period > 0.04 and period < 0.21 and not rl_task and tick then
                 rl_task = fn
                 rl_cancelled = false
                 return {Cancel = function() rl_cancelled = true; rl_task = nil end}
@@ -1028,7 +1033,7 @@ local G = {
         components = {},
         AddComponent = function(self, name) self.components[name] = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop} end,
         DoStaticPeriodicTask = function(_, period, fn)
-            if period == 0.1 and tick then
+            if period > 0.04 and period < 0.21 and tick then
                 rl_task = fn
                 return {Cancel = function() if rl_task == fn then rl_task = nil end end}
             elseif period == 0.25 then
@@ -1452,6 +1457,8 @@ test('run-rl-arena helpers verify policy identity, arena session, shutdown save,
   assert.equal(pOk.lastSteps, 10);
   assert.equal(checkInferenceProgress({ policyExited: false, health: { episode_steps: 10 }, lastSteps: 10, lastProgressMs: 3000, nowMs: 13500 }).ok, false);
 
+  const agWeightsSha = readExpectedAgLuaWeightsSha256();
+  assert.match(agWeightsSha, /^[0-9a-f]{64}$/);
   assert.equal(verifyShutdownOutcome({ exitCode: 0, timedOut: false, shutdownResult: { saved: true, shards: { Master: { saved: true }, Caves: { saved: true } } } }).ok, true);
   assert.equal(verifyShutdownOutcome({ exitCode: null, timedOut: true, shutdownResult: null }).ok, false);
   assert.equal(verifyShutdownOutcome({ exitCode: 0, timedOut: false, shutdownResult: { saved: false, shards: { Master: { saved: true }, Caves: { saved: false } } } }).ok, false);
@@ -1518,6 +1525,7 @@ local sent_rpcs = {}
 local postinit = nil
 local current_shard_cave = true
 local world_id_val = "world-ag-map-0240"
+local current_screen_name = "HUD"
 local function noop() end
 
 local hambat_item = {GUID = 501, prefab = "hambat", IsValid = function() return true end, HasTag = function() return false end, replica = {inventoryitem = {classified = {perish = {value = function() return 55 end}}}}}
@@ -1549,13 +1557,14 @@ G = {
     pairs = pairs, ipairs = ipairs, print = function() end,
     math = math, table = table, string = string, tostring = tostring, type = type,
     rawget = rawget, rawset = rawset, coroutine = coroutine, collectgarbage = collectgarbage,
+    package = {loaded = {}},
     load = load, loadstring = load,
     json = jsonenv,
     GetStaticTime = function() return clock end,
     GetTimeRealSeconds = function() return clock end,
     walltime = function() real_clock = real_clock + 0.0005; return real_clock end,
     OnNetworkDisconnect = function() end,
-    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end, overlayroot = {AddChild = function(_, c) return c end}},
+    TheFrontEnd = {GetActiveScreen = function() return {name = current_screen_name} end, overlayroot = {AddChild = function(_, c) return c end}},
     require = function(path)
         if path == "screens/redux/scrapbookdata" then return assert(load(DST_SCRAPBOOK_SOURCE))() end
         return function() return {SetHAnchor = noop, SetVAnchor = noop, SetScaleMode = noop, SetPosition = noop, SetClickable = noop, SetColour = noop, SetString = noop} end
@@ -1633,7 +1642,16 @@ G.ThePlayer = {
     LightWatcher = {IsInLight = function() return true end, GetLightValue = function() return 0.9 end},
     IsInLight = function() return true end,
     components = {
-        playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, locomotor = nil, IsControlPressed = function() return false end},
+        playercontroller = {
+            IsBusy = function() return false end,
+            IsEnabled = function() return true end,
+            locomotor = nil,
+            IsControlPressed = function() return false end,
+            ClearActionHold = noop,
+            RemoteStopAllControls = noop,
+            RemoteStopWalking = noop,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+        },
         playeractionpicker = {
             GetLeftClickActions = function() return {} end,
             GetRightClickActions = function() return {} end,
@@ -1708,37 +1726,68 @@ end
 assert(has_ag_lua and has_map_lua, "Adapter 0.24.0 must advertise ag_lua and map_lua")
 assert(ob1.observation.rl_policy.lua.ready == true, "AG pure-Lua engine must pre-warm ready")
 assert(ob1.observation.rl_policy.lua.policy_hz == 15, "AG pure-Lua policy_hz must be 15")
-assert(rl_task ~= nil and math.abs(rl_period - 1/15) < 0.002, "AG pure-Lua must schedule 15 Hz task")
+assert(rl_task ~= nil and rl_period >= 0.060 and rl_period <= 0.063, "P1-1: AG 15 Hz pure-Lua must use exact 1.85*FRAMES cadence, got " .. tostring(rl_period))
 
 -- 2. Step 5 synchronous AG pure-Lua ticks: ZERO external HTTP calls, step increments, rtt recorded!
 for i = 1, 5 do
     clock = clock + (1 / 15)
     rl_task()
 end
-local ob2 = do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
+-- P1-1: UI pause (PauseScreen) pauses rl_tick cleanly without advancing step!
+current_screen_name = "PauseScreen"
+clock = clock + (1 / 15)
+rl_task()
+current_screen_name = "HUD"
+local ob2 = do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-1"}})
 assert(#external_http_urls == 0, "AG pure-Lua must make ZERO external HTTP calls")
-assert(ob2.observation.rl_policy.step == 5, "AG pure-Lua must record 5 executed steps")
+assert(ob2.observation.rl_policy.step == 5, "AG pure-Lua must record 5 executed steps (paused tick skipped)")
 assert(ob2.observation.rl_policy.rtt.samples == 5, "AG pure-Lua must record 5 RTT samples")
 assert(#sent_rpcs >= 1, "AG pure-Lua must dispatch native RPCs")
 
+-- P1-1: dst_stop cleanly stops active rl_policy; world change also revokes active rl_policy!
+do_exchange({command = {id = "stop-ag-1", verb = "stop", args = {}}})
+assert(rl_task == nil, "P1-1: dst_stop must stop active rl_policy")
+do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
+do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-world"}})
+assert(rl_task ~= nil, "Re-arming AG pure-Lua must schedule task")
+local saved_world = G.TheWorld
+G.TheWorld = {state = saved_world.state, HasTag = saved_world.HasTag, Map = saved_world.Map, GroundCreep = saved_world.GroundCreep, GroundTiles = saved_world.GroundTiles}
+rl_task()
+assert(rl_task == nil, "P1-1: world instance change must revoke active rl_policy")
+local ob_wrev = do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
+assert(ob_wrev.observation.rl_policy.revoked_reason == "world_or_player_changed", "Expected world_or_player_changed revoke reason")
+G.TheWorld = saved_world
+
+-- P1-2: deterministic local error inside rl_execute surfaces and revokes rl_policy (never silently swallowed!)
+do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-err"}})
+assert(rl_task ~= nil, "Re-arming AG pure-Lua before error test must schedule task")
+local saved_rpc = G.SendRPCToServer
+G.SendRPCToServer = function() error("injected_rpc_fault") end
+rl_task()
+G.SendRPCToServer = saved_rpc
+assert(rl_task == nil, "P1-2: deterministic rl_execute error must revoke active rl_policy")
+local ob_erev = do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
+assert(type(ob_erev.observation.rl_policy.revoked_reason) == "string"
+    and ob_erev.observation.rl_policy.revoked_reason:find("ag_lua_execute_failed", 1, true) ~= nil,
+    "P1-2: expected ag_lua_execute_failed revoke reason, got " .. tostring(ob_erev.observation.rl_policy.revoked_reason))
+
 -- 3. Pure-Lua MobileUNet-64 sliced query on Caves shard (ZERO HTTP :8768!)
-do_exchange({
-    map_predict_query = {
-        id = "mp-caves-1",
-        shard = "caves",
-        player = {x = 0, z = 0},
-        frontiers = {{x = 16, z = 0, heading_x = 1, heading_z = 0}, {x = -16, z = 0, heading_x = -1, heading_z = 0}},
-        targets = {"poi_ancient_guardian", "biome_mud"},
-        top_k = 3,
-    },
-})
+local caves_query = {
+    id = "mp-caves-1",
+    shard = "caves",
+    player = {x = 0, z = 0},
+    frontiers = {{x = 16, z = 0, heading_x = 1, heading_z = 0}, {x = -16, z = 0, heading_x = -1, heading_z = 0}},
+    targets = {"poi_ancient_guardian", "biome_mud"},
+    top_k = 3,
+}
+do_exchange({map_predict_query = caves_query})
 local ticks_run = 0
 local map_res = nil
 for i = 1, 800 do
     frame_tick()
     ticks_run = i
     if (i % 40) == 0 or i == 800 then
-        local obm = do_exchange({})
+        local obm = do_exchange({map_predict_query = caves_query})
         if obm.observation.map_predict_result ~= nil then
             map_res = obm.observation.map_predict_result
             break
@@ -1751,14 +1800,29 @@ assert(map_res.shard == "caves" and map_res.backend == "lua", "Expected caves lu
 assert(map_res.predictions and map_res.predictions.poi_ancient_guardian and map_res.predictions.biome_mud, "Expected requested predictions")
 assert(#external_http_urls == 0, "Pure-Lua MapUNet must make ZERO HTTP :8768 calls")
 
--- 4. Next exchange after ack clears map_predict_result; switching shard to surface unloads caves shard!
+-- 4. Next exchange after ack clears map_predict_result; P1-3 abandoned query cancels cleanly!
 local ob_after_ack = do_exchange({})
 assert(ob_after_ack.observation.map_predict_result == nil, "Acked map_predict_result must not re-send")
 assert(ob_after_ack.observation.map_unet.loaded_shard == "caves", "Caves shard should stay loaded while in caves")
+do_exchange({map_predict_query = {id = "mp-abandoned", shard = "caves", targets = {"biome_mud"}, top_k = 2}})
+frame_tick()
+do_exchange({}) -- bridge stops sending map_predict_query after timeout -> client must abandon cleanly!
+local ob_aband = do_exchange({})
+assert(ob_aband.observation.map_unet.running == false and ob_aband.observation.map_predict_result == nil, "P1-3: omitted map_predict_query must abandon active sliced job cleanly")
+
+-- 5. Switching shard to surface unloads caves shard (including defensive package.loaded clear); P1-3 OnNetworkDisconnect also unloads & clears map_unet!
+G.package.loaded["dst_mcp/map_unet_caves"] = true
 current_shard_cave = false
 world_id_val = "world-surface-0240"
 local ob_surf = do_exchange({})
 assert(ob_surf.observation.map_unet.loaded_shard == nil, "Switching shard caves -> surface must eagerly unload caves bundle")
+assert(G.package.loaded["dst_mcp/map_unet_caves"] == nil, "P2: unload_active_shard must clear package.loaded entry")
+-- Reload surface shard via quick query start then trigger OnNetworkDisconnect
+do_exchange({map_predict_query = {id = "mp-disc-1", shard = "surface", targets = {"poi_pigking"}, top_k = 2}})
+frame_tick()
+G.OnNetworkDisconnect("E_CONNECTION_LOST", true, false)
+local ob_disc = do_exchange({})
+assert(ob_disc.observation.map_unet.loaded_shard == nil and ob_disc.observation.map_unet.running == false and ob_disc.observation.map_unet.revealed_tiles == 0, "P1-3: OnNetworkDisconnect must cancel, unload, and reset map_unet")
 
 TEST_ADAPTER_0240_OK = true
 `;

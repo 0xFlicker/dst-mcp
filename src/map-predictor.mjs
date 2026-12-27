@@ -409,22 +409,40 @@ export class MapPredictorClient {
     return entry.prediction;
   }
 
-  async predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, backend = 'auto' }) {
+  predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, backend = 'auto' }) {
     if (!['auto', 'lua', 'http'].includes(backend)) {
-      throw new Error(`Unsupported MapUNet backend: ${backend}; use "auto", "lua", or "http".`);
+      return Promise.reject(new Error(`Unsupported MapUNet backend: ${backend}; use "auto", "lua", or "http".`));
     }
     if (backend === 'lua') {
       if (renderPng) {
-        throw new Error('render_png requires backend="http" (127.0.0.1:8768) because PNG rendering runs in Python.');
+        return Promise.reject(new Error('render_png requires backend="http" (127.0.0.1:8768) because PNG rendering runs in Python.'));
       }
       if (!this.luaPredictFn) {
-        throw new Error('In-client pure-Lua MapUNet is not wired in this MapPredictorClient instance.');
+        return Promise.reject(new Error('In-client pure-Lua MapUNet is not wired in this MapPredictorClient instance.'));
       }
-      return await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+      return Promise.resolve().then(() => this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK }));
     }
     if (backend === 'auto' && !renderPng && this.luaPredictFn && (!this.canUseLuaFn || this.canUseLuaFn(shard))) {
-      return await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+      return this._predictLuaWithHttpFallback({ worldKey, shard, player, frontiers, targets, topK, renderPng });
     }
+    return this._predictHttp({ worldKey, shard, player, frontiers, targets, topK, renderPng });
+  }
+
+  async _predictLuaWithHttpFallback({ worldKey, shard, player, frontiers, targets, topK, renderPng }) {
+    try {
+      return await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+    } catch (luaErr) {
+      // Under backend="auto", gracefully fall back to loopback HTTP :8768 if available;
+      // if HTTP is also unavailable, surface the primary Lua error cleanly.
+      try {
+        return await this._predictHttp({ worldKey, shard, player, frontiers, targets, topK, renderPng });
+      } catch {
+        throw luaErr;
+      }
+    }
+  }
+
+  async _predictHttp({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false }) {
     const exported = this.tileMap.exportForWorld(worldKey);
     const body = {
       shard,

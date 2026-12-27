@@ -104,6 +104,7 @@ G.OnNetworkDisconnect = function(...)
     viewer.close("disconnected")
     if rl_policy.stop then pcall(rl_policy.stop, "disconnected") end
     if combat_rl.stop then pcall(combat_rl.stop, "disconnected") end
+    if map_unet.disconnect then pcall(map_unet.disconnect) end
     combat_rl.ambush_armed = false
     if demo_rec.flush then pcall(demo_rec.flush, true) end
     return on_network_disconnect(...)
@@ -3252,6 +3253,9 @@ local combat_api = {
         if crl_was_active and combat_rl.stop then
             pcall(combat_rl.stop, reason or "cancelled")
         end
+        if rl_policy.active and rl_policy.stop then
+            pcall(rl_policy.stop, reason or "cancelled")
+        end
         if active then
             local res_payload = e and combat_result(e, status == "cancelled" and "cancelled" or "fault")
                 or (crl_was_active and crl_job_id == active.id and combat_rl.last_receipt or nil)
@@ -4010,6 +4014,7 @@ local function execute(command)
             return
         end
         combat:cancel("Stopped by agent", "cancelled", false)
+        if rl_policy.stop then pcall(rl_policy.stop, "stopped_by_agent") end
         if combat_rl.stop then pcall(combat_rl.stop, "stopped_by_agent") end
         combat_rl.ambush_armed = false
         emergency_light = nil
@@ -5787,10 +5792,18 @@ do
     end
     local function rl_tick()
         if not rl_policy.active then return end
+        if (rl_policy.world and G.TheWorld ~= rl_policy.world) or (rl_policy.player and G.ThePlayer ~= rl_policy.player) then
+            rl_policy.revoke("world_or_player_changed")
+            return
+        end
         local lc = lifecycle()
         if lc ~= "in_game" then
+            rl_policy.revoke(lc == "ghost" and "player_died" or "left_world")
+            return
+        end
+        if (combat and combat.paused) or (combat_api and combat_api.paused and combat_api.paused()) then
             if rl_policy.last_move ~= 0 or rl_policy.pursuing then
-                rl_policy.last_move, rl_policy.pursuing, rl_policy.pending_toss = 0, false, nil
+                rl_release_movement(false)
             end
             return
         end
@@ -5837,7 +5850,12 @@ do
                 rl_policy.last_ok_at = now()
             end
             rl_policy.last_applied = my_id
-            pcall(rl_execute, resp, my_id)
+            local ok_ex, ex_err = pcall(rl_execute, resp, my_id)
+            if not ok_ex then
+                local exec_msg = "ag_lua_execute_failed: " .. tostring(ex_err)
+                report_error(exec_msg)
+                rl_policy.revoke(exec_msg)
+            end
             return
         end
         local ok, payload = pcall(json.encode_compliant, frame)
@@ -5881,7 +5899,12 @@ do
                 rl_policy.last_ok_at = reply_t
             end
             rl_policy.last_applied = my_id
-            pcall(rl_execute, resp, my_id)
+            local ok_ex, ex_err = pcall(rl_execute, resp, my_id)
+            if not ok_ex then
+                local exec_msg = "rl_policy_execute_failed: " .. tostring(ex_err)
+                report_error(exec_msg)
+                rl_policy.revoke(exec_msg)
+            end
         end, "POST", payload)
     end
     function rl_policy.stop(reason)
@@ -5890,6 +5913,8 @@ do
         rl_policy.gen = (rl_policy.gen or 0) + 1
         rl_policy.active = false
         rl_policy.activation_id = nil
+        rl_policy.world = nil
+        rl_policy.player = nil
         rl_policy.inflight_count = 0
         rl_policy.fail_streak = 0
         rl_policy.refuel_completed_req_id = nil
@@ -5959,6 +5984,8 @@ do
             rl_policy.url = target_url
             rl_policy.hz = want_hz
             rl_policy.activation_id = want_act_id
+            rl_policy.world = G.TheWorld
+            rl_policy.player = G.ThePlayer
             rl_policy.revoked_activation_id = nil
             rl_policy.revoked_reason = nil
             rl_policy.inflight_count = 0
@@ -5991,8 +6018,18 @@ do
             install_rpc_hook()
             if rl_policy.task then rl_policy.task:Cancel(); rl_policy.task = nil end
             if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
-                rl_policy.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / want_hz, function()
-                    pcall(rl_tick)
+                local frames = G.FRAMES or (1 / 30)
+                local tick_period
+                if want_hz == 15 then tick_period = 1.85 * frames
+                elseif want_hz == 10 then tick_period = 2.85 * frames
+                else tick_period = math.max(frames, (1 / want_hz) - 0.005) end
+                rl_policy.task = G.TheGlobalInstance:DoStaticPeriodicTask(tick_period, function()
+                    local ok_t, err_t = pcall(rl_tick)
+                    if not ok_t then
+                        local msg = "rl_policy_tick_failed: " .. tostring(err_t)
+                        report_error(msg)
+                        rl_policy.revoke(msg)
+                    end
                 end)
             end
         end
@@ -6127,6 +6164,21 @@ do
                 map_unet.completed_result = {id = map_unet.active_id, error = tostring(reason or "MapUNet request cancelled")}
                 map_unet.active_id = nil
             end
+        end
+        function map_unet.abandon()
+            if map_unet.client and map_unet.client.cancel then pcall(map_unet.client.cancel) end
+            map_unet.active_id = nil
+        end
+        function map_unet.disconnect()
+            if map_unet.client then
+                if map_unet.client.cancel then pcall(map_unet.client.cancel) end
+                if map_unet.client.unload then pcall(map_unet.client.unload) end
+                if map_unet.client.reset then pcall(map_unet.client.reset, nil, nil) end
+            end
+            map_unet.active_id = nil
+            map_unet.completed_result = nil
+            map_unet.sent_result_id = nil
+            map_unet.last_completed_id = nil
         end
         function map_unet.status()
             if map_unet.client and map_unet.client.status then
@@ -9725,6 +9777,8 @@ local function exchange()
         catalog.watch = response.recipe_watch or {}
         if type(response.map_predict_query) == "table" and map_unet.accept_query then
             pcall(map_unet.accept_query, response.map_predict_query)
+        elseif map_unet.active_id ~= nil and map_unet.abandon then
+            pcall(map_unet.abandon)
         end
         if type(response.poi_watch) == "table" then
             local watch_list, watch_set = {}, {}
@@ -9838,7 +9892,9 @@ AddGamePostInit(function()
         if map_unet.active_id ~= nil then
             if lifecycle() ~= "in_game" then
                 if map_unet.cancel then pcall(map_unet.cancel, "left_in_game") end
-            elseif not combat_rl.active and not rl_policy.active and map_unet.tick then
+            elseif not combat_rl.active and not rl_policy.active
+                and not ((combat and combat.paused) or (combat_api and combat_api.paused and combat_api.paused()))
+                and map_unet.tick then
                 pcall(map_unet.tick, 1.2)
             end
         end

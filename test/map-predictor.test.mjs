@@ -850,12 +850,43 @@ test('dst_predict_map routes default auto/lua queries to in-client pure-Lua MapU
     assert.equal(httpRes.isError, undefined);
     assert.equal(httpCalls.length, 2);
 
-    // 4. Session change rejects any in-flight Lua map_predict_query cleanly
+    // 4. Session change rejects any in-flight Lua map_predict_query cleanly (explicit backend='lua' fails fast)
     const abortedPromise = client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], backend: 'lua' } });
     await new Promise(r => setImmediate(r));
     bridge.exchange({ session: 's-map-2', seq: 1, lifecycle: 'in_game', observation: baseObs, results: [] });
     const abortedRes = await abortedPromise;
     assert.equal(abortedRes.isError, true);
+
+    // 5. P1-4: observation.map_unet.error disables Lua routing in canUseLuaMapPredict so backend='auto' falls back to HTTP
+    bridge.exchange({
+      session: 's-map-2',
+      seq: 2,
+      lifecycle: 'in_game',
+      observation: { ...baseObs, map_unet: { ready: false, error: 'map_unet_surface.lua failed to load' } },
+      results: [],
+    });
+    assert.equal(bridge.canUseLuaMapPredict('surface'), false);
+    const errAutoRes = await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'] } });
+    assert.equal(errAutoRes.isError, undefined);
+    assert.equal(errAutoRes.structuredContent.backend, 'http');
+    assert.equal(httpCalls.length, 3);
+
+    // 6. P1-4: runtime Lua failure under backend='auto' also falls back cleanly to HTTP :8768
+    bridge.exchange({ session: 's-map-2', seq: 3, lifecycle: 'in_game', observation: baseObs, results: [] });
+    const runtimeAutoPromise = client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'] } });
+    await new Promise(r => setImmediate(r));
+    const exFail = bridge.exchange({ session: 's-map-2', seq: 4, lifecycle: 'in_game', observation: baseObs, results: [] });
+    bridge.exchange({
+      session: 's-map-2',
+      seq: 5,
+      lifecycle: 'in_game',
+      observation: { ...baseObs, map_predict_result: { id: exFail.map_predict_query.id, error: 'transient_lua_err' } },
+      results: [],
+    });
+    const runtimeAutoRes = await runtimeAutoPromise;
+    assert.equal(runtimeAutoRes.isError, undefined);
+    assert.equal(runtimeAutoRes.structuredContent.backend, 'http');
+    assert.equal(httpCalls.length, 4);
   } finally {
     await client.close();
     await server.close();

@@ -101,7 +101,7 @@ export class GameBridge {
     if (!shard || this.observation.world?.shard !== shard) return false;
     const caps = this.observation.adapter?.capabilities;
     if (!Array.isArray(caps) || !caps.includes('map_lua')) return false;
-    if (this.observation.map_unet?.disabled === true) return false;
+    if (this.observation.map_unet?.error) return false;
     return true;
   }
 
@@ -325,11 +325,11 @@ export class GameBridge {
     const defaultHz = resolvedBackend === 'lua' ? 15 : 10;
     const cleanHz = Math.min(20, Math.max(5, Math.round(hz ?? defaultHz)));
     const url = `http://127.0.0.1:${cleanPort}/act`;
+    if (expected_session && expected_session !== this.session) {
+      throw new Error(`The client session changed before ${active ? 'arming' : 'disarming'} RL policy.`);
+    }
     if (active) {
       const state = this.snapshot();
-      if (expected_session && expected_session !== this.session) {
-        throw new Error('The client session changed before arming RL policy.');
-      }
       if (!state.connected || !this.session || state.lifecycle !== 'in_game'
         || this.observation.observation_failed || this.observation.player?.health?.current === 0) {
         throw new Error('Arming RL policy requires a connected, living in-game session.');

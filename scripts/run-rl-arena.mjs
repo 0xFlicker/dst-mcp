@@ -42,6 +42,15 @@ export function readExpectedSimLocks(repoRoot = process.cwd()) {
   };
 }
 
+export function readExpectedAgLuaWeightsSha256(repoRoot = process.cwd()) {
+  const weightsPath = resolve(repoRoot, 'mod/scripts/dst_mcp/ag_lua_weights.lua');
+  if (!existsSync(weightsPath)) throw new Error(`Missing AG pure-Lua weights bundle: ${weightsPath}`);
+  const src = readFileSync(weightsPath, 'utf8');
+  const m = src.match(/weights_sha256\s*=\s*"([0-9a-fA-F]{64})"/);
+  if (!m) throw new Error(`Could not parse weights_sha256 from ${weightsPath}`);
+  return m[1].toLowerCase();
+}
+
 export function verifyPolicyHealth(
   health,
   {
@@ -673,6 +682,10 @@ async function runCli() {
       }
       if (String(agLua.engine_fingerprint ?? '').toLowerCase() !== expectedEngineFingerprint.toLowerCase()) {
         throw new Error(`In-client AG engine_fingerprint mismatch: got ${agLua.engine_fingerprint}, expected ${expectedEngineFingerprint}.`);
+      }
+      const expectedWeightsSha = readExpectedAgLuaWeightsSha256(root);
+      if (String(agLua.weights_sha256 ?? '').toLowerCase() !== expectedWeightsSha) {
+        throw new Error(`In-client AG weights_sha256 mismatch: got ${agLua.weights_sha256 ?? 'none'}, expected ${expectedWeightsSha}; reinstall mod and restart DST.`);
       }
       console.log(`[rl-arena] In-client AG Lua verified: sha256=${String(agLua.weights_sha256 ?? '').slice(0, 12)} load_ms=${agLua.load_ms} fp=${agLua.engine_fingerprint}`);
     }

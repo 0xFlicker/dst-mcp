@@ -93,7 +93,7 @@ export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expected
   if (typeof health.engine_fingerprint !== 'string' || !hex64Pattern.test(health.engine_fingerprint)) {
     throw new Error('Combat RL policy server health response is missing a valid engine_fingerprint.');
   }
-  const expected = expectedHashes ?? await readExpectedLuaCombatHashes();
+  const expected = expectedHashes ?? await readExpectedCombatHashes();
   if (expected?.obs_schema_hash && health.obs_schema_hash.toLowerCase() !== expected.obs_schema_hash.toLowerCase()) {
     throw new Error(`Combat RL policy server obs_schema_hash (${health.obs_schema_hash}) differs from workspace (${expected.obs_schema_hash}); restart combat:serve.`);
   }

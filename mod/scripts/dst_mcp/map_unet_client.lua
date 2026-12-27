@@ -84,6 +84,7 @@ local function resolve_env(G)
         pcall = getg("pcall"),
         error = getg("error"),
         require = getg("require"),
+        package = getg("package"),
         collectgarbage = getg("collectgarbage"),
     }
 end
@@ -512,6 +513,7 @@ local function score_target_channel(
             work[cell] = 0.0
             any_fog[cell] = false
         end
+        if maybe_yield and (cell % 1024) == 0 then maybe_yield() end
     end
     if maybe_yield then maybe_yield() end
 
@@ -1102,8 +1104,15 @@ function M.new(G, opts)
         st.active_job = nil
         st.active_net = nil
         st.active_shard = nil
-        if old_shard and (st.load_shard_fn or st.modimport_fn) then
-            clear_bundle_global("DST_MCP_MapUNet_" .. old_shard)
+        if old_shard then
+            if st.load_shard_fn or st.modimport_fn then
+                clear_bundle_global("DST_MCP_MapUNet_" .. old_shard)
+            end
+            local e = st.env
+            local pkg = e.package
+            if e.type(pkg) == "table" and e.type(pkg.loaded) == "table" and e.pcall and e.rawset then
+                e.pcall(e.rawset, pkg.loaded, "dst_mcp/map_unet_" .. old_shard, nil)
+            end
         end
         if st.env.collectgarbage and st.env.pcall then
             st.env.pcall(st.env.collectgarbage, "collect")
@@ -1476,14 +1485,16 @@ function M.new(G, opts)
             local inv_64 = 1.0 / 64.0
             local sc = st.scratch
 
-            net.zero_input()
             local fv = sc.fog_valid_cnt
             local fc = sc.fog_cell_cnt
             local ccx = sc.cell_cx
             local ccy = sc.cell_cy
             local min_y, max_y = py_off, py_off + height - 1
             local min_x, max_x = px_off, px_off + width - 1
+            local row_in_stride = gsz * in_ch
             for gy = 0, gsz - 1 do
+                local zbase = gy * row_in_stride
+                for zi = 1, row_in_stride do buf_in[zbase + zi] = 0.0 end
                 local y0 = gy * 8; if y0 < min_y then y0 = min_y end
                 local y1 = gy * 8 + 7; if y1 > max_y then y1 = max_y end
                 local ny = (y1 >= y0) and (y1 - y0 + 1) or 0
@@ -1511,6 +1522,7 @@ function M.new(G, opts)
                         ccx[cell] = 0.0
                     end
                 end
+                if (gy % 4) == 3 then maybe_yield() end
             end
             maybe_yield()
 
