@@ -160,11 +160,13 @@ class CombatRewardConfig:
     craft_cancel_pen: float = 0.05       # Aborting an in-progress craft voluntarily with zero item gain
     lantern_toggle_pen: float = 0.015    # Tiny friction against rapid DROP_LANTERN <-> PICKUP_LANTERN oscillation
     torch_toggle_pen: float = 0.025      # Friction against rapid TOSS_TORCH <-> PICKUP_TORCH thrashing (#147/#149)
+    weapon_torch_toggle_pen: float = 0.0 # Anti-thrash penalty for daytime EQUIP_TORCH & rapid torch<->weapon loops (#443/#444)
     escape_progress_coef: float = 0.02   # Bounded escape bearing progress in EVADE_AND_ESCAPE
     beefalo_split_m1_bonus: float = 3.0  # One-shot HWM: 1 beefalo targeting + >=1 non-targeting (#186)
     beefalo_split_m2_bonus: float = 5.0  # One-shot HWM: 1 targeting & partner >=28u away or out of 32u obs (#186)
     beefalo_split_m3_bonus: float = 6.0  # One-shot HWM: clean melee hit on isolated chasing beefalo (#186)
     clean_first_kill_bonus: float = 5.0  # One-shot HWM: first kill in multi-mob fight with <=2 hits taken (#186)
+    multi_mob_kill_bonus: float = 0.0    # Bounded per-kill focus-fire bonus in multi-mob fights (capped <=6 kills/ep, #444)
     rust_reward_weight: float = 0.75     # Balanced with kiting/low-hit shaping (prevents face-tank dominance)
 
     def validate(self) -> None:
@@ -176,13 +178,19 @@ class CombatRewardConfig:
             raise ValueError("wall_push_pen, stall_pen, unengaged_stall_pen, and light_weapon_atk_pen must be >= 0")
         if self.unequip_melee_pen < 0.0 or self.redundant_swap_pen < 0.0 or self.dark_step_pen < 0.0:
             raise ValueError("unequip_melee_pen, redundant_swap_pen, and dark_step_pen must be >= 0")
-        if self.bystander_attack_pen < 0.0 or self.hazard_stay_pen < 0.0 or self.torch_toggle_pen < 0.0:
-            raise ValueError("bystander_attack_pen, hazard_stay_pen, and torch_toggle_pen must be >= 0")
+        if (
+            self.bystander_attack_pen < 0.0
+            or self.hazard_stay_pen < 0.0
+            or self.torch_toggle_pen < 0.0
+            or self.weapon_torch_toggle_pen < 0.0
+        ):
+            raise ValueError("bystander_attack_pen, hazard_stay_pen, torch_toggle_pen, and weapon_torch_toggle_pen must be >= 0")
         if (
             self.beefalo_split_m1_bonus < 0.0
             or self.beefalo_split_m2_bonus < 0.0
             or self.beefalo_split_m3_bonus < 0.0
             or self.clean_first_kill_bonus < 0.0
+            or self.multi_mob_kill_bonus < 0.0
         ):
             raise ValueError("HWM milestone bonuses must be >= 0")
         if self.craft_cancel_pen < 0.0 or self.lantern_toggle_pen < 0.0:
@@ -251,21 +259,74 @@ class HwmMilestoneTracker:
         self.step_in_ep = np.zeros((self.num_envs,), dtype=np.int32)
         self.init_mob_cnt = np.zeros((self.num_envs,), dtype=np.int32)
         self.hits_taken_ep = np.zeros((self.num_envs,), dtype=np.int32)
+        self.kills_paid_ep = np.zeros((self.num_envs,), dtype=np.int32)
         self.seen_multi_beefalo = np.zeros((self.num_envs,), dtype=bool)
         self.paid_m1 = np.zeros((self.num_envs,), dtype=bool)
         self.paid_m2 = np.zeros((self.num_envs,), dtype=bool)
         self.paid_m3 = np.zeros((self.num_envs,), dtype=bool)
         self.paid_first_kill = np.zeros((self.num_envs,), dtype=bool)
+        # Rapid torch<->weapon toggle thrash tracker (0=none, 1=EQUIP_TORCH, 2=TOSS_TORCH, 3=PICKUP_TORCH, 4=EQUIP_BEST_WEAPON)
+        self.last_toggle_kind = np.zeros((self.num_envs,), dtype=np.int8)
+        self.last_toggle_step = np.full((self.num_envs,), -1000, dtype=np.int32)
 
     def reset_env(self, idx: int) -> None:
         self.step_in_ep[idx] = 0
         self.init_mob_cnt[idx] = 0
         self.hits_taken_ep[idx] = 0
+        self.kills_paid_ep[idx] = 0
         self.seen_multi_beefalo[idx] = False
         self.paid_m1[idx] = False
         self.paid_m2[idx] = False
         self.paid_m3[idx] = False
         self.paid_first_kill[idx] = False
+        self.last_toggle_kind[idx] = 0
+        self.last_toggle_step[idx] = -1000
+
+    def _apply_toggle_pen(
+        self,
+        out_row: np.ndarray,
+        verbs_t: Optional[np.ndarray],
+        pre_obs_t: np.ndarray,
+        is_done_t: np.ndarray,
+        cfg: CombatRewardConfig,
+    ) -> None:
+        """Penalize rapid torch<->weapon & toss<->pickup reversals while keeping legitimate night toss->weapon free."""
+        if cfg.weapon_torch_toggle_pen <= 0.0 or verbs_t is None:
+            return
+        is_toggle = (~is_done_t) & (
+            (verbs_t == V_EQUIP_TORCH)
+            | (verbs_t == V_TOSS_TORCH)
+            | (verbs_t == V_PICKUP_TORCH)
+            | (verbs_t == V_EQUIP_BEST_WEAPON)
+        )
+        idxs = np.flatnonzero(is_toggle)
+        if idxs.size == 0:
+            return
+        pen = float(cfg.weapon_torch_toggle_pen)
+        for i in idxs:
+            v = int(verbs_t[i])
+            if v == V_EQUIP_TORCH:
+                cur_k = 1
+            elif v == V_TOSS_TORCH:
+                cur_k = 2
+            elif v == V_PICKUP_TORCH:
+                cur_k = 3
+            else:
+                cur_k = 4
+            prev_k = int(self.last_toggle_kind[i])
+            dt = int(self.step_in_ep[i] - self.last_toggle_step[i])
+            in_light = float(pre_obs_t[i, SELF_OFFSET + 16]) > 0.5
+            is_thrash = (
+                (prev_k == 1 and cur_k == 4 and dt <= 25)
+                or (prev_k == 4 and cur_k == 1 and dt <= 25 and in_light)
+                or (prev_k == 2 and cur_k == 3 and dt <= 38)
+                or (prev_k == 3 and cur_k == 2 and dt <= 38)
+                or (prev_k == 3 and cur_k == 4 and dt <= 25)
+            )
+            if is_thrash:
+                out_row[i] -= pen
+            self.last_toggle_kind[i] = cur_k
+            self.last_toggle_step[i] = self.step_in_ep[i]
 
     def step(
         self,
@@ -372,24 +433,36 @@ class HwmMilestoneTracker:
                     bonus[i] += float(cfg.beefalo_split_m3_bonus)
                     self.paid_m3[i] = True
 
-        # 2. Clean First-Kill HWM milestone on multi-mob non-escape episodes
-        if cfg.clean_first_kill_bonus > 0.0:
+        # 2. Clean First-Kill & Bounded Multi-Mob Focus-Fire Kill milestones on non-escape episodes
+        if cfg.clean_first_kill_bonus > 0.0 or cfg.multi_mob_kill_bonus > 0.0:
             not_escape = pre_obs[:, GOAL_OFFSET + GOAL_EVADE_AND_ESCAPE] < 0.5
             if step_kills_delta is not None:
-                kill_occurred = step_kills_delta.astype(np.int32) > 0
+                kills_n = np.maximum(0, step_kills_delta.astype(np.int32))
+                kill_occurred = kills_n > 0
             else:
                 kill_occurred = (post_cnt < pre_cnt) & (rust_rewards >= 0.45)
-            fk_cand = (
-                (~is_done)
-                & not_escape
-                & (~self.paid_first_kill)
-                & (self.init_mob_cnt >= 2)
-                & kill_occurred
-                & (self.hits_taken_ep <= 2)
-            )
-            if np.any(fk_cand):
-                bonus[fk_cand] += float(cfg.clean_first_kill_bonus)
-                self.paid_first_kill[fk_cand] = True
+                kills_n = kill_occurred.astype(np.int32)
+            if cfg.clean_first_kill_bonus > 0.0:
+                fk_cand = (
+                    (~is_done)
+                    & not_escape
+                    & (~self.paid_first_kill)
+                    & (self.init_mob_cnt >= 2)
+                    & kill_occurred
+                    & (self.hits_taken_ep <= 2)
+                )
+                if np.any(fk_cand):
+                    bonus[fk_cand] += float(cfg.clean_first_kill_bonus)
+                    self.paid_first_kill[fk_cand] = True
+            if cfg.multi_mob_kill_bonus > 0.0:
+                mm_cand = (~is_done) & not_escape & (self.init_mob_cnt >= 2) & kill_occurred & (self.kills_paid_ep < 6)
+                if np.any(mm_cand):
+                    pay_k = np.minimum(kills_n[mm_cand], 6 - self.kills_paid_ep[mm_cand])
+                    bonus[mm_cand] += float(cfg.multi_mob_kill_bonus) * pay_k.astype(np.float32)
+                    self.kills_paid_ep[mm_cand] += pay_k
+
+        # 3. Anti-thrash rapid torch<->weapon / toss<->pickup reversal guard
+        self._apply_toggle_pen(bonus, verbs, pre_obs, is_done, cfg)
 
         self.step_in_ep += 1
         done_idxs = np.flatnonzero(is_done)
@@ -431,6 +504,7 @@ class HwmMilestoneTracker:
         swing_pre_all = obs_seq[:T, :, SELF_OFFSET + 10] > 0.5
         swing_post_all = obs_seq[1:, :, SELF_OFFSET + 10] > 0.5
         fk_enabled = cfg.clean_first_kill_bonus > 0.0
+        mmk_enabled = cfg.multi_mob_kill_bonus > 0.0
 
         for t in range(T):
             pre_cnt = combat_cnt_all[t]
@@ -502,22 +576,45 @@ class HwmMilestoneTracker:
                                 out[t, i] += float(cfg.beefalo_split_m3_bonus)
                                 self.paid_m3[i] = True
 
-            if fk_enabled:
+            if fk_enabled or mmk_enabled:
                 if step_kills_delta is not None:
-                    kill_occurred = step_kills_delta[t].astype(np.int32) > 0
+                    kills_n = np.maximum(0, step_kills_delta[t].astype(np.int32))
+                    kill_occurred = kills_n > 0
                 else:
                     kill_occurred = (post_cnt < pre_cnt) & (rust_rewards[t] >= 0.45)
-                fk_cand = (
-                    (~is_done)
-                    & not_escape_all[t]
-                    & (~self.paid_first_kill)
-                    & (self.init_mob_cnt >= 2)
-                    & kill_occurred
-                    & (self.hits_taken_ep <= 2)
-                )
-                if np.any(fk_cand):
-                    out[t, fk_cand] += float(cfg.clean_first_kill_bonus)
-                    self.paid_first_kill[fk_cand] = True
+                    kills_n = kill_occurred.astype(np.int32)
+                if fk_enabled:
+                    fk_cand = (
+                        (~is_done)
+                        & not_escape_all[t]
+                        & (~self.paid_first_kill)
+                        & (self.init_mob_cnt >= 2)
+                        & kill_occurred
+                        & (self.hits_taken_ep <= 2)
+                    )
+                    if np.any(fk_cand):
+                        out[t, fk_cand] += float(cfg.clean_first_kill_bonus)
+                        self.paid_first_kill[fk_cand] = True
+                if mmk_enabled:
+                    mm_cand = (
+                        (~is_done)
+                        & not_escape_all[t]
+                        & (self.init_mob_cnt >= 2)
+                        & kill_occurred
+                        & (self.kills_paid_ep < 6)
+                    )
+                    if np.any(mm_cand):
+                        pay_k = np.minimum(kills_n[mm_cand], 6 - self.kills_paid_ep[mm_cand])
+                        out[t, mm_cand] += float(cfg.multi_mob_kill_bonus) * pay_k.astype(np.float32)
+                        self.kills_paid_ep[mm_cand] += pay_k
+
+            self._apply_toggle_pen(
+                out[t],
+                verbs[t] if verbs is not None else None,
+                obs_seq[t],
+                is_done,
+                cfg,
+            )
 
             self.step_in_ep += 1
             if np.any(is_done):
@@ -1076,6 +1173,11 @@ def _compute_combat_shaping_stateless(
         )
         rew -= torch_pen.astype(np.float32)
 
+    if cfg.weapon_torch_toggle_pen > 0.0:
+        in_daylight_wt = (pre_obs[:, SELF_OFFSET + 19] < 0.5) & (pre_obs[:, SELF_OFFSET + 16] > 0.5)
+        day_equip_torch = (~is_done) & (verbs == V_EQUIP_TORCH) & in_daylight_wt
+        rew -= np.where(day_equip_torch, cfg.weapon_torch_toggle_pen, 0.0).astype(np.float32)
+
     # 5. Clean escape progress along explicit flee bearing in EVADE_AND_ESCAPE
     if cfg.escape_progress_coef > 0.0:
         in_escape = (~is_done) & (pre_obs[:, GOAL_OFFSET + GOAL_EVADE_AND_ESCAPE] > 0.5) & (pre_obs[:, GOAL_OFFSET + 6] > 0.5)
@@ -1263,6 +1365,7 @@ class CurriculumScheduler:
     ticks_per_step: int = 3
     rtt_mean_ms: float = 210.0
     rtt_jitter_ms: float = 70.0
+    scenario_weight_mults: Optional[dict[int, float]] = None
     ema_win: dict[int, float] = field(default_factory=dict)
     ema_clean: dict[int, float] = field(default_factory=dict)
     scenario_weights: dict[str, float] = field(default_factory=dict)
@@ -1326,8 +1429,15 @@ class CurriculumScheduler:
                     for i in active_ids
                 }
 
-        # Re-normalize average weight to ~1.0 (in Stage 1 strictly within [min_weight, max_weight])
-        if self.current_stage == 1:
+        # Optional explicit per-scenario priority multipliers (e.g. focused surgical polish / downweighting excluded slices)
+        if self.scenario_weight_mults:
+            raw = {
+                i: max(1e-5, raw[i] * max(0.0, float(self.scenario_weight_mults.get(i, 1.0))))
+                for i in active_ids
+            }
+
+        # Re-normalize average weight to ~1.0 (in Stage 1 strictly within [min_weight, max_weight] when unmultiplied)
+        if self.current_stage == 1 and not self.scenario_weight_mults:
             self.scenario_weights = {
                 str(sid): round(max(self.min_weight, min(self.max_weight, raw[sid])), 4)
                 for sid in active_ids
@@ -1444,6 +1554,7 @@ def train_ppo(
     target_kl: float = 0.015,
     pfsp_sync_every: int = 10,
     pfsp_max_weight: float = 2.5,
+    scenario_weight_mults: Optional[dict[int, float]] = None,
     eval_every: int = 50,
     eval_seeds_per_tier: int = 80,
     ticks_per_step: int = 3,
@@ -1500,6 +1611,7 @@ def train_ppo(
         ticks_per_step=int(ticks_per_step),
         rtt_mean_ms=eff_train_rtt,
         rtt_jitter_ms=eff_train_jit,
+        scenario_weight_mults=dict(scenario_weight_mults) if scenario_weight_mults is not None else None,
     )
     ref_model: Optional[CombatActorCritic] = None
     start_update = 0

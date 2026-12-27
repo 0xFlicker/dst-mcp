@@ -1274,6 +1274,120 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
             places=3,
         )
 
+    def test_r5_v3_anti_thrash_focus_fire_and_weight_mults(self) -> None:
+        from sim.combat_train import (
+            V_EQUIP_BEST_WEAPON,
+            V_EQUIP_TORCH,
+            V_NONE,
+            V_PICKUP_TORCH,
+            V_TOSS_TORCH,
+        )
+        from sim.combat_train.ppo import compute_combat_shaping_batch
+
+        rcfg = CombatRewardConfig(
+            weapon_torch_toggle_pen=0.15,
+            torch_toggle_pen=0.12,
+            multi_mob_kill_bonus=3.5,
+            clean_first_kill_bonus=5.0,
+            rust_reward_weight=0.0,
+            step_penalty=0.0,
+            stall_pen=0.0,
+            unengaged_stall_pen=0.0,
+            overcraft_pen=0.0,
+            dark_unequip_pen=0.0,
+            dark_step_pen=0.0,
+            redundant_swap_pen=0.0,
+        )
+        rcfg.validate()
+        with self.assertRaises(ValueError):
+            CombatRewardConfig(weapon_torch_toggle_pen=-0.1).validate()
+        with self.assertRaises(ValueError):
+            CombatRewardConfig(multi_mob_kill_bonus=-1.0).validate()
+
+        # 4 envs, T=6 steps:
+        # env 0: daylight EQUIP_TORCH -> penalized (-0.15) + rapid EQUIP_BEST_WEAPON -> penalized (-0.15)
+        # env 1: legitimate night EQUIP_TORCH -> TOSS_TORCH -> EQUIP_BEST_WEAPON -> NO weapon_torch_toggle_pen!
+        # env 2: night thrash TOSS_TORCH -> PICKUP_TORCH -> TOSS_TORCH within 38 steps -> penalized both reversals!
+        # env 3: multi-mob (2 mobs) 7 kills -> pays multi_mob_kill_bonus capped at 6 kills + clean_first_kill once!
+        T, N = 6, 4
+        obs_seq = np.zeros((T + 1, N, OBS_DIM), dtype=np.float32)
+        obs_seq[:, :, SELF_OFFSET + 0] = 1.0
+        obs_seq[:, :, SELF_OFFSET + 16] = 1.0  # lit
+        # env 0: daylight (needs_light=0); envs 1 & 2: night (needs_light=1)
+        obs_seq[:, 1, SELF_OFFSET + 19] = 1.0
+        obs_seq[:, 2, SELF_OFFSET + 19] = 1.0
+        # env 3: 2 initial mobs
+        obs_seq[:, 3, MOB_OFFSET + 0] = 1.0
+        obs_seq[:, 3, MOB_OFFSET + 1] = 23.0
+        obs_seq[:, 3, MOB_OFFSET + MOB_FEAT_DIM + 0] = 1.0
+        obs_seq[:, 3, MOB_OFFSET + MOB_FEAT_DIM + 1] = 23.0
+
+        moves = np.zeros((T, N), dtype=np.uint8)
+        verbs = np.full((T, N), V_NONE, dtype=np.uint8)
+        verbs[0, 0] = V_EQUIP_TORCH        # daylight EQUIP_TORCH (-0.15)
+        verbs[1, 0] = V_EQUIP_BEST_WEAPON  # rapid EQUIP_TORCH -> EQUIP_BEST_WEAPON (-0.15)
+        verbs[0, 1] = V_EQUIP_TORCH        # night draw torch (0.0)
+        verbs[1, 1] = V_TOSS_TORCH         # night toss torch (-0.12 torch_toggle only)
+        verbs[2, 1] = V_EQUIP_BEST_WEAPON  # legitimate TOSS -> EQUIP_BEST_WEAPON (0.0!)
+        verbs[0, 2] = V_TOSS_TORCH         # (-0.12)
+        verbs[1, 2] = V_PICKUP_TORCH       # (-0.12 - 0.15 rapid toss->pickup!)
+        verbs[2, 2] = V_TOSS_TORCH         # (-0.12 - 0.15 rapid pickup->toss!)
+
+        kills_d = np.zeros((T, N), dtype=np.int32)
+        kills_d[0, 3] = 2  # +5.0 clean_first_kill + 2*3.5 = +12.0
+        kills_d[1, 3] = 5  # capped at 4 remaining kills (total 6): +4*3.5 = +14.0
+        kills_d[2, 3] = 1  # already hit cap 6 -> +0.0!
+
+        rust_r = np.zeros((T, N), dtype=np.float32)
+        dones = np.zeros((T, N), dtype=np.uint8)
+        empty_infos: list[list[dict[str, Any]]] = [[] for _ in range(T)]
+
+        # Step-by-step vs batch MUST be bit-identical!
+        hwm_s = HwmMilestoneTracker(N)
+        step_out = np.zeros((T, N), dtype=np.float32)
+        for t in range(T):
+            step_out[t] = compute_combat_shaping(
+                obs_seq[t],
+                obs_seq[t + 1],
+                moves[t],
+                verbs[t],
+                rust_r[t],
+                dones[t],
+                [],
+                rcfg,
+                hwm_tracker=hwm_s,
+                step_kills_delta=kills_d[t],
+            )
+        hwm_b = HwmMilestoneTracker(N)
+        batch_out = compute_combat_shaping_batch(
+            obs_seq, moves, verbs, rust_r, dones, empty_infos, rcfg, hwm_tracker=hwm_b, step_kills_delta=kills_d
+        )
+        self.assertTrue(np.allclose(step_out, batch_out, atol=1e-6))
+
+        self.assertAlmostEqual(float(batch_out[0, 0]), -0.15, places=5)
+        self.assertAlmostEqual(float(batch_out[1, 0]), -0.15, places=5)
+        self.assertAlmostEqual(float(batch_out[0, 1]), 0.0, places=5)
+        self.assertAlmostEqual(float(batch_out[1, 1]), -0.12, places=5)
+        self.assertAlmostEqual(float(batch_out[2, 1]), 0.0, places=5)
+        self.assertAlmostEqual(float(batch_out[1, 2]), -0.27, places=5)
+        self.assertAlmostEqual(float(batch_out[2, 2]), -0.27, places=5)
+        self.assertAlmostEqual(float(batch_out[0, 3]), 12.0, places=5)
+        self.assertAlmostEqual(float(batch_out[1, 3]), 14.0, places=5)
+        self.assertAlmostEqual(float(batch_out[2, 3]), 0.0, places=5)
+
+        # Verify CurriculumScheduler scenario_weight_mults boosts 9 targets & suppresses 77/78/79
+        sched = CurriculumScheduler(
+            mode="3",
+            max_weight=2.0,
+            scenario_weight_mults={7: 6.0, 43: 6.0, 75: 6.0, 77: 0.15, 78: 0.15, 79: 0.15},
+        )
+        w = sched.scenario_weights
+        self.assertGreater(w["7"], 5.0 * w["6"])
+        self.assertGreater(w["43"], 5.0 * w["42"])
+        self.assertGreater(w["75"], 5.0 * w["60"])
+        self.assertLess(w["77"], 0.20 * w["6"])
+        self.assertLess(w["79"], 0.20 * w["42"])
+
     def test_stall_light_weapon_shaping_hwm_and_unbury_verbs(self) -> None:
         rcfg = CombatRewardConfig()
         rcfg.validate()
