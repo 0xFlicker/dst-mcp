@@ -330,7 +330,7 @@ class TestCombatLuaStudent(unittest.TestCase):
         obs_p[:, HAZARD_OFFSET : HAZARD_OFFSET + MAX_HAZARDS * HAZARD_FEAT_DIM] = hazs[:, haz_perm, :].reshape(2, -1)
         obs_p[:, LOOT_OFFSET : LOOT_OFFSET + MAX_LOOT * LOOT_FEAT_DIM] = loots[:, loot_perm, :].reshape(2, -1)
 
-        for variant in ("deepsets_gru", "cross_attn_lr_gru"):
+        for variant in ("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"):
             model = CombatLuaStudent(arch_variant=variant).eval()
             for qat in (False, True):
                 model.set_fake_int8(qat)
@@ -351,7 +351,7 @@ class TestCombatLuaStudent(unittest.TestCase):
 
     def test_fake_int8_qat_forward_backward_and_sequence_resets(self) -> None:
         torch.manual_seed(7)
-        for variant in ("deepsets_gru", "cross_attn_lr_gru"):
+        for variant in ("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"):
             model = CombatLuaStudent(arch_variant=variant).train()
             model.set_fake_int8(True)
 
@@ -386,26 +386,29 @@ class TestCombatLuaStudent(unittest.TestCase):
 
     def test_checkpoint_save_load_and_schema_lock(self) -> None:
         torch.manual_seed(11)
-        student = CombatLuaStudent(arch_variant="cross_attn_lr_gru")
-        student.set_fake_int8(True)
-        with tempfile.TemporaryDirectory() as td:
-            ckpt = Path(td) / "student.pt"
-            save_lua_student_checkpoint(ckpt, student, metadata={"policy_hz": 15})
-            loaded, meta = load_lua_student_checkpoint(ckpt)
-            self.assertEqual(loaded.arch_variant, "cross_attn_lr_gru")
-            self.assertTrue(loaded.is_fake_int8())
-            self.assertEqual(meta["policy_hz"], 15)
-            obs = _make_sample_obs(1, seed=55)
-            with torch.no_grad():
-                m1, v1, _, _ = student.forward_step(obs)
-                m2, v2, _, _ = loaded.forward_step(obs)
-            self.assertLess(float((m1 - m2).abs().max()), 1e-6)
-            self.assertLess(float((v1 - v2).abs().max()), 1e-6)
+        for variant, exp_h in (("cross_attn_lr_gru", 128), ("self_attn_gru", 192)):
+            student = CombatLuaStudent(arch_variant=variant)
+            self.assertEqual(student.hidden_dim, exp_h)
+            student.set_fake_int8(True)
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = Path(td) / f"{variant}.pt"
+                save_lua_student_checkpoint(ckpt, student, metadata={"policy_hz": 15})
+                loaded, meta = load_lua_student_checkpoint(ckpt)
+                self.assertEqual(loaded.arch_variant, variant)
+                self.assertEqual(loaded.hidden_dim, exp_h)
+                self.assertTrue(loaded.is_fake_int8())
+                self.assertEqual(meta["policy_hz"], 15)
+                obs = _make_sample_obs(1, seed=55)
+                with torch.no_grad():
+                    m1, v1, _, _ = student.forward_step(obs)
+                    m2, v2, _, _ = loaded.forward_step(obs)
+                self.assertLess(float((m1 - m2).abs().max()), 1e-6)
+                self.assertLess(float((v1 - v2).abs().max()), 1e-6)
 
-            with self.assertRaises(RuntimeError):
-                load_lua_student_checkpoint(ckpt, expected_obs_schema_hash=EXPECTED_OBS_SCHEMA_HASH ^ 1)
-            with self.assertRaises(RuntimeError):
-                load_lua_student_checkpoint(ckpt, expected_engine_fingerprint=EXPECTED_ENGINE_FINGERPRINT ^ 1)
+                with self.assertRaises(RuntimeError):
+                    load_lua_student_checkpoint(ckpt, expected_obs_schema_hash=EXPECTED_OBS_SCHEMA_HASH ^ 1)
+                with self.assertRaises(RuntimeError):
+                    load_lua_student_checkpoint(ckpt, expected_engine_fingerprint=EXPECTED_ENGINE_FINGERPRINT ^ 1)
 
     def test_distill_step_and_10hz_15hz_configs(self) -> None:
         cfg15 = DistillConfig(policy_hz=15)
@@ -481,7 +484,11 @@ class TestCombatLuaStudent(unittest.TestCase):
         torch.manual_seed(101)
         rt_bytes = LUA_RUNTIME_PATH.read_bytes()
         with tempfile.TemporaryDirectory() as td:
-            for variant, expected_params in (("deepsets_gru", 146_455), ("cross_attn_lr_gru", 89_751)):
+            for variant, expected_params, max_zip_kb in (
+                ("deepsets_gru", 146_455, 200),
+                ("cross_attn_lr_gru", 89_751, 200),
+                ("self_attn_gru", 271_135, 360),
+            ):
                 m = CombatLuaStudent(arch_variant=variant)
                 self.assertEqual(m.actor_param_count(), expected_params)
                 out_lua = Path(td) / f"{variant}.lua"
@@ -492,12 +499,12 @@ class TestCombatLuaStudent(unittest.TestCase):
                 lua_text = out_lua.read_text(encoding="utf-8")
                 self.assertIn("DST_MCP_CombatLuaWeights = _M", lua_text)
                 self.assertIn("return _M", lua_text)
-                # Check combined weights + runtime zip is strictly < 200 KB!
+                # Check combined weights + runtime zip stays well below Workshop budget!
                 zbuf = io.BytesIO()
                 with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
                     zf.writestr(out_lua.name, out_lua.read_bytes())
                     zf.writestr("combat_lua_runtime.lua", rt_bytes)
-                self.assertLess(zbuf.tell(), 200 * 1024, f"{variant} zip bundle exceeds 200 KB")
+                self.assertLess(zbuf.tell(), max_zip_kb * 1024, f"{variant} zip bundle exceeds {max_zip_kb} KB")
 
             # Verify weights_sha256 covers scales, biases, LayerNorms, and scalars (not just raw int8 bytes!)
             m_hash = CombatLuaStudent(arch_variant="cross_attn_lr_gru")
@@ -575,7 +582,7 @@ class TestCombatLuaStudent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             exported_paths: dict[str, str] = {}
-            for variant in ("deepsets_gru", "cross_attn_lr_gru"):
+            for variant in ("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"):
                 m = CombatLuaStudent(arch_variant=variant).eval()
                 with torch.no_grad():
                     for name, p in m.named_parameters():
@@ -625,6 +632,7 @@ const {{ lua, lauxlib, lualib, to_luastring, to_jsstring }} = fengari;
 const runtimeSrc = readFileSync({json.dumps(str(LUA_RUNTIME_PATH))}, 'utf8');
 const dsWeightsSrc = readFileSync({json.dumps(exported_paths["deepsets_gru"])}, 'utf8');
 const xaWeightsSrc = readFileSync({json.dumps(exported_paths["cross_attn_lr_gru"])}, 'utf8');
+const saWeightsSrc = readFileSync({json.dumps(exported_paths["self_attn_gru"])}, 'utf8');
 const framesJson = readFileSync({json.dumps(str(frames_json))}, 'utf8');
 
 // Push a JS value into Lua state
@@ -658,6 +666,7 @@ lualib.luaL_openlibs(L);
 lua.lua_pushstring(L, to_luastring(runtimeSrc)); lua.lua_setglobal(L, to_luastring('RUNTIME_SRC'));
 lua.lua_pushstring(L, to_luastring(dsWeightsSrc)); lua.lua_setglobal(L, to_luastring('DS_WEIGHTS_SRC'));
 lua.lua_pushstring(L, to_luastring(xaWeightsSrc)); lua.lua_setglobal(L, to_luastring('XA_WEIGHTS_SRC'));
+lua.lua_pushstring(L, to_luastring(saWeightsSrc)); lua.lua_setglobal(L, to_luastring('SA_WEIGHTS_SRC'));
 pushJs(L, JSON.parse(framesJson)); lua.lua_setglobal(L, to_luastring('FRAMES'));
 
 const driver = `
@@ -685,10 +694,14 @@ assert(ds_env.DST_MCP_CombatLuaWeights == ds_spec, "modimport global DST_MCP_Com
 local xa_env = {{}}
 local xa_spec = assert(load(XA_WEIGHTS_SRC, "@crossattn.lua", "t", xa_env))()
 assert(xa_env.DST_MCP_CombatLuaWeights == xa_spec, "modimport global DST_MCP_CombatLuaWeights missing (xa)")
+local sa_env = {{}}
+local sa_spec = assert(load(SA_WEIGHTS_SRC, "@selfattn.lua", "t", sa_env))()
+assert(sa_env.DST_MCP_CombatLuaWeights == sa_spec, "modimport global DST_MCP_CombatLuaWeights missing (sa)")
 
 local enc = rt_mod.create_encoder(restricted_G)
 local ds_eng = rt_mod.create_engine(ds_spec, restricted_G)
 local xa_eng = rt_mod.create_engine(xa_spec, restricted_G)
+local sa_eng = rt_mod.create_engine(sa_spec, restricted_G)
 
 -- Check upvalue counts strictly <= 40 (stock Lua 5.1 hard cap is 60!)
 local lines = {{}}
@@ -700,10 +713,13 @@ record_nups("ds_policy_step", ds_eng.policy.step)
 record_nups("ds_policy_reset", ds_eng.policy.reset)
 record_nups("xa_policy_step", xa_eng.policy.step)
 record_nups("xa_policy_reset", xa_eng.policy.reset)
+record_nups("sa_policy_step", sa_eng.policy.step)
+record_nups("sa_policy_reset", sa_eng.policy.reset)
 record_nups("enc_extract_frame", enc.extract_frame)
 record_nups("enc_observe_rpcs", enc.observe_rpcs)
 record_nups("ds_step_frame", ds_eng.step_frame)
 record_nups("xa_step_frame", xa_eng.step_frame)
+record_nups("sa_step_frame", sa_eng.step_frame)
 
 -- Verify runtime lock enforcement: obs_schema_hash, engine_fingerprint, and qweight_bytes
 local function clone_shallow(tbl)
@@ -838,6 +854,13 @@ for i = 1, #FRAMES do
     r_xa.move_dx, r_xa.move_dz, r_xa.verb_name)
   lines[#lines+1] = "LOGITS_M cross_attn_lr_gru " .. i .. " " .. csv_nums(xa_eng.policy.move_logits, 17)
   lines[#lines+1] = "LOGITS_V cross_attn_lr_gru " .. i .. " " .. csv_nums(xa_eng.policy.verb_logits, 44)
+
+  local r_sa = sa_eng.step_frame(fr)
+  lines[#lines+1] = string.format("ENG self_attn_gru %d %d %d %s %s %.8g %.8g %s",
+    i, r_sa.move, r_sa.verb, tostring(r_sa.target_id or ""), tostring(r_sa.loot_target_id or ""),
+    r_sa.move_dx, r_sa.move_dz, r_sa.verb_name)
+  lines[#lines+1] = "LOGITS_M self_attn_gru " .. i .. " " .. csv_nums(sa_eng.policy.move_logits, 17)
+  lines[#lines+1] = "LOGITS_V self_attn_gru " .. i .. " " .. csv_nums(sa_eng.policy.verb_logits, 44)
 end
 RESULT_TEXT = table.concat(lines, string.char(10))
 `;
@@ -915,7 +938,7 @@ lua.lua_close(L);
                         [float(x) for x in csv.split(",")], dtype=np.float64
                     )
 
-            self.assertGreaterEqual(len(nups_map), 8)
+            self.assertGreaterEqual(len(nups_map), 11)
             for label, nups in nups_map.items():
                 self.assertLessEqual(
                     nups,
@@ -944,7 +967,7 @@ lua.lua_close(L);
                 ] + [
                     36 + k for k, g in enumerate(py_res.loot_guids) if g is not None
                 ]
-                for variant in ("deepsets_gru", "cross_attn_lr_gru"):
+                for variant in ("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"):
                     ref = py_step_refs[variant][i]
                     got = eng_res[(variant, i)]
                     self.assertEqual(got["move"], ref["move"], f"{variant} frame {i} move mismatch")
@@ -961,33 +984,88 @@ lua.lua_close(L);
         from sim.combat_train.ppo import train_ppo
         from sim.combat_train.test_combat_train import _MockCombatVecEnv
 
-        student = CombatLuaStudent(arch_variant="deepsets_gru")
-        student.set_fake_int8(True)
-        with tempfile.TemporaryDirectory() as td:
-            ckpt = train_ppo(
-                "lua_ppo_qat_smoke",
-                stage="1",
-                total_steps=128,
-                num_envs=8,
-                rollout_len=16,
-                bptt_len=8,
-                ppo_epochs=1,
-                num_minibatches=2,
-                kl_init_coef=0.02,
-                eval_every=1,
-                eval_seeds_per_tier=4,
-                ticks_per_step=2,
-                out_dir=td,
-                model_override=student,
-                device_str="cpu",
-                env_factory=lambda cfg, n: _MockCombatVecEnv(cfg, n, max_ep_steps=8),
-                stop_after_update=1,
-            )
-            self.assertTrue(ckpt.is_file())
-            reloaded, meta = load_lua_student_checkpoint(ckpt, device="cpu")
-            self.assertTrue(reloaded.is_fake_int8())
-            self.assertEqual(reloaded.arch_variant, "deepsets_gru")
-            self.assertEqual(meta.get("ticks_per_step"), 2)
+        for variant in ("deepsets_gru", "self_attn_gru"):
+            student = CombatLuaStudent(arch_variant=variant)
+            # Verify fp32 -> fake_int8 toggle works cleanly before FastStack PPO
+            self.assertFalse(student.is_fake_int8())
+            student.set_fake_int8(True)
+            self.assertTrue(student.is_fake_int8())
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = train_ppo(
+                    f"lua_ppo_qat_{variant}",
+                    stage="1",
+                    total_steps=128,
+                    num_envs=8,
+                    rollout_len=16,
+                    bptt_len=8,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    kl_init_coef=0.02,
+                    eval_every=1,
+                    eval_seeds_per_tier=4,
+                    ticks_per_step=2,
+                    out_dir=td,
+                    model_override=student,
+                    device_str="cpu",
+                    env_factory=lambda cfg, n: _MockCombatVecEnv(cfg, n, max_ep_steps=8),
+                    stop_after_update=1,
+                )
+                self.assertTrue(ckpt.is_file())
+                reloaded, meta = load_lua_student_checkpoint(ckpt, device="cpu")
+                self.assertTrue(reloaded.is_fake_int8())
+                self.assertEqual(reloaded.arch_variant, variant)
+                self.assertEqual(meta.get("ticks_per_step"), 2)
+
+    def test_self_attn_cudagraph_rollout_and_bf16_when_cuda(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        from sim.combat_train.model import (
+            CUDAGraphRolloutRunner,
+            configure_torch_fast,
+            make_adam_fast,
+            make_autocast,
+        )
+
+        dev = torch.device("cuda")
+        use_bf16 = configure_torch_fast(dev)
+        m = CombatLuaStudent(arch_variant="self_attn_gru").to(dev)
+        opt = make_adam_fast(m.parameters(), lr=1e-3, device=dev)
+
+        obs = _make_sample_obs(8, seed=19).to(dev)
+        mm = torch.ones((8, MOVE_ACTIONS), dtype=torch.uint8, device=dev)
+        vm = torch.ones((8, VERB_ACTIONS), dtype=torch.uint8, device=dev)
+        h = m.init_hidden(8, dev)
+
+        for qat in (False, True):
+            m.set_fake_int8(qat)
+            rg = CUDAGraphRolloutRunner(m, num_envs=8, use_bf16=use_bf16)
+            self.assertFalse(rg.ensure_valid())
+            ma, va, lp, val, nh = rg.step(obs, mm, vm, h)
+            self.assertEqual(tuple(ma.shape), (8,))
+            self.assertEqual(tuple(va.shape), (8,))
+            self.assertTrue(torch.isfinite(lp).all())
+            self.assertTrue(torch.isfinite(val).all())
+            self.assertTrue(torch.isfinite(nh).all())
+
+            m.train()
+            with make_autocast(dev, use_bf16):
+                nlp, ent_m, ent_v, nv, _, _ = m.evaluate_sequences(
+                    obs.unsqueeze(0),
+                    torch.zeros((1, 8), device=dev),
+                    mm.unsqueeze(0),
+                    vm.unsqueeze(0),
+                    ma.unsqueeze(0),
+                    va.unsqueeze(0),
+                    h,
+                )
+                loss = -nlp.mean() + nv.pow(2).mean() - 0.01 * (ent_m.mean() + ent_v.mean())
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            self.assertFalse(rg.ensure_valid())
+            _, _, lp2, val2, _ = rg.step(obs, mm, vm, nh)
+            self.assertTrue(torch.isfinite(lp2).all())
+            self.assertTrue(torch.isfinite(val2).all())
 
 
 if __name__ == "__main__":

@@ -196,6 +196,48 @@ class EgoCrossAttentionBlockQ(nn.Module):
         return ego
 
 
+class MaskedEntitySelfAttentionBlockQ(nn.Module):
+    """1-Layer Pre-Norm Multi-Head Full Entity Self-Attention + hard_silu FFN (`int8` QAT).
+
+    Matches `CombatActorCritic.MaskedEntityAttentionBlock` with `F.scaled_dot_product_attention`,
+    zero positional encodings (strict slot permutation equivariance), and active-token pruning
+    equivalence in pure Lua 5.1.4.
+    """
+
+    def __init__(self, d_model: int = 64, num_heads: int = 4, ffn_mult: int = 2) -> None:
+        super().__init__()
+        if d_model % num_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by num_heads={num_heads}")
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.d_model // self.num_heads
+        self.ffn_mult = int(ffn_mult)
+
+        self.norm1 = nn.LayerNorm(self.d_model, eps=1e-5)
+        self.qkv = QLinear(self.d_model, 3 * self.d_model)
+        self.out_proj = QLinear(self.d_model, self.d_model)
+        self.norm2 = nn.LayerNorm(self.d_model, eps=1e-5)
+        self.ff1 = QLinear(self.d_model, self.d_model * self.ffn_mult)
+        self.ff2 = QLinear(self.d_model * self.ffn_mult, self.d_model)
+
+    def forward(self, tokens: torch.Tensor, key_valid_mask: torch.Tensor) -> torch.Tensor:
+        N, S, D = tokens.shape
+        h = self.norm1(tokens)
+        qkv = self.qkv(h).view(N, S, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        attn_mask = key_valid_mask.view(N, 1, 1, S)
+        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        attn_out = attn_out.transpose(1, 2).reshape(N, S, D)
+
+        x = tokens + self.out_proj(attn_out)
+        x = x + self.ff2(hard_silu(self.ff1(self.norm2(x))))
+        return x * key_valid_mask.unsqueeze(-1).to(dtype=x.dtype)
+
+
 class HardGRUCellQ(nn.Module):
     """Dense (`gru_rank=0`) or Low-Rank (`gru_rank>0`) Hard-Gate GRU (`hard_sigmoid`, `hard_tanh`)."""
 
@@ -288,12 +330,12 @@ def _ortho_init(module: nn.Module, gain: float = math.sqrt(2.0)) -> None:
 
 
 # ---------------------------------------------------------------------------
-# CombatLuaStudent (`deepsets_gru` & `cross_attn_lr_gru`)
+# CombatLuaStudent (`deepsets_gru`, `cross_attn_lr_gru`, `self_attn_gru`)
 # ---------------------------------------------------------------------------
 
 
 class CombatLuaStudent(nn.Module):
-    """Lua-Native `combat_v2` Student Actor-Critic (`deepsets_gru` or `cross_attn_lr_gru`)."""
+    """Lua-Native `combat_v2` Student Actor-Critic (`deepsets_gru`, `cross_attn_lr_gru`, or `self_attn_gru`)."""
 
     def __init__(
         self,
@@ -301,10 +343,11 @@ class CombatLuaStudent(nn.Module):
         *,
         obs_dim: int = OBS_DIM,
         d_model: int = 64,
-        hidden_dim: int = 128,
+        hidden_dim: Optional[int] = None,
         gru_rank: Optional[int] = None,
         num_heads: int = 4,
-        ray_conv_ch: int = 12,
+        ffn_mult: int = 2,
+        ray_conv_ch: Optional[int] = None,
         ray_feat_dim: int = 32,
         species_emb_dim: int = 16,
         anim_emb_dim: int = 8,
@@ -315,10 +358,14 @@ class CombatLuaStudent(nn.Module):
         super().__init__()
         if obs_dim != OBS_DIM:
             raise ValueError(f"CombatLuaStudent requires obs_dim={OBS_DIM}, got {obs_dim}")
-        if arch_variant not in ("deepsets_gru", "cross_attn_lr_gru"):
+        if arch_variant not in ("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"):
             raise ValueError(f"Unsupported arch_variant: {arch_variant!r}")
+        if hidden_dim is None:
+            hidden_dim = 192 if arch_variant == "self_attn_gru" else 128
         if gru_rank is None:
-            gru_rank = 0 if arch_variant == "deepsets_gru" else 16
+            gru_rank = 16 if arch_variant == "cross_attn_lr_gru" else 0
+        if ray_conv_ch is None:
+            ray_conv_ch = 16 if arch_variant == "self_attn_gru" else 12
 
         self.arch_variant = str(arch_variant)
         self.arch = f"lua_{self.arch_variant}"
@@ -327,6 +374,7 @@ class CombatLuaStudent(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.gru_rank = int(gru_rank)
         self.num_heads = int(num_heads)
+        self.ffn_mult = int(ffn_mult)
         self.ray_conv_ch = int(ray_conv_ch)
         self.ray_feat_dim = int(ray_feat_dim)
         self.species_emb_dim = int(species_emb_dim)
@@ -362,15 +410,22 @@ class CombatLuaStudent(nn.Module):
         self.loot_lin = QLinear(loot_in_dim, self.d_model)
         self.loot_ln = nn.LayerNorm(self.d_model, eps=1e-5)
 
-        # 3. Entity Aggregation (DeepSets Mean+Max OR 1L Ego-Cross-Attention)
+        # 3. Entity Aggregation (DeepSets Mean+Max OR 1L Ego-Cross-Attn OR 1L Full Entity Self-Attn)
+        self.ds_proj: Optional[QLinear] = None
+        self.cross_attn: Optional[EgoCrossAttentionBlockQ] = None
+        self.self_attn: Optional[MaskedEntitySelfAttentionBlockQ] = None
+        self.pool_query: Optional[QLinear] = None
         if self.arch_variant == "deepsets_gru":
-            self.ds_proj: Optional[QLinear] = QLinear(2 * self.d_model, self.d_model)
-            self.cross_attn: Optional[EgoCrossAttentionBlockQ] = None
-        else:
-            self.ds_proj = None
+            self.ds_proj = QLinear(2 * self.d_model, self.d_model)
+        elif self.arch_variant == "cross_attn_lr_gru":
             self.cross_attn = EgoCrossAttentionBlockQ(
-                d_model=self.d_model, num_heads=self.num_heads, ffn_mult=2
+                d_model=self.d_model, num_heads=self.num_heads, ffn_mult=self.ffn_mult
             )
+        else:
+            self.self_attn = MaskedEntitySelfAttentionBlockQ(
+                d_model=self.d_model, num_heads=self.num_heads, ffn_mult=self.ffn_mult
+            )
+            self.pool_query = QLinear(self.d_model, self.d_model)
         self.pool_ln = nn.LayerNorm(self.d_model, eps=1e-5)
 
         # 4. Temporal Hard-Gate GRU (dense or low-rank)
@@ -398,6 +453,11 @@ class CombatLuaStudent(nn.Module):
         )
 
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
+        if self.self_attn is not None:
+            _ortho_init(self.self_attn.qkv, gain=1.0)
+            _ortho_init(self.self_attn.out_proj, gain=1.0)
+        if self.pool_query is not None:
+            _ortho_init(self.pool_query, gain=1.0)
         _ortho_init(self.move_head, gain=0.01)
         _ortho_init(self.utility_verb_head, gain=0.01)
         _ortho_init(self.ptr_query, gain=0.1)
@@ -426,6 +486,7 @@ class CombatLuaStudent(nn.Module):
             "hidden_dim": self.hidden_dim,
             "gru_rank": self.gru_rank,
             "num_heads": self.num_heads,
+            "ffn_mult": self.ffn_mult,
             "ray_conv_ch": self.ray_conv_ch,
             "ray_feat_dim": self.ray_feat_dim,
             "species_emb_dim": self.species_emb_dim,
@@ -489,13 +550,33 @@ class CombatLuaStudent(nn.Module):
             max_ent = torch.where(ent_valid.any(dim=1, keepdim=True), max_ent, torch.zeros_like(max_ent))
             ds_out = self.ds_proj(torch.cat([mean_ent, max_ent], dim=-1)) * has_ent
             ego_summary = self.pool_ln(ego_enc + ds_out)
-        else:
+        elif self.arch_variant == "cross_attn_lr_gru":
             assert self.cross_attn is not None
             tokens = torch.cat([ego_enc.unsqueeze(1), ent_tok], dim=1)
             ego_valid = torch.ones((N, 1), dtype=torch.bool, device=obs_flat.device)
             key_valid = torch.cat([ego_valid, ent_valid], dim=1)
             ego_ctx = self.cross_attn(tokens, key_valid)
             ego_summary = self.pool_ln(ego_ctx)
+        else:
+            assert self.self_attn is not None and self.pool_query is not None
+            tokens = torch.cat([ego_enc.unsqueeze(1), ent_tok], dim=1)
+            ego_valid = torch.ones((N, 1), dtype=torch.bool, device=obs_flat.device)
+            key_valid = torch.cat([ego_valid, ent_valid], dim=1)
+            tokens = self.self_attn(tokens, key_valid)
+
+            ego_ctx = tokens[:, 0]
+            mob_tok = tokens[:, 1 : 1 + MAX_MOBS]
+            loot_start = 1 + MAX_MOBS + MAX_HAZARDS
+            loot_tok = tokens[:, loot_start : loot_start + MAX_LOOT]
+            ent_ctx = tokens[:, 1:]
+
+            q_pool = self.pool_query(ego_ctx).unsqueeze(1)
+            scores = torch.matmul(q_pool, ent_ctx.transpose(-1, -2)).squeeze(1) / math.sqrt(self.d_model)
+            scores = scores.float().masked_fill(~ent_valid, -1e9)
+            has_any = ent_valid.any(dim=-1, keepdim=True)
+            weights = F.softmax(scores, dim=-1) * has_any.to(dtype=torch.float32)
+            pooled = torch.matmul(weights.to(dtype=ent_ctx.dtype).unsqueeze(1), ent_ctx).squeeze(1)
+            ego_summary = self.pool_ln(ego_ctx + pooled)
 
         ego_fused = torch.cat([ego_enc, ego_summary], dim=-1)
         return ego_fused, mob_tok, loot_tok
@@ -955,7 +1036,11 @@ def main(argv: Optional[list[str]] = None) -> None:
     )
     parser.add_argument("--teacher", type=Path, required=True, help="Path to trained CombatActorCritic .pt checkpoint")
     parser.add_argument("--out", type=Path, required=True, help="Output student .pt checkpoint path")
-    parser.add_argument("--arch", choices=("deepsets_gru", "cross_attn_lr_gru"), default="deepsets_gru")
+    parser.add_argument("--arch", choices=("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"), default="self_attn_gru")
+    parser.add_argument("--d-model", type=int, default=64)
+    parser.add_argument("--hidden-dim", type=int, default=None)
+    parser.add_argument("--gru-rank", type=int, default=None)
+    parser.add_argument("--ffn-mult", type=int, default=2)
     parser.add_argument("--hz", type=int, choices=(10, 15), default=15)
     parser.add_argument("--stage", type=int, default=3)
     parser.add_argument("--envs", type=int, default=64)
@@ -969,7 +1054,13 @@ def main(argv: Optional[list[str]] = None) -> None:
     args = parser.parse_args(argv)
 
     teacher, _ = load_checkpoint(args.teacher, device="cpu")
-    student = CombatLuaStudent(arch_variant=args.arch)
+    student = CombatLuaStudent(
+        arch_variant=args.arch,
+        d_model=args.d_model,
+        hidden_dim=args.hidden_dim,
+        gru_rank=args.gru_rank,
+        ffn_mult=args.ffn_mult,
+    )
     cfg = DistillConfig(
         arch_variant=args.arch,
         policy_hz=args.hz,

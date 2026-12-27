@@ -67,6 +67,13 @@ def export_student_to_lua(
         raise ValueError(
             f"ray_conv_ch={model.ray_conv_ch} exceeds Lua 5.1 safe register cap ({MAX_EXPORT_RAY_CONV_CH})"
         )
+    if model.arch_variant in ("cross_attn_lr_gru", "self_attn_gru"):
+        if int(model.d_model) % int(model.num_heads) != 0:
+            raise ValueError(f"d_model={model.d_model} not divisible by num_heads={model.num_heads}")
+        if (int(model.d_model) // int(model.num_heads)) > 32:
+            raise ValueError(
+                f"head_dim={model.d_model // model.num_heads} exceeds Lua 5.1 unrolled MHA register cap (32)"
+            )
     _assert_finite_tensor("ptr_bias", model.ptr_bias)
     _assert_finite_tensor("loot_ptr_bias", model.loot_ptr_bias)
 
@@ -111,13 +118,22 @@ def export_student_to_lua(
     if model.arch_variant == "deepsets_gru":
         assert model.ds_proj is not None
         add_qlinear("ds_proj", model.ds_proj)
-    else:
+    elif model.arch_variant == "cross_attn_lr_gru":
         assert model.cross_attn is not None
         add_qlinear("xa_q", model.cross_attn.q_proj)
         add_qlinear("xa_kv", model.cross_attn.kv_proj)
         add_qlinear("xa_out", model.cross_attn.out_proj)
         add_qlinear("xa_ff1", model.cross_attn.ff1)
         add_qlinear("xa_ff2", model.cross_attn.ff2)
+    elif model.arch_variant == "self_attn_gru":
+        assert model.self_attn is not None and model.pool_query is not None
+        add_qlinear("sa_qkv", model.self_attn.qkv)
+        add_qlinear("sa_out", model.self_attn.out_proj)
+        add_qlinear("sa_ff1", model.self_attn.ff1)
+        add_qlinear("sa_ff2", model.self_attn.ff2)
+        add_qlinear("pool_q", model.pool_query)
+    else:
+        raise ValueError(f"Unsupported arch_variant for Lua export: {model.arch_variant!r}")
 
     if model.gru_rank == 0:
         assert model.gru_cell.ih is not None and model.gru_cell.hh is not None
@@ -157,6 +173,10 @@ def export_student_to_lua(
         assert model.cross_attn is not None
         add_ln("xa_ln1", model.cross_attn.norm1)
         add_ln("xa_ln2", model.cross_attn.norm2)
+    elif model.arch_variant == "self_attn_gru":
+        assert model.self_attn is not None
+        add_ln("sa_ln1", model.self_attn.norm1)
+        add_ln("sa_ln2", model.self_attn.norm2)
     add_ln("pool_ln", model.pool_ln)
 
     cfg = model.config_dict()

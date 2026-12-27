@@ -114,9 +114,10 @@ local function compile_int8_rk_linear(bytes, offset, M_rows, K_cols, scales, bia
 
     local has_bias = biases ~= nil
     local sub_fns = {}
-    -- Positive weight literals stay in 1..127 and each 128-row block adds <= 128 row index constants:
-    -- 127 + 128 = 255 < 256 -> 100% Lua 5.1.4 RK immediate operand hits, zero table lookups!
-    local block_rows = (K_cols <= 128) and 128 or 32
+    -- Positive weight literals stay in 1..127 (already allocated by x[1..127] at k[0..126] < 256):
+    -- K <= 194 fits single-pass (4 params + 1 acc + 194 xj = 199 <= 200 stock Lua 5.1 locals!)
+    -- with 100% RK immediate operand hits on every MAC; K > 194 falls back to 96-wide K-tiling.
+    local block_rows = (K_cols <= 194) and ((M_rows > 384) and 192 or 128) or 32
     local ptr = offset
 
     for r0 = 0, M_rows - 1, block_rows do
@@ -127,7 +128,7 @@ local function compile_int8_rk_linear(bytes, offset, M_rows, K_cols, scales, bia
         local function emit(s) nb = nb + 1; buf[nb] = s end
 
         emit("return function(x, y, b, sc)")
-        if K_cols <= 128 then
+        if K_cols <= 194 then
             emit("local a")
             for j0 = 1, K_cols, 16 do
                 local j1 = j0 + 15
@@ -328,6 +329,73 @@ local function compile_circ_ray_conv_rk(bytes, offset, cin, cout, scales, biases
     return function(inp, out) fn(inp, out, biases, scales) end, ptr + cout * K
 end
 
+-- Compile-time head-unrolled Multi-Head Self-Attention kernel for active entities (1..n_tok).
+-- Zero inner `+ h_off` arithmetic, compile-time constant Q/K/V indices, zero GC allocations,
+-- exact `exp` softmax matching PyTorch `F.scaled_dot_product_attention`.
+local function compile_mha_active(d_model, num_heads, env)
+    local tconcat = env.table.concat
+    local sfmt = env.string.format
+    local load_fn = env.load_fn
+    local errfn = env.error
+    local tostring_fn = env.tostring
+    local floor = env.math.floor
+    local sqrt = env.math.sqrt
+
+    if d_model % num_heads ~= 0 then
+        errfn("mha_active: d_model=" .. d_model .. " not divisible by num_heads=" .. num_heads)
+    end
+    local hd = floor(d_model / num_heads)
+    if hd <= 0 or hd > 32 then
+        errfn("mha_active: head_dim=" .. hd .. " exceeds safe Lua 5.1 register cap (32)")
+    end
+    local inv_sqrt_hd = 1.0 / sqrt(hd)
+    local buf = {}
+    local nb = 0
+    local function emit(s) nb = nb + 1; buf[nb] = s end
+
+    emit("return function(n_act, QKV, ATTN_OUT, scores, exp)")
+    emit("  local inv_s = " .. sfmt("%.17g", inv_sqrt_hd))
+    for h = 0, num_heads - 1 do
+        local h_off = h * hd
+        emit("  do")
+        emit("    for i = 1, n_act do")
+        emit("      local qi = QKV[i]")
+        local q_decls = {}
+        for d = 1, hd do q_decls[d] = "local q" .. d .. "=qi[" .. (h_off + d) .. "]" end
+        emit("      " .. tconcat(q_decls, "; "))
+        emit("      local mx = -1e30")
+        emit("      for j = 1, n_act do")
+        emit("        local kj = QKV[j]")
+        local dot_terms = {}
+        for d = 1, hd do dot_terms[d] = "q" .. d .. "*kj[" .. (d_model + h_off + d) .. "]" end
+        emit("        local s = (" .. tconcat(dot_terms, "+") .. ") * inv_s")
+        emit("        scores[j] = s; if s > mx then mx = s end")
+        emit("      end")
+        emit("      local sum_e = 0.0")
+        emit("      for j = 1, n_act do local e = exp(scores[j] - mx); scores[j] = e; sum_e = sum_e + e end")
+        emit("      local inv_e = 1.0 / sum_e")
+        local o_init = {}
+        for d = 1, hd do o_init[d] = "local o" .. d .. "=0.0" end
+        emit("      " .. tconcat(o_init, "; "))
+        emit("      for j = 1, n_act do")
+        emit("        local w = scores[j] * inv_e; local vj = QKV[j]")
+        local v_acc = {}
+        for d = 1, hd do v_acc[d] = "o" .. d .. "=o" .. d .. "+w*vj[" .. (2 * d_model + h_off + d) .. "]" end
+        emit("        " .. tconcat(v_acc, "; "))
+        emit("      end")
+        emit("      local oi = ATTN_OUT[i]")
+        local o_store = {}
+        for d = 1, hd do o_store[d] = "oi[" .. (h_off + d) .. "]=o" .. d end
+        emit("      " .. tconcat(o_store, "; "))
+        emit("    end")
+        emit("  end")
+    end
+    emit("end")
+    local chunk, lerr = load_fn(tconcat(buf, "\n"))
+    if not chunk then errfn("mha_active compile failed: " .. tostring_fn(lerr)) end
+    return chunk()
+end
+
 local function unpack_emb_int8(bytes, offset, vocab, dim, scales)
     local W = {}
     local ptr = offset
@@ -385,6 +453,8 @@ function M.load(spec, G, opts)
     local h = cfg.hidden_dim
     local gru_rank = cfg.gru_rank or 0
     local n_heads = cfg.num_heads or 4
+    local ffn_mult = cfg.ffn_mult or 2
+    local ffn_dim = d * ffn_mult
     local head_dim = floor(d / n_heads)
     local ray_ch = cfg.ray_conv_ch
     local ray_dim = cfg.ray_feat_dim
@@ -393,7 +463,16 @@ function M.load(spec, G, opts)
     local hz_dim = cfg.hazard_emb_dim
     local lt_dim = cfg.loot_emb_dim
     local ptr_dim = cfg.ptr_dim
-    local is_deepsets = (cfg.arch_variant == "deepsets_gru")
+    local arch_mode
+    if cfg.arch_variant == "deepsets_gru" then
+        arch_mode = 0
+    elseif cfg.arch_variant == "cross_attn_lr_gru" then
+        arch_mode = 1
+    elseif cfg.arch_variant == "self_attn_gru" then
+        arch_mode = 2
+    else
+        env.error("Unsupported weight bundle arch_variant: " .. env.tostring(cfg.arch_variant))
+    end
 
     local t0 = env.walltime and env.walltime() or nil
     local bytes = decode_b64_to_bytes(spec.qweights_b64, env)
@@ -442,9 +521,9 @@ function M.load(spec, G, opts)
         loot_ln = spec.norms.loot_ln,
         pool_ln = spec.norms.pool_ln,
     }
-    if is_deepsets then
+    if arch_mode == 0 then
         K.ds_proj = next_lin("ds_proj")
-    else
+    elseif arch_mode == 1 then
         K.xa_ln1 = spec.norms.xa_ln1
         K.xa_q = next_lin("xa_q")
         K.xa_kv = next_lin("xa_kv")
@@ -452,6 +531,15 @@ function M.load(spec, G, opts)
         K.xa_ln2 = spec.norms.xa_ln2
         K.xa_ff1 = next_lin("xa_ff1")
         K.xa_ff2 = next_lin("xa_ff2")
+    else
+        K.sa_ln1 = spec.norms.sa_ln1
+        K.sa_qkv = next_lin("sa_qkv")
+        K.sa_out = next_lin("sa_out")
+        K.sa_ln2 = spec.norms.sa_ln2
+        K.sa_ff1 = next_lin("sa_ff1")
+        K.sa_ff2 = next_lin("sa_ff2")
+        K.pool_q = next_lin("pool_q")
+        K.mha_fn = compile_mha_active(d, n_heads, env)
     end
     if gru_rank == 0 then
         K.gru_ih = next_lin("gru_ih")
@@ -477,11 +565,16 @@ function M.load(spec, G, opts)
     local load_ms = t0 and ((env.walltime() - t0) * 1000.0) or 0.0
 
     -- Packed preallocated zero-GC scratch buffers table S
-    local tok, tok_norm, kv_buf = {}, {}, {}
+    local tok, tok_norm = {}, {}
+    local kv_buf = (arch_mode == 1) and {} or nil
+    local qkv_buf = (arch_mode == 2) and {} or nil
+    local attn_mat = (arch_mode == 2) and {} or nil
     for t = 1, 37 do
         tok[t] = make_vec(d)
         tok_norm[t] = make_vec(d)
-        kv_buf[t] = make_vec(2 * d)
+        if kv_buf then kv_buf[t] = make_vec(2 * d) end
+        if qkv_buf then qkv_buf[t] = make_vec(3 * d) end
+        if attn_mat then attn_mat[t] = make_vec(d) end
     end
     local S = {
         rays_in = make_vec(64),
@@ -489,17 +582,21 @@ function M.load(spec, G, opts)
         ray_h2 = make_vec(16 * ray_ch),
         ray_feat = make_vec(ray_dim),
         ego_in = make_vec(84 + ray_dim),
+        ego_raw = make_vec(d),
         mob_in = make_vec(30 + sp_dim + an_dim),
         haz_in = make_vec(14 + hz_dim),
         loot_in = make_vec(10 + lt_dim),
         tok = tok,
         tok_norm = tok_norm,
         kv_buf = kv_buf,
+        qkv_buf = qkv_buf,
+        attn_mat = attn_mat,
         q_ego = make_vec(d),
         attn_out = make_vec(d),
         scores = make_vec(37),
-        ff_mid = make_vec(2 * d),
+        ff_mid = make_vec(ffn_dim),
         ff_out = make_vec(d),
+        pool_qv = make_vec(d),
         ds_cat = make_vec(2 * d),
         ego_summary = make_vec(d),
         ego_fused = make_vec(2 * d),
@@ -519,7 +616,7 @@ function M.load(spec, G, opts)
 
     -- Packed scalar constants table C
     local C = {
-        d = d, d2 = 2 * d, inv_d = 1.0 / d,
+        d = d, d2 = 2 * d, ffn_dim = ffn_dim, inv_d = 1.0 / d, inv_sqrt_d = 1.0 / sqrt(d),
         h = h, h2 = 2 * h,
         gru_rank = gru_rank,
         n_heads = n_heads, head_dim = head_dim, inv_sqrt_hd = 1.0 / sqrt(head_dim),
@@ -528,7 +625,7 @@ function M.load(spec, G, opts)
         ptr_dim = ptr_dim, inv_sqrt_ptr = 1.0 / sqrt(ptr_dim),
         ptr_bias = spec.scalars.ptr_bias,
         loot_ptr_bias = spec.scalars.loot_ptr_bias,
-        is_deepsets = is_deepsets,
+        arch_mode = arch_mode,
     }
 
     local function ln_hsilu_inplace(x, g, b, n, inv_n)
@@ -703,7 +800,9 @@ function M.load(spec, G, opts)
 
         -- 6. Entity Aggregation -> ego_summary[d] -> ego_fused[2d]
         local ego_summary = S.ego_summary
-        if C.is_deepsets then
+        local ego_for_fuse = ego_enc
+        local arch_m = C.arch_mode
+        if arch_m == 0 then
             if n_tok > 1 then
                 local ds_cat = S.ds_cat
                 local inv_ent = 1.0 / (n_tok - 1)
@@ -723,7 +822,7 @@ function M.load(spec, G, opts)
                 for i = 1, d_v do ego_summary[i] = ego_enc[i] end
             end
             ln_copy(ego_summary, ego_summary, K.pool_ln.g, K.pool_ln.b, d_v, inv_d_v)
-        else
+        elseif arch_m == 1 then
             local tok_norm, kv_buf = S.tok_norm, S.kv_buf
             local xa_ln1g, xa_ln1b, xa_kv = K.xa_ln1.g, K.xa_ln1.b, K.xa_kv
             for t = 1, n_tok do
@@ -772,7 +871,8 @@ function M.load(spec, G, opts)
             end
             ln_copy(tn1, tn1, K.xa_ln2.g, K.xa_ln2.b, d_v, inv_d_v)
             K.xa_ff1(tn1, ff_mid)
-            for i = 1, C.d2 do
+            local ffn_d = C.ffn_dim
+            for i = 1, ffn_d do
                 local v = ff_mid[i]
                 local s = 0.2 * v + 0.5
                 if s < 0.0 then s = 0.0 elseif s > 1.0 then s = 1.0 end
@@ -781,11 +881,78 @@ function M.load(spec, G, opts)
             K.xa_ff2(ff_mid, ff_out)
             for i = 1, d_v do ego_summary[i] = ego_summary[i] + ff_out[i] end
             ln_copy(ego_summary, ego_summary, K.pool_ln.g, K.pool_ln.b, d_v, inv_d_v)
+        else
+            -- 1L Full Active-Entity Self-Attention + Attentive Pooling (contextualizes tok_t[1..n_tok] in-place!)
+            local ego_raw = S.ego_raw
+            for i = 1, d_v do ego_raw[i] = ego_enc[i] end
+            ego_for_fuse = ego_raw
+
+            local tn1 = S.tok_norm[1]
+            local qkv_buf, attn_mat, scores = S.qkv_buf, S.attn_mat, S.scores
+            local sa_ln1g, sa_ln1b, sa_qkv = K.sa_ln1.g, K.sa_ln1.b, K.sa_qkv
+            for t = 1, n_tok do
+                ln_copy(tok_t[t], tn1, sa_ln1g, sa_ln1b, d_v, inv_d_v)
+                sa_qkv(tn1, qkv_buf[t])
+            end
+            K.mha_fn(n_tok, qkv_buf, attn_mat, scores, exp)
+
+            local ff_out, ff_mid = S.ff_out, S.ff_mid
+            local sa_out, sa_ff1, sa_ff2 = K.sa_out, K.sa_ff1, K.sa_ff2
+            local sa_ln2g, sa_ln2b = K.sa_ln2.g, K.sa_ln2.b
+            local ffn_d = C.ffn_dim
+            for t = 1, n_tok do
+                local tt = tok_t[t]
+                sa_out(attn_mat[t], ff_out)
+                for i = 1, d_v do tt[i] = tt[i] + ff_out[i] end
+                ln_copy(tt, tn1, sa_ln2g, sa_ln2b, d_v, inv_d_v)
+                sa_ff1(tn1, ff_mid)
+                for i = 1, ffn_d do
+                    local v = ff_mid[i]
+                    local s = 0.2 * v + 0.5
+                    if s < 0.0 then s = 0.0 elseif s > 1.0 then s = 1.0 end
+                    ff_mid[i] = v * s
+                end
+                sa_ff2(ff_mid, ff_out)
+                for i = 1, d_v do tt[i] = tt[i] + ff_out[i] end
+            end
+
+            -- Teacher-style attentive pooling over contextualized active entities (tok_t[2..n_tok])
+            local ego_ctx = tok_t[1]
+            if n_tok > 1 then
+                local pqv = S.pool_qv
+                K.pool_q(ego_ctx, pqv)
+                local inv_sd = C.inv_sqrt_d
+                local max_s = -1e30
+                for s = 2, n_tok do
+                    local ts = tok_t[s]
+                    local dot = 0.0
+                    for i = 1, d_v do dot = dot + pqv[i] * ts[i] end
+                    local sv = dot * inv_sd
+                    scores[s] = sv
+                    if sv > max_s then max_s = sv end
+                end
+                local sum_e = 0.0
+                for s = 2, n_tok do
+                    local e = exp(scores[s] - max_s)
+                    scores[s] = e
+                    sum_e = sum_e + e
+                end
+                local inv_e = 1.0 / sum_e
+                for i = 1, d_v do ego_summary[i] = ego_ctx[i] end
+                for s = 2, n_tok do
+                    local w = scores[s] * inv_e
+                    local ts = tok_t[s]
+                    for i = 1, d_v do ego_summary[i] = ego_summary[i] + w * ts[i] end
+                end
+            else
+                for i = 1, d_v do ego_summary[i] = ego_ctx[i] end
+            end
+            ln_copy(ego_summary, ego_summary, K.pool_ln.g, K.pool_ln.b, d_v, inv_d_v)
         end
 
         local ego_fused = S.ego_fused
         for i = 1, d_v do
-            ego_fused[i] = ego_enc[i]
+            ego_fused[i] = ego_for_fuse[i]
             ego_fused[d_v + i] = ego_summary[i]
         end
 
