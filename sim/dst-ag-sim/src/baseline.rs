@@ -15,7 +15,7 @@
 //!    suppressing Terrorbeak spawns and keeping blue caps strictly for HP emergencies.
 
 use crate::config::{
-    ACTION_DT, AG_BURN_LIGHT_RADIUS, AG_BURN_SECS, GLOWBERRY_DURATION_SECS, GLOWBERRY_MAX_RADIUS,
+    ACTION_DT, AG_BURN_LIGHT_RADIUS, AG_BURN_SECS, DT, GLOWBERRY_DURATION_SECS, GLOWBERRY_MAX_RADIUS,
     LANTERN_MAX_RADIUS, LANTERN_MIN_RADIUS, OBS_DIM, TORCH_SKILL_LIGHT_RADIUS,
 };
 use crate::latency::{PolicyAction, VerbAction};
@@ -77,6 +77,8 @@ pub struct ScriptedBaseline {
     rotate_target: Option<(f32, f32)>,
     /// Persistent CW (-1) / CCW (+1) orbital sign so Wilson never oscillates back into AG or Crawlers.
     orbit_sign: f32,
+    /// Policy step wall-clock duration (`ticks_per_step * DT`; default `ACTION_DT = 0.1s` @ 10 Hz).
+    step_dt: f32,
 }
 
 impl ScriptedBaseline {
@@ -84,14 +86,27 @@ impl ScriptedBaseline {
         Self {
             last_ag_dir: (0.0, 1.0),
             orbit_sign: 1.0,
+            step_dt: ACTION_DT,
             ..Self::default()
         }
     }
 
+    pub fn with_ticks_per_step(ticks_per_step: u32) -> Self {
+        let mut s = Self::new();
+        s.step_dt = (ticks_per_step.clamp(1, 6) as f32) * DT;
+        s
+    }
+
+    #[inline]
+    fn dt(&self) -> f32 {
+        if self.step_dt > 0.0 { self.step_dt } else { ACTION_DT }
+    }
+
     /// Reconcile `(est_x, est_z)` strictly against observed static permanent pillars.
     fn update_anchors(&mut self, vx: f32, vz: f32, pillars: &[PilObs]) {
-        self.est_x += vx * 6.0 * ACTION_DT;
-        self.est_z += vz * 6.0 * ACTION_DT;
+        let sdt = self.dt();
+        self.est_x += vx * 6.0 * sdt;
+        self.est_z += vz * 6.0 * sdt;
 
         let mut sum_dx = 0.0f32;
         let mut sum_dz = 0.0f32;
@@ -129,14 +144,15 @@ impl ScriptedBaseline {
     }
 
     pub fn act(&mut self, obs: &[f32; OBS_DIM]) -> (PolicyAction, &'static str) {
-        self.elapsed_t += ACTION_DT;
-        self.stun_ring2_rem = (self.stun_ring2_rem - ACTION_DT).max(0.0);
-        self.pick_lantern_cd = (self.pick_lantern_cd - ACTION_DT).max(0.0);
-        self.pick_detour_rem = (self.pick_detour_rem - ACTION_DT).max(0.0);
-        self.drop_lantern_cd = (self.drop_lantern_cd - ACTION_DT).max(0.0);
-        self.shadow_atk_cd = (self.shadow_atk_cd - ACTION_DT).max(0.0);
-        self.shadow_swing_hold = (self.shadow_swing_hold - ACTION_DT).max(0.0);
-        self.shadow_pursue_rem = (self.shadow_pursue_rem - ACTION_DT).max(0.0);
+        let sdt = self.dt();
+        self.elapsed_t += sdt;
+        self.stun_ring2_rem = (self.stun_ring2_rem - sdt).max(0.0);
+        self.pick_lantern_cd = (self.pick_lantern_cd - sdt).max(0.0);
+        self.pick_detour_rem = (self.pick_detour_rem - sdt).max(0.0);
+        self.drop_lantern_cd = (self.drop_lantern_cd - sdt).max(0.0);
+        self.shadow_atk_cd = (self.shadow_atk_cd - sdt).max(0.0);
+        self.shadow_swing_hold = (self.shadow_swing_hold - sdt).max(0.0);
+        self.shadow_pursue_rem = (self.shadow_pursue_rem - sdt).max(0.0);
         self.pillar_cds.retain(|&(_, _, until)| until > self.elapsed_t);
 
         let holding_swing = obs[7] > 0.5;
@@ -209,13 +225,13 @@ impl ScriptedBaseline {
             if lantern_pct <= 0.0001 || (!in_light && lan_dist <= expected_lan_r) {
                 self.ground_lantern_extinguished = true;
             }
-            self.pick_unconfirmed_cd = (self.pick_unconfirmed_cd - ACTION_DT).max(0.0);
+            self.pick_unconfirmed_cd = (self.pick_unconfirmed_cd - sdt).max(0.0);
             if self.pick_sent_wait > 0.0 {
                 if obs[5] > 0.5 || obs[6] > 0.5 || lan_dist < self.pick_sent_dist - 0.15 {
                     self.pick_saw_response = true;
                     self.pick_unconfirmed_cd = 0.0;
                 }
-                self.pick_sent_wait = (self.pick_sent_wait - ACTION_DT).max(0.0);
+                self.pick_sent_wait = (self.pick_sent_wait - sdt).max(0.0);
                 if self.pick_sent_wait <= 0.0 && !self.pick_saw_response {
                     // Treat an unconfirmed pickup timeout as temporary backoff (not permanent
                     // extinction) so a burning lantern under high RTT is never abandoned, and reset
@@ -642,7 +658,7 @@ impl ScriptedBaseline {
                     self.pick_approach_active = true;
                     self.pick_stall_t = 0.0;
                 } else if speed_norm < 0.08 {
-                    self.pick_stall_t += ACTION_DT;
+                    self.pick_stall_t += sdt;
                     // Allow >= 0.60s (> 250ms RTT arrival + sustained zero-displacement) before detouring.
                     if self.pick_stall_t >= 0.60 {
                         self.pick_stall_t = 0.0;

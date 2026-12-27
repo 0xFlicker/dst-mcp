@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x1d52_1470_6eb6_f0bc;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0x46a1_3b7a_2321_dd7d;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -5357,4 +5357,191 @@ fn truth_gate_26_rev12_tentacle_bait_despawn() {
         (205..=225).contains(&dt_exp),
         "Full baited despawn (incl. 2.10s atk_pst) must finish near tick 212 (~7.05s), got {dt_exp}"
     );
+}
+
+#[test]
+fn truth_gate_27_rev13_proper_kit_15hz_and_spawn_wakeup() {
+    use dst_ag_sim::ffi::*;
+
+    // 1. Legacy Day 9.74 defaults remain 100% backward-compatible (OBS_SCHEMA_HASH unchanged!).
+    assert_eq!(obs_schema_hash(), PINNED_OBS_SCHEMA_HASH);
+    assert_eq!(engine_fingerprint(), PINNED_ENGINE_FINGERPRINT);
+    let legacy = ArenaEnv::new(SimConfig::default(), 1301);
+    assert!((legacy.player.hambat_freshness - 0.387).abs() < 1e-4);
+    assert_eq!(legacy.player.blue_cnt, 3);
+    assert_eq!(legacy.config.effective_ticks_per_step(), 3);
+    assert_eq!(legacy.ag.state, AgState::Walk);
+    assert_eq!(legacy.ag.target, AgTarget::Wilson);
+
+    // 2. Proper Kit deterministic (fresh Ham Bat 1.0 -> 59.5 dmg, 10 blue caps) & randomized (0.85..1.0, 6..14).
+    let pk_det_cfg = SimConfig::proper_kit_15hz(false);
+    let mut pk_det = ArenaEnv::new(pk_det_cfg.clone(), 1302);
+    pk_det.player.hands = HandItem::Hambat;
+    assert!((pk_det.player.hambat_freshness - 1.0).abs() < 1e-6);
+    assert!((pk_det.player.weapon_damage() - HAMBAT_BASE_DAMAGE).abs() < 1e-4);
+    assert_eq!(pk_det.player.blue_cnt, 10);
+    assert_eq!(pk_det.config.effective_ticks_per_step(), 2);
+    assert_eq!(pk_det.ag.state, AgState::Idle);
+    assert_eq!(pk_det.ag.target, AgTarget::None);
+    assert!(pk_det.ag.wake_taunt_pending);
+
+    let pk_rand_cfg = SimConfig::proper_kit_15hz(true);
+    let mut min_fresh = 1.0f32;
+    let mut max_fresh = 0.0f32;
+    let mut min_blues = u32::MAX;
+    let mut max_blues = 0u32;
+    let mut min_wake = u32::MAX;
+    let mut max_wake = 0u32;
+    for s in 1310..1410u64 {
+        let e = ArenaEnv::new(pk_rand_cfg.clone(), s);
+        assert!(
+            (0.85..=1.0).contains(&e.player.hambat_freshness),
+            "Proper-kit randomized freshness out of [0.85, 1.0]: {}",
+            e.player.hambat_freshness
+        );
+        assert!(
+            (6..=14).contains(&e.player.blue_cnt),
+            "Proper-kit randomized blue_cnt out of 6..=14: {}",
+            e.player.blue_cnt
+        );
+        assert!(
+            (AG_WAKE_IDLE_MIN_TICKS..=AG_WAKE_IDLE_MAX_TICKS).contains(&e.ag.wake_idle_rem_ticks),
+            "Randomized wake_idle_rem_ticks out of bounds: {}",
+            e.ag.wake_idle_rem_ticks
+        );
+        min_fresh = min_fresh.min(e.player.hambat_freshness);
+        max_fresh = max_fresh.max(e.player.hambat_freshness);
+        min_blues = min_blues.min(e.player.blue_cnt);
+        max_blues = max_blues.max(e.player.blue_cnt);
+        min_wake = min_wake.min(e.ag.wake_idle_rem_ticks);
+        max_wake = max_wake.max(e.ag.wake_idle_rem_ticks);
+    }
+    assert!(min_fresh < 0.89 && max_fresh > 0.96, "Expected freshness spread across [0.85, 1.0], got [{min_fresh}, {max_fresh}]");
+    assert!(min_blues <= 7 && max_blues >= 13, "Expected blue_cnt spread across 6..=14, got [{min_blues}, {max_blues}]");
+    assert!(min_wake <= 35 && max_wake >= 75, "Expected wake delay spread across 24..=90, got [{min_wake}, {max_wake}]");
+
+    // 3. Native-Lua 15 Hz (ticks_per_step = 2): step() == 2 * step_single_tick(), wall-clock timeouts & step penalty scale.
+    let mut cfg15 = SimConfig::proper_kit_15hz(false);
+    cfg15.latency = LatencyConfig::fixed_ms(100.0);
+    let mut e15_a = ArenaEnv::new(cfg15.clone(), 1320);
+    let mut e15_b = ArenaEnv::new(cfg15.clone(), 1320);
+    for i in 0..45u32 {
+        let act = PolicyAction::new(((i % 16) + 1) as u8, VerbAction::None);
+        let r = e15_a.step(act);
+        assert_eq!(e15_a.tick, ((i + 1) * 2) as u64);
+        if i == 0 {
+            assert!((r.reward - (-0.0005 * (2.0 / 3.0))).abs() < 1e-6);
+        }
+        e15_b.latency.push(e15_b.tick, act, &mut e15_b.rng);
+        for _ in 0..2 {
+            e15_b.step_single_tick();
+        }
+        assert_eq!(e15_a.state_hash(), e15_b.state_hash(), "15 Hz tick/step mismatch at step {i}");
+    }
+    let mut to15_cfg = cfg15.clone();
+    to15_cfg.max_ticks = 6;
+    let mut to15 = ArenaEnv::new(to15_cfg, 1321);
+    assert!(!to15.step(PolicyAction::HOLD).done);
+    assert!(!to15.step(PolicyAction::HOLD).done);
+    let r3 = to15.step(PolicyAction::HOLD);
+    assert!(r3.done && r3.outcome == Outcome::Timeout && to15.tick == 6);
+
+    // 4. rev 13 AG opening `Idle -> Taunt` (~3.0s patient hold vs immediate <= 14.0u approach).
+    // 4a. Patient HOLD at World 7 start (dist = 18.16u > 14.0u):
+    //     Idle for 50 ticks (1.67s), Taunt for 40 ticks (1.33s), Walk/PawLoop only after ~3.0s!
+    let mut hold_cfg = SimConfig::proper_kit_15hz(false);
+    hold_cfg.latency = LatencyConfig::zero();
+    hold_cfg.spawn_spiders = false;
+    let mut e_hold = ArenaEnv::new(hold_cfg.clone(), 1330);
+    e_hold.shadow_pop_cd = 999.0;
+    assert_eq!(e_hold.ag.state, AgState::Idle);
+    for tk in 1..=AG_WAKE_IDLE_DEFAULT_TICKS {
+        e_hold.step_single_tick();
+        assert_eq!(e_hold.ag.state, AgState::Idle, "AG must stay Idle during hold tick {tk}");
+    }
+    e_hold.step_single_tick(); // tick 51 -> enters Taunt!
+    assert_eq!(e_hold.ag.state, AgState::Taunt, "AG must enter Taunt on wake-up");
+    assert!(!e_hold.ag.wake_taunt_pending);
+    assert_eq!(e_hold.ag.target, AgTarget::Wilson);
+    for tk in 1..AG_TAUNT_TICKS {
+        e_hold.step_single_tick();
+        assert_eq!(e_hold.ag.state, AgState::Taunt, "AG must stay in Taunt for full 40t (tick {tk})");
+    }
+    e_hold.step_single_tick(); // finishes Taunt -> Walk
+    assert_eq!(e_hold.ag.state, AgState::Walk);
+    e_hold.step_single_tick(); // Walk -> PawLoop
+    assert_eq!(e_hold.ag.state, AgState::PawLoop, "AG must begin PawLoop cleanly after Idle->Taunt wake-up");
+
+    // 4b. Walking straight North toward AG from 18.16u wakes AG into Taunt right at <= 14.0u (< tick 50)!
+    let mut e_walk = ArenaEnv::new(hold_cfg.clone(), 1331);
+    e_walk.shadow_pop_cd = 999.0;
+    let mut wake_tick = None;
+    let mut wake_dist = 0.0f32;
+    for step_i in 0..30u32 {
+        // move_dir = 5 is pure North (+Z)
+        e_walk.step(PolicyAction::new(5, VerbAction::None));
+        if wake_tick.is_none() && e_walk.ag.state == AgState::Taunt {
+            wake_tick = Some(e_walk.tick);
+            wake_dist = ((e_walk.ag.x - e_walk.player.x).powi(2) + (e_walk.ag.z - e_walk.player.z).powi(2)).sqrt();
+            break;
+        }
+        assert_eq!(e_walk.ag.state, AgState::Idle, "AG must remain Idle until Wilson reaches <= 14.0u (step {step_i})");
+    }
+    let wt = wake_tick.expect("Walking North toward AG must trigger Idle->Taunt wake-up");
+    assert!(wt < AG_WAKE_IDLE_DEFAULT_TICKS as u64, "Approaching <= 14.0u must wake AG before 50-tick hold timer (wt={wt})");
+    assert!(wake_dist <= AG_WAKE_AGGRO_DIST + 0.05 && wake_dist >= AG_WAKE_AGGRO_DIST - 0.6, "Expected wake near 14.0u, got {wake_dist:.2}u");
+
+    // 5. state_hash sensitivity + FFI CSimConfig validation & 15 Hz multithread determinism.
+    let h_leg = legacy.state_hash();
+    let mut c_tps2 = SimConfig::default();
+    c_tps2.ticks_per_step = 2;
+    assert_ne!(h_leg, ArenaEnv::new(c_tps2, 1301).state_hash(), "state_hash must cover ticks_per_step");
+    let mut c_wk = SimConfig::default();
+    c_wk.spawn_idle_wakeup = true;
+    assert_ne!(h_leg, ArenaEnv::new(c_wk, 1301).state_hash(), "state_hash must cover spawn_idle_wakeup");
+
+    assert_eq!(std::mem::size_of::<CSimConfig>(), 44);
+    let mut bad_tps = CSimConfig::default();
+    bad_tps.ticks_per_step = 7;
+    assert!(bad_tps.to_sim_config().is_err());
+    let mut bad_hb = CSimConfig::default();
+    bad_hb.start_hambat_freshness = 1.5;
+    assert!(bad_hb.to_sim_config().is_err());
+    let mut bad_bc = CSimConfig::default();
+    bad_bc.start_bluecaps = 65;
+    assert!(bad_bc.to_sim_config().is_err());
+
+    let c_pk = CSimConfig {
+        randomize: 1,
+        ticks_per_step: 2,
+        spawn_idle_wakeup: 1,
+        rtt_mean_ms: 105.0,
+        rtt_jitter_ms: 35.0,
+        rtt_min_ms: 50.0,
+        rtt_max_ms: 165.0,
+        start_hambat_freshness: 1.0,
+        start_bluecaps: 10,
+        ..CSimConfig::default()
+    };
+    let mut v1 = VecEnv::new(8, 1, c_pk).expect("1t proper-kit 15 Hz VecEnv");
+    let mut v4 = VecEnv::new(8, 4, c_pk).expect("4t proper-kit 15 Hz VecEnv");
+    let seeds: Vec<u64> = (1400..1408).collect();
+    let mut o1 = vec![0.0f32; 8 * OBS_DIM];
+    let mut o4 = vec![0.0f32; 8 * OBS_DIM];
+    let mut mm1 = vec![0u8; 8 * MOVE_ACTIONS];
+    let mut mm4 = vec![0u8; 8 * MOVE_ACTIONS];
+    let mut vm1 = vec![0u8; 8 * VERB_ACTIONS];
+    let mut vm4 = vec![0u8; 8 * VERB_ACTIONS];
+    unsafe {
+        v1.reset_raw(seeds.as_ptr(), o1.as_mut_ptr(), std::ptr::null_mut(), mm1.as_mut_ptr(), vm1.as_mut_ptr()).unwrap();
+        v4.reset_raw(seeds.as_ptr(), o4.as_mut_ptr(), std::ptr::null_mut(), mm4.as_mut_ptr(), vm4.as_mut_ptr()).unwrap();
+    }
+    assert_eq!(o1, o4, "1t vs 4t proper-kit 15 Hz reset obs must be bit-identical");
+    for i in 0..8 {
+        let fresh = o1[i * OBS_DIM + 14];
+        let blues = (o1[i * OBS_DIM + 20] * 5.0).round() as u32;
+        assert!((0.85..=1.0).contains(&fresh), "env {i} freshness={fresh}");
+        assert!((6..=14).contains(&blues), "env {i} blues={blues}");
+        assert!(o1[i * OBS_DIM + 45] > 0.5, "env {i} AG must spawn Idle");
+    }
 }

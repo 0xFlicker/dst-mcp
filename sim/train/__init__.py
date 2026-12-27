@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 # Pinned ABI, dimensions, and schema/engine locks (must match sim/dst-ag-sim/src/{config,ffi}.rs).
-FFI_ABI_VERSION = 1
+FFI_ABI_VERSION = 2
 OBS_DIM = 196
 CRITIC_EXTRA_DIM = 16
 MOVE_ACTIONS = 17
 VERB_ACTIONS = 18
 EXPECTED_OBS_SCHEMA_HASH = 0x1450_6574_103C_945D
-EXPECTED_ENGINE_FINGERPRINT = 0x1D52_1470_6EB6_F0BC
+EXPECTED_ENGINE_FINGERPRINT = 0x46A1_3B7A_2321_DD7D
 
 VERB_NAMES = (
     "NONE",

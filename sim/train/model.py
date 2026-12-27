@@ -460,6 +460,7 @@ def load_checkpoint(
     path: Path | str,
     device: torch.device | str = "cpu",
     load_critic: bool = True,
+    allow_engine_fingerprint_mismatch: bool = False,
 ) -> tuple[ActorCritic, dict[str, Any]]:
     ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
     if ckpt.get("obs_schema_hash") != EXPECTED_OBS_SCHEMA_HASH:
@@ -467,7 +468,7 @@ def load_checkpoint(
             f"Checkpoint {path} obs_schema_hash mismatch: "
             f"{ckpt.get('obs_schema_hash')} != {EXPECTED_OBS_SCHEMA_HASH:016x}"
         )
-    if ckpt.get("engine_fingerprint") != EXPECTED_ENGINE_FINGERPRINT:
+    if (not allow_engine_fingerprint_mismatch) and ckpt.get("engine_fingerprint") != EXPECTED_ENGINE_FINGERPRINT:
         raise RuntimeError(
             f"Checkpoint {path} engine_fingerprint mismatch: "
             f"{ckpt.get('engine_fingerprint')} != {EXPECTED_ENGINE_FINGERPRINT:016x}"

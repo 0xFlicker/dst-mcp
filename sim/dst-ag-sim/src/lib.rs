@@ -116,7 +116,8 @@ pub struct ArenaEnv {
 }
 
 impl ArenaEnv {
-    pub fn new(config: SimConfig, seed: u64) -> Self {
+    pub fn new(mut config: SimConfig, seed: u64) -> Self {
+        config.ticks_per_step = config.effective_ticks_per_step();
         let mut rng = Rng::seed(seed);
         let kit = Self::sample_kit(&config, &mut rng);
         let effective_spiders = if config.randomize && config.spawn_spiders {
@@ -136,7 +137,17 @@ impl ArenaEnv {
             player.x = arena.spawn_x;
             player.z = arena.spawn_z;
         }
-        let ag = AncientGuardian::spawn(kit.ag_x, kit.ag_z);
+        let ag = if config.spawn_idle_wakeup {
+            let wake_ticks = if config.randomize {
+                AG_WAKE_IDLE_MIN_TICKS
+                    + rng.range_u32(AG_WAKE_IDLE_MAX_TICKS - AG_WAKE_IDLE_MIN_TICKS + 1)
+            } else {
+                AG_WAKE_IDLE_DEFAULT_TICKS
+            };
+            AncientGuardian::spawn_idle_wakeup(kit.ag_x, kit.ag_z, wake_ticks)
+        } else {
+            AncientGuardian::spawn(kit.ag_x, kit.ag_z)
+        };
         player.update_lighting(&arena, ag.fire_pos());
         let latency = LatencyQueue::new(config.latency.clone(), &mut rng);
 
@@ -186,10 +197,28 @@ impl ArenaEnv {
 
     fn sample_kit(config: &SimConfig, rng: &mut Rng) -> StartingKit {
         let mut kit = config.kit.clone();
+        if config.start_hambat_freshness > 0.0 {
+            kit.hambat_freshness = config.start_hambat_freshness.clamp(0.01, 1.0);
+        }
+        if config.start_bluecaps >= 0 {
+            kit.blue_cnt = config.start_bluecaps as u32;
+        }
         if config.randomize {
             kit.hp = rng.range_f32(90.0, 150.0);
             kit.sanity = rng.range_f32(0.0, 80.0);
-            kit.hambat_freshness = rng.range_f32(0.25, 0.90);
+            if config.start_hambat_freshness > 0.0 {
+                let hi = config.start_hambat_freshness.clamp(0.01, 1.0);
+                let lo = (hi - 0.15).max(0.01);
+                kit.hambat_freshness = rng.range_f32(lo, hi);
+            } else {
+                kit.hambat_freshness = rng.range_f32(0.25, 0.90);
+            }
+            if config.start_bluecaps >= 0 {
+                let center = config.start_bluecaps as u32;
+                let lo = center.saturating_sub(4);
+                let hi = center.saturating_add(4);
+                kit.blue_cnt = lo + rng.range_u32(hi - lo + 1);
+            }
             kit.head_pct = rng.range_f32(0.40, 1.00);
             kit.lantern_pct = rng.range_f32(0.40, 1.00);
             let ang = rng.range_f32(0.0, std::f32::consts::TAU);
@@ -321,14 +350,25 @@ impl ArenaEnv {
             mix_u64(((mv as u64) << 8) | v as u64);
         }
         mix_u64(self.config.max_ticks as u64);
+        let tps = self.config.effective_ticks_per_step();
+        if tps != TICKS_PER_ACTION {
+            mix_u64(tps as u64);
+        }
         mix_u64(
-            ((self.config.randomize as u64) << 4)
+            ((self.config.spawn_idle_wakeup as u64) << 5)
+                | ((self.config.randomize as u64) << 4)
                 | ((self.config.spawn_ruins_nightmare as u64) << 3)
                 | ((self.config.torch_skill as u64) << 2)
                 | ((self.config.spawn_spiders as u64) << 1)
                 | (self.config.require_chest_open as u64),
         );
         mix_f32(&mut mix_u64, self.config.pillar_jitter);
+        if self.config.start_hambat_freshness >= 0.0 {
+            mix_f32(&mut mix_u64, self.config.start_hambat_freshness);
+        }
+        if self.config.start_bluecaps >= 0 {
+            mix_u64(self.config.start_bluecaps as u64);
+        }
         mix_u64(self.shadow_target_pop as u64);
         mix_f32(&mut mix_u64, self.shadow_pop_cd);
         match self.shadow_spawn_cd {
@@ -446,6 +486,7 @@ impl ArenaEnv {
             AgTarget::Spider(id) => 2 | ((id as u64) << 8),
         });
         mix_u64(a.retarget_ticks as u64);
+        mix_u64(((a.wake_taunt_pending as u64) << 32) | a.wake_idle_rem_ticks as u64);
         mix_f32(&mut mix_u64, a.atk_cd);
         mix_f32(&mut mix_u64, a.leap_cd);
         mix_f32(&mut mix_u64, a.rammed_cd);
@@ -624,7 +665,7 @@ impl ArenaEnv {
         h
     }
 
-    /// Advance 1 policy step (10 Hz = `TICKS_PER_ACTION` = 3 simulation ticks at 30 Hz).
+    /// Advance 1 policy step (`config.effective_ticks_per_step()` ticks at 30 Hz; default 3 = 10 Hz, 2 = 15 Hz).
     pub fn step(&mut self, action: PolicyAction) -> StepResult {
         if self.done {
             // If `step_single_tick()` reached a terminal state before `step()`, still deliver
@@ -660,14 +701,19 @@ impl ArenaEnv {
         let prev_shadow_kills = self.shadow_kills;
         self.latency.push(self.tick, action, &mut self.rng);
 
-        for _ in 0..TICKS_PER_ACTION {
+        let tps = self.config.effective_ticks_per_step();
+        for _ in 0..tps {
             if self.done {
                 break;
             }
             self.step_single_tick();
         }
 
-        let mut reward = -0.0005;
+        let mut reward = if tps == TICKS_PER_ACTION {
+            -0.0005
+        } else {
+            -0.0005 * ((tps as f32) / (TICKS_PER_ACTION as f32))
+        };
         let dmg_delta = (self.ag.total_damage_taken - prev_ag_dmg).max(0.0);
         let dmg_r = (5.0 * (dmg_delta / AG_MAX_HP)).min((5.0 - self.reward_damage_paid).max(0.0));
         reward += dmg_r;

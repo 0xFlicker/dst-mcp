@@ -60,7 +60,10 @@ pub const DST_TARGET_BUILD: &str = "768736";
 ///   removed at Frame 18, transitioning to `attack_post` `atk_pst` 2.10s -> `Remove()` when
 ///   Wilson steps outside `6.0u` instead of returning to 30s `Active`), enabling safe tentacle
 ///   baiting to clear Phase 2 tentacles ~4x faster (`~7.1s` vs `31.2s`).
-pub const SIM_SEMANTICS_REV: u32 = 12;
+/// - rev 13: configurable proper-kit starting supplies (`start_hambat_freshness`, `start_bluecaps`),
+///   native-Lua `15 Hz` cadence (`ticks_per_step` in `1..=6`, default `3`), and optional live-exact
+///   AG spawn wake-up (`idle -> taunt` ~3.0s / approach <= 14.0u, eliminating opening-charge parity gap).
+pub const SIM_SEMANTICS_REV: u32 = 13;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -322,6 +325,10 @@ pub const AG_WALK_SPEED: f32 = 5.0;
 pub const AG_CHARGE_SPEED: f32 = 17.0;
 pub const AG_PHYSICS_RADIUS: f32 = 2.2;
 pub const AG_TARGET_DIST: f32 = 25.0; // MINOTAUR_TARGET_DIST = 25 (tuning.lua)
+pub const AG_WAKE_AGGRO_DIST: f32 = 14.0; // minotaurbrain.lua START_FACE_DIST = 14 (empirical live wake 12.95..14.44u)
+pub const AG_WAKE_IDLE_MIN_TICKS: u32 = 24; // 0.80s min opening idle under randomization
+pub const AG_WAKE_IDLE_DEFAULT_TICKS: u32 = 50; // 1.67s idle + 40t (1.33s) taunt = 3.00s deterministic wake-up
+pub const AG_WAKE_IDLE_MAX_TICKS: u32 = 90; // 3.00s max opening idle under randomization
 pub const AG_RETARGET_TICKS: u32 = 90; // Exact 3.0s @ 30 Hz (minotaur.lua SetRetargetFunction(3, Retarget))
 pub const AG_RETARGET_SECS: f32 = (AG_RETARGET_TICKS as f32) / 30.0;
 pub const AG_MELEE_TRIGGER_DIST: f32 = 4.10; // CalcAttackRange = target(0.5) + attackrange(3.6) (minotaur.lua SetRange(3.6, 4.6))
@@ -597,6 +604,17 @@ pub struct SimConfig {
     /// Require surviving the 3s chest spawn and opening `minotaurchest` with tentacles cleared after AG kill.
     pub require_chest_open: bool,
     pub max_ticks: u32,
+    /// Number of 30 Hz simulation ticks per policy step (`3` = 10 Hz legacy default, `2` = 15 Hz native Lua; `1..=6`).
+    pub ticks_per_step: u32,
+    /// Model real World 7 AG spawn wake-up (`Idle` -> `Taunt` ~3.0s or on approach <= `14.0u`)
+    /// instead of instant tick-0 `Walk`/`PawLoop`. Defaults to `false` for backward compatibility.
+    pub spawn_idle_wakeup: bool,
+    /// Optional Ham Bat freshness override (`< 0.0` = legacy `0.387` / rand `0.25..0.90`;
+    /// `0.01..=1.0` = exact when `!randomize`, or `[max(0.01, v-0.15), v]` when `randomize`, e.g. `1.0` -> `0.85..1.0`).
+    pub start_hambat_freshness: f32,
+    /// Optional raw blue_cap count override (`< 0` = legacy `3`;
+    /// `>= 0` = exact when `!randomize`, or `[v.saturating_sub(4)..=v+4]` when `randomize`, e.g. `10` -> `6..=14`).
+    pub start_bluecaps: i32,
 }
 
 impl Default for SimConfig {
@@ -611,11 +629,21 @@ impl Default for SimConfig {
             spawn_spiders: true,
             require_chest_open: true,
             max_ticks: MAX_EPISODE_TICKS,
+            ticks_per_step: TICKS_PER_ACTION,
+            spawn_idle_wakeup: false,
+            start_hambat_freshness: -1.0,
+            start_bluecaps: -1,
         }
     }
 }
 
 impl SimConfig {
+    /// Clamped 30 Hz ticks per policy step (`1..=6`, default `3`).
+    #[inline]
+    pub fn effective_ticks_per_step(&self) -> u32 {
+        self.ticks_per_step.clamp(1, 6)
+    }
+
     pub fn randomized_training() -> Self {
         Self {
             randomize: true,
@@ -628,6 +656,39 @@ impl SimConfig {
             },
             ..Self::default()
         }
+    }
+
+    /// Proper-kit `15 Hz` native-Lua configuration (fresh Ham Bat `1.0` / `0.85..1.0`,
+    /// `10` / `6..14` blue caps, `rev 13` `idle -> taunt` spawn wake-up, live-calibrated RTT).
+    pub fn proper_kit_15hz(randomize: bool) -> Self {
+        let mut cfg = if randomize {
+            Self {
+                randomize: true,
+                pillar_jitter: 1.5,
+                latency: LatencyConfig {
+                    mean_ms: 105.0,
+                    jitter_ms: 35.0,
+                    min_ms: 50.0,
+                    max_ms: 165.0,
+                },
+                ..Self::default()
+            }
+        } else {
+            Self {
+                latency: LatencyConfig {
+                    mean_ms: 100.0,
+                    jitter_ms: 25.0,
+                    min_ms: 60.0,
+                    max_ms: 145.0,
+                },
+                ..Self::default()
+            }
+        };
+        cfg.ticks_per_step = 2;
+        cfg.spawn_idle_wakeup = true;
+        cfg.start_hambat_freshness = 1.0;
+        cfg.start_bluecaps = 10;
+        cfg
     }
 }
 
@@ -889,6 +950,10 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, SPIDER_SHARE_TARGET_DIST.to_bits() as u64);
     mix(&mut h, MAX_SPIDERS as u64);
     mix(&mut h, AG_TARGET_DIST.to_bits() as u64);
+    mix(&mut h, AG_WAKE_AGGRO_DIST.to_bits() as u64);
+    mix(&mut h, AG_WAKE_IDLE_MIN_TICKS as u64);
+    mix(&mut h, AG_WAKE_IDLE_DEFAULT_TICKS as u64);
+    mix(&mut h, AG_WAKE_IDLE_MAX_TICKS as u64);
     mix(&mut h, AG_RETARGET_TICKS as u64);
     mix(&mut h, AG_RETARGET_SECS.to_bits() as u64);
     mix(&mut h, CHEST_SPAWN_DELAY_TICKS as u64);

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
@@ -87,17 +88,30 @@ def _run_queue(
     num_threads: int = 8,
     action_seed: int = 12345,
     record_trajectories: bool = False,
+    *,
+    rtt_jitter_ms: float = 0.0,
+    ticks_per_step: int = 3,
+    spawn_idle_wakeup: bool = False,
+    start_hambat_freshness: float = -1.0,
+    start_bluecaps: int = -1,
+    lib_path: Optional[Path] = None,
 ) -> QueueReport:
     n = len(seeds)
+    rtt_min = max(0.0, rtt_ms - rtt_jitter_ms) if rtt_jitter_ms > 0.0 else rtt_ms
+    rtt_max = (rtt_ms + rtt_jitter_ms) if rtt_jitter_ms > 0.0 else rtt_ms
     cfg = SimConfigSpec(
         randomize=False,
         spawn_spiders=spawn_spiders,
         require_chest_open=True,
         auto_reset=False,
+        ticks_per_step=ticks_per_step,
+        spawn_idle_wakeup=spawn_idle_wakeup,
         rtt_mean_ms=rtt_ms,
-        rtt_jitter_ms=0.0,
-        rtt_min_ms=rtt_ms,
-        rtt_max_ms=rtt_ms,
+        rtt_jitter_ms=rtt_jitter_ms,
+        rtt_min_ms=rtt_min,
+        rtt_max_ms=rtt_max,
+        start_hambat_freshness=start_hambat_freshness,
+        start_bluecaps=start_bluecaps,
     )
     verb_counts = np.zeros((VERB_ACTIONS,), dtype=np.int64)
     logit_sum = np.zeros((VERB_ACTIONS,), dtype=np.float64)
@@ -106,13 +120,19 @@ def _run_queue(
     rec_moves: Optional[list[list[int]]] = [[] for _ in range(n)] if record_trajectories else None
     rec_verbs: Optional[list[list[int]]] = [[] for _ in range(n)] if record_trajectories else None
 
-    with ArenaVecEnv(num_envs=n, num_threads=min(num_threads, n), config=cfg, with_critic_extra=False) as env:
+    with ArenaVecEnv(
+        num_envs=n,
+        num_threads=min(num_threads, n),
+        config=cfg,
+        with_critic_extra=False,
+        lib_path=lib_path,
+    ) as env:
         obs, _, mm, vm = env.reset(seeds)
         alive = np.ones((n,), dtype=bool)
         episodes: list[Optional[dict]] = [None] * n
 
         ep_rngs = [_episode_rng(action_seed, int(sd), spawn_spiders) for sd in seeds]
-        baseline = ScriptedBaselineBatch(n) if agent_kind == "baseline" else None
+        baseline = ScriptedBaselineBatch(n, lib_path=lib_path) if agent_kind == "baseline" else None
         h_actor = model.actor.init_hidden(n, device) if (model is not None and deterministic) else None
         h_actors_single = (
             [model.actor.init_hidden(1, device) for _ in range(n)]
@@ -121,7 +141,8 @@ def _run_queue(
         )
 
         try:
-            max_steps = 9050
+            eff_tps = max(1, min(6, int(ticks_per_step)))
+            max_steps = int(math.ceil(27_000 / eff_tps)) + 50
             for _ in range(max_steps):
                 if not np.any(alive):
                     break
@@ -283,8 +304,16 @@ def run_behavior_runner(
     print_tables: bool = True,
     action_seed: int = 12345,
     trajectories_out: Optional[dict[tuple[int, bool], tuple[np.ndarray, np.ndarray]]] = None,
+    *,
+    rtt_jitter_ms: float = 0.0,
+    ticks_per_step: int = 3,
+    spawn_idle_wakeup: bool = False,
+    start_hambat_freshness: float = -1.0,
+    start_bluecaps: int = -1,
+    num_threads: int = 8,
+    lib_path: Optional[Path] = None,
 ) -> dict:
-    """Run the full 4-table Behavior Runner across both stratified Day 9.74 queues."""
+    """Run the full 4-table Behavior Runner across both stratified Day 9.74 / Proper-Kit queues."""
     if split == "val":
         s_on, s_off = VAL_SEEDS_SPIDERS_ON, VAL_SEEDS_SPIDERS_OFF
     elif split == "test":
@@ -298,9 +327,12 @@ def run_behavior_runner(
     if model is not None:
         model.eval()
 
+    hz_tag = f"{30.0 / max(1, ticks_per_step):.0f}Hz"
+    kit_tag = "ProperKit" if (start_hambat_freshness > 0.0 or start_bluecaps >= 0) else "Day9.74"
+    rtt_tag = f"{rtt_ms:.0f}±{rtt_jitter_ms:.0f}ms" if rtt_jitter_ms > 0.0 else f"{rtt_ms:.0f}ms"
     rec_flag = trajectories_out is not None
     q_on = _run_queue(
-        f"Day9.74 Spiders=ON  @{rtt_ms:.0f}ms",
+        f"{kit_tag} {hz_tag} Sp=ON  @{rtt_tag}",
         s_on,
         True,
         rtt_ms,
@@ -308,11 +340,18 @@ def run_behavior_runner(
         model,
         device,
         deterministic=deterministic,
+        num_threads=num_threads,
         action_seed=action_seed,
         record_trajectories=rec_flag,
+        rtt_jitter_ms=rtt_jitter_ms,
+        ticks_per_step=ticks_per_step,
+        spawn_idle_wakeup=spawn_idle_wakeup,
+        start_hambat_freshness=start_hambat_freshness,
+        start_bluecaps=start_bluecaps,
+        lib_path=lib_path,
     )
     q_off = _run_queue(
-        f"Day9.74 Spiders=OFF @{rtt_ms:.0f}ms",
+        f"{kit_tag} {hz_tag} Sp=OFF @{rtt_tag}",
         s_off,
         False,
         rtt_ms,
@@ -320,8 +359,15 @@ def run_behavior_runner(
         model,
         device,
         deterministic=deterministic,
+        num_threads=num_threads,
         action_seed=action_seed,
         record_trajectories=rec_flag,
+        rtt_jitter_ms=rtt_jitter_ms,
+        ticks_per_step=ticks_per_step,
+        spawn_idle_wakeup=spawn_idle_wakeup,
+        start_hambat_freshness=start_hambat_freshness,
+        start_bluecaps=start_bluecaps,
+        lib_path=lib_path,
     )
     if trajectories_out is not None:
         if q_on.trajectories is not None:
@@ -372,6 +418,11 @@ def run_behavior_runner(
         "label": label,
         "split": split,
         "rtt_ms": rtt_ms,
+        "rtt_jitter_ms": rtt_jitter_ms,
+        "ticks_per_step": int(ticks_per_step),
+        "spawn_idle_wakeup": bool(spawn_idle_wakeup),
+        "start_hambat_freshness": float(start_hambat_freshness),
+        "start_bluecaps": int(start_bluecaps),
         "deterministic": deterministic,
         "action_seed": int(action_seed),
         "obs_schema_hash": f"{EXPECTED_OBS_SCHEMA_HASH:016x}",
@@ -452,19 +503,32 @@ def export_policy_replay(
     action_seed: int = 12345,
     recorded_actions: Optional[tuple[Sequence[int], Sequence[int]]] = None,
     actions_out: Optional[list[tuple[int, int]]] = None,
+    *,
+    rtt_jitter_ms: float = 0.0,
+    ticks_per_step: int = 3,
+    spawn_idle_wakeup: bool = False,
+    start_hambat_freshness: float = -1.0,
+    start_bluecaps: int = -1,
+    lib_path: Optional[Path] = None,
 ) -> dict:
     """Run 1 reproducible episode and write a `sim/viewer/index.html`-compatible replay JSON.
     When `recorded_actions=(moves, verbs)` is provided, replays that exact scored sequence;
     otherwise uses the identical per-episode `[1, OBS_DIM]` inference and action RNG as `_run_queue`."""
+    rtt_min = max(0.0, rtt_ms - rtt_jitter_ms) if rtt_jitter_ms > 0.0 else rtt_ms
+    rtt_max = (rtt_ms + rtt_jitter_ms) if rtt_jitter_ms > 0.0 else rtt_ms
     cfg = SimConfigSpec(
         randomize=False,
         spawn_spiders=spawn_spiders,
         require_chest_open=True,
         auto_reset=False,
+        ticks_per_step=ticks_per_step,
+        spawn_idle_wakeup=spawn_idle_wakeup,
         rtt_mean_ms=rtt_ms,
-        rtt_jitter_ms=0.0,
-        rtt_min_ms=rtt_ms,
-        rtt_max_ms=rtt_ms,
+        rtt_jitter_ms=rtt_jitter_ms,
+        rtt_min_ms=rtt_min,
+        rtt_max_ms=rtt_max,
+        start_hambat_freshness=start_hambat_freshness,
+        start_bluecaps=start_bluecaps,
     )
     if model is not None:
         model.eval()
@@ -486,9 +550,9 @@ def export_policy_replay(
         rec_m = raw_m.astype(np.uint8, copy=False)
         rec_v = raw_v.astype(np.uint8, copy=False)
 
-    with ArenaVecEnv(num_envs=1, num_threads=1, config=cfg, with_critic_extra=False) as env:
+    with ArenaVecEnv(num_envs=1, num_threads=1, config=cfg, with_critic_extra=False, lib_path=lib_path) as env:
         obs, _, mm, vm = env.reset([seed])
-        baseline = ScriptedBaselineBatch(1) if (recorded_actions is None and agent_kind == "baseline") else None
+        baseline = ScriptedBaselineBatch(1, lib_path=lib_path) if (recorded_actions is None and agent_kind == "baseline") else None
         h_actor = model.actor.init_hidden(1, device) if (recorded_actions is None and model is not None) else None
         ep_rng = _episode_rng(action_seed, int(seed), spawn_spiders)
 
@@ -498,7 +562,8 @@ def export_policy_replay(
             prev_p2 = False
             final_stats = None
             try:
-                max_steps = len(rec_m) if rec_m is not None else 9050
+                eff_tps = max(1, min(6, int(ticks_per_step)))
+                max_steps = len(rec_m) if rec_m is not None else (int(math.ceil(27_000 / eff_tps)) + 50)
                 for step_i in range(max_steps):
                     if rec_m is not None and rec_v is not None:
                         moves = np.array([int(rec_m[step_i])], dtype=np.uint8)
@@ -578,6 +643,13 @@ def main() -> None:
     parser.add_argument("--agent", required=True, help="'random', 'baseline', or path to checkpoint .pt")
     parser.add_argument("--split", default="val", choices=["val", "test"])
     parser.add_argument("--rtt", type=float, default=200.0)
+    parser.add_argument("--rtt-jitter", type=float, default=0.0)
+    parser.add_argument("--ticks-per-step", type=int, default=3)
+    parser.add_argument("--spawn-idle-wakeup", action="store_true")
+    parser.add_argument("--start-hambat-freshness", type=float, default=-1.0)
+    parser.add_argument("--start-bluecaps", type=int, default=-1)
+    parser.add_argument("--proper-kit-15hz", action="store_true", help="Preset: 15 Hz, 100±25ms RTT, fresh hambat 1.0, 10 bluecaps, rev 13 idle->taunt wake-up")
+    parser.add_argument("--allow-fp-mismatch", action="store_true")
     parser.add_argument("--max-seeds", type=int, default=None)
     parser.add_argument("--stochastic", action="store_true")
     parser.add_argument("--action-seed", type=int, default=12345)
@@ -587,6 +659,15 @@ def main() -> None:
     parser.add_argument("--save-json", type=str, default=None)
     args = parser.parse_args()
 
+    if args.proper_kit_15hz:
+        args.ticks_per_step = 2
+        args.spawn_idle_wakeup = True
+        args.start_hambat_freshness = 1.0
+        args.start_bluecaps = 10
+        if args.rtt == 200.0 and args.rtt_jitter == 0.0:
+            args.rtt = 100.0
+            args.rtt_jitter = 25.0
+
     device = torch.device("cpu")
     model = None
     if args.agent in ("random", "baseline"):
@@ -594,7 +675,22 @@ def main() -> None:
         label = args.agent
     else:
         kind = "policy"
-        model, meta = load_checkpoint(args.agent, device=device, load_critic=False)
+        ck_hdr = torch.load(Path(args.agent), map_location="cpu", weights_only=True)
+        if ck_hdr.get("kind") == "ag_lua_student":
+            from .lua_ag_student import load_ag_lua_student_checkpoint
+            model, meta = load_ag_lua_student_checkpoint(
+                args.agent,
+                device=device,
+                load_critic=False,
+                allow_engine_fingerprint_mismatch=args.allow_fp_mismatch,
+            )
+        else:
+            model, meta = load_checkpoint(
+                args.agent,
+                device=device,
+                load_critic=False,
+                allow_engine_fingerprint_mismatch=args.allow_fp_mismatch,
+            )
         label = Path(args.agent).name
 
     trajectories: Optional[dict[tuple[int, bool], tuple[np.ndarray, np.ndarray]]] = (
@@ -607,6 +703,11 @@ def main() -> None:
         device=device,
         split=args.split,
         rtt_ms=args.rtt,
+        rtt_jitter_ms=args.rtt_jitter,
+        ticks_per_step=args.ticks_per_step,
+        spawn_idle_wakeup=args.spawn_idle_wakeup,
+        start_hambat_freshness=args.start_hambat_freshness,
+        start_bluecaps=args.start_bluecaps,
         deterministic=not args.stochastic,
         max_seeds_per_queue=args.max_seeds,
         print_tables=True,
@@ -632,6 +733,11 @@ def main() -> None:
             seed=replay_seed,
             spawn_spiders=sp_on,
             rtt_ms=args.rtt,
+            rtt_jitter_ms=args.rtt_jitter,
+            ticks_per_step=args.ticks_per_step,
+            spawn_idle_wakeup=args.spawn_idle_wakeup,
+            start_hambat_freshness=args.start_hambat_freshness,
+            start_bluecaps=args.start_bluecaps,
             out_path=args.export_replay,
             label=f"{label}_seed_{replay_seed}",
             device=device,

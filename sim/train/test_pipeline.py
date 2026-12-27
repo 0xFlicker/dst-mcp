@@ -155,11 +155,11 @@ class TestSimTrainPipeline(unittest.TestCase):
         self.assertEqual(lib.dst_sim_obs_schema_hash(), EXPECTED_OBS_SCHEMA_HASH)
         self.assertEqual(lib.dst_sim_engine_fingerprint(), EXPECTED_ENGINE_FINGERPRINT)
         self.assertEqual(ctypes.sizeof(CEpisodeStats), 128)
-        self.assertEqual(ctypes.sizeof(CSimConfig), 36)
+        self.assertEqual(ctypes.sizeof(CSimConfig), 44)
 
         # F-023: stale pre-fix simulator revision fingerprint must be rejected by loader validation!
         class _StaleLib:
-            dst_sim_abi_version = staticmethod(lambda: 1)
+            dst_sim_abi_version = staticmethod(lambda: 2)
             dst_sim_obs_dim = staticmethod(lambda: OBS_DIM)
             dst_sim_critic_extra_dim = staticmethod(lambda: CRITIC_EXTRA_DIM)
             dst_sim_move_actions = staticmethod(lambda: MOVE_ACTIONS)

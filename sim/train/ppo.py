@@ -270,7 +270,7 @@ def _build_training_env_specs(
     spawn_ruins_nightmare: bool,
     spider_frac: float = 0.5,
 ) -> list[tuple[int, SimConfigSpec]]:
-    """Partition `num_envs` between domain-randomized and exact Day 9.74 (Spiders ON/OFF) pools."""
+    """Partition `num_envs` between domain-randomized and exact-kit (Spiders ON/OFF) pools."""
     n_exact = int(round(num_envs * exact_kit_frac))
     n_rand = num_envs - n_exact
     env_specs: list[tuple[int, SimConfigSpec]] = []
@@ -293,11 +293,15 @@ def _build_training_env_specs(
                         spawn_spiders=True,
                         require_chest_open=True,
                         auto_reset=True,
-                        rtt_mean_ms=200.0,
-                        rtt_jitter_ms=25.0,
-                        rtt_min_ms=150.0,
-                        rtt_max_ms=250.0,
+                        ticks_per_step=train_cfg.ticks_per_step,
+                        spawn_idle_wakeup=train_cfg.spawn_idle_wakeup,
+                        rtt_mean_ms=train_cfg.rtt_mean_ms if train_cfg.rtt_mean_ms >= 0.0 else 200.0,
+                        rtt_jitter_ms=train_cfg.rtt_jitter_ms if train_cfg.rtt_jitter_ms >= 0.0 else 25.0,
+                        rtt_min_ms=train_cfg.rtt_min_ms if train_cfg.rtt_min_ms >= 0.0 else 150.0,
+                        rtt_max_ms=train_cfg.rtt_max_ms if train_cfg.rtt_max_ms >= 0.0 else 250.0,
                         dense_reward_scale=1.0,
+                        start_hambat_freshness=train_cfg.start_hambat_freshness,
+                        start_bluecaps=train_cfg.start_bluecaps,
                     ),
                 )
             )
@@ -312,11 +316,15 @@ def _build_training_env_specs(
                         spawn_spiders=False,
                         require_chest_open=True,
                         auto_reset=True,
-                        rtt_mean_ms=200.0,
-                        rtt_jitter_ms=25.0,
-                        rtt_min_ms=150.0,
-                        rtt_max_ms=250.0,
+                        ticks_per_step=train_cfg.ticks_per_step,
+                        spawn_idle_wakeup=train_cfg.spawn_idle_wakeup,
+                        rtt_mean_ms=train_cfg.rtt_mean_ms if train_cfg.rtt_mean_ms >= 0.0 else 200.0,
+                        rtt_jitter_ms=train_cfg.rtt_jitter_ms if train_cfg.rtt_jitter_ms >= 0.0 else 25.0,
+                        rtt_min_ms=train_cfg.rtt_min_ms if train_cfg.rtt_min_ms >= 0.0 else 150.0,
+                        rtt_max_ms=train_cfg.rtt_max_ms if train_cfg.rtt_max_ms >= 0.0 else 250.0,
                         dense_reward_scale=1.0,
+                        start_hambat_freshness=train_cfg.start_hambat_freshness,
+                        start_bluecaps=train_cfg.start_bluecaps,
                     ),
                 )
             )
@@ -626,6 +634,7 @@ def _compute_discipline_penalties(
     overcraft_pen: float = 0.0,
     weak_ag_pen: float = 0.0,
     dark_unequip_pen: float = 0.0,
+    bare_head_pen: float = 0.0,
 ) -> np.ndarray:
     """Strictly non-negative (`>= 0`, subtracted from reward) client-visible discipline penalties.
 
@@ -731,6 +740,17 @@ def _compute_discipline_penalties(
         has_ext_light = has_glow | in_f1 | in_f2 | in_gl | in_gt
         dark_unequip = (v_act == 4) & holding_light & (~has_ext_light)
         pen += np.where(dark_unequip, float(dark_unequip_pen), 0.0).astype(np.float32)
+    if bare_head_pen > 0.0:
+        # Strictly client-visible anti-unarmored-death penalty (`obs[16]` head_pct, `obs[24]` skins,
+        # `obs[22]` grass): fires ONLY while bare-headed with craftable football-hat materials and
+        # not currently issuing CRAFT_FOOTBALLHAT (verb 11).
+        bare_head = (
+            (pre_obs[:, 16] < 0.01)
+            & (pre_obs[:, 24] * 10.0 >= 0.9)
+            & (pre_obs[:, 22] * 40.0 >= 2.9)
+            & (v_act != 11)
+        )
+        pen += np.where(bare_head, float(bare_head_pen), 0.0).astype(np.float32)
     return pen
 
 
@@ -768,12 +788,18 @@ class _MixedArenaVecEnv:
     """Combines multiple `ArenaVecEnv` pools (e.g. domain-randomized + exact Day 9.74 kit)
     behind the exact same `reset`/`step` interface without modifying the Rust simulator."""
 
-    def __init__(self, specs: list[tuple[int, SimConfigSpec]], num_threads: int) -> None:
+    def __init__(
+        self,
+        specs: list[tuple[int, SimConfigSpec]],
+        num_threads: int,
+        lib_path: Optional[Path] = None,
+    ) -> None:
         self._specs = [(n, cfg) for n, cfg in specs if n > 0]
         if not self._specs:
             raise ValueError("_MixedArenaVecEnv requires at least one non-empty pool")
         self.num_envs = _validate_int_range("num_envs", sum(n for n, _ in self._specs), 1, MAX_VEC_ENVS)
         self._num_threads = _validate_int_range("num_threads", num_threads, 0, MAX_VEC_ENVS)
+        self._lib_path = lib_path
         self.pool_threads = _allocate_pool_threads(self._specs, self._num_threads)
         self._stack = contextlib.ExitStack()
         self._pools: list[tuple[int, int, ArenaVecEnv]] = []
@@ -790,6 +816,7 @@ class _MixedArenaVecEnv:
                         num_threads=p_threads,
                         config=cfg,
                         with_critic_extra=True,
+                        lib_path=self._lib_path,
                     )
                 )
                 self._pools.append((offset, offset + count, env))
@@ -925,6 +952,7 @@ def train_ppo(
     wall_push_pen: float = 0.0,
     weak_ag_pen: float = 0.0,
     dark_unequip_pen: float = 0.0,
+    bare_head_pen: float = 0.0,
     unbury_bias: float = -2.0,
     eval_every: int = 40,
     eval_seeds: int = 25,
@@ -935,6 +963,18 @@ def train_ppo(
     torch_threads: int = 8,
     spawn_ruins_nightmare: bool = False,
     stop_after_update: Optional[int] = None,
+    ticks_per_step: int = 3,
+    spawn_idle_wakeup: bool = False,
+    start_hambat_freshness: float = -1.0,
+    start_bluecaps: int = -1,
+    rtt_mean_ms: float = -1.0,
+    rtt_jitter_ms: float = -1.0,
+    rtt_min_ms: float = -1.0,
+    rtt_max_ms: float = -1.0,
+    eval_rtt_ms: float = 200.0,
+    eval_rtt_jitter_ms: float = 0.0,
+    allow_engine_fingerprint_mismatch: bool = False,
+    lib_path: Optional[Path] = None,
 ) -> Path:
     init_modes = sum(1 for x in (init_bc, init_ckpt, resume_ckpt) if x)
     if init_modes > 1:
@@ -987,6 +1027,7 @@ def train_ppo(
     wall_push_pen = _validate_finite_float("wall_push_pen", wall_push_pen, 0.0, MAX_SHAPING_FLOAT)
     weak_ag_pen = _validate_finite_float("weak_ag_pen", weak_ag_pen, 0.0, MAX_SHAPING_FLOAT)
     dark_unequip_pen = _validate_finite_float("dark_unequip_pen", dark_unequip_pen, 0.0, MAX_SHAPING_FLOAT)
+    bare_head_pen = _validate_finite_float("bare_head_pen", bare_head_pen, 0.0, MAX_SHAPING_FLOAT)
     hp_loss_coef, hp_heal_coef = _validate_hp_shaping_coefs(hp_loss_coef, hp_heal_coef)
     bluecap_heal_bonus = _validate_bluecap_heal_bonus(bluecap_heal_bonus, hp_loss_coef, hp_heal_coef)
     bluecap_heal_cap = _validate_nonneg_int("bluecap_heal_cap", bluecap_heal_cap, hi=MAX_INT32)
@@ -1155,7 +1196,12 @@ def train_ppo(
             f"kl_init={kl_init_coef}, has_bc_ref={bc_ref_actor is not None}, best={best_score})"
         )
     elif init_ckpt:
-        model, ckpt_meta = load_checkpoint(init_ckpt, device=device, load_critic=True)
+        model, ckpt_meta = load_checkpoint(
+            init_ckpt,
+            device=device,
+            load_critic=True,
+            allow_engine_fingerprint_mismatch=allow_engine_fingerprint_mismatch,
+        )
         arch = model.arch
         hidden_dim = model.hidden_dim
         critic_warmup_updates = _validate_nonneg_int(
@@ -1241,7 +1287,15 @@ def train_ppo(
         spawn_spiders=True,  # Under randomize=True, Rust samples 50/50 spiders ON/OFF per episode
         require_chest_open=True,
         auto_reset=True,
+        ticks_per_step=ticks_per_step,
+        spawn_idle_wakeup=spawn_idle_wakeup,
+        rtt_mean_ms=rtt_mean_ms,
+        rtt_jitter_ms=rtt_jitter_ms,
+        rtt_min_ms=rtt_min_ms,
+        rtt_max_ms=rtt_max_ms,
         dense_reward_scale=1.0,  # Keep raw Rust dense deltas intact; scale cleanly in train_rew below
+        start_hambat_freshness=start_hambat_freshness,
+        start_bluecaps=start_bluecaps,
     )
 
     env_specs = _build_training_env_specs(
@@ -1296,15 +1350,17 @@ def train_ppo(
     recent_eps: list[dict] = []
     t_start = time.perf_counter()
 
+    step_rust = 0.0005 * (ticks_per_step / 3.0)
     env_cm = (
         ArenaVecEnv(
             num_envs=num_envs,
             num_threads=num_threads,
             config=train_cfg,
             with_critic_extra=True,
+            lib_path=lib_path,
         )
         if len(env_specs) == 1 and env_specs[0][1] is train_cfg
-        else _MixedArenaVecEnv(env_specs, num_threads=num_threads)
+        else _MixedArenaVecEnv(env_specs, num_threads=num_threads, lib_path=lib_path)
     )
     with env_cm as env:
         init_seeds = np.arange(
@@ -1447,6 +1503,7 @@ def train_ppo(
                         overcraft_pen=overcraft_pen,
                         weak_ag_pen=weak_ag_pen,
                         dark_unequip_pen=dark_unequip_pen,
+                        bare_head_pen=bare_head_pen,
                     )
                     if (
                         torch_ag_pen > 0.0
@@ -1454,6 +1511,7 @@ def train_ppo(
                         or overcraft_pen > 0.0
                         or weak_ag_pen > 0.0
                         or dark_unequip_pen > 0.0
+                        or bare_head_pen > 0.0
                     )
                     else None
                 )
@@ -1471,7 +1529,7 @@ def train_ppo(
                 is_timeout = is_done & (out_np == 4)
                 is_death = is_done & (out_np == 3)
                 term_rust = np.where(is_done, np.where(is_win, 10.0, -10.0), 0.0).astype(np.float32)
-                dense_rust = np.maximum(0.0, rew_np - term_rust + 0.0005).astype(np.float32)
+                dense_rust = np.maximum(0.0, rew_np - term_rust + step_rust).astype(np.float32)
 
                 cur_ag_hp_frac = extra_np[:, 0].astype(np.float32)
                 dense_term, ep_sh_kills = _compute_dense_with_shadow_bonus(
@@ -1821,10 +1879,17 @@ def train_ppo(
                     model=rollout_model,
                     device=rollout_device,
                     split="val",
-                    rtt_ms=200.0,
+                    rtt_ms=eval_rtt_ms,
+                    rtt_jitter_ms=eval_rtt_jitter_ms,
+                    ticks_per_step=ticks_per_step,
+                    spawn_idle_wakeup=spawn_idle_wakeup,
+                    start_hambat_freshness=start_hambat_freshness,
+                    start_bluecaps=start_bluecaps,
                     deterministic=True,
                     max_seeds_per_queue=eval_seeds,
                     print_tables=True,
+                    num_threads=min(8, max(1, num_threads)),
+                    lib_path=lib_path,
                 )
                 ov = rep["overall"]
                 if ov["takeover_rate"] > 0.0:
@@ -1994,11 +2059,17 @@ def train_ppo(
             agent_kind="policy",
             seed=sd,
             spawn_spiders=sp_on,
-            rtt_ms=200.0,
+            rtt_ms=eval_rtt_ms,
+            rtt_jitter_ms=eval_rtt_jitter_ms,
+            ticks_per_step=ticks_per_step,
+            spawn_idle_wakeup=spawn_idle_wakeup,
+            start_hambat_freshness=start_hambat_freshness,
+            start_bluecaps=start_bluecaps,
             out_path=rp,
             label=f"{run_name}_{tag}_seed{sd}",
             device=rollout_device,
             deterministic=True,
+            lib_path=lib_path,
         )
         print(
             f"[PPO:{run_name}] Replay {rp} -> {OUTCOME_NAMES[st['outcome']]} "

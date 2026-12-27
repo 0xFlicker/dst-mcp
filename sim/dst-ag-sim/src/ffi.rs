@@ -23,11 +23,11 @@ use crate::latency::{PolicyAction, VerbAction};
 use crate::replay::SimReplay;
 use crate::{ArenaEnv, Outcome};
 
-pub const FFI_ABI_VERSION: u32 = 1;
+pub const FFI_ABI_VERSION: u32 = 2;
 pub const CRITIC_EXTRA_DIM: usize = 16;
 
 /// Flat C-compatible simulation configuration.
-/// Negative float values (`< 0.0`) or `max_ticks == 0` fall back to preset defaults.
+/// Negative float/signed values (`< 0`), `max_ticks == 0`, or `ticks_per_step == 0` fall back to preset defaults.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CSimConfig {
@@ -37,7 +37,8 @@ pub struct CSimConfig {
     pub spawn_spiders: u8,
     pub require_chest_open: u8,
     pub auto_reset: u8,
-    pub _pad: [u8; 2],
+    pub ticks_per_step: u8,
+    pub spawn_idle_wakeup: u8,
     pub max_ticks: u32,
     pub pillar_jitter: f32,
     pub rtt_mean_ms: f32,
@@ -45,6 +46,8 @@ pub struct CSimConfig {
     pub rtt_min_ms: f32,
     pub rtt_max_ms: f32,
     pub dense_reward_scale: f32,
+    pub start_hambat_freshness: f32,
+    pub start_bluecaps: i32,
 }
 
 impl Default for CSimConfig {
@@ -56,7 +59,8 @@ impl Default for CSimConfig {
             spawn_spiders: 1,
             require_chest_open: 1,
             auto_reset: 1,
-            _pad: [0; 2],
+            ticks_per_step: 0,
+            spawn_idle_wakeup: 0,
             max_ticks: 0,
             pillar_jitter: -1.0,
             rtt_mean_ms: -1.0,
@@ -64,6 +68,8 @@ impl Default for CSimConfig {
             rtt_min_ms: -1.0,
             rtt_max_ms: -1.0,
             dense_reward_scale: 1.0,
+            start_hambat_freshness: -1.0,
+            start_bluecaps: -1,
         }
     }
 }
@@ -79,6 +85,33 @@ impl CSimConfig {
         cfg.torch_skill = self.torch_skill != 0;
         cfg.spawn_spiders = self.spawn_spiders != 0;
         cfg.require_chest_open = self.require_chest_open != 0;
+        cfg.spawn_idle_wakeup = self.spawn_idle_wakeup != 0;
+        if self.ticks_per_step == 0 {
+            cfg.ticks_per_step = TICKS_PER_ACTION;
+        } else if (1..=6).contains(&self.ticks_per_step) {
+            cfg.ticks_per_step = self.ticks_per_step as u32;
+        } else {
+            return Err("invalid ticks_per_step (must be 0 or 1..=6)");
+        }
+        if !self.start_hambat_freshness.is_finite() {
+            return Err("invalid start_hambat_freshness");
+        }
+        if self.start_hambat_freshness >= 0.0 {
+            if self.start_hambat_freshness < 0.01 || self.start_hambat_freshness > 1.0 {
+                return Err("start_hambat_freshness must be < 0 or in [0.01, 1.0]");
+            }
+            cfg.start_hambat_freshness = self.start_hambat_freshness;
+        } else {
+            cfg.start_hambat_freshness = -1.0;
+        }
+        if self.start_bluecaps > 64 {
+            return Err("start_bluecaps out of range (must be <= 64)");
+        }
+        cfg.start_bluecaps = if self.start_bluecaps >= 0 {
+            self.start_bluecaps
+        } else {
+            -1
+        };
         if self.max_ticks > 0 {
             cfg.max_ticks = self.max_ticks;
         }

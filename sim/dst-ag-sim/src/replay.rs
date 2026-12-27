@@ -27,6 +27,7 @@ pub struct ReplayFrame {
 pub struct SimReplay {
     pub label: String,
     pub seed: u64,
+    pub ticks_per_step: u32,
     pub rtt_mean_ms: f32,
     pub outcome: String,
     pub frames: Vec<String>,
@@ -56,6 +57,7 @@ impl SimReplay {
         Self {
             label: label.to_string(),
             seed: env.seed,
+            ticks_per_step: env.config.effective_ticks_per_step(),
             rtt_mean_ms: env.latency.episode_mean_ms(),
             outcome: "in_progress".to_string(),
             frames: Vec::new(),
@@ -322,7 +324,7 @@ impl SimReplay {
             engine_fingerprint()
         );
         escape_str(&mut out, &self.label);
-        let _ = write!(out, ",\"seed\":{},\"rtt_mean_ms\":", self.seed);
+        let _ = write!(out, ",\"seed\":{},\"ticks_per_step\":{},\"rtt_mean_ms\":", self.seed, self.ticks_per_step);
         fmt_f32(&mut out, self.rtt_mean_ms);
         out.push_str(",\"outcome\":");
         escape_str(&mut out, &self.outcome);

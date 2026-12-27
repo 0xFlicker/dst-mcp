@@ -111,6 +111,9 @@ pub struct AncientGuardian {
     // Combat timers & targeting (`minotaur.lua` Retarget every 90 ticks across character/monster)
     pub target: AgTarget,
     pub retarget_ticks: u32,
+    /// `rev 13` live World 7 opening wake-up (`Idle` -> `Taunt` ~3.0s or on approach <= `14.0u`).
+    pub wake_idle_rem_ticks: u32,
+    pub wake_taunt_pending: bool,
     pub atk_cd: f32,
     pub leap_cd: f32,
     pub rammed_cd: f32,
@@ -169,6 +172,8 @@ impl AncientGuardian {
             state_ticks: 0,
             target: AgTarget::Wilson,
             retarget_ticks: 0,
+            wake_idle_rem_ticks: 0,
+            wake_taunt_pending: false,
             atk_cd: 0.5,
             leap_cd: 0.0,
             rammed_cd: 0.0,
@@ -205,6 +210,17 @@ impl AncientGuardian {
             hits_dealt: 0,
             total_damage_taken: 0.0,
         }
+    }
+
+    /// Spawn AG in `rev 13` real World 7 idle wake-up state (`Idle` -> `Taunt` on approach <= `14.0u`
+    /// or after `wake_idle_ticks` when target is within `25.0u`, or immediately on being attacked).
+    pub fn spawn_idle_wakeup(x: f32, z: f32, wake_idle_ticks: u32) -> Self {
+        let mut ag = Self::spawn(x, z);
+        ag.state = AgState::Idle;
+        ag.target = AgTarget::None;
+        ag.wake_idle_rem_ticks = wake_idle_ticks;
+        ag.wake_taunt_pending = true;
+        ag
     }
 
     pub fn anim_frame(&self) -> u32 {
@@ -434,9 +450,13 @@ impl AncientGuardian {
         // `combat.lua` `TryRetarget` -> `SuggestTarget`: every 90 ticks (3.0s), suggest a target
         // within `AG_TARGET_DIST` (25u) ONLY when `self.target == AgTarget::None` (never forcibly
         // drops a valid engaged target; direct retaliation sets target via OnAttacked).
+        // Skip periodic retarget while waiting on `rev 13` opening `Idle -> Taunt` wake-up.
         if self.retarget_ticks >= AG_RETARGET_TICKS {
             self.retarget_ticks = 0;
-            if self.target == AgTarget::None && !matches!(self.state, AgState::Charge | AgState::JumpAtkLoop) {
+            if !self.wake_taunt_pending
+                && self.target == AgTarget::None
+                && !matches!(self.state, AgState::Charge | AgState::JumpAtkLoop)
+            {
                 let mut best_target = AgTarget::None;
                 let mut best_d = f32::INFINITY;
                 if !wilson_dead {
@@ -514,7 +534,23 @@ impl AncientGuardian {
 
         match self.state {
             AgState::Idle => {
-                if target_pos.is_some() {
+                if self.wake_taunt_pending {
+                    let close_wake = !wilson_dead && pd <= AG_WAKE_AGGRO_DIST;
+                    let timed_wake = self.wake_idle_rem_ticks == 0 && !wilson_dead && pd <= AG_TARGET_DIST;
+                    if target_pos.is_some() || close_wake || timed_wake {
+                        if self.target == AgTarget::None && !wilson_dead {
+                            self.target = AgTarget::Wilson;
+                            self.rot_rad = (pz - self.z).atan2(px - self.x);
+                        } else if let Some((wtx, wtz)) = target_pos {
+                            self.rot_rad = (wtz - self.z).atan2(wtx - self.x);
+                        }
+                        self.wake_taunt_pending = false;
+                        self.wake_idle_rem_ticks = 0;
+                        enter_state(self, AgState::Taunt);
+                    } else {
+                        self.wake_idle_rem_ticks = self.wake_idle_rem_ticks.saturating_sub(1);
+                    }
+                } else if target_pos.is_some() {
                     enter_state(self, AgState::Walk);
                 }
             }

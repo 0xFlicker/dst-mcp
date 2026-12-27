@@ -57,7 +57,8 @@ class CSimConfig(ctypes.Structure):
         ("spawn_spiders", ctypes.c_uint8),
         ("require_chest_open", ctypes.c_uint8),
         ("auto_reset", ctypes.c_uint8),
-        ("_pad", ctypes.c_uint8 * 2),
+        ("ticks_per_step", ctypes.c_uint8),
+        ("spawn_idle_wakeup", ctypes.c_uint8),
         ("max_ticks", ctypes.c_uint32),
         ("pillar_jitter", ctypes.c_float),
         ("rtt_mean_ms", ctypes.c_float),
@@ -65,6 +66,8 @@ class CSimConfig(ctypes.Structure):
         ("rtt_min_ms", ctypes.c_float),
         ("rtt_max_ms", ctypes.c_float),
         ("dense_reward_scale", ctypes.c_float),
+        ("start_hambat_freshness", ctypes.c_float),
+        ("start_bluecaps", ctypes.c_int32),
     ]
 
 
@@ -115,6 +118,8 @@ class SimConfigSpec:
     spawn_spiders: bool = True
     require_chest_open: bool = True
     auto_reset: bool = True
+    ticks_per_step: int = 3
+    spawn_idle_wakeup: bool = False
     max_ticks: int = 0
     pillar_jitter: float = -1.0
     rtt_mean_ms: float = -1.0
@@ -122,9 +127,13 @@ class SimConfigSpec:
     rtt_min_ms: float = -1.0
     rtt_max_ms: float = -1.0
     dense_reward_scale: float = 1.0
+    start_hambat_freshness: float = -1.0
+    start_bluecaps: int = -1
 
     def to_c(self) -> CSimConfig:
         max_ticks = _validate_int_range("max_ticks", self.max_ticks, 0, MAX_UINT32)
+        tps = _validate_int_range("ticks_per_step", self.ticks_per_step, 0, 6)
+        blues = _validate_int_range("start_bluecaps", self.start_bluecaps, -1, 64)
         return CSimConfig(
             randomize=1 if self.randomize else 0,
             spawn_ruins_nightmare=1 if self.spawn_ruins_nightmare else 0,
@@ -132,7 +141,8 @@ class SimConfigSpec:
             spawn_spiders=1 if self.spawn_spiders else 0,
             require_chest_open=1 if self.require_chest_open else 0,
             auto_reset=1 if self.auto_reset else 0,
-            _pad=(ctypes.c_uint8 * 2)(0, 0),
+            ticks_per_step=tps,
+            spawn_idle_wakeup=1 if self.spawn_idle_wakeup else 0,
             max_ticks=max_ticks,
             pillar_jitter=float(self.pillar_jitter),
             rtt_mean_ms=float(self.rtt_mean_ms),
@@ -140,6 +150,8 @@ class SimConfigSpec:
             rtt_min_ms=float(self.rtt_min_ms),
             rtt_max_ms=float(self.rtt_max_ms),
             dense_reward_scale=float(self.dense_reward_scale),
+            start_hambat_freshness=float(self.start_hambat_freshness),
+            start_bluecaps=blues,
         )
 
 
