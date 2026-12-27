@@ -23,6 +23,8 @@ async function fixture(t, platform) {
   }
   await writeFile(join(sourceDir, 'modinfo.lua'), 'client_only_mod = true\n');
   await writeFile(join(sourceDir, 'modmain.lua'), 'print("initial")\n');
+  await writeFile(join(sourceDir, 'modicon.xml'), '<Atlas><Texture filename="modicon.tex" /><Elements><Element name="modicon.tex" u1="0" u2="1" v1="0" v2="1" /></Elements></Atlas>\n');
+  await writeFile(join(sourceDir, 'modicon.tex'), Buffer.concat([Buffer.from('KTEX', 'ascii'), Buffer.alloc(16)]));
   await writeFile(join(sourceDir, 'scripts', 'helper.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'control.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'boss_router.lua'), 'return {}\n');
@@ -54,6 +56,8 @@ for (const platform of ['win32', 'darwin']) {
     for (const relative of [
       'modmain.lua',
       'modinfo.lua',
+      'modicon.xml',
+      'modicon.tex',
       join('scripts', 'helper.lua'),
       join('scripts', 'dst_mcp', 'control.lua'),
       join('scripts', 'dst_mcp', 'boss_router.lua'),
@@ -75,7 +79,7 @@ for (const platform of ['win32', 'darwin']) {
       assert.equal(await readFile(installed, 'utf8'), await readFile(join(f.sourceDir, relative), 'utf8'));
     }
     await assert.rejects(lstat(join(f.destination, 'scripts', 'dst_mcp', 'combat.lua')), { code: 'ENOENT' });
-    assert.deepEqual((await readdir(f.destination)).sort(), ['modinfo.lua', 'modmain.lua', 'scripts']);
+    assert.deepEqual((await readdir(f.destination)).sort(), ['modicon.tex', 'modicon.xml', 'modinfo.lua', 'modmain.lua', 'scripts']);
     const settings = await readFile(f.settingsPath, 'utf8');
     assert.ok(settings.startsWith(originalSettings));
     assert.equal(settings.split('ForceEnableMod("dst_mcp")').length, 2);

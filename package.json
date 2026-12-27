@@ -9,6 +9,7 @@
     "dev": "node --watch src/server.mjs",
     "test": "node --test",
     "install:mod": "node scripts/install-mod.mjs",
+    "build:modicon": "node scripts/build-modicon.mjs",
     "build:workshop": "node scripts/build-workshop.mjs",
     "setup:game-server": "node scripts/server-setup.mjs",
     "start:game-server": "node scripts/server-start.mjs",

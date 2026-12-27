@@ -60,6 +60,9 @@ client_only_mod = true
 all_clients_require_mod = false
 priority = -10
 
+icon_atlas = "modicon.xml"
+icon = "modicon.tex"
+
 local function section_header(title)
     return {
         name = "",

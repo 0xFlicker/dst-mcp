@@ -9,6 +9,7 @@ import { unzipSync } from 'fflate';
 import fengari from 'fengari';
 import { gameContents } from '../scripts/paths.mjs';
 import { auditWorkshopBundle, buildWorkshop } from '../scripts/build-workshop.mjs';
+import { decodePngRgba, parseKtexHeader } from '../scripts/build-modicon.mjs';
 
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -19,9 +20,34 @@ test('build-workshop emits a zero-HTTP standalone bundle with transparency heade
 
   const res = await buildWorkshop({ rootDir: project, outDir });
   assert.ok(res.strippedBlocks >= 18, `Expected >=18 stripped MCP blocks, got ${res.strippedBlocks}`);
+  assert.ok(res.hasCompiledIcon, 'Workshop bundle must include compiled KTEX modicon.{tex,xml}');
   assert.ok(res.files.includes('modmain.lua'));
   assert.ok(res.files.includes('modinfo.lua'));
+  assert.ok(res.files.includes('modicon.tex'));
+  assert.ok(res.files.includes('modicon.xml'));
   assert.ok(res.files.includes('preview.jpg'));
+
+  // Verify compiled KTEX modicon.tex matches Build 768999 header & bottom-up RGBA pixels of assets/workshop/modicon_256.png!
+  const iconTex = readFileSync(join(outDir, 'modicon.tex'));
+  const hdr = parseKtexHeader(iconTex);
+  assert.equal(hdr.magic, 'KTEX');
+  assert.equal(hdr.spec, 0xfffd2240);
+  assert.equal(hdr.platform, 0);
+  assert.equal(hdr.pixelFormat, 4);
+  assert.equal(hdr.textureType, 1);
+  assert.equal(hdr.numMips, 9);
+  assert.equal(hdr.flags, 3);
+  assert.equal(hdr.remainder, 0xfff);
+  assert.deepEqual(hdr.mips[0], { width: 256, height: 256, pitch: 1024, size: 262144 });
+  assert.deepEqual(hdr.mips[8], { width: 1, height: 1, pitch: 4, size: 4 });
+  const srcPng = decodePngRgba(readFileSync(join(project, 'assets/workshop/modicon_256.png')));
+  // Row 0 in KTEX (bottom-up) MUST equal row 255 in top-down PNG; row 255 in KTEX MUST equal row 0 in PNG!
+  const ktexRow0 = iconTex.subarray(hdr.headerSize, hdr.headerSize + 4);
+  const pngBottomRow0 = srcPng.rgba.subarray(255 * 256 * 4, 255 * 256 * 4 + 4);
+  assert.deepEqual(Array.from(ktexRow0), Array.from(pngBottomRow0), 'KTEX row 0 must match bottom row of PNG');
+  const ktexTopRow0 = iconTex.subarray(hdr.headerSize + 255 * 1024, hdr.headerSize + 255 * 1024 + 4);
+  const pngTopRow0 = srcPng.rgba.subarray(0, 4);
+  assert.deepEqual(Array.from(ktexTopRow0), Array.from(pngTopRow0), 'KTEX top row must match top row of PNG');
   assert.ok(res.files.includes('scripts/dst_mcp/boss_router.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/ui_map_oracle.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/ui_combat_hud.lua'));
@@ -78,6 +104,8 @@ test('modinfo.lua validates in both DST modindex sandbox (EN & ZH) and empty env
       assert(empty.all_clients_require_mod == false)
       assert(empty.forumthread == "")
       assert(empty.priority == -10)
+      assert(empty.icon_atlas == "modicon.xml")
+      assert(empty.icon == "modicon.tex")
 
       local opts = {}
       for _, o in ipairs(empty.configuration_options) do

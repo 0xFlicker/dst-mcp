@@ -51,6 +51,11 @@ export async function installMod({ contentsDir, platform = process.platform, sou
   await checkSource(sourceDir);
   await regularFile(join(sourceDir, 'modinfo.lua'));
   await regularFile(join(sourceDir, 'modmain.lua'));
+  await regularFile(join(sourceDir, 'modicon.xml'));
+  const iconStat = await lstat(join(sourceDir, 'modicon.tex'));
+  if (!iconStat.isFile() || iconStat.size < 18) {
+    throw new Error(`Expected a nonempty compiled KTEX file: ${join(sourceDir, 'modicon.tex')}`);
+  }
   await regularFile(join(sourceDir, 'scripts/dst_mcp/control.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/boss_router.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/ui_map_oracle.lua'));

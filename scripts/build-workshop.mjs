@@ -14,6 +14,7 @@ import { existsSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
+import { parseKtexHeader } from './build-modicon.mjs';
 
 const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
 const defaultOut = join(defaultRoot, '.local', 'workshop', 'constant_mind');
@@ -141,6 +142,17 @@ export async function auditWorkshopBundle(outDir) {
       }
       continue;
     }
+    if (rel === 'modicon.tex') {
+      try {
+        const hdr = parseKtexHeader(buf);
+        if (hdr.mips[0].width !== 256 || hdr.mips[0].height !== 256) {
+          violations.push(`modicon.tex must be 256x256 (got ${hdr.mips[0].width}x${hdr.mips[0].height})`);
+        }
+      } catch (err) {
+        violations.push(`modicon.tex invalid KTEX: ${err.message}`);
+      }
+      continue;
+    }
     if (!rel.endsWith('.lua') && !rel.endsWith('.xml')) continue;
     const text = buf.toString('utf8');
     const base = rel.split('/').pop();
@@ -192,10 +204,14 @@ export async function buildWorkshop({ rootDir = defaultRoot, outDir = defaultOut
   const { code: cleanModmain, strippedBlocks } = stripMcpBridge(rawModmain);
   await writeFile(join(out, 'modmain.lua'), cleanModmain, 'utf8');
 
-  // 2. Copy modinfo.lua (enable icon_atlas/icon automatically iff compiled modicon.tex exists).
+  // 2. Copy modinfo.lua and compiled modicon.{tex,xml} (prefer mod/, fallback assets/workshop/).
   let modinfo = await readFile(join(modDir, 'modinfo.lua'), 'utf8');
-  const modiconTex = join(assetsDir, 'modicon.tex');
-  const modiconXml = join(assetsDir, 'modicon.xml');
+  const modiconTex = existsSync(join(modDir, 'modicon.tex'))
+    ? join(modDir, 'modicon.tex')
+    : join(assetsDir, 'modicon.tex');
+  const modiconXml = existsSync(join(modDir, 'modicon.xml'))
+    ? join(modDir, 'modicon.xml')
+    : join(assetsDir, 'modicon.xml');
   const hasCompiledIcon = existsSync(modiconTex) && existsSync(modiconXml);
   if (hasCompiledIcon) {
     if (!/\bicon_atlas\s*=/.test(modinfo)) {
