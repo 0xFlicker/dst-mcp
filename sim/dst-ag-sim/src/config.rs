@@ -63,7 +63,13 @@ pub const DST_TARGET_BUILD: &str = "768736";
 /// - rev 13: configurable proper-kit starting supplies (`start_hambat_freshness`, `start_bluecaps`),
 ///   native-Lua `15 Hz` cadence (`ticks_per_step` in `1..=6`, default `3`), and optional live-exact
 ///   AG spawn wake-up (`idle -> taunt` ~3.0s / approach <= 14.0u, eliminating opening-charge parity gap).
-pub const SIM_SEMANTICS_REV: u32 = 13;
+/// - rev 14: Greater Glowberries (`wormlight` 240s/+11 HP/+25 hun/-10 san, 84s clear vision) +
+///   Lesser Glowberries (+3 HP), diverse Ruins-rush loadouts (`ruins_bat` 59.5/200/1.10x speed,
+///   `nightsword` 68/100/-20 san/min, `glasscutter` 68/75/0.5x shadow wear; `ruinshat` 90%/840,
+///   `armorruins` 90%/1260/+3.33 san/min, `ruinshat+armorruins` 90%/2100, `armorwood` 80%/315;
+///   `pierogi` +40 HP/+5 san/+37.5 hun), authentic `WalledGarden` perimeter `wall_ruins` clusters,
+///   10% tight-cliff rate, and `charges_started` telemetry for exact charge->stun conversion tracking.
+pub const SIM_SEMANTICS_REV: u32 = 14;
 
 /// Simulation tick rate: 30 Hz (dt = 1/30 s).
 pub const TICK_RATE_HZ: u32 = 30;
@@ -104,12 +110,29 @@ pub const SANITYAURA_LARGE_PER_SEC: f32 = 100.0 / (30.0 * 2.0); // -100/min (sha
 pub const HAMBAT_BASE_DAMAGE: f32 = 59.5;
 pub const HAMBAT_SPOIL_SECS: f32 = 10.0 * 480.0; // 10 days = 4800 s
 pub const HAMBAT_MIN_MULT: f32 = 0.5; // 59.5 * (0.5 + 0.5 * freshness)
+pub const RUINS_BAT_DAMAGE: f32 = 59.5; // TUNING.RUINS_BAT.DAMAGE = 34 * 1.75 (tuning.lua)
+pub const RUINS_BAT_USES: f32 = 200.0; // TUNING.RUINS_BAT.USES = 200
+pub const RUINS_BAT_SPEED_MULT: f32 = 1.10; // TUNING.RUINS_BAT.SPEED_MULT = 1.1
+pub const NIGHTSWORD_DAMAGE: f32 = 68.0; // TUNING.NIGHTSWORD_DAMAGE = 34 * 2
+pub const NIGHTSWORD_USES: f32 = 100.0; // TUNING.NIGHTSWORD_USES = 100
+pub const NIGHTSWORD_SANITY_DRAIN_PER_SEC: f32 = 100.0 / 300.0; // -CRAZINESS_MED (-20/min)
+pub const GLASSCUTTER_DAMAGE: f32 = 68.0; // TUNING.GLASSCUTTER.DAMAGE = 68
+pub const GLASSCUTTER_USES: f32 = 75.0; // TUNING.GLASSCUTTER.USES = 75
+pub const GLASSCUTTER_SHADOW_WEAR: f32 = 0.5; // glasscutter.lua shadow_aligned wear = 0.5
 pub const UNARMED_DAMAGE: f32 = 10.0;
 pub const LANTERN_DAMAGE: f32 = 10.0;
 pub const TORCH_DAMAGE: f32 = 17.0;
 
 pub const FOOTBALLHAT_ABSORB: f32 = 0.80; // 80% absorption -> 20% HP damage taken
 pub const FOOTBALLHAT_DURABILITY: f32 = 315.0; // Absorbed dmg capacity (matches live trace wear)
+pub const ARMORWOOD_ABSORB: f32 = 0.80; // 80% absorption, 315 MP durability
+pub const ARMORWOOD_DURABILITY: f32 = 315.0;
+pub const RUINSHAT_ABSORB: f32 = 0.90; // ARMOR_RUINSHAT_ABSORPTION = 0.9
+pub const RUINSHAT_DURABILITY: f32 = 840.0; // 1200 * 0.7 MP durability modifier
+pub const ARMORRUINS_ABSORB: f32 = 0.90; // ARMORRUINS_ABSORPTION = 0.9
+pub const ARMORRUINS_DURABILITY: f32 = 1260.0; // 1800 * 0.7 MP durability modifier
+pub const ARMORRUINS_SANITY_REGEN_PER_SEC: f32 = 100.0 / (60.0 * 30.0); // DAPPERNESS_MED (+3.33/min)
+pub const THULECITE_FULL_DURABILITY: f32 = RUINSHAT_DURABILITY + ARMORRUINS_DURABILITY; // 2100.0 combined 90% pool
 pub const FOOTBALLHAT_CRAFT_SECS: f32 = 1.10;
 pub const FOOTBALLHAT_RECIPE_PIGSKIN: u32 = 1;
 pub const FOOTBALLHAT_RECIPE_GRASS: u32 = 3; // Actually 1 rope = 3 cutgrass
@@ -147,15 +170,31 @@ pub const LANTERN_HALF_COMBAT_RADIUS: f32 = 4.0;
 
 pub const GLOWBERRY_DURATION_SECS: f32 = 60.0;
 pub const GLOWBERRY_MAX_RADIUS: f32 = 3.0;
-pub const GLOWBERRY_CLEAR_VIS_SECS: f32 = 21.0; // Drops <1.9u at ~21.6 s -> CanEntitySeeTarget blinds
+pub const GLOWBERRY_CLEAR_VIS_SECS: f32 = 21.0; // Drops <1.95u at ~21.0 s -> CanEntitySeeTarget blinds
+pub const GLOWBERRY_LESSER_HP_DELTA: f32 = 3.0; // HEALING_TINY (prefabs/wormlight.lua)
 pub const GLOWBERRY_SANITY_DELTA: f32 = -10.0;
 pub const GLOWBERRY_HUNGER_DELTA: f32 = 12.5;
 pub const GLOWBERRY_EAT_SECS: f32 = 0.75;
+
+pub const WORMLIGHT_GREATER_DURATION_SECS: f32 = 240.0; // seg_time * 8 (tuning.lua:1180)
+pub const WORMLIGHT_GREATER_HP_DELTA: f32 = 11.0; // HEALING_MEDSMALL (prefabs/wormlight.lua)
+pub const WORMLIGHT_GREATER_HUNGER_DELTA: f32 = 25.0; // CALORIES_MED
+pub const WORMLIGHT_GREATER_SANITY_DELTA: f32 = -10.0; // -SANITY_SMALL
 
 pub const BLUECAP_HP_DELTA: f32 = 20.0;
 pub const BLUECAP_SANITY_DELTA: f32 = -15.0;
 pub const BLUECAP_HUNGER_DELTA: f32 = 12.5;
 pub const BLUECAP_EAT_SECS: f32 = 0.85;
+
+pub const PIEROGI_HP_DELTA: f32 = 40.0; // HEALING_LARGE (preparedfoods.lua:perogies)
+pub const PIEROGI_SANITY_DELTA: f32 = 5.0; // SANITY_TINY
+pub const PIEROGI_HUNGER_DELTA: f32 = 37.5; // CALORIES_LARGE
+
+/// Procedural `WalledGarden` fidelity tuning (`rev 14`, matching `static_layouts/walledgarden.lua`).
+pub const PROCEDURAL_TIGHT_CLIFF_PROB: f32 = 0.10; // Reduced from 0.45 -> keeps 3-4 hideable pillars in 90% of eps
+pub const PROCEDURAL_WALLEDGARDEN_PROB: f32 = 0.70; // Authentic perimeter `wall_ruins` segments
+pub const WALLEDGARDEN_WALL_HALF: f32 = 17.5; // Outside +-12u pillar ring so pillars remain cleanly kiteable
+pub const WALLEDGARDEN_WALL_RADIUS: f32 = 0.5;
 
 /// Charlie (grue) darkness attack timing & damage (components/grue.lua + tuning.lua).
 /// First strike: 5..10s, repeat: 5..11s; warning at 0.4..0.8 * nextHitTime.
@@ -499,18 +538,100 @@ pub const DEFAULT_RTT_MAX_MS: f32 = 250.0;
 // ---------------------------------------------------------------------------
 // Scenario & Domain Randomization configuration
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeleeKind {
+    Hambat = 0,
+    RuinsBat = 1,
+    Nightsword = 2,
+    Glasscutter = 3,
+}
+
+impl MeleeKind {
+    #[inline]
+    pub fn max_uses(self) -> f32 {
+        match self {
+            Self::Hambat => 0.0,
+            Self::RuinsBat => RUINS_BAT_USES,
+            Self::Nightsword => NIGHTSWORD_USES,
+            Self::Glasscutter => GLASSCUTTER_USES,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ArmorTier {
+    Footballhat = 0,
+    Armorwood = 1,
+    Ruinshat = 2,
+    Armorruins = 3,
+    ThuleciteFull = 4,
+}
+
+impl ArmorTier {
+    #[inline]
+    pub fn absorb(self) -> f32 {
+        match self {
+            Self::Footballhat => FOOTBALLHAT_ABSORB,
+            Self::Armorwood => ARMORWOOD_ABSORB,
+            Self::Ruinshat => RUINSHAT_ABSORB,
+            Self::Armorruins | Self::ThuleciteFull => ARMORRUINS_ABSORB,
+        }
+    }
+
+    #[inline]
+    pub fn max_durability(self) -> f32 {
+        match self {
+            Self::Footballhat => FOOTBALLHAT_DURABILITY,
+            Self::Armorwood => ARMORWOOD_DURABILITY,
+            Self::Ruinshat => RUINSHAT_DURABILITY,
+            Self::Armorruins => ARMORRUINS_DURABILITY,
+            Self::ThuleciteFull => THULECITE_FULL_DURABILITY,
+        }
+    }
+
+    #[inline]
+    pub fn sanity_regen_per_sec(self) -> f32 {
+        match self {
+            Self::Armorruins | Self::ThuleciteFull => ARMORRUINS_SANITY_REGEN_PER_SEC,
+            Self::Footballhat | Self::Armorwood | Self::Ruinshat => 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HealKind {
+    Bluecap = 0,
+    Pierogi = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GlowKind {
+    Lesser = 0,
+    Greater = 1,
+}
+
 #[derive(Clone, Debug)]
 pub struct StartingKit {
     pub hp: f32,
     pub hunger: f32,
     pub sanity: f32,
+    pub melee_kind: MeleeKind,
+    pub melee_spares: u32,
     pub hambat_freshness: f32,
+    pub armor_tier: ArmorTier,
     pub lantern_pct: f32,
     pub head_pct: f32,
     pub spare_hats: u32,
     pub torch_cnt: u32,
     pub torch_pct: f32,
+    pub glow_kind: GlowKind,
     pub glow_cnt: u32,
+    pub heal_kind: HealKind,
     pub blue_cnt: u32,
     pub bulb_cnt: u32,
     pub grass_cnt: u32,
@@ -530,13 +651,18 @@ impl StartingKit {
             hp: 150.0,
             hunger: 148.0,
             sanity: 36.0,
+            melee_kind: MeleeKind::Hambat,
+            melee_spares: 0,
             hambat_freshness: 0.387, // 38.7% -> ~41.27 dmg
+            armor_tier: ArmorTier::Footballhat,
             lantern_pct: 0.79,
             head_pct: 0.80, // Matches live trace sample 0 (`head_pct: 0.8, hats: 2`)
             spare_hats: 1, // 2 total football helmets
             torch_cnt: 1,
             torch_pct: 0.23,
+            glow_kind: GlowKind::Lesser,
             glow_cnt: 2,
+            heal_kind: HealKind::Bluecap,
             blue_cnt: 3,
             bulb_cnt: 18,
             grass_cnt: 36, // run-06 frame-0 kit (matches 19 torches + 6 helmets crafted)
@@ -615,6 +741,17 @@ pub struct SimConfig {
     /// Optional raw blue_cap count override (`< 0` = legacy `3`;
     /// `>= 0` = exact when `!randomize`, or `[v.saturating_sub(4)..=v+4]` when `randomize`, e.g. `10` -> `6..=14`).
     pub start_bluecaps: i32,
+    /// `rev 14` Diverse Ruins-rush loadout randomization (`ruins_bat`, `nightsword`, `glasscutter`,
+    /// fresh/stale `hambat`; `ruinshat`, `armorruins`, `ThuleciteFull`, `footballhat`, `armorwood`;
+    /// `blue_cap` or `pierogi`; greater `wormlight` or `wormlight_lesser`). Defaults to `false`.
+    pub diverse_loadouts: bool,
+    /// Deterministic Ruins-rush loadout preset (`0` = legacy/proper-kit/diverse-rand,
+    /// `1` = Fresh Ham Bat + Footballhat + Bluecaps + Lesser Glow,
+    /// `2` = Stale Ham Bat + Armorwood + Bluecaps + Lesser Glow,
+    /// `3` = Thulecite Club + Full Thulecite + Pierogi + Greater Glow,
+    /// `4` = Dark Sword + Thulecite Suit + Pierogi + Greater Glow,
+    /// `5` = Glass Cutter + Thulecite Crown + Bluecaps + Greater Glow).
+    pub loadout_preset: u8,
 }
 
 impl Default for SimConfig {
@@ -633,6 +770,8 @@ impl Default for SimConfig {
             spawn_idle_wakeup: false,
             start_hambat_freshness: -1.0,
             start_bluecaps: -1,
+            diverse_loadouts: false,
+            loadout_preset: 0,
         }
     }
 }
@@ -688,6 +827,38 @@ impl SimConfig {
         cfg.spawn_idle_wakeup = true;
         cfg.start_hambat_freshness = 1.0;
         cfg.start_bluecaps = 10;
+        cfg
+    }
+
+    /// `rev 14` Diverse Ruins-rush `15 Hz` native-Lua preset (`35..135 ms` train RTT / `40..115 ms` eval RTT,
+    /// diverse weapons/armors/heals/glowberries, authentic `WalledGarden` wall clusters, 10% cliff rate).
+    pub fn ruins_rush_15hz(randomize: bool) -> Self {
+        let mut cfg = if randomize {
+            Self {
+                randomize: true,
+                pillar_jitter: 1.5,
+                latency: LatencyConfig {
+                    mean_ms: 85.0,
+                    jitter_ms: 35.0,
+                    min_ms: 35.0,
+                    max_ms: 135.0,
+                },
+                ..Self::default()
+            }
+        } else {
+            Self {
+                latency: LatencyConfig {
+                    mean_ms: 75.0,
+                    jitter_ms: 25.0,
+                    min_ms: 40.0,
+                    max_ms: 115.0,
+                },
+                ..Self::default()
+            }
+        };
+        cfg.ticks_per_step = 2;
+        cfg.spawn_idle_wakeup = true;
+        cfg.diverse_loadouts = true;
         cfg
     }
 }
@@ -758,8 +929,36 @@ pub fn engine_fingerprint() -> u64 {
     mix(&mut h, AG_CHARGE_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, AG_LEAP_RAW_DAMAGE.to_bits() as u64);
     mix(&mut h, HAMBAT_BASE_DAMAGE.to_bits() as u64);
+    mix(&mut h, RUINS_BAT_DAMAGE.to_bits() as u64);
+    mix(&mut h, RUINS_BAT_USES.to_bits() as u64);
+    mix(&mut h, RUINS_BAT_SPEED_MULT.to_bits() as u64);
+    mix(&mut h, NIGHTSWORD_DAMAGE.to_bits() as u64);
+    mix(&mut h, NIGHTSWORD_USES.to_bits() as u64);
+    mix(&mut h, NIGHTSWORD_SANITY_DRAIN_PER_SEC.to_bits() as u64);
+    mix(&mut h, GLASSCUTTER_DAMAGE.to_bits() as u64);
+    mix(&mut h, GLASSCUTTER_USES.to_bits() as u64);
+    mix(&mut h, GLASSCUTTER_SHADOW_WEAR.to_bits() as u64);
     mix(&mut h, FOOTBALLHAT_ABSORB.to_bits() as u64);
     mix(&mut h, FOOTBALLHAT_DURABILITY.to_bits() as u64);
+    mix(&mut h, ARMORWOOD_ABSORB.to_bits() as u64);
+    mix(&mut h, ARMORWOOD_DURABILITY.to_bits() as u64);
+    mix(&mut h, RUINSHAT_ABSORB.to_bits() as u64);
+    mix(&mut h, RUINSHAT_DURABILITY.to_bits() as u64);
+    mix(&mut h, ARMORRUINS_ABSORB.to_bits() as u64);
+    mix(&mut h, ARMORRUINS_DURABILITY.to_bits() as u64);
+    mix(&mut h, ARMORRUINS_SANITY_REGEN_PER_SEC.to_bits() as u64);
+    mix(&mut h, GLOWBERRY_LESSER_HP_DELTA.to_bits() as u64);
+    mix(&mut h, WORMLIGHT_GREATER_DURATION_SECS.to_bits() as u64);
+    mix(&mut h, WORMLIGHT_GREATER_HP_DELTA.to_bits() as u64);
+    mix(&mut h, WORMLIGHT_GREATER_HUNGER_DELTA.to_bits() as u64);
+    mix(&mut h, WORMLIGHT_GREATER_SANITY_DELTA.to_bits() as u64);
+    mix(&mut h, PIEROGI_HP_DELTA.to_bits() as u64);
+    mix(&mut h, PIEROGI_SANITY_DELTA.to_bits() as u64);
+    mix(&mut h, PIEROGI_HUNGER_DELTA.to_bits() as u64);
+    mix(&mut h, PROCEDURAL_TIGHT_CLIFF_PROB.to_bits() as u64);
+    mix(&mut h, PROCEDURAL_WALLEDGARDEN_PROB.to_bits() as u64);
+    mix(&mut h, WALLEDGARDEN_WALL_HALF.to_bits() as u64);
+    mix(&mut h, WALLEDGARDEN_WALL_RADIUS.to_bits() as u64);
     mix(&mut h, AG_BURN_SECS.to_bits() as u64);
     mix(&mut h, AG_BURN_DELAY_SECS.to_bits() as u64);
     mix(&mut h, AG_BURN_DPS.to_bits() as u64);

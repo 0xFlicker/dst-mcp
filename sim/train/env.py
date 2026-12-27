@@ -68,6 +68,10 @@ class CSimConfig(ctypes.Structure):
         ("dense_reward_scale", ctypes.c_float),
         ("start_hambat_freshness", ctypes.c_float),
         ("start_bluecaps", ctypes.c_int32),
+        ("diverse_loadouts", ctypes.c_uint8),
+        ("loadout_preset", ctypes.c_uint8),
+        ("_pad0", ctypes.c_uint8),
+        ("_pad1", ctypes.c_uint8),
     ]
 
 
@@ -106,6 +110,8 @@ class CEpisodeStats(ctypes.Structure):
         ("grass_left", ctypes.c_uint32),
         ("twigs_left", ctypes.c_uint32),
         ("skins_left", ctypes.c_uint32),
+        ("charges_started", ctypes.c_uint32),
+        ("_pad_stats", ctypes.c_uint32),
         ("seed", ctypes.c_uint64),
     ]
 
@@ -129,11 +135,14 @@ class SimConfigSpec:
     dense_reward_scale: float = 1.0
     start_hambat_freshness: float = -1.0
     start_bluecaps: int = -1
+    diverse_loadouts: bool = False
+    loadout_preset: int = 0
 
     def to_c(self) -> CSimConfig:
         max_ticks = _validate_int_range("max_ticks", self.max_ticks, 0, MAX_UINT32)
         tps = _validate_int_range("ticks_per_step", self.ticks_per_step, 0, 6)
         blues = _validate_int_range("start_bluecaps", self.start_bluecaps, -1, 64)
+        preset = _validate_int_range("loadout_preset", self.loadout_preset, 0, 5)
         return CSimConfig(
             randomize=1 if self.randomize else 0,
             spawn_ruins_nightmare=1 if self.spawn_ruins_nightmare else 0,
@@ -152,6 +161,10 @@ class SimConfigSpec:
             dense_reward_scale=float(self.dense_reward_scale),
             start_hambat_freshness=float(self.start_hambat_freshness),
             start_bluecaps=blues,
+            diverse_loadouts=1 if self.diverse_loadouts else 0,
+            loadout_preset=preset,
+            _pad0=0,
+            _pad1=0,
         )
 
 
@@ -352,6 +365,7 @@ def episode_stats_to_dict(st: CEpisodeStats) -> dict:
         "grass_left": int(st.grass_left),
         "twigs_left": int(st.twigs_left),
         "skins_left": int(st.skins_left),
+        "charges_started": int(st.charges_started),
         "seed": int(st.seed),
     }
 

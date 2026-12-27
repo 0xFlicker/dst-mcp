@@ -71,7 +71,11 @@ pub struct Player {
     // Weapon / Attack cadence
     pub hands: HandItem,
     pub has_hambat: bool,
-    pub hambat_freshness: f32, // 0.0..=1.0
+    pub melee_kind: MeleeKind,
+    pub melee_uses: f32,
+    pub melee_max_uses: f32,
+    pub melee_spares: u32,
+    pub hambat_freshness: f32, // 0.0..=1.0 (freshness for Hambat, uses/max_uses for finite melee)
     pub swing_active: bool,
     pub swing_timer: f32,
     pub swing_hit_done: bool,
@@ -96,10 +100,11 @@ pub struct Player {
     /// Wilson Torch skill tree enabled (`wilson_torch_3` 0.5x fuel, `wilson_torch_6` radius 5, `wilson_torch_7` TOSS).
     pub torch_skill: bool,
 
-    // Armor (Football Helmets: 80% absorb, 315 durability).
-    // Note: Because the 14-verb action space has no separate EQUIP_HELMET verb,
-    // a broken helmet automatically equips the next spare helmet if carried
-    // (zero-downside bookkeeping matching GAME_ONTOLOGY.md).
+    // Armor (Football Helmet / Log Suit 80%, Thulecite Crown / Suit / Full 90%).
+    // Note: Because the 18-verb action space has no separate EQUIP_HELMET verb,
+    // a broken armor automatically equips the next spare Football Helmet if carried
+    // (downgrading `armor_tier` to `Footballhat` when higher-tier Ruins armor breaks).
+    pub armor_tier: ArmorTier,
     pub head_durability: f32,
     pub spare_hats: u32,
 
@@ -109,10 +114,13 @@ pub struct Player {
     pub ground_lantern: Option<GroundLantern>,
     /// Per-torch remaining fuel in seconds (`0..=75s`), active torch at index 0.
     pub torch_fuels: Vec<f32>,
-    pub glow_rem: f32, // active wormlight_lesser remaining 0..=60 s
+    pub glow_rem: f32, // active glowberry remaining (0..=60s lesser, 0..=240s greater)
+    pub glow_max_secs: f32, // duration denominator for linear radius shrink (60s or 240s)
 
     // Consumables & crafting mats
+    pub glow_kind: GlowKind,
     pub glow_cnt: u32,
+    pub heal_kind: HealKind,
     pub blue_cnt: u32,
     pub bulb_cnt: u32,
     pub grass_cnt: u32,
@@ -153,6 +161,14 @@ impl Player {
                 torch_fuels.push(TORCH_FULL_SECS);
             }
         }
+        let melee_max_uses = kit.melee_kind.max_uses();
+        let (melee_uses, hambat_freshness) = if melee_max_uses > 0.0 {
+            let pct = kit.hambat_freshness.clamp(0.05, 1.0);
+            let uses = (pct * melee_max_uses).max(1.0);
+            (uses, (uses / melee_max_uses).clamp(0.0, 1.0))
+        } else {
+            (0.0, kit.hambat_freshness.clamp(0.01, 1.0))
+        };
         Self {
             x: kit.start_x,
             z: kit.start_z,
@@ -167,7 +183,11 @@ impl Player {
             moving: false,
             hands,
             has_hambat: true,
-            hambat_freshness: kit.hambat_freshness.clamp(0.01, 1.0),
+            melee_kind: kit.melee_kind,
+            melee_uses,
+            melee_max_uses,
+            melee_spares: kit.melee_spares,
+            hambat_freshness,
             swing_active: false,
             swing_timer: 0.0,
             swing_hit_done: false,
@@ -186,14 +206,18 @@ impl Player {
             short_action: None,
             short_action_ticks: 0,
             torch_skill: true,
-            head_durability: kit.head_pct.clamp(0.0, 1.0) * FOOTBALLHAT_DURABILITY,
+            armor_tier: kit.armor_tier,
+            head_durability: kit.head_pct.clamp(0.0, 1.0) * kit.armor_tier.max_durability(),
             spare_hats: kit.spare_hats,
             has_lantern_carried: true,
             lantern_fuel,
             ground_lantern: None,
             torch_fuels,
             glow_rem: 0.0,
+            glow_max_secs: GLOWBERRY_DURATION_SECS,
+            glow_kind: kit.glow_kind,
             glow_cnt: kit.glow_cnt,
+            heal_kind: kit.heal_kind,
             blue_cnt: kit.blue_cnt,
             bulb_cnt: kit.bulb_cnt,
             grass_cnt: kit.grass_cnt,
@@ -333,8 +357,27 @@ impl Player {
     }
 
     #[inline]
+    pub fn armor_absorb(&self) -> f32 {
+        self.armor_tier.absorb()
+    }
+
+    #[inline]
+    pub fn armor_max_durability(&self) -> f32 {
+        self.armor_tier.max_durability()
+    }
+
+    #[inline]
+    pub fn armor_sanity_regen_per_sec(&self) -> f32 {
+        if self.head_durability > 0.0 {
+            self.armor_tier.sanity_regen_per_sec()
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
     pub fn head_pct(&self) -> f32 {
-        (self.head_durability / FOOTBALLHAT_DURABILITY).clamp(0.0, 1.0)
+        (self.head_durability / self.armor_max_durability().max(1.0)).clamp(0.0, 1.0)
     }
 
     #[inline]
@@ -362,20 +405,63 @@ impl Player {
         if self.glow_rem <= 0.0 {
             0.0
         } else {
-            GLOWBERRY_MAX_RADIUS * (self.glow_rem / GLOWBERRY_DURATION_SECS).clamp(0.0, 1.0)
+            GLOWBERRY_MAX_RADIUS * (self.glow_rem / self.glow_max_secs.max(1.0)).clamp(0.0, 1.0)
+        }
+    }
+
+    #[inline]
+    pub fn move_speed(&self) -> f32 {
+        if self.hands == HandItem::Hambat
+            && self.has_hambat
+            && self.melee_kind == MeleeKind::RuinsBat
+        {
+            WILSON_MOVE_SPEED * RUINS_BAT_SPEED_MULT
+        } else {
+            WILSON_MOVE_SPEED
         }
     }
 
     #[inline]
     pub fn weapon_damage(&self) -> f32 {
         match self.hands {
-            HandItem::Hambat if self.has_hambat => {
-                HAMBAT_BASE_DAMAGE * (HAMBAT_MIN_MULT + (1.0 - HAMBAT_MIN_MULT) * self.hambat_freshness)
-            }
+            HandItem::Hambat if self.has_hambat => match self.melee_kind {
+                MeleeKind::Hambat => {
+                    HAMBAT_BASE_DAMAGE
+                        * (HAMBAT_MIN_MULT + (1.0 - HAMBAT_MIN_MULT) * self.hambat_freshness)
+                }
+                MeleeKind::RuinsBat => RUINS_BAT_DAMAGE,
+                MeleeKind::Nightsword => NIGHTSWORD_DAMAGE,
+                MeleeKind::Glasscutter => GLASSCUTTER_DAMAGE,
+            },
             HandItem::Lantern => LANTERN_DAMAGE,
             HandItem::Torch => TORCH_DAMAGE,
             _ => UNARMED_DAMAGE,
         }
+    }
+
+    /// Consume finite melee weapon durability on a landed melee hit (`ruins_bat`, `nightsword`, `glasscutter`).
+    /// `glasscutter` takes `0.5` wear against shadow creatures (`glasscutter.lua`).
+    pub fn consume_melee_use(&mut self, is_shadow_target: bool) {
+        if self.hands != HandItem::Hambat || !self.has_hambat || self.melee_max_uses <= 0.0 {
+            return;
+        }
+        let wear = if self.melee_kind == MeleeKind::Glasscutter && is_shadow_target {
+            GLASSCUTTER_SHADOW_WEAR
+        } else {
+            1.0
+        };
+        self.melee_uses -= wear;
+        if self.melee_uses <= 0.0 {
+            if self.melee_spares > 0 {
+                self.melee_spares -= 1;
+                self.melee_uses = self.melee_max_uses;
+            } else {
+                self.melee_uses = 0.0;
+                self.has_hambat = false;
+                self.hands = HandItem::None;
+            }
+        }
+        self.hambat_freshness = (self.melee_uses / self.melee_max_uses).clamp(0.0, 1.0);
     }
 
     pub fn anim_name(&self) -> &'static str {
@@ -473,7 +559,7 @@ impl Player {
         self.glow_radius() > 0.2 && dist(self.x, self.z, tx, tz) <= self.glow_radius()
     }
 
-    /// Apply raw incoming damage through Football Helmet (80% absorb, 315 durability).
+    /// Apply raw incoming damage through active armor (80% Footballhat/Armorwood, 90% Thulecite).
     /// Triggers hit-flinch (0.233s) and cancels active movement/crafting/eating.
     /// Returns actual HP lost.
     pub fn apply_damage(&mut self, raw_dmg: f32) -> f32 {
@@ -481,17 +567,19 @@ impl Player {
             return 0.0;
         }
         let hp_dmg = if self.head_durability > 0.0 {
-            let absorbed = raw_dmg * FOOTBALLHAT_ABSORB;
+            let abs = self.armor_absorb();
+            let absorbed = raw_dmg * abs;
             self.head_durability -= absorbed;
             if self.head_durability <= 0.0 {
                 if self.spare_hats > 0 {
                     self.spare_hats -= 1;
+                    self.armor_tier = ArmorTier::Footballhat;
                     self.head_durability = FOOTBALLHAT_DURABILITY;
                 } else {
                     self.head_durability = 0.0;
                 }
             }
-            raw_dmg * (1.0 - FOOTBALLHAT_ABSORB)
+            raw_dmg * (1.0 - abs)
         } else {
             raw_dmg
         };
@@ -573,8 +661,8 @@ impl Player {
         if self.dead {
             return false;
         }
-        // Ham Bat spoilage
-        if self.has_hambat {
+        // Ham Bat spoilage (only applies to perishable Hambat; finite weapons degrade on hit)
+        if self.has_hambat && self.melee_kind == MeleeKind::Hambat {
             self.hambat_freshness = (self.hambat_freshness - dt / HAMBAT_SPOIL_SECS).max(0.0);
         }
         // Lantern fuel burns while carried equipped OR lit on the ground (`mininglantern.lua:nofuel`
@@ -699,6 +787,7 @@ impl Player {
                             self.skin_cnt -= FOOTBALLHAT_RECIPE_PIGSKIN;
                             self.grass_cnt -= FOOTBALLHAT_RECIPE_GRASS;
                             if self.head_durability <= 0.0 {
+                                self.armor_tier = ArmorTier::Footballhat;
                                 self.head_durability = FOOTBALLHAT_DURABILITY;
                             } else {
                                 self.spare_hats += 1;
@@ -732,19 +821,43 @@ impl Player {
                     EatKind::Glowberry => {
                         if self.glow_cnt > 0 {
                             self.glow_cnt -= 1;
-                            self.glow_rem = GLOWBERRY_DURATION_SECS;
-                            self.sanity = (self.sanity + GLOWBERRY_SANITY_DELTA).max(0.0);
-                            self.sync_insanity();
-                            self.hunger = (self.hunger + GLOWBERRY_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                            match self.glow_kind {
+                                GlowKind::Lesser => {
+                                    self.glow_max_secs = GLOWBERRY_DURATION_SECS;
+                                    self.glow_rem = GLOWBERRY_DURATION_SECS;
+                                    self.hp = (self.hp + GLOWBERRY_LESSER_HP_DELTA).min(WILSON_MAX_HP);
+                                    self.sanity = (self.sanity + GLOWBERRY_SANITY_DELTA).max(0.0);
+                                    self.sync_insanity();
+                                    self.hunger = (self.hunger + GLOWBERRY_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                                }
+                                GlowKind::Greater => {
+                                    self.glow_max_secs = WORMLIGHT_GREATER_DURATION_SECS;
+                                    self.glow_rem = WORMLIGHT_GREATER_DURATION_SECS;
+                                    self.hp = (self.hp + WORMLIGHT_GREATER_HP_DELTA).min(WILSON_MAX_HP);
+                                    self.sanity = (self.sanity + WORMLIGHT_GREATER_SANITY_DELTA).max(0.0);
+                                    self.sync_insanity();
+                                    self.hunger = (self.hunger + WORMLIGHT_GREATER_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                                }
+                            }
                         }
                     }
                     EatKind::Bluecap => {
                         if self.blue_cnt > 0 {
                             self.blue_cnt -= 1;
-                            self.hp = (self.hp + BLUECAP_HP_DELTA).min(WILSON_MAX_HP);
-                            self.sanity = (self.sanity + BLUECAP_SANITY_DELTA).max(0.0);
-                            self.sync_insanity();
-                            self.hunger = (self.hunger + BLUECAP_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                            match self.heal_kind {
+                                HealKind::Bluecap => {
+                                    self.hp = (self.hp + BLUECAP_HP_DELTA).min(WILSON_MAX_HP);
+                                    self.sanity = (self.sanity + BLUECAP_SANITY_DELTA).max(0.0);
+                                    self.sync_insanity();
+                                    self.hunger = (self.hunger + BLUECAP_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                                }
+                                HealKind::Pierogi => {
+                                    self.hp = (self.hp + PIEROGI_HP_DELTA).min(WILSON_MAX_HP);
+                                    self.sanity = (self.sanity + PIEROGI_SANITY_DELTA).clamp(0.0, WILSON_MAX_SANITY);
+                                    self.sync_insanity();
+                                    self.hunger = (self.hunger + PIEROGI_HUNGER_DELTA).min(WILSON_MAX_HUNGER);
+                                }
+                            }
                         }
                     }
                 }
@@ -754,15 +867,25 @@ impl Player {
         // Update lighting after light-changing actions complete, before sanity & Charlie checks.
         self.update_lighting(arena, ag_fire);
 
-        // Sanity drain: mutually exclusive lit-cave (5/min) vs darkness (50/min) rate + independent auras.
+        // Sanity drain: mutually exclusive lit-cave (5/min) vs darkness (50/min) rate + independent auras
+        // + Nightsword equipped drain (-20/min) - Thulecite Suit regen (+3.33/min).
         // `minotaur.lua` has no `sanityaura` component.
         let base_san_drain = if self.in_light {
             WILSON_CAVE_SANITY_DRAIN_PER_SEC
         } else {
             WILSON_NIGHT_SANITY_DRAIN_PER_SEC
         };
-        let san_drain = base_san_drain + extra_sanity_drain_per_sec;
-        self.sanity = (self.sanity - san_drain * dt).max(0.0);
+        let weapon_san_drain = if self.hands == HandItem::Hambat
+            && self.has_hambat
+            && self.melee_kind == MeleeKind::Nightsword
+        {
+            NIGHTSWORD_SANITY_DRAIN_PER_SEC
+        } else {
+            0.0
+        };
+        let san_drain =
+            base_san_drain + extra_sanity_drain_per_sec + weapon_san_drain - self.armor_sanity_regen_per_sec();
+        self.sanity = (self.sanity - san_drain * dt).clamp(0.0, WILSON_MAX_SANITY);
         self.sync_insanity();
 
         // Charlie darkness strike timer (components/grue.lua: first 5..10s, repeat 5..11s).

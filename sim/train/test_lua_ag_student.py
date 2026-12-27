@@ -680,7 +680,7 @@ def _run_dst51_self_contained(
 class TestAGLuaStudent(unittest.TestCase):
     def test_fake_int8_qat_sequence_parity_and_gradients(self) -> None:
         torch.manual_seed(7)
-        for enc_dim, hidden_dim, gru_rank in ((128, 128, 0), (160, 128, 0), (128, 192, 48)):
+        for enc_dim, hidden_dim, gru_rank in ((128, 128, 0), (160, 128, 0), (128, 192, 48), (160, 256, 0)):
             model = AGLuaStudent(enc_dim=enc_dim, hidden_dim=hidden_dim, gru_rank=gru_rank).train()
             model.set_fake_int8(True)
             T, B = 6, 3
@@ -753,8 +753,8 @@ class TestAGLuaStudent(unittest.TestCase):
         torch.manual_seed(314)
         frames = _build_synthetic_ag_arena_frames()
 
-        # 1. Build both dense and low-rank QAT students and compute Python LivePolicyEngine ground truth
-        configs = [("dense128", 128, 128, 0), ("lr192", 128, 192, 48)]
+        # 1. Build dense-128, low-rank-192, AND dense HardGRU-256 (e160_h256_r0, K=256 multi-pass!)
+        configs = [("dense128", 128, 128, 0), ("lr192", 128, 192, 48), ("dense256", 160, 256, 0)]
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             exported: dict[str, str] = {}
@@ -833,6 +833,7 @@ lualib.luaL_openlibs(L);
 lua.lua_pushstring(L, to_luastring(readFileSync({json.dumps(str(LUA_RUNTIME_PATH))}, 'utf8'))); lua.lua_setglobal(L, to_luastring('RT_SRC'));
 lua.lua_pushstring(L, to_luastring(readFileSync({json.dumps(exported["dense128"])}, 'utf8'))); lua.lua_setglobal(L, to_luastring('W_DENSE'));
 lua.lua_pushstring(L, to_luastring(readFileSync({json.dumps(exported["lr192"])}, 'utf8'))); lua.lua_setglobal(L, to_luastring('W_LR'));
+lua.lua_pushstring(L, to_luastring(readFileSync({json.dumps(exported["dense256"])}, 'utf8'))); lua.lua_setglobal(L, to_luastring('W_D256'));
 pushJs(L, JSON.parse(readFileSync({json.dumps(str(frames_json))}, 'utf8'))); lua.lua_setglobal(L, to_luastring('FRAMES'));
 
 const driver = `
@@ -850,6 +851,8 @@ local d_env = {{}}; local d_spec = assert(load(W_DENSE, "@dense128.lua", "t", d_
 assert(d_env.DST_MCP_AgLuaWeights == d_spec, "DST_MCP_AgLuaWeights missing (dense)")
 local l_env = {{}}; local l_spec = assert(load(W_LR, "@lr192.lua", "t", l_env))()
 assert(l_env.DST_MCP_AgLuaWeights == l_spec, "DST_MCP_AgLuaWeights missing (lr)")
+local d2_env = {{}}; local d2_spec = assert(load(W_D256, "@dense256.lua", "t", d2_env))()
+assert(d2_env.DST_MCP_AgLuaWeights == d2_spec, "DST_MCP_AgLuaWeights missing (dense256)")
 
 -- 2. Emulate Klei strict.lua on a fresh _G-like environment (tests G.require path!)
 do
@@ -903,7 +906,8 @@ end
 -- 4. Instantiate engines & verify eng.info + closure upvalue caps (<= 15!)
 local ed = rt.create_engine(d_spec, rg)
 local el = rt.create_engine(l_spec, rg)
-for _, inf in ipairs({{ed.info, el.info}}) do
+local ed2 = rt.create_engine(d2_spec, rg)
+for _, inf in ipairs({{ed.info, el.info, ed2.info}}) do
   for _, k in ipairs({{"obs_schema_version","obs_schema_hash","engine_fingerprint","policy_hz","weights_sha256","arch_variant","actor_params","load_ms"}}) do
     assert(inf[k] ~= nil, "missing eng.info." .. k)
   end
@@ -915,6 +919,7 @@ local function rec_nups(lbl, fn)
 end
 rec_nups("dense_policy_step", ed.policy.step)
 rec_nups("dense_policy_reset", ed.policy.reset)
+rec_nups("dense256_policy_step", ed2.policy.step)
 rec_nups("lr_policy_step", el.policy.step)
 rec_nups("lr_policy_reset", el.policy.reset)
 rec_nups("enc_reset", el.encoder.reset)
@@ -946,6 +951,7 @@ end
 for i = 1, #FRAMES do
   local fr = FRAMES[i]
   local rd = ed.step_frame(fr)
+  local rd2 = ed2.step_frame(fr)
   cap_obs = nil
   local rl = el.step_frame(fr)
   if cap_obs then
@@ -953,7 +959,7 @@ for i = 1, #FRAMES do
     lines[#lines+1] = "MM " .. i .. " " .. csv(cap_mm, 17)
     lines[#lines+1] = "VM " .. i .. " " .. csv(cap_vm, 18)
   end
-  for _, pair in ipairs({{{{"dense128", rd}}, {{"lr192", rl}}}}) do
+  for _, pair in ipairs({{{{"dense128", rd}}, {{"lr192", rl}}, {{"dense256", rd2}}}}) do
     local tag, r = pair[1], pair[2]
     lines[#lines+1] = string.format(
       "ENG %s %d %s %s %s %d %d %d %.4f %.4f %d %s [%s]",
@@ -1049,14 +1055,94 @@ lua.lua_close(L);
                 self.assertLessEqual(abs(float(ob_leap[58])), 1.0, f"fresh-world leap obs[58] exploded on frame {fidx}")
                 self.assertGreater(abs(float(ob_leap[57])) + abs(float(ob_leap[58])), 0.01)
 
+        # Also exercise Greater Glowberry (`wormlight` 240s, 84s clear vision) & Pierogi (`perogies`) parity!
+        gw_frames = [
+            {
+                "sim_t": 1.0,
+                "lc": "in_game",
+                "session": "gw1",
+                "p": {
+                    "x": 100.0, "z": -50.0, "hp": 95.0, "hun": 120.0, "san": 80.0,
+                    "mv": False, "busy": False, "atk": False, "lit": True, "lval": 0.9,
+                    "hands": "ruins_bat", "has_melee": True, "melee_pct": 0.95,
+                    "head": "ruinshat", "head_pct": 0.9, "body": "armorruins", "body_pct": 0.85,
+                    "armor_cnt": 2, "glow_cnt": 2, "blue_cnt": 5, "torch_cnt": 1,
+                    "lantern_pct": 0.8, "has_lantern": True, "bulb_cnt": 10, "grass_cnt": 20, "twigs_cnt": 10, "skin_cnt": 3,
+                },
+                "ag": {"x": 114.0, "z": -50.0, "rot": 0.0, "anim": "walk_loop", "p2": False, "dead": False},
+                "pillars": [], "shadows": [], "tentacles": [], "lights": [], "loot": [],
+                "rpcs": [
+                    {"rpc": "UseItemFromInvTile", "action": "EAT", "item": {"prefab": "wormlight"}},
+                    {"rpc": "UseItemFromInvTile", "action": "EAT", "item": {"prefab": "perogies"}},
+                ],
+            },
+            {
+                "sim_t": 1.8,
+                "lc": "in_game",
+                "session": "gw1",
+                "p": {
+                    "x": 100.0, "z": -50.0, "hp": 146.0, "hun": 150.0, "san": 75.0,
+                    "mv": False, "busy": False, "atk": False, "lit": True, "lval": 0.9,
+                    "hands": "ruins_bat", "has_melee": True, "melee_pct": 0.95,
+                    "head": "ruinshat", "head_pct": 0.9, "body": "armorruins", "body_pct": 0.85,
+                    "armor_cnt": 2, "glow_cnt": 1, "blue_cnt": 4, "torch_cnt": 1,
+                    "lantern_pct": 0.8, "has_lantern": True, "bulb_cnt": 10, "grass_cnt": 20, "twigs_cnt": 10, "skin_cnt": 3,
+                },
+                "ag": {"x": 114.0, "z": -50.0, "rot": 0.0, "anim": "walk_loop", "p2": False, "dead": False},
+                "pillars": [], "shadows": [], "tentacles": [], "lights": [], "loot": [], "rpcs": [],
+            },
+            # 80s later (rem=160s -> r=2.0u >= 1.95u -> AG 14u away MUST STILL BE VISIBLE!)
+            {
+                "sim_t": 81.8,
+                "lc": "in_game",
+                "session": "gw1",
+                "p": {
+                    "x": 100.0, "z": -50.0, "hp": 146.0, "hun": 140.0, "san": 70.0,
+                    "mv": False, "busy": False, "atk": False, "lit": True, "lval": 0.4,
+                    "hands": "ruins_bat", "has_melee": True, "melee_pct": 0.95,
+                    "head": "ruinshat", "head_pct": 0.9, "body": "armorruins", "body_pct": 0.85,
+                    "armor_cnt": 2, "glow_cnt": 1, "blue_cnt": 4, "torch_cnt": 1,
+                    "lantern_pct": 0.8, "has_lantern": True, "bulb_cnt": 10, "grass_cnt": 20, "twigs_cnt": 10, "skin_cnt": 3,
+                },
+                "ag": {"x": 114.0, "z": -50.0, "rot": 0.0, "anim": "walk_loop", "p2": False, "dead": False},
+                "pillars": [], "shadows": [], "tentacles": [], "lights": [], "loot": [], "rpcs": [],
+            },
+            # 90s later (rem=150s -> r=1.875u < 1.95u -> pinhole-blinded without ambient light!)
+            {
+                "sim_t": 91.8,
+                "lc": "in_game",
+                "session": "gw1",
+                "p": {
+                    "x": 100.0, "z": -50.0, "hp": 146.0, "hun": 138.0, "san": 69.0,
+                    "mv": False, "busy": False, "atk": False, "lit": True, "lval": 0.37,
+                    "hands": "ruins_bat", "has_melee": True, "melee_pct": 0.95,
+                    "head": "ruinshat", "head_pct": 0.9, "body": "armorruins", "body_pct": 0.85,
+                    "armor_cnt": 2, "glow_cnt": 1, "blue_cnt": 4, "torch_cnt": 1,
+                    "lantern_pct": 0.8, "has_lantern": True, "bulb_cnt": 10, "grass_cnt": 20, "twigs_cnt": 10, "skin_cnt": 3,
+                },
+                "ag": {"x": 114.0, "z": -50.0, "rot": 0.0, "anim": "walk_loop", "p2": False, "dead": False},
+                "pillars": [], "shadows": [], "tentacles": [], "lights": [], "loot": [], "rpcs": [],
+            },
+        ]
+        tr_gw = FrameObsTracker()
+        gw_out = []
+        for gf in gw_frames:
+            tr_gw.observe_rpcs(gf["rpcs"], float(gf["sim_t"]), 100.0, -50.0, [])
+            gw_out.append(tr_gw.extract_frame(gf))
+        self.assertAlmostEqual(float(gw_out[1].obs[10]), 4.0, places=4)
+        self.assertEqual(int(gw_out[2].verb_mask[1]), 1, "Greater wormlight at 80s elapsed must still see AG 14u away!")
+        self.assertEqual(int(gw_out[3].verb_mask[1]), 0, "Greater wormlight at 90s elapsed must pinhole-blind AG 14u away!")
+
     def test_dst51_vm_end_to_end_parity_gc_latency_and_strict_lua(self) -> None:
-        """Run `ag_lua_runtime.lua` + exported `AGLuaStudent(128, 192, 48)` LIVE inside the
-        locally installed DST Build 768999 PUC-Rio Lua 5.1.4 VM (with real Klei `strict.lua`!).
+        """Run `ag_lua_runtime.lua` + exported `AGLuaStudent(128, 192, 48)` AND Dense `HardGRU-256`
+        (`e160_h256_r0`, `387,939` params, multi-pass `K=256 > 196`) LIVE inside the locally
+        installed DST Build 768999 PUC-Rio Lua 5.1.4 VM (with real Klei `strict.lua`!).
 
         Proves:
         - `<= 1e-5` obs diff & `100/100` mask + `(move, verb, move_dx, move_dz, verb_name)` parity
-          against Python `sim/train/live_policy.py` (`LivePolicyEngine`) on 100 multi-entity frames.
-        - `< 2.0 ms/step` median end-to-end `eng.step_frame(frame)` latency.
+          against Python `sim/train/live_policy.py` (`LivePolicyEngine`) on 100 multi-entity frames
+          for BOTH `e128_h192_r48` AND `e160_h256_r0`.
+        - `< 2.0 ms/step` (`e128_h192_r48`) and `< 4.5 ms/step` (`e160_h256_r0`) median `step_frame`.
         - `0.000000 KB/step` steady-state GC allocation (`collectgarbage("stop")` over 200 steps).
         - `<= 15` upvalues on every runtime/encoder/engine closure.
         - 100% compliance under BOTH DST `modimport` sandbox AND real DST `strict.lua` `_G`.
@@ -1068,16 +1154,19 @@ lua.lua_close(L);
         torch.manual_seed(314)
         frames = _build_synthetic_ag_arena_frames()
         model = AGLuaStudent(enc_dim=128, hidden_dim=192, gru_rank=48).eval()
+        model256 = AGLuaStudent(enc_dim=160, hidden_dim=256, gru_rank=0).eval()
         with torch.no_grad():
-            for name, p in model.actor.named_parameters():
-                if "bias" in name:
-                    p.normal_(0.0, 0.15)
-                elif "ln" in name and "weight" in name:
-                    p.uniform_(0.85, 1.15)
-        model.set_fake_int8(True)
+            for mdl in (model, model256):
+                for name, p in mdl.actor.named_parameters():
+                    if "bias" in name:
+                        p.normal_(0.0, 0.15)
+                    elif "ln" in name and "weight" in name:
+                        p.uniform_(0.85, 1.15)
+                mdl.set_fake_int8(True)
 
-        # Python reference using real LivePolicyEngine + FrameObsTracker
+        # Python reference using real LivePolicyEngine + FrameObsTracker for BOTH architectures
         py_eng = LivePolicyEngine(model, deterministic=True)  # type: ignore[arg-type]
+        py_eng256 = LivePolicyEngine(model256, deterministic=True)  # type: ignore[arg-type]
         orig_extract = py_eng.tracker.extract_frame
         py_obs_by_idx: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         cur_i = [-1]
@@ -1089,15 +1178,21 @@ lua.lua_close(L);
 
         py_eng.tracker.extract_frame = tap_extract  # type: ignore[method-assign]
         py_resps = []
+        py_resps256 = []
         for idx, fr in enumerate(frames):
             cur_i[0] = idx
             py_resps.append(py_eng.step(fr))
+            py_resps256.append(py_eng256.step(fr))
 
         with tempfile.TemporaryDirectory() as td:
             w_path = Path(td) / "ag_lua_weights.lua"
+            w256_path = Path(td) / "ag_lua_weights_256.lua"
             export_ag_student_to_lua(model, w_path, policy_hz=15)
+            info256 = export_ag_student_to_lua(model256, w256_path, policy_hz=15)
+            self.assertLess(info256["zip_bytes"], 450 * 1024, f"e160_h256_r0 zip too large: {info256['zip_bytes']}")
             rt_src = LUA_RUNTIME_PATH.read_text(encoding="utf-8")
             w_src = w_path.read_text(encoding="utf-8")
+            w256_src = w256_path.read_text(encoding="utf-8")
 
         frames_lua = "return " + _py_to_lua_literal(frames)
 
@@ -1121,6 +1216,14 @@ lua.lua_close(L);
             "assert(_e.DST_MCP_AgLuaWeights == _r, 'DST_MCP_AgLuaWeights missing in mod_env')\n"
             "return _r\n"
         )
+        w256_mod_chunk = (
+            "local _e = {}\n"
+            "local _f = assert(loadstring([========[\n" + w256_src + "\n]========], '@ag_lua_weights_256.lua'))\n"
+            "setfenv(_f, _e)\n"
+            "local _r = _f()\n"
+            "assert(_e.DST_MCP_AgLuaWeights == _r, 'DST_MCP_AgLuaWeights missing in mod_env')\n"
+            "return _r\n"
+        )
         # Chunk 2: Load BOTH directly under real DST `_G` where Klei's `strict.lua` IS active!
         strict_check_chunk = (
             "assert(rawget(_G, '__STRICT') == true, 'expected Klei strict.lua active in DST VM')\n"
@@ -1139,6 +1242,7 @@ print("__AG_LUA_BEGIN__")
 local pack = rawget(_G, "AG_RT_MOD")
 local rt, rg = pack[1], pack[2]
 local spec = rawget(_G, "AG_W_MOD")
+local spec256 = rawget(_G, "AG_W256_MOD")
 local frames = rawget(_G, "AG_FRAMES")
 local eng_strict = rawget(_G, "AG_STRICT_ENG")
 local dbg = rawget(_G, "debug")
@@ -1203,6 +1307,7 @@ end
 eng.encoder.extract_frame = orig_ex
 eng.reset()
 local bench_fr = frames[20] -- rich frame: AG p2 + 8 pillars + 6 shadows/spiders + 4 tentacles + 5 lights + live clr8
+local saved_bench_t = bench_fr.sim_t
 local base_t = 100.0
 bench_fr.sim_t = base_t
 for w = 1, 20 do
@@ -1233,6 +1338,49 @@ for it = 1, 300 do
 end
 table.sort(ts)
 print(string.format("LAT load=%.2f med=%.3f p95=%.3f max=%.3f", eng.info.load_ms, ts[151], ts[286], ts[300]))
+bench_fr.sim_t = saved_bench_t
+
+-- Now verify & benchmark Dense HardGRU-256 (`e160_h256_r0`, multi-pass K=256 > 196)!
+local eng256 = rt.create_engine(spec256, rg)
+emit_nups("policy256_step", eng256.policy.step)
+for i = 1, #frames do
+  local r = eng256.step_frame(frames[i])
+  print(string.format(
+    "ENG256 %d %s %s %s %d %d %d %.4f %.4f %d %s",
+    i, tostring(r.ok), tostring(r.active), tostring(r.stale == true),
+    r.episode_id, r.step, r.move, r.move_dx, r.move_dz, r.verb, r.verb_name
+  ))
+end
+eng256.reset()
+bench_fr.sim_t = base_t
+for w = 1, 20 do
+  bench_fr.sim_t = base_t + w * 0.067
+  eng256.step_frame(bench_fr)
+end
+collectgarbage("collect"); collectgarbage("collect"); collectgarbage("stop")
+local k20 = collectgarbage("count")
+for it = 1, 200 do
+  bench_fr.sim_t = base_t + (20 + it) * 0.067
+  eng256.step_frame(bench_fr)
+end
+local k21 = collectgarbage("count")
+for it = 1, 200 do
+  bench_fr.sim_t = base_t + (220 + it) * 0.067
+  eng256.step_frame(bench_fr)
+end
+local k22 = collectgarbage("count")
+collectgarbage("restart")
+print(string.format("GC256 b1=%.6f b2=%.6f", (k21 - k20) / 200.0, (k22 - k21) / 200.0))
+
+local ts2 = {}
+for it = 1, 300 do
+  bench_fr.sim_t = base_t + (420 + it) * 0.067
+  local t0 = wt() * 1000.0
+  eng256.step_frame(bench_fr)
+  ts2[it] = wt() * 1000.0 - t0
+end
+table.sort(ts2)
+print(string.format("LAT256 load=%.2f med=%.3f p95=%.3f max=%.3f", eng256.info.load_ms, ts2[151], ts2[286], ts2[300]))
 return true
 """
         raw_lines = _run_dst51_self_contained(
@@ -1241,16 +1389,21 @@ return true
                 ("AG_FRAMES", frames_lua),
                 ("AG_RT_MOD", rt_mod_chunk),
                 ("AG_W_MOD", w_mod_chunk),
+                ("AG_W256_MOD", w256_mod_chunk),
                 ("AG_STRICT_ENG", strict_check_chunk),
                 ("AG_DRIVER", driver),
             ],
         )
 
         seen_eng = 0
+        seen_eng256 = 0
         seen_obs = 0
         max_obs_err = 0.0
         gc_b2: Optional[float] = None
         lat_med: Optional[float] = None
+        gc256_b2: Optional[float] = None
+        lat256_med: Optional[float] = None
+        lat256_str = ""
 
         for ln in raw_lines:
             c = re.sub(r"^\[[0-9:]+\]:\s*", "", ln).strip()
@@ -1302,20 +1455,56 @@ return true
                 self.assertEqual(vname, str(ref["verb_name"]))
                 self.assertEqual(lv, list(ref["legal_verbs"]))
                 seen_eng += 1
+            elif c.startswith("ENG256 "):
+                parts = c.split()
+                idx = int(parts[1]) - 1
+                ok_s, act_s, stale_s = parts[2], parts[3], parts[4]
+                ep_id, step_n = int(parts[5]), int(parts[6])
+                mv, mdx, mdz = int(parts[7]), float(parts[8]), float(parts[9])
+                vb, vname = int(parts[10]), parts[11]
+                ref = py_resps256[idx]
+                self.assertEqual(ok_s == "true", bool(ref["ok"]))
+                self.assertEqual(act_s == "true", bool(ref["active"]))
+                self.assertEqual(stale_s == "true", bool(ref.get("stale", False)))
+                self.assertEqual(ep_id, int(ref["episode_id"]))
+                self.assertEqual(step_n, int(ref["step"]))
+                self.assertEqual(mv, int(ref["move"]), f"DST 5.1.4 e160_h256_r0 frame {idx} move mismatch")
+                self.assertAlmostEqual(mdx, float(ref["move_dx"]), places=4)
+                self.assertAlmostEqual(mdz, float(ref["move_dz"]), places=4)
+                self.assertEqual(vb, int(ref["verb"]), f"DST 5.1.4 e160_h256_r0 frame {idx} verb mismatch")
+                self.assertEqual(vname, str(ref["verb_name"]))
+                seen_eng256 += 1
             elif c.startswith("GC "):
                 kv = dict(p.split("=") for p in c.split()[1:])
                 gc_b2 = float(kv["b2"])
             elif c.startswith("LAT "):
                 kv = dict(p.split("=") for p in c.split()[1:])
                 lat_med = float(kv["med"])
+            elif c.startswith("GC256 "):
+                kv = dict(p.split("=") for p in c.split()[1:])
+                gc256_b2 = float(kv["b2"])
+            elif c.startswith("LAT256 "):
+                lat256_str = c
+                kv = dict(p.split("=") for p in c.split()[1:])
+                lat256_med = float(kv["med"])
 
         self.assertEqual(seen_obs, len(py_obs_by_idx))
         self.assertEqual(seen_eng, len(frames))
+        self.assertEqual(seen_eng256, len(frames))
         self.assertLessEqual(max_obs_err, 1e-5)
         self.assertIsNotNone(gc_b2, "Missing GC metric from DST 5.1.4 VM")
         self.assertEqual(gc_b2, 0.0, f"Expected 0.000000 KB/step steady-state GC, got {gc_b2:.6f} KB/step")
         self.assertIsNotNone(lat_med, "Missing LAT metric from DST 5.1.4 VM")
         self.assertLess(lat_med, 2.0, f"Expected < 2.0 ms/step end-to-end step_frame median, got {lat_med:.3f} ms")
+        self.assertIsNotNone(gc256_b2, "Missing GC256 metric from DST 5.1.4 VM")
+        self.assertEqual(gc256_b2, 0.0, f"Expected 0.000000 KB/step steady-state GC for e160_h256_r0, got {gc256_b2:.6f} KB/step")
+        self.assertIsNotNone(lat256_med, "Missing LAT256 metric from DST 5.1.4 VM")
+        self.assertLess(lat256_med, 4.5, f"Expected < 4.5 ms/step median for e160_h256_r0, got {lat256_str}")
+        print(
+            f"\n[DST-5.1.4-VM] e160_h256_r0 ({info256['actor_params']:,d} params, zip={info256['zip_bytes']/1024:.1f} KB): "
+            f"{lat256_str} GC={gc256_b2:.6f} KB/step",
+            flush=True,
+        )
 
     def test_distill_and_ppo_cpu_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1343,6 +1532,7 @@ return true
                 num_minibatches=2,
                 critic_warmup_updates=0,
                 eval_every=99,
+                eval_seeds=2,
                 stop_after_update=1,
                 device_str="cpu",
                 seed=7,
@@ -1350,6 +1540,40 @@ return true
             self.assertTrue(p_ckpt.is_file())
             reloaded, _ = load_ag_lua_student_checkpoint(p_ckpt)
             self.assertTrue(reloaded.is_fake_int8())
+
+            # rev 14 direct from-scratch FP32 -> QAT PPO with diverse_loadouts + pillar-stun shaping
+            r14_ckpt = train_ag_lua_ppo(
+                "smoke_rev14_fp32_to_qat",
+                init_ckpt=None,
+                enc_dim=64,
+                hidden_dim=64,
+                gru_rank=0,
+                qat_start_update=2,
+                out_dir=td_p / "ppo_r14",
+                total_steps=64,
+                num_envs=4,
+                num_threads=2,
+                rollout_len=8,
+                ppo_epochs=1,
+                num_minibatches=2,
+                critic_warmup_updates=0,
+                diverse_loadouts=True,
+                col_stun_bonus=0.8,
+                ag_hit_pen=1.5,
+                step_penalty=0.0015,
+                rtt_mean_ms=85.0,
+                rtt_jitter_ms=35.0,
+                rtt_min_ms=35.0,
+                rtt_max_ms=135.0,
+                eval_every=99,
+                eval_seeds=2,
+                stop_after_update=2,
+                device_str="cpu",
+                seed=14,
+            )
+            self.assertTrue(r14_ckpt.is_file())
+            rel14, _ = load_ag_lua_student_checkpoint(r14_ckpt)
+            self.assertTrue(rel14.is_fake_int8())
 
 
 if __name__ == "__main__":

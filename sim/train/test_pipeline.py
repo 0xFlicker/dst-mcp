@@ -66,6 +66,8 @@ from sim.train.ppo import (
     _MixedArenaVecEnv,
     _allocate_pool_threads,
     _build_training_env_specs,
+    _compute_ag_hit_penalty,
+    _compute_column_stun_bonus,
     _compute_dense_with_shadow_bonus,
     _compute_hp_shaping,
     _compute_tentacle_prox_penalty,
@@ -154,8 +156,8 @@ class TestSimTrainPipeline(unittest.TestCase):
         self.assertEqual(lib.dst_sim_verb_actions(), VERB_ACTIONS)
         self.assertEqual(lib.dst_sim_obs_schema_hash(), EXPECTED_OBS_SCHEMA_HASH)
         self.assertEqual(lib.dst_sim_engine_fingerprint(), EXPECTED_ENGINE_FINGERPRINT)
-        self.assertEqual(ctypes.sizeof(CEpisodeStats), 128)
-        self.assertEqual(ctypes.sizeof(CSimConfig), 44)
+        self.assertEqual(ctypes.sizeof(CEpisodeStats), 136)
+        self.assertEqual(ctypes.sizeof(CSimConfig), 48)
 
         # F-023: stale pre-fix simulator revision fingerprint must be rejected by loader validation!
         class _StaleLib:
@@ -3320,6 +3322,70 @@ console.log('VIEWER_LAYOUT_AND_REC_OK', recSweeps.map((v) => v.toFixed(2)).join(
         p_scaled = _compute_tentacle_prox_penalty(tobs, done2, 0.10, radius=5.0, unemerged_mult=0.2)
         np.testing.assert_allclose(p_default, [0.05, 0.05], atol=1e-5)
         np.testing.assert_allclose(p_scaled, [0.01, 0.05], atol=1e-5)
+
+    def test_rev14_column_stun_bonus_ag_hit_penalty_and_diverse_loadouts(self) -> None:
+        # 1. Column-stun conversion bonus distinguishes Charge->Stun (+0.8) from Leap->Stun (+0.25)
+        #    and applies strict < 8u distance taper + per-episode cap.
+        obs = np.zeros((3, OBS_DIM), dtype=np.float32)
+        obs[:, 36] = 1.0  # AG visible
+        obs[:, 50] = 1.0  # StunPre
+        obs[0, 39] = 5.0 / 25.0   # <= 6.5u, from Charge -> full +0.80
+        obs[1, 39] = 5.0 / 25.0   # <= 6.5u, NOT from Charge (Leap) -> +0.25
+        obs[2, 39] = 10.0 / 25.0  # >= 9.0u, from Charge -> 0.0
+        rew, n_stun, n_p1, n_p2, n_cnt = _compute_column_stun_bonus(
+            obs_np=obs,
+            prev_ag_stun=np.array([False, False, False]),
+            prev_ag_charging=np.array([True, False, True]),
+            prev2_ag_charging=np.array([False, False, False]),
+            is_done=np.array([False, False, False]),
+            ep_stun_bonuses=np.array([0, 0, 0], dtype=np.int32),
+            col_stun_bonus=0.8,
+            leap_stun_bonus=0.25,
+        )
+        np.testing.assert_allclose(rew, [0.80, 0.25, 0.0], atol=1e-5)
+        np.testing.assert_array_equal(n_stun, [True, True, True])
+        np.testing.assert_array_equal(n_cnt, [1, 1, 0])
+
+        # 2. AG hit penalty fires on >= 9 HP drop during AG attack/charge/leap window in light,
+        #    not on darkness Charlie hit or small tentacle/crawler tick.
+        hobs = np.zeros((3, OBS_DIM), dtype=np.float32)
+        hobs[:, 8] = [1.0, 1.0, 0.0]  # env 2 in darkness (Charlie)
+        hobs[:, 36] = 1.0
+        hobs[:, 39] = [4.0 / 25.0, 4.0 / 25.0, 4.0 / 25.0]
+        hobs[0, 49] = 1.0  # Bite/Gore
+        hobs[1, 49] = 1.0  # Bite/Gore, but only 4 HP lost (e.g. crawler/miniquake)
+        hobs[2, 49] = 1.0  # Darkness
+        pen, _, _ = _compute_ag_hit_penalty(
+            obs_np=hobs,
+            prev_hp=np.array([150.0, 150.0, 150.0], dtype=np.float32),
+            cur_hp=np.array([140.0, 146.0, 130.0], dtype=np.float32),
+            prev_ag_atk=np.array([False, False, False]),
+            prev_ag_leap_air=np.array([False, False, False]),
+            is_done=np.array([False, False, False]),
+            is_death=np.array([False, False, False]),
+            ag_hit_pen=1.5,
+        )
+        np.testing.assert_allclose(pen, [1.5, 0.0, 0.0], atol=1e-5)
+
+        # 3. FFI diverse_loadouts + loadout_preset + charges_started telemetry round-trip.
+        cfg = SimConfigSpec(
+            randomize=False,
+            spawn_spiders=False,
+            ticks_per_step=2,
+            spawn_idle_wakeup=False,
+            loadout_preset=3,
+            rtt_mean_ms=0.0,
+            rtt_jitter_ms=0.0,
+            rtt_min_ms=0.0,
+            rtt_max_ms=0.0,
+        )
+        with ArenaVecEnv(num_envs=2, num_threads=1, config=cfg, with_critic_extra=False) as env:
+            env.reset([101, 102])
+            for _ in range(45):
+                env.step(np.zeros((2,), dtype=np.uint8), np.zeros((2,), dtype=np.uint8))
+            st0 = env.get_stats(0)
+            self.assertIn("charges_started", st0)
+            self.assertGreaterEqual(st0["charges_started"], 1)
 
 
 if __name__ == "__main__":

@@ -517,6 +517,8 @@ class AGDistillConfig:
     rtt_max_ms: float = 165.0
     eval_rtt_ms: float = 100.0
     eval_rtt_jitter_ms: float = 25.0
+    diverse_loadouts: bool = False
+    loadout_preset: int = 0
     exact_kit_frac: float = 0.50
     num_envs: int = 256
     num_threads: int = 8
@@ -549,6 +551,8 @@ def _make_ag_env_pools(
     rtt_jitter_ms: float,
     rtt_min_ms: float,
     rtt_max_ms: float,
+    diverse_loadouts: bool = False,
+    loadout_preset: int = 0,
     with_critic_extra: bool = True,
     lib_path: Optional[Path] = None,
 ) -> tuple[list[tuple[int, int, ArenaVecEnv]], list[ArenaVecEnv]]:
@@ -573,6 +577,8 @@ def _make_ag_env_pools(
                     rtt_max_ms=rtt_max_ms,
                     start_hambat_freshness=start_hambat_freshness,
                     start_bluecaps=start_bluecaps,
+                    diverse_loadouts=diverse_loadouts,
+                    loadout_preset=loadout_preset,
                 ),
             )
         )
@@ -597,6 +603,8 @@ def _make_ag_env_pools(
                             rtt_max_ms=rtt_max_ms,
                             start_hambat_freshness=start_hambat_freshness,
                             start_bluecaps=start_bluecaps,
+                            diverse_loadouts=diverse_loadouts,
+                            loadout_preset=loadout_preset,
                         ),
                     )
                 )
@@ -703,6 +711,8 @@ def distill_ag_lua_student(
         rtt_jitter_ms=cfg.rtt_jitter_ms,
         rtt_min_ms=cfg.rtt_min_ms,
         rtt_max_ms=cfg.rtt_max_ms,
+        diverse_loadouts=cfg.diverse_loadouts,
+        loadout_preset=cfg.loadout_preset,
         with_critic_extra=False,
         lib_path=lib_path,
     )
@@ -837,6 +847,8 @@ def distill_ag_lua_student(
                     spawn_idle_wakeup=cfg.spawn_idle_wakeup,
                     start_hambat_freshness=cfg.start_hambat_freshness,
                     start_bluecaps=cfg.start_bluecaps,
+                    diverse_loadouts=cfg.diverse_loadouts,
+                    loadout_preset=cfg.loadout_preset,
                     deterministic=True,
                     max_seeds_per_queue=cfg.eval_seeds,
                     print_tables=True,
@@ -886,14 +898,133 @@ def distill_ag_lua_student(
 
 
 # ---------------------------------------------------------------------------
-# High-SPS GPU-Native `15 Hz` Proper-Kit QAT Outcome PPO (`AGLuaStudent`)
+# Direct FP32 Behavior Cloning for `AGLuaStudent` (`HardGRU-256` zero gate mismatch)
+# ---------------------------------------------------------------------------
+
+
+def train_ag_lua_bc(
+    *,
+    out_dir: Path | str,
+    enc_dim: int = 160,
+    hidden_dim: int = 256,
+    gru_rank: int = 0,
+    epochs: int = 35,
+    batch_size: int = 32,
+    seq_len: int = 64,
+    lr: float = 1.2e-3,
+    weight_decay: float = 1e-4,
+    obs_noise_std: float = 0.01,
+    unbury_bias: float = -1.5,
+    seed: int = 42,
+    device_str: str = "cuda",
+) -> Path:
+    """Kickstart FP32 `AGLuaStudent` (`HardGRU-256`) directly from `.local/human-demos/run-*.jsonl`."""
+    from .bc import _build_chunks, _compute_verb_class_weights
+    from .dataset import load_human_bc_dataset
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    device = torch.device(device_str if (device_str != "cuda" or torch.cuda.is_available()) else "cpu")
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_path / "bc_hardgru.pt"
+
+    ds = load_human_bc_dataset()
+    chunks = _build_chunks(ds, seq_len=seq_len)
+    if not chunks:
+        raise ValueError(f"No usable BC chunks (steps={len(ds.obs)}, seq_len={seq_len})")
+    verb_class_w = _compute_verb_class_weights(ds.verb_targets).to(device)
+    move_class_w = torch.ones((MOVE_ACTIONS,), dtype=torch.float32, device=device)
+    move_class_w[0] = 0.35
+
+    student = AGLuaStudent(enc_dim=enc_dim, hidden_dim=hidden_dim, gru_rank=gru_rank).to(device)
+    student.set_fake_int8(False)
+    optimizer = torch.optim.AdamW(student.actor.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=lr * 0.1)
+
+    obs_all = torch.from_numpy(ds.obs)
+    mv_all = torch.from_numpy(ds.move_targets)
+    vb_all = torch.from_numpy(ds.verb_targets)
+    vm_all = torch.from_numpy(ds.verb_masks)
+    wt_all = torch.from_numpy(ds.weights)
+
+    print(
+        f"[AG-BC] enc={enc_dim} h={hidden_dim} r={gru_rank} ({student.actor_param_count():,d} params) | "
+        f"steps={len(ds.obs)} chunks={len(chunks)} epochs={epochs} dev={device}",
+        flush=True,
+    )
+    rng = np.random.default_rng(seed)
+    t0 = time.perf_counter()
+    for ep in range(1, epochs + 1):
+        student.train()
+        order = rng.permutation(len(chunks))
+        loss_sum = 0.0
+        n_batches = 0
+        for b0 in range(0, len(order), batch_size):
+            batch_ids = order[b0 : b0 + batch_size]
+            B = len(batch_ids)
+            max_t = max(chunks[i][1] - chunks[i][0] for i in batch_ids)
+            b_obs = torch.zeros((max_t, B, OBS_DIM), dtype=torch.float32)
+            b_mv = torch.full((max_t, B), -100, dtype=torch.int64)
+            b_vb = torch.full((max_t, B), -100, dtype=torch.int64)
+            b_vm = torch.ones((max_t, B, VERB_ACTIONS), dtype=torch.uint8)
+            b_wt = torch.zeros((max_t, B), dtype=torch.float32)
+            for bi, ci in enumerate(batch_ids):
+                s, e = chunks[ci]
+                L = e - s
+                b_obs[:L, bi] = obs_all[s:e]
+                b_mv[:L, bi] = mv_all[s:e]
+                b_vb[:L, bi] = vb_all[s:e]
+                b_vm[:L, bi] = vm_all[s:e]
+                b_wt[:L, bi] = wt_all[s:e]
+            b_obs = b_obs.to(device)
+            b_mv = b_mv.to(device)
+            b_vb = b_vb.to(device)
+            b_vm = b_vm.to(device)
+            b_wt = b_wt.to(device)
+            if obs_noise_std > 0.0:
+                b_obs = b_obs + torch.randn_like(b_obs) * float(obs_noise_std)
+            ml, vl, _ = student.actor.forward_sequence(b_obs)
+            vl_m = masked_logits(vl, b_vm)
+            m_loss_raw = F.cross_entropy(ml.reshape(-1, MOVE_ACTIONS), b_mv.reshape(-1), weight=move_class_w, ignore_index=-100, reduction="none").view(max_t, B)
+            v_loss_raw = F.cross_entropy(vl_m.reshape(-1, VERB_ACTIONS), b_vb.reshape(-1), weight=verb_class_w, ignore_index=-100, reduction="none").view(max_t, B)
+            m_valid = (b_mv >= 0).float() * b_wt
+            v_valid = (b_vb >= 0).float() * b_wt
+            loss = (m_loss_raw * m_valid).sum() / m_valid.sum().clamp_min(1.0) + 1.5 * ((v_loss_raw * v_valid).sum() / v_valid.sum().clamp_min(1.0))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.actor.parameters(), 1.0)
+            optimizer.step()
+            loss_sum += float(loss.item())
+            n_batches += 1
+        scheduler.step()
+        if ep == 1 or ep % 5 == 0 or ep == epochs:
+            print(f"  [AG-BC] ep {ep:2d}/{epochs} ({time.perf_counter()-t0:4.1f}s) loss={loss_sum/max(1,n_batches):.4f}", flush=True)
+
+    student.actor.unbury_verb_biases(min_bias=unbury_bias)
+    save_ag_lua_student_checkpoint(
+        ckpt_path,
+        student,
+        metadata={"stage": "ag_lua_bc", "epochs": epochs, "policy_hz": 15, "steps": len(ds.obs)},
+    )
+    print(f"[AG-BC] Saved FP32 HardGRU BC checkpoint -> {ckpt_path}", flush=True)
+    return ckpt_path
+
+
+# ---------------------------------------------------------------------------
+# High-SPS GPU-Native `15 Hz` Ruins-Rush FP32 -> QAT Outcome PPO (`AGLuaStudent`)
 # ---------------------------------------------------------------------------
 
 
 def train_ag_lua_ppo(
     run_name: str,
     *,
-    init_ckpt: Path | str,
+    init_ckpt: Optional[Path | str] = None,
+    enc_dim: int = 160,
+    hidden_dim: int = 256,
+    gru_rank: int = 0,
+    qat_start_update: int = 1,
+    allow_engine_fingerprint_mismatch: bool = False,
     out_dir: Path | str = Path(".local/train/ag_lua_15hz"),
     total_steps: int = 25_000_000,
     num_envs: int = 512,
@@ -919,6 +1050,8 @@ def train_ag_lua_ppo(
     spawn_idle_wakeup: bool = True,
     start_hambat_freshness: float = 1.0,
     start_bluecaps: int = 10,
+    diverse_loadouts: bool = False,
+    loadout_preset: int = 0,
     rtt_mean_ms: float = 105.0,
     rtt_jitter_ms: float = 35.0,
     rtt_min_ms: float = 50.0,
@@ -947,6 +1080,9 @@ def train_ag_lua_ppo(
     shadow_atk_prox_pen: float = 0.0040,
     cavein_prox_pen: float = 0.0040,
     stun_close_bonus: float = 0.15,
+    col_stun_bonus: float = 0.0,
+    leap_stun_bonus: float = 0.25,
+    ag_hit_pen: float = 0.0,
     torch_ag_pen: float = 0.08,
     light_in_light_pen: float = 0.0005,
     overcraft_pen: float = 0.12,
@@ -961,10 +1097,12 @@ def train_ag_lua_ppo(
     resume_state: bool = False,
     lib_path: Optional[Path] = None,
 ) -> Path:
-    """Fast GPU-native CTDE QAT Outcome PPO for `AGLuaStudent` (`15 Hz`, Proper Kit, `rev 13`)."""
+    """Fast GPU-native CTDE FP32 -> QAT Outcome PPO for `AGLuaStudent` (`15 Hz`, `rev 14`)."""
     from .ppo import (
+        _compute_ag_hit_penalty,
         _compute_bluecap_heal_bonus,
         _compute_cavein_prox_penalty,
+        _compute_column_stun_bonus,
         _compute_dense_with_shadow_bonus,
         _compute_discipline_penalties,
         _compute_gae,
@@ -987,16 +1125,25 @@ def train_ag_lua_ppo(
     run_dir = Path(out_dir) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     best_ckpt = run_dir / "best.pt"
+    best_fp32_ckpt = run_dir / "best_fp32.pt"
     latest_ckpt = run_dir / "latest.pt"
     metrics_path = run_dir / "metrics.jsonl"
 
-    model, init_meta = load_ag_lua_student_checkpoint(
-        init_ckpt,
-        device=device,
-        load_critic=True,
-        allow_engine_fingerprint_mismatch=False,
-    )
-    model.set_fake_int8(True)
+    if init_ckpt is not None:
+        model, init_meta = load_ag_lua_student_checkpoint(
+            init_ckpt,
+            device=device,
+            load_critic=True,
+            allow_engine_fingerprint_mismatch=allow_engine_fingerprint_mismatch,
+        )
+    else:
+        model = AGLuaStudent(
+            enc_dim=enc_dim,
+            hidden_dim=hidden_dim,
+            gru_rank=gru_rank,
+        ).to(device)
+        init_meta = {}
+        kl_init_coef = 0.0  # No BC anchor when training directly from scratch
 
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
@@ -1009,6 +1156,7 @@ def train_ag_lua_ppo(
     cur_dmg_scale = float(dmg_scale)
     anneal_unlocked = False
     best_score = (-1.0, -1.0, -1.0)
+    best_fp32_score = (-1.0, -1.0, -1.0)
     if best_ckpt.is_file():
         _, bmeta = load_ag_lua_student_checkpoint(best_ckpt, device="cpu", load_critic=False)
         ov0 = bmeta.get("val_overall")
@@ -1032,12 +1180,16 @@ def train_ag_lua_ppo(
         anneal_unlocked = bool(resumed_ts.get("anneal_unlocked", False))
         if isinstance(resumed_ts.get("best_score"), (list, tuple)) and len(resumed_ts["best_score"]) == 3:
             best_score = max(best_score, tuple(float(x) for x in resumed_ts["best_score"]))
+        if isinstance(resumed_ts.get("best_fp32_score"), (list, tuple)) and len(resumed_ts["best_fp32_score"]) == 3:
+            best_fp32_score = max(best_fp32_score, tuple(float(x) for x in resumed_ts["best_fp32_score"]))
         if "actor_opt" in resumed_ts:
             actor_opt.load_state_dict(resumed_ts["actor_opt"])
         if "critic_opt" in resumed_ts:
             critic_opt.load_state_dict(resumed_ts["critic_opt"])
         if bc_ref_actor is not None and isinstance(resumed_ts.get("bc_ref_actor_state_dict"), dict):
             bc_ref_actor.load_state_dict(resumed_ts["bc_ref_actor_state_dict"])
+
+    model.set_fake_int8((start_update + 1) >= int(qat_start_update))
 
     b_obs = torch.zeros((rollout_len, num_envs, OBS_DIM), dtype=torch.float32, device=device)
     b_extra = torch.zeros((rollout_len, num_envs, CRITIC_EXTRA_DIM), dtype=torch.float32, device=device)
@@ -1066,6 +1218,8 @@ def train_ag_lua_ppo(
         rtt_jitter_ms=rtt_jitter_ms,
         rtt_min_ms=rtt_min_ms,
         rtt_max_ms=rtt_max_ms,
+        diverse_loadouts=diverse_loadouts,
+        loadout_preset=loadout_preset,
         with_critic_extra=True,
         lib_path=lib_path,
     )
@@ -1129,15 +1283,24 @@ def train_ag_lua_ppo(
         ep_blue_heals = np.zeros((num_envs,), dtype=np.int32)
         ep_stun_bonuses = np.zeros((num_envs,), dtype=np.int32)
         prev_ag_stun = ((obs_np[:, 36] > 0.5) & ((obs_np[:, 50] > 0.5) | (obs_np[:, 51] > 0.5))).copy()
+        prev_ag_charging = ((obs_np[:, 36] > 0.5) & (obs_np[:, 48] > 0.5)).copy()
+        prev2_ag_charging = np.zeros((num_envs,), dtype=bool)
+        prev_ag_atk = ((obs_np[:, 36] > 0.5) & ((obs_np[:, 48] > 0.5) | (obs_np[:, 49] > 0.5) | (obs_np[:, 54] > 0.5))).copy()
+        prev_ag_leap_air = ((obs_np[:, 36] > 0.5) & (obs_np[:, 54] > 0.5)).copy()
 
         print(
             f"[AG-PPO:{run_name}] enc={model.enc_dim} h={model.hidden_dim} r={model.gru_rank} "
-            f"qat=1 | upd={start_update+1}..{num_updates} ({batch_steps:,d}/upd) | "
-            f"tps={ticks_per_step} rtt={rtt_mean_ms:.0f}±{rtt_jitter_ms:.0f}ms | dev={device}",
+            f"({model.actor_param_count():,d} params) qat>={qat_start_update} div={int(diverse_loadouts)} | "
+            f"upd={start_update+1}..{num_updates} ({batch_steps:,d}/upd) | "
+            f"tps={ticks_per_step} rtt={rtt_mean_ms:.0f}±{rtt_jitter_ms:.0f}ms "
+            f"[{rtt_min_ms:.0f}..{rtt_max_ms:.0f}] | col_stun={col_stun_bonus:.2f} ag_hit={ag_hit_pen:.2f} | dev={device}",
             flush=True,
         )
 
         for upd in range(start_update + 1, num_updates + 1):
+            if upd >= int(qat_start_update) and not model.is_fake_int8():
+                model.set_fake_int8(True)
+                print(f"[AG-PPO:{run_name}] u={upd}: ENABLED fake_int8=True QAT!", flush=True)
             sched = compute_update_schedule(
                 upd=upd,
                 num_updates=num_updates,
@@ -1274,6 +1437,16 @@ def train_ag_lua_ppo(
                     cur_blues=cur_blues, is_done=is_done, ep_blue_heals=ep_blue_heals,
                     bluecap_heal_bonus=bluecap_heal_bonus, bluecap_heal_cap=bluecap_heal_cap,
                 )
+                ag_hit_p, prev_ag_atk, prev_ag_leap_air = _compute_ag_hit_penalty(
+                    obs_np=obs_np,
+                    prev_hp=prev_hp,
+                    cur_hp=cur_hp,
+                    prev_ag_atk=prev_ag_atk,
+                    prev_ag_leap_air=prev_ag_leap_air,
+                    is_done=is_done,
+                    is_death=is_death,
+                    ag_hit_pen=ag_hit_pen,
+                )
                 prev_hp = cur_hp.copy()
                 prev_san = cur_san.copy()
                 prev_blues = cur_blues.copy()
@@ -1297,17 +1470,32 @@ def train_ag_lua_ppo(
                 )
                 sh_atk_pen = _compute_shadow_atk_prox_penalty(obs_np, is_done, shadow_atk_prox_pen, radius=4.1)
                 ci_pen = _compute_cavein_prox_penalty(obs_np, is_done, cavein_prox_pen, radius=3.5)
-                stun_rew, prev_ag_stun, ep_stun_bonuses = _compute_stun_close_bonus(
-                    obs_np=obs_np, prev_ag_stun=prev_ag_stun, is_done=is_done,
-                    ep_stun_bonuses=ep_stun_bonuses, stun_close_bonus=stun_close_bonus, stun_close_cap=35,
-                )
+                if col_stun_bonus > 0.0:
+                    stun_rew, prev_ag_stun, prev_ag_charging, prev2_ag_charging, ep_stun_bonuses = (
+                        _compute_column_stun_bonus(
+                            obs_np=obs_np,
+                            prev_ag_stun=prev_ag_stun,
+                            prev_ag_charging=prev_ag_charging,
+                            prev2_ag_charging=prev2_ag_charging,
+                            is_done=is_done,
+                            ep_stun_bonuses=ep_stun_bonuses,
+                            col_stun_bonus=col_stun_bonus,
+                            leap_stun_bonus=leap_stun_bonus,
+                            stun_close_cap=35,
+                        )
+                    )
+                else:
+                    stun_rew, prev_ag_stun, ep_stun_bonuses = _compute_stun_close_bonus(
+                        obs_np=obs_np, prev_ag_stun=prev_ag_stun, is_done=is_done,
+                        ep_stun_bonuses=ep_stun_bonuses, stun_close_bonus=stun_close_bonus, stun_close_cap=35,
+                    )
 
                 term_train = np.where(
                     is_win, win_bonus, np.where(is_timeout, timeout_pen, np.where(is_death, death_pen, 0.0))
                 ).astype(np.float32)
                 b_rew_np[t] = (
                     -step_penalty + hp_rew + blue_rew + hat_rew + stun_rew
-                    - t_pen - sh_atk_pen - ci_pen - disc_pen + dense_term + kill_bonus + term_train
+                    - ag_hit_p - t_pen - sh_atk_pen - ci_pen - disc_pen + dense_term + kill_bonus + term_train
                 ).astype(np.float32)
                 done_f_np = is_done.astype(np.float32)
                 b_done_np[t] = done_f_np
@@ -1451,10 +1639,14 @@ def train_ag_lua_ppo(
                 tr_kill = 100.0 * sum(1 for e in recent_eps if e["ag_hp_end"] <= 0.0 or e["outcome"] in (1, 2)) / max(1, tr_n)
                 tr_dmg = float(np.mean([e["ag_damage"] for e in recent_eps])) if tr_n else 0.0
                 tr_ch = float(np.mean([e["charlie_hits"] for e in recent_eps])) if tr_n else 0.0
+                tr_agh = float(np.mean([e["ag_hits_taken"] for e in recent_eps])) if tr_n else 0.0
+                tr_cs = sum(int(e.get("column_stuns", 0)) for e in recent_eps)
+                tr_chg = sum(int(e.get("charges_started", 0)) for e in recent_eps)
+                tr_conv = (100.0 * tr_cs / tr_chg) if tr_chg > 0 else 0.0
                 print(
-                    f"[AG-PPO:{run_name}] u={upd:3d}/{num_updates} steps={global_steps:9,d} | "
+                    f"[AG-PPO:{run_name}] u={upd:3d}/{num_updates} steps={global_steps:9,d} qat={int(model.is_fake_int8())} | "
                     f"sps={upd_sps:7,.0f} (r={t_roll:.2f}s u={t_upd:.2f}s) | "
-                    f"tr_win={tr_win:4.1f}% kill={tr_kill:4.1f}% dmg={tr_dmg:5.0f} ch={tr_ch:.2f} | "
+                    f"tr_win={tr_win:4.1f}% kill={tr_kill:4.1f}% dmg={tr_dmg:5.0f} conv={tr_conv:4.1f}% agh={tr_agh:.2f} ch={tr_ch:.2f} | "
                     f"vf={float(vf_sum.item())/max(1,vf_cnt):.3f} entM={float(ent_m_sum.item())/max(1,ent_cnt):.2f} "
                     f"entV={float(ent_v_sum.item())/max(1,ent_cnt):.2f} kl={float(kl_sum.item())/max(1,kl_cnt):.4f}"
                     + (" [CW]" if in_critic_warmup else ""),
@@ -1470,6 +1662,7 @@ def train_ag_lua_ppo(
                     "cur_dmg_scale": cur_dmg_scale,
                     "anneal_unlocked": anneal_unlocked,
                     "best_score": list(best_score),
+                    "best_fp32_score": list(best_fp32_score),
                     "actor_opt": actor_opt.state_dict(),
                     "critic_opt": critic_opt.state_dict(),
                     "bc_ref_actor_state_dict": bc_ref_actor.state_dict() if bc_ref_actor is not None else None,
@@ -1477,7 +1670,7 @@ def train_ag_lua_ppo(
                 if run_eval:
                     model.eval()
                     rep = run_behavior_runner(
-                        label=f"{run_name}@u{upd}",
+                        label=f"{run_name}@u{upd}(qat={int(model.is_fake_int8())})",
                         agent_kind="policy",
                         model=model,
                         device=device,
@@ -1488,6 +1681,8 @@ def train_ag_lua_ppo(
                         spawn_idle_wakeup=spawn_idle_wakeup,
                         start_hambat_freshness=start_hambat_freshness,
                         start_bluecaps=start_bluecaps,
+                        diverse_loadouts=diverse_loadouts,
+                        loadout_preset=loadout_preset,
                         deterministic=True,
                         max_seeds_per_queue=eval_seeds,
                         print_tables=True,
@@ -1499,32 +1694,51 @@ def train_ag_lua_ppo(
                         anneal_unlocked = True
                         print(f"  >>> [{run_name}] Unlocking dense annealing (Win={ov['win_rate']*100:.1f}%)", flush=True)
                     sc = (float(ov["win_rate"]), float(ov["ag_kill_rate"]), float(ov["mean_ag_dmg"]))
-                    is_best = sc > best_score
-                    if is_best:
-                        best_score = sc
-                        t_state["best_score"] = list(best_score)
                     meta = {
                         "run_name": run_name,
                         "update": upd,
                         "global_steps": global_steps,
+                        "fake_int8": model.is_fake_int8(),
                         "policy_hz": int(round(30.0 / ticks_per_step)),
                         "ticks_per_step": ticks_per_step,
                         "spawn_idle_wakeup": spawn_idle_wakeup,
                         "start_hambat_freshness": start_hambat_freshness,
                         "start_bluecaps": start_bluecaps,
+                        "diverse_loadouts": diverse_loadouts,
+                        "loadout_preset": loadout_preset,
                         "elapsed_sec": round(time.perf_counter() - t_start, 1),
                         "val_overall": ov,
                         "val_queues": rep["queues"],
                         "buried_verbs": rep["buried_verbs"],
                     }
-                    save_ag_lua_student_checkpoint(latest_ckpt, model, metadata=meta, training_state=t_state)
-                    if is_best:
-                        save_ag_lua_student_checkpoint(best_ckpt, model, metadata=meta, training_state=t_state)
-                        print(
-                            f"  >>> NEW BEST [{run_name}] Win={ov['win_rate']*100:.1f}% "
-                            f"Kill={ov['ag_kill_rate']*100:.1f}% Dmg={ov['mean_ag_dmg']:.0f} -> {best_ckpt}",
-                            flush=True,
-                        )
+                    if model.is_fake_int8():
+                        is_best = sc > best_score
+                        if is_best:
+                            best_score = sc
+                            t_state["best_score"] = list(best_score)
+                        save_ag_lua_student_checkpoint(latest_ckpt, model, metadata=meta, training_state=t_state)
+                        if is_best:
+                            save_ag_lua_student_checkpoint(best_ckpt, model, metadata=meta, training_state=t_state)
+                            print(
+                                f"  >>> NEW BEST QAT [{run_name}] Win={ov['win_rate']*100:.1f}% "
+                                f"Kill={ov['ag_kill_rate']*100:.1f}% Conv={(ov.get('charge_stun_conv') or 0)*100:.1f}% "
+                                f"AGh={ov['hits_taken']['ag']:.2f} -> {best_ckpt}",
+                                flush=True,
+                            )
+                    else:
+                        is_best_fp32 = sc > best_fp32_score
+                        if is_best_fp32:
+                            best_fp32_score = sc
+                            t_state["best_fp32_score"] = list(best_fp32_score)
+                        save_ag_lua_student_checkpoint(latest_ckpt, model, metadata=meta, training_state=t_state)
+                        if is_best_fp32:
+                            save_ag_lua_student_checkpoint(best_fp32_ckpt, model, metadata=meta, training_state=t_state)
+                            print(
+                                f"  >>> NEW BEST FP32 [{run_name}] Win={ov['win_rate']*100:.1f}% "
+                                f"Kill={ov['ag_kill_rate']*100:.1f}% Conv={(ov.get('charge_stun_conv') or 0)*100:.1f}% "
+                                f"AGh={ov['hits_taken']['ag']:.2f} -> {best_fp32_ckpt}",
+                                flush=True,
+                            )
                     with metrics_path.open("a", encoding="utf-8") as mf:
                         mf.write(json.dumps(meta) + "\n")
                 else:
@@ -1574,9 +1788,26 @@ def main(argv: Optional[list[str]] = None) -> None:
     p_d.add_argument("--device", default="cuda")
     p_d.add_argument("--lib-path", default=None)
 
-    p_r = sub.add_parser("ppo", help="15 Hz Proper-Kit QAT Outcome PPO for AGLuaStudent")
+    p_b = sub.add_parser("bc", help="Direct FP32 Behavior Cloning for AGLuaStudent (HardGRU-256) from human demos")
+    p_b.add_argument("--out-dir", required=True)
+    p_b.add_argument("--enc-dim", type=int, default=160)
+    p_b.add_argument("--hidden-dim", type=int, default=256)
+    p_b.add_argument("--gru-rank", type=int, default=0)
+    p_b.add_argument("--epochs", type=int, default=35)
+    p_b.add_argument("--batch-size", type=int, default=32)
+    p_b.add_argument("--seq-len", type=int, default=64)
+    p_b.add_argument("--lr", type=float, default=1.2e-3)
+    p_b.add_argument("--seed", type=int, default=42)
+    p_b.add_argument("--device", default="cuda")
+
+    p_r = sub.add_parser("ppo", help="15 Hz Ruins-Rush FP32 -> QAT Outcome PPO for AGLuaStudent")
     p_r.add_argument("--run-name", required=True)
-    p_r.add_argument("--init-ckpt", required=True)
+    p_r.add_argument("--init-ckpt", default=None)
+    p_r.add_argument("--enc-dim", type=int, default=160)
+    p_r.add_argument("--hidden-dim", type=int, default=256)
+    p_r.add_argument("--gru-rank", type=int, default=0)
+    p_r.add_argument("--qat-start-update", type=int, default=1)
+    p_r.add_argument("--allow-fp-mismatch", action="store_true")
     p_r.add_argument("--out-dir", default=".local/train/ag_lua_15hz")
     p_r.add_argument("--total-steps", type=int, default=25_000_000)
     p_r.add_argument("--num-envs", type=int, default=512)
@@ -1588,6 +1819,18 @@ def main(argv: Optional[list[str]] = None) -> None:
     p_r.add_argument("--kl-init", type=float, default=0.015)
     p_r.add_argument("--kl-decay-frac", type=float, default=0.35)
     p_r.add_argument("--step-penalty", type=float, default=0.0007)
+    p_r.add_argument("--col-stun-bonus", type=float, default=0.0)
+    p_r.add_argument("--leap-stun-bonus", type=float, default=0.25)
+    p_r.add_argument("--ag-hit-pen", type=float, default=0.0)
+    p_r.add_argument("--diverse-loadouts", action="store_true")
+    p_r.add_argument("--loadout-preset", type=int, default=0, choices=[0, 1, 2, 3, 4, 5])
+    p_r.add_argument("--exact-kit-frac", type=float, default=0.50)
+    p_r.add_argument("--rtt-mean", type=float, default=105.0)
+    p_r.add_argument("--rtt-jitter", type=float, default=35.0)
+    p_r.add_argument("--rtt-min", type=float, default=50.0)
+    p_r.add_argument("--rtt-max", type=float, default=165.0)
+    p_r.add_argument("--eval-rtt", type=float, default=100.0)
+    p_r.add_argument("--eval-rtt-jitter", type=float, default=25.0)
     p_r.add_argument("--eval-every", type=int, default=25)
     p_r.add_argument("--eval-seeds", type=int, default=50)
     p_r.add_argument("--stop-after-update", type=int, default=None)
@@ -1597,8 +1840,21 @@ def main(argv: Optional[list[str]] = None) -> None:
     p_r.add_argument("--lib-path", default=None)
 
     args = parser.parse_args(argv)
-    lp = Path(args.lib_path) if args.lib_path else None
-    if args.cmd == "distill":
+    lp = Path(args.lib_path) if getattr(args, "lib_path", None) else None
+    if args.cmd == "bc":
+        train_ag_lua_bc(
+            out_dir=args.out_dir,
+            enc_dim=args.enc_dim,
+            hidden_dim=args.hidden_dim,
+            gru_rank=args.gru_rank,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            seq_len=args.seq_len,
+            lr=args.lr,
+            seed=args.seed,
+            device_str=args.device,
+        )
+    elif args.cmd == "distill":
         cfg = AGDistillConfig(
             enc_dim=args.enc_dim,
             hidden_dim=args.hidden_dim,
@@ -1633,6 +1889,11 @@ def main(argv: Optional[list[str]] = None) -> None:
         train_ag_lua_ppo(
             args.run_name,
             init_ckpt=args.init_ckpt,
+            enc_dim=args.enc_dim,
+            hidden_dim=args.hidden_dim,
+            gru_rank=args.gru_rank,
+            qat_start_update=args.qat_start_update,
+            allow_engine_fingerprint_mismatch=args.allow_fp_mismatch,
             out_dir=args.out_dir,
             total_steps=args.total_steps,
             num_envs=args.num_envs,
@@ -1644,6 +1905,18 @@ def main(argv: Optional[list[str]] = None) -> None:
             kl_init_coef=args.kl_init,
             kl_decay_frac=args.kl_decay_frac,
             step_penalty=args.step_penalty,
+            col_stun_bonus=args.col_stun_bonus,
+            leap_stun_bonus=args.leap_stun_bonus,
+            ag_hit_pen=args.ag_hit_pen,
+            diverse_loadouts=args.diverse_loadouts,
+            loadout_preset=args.loadout_preset,
+            exact_kit_frac=args.exact_kit_frac,
+            rtt_mean_ms=args.rtt_mean,
+            rtt_jitter_ms=args.rtt_jitter,
+            rtt_min_ms=args.rtt_min,
+            rtt_max_ms=args.rtt_max,
+            eval_rtt_ms=args.eval_rtt,
+            eval_rtt_jitter_ms=args.eval_rtt_jitter,
             eval_every=args.eval_every,
             eval_seeds=args.eval_seeds,
             stop_after_update=args.stop_after_update,

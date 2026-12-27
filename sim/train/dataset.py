@@ -53,6 +53,7 @@ LANTERN_MIN_RADIUS = 3.0
 LANTERN_MAX_RADIUS = 5.0
 TORCH_SKILL_LIGHT_RADIUS = 5.0
 GLOWBERRY_DURATION_SECS = 60.0
+WORMLIGHT_GREATER_DURATION_SECS = 240.0
 GLOWBERRY_MAX_RADIUS = 3.0
 AG_BURN_LIGHT_RADIUS = 4.0
 
@@ -269,6 +270,7 @@ def _can_see_point(
     ambient_lights: list[tuple[float, float, float]],
     tx: float,
     tz: float,
+    glow_max_secs: float = GLOWBERRY_DURATION_SECS,
 ) -> bool:
     """Mirror `Player::can_see_point` (`player.rs:420-458`) + `Arena::max_ambient_light_at`."""
     lantern_r = (
@@ -281,7 +283,7 @@ def _can_see_point(
     if hands == "torch" and torch_cnt > 0 and math.hypot(tx - px, tz - pz) <= TORCH_SKILL_LIGHT_RADIUS + 8.0:
         return True
     glow_r = (
-        GLOWBERRY_MAX_RADIUS * min(1.0, max(0.0, glow_rem / GLOWBERRY_DURATION_SECS))
+        GLOWBERRY_MAX_RADIUS * min(1.0, max(0.0, glow_rem / max(1.0, glow_max_secs)))
         if glow_rem > 0.0
         else 0.0
     )
@@ -338,9 +340,9 @@ def _map_rpc_to_verb(rpc: dict, px: float, pz: float) -> tuple[int, Optional[int
             if item_prefab == "torch":
                 return V_EQUIP_TORCH, None
         elif act == "EAT":
-            if item_prefab == "wormlight_lesser":
+            if item_prefab in ("wormlight_lesser", "wormlight"):
                 return V_EAT_GLOWBERRY, None
-            if item_prefab == "blue_cap":
+            if item_prefab in ("blue_cap", "perogies", "pierogi"):
                 return V_EAT_BLUECAP, None
         elif act in ("ADDFUEL", "ADDWETFUEL") and item_prefab == "lantern":
             return V_REFUEL_LANTERN, None
@@ -459,7 +461,9 @@ class FrameObsTracker:
 
     def reset(self) -> None:
         self.glow_rem: float = 0.0
+        self.glow_max_secs: float = GLOWBERRY_DURATION_SECS
         self.pending_glow_eat_until_t: float = -99.0
+        self.pending_glow_dur: float = GLOWBERRY_DURATION_SECS
         self.pending_toss: Optional[tuple[float, float, float, frozenset[str]]] = None
         self.pending_pickup_torch: Optional[tuple[Optional[float], Optional[float], Optional[str], float]] = None
         self.pending_craft_torch_until_t: float = -99.0
@@ -631,10 +635,18 @@ class FrameObsTracker:
 
         # Confirm glowberry consumption, torch toss, and torch pickup from recorded inventory deltas
         if self.prev_glow_cnt is not None and glow_cnt < self.prev_glow_cnt and t <= self.pending_glow_eat_until_t:
-            self.glow_rem = GLOWBERRY_DURATION_SECS
+            self.glow_max_secs = self.pending_glow_dur
+            self.glow_rem = self.pending_glow_dur
             self.pending_glow_eat_until_t = -99.0
         elif t > self.pending_glow_eat_until_t:
             self.pending_glow_eat_until_t = -99.0
+        if p.get("glow_rem") is not None:
+            raw_gr = float(p.get("glow_rem") or 0.0)
+            self.glow_rem = max(0.0, min(WORMLIGHT_GREATER_DURATION_SECS, raw_gr))
+            if p.get("glow_max") is not None:
+                self.glow_max_secs = max(1.0, float(p.get("glow_max") or GLOWBERRY_DURATION_SECS))
+            elif self.glow_rem > GLOWBERRY_DURATION_SECS + 0.5:
+                self.glow_max_secs = WORMLIGHT_GREATER_DURATION_SECS
 
         if self.prev_torch_cnt is not None and torch_cnt < self.prev_torch_cnt:
             if self.pending_toss is not None and t <= self.pending_toss[2]:
@@ -726,7 +738,7 @@ class FrameObsTracker:
         obs[7] = 1.0 if p_atk else 0.0
         obs[8] = 1.0 if p_lit else 0.0
         obs[9] = p_lval
-        obs[10] = self.glow_rem / 60.0
+        obs[10] = min(4.0, max(0.0, self.glow_rem / 60.0))
         obs[11] = 1.0 if is_holding_melee else 0.0
         obs[12] = 1.0 if hands == "lantern" else 0.0
         obs[13] = 1.0 if hands == "torch" else 0.0
@@ -1070,6 +1082,7 @@ class FrameObsTracker:
                 ambient_lights=ambient_lights,
                 tx=tx,
                 tz=tz,
+                glow_max_secs=self.glow_max_secs,
             )
 
         visible_lanterns = [
@@ -1213,6 +1226,11 @@ class FrameObsTracker:
         """Register pending inventory-delta confirmation timers from an observed RPC."""
         if v_id == V_EAT_GLOWBERRY:
             self.pending_glow_eat_until_t = t + 1.5
+            item_obj = rpc.get("item") if isinstance(rpc, dict) else None
+            item_pref = item_obj.get("prefab") if isinstance(item_obj, dict) else None
+            self.pending_glow_dur = (
+                WORMLIGHT_GREATER_DURATION_SECS if item_pref == "wormlight" else GLOWBERRY_DURATION_SECS
+            )
         elif v_id == V_TOSS_TORCH:
             tx = float(rpc.get("x", px))
             tz = float(rpc.get("z", pz))

@@ -35,6 +35,7 @@ from . import (
 )
 from .dataset import (
     GLOWBERRY_DURATION_SECS,
+    WORMLIGHT_GREATER_DURATION_SECS,
     V_EAT_GLOWBERRY,
     V_TOSS_TORCH,
     FrameObsTracker,
@@ -230,7 +231,17 @@ class LivePolicyEngine:
                                 and (sim_t - 0.1) <= self.last_unconfirmed_glow_drop_t <= (sim_t + 1.5)
                             ):
                                 elapsed = max(0.0, self.last_sim_t - self.last_unconfirmed_glow_drop_t)
-                                self.tracker.glow_rem = max(self.tracker.glow_rem, max(0.0, GLOWBERRY_DURATION_SECS - elapsed))
+                                item_obj = rpc.get("item") if isinstance(rpc, dict) else None
+                                item_pref = item_obj.get("prefab") if isinstance(item_obj, dict) else None
+                                dur = (
+                                    WORMLIGHT_GREATER_DURATION_SECS
+                                    if item_pref == "wormlight"
+                                    else GLOWBERRY_DURATION_SECS
+                                )
+                                rem = max(0.0, dur - elapsed)
+                                if rem >= self.tracker.glow_rem:
+                                    self.tracker.glow_rem = rem
+                                    self.tracker.glow_max_secs = dur
                                 self.tracker.pending_glow_eat_until_t = -99.0
                                 self.last_unconfirmed_glow_drop_t = None
                             elif (

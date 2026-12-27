@@ -163,7 +163,7 @@ pub fn build_obs(
     out[7] = if player.swing_active { 1.0 } else { 0.0 };
     out[8] = if player.in_light { 1.0 } else { 0.0 };
     out[9] = player.light_val;
-    out[10] = player.glow_rem / 60.0;
+    out[10] = (player.glow_rem / 60.0).clamp(0.0, 4.0);
     out[11] = if player.hands == HandItem::Hambat { 1.0 } else { 0.0 };
     out[12] = if player.hands == HandItem::Lantern { 1.0 } else { 0.0 };
     out[13] = if player.hands == HandItem::Torch { 1.0 } else { 0.0 };

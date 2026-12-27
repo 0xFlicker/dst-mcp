@@ -195,8 +195,172 @@ impl ArenaEnv {
         }
     }
 
+    fn apply_loadout_preset(kit: &mut StartingKit, preset: u8, randomize: bool, rng: &mut Rng) {
+        match preset {
+            1 => {
+                // Fresh Ham Bat + Footballhat + Bluecaps + Lesser Glow
+                kit.melee_kind = MeleeKind::Hambat;
+                kit.melee_spares = 0;
+                kit.hambat_freshness = if randomize { rng.range_f32(0.85, 1.00) } else { 1.0 };
+                kit.armor_tier = ArmorTier::Footballhat;
+                kit.head_pct = if randomize { rng.range_f32(0.60, 1.00) } else { 1.0 };
+                kit.spare_hats = 1;
+                kit.heal_kind = HealKind::Bluecap;
+                kit.blue_cnt = if randomize { 6 + rng.range_u32(9) } else { 10 };
+                kit.glow_kind = GlowKind::Lesser;
+                kit.glow_cnt = 2;
+            }
+            2 => {
+                // Stale Ham Bat + Log Suit + Bluecaps + Lesser Glow
+                kit.melee_kind = MeleeKind::Hambat;
+                kit.melee_spares = 0;
+                kit.hambat_freshness = if randomize { rng.range_f32(0.40, 0.65) } else { 0.50 };
+                kit.armor_tier = ArmorTier::Armorwood;
+                kit.head_pct = if randomize { rng.range_f32(0.60, 1.00) } else { 1.0 };
+                kit.spare_hats = 1;
+                kit.heal_kind = HealKind::Bluecap;
+                kit.blue_cnt = if randomize { 6 + rng.range_u32(9) } else { 10 };
+                kit.glow_kind = GlowKind::Lesser;
+                kit.glow_cnt = 2;
+            }
+            3 => {
+                // Full Thulecite Ruins-Rush: Thulecite Club + Crown & Suit + Pierogi + Greater Glow
+                kit.melee_kind = MeleeKind::RuinsBat;
+                kit.melee_spares = 1;
+                kit.hambat_freshness = 1.0;
+                kit.armor_tier = ArmorTier::ThuleciteFull;
+                kit.head_pct = if randomize { rng.range_f32(0.70, 1.00) } else { 1.0 };
+                kit.spare_hats = 1;
+                kit.heal_kind = HealKind::Pierogi;
+                kit.blue_cnt = if randomize { 3 + rng.range_u32(6) } else { 6 };
+                kit.glow_kind = GlowKind::Greater;
+                kit.glow_cnt = 2;
+            }
+            4 => {
+                // Dark Sword + Thulecite Suit + Pierogi + Greater Glow
+                kit.melee_kind = MeleeKind::Nightsword;
+                kit.melee_spares = 1;
+                kit.hambat_freshness = 1.0;
+                kit.armor_tier = ArmorTier::Armorruins;
+                kit.head_pct = if randomize { rng.range_f32(0.70, 1.00) } else { 1.0 };
+                kit.spare_hats = 1;
+                kit.heal_kind = HealKind::Pierogi;
+                kit.blue_cnt = if randomize { 3 + rng.range_u32(6) } else { 6 };
+                kit.glow_kind = GlowKind::Greater;
+                kit.glow_cnt = 2;
+            }
+            5 => {
+                // Glass Cutter + Thulecite Crown + Bluecaps + Greater Glow
+                kit.melee_kind = MeleeKind::Glasscutter;
+                kit.melee_spares = 2;
+                kit.hambat_freshness = 1.0;
+                kit.armor_tier = ArmorTier::Ruinshat;
+                kit.head_pct = if randomize { rng.range_f32(0.70, 1.00) } else { 1.0 };
+                kit.spare_hats = 1;
+                kit.heal_kind = HealKind::Bluecap;
+                kit.blue_cnt = if randomize { 6 + rng.range_u32(9) } else { 10 };
+                kit.glow_kind = GlowKind::Greater;
+                kit.glow_cnt = 2;
+            }
+            _ => {}
+        }
+    }
+
     fn sample_kit(config: &SimConfig, rng: &mut Rng) -> StartingKit {
         let mut kit = config.kit.clone();
+        if config.loadout_preset > 0 {
+            Self::apply_loadout_preset(&mut kit, config.loadout_preset, config.randomize, rng);
+            if config.start_hambat_freshness > 0.0 {
+                kit.hambat_freshness = config.start_hambat_freshness.clamp(0.01, 1.0);
+            }
+            if config.start_bluecaps >= 0 {
+                kit.blue_cnt = config.start_bluecaps as u32;
+            }
+            if config.randomize {
+                kit.hp = rng.range_f32(90.0, 150.0);
+                kit.sanity = rng.range_f32(0.0, 120.0);
+                kit.lantern_pct = rng.range_f32(0.40, 1.00);
+                let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                let r = rng.range_f32(13.0, 19.0);
+                kit.start_x = (CAVEIN_CENTER_X + ang.cos() * r).clamp(ARENA_CENTER_X - (ARENA_HALF_X - 2.0), ARENA_CENTER_X + (ARENA_HALF_X - 2.0));
+                kit.start_z = (CAVEIN_CENTER_Z + ang.sin() * r).clamp(ARENA_CENTER_Z - (ARENA_HALF_Z - 2.0), ARENA_CENTER_Z + (ARENA_HALF_Z - 2.0));
+            }
+            return kit;
+        }
+        if config.diverse_loadouts {
+            if config.randomize {
+                // Sample independently across the full Ruins-rush loadout matrix:
+                // Weapon: 25% Fresh Hambat, 15% Stale Hambat, 25% RuinsBat, 20% Nightsword, 15% Glasscutter
+                let w_roll = rng.range_u32(100);
+                if w_roll < 25 {
+                    kit.melee_kind = MeleeKind::Hambat;
+                    kit.melee_spares = 0;
+                    kit.hambat_freshness = rng.range_f32(0.85, 1.00);
+                } else if w_roll < 40 {
+                    kit.melee_kind = MeleeKind::Hambat;
+                    kit.melee_spares = 0;
+                    kit.hambat_freshness = rng.range_f32(0.40, 0.65);
+                } else if w_roll < 65 {
+                    kit.melee_kind = MeleeKind::RuinsBat;
+                    kit.melee_spares = 1;
+                    kit.hambat_freshness = rng.range_f32(0.75, 1.00);
+                } else if w_roll < 85 {
+                    kit.melee_kind = MeleeKind::Nightsword;
+                    kit.melee_spares = 1;
+                    kit.hambat_freshness = rng.range_f32(0.75, 1.00);
+                } else {
+                    kit.melee_kind = MeleeKind::Glasscutter;
+                    kit.melee_spares = 2;
+                    kit.hambat_freshness = rng.range_f32(0.75, 1.00);
+                }
+                // Armor: 25% Footballhat, 15% Armorwood, 20% Ruinshat, 20% Armorruins, 20% ThuleciteFull
+                let a_roll = rng.range_u32(100);
+                if a_roll < 25 {
+                    kit.armor_tier = ArmorTier::Footballhat;
+                    kit.spare_hats = 1 + rng.range_u32(2);
+                } else if a_roll < 40 {
+                    kit.armor_tier = ArmorTier::Armorwood;
+                    kit.spare_hats = 1;
+                } else if a_roll < 60 {
+                    kit.armor_tier = ArmorTier::Ruinshat;
+                    kit.spare_hats = 1;
+                } else if a_roll < 80 {
+                    kit.armor_tier = ArmorTier::Armorruins;
+                    kit.spare_hats = 1;
+                } else {
+                    kit.armor_tier = ArmorTier::ThuleciteFull;
+                    kit.spare_hats = 1;
+                }
+                kit.head_pct = rng.range_f32(0.50, 1.00);
+                // Heals: 50% Bluecap (6..=14), 50% Pierogi (3..=8)
+                if rng.chance(0.50) {
+                    kit.heal_kind = HealKind::Bluecap;
+                    kit.blue_cnt = 6 + rng.range_u32(9);
+                } else {
+                    kit.heal_kind = HealKind::Pierogi;
+                    kit.blue_cnt = 3 + rng.range_u32(6);
+                }
+                // Glowberries: 50% Greater wormlight (240s), 50% Lesser wormlight_lesser (60s)
+                kit.glow_kind = if rng.chance(0.50) {
+                    GlowKind::Greater
+                } else {
+                    GlowKind::Lesser
+                };
+                kit.glow_cnt = 1 + rng.range_u32(3);
+                kit.hp = rng.range_f32(90.0, 150.0);
+                kit.sanity = rng.range_f32(0.0, 120.0);
+                kit.lantern_pct = rng.range_f32(0.40, 1.00);
+                let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+                let r = rng.range_f32(13.0, 19.0);
+                kit.start_x = (CAVEIN_CENTER_X + ang.cos() * r).clamp(ARENA_CENTER_X - (ARENA_HALF_X - 2.0), ARENA_CENTER_X + (ARENA_HALF_X - 2.0));
+                kit.start_z = (CAVEIN_CENTER_Z + ang.sin() * r).clamp(ARENA_CENTER_Z - (ARENA_HALF_Z - 2.0), ARENA_CENTER_Z + (ARENA_HALF_Z - 2.0));
+            } else {
+                // Deterministic diverse default: cycle evenly across presets 1..=5 by RNG seed
+                let p = 1 + (rng.range_u32(5) as u8);
+                Self::apply_loadout_preset(&mut kit, p, false, rng);
+            }
+            return kit;
+        }
         if config.start_hambat_freshness > 0.0 {
             kit.hambat_freshness = config.start_hambat_freshness.clamp(0.01, 1.0);
         }
@@ -355,7 +519,9 @@ impl ArenaEnv {
             mix_u64(tps as u64);
         }
         mix_u64(
-            ((self.config.spawn_idle_wakeup as u64) << 5)
+            ((self.config.loadout_preset as u64) << 7)
+                | ((self.config.diverse_loadouts as u64) << 6)
+                | ((self.config.spawn_idle_wakeup as u64) << 5)
                 | ((self.config.randomize as u64) << 4)
                 | ((self.config.spawn_ruins_nightmare as u64) << 3)
                 | ((self.config.torch_skill as u64) << 2)
@@ -396,6 +562,10 @@ impl ArenaEnv {
         mix_u64(p.dead as u64);
         mix_u64(p.hands as u64);
         mix_u64(p.has_hambat as u64);
+        mix_u64(p.melee_kind as u64);
+        mix_f32(&mut mix_u64, p.melee_uses);
+        mix_f32(&mut mix_u64, p.melee_max_uses);
+        mix_u64(p.melee_spares as u64);
         mix_f32(&mut mix_u64, p.hambat_freshness);
         mix_u64(p.swing_active as u64);
         mix_f32(&mut mix_u64, p.swing_timer);
@@ -442,6 +612,7 @@ impl ArenaEnv {
         }
         mix_u64(p.short_action_ticks as u64);
         mix_u64(p.torch_skill as u64);
+        mix_u64(p.armor_tier as u64);
         mix_f32(&mut mix_u64, p.head_durability);
         mix_u64(p.spare_hats as u64);
         mix_u64(p.has_lantern_carried as u64);
@@ -457,6 +628,8 @@ impl ArenaEnv {
             mix_f32(&mut mix_u64, tf);
         }
         mix_f32(&mut mix_u64, p.glow_rem);
+        mix_f32(&mut mix_u64, p.glow_max_secs);
+        mix_u64(((p.glow_kind as u64) << 8) | (p.heal_kind as u64));
         mix_u64(p.glow_cnt as u64);
         mix_u64(p.blue_cnt as u64);
         mix_u64(p.bulb_cnt as u64);
@@ -522,6 +695,7 @@ impl ArenaEnv {
         for &sid in &a.ring2_hit_spiders {
             mix_u64(sid as u64);
         }
+        mix_u64(a.charges_started as u64);
         mix_f32(&mut mix_u64, a.total_damage_taken);
 
         // Arena bounds, passable footprint, perimeter blockers, flowers, ground torches, dropperweb & pillars
@@ -1518,8 +1692,9 @@ impl ArenaEnv {
             };
 
             if let Some((ux, uz)) = move_vec {
-                let raw_x = self.player.x + ux * WILSON_MOVE_SPEED * DT;
-                let raw_z = self.player.z + uz * WILSON_MOVE_SPEED * DT;
+                let spd = self.player.move_speed();
+                let raw_x = self.player.x + ux * spd * DT;
+                let raw_z = self.player.z + uz * spd * DT;
                 let (mut nx, mut nz) = self.arena.resolve_player_move(prev_px, prev_pz, raw_x, raw_z);
                 // Prevent walking straight inside AG's solid center capsule (2.3u).
                 // Airborne `JumpAtkLoop` uses world-only collision (`SGminotaur.lua:leap_attack`).
@@ -2032,6 +2207,7 @@ impl ArenaEnv {
                         // TORCH_ATTACK_IGNITE_PERCENT = 1.0 (torch.lua + tuning.lua)
                         self.ag.ignite();
                     }
+                    self.player.consume_melee_use(false);
                     self.ag_hits_landed += 1;
                     if killed {
                         self.on_ag_died();
@@ -2041,6 +2217,7 @@ impl ArenaEnv {
             SwingTarget::Shadow(id) => {
                 let mut killed_idx = None;
                 let mut san_gain = 0.0;
+                let mut hit_landed = false;
                 if let Some((idx, s)) = self
                     .shadows
                     .iter_mut()
@@ -2051,6 +2228,7 @@ impl ArenaEnv {
                     if d <= SHADOW_ATK_HIT_REACH + 0.9
                         && self.player.can_see_point(&self.arena, self.ag.fire_pos(), s.x, s.z)
                     {
+                        hit_landed = true;
                         let (killed, _tele, sg) =
                             s.take_hit(dmg, self.player.x, self.player.z, &self.arena, &mut self.rng);
                         if killed {
@@ -2058,6 +2236,9 @@ impl ArenaEnv {
                             san_gain = sg;
                         }
                     }
+                }
+                if hit_landed {
+                    self.player.consume_melee_use(true);
                 }
                 if killed_idx.is_some() {
                     let idx = killed_idx.unwrap();
@@ -2091,6 +2272,7 @@ impl ArenaEnv {
                     }
                 }
                 if let Some((sx, sz)) = hit_pos {
+                    self.player.consume_melee_use(false);
                     spiders::share_target(&mut self.spiders, id, sx, sz, SpiderTarget::Wilson);
                     if killed {
                         self.spiders.retain(|s| s.hp > 0.0);

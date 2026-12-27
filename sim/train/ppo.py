@@ -515,6 +515,85 @@ def _compute_stun_close_bonus(
     return bonus, next_stun, next_cnt
 
 
+def _compute_column_stun_bonus(
+    obs_np: np.ndarray,
+    prev_ag_stun: np.ndarray,
+    prev_ag_charging: np.ndarray,
+    prev2_ag_charging: np.ndarray,
+    is_done: np.ndarray,
+    ep_stun_bonuses: np.ndarray,
+    col_stun_bonus: float = 0.8,
+    leap_stun_bonus: float = 0.25,
+    stun_close_cap: int = 35,
+    full_dist: float = 6.5,
+    max_dist: float = 9.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """`rev 14` pillar-hiding column-stun conversion bonus from strictly client-visible `obs[36:59]`.
+
+    Distinguishes true Charge->Pillar-Slam column stuns (`prev_ag_charging | prev2_ag_charging`
+    before `StunPre`/`StunLoop` onset -> `+col_stun_bonus`, default `+0.8` when Wilson is `< 8u`
+    ready to punish) from Phase 2 leap stuns (`+leap_stun_bonus`, default `+0.25`). Strictly
+    one-time-per-stun and capped per episode so it is non-farmable."""
+    ag_vis = obs_np[:, 36] > 0.5
+    cur_stun = ag_vis & ((obs_np[:, 50] > 0.5) | (obs_np[:, 51] > 0.5))
+    cur_charging = ag_vis & (obs_np[:, 48] > 0.5)
+    onset = (~is_done) & cur_stun & (~prev_ag_stun)
+    is_col_stun = prev_ag_charging | prev2_ag_charging
+    if (col_stun_bonus > 0.0 or leap_stun_bonus > 0.0) and stun_close_cap > 0:
+        ag_dist = obs_np[:, 39] * 25.0
+        closeness = np.clip((float(max_dist) - ag_dist) / max(1e-6, float(max_dist - full_dist)), 0.0, 1.0)
+        raw_b = np.where(is_col_stun, float(col_stun_bonus), float(leap_stun_bonus)) * closeness
+        eligible = onset & (ep_stun_bonuses < stun_close_cap) & (raw_b > 0.0)
+        bonus = np.where(eligible, raw_b, 0.0).astype(np.float32)
+        next_cnt = np.where(is_done, 0, ep_stun_bonuses + eligible.astype(np.int32)).astype(np.int32)
+    else:
+        bonus = np.zeros((obs_np.shape[0],), dtype=np.float32)
+        next_cnt = np.where(is_done, 0, ep_stun_bonuses).astype(np.int32)
+    next_stun = np.where(is_done, False, cur_stun)
+    next_prev2 = np.where(is_done, False, prev_ag_charging)
+    next_prev1 = np.where(is_done, False, cur_charging)
+    return bonus, next_stun, next_prev1, next_prev2, next_cnt
+
+
+def _compute_ag_hit_penalty(
+    obs_np: np.ndarray,
+    prev_hp: np.ndarray,
+    cur_hp: np.ndarray,
+    prev_ag_atk: np.ndarray,
+    prev_ag_leap_air: np.ndarray,
+    is_done: np.ndarray,
+    is_death: np.ndarray,
+    ag_hit_pen: float = 1.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`rev 14` sharper penalty (`>= 0`, subtracted from reward) when Wilson takes an AG hit
+    (100 raw -> >= 10 HP armored through 90% Thulecite, >= 20 HP through 80% Footballhat)
+    while AG is in an attack/charge/leap-impact window within melee/knockback range."""
+    ag_vis = obs_np[:, 36] > 0.5
+    ag_dist = obs_np[:, 39] * 25.0
+    cur_ag_atk = ag_vis & ((obs_np[:, 48] > 0.5) | (obs_np[:, 49] > 0.5) | (obs_np[:, 54] > 0.5))
+    cur_leap_air = ag_vis & (obs_np[:, 54] > 0.5)
+    ring2_win = ag_vis & ((obs_np[:, 50] > 0.5) | (obs_np[:, 51] > 0.5) | (obs_np[:, 52] > 0.5)) & (obs_np[:, 56] <= 0.06)
+    if ag_hit_pen > 0.0:
+        hp_lost = np.where(
+            is_death,
+            prev_hp,
+            np.where(is_done, 0.0, np.maximum(0.0, prev_hp - cur_hp)),
+        )
+        in_light = obs_np[:, 8] > 0.5
+        hit = (
+            (hp_lost >= 9.0)
+            & (in_light | is_death)
+            & (ag_dist <= 7.5)
+            & (cur_ag_atk | prev_ag_atk | prev_ag_leap_air | ring2_win)
+        )
+        pen = np.where(hit, float(ag_hit_pen), 0.0).astype(np.float32)
+    else:
+        pen = np.zeros((obs_np.shape[0],), dtype=np.float32)
+    next_ag_atk = np.where(is_done, False, cur_ag_atk)
+    next_leap_air = np.where(is_done, False, cur_leap_air)
+    return pen, next_ag_atk, next_leap_air
+
+
 def _compute_hp_shaping(
     prev_hp: np.ndarray,
     cur_hp: np.ndarray,

@@ -17,7 +17,7 @@ use dst_ag_sim::{ArenaEnv, Outcome};
 
 // Reviewed immutable schema & engine locks (update intentionally when schema/tuning changes).
 const PINNED_OBS_SCHEMA_HASH: u64 = 0x1450_6574_103c_945d;
-const PINNED_ENGINE_FINGERPRINT: u64 = 0x46a1_3b7a_2321_dd7d;
+const PINNED_ENGINE_FINGERPRINT: u64 = 0xc3d9_8e47_64b0_13f8;
 
 // ---------------------------------------------------------------------------
 // Truth Gate #1 — Reachability (10,000 -> 0 HP under 180 ms Lag-Comp-OFF RTT)
@@ -5500,7 +5500,7 @@ fn truth_gate_27_rev13_proper_kit_15hz_and_spawn_wakeup() {
     c_wk.spawn_idle_wakeup = true;
     assert_ne!(h_leg, ArenaEnv::new(c_wk, 1301).state_hash(), "state_hash must cover spawn_idle_wakeup");
 
-    assert_eq!(std::mem::size_of::<CSimConfig>(), 44);
+    assert_eq!(std::mem::size_of::<CSimConfig>(), 48);
     let mut bad_tps = CSimConfig::default();
     bad_tps.ticks_per_step = 7;
     assert!(bad_tps.to_sim_config().is_err());
@@ -5544,4 +5544,250 @@ fn truth_gate_27_rev13_proper_kit_15hz_and_spawn_wakeup() {
         assert!((6..=14).contains(&blues), "env {i} blues={blues}");
         assert!(o1[i * OBS_DIM + 45] > 0.5, "env {i} AG must spawn Idle");
     }
+}
+
+#[test]
+fn truth_gate_28_rev14_wormlight_diverse_loadouts_and_walledgarden() {
+    use dst_ag_sim::ffi::*;
+
+    assert_eq!(obs_schema_hash(), PINNED_OBS_SCHEMA_HASH);
+    assert_eq!(engine_fingerprint(), PINNED_ENGINE_FINGERPRINT);
+    assert_eq!(std::mem::size_of::<CSimConfig>(), 48);
+    assert_eq!(std::mem::size_of::<CEpisodeStats>(), 136);
+    assert_eq!(FFI_ABI_VERSION, 3);
+
+    // 1. Greater Glowberry (`wormlight`): 240s duration, +11 HP, +25 hun, -10 san,
+    //    linear radius 3.0 * (rem / 240) -> >= 1.95u clear vision for 84s (vs 21s lesser).
+    let mut cfg_g = SimConfig::default();
+    cfg_g.latency = LatencyConfig::zero();
+    cfg_g.spawn_spiders = false;
+    cfg_g.kit.glow_kind = GlowKind::Greater;
+    cfg_g.kit.glow_cnt = 2;
+    cfg_g.kit.hp = 100.0;
+    cfg_g.kit.hunger = 100.0;
+    cfg_g.kit.sanity = 100.0;
+    let mut eg = ArenaEnv::new(cfg_g, 1401);
+    eg.arena.flowers.clear();
+    eg.shadow_pop_cd = 999.0;
+    eg.player.hands = HandItem::Hambat;
+    eg.ag.state = AgState::StunLoop;
+    eg.ag.stun_target_ticks = 9000;
+    eg.step(PolicyAction::new(0, VerbAction::EatGlowberry));
+    for _ in 0..30 {
+        eg.step_single_tick();
+        if eg.player.glow_rem > 0.0 {
+            break;
+        }
+    }
+    assert!(
+        (eg.player.glow_rem - WORMLIGHT_GREATER_DURATION_SECS).abs() < 0.2,
+        "Greater glowberry must grant 240s light, got {}",
+        eg.player.glow_rem
+    );
+    assert!((eg.player.hp - 111.0).abs() < 0.2, "Greater glowberry must heal +11 HP, got {}", eg.player.hp);
+    assert!(eg.player.hunger > 124.0, "Greater glowberry must restore +25 hunger, got {}", eg.player.hunger);
+    assert!(eg.player.sanity < 91.0, "Greater glowberry must cost -10 sanity, got {}", eg.player.sanity);
+    let obs_g = eg.observe();
+    assert!((obs_g[10] - 4.0).abs() < 0.02, "obs[10] must encode 240s/60s = 4.0, got {}", obs_g[10]);
+    // At t=80s elapsed (rem=160s): radius = 3.0 * 160/240 = 2.0u >= 1.95u -> clear vision!
+    eg.player.glow_rem = 160.0;
+    assert!(
+        eg.player.can_see_point(&eg.arena, None, eg.player.x + 15.0, eg.player.z),
+        "Greater glowberry must retain clear combat vision at 80s elapsed (rem=160s)"
+    );
+    // At t=90s elapsed (rem=150s): radius = 3.0 * 150/240 = 1.875u < 1.95u -> pinhole-blinded!
+    eg.player.glow_rem = 150.0;
+    assert!(
+        !eg.player.can_see_point(&eg.arena, None, eg.player.x + 15.0, eg.player.z),
+        "Greater glowberry must pinhole-blind at 90s elapsed (rem=150s)"
+    );
+
+    // 2. Lesser Glowberry (`wormlight_lesser`): 60s duration, +3 HP, 21s clear vision.
+    let mut cfg_l = SimConfig::default();
+    cfg_l.latency = LatencyConfig::zero();
+    cfg_l.spawn_spiders = false;
+    cfg_l.kit.hp = 100.0;
+    let mut el = ArenaEnv::new(cfg_l, 1402);
+    el.arena.flowers.clear();
+    el.shadow_pop_cd = 999.0;
+    el.player.hands = HandItem::Hambat;
+    el.ag.state = AgState::StunLoop;
+    el.ag.stun_target_ticks = 9000;
+    el.step(PolicyAction::new(0, VerbAction::EatGlowberry));
+    for _ in 0..30 {
+        el.step_single_tick();
+        if el.player.glow_rem > 0.0 {
+            break;
+        }
+    }
+    assert!((el.player.glow_rem - GLOWBERRY_DURATION_SECS).abs() < 0.2);
+    assert!((el.player.hp - 103.0).abs() < 0.2, "Lesser glowberry must heal +3 HP, got {}", el.player.hp);
+
+    // 3. RuinsBat (59.5 dmg, 200 uses, 1.10x speed = 6.6 u/s) + ThuleciteFull (90% abs, 2100 dur, +3.33/min san) + Pierogi (+40 HP, +5 san).
+    let mut cfg_r3 = SimConfig::default();
+    cfg_r3.latency = LatencyConfig::zero();
+    cfg_r3.spawn_spiders = false;
+    cfg_r3.loadout_preset = 3;
+    let mut er3 = ArenaEnv::new(cfg_r3, 1403);
+    er3.shadow_pop_cd = 999.0;
+    er3.ag.state = AgState::StunLoop;
+    er3.ag.stun_target_ticks = 9000;
+    er3.player.hands = HandItem::Hambat;
+    assert_eq!(er3.player.melee_kind, MeleeKind::RuinsBat);
+    assert!((er3.player.weapon_damage() - RUINS_BAT_DAMAGE).abs() < 1e-4);
+    assert!((er3.player.move_speed() - WILSON_MOVE_SPEED * RUINS_BAT_SPEED_MULT).abs() < 1e-4);
+    assert_eq!(er3.player.armor_tier, ArmorTier::ThuleciteFull);
+    assert!((er3.player.head_durability - THULECITE_FULL_DURABILITY).abs() < 1e-3);
+    // Walk North for 10 ticks with RuinsBat -> 6.6 u/s * (10/30) = 2.20u!
+    let z0 = er3.player.z;
+    er3.player.move_dir = 5;
+    er3.player.moving = true;
+    for _ in 0..10 {
+        er3.step_single_tick();
+    }
+    assert!(
+        ((er3.player.z - z0) - 2.20).abs() < 0.05,
+        "RuinsBat 1.10x speed must move ~2.20u in 10 ticks, moved {:.3}u",
+        er3.player.z - z0
+    );
+    // 100 raw dmg through 90% ThuleciteFull deals 10 HP and wears 90 durability.
+    let hp_pre = er3.player.hp;
+    let dur_pre = er3.player.head_durability;
+    let dmg_taken = er3.player.apply_damage(100.0);
+    assert!((dmg_taken - 10.0).abs() < 1e-4);
+    assert!((hp_pre - er3.player.hp - 10.0).abs() < 1e-4);
+    assert!((dur_pre - er3.player.head_durability - 90.0).abs() < 1e-4);
+    // Pierogi heals +40 HP and +5 sanity.
+    er3.player.flinch_rem = 0.0;
+    er3.player.hp = 80.0;
+    er3.player.sanity = 60.0;
+    er3.player.eat_kind = Some(dst_ag_sim::player::EatKind::Bluecap);
+    er3.player.eat_rem = DT * 0.5;
+    er3.step_single_tick();
+    assert!((er3.player.hp - 120.0).abs() < 0.2, "Pierogi must heal +40 HP, got {}", er3.player.hp);
+    assert!(er3.player.sanity > 64.5, "Pierogi must restore +5 sanity, got {}", er3.player.sanity);
+    // Breaking ThuleciteFull with 1 spare footballhat downgrades cleanly to 80%/315 Footballhat.
+    er3.player.head_durability = 50.0;
+    er3.player.spare_hats = 1;
+    er3.player.apply_damage(100.0);
+    assert_eq!(er3.player.armor_tier, ArmorTier::Footballhat);
+    assert!((er3.player.head_durability - FOOTBALLHAT_DURABILITY).abs() < 1e-3);
+
+    // 4. Nightsword (68 dmg, -20/min san drain) + Armorruins (+3.33/min san regen).
+    let mut cfg_r4 = SimConfig::default();
+    cfg_r4.latency = LatencyConfig::zero();
+    cfg_r4.spawn_spiders = false;
+    cfg_r4.loadout_preset = 4;
+    let mut er4 = ArenaEnv::new(cfg_r4, 1404);
+    er4.shadow_pop_cd = 999.0;
+    er4.ag.state = AgState::StunLoop;
+    er4.ag.stun_target_ticks = 9000;
+    er4.player.sanity = 150.0;
+    er4.player.hands = HandItem::Hambat;
+    assert_eq!(er4.player.melee_kind, MeleeKind::Nightsword);
+    assert!((er4.player.weapon_damage() - NIGHTSWORD_DAMAGE).abs() < 1e-4);
+    for _ in 0..300 {
+        er4.step_single_tick(); // 10s lit cave + nightsword (-20/min) + armorruins (+3.33/min)
+    }
+    let expected_drain_10s = 10.0 * (WILSON_CAVE_SANITY_DRAIN_PER_SEC + NIGHTSWORD_SANITY_DRAIN_PER_SEC - ARMORRUINS_SANITY_REGEN_PER_SEC);
+    assert!(
+        ((150.0 - er4.player.sanity) - expected_drain_10s).abs() < 0.15,
+        "Nightsword+Armorruins 10s sanity drain mismatch: got {:.3}, expected {:.3}",
+        150.0 - er4.player.sanity,
+        expected_drain_10s
+    );
+
+    // 5. Glasscutter (68 dmg, 75 uses, 0.5 wear vs shadows vs 1.0 wear vs AG).
+    let mut cfg_r5 = SimConfig::default();
+    cfg_r5.latency = LatencyConfig::zero();
+    cfg_r5.spawn_spiders = false;
+    cfg_r5.loadout_preset = 5;
+    let mut er5 = ArenaEnv::new(cfg_r5, 1405);
+    er5.player.hands = HandItem::Hambat;
+    assert_eq!(er5.player.melee_kind, MeleeKind::Glasscutter);
+    assert!((er5.player.weapon_damage() - GLASSCUTTER_DAMAGE).abs() < 1e-4);
+    let u0 = er5.player.melee_uses;
+    er5.player.consume_melee_use(true); // shadow -> -0.5
+    assert!((u0 - er5.player.melee_uses - 0.5).abs() < 1e-4);
+    er5.player.consume_melee_use(false); // AG -> -1.0
+    assert!((u0 - er5.player.melee_uses - 1.5).abs() < 1e-4);
+
+    // 6. Diverse Ruins-rush randomization covers all 4 weapon classes, 5 armor tiers, 2 heals, 2 glows,
+    //    WalledGarden perimeter wall clusters, and <= 25% tight-cliff rate (~10% target).
+    let rr_cfg = SimConfig::ruins_rush_15hz(true);
+    let mut seen_melee = [false; 4];
+    let mut seen_armor = [false; 5];
+    let mut seen_heal = [false; 2];
+    let mut seen_glow = [false; 2];
+    let mut tight_cliff_eps = 0usize;
+    let mut walled_eps = 0usize;
+    for s in 1410..1530u64 {
+        let e = ArenaEnv::new(rr_cfg.clone(), s);
+        seen_melee[e.player.melee_kind as usize] = true;
+        seen_armor[e.player.armor_tier as usize] = true;
+        seen_heal[e.player.heal_kind as usize] = true;
+        seen_glow[e.player.glow_kind as usize] = true;
+        if e.arena.blockers.len() >= 10 {
+            walled_eps += 1;
+        }
+        let has_tight = e.arena.pillars.iter().filter(|p| p.permanent).any(|p| {
+            let odx = p.x - e.arena.center_x;
+            let odz = p.z - e.arena.center_z;
+            let olen = odx.hypot(odz).max(1.0);
+            !e.arena.is_passable(p.x + (odx / olen) * 3.5, p.z + (odz / olen) * 3.5)
+        });
+        if has_tight {
+            tight_cliff_eps += 1;
+        }
+    }
+    assert!(seen_melee.iter().all(|&x| x), "Must sample all 4 melee kinds: {seen_melee:?}");
+    assert!(seen_armor.iter().all(|&x| x), "Must sample all 5 armor tiers: {seen_armor:?}");
+    assert!(seen_heal.iter().all(|&x| x), "Must sample both heal kinds: {seen_heal:?}");
+    assert!(seen_glow.iter().all(|&x| x), "Must sample both glow kinds: {seen_glow:?}");
+    assert!(walled_eps >= 50, "Expected WalledGarden wall clusters in ~70% of 120 eps, got {walled_eps}");
+    assert!(
+        tight_cliff_eps <= 30,
+        "Expected ~10% tight cliff rate across 120 eps (<=30), got {tight_cliff_eps}"
+    );
+
+    // 7. `charges_started` tracking + FFI invalid preset rejection + 1t == 4t diverse Ruins-rush determinism.
+    let mut e_ch = ArenaEnv::new(SimConfig::default(), 1450);
+    assert_eq!(e_ch.ag.charges_started, 0);
+    for _ in 0..90 {
+        e_ch.step_single_tick();
+        if e_ch.ag.charges_started > 0 {
+            break;
+        }
+    }
+    assert!(e_ch.ag.charges_started >= 1, "charges_started must increment on PawLoop -> Charge!");
+
+    let mut bad_p = CSimConfig::default();
+    bad_p.loadout_preset = 6;
+    assert!(bad_p.to_sim_config().is_err());
+
+    let c_rr = CSimConfig {
+        randomize: 1,
+        ticks_per_step: 2,
+        spawn_idle_wakeup: 1,
+        diverse_loadouts: 1,
+        rtt_mean_ms: 85.0,
+        rtt_jitter_ms: 35.0,
+        rtt_min_ms: 35.0,
+        rtt_max_ms: 135.0,
+        ..CSimConfig::default()
+    };
+    let mut v1 = VecEnv::new(8, 1, c_rr).expect("1t ruins-rush VecEnv");
+    let mut v4 = VecEnv::new(8, 4, c_rr).expect("4t ruins-rush VecEnv");
+    let seeds: Vec<u64> = (1600..1608).collect();
+    let mut o1 = vec![0.0f32; 8 * OBS_DIM];
+    let mut o4 = vec![0.0f32; 8 * OBS_DIM];
+    let mut mm1 = vec![0u8; 8 * MOVE_ACTIONS];
+    let mut mm4 = vec![0u8; 8 * MOVE_ACTIONS];
+    let mut vm1 = vec![0u8; 8 * VERB_ACTIONS];
+    let mut vm4 = vec![0u8; 8 * VERB_ACTIONS];
+    unsafe {
+        v1.reset_raw(seeds.as_ptr(), o1.as_mut_ptr(), std::ptr::null_mut(), mm1.as_mut_ptr(), vm1.as_mut_ptr()).unwrap();
+        v4.reset_raw(seeds.as_ptr(), o4.as_mut_ptr(), std::ptr::null_mut(), mm4.as_mut_ptr(), vm4.as_mut_ptr()).unwrap();
+    }
+    assert_eq!(o1, o4, "1t vs 4t rev 14 ruins-rush obs must be bit-identical");
 }

@@ -151,6 +151,7 @@ pub struct AncientGuardian {
     pub ring2_hit_spiders: Vec<u32>,
 
     // Counters (telemetry/truth gates)
+    pub charges_started: u32,
     pub column_stuns: u32,
     pub leap_stuns: u32,
     pub hits_dealt: u32,
@@ -205,6 +206,7 @@ impl AncientGuardian {
             ring2_active: false,
             ring2_hit_done: false,
             ring2_hit_spiders: Vec::new(),
+            charges_started: 0,
             column_stuns: 0,
             leap_stuns: 0,
             hits_dealt: 0,
@@ -677,6 +679,7 @@ impl AncientGuardian {
                     if self.rammed_cd <= 0.0 {
                         self.rammed_cd = AG_RAMMED_COOLDOWN_SECS;
                     }
+                    self.charges_started = self.charges_started.saturating_add(1);
                     enter_state(self, AgState::Charge);
                 }
             }

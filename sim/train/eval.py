@@ -94,6 +94,8 @@ def _run_queue(
     spawn_idle_wakeup: bool = False,
     start_hambat_freshness: float = -1.0,
     start_bluecaps: int = -1,
+    diverse_loadouts: bool = False,
+    loadout_preset: int = 0,
     lib_path: Optional[Path] = None,
 ) -> QueueReport:
     n = len(seeds)
@@ -112,6 +114,8 @@ def _run_queue(
         rtt_max_ms=rtt_max,
         start_hambat_freshness=start_hambat_freshness,
         start_bluecaps=start_bluecaps,
+        diverse_loadouts=diverse_loadouts,
+        loadout_preset=loadout_preset,
     )
     verb_counts = np.zeros((VERB_ACTIONS,), dtype=np.int64)
     logit_sum = np.zeros((VERB_ACTIONS,), dtype=np.float64)
@@ -251,6 +255,9 @@ def summarize_queue(q: QueueReport) -> dict:
     verbs_ok = sum(e["verbs_ok"] for e in eps)
     takeovers = sum(e["takeovers"] for e in eps)
 
+    total_charges = sum(int(e.get("charges_started", 0)) for e in eps)
+    total_col_stuns = sum(int(e.get("column_stuns", 0)) for e in eps)
+
     return {
         "queue": q.name,
         "n": len(eps),
@@ -267,7 +274,9 @@ def summarize_queue(q: QueueReport) -> dict:
         "mean_ag_dmg": float(np.mean([e["ag_damage"] for e in eps])),
         "max_ag_dmg": float(np.max([e["ag_damage"] for e in eps])),
         "mean_sim_secs": float(np.mean([e["sim_secs"] for e in eps])),
-        "mean_col_stuns": float(np.mean([e["column_stuns"] for e in eps])),
+        "mean_charges_started": float(total_charges) / n,
+        "mean_col_stuns": float(total_col_stuns) / n,
+        "charge_stun_conv": (float(total_col_stuns) / float(total_charges)) if total_charges > 0 else None,
         "mean_leap_stuns": float(np.mean([e["leap_stuns"] for e in eps])),
         "mean_shadow_kills": float(np.mean([e["shadow_kills"] for e in eps])),
         "mean_spider_kills": float(np.mean([e["spider_kills"] for e in eps])),
@@ -310,10 +319,12 @@ def run_behavior_runner(
     spawn_idle_wakeup: bool = False,
     start_hambat_freshness: float = -1.0,
     start_bluecaps: int = -1,
+    diverse_loadouts: bool = False,
+    loadout_preset: int = 0,
     num_threads: int = 8,
     lib_path: Optional[Path] = None,
 ) -> dict:
-    """Run the full 4-table Behavior Runner across both stratified Day 9.74 / Proper-Kit queues."""
+    """Run the full 4-table Behavior Runner across both stratified Day 9.74 / Proper-Kit / Ruins-Rush queues."""
     if split == "val":
         s_on, s_off = VAL_SEEDS_SPIDERS_ON, VAL_SEEDS_SPIDERS_OFF
     elif split == "test":
@@ -328,7 +339,14 @@ def run_behavior_runner(
         model.eval()
 
     hz_tag = f"{30.0 / max(1, ticks_per_step):.0f}Hz"
-    kit_tag = "ProperKit" if (start_hambat_freshness > 0.0 or start_bluecaps >= 0) else "Day9.74"
+    if loadout_preset > 0:
+        kit_tag = f"Preset{loadout_preset}"
+    elif diverse_loadouts:
+        kit_tag = "RuinsRush"
+    elif start_hambat_freshness > 0.0 or start_bluecaps >= 0:
+        kit_tag = "ProperKit"
+    else:
+        kit_tag = "Day9.74"
     rtt_tag = f"{rtt_ms:.0f}±{rtt_jitter_ms:.0f}ms" if rtt_jitter_ms > 0.0 else f"{rtt_ms:.0f}ms"
     rec_flag = trajectories_out is not None
     q_on = _run_queue(
@@ -348,6 +366,8 @@ def run_behavior_runner(
         spawn_idle_wakeup=spawn_idle_wakeup,
         start_hambat_freshness=start_hambat_freshness,
         start_bluecaps=start_bluecaps,
+        diverse_loadouts=diverse_loadouts,
+        loadout_preset=loadout_preset,
         lib_path=lib_path,
     )
     q_off = _run_queue(
@@ -367,6 +387,8 @@ def run_behavior_runner(
         spawn_idle_wakeup=spawn_idle_wakeup,
         start_hambat_freshness=start_hambat_freshness,
         start_bluecaps=start_bluecaps,
+        diverse_loadouts=diverse_loadouts,
+        loadout_preset=loadout_preset,
         lib_path=lib_path,
     )
     if trajectories_out is not None:
@@ -423,6 +445,8 @@ def run_behavior_runner(
         "spawn_idle_wakeup": bool(spawn_idle_wakeup),
         "start_hambat_freshness": float(start_hambat_freshness),
         "start_bluecaps": int(start_bluecaps),
+        "diverse_loadouts": bool(diverse_loadouts),
+        "loadout_preset": int(loadout_preset),
         "deterministic": deterministic,
         "action_seed": int(action_seed),
         "obs_schema_hash": f"{EXPECTED_OBS_SCHEMA_HASH:016x}",
@@ -460,11 +484,14 @@ def run_behavior_runner(
             f"torches={rl['torches']:.2f} glows={rl['glows']:.2f} blues={rl['blues']:.2f} "
             f"grass={rl['grass']:.1f} skins={rl['skins']:.1f}"
         )
+        conv = sum_all.get("charge_stun_conv")
+        conv_str = f"{conv*100:.1f}%" if conv is not None else "N/A"
         print("\n[Table 3] Milestone Attainment & Verb/Logit Census")
         print(
             f"  ChestOpened={sum_all['win_rate']*100:.1f}% | AgKilled={sum_all['ag_kill_rate']*100:.1f}% | "
             f"Phase2={sum_all['phase2_rate']*100:.1f}% | mean_AG_dmg={sum_all['mean_ag_dmg']:.0f}/10000 "
-            f"(max={sum_all['max_ag_dmg']:.0f}) | col_stuns={sum_all['mean_col_stuns']:.1f} | "
+            f"(max={sum_all['max_ag_dmg']:.0f}) | col_stuns={sum_all['mean_col_stuns']:.1f}/"
+            f"{sum_all.get('mean_charges_started', 0.0):.1f} ({conv_str}) | "
             f"leap_stuns={sum_all['mean_leap_stuns']:.1f} | sh_kills={sum_all['mean_shadow_kills']:.1f}"
         )
         top_verbs = sorted(verb_census, key=lambda x: x["count"], reverse=True)
@@ -509,6 +536,8 @@ def export_policy_replay(
     spawn_idle_wakeup: bool = False,
     start_hambat_freshness: float = -1.0,
     start_bluecaps: int = -1,
+    diverse_loadouts: bool = False,
+    loadout_preset: int = 0,
     lib_path: Optional[Path] = None,
 ) -> dict:
     """Run 1 reproducible episode and write a `sim/viewer/index.html`-compatible replay JSON.
@@ -529,6 +558,8 @@ def export_policy_replay(
         rtt_max_ms=rtt_max,
         start_hambat_freshness=start_hambat_freshness,
         start_bluecaps=start_bluecaps,
+        diverse_loadouts=diverse_loadouts,
+        loadout_preset=loadout_preset,
     )
     if model is not None:
         model.eval()
@@ -648,7 +679,10 @@ def main() -> None:
     parser.add_argument("--spawn-idle-wakeup", action="store_true")
     parser.add_argument("--start-hambat-freshness", type=float, default=-1.0)
     parser.add_argument("--start-bluecaps", type=int, default=-1)
+    parser.add_argument("--diverse-loadouts", action="store_true")
+    parser.add_argument("--loadout-preset", type=int, default=0, choices=[0, 1, 2, 3, 4, 5])
     parser.add_argument("--proper-kit-15hz", action="store_true", help="Preset: 15 Hz, 100±25ms RTT, fresh hambat 1.0, 10 bluecaps, rev 13 idle->taunt wake-up")
+    parser.add_argument("--ruins-rush-15hz", action="store_true", help="Preset: rev 14 15 Hz, 75±25ms RTT, diverse Ruins-rush loadouts, rev 13 idle->taunt wake-up")
     parser.add_argument("--allow-fp-mismatch", action="store_true")
     parser.add_argument("--max-seeds", type=int, default=None)
     parser.add_argument("--stochastic", action="store_true")
@@ -666,6 +700,13 @@ def main() -> None:
         args.start_bluecaps = 10
         if args.rtt == 200.0 and args.rtt_jitter == 0.0:
             args.rtt = 100.0
+            args.rtt_jitter = 25.0
+    elif args.ruins_rush_15hz:
+        args.ticks_per_step = 2
+        args.spawn_idle_wakeup = True
+        args.diverse_loadouts = True
+        if args.rtt == 200.0 and args.rtt_jitter == 0.0:
+            args.rtt = 75.0
             args.rtt_jitter = 25.0
 
     device = torch.device("cpu")
@@ -708,6 +749,8 @@ def main() -> None:
         spawn_idle_wakeup=args.spawn_idle_wakeup,
         start_hambat_freshness=args.start_hambat_freshness,
         start_bluecaps=args.start_bluecaps,
+        diverse_loadouts=args.diverse_loadouts,
+        loadout_preset=args.loadout_preset,
         deterministic=not args.stochastic,
         max_seeds_per_queue=args.max_seeds,
         print_tables=True,
@@ -738,6 +781,8 @@ def main() -> None:
             spawn_idle_wakeup=args.spawn_idle_wakeup,
             start_hambat_freshness=args.start_hambat_freshness,
             start_bluecaps=args.start_bluecaps,
+            diverse_loadouts=args.diverse_loadouts,
+            loadout_preset=args.loadout_preset,
             out_path=args.export_replay,
             label=f"{label}_seed_{replay_seed}",
             device=device,

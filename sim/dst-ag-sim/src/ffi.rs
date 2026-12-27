@@ -23,7 +23,7 @@ use crate::latency::{PolicyAction, VerbAction};
 use crate::replay::SimReplay;
 use crate::{ArenaEnv, Outcome};
 
-pub const FFI_ABI_VERSION: u32 = 2;
+pub const FFI_ABI_VERSION: u32 = 3;
 pub const CRITIC_EXTRA_DIM: usize = 16;
 
 /// Flat C-compatible simulation configuration.
@@ -48,6 +48,10 @@ pub struct CSimConfig {
     pub dense_reward_scale: f32,
     pub start_hambat_freshness: f32,
     pub start_bluecaps: i32,
+    pub diverse_loadouts: u8,
+    pub loadout_preset: u8,
+    pub _pad0: u8,
+    pub _pad1: u8,
 }
 
 impl Default for CSimConfig {
@@ -70,6 +74,10 @@ impl Default for CSimConfig {
             dense_reward_scale: 1.0,
             start_hambat_freshness: -1.0,
             start_bluecaps: -1,
+            diverse_loadouts: 0,
+            loadout_preset: 0,
+            _pad0: 0,
+            _pad1: 0,
         }
     }
 }
@@ -112,6 +120,11 @@ impl CSimConfig {
         } else {
             -1
         };
+        if self.loadout_preset > 5 {
+            return Err("invalid loadout_preset (must be 0..=5)");
+        }
+        cfg.diverse_loadouts = self.diverse_loadouts != 0;
+        cfg.loadout_preset = self.loadout_preset;
         if self.max_ticks > 0 {
             cfg.max_ticks = self.max_ticks;
         }
@@ -193,6 +206,8 @@ pub struct CEpisodeStats {
     pub grass_left: u32,
     pub twigs_left: u32,
     pub skins_left: u32,
+    pub charges_started: u32,
+    pub _pad_stats: u32,
     pub seed: u64,
 }
 
@@ -243,6 +258,8 @@ fn snapshot_stats(env: &ArenaEnv, episode_return: f32, finished: bool) -> CEpiso
         grass_left: env.player.grass_cnt,
         twigs_left: env.player.twigs_cnt,
         skins_left: env.player.skin_cnt,
+        charges_started: env.ag.charges_started,
+        _pad_stats: 0,
         seed: env.seed,
     }
 }

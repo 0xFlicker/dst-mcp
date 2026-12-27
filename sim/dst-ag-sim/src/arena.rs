@@ -393,10 +393,11 @@ impl Arena {
             id += 1;
         }
 
-        // 2. Base tapered superellipse island + guaranteed 24x24u central brick core.
-        let rx = rng.range_f32(19.5, 28.0);
-        let rz = rng.range_f32(19.5, 28.0);
-        let exp_p = rng.range_f32(2.2, 4.4);
+        // 2. Base tapered superellipse island + guaranteed 33.6x33.6u WalledGarden pillar deck
+        //    (keeps >= 4.0u walkable hiding room behind all 4 permanent pillars at ±12u in 90% of eps).
+        let rx = rng.range_f32(21.0, 28.0);
+        let rz = rng.range_f32(21.0, 28.0);
+        let exp_p = rng.range_f32(2.4, 4.4);
         let mut grid = [0u64; PASSABLE_GRID_DIM];
         let set_cell = |g: &mut [u64; PASSABLE_GRID_DIM], ix: i32, iz: i32, val: bool| {
             if (0..PASSABLE_GRID_DIM as i32).contains(&ix) && (0..PASSABLE_GRID_DIM as i32).contains(&iz) {
@@ -407,7 +408,8 @@ impl Arena {
                 }
             }
         };
-        let in_core = |x: f32, z: f32| -> bool { (x - cx).abs() <= 12.2 && (z - cz).abs() <= 12.2 };
+        let in_inner_core = |x: f32, z: f32| -> bool { (x - cx).abs() <= 12.2 && (z - cz).abs() <= 12.2 };
+        let in_core = |x: f32, z: f32| -> bool { (x - cx).abs() <= 16.8 && (z - cz).abs() <= 16.8 };
 
         for iz in 0..PASSABLE_GRID_DIM {
             let wz = oz + (iz as f32) + 0.5;
@@ -440,9 +442,9 @@ impl Arena {
             }
         }
 
-        // 4. With 45% probability, carve a tight cliff directly behind 1-2 permanent pillars so
-        //    Wilson cannot walk behind them and must kite/bait on the open inner side.
-        if rng.chance(0.45) {
+        // 4. With 10% probability (`rev 14`, reduced from 45% so 90% of training episodes retain
+        //    3-4 fully hideable permanent pillars), carve a tight cliff behind 1-2 permanent pillars.
+        if rng.chance(PROCEDURAL_TIGHT_CLIFF_PROB) {
             let n_tight = 1 + rng.range_u32(2) as usize;
             let first_p = rng.range_u32(4) as usize;
             for k in 0..n_tight {
@@ -465,7 +467,7 @@ impl Arena {
                         let dz = wz - cz;
                         let proj = dx * ux + dz * uz;
                         let perp = (dx * (-uz) + dz * ux).abs();
-                        if !in_core(wx, wz) && proj > clip_proj && perp < 11.0 {
+                        if !in_inner_core(wx, wz) && proj > clip_proj && perp < 11.0 {
                             set_cell(&mut grid, ix as i32, iz as i32, false);
                         }
                     }
@@ -556,9 +558,45 @@ impl Arena {
             }
         }
 
-        // 7. Occasional small solid perimeter blockers (0..6: ruins walls, gravestones, statues, rubble).
+        // 7. Authentic `WalledGarden` perimeter `wall_ruins` blocker clusters (~70% of randomized
+        //    episodes, matching `scripts/map/static_layouts/walledgarden.lua` ±17.5u walls with
+        //    wide cardinal doorways) PLUS occasional small scattered perimeter rubble blockers.
         let n_blockers = rng.range_u32(7) as usize;
-        let mut blockers = Vec::with_capacity(n_blockers);
+        let mut blockers = Vec::with_capacity(n_blockers + 32);
+        if rng.chance(PROCEDURAL_WALLEDGARDEN_PROB) {
+            let hw = WALLEDGARDEN_WALL_HALF;
+            let wr = WALLEDGARDEN_WALL_RADIUS;
+            // Place flanking wall segments near each corner on all 4 sides, leaving ~12u central doorway gaps.
+            let seg_offsets: [f32; 8] = [-15.5, -13.7, -11.9, -10.1, 10.1, 11.9, 13.7, 15.5];
+            let sides: [(f32, f32, bool); 4] = [
+                (0.0, -hw, true),  // South wall (x varies)
+                (0.0, hw, true),   // North wall (x varies)
+                (-hw, 0.0, false), // West wall (z varies)
+                (hw, 0.0, false),  // East wall (z varies)
+            ];
+            for &(ox_s, oz_s, horiz) in &sides {
+                for &off in &seg_offsets {
+                    // Leave random broken gaps like DST's `brokenwall_ruins` segments
+                    if rng.chance(0.25) {
+                        continue;
+                    }
+                    let bx = cx + if horiz { off } else { ox_s };
+                    let bz = cz + if horiz { oz_s } else { off };
+                    if !is_grid_passable(&grid, bx, bz) {
+                        continue;
+                    }
+                    if pillars.iter().any(|p| dist(bx, bz, p.x, p.z) < 5.0) {
+                        continue;
+                    }
+                    if dist(bx, bz, AG_WORLD7_START_X, AG_WORLD7_START_Z) < 8.0
+                        || dist(bx, bz, raw_sx, raw_sz) < 4.5
+                    {
+                        continue;
+                    }
+                    blockers.push((bx, bz, wr));
+                }
+            }
+        }
         for _ in 0..n_blockers {
             for _attempt in 0..20 {
                 let ang = rng.range_f32(0.0, std::f32::consts::TAU);
