@@ -78,6 +78,62 @@ AG_ANIM_MAP = {
     "death": 10,
 }
 
+# Generalized melee weapon & armor prefab sets (supports fresh Ruins-rush / Thulecite kits
+# alongside legacy World 7 hambat + footballhat while preserving exact `ag_v2` 196-float schema).
+MELEE_WEAPON_PREFABS = frozenset({
+    "hambat",
+    "ruins_bat",
+    "nightsword",
+    "glasscutter",
+    "tentaclespike",
+    "spear",
+    "spear_wathgrithr",
+    "spear_wathgrithr_lightning",
+    "spear_wathgrithr_lightning_charged",
+    "sword_lunarplant",
+    "batbat",
+    "trident",
+    "whip",
+    "shieldofterror",
+    "pocketwatch_weapon",
+    "axe",
+    "goldenaxe",
+    "moonglassaxe",
+    "pickaxe",
+    "goldenpickaxe",
+    "multitool_axe_pickaxe",
+})
+
+ARMOR_HEAD_PREFABS = frozenset({
+    "footballhat",
+    "ruinshat",
+    "dreadstonehat",
+    "voidclothhat",
+    "lunarplanthat",
+    "slurtlehat",
+    "wathgrithrhat",
+    "wathgrithr_improvedhat",
+    "hivehat",
+    "eyemaskhat",
+    "cookiecutterhat",
+    "skeletonhat",
+})
+
+ARMOR_BODY_PREFABS = frozenset({
+    "armorruins",
+    "armorwood",
+    "armordreadstone",
+    "armor_voidcloth",
+    "armor_lunarplant",
+    "armorgrass",
+    "armormarble",
+    "armorsnurtleshell",
+    "armordragonfly",
+    "armor_bramble",
+    "armorskeleton",
+    "armor_sanity",
+})
+
 # Verb indices matching VerbAction enum
 V_NONE = 0
 V_ATTACK_AG = 1
@@ -275,7 +331,7 @@ def _map_rpc_to_verb(rpc: dict, px: float, pz: float) -> tuple[int, Optional[int
 
     if name == "UseItemFromInvTile":
         if act == "EQUIP":
-            if item_prefab == "hambat":
+            if item_prefab in MELEE_WEAPON_PREFABS:
                 return V_EQUIP_HAMBAT, None
             if item_prefab == "lantern":
                 return V_EQUIP_LANTERN, None
@@ -480,8 +536,10 @@ class FrameObsTracker:
             dx_l = px - ag_x
             dz_l = pz - ag_z
             dl = max(0.1, math.hypot(dx_l, dz_l))
-            self.leap_tx = max(ARENA_MIN_X, min(ARENA_MAX_X, px + (dx_l / dl) * 2.0))
-            self.leap_tz = max(ARENA_MIN_Z, min(ARENA_MAX_Z, pz + (dz_l / dl) * 2.0))
+            # Pure relative 2.0u overshoot matching Klei `SGminotaur.lua` (world-coordinate agnostic;
+            # never clamp to World 7 ARENA_MIN/MAX so fresh Ruins worlds never suffer OOD explosions).
+            self.leap_tx = px + (dx_l / dl) * 2.0
+            self.leap_tz = pz + (dz_l / dl) * 2.0
         elif ag_anim not in ("jump_atk_pre", "jump_atk_loop"):
             self.leap_locked = False
 
@@ -507,12 +565,61 @@ class FrameObsTracker:
         p_lit = bool(p.get("lit", True))
         raw_lval = p.get("lval", 1.0 if p_lit else 0.0)
         p_lval = min(1.0, max(0.0, float(0.0 if raw_lval is None else raw_lval)))
-        raw_hb = p.get("hambat_pct", 0.387)
-        hambat_pct = 0.0 if raw_hb is None else float(raw_hb)
+        is_holding_melee = isinstance(hands, str) and (hands in MELEE_WEAPON_PREFABS)
+        raw_has_melee = p.get("has_melee")
+        raw_mp = p.get("melee_pct")
+        raw_hb = p.get("hambat_pct")
+        raw_hands_pct = p.get("hands_pct")
+        if raw_has_melee is not None:
+            has_melee_flag = bool(raw_has_melee)
+            if not has_melee_flag:
+                melee_pct = 0.0
+            elif raw_mp is not None:
+                melee_pct = float(raw_mp)
+            elif raw_hb is not None:
+                melee_pct = float(raw_hb)
+            elif is_holding_melee and raw_hands_pct is not None:
+                melee_pct = float(raw_hands_pct)
+            else:
+                melee_pct = 1.0
+        elif raw_mp is not None:
+            melee_pct = float(raw_mp)
+            has_melee_flag = melee_pct > 0.0 or is_holding_melee
+        elif raw_hb is not None:
+            melee_pct = float(raw_hb)
+            has_melee_flag = melee_pct > 0.0
+        elif is_holding_melee:
+            melee_pct = float(raw_hands_pct) if raw_hands_pct is not None else 1.0
+            has_melee_flag = True
+        else:
+            melee_pct = 0.0
+            has_melee_flag = False
+        melee_pct = min(1.0, max(0.0, melee_pct))
+
         raw_lp = p.get("lantern_pct")
         lantern_pct = 0.0 if raw_lp is None else float(raw_lp)
-        head_pct = float(p.get("head_pct", 0.0) or 0.0)
-        hats = int(p.get("hats", 0) or 0)
+
+        head_pref = p.get("head")
+        body_pref = p.get("body")
+        head_is_armor = (head_pref is None) or (isinstance(head_pref, str) and head_pref in ARMOR_HEAD_PREFABS)
+        head_armor_pct = float(p.get("head_pct", 0.0) or 0.0) if head_is_armor else 0.0
+        body_is_armor = isinstance(body_pref, str) and (body_pref in ARMOR_BODY_PREFABS)
+        raw_bp = p.get("body_pct")
+        if body_is_armor:
+            body_armor_pct = float(raw_bp) if raw_bp is not None else 1.0
+        else:
+            body_armor_pct = 0.0
+        armor_pct = min(1.0, max(0.0, max(head_armor_pct, body_armor_pct)))
+
+        raw_armor_cnt = p.get("armor_cnt")
+        if raw_armor_cnt is not None:
+            hats = int(raw_armor_cnt or 0)
+        else:
+            hats = int(p.get("hats", 0) or 0)
+            if isinstance(head_pref, str) and head_pref in ARMOR_HEAD_PREFABS and head_pref != "footballhat":
+                hats += 1
+            if body_is_armor:
+                hats += 1
         torch_cnt = int(p.get("torch_cnt", 0) or 0)
         glow_cnt = int(p.get("glow_cnt", 0) or 0)
         blue_cnt = int(p.get("blue_cnt", 0) or 0)
@@ -620,12 +727,12 @@ class FrameObsTracker:
         obs[8] = 1.0 if p_lit else 0.0
         obs[9] = p_lval
         obs[10] = self.glow_rem / 60.0
-        obs[11] = 1.0 if hands == "hambat" else 0.0
+        obs[11] = 1.0 if is_holding_melee else 0.0
         obs[12] = 1.0 if hands == "lantern" else 0.0
         obs[13] = 1.0 if hands == "torch" else 0.0
-        obs[14] = hambat_pct
+        obs[14] = melee_pct
         obs[15] = lantern_pct
-        obs[16] = head_pct
+        obs[16] = armor_pct
         obs[17] = hats / 4.0
         obs[18] = torch_cnt / 3.0
         obs[19] = glow_cnt / 3.0
@@ -941,7 +1048,14 @@ class FrameObsTracker:
             obs[192] = (cz - pz) / 25.0
             obs[193] = 1.0 if chest_clear else 0.0
         obs[194] = 1.0
-        obs[195] = min(2.0, math.hypot(DROPPERWEB_X - px, DROPPERWEB_Z - pz) / 25.0)
+        raw_dwebs = fr.get("dropperwebs") or []
+        best_dw = 2.0
+        for dw in raw_dwebs:
+            if isinstance(dw, dict) and dw.get("x") is not None and dw.get("z") is not None:
+                d_dw = math.hypot(float(dw["x"]) - px, float(dw["z"]) - pz) / 25.0
+                if d_dw < best_dw:
+                    best_dw = d_dw
+        obs[195] = best_dw
 
         def can_see(tx: float, tz: float) -> bool:
             return _can_see_point(
@@ -1023,7 +1137,7 @@ class FrameObsTracker:
         vmask[V_ATTACK_BEAK] = 1 if (can_attack and has_vis_beak) else 0
         vmask[V_ATTACK_CRAWLER] = 1 if (can_attack and has_vis_crawler) else 0
         can_inv = not p_busy
-        vmask[V_EQUIP_HAMBAT] = 1 if (can_inv and hands != "hambat" and hambat_pct > 0.0) else 0
+        vmask[V_EQUIP_HAMBAT] = 1 if (can_inv and (not is_holding_melee) and has_melee_flag and melee_pct > 0.0) else 0
         raw_has_lan = p.get("has_lantern")
         has_carried_lantern = (
             bool(raw_has_lan)

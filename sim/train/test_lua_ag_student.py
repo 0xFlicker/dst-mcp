@@ -442,32 +442,61 @@ def _build_synthetic_ag_arena_frames() -> list[dict[str, Any]]:
             "rpcs": [],
         })
 
-    # Episode 3 (75..99): session switch ("sess-B") at 75, then sim_t rollback >1.0s at 88
+    # Episode 3 (75..99): Fresh Ruins world at (x=+320, z=-210) with Thulecite kit (`ruins_bat`,
+    # `ruinshat`, `armorruins`), real `dropperwebs`, session switch ("sess-B") at 75, sim_t rollback
+    # >1.0s at 88, Phase 2 `jump_atk_pre >= 1.00s` relative leap lock, and missing-melee guard!
+    fx0, fz0 = 320.0, -210.0
     for j in range(25):
-        t = round(30.0 + j * 0.067, 4) if j < 13 else round(5.0 + (j - 13) * 0.067, 4)
-        px = round(cx + 2.0 - j * 0.2, 2)
-        pz = round(cz - 3.0 + j * 0.18, 2)
-        frames.append({
+        t = round(30.0 + j * 0.067, 4) if j < 13 else round(5.0 + (j - 13) * 0.15, 4)
+        px = round(fx0 + 2.0 - j * 0.2, 2)
+        pz = round(fz0 - 3.0 + j * 0.18, 2)
+        if j == 11:
+            hands_ep3 = "lantern"
+        elif j == 12:
+            hands_ep3 = "lantern"
+        else:
+            hands_ep3 = "ruins_bat"
+        p_ep3: dict[str, Any] = {
+            "x": px, "z": pz, "hp": 120.0, "hun": 115.0, "san": 60.0,
+            "mv": True, "busy": False, "atk": (j % 4 == 0), "lit": True,
+            "hands": hands_ep3, "hands_pct": 0.88,
+            "lantern_pct": 0.50, "has_lantern": (j in (11, 12)),
+            "head": "molehat" if j == 15 else "ruinshat",
+            "head_pct": 0.90 if j == 15 else 0.72,
+            "body": "armorruins", "body_pct": 0.80 if j == 15 else 0.95,
+            "hats": 0,
+            "torch_cnt": 2, "glow_cnt": 2, "blue_cnt": 9, "bulb_cnt": 4,
+            "grass_cnt": 6, "twigs_cnt": 6, "skin_cnt": 1, "rope_cnt": 1,
+            "clr8": [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6],
+        }
+        if j == 11:
+            p_ep3["has_melee"] = False
+        elif j == 12:
+            p_ep3["has_melee"] = True
+            p_ep3["melee_pct"] = 0.91
+        if j == 16:
+            p_ep3["armor_cnt"] = 3
+
+        if j < 13:
+            ag_anim_ep3 = "stun_loop" if j % 2 == 0 else "stun_hit"
+        elif j < 23:
+            ag_anim_ep3 = "jump_atk_pre"  # t=5.00..6.35 -> locks at j=20 (ag_el=1.05s >= 1.00s)
+        else:
+            ag_anim_ep3 = "jump_atk_loop"
+
+        fr_ep3: dict[str, Any] = {
             "session": "sess-B",
             "sim_t": t,
             "lc": "in_game",
-            "p": {
-                "x": px, "z": pz, "hp": 120.0, "hun": 115.0, "san": 60.0,
-                "mv": True, "busy": False, "atk": (j % 4 == 0), "lit": True,
-                "hands": "hambat", "hambat_pct": 0.92, "lantern_pct": 0.50,
-                "has_lantern": False, "head_pct": 0.80, "hats": 1,
-                "torch_cnt": 2, "glow_cnt": 2, "blue_cnt": 9, "bulb_cnt": 4,
-                "grass_cnt": 6, "twigs_cnt": 6, "skin_cnt": 1, "rope_cnt": 1,
-                "clr8": [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6],
-            },
+            "p": p_ep3,
             "ag": {
-                "id": "ag3", "x": round(px + 3.0, 2), "z": round(pz + 2.0, 2),
-                "rot": -45.0, "anim": "stun_loop" if j % 2 == 0 else "stun_hit",
+                "id": "ag3", "x": round(px + 5.0, 2), "z": round(pz - 3.0, 2),
+                "rot": -45.0, "anim": ag_anim_ep3,
                 "p2": j >= 10, "dead": False, "burning": False, "can_see": True,
             },
             "pillars": [
-                {"id": "ep3_p1", "prefab": "pillar_ruins", "x": round(cx - 5.0, 2), "y": 0.0, "z": round(cz, 2), "anim": "idle", "barrier": True},
-                {"id": "ep3_p2", "prefab": "ruins_cavein_obstacle", "x": round(cx + 4.0, 2), "y": 0.0, "z": round(cz - 4.0, 2), "anim": "idle", "barrier": False},
+                {"id": "ep3_p1", "prefab": "pillar_ruins", "x": round(fx0 - 5.0, 2), "y": 0.0, "z": round(fz0, 2), "anim": "idle", "barrier": True},
+                {"id": "ep3_p2", "prefab": "ruins_cavein_obstacle", "x": round(fx0 + 4.0, 2), "y": 0.0, "z": round(fz0 - 4.0, 2), "anim": "idle", "barrier": False},
             ],
             "shadows": [
                 {"id": "ep3_sh", "prefab": "crawlinghorror", "x": round(px - 3.5, 2), "z": round(pz + 1.0, 2), "atk": (j % 3 == 0), "can_hit": True, "can_see": True},
@@ -479,7 +508,10 @@ def _build_synthetic_ag_arena_frames() -> list[dict[str, Any]]:
             ],
             "loot": [],
             "rpcs": [],
-        })
+        }
+        if j < 6:
+            fr_ep3["dropperwebs"] = [{"id": "ep3_dw", "x": round(px + 10.0, 2), "z": pz}]
+        frames.append(fr_ep3)
 
     assert len(frames) == 100
     return frames
@@ -998,6 +1030,24 @@ lua.lua_close(L);
             self.assertEqual(seen_obs, len(captured_by_idx))
             self.assertEqual(seen_eng, len(frames) * len(configs))
             self.assertLessEqual(max_obs_err, 1e-5)
+
+            # Explicit fresh-world (x=+320, z=-210) + Thulecite kit assertions on Episode 3 frames
+            ep3_obs_75 = captured_by_idx[75][0]
+            self.assertEqual(float(ep3_obs_75[11]), 1.0, "ruins_bat must populate melee hands slot obs[11]")
+            self.assertAlmostEqual(float(ep3_obs_75[14]), 0.88, places=5)
+            self.assertAlmostEqual(float(ep3_obs_75[16]), 0.95, places=5)
+            self.assertAlmostEqual(float(ep3_obs_75[17]), 0.5, places=5)
+            self.assertAlmostEqual(float(ep3_obs_75[195]), 0.4, places=5, msg="real dropperwebs dist must encode 10/25=0.4")
+            self.assertAlmostEqual(float(captured_by_idx[81][0][195]), 2.0, places=5, msg="absent dropperwebs must encode 2.0")
+            self.assertEqual(int(captured_by_idx[86][2][4]), 0, "has_melee=False must mask EQUIP_HAMBAT")
+            self.assertEqual(int(captured_by_idx[87][2][4]), 1, "has_melee=True with melee_pct>0 must unmask EQUIP_HAMBAT")
+            self.assertAlmostEqual(float(captured_by_idx[90][0][16]), 0.80, places=5, msg="molehat fuel must not override armorruins")
+            self.assertAlmostEqual(float(captured_by_idx[91][0][17]), 0.75, places=5, msg="explicit armor_cnt=3 -> 0.75")
+            for fidx in range(95, 100):
+                ob_leap = captured_by_idx[fidx][0]
+                self.assertLessEqual(abs(float(ob_leap[57])), 1.0, f"fresh-world leap obs[57] exploded on frame {fidx}")
+                self.assertLessEqual(abs(float(ob_leap[58])), 1.0, f"fresh-world leap obs[58] exploded on frame {fidx}")
+                self.assertGreater(abs(float(ob_leap[57])) + abs(float(ob_leap[58])), 0.01)
 
     def test_dst51_vm_end_to_end_parity_gc_latency_and_strict_lua(self) -> None:
         """Run `ag_lua_runtime.lua` + exported `AGLuaStudent(128, 192, 48)` LIVE inside the

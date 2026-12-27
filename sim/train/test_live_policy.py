@@ -667,6 +667,74 @@ class LivePolicyTests(unittest.TestCase):
         r7d = tr.extract_frame(f7d)
         self.assertAlmostEqual(float(r7d.obs[56]), 0.0, places=4, msg="stun_pst must reset state_timer")
 
+    def test_fresh_world_coords_dropperwebs_and_thulecite_kit_parity(self) -> None:
+        from sim.train.dataset import V_EQUIP_HAMBAT
+
+        tr = FrameObsTracker()
+        # 1. Fresh Ruins world far from World 7 (-632.6, 562.7): Phase 2 leap lock must stay purely relative!
+        fx, fz = 320.0, -210.0
+        for step_i, t_val in enumerate((10.0, 10.6, 11.1, 11.4)):
+            fr = _sample_frame(sim_t=t_val, px=fx, pz=fz, hands="ruins_bat")
+            fr["p"].pop("hambat_pct", None)
+            fr["p"]["hands_pct"] = 0.88
+            fr["p"]["head"] = "ruinshat"
+            fr["p"]["head_pct"] = 0.72
+            fr["p"]["body"] = "armorruins"
+            fr["p"]["body_pct"] = 0.95
+            fr["p"]["hats"] = 0
+            fr["p"]["clr8"] = [0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5]
+            fr["ag"]["x"] = fx + 6.0
+            fr["ag"]["z"] = fz - 4.0
+            fr["ag"]["p2"] = True
+            fr["ag"]["anim"] = "jump_atk_pre" if step_i < 3 else "jump_atk_loop"
+            if step_i == 0:
+                fr["dropperwebs"] = [{"id": "dw1", "x": fx + 10.0, "z": fz}]
+            res = tr.extract_frame(fr)
+
+            # Holding ruins_bat -> melee slot obs[11]=1.0, obs[14]=0.88, EQUIP_HAMBAT=0
+            self.assertEqual(float(res.obs[11]), 1.0)
+            self.assertAlmostEqual(float(res.obs[14]), 0.88, places=5)
+            self.assertEqual(int(res.verb_mask[V_EQUIP_HAMBAT]), 0)
+            # Ruinshat + Armorruins -> armor_pct=0.95, total_armor=2 (obs[17]=0.5)
+            self.assertAlmostEqual(float(res.obs[16]), 0.95, places=5)
+            self.assertAlmostEqual(float(res.obs[17]), 0.5, places=5)
+            # Dropperwebs: real distance 10/25=0.4 when present, clean 2.0 when absent (never World 7!)
+            if step_i == 0:
+                self.assertAlmostEqual(float(res.obs[195]), 0.4, places=5)
+            else:
+                self.assertAlmostEqual(float(res.obs[195]), 2.0, places=5)
+            # Leap locked at t>=11.0 (ag_el>=1.0s) must stay cleanly bounded (|obs[57..58]| <= 1.0)
+            if step_i >= 2:
+                self.assertLessEqual(abs(float(res.obs[57])), 1.0)
+                self.assertLessEqual(abs(float(res.obs[58])), 1.0)
+                self.assertGreater(abs(float(res.obs[57])) + abs(float(res.obs[58])), 0.01)
+
+        # 2. Missing melee weapon (`has_melee=False` or absent `hambat_pct` while holding lantern) must NEVER unmask EQUIP_HAMBAT!
+        fr_none = _sample_frame(sim_t=12.0, px=fx, pz=fz, hands="lantern")
+        fr_none["p"].pop("hambat_pct", None)
+        fr_none["p"]["has_melee"] = False
+        r_none = tr.extract_frame(fr_none)
+        self.assertEqual(float(r_none.obs[11]), 0.0)
+        self.assertEqual(float(r_none.obs[14]), 0.0)
+        self.assertEqual(int(r_none.verb_mask[V_EQUIP_HAMBAT]), 0)
+
+        # 3. Carried melee weapon while holding lantern (`has_melee=True, melee_pct=0.91`) unmasks EQUIP_HAMBAT!
+        fr_bag = _sample_frame(sim_t=12.1, px=fx, pz=fz, hands="lantern")
+        fr_bag["p"].pop("hambat_pct", None)
+        fr_bag["p"]["has_melee"] = True
+        fr_bag["p"]["melee_pct"] = 0.91
+        fr_bag["p"]["head"] = "molehat"  # non-armor hat fuel must not count as armor
+        fr_bag["p"]["head_pct"] = 0.90
+        fr_bag["p"]["body"] = "armorruins"
+        fr_bag["p"]["body_pct"] = 0.80
+        fr_bag["p"]["hats"] = 0
+        r_bag = tr.extract_frame(fr_bag)
+        self.assertEqual(float(r_bag.obs[11]), 0.0)
+        self.assertAlmostEqual(float(r_bag.obs[14]), 0.91, places=5)
+        self.assertEqual(int(r_bag.verb_mask[V_EQUIP_HAMBAT]), 1)
+        self.assertAlmostEqual(float(r_bag.obs[16]), 0.80, places=5)
+        self.assertAlmostEqual(float(r_bag.obs[17]), 0.25, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()
