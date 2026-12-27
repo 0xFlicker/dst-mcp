@@ -23,6 +23,7 @@ import torch
 from ._lifecycle import arm_parent_exit_watchdog
 from .fog_sim import _TILE_PASSABLE_LUT, _TILE_TO_VOCAB_LUT, _stamp_disk, build_input_tensors
 from .frontier_planner import compute_geodesic_distance, rank_frontiers_for_target, reconstruct_path
+from .mobile_unet import load_any_map_checkpoint
 from .parse_save import load_parsed_map
 from .taxonomy import PAD_SIZE, get_shard_spec, pad_offset, tile_to_world
 from .train import DEFAULT_DATASET_DIR, DEFAULT_MODEL_DIR, load_checkpoint, select_device, supports_bf16
@@ -68,6 +69,7 @@ def _simulate_episode(
     *,
     max_steps: int = 120,
     reveal_radius: int = 8,
+    use_bf16_override: Optional[bool] = None,
 ) -> Tuple[Optional[bool], float]:
     """Simulate strict fog-of-war exploration using ONLY revealed terrain for routing.
 
@@ -131,7 +133,7 @@ def _simulate_episode(
             with torch.no_grad():
                 tv_t = torch.from_numpy(tv_pad).unsqueeze(0).to(device)
                 cf_t = torch.from_numpy(cf_pad).unsqueeze(0).to(device)
-                use_bf16 = _supports_bf16(device)
+                use_bf16 = _supports_bf16(device) if use_bf16_override is None else bool(use_bf16_override)
                 if device.type == "cuda":
                     with torch.cuda.device(device):
                         if use_bf16:
@@ -180,6 +182,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shard", choices=("surface", "caves"), required=True)
     parser.add_argument("--dataset-dir", type=Path, default=DEFAULT_DATASET_DIR)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
+    parser.add_argument("--ckpt", type=Path, default=None, help="Explicit .pt checkpoint (MapUNet or MobileUNet).")
     parser.add_argument("--maps", type=_positive_int, default=30, help="Number of held-out maps (>= 1).")
     parser.add_argument(
         "--max-steps",
@@ -188,6 +191,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Maximum frontier steps per episode (must be >= 1; 0 is rejected).",
     )
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--no-bf16", action="store_true", help="Run evaluation in strict FP32 (recommended for fake_int8 QAT).")
     return parser
 
 
@@ -198,9 +202,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))
     test_files = [args.dataset_dir / args.shard / f for f in splits[args.shard]["test"][: args.maps]]
     device = select_device(args.device)
-    model, _ = load_checkpoint(
-        args.model_dir / f"{args.shard}_unet.pt", device=device, expected_shard=args.shard
-    )
+    ckpt_path = args.ckpt if args.ckpt is not None else (args.model_dir / f"{args.shard}_unet.pt")
+    model, _ = load_any_map_checkpoint(ckpt_path, device=device, expected_shard=args.shard)
+    bf16_override: Optional[bool] = False if args.no_bf16 else None
 
     targets = (
         ("poi_pigking", "poi_pighouse", "poi_gold_rock", "poi_oasis")
@@ -208,7 +212,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else ("poi_ancient_guardian", "poi_ancient_altar", "poi_lightbulb", "poi_glowberry")
     )
 
-    print(f"=== Travel-Time Benchmark ({args.shard}, {len(test_files)} held-out maps) ===")
+    print(f"=== Travel-Time Benchmark ({args.shard}, {len(test_files)} held-out maps, ckpt={ckpt_path.name}) ===")
     for poi in targets:
         paired_base: List[float] = []
         paired_unet: List[float] = []
@@ -217,8 +221,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         unet_ok = 0
         for fp in test_files:
             m = load_parsed_map(fp, expected_shard=args.shard)
-            ok_b, d_b = _simulate_episode(m, poi, None, device, max_steps=args.max_steps)
-            ok_u, d_u = _simulate_episode(m, poi, model, device, max_steps=args.max_steps)
+            ok_b, d_b = _simulate_episode(
+                m, poi, None, device, max_steps=args.max_steps, use_bf16_override=bf16_override
+            )
+            ok_u, d_u = _simulate_episode(
+                m, poi, model, device, max_steps=args.max_steps, use_bf16_override=bf16_override
+            )
             if ok_b is None or ok_u is None:
                 continue
             eligible += 1
