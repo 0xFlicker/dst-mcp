@@ -748,7 +748,7 @@ function M.new(G, hooks)
         -- Right-click-drag on header bar: consume CONTROL_SECONDARY so world RMB never leaks!
         local orig_ctrl = pill.OnControl
         pill.OnControl = function(self, control, down)
-            if self.focus and control == (env.G.CONTROL_SECONDARY or 6) then
+            if self.focus and control == (env.G.CONTROL_SECONDARY or 1) then
                 return true
             end
             if orig_ctrl then return orig_ctrl(self, control, down) end

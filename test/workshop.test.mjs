@@ -813,13 +813,15 @@ for _, cell in ipairs(heat_pool.children) do
 end
 assert(visible_heat > 0, "MapScreen pooled heatmap must render fog probability cells after standalone slicing")
 
--- P1-2: Drawer scroll-wheel capture (CONTROL_MAP_ZOOM_IN/OUT + mouse scroll + OnUpdate IsControlPressed suppression!)
+-- P1-2 & P2: Drawer scroll-wheel capture + 50ms debounce (same-frame OnControl + OnMouseButton must NOT double-step!)
 local drawer = find_widget(map_scr, "ConstantMindMapDrawer")
 assert(drawer ~= nil, "MapScreen Biome & POI Picker Drawer must exist")
 drawer.focus = true
 assert(drawer:OnControl(G.CONTROL_MAP_ZOOM_OUT, true) == true, "P1-2: Drawer must consume CONTROL_MAP_ZOOM_OUT")
-assert(drawer:OnControl(G.CONTROL_MAP_ZOOM_IN, true) == true, "P1-2: Drawer must consume CONTROL_MAP_ZOOM_IN")
 assert(drawer:OnMouseButton(G.MOUSEBUTTON_SCROLLDOWN, true) == true, "P1-2: Drawer must consume MOUSEBUTTON_SCROLLDOWN")
+real_clock = real_clock + 0.1
+assert(drawer:OnControl(G.CONTROL_MAP_ZOOM_IN, true) == true, "P1-2: Drawer must consume CONTROL_MAP_ZOOM_IN")
+real_clock = real_clock + 0.1
 assert(drawer:OnMouseButton(G.MOUSEBUTTON_SCROLLUP, true) == true, "P1-2: Drawer must consume MOUSEBUTTON_SCROLLUP")
 map_zoom_pressed = true
 map_scr:OnUpdate(0.03)

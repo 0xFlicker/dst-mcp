@@ -943,8 +943,13 @@ function M.new(G, hooks)
         end)
 
         -- Capture scroll-wheel on drawer hover (both CONTROL_MAP_ZOOM_IN/OUT and CONTROL_ZOOM_IN/OUT
-        -- plus mouse wheel) so zooming the map never leaks while scrolling the drawer!
+        -- plus mouse wheel) with a 50 ms debounce so a single wheel notch firing both handlers
+        -- never double-steps two pages!
+        local last_scroll_at = -100
         local function scroll_drawer(dir)
+            local rt = (env.G and env.G.walltime and env.G.walltime()) or now_time()
+            if (rt - last_scroll_at) < 0.05 then return end
+            last_scroll_at = rt
             local shard = current_shard() or "surface"
             local sc = H.CATALOG[shard] or H.CATALOG.surface
             local items = (st.drawer_tab == "biomes") and sc.biomes or sc.pois
