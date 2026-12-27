@@ -9864,7 +9864,7 @@ local function exchange()
         catalog.watch = response.recipe_watch or {}
         if type(response.map_predict_query) == "table" and map_unet.accept_query then
             pcall(map_unet.accept_query, response.map_predict_query)
-        elseif map_unet.active_id ~= nil and map_unet.abandon then
+        elseif map_unet.active_id ~= nil and not tostring(map_unet.active_id):find("^cm%-map%-") and map_unet.abandon then
             pcall(map_unet.abandon)
         end
         if type(response.poi_watch) == "table" then

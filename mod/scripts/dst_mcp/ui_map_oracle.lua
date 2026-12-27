@@ -204,11 +204,11 @@ local function extract_heatmap(net, channel, grid_w, grid_h, out_x, out_z, out_p
             end
         end
     end
-    if max_p < 0.08 then return 0, max_p end
+    if max_p < 0.04 then return 0, max_p end
 
     -- Pass 2: collect up to HEAT_POOL_SIZE highest-probability cells above dynamic threshold.
-    local thresh = max_p * 0.34
-    if thresh < 0.14 then thresh = 0.14 end
+    local thresh = max_p * 0.38
+    if thresh < 0.04 then thresh = 0.04 end
     local count = 0
     local min_kept_p = 1.0
     local min_kept_i = 1
@@ -561,11 +561,14 @@ function M.new(G, hooks)
     function oracle.ingest_local_survey(world_id, shard, terrain, map_samples, frontiers, structures, targets, watched_pois, player)
         if not shard or not H.CATALOG[shard] then return end
         if st.world_id ~= world_id then
+            local had_world = (st.world_id ~= nil)
             st.world_id = world_id
-            st.witnessed = {}
-            st.last_infer_tiles = 0
-            st.latest_result = nil
-            st.latest_result_seq = st.latest_result_seq + 1
+            if had_world then
+                st.witnessed = {}
+                st.last_infer_tiles = 0
+                st.latest_result = nil
+                st.latest_result_seq = st.latest_result_seq + 1
+            end
         end
         ensure_selected_target(shard)
         if terrain and terrain.tile_center and env.type(terrain.tile_center.x) == "number" then
@@ -724,15 +727,15 @@ function M.new(G, hooks)
             local holder = pin_root:AddChild(Widget("ConstantMindPin_" .. i))
             holder:SetClickable(false)
             local bg = holder:AddChild(Image("images/global.xml", "square.tex"))
-            bg:SetSize(44, 24)
-            bg:SetTint(0.11, 0.09, 0.07, 0.88)
+            bg:SetSize(52, 26)
+            bg:SetTint(0.11, 0.09, 0.07, 0.90)
             bg:SetClickable(false)
             local border = holder:AddChild(Image("images/global.xml", "square.tex"))
-            border:SetSize(48, 28)
-            border:SetTint(0.92, 0.72, 0.22, 0.92)
+            border:SetSize(56, 30)
+            border:SetTint(0.92, 0.72, 0.22, 0.94)
             border:SetClickable(false)
             border:MoveToBack()
-            local lbl = holder:AddChild(Text(font, 16, ""))
+            local lbl = holder:AddChild(Text(font, 20, ""))
             lbl:SetColour(0.98, 0.93, 0.78, 1)
             holder:Hide()
             mstate.peak_pool[i] = {root = holder, bg = bg, border = border, lbl = lbl}
@@ -745,7 +748,7 @@ function M.new(G, hooks)
             local holder = fr_root:AddChild(Widget("ConstantMindFrontier_" .. i))
             holder:SetClickable(false)
             local arrow = holder:AddChild(Image("images/ui.xml", "scroll_arrow.tex"))
-            arrow:SetScale(0.55, 0.55, 1)
+            arrow:SetScale(0.38, 0.38, 1)
             arrow:SetTint(0.96, 0.78, 0.24, 0.95)
             arrow:SetClickable(false)
             holder:Hide()
@@ -772,12 +775,12 @@ function M.new(G, hooks)
         header_bg:SetPosition(0, 0, 0)
         header_bg:SetTint(0.18, 0.14, 0.10, 0.96)
 
-        local title = drawer:AddChild(Text(font, 18, "Map Oracle"))
+        local title = drawer:AddChild(Text(font, 23, "Map Oracle"))
         title:SetPosition(-36, 0, 0)
         title:SetColour(0.96, 0.85, 0.55, 1)
         mstate.title = title
 
-        local status_txt = drawer:AddChild(Text(font, 15, ""))
+        local status_txt = drawer:AddChild(Text(font, 18, ""))
         status_txt:SetPosition(0, -28, 0)
         status_txt:SetColour(0.82, 0.80, 0.72, 1)
         mstate.status_txt = status_txt
@@ -807,7 +810,7 @@ function M.new(G, hooks)
                 set_btn_tint(btn, 0.22, 0.19, 0.15, 0.94)
                 btn:SetText(text)
                 btn:SetFont(font)
-                btn:SetTextSize(15)
+                btn:SetTextSize(19)
                 btn:SetTextColour(0.95, 0.92, 0.84, 1)
                 btn:SetOnClick(on_click)
             else
@@ -1182,18 +1185,22 @@ function M.new(G, hooks)
         -- Screen-edge directional compass widget (unanchored raw pixels for GetIndicatorLocationAndAngle / GetScreenPos).
         local compass = hud:AddChild(Widget("ConstantMindCompass"))
         compass:SetClickable(false)
+        local c_border = compass:AddChild(Image("images/global.xml", "square.tex"))
+        c_border:SetSize(158, 32)
+        c_border:SetTint(0.86, 0.66, 0.22, 0.90)
+        c_border:SetClickable(false)
         local c_bg = compass:AddChild(Image("images/global.xml", "square.tex"))
-        c_bg:SetSize(118, 26)
-        c_bg:SetTint(0.10, 0.09, 0.07, 0.86)
+        c_bg:SetSize(154, 28)
+        c_bg:SetTint(0.10, 0.09, 0.07, 0.92)
         c_bg:SetClickable(false)
         local c_arrow = compass:AddChild(Image("images/ui.xml", "scroll_arrow.tex"))
-        c_arrow:SetPosition(-46, 0, 0)
-        c_arrow:SetScale(0.42, 0.42, 1)
+        c_arrow:SetPosition(-58, 0, 0)
+        c_arrow:SetScale(0.46, 0.46, 1)
         c_arrow:SetTint(0.95, 0.78, 0.24, 1)
         c_arrow:SetClickable(false)
-        local c_lbl = compass:AddChild(Text(font, 15, ""))
-        c_lbl:SetPosition(10, 0, 0)
-        c_lbl:SetColour(0.96, 0.90, 0.72, 1)
+        local c_lbl = compass:AddChild(Text(font, 20, ""))
+        c_lbl:SetPosition(12, 0, 0)
+        c_lbl:SetColour(0.98, 0.93, 0.76, 1)
         compass:Hide()
         st.compass_widget = {root = compass, arrow = c_arrow, lbl = c_lbl, bg = c_bg}
         if hud.controls then
