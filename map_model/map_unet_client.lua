@@ -33,27 +33,29 @@ M.MAX_TARGETS = 16
 M.MAX_FRONTIERS = 512
 
 -- ---------------------------------------------------------------------------
--- 1. Environment Resolution (`strict.lua` + `modimport` + standalone `_G` safe)
+-- 1. Environment Resolution (`CreateEnvironment`, `strict.lua`, `modimport`, & Lua 5.3 safe)
 -- ---------------------------------------------------------------------------
 
+local _RG = rawget
+local _G0 = _RG and (_RG(_G, "GLOBAL") or _G) or GLOBAL
+local _rawget = _RG or (_G0 and _G0.rawget)
+local _rawset = _G0 and _G0.rawset
+local _pcall = _G0 and _G0.pcall
+local _type = _G0 and _G0.type
+local _pairs = _G0 and _G0.pairs
+local _string = _G0 and _G0.string
+local _getfenv = _G0 and _G0.getfenv
+
 local MODULE_ENV = nil
-do
-    local ok_fe, fe = pcall(function() return getfenv(1) end)
-    if ok_fe and type(fe) == "table" then MODULE_ENV = fe end
+if _getfenv and _pcall then
+    local ok_fe, fe = _pcall(function() return _getfenv(1) end)
+    if ok_fe and _type(fe) == "table" then MODULE_ENV = fe end
 end
 
 local function resolve_env(G)
-    if G == nil then
-        local gv = (MODULE_ENV and rawget) and rawget(MODULE_ENV, "GLOBAL") or nil
-        if type(gv) == "table" then
-            G = gv
-        else
-            local ok_r, rv = pcall(function() return _G end)
-            if ok_r and type(rv) == "table" then G = rv end
-        end
-    end
-    local rawget_fn = (G and G.rawget) or rawget
-    local rawset_fn = (G and G.rawset) or rawset
+    if G == nil then G = _G0 end
+    local rawget_fn = (G and G.rawget) or _rawget
+    local rawset_fn = (G and G.rawset) or _rawset
     local function getg(k)
         if rawget_fn and G then return rawget_fn(G, k) end
         return G and G[k] or nil
@@ -276,7 +278,7 @@ local SHARD_SPECS = {
 }
 
 -- Build fast lookup maps once at module load
-for _, spec in pairs(SHARD_SPECS) do
+for _, spec in _pairs(SHARD_SPECS) do
     local pmap = {}
     for idx = 1, #spec.poi_prefabs do
         local plist = spec.poi_prefabs[idx]
@@ -303,8 +305,8 @@ for _, spec in pairs(SHARD_SPECS) do
 end
 
 local function normalize_shard(raw)
-    if type(raw) ~= "string" then return nil end
-    local s = string.lower(string.gsub(raw, "^%s*(.-)%s*$", "%1"))
+    if _type(raw) ~= "string" then return nil end
+    local s = _string.lower(_string.gsub(raw, "^%s*(.-)%s*$", "%1"))
     if s == "surface" or s == "master" or s == "forest" or s == "overworld" then return "surface" end
     if s == "caves" or s == "cave" then return "caves" end
     return nil
@@ -320,17 +322,17 @@ end
 
 function M.resolve_target_alias(shard, query)
     local s = normalize_shard(shard)
-    if not s or type(query) ~= "string" then return nil end
+    if not s or _type(query) ~= "string" then return nil end
     local spec = SHARD_SPECS[s]
-    local raw = string.lower(string.gsub(query, "^%s*(.-)%s*$", "%1"))
+    local raw = _string.lower(_string.gsub(query, "^%s*(.-)%s*$", "%1"))
     if spec.biome_idx[raw] or spec.poi_idx[raw] then return raw end
     if spec.aliases[raw] then return spec.aliases[raw] end
-    local normalized = string.gsub(string.gsub(raw, "[-_]", " "), "^%s*(.-)%s*$", "%1")
+    local normalized = _string.gsub(_string.gsub(raw, "[-_]", " "), "^%s*(.-)%s*$", "%1")
     if spec.aliases[normalized] then return spec.aliases[normalized] end
-    local compact = string.gsub(normalized, "%s+", "_")
+    local compact = _string.gsub(normalized, "%s+", "_")
     for i = 1, #spec.targets do
         local t = spec.targets[i]
-        if t == compact or string.sub(t, -(#compact + 1)) == ("_" .. compact) then
+        if t == compact or _string.sub(t, -(#compact + 1)) == ("_" .. compact) then
             return t
         end
     end
@@ -1103,8 +1105,8 @@ function M.new(G, opts)
         if old_shard and (st.load_shard_fn or st.modimport_fn) then
             clear_bundle_global("DST_MCP_MapUNet_" .. old_shard)
         end
-        if st.env.collectgarbage then
-            st.env.collectgarbage("collect")
+        if st.env.collectgarbage and st.env.pcall then
+            st.env.pcall(st.env.collectgarbage, "collect")
         end
     end
 
@@ -1706,13 +1708,12 @@ function M.new(G, opts)
     return client
 end
 
--- Safe export for both DST `modimport` (`modenv`) and `strict.lua` (`_G` / `require`)!
-do
-    local ok_e, cur_env = pcall(function() return getfenv(1) end)
-    if ok_e and type(cur_env) == "table" and rawset then
-        rawset(cur_env, "DST_MCP_MapUNetClient", M)
-    else
-        pcall(function() DST_MCP_MapUNetClient = M end)
-    end
+-- Safe export for DST `CreateEnvironment` (`{GLOBAL=G}`), `strict.lua`, `modimport`, & Lua 5.3!
+if _getfenv and _rawset and _pcall then
+    local ok_e, cur_env = _pcall(function() return _getfenv(1) end)
+    if ok_e and _type(cur_env) == "table" then _rawset(cur_env, "DST_MCP_MapUNetClient", M) end
+else
+    local ok_w = _pcall and _pcall(function() DST_MCP_MapUNetClient = M end)
+    if not ok_w and _rawset and _type(_G0) == "table" then _rawset(_G0, "DST_MCP_MapUNetClient", M) end
 end
 return M

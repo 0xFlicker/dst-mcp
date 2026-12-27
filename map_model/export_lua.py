@@ -53,18 +53,17 @@ from .taxonomy import PAD_SIZE, TAXONOMY_HASH, get_shard_spec
 # 100% DST Client Mod Sandbox legal: uses only GLOBAL standard libs, <= 20 upvalues/closure,
 # <= 150 locals/function, <= 135 constants/chunk (100% Lua 5.1 RK immediate operand hits).
 _LUA_RUNTIME_SRC = r'''
+local _RG = rawget
+local _G0 = _RG and (_RG(_G, "GLOBAL") or _G) or GLOBAL
+local _rawget = _RG or (_G0 and _G0.rawget)
+local _rawset = _G0 and _G0.rawset
+local _pcall = _G0 and _G0.pcall
+local _type = _G0 and _G0.type
+local _getfenv = _G0 and _G0.getfenv
+
 local function _resolve_env(G)
-    if G == nil then
-        local ok_fe, fe = pcall(function() return getfenv(1) end)
-        local gv = (ok_fe and type(fe) == "table" and rawget) and rawget(fe, "GLOBAL") or nil
-        if type(gv) == "table" then
-            G = gv
-        else
-            local ok_r, rv = pcall(function() return _G end)
-            if ok_r and type(rv) == "table" then G = rv end
-        end
-    end
-    local rawget_fn = G and G.rawget or rawget
+    if G == nil then G = _G0 end
+    local rawget_fn = (G and G.rawget) or _rawget
     local function getg(k)
         if rawget_fn and G then return rawget_fn(G, k) end
         return G and G[k] or nil
@@ -145,7 +144,7 @@ end
 local function _decode_f32_b64(b64_str, env, count)
     local bytes = _decode_b64(b64_str, env)
     local floor = env.math.floor
-    local ldexp = env.math.ldexp
+    local ldexp = env.math.ldexp or function(m, e) return m * (2.0 ^ e) end
     local out = {}
     local n = count or floor(#bytes / 4)
     local o1, o2, o3 = n, 2 * n, 3 * n
@@ -1066,9 +1065,10 @@ def export_mobile_unet_to_lua(
     )
     global_var = f"DST_MCP_MapUNet_{spec.shard}"
     export_global_line = (
-        f'do local _ok,_e=pcall(function() return getfenv(1) end); '
-        f'if _ok and type(_e)=="table" and rawset then rawset(_e,"{global_var}",_M) '
-        f'else pcall(function() {global_var}=_M end) end end'
+        f'if _getfenv and _rawset and _pcall then local _ok,_e=_pcall(function() return _getfenv(1) end); '
+        f'if _ok and _type(_e)=="table" then _rawset(_e,"{global_var}",_M) end '
+        f'else local _ok=_pcall and _pcall(function() {global_var}=_M end); '
+        f'if not _ok and _rawset and _type(_G0)=="table" then _rawset(_G0,"{global_var}",_M) end end'
     )
     lines = [
         f"-- Auto-generated {spec.shard} MobileUNet-64 int8 RK Lua 5.1.4 bundle (zero external deps)",
