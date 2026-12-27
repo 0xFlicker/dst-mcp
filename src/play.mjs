@@ -179,7 +179,7 @@ export class PlaySessions {
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     b.validateMobTargets(orders.mob_policy);
     const requested = shopping_list?.map((goal, index) => ({ id: `${index + 1}_${goal.recipe ?? goal.product ?? goal.type}`, goal })) ?? autumnMilestones;
-    const combatBackend = orders.combat_backend ?? ((b.combatMode?.backend === 'rl' || b.combatMode?.backend === 'lua') ? b.combatMode.backend : undefined);
+    const combatBackend = orders.combat_backend ?? ((b.combatMode?.backend === 'rl' || b.combatMode?.backend === 'lua') ? b.combatMode.backend : 'lua');
     const supplies = {
       ...collectionOrders(requested.some(m => m.goal.recipe === 'researchlab2')
         ? { ...orders, sources: { pighouse: true, ...orders.sources }, standing_orders: { log: 4, ...orders.standing_orders } }

@@ -13,7 +13,7 @@ import zipfile
 from lupa.lua53 import LuaRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITES = ("sandbox", "ruins-combat", "cooking", "gameplay")
+SUITES = ("sandbox", "cooking", "gameplay")
 
 
 def sources():
@@ -30,7 +30,7 @@ def sources():
             b"DST_SCRAPBOOK_SOURCE": archive.read("scripts/screens/redux/scrapbookdata.lua"),
             b"DST_MOD_SOURCE": (mod / "modmain.lua").read_bytes(),
             b"DST_MOD_INFO": (mod / "modinfo.lua").read_bytes(),
-            b"DST_COMBAT_SOURCE": (modules / "combat.lua").read_bytes(),
+            b"DST_CONTROL_SOURCE": (modules / "control.lua").read_bytes(),
             b"DST_COOKING_SOURCE": (modules / "cooking.lua").read_bytes(),
         }
 

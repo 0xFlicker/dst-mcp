@@ -210,8 +210,10 @@ test('a hunting walk yields to armor preparation and reacquires the bird after s
     const next = exchange(frame,[{id:walk.id,status:'cancelled'},
       {id:stop.id,status:'succeeded',result:{owner_retained:true}}]).command;
     if (present) {
-      assert.deepEqual([next.verb,next.args], ['equip',{item_id:'armorwood'}]);
-      assert.equal(b.tasks.active.memory.parked_backpack.combat_target, 'fresh');
+      assert.equal(next.verb, 'attack');
+      assert.equal(next.args.target_id, 'fresh');
+      assert.equal(next.args.backend, 'lua');
+      assert.equal(next.args.mode, 'engage_target');
     } else assert.equal(next.verb, 'move_to');
     assert.deepEqual(b.tasks.active.memory.failed_moves, []);
   }
@@ -256,7 +258,11 @@ for (const prefab of ['spider_warrior', 'hound', 'firehound', 'icehound', 'pigma
     exchange(frame);
     const task = start(b);
     const attack = exchange(frame).command;
-    assert.deepEqual({ verb: attack.verb, args: attack.args }, { verb: 'attack', args: { target_id: 'opponent' } });
+    assert.equal(attack.verb, 'attack');
+    assert.equal(attack.args.target_id, 'opponent');
+    assert.equal(attack.args.backend, 'lua');
+    assert.equal(attack.args.hz, 15);
+    assert.equal(attack.args.mode, 'defend_only');
     assert.equal(b.tasks.status(task.id).emergency_retreat, false);
     frame.player.health.current = 12;
     assert.equal(exchange(frame).command.id, attack.id);
@@ -1217,13 +1223,15 @@ test('a blocked cave scout resumes after a pursuing shadow moves without a manua
   assert.equal(b.tasks.status(job.id).status,'running');
   assert.match(b.tasks.status(job.id).reason,/safe opening/);
   state.exploration_points=[{x:-4,z:0,passable:true}];
-  const move=exchange(state).command;
-  assert.equal(move.verb,'move_to');
-  assert.equal(exchange(state).command.id,move.id,'A valid short escape survives repeated observations.');
+  const escapeReply=exchange(state);
+  assert.equal(escapeReply.combat_mode.active, true);
+  assert.equal(escapeReply.combat_mode.mode, 'evade_and_escape');
+  assert.equal(escapeReply.combat_mode.backend, 'lua');
   state.player.x=-4;
   state.threats=[];
   state.structures=[{prefab:'lichen',target_id:'plant',x:-9,z:0}];
-  exchange(state,[{id:move.id,status:'succeeded',result:{arrived:true}}]);
+  state.combat_rl={active:false,backend:'lua',last_receipt:{receipt_seq:1,activation_id:escapeReply.combat_mode.activation_id,outcome:'escaped',handoff_reason:'pursuit_dropped'}};
+  exchange(state);
   assert.equal(b.tasks.status(job.id).status,'succeeded');
   assert.equal(b.tasks.status(job.id).plan.target.target_id,'plant');
 });

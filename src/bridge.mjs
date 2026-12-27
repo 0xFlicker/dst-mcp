@@ -39,7 +39,7 @@ export class GameBridge {
     this.rlPolicy = { active: false, url: 'http://127.0.0.1:8767/act', hz: 10, session: null, activation_id: null };
     this.combatMode = {
       active: false,
-      backend: 'legacy',
+      backend: 'lua',
       ambush_armed: false,
       mode: 'defend_only',
       target_ids: [],
@@ -57,7 +57,7 @@ export class GameBridge {
       timeout_seconds: 180,
       url: 'http://127.0.0.1:8769/act',
       port: 8769,
-      hz: 10,
+      hz: 15,
       session: null,
       activation_id: null,
     };
@@ -332,17 +332,16 @@ export class GameBridge {
   }
 
   armCombatBackend(backend, { ambushArmed = true, hz } = {}) {
-    if (!['rl', 'lua', 'legacy'].includes(backend)) {
-      throw new Error(`Unsupported combat_backend: ${backend}`);
+    if (!['rl', 'lua'].includes(backend)) {
+      throw new Error(`Unsupported combat_backend: ${backend} (legacy combat.lua retired in 0.23.0; use "lua" or "rl")`);
     }
-    const isNeural = backend === 'rl' || backend === 'lua';
     const defaultHz = backend === 'lua' ? 15 : 10;
     const backendChanged = backend !== this.combatMode.backend;
     const cleanHz = Math.min(20, Math.max(5, Math.round(hz ?? (backendChanged ? defaultHz : (this.combatMode.hz ?? defaultHz)))));
     this.combatMode = {
       ...this.combatMode,
       backend,
-      ambush_armed: isNeural ? Boolean(ambushArmed) : false,
+      ambush_armed: Boolean(ambushArmed),
       hz: cleanHz,
     };
     this.trace({ event: 'combat_mode', combat_mode: this.combatMode });
@@ -376,9 +375,9 @@ export class GameBridge {
     }
     const url = `http://127.0.0.1:${cleanPort}/act`;
     const isNeural = b => b === 'rl' || b === 'lua';
-    const resolvedBackend = combat_backend ?? (active ? (isNeural(this.combatMode.backend) ? this.combatMode.backend : 'rl') : this.combatMode.backend);
-    if (!['rl', 'lua', 'legacy'].includes(resolvedBackend)) {
-      throw new Error(`Unsupported combat_backend: ${resolvedBackend}`);
+    const resolvedBackend = combat_backend ?? (isNeural(this.combatMode.backend) ? this.combatMode.backend : 'lua');
+    if (!isNeural(resolvedBackend)) {
+      throw new Error(`Unsupported combat_backend: ${resolvedBackend} (legacy combat.lua retired in 0.23.0; use "lua" or "rl")`);
     }
     const defaultHz = resolvedBackend === 'lua' ? 15 : 10;
     const backendChanged = resolvedBackend !== this.combatMode.backend;
@@ -452,7 +451,7 @@ export class GameBridge {
         throw new Error('Specialist AG rl_policy is active; disarm it before arming general combat_rl.');
       }
       if (this.pendingStop || this.foreignOwner() || this.localEncounter()) {
-        throw new Error('Another stop or legacy local defense owns the client; wait for clearance before arming combat_rl.');
+        throw new Error('Another stop or local encounter owns the client; wait for clearance before arming combat_rl.');
       }
       if (resolvedMode === 'engage_target' && cleanTargets.length === 0) {
         throw new Error('engage_target mode requires at least one observed target_id.');

@@ -16,8 +16,8 @@ const mobPolicy = z.strictObject({
 });
 const collection = {
   mob_policy: mobPolicy.optional(),
-  combat_backend: z.enum(['rl', 'lua', 'legacy']).optional()
-    .describe('Combat backend for survival encounters ("legacy" uses combat.lua; "rl" routes general combat through HTTP serve.py on 127.0.0.1:8769; "lua" runs zero-IPC 15 Hz pure-Lua int8 RK inference in-client; Ancient Guardian stays on 8767).'),
+  combat_backend: z.enum(['lua', 'rl']).optional()
+    .describe('Combat backend for survival encounters ("lua" [default] runs zero-IPC 15 Hz pure-Lua int8 RK inference in-client; "rl" routes general combat through HTTP serve.py on 127.0.0.1:8769; Ancient Guardian stays on 8767).'),
   standing_orders: z.strictObject(Object.fromEntries(products.map(product => [product, limit.optional()])))
     .describe(`Nearby stock ceilings. Zero disables incidental collection. Unlimited keeps collecting while room permits. Defaults: ${JSON.stringify(defaultStandingOrders)}.`).optional(),
   sources: z.strictObject({ pighead: z.boolean().optional(), pighouse: z.boolean().optional(),
@@ -187,13 +187,13 @@ export function createMcp(bridge) {
     source: z.enum(['human', 'bot']).default('human'),
     hz: z.number().int().min(5).max(30).default(20),
   }, args => bridge.setDemoRecord(args));
-  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (separate from combat.lua). Posts client-visible arena frames to the loopback Python policy server (127.0.0.1:<port>/act) at hz (default 10 Hz) and executes returned (move_17, verb_18) purely through native SendRPCToServer calls.', {
+  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (Ancient Guardian specialist). Posts client-visible arena frames to the loopback Python policy server (127.0.0.1:<port>/act) at hz (default 10 Hz) and executes returned (move_17, verb_18) purely through native SendRPCToServer calls.', {
     active: z.boolean(),
     port: z.number().int().min(1024).max(65535).default(8767),
     hz: z.number().int().min(5).max(20).default(10),
     expected_session: z.string().min(1).max(128).optional(),
   }, args => bridge.setRlPolicy(args));
-  register('dst_combat_mode', 'Configure or engage the unified general RL combat module (combat_rl combat_v2: HTTP "rl" on 127.0.0.1:8769 or in-client zero-IPC 15 Hz pure-Lua "lua", separate from AG specialist dst_rl_policy on 8767 and legacy combat.lua). Supports goal-conditioned modes (engage_target, clear_hostiles, defend_only, evade_and_escape), abstract equipment/crafting, in-combat loot pickup policies (loot_mode, want_loot_urgent, want_loot_optional), max_hits_abort, switching combat_backend ("rl" | "lua" | "legacy"), and arming the thin client-side ambush trigger with structured handoff receipts.', {
+  register('dst_combat_mode', 'Configure or engage the unified general RL combat module (combat_rl combat_v2: default zero-IPC 15 Hz pure-Lua "lua" or HTTP "rl" on 127.0.0.1:8769, separate from AG specialist dst_rl_policy on 8767). Supports goal-conditioned modes (engage_target, clear_hostiles, defend_only, evade_and_escape), abstract equipment/crafting, in-combat loot pickup policies (loot_mode, want_loot_urgent, want_loot_optional), max_hits_abort, switching combat_backend ("lua" | "rl"), and arming the thin client-side ambush trigger with structured handoff receipts.', {
     active: z.boolean(),
     mode: z.enum(['engage_target', 'clear_hostiles', 'defend_only', 'evade_and_escape']).optional(),
     target_ids: z.array(entity).max(16).optional(),
@@ -210,7 +210,7 @@ export function createMcp(bridge) {
     want_loot_optional: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(32).optional(),
     max_hits_abort: z.number().int().min(1).max(100).nullable().optional(),
     timeout_seconds: z.number().int().min(5).max(600).optional(),
-    combat_backend: z.enum(['rl', 'lua', 'legacy']).optional(),
+    combat_backend: z.enum(['lua', 'rl']).optional(),
     ambush_armed: z.boolean().optional(),
     port: z.number().int().min(1024).max(65535).default(8769),
     hz: z.number().int().min(5).max(20).optional(),
@@ -298,10 +298,9 @@ export function createMcp(bridge) {
   register('dst_feed_beefalo', 'Offer one carried cut grass to a nearby observed Beefalo through the native action. Requires the grass count to fall by one. Check the animal’s movement separately before attempting to separate it from the herd.', {
     target_id: entity, item_id: entity,
   }, args => bridge.command('feed_beefalo', args));
-  register('dst_attack', 'Engage an observed attackable target, including sanity shadows and clockworks. A surfaced mole accepts an empty-hand or lantern strike. Supports legacy (combat.lua), rl (HTTP combat_rl on 127.0.0.1:8769), and lua (15 Hz zero-IPC in-client int8 RK runtime) backends; Ancient Guardian stays on specialist port 8767. Explicit stop and manual input revoke control. A kill needs an observed death.', {
+  register('dst_attack', 'Engage an observed attackable target, including sanity shadows and clockworks. A surfaced mole accepts an empty-hand or lantern strike. Uses the default 15 Hz zero-IPC in-client int8 RK runtime ("lua") or HTTP combat_rl ("rl" on 127.0.0.1:8769); Ancient Guardian stays on specialist port 8767. Explicit stop and manual input revoke control. A kill needs an observed death.', {
     target_id: entity,
-    trial_recovery: z.enum(['natural', 'step', 'swap']).optional().describe('Controlled combat comparison using ordinary client inputs after a confirmed hit.'),
-    backend: z.enum(['auto', 'rl', 'lua', 'legacy']).optional().describe('Combat backend override. Default "auto" uses active dst_combat_mode backend (legacy by default).'),
+    backend: z.enum(['auto', 'lua', 'rl']).optional().describe('Combat backend override. Default "auto" uses active dst_combat_mode backend ("lua" by default).'),
     port: z.number().int().min(1024).max(65535).optional().describe('Optional loopback RL combat server port (default 8769).'),
     hz: z.number().int().min(5).max(20).optional().describe('Optional policy tick rate override (default 15 for lua, 10 for rl).'),
     allow_heal: z.boolean().optional(),

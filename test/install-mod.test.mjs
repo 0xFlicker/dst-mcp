@@ -18,15 +18,19 @@ async function fixture(t, platform) {
   const mods = join(contents, 'mods');
   const destination = join(mods, 'dst_mcp');
   const settingsPath = join(mods, 'modsettings.lua');
-  for (const path of [join(sourceDir, 'scripts'), join(contents, 'data', 'databundles'), destination, join(mods, 'unrelated')]) {
+  for (const path of [join(sourceDir, 'scripts', 'dst_mcp'), join(contents, 'data', 'databundles'), join(destination, 'scripts', 'dst_mcp'), join(mods, 'unrelated')]) {
     await mkdir(path, { recursive: true });
   }
   await writeFile(join(sourceDir, 'modinfo.lua'), 'client_only_mod = true\n');
   await writeFile(join(sourceDir, 'modmain.lua'), 'print("initial")\n');
   await writeFile(join(sourceDir, 'scripts', 'helper.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'control.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_lua_runtime.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_lua_weights.lua'), 'return {}\n');
   await writeFile(join(contents, 'data', 'databundles', 'scripts.zip'), 'fixture');
   await writeFile(settingsPath, originalSettings);
   await writeFile(join(destination, 'obsolete.lua'), 'old mod file');
+  await writeFile(join(destination, 'scripts', 'dst_mcp', 'combat.lua'), 'retired legacy combat.lua');
   await writeFile(join(mods, 'unrelated', 'keep.txt'), 'unrelated content');
   return { root, sourceDir, gameDir, contentsDir: contents, mods, destination, settingsPath, platform };
 }
@@ -39,7 +43,14 @@ for (const platform of ['win32', 'darwin']) {
     await installMod(f);
     assert.ok((await lstat(f.destination)).isDirectory());
     assert.ok((await lstat(join(f.destination, 'scripts'))).isDirectory());
-    for (const relative of ['modmain.lua', 'modinfo.lua', join('scripts', 'helper.lua')]) {
+    for (const relative of [
+      'modmain.lua',
+      'modinfo.lua',
+      join('scripts', 'helper.lua'),
+      join('scripts', 'dst_mcp', 'control.lua'),
+      join('scripts', 'dst_mcp', 'combat_lua_runtime.lua'),
+      join('scripts', 'dst_mcp', 'combat_lua_weights.lua'),
+    ]) {
       const installed = join(f.destination, relative);
       const info = await lstat(installed);
       assert.equal(info.isSymbolicLink(), platform === 'darwin');
@@ -47,6 +58,7 @@ for (const platform of ['win32', 'darwin']) {
       if (platform === 'darwin') assert.equal(await realpath(installed), await realpath(join(f.sourceDir, relative)));
       assert.equal(await readFile(installed, 'utf8'), await readFile(join(f.sourceDir, relative), 'utf8'));
     }
+    await assert.rejects(lstat(join(f.destination, 'scripts', 'dst_mcp', 'combat.lua')), { code: 'ENOENT' });
     assert.deepEqual((await readdir(f.destination)).sort(), ['modinfo.lua', 'modmain.lua', 'scripts']);
     const settings = await readFile(f.settingsPath, 'utf8');
     assert.ok(settings.startsWith(originalSettings));

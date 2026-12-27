@@ -172,7 +172,7 @@ export class ObservedBeefaloPair {
   }
 }
 
-export function scoreHerdSplit(scenario, pair, server, { backend = 'legacy' } = {}) {
+export function scoreHerdSplit(scenario, pair, server, { backend = 'lua' } = {}) {
   const ids = new Set(pair?.client_ids ?? []), rows = pair?.events ?? [];
   const measured = server?.herd;
   const nightTrial = scenario === 'beefalo_pair_dusk';

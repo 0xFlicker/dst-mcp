@@ -64,7 +64,7 @@ export class SurvivalTasks {
     if (this.active || this.bridge.active || this.bridge.pendingStop) throw new Error('Another action or task is active. Wait or use dst_stop first.');
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
     if (!playId) this.bridge.validateMobTargets(orders.mob_policy);
-    const combatBackend = orders.combat_backend ?? this.bridge.combatMode?.backend ?? 'legacy';
+    const combatBackend = orders.combat_backend ?? this.bridge.combatMode?.backend ?? 'lua';
     const isNeural = combatBackend === 'rl' || combatBackend === 'lua';
     const taskOrders = isNeural ? { ...orders, combat_backend: combatBackend } : orders;
     const job = {
@@ -291,7 +291,7 @@ export class SurvivalTasks {
     }
     const useRl = job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua';
     const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !isIdleFrog(threat) && !passageMobs.has(threat.prefab) && !manageableMobs.has(threat.prefab)
-      && !(useRl && rlManageableMobs.has(threat.prefab))
+      && !(useRl && rlManageableMobs.has(threat.prefab) && threat.attackable === true && threat.target_id != null)
       && !(caveScout && isRuinsThreat(threat))
       && !(job.goal.type === 'hunt' && ['tallbird', 'beefalo'].includes(threat.prefab))
       && !(job.plan?.combat_target != null && String(threat.target_id) === String(job.plan.combat_target))) };

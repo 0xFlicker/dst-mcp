@@ -458,7 +458,7 @@ function danger(observation, { retreat = false, hunt = false, combatTarget, cave
   if (observation.lifecycle === 'ghost' || (Number.isFinite(health?.current) && health.current <= 0)) return 'The player must be alive.';
   if (retreat || observation.local_control?.passage) return null;
   const threat = actionableThreats(observation).find(entity => !isIdleFrog(entity) && !passageMobs.has(entity.prefab) && !manageableMobs.has(entity.prefab)
-    && !(rlCombat && isRlManageableMob(entity))
+    && !(rlCombat && isRlManageableMob(entity) && entity.attackable === true && entity.target_id != null)
     && !(caveScout && isRuinsThreat(entity)) && (combatTarget == null || String(entity.target_id) !== String(combatTarget))
     && !(hunt && meatPrey.has(entity.prefab))
     && Number.isFinite(entity.distance) && entity.distance <= 8);

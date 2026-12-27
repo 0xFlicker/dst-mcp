@@ -31,40 +31,11 @@ function installedLuaWeightsPath() {
   }
 }
 
-export async function buildIdentity({ combatLuaPath = join(projectRoot, 'mod/scripts/dst_mcp/combat.lua') } = {}) {
-  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/control.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
+export async function buildIdentity() {
+  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/control.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/combat_lua_weights.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
     'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
   const entries = files.map(file => [file, join(projectRoot, file)]);
-  let hasLegacyCombat = false;
-  if (combatLuaPath) {
-    try {
-      const info = await stat(combatLuaPath);
-      if (info.isFile()) {
-        entries.push(['mod/scripts/dst_mcp/combat.lua', combatLuaPath]);
-        hasLegacyCombat = true;
-      }
-    } catch {}
-  }
-  const optionalWeights = 'mod/scripts/dst_mcp/combat_lua_weights.lua';
-  let addedWeights = false;
-  try {
-    const info = await stat(join(projectRoot, optionalWeights));
-    if (info.isFile()) {
-      entries.push([optionalWeights, join(projectRoot, optionalWeights)]);
-      addedWeights = true;
-    }
-  } catch {}
-  if (!addedWeights) {
-    const instPath = installedLuaWeightsPath();
-    if (instPath) {
-      try {
-        const info = await stat(instPath);
-        if (info.isFile()) entries.push(['installed:dst_mcp/scripts/dst_mcp/combat_lua_weights.lua', instPath]);
-      } catch {}
-    }
-  }
   const hashes = Object.fromEntries(await Promise.all(entries.map(async ([label, absPath]) => [label, createHash('sha256').update(await readFile(absPath)).digest('hex')])));
-  if (!hasLegacyCombat) hashes['mod/scripts/dst_mcp/combat.lua'] = null;
   return { sha256: createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), files: hashes };
 }
 
@@ -291,7 +262,7 @@ export function houseTrialCommand(observation, demolished) {
   return { name: 'dst_attack', args: { target_id: String(target.target_id) } };
 }
 
-export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair, armor = 'armorwood', rlReceipt = null, backend = rlReceipt ? 'rl' : 'legacy' }) {
+export function scoreAttempt({ scenario, server, final, actionResults, timedOut, observedDeaths = [], pair, armor = 'armorwood', rlReceipt = null, backend = 'lua' }) {
   const wanted = scenarios[scenario].length, maxHits = scenario === 'long_wave_gauntlet' ? 3 : wanted > 1 ? 2 : 1;
   const health = final?.player?.health?.current ?? null;
   const armorSlot = armor === 'footballhat' ? final?.inventory?.equipped?.head : final?.inventory?.equipped?.body;
@@ -409,11 +380,11 @@ export function detectTrialInterruption({ state, expectedSession, action, ownerI
   return null;
 }
 
-export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false, recovery, weapon, armor = 'armorwood', backend = 'legacy', policyPort = 8769, recording, variantIndex = 0 }) {
-  if (recovery && backend !== 'legacy') throw new Error('Trial recovery modes are only supported with --backend legacy.');
+export async function runTrialSeries(trial, { scenario, attempts, continueAfterFailure = false, weapon, armor = 'armorwood', backend = 'lua', policyPort = 8769, recording, variantIndex = 0 }) {
+  if (!['lua', 'rl'].includes(backend)) throw new Error('Combat backend must be lua or rl (legacy combat.lua retired in 0.23.0).');
   let consecutive = 0, seriesBuild = null, lastResult = null;
   for (let i = 0; i < attempts; i += 1) {
-    const result = await trial.attempt(scenario, i + variantIndex, { recovery, weapon, armor, backend, policyPort, recording }); lastResult = result;
+    const result = await trial.attempt(scenario, i + variantIndex, { weapon, armor, backend, policyPort, recording }); lastResult = result;
     if (seriesBuild !== result.build.sha256) { consecutive = 0; seriesBuild = result.build.sha256; }
     consecutive = result.outcome === 'low_damage_win' ? consecutive + 1 : 0;
     // A takeover/disconnect ends this authorization. Shutdown may preserve the
@@ -548,7 +519,7 @@ export class CombatTrial {
     this.requireUninterrupted();
     let state = await this.ensureJoined({ fresh: !this.manifest.baseline });
     if (state.observation?.combat_rl?.active || state.observation?.combat_rl?.ambush_armed) {
-      await this.call('dst_combat_mode', { active: false, combat_backend: 'legacy', ambush_armed: false });
+      await this.call('dst_combat_mode', { active: false, ambush_armed: false });
     }
     if (state.active_action || state.active_task || state.active_play || state.observation?.combat_rl?.active) await this.action('dst_stop', {});
     if (!this.manifest.baseline) {
@@ -602,7 +573,7 @@ export class CombatTrial {
     if (isNeuralRound && state.observation?.combat_rl == null) {
       throw new Error('Combat RL telemetry is missing before restore; refusing live rollback.');
     }
-    const hadCombatRl = Boolean(state.observation.combat_rl?.active || state.observation.combat_rl?.ambush_armed || state.observation.combat_rl?.backend === 'rl' || state.observation.combat_rl?.backend === 'lua');
+    const hadCombatRl = Boolean(state.observation.combat_rl?.active || state.observation.combat_rl?.ambush_armed);
     if (hadCombatRl) {
       const ownedActId = state.observation.combat_rl?.activation_id;
       const scopedActId = ownedActId && (this.roundOwnerIds ?? []).includes(ownedActId)
@@ -612,7 +583,7 @@ export class CombatTrial {
         if (!this.roundDisarmedRlIds.includes(scopedActId)) this.roundDisarmedRlIds.push(scopedActId);
       }
       await this.call('dst_combat_mode', {
-        active: false, combat_backend: 'legacy', ambush_armed: false,
+        active: false, ambush_armed: false,
         ...(scopedActId ? { expected_activation_id: scopedActId } : {}),
         ...(this.roundSession ? { expected_session: this.roundSession } : {}),
       });
@@ -754,12 +725,11 @@ export class CombatTrial {
     }
     return result;
   }
-  async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : isEvadeScenario(scenario) ? 60_000 : Math.max(180_000, rlScenarioTimeoutSeconds(scenario) * 1000), recovery, weapon = 'axe', armor = 'armorwood', backend = 'legacy', policyPort = 8769, recording } = {}) {
+  async attempt(scenario, index, { timeoutMs = isBeefaloPair(scenario) ? 300_000 : isEvadeScenario(scenario) ? 60_000 : Math.max(180_000, rlScenarioTimeoutSeconds(scenario) * 1000), weapon = 'axe', armor = 'armorwood', backend = 'lua', policyPort = 8769, recording } = {}) {
     this.requireUninterrupted();
     if (!Object.hasOwn(scenarios, scenario)) throw new Error('Unknown combat scenario.');
-    if (!['legacy', 'rl', 'lua'].includes(backend)) throw new Error('Combat backend must be legacy, rl, or lua.');
-    const isNeural = backend === 'rl' || backend === 'lua';
-    if (recovery && isNeural) throw new Error('Trial recovery modes are only supported with --backend legacy.');
+    if (!['rl', 'lua'].includes(backend)) throw new Error('Combat backend must be lua or rl (legacy combat.lua retired in 0.23.0).');
+    const isNeural = true;
     if (!trialWeapons.includes(weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
     if (!trialArmors.includes(armor)) throw new Error('Trial armor must be armorwood or footballhat.');
     const initial = await this.observe();
@@ -819,7 +789,7 @@ export class CombatTrial {
     const disarmedRlIds = [];
     this.roundSession = initialSession; this.roundOwnerIds = ownerIds; this.roundBackend = backend; this.roundRlActivationId = null; this.roundDisarmedRlIds = disarmedRlIds;
     this.onProgress({ stage: 'round_start', round_id: roundId, scenario, variant, backend, weapon, armor });
-    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    await writeFile(join(roundDir, 'started.json'), JSON.stringify({ round_id: roundId, scenario, variant, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, recording_start: recordingStart, started_at: new Date(started).toISOString(), build, adapter: before.observation.adapter?.version, baseline: this.manifest.baseline }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     // Returned fixture identities and evaluator state never choose the actor's target.
     try {
       if (recording && (!recordingStart.outputActive || recordingStart.outputPaused)) throw new Error('Start an active DST OBS recording before the combat trial.');
@@ -835,7 +805,7 @@ export class CombatTrial {
         state = preSpawn;
       }
       await this.server.request({ op: 'trial_spawn', run_id: this.manifest.run_id, round_id: roundId, scenario, ...variant,
-        ...(recovery ? { comparison_weapon: weapon } : weapon !== 'axe' ? { weapon } : {}),
+        ...(weapon !== 'axe' ? { weapon } : {}),
         ...(armor !== 'armorwood' ? { armor } : {}) });
       fixtureReady = true;
       let lastPhase = '';
@@ -1106,7 +1076,7 @@ export class CombatTrial {
             if (next) {
               this.requireUninterrupted();
               try {
-                action = await this.call(next.name, recovery && next.name === 'dst_attack' ? { ...next.args, trial_recovery: recovery } : next.args);
+                action = await this.call(next.name, next.args);
                 ownerIds.push(action.owner_id ?? action.id);
               } catch (error) {
                 if (error.code !== 'native_control_busy') throw error;
@@ -1137,11 +1107,7 @@ export class CombatTrial {
             if (target) {
               missingSince = undefined;
               this.requireUninterrupted();
-              if (recovery && state.observation.inventory?.equipped?.hands?.prefab !== weapon) {
-                if (Date.now() - started > 5000) throw new Error('Comparison weapon did not replicate in Wilson’s hand.');
-                await sleep(100); continue;
-              }
-              action = await this.call('dst_attack', { target_id: String(target.target_id), ...(recovery ? { trial_recovery: recovery } : {}) });
+              action = await this.call('dst_attack', { target_id: String(target.target_id) });
               ownerIds.push(action.owner_id ?? action.id);
             } else if (actions.length) {
               // Shadows can briefly disappear while teleporting between attacks.
@@ -1169,7 +1135,7 @@ export class CombatTrial {
         if (!this.interruption) {
           if (rlActivationId && !disarmedRlIds.includes(rlActivationId)) disarmedRlIds.push(rlActivationId);
           await this.call('dst_combat_mode', {
-            active: false, combat_backend: 'legacy', ambush_armed: false,
+            active: false, ambush_armed: false,
             ...(rlActivationId ? { expected_activation_id: rlActivationId } : {}),
             expected_session: before.session,
           });
@@ -1221,7 +1187,7 @@ export class CombatTrial {
     const observedDeaths = pair ? pairEvidence.client_deaths.map(target_id => ({ target_id, prefab: 'beefalo' })) : [...visibleDeaths.values()];
     const score = scoreAttempt({ scenario, server: evaluated, final: state.observation, actionResults: actions, timedOut, observedDeaths, pair: pairEvidence, armor, rlReceipt, backend });
     if (failure && passedTrial(score.outcome)) score.outcome = 'failed';
-    const result = { round_id: roundId, scenario, variant, recovery, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, combat_rl_receipt: rlReceipt, recording_start: recordingStart,
+    const result = { round_id: roundId, scenario, variant, weapon, armor, backend, policy_port: backend === 'rl' ? policyPort : null, policy_health: policyHealth, combat_rl_receipt: rlReceipt, recording_start: recordingStart,
       recording_end: await recordingStatus(), started_at: new Date(started).toISOString(), finished_at: new Date().toISOString(),
       ...score, outcome: this.interruption ? 'interrupted' : score.outcome, interruption: this.interruption,
       failure, fixture_ready: fixtureReady, build, adapter: before.observation.adapter?.version, lag_compensation_off: before.observation.player.movement_prediction === false, actions, observed_deaths: observedDeaths, evaluator: evaluated,
@@ -1248,7 +1214,7 @@ async function main() {
     scenario: { type: 'string', default: 'spider' }, attempts: { type: 'string', default: '5' },
     bearing: { type: 'string', default: '0' }, distance: { type: 'string', default: '18' },
     recovery: { type: 'string' }, weapon: { type: 'string', default: 'axe' }, armor: { type: 'string', default: 'armorwood' },
-    backend: { type: 'string', default: 'legacy' }, 'policy-port': { type: 'string', default: '8769' },
+    backend: { type: 'string', default: 'lua' }, 'policy-port': { type: 'string', default: '8769' },
     'variant-index': { type: 'string', default: '0' },
     recording: { type: 'boolean', default: false },
     arena: { type: 'boolean', default: false },
@@ -1266,11 +1232,10 @@ async function main() {
   const attempts = Number(values.attempts);
   const variantIndex = Number(values['variant-index']);
   if (!Number.isInteger(variantIndex) || variantIndex < 0 || variantIndex >= variants.length) throw new Error('Choose a variant index from 0 through 4.');
-  if (values.recovery && (operation !== 'run' || !['natural', 'step', 'swap', 'matched'].includes(values.recovery))) throw new Error('Choose natural, step, swap or matched recovery for a combat run.');
+  if (values.recovery) throw new Error('--recovery modes belonged to retired legacy combat.lua.');
   if (!trialWeapons.includes(values.weapon)) throw new Error('Choose axe, spear or hambat for --weapon.');
   if (!trialArmors.includes(values.armor)) throw new Error('Choose armorwood or footballhat for --armor.');
-  if (!['legacy', 'rl', 'lua'].includes(values.backend)) throw new Error('Choose legacy, rl, or lua for --backend.');
-  if (values.recovery && values.backend !== 'legacy') throw new Error('--recovery modes are only supported with --backend legacy.');
+  if (!['lua', 'rl'].includes(values.backend)) throw new Error('Choose lua or rl for --backend (legacy combat.lua retired in 0.23.0).');
   const policyPort = Number(values['policy-port']);
   if (!Number.isInteger(policyPort) || policyPort < 1024 || policyPort > 65535) throw new Error('Choose a valid loopback port (1024–65535) for --policy-port.');
   const distance = Number(values.distance), bearing = Number(values.bearing);
@@ -1298,16 +1263,10 @@ async function main() {
     await trial.prepare({ arena: values.arena });
     if (operation === 'run') {
       const options = { scenario: values.scenario, attempts, continueAfterFailure: values['continue-after-failure'],
-        recovery: values.recovery, weapon: values.weapon, armor: values.armor, backend: values.backend, policyPort, recording: values.recording, variantIndex };
-      if (values.recovery === 'matched') {
-        const comparisons = await runRecoveryComparison(trial, options);
-        if (comparisons.some(result => result.failed || result.interruption)) process.exitCode = 2;
-        console.log(JSON.stringify({ stage: 'comparison_end', scenario: values.scenario, comparisons }));
-      } else {
-        const result = await runTrialSeries(trial, options);
-        if (result.failed || result.interruption) process.exitCode = 2;
-        console.log(JSON.stringify({ stage: 'series_end', scenario: values.scenario, ...result }));
-      }
+        weapon: values.weapon, armor: values.armor, backend: values.backend, policyPort, recording: values.recording, variantIndex };
+      const result = await runTrialSeries(trial, options);
+      if (result.failed || result.interruption) process.exitCode = 2;
+      console.log(JSON.stringify({ stage: 'series_end', scenario: values.scenario, ...result }));
     }
     if (operation === 'passage') {
       const result = await trial.passage(values.scenario, { distance, bearing });

@@ -52,8 +52,6 @@ function runLuaSandbox(jsonSource, script) {
   lua.lua_setglobal(L, to_luastring('MODMAIN_SOURCE'));
   lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')));
   lua.lua_setglobal(L, to_luastring('CONTROL_SOURCE'));
-  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')));
-  lua.lua_setglobal(L, to_luastring('COMBAT_SOURCE'));
   lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')));
   lua.lua_setglobal(L, to_luastring('COOKING_SOURCE'));
 
@@ -327,7 +325,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -337,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.22.6", "Expected adapter version 0.22.6")
+assert(last_exchange_obs.observation.adapter.version == "0.23.0", "Expected adapter version 0.23.0")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -388,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.22.6');
+  assert.equal(out.adapter_version, '0.23.0');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -904,7 +902,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -1280,7 +1278,7 @@ test('MCP dst_combat_mode, dst_attack routing, bridge deadline pause, and post-h
     const evade = await client.callTool({ name: 'dst_combat_mode', arguments: { active: true, mode: 'evade_and_escape', flee_bearing: 90, port: 8769, hz: 10, expected_session: 's1' } });
     assert.equal(evade.isError, undefined);
     assert.equal(evade.structuredContent.active, true);
-    assert.equal(evade.structuredContent.backend, 'rl');
+    assert.equal(evade.structuredContent.backend, 'lua');
     assert.equal(evade.structuredContent.has_flee_bearing, true);
     assert.ok(Math.abs(evade.structuredContent.flee_dz - 1) < 1e-6);
 
@@ -2056,7 +2054,7 @@ local G = {
 local modenv
 modenv = {
     GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
-    modimport = function(path) local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE; assert(load(src, "@" .. path, "t", modenv))() end,
+    modimport = function(path) local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE; assert(load(src, "@" .. path, "t", modenv))() end,
 }
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
@@ -2384,7 +2382,8 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
   });
   const stripped = bridge.setCombatMode({ active: true, mode: 'clear_hostiles', target_ids: ['1', '2'], combat_backend: 'rl' });
   assert.deepEqual(stripped.target_ids, [], 'P1-6: clear_hostiles must strip target_ids to []');
-  assert.throws(() => bridge.setCombatMode({ active: false, combat_backend: 'legacy', expected_activation_id: 'wrong-act-id' }), /refusing unscoped disarm/);
+  assert.throws(() => bridge.setCombatMode({ active: false, combat_backend: 'legacy' }), /Unsupported combat_backend: legacy/);
+  assert.throws(() => bridge.setCombatMode({ active: false, combat_backend: 'lua', expected_activation_id: 'wrong-act-id' }), /refusing unscoped disarm/);
   // Live catch regression: bridge auto-disarms combatMode when client reports last_receipt matching active activation_id!
   const exDone = bridge.exchange({
     session: 's-strip', seq: 2, lifecycle: 'in_game',
@@ -2396,7 +2395,7 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
     results: [],
   });
   assert.equal(exDone.combat_mode.active, false, 'Bridge must auto-disarm combatMode once matching activation_id receipt arrives');
-  const scopedOff = bridge.setCombatMode({ active: false, combat_backend: 'legacy', expected_activation_id: stripped.activation_id, expected_session: 's-strip' });
+  const scopedOff = bridge.setCombatMode({ active: false, combat_backend: 'lua', expected_activation_id: stripped.activation_id, expected_session: 's-strip' });
   assert.equal(scopedOff.active, false);
   assert.equal(scopedOff.disarm_activation_id, stripped.activation_id);
   bridge.disarmCombatMode('lifecycle_loss');
@@ -2458,8 +2457,8 @@ test('REV-6 harness regressions: P0-2 pair reacquisition/0-death, P0-4 takeover 
       manifest: { storage_root: root, run_id: 'rej', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
       server: dummyServer, client: dummyClient, onProgress: () => {}, checkPolicyHealth: okPolicy,
     });
-    await assert.rejects(rejectTrial.attempt('spider', 0, { backend: 'rl', recovery: 'matched' }), /legacy/);
-    await assert.rejects(runTrialSeries(rejectTrial, { scenario: 'spider', attempts: 1, backend: 'rl', recovery: 'natural' }), /legacy/);
+    await assert.rejects(rejectTrial.attempt('spider', 0, { backend: 'legacy' }), /retired/i);
+    await assert.rejects(runTrialSeries(rejectTrial, { scenario: 'spider', attempts: 1, backend: 'legacy' }), /retired/i);
 
     // P1-7: Failing /health check aborts BEFORE trial_spawn!
     const spawnOps = [];
@@ -3169,7 +3168,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -3656,7 +3655,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -3933,8 +3932,6 @@ print(json.dumps(meta))
       lua.lua_setglobal(L, to_luastring('MODMAIN_SOURCE'));
       lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')));
       lua.lua_setglobal(L, to_luastring('CONTROL_SOURCE'));
-      lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')));
-      lua.lua_setglobal(L, to_luastring('COMBAT_SOURCE'));
       lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')));
       lua.lua_setglobal(L, to_luastring('COOKING_SOURCE'));
       lua.lua_pushstring(L, to_luastring(runtimeSource));
@@ -4114,7 +4111,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -4332,7 +4329,7 @@ local G = {
     },
 }
 local modenv
-modenv = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end, modimport = function(p) assert(load(p:find("control") and CONTROL_SOURCE or p:find("combat") and COMBAT_SOURCE or COOKING_SOURCE, "@"..p, "t", modenv))() end}
+modenv = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end, modimport = function(p) assert(load(p:find("control") and CONTROL_SOURCE or COOKING_SOURCE, "@"..p, "t", modenv))() end}
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
 exchange_tick()
@@ -4554,7 +4551,7 @@ modenv = setmetatable({
             }
             return nil -- Build 768999 modimport discards return values!
         end
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }, {
@@ -4609,25 +4606,18 @@ exchange_tick()
 local failed_lua_receipt = last_exchange_obs.observation.combat_rl.last_receipt
 exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
 
--- C) P1-2: Explicit dst_attack(backend="legacy") while persistent backend="lua" MUST dispatch combat:update() (no stall!)
+-- C) Adapter 0.23.0: Explicit dst_attack(backend="legacy") fails fast cleanly (legacy combat.lua retired)
 spider_attacking = false
 exchange_tick()
 exchange_cb(jsonenv.encode_compliant({
     ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", owner_id = "leg-1", intent = "run"},
     command = {id = "leg-1", owner_id = "leg-1", verb = "attack", args = {target_id = "5001", backend = "legacy"}},
 }), true, 200)
-local atk_before_update = legacy_attack_calls
-clock = clock + 0.2
-if combat_update_fn then combat_update_fn() end
-local atk_after_update = legacy_attack_calls
 exchange_tick()
-local leg_enc = last_exchange_obs.observation.local_control and last_exchange_obs.observation.local_control.encounter
 local leg_results = last_exchange_obs.results
 local leg_err = last_exchange_obs.observation.last_error
--- Cancel legacy job cleanly
 exchange_cb(jsonenv.encode_compliant({
     ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
-    command = {id = "st-1", verb = "stop", args = {}},
 }), true, 200)
 
 -- D) P2 modimport fallback + P1-3 throwing step_frame + #295 P1 #2 throwing crl_build_receipt STILL stops encounter and cancels MCP job!
@@ -4661,10 +4651,6 @@ TEST_RESULT = jsonenv.encode_compliant({
     ambush_armed_after_fail = ambush_disarmed_snap.ambush_armed,
     ambush_armed_after_poll = ambush_after_poll_snap.ambush_armed,
     failed_lua_receipt = failed_lua_receipt,
-    atk_before_update = atk_before_update,
-    atk_after_update = atk_after_update,
-    leg_enc_active = leg_enc and leg_enc.active or false,
-    leg_enc_attempts = leg_enc and leg_enc.attempts or 0,
     leg_results = leg_results,
     leg_err = leg_err,
     after_throw_active = after_throw_obs.observation.combat_rl.active,
@@ -4682,8 +4668,8 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(luaOut.failed_lua_receipt.outcome, 'cancelled');
   assert.equal(luaOut.failed_lua_receipt.steps, 0, 'P1-4: failed Lua start receipt must reset prior encounter steps=0');
   assert.equal(luaOut.failed_lua_receipt.rtt.samples, 0, 'P1-4: failed Lua start receipt must reset prior encounter rtt.samples=0');
-  assert.equal(luaOut.leg_enc_active, true, `P1-2: dst_attack(backend="legacy") under persistent backend="lua" must activate combat.encounter (err=${luaOut.leg_err}, results=${JSON.stringify(luaOut.leg_results)})`);
-  assert.ok(luaOut.atk_after_update > 0 || luaOut.atk_before_update > 0 || luaOut.leg_enc_attempts > 0, `P1-2: dst_attack(backend="legacy") under persistent backend="lua" must run combat:update() and dispatch attacks (atk=${luaOut.atk_after_update}, attempts=${luaOut.leg_enc_attempts})`);
+  const legRes = (luaOut.leg_results ?? []).find(r => r.id === 'leg-1');
+  assert.ok(legRes && legRes.status === 'failed' && /retired/i.test(legRes.error ?? ''), `Adapter 0.23.0: dst_attack(backend="legacy") must fail fast after combat.lua retirement, got ${JSON.stringify(legRes)}`);
   assert.equal(luaOut.modimport_lua_ready, true, 'P2: Build 768999 modimport fallback setting DST_MCP_CombatLuaWeights (returning nil) must load cleanly');
   assert.equal(luaOut.after_throw_active, false, 'P1-3: throwing step_frame must terminate encounter immediately');
   assert.equal(luaOut.after_throw_receipt.outcome, 'cancelled');
@@ -4795,7 +4781,7 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.22.6' },
+      lifecycle: 'in_game', adapter: { version: '0.23.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -4951,7 +4937,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -5024,7 +5010,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.22.6' },
+      lifecycle: 'in_game', adapter: { version: '0.23.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5112,8 +5098,8 @@ TEST_RESULT = jsonenv.encode_compliant({
     await rm(rootTrial, { recursive: true, force: true });
   }
 
-  // C & D) control.lua extraction: standalone (WITHOUT combat.lua under strict.lua!) AND side-by-side neural transit!
-  const runControlHarness = (includeCombatLua) => runLuaSandbox(jsonSource, `
+  // C) control.lua infrastructure (post-cutover Adapter 0.23.0 under strict.lua!)
+  const runControlHarness = () => runLuaSandbox(jsonSource, `
 _G.loadstring = load
 local jsonenv = {_G = _G, require = require, module = function() end}
 assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
@@ -5263,11 +5249,7 @@ modenv = setmetatable({
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        if path:find("combat%.lua$") then
-            if not ${includeCombatLua ? 'true' : 'false'} then error("combat.lua not installed") end
-            assert(load(COMBAT_SOURCE, "@" .. path, "t", modenv))()
-            return nil -- Build 768999 modimport discards return values!
-        elseif path:find("control%.lua$") then
+        if path:find("control%.lua$") then
             assert(load(CONTROL_SOURCE, "@" .. path, "t", modenv))()
             return nil -- Build 768999 modimport discards return values!
         end
@@ -5360,9 +5342,9 @@ clock = clock + 0.1; update_fn()
 local after_world_obs = ex({control = {bridge_id = "b2", intent = "run", owner_id = "o4", keep_defense = true}}).observation.local_control
 G.TheWorld = cur_world
 
--- 8) Standalone legacy dst_attack fails fast when combat.lua is absent
+-- 8) Legacy dst_attack fails fast cleanly after combat.lua retirement
 local legacy_err = nil
-if not ${includeCombatLua ? 'true' : 'false'} then
+do
     local atk_req = ex({
         control = {bridge_id = "b2", intent = "run", owner_id = "o5", keep_defense = false},
         command = {id = "cmd-legacy-atk", verb = "attack", owner_id = "o5", args = {target_id = "7778", backend = "legacy"}},
@@ -5395,10 +5377,10 @@ TEST_RESULT = jsonenv.encode_compliant({
 })
 `);
 
-  // C) Standalone control.lua WITHOUT combat.lua (post-cutover readiness!)
-  const solo = runControlHarness(false);
-  assert.equal(solo.boot_backend, 'lua', 'Without combat.lua, modmain must default combat_rl.backend to "lua"');
-  assert.equal(solo.boot_hz, 15, 'Without combat.lua, modmain must default combat_rl.hz to 15');
+  // C) Standalone control.lua (Adapter 0.23.0 post-cutover)
+  const solo = runControlHarness();
+  assert.equal(solo.boot_backend, 'lua', 'Adapter 0.23.0: modmain must default combat_rl.backend to "lua"');
+  assert.equal(solo.boot_hz, 15, 'Adapter 0.23.0: modmain must default combat_rl.hz to 15');
   assert.equal(solo.owner_after_claim, 'o1');
   assert.equal(solo.paused, true, 'control.lua must pause on non-HUD screen');
   assert.equal(solo.resumed, false, 'control.lua must resume cleanly on HUD');
@@ -5415,37 +5397,20 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(solo.owner_after_manual ?? null, null);
   assert.equal(solo.owner_after_death ?? null, null, 'Player death (hp=0) must disarm local_control');
   assert.equal(solo.owner_after_world ?? null, null, 'World change must disarm local_control');
-  assert.match(solo.legacy_err ?? '', /Legacy combat\.lua is not installed/i, 'Legacy dst_attack must fail fast without combat.lua');
-
-  // D) Side-by-side control.lua + combat.lua in neural mode
-  const both = runControlHarness(true);
-  assert.equal(both.boot_backend, 'legacy', 'With combat.lua installed, default backend stays "legacy" until post-cutover');
-  assert.equal(both.debris_active, true, 'Side-by-side neural transit must run control.lua floor_escape on cave warningshadow');
-  assert.equal(both.debris_dodged, true);
-  assert.equal(both.debris_cleared, true);
-  assert.equal(both.orphaned_during, true, 'Side-by-side bridge restart during active combat_rl must preserve encounter cleanly');
-  assert.equal(both.crl_still_active, true);
-  assert.equal(both.restart_emitted_stop, false);
-  assert.equal(both.orphaned_after, false);
-  assert.equal(both.owner_after_reclaim, 'o2');
+  assert.match(solo.legacy_err ?? '', /Legacy combat\.lua has been retired/i, 'Legacy dst_attack must fail fast cleanly');
 });
 
-test('Adapter 0.22.6 (#357/#358) P1-1..P1-4 regressions: 36u exclusions, UI pause & world-change cancel for combat_rl, side-by-side owner hijack guard, and optional combat.lua buildIdentity + mole routing', async t => {
+test('Adapter 0.22.6+ / 0.23.0 P1-1..P1-4 regressions: 36u exclusions, UI pause & world-change cancel for combat_rl, owner hijack guard, and committed combat_lua_weights buildIdentity + mole routing', async t => {
   const jsonSource = loadInstalledJson(t);
   if (!jsonSource) return;
 
-  // P1-4a: buildIdentity handles missing combat.lua (post-cutover) cleanly with null hash, and hashes it when present
-  const rootId = await mkdtemp(join(tmpdir(), 'dst-0226-id-'));
-  try {
-    const withCombat = await buildIdentity();
-    assert.match(withCombat.files['mod/scripts/dst_mcp/combat.lua'], /^[a-f0-9]{64}$/);
-    const withoutCombat = await buildIdentity({ combatLuaPath: join(rootId, 'missing-combat.lua') });
-    assert.equal(withoutCombat.files['mod/scripts/dst_mcp/combat.lua'], null, 'P1-4: buildIdentity must record null when combat.lua is removed');
-    assert.match(withoutCombat.sha256, /^[a-f0-9]{64}$/);
-    assert.match(withoutCombat.files['mod/scripts/dst_mcp/control.lua'], /^[a-f0-9]{64}$/);
-  } finally {
-    await rm(rootId, { recursive: true, force: true });
-  }
+  // P1-4a: buildIdentity hashes committed control.lua + combat_lua_runtime.lua + combat_lua_weights.lua (no retired combat.lua)
+  const idInfo = await buildIdentity();
+  assert.match(idInfo.sha256, /^[a-f0-9]{64}$/);
+  assert.match(idInfo.files['mod/scripts/dst_mcp/control.lua'], /^[a-f0-9]{64}$/);
+  assert.match(idInfo.files['mod/scripts/dst_mcp/combat_lua_runtime.lua'], /^[a-f0-9]{64}$/);
+  assert.match(idInfo.files['mod/scripts/dst_mcp/combat_lua_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.equal(Object.hasOwn(idInfo.files, 'mod/scripts/dst_mcp/combat.lua'), false);
 
   // P1-1: 36u clear_hostiles fallback excludes harmless sanity shadows, hostile-tagged structures/hives, and mob_policy ignored mobs
   const p11 = runLuaSandbox(jsonSource, `
@@ -5547,7 +5512,7 @@ local modenv
 modenv = {
     GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -5589,8 +5554,8 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(p11.decoys_reason, 'hostiles_cleared');
   assert.equal(p11.real_shadow_active, true, 'P1-1: genuinely hostile sanity shadow at 34u must keep clear_hostiles active');
 
-  // P1-2, P1-3, P1-4b: UI pause/extend, world-change & left_world cancel, manual takeover revoke order, side-by-side owner hijack guard, and mole routing without combat.lua
-  const runP123 = (includeCombatLua) => runLuaSandbox(jsonSource, `
+  // P1-2, P1-3, P1-4b: UI pause/extend, world-change & left_world cancel, manual takeover revoke order, owner hijack guard, and mole routing (Adapter 0.23.0)
+  const runP123 = () => runLuaSandbox(jsonSource, `
 _G.loadstring = load
 local jsonenv = {_G = _G, require = require, module = function() end}
 assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
@@ -5684,11 +5649,7 @@ local modenv
 modenv = {
     GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        if path:find("combat%.lua$") then
-            if not ${includeCombatLua ? 'true' : 'false'} then error("combat.lua missing") end
-            assert(load(COMBAT_SOURCE, "@" .. path, "t", modenv))()
-            return nil
-        elseif path:find("control%.lua$") then
+        if path:find("control%.lua$") then
             assert(load(CONTROL_SOURCE, "@" .. path, "t", modenv))()
             return nil
         end
@@ -5767,9 +5728,9 @@ local lw_obs = ex({control = {bridge_id = "b1", intent = "run", owner_id = "o-lw
 local lw_active = lw_obs.combat_rl.active
 local lw_reason = lw_obs.combat_rl.last_receipt and lw_obs.combat_rl.last_receipt.handoff_reason
 
--- 6) P1-4b: mole target routes cleanly to combat_rl even without combat.lua!
+-- 6) P1-4b: mole target routes cleanly to combat_rl!
 local mole_active = nil
-if not ${includeCombatLua ? 'true' : 'false'} then
+do
     local mole_req = ex({
         control = {bridge_id = "b1", intent = "run", owner_id = "o-mole", keep_defense = false},
         command = {id = "cmd-mole", verb = "attack", owner_id = "o-mole", args = {target_id = "7779", backend = "rl"}},
@@ -5793,22 +5754,17 @@ TEST_RESULT = jsonenv.encode_compliant({
 })
 `);
 
-  for (const includeCombatLua of [false, true]) {
-    const out = runP123(includeCombatLua);
-    const label = includeCombatLua ? 'side-by-side' : 'standalone';
-    assert.equal(out.calls_while_paused, 0, `P1-2 (${label}): combat_rl_tick must skip inference while UI is paused`);
-    assert.equal(out.active_after_extended_timeout, true, `P1-2 (${label}): UI resume must extend combat_rl.started_at so encounter does not time out`);
-    assert.equal(out.resumed_calls, 1, `P1-2 (${label}): combat_rl_tick must resume cleanly after UI unpauses`);
-    assert.equal(out.owner_after_hijack, 'o1', `P1-3 (${label}): second owner must NOT hijack combat.owner_id during active combat_rl`);
-    assert.equal(out.crl_after_world, false, `P1-2 (${label}): world change must stop active combat_rl`);
-    assert.equal(out.ambush_after_world, false, `P1-2 (${label}): world change must disarm combat_rl.ambush_armed`);
-    assert.equal(out.mt_cmd_results, 1, `P1-2 (${label}): manual takeover must emit exactly 1 job receipt (no double-finish)`);
-    assert.ok(typeof out.mt_revoked_act === 'string' && out.mt_revoked_act.length > 0, `P1-2 (${label}): manual takeover must record combat_rl.revoked_activation_id`);
-    assert.equal(out.mt_revoked_owner, 'o-mt', `P1-2 (${label}): manual takeover must record local_control.revoked_owner_id`);
-    assert.equal(out.lw_active, false, `P1-2 (${label}): non-in_game lifecycle in crl_task must cancel combat_rl`);
-    assert.equal(out.lw_reason, 'left_world');
-    if (!includeCombatLua) {
-      assert.equal(out.mole_active, true, 'P1-4: mole dst_attack must route cleanly to combat_rl without combat.lua');
-    }
-  }
+  const out = runP123();
+  assert.equal(out.calls_while_paused, 0, 'P1-2: combat_rl_tick must skip inference while UI is paused');
+  assert.equal(out.active_after_extended_timeout, true, 'P1-2: UI resume must extend combat_rl.started_at so encounter does not time out');
+  assert.equal(out.resumed_calls, 1, 'P1-2: combat_rl_tick must resume cleanly after UI unpauses');
+  assert.equal(out.owner_after_hijack, 'o1', 'P1-3: second owner must NOT hijack combat.owner_id during active combat_rl');
+  assert.equal(out.crl_after_world, false, 'P1-2: world change must stop active combat_rl');
+  assert.equal(out.ambush_after_world, false, 'P1-2: world change must disarm combat_rl.ambush_armed');
+  assert.equal(out.mt_cmd_results, 1, 'P1-2: manual takeover must emit exactly 1 job receipt (no double-finish)');
+  assert.ok(typeof out.mt_revoked_act === 'string' && out.mt_revoked_act.length > 0, 'P1-2: manual takeover must record combat_rl.revoked_activation_id');
+  assert.equal(out.mt_revoked_owner, 'o-mt', 'P1-2: manual takeover must record local_control.revoked_owner_id');
+  assert.equal(out.lw_active, false, 'P1-2: non-in_game lifecycle in crl_task must cancel combat_rl');
+  assert.equal(out.lw_reason, 'left_world');
+  assert.equal(out.mole_active, true, 'P1-4: mole dst_attack must route cleanly to combat_rl');
 });

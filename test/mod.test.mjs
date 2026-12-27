@@ -46,7 +46,6 @@ function runHarness(t, additionalHarness) {
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['DST_MOD_INFO', readFileSync(join(project, 'mod/modinfo.lua'), 'utf8')],
       ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
-      ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));
@@ -78,10 +77,6 @@ function runHarness(t, additionalHarness) {
 
 test('the native cookpot verifies four deposited ingredients, one Cook request, and the harvested meatballs', t => {
   runHarness(t, 'test/mod-cooking.lua');
-});
-
-test('client-visible shadow and clockwork cues drive approach, dodge, counter and reacquisition', t => {
-  runHarness(t, 'test/mod-ruins-combat.lua');
 });
 
 test('mod starts in a restricted Lua environment and emits valid external JSON', t => {
@@ -118,7 +113,7 @@ test('survival commands require replicated outcomes and preserve cancellation an
   const freshLookout = observeNavigation(restoreNavigation(savedLookout), reacquiredPrey.observation);
   assert.deepEqual(freshLookout.resources.map(target => target.target_id).sort(), ['2426', '2427']);
   assert.ok(freshLookout.resources.every(target => target.approach_reachable));
-  for (const id of ['equip-proof', 'eat-proof', 'craft-proof', 'skill-gold-proof', 'work-proof', 'structure-proof', 'kill-proof', 'frog-evasion', 'axe-spider-native', 'juicy-harvest', 'recover-backpack', 'butterfly-kill', 'wings-pickup', 'wings-healing', 'cancel-proof', 'inspect-independent-harvest']) {
+  for (const id of ['equip-proof', 'eat-proof', 'craft-proof', 'skill-gold-proof', 'work-proof', 'structure-proof', 'juicy-harvest', 'recover-backpack', 'butterfly-kill', 'wings-pickup', 'wings-healing', 'cancel-proof', 'inspect-independent-harvest']) {
     assert.ok(packets.some(packet => packet.results.some(result => result.id === id && result.status === 'succeeded')),
       `${id} must have a terminal success backed by simulated replica updates`);
   }

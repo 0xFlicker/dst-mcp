@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildIdentity, CombatTrial, detectTrialInterruption, houseTrialCommand, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyRuntimeBuild } from '../scripts/combat-trial.mjs';
+import { buildIdentity, CombatTrial, detectTrialInterruption, houseTrialCommand, readExpectedLuaWeightsSha256, runTrialSeries, scoreAttempt, selectObservedTarget, verifyLoadout, verifyRuntimeBuild } from '../scripts/combat-trial.mjs';
 import { computeRuntimeBuild } from '../src/runtime-build.mjs';
 import { ObservedBeefaloPair } from '../scripts/beefalo-pair.mjs';
 import { projectRoot } from '../scripts/paths.mjs';
@@ -239,9 +239,22 @@ test('arena recorder keeps native observations and status transitions once, incl
 test('trial evidence fingerprints actual controller and bridge source', async () => {
   const build = await buildIdentity();
   assert.match(build.sha256, /^[a-f0-9]{64}$/);
-  assert.match(build.files['mod/scripts/dst_mcp/combat.lua'], /^[a-f0-9]{64}$/);
+  assert.match(build.files['mod/scripts/dst_mcp/control.lua'], /^[a-f0-9]{64}$/);
+  assert.match(build.files['mod/scripts/dst_mcp/combat_lua_runtime.lua'], /^[a-f0-9]{64}$/);
+  assert.match(build.files['mod/scripts/dst_mcp/combat_lua_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.equal(Object.hasOwn(build.files, 'mod/scripts/dst_mcp/combat.lua'), false);
   assert.ok(Object.hasOwn(build.files, 'src/bridge.mjs'));
 });
+
+async function readyLuaInfo() {
+  const weights_sha256 = await readExpectedLuaWeightsSha256();
+  return {
+    ready: true, arch_variant: 'self_attn_gru', actor_params: 271135,
+    weights_sha256, policy_hz: 15, load_ms: 480,
+    obs_schema_version: 'combat_v2', obs_schema_hash: '0xe083e85c872fc41c',
+    engine_fingerprint: '0x6cb3fee76282b657',
+  };
+}
 
 test('fixture preparation failure is retained before any reset', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dst-combat-failure-'));
@@ -250,6 +263,7 @@ test('fixture preparation failure is retained before any reset', async () => {
     server.request = async ({ op }) => { throw new Error(`${op}: fixture rejected`); };
     const observation = observed();
     observation.adapter = { version: (await readFile(join(projectRoot, 'mod/modmain.lua'), 'utf8')).match(/local adapter_version = "([^"]+)"/)[1] };
+    observation.combat_rl = { active: false, backend: 'lua', lua: await readyLuaInfo() };
     const manifest = { run_id: 'run', storage_root: root, baseline: { player: verifyLoadout(observation) } };
     const trial = new CombatTrial({ manifest, server, client: {}, onProgress() {} });
     const runtime_build = await computeRuntimeBuild();
@@ -305,73 +319,46 @@ async function mockTrial(root, server) {
   const observation = observed();
   observation.adapter = { version: (await readFile(join(projectRoot, 'mod/modmain.lua'), 'utf8')).match(/local adapter_version = "([^"]+)"/)[1] };
   observation.mobs = [{ target_id: '123', prefab: 'spider', attackable: true, distance: 12 }];
+  observation.combat_rl = { active: false, backend: 'lua', lua: await readyLuaInfo() };
   const state = { session: 'same', connected: true, lifecycle: 'in_game', runtime_build: await computeRuntimeBuild(), observation };
   const trial = new CombatTrial({ manifest: { run_id: 'run', storage_root: root, baseline: { player: verifyLoadout(observation) } }, server, client: {}, onProgress() {} });
   trial.observe = async () => state;
   return { trial, state };
 }
 
-function herdTrace(phase = 'day') {
-  return [
-    {seq:1, at:1, event:'herd_disengage', target_id:'A', second_id:'B', world_phase:phase === 'night' ? 'dusk' : phase},
-    {seq:1.2, at:2, event:'herd_bait', target_id:'B', separated_id:'A', world_phase:phase, distance:6, herd_distance:9},
-    {seq:2, at:9, event:'herd_split', target_id:'B', separated_id:'A', evidence:'observed_deaggro_and_separation', world_phase:phase},
-    {seq:3, at:10, event:'attack_commit', target_id:'B'},
-    {seq:4, at:11, event:'herd_return', target_id:'B', trigger:'bait', world_phase:phase},
-    {seq:5, at:11.5, event:'swing_observed', target_id:'B'}
-  ];
-}
 function scoredHerd(phase = 'day') {
   return {kills:2, player_kills:2, hits:1, healing:0, player_dead:false,
     herd:{same_herd:true, both_chased:true, split_seen:true, hits_after_split:8, group_hits:0, group_hits_after_split:0,
       first_both_phase: phase === 'night' ? 'dusk' : phase, first_split_hit_phase:phase,
-      first_split_hit_target:'server-id', dusk_seen:phase === 'night', night_seen:phase === 'night'}};
+      first_split_hit_target:'server-id', first_split_hit_partner_distance: 36,
+      dusk_seen:phase === 'night', night_seen:phase === 'night'}};
 }
 const beef = (target_id, distance) => ({target_id, prefab:'beefalo', x:distance, z:0, attackable:true, distance});
 
-test('pair requires one bait or timely recovery, a witnessed swing and authoritative lone-pursuer damage in the requested phase', () => {
-  const pair = {client_ids:['A','B'], client_deaths:['A','B'], events:herdTrace('night')};
+test('pair requires safe physical separation and authoritative lone-pursuer damage in the requested phase', () => {
+  const pair = {client_ids:['A','B'], client_deaths:['A','B'], events:[]};
   const server = scoredHerd('night');
   const inputs = {scenario:'beefalo_pair_dusk', final:observed(), actionResults:[], timedOut:false, server, pair,
     observedDeaths:pair.client_deaths.map(target_id => ({target_id, prefab:'beefalo'}))};
   assert.equal(scoreAttempt(inputs).outcome, 'low_damage_win');
-  const bait = pair.events[1];
-  const earlyChase = [pair.events[0],bait,{seq:1.5,at:3,event:'attack_commit',target_id:'B'}];
-  const turned = scoreAttempt({...inputs, pair:{...pair, events:[...earlyChase,...pair.events.slice(2)]}});
-  assert.equal(turned.outcome, 'low_damage_win');
-  assert.deepEqual(turned.herd.bait, bait);
-  assert.equal(turned.herd.bait_to_split_s, 7);
-  assert.equal(turned.herd.attacks_before_turn, 1);
-  const lost = scoreAttempt({...inputs, pair:{...pair, events:earlyChase}});
-  assert.equal(lost.outcome, 'failed');
-  assert.deepEqual(lost.herd.bait, bait);
-  assert.equal(lost.herd.bait_to_split_s, null);
-  const rejoined = scoreAttempt({...inputs, pair:{...pair, events:[...earlyChase,{...pair.events[0],seq:2,at:8}]}});
-  assert.equal(rejoined.outcome, 'failed');
-  assert.deepEqual(rejoined.herd.first_bait, bait);
-  assert.equal(rejoined.herd.bait, null);
+  assert.equal(scoreAttempt(inputs).herd.first_split_hit_partner_distance, 36);
   for (const herd of [{first_both_phase:'night'}, {night_seen:false}, {first_split_hit_phase:'dusk'}, {same_herd:false},
-    {both_chased:false}, {group_hits:1}, {hits_after_split:0}, {split_seen:false}])
+    {both_chased:false}, {group_hits:1}, {group_hits_after_split:1}, {hits_after_split:0}, {split_seen:false},
+    {first_split_hit_partner_distance:30}, {first_split_hit_partner_distance:null}])
     assert.equal(scoreAttempt({...inputs, server:{...server, herd:{...server.herd, ...herd}}}).outcome, 'failed');
-  for (const events of [pair.events.slice(0,-1), pair.events.map(r => r.event === 'herd_return' ? {...r, target_id:'A'} : r),
-    pair.events.map(r => r.event === 'herd_split' ? {...r,evidence:'other_opponents_dead'} : r),
-    pair.events.filter(r => r.event !== 'herd_bait'),
-    [...pair.events.slice(0,4), {...pair.events[3],seq:3.5}, ...pair.events.slice(4)]])
-    assert.equal(scoreAttempt({...inputs, pair:{...pair, events}}).outcome, 'failed');
   assert.equal(scoreAttempt({...inputs, server:{...server, player_kills:1}}).outcome, 'failed');
   assert.equal(scoreAttempt({...inputs, pair:{...pair, client_deaths:['A','unrelated']}}).outcome, 'failed');
 });
 
 test('an observed stationary partner requires an independently damaging lone-target hit beyond the social alert radius', () => {
   const server = scoredHerd();
-  const pair = {client_ids:['A','B'], client_deaths:['A','B'], events:herdTrace().map(row => row.event === 'herd_split'
-    ? {...row,evidence:'observed_stationary_nonpursuit_and_separation'} : row)};
+  const pair = {client_ids:['A','B'], client_deaths:['A','B'], events:[]};
   const input = {scenario:'beefalo_pair', final:observed(), actionResults:[], observedDeaths:pair.client_deaths.map(
     target_id => ({target_id,prefab:'beefalo'})), pair, timedOut:false};
   const score = override => scoreAttempt({...input, server:{...server, herd:{...server.herd, first_split_hit_partner_distance:31, ...override}}}).outcome;
   assert.equal(score({}), 'low_damage_win');
   for (const override of [{first_split_hit_partner_distance:30}, {first_split_hit_partner_distance:null},
-    {first_split_hit_target:null}, {hits_after_split:0}, {group_hits:1}]) assert.equal(score(override), 'failed');
+    {hits_after_split:0}, {group_hits:1}]) assert.equal(score(override), 'failed');
 });
 
 test('second beefalo is reacquired by its client identity along witnessed ground with light for the return', () => {
@@ -423,113 +410,152 @@ test('night return recovers the work torch, crosses the dark gap carrying it, an
   assert.throws(() => pair.next(o), /outside usable combat light/);
 });
 
-test('a targeted action may kill the other pursuer and disengage, then a second action finishes both original beefalo', async () => {
+test('a neural combat_rl beefalo pair engagement kills both original beefalo across reacquisition', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dst-beefalo-pair-'));
   try {
     const server = new EventEmitter();
     server.request = async ({op}) => op === 'trial_score' ? scoredHerd() : {};
     const {trial, state} = await mockTrial(root, server);
     const o = state.observation;
-    o.mobs = [beef('A',4),beef('B',9)];
-    const dispatched = [];
-    trial.client.callTool = async ({name, arguments: args}) => {
-      if (name === 'dst_attack') {
-        dispatched.push(args.target_id);
-        return {structuredContent:{id:'attack-' + dispatched.length}};
+    let phase = 0;
+    const armedTargets = [];
+    trial.observe = async () => {
+      if (phase === 0) { o.mobs = []; }
+      else if (phase === 1) { o.mobs = [beef('A',4), beef('B',9)]; }
+      else if (phase === 2) {
+        o.mobs = [beef('A', 6)];
+        o.combat_rl = { ...o.combat_rl, active: false, last_receipt: { activation_id: 'act-1', outcome: 'cleared', handoff_reason: 'targets_eliminated', kills_observed: [{ target_id: 'B', prefab: 'beefalo' }], damage_taken: 0 } };
+      } else {
+        o.mobs = [];
+        o.combat_rl = { ...o.combat_rl, active: false, last_receipt: { activation_id: 'act-2', outcome: 'cleared', handoff_reason: 'targets_eliminated', kills_observed: [{ target_id: 'A', prefab: 'beefalo' }], damage_taken: 0 } };
       }
-      assert.equal(name, 'dst_action_status');
-      const first = args.id === 'attack-1';
-      o.local_control.trace = herdTrace();
-      return {structuredContent:{action:{id:args.id,status:first ? 'failed' : 'succeeded',
-        result:{killed:!first, outcome:first ? 'disengaged' : 'killed',
-          confirmed_kills:[{target_id:first ? 'B' : 'A',prefab:'beefalo'}]}}}};
+      if (phase === 0) phase = 1;
+      return state;
+    };
+    trial.client.callTool = async ({name, arguments: args}) => {
+      if (name === 'dst_combat_mode' && args.active) {
+        armedTargets.push(args.target_ids);
+        const actId = `act-${armedTargets.length}`;
+        phase = armedTargets.length + 1;
+        return {structuredContent: { active: true, activation_id: actId }};
+      }
+      return {structuredContent: { active: false }};
     };
     const result = await trial.attempt('beefalo_pair', 0, {timeoutMs:5000});
-    assert.deepEqual(dispatched, ['A','A']);
+    assert.deepEqual(armedTargets, [['A', 'B'], ['A']]);
     assert.equal(result.outcome, 'low_damage_win');
     assert.equal(result.client_confirmed_kills, 2);
-    assert.equal(result.herd.turn.target_id, 'B');
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-test('one action status poll supplies the current client observation, terminal receipt and ownership state', async () => {
+test('a default lua backend spider trial arms dst_combat_mode and completes on handoff receipt', async () => {
   const root=await mkdtemp(join(tmpdir(),'dst-combat-poll-'));
   try {
     const server=new EventEmitter();
     server.request=async ({op})=>op==='trial_score'?{hits:0,healing:0,player_kills:1,kills:1,player_dead:false}:{};
     const {trial,state}=await mockTrial(root,server);
-    state.observation.mobs=[{prefab:'spider',target_id:'one',distance:3,attackable:true}];
-    let observations=0;
-    trial.observe=async()=>{observations++;return state;};
-    trial.client.callTool=async ({name})=>{
-      if (name==='dst_attack') return {structuredContent:{id:'swing'}};
-      assert.equal(name,'dst_action_status');
-      const finalState={...state,observation:{...state.observation,mobs:[]}};
-      return {structuredContent:{state:finalState,action:{id:'swing',status:'succeeded',result:{
-        killed:true,confirmed_kills:[{prefab:'spider',target_id:'one'}]}}}};
+    let step = 0;
+    trial.observe=async()=>{
+      if (step === 0) state.observation.mobs = [];
+      else if (step === 1) state.observation.mobs = [{prefab:'spider',target_id:'one',distance:3,attackable:true}];
+      else {
+        state.observation.mobs = [];
+        state.observation.combat_rl = { ...state.observation.combat_rl, active: false, last_receipt: { activation_id: 'act-sp', outcome: 'cleared', handoff_reason: 'targets_eliminated', kills_observed: [{prefab:'spider',target_id:'one'}], damage_taken: 0 } };
+      }
+      if (step === 0) step = 1;
+      return state;
+    };
+    const armedCalls = [];
+    trial.client.callTool=async ({name, arguments: args})=>{
+      if (name==='dst_combat_mode' && args.active) {
+        armedCalls.push(args);
+        step = 2;
+        return {structuredContent:{active:true,activation_id:'act-sp'}};
+      }
+      return {structuredContent:{active:false}};
     };
     const result=await trial.attempt('spider',0,{timeoutMs:1500});
+    assert.equal(armedCalls.length, 1);
+    assert.equal(armedCalls[0].combat_backend, 'lua');
     assert.equal(result.outcome,'low_damage_win');
-    assert.equal(observations,2);
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-test('a disengagement with no kill records the real failure immediately', async () => {
+test('a neural beefalo pair handoff with no kill records the real failure immediately', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dst-pair-disengaged-'));
   try {
     const server = new EventEmitter();
     server.request = async ({op}) => op === 'trial_score' ? {...scoredHerd(),kills:0,player_kills:0} : {};
     const {trial, state} = await mockTrial(root, server);
-    state.observation.mobs = [beef('A',4),beef('B',9)];
-    trial.client.callTool = async ({name}) => name === 'dst_attack' ? {structuredContent:{id:'first'}} :
-      {structuredContent:{action:{id:'first',status:'succeeded',result:{outcome:'disengaged',confirmed_kills:[]}}}};
+    let step = 0;
+    trial.observe = async () => {
+      if (step === 0) state.observation.mobs = [];
+      else if (step === 1) state.observation.mobs = [beef('A',4),beef('B',9)];
+      else {
+        state.observation.mobs = [beef('A',4),beef('B',9)];
+        state.observation.combat_rl = { ...state.observation.combat_rl, active: false, last_receipt: { activation_id: 'act-fail', outcome: 'targets_lost', handoff_reason: 'targets_lost', kills_observed: [], damage_taken: 0 } };
+      }
+      if (step === 0) step = 1;
+      return state;
+    };
+    trial.client.callTool = async ({name, arguments: args}) => {
+      if (name === 'dst_combat_mode' && args.active) { step = 2; return {structuredContent:{active:true,activation_id:'act-fail'}}; }
+      return {structuredContent:{active:false}};
+    };
     const result = await trial.attempt('beefalo_pair', 0, {timeoutMs:2000});
     assert.equal(result.outcome, 'failed');
-    assert.match(result.failure, /disengaged without a confirmed beefalo kill/);
+    assert.equal(result.client_confirmed_kills, 0);
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-test('released house resident can take defensive ownership between observe and equip', async () => {
+test('frankenpig_house hammers the house, equips spear, and hands off to neural combat_rl', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dst-house-handoff-'));
   try {
+    let phase = 0, equips = 0, armed = 0;
     const server = new EventEmitter();
-    server.request = async ({op}) => op === 'trial_score' ? { house: {form: 'frankenpig', hammer_hits: 4, released: true,
-      house_loot: {pigskin: 2}, resident_loot: {monstermeat: 2, pigskin: 1}},
-      kills: 1, player_kills: 1, hits: 0, healing: 0, player_dead: false } : {};
+    server.request = async ({op}) => {
+      if (op === 'trial_spawn') { phase = 1; return {}; }
+      return op === 'trial_score' ? { house: {form: 'frankenpig', hammer_hits: 4, released: true,
+        house_loot: {pigskin: 2}, resident_loot: {monstermeat: 2, pigskin: 1}},
+        kills: 1, player_kills: 1, hits: 0, healing: 0, player_dead: false } : {};
+    };
     const {trial, state} = await mockTrial(root, server);
     const o = state.observation;
-    let observed = 0, ownerFrames = 0, equips = 0, defenseFrames = 0;
     trial.observe = async () => {
-      if (++observed > 1) {
-        o.inventory.equipped.hands.prefab = 'hammer';
-        o.inventory.items = [{prefab: 'spear', item_id: 'weapon'}];
+      if (phase === 0) { o.targets = []; o.mobs = []; }
+      else if (phase === 1) {
+        o.inventory.equipped.hands = { prefab: 'hammer', percent: 1 };
+        o.inventory.items = [{prefab: 'spear', item_id: 'weapon', percent: 1}];
         o.targets = [{prefab:'pighouse',action:'HAMMER',approach:{reachable:true},target_id:'house'}];
+        o.mobs = [];
+      } else if (phase === 2) {
+        o.targets = [];
         o.mobs = [{prefab:'pigman',frankenpig:true,attackable:true,distance:2,target_id:'resident'}];
+      } else if (phase === 3) {
+        o.inventory.equipped.hands = { prefab: 'spear', percent: 1 };
+        o.targets = [];
+        o.mobs = [{prefab:'pigman',frankenpig:true,attackable:true,distance:2,target_id:'resident'}];
+      } else {
+        o.targets = [];
+        o.mobs = [];
+        o.combat_rl = { ...o.combat_rl, active: false, last_receipt: { activation_id: 'act-fp', outcome: 'cleared', handoff_reason: 'targets_eliminated', kills_observed: [{target_id:'resident',prefab:'pigman',frankenpig:true}], damage_taken: 0 } };
       }
-      if (ownerFrames > 0) {
-        ownerFrames--;
-        o.local_control = {owner_id: 'work'};
-      } else if (equips) {
-        o.local_control = defenseFrames++ === 0 ? {owner_id:'work',encounter:{active:true,phase:'evade'}} :
-          {trace:[{seq:1,event:'death_observed',prefab:'pigman',frankenpig:true,target_id:'resident'}]};
-      } else o.local_control = {};
       return state;
     };
-    trial.client.callTool = async ({name}) => {
+    trial.client.callTool = async ({name, arguments: args}) => {
       if (name === 'dst_work') return {structuredContent:{id:'work'}};
       if (name === 'dst_action_status') {
-        ownerFrames = 2;
-        return {structuredContent:{action:{id:'work',status:'succeeded',result:{action:'HAMMER',depleted:true}}}};
+        if (args.id === 'work') { phase = 2; return {structuredContent:{action:{id:'work',status:'succeeded',result:{action:'HAMMER',depleted:true}}}}; }
+        phase = 3;
+        return {structuredContent:{action:{id:'eq-1',status:'succeeded',result:{equipped:'spear'}}}};
       }
-      if (name === 'dst_equip') {
-        assert.equal(ownerFrames, 0);
-        equips++;
-        return {isError:true, structuredContent:{error:'The client still owns an earlier encounter. Observe its safe completion or use dst_stop; it cannot be adopted.'}};
-      }
-      throw Error('Unneeded trial command ' + name);
+      if (name === 'dst_equip') { equips++; return {structuredContent:{id:'eq-1'}}; }
+      if (name === 'dst_combat_mode' && args.active) { armed++; phase = 4; return {structuredContent:{active:true,activation_id:'act-fp'}}; }
+      return {structuredContent:{active:false}};
     };
     const result = await trial.attempt('frankenpig_house', 0, {timeoutMs: 5000});
     assert.equal(equips, 1);
+    assert.equal(armed, 1);
     assert.equal(result.outcome, 'low_damage_win');
     assert.equal(result.client_confirmed_kills, 1);
   } finally { await rm(root, {recursive:true,force:true}); }
@@ -541,21 +567,21 @@ test('manual takeover is retained and latched before any live reset or later gam
     const server = new EventEmitter(), operations = [];
     server.request = async ({ op }) => { operations.push(op); return op === 'trial_score' ? { hits: 0, kills: 0, player_kills: 0, healing: 0, player_dead: false, elapsed: 0.1 } : {}; };
     const { trial, state } = await mockTrial(root, server);
-    const cancelled = { id: 'attack', owner_id: 'attack', status: 'cancelled', error: 'Manual mouse input took control', result: { outcome: 'cancelled' } };
     const calls = [];
-    trial.call = async name => {
+    trial.call = async (name, args) => {
       calls.push(name);
-      if (name === 'dst_attack') { state.observation.local_control = { revoked_status: 'cancelled', revoked_owner_id: 'attack', revoked_reason: cancelled.error }; return { id: 'attack', owner_id: 'attack' }; }
-      if (name === 'dst_action_status') return { action: cancelled };
-      throw new Error('Unexpected gameplay command');
+      if (name === 'dst_combat_mode' && args?.active) {
+        state.observation.combat_rl = { ...state.observation.combat_rl, active: false, revoked_activation_id: 'act-mt', revoked_reason: 'Manual mouse input took control' };
+        return { active: true, activation_id: 'act-mt' };
+      }
+      return { active: false };
     };
     const result = await trial.attempt('spider', 0);
     assert.equal(result.outcome, 'interrupted');
     assert.equal(result.interruption.kind, 'control_cancelled');
-    assert.equal(result.interruption.source, 'native_revocation');
+    assert.equal(result.interruption.source, 'combat_rl_revocation');
     assert.equal(result.interruption.restore_allowed, false);
-    assert.equal(result.actions[0].error, cancelled.error);
-    assert.deepEqual(calls, ['dst_attack', 'dst_action_status']);
+    assert.deepEqual(calls, ['dst_combat_mode']);
     await assert.rejects(trial.restore(), /new explicit run/);
     await assert.rejects(trial.attempt('spider', 1), /new explicit run/);
     assert.equal(operations.includes('rollback'), false);

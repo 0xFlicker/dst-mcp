@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.22.6"
+local adapter_version = "0.23.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -28,8 +28,8 @@ local travel_camera = {permitted = false, turns = 0}
 local demo_rec = {active = false, run_id = nil, source = "human", hz = 20, seq = 0, buffer = {}, rpcs = {}, ghost_frames = 0}
 local rl_policy = {active = false, url = "http://127.0.0.1:8767/act", hz = 10, rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0, activation_id = nil, revoked_activation_id = nil, revoked_reason = nil, last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0, pursuing = false, verb_cd = {}}
 local combat_rl = {
-    active = false, backend = "legacy", ambush_armed = false,
-    url = "http://127.0.0.1:8769/act", hz = 10, mode = "defend_only",
+    active = false, backend = "lua", ambush_armed = false,
+    url = "http://127.0.0.1:8769/act", hz = 15, mode = "defend_only",
     target_ids = {}, target_set = {}, flee_dx = 0, flee_dz = 0, has_flee_bearing = false,
     allow_heal = true, allow_craft = true, allow_panflute = true, preserve_backpack = true,
     loot_mode = "urgent_only", want_loot_urgent = {"meat", "pigskin"}, want_loot_urgent_set = {meat = true, pigskin = true},
@@ -80,25 +80,8 @@ do
         end
     end
 end
-local new_combat = nil
-do
-    local ok_cmb = pcall(modimport, "scripts/dst_mcp/combat.lua")
-    if ok_cmb then
-        local cmb_fn = G.rawget and G.rawget(G, "DST_MCP_Combat")
-        if cmb_fn == nil then
-            local ok_f, fv = pcall(function() return DST_MCP_Combat end)
-            if ok_f then cmb_fn = fv end
-        end
-        if type(cmb_fn) == "function" then
-            new_combat = cmb_fn
-            pcall(function() DST_MCP_Combat = nil end)
-        end
-    end
-end
-if not new_combat then
-    -- Post-cutover default when legacy combat.lua is removed: run pure-Lua 15 Hz combat_rl + control.lua.
-    combat_rl.backend = "lua"
-    combat_rl.hz = 15
+if not control_mod then
+    error("Control module (scripts/dst_mcp/control.lua) could not be loaded; reinstall the client mod")
 end
 local disconnected = false
 local on_network_disconnect = G.OnNetworkDisconnect
@@ -3274,26 +3257,16 @@ local combat_api = {
         end
     end,
 }
-combat = new_combat and new_combat(combat_api)
-    or (control_mod and control_mod.new(combat_api))
-    or error("Neither combat.lua nor control.lua could be loaded")
+combat = control_mod.new(combat_api)
 combat_update = function()
     local ok, reason = pcall(function()
-        if combat and combat.encounter then
-            combat:update()
-        elseif combat_rl.backend == "rl" or combat_rl.backend == "lua" then
-            if control_mod and control_mod.update_non_combat and combat then
-                if control_mod.update_non_combat(combat, combat_api, {skip_debris = combat_rl.active or rl_policy.active}) then
-                    return
-                end
-            end
+        if control_mod.update_non_combat(combat, combat_api, {skip_debris = combat_rl.active or rl_policy.active}) then
+            return
+        end
+        if combat_rl.active then return end
+        if combat_rl.ambush_armed then
+            if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
             if combat_rl.active then return end
-            if combat_rl.ambush_armed then
-                if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
-                if combat_rl.active then return end
-            end
-        else
-            combat:update()
         end
         local pending = resume_after_combat
         if not pending or combat.encounter or combat.floor_escape or combat.paused or emergency_light or combat_rl.active then return end
@@ -4371,16 +4344,17 @@ local function execute(command)
             kind, yields = "HAMMER", {"goldnugget", "log", "rocks"}
         end
         local health = player.replica.health
+        if command.verb == "attack" and args.backend == "legacy" then
+            error("Legacy combat.lua has been retired; use combat_backend='lua' (default) or 'rl'")
+        end
+        if command.verb == "attack" and target.prefab == "minotaur" then
+            error("Ancient Guardian (minotaur) uses specialist dst_rl_policy (port 8767), not dst_attack")
+        end
         local req_neural = (args.backend == "rl" or args.backend == "lua")
             and args.backend
-            or ((args.backend ~= "legacy" and (combat_rl.backend == "rl" or combat_rl.backend == "lua")) and combat_rl.backend or nil)
-        local use_combat_rl = command.verb == "attack"
-            and req_neural ~= nil
-            and target.prefab ~= "minotaur" and target.prefab ~= "butterfly"
+            or (combat_rl.backend == "rl" and "rl" or "lua")
+        local use_combat_rl = command.verb == "attack" and target.prefab ~= "butterfly"
         if command.verb == "attack" then
-            if not use_combat_rl and target.prefab ~= "butterfly" and (not combat or not combat.begin) then
-                error("Legacy combat.lua is not installed; use combat_backend='lua' or 'rl'")
-            end
             if target:HasTag("player") or target:HasTag("noattack") then
                 error("The target is unavailable for this expedition")
             end
@@ -4396,9 +4370,7 @@ local function execute(command)
             if target:HasTag("isdead") then error("Target is already dead") end
             if not health or health:GetCurrent() <= 0 then error("Combat requires a living survivor") end
             local hands = inventory().equipped.hands
-            local mole = target.prefab == "mole" and (not hands or hands.prefab == "lantern")
-            local guardian = target.prefab == "minotaur"
-            if not use_combat_rl and not mole and not guardian and (not hands or not weapons[hands.prefab] or target.prefab == "mole" and hands.prefab == "hammer") then
+            if not use_combat_rl and (not hands or not weapons[hands.prefab]) then
                 error("Equip an axe, pickaxe, spear, hammer, or hambat before combat")
             end
             kind, yields = "ATTACK", {}
@@ -4435,23 +4407,12 @@ local function execute(command)
         if command.verb == "attack" and target.prefab == "butterfly" then
             job.deadline = now() + 5
             hunt_butterfly(job, target, action)
-        elseif command.verb == "attack" and use_combat_rl then
+        elseif command.verb == "attack" then
             if combat_rl.start_for_job then
                 combat_rl.start_for_job(job, target, args)
             else
                 error("combat_rl runtime is not initialized")
             end
-        elseif command.verb == "attack" then
-            if not combat or not combat.begin then
-                error("Legacy combat.lua is not installed; use combat_backend='lua' or 'rl'")
-            end
-            if args.short_hunt or not combat_species[target.prefab] then
-                job.short_hunt = true
-                if target.prefab ~= "mole" then job.deadline = now() + 5 end
-            end
-            job.trial_recovery = args.trial_recovery
-            combat:begin(job, target)
-            combat_update()
         else
             -- HAMMER's native repeat checks SECONDARY, including when a mod's
             -- picker exposes the action in its primary list.
@@ -9151,12 +9112,10 @@ do
         if combat_rl.active and (combat_rl.job_id ~= nil or combat_rl.ambush_triggered == true) then
             if cfg.active ~= true and disarm_act_id ~= nil and disarm_act_id == combat_rl.activation_id then
                 local job_id = combat_rl.job_id
-                local stop_reason = (cfg.backend == "legacy") and "backend_legacy" or "disabled"
-                if cfg.backend == "legacy" then combat_rl.backend = "legacy" end
-                if combat_rl.ambush_triggered or cfg.ambush_armed == false or cfg.backend == "legacy" then
+                if combat_rl.ambush_triggered or cfg.ambush_armed == false then
                     combat_rl.ambush_armed = false
                 end
-                combat_rl.stop(stop_reason)
+                combat_rl.stop("disabled")
                 if job_id and active and active.id == job_id then
                     finish(job_id, "cancelled", combat_rl.last_receipt, "Combat RL activation disarmed")
                 end
@@ -9171,7 +9130,7 @@ do
             end
         end
         local prev_backend = combat_rl.backend
-        if cfg.backend == "rl" or cfg.backend == "lua" or cfg.backend == "legacy" then
+        if cfg.backend == "rl" or cfg.backend == "lua" then
             combat_rl.backend = cfg.backend
         end
         if combat_rl.backend == "lua" then
@@ -9199,13 +9158,6 @@ do
             combat_rl.backend == "lua"
             or (type(combat_rl.url) == "string" and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil)
         )
-        if combat_rl.backend == "legacy" then
-            combat_rl.ambush_armed = false
-            if combat_rl.active or combat_rl.task then combat_rl.stop("backend_legacy") end
-            combat_rl.revoked_activation_id = nil
-            combat_rl.revoked_reason = nil
-            return
-        end
         if not want_active then
             -- Do not kill a locally-triggered ambush or job-owned combat_rl encounter when bridge has active=false.
             if combat_rl.active and not combat_rl.ambush_triggered and not combat_rl.job_id then
@@ -9419,30 +9371,7 @@ local function exchange()
             if not ok_cm then report_error("combat_rl sync failed: " .. tostring(err_cm)) end
         end
         if combat_rl.apply_control then pcall(combat_rl.apply_control, response.control) end
-        local ctrl_msg = response.control
-        if combat_rl.active and not combat.encounter and type(ctrl_msg) == "table" then
-            if ctrl_msg.bridge_id and combat.bridge_id and combat.bridge_id ~= ctrl_msg.bridge_id then
-                combat.armed = false
-                combat.orphaned = true
-                combat.release_requested = true
-                combat.bridge_id = ctrl_msg.bridge_id
-                sync_combat_loop()
-            elseif combat.orphaned then
-                -- Keep orphaned combat_rl isolated until it finishes; new bridge cannot adopt mid-encounter.
-            elseif ctrl_msg.intent == "run" and combat.owner_id and ctrl_msg.owner_id ~= combat.owner_id then
-                -- Preserve active combat_rl owner; a second owner cannot hijack mid-encounter.
-            elseif ctrl_msg.intent == "disengage" then
-                if ctrl_msg.bridge_id and not combat.bridge_id then combat.bridge_id = ctrl_msg.bridge_id end
-                combat.release_requested = true
-            elseif ctrl_msg.intent == "release" then
-                if ctrl_msg.bridge_id and not combat.bridge_id then combat.bridge_id = ctrl_msg.bridge_id end
-                if combat.owner_id then combat.release_requested = true end
-            else
-                combat:control(ctrl_msg)
-            end
-        else
-            combat:control(ctrl_msg)
-        end
+        combat:control(response.control)
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
             local joining = pending_join
